@@ -6,10 +6,7 @@
 
 import type { Static, TSchema } from "typebox";
 import { Value } from "typebox/value";
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
+import { isRecordObject } from "../util/value-guards.ts";
 
 function stripMarkdownFence(raw: string): string {
 	const trimmed = raw.trim();
@@ -56,9 +53,9 @@ function collectBalancedJsonObjects(text: string): unknown[] {
 }
 
 function pruneToSchema(value: unknown, nodeSchema: unknown): unknown {
-	if (!isPlainRecord(nodeSchema)) return value;
-	if (nodeSchema.type === "object" && isPlainRecord(nodeSchema.properties)) {
-		if (!isPlainRecord(value)) return value;
+	if (!isRecordObject(nodeSchema)) return value;
+	if (nodeSchema.type === "object" && isRecordObject(nodeSchema.properties)) {
+		if (!isRecordObject(value)) return value;
 		const properties = nodeSchema.properties;
 		const pruned: Record<string, unknown> = {};
 		for (const key of Object.keys(properties)) {
@@ -72,7 +69,7 @@ function pruneToSchema(value: unknown, nodeSchema: unknown): unknown {
 		}
 		return pruned;
 	}
-	if (nodeSchema.type === "array" && isPlainRecord(nodeSchema.items)) {
+	if (nodeSchema.type === "array" && isRecordObject(nodeSchema.items)) {
 		if (!Array.isArray(value)) return value;
 		const itemSchema = nodeSchema.items;
 		return value.map((item) => pruneToSchema(item, itemSchema));
@@ -88,7 +85,7 @@ function validateReportCandidate<T extends TSchema>(
 	if (!Value.Check(schema, report)) {
 		return { ok: false, error: new Error("Peer review response does not match the evidence contract") };
 	}
-	if (isPlainRecord(report)) {
+	if (isRecordObject(report)) {
 		const verdict = report.verdict;
 		const findings = Array.isArray(report.findings) ? report.findings : [];
 		const limitations = Array.isArray(report.limitations) ? report.limitations : [];

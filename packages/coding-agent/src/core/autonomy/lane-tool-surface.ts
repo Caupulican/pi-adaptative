@@ -850,6 +850,12 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			const args = getPathAliasTable ? expandParams(getPathAliasTable(), call.args, true) : call.args;
 			// The same checks a standalone call faces (grant, budget, edge, path), with no attribution of the sub-call of its own.
 			const hostTool = attemptTools?.has(call.toolName);
+			const assertReady = () => {
+				signal?.throwIfAborted();
+				toolUsage.assertOpen();
+				if (hostTool) admission.assertHealthy();
+				else admission.assertAdmittedHealthy();
+			};
 			let refused: BeforeToolCallResult | undefined;
 			try {
 				if (!hostTool) {
@@ -863,10 +869,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 						call.id,
 					);
 				}
-				signal?.throwIfAborted();
-				toolUsage.assertOpen();
-				if (hostTool) admission.assertHealthy();
-				else admission.assertAdmittedHealthy();
+				assertReady();
 				if (refused?.block) {
 					pendingGrantCharges.delete(call.id);
 					return {
@@ -892,10 +895,7 @@ export function createLaneToolSurface(options: LaneToolSurfaceOptions): LaneTool
 			return {
 				kind: "admitted",
 				start() {
-					signal?.throwIfAborted();
-					toolUsage.assertOpen();
-					if (hostTool) admission.assertHealthy();
-					else admission.assertAdmittedHealthy();
+					assertReady();
 					for (const observer of executionObservers) {
 						observers.push(observer);
 						observer.start(call.id, call.toolName, args, parentToolCallId);

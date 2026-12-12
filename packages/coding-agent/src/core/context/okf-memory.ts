@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { stringify } from "yaml";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { parseFrontmatter } from "../../utils/frontmatter.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import type { MemoryScope } from "./context-item.ts";
@@ -155,10 +155,7 @@ function memoryIdForDocument(
 	title: string,
 	timestamp: string | undefined,
 ): string {
-	return createHash("sha256")
-		.update([providerId, uri ?? "", title, timestamp ?? ""].join("\0"))
-		.digest("hex")
-		.slice(0, 24);
+	return sha256Hex([providerId, uri ?? "", title, timestamp ?? ""].join("\0")).slice(0, 24);
 }
 
 function evidenceRefsFromOkf(providerId: string, refs: string[] | undefined): MemoryEvidenceRef[] {

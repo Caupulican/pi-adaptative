@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { getGoalCompletionRefusal } from "./goal-acceptance.ts";
 import type { GoalOwnerCorrection, GoalSourcePosition } from "./goal-correction-contract.ts";
 import { goalOwnerActivationAt } from "./goal-owner-activation.ts";
 import { type GoalRefusalAction, type RefusedGoalAction, refuseGoalAction } from "./goal-refusal.ts";
@@ -15,7 +16,12 @@ import {
 	MAX_CONSUMED_RUNAWAY_SIGNATURES,
 	MAX_GOAL_OBJECTIVE_LENGTH,
 } from "./goal-state.ts";
-import { applyGoalAction, type GoalActionFailure, type GoalActionResult } from "./goal-tool-core.ts";
+import {
+	applyGoalAction,
+	completeGoalManually,
+	type GoalActionFailure,
+	type GoalActionResult,
+} from "./goal-tool-core.ts";
 
 export interface GoalStateRevision {
 	/** Exact read snapshot supplied by the in-process writer, including which branch state it observed. */
@@ -176,6 +182,27 @@ export function goalResumesOnRestore(goal: GoalState, now: string): boolean {
 	return isGoalExecutionActive(goal.status) || planSystemGoalResume(goal, now, "system") !== undefined;
 }
 
+/** Both continuation modes warn once, only after the unsupported completion has been durably reopened. */
+export function reopenUnsupportedGoalCompletion(
+	state: GoalState,
+	objectiveStatus: string | undefined,
+	host: {
+		saveGoalState(next: GoalState, expected: GoalStateRevision): void;
+		emitWarning(message: string): void;
+	},
+	now = new Date().toISOString(),
+): boolean {
+	if (objectiveStatus === "completed" || objectiveStatus === "cancelled") return false;
+	const reason = getGoalCompletionRefusal(state);
+	if (reason === undefined) return false;
+	host.saveGoalState(
+		applyGoalEvent(state, { type: "reopen_unproven_completion", reason, now }),
+		getGoalStateRevision(state),
+	);
+	host.emitWarning(`Goal ${state.goalId} ${reason}; the goal stays active to gather it.`);
+	return true;
+}
+
 /**
  * A system stop of the persisted goal while it runs (`stopGoalFromSystem`), saved against the revision it was read at;
  * undefined when no goal runs.
@@ -234,7 +261,7 @@ function persistResult(
 	return result;
 }
 
-export function pauseGoal(current: GoalState | undefined, now: string): GoalActionResult {
+function pauseGoal(current: GoalState | undefined, now: string): GoalActionResult {
 	if (!current) return missingGoal("pause");
 	if (!isGoalExecutionActive(current.status)) {
 		harnessLog.debug("ui", "a goal pause was refused: the goal is not active", {
@@ -297,7 +324,7 @@ export function editGoal(
 	};
 }
 
-export function cancelGoal(current: GoalState | undefined, now: string): GoalActionResult {
+function cancelGoal(current: GoalState | undefined, now: string): GoalActionResult {
 	if (!current) return missingGoal("cancel");
 	if (!isGoalUnfinishedStatus(current.status)) {
 		harnessLog.debug("ui", "a goal cancel was refused: the goal already ended", {
@@ -351,9 +378,15 @@ export function stopGoalFromSystem(
 	return { ok: true, state: applyGoalEvent(current, event) };
 }
 
-export function pausePersistedGoal(host: PersistedGoalStateHost, now = new Date().toISOString()): GoalActionResult {
+const ownerActions = { pause: pauseGoal, resume: resumeGoal, cancel: cancelGoal, complete: completeGoalManually };
+
+export function persistGoalAction(
+	host: PersistedGoalStateHost,
+	action: keyof typeof ownerActions,
+	now = new Date().toISOString(),
+): GoalActionResult {
 	const current = host.getGoalStateSnapshot();
-	return persistResult(host, current, pauseGoal(current, now));
+	return persistResult(host, current, ownerActions[action](current, now));
 }
 
 const OWNER_STOP_GOAL_REASON = `${HELD_GOAL_STOP_PREFIXES.ownerStop} the owner stopped this bot's work; the owner's next words resume the goal`;
@@ -391,11 +424,6 @@ function goalSetGoingSince(state: GoalState, at: number): boolean {
 	return activatedAt !== undefined && Date.parse(activatedAt) > at;
 }
 
-export function resumePersistedGoal(host: PersistedGoalStateHost, now = new Date().toISOString()): GoalActionResult {
-	const current = host.getGoalStateSnapshot();
-	return persistResult(host, current, resumeGoal(current, now));
-}
-
 export function editPersistedGoal(
 	host: PersistedGoalStateHost,
 	args: { userGoal: string; tokenBudget?: number; expected?: GoalStateRevision; expectedEntryId?: string },
@@ -420,11 +448,6 @@ export function editPersistedGoal(
 			now,
 		}),
 	});
-}
-
-export function cancelPersistedGoal(host: PersistedGoalStateHost, now = new Date().toISOString()): GoalActionResult {
-	const current = host.getGoalStateSnapshot();
-	return persistResult(host, current, cancelGoal(current, now));
 }
 
 export type ClearPersistedGoalResult = { ok: true; cleared: boolean } | GoalActionFailure;

@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { type Stats, statSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { withSkillDefinitionLock } from "./skill-mutation.ts";
 import {
@@ -121,9 +121,7 @@ export interface SkillRepairInput {
 	description?: string;
 }
 
-export function computeSkillDigest(raw: string): string {
-	return createHash("sha256").update(raw, "utf8").digest("hex");
-}
+export const computeSkillDigest: (raw: string) => string = sha256Hex;
 
 export function inspectSkillFile(filePath: string, name: string): SkillInspectResult {
 	let stat: Stats;

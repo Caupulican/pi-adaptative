@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { assertMemoryReadActive, type MemoryReadContext, type MemoryReadLifetime } from "./memory-read-context.ts";
 import {
 	formatTranscriptSourceHandle,
@@ -10,7 +10,7 @@ import {
 
 function readDigest(result: TranscriptSearchResult | TranscriptSourcePageResult): string {
 	const payload = result.status === "ok" ? (({ observation: _observation, ...value }) => value)(result) : result;
-	return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+	return sha256Json(payload);
 }
 
 function transcriptReadInput<T extends MemoryReadLifetime>(request: T, context?: MemoryReadLifetime): T {

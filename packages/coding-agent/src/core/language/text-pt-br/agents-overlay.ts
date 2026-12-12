@@ -28,7 +28,6 @@ export const AGENTS_OVERLAY = {
 		`${satisfied}/${total} ${total === 1 ? "requisito" : "requisitos"}`,
 	plans: (count: number) => `${count} ${count === 1 ? "plano" : "planos"}`,
 	taskStepCount: (count: number) => `${count} ${count === 1 ? "etapa de tarefa" : "etapas de tarefa"}`,
-	peerFindingCount: (count: number) => `${count} ${count === 1 ? "achado do peer" : "achados do peer"}`,
 	more: (count: number) => `+${count} mais`,
 	total: (count: number) => `${count} no total`,
 	scope: (scope: string) => `escopo: ${scope}`,

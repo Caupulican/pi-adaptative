@@ -201,13 +201,12 @@ export class MessageTransformCursor {
 		return msg;
 	}
 
-	append<TApi extends Api>(
-		message: Message,
-		model: Model<TApi>,
-		result: Message[],
-		normalizeToolCallId?: NormalizeCall<TApi>,
-	): void {
-		const msg = this.normalize(message, model, normalizeToolCallId);
+	appender<TApi extends Api>(model: Model<TApi>, result: Message[], normalizeId?: NormalizeCall<TApi>) {
+		const project = modelImageProjection(model);
+		return (row: Message) => this.append(this.normalize(project ? project(row) : row, model, normalizeId), result);
+	}
+
+	private append(msg: Message, result: Message[]): void {
 		if (msg.role === "assistant") {
 			// If we have pending orphaned tool calls from a previous assistant, insert synthetic results now
 			this.closeGroup(result);
@@ -291,11 +290,8 @@ export function transformMessages<TApi extends Api>(
 	// A speculative append owns the cursor from here. Edits and competing forks rebuild from source.
 	if (accepted && accepted === predecessor && previous && previous !== messages) transformedHistories.delete(previous);
 	const from = !accepted ? 0 : accepted === retry ? messages.length : proof!.count;
-	const projectImages = modelImageProjection(model);
-	for (let index = from; index < messages.length; index++) {
-		const message = messages[index]!;
-		history.cursor.append(projectImages ? projectImages(message) : message, model, history.stable, history.normalize);
-	}
+	const append = history.cursor.appender(model, history.stable, history.normalize);
+	for (let index = from; index < messages.length; index++) append(messages[index]!);
 	const result = proof ? history.stable.slice() : history.stable;
 	history.cursor.finish(result);
 	countHistoryWork(messages, "transformedRows", messages.length - from);

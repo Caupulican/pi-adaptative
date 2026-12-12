@@ -33,8 +33,7 @@ export function extractKittyImageId(line: string): number {
  * so unchanged scrollback rows are reused by reference without O(N) string scans per tick.
  */
 export class TuiFrameLineCache {
-	private prevRawLines: readonly string[] = [];
-	private prevRawTrusted: boolean[] = [];
+	private prevRawLines: (string | undefined)[] = [];
 	private prevNormalizedLines: string[] = [];
 	private prevNormalizedForReset: string[] = [];
 	private prevCursorMarkerRow = -1;
@@ -44,36 +43,18 @@ export class TuiFrameLineCache {
 
 	/** Normalize rendered rows while reusing normalized strings for reference-identical unchanged rows. */
 	normalizeRows(rawLines: readonly string[], overlayActive: boolean): string[] {
-		if (overlayActive) {
-			this.prevRawLines = [];
-			this.prevRawTrusted = [];
-			this.prevNormalizedLines = [];
-			return normalizeRenderedRows(rawLines, (l) => normalizeTerminalOutput(l, { preserveCursorMarker: true }));
-		}
-
-		const normalized = new Array<string>(rawLines.length);
-		const rawTrusted = new Array<boolean>(rawLines.length);
-		const prevRaw = this.prevRawLines;
-		const prevTrusted = this.prevRawTrusted;
-		const prevNormalized = this.prevNormalizedLines;
-
-		for (let i = 0; i < rawLines.length; i++) {
-			const line = rawLines[i]!;
-			const trusted = isTrustedImageRow(rawLines, i, line);
-			rawTrusted[i] = trusted;
-			if (trusted) {
-				normalized[i] = line;
-				markTrustedImageRow(normalized, i, line);
-			} else if (i < prevRaw.length && !prevTrusted[i] && line === prevRaw[i]) {
-				normalized[i] = prevNormalized[i]!;
-			} else {
-				normalized[i] = normalizeTerminalOutput(line, { preserveCursorMarker: true });
+		// Only ordinary rows reach the callback. Leave a hole for trusted placements so identical
+		// untrusted bytes on the next frame cannot inherit a producer's terminal commands.
+		const raw = overlayActive ? undefined : new Array<string | undefined>(rawLines.length);
+		const normalized = normalizeRenderedRows(rawLines, (line, index) => {
+			if (raw) {
+				raw[index] = line;
+				if (this.prevRawLines[index] === line) return this.prevNormalizedLines[index]!;
 			}
-		}
-
-		this.prevRawLines = rawLines;
-		this.prevRawTrusted = rawTrusted;
-		this.prevNormalizedLines = normalized;
+			return normalizeTerminalOutput(line, { preserveCursorMarker: true });
+		});
+		this.prevRawLines = raw ?? [];
+		this.prevNormalizedLines = raw ? normalized : [];
 		return normalized;
 	}
 

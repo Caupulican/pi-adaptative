@@ -5,8 +5,8 @@
 import { getModels } from "../../models.ts";
 import type { Api, Model } from "../../types.ts";
 import { awaitAuthorizationInput } from "./authorization-input.ts";
-import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
-import { createOAuthRequestSignal } from "./request-signal.ts";
+import { DEVICE_CODE_GRANT, pollOAuthDeviceCodeFlow } from "./device-code.ts";
+import { createOAuthRequestSignal, oauthFormRequest } from "./request-signal.ts";
 import type { OAuthCredentials, OAuthDeviceCodeInfo, OAuthLoginCallbacks, OAuthProviderInterface } from "./types.ts";
 
 type CopilotCredentials = OAuthCredentials & {
@@ -22,6 +22,8 @@ const COPILOT_HEADERS = {
 	"Editor-Plugin-Version": "copilot-chat/0.35.0",
 	"Copilot-Integration-Id": "vscode-chat",
 } as const;
+
+const DEVICE_HEADERS = { "User-Agent": COPILOT_HEADERS["User-Agent"] };
 
 type DeviceCodeResponse = {
 	device_code: string;
@@ -105,19 +107,10 @@ async function fetchJson(url: string, init: RequestInit): Promise<unknown> {
 
 async function startDeviceFlow(domain: string, signal?: AbortSignal): Promise<DeviceCodeResponse> {
 	const urls = getUrls(domain);
-	const data = await fetchJson(urls.deviceCodeUrl, {
-		method: "POST",
-		headers: {
-			Accept: "application/json",
-			"Content-Type": "application/x-www-form-urlencoded",
-			"User-Agent": "GitHubCopilotChat/0.35.0",
-		},
-		body: new URLSearchParams({
-			client_id: CLIENT_ID,
-			scope: "read:user",
-		}),
-		signal: createOAuthRequestSignal(signal),
-	});
+	const data = await fetchJson(
+		urls.deviceCodeUrl,
+		oauthFormRequest({ client_id: CLIENT_ID, scope: "read:user" }, signal, DEVICE_HEADERS),
+	);
 
 	if (!data || typeof data !== "object") {
 		throw new Error("Invalid device code response");
@@ -171,20 +164,18 @@ async function pollForGitHubAccessToken(
 		expiresInSeconds: device.expires_in,
 		signal,
 		poll: async () => {
-			const raw = await fetchJson(urls.accessTokenUrl, {
-				method: "POST",
-				headers: {
-					Accept: "application/json",
-					"Content-Type": "application/x-www-form-urlencoded",
-					"User-Agent": "GitHubCopilotChat/0.35.0",
-				},
-				body: new URLSearchParams({
-					client_id: CLIENT_ID,
-					device_code: device.device_code,
-					grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-				}),
-				signal: createOAuthRequestSignal(signal),
-			});
+			const raw = await fetchJson(
+				urls.accessTokenUrl,
+				oauthFormRequest(
+					{
+						client_id: CLIENT_ID,
+						device_code: device.device_code,
+						grant_type: DEVICE_CODE_GRANT,
+					},
+					signal,
+					DEVICE_HEADERS,
+				),
+			);
 
 			if (raw && typeof raw === "object" && typeof (raw as DeviceTokenSuccessResponse).access_token === "string") {
 				return { status: "complete", value: (raw as DeviceTokenSuccessResponse).access_token };

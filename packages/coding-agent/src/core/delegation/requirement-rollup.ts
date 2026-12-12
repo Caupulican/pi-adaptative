@@ -1,10 +1,11 @@
 import type { WorkerClaim } from "../autonomy/contracts.ts";
 import { nativeAgentIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { latestAgentAttemptsByDurableOrder } from "../orchestration/attempt-ordering.ts";
-import { reviewRunVerdict } from "../orchestration/review-verdict.ts";
+import { attemptReviewVerdict } from "../orchestration/review-verdict.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
-import { attemptVerification, isManagedWorkerAttempt, selectedManagedWorkerAttempt } from "./worker-lane-projection.ts";
+import type { VerifierVerdict } from "../orchestration/verification-verdict.ts";
+import { isManagedWorkerAttempt, selectedManagedWorkerAttempt } from "./worker-lane-projection.ts";
 
 /** The claim fields that decide whether a worker's result covers a requirement. */
 export type RollupClaim = Pick<
@@ -27,8 +28,8 @@ export interface RollupAttempt {
 	requirementIds: readonly string[];
 	/** The latest persisted claim of this generation, absent while it runs or when none was stored. */
 	claim?: RollupClaim;
-	/** The task's independent verification was reconciled as accepted for this generation. */
-	verificationAccepted: boolean;
+	/** A rejection overrides both the worker's review and the host's earlier coverage. */
+	verificationVerdict?: VerifierVerdict["kind"];
 }
 
 export interface RequirementCoverageRef {
@@ -96,10 +97,11 @@ function coverageSource(
 	requirementId: string,
 ): { source: RequirementCoverageRef["source"]; claim: RollupClaim } | undefined {
 	const claim = attempt.claim;
-	if (claim?.status !== "completed" || !reviewSettled(claim)) return undefined;
+	if (claim?.status !== "completed" || !reviewSettled(claim) || attempt.verificationVerdict === "rejected")
+		return undefined;
 	const covered = claim.hostVerdict?.coveredRequirementIds.includes(requirementId) === true;
 	// A task-level verdict can identify a single criterion. A multi-criterion task still needs criterion-level coverage.
-	if (attempt.verificationAccepted && (attempt.requirementIds.length === 1 || covered))
+	if (attempt.verificationVerdict === "accepted" && (attempt.requirementIds.length === 1 || covered))
 		return { source: "verification", claim };
 	if (covered && claim.hostVerdict?.verdict === "accepted") return { source: "host_verdict", claim };
 	return undefined;
@@ -203,9 +205,7 @@ export function rollupAttemptsFromSnapshot(
 			attemptId: attempt.attemptId,
 			requirementIds,
 			...(claim ? { claim } : {}),
-			verificationAccepted:
-				attemptVerification(snapshot, attempt)?.verdict === "accepted" ||
-				reviewRunVerdict(snapshot, attempt)?.kind === "accepted",
+			verificationVerdict: attemptReviewVerdict(snapshot, attempt)?.verdict,
 		});
 	}
 	return rollupAttempts;

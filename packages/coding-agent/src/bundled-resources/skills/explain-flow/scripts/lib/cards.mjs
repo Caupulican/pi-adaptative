@@ -212,7 +212,7 @@ export function cardBody(scene, node, stroke, faint, round) {
 }
 
 function linePhaseStrength(node, line, index, stay, state) {
-	let strength = line.whenTarget ? busyStrength(state, line.whenTarget) : 0;
+	let strength = busyStrength(state, line.whenTarget);
 	if (!stay) return strength;
 	const anyPhaseTagged = node.lines.some((entry) => entry.phase !== undefined);
 	const matched = anyPhaseTagged
@@ -270,8 +270,8 @@ export function cardLive(scene, node, stay, state, heldBoxFn, litPinsFn) {
 	const pulse = state.pulses.get(`${node.id}:0`);
 	if (stay) {
 		const colour = theme[stay.tone] ?? theme.work;
-		out += heldBoxFn(scene, box, colour, Math.min(1, stay.since / 0.25), stay.failed);
-		out += litPinsFn(scene, stay);
+		out += heldBoxFn(scene, box, colour, stay);
+		out += litPinsFn(scene, stay, colour);
 	} else if (pulse) {
 		const colour = theme[pulse.tone] ?? theme.work;
 		out += rectEl(box, STATION_RADIUS * u, `${strokeOf(colour, u * 0.4)} opacity="${alphaOf(pulse.strength * 0.3)}" filter="url(#flow-glow)"`);

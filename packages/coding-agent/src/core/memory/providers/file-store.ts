@@ -1,9 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type Static, Type } from "typebox";
 import { TRANSIENT_RECORD_SUPERSEDING_NOTE } from "../../../kernel/index.ts";
+import { sha256Hex, sha256Json } from "../../../kernel/utils/sha256.ts";
 import {
 	configFile,
 	managedMemoryStateFile,
@@ -11,8 +12,7 @@ import {
 	projectMemoryDir,
 } from "../../agent-paths.ts";
 import { estimateTokensFromText } from "../../context/context-item.ts";
-import type { MemoryPromptBudget } from "../../context/memory-prompt-budget.ts";
-import { memoryTextFitsBudget } from "../../context/memory-prompt-budget.ts";
+import { type MemoryPromptBudget, memoryTextFitsBudget } from "../../context/memory-prompt-budget.ts";
 import {
 	OKF_MEMORY_LIMITS,
 	PI_OKF_TYPES,
@@ -27,9 +27,9 @@ import {
 	scanContextFileThreats,
 	stripInvisibleUnicode,
 } from "../../security/context-threat-scanner.ts";
-import { getDirectoryResourceProfileInfo } from "../../settings/settings-rules.ts";
 import { jaccard, tokenize } from "../../tools/skill-audit.ts";
-import { isMissingFileError, withFileLock, writeFileAtomic } from "../../util/atomic-file.ts";
+import { ignoreMissing, withFileLock, writeFileAtomic } from "../../util/atomic-file.ts";
+import { SHA256_HEX } from "../../util/value-guards.ts";
 import {
 	executeHistoryAction,
 	HISTORY_TOOL_DESCRIPTION,
@@ -187,7 +187,7 @@ const memoryFields = Type.Object({
 		}),
 	),
 	expectedDigest: Type.Optional(
-		Type.String({ pattern: "^[a-f0-9]{64}$", description: "okf remove only: optional conflict guard" }),
+		Type.String({ pattern: SHA256_HEX.source, description: "okf remove only: optional conflict guard" }),
 	),
 	...HISTORY_TOOL_PROPERTIES,
 });
@@ -404,10 +404,6 @@ type ManagedMemoryStateRead =
 	| { status: "valid"; state: ManagedMemoryState }
 	| { status: "invalid"; raw: string };
 
-function contentDigest(content: string): string {
-	return createHash("sha256").update(content, "utf8").digest("hex");
-}
-
 function removeExactHotMemoryItem(existing: string, sourceText: string): string | undefined {
 	if (sourceText.length === 0) return undefined;
 	const memoryLines = existing.split("\n");
@@ -441,18 +437,10 @@ function parseManagedMemoryState(raw: string): ManagedMemoryState | undefined {
 }
 
 async function readManagedMemoryState(statePath: string): Promise<ManagedMemoryStateRead> {
-	try {
-		const raw = await fs.readFile(statePath, "utf8");
-		const state = parseManagedMemoryState(raw);
-		return state ? { status: "valid", state } : { status: "invalid", raw };
-	} catch (error) {
-		if (isMissingFileError(error)) return { status: "missing" };
-		throw error;
-	}
-}
-
-function serializeManagedMemoryState(state: ManagedMemoryState): string {
-	return `${JSON.stringify(state)}\n`;
+	const raw = await fs.readFile(statePath, "utf8").catch(ignoreMissing);
+	if (raw === undefined) return { status: "missing" };
+	const state = parseManagedMemoryState(raw);
+	return state ? { status: "valid", state } : { status: "invalid", raw };
 }
 
 async function writeManagedMemoryState(
@@ -460,7 +448,7 @@ async function writeManagedMemoryState(
 	state: ManagedMemoryState,
 	beforeCommit?: () => void,
 ): Promise<void> {
-	await writeFileAtomic(statePath, serializeManagedMemoryState(state), { mode: 0o600, beforeCommit });
+	await writeFileAtomic(statePath, `${JSON.stringify(state)}\n`, { mode: 0o600, beforeCommit });
 }
 
 function reconcileManagedMemoryState(
@@ -488,44 +476,13 @@ function reconcileManagedMemoryState(
 /** The stored managed content, only when it is really the committed revision (digest agrees). */
 function storedManagedContent(state: ManagedMemoryState | undefined): string | undefined {
 	if (!state || state.committedContent === undefined) return undefined;
-	return contentDigest(state.committedContent) === state.committedDigest ? state.committedContent : undefined;
-}
-
-/**
- * A managed file found EMPTY while the state still holds non-empty committed content was truncated
- * outside the protocol (a sync tool, a crash between writes, a stray editor save). Nothing of
- * anyone's is in an empty file, so restoring the managed revision loses nothing and exercises no
- * authority; the alternative was a session-long lock-out on the harness's own memory. Caller holds
- * the content-file lock. Returns the restored content, or undefined when there was nothing to heal.
- */
-async function healEmptyManagedFile(
-	filePath: string,
-	statePath: string,
-	signal?: AbortSignal,
-): Promise<string | undefined> {
-	let currentOnDisk: string;
-	try {
-		currentOnDisk = await fs.readFile(filePath, "utf8");
-	} catch (error) {
-		if (!isMissingFileError(error)) throw error;
-		currentOnDisk = "";
-	}
-	if (currentOnDisk !== "") return undefined;
-	const stateRead = await readManagedMemoryState(statePath);
-	if (stateRead.status !== "valid") return undefined;
-	// An authorized clear may have committed its bytes before final metadata publication failed.
-	// It must be reconciled as that pending revision, never healed back to the deleted content.
-	if (stateRead.state.pendingDigest === contentDigest(currentOnDisk)) return undefined;
-	const content = storedManagedContent(stateRead.state);
-	if (!content) return undefined;
-	await writeFileAtomic(filePath, content, { mode: 0o600, beforeCommit: () => signal?.throwIfAborted() });
-	return content;
+	return sha256Hex(state.committedContent) === state.committedDigest ? state.committedContent : undefined;
 }
 
 /** Caller holds the content-file lock. Inspection never commits a pending state or adopts drift. */
 async function inspectManagedMemoryFile(filePath: string, statePath: string) {
 	const currentOnDisk = await fs.readFile(filePath, "utf8");
-	const currentDigest = contentDigest(currentOnDisk);
+	const currentDigest = sha256Hex(currentOnDisk);
 	const stateRead = await readManagedMemoryState(statePath);
 	const reconciled =
 		stateRead.status === "valid" ? reconcileManagedMemoryState(currentDigest, stateRead.state) : undefined;
@@ -557,7 +514,7 @@ async function commitManagedMemoryContent(
 	newContent: string,
 	admission: MemoryMutationAdmission,
 ): Promise<{ metadataPending?: string }> {
-	const newDigest = contentDigest(newContent);
+	const newDigest = sha256Hex(newContent);
 	const pending: ManagedMemoryState = {
 		version: 1,
 		committedDigest: managedState.committedDigest,
@@ -588,7 +545,7 @@ async function commitManagedMemoryContent(
 						metadataPending: `Content committed; managed metadata remains pending (${String(error).slice(0, 400)}).`,
 					};
 			}
-			if (contentDigest(actual) !== managedState.committedDigest)
+			if (sha256Hex(actual) !== managedState.committedDigest)
 				throw new Error("Memory commit outcome is uncertain; inspect current content before retrying", {
 					cause: error,
 				});
@@ -642,6 +599,10 @@ export class FileStoreProvider implements MemoryProvider {
 	/** Generous UTF-8 byte resource ceiling for stored memory files; rejects only resource-overflow writes. */
 	public static readonly RESOURCE_CEILING = 512_000;
 
+	private static blocksStorageGrowth(bytes: number, current: string): boolean {
+		return bytes > FileStoreProvider.RESOURCE_CEILING && bytes >= Buffer.byteLength(current);
+	}
+
 	constructor(options: FileStoreProviderOptions = {}) {
 		this.options = options;
 	}
@@ -673,15 +634,16 @@ export class FileStoreProvider implements MemoryProvider {
 				? { settle: (reference, report) => this.options.userPreferenceLearning!.settle(reference, report) }
 				: {}),
 		});
-		const identity = getDirectoryResourceProfileInfo(ctx.cwd, ctx.agentDir);
-		this.projectKey = identity.hash;
-		this.projectRoot = identity.root;
-		this.projectMemoryFilePath = join(projectMemoryDir(ctx.agentDir, identity.hash), "MEMORY.md");
-		this.projectMemoryStatePath = managedProjectMemoryStateFile(ctx.agentDir, identity.hash);
+		const okfStore = new OkfProjectMemoryStore(ctx.agentDir, ctx.cwd);
+		this.projectKey = okfStore.projectId;
+		this.projectRoot = okfStore.projectRoot;
+		const projectDir = projectMemoryDir(ctx.agentDir, this.projectKey);
+		this.projectMemoryFilePath = join(projectDir, "MEMORY.md");
+		this.projectMemoryStatePath = managedProjectMemoryStateFile(ctx.agentDir, this.projectKey);
 
 		await fs.mkdir(ctx.agentDir, { recursive: true });
-		await fs.mkdir(projectMemoryDir(ctx.agentDir, identity.hash), { recursive: true });
-		this.okfStore = new OkfProjectMemoryStore(ctx.agentDir, ctx.cwd);
+		await fs.mkdir(projectDir, { recursive: true });
+		this.okfStore = okfStore;
 		let memorySnapshot = "";
 		let projectSnapshot = "";
 		await settleIndependentLifecycle(
@@ -743,7 +705,7 @@ export class FileStoreProvider implements MemoryProvider {
 			notice = {
 				target: "user",
 				kind: "user_unavailable",
-				revision: contentDigest(diagnostic),
+				revision: sha256Hex(diagnostic),
 				message: `USER preferences could not be read; their prompt projection is unavailable. ${diagnostic}`,
 			};
 		}
@@ -757,7 +719,7 @@ export class FileStoreProvider implements MemoryProvider {
 		this.addManagedNotice({
 			target: "user",
 			kind: "archive_unavailable",
-			revision: contentDigest(diagnostic),
+			revision: sha256Hex(diagnostic),
 			message: `Archived USER preferences could not be loaded; the archive projection is unavailable. USER mutations require a complete archive read. ${diagnostic}`,
 		});
 	}
@@ -799,6 +761,38 @@ export class FileStoreProvider implements MemoryProvider {
 		return estimateTokensFromText(this.lastWrittenMemory) > FileStoreProvider.BUDGET_MEMORY.tokens;
 	}
 
+	/**
+	 * A managed file found EMPTY while the state still holds non-empty committed content was truncated
+	 * outside the protocol (a sync tool, a crash between writes, a stray editor save). Nothing of
+	 * anyone's is in an empty file, so restoring the managed revision loses nothing and exercises no
+	 * authority; the alternative was a session-long lock-out on the harness's own memory. Caller holds
+	 * the content-file lock. Returns the restored content, or undefined when there was nothing to heal.
+	 */
+	private async healEmptyManagedFile(
+		target: ManagedMemoryTarget,
+		filePath: string,
+		statePath: string,
+		signal?: AbortSignal,
+	): Promise<string | undefined> {
+		const currentOnDisk = (await fs.readFile(filePath, "utf8").catch(ignoreMissing)) ?? "";
+		if (currentOnDisk !== "") return undefined;
+		const stateRead = await readManagedMemoryState(statePath);
+		if (stateRead.status !== "valid") return undefined;
+		// An authorized clear may have committed its bytes before final metadata publication failed.
+		// It must be reconciled as that pending revision, never healed back to the deleted content.
+		if (stateRead.state.pendingDigest === sha256Hex(currentOnDisk)) return undefined;
+		const content = storedManagedContent(stateRead.state);
+		if (!content) return undefined;
+		await writeFileAtomic(filePath, content, { mode: 0o600, beforeCommit: () => signal?.throwIfAborted() });
+		this.addManagedNotice({
+			target,
+			kind: "healed",
+			revision: stateRead.state.committedDigest,
+			message: `${basename(filePath)} was empty on disk; restored ${content.length} chars from the managed revision.`,
+		});
+		return content;
+	}
+
 	private initializeManagedFile(target: "user", filePath: string, statePath: string): Promise<string | undefined>;
 	private initializeManagedFile(target: "memory" | "project", filePath: string, statePath: string): Promise<string>;
 	private async initializeManagedFile(
@@ -813,7 +807,7 @@ export class FileStoreProvider implements MemoryProvider {
 					this.addManagedNotice({
 						target,
 						kind: "transaction_pending",
-						revision: contentDigest(pending.message ?? ""),
+						revision: sha256Hex(pending.message ?? ""),
 						message: pending.message ?? "USER transaction pending",
 					});
 					try {
@@ -823,43 +817,24 @@ export class FileStoreProvider implements MemoryProvider {
 						this.addManagedNotice({
 							target,
 							kind: "transaction_pending",
-							revision: contentDigest(diagnostic),
+							revision: sha256Hex(diagnostic),
 							message: diagnostic,
 						});
 						return undefined; // Unavailable projection; no empty storage is created or adopted.
 					}
 				}
 			}
-			const healed = await healEmptyManagedFile(filePath, statePath);
-			if (healed !== undefined) {
-				this.addManagedNotice({
-					target,
-					kind: "healed",
-					revision: contentDigest(healed),
-					message: `${basename(filePath)} was empty on disk; restored ${healed.length} chars from the managed revision.`,
-				});
-				return healed;
-			}
-			let current = "";
-			try {
-				current = await fs.readFile(filePath, "utf8");
-			} catch (error) {
-				if (!isMissingFileError(error)) throw error;
-				await writeFileAtomic(filePath, "", { mode: 0o600 });
-			}
+			const healed = await this.healEmptyManagedFile(target, filePath, statePath);
+			if (healed !== undefined) return healed;
+			const existing = await fs.readFile(filePath, "utf8").catch(ignoreMissing);
+			const current = existing ?? "";
+			if (existing === undefined) await writeFileAtomic(filePath, current, { mode: 0o600 });
 
-			const currentDigest = contentDigest(current);
+			const currentDigest = sha256Hex(current);
 			const stateRead = await readManagedMemoryState(statePath);
-			if (stateRead.status === "missing") {
-				await writeManagedMemoryState(statePath, {
-					version: 1,
-					committedDigest: currentDigest,
-					committedContent: current,
-				});
-				return current;
-			}
-			if (stateRead.status === "invalid") {
-				await writeFileAtomic(`${statePath}.bak.${Date.now()}.${randomUUID()}`, stateRead.raw, { mode: 0o600 });
+			if (stateRead.status !== "valid") {
+				if (stateRead.status === "invalid")
+					await writeFileAtomic(`${statePath}.bak.${Date.now()}.${randomUUID()}`, stateRead.raw, { mode: 0o600 });
 				await writeManagedMemoryState(statePath, {
 					version: 1,
 					committedDigest: currentDigest,
@@ -935,7 +910,7 @@ export class FileStoreProvider implements MemoryProvider {
 		const currentLines = selection.kept;
 		const current = selection.text;
 		const notice = this.userSnapshotNotice();
-		const revision = contentDigest(JSON.stringify({ current, notice })).slice(0, 8);
+		const revision = sha256Json({ current, notice }).slice(0, 8);
 		const frozen = this.frozenUser ?? { content: "", coverage: "omitted" as const, complete: true };
 		const frozenRendered =
 			frozen.coverage === "full" ? FileStoreProvider.preferenceLines(frozen.content).join("\n") : "";
@@ -1321,67 +1296,15 @@ export class FileStoreProvider implements MemoryProvider {
 	 * to this; it is the answer to "I edited MEMORY.md by hand and I mean it".
 	 */
 	async acceptDrift(target: ManagedMemoryTarget): Promise<{ ok: boolean; message: string }> {
-		return this.withDriftedTarget(
-			target,
-			"is already the managed revision; nothing to accept",
-			async (entry, drift) => {
-				await writeManagedMemoryState(entry.statePath, {
-					version: 1,
-					committedDigest: drift.revision.currentDigest,
-					committedContent: drift.currentOnDisk,
-				});
-				this.setPromptSnapshot(target, drift.currentOnDisk);
-				const warning = this.notifyDurableMemoryChanged();
-				return {
-					ok: true,
-					message: `${entry.label}: adopted the on-disk content (${Buffer.byteLength(drift.currentOnDisk, "utf8")} bytes) as the managed revision.${warning ? ` ${warning}` : ""}`,
-				};
-			},
-		);
+		return this.recoverDrift(target, "accept");
 	}
 
 	/** Operator authority: bring the last managed content back; the drifted file stays as a backup. */
 	async restoreManaged(target: ManagedMemoryTarget): Promise<{ ok: boolean; message: string }> {
-		return this.withDriftedTarget(
-			target,
-			"already holds the managed revision; nothing to restore",
-			async (entry, drift) => {
-				const { currentOnDisk, revision } = drift;
-				const stateRead = await readManagedMemoryState(entry.statePath);
-				const content = stateRead.status === "valid" ? storedManagedContent(stateRead.state) : undefined;
-				if (content === undefined) {
-					return {
-						ok: false,
-						message: `${entry.label}: the managed revision's content is not stored (state ${revision.stateStatus}); /memory accept ${target} is the only way forward.`,
-					};
-				}
-				if (currentOnDisk !== "") {
-					const backupPath = `${entry.filePath}.bak.sha256-${revision.currentDigest}`;
-					await writeFileAtomic(backupPath, currentOnDisk, { mode: 0o600 });
-				}
-				await writeFileAtomic(entry.filePath, content, { mode: 0o600 });
-				this.setPromptSnapshot(target, content);
-				const warning = this.notifyDurableMemoryChanged();
-				return {
-					ok: true,
-					message: `${entry.label}: restored the managed revision (${Buffer.byteLength(content, "utf8")} bytes)${currentOnDisk !== "" ? "; the drifted content is kept beside it as a backup" : ""}.${warning ? ` ${warning}` : ""}`,
-				};
-			},
-		);
+		return this.recoverDrift(target, "restore");
 	}
 
-	/**
-	 * The prologue both operator recoveries share: resolve the target, hold its file lock, inspect
-	 * it, and answer at once when the file already is the managed revision.
-	 */
-	private async withDriftedTarget(
-		target: ManagedMemoryTarget,
-		alreadyManaged: string,
-		recover: (
-			entry: ReturnType<FileStoreProvider["managedTargets"]>[number],
-			drift: Pick<Awaited<ReturnType<typeof inspectManagedMemoryFile>>, "currentOnDisk" | "revision">,
-		) => Promise<{ ok: boolean; message: string }>,
-	): Promise<{ ok: boolean; message: string }> {
+	private async recoverDrift(target: ManagedMemoryTarget, action: "accept" | "restore") {
 		const entry = this.managedTargets().find((candidate) => candidate.target === target);
 		if (!entry || !this.ctx) return { ok: false, message: `Unknown memory target ${target}.` };
 		return withFileLock(entry.filePath, async () => {
@@ -1397,8 +1320,43 @@ export class FileStoreProvider implements MemoryProvider {
 				entry.statePath,
 			);
 			if (target === "user") await this.refreshUserSnapshot(currentOnDisk);
-			if (managedState) return { ok: true, message: `${entry.label} ${alreadyManaged}.` };
-			return recover(entry, { currentOnDisk, revision });
+			if (managedState) {
+				const reason =
+					action === "accept"
+						? "is already the managed revision; nothing to accept"
+						: "already holds the managed revision; nothing to restore";
+				return { ok: true, message: `${entry.label} ${reason}.` };
+			}
+			let content: string | undefined = currentOnDisk;
+			if (action === "accept") {
+				await writeManagedMemoryState(entry.statePath, {
+					version: 1,
+					committedDigest: revision.currentDigest,
+					committedContent: currentOnDisk,
+				});
+			} else {
+				const stateRead = await readManagedMemoryState(entry.statePath);
+				content = stateRead.status === "valid" ? storedManagedContent(stateRead.state) : undefined;
+				if (content === undefined) {
+					return {
+						ok: false,
+						message: `${entry.label}: the managed revision's content is not stored (state ${revision.stateStatus}); /memory accept ${target} is the only way forward.`,
+					};
+				}
+				if (currentOnDisk !== "") {
+					const backupPath = `${entry.filePath}.bak.sha256-${revision.currentDigest}`;
+					await writeFileAtomic(backupPath, currentOnDisk, { mode: 0o600 });
+				}
+				await writeFileAtomic(entry.filePath, content, { mode: 0o600 });
+			}
+			this.setPromptSnapshot(target, content);
+			const warning = this.notifyDurableMemoryChanged();
+			const bytes = Buffer.byteLength(content);
+			const result =
+				action === "accept"
+					? `adopted the on-disk content (${bytes} bytes) as the managed revision`
+					: `restored the managed revision (${bytes} bytes)${currentOnDisk !== "" ? "; the drifted content is kept beside it as a backup" : ""}`;
+			return { ok: true, message: `${entry.label}: ${result}.${warning ? ` ${warning}` : ""}` };
 		});
 	}
 
@@ -1597,8 +1555,7 @@ export class FileStoreProvider implements MemoryProvider {
 					newContent,
 					admission,
 				);
-				if (file.target === "project") this.lastWrittenProjectMemory = newContent;
-				else this.lastWrittenMemory = newContent;
+				this.setPromptSnapshot(file.target, newContent);
 				const warning = [receipt.metadataPending, this.notifyDurableMemoryChanged()].filter(Boolean).join(" ");
 				return { success: true, ...(warning ? { warning } : {}) };
 			});
@@ -1635,7 +1592,7 @@ export class FileStoreProvider implements MemoryProvider {
 				kind: "applied";
 				userContent: string;
 				archiveChanged: boolean;
-				storageChanged: boolean;
+				currentBytes: number;
 				preference: UserPreferenceMetadata | undefined;
 				warning?: string;
 		  }
@@ -1778,7 +1735,7 @@ export class FileStoreProvider implements MemoryProvider {
 					: undefined;
 		if (mutation === undefined) throw new Error("The content to remove ('oldContent') was not found in the file.");
 		// Near-duplicate supersession was resolved above with trailers ignored; the archive applies one exact mutation.
-		let result = { userContent: currentOnDisk, archiveChanged: false, storageChanged: false };
+		let result: { userContent: string; archiveChanged: boolean; currentBytes: number };
 		let warning: string | undefined;
 		let delegated = false;
 		try {
@@ -1787,16 +1744,10 @@ export class FileStoreProvider implements MemoryProvider {
 			if (!this.userTransaction) throw new Error("USER transaction owner is not initialized.");
 			if (admission.reference && !this.options.userPreferenceLearning)
 				throw new Error("USER audit settlement owner is unavailable");
-			if (
-				Buffer.byteLength(plan.userContent, "utf8") > FileStoreProvider.RESOURCE_CEILING &&
-				Buffer.byteLength(plan.userContent, "utf8") >= Buffer.byteLength(currentOnDisk, "utf8")
-			)
+			const currentBytes = Buffer.byteLength(plan.userContent);
+			if (FileStoreProvider.blocksStorageGrowth(currentBytes, currentOnDisk))
 				throw new Error("USER resource overflow before transaction admission");
-			result = {
-				userContent: plan.userContent,
-				archiveChanged: plan.archiveChanged,
-				storageChanged: plan.shards.length > 0 || !!plan.index || plan.userContent !== currentOnDisk,
-			};
+			result = { userContent: plan.userContent, archiveChanged: plan.archiveChanged, currentBytes };
 			const transaction = await this.userTransaction.run(
 				plan,
 				currentOnDisk,
@@ -1834,9 +1785,7 @@ export class FileStoreProvider implements MemoryProvider {
 		}
 		return {
 			kind: "applied",
-			userContent: result.userContent,
-			archiveChanged: result.archiveChanged,
-			storageChanged: result.storageChanged,
+			...result,
 			preference: action === "remove" ? undefined : admission.metadata,
 			...(warning ? { warning } : {}),
 		};
@@ -2131,21 +2080,11 @@ export class FileStoreProvider implements MemoryProvider {
 						}
 					}
 					if (action === "list") {
-						const rows = [
-							["memory", "MEMORY.md (general)", this.memoryFilePath, this.memoryStatePath],
-							[
-								"project",
-								`MEMORY.md (project ${basename(this.projectRoot) || this.projectKey})`,
-								this.projectMemoryFilePath,
-								this.projectMemoryStatePath,
-							],
-							["user", "USER.md", this.userFilePath, this.userStatePath],
-						] as const;
 						try {
 							const files = await Promise.all(
-								rows
-									.filter(([scope]) => requestedTarget === undefined || scope === requestedTarget)
-									.map(async ([target, label, filePath, statePath]) =>
+								this.managedTargets()
+									.filter(({ target }) => requestedTarget === undefined || target === requestedTarget)
+									.map(async ({ target, label, filePath, statePath }) =>
 										withFileLock(filePath, async () => {
 											const { currentOnDisk, revision } = await inspectManagedMemoryFile(
 												filePath,
@@ -2157,24 +2096,25 @@ export class FileStoreProvider implements MemoryProvider {
 													: target === "project"
 														? this.lastWrittenProjectMemory
 														: this.userSnapshot.active;
-											const promptDigest = prompt === undefined ? undefined : contentDigest(prompt);
+											const promptDigest = prompt === undefined ? undefined : sha256Hex(prompt);
 											const promptTokens =
 												target === "memory"
 													? FileStoreProvider.BUDGET_MEMORY.tokens
 													: target === "project"
 														? FileStoreProvider.BUDGET_PROJECT.tokens
 														: FileStoreProvider.BUDGET_USER.tokens;
+											const currentBytes = Buffer.byteLength(currentOnDisk);
 											const revisionText = `Current revision: ${revision.currentDigest}; managed revision: ${revision.managedDigest ?? revision.stateStatus}; pending revision: ${revision.pendingDigest ?? "none"}; prompt snapshot: ${promptDigest ?? "unavailable"}.`;
 											return {
-												text: `## ${label} (${Buffer.byteLength(currentOnDisk, "utf8")} bytes, ${estimateTokensFromText(currentOnDisk)} approximate tokens, prompt allocation ${promptTokens} tokens, resource ceiling ${FileStoreProvider.RESOURCE_CEILING} bytes)\n${revisionText}\n${revision.drift ? `Drift detected. ${MEMORY_DRIFT_RECOVERY}\n` : ""}${currentOnDisk.trim() || "(empty)"}`,
+												text: `## ${label} (${currentBytes} bytes, ${estimateTokensFromText(currentOnDisk)} approximate tokens, prompt allocation ${promptTokens} tokens, resource ceiling ${FileStoreProvider.RESOURCE_CEILING} bytes)\n${revisionText}\n${revision.drift ? `Drift detected. ${MEMORY_DRIFT_RECOVERY}\n` : ""}${currentOnDisk.trim() || "(empty)"}`,
 												details: {
 													target,
 													path: filePath,
 													...revision,
 													promptAvailable: prompt !== undefined,
 													...(promptDigest ? { promptDigest } : {}),
-													currentBytes: Buffer.byteLength(currentOnDisk, "utf8"),
-													currentChars: Buffer.byteLength(currentOnDisk, "utf8"),
+													currentBytes,
+													currentChars: currentOnDisk.length,
 													promptTokens,
 													resourceCeilingBytes: FileStoreProvider.RESOURCE_CEILING,
 												},
@@ -2191,30 +2131,10 @@ export class FileStoreProvider implements MemoryProvider {
 						}
 					}
 
-					const fileLabel =
-						target === "memory"
-							? "MEMORY.md (general)"
-							: target === "project"
-								? "MEMORY.md (project)"
-								: "USER.md";
-					const filePath =
-						target === "memory"
-							? this.memoryFilePath
-							: target === "project"
-								? this.projectMemoryFilePath
-								: this.userFilePath;
-					const statePath =
-						target === "memory"
-							? this.memoryStatePath
-							: target === "project"
-								? this.projectMemoryStatePath
-								: this.userStatePath;
-					const budget =
-						target === "memory"
-							? FileStoreProvider.RESOURCE_CEILING
-							: target === "project"
-								? FileStoreProvider.RESOURCE_CEILING
-								: FileStoreProvider.BUDGET_USER.chars;
+					const entry = this.managedTargets().find((candidate) => candidate.target === target);
+					if (!entry) return memoryFailure("Unknown memory target", `Unknown memory target ${target}.`);
+					const { filePath, statePath } = entry;
+					const fileLabel = target === "project" ? "MEMORY.md (project)" : entry.label;
 					let userCommitWarning: string | undefined;
 					const mutationAdmission = new MemoryMutationAdmission(signal);
 					// A hint, never a reroute: the model decides, the harness names the better target.
@@ -2240,14 +2160,7 @@ export class FileStoreProvider implements MemoryProvider {
 									);
 								}
 							}
-							const healed = await healEmptyManagedFile(filePath, statePath, signal);
-							if (healed !== undefined)
-								this.addManagedNotice({
-									target,
-									kind: "healed",
-									revision: contentDigest(healed),
-									message: `${basename(filePath)} was empty on disk; restored ${healed.length} chars from the managed revision.`,
-								});
+							await this.healEmptyManagedFile(target, filePath, statePath, signal);
 							const { currentOnDisk, managedState, stateChanged, revision } = await inspectManagedMemoryFile(
 								filePath,
 								statePath,
@@ -2256,16 +2169,14 @@ export class FileStoreProvider implements MemoryProvider {
 							if (!managedState) {
 								// Same observed bytes reuse one backup; distinct revisions are preserved for owner review.
 								const backupPath = `${filePath}.bak.sha256-${revision.currentDigest}`;
-								try {
-									const backup = await fs.readFile(backupPath, "utf8");
-									if (backup !== currentOnDisk)
-										throw new Error(`Drift backup content conflicts at ${backupPath}.`);
-								} catch (error) {
-									if (!isMissingFileError(error)) throw error;
+								const backup = await fs.readFile(backupPath, "utf8").catch(ignoreMissing);
+								if (backup === undefined) {
 									await writeFileAtomic(backupPath, currentOnDisk, {
 										mode: 0o600,
 										beforeCommit: () => mutationAdmission.assertPending(),
 									});
+								} else if (backup !== currentOnDisk) {
+									throw new Error(`Drift backup content conflicts at ${backupPath}.`);
 								}
 								return memoryFailure(
 									"Drift detected",
@@ -2279,10 +2190,10 @@ export class FileStoreProvider implements MemoryProvider {
 
 							// A peer session's committed write is authoritative. Refresh this provider's prompt
 							// snapshot before applying the caller's mutation to that current content.
-							if (target === "memory") this.lastWrittenMemory = currentOnDisk;
-							else if (target === "project") this.lastWrittenProjectMemory = currentOnDisk;
+							if (target !== "user") this.setPromptSnapshot(target, currentOnDisk);
 
 							let newContent = currentOnDisk;
+							let currentBytes: number | undefined;
 							let archiveChanged = false;
 							let preference: UserPreferenceMetadata | undefined;
 							if (target === "user") {
@@ -2296,7 +2207,7 @@ export class FileStoreProvider implements MemoryProvider {
 									requestedBasis,
 									requestedEvidence: requestedEvidence ?? [],
 									expectedRevision,
-									budget,
+									budget: FileStoreProvider.BUDGET_USER.chars,
 									mutationAdmission,
 									commitUser: (value) =>
 										commitManagedMemoryContent(filePath, statePath, managedState, value, mutationAdmission),
@@ -2304,6 +2215,7 @@ export class FileStoreProvider implements MemoryProvider {
 								if (outcome.kind === "refused") return outcome.result;
 								userCommitWarning = outcome.warning;
 								newContent = outcome.userContent;
+								currentBytes = outcome.currentBytes;
 								archiveChanged = outcome.archiveChanged;
 								preference = outcome.preference;
 							} else if (action === "add") {
@@ -2319,33 +2231,27 @@ export class FileStoreProvider implements MemoryProvider {
 											? `${newContent}${content}\n`
 											: `${newContent}\n${content}\n`;
 								}
-							} else if (action === "replace") {
-								if (content === undefined || oldContent === undefined) {
-									throw new Error("Parameters 'content' and 'oldContent' are required for action 'replace'.");
+							} else if (action === "replace" || action === "remove") {
+								const replacement = action === "remove" ? "" : content;
+								if (oldContent === undefined || replacement === undefined) {
+									throw new Error(
+										action === "remove"
+											? "Parameter 'oldContent' is required for action 'remove'."
+											: "Parameters 'content' and 'oldContent' are required for action 'replace'.",
+									);
 								}
 								if (!currentOnDisk.includes(oldContent)) {
-									throw new Error(`The content to replace ('oldContent') was not found in the file.`);
+									throw new Error(`The content to ${action} ('oldContent') was not found in the file.`);
 								}
-								newContent = currentOnDisk.replace(oldContent, content);
-							} else if (action === "remove") {
-								if (oldContent === undefined) {
-									throw new Error("Parameter 'oldContent' is required for action 'remove'.");
-								}
-								if (!currentOnDisk.includes(oldContent)) {
-									throw new Error(`The content to remove ('oldContent') was not found in the file.`);
-								}
-								newContent = currentOnDisk.replace(oldContent, "");
+								newContent = currentOnDisk.replace(oldContent, replacement);
 							}
 
-							const overBudget = Buffer.byteLength(newContent, "utf8") > FileStoreProvider.RESOURCE_CEILING;
-							if (
-								target !== "user" &&
-								overBudget &&
-								Buffer.byteLength(newContent, "utf8") >= Buffer.byteLength(currentOnDisk, "utf8")
-							) {
+							currentBytes ??= Buffer.byteLength(newContent);
+							const overBudget = currentBytes > FileStoreProvider.RESOURCE_CEILING;
+							if (target !== "user" && FileStoreProvider.blocksStorageGrowth(currentBytes, currentOnDisk)) {
 								return memoryFailure(
 									"Resource overflow",
-									`Error: Resource overflow. ${fileLabel} storage ceiling is ${FileStoreProvider.RESOURCE_CEILING} UTF-8 bytes. Current operation would result in ${Buffer.byteLength(newContent, "utf8")} bytes. Remove or shorten an existing line first; already-over-budget content must strictly shrink on each repair.`,
+									`Error: Resource overflow. ${fileLabel} storage ceiling is ${FileStoreProvider.RESOURCE_CEILING} UTF-8 bytes. Current operation would result in ${currentBytes} bytes. Remove or shorten an existing line first; already-over-budget content must strictly shrink on each repair.`,
 								);
 							}
 
@@ -2360,8 +2266,7 @@ export class FileStoreProvider implements MemoryProvider {
 										)
 									: {};
 
-							if (target === "memory") this.lastWrittenMemory = newContent;
-							else if (target === "project") this.lastWrittenProjectMemory = newContent;
+							if (target !== "user") this.setPromptSnapshot(target, newContent);
 							const warning = [
 								userCommitWarning,
 								receipt.metadataPending,
@@ -2374,14 +2279,14 @@ export class FileStoreProvider implements MemoryProvider {
 								content: [
 									{
 										type: "text",
-										text: `Successfully updated ${fileLabel}.${projectHint}${warning ? `\n${warning}` : ""}${overBudget ? `\nResource ceiling exceeded (${Buffer.byteLength(newContent, "utf8")}/${FileStoreProvider.RESOURCE_CEILING} bytes); the file on disk is preserved; remove or shorten facts to comply.` : ""}`,
+										text: `Successfully updated ${fileLabel}.${projectHint}${warning ? `\n${warning}` : ""}${overBudget ? `\nResource ceiling exceeded (${currentBytes}/${FileStoreProvider.RESOURCE_CEILING} bytes); the file on disk is preserved; remove or shorten facts to comply.` : ""}`,
 									},
 								],
 								details: {
 									success: true,
 									...(warning ? { warning } : {}),
 									overBudget,
-									currentBytes: Buffer.byteLength(newContent, "utf8"),
+									currentBytes,
 									resourceCeilingBytes: FileStoreProvider.RESOURCE_CEILING,
 									...(preference
 										? {

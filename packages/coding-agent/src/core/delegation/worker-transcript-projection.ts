@@ -2,6 +2,7 @@ import type { ImageContent, Message, TextContent, UserMessage } from "@caupulica
 import { measureJsonStringUtf8Bytes } from "../../kernel/provider-request-estimator.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { stringifySessionJson } from "../../kernel/session/session-json.ts";
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import {
 	parseWorkerControlRecord,
 	stampWorkerControl,
@@ -29,18 +30,7 @@ function truncateUtf8WithByteMarker(text: string, maxBytes: number): string {
 	const maxSuffixBytes = Buffer.byteLength(`... [truncated ${totalBytes} bytes]`, "utf8");
 	const prefixBudget = maxBytes - maxSuffixBytes;
 	if (prefixBudget <= 0) return zeroBudgetMarker;
-	let low = 0;
-	let high = Math.min(text.length, prefixBudget);
-	while (low < high) {
-		const mid = Math.ceil((low + high) / 2);
-		if (Buffer.byteLength(text.slice(0, mid), "utf8") <= prefixBudget) low = mid;
-		else high = mid - 1;
-	}
-	if (low > 0 && low < text.length) {
-		const lastCode = text.charCodeAt(low - 1);
-		if (lastCode >= 0xd800 && lastCode <= 0xdbff) low -= 1;
-	}
-	const prefix = text.slice(0, low);
+	const prefix = utf8PrefixByBytes(text, prefixBudget, "display");
 	const omittedBytes = totalBytes - Buffer.byteLength(prefix, "utf8");
 	return `${prefix}... [truncated ${omittedBytes} bytes]`;
 }
@@ -87,11 +77,14 @@ function compactNonPlainInspectionValue(value: object): unknown {
 	}
 }
 
+function truncationMarker(value: unknown, limitBytes: number): string {
+	const serialized = stringifySessionJson(value);
+	return `[truncated ${serialized ? Buffer.byteLength(serialized, "utf8") : limitBytes + 1} bytes]`;
+}
+
 function truncatedToolCallArgs(args: Record<string, unknown>, limitBytes: number): Record<string, unknown> {
-	const serialized = stringifySessionJson(args);
-	const totalBytes = serialized ? Buffer.byteLength(serialized, "utf8") : limitBytes + 1;
 	return {
-		_truncated: `[truncated ${totalBytes} bytes]`,
+		_truncated: truncationMarker(args, limitBytes),
 		keys: Object.keys(args)
 			.slice(0, 16)
 			.map((key) => truncateUtf8WithByteMarker(key, MAX_INSPECTION_TOOL_CALL_KEY_BYTES)),
@@ -218,11 +211,7 @@ export function projectWorkerTranscriptForInspection(message: Message): Message 
 			boundedTranscriptJsonBytes(details, MAX_INSPECTION_TOOL_RESULT_DETAILS_BYTES) >
 				MAX_INSPECTION_TOOL_RESULT_DETAILS_BYTES
 		) {
-			const serialized = stringifySessionJson(details);
-			const totalBytes = serialized
-				? Buffer.byteLength(serialized, "utf8")
-				: MAX_INSPECTION_TOOL_RESULT_DETAILS_BYTES + 1;
-			boundedDetails = { _truncated: `[truncated ${totalBytes} bytes]` };
+			boundedDetails = { _truncated: truncationMarker(details, MAX_INSPECTION_TOOL_RESULT_DETAILS_BYTES) };
 		}
 		return fitMessageContentBudget(
 			{

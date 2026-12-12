@@ -9,7 +9,7 @@
  * the link channel can be different processes, so each writes only its own entries, merged under the file's lock.
  */
 
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
@@ -112,7 +112,6 @@ function updateLinks(agentDir: string, change: (links: LinksFile) => void): void
 	// Written beside the other link records, so a tool reading them sees where each link stands; the state is still
 	// served from memory when the file cannot be written.
 	try {
-		mkdirSync(join(agentDir, "remote"), { recursive: true });
 		withFileLockSync(path, () => {
 			const links = readLinks(agentDir);
 			change(links);

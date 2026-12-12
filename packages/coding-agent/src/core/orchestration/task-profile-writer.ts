@@ -1,18 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { sameElements } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels, resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { Api, Model } from "@caupulican/pi-ai/types";
 import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import { PACKED_TOOL_OUTPUT_TOOLS } from "../context/tool-output-packer.ts";
 import { LEAF_WORKER_DELEGATION_LIMITS } from "../delegation/worker-fleet-limits.ts";
-import { resolveWorkerWorkspacePath } from "../delegation/worker-machine-scope.ts";
+import { intersectPathScopes, resolveWorkerWorkspacePath } from "../delegation/worker-machine-scope.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import { RuntimeGenerationAdmissionError, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
-import type {
-	OrchestrationModelBinding,
-	OrchestrationModelPolicy,
-	OrchestrationProfile,
-	OrchestrationThinkingLevel,
-} from "./contracts.ts";
+import type { OrchestrationModelBinding, OrchestrationProfile, OrchestrationThinkingLevel } from "./contracts.ts";
 import { MAX_ORCHESTRATION_DESCRIPTION_LENGTH } from "./contracts.ts";
 import {
 	formatOrchestrationModelRefusals,
@@ -20,7 +17,7 @@ import {
 	resolvePinnedOrchestrationModelResolution,
 } from "./model-binding.ts";
 import { validateOrchestrationProfile } from "./profile-registry.ts";
-import { OrchestrationProfileStore } from "./profile-store.ts";
+import { loadOwnerProfiles } from "./profile-store.ts";
 import type { SessionTaskProfileStore } from "./session-task-profile-store.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -39,6 +36,8 @@ export interface TaskProfileCreateInput {
 	model?: TaskProfileModelSelection;
 	thinkingLevel?: OrchestrationThinkingLevel;
 	path?: string;
+	/** A private output job drops every extra write root inherited from the base. */
+	workspaceOnly?: true;
 	toolNames?: readonly string[];
 }
 
@@ -84,30 +83,10 @@ const MAX_INSPECTED_MODELS = 64;
 export const MAX_TASK_DESCRIPTION_LENGTH = 3_500;
 const INHERITED_BASE_PROFILE_ID = "inherited-foreground";
 
-function sameStrings(left: readonly string[], right: readonly string[]): boolean {
-	return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
 function isExactSubset(candidate: readonly string[], ceiling: readonly string[]): boolean {
 	const allowed = new Set(ceiling);
 	const unique = new Set(candidate);
 	return unique.size === candidate.length && candidate.every((value) => allowed.has(value));
-}
-
-function sameModelPolicy(left: OrchestrationModelPolicy, right: OrchestrationModelPolicy): boolean {
-	return (
-		left.mode === right.mode &&
-		left.candidates.length === right.candidates.length &&
-		left.candidates.every((candidate, index) => {
-			const other = right.candidates[index];
-			return (
-				other !== undefined &&
-				candidate.provider === other.provider &&
-				candidate.modelId === other.modelId &&
-				candidate.thinkingLevel === other.thinkingLevel
-			);
-		})
-	);
 }
 
 export class TaskProfileWriter implements TaskProfileWriterPort {
@@ -119,11 +98,14 @@ export class TaskProfileWriter implements TaskProfileWriterPort {
 
 	inspectTaskProfileOptions(): TaskProfileInspection {
 		return this.withRuntimeProfileRead(() => {
-			const baseProfiles = this.authorizedBaseProfiles().map((profile) => ({
-				profileId: profile.profileId,
-				role: profile.role,
-				description: profile.description,
-			}));
+			const active = this.options.getActiveOrchestrationProfile();
+			const baseProfiles = loadOwnerProfiles(this.options)
+				.profiles.filter((profile) => !baseProfileRefusal(profile, active))
+				.map((profile) => ({
+					profileId: profile.profileId,
+					role: profile.role,
+					description: profile.description,
+				}));
 			const models = this.options
 				.getModelRegistry()
 				.getAvailable()
@@ -138,7 +120,7 @@ export class TaskProfileWriter implements TaskProfileWriterPort {
 			return {
 				baseProfiles,
 				models,
-				inheritedToolNames: [...(this.options.getInheritedBaseProfile()?.toolNames ?? [])],
+				inheritedToolNames: [...(this.inheritedBase(active)?.toolNames ?? [])],
 			};
 		});
 	}
@@ -150,20 +132,19 @@ export class TaskProfileWriter implements TaskProfileWriterPort {
 				if (!task || task.length > MAX_TASK_DESCRIPTION_LENGTH) {
 					return { created: false, reason: "task_profile_description_invalid" };
 				}
+				const activeProfile = this.options.getActiveOrchestrationProfile();
 				const requestedBaseProfileId = input.baseProfileId?.trim();
-				let baseProfileId = INHERITED_BASE_PROFILE_ID;
+				let baseProfileId: string;
 				let base: OrchestrationProfile | undefined;
 				if (requestedBaseProfileId) {
 					baseProfileId = requestedBaseProfileId;
-					base = this.loadOwnerProfiles().get(baseProfileId);
-					if (!base || base.role === "orchestrator") {
-						return { created: false, reason: "task_profile_base_not_found" };
-					}
-					if (!this.authorizedBaseProfiles().some((candidate) => candidate.profileId === baseProfileId)) {
-						return { created: false, reason: "task_profile_base_not_authorized" };
-					}
+					base = loadOwnerProfiles(this.options).registry.get(baseProfileId);
+					if (!base) return { created: false, reason: "task_profile_base_not_found" };
+					const reason = baseProfileRefusal(base, activeProfile);
+					if (reason) return { created: false, reason };
 				} else {
-					base = this.options.getInheritedBaseProfile();
+					base = this.inheritedBase(activeProfile);
+					baseProfileId = activeProfile?.profileId ?? INHERITED_BASE_PROFILE_ID;
 					if (!base) return { created: false, reason: "task_profile_inherited_base_unavailable" };
 				}
 
@@ -231,6 +212,19 @@ export class TaskProfileWriter implements TaskProfileWriterPort {
 				const now = new Date().toISOString();
 				const profile = structuredClone(base);
 				delete profile.sourcePath;
+				if (input.workspaceOnly) {
+					if (!input.path || !workspacePath) return { created: false, reason: "task_profile_path_invalid" };
+					delete profile.writePaths;
+					profile.shellReadOnly = true;
+					const roots = [this.options.cwd, workspacePath];
+					profile.readPaths = base.readPaths
+						? intersectPathScopes(
+								roots,
+								base.readPaths.map((scope) => resolveWorkerWorkspacePath(this.options.cwd, scope)),
+							)
+						: roots;
+				}
+
 				profile.profileId = `task-${randomUUID()}`;
 				profile.description = `Task-scoped worker: ${task}`.slice(0, MAX_ORCHESTRATION_DESCRIPTION_LENGTH);
 				profile.modelPolicy = modelPolicy;
@@ -248,18 +242,17 @@ export class TaskProfileWriter implements TaskProfileWriterPort {
 				profile.updatedAt = now;
 				validateOrchestrationProfile(profile);
 
-				const activeProfile = this.options.getActiveOrchestrationProfile();
 				this.options.store.append({
 					baseProfileId,
 					...(activeProfile ? { authorProfileId: activeProfile.profileId } : {}),
 					profile,
 				});
 				const changedFields = ["description"];
-				if ((input.model || input.thinkingLevel) && !sameModelPolicy(modelPolicy, base.modelPolicy)) {
+				if ((input.model || input.thinkingLevel) && !isDeepStrictEqual(modelPolicy, base.modelPolicy)) {
 					changedFields.push(input.model ? "model" : "thinking");
 				}
 				if (workspacePath !== base.workspacePath) changedFields.push("path");
-				if (!sameStrings(toolNames, base.toolNames)) changedFields.push("tools");
+				if (!sameElements(toolNames, base.toolNames)) changedFields.push("tools");
 				return {
 					created: true,
 					profileId: profile.profileId,
@@ -273,37 +266,25 @@ export class TaskProfileWriter implements TaskProfileWriterPort {
 		}
 	}
 
-	private withRuntimeProfileRead<T>(operation: () => T): T {
-		const runtimeLease = runtimeGenerationAdmission(this.options.agentDir).tryAdmitWork({
-			kind: "task-profile",
-			label: "task profile policy and authoring",
-		});
-		if (!runtimeLease) {
-			throw new RuntimeGenerationAdmissionError("Task profile policy is being replaced by a runtime generation.");
-		}
-		try {
-			runtimeLease.assertCurrent();
-			return operation();
-		} finally {
-			runtimeLease.release();
-		}
+	private inheritedBase(active: OrchestrationProfile | undefined) {
+		return active ?? this.options.getInheritedBaseProfile();
 	}
 
-	private authorizedBaseProfiles(): OrchestrationProfile[] {
-		const active = this.options.getActiveOrchestrationProfile();
-		if (active && active.role !== "orchestrator") return [];
-		const allowed = active ? new Set(active.dispatchProfileIds) : undefined;
-		return [...this.loadOwnerProfiles().values()].filter(
-			(profile) => profile.role !== "orchestrator" && (!allowed || allowed.has(profile.profileId)),
+	private withRuntimeProfileRead<T>(operation: () => T): T {
+		return runtimeGenerationAdmission(this.options.agentDir).runNow(
+			{ kind: "task-profile", label: "task profile policy and authoring" },
+			operation,
+			() => {
+				throw new RuntimeGenerationAdmissionError("Task profile policy is being replaced by a runtime generation.");
+			},
 		);
 	}
+}
 
-	private loadOwnerProfiles(): ReadonlyMap<string, OrchestrationProfile> {
-		const profiles = new OrchestrationProfileStore({
-			agentDir: this.options.agentDir,
-			cwd: this.options.cwd,
-			projectTrusted: this.options.getSettingsManager().isProjectTrusted(),
-		}).load().profiles;
-		return new Map(profiles.map((profile) => [profile.profileId, profile]));
+function baseProfileRefusal(profile: OrchestrationProfile, active: OrchestrationProfile | undefined) {
+	if (profile.role === "orchestrator") return "task_profile_base_not_found";
+	if (active && (active.role !== "orchestrator" || !active.dispatchProfileIds.includes(profile.profileId))) {
+		return "task_profile_base_not_authorized";
 	}
+	return undefined;
 }

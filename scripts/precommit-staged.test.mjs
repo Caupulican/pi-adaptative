@@ -180,14 +180,9 @@ test("linked git worktree without node_modules resolves main-checkout packages t
 			join(mainDir, "packages", "pkg", "src", "index.ts"),
 			'import { EXT_SUFFIX } from "ext-pkg";\nexport const MARKER: string = `resolved-${EXT_SUFFIX}`;\n',
 		);
-		copyFileSync(
-			join(scriptsRoot, "lib", "tool-resolution.mjs"),
-			join(mainDir, "scripts", "lib", "tool-resolution.mjs"),
-		);
-		copyFileSync(
-			join(scriptsRoot, "lib", "worktree-module-resolution.mjs"),
-			join(mainDir, "scripts", "lib", "worktree-module-resolution.mjs"),
-		);
+		for (const file of ["cli-flags.mjs", "tool-resolution.mjs", "worktree-module-resolution.mjs"]) {
+			copyFileSync(join(scriptsRoot, "lib", file), join(mainDir, "scripts", "lib", file));
+		}
 		writeFileSync(
 			join(mainDir, "packages", "app", "src", "cmd.ts"),
 			'import { MARKER } from "@scope/pkg";\nexport function readMarker(): string { return MARKER; }\n',

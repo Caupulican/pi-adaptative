@@ -5,9 +5,9 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { lstat, readlink, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { bindChildProcessAbort, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { withoutInheritedGitLocation } from "../exec.ts";
 import { parseRepositoryHeadRecord } from "../objective-execution/repository-head-state.ts";
@@ -276,7 +276,7 @@ export async function retainWorkBaseline(
 	identity: string,
 	options: WorkEvidenceOperationOptions = {},
 ): Promise<void> {
-	const key = createHash("sha256").update(identity).digest("hex");
+	const key = sha256Hex(identity);
 	await git(
 		"retain",
 		baseline.root,

@@ -2,7 +2,7 @@ import { rmSync } from "node:fs";
 import { soulHeldFile } from "../agent-paths.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 const HOLD_VERSION = 1;
 /** `soul.md` has no size limit by owner decision, so the marker that keeps its texts is bounded generously instead. */
@@ -36,7 +36,7 @@ function parseHold(text: string): SoulHold {
 	const { observedDigest, standing, restoreTo } = value;
 	if (!isOptionalText(observedDigest) || !isOptionalText(standing) || !isOptionalText(restoreTo))
 		throw new Error("malformed soul hold");
-	if (typeof observedDigest === "string" && !/^[0-9a-f]{64}$/.test(observedDigest))
+	if (typeof observedDigest === "string" && !isSha256Hex(observedDigest))
 		throw new Error("malformed soul hold digest");
 	const standingText = standing ?? undefined;
 	return {

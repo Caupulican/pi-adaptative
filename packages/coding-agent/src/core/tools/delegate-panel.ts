@@ -1,4 +1,5 @@
 /** Presentation of delegate command outcomes in the orchestration panel. */
+import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import type { DelegateToolDetails } from "./delegate.ts";
 import { delegateEventPanelModel } from "./delegate-events.ts";
 import { delegateStatusPanelModel } from "./delegate-status.ts";
@@ -52,7 +53,7 @@ export function delegatePanelModel(details: DelegateToolDetails | undefined): Or
 		details.summary ? `untrusted claim: ${details.summary}` : undefined,
 		...(details.blockers ?? []).map((blocker) => `blocker: ${blocker}`),
 	].filter((value): value is string => value !== undefined);
-	const active = laneStatus === "queued" || laneStatus === "running";
+	const active = isActiveLaneStatus(laneStatus);
 	return {
 		label: "workers",
 		action: active ? "dispatched" : "completed",

@@ -22,6 +22,7 @@
 
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { TimerPort } from "../../kernel/timer-port.ts";
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import { rootBotRepliesDir } from "../agent-paths.ts";
 import type { GoalMailEnd } from "../delegation/worker-mail-ledger.ts";
 import { interfaceText } from "../language/interface-text.ts";
@@ -30,7 +31,7 @@ import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE } from "../proof/proof-sheet.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeFinite, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import { botMailRefusedText } from "./bot-mail.ts";
 
 /** How the asker's model is told whose words a reply carries. */
@@ -92,12 +93,6 @@ function replyInbox(agentDir: string, now: () => number): MessageInbox {
 	});
 }
 
-/** `text` within `bytes` of UTF-8, cut at a character. */
-function cutToBytes(text: string, bytes: number): string {
-	const cut = Buffer.from(text, "utf8").subarray(0, bytes).toString("utf8");
-	return cut.endsWith("\uFFFD") ? cut.slice(0, -1) : cut;
-}
-
 /** The reply as the asker's model reads it (the orchestrator's, or its worker's), and where the bot's own words begin in it. */
 function replyText(reply: RootBotReply): { readonly text: string; readonly wordsFrom?: number } {
 	const { agentId, answer } = reply;
@@ -112,7 +107,7 @@ function replyText(reply: RootBotReply): { readonly text: string; readonly words
 	if (Buffer.byteLength(whole, "utf8") <= MAX_REPLY_BYTES) return { text: whole, wordsFrom: head.length };
 	const tail = `\n\n[The answer was cut at ${MAX_REPLY_BYTES / 1024} KiB; bot ${agentId}'s session holds it whole.]`;
 	const room = MAX_REPLY_BYTES - Buffer.byteLength(head, "utf8") - Buffer.byteLength(tail, "utf8");
-	return { text: `${head}${cutToBytes(answer, room)}${tail}`, wordsFrom: head.length };
+	return { text: `${head}${utf8PrefixByBytes(answer, Math.max(0, room))}${tail}`, wordsFrom: head.length };
 }
 
 /**
@@ -155,7 +150,7 @@ export function sendRootBotReply(
 		thirdParty: reply.thirdParty,
 		...(reply.worker !== undefined ? { worker: reply.worker } : {}),
 		...(wordsFrom !== undefined ? { wordsFrom } : {}),
-		...(isUsd(reply.meteredUsd) && reply.meteredUsd > 0 ? { meteredUsd: reply.meteredUsd } : {}),
+		...(isNonNegativeFinite(reply.meteredUsd) && reply.meteredUsd > 0 ? { meteredUsd: reply.meteredUsd } : {}),
 	};
 	const inbox = replyInbox(agentDir, now);
 	const result = readingReplies(inbox, reply.rootSessionId, warn, () =>
@@ -170,24 +165,17 @@ export function sendRootBotReply(
 	if (result.status === "full") throw new Error(result.reason);
 }
 
-function isUsd(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
-
-function isCount(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
 /** The envelope of a record this build reads; undefined for any other (a newer build's, which that build reads). */
 function replyEnvelope(entry: InboxEntry): ReplyEnvelope | undefined {
 	const value: unknown = entry.envelope;
 	if (!isPlainRecord(value) || value.v !== 1) return undefined;
 	const { agentId, hop, thirdParty, worker, wordsFrom, meteredUsd } = value;
 	if (typeof agentId !== "string" || entry.sender !== `bot:${agentId}`) return undefined;
-	if (!isCount(hop) || typeof thirdParty !== "boolean") return undefined;
+	if (!isNonNegativeSafeInteger(hop) || typeof thirdParty !== "boolean") return undefined;
 	if (worker !== undefined && (typeof worker !== "string" || worker.length === 0)) return undefined;
-	if (wordsFrom !== undefined && (!isCount(wordsFrom) || wordsFrom > entry.body.length)) return undefined;
-	if (meteredUsd !== undefined && !isUsd(meteredUsd)) return undefined;
+	if (wordsFrom !== undefined && (!isNonNegativeSafeInteger(wordsFrom) || wordsFrom > entry.body.length))
+		return undefined;
+	if (meteredUsd !== undefined && !isNonNegativeFinite(meteredUsd)) return undefined;
 	return {
 		v: 1,
 		agentId,
@@ -214,7 +202,7 @@ export function botReplyView(customType: string, content: unknown, details: unkn
 	if (reply.expired === true) return { kind: "expired", agentId: reply.agentId };
 	const { wordsFrom } = reply;
 	if (wordsFrom === undefined) return { kind: "unanswered", agentId: reply.agentId };
-	return isCount(wordsFrom) && wordsFrom <= content.length
+	return isNonNegativeSafeInteger(wordsFrom) && wordsFrom <= content.length
 		? { kind: "answered", agentId: reply.agentId, words: content.slice(wordsFrom) }
 		: undefined;
 }

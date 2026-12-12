@@ -10,10 +10,7 @@ import {
 	workerProjectSpecializationsDir,
 } from "../agent-paths.ts";
 import { isAgentIdentity } from "../orchestration/agent-resume.ts";
-import type {
-	SpecialistContextOwner,
-	SpecialistContextOwnership,
-} from "../orchestration/specialist-context-ownership.ts";
+import type { SpecialistContextOwner } from "../orchestration/specialist-context-ownership.ts";
 import { followedOrchestrationHome, type SessionHomes, sessionHomes } from "../orchestration-homes.ts";
 import {
 	currentSynchronousFileLockScope,
@@ -24,10 +21,12 @@ import {
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { requireBoundedTrimmedText } from "../util/bounded-value.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import type {
-	WorkerConversation,
-	WorkerConversationStore,
-	WorkerProjectContextReference,
+import {
+	projectConversation,
+	type WorkerConversation,
+	type WorkerConversationStore,
+	type WorkerProjectContextBinding,
+	type WorkerProjectContextReference,
 } from "./worker-conversation-store.ts";
 import { WorkerProjectSetupRecovery } from "./worker-project-setup-recovery.ts";
 import type { WorkerProjectAllocation, WorkerProjectPreparation } from "./worker-project-types.ts";
@@ -58,21 +57,21 @@ export type WorkerProjectAdmission =
  * only from a session of that home, and an entry naming a session another home holds is neither settled nor claimed.
  */
 export class WorkerProjectDirectory {
-	private readonly agentDir: string;
-	private readonly orchestrationHome: OrchestrationHome;
+	private readonly roots: SessionStorageRoots;
 	private readonly conversations: WorkerConversationStore;
+	private readonly recovery: WorkerProjectSetupRecovery;
 	private preparationScope?: { allocation: WorkerProjectAllocation; lock: SynchronousFileLockScope };
 
 	/** `roots` name the session's home: the directory is shared by every session of that home and by no other. */
 	constructor(roots: SessionStorageRoots, conversations: WorkerConversationStore) {
-		this.agentDir = roots.agentDir;
-		this.orchestrationHome = roots.orchestrationHome;
+		this.roots = roots;
 		this.conversations = conversations;
+		this.recovery = new WorkerProjectSetupRecovery(roots, conversations);
 	}
 
 	/** Whether the session is held by this directory's home among `homes`; one another home holds is never followed. */
 	private follows(homes: SessionHomes, sessionId: string): boolean {
-		return followedOrchestrationHome(homes, this.orchestrationHome, sessionId) !== undefined;
+		return followedOrchestrationHome(homes, this.roots.orchestrationHome, sessionId) !== undefined;
 	}
 
 	/** Whether every session the entry names (its allocating owner, its birth parent) is held by this home. */
@@ -83,19 +82,32 @@ export class WorkerProjectDirectory {
 		);
 	}
 
+	private inspectProjectContext(
+		reference: WorkerProjectContextReference,
+		specializationKey: string,
+	): WorkerProjectContextBinding {
+		const binding = this.conversations.getProjectContextBinding(projectConversation(this.roots, reference));
+		if (
+			!binding ||
+			binding.specializationKey !== specializationKey ||
+			binding.reference.parentSessionId !== reference.parentSessionId
+		)
+			throw new Error("Worker project specialization changed.");
+		return binding;
+	}
+
 	admit(input: {
 		specializationKey: string;
 		owner: SpecialistContextOwner;
 		independent: boolean;
-		isCompatible(reference: WorkerProjectContextReference, ownership: SpecialistContextOwnership): boolean;
+		isCompatible(binding: WorkerProjectContextBinding): boolean;
 	}): WorkerProjectAdmission {
-		const file = workerProjectSpecializationFile(this.orchestrationHome, input.specializationKey);
+		const file = workerProjectSpecializationFile(this.roots.orchestrationHome, input.specializationKey);
 		return withFileLockSync(file, () => {
 			const entries = readDirectoryEntries(file);
 			if (!input.independent) {
 				// The homes are listed once for every entry this admission judges.
-				const homes = sessionHomes(this.agentDir);
-				const recovery = new WorkerProjectSetupRecovery(this.agentDir, this.orchestrationHome, this.conversations);
+				const homes = sessionHomes(this.roots.agentDir);
 				for (const entry of [...entries]) {
 					if (!this.followsEntry(homes, entry)) continue;
 					try {
@@ -111,9 +123,9 @@ export class WorkerProjectDirectory {
 							else entries.splice(index, 1);
 							this.write(file, entries);
 						};
-						if (entry.reference) recovery.settle(allocation, entry.reference, publish);
+						if (entry.reference) this.recovery.settle(allocation, entry.reference, publish);
 						else if (entry.preparation !== undefined)
-							recovery.settleUnbound(allocation, entry.preparation, "owner_exit", () => publish(false));
+							this.recovery.settleUnbound(allocation, entry.preparation, "owner_exit", () => publish(false));
 					} catch {
 						return { kind: "unavailable", reason: "worker_project_setup_recovery_unavailable" };
 					}
@@ -127,22 +139,19 @@ export class WorkerProjectDirectory {
 						continue;
 					}
 					const reference = entry.reference!;
-					if (existsSync(orchestrationSessionDeletionFile(this.orchestrationHome, reference.parentSessionId)))
+					if (
+						existsSync(orchestrationSessionDeletionFile(this.roots.orchestrationHome, reference.parentSessionId))
+					)
 						continue;
 					try {
-						const ownership = this.conversations.inspectProjectContext(
-							this.agentDir,
-							this.orchestrationHome,
-							reference,
-							input.specializationKey,
-						);
+						const binding = this.inspectProjectContext(reference, input.specializationKey);
 						if (
-							ownership.state === "retired" ||
-							!this.follows(homes, ownership.claim.parentSessionId) ||
-							!input.isCompatible(reference, ownership)
+							binding.ownership.state === "retired" ||
+							!this.follows(homes, binding.ownership.claim.parentSessionId) ||
+							!input.isCompatible(binding)
 						)
 							continue;
-						if (ownership.state === "idle") idle.push(reference);
+						if (binding.ownership.state === "idle") idle.push(reference);
 						else busy = true;
 					} catch {
 						return { kind: "unavailable", reason: "worker_specialist_context_unavailable" };
@@ -153,10 +162,7 @@ export class WorkerProjectDirectory {
 					const reference = idle[0]!;
 					try {
 						const conversation = this.conversations.claimProjectContext({
-							agentDir: this.agentDir,
-							orchestrationHome: this.orchestrationHome,
-							resumeContext: reference.resumeContext,
-							expectedLogicalAgentId: reference.logicalAgentId,
+							...projectConversation(this.roots, reference),
 							owner: input.owner,
 							specializationKey: input.specializationKey,
 						});
@@ -182,7 +188,7 @@ export class WorkerProjectDirectory {
 		return this.withAllocation(allocation, (entry) => {
 			if (entry.reference || entry.phase !== "allocating")
 				throw new Error("Worker allocation is no longer preparing.");
-			const file = workerProjectSpecializationFile(this.orchestrationHome, allocation.specializationKey);
+			const file = workerProjectSpecializationFile(this.roots.orchestrationHome, allocation.specializationKey);
 			const lock = currentSynchronousFileLockScope(file);
 			if (!lock) throw new Error("Worker preparation lock is missing.");
 			this.preparationScope = { allocation: structuredClone(allocation), lock };
@@ -230,12 +236,7 @@ export class WorkerProjectDirectory {
 	publish(allocation: WorkerProjectAllocation): void {
 		this.updateAllocation(allocation, (entry) => {
 			if (!entry.reference) throw new Error("Worker allocation has no birth identity.");
-			const ownership = this.conversations.inspectProjectContext(
-				this.agentDir,
-				this.orchestrationHome,
-				entry.reference,
-				allocation.specializationKey,
-			);
+			const { ownership } = this.inspectProjectContext(entry.reference, allocation.specializationKey);
 			if (
 				ownership.state !== "busy" ||
 				ownership.claim.parentSessionId !== allocation.owner.parentSessionId ||
@@ -267,8 +268,7 @@ export class WorkerProjectDirectory {
 			sessionId = entry.reference.resumeContext.sessionId;
 			this.conversations.settleCancelledProjectSetup(
 				{
-					agentDir: this.agentDir,
-					orchestrationHome: this.orchestrationHome,
+					...this.roots,
 					reference: entry.reference,
 					...allocation,
 					withQuiescence,
@@ -283,12 +283,7 @@ export class WorkerProjectDirectory {
 		if (entry.reference || entry.phase !== "allocating")
 			throw new Error("Bound worker allocation requires reconciliation.");
 		if (entry.preparation === undefined) throw new Error("Worker preparation evidence is missing.");
-		new WorkerProjectSetupRecovery(this.agentDir, this.orchestrationHome, this.conversations).settleUnbound(
-			allocation,
-			entry.preparation,
-			"preparation_failed",
-			release,
-		);
+		this.recovery.settleUnbound(allocation, entry.preparation, "preparation_failed", release);
 	}
 
 	private settledSetupEntry(entry: DirectoryEntry, enrolled: boolean): DirectoryEntry | undefined {
@@ -308,7 +303,7 @@ export class WorkerProjectDirectory {
 		operation: (entry: DirectoryEntry, save: (next: DirectoryEntry | undefined) => void) => T,
 		borrowedScope?: SynchronousFileLockScope,
 	): T {
-		const file = workerProjectSpecializationFile(this.orchestrationHome, allocation.specializationKey);
+		const file = workerProjectSpecializationFile(this.roots.orchestrationHome, allocation.specializationKey);
 		return withFileLockSync(
 			file,
 			() => {

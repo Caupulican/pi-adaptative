@@ -13,7 +13,7 @@ import { Type } from "typebox";
 import type { CiAttemptIdentity } from "../events/host-event-contract.ts";
 import type { InterfaceText } from "../language/interface-text.ts";
 import { describeWatchCondition, type WatchCondition } from "../routines/watch-contract.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { hasOnlyKeys, isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 
 export const GITHUB_WATCH_SOURCE_TYPES = ["github_run", "ci", "release"] as const;
 
@@ -83,8 +83,7 @@ function matching(value: unknown, pattern: RegExp, label: string): string {
 export function parseGithubWatchSource(value: unknown): GithubWatchSource {
 	if (!isPlainRecord(value)) throw new TypeError("Watch source is invalid.");
 	if (value.type === "github_run" && hasOnlyKeys(value, ["type", "repo", "runId"])) {
-		if (typeof value.runId !== "number" || !Number.isSafeInteger(value.runId) || value.runId < 1)
-			throw new TypeError("Watch run id is invalid.");
+		if (!isPositiveSafeInteger(value.runId)) throw new TypeError("Watch run id is invalid.");
 		return { type: "github_run", repo: matching(value.repo, REPO_PATTERN, "repository"), runId: value.runId };
 	}
 	if (value.type === "ci" && hasOnlyKeys(value, ["type", "sha"]))
@@ -166,8 +165,7 @@ function parseJobUnread(value: unknown): GithubJobUnread {
 }
 
 function positiveInteger(value: unknown, label: string): number {
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
-		throw new TypeError(`Watch ${label} is invalid.`);
+	if (!isNonNegativeSafeInteger(value)) throw new TypeError(`Watch ${label} is invalid.`);
 	return value;
 }
 
@@ -218,7 +216,7 @@ export function boundedGithubWatchResult(result: GithubWatchResult): GithubWatch
 		result.failedJobUnread === undefined
 			? undefined
 			: { reason: result.failedJobUnread.reason, ...(unreadDetail === undefined ? {} : { detail: unreadDetail }) };
-	const url = result.url !== undefined && result.url.length <= MAX_RESULT_URL_CHARS ? result.url : undefined;
+	const url = result.url && result.url.length <= MAX_RESULT_URL_CHARS ? result.url : undefined;
 	return {
 		state: result.state,
 		status: cut(result.status, MAX_RESULT_TEXT_CHARS) ?? "unknown",

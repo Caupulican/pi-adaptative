@@ -1,10 +1,11 @@
-import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { getAgentDir } from "../config.ts";
 import { stateFile } from "../core/agent-paths.ts";
 import { OllamaRuntime } from "../core/models/local-runtime.ts";
 import { redactKnownSecrets } from "../core/security/secret-text.ts";
 import { writeFileAtomicSync } from "../core/util/atomic-file.ts";
+import { isSha256Hex } from "../core/util/value-guards.ts";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
 
 export async function runLfm3BlobImport(args: string[]): Promise<void> {
 	const values = new Map<string, string>();
@@ -19,7 +20,7 @@ export async function runLfm3BlobImport(args: string[]): Promise<void> {
 	const file = values.get("--file");
 	const digest = values.get("--sha256");
 	const rawSize = values.get("--size");
-	if (!file || !digest || !rawSize || !/^[1-9][0-9]*$/.test(rawSize) || !/^[0-9a-f]{64}$/.test(digest))
+	if (!file || !rawSize || !/^[1-9][0-9]*$/.test(rawSize) || !isSha256Hex(digest))
 		throw new Error("Usage: pi lfm3 import-blob --file PATH --sha256 LOWERCASE_HEX --size BYTES");
 	const size = Number(rawSize);
 	if (!Number.isSafeInteger(size)) throw new Error("Blob size exceeds safe integer range");
@@ -32,14 +33,10 @@ export async function runLfm3BlobImport(args: string[]): Promise<void> {
 	let outcome = "failed";
 	let failure: unknown;
 	try {
-		const status = await runtime.detect();
-		controller.signal.throwIfAborted();
-		if (status.serverUp)
-			throw new Error("An Ollama server is already running and its ownership cannot be established; stop it first");
-		if (status.binarySource !== "pi-owned") throw new Error("Pi-managed Ollama is not installed");
-		const started = await runtime.start({ retainForOperation: true });
-		controller.signal.throwIfAborted();
-		if (!started.started) throw new Error(`Ollama start: ${started.reason}`);
+		await runtime.startExclusiveOwned(controller.signal, {
+			running: "An Ollama server is already running and its ownership cannot be established; stop it first",
+			binary: "Pi-managed Ollama is not installed",
+		});
 		await runtime.importVerifiedBlob({
 			file: resolve(file),
 			sha256: digest,
@@ -72,7 +69,7 @@ export async function runLfm3BlobImport(args: string[]): Promise<void> {
 		try {
 			writeFileAtomicSync(
 				stateFile(agentDir, "lfm3-blob-import.json"),
-				`${JSON.stringify({ at: new Date().toISOString(), status: outcome, filePathSha256: createHash("sha256").update(resolve(file)).digest("hex"), sha256: digest, size, ...(failure ? { error: describe(failure) } : {}) })}\n`,
+				`${JSON.stringify({ at: new Date().toISOString(), status: outcome, filePathSha256: sha256Hex(resolve(file)), sha256: digest, size, ...(failure ? { error: describe(failure) } : {}) })}\n`,
 				{ mode: 0o600 },
 			);
 		} catch (error) {

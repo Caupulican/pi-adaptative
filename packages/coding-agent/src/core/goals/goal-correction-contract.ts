@@ -1,5 +1,5 @@
 /** Durable authority of one owner correction and the journal position that certifies its source. */
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger, isSha256Hex } from "../util/value-guards.ts";
 
 export interface GoalOwnerCorrection {
 	ownerEntryId: string;
@@ -23,11 +23,9 @@ export function isGoalOwnerCorrection(value: unknown): value is GoalOwnerCorrect
 		value.targetCompletionEntryId.trim().length > 0 &&
 		typeof value.objective === "string" &&
 		value.objective.trim().length > 0 &&
-		Number.isSafeInteger(value.revision) &&
-		Number(value.revision) > 0 &&
-		Number.isSafeInteger(value.targetCompletionRevision) &&
-		Number(value.targetCompletionRevision) >= 0 &&
-		Number(value.revision) === Number(value.targetCompletionRevision) + 1
+		isPositiveSafeInteger(value.revision) &&
+		isNonNegativeSafeInteger(value.targetCompletionRevision) &&
+		value.revision === value.targetCompletionRevision + 1
 	);
 }
 
@@ -45,10 +43,8 @@ export function isGoalObjectiveCursor(value: unknown): value is GoalObjectiveCur
 		isPlainRecord(value) &&
 		typeof value.createdAt === "string" &&
 		Number.isFinite(Date.parse(value.createdAt)) &&
-		Number.isSafeInteger(value.revision) &&
-		Number(value.revision) >= 0 &&
-		typeof value.definitionKey === "string" &&
-		/^[a-f0-9]{64}$/.test(value.definitionKey) &&
+		isNonNegativeSafeInteger(value.revision) &&
+		isSha256Hex(value.definitionKey) &&
 		typeof value.goalEntryId === "string" &&
 		value.goalEntryId.trim().length > 0 &&
 		(value.correctedOutcomeProof === undefined ||
@@ -56,6 +52,6 @@ export function isGoalObjectiveCursor(value: unknown): value is GoalObjectiveCur
 				value.correctedOutcomeProof.length > 0 &&
 				value.correctedOutcomeProof.length <= 256)) &&
 		(value.lastCorrection === undefined ||
-			(isGoalOwnerCorrection(value.lastCorrection) && value.lastCorrection.revision <= Number(value.revision)))
+			(isGoalOwnerCorrection(value.lastCorrection) && value.lastCorrection.revision <= value.revision))
 	);
 }

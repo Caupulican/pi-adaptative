@@ -1,6 +1,6 @@
 import type { ModelServiceTier, OpenAICodexCyberAccessProgram } from "../types.ts";
-import { isRecord } from "../utils/value-guards.ts";
-import { requestBoundedAccountJson } from "./account-request.ts";
+import { isRecord, trimmedString } from "../utils/value-guards.ts";
+import { AccountRequestError, requestBoundedAccountJson } from "./account-request.ts";
 import { buildOpenAICodexHeaders, DEFAULT_OPENAI_CODEX_BASE_URL } from "./openai-codex-auth.ts";
 
 export { OPENAI_CODEX_FEDRAMP_HEADER } from "./openai-codex-auth.ts";
@@ -37,21 +37,13 @@ export interface OpenAICodexAccountRequestOptions {
 	credentialHeaders?: Record<string, string>;
 }
 
-export class OpenAICodexAccountError extends Error {
-	readonly status?: number;
-	readonly retryAfterMs?: number;
-
-	constructor(message: string, status?: number, retryAfterMs?: number) {
-		super(message);
-		this.name = "OpenAICodexAccountError";
-		this.status = status;
-		this.retryAfterMs = retryAfterMs;
-	}
+export class OpenAICodexAccountError extends AccountRequestError {
+	override name = "OpenAICodexAccountError";
 }
 
 function requiredString(record: Record<string, unknown>, key: string): string {
-	const value = record[key];
-	if (typeof value !== "string" || value.length === 0) {
+	const value = optionalString(record, key);
+	if (value === undefined) {
 		throw new OpenAICodexAccountError(`OpenAI Codex account response has invalid ${key}`);
 	}
 	return value;
@@ -135,7 +127,7 @@ async function requestAccountJson(
 		fetch: options.fetch,
 		...(endpoint === "models" ? { maxResponseBytes: MAX_CODEX_MODEL_CATALOG_BYTES } : {}),
 		label: "OpenAI Codex account",
-		createError: (message, status, retryAfterMs) => new OpenAICodexAccountError(message, status, retryAfterMs),
+		errorType: OpenAICodexAccountError,
 	});
 }
 
@@ -267,9 +259,10 @@ function parseAccountModel(value: unknown): OpenAICodexAccountModel {
 	}
 	const defaultServiceTier = optionalString(value, "default_service_tier");
 	const availableAccessPrograms = parseAccessPrograms(value.available_access_programs);
+	const slug = requiredString(value, "slug");
 	return {
-		slug: requiredString(value, "slug"),
-		displayName: optionalString(value, "display_name") ?? requiredString(value, "slug"),
+		slug,
+		displayName: optionalString(value, "display_name") ?? slug,
 		visibility: requiredString(value, "visibility"),
 		supportedInApi,
 		priority: requiredInteger(value, "priority"),
@@ -368,10 +361,6 @@ function usageLimit(name: string, value: unknown): OpenAICodexUsageLimit | undef
 	};
 }
 
-function nonEmptyString(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
 const CREDIT_AMOUNT = /^\d{1,15}(?:\.\d{1,6})?$/;
 
 function spendControl(value: unknown): OpenAICodexSpendControl | undefined {
@@ -415,7 +404,7 @@ export async function getOpenAICodexUsage(options: OpenAICodexAccountRequestOpti
 	if (Array.isArray(json.additional_rate_limits)) {
 		for (const additional of json.additional_rate_limits) {
 			if (!isRecord(additional)) continue;
-			const name = nonEmptyString(additional.limit_name) ?? nonEmptyString(additional.metered_feature);
+			const name = trimmedString(additional.limit_name) ?? trimmedString(additional.metered_feature);
 			const limit = name ? usageLimit(name, additional.rate_limit) : undefined;
 			if (limit) limits.push(limit);
 		}
@@ -433,10 +422,11 @@ export async function getOpenAICodexUsage(options: OpenAICodexAccountRequestOpti
 		: undefined;
 	const spend = spendControl(json.spend_control);
 	const balance = isRecord(credits)
-		? (nonEmptyString(credits.balance) ?? finiteNumber(credits.balance)?.toString())
+		? (trimmedString(credits.balance) ?? finiteNumber(credits.balance)?.toString())
 		: undefined;
+	const planType = trimmedString(json.plan_type);
 	return {
-		...(nonEmptyString(json.plan_type) ? { planType: nonEmptyString(json.plan_type) } : {}),
+		...(planType ? { planType } : {}),
 		limits,
 		...(isRecord(credits) && typeof credits.has_credits === "boolean" && typeof credits.unlimited === "boolean"
 			? {

@@ -9,15 +9,14 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
 import { englishText, type InterfaceText, interfaceText } from "../language/interface-text.ts";
-import { isOrchestrationThinkingLevel } from "../orchestration/thinking-level-guard.ts";
-import { botStartModelStance } from "../orchestration/worker-model-pins.ts";
-import { BOT_MEMORY_BLOCK_SEPARATOR } from "./bot-chat-text.ts";
+import { withBotMemoryBlock } from "./bot-chat-text.ts";
 import { type BotCreationRequest, type BotToolPort, type CreatedBotView, MAX_BOTS_PER_LEADER } from "./bot-creation.ts";
 import type { BotMessageDirectory, BotOwnedStartOutcome } from "./bot-message-contract.ts";
 import { createBotMessageDirectory, createSessionScopedBotMessageDirectory } from "./bot-message-directory.ts";
 import { displayNameFor, suggestBotId } from "./bot-naming.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
 import { leaderOwnedBotRuntimeId } from "./bot-runtime-id.ts";
+import { botWorkerStart } from "./bot-worker-start.ts";
 import type { LeaderController } from "./leader-controller.ts";
 import type { DelegationRecord } from "./leader-delegation-ledger.ts";
 import {
@@ -166,10 +165,11 @@ export class BotLifecycleController {
 		const writable = bot.canWrite === true && envelope.leaderMayWrite && envelope.writePaths.length > 0;
 		// Named by the invocation: a repeated call names the same runtime, and the admission's replay key starts nothing new.
 		const preferredAgentId = leaderOwnedBotRuntimeId(invocationId, alias);
-		const memoryCtx = store.composeBotUnifiedMemoryContext(alias);
-		const instructions =
-			memoryCtx.promptBlock.length > 0 ? `${message}${BOT_MEMORY_BLOCK_SEPARATOR}${memoryCtx.promptBlock}` : message;
-		const stance = botStartModelStance(this.deps.getSettingsManager().getWorkerModelPinPolicy(), bot);
+		const instructions = withBotMemoryBlock(message, store.composeBotUnifiedMemoryContext(alias).promptBlock);
+		const start = botWorkerStart(this.deps.getSettingsManager().getWorkerModelPinPolicy(), {
+			...bot,
+			canWrite: writable,
+		});
 		// Bound before the start, as an owner's start is: the worker's first turn builds its bot tools from this binding, and
 		// one built before it would not know which bot it is. After a refused start the binding names a runtime that never
 		// existed, which reads everywhere as a bot that is not running.
@@ -182,20 +182,7 @@ export class BotLifecycleController {
 			instructions,
 			...(writable ? { writePaths: [...envelope.writePaths] } : {}),
 			messageReplayKey: `leader-owned-start:${invocationId}:${alias}`,
-			bot: {
-				...stance.flags,
-				...(bot.soul ? { botSoul: bot.soul } : {}),
-				...(bot.profileId ? { profileId: bot.profileId } : {}),
-				preferredAgentId,
-				authority: {
-					...(stance.ownModel ? { model: { provider: bot.provider, modelId: bot.modelId } } : {}),
-					...(bot.createdBy === "owner" ? { modelChosenBy: "owner" as const } : {}),
-					readOnly: !writable,
-					...(stance.ownModel && isOrchestrationThinkingLevel(bot.thinkingLevel)
-						? { thinkingLevel: bot.thinkingLevel }
-						: {}),
-				},
-			},
+			bot: { ...start, preferredAgentId },
 		});
 		if (!outcome.started)
 			return { handled: true, accepted: false, detail: `${alias} was not started: ${outcome.skipReason}.` };
@@ -244,6 +231,11 @@ export class BotLifecycleController {
 		);
 	}
 
+	private botWorkers(agentId: string, agents: readonly WorkerAgentView[]): WorkerAgentView[] {
+		const runtimes = new Set(this.botBindings.runtimes(agentId));
+		return agents.filter((agent) => runtimes.has(agent.agentId));
+	}
+
 	upsertPersistentBot(rawInput: UpsertPersistentBotInput): PersistentBotRecord {
 		const store = this.host.getBotTeamStore();
 		const agentId = normalizeBotOrTeamId(rawInput.agentId, "agentId");
@@ -273,9 +265,7 @@ export class BotLifecycleController {
 		if (
 			bindingChanged &&
 			this.host.hasWorkerState() &&
-			this.host
-				.listWorkerAgents()
-				.some((agent) => this.botBindings.runtimes(agentId).includes(agent.agentId) && agent.status !== "retired")
+			this.botWorkers(agentId, this.host.listWorkerAgents()).some((agent) => agent.status !== "retired")
 		)
 			throw new Error(
 				`Retire bot ${input.agentId} (/bot retire ${input.agentId}) before changing its model, profile, permissions, soul or leadership: its live worker keeps the grant and soul it started with, and only a new worker generation gets the new ones.`,
@@ -419,10 +409,7 @@ export class BotLifecycleController {
 			)
 				throw new Error(words.botLeadsOpenGoal(agentId));
 			this.host.assertBotDispatchIdle(agentId);
-			const runtimes = new Set(this.botBindings.runtimes(agentId));
-			const workers = this.host.hasWorkerState()
-				? this.host.listWorkerAgents().filter((agent) => runtimes.has(agent.agentId))
-				: [];
+			const workers = this.botWorkers(agentId, this.host.hasWorkerState() ? this.host.listWorkerAgents() : []);
 			if (
 				this.host.botSessions.isActive(agentId) ||
 				workers.some((agent) => agent.status !== "retired" && agent.activity !== "idle")
@@ -450,11 +437,10 @@ export class BotLifecycleController {
 			agentId = normalizeBotOrTeamId(agentId, "agentId");
 			const session = this.host.botSessions.interrupt(agentId);
 			sessionStopped = session.stopped;
-			const runtimes = new Set(this.botBindings.runtimes(agentId));
 			const agents = this.host.hasWorkerState() ? this.host.listWorkerAgents() : [];
-			const results = agents
-				.filter((agent) => runtimes.has(agent.agentId))
-				.map((agent) => this.host.interruptWorkerAgent(agent.agentId, undefined, { force: false }));
+			const results = this.botWorkers(agentId, agents).map((agent) =>
+				this.host.interruptWorkerAgent(agent.agentId, undefined, { force: false }),
+			);
 			// Stopping a leader stops the bots it owns: their work was its work. A bot is named once, in store order, and
 			// only when one of its runtimes was running and the halt reached it.
 			const stoppedBots: string[] = [];

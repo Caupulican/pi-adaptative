@@ -35,7 +35,7 @@ export interface SessionWorkStateInput {
 	readonly isAwaitingUser?: boolean;
 	readonly isBlocked?: boolean;
 	readonly isDone?: boolean;
-	readonly livenessFault?: boolean;
+	readonly isObjectiveActive?: boolean;
 	readonly epoch?: number;
 	readonly sessionId?: string;
 	readonly objectiveId?: string;
@@ -60,7 +60,23 @@ export interface SessionWorkState {
 export function deriveSessionWorkState(input: SessionWorkStateInput): SessionWorkState {
 	let phase: CanonicalWorkPhase = "idle";
 	let label = "Ready";
-	const livenessFault = Boolean(input.livenessFault);
+	const foregroundActive = Boolean(
+		input.isCompacting ||
+			input.isRetrying ||
+			input.isStreaming ||
+			input.isSystemOneEvaluating ||
+			input.isSemanticEvaluating ||
+			input.hasSubmissionLease ||
+			input.isRunActive ||
+			input.hasPendingContinuation,
+	);
+	const livenessFault = Boolean(
+		input.isObjectiveActive &&
+			!input.isAwaitingUser &&
+			!foregroundActive &&
+			!input.hasRunningWorker &&
+			!input.hasRunningTool,
+	);
 	let faultReason: string | undefined;
 
 	if (input.isAwaitingUser) {
@@ -108,20 +124,7 @@ export function deriveSessionWorkState(input: SessionWorkStateInput): SessionWor
 	const busy = phase !== "idle" && phase !== "waiting_user" && phase !== "blocked" && phase !== "done";
 
 	const foregroundBusy =
-		!input.isAwaitingUser &&
-		!input.isBlocked &&
-		!livenessFault &&
-		!input.isDone &&
-		Boolean(
-			input.isCompacting ||
-				input.isRetrying ||
-				input.isStreaming ||
-				input.isSystemOneEvaluating ||
-				input.isSemanticEvaluating ||
-				input.hasSubmissionLease ||
-				input.isRunActive ||
-				input.hasPendingContinuation,
-		);
+		!input.isAwaitingUser && !input.isBlocked && !livenessFault && !input.isDone && foregroundActive;
 
 	return {
 		phase,
@@ -143,6 +146,7 @@ export function deriveSessionWorkState(input: SessionWorkStateInput): SessionWor
 export interface SessionWorkerFacts {
 	/** A worker attempt holds a lease or runs, or a lane with no attempt of its own (research, review) is queued or running. */
 	readonly hasRunningWorker: boolean;
+	readonly hasRunningTool: boolean;
 	/** Busy as derived with no worker lane in flight: the foreground, a tool, an evaluation or a continuation holds it. */
 	readonly busyBesideWorkers: boolean;
 	/** The lanes in flight: none, only worker attempts suspended until a retry (`until`, the earliest), or any other work. */

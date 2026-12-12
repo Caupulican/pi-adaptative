@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -7,9 +6,10 @@ import type { OrchestrationHome, SessionStorageRoots } from "../../kernel/sessio
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { parseSessionEntries } from "../../kernel/session/session-manager.ts";
 import { FileSnapshotChangedError, readBoundedFile, readBoundedFileSync } from "../../kernel/storage/bounded-file.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { legacyBotSystemOneEvidenceDir } from "../bots/bot-home.ts";
 import { orchestrationHomeOfSession, sessionStorageRootsOfDir } from "../orchestration-homes.ts";
-import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { ignoreMissing, isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
 import {
 	type AccountingEvidenceGroup,
 	type AccountingSourceRevision,
@@ -58,7 +58,7 @@ function decodeBytes(bytes: Buffer): string {
 function matchesBytes(source: AccountingSourceRevision, bytes: Buffer, appendOnly = false): boolean {
 	return (
 		(appendOnly ? bytes.length >= source.size : bytes.length === source.size) &&
-		createHash("sha256").update(bytes.subarray(0, source.size)).digest("hex") === source.sha256
+		sha256Hex(bytes.subarray(0, source.size)) === source.sha256
 	);
 }
 
@@ -173,14 +173,9 @@ async function loadProjection(
 		): Promise<{ readonly size: number; readonly sha256: string } | undefined> => {
 			if (digestByPath.has(path)) return digestByPath.get(path);
 			const evidence = await readBoundedFile(path, MAX_ACCOUNTING_SOURCE_BYTES, "Accounting evidence").catch(
-				(error: unknown) => {
-					if (isMissingFileError(error)) return undefined;
-					throw error;
-				},
+				ignoreMissing,
 			);
-			const digest = evidence
-				? { size: evidence.length, sha256: createHash("sha256").update(evidence).digest("hex") }
-				: undefined;
+			const digest = evidence ? { size: evidence.length, sha256: sha256Hex(evidence) } : undefined;
 			digestByPath.set(path, digest);
 			return digest;
 		};
@@ -231,8 +226,7 @@ async function loadProjection(
 		}
 		return { projection, entries, versions };
 	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
+		return ignoreMissing(error);
 	}
 }
 
@@ -246,7 +240,7 @@ export async function readAccountingProjection(
 /** Small revision identity; consumers must not retain the bounded owner's projection payload. */
 export async function readAccountingRevision(sessionFile: string): Promise<string | undefined> {
 	const loaded = await loadProjection(sessionFile);
-	return loaded ? createHash("sha256").update(JSON.stringify(loaded.versions)).digest("hex") : undefined;
+	return loaded ? sha256Json(loaded.versions) : undefined;
 }
 
 export async function readProjectedSessionEntries(sessionFile: string): Promise<readonly SessionEntry[] | undefined> {
@@ -357,7 +351,7 @@ export async function reconcileSessionAccounting(
 	const publicationSources = revisions({
 		version: 1,
 		sessionId: header.id,
-		source: { path: sessionFile, size: raw.length, sha256: createHash("sha256").update(raw).digest("hex") },
+		source: { path: sessionFile, size: raw.length, sha256: sha256Hex(raw) },
 		createdAt: "",
 		groups,
 		workerSources,
@@ -397,7 +391,7 @@ export async function reconcileSessionAccounting(
 		version: 1,
 		sessionId: header.id,
 		createdAt: new Date().toISOString(),
-		source: { path: sessionFile, size: raw.length, sha256: createHash("sha256").update(raw).digest("hex") },
+		source: { path: sessionFile, size: raw.length, sha256: sha256Hex(raw) },
 		groups,
 		workerSources,
 		missingTranscripts,

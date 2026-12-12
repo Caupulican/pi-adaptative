@@ -17,7 +17,6 @@ export interface LongTermMemoryTriggerInput {
 	latestUserText: string;
 	goalState?: GoalState;
 	budget?: MemoryPromptBudget;
-	currentWorkCandidateCount?: number;
 }
 
 export interface LongTermMemoryTriggerDecision {
@@ -63,8 +62,7 @@ export function shouldQueryLongTermMemory(input: LongTermMemoryTriggerInput): Lo
 		return { shouldQuery: true, reason: "goal_continuation_missing_context" };
 	}
 
-	if (!substantial(text)) return { shouldQuery: false, reason: "short_or_grounded_turn" };
-	if ((input.currentWorkCandidateCount ?? 0) > 0 && input.budget?.compact) {
+	if ((activeGoal && input.budget?.compact) || !substantial(text)) {
 		return { shouldQuery: false, reason: "short_or_grounded_turn" };
 	}
 	return { shouldQuery: false, reason: "ordinary_work_turn" };

@@ -14,13 +14,3 @@ export function selectLiveScenarios(scenarios, requested) {
 	if (unknown.length) throw new Error(`Unknown live scenario IDs: ${unknown.join(", ")}`);
 	return requested.length ? scenarios.filter(({ id }) => requested.includes(id)) : scenarios;
 }
-
-/** The required `--out` directory of an export script; exit 2 with the script's name when it is absent. */
-export const requireOut = (tool) => {
-	const out = flag("out", undefined);
-	if (!out) {
-		console.error(`${tool}: --out <dir> is required.`);
-		process.exit(2);
-	}
-	return out;
-};

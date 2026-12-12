@@ -9,7 +9,6 @@ import {
 	continuousChatNodeFirstMessage,
 	continuousChatNodeKey,
 	continuousChatNodeMessageCount,
-	renderContinuousChatViewLine,
 } from "./continuous-chat-tree.ts";
 import {
 	type ContinuousChatViewEntry,
@@ -17,6 +16,7 @@ import {
 	type ContinuousChatViewState,
 	catchUpContinuousChatView,
 	createContinuousChatView,
+	entryForNode,
 	fitContinuousChatViewInBackground,
 	parseContinuousChatView,
 } from "./continuous-chat-view.ts";
@@ -38,16 +38,21 @@ export function viewFileName(kind: ContinuousChatViewKind): string {
 	return kind === "turn" ? TURN_VIEW_FILE : CAUSAL_VIEW_FILE;
 }
 
-/** The persisted view, or undefined when it was never written. Malformed content is corruption. */
+/** Only an empty log may have no view. A persisted partition cannot lead its log. */
 export async function readViewFile(
 	rootDir: string,
 	kind: ContinuousChatViewKind,
+	published: number,
 ): Promise<ContinuousChatViewState | undefined> {
 	const filePath = join(rootDir, viewFileName(kind));
 	const parsed = await readJsonFile(filePath, "persisted view");
-	if (parsed === undefined) return undefined;
+	if (parsed === undefined) {
+		if (published > 0) throw new ContinuousChatCorruptError(filePath, "Persisted view is missing");
+		return undefined;
+	}
 	const view = parseContinuousChatView(parsed, kind);
-	if (view === undefined) throw new ContinuousChatCorruptError(filePath, "Invalid persisted view");
+	if (view === undefined || view.totalMessages > published)
+		throw new ContinuousChatCorruptError(filePath, "Invalid persisted view");
 	return view;
 }
 
@@ -57,18 +62,6 @@ function serializeView(view: ContinuousChatViewState): string {
 
 export async function persistView(rootDir: string, kind: ContinuousChatViewKind, serialized: string): Promise<void> {
 	await writeDurableAtomic(join(rootDir, viewFileName(kind)), serialized);
-}
-
-/**
- * Advances a view one arriving leaf at a time to `expectedMessages`, then refreshes its lines against the current tree.
- * Only the arrivals commit a pending batch; the closing refresh is a background fit.
- */
-function catchUpView(
-	view: ContinuousChatViewState,
-	expectedMessages: number,
-	nodes: ReadonlyMap<string, ContinuousChatTreeNode>,
-): ContinuousChatViewState {
-	return catchUpContinuousChatView(view, expectedMessages, nodes);
 }
 
 /** Whether two views have the same partition and the same lines. Revisions are ignored, since a refresh bumps them. */
@@ -107,16 +100,9 @@ export async function loadContinuousChatViews(
 	const persisted: [boolean, boolean] = [true, true];
 	for (const index of [0, 1] as const) {
 		signal?.throwIfAborted();
-		const kind: ContinuousChatViewKind = index === 0 ? "turn" : "causal";
-		const filePath = join(port.rootDir, viewFileName(kind));
-		const stored = await readViewFile(port.rootDir, kind);
-		if (stored === undefined) {
-			if (expected > 0) throw new ContinuousChatCorruptError(filePath, "Persisted view is missing");
-			persisted[index] = false;
-			continue;
-		}
-		if (stored.totalMessages > expected) throw new ContinuousChatCorruptError(filePath, "Invalid persisted view");
-		views[index] = stored;
+		const stored = await readViewFile(port.rootDir, views[index].kind, expected);
+		if (stored === undefined) persisted[index] = false;
+		else views[index] = stored;
 	}
 	return settleContinuousChatViews(port, views, persisted, expected, signal);
 }
@@ -137,7 +123,10 @@ export async function settleContinuousChatViews(
 	const nodes = await presentContinuousChatNodes(port.readNode, coordinates, true, signal);
 	signal?.throwIfAborted();
 	// Each view is fitted on its own, as the reference fits its two views: the causal view never inherits a merge.
-	const settled: ViewPair = [catchUpView(views[0], expected, nodes), catchUpView(views[1], expected, nodes)];
+	const settled: ViewPair = [
+		catchUpContinuousChatView(views[0], expected, nodes),
+		catchUpContinuousChatView(views[1], expected, nodes),
+	];
 	for (const index of [0, 1] as const) {
 		signal?.throwIfAborted();
 		if (!persisted[index] || !sameLayout(views[index], settled[index])) {
@@ -188,8 +177,7 @@ export async function cutContinuousChatView(
 		if (first >= end) return;
 		const node = await readNode(coordinate);
 		if (node !== undefined && first + continuousChatNodeMessageCount(coordinate.level) <= end) {
-			const size = Buffer.byteLength(`${renderContinuousChatViewLine(node)}\n`, "utf8");
-			cut.push({ level: coordinate.level, ordinal: coordinate.ordinal, size });
+			cut.push(entryForNode(node));
 			return;
 		}
 		if (coordinate.level === 0) {

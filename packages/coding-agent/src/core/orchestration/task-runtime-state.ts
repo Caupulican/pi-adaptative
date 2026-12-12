@@ -316,8 +316,57 @@ export class DurableTaskRuntimeError extends Error {
 	}
 }
 
+export function requireAttempt(state: TaskRuntimeProjection, attemptId: string): AttemptRuntimeState {
+	const attempt = state.attempts[attemptId];
+	if (!attempt) throw new DurableTaskRuntimeError(`Unknown attempt '${attemptId}'.`);
+	return attempt;
+}
+
+export function requireTask(state: TaskRuntimeProjection, taskId: string): TaskRuntimeState {
+	const task = state.tasks[taskId];
+	if (!task) throw new DurableTaskRuntimeError(`Unknown task '${taskId}'.`);
+	return task;
+}
+
+export function requireObjective(state: TaskRuntimeProjection, objectiveId: string): ObjectiveRuntimeState {
+	const objective = state.objectives[objectiveId];
+	if (!objective) throw new DurableTaskRuntimeError(`Unknown objective '${objectiveId}'.`);
+	return objective;
+}
+
+export function terminalTaskStatus(status: TaskContract["status"]): boolean {
+	return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+const LEASED_OR_RUNNING = ["leased", "running"] as const;
+
+export function isLeasedOrRunningAttemptStatus(value: unknown): value is (typeof LEASED_OR_RUNNING)[number] {
+	return (LEASED_OR_RUNNING as readonly unknown[]).includes(value);
+}
+
+/** A suspended turn remains open, but cannot accept live work or bind a grant. */
+export const ACTIVE_WORKER_ATTEMPT_STATUSES: ReadonlySet<AttemptStatus> = new Set(["queued", ...LEASED_OR_RUNNING]);
+export const NONTERMINAL_WORKER_ATTEMPT_STATUSES: ReadonlySet<string> = new Set([
+	...ACTIVE_WORKER_ATTEMPT_STATUSES,
+	"suspended",
+]);
+
+/** Open past the queue, including suspension. A separate lease check determines execution ownership. */
+export function isInFlightAttemptStatus(status: string): boolean {
+	return status !== "queued" && NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(status);
+}
+
+const TERMINAL_ATTEMPT_STATUSES = new Set<AttemptStatus>([
+	"completed",
+	"partial",
+	"blocked",
+	"failed",
+	"cancelled",
+	"expired",
+]);
+
 export function terminalAttemptStatus(status: AttemptStatus): boolean {
-	return ["completed", "partial", "blocked", "failed", "cancelled", "expired"].includes(status);
+	return TERMINAL_ATTEMPT_STATUSES.has(status);
 }
 
 /**
@@ -376,7 +425,7 @@ export function assertCancellationGuard(
 	} else if (
 		attempt.modelTransfer?.commandId !== guard.transferCommandId ||
 		attempt.modelTransfer.status !== "requested" ||
-		(attempt.status !== "queued" && attempt.status !== "suspended")
+		!attemptAwaitsDispatch(attempt)
 	)
 		throw new DurableTaskRuntimeError("The parked model transfer source changed.");
 }

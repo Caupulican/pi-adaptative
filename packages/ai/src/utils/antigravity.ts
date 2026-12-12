@@ -1,5 +1,5 @@
 import { resolveCatalogPricing } from "../models.ts";
-import { requestBoundedAccountJson } from "../providers/account-request.ts";
+import { AccountRequestError, requestBoundedAccountJson } from "../providers/account-request.ts";
 import { ANTIGRAVITY_CLIENT_CONFIG } from "../providers/antigravity-client-config.generated.ts";
 import {
 	antigravityNamedVariant,
@@ -7,6 +7,7 @@ import {
 	isGemini4ArgonModel,
 } from "../providers/google-model-family.ts";
 import type { Model, ThinkingBudgets, ThinkingLevelMap } from "../types.ts";
+import { createOAuthRequestSignal } from "./oauth/request-signal.ts";
 import type { OAuthCredentials, ProviderRequestContext } from "./oauth/types.ts";
 import { isRecord } from "./value-guards.ts";
 
@@ -144,10 +145,10 @@ export async function antigravityRequest(
 			url: `${ANTIGRAVITY_ENDPOINT}/v1internal:${method}`,
 			headers: new Headers(antigravityHeaders(token)),
 			init: { method: "POST", body: JSON.stringify(body) },
-			signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
+			signal: createOAuthRequestSignal(signal),
 			label: `Antigravity ${method}`,
 			...(method === "fetchAvailableModels" ? { maxResponseBytes: MAX_ANTIGRAVITY_CATALOG_BYTES } : {}),
-			createError: (message, status, retryAfterMs) => Object.assign(new Error(message), { status, retryAfterMs }),
+			errorType: AccountRequestError,
 		}),
 	);
 }

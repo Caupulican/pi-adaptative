@@ -1,20 +1,19 @@
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import { PI_ORCHESTRATION_AGENT_ID_ENV } from "../process-identity.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import { type CollaborationJob, collaborationLaneId, type NewCollaborationJob } from "./job-record.ts";
 import { buildLaunchProfileFlags } from "./launch-profile.ts";
 
 function digest(value: unknown): string {
-	return createHash("sha256")
-		.update(
-			JSON.stringify(value, (_key, item: unknown) =>
-				item && typeof item === "object" && !Array.isArray(item)
-					? Object.fromEntries(Object.entries(item).sort(([left], [right]) => left.localeCompare(right)))
-					: item,
-			),
-		)
-		.digest("hex");
+	return sha256Hex(
+		JSON.stringify(value, (_key, item: unknown) =>
+			isRecordObject(item)
+				? Object.fromEntries(Object.entries(item).sort(([left], [right]) => left.localeCompare(right)))
+				: item,
+		),
+	);
 }
 
 /** Compare compiled execution semantics, not request ids or generated launch provenance. */

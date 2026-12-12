@@ -25,7 +25,8 @@ import { describeGithubWatchResult, parseGithubWatchWake } from "../../../core/w
 import type { CustomMessage } from "../../../kernel/index.ts";
 import { isModelFacingText, plainLabel } from "../../../presentation/plain-text.ts";
 import { getMarkdownTheme, theme } from "../../../presentation/theme-model.ts";
-import { renderTitleBadge } from "../../../presentation/tool-title.ts";
+import { beginNotice, noticeMarkdown } from "./expandable-markdown-message.ts";
+import { transcriptRowRevision } from "./transcript-pager.ts";
 
 /**
  * Component that renders a custom message entry from extensions.
@@ -69,14 +70,7 @@ export class CustomMessageComponent extends Container {
 	 */
 	get renderRevision(): number | undefined {
 		if (!this.usesExtensionRenderer || !this.customComponent) return this.revision;
-		const child = this.customComponent as Component & { renderRevision?: number };
-		// A plain `Container` reports its own counter, which is 0 until it changes: its extension child's
-		// rows could still be rewritten without us seeing it, so it is never cacheable here.
-		if (child instanceof Container) {
-			const prototype = Object.getPrototypeOf(child);
-			if (prototype === Container.prototype || !Object.hasOwn(prototype, "renderRevision")) return undefined;
-		}
-		const childRevision = child.renderRevision;
+		const childRevision = transcriptRowRevision(this.customComponent, "aggregate");
 		if (childRevision !== undefined) return (this.revision * 31 + childRevision) | 0;
 		// An extension component without a revision of its own is a black box: never cache its rows.
 		return undefined;
@@ -144,14 +138,6 @@ export class CustomMessageComponent extends Container {
 			}
 		}
 
-		// Default rendering uses our box
-		this.addChild(this.box);
-		this.box.clear();
-
-		// Default rendering: label + content
-		this.box.addChild(new Text(renderTitleBadge(theme, { label: plainLabel(this.message.customType) }), 0, 0));
-		this.box.addChild(new Spacer(1));
-
 		// Extract text content. A harness notice shows its headline; its model text (any fenced evidence) stays in the transcript.
 		let text: string;
 		const headline = harnessNoticeHeadline(this.message);
@@ -166,23 +152,14 @@ export class CustomMessageComponent extends Container {
 				.join("\n");
 		}
 
-		this.box.addChild(
-			new Markdown(
-				isModelFacingText(text) ? interfaceText().conversation.modelFacingDetails : text,
-				0,
-				0,
-				this.markdownTheme,
-				{
-					color: (text: string) => theme.fg("customMessageText", text),
-				},
-			),
+		this.renderNotice(
+			plainLabel(this.message.customType),
+			isModelFacingText(text) ? interfaceText().conversation.modelFacingDetails : text,
 		);
 	}
 
 	/** A bot's reply to the orchestrator's ask: who answered and its words, or that it gave none; never the model's framing. */
 	private renderBotReply(reply: BotReplyView): void {
-		this.addChild(this.box);
-		this.box.clear();
 		const text = interfaceText().conversation;
 		const agent = plainLabel(reply.agentId);
 		const label =
@@ -191,14 +168,13 @@ export class CustomMessageComponent extends Container {
 				: reply.kind === "unanswered"
 					? text.botAnsweredNothing(agent)
 					: text.botAnswerExpired(agent);
-		this.box.addChild(new Text(renderTitleBadge(theme, { label }), 0, 0));
-		if (reply.kind !== "answered") return;
-		this.box.addChild(new Spacer(1));
-		this.box.addChild(
-			new Markdown(reply.words, 0, 0, this.markdownTheme, {
-				color: (words: string) => theme.fg("customMessageText", words),
-			}),
-		);
+		this.renderNotice(label, reply.kind === "answered" ? reply.words : undefined);
+	}
+
+	private renderNotice(label: string, body?: string): void {
+		this.addChild(this.box);
+		beginNotice(this.box, label, body !== undefined);
+		if (body !== undefined) this.box.addChild(noticeMarkdown(body, this.markdownTheme));
 	}
 }
 

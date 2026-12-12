@@ -6,9 +6,9 @@ import { resolveProviderRequestAuthOptions } from "../kernel/provider-request-pl
 import { projectToolsForProvider } from "../kernel/provider-tool-projection.ts";
 import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import type { AgentTool } from "../kernel/types.ts";
-import { formatModelRouterModel } from "./model-router-controller.ts";
 import { HF_TRANSFORMERS_PROVIDER, OLLAMA_PROVIDER } from "./models/local-registration.ts";
 import { isLoopbackModelEndpoint, isPrivateNetworkModelEndpoint } from "./models/model-endpoint.ts";
+import { formatModelRef } from "./models/model-identity.ts";
 import type { RequestAuth } from "./request-auth.ts";
 
 export interface LocalPrefixWarmControllerDeps {
@@ -41,7 +41,7 @@ export class LocalPrefixWarmController {
 
 	schedule(model: Model<Api> | undefined): void {
 		if (!model || !isWarmableLocalModel(model)) return;
-		const modelKey = formatModelRouterModel(model);
+		const modelKey = formatModelRef(model);
 		if (this.completed.has(modelKey) || this.active?.modelKey === modelKey) return;
 		this.cancel();
 		const controller = new AbortController();

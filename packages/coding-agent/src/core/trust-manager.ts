@@ -6,10 +6,12 @@ import { stripBom } from "../utils/text.ts";
 import { stateFile } from "./agent-paths.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { acquireFileLockSync, LOW_LATENCY_FILE_LOCK_OPTIONS, writeFileAtomicSync } from "./util/atomic-file.ts";
+import { isRecordObject } from "./util/value-guards.ts";
 
 export type ProjectTrustDecision = boolean | null;
 
-type TrustFile = Record<string, boolean | null | undefined>;
+export const TRUST_FILE = "trust.json";
+type TrustFile = Record<string, ProjectTrustDecision | undefined>;
 
 const CONTEXT_FILE_NAMES = ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "GEMINI.md", "GEMINI.MD"];
 
@@ -17,10 +19,9 @@ function normalizeCwd(cwd: string): string {
 	return canonicalizePath(resolvePath(cwd));
 }
 
-function readTrustFile(path: string): TrustFile | undefined {
-	if (!existsSync(path)) {
-		return {};
-	}
+/** Only a new store may start empty. A failed read, including disappearance after the check, never does. */
+export function readTrustFile(path: string, missing?: TrustFile): TrustFile | undefined {
+	if (!existsSync(path)) return missing;
 
 	let parsed: unknown;
 	try {
@@ -29,7 +30,7 @@ function readTrustFile(path: string): TrustFile | undefined {
 		return undefined;
 	}
 
-	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+	if (!isRecordObject(parsed)) {
 		throw new Error(`Invalid trust store ${path}: expected an object`);
 	}
 
@@ -43,7 +44,7 @@ function readTrustFile(path: string): TrustFile | undefined {
 	return data;
 }
 
-function writeTrustFile(path: string, data: TrustFile): void {
+export function writeTrustFile(path: string, data: TrustFile): void {
 	const sorted: TrustFile = {};
 	for (const key of Object.keys(data).sort()) {
 		const value = data[key];
@@ -111,32 +112,23 @@ export class ProjectTrustStore {
 
 	constructor(agentDir: string, options?: { readOnly?: boolean }) {
 		// Machine-persisted trust decisions -- state/, not the agentDir root.
-		this.trustPath = stateFile(resolvePath(agentDir), "trust.json");
+		this.trustPath = stateFile(resolvePath(agentDir), TRUST_FILE);
 		this.readOnly = options?.readOnly ?? isWorkerSession();
 	}
 
 	get(cwd: string): ProjectTrustDecision {
-		if (this.readOnly) {
-			// Zero-footprint (worker session): a lock-free read -- no lockfile, no state dir ever
-			// created just from reading trust. Writers publish by atomic rename, so a worker sees either
-			// the prior or next complete generation and still fails malformed input safe to untrusted.
-			const data = readTrustFile(this.trustPath);
-			if (!data) return null;
-			const value = data[normalizeCwd(cwd)];
+		const read = () => {
+			const value = readTrustFile(this.trustPath)?.[normalizeCwd(cwd)];
 			return value === true || value === false ? value : null;
-		}
-		return withTrustFileLock(this.trustPath, () => {
-			const data = readTrustFile(this.trustPath);
-			if (!data) return null;
-			const value = data[normalizeCwd(cwd)];
-			return value === true || value === false ? value : null;
-		});
+		};
+		// Atomic publication lets workers read without creating a lockfile or state directory.
+		return this.readOnly ? read() : withTrustFileLock(this.trustPath, read);
 	}
 
 	set(cwd: string, decision: ProjectTrustDecision): void {
 		if (this.readOnly) return;
 		withTrustFileLock(this.trustPath, () => {
-			const data = readTrustFile(this.trustPath);
+			const data = readTrustFile(this.trustPath, {});
 			if (!data) return;
 			const key = normalizeCwd(cwd);
 			if (decision === null) {

@@ -1,14 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { readAgentToolPolicyDeniedError } from "../../kernel/index.ts";
 import type { WorkerDelegationRequest } from "../delegation/worker-delegation-request.ts";
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
-import { englishText, interfaceText } from "../language/interface-text.ts";
+import { englishText } from "../language/interface-text.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
 import type { RoutineCallFacts } from "../tool-capability-policy.ts";
-import type { NestedCallAdmission, NestedCallAdmitter } from "../tools/nested-tool-call.ts";
+import type { NestedCallAdmission } from "../tools/nested-tool-call.ts";
 import { type TurnAuthority, turnAuthorityCovers } from "../turn-origin.ts";
 import { hostTimeZone } from "./calendar-schedule.ts";
 import { type RoutineAwayHostFacts, routineAwayReadiness } from "./routine-away-readiness.ts";
@@ -20,13 +19,14 @@ import {
 	type RoutineIntakeOrigin,
 	RoutineIntakeRefusal,
 	type RoutineIntakeRefusalReason,
+	type RoutineOccurrence,
 	type RoutineScheduleInput,
 	routineEnded,
 	routineScheduleInputOf,
 	routineStartWindow,
 	routineZoneUnsupported,
 } from "./routine-contract.ts";
-import { latestOriginSettlements } from "./routine-origin-reach.ts";
+import { latestRoutineOriginLoss } from "./routine-origin-reach.ts";
 import { describeRoutineProgress, routineProgressLine } from "./routine-progress.ts";
 import { MAX_ARM_OWNER_SOURCES, type RoutineArmAuthority, routineWatchAuthority } from "./routine-provenance.ts";
 import type { RetiredRoutineRecord } from "./routine-retired.ts";
@@ -43,12 +43,12 @@ import {
 	type RoutineToolView,
 } from "./routine-tool.ts";
 import { ROUTINE_TOOL_NAME } from "./routine-tool-names.ts";
-import { isWatchSchedule, type WatchScheduleInput } from "./routine-watch-arming.ts";
-import { admitWatchCheck } from "./watch-check-admission.ts";
-import { describeWatchCondition, parseWatchCondition, type WatchCondition } from "./watch-contract.ts";
-import { routineWorkerAuthority, type WorkerWatchAuthority, watchCheckRefusal } from "./worker-watch-scope.ts";
+import { isWatchSchedule } from "./routine-watch-arming.ts";
+import { admitWatchCheck, spendWatchApproval, type WatchCheckAdmitter } from "./watch-check-admission.ts";
+import { describeWatchCondition, parseWatchCondition } from "./watch-contract.ts";
+import { routineWorkerAuthority, type WorkerWatchAuthority } from "./worker-watch-scope.ts";
 
-interface RoutineSessionDeps {
+interface RoutineSessionDeps extends WatchCheckAdmitter {
 	readonly store: RoutineStorePort;
 	readonly scheduler: RoutineSchedulerController;
 	awayHost(): RoutineAwayHostFacts;
@@ -59,16 +59,6 @@ interface RoutineSessionDeps {
 	invocationKey(callId: string): string;
 	/** The session ledger's current position; read only when an event routine is saved. */
 	eventAnchor(): RoutineEventAnchor;
-	/**
-	 * The session's admission of a watch condition, the one the monitor applies again at every evaluation: it returns the
-	 * condition in canonical form (a file's absolute path) or throws the reason the session (or, for a worker's watch, the
-	 * worker together with the session) may not watch it.
-	 */
-	admitWatch(condition: WatchCondition, worker?: WorkerWatchAuthority): WatchCondition;
-	/** The session gate's admission of a sub-call of the routine tool call being executed, as any call of its tool faces. */
-	admitSubCall: NestedCallAdmitter;
-	/** Whether the session's own tool surface holds a tool: a watch checks only with a tool its session could call. */
-	holdsTool(toolName: string): boolean;
 	/**
 	 * Owner sources recorded in the current run: the model's context holds every one of them while a tool call of the
 	 * run executes. Empty when the owner said nothing in it (a routine result, CI event or other host input opened it)
@@ -101,6 +91,7 @@ function summary(
 	routine: RoutineDefinitionView,
 	store: RoutineStorePort,
 	host: RoutineAwayHostFacts,
+	occurrences?: readonly RoutineOccurrence[],
 ): RoutineToolSummary {
 	const nowMs = host.now;
 	const unschedulable = routineZoneUnsupported(routine.schedule);
@@ -115,7 +106,8 @@ function summary(
 			: routineStartWindow(
 					routine,
 					routine.cursor,
-					store.listRoutineOccurrences({ routineId: routine.routineId, phases: ROUTINE_UNFINISHED_PHASES }),
+					occurrences ??
+						store.listRoutineOccurrences({ routineId: routine.routineId, phases: ROUTINE_UNFINISHED_PHASES }),
 				)?.opensAt;
 	return {
 		routineId: routine.routineId,
@@ -138,15 +130,12 @@ function summary(
 
 function view(routine: RoutineDefinitionView, store: RoutineStorePort, host: RoutineAwayHostFacts): RoutineToolView {
 	const progress = describeRoutineProgress(routineProgressLine(routine.progress), englishText().chat.routineProgress);
-	const originLoss = latestOriginSettlements(
-		store
-			.listRoutineOccurrences({ routineId: routine.routineId })
-			.filter((occurrence) => occurrence.definition.incarnationId === routine.incarnationId),
-	).get(routine.routineId);
+	const occurrences = store.listRoutineOccurrences({ routineId: routine.routineId });
+	const originLoss = latestRoutineOriginLoss(routine, occurrences);
 	// A watch runs no worker and a save of one takes no worker preferences, so an older watch's saved ones are not shown.
 	const preferences = routineRunsWorkers(routine.schedule) ? routine.executionSnapshot : undefined;
 	return {
-		...summary(routine, store, host),
+		...summary(routine, store, host, occurrences),
 		prompt: routine.prompt,
 		...(routine.lastSummary === undefined
 			? {}
@@ -453,14 +442,21 @@ export class RoutineSessionController implements RoutineToolPort {
 		const worker = prior && routineWorkerAuthority(prior);
 		let check: NestedCallAdmission | undefined;
 		if (toolCallId !== undefined && isWatchSchedule(input.schedule)) {
-			check = await this.admitWatchedCall(
-				toolCallId,
-				input.routineId,
-				input.schedule.condition,
-				prior,
-				worker,
+			const armed =
+				prior?.schedule.kind === "event" && prior.schedule.source === "watch" ? prior.schedule : undefined;
+			const admitted = await admitWatchCheck(
+				this.deps,
+				{
+					toolCallId,
+					parentToolName: ROUTINE_TOOL_NAME,
+					watchId: input.routineId,
+					condition: parseWatchCondition(input.schedule.condition),
+					...(worker ? { worker } : {}),
+					...(armed ? { armed: armed.condition } : {}),
+				},
 				signal,
 			);
+			check = admitted.check;
 		}
 		let persisted: RoutineToolView;
 		let replaced: RoutineDefinitionView | undefined;
@@ -485,82 +481,15 @@ export class RoutineSessionController implements RoutineToolPort {
 			check?.abandon();
 			throw error;
 		}
-		// The watch is saved: what its check's admission claimed is spent arming it.
-		return check ? this.spendArming(check, persisted, replaced) : persisted;
-	}
-
-	/**
-	 * Spends what a saved watch's check admission claimed (an owner approval is recorded as used). A spend that cannot be
-	 * recorded undoes the save (the created watch removed, an updated one restored to `replaced`), so nothing is armed
-	 * and no approval stays reusable while a watch it armed runs; the call is then refused as its check's would be. When
-	 * the undo fails too, the watch stays armed with its approval unrecorded: the result says so and the owner is warned.
-	 */
-	private spendArming(
-		check: NestedCallAdmission,
-		saved: RoutineToolView,
-		replaced: RoutineDefinitionView | undefined,
-	): RoutineToolView {
-		try {
-			check.consume();
-			return saved;
-		} catch (error) {
-			const cause = error instanceof Error ? error.message : String(error);
-			try {
-				this.deps.store.revertRoutineSave({
-					routineId: saved.routineId,
-					savedRevision: saved.revision,
-					...(replaced ? { prior: replaced } : {}),
-				});
-			} catch (revertError) {
-				const undo = revertError instanceof Error ? revertError.message : String(revertError);
-				harnessLog.warn("routines", "a watch stays armed with its approval unrecorded", () => ({
-					routineId: saved.routineId,
-					cause,
-					undo,
-				}));
-				this.deps.warnOwner(interfaceText().notices.watchArmedApprovalUnrecorded(saved.routineId, undo));
-				return {
-					...saved,
-					approvalUnrecorded: `Watch "${saved.routineId}" is armed, but the use of the owner's approval that admitted its check could not be recorded, and undoing the save failed (${undo}). The owner was warned; report it, and delete the watch if it should not run.`,
-				};
-			}
-			harnessLog.warn("routines", "a watch's save was undone: its approval's use could not be recorded", () => ({
-				routineId: saved.routineId,
-				cause,
-			}));
-			const denial = readAgentToolPolicyDeniedError(error);
-			if (denial)
-				throw watchCheckRefusal(saved.routineId, { reason: denial.message, correction: denial.correction });
-			throw error;
-		}
-	}
-
-	/**
-	 * A watched command or page is first the call its check would make, admitted by this session's gate as a sub-call of
-	 * the routine call that arms it (`watch-check-admission.ts`). An update that keeps the armed check is not asked again.
-	 */
-	private async admitWatchedCall(
-		toolCallId: string,
-		watchId: string,
-		condition: WatchScheduleInput["condition"],
-		prior: RoutineDefinitionView | undefined,
-		worker: WorkerWatchAuthority | undefined,
-		signal?: AbortSignal,
-	): Promise<NestedCallAdmission | undefined> {
-		const armed = prior?.schedule.kind === "event" && prior.schedule.source === "watch" ? prior.schedule : undefined;
-		const admitted = await admitWatchCheck(
-			this.deps,
-			{
-				toolCallId,
-				parentToolName: ROUTINE_TOOL_NAME,
-				watchId,
-				condition: parseWatchCondition(condition),
-				...(worker ? { worker } : {}),
-				...(armed ? { armed: armed.condition } : {}),
-			},
-			signal,
+		if (!check) return persisted;
+		const approvalUnrecorded = spendWatchApproval(check, persisted.routineId, "routine", this.deps, () =>
+			this.deps.store.revertRoutineSave({
+				routineId: persisted.routineId,
+				savedRevision: persisted.revision,
+				...(replaced ? { prior: replaced } : {}),
+			}),
 		);
-		return admitted.check;
+		return approvalUnrecorded ? { ...persisted, approvalUnrecorded } : persisted;
 	}
 
 	/** The worker authority a routine's runs use: the saved one when nothing it was captured from changed, else captured now. */

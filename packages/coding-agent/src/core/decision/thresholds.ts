@@ -120,6 +120,20 @@ export const COMPLETION_THRESHOLDS = Object.freeze({ outcomeMin: 0.7, defectMax:
 /** Knowledge admission and grounding: a fact enters the owner's knowledge at 0.9 or above. */
 export const KNOWLEDGE_FLOOR = 0.9;
 
+export function meetsKnowledgeFloor(value: number | undefined): boolean {
+	return typeof value === "number" && value >= KNOWLEDGE_FLOOR && value <= 1;
+}
+
+/** A knowledge boolean settles only with sufficient confidence. An uncertain match cannot authorize a new slot. */
+export function knowledgeBoolean(
+	probabilityTrue: number | undefined,
+	confidence: number | undefined,
+): boolean | undefined {
+	if (!meetsKnowledgeFloor(confidence)) return undefined;
+	if (meetsKnowledgeFloor(probabilityTrue)) return true;
+	return typeof probabilityTrue === "number" && probabilityTrue >= 0 && probabilityTrue <= 0.1 ? false : undefined;
+}
+
 /** What acting on a Choice option risks; the act probability rises with it. */
 export type ChoiceRisk = "reversible" | "route" | "consequential" | "authority" | "destructive";
 

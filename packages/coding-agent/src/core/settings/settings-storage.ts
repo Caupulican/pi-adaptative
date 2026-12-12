@@ -4,13 +4,13 @@
  * The manager owns the in-memory generation; the storage owns locking, atomic writes and the host-transition journal.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmdirSync, rmSync } from "fs";
+import { existsSync, readFileSync, rmdirSync, rmSync } from "fs";
 import { dirname, join } from "path";
 import { CONFIG_DIR_NAME, getProfilesDir } from "../../config.ts";
 import { withHostFileWrite } from "../../utils/host-write-transition.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { configFile, hostTransitionsFile } from "../agent-paths.ts";
-import { acquireFileLockSync, LOW_LATENCY_FILE_LOCK_OPTIONS, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { LOW_LATENCY_FILE_LOCK_OPTIONS, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { getDirectoryResourceProfileInfo } from "./settings-rules.ts";
 import type { DirectoryResourceProfileInfo, SettingsScope } from "./settings-schema.ts";
 
@@ -27,6 +27,10 @@ export interface SettingsStorage {
 	getProfilesDir?(): string;
 	/** Base directory used to resolve explicit ./ or ../ profile references. */
 	getProfileResolutionBaseDir?(): string;
+}
+
+function readSettings(path: string): string | undefined {
+	return existsSync(path) ? readFileSync(path, "utf8") : undefined;
 }
 
 export class FileSettingsStorage implements SettingsStorage {
@@ -69,11 +73,7 @@ export class FileSettingsStorage implements SettingsStorage {
 	}
 
 	readDirectoryResourceProfile(): string | undefined {
-		const path = this.directoryProfileInfo.path;
-		if (existsSync(path)) return readFileSync(path, "utf-8");
-		return existsSync(this.legacyDirectoryProfilePath)
-			? readFileSync(this.legacyDirectoryProfilePath, "utf-8")
-			: undefined;
+		return readSettings(this.directoryProfileInfo.path) ?? readSettings(this.legacyDirectoryProfilePath);
 	}
 
 	private removeMigratedDirectoryProfile(): void {
@@ -100,77 +100,55 @@ export class FileSettingsStorage implements SettingsStorage {
 				: scope === "project"
 					? this.projectSettingsPath
 					: this.directoryProfileInfo.path;
-		const dir = dirname(path);
-		const legacyPath = scope === "directoryProfile" ? this.legacyDirectoryProfilePath : undefined;
-
-		const releases: Array<() => void> = [];
-		let migratedLegacy = false;
-		try {
-			const legacyExists = legacyPath !== undefined && existsSync(legacyPath);
-			const canonicalExists = existsSync(path);
-			let currentPath = canonicalExists ? path : legacyExists ? (legacyPath ?? path) : path;
-			const fileExists = canonicalExists || legacyExists;
-
-			// Directory-profile locks always follow legacy -> canonical order, including a partial migration
-			// where both files exist. This keeps old and new SDK clients from deadlocking each other.
-			if (legacyPath && legacyExists) {
-				releases.push(acquireFileLockSync(legacyPath, LOW_LATENCY_FILE_LOCK_OPTIONS));
-			}
-			if (canonicalExists) releases.push(acquireFileLockSync(path, LOW_LATENCY_FILE_LOCK_OPTIONS));
-
-			// A legacy directory overlay can race another process that already knows the canonical path.
-			// Hold the legacy lock, then bind to the canonical lock before deriving the update.
-			if (legacyExists && !canonicalExists) {
-				if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-				releases.push(acquireFileLockSync(path, LOW_LATENCY_FILE_LOCK_OPTIONS));
-				if (existsSync(path)) currentPath = path;
-			}
-
-			const current = fileExists ? readFileSync(currentPath, "utf-8") : undefined;
-			const next = fn(current);
-			if (next !== undefined) {
-				// Only create directory when we actually need to write
-				if (!existsSync(dir)) {
-					mkdirSync(dir, { recursive: true });
-				}
-				if (releases.length === 0) {
-					releases.push(acquireFileLockSync(path, LOW_LATENCY_FILE_LOCK_OPTIONS));
-				}
-				withHostFileWrite(path, next, () => writeFileAtomicSync(path, next), this.hostTransitions);
-				migratedLegacy = legacyExists;
-			}
-		} finally {
-			for (const release of releases.reverse()) release();
-			if (migratedLegacy) this.removeMigratedDirectoryProfile();
+		const directory = scope === "directoryProfile";
+		const legacy = directory && existsSync(this.legacyDirectoryProfilePath);
+		// Keep absent reads side-effect free. A competing first writer must not be overwritten.
+		if (!legacy && !existsSync(path)) {
+			const next = fn(undefined);
+			if (next === undefined) return;
+			this.writeLocked(path, [path], () => {
+				if (existsSync(path) || (directory && existsSync(this.legacyDirectoryProfilePath)))
+					throw new Error("Settings appeared during initialization. Reload before writing.");
+				return next;
+			});
+			return;
 		}
+
+		// Legacy before canonical, including a partial migration where both files exist.
+		const written = this.writeLocked(path, legacy ? [this.legacyDirectoryProfilePath, path] : [path], () =>
+			fn(directory ? this.readDirectoryResourceProfile() : readSettings(path)),
+		);
+		if (written && legacy) this.removeMigratedDirectoryProfile();
 	}
+
 	updateGlobalSnapshot(fn: (snapshot: SettingsSnapshot) => string): void {
-		const releases: Array<() => void> = [];
-		try {
-			for (const path of [
+		this.writeLocked(
+			this.globalSettingsPath,
+			[
 				this.globalSettingsPath,
 				this.projectSettingsPath,
 				this.legacyDirectoryProfilePath,
 				this.directoryProfileInfo.path,
-			]) {
-				releases.push(acquireFileLockSync(path, LOW_LATENCY_FILE_LOCK_OPTIONS));
-			}
-			const read = (path: string) => (existsSync(path) ? readFileSync(path, "utf-8") : undefined);
-			const snapshot = {
-				global: read(this.globalSettingsPath),
-				project: read(this.projectSettingsPath),
-				directoryProfile: read(this.directoryProfileInfo.path) ?? read(this.legacyDirectoryProfilePath),
-			};
-			const next = fn(snapshot);
-			withHostFileWrite(
-				this.globalSettingsPath,
-				next,
-				() => writeFileAtomicSync(this.globalSettingsPath, next),
-				this.hostTransitions,
-			);
-		} finally {
-			for (const release of releases.reverse()) release();
-		}
+			],
+			() =>
+				fn({
+					global: readSettings(this.globalSettingsPath),
+					project: readSettings(this.projectSettingsPath),
+					directoryProfile: this.readDirectoryResourceProfile(),
+				}),
+		);
+	}
+
+	private writeLocked(path: string, locks: readonly string[], update: () => string | undefined): boolean {
+		const acquire = (index: number): boolean => {
+			if (index < locks.length)
+				return withFileLockSync(locks[index], () => acquire(index + 1), LOW_LATENCY_FILE_LOCK_OPTIONS);
+			const next = update();
+			if (next === undefined) return false;
+			withHostFileWrite(path, next, () => writeFileAtomicSync(path, next), this.hostTransitions);
+			return true;
+		};
+		return acquire(0);
 	}
 }
 

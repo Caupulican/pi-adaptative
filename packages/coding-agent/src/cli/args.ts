@@ -6,6 +6,7 @@ import type { ServiceTier } from "@caupulican/pi-ai";
 import chalk from "chalk";
 import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR } from "../config.ts";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
+import { exitProcess } from "../core/process-end-recorder.ts";
 import { isTerminalSessionMode, type TerminalSessionMode } from "../core/session-role.ts";
 import { isValidThinkingLevel, VALID_THINKING_LEVELS } from "../core/thinking-level.ts";
 import type { ThinkingLevel } from "../kernel/index.ts";
@@ -14,6 +15,12 @@ import { ACCOUNTING_RECONCILE_HELP, DECISIONS_HELP } from "./maintenance-command
 export type Mode = "text" | "json" | "rpc";
 
 export type AppMode = "interactive" | "print" | "json" | "rpc";
+
+/** File diagnostics include path context on stderr and record the underlying failure separately. */
+export function refuseInvocation(message: string, detail = message): never {
+	console.error(chalk.red(message));
+	return exitProcess(1, "refused", detail);
+}
 
 export function resolveAppMode(parsed: Args, stdinIsTTY: boolean | undefined): AppMode {
 	if (parsed.mode === "rpc") return "rpc";
@@ -84,6 +91,13 @@ const VALID_SERVICE_TIERS = ["auto", "default", "fast", "flex", "scale", "priori
 
 function isValidServiceTier(tier: string): tier is (typeof VALID_SERVICE_TIERS)[number] {
 	return (VALID_SERVICE_TIERS as readonly string[]).includes(tier);
+}
+
+function commaSeparatedNames(value: string): string[] {
+	return value
+		.split(",")
+		.map((name) => name.trim())
+		.filter(Boolean);
 }
 
 export function parseArgs(args: string[]): Args {
@@ -193,23 +207,11 @@ export function parseArgs(args: string[]): Args {
 		} else if (arg === "--no-builtin-tools" || arg === "-nbt") {
 			result.noBuiltinTools = true;
 		} else if ((arg === "--tools" || arg === "-t") && i + 1 < args.length) {
-			result.tools = args[++i]
-				.split(",")
-				.map((s) => s.trim())
-				.filter((name) => name.length > 0);
+			result.tools = commaSeparatedNames(args[++i]);
 		} else if ((arg === "--exclude-tools" || arg === "-xt") && i + 1 < args.length) {
-			result.excludeTools = args[++i]
-				.split(",")
-				.map((s) => s.trim())
-				.filter((name) => name.length > 0);
+			result.excludeTools = commaSeparatedNames(args[++i]);
 		} else if (arg === "--resource-profile" && i + 1 < args.length) {
-			result.resourceProfiles = [
-				...(result.resourceProfiles ?? []),
-				...args[++i]
-					.split(",")
-					.map((s) => s.trim())
-					.filter((name) => name.length > 0),
-			];
+			result.resourceProfiles = [...(result.resourceProfiles ?? []), ...commaSeparatedNames(args[++i])];
 		} else if (arg === "--resource-profile-json" && i + 1 < args.length) {
 			result.resourceProfileJson = [...(result.resourceProfileJson ?? []), args[++i]];
 		} else if (arg === "--orchestration-profile" && i + 1 < args.length) {

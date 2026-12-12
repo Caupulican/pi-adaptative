@@ -2,8 +2,10 @@
  * Records host-observed workspace evidence at physical execution boundaries. Completed writes and
  * operations with unknown effects have distinct representations throughout review and recovery.
  */
+
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { toPosixPath } from "../../kernel/utils/paths.ts";
 import type { OrchestrationHome } from "../agent-paths.ts";
 import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../autonomy/contracts.ts";
 import { hostFindingBlockerLine, uncertainWorkerMutationFinding } from "../autonomy/host-findings.ts";
@@ -14,6 +16,7 @@ import { STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
 import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime-state.ts";
 import { boundedText } from "../util/bounded-line.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import { readWorkerActionMutationProgress } from "./worker-action-journal.ts";
 import type { AppliedActionsReport } from "./worker-actions.ts";
 import {
@@ -38,14 +41,14 @@ function normalizeMutationPath(cwd: string, rawPath: string): string {
 	} catch {
 		// A write may create the file after this observation.
 	}
-	return path.relative(cwd, canonicalPath).split(path.sep).join("/");
+	return toPosixPath(path.relative(cwd, canonicalPath));
 }
 
 function writeTarget(cwd: string, toolName: string, args: unknown): string | undefined {
-	if ((toolName !== "write" && toolName !== "edit") || !args || typeof args !== "object" || Array.isArray(args)) {
+	if ((toolName !== "write" && toolName !== "edit") || !isRecordObject(args)) {
 		return undefined;
 	}
-	const rawPath = (args as Record<string, unknown>).path;
+	const rawPath = args.path;
 	if (typeof rawPath !== "string" || rawPath.length === 0) return undefined;
 	return normalizeMutationPath(cwd, rawPath);
 }

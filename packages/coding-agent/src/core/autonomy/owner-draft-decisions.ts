@@ -13,17 +13,11 @@ import {
 	OUTWARD_DRAFT_CUSTOM_TYPE,
 	OUTWARD_DRAFT_STATE_CUSTOM_TYPE,
 	type OutwardDraftStateRecord,
-	type OutwardDraftStateView,
 	outwardDraftStates,
 	outwardOperationsDigest,
 	ownerDraftView,
 } from "../agent-session-edge.ts";
-import type {
-	OwnerApprovalPolicy,
-	OwnerDecisionBy,
-	OwnerDraftDecisions,
-	OwnerDraftView,
-} from "../channels/owner-channel-types.ts";
+import type { OwnerDecisionBy, OwnerDraftDecisions } from "../channels/owner-channel-types.ts";
 import type { LiveRunOrigin } from "../turn-origin.ts";
 import type { EdgeOperation } from "./edge-policy.ts";
 import { ownerCallDigest } from "./owner-draft-rendering.ts";
@@ -38,28 +32,39 @@ export interface OwnerDraftDecisionDeps {
 	now?(): number;
 }
 
-function byRecord(by: OwnerDecisionBy): { channel: string; senderDigest: string; ref: string; eventDigest: string } {
-	return { channel: by.channel, senderDigest: by.senderDigest, ref: by.ref, eventDigest: by.eventDigest };
-}
-
 export function createOwnerDraftDecisions(deps: OwnerDraftDecisionDeps): OwnerDraftDecisions {
-	const states = (): OutwardDraftStateView[] => {
+	const states = () => {
 		const liveRun = deps.getLiveRun?.();
-		return outwardDraftStates(deps.getBranch(), liveRun?.origin.k === "owner-typed", {
+		const branch = deps.getBranch();
+		const nowMs = deps.now?.() ?? Date.now();
+		const drafts = outwardDraftStates(branch, liveRun?.origin.k === "owner-typed", {
 			...(liveRun ? { liveRun } : {}),
 			...(deps.isApprovalDeliveryPending
 				? { isApprovalDeliveryPending: (ref: string) => deps.isApprovalDeliveryPending?.(ref) === true }
 				: {}),
-			nowMs: deps.now?.() ?? Date.now(),
+			nowMs,
 		});
+		return { drafts, nowMs };
 	};
-	const find = (draftId: string) => states().find(({ record }) => record.id === draftId);
+	const decision = (id: string, by: OwnerDecisionBy) => {
+		const { drafts, nowMs } = states();
+		const draft = drafts.find(({ record }) => record.id === id);
+		const append = (answer: { state: "approved"; callDigest: string } | { state: "denied" }) => {
+			const { channel, senderDigest, ref, eventDigest } = by;
+			deps.appendCustomEntry(OUTWARD_DRAFT_STATE_CUSTOM_TYPE, {
+				version: 1,
+				id,
+				at: new Date(nowMs).toISOString(),
+				by: { channel, senderDigest, ref, eventDigest },
+				...answer,
+			} satisfies OutwardDraftStateRecord);
+		};
+		return { draft, append };
+	};
 	return {
-		drafts(): readonly OwnerDraftView[] {
-			return states().map(ownerDraftView);
-		},
-		approve(draftId, by, policy: OwnerApprovalPolicy) {
-			const draft = find(draftId);
+		drafts: () => states().drafts.map(ownerDraftView),
+		approve(draftId, by, policy) {
+			const { draft, append } = decision(draftId, by);
 			if (!draft) return "absent";
 			// An approval still active on an expired draft admits nothing (the edge reads `state`): the answer says so.
 			if (draft.unexpiredState === "approved" && draft.state === "expired") return "expired";
@@ -74,29 +79,14 @@ export function createOwnerDraftDecisions(deps: OwnerDraftDecisionDeps): OwnerDr
 			)
 				return "terminal-only";
 			if (draft.state === "expired") return "expired";
-			const approved: OutwardDraftStateRecord = {
-				version: 1,
-				id: record.id,
-				state: "approved",
-				at: new Date(deps.now?.() ?? Date.now()).toISOString(),
-				callDigest: record.callDigest,
-				by: byRecord(by),
-			};
-			deps.appendCustomEntry(OUTWARD_DRAFT_STATE_CUSTOM_TYPE, approved);
+			append({ state: "approved", callDigest: record.callDigest });
 			return "approved";
 		},
 		deny(draftId, by) {
-			const draft = find(draftId);
+			const { draft, append } = decision(draftId, by);
 			if (!draft) return "absent";
 			if (draft.state !== "pending" && draft.state !== "approved") return draft.state;
-			const denied: OutwardDraftStateRecord = {
-				version: 1,
-				id: draft.record.id,
-				state: "denied",
-				at: new Date(deps.now?.() ?? Date.now()).toISOString(),
-				by: byRecord(by),
-			};
-			deps.appendCustomEntry(OUTWARD_DRAFT_STATE_CUSTOM_TYPE, denied);
+			append({ state: "denied" });
 			return "denied";
 		},
 	};

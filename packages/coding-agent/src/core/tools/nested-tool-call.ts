@@ -10,6 +10,7 @@ import {
 } from "../../kernel/index.ts";
 import { prepareToolCallArguments, toolCallForm } from "../../kernel/tool-call-arguments.ts";
 import { type BoundToolInvocation, bindToolInvocation } from "../../kernel/tool-invocation-binding.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isCodeModeMutationTool, isCodeModeParallelDispatch, isCodeModeReadOnlyTool } from "../codemode/receipt.ts";
 import { projectToolData } from "../codemode/tool-data.ts";
 import { PATH_ALIAS_EXPANDER_SYMBOL, type PathAliasExpandableTool } from "../context/path-alias-tool-wrap.ts";
@@ -175,20 +176,16 @@ const errorOutcome = (message: string): NestedCallOutcome => ({
 	reason: message,
 });
 
-function describeError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 /** A thrown refusal is a guard answering before the operation; cancellation preserves abort reason; any other throw is failed. */
 function outcomeFromThrown(error: unknown, signal?: AbortSignal): NestedCallOutcome {
 	const denial = readAgentToolPolicyDeniedError(error);
 	if (denial) return refusedNestedOutcome(denial.message, denial.correction);
 	if (signal?.aborted) {
-		const abortMessage = signal.reason !== undefined ? describeError(signal.reason) : describeError(error);
+		const abortMessage = signal.reason !== undefined ? causeHeadline(signal.reason) : causeHeadline(error);
 		const reason = abortMessage || "aborted";
 		return { status: "error", text: `error: ${reason}`, reason, abortedReason: reason };
 	}
-	return errorOutcome(describeError(error));
+	return errorOutcome(causeHeadline(error));
 }
 
 /** Retain only bounded evidence from the policy-finalized result. A rewritten body loses its line mapping. */
@@ -318,7 +315,7 @@ export async function startNestedCall(
 	try {
 		args = validatedArguments(tool, id, rawArgs);
 	} catch (error) {
-		return { settled: errorOutcome(`invalid request: ${describeError(error)}`) };
+		return { settled: errorOutcome(`invalid request: ${causeHeadline(error)}`) };
 	}
 	let binding: BoundToolInvocation | undefined;
 	let admission: NestedCallAdmission | NestedCallRefusal;
@@ -338,7 +335,7 @@ export async function startNestedCall(
 	} catch (error) {
 		binding?.release();
 		if (signal?.aborted) return { settled: outcomeFromThrown(error, signal) };
-		return { settled: refusedNestedOutcome(`not admitted (${describeError(error)})`) };
+		return { settled: refusedNestedOutcome(`not admitted (${causeHeadline(error)})`) };
 	}
 	if (admission.kind === "refused") {
 		binding?.release();
@@ -369,7 +366,7 @@ export async function startNestedCall(
 	} catch (error) {
 		abandon();
 		if (signal?.aborted) return { settled: outcomeFromThrown(error, signal) };
-		return { settled: errorOutcome(`failed to prepare nested call: ${describeError(error)}`) };
+		return { settled: errorOutcome(`failed to prepare nested call: ${causeHeadline(error)}`) };
 	}
 	return {
 		args,
@@ -432,10 +429,10 @@ export async function startNestedCall(
 					finishedImages = content.filter((block): block is ImageContent => block.type === "image");
 				} catch (error) {
 					if (signal?.aborted) {
-						hookAborted = signal.reason !== undefined ? describeError(signal.reason) : describeError(error);
+						hookAborted = signal.reason !== undefined ? causeHeadline(signal.reason) : causeHeadline(error);
 					}
 					// The operation ran; a failed result hook is told, not turned into a different result.
-					hookNote = `\n[result hooks failed: ${describeError(error)}]`;
+					hookNote = `\n[result hooks failed: ${causeHeadline(error)}]`;
 				}
 				if (thrown) return thrown;
 				if (hookAborted !== undefined) {

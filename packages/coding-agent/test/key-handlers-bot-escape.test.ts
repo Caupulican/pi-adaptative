@@ -1,3 +1,4 @@
+import { Container } from "@caupulican/pi-tui";
 import { describe, expect, it, vi } from "vitest";
 import type { ActiveChatTarget } from "../src/core/delegation/persistent-bot-team-store.ts";
 import type { PersistentBotView } from "../src/core/delegation/persistent-bot-view-state.ts";
@@ -10,6 +11,7 @@ import {
 } from "../src/modes/interactive/interactive-event-controller.ts";
 import { type KeyHandlersHost, setupKeyHandlers } from "../src/modes/interactive/key-handlers.ts";
 import type { QueuedMessageController } from "../src/modes/interactive/queued-message-controller.ts";
+import { RuntimeStatusController } from "../src/modes/interactive/runtime-status-controller.ts";
 import type { SlashCommandController } from "../src/modes/interactive/slash-command-controller.ts";
 
 const rootTarget = { kind: "root" } as const;
@@ -320,18 +322,31 @@ describe("other editor gestures", () => {
 describe("interactive event escape ownership", () => {
 	it("leaves the installed handler in place across compaction and auto-retry events", async () => {
 		const { editor, host, pressEscape } = setup(rootTarget);
+		const ui = { requestRender: vi.fn() } as unknown as InteractiveEventPort["ui"];
+		const statusContainer = new Container();
+		const runtimeStatus = new RuntimeStatusController({
+			ui,
+			statusContainer,
+			activityLane: undefined,
+			hasHumanAudience: false,
+			isStreaming: () => host.session.isStreaming,
+			isThinkingHidden: () => false,
+		});
+		runtimeStatus.setWorkingIndicator({ frames: [] });
 		const port = {
 			defaultEditor: editor,
 			footer: { invalidate: vi.fn() },
-			ui: { requestRender: vi.fn() },
+			ui,
 			getSession: () => host.session,
 			getSettings: () => ({ getShowTerminalProgress: () => false }),
 			isInitialized: () => true,
-			runtimeStatus: { isWorkingVisible: false, stopWorkingLoader: vi.fn() },
+			runtimeStatus,
 			flushCompactionQueue: vi.fn(async () => {}),
 		} as unknown as InteractiveEventPort;
 		const controller = new InteractiveEventController(port);
 		await controller.handle({ type: "compaction_start", reason: "overflow" });
+		expect(statusContainer.children).toHaveLength(0);
+		expect(runtimeStatus.loadingAnimation).toBeUndefined();
 		expect(editor.onEscape).toBe(pressEscape);
 		await controller.handle({
 			type: "compaction_end",

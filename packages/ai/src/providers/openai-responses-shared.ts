@@ -15,13 +15,14 @@ import type {
 	ResponseStreamEvent,
 } from "openai/resources/responses/responses.js";
 import {
+	canReuseProviderInput,
 	countHistoryWork,
 	freezeOwnedJson,
 	historyWorkFallback,
 	providerMessagePrefix,
 	recordProviderInput,
 } from "../history-work.ts";
-import { INVALID_IMAGE_PLACEHOLDER, modelImageProjection, normalizeImageDataUrl } from "../image-support.ts";
+import { INVALID_IMAGE_PLACEHOLDER, normalizeImageDataUrl } from "../image-support.ts";
 import { calculateCost } from "../models.ts";
 import {
 	isToolSchemaSearchDetails,
@@ -39,6 +40,7 @@ import type {
 	Model,
 	ServiceTier,
 	StopReason,
+	StreamOptions,
 	TextContent,
 	TextSignatureV1,
 	ThinkingContent,
@@ -52,6 +54,7 @@ import { shortHash } from "../utils/hash.ts";
 import { parseStreamingJson, settleToolArguments, stageToolArguments } from "../utils/json-parse.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { createToolNameMap, type IndexedToolNameMap, type ToolNameMap } from "../utils/tool-names.ts";
+import { isNonNullObject, isRecord } from "../utils/value-guards.ts";
 import {
 	beginResponsesFork,
 	findResponsesPredecessor,
@@ -62,10 +65,6 @@ import {
 } from "./openai-responses-history.ts";
 import { commitSuccessfulAssistantParse } from "./provider-runtime.ts";
 import { joinTextContent, MessageTransformCursor } from "./transform-messages.ts";
-
-// =============================================================================
-// Utilities
-// =============================================================================
 
 const RESERVED_RESPONSES_TOOL_NAMES = new Set([
 	"api_tool",
@@ -127,14 +126,8 @@ export interface OpenAIResponsesStreamOptions {
 
 export interface ConvertResponsesToolsOptions {
 	strict?: boolean | null;
-	/** Omit the strict field for transports whose wire schema rejects it, such as the Grok CLI proxy. */
-	omitStrict?: boolean;
-	/**
-	 * Leave a union of object alternatives without a sibling `type: "object"`. The Grok transport reads an object node
-	 * that has a `type` but no `properties` as a free-form object and returns `{}` for the argument, so a tool whose
-	 * argument is a union (the routine tool's `schedule`) could never be called with it.
-	 */
-	unionWithoutObjectType?: boolean;
+	/** Grok CLI omits strict and reads object-typed unions without properties as empty objects. */
+	requestFormat?: ConvertResponsesMessagesOptions["requestFormat"];
 	toolNameMap?: ToolNameMap;
 }
 
@@ -225,12 +218,36 @@ export function applyOpenAIServiceTierPricing<TApi extends Api>(
 	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
 }
 
-// =============================================================================
-// Message conversion
-// =============================================================================
-
 export function buildResponsesInstructions(context: Context): string | undefined {
 	return context.systemPrompt ? sanitizeSurrogates(context.systemPrompt) : undefined;
+}
+
+export function buildResponsesInput(
+	model: Model<Api>,
+	context: Context,
+	options: StreamOptions | undefined,
+	providers: ReadonlySet<string>,
+	requestFormat?: ConvertResponsesMessagesOptions["requestFormat"],
+) {
+	const toolNameMap = createOpenAIResponsesToolNameMap(context.tools ?? []);
+	const declared = toolNameMap.checkpoint;
+	const reusable = canReuseProviderInput(context.messages, options?.onPayload);
+	const input = convertResponsesMessages(model, context, providers, {
+		requestFormat,
+		...(reusable ? { reuseAcceptedPrefix: true } : { toolNameMap }),
+	});
+	// History can allocate aliases for retired tools. Only declared names may decode the response.
+	toolNameMap.rewind(declared);
+	const instructions = requestFormat === "xai-cli" ? undefined : buildResponsesInstructions(context);
+	return {
+		toolNameMap,
+		prompt: { instructions, input, stream: true as const },
+		limits: {
+			...(options?.maxTokens ? { max_output_tokens: options.maxTokens } : {}),
+			...(options?.temperature !== undefined ? { temperature: options.temperature } : {}),
+		},
+		tools: context.tools?.length ? convertResponsesTools(context.tools, { requestFormat, toolNameMap }) : undefined,
+	};
 }
 
 export function convertResponsesMessages<TApi extends Api>(
@@ -315,8 +332,7 @@ export function convertResponsesMessages<TApi extends Api>(
 	};
 
 	const normalizeToolCallId = (id: string, _targetModel: Model<TApi>, source: AssistantMessage): string => {
-		if (!allowedToolCallProviders.has(model.provider)) return normalizeIdPart(id);
-		if (!id.includes("|")) return normalizeIdPart(id);
+		if (!allowedToolCallProviders.has(model.provider) || !id.includes("|")) return normalizeIdPart(id);
 		const [callId, itemId] = id.split("|");
 		const normalizedCallId = normalizeIdPart(callId);
 		const isForeignToolCall = source.provider !== model.provider || source.api !== model.api;
@@ -495,11 +511,10 @@ export function convertResponsesMessages<TApi extends Api>(
 			msgIndex++;
 		}
 	};
-	const projectImages = modelImageProjection(model);
 	const scratch: Message[] = [];
+	const append = frame.transform.appender(model, scratch, normalizeToolCallId);
 	for (let i = from; i < context.messages.length; i++) {
-		const message = withoutForeignThinking(context.messages[i]!, model);
-		frame.transform.append(projectImages ? projectImages(message) : message, model, scratch, normalizeToolCallId);
+		append(withoutForeignThinking(context.messages[i]!, model));
 		render(scratch, frame.output);
 		scratch.length = 0;
 		if (proof)
@@ -532,24 +547,19 @@ export function convertResponsesMessages<TApi extends Api>(
 	return result;
 }
 
-// =============================================================================
-// Tool conversion
-// =============================================================================
-
 const unionTypeFreeSchemas = new WeakMap<object, unknown>();
 
 /** The schema with `type` removed from every node that is a union (`anyOf`) of alternatives and declares no `properties` of its own. */
 function withoutUnionObjectType(schema: unknown): unknown {
 	if (Array.isArray(schema)) return schema.map(withoutUnionObjectType);
-	if (typeof schema !== "object" || schema === null) return schema;
+	if (!isNonNullObject(schema)) return schema;
 	const cached = unionTypeFreeSchemas.get(schema);
 	if (cached !== undefined) return cached;
-	const node = schema as Record<string, unknown>;
 	const result: Record<string, unknown> = {};
-	for (const key of Object.keys(node)) {
-		if (key === "type" && node.type === "object" && Array.isArray(node.anyOf) && node.properties === undefined)
+	for (const key of Object.keys(schema)) {
+		if (key === "type" && schema.type === "object" && Array.isArray(schema.anyOf) && schema.properties === undefined)
 			continue;
-		result[key] = withoutUnionObjectType(node[key]);
+		result[key] = withoutUnionObjectType(schema[key]);
 	}
 	unionTypeFreeSchemas.set(schema, result);
 	return result;
@@ -557,27 +567,22 @@ function withoutUnionObjectType(schema: unknown): unknown {
 
 export function convertResponsesTools(tools: Tool[], options?: ConvertResponsesToolsOptions): OpenAITool[] {
 	const strict = options?.strict === undefined ? false : options.strict;
+	const xai = options?.requestFormat === "xai-cli";
 	return tools.map((tool) => {
 		const converted: Extract<OpenAITool, { type: "function" }> = {
 			type: "function",
 			name: options?.toolNameMap?.toProviderName(tool.name) ?? tool.name,
 			description: tool.description,
-			parameters: (options?.unionWithoutObjectType === true
-				? withoutUnionObjectType(tool.parameters)
-				: tool.parameters) as any, // TypeBox already generates JSON Schema
+			parameters: (xai ? withoutUnionObjectType(tool.parameters) : tool.parameters) as any, // TypeBox already generates JSON Schema
 			strict,
 		};
-		if (options?.omitStrict === true) {
+		if (xai) {
 			// The installed Grok CLI omits this field, while the OpenAI SDK type requires it.
 			delete (converted as Partial<typeof converted>).strict;
 		}
 		return converted;
 	});
 }
-
-// =============================================================================
-// Stream processing
-// =============================================================================
 
 const REASONING_SUMMARY_DELIMITER_ONLY = /^<!--\s*-->$/;
 const REASONING_SUMMARY_EMPTY_HTML_COMMENT = /(?:\n\s*)*<!--\s*-->\s*$/;
@@ -610,8 +615,8 @@ export async function processResponsesStream<TApi extends Api>(
 		const args: unknown = typeof rawArguments === "string" ? parseStreamingJson(rawArguments) : rawArguments;
 		const details = {
 			kind: TOOL_SCHEMA_SEARCH_DETAILS_KIND,
-			...(args && typeof args === "object" && !Array.isArray(args) ? args : {}),
-			maxResults: args && typeof args === "object" && "maxResults" in args ? args.maxResults : 5,
+			...(isRecord(args) ? args : {}),
+			maxResults: isNonNullObject(args) && "maxResults" in args ? args.maxResults : 5,
 		};
 		const search = options?.toolSearch;
 		const tools =

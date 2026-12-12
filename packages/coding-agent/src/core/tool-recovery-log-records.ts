@@ -14,16 +14,11 @@ import {
 	type ToolExecutionFailureLogRecord,
 	type ToolRecoveryLogRecord,
 } from "./tool-recovery-records.ts";
-import { updatePersistedToolRecoveryStats } from "./tool-recovery-stats.ts";
-import { appendBoundedJsonLineSync, type BoundedJsonlLimits } from "./util/bounded-jsonl.ts";
+import { TOOL_RECOVERY_EVENT_LIMITS, updatePersistedToolRecoveryStats } from "./tool-recovery-stats.ts";
+import { appendBoundedJsonLineSync } from "./util/bounded-jsonl.ts";
 
 export const TOOL_RECOVERY_EVENT_LOG_FILE = "tool-recovery-events.jsonl";
 
-const TOOL_RECOVERY_EVENT_LIMITS: BoundedJsonlLimits = {
-	maxBytes: 4 * 1024 * 1024,
-	targetBytes: Math.floor(4 * 1024 * 1024 * 0.75),
-	maxRecords: 5_000,
-};
 const MAX_TELEMETRY_LIST_ITEMS = 50;
 const MAX_TELEMETRY_TEXT_CHARS = 256;
 

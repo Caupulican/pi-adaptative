@@ -1,5 +1,5 @@
 /** Grounds verification observations and manages the offline calibration lifecycle. */
-import { createHash } from "node:crypto";
+import { sha256Json, sha256Prefix } from "../../kernel/utils/sha256.ts";
 import { isSqliteBusy } from "../context/sqlite-database.ts";
 import { isNoulProbability } from "../decision/noul.ts";
 import { calibrateVerificationSideQuestions, type SideQuestionFixture } from "./evals/side-questions-calibration.ts";
@@ -74,7 +74,7 @@ export interface VerificationCalibrationPort {
 export type VerificationRollbackReason = "calibration_only_false_allow" | "post_promotion_regression";
 
 export function verificationObservationSplit(id: string): SideQuestionFixture["split"] {
-	const bucket = createHash("sha256").update(id).digest().readUInt32BE(0) % 10;
+	const bucket = sha256Prefix(id, 4) % 10;
 	return bucket < 7 ? "train" : "heldout";
 }
 
@@ -169,7 +169,7 @@ export function refreshVerificationCalibration(
 	if (comparable.some((entry) => similarWeights(entry.weights, fit.weights)))
 		return { status: "weights_unchanged", fit };
 	const { accuracy, falseAllowRate, falseRejectRate, deadlockRate } = fit.withWeights;
-	const id = createHash("sha256").update(JSON.stringify(fit.weights)).digest("hex");
+	const id = sha256Json(fit.weights);
 	const promoted = repository.promoteCalibration(
 		{
 			id,

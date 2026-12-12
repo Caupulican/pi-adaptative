@@ -37,6 +37,7 @@ import {
 	finishTextOrThinkingBlock,
 	markProviderTransportPreWire,
 	propagateProviderTransportGuard,
+	requireProviderApiKey,
 	terminateAssistantStreamWithError,
 	unwrapProviderRequestGuardError,
 	wrapProviderWireFetch,
@@ -69,14 +70,11 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {
-		const output = createOutput(model);
+		const output = createAssistantMessage(model);
 		const toolNameMap = createToolNameMap(context.tools ?? []);
 
 		try {
-			const apiKey = options?.apiKey;
-			if (!apiKey) {
-				throw new Error(`No API key for provider: ${model.provider}`);
-			}
+			const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 
 			// Intentionally per-request: avoids shared SDK mutable state across concurrent consumers.
 			const mistral = new Mistral({
@@ -141,10 +139,6 @@ export const streamSimpleMistral: StreamFunction<"mistral-conversations", Simple
 		} satisfies MistralOptions),
 	);
 };
-
-function createOutput(model: Model<"mistral-conversations">): AssistantMessage {
-	return createAssistantMessage(model);
-}
 
 const mistralHistoryIds = { create: createMistralToolCallIdNormalizer };
 

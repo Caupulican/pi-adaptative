@@ -1,6 +1,7 @@
 /** Bounded process-end records shared by native health and terminal-detachment journeys. */
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
+import { readBoundedTextFileSync } from "../../packages/coding-agent/src/core/util/bounded-file.ts";
 
 const MAX_RECORD_BYTES = 64 * 1024;
 const MAX_RECORD_COUNT = 100;
@@ -8,27 +9,7 @@ const MAX_RECORD_COUNT = 100;
 export function readProcessEndRecord(directory, name) {
 	const match = /^(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})-(\d{3})Z-(\d+)-(\d+)(\.routine)?\.txt$/.exec(name);
 	if (!match) throw new Error(`unclassifiable process-end record ${name}`);
-	const path = join(directory, name);
-	const initial = lstatSync(path);
-	if (!initial.isFile() || initial.isSymbolicLink()) throw new Error(`process-end record ${name} is not a regular file`);
-	const descriptor = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-	let text;
-	try {
-		const metadata = fstatSync(descriptor);
-		if (!metadata.isFile() || metadata.size > MAX_RECORD_BYTES)
-			throw new Error(`process-end record ${name} exceeds its regular-file size bound`);
-		const bytes = Buffer.alloc(MAX_RECORD_BYTES + 1);
-		let length = 0;
-		while (length < bytes.length) {
-			const count = readSync(descriptor, bytes, length, bytes.length - length, length);
-			if (count === 0) break;
-			length += count;
-		}
-		if (length > MAX_RECORD_BYTES) throw new Error(`process-end record ${name} grew past its size bound`);
-		text = bytes.subarray(0, length).toString("utf8");
-	} finally {
-		closeSync(descriptor);
-	}
+	const text = readBoundedTextFileSync(join(directory, name), MAX_RECORD_BYTES, `process-end record ${name}`);
 	const at = Date.parse(`${match[1]}:${match[2]}:${match[3]}.${match[4]}Z`);
 	const pid = Number(match[5]);
 	const sequence = Number(match[6]);

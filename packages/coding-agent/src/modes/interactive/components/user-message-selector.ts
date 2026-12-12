@@ -10,6 +10,7 @@ import {
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import { finishHistorySelector, SelectorListState } from "./selector-list.ts";
 
 interface UserMessageItem {
 	id: string; // Entry ID in the session
@@ -21,18 +22,17 @@ interface UserMessageItem {
  * Custom user message list component with selection
  */
 class UserMessageList implements Component {
-	private messages: UserMessageItem[] = [];
-	private selectedIndex: number = 0;
+	private readonly list = new SelectorListState<UserMessageItem>();
 	public onSelect?: (entryId: string) => void;
 	public onCancel?: () => void;
 	private maxVisible: number = 10; // Max messages visible
 
 	constructor(messages: UserMessageItem[], initialSelectedId?: string) {
 		// Store messages in chronological order (oldest to newest)
-		this.messages = messages;
+		this.list.items = messages;
 		const initialIndex = initialSelectedId ? messages.findIndex((message) => message.id === initialSelectedId) : -1;
 		// Start with selected message if provided, else default to the most recent
-		this.selectedIndex = initialIndex >= 0 ? initialIndex : Math.max(0, messages.length - 1);
+		this.list.selectedIndex = initialIndex >= 0 ? initialIndex : Math.max(0, messages.length - 1);
 	}
 
 	invalidate(): void {
@@ -42,23 +42,12 @@ class UserMessageList implements Component {
 	render(width: number): string[] {
 		const lines: string[] = [];
 
-		if (this.messages.length === 0) {
+		if (this.list.items.length === 0) {
 			lines.push(theme.fg("muted", interfaceText().selectors.userMessage.empty));
 			return lines;
 		}
 
-		// Calculate visible range with scrolling
-		const startIndex = Math.max(
-			0,
-			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), this.messages.length - this.maxVisible),
-		);
-		const endIndex = Math.min(startIndex + this.maxVisible, this.messages.length);
-
-		// Render visible messages (2 lines per message + blank line)
-		for (let i = startIndex; i < endIndex; i++) {
-			const message = this.messages[i];
-			const isSelected = i === this.selectedIndex;
-
+		const range = this.list.visitVisible(this.maxVisible, (message, i, isSelected) => {
 			// Normalize message to single line
 			const normalizedMessage = message.text.replace(/\n/g, " ").trim();
 
@@ -72,44 +61,24 @@ class UserMessageList implements Component {
 
 			// Second line: metadata (position in history)
 			const position = i + 1;
-			const metadata = interfaceText().selectors.userMessage.position(position, this.messages.length);
+			const metadata = interfaceText().selectors.userMessage.position(position, this.list.items.length);
 			const metadataLine = theme.fg("muted", metadata);
 			lines.push(metadataLine);
 			lines.push(""); // Blank line between messages
-		}
-
-		// Add scroll indicator if needed
-		if (startIndex > 0 || endIndex < this.messages.length) {
-			const scrollInfo = theme.fg("muted", `  (${this.selectedIndex + 1}/${this.messages.length})`);
-			lines.push(scrollInfo);
-		}
+		});
+		const scroll = this.list.getScrollText(range);
+		if (scroll) lines.push(scroll);
 
 		return lines;
 	}
 
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
-		// Up arrow - go to previous (older) message, wrap to bottom when at top
-		if (kb.matches(keyData, "tui.select.up")) {
-			this.selectedIndex = this.selectedIndex === 0 ? this.messages.length - 1 : this.selectedIndex - 1;
-		}
-		// Down arrow - go to next (newer) message, wrap to top when at bottom
-		else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = this.selectedIndex === this.messages.length - 1 ? 0 : this.selectedIndex + 1;
-		}
-		// Enter - select message and branch
-		else if (kb.matches(keyData, "tui.select.confirm")) {
-			const selected = this.messages[this.selectedIndex];
-			if (selected && this.onSelect) {
-				this.onSelect(selected.id);
-			}
-		}
-		// Escape - cancel
-		else if (kb.matches(keyData, "tui.select.cancel")) {
-			if (this.onCancel) {
-				this.onCancel();
-			}
-		}
+		if (this.list.handleNavigation(keyData, "wrap", kb)) return;
+		if (kb.matches(keyData, "tui.select.confirm")) {
+			const selected = this.list.selected;
+			if (selected) this.onSelect?.(selected.id);
+		} else if (kb.matches(keyData, "tui.select.cancel")) this.onCancel?.();
 	}
 }
 
@@ -143,14 +112,7 @@ export class UserMessageSelectorComponent extends Container {
 
 		this.addChild(this.messageList);
 
-		// Add bottom border
-		this.addChild(new Spacer(1));
-		this.addChild(new DynamicBorder());
-
-		// Auto-cancel if no messages
-		if (messages.length === 0) {
-			setTimeout(() => onCancel(), 100);
-		}
+		finishHistorySelector(this, messages.length, onCancel);
 	}
 
 	getMessageList(): UserMessageList {

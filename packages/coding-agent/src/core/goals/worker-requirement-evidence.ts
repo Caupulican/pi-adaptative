@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import type { SessionManager } from "../../kernel/node.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { WorkerClaim } from "../autonomy/contracts.ts";
 import {
 	currentWorkerLaneGenerations,
@@ -12,13 +12,11 @@ import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import { requirementKey } from "./goal-acceptance.ts";
 import { goalEvidenceHasRoom, MAX_GOAL_EVIDENCE } from "./goal-evidence-ledger.ts";
 import { getGoalStateRevision } from "./goal-lifecycle.ts";
-import { applyGoalEvent, type GoalState, isGoalUnfinishedStatus } from "./goal-state.ts";
+import { applyGoalEvent, type GoalState, isGoalUnfinishedStatus, MAX_GOAL_ID_LENGTH } from "./goal-state.ts";
 import { projectGoalRequirementRollup } from "./requirement-dependencies.ts";
 import { attachCurrentWorkerEvidence } from "./requirement-proof.ts";
 import { getLatestGoalStateSnapshot } from "./session-goal-state.ts";
 
-/** Mirrors the goal tool's bounds on one evidence entry and on the ledger. */
-const MAX_EVIDENCE_ID_LENGTH = 128;
 const MAX_EVIDENCE_SUMMARY_LENGTH = 600;
 
 export interface AcceptedWorkerEvidenceDeps {
@@ -55,15 +53,13 @@ export function readGoalProofState(source: WorkerProofSource): GoalState | undef
 /** One goal evidence id per (generation, requirement), so recording is idempotent. */
 export function acceptedWorkerEvidenceId(attemptId: string, requirementId: string): string {
 	const identity = JSON.stringify([attemptId, requirementId]);
-	return `worker:v2:${createHash("sha256").update(identity).digest("hex").slice(0, 32)}`;
+	return `worker:v2:${sha256Hex(identity).slice(0, 32)}`;
 }
 
 /** Older tuple concatenation is accepted only with the exact retained definition and lane. */
 function legacyWorkerEvidenceId(attemptId: string, requirementId: string): string {
 	const id = `worker:${attemptId}:${requirementId}`;
-	return id.length <= MAX_EVIDENCE_ID_LENGTH
-		? id
-		: `worker:${createHash("sha256").update(id).digest("hex").slice(0, 32)}`;
+	return id.length <= MAX_GOAL_ID_LENGTH ? id : `worker:${sha256Hex(id).slice(0, 32)}`;
 }
 
 /** A host measurement belongs to the latest attempt of its own task and its admitted definition. */

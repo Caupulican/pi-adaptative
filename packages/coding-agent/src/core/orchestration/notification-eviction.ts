@@ -6,10 +6,18 @@
 
 import { MAX_ORCHESTRATION_NOTIFICATIONS } from "./contracts.ts";
 import { assertRecordHasCapacity } from "./task-runtime-projection.ts";
-import type { NotificationRuntimeState, TaskRuntimeProjection } from "./task-runtime-state.ts";
+import {
+	DurableTaskRuntimeError,
+	type NotificationRuntimeState,
+	type TaskRuntimeProjection,
+} from "./task-runtime-state.ts";
+import { WORKER_TERMINAL_NOTIFICATION_PREFIX } from "./worker-terminal-notification.ts";
 
 export const APPROVAL_NOTIFICATION_PREFIX = "approval-requested:";
-export const WORKER_TERMINAL_NOTIFICATION_PREFIX = "worker-terminal:";
+
+export function approvalNotificationId(approvalId: string): string {
+	return APPROVAL_NOTIFICATION_PREFIX + approvalId;
+}
 
 /**
  * True when `notification` is delivered and neither a retained approval's `approval-requested:*`
@@ -47,20 +55,18 @@ function compareNotificationAge(left: NotificationRuntimeState, right: Notificat
 	return left.notificationId < right.notificationId ? -1 : left.notificationId > right.notificationId ? 1 : 0;
 }
 
-/** Pre-commit check for `DurableTaskRuntime`: allows admission when an unbound delivered notification can make room. */
-export function assertNotificationCapacity(
-	state: Pick<TaskRuntimeProjection, "approvals" | "attempts" | "notifications">,
+/** Called under the append lock or during replay, with the reducer's tracked notification map. */
+export function enqueuePendingNotification(
+	state: TaskRuntimeProjection,
+	notificationId: string,
+	objectiveId: string,
+	attemptId: string | undefined,
+	message: string,
+	createdAt: string,
 ): void {
-	if (Object.keys(state.notifications).length < MAX_ORCHESTRATION_NOTIFICATIONS) return;
-	if (Object.values(state.notifications).some((n) => isUnboundDeliveredNotification(state, n))) return;
-	assertRecordHasCapacity(state.notifications, MAX_ORCHESTRATION_NOTIFICATIONS, "notification");
-}
-
-/** Reducer-side eviction before inserting a new notification into the hot projection. */
-export function ensureNotificationCapacity(
-	state: Pick<TaskRuntimeProjection, "approvals" | "attempts">,
-	notifications: Record<string, NotificationRuntimeState>,
-): void {
+	const notifications = state.notifications as Record<string, NotificationRuntimeState>;
+	if (notifications[notificationId])
+		throw new DurableTaskRuntimeError(`Notification '${notificationId}' already exists.`);
 	const overflow = Object.keys(notifications).length - MAX_ORCHESTRATION_NOTIFICATIONS + 1;
 	if (overflow > 0) {
 		const evictable = Object.values(notifications)
@@ -71,4 +77,12 @@ export function ensureNotificationCapacity(
 		}
 	}
 	assertRecordHasCapacity(notifications, MAX_ORCHESTRATION_NOTIFICATIONS, "notification");
+	notifications[notificationId] = {
+		notificationId,
+		objectiveId,
+		...(attemptId ? { attemptId } : {}),
+		status: "pending",
+		message,
+		createdAt,
+	};
 }

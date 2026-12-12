@@ -62,7 +62,7 @@ function defaultShellCommandDialect(): ShellCommandDialect {
 	return "posix";
 }
 
-function hasWindowsPathPrefix(value: string): boolean {
+export function hasWindowsPathPrefix(value: string): boolean {
 	return /^[A-Za-z]:/u.test(value) || value.startsWith("\\\\");
 }
 
@@ -776,27 +776,22 @@ export function parseShellCompound(
 	};
 	const command = (depth: number): ShellCompoundNode | string | undefined => {
 		const token = tokens[index]!;
-		if (token.kind === "operator") {
+		const word = reserved(token);
+		if (token.kind === "operator" || word === "{") {
 			if (token.value === "((") return "it runs an arithmetic command ((...)), which can assign variables";
-			if (token.value !== "(") return `it has ${token.value} where a command starts`;
+			if (token.value !== "(" && word !== "{") return `it has ${token.value} where a command starts`;
+			const subshell = token.value === "(";
+			const closer = subshell ? ")" : "}";
 			index++;
-			const body = list(new Set([")"]), depth + 1);
+			const body = list(new Set([closer]), depth + 1);
 			if (typeof body === "string") return body;
 			index++;
-			return closed(")", (redirections) => ({ kind: "group", subshell: true, body, redirections }));
+			return closed(closer, (redirections) => ({ kind: "group", subshell, body, redirections }));
 		}
-		const word = reserved(token);
 		switch (word) {
 			case "!":
 				index++;
 				return undefined;
-			case "{": {
-				index++;
-				const body = list(new Set(["}"]), depth + 1);
-				if (typeof body === "string") return body;
-				index++;
-				return closed("}", (redirections) => ({ kind: "group", subshell: false, body, redirections }));
-			}
 			case "if": {
 				index++;
 				const lists: ShellCompoundNode[][] = [];

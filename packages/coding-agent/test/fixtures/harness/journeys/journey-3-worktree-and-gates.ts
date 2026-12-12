@@ -22,6 +22,7 @@ import {
 	WIN32_TRANSIENT_RETRY_MAX_MS,
 	WIN32_TRANSIENT_RETRY_MIN_MS,
 } from "../../../../src/core/util/win32-transient-fs.ts";
+import { syncStorePaths } from "../../../../src/core/worktree-sync/store.ts";
 import { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import type { ScriptedRequest, ScriptStep } from "../scripted-provider.ts";
 import { calls, createBarrier, phasedReply, text } from "../scripted-provider.ts";
@@ -446,6 +447,13 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 			],
 			(request) => {
 				assertBatchOk(request, "land-rootwork");
+				const events = String(world.io.readFileSync(syncStorePaths(projectPath(".git")).eventsFile, "utf8"));
+				const completions = events
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line))
+					.filter((entry) => entry.laneKey === "rootwork" && entry.event === "sync_completed");
+				expect(completions).toMatchObject([{ autoContinued: 0 }]);
 				const landed = latestBatchResults(request).find((result) => result.text.includes("LANDED"));
 				if (!landed?.text.includes("LANDED: epoch 2")) {
 					throw new Error(

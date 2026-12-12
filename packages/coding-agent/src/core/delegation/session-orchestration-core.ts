@@ -6,8 +6,7 @@
  */
 
 import type { SessionManager } from "../../kernel/node.ts";
-import { type OrchestrationHome, orchestrationEventStoreDir } from "../agent-paths.ts";
-import type { GoalState } from "../goals/goal-state.ts";
+import type { OrchestrationHome } from "../agent-paths.ts";
 import { goalSourcePosition } from "../goals/session-goal-correction.ts";
 import { assertGoalIdentityUnambiguous } from "../goals/session-goal-state.ts";
 import { OrchestrationEventStore } from "../orchestration/event-store.ts";
@@ -16,53 +15,59 @@ import type { TimerSource } from "../util/timer-port.ts";
 import { WorkerLifecycle } from "./worker-lifecycle.ts";
 import { accessExistingWorkerStore } from "./worker-receipt-delivery.ts";
 
-export interface SessionOrchestrationCore {
-	readonly store: OrchestrationEventStore;
-	readonly lifecycle: WorkerLifecycle;
-}
-
-export interface SessionOrchestrationCoreOptions {
+interface SessionOrchestrationCoreOptions {
 	readonly orchestrationHome: OrchestrationHome;
 	readonly sessionId: string;
 	readonly timers: TimerSource;
-	readonly assertGoalIdentity?: (goal: GoalState | string) => void;
 	readonly identitySource?: SessionManager;
 }
 
-export function openSessionOrchestrationCore(options: SessionOrchestrationCoreOptions): SessionOrchestrationCore {
-	// The retry ladder persists its deadline on the orchestration clock; the runtime rechecks it on the same clock, and the
-	// store stamps every event on it too, because the reducer compares a start's event time with that deadline.
-	const orchestrationClock = options.timers.port("orchestration");
+/** The store and retry ladder must stamp events and compare deadlines on the same clock. */
+export function openSessionTaskStore({
+	orchestrationHome,
+	sessionId,
+	timers,
+	identitySource,
+}: SessionOrchestrationCoreOptions) {
+	const clock = timers.port("orchestration");
+	const now = () => clock.now();
 	const store = new OrchestrationEventStore({
-		orchestrationHome: options.orchestrationHome,
-		sessionId: options.sessionId,
-		now: () => new Date(orchestrationClock.now()).toISOString(),
-		sleepSync: (delayMs) => options.timers.sleepSync(delayMs),
+		orchestrationHome,
+		sessionId,
+		now: () => new Date(now()).toISOString(),
+		sleepSync: (delayMs) => timers.sleepSync(delayMs),
 	});
-	const lifecycle = new WorkerLifecycle({
-		orchestrationHome: options.orchestrationHome,
-		sessionId: options.sessionId,
-		store,
-		goalSourcePosition: options.identitySource
-			? (goal) => goalSourcePosition(options.identitySource!, goal)
-			: undefined,
-		assertGoalIdentity:
-			options.assertGoalIdentity ??
-			(options.identitySource ? (goal) => assertGoalIdentityUnambiguous(options.identitySource!, goal) : undefined),
-		now: () => orchestrationClock.now(),
-	});
-	return { store, lifecycle };
+	return { orchestrationHome, sessionId, identitySource, store, now };
 }
 
-/** Cold durable access shares the same store later adopted by the complete worker composition. */
+export function openSessionOrchestrationCore({ identitySource, ...options }: ReturnType<typeof openSessionTaskStore>) {
+	const lifecycle = new WorkerLifecycle({
+		...options,
+		goalSourcePosition: identitySource ? (goal) => goalSourcePosition(identitySource, goal) : undefined,
+		assertGoalIdentity: identitySource ? (goal) => assertGoalIdentityUnambiguous(identitySource, goal) : undefined,
+	});
+	return { store: options.store, now: options.now, lifecycle };
+}
+
+export type SessionOrchestrationCore = ReturnType<typeof openSessionOrchestrationCore>;
+
+/** A cold subscriber can bind to the store without replaying the journal or starting workers. */
 export class SessionOrchestrationCoreCache {
+	private binding?: ReturnType<typeof openSessionTaskStore>;
 	private core?: SessionOrchestrationCore;
 	private readonly options: () => SessionOrchestrationCoreOptions;
 	constructor(options: () => SessionOrchestrationCoreOptions) {
 		this.options = options;
 	}
+	private get taskStore() {
+		this.binding ??= openSessionTaskStore(this.options());
+		return this.binding;
+	}
+	get store(): OrchestrationEventStore {
+		return this.taskStore.store;
+	}
 	get(): SessionOrchestrationCore {
-		this.core ??= openSessionOrchestrationCore(this.options());
+		this.core ??= openSessionOrchestrationCore(this.taskStore);
 		return this.core;
 	}
 	peek(): SessionOrchestrationCore | undefined {
@@ -70,18 +75,14 @@ export class SessionOrchestrationCoreCache {
 	}
 	existing(): SessionOrchestrationCore | undefined {
 		if (this.core) return this.core;
-		const options = this.options();
-		if (
-			!accessExistingWorkerStore(
-				() => orchestrationEventStoreDir(options.orchestrationHome, options.sessionId),
-				undefined,
-				(message) => {
-					throw new Error(message);
-				},
-			)
-		)
-			return undefined;
-		return this.get();
+		const exists = accessExistingWorkerStore(
+			() => this.store.rootDir,
+			undefined,
+			(message) => {
+				throw new Error(message);
+			},
+		);
+		return exists ? this.get() : undefined;
 	}
 	hasGoalObjective(goalId: string): boolean {
 		return Boolean(this.existing()?.lifecycle.getTaskRuntimeSnapshot().objectives[goalObjectiveId(goalId)]);

@@ -1,9 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { TSchema } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { createExecutionContext, type ExecutionAttachment, type ExecutionContext } from "../../kernel/utils/paths.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
 import { isPathWithinEnvelope } from "../autonomy/envelope-enforcement.ts";
 import { nativeParallelDispatchMetadata } from "../codemode/receipt.ts";
@@ -206,11 +207,7 @@ export class TaskDirectoryRuntime {
 								throw new Error("Task process directory is outside the existing capability grant");
 						}
 					}
-					const key = `task-directory:${createHash("sha256")
-						.update(
-							JSON.stringify([context.sessionId, context.taskId, context.attachment.attachmentId, context.cwd]),
-						)
-						.digest("hex")}`;
+					const key = `task-directory:${sha256Json([context.sessionId, context.taskId, context.attachment.attachmentId, context.cwd])}`;
 					const executor = create ? create(context, key) : tool;
 					if (create && (tool.name === "bash" || tool.name === "powershell")) {
 						releaseShell = await this.shells.acquire(key, signal);

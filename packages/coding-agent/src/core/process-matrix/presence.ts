@@ -13,15 +13,15 @@
  * (a master that predates this channel, or an endpoint that could not be bound).
  */
 
-import { createHash } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
 export function presenceEndpoint(sessionId: string): string {
-	const key = createHash("sha256").update(sessionId).digest("hex").slice(0, 24);
+	const key = sha256Hex(sessionId).slice(0, 24);
 	if (process.platform === "win32") return `\\\\.\\pipe\\pi-process-matrix-${key}`;
 	return join(tmpdir(), `pi-process-matrix-${process.getuid?.() ?? 0}`, `${key}.sock`);
 }

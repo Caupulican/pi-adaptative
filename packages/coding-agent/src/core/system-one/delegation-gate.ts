@@ -23,15 +23,15 @@ import { botHomeOf } from "../bots/bot-home.ts";
 import { instructionFilePlaces, type WorkerCeilingSource } from "../delegation/worker-parent-ceiling.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { SessionStanding } from "../session-standing.ts";
-import { ACCEPT_ABSENCE_AT, ACCEPT_AT, noulProbability } from "./answer-acceptance.ts";
-import type { OperationEffectEngine } from "./operation-classifier.ts";
-import { OPERATION_JUDGMENT_TIMEOUT_MS } from "./operation-gate.ts";
+import { evidencedAnswer, noulProbability } from "./answer-acceptance.ts";
+import {
+	OPERATION_TOOLS,
+	type OperationEffectEngine,
+	outsideWriteOperation,
+	processArgv,
+} from "./operation-classifier.ts";
+import { GateVerdicts, OPERATION_JUDGMENT_TIMEOUT_MS } from "./operation-gate.ts";
 import { noteDecisionTrace } from "./semantic-evaluation-ledger.ts";
-
-/** Shell and code tools: what they do is only known by reading the command. */
-const JUDGED_TOOLS: ReadonlySet<string> = new Set(["bash", "run_process", "powershell", "python"]);
-/** Typed writes: the path alone decides. */
-const WRITE_TOOLS: ReadonlySet<string> = new Set(["write", "edit"]);
 
 /** Why a call was or was not refused, in the order the exits are tried. */
 type DelegationExit = "unasked" | "evidence_insufficient" | "task_work" | "not_task_work" | "open";
@@ -104,15 +104,9 @@ export interface DelegationRefusal {
 	readonly reason: string;
 }
 
-function isInside(root: string, path: string): boolean {
-	const relative = nodePath.relative(nodePath.resolve(root), path);
-	return relative === "" || (!relative.startsWith("..") && !nodePath.isAbsolute(relative));
-}
-
 export class DelegationGate {
 	private readonly deps: DelegationGateDeps;
-	private readonly verdicts = new Map<string, boolean>();
-	private turnKey: string | undefined;
+	private readonly turns = new GateVerdicts<boolean>();
 	private outageReported = false;
 
 	constructor(deps: DelegationGateDeps) {
@@ -126,26 +120,23 @@ export class DelegationGate {
 		signal?: AbortSignal,
 	): Promise<DelegationRefusal | undefined> {
 		signal?.throwIfAborted();
-		const typedWrite = WRITE_TOOLS.has(toolName);
-		if (!typedWrite && !JUDGED_TOOLS.has(toolName)) return undefined;
-		if (!this.deps.isActive()) return undefined;
+		const operationKind = OPERATION_TOOLS.get(toolName);
+		if (!operationKind || !this.deps.isActive()) return undefined;
 		const directories = this.deps.getOrchestrationDirectories();
-		if (typedWrite) {
-			const path = (args as { path?: unknown } | undefined)?.path;
-			if (typeof path !== "string" || !path.trim()) return undefined;
-			const resolved = nodePath.resolve(cwd, path);
-			if (directories.some((root) => isInside(root, resolved))) return undefined;
-			return this.refusal(`${toolName} ${resolved}`);
+		if (operationKind === "write_outside_task") {
+			const operation = outsideWriteOperation(toolName, args, cwd, directories);
+			return operation ? this.refusal(operation) : undefined;
 		}
 		const engine = this.deps.getEngine();
-		const command = toolName === "run_process" ? processCommand(args) : commandFromToolArgs(args);
+		const command = toolName === "run_process" ? processArgv(args)?.join(" ") : commandFromToolArgs(args);
 		if (!engine || !command) return undefined;
-		this.rollTurn();
+		const { verdicts, assertCurrent } = this.turns.current(this.deps);
 		const key = `${toolName}\u0000${getToolExecutionKey(toolName, args)}`;
-		let taskWork = this.verdicts.get(key);
+		let taskWork = verdicts.get(key);
 		if (taskWork === undefined) {
-			taskWork = await this.judge(engine, toolName, command, directories, signal);
-			this.verdicts.set(key, taskWork);
+			taskWork = await this.judge(engine, toolName, command, directories, assertCurrent, signal);
+			assertCurrent(signal);
+			verdicts.set(key, taskWork);
 		}
 		return taskWork ? this.refusal(command) : undefined;
 	}
@@ -155,6 +146,7 @@ export class DelegationGate {
 		toolName: string,
 		command: string,
 		directories: readonly string[],
+		assertCurrent: (signal?: AbortSignal) => void,
 		signal?: AbortSignal,
 	): Promise<boolean> {
 		try {
@@ -170,15 +162,10 @@ export class DelegationGate {
 				},
 				{ consequence: "high", signal: AbortSignal.any(bounded) },
 			);
+			assertCurrent(signal);
 			const taskWork = noulProbability(evaluation.answers?.performs_task_work);
 			const sufficient = noulProbability(evaluation.answers?.command_evidence_sufficient);
-			// Ordered exits: only a sufficiently evidenced, established answer refuses; every other case is open and runs.
-			let exit: DelegationExit;
-			if (taskWork === undefined || sufficient === undefined) exit = "unasked";
-			else if (sufficient < ACCEPT_AT) exit = "evidence_insufficient";
-			else if (taskWork >= ACCEPT_AT) exit = "task_work";
-			else if (taskWork <= ACCEPT_ABSENCE_AT) exit = "not_task_work";
-			else exit = "open";
+			const exit = evidencedAnswer(taskWork, sufficient, "task_work", "not_task_work");
 			harnessLog.info("delegation", "a directing session's call was judged for task work", () => ({
 				tool: toolName,
 				exit,
@@ -191,7 +178,7 @@ export class DelegationGate {
 			});
 			return exit === "task_work";
 		} catch (error) {
-			signal?.throwIfAborted();
+			assertCurrent(signal);
 			// Reversible work is never stopped by an outage: the call runs, and the doubt is shown once.
 			if (!this.outageReported) {
 				this.outageReported = true;
@@ -216,20 +203,4 @@ export class DelegationGate {
 			reason: `This session orchestrates and does not carry out task work itself: ${subject} is task work. Start a worker for it: delegate {"action":"start","instructions":"<what to do, with the file paths>"}, then continue with other work. The worker's handoff arrives as an event.`,
 		};
 	}
-
-	private rollTurn(): void {
-		const turnKey = this.deps.getTurnKey();
-		if (turnKey === this.turnKey) return;
-		this.verdicts.clear();
-		this.turnKey = turnKey;
-	}
-}
-
-function processCommand(args: unknown): string | undefined {
-	const record = args as { executable?: unknown; args?: unknown } | undefined;
-	if (typeof record?.executable !== "string" || !record.executable.trim()) return undefined;
-	const rest = Array.isArray(record.args)
-		? record.args.filter((item): item is string => typeof item === "string")
-		: [];
-	return [record.executable.trim(), ...rest].join(" ");
 }

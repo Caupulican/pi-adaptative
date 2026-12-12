@@ -72,6 +72,7 @@ export function dormantRetentionTimeOf(
 	return oldest;
 }
 
+/** Revoke expired roots and their ancestors in bounded batches. Tombstones prevent late republication. */
 export async function applyRetentionPass(
 	host: Pick<
 		CoordinatorHost,
@@ -132,6 +133,7 @@ export async function applyRetentionPass(
 	}
 }
 
+/** Null means undated. Undefined means unavailable, so a transient failure cannot decide an anchor's basis. */
 export async function sessionTimestampOf(
 	host: Pick<CoordinatorHost, "sessions" | "ports" | "causes">,
 	sessionId: string,

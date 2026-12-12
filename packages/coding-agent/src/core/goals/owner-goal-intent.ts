@@ -6,31 +6,25 @@
  * combine the two answers; only an established "yes" starts a goal, every other case starts nothing.
  */
 
-import { createHash } from "node:crypto";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { CustomMessage } from "../../kernel/messages.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { AdaptiveRuntimeReadiness } from "../adaptive/adaptive-runtime-readiness.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { OwnerWords } from "../learning/owner-evidence-ledger.ts";
 import { ownerRequestForJudge, ownerTypedText, programOverOwnerWords } from "../security/owner-paste-boundary.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { ACCEPT_ABSENCE_AT, ACCEPT_AT, noulProbability } from "../system-one/answer-acceptance.ts";
+import { evidencedAnswer, noulProbability } from "../system-one/answer-acceptance.ts";
 import { assistantAnswerText } from "../system-one/claim-delivery.ts";
 import type { OperationEffectEngine, OperationEvaluation } from "../system-one/operation-classifier.ts";
 import { noteDecisionTrace } from "../system-one/semantic-evaluation-ledger.ts";
+import { evaluateGoalJudgment } from "./goal-judgment.ts";
 import type { GoalSessionController } from "./goal-session-controller.ts";
 import { isGoalUnfinishedStatus, MAX_GOAL_OBJECTIVE_LENGTH } from "./goal-state.ts";
 import { LEGACY_GOAL_TOOL_NAME } from "./goal-tool-names.ts";
 import { greetingWorkRefusal } from "./goal-work-admission.ts";
 import { GoalTokenBudgetParseError, parseExplicitGoalStartAuthority } from "./natural-language-goal.ts";
-
-/**
- * How long the judgment may take before it counts as an outage. The judgment never delays the owner's turn (it runs after
- * the message is delivered), so this only bounds how late a goal can start; it is ten times the 2 s the operation gate
- * allows a blocking judgment (whose p99 over 1,204 recorded calls is under 0.9 s).
- */
-const OWNER_GOAL_INTENT_TIMEOUT_MS = 10_000;
 
 /** The tail of the previous assistant answer a short reply ("yes, do that") may refer to. */
 const PREVIOUS_ANSWER_CHARACTERS = 1_500;
@@ -225,14 +219,15 @@ export class OwnerGoalIntent {
 		const bounded = previousAnswer.slice(-PREVIOUS_ANSWER_CHARACTERS);
 		let evaluation: OperationEvaluation;
 		try {
-			evaluation = await engine.evaluate(
+			evaluation = await evaluateGoalJudgment(
+				engine,
 				programOverOwnerWords(OWNER_GOAL_INTENT_PROGRAM, READS_OWNER_WORDS, request),
 				{
 					owner_message: request,
 					...(bounded
 						? {
 								previous_assistant_answer: wrapUntrustedText(bounded, "assistant-answer", {
-									nonce: createHash("sha256").update(bounded).digest("hex").slice(0, 32),
+									nonce: sha256Hex(bounded).slice(0, 32),
 								}),
 							}
 						: {}),
@@ -240,7 +235,7 @@ export class OwnerGoalIntent {
 				// Detached from the turn, so it never holds the foreground: a turn that waits for the session to go idle does not wait for it.
 				{
 					consequence: "medium",
-					signal: AbortSignal.any([this.closing.signal, AbortSignal.timeout(OWNER_GOAL_INTENT_TIMEOUT_MS)]),
+					signal: this.closing.signal,
 					occupancy: "background",
 				},
 			);
@@ -251,13 +246,7 @@ export class OwnerGoalIntent {
 		}
 		const standing = noulProbability(evaluation.answers?.sets_standing_outcome);
 		const sufficient = noulProbability(evaluation.answers?.message_evidence_sufficient);
-		// Ordered exits: only a sufficiently evidenced, established "yes" starts a goal; every other case is open or a no.
-		let exit: OwnerGoalIntentExit;
-		if (standing === undefined || sufficient === undefined) exit = "unasked";
-		else if (sufficient < ACCEPT_AT) exit = "evidence_insufficient";
-		else if (standing >= ACCEPT_AT) exit = "standing_outcome";
-		else if (standing <= ACCEPT_ABSENCE_AT) exit = "not_standing_outcome";
-		else exit = "open";
+		const exit = evidencedAnswer(standing, sufficient, "standing_outcome", "not_standing_outcome");
 		harnessLog.info("owner-goal-intent", "an owner message was judged for a standing outcome", () => ({
 			exit,
 			standingOutcome: standing ?? null,

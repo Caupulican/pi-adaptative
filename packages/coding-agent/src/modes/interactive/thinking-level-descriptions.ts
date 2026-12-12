@@ -31,3 +31,7 @@ export const THINKING_LEVEL_DESCRIPTIONS: Readonly<Record<ThinkingLevel, string>
 		return interfaceText().settingsScreen.dialogs.thinkingLevels.ultra;
 	},
 };
+
+export function thinkingLevelOption(level: ThinkingLevel) {
+	return { value: level, label: level, description: THINKING_LEVEL_DESCRIPTIONS[level] };
+}

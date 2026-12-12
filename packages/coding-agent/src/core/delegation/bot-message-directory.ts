@@ -16,6 +16,7 @@
 import type { SessionManager } from "../../kernel/node.ts";
 import { MAX_BOT_MAIL_HOPS, replayedMailId, workerMail } from "../bots/bot-mail.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
+import { captureActiveSessionBranch } from "../session-snapshot.ts";
 import { groupMailRoomBlock, readGroupRoom } from "./bot-group-room.ts";
 import type { BotMessageBroker, BotMessageDirectory, BotOwnedStartOutcome } from "./bot-message-contract.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
@@ -24,10 +25,10 @@ import type { LeadRequest } from "./leader-delegation.ts";
 import type { DelegationRecord } from "./leader-delegation-ledger.ts";
 import { currentDelegationFor } from "./leader-view.ts";
 import {
+	isCurrentTeamMember,
 	normalizeBotOrTeamId,
 	type PersistentBotRecord,
 	type PersistentBotTeamStore,
-	teamIncarnation,
 } from "./persistent-bot-team-store.ts";
 import { sessionRootAddress } from "./session-root-mailbox.ts";
 import type { WorkerAgentView } from "./worker-agent-control.ts";
@@ -64,11 +65,12 @@ function senderFence(
 	sender: string,
 	attemptId: string,
 ): () => void {
-	const manager = host.getSessionManager();
-	const assertBranch = manager.captureBranchContext();
+	const assertBranch = captureActiveSessionBranch(
+		host,
+		host.getSessionManager(),
+		"Bot messaging session is no longer current.",
+	);
 	return () => {
-		if (host.isDisposed() || host.getSessionManager() !== manager)
-			throw new Error("Bot messaging session is no longer current.");
 		assertBranch();
 		const source = host.listWorkerAgents().find((agent) => agent.agentId === sender);
 		if (source?.attemptId !== attemptId || source.dispatch !== "running")
@@ -130,30 +132,22 @@ export function createBotMessageDirectory(
 	};
 	refresh();
 	const admittedMembers = new Set(context.teamId ? (store.getTeam(context.teamId)?.memberAgentIds ?? []) : []);
-	const requireGroup = (teamId?: string) => {
+	const assertCurrent = (teamId?: string) => {
+		assertSender();
 		refresh();
+		if (
+			sourceAlias &&
+			store.getBot(sourceAlias) &&
+			host.botBindings.runtime(sourceAlias, context.teamId, context.teamIncarnationId) !== sender
+		)
+			throw new Error("Bot messaging sender alias has been rebound.");
 		if (teamId !== undefined && teamId !== context.teamId)
 			throw new Error("This bot conversation is not admitted to the requested group.");
 		if (!context.teamId) return undefined;
 		const team = store.getTeam(context.teamId);
-		if (
-			!team ||
-			teamIncarnation(team) !== context.teamIncarnationId ||
-			!team.memberAgentIds.includes(sourceAlias) ||
-			!admittedMembers.has(sourceAlias)
-		)
+		if (!isCurrentTeamMember(team, sourceAlias, context.teamIncarnationId) || !admittedMembers.has(sourceAlias))
 			throw new Error("This bot's group membership was removed or replaced.");
 		return team;
-	};
-	const assertCurrent = () => {
-		assertSender();
-		if (
-			sourceAlias &&
-			host.getBotTeamStore().getBot(sourceAlias) &&
-			host.botBindings.runtime(sourceAlias, context.teamId, context.teamIncarnationId) !== sender
-		)
-			throw new Error("Bot messaging sender alias has been rebound.");
-		requireGroup();
 	};
 	const senderRecord = sourceAlias ? store.getBot(sourceAlias) : undefined;
 	// The one predicate the bots' host keeps a session by; a machine joined over the link takes no mail.
@@ -206,8 +200,7 @@ export function createBotMessageDirectory(
 				}
 			: {}),
 		list: (teamId) => {
-			assertCurrent();
-			const group = requireGroup(teamId);
+			const group = assertCurrent(teamId);
 			const teams = store.listTeams();
 			const groups = teams.filter((team) =>
 				group ? team.teamId === group.teamId : team.memberAgentIds.includes(sourceAlias),
@@ -249,8 +242,7 @@ export function createBotMessageDirectory(
 			};
 		},
 		resolve: (target, teamId) => {
-			assertCurrent();
-			const group = requireGroup(teamId);
+			const group = assertCurrent(teamId);
 			const alias = normalizeBotOrTeamId(target, "agentId");
 			if (
 				group
@@ -274,9 +266,8 @@ export function createBotMessageDirectory(
 			return { kind: "worker", runtime };
 		},
 		mailSession: async ({ agentId: alias, message, replayKey, thirdParty, teamId, turn }) => {
-			assertCurrent();
 			// A worker in a group's thread gives the member its room, as its worker's start and the group's mail carry it.
-			const group = requireGroup(teamId);
+			const group = assertCurrent(teamId);
 			const mailId = replayedMailId(replayKey);
 			const sessionId = manager.getSessionId();
 			// The mail continues the chain of a bot's reply that started the sender's turn or that the turn read, in a goal or not.
@@ -321,13 +312,11 @@ export function createBotMessageDirectory(
 			};
 		},
 		threadId: (teamId) => {
-			assertCurrent();
-			requireGroup(teamId);
+			assertCurrent(teamId);
 			return thread;
 		},
 		authorizeReply: (requestThread, requester, teamId) => {
-			assertCurrent();
-			const group = requireGroup(teamId);
+			const group = assertCurrent(teamId);
 			if (requester === sessionRootAddress(manager.getSessionId())) return;
 			if (requestThread !== thread || !requester) throw new Error("Reply belongs to another conversation group.");
 			const peer = host.botBindings.generationContext(requester);

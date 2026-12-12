@@ -25,9 +25,23 @@ export function countLines(text) {
 	return text.endsWith("\n") ? parts.length - 1 : parts.length;
 }
 
-/** True when the file opens with a `/** ... *\/` block, before any import or code. */
-export function hasLeadingDocHeader(text) {
-	return /^﻿?\s*\/\*\*[\s\S]*?\*\//.test(text);
+/** The body of an opening `/** ... *\/` block, before any import or code. */
+export function leadingDocHeader(text) {
+	return /^﻿?\s*\/\*\*([\s\S]*?)\*\//.exec(text)?.[1];
+}
+
+const declaration =
+	/^export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\*?|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/;
+
+export function* exportedDeclarations(root, directory) {
+	for (const file of walkTypeScriptFiles(directory)) {
+		const lines = readText(file).split("\n");
+		const path = repoRelative(root, file);
+		for (const [index, line] of lines.entries()) {
+			const name = declaration.exec(line)?.[1];
+			if (name) yield { name, path, lines, index };
+		}
+	}
 }
 
 /** Repo-relative path with forward slashes, the form every ratchet file uses as its key. */

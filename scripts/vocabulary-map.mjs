@@ -10,12 +10,11 @@
  *   node scripts/vocabulary-map.mjs            # rewrites the generated column
  *   node scripts/vocabulary-map.mjs --check    # exits 1 when the column is stale or a row is broken
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
+import { exportedDeclarations, readText } from "./lib/ratchet-files.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const doc = join(root, "docs/vocabulary.md");
 const START = "<!-- vocabulary-map:start -->";
 const END = "<!-- vocabulary-map:end -->";
@@ -24,29 +23,7 @@ const HEADER = ["Concept", "Preferred term", "Meaning", "Type", "Defined in", "D
 /** A concept that has no single defining type (for example a state the code spreads over several types). */
 const NO_TYPE = "—";
 
-const declaration = (name) =>
-	new RegExp(
-		`^export\\s+(?:default\\s+)?(?:declare\\s+)?(?:async\\s+)?(?:abstract\\s+)?(?:type|interface|class|enum|const|let|var|function)\\s+${name}\\b`,
-	);
-
-/** Repository paths of every source file that exports `name` as a type, class, enum, const or function. */
-function exportingFiles(name, index) {
-	if (!index.has(name)) {
-		const found = [];
-		const pattern = declaration(name);
-		for (const sourceRoot of SOURCE_ROOTS) {
-			for (const path of walkTypeScriptFiles(join(root, sourceRoot))) {
-				if (readFileSync(path, "utf8").split("\n").some((line) => pattern.test(line))) {
-					found.push(repoRelative(root, path));
-				}
-			}
-		}
-		index.set(name, found);
-	}
-	return index.get(name);
-}
-
-const text = readFileSync(doc, "utf8");
+const text = readText(doc);
 const lines = text.split("\n");
 const start = lines.indexOf(START);
 const end = lines.indexOf(END);
@@ -57,6 +34,12 @@ if (start < 0 || end < 0 || end < start) {
 
 const failures = [];
 const index = new Map();
+for (const sourceRoot of SOURCE_ROOTS) {
+	for (const { name, path } of exportedDeclarations(root, join(root, sourceRoot))) {
+		if (!index.has(name)) index.set(name, new Set());
+		index.get(name).add(path);
+	}
+}
 const out = [];
 let concepts = 0;
 const body = lines.slice(start + 1, end);
@@ -87,7 +70,7 @@ body.forEach((line, offset) => {
 		out.push(line);
 		return;
 	}
-	const files = exportingFiles(typeName, index);
+	const files = [...(index.get(typeName) ?? [])];
 	if (files.length === 0) {
 		failures.push(`${where}: "${typeName}" is not exported from any source file; update the Type cell to the symbol that defines "${concept}"`);
 		out.push(line);

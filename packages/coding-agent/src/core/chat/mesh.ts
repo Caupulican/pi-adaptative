@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, statSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
+import { isMissingFileError } from "../../kernel/storage/atomic-file.ts";
 import type {
 	InboxEnqueueResult,
 	InboxEntry,
@@ -8,6 +9,7 @@ import type {
 	InboxFate,
 	MessageInbox,
 } from "../messaging/inbox.ts";
+import { isNonNullObject, isRecordObject } from "../util/value-guards.ts";
 import {
 	BROKER_PROBE_TIMEOUT_MS,
 	CHAT_CREDENTIAL_ENV,
@@ -16,14 +18,12 @@ import {
 	MAX_BROKER_CHAINS,
 	MAX_BROKER_CREDENTIALS,
 	MAX_ENVELOPE_BYTES,
-	MAX_MESSAGE_ID_CHARS,
 	MAX_PEER_FIELD_CHARS,
 	MAX_REMEMBERED_MESSAGES,
 	MAX_REPLY_HOPS,
 	MAX_SEEN_PEERS,
 	MAX_SOCKET_BUFFER_BYTES,
 	MAX_TIMEOUT_MS,
-	MESSAGE_ID_PATTERN,
 	RECENT_PEER_WINDOW_MS,
 	RECONNECT_INTERVAL_MS,
 	REPLY_CHAIN_WINDOW_MS,
@@ -31,7 +31,7 @@ import {
 import type { RuntimeIdentity } from "./identity.ts";
 import { openMail, sealMail } from "./mail.ts";
 import { IncomingChatReceipts, type IncomingOutcome } from "./mesh-idempotency.ts";
-import { isPeerRecord, isRecord } from "./peer.ts";
+import { isPeerRecord } from "./peer.ts";
 import { getChatPlatformInfo } from "./platform.ts";
 import {
 	appendChatAudit,
@@ -39,9 +39,11 @@ import {
 	loadSessionCredential,
 	openChatInbox,
 	type PeerRecord,
+	readChatConfig,
+	readChatPeers,
 	readChatSessionSecret,
 } from "./state.ts";
-import type { AgentSendInput } from "./validation.ts";
+import { type AgentSendInput, isMessageId } from "./validation.ts";
 
 export type DeliveryStatus =
 	| "received"
@@ -171,10 +173,6 @@ export type ChatMeshOptions = {
 
 const SECRET_HEX = /^[0-9a-f]{64}$/;
 
-function isMessageId(value: unknown): value is string {
-	return typeof value === "string" && value.length <= MAX_MESSAGE_ID_CHARS && MESSAGE_ID_PATTERN.test(value);
-}
-
 function isOptionalSecret(value: unknown): boolean {
 	return value === undefined || (typeof value === "string" && SECRET_HEX.test(value));
 }
@@ -191,10 +189,6 @@ function secretsEqual(expected: string | undefined, presented: string | undefine
 	return timingSafeEqual(left, right);
 }
 
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-	return typeof error === "object" && error !== null && "code" in error;
-}
-
 /** Any local process can write to the socket, so every frame is shape-checked before use. */
 function parseWire(line: string): WireMessage | undefined {
 	if (!line.trim() || Buffer.byteLength(line, "utf8") > MAX_ENVELOPE_BYTES) return undefined;
@@ -204,11 +198,11 @@ function parseWire(line: string): WireMessage | undefined {
 	} catch {
 		return undefined;
 	}
-	if (!isRecord(value) || typeof value.type !== "string") return undefined;
+	if (!isRecordObject(value) || typeof value.type !== "string") return undefined;
 	switch (value.type) {
 		case "hello":
 			// The broker assigns the scope, so a hello that omits it (older peers) is still a valid claim.
-			return isRecord(value.peer) &&
+			return isRecordObject(value.peer) &&
 				isPeerRecord({ scope: "local", ...value.peer }) &&
 				(value.protocol === undefined || typeof value.protocol === "number") &&
 				isOptionalSecret(value.credential) &&
@@ -258,6 +252,26 @@ function parseWire(line: string): WireMessage | undefined {
 	}
 }
 
+/** Each socket owns its partial frame, including while a replacement connection starts. */
+function readWire(socket: Socket, receive: (message: WireMessage) => void): void {
+	let buffer = "";
+	socket.setEncoding("utf8");
+	socket.on("data", (chunk) => {
+		buffer += String(chunk);
+		if (Buffer.byteLength(buffer, "utf8") > MAX_SOCKET_BUFFER_BYTES) {
+			socket.destroy();
+			return;
+		}
+		const lines = buffer.split("\n");
+		buffer = lines.pop() ?? "";
+		for (const line of lines) {
+			if (socket.destroyed) break;
+			const message = parseWire(line);
+			if (message) receive(message);
+		}
+	});
+}
+
 function writeWire(socket: Socket, message: WireMessage): void {
 	if (socket.destroyed || !socket.writable) return;
 	const frame = `${JSON.stringify(message)}\n`;
@@ -283,7 +297,7 @@ function unlinkIfSameSocket(socketPath: string, identity?: string): void {
 	try {
 		unlinkSync(socketPath);
 	} catch (error) {
-		if (!isNodeError(error) || error.code !== "ENOENT") throw error;
+		if (!isMissingFileError(error)) throw error;
 	}
 }
 
@@ -295,18 +309,24 @@ function matchesSelf(target: string, self: SelfIdentity): boolean {
 	);
 }
 
-export function resolveTargets(
+type ReplyChain = { hops: number; at: number };
+
+function nextHop(inbound: ReplyChain | undefined, now: number): number {
+	return inbound && now - inbound.at <= REPLY_CHAIN_WINDOW_MS ? inbound.hops + 1 : 1;
+}
+
+function resolveTargets(
 	to: string | string[],
 	self: SelfIdentity,
 	peers: PeerRecord[],
 	broadcastEnabled: boolean,
-): PeerRecord[] {
+): { targets: PeerRecord[]; broadcast: boolean } {
 	const requested = Array.isArray(to) ? to : [to];
 	if (requested.length === 0) throw new Error("agent_send.to must include at least one target.");
 	if (requested.includes("*")) {
 		if (requested.length > 1) throw new Error("Broadcast target '*' cannot be mixed with explicit targets.");
 		if (!broadcastEnabled) throw new Error("Broadcast is disabled; set broadcastEnabled in the pi-chat config.");
-		return peers.filter((peer) => !matchesSelf(peer.id, self));
+		return { targets: peers.filter((peer) => !matchesSelf(peer.id, self)), broadcast: true };
 	}
 	const resolved: PeerRecord[] = [];
 	for (const target of requested) {
@@ -327,7 +347,7 @@ export function resolveTargets(
 		const peer = matches[0];
 		if (!resolved.some((existing) => existing.id === peer.id)) resolved.push(peer);
 	}
-	return resolved;
+	return { targets: resolved, broadcast: false };
 }
 
 function offlineResult(id: string, targets: PeerRecord[], expectReply: boolean): AgentSendResult {
@@ -391,7 +411,7 @@ export class ChatMesh {
 	/** Broker side: the credential bound to each peer id, so the id cannot be re-claimed without it. */
 	private readonly issuedCredentials = new Map<string, string>();
 	/** Broker side: the freshest message each ordered peer pair exchanged, owning the reply-chain depth. */
-	private readonly replyChains = new Map<string, { hops: number; at: number }>();
+	private readonly replyChains = new Map<string, ReplyChain>();
 	private serverSeq = 0;
 	/** Client side: a change to this peer's record is waiting for the registration reply before it is sent. */
 	private helloDirty = false;
@@ -401,7 +421,6 @@ export class ChatMesh {
 	private readonly onExpired?: ChatMeshOptions["onExpired"];
 	private server?: Server;
 	private client?: Socket;
-	private clientBuffer = "";
 	private readonly serverConnections = new Map<Socket, ServerPeerConnection>();
 	private readonly pendingServerSends = new Map<string, PendingServerSend>();
 	private readonly pendingClientSends = new Map<string, PendingClientSend>();
@@ -465,6 +484,8 @@ export class ChatMesh {
 				throw new Error("A running pi-chat mesh keeps its id; stop it before another session takes over.");
 			this.credential = undefined;
 			this.refused = undefined;
+			this.seenPeers.clear();
+			this.busy = false;
 		}
 		this.self = this.buildSelf(identity);
 		this.pushHello();
@@ -504,7 +525,7 @@ export class ChatMesh {
 
 	private async startUnlocked(): Promise<void> {
 		if (!this.socketPath || this.stopping) return;
-		if (this.started && this.shouldRejoinCanonicalBroker()) await this.prepareForReconnect(false);
+		if (this.started && this.shouldRejoinCanonicalBroker()) await this.disconnect(false);
 		if (this.started && this.client && !this.client.destroyed) {
 			this.stopReconnectTimer();
 			await this.awaitFirstPeersFrame();
@@ -560,17 +581,11 @@ export class ChatMesh {
 			writeWire(pending.sender, { type: "send_result", id, targets: pending.results });
 		}
 		this.pendingServerSends.clear();
-		this.peers.clear();
-		this.stopReconnectTimer();
-		this.client?.destroy();
-		this.client = undefined;
-		this.clientSocketIdentity = undefined;
-		this.connectPromise = undefined;
 		this.withdrawCredential();
 		this.stopInboxWake?.();
 		this.stopInboxWake = undefined;
 		this.refused = undefined;
-		await this.closeServer(true);
+		await this.disconnect(true);
 		this.stopping = false;
 	}
 
@@ -587,18 +602,14 @@ export class ChatMesh {
 		);
 	}
 
-	private async prepareForReconnect(unlinkOwnedSocket: boolean): Promise<void> {
+	private async disconnect(unlinkOwnedSocket: boolean): Promise<void> {
 		this.peers.clear();
 		this.stopReconnectTimer();
 		this.client?.destroy();
 		this.client = undefined;
 		this.clientSocketIdentity = undefined;
 		this.connectPromise = undefined;
-		await this.closeServer(unlinkOwnedSocket);
 		this.started = false;
-	}
-
-	private async closeServer(unlinkOwnedSocket: boolean): Promise<void> {
 		for (const connection of this.serverConnections.values()) connection.socket.destroy();
 		this.serverConnections.clear();
 		const server = this.server;
@@ -637,28 +648,49 @@ export class ChatMesh {
 		for (const waiter of this.peersFrameWaiters.splice(0)) waiter();
 	}
 
-	listPeers(includeSelf = false): PeerRecord[] {
-		return [...this.peers.values()]
-			.filter((peer) => includeSelf || peer.id !== this.self.id)
-			.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+	/** Live records override recent sightings, which override configured entries. */
+	knownPeers(includeSelf = false): PeerRecord[] {
+		const byId = new Map(readChatPeers(this.stateRoot).map((peer) => [peer.id, peer]));
+		const cutoff = Date.now() - RECENT_PEER_WINDOW_MS;
+		for (const { peer, at } of this.seenPeers.values()) {
+			if (at >= cutoff && !this.peers.has(peer.id)) byId.set(peer.id, peer);
+		}
+		const live = [...this.peers.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+		for (const peer of live) byId.set(peer.id, peer);
+		if (includeSelf) byId.set(this.self.id, { ...this.peers.get(this.self.id), ...this.self });
+		else byId.delete(this.self.id);
+		return [...byId.values()];
 	}
 
-	async send(
-		input: AgentSendInput,
-		configuredPeers: PeerRecord[],
-		broadcastEnabled: boolean,
-	): Promise<AgentSendResult> {
-		const peersById = new Map<string, PeerRecord>();
-		for (const peer of configuredPeers) peersById.set(peer.id, peer);
-		for (const peer of this.listPeers(false)) peersById.set(peer.id, peer);
-		for (const peer of this.recentPeers()) if (!peersById.has(peer.id)) peersById.set(peer.id, peer);
-		const targets = resolveTargets(input.to, this.self, [...peersById.values()], broadcastEnabled);
+	peerState(peer: PeerRecord): string {
+		if (peer.id !== this.self.id && !this.peers.has(peer.id)) return "offline (mail is held)";
+		return peer.busy ? "busy" : "idle/unknown";
+	}
+
+	async send(input: AgentSendInput, inboundHops: ReadonlyMap<string, ReplyChain>): Promise<AgentSendResult> {
+		const generation = this.generation;
+		await this.start();
+		if (this.stopping || generation !== this.generation) throw new Error("pi-chat session stopped before delivery.");
+		const { targets, broadcast } = resolveTargets(
+			input.to,
+			this.self,
+			this.knownPeers(),
+			readChatConfig(this.stateRoot)?.broadcastEnabled === true,
+		);
+		const now = Date.now();
+		let hops = 1;
+		for (const target of targets) hops = Math.max(hops, nextHop(inboundHops.get(target.id), now));
+		if (hops > MAX_REPLY_HOPS) {
+			throw new Error(
+				`pi-chat reply chain reached ${MAX_REPLY_HOPS} hops with ${targets.map((target) => target.id).join(", ")}. Stop replying and tell the user what the peers are asking.`,
+			);
+		}
+		input = { ...input, metadata: { ...input.metadata, hops } };
 		// A sender-supplied id makes a retry the same send: the receiver delivers it once.
 		const id = input.messageId ?? randomUUID();
 		const live = await this.sendLive(id, input, targets);
 		// A broadcast is a live announcement; a message to named peers is held for the ones that are away.
-		const broadcast = (Array.isArray(input.to) ? input.to : [input.to]).includes("*");
-		return broadcast ? live : this.holdForAbsent(live, id, input, targets);
+		return broadcast || generation !== this.generation ? live : this.holdForAbsent(live, id, input, targets);
 	}
 
 	private sendLive(id: string, input: AgentSendInput, targets: PeerRecord[]): Promise<AgentSendResult> {
@@ -740,14 +772,6 @@ export class ChatMesh {
 				reply: `The message could not be held: ${error instanceof Error ? error.message : String(error)}`,
 			};
 		}
-	}
-
-	/** Peers this process saw on the mesh within the last day that are not on it now. */
-	recentPeers(): PeerRecord[] {
-		const cutoff = Date.now() - RECENT_PEER_WINDOW_MS;
-		return [...this.seenPeers.values()]
-			.filter((seen) => seen.at >= cutoff && seen.peer.id !== this.self.id && !this.peers.has(seen.peer.id))
-			.map((seen) => seen.peer);
 	}
 
 	private noteSeen(peer: PeerRecord): void {
@@ -997,7 +1021,7 @@ export class ChatMesh {
 			});
 		} catch (error) {
 			// Another process bound the path first: it is the broker, and this one joins it.
-			if (isNodeError(error) && error.code === "EADDRINUSE") {
+			if (isNonNullObject(error) && "code" in error && error.code === "EADDRINUSE") {
 				this.server = undefined;
 				return false;
 			}
@@ -1042,16 +1066,20 @@ export class ChatMesh {
 					return;
 				}
 				this.client = socket;
-				this.clientBuffer = "";
 				this.peersFrameSeen = false;
 				this.helloDirty = false;
-				socket.setEncoding("utf8");
 				this.clientSocketIdentity = socketIdentity(socketPath);
-				socket.on("data", (chunk) => this.handleClientData(String(chunk)));
+				readWire(socket, (message) => {
+					if (this.client === socket)
+						void this.handleClientMessage(socket, message).catch(() => {
+							// A malformed or racing frame is dropped.
+						});
+				});
 				const dropped = () => {
 					if (this.client !== socket) return;
 					this.client = undefined;
 					this.clientSocketIdentity = undefined;
+					this.peers.clear();
 					this.noteFirstPeersFrame();
 					this.scheduleReconnect();
 				};
@@ -1065,19 +1093,8 @@ export class ChatMesh {
 	}
 
 	private handleServerConnection(socket: Socket): void {
-		socket.setEncoding("utf8");
 		this.serverConnections.set(socket, { socket, seq: this.serverSeq++ });
-		let buffer = "";
-		socket.on("data", (chunk) => {
-			buffer += String(chunk);
-			if (Buffer.byteLength(buffer, "utf8") > MAX_SOCKET_BUFFER_BYTES) {
-				socket.destroy();
-				return;
-			}
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			for (const line of lines) this.handleServerMessage(socket, line);
-		});
+		readWire(socket, (message) => this.handleServerMessage(socket, message));
 		const gone = () => {
 			this.serverConnections.delete(socket);
 			this.broadcastPeerList();
@@ -1091,10 +1108,9 @@ export class ChatMesh {
 		socket.end();
 	}
 
-	private handleServerMessage(socket: Socket, line: string): void {
-		const message = parseWire(line);
+	private handleServerMessage(socket: Socket, message: WireMessage): void {
 		const connection = this.serverConnections.get(socket);
-		if (!message || !connection) return;
+		if (!connection) return;
 		if (message.type === "hello") {
 			this.handleHello(socket, connection, message);
 			return;
@@ -1226,7 +1242,7 @@ export class ChatMesh {
 			// The broker owns the reply-chain depth: one past the freshest chain the target started toward the
 			// sender, whatever the sender claims in its metadata.
 			const inbound = this.replyChains.get(`${targetId}>${sender.id}`);
-			const hops = inbound && now - inbound.at <= REPLY_CHAIN_WINDOW_MS ? inbound.hops + 1 : 1;
+			const hops = nextHop(inbound, now);
 			if (hops > MAX_REPLY_HOPS) {
 				results.push({
 					target: targetId,
@@ -1348,25 +1364,7 @@ export class ChatMesh {
 		}));
 	}
 
-	private handleClientData(chunk: string): void {
-		this.clientBuffer += chunk;
-		if (Buffer.byteLength(this.clientBuffer, "utf8") > MAX_SOCKET_BUFFER_BYTES) {
-			this.client?.destroy();
-			this.clientBuffer = "";
-			return;
-		}
-		const lines = this.clientBuffer.split("\n");
-		this.clientBuffer = lines.pop() ?? "";
-		for (const line of lines) {
-			void this.handleClientMessage(line).catch(() => {
-				// A malformed or racing frame is dropped.
-			});
-		}
-	}
-
-	private async handleClientMessage(line: string): Promise<void> {
-		const message = parseWire(line);
-		if (!message) return;
+	private async handleClientMessage(socket: Socket, message: WireMessage): Promise<void> {
 		if (message.type === "error") {
 			// The broker refuses an id that is held elsewhere or bound to another credential; status says so until a retry registers.
 			if (message.code === "id_in_use" || message.code === "credential_bound") this.refused = message.message;
@@ -1397,8 +1395,8 @@ export class ChatMesh {
 				expectReply: message.expectReply,
 				metadata: message.metadata,
 			});
-			if (generation === this.generation && this.client && !this.client.destroyed) {
-				writeWire(this.client, {
+			if (generation === this.generation && this.client === socket) {
+				writeWire(socket, {
 					type: "delivery_ack",
 					credential: this.credential,
 					id: message.id,

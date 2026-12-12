@@ -23,6 +23,8 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { harnessLog } from "../../../kernel/harness-log.ts";
+import { localDayKey, nextLocalMidnight } from "../../../kernel/utils/local-day.ts";
+import { formatModelRef } from "../../models/model-identity.ts";
 import { isPlainRecord } from "../../util/value-guards.ts";
 import { FleetSharedState } from "../fleet-shared-state.ts";
 import type { RoomTerm } from "../fleet-types.ts";
@@ -114,16 +116,6 @@ export interface CostRoomInput {
 	readonly objectiveId?: string;
 }
 
-function localDay(at: number): string {
-	const date = new Date(at);
-	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
-function nextLocalMidnight(at: number): number {
-	const date = new Date(at);
-	return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
-}
-
 function windowStart(at: number): number {
 	return Math.floor(at / SPEND_WINDOW_MS) * SPEND_WINDOW_MS;
 }
@@ -197,16 +189,14 @@ export class MeteredSpend {
 	/** Settled spend not yet merged into the shared file. */
 	private pending: { dayUsd: number; day: string; goals: Map<string, number>; windows: Map<number, number> };
 	/** Charges made here and not yet written: each is settled against the file's own record when the file is merged. */
-	private pendingCharges: PendingCharge[] = [];
+	private readonly pendingCharges: PendingCharge[] = [];
 	/** The charges the last merge carried; the commit removes exactly these, so a charge made while the write runs waits. */
-	private mergedCharges: readonly PendingCharge[] = [];
+	private mergedCharges = 0;
 	/** This process's live reservations; the shared file holds every process's, and this map is their own copy. */
 	private readonly reservations = new Map<string, Reservation>();
 	/** Reservations this instance made that the shared file does not hold yet, and attempts it released. */
 	private readonly pendingReservations = new Map<string, ReservationRecord>();
 	private readonly pendingReleases = new Set<string>();
-	/** The merge the shared file was last asked to hold: it becomes this instance's state only once the write succeeds. */
-	private candidate: SpendFile | undefined;
 	/** Identifies this instance's reservations in the shared file; alive while the instance is not closed. */
 	private readonly holder = randomUUID();
 	private readonly averages = new Map<string, number>();
@@ -218,7 +208,7 @@ export class MeteredSpend {
 		this.options = options;
 		addLiveHolder(this.holder);
 		this.file = new FleetSharedState(join(options.agentDir, "state", "fleet", "spend.json"), "spend", parseSpendFile);
-		const day = localDay(options.now());
+		const day = localDayKey(new Date(options.now()));
 		this.state = { v: 1, day, dayUsd: 0, goals: {}, windows: [], reservations: {}, settled: {} };
 		this.pending = { dayUsd: 0, day, goals: new Map(), windows: new Map() };
 		this.adoptDisk();
@@ -232,7 +222,7 @@ export class MeteredSpend {
 		if (estimatedTokens !== undefined && estimatedTokens > 0)
 			return (estimatedTokens * input + estimatedTokens * ESTIMATED_OUTPUT_SHARE * output) / 1_000_000;
 		return (
-			this.averages.get(`${model.provider}/${model.id}`) ??
+			this.averages.get(formatModelRef(model)) ??
 			(SEED_INPUT_TOKENS * input + SEED_OUTPUT_TOKENS * output) / 1_000_000
 		);
 	}
@@ -257,30 +247,45 @@ export class MeteredSpend {
 					detail: "new paid (API-key) work is paused by the spend-rate brake",
 				},
 			];
+		const { meteredUsdPerDay: day, meteredUsdPerGoal: goal } = settings;
+		const { objectiveId } = input;
+		if (!day && !(goal && objectiveId)) return [];
 		const estimate = Math.max(input.estimateUsd, Number.EPSILON);
+		let dayHeld = 0;
+		let goalHeld = 0;
+		// A local reservation replaces its last published copy. Price both budgets from the same snapshot.
+		const count = (item: Reservation | ReservationRecord) => {
+			dayHeld += item.usd;
+			if (item.objectiveId === objectiveId) goalHeld += item.usd;
+		};
+		for (const [id, record] of Object.entries(this.state.reservations))
+			if (!this.reservations.has(id) && this.holds(id, record, now)) count(record);
+		for (const item of this.reservations.values()) count(item);
+
 		const terms: RoomTerm[] = [];
-		if (settings.meteredUsdPerDay > 0) {
-			const remaining = settings.meteredUsdPerDay - this.daySpent(now) - this.reservedTotal();
+		const budget = (available: number, waitKey: string, detail: string, retryAt?: number) => {
 			terms.push({
 				reason: "cost_budget",
-				room: Math.max(0, Math.floor(remaining / estimate)),
-				projectedUnits: { available: remaining, perStart: estimate },
-				waitKey: "budget:day",
-				retryAt: nextLocalMidnight(now),
-				detail: `today's paid (API-key) worker budget of ${usd(settings.meteredUsdPerDay)} is used up`,
+				room: Math.max(0, Math.floor(available / estimate)),
+				projectedUnits: { available, perStart: estimate },
+				waitKey,
+				detail,
+				...(retryAt === undefined ? {} : { retryAt }),
 			});
-		}
-		if (settings.meteredUsdPerGoal > 0 && input.objectiveId) {
-			const remaining =
-				settings.meteredUsdPerGoal - this.goalSpent(input.objectiveId) - this.reservedFor(input.objectiveId);
-			terms.push({
-				reason: "cost_budget",
-				room: Math.max(0, Math.floor(remaining / estimate)),
-				projectedUnits: { available: remaining, perStart: estimate },
-				waitKey: `budget:goal:${input.objectiveId}`,
-				detail: `this goal's paid (API-key) worker budget of ${usd(settings.meteredUsdPerGoal)} is used up`,
-			});
-		}
+		};
+		if (day > 0)
+			budget(
+				day - this.daySpent(now) - dayHeld,
+				"budget:day",
+				`today's paid (API-key) worker budget of ${usd(day)} is used up`,
+				nextLocalMidnight(new Date(now)).getTime(),
+			);
+		if (goal > 0 && objectiveId)
+			budget(
+				goal - this.goalSpent(objectiveId) - goalHeld,
+				`budget:goal:${objectiveId}`,
+				`this goal's paid (API-key) worker budget of ${usd(goal)} is used up`,
+			);
 		return terms;
 	}
 
@@ -326,7 +331,7 @@ export class MeteredSpend {
 		}
 		const cumulative =
 			cumulativeUsd !== undefined && Number.isFinite(cumulativeUsd) && cumulativeUsd > 0 ? cumulativeUsd : 0;
-		const pendingCumulative = this.pendingCharges.filter((charge) => charge.attemptId === attemptId).at(-1);
+		const pendingCumulative = this.pendingCharges.findLast((charge) => charge.attemptId === attemptId);
 		const priorSettled = this.state.settled?.[attemptId];
 		const already = Math.max(priorSettled?.usd ?? 0, pendingCumulative?.cumulative ?? 0);
 		const delta = cumulative - already;
@@ -350,7 +355,7 @@ export class MeteredSpend {
 			...(goal ? { objectiveId: goal } : {}),
 			...(modelRef ? { modelRef } : {}),
 		});
-		const day = localDay(now);
+		const day = localDayKey(new Date(now));
 		if (this.pending.day !== day) this.pending = { dayUsd: 0, day, goals: new Map(), windows: new Map() };
 		this.pending.dayUsd += delta;
 		if (goal) this.pending.goals.set(goal, (this.pending.goals.get(goal) ?? 0) + delta);
@@ -367,9 +372,12 @@ export class MeteredSpend {
 	 */
 	liftBrake(): void {
 		this.liftedWindow = windowStart(this.options.now());
+		this.clearBrake("the spend-rate brake was lifted by the owner's resume");
+	}
+	private clearBrake(message: string): void {
 		if (this.brakeWindow === undefined) return;
 		this.brakeWindow = undefined;
-		harnessLog.info("fleet", "the spend-rate brake was lifted by the owner's resume");
+		harnessLog.info("fleet", message);
 		this.options.onBrake?.({ engaged: false });
 	}
 
@@ -379,29 +387,12 @@ export class MeteredSpend {
 
 	/** Today's settled metered fleet spend across the machine, for a status view. */
 	daySpent(now = this.options.now()): number {
-		const day = localDay(now);
+		const day = localDayKey(new Date(now));
 		return (this.state.day === day ? this.state.dayUsd : 0) + (this.pending.day === day ? this.pending.dayUsd : 0);
 	}
 
 	private goalSpent(objectiveId: string): number {
 		return (this.state.goals[objectiveId]?.usd ?? 0) + (this.pending.goals.get(objectiveId) ?? 0);
-	}
-
-	/** Every live reservation on the machine: other processes' from the shared file, this instance's own. */
-	private liveReservations(): Map<string, ReservationRecord> {
-		const now = this.options.now();
-		const live = new Map<string, ReservationRecord>();
-		for (const [attemptId, record] of Object.entries(this.state.reservations))
-			if (this.holds(attemptId, record, now)) live.set(attemptId, record);
-		for (const [attemptId, reservation] of this.reservations)
-			live.set(attemptId, {
-				usd: reservation.usd,
-				...(reservation.objectiveId ? { objectiveId: reservation.objectiveId } : {}),
-				holder: this.holder,
-				pid: process.pid,
-				at: now,
-			});
-		return live;
 	}
 
 	/**
@@ -421,33 +412,18 @@ export class MeteredSpend {
 	private persist(): void {
 		this.file.schedule(
 			(disk) => this.merge(disk),
-			() => this.committed(),
+			(state) => this.committed(state),
 		);
 	}
 
 	/** Runs once a merge reached the shared file: what it carried is no longer pending. */
-	private committed(): void {
-		if (this.candidate) this.state = this.candidate;
-		this.candidate = undefined;
+	private committed(state: SpendFile): void {
+		this.state = state;
 		this.pendingReservations.clear();
 		this.pendingReleases.clear();
-		this.pendingCharges = this.pendingCharges.filter((charge) => !this.mergedCharges.includes(charge));
-		this.mergedCharges = [];
+		this.pendingCharges.splice(0, this.mergedCharges);
 		this.pending = { dayUsd: 0, day: this.pending.day, goals: new Map(), windows: new Map() };
 		this.updateBrake(this.options.now(), this.options.settings());
-	}
-
-	private reservedTotal(): number {
-		let total = 0;
-		for (const reservation of this.liveReservations().values()) total += reservation.usd;
-		return total;
-	}
-
-	private reservedFor(objectiveId: string): number {
-		let total = 0;
-		for (const reservation of this.liveReservations().values())
-			if (reservation.objectiveId === objectiveId) total += reservation.usd;
-		return total;
 	}
 
 	private windowSpent(start: number): number {
@@ -468,11 +444,8 @@ export class MeteredSpend {
 
 	private updateBrake(now: number, settings: MeteredBudgetSettings): void {
 		const current = windowStart(now);
-		if (this.brakeWindow !== undefined && this.brakeWindow !== current) {
-			this.brakeWindow = undefined;
-			harnessLog.info("fleet", "the spend-rate brake lifted: a new spend window began under the line");
-			this.options.onBrake?.({ engaged: false });
-		}
+		if (this.brakeWindow !== current)
+			this.clearBrake("the spend-rate brake lifted: a new spend window began under the line");
 		if (this.liftedWindow === current || this.brakeWindow !== undefined) return;
 		const spent = this.windowSpent(current);
 		const line = this.brakeLine(current, settings.brakeMinUsd);
@@ -500,8 +473,8 @@ export class MeteredSpend {
 		let dayUsd = base.dayUsd;
 		// Each charge counts what the file has not charged its attempt yet, read here under the file's lock. The amount that
 		// lands goes to the day, goal and window the charge was made in, so two processes charging one attempt never both count it.
-		this.mergedCharges = [...this.pendingCharges];
-		for (const charge of this.mergedCharges) {
+		this.mergedCharges = this.pendingCharges.length;
+		for (const charge of this.pendingCharges) {
 			const prior = settled.get(charge.attemptId);
 			const delta = charge.cumulative - (prior?.usd ?? 0);
 			if (delta <= 0) continue;
@@ -512,7 +485,7 @@ export class MeteredSpend {
 				terminal: charge.terminal,
 				...(modelRef ? { modelRef } : {}),
 			});
-			const chargeDay = localDay(charge.at);
+			const chargeDay = localDayKey(new Date(charge.at));
 			if (chargeDay > day) {
 				day = chargeDay;
 				dayUsd = 0;
@@ -528,7 +501,7 @@ export class MeteredSpend {
 		for (const [attemptId, record] of Object.entries(base.reservations ?? {}))
 			if (this.holds(attemptId, record, now)) reservations[attemptId] = record;
 		for (const [attemptId, record] of this.pendingReservations) reservations[attemptId] = record;
-		const merged: SpendFile = {
+		return {
 			reservations,
 			settled: boundSettled(settled),
 			v: 1,
@@ -539,8 +512,6 @@ export class MeteredSpend {
 			),
 			windows: [...windows.entries()].filter(([at]) => at >= since).sort((a, b) => a[0] - b[0]),
 		};
-		this.candidate = merged;
-		return merged;
 	}
 
 	private adoptDisk(): void {

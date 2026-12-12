@@ -38,6 +38,10 @@ export interface ContextGcReport {
 	sentPrefixRewrite?: SentPrefixRewriteBatch & SentPrefixRewriteVerdict;
 }
 
+export function emptyContextGcReport(enabled: boolean): ContextGcReport {
+	return { enabled, packedCount: 0, originalTokens: 0, packedTokens: 0, savedTokens: 0, records: [] };
+}
+
 // A pass owns its report until it returns. Publish the fields used for shadow correlation
 // alongside each record so that request planning needs no second walk over retained packs.
 const packReasons = new WeakMap<ContextGcReport, Map<string, ContextGcPackedRecord["reason"]>>();

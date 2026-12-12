@@ -53,9 +53,10 @@ import { jobCancelReasonOf } from "../remote/remote-jobs.ts";
 import { MAX_ROUTINE_OCCURRENCES, type PersistentRoutineDefinition } from "../routines/routine-contract.ts";
 import { routineResultInputIds } from "../routines/routine-parent-input.ts";
 import { isWatchSchedule } from "../routines/routine-watch-arming.ts";
+import { sessionLedgerPath } from "../session-ledger.ts";
 import { declineUsageWaitForOwner, type UsageWakeLog, type UsageWakeWriter } from "../usage-wake-record.ts";
 import type { TimerPort } from "../util/timer-port.ts";
-import { SessionWatchLedger, sessionWatchLedgerPath } from "../watches/session-watch-ledger.ts";
+import { SessionWatchLedger } from "../watches/session-watch-ledger.ts";
 import { errorText } from "./bot-error-text.ts";
 import { botFailureText } from "./bot-failure-words.ts";
 import { botHomeOf, botHomeOwnSessionIds } from "./bot-home.ts";
@@ -290,23 +291,7 @@ export function takeHostedBotStops(
 	ports: BotStopPorts,
 	memory?: OwnerStop,
 ): OwnerStop | undefined {
-	return takeStops(
-		agentDir,
-		agentId,
-		stopHere,
-		(stop) =>
-			endHomePlacedJobs(
-				agentDir,
-				agentId,
-				(ids) => ids.filter((id) => id !== sessionId),
-				stop.reasonCode,
-				placedJobsOf(stop),
-				stopOperation(stop.at),
-				ports,
-			),
-		ports,
-		memory,
-	);
+	return takeStops(agentDir, agentId, stopHere, (ids) => ids.filter((id) => id !== sessionId), ports, memory);
 }
 
 /**
@@ -496,18 +481,7 @@ function applyBotStopUnderLock(
 			warn(interfaceText().botTeam.botStopLinkedSessionLeft(agentId, session.linked));
 			return NOTHING_LEFT;
 		},
-		(stop) => {
-			const placedBy = (ids: readonly string[]) => closedPlacers(ids, saved);
-			endHomePlacedJobs(
-				agentDir,
-				agentId,
-				placedBy,
-				stop.reasonCode,
-				placedJobsOf(stop),
-				stopOperation(stop.at),
-				ports,
-			);
-		},
+		(ids) => closedPlacers(ids, saved),
 		ports,
 		memory,
 	);
@@ -792,17 +766,13 @@ function stopClosedSession(
 	const transcript = saved && bundle && closedTranscript(agentDir, agentId, bundle.home, saved, ports);
 	const store = closedBundleStore(agentDir, agentId, saved);
 	const outcome = store === undefined ? NOTHING_LEFT : cancelBundleWorkers(store, stop);
-	if (transcript) {
-		const now = ports.now();
-		holdPersistedGoalForOwnerStop(closedGoalHost(transcript), stop.at, new Date(now).toISOString());
-		declineUsageWaitForOwner(transcript, stop.at, now);
-	}
+	if (transcript) holdForOwnerStop({ goal: closedGoalHost(transcript), transcript }, stop, ports.now());
 	// The ledger beside the transcript is read only when the file is the bot's session: one beside another session's file is that session's.
 	const ledger = () =>
 		saved && transcript
 			? new SessionWatchLedger({
 					sessionId: saved.id,
-					path: () => sessionWatchLedgerPath(saved.file),
+					path: () => sessionLedgerPath(saved.file, "watches"),
 					now: () => ports.routineClock.now(),
 					warn: tell,
 				})
@@ -975,7 +945,7 @@ function coveringStop(stops: readonly OwnerStop[]): OwnerStop | undefined {
  * Takes the stops waiting for bot `agentId`, applied together as the one that covers them all ({@link coveringStop}): it is
  * applied to the bot's own work by `ownWork`, which must end it (a failure throws with the stops left waiting, and what it
  * told the owner is dropped, so a retry tells it once); then the stop is taken (the messages it covers refused, every stop
- * read deleted) and what `ownWork` told is told; then the jobs the home's sessions placed are ended by `placedJobs`, which
+ * read deleted) and what `ownWork` told is told; then the jobs the home's sessions placed are ended by `endHomePlacedJobs`, which
  * never keeps the stop. A stop that could not be recorded (`memory`) is taken with them.
  * Once it applied, what the owner was told of the stop's links ends with it (`LinkedSessionNotices.done`): a take of it
  * tried again after a failure told them already. A stop that does not read has no date to order it by and stops nothing: it is set aside and told as a stop, or, when it
@@ -986,7 +956,7 @@ function takeStops(
 	agentDir: string,
 	agentId: string,
 	ownWork: (stop: OwnerStop, warn: (message: string) => void) => WorkerStopOutcome,
-	placedJobs: (stop: OwnerStop) => void,
+	placedBy: (homeSessionIds: readonly string[]) => readonly string[],
 	ports: BotStopPorts,
 	memory?: OwnerStop,
 ): OwnerStop | undefined {
@@ -1007,7 +977,15 @@ function takeStops(
 	for (const message of told) ports.warn(message);
 	if (outcome.failed.length > 0 || outcome.managed.length > 0)
 		ports.warn(interfaceText().botTeam.botStopLeftLanes(agentId, outcome.failed.length, outcome.managed.length));
-	placedJobs(newest);
+	endHomePlacedJobs(
+		agentDir,
+		agentId,
+		placedBy,
+		newest.reasonCode,
+		placedJobsOf(newest),
+		stopOperation(newest.at),
+		ports,
+	);
 	ports.links.done(agentId, "stop");
 	return newest;
 }

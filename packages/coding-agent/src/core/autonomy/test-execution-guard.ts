@@ -8,7 +8,7 @@ import { readFileSync, statSync } from "node:fs";
 import nodePath from "node:path";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import { normalizeOwnerRule, type OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
-import { extractToolShellArgvs } from "./edge-policy.ts";
+import { commandBasename, extractToolShellArgvs } from "./edge-policy.ts";
 
 export interface TestCommandClassification {
 	readonly matched: true;
@@ -39,13 +39,6 @@ const LOCAL_TRIAL_NAME =
 	/(?:^|[./:_-])(?:tests?|e2e|vitest|jest|playwright|cypress|pytest|probes?|bench(?:mark)?s?|stress|soak|fuzz)(?:$|[./:_-])/i;
 const MAX_SCANNED_PACKAGE_SCRIPTS = 64;
 const MAX_PACKAGE_MANIFEST_BYTES = 1024 * 1024;
-
-function toolBasename(token: string): string {
-	return nodePath.win32
-		.basename(token)
-		.replace(/\.(?:exe|cmd|bat|ps1)$/i, "")
-		.toLowerCase();
-}
 
 function isTestScriptName(scriptName: string): boolean {
 	const lower = scriptName.toLowerCase();
@@ -95,12 +88,12 @@ function classifySingleInvocation(
 	let index = 0;
 	while (
 		index < argv.length &&
-		(toolBasename(argv[index]!) === "env" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[index]!))
+		(commandBasename(argv[index]!) === "env" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[index]!))
 	) {
 		index++;
 	}
 	if (index >= argv.length) return undefined;
-	const tool = toolBasename(argv[index]!);
+	const tool = commandBasename(argv[index]!);
 	const rest = argv.slice(index + 1);
 	const pos = rest.filter((token) => !token.startsWith("-") && token !== "--");
 
@@ -114,7 +107,7 @@ function classifySingleInvocation(
 
 	if (WRAPPED_EXEC_RUNNERS.has(tool)) {
 		const inner = pos[0]?.toLowerCase();
-		if (inner && DIRECT_TEST_RUNNERS.has(toolBasename(inner))) return `${tool} ${inner}`;
+		if (inner && DIRECT_TEST_RUNNERS.has(commandBasename(inner))) return `${tool} ${inner}`;
 		if (inner === "playwright" && pos[1]?.toLowerCase() === "test") return `${tool} playwright test`;
 		if (inner === "cypress" && (pos[1]?.toLowerCase() === "run" || pos[1]?.toLowerCase() === "open")) {
 			return `${tool} cypress`;

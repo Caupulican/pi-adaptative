@@ -9,7 +9,11 @@ import {
 	type OrchestrationModelBinding,
 	type OrchestrationThinkingLevel,
 } from "../../../core/orchestration/contracts.ts";
-import { MAX_WORKER_DELEGATION_MAX_USD, MAX_WORKER_ROUTE_PROVIDERS } from "../../../core/settings/settings-rules.ts";
+import {
+	MAX_WORKER_DELEGATION_MAX_USD,
+	MAX_WORKER_ROUTE_PROVIDERS,
+	normalizeWorkerDelegationLayer,
+} from "../../../core/settings/settings-rules.ts";
 import type {
 	SettingsScope,
 	WorkerAccountPolicy,
@@ -19,7 +23,6 @@ import type {
 import type { WorkerDelegationSettingsPatch } from "../../../core/settings/worker-delegation-settings.ts";
 import type { ThinkingLevel } from "../../../kernel/index.ts";
 import {
-	AUTO_LEARN_CUSTOM_MODEL_VALUE,
 	ModelSelectionSubmenu,
 	SelectSubmenu,
 	SettingsListSubmenu,
@@ -107,9 +110,9 @@ class WorkerRouteProvidersSubmenu extends Container {
 	private child: Component | null = null;
 	private readonly scope: SettingsScope;
 	private readonly options: WorkerDelegationSubmenuOptions;
-	private readonly onDone: (summary: string) => void;
+	private readonly onDone: () => void;
 
-	constructor(scope: SettingsScope, options: WorkerDelegationSubmenuOptions, onDone: (summary: string) => void) {
+	constructor(scope: SettingsScope, options: WorkerDelegationSubmenuOptions, onDone: () => void) {
 		super();
 		this.scope = scope;
 		this.options = options;
@@ -175,9 +178,19 @@ class WorkerRouteProvidersSubmenu extends Container {
 			items,
 			items[0]?.value ?? ROUTE_ACTION_AUTO,
 			(value) => this.handleSelect(value),
-			() => this.onDone(formatRouteSummary(this.options.readState(this.scope))),
+			this.onDone,
 		);
 		this.addChild(this.listMenu);
+	}
+
+	private addRoute(route: string | undefined): void {
+		if (route !== undefined) {
+			const next = this.activeRoutes(this.options.readState(this.scope));
+			if (route) next.push(route);
+			this.saveRoutes(next);
+		}
+		this.child = null;
+		this.rebuild();
 	}
 
 	private handleSelect(value: string): void {
@@ -193,14 +206,7 @@ class WorkerRouteProvidersSubmenu extends Container {
 				text.addProviderSubtitle,
 				this.options.providerOptions,
 				"",
-				(provider) => {
-					const view = this.options.readState(this.scope);
-					const next = this.activeRoutes(view);
-					if (provider && !next.includes(provider)) next.push(provider);
-					this.saveRoutes(next);
-					this.child = null;
-					this.rebuild();
-				},
+				(provider) => this.addRoute(provider),
 				() => {
 					this.child = null;
 				},
@@ -209,37 +215,16 @@ class WorkerRouteProvidersSubmenu extends Container {
 		}
 		if (value === ROUTE_ACTION_ADD_MODEL) {
 			const picker = screenText().modelPicker.workerModel;
-			const options: SelectItem[] = [
-				...this.options.modelOptions,
-				{
-					value: AUTO_LEARN_CUSTOM_MODEL_VALUE,
-					label: screenText().modelPicker.manualOption,
-					description: picker.customDescription,
-				},
-			];
 			this.child = new ModelSelectionSubmenu(
-				options,
+				this.options.modelOptions,
 				"",
-				(selected) => {
-					const trimmed = selected.trim();
-					if (trimmed) {
-						const view = this.options.readState(this.scope);
-						const next = this.activeRoutes(view);
-						if (!next.includes(trimmed)) next.push(trimmed);
-						this.saveRoutes(next);
-					}
-					this.child = null;
-					this.rebuild();
-				},
+				(selected) => this.addRoute(selected.trim() || undefined),
 				() => {
 					this.child = null;
 				},
 				{
-					title: picker.title,
-					description: picker.description,
-					customTitle: picker.customTitle,
-					customDescription: picker.customDescription,
-					customEmptyHint: picker.customEmptyHint,
+					...picker,
+					manualDescription: picker.customDescription,
 					customEmptyValue: "",
 				},
 			);
@@ -304,68 +289,84 @@ class WorkerRouteProvidersSubmenu extends Container {
 }
 
 export class WorkerDelegationSettingsSubmenu extends SettingsListSubmenu {
-	private scope: SettingsScope;
-	private readonly options: WorkerDelegationSubmenuOptions;
-	private readonly items: SettingItem[];
-
 	constructor(options: WorkerDelegationSubmenuOptions) {
 		super();
-		this.options = options;
-		this.scope = options.initialScope ?? "global";
-		const initial = this.options.readState(this.scope);
+		let scope: SettingsScope = options.initialScope ?? "global";
+		const initial = options.readState(scope);
 		const text = screenText().workerDelegation;
+		const editLimit =
+			(field: "maxUsd" | "maxWallClockMs"): NonNullable<SettingItem["submenu"]> =>
+			(_currentValue, done) => {
+				const current = options.readState(scope);
+				const budget = field === "maxUsd";
+				return new TextInputSubmenu(
+					budget ? text.budgetTitle : text.millisecondsTitle,
+					budget ? text.budgetDescription(MAX_WORKER_DELEGATION_MAX_USD) : text.millisecondsDescription,
+					String(current.effective[field]),
+					(value) => {
+						const normalized = normalizeWorkerDelegationLayer({ [field]: Number(value.trim()) });
+						if (!normalized || !Object.hasOwn(normalized, field)) return done();
+						const limit = normalized[field];
+						options.onPatch({ [field]: limit }, scope);
+						refreshRows();
+						done(String(limit));
+					},
+					() => done(),
+					budget ? text.budgetHint(MAX_WORKER_DELEGATION_MAX_USD) : text.millisecondsHint,
+				);
+			};
 
-		this.items = [
-			{
+		const rows = {
+			scope: {
 				id: "worker-delegation-scope",
 				label: text.scope.label,
 				description: text.scope.description,
-				currentValue: this.scope,
+				currentValue: "",
 				values: ["global", "project"],
 				valueLabels: screenText().valueLabels.scope,
 			},
-			{
+			enabled: {
 				id: "worker-delegation-enabled",
 				label: text.enabled.label,
 				description: text.enabled.description,
-				currentValue: String(initial.effective.enabled),
+				currentValue: "",
 				values: ["true", "false"],
 				valueLabels: screenText().valueLabels.onOff,
 			},
-			{
+			account: {
 				id: "worker-delegation-account",
 				label: text.account.label,
 				description: text.account.description,
-				currentValue: initial.effective.account,
+				currentValue: "",
 				values: ["other", "same"],
 				valueLabels: screenText().valueLabels.workerAccount,
 			},
-			{
+			thinking: {
 				id: "worker-delegation-thinking",
 				label: text.thinking.label,
 				description: text.thinking.description,
-				currentValue: initial.effective.thinking,
+				currentValue: "",
 				values: ["step_down", "inherit"],
 				valueLabels: screenText().valueLabels.workerThinking,
 			},
-			{
+			routing: {
 				id: "worker-delegation-routing",
 				label: text.routing.label,
-				description: this.routingDescription(initial),
-				currentValue: formatRouteSummary(initial),
+				description: "",
+				currentValue: "",
 				submenu: (_currentValue, done) =>
-					new WorkerRouteProvidersSubmenu(this.scope, this.options, (summary) => {
-						this.refreshRows();
-						done(summary);
+					new WorkerRouteProvidersSubmenu(scope, options, () => {
+						refreshRows();
+						done();
 					}),
 			},
-			{
+			defaultPin: {
 				id: "worker-delegation-default-pin",
 				label: text.defaultPin.label,
-				description: this.defaultPinDescription(initial),
-				currentValue: formatDefaultPinSummary(initial.effective.defaultPin),
+				description: "",
+				currentValue: "",
 				submenu: (_currentValue, done) => {
-					const current = this.options.readState(this.scope);
+					const current = options.readState(scope);
 					const picker = screenText().modelPicker.workerPin;
 					const currentRef = current.effective.defaultPin
 						? `${current.effective.defaultPin.provider}/${current.effective.defaultPin.modelId}`
@@ -376,12 +377,7 @@ export class WorkerDelegationSettingsSubmenu extends SettingsListSubmenu {
 							label: text.defaultPin.autoOption,
 							description: text.defaultPin.autoOptionDescription,
 						},
-						...this.options.modelOptions,
-						{
-							value: AUTO_LEARN_CUSTOM_MODEL_VALUE,
-							label: screenText().modelPicker.manualOption,
-							description: picker.customDescription,
-						},
+						...options.modelOptions,
 					];
 					return new ModelSelectionSubmenu(
 						pinOptions,
@@ -389,45 +385,42 @@ export class WorkerDelegationSettingsSubmenu extends SettingsListSubmenu {
 						(value) => {
 							const trimmed = value.trim();
 							if (!trimmed) {
-								this.options.onPatch({ defaultModelPin: undefined }, this.scope);
+								options.onPatch({ defaultModelPin: undefined }, scope);
 							} else {
 								const parsed = parseProviderModelRef(trimmed);
 								if (parsed) {
 									const thinkingLevel = defaultThinkingForPin(
 										`${parsed.provider}/${parsed.modelId}`,
 										current.effective.defaultPin?.thinkingLevel,
-										this.options.resolveModelThinkingLevels,
+										options.resolveModelThinkingLevels,
 									);
-									this.options.onPatch(
+									options.onPatch(
 										{
 											defaultModelPin: { provider: parsed.provider, modelId: parsed.modelId, thinkingLevel },
 										},
-										this.scope,
+										scope,
 									);
 								}
 							}
-							const refreshed = this.refreshRows();
-							done(formatDefaultPinSummary(refreshed.effective.defaultPin));
+							refreshRows();
+							done();
 						},
 						() => done(),
 						{
-							title: picker.title,
-							description: picker.description,
-							customTitle: picker.customTitle,
-							customDescription: picker.customDescription,
-							customEmptyHint: picker.customEmptyHint,
+							...picker,
+							manualDescription: picker.customDescription,
 							customEmptyValue: "",
 						},
 					);
 				},
 			},
-			{
+			defaultPinThinking: {
 				id: "worker-delegation-default-pin-thinking",
 				label: text.defaultPinThinking.label,
 				description: text.defaultPinThinking.description,
-				currentValue: initial.effective.defaultPin?.thinkingLevel ?? text.defaultPin.autoValue,
+				currentValue: "",
 				submenu: (_currentValue, done) => {
-					const current = this.options.readState(this.scope);
+					const current = options.readState(scope);
 					const pin = current.effective.defaultPin;
 					if (!pin) {
 						return new SelectSubmenu(
@@ -440,10 +433,9 @@ export class WorkerDelegationSettingsSubmenu extends SettingsListSubmenu {
 						);
 					}
 					const ref = `${pin.provider}/${pin.modelId}`;
-					const levels = (
-						this.options.resolveModelThinkingLevels?.(ref) ?? [...ORCHESTRATION_THINKING_LEVELS]
-					).filter((level): level is OrchestrationThinkingLevel =>
-						(ORCHESTRATION_THINKING_LEVELS as readonly string[]).includes(level),
+					const levels = (options.resolveModelThinkingLevels?.(ref) ?? [...ORCHESTRATION_THINKING_LEVELS]).filter(
+						(level): level is OrchestrationThinkingLevel =>
+							(ORCHESTRATION_THINKING_LEVELS as readonly string[]).includes(level),
 					);
 					return new SelectSubmenu(
 						text.defaultPinThinking.title,
@@ -452,7 +444,7 @@ export class WorkerDelegationSettingsSubmenu extends SettingsListSubmenu {
 						pin.thinkingLevel ?? levels[0] ?? "off",
 						(selected) => {
 							if (selected) {
-								this.options.onPatch(
+								options.onPatch(
 									{
 										defaultModelPin: {
 											provider: pin.provider,
@@ -460,145 +452,88 @@ export class WorkerDelegationSettingsSubmenu extends SettingsListSubmenu {
 											thinkingLevel: selected as OrchestrationThinkingLevel,
 										},
 									},
-									this.scope,
+									scope,
 								);
 							}
-							const refreshed = this.refreshRows();
-							done(refreshed.effective.defaultPin?.thinkingLevel ?? text.defaultPin.autoValue);
+							refreshRows(options.readState(scope), text.defaultPin.autoValue);
+							done();
 						},
 						() => done(),
 					);
 				},
 			},
-			{
+			maxUsd: {
 				id: "worker-delegation-max-usd",
 				label: text.budget.label,
 				description: text.budget.description,
-				currentValue: String(initial.effective.maxUsd),
-				submenu: (_currentValue, done) => {
-					const current = this.options.readState(this.scope);
-					return new TextInputSubmenu(
-						text.budgetTitle,
-						text.budgetDescription(MAX_WORKER_DELEGATION_MAX_USD),
-						String(current.effective.maxUsd),
-						(value) => {
-							const maxUsd = Number(value.trim());
-							if (Number.isFinite(maxUsd) && maxUsd >= 0 && maxUsd <= MAX_WORKER_DELEGATION_MAX_USD) {
-								this.options.onPatch({ maxUsd }, this.scope);
-								this.refreshRows();
-								done(String(maxUsd));
-								return;
-							}
-							done();
-						},
-						() => done(),
-						text.budgetHint(MAX_WORKER_DELEGATION_MAX_USD),
-					);
-				},
+				currentValue: "",
+				submenu: editLimit("maxUsd"),
 			},
-			{
+			maxWallClockMs: {
 				id: "worker-delegation-max-wall-clock-ms",
 				label: text.milliseconds.label,
 				description: text.milliseconds.description,
-				currentValue: String(initial.effective.maxWallClockMs),
-				submenu: (_currentValue, done) => {
-					const current = this.options.readState(this.scope);
-					return new TextInputSubmenu(
-						text.millisecondsTitle,
-						text.millisecondsDescription,
-						String(current.effective.maxWallClockMs),
-						(value) => {
-							const maxWallClockMs = Number(value.trim());
-							if (Number.isSafeInteger(maxWallClockMs) && maxWallClockMs >= 0) {
-								this.options.onPatch({ maxWallClockMs }, this.scope);
-								this.refreshRows();
-								done(String(maxWallClockMs));
-								return;
-							}
-							done();
-						},
-						() => done(),
-						text.millisecondsHint,
-					);
-				},
+				currentValue: "",
+				submenu: editLimit("maxWallClockMs"),
 			},
-			{
+			writeEnabled: {
 				id: "worker-delegation-write-enabled",
 				label: text.writeEnabled.label,
 				description: text.writeEnabled.description,
-				currentValue: String(initial.effective.writeEnabled),
+				currentValue: "",
 				values: ["true", "false"],
 				valueLabels: screenText().valueLabels.onOff,
 			},
-		];
+		} satisfies Record<string, SettingItem>;
 
+		const refreshRows = (view = options.readState(scope), autoValue?: string): void => {
+			const { effective } = view;
+			const labels = screenText().workerDelegation;
+			const inherited =
+				scope === "project" && view.scopeLayer?.routeProviders === undefined && view.globalHasRouteProviders;
+			rows.scope.currentValue = scope;
+			rows.enabled.currentValue = String(effective.enabled);
+			rows.account.currentValue = effective.account;
+			rows.thinking.currentValue = effective.thinking;
+			rows.routing.currentValue = formatRouteSummary(view);
+			rows.routing.description = labels.routing.description(view.previewModel, inherited);
+			rows.defaultPin.currentValue = formatDefaultPinSummary(effective.defaultPin);
+			rows.defaultPin.description = labels.defaultPin.description(
+				scope === "project" && view.defaultPinSource === "global",
+			);
+			rows.defaultPinThinking.currentValue =
+				effective.defaultPin?.thinkingLevel ?? autoValue ?? labels.defaultPin.autoValue;
+			rows.maxUsd.currentValue = String(effective.maxUsd);
+			rows.maxWallClockMs.currentValue = String(effective.maxWallClockMs);
+			rows.writeEnabled.currentValue = String(effective.writeEnabled);
+		};
+		refreshRows(initial, text.defaultPin.autoValue);
 		this.mountSettingsList(
-			this.items,
+			Object.values(rows),
 			(id, newValue) => {
 				switch (id) {
 					case "worker-delegation-scope":
 						// Switching save scope only updates which scope receives future edits; it writes nothing.
-						this.scope = newValue as SettingsScope;
-						this.refreshRows();
-						return;
+						scope = newValue as SettingsScope;
+						break;
 					case "worker-delegation-enabled":
-						this.options.onPatch({ enabled: newValue === "true" }, this.scope);
+						options.onPatch({ enabled: newValue === "true" }, scope);
 						break;
 					case "worker-delegation-account":
-						this.options.onPatch({ account: newValue as WorkerAccountPolicy }, this.scope);
+						options.onPatch({ account: newValue as WorkerAccountPolicy }, scope);
 						break;
 					case "worker-delegation-thinking":
-						this.options.onPatch({ thinking: newValue as WorkerThinkingPolicy }, this.scope);
+						options.onPatch({ thinking: newValue as WorkerThinkingPolicy }, scope);
 						break;
 					case "worker-delegation-write-enabled":
-						this.options.onPatch({ writeEnabled: newValue === "true" }, this.scope);
+						options.onPatch({ writeEnabled: newValue === "true" }, scope);
 						break;
 					default:
 						return;
 				}
-				this.refreshRows();
+				refreshRows();
 			},
-			this.options.onCancel,
+			options.onCancel,
 		);
-	}
-
-	private routingDescription(view: WorkerDelegationEditableView): string {
-		const inherited =
-			this.scope === "project" && view.scopeLayer?.routeProviders === undefined && view.globalHasRouteProviders;
-		return screenText().workerDelegation.routing.description(view.previewModel, inherited);
-	}
-
-	private defaultPinDescription(view: WorkerDelegationEditableView): string {
-		const shadowedByGlobal = this.scope === "project" && view.defaultPinSource === "global";
-		return screenText().workerDelegation.defaultPin.description(shadowedByGlobal);
-	}
-
-	private refreshRows(): WorkerDelegationEditableView {
-		const view = this.options.readState(this.scope);
-		const byId = new Map(this.items.map((item) => [item.id, item]));
-		const set = (id: string, value: string, description?: string) => {
-			const item = byId.get(id);
-			if (!item) return;
-			item.currentValue = value;
-			if (description !== undefined) item.description = description;
-		};
-		set("worker-delegation-scope", this.scope);
-		set("worker-delegation-enabled", String(view.effective.enabled));
-		set("worker-delegation-account", view.effective.account);
-		set("worker-delegation-thinking", view.effective.thinking);
-		set("worker-delegation-routing", formatRouteSummary(view), this.routingDescription(view));
-		set(
-			"worker-delegation-default-pin",
-			formatDefaultPinSummary(view.effective.defaultPin),
-			this.defaultPinDescription(view),
-		);
-		set(
-			"worker-delegation-default-pin-thinking",
-			view.effective.defaultPin?.thinkingLevel ?? screenText().workerDelegation.defaultPin.autoValue,
-		);
-		set("worker-delegation-max-usd", String(view.effective.maxUsd));
-		set("worker-delegation-max-wall-clock-ms", String(view.effective.maxWallClockMs));
-		set("worker-delegation-write-enabled", String(view.effective.writeEnabled));
-		return view;
 	}
 }

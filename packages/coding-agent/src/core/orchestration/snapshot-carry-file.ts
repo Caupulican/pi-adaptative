@@ -15,13 +15,14 @@
  * ignores an unbound manifest and removes it and its chains at its next compaction.
  */
 
-import { createHash } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { JsonObject } from "../autonomy/contracts.ts";
 import { atomicTemporaryTarget, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import type { FaultableFs } from "../util/faultable-fs.ts";
+import { isNonNegativeSafeInteger, isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 import {
 	isOrchestrationEvent,
 	MAX_ORCHESTRATION_PROJECTION_SNAPSHOT_BYTES,
@@ -98,18 +99,6 @@ export function isCarriedFileName(name: string): boolean {
 	return MANIFEST_FILE_PATTERN.test(name);
 }
 
-function digestOf(content: unknown): string {
-	return createHash("sha256").update(JSON.stringify(content)).digest("hex");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-function isDigest(value: unknown): value is string {
-	return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-}
-
 function chunkFileName(sequence: number): string {
 	return `${String(sequence).padStart(16, "0")}.json`;
 }
@@ -126,7 +115,7 @@ function readCarriedJson(path: string, maxBytes: number, label: string): Record<
 			`Failed to parse ${label}: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
-	if (!isRecord(parsed)) throw new OrchestrationEventStoreError(`Invalid ${label}.`);
+	if (!isRecordObject(parsed)) throw new OrchestrationEventStoreError(`Invalid ${label}.`);
 	return parsed;
 }
 
@@ -136,17 +125,16 @@ function invalid(label: string): never {
 
 function chainOf(value: unknown, label: string): CarriedChain {
 	if (
-		!isRecord(value) ||
+		!isRecordObject(value) ||
 		!hasExactFields(value, CHAIN_FIELDS) ||
 		typeof value.chain !== "string" ||
 		!CHAIN_NAME_PATTERN.test(value.chain) ||
-		(value.base !== null && !isDigest(value.base)) ||
-		!Number.isSafeInteger(value.chunks) ||
-		Number(value.chunks) < 0 ||
-		(value.chunks === 0 ? value.head !== null : !isDigest(value.head))
+		(value.base !== null && !isSha256Hex(value.base)) ||
+		!isNonNegativeSafeInteger(value.chunks) ||
+		(value.chunks === 0 ? value.head !== null : !isSha256Hex(value.head))
 	)
 		return invalid(label);
-	return { chain: value.chain, base: value.base, chunks: Number(value.chunks), head: value.head as string | null };
+	return { chain: value.chain, base: value.base, chunks: value.chunks, head: value.head as string | null };
 }
 
 /**
@@ -171,11 +159,11 @@ export function readCarriedManifest(
 		file.version !== 1 ||
 		file.throughOrdinal !== throughOrdinal ||
 		typeof file.snapshotDigest !== "string" ||
-		!isRecord(file.chains)
+		!isRecordObject(file.chains)
 	)
 		return invalid(MANIFEST_LABEL);
 	const { version, chains } = file;
-	if (digestOf({ version, throughOrdinal, snapshotDigest: file.snapshotDigest, chains }) !== file.digest)
+	if (sha256Json({ version, throughOrdinal, snapshotDigest: file.snapshotDigest, chains }) !== file.digest)
 		throw new OrchestrationEventStoreError(`${MANIFEST_LABEL} digest mismatch.`);
 	if (file.snapshotDigest !== snapshotDigest) return undefined;
 	const decoded: Record<string, CarriedChain> = {};
@@ -204,9 +192,10 @@ function readBase(dir: string, expected: string): JsonObject {
 		MAX_ORCHESTRATION_PROJECTION_SNAPSHOT_BYTES + FILE_OVERHEAD_BYTES,
 		label,
 	);
-	if (!file || !hasExactFields(file, BASE_FIELDS) || file.version !== 1 || !isRecord(file.base)) return invalid(label);
+	if (!file || !hasExactFields(file, BASE_FIELDS) || file.version !== 1 || !isRecordObject(file.base))
+		return invalid(label);
 	const base = toJsonObject(file.base);
-	if (file.digest !== expected || digestOf({ version: 1, base }) !== expected)
+	if (file.digest !== expected || sha256Json({ version: 1, base }) !== expected)
 		throw new OrchestrationEventStoreError(`${label} digest mismatch.`);
 	return base;
 }
@@ -218,7 +207,7 @@ function* readChunks(dir: string, chain: CarriedChain): Generator<OrchestrationE
 		const file = readCarriedJson(join(dir, chunkFileName(sequence)), CHUNK_EVENT_BYTES + FILE_OVERHEAD_BYTES, label);
 		if (!file || !hasExactFields(file, CHUNK_FIELDS) || file.version !== 1 || !Array.isArray(file.events))
 			return invalid(label);
-		if (file.previous !== previous || digestOf({ version: 1, previous, events: file.events }) !== file.digest)
+		if (file.previous !== previous || sha256Json({ version: 1, previous, events: file.events }) !== file.digest)
 			throw new OrchestrationEventStoreError(`${label} does not follow its chain.`);
 		for (const event of file.events) {
 			if (!isOrchestrationEvent(event)) return invalid(`${label} event`);
@@ -265,12 +254,12 @@ export function writeCarried(
 	const chains: Record<string, CarriedChain> = {};
 	for (const [key, write] of Object.entries(carried)) {
 		const kept = prior?.chains[key];
-		const chain = kept?.chain ?? `${String(throughOrdinal).padStart(16, "0")}-${digestOf(key).slice(0, 24)}`;
+		const chain = kept?.chain ?? `${String(throughOrdinal).padStart(16, "0")}-${sha256Json(key).slice(0, 24)}`;
 		const dir = join(paths.carriedDir, chain);
 		let base = kept ? kept.base : null;
 		if (!kept && write.base) {
 			const content = { version: 1, base: write.base };
-			base = digestOf(content);
+			base = sha256Json(content);
 			const serialized = serializeCompactBounded(
 				{ ...content, digest: base },
 				MAX_ORCHESTRATION_PROJECTION_SNAPSHOT_BYTES + FILE_OVERHEAD_BYTES,
@@ -282,7 +271,7 @@ export function writeCarried(
 		let head = kept?.head ?? null;
 		for (const events of chunksOf(write.events)) {
 			const content = { version: 1, previous: head, events };
-			const digest = digestOf(content);
+			const digest = sha256Json(content);
 			const serialized = serializeCompactBounded(
 				{ ...content, digest },
 				CHUNK_EVENT_BYTES + FILE_OVERHEAD_BYTES,
@@ -296,7 +285,7 @@ export function writeCarried(
 	}
 	const file = carriedFileName(throughOrdinal);
 	const version = 1;
-	const digest = digestOf({ version, throughOrdinal, snapshotDigest, chains });
+	const digest = sha256Json({ version, throughOrdinal, snapshotDigest, chains });
 	const serialized = serializeCompactBounded(
 		{ version, throughOrdinal, snapshotDigest, chains, digest },
 		MAX_ORCHESTRATION_PROJECTION_SNAPSHOT_BYTES,

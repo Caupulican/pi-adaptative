@@ -1,5 +1,7 @@
 /** Live provenance for a complete worker handoff and the work reports minted by the terminal report writer. */
 
+import { isNonNullObject } from "../util/value-guards.ts";
+
 interface WorkerHandoff {
 	readonly content: string;
 	readonly attemptIds: readonly string[];
@@ -36,5 +38,5 @@ export function recordLiveWorkerReport(data: { claimId: string }): void {
 }
 
 export function isLiveWorkerReport(data: unknown, claimId: string): boolean {
-	return !!data && typeof data === "object" && reports.get(data) === claimId;
+	return isNonNullObject(data) && reports.get(data) === claimId;
 }

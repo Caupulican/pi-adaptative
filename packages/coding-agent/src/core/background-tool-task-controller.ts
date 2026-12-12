@@ -13,6 +13,7 @@ import {
 	type ToolInvocationObservation,
 	type ToolInvocationReceipt,
 } from "../kernel/index.ts";
+import { runSettlesWithin, type TimerPort } from "../kernel/timer-port.ts";
 import { readToolFailureTelemetry, type ToolFailureTelemetry } from "../kernel/tool-failure-memory.ts";
 import {
 	decodePreservedExecuteDetails,
@@ -33,20 +34,20 @@ import {
 	decodeBackgroundToolImageManifest,
 	readBackgroundToolImage,
 } from "./background-tool-images.ts";
-import {
-	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
-	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
-	loadBackgroundToolTaskRecordsNewestFirst,
-	taskNumber,
-} from "./background-tool-task-idempotency.ts";
+import { hasBackgroundToolIdentity, isTaskTimestamp, taskNumber } from "./background-tool-task-idempotency.ts";
 import { BackgroundToolTaskPersistence } from "./background-tool-task-persistence.ts";
-import { runningBackgroundToolTaskCount, runningBackgroundToolTaskIds } from "./background-tool-task-views.ts";
+import {
+	type BackgroundToolTaskLiveView,
+	liveBackgroundToolTasks,
+	runningBackgroundToolTaskCount,
+	runningBackgroundToolTaskIds,
+} from "./background-tool-task-views.ts";
 import type { ArtifactStore } from "./context/context-artifacts.ts";
 import { formatArtifactNotice, packToolOutput } from "./context/tool-output-packer.ts";
+import { notifyActivity } from "./observer-dispatch.ts";
 import { oneLine } from "./provider-tool-text.ts";
 import { boundedRedactedDiagnosticText } from "./security/secret-text.ts";
 import { releaseExclusiveHold } from "./tools/file-mutation-queue.ts";
-import type { TimerPort } from "./util/timer-port.ts";
 import { hasOnlyKeys, isPlainRecord, isRecordObject } from "./util/value-guards.ts";
 import { type WaitEndReason, type WaitStatusEvent, type WaitSteer, type WakeSource, waitFor } from "./util/wait.ts";
 
@@ -63,12 +64,6 @@ export const DEFAULT_BACKGROUND_TOOL_TASK_WAIT_TIMEOUT_MS = 300_000;
 export const DEFAULT_BACKGROUND_TOOL_TASK_MAX_RUNTIME_MS = 3_600_000;
 /** Grace for an abort-aware executor to publish its real terminal result before the host fences it. */
 export const DEFAULT_BACKGROUND_TOOL_TASK_CANCEL_GRACE_MS = 5_000;
-export {
-	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
-	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
-	loadBackgroundToolTaskRecordsNewestFirst,
-};
-
 const MAX_RETAINED_TERMINAL_TASKS = 64;
 const MAX_INLINE_OUTPUT_BYTES = 32 * 1024;
 const MAX_INLINE_OUTPUT_LINES = 400;
@@ -114,7 +109,10 @@ type BackgroundToolVerification = VerificationRecord & {
 	originTaskId: string;
 };
 
-export type BackgroundToolTaskRef = Pick<BackgroundToolTaskRecord, "taskId" | "toolCallId" | "goalId" | "status">;
+export type BackgroundToolTaskRef = Pick<
+	BackgroundToolTaskRecord,
+	"taskId" | "toolCallId" | "goalId" | "status" | "terminalDelivery" | "piVerification"
+>;
 
 /** The wake source of a task wait: the task's terminal. */
 const TASK_TERMINAL_WAKE = "task.terminal";
@@ -148,28 +146,6 @@ export interface BackgroundToolTaskResourceSnapshot {
 	readonly activeNotificationRecords: number;
 	readonly notificationDrainActive: boolean;
 	readonly notificationRetryActive: boolean;
-}
-
-/** Match a goal/task_steps evidence uri to a session background tool task by task id or toolCallId. */
-export function findBackgroundToolTask<T extends BackgroundToolTaskRef>(
-	records: readonly T[],
-	uri: string,
-): T | undefined {
-	const id = uri.trim();
-	if (!id) return undefined;
-	return records.find((record) => record.taskId === id || record.toolCallId === id);
-}
-
-export function collectCitedRunningToolTaskIds(args: {
-	records: readonly BackgroundToolTaskRef[];
-	uris: readonly string[];
-}): string[] {
-	const running = new Set<string>();
-	for (const uri of args.uris) {
-		const task = findBackgroundToolTask(args.records, uri);
-		if (task?.status === "running") running.add(task.taskId);
-	}
-	return [...running];
 }
 
 export interface BackgroundToolTaskRecord {
@@ -206,16 +182,6 @@ export interface BackgroundToolTaskRecord {
 	observedAt?: string;
 	/** Foreground submission epoch captured at `handoff()` for boundary-fold ownership; runtime-only. */
 	ownerEpoch?: number;
-}
-
-export interface BackgroundToolTaskLiveView {
-	taskId: string;
-	toolCallId: string;
-	toolName: string;
-	description: string;
-	startedAt?: string;
-	deadlineAt?: string;
-	elapsedBeforeHandoffMs?: number;
 }
 
 /** What a delivered wake-up actually read on the model's behalf. */
@@ -301,6 +267,7 @@ export interface BackgroundToolTaskControllerDeps {
 		records: readonly BackgroundToolTaskRecord[],
 		options: { wakeParent: boolean },
 	): BackgroundToolTerminalDeliveryResult | Promise<BackgroundToolTerminalDeliveryResult>;
+	onActivityChanged?(): void;
 	onLiveTasksChanged?(tasks: readonly BackgroundToolTaskLiveView[]): void;
 	/** Synchronous accounting observer; failures are reported without withholding the tool terminal. */
 	recordUsage?(taskId: string, usage: Usage): void;
@@ -350,10 +317,6 @@ interface TerminalOutputProjection {
 	omissionLine?: string;
 }
 
-function utf8Bytes(value: string): number {
-	return Buffer.byteLength(value, "utf8");
-}
-
 /**
  * Decide, in emission order and under one message-wide byte budget, which final outputs ride the
  * wake-up itself.
@@ -371,7 +334,7 @@ function projectTerminalOutputs(
 	const candidates = included.map((record) => {
 		const statusLine = `- ${record.taskId}: ${record.status} tool=${record.toolName}`;
 		const output = record.output ?? "";
-		const outputBytes = utf8Bytes(output);
+		const outputBytes = Buffer.byteLength(output);
 		return {
 			statusLine,
 			output,
@@ -386,13 +349,13 @@ function projectTerminalOutputs(
 	// remaining budget in emission order. A later small output still fits after a large one is left out.
 	let total = reservedBytes;
 	for (const candidate of candidates) {
-		total += utf8Bytes(candidate.statusLine) + 1;
-		if (candidate.omissionLine) total += utf8Bytes(candidate.omissionLine) + 1;
+		total += Buffer.byteLength(candidate.statusLine) + 1;
+		if (candidate.omissionLine) total += Buffer.byteLength(candidate.omissionLine) + 1;
 	}
 	return candidates.map((candidate) => {
 		const { statusLine, output, outputBytes, omissionLine } = candidate;
 		if (!omissionLine) return { statusLine, outputBytes };
-		const delta = outputBytes - utf8Bytes(omissionLine);
+		const delta = outputBytes - Buffer.byteLength(omissionLine);
 		if (total + delta > MAX_TERMINAL_MESSAGE_BYTES) return { statusLine, outputBytes, omissionLine };
 		total += delta;
 		return { statusLine, outputBytes, inlineOutput: output };
@@ -407,7 +370,7 @@ function terminalOutputProjectionsFor(records: readonly BackgroundToolTaskRecord
 		? "Parent woke. Final results. Use tool_task action=wait only for omitted output. Never poll."
 		: "Parent was not woken because the owning goal is no longer active. Wait for explicit user input.";
 	const overflowLine = omitted > 0 ? [`- ${omitted} additional terminal tool task(s) omitted.`] : [];
-	const reservedBytes = [header, ...overflowLine, tail].reduce((sum, line) => sum + utf8Bytes(line) + 1, 0);
+	const reservedBytes = [header, ...overflowLine, tail].reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
 	return { included, header, overflowLine, tail, projections: projectTerminalOutputs(included, reservedBytes) };
 }
 
@@ -625,11 +588,8 @@ function retainedBackgroundToolVerification(details: unknown, taskId: string): B
 function decodeRecord(value: unknown, sessionIds: ReadonlySet<string>): BackgroundToolTaskRecord | undefined {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, RECORD_KEYS)) return undefined;
 	if (
-		typeof value.sessionId !== "string" ||
-		value.sessionId.length === 0 ||
+		!hasBackgroundToolIdentity(value) ||
 		!sessionIds.has(value.sessionId) ||
-		typeof value.taskId !== "string" ||
-		taskNumber(value.taskId) === undefined ||
 		typeof value.toolCallId !== "string" ||
 		value.toolCallId.length === 0 ||
 		typeof value.toolName !== "string" ||
@@ -638,12 +598,9 @@ function decodeRecord(value: unknown, sessionIds: ReadonlySet<string>): Backgrou
 			value.status !== "completed" &&
 			value.status !== "failed" &&
 			value.status !== "canceled") ||
-		typeof value.startedAt !== "string" ||
-		!Number.isFinite(Date.parse(value.startedAt)) ||
-		(value.completedAt !== undefined &&
-			(typeof value.completedAt !== "string" || !Number.isFinite(Date.parse(value.completedAt)))) ||
-		(value.deadlineAt !== undefined &&
-			(typeof value.deadlineAt !== "string" || !Number.isFinite(Date.parse(value.deadlineAt)))) ||
+		!isTaskTimestamp(value.startedAt) ||
+		(value.completedAt !== undefined && !isTaskTimestamp(value.completedAt)) ||
+		(value.deadlineAt !== undefined && !isTaskTimestamp(value.deadlineAt)) ||
 		(value.status !== "running" && value.completedAt === undefined) ||
 		(value.goalId !== undefined && (typeof value.goalId !== "string" || value.goalId.length === 0)) ||
 		typeof value.elapsedBeforeHandoffMs !== "number" ||
@@ -848,20 +805,21 @@ export class BackgroundToolTaskController {
 				`Background tool exceeded its maximum managed lifetime of ${this.maxRuntimeMs}ms and did not settle within ${this.cancelGraceMs}ms after cancellation; the underlying operation outcome is unknown.`,
 			);
 		});
-		this.emitLiveTasks();
 		const execution = context.completion.then(
 			(completion) => this.persistence.run(() => this.settle(state, completion)),
 			(error) => this.persistence.run(() => this.settleRejected(state, error)),
 		);
+		const release = () => {
+			this.executions.delete(taskId);
+			notifyActivity(this.deps.onActivityChanged, this.reportError);
+		};
 		this.executions.set(taskId, execution);
-		void execution.then(
-			() => this.executions.delete(taskId),
-			(error: unknown) => {
-				this.executions.delete(taskId);
-				this.retainExecutionFailure(error);
-				this.reportError(`Failed to settle background tool task ${taskId}`, error);
-			},
-		);
+		void execution.then(release, (error: unknown) => {
+			release();
+			this.retainExecutionFailure(error);
+			this.reportError(`Failed to settle background tool task ${taskId}`, error);
+		});
+		this.emitLiveTasks();
 		// The call has left the batch: it is a detached session task now, so it must stop holding the
 		// process-wide exclusive mutation barrier its tool took when it started. A command requested as
 		// background never takes the barrier at all; a clock or manual handoff releases it here, which
@@ -883,6 +841,19 @@ export class BackgroundToolTaskController {
 
 	list(): BackgroundToolTaskRecord[] {
 		return [...this.tasks.values()].map((state) => ({ ...state.record }));
+	}
+
+	/** Only this session redelivers its pending terminals. Eviction from the display cache does not settle them. */
+	listForGoalCompletion(): BackgroundToolTaskRef[] {
+		const sessionId = this.deps.getSessionId();
+		const tasks = new Map<string, BackgroundToolTaskRecord>();
+		for (const record of this.activeNotificationRecords) tasks.set(record.taskId, record);
+		for (const { record } of this.tasks.values()) tasks.set(record.taskId, record);
+		return [...tasks.values()].filter((record) => record.sessionId === sessionId).map((record) => ({ ...record }));
+	}
+	/** A fenced cancellation can outlive its record. Parked deliveries require a new input to restart. */
+	get hasActivity(): boolean {
+		return this.executions.size > 0 || (!this.notificationsParked && this.activeNotificationRecords.size > 0);
 	}
 	readonly getRunningTaskCount = () => runningBackgroundToolTaskCount(this.tasks.values());
 
@@ -1098,29 +1069,17 @@ export class BackgroundToolTaskController {
 				}
 			}
 		}
-		let watchdog: unknown;
 		const failures: unknown[] = [];
 		try {
-			// Preserve bounded cancellation while refusing to report successful release for an
-			// executor that is still running after its terminal record was fenced.
-			await Promise.race([
-				this.settleExecutions(),
-				new Promise<never>((_resolve, reject) => {
-					watchdog = this.deps.timers.setTimeout(
-						() =>
-							reject(
-								new Error(
-									`Background tool execution did not settle within ${this.cancelGraceMs}ms during shutdown`,
-								),
-							),
-						this.cancelGraceMs,
-					);
-				}),
-			]);
+			// A terminal record fences delivery, but the executor may still be running.
+			const pending = this.settleExecutions();
+			if (await runSettlesWithin(pending, this.cancelGraceMs, this.deps.timers)) await pending;
+			else
+				failures.push(
+					new Error(`Background tool execution did not settle within ${this.cancelGraceMs}ms during shutdown`),
+				);
 		} catch (error) {
 			failures.push(error);
-		} finally {
-			if (watchdog !== undefined) this.deps.timers.clearTimeout(watchdog);
 		}
 		try {
 			await this.waitForNotifications();
@@ -1478,9 +1437,9 @@ export class BackgroundToolTaskController {
 			}
 		}
 		state.resolveTerminal(terminalRecord);
+		this.notify(terminalRecord, state.waitingConsumers === 0);
 		this.emitLiveTasks();
 		this.pruneTerminalTasks();
-		this.notify(terminalRecord, state.waitingConsumers === 0);
 	}
 
 	private notify(record: BackgroundToolTaskRecord, wakeParent: boolean): void {
@@ -1543,6 +1502,7 @@ export class BackgroundToolTaskController {
 			return;
 		this.notificationDrain = this.drainNotifications().finally(() => {
 			this.notificationDrain = undefined;
+			notifyActivity(this.deps.onActivityChanged, this.reportError);
 			if (this.queuedNotifications.length > 0 && this.notificationRetryTimer === undefined)
 				this.scheduleNotificationDrain();
 		});
@@ -1643,19 +1603,9 @@ export class BackgroundToolTaskController {
 	}
 
 	private emitLiveTasks(): void {
-		const tasks = [...this.tasks.values()]
-			.filter((state) => state.record.status === "running")
-			.map((state) => ({
-				taskId: state.record.taskId,
-				toolCallId: state.record.toolCallId,
-				toolName: state.record.toolName,
-				description: state.record.summary,
-				startedAt: state.record.startedAt,
-				deadlineAt: state.record.deadlineAt,
-				elapsedBeforeHandoffMs: state.record.elapsedBeforeHandoffMs,
-			}));
 		try {
-			this.deps.onLiveTasksChanged?.(tasks);
+			notifyActivity(this.deps.onActivityChanged, this.reportError);
+			this.deps.onLiveTasksChanged?.(liveBackgroundToolTasks(this.tasks.values()));
 		} catch (error) {
 			this.reportError("Failed to emit background tool task level signal", error);
 		}
@@ -1702,13 +1652,13 @@ export class BackgroundToolTaskController {
 		this.executionFailures.push(messages.join(" | ").slice(0, 1024));
 	}
 
-	private reportError(message: string, error: unknown): void {
+	private readonly reportError = (message: string, error: unknown): void => {
 		try {
 			this.deps.onError?.(message, error);
 		} catch {
 			// Diagnostics must not strand an admitted task, its waiter or its parent notification.
 		}
-	}
+	};
 
 	private now(): Date {
 		return new Date(this.deps.timers.now());

@@ -9,16 +9,17 @@
  * suspended waits for an explicit resume.
  */
 
+import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
+import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import { NONTERMINAL_WORKER_ATTEMPT_STATUSES } from "../orchestration/task-runtime-state.ts";
 import { deliverableWorkerReceipt } from "../orchestration/worker-receipt-publication.ts";
 import { workerTerminalNotificationId } from "../orchestration/worker-terminal-notification.ts";
 import { isOwnerStoppedEnd } from "./worker-fleet-stop.ts";
 import {
 	attemptAwaitsVerification,
 	isManagedWorkerAttempt,
-	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
 	projectWorkerAttemptLaneRecord,
-	selectedWorkerAttempt,
 } from "./worker-lane-projection.ts";
 import { isLocalProcessAlive, isLocalWorkerProcessOwnerProvenDead } from "./worker-process-owner.ts";
 import { ownerLostSuspension } from "./worker-recovery-coordinator.ts";
@@ -66,7 +67,7 @@ export function workerWorkFacts(snapshot: TaskRuntimeProjection): WorkerWorkFact
 			delivery.add(`notification:${id}`);
 	let execution = false;
 	for (const taskId of Object.keys(snapshot.tasks)) {
-		const attempt = selectedWorkerAttempt(snapshot, taskId);
+		const attempt = selectedTaskAttempt(snapshot, taskId);
 		if (!attempt) continue;
 		if (!NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) {
 			// The open enqueues the end of the selected attempt when no notification holds it yet.
@@ -101,16 +102,14 @@ export function workerWorkFacts(snapshot: TaskRuntimeProjection): WorkerWorkFact
 /** Whether the attempt has ended (as its lane reads) other than by the owner's stop. */
 function endNotOwnerStopped(snapshot: TaskRuntimeProjection, attemptId: string): boolean {
 	const record = projectWorkerAttemptLaneRecord(snapshot, attemptId);
-	return (
-		record !== undefined && record.status !== "queued" && record.status !== "running" && !isOwnerStoppedEnd(record)
-	);
+	return record !== undefined && !isActiveLaneStatus(record.status) && !isOwnerStoppedEnd(record);
 }
 
 /** Whether a verification task of `taskId` has an attempt that has not ended: that attempt is the work owed, not the subject. */
 function verifierUnended(snapshot: TaskRuntimeProjection, taskId: string): boolean {
 	return Object.entries(snapshot.tasks).some(([verifierTaskId, task]) => {
 		if (task.task.verificationOfTaskId !== taskId) return false;
-		const attempt: AttemptRuntimeState | undefined = selectedWorkerAttempt(snapshot, verifierTaskId);
+		const attempt: AttemptRuntimeState | undefined = selectedTaskAttempt(snapshot, verifierTaskId);
 		return attempt !== undefined && NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status);
 	});
 }

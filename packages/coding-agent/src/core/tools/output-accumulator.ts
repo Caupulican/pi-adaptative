@@ -6,6 +6,7 @@ import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	type TruncationResult,
+	tailUtf8String,
 	truncateKnownHeadTail,
 } from "../../kernel/utils/truncate.ts";
 import { getProcessWorkRun } from "../../utils/work-directory.ts";
@@ -50,35 +51,12 @@ function defaultTempFilePath(directory: string, prefix: string): string {
 
 const MAX_APPEND_CHUNK_BYTES = 64 * 1024;
 
-function byteLength(text: string): number {
-	return Buffer.byteLength(text, "utf-8");
-}
-
 function formatIoError(error: unknown): string {
 	if (error instanceof Error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		return code ? `${code}: ${error.message}` : error.message;
 	}
 	return String(error);
-}
-
-function tailUtf8String(text: string, maxBytes: number): { text: string; bytes: number } {
-	if (maxBytes <= 0 || text.length === 0) {
-		return { text: "", bytes: 0 };
-	}
-
-	const buffer = Buffer.from(text, "utf-8");
-	if (buffer.length <= maxBytes) {
-		return { text, bytes: buffer.length };
-	}
-
-	let start = buffer.length - maxBytes;
-	while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) {
-		start++;
-	}
-
-	const result = buffer.subarray(start).toString("utf-8");
-	return { text: result, bytes: byteLength(result) };
 }
 
 /**
@@ -277,7 +255,7 @@ export class OutputAccumulator {
 			return;
 		}
 
-		this.totalDecodedBytes += byteLength(text);
+		this.totalDecodedBytes += Buffer.byteLength(text);
 
 		let segmentStart = 0;
 		for (
@@ -302,24 +280,21 @@ export class OutputAccumulator {
 			return;
 		}
 
-		const segmentBytes = byteLength(segment);
+		const segmentBytes = Buffer.byteLength(segment);
 		this.currentLineBytes += segmentBytes;
 		this.hasOpenLine = true;
 
-		if (segmentBytes >= this.maxBytes) {
-			const tail = tailUtf8String(segment, this.maxBytes);
-			this.currentLineText = tail.text;
-			this.currentLineStoredBytes = tail.bytes;
+		if (this.currentLineStoredBytes + segmentBytes <= this.maxBytes) {
+			this.currentLineText += segment;
+			this.currentLineStoredBytes += segmentBytes;
 			return;
 		}
-
-		this.currentLineText += segment;
-		this.currentLineStoredBytes += segmentBytes;
-		if (this.currentLineStoredBytes > this.maxBytes) {
-			const tail = tailUtf8String(this.currentLineText, this.maxBytes);
-			this.currentLineText = tail.text;
-			this.currentLineStoredBytes = tail.bytes;
-		}
+		const tail = tailUtf8String(
+			segmentBytes >= this.maxBytes ? segment : this.currentLineText + segment,
+			this.maxBytes,
+		);
+		this.currentLineText = tail.text;
+		this.currentLineStoredBytes = tail.bytes;
 	}
 
 	private pushCompletedCurrentLine(): void {

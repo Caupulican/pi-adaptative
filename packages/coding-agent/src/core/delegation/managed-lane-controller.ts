@@ -5,12 +5,13 @@ import type { AgentSessionEvent } from "../agent-session-contracts.ts";
 import type { CapabilityEnvelope, WorkerClaim, WorkerClaimStatus, WorkerRequest } from "../autonomy/contracts.ts";
 import { hostFindingBlockerLine } from "../autonomy/host-findings.ts";
 import { getPrivateLaneDeniedPaths } from "../autonomy/lane-private-paths.ts";
-import { isLaneTerminalStatus, type LaneRecord, type LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
 import {
-	getTamperWatchedPaths,
-	ProtectedPathWatch,
-	protectedPathHostOptions,
-} from "../autonomy/protected-path-watch.ts";
+	isActiveLaneStatus,
+	isLaneTerminalStatus,
+	type LaneRecord,
+	type LaneTerminalStatus,
+} from "../autonomy/lane-tracker.ts";
+import { ProtectedPathWatch } from "../autonomy/protected-path-watch.ts";
 import { appendLaneRecordSnapshot, getLatestLaneRecordSnapshots } from "../autonomy/session-lane-record.ts";
 import { recordUsageReceipt, type UsageReceipt, validUsageReceipt } from "../cost/usage-receipt.ts";
 import {
@@ -24,7 +25,12 @@ import type { GoalState } from "../goals/goal-state.ts";
 import { parseKnowledgeGrantReferences } from "../memory/knowledge-grant.ts";
 import { validateProviderUsage } from "../orchestration/attempt-usage.ts";
 import type { ExecutionGrant } from "../orchestration/contracts.ts";
-import { type AttemptRuntimeState, attemptAwaitingLease } from "../orchestration/task-runtime-state.ts";
+import {
+	type AttemptRuntimeState,
+	attemptAwaitingLease,
+	isLeasedOrRunningAttemptStatus,
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+} from "../orchestration/task-runtime-state.ts";
 import { registerInFlightWork } from "../reload-blockers.ts";
 import {
 	endAbandonedPlacements,
@@ -44,7 +50,7 @@ import {
 	reviewManagedLaneChangedFiles,
 } from "./worker-claim.ts";
 import { compileManagedProcessExecutionGrant } from "./worker-execution-policy.ts";
-import { isWorkerTimeoutReasonCode, NONTERMINAL_WORKER_ATTEMPT_STATUSES } from "./worker-lane-projection.ts";
+import { isWorkerTimeoutReasonCode } from "./worker-lane-projection.ts";
 import { ManagedLaneLifetimeInputError, type WorkerLifecycle } from "./worker-lifecycle.ts";
 import { finalizeWorkerClaim } from "./worker-terminal-finalizer.ts";
 
@@ -194,7 +200,7 @@ export class ManagedLaneController {
 		} finally {
 			if (pending) this.hydrated = false;
 			for (const record of this.lifecycle.getManagedRecords()) {
-				if (record.status === "queued" || record.status === "running") this.ensureRegistration(record.laneId);
+				if (isActiveLaneStatus(record.status)) this.ensureRegistration(record.laneId);
 			}
 		}
 	}
@@ -204,11 +210,7 @@ export class ManagedLaneController {
 		const durableIds = new Set(this.lifecycle.getManagedRecords().map((record) => record.laneId));
 		let pending = false;
 		for (const legacy of getLatestLaneRecordSnapshots(getActiveSessionBranchEntries(this.deps.getSessionManager()))) {
-			if (
-				legacy.type !== "managed-worker" ||
-				(legacy.status !== "queued" && legacy.status !== "running") ||
-				durableIds.has(legacy.laneId)
-			) {
+			if (legacy.type !== "managed-worker" || !isActiveLaneStatus(legacy.status) || durableIds.has(legacy.laneId)) {
 				continue;
 			}
 			try {
@@ -257,7 +259,7 @@ export class ManagedLaneController {
 	resolve(callerLaneId: string): string | undefined {
 		this.ensureHydrated();
 		const record = this.lifecycle.getManagedRecord(callerLaneId);
-		return record && (record.status === "queued" || record.status === "running") ? callerLaneId : undefined;
+		return isActiveLaneStatus(record?.status) ? callerLaneId : undefined;
 	}
 
 	/** Records a lane's report; `host` holds what only the host knows of it, never read from the report itself. */
@@ -392,7 +394,7 @@ export class ManagedLaneController {
 		if (!handle && attemptAwaitingLease(attempt) && resolveManagedLaneTerminalStatus(event.status) === "canceled")
 			return this.endUnleased(event, attempt);
 		if (!handle) throw new Error(`Unknown managed worker '${event.laneId}'.`);
-		if (attempt.status !== "leased" && attempt.status !== "running") return undefined;
+		if (!isLeasedOrRunningAttemptStatus(attempt.status)) return undefined;
 		let usage: Usage | undefined;
 		let receipt: UsageReceipt | undefined;
 		const resolvedStatus = resolveManagedLaneTerminalStatus(event.status);
@@ -434,7 +436,7 @@ export class ManagedLaneController {
 			);
 			throw error;
 		}
-		const tamper = this.protectedPathWatches.get(event.laneId)?.finishFindings() ?? [];
+		const tamper = this.protectedPathWatches.get(event.laneId)?.finishFindings(this.warn) ?? [];
 		const review = reviewManagedLaneChangedFiles({
 			changedFiles: claim.changedFiles,
 			envelope: this.deps.getCapabilityEnvelope() ?? {},
@@ -581,14 +583,7 @@ export class ManagedLaneController {
 	private watchProtectedPaths(laneId: string, worktreeLanePath?: string): void {
 		try {
 			const watchCwd = worktreeLanePath ?? this.deps.getCwd();
-			const watch = new ProtectedPathWatch({
-				workerId: laneId,
-				// A lane's repository is the one whose hooks and config its worker could change.
-				paths: getTamperWatchedPaths(watchCwd, this.deps.getAgentDir()),
-				...protectedPathHostOptions(watchCwd, this.deps.getAgentDir()),
-			});
-			watch.start();
-			this.protectedPathWatches.set(laneId, watch);
+			this.protectedPathWatches.set(laneId, new ProtectedPathWatch(laneId, watchCwd, this.deps.getAgentDir()));
 		} catch (error) {
 			this.warn(
 				`Protected-path watch for managed worker ${laneId} unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -659,16 +654,18 @@ export class ManagedLaneController {
 		laneId: string,
 		dispatch: ManagedLaneDispatch,
 	): ExecutionGrant {
+		const agentDir = this.deps.getAgentDir();
+		const cwd = this.deps.getCwd();
 		const compiled = compileManagedProcessExecutionGrant({
-			agentDir: this.deps.getAgentDir(),
+			agentDir,
 			target,
 			laneId,
 			authorizationId: dispatch.authorizationId,
 			role: "implementer",
 			allowedTools: dispatch.allowedTools,
 			writePaths: dispatch.writePaths,
-			cwd: this.deps.getCwd(),
-			deniedPaths: getPrivateLaneDeniedPaths(this.deps.getCwd(), this.deps.getAgentDir()),
+			cwd,
+			deniedPaths: getPrivateLaneDeniedPaths(cwd, agentDir),
 			budget: {
 				maxAttempts: 1,
 				maxWallClockMs: dispatch.leaseTtlMs,

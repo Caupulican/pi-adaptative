@@ -15,6 +15,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_DIR_NAME } from "../config.ts";
+import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
+import { localDayKey } from "../kernel/utils/local-day.ts";
 import { resolvePath } from "../utils/paths.ts";
 import type { AgentIdentity } from "./agent-identity.ts";
 import type { SessionConfinement } from "./autonomy/session-confinement.ts";
@@ -43,7 +45,7 @@ import type {
 	MemorySystem,
 	ResolvedWorkerDelegationSettings,
 } from "./settings/settings-schema.ts";
-import { buildSystemPrompt, promptDate } from "./system-prompt.ts";
+import { buildSystemPrompt } from "./system-prompt.ts";
 import { formatToolSelectionHints, type ToolSelectionHint } from "./tool-selection/promotion.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "./util/timer-port.ts";
 
@@ -192,7 +194,7 @@ export class SystemPromptBuilder {
 	/** Move the pinned date to today; true when it changed (the caller rebuilds the base prompt). */
 	advancePromptDate(now: Date = this._promptNow()): boolean {
 		if (this.isIcmMode()) return false;
-		const today = promptDate(now);
+		const today = localDayKey(now);
 		if (this._promptDate === today) return false;
 		const changed = this._promptDate !== undefined;
 		this._promptDate = today;
@@ -443,7 +445,7 @@ export class SystemPromptBuilder {
 		].filter((part): part is string => Boolean(part));
 		const loadedContextFiles = resourceLoader.getAgentsFiles().agentsFiles;
 
-		this._promptDate ??= promptDate(this._promptNow());
+		this._promptDate ??= localDayKey(this._promptNow());
 		const writeSource = {
 			getSessionConfinement: () => this.deps.getSessionConfinement(),
 			getForegroundToolNames: () => validToolNames,
@@ -511,7 +513,10 @@ export class SystemPromptBuilder {
 		const availableChars =
 			modelCapability.systemPromptMaxChars === undefined
 				? undefined
-				: Math.max(0, modelCapability.systemPromptMaxChars - buildSystemPrompt(options).length - 2);
+				: Math.max(
+						0,
+						modelCapability.systemPromptMaxChars - sealSystemPrompt(buildSystemPrompt(options)).length - 2,
+					);
 		const memory = this._buildStaticMemoryPrompt(modelCapability, availableChars);
 		options.appendSystemPrompt =
 			[...appendSystemPromptParts, ...(memory ? [memory] : []), ...(loaderAppendSystemPrompt ?? [])].join("\n\n") ||

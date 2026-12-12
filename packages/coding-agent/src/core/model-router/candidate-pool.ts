@@ -3,6 +3,7 @@ import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { findRenamedFreeTierModel } from "../model-registry.ts";
+import { formatModelBinding, formatModelRef, modelIdentityKey } from "../models/model-identity.ts";
 import {
 	MAX_ORCHESTRATION_MODEL_ID_LENGTH,
 	MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH,
@@ -43,13 +44,13 @@ export function resolveWorkerModelReference(
 		// Keep version numbers intact. "Sol 6.2" and "gpt-6.2-sol" can name the same favorite.
 		const tokens = (value: string): string[] => value.toLowerCase().match(/[\p{L}\p{N}]+(?:\.[\p{N}]+)*/gu) ?? [];
 		const wanted = tokens(ref);
-		const favoriteRefs = new Set(favorites.map(({ provider, modelId }) => `${provider}/${modelId}`));
+		const favoriteRefs = new Set(favorites.map(formatModelBinding));
 		const names = new Map<string, string>();
 		for (const model of context.catalog()) {
-			const key = `${model.provider}/${model.id}`;
+			const key = formatModelRef(model);
 			if (favoriteRefs.has(key)) names.set(key, model.name);
 		}
-		const nameOf = ({ provider, modelId }: WorkerModelReference) => names.get(`${provider}/${modelId}`) ?? "";
+		const nameOf = (model: WorkerModelReference) => names.get(formatModelBinding(model)) ?? "";
 		matches = favorites.filter((favorite) => needle !== "" && nameOf(favorite).toLowerCase() === needle);
 		if (!matches.length && wanted.length) {
 			matches = favorites.filter((favorite) =>
@@ -60,8 +61,7 @@ export function resolveWorkerModelReference(
 			);
 		}
 	}
-	const candidates = (models: readonly WorkerModelReference[]) =>
-		models.slice(0, 4).map(({ provider, modelId }) => `${provider}/${modelId}`);
+	const candidates = (models: readonly WorkerModelReference[]) => models.slice(0, 4).map(formatModelBinding);
 	if (matches.length === 0) return { ok: false, reason: "unknown", candidates: candidates(favorites) };
 	if (matches.length > 1) return { ok: false, reason: "ambiguous", candidates: candidates(matches) };
 	const model = matches[0]!;
@@ -138,26 +138,26 @@ export function resolveRouterCandidatePool(
 	};
 
 	const available = filterDisabled(registry.getAvailable());
-	const availableKeys = new Set(available.map((model) => `${model.provider}\0${model.id}`));
+	const availableKeys = new Set(available.map((model) => modelIdentityKey(model.provider, model.id)));
 	const resolvedFavoriteKeys = new Set<string>();
 	for (const favorite of options.favorites) {
-		const key = `${favorite.provider}\0${favorite.modelId}`;
+		const key = modelIdentityKey(favorite.provider, favorite.modelId);
 		if (availableKeys.has(key)) {
 			resolvedFavoriteKeys.add(key);
 			continue;
 		}
 		const target = findRenamedFreeTierModel(available, favorite.provider, favorite.modelId);
 		if (target) {
-			resolvedFavoriteKeys.add(`${target.provider}\0${target.id}`);
+			resolvedFavoriteKeys.add(modelIdentityKey(target.provider, target.id));
 		}
 	}
-	const scopedKeys = pool && new Set(pool.models.map((model) => `${model.provider}\0${model.id}`));
+	const scopedKeys = pool && new Set(pool.models.map((model) => modelIdentityKey(model.provider, model.id)));
 	const selectedAdvisorRef = options.selectedAdvisorRef?.trim();
 	const includeAllAvailable =
 		options.favorites.length === 0 && options.includeAllAuthenticatedWhenNoFavorites === true;
 	const models = available.filter((model) => {
-		const key = `${model.provider}\0${model.id}`;
-		const isSelectedAdvisor = selectedAdvisorRef === `${model.provider}/${model.id}`;
+		const key = modelIdentityKey(model.provider, model.id);
+		const isSelectedAdvisor = selectedAdvisorRef === formatModelRef(model);
 		const inBasePool = includeAllAvailable || resolvedFavoriteKeys.has(key) || isSelectedAdvisor;
 		const inScope =
 			!scopedKeys ||
@@ -203,7 +203,7 @@ export function workerModelAllocator(source: {
 
 /** `provider/id` references of the pool, the shape the H-MoE allowlist and diagnostics use. */
 export function routerPoolModelRefs(pool: RouterCandidatePool): string[] {
-	return pool.models.map((model) => `${model.provider}/${model.id}`);
+	return pool.models.map(formatModelRef);
 }
 
 export function formatRouterPoolSourceLabel(source: RouterPoolSource): string {

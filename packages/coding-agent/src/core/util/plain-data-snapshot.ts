@@ -4,7 +4,7 @@
  */
 
 import { types } from "node:util";
-import { isPlainRecord } from "./value-guards.ts";
+import { isNonNullObject, isPlainRecord } from "./value-guards.ts";
 
 export const NON_PLAIN = Symbol("non_plain");
 const MAX_PLAIN_DATA_DEPTH = 64;
@@ -100,7 +100,7 @@ export function snapshotPlainData(
 }
 
 export function isPlainContainer(value: PlainDataValue): value is PlainArraySnapshot | PlainObjectSnapshot {
-	return typeof value === "object" && value !== null;
+	return isNonNullObject(value);
 }
 
 export function samePlainData(a: PlainDataSnapshot, b: PlainDataSnapshot): boolean {

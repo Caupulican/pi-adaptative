@@ -8,16 +8,15 @@
  *
  *   node scripts/check-header-comments.mjs
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { hasLeadingDocHeader, repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
+import { leadingDocHeader, readText, repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const scope = ["packages/coding-agent/src/core", "packages/coding-agent/src/kernel", "packages/coding-agent/src/modes"];
 const baselinePath = join(root, "scripts/header-comments-baseline.json");
 
-const baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
+const baseline = JSON.parse(readText(baselinePath));
 const listed = new Set(baseline.files);
 
 const headerless = new Set();
@@ -25,7 +24,7 @@ const present = new Set();
 for (const directory of scope) {
 	for (const path of walkTypeScriptFiles(join(root, directory))) {
 		const key = repoRelative(root, path);
-		if (hasLeadingDocHeader(readFileSync(path, "utf8"))) present.add(key);
+		if (leadingDocHeader(readText(path)) !== undefined) present.add(key);
 		else headerless.add(key);
 	}
 }

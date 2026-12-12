@@ -7,14 +7,14 @@
  * compaction (`isPlanLostToOlderBuild`), kept by identity like the newer one, never run.
  */
 
-import { parseTaskBrief, type TaskBrief } from "../comms/comms-records.ts";
+import { parseTaskBrief } from "../comms/comms-records.ts";
+import { FANOUT_GROUP_ID_PATTERN, isFanoutMemberId } from "../delegation/worker-fanout-header.ts";
 import { storedOutcomeFromValue } from "../delegation/worker-outcome-codec.ts";
 import {
-	type HostEventSubscriptionInput,
 	MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
 	parseHostEventSubscriptionInput,
 } from "../events/host-event-contract.ts";
-import { MAX_KNOWLEDGE_GRANT_REFERENCES } from "../memory/knowledge-grant.ts";
+import { MAX_KNOWLEDGE_GRANT_REFERENCES, parseKnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import {
 	MAX_ORCHESTRATION_COLLECTION_LENGTH,
 	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
@@ -22,19 +22,20 @@ import {
 	MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH,
 	MAX_WORKER_AUTHORITY_PATH_LENGTH,
 	ORCHESTRATION_THINKING_LEVELS,
+	type OrchestrationEvent,
 } from "../orchestration/contracts.ts";
 import { exactRecord, record } from "../orchestration/task-runtime-projection.ts";
 import { DurableTaskRuntimeError } from "../orchestration/task-runtime-state.ts";
 import { workerReceiptOriginFromValue } from "../orchestration/worker-receipt-origin.ts";
 import type { Placement, PlacementPin } from "../placement/placement-types.ts";
 import { PROOF_STAKES_LEVELS, type ProofStakesLevel } from "../proof/stakes-levels.ts";
+import { isPositiveSafeInteger, isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 import {
 	isPlanFromNewerBuild,
 	PLAN_CLOSE_STATUSES,
 	PLAN_DECODABLE_VERSIONS,
 	PLAN_HOLD_REASONS,
 	PLAN_LIMITS,
-	PLAN_NODE_ID_PATTERN,
 	PLAN_NODE_KINDS,
 	PLAN_RECORD_VERSION,
 	PLAN_STATUSES,
@@ -57,6 +58,8 @@ import {
 	type PlanVersionOrigin,
 	type StoredPlanRecord,
 } from "./plan-graph.ts";
+
+const PLAN_ID_PATTERN = /^pl-[0-9a-f]{8}$/;
 
 const fail = (label: string, why: string): never => {
 	throw new DurableTaskRuntimeError(`${label} ${why}.`);
@@ -82,11 +85,11 @@ function optionalStakes(value: unknown, label: string): ProofStakesLevel | undef
 
 function nodeId(value: unknown, label: string): string {
 	const decoded = text(value, PLAN_LIMITS.idChars, label);
-	return PLAN_NODE_ID_PATTERN.test(decoded) ? decoded : fail(label, "is not a step id");
+	return isFanoutMemberId(decoded) ? decoded : fail(label, "is not a step id");
 }
 
 function positive(value: unknown, label: string, max = Number.MAX_SAFE_INTEGER): number {
-	if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= max) return value;
+	if (isPositiveSafeInteger(value) && value <= max) return value;
 	return fail(label, `must be a whole number from 1 to ${max}`);
 }
 
@@ -101,9 +104,9 @@ function entries<T>(value: unknown, max: number, label: string, decode: (entry: 
 	return value.map((entry, index) => decode(entry, `${label}[${index}]`));
 }
 
-function briefFromValue(value: unknown, label: string): TaskBrief {
+function parseField<T>(parse: (value: unknown) => T, value: unknown, label: string): T {
 	try {
-		return parseTaskBrief(value);
+		return parse(value);
 	} catch (error) {
 		return fail(label, error instanceof Error ? error.message : "is invalid");
 	}
@@ -153,7 +156,7 @@ function flag(value: unknown, label: string): boolean {
 /** A sha256 hex digest, as the fan-out member texts are named. */
 function digest(value: unknown, label: string): string {
 	const decoded = text(value, 64, label);
-	return /^[0-9a-f]{64}$/.test(decoded) ? decoded : fail(label, "is not a sha256 digest");
+	return isSha256Hex(decoded) ? decoded : fail(label, "is not a sha256 digest");
 }
 
 /** A record of version 1 carries the first field list; version 2 adds the optional fields below. */
@@ -185,24 +188,6 @@ function modelFromValue(value: unknown, label: string): { readonly provider: str
 		provider: text(input.provider, MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH, `${label}.provider`),
 		modelId: text(input.modelId, MAX_ORCHESTRATION_MODEL_ID_LENGTH, `${label}.modelId`),
 	};
-}
-
-function knowledgeReferenceFromValue(
-	value: unknown,
-	label: string,
-): { readonly id: string; readonly revision: number } {
-	const input = exactRecord(value, label, ["id", "revision"]);
-	const referenceId = text(input.id, 64, `${label}.id`);
-	if (!/^[a-f0-9]{64}$/.test(referenceId)) fail(`${label}.id`, "is not a knowledge id");
-	return { id: referenceId, revision: positive(input.revision, `${label}.revision`) };
-}
-
-function subscriptionFromValue(value: unknown, label: string): HostEventSubscriptionInput {
-	try {
-		return parseHostEventSubscriptionInput(value);
-	} catch (error) {
-		return fail(label, error instanceof Error ? error.message : "is invalid");
-	}
 }
 
 const AUTHORITY_FIELDS = [
@@ -251,11 +236,8 @@ function authorityFromValue(value: unknown, label: string): PlanNodeAuthority {
 		...(input.profileId !== undefined ? { profileId: id(input.profileId, `${label}.profileId`) } : {}),
 		...(input.knowledge !== undefined
 			? {
-					knowledge: entries(
-						input.knowledge,
-						MAX_KNOWLEDGE_GRANT_REFERENCES,
-						`${label}.knowledge`,
-						knowledgeReferenceFromValue,
+					knowledge: entries(input.knowledge, MAX_KNOWLEDGE_GRANT_REFERENCES, `${label}.knowledge`, (entry, at) =>
+						parseKnowledgeGrantReference(record(entry, at), (field, why) => fail(`${at}.${field}`, why)),
 					),
 				}
 			: {}),
@@ -265,7 +247,7 @@ function authorityFromValue(value: unknown, label: string): PlanNodeAuthority {
 						input.subscriptions,
 						MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
 						`${label}.subscriptions`,
-						subscriptionFromValue,
+						(entry, at) => parseField(parseHostEventSubscriptionInput, entry, at),
 					),
 				}
 			: {}),
@@ -305,7 +287,7 @@ function nodeFromValue(value: unknown, label: string, version: number): PlanNode
 		id: nodeId(input.id, `${label}.id`),
 		kind: oneOf(input.kind, PLAN_NODE_KINDS, `${label}.kind`),
 		intent: text(input.intent, version < 4 ? 2_000 : PLAN_LIMITS.intentChars, `${label}.intent`),
-		...(input.brief !== undefined ? { brief: briefFromValue(input.brief, `${label}.brief`) } : {}),
+		...(input.brief !== undefined ? { brief: parseField(parseTaskBrief, input.brief, `${label}.brief`) } : {}),
 		inputs: entries(input.inputs, PLAN_LIMITS.edgeEntries, `${label}.inputs`, nodeId),
 		after: entries(input.after, PLAN_LIMITS.edgeEntries, `${label}.after`, nodeId),
 		writeScope: entries(input.writeScope, PLAN_LIMITS.writeScopeEntries, `${label}.writeScope`, (entry, at) =>
@@ -384,7 +366,7 @@ function versionOriginFromValue(value: unknown, label: string): PlanVersionOrigi
 function fanoutFromValue(value: unknown, label: string): PlanFanout {
 	const input = exactRecord(value, label, ["groupId", "kind", "toolCallId"]);
 	const groupId = text(input.groupId, 11, `${label}.groupId`);
-	if (!/^fo-[0-9a-f]{8}$/.test(groupId)) fail(`${label}.groupId`, "is not a fan-out group id");
+	if (!FANOUT_GROUP_ID_PATTERN.test(groupId)) fail(`${label}.groupId`, "is not a fan-out group id");
 	return {
 		groupId,
 		kind: oneOf(input.kind, ["slices", "race"] as const, `${label}.kind`),
@@ -394,10 +376,8 @@ function fanoutFromValue(value: unknown, label: string): PlanFanout {
 
 /** The identity of a record this build keeps but does not decode, as an older build writes it back when it compacts. */
 function planIdentity(input: Record<string, unknown>, version: number): PlanFromNewerBuild {
-	const planId =
-		typeof input.planId === "string" && /^pl-[0-9a-f]{8}$/.test(input.planId) ? input.planId : "pl-unknown";
-	const planVersion =
-		typeof input.version === "number" && Number.isSafeInteger(input.version) && input.version > 0 ? input.version : 0;
+	const planId = typeof input.planId === "string" && PLAN_ID_PATTERN.test(input.planId) ? input.planId : "pl-unknown";
+	const planVersion = isPositiveSafeInteger(input.version) ? input.version : 0;
 	return { v: version, planId, version: planVersion, unsupported: true };
 }
 
@@ -408,13 +388,13 @@ function planIdentity(input: Record<string, unknown>, version: number): PlanFrom
 export function planRecordFromValue(value: unknown, label: string): StoredPlanRecord {
 	const input = record(value, label);
 	const v = input.v;
-	if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) return fail(`${label}.v`, "is invalid");
+	if (!isPositiveSafeInteger(v)) return fail(`${label}.v`, "is invalid");
 	if (!(PLAN_DECODABLE_VERSIONS as readonly number[]).includes(v)) return planIdentity(input, v);
 	// The identity an older build wrote over a record of this version when it compacted the session: the plan is lost.
 	if (input.unsupported === true) return planIdentity(exactRecord(input, label, LOST_PLAN_FIELDS), v);
 	exactRecord(input, label, v === 1 ? RECORD_FIELDS : v === 2 ? RECORD_FIELDS_V2 : RECORD_FIELDS_V3);
 	const planId = text(input.planId, 11, `${label}.planId`);
-	if (!/^pl-[0-9a-f]{8}$/.test(planId)) fail(`${label}.planId`, "is not a plan id");
+	if (!PLAN_ID_PATTERN.test(planId)) fail(`${label}.planId`, "is not a plan id");
 	if (typeof input.unjudged !== "boolean") fail(`${label}.unjudged`, "must be true or false");
 	const goalId = input.goalId === undefined ? undefined : id(input.goalId, `${label}.goalId`);
 	const decoded: PlanRecord = {
@@ -449,106 +429,32 @@ export function planRecordFromValue(value: unknown, label: string): StoredPlanRe
 	return decoded;
 }
 
-/** `plan.node_released` payload. */
-export interface PlanNodeReleasedPayload {
-	readonly planId: string;
-	readonly version: number;
-	readonly nodeId: string;
-	readonly taskId: string;
-	readonly placement: Placement;
-	readonly exit: string;
-}
-
-export function planNodeReleasedFromValue(value: unknown, label: string): PlanNodeReleasedPayload {
-	const input = exactRecord(value, label, ["planId", "version", "nodeId", "taskId", "placement", "exit"]);
-	return {
-		planId: id(input.planId, `${label}.planId`),
-		version: positive(input.version, `${label}.version`, PLAN_LIMITS.versions),
-		nodeId: nodeId(input.nodeId, `${label}.nodeId`),
-		taskId: id(input.taskId, `${label}.taskId`),
-		placement: placementFromValue(input.placement, `${label}.placement`),
-		exit: id(input.exit, `${label}.exit`),
-	};
-}
-
-/** `plan.node_settled` payload. */
-export interface PlanNodeSettledPayload {
+/** Event routing is outside the stored node fact. Timestamps and the join sequence belong to the reducer. */
+interface PlanStep {
 	readonly planId: string;
 	readonly nodeId: string;
-	readonly outcomeId: string;
-	readonly generation: number;
-	/** The stakes the step's worker result read when it settled (see {@link PlanNodeSettlement}). */
-	readonly stakes?: ProofStakesLevel;
 }
 
-export function planNodeSettledFromValue(value: unknown, label: string): PlanNodeSettledPayload {
-	const input = exactRecord(value, label, ["planId", "nodeId", "outcomeId", "generation", "stakes"]);
-	const stakes = optionalStakes(input.stakes, `${label}.stakes`);
+export type PlanNodeReleasedPayload = PlanStep & Omit<PlanNodeRelease, "releasedAt">;
+export type PlanNodeSettledPayload = PlanStep & Omit<PlanNodeSettlement, "settledAt">;
+export type PlanNodeHeldPayload = PlanStep & Omit<PlanNodeHold, "heldAt">;
+export type PlanJoinSettledPayload = PlanStep & Omit<PlanJoinSettlement, "settledAt" | "n">;
+export type PlanClosedPayload = { readonly planId: string } & Omit<PlanClosure, "closedAt">;
+
+export function planStepFromValue({ payload, type, occurredAt }: OrchestrationEvent) {
+	const { planId, nodeId: step, ...fields } = record(payload, type);
 	return {
-		planId: id(input.planId, `${label}.planId`),
-		nodeId: nodeId(input.nodeId, `${label}.nodeId`),
-		outcomeId: id(input.outcomeId, `${label}.outcomeId`),
-		generation: positive(input.generation, `${label}.generation`),
-		...(stakes !== undefined ? { stakes } : {}),
+		planId: id(planId, `${type}.planId`),
+		nodeId: nodeId(step, `${type}.nodeId`),
+		fields,
+		at: id(occurredAt, `${type}.occurredAt`),
 	};
 }
 
-/** `plan.node_held` payload. */
-export interface PlanNodeHeldPayload {
-	readonly planId: string;
-	readonly nodeId: string;
-	readonly reason: PlanNodeHold["reason"];
-	readonly detail: string;
-	readonly generation: number;
-}
-
-export function planNodeHeldFromValue(value: unknown, label: string): PlanNodeHeldPayload {
-	const input = exactRecord(value, label, ["planId", "nodeId", "reason", "detail", "generation"]);
-	return {
-		planId: id(input.planId, `${label}.planId`),
-		nodeId: nodeId(input.nodeId, `${label}.nodeId`),
-		reason: oneOf(input.reason, PLAN_HOLD_REASONS, `${label}.reason`),
-		detail: text(input.detail, PLAN_LIMITS.detailChars, `${label}.detail`),
-		generation: positive(input.generation, `${label}.generation`),
-	};
-}
-
-/** `plan.join_settled` payload. */
-export interface PlanJoinSettledPayload {
-	readonly planId: string;
-	readonly nodeId: string;
-	readonly outcome: PlanJoinSettlement["outcome"];
-	readonly artifact: string;
-	/** The highest stakes the join's members (and its own worker) recorded (see {@link PlanJoinSettlement}). */
-	readonly stakes?: ProofStakesLevel;
-}
-
-export function planJoinSettledFromValue(value: unknown, label: string): PlanJoinSettledPayload {
-	const input = exactRecord(value, label, ["planId", "nodeId", "outcome", "artifact", "stakes"]);
-	const stakes = optionalStakes(input.stakes, `${label}.stakes`);
-	return {
-		planId: id(input.planId, `${label}.planId`),
-		nodeId: nodeId(input.nodeId, `${label}.nodeId`),
-		outcome: storedOutcomeFromValue(input.outcome, `${label}.outcome`),
-		artifact: text(input.artifact, PLAN_LIMITS.artifactChars, `${label}.artifact`),
-		...(stakes !== undefined ? { stakes } : {}),
-	};
-}
-
-/** `plan.closed` payload. */
-export interface PlanClosedPayload {
-	readonly planId: string;
-	readonly status: PlanClosure["status"];
-	readonly reason: string;
-}
-
-export function planClosedFromValue(value: unknown, label: string): PlanClosedPayload {
-	const input = exactRecord(value, label, ["planId", "status", "reason"]);
-	return {
-		planId: id(input.planId, `${label}.planId`),
-		status: oneOf(input.status, PLAN_CLOSE_STATUSES, `${label}.status`),
-		reason: text(input.reason, PLAN_LIMITS.reasonChars, `${label}.reason`),
-	};
+export function planClosedFromValue({ payload, type, occurredAt }: OrchestrationEvent) {
+	const { planId, status, reason } = exactRecord(payload, type, ["planId", "status", "reason"]);
+	const closed = planClosureOf({ status, reason, closedAt: occurredAt }) ?? fail(type, "is not a closing");
+	return { planId: id(planId, `${type}.planId`), closed };
 }
 
 /**
@@ -556,8 +462,8 @@ export function planClosedFromValue(value: unknown, label: string): PlanClosedPa
  * this build does not know, and that plan is then read as open here.
  */
 export function planClosureOf(value: unknown): PlanClosure | undefined {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-	const { status, reason, closedAt, ...rest } = value as Record<string, unknown>;
+	if (!isRecordObject(value)) return undefined;
+	const { status, reason, closedAt, ...rest } = value;
 	const closure = PLAN_CLOSE_STATUSES.find((allowed) => allowed === status);
 	if (closure === undefined || Object.keys(rest).length > 0) return undefined;
 	if (typeof reason !== "string" || reason.length === 0 || reason.length > PLAN_LIMITS.reasonChars) return undefined;
@@ -566,46 +472,58 @@ export function planClosureOf(value: unknown): PlanClosure | undefined {
 	return { status: closure, reason, closedAt };
 }
 
-function releaseFromValue(value: unknown, label: string): PlanNodeRelease {
-	const input = exactRecord(value, label, ["version", "taskId", "placement", "exit", "releasedAt"]);
+export function releaseFromValue(value: unknown, label: string, at?: string): PlanNodeRelease {
+	const fields = ["version", "taskId", "placement", "exit"];
+	if (at === undefined) fields.push("releasedAt");
+	const input = exactRecord(value, label, fields);
 	return {
 		version: positive(input.version, `${label}.version`, PLAN_LIMITS.versions),
 		taskId: id(input.taskId, `${label}.taskId`),
 		placement: placementFromValue(input.placement, `${label}.placement`),
 		exit: id(input.exit, `${label}.exit`),
-		releasedAt: id(input.releasedAt, `${label}.releasedAt`),
+		releasedAt: at ?? id(input.releasedAt, `${label}.releasedAt`),
 	};
 }
 
-function settlementFromValue(value: unknown, label: string): PlanNodeSettlement {
-	const input = exactRecord(value, label, ["outcomeId", "generation", "settledAt", "stakes"]);
+export function settlementFromValue(value: unknown, label: string, at?: string): PlanNodeSettlement {
+	const fields = ["outcomeId", "generation", "stakes"];
+	if (at === undefined) fields.push("settledAt");
+	const input = exactRecord(value, label, fields);
 	const stakes = optionalStakes(input.stakes, `${label}.stakes`);
 	return {
 		outcomeId: id(input.outcomeId, `${label}.outcomeId`),
 		generation: positive(input.generation, `${label}.generation`),
-		settledAt: id(input.settledAt, `${label}.settledAt`),
+		settledAt: at ?? id(input.settledAt, `${label}.settledAt`),
 		...(stakes !== undefined ? { stakes } : {}),
 	};
 }
 
-function holdFromValue(value: unknown, label: string): PlanNodeHold {
-	const input = exactRecord(value, label, ["reason", "detail", "generation", "heldAt"]);
+export function holdFromValue(value: unknown, label: string, at?: string): PlanNodeHold {
+	const fields = ["reason", "detail", "generation"];
+	if (at === undefined) fields.push("heldAt");
+	const input = exactRecord(value, label, fields);
 	return {
 		reason: oneOf(input.reason, PLAN_HOLD_REASONS, `${label}.reason`),
 		detail: text(input.detail, PLAN_LIMITS.detailChars, `${label}.detail`),
 		generation: positive(input.generation, `${label}.generation`),
-		heldAt: id(input.heldAt, `${label}.heldAt`),
+		heldAt: at ?? id(input.heldAt, `${label}.heldAt`),
 	};
 }
 
-function joinSettlementFromValue(value: unknown, label: string): PlanJoinSettlement {
-	const input = exactRecord(value, label, ["outcome", "artifact", "n", "settledAt", "stakes"]);
+export function joinSettlementFromValue(
+	value: unknown,
+	label: string,
+	event?: { at: string; n: number },
+): PlanJoinSettlement {
+	const fields = ["outcome", "artifact", "stakes"];
+	if (event === undefined) fields.push("n", "settledAt");
+	const input = exactRecord(value, label, fields);
 	const stakes = optionalStakes(input.stakes, `${label}.stakes`);
 	return {
 		outcome: storedOutcomeFromValue(input.outcome, `${label}.outcome`),
 		artifact: text(input.artifact, PLAN_LIMITS.artifactChars, `${label}.artifact`),
-		n: positive(input.n, `${label}.n`),
-		settledAt: id(input.settledAt, `${label}.settledAt`),
+		n: event?.n ?? positive(input.n, `${label}.n`),
+		settledAt: event?.at ?? id(input.settledAt, `${label}.settledAt`),
 		...(stakes !== undefined ? { stakes } : {}),
 	};
 }

@@ -3,9 +3,10 @@ import { execFileSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 
-const repository = resolve(import.meta.dirname, "..");
+import { repoRoot as repository } from "./lib/cli-flags.mjs";
+
 const source = join(repository, "packages/coding-agent/examples/extensions/sandbox");
 const temporary = mkdtempSync(join(tmpdir(), "pi-sandbox-fork-install-"));
 try {

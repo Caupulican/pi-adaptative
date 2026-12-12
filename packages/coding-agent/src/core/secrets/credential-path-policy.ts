@@ -7,6 +7,7 @@ import {
 import { isPathWithinScopeWithDialect } from "../autonomy/path-scope.ts";
 import { isProvablyObservationalToolCall } from "../model-router/tool-escalation.ts";
 import { requireSynchronousPreflight } from "../preflight.ts";
+import { isDotenvFilename } from "./secret-dotenv.ts";
 
 export interface CredentialPathProtection {
 	protectedFiles?: readonly string[];
@@ -63,7 +64,7 @@ export function isNeverExemptReadPath(
 ): boolean {
 	const paths = executionPathApi(flavor);
 	const lowerName = paths.basename(filePath).toLowerCase();
-	if (lowerName === ".env" || lowerName.startsWith(".env.") || lowerName.endsWith(".env")) return true;
+	if (isDotenvFilename(lowerName)) return true;
 	return NEVER_EXEMPT_FILENAMES.has(lowerName) || NEVER_EXEMPT_EXTENSIONS.has(paths.extname(lowerName));
 }
 
@@ -75,6 +76,8 @@ interface ProtectionRoots {
 	/** Every protected file and directory except the searchable files: what a search root must not contain. */
 	readonly storage: readonly string[];
 }
+
+export type CredentialPathQueryKind = "protected" | "token" | "file" | "storage" | "extension";
 
 /** One path-classification owner for file, process, shell, Python and search credential checks. */
 export class CredentialPathPolicy {
@@ -113,16 +116,15 @@ export class CredentialPathPolicy {
 		this.lexicalOnly = options.lexicalOnly === true;
 	}
 
-	/** The same policy judging paths from `cwd` instead: a command line that changed directory before naming a path. */
-	withCwd(cwd: string): CredentialPathPolicy {
+	private derive(cwd: string, allowExemptRead: boolean): CredentialPathPolicy {
 		const next = new CredentialPathPolicy({
-			cwd: resolveExecutionPath(this.expandHome(cwd), this.cwd, this.flavor),
+			cwd,
 			flavor: this.flavor,
 			caseSensitive: this.caseSensitive,
 			protection: this.protection,
 			protectionCwd: this.protectionCwd,
 			probe: this.probe,
-			allowExemptRead: this.allowExemptRead,
+			allowExemptRead,
 			lexicalOnly: this.lexicalOnly,
 		});
 		next.synchronousRoots = this.synchronousRoots;
@@ -130,22 +132,14 @@ export class CredentialPathPolicy {
 		return next;
 	}
 
+	/** The same policy judging paths from `cwd` instead: a command line that changed directory before naming a path. */
+	withCwd(cwd: string): CredentialPathPolicy {
+		return this.derive(this.resolvePath(cwd), this.allowExemptRead);
+	}
+
 	/** Same policy for a provably read-only inspection, admitting `exemptReadDirectories` under ancestor protected roots. */
 	asReadOnly(): CredentialPathPolicy {
-		if (this.allowExemptRead) return this;
-		const next = new CredentialPathPolicy({
-			cwd: this.cwd,
-			flavor: this.flavor,
-			caseSensitive: this.caseSensitive,
-			protection: this.protection,
-			protectionCwd: this.protectionCwd,
-			probe: this.probe,
-			allowExemptRead: true,
-			lexicalOnly: this.lexicalOnly,
-		});
-		next.synchronousRoots = this.synchronousRoots;
-		next.asyncRoots = this.asyncRoots;
-		return next;
+		return this.allowExemptRead ? this : this.derive(this.cwd, true);
 	}
 
 	/** Scope read-only directory exemptions strictly to provably observational tool calls. */
@@ -168,6 +162,10 @@ export class CredentialPathPolicy {
 		const home = this.probe.homeDir;
 		if (home === undefined) return rawPath;
 		return rawPath.replace(HOME_PREFIX_RE, home).replace(WINDOWS_HOME_PREFIX_RE, home);
+	}
+
+	private resolvePath(rawPath: string): string {
+		return resolveExecutionPath(this.expandHome(rawPath), this.cwd, this.flavor);
 	}
 
 	private samePath(first: string, second: string): boolean {
@@ -282,15 +280,14 @@ export class CredentialPathPolicy {
 
 	private hasCredentialFilename(path: string): boolean {
 		const name = this.paths.basename(path);
-		const comparable = this.caseSensitive ? name : name.toLowerCase();
-		return comparable === ".env" || comparable.startsWith(".env.") || comparable.endsWith(".env");
+		return isDotenvFilename(this.caseSensitive ? name : name.toLowerCase());
 	}
 
-	private isNeverExemptCredentialFile(path: string): boolean {
-		return isNeverExemptReadPath(path, this.flavor);
-	}
-
-	private isLexicallyProtectedToken(token: string, root: string): boolean {
+	/** Opaque argv/code literals without a drive cwd get a lexical verdict instead of an invented path. */
+	private tokenTarget(rawToken: string): string | boolean {
+		const token = this.expandHome(rawToken);
+		const root = this.paths.parse(token).root;
+		if (this.flavor !== "win32" || !root.endsWith(":") || this.paths.isAbsolute(token)) return token;
 		// With no drive cwd, only lexical evidence is available. Known credential filenames and
 		// protected-directory components remain conservative refusals, never filesystem grants.
 		const name = this.paths.basename(token);
@@ -304,53 +301,15 @@ export class CredentialPathPolicy {
 		);
 	}
 
-	/** Opaque argv/code literals are not declared file requests. Never invent a drive cwd for them. */
-	isProtectedToken(rawToken: string): boolean {
-		const token = this.expandHome(rawToken);
-		const root = this.paths.parse(token).root;
-		if (this.flavor !== "win32" || !root.endsWith(":") || this.paths.isAbsolute(token))
-			return this.isProtected(token);
-		return this.isLexicallyProtectedToken(token, root);
-	}
-
-	async isProtectedTokenAsync(rawToken: string, signal?: AbortSignal): Promise<boolean> {
-		signal?.throwIfAborted();
-		const token = this.expandHome(rawToken);
-		const root = this.paths.parse(token).root;
-		if (this.flavor !== "win32" || !root.endsWith(":") || this.paths.isAbsolute(token))
-			return this.isProtectedAsync(token, signal);
-		return this.isLexicallyProtectedToken(token, root);
-	}
-
-	isProtected(rawPath: string): boolean {
-		return this.matchesProtectionCriteria(this.candidates(this.spellings(rawPath)), this.roots());
-	}
-
-	async isProtectedAsync(rawPath: string, signal?: AbortSignal): Promise<boolean> {
-		signal?.throwIfAborted();
-		const candidates = await this.candidatesAsync(this.spellings(rawPath), signal);
-		return this.matchesProtectionCriteria(candidates, await this.rootsAsync(signal));
-	}
-
-	/**
-	 * True when a protected path other than a searchable file lies inside `rawRoot`, so a recursive search from it would
-	 * descend into storage. A root that is itself protected is {@link isProtected}'s.
-	 */
-	containsProtectedPath(rawRoot: string): boolean {
-		return this.containsStorage(this.candidates(this.spellings(rawRoot)), this.roots());
-	}
-
-	async containsProtectedPathAsync(rawRoot: string, signal?: AbortSignal): Promise<boolean> {
-		signal?.throwIfAborted();
-		const candidates = await this.candidatesAsync(this.spellings(rawRoot), signal);
-		return this.containsStorage(candidates, await this.rootsAsync(signal));
-	}
-
-	private containsStorage(candidates: readonly string[], roots: ProtectionRoots): boolean {
-		return candidates.some((candidate) => roots.storage.some((entry) => this.isInside(candidate, entry)));
-	}
-
-	private matchesProtectionCriteria(candidates: readonly string[], roots: ProtectionRoots): boolean {
+	private matchesProtectionCriteria(
+		kind: "protected" | "storage",
+		candidates: readonly string[],
+		roots: ProtectionRoots,
+	): boolean {
+		// Recursive searches check for storage below the target. Searchable project files are excluded here only.
+		if (kind === "storage") {
+			return candidates.some((candidate) => roots.storage.some((entry) => this.isInside(candidate, entry)));
+		}
 		return candidates.some(
 			(candidate) =>
 				roots.files.some((file) => this.samePath(file, candidate)) ||
@@ -359,7 +318,7 @@ export class CredentialPathPolicy {
 						this.isInside(root, candidate) &&
 						!(
 							this.allowExemptRead &&
-							!this.isNeverExemptCredentialFile(candidate) &&
+							!isNeverExemptReadPath(candidate, this.flavor) &&
 							roots.exemptReadDirectories.some(
 								(exempt) => this.isInside(exempt, candidate) && this.isInside(root, exempt),
 							)
@@ -370,58 +329,70 @@ export class CredentialPathPolicy {
 		);
 	}
 
-	isFile(rawPath: string): boolean | undefined {
-		const result = requireSynchronousPreflight(
-			this.probe.isFile(resolveExecutionPath(this.expandHome(rawPath), this.cwd, this.flavor)),
-		);
-		return typeof result === "boolean" ? result : undefined;
-	}
-
-	/** The extension of a path as the policy's path api writes it, folded for comparison. */
 	private extension(path: string): string {
 		return this.paths.extname(path).toLowerCase();
 	}
 
-	/** The comparison both forms of {@link keepsExtension} share: a known file whose canonical path keeps it. */
-	private keepsExtensionOf(resolved: string, isFile: unknown, canonical: unknown): boolean | undefined {
+	/** Extension agreement is unknown unless the probe identifies both a regular file and its canonical path. */
+	private fileAnswer(
+		kind: "file" | "extension",
+		resolved: string,
+		isFile: unknown,
+		canonical: unknown,
+	): boolean | undefined {
+		if (kind === "file") return typeof isFile === "boolean" ? isFile : undefined;
 		if (isFile !== true || typeof canonical !== "string") return undefined;
 		return this.extension(resolved) === this.extension(canonical);
 	}
 
-	/**
-	 * Does `rawPath` name a regular file whose canonical path keeps the extension the path is written with? True only
-	 * then. False when the canonical path ends in another extension (a link to a file of another type). Undefined when
-	 * the probe cannot say: no canonical path, or not known to be a file.
-	 */
-	keepsExtension(rawPath: string): boolean | undefined {
-		const resolved = resolveExecutionPath(this.expandHome(rawPath), this.cwd, this.flavor);
-		return this.keepsExtensionOf(
-			resolved,
-			requireSynchronousPreflight(this.probe.isFile(resolved)),
-			requireSynchronousPreflight(this.probe.canonicalPath(resolved)),
-		);
+	isProtected(rawPath: string): boolean {
+		return this.query("protected", rawPath);
 	}
 
-	async keepsExtensionAsync(rawPath: string, signal?: AbortSignal): Promise<boolean | undefined> {
-		signal?.throwIfAborted();
-		const resolved = resolveExecutionPath(this.expandHome(rawPath), this.cwd, this.flavor);
-		const isFile = await this.probe.isFile(resolved, signal);
-		signal?.throwIfAborted();
-		const canonical = await this.probe.canonicalPath(resolved, signal);
-		signal?.throwIfAborted();
-		return this.keepsExtensionOf(resolved, isFile, canonical);
+	query(kind: "protected" | "storage" | "token", rawPath: string): boolean;
+	query(kind: CredentialPathQueryKind, rawPath: string): boolean | undefined;
+	query(kind: CredentialPathQueryKind, rawPath: string): boolean | undefined {
+		if (kind === "token") {
+			const target = this.tokenTarget(rawPath);
+			return typeof target === "boolean" ? target : this.isProtected(target);
+		}
+		if (kind === "file" || kind === "extension") {
+			const resolved = this.resolvePath(rawPath);
+			const file = requireSynchronousPreflight(this.probe.isFile(resolved));
+			const canonical =
+				kind === "extension" ? requireSynchronousPreflight(this.probe.canonicalPath(resolved)) : undefined;
+			return this.fileAnswer(kind, resolved, file, canonical);
+		}
+		return this.matchesProtectionCriteria(kind, this.candidates(this.spellings(rawPath)), this.roots());
 	}
 
-	async isFileAsync(rawPath: string, signal?: AbortSignal): Promise<boolean | undefined> {
+	async queryAsync(
+		kind: CredentialPathQueryKind,
+		rawPath: string,
+		signal?: AbortSignal,
+	): Promise<boolean | undefined> {
 		signal?.throwIfAborted();
-		const resolved = resolveExecutionPath(this.expandHome(rawPath), this.cwd, this.flavor);
-		const result = await this.probe.isFile(resolved, signal);
-		signal?.throwIfAborted();
-		return typeof result === "boolean" ? result : undefined;
+		if (kind === "token") {
+			const target = this.tokenTarget(rawPath);
+			return typeof target === "boolean" ? target : this.queryAsync("protected", target, signal);
+		}
+		if (kind === "file" || kind === "extension") {
+			const resolved = this.resolvePath(rawPath);
+			const file = await this.probe.isFile(resolved, signal);
+			signal?.throwIfAborted();
+			let canonical: string | undefined;
+			if (kind === "extension") {
+				canonical = await this.probe.canonicalPath(resolved, signal);
+				signal?.throwIfAborted();
+			}
+			return this.fileAnswer(kind, resolved, file, canonical);
+		}
+		const candidates = await this.candidatesAsync(this.spellings(rawPath), signal);
+		return this.matchesProtectionCriteria(kind, candidates, await this.rootsAsync(signal));
 	}
 
 	isHarnessOwnedSearchTarget(rawPath: string): boolean {
-		const target = resolveExecutionPath(this.expandHome(rawPath), this.cwd, this.flavor);
+		const target = this.resolvePath(rawPath);
 		return (
 			(this.probe.harnessRoots ?? []).some((root) => this.isInside(root, target)) ||
 			(this.probe.harnessFiles ?? []).some((file) => this.samePath(target, file))

@@ -3,7 +3,7 @@ import { type AlertKind, libraryText } from "../library-text.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
 import type { TerminalRows } from "../terminal-rows.ts";
 import type { Component } from "../tui.ts";
-import { visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import { padLine, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 import { StreamingMarkdown } from "./streaming-markdown.ts";
 import { CachedTextComponent, frameTextRows, type PreparedTextBlock } from "./text-layout.ts";
 
@@ -399,7 +399,7 @@ export class Markdown extends CachedTextComponent implements Component {
 					for (const [rowIndex, row] of rows.entries()) {
 						const paint = rowSurfaces[rowIndex] ?? surface;
 						for (const wrapped of row === "" ? [""] : wrapTextWithAnsi(row, width)) {
-							const padded = wrapped + " ".repeat(Math.max(0, width - visibleWidth(wrapped)));
+							const padded = padLine(wrapped, width);
 							const painted = paint(padded);
 							// A surface that paints nothing (theme without one, NO_COLOR) leaves the row unpadded.
 							lines.push(painted === padded ? wrapped : painted);
@@ -869,46 +869,32 @@ export class Markdown extends CachedTextComponent implements Component {
 		};
 		const joinRow = (cells: string[]) => `${bar} ${cells.join(` ${bar} `)} ${bar}`;
 
-		// Render top border
-		const topBorderCells = columnWidths.map((w) => "─".repeat(w));
-		lines.push(border(`┌─${topBorderCells.join("─┬─")}─┐`));
+		const borderCells = columnWidths.map((width) => "─".repeat(width));
+		const wrapRow = (row: string[]) => row.map((text, index) => this.wrapCellText(text, columnWidths[index]));
+		const pushRow = (cells: string[][], header = false) => {
+			const count = Math.max(...cells.map((cell) => cell.length));
+			for (let line = 0; line < count; line++) {
+				const parts = cells.map((cell, column) => {
+					const text = alignCell(cell[line] || "", column);
+					return header ? this.theme.bold(text) : text;
+				});
+				lines.push(joinRow(parts));
+			}
+		};
 
-		// Render header with wrapping
-		const headerCellLines: string[][] = renderedHeaders.map((text, i) => this.wrapCellText(text, columnWidths[i]));
-		const headerLineCount = Math.max(...headerCellLines.map((c) => c.length));
+		lines.push(border(`┌─${borderCells.join("─┬─")}─┐`));
+		pushRow(wrapRow(renderedHeaders), true);
+		const separator = border(`├─${borderCells.join("─┼─")}─┤`);
+		lines.push(separator);
 
-		for (let lineIdx = 0; lineIdx < headerLineCount; lineIdx++) {
-			const rowParts = headerCellLines.map((cellLines, colIdx) => {
-				return this.theme.bold(alignCell(cellLines[lineIdx] || "", colIdx));
-			});
-			lines.push(joinRow(rowParts));
-		}
-
-		// Render separator
-		const separatorCells = columnWidths.map((w) => "─".repeat(w));
-		const separatorLine = border(`├─${separatorCells.join("─┼─")}─┤`);
-		lines.push(separatorLine);
-
-		// Render rows with wrapping; a row rule appears only when some cell wraps, so rows stay tellable apart.
-		const wrappedRows = renderedRows.map((row) => row.map((text, i) => this.wrapCellText(text, columnWidths[i])));
+		// A row rule appears only when some body cell wraps.
+		const wrappedRows = renderedRows.map(wrapRow);
 		const anyWrapped = wrappedRows.some((cells) => cells.some((cell) => cell.length > 1));
-		for (let rowIndex = 0; rowIndex < wrappedRows.length; rowIndex++) {
-			const rowCellLines = wrappedRows[rowIndex];
-			const rowLineCount = Math.max(...rowCellLines.map((c) => c.length));
-
-			for (let lineIdx = 0; lineIdx < rowLineCount; lineIdx++) {
-				const rowParts = rowCellLines.map((cellLines, colIdx) => alignCell(cellLines[lineIdx] || "", colIdx));
-				lines.push(joinRow(rowParts));
-			}
-
-			if (anyWrapped && rowIndex < wrappedRows.length - 1) {
-				lines.push(separatorLine);
-			}
+		for (let index = 0; index < wrappedRows.length; index++) {
+			if (anyWrapped && index > 0) lines.push(separator);
+			pushRow(wrappedRows[index]);
 		}
-
-		// Render bottom border
-		const bottomBorderCells = columnWidths.map((w) => "─".repeat(w));
-		lines.push(border(`└─${bottomBorderCells.join("─┴─")}─┘`));
+		lines.push(border(`└─${borderCells.join("─┴─")}─┘`));
 
 		if (nextTokenType && nextTokenType !== "space") {
 			lines.push(""); // Add spacing after table

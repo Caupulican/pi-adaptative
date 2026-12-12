@@ -4,7 +4,9 @@
  * It carries no output text or output file locations. The kernel copies it strictly, so nothing a runtime copy of the error holds
  * (getters, cycles, unbounded data) reaches the record, and the failed result is built here.
  */
+
 import type { AgentToolOutcomeDetails, AgentToolResult } from "./types.ts";
+import { isRecordObject } from "./utils/value-guards.ts";
 
 /** A value a receipt may hold: a JSON primitive, or an array or record of the same. */
 export type ToolReceiptValue =
@@ -34,7 +36,7 @@ const MAX_RECEIPT_JSON_CHARS = 8 * 1024;
  * session append receipt can become a failure receipt through a thrown error.
  */
 export function readAgentToolFailureReceipt(value: unknown): AgentToolFailureReceipt | undefined {
-	if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+	if (!isRecordObject(value)) return undefined;
 	const copy = copyRecord(value, 1);
 	if (copy === undefined || Object.keys(copy).length === 0) return undefined;
 	return JSON.stringify(copy).length <= MAX_RECEIPT_JSON_CHARS ? copy : undefined;

@@ -20,7 +20,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
 import {
 	BACKGROUND_TOOL_TASK_CASCADES,
 	backgroundToolTaskModel,
@@ -57,7 +57,6 @@ if ((mode !== "--static" && mode !== "--explore") || extra.length) {
 	process.exit(2);
 }
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const sourceRoot = join(root, "packages/coding-agent/src");
 
 /** Every model this script checks, with the properties a variant may break beyond its own. */

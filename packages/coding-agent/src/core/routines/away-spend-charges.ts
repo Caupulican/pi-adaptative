@@ -16,7 +16,7 @@
 
 import { resolve } from "node:path";
 import { botAwayChargesFile } from "../agent-paths.ts";
-import { readBotAwayCharges } from "../bots/bot-away-charges.ts";
+import { botAwayChargeWarning, readBotAwayCharges } from "../bots/bot-away-charges.ts";
 import { readAwayChannelCharges } from "../channels/away-channels.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { RoutineAwayChargesRead } from "./routine-away-spend.ts";
@@ -67,10 +67,7 @@ export function readAwayCharges(
 			: undefined,
 	);
 	const bots = readBotAwayCharges(agentDir, nowMs);
-	if ("setAside" in bots && bots.setAside) {
-		const until = text.reports.formats.dateTime(new Date(bots.setAside.until).toISOString());
-		tell(text.botTeam.botAwayChargesSetAside(bots.setAside.file, bots.setAside.to, bots.setAside.reason, until));
-	}
+	if ("setAside" in bots && bots.setAside) tell(botAwayChargeWarning(text, bots.setAside));
 	const read: RoutineAwayChargesRead =
 		"unread" in channels
 			? channels

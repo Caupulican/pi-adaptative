@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { ExpertOutcomeRecord, ExpertSuccessClass } from "./contracts.ts";
 
@@ -37,10 +36,6 @@ export function loadJsonArraySync<T>(filePath?: string): T[] {
 export function persistJsonArraySync<T>(filePath: string | undefined, items: readonly T[]): void {
 	if (!filePath) return;
 	try {
-		const dir = dirname(filePath);
-		if (!existsSync(dir)) {
-			mkdirSync(dir, { recursive: true });
-		}
 		writeFileAtomicSync(filePath, JSON.stringify(items, null, 2));
 	} catch {
 		// Best-effort persistence

@@ -1,9 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
-import { resolve } from "node:path";
 import { AgentToolPolicyDeniedError } from "../../kernel/types.ts";
 import { classifyOutwardEdgeOperations, type EdgeClass } from "../autonomy/edge-policy.ts";
-import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
+import { matchesReviewScope, resolveReviewPath, safeRealpathSync } from "../autonomy/path-scope.ts";
 import { isNoulProbability } from "../decision/noul.ts";
 import { choiceProbability } from "../decision/thresholds.ts";
 import { PEER_REVIEW_EVIDENCE_SOURCE, peerReportId } from "../expert-routing/peer-review-contract.ts";
@@ -66,28 +64,18 @@ function safeRealpath(targetPath: string): string {
 	}
 }
 
-function scopeMatchesPath(targetPath: string, scope: string): boolean {
-	return isPathWithinScope(targetPath, scope) || isPathWithinScope(safeRealpath(targetPath), safeRealpath(scope));
-}
-
-function resolveTargetPath(relBase: string, rawPath: string): string {
-	if (rawPath === "~") return homedir();
-	if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) return resolve(homedir(), rawPath.slice(2));
-	return resolve(relBase, rawPath);
-}
-
 function extractOperationPaths(tool: string, args: unknown, cwd: string): { paths: string[]; explicitCwd?: string } {
 	if (!args || typeof args !== "object") return { paths: [] };
 	const record = args as Record<string, unknown>;
 	const base = cwd || process.cwd();
 	const explicitCwd =
-		typeof record.cwd === "string" && record.cwd.trim() ? resolveTargetPath(base, record.cwd.trim()) : undefined;
+		typeof record.cwd === "string" && record.cwd.trim() ? resolveReviewPath(base, record.cwd.trim()) : undefined;
 	const anchor = explicitCwd ?? base;
 	const paths: string[] = [];
 	const pushPath = (raw: unknown, relBase = anchor) => {
 		if (typeof raw !== "string") return;
 		const trimmed = raw.trim().replace(/^@/, "");
-		if (trimmed) paths.push(resolveTargetPath(relBase, trimmed));
+		if (trimmed) paths.push(resolveReviewPath(relBase, trimmed));
 	};
 	if (explicitCwd) paths.push(explicitCwd);
 	pushPath(record.path);
@@ -129,7 +117,9 @@ function matchObligationsByPaths(
 	paths: readonly string[],
 	active: readonly SemanticVerificationObligationView[],
 ): SemanticVerificationObligationView[] {
-	return paths.length === 0 ? [] : active.filter((item) => paths.some((path) => scopeMatchesPath(path, item.scope)));
+	return paths.length === 0
+		? []
+		: active.filter((item) => paths.some((path) => matchesReviewScope(path, item.scope, safeRealpath)));
 }
 
 /** Provisional work needs structural proof of local effects, independent of the model's answer. */
@@ -659,7 +649,8 @@ export class VerificationCoordinator {
 		const probedCandidate = await this.host.captureCandidate(candidateCwd);
 		const pathMatches = matchObligationsByPaths(paths, active);
 		const scopeMatches = active.filter(
-			(item) => item.scope === probedCandidate.scope || scopeMatchesPath(probedCandidate.scope, item.scope),
+			(item) =>
+				item.scope === probedCandidate.scope || matchesReviewScope(probedCandidate.scope, item.scope, safeRealpath),
 		);
 		const relevantObligations =
 			pathMatches.length > 0
@@ -791,7 +782,7 @@ export class VerificationCoordinator {
 		} else if (paths.length > 0) {
 			const probed = await this.host.captureCandidate(explicitCwd ?? cwd);
 			const matchedScopes = activeScopes.filter(
-				(scope) => scope === probed.scope || scopeMatchesPath(probed.scope, scope),
+				(scope) => scope === probed.scope || matchesReviewScope(probed.scope, scope, safeRealpath),
 			);
 			if (matchedScopes.length === 0) return;
 			trackedScopes = matchedScopes;

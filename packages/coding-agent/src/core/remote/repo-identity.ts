@@ -8,7 +8,7 @@
  * when a peer that speaks `cap/1` is connected. Results are cached per process.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { execCommand, withoutInheritedGitLocation } from "../exec.ts";
 
 export interface RepoIdentity {
@@ -46,9 +46,7 @@ export function normalizeOrigin(url: string): string {
 }
 
 export function repoKeyOf(rootCommits: readonly string[], origin: string): string {
-	return createHash("sha256")
-		.update(`repo/1|${[...rootCommits].sort().join(",")}|${origin}`)
-		.digest("hex");
+	return sha256Hex(`repo/1|${[...rootCommits].sort().join(",")}|${origin}`);
 }
 
 async function git(path: string, args: string[]): Promise<string | undefined> {

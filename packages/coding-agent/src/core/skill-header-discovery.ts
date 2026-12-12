@@ -1,7 +1,8 @@
 /** Ranks eligible skill headers and owns the bounded set retained by a conversation. */
-import { createHash } from "node:crypto";
+
 import { transientRecordDigest } from "../kernel/transient-record-decision.ts";
 import type { TransientRecordPayload } from "../kernel/transient-records.ts";
+import { sha256Json } from "../kernel/utils/sha256.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
 import type { SemanticDecisionEngine, SemanticEvaluationScope } from "./decision/engine.ts";
 import { DISCOVERED_SKILL_RECORD_KIND, discoveredSkillDigest } from "./skill-header-record.ts";
@@ -230,21 +231,24 @@ function skillHeader(skill: Skill): SkillHeader {
 	return Object.freeze({ name: skill.name, description: compactDescription(skill.description) });
 }
 
-function headerSection(skill: Skill, header: SkillHeader, id: string, order: number): SkillPromptSection {
-	const sourceId = createHash("sha256")
-		.update(JSON.stringify([skill.filePath, skill.baseDir, skill.description]))
-		.digest("hex");
+function headerSelection(skill: Skill, order: number, id = skillHeaderId(skill.name)): SkillHeaderSelection {
+	const header = skillHeader(skill);
+	const sourceId = sha256Json([skill.filePath, skill.baseDir, skill.description]);
 	const section = `DISCOVERED SKILL [${id}] ${JSON.stringify(header.name)}\n${header.description}\nUse the skill vault if you need its body.`;
-	return Object.freeze({
-		name: header.name,
-		recordId: id,
-		section,
-		discovery: Object.freeze({
-			sourceId,
-			order,
-			digest: discoveredSkillDigest(section, sourceId, order),
+	return {
+		skill: { ...skill },
+		header,
+		section: Object.freeze({
+			name: header.name,
+			recordId: id,
+			section,
+			discovery: Object.freeze({
+				sourceId,
+				order,
+				digest: discoveredSkillDigest(section, sourceId, order),
+			}),
 		}),
-	});
+	};
 }
 
 type SkillHeaderSelection = { skill: Skill; header: SkillHeader; section: SkillPromptSection };
@@ -330,10 +334,9 @@ export class SkillDiscovery {
 				continue;
 			const skill = eligibleByName.get(record.name);
 			if (!skill || (id.startsWith("skill-") && id !== skillHeaderId(skill.name))) continue;
-			const header = skillHeader(skill);
-			const section = headerSection(skill, header, id, record.order);
-			if (section.discovery?.sourceId === record.sourceId && section.section === prior?.content) {
-				restored.push({ skill: { ...skill }, header, section, order: record.order });
+			const entry = headerSelection(skill, record.order, id);
+			if (entry.section.discovery?.sourceId === record.sourceId && entry.section.section === prior?.content) {
+				restored.push({ ...entry, order: record.order });
 			}
 		}
 		for (const { order, ...entry } of restored.sort((left, right) => left.order - right.order)) {
@@ -357,13 +360,8 @@ export class SkillDiscovery {
 			const selected = this.selected.get(skill.name);
 			if (selected && sameSkillLocation(selected.skill, skill) && (!isEligible || isEligible(skill))) {
 				if (selected.skill.description !== skill.description) {
-					const header = skillHeader(skill);
 					const order = selected.section.discovery?.order ?? ++this.latestOrder;
-					this.selected.set(skill.name, {
-						skill: { ...skill },
-						header,
-						section: headerSection(skill, header, skillHeaderId(skill.name), order),
-					});
+					this.selected.set(skill.name, headerSelection(skill, order));
 					this.headerProjection = undefined;
 				}
 				current.add(skill.name);
@@ -435,11 +433,7 @@ export class SkillDiscovery {
 			options.signal?.throwIfAborted();
 			const current = this.captureCatalog(this.deps.getEligibleSkills());
 			if (generation !== this.generation) return { candidates: [] };
-			if (
-				!sameSkillRankingSource(rankingSource, this.semanticSource()) ||
-				current !== prepared.catalog ||
-				this.deps.workPathsRevision() !== prepared.pathsRevision
-			) {
+			if (!this.isRankingCurrent(rankingSource, prepared, current)) {
 				return this.lexicalResult(this.prepareSearch(current, normalizedQuery, terms).ranked, "unavailable");
 			}
 			const chosen = semantic.kind === "match" ? current.byName.get(semantic.name) : undefined;
@@ -502,7 +496,7 @@ export class SkillDiscovery {
 		const terms = searchTerms(query);
 		if (terms.size > 0 && picked.size < limit) {
 			let prepared = this.prepareSearch(this.captureCatalog(eligible), normalizedQuery, terms);
-			if (prepared.ranked.filter((entry) => entry.score > 0).length === 0 && this.deps.refreshSkills) {
+			if (!prepared.ranked[0]?.score && this.deps.refreshSkills) {
 				this.deps.refreshSkills();
 				eligible = this.deps.getEligibleSkills();
 				prepared = this.prepareSearch(this.captureCatalog(eligible), normalizedQuery, terms);
@@ -542,8 +536,10 @@ export class SkillDiscovery {
 					options.signal?.throwIfAborted();
 					if (generation === this.generation && semantic.kind === "match") {
 						const current = this.captureCatalog(this.deps.getEligibleSkills());
-						const chosen = current.byName.get(semantic.name);
-						if (chosen) collect(chosen.skill, "semantic");
+						if (generation === this.generation && this.isRankingCurrent(source, prepared, current)) {
+							const chosen = current.byName.get(semantic.name);
+							if (chosen) collect(chosen.skill, "semantic");
+						}
 					}
 				}
 			}
@@ -560,6 +556,18 @@ export class SkillDiscovery {
 		if (exact) return this.remember(exact, "exact");
 		const format = explicitFormat ? skills.find((skill) => skill.name === explicitFormat) : undefined;
 		return format ? this.remember(format, "format") : undefined;
+	}
+
+	private isRankingCurrent(
+		source: SkillRankingSource,
+		prepared: NonNullable<SkillDiscovery["recentRank"]>,
+		current: SkillCatalog,
+	): boolean {
+		return (
+			sameSkillRankingSource(source, this.semanticSource()) &&
+			current === prepared.catalog &&
+			this.deps.workPathsRevision() === prepared.pathsRevision
+		);
 	}
 
 	private semanticSource(): SkillRankingSource | undefined {
@@ -624,10 +632,9 @@ export class SkillDiscovery {
 		if (existing && matchesSkillSource(existing.skill, skill)) {
 			return { candidates: [existing.header], ranking };
 		}
-		const header = skillHeader(skill);
-		const section = headerSection(skill, header, skillHeaderId(skill.name), ++this.latestOrder);
-		this.selectHeader({ skill: { ...skill }, header, section });
-		return { candidates: [header], ranking };
+		const entry = headerSelection(skill, ++this.latestOrder);
+		this.selectHeader(entry);
+		return { candidates: [entry.header], ranking };
 	}
 
 	private selectHeader(entry: SkillHeaderSelection): void {

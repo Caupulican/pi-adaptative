@@ -3,11 +3,11 @@
  * provider refresh serialization, lease compromise signaling and rotation write preflight.
  */
 
-import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import lockfile from "proper-lockfile";
 import { getAgentDir } from "../config.ts";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
 import { normalizePath } from "../utils/paths.ts";
 import {
 	acquireFileLockSync,
@@ -58,11 +58,12 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 		if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
 	}
 
-	private ensureFileExists(): void {
+	private readLocked(): string | undefined {
 		if (!existsSync(this.authPath)) {
 			writeFileAtomicSync(this.authPath, "{}", AUTH_FILE_WRITE_OPTIONS);
 			chmodSync(this.authPath, 0o600);
 		}
+		return existsSync(this.authPath) ? readFileSync(this.authPath, "utf-8") : undefined;
 	}
 
 	withLock<T>(fn: (current: string | undefined) => LockResult<T>): T {
@@ -70,9 +71,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 		let release: (() => void) | undefined;
 		try {
 			release = acquireFileLockSync(this.authPath, LOW_LATENCY_FILE_LOCK_OPTIONS);
-			this.ensureFileExists();
-			const current = existsSync(this.authPath) ? readFileSync(this.authPath, "utf-8") : undefined;
-			const { result, next } = fn(current);
+			const { result, next } = fn(this.readLocked());
 			if (next !== undefined) {
 				writeFileAtomicSync(this.authPath, next, AUTH_FILE_WRITE_OPTIONS);
 				chmodSync(this.authPath, 0o600);
@@ -102,9 +101,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 				},
 			});
 			throwIfCompromised();
-			this.ensureFileExists();
-			const current = existsSync(this.authPath) ? readFileSync(this.authPath, "utf-8") : undefined;
-			const { result, next } = await fn(current);
+			const { result, next } = await fn(this.readLocked());
 			throwIfCompromised();
 			if (next !== undefined) {
 				await writeFileAtomic(this.authPath, next, {
@@ -126,7 +123,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 
 	async withProviderRefreshLease<T>(providerId: string, fn: (lease: ProviderRefreshLease) => Promise<T>): Promise<T> {
 		this.ensureParentDir();
-		const suffix = createHash("sha256").update(providerId).digest("hex").slice(0, 16);
+		const suffix = sha256Hex(providerId).slice(0, 16);
 		// proper-lockfile owns canonical targets, so this must differ from authPath while the
 		// refresh callback takes short authPath transactions.
 		const refreshTarget = `${this.authPath}.${suffix}.refresh`;
@@ -154,7 +151,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 
 	async preflightRefreshPersistence(providerId: string): Promise<void> {
 		this.ensureParentDir();
-		const suffix = createHash("sha256").update(providerId).digest("hex").slice(0, 16);
+		const suffix = sha256Hex(providerId).slice(0, 16);
 		const probePath = `${this.authPath}.${suffix}.refresh-write-probe`;
 		try {
 			await writeFileAtomic(probePath, "{}", AUTH_FILE_WRITE_OPTIONS);

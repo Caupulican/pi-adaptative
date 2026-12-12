@@ -2,6 +2,7 @@
 import { bindToolCallBatch, currentToolCallBatch } from "../../kernel/tool-call-batch.ts";
 import type { AgentToolCall } from "../../kernel/types.ts";
 import type { WorkerDelegationRequest } from "../delegation/worker-delegation-request.ts";
+import { raceAbort } from "./abortable-queue-wait.ts";
 import { ASSIGN_TOOL_NAME } from "./assign-tool-name.ts";
 
 type Batch = NonNullable<ReturnType<typeof currentToolCallBatch>>;
@@ -44,8 +45,7 @@ export function assignBatchContext(callId: string, signal?: AbortSignal) {
 	return {
 		async intent(): Promise<WorkerDelegationRequest["parallelWork"]> {
 			for (const slot of preceding) {
-				if (signal) await waitForAssignAdmission(slot.settled.promise, signal);
-				else await slot.settled.promise;
+				await raceAbort(slot.settled.promise, signal);
 				if (slot.agentId) {
 					return {
 						independentOf: siblings.flatMap(({ id }) => slots.get(id)?.agentId ?? []),
@@ -60,16 +60,4 @@ export function assignBatchContext(callId: string, signal?: AbortSignal) {
 			own.settled.resolve();
 		},
 	};
-}
-
-async function waitForAssignAdmission(settled: Promise<void>, signal: AbortSignal): Promise<void> {
-	signal.throwIfAborted();
-	const aborted = Promise.withResolvers<never>();
-	const abort = () => aborted.reject(signal.reason);
-	signal.addEventListener("abort", abort, { once: true });
-	try {
-		await Promise.race([settled, aborted.promise]);
-	} finally {
-		signal.removeEventListener("abort", abort);
-	}
 }

@@ -3,8 +3,8 @@ import type { SessionAppendIdentity, SessionAppendWriteIdentity } from "../kerne
 import type { SessionEntry } from "../kernel/session/session-entries.ts";
 import { isOwnerTurnOrigin, parseTurnOriginRecord } from "../kernel/turn-origin-stamp.ts";
 import type { AgentMessage } from "../kernel/types.ts";
+import { causeHeadline } from "../kernel/utils/error-text.ts";
 import { uuidv7 } from "../kernel/uuid.ts";
-import { releaseFailureCause } from "./util/resource-release.ts";
 
 export { type OwnerInputId, ownerInputIdOf, stampOwnerInput } from "../kernel/owner-input-stamp.ts";
 
@@ -95,10 +95,22 @@ const NEXT_STATES: Readonly<Record<OwnerInputState, readonly OwnerInputState[]>>
 	refused: [],
 };
 
-/** States from which an input can no longer change: its record is gone once it reaches one. */
-const TERMINAL_STATES: ReadonlySet<OwnerInputState> = new Set(["delivered", "withdrawn", "cancelled", "refused"]);
+function matchesUncertainWrite(
+	uncertain: OwnerInputUncertainty,
+	entryId: string,
+	receipt?: SessionAppendIdentity,
+): boolean {
+	return (
+		receipt !== undefined &&
+		receipt.attempt === uncertain.publication.attempt &&
+		receipt.sessionId === uncertain.publication.sessionId &&
+		receipt.sessionFile === uncertain.publication.sessionFile &&
+		entryId === uncertain.entryId
+	);
+}
 
 interface InputRecord {
+	readonly id: OwnerInputId;
 	readonly source: OwnerInputSource;
 	state: OwnerInputState;
 	uncertainty?: OwnerInputUncertainty;
@@ -171,7 +183,7 @@ export class OwnerInputLedger {
 	 */
 	accept(source: OwnerInputSource): OwnerInputId {
 		const id = `${source}:${uuidv7()}` as OwnerInputId;
-		this.records.set(id, { source, state: "accepted", onDelivered: [], onUndelivered: [] });
+		this.records.set(id, { id, source, state: "accepted", onDelivered: [], onUndelivered: [] });
 		return id;
 	}
 
@@ -183,7 +195,7 @@ export class OwnerInputLedger {
 	restoreHeld(source: OwnerInputSource, recorded: string | undefined): OwnerInputId {
 		const id = (recorded ?? `${source}:${uuidv7()}`) as OwnerInputId;
 		if (this.records.has(id)) throw new Error(`Owner input ${id} is already open; it cannot be restored.`);
-		this.records.set(id, { source, state: "held", onDelivered: [], onUndelivered: [] });
+		this.records.set(id, { id, source, state: "held", onDelivered: [], onUndelivered: [] });
 		return id;
 	}
 
@@ -196,13 +208,16 @@ export class OwnerInputLedger {
 		return this.records.get(id)?.uncertainty;
 	}
 
+	private recordFor(message: AgentMessage): InputRecord | undefined {
+		const id = message.role === "user" ? ownerInputIdOf(message) : undefined;
+		return id === undefined ? undefined : this.records.get(id);
+	}
+
 	/** Retain both outcomes' effects until this exact write is resolved; repeated observation changes nothing. */
 	noteUncertain(message: AgentMessage, entryId: string, publication: SessionAppendWriteIdentity): void {
-		if (message.role !== "user") return;
-		const id = ownerInputIdOf(message);
-		if (id === undefined) return;
-		const record = this.records.get(id);
+		const record = this.recordFor(message);
 		if (!record) return;
+		const { id } = record;
 		if (
 			!publication.entries.some(
 				(entry) =>
@@ -214,16 +229,11 @@ export class OwnerInputLedger {
 		)
 			throw new Error("Uncertain owner input does not match its publication identity.");
 		if (record.uncertainty) {
-			if (
-				record.uncertainty.publication.attempt !== publication.attempt ||
-				record.uncertainty.publication.sessionId !== publication.sessionId ||
-				record.uncertainty.publication.sessionFile !== publication.sessionFile ||
-				record.uncertainty.entryId !== entryId
-			)
+			if (!matchesUncertainWrite(record.uncertainty, entryId, publication))
 				throw new Error("Owner input already has a different unresolved publication.");
 			return;
 		}
-		this.transition(id, record, "uncertain");
+		this.transition(record, "uncertain");
 		record.uncertainty = Object.freeze({ id, message, entryId, publication });
 	}
 
@@ -232,7 +242,7 @@ export class OwnerInputLedger {
 		const record = this.records.get(id);
 		if (record === undefined) throw new Error(`Owner input ${id} is not open; it cannot become ${to}.`);
 		if (record.state === to) return;
-		this.transition(id, record, to);
+		this.transition(record, to);
 	}
 
 	/**
@@ -241,17 +251,13 @@ export class OwnerInputLedger {
 	 */
 	end(id: OwnerInputId, end: OwnerInputEnd): boolean {
 		const record = this.records.get(id);
-		if (record === undefined) return false;
-		if (record.state === "uncertain") return false;
-		if (record.state === end.state) return false;
+		if (!record || record.state === "uncertain" || record.state === end.state) return false;
 		const firstEnd = record.state !== "held";
-		this.transition(id, record, end.state);
+		const terminal = this.transition(record, end.state);
 		record.onDelivered.length = 0;
 		const effects = [
 			...(firstEnd ? record.onUndelivered.splice(0).map((effect) => () => effect(end)) : []),
-			...(TERMINAL_STATES.has(end.state)
-				? [...this.undeliveredListeners].map((listener) => () => listener(id, end))
-				: []),
+			...(terminal ? [...this.undeliveredListeners].map((listener) => () => listener(id, end)) : []),
 		];
 		if (effects.length > 0) this.runEffects(effects, `Owner input ${id} ended ${end.state}`);
 		return true;
@@ -290,26 +296,16 @@ export class OwnerInputLedger {
 	 * never persisted (a routed turn that dropped it) is not delivered.
 	 */
 	notePersisted(message: AgentMessage, entryId: string, publication?: SessionAppendIdentity): void {
-		if (message.role !== "user") return;
-		const id = ownerInputIdOf(message);
-		if (id === undefined) return;
-		const record = this.records.get(id);
-		if (record === undefined) return;
+		const record = this.recordFor(message);
+		if (!record) return;
+		const { id } = record;
 		const uncertain = record.uncertainty;
-		if (
-			uncertain &&
-			(publication === undefined ||
-				publication.attempt !== uncertain.publication.attempt ||
-				publication.sessionId !== uncertain.publication.sessionId ||
-				publication.sessionFile !== uncertain.publication.sessionFile ||
-				entryId !== uncertain.entryId)
-		)
+		if (uncertain && !matchesUncertainWrite(uncertain, entryId, publication))
 			throw new Error("Owner input delivery does not resolve its exact uncertain publication.");
-		this.transition(id, record, "delivered");
-		record.onUndelivered.length = 0;
+		this.transition(record, "delivered");
 		const delivery: OwnerInputDelivery = { id, message, entryId };
 		this.runEffects(
-			[...record.onDelivered.splice(0), ...this.deliveredListeners].map((effect) => () => effect(delivery)),
+			[...record.onDelivered, ...this.deliveredListeners].map((effect) => () => effect(delivery)),
 			`Owner input ${id} was delivered`,
 		);
 	}
@@ -321,7 +317,7 @@ export class OwnerInputLedger {
 			try {
 				effect();
 			} catch (error) {
-				failures.push(releaseFailureCause(error));
+				failures.push(causeHeadline(error));
 			}
 		}
 		if (failures.length > 0)
@@ -336,10 +332,14 @@ export class OwnerInputLedger {
 		return record;
 	}
 
-	private transition(id: OwnerInputId, record: InputRecord, to: OwnerInputState): void {
+	/** True when the transition table leaves no next state and the record has been retired. */
+	private transition(record: InputRecord, to: OwnerInputState): boolean {
+		const { id } = record;
 		if (!NEXT_STATES[record.state].includes(to))
 			throw new Error(`Owner input ${id} (${record.source}) cannot go from ${record.state} to ${to}.`);
 		record.state = to;
-		if (TERMINAL_STATES.has(to)) this.records.delete(id);
+		if (NEXT_STATES[to].length !== 0) return false;
+		this.records.delete(id);
+		return true;
 	}
 }

@@ -482,7 +482,8 @@ export class QueuedInputPersistenceController implements PendingInputRecord {
 		while (pendingQueue.getCommands().length > 0 && !this.deps.isStreaming()) {
 			const commandText = pendingQueue.shiftCommand()!;
 			this.deps.emitQueueUpdate();
-			await pendingQueue.tryExecuteExtensionCommand(commandText, undefined, beginRuntimeHandoff);
+			const command = pendingQueue.resolveExtensionCommand(commandText);
+			if (command) await pendingQueue.executeExtensionCommand(command, undefined, beginRuntimeHandoff);
 		}
 	}
 }

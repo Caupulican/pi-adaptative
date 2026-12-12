@@ -6,7 +6,6 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type {
 	ChannelCapabilities,
-	ChannelMessageKind,
 	ChannelProvider,
 	ChannelProviderStatus,
 	LifecycleOutcome,
@@ -25,7 +24,7 @@ import {
 	type UnansweredReason,
 	withBatchOutcomeText,
 } from "./batch-outcome.ts";
-import { createBuiltInChannelProvider, isBuiltInChannel, isShippedChannelProvider } from "./built-in-providers.ts";
+import { createBuiltInChannelProvider, isBuiltInChannel, shippedChannelDiagnostic } from "./built-in-providers.ts";
 import {
 	type ChannelAwayUntold,
 	type ChannelBatchRecord,
@@ -34,9 +33,11 @@ import {
 	type ChannelJournal,
 	type ChannelJournalState,
 	type ChannelPendingMessage,
+	type ChannelPendingOwnerControl,
 	type ChannelUntold,
 	DAY_MS,
 	digest,
+	isAdmittedKind,
 	isUntoldEmpty,
 	MAX_PENDING_MESSAGES,
 	markTold,
@@ -103,21 +104,7 @@ export function readChannelReply(
 }
 
 /** A validated inbound event, before admission decides whether it may wake. */
-export interface InboundChannelEvent {
-	readonly eventId: string;
-	readonly conversationKey: string;
-	readonly address: string;
-	readonly senderId: string;
-	readonly senderLabel: string;
-	readonly verified: boolean;
-	readonly kind: string;
-	readonly text: string;
-	readonly receivedAt: number;
-	/** The provider's private-chat fact; read for owner admission only from a shipped transport. */
-	readonly privateChat?: boolean;
-	/** The provider's relayed-words fact; read for owner admission only from a shipped transport. */
-	readonly forwarded?: boolean;
-}
+export type InboundChannelEvent = ChannelPendingOwnerControl["event"];
 
 export type InboundChannelParse =
 	| { readonly ok: true; readonly event: InboundChannelEvent }
@@ -182,10 +169,6 @@ export function parseInboundChannelEvent(value: unknown, now: number): InboundCh
 			...(typeof value.forwarded === "boolean" ? { forwarded: value.forwarded } : {}),
 		},
 	};
-}
-
-export function isAdmittedKind(kind: string): kind is ChannelMessageKind {
-	return kind === "message" || kind === "reaction";
 }
 
 /** The one message a batch becomes, and the owner-visible form of it. */
@@ -743,8 +726,7 @@ export function applyChannelStartOutcome(
 		return;
 	}
 	runtime.connection = undefined;
-	const shown =
-		reason !== undefined && isShippedChannelProvider(provider) ? boundedRedactedDiagnosticText(reason) : undefined;
+	const shown = reason === undefined ? undefined : shippedChannelDiagnostic(provider, reason);
 	setState("suspended", outcome === "timed_out" ? "its start timed out" : (shown ?? "its start failed"));
 }
 

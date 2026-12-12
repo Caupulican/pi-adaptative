@@ -468,3 +468,25 @@ it("excludes directories named *.jsonl from session file counts and progress tot
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+it("preserves a split UTF-8 character across CRLF records and a final unterminated message", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-list-utf8-"));
+	try {
+		const source = buildSessionJsonl("split", dir, { userText: "🌐 first" }).trimEnd().replaceAll("\n", "\r\n");
+		const start = source.indexOf("🌐");
+		const padding = 64 * 1024 - Buffer.byteLength(source.slice(0, start)) - 1;
+		const last = JSON.stringify({
+			type: "message",
+			id: "last",
+			parentId: "msg-split",
+			timestamp: new Date(3).toISOString(),
+			message: { role: "user", content: [{ type: "text", text: "last" }], timestamp: 3 },
+		});
+		writeFileSync(join(dir, "split.jsonl"), `${source.replace("\r\n", `\r\n${" ".repeat(padding)}`)}\r\n${last}`);
+		const [entry] = await listSessionsFromDir(dir);
+		expect(entry).toMatchObject({ messageCount: 2, firstMessage: "🌐 first" });
+		expect(entry?.allMessagesText).toContain("last");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

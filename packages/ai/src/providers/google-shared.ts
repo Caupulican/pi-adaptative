@@ -13,6 +13,7 @@ import type {
 import type { Context, ImageContent, Model, StopReason, ThinkingBudgets, Tool } from "../types.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { createToolNameMap, type ToolNameMap } from "../utils/tool-names.ts";
+import { isRecord } from "../utils/value-guards.ts";
 import { isGemini3FlashModel, isGemini3ProModel, isGemini4ArgonModel, isGemma4Model } from "./google-model-family.ts";
 import { joinTextContent, transformMessages } from "./transform-messages.ts";
 
@@ -399,16 +400,12 @@ const OPENAPI_SCHEMA_FIELDS = new Set([
 
 type JsonObject = Record<string, unknown>;
 
-function isJsonObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** The local definitions a `$ref` may point at: `#/$defs/<name>` or `#/definitions/<name>`. */
 function localDefinitions(schema: JsonObject): Map<string, unknown> {
 	const definitions = new Map<string, unknown>();
 	for (const key of ["$defs", "definitions"]) {
 		const table = schema[key];
-		if (!isJsonObject(table)) continue;
+		if (!isRecord(table)) continue;
 		for (const [name, value] of Object.entries(table)) definitions.set(`#/${key}/${name}`, value);
 	}
 	return definitions;
@@ -422,18 +419,18 @@ function localDefinitions(schema: JsonObject): Map<string, unknown> {
  * arguments are still validated against the tool's full schema.
  */
 function toOpenApiSchema(schema: unknown, definitions: Map<string, unknown>, resolving: ReadonlySet<string>): unknown {
-	if (!isJsonObject(schema)) return schema;
+	if (!isRecord(schema)) return schema;
 	let source = schema;
 	const ref = schema.$ref;
 	if (typeof ref === "string" && definitions.has(ref) && !resolving.has(ref)) {
 		const { $ref: _ref, ...siblings } = schema;
 		const target = definitions.get(ref);
-		source = isJsonObject(target) ? { ...target, ...siblings } : siblings;
+		source = isRecord(target) ? { ...target, ...siblings } : siblings;
 		resolving = new Set([...resolving, ref]);
 	}
 	const result: JsonObject = {};
 	for (const [key, value] of Object.entries(source)) {
-		if (key === "properties" && isJsonObject(value)) {
+		if (key === "properties" && isRecord(value)) {
 			result.properties = Object.fromEntries(
 				Object.entries(value).map(([name, property]) => [name, toOpenApiSchema(property, definitions, resolving)]),
 			);
@@ -469,7 +466,7 @@ function toOpenApiSchema(schema: unknown, definitions: Map<string, unknown>, res
  * name the rest in the description.
  */
 function flattenUnion(members: readonly unknown[]): JsonObject {
-	const variants = members.filter(isJsonObject);
+	const variants = members.filter(isRecord);
 	const nullable = variants.some((member) => member.type === "null" || member.nullable === true);
 	const kept = variants.filter((member) => member.type !== "null");
 	const flat: JsonObject = nullable ? { nullable: true } : {};
@@ -484,7 +481,7 @@ function flattenUnion(members: readonly unknown[]): JsonObject {
 	if (kept.every((member) => member.type === "object")) {
 		const properties: JsonObject = {};
 		for (const member of kept) {
-			for (const [name, property] of Object.entries(isJsonObject(member.properties) ? member.properties : {})) {
+			for (const [name, property] of Object.entries(isRecord(member.properties) ? member.properties : {})) {
 				if (!(name in properties)) properties[name] = property;
 			}
 		}
@@ -508,7 +505,7 @@ function flattenUnion(members: readonly unknown[]): JsonObject {
 }
 
 function sanitizeForOpenApi(schema: unknown): unknown {
-	return toOpenApiSchema(schema, isJsonObject(schema) ? localDefinitions(schema) : new Map(), new Set());
+	return toOpenApiSchema(schema, isRecord(schema) ? localDefinitions(schema) : new Map(), new Set());
 }
 
 /**

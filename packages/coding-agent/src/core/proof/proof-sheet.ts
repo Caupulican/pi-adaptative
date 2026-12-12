@@ -11,8 +11,8 @@ import { isDeepStrictEqual } from "node:util";
 import { stripAnsi } from "../../utils/ansi.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../goals/goal-tool-names.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
-import { isCheckCommand, type ProofStakes, type ScriptStakes } from "./proof-stakes.ts";
+import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
+import { isCheckCommand, PROOF_STAKES_LEVELS, type ProofStakes, type ScriptStakes } from "./proof-stakes.ts";
 
 export const PROOF_SHEET_MAX_BYTES = 6 * 1024;
 /** The text bound one delivery's sheets share when it carries several (a batched worker handoff): each gets its share. */
@@ -72,6 +72,7 @@ export interface ProofSheetInput {
 	readonly subject: { readonly kind: ProofSubjectKind; readonly id: string; readonly title: string };
 	readonly stakes: ProofStakes;
 	readonly commands: readonly ProofCommand[];
+	readonly uncitedCommands?: number;
 	readonly checks: readonly ProofCheck[];
 	/** Every requirement the result was asked to meet. */
 	readonly requirementIds: readonly string[];
@@ -82,7 +83,7 @@ export interface ProofSheetInput {
 	/** Files the work claims it changed, when this host did not observe them: shown as claimed, never as observed. */
 	readonly claimedFiles?: readonly string[];
 	/** Which requirement ids each changed file serves, as the work recorded it. */
-	readonly fileServes?: Readonly<Record<string, readonly string[]>>;
+	readonly changes?: readonly { readonly file: string; readonly serves?: readonly string[] }[];
 	readonly inconclusive: readonly string[];
 	/** What the work recorded as decided or assumed (a completion account's assumptions, a worker report's). */
 	readonly assumptions: readonly string[];
@@ -162,27 +163,45 @@ function commandNamesFile(command: string, file: string): boolean {
 }
 
 /** Computes the coverage lists from the input: nothing here is read from model prose. */
-export function buildProofSheet(input: ProofSheetInput): ProofSheet {
+export function buildProofSheet(
+	input: ProofSheetInput,
+	maxBytes = PROOF_SHEET_MAX_BYTES,
+): { text: string; record: ProofSheetRecord } {
 	const covered = new Set(input.hostCoveredRequirementIds ?? []);
-	for (const check of input.checks) if (check.passed) for (const id of check.covers) covered.add(id);
 	const required = [...new Set(input.requirementIds)];
 	// Only a check counts toward file coverage: a passing `cat`, `sed -i` or `git add` names a file without checking it.
-	const passingLabels = [
-		...input.checks.filter((check) => check.passed).map((check) => check.label),
-		...input.commands.filter((command) => command.outcome === "passed").map((command) => command.command),
-	].filter((label) => isCheckCommand(label));
-	const uncheckedFiles = (input.fileChecksElsewhere !== undefined ? [] : (input.changedFiles ?? [])).filter((file) => {
-		if (passingLabels.some((label) => commandNamesFile(label, file))) return false;
-		const serves = input.fileServes?.[file] ?? [];
-		return !serves.some((id) => covered.has(id));
-	});
-	return {
+	const passingLabels = new Set<string>();
+	for (const check of input.checks) {
+		if (!check.passed) continue;
+		passingLabels.add(check.label);
+		for (const id of check.covers) covered.add(id);
+	}
+	for (const command of input.commands) if (command.outcome === "passed") passingLabels.add(command.command);
+	const verification = [...passingLabels].filter((label) => isCheckCommand(label));
+	const served = new Set<string>();
+	for (const change of input.changes ?? []) if (change.serves?.some((id) => covered.has(id))) served.add(change.file);
+	const uncheckedFiles = (input.fileChecksElsewhere !== undefined ? [] : (input.changedFiles ?? [])).filter(
+		(file) => !served.has(file) && !verification.some((label) => commandNamesFile(label, file)),
+	);
+	const sheet: ProofSheet = {
 		...input,
 		coveredRequirementIds: required.filter((id) => covered.has(id)),
 		uncoveredRequirementIds: required.filter((id) => !covered.has(id)),
 		uncheckedFiles,
 		quizOffered: input.stakes.level === "high" && (input.changedFiles?.length ?? 0) > 0,
 	};
+	const lines = proofSheetLines(sheet);
+	// Plan updates deliver the record only. Goal and worker model text omits the owner's quiz offer.
+	const note = input.uncitedCommands
+		? `\n${input.uncitedCommands} other command(s) ran during the goal without being cited as evidence.`
+		: "";
+	const suffix = Buffer.byteLength(note) <= maxBytes ? note : "";
+	const budget = maxBytes - Buffer.byteLength(suffix);
+	const modelText = sheet.quizOffered && sheet.subject.kind !== "plan" ? bounded(lines, budget) + suffix : undefined;
+	if (sheet.quizOffered)
+		lines.push("This change is high stakes: type /quiz for a short quiz on what it changed before you rely on it.");
+	const text = bounded(lines, budget) + suffix;
+	return { text: modelText ?? text, record: proofSheetRecord(sheet, text) };
 }
 
 /**
@@ -234,18 +253,21 @@ function commandLine(command: ProofCommand): string {
 }
 
 function bounded(lines: readonly string[], maxBytes: number): string {
-	const kept: string[] = [];
+	const cut = "(proof sheet cut to its size bound)";
 	let bytes = 0;
-	for (const line of lines) {
-		const size = Buffer.byteLength(line, "utf8") + 1;
-		if (bytes + size > maxBytes) {
-			kept.push("(proof sheet cut to its size bound)");
-			break;
+	for (const [index, line] of lines.entries()) {
+		const next = bytes + Buffer.byteLength(line) + (index ? 1 : 0);
+		if (next <= maxBytes) {
+			bytes = next;
+			continue;
 		}
-		kept.push(line);
-		bytes += size;
+		let end = index;
+		while (end && bytes + 1 + cut.length > maxBytes) {
+			bytes -= Buffer.byteLength(lines[--end]!) + (end ? 1 : 0);
+		}
+		return cut.length <= maxBytes ? [...lines.slice(0, end), cut].join("\n") : "";
 	}
-	return kept.join("\n");
+	return lines.join("\n");
 }
 
 /** The not-checked part of a sheet in one line, or undefined when every requirement and file is covered. */
@@ -276,19 +298,12 @@ export function reviewWaitingLine(waiting: number | undefined): string | undefin
 		: `${waiting} finished results are waiting for your review.`;
 }
 
-/**
- * The owner-facing text. Low stakes: a headline and the not-checked line. Elevated: commands, checks and what was decided or assumed.
- * High: everything, plus the quiz offer in one plain sentence.
- */
-export function renderProofSheet(
-	sheet: ProofSheet,
-	maxBytes = PROOF_SHEET_MAX_BYTES,
-	options?: { readonly includeQuizOffer?: boolean },
-): string {
+/** Owner and model text share all evidence lines and differ only in the final quiz offer. */
+function proofSheetLines(sheet: ProofSheet): string[] {
 	const passed = sheet.checks.filter((check) => check.passed).length;
 	const failed = sheet.checks.length - passed;
 	const headline = clip(
-		`Proof sheet, ${SUBJECT_WORDS[sheet.subject.kind].toLowerCase()} "${sheet.subject.title}": ${sheet.stakes.level} stakes; ${sheet.commands.length} command(s), ${passed} check(s) passed${failed > 0 ? `, ${failed} failed` : ""}; ${sheet.coveredRequirementIds.length} of ${new Set(sheet.requirementIds).size} requirement(s) covered.`,
+		`Proof sheet, ${SUBJECT_WORDS[sheet.subject.kind].toLowerCase()} "${sheet.subject.title}": ${sheet.stakes.level} stakes; ${sheet.commands.length} command(s), ${passed} check(s) passed${failed > 0 ? `, ${failed} failed` : ""}; ${sheet.coveredRequirementIds.length} of ${sheet.coveredRequirementIds.length + sheet.uncoveredRequirementIds.length} requirement(s) covered.`,
 		400,
 	);
 	const gap =
@@ -302,16 +317,13 @@ export function renderProofSheet(
 	const claimed = claimedFilesLine(sheet);
 	const waiting = reviewWaitingLine(sheet.reviewWaiting);
 	if (sheet.stakes.level === "low")
-		return bounded(
-			[
-				headline,
-				gap,
-				...(claimed ? [claimed] : []),
-				...(elsewhere ? [elsewhere] : []),
-				...(waiting ? [waiting] : []),
-			],
-			maxBytes,
-		);
+		return [
+			headline,
+			gap,
+			...(claimed ? [claimed] : []),
+			...(elsewhere ? [elsewhere] : []),
+			...(waiting ? [waiting] : []),
+		];
 	const lines: string[] = [headline];
 	if (sheet.stakes.facts.length > 0) lines.push(clip(`Stakes: ${sheet.stakes.facts.join("; ")}.`, 600));
 	if (sheet.doneWhen) lines.push(clip(`Done when: ${sheet.doneWhen}`));
@@ -339,10 +351,7 @@ export function renderProofSheet(
 	}
 	if (sheet.sourceRefs && sheet.sourceRefs.length > 0) lines.push(clip(`Full record: ${listed(sheet.sourceRefs, 4)}`));
 	if (waiting) lines.push(waiting);
-	if ((options?.includeQuizOffer ?? true) && sheet.quizOffered) {
-		lines.push("This change is high stakes: type /quiz for a short quiz on what it changed before you rely on it.");
-	}
-	return bounded(lines, maxBytes);
+	return lines;
 }
 
 const RECORD_LIST_MAX = 8;
@@ -353,7 +362,7 @@ const RECORD_LIST_MAX = 8;
 const RECORD_COVERS_BUDGET = 64;
 
 function recordLine(text: string): string {
-	return clip(text, 120);
+	return clip(text, RECORD_LINE_MAX);
 }
 
 /**
@@ -373,7 +382,7 @@ function recordChecks(checks: readonly ProofCheck[]): { checks: ProofSheetRecord
 }
 
 /** The bounded record a delivery stores beside its text, with the rendered text itself. */
-export function proofSheetRecord(sheet: ProofSheet, text = renderProofSheet(sheet)): ProofSheetRecord {
+function proofSheetRecord(sheet: ProofSheet, text: string): ProofSheetRecord {
 	const recorded = recordChecks(sheet.checks);
 	return {
 		v: 1,
@@ -403,7 +412,7 @@ function stringsOf(value: unknown): string[] {
 }
 
 function countOf(value: unknown, fallback: number): number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+	return isNonNegativeSafeInteger(value) ? value : fallback;
 }
 
 /** Where a delivery came from: a host custom message by its customType, or a host tool result by its tool name. */
@@ -485,8 +494,9 @@ function validProofSheetRecord(record: unknown): ProofSheetRecord | undefined {
 	const subject = record.subject;
 	if (!isPlainRecord(subject) || typeof subject.id !== "string") return undefined;
 	if (subject.kind !== "goal" && subject.kind !== "worker" && subject.kind !== "plan") return undefined;
-	const level = record.level === undefined ? "low" : record.level;
-	if (level !== "low" && level !== "elevated" && level !== "high") return undefined;
+	const level =
+		record.level === undefined ? "low" : PROOF_STAKES_LEVELS.find((candidate) => candidate === record.level);
+	if (!level) return undefined;
 	const changedFiles = stringsOf(record.changedFiles);
 	const uncheckedFiles = stringsOf(record.uncheckedFiles);
 	const covered = stringsOf(record.coveredRequirementIds);

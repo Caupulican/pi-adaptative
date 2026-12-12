@@ -4,6 +4,7 @@
 
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { TOOL_FAILURE_RETRY_MODEL_RULE } from "../kernel/index.ts";
+import { localDayKey } from "../kernel/utils/local-day.ts";
 import { codeModePrompt } from "./codemode/wiring.ts";
 import { getExtensionDescription, getExtensionDisplayName } from "./extension-metadata.ts";
 import type { BuildSystemPromptOptions, Extension } from "./extensions/types.ts";
@@ -47,7 +48,7 @@ PRINCIPLES
   - Non-trivial approach or code change loop: review through a separate read-only subagent on a second distinct model (\`delegate\` with \`readOnly: true\` and a distinct model family/provider, or \`peer\` for bounded diffs) rather than inside this session; instruct reviewers to flag similar bugs together in one pass, focus round 2+ reviews on newly modified code and direct callers/regressions, and reconsider the underlying approach after 3 failed rounds before starting another cycle.
   - Recover from operational failures within the same authority. Respect denied paths and grants across tools and handoffs.
 - Apply judgement: scale the effort to the certainty and the risk.
-  - Cause known (a missing comma). Expected: fix it and run the quick check. Bad: build tooling, tests or a new app to prove it breaks.
+  - Cause known (a missing comma). Expected: fix it and use a permitted check. Bad: build tooling, tests or a new app to prove it breaks.
   - Cause unknown or change risky. Expected: reproduce or inspect first. Bad: ship a guess.
   - Read the touched code, callers, and fixtures first. Make the smallest complete change, reuse existing helpers or the standard library, and prefer deletion to new abstractions, options, or for-later plumbing.
   - Preserve trust-boundary validation, data-loss protection, security, and a small focused test for non-trivial logic such as a branch, loop, parser, or money calculation. Mark deliberate limits with \`shortcut: <limit>, <when to upgrade>\`.
@@ -60,7 +61,7 @@ const PI_ADAPTATIVE_LEAN_CORE_SECTION = `
 OPERATING CONTRACT
 
 - Complete current goal within scope, granted authority; keep progress, evidence concise.
-- Inspect relevant files and instructions before editing; make minimal coherent change, run focused checks.
+- Inspect relevant files and instructions before editing; make minimal coherent change, use permitted checks.
 - Use active tools/schemas. On failure, follow error guidance. ${TOOL_FAILURE_RETRY_MODEL_RULE}
 - Emit independent calls in one message; order dependent/mutating/stateful calls; report real output, unresolved failures.
 - ${OWNER_AUTHORIZATION_RULE}`;
@@ -69,7 +70,7 @@ const PI_ADAPTATIVE_MINIMAL_CORE_SECTION = `
 
 EXECUTION RULES
 
-- One scoped task: inspect before small coherent edits; run narrowest useful check.
+- One scoped task: inspect before small coherent edits; use a permitted check.
 - Listed tools/schemas only; follow failure guidance. ${TOOL_FAILURE_RETRY_MODEL_RULE}
 - Batch independent calls in one message; order dependent/mutating/stateful calls. Report actual results; never claim incomplete actions as done.
 - ${OWNER_AUTHORIZATION_RULE}`;
@@ -79,6 +80,7 @@ const PI_ADAPTATIVE_CHAT_CORE_SECTION = `
 CHAT RULES
 
 - Answer concisely from conversation; state uncertainty.
+- ${OWNER_AUTHORIZATION_RULE}
 - No execution tools are active. Do not claim to read files, run commands, or make changes.
 - Say when the request requires a tool-capable model or additional user-provided context.
 
@@ -201,27 +203,7 @@ function appendPromptResources(
 		: normalizedResult;
 }
 
-/**
- * Build the system prompt with tools, guidelines, and context.
- *
- * CACHE-STABILITY INVARIANT: providers treat the returned string as ONE prompt-cache block (a
- * single cache breakpoint covering the whole system prompt). The caller (SystemPromptBuilder /
- * AgentSession, see `_rebuildSystemPrompt` in agent-session.ts) rebuilds it only when the TOOL
- * SURFACE changes — never per turn. For a fixed `options` (fixed tool surface, cwd, context
- * files, extensions), two calls on the SAME CALENDAR DAY must return byte-identical
- * output, because `date` below is deliberately truncated to Y-M-D granularity. Do NOT widen it
- * to a timestamp (HH:MM:SS) or otherwise fold in any per-turn-volatile field (turn counters,
- * elapsed time, random ids, etc.) — that would cache-bust this entire block on EVERY turn instead
- * of once per calendar day, defeating provider prompt caching (cost + latency regression on every
- * request). Pinned by test/system-prompt-stability.test.ts.
- */
-/** The local Y-M-D date a system prompt states. */
-export function promptDate(now: Date): string {
-	const month = String(now.getMonth() + 1).padStart(2, "0");
-	const day = String(now.getDate()).padStart(2, "0");
-	return `${now.getFullYear()}-${month}-${day}`;
-}
-
+/** A fixed tool surface and context must keep the same prompt bytes throughout the local day for provider caching. */
 export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 	const {
 		customPrompt,
@@ -237,7 +219,7 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 
 	// Day-granularity only (see cache-stability invariant on buildSystemPrompt above): this must
 	// stay stable across every call within a calendar day, not just within a single turn.
-	const date = options.date ?? promptDate(new Date());
+	const date = options.date ?? localDayKey(new Date());
 
 	const appendSection = appendSystemPrompt ? `\n\n${appendSystemPrompt}` : "";
 

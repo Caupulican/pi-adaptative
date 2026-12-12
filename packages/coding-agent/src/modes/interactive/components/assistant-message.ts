@@ -32,6 +32,8 @@ export interface AssistantMessageComponentOptions {
 	byline?: ReplyByline;
 }
 
+const thinkingStyle = { color: (text: string) => theme.fg("thinkingText", text), italic: true };
+
 interface AssistantVisualBlock {
 	readonly kind: "text" | "thinking";
 	readonly rawText: string;
@@ -306,24 +308,18 @@ export class AssistantMessageComponent extends Container {
 		}
 
 		for (const block of projection.blocks) {
-			if (block.kind === "text") {
-				const markdown = new Markdown(block.rawText, 1, 0, this.markdownTheme);
-				markdown.setStreaming(this.isStreaming);
-				this.markdownSlots.push({ component: markdown, rawText: block.rawText, messageType: "assistant" });
-				this.contentContainer.addChild(markdown);
-				continue;
-			}
-
-			const markdown = new Markdown(block.rawText, 1, 0, this.markdownTheme, {
-				color: (text: string) => theme.fg("thinkingText", text),
-				italic: true,
-			});
+			const thinking = block.kind === "thinking";
+			const markdown = new Markdown(block.rawText, 1, 0, this.markdownTheme, thinking ? thinkingStyle : undefined);
 			markdown.setStreaming(this.isStreaming);
 			this.markdownSlots.push({
 				component: markdown,
 				rawText: block.rawText,
-				messageType: "assistant-thinking",
+				messageType: thinking ? "assistant-thinking" : "assistant",
 			});
+			if (!thinking) {
+				this.contentContainer.addChild(markdown);
+				continue;
+			}
 			const container = new VisibilityContainer(!this.hideThinkingBlock);
 			container.addChild(markdown);
 			if (block.trailingSpacer) container.addChild(new Spacer(1));

@@ -8,6 +8,48 @@ import type { ToolkitScript } from "./script-registry.ts";
  * false-success impossible regardless of what the model narrates.
  */
 
+export interface ToolkitScriptAuthorizationRequest {
+	/** Exact registered script selected by the resolver. */
+	readonly script: ToolkitScript;
+	/** Exact normalized arguments passed to the script. */
+	readonly args: readonly string[];
+}
+
+export interface ToolkitScriptAuthorizationDecision {
+	/** Whether execution is authorized by an existing host grant or verified intent. */
+	authorized: boolean;
+	/** Actionable explanation if denied or requiring confirmation. */
+	reason?: string;
+	/** The policy's own next action for the model (`BeforeToolCallResult.correction`). */
+	correction?: string;
+}
+
+export type ToolkitScriptAuthorizer = (
+	request: ToolkitScriptAuthorizationRequest,
+	signal?: AbortSignal,
+) => Promise<ToolkitScriptAuthorizationDecision> | ToolkitScriptAuthorizationDecision;
+
+/** Bind authorization to the exact snapshot handed to the executor, including dynamic provenance. */
+export async function prepareToolkitScript(
+	script: ToolkitScript,
+	args: readonly string[],
+	authorize?: ToolkitScriptAuthorizer,
+	signal?: AbortSignal,
+) {
+	const snapshot = { ...script };
+	if (snapshot.aliases) {
+		snapshot.aliases = [...snapshot.aliases];
+		Object.freeze(snapshot.aliases);
+	}
+	const request = Object.freeze({ script: Object.freeze(snapshot), args: Object.freeze([...args]) });
+	if (!authorize) return { ...request, authorized: !request.script.danger, refusal: undefined };
+	const decision = await authorize(request, signal);
+	signal?.throwIfAborted();
+	const { authorized } = decision;
+	const refusal = authorized ? undefined : { reason: decision.reason, correction: decision.correction };
+	return { ...request, authorized, refusal };
+}
+
 export interface ScriptExecution {
 	exitCode: number | null;
 	stdout: string;

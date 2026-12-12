@@ -1,5 +1,7 @@
 /** Assistant answer text for terminal results, including legacy responses without phase metadata. */
+
 import type { AssistantMessage, TextContent } from "@caupulican/pi-ai";
+import { isRecordObject } from "./utils/value-guards.ts";
 
 const MAX_TEXT_SIGNATURE_CHARS = 4096;
 
@@ -12,7 +14,7 @@ function assistantTextPhase(content: Pick<TextContent, "textSignature">): Assist
 		return undefined;
 	try {
 		const parsed: unknown = JSON.parse(signature);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		if (!isRecordObject(parsed)) return undefined;
 		const descriptor = Object.getOwnPropertyDescriptor(parsed, "phase");
 		if (!descriptor || !("value" in descriptor)) return undefined;
 		return descriptor.value === "commentary" || descriptor.value === "final_answer" ? descriptor.value : undefined;

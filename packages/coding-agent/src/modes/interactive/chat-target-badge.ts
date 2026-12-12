@@ -12,6 +12,12 @@ import type {
 import { goalProgressMark } from "../../core/goals/goal-progress.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 
+export function targetKey(target: ActiveChatTarget): string | undefined {
+	if (target.kind === "bot") return `bot:${target.agentId}`;
+	if (target.kind === "team") return `team:${target.teamId}`;
+	return undefined;
+}
+
 export function formatActiveChatTargetBadge(
 	target: ActiveChatTarget,
 	bots?: readonly PersistentBotView[],

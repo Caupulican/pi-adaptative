@@ -25,7 +25,8 @@ import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import type { WorkerDispatchScheduler } from "./worker-dispatch-scheduler.ts";
 import type { WorkerExecutionPlan } from "./worker-execution-policy.ts";
 import type { PendingVerificationRecovery, WorkerLifecycle } from "./worker-lifecycle.ts";
-import { appendCommandReceipt, commandReceiptFor } from "./worker-receipts.ts";
+import { clearWorkerTimer, warnWorker } from "./worker-notification-coordinator.ts";
+import { recordCommandReceipt } from "./worker-receipts.ts";
 import {
 	reportCapabilitiesOf,
 	SUBMIT_REPORT_TOOL_NAME,
@@ -136,6 +137,7 @@ function restartResumableSuspension(
  */
 export class WorkerRecoveryCoordinator {
 	private readonly options: WorkerRecoveryCoordinatorOptions;
+	private readonly warn: (message: string) => void;
 	private queueRecovered = false;
 	private recoveringDurableState = false;
 	private disposed = false;
@@ -145,6 +147,7 @@ export class WorkerRecoveryCoordinator {
 
 	constructor(options: WorkerRecoveryCoordinatorOptions) {
 		this.options = options;
+		this.warn = warnWorker.bind(undefined, options);
 		this.unsubscribeQueueCapacity = options.scheduler.onQueueCapacityAvailable?.(() => {
 			// Mandatory verifier dispatches remain derivable from durable subject state even after the
 			// ordinary queue was fully recovered. Every released slot must replay that retained demand.
@@ -169,7 +172,7 @@ export class WorkerRecoveryCoordinator {
 				try {
 					this.options.recoverWriteReservations();
 				} catch (error) {
-					this.warnBestEffort(
+					this.warn(
 						`Worker write reservation recovery failed closed: ${error instanceof Error ? error.message : String(error)}`,
 					);
 				}
@@ -211,7 +214,7 @@ export class WorkerRecoveryCoordinator {
 						);
 					} catch (error) {
 						recoveredAll = false;
-						this.warnBestEffort(
+						this.warn(
 							`Failed to recover queued worker ${record.laneId}; retaining durable dispatch: ${error instanceof Error ? error.message : String(error)}`,
 						);
 						continue;
@@ -249,7 +252,7 @@ export class WorkerRecoveryCoordinator {
 						if (this.disposed) return;
 						this.verificationRecoveryFailures.delete(recovery.subjectAttemptId);
 					} catch (error) {
-						this.warnBestEffort(
+						this.warn(
 							`Failed to reconcile recovered verification for ${recovery.subjectTaskId}: ${error instanceof Error ? error.message : String(error)}`,
 						);
 					}
@@ -265,9 +268,7 @@ export class WorkerRecoveryCoordinator {
 					const failureKey = `dispatch_threw:${reason}`;
 					if (this.verificationRecoveryFailures.get(recovery.subjectAttemptId) !== failureKey) {
 						this.verificationRecoveryFailures.set(recovery.subjectAttemptId, failureKey);
-						this.warnBestEffort(
-							`Recovered verification for ${recovery.subjectTaskId} threw during dispatch: ${reason}`,
-						);
+						this.warn(`Recovered verification for ${recovery.subjectTaskId} threw during dispatch: ${reason}`);
 					}
 					continue;
 				}
@@ -277,9 +278,7 @@ export class WorkerRecoveryCoordinator {
 				}
 				if (this.verificationRecoveryFailures.get(recovery.subjectAttemptId) === started.skipReason) continue;
 				this.verificationRecoveryFailures.set(recovery.subjectAttemptId, started.skipReason);
-				this.warnBestEffort(
-					`Recovered verification for ${recovery.subjectTaskId} did not start: ${started.skipReason}`,
-				);
+				this.warn(`Recovered verification for ${recovery.subjectTaskId} did not start: ${started.skipReason}`);
 			}
 
 			if (this.disposed) return;
@@ -383,12 +382,12 @@ export class WorkerRecoveryCoordinator {
 				},
 			});
 		} catch (error) {
-			this.warnBestEffort(
+			this.warn(
 				`Worker ${args.laneId} retry suspension failed; terminalizing instead: ${error instanceof Error ? error.message : String(error)}`,
 			);
 			return { scheduled: false, reason: "retry_suspension_failed" };
 		}
-		this.warnBestEffort(
+		this.warn(
 			decision.usageReset
 				? interfaceText().notices.usageReset.workerWaits(args.laneId, notBefore)
 				: `Worker ${args.laneId} failed (${decision.reason}); retrying from the persisted transcript in ${Math.ceil(decision.delayMs / 1000)}s (attempt ${nextRetriesUsed + 1}).`,
@@ -407,7 +406,7 @@ export class WorkerRecoveryCoordinator {
 		try {
 			this.unsubscribeQueueCapacity?.();
 		} catch (error) {
-			this.warnBestEffort(
+			this.warn(
 				`Worker recovery queue-capacity unsubscribe failed during disposal: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
@@ -482,11 +481,11 @@ export class WorkerRecoveryCoordinator {
 			if (!this.disposed && this.pendingRetries.get(attemptId) === entry && entry.alarm === alarm) {
 				alarm.timer = timer;
 			} else {
-				this.clearRetryTimer(timer, entry.laneId);
+				clearWorkerTimer(this.options, timer, `Worker ${entry.laneId} retry alarm`);
 			}
 		} catch (error) {
 			if (entry.alarm === alarm) delete entry.alarm;
-			this.warnBestEffort(
+			this.warn(
 				`Worker ${entry.laneId} retry alarm is unavailable; the durable retry remains pending until a recovery event or session restart: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
@@ -495,17 +494,7 @@ export class WorkerRecoveryCoordinator {
 	private disarmRetry(entry: PendingRetryDispatch): void {
 		const alarm = entry.alarm;
 		delete entry.alarm;
-		if (alarm) this.clearRetryTimer(alarm.timer, entry.laneId);
-	}
-
-	private clearRetryTimer(timer: unknown, laneId: string): void {
-		try {
-			this.options.timers.clearTimeout(timer);
-		} catch (error) {
-			this.warnBestEffort(
-				`Worker ${laneId} retry alarm could not be cleared; its callback is inactive: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
+		if (alarm) clearWorkerTimer(this.options, alarm.timer, `Worker ${entry.laneId} retry alarm`);
 	}
 
 	private removeRetry(attemptId: string, entry: PendingRetryDispatch): void {
@@ -573,7 +562,7 @@ export class WorkerRecoveryCoordinator {
 			} catch (error) {
 				// The lane is queued; the wake may run on a timer, where a throw would escape uncaught.
 				// The next scheduler signal drains it.
-				this.warnBestEffort(
+				this.warn(
 					`Worker ${entry.laneId} retry was queued, but its scheduler wake failed: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			}
@@ -599,7 +588,7 @@ export class WorkerRecoveryCoordinator {
 			RETRY_ENQUEUE_FAILURE_BASE_MS * 2 ** Math.min(entry.failures - 1, 16),
 		);
 		entry.wakeAt = now + delayMs;
-		this.warnBestEffort(
+		this.warn(
 			`Worker ${entry.laneId} retry ${step} failed; retaining the durable retry with ${Math.ceil(delayMs / 1000)}s backoff: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
@@ -609,14 +598,6 @@ export class WorkerRecoveryCoordinator {
 		for (const [attemptId, entry] of [...this.pendingRetries]) {
 			if (this.disposed) return;
 			if (this.tryEnqueueDueRetry(attemptId, entry) === "full") break;
-		}
-	}
-
-	private warnBestEffort(message: string): void {
-		try {
-			this.options.warn(message);
-		} catch {
-			// A diagnostic cannot revoke a committed retry or interrupt timer cleanup.
 		}
 	}
 
@@ -787,15 +768,18 @@ export class WorkerRecoveryCoordinator {
 						return undefined;
 					}
 				}
-				const receipt = commandReceiptFor({
-					requestId: invocation.requestId,
-					toolCallId: message.toolCallId,
-					toolName: call.name,
-					args: call.arguments,
-					isError: invocation.operationStatus === "error",
-					result: message,
-				});
-				if (receipt) appendCommandReceipt(commandReceipts, receipt);
+				recordCommandReceipt(
+					commandReceipts,
+					{
+						requestId: invocation.requestId,
+						toolCallId: message.toolCallId,
+						toolName: call.name,
+						args: call.arguments,
+						isError: invocation.operationStatus === "error",
+						result: message,
+					},
+					false,
+				);
 			}
 		}
 		if ([...calls.keys()].some((id) => !results.has(id))) return undefined;

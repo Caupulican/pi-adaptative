@@ -1,3 +1,4 @@
+import { countNewlines } from "../../packages/coding-agent/src/utils/text.ts";
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -12,14 +13,6 @@ export interface TranscriptShardOptions {
 	outputDir: string;
 	maxChars: number;
 	onWrite?: (shard: TranscriptShard) => void;
-}
-
-function countNewlines(text: string): number {
-	let count = 0;
-	for (let index = 0; index < text.length; index++) {
-		if (text.charCodeAt(index) === 10) count++;
-	}
-	return count;
 }
 
 export function writeTranscriptShards(transcripts: Iterable<string>, options: TranscriptShardOptions): { files: TranscriptShard[]; transcripts: number } {

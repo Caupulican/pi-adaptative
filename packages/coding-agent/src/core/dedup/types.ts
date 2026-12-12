@@ -23,13 +23,23 @@ export interface ResponsibilityRecord {
 	readonly status: ResponsibilityRecordStatus;
 }
 
-export type DispositionOutcome =
-	| "unique"
-	| "reuse_existing"
-	| "extend_existing"
-	| "extract_shared"
-	| "separate_required"
-	| "insufficient_evidence";
+export const RESPONSIBILITY_DISPOSITIONS = {
+	unique: { description: "Register as unique new responsibility" },
+	reuse_existing: { description: "Reuse existing responsibility implementation" },
+	extend_existing: { description: "Extend existing implementation without duplicating" },
+	extract_shared: { description: "Extract shared implementation into single owner" },
+	separate_required: { description: "Keep intentionally separate with explicit waiver" },
+	insufficient_evidence: { description: "Insufficient evidence; more retrieval required" },
+} as const;
+
+export type DispositionOutcome = keyof typeof RESPONSIBILITY_DISPOSITIONS;
+
+export function readDisposition(answer: unknown): DispositionOutcome | undefined {
+	const value = (answer as { choice?: unknown } | undefined)?.choice;
+	return typeof value === "string" && Object.hasOwn(RESPONSIBILITY_DISPOSITIONS, value)
+		? (value as DispositionOutcome)
+		: undefined;
+}
 
 export interface ResponsibilityDisposition {
 	readonly schema_version: "1.0";

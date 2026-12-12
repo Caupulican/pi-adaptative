@@ -12,6 +12,7 @@
 
 import { parseWorkerHostEventRecord, type WorkerHostEventRecord } from "./host-event-stamp.ts";
 import type { AgentMessage } from "./types.ts";
+import { isRecordObject } from "./utils/value-guards.ts";
 
 /** What kind of host-written message this is. `task` is the attempt's task prompt; the others are mailbox delivery modes. */
 export type WorkerControlKind = "steer" | "follow_up" | "task" | "host_event";
@@ -57,9 +58,8 @@ function boundedField(value: unknown): value is string {
  * Reads a record back from a persisted entry or any foreign value, or `undefined` when it is not a well-formed
  * record. The returned record is rebuilt field by field in the persisted key order.
  */
-export function parseWorkerControlRecord(value: unknown): WorkerControlRecord | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-	const record = value as Record<string, unknown>;
+export function parseWorkerControlRecord(record: unknown): WorkerControlRecord | undefined {
+	if (!isRecordObject(record)) return undefined;
 	if (record.v !== 1 || !WORKER_CONTROL_KINDS.has(record.k) || !boundedField(record.id)) return undefined;
 	if (record.from !== undefined && !boundedField(record.from)) return undefined;
 	if (record.th !== undefined && !boundedField(record.th)) return undefined;

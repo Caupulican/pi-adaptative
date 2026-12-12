@@ -24,17 +24,12 @@ export function parseChangelog(changelogPath: string): ChangelogEntry[] {
 		let currentLines: string[] = [];
 		let currentVersion: { major: number; minor: number; patch: number } | null = null;
 
+		const finishEntry = () => {
+			if (currentVersion) entries.push({ ...currentVersion, content: currentLines.join("\n").trim() });
+		};
 		for (const line of lines) {
-			// Check if this is a version header (## [x.y.z] ...)
 			if (line.startsWith("## ")) {
-				// Save previous entry if exists
-				if (currentVersion && currentLines.length > 0) {
-					entries.push({
-						...currentVersion,
-						content: currentLines.join("\n").trim(),
-					});
-				}
-
+				finishEntry();
 				// Try to parse version from this line
 				const versionMatch = line.match(/##\s+\[?(\d+)\.(\d+)\.(\d+)\]?/);
 				if (versionMatch) {
@@ -55,14 +50,7 @@ export function parseChangelog(changelogPath: string): ChangelogEntry[] {
 			}
 		}
 
-		// Save last entry
-		if (currentVersion && currentLines.length > 0) {
-			entries.push({
-				...currentVersion,
-				content: currentLines.join("\n").trim(),
-			});
-		}
-
+		finishEntry();
 		return entries;
 	} catch (error) {
 		console.error(`Warning: Could not parse changelog: ${error}`);

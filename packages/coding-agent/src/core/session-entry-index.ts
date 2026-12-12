@@ -1,3 +1,4 @@
+import type { Usage } from "@caupulican/pi-ai";
 import type { CompactionEntry, SessionEntry, SessionManager } from "../kernel/node.ts";
 
 export interface SessionEntryIndex {
@@ -32,35 +33,48 @@ export function resolveSessionEntryIndex(
  * whole session, twice per request.
  */
 export class LatestCompactionEntryScan {
-	private remembered: { leafId: string; entry: CompactionEntry | null } | undefined;
+	private remembered?: { leaf: SessionEntry; checkpoint: CompactionEntry | null; usage?: Usage };
 
 	reset(): void {
 		this.remembered = undefined;
 	}
 
-	find(index: SessionEntryIndex): CompactionEntry | null {
-		const leafId = index.leafId;
-		if (leafId === null) {
-			this.remembered = undefined;
-			return null;
+	find(sessionManager: Partial<Pick<SessionManager, "getLeafId" | "getEntry">> & Pick<SessionManager, "getBranch">): {
+		readonly checkpoint: CompactionEntry | null;
+		readonly usage?: Usage;
+	} {
+		const index = resolveSessionEntryIndex(sessionManager);
+		const branch = index ? undefined : sessionManager.getBranch();
+		let position = branch?.length ?? 0;
+		const leaf = index ? (index.leafId === null ? undefined : index.getEntry(index.leafId)) : branch?.[--position];
+		if (!leaf) {
+			this.reset();
+			return { checkpoint: null };
 		}
-		const remembered = this.remembered;
-		let entry = index.getEntry(leafId);
-		let found: CompactionEntry | null = null;
-		let reachedRemembered = false;
-		while (entry) {
-			if (remembered && entry.id === remembered.leafId) {
-				reachedRemembered = true;
+		const cached = index && this.remembered;
+		if (leaf === cached?.leaf) return cached;
+		let entry: SessionEntry | undefined = leaf;
+		let usage: Usage | undefined;
+		const seen = index ? new Set<string>() : undefined;
+		while (entry && entry.type !== "compaction") {
+			if (entry === cached?.leaf) {
+				usage ??= cached.usage;
+				entry = cached.checkpoint ?? undefined;
 				break;
 			}
-			if (entry.type === "compaction") {
-				found = entry;
+			if (seen?.has(entry.id)) {
+				entry = undefined;
 				break;
 			}
-			entry = entry.parentId === null ? undefined : index.getEntry(entry.parentId);
+			seen?.add(entry.id);
+			if (!usage && entry.type === "message" && entry.message.role === "assistant") {
+				const message = entry.message;
+				if (message.stopReason !== "aborted" && message.stopReason !== "error") usage = message.usage;
+			}
+			entry = index ? (entry.parentId === null ? undefined : index.getEntry(entry.parentId)) : branch?.[--position];
 		}
-		if (remembered && reachedRemembered) found = remembered.entry;
-		this.remembered = { leafId, entry: found };
-		return found;
+		const result = { leaf, checkpoint: entry ?? null, usage };
+		this.remembered = index ? result : undefined;
+		return result;
 	}
 }

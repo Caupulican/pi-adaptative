@@ -6,14 +6,15 @@
  * session sends it.
  */
 
-import { createHash } from "node:crypto";
-import { renameSync } from "node:fs";
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import type { ChannelMessageKind } from "../gateways/channel-provider.ts";
 import { awayDayAllowanceUntil } from "../routines/routine-away-spend.ts";
-import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { setAsideUnreadableSync, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { BoundedReadError, readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeFinite, isNonNegativeSafeInteger, isPlainRecord, isStringArray } from "../util/value-guards.ts";
+import type { OwnerControl } from "./owner-channel-types.ts";
 import { isOwnerTask, isTaskCommand, type OwnerTask, type OwnerTaskCommand } from "./owner-task.ts";
 
 const JOURNAL_VERSION = 1;
@@ -51,7 +52,7 @@ export interface ChannelPendingMessage {
 	readonly senderId: string;
 	readonly senderLabel: string;
 	readonly verified: boolean;
-	readonly kind: "message" | "reaction";
+	readonly kind: ChannelMessageKind;
 	readonly text: string;
 	readonly receivedAt: number;
 	readonly admittedAt: number;
@@ -153,38 +154,35 @@ export interface ChannelOwnerPushRecord {
 	u?: string;
 }
 
+type JournalActor = { sessionId: string; pid: number; gen?: string };
+
+interface NoticeTargets {
+	readonly deliveredTo?: readonly string[];
+	readonly ambiguousTo?: readonly string[];
+	readonly permanentTo?: readonly string[];
+}
+
 /**
  * A notice for the owner left by a session that does not serve the channel: the serving session sends it as the push of
  * `key` and removes it. One not sent within a day is dropped: what it told of is old by then.
  */
-export interface ChannelOwnerNoticeRecord {
+export interface ChannelOwnerNoticeRecord extends NoticeTargets {
 	readonly key: string;
 	readonly text: string;
 	readonly at: number;
 	readonly retryAt?: number;
 	readonly attempts?: number;
-	readonly deliveredTo?: readonly string[];
-	readonly ambiguousTo?: readonly string[];
-	readonly permanentTo?: readonly string[];
 	readonly overflowCounted?: true;
 	readonly retracted?: true;
-	readonly inFlight?: {
+	readonly inFlight?: Readonly<JournalActor> & {
 		readonly attemptAt: number;
-		readonly sessionId: string;
-		readonly pid: number;
-		readonly gen?: string;
 		readonly target?: string;
 		readonly phase?: "target";
 		readonly k?: string;
 		readonly kind?: "own" | "overflow";
 		readonly debitAt?: number;
 	};
-	readonly overflowTargets?: {
-		readonly k: string;
-		readonly deliveredTo?: readonly string[];
-		readonly ambiguousTo?: readonly string[];
-		readonly permanentTo?: readonly string[];
-	};
+	readonly overflowTargets?: NoticeTargets & { readonly k: string };
 }
 
 export interface ChannelDraftRecord {
@@ -202,7 +200,7 @@ export interface ChannelDraftRecord {
 	state: "pending" | "sending" | "sent" | "dismissed";
 	settledAt?: number;
 	/** The session, process, generation, and send attempt that claimed the send; present only while `state` is `sending`. */
-	sendingBy?: { sessionId: string; pid: number; at: number; gen?: string; sendId?: string };
+	sendingBy?: JournalActor & { at: number; sendId?: string };
 	/** Written by the daemon while no session was open; the next session that serves the channel is told. */
 	readonly away?: true;
 	/** An open session holding the channel told the owner of this away draft; no session tells it again. */
@@ -240,14 +238,13 @@ export interface ChannelPendingOwnerControl {
 		readonly kind: string;
 		readonly text: string;
 		readonly receivedAt: number;
+		/** Provider private-chat and forwarding facts are trusted only on shipped transports. */
 		readonly privateChat?: boolean;
 		readonly forwarded?: boolean;
 	};
 	readonly eventDigest: string;
 	readonly senderDigest: string;
-	readonly control:
-		| { readonly kind: "approve" | "deny"; readonly draftId: string }
-		| { readonly kind: "status" | "stop" };
+	readonly control: OwnerControl;
 	readonly admittedAt: number;
 	readonly ownerSessionId?: string;
 	readonly targetRefs?: readonly string[];
@@ -256,19 +253,13 @@ export interface ChannelPendingOwnerControl {
 	replyAttempts?: number;
 	replyRetryAt?: number;
 	replySendingAt?: number;
-	replyPendingBy?: {
-		readonly sessionId: string;
-		readonly pid: number;
-		readonly at: number;
-		readonly gen?: string;
-		readonly acceptanceId?: string;
-	};
+	replyPendingBy?: Readonly<JournalActor & { at: number; acceptanceId?: string }>;
 }
 
 export interface ChannelJournalState {
 	version: number;
 	/** The session serving the channel; `away` marks the daemon's host, which any open session takes over. */
-	holder?: { sessionId: string; pid: number; away?: true; ownerPolicy?: string; gen?: string };
+	holder?: JournalActor & { away?: true; ownerPolicy?: string };
 	pending: ChannelPendingMessage[];
 	seen: { d: string; at: number; outcome: ChannelSeenOutcome }[];
 	held: { sender: string; kind: string; reason: ChannelHeldReason; at: number }[];
@@ -304,9 +295,7 @@ export interface ChannelJournalState {
 	pendingControls?: ChannelPendingOwnerControl[];
 }
 
-export function digest(value: string): string {
-	return createHash("sha256").update(value).digest("hex");
-}
+export const digest: (value: string) => string = sha256Hex;
 
 /**
  * A fresh journal. `holder`, `awayHeld` and the owner fields keep their key positions while unset (`JSON.stringify` omits them), so a
@@ -337,26 +326,43 @@ function emptyState(): ChannelJournalState {
 }
 
 const isString = (value: unknown): value is string => typeof value === "string";
-const isTime = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
-const isCount = (value: unknown): value is number =>
-	typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
-function isPending(value: unknown): value is ChannelPendingMessage {
+export function isAdmittedKind(kind: unknown): kind is ChannelMessageKind {
+	return kind === "message" || kind === "reaction";
+}
+
+function isJournalActor(value: unknown, time?: "at" | "attemptAt"): value is JournalActor & Record<string, unknown> {
 	return (
 		isPlainRecord(value) &&
-		isString(value.eventDigest) &&
+		isString(value.sessionId) &&
+		isNonNegativeSafeInteger(value.pid) &&
+		(value.gen === undefined || isString(value.gen)) &&
+		(time === undefined || isNonNegativeFinite(value[time]))
+	);
+}
+
+function hasMessageFields(value: Record<string, unknown>): boolean {
+	return (
 		isString(value.conversationKey) &&
 		isString(value.address) &&
 		isString(value.senderId) &&
 		isString(value.senderLabel) &&
 		typeof value.verified === "boolean" &&
-		(value.kind === "message" || value.kind === "reaction") &&
 		isString(value.text) &&
-		isTime(value.receivedAt) &&
-		isTime(value.admittedAt) &&
+		isNonNegativeFinite(value.receivedAt)
+	);
+}
+
+function isPending(value: unknown): value is ChannelPendingMessage {
+	return (
+		isPlainRecord(value) &&
+		isString(value.eventDigest) &&
+		hasMessageFields(value) &&
+		isAdmittedKind(value.kind) &&
+		isNonNegativeFinite(value.admittedAt) &&
 		(value.offeredTo === undefined || isString(value.offeredTo)) &&
-		(value.offeredPid === undefined || isCount(value.offeredPid)) &&
-		(value.offeredAt === undefined || isTime(value.offeredAt)) &&
+		(value.offeredPid === undefined || isNonNegativeSafeInteger(value.offeredPid)) &&
+		(value.offeredAt === undefined || isNonNegativeFinite(value.offeredAt)) &&
 		(value.offeredBatch === undefined || isString(value.offeredBatch)) &&
 		(value.offeredAway === undefined || value.offeredAway === true) &&
 		(value.offeredUnmetered === undefined || value.offeredUnmetered === true) &&
@@ -371,20 +377,19 @@ function isBatch(value: unknown): value is ChannelBatchRecord {
 		isString(value.id) &&
 		isString(value.sessionId) &&
 		(value.ownerSessionId === undefined || (value.owner === true && isString(value.ownerSessionId))) &&
-		(value.pid === undefined || isCount(value.pid)) &&
+		(value.pid === undefined || isNonNegativeSafeInteger(value.pid)) &&
 		(value.holderGen === undefined || isString(value.holderGen)) &&
 		(value.acceptanceId === undefined || isString(value.acceptanceId)) &&
 		isString(value.conversationKey) &&
 		isString(value.address) &&
-		Array.isArray(value.eventDigests) &&
-		value.eventDigests.every(isString) &&
+		isStringArray(value.eventDigests) &&
 		typeof value.allowlisted === "boolean" &&
-		isTime(value.acceptedAt) &&
+		isNonNegativeFinite(value.acceptedAt) &&
 		(value.state === "accepted" ||
 			value.state === "replied" ||
 			value.state === "drafted" ||
 			value.state === "unanswered") &&
-		(value.usd === undefined || isTime(value.usd)) &&
+		(value.usd === undefined || isNonNegativeFinite(value.usd)) &&
 		(value.away === undefined || value.away === true) &&
 		(value.owner === undefined || value.owner === true) &&
 		(value.quota === undefined || value.quota === true) &&
@@ -394,8 +399,8 @@ function isBatch(value: unknown): value is ChannelBatchRecord {
 		(value.approval === undefined || isString(value.approval)) &&
 		(value.lateAnswerAfter === undefined || (value.owner === true && isString(value.lateAnswerAfter))) &&
 		(value.lateSpendAfter === undefined || (value.owner === true && isString(value.lateSpendAfter))) &&
-		(value.lateUsd === undefined || (value.owner === true && isTime(value.lateUsd))) &&
-		(value.lateSettledAt === undefined || (value.owner === true && isTime(value.lateSettledAt)))
+		(value.lateUsd === undefined || (value.owner === true && isNonNegativeFinite(value.lateUsd))) &&
+		(value.lateSettledAt === undefined || (value.owner === true && isNonNegativeFinite(value.lateSettledAt)))
 	);
 }
 
@@ -406,7 +411,7 @@ function isOwnerConversation(value: unknown): value is ChannelOwnerConversation 
 		isString(value.conversationKey) &&
 		isString(value.address) &&
 		isString(value.senderDigest) &&
-		isTime(value.at)
+		isNonNegativeFinite(value.at)
 	);
 }
 
@@ -414,46 +419,44 @@ function isOwnerPush(value: unknown): value is ChannelOwnerPushRecord {
 	return (
 		isPlainRecord(value) &&
 		isString(value.k) &&
-		isTime(value.at) &&
+		isNonNegativeFinite(value.at) &&
 		(value.c === undefined || isString(value.c)) &&
 		(value.u === undefined || isString(value.u))
 	);
 }
 
-const isStringList = (value: unknown): value is readonly string[] => Array.isArray(value) && value.every(isString);
+function hasValidNoticeTargets(value: Record<string, unknown>): boolean {
+	return (
+		(value.deliveredTo === undefined || isStringArray(value.deliveredTo)) &&
+		(value.ambiguousTo === undefined || isStringArray(value.ambiguousTo)) &&
+		(value.permanentTo === undefined || isStringArray(value.permanentTo))
+	);
+}
 
 function isOwnerNotice(value: unknown): value is ChannelOwnerNoticeRecord {
 	return (
 		isPlainRecord(value) &&
 		isString(value.key) &&
 		isString(value.text) &&
-		isTime(value.at) &&
-		(value.retryAt === undefined || isTime(value.retryAt)) &&
-		(value.attempts === undefined || isCount(value.attempts)) &&
-		(value.deliveredTo === undefined || isStringList(value.deliveredTo)) &&
-		(value.ambiguousTo === undefined || isStringList(value.ambiguousTo)) &&
-		(value.permanentTo === undefined || isStringList(value.permanentTo)) &&
+		isNonNegativeFinite(value.at) &&
+		(value.retryAt === undefined || isNonNegativeFinite(value.retryAt)) &&
+		(value.attempts === undefined || isNonNegativeSafeInteger(value.attempts)) &&
+		hasValidNoticeTargets(value) &&
 		(value.overflowCounted === undefined || value.overflowCounted === true) &&
 		(value.retracted === undefined || value.retracted === true) &&
 		(value.inFlight === undefined ||
-			(isPlainRecord(value.inFlight) &&
-				isTime(value.inFlight.attemptAt) &&
-				isString(value.inFlight.sessionId) &&
-				isCount(value.inFlight.pid) &&
-				(value.inFlight.gen === undefined || isString(value.inFlight.gen)) &&
+			(isJournalActor(value.inFlight, "attemptAt") &&
 				(value.inFlight.target === undefined || isString(value.inFlight.target)) &&
 				(value.inFlight.phase === undefined || value.inFlight.phase === "target") &&
 				(value.inFlight.k === undefined || isString(value.inFlight.k)) &&
 				(value.inFlight.kind === undefined ||
 					value.inFlight.kind === "own" ||
 					value.inFlight.kind === "overflow") &&
-				(value.inFlight.debitAt === undefined || isTime(value.inFlight.debitAt)))) &&
+				(value.inFlight.debitAt === undefined || isNonNegativeFinite(value.inFlight.debitAt)))) &&
 		(value.overflowTargets === undefined ||
 			(isPlainRecord(value.overflowTargets) &&
 				isString(value.overflowTargets.k) &&
-				(value.overflowTargets.deliveredTo === undefined || isStringList(value.overflowTargets.deliveredTo)) &&
-				(value.overflowTargets.ambiguousTo === undefined || isStringList(value.overflowTargets.ambiguousTo)) &&
-				(value.overflowTargets.permanentTo === undefined || isStringList(value.overflowTargets.permanentTo))))
+				hasValidNoticeTargets(value.overflowTargets)))
 	);
 }
 
@@ -466,21 +469,16 @@ function isDraft(value: unknown): value is ChannelDraftRecord {
 		isString(value.address) &&
 		isString(value.text) &&
 		isString(value.reason) &&
-		isTime(value.createdAt) &&
+		isNonNegativeFinite(value.createdAt) &&
 		(value.state === "pending" ||
 			value.state === "sending" ||
 			value.state === "sent" ||
 			value.state === "dismissed") &&
-		(value.settledAt === undefined || isTime(value.settledAt)) &&
+		(value.settledAt === undefined || isNonNegativeFinite(value.settledAt)) &&
 		(value.sendingBy === undefined ||
-			(isPlainRecord(value.sendingBy) &&
-				isString(value.sendingBy.sessionId) &&
-				isCount(value.sendingBy.pid) &&
-				isTime(value.sendingBy.at) &&
-				(value.sendingBy.gen === undefined || isString(value.sendingBy.gen)) &&
+			(isJournalActor(value.sendingBy, "at") &&
 				(value.sendingBy.sendId === undefined || isString(value.sendingBy.sendId)))) &&
-		(value.deliveredParts === undefined ||
-			(Array.isArray(value.deliveredParts) && value.deliveredParts.every(isString))) &&
+		(value.deliveredParts === undefined || isStringArray(value.deliveredParts)) &&
 		(value.away === undefined || value.away === true) &&
 		(value.told === undefined || value.told === true)
 	);
@@ -491,8 +489,8 @@ function isGap(value: unknown): value is ChannelGapRecord {
 		isPlainRecord(value) &&
 		isString(value.id) &&
 		(value.reason === "expired" || value.reason === "unanswered" || value.reason === "reset") &&
-		isCount(value.count) &&
-		isTime(value.at) &&
+		isNonNegativeSafeInteger(value.count) &&
+		isNonNegativeFinite(value.at) &&
 		(value.away === undefined || value.away === true) &&
 		(value.told === undefined || value.told === true)
 	);
@@ -503,7 +501,8 @@ const HELD_REASONS = new Set<unknown>(["unverified", "not_allowed", "burst"]);
 
 function isHeldCounts(value: unknown): value is ChannelHeldCounts {
 	return (
-		isPlainRecord(value) && Object.entries(value).every(([key, count]) => HELD_REASONS.has(key) && isCount(count))
+		isPlainRecord(value) &&
+		Object.entries(value).every(([key, count]) => HELD_REASONS.has(key) && isNonNegativeSafeInteger(count))
 	);
 }
 
@@ -517,14 +516,8 @@ function isPendingControlEvent(value: unknown): value is ChannelPendingOwnerCont
 	return (
 		isPlainRecord(value) &&
 		isString(value.eventId) &&
-		isString(value.conversationKey) &&
-		isString(value.address) &&
-		isString(value.senderId) &&
-		isString(value.senderLabel) &&
-		typeof value.verified === "boolean" &&
+		hasMessageFields(value) &&
 		isString(value.kind) &&
-		isString(value.text) &&
-		isTime(value.receivedAt) &&
 		(value.privateChat === undefined || typeof value.privateChat === "boolean") &&
 		(value.forwarded === undefined || typeof value.forwarded === "boolean")
 	);
@@ -537,23 +530,19 @@ function isPendingOwnerControl(value: unknown): value is ChannelPendingOwnerCont
 		isString(value.eventDigest) &&
 		isString(value.senderDigest) &&
 		isPendingControlAction(value.control) &&
-		isTime(value.admittedAt) &&
+		isNonNegativeFinite(value.admittedAt) &&
 		(value.ownerSessionId === undefined || isString(value.ownerSessionId)) &&
-		(value.targetRefs === undefined || (Array.isArray(value.targetRefs) && value.targetRefs.every(isString))) &&
+		(value.targetRefs === undefined || isStringArray(value.targetRefs)) &&
 		(value.decisionReply === undefined || isString(value.decisionReply)) &&
 		(value.replyState === undefined ||
 			value.replyState === "pending" ||
 			value.replyState === "sending" ||
 			value.replyState === "failed") &&
-		(value.replyAttempts === undefined || isCount(value.replyAttempts)) &&
-		(value.replyRetryAt === undefined || isTime(value.replyRetryAt)) &&
-		(value.replySendingAt === undefined || isTime(value.replySendingAt)) &&
+		(value.replyAttempts === undefined || isNonNegativeSafeInteger(value.replyAttempts)) &&
+		(value.replyRetryAt === undefined || isNonNegativeFinite(value.replyRetryAt)) &&
+		(value.replySendingAt === undefined || isNonNegativeFinite(value.replySendingAt)) &&
 		(value.replyPendingBy === undefined ||
-			(isPlainRecord(value.replyPendingBy) &&
-				isString(value.replyPendingBy.sessionId) &&
-				isCount(value.replyPendingBy.pid) &&
-				isTime(value.replyPendingBy.at) &&
-				(value.replyPendingBy.gen === undefined || isString(value.replyPendingBy.gen)) &&
+			(isJournalActor(value.replyPendingBy, "at") &&
 				(value.replyPendingBy.acceptanceId === undefined || isString(value.replyPendingBy.acceptanceId))))
 	);
 }
@@ -566,18 +555,15 @@ function parseState(text: string): ChannelJournalState {
 	if (
 		holder !== undefined &&
 		!(
-			isPlainRecord(holder) &&
-			isString(holder.sessionId) &&
-			isCount(holder.pid) &&
+			isJournalActor(holder) &&
 			(holder.away === undefined || holder.away === true) &&
-			(holder.ownerPolicy === undefined || isString(holder.ownerPolicy)) &&
-			(holder.gen === undefined || isString(holder.gen))
+			(holder.ownerPolicy === undefined || isString(holder.ownerPolicy))
 		)
 	)
 		throw new Error("malformed holder");
 	if (value.awayHeld !== undefined && !isHeldCounts(value.awayHeld)) throw new Error("malformed held counts");
 	if (value.toldFlags !== undefined && value.toldFlags !== true) throw new Error("malformed told marker");
-	if (value.ownerPushSuppressed !== undefined && !isCount(value.ownerPushSuppressed))
+	if (value.ownerPushSuppressed !== undefined && !isNonNegativeSafeInteger(value.ownerPushSuppressed))
 		throw new Error("malformed push count");
 	const ownerSession = value.ownerSession;
 	if (
@@ -598,8 +584,8 @@ function parseState(text: string): ChannelJournalState {
 		version: JOURNAL_VERSION,
 		holder: holder
 			? {
-					sessionId: holder.sessionId as string,
-					pid: holder.pid as number,
+					sessionId: holder.sessionId,
+					pid: holder.pid,
 					...(typeof holder.ownerPolicy === "string" ? { ownerPolicy: holder.ownerPolicy } : {}),
 					...(holder.away === true ? { away: true as const } : {}),
 					...(typeof holder.gen === "string" ? { gen: holder.gen } : {}),
@@ -609,7 +595,7 @@ function parseState(text: string): ChannelJournalState {
 		seen: list(
 			value.seen,
 			(item): item is ChannelJournalState["seen"][number] =>
-				isPlainRecord(item) && isString(item.d) && isTime(item.at) && SEEN_OUTCOMES.has(item.outcome),
+				isPlainRecord(item) && isString(item.d) && isNonNegativeFinite(item.at) && SEEN_OUTCOMES.has(item.outcome),
 		),
 		held: list(
 			value.held,
@@ -618,13 +604,13 @@ function parseState(text: string): ChannelJournalState {
 				isString(item.sender) &&
 				isString(item.kind) &&
 				HELD_REASONS.has(item.reason) &&
-				isTime(item.at),
+				isNonNegativeFinite(item.at),
 		),
 		toldFlags: true,
-		heldTotal: isCount(value.heldTotal) ? value.heldTotal : 0,
+		heldTotal: isNonNegativeSafeInteger(value.heldTotal) ? value.heldTotal : 0,
 		// Absent in a journal written before the daemon's held messages were told; the key keeps its place (`emptyState`).
 		awayHeld: value.awayHeld === undefined ? undefined : { ...(value.awayHeld as ChannelHeldCounts) },
-		ignoredTotal: isCount(value.ignoredTotal) ? value.ignoredTotal : 0,
+		ignoredTotal: isNonNegativeSafeInteger(value.ignoredTotal) ? value.ignoredTotal : 0,
 		batches: list(value.batches, isBatch),
 		drafts: list(value.drafts, isDraft).map((draft) => told(draft, draft.away === true && draft.state === "pending")),
 		gaps: list(value.gaps, isGap).map((gap) => told(gap, true)),
@@ -637,7 +623,7 @@ function parseState(text: string): ChannelJournalState {
 						(item): item is ChannelJournalState["onboarding"][number] =>
 							isPlainRecord(item) &&
 							isString(item.sender) &&
-							isTime(item.at) &&
+							isNonNegativeFinite(item.at) &&
 							(item.id === undefined || isString(item.id)),
 					),
 		// Absent in a journal written before owner channels, and while each is empty.
@@ -814,7 +800,7 @@ export class ChannelJournal {
 
 	/** Moves the unparsable file aside, kept for inspection, and starts a fresh journal with one `reset` gap. Under the lock. */
 	private setAside(now: number): ChannelJournalState {
-		renameSync(this.path, `${this.path}.unreadable-${now}`);
+		setAsideUnreadableSync(this.path, now);
 		harnessLog.warn("channels", "a channel journal could not be read; it was moved aside", { channel: this.channel });
 		const state = emptyState();
 		state.gaps.push({ id: digest(`${this.path}:reset:${now}`).slice(0, 16), reason: "reset", count: 0, at: now });

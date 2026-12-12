@@ -16623,6 +16623,7 @@ describe("outbox idempotency round 62 regressions", () => {
 
 			const journal = new ChannelJournal(agentDir, "telegram");
 			const expectedB: ExpectedChannelHolder = { sessionId: "sess-r79-l3", pid: process.pid, gen: "gen-r79-l3" };
+			const warnings: string[] = [];
 			const pushB = new OwnerPush({
 				journal: () => journal,
 				provider: () => prov,
@@ -16634,7 +16635,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				isProducerLive: (sid) => sid === expectedB.sessionId,
 				onFault: () => {},
 				now: () => clockNow,
-				warn: () => {},
+				warn: (message) => warnings.push(message),
 			});
 			const sd1 = ownerSenderDigest("telegram", "1001", prov)!;
 			journal.update(clockNow, (st) => {
@@ -16657,6 +16658,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			sendMode = "unsent";
 			const p1 = presentDraft(makeView("draft-r79-l3-1"), []);
 			expect(await pushB.present("telegram", "draft-r79-l3-1", p1, "chat-1", sd1, true, expectedB)).toBe(false);
+			expect(warnings.at(-1)).toContain("an update for the owner was not sent");
 			expect(journal.read().result.ownerPushes).toEqual([{ k: "push:prior-cap", at: clockNow - 10 }]);
 
 			// Ambiguous failure keeps push:overflow:* debit (tested in isolation), while prior proved-unsent allowed retry!
@@ -16678,6 +16680,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			sendMode = "ambiguous";
 			const p3 = presentDraft(makeView("draft-r79-l3-3"), []);
 			expect(await pushB.present("telegram", "draft-r79-l3-3", p3, "chat-1", sd1, true, expectedB)).toBe(false);
+			expect(warnings.at(-1)).toContain("an update for the owner may have been delivered");
 			expect(journal.read().result.ownerPushes?.some((p) => p.k.startsWith("push:overflow:"))).toBe(true);
 		} finally {
 			vi.restoreAllMocks();

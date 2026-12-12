@@ -55,10 +55,9 @@ function sameActor(
 	);
 }
 
-function sameReplyActor(
-	fence: NonNullable<NonNullable<ChannelJournalState["pendingControls"]>[number]["replyPendingBy"]>,
-	expected: string | ExpectedChannelHolder,
-): boolean {
+type ReplyFence = NonNullable<NonNullable<ChannelJournalState["pendingControls"]>[number]["replyPendingBy"]>;
+
+function sameReplyActor(fence: ReplyFence, expected: string | ExpectedChannelHolder): boolean {
 	if (typeof expected === "string") return fence.sessionId === expected;
 	return (
 		fence.sessionId === expected.sessionId &&
@@ -72,14 +71,7 @@ function sameReplyActor(
 
 const INITIAL_FENCE_RETRY_MS = 1_000;
 const MAX_FENCE_RETRY_MS = 30_000;
-const pendingFenceClears = new Map<
-	string,
-	{
-		readonly timer: ReturnType<typeof setTimeout>;
-		attempt: () => boolean;
-		readonly delayMs: number;
-	}
->();
+const pendingFenceClears = new Map<string, { readonly timer: ReturnType<typeof setTimeout>; attempt: () => boolean }>();
 const activeApprovalCallbacks = new Map<
 	string,
 	{
@@ -113,7 +105,7 @@ export function cancelControlFenceRetries(
 		return;
 	}
 	const prefix = `${journalPath}\0`;
-	for (const key of [...pendingFenceClears.keys()]) {
+	for (const key of pendingFenceClears.keys()) {
 		if (key.startsWith(prefix) && key.endsWith(`\0${eventDigest}`)) clearPendingFenceClear(key);
 	}
 }
@@ -124,21 +116,10 @@ export function cancelDropSettlementRetry(
 	eventDigest: string,
 	actor?: string | ExpectedChannelHolder,
 ): void {
-	if (actor !== undefined) {
-		clearPendingFenceClear(fenceClearKey(journalPath, actor, `drop:${eventDigest}`));
-		return;
-	}
-	const prefix = `${journalPath}\0`;
-	for (const key of [...pendingFenceClears.keys()]) {
-		if (key.startsWith(prefix) && key.endsWith(`\0drop:${eventDigest}`)) clearPendingFenceClear(key);
-	}
+	cancelControlFenceRetries(journalPath, `drop:${eventDigest}`, actor);
 }
 
-function hasActiveApprovalCallback(
-	journalPath: string,
-	eventDigest: string,
-	fence: NonNullable<NonNullable<ChannelJournalState["pendingControls"]>[number]["replyPendingBy"]>,
-): boolean {
+function hasActiveApprovalCallback(journalPath: string, eventDigest: string, fence: ReplyFence): boolean {
 	const exact = activeApprovalCallbacks.get(fenceClearKey(journalPath, fence, eventDigest));
 	if (exact && exact.count > 0) return true;
 	for (const entry of activeApprovalCallbacks.values()) {
@@ -154,7 +135,7 @@ function hasActiveApprovalCallback(
 }
 
 /** Schedule a `.unref()` bounded backoff retry for failed `replyPendingBy` fence cleanup. */
-export function schedulePendingFenceClear(key: string, attempt: () => boolean, delayMs = INITIAL_FENCE_RETRY_MS): void {
+function schedulePendingFenceClear(key: string, attempt: () => boolean, delayMs = INITIAL_FENCE_RETRY_MS): void {
 	const existing = pendingFenceClears.get(key);
 	if (existing) {
 		existing.attempt = attempt;
@@ -168,7 +149,27 @@ export function schedulePendingFenceClear(key: string, attempt: () => boolean, d
 			schedulePendingFenceClear(key, current.attempt, Math.min(MAX_FENCE_RETRY_MS, delayMs * 2));
 	}, delayMs);
 	timer.unref?.();
-	pendingFenceClears.set(key, { timer, attempt, delayMs });
+	pendingFenceClears.set(key, { timer, attempt });
+}
+
+export function registerPendingCleanup(
+	map: Map<string, () => boolean>,
+	retryPrefix: string,
+	key: string,
+	work: () => boolean,
+): void {
+	map.set(key, work);
+	schedulePendingFenceClear(`${retryPrefix}:${key}`, () => {
+		const fn = map.get(key);
+		if (!fn) return true;
+		try {
+			if (!fn()) return false;
+			map.delete(key);
+			return true;
+		} catch {
+			return false;
+		}
+	});
 }
 
 /** Return undecided owner-control digests fenced by a live foreign `replyPendingBy` or live foreign approval batch. */
@@ -300,6 +301,36 @@ export function stampReplyPendingFence(
 	}
 }
 
+function clearUndecidedReply(
+	state: ChannelJournalState,
+	eventDigest: string,
+	holder: string | ExpectedChannelHolder,
+): void {
+	const entry = state.pendingControls?.find(
+		(item) =>
+			item.eventDigest === eventDigest &&
+			item.decisionReply === undefined &&
+			item.replyPendingBy !== undefined &&
+			sameReplyActor(item.replyPendingBy, holder),
+	);
+	if (entry) delete entry.replyPendingBy;
+}
+
+/** Only the initial journal fault is reported. Scheduled attempts recheck ownership before clearing. */
+function clearFenceWithRetry(key: string, clear: () => void, onError?: (error: unknown) => void): void {
+	const attempt = (report?: (error: unknown) => void): boolean => {
+		try {
+			clear();
+			return true;
+		} catch (error) {
+			report?.(error);
+			return false;
+		}
+	};
+	if (attempt(onError)) clearPendingFenceClear(key);
+	else schedulePendingFenceClear(key, attempt);
+}
+
 /** Clear one `replyPendingBy` fence owned by `holder` on drop/abort, scheduling bounded retry on journal fault. */
 export function clearReplyPendingFence(
 	journal: ChannelJournal,
@@ -307,27 +338,11 @@ export function clearReplyPendingFence(
 	eventDigest: string,
 	now: number | (() => number),
 ): void {
-	const key = fenceClearKey(journal.path, holder, eventDigest);
-	const attempt = (): boolean => {
-		try {
-			const ts = typeof now === "function" ? now() : now;
-			journal.update(ts, (state) => {
-				const entry = state.pendingControls?.find(
-					(item) =>
-						item.eventDigest === eventDigest &&
-						item.decisionReply === undefined &&
-						item.replyPendingBy !== undefined &&
-						sameReplyActor(item.replyPendingBy, holder),
-				);
-				if (entry) delete entry.replyPendingBy;
-			});
-			return true;
-		} catch {
-			return false;
-		}
-	};
-	if (attempt()) clearPendingFenceClear(key);
-	else schedulePendingFenceClear(key, attempt);
+	clearFenceWithRetry(fenceClearKey(journal.path, holder, eventDigest), () => {
+		journal.update(typeof now === "function" ? now() : now, (state) =>
+			clearUndecidedReply(state, eventDigest, holder),
+		);
+	});
 }
 
 /** Atomically settle a dropped approval batch and (on shutdown) clear its matching fence, retrying on EIO. */
@@ -351,8 +366,9 @@ export function settleDroppedApprovalWithRetry(options: {
 	const { journal, ref, eventDigest, attemptHolder, clearFence, now, isHeldInSession, settleBatch, onError } = options;
 	clearPendingFenceClear(fenceClearKey(journal.path, attemptHolder, eventDigest));
 	const key = fenceClearKey(journal.path, attemptHolder, `drop:${eventDigest}`);
-	const attempt = (retrying: boolean): boolean => {
-		try {
+	clearFenceWithRetry(
+		key,
+		() => {
 			const ts = typeof now === "function" ? now() : now;
 			journal.update(ts, (state, lockedNow) => {
 				if (!isHeldInSession()) {
@@ -360,120 +376,86 @@ export function settleDroppedApprovalWithRetry(options: {
 					if (batch && batch.state === "accepted" && sameActor(batch, attemptHolder))
 						settleBatch(state, ref, lockedNow, batch.holderGen, batch.acceptanceId);
 				}
-				if (!clearFence) return;
-				const entry = state.pendingControls?.find(
-					(item) =>
-						item.eventDigest === eventDigest &&
-						item.decisionReply === undefined &&
-						item.replyPendingBy !== undefined &&
-						sameReplyActor(item.replyPendingBy, attemptHolder),
-				);
-				if (entry) delete entry.replyPendingBy;
+				if (clearFence) clearUndecidedReply(state, eventDigest, attemptHolder);
 			});
-			return true;
-		} catch (error) {
-			if (!retrying) onError?.(error);
-			return false;
-		}
-	};
-	if (attempt(false)) clearPendingFenceClear(key);
-	else schedulePendingFenceClear(key, () => attempt(true));
+		},
+		onError,
+	);
+}
+
+interface ReplyFenceSweep {
+	readonly agentDir: string;
+	readonly holder: string | ExpectedChannelHolder;
+	readonly ownedGens?: ReadonlySet<string>;
+	readonly now: number | (() => number);
+	readonly replies: ReadonlyMap<string, { readonly channel: string; readonly eventDigest: string }>;
+	readonly isLiveBatch: (batch: ChannelBatchRecord, pid: number | undefined, now: number) => boolean;
+	readonly orphanedReplyDigests?: (agentDir: string, channel: string) => ReadonlySet<string>;
+	readonly pendingDigests?: (channel: string) => ReadonlySet<string> | undefined;
 }
 
 /** Clear undecided `replyPendingBy` fences owned by `holder` with no buffered reply, unresolved approval, or live batch. */
-export function clearUnbufferedReplyFences(options: {
-	readonly journal: ChannelJournal;
-	readonly agentDir: string;
-	readonly channel: string;
-	readonly holder: string | ExpectedChannelHolder;
-	readonly ownedGens?: ReadonlySet<string>;
-	readonly now: number | (() => number);
-	readonly replies: ReadonlyMap<string, { readonly channel: string; readonly eventDigest: string }>;
-	readonly isLiveBatch: (batch: ChannelBatchRecord, pid: number | undefined, now: number) => boolean;
-	readonly orphanedReplyDigests?: (agentDir: string, channel: string) => ReadonlySet<string>;
-	readonly pendingDigests?: (channel: string) => ReadonlySet<string> | undefined;
-}): void {
+export function clearUnbufferedReplyFences(
+	options: ReplyFenceSweep & {
+		readonly journal: ChannelJournal;
+		readonly channel: string;
+	},
+): void {
 	const genTag = options.ownedGens ? [...options.ownedGens].sort().join(",") : "";
 	const key = fenceClearKey(options.journal.path, options.holder, `*:${genTag}`);
-	const matchesFence = (
-		fence: NonNullable<NonNullable<ChannelJournalState["pendingControls"]>[number]["replyPendingBy"]>,
-	): boolean =>
+	const matchesFence = (fence: ReplyFence): boolean =>
 		sameReplyActor(fence, options.holder) &&
 		(!options.ownedGens || fence.gen === undefined || options.ownedGens.has(fence.gen));
-	const attempt = (): boolean => {
-		try {
-			const current = options.journal.read().result;
-			const pending = options.pendingDigests?.(options.channel);
-			const hasFence = (current.pendingControls ?? []).some(
-				(entry) =>
-					entry.decisionReply === undefined &&
-					!pending?.has(entry.eventDigest) &&
-					entry.replyPendingBy !== undefined &&
-					matchesFence(entry.replyPendingBy),
+	clearFenceWithRetry(key, () => {
+		const current = options.journal.read().result;
+		const pending = options.pendingDigests?.(options.channel);
+		const hasFence = (current.pendingControls ?? []).some(
+			(entry) =>
+				entry.decisionReply === undefined &&
+				!pending?.has(entry.eventDigest) &&
+				entry.replyPendingBy !== undefined &&
+				matchesFence(entry.replyPendingBy),
+		);
+		if (!hasFence) return;
+		const ts = typeof options.now === "function" ? options.now() : options.now;
+		options.journal.update(ts, (state, lockedNow) => {
+			const buffered = new Set<string>(options.orphanedReplyDigests?.(options.agentDir, options.channel));
+			for (const r of options.replies.values()) if (r.channel === options.channel) buffered.add(r.eventDigest);
+			const pendingNow = options.pendingDigests?.(options.channel);
+			const liveBatches = state.batches.filter(
+				(b) =>
+					b.state === "accepted" &&
+					b.released !== true &&
+					b.approval !== undefined &&
+					sameActor(b, options.holder) &&
+					(!options.ownedGens || b.holderGen === undefined || options.ownedGens.has(b.holderGen)) &&
+					options.isLiveBatch(b, b.pid, lockedNow),
 			);
-			if (!hasFence) return true;
-			const ts = typeof options.now === "function" ? options.now() : options.now;
-			options.journal.update(ts, (state, lockedNow) => {
-				const buffered = new Set<string>(options.orphanedReplyDigests?.(options.agentDir, options.channel));
-				for (const r of options.replies.values()) if (r.channel === options.channel) buffered.add(r.eventDigest);
-				const pendingNow = options.pendingDigests?.(options.channel);
-				const liveBatches = state.batches.filter(
+			for (const entry of state.pendingControls ?? []) {
+				if (entry.decisionReply !== undefined || !entry.replyPendingBy || !matchesFence(entry.replyPendingBy))
+					continue;
+				if (buffered.has(entry.eventDigest) || pendingNow?.has(entry.eventDigest)) continue;
+				const active = liveBatches.some(
 					(b) =>
-						b.state === "accepted" &&
-						b.released !== true &&
-						b.approval !== undefined &&
-						sameActor(b, options.holder) &&
-						(!options.ownedGens || b.holderGen === undefined || options.ownedGens.has(b.holderGen)) &&
-						options.isLiveBatch(b, b.pid, lockedNow),
+						b.eventDigests.includes(entry.eventDigest) ||
+						((entry.control.kind === "approve" || entry.control.kind === "deny") &&
+							entry.control.draftId === b.approval),
 				);
-				for (const entry of state.pendingControls ?? []) {
-					if (entry.decisionReply !== undefined || !entry.replyPendingBy || !matchesFence(entry.replyPendingBy))
-						continue;
-					if (buffered.has(entry.eventDigest) || pendingNow?.has(entry.eventDigest)) continue;
-					const active = liveBatches.some(
-						(b) =>
-							b.eventDigests.includes(entry.eventDigest) ||
-							((entry.control.kind === "approve" || entry.control.kind === "deny") &&
-								entry.control.draftId === b.approval),
-					);
-					if (!active) delete entry.replyPendingBy;
-				}
-			});
-			return true;
-		} catch {
-			return false;
-		}
-	};
-	if (attempt()) clearPendingFenceClear(key);
-	else schedulePendingFenceClear(key, attempt);
+				if (!active) delete entry.replyPendingBy;
+			}
+		});
+	});
 }
 
 /** Clear unbuffered `replyPendingBy` fences owned by `holder` across all stopped `channels`. */
-export function clearSessionUnbufferedReplyFences(options: {
-	readonly channels: readonly string[];
-	readonly journal: (channel: string) => ChannelJournal;
-	readonly agentDir: string;
-	readonly holder: string | ExpectedChannelHolder;
-	readonly ownedGens?: ReadonlySet<string>;
-	readonly now: number | (() => number);
-	readonly replies: ReadonlyMap<string, { readonly channel: string; readonly eventDigest: string }>;
-	readonly isLiveBatch: (batch: ChannelBatchRecord, pid: number | undefined, now: number) => boolean;
-	readonly orphanedReplyDigests?: (agentDir: string, channel: string) => ReadonlySet<string>;
-	readonly pendingDigests?: (channel: string) => ReadonlySet<string> | undefined;
-}): void {
+export function clearSessionUnbufferedReplyFences(
+	options: ReplyFenceSweep & {
+		readonly channels: readonly string[];
+		readonly journal: (channel: string) => ChannelJournal;
+	},
+): void {
 	for (const channel of options.channels)
-		clearUnbufferedReplyFences({
-			journal: options.journal(channel),
-			agentDir: options.agentDir,
-			channel,
-			holder: options.holder,
-			ownedGens: options.ownedGens,
-			now: options.now,
-			replies: options.replies,
-			isLiveBatch: options.isLiveBatch,
-			orphanedReplyDigests: options.orphanedReplyDigests,
-			pendingDigests: options.pendingDigests,
-		});
+		clearUnbufferedReplyFences({ ...options, journal: options.journal(channel), channel });
 }
 
 /** Seed attempted owner-control digests for one channel from buffered recovery and live fences. */

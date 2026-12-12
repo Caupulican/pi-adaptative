@@ -5,7 +5,7 @@ import type { AssistantMessage } from "@caupulican/pi-ai";
 import type { Container, EditorComponent, TUI } from "@caupulican/pi-tui";
 import { APP_NAME } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
-import type { LaneRecord } from "../../core/autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../../core/autonomy/lane-tracker.ts";
 import { CacheClock } from "../../core/cache-clock.ts";
 import type { CiStatusSource } from "../../core/ci-status-view.ts";
 import { advisorBadge } from "../../core/codemode/wiring.ts";
@@ -318,13 +318,11 @@ export class InteractiveLayout {
 		const stageLog = session.operatorProjection.getStageLog(now);
 		// Lanes and evaluations from an earlier objective or completed goal do not linger in this one.
 		const entryStart = stageLog.entries[0]?.enteredAt;
-		const lanes =
-			entryStart === undefined
-				? allLanes.filter((lane) => lane.status === "running" || lane.status === "queued")
-				: allLanes.filter((lane) => {
-						if (lane.status === "running" || lane.status === "queued") return true;
-						return Date.parse(lane.completedAt ?? lane.startedAt ?? "") >= entryStart - 1000;
-					});
+		const lanes = allLanes.filter(
+			(lane) =>
+				isActiveLaneStatus(lane.status) ||
+				(entryStart !== undefined && Date.parse(lane.completedAt ?? lane.startedAt ?? "") >= entryStart - 1000),
+		);
 		const evaluations =
 			entryStart === undefined
 				? session.getSemanticEvaluations()
@@ -365,7 +363,7 @@ export class InteractiveLayout {
 			goal?.status === "completed" &&
 			!session.isStreaming &&
 			!this.flowTrace.snapshot().some((event) => event.endedAt === undefined) &&
-			!lanes.some((lane) => lane.status === "running" || lane.status === "queued")
+			!lanes.some((lane) => isActiveLaneStatus(lane.status))
 		);
 	}
 

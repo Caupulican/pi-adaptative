@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { withoutInheritedGitLocation } from "../exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../process-scratch.ts";
 import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
@@ -11,32 +11,34 @@ import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } fr
  * Signing follows the repo. This port does not set `gpg.program` and does not pass `--no-gpg-sign`.
  * Interactive signing or a credential prompt fails the bounded timeout instead of waiting.
  * `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never` keep the subprocess noninteractive.
- * A hook that changes the committed tree fails the delivery and the branch ref is moved back to the
- * approved parent. The worktree is left as the hook left it.
+ * The receipt checks the tree and parent after commit. A mismatch stops delivery. The ref may
+ * already belong to another writer, so the adapter never rewinds it.
  */
 
 const LOCAL_GIT_TIMEOUT_MS = 30_000;
 const NETWORK_GIT_TIMEOUT_MS = 120_000;
 const GIT_OUTPUT_MAX_BYTES = 1_048_576;
 
-/** Mechanical observation supplied by the git executor. Generic completion does not open a network connection. */
+/** Only a check made before a Git write can authorize reconsidering the candidate. */
+export class CandidateChangedBeforeDispatch extends Error {}
+
+export interface BranchPushTarget {
+	readonly remote: string;
+	readonly ref: string;
+	readonly expectedSha: string;
+}
+
 export interface DeliveryProofQuery {
-	readonly candidateDigest: string;
-	readonly candidateRevision: string;
 	readonly candidateUntrackedPaths: readonly string[];
-	readonly approvedTreeOid?: string;
-	readonly approvedParent?: string;
-	readonly remote?: string;
-	readonly ref?: string;
+	/** Only an attempted push needs a remote observation. */
+	readonly push?: BranchPushTarget;
 }
 
 export interface DeliveryProofObservation {
 	readonly head: string;
 	readonly parent: string;
 	readonly tree: string;
-	readonly remote: string;
-	readonly ref: string;
-	readonly observedSha: string;
+	readonly push?: PushReceipt;
 	/** Residue still in the worktree that belongs to the approved candidate. */
 	readonly attributableResidue: readonly string[];
 }
@@ -53,114 +55,39 @@ export interface OwnedCommitRequest {
 	readonly approvedParent: string;
 	readonly approvedTreeOid: string;
 	readonly signal?: AbortSignal;
+	readonly beforeWrite?: () => void;
 }
 
-export function candidateTreeDigest(treeOid: string): string {
-	return createHash("sha256").update(treeOid).digest("hex");
-}
+export const candidateTreeDigest: (treeOid: string) => string = sha256Hex;
 
-export function proveCommitAndPush(input: {
-	readonly commitRequired: boolean;
-	readonly pushRequired: boolean;
-	readonly reportedCommitSha?: string;
-	readonly commitError?: string;
-	readonly reportedPushRef?: string;
-	readonly reportedPushRemote?: string;
-	readonly pushError?: string;
-	readonly candidateDigest?: string;
-	readonly candidateRevision?: string;
-	readonly approvedTreeOid?: string;
-	readonly approvedParent?: string;
-	readonly observation?: DeliveryProofObservation;
-}): {
-	readonly commit?: SideEffectReceipt<CommitReceipt>;
-	readonly push?: SideEffectReceipt<PushReceipt>;
-} {
-	let commitError = input.commitError;
-	let pushError = input.pushError;
-	let provenCommit: CommitReceipt | undefined;
-	let provenPush: PushReceipt | undefined;
-
-	const commitNeedsProof = input.commitRequired && commitError === undefined && input.reportedCommitSha !== undefined;
-	const pushNeedsProof = input.pushRequired && pushError === undefined && input.reportedPushRef !== undefined;
-	if ((commitNeedsProof || pushNeedsProof) && input.observation === undefined) {
-		if (commitNeedsProof) commitError = "delivery_proof_unavailable";
-		if (pushNeedsProof) pushError = "delivery_proof_unavailable";
-	}
-
-	const observation = input.observation;
-	if (observation && commitNeedsProof && commitError === undefined) {
-		commitError = commitTreeError(input, observation);
-		if (commitError === undefined && observation.head !== input.reportedCommitSha) {
-			commitError = "commit_sha_not_head";
-		} else if (commitError === undefined && observation.attributableResidue.length > 0) {
-			commitError = "candidate_residue_remains";
-		} else if (commitError === undefined && input.reportedCommitSha !== undefined) {
-			provenCommit = { sha: input.reportedCommitSha };
-		}
-	}
-
-	if (observation && pushNeedsProof && pushError === undefined) {
-		const ref = input.reportedPushRef ?? "";
-		const expectedSha = input.commitRequired ? (input.reportedCommitSha ?? observation.head) : observation.head;
-		const commitRejected = input.commitRequired && provenCommit === undefined;
-		const remoteDisagrees = input.reportedPushRemote !== undefined && input.reportedPushRemote !== observation.remote;
-		const headDrifted =
-			!input.commitRequired &&
-			(input.candidateRevision === undefined || observation.head !== input.candidateRevision);
-		const dirtyWithoutCommit = !input.commitRequired && observation.attributableResidue.length > 0;
-		if (headDrifted && !dirtyWithoutCommit) {
-			pushError = "stale_candidate";
-		} else if (dirtyWithoutCommit) {
-			pushError = "commit_required_for_dirty_candidate";
-		} else if (
-			!observation.remote ||
-			remoteDisagrees ||
-			observation.ref !== ref ||
-			observation.observedSha !== expectedSha ||
-			commitRejected
-		) {
-			pushError = remoteDisagrees ? "push_remote_mismatch" : "push_sha_mismatch";
-		} else {
-			provenPush = { remote: observation.remote, ref, observedSha: observation.observedSha };
-		}
-	}
-
-	return {
-		...(input.commitRequired
-			? {
-					commit: provenCommit
-						? { state: "proven" as const, detail: provenCommit }
-						: { state: "failed" as const, error: commitError ?? "commit_unproven" },
-				}
-			: {}),
-		...(input.pushRequired
-			? {
-					push: provenPush
-						? { state: "proven" as const, detail: provenPush }
-						: { state: "failed" as const, error: pushError ?? "push_unproven" },
-				}
-			: {}),
-	};
-}
-
-function commitTreeError(
-	input: {
-		readonly candidateDigest?: string;
-		readonly candidateRevision?: string;
-		readonly approvedTreeOid?: string;
-		readonly approvedParent?: string;
-	},
+export function proveCommitReceipt(
+	approved: ApprovedCandidateTree,
+	sha: string,
 	observation: DeliveryProofObservation,
-): string | undefined {
-	if (!input.approvedTreeOid || !input.approvedParent || !input.candidateDigest || !input.candidateRevision) {
-		return "candidate_tree_unavailable";
-	}
-	if (!observation.tree || observation.tree !== input.approvedTreeOid) return "candidate_tree_mismatch";
-	if (!observation.parent || observation.parent !== input.approvedParent) return "commit_parent_mismatch";
-	if (input.candidateRevision !== input.approvedParent) return "candidate_revision_mismatch";
-	if (input.candidateDigest !== candidateTreeDigest(observation.tree)) return "candidate_digest_mismatch";
-	return undefined;
+): SideEffectReceipt<CommitReceipt> {
+	if (!approved.tree || !approved.parent || !approved.digest)
+		return { state: "failed", error: "candidate_tree_unavailable" };
+	if (observation.tree !== approved.tree) return { state: "failed", error: "candidate_tree_mismatch" };
+	if (observation.parent !== approved.parent) return { state: "failed", error: "commit_parent_mismatch" };
+	if (approved.digest !== candidateTreeDigest(observation.tree))
+		return { state: "failed", error: "candidate_digest_mismatch" };
+	if (observation.head !== sha) return { state: "failed", error: "commit_sha_not_head" };
+	if (observation.attributableResidue.length) return { state: "failed", error: "candidate_residue_remains" };
+	return { state: "proven", detail: { sha } };
+}
+
+export function provePushReceipt(
+	target: BranchPushTarget,
+	observation: DeliveryProofObservation,
+): SideEffectReceipt<PushReceipt> {
+	const remote = observation.push;
+	if (!remote || remote.remote !== target.remote) return { state: "failed", error: "push_remote_mismatch" };
+	if (remote.ref !== target.ref || remote.observedSha !== target.expectedSha)
+		return { state: "failed", error: "push_sha_mismatch" };
+	// A remote update already happened. Drift here cannot be retried as an undispatched candidate.
+	if (observation.head !== target.expectedSha || observation.attributableResidue.length)
+		return { state: "failed", error: "checkout_changed_after_push", detail: remote };
+	return { state: "proven", detail: remote };
 }
 
 export interface TagProofObservation {
@@ -420,21 +347,40 @@ function peeledTagSha(listed: string, name: string): string {
 	return ((peeled ?? exact)?.split(/\s+/u)[0] ?? "").trim();
 }
 
-/** Local git commit, push, and proof. Network stays inside this executor, not in completion control flow. */
-export function createRepoGitDelivery(repoRoot: string): {
-	certifyOwnedCandidate(paths: readonly string[], signal?: AbortSignal): Promise<ApprovedCandidateTree>;
-	commit(request: OwnedCommitRequest): Promise<{ sha: string; tree: string; parent: string }>;
-	push(target: { remote: string; ref: string }, signal?: AbortSignal): Promise<{ ref: string; remote: string }>;
-	tag(name: string, signal?: AbortSignal, targetSha?: string): Promise<{ tag: string; targetSha: string }>;
-	pushTag(
+export interface DeliveryGitExecutor {
+	commit?(request: OwnedCommitRequest): Promise<{ sha: string } | undefined>;
+	push?(
+		target: BranchPushTarget,
+		signal?: AbortSignal,
+		beforeWrite?: () => void,
+	): Promise<{ ref: string; remote?: string } | undefined>;
+	tag?(
+		name: string,
+		signal: AbortSignal | undefined,
+		targetSha: string,
+		beforeWrite?: () => void,
+	): Promise<{ tag: string; targetSha?: string } | undefined>;
+	pushTag?(
 		request: { readonly remote: string; readonly name: string; readonly expectedSha: string },
 		signal?: AbortSignal,
-	): Promise<{ remote: string; tag: string; observedSha: string }>;
-	proveDelivery(query: DeliveryProofQuery, signal?: AbortSignal): Promise<DeliveryProofObservation>;
-	proveTag(tag: string, signal?: AbortSignal): Promise<TagProofObservation>;
-} {
+		beforeWrite?: () => void,
+	): Promise<{ remote: string; tag: string; observedSha: string } | undefined>;
+	proveDelivery?(query: DeliveryProofQuery, signal?: AbortSignal): Promise<DeliveryProofObservation>;
+	proveTag?(tag: string, signal?: AbortSignal): Promise<TagProofObservation>;
+	certifyOwnedCandidate?(paths: readonly string[], signal?: AbortSignal): Promise<ApprovedCandidateTree>;
+}
+
+/** Only the adapter reaches Git. A local receipt never needs a configured remote. */
+export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExecutor> {
 	const baseline = captureBaseline(repoRoot);
 	const baselinePaths = new Set(baseline.paths);
+
+	async function requireCleanHead(expectedSha: string, signal?: AbortSignal): Promise<void> {
+		if ((await porcelainPaths(repoRoot, signal)).length)
+			throw new CandidateChangedBeforeDispatch("commit_required_for_dirty_candidate");
+		const head = await gitText(repoRoot, ["rev-parse", "HEAD"], { signal });
+		if (head !== expectedSha) throw new CandidateChangedBeforeDispatch("stale_candidate");
+	}
 
 	async function certifyOwnedCandidate(
 		paths: readonly string[],
@@ -458,7 +404,7 @@ export function createRepoGitDelivery(repoRoot: string): {
 		const parent = await gitText(repoRoot, ["rev-parse", "HEAD"], { signal });
 		if (parent !== baseline.head && baseline.head) {
 			// The approved parent is the admission HEAD. A moved HEAD is not this objective's commit.
-			throw new Error("commit_parent_mismatch");
+			throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 		}
 		const tree = await treeForPaths(repoRoot, paths, signal);
 		return { parent, tree, digest: candidateTreeDigest(tree) };
@@ -470,48 +416,51 @@ export function createRepoGitDelivery(repoRoot: string): {
 			const signal = request.signal;
 			if (!request.approvedParent || !request.approvedTreeOid) throw new Error("candidate_tree_unavailable");
 			const certified = await certifyOwnedCandidate(request.paths, signal);
-			if (certified.parent !== request.approvedParent) throw new Error("commit_parent_mismatch");
-			if (certified.tree !== request.approvedTreeOid) throw new Error("candidate_tree_mismatch");
+			if (certified.parent !== request.approvedParent)
+				throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
+			if (certified.tree !== request.approvedTreeOid)
+				throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
 			const message = request.message?.trim() || "Complete objective";
+			request.beforeWrite?.();
 			await gitText(repoRoot, ["commit", "-m", message, "--", ...request.paths], { signal });
 			const sha = await gitText(repoRoot, ["rev-parse", "HEAD"], { signal });
-			const tree = await gitText(repoRoot, ["rev-parse", `${sha}^{tree}`], { signal });
-			const parent = await gitText(repoRoot, ["rev-parse", `${sha}^`], { signal });
-			if (tree !== request.approvedTreeOid || parent !== request.approvedParent) {
-				await gitText(repoRoot, ["update-ref", "HEAD", request.approvedParent], { signal });
-				throw new Error("candidate_tree_mismatch");
-			}
-			return { sha, tree, parent };
+			return { sha };
 		},
-		async push(target, signal) {
+		async push(target, signal, beforeWrite) {
 			if (!target?.remote || !target.ref?.startsWith("refs/")) throw new Error("push_upstream_unavailable");
 			const live = await trackedUpstream(repoRoot, signal);
 			if (live.remote !== target.remote || live.ref !== target.ref) throw new Error("push_upstream_drift");
-			await gitText(repoRoot, ["push", target.remote, `HEAD:${target.ref}`], { signal, network: true });
+			await requireCleanHead(target.expectedSha, signal);
+			beforeWrite?.();
+			await gitText(repoRoot, ["push", target.remote, `${target.expectedSha}:${target.ref}`], {
+				signal,
+				network: true,
+			});
 			return { remote: target.remote, ref: target.ref };
 		},
-		async tag(name, signal, targetSha) {
+		async tag(name, signal, targetSha, beforeWrite) {
 			if (!name?.trim()) throw new Error("tag_name_required");
-			if (targetSha) {
-				const head = await gitText(repoRoot, ["rev-parse", "HEAD"], { signal });
-				const porcelain = await gitOutput(repoRoot, ["status", "--porcelain"], { signal });
-				if (porcelain.trim()) throw new Error("commit_required_for_dirty_candidate");
-				if (head !== targetSha) throw new Error("stale_candidate");
-			}
-			// -m supplies the message git asks for when this repo signs or annotates tags.
-			const args = targetSha ? ["tag", "-m", name, name, targetSha] : ["tag", "-m", name, name];
-			await gitText(repoRoot, args, { signal });
+			await requireCleanHead(targetSha, signal);
+			beforeWrite?.();
+			await gitText(repoRoot, ["tag", "-m", name, name, targetSha], { signal });
 			const commitSha = await gitText(repoRoot, ["rev-parse", `${name}^{}`], { signal });
-			if (targetSha && commitSha !== targetSha) throw new Error("tag_commit_mismatch");
+			if (commitSha !== targetSha) throw new Error("tag_commit_mismatch");
 			return { tag: name, targetSha: commitSha };
 		},
-		async pushTag(request, signal) {
+		async pushTag(request, signal, beforeWrite) {
 			const name = request.name.trim();
 			if (!name) throw new Error("tag_name_required");
 			if (!request.remote) throw new Error("tag_push_upstream_unavailable");
 			const ref = `refs/tags/${name}`;
-			await gitText(repoRoot, ["push", request.remote, `${ref}:${ref}`], { signal, network: true });
-			const listed = await gitText(repoRoot, ["ls-remote", request.remote, ref], { signal, network: true });
+			const object = await gitText(repoRoot, ["rev-parse", ref], { signal });
+			const commit = await gitText(repoRoot, ["rev-parse", `${object}^{}`], { signal });
+			if (commit !== request.expectedSha) throw new Error("tag_commit_mismatch");
+			beforeWrite?.();
+			await gitText(repoRoot, ["push", request.remote, `${object}:${ref}`], { signal, network: true });
+			const listed = await gitText(repoRoot, ["ls-remote", request.remote, ref, `${ref}^{}`], {
+				signal,
+				network: true,
+			});
 			const observedSha = peeledTagSha(listed, name);
 			if (!observedSha || observedSha !== request.expectedSha) throw new Error("tag_push_sha_mismatch");
 			return { remote: request.remote, tag: name, observedSha };
@@ -525,25 +474,23 @@ export function createRepoGitDelivery(repoRoot: string): {
 			} catch {
 				parent = "";
 			}
-			const tracked =
-				query.remote && query.ref
-					? { remote: query.remote, ref: query.ref }
-					: await trackedUpstream(repoRoot, signal);
-			const remote = tracked.remote;
-			const ref = tracked.ref;
-			const listed = await gitText(repoRoot, ["ls-remote", remote, ref], { signal, network: true });
-			const observedSha = listed.split(/\s+/)[0] ?? "";
-			if (!observedSha) {
-				throw new Error(`Remote ${remote} has no observed SHA for ${ref}`);
+			let push: PushReceipt | undefined;
+			if (query.push) {
+				const { remote, ref } = query.push;
+				const listed = await gitText(repoRoot, ["ls-remote", remote, ref], { signal, network: true });
+				const observedSha = listed
+					.split(/\r?\n/u)
+					.find((line) => line.endsWith(`\t${ref}`))
+					?.split("\t")[0];
+				if (!observedSha) throw new Error(`Remote ${remote} has no observed SHA for ${ref}`);
+				push = { remote, ref, observedSha };
 			}
 			const porcelain = await gitOutput(repoRoot, ["status", "--porcelain"], { signal });
 			return {
 				head,
 				parent,
 				tree,
-				remote,
-				ref,
-				observedSha,
+				push,
 				attributableResidue: attributableResidue(porcelain, query.candidateUntrackedPaths),
 			};
 		},

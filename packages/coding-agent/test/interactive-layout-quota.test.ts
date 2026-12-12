@@ -10,6 +10,7 @@ import { Container } from "@caupulican/pi-tui";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../src/core/agent-session-contracts.ts";
 import { AuthStorage, InMemoryAuthStorageBackend, type OAuthCredential } from "../src/core/auth-storage.ts";
+import { ExhaustedProviderRegistry } from "../src/core/billing-failover-controller.ts";
 import { CacheClock } from "../src/core/cache-clock.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import {
@@ -19,7 +20,9 @@ import {
 	resolveProviderAccountKey,
 } from "../src/core/provider-admission/account-key.ts";
 import {
+	AccountCredentialsUnavailableError,
 	AccountUsageMonitor,
+	createDefaultAccountUsageAdapters,
 	getSharedAccountUsageMonitor,
 } from "../src/core/provider-admission/account-usage-monitor.ts";
 import * as admissionWatch from "../src/core/provider-admission/admission-watch.ts";
@@ -75,6 +78,37 @@ function accountFixture(
 	vi.spyOn(registry, "getAuthenticatedProviders").mockReturnValue([activeProvider]);
 	return { auth, registry, model };
 }
+
+it.each(["command-code", "openrouter"])(
+	"fences stale and mismatched %s API-key observations before dispatch",
+	async (id) => {
+		const { registry } = accountFixture(id);
+		const send = vi.fn<typeof fetch>();
+		const adapter = createDefaultAccountUsageAdapters(send).find((entry) => entry.provider === id)!;
+		const account = listAuthenticatedAccounts(registry)[0]!;
+		expect(adapter.request({ ...account, provider: "different" }, registry)).toBeUndefined();
+		const request = adapter.request(account, registry)!;
+		await expect(request.run(new AbortController().signal, () => false)).resolves.toBeUndefined();
+		expect(send).not.toHaveBeenCalled();
+	},
+);
+
+it.each(["anthropic", "google-antigravity", "xai"])(
+	"binds %s usage metadata to the current OAuth token only",
+	async (id) => {
+		const { registry } = accountFixture(id, AuthStorage.inMemory({ [id]: credential("original") }));
+		const send = vi.fn<typeof fetch>();
+		const adapter = createDefaultAccountUsageAdapters(send).find((entry) => entry.provider === id)!;
+		const account = listAuthenticatedAccounts(registry)[0]!;
+		expect(adapter.request({ ...account, auth: "environment" }, registry)).toBeUndefined();
+		vi.spyOn(registry, "getApiKeyForProvider").mockResolvedValue("different-access");
+		const request = adapter.request(account, registry)!;
+		const { signal } = new AbortController();
+		await expect(request.run(signal, () => false)).resolves.toBeUndefined();
+		await expect(request.run(signal, () => true)).rejects.toBeInstanceOf(AccountCredentialsUnavailableError);
+		expect(send).not.toHaveBeenCalled();
+	},
+);
 
 it("keeps the dashboard's other account readings and refresh deadlines during a focused refresh", async () => {
 	const { registry, auth } = accountFixture();
@@ -276,7 +310,11 @@ it("keeps normal request authentication and quota on the same stored command res
 		stderr: "",
 	}));
 	try {
+		expect(auth.getKnownCredentialValues()).not.toContain("key-a");
+		expect(exec.mock.calls.length + spawn.mock.calls.length).toBe(0);
 		expect(await auth.getApiKey(id)).toBe("key-a");
+		expect(auth.getKnownCredentialValues()).toContain("key-a");
+		expect(exec.mock.calls.length + spawn.mock.calls.length).toBe(1);
 		const first = listAuthenticatedAccounts(registry)[0]!;
 		expect(first.accountKey).toBe(providerAccountKey(id, { type: "api_key", key: "key-a" }));
 		result = "key-b";
@@ -1118,4 +1156,34 @@ it("reuses parsed usage bytes, skips caching malformed or oversized files, and i
 	rmSync(path);
 	expect(reader.readUsage("fixture")).toBeUndefined();
 	expect(reader.read("fixture")).toEqual(limit);
+});
+
+it("checks the recorded model and account even when their file names collide", () => {
+	const dir = mkdtempSync(join(tmpdir(), "quota-identity-"));
+	dirs.push(dir);
+	const read = new ExhaustedProviderRegistry(dir, () => 10);
+	writeFileSync(join(dir, "a_b_c.json"), JSON.stringify({ ref: "a/b_c", until: 20 }));
+	expect(read.isExhausted("a/b/c")).toBe(false);
+	new ExhaustedProviderRegistry(dir, () => 10).markExhausted("a/b/c", 30);
+	expect(read.snapshot()).toEqual(["a/b/c", "a/b_c"]);
+	expect(read.exhaustion("a/b_c")?.until).toBe(20);
+	expect(read.exhaustion("a/b/c")?.until).toBe(30);
+	const limits = new ProviderLimitStore(dir);
+	limits.record("a#b", { reason: "usage_window", limitedUntil: Date.now() + 60_000 });
+	limits.recordUsage("a#b", []);
+	expect(limits.readUsage("a#b")?.provider).toBe("a#b");
+	expect(limits.readUsage("a_b")).toBeUndefined();
+	expect(limits.read("a_b")).toBeUndefined();
+	expect(limits.clear("a_b")).toBe(false);
+	limits.recordUsage("a_b", []);
+	limits.record("a_b", { reason: "usage_window", limitedUntil: Date.now() + 90_000 });
+	const reopened = new ProviderLimitStore(dir);
+	expect(reopened.readUsage("a#b")?.provider).toBe("a#b");
+	expect(reopened.readUsage("a_b")?.provider).toBe("a_b");
+	expect(
+		reopened
+			.list()
+			.map((record) => record.provider)
+			.sort(),
+	).toEqual(["a#b", "a_b"]);
 });

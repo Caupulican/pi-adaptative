@@ -1,4 +1,4 @@
-import { isPlainRecord } from "../utils/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../utils/value-guards.ts";
 import { MAX_SESSION_ENTRY_VISIT_COUNT } from "./session-entry-limits.ts";
 import type { ReadonlySessionManager } from "./session-manager.ts";
 
@@ -20,9 +20,8 @@ export function projectEnrollmentKey(session: ReadonlySessionManager): string | 
 		if (
 			current.key ||
 			!isPlainRecord(entry.data) ||
-			typeof entry.data.specializationKey !== "string" ||
-			Object.keys(entry.data).length !== 1 ||
-			!/^[a-f0-9]{64}$/.test(entry.data.specializationKey)
+			!isSha256Hex(entry.data.specializationKey) ||
+			Object.keys(entry.data).length !== 1
 		)
 			throw new Error("Worker project enrollment is invalid.");
 		current.key = entry.data.specializationKey;

@@ -1,5 +1,5 @@
 /**
- * A send that reaches no bot. Only the owner's own word to a bot (`bot-operator-dispatch.ts` `isOwnerDirect`) makes a
+ * A send that reaches no bot. Only the owner's own word to a bot (`bot-operator-dispatch.ts` `botMessageRoute`) makes a
  * bot it names or brings a retired one back, so the orchestrator's, a leader's, a group's or a routine's send to an id no
  * bot has, or to a retired bot, is refused before anything is written or started. Each sender words its own next step
  * from `agentId` and `state`.

@@ -3,6 +3,7 @@
  */
 import type { AssistantMessageEvent } from "@caupulican/pi-ai";
 import type { AgentSessionEvent } from "../core/agent-session-contracts.ts";
+import { utf8PrefixByBytes } from "../kernel/utils/bounded-value.ts";
 
 // JSON escaping can expand one input byte to six (`\u0000`), so this keeps the complete record below 50 KiB.
 const MAX_STREAM_DELTA_BYTES = 7 * 1024;
@@ -10,10 +11,7 @@ const MAX_STREAM_DELTA_BYTES = 7 * 1024;
 function boundedDelta(delta: string): { delta: string; deltaBytes?: number; deltaTruncated?: true } {
 	const deltaBytes = Buffer.byteLength(delta, "utf8");
 	if (deltaBytes <= MAX_STREAM_DELTA_BYTES) return { delta };
-	const bytes = Buffer.from(delta, "utf8");
-	let end = MAX_STREAM_DELTA_BYTES;
-	while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-	return { delta: bytes.subarray(0, end).toString("utf8"), deltaBytes, deltaTruncated: true };
+	return { delta: utf8PrefixByBytes(delta, MAX_STREAM_DELTA_BYTES), deltaBytes, deltaTruncated: true };
 }
 
 function projectAssistantEvent(event: AssistantMessageEvent): object {

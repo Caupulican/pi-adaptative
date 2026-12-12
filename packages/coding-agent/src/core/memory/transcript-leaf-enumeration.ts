@@ -9,7 +9,7 @@ import {
 	sameTranscriptSource,
 	type TranscriptSourceRef,
 } from "./transcript-memory-contracts.ts";
-import { lineageStamp, type SessionRuntime } from "./transcript-session-runtime.ts";
+import { hasLineageStamp, type SessionRuntime } from "./transcript-session-runtime.ts";
 import { groupLeafSpans, leafJobKey, legacyCaptureRef } from "./transcript-summary-node.ts";
 
 /** A cut near the end of a truncated page might split a protocol pair whose result lies past the page. */
@@ -20,10 +20,7 @@ export const ENUMERATION_PAGE_SPANS = 256;
 /**
  * Enumerate sealed leaf groups from the enumeration cursor and enqueue the ones not yet built. Groups
  * are deterministic from the start of the lineage, so an ordinal is a pure function of position.
- */
-/**
- * Returns the real cause when a read it needed was unavailable or the lineage moved under it (a page without
- * `stamp`, the probe's {@link lineageStamp}; see {@link reconcileSession}); else undefined.
+ * Returns the cause of an unavailable read or a page that lacks the probe's lineage stamp.
  */
 export async function enumerateSummaryLeaves(
 	host: Pick<
@@ -71,9 +68,7 @@ export async function enumerateSummaryLeaves(
 			return `enumerating the lineage: ${page.status}: ${page.reason}`;
 		}
 		// Groups and positions from another lineage than the probe's are never enqueued.
-		const pageStamp = lineageStamp(page);
-		if (pageStamp === undefined || pageStamp !== stamp)
-			return host.lineageMoved(sessionId, "enumerating the lineage");
+		if (!hasLineageStamp(page, stamp)) return host.lineageMoved(sessionId, "enumerating the lineage");
 		if (page.spans.length === 0) return;
 		const pageEnd = page.fromIndex + page.spans.length;
 		const truncated = pageEnd < page.total;

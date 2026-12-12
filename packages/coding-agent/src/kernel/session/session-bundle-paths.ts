@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { stateDir, stateFile } from "../storage/paths.ts";
 import { requireBoundedTrimmedText } from "../utils/bounded-value.ts";
+import { sha256Hex } from "../utils/sha256.ts";
 
 const orchestrationHomeBrand: unique symbol = Symbol("orchestration-home");
 
@@ -71,7 +71,7 @@ function orchestrationSessionKey(parentSessionId: string): string {
 			// Restrict the readable prefix to a portable ASCII subset; the digest retains exact identity.
 			.replaceAll(/[^a-zA-Z0-9._~-]/g, "_")
 			.slice(0, 80) || "session";
-	const digest = createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+	const digest = sha256Hex(normalized).slice(0, 16);
 	return `${readable}-${digest}`;
 }
 

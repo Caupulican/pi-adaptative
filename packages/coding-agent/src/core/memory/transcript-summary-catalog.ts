@@ -28,14 +28,18 @@
  * within the operation deadline.
  */
 
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { MinHeap } from "../util/min-heap.ts";
 import { assertMemoryReadActive, type MemoryReadContext, type MemoryReadEvidence } from "./memory-read-context.ts";
 import { FrontierNodeIndex, type TranscriptFrontierNodeIndex } from "./transcript-frontier.ts";
 import {
 	formatTranscriptNodeHandle,
 	formatTranscriptSourceHandle,
+	namesTranscriptSession,
 	parseTranscriptNodeHandle,
 	sameTranscriptSource,
+	sessionOfHandle,
+	sourceKeyOfHandle,
 	TRANSCRIPT_HANDLE_PREFIX,
 	TRANSCRIPT_SUMMARY_CHANGED_IN_FLIGHT,
 	type TranscriptIndexObservation,
@@ -53,18 +57,9 @@ import type {
 	TranscriptNodeSummaryView,
 	TranscriptSummaryLookupResult,
 } from "./transcript-source-tools.ts";
-import {
-	needsReadmission,
-	summaryApproval,
-	summaryTextDigest,
-	type TranscriptSummaryApproval,
-} from "./transcript-summary-admission.ts";
+import { needsReadmission, summaryApproval, type TranscriptSummaryApproval } from "./transcript-summary-admission.ts";
 import { coveredSourceRefs, isCurrentCaptureNode, type TranscriptSummaryNode } from "./transcript-summary-node.ts";
-import {
-	sourceKeyOfHandle,
-	type TranscriptAnchorRequest,
-	type TranscriptRetentionAnchors,
-} from "./transcript-summary-store.ts";
+import type { TranscriptAnchorRequest, TranscriptRetentionAnchors } from "./transcript-summary-store.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Dependency ranges longer than this are rebuilt per read, not cached on the node. */
@@ -130,11 +125,6 @@ function leafKey(sessionId: string, fromIndex: number): string {
 /** The fields the permanent-forget rule reads from a node. */
 export type ForgetDeniableNode = Pick<TranscriptSummaryNode, "id" | "sessionId" | "contextRefs" | "children">;
 
-/** Whether a node itself names a forgotten session: it belongs to one, or consulted one as context. */
-export function namesForgottenSession(node: ForgetDeniableNode, forgotten: ReadonlySet<string>): boolean {
-	return forgotten.has(node.sessionId) || node.contextRefs.some((ref) => forgotten.has(ref.sessionId));
-}
-
 /**
  * Whether the permanent forget state denies a node: it names a forgotten session, or a summary it is built on is denied
  * (a parent does not carry its children's context, so it is found through its children). The one rule: the
@@ -151,7 +141,7 @@ export function forgetDenies(
 	if (known !== undefined) return known;
 	memo.set(node.id, false);
 	const denied =
-		namesForgottenSession(node, forgotten) ||
+		namesTranscriptSession(node, forgotten) ||
 		(node.children ?? []).some((childId) => {
 			const child = lookup(childId);
 			return child !== undefined && forgetDenies(child, forgotten, lookup, memo);
@@ -544,17 +534,9 @@ export class TranscriptSummaryCatalog {
 			this.nodesBySession.set(node.sessionId, bySession);
 		}
 		bySession.set(node.id, node);
-		for (const child of node.children ?? []) {
-			const parents = this.parentsByChild.get(child) ?? new Set<string>();
-			parents.add(node.id);
-			this.parentsByChild.set(child, parents);
-		}
+		for (const child of node.children ?? []) addTo(this.parentsByChild, child, node.id);
 		const prefix = parseTranscriptNodeHandle(formatTranscriptNodeHandle(node.id));
-		if (prefix !== undefined) {
-			const ids = this.nodeIdsByHandle.get(prefix) ?? new Set<string>();
-			ids.add(node.id);
-			this.nodeIdsByHandle.set(prefix, ids);
-		}
+		if (prefix !== undefined) addTo(this.nodeIdsByHandle, prefix, node.id);
 		if (node.level === 0) {
 			this.leafByStart.set(leafKey(node.sessionId, node.spanRange.fromIndex), node);
 			for (const ref of node.sourceRefs) addTo(this.leafIdsBySource, formatTranscriptSourceHandle(ref), node.id);
@@ -572,11 +554,7 @@ export class TranscriptSummaryCatalog {
 			if (this.approvedNodeIds.delete(id)) this.frontierBySession.get(node.sessionId)?.unindex(node);
 			else this.adjustUnapproved(node.sessionId, -1);
 		}
-		for (const child of node.children ?? []) {
-			const parents = this.parentsByChild.get(child);
-			parents?.delete(id);
-			if (parents?.size === 0) this.parentsByChild.delete(child);
-		}
+		for (const child of node.children ?? []) removeFrom(this.parentsByChild, child, id);
 		this.nodes.delete(id);
 		this.readmissionIds.delete(id);
 		this.nodesBySession.get(node.sessionId)?.delete(id);
@@ -613,7 +591,7 @@ export class TranscriptSummaryCatalog {
 		for (const { handle, at, basis } of recorded) {
 			if (basis === "first_capture") this.sourceAnchors.set(handle, at);
 			else {
-				const sessionId = handle.split(":")[1] ?? "";
+				const sessionId = sessionOfHandle(handle);
 				const session = this.sessionAnchors.get(sessionId) ?? { at, sources: new Set<string>() };
 				session.sources.add(sourceKeyOfHandle(handle));
 				this.sessionAnchors.set(sessionId, session);
@@ -629,14 +607,14 @@ export class TranscriptSummaryCatalog {
 	forgetAnchors(handles: readonly string[]): void {
 		for (const handle of handles) {
 			this.sourceAnchors.delete(handle);
-			this.sessionAnchors.get(handle.split(":")[1] ?? "")?.sources.delete(sourceKeyOfHandle(handle));
+			this.sessionAnchors.get(sessionOfHandle(handle))?.sources.delete(sourceKeyOfHandle(handle));
 		}
 		this.refreshRetentionForHandles(handles);
 	}
 
 	/** Forget the anchors of these sessions after the store dropped them. */
 	dropSessionAnchors(sessionIds: ReadonlySet<string>): void {
-		const handles = this.anchoredHandles().filter(([handle]) => sessionIds.has(handle.split(":")[1] ?? ""));
+		const handles = this.anchoredHandles().filter(([handle]) => sessionIds.has(sessionOfHandle(handle)));
 		for (const sessionId of sessionIds) this.sessionAnchors.delete(sessionId);
 		for (const [handle] of handles) this.sourceAnchors.delete(handle);
 		this.refreshRetentionForHandles(handles.map(([handle]) => handle));
@@ -677,7 +655,7 @@ export class TranscriptSummaryCatalog {
 	anchoredSessionIds(): string[] {
 		return [
 			...this.sessionAnchors.keys(),
-			...[...this.sourceAnchors.keys()].map((handle) => handle.split(":")[1] ?? ""),
+			...[...this.sourceAnchors.keys()].map((handle) => sessionOfHandle(handle)),
 		];
 	}
 
@@ -1053,11 +1031,10 @@ export class TranscriptSummaryCatalog {
 		const candidates: { leaf: TranscriptSummaryNode; check: TranscriptLineageRangeCheck }[] = [];
 		const judged = new Set<string>();
 		for (const ref of refs) {
-			const leaf = this.coveringLeaf(ref, cutoff);
-			if (!leaf || judged.has(leaf.id)) continue;
-			judged.add(leaf.id);
-			const dependency = this.dependency(leaf);
-			if (dependency?.kind === "range") candidates.push({ leaf, check: dependency.check });
+			const match = this.coveringRange(ref, cutoff);
+			if (!match || judged.has(match.leaf.id)) continue;
+			judged.add(match.leaf.id);
+			candidates.push(match);
 		}
 		if (candidates.length === 0) {
 			const fence = await context.confirm(context);
@@ -1126,7 +1103,7 @@ export class TranscriptSummaryCatalog {
 		fence: TranscriptSummaryReadFence,
 		options: { sourceHandles?: readonly string[]; absentRefs?: readonly TranscriptSourceRef[] } = {},
 	): MemoryReadEvidence {
-		const facts = nodes.map((node) => ({ id: node.id, digest: summaryTextDigest(node.text) }));
+		const facts = nodes.map((node) => ({ id: node.id, digest: sha256Hex(node.text) }));
 		const absentRefs = options.absentRefs?.map((ref) => ({ ...ref })) ?? [];
 		const checks = nodes.flatMap((node) => {
 			const dependency = this.dependency(node);
@@ -1135,15 +1112,12 @@ export class TranscriptSummaryCatalog {
 		const current = (confirmed: TranscriptSummaryReadFence): boolean =>
 			confirmed.revision === fence.revision &&
 			confirmed.isCurrent() &&
-			absentRefs.every((ref) => {
-				const leaf = confirmed.catalog.coveringLeaf(ref, context.cutoff());
-				return !leaf || confirmed.catalog.dependency(leaf)?.kind !== "range";
-			}) &&
+			absentRefs.every((ref) => !confirmed.catalog.coveringRange(ref, context.cutoff())) &&
 			facts.every((fact) => {
 				const node = confirmed.catalog.get(fact.id);
 				return (
 					node !== undefined &&
-					summaryTextDigest(node.text) === fact.digest &&
+					sha256Hex(node.text) === fact.digest &&
 					confirmed.catalog.readRefusal(node, context.cutoff()) === undefined
 				);
 			});
@@ -1201,8 +1175,8 @@ export class TranscriptSummaryCatalog {
 		};
 	}
 
-	/** The smallest readable accepted leaf covering this exact source part. */
-	private coveringLeaf(ref: TranscriptSourceRef, cutoff: number | undefined): TranscriptSummaryNode | undefined {
+	/** Pick the smallest readable accepted leaf first. An unverifiable winner never falls back to a larger leaf. */
+	private coveringRange(ref: TranscriptSourceRef, cutoff: number | undefined) {
 		let best: TranscriptSummaryNode | undefined;
 		for (const id of this.leafIdsBySource.get(formatTranscriptSourceHandle(ref)) ?? []) {
 			const leaf = this.nodes.get(id);
@@ -1220,6 +1194,8 @@ export class TranscriptSummaryCatalog {
 				best = leaf;
 			}
 		}
-		return best;
+		if (!best) return undefined;
+		const dependency = this.dependency(best);
+		return dependency?.kind === "range" ? { leaf: best, check: dependency.check } : undefined;
 	}
 }

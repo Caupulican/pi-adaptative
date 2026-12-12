@@ -254,7 +254,7 @@
        * Get display text for tree node (returns HTML string).
        */
       function getTreeNodeDisplayHtml(entry, label) {
-        const normalize = s => s.replace(/[\n\t]/g, ' ').trim();
+        const preview = s => escapeHtml(truncate(s.replace(/[\n\t]/g, ' ').trim()));
         const labelHtml = label ? `<span class="tree-label">[${escapeHtml(label)}]</span> ` : '';
 
         switch (entry.type) {
@@ -266,17 +266,16 @@
               if (skillBlock) {
                 let treeHtml = labelHtml + `<span class="tree-role-skill">skill:</span> ${escapeHtml(skillBlock.name)}`;
                 if (skillBlock.userMessage) {
-                  treeHtml += ` · <span class="tree-role-user">user:</span> ${escapeHtml(truncate(normalize(skillBlock.userMessage)))}`;
+                  treeHtml += ` · <span class="tree-role-user">user:</span> ${preview(skillBlock.userMessage)}`;
                 }
                 return treeHtml;
               }
-              const content = truncate(normalize(rawContent));
-              return labelHtml + `<span class="tree-role-user">user:</span> ${escapeHtml(content)}`;
+              return labelHtml + `<span class="tree-role-user">user:</span> ${preview(rawContent)}`;
             }
             if (msg.role === 'assistant') {
-              const textContent = truncate(normalize(extractTextContent(msg.content)));
+              const textContent = preview(extractTextContent(msg.content));
               if (textContent) {
-                return labelHtml + `<span class="tree-role-assistant">assistant:</span> ${escapeHtml(textContent)}`;
+                return labelHtml + `<span class="tree-role-assistant">assistant:</span> ${textContent}`;
               }
               if (msg.stopReason === 'aborted') {
                 return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-muted">(aborted)</span>`;
@@ -294,20 +293,18 @@
               return labelHtml + `<span class="tree-role-tool">[${escapeHtml(msg.toolName || 'tool')}]</span>`;
             }
             if (msg.role === 'bashExecution') {
-              const cmd = truncate(normalize(msg.command || ''));
-              return labelHtml + `<span class="tree-role-tool">[bash]:</span> ${escapeHtml(cmd)}`;
+              return labelHtml + `<span class="tree-role-tool">[bash]:</span> ${preview(msg.command || '')}`;
             }
             return labelHtml + `<span class="tree-muted">[${escapeHtml(msg.role)}]</span>`;
           }
           case 'compaction':
             return labelHtml + `<span class="tree-compaction">[compaction: ${Math.round(entry.tokensBefore/1000)}k tokens]</span>`;
           case 'branch_summary': {
-            const summary = truncate(normalize(entry.summary || ''));
-            return labelHtml + `<span class="tree-branch-summary">[branch summary]:</span> ${escapeHtml(summary)}`;
+            return labelHtml + `<span class="tree-branch-summary">[branch summary]:</span> ${preview(entry.summary || '')}`;
           }
           case 'custom_message': {
             const content = extractTextContent(entry.content);
-            return labelHtml + `<span class="tree-custom">[${escapeHtml(entry.customType)}]:</span> ${escapeHtml(truncate(normalize(content)))}`;
+            return labelHtml + `<span class="tree-custom">[${escapeHtml(entry.customType)}]:</span> ${preview(content)}`;
           }
           case 'model_change':
             return labelHtml + `<span class="tree-muted">[model: ${escapeHtml(entry.modelId)}]</span>`;
@@ -469,6 +466,7 @@
       }
 
       function formatExpandableOutput(text, maxLines, lang) {
+        if (!text) return '';
         text = replaceTabs(text);
         const lines = text.split('\n');
         const displayLines = lines.slice(0, maxLines);
@@ -535,6 +533,11 @@
           return textBlocks.map(c => c.text).join('\n');
         };
 
+        const renderSummary = tag => {
+          const output = getResultText().trim();
+          return output ? `<div class="tool-output"><${tag}>${escapeHtml(output)}</${tag}></div>` : '';
+        };
+
         const getResultImages = () => {
           if (!result) return [];
           return result.content.filter(c => c.type === 'image');
@@ -560,10 +563,7 @@
             const command = str(args.command);
             const cmdDisplay = command === null ? invalidArg : escapeHtml(command || '...');
             html += `<div class="tool-command">$ ${cmdDisplay}</div>`;
-            if (result) {
-              const output = getResultText().trim();
-              if (output) html += formatExpandableOutput(output, 5);
-            }
+            html += formatExpandableOutput(getResultText().trim(), 5);
             break;
           }
           case 'read': {
@@ -581,9 +581,8 @@
             html += `<div class="tool-header"><span class="tool-name">read</span> <span class="tool-path">${pathHtml}</span></div>`;
             if (result) {
               html += renderResultImages();
-              const output = getResultText();
               const lang = filePath ? getLanguageFromPath(filePath) : null;
-              if (output) html += formatExpandableOutput(output, 10, lang);
+              html += formatExpandableOutput(getResultText(), 10, lang);
             }
             break;
           }
@@ -604,10 +603,7 @@
               const lang = filePath ? getLanguageFromPath(filePath) : null;
               html += formatExpandableOutput(content, 10, lang);
             }
-            if (result) {
-              const output = getResultText().trim();
-              if (output) html += `<div class="tool-output"><div>${escapeHtml(output)}</div></div>`;
-            }
+            html += renderSummary('div');
             break;
           }
           case 'edit': {
@@ -622,9 +618,8 @@
                 html += `<div class="${cls}">${escapeHtml(replaceTabs(line))}</div>`;
               }
               html += '</div>';
-            } else if (result) {
-              const output = getResultText().trim();
-              if (output) html += `<div class="tool-output"><pre>${escapeHtml(output)}</pre></div>`;
+            } else {
+              html += renderSummary('pre');
             }
             break;
           }
@@ -638,45 +633,31 @@
             }
 
             html += `<div class="tool-header"><span class="tool-name">ls</span> <span class="tool-path">${pathHtml}</span></div>`;
-            if (result) {
-              const output = getResultText().trim();
-              if (output) html += formatExpandableOutput(output, 20);
-            }
+            html += formatExpandableOutput(getResultText().trim(), 20);
             break;
           }
           default: {
             // Check for pre-rendered custom tool HTML
             const rendered = renderedTools?.[call.id];
-            if (rendered?.callHtml || rendered?.resultHtmlCollapsed || rendered?.resultHtmlExpanded) {
-              // Custom tool with pre-rendered HTML from TUI renderer
-              if (rendered.callHtml) {
-                html += `<div class="tool-header ansi-rendered">${rendered.callHtml}</div>`;
-              } else {
-                html += `<div class="tool-header"><span class="tool-name">${escapeHtml(name)}</span></div>`;
-              }
-
-              if (rendered.resultHtmlCollapsed && rendered.resultHtmlExpanded && rendered.resultHtmlCollapsed !== rendered.resultHtmlExpanded) {
-                // Both collapsed and expanded differ - render expandable section
-                html += `<div class="tool-output expandable ansi-rendered" onclick="if(window.getSelection().toString())return;this.classList.toggle('expanded')">
-                  <div class="output-preview">${rendered.resultHtmlCollapsed}</div>
-                  <div class="output-full">${rendered.resultHtmlExpanded}</div>
-                </div>`;
-              } else if (rendered.resultHtmlExpanded) {
-                // Only expanded exists (or collapsed is identical) - show directly
-                html += `<div class="tool-output ansi-rendered">${rendered.resultHtmlExpanded}</div>`;
-              } else if (result) {
-                // No pre-rendered result HTML - fallback to JSON
-                const output = getResultText();
-                if (output) html += formatExpandableOutput(output, 10);
-              }
+            if (rendered?.callHtml) {
+              html += `<div class="tool-header ansi-rendered">${rendered.callHtml}</div>`;
             } else {
-              // Fallback to JSON display (existing behavior)
               html += `<div class="tool-header"><span class="tool-name">${escapeHtml(name)}</span></div>`;
-              html += `<div class="tool-output"><pre>${escapeHtml(JSON.stringify(args, null, 2))}</pre></div>`;
-              if (result) {
-                const output = getResultText();
-                if (output) html += formatExpandableOutput(output, 10);
+              if (!rendered?.resultHtmlCollapsed && !rendered?.resultHtmlExpanded) {
+                html += `<div class="tool-output"><pre>${escapeHtml(JSON.stringify(args, null, 2))}</pre></div>`;
               }
+            }
+            if (rendered?.resultHtmlCollapsed && rendered.resultHtmlExpanded && rendered.resultHtmlCollapsed !== rendered.resultHtmlExpanded) {
+              // Both collapsed and expanded differ - render expandable section
+              html += `<div class="tool-output expandable ansi-rendered" onclick="if(window.getSelection().toString())return;this.classList.toggle('expanded')">
+                <div class="output-preview">${rendered.resultHtmlCollapsed}</div>
+                <div class="output-full">${rendered.resultHtmlExpanded}</div>
+              </div>`;
+            } else if (rendered?.resultHtmlExpanded) {
+              // Only expanded exists (or collapsed is identical) - show directly
+              html += `<div class="tool-output ansi-rendered">${rendered.resultHtmlExpanded}</div>`;
+            } else {
+              html += formatExpandableOutput(getResultText(), 10);
             }
           }
         }

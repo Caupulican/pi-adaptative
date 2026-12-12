@@ -5,14 +5,14 @@
  * It is only intended for CLI use, not browser environments.
  */
 
-import { readBoundedResponseText } from "../../providers/account-request.ts";
+import { isAccountHeaderValue, readBoundedResponseText } from "../../providers/account-request.ts";
 import type { AnthropicOAuthProtocol } from "../../providers/anthropic-compatibility-profile.ts";
 import { resolveAnthropicCompatibility } from "../../providers/anthropic-identity.ts";
 import { anthropicOAuthRequestContext } from "../../providers/anthropic-oauth-headers.ts";
 import { isRecord } from "../value-guards.ts";
 import { startAnthropicCallback } from "./anthropic-callback.ts";
 import { awaitAuthorizationInput } from "./authorization-input.ts";
-import { base64urlEncode, generatePKCE } from "./pkce.ts";
+import { generatePKCE, randomOAuthValue } from "./pkce.ts";
 import { OAuthRefreshRejectedError, type OAuthRefreshRejection } from "./refresh-rejected-error.ts";
 import { createOAuthRequestSignal } from "./request-signal.ts";
 import { parseOAuthTokenCredentials } from "./token-credentials.ts";
@@ -32,7 +32,7 @@ class AnthropicOAuthRequestError extends Error {
 }
 
 function isValidAnthropicAccountId(value: unknown): value is string {
-	return typeof value === "string" && value.length <= 256 && /^[\x21-\x7e]+$/.test(value);
+	return isAccountHeaderValue(value, 256);
 }
 
 function parseAnthropicCredentials(
@@ -241,7 +241,7 @@ export async function loginAnthropic(
 	const protocol = compatibility.oauth;
 	const { verifier, challenge } = await generatePKCE();
 	options.signal?.throwIfAborted();
-	const expectedState = base64urlEncode(crypto.getRandomValues(new Uint8Array(32)));
+	const expectedState = randomOAuthValue();
 	const listener = await startAnthropicCallback(expectedState).catch((error: unknown) => {
 		options.signal?.throwIfAborted();
 		if (!isRecord(error) || typeof error.code !== "string" || error.code === "EMFILE" || error.code === "ENFILE")

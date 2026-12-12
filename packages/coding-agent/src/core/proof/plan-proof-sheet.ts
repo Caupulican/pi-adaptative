@@ -11,8 +11,8 @@
  */
 
 import type { TaskBrief } from "../comms/comms-records.ts";
-import type { JoinResult } from "../plan/joins.ts";
-import { buildProofSheet, type ProofSheetRecord, proofSheetRecord, renderProofSheet } from "./proof-sheet.ts";
+import { type JoinResult, joinStepGaps } from "../plan/joins.ts";
+import { buildProofSheet, type ProofSheetRecord } from "./proof-sheet.ts";
 import { highestProofStakes, type ProofStakesLevel, readProofStakes, recordedStakesReading } from "./proof-stakes.ts";
 
 export interface PlanProofSheetInput {
@@ -30,10 +30,11 @@ export interface PlanProofSheetInput {
 export function buildPlanProofSheet(input: PlanProofSheetInput): { text: string; record: ProofSheetRecord } {
 	const { result } = input;
 	const coverage = Object.entries(result.coverage);
-	const failedSteps = result.members.filter((member) => member.status !== "succeeded");
+	// Current joins already record failed steps as gaps. Older results can lack those lines.
+	const failedSteps = new Set(joinStepGaps(result.members));
 	const inconclusive = [
-		...failedSteps.map((member) => `step ${member.nodeId} ended ${member.status}`),
-		...result.gaps,
+		...failedSteps,
+		...result.gaps.filter((gap) => !failedSteps.has(gap)),
 		...result.conflicts.map(
 			(conflict) => `${conflict.kind} conflict between ${conflict.between.join(" and ")}: ${conflict.detail}`,
 		),
@@ -50,7 +51,7 @@ export function buildPlanProofSheet(input: PlanProofSheetInput): { text: string;
 		}),
 		recordedStakesReading(input.stakes, "a step of this plan"),
 	]);
-	const sheet = buildProofSheet({
+	return buildProofSheet({
 		subject: {
 			kind: "plan",
 			id: input.nodeId ? `${input.planId}/${input.nodeId}` : input.planId,
@@ -69,6 +70,4 @@ export function buildPlanProofSheet(input: PlanProofSheetInput): { text: string;
 		sourceRefs: [result.artifact],
 		fileChecksElsewhere: "Checks of the changed files are on each step's own result.",
 	});
-	const text = renderProofSheet(sheet);
-	return { text, record: proofSheetRecord(sheet, text) };
 }

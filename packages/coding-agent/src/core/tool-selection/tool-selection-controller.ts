@@ -1,9 +1,15 @@
 import { performance } from "node:perf_hooks";
 import type { WorkerToolSelection } from "../delegation/worker-attempt-executor.ts";
 import {
+	candidateFromStats,
 	decideExpectedUtility,
 	type ExpectedUtilityCandidate,
-	type ToolSelectionDecision,
+	INTENT_CLASSES,
+	INTENT_WORDS,
+	MAX_RANKED_TOOLS,
+	type ToolPerformanceKey,
+	type ToolPerformanceStats,
+	type ToolSelectionIntentClass,
 } from "./expected-utility.ts";
 import {
 	evaluateToolPromotion,
@@ -11,14 +17,7 @@ import {
 	renderedToolSelectionHintIntents,
 	type ToolSelectionHint,
 } from "./promotion.ts";
-import type {
-	ToolExecutionObservation,
-	ToolPerformanceKey,
-	ToolPerformanceStats,
-	ToolPerformanceStore,
-	ToolSelectionIntentClass,
-	ToolSelectionObservation,
-} from "./tool-performance-store.ts";
+import type { ToolExecutionObservation, ToolPerformanceStore } from "./tool-performance-store.ts";
 import { ToolPhaseTimings } from "./tool-phase-timing.ts";
 
 export interface ToolSelectionTool {
@@ -47,12 +46,10 @@ export interface ToolSelectionControllerDeps {
 }
 
 export interface ToolSelectionPendingObservation {
-	id: string;
 	key: ToolPerformanceKey;
-	firstTool: boolean;
 	startedAt: number;
 	inputTokenEstimate?: number;
-	selection: Omit<ToolSelectionObservation, "at" | "modelRef" | "intentClass" | "actualTool" | "succeeded">;
+	selection: ToolExecutionObservation["selection"];
 	/** Was a promotion hint already active for this (model,intent) bucket before this call? */
 	hintActiveAtCallTime: boolean;
 }
@@ -67,26 +64,6 @@ export interface ToolSelectionReportEntry {
 	hintSampleCount: number;
 	hintAgreementRate?: number;
 }
-
-const INTENT_CLASSES: readonly ToolSelectionIntentClass[] = [
-	"read",
-	"search",
-	"execute",
-	"write",
-	"retrieve",
-	"explain",
-	"other",
-];
-
-const INTENT_WORDS: Record<ToolSelectionIntentClass, readonly string[]> = {
-	read: ["read", "cat", "ls", "list", "stat", "head", "tail"],
-	search: ["search", "grep", "find", "glob", "ripgrep", "query"],
-	execute: ["bash", "python", "powershell", "shell", "exec", "run", "process", "command", "script"],
-	write: ["write", "edit", "patch", "apply", "delete", "mkdir", "move", "rename"],
-	retrieve: ["retrieve", "artifact", "recall", "memory", "fetch", "download"],
-	explain: ["explain", "help", "describe", "inspect", "context"],
-	other: [],
-};
 
 function tokenize(value: string): string[] {
 	return value
@@ -196,22 +173,12 @@ function candidateFor(
 	actualTool: string,
 	stats?: ToolPerformanceStats,
 ): ExpectedUtilityCandidate {
-	return {
-		tool: tool.name,
-		value: intentValue(intentClass, classifyToolIntent(tool)),
-		alpha: stats?.alpha ?? 1,
-		beta: stats?.beta ?? 1,
-		sampleCount: stats?.sampleCount ?? 0,
-		latencyMs: stats?.latencyEwmaMs,
-		tokenEstimate:
-			stats?.inputTokenEstimateEwma === undefined && stats?.outputTokenEstimateEwma === undefined
-				? undefined
-				: (stats.inputTokenEstimateEwma ?? 0) + (stats.outputTokenEstimateEwma ?? 0),
-		riskCost: tool.riskCost,
-		contextCost: tool.contextCost,
-		deterministicMatch: tool.name === actualTool && tool.pathValidated !== false,
-		automaticEligible: tool.name === actualTool && tool.pathValidated !== false,
-	};
+	const candidate = candidateFromStats(tool.name, intentValue(intentClass, classifyToolIntent(tool)), stats);
+	candidate.riskCost = tool.riskCost;
+	candidate.contextCost = tool.contextCost;
+	candidate.deterministicMatch = tool.name === actualTool && tool.pathValidated !== false;
+	candidate.automaticEligible = candidate.deterministicMatch;
+	return candidate;
 }
 
 export function recoveryToolsForFailedTool(failedTool: string): readonly string[] {
@@ -288,7 +255,7 @@ export class ToolSelectionController {
 		this.requestHints = {
 			requestId,
 			modelRef,
-			intents: renderedToolSelectionHintIntents(systemPrompt, INTENT_CLASSES),
+			intents: renderedToolSelectionHintIntents(systemPrompt),
 		};
 	}
 
@@ -307,7 +274,7 @@ export class ToolSelectionController {
 			pathValidated: true,
 		};
 		const intentClass = classifyToolIntent(actualTool);
-		const intentStats = this.deps.store.getStatsForIntent(modelRef, intentClass);
+		const intentStats = this.deps.store.getStatsForModel(modelRef, intentClass);
 		const statsByTool = new Map(intentStats.map((stats) => [stats.tool, stats]));
 		const recoveryBoost = this.recoveryBoost;
 		const candidates = activeTools.map((tool) => {
@@ -331,8 +298,8 @@ export class ToolSelectionController {
 			contextCost: 0,
 		});
 		const decision = decideExpectedUtility(candidates);
-		const firstTool = this.firstToolInTurn;
-		const selection = this.selectionSnapshot(decision, firstTool);
+		// Keep only the leading candidates pending. The store projects their durable fields once on admission.
+		decision.ranked.length = Math.min(decision.ranked.length, MAX_RANKED_TOOLS);
 		// Eligibility may have changed since the prompt was built. Credit only the captured request,
 		// never a newly eligible hint that the model has not received. Foreground requests are serial;
 		// completed calls retain their own captured bit even after a later snapshot replaces this one.
@@ -344,12 +311,10 @@ export class ToolSelectionController {
 		const selectionCompletedAt = performance.now();
 		this.timings.record("selection", selectionCompletedAt - selectionStartedAt);
 		const pending: ToolSelectionPendingObservation = {
-			id: toolCallId,
 			key: modelToolKey(modelRef, intentClass, toolName),
-			firstTool: this.firstToolInTurn,
 			startedAt: selectionCompletedAt,
 			inputTokenEstimate: estimateTokens(args),
-			selection,
+			selection: { ...decision, firstTool: this.firstToolInTurn },
 			hintActiveAtCallTime,
 		};
 		this.firstToolInTurn = false;
@@ -470,25 +435,6 @@ export class ToolSelectionController {
 						? agreement.hintActiveAgreementCount / agreement.hintActiveSampleCount
 						: undefined,
 			}));
-	}
-
-	private selectionSnapshot(
-		decision: ToolSelectionDecision,
-		firstTool: boolean,
-	): ToolSelectionPendingObservation["selection"] {
-		return {
-			firstTool,
-			disposition: decision.disposition,
-			recommendation: decision.recommendation,
-			shortlist: decision.shortlist,
-			entropy: decision.entropy,
-			margin: decision.margin,
-			ranked: decision.ranked.map((candidate) => ({
-				tool: candidate.tool,
-				utility: candidate.utility,
-				probability: candidate.probability,
-			})),
-		};
 	}
 }
 

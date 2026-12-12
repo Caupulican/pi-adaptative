@@ -1,19 +1,19 @@
 /**
  * Calendar schedules: a five-field cron rule evaluated in one IANA time zone.
  *
- * Pure and dependency-free. Wall-clock iteration runs on UTC day numbers; only matching
+ * Pure. Wall-clock iteration runs on UTC day numbers; only matching
  * slots consult the zone through Intl. Every wall slot maps to at most one instant and the
  * mapping is monotonic: a repeated wall time (the offset falls back) runs once at its earliest
  * instant, a skipped wall time (the offset springs forward) runs at the transition instant, and
  * slots that collapse onto one instant run once.
  */
 
+import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
+
 const SECOND_MS = 1_000;
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
-/** ECMAScript time value bound; the zone formatter rejects instants beyond it. */
-const MAX_TIME_VALUE_MS = 8_640_000_000_000_000;
 /**
  * Bracket for repeated wall hours. Backward offset changes since 1970 are at most three hours (Antarctica/Casey went
  * from +11 to +08); a larger one leaves the backward walk at its known slot, which stays correct.
@@ -178,7 +178,7 @@ function parseField(text: string, min: number, max: number, label: string): numb
 	return [...values].sort((left, right) => left - right);
 }
 
-function zoneFormat(value: unknown): Intl.DateTimeFormat {
+export function zoneFormat(value: unknown): Intl.DateTimeFormat {
 	if (!isCalendarTimeZoneName(value))
 		throw new TypeError("Calendar time zone must be an IANA zone name such as Europe/Lisbon.");
 	const cached = zoneFormats.get(value);
@@ -257,7 +257,7 @@ function* wallSlots(cron: CompiledCron, fromWall: number, direction: 1 | -1, day
 	for (let step = 0; step <= days; step++) {
 		const day = firstDay + direction * step;
 		const dayStart = day * DAY_MS;
-		if (dayStart < -MAX_TIME_VALUE_MS + 2 * DAY_MS || dayStart > MAX_TIME_VALUE_MS - 2 * DAY_MS) return;
+		if (dayStart < -MAX_DATE_EPOCH_MS + 2 * DAY_MS || dayStart > MAX_DATE_EPOCH_MS - 2 * DAY_MS) return;
 		if (!dayMatches(cron, day)) continue;
 		const hours = direction === 1 ? cron.hours : [...cron.hours].reverse();
 		const minutes = direction === 1 ? cron.minutes : [...cron.minutes].reverse();

@@ -3,7 +3,7 @@
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { assistantToolCalls, DEFAULT_SESSIONS_DIR, escapeHtml, formatReportDay as formatDay, median, parseSessionStatsArgs, REPORT_TIME_ZONE, runMain, scanSessionJsonl } from "./session-stats-common.mjs";
+import { assistantRecordIdentity, assistantToolCalls, DEFAULT_SESSIONS_DIR, printSessionReportHtml, formatReportDay as formatDay, median, parseSessionStatsArgs, REPORT_TIME_ZONE, resolveAutoSinceMs, runMain, scanSessionJsonl, sessionScanHeaderLines } from "./session-stats-common.mjs";
 
 const MODELS_GENERATED_PATH = path.join(process.cwd(), "packages/ai/src/models.generated.ts");
 const MODELS_CONFIG_PATH = path.join(homedir(), ".pi/agent/models.json");
@@ -15,8 +15,7 @@ function parseArgs(argv) {
 }
 
 function parseContextStatsArg(arg, index, argv, options) {
-	if (arg === "--model") options.modelFilter = argv[++index];
-	else if (arg === "--model-prefix") options.modelPrefixes.push(argv[++index]);
+	if (arg === "--model-prefix") options.modelPrefixes.push(argv[++index]);
 	else if (arg === "--bash-contains") options.bashContains.push(argv[++index]);
 	else if (arg === "--git-commit-or-push") options.bashContains.push("git commit", "git push");
 	else if (arg === "--cwd") options.cwd = argv[++index];
@@ -170,9 +169,7 @@ async function scanSessions(sessionsDir, sinceMs, contextWindows, cwdFilter) {
 			if (message.role === "user") session.userMessages++;
 			if (message.role !== "assistant") return;
 			session.assistantMessages++;
-			const provider = typeof message.provider === "string" ? message.provider : "[unknown]";
-			const model = typeof message.model === "string" ? message.model : "[unknown]";
-			session.providerModel = `${provider}/${model}`;
+			session.providerModel = assistantRecordIdentity(entry, message).providerModel;
 			const contextWindow = windows.get(session.providerModel) ?? null;
 			if (contextWindow !== null) session.contextWindow = contextWindow;
 			const tokens = contextTokens(message.usage);
@@ -197,13 +194,8 @@ async function scanSessions(sessionsDir, sinceMs, contextWindows, cwdFilter) {
 	return { sessions, meta };
 }
 
-function summarizeGroups(sessions, keyFn) {
-	const groups = new Map();
-	for (const session of sessions) {
-		const key = keyFn(session);
-		if (!groups.has(key)) groups.set(key, []);
-		groups.get(key).push(session);
-	}
+function summarizeDays(sessions) {
+	const groups = Map.groupBy(sessions, (session) => formatDay(session.startMs));
 	return [...groups.entries()].map(([key, group]) => summarizeSessionGroup(key, group)).sort((a, b) => a.key.localeCompare(b.key));
 }
 
@@ -249,19 +241,16 @@ function buildSummary(sessions, meta, options) {
 		}
 		return true;
 	});
+	const sessionsByModel = Map.groupBy(filtered, (session) => session.providerModel);
+	const byModel = [...sessionsByModel].map(([key, group]) => summarizeSessionGroup(key, group))
+		.sort((a, b) => b.sessions - a.sessions || a.key.localeCompare(b.key));
 	return {
 		filters: { model: options.modelFilter ?? null, modelPrefixes: options.modelPrefixes, bashContains: options.bashContains, cwd: options.cwd ? path.resolve(options.cwd) : null },
 		scan: { ...meta, timezone: REPORT_TIME_ZONE },
 		totals: summarizeSessionGroup("total", filtered),
-		byDay: summarizeGroups(filtered, (session) => formatDay(session.startMs)),
-		byModel: summarizeGroups(filtered, (session) => session.providerModel).sort((a, b) => b.sessions - a.sessions || a.key.localeCompare(b.key)),
-		byModelDay: summarizeGroups(filtered, (session) => session.providerModel).sort((a, b) => b.sessions - a.sessions || a.key.localeCompare(b.key)).map((model) => ({
-			...model,
-			byDay: summarizeGroups(
-				filtered.filter((session) => session.providerModel === model.key),
-				(session) => formatDay(session.startMs)
-			),
-		})),
+		byDay: summarizeDays(filtered),
+		byModel,
+		byModelDay: byModel.map((model) => ({ ...model, byDay: summarizeDays(sessionsByModel.get(model.key)) })),
 	};
 }
 
@@ -270,8 +259,7 @@ function lineForGroup(group, indent = "  ") {
 }
 
 function buildTextReport(summary) {
-	const lines = [];
-	lines.push(`Scanned ${formatInt(summary.scan.sessionFilesIncluded)} session files in ${summary.scan.sessionsDir}`);
+	const lines = sessionScanHeaderLines(summary.scan);
 	lines.push(`Report timezone: ${summary.scan.timezone} (CET/CEST)`);
 	lines.push(`Context window sources: ${summary.scan.contextWindowSources.join(", ") || "none"}`);
 	if (summary.filters.model) lines.push(`Filters: model contains "${summary.filters.model}"`);
@@ -304,32 +292,21 @@ function buildTextReport(summary) {
 	return `${lines.join("\n")}\n`;
 }
 
-function printHtmlReport(summary) {
-	console.log(`<!doctype html>
-<meta charset="utf-8">
-<title>Session context stats</title>
-<style>
-body { margin: 24px; background: #fff; color: #111; }
-pre { font: 13px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; }
-</style>
-<pre>${escapeHtml(buildTextReport(summary))}</pre>`);
-}
-
 async function main() {
 	const options = parseArgs(process.argv.slice(2));
 	if (options.help) {
 		printHelp();
 		return;
 	}
-	const sinceMs = options.since ? Date.parse(options.since) : null;
-	if (options.since && !Number.isFinite(sinceMs)) throw new Error(`Invalid --since value: ${options.since}`);
+	// Context reports have no automatic cutoff. An explicit --since still applies with --all-sessions.
+	const since = await resolveAutoSinceMs({ since: options.since });
 	const contextWindows = await loadContextWindows();
 	const cwdFilter = options.cwd ? path.resolve(options.cwd) : undefined;
-	const { sessions, meta } = await scanSessions(path.resolve(options.sessionsDir), sinceMs, contextWindows, cwdFilter);
+	const { sessions, meta } = await scanSessions(path.resolve(options.sessionsDir), since?.ms ?? null, contextWindows, cwdFilter);
 	const summary = buildSummary(sessions, { ...meta, contextWindowSources: contextWindows.sources }, options);
 	if (options.json) console.log(JSON.stringify(summary, null, 2));
 	else if (options.text) console.log(buildTextReport(summary));
-	else printHtmlReport(summary);
+	else printSessionReportHtml("Session context stats", buildTextReport(summary));
 }
 
 runMain(main);

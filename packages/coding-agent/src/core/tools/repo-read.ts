@@ -6,7 +6,7 @@ import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } fr
 import type { Theme } from "../../presentation/theme-model.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { isPathWithinScope } from "../autonomy/path-scope.ts";
-import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import type { ToolDefinition } from "../extensions/types.ts";
 import { withoutHarnessLaunchEnv } from "../harness-environment.ts";
 import { executeBoundedRepoRead } from "./bounded-repo-read.ts";
 import { reduceToolOutput } from "./output-reduction.ts";
@@ -610,15 +610,7 @@ export function createRepoReadToolDefinition(
 		renderCall(args, theme, context) {
 			return renderTextComponent(context.lastComponent, formatRepoReadCall(args, theme));
 		},
-		renderResult(result, renderOptions: ToolRenderResultOptions, theme, context) {
-			return renderCollapsedTextResult(
-				result as { content: Array<{ type: string; text?: string }>; details?: RepoReadToolDetails },
-				renderOptions,
-				theme,
-				context,
-				repoReadWarnings,
-			);
-		},
+		renderResult: renderCollapsedTextResult(repoReadWarnings),
 	};
 }
 

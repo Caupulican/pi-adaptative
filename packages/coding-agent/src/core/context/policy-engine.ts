@@ -27,7 +27,10 @@ function pushUnique(codes: PolicyHardConstraintCode[], code: PolicyHardConstrain
  */
 export function evaluateHardConstraints(
 	action: PolicyAction,
-	features: PolicyFeatures,
+	features: Pick<
+		PolicyFeatures,
+		"isPinned" | "isOpenRequirement" | "isLatestFailure" | "isCurrentDiff" | "isDecisionBearing" | "taskRisk"
+	>,
 	flags: HardConstraintFlags,
 ): PolicyHardConstraintCode[] {
 	const codes: PolicyHardConstraintCode[] = [];

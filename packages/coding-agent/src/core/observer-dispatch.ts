@@ -27,4 +27,24 @@ export class IndependentObserverSet<Listener> {
 			}
 		}
 	}
+
+	/** Advisory listeners may throw or reject. Neither can block the operation being observed. */
+	notifyDetached(invoke: (listener: Listener) => unknown): void {
+		const ignore = () => {};
+		this.notify((listener) => {
+			void Promise.resolve(invoke(listener)).catch(ignore);
+		}, ignore);
+	}
+}
+
+/** A failed activity signal must never change the outcome or retry policy of the operation it reports. */
+export function notifyActivity(
+	listener: (() => void) | undefined,
+	report: (message: string, error: unknown) => void,
+): void {
+	try {
+		listener?.();
+	} catch (error) {
+		report("Background activity observer failed.", error);
+	}
 }

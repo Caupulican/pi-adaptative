@@ -1,5 +1,5 @@
 import { sleepAbortable } from "../reliability/retry.ts";
-import type { TimerPort } from "../timer-port.ts";
+import { blockingSleepMs, type TimerPort } from "../timer-port.ts";
 
 /**
  * Windows Defender and the Search indexer open a freshly written file without FILE_SHARE_DELETE.
@@ -23,10 +23,6 @@ export function isTransientFsShareError(err: unknown): boolean {
 
 export function isTransientWin32FsError(err: unknown): boolean {
 	return process.platform === "win32" && isTransientFsShareError(err);
-}
-
-function sleepMs(ms: number): void {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 export interface Win32TransientRetryOptions {
@@ -88,7 +84,7 @@ export function retryTransientWin32Sync(
 		} catch (err) {
 			if (!isTransientWin32FsError(err) || attempt === attempts) throw err;
 			const backoffMs = Math.min(WIN32_TRANSIENT_RETRY_MIN_MS * 2 ** attempt, maxMs);
-			sleepMs(backoffMs);
+			blockingSleepMs(backoffMs);
 		}
 	}
 }

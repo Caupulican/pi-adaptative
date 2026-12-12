@@ -1,7 +1,7 @@
 /**
  * Projects bounded text out of message content blocks and out of the latest user prompt and assistant response without rebuilding history.
  */
-import type { AssistantMessage } from "@caupulican/pi-ai";
+import type { AssistantMessage, ImageContent, TextContent } from "@caupulican/pi-ai";
 import { assistantResultText } from "../../kernel/assistant-answer.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import {
@@ -9,6 +9,15 @@ import {
 	messageHistoryVersion,
 	unchangedMessagePrefix,
 } from "../../kernel/message-revision.ts";
+
+/** Preserve every text block, including empty ones, for exact joined text and wire measurements. */
+export function textBlockParts(content: readonly (TextContent | ImageContent)[]): string[] {
+	const parts: string[] = [];
+	for (const part of content) {
+		if (part.type === "text") parts.push(part.text);
+	}
+	return parts;
+}
 
 export function textContentPrefix(content: string | readonly unknown[], maxChars = Number.POSITIVE_INFINITY): string {
 	if (typeof content === "string") return content.length > maxChars ? content.slice(0, maxChars) : content;

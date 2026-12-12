@@ -10,7 +10,7 @@ import { existsSync } from "node:fs";
 import { arch as osArch, platform } from "node:os";
 import { delimiter, join } from "node:path";
 import { isProcessOwnerRecord, judgeOwner } from "../../kernel/reliability/owner-identity.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import type { LinkSettings } from "./registry.ts";
 import { resolveRepoIdentity } from "./repo-identity.ts";
 
@@ -53,8 +53,6 @@ export interface CapabilityFacts {
 export const MAX_ADVERT_CHECKOUTS = 32;
 export const MAX_ADVERT_MODELS = 32;
 const MAX_ROOM = 64;
-/** A repository identity on the wire. */
-export const REPO_KEY = /^[0-9a-f]{64}$/;
 /** A commit id on the wire (SHA-1 or SHA-256). */
 export const COMMIT_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 /** A provider, model class or architecture word on the wire: lowercase, no spaces, never free text. */
@@ -66,7 +64,7 @@ export function isOneOf<T extends string>(values: readonly T[], value: unknown):
 }
 
 function parseCheckout(value: unknown): CheckoutFact | undefined {
-	if (!isPlainRecord(value) || typeof value.repoKey !== "string" || !REPO_KEY.test(value.repoKey)) return undefined;
+	if (!isPlainRecord(value) || !isSha256Hex(value.repoKey)) return undefined;
 	if (value.headSha !== undefined && (typeof value.headSha !== "string" || !COMMIT_SHA.test(value.headSha)))
 		return undefined;
 	if (typeof value.ready !== "boolean") return undefined;
@@ -109,9 +107,8 @@ export function parseCapabilityFacts(value: unknown): CapabilityFacts | undefine
 	if (!checkouts || !models || !tools || !accepts) return undefined;
 	if (typeof accepts.jobs !== "boolean" || typeof accepts.writes !== "boolean" || typeof accepts.leader !== "boolean")
 		return undefined;
-	if (typeof value.room !== "number" || !Number.isSafeInteger(value.room) || value.room < 0 || value.room > MAX_ROOM)
-		return undefined;
-	if (typeof value.capRev !== "number" || !Number.isSafeInteger(value.capRev) || value.capRev < 0) return undefined;
+	if (!isNonNegativeSafeInteger(value.room) || value.room > MAX_ROOM) return undefined;
+	if (!isNonNegativeSafeInteger(value.capRev)) return undefined;
 	return {
 		os: value.os,
 		arch: value.arch,

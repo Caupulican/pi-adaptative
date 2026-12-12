@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentToolCall, BeforeToolCallResult } from "../../kernel/index.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { checkSoulText, DEFAULT_AGENT_NAME, SOUL_FILE_NAME } from "../agent-identity.ts";
 import { configFile, soulLockFile } from "../agent-paths.ts";
@@ -17,13 +18,13 @@ import {
 	planEditsToNormalizedContent,
 } from "../tools/edit-diff.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { isNonNullObject } from "../util/value-guards.ts";
 import {
 	entryKeepsText,
 	type SoulAuthor,
 	SoulHistory,
 	type SoulHistoryEntry,
 	type SoulReviewer,
-	soulSha256,
 } from "./soul-history.ts";
 import { clearSoulHold, readSoulHold, type SoulHold, type SoulHoldRead, writeSoulHold } from "./soul-hold.ts";
 import { reviewSoulText, type SoulReviewOutcome, soulReviewRefusalReason, soulWriteRejected } from "./soul-review.ts";
@@ -149,10 +150,6 @@ const MAX_CALL_RUN_MS = 60 * 60 * 1000;
 const LOCK_RETRIES = 6;
 /** A verdict made on a revision the file no longer has. */
 const STALE: unique symbol = Symbol("stale soul revision");
-
-function isLockContention(error: unknown): boolean {
-	return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "ELOCKED";
-}
 
 /** The harness cuts a block reason longer than this when it folds the block into a failure record. */
 const MAX_BLOCK_REASON_CHARS = 239;
@@ -506,7 +503,7 @@ export class SoulController {
 		});
 		const toolName = call.name;
 		if (toolName !== "write" && toolName !== "edit") return undefined;
-		if (typeof args !== "object" || args === null) return undefined;
+		if (!isNonNullObject(args)) return undefined;
 		const input = args as Record<string, unknown>;
 		if (typeof input.path !== "string" || !this.isSoulFile(input.path, cwd)) return undefined;
 		// After close nothing is reviewed or held: the call is refused.
@@ -527,7 +524,7 @@ export class SoulController {
 			return this.hold(call, candidate.text, current, "unreviewed", false);
 		if (!engine) return this.refuseUnsupported(candidate.text, SYSTEM_ONE_NO_ENGINE_CAUSE);
 
-		const identity = soulSha256(candidate.text);
+		const identity = sha256Hex(candidate.text);
 		const previous = this.evaluations.get(identity);
 		if (previous && previous.count >= UNSETTLED_EVALUATIONS_PER_CANDIDATE) {
 			this.record(candidate.text, "block");
@@ -1180,7 +1177,7 @@ export class SoulController {
 				{ retries: LOCK_RETRIES },
 			);
 		} catch (error) {
-			if (!isLockContention(error)) throw error;
+			if (!isNonNullObject(error) || error.code !== "ELOCKED") throw error;
 			return { held: false };
 		}
 	}

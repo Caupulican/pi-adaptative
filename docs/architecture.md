@@ -59,6 +59,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/machine-model-liveness.ts` | Liveness over an explored model graph, for the kernel model checker. |
 | `kernel/machine-model.ts` | The vocabulary of the kernel model checker. |
 | `kernel/machine-spec.ts` | A declared state machine and an observer of it. |
+| `kernel/message-data.ts` | Detach ordinary message containers without invoking accessors. |
 | `kernel/message-revision.ts` | Version evidence for owned transcript arrays and immutable request rows. |
 | `kernel/messages.ts` | Custom message types and transformers for the agent kernel. |
 | `kernel/node.ts` | (no header comment) |
@@ -66,6 +67,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/outbox-model.ts` | Finite model of the durable outbox claim-effect-settle protocol. |
 | `kernel/outbox.ts` | Record-before-effect: a durable claim, then the effect, then a durable settle. |
 | `kernel/owner-input-stamp.ts` | Stamps an agent message with the identity of the owner input it carries as a non-enumerable symbol property, and reads that identity back. |
+| `kernel/path-alias-legend.ts` | Canonical model-facing path-alias delta and cumulative frame rendering. |
 | `kernel/prefix-fold.ts` | Folds over conversation arrays that resume where they stopped. |
 | `kernel/provider-message-projection.ts` | Retains accepted per-message provider conversion within a single request scope. |
 | `kernel/provider-request-estimator.ts` | (no header comment) |
@@ -122,7 +124,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/session/session-listing.ts` | Session discovery and listing: the most recent session lookup, bounded-concurrency session info loading, and the per-directory session file listing. |
 | `kernel/session/session-manager-types.ts` | Public record types of the session transcript: the header and entry file union, the context and tree views, session info, and persisted-entry events and listeners. |
 | `kernel/session/session-manager.ts` | (no header comment) |
-| `kernel/session/session-message-batch.ts` | Prepares a bounded mixed message batch without changing the session tree. |
+| `kernel/session/session-message-batch.ts` | Constructs single and batched message entries without changing the session tree. |
 | `kernel/session/session-payload-retention.ts` | Hot/cold ownership for persisted message payloads and the monotonic settled-history scan. |
 | `kernel/session/session-retention-index.ts` | What a home's session tombstones (`deletions/<session-key>.json`, `session-bundle-lifecycle.ts`) record beside their schema-3 marker, in files of their own, so a build that reads only the marker reads every tombstone as before: - `<session-key>.removing`: the retention's remover may have begun removing the bundle. |
 | `kernel/session/session-tree.ts` | Walks session entry ancestry from a leaf to the root with parent-cycle detection and collects the active branch ending at a leaf. |
@@ -139,6 +141,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/storage/faultable-fs.ts` | Injection seam for the narrow set of synchronous mutating filesystem operations that durable stores actually issue on their write path (`mkdirSync`, `writeFileSync`, `renameSync`, `unlinkSync`). |
 | `kernel/storage/paths.ts` | (no header comment) |
 | `kernel/storage/positioned-file.ts` | Reads and writes exact byte ranges of a file handle at a position, never treating a short transfer as complete and honoring abort signals and deadlines. |
+| `kernel/storage/realpath.ts` | Resolve local paths through the last existing ancestor, including dangling links. |
 | `kernel/storage/win32-transient-fs.ts` | (no header comment) |
 | `kernel/tagged-view.ts` | Value primitives of the tagged model views the host renders from its records (the tool-failure ledger, the host injections in `core/comms/host-injection-records.ts`). |
 | `kernel/timer-port.ts` | The clock and timers of a recovery, retry or watchdog alarm. |
@@ -166,20 +169,24 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/usage-components.ts` | Captures an actual provider response's usage as an independent usage component and defines the error for a host usage-retention failure. |
 | `kernel/usage.ts` | (no header comment) |
 | `kernel/utils/bounded-value.ts` | One primitive for required, trimmed durable text fields shared across control-plane stores. |
+| `kernel/utils/environment-flags.ts` | Launch flags have a narrower vocabulary than tool switches and npm configuration. |
+| `kernel/utils/error-text.ts` | A thrown value as text, never throwing: a value whose own conversion throws (no usable `toString`) is named by its object tag, and one whose tag also throws (a throwing `Symbol.toStringTag`) by its type. |
 | `kernel/utils/json-traversal.ts` | Iterative JSON serialization order shared by encoding and allocation-free length measurement. |
 | `kernel/utils/json-types.ts` | (no header comment) |
+| `kernel/utils/local-day.ts` | Host-local day shared by prompt caching, fleet spend and session statistics. |
 | `kernel/utils/paths.ts` | Normalizes user and tool path input (tilde, @ prefix, unicode spaces) against a base directory and re-exports the execution path primitives. |
+| `kernel/utils/sha256.ts` | SHA-256 digests for byte sequences, insertion-ordered JSON and domain-separated keys. |
 | `kernel/utils/shell-output.ts` | Sanitize binary output for display/storage. |
 | `kernel/utils/streaming-content.ts` | Append-only text storage that materializes immutable chunks only when a consumer requests a string. |
 | `kernel/utils/strict-canonical-json.ts` | Strict canonical JSON: the one encoder behind identity, signature and dedupe keys built from JSON data. |
 | `kernel/utils/truncate.ts` | Shared truncation utilities for tool outputs. |
-| `kernel/utils/value-guards.ts` | Provides type guards for untrusted values: object and plain records, allowed-key checks, string arrays and non-negative safe integers. |
+| `kernel/utils/value-guards.ts` | Provides type guards for untrusted values: object and plain records, allowed-key checks, string arrays and numeric bounds. |
 | `kernel/uuid.ts` | (no header comment) |
 | `kernel/verification-obligations.ts` | (no header comment) |
 | `kernel/wire-record.ts` | Exact data-only wire shape. |
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 
-145 kernel modules, 87 with a header comment.
+152 kernel modules, 94 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 
@@ -194,7 +201,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `agent-session-guards.ts` | no | Guard handlers the agent loop fires into the session: a runaway stop (a bounded harness guard ended a run) and a tool-validation escalation (repeated identical validation failures). |
 | `agent-session-message-delivery.ts` | no | Delivery of custom and user messages into the session coordinator: a message is steered into a running turn, queued for the next turn, run as a turn of its own, or appended to the transcript, decided under the runtime admission lease. |
 | `agent-session-model-access.ts` | no | Model access for the session coordinator: a model the owner's account refuses or does not offer is replaced for the session or for the routed turn it refused, the request auth a provider call needs is resolved here, and the conversation's talker (the model the owner's messages run on) is adopted, moved and recorded her |
-| `agent-session-runtime.ts` | no | (no header comment) |
+| `agent-session-runtime.ts` | yes | (no header comment) |
 | `agent-session-services.ts` | no | (no header comment) |
 | `agent-session-tool-activation.ts` | no | Active tool set for the session coordinator: the names a caller requests are reduced to what the model's capability admits, resolved to registered tools (with the artifact and path-alias wrappers), and the base system prompt is rebuilt for the set that remains. |
 | `agent-session-work-state.ts` | no | Work state of the session coordinator: derives whether the session is busy, blocked, done or faulted in liveness from its foreground, worker, tool, evaluation and goal owners, runs the watchdog that recovers or blocks an orphaned objective, and holds the wait on running workers. |
@@ -215,14 +222,14 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `human-input-controller.ts` | no | (no header comment) |
 | `live-reload-custody.ts` | no | Publishes live prompt and tool changes through cache custody at a safe foreground boundary. |
 | `local-prefix-warm-controller.ts` | no | Best-effort, preemptible standing-prefix warmup for local and private-network OpenAI-compatible models. |
-| `local-runtime-controller.ts` | no | Local-runtime (Ollama) lifecycle controller. |
+| `local-runtime-controller.ts` | no | Owns session-local runtime processes and model readiness. |
 | `memory-controller.ts` | no | Owns memory and knowledge projections; provider-request context admits and commits each versioned plan. |
-| `model-router-controller.ts` | no | Model-router turn routing: the session's model-selection subsystem — the owner-message route (every owner message is answered by the session model: `talker` once one is chosen, else `direct`; the `opening`, `side_trip` and `toolkit` kinds are no longer produced by {@link routeOwnerMessage}, see its note), the regex rou |
+| `model-router-controller.ts` | no | Selects models for configured tiers, quota fallback and task previews. |
 | `model-selection-controller.ts` | no | User-facing model + thinking-level selection. |
 | `ordinary-work-controller.ts` | no | Branch-local ordinary owner work, anchored by its original user entry and recovered from canonical receipts. |
 | `pending-input-queue-controller.ts` | no | (no header comment) |
 | `profile-filter-controller.ts` | no | Resource-profile tool/extension gating + reload-time profile model re-application. |
-| `prompt-submission-controller.ts` | no | Foreground prompt submission, slash-command and template expansion, queued-submission serialization, routed-turn preflight/postflight, and post-turn recall scoring. |
+| `prompt-submission-controller.ts` | no | Foreground prompt submission, slash-command and template expansion, queued-submission serialization, foreground preflight/postflight, and post-turn recall scoring. |
 | `provider-request-context-controller.ts` | no | (no header comment) |
 | `provider-request-runtime-controller.ts` | no | (no header comment) |
 | `queued-input-persistence-controller.ts` | no | Queued owner-input admission, held-input warnings, durable session-entry persistence and image pinning for undelivered steering/follow-up messages, and resume-time restoration notices. |
@@ -238,5 +245,5 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `tool-gate-controller.ts` | no | Agent tool-call gate: model-router escalation, autonomy gating, extension tool hooks, and the untrusted-content output boundary. |
 | `tool-protocol-controller.ts` | no | (no header comment) |
 
-52 modules, 1 with a test file of the same name.
+52 modules, 2 with a test file of the same name.
 

@@ -29,14 +29,14 @@ import {
 	createApplicableAssistantUsageFinder,
 	estimateTokens,
 	getApplicableAssistantUsageInfo,
+	getEffectiveContextWindow,
 } from "../kernel/compaction/compaction.ts";
 import { TokenBudget } from "../kernel/compaction/token-budget.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { AgentContextPlan, AgentContextWire } from "../kernel/index.ts";
 import { messageContentRevision } from "../kernel/message-revision.ts";
 import { PrefixFold } from "../kernel/prefix-fold.ts";
-import type { CompactionEntry } from "../kernel/session/session-entries.ts";
-import { getLatestCompactionEntry, type SessionManager } from "../kernel/session/session-manager.ts";
+import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { addUsage, createEmptyUsage } from "../kernel/usage.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
@@ -51,6 +51,7 @@ import {
 	BrainCurator,
 	type ContextRelevanceScope,
 	CURATION_RELEVANCE_QUERY_MAX_CHARS,
+	type CurationComplete,
 	type CurationTelemetrySnapshot,
 	contextRelevanceKey,
 	preDigestConversationText,
@@ -68,11 +69,11 @@ import {
 	type ContextAuditReport,
 	runContextAudit,
 } from "./context/context-audit.ts";
+import { emptyContextGcReport } from "./context/context-gc-report.ts";
 import { releaseGcPackedArtifactReferences } from "./context/context-packed-artifact-custody.ts";
 import {
 	buildContextProjection,
 	type ContextProjection,
-	type ContextProjectionOptions,
 	emptyContextProjection,
 } from "./context/context-projection.ts";
 import {
@@ -80,6 +81,7 @@ import {
 	enforcePromptPolicy,
 	type PromptEnforcementContext,
 	type PromptEnforcementReport,
+	rawPromptPolicyResult,
 } from "./context/context-prompt-enforcement.ts";
 import {
 	artifactPolicyItems,
@@ -108,39 +110,29 @@ import {
 	type ContextGcReport,
 	type ContextGcResult,
 	invalidateStoredContextOriginals,
+	type NormalizedContextGcSettings,
 	type SentPrefixRewriteBatch,
 } from "./context-gc.ts";
 import type { ParentExecutionPolicy } from "./delegation/parent-execution-context.ts";
 import { runIsolatedTextCompletion } from "./isolated-text-completion.ts";
 import type { MemoryManager } from "./memory/memory-manager.ts";
 import type { ModelRegistry } from "./model-registry.ts";
-import { resolveCliModel } from "./model-resolver.ts";
-import { evaluateSurfaceFitness } from "./model-router/fitness-gate.ts";
+import { resolveConfiguredModel } from "./model-resolver.ts";
+import { evaluateModelFitness } from "./model-router/fitness-gate.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
 import { HF_TRANSFORMERS_PROVIDER, OLLAMA_PROVIDER } from "./models/local-registration.ts";
+import { formatModelRef } from "./models/model-identity.ts";
 import type { CacheDecisionRow } from "./operator-projection/decision-ledger-store.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "./process-scratch.ts";
 import { ProviderRequestContextController } from "./provider-request-context-controller.ts";
-import { LatestCompactionEntryScan, resolveSessionEntryIndex } from "./session-entry-index.ts";
+import { LatestCompactionEntryScan } from "./session-entry-index.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { reportSpawnedUsage } from "./spawned-usage.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ContextPipelineSettingsSource {
 	getContextCurationSettings(): { enabled: boolean; model?: string; maxJobsPerTurn: number };
-	getContextGcSettings(): {
-		enabled: boolean;
-		preserveRecentMessages: number;
-		packStrideMessages: number;
-		minToolResultChars: number;
-		tools: string[];
-		semanticMemory: {
-			enabled: boolean;
-			preserveRecentPages: number;
-			minChars: number;
-			markers: string[];
-		};
-	};
+	getContextGcSettings(): NormalizedContextGcSettings;
 	getContextPromptEnforcementSettings(): { enabled: boolean; preserveRecentMessages: number; minChars: number };
 }
 
@@ -161,12 +153,9 @@ function degradedFields(error: unknown): { errorClass: string; code: string | un
  * lane, and a lane's reports are its own, never the root's inspection state.
  */
 export interface ContextPolicyLane {
+	readonly sessionId: string;
 	readonly auditHistory: ContextAuditHistory;
 	readonly previews: AcceptedPromptPreviews;
-}
-
-interface ContextProjectionLaneState {
-	latest: ContextProjection | undefined;
 }
 
 /** Token counts depend on the individual message, regardless of its branch or position. */
@@ -313,8 +302,7 @@ export class ContextPipeline {
 	private readonly _sessionToolResultEntries = new SessionToolResultEntries();
 	private readonly _auditHistory = new ContextAuditHistory();
 	private _acceptedPromptPreviews = new AcceptedPromptPreviews();
-	private readonly _contextProjectionLaneStates = new WeakMap<ContextPolicyLane, ContextProjectionLaneState>();
-	/** Each worker conversation's own context-policy lane (`planWorkerRequest`), by its agent id. */
+	/** Each worker conversation's own context-policy lane, keyed like its path aliases. */
 	private readonly _workerContextPolicyLanes = new Map<string, ContextPolicyLane>();
 	private readonly _usageFinder = createApplicableAssistantUsageFinder();
 	private readonly _tokenMemo: TokenMemo = new WeakMap();
@@ -349,14 +337,20 @@ export class ContextPipeline {
 		return this._ephemeralContextRoot;
 	}
 
+	private _activeContextStore(): [root: string, sessionId: string] {
+		return [this._contextStoreRoot(), this.deps.getSessionManager().getSessionId()];
+	}
+
 	private _ensureContextStoreRetention(): ContextStoreRetentionLease {
-		if (!this._contextStoreRetentionLease) {
-			this._contextStoreRetentionLease = acquireContextStoreRetention(
-				this._contextStoreRoot(),
-				this.deps.getSessionManager().getSessionId(),
-			);
-		}
+		this._contextStoreRetentionLease ??= acquireContextStoreRetention(...this._activeContextStore());
 		return this._contextStoreRetentionLease;
+	}
+
+	private _contextStoreDir(kind: "gc" | "artifacts"): string {
+		const lease = this._contextStoreRetentionLease;
+		if (lease) return kind === "gc" ? lease.gcDir : lease.artifactsDir;
+		const [root, sessionId] = this._activeContextStore();
+		return getContextStoreDir(root, kind, sessionId);
 	}
 
 	/**
@@ -365,38 +359,32 @@ export class ContextPipeline {
 	 * records cite while it reads them. A partial failure releases what it took before rethrowing, and
 	 * the next inherited lookup tries again.
 	 */
-	private _ensureInheritedContextStoreRetention(): void {
+	private _inheritedArtifactStores(): ArtifactStore[] {
 		// A lookup already in flight after disposal must not take leases nothing will release.
-		if (this._inheritedContextStoreLeases || this.deps.isDisposed()) return;
+		const acquire = !this.deps.isDisposed();
+		const sessionIds = this.deps.getSessionManager().getSessionLineageIds().slice(1);
+		if (!sessionIds.length) return [];
+		const root = this._contextStoreRoot();
 		const leases: Array<{ release(): void }> = [];
 		try {
-			for (const sessionId of this.deps.getSessionManager().getSessionLineageIds().slice(1)) {
-				const lease = acquireInheritedContextStoreRetention(this._contextStoreRoot(), sessionId);
-				if (lease) leases.push(lease);
-			}
+			const stores = sessionIds.map((sessionId) => {
+				if (acquire) {
+					const lease = acquireInheritedContextStoreRetention(root, sessionId);
+					if (lease) leases.push(lease);
+				}
+				return createFileArtifactStore({ baseDir: getContextStoreDir(root, "artifacts", sessionId) });
+			});
+			this._inheritedContextStoreLeases = leases;
+			return stores;
 		} catch (error) {
 			for (const lease of leases) lease.release();
 			throw error;
 		}
-		this._inheritedContextStoreLeases = leases;
 	}
 
 	/** The session's context-GC store, where packed originals live (`artifact_retrieve context:<key>`). */
 	contextGcStorageDir(): string {
-		return this._contextGcStorageDir();
-	}
-
-	private _contextGcStorageDir(): string {
-		return getContextStoreDir(this._contextStoreRoot(), "gc", this.deps.getSessionManager().getSessionId());
-	}
-
-	private _toolArtifactsDir(): string {
-		return getContextStoreDir(this._contextStoreRoot(), "artifacts", this.deps.getSessionManager().getSessionId());
-	}
-
-	private _indexDir(): string {
-		this._ensureContextStoreRetention();
-		return getContextStoreDir(this._contextStoreRoot(), "index", this.deps.getSessionManager().getSessionId());
+		return this._contextStoreDir("gc");
 	}
 
 	applyPathAliases(messages: AgentMessage[], conversationKey = "foreground"): PathAliasSyncResult {
@@ -404,7 +392,7 @@ export class ContextPipeline {
 		const isActive = () => !this.deps.isDisposed() && this.deps.isPathAliasingEnabled?.() !== false;
 		this._pathAliasRuntime ??= new PathAliasRuntime(
 			() => this.deps.getCwd(),
-			() => join(this._indexDir(), "runtime.sqlite"),
+			() => join(this._ensureContextStoreRetention().indexDir, "runtime.sqlite"),
 			() => this.deps.getTurnIndex(),
 			{ isActive },
 		);
@@ -449,23 +437,14 @@ export class ContextPipeline {
 	getToolArtifactStore(): ArtifactStore {
 		this._toolArtifactStore ??= createLineageArtifactStore(
 			createFileArtifactStore({
-				baseDir: this._toolArtifactsDir(),
-				prepareBaseDir: () =>
-					migrateLegacyContextStores(this._contextStoreRoot(), this.deps.getSessionManager().getSessionId()),
+				baseDir: this._contextStoreDir("artifacts"),
+				prepareBaseDir: () => {
+					// A lease acquired by GC or path aliasing already migrated the session.
+					if (!this._contextStoreRetentionLease) migrateLegacyContextStores(...this._activeContextStore());
+				},
 				acquireBaseDir: () => this._ensureContextStoreRetention().artifactsDir,
 			}),
-			() => {
-				this._ensureInheritedContextStoreRetention();
-				return this.deps
-					.getSessionManager()
-					.getSessionLineageIds()
-					.slice(1)
-					.map((sessionId) =>
-						createFileArtifactStore({
-							baseDir: getContextStoreDir(this._contextStoreRoot(), "artifacts", sessionId),
-						}),
-					);
-			},
+			() => this._inheritedArtifactStores(),
 		);
 		return this._toolArtifactStore;
 	}
@@ -511,34 +490,12 @@ export class ContextPipeline {
 		this._sessionToolResultEntries.reset();
 		if (failures.length) throw new AggregateError(failures, "Context storage cleanup failed");
 	}
-	private _getLatestCompactionEntry(): CompactionEntry | null {
-		const sessionManager = this.deps.getSessionManager();
-		const index = resolveSessionEntryIndex(sessionManager);
-		return index ? this._latestCompactionScan.find(index) : getLatestCompactionEntry(sessionManager.getBranch());
-	}
-
 	private _buildSessionEntryIdLookup(): SessionToolResultEntrySnapshot {
 		return this._sessionToolResultEntries.capture(this.deps.getSessionManager());
 	}
 
 	private _buildContextAuditOptions(): ContextAuditOptions {
 		return { turnIndex: this.deps.getTurnIndex(), artifactStore: this._toolArtifactStore };
-	}
-
-	private _buildContextProjectionOptions(): ContextProjectionOptions {
-		return {
-			turnIndex: this.deps.getTurnIndex(),
-			sessionEntryIdForToolCallId: this._buildSessionEntryIdLookup().resolve,
-		};
-	}
-
-	private _projectionStateForLane(lane: ContextPolicyLane): ContextProjectionLaneState {
-		let state = this._contextProjectionLaneStates.get(lane);
-		if (!state) {
-			state = { latest: undefined };
-			this._contextProjectionLaneStates.set(lane, state);
-		}
-		return state;
 	}
 
 	/**
@@ -550,30 +507,30 @@ export class ContextPipeline {
 		getEdgeGrants: () => readonly EdgeGrantView[],
 	): Promise<AgentContextPlan> {
 		const { agentId, model, compactionTriggerTokens, messages, sentPrefixCount, toolNames, signal, wire } = input;
+		const sessionId = this.deps.getSessionManager().getSessionId();
+		const conversation = `worker:${agentId}`;
 		const lane = {
 			model,
 			compactionTriggerTokens,
 			custody: {
-				conversation: `${this.deps.getSessionManager().getSessionId()}/worker:${agentId}`,
+				conversation: `${sessionId}/${conversation}`,
 				lane: cacheLaneKey(model.api, model.provider, model.id),
 			},
-			conversation: `worker:${agentId}`,
+			conversation,
 		};
-		let contextPolicy = this._workerContextPolicyLanes.get(agentId);
-		if (!contextPolicy) {
-			contextPolicy = { auditHistory: new ContextAuditHistory(), previews: new AcceptedPromptPreviews() };
-			if (!this.deps.isDisposed()) this._workerContextPolicyLanes.set(agentId, contextPolicy);
+		let contextPolicy = this._workerContextPolicyLanes.get(conversation);
+		if (contextPolicy?.sessionId !== sessionId) {
+			contextPolicy = { sessionId, auditHistory: new ContextAuditHistory(), previews: new AcceptedPromptPreviews() };
+			if (!this.deps.isDisposed()) this._workerContextPolicyLanes.set(conversation, contextPolicy);
 		}
 		const canRetrieve = toolNames.includes("artifact_retrieve");
 		return new ProviderRequestContextController({
 			runContextAudit: (history, transients) => this.runContextAudit(history, transients, contextPolicy),
 			runPromptPolicyPlanning: (report) => this.runPromptPolicyPlanning(report, contextPolicy),
-			previewContextProjection: (history) => this.previewContextProjection(history, contextPolicy),
-			commitContextProjection: (projection) => this.commitContextProjection(projection, contextPolicy),
 			runPromptEnforcement: (history, report, context) =>
 				this.runPromptEnforcement(history, report, contextPolicy, { ...context, canRetrieve: () => canRetrieve }),
-			applyContextGc: (history, writePayloads, frozenBelow) =>
-				this.applyContextGc(history, writePayloads, frozenBelow, lane),
+			applyContextGc: (history, writePayloads, frozenBelow, frame) =>
+				this.applyContextGc(history, writePayloads, frozenBelow, lane, frame),
 			applyPathAliases: (history) => this.applyPathAliases(history, lane.conversation),
 			skillDiscovery: input.skillDiscovery,
 			getEdgeGrants,
@@ -582,27 +539,28 @@ export class ContextPipeline {
 
 	/** The session is disposed: no worker conversation plans again, so their context-policy lanes go. */
 	clearWorkerContextPolicyLanes(): void {
-		for (const agentId of this._workerContextPolicyLanes.keys()) {
-			this._pathAliasRuntime?.evictConversation(`worker:${agentId}`);
+		for (const conversation of this._workerContextPolicyLanes.keys()) {
+			this.evictPathAliasConversation(conversation);
 		}
 		this._workerContextPolicyLanes.clear();
 	}
 
 	/** Build a speculative provider-request projection. Publishing is a separate accepted-plan step. */
-	previewContextProjection(messages: readonly AgentMessage[], lane?: ContextPolicyLane): ContextProjection {
-		if (lane) return buildContextProjection(messages, { turnIndex: this.deps.getTurnIndex() });
-		return buildContextProjection(messages, this._buildContextProjectionOptions());
+	previewContextProjection(messages: readonly AgentMessage[]): ContextProjection {
+		return buildContextProjection(messages, {
+			turnIndex: this.deps.getTurnIndex(),
+			sessionEntryIdForToolCallId: this._buildSessionEntryIdLookup().resolve,
+		});
 	}
 
 	/** Publish only the projection belonging to a provider plan that passed its currency gate. */
-	commitContextProjection(projection: ContextProjection, lane?: ContextPolicyLane): void {
-		if (lane) this._projectionStateForLane(lane).latest = projection;
-		else this._latestContextProjection = projection;
+	commitContextProjection(projection: ContextProjection): void {
+		this._latestContextProjection = projection;
 	}
 
 	/** Latest accepted root projection, or a pure full-scan preview for explicit messages. */
 	getContextProjection(messages?: readonly AgentMessage[]): ContextProjection {
-		if (messages) return buildContextProjection(messages, this._buildContextProjectionOptions());
+		if (messages) return this.previewContextProjection(messages);
 		return this._latestContextProjection ?? emptyContextProjection(this.deps.getTurnIndex());
 	}
 
@@ -730,18 +688,21 @@ export class ContextPipeline {
 	): EnforcePromptPolicyResult {
 		const history = lane?.previews ?? this._acceptedPromptPreviews;
 		let scope = "";
+		let result: EnforcePromptPolicyResult;
 		try {
 			const persistedSettings = this.deps.getSettingsManager().getContextPromptEnforcementSettings();
 			if (context && (persistedSettings.enabled || history.started)) {
-				const model = this.deps.getModel();
-				scope = JSON.stringify([
-					this.deps.getSessionManager().getSessionId(),
-					context.modelScope ?? (model && cacheLaneKey(model.api, model.provider, model.id)),
-				]);
+				let modelScope = context.modelScope;
+				if (!lane && modelScope === undefined) {
+					const model = this.deps.getModel();
+					if (model) modelScope = cacheLaneKey(model.api, model.provider, model.id);
+				}
+				scope = JSON.stringify([lane?.sessionId ?? this.deps.getSessionManager().getSessionId(), modelScope]);
 			}
 			const previews = scope ? history.begin(scope) : undefined;
 			// Relevance curation is the head's: a lane's enforcement reads only its own facts.
-			const curationEnabled = !lane && this.deps.getSettingsManager().getContextCurationSettings().enabled;
+			const curationEnabled =
+				persistedSettings.enabled && !lane && this.deps.getSettingsManager().getContextCurationSettings().enabled;
 			const canRetrieve =
 				context?.canRetrieve ?? (() => this.deps.getActiveToolNames().includes("artifact_retrieve"));
 			const settings = {
@@ -750,12 +711,12 @@ export class ContextPipeline {
 				// (auto-activated alongside grep/find), not a default/global tool, so active
 				// tools can differ turn to turn -- see context-prompt-enforcement.ts's doc
 				// comment on why this is checked separately from hasAvailableRetrievalPath.
-				retrievalToolAvailable: canRetrieve(),
+				retrievalToolAvailable: persistedSettings.enabled && canRetrieve(),
 				brainRelevance: curationEnabled
 					? (scope: ContextRelevanceScope) => this._brainCurator.getRelevance(scope)
 					: undefined,
 			};
-			const result = enforcePromptPolicy(
+			result = enforcePromptPolicy(
 				messages,
 				shadowReport,
 				settings,
@@ -767,25 +728,19 @@ export class ContextPipeline {
 						this.deps.getSettingsManager().getContextPromptEnforcementSettings().enabled && canRetrieve(),
 				},
 			);
-			if (!lane) this._latestPromptEnforcementReport = result.report;
-			return result;
 		} catch (error) {
 			harnessLog.warn("context", "prompt enforcement failed; the messages are sent unchanged", () =>
 				degradedFields(error),
 			);
-			const report: PromptEnforcementReport = { turnIndex: this.deps.getTurnIndex(), items: [] };
-			if (!lane) this._latestPromptEnforcementReport = report;
 			// Discard any partial selections made before the failure. Acceptance publishes the raw view.
-			const raw = context && history.started ? history.begin(scope) : undefined;
-			return {
+			result = rawPromptPolicyResult(
 				messages,
-				transientMessages: [],
-				report,
-				isCurrent: raw?.isCurrent ?? (() => true),
-				isDispatchCurrent: raw?.isCurrent,
-				acceptProviderHistory: raw?.accept,
-			};
+				this.deps.getTurnIndex(),
+				context && history.started ? history.begin(scope) : undefined,
+			);
 		}
+		if (!lane) this._latestPromptEnforcementReport = result.report;
+		return result;
 	}
 
 	/**
@@ -825,73 +780,46 @@ export class ContextPipeline {
 		}
 	}
 
-	/**
-	 * Drain gate: settings on, model configured+authed, and the model has PASSED the digest
-	 * fitness probe on THIS host (design: unfit or unprobed models are refused with a visible
-	 * reason, never silently degraded). Fire-and-forget; never throws into a turn.
-	 */
-	/**
-	 * Resolve the curation model IFF every gate passes: setting enabled, model configured,
-	 * resolvable+authed, and digest-fitness-proven on THIS host (canonical "provider/id" ref —
-	 * runModelFitness stores reports under it, while settings.model may be a bare id or pattern).
-	 * Sets _lastCurationSkipReason on refusal; never throws.
-	 */
-	private _effectiveContextWindowFromFitness(model: Model<Api>): number {
-		const registered = model.contextWindow > 0 ? model.contextWindow : Number.POSITIVE_INFINITY;
-		const capacity = FitnessStore.forAgentDir(this.deps.getAgentDir())
-			.getForHost()
-			.find((entry) => entry.model === `${model.provider}/${model.id}`)?.report.capacity?.servedContextWindow;
-		return capacity && capacity > 0 ? Math.min(registered, capacity) : registered;
+	resolveCurationModelIfFit(): Model<Api> | undefined {
+		return this.resolveCuration()?.model;
 	}
 
-	resolveCurationModelIfFit(): Model<Api> | undefined {
+	private resolveCuration() {
 		const settings = this.deps.getSettingsManager().getContextCurationSettings();
-		if (!settings.enabled) {
-			// Never surface a stale refusal reason for a feature the user has since disabled.
-			this._lastCurationSkipReason = undefined;
+		if (!settings.enabled || !settings.model) {
+			this._lastCurationSkipReason = settings.enabled ? "curation_model_unset" : undefined;
 			return undefined;
 		}
-		if (!settings.model) {
-			this._lastCurationSkipReason = "curation_model_unset";
-			return undefined;
-		}
-		const resolved = resolveCliModel({ cliModel: settings.model, modelRegistry: this.deps.getModelRegistry() });
-		if (!resolved.model || !this.deps.getModelRegistry().hasConfiguredAuth(resolved.model)) {
+		const { model } = resolveConfiguredModel(settings.model, this.deps.getModelRegistry());
+		if (!model) {
 			this._lastCurationSkipReason = "curation_model_unresolved";
 			return undefined;
 		}
-		const canonicalRef = `${resolved.model.provider}/${resolved.model.id}`;
-		const fitness = FitnessStore.forAgentDir(this.deps.getAgentDir())
-			.getForHost()
-			.find((entry) => entry.model === canonicalRef);
-		const verdict = evaluateSurfaceFitness("curation", fitness?.report);
+		const fitness = FitnessStore.forAgentDir(this.deps.getAgentDir()).createReportLookup();
+		const verdict = evaluateModelFitness("curation", model, fitness);
 		if (!verdict.fit) {
 			this._lastCurationSkipReason =
 				verdict.reason === "unprobed" ? "curation_model_unprobed" : "curation_model_digest_unfit";
 			return undefined;
 		}
 		this._lastCurationSkipReason = undefined;
-		return resolved.model;
+		return { model, maxJobsPerTurn: settings.maxJobsPerTurn };
 	}
 
 	maybeDrainBrainCuration(recordEntry: CurationEntryWriter): void {
 		try {
 			if (!this._brainCurator.hasWork() || this._brainCurator.isDraining) return;
-			const model = this.resolveCurationModelIfFit();
-			if (!model) return;
-			const foregroundModel = this.deps.getModel();
-			const foregroundIsManagedLocal =
-				foregroundModel?.provider === OLLAMA_PROVIDER || foregroundModel?.provider === HF_TRANSFORMERS_PROVIDER;
-			const curatorIsManagedLocal =
-				model.provider === OLLAMA_PROVIDER || model.provider === HF_TRANSFORMERS_PROVIDER;
-			if (foregroundIsManagedLocal && curatorIsManagedLocal) {
+			const curation = this.resolveCuration();
+			if (!curation) return;
+			const local = (model?: Model<Api>) =>
+				model?.provider === OLLAMA_PROVIDER || model?.provider === HF_TRANSFORMERS_PROVIDER;
+			if (local(this.deps.getModel()) && local(curation.model)) {
 				// Local foreground accuracy/latency wins. A fire-and-forget curator can otherwise reach
 				// a single-parallel server first and make the user's request wait behind sidecar work.
 				this._lastCurationSkipReason = "curation_deferred_for_local_foreground";
 				return;
 			}
-			const settings = this.deps.getSettingsManager().getContextCurationSettings();
-			void this._drainBrainCuration(model, settings.maxJobsPerTurn, recordEntry);
+			void this._drainBrainCuration(curation.model, curation.maxJobsPerTurn, recordEntry);
 		} catch (error) {
 			// curation is a sidecar; it must never disrupt a turn
 			harnessLog.warn("context", "the curation drain gate failed; no drain starts this turn", () =>
@@ -919,7 +847,10 @@ export class ContextPipeline {
 			}
 			this._lastPreDigestSkipReason = undefined;
 			return async (text, signal) => {
-				const effectiveWindow = this._effectiveContextWindowFromFitness(model);
+				const fitness = FitnessStore.forAgentDir(this.deps.getAgentDir()).createReportLookup()(
+					formatModelRef(model),
+				);
+				const effectiveWindow = getEffectiveContextWindow(model, fitness?.capacity?.servedContextWindow);
 				const chunkChars = Number.isFinite(effectiveWindow)
 					? Math.max(1_000, Math.floor((effectiveWindow - 1024) * 4))
 					: undefined;
@@ -927,19 +858,7 @@ export class ContextPipeline {
 					text,
 					signal,
 					chunkChars,
-					complete: ({ systemPrompt, userPrompt, signal: chunkSignal }) =>
-						runIsolatedTextCompletion(this.deps, {
-							systemPrompt,
-							userPrompt,
-							model,
-							thinkingLevel: "off",
-							maxTokens: 512,
-							signal: chunkSignal,
-							cacheRetention: "short",
-							// Stable per-lane synthetic affinity key so repeat pre-digest chunk
-							// calls hit the same cache-warm backend.
-							laneKind: "curation",
-						}),
+					complete: (request) => this.completeCuration(model, request, 512),
 				});
 				if (!this.deps.isDisposed() && result.totalChunks > 0) {
 					recordEntry("brain-curation-predigest", {
@@ -963,6 +882,18 @@ export class ContextPipeline {
 		}
 	}
 
+	/** Drain jobs and compaction chunks share the cache-warm lane and keep their own token limits and deadlines. */
+	private completeCuration(model: Model<Api>, request: Parameters<CurationComplete>[0], maxTokens: number) {
+		return runIsolatedTextCompletion(this.deps, {
+			...request,
+			model,
+			thinkingLevel: "off",
+			maxTokens,
+			cacheRetention: "short",
+			laneKind: "curation",
+		});
+	}
+
 	private async _drainBrainCuration(
 		model: Model<Api>,
 		maxJobs: number,
@@ -974,20 +905,8 @@ export class ContextPipeline {
 			const spentUsage = createEmptyUsage();
 			const results = await this._brainCurator.drain({
 				maxJobs,
-				complete: async ({ systemPrompt, userPrompt, signal }) => {
-					const completion = await runIsolatedTextCompletion(this.deps, {
-						systemPrompt,
-						userPrompt,
-						model,
-						thinkingLevel: "off",
-						maxTokens: 256,
-						signal,
-						// Both curation system prompts are static — the provider can cache the prefix.
-						cacheRetention: "short",
-						// Stable per-lane synthetic affinity key so repeat curation jobs hit the
-						// same cache-warm backend.
-						laneKind: "curation",
-					});
+				complete: async (request) => {
+					const completion = await this.completeCuration(model, request, 256);
 					addUsage(spentUsage, completion.usage);
 					return completion;
 				},
@@ -1083,7 +1002,7 @@ export class ContextPipeline {
 					markers: [...new Set([...settings.semanticMemory.markers, ...providerMarkers])],
 				},
 				cwd: this.deps.getCwd(),
-				storageDir: this._contextGcStorageDir(),
+				storageDir: this.contextGcStorageDir(),
 				acquireStorageDir: () => this._ensureContextStoreRetention().gcDir,
 				// Side effects are deferred into `commit()` below and applied there (or immediately when
 				// `writePayloads`), so ONE pass serves preview, currency check and commit.
@@ -1149,19 +1068,12 @@ export class ContextPipeline {
 				conversation: lane ? lane.conversation : "root",
 				error: error instanceof Error ? error.name : typeof error,
 			}));
-			const report: ContextGcReport = {
-				enabled: false,
-				packedCount: 0,
-				originalTokens: 0,
-				packedTokens: 0,
-				savedTokens: 0,
-				records: [],
-			};
+			const report = emptyContextGcReport(false);
 			let committed = false;
 			const commit = () => {
 				if (committed) return;
 				committed = true;
-				this._latestContextGcReport = report;
+				if (!lane) this._latestContextGcReport = report;
 			};
 			if (writePayloads) commit();
 			return { messages, report, isCurrent: () => true, commit };
@@ -1225,14 +1137,8 @@ export class ContextPipeline {
 		// before this parameter existed.
 		if (messages) return this.applyContextGc(messages, false, 0).report;
 		return (
-			this._latestContextGcReport ?? {
-				enabled: this.deps.getSettingsManager().getContextGcSettings().enabled,
-				packedCount: 0,
-				originalTokens: 0,
-				packedTokens: 0,
-				savedTokens: 0,
-				records: [],
-			}
+			this._latestContextGcReport ??
+			emptyContextGcReport(this.deps.getSettingsManager().getContextGcSettings().enabled)
 		);
 	}
 
@@ -1241,7 +1147,7 @@ export class ContextPipeline {
 			return;
 		}
 
-		const compactionEntry = this._getLatestCompactionEntry();
+		const compactionEntry = this._latestCompactionScan.find(this.deps.getSessionManager()).checkpoint;
 		if (!compactionEntry || usageMessage.timestamp <= new Date(compactionEntry.timestamp).getTime()) return;
 
 		const estimate = this._estimateContextTokens(messages);
@@ -1274,7 +1180,7 @@ export class ContextPipeline {
 		}
 
 		const usageMessage = messages[estimate.lastUsageIndex];
-		const compactionEntry = this._getLatestCompactionEntry();
+		const compactionEntry = this._latestCompactionScan.find(this.deps.getSessionManager()).checkpoint;
 		if (usageMessage?.role !== "assistant" || !compactionEntry) {
 			return estimate.tokens;
 		}

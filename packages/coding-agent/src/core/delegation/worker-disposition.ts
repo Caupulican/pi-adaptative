@@ -1,6 +1,10 @@
 import type { WorkerClaim, WorkerHostVerdict } from "../autonomy/contracts.ts";
 import type { GoalState } from "../goals/goal-state.ts";
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import {
+	type AttemptRuntimeState,
+	type TaskRuntimeProjection,
+	terminalTaskStatus,
+} from "../orchestration/task-runtime-state.ts";
 import type { CommsStateCode } from "../provider-prompt-contracts.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import type { BlockerCode, NextAction } from "./worker-outcome-contract.ts";
@@ -218,8 +222,6 @@ export function deriveClaimOnlyWorkerDisposition(claim: WorkerDispositionClaim |
 	return deriveWorkerDisposition({ claim: claim ? { ...claim, parentReviewRequired: false } : undefined });
 }
 
-const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
-
 /** The attempt a lane's disposition describes: the named one, else the lane's latest. */
 function dispositionAttempt(args: {
 	snapshot: TaskRuntimeProjection | undefined;
@@ -258,7 +260,7 @@ export function deriveWorkerDispositionFacts(args: {
 		for (const other of Object.values(snapshot.tasks)) {
 			if (other.task.taskId === taskState.task.taskId) continue;
 			if (other.task.objectiveId !== taskState.task.objectiveId) continue;
-			if (TERMINAL_TASK_STATUSES.has(other.task.status)) continue;
+			if (terminalTaskStatus(other.task.status)) continue;
 			// A task already dispatched names its profile; one not yet dispatched routes by role.
 			const dispatched = other.attemptIds
 				.map((attemptId) => snapshot.attempts[attemptId]?.dispatch.profileId)
@@ -365,7 +367,7 @@ function verdictList(values: readonly string[]): string {
 }
 
 /** One plain line: `Host verdict: needs_more (covered: a, b; missing: x)`. */
-export function describeWorkerHostVerdict(hostVerdict: WorkerHostVerdict): string {
+function describeWorkerHostVerdict(hostVerdict: WorkerHostVerdict): string {
 	const parts = [
 		hostVerdict.coveredRequirementIds.length > 0
 			? `covered: ${verdictList(hostVerdict.coveredRequirementIds)}`
@@ -411,8 +413,6 @@ export function workerLaneStateCodes(
 	];
 }
 
-export const WORKER_DISPOSITION_ADVICE_NOTE = "The disposition is advice; you decide.";
-
 /** The sentence that follows the disposition; `retire` still needs an idle worker and a clear mailbox. */
 export function workerDispositionGuidance(
 	advised: WorkerDispositionAdvice,
@@ -430,9 +430,15 @@ export function workerDispositionGuidance(
 	}
 }
 
-/** `Recommended disposition: idle - <reason>` */
-export function describeWorkerDisposition(advised: WorkerDispositionAdvice): string {
-	return `Recommended disposition: ${advised.disposition} - ${advised.reason}`;
+export function workerDispositionLines(hostVerdict?: WorkerHostVerdict, advice?: WorkerDispositionAdvice): string[] {
+	const lines = hostVerdict ? [describeWorkerHostVerdict(hostVerdict)] : [];
+	if (advice) {
+		lines.push(
+			`Recommended disposition: ${advice.disposition} - ${advice.reason}`,
+			`The disposition is advice; you decide. Next step: ${workerDispositionGuidance(advice, hostVerdict)}.`,
+		);
+	}
+	return lines;
 }
 
 /** The model-facing projection of a host verdict for a list or status view: bounded, no free text beyond `missing`. */

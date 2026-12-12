@@ -130,8 +130,8 @@ export interface FleetDispatch {
 	delegation?: { objectiveId: string; leaderAttemptId: string };
 	/**
 	 * A plan verify step: the review run's anchor, the first worker result the step checks (`orchestration/plan-review-subjects.ts`),
-	 * and the directory that result was worked in. The review runs there: work done in a worktree lane is not in the shared
-	 * checkout until it lands, and a review that looked in the shared checkout would judge files the work never touched.
+	 * and the checkout to inspect. Review a worker in its lane until landing. A review of the merge needs the session
+	 * checkout containing the combined changes, even when its first subject worked in a separate lane.
 	 * Absent for every other dispatch.
 	 */
 	verification?: {

@@ -8,8 +8,9 @@ import {
 	discoverAntigravityAccount,
 	parseAntigravityModels,
 } from "../antigravity.ts";
+import { asRecord } from "../value-guards.ts";
 import { awaitAuthorizationInput, parseAuthorizationInput } from "./authorization-input.ts";
-import { base64urlEncode, generatePKCE } from "./pkce.ts";
+import { generatePKCE, randomOAuthValue } from "./pkce.ts";
 import { OAuthRefreshRejectedError } from "./refresh-rejected-error.ts";
 import { createOAuthRequestSignal } from "./request-signal.ts";
 import { parseOAuthTokenCredentials } from "./token-credentials.ts";
@@ -27,11 +28,8 @@ type TokenOperation = "exchange" | "refresh";
 function tokenFailure(status: number, raw: string, operation: TokenOperation): Error {
 	let code: string | undefined;
 	try {
-		const body = JSON.parse(raw) as unknown;
-		if (body && typeof body === "object" && !Array.isArray(body)) {
-			const candidate = (body as Record<string, unknown>).error;
-			if (typeof candidate === "string" && /^[a-z_]{1,80}$/.test(candidate)) code = candidate;
-		}
+		const candidate = asRecord(JSON.parse(raw))?.error;
+		if (typeof candidate === "string" && /^[a-z_]{1,80}$/.test(candidate)) code = candidate;
 	} catch {}
 	const message = `Antigravity token ${operation} failed (HTTP ${status}${code ? `, ${code}` : ""})`;
 	if (operation === "refresh" && (status === 401 || code === "invalid_grant")) {
@@ -79,7 +77,7 @@ export const antigravityOAuthProvider: OAuthProviderInterface = {
 		callbacks.signal?.throwIfAborted();
 		const { verifier, challenge } = await generatePKCE();
 		callbacks.signal?.throwIfAborted();
-		const state = base64urlEncode(crypto.getRandomValues(new Uint8Array(16)));
+		const state = randomOAuthValue(16);
 		const params = new URLSearchParams({
 			client_id: CLIENT_ID,
 			redirect_uri: REDIRECT_URI,

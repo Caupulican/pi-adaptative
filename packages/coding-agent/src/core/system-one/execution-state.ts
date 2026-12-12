@@ -1,5 +1,7 @@
-import { createHash } from "node:crypto";
+import { asRecord } from "@caupulican/pi-ai";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { PolicyPackRef } from "../hooks/index.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import { PolicyPackDigestMismatchError } from "./policy-pack.ts";
 import type {
 	AcceptanceCriterion,
@@ -22,8 +24,6 @@ import type {
 	PlanStep,
 	RepoState,
 	SourceRef,
-	ToolEvent,
-	ToolEventStatus,
 	ToolImpact,
 	ValidationDecision,
 	VerificationKind,
@@ -109,125 +109,121 @@ const ALLOWED_WORKER_TURN_KEYS = new Set([
  * Enforces additionalProperties: false, required fields, and enum values.
  */
 export function validateWorkerTurnResult(raw: unknown): WorkerTurnResult {
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+	const turn = asRecord(raw);
+	if (!turn) {
 		throw new TypeError("Worker turn must be a non-null object conforming to worker_turn.schema.json");
 	}
 
-	const obj = raw as Record<string, unknown>;
-
-	for (const key of Object.keys(obj)) {
+	for (const key of Object.keys(turn)) {
 		if (!ALLOWED_WORKER_TURN_KEYS.has(key)) {
 			throw new TypeError(`Worker turn contains forbidden property '${key}' (schema forbids additionalProperties)`);
 		}
 	}
 
-	if (typeof obj.run_id !== "string" || !obj.run_id) {
+	if (typeof turn.run_id !== "string" || !turn.run_id) {
 		throw new TypeError("Worker turn must contain a valid non-empty 'run_id' string");
 	}
-	if (typeof obj.step_id !== "string" || !obj.step_id) {
+	if (typeof turn.step_id !== "string" || !turn.step_id) {
 		throw new TypeError("Worker turn must contain a valid non-empty 'step_id' string");
 	}
-	if (typeof obj.requested_action !== "string" || !VALID_ACTIONS.has(obj.requested_action)) {
+	if (typeof turn.requested_action !== "string" || !VALID_ACTIONS.has(turn.requested_action)) {
 		throw new TypeError(`Worker turn 'requested_action' must be one of: ${[...VALID_ACTIONS].join(", ")}`);
 	}
-	if (typeof obj.completion_candidate !== "boolean") {
+	if (typeof turn.completion_candidate !== "boolean") {
 		throw new TypeError("Worker turn must contain boolean 'completion_candidate'");
 	}
-	if (!Array.isArray(obj.claims)) {
+	if (!Array.isArray(turn.claims)) {
 		throw new TypeError("Worker turn 'claims' must be an array");
 	}
-	if (!Array.isArray(obj.hypothesis_updates)) {
+	if (!Array.isArray(turn.hypothesis_updates)) {
 		throw new TypeError("Worker turn 'hypothesis_updates' must be an array");
 	}
-	if (!Array.isArray(obj.requested_tools)) {
+	if (!Array.isArray(turn.requested_tools)) {
 		throw new TypeError("Worker turn 'requested_tools' must be an array");
 	}
-	if (obj.decision_summary !== undefined && typeof obj.decision_summary !== "string") {
+	if (turn.decision_summary !== undefined && typeof turn.decision_summary !== "string") {
 		throw new TypeError("Worker turn 'decision_summary' must be a string if provided");
 	}
-	if (obj.known_limitations !== undefined) {
-		if (!Array.isArray(obj.known_limitations) || obj.known_limitations.some((x) => typeof x !== "string")) {
+	if (turn.known_limitations !== undefined) {
+		if (!Array.isArray(turn.known_limitations) || turn.known_limitations.some((x) => typeof x !== "string")) {
 			throw new TypeError("Worker turn 'known_limitations' must be an array of strings if provided");
 		}
 	}
 
-	for (let i = 0; i < obj.claims.length; i++) {
-		const c = obj.claims[i];
-		if (typeof c !== "object" || c === null || Array.isArray(c)) {
+	for (let i = 0; i < turn.claims.length; i++) {
+		const claim = turn.claims[i];
+		if (!isRecordObject(claim)) {
 			throw new TypeError(`Claim at index ${i} must be an object`);
 		}
-		const cObj = c as Record<string, unknown>;
-		for (const k of Object.keys(cObj)) {
+		for (const k of Object.keys(claim)) {
 			if (k !== "text" && k !== "materiality" && k !== "evidence_refs") {
 				throw new TypeError(`Claim at index ${i} contains forbidden property '${k}'`);
 			}
 		}
-		if (typeof cObj.text !== "string" || !cObj.text) {
+		if (typeof claim.text !== "string" || !claim.text) {
 			throw new TypeError(`Claim at index ${i} must have a non-empty 'text' string`);
 		}
-		if (typeof cObj.materiality !== "string" || !VALID_MATERIALITIES.has(cObj.materiality)) {
-			throw new TypeError(`Claim at index ${i} has invalid materiality: ${String(cObj.materiality)}`);
+		if (typeof claim.materiality !== "string" || !VALID_MATERIALITIES.has(claim.materiality)) {
+			throw new TypeError(`Claim at index ${i} has invalid materiality: ${String(claim.materiality)}`);
 		}
-		if (!Array.isArray(cObj.evidence_refs) || cObj.evidence_refs.some((r) => typeof r !== "string")) {
+		if (!Array.isArray(claim.evidence_refs) || claim.evidence_refs.some((r) => typeof r !== "string")) {
 			throw new TypeError(`Claim at index ${i} 'evidence_refs' must be an array of string IDs`);
 		}
 	}
 
-	for (let i = 0; i < obj.hypothesis_updates.length; i++) {
-		const h = obj.hypothesis_updates[i];
-		if (typeof h !== "object" || h === null || Array.isArray(h)) {
+	for (let i = 0; i < turn.hypothesis_updates.length; i++) {
+		const update = turn.hypothesis_updates[i];
+		if (!isRecordObject(update)) {
 			throw new TypeError(`Hypothesis update at index ${i} must be an object`);
 		}
-		const hObj = h as Record<string, unknown>;
-		for (const k of Object.keys(hObj)) {
+		for (const k of Object.keys(update)) {
 			if (k !== "hypothesis_id" && k !== "status" && k !== "evidence_refs" && k !== "next_discriminator") {
 				throw new TypeError(`Hypothesis update at index ${i} contains forbidden property '${k}'`);
 			}
 		}
-		if (typeof hObj.hypothesis_id !== "string" || !hObj.hypothesis_id) {
+		if (typeof update.hypothesis_id !== "string" || !update.hypothesis_id) {
 			throw new TypeError(`Hypothesis update at index ${i} must have a non-empty 'hypothesis_id' string`);
 		}
-		if (typeof hObj.status !== "string" || !VALID_HYPOTHESIS_STATUSES.has(hObj.status)) {
-			throw new TypeError(`Hypothesis update at index ${i} has invalid status: ${String(hObj.status)}`);
+		if (typeof update.status !== "string" || !VALID_HYPOTHESIS_STATUSES.has(update.status)) {
+			throw new TypeError(`Hypothesis update at index ${i} has invalid status: ${String(update.status)}`);
 		}
 		if (
-			hObj.evidence_refs !== undefined &&
-			(!Array.isArray(hObj.evidence_refs) || hObj.evidence_refs.some((r) => typeof r !== "string"))
+			update.evidence_refs !== undefined &&
+			(!Array.isArray(update.evidence_refs) || update.evidence_refs.some((r) => typeof r !== "string"))
 		) {
 			throw new TypeError(`Hypothesis update at index ${i} 'evidence_refs' must be an array of strings`);
 		}
 		if (
-			hObj.next_discriminator !== undefined &&
-			hObj.next_discriminator !== null &&
-			typeof hObj.next_discriminator !== "string"
+			update.next_discriminator !== undefined &&
+			update.next_discriminator !== null &&
+			typeof update.next_discriminator !== "string"
 		) {
 			throw new TypeError(`Hypothesis update at index ${i} 'next_discriminator' must be string or null`);
 		}
 	}
 
-	for (let i = 0; i < obj.requested_tools.length; i++) {
-		const t = obj.requested_tools[i];
-		if (typeof t !== "object" || t === null || Array.isArray(t)) {
+	for (let i = 0; i < turn.requested_tools.length; i++) {
+		const tool = turn.requested_tools[i];
+		if (!isRecordObject(tool)) {
 			throw new TypeError(`Requested tool at index ${i} must be an object`);
 		}
-		const tObj = t as Record<string, unknown>;
-		for (const k of Object.keys(tObj)) {
+		for (const k of Object.keys(tool)) {
 			if (k !== "tool" && k !== "intent" && k !== "impact" && k !== "arguments") {
 				throw new TypeError(`Requested tool at index ${i} contains forbidden property '${k}'`);
 			}
 		}
-		if (typeof tObj.tool !== "string" || !tObj.tool) {
+		if (typeof tool.tool !== "string" || !tool.tool) {
 			throw new TypeError(`Requested tool at index ${i} must have a non-empty 'tool' string`);
 		}
-		if (typeof tObj.intent !== "string" || !tObj.intent) {
+		if (typeof tool.intent !== "string" || !tool.intent) {
 			throw new TypeError(`Requested tool at index ${i} must have a non-empty 'intent' string`);
 		}
-		if (typeof tObj.impact !== "string" || !VALID_IMPACTS.has(tObj.impact)) {
-			throw new TypeError(`Requested tool at index ${i} has invalid impact: ${String(tObj.impact)}`);
+		if (typeof tool.impact !== "string" || !VALID_IMPACTS.has(tool.impact)) {
+			throw new TypeError(`Requested tool at index ${i} has invalid impact: ${String(tool.impact)}`);
 		}
 		if (
-			tObj.arguments !== undefined &&
-			(typeof tObj.arguments !== "object" || tObj.arguments === null || Array.isArray(tObj.arguments))
+			tool.arguments !== undefined &&
+			(typeof tool.arguments !== "object" || tool.arguments === null || Array.isArray(tool.arguments))
 		) {
 			throw new TypeError(`Requested tool at index ${i} 'arguments' must be an object if provided`);
 		}
@@ -474,10 +470,10 @@ export class ExecutionStore {
 		const id = `OBS-${this.observationCounter}`;
 		let contentHash = input.source.content_hash;
 		if (!contentHash && input.source.content !== undefined) {
-			contentHash = createHash("sha256").update(input.source.content).digest("hex");
+			contentHash = sha256Hex(input.source.content);
 		}
 		if (!contentHash) {
-			contentHash = createHash("sha256").update(input.text).digest("hex");
+			contentHash = sha256Hex(input.text);
 		}
 
 		const source: SourceRef = {
@@ -593,71 +589,32 @@ export class ExecutionStore {
 		this.state.updated_at = new Date().toISOString();
 	}
 
-	/**
-	 * Record requested tool execution and persist hashes.
-	 * R-041: Every tool action MUST persist intent, impact class, status, input hash, output hash, produced observation refs.
-	 */
-	recordToolEvent(input: {
-		tool: string;
-		intent: string;
-		impact: ToolImpact;
-		status: ToolEvent["status"];
-		input_payload?: unknown;
-		output_payload?: unknown;
-		observation_ids?: string[];
-		call_id?: string;
-		reason?: string;
-	}): ToolEvent {
-		this.toolEventCounter++;
-		const id = `TE-${this.toolEventCounter}`;
-		const input_hash =
-			input.input_payload !== undefined
-				? createHash("sha256").update(JSON.stringify(input.input_payload)).digest("hex")
-				: null;
-		const output_hash =
-			input.output_payload !== undefined
-				? createHash("sha256").update(JSON.stringify(input.output_payload)).digest("hex")
-				: null;
-
-		const event: ToolEvent = {
-			id,
+	/** R-041. Admission records intent once. Only the matching execution can add its outcome. */
+	recordToolCall(input: { tool: string; args?: unknown; impact: ToolImpact; call_id: string }): void {
+		const timestamp = new Date().toISOString();
+		this.state.tool_events.push({
+			id: `TE-${++this.toolEventCounter}`,
 			tool: input.tool,
-			intent: input.intent,
+			intent: describeToolCall(input.tool, input.args),
 			impact: input.impact,
-			status: input.status,
-			timestamp: new Date().toISOString(),
-			input_hash,
-			output_hash,
-			observation_ids: input.observation_ids ?? [],
-			...(input.call_id ? { call_id: input.call_id } : {}),
-			...(input.reason ? { reason: input.reason } : {}),
-		};
-
-		this.state.tool_events.push(event);
-		this.state.updated_at = new Date().toISOString();
-		return event;
+			status: "allowed",
+			timestamp,
+			input_hash: input.args === undefined ? null : sha256Json(input.args),
+			output_hash: null,
+			observation_ids: [],
+			call_id: input.call_id,
+		});
+		this.state.updated_at = timestamp;
 	}
 
-	/** Update the matching tool event's terminal status after execution. */
-	updateToolEvent(
-		match: { id?: string; call_id?: string },
-		patch: { status: ToolEventStatus; output_payload?: unknown; reason?: string; observation_ids?: string[] },
-	): ToolEvent | undefined {
-		const event = [...this.state.tool_events].reverse().find((candidate) => {
-			if (match.id && candidate.id === match.id) return true;
-			if (match.call_id && candidate.call_id === match.call_id) return true;
-			return false;
-		});
-		if (!event) return undefined;
-		event.status = patch.status;
+	recordToolTerminal(input: { call_id: string; succeeded: boolean; output?: unknown; aborted?: boolean }): void {
+		if (!input.call_id) return;
+		const event = this.state.tool_events.findLast((candidate) => candidate.call_id === input.call_id);
+		if (!event) return;
+		event.status = input.aborted ? "aborted" : input.succeeded ? "succeeded" : "failed";
 		event.timestamp = new Date().toISOString();
-		if (patch.reason !== undefined) event.reason = patch.reason;
-		if (patch.observation_ids) event.observation_ids = patch.observation_ids;
-		if (patch.output_payload !== undefined) {
-			event.output_hash = createHash("sha256").update(JSON.stringify(patch.output_payload)).digest("hex");
-		}
-		this.state.updated_at = new Date().toISOString();
-		return event;
+		if (input.output !== undefined) event.output_hash = sha256Json(input.output);
+		this.state.updated_at = event.timestamp;
 	}
 
 	/**
@@ -679,7 +636,7 @@ export class ExecutionStore {
 		const id = `CHG-${this.changeCounter}`;
 		let diff_hash = input.diff_hash ?? null;
 		if (!diff_hash && input.diff_content) {
-			diff_hash = createHash("sha256").update(input.diff_content).digest("hex");
+			diff_hash = sha256Hex(input.diff_content);
 		}
 
 		const change: Change = {
@@ -998,31 +955,49 @@ export class ExecutionStore {
 	 * Compute deterministic SHA-256 hash of current state.
 	 */
 	computeStateHash(): string {
-		const clone = this.snapshot();
-		// Omit non-deterministic timestamps for state hash calculation
+		const state = this.state;
+		// Hash the selected fields synchronously without copying the unrelated decision history.
 		const normalized = {
-			run_id: clone.run_id,
-			phase: clone.phase,
-			objective: clone.objective,
-			repo: clone.repo,
-			observations: clone.observations,
-			claims: clone.claims,
-			hypotheses: clone.hypotheses,
-			plan: clone.plan,
-			changes: clone.changes,
-			verification: clone.verification,
-			risks: clone.risks,
+			run_id: state.run_id,
+			phase: state.phase,
+			objective: state.objective,
+			repo: state.repo,
+			observations: state.observations,
+			claims: state.claims,
+			hypotheses: state.hypotheses,
+			plan: state.plan,
+			changes: state.changes,
+			verification: state.verification,
+			risks: state.risks,
 			completion: {
-				requested: clone.completion.requested,
-				attempt: clone.completion.attempt,
-				gates: clone.completion.gates,
-				terminal_status: clone.completion.terminal_status,
+				requested: state.completion.requested,
+				attempt: state.completion.attempt,
+				gates: state.completion.gates,
+				terminal_status: state.completion.terminal_status,
 			},
 		};
-		return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+		return sha256Json(normalized);
 	}
 
 	snapshot(): ExecutionState {
 		return structuredClone(this.state);
 	}
+}
+
+const TOOL_INTENT_ARG_KEYS = ["command", "path", "file_path", "pattern", "query", "url", "action", "agentId"] as const;
+
+/**
+ * What the call does, from its own arguments: the tool plus its identifying fields, bounded. This is
+ * the `intent` postflight judges against the step, so it must describe the call, not just name it.
+ */
+function describeToolCall(tool: string, args: unknown): string {
+	if (!args || typeof args !== "object") return tool;
+	const record = args as Record<string, unknown>;
+	const parts: string[] = [];
+	for (const key of TOOL_INTENT_ARG_KEYS) {
+		const value = record[key];
+		if (typeof value === "string" && value.trim()) parts.push(`${key}=${value.trim()}`);
+	}
+	const text = parts.length > 0 ? `${tool} ${parts.join(" ")}` : tool;
+	return text.length <= 240 ? text : `${text.slice(0, 239)}…`;
 }

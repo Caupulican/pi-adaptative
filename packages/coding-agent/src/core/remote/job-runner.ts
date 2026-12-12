@@ -37,12 +37,13 @@ import {
 import {
 	type CancelMark,
 	type ExecutorJobRecord,
-	executorRecordName,
+	finishedPlacedJobReferences,
 	inDir,
 	JobStore,
 	jobsDir,
 	journalJob,
 	publishRunner,
+	remoteRecordName,
 } from "./job-store.ts";
 import { DirectoryWatch } from "./store-watch.ts";
 
@@ -189,10 +190,8 @@ export class JobRunner {
 	 * directory of this user whose process is gone and that no executor record names. Liveness decides, not the lock. A
 	 * live owner, a name a record holds, another user's entry, a link and a name that does not parse are left alone.
 	 */
-	private sweepOrphanWorkspaces(): void {
-		const named = new Set(
-			this.store.in.list().flatMap((record) => (record.workspace === undefined ? [] : [record.workspace])),
-		);
+	private sweepOrphanWorkspaces(records: readonly ExecutorJobRecord[]): void {
+		const named = new Set(records.flatMap((record) => (record.workspace === undefined ? [] : [record.workspace])));
 		const base = tmpdir();
 		const owner = process.getuid?.();
 		let names: string[];
@@ -254,18 +253,13 @@ export class JobRunner {
 		this.scan();
 		// Jobs this session ended before it armed (a restart) are the runner's to settle, not the foreground's: their terminals
 		// are settled and their empty directories removed.
-		for (const record of this.store.in.list()) {
-			if (record.state !== "terminal") continue;
-			if (record.workspace !== undefined) rmSync(record.workspace, { recursive: true, force: true });
+		const records = this.store.in.list();
+		for (const record of records) {
+			if (record.state === "terminal" && record.workspace !== undefined)
+				rmSync(record.workspace, { recursive: true, force: true });
 		}
-		this.sweepOrphanWorkspaces();
-		this.session.acknowledgePlacedJobTerminals(
-			this.store.in
-				.list()
-				.flatMap((record) =>
-					record.state === "terminal" ? [placedJobReference(record.placerId, record.jobId)] : [],
-				),
-		);
+		this.sweepOrphanWorkspaces(records);
+		this.session.acknowledgePlacedJobTerminals(finishedPlacedJobReferences(records));
 	}
 
 	dispose(): void {
@@ -300,7 +294,7 @@ export class JobRunner {
 		// Markers first, so the records read below already carry the stops they apply.
 		this.honorCancelMarks(this.store.in.scan().marks);
 		for (const record of this.store.in.list()) {
-			const name = executorRecordName(record.placerId, record.jobId);
+			const name = remoteRecordName(record.placerId, record.jobId);
 			if (record.state === "admitted") {
 				// A job whose deadline passed while it waited for a runner is finished here, not started only to be cancelled.
 				const reason = record.cancel ?? (this.timers.now() >= record.deadlineAt ? "deadline" : undefined);
@@ -317,13 +311,8 @@ export class JobRunner {
 				}
 			}
 		}
-		// A record leaves the store only once its outcome is acknowledged by the placer; its terminal is queued for settlement first
-		// (the session settles it in the next microtask, which reads no record of this store).
-		this.session.acknowledgePlacedJobTerminals(
-			this.store.prunable(this.timers.now()).map((record) => placedJobReference(record.placerId, record.jobId)),
-		);
 		this.retryUnsettled();
-		this.store.prune(this.timers.now());
+		this.store.prune(this.timers.now(), (refs) => this.session.acknowledgePlacedJobTerminals(refs));
 	}
 
 	/**
@@ -340,7 +329,7 @@ export class JobRunner {
 	}
 
 	private async claim(admitted: ExecutorJobRecord): Promise<void> {
-		const name = executorRecordName(admitted.placerId, admitted.jobId);
+		const name = remoteRecordName(admitted.placerId, admitted.jobId);
 		let claimed = false;
 		const record = this.store.updateExecuted(admitted.placerId, admitted.jobId, (current) => {
 			if (current.state !== "admitted" || current.cancel) return undefined;
@@ -423,7 +412,7 @@ export class JobRunner {
 	 */
 	private honorCancelMarks(marks: readonly CancelMark[]): void {
 		for (const mark of marks) {
-			const name = executorRecordName(mark.machineId, mark.jobId);
+			const name = remoteRecordName(mark.machineId, mark.jobId);
 			const state = this.store.in.inspect(name);
 			if (state.kind === "valid") this.store.cancelExecuted(mark.machineId, mark.jobId, mark.reason);
 			else if (state.kind === "absent") this.store.in.clearCancelMark(name);
@@ -460,7 +449,7 @@ export class JobRunner {
 			if (!tracked) continue;
 			tracked.record = lane;
 			if (!isLaneTerminalStatus(lane.status)) continue;
-			const name = executorRecordName(tracked.placerId, tracked.jobId);
+			const name = remoteRecordName(tracked.placerId, tracked.jobId);
 			const state = this.store.in.inspect(name);
 			tracked.alarm?.stop();
 			// A record this build cannot read is not an absent one: the lane stays tracked, and its outcome is taken from the record
@@ -524,7 +513,7 @@ export class JobRunner {
 		outcome: JobOutcome,
 		workspace: string | undefined = record.workspace,
 	): void {
-		const name = executorRecordName(record.placerId, record.jobId);
+		const name = remoteRecordName(record.placerId, record.jobId);
 		const closed = this.store.appendOutbox(
 			record.placerId,
 			record.jobId,

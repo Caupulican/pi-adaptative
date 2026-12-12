@@ -1,4 +1,5 @@
 import { addAbortListener } from "node:events";
+import { runSettlesWithin } from "../kernel/timer-port.ts";
 import type { ExtensionRunner, SessionShutdownEvent } from "./extensions/index.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { interfaceText } from "./language/interface-text.ts";
@@ -24,6 +25,17 @@ export interface RuntimeShutdownProgress<Resource> {
 	sessionDisposed: boolean;
 }
 
+export function createRuntimeShutdownProgress<Resource>(
+	stoppedResources = new Set<Resource>(),
+): RuntimeShutdownProgress<Resource> {
+	return {
+		shutdownEventEmitted: false,
+		stoppedResources,
+		hostInvalidated: false,
+		sessionDisposed: false,
+	};
+}
+
 /** Retry unfinished teardown steps while keeping each step's failure separate. */
 export async function shutdownSessionRuntime<Resource extends { stop(): void | Promise<void> }>(
 	target: {
@@ -39,12 +51,7 @@ export async function shutdownSessionRuntime<Resource extends { stop(): void | P
 	},
 ): Promise<unknown[]> {
 	const errors: unknown[] = [];
-	const progress = options.progress ?? {
-		shutdownEventEmitted: false,
-		stoppedResources: new Set<Resource>(),
-		hostInvalidated: false,
-		sessionDisposed: false,
-	};
+	const progress = options.progress ?? createRuntimeShutdownProgress<Resource>();
 	if (!progress.shutdownEventEmitted) {
 		try {
 			await emitBoundedSessionShutdown(target.getExtensionRunner(), reason, targetSessionFile);
@@ -197,92 +204,55 @@ export interface ClosingSessionMemoryPorts {
  */
 export async function settleClosingSessionMemory(ports: ClosingSessionMemoryPorts): Promise<void> {
 	const deadline = monotonicNow() + CLOSING_RUN_SETTLE_MS;
-	const settlesWithin = async (run: Promise<void>, warning: string): Promise<void> => {
-		if (await runSettlesWithin(run, Math.max(0, deadline - monotonicNow()))) return;
-		ports.holdLateWork(run.then(noop, noop));
+	const closing = interfaceText().sessions.closing;
+	const seconds = CLOSING_RUN_SETTLE_MS / 1000;
+	const holdLate = (work: Promise<void>, warning: string) => {
+		ports.holdLateWork(work.then(noop, noop));
 		ports.holdWarning(warning);
+	};
+	const settlesWithin = async (run: Promise<void>, warning: string) => {
+		if (!(await runSettlesWithin(run, Math.max(0, deadline - monotonicNow())))) holdLate(run, warning);
+	};
+	const releaseConsumers = async () => {
+		try {
+			ports.disposeSemanticUsage();
+		} finally {
+			try {
+				await ports.settleBackgroundLanes?.();
+			} finally {
+				await ports.disposeAnalytics?.();
+			}
+		}
 	};
 	let lateMemory = false;
 	try {
 		// The aborted run's partial message and agent_end reach persistence before its consumer goes.
 		try {
-			await settlesWithin(
-				ports.waitForAgentIdle(),
-				interfaceText().sessions.closing.runUnsettled(CLOSING_RUN_SETTLE_MS / 1000),
-			);
+			await settlesWithin(ports.waitForAgentIdle(), closing.runUnsettled(seconds));
 		} finally {
 			ports.releaseAgentConsumer();
 		}
 		// Reflection may be held by an abort-ignoring provider; the same bound keeps memory closable.
-		await settlesWithin(
-			ports.settleReflectionTurn(),
-			interfaceText().sessions.closing.reflectionUnsettled(CLOSING_RUN_SETTLE_MS / 1000),
-		);
+		await settlesWithin(ports.settleReflectionTurn(), closing.reflectionUnsettled(seconds));
 		// Manual and automatic compaction end cancelled, or their outstanding work is disclosed.
-		await settlesWithin(
-			ports.settleCompaction(),
-			interfaceText().sessions.closing.compactionUnsettled(CLOSING_RUN_SETTLE_MS / 1000),
-		);
+		await settlesWithin(ports.settleCompaction(), closing.compactionUnsettled(seconds));
 		// An aborted judgment of the owner's words still ends here, so a request it already paid for is recorded in this session.
-		await settlesWithin(
-			ports.settleOwnerGoalIntent(),
-			interfaceText().sessions.closing.ownerGoalJudgmentUnsettled(CLOSING_RUN_SETTLE_MS / 1000),
-		);
+		await settlesWithin(ports.settleOwnerGoalIntent(), closing.ownerGoalJudgmentUnsettled(seconds));
 		// Routine intake was stopped with the background lanes; its pass in flight may still record a paid judgment.
-		await settlesWithin(
-			ports.settleRoutineIntake(),
-			interfaceText().sessions.closing.routineIntakeUnsettled(CLOSING_RUN_SETTLE_MS / 1000),
-		);
+		await settlesWithin(ports.settleRoutineIntake(), closing.routineIntakeUnsettled(seconds));
 		await settleWithinShutdownBudget("memory shutdown", ports.shutdownMemory(), CLOSING_RUN_SETTLE_MS, (pending) => {
 			lateMemory = true;
-			const released = pending
-				.finally(() => ports.disposeSemanticUsage())
-				.finally(() => ports.settleBackgroundLanes?.())
-				.finally(() => ports.disposeAnalytics?.())
-				.catch((error: unknown) => {
-					process.emitWarning(error instanceof Error ? error : "Memory cleanup failed after session shutdown");
-				});
-			ports.holdLateWork(released.then(noop, noop));
-			ports.holdWarning("Memory shutdown exceeded its closing budget. Its session bundle remains protected.");
+			const released = pending.finally(releaseConsumers).catch((error: unknown) => {
+				process.emitWarning(error instanceof Error ? error : "Memory cleanup failed after session shutdown");
+			});
+			holdLate(released, "Memory shutdown exceeded its closing budget. Its session bundle remains protected.");
 		});
 	} finally {
-		if (!lateMemory) {
-			try {
-				ports.disposeSemanticUsage();
-			} finally {
-				try {
-					await ports.settleBackgroundLanes?.();
-				} finally {
-					await ports.disposeAnalytics?.();
-				}
-			}
-		}
+		if (!lateMemory) await releaseConsumers();
 	}
 }
 
 function noop(): void {}
-
-/**
- * Resolves true once `run` has ended, false when `ms` pass first. A run that ENDED IN FAILURE has still ended: its failure belongs to
- * the caller that started it, and the closing sequence only needs to know the run is over (rejecting here would skip the rest of the
- * ordered shutdown). The timer is cleared either way.
- */
-export async function runSettlesWithin(run: Promise<void>, ms: number): Promise<boolean> {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	try {
-		return await Promise.race([
-			run.then(
-				() => true,
-				() => true,
-			),
-			new Promise<boolean>((resolve) => {
-				timer = setTimeout(() => resolve(false), ms);
-			}),
-		]);
-	} finally {
-		clearTimeout(timer);
-	}
-}
 
 /** Wait for physical completion up to the bound, preserving early failures and handing late work to its owner. */
 export async function settleWithinShutdownBudget(
@@ -304,22 +274,10 @@ export async function runBoundedShutdownStep(
 	action: () => Promise<unknown> | unknown,
 	timeoutMs = NON_CRITICAL_SHUTDOWN_STEP_MS,
 ): Promise<void> {
-	let timer: ReturnType<typeof setTimeout> | undefined;
 	const pending = Promise.resolve().then(() => action());
-	// Observe late rejection if the timeout wins so the step never surfaces an unhandled rejection.
-	void pending.catch(() => undefined);
-	try {
-		await Promise.race([
-			pending,
-			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => {
-					reject(new Error(`${label} exceeded ${timeoutMs}ms during runtime shutdown`));
-				}, timeoutMs);
-			}),
-		]);
-	} finally {
-		clearTimeout(timer);
-	}
+	if (!(await runSettlesWithin(pending, timeoutMs)))
+		throw new Error(`${label} exceeded ${timeoutMs}ms during runtime shutdown`);
+	await pending;
 }
 
 /** Run `emitSessionShutdownEvent` bounded by `NON_CRITICAL_SHUTDOWN_STEP_MS`. */

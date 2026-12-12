@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { getImageDimensions } from "@caupulican/pi-tui";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { applyExifOrientation } from "../../utils/exif-orientation.ts";
 import { detectSupportedImageMimeType } from "../../utils/mime.ts";
 import { loadPhoton, type PhotonImageType } from "../../utils/photon.ts";
@@ -100,8 +100,8 @@ export async function prepareSystemOneImage(bytes: Uint8Array, crop?: ImageRecta
 		return {
 			asset: { type: "image" as const, format: "png" as const, data_base64: encoded.toString("base64") },
 			geometry,
-			sourceSha256: createHash("sha256").update(bytes).digest("hex"),
-			preparedSha256: createHash("sha256").update(encoded).digest("hex"),
+			sourceSha256: sha256Hex(bytes),
+			preparedSha256: sha256Hex(encoded),
 			preparedBytes: encoded.byteLength,
 		};
 	} catch (error) {

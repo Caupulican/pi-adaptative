@@ -12,6 +12,7 @@
 
 import type { MachineDefinition } from "./machine-spec.ts";
 import { strictCanonicalJson } from "./utils/strict-canonical-json.ts";
+import { duplicateStrings, isPlainRecord } from "./utils/value-guards.ts";
 
 /** One step the model can take. `apply` returns one successor, or several for a nondeterministic step. */
 export interface ModelAction<V> {
@@ -140,6 +141,10 @@ export function replaceModelStep<V>(
 	};
 }
 
+export function withoutModelSteps<V>(spec: ModelSpec<V>, ...names: string[]): ModelSpec<V> {
+	return { ...spec, actions: spec.actions.filter((step) => !names.includes(step.name)) };
+}
+
 /** Returns the spec when it is well formed, and throws when it is not: the explorer relies on every rule it checks. */
 export function defineModel<V>(spec: ModelSpec<V>): ModelSpec<V> {
 	const failures = modelShapeFailures(spec);
@@ -158,15 +163,16 @@ export function modelShapeFailures<V>(spec: ModelSpec<V>): string[] {
 	const livenessNames = (spec.liveness ?? []).map((property) => property.name);
 	if (spec.name.length === 0) failures.push("the model has no name");
 	if (spec.init.length === 0) failures.push("the model has no initial state");
-	for (const name of repeated(actionNames)) failures.push(`action "${name}" is declared more than once`);
+	for (const name of duplicateStrings(actionNames)) failures.push(`action "${name}" is declared more than once`);
 	for (const name of actionNames) {
 		if (crashLabels.includes(name)) failures.push(`action "${name}" collides with a crash step`);
 	}
-	for (const name of repeated(spec.invariants.map((invariant) => invariant.name))) {
+	for (const name of duplicateStrings(spec.invariants.map((invariant) => invariant.name))) {
 		failures.push(`invariant "${name}" is declared more than once`);
 	}
-	for (const name of repeated(livenessNames)) failures.push(`liveness property "${name}" is declared more than once`);
-	for (const name of repeated(crashActors)) failures.push(`crash actor "${name}" is declared more than once`);
+	for (const name of duplicateStrings(livenessNames))
+		failures.push(`liveness property "${name}" is declared more than once`);
+	for (const name of duplicateStrings(crashActors)) failures.push(`crash actor "${name}" is declared more than once`);
 	for (const property of [...spec.invariants, ...(spec.liveness ?? [])]) {
 		if (!variants.includes(property.brokenVariant)) {
 			failures.push(`"${property.name}" names no variant "${property.brokenVariant}"`);
@@ -195,17 +201,6 @@ export function modelShapeFailures<V>(spec: ModelSpec<V>): string[] {
 	return failures;
 }
 
-/** The names that occur more than once in `names`, each listed once. */
-function repeated(names: readonly string[]): string[] {
-	const seen = new Set<string>();
-	const found = new Set<string>();
-	for (const name of names) {
-		if (seen.has(name)) found.add(name);
-		else seen.add(name);
-	}
-	return [...found];
-}
-
 /** The edge label of a restart of `actor`, and the path entry that names it. */
 export function crashLabel(actor: string): string {
 	return `crash(${actor})`;
@@ -224,14 +219,8 @@ export function crash<V>(spec: ModelSpec<V>, actor: string, state: V): V {
  * would otherwise share one key and the search would prune one of them without a word.
  */
 export function encodeState(state: unknown): string {
-	if (!isPlainObject(state)) throw new Error("a model state must be a plain object");
+	if (!isPlainRecord(state)) throw new Error("a model state must be a plain object");
 	return strictCanonicalJson(state);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const prototype = Object.getPrototypeOf(value);
-	return prototype === Object.prototype || prototype === null;
 }
 
 /**

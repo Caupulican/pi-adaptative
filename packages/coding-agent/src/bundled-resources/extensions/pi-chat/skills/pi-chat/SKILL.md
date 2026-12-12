@@ -12,7 +12,7 @@ pi-chat is a message channel between agents on this machine. It is not shared me
 1. Call `list_peers` first and confirm the peer id; names can collide.
 2. Send one concise, task-focused message with `agent_send`. Set `expectReply` only when you need the peer's acknowledgement.
 3. `queued` means the peer's session is not on the mesh and the message is held for it for up to 24 hours; send again with the same `messageId` to learn its fate (`queued`, `received`, `failed`). Treat `busy`, `offline`, `timeout` and `denied` as normal outcomes. Report them; do not retry blindly.
-4. Broadcast (`to: "*"`) is off unless `broadcastEnabled` is set in the pi-chat config.
+4. Broadcast (`to: "*"`) is off unless `broadcastEnabled` is set in the pi-chat config. Broadcasts reach live peers only. Use a named peer for held delivery.
 
 ## Incoming messages
 

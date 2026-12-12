@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
+import { singleLinePreview } from "@caupulican/pi-ai";
 import { truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
-import type { LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
 import { type GoalState, isGoalExecutionActive, isGoalUnfinishedStatus } from "../../../core/goals/goal-state.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { PlanView } from "../../../core/plan/plan-view.ts";
@@ -120,13 +121,6 @@ const STATUS_COLORS: Record<ActivityLaneStatus, ThemeColor> = {
 	neutral: "muted",
 };
 
-function boundedLabel(value: string): string {
-	const normalized = value.replace(/\s+/g, " ").trim();
-	return normalized.length <= MAX_ACTIVITY_LABEL_LENGTH
-		? normalized
-		: `${normalized.slice(0, MAX_ACTIVITY_LABEL_LENGTH - 1)}…`;
-}
-
 function taskLabel(step: TaskStep, state: TaskStepsState): string {
 	const total = state.steps.length + state.archive.completed + state.archive.cancelled;
 	const activeIndex = state.steps.findIndex((candidate) => candidate.id === step.id);
@@ -136,7 +130,7 @@ function taskLabel(step: TaskStep, state: TaskStepsState): string {
 	const prefix =
 		step.status === "blocked" ? activity.blocked : step.status === "pending" ? activity.next : activity.step;
 	const content = step.status === "in_progress" ? (step.activeForm ?? step.content) : step.content;
-	return boundedLabel(`${prefix} ${position}/${total} · ${content}`);
+	return singleLinePreview(`${prefix} ${position}/${total} · ${content}`, MAX_ACTIVITY_LABEL_LENGTH);
 }
 
 function projectTaskState(state: TaskStepsState | undefined): ActivityLaneProjection {
@@ -161,10 +155,11 @@ function projectTaskState(state: TaskStepsState | undefined): ActivityLaneProjec
 			(step): ActivityLaneItem => ({
 				id: `terminal:task:${step.id}:${step.status}:${step.updatedAt}`,
 				kind: "task",
-				label: boundedLabel(
+				label: singleLinePreview(
 					step.status === "completed"
 						? interfaceText().frame.activity.completed(step.content)
 						: interfaceText().frame.activity.cancelled(step.content),
+					MAX_ACTIVITY_LABEL_LENGTH,
 				),
 				status: step.status === "completed" ? "success" : "neutral",
 			}),
@@ -182,8 +177,9 @@ function projectPlanState(plans: readonly PlanView[] | undefined): ActivityLaneP
 			{
 				id: `plan:${plan.planId}`,
 				kind: "task",
-				label: boundedLabel(
+				label: singleLinePreview(
 					`${needsOwner ? interfaceText().frame.activity.needsYou : interfaceText().frame.activity.plan} ${plan.counts.accepted}/${plan.counts.total} · ${plan.title}`,
+					MAX_ACTIVITY_LABEL_LENGTH,
 				),
 				status: needsOwner ? "waiting" : "active",
 			},
@@ -232,13 +228,13 @@ function projectGoalState(state: GoalState | undefined): ActivityLaneProjection 
 function laneLabel(record: LaneRecord): string {
 	const runtime = record.type === "managed-worker" ? "managed" : "agent";
 	const label = record.label ?? record.laneId;
-	return boundedLabel(`${runtime} · ${label}`);
+	return singleLinePreview(`${runtime} · ${label}`, MAX_ACTIVITY_LABEL_LENGTH);
 }
 
 function projectLaneRecords(records: readonly LaneRecord[]): ActivityLaneProjection {
 	const workers = records.filter((record) => record.type === "worker" || record.type === "managed-worker");
 	const active = workers
-		.filter((record) => record.status === "queued" || record.status === "running")
+		.filter((record) => isActiveLaneStatus(record.status))
 		.map(
 			(record): ActivityLaneItem => ({
 				id: `worker:${record.laneId}`,
@@ -799,7 +795,7 @@ export class ActivityLaneComponent {
 		const firstVisibleTokenAt = item.firstVisibleTokenAt ?? previous?.firstVisibleTokenAt;
 		const next = {
 			...item,
-			label: boundedLabel(item.label),
+			label: singleLinePreview(item.label, MAX_ACTIVITY_LABEL_LENGTH),
 			status,
 			...clock,
 			firstTokenAt,
@@ -925,8 +921,10 @@ export class ActivityLaneComponent {
 
 	update(id: string, label: string): void {
 		const current = this.live.get(id);
-		if (!current || current.label === boundedLabel(label)) return;
-		this.live.set(id, { ...current, label: boundedLabel(label) });
+		if (!current) return;
+		const next = singleLinePreview(label, MAX_ACTIVITY_LABEL_LENGTH);
+		if (current.label === next) return;
+		this.live.set(id, { ...current, label: next });
 		this.requestRender();
 	}
 
@@ -977,7 +975,7 @@ export class ActivityLaneComponent {
 		if (current)
 			this.addTransient({
 				...current,
-				label: boundedLabel(fallback?.label ?? current.label),
+				label: singleLinePreview(fallback?.label ?? current.label, MAX_ACTIVITY_LABEL_LENGTH),
 				status,
 				completedAt: this.now(),
 			});
@@ -992,7 +990,7 @@ export class ActivityLaneComponent {
 		this.addTransient({
 			id: "notice",
 			kind: "notice",
-			label: boundedLabel(label),
+			label: singleLinePreview(label, MAX_ACTIVITY_LABEL_LENGTH),
 			status,
 			...(options?.chatScope ? { chatScope: options.chatScope } : {}),
 		});

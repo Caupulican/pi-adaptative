@@ -20,50 +20,28 @@ import type {
 } from "./codes.ts";
 import { buildEntryId } from "./store.ts";
 
-export interface BuildMasterEntryFacts {
-	agent: AgentIdentityContract;
-	/** The registering process (`ownProcessOwner`): pid, start time, hostname and machine id as readable. */
-	owner: ProcessOwner;
-	now: string;
-}
-
-export function buildMasterEntry(facts: BuildMasterEntryFacts): ProcessMatrixEntry {
-	return {
-		entryId: buildEntryId("master", facts.agent.resumeContext.sessionId),
-		role: "master",
-		agent: structuredClone(facts.agent),
-		...facts.owner,
-		startedAt: facts.now,
-		heartbeatAt: facts.now,
-		status: "running",
-	};
-}
-
-export interface BuildWorkerEntryFacts {
-	agent: AgentIdentityContract;
-	/** The registering process (`ownProcessOwner`): pid, start time, hostname and machine id as readable. */
-	owner: ProcessOwner;
-	now: string;
-	parentPid: number;
-	parentSessionId?: string;
-	taskRef?: string;
-	taskSummary?: string;
-}
-
-export function buildWorkerEntry(facts: BuildWorkerEntryFacts): ProcessMatrixEntry {
+export function buildProcessEntry(
+	agent: AgentIdentityContract,
+	owner: ProcessOwner,
+	now: string,
+	worker?: { parentPid: number; parentSessionId?: string; taskRef?: string; taskSummary?: string },
+): ProcessMatrixEntry {
+	const role = worker ? "worker" : "master";
 	const entry: ProcessMatrixEntry = {
-		entryId: buildEntryId("worker", facts.agent.resumeContext.sessionId),
-		role: "worker",
-		agent: structuredClone(facts.agent),
-		...facts.owner,
-		startedAt: facts.now,
-		heartbeatAt: facts.now,
+		entryId: buildEntryId(role, agent.resumeContext.sessionId),
+		role,
+		agent: structuredClone(agent),
+		...owner,
+		startedAt: now,
+		heartbeatAt: now,
 		status: "running",
-		parentPid: facts.parentPid,
 	};
-	if (facts.parentSessionId !== undefined) entry.parentSessionId = facts.parentSessionId;
-	if (facts.taskRef !== undefined) entry.taskRef = facts.taskRef;
-	if (facts.taskSummary !== undefined) entry.taskSummary = facts.taskSummary;
+	if (worker) {
+		entry.parentPid = worker.parentPid;
+		if (worker.parentSessionId !== undefined) entry.parentSessionId = worker.parentSessionId;
+		if (worker.taskRef !== undefined) entry.taskRef = worker.taskRef;
+		if (worker.taskSummary !== undefined) entry.taskSummary = worker.taskSummary;
+	}
 	return entry;
 }
 

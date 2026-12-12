@@ -13,7 +13,7 @@
  * days after the session last closed, and at most {@link MAX_ENDED_SESSION_WATCHES} of them; one whose wake is not
  * delivered yet is always kept. A session with no transcript file keeps its ledger in memory.
  */
-import { readFileSync, renameSync } from "node:fs";
+
 import {
 	isRoutineId,
 	MAX_ROUTINE_PROMPT_CHARS,
@@ -30,9 +30,10 @@ import {
 	type WatchFiredEvent,
 } from "../routines/watch-contract.ts";
 import { parseWorkerWatchScope, type WorkerWatchScope } from "../routines/worker-watch-scope.ts";
+import { readSessionLedger, sessionLedgerPath } from "../session-ledger.ts";
 import type { TurnAuthority } from "../turn-origin.ts";
-import { atomicFileFamily, isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { setAsideUnreadableSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { hasOnlyKeys, isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import {
 	type GithubWatchResult,
 	type GithubWatchSource,
@@ -42,8 +43,6 @@ import {
 } from "./github-watch-source.ts";
 
 export const SESSION_WATCH_LEDGER_VERSION = 1;
-/** The ledger's suffix beside a session's transcript; no reader of a session directory lists it. */
-export const SESSION_WATCH_LEDGER_SUFFIX = ".watches.json";
 /** Most ended watches a session keeps; the newest are kept. */
 export const MAX_ENDED_SESSION_WATCHES = 32;
 /** How long after the session last closed its ended watches are kept. */
@@ -215,19 +214,13 @@ export interface SessionWatchServed {
 	readonly leafId: string;
 }
 
-/** The ledger's path beside a session's transcript (`<stem>.jsonl` gives `<stem>.watches.json`). */
-export function sessionWatchLedgerPath(sessionFile: string): string {
-	return `${sessionFile.endsWith(".jsonl") ? sessionFile.slice(0, -".jsonl".length) : sessionFile}${SESSION_WATCH_LEDGER_SUFFIX}`;
-}
-
 /** Whether a watch still holds one of its session's slots. */
 export function isLiveSessionWatch(record: SessionWatchRecord, nowMs: number): boolean {
 	return record.status === "live" && nowMs < record.expiresAt;
 }
 
 function instant(value: unknown): number {
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
-		throw new TypeError("Watch time is invalid.");
+	if (!isNonNegativeSafeInteger(value)) throw new TypeError("Watch time is invalid.");
 	return value;
 }
 
@@ -285,13 +278,7 @@ function parseWake(value: unknown): SessionWatchWake {
 	let failing: SessionWatchWake["failing"];
 	if (value.failing !== undefined) {
 		const f = value.failing;
-		if (
-			!isPlainRecord(f) ||
-			!hasOnlyKeys(f, ["cause", "failures", "reason"]) ||
-			typeof f.failures !== "number" ||
-			!Number.isSafeInteger(f.failures) ||
-			f.failures < 1
-		)
+		if (!isPlainRecord(f) || !hasOnlyKeys(f, ["cause", "failures", "reason"]) || !isPositiveSafeInteger(f.failures))
 			throw new TypeError("Watch failing streak is invalid.");
 		failing = {
 			cause: oneOf(f.cause, FAILING_CAUSES, "failing cause"),
@@ -385,16 +372,18 @@ export function parseSessionWatchRecord(value: unknown): SessionWatchRecord {
 	};
 }
 
+function owesWatchWork(record: SessionWatchRecord): boolean {
+	return record.status === "live" || record.wakes.some((wake) => !wake.delivered);
+}
+
 /** The records kept: every live one and every one owed a wake, then ended ones by the retention rule, newest first. */
 function retained(
 	records: readonly SessionWatchRecord[],
 	closedAt: number | undefined,
 	nowMs: number,
 ): SessionWatchRecord[] {
-	const owed = (record: SessionWatchRecord) =>
-		record.status === "live" || record.wakes.some((wake) => !wake.delivered);
 	const ended = records
-		.filter((record) => !owed(record))
+		.filter((record) => !owesWatchWork(record))
 		.filter(
 			(record) =>
 				closedAt === undefined ||
@@ -403,8 +392,8 @@ function retained(
 		)
 		.sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))
 		.slice(0, MAX_ENDED_SESSION_WATCHES);
-	const kept = new Set([...records.filter(owed), ...ended]);
-	return records.filter((record) => kept.has(record));
+	const kept = new Set(ended);
+	return records.filter((record) => owesWatchWork(record) || kept.has(record));
 }
 
 /**
@@ -437,21 +426,8 @@ export interface SessionWatchWork {
  * cannot read counts for nothing.
  */
 export function readSessionWatchWork(sessionFile: string, nowMs: number): SessionWatchWork {
-	let text: string;
-	try {
-		text = readFileSync(sessionWatchLedgerPath(sessionFile), "utf8");
-	} catch (error) {
-		if (isMissingFileError(error)) return { live: 0, owed: false };
-		throw error;
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text);
-	} catch {
-		return { live: 0, owed: false };
-	}
-	if (!isPlainRecord(parsed) || parsed.version !== SESSION_WATCH_LEDGER_VERSION || !Array.isArray(parsed.watches))
-		return { live: 0, owed: false };
+	const parsed = readSessionLedger(sessionLedgerPath(sessionFile, "watches"), SESSION_WATCH_LEDGER_VERSION);
+	if (!parsed || parsed === "newer" || !Array.isArray(parsed.watches)) return { live: 0, owed: false };
 	const records = parsed.watches.flatMap((entry: unknown) => {
 		try {
 			return [parseSessionWatchRecord(entry)];
@@ -460,7 +436,7 @@ export function readSessionWatchWork(sessionFile: string, nowMs: number): Sessio
 		}
 	});
 	const live = records.filter((record) => isLiveSessionWatch(record, nowMs));
-	const owed = records.some((record) => record.status === "live" || record.wakes.some((wake) => !wake.delivered));
+	const owed = records.some(owesWatchWork);
 	return live.length === 0
 		? { live: 0, owed }
 		: { live: live.length, owed, firstExpiresAt: Math.min(...live.map((record) => record.expiresAt)) };
@@ -488,10 +464,8 @@ export function endWatchesArmedByStop(
 ): WatchesEndedByStop {
 	let [ended, settled] = [0, 0];
 	const next = records.map((record): SessionWatchRecord => {
-		if ((record.callStartedAt ?? record.armedAt) > stopAt) return record;
+		if ((record.callStartedAt ?? record.armedAt) > stopAt || !owesWatchWork(record)) return record;
 		const live = record.status === "live";
-		const owed = record.wakes.some((wake) => !wake.delivered);
-		if (!live && !owed) return record;
 		if (live) ended++;
 		return {
 			...record,
@@ -505,14 +479,6 @@ export function endWatchesArmedByStop(
 		};
 	});
 	return { records: next, ended, settled };
-}
-
-/**
- * The ledger files beside a session's transcript: the ledger, the unreadable ones set aside under its name and the
- * temporaries of its crashed atomic writes. They hold only the session's own watches, so they go with its transcript.
- */
-export function sessionWatchLedgerFiles(sessionFile: string): string[] {
-	return atomicFileFamily(sessionWatchLedgerPath(sessionFile));
 }
 
 export interface SessionWatchLedgerDeps {
@@ -542,24 +508,9 @@ export class SessionWatchLedger {
 	private load(): void {
 		const path = this.deps.path();
 		if (path === undefined) return;
-		let text: string;
-		try {
-			text = readFileSync(path, "utf8");
-		} catch (error) {
-			if (isMissingFileError(error)) return;
-			throw error;
-		}
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(text);
-		} catch {
-			parsed = undefined;
-		}
-		if (
-			isPlainRecord(parsed) &&
-			typeof parsed.version === "number" &&
-			parsed.version > SESSION_WATCH_LEDGER_VERSION
-		) {
+		const parsed = readSessionLedger(path, SESSION_WATCH_LEDGER_VERSION);
+		if (parsed === undefined) return;
+		if (parsed === "newer") {
 			this.writable = false;
 			this.deps.warn(
 				"Session watches: the ledger was written by a newer build; watches armed now are kept in memory only.",
@@ -567,8 +518,7 @@ export class SessionWatchLedger {
 			return;
 		}
 		if (
-			!isPlainRecord(parsed) ||
-			parsed.version !== SESSION_WATCH_LEDGER_VERSION ||
+			!parsed ||
 			parsed.sessionId !== this.deps.sessionId ||
 			!Array.isArray(parsed.watches) ||
 			(parsed.setAside !== undefined && !Array.isArray(parsed.setAside)) ||
@@ -576,9 +526,8 @@ export class SessionWatchLedger {
 			(parsed.closedAt !== undefined &&
 				(typeof parsed.closedAt !== "number" || !Number.isSafeInteger(parsed.closedAt)))
 		) {
-			const aside = `${path}.unreadable-${this.deps.now()}`;
 			try {
-				renameSync(path, aside);
+				const aside = setAsideUnreadableSync(path, this.deps.now());
 				this.deps.warn(`Session watches: the ledger could not be read and was moved aside to ${aside}.`);
 			} catch (error) {
 				// The unreadable file stays where it is, never overwritten; this build's watches are kept in memory.

@@ -1,7 +1,7 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { AgentToolCall } from "../../kernel/types.ts";
-import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
+import { isNonNegativeFinite, isPlainRecord, isRecordObject } from "../../kernel/utils/value-guards.ts";
 import type { Expression, Program, SpreadElement } from "../codemode/ast.ts";
 import { parseScript } from "../codemode/parser.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
@@ -64,7 +64,7 @@ export const DEFAULT_SELF_COMPACTION_SETTINGS: SelfCompactionSettings = {
 
 function promptsError(raw: unknown): string | undefined {
 	if (raw === undefined) return undefined;
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+	if (!isRecordObject(raw)) {
 		return "compaction.selfMonitor.prompts must be an object with optional notice, warning and summary strings";
 	}
 	for (const [kind, text] of Object.entries(raw)) {
@@ -271,10 +271,6 @@ export interface SelfCompactionReleaseOutcome {
 	readonly laneKey?: string;
 }
 
-export function validReleaseTokenCount(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
-
 function validLaneKey(value: unknown): value is string {
 	return typeof value === "string" && value.trim().length > 0 && value.length <= 2048;
 }
@@ -284,10 +280,10 @@ export function captureReleaseEvidence(
 	tokensBefore: number | undefined,
 	laneKey: string | undefined,
 ): SelfCompactionReleaseEvidence | undefined {
-	if (!validReleaseTokenCount(floorTokens)) return undefined;
+	if (!isNonNegativeFinite(floorTokens)) return undefined;
 	return {
 		floorTokens: Math.round(floorTokens),
-		...(validReleaseTokenCount(tokensBefore) ? { tokensBefore } : {}),
+		...(isNonNegativeFinite(tokensBefore) ? { tokensBefore } : {}),
 		...(validLaneKey(laneKey) ? { laneKey } : {}),
 	};
 }
@@ -295,8 +291,8 @@ export function captureReleaseEvidence(
 function isReleaseEvidence(value: unknown): value is SelfCompactionReleaseEvidence {
 	return (
 		isPlainRecord(value) &&
-		validReleaseTokenCount(value.floorTokens) &&
-		(value.tokensBefore === undefined || validReleaseTokenCount(value.tokensBefore)) &&
+		isNonNegativeFinite(value.floorTokens) &&
+		(value.tokensBefore === undefined || isNonNegativeFinite(value.tokensBefore)) &&
 		(value.laneKey === undefined || validLaneKey(value.laneKey))
 	);
 }
@@ -329,7 +325,7 @@ const MAX_HANDOFF_ID_CHARS = 128;
 const RECORD_LEVELS: ReadonlySet<unknown> = new Set(["unknown", "idle", "notice", "warning", "forced"]);
 
 function isRequestRecord(value: unknown): value is SelfCompactionRequestRecord {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	if (!isRecordObject(value)) return false;
 	const record = value as Partial<Record<keyof SelfCompactionRequestRecord, unknown>>;
 	return (
 		typeof record.id === "string" &&

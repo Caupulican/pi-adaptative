@@ -1,3 +1,15 @@
+/** Buffer split shell frames and decode the payload as UTF-8 with optional Windows fallback. */
+export function appendShellBytes(pending: Buffer, data: Buffer): Buffer {
+	return pending.length === 0 ? data : Buffer.concat([pending, data]);
+}
+
+/** Emit only the confirmed payload. A possible partial frame stays buffered for the next chunk. */
+export function emitShellPrefix(pending: Buffer, onData: (data: Buffer) => void, upTo = pending.length): Buffer {
+	if (upTo <= 0) return pending;
+	onData(pending.subarray(0, upTo));
+	return pending.subarray(upTo);
+}
+
 export interface ShellOutputDecoder {
 	decode(input?: Uint8Array, options?: { stream?: boolean }): string;
 }

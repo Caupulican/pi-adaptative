@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -6,6 +5,7 @@ import { getModel } from "@caupulican/pi-ai/models";
 import { indexSessionLifecycle } from "../../kernel/session/lifecycle-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { createEmptyUsage, getSessionEntryUsage } from "../../kernel/usage.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { type OrchestrationHome, typeSafeEvidenceDir } from "../agent-paths.ts";
 import { getEvaluationUsage } from "../review/typesafe-contract.ts";
 import { parseTypeSafeUsageReceipt } from "../review/typesafe-usage-receipt-codec.ts";
@@ -218,7 +218,7 @@ export function readSemanticAccountingEvidence(options: {
 				const size = Buffer.byteLength(text);
 				totalBytes += size;
 				if (totalBytes > MAX_TOTAL_BYTES) throw new Error("Semantic evidence exceeds its total byte limit.");
-				revisions.push({ path, size, sha256: createHash("sha256").update(text).digest("hex") });
+				revisions.push({ path, size, sha256: sha256Hex(text) });
 				return text;
 			};
 			const metadata: unknown = JSON.parse(read(join(directory, name)));

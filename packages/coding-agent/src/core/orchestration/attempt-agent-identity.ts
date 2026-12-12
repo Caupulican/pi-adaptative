@@ -12,11 +12,16 @@ interface AttemptAgentIdentity {
 	readonly dispatch: Pick<OrchestrationDispatchRequest, "executionKind" | "logicalLaneId">;
 }
 
+/** Bound agent first, then the dispatch's intended worker, including managed logical lanes. */
+export function workerIdForAttempt(attempt: AttemptAgentIdentity | undefined): string | undefined {
+	return attempt?.agentId ?? attempt?.dispatch.logicalLaneId;
+}
+
 /** The native agent owning a bound attempt, or the intended agent of a queued native turn. */
 export function nativeAgentIdForAttempt(attempt: AttemptAgentIdentity): string | undefined {
 	// A managed logical lane has a separate namespace, even when its name matches a native agent.
 	if (attempt.dispatch.executionKind === "managed-process") return undefined;
-	return attempt.agentId ?? attempt.dispatch.logicalLaneId;
+	return workerIdForAttempt(attempt);
 }
 
 /** Command, event replay and snapshot restore enforce the same native binding boundary. */

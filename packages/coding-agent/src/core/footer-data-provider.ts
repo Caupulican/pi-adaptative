@@ -1,7 +1,8 @@
 import { type ExecFileException, execFile, spawnSync } from "child_process";
-import { existsSync, type FSWatcher, readFileSync, type Stats, statSync, unwatchFile, watchFile } from "fs";
-import { dirname, join, resolve } from "path";
+import { existsSync, type FSWatcher, readFileSync, type Stats, unwatchFile, watchFile } from "fs";
+import { dirname, join } from "path";
 import { closeWatcher, FS_WATCH_RETRY_DELAY_MS, watchWithErrorHandler } from "../utils/fs-watch.ts";
+import { findRepositoryGitPaths } from "./autonomy/path-scope.ts";
 import { type AutonomyStatusSnapshot, formatAutonomyStatus } from "./autonomy/status.ts";
 import type { ReadonlyFooterDataProvider } from "./footer-data-contract.ts";
 
@@ -13,77 +14,41 @@ type GitPaths = {
 	headPath: string;
 };
 
-/**
- * Find git metadata paths by walking up from cwd.
- * Handles both regular git repos (.git is a directory) and worktrees (.git is a file).
- */
 function findGitPaths(cwd: string): GitPaths | null {
-	let dir = cwd;
-	while (true) {
-		const gitPath = join(dir, ".git");
-		if (existsSync(gitPath)) {
-			try {
-				const stat = statSync(gitPath);
-				if (stat.isFile()) {
-					const content = readFileSync(gitPath, "utf8").trim();
-					if (content.startsWith("gitdir: ")) {
-						const gitDir = resolve(dir, content.slice(8).trim());
-						const headPath = join(gitDir, "HEAD");
-						if (!existsSync(headPath)) return null;
-						const commonDirPath = join(gitDir, "commondir");
-						const commonGitDir = existsSync(commonDirPath)
-							? resolve(gitDir, readFileSync(commonDirPath, "utf8").trim())
-							: gitDir;
-						return { repoDir: dir, commonGitDir, headPath };
-					}
-				} else if (stat.isDirectory()) {
-					const headPath = join(gitPath, "HEAD");
-					if (!existsSync(headPath)) return null;
-					return { repoDir: dir, commonGitDir: gitPath, headPath };
-				}
-			} catch {
-				return null;
-			}
-		}
-		const parent = dirname(dir);
-		if (parent === dir) return null;
-		dir = parent;
-	}
+	const repo = findRepositoryGitPaths(cwd);
+	if (!repo?.commonDir) return null;
+	const headPath = join(repo.gitDirs[0], "HEAD");
+	return existsSync(headPath) ? { repoDir: repo.root, commonGitDir: repo.commonDir, headPath } : null;
 }
 
-/** Ask git for the current branch. Returns null on detached HEAD or if git is unavailable. */
-function resolveBranchWithGitSync(repoDir: string): string | null {
-	const result = spawnSync("git", ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"], {
+const BRANCH_ARGS = ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"];
+
+/** Ask git for the current branch. Display HEAD when Git cannot name the branch. */
+function resolveBranchWithGitSync(repoDir: string): string {
+	const result = spawnSync("git", BRANCH_ARGS, {
 		cwd: repoDir,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "ignore"],
 		timeout: 2_000,
 	});
 	const branch = result.status === 0 ? result.stdout.trim() : "";
-	return branch || null;
+	return branch || "HEAD";
 }
 
-/** Ask git for the current branch asynchronously. Returns null on detached HEAD or if git is unavailable. */
+/** Ask git for the current branch asynchronously. Display HEAD when Git cannot name the branch. */
 function resolveBranchWithGitAsync(repoDir: string): Promise<string | null> {
-	return new Promise((resolvePromise) => {
+	return new Promise<string>((resolvePromise) => {
 		execFile(
 			"git",
-			["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"],
+			BRANCH_ARGS,
 			{
 				cwd: repoDir,
 				encoding: "utf8",
 				timeout: 2_000,
 			},
-			(error: ExecFileException | null, stdout: string) => {
-				if (error) {
-					resolvePromise(null);
-					return;
-				}
-				const branch = stdout.trim();
-				resolvePromise(branch || null);
-			},
+			(error: ExecFileException | null, stdout: string) => resolvePromise(error ? "HEAD" : stdout.trim() || "HEAD"),
 		);
-	});
+	}).catch(() => null);
 }
 
 function isWslEnvironment(): boolean {
@@ -98,9 +63,15 @@ function shouldPollGitHead(repoDir: string): boolean {
 	return isWslEnvironment() && isWindowsMountedRepoPath(repoDir);
 }
 
-function readHeadBranch(paths: GitPaths): string {
-	const content = readFileSync(paths.headPath, "utf8").trim();
-	return content.startsWith("ref: refs/heads/") ? content.slice(16) : "HEAD";
+function readHeadBranch<T>(paths: GitPaths | null, reftable: (repoDir: string) => T): string | null | T {
+	if (!paths) return null;
+	try {
+		const content = readFileSync(paths.headPath, "utf8").trim();
+		const branch = content.startsWith("ref: refs/heads/") ? content.slice(16) : "HEAD";
+		return branch === ".invalid" ? reftable(paths.repoDir) : branch;
+	} catch {
+		return null;
+	}
 }
 
 /**
@@ -115,10 +86,17 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 	private extensionStatuses = new Map<string, string>();
 	private cachedBranch: string | null | undefined = undefined;
 	private autonomyStatus: string | undefined;
-	private gitPaths: GitPaths | null | undefined = undefined;
+	private gitPaths: GitPaths | null;
 	private headWatcher: FSWatcher | null = null;
 	private headWatchFilePath: string | null = null;
-	private headWatchFileListener: ((current: Stats, previous: Stats) => void) | null = null;
+	private readonly onGitFileChange = (current: Stats, previous: Stats) => {
+		if (
+			current.mtimeMs !== previous.mtimeMs ||
+			current.ctimeMs !== previous.ctimeMs ||
+			current.size !== previous.size
+		)
+			this.scheduleRefresh();
+	};
 	private reftableWatcher: FSWatcher | null = null;
 	private reftableTablesListWatcher: FSWatcher | null = null;
 	private reftableTablesListPath: string | null = null;
@@ -181,7 +159,7 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 	/** Short branch name, HEAD for a detached checkout, or null outside a repository. */
 	getGitHeadRef(): string | null {
 		if (this.cachedBranch === undefined) {
-			this.cachedBranch = this.resolveGitBranchSync();
+			this.cachedBranch = readHeadBranch(this.gitPaths, resolveBranchWithGitSync);
 		}
 		return this.cachedBranch;
 	}
@@ -237,6 +215,7 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 		}
 		this.clearGitWatchers();
 		this.cachedBranch = undefined;
+		this.refreshPending = false;
 		this.gitPaths = findGitPaths(cwd);
 		this.setupGitWatcher();
 		this.notifyBranchChange();
@@ -284,8 +263,9 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 
 		this.refreshInFlight = true;
 		try {
-			const nextBranch = await this.resolveGitBranchAsync();
-			if (this.disposed) return;
+			const paths = this.gitPaths;
+			const nextBranch = await readHeadBranch(paths, resolveBranchWithGitAsync);
+			if (this.disposed || paths !== this.gitPaths) return;
 			if (this.cachedBranch !== undefined && this.cachedBranch !== nextBranch) {
 				this.cachedBranch = nextBranch;
 				this.notifyBranchChange();
@@ -301,40 +281,19 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 		}
 	}
 
-	private resolveGitBranchSync(): string | null {
-		try {
-			if (!this.gitPaths) return null;
-			const branch = readHeadBranch(this.gitPaths);
-			return branch === ".invalid" ? (resolveBranchWithGitSync(this.gitPaths.repoDir) ?? "HEAD") : branch;
-		} catch {
-			return null;
-		}
-	}
-
-	private async resolveGitBranchAsync(): Promise<string | null> {
-		try {
-			if (!this.gitPaths) return null;
-			const branch = readHeadBranch(this.gitPaths);
-			return branch === ".invalid" ? ((await resolveBranchWithGitAsync(this.gitPaths.repoDir)) ?? "HEAD") : branch;
-		} catch {
-			return null;
-		}
-	}
-
 	private clearGitWatchers(): void {
 		closeWatcher(this.headWatcher);
 		this.headWatcher = null;
-		if (this.headWatchFilePath && this.headWatchFileListener) {
-			unwatchFile(this.headWatchFilePath, this.headWatchFileListener);
+		if (this.headWatchFilePath) {
+			unwatchFile(this.headWatchFilePath, this.onGitFileChange);
 			this.headWatchFilePath = null;
-			this.headWatchFileListener = null;
 		}
 		closeWatcher(this.reftableWatcher);
 		this.reftableWatcher = null;
 		closeWatcher(this.reftableTablesListWatcher);
 		this.reftableTablesListWatcher = null;
 		if (this.reftableTablesListPath) {
-			unwatchFile(this.reftableTablesListPath);
+			unwatchFile(this.reftableTablesListPath, this.onGitFileChange);
 			this.reftableTablesListPath = null;
 		}
 		if (this.gitWatcherRetryTimer) {
@@ -379,16 +338,7 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 		);
 		if (pollGitHead) {
 			this.headWatchFilePath = this.gitPaths.headPath;
-			this.headWatchFileListener = (current, previous) => {
-				if (
-					current.mtimeMs !== previous.mtimeMs ||
-					current.ctimeMs !== previous.ctimeMs ||
-					current.size !== previous.size
-				) {
-					this.scheduleRefresh();
-				}
-			};
-			watchFile(this.headWatchFilePath, { interval: 1000 }, this.headWatchFileListener);
+			watchFile(this.headWatchFilePath, { interval: 1000 }, this.onGitFileChange);
 		}
 		if (!this.headWatcher && !pollGitHead) {
 			return;
@@ -422,15 +372,7 @@ export class FooterDataProvider implements ReadonlyFooterDataProvider {
 				if (!this.reftableTablesListWatcher) {
 					return;
 				}
-				watchFile(tablesListPath, { interval: 250 }, (current, previous) => {
-					if (
-						current.mtimeMs !== previous.mtimeMs ||
-						current.ctimeMs !== previous.ctimeMs ||
-						current.size !== previous.size
-					) {
-						this.scheduleRefresh();
-					}
-				});
+				watchFile(tablesListPath, { interval: 250 }, this.onGitFileChange);
 			}
 		}
 	}

@@ -18,6 +18,7 @@ import {
 	type SessionEntry,
 } from "../../../kernel/node.ts";
 import { withRegularFileDescriptorSync } from "../../../kernel/storage/bounded-file.ts";
+import { isNonNullObject } from "../../util/value-guards.ts";
 import { TranscriptIndex } from "../transcript-index.ts";
 import {
 	formatTranscriptSourceHandle,
@@ -164,16 +165,12 @@ interface TransientLoad {
 	state: SessionCaptureState;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object";
-}
-
 function errorMessage(error: unknown): string {
 	return (error instanceof Error ? error.message : String(error)).slice(0, TRANSCRIPT_RECALL_MAX_ERROR_CHARS);
 }
 
 function errorCode(error: unknown): string {
-	if (isRecord(error) && typeof error.code === "string") return error.code.slice(0, MAX_REASON_CHARS);
+	if (isNonNullObject(error) && typeof error.code === "string") return error.code.slice(0, MAX_REASON_CHARS);
 	return (error instanceof Error ? error.name : "error").slice(0, MAX_REASON_CHARS);
 }
 
@@ -310,7 +307,7 @@ function consumeSession(
 			if (complete) state.noteUncapturedLine("malformed_line");
 			return complete;
 		}
-		if (!isRecord(parsed) || typeof parsed.type !== "string") {
+		if (!isNonNullObject(parsed) || typeof parsed.type !== "string") {
 			state.noteUncapturedLine("malformed_line");
 			return true;
 		}
@@ -1056,28 +1053,10 @@ export class TranscriptRecallProcessor {
 				this.skipSource(path, this.failureReason("read", error));
 				continue;
 			}
-			if (!isDirectory) {
-				this.ingestFile(path, false);
-				continue;
-			}
-			let files: SessionFile[];
-			try {
-				files = this.listSessionFiles(path);
-			} catch (error) {
-				this.skipSource(path, this.failureReason("read", error));
-				continue;
-			}
-			this.skippedPaths.delete(key);
-			for (const file of files) {
-				this.checkpoint();
-				const fileKey = pathKey(file.path);
-				if (this.recordsByPath.has(fileKey) || this.mergedPaths.has(fileKey) || this.skippedPaths.has(fileKey)) {
-					continue;
-				}
-				this.ingestFile(file.path, false);
-			}
+			if (isDirectory) this.discoverUnknownSessionFiles({ path, key });
+			else this.ingestFile(path, false);
 		}
-		const discovered = this.ingestUnknownSessionFiles();
+		const discovered = this.discoverUnknownSessionFiles();
 		if (failed.length === 0 && !discovered) return false;
 		this.postCoverage();
 		return true;
@@ -1088,19 +1067,21 @@ export class TranscriptRecallProcessor {
 	 * announced to no one: only this process's own persists reach the index. A read that names a session the index
 	 * does not hold lists the project's session directories once and ingests the files it does not know, exactly as
 	 * the scan would, so a summary of such a session is verified against its file instead of answering `session_gone`.
+	 * A failed directory retry lists just its original path, clearing its recorded failure only on success.
 	 * Returns whether any file was ingested.
 	 */
-	private ingestUnknownSessionFiles(): boolean {
-		let ingested = false;
+	private discoverUnknownSessionFiles(retry?: { path: string; key: string }): boolean {
 		let files: SessionFile[];
 		try {
-			files = this.discoverSessionFiles();
+			files = retry ? this.listSessionFiles(retry.path) : this.discoverSessionFiles();
 		} catch (error) {
 			// The directory cannot be listed now: recorded with its real cause, and the read answers from what is indexed.
-			const [directory] = getDefaultSessionDirCandidates(this.workingDirectory, this.agentDirectory);
+			const directory = retry?.path ?? getDefaultSessionDirCandidates(this.workingDirectory, this.agentDirectory)[0];
 			if (directory !== undefined) this.skipSource(directory, this.failureReason("read", error));
 			return false;
 		}
+		if (retry) this.skippedPaths.delete(retry.key);
+		let ingested = false;
 		for (const file of files) {
 			this.checkpoint();
 			const key = pathKey(file.path);
@@ -1149,11 +1130,7 @@ export class TranscriptRecallProcessor {
 			this.recordIngestFailure(record.path, error);
 			return record.skip !== skipBefore;
 		}
-		if (!record.state) {
-			this.ingestFile(record.path, false, metadata);
-			return record.state !== undefined || record.skip !== skipBefore;
-		}
-		if (metadata.size > record.observedSize) {
+		if (!record.state || metadata.size > record.observedSize) {
 			this.ingestFile(record.path, false, metadata);
 		} else if (metadata.size < record.observedSize || metadata.mtimeMs !== record.mtimeMs) {
 			this.ingestFile(record.path, true, metadata);
@@ -1161,6 +1138,18 @@ export class TranscriptRecallProcessor {
 			return false;
 		}
 		return record.state !== undefined || record.skip !== skipBefore;
+	}
+
+	/** Refresh a held listing or named sessions, publishing the whole pass before the caller reads its results. */
+	private refreshSessions(sessions: Iterable<string | SessionRecord>): boolean {
+		let changed = false;
+		for (const session of sessions) {
+			this.checkpoint();
+			const record = typeof session === "string" ? this.recordsById.get(session) : session;
+			if (record && this.refreshSession(record)) changed = true;
+		}
+		if (changed) this.postCoverage();
+		return changed;
 	}
 
 	/** The refresh a single-session read runs before it answers: the named session, with any change posted first. */
@@ -1384,12 +1373,7 @@ export class TranscriptRecallProcessor {
 				`${held.length} sessions are indexed; listing is limited to ${TRANSCRIPT_RECALL_MAX_LISTED_SESSIONS}.`,
 			);
 		}
-		let changed = false;
-		for (const record of held) {
-			this.checkpoint();
-			if (this.refreshSession(record)) changed = true;
-		}
-		if (changed) this.postCoverage();
+		this.refreshSessions(held);
 		// A session whose file was found gone or unreadable is no longer held: it leaves the listing, and the coverage says why.
 		const indexed = held.filter((record) => record.state !== undefined);
 		indexed.sort((left, right) => {
@@ -1467,13 +1451,7 @@ export class TranscriptRecallProcessor {
 		if ([...dependsThrough.keys()].some((sessionId) => !this.recordsById.has(sessionId))) this.refreshFailedSources();
 		// Every named session is then brought to its file state at this request's stat, before any verdict, so every
 		// verdict and observed revision comes from that state; one coverage post carries the refresh's lineage bumps.
-		let changed = false;
-		for (const sessionId of dependsThrough.keys()) {
-			this.checkpoint();
-			const record = this.recordsById.get(sessionId);
-			if (record && this.refreshSession(record)) changed = true;
-		}
-		if (changed) this.postCoverage();
+		this.refreshSessions(dependsThrough.keys());
 		const verdicts: TranscriptLineageRangeVerdict[] = [];
 		for (const check of request.checks) {
 			this.checkpoint();
@@ -1561,14 +1539,7 @@ export class TranscriptRecallProcessor {
 		let hits = run();
 		for (;;) {
 			this.checkpoint();
-			let changed = false;
-			for (const sessionId of new Set(hits.map((hit) => hit.span.ref.sessionId))) {
-				this.checkpoint();
-				const record = this.recordsById.get(sessionId);
-				if (record && this.refreshSession(record)) changed = true;
-			}
-			if (!changed) break;
-			this.postCoverage();
+			if (!this.refreshSessions(new Set(hits.map((hit) => hit.span.ref.sessionId)))) break;
 			hits = run();
 		}
 		this.checkpoint();

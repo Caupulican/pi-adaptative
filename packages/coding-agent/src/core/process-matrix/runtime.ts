@@ -30,12 +30,15 @@ import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { warmHostIdentity } from "../../kernel/reliability/host-identity.ts";
 import { judgeOwner, ownProcessOwner } from "../../kernel/reliability/owner-identity.ts";
-import type { ProcessObservation } from "../../kernel/reliability/process-tree.ts";
+import { isPositiveSafePid, type ProcessObservation } from "../../kernel/reliability/process-tree.ts";
+import { runSettlesWithin } from "../../kernel/timer-port.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isAgentIdentity } from "../orchestration/agent-resume.ts";
 import type { AgentIdentityContract } from "../orchestration/contracts.ts";
 import { getParentPid, getParentSessionId, getProcessTaskRef } from "../process-identity.ts";
 import type { ResolvedProcessMatrixSettings } from "../settings/settings-schema.ts";
 import { type RepeatingAlarm, repeatEvery, SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
+import { isPositiveSafeInteger } from "../util/value-guards.ts";
 import { getBoundWorktreeLaneKey } from "../worktree-sync/lane-binding.ts";
 import type {
 	OrphanCleanupRequest,
@@ -59,8 +62,7 @@ import {
 	applyAdoption,
 	applyHeartbeat,
 	beginWindDown,
-	buildMasterEntry,
-	buildWorkerEntry,
+	buildProcessEntry,
 	classifyParentLiveness,
 	detectOrphanedWorkers,
 	markClosed,
@@ -85,16 +87,9 @@ export {
 
 /** Storage boundary for the process-matrix coordinator. Runtime state transitions depend on this
  * port, while the filesystem adapter remains the single production implementation. */
-export interface ProcessMatrixStorePort {
-	listEntries: typeof listEntries;
-	readEntry: typeof readEntry;
-	removeEntryIfUnchanged: typeof removeEntryIfUnchanged;
-	writeEntry: typeof writeEntry;
-	writeEntryIfUnchanged: typeof writeEntryIfUnchanged;
-	writeEntryIfUnchangedSync: typeof writeEntryIfUnchangedSync;
-}
+export type ProcessMatrixStorePort = typeof localProcessMatrixStore;
 
-export const localProcessMatrixStore: ProcessMatrixStorePort = Object.freeze({
+export const localProcessMatrixStore = Object.freeze({
 	listEntries,
 	readEntry,
 	removeEntryIfUnchanged,
@@ -193,25 +188,17 @@ async function settleWithin(
 	options: ProcessMatrixIdleOptions = {},
 ): Promise<ProcessMatrixIdleResult> {
 	const timeoutMs = options.timeoutMs ?? PROCESS_MATRIX_IDLE_WAIT_DEFAULT_MS;
-	let timer: NodeJS.Timeout | undefined;
-	const bound = new Promise<"timed_out">((resolve) => {
-		timer = setTimeout(() => resolve("timed_out"), Math.max(0, timeoutMs));
-		timer.unref?.();
-	});
-	try {
-		return await Promise.race([work().then((): "idle" => "idle"), bound]);
-	} finally {
-		clearTimeout(timer);
-	}
+	const pending = work();
+	// A real, unreferenced watchdog bounds the caller even while the supervision clock is paused.
+	if (!(await runSettlesWithin(pending, Math.max(0, timeoutMs), SYSTEM_TIMER_PORT))) return "timed_out";
+	await pending;
+	return "idle";
 }
+
 export const PROCESS_MATRIX_RESUMABLE_RETENTION_MS = 30 * 24 * 60 * 60_000;
 
 function resolveProcessMatrixStore(config: ProcessMatrixRuntimeConfig): ProcessMatrixStorePort {
 	return config.store ?? localProcessMatrixStore;
-}
-
-function describeError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 function nowIso(now: () => number): string {
@@ -272,12 +259,12 @@ function detectClockJump(previousTickMs: number, tickMs: number, intervalMs: num
 }
 
 function emitRuntimeNotice(config: ProcessMatrixRuntimeConfig, text: string): void {
+	const failed = (error: unknown) =>
+		config.onDiagnostic?.(`process-matrix: failed to notify session: ${causeHeadline(error)}`);
 	try {
-		void Promise.resolve(config.notify(text)).catch((error: unknown) => {
-			config.onDiagnostic?.(`process-matrix: failed to notify session: ${describeError(error)}`);
-		});
+		void Promise.resolve(config.notify(text)).catch(failed);
 	} catch (error) {
-		config.onDiagnostic?.(`process-matrix: failed to notify session: ${describeError(error)}`);
+		failed(error);
 	}
 }
 
@@ -303,7 +290,7 @@ export async function startProcessMatrixRuntime(
 		}
 		return await startMasterBranch(config, now);
 	} catch (error) {
-		config.onDiagnostic?.(`process-matrix: runtime failed to start: ${describeError(error)}`);
+		config.onDiagnostic?.(`process-matrix: runtime failed to start: ${causeHeadline(error)}`);
 		return NOOP_HANDLE;
 	}
 }
@@ -312,19 +299,35 @@ export async function startProcessMatrixRuntime(
 // Master branch
 // ---------------------------------------------------------------------------
 
+async function registerEntry(
+	config: ProcessMatrixRuntimeConfig,
+	store: ProcessMatrixStorePort,
+	now: () => number,
+	worker?: Parameters<typeof buildProcessEntry>[3],
+): Promise<ProcessMatrixEntry> {
+	const entry = buildProcessEntry(config.agent, ownProcessOwner(), nowIso(now), worker);
+	const { role, entryId } = entry;
+	try {
+		await store.writeEntry(config.agentDir, entry);
+		harnessLog.info(
+			"process",
+			`a ${role} process registered its entry`,
+			role === "master" ? { entryId, pid: entry.pid } : { entryId, parentPid: entry.parentPid },
+		);
+	} catch (error) {
+		const reason = causeHeadline(error);
+		harnessLog.warn("process", `a ${role} process could not register its entry`, { reason });
+		config.onDiagnostic?.(`process-matrix: failed to register ${role} entry: ${reason}`);
+	}
+	return entry;
+}
+
 async function startMasterBranch(
 	config: ProcessMatrixRuntimeConfig,
 	now: () => number,
 ): Promise<ProcessMatrixRuntimeHandle> {
 	const store = resolveProcessMatrixStore(config);
-	let entry = buildMasterEntry({ agent: config.agent, owner: ownProcessOwner(), now: nowIso(now) });
-	try {
-		await store.writeEntry(config.agentDir, entry);
-		harnessLog.info("process", "a master process registered its entry", { entryId: entry.entryId, pid: entry.pid });
-	} catch (error) {
-		harnessLog.warn("process", "a master process could not register its entry", { reason: describeError(error) });
-		config.onDiagnostic?.(`process-matrix: failed to register master entry: ${describeError(error)}`);
-	}
+	let entry = await registerEntry(config, store, now);
 	// Workers learn this master died from the kernel closing their connection, not from a timer.
 	const presence = await startPresenceBeacon(config.agent.resumeContext.sessionId, config.onDiagnostic);
 
@@ -344,7 +347,7 @@ async function startMasterBranch(
 			try {
 				config.recordClockJump?.(clockJump);
 			} catch (error) {
-				config.onDiagnostic?.(`process-matrix: failed to record a clock jump: ${describeError(error)}`);
+				config.onDiagnostic?.(`process-matrix: failed to record a clock jump: ${causeHeadline(error)}`);
 			}
 		}
 		if (stopped || !ownsEntry || heartbeatTask) return;
@@ -367,7 +370,7 @@ async function startMasterBranch(
 				config.onDiagnostic?.("process-matrix: master entry ownership moved to a newer process generation");
 			})
 			.catch((error: unknown) => {
-				config.onDiagnostic?.(`process-matrix: failed to write master heartbeat: ${describeError(error)}`);
+				config.onDiagnostic?.(`process-matrix: failed to write master heartbeat: ${causeHeadline(error)}`);
 			})
 			.finally(() => {
 				heartbeatTask = undefined;
@@ -388,14 +391,14 @@ async function startMasterBranch(
 	process.once("exit", closeOnExit);
 
 	const maintenance = reconcileAndRunOrphanScan(config, now, lifetime.signal).catch((error: unknown) => {
-		config.onDiagnostic?.(`process-matrix: maintenance failed: ${describeError(error)}`);
+		config.onDiagnostic?.(`process-matrix: maintenance failed: ${causeHeadline(error)}`);
 		return [] as ProcessMatrixEntry[];
 	});
 	// The owner's answer is human-paced: it never gates maintenance, and stop() aborts it.
 	const ownerDecisions = maintenance
 		.then((pending) => askOwnerAboutOrphans(config, pending, now, lifetime.signal))
 		.catch((error: unknown) => {
-			config.onDiagnostic?.(`process-matrix: owner decision failed: ${describeError(error)}`);
+			config.onDiagnostic?.(`process-matrix: owner decision failed: ${causeHeadline(error)}`);
 		});
 
 	return {
@@ -450,7 +453,7 @@ async function reconcileAndRunOrphanScan(
 	try {
 		entries = await store.listEntries(config.agentDir);
 	} catch (error) {
-		config.onDiagnostic?.(`process-matrix: reconciliation failed to list entries: ${describeError(error)}`);
+		config.onDiagnostic?.(`process-matrix: reconciliation failed to list entries: ${causeHeadline(error)}`);
 		return [];
 	}
 	if (signal.aborted) return [];
@@ -481,20 +484,16 @@ async function reconcileAndRunOrphanScan(
 		.map((result) => result.reason);
 	if (failures.length === 1) throw failures[0];
 	if (failures.length > 1) throw new AggregateError(failures, "Process-matrix reconciliation mutations failed");
-	const recoveredOutcomes = mutationResults
-		.slice(pruneActions.length)
-		.map((result) => (result.status === "fulfilled" ? result.value : false));
+	const succeeded = (result: PromiseSettledResult<boolean>) => result.status === "fulfilled" && result.value;
 	if (signal.aborted) return [];
-	const recoveredCount = recoveredOutcomes.filter(Boolean).length;
+	const recoveredCount = mutationResults.slice(pruneActions.length).filter(succeeded).length;
 	if (recoveredCount > 0) {
 		harnessLog.info("process", "interrupted worker entries were recovered as resumable", { count: recoveredCount });
 		config.onDiagnostic?.(
 			`process-matrix: recovered ${recoveredCount} interrupted Pi worker entr${recoveredCount === 1 ? "y" : "ies"}`,
 		);
 	}
-	const reapedCount = mutationResults
-		.slice(0, pruneActions.length)
-		.filter((result) => result.status === "fulfilled" && result.value).length;
+	const reapedCount = mutationResults.slice(0, pruneActions.length).filter(succeeded).length;
 	if (reapedCount > 0)
 		harnessLog.info("process", "dead or closed process entries were reaped", { count: reapedCount });
 	const currentEntries = await store.listEntries(config.agentDir);
@@ -509,7 +508,6 @@ async function deliverTerminalNotifications(
 	now: () => number,
 	signal: AbortSignal,
 ): Promise<void> {
-	const store = resolveProcessMatrixStore(config);
 	for (const entry of entries) {
 		if (
 			signal.aborted ||
@@ -519,27 +517,7 @@ async function deliverTerminalNotifications(
 			entry.parentSessionId !== config.agent.resumeContext.sessionId
 		)
 			continue;
-		try {
-			await config.notify(formatTerminalNotification(entry));
-			if (signal.aborted) return;
-		} catch (error) {
-			config.onDiagnostic?.(
-				`process-matrix: failed to deliver terminal handoff for ${entry.entryId}: ${describeError(error)}`,
-			);
-			continue;
-		}
-		try {
-			const delivered = markTerminalNotificationDelivered(entry, nowIso(now));
-			if (!(await store.writeEntryIfUnchanged(config.agentDir, entry.entryId, entry, delivered))) {
-				config.onDiagnostic?.(
-					`process-matrix: terminal handoff changed before acknowledgement for ${entry.entryId}`,
-				);
-			}
-		} catch (error) {
-			config.onDiagnostic?.(
-				`process-matrix: failed to acknowledge terminal handoff for ${entry.entryId}: ${describeError(error)}`,
-			);
-		}
+		await notifyResumedWorkerTerminal(config, entry, signal, now);
 	}
 }
 
@@ -560,8 +538,8 @@ async function runOrphanScan(
 	for (const orphan of orphans) {
 		if (signal.aborted) return awaitingOwner;
 		const recoveryBoundary = getAutomaticRecoveryBoundary(config, orphan);
-		const exactResumedParent = recoveryBoundary === undefined;
-		if (!exactResumedParent) {
+		const standing = judge(orphan);
+		if (recoveryBoundary !== undefined) {
 			// Foreign workers are never claimed or cleaned up implicitly. A dead one gets no resume
 			// prompt; a still-live one is put to the owner (askOwnerAboutOrphans) and only an explicit
 			// yes asks it to wind down. Only a still-live foreign worker is worth a loud, repeated
@@ -570,20 +548,13 @@ async function runOrphanScan(
 			// bounded reconciliation (see reconcileAndRunOrphanScan) already ages it out over
 			// PROCESS_MATRIX_RESUMABLE_RETENTION_MS without help from this diagnostic, so
 			// repeating the warning on every startup until that TTL elapses is pure noise.
-			if (judge(orphan) === "alive") {
+			if (standing === "alive") {
 				reportUnrecoveredOrphan(config, orphan, recoveryBoundary);
 				awaitingOwner.push(orphan);
 			}
 			continue;
 		}
-		const standing = judge(orphan);
-		if (standing === "dead") {
-			await resumeDeadOrphan(config, orphan, signal);
-			continue;
-		}
-		if (standing === "alive") {
-			await adoptLiveOrphan(config, orphan, signal);
-		}
+		if (standing === "dead" || standing === "alive") await recoverOrphan(config, orphan, standing, signal);
 	}
 	return awaitingOwner;
 }
@@ -614,13 +585,13 @@ function reportUnrecoveredOrphan(config: ProcessMatrixRuntimeConfig, orphan: Pro
 	);
 }
 
-/** Same worker process generation under the same recorded ownership; only its lifecycle state may differ. */
-function isSameWorkerGeneration(shown: ProcessMatrixEntry, current: ProcessMatrixEntry): boolean {
+/** A launched worker can self-register with a new start timestamp, but its logical binding must match. */
+function sameWorkerBinding(shown: ProcessMatrixEntry, current: ProcessMatrixEntry): boolean {
 	return (
 		current.role === "worker" &&
-		current.status !== "closed" &&
+		current.entryId === shown.entryId &&
+		isDeepStrictEqual(current.agent, shown.agent) &&
 		current.pid === shown.pid &&
-		current.startedAt === shown.startedAt &&
 		current.parentPid === shown.parentPid &&
 		current.parentSessionId === shown.parentSessionId &&
 		current.taskRef === shown.taskRef
@@ -658,7 +629,7 @@ async function askOwnerAboutOrphans(
 				signal,
 			);
 		} catch (error) {
-			config.onDiagnostic?.(`process-matrix: owner question for ${orphan.entryId} failed: ${describeError(error)}`);
+			config.onDiagnostic?.(`process-matrix: owner question for ${orphan.entryId} failed: ${causeHeadline(error)}`);
 		}
 		if (signal.aborted) return;
 		if (decision !== "approved") {
@@ -667,7 +638,7 @@ async function askOwnerAboutOrphans(
 			);
 			continue;
 		}
-		await requestWorkerCleanup(config, orphan, now);
+		await requestWorkerCleanup(config, orphan, now, signal);
 	}
 	if (orphans.length > MAX_OWNER_CLEANUP_PROMPTS) {
 		config.onDiagnostic?.(
@@ -680,6 +651,7 @@ async function requestWorkerCleanup(
 	config: ProcessMatrixRuntimeConfig,
 	shown: ProcessMatrixEntry,
 	now: () => number,
+	signal: AbortSignal,
 ): Promise<void> {
 	const store = resolveProcessMatrixStore(config);
 	let expected = shown;
@@ -688,6 +660,7 @@ async function requestWorkerCleanup(
 		// while the owner reads the question; the fence is the process generation the owner was shown.
 		const judge = ownerJudge(config);
 		for (let attempt = 0; attempt < 3; attempt++) {
+			if (signal.aborted) return;
 			if (judge(expected) !== "alive") {
 				config.onDiagnostic?.(
 					`process-matrix: orphan ${shown.entryId} exited before cleanup was requested; nothing written`,
@@ -708,8 +681,14 @@ async function requestWorkerCleanup(
 				return;
 			}
 			const current = await store.readEntry(config.agentDir, shown.entryId);
+			if (signal.aborted) return;
 			if (current?.windDownReason === "user_cleanup" && current.status !== "closed") return;
-			if (!current || !isSameWorkerGeneration(shown, current)) {
+			if (
+				!current ||
+				current.status === "closed" ||
+				current.startedAt !== shown.startedAt ||
+				!sameWorkerBinding(shown, current)
+			) {
 				config.onDiagnostic?.(
 					`process-matrix: orphan ${shown.entryId} changed identity after it was shown to the owner; nothing written`,
 				);
@@ -719,38 +698,21 @@ async function requestWorkerCleanup(
 		}
 		config.onDiagnostic?.(`process-matrix: orphan ${shown.entryId} kept changing; cleanup not requested`);
 	} catch (error) {
-		config.onDiagnostic?.(`process-matrix: failed to request cleanup for ${shown.entryId}: ${describeError(error)}`);
+		config.onDiagnostic?.(`process-matrix: failed to request cleanup for ${shown.entryId}: ${causeHeadline(error)}`);
 	}
 }
 
-async function adoptLiveOrphan(
+async function recoverOrphan(
 	config: ProcessMatrixRuntimeConfig,
 	orphan: ProcessMatrixEntry,
+	standing: "alive" | "dead",
 	signal: AbortSignal,
 ): Promise<void> {
 	const store = resolveProcessMatrixStore(config);
 	if (signal.aborted) return;
-	const adopted = applyAdoption(orphan, {
-		parentPid: process.pid,
-		parentSessionId: config.agent.resumeContext.sessionId,
-	});
-	try {
-		if (!(await store.writeEntryIfUnchanged(config.agentDir, orphan.entryId, orphan, adopted))) return;
-		if (signal.aborted) await store.writeEntryIfUnchanged(config.agentDir, orphan.entryId, adopted, orphan);
-	} catch (error) {
-		config.onDiagnostic?.(`process-matrix: failed to write adoption for ${orphan.entryId}: ${describeError(error)}`);
-	}
-}
-
-async function resumeDeadOrphan(
-	config: ProcessMatrixRuntimeConfig,
-	orphan: ProcessMatrixEntry,
-	signal: AbortSignal,
-): Promise<void> {
-	const store = resolveProcessMatrixStore(config);
-	if (signal.aborted) return;
-	const payload = orphan.resumable;
-	if (!payload || !config.resumeWorker) {
+	// A live worker adopts the claim itself, even if it still carries an old resumable payload.
+	const payload = standing === "dead" ? orphan.resumable : undefined;
+	if (standing === "dead" && (!payload || !config.resumeWorker)) {
 		config.onDiagnostic?.(
 			`process-matrix: dead worker ${orphan.entryId} is not resumable because its launch context or resume launcher is unavailable`,
 		);
@@ -760,16 +722,18 @@ async function resumeDeadOrphan(
 		parentPid: process.pid,
 		parentSessionId: config.agent.resumeContext.sessionId,
 	});
+	const releaseClaim = () => store.writeEntryIfUnchanged(config.agentDir, orphan.entryId, claimed, orphan);
 	let launched: Extract<ResumeWorkerLaunchOutcome, { started: true }>;
 	try {
 		if (!(await store.writeEntryIfUnchanged(config.agentDir, orphan.entryId, orphan, claimed))) return;
 		if (signal.aborted) {
-			await store.writeEntryIfUnchanged(config.agentDir, orphan.entryId, claimed, orphan);
+			await releaseClaim();
 			return;
 		}
-		const launchOutcome = await config.resumeWorker(payload);
+		if (!payload) return;
+		const launchOutcome = await config.resumeWorker!(payload);
 		if (!launchOutcome.started) {
-			await store.writeEntryIfUnchanged(config.agentDir, orphan.entryId, claimed, orphan);
+			await releaseClaim();
 			harnessLog.warn("process", "an orphaned worker could not be resumed", {
 				entryId: orphan.entryId,
 			});
@@ -778,12 +742,18 @@ async function resumeDeadOrphan(
 		}
 		launched = launchOutcome;
 	} catch (error) {
+		if (!payload) {
+			config.onDiagnostic?.(
+				`process-matrix: failed to write adoption for ${orphan.entryId}: ${causeHeadline(error)}`,
+			);
+			return;
+		}
 		try {
-			await store.writeEntryIfUnchanged(config.agentDir, orphan.entryId, claimed, orphan);
+			await releaseClaim();
 		} catch {
 			// The original resumable record remains the intended recovery state.
 		}
-		config.onDiagnostic?.(`process-matrix: failed to resume ${orphan.entryId}: ${describeError(error)}`);
+		config.onDiagnostic?.(`process-matrix: failed to resume ${orphan.entryId}: ${causeHeadline(error)}`);
 		return;
 	}
 	const launchedEntry = rebindEntryProcess(claimed, launched.pid);
@@ -795,7 +765,7 @@ async function resumeDeadOrphan(
 			await store.writeEntryIfUnchanged(config.agentDir, claimed.entryId, claimed, launchedEntry);
 		} catch (error) {
 			config.onDiagnostic?.(
-				`process-matrix: failed to record resumed worker pid for ${orphan.entryId}: ${describeError(error)}`,
+				`process-matrix: failed to record resumed worker pid for ${orphan.entryId}: ${causeHeadline(error)}`,
 			);
 		}
 	} else {
@@ -807,7 +777,7 @@ async function resumeDeadOrphan(
 		(result) => persistResumedWorkerTerminal(config, launchedEntry, claimed, result, signal),
 		(error: unknown) => {
 			config.onDiagnostic?.(
-				`process-matrix: resumed agent ${payload.agent.agentId} terminal signal failed: ${describeError(error)}`,
+				`process-matrix: resumed agent ${payload.agent.agentId} terminal signal failed: ${causeHeadline(error)}`,
 			);
 		},
 	);
@@ -823,51 +793,25 @@ async function persistResumedWorkerTerminal(
 	const store = resolveProcessMatrixStore(config);
 	try {
 		const observedAt = new Date().toISOString();
-		const terminal = markTerminal(claimed, result, observedAt);
-		if (await store.writeEntryIfUnchanged(config.agentDir, claimed.entryId, claimed, terminal)) {
-			harnessLog.info("process", "a resumed worker process exited", {
-				entryId: claimed.entryId,
-				code: result.code,
-				signal: result.signal,
-			});
-			if (lifetime.aborted) return;
+		const publish = async (expected: ProcessMatrixEntry | undefined, source = claimed): Promise<boolean> => {
+			const terminal = markTerminal(source, result, observedAt);
+			if (!(await store.writeEntryIfUnchanged(config.agentDir, claimed.entryId, expected, terminal))) return false;
+			if (expected === claimed)
+				harnessLog.info("process", "a resumed worker process exited", { entryId: claimed.entryId, ...result });
 			await notifyResumedWorkerTerminal(config, terminal, lifetime);
-			return;
-		}
-		const selfRegistered = await store.readEntry(config.agentDir, claimed.entryId);
-		if (
-			selfRegistered?.pid === claimed.pid &&
-			selfRegistered.role === claimed.role &&
-			selfRegistered.parentPid === claimed.parentPid &&
-			selfRegistered.parentSessionId === claimed.parentSessionId &&
-			selfRegistered.taskRef === claimed.taskRef &&
-			isDeepStrictEqual(selfRegistered.agent, claimed.agent)
-		) {
-			const registeredTerminal = markTerminal(selfRegistered, result, observedAt);
-			if (await store.writeEntryIfUnchanged(config.agentDir, claimed.entryId, selfRegistered, registeredTerminal)) {
-				if (lifetime.aborted) return;
-				await notifyResumedWorkerTerminal(config, registeredTerminal, lifetime);
-				return;
-			}
-		}
-		// If recording the spawned PID failed (or shutdown won the race immediately after spawn), the
-		// untouched pre-launch claim proves no newer process has taken this logical entry. Upgrade it
-		// to the actual exited process before persisting its terminal handoff.
-		const fallbackTerminal = markTerminal(rebindEntryProcess(preLaunchClaim, claimed.pid), result, observedAt);
-		if (await store.writeEntryIfUnchanged(config.agentDir, claimed.entryId, preLaunchClaim, fallbackTerminal)) {
-			if (lifetime.aborted) return;
-			await notifyResumedWorkerTerminal(config, fallbackTerminal, lifetime);
-			return;
-		}
-		if (await store.writeEntryIfUnchanged(config.agentDir, claimed.entryId, undefined, terminal)) {
-			if (lifetime.aborted) return;
-			await notifyResumedWorkerTerminal(config, terminal, lifetime);
-			return;
-		}
+			return true;
+		};
+		if (await publish(claimed)) return;
+		const registered = await store.readEntry(config.agentDir, claimed.entryId);
+		if (registered && sameWorkerBinding(claimed, registered) && (await publish(registered, registered))) return;
+		// A failed PID bridge leaves the pre-launch claim. Only that exact record or an absent
+		// record permits the terminal handoff without the replacement's registration.
+		if (await publish(preLaunchClaim, rebindEntryProcess(preLaunchClaim, claimed.pid))) return;
+		if (await publish(undefined)) return;
 		config.onDiagnostic?.(`process-matrix: ignored stale terminal handoff for ${claimed.entryId}`);
 	} catch (error) {
 		config.onDiagnostic?.(
-			`process-matrix: failed to persist terminal handoff for ${claimed.entryId}: ${describeError(error)}`,
+			`process-matrix: failed to persist terminal handoff for ${claimed.entryId}: ${causeHeadline(error)}`,
 		);
 	}
 }
@@ -876,13 +820,20 @@ async function notifyResumedWorkerTerminal(
 	config: ProcessMatrixRuntimeConfig,
 	terminal: ProcessMatrixEntry,
 	lifetime: AbortSignal,
+	replayClock?: () => number,
 ): Promise<void> {
-	const store = resolveProcessMatrixStore(config);
 	if (lifetime.aborted) return;
+	const store = resolveProcessMatrixStore(config);
+	let operation = "deliver";
 	try {
 		await config.notify(formatTerminalNotification(terminal));
 		if (lifetime.aborted) return;
-		const delivered = markTerminalNotificationDelivered(terminal, new Date().toISOString());
+		// Replay timestamps and diagnoses acknowledgement separately. Live delivery uses the exit clock.
+		if (replayClock) operation = "acknowledge";
+		const delivered = markTerminalNotificationDelivered(
+			terminal,
+			replayClock ? nowIso(replayClock) : new Date().toISOString(),
+		);
 		if (!(await store.writeEntryIfUnchanged(config.agentDir, terminal.entryId, terminal, delivered))) {
 			config.onDiagnostic?.(
 				`process-matrix: terminal handoff changed before acknowledgement for ${terminal.entryId}`,
@@ -890,7 +841,7 @@ async function notifyResumedWorkerTerminal(
 		}
 	} catch (error) {
 		config.onDiagnostic?.(
-			`process-matrix: failed to deliver terminal handoff for ${terminal.entryId}: ${describeError(error)}`,
+			`process-matrix: failed to ${operation} terminal handoff for ${terminal.entryId}: ${causeHeadline(error)}`,
 		);
 	}
 }
@@ -916,25 +867,12 @@ async function startWorkerBranch(
 		);
 	}
 
-	let entry = buildWorkerEntry({
-		agent: config.agent,
-		owner: ownProcessOwner(),
-		now: nowIso(now),
+	let entry = await registerEntry(config, store, now, {
 		parentPid: initialParentPid,
-		...(parentSessionId !== undefined ? { parentSessionId } : {}),
-		...(taskRef !== undefined ? { taskRef } : {}),
-		...(taskSummary !== undefined ? { taskSummary } : {}),
+		parentSessionId,
+		taskRef,
+		taskSummary,
 	});
-	try {
-		await store.writeEntry(config.agentDir, entry);
-		harnessLog.info("process", "a worker process registered its entry", {
-			entryId: entry.entryId,
-			parentPid: initialParentPid,
-		});
-	} catch (error) {
-		harnessLog.warn("process", "a worker process could not register its entry", { reason: describeError(error) });
-		config.onDiagnostic?.(`process-matrix: failed to register worker entry: ${describeError(error)}`);
-	}
 
 	let currentParentPid = initialParentPid;
 	let currentParentSessionId = parentSessionId;
@@ -946,11 +884,10 @@ async function startWorkerBranch(
 	let preserveResumableOnExit = false;
 	let stopTask: Promise<void> | undefined;
 	let ownershipGeneration = 0;
-	let ownershipPending = false;
+	const pending = { ownership: false, presence: false };
 	let unsubscribeOwnership: (() => void) | undefined;
 	let presenceWatch: PresenceWatch | undefined;
 	let presenceSessionId: string | undefined;
-	let presenceCheckPending = false;
 	// Wall-clock observation between watcher ticks. A gap far beyond the cadence is a suspended or
 	// stalled host, in which the parent's heartbeat is stale for the same reason this worker's tick is late.
 	let previousWatchTickMs = now();
@@ -958,7 +895,7 @@ async function startWorkerBranch(
 	const heartbeatAgeBoundMs = config.settings.heartbeatMs * 2 + config.settings.watcherPollMs;
 	const reportOwnershipError = (error: unknown): void => {
 		try {
-			config.onDiagnostic?.(`process-matrix: parent ownership observation failed: ${describeError(error)}`);
+			config.onDiagnostic?.(`process-matrix: parent ownership observation failed: ${causeHeadline(error)}`);
 		} catch {
 			/* A diagnostic cannot escape an ownership event or interrupt teardown. */
 		}
@@ -979,6 +916,7 @@ async function startWorkerBranch(
 		watch?.dispose();
 	};
 	const generationStartedAt = entry.startedAt;
+	let superseded = false;
 	const closeOnExit = (code: number | null = null): void => {
 		if (preserveResumableOnExit) return;
 		try {
@@ -990,112 +928,77 @@ async function startWorkerBranch(
 	};
 	process.once("exit", closeOnExit);
 
-	const closeWorker = async (): Promise<void> => {
-		if (stopped) return;
-		stopped = true;
-		stopOwnershipObserver();
-		detachPresence();
-		timer?.stop();
-		timer = undefined;
-		if (!preserveResumableOnExit) {
-			// Normal runtime shutdown can await the lock and Windows rename retry policy. Keep the
-			// synchronous exit hook only as a last-chance process-exit fallback: using it here made a
-			// transient lock collision leave cooperative cleanup permanently in `winding_down`.
-			for (let attempt = 0; attempt < 3; attempt++) {
-				const expected = entry;
-				const terminal = markTerminal(expected, { code: null, signal: null }, nowIso(now));
-				try {
-					if (await store.writeEntryIfUnchanged(config.agentDir, expected.entryId, expected, terminal)) {
-						entry = terminal;
-						break;
-					}
-					const current = await store.readEntry(config.agentDir, expected.entryId);
-					if (current?.pid !== process.pid || current.startedAt !== generationStartedAt) {
-						config.onDiagnostic?.("process-matrix: worker entry ownership moved to a newer process generation");
-						break;
-					}
-					entry = current;
-				} catch (error) {
-					config.onDiagnostic?.(
-						`process-matrix: failed to persist worker terminal state: ${describeError(error)}`,
-					);
-					break;
-				}
-			}
-		} else {
-			// Wound down: the resumable payload must survive, so no terminal is written here. But a
-			// directive another writer left on THIS generation's entry (the sanctioned exception in this
-			// module's header -- e.g. an adoption whose `running` state only becomes true once this
-			// runtime confirms it) has no executor once we stop. Leaving it would present a stopped
-			// runtime as a live process. Restore only our own last-owned state, only while the stored
-			// record is still this generation's, and never a newer generation's.
-			for (let attempt = 0; attempt < 3; attempt++) {
-				try {
-					const current = await store.readEntry(config.agentDir, entry.entryId);
-					if (!current || current.pid !== process.pid || current.startedAt !== generationStartedAt) break;
-					if (isDeepStrictEqual(current, entry)) break;
-					if (await store.writeEntryIfUnchanged(config.agentDir, entry.entryId, current, entry)) break;
-				} catch (error) {
-					config.onDiagnostic?.(
-						`process-matrix: failed to restore worker resumable state: ${describeError(error)}`,
-					);
-					break;
-				}
-			}
-		}
-		process.off("exit", closeOnExit);
-	};
-
-	const stop = (): Promise<void> => {
-		stopTask ??= closeWorker();
-		return stopTask;
-	};
-
 	/**
 	 * This runtime owns an entry only while the record is still its own pid AND its own generation.
 	 * A recycled pid or a restarted runtime in the same process both produce a different `startedAt`,
 	 * so pid alone is not ownership.
 	 */
 	const ownsGeneration = (candidate: ProcessMatrixEntry | undefined): candidate is ProcessMatrixEntry =>
-		candidate !== undefined && candidate.pid === process.pid && candidate.startedAt === generationStartedAt;
+		candidate !== undefined &&
+		candidate.entryId === entry.entryId &&
+		candidate.pid === process.pid &&
+		candidate.startedAt === generationStartedAt;
 
-	/**
-	 * Ownership has moved to another generation. Stand down completely: no timer, no exit hook, no
-	 * further notice, exit request or write may touch the new owner's record.
-	 */
-	const relinquishOwnership = (): void => {
-		if (stopped) return;
+	const stopWatching = (): void => {
 		stopped = true;
 		stopOwnershipObserver();
 		detachPresence();
 		timer?.stop();
 		timer = undefined;
+	};
+
+	const relinquishOwnership = (): void => {
+		superseded = true;
+		if (stopped) return;
+		stopWatching();
 		process.off("exit", closeOnExit);
 		config.onDiagnostic?.("process-matrix: worker entry ownership moved to a newer process generation");
 	};
 
-	/**
-	 * Accept a freshly read record as this generation's own. Ownership is decided when a record is
-	 * ACCEPTED, not only when one is written: a tick whose directive answer needs no write still acts
-	 * on what it read -- it keeps polling, and its grace deadline can still request an exit that would
-	 * terminate the process the NEW generation is running in.
-	 */
-	const acceptOwnedRecord = (fresh: ProcessMatrixEntry | undefined): ProcessMatrixEntry | undefined => {
-		if (fresh === undefined) return undefined;
-		if (ownsGeneration(fresh)) return fresh;
+	// A fresh record can authorize a directive or process exit even when this tick writes nothing.
+	const readOwned = async (): Promise<ProcessMatrixEntry | undefined> => {
+		const fresh = await store.readEntry(config.agentDir, entry.entryId);
+		if (!fresh || (ownsGeneration(fresh) && fresh.status !== "closed")) return fresh;
 		relinquishOwnership();
 		return undefined;
 	};
 
+	const closeWorker = async (): Promise<void> => {
+		if (stopped) return;
+		stopWatching();
+		const preserve = preserveResumableOnExit;
+		try {
+			// An unexecuted adoption must not make a stopped worker appear live. Restore only the
+			// last resumable state of this generation; normal shutdown instead records its terminal.
+			let expected = preserve ? await readOwned() : entry;
+			for (let attempt = 0; expected && attempt < 3; attempt++) {
+				if (preserve && isDeepStrictEqual(expected, entry)) break;
+				const next = preserve ? entry : markTerminal(expected, { code: null, signal: null }, nowIso(now));
+				if (await store.writeEntryIfUnchanged(config.agentDir, expected.entryId, expected, next)) {
+					entry = next;
+					break;
+				}
+				expected = await readOwned();
+			}
+		} catch (error) {
+			const action = preserve ? "restore worker resumable state" : "persist worker terminal state";
+			config.onDiagnostic?.(`process-matrix: failed to ${action}: ${causeHeadline(error)}`);
+		} finally {
+			process.off("exit", closeOnExit);
+		}
+	};
+
+	const stop = (): Promise<void> => (stopTask ??= closeWorker());
+
+	const exitWorker = async (): Promise<void> => {
+		if (stopped) return;
+		await stop();
+		if (!superseded) await config.requestExit();
+	};
+
 	/**
-	 * The single fenced mutation gate for this branch. A watcher tick that was already awaiting a read
-	 * when `stop()` ran must not write, mutate in-memory state, or authorize a follow-on transition:
-	 * `closeWorker` has by then persisted the terminal record, and `closed` is terminal.
-	 *
-	 * The post-await fence does not need to undo a write that raced the fence. Writes are
-	 * compare-and-swap under the store's own entry lock, so `closeWorker`'s retry loop re-reads and
-	 * re-applies the terminal state; disk converges on terminal either way. What must not happen is
-	 * this tick continuing as if it still owned the lifecycle.
+	 * A tick already writing at shutdown can win the disk race. closeWorker retries against
+	 * that write; the post-await check prevents the old tick taking another transition.
 	 */
 	const persist = async (
 		expected: ProcessMatrixEntry,
@@ -1103,10 +1006,7 @@ async function startWorkerBranch(
 		failureContext: string,
 	): Promise<boolean> => {
 		if (stopped) return false;
-		// The watcher ticks hand a FRESH stored record here as `expected`, so the compare-and-swap
-		// would match whatever is on disk and succeed on its first try. The generation gate therefore
-		// has to run before the write, not only in the CAS-failure branch below: otherwise a directive
-		// written by a newer generation is executed by this one, overwriting its record.
+		// A new generation's freshly read directive would also satisfy compare-and-swap.
 		if (!ownsGeneration(expected)) {
 			relinquishOwnership();
 			return false;
@@ -1117,14 +1017,12 @@ async function startWorkerBranch(
 				entry = next;
 				return true;
 			}
-			const current = await store.readEntry(config.agentDir, expected.entryId);
+			const current = await readOwned();
 			if (stopped) return false;
-			// Same gate on the re-read: a same-generation directive is adopted, anything else is a
-			// newer owner whose record this runtime must not touch.
-			if (ownsGeneration(current)) entry = current;
+			if (current) entry = current;
 			else relinquishOwnership();
 		} catch (error) {
-			config.onDiagnostic?.(`process-matrix: ${failureContext}: ${describeError(error)}`);
+			config.onDiagnostic?.(`process-matrix: ${failureContext}: ${causeHeadline(error)}`);
 		}
 		return false;
 	};
@@ -1139,21 +1037,37 @@ async function startWorkerBranch(
 			))
 		)
 			return;
+		if (stopped) return;
 		preserveResumableOnExit = false;
 		emitRuntimeNotice(config, "process-matrix: the parent session requested a cooperative cleanup. Winding down.");
-		await stop();
-		await config.requestExit();
+		await exitWorker();
 	};
 
 	const runWatchTick = (tick: () => Promise<void>): Promise<void> => {
 		if (watchTask) return watchTask;
-		const task = tick().finally(() => {
-			if (watchTask === task) watchTask = undefined;
-			if (ownershipPending && !stopped) scheduleOwnershipRefresh();
-			if (presenceCheckPending && !stopped) schedulePresenceCheck();
-		});
-		watchTask = task;
-		return task;
+		// Publish the in-flight tick before any synchronous observer can enqueue a second writer.
+		watchTask = Promise.resolve()
+			.then(tick)
+			.finally(() => {
+				watchTask = undefined;
+				// Re-read ownership before judging a disconnect queued while the watcher was busy.
+				if (pending.ownership) scheduleCheck("ownership");
+				else if (pending.presence) scheduleCheck("presence");
+			});
+		return watchTask;
+	};
+
+	const scheduleCheck = (kind: keyof typeof pending): void => {
+		if (stopped) return;
+		pending[kind] = true;
+		if (watchTask) return;
+		void runWatchTick(async () => {
+			while (pending[kind] && !stopped) {
+				pending[kind] = false;
+				if (kind === "ownership") await refreshParentOwnership();
+				else await confirmParentLoss();
+			}
+		}).catch(reportOwnershipError);
 	};
 
 	const waitForIdle = (options?: ProcessMatrixIdleOptions): Promise<ProcessMatrixIdleResult> =>
@@ -1163,7 +1077,9 @@ async function startWorkerBranch(
 
 	const startHealthyWatch = (): void => {
 		if (stopped) return;
-		timer = repeatEvery(timers, config.settings.watcherPollMs, () => runWatchTick(healthyTick));
+		preserveResumableOnExit = false;
+		timer?.stop();
+		timer = repeatEvery(timers, config.settings.watcherPollMs, () => runWatchTick(watchTick));
 		attachPresence();
 	};
 
@@ -1180,22 +1096,10 @@ async function startWorkerBranch(
 			if (presenceWatch !== watch) return;
 			presenceWatch = undefined;
 			presenceSessionId = undefined;
-			if (wasConnected) schedulePresenceCheck();
+			if (wasConnected) scheduleCheck("presence");
 		});
 		presenceWatch = watch;
 		presenceSessionId = sessionId;
-	};
-
-	const schedulePresenceCheck = (): void => {
-		if (stopped) return;
-		presenceCheckPending = true;
-		if (watchTask) return;
-		void runWatchTick(async () => {
-			while (presenceCheckPending && !stopped) {
-				presenceCheckPending = false;
-				await confirmParentLoss();
-			}
-		}).catch(reportOwnershipError);
 	};
 
 	/** A dying master closes its descriptors before it is reaped, so for a moment its pid still answers. */
@@ -1221,19 +1125,17 @@ async function startWorkerBranch(
 			sessionId && observation === "alive"
 				? await store.readEntry(config.agentDir, buildEntryId("master", sessionId))
 				: undefined;
+		const nowMs = now();
 		return classifyParentLiveness({
 			parentPid: pid,
 			parentSessionId: sessionId,
 			observation,
 			parentEntry,
-			nowMs: now(),
+			nowMs,
 			maxHeartbeatAgeMs: heartbeatAgeBoundMs,
-			observerSuspended: now() < heartbeatForgivenUntil,
+			observerSuspended: nowMs < heartbeatForgivenUntil,
 		});
 	};
-
-	const parentIsAlive = async (pid: number, sessionId: string | undefined): Promise<boolean> =>
-		(await parentLiveness(pid, sessionId)).alive;
 
 	/** Record a tick's wall-clock gap; a suspension forgives a stale parent heartbeat for one heartbeat bound. */
 	const noteTickGap = (): void => {
@@ -1243,16 +1145,29 @@ async function startWorkerBranch(
 		if (jump) heartbeatForgivenUntil = tickMs + heartbeatAgeBoundMs;
 	};
 
+	const resumeSupervision = async (
+		owned: ProcessMatrixEntry,
+		parent: Pick<ProcessParentOwnership, "parentPid" | "parentSessionId">,
+		failureContext: string,
+	): Promise<boolean> => {
+		const next = applyAdoption(owned, parent);
+		if (!(await persist(owned, next, failureContext)) || stopped) return false;
+		currentParentPid = next.parentPid!;
+		currentParentSessionId = next.parentSessionId;
+		if (preserveResumableOnExit) startHealthyWatch();
+		else attachPresence();
+		return true;
+	};
+
 	const refreshParentOwnership = async (): Promise<void> => {
 		if (stopped || !config.parentOwnership) return;
 		try {
-			const owner = config.parentOwnership.read();
-			if (!owner) return;
+			const observed = config.parentOwnership.read();
+			if (!observed) return;
+			const owner = { ...observed };
 			if (
-				!Number.isSafeInteger(owner.generation) ||
-				owner.generation < 1 ||
-				!Number.isSafeInteger(owner.parentPid) ||
-				owner.parentPid < 1 ||
+				!isPositiveSafeInteger(owner.generation) ||
+				!isPositiveSafePid(owner.parentPid) ||
 				typeof owner.parentSessionId !== "string" ||
 				!owner.parentSessionId.trim() ||
 				owner.parentSessionId.length > 512
@@ -1265,71 +1180,13 @@ async function startWorkerBranch(
 				ownershipGeneration = owner.generation;
 				return;
 			}
-			if (!(await parentIsAlive(owner.parentPid, owner.parentSessionId)) || stopped) return;
-			const fresh = await store.readEntry(config.agentDir, entry.entryId);
-			if (stopped) return;
-			const owned = acceptOwnedRecord(fresh);
-			if (!owned || owned.status === "closed" || owned.windDownReason === "user_cleanup") return;
-			if (!(await persist(owned, applyAdoption(owned, owner), "failed to transfer worker supervision"))) return;
-			currentParentPid = owner.parentPid;
-			currentParentSessionId = owner.parentSessionId;
-			ownershipGeneration = owner.generation;
-			attachPresence();
-			if (preserveResumableOnExit) {
-				preserveResumableOnExit = false;
-				timer?.stop();
-				timer = undefined;
-				startHealthyWatch();
-			}
+			if (!(await parentLiveness(owner.parentPid, owner.parentSessionId)).alive || stopped) return;
+			const owned = await readOwned();
+			if (stopped || !owned || owned.windDownReason === "user_cleanup") return;
+			if (await resumeSupervision(owned, owner, "failed to transfer worker supervision"))
+				ownershipGeneration = owner.generation;
 		} catch (error) {
 			reportOwnershipError(error);
-		}
-	};
-
-	const scheduleOwnershipRefresh = (): void => {
-		if (stopped) return;
-		ownershipPending = true;
-		if (watchTask) return;
-		void runWatchTick(async () => {
-			while (ownershipPending && !stopped) {
-				ownershipPending = false;
-				await refreshParentOwnership();
-			}
-		}).catch(reportOwnershipError);
-	};
-
-	const healthyTick = async (): Promise<void> => {
-		if (stopped) return;
-		noteTickGap();
-		await refreshParentOwnership();
-		if (stopped) return;
-		// The owner-approved cleanup directive comes first: a worker whose parent is also gone must
-		// still honour it rather than overwrite it with a parent-lost wind-down.
-		const fresh = await store.readEntry(config.agentDir, entry.entryId);
-		if (stopped) return;
-		const owned = acceptOwnedRecord(fresh);
-		if (stopped) return;
-		if (
-			owned &&
-			pollWorkerDirective(owned, currentParentPid, { observeProcess: config.observeProcess }).code === "user_cleanup"
-		) {
-			await completeCooperativeCleanup(owned);
-			return;
-		}
-		const verdict = await parentLiveness(currentParentPid, currentParentSessionId);
-		// The liveness read is asynchronous; `stop()` may have completed while it was outstanding, and
-		// its verdict describes a lifecycle this tick no longer owns.
-		if (stopped) return;
-		if (!verdict.alive) {
-			await enterWindDown(verdict.code);
-			return;
-		}
-		attachPresence();
-		// Reconciliation ages out an entry whose pid it cannot judge (another host, an inconclusive probe)
-		// by this timestamp, so a supervised worker keeps it fresh on the master's heartbeat cadence. The
-		// write goes through the same generation-fenced gate as every other transition of this entry.
-		if (owned && now() - Date.parse(owned.heartbeatAt) >= config.settings.heartbeatMs) {
-			await persist(owned, applyHeartbeat(owned, nowIso(now)), "failed to write worker heartbeat");
 		}
 	};
 
@@ -1341,7 +1198,7 @@ async function startWorkerBranch(
 		if (expected.taskRef !== undefined) resumable.taskRef = expected.taskRef;
 		if (expected.taskSummary !== undefined) resumable.taskSummary = expected.taskSummary;
 		const woundDown = markResumable(beginWindDown(expected, "parent_lost", windDownAt), resumable, windDownAt);
-		if (!(await persist(expected, woundDown, "failed to write worker wind-down"))) return;
+		if (!(await persist(expected, woundDown, "failed to write worker wind-down")) || stopped) return;
 		harnessLog.warn("process", "the parent process is gone; this worker winds down to resumable", {
 			entryId: expected.entryId,
 			cause,
@@ -1360,76 +1217,55 @@ async function startWorkerBranch(
 	const startGraceWatch = (): void => {
 		if (stopped) return;
 		const graceDeadline = now() + config.settings.adoptionGraceMs;
-		timer = repeatEvery(timers, config.settings.watcherPollMs, () => runWatchTick(() => graceTick(graceDeadline)));
+		timer = repeatEvery(timers, config.settings.watcherPollMs, () => runWatchTick(() => watchTick(graceDeadline)));
 	};
 
-	const graceTick = async (graceDeadline: number): Promise<void> => {
+	const watchTick = async (graceDeadline?: number): Promise<void> => {
 		if (stopped) return;
-		// A suspension observed here forgives a stale parent heartbeat in the re-attach check below.
 		noteTickGap();
 		await refreshParentOwnership();
-		if (stopped || !preserveResumableOnExit) return;
-		const fresh = await store.readEntry(config.agentDir, entry.entryId);
-		// A stop that completed while this read was outstanding ends the grace window: neither an
-		// adoption nor a grace expiry may re-arm a timer, notify, or request exit after it.
+		if (stopped || (graceDeadline !== undefined && !preserveResumableOnExit)) return;
+		const owned = await readOwned();
 		if (stopped) return;
-		const owned = acceptOwnedRecord(fresh);
-		// Ownership moved while this window was open: no directive, no expiry, and above all no exit
-		// request -- that exit would end the newer generation's process.
-		if (stopped) return;
+		const directive =
+			owned && pollWorkerDirective(owned, currentParentPid, { observeProcess: config.observeProcess });
+		if (owned && directive?.code === "user_cleanup") return completeCooperativeCleanup(owned);
+		if (graceDeadline === undefined) {
+			const verdict = await parentLiveness(currentParentPid, currentParentSessionId);
+			// The liveness read is asynchronous; `stop()` may have completed while it was outstanding, and
+			// its verdict describes a lifecycle this tick no longer owns.
+			if (stopped) return;
+			if (!verdict.alive) {
+				await enterWindDown(verdict.code);
+				return;
+			}
+			attachPresence();
+			// Reconciliation ages out an entry whose pid it cannot judge (another host, an inconclusive probe)
+			// by this timestamp, so a supervised worker keeps it fresh on the master's heartbeat cadence. The
+			// write goes through the same generation-fenced gate as every other transition of this entry.
+			if (owned && now() - Date.parse(owned.heartbeatAt) >= config.settings.heartbeatMs) {
+				await persist(owned, applyHeartbeat(owned, nowIso(now)), "failed to write worker heartbeat");
+			}
+			return;
+		}
 		if (owned) {
-			const directive = pollWorkerDirective(owned, currentParentPid, { observeProcess: config.observeProcess });
-			if (directive.code === "adopt" && owned.parentSessionId) {
-				// The adopting master persists its session id with the pid. Require both on the next
-				// healthy tick; accepting a pid-only adoption would reintroduce the PID-reuse bug.
-				if (
-					!(await persist(
-						owned,
-						applyAdoption(owned, { parentPid: directive.parentPid, parentSessionId: owned.parentSessionId }),
-						"failed to write worker adoption",
-					))
-				)
-					return;
-				currentParentPid = directive.parentPid;
-				currentParentSessionId = owned.parentSessionId;
+			if (directive?.code === "adopt" && owned.parentSessionId) {
+				const parent = { parentPid: directive.parentPid, parentSessionId: owned.parentSessionId };
+				if (!(await resumeSupervision(owned, parent, "failed to write worker adoption")) || stopped) return;
 				harnessLog.info("process", "a worker was adopted by a new parent and resumes", {
 					entryId: owned.entryId,
 					parentPid: directive.parentPid,
 				});
-				preserveResumableOnExit = false;
-				timer?.stop();
-				timer = undefined;
-				startHealthyWatch();
 				emitRuntimeNotice(
 					config,
 					`process-matrix: adopted by a new parent (pid ${directive.parentPid}). Resuming.`,
 				);
 				return;
 			}
-			if (directive.code === "user_cleanup") {
-				await completeCooperativeCleanup(owned);
-				return;
-			}
-			// The same parent process and session heartbeating again (a stall or suspension, not a
-			// death): re-attach instead of exiting. A restarted master is a different pid and arrives
-			// as an adoption directive above.
-			if (owned.status !== "closed" && (await parentLiveness(currentParentPid, currentParentSessionId)).alive) {
-				if (stopped) return;
-				if (
-					!(await persist(
-						owned,
-						applyAdoption(owned, {
-							parentPid: currentParentPid,
-							...(currentParentSessionId !== undefined ? { parentSessionId: currentParentSessionId } : {}),
-						}),
-						"failed to write worker re-attachment",
-					))
-				)
-					return;
-				preserveResumableOnExit = false;
-				timer?.stop();
-				timer = undefined;
-				startHealthyWatch();
+			// A stalled parent can resume under the same PID and session during the grace window.
+			if (currentParentSessionId && (await parentLiveness(currentParentPid, currentParentSessionId)).alive) {
+				const parent = { parentPid: currentParentPid, parentSessionId: currentParentSessionId };
+				if (!(await resumeSupervision(owned, parent, "failed to write worker re-attachment")) || stopped) return;
 				emitRuntimeNotice(
 					config,
 					`process-matrix: parent process (pid ${currentParentPid}) is supervising again. Staying attached.`,
@@ -1437,14 +1273,11 @@ async function startWorkerBranch(
 				return;
 			}
 		}
-		if (now() >= graceDeadline) {
-			await stop();
-			await config.requestExit();
-		}
+		if (now() >= graceDeadline) await exitWorker();
 	};
 
 	try {
-		unsubscribeOwnership = config.parentOwnership?.subscribe(scheduleOwnershipRefresh, reportOwnershipError);
+		unsubscribeOwnership = config.parentOwnership?.subscribe(() => scheduleCheck("ownership"), reportOwnershipError);
 	} catch (error) {
 		reportOwnershipError(error);
 	}

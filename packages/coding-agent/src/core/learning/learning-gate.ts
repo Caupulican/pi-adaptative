@@ -47,14 +47,7 @@ function boundedDecisionSummary(summary: string): string {
 	return `${summary.slice(0, MAX_DECISION_SUMMARY_LENGTH - 1)}…`;
 }
 
-function learningDecision(args: {
-	kind: LearningDecision["kind"];
-	reasonCode: string;
-	confidence: number;
-	summary: string;
-	requiresApproval: boolean;
-	createdAt?: string;
-}): LearningDecision {
+export function learningDecision(args: LearningDecision): LearningDecision {
 	return {
 		kind: args.kind,
 		reasonCode: args.reasonCode,
@@ -74,33 +67,25 @@ export function evaluateLearningDecision(args: {
 	now?: string;
 }): LearningDecision {
 	const { proposal, confidence, observations, contradictions, settings, now } = args;
-
-	if (!settings.enabled) {
-		return learningDecision({
-			kind: "no-op",
-			reasonCode: "learning_disabled",
+	const decide = (kind: LearningDecision["kind"], reasonCode: string) =>
+		learningDecision({
+			kind,
+			reasonCode,
 			confidence,
 			summary: proposal.summary,
-			requiresApproval: false,
+			requiresApproval: kind === "proposal",
 			createdAt: now,
 		});
-	}
+
+	if (!settings.enabled) return decide("no-op", "learning_disabled");
 
 	// Comparisons with NaN are false: validate both evidence and policy before any eligibility
 	// comparison. Invalid input remains visible for review but can never authorize a durable write.
 	const invalidEvidence =
 		!isConfidence(confidence) || !isObservationCount(observations) || !isObservationCount(contradictions);
 	const invalidPolicy = !isConfidence(settings.confidenceThreshold) || !isObservationCount(settings.minObservations);
-	if (invalidEvidence || invalidPolicy) {
-		return learningDecision({
-			kind: "proposal",
-			reasonCode: invalidEvidence ? "invalid_learning_evidence" : "invalid_learning_policy",
-			confidence,
-			summary: proposal.summary,
-			requiresApproval: true,
-			createdAt: now,
-		});
-	}
+	if (invalidEvidence || invalidPolicy)
+		return decide("proposal", invalidEvidence ? "invalid_learning_evidence" : "invalid_learning_policy");
 
 	// A replace/remove supersedes or deletes an existing fact — the reflection engine's
 	// confront-before-write conflict signal — so by default it routes through approval rather than
@@ -108,105 +93,37 @@ export function evaluateLearningDecision(args: {
 	// short-circuits the decision outright: it FALLS THROUGH to the standard eligibility chain below,
 	// so a supersession auto-applies only when everything else (threshold/observations/evidence/
 	// rollback/autoApplyEnabled/layer) also passes.
-	if (contradictions > 0 && !settings.autoApplySupersessions) {
-		return learningDecision({
-			kind: "proposal",
-			reasonCode: "contradictions_present",
-			confidence,
-			summary: proposal.summary,
-			requiresApproval: true,
-			createdAt: now,
-		});
-	}
+	if (contradictions > 0 && !settings.autoApplySupersessions) return decide("proposal", "contradictions_present");
 
 	if (confidence < settings.confidenceThreshold) {
 		// Below-threshold confidence degrades to an approval-gated proposal, never a silent no-op:
 		// learning stays fail-closed (it can only auto-apply above the threshold) while remaining
 		// VISIBLE and audited. A silent no-op here disabled learning entirely under stock settings
 		// (reflectionSourceConfidence < confidenceThreshold, reflection writes carrying no evidenceIds).
-		return learningDecision({
-			kind: "proposal",
-			reasonCode: "below_confidence_threshold",
-			confidence,
-			summary: proposal.summary,
-			requiresApproval: true,
-			createdAt: now,
-		});
+		return decide("proposal", "below_confidence_threshold");
 	}
 
-	if (observations < settings.minObservations) {
-		return learningDecision({
-			kind: "proposal",
-			reasonCode: "insufficient_observations",
-			confidence,
-			summary: proposal.summary,
-			requiresApproval: true,
-			createdAt: now,
-		});
-	}
+	if (observations < settings.minObservations) return decide("proposal", "insufficient_observations");
 
 	if (settings.requireEvidence) {
 		const hasEvidence =
 			proposal.evidenceIds !== undefined &&
 			proposal.evidenceIds.length > 0 &&
 			proposal.evidenceIds.every((id) => typeof id === "string" && id.trim().length > 0);
-		if (!hasEvidence) {
-			return learningDecision({
-				kind: "proposal",
-				reasonCode: "missing_evidence",
-				confidence,
-				summary: proposal.summary,
-				requiresApproval: true,
-				createdAt: now,
-			});
-		}
+		if (!hasEvidence) return decide("proposal", "missing_evidence");
 	}
 
 	if (settings.requireRollbackPlan) {
 		const hasRollback = proposal.rollbackPlan !== undefined && proposal.rollbackPlan.trim().length > 0;
-		if (!hasRollback) {
-			return learningDecision({
-				kind: "proposal",
-				reasonCode: "missing_rollback_plan",
-				confidence,
-				summary: proposal.summary,
-				requiresApproval: true,
-				createdAt: now,
-			});
-		}
+		if (!hasRollback) return decide("proposal", "missing_rollback_plan");
 	}
 
-	if (!settings.autoApplyEnabled) {
-		return learningDecision({
-			kind: "proposal",
-			reasonCode: "auto_apply_disabled",
-			confidence,
-			summary: proposal.summary,
-			requiresApproval: true,
-			createdAt: now,
-		});
-	}
+	if (!settings.autoApplyEnabled) return decide("proposal", "auto_apply_disabled");
 
 	const isAllowed = settings.allowedAutoApplyLayers.includes(proposal.layer);
-	if (!isAllowed) {
-		return learningDecision({
-			kind: "proposal",
-			reasonCode: "layer_not_allowed_for_auto_apply",
-			confidence,
-			summary: proposal.summary,
-			requiresApproval: true,
-			createdAt: now,
-		});
-	}
+	if (!isAllowed) return decide("proposal", "layer_not_allowed_for_auto_apply");
 
-	return learningDecision({
-		kind: "apply",
-		reasonCode: "eligible_auto_apply",
-		confidence,
-		summary: proposal.summary,
-		requiresApproval: false,
-		createdAt: now,
-	});
+	return decide("apply", "eligible_auto_apply");
 }
 
 export function isLearningDecision(value: unknown): value is LearningDecision {

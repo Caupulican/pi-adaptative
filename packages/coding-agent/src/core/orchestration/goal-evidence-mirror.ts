@@ -1,10 +1,10 @@
 /** Compact goal coverage and exact ownership of current and legacy objective mirrors. */
 
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { GoalEvidenceKind, GoalEvidenceRef, GoalState, Requirement } from "../goals/goal-state.ts";
 import { requirementKey, requirementProofKey } from "../goals/requirement-proof.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger, isSha256Hex } from "../util/value-guards.ts";
 import {
 	type EvidenceContract,
 	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
@@ -33,7 +33,6 @@ const COVERAGE_FIELDS = [
 	"citationCount",
 	"identityNonce",
 ];
-const DIGEST = /^[a-f0-9]{64}$/u;
 const LEGACY_FIELDS = new Set(["sourceGoalEvidenceId", "sourceKind", "uri", "sourceGoalId", "sourceRequirementId"]);
 
 /** @deprecated Use goalCoverageMirrorId for new coverage. Remove when no journal retains per-citation mirror rows. */
@@ -42,15 +41,11 @@ export function goalEvidenceMirrorId(goalId: string, requirementId: string, evid
 	return [goalId, requirementId, evidenceId].every((part) => !part.includes(":")) &&
 		legacy.length <= MAX_ORCHESTRATION_IDENTIFIER_LENGTH
 		? legacy
-		: `goal-evidence-hash:${createHash("sha256")
-				.update(JSON.stringify([goalId, requirementId, evidenceId]))
-				.digest("hex")}`;
+		: `goal-evidence-hash:${sha256Json([goalId, requirementId, evidenceId])}`;
 }
 
 export function goalCoverageMirrorId(goalId: string, createdAt: string, requirementId: string, nonce = 0): string {
-	return `goal-coverage:v1:${createHash("sha256")
-		.update(JSON.stringify([goalId, createdAt, requirementId, nonce]))
-		.digest("hex")}`;
+	return `goal-coverage:v1:${sha256Json([goalId, createdAt, requirementId, nonce])}`;
 }
 
 function coverageSummary(count: number): string {
@@ -77,15 +72,12 @@ export function isGoalCoverageRecord(
 		!Number.isFinite(Date.parse(source.sourceGoalCreatedAt)) ||
 		typeof source.sourceRequirementId !== "string" ||
 		source.sourceRequirementId !== value.criterionId ||
-		typeof source.sourceRequirementKey !== "string" ||
-		!DIGEST.test(source.sourceRequirementKey) ||
+		!isSha256Hex(source.sourceRequirementKey) ||
 		typeof source.sourceProofKey !== "string" ||
 		!/^coverage-v2:[a-f0-9]{64}$/u.test(source.sourceProofKey) ||
-		!Number.isSafeInteger(source.citationCount) ||
-		Number(source.citationCount) <= 0 ||
-		!Number.isSafeInteger(source.identityNonce) ||
-		Number(source.identityNonce) < 0 ||
-		Number(source.identityNonce) > MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE_ROWS
+		!isPositiveSafeInteger(source.citationCount) ||
+		!isNonNegativeSafeInteger(source.identityNonce) ||
+		source.identityNonce > MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE_ROWS
 	)
 		return false;
 	return (
@@ -94,13 +86,13 @@ export function isGoalCoverageRecord(
 				source.sourceGoalId,
 				source.sourceGoalCreatedAt,
 				source.sourceRequirementId,
-				Number(source.identityNonce),
+				source.identityNonce,
 			) &&
 		value.kind === "observation" &&
 		value.trusted === true &&
 		Array.isArray(value.artifactIds) &&
 		value.artifactIds.length === 0 &&
-		value.summary === coverageSummary(Number(source.citationCount)) &&
+		value.summary === coverageSummary(source.citationCount) &&
 		typeof value.createdAt === "string" &&
 		Number.isFinite(Date.parse(value.createdAt))
 	);

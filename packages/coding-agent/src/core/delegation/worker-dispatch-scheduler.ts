@@ -65,8 +65,6 @@ export interface WorkerDispatchResourceSnapshot {
 	readonly queueCapacityNotificationPending: boolean;
 }
 
-export { formatWorkerDispatchWait } from "./worker-queue-view.ts";
-
 export interface WorkerDispatchSchedulerOptions {
 	agentDir: string;
 	/** Test seam for proving queue insertion rollback when reload-gate registration fails. */
@@ -104,7 +102,7 @@ interface PendingCancellation {
 	deregister?: () => void;
 }
 
-type CancellationOutcome = { state: "cancelled" } | { state: "unowned" } | { state: "failed"; error: unknown };
+type CancellationOutcome = Exclude<WorkerLaneOutcome, { state: "ran" }>;
 
 /**
  * Single owner of worker queue and promise transitions. Execution policy and durable lifecycle stay
@@ -136,6 +134,8 @@ export class WorkerDispatchScheduler {
 	private stopped = false;
 	private readonly validated = new Set<string>();
 	private readonly pendingCancellations = new Map<string, PendingCancellation>();
+	/** Publishing a durable cancellation can reenter drain before cancel() returns. */
+	private readonly cancelling = new Set<string>();
 	/**
 	 * The retry owner of retained durable cancellations, keyed by lane. Its backoff alarm retries a cancellation that
 	 * failed to commit even when no other scheduler signal ever arrives (an idle session), so the lane and its reload-gate
@@ -371,48 +371,34 @@ export class WorkerDispatchScheduler {
 	): void {
 		this.running.set(laneId, promise);
 		this.runningDispatchTokens.set(laneId, dispatchToken);
-		void promise.then(
-			(outcome) => {
-				let observed: WorkerLaneOutcome = { state: "ran", outcome };
-				try {
-					if (!outcome.started && !this.stopped && !this.options.isDisposed()) {
-						const reasonCode = outcome.skipReason ?? "worker_not_started";
-						const cancellation = this.cancelWithOutcome(laneId, reasonCode, dispatchToken);
-						if (cancellation.state === "failed")
-							this.retainPendingCancellation(laneId, reasonCode, dispatchToken, undefined, cancellation.error);
-						else if (cancellation.state === "unowned") observed = { state: "unowned" };
-					}
-				} finally {
-					this.settleLaneObservers(laneId, observed);
-					this.finishTrackedRun(laneId);
+		const settle = (result: Extract<WorkerLaneOutcome, { state: "ran" | "failed" }>) => {
+			let observed: WorkerLaneOutcome = result;
+			try {
+				if (result.state === "failed" && this.stopped) this.shutdownErrors.add(result.error);
+				// Shutdown already fenced the attempt for restart. A failed physical release must
+				// reject the join without replacing that suspension with a durable cancellation.
+				if ((result.state === "failed" || !result.outcome.started) && !this.stopped && !this.options.isDisposed()) {
+					const reasonCode =
+						result.state === "failed"
+							? "worker_background_error"
+							: (result.outcome.skipReason ?? "worker_not_started");
+					const cancellation = this.cancelWithOutcome(laneId, reasonCode, dispatchToken);
+					if (cancellation.state === "unowned") observed = cancellation;
 				}
-			},
-			(error: unknown) => {
-				if (this.stopped) this.shutdownErrors.add(error);
-				let observed: WorkerLaneOutcome = { state: "failed", error };
-				try {
-					// Shutdown already fenced the attempt for restart. A failed physical release must
-					// reject the join without replacing that suspension with a durable cancellation.
-					if (!this.stopped && !this.options.isDisposed()) {
-						const cancellation = this.cancelWithOutcome(laneId, "worker_background_error", dispatchToken);
-						if (cancellation.state === "failed")
-							this.retainPendingCancellation(
-								laneId,
-								"worker_background_error",
-								dispatchToken,
-								undefined,
-								cancellation.error,
-							);
-						else if (cancellation.state === "unowned") observed = { state: "unowned" };
-					}
+				if (result.state === "failed") {
+					const { error } = result;
 					this.warnBestEffort(
 						`Worker ${laneId} rejected: ${error instanceof Error ? error.message : String(error)}`,
 					);
-				} finally {
-					this.settleLaneObservers(laneId, observed);
-					this.finishTrackedRun(laneId);
 				}
-			},
+			} finally {
+				this.settleLaneObservers(laneId, observed);
+				this.finishTrackedRun(laneId);
+			}
+		};
+		void promise.then(
+			(outcome) => settle({ state: "ran", outcome }),
+			(error: unknown) => settle({ state: "failed", error }),
 		);
 	}
 
@@ -446,33 +432,19 @@ export class WorkerDispatchScheduler {
 		}
 	}
 
-	private retryPendingCancellations(): void {
-		for (const [laneId, pending] of [...this.pendingCancellations]) this.retryPendingCancellation(laneId, pending);
-	}
-
-	/** One attempt of one retained cancellation; a committed one settles the lane's observers. */
-	private retryPendingCancellation(laneId: string, pending: PendingCancellation): CancellationOutcome {
-		this.registerPendingCancellation(laneId, pending);
-		const cancellation = this.cancelWithOutcome(laneId, pending.reasonCode, pending.dispatchToken, pending.detail);
-		if (cancellation.state === "failed") return cancellation;
-		// A durable cancellation terminals the lane rather than freeing its deferred resume for
-		// promotion. Delete that ownership before removeQueued releases capacity to other lanes.
+	/** Initial decisions and retained retries publish only after the durable attempt settles. */
+	private cancelQueued(laneId: string, decision: PendingCancellation): CancellationOutcome {
+		const retained = this.pendingCancellations.get(laneId);
+		if (retained) this.registerPendingCancellation(laneId, retained);
+		const outcome = this.cancelWithOutcome(laneId, decision.reasonCode, decision.dispatchToken, decision.detail);
+		if (outcome.state === "failed") return outcome;
+		// Withdraw a retained resume before releasing capacity can promote it.
 		const hadDeferred = this.deferred.delete(laneId);
 		this.removePendingCancellation(laneId);
 		this.removeQueued(laneId);
-		const outcome: WorkerLaneOutcome =
-			cancellation.state === "cancelled"
-				? {
-						state: "cancelled",
-						reasonCode: pending.reasonCode,
-						...(pending.detail ? { detail: pending.detail } : {}),
-					}
-				: { state: "unowned" };
 		this.settleLaneObservers(laneId, outcome);
-		if (hadDeferred) {
-			this.settleLaneObservers(laneId, outcome, true);
-		}
-		return cancellation;
+		if (hadDeferred) this.settleLaneObservers(laneId, outcome, true);
+		return outcome;
 	}
 
 	/**
@@ -487,7 +459,7 @@ export class WorkerDispatchScheduler {
 			this.removePendingCancellation(laneId);
 			return undefined;
 		}
-		const outcome = this.retryPendingCancellation(laneId, pending);
+		const outcome = this.cancelQueued(laneId, pending);
 		if (outcome.state === "failed") throw outcome.error;
 		harnessLog.info("delegation", "a retained worker cancellation committed on its own retry", () => ({
 			reasonCode: pending.reasonCode,
@@ -523,19 +495,26 @@ export class WorkerDispatchScheduler {
 			this.pendingCancellations.get(laneId)?.dispatchToken,
 		detail?: string,
 	): CancellationOutcome {
+		this.cancelling.add(laneId);
 		try {
 			const cancelled = detail
 				? this.options.cancel(laneId, reasonCode, dispatchToken, detail)
 				: dispatchToken === undefined
 					? this.options.cancel(laneId, reasonCode)
 					: this.options.cancel(laneId, reasonCode, dispatchToken);
-			return cancelled === false ? { state: "unowned" } : { state: "cancelled" };
+			return cancelled === false
+				? { state: "unowned" }
+				: { state: "cancelled", reasonCode, ...(detail ? { detail } : {}) };
 		} catch (error) {
 			if (this.stopped) this.shutdownErrors.add(error);
+			else if (!this.options.isDisposed())
+				this.retainPendingCancellation(laneId, reasonCode, dispatchToken, detail, error);
 			this.warnBestEffort(
 				`Worker ${laneId} cancellation failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
 			return { state: "failed", error };
+		} finally {
+			this.cancelling.delete(laneId);
 		}
 	}
 
@@ -605,27 +584,28 @@ export class WorkerDispatchScheduler {
 		}
 	}
 
-	private currentQueuedRecord(
-		laneId: string,
-	): { state: "dispatchable"; record: LaneRecord } | { state: "missing" } | { state: "unowned" } {
+	private resolveQueuedRecord(laneId: string): LaneRecord | undefined {
+		// A retained control cancellation also supersedes any preflight already in flight.
+		if (this.pendingCancellations.has(laneId) || this.cancelling.has(laneId)) return undefined;
 		const record = this.options.getRecord(laneId);
-		if (!record) return { state: "missing" };
-		if (this.options.getDispatchToken) {
-			const expected = this.queuedDispatchTokens.get(laneId);
-			const current = this.options.getDispatchToken(laneId);
-			// Absence is not identity: two undefined values must never make stale ownership compare equal.
-			if (expected === undefined || current === undefined || current !== expected) return { state: "unowned" };
-		} else if (record.status !== "queued") {
-			// Tests and generic adapters without durable attempt identity retain the conservative status fence.
-			return { state: "unowned" };
+		if (record) {
+			if (this.options.getDispatchToken) {
+				// Two missing tokens never establish ownership.
+				const expected = this.queuedDispatchTokens.get(laneId);
+				if (expected !== undefined && this.options.getDispatchToken(laneId) === expected) return record;
+			} else if (record.status === "queued") return record;
 		}
-		return { state: "dispatchable", record };
-	}
-
-	private settleQueuedUnowned(laneId: string): void {
-		this.removePendingCancellation(laneId);
 		this.removeQueued(laneId);
-		this.settleLaneObservers(laneId, { state: "unowned" });
+		this.settleLaneObservers(
+			laneId,
+			record
+				? { state: "unowned" }
+				: {
+						state: "cancelled",
+						reasonCode: "orchestration_projection_missing",
+					},
+		);
+		return undefined;
 	}
 
 	private beginPreflight(request: WorkerDelegationRequest, record: LaneRecord): void {
@@ -668,39 +648,9 @@ export class WorkerDispatchScheduler {
 			if (this.preflights.get(laneId) !== token) return;
 			this.preflights.delete(laneId);
 			if (this.stopped || this.options.isDisposed() || !this.queued.has(laneId)) return;
-			const ownership = this.currentQueuedRecord(laneId);
-			if (ownership.state === "missing") {
-				this.removeQueued(laneId);
-				this.settleLaneObservers(laneId, {
-					state: "cancelled",
-					reasonCode: "orchestration_projection_missing",
-				});
-				return;
-			}
-			if (ownership.state === "unowned") {
-				this.settleQueuedUnowned(laneId);
-				return;
-			}
+			if (!this.resolveQueuedRecord(laneId)) return;
 			if (result.action === "cancel") {
-				const dispatchToken = this.queuedDispatchTokens.get(laneId);
-				const cancellation = this.cancelWithOutcome(laneId, result.reasonCode, dispatchToken, result.detail);
-				if (cancellation.state === "cancelled") {
-					this.removeQueued(laneId);
-					this.settleLaneObservers(laneId, {
-						state: "cancelled",
-						reasonCode: result.reasonCode,
-						...(result.detail ? { detail: result.detail } : {}),
-					});
-					return;
-				}
-				if (cancellation.state === "unowned") {
-					this.settleQueuedUnowned(laneId);
-					return;
-				}
-				// The durable cancellation failed: this lane is still owned and still executable, so no
-				// observer may be told it was cancelled. Retain it for the next scheduler signal, which
-				// retries the same reason through `retryPendingCancellations`.
-				this.retainPendingCancellation(laneId, result.reasonCode, dispatchToken, result.detail);
+				this.cancelQueued(laneId, result);
 				return;
 			}
 			this.validated.add(laneId);
@@ -722,7 +672,10 @@ export class WorkerDispatchScheduler {
 		try {
 			// Promise settlement and every later scheduler signal retry each retained durable cancellation
 			// once. Keep this outside the redrain loop so a reentrant signal cannot create a busy retry.
-			this.retryPendingCancellations();
+			for (const [laneId, pending] of [...this.pendingCancellations]) {
+				if (!this.cancelling.has(laneId) && this.pendingCancellations.get(laneId) === pending)
+					this.cancelQueued(laneId, pending);
+			}
 			this.promoteDeferred();
 			const runtime = runtimeGenerationAdmission(this.options.agentDir);
 			runtimeLease = runtime.tryAdmitWork({ kind: "lane", label: "worker dispatch" });
@@ -746,24 +699,13 @@ export class WorkerDispatchScheduler {
 				this.redrainRequested = false;
 				const passReservationAvailable = this.reservationAvailabilityRequested;
 				this.reservationAvailabilityRequested = false;
-				for (const { id: laneId, payload: request } of this.queued.ordered()) {
+				for (const entry of this.queued.ordered()) {
 					if (this.stopped || this.options.isDisposed()) break;
-					if (this.pendingCancellations.has(laneId)) continue;
+					const { id: laneId, payload: request } = entry;
+					if (this.queued.entry(laneId) !== entry) continue;
 					if (this.reservationBlocked.has(laneId) && !passReservationAvailable) continue;
-					const ownership = this.currentQueuedRecord(laneId);
-					if (ownership.state === "missing") {
-						this.removeQueued(laneId);
-						this.settleLaneObservers(laneId, {
-							state: "cancelled",
-							reasonCode: "orchestration_projection_missing",
-						});
-						continue;
-					}
-					if (ownership.state === "unowned") {
-						this.settleQueuedUnowned(laneId);
-						continue;
-					}
-					const record = ownership.record;
+					const record = this.resolveQueuedRecord(laneId);
+					if (!record) continue;
 					const admission = this.options.admit(request, record);
 					if (this.stopped || this.options.isDisposed()) break;
 					if (admission.action === "wait") {
@@ -774,47 +716,13 @@ export class WorkerDispatchScheduler {
 						continue;
 					}
 					this.waitStates.delete(laneId);
+					// A start just acquired its reservation. The preflight redrain must not wait for another signal.
+					this.reservationBlocked.delete(laneId);
 					if (admission.action === "cancel") {
-						this.reservationBlocked.delete(laneId);
-						// Durable cancellation owns this transition. Retain the scheduler entry when
-						// that write fails so a later explicit drain can retry it without a busy loop.
-						const dispatchToken = this.queuedDispatchTokens.get(laneId);
-						const cancellation = this.cancelWithOutcome(
-							laneId,
-							admission.reasonCode,
-							dispatchToken,
-							admission.detail,
-						);
-						if (cancellation.state === "failed") {
-							this.retainPendingCancellation(
-								laneId,
-								admission.reasonCode,
-								dispatchToken,
-								admission.detail,
-								cancellation.error,
-							);
-							continue;
-						}
-						if (cancellation.state === "unowned") {
-							this.settleQueuedUnowned(laneId);
-							continue;
-						}
-						this.removeQueued(laneId);
-						this.settleLaneObservers(laneId, {
-							state: "cancelled",
-							reasonCode: admission.reasonCode,
-							...(admission.detail ? { detail: admission.detail } : {}),
-						});
-						// Cancellation can synchronously block another queued task that appeared earlier.
-						// Re-evaluate the bounded queue until that dependency cascade reaches a fixed point.
-						this.redrainRequested = true;
+						// A committed cancellation can block earlier entries in the same pass.
+						if (this.cancelQueued(laneId, admission).state === "cancelled") this.redrainRequested = true;
 						continue;
 					}
-					// Admission said start, and for a lane that had waited on a write reservation it just acquired that
-					// reservation. The lane is no longer blocked on it: clearing the flag only after preflight left the
-					// lane skipped by the redrain that preflight's completion triggers (nothing signals the reservation
-					// available again), holding a reservation it never used.
-					this.reservationBlocked.delete(laneId);
 					if (
 						this.options.preflight &&
 						(!this.validated.has(laneId) || this.options.isPreflightCurrent?.(request, record) === false)
@@ -882,7 +790,8 @@ export class WorkerDispatchScheduler {
 			this.settleLaneObservers(laneId, { state: "unowned" });
 		}
 		for (const [laneId, pending] of [...this.pendingCancellations]) {
-			this.cancelWithOutcome(laneId, pending.reasonCode, pending.dispatchToken, pending.detail);
+			if (!this.cancelling.has(laneId))
+				this.cancelWithOutcome(laneId, pending.reasonCode, pending.dispatchToken, pending.detail);
 			// Disposal hands any remaining durable recovery to the next controller generation. Release
 			// this generation's process-local reload blocker even when its last cancellation attempt fails.
 			this.removePendingCancellation(laneId);

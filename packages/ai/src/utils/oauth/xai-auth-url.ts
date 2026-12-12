@@ -1,6 +1,17 @@
-/** Transport rules for Grok authentication URLs. */
+/** Transport rules for Grok authentication requests. */
+import { readBoundedResponseText } from "../../providers/account-request.ts";
 
 export const XAI_LOCAL_ISSUER = "http://localhost:22255";
+export const readXaiAuthBody = (response: Response) => readBoundedResponseText(response, 64 * 1024);
+
+export async function fetchXaiAuth(url: string, init: RequestInit, caller?: AbortSignal): Promise<Response> {
+	try {
+		return await fetch(url, { ...init, redirect: "error" });
+	} catch (error) {
+		caller?.throwIfAborted();
+		throw error;
+	}
+}
 
 export function trustedXaiAuthUrl(raw: string, field: string, allowLoopbackHttp: boolean): URL {
 	let url: URL;

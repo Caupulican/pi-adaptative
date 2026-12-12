@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { toPosixPath } from "../../kernel/utils/paths.ts";
 import { waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";
@@ -91,10 +92,6 @@ export interface LocateCandidateSet {
 	readonly truncatedQueries: readonly string[];
 }
 
-function toRelativePosix(cwd: string, absolute: string): string {
-	return path.relative(cwd, absolute).split(path.sep).join("/");
-}
-
 async function runRipgrepLocate(
 	rg: string,
 	query: string,
@@ -146,7 +143,7 @@ async function runRipgrepLocate(
 		const lineNumber = event.data?.line_number;
 		if (event.type !== "match" || !file || typeof lineNumber !== "number") return;
 		hits.push({
-			path: toRelativePosix(cwd, path.resolve(cwd, file)),
+			path: toPosixPath(path.relative(cwd, path.resolve(cwd, file))),
 			line: lineNumber,
 			text: event.data?.lines?.text ?? "",
 		});

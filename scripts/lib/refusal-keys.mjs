@@ -23,24 +23,6 @@ export function shellContractRuleOf(text) {
 }
 
 /**
- * Failure code of a harness failure result: the failure ledger record or the directive when present, else the
- * `failure_code` of a legacy `[harness] {json}` text. Undefined when the record carries none.
- */
-export function failureCodeOf(message) {
-	const details = message.details && typeof message.details === "object" ? message.details : {};
-	const code = details.piToolFailureMemory?.failureCode ?? details.piToolFailureDirective?.failureCode;
-	if (typeof code === "string") return code;
-	const text = messageText(message.content, " ");
-	if (!text.startsWith("[harness] ")) return undefined;
-	try {
-		const legacy = JSON.parse(text.slice("[harness] ".length));
-		return typeof legacy.failure_code === "string" ? legacy.failure_code : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/**
  * The classified tool results of one session file, in transcript order, plus the assistant turn count.
  * Each result has at most one `kind` (`refusal` or `outcome`, undefined when the result is not a failure) and an
  * optional `shellRule`. `matched` is the shell-contract text the rule matched, for the caller's own display only.
@@ -65,7 +47,7 @@ export function classifySessionResults(file) {
 		const tool = known?.call.name ?? message.toolName ?? "?";
 		const args = known?.call.arguments ?? {};
 		const shellRule = tool === "bash" ? shellContractRuleOf(text) : undefined;
-		const failure = toolFailureOf(message);
+		const failure = toolFailureOf(message, text);
 		if (!shellRule && !failure) continue;
 		const result = {
 			entryId: entry.id,
@@ -84,7 +66,7 @@ export function classifySessionResults(file) {
 			// A tool reporting that its own operation ended badly (a timeout, a non-zero exit) is an outcome the model
 			// must act on, not a harness refusal.
 			result.kind = message.errorKind === "operation_outcome" ? "outcome" : "refusal";
-			result.failureCode = failureCodeOf(message);
+			result.failureCode = failure.failureCode;
 			result.diagnostic = failure.diagnostic ?? failure.nextAction ?? text.slice(0, 200);
 		}
 		results.push(result);

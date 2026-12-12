@@ -6,12 +6,12 @@ import {
 	type ProviderRetryOptions,
 	validateServerRetryDelayMs,
 } from "../utils/provider-retry.ts";
-import { StreamingLineDecoder } from "../utils/streaming-lines.ts";
-import { isRecord } from "../utils/value-guards.ts";
+import { asRecord, isRecord } from "../utils/value-guards.ts";
 import { readBoundedResponseText } from "./account-request.ts";
 import { AntigravityContinuationState, type AntigravityStreamEvent } from "./antigravity-continuation.ts";
 import { parseAntigravityCredits } from "./antigravity-credits.ts";
 import type { GoogleGenAiResponse } from "./google-streaming.ts";
+import { readLineEvents } from "./line-events.ts";
 
 interface AntigravityRequestBody extends Record<string, unknown> {
 	request: Record<string, unknown> & { generationConfig: Record<string, unknown> & { maxOutputTokens?: number } };
@@ -109,7 +109,7 @@ export class AntigravityStreamAdapter {
 			} catch {
 				parsed = undefined;
 			}
-			throw responseFailure(response.status, response.headers, isRecord(parsed) ? parsed.error : undefined, raw);
+			throw responseFailure(response.status, response.headers, asRecord(parsed)?.error, raw);
 		}
 		if (!response.body) throw new Error("Antigravity returned no stream");
 		return response;
@@ -161,7 +161,7 @@ export class AntigravityStreamAdapter {
 	private async recover(error: unknown, dialFailure: boolean): Promise<GoogleGenAiResponse | undefined> {
 		this.signal?.throwIfAborted();
 		if (!(error instanceof AntigravityStreamFailure)) throw error;
-		const detail = isRecord(error.error) ? error.error : undefined;
+		const detail = asRecord(error.error);
 		const message = typeof detail?.message === "string" ? detail.message.toLowerCase() : "";
 		const status = detail?.status;
 		if (
@@ -224,20 +224,15 @@ function responseFailure(
 	);
 }
 
-async function* readAntigravityEvents(
-	response: Response,
-	signal?: AbortSignal,
-): AsyncGenerator<AntigravityStreamEvent> {
-	const reader = response.body!.getReader();
-	const decoder = new TextDecoder();
-	const lines = new StreamingLineDecoder(2 * 1024 * 1024);
+function readAntigravityEvents(response: Response, signal?: AbortSignal): AsyncGenerator<AntigravityStreamEvent> {
+	const maxChars = 2 * 1024 * 1024;
 	let data: string[] = [];
 	let size = 0;
 	function consume(line: string): AntigravityStreamEvent | undefined {
 		if (line.startsWith("data:")) {
 			const value = line.slice(5).replace(/^ /, "");
 			size += value.length + 1;
-			if (size > 2 * 1024 * 1024) throw new Error("Antigravity event exceeds its size limit");
+			if (size > maxChars) throw new Error("Antigravity event exceeds its size limit");
 			data.push(value);
 			return;
 		}
@@ -253,7 +248,7 @@ async function* readAntigravityEvents(
 			throw new Error("Invalid Antigravity event JSON");
 		}
 		if (envelope.error) {
-			const code = isRecord(envelope.error) ? envelope.error.code : undefined;
+			const code = asRecord(envelope.error)?.code;
 			throw responseFailure(
 				typeof code === "number" && Number.isInteger(code) && code >= 100 && code < 600 ? code : undefined,
 				response.headers,
@@ -325,38 +320,11 @@ async function* readAntigravityEvents(
 						: undefined,
 		};
 	}
-	try {
-		for (;;) {
+	return readLineEvents(response.body!, maxChars, consume, {
+		beforeRead: () => signal?.throwIfAborted(),
+		readError(cause) {
 			signal?.throwIfAborted();
-			let chunk: Awaited<ReturnType<typeof reader.read>>;
-			try {
-				chunk = await reader.read();
-			} catch (error) {
-				signal?.throwIfAborted();
-				throw new AntigravityStreamFailure(
-					"Antigravity stream transport failed",
-					undefined,
-					undefined,
-					error,
-					true,
-				);
-			}
-			if (chunk.done) break;
-			for (const line of lines.push(decoder.decode(chunk.value, { stream: true }))) {
-				const event = consume(line);
-				if (event) yield event;
-			}
-		}
-		for (const line of lines.push(decoder.decode())) {
-			const event = consume(line);
-			if (event) yield event;
-		}
-		const lastLine = lines.finish();
-		if (lastLine !== undefined) consume(lastLine);
-		const final = consume("");
-		if (final) yield final;
-	} finally {
-		await reader.cancel().catch(() => {});
-		reader.releaseLock();
-	}
+			return new AntigravityStreamFailure("Antigravity stream transport failed", undefined, undefined, cause, true);
+		},
+	});
 }

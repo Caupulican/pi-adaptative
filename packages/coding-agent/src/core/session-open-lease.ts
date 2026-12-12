@@ -20,6 +20,16 @@ import {
 } from "./orchestration/session-bundle-lifecycle.ts";
 import { managerSessionHomeNow } from "./orchestration-homes.ts";
 
+/** Both initial open and live replacement must recheck the persisted session's home under the lease lock. */
+export function sessionLeaseTarget(manager: SessionManager) {
+	if (!manager.isPersisted()) return undefined;
+	return {
+		home: manager.getStorageRoots().orchestrationHome,
+		sessionId: manager.getSessionId(),
+		homeNow: managerSessionHomeNow(manager),
+	};
+}
+
 /**
  * The open's lease on its session, in the home its manager's roots name; none for a session that is not persisted. A
  * session a channel or bot host holds is refused (`SessionHostedError`): theirs is that host's own. First, persisted or
@@ -32,12 +42,9 @@ export async function acquireOpeningSessionLease(
 	role: SessionLeaseRole,
 ): Promise<SessionBundleLease | undefined> {
 	await warmHostIdentity();
-	if (!sessionManager.isPersisted()) return undefined;
-	return acquireSessionBundleLease(sessionManager.getStorageRoots().orchestrationHome, sessionManager.getSessionId(), {
-		role,
-		opening: true,
-		homeNow: managerSessionHomeNow(sessionManager),
-	});
+	const target = sessionLeaseTarget(sessionManager);
+	if (!target) return undefined;
+	return acquireSessionBundleLease(target.home, target.sessionId, { role, opening: true, homeNow: target.homeNow });
 }
 
 /**

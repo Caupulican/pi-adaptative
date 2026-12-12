@@ -4,7 +4,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import { isMissingPathError } from "../util/filesystem-errors.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeFinite, isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 
 export interface HostFingerprint {
 	id: string;
@@ -60,17 +60,39 @@ export function isHostFingerprint(value: unknown): value is HostFingerprint {
 		typeof value.id === "string" &&
 		value.id.length > 0 &&
 		typeof value.cpu === "string" &&
-		Number.isSafeInteger(value.cores) &&
-		Number(value.cores) > 0 &&
-		typeof value.totalMemGb === "number" &&
-		Number.isFinite(value.totalMemGb) &&
-		value.totalMemGb >= 0
+		isPositiveSafeInteger(value.cores) &&
+		isNonNegativeFinite(value.totalMemGb)
 	);
 }
 
 interface HostStateFile<THostData> {
 	version: number;
 	hosts: Record<string, THostData>;
+}
+
+/** The record backed by more samples, the later one on a tie. */
+export function foldKeyedByLargerSample<T>(
+	maps: ReadonlyArray<Record<string, T>>,
+	samples: (record: T) => number,
+	timestamp: (record: T) => string,
+): Record<string, T> {
+	const folded: Record<string, T> = Object.create(null);
+	for (const records of maps) {
+		for (const [key, record] of Object.entries(records)) {
+			const current = folded[key];
+			if (
+				!current ||
+				samples(record) > samples(current) ||
+				(samples(record) === samples(current) && Date.parse(timestamp(record)) > Date.parse(timestamp(current)))
+			)
+				folded[key] = record;
+		}
+	}
+	return folded;
+}
+
+export function encodeHostState<T>(file: HostStateFile<T>): string {
+	return `${JSON.stringify(file)}\n`;
 }
 
 export interface HostStateMutation<TResult> {
@@ -176,10 +198,7 @@ export class HostStateStore<THostData> {
 	private working: HostStateFile<THostData> | undefined;
 	/** Disk snapshot from which working was cloned; a failed flush must not advance it. */
 	private workingBaseText: string | undefined;
-	private pending: Array<{
-		create: (host: HostFingerprint) => THostData;
-		mutate: (data: THostData, host: HostFingerprint) => HostStateMutation<unknown>;
-	}> = [];
+	private pending: Array<(file: HostStateFile<THostData>) => HostStateMutation<unknown>> = [];
 	private flushTimer: NodeJS.Timeout | undefined;
 	private closed = false;
 	private unregisterExitFlush: (() => void) | undefined;
@@ -230,8 +249,7 @@ export class HostStateStore<THostData> {
 					: this.parseFile(this.workingBaseText)
 				: this.load("mutation");
 			const baseText = replaying ? this.workingBaseText : this.parsed?.text;
-			const next = this.replayPending(current, this.currentHost());
-			this.working = next;
+			this.working = this.replayPending(current);
 			this.workingBaseText = baseText;
 		}
 		return this.working;
@@ -242,13 +260,9 @@ export class HostStateStore<THostData> {
 		if (this.pending.length === 0) this.workingBaseText = undefined;
 	}
 
-	private replayPending(file: HostStateFile<THostData>, host: HostFingerprint): HostStateFile<THostData> {
+	private replayPending(file: HostStateFile<THostData>): HostStateFile<THostData> {
 		const next = structuredClone(file);
-		for (const mutation of this.pending) {
-			const data = next.hosts[host.id] ?? mutation.create(host);
-			next.hosts[host.id] = data;
-			mutation.mutate(data, host);
-		}
+		for (const apply of this.pending) apply(next);
 		return next;
 	}
 
@@ -257,6 +271,11 @@ export class HostStateStore<THostData> {
 		mutate: (data: THostData, host: HostFingerprint) => HostStateMutation<TResult>,
 	): TResult {
 		const host = this.currentHost();
+		const apply = (file: HostStateFile<THostData>) => {
+			const data = file.hosts[host.id] ?? create(host);
+			file.hosts[host.id] = data;
+			return mutate(data, host);
+		};
 		if (this.writeBehind && !this.closed) {
 			// A failed cap-triggered flush retains its batch. Do not grow that replay log or
 			// mutate its working tree again until the already-admitted batch can be persisted.
@@ -266,9 +285,7 @@ export class HostStateStore<THostData> {
 			const working = this.ensureWorkingState();
 			let mutation: HostStateMutation<TResult>;
 			try {
-				const data = working.hosts[host.id] ?? create(host);
-				working.hosts[host.id] = data;
-				mutation = mutate(data, host);
+				mutation = apply(working);
 			} catch (error) {
 				this.discardWorkingState();
 				throw error;
@@ -277,7 +294,7 @@ export class HostStateStore<THostData> {
 				this.discardWorkingState();
 				return mutation.result;
 			}
-			this.pending.push({ create, mutate });
+			this.pending.push(apply);
 			if (this.pending.length >= this.writeBehind.maxPending) this.flush();
 			else this.scheduleFlush();
 			return mutation.result;
@@ -285,9 +302,7 @@ export class HostStateStore<THostData> {
 		const execute = (): TResult => {
 			// A clone, so a mutator that throws halfway leaves the cached tree exactly as persisted.
 			const file = structuredClone(this.load(this.readOnly ? "read" : "mutation"));
-			const data = file.hosts[host.id] ?? create(host);
-			file.hosts[host.id] = data;
-			const mutation = mutate(data, host);
+			const mutation = apply(file);
 			if (mutation.changed && !this.readOnly) {
 				this.persistFile(file, host.id);
 			}
@@ -298,7 +313,7 @@ export class HostStateStore<THostData> {
 
 	private persistFile(file: HostStateFile<THostData>, currentHostId: string): void {
 		const bounded = this.pruneHosts ? { ...file, hosts: this.pruneHosts(file.hosts, currentHostId) } : file;
-		const text = `${JSON.stringify(bounded)}\n`;
+		const text = encodeHostState(bounded);
 		writeFileAtomicSync(this.filePath, text);
 		this.parsed = { text, file: deepFreeze(bounded) };
 		this.reportPersistedFold();
@@ -327,12 +342,7 @@ export class HostStateStore<THostData> {
 		// mutation queued for the next attempt. Synchronous throughout, so nothing interleaves.
 		withFileLockSync(this.filePath, () => {
 			const current = this.load("mutation");
-			let next: HostStateFile<THostData>;
-			if (working && this.parsed?.text === this.workingBaseText) {
-				next = working;
-			} else {
-				next = this.replayPending(current, host);
-			}
+			const next = working && this.parsed?.text === this.workingBaseText ? working : this.replayPending(current);
 			this.persistFile(next, host.id);
 		});
 		this.pending = [];

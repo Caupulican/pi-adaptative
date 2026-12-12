@@ -1,13 +1,12 @@
 import { Text } from "@caupulican/pi-tui";
+import { isNonNullObject } from "../../../core/util/value-guards.ts";
 
 export interface Expandable {
 	setExpanded(expanded: boolean): void;
 }
 
 export function isExpandable(value: unknown): value is Expandable {
-	return (
-		typeof value === "object" && value !== null && "setExpanded" in value && typeof value.setExpanded === "function"
-	);
+	return isNonNullObject(value) && "setExpanded" in value && typeof value.setExpanded === "function";
 }
 
 export class ExpandableText extends Text implements Expandable {

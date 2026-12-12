@@ -13,10 +13,12 @@ import {
 	type PersistentRoutineDefinition,
 	parseRoutineDefinitionView,
 	parseRoutineOccurrence,
+	type RoutineCursor,
 	type RoutineDefinitionView,
 	type RoutineIntakeConsumption,
 	type RoutineIntakeSession,
 	type RoutineOccurrence,
+	type RoutineOccurrenceClaimInput,
 	routineJournalRemovable,
 	routineJournalShare,
 	routineOccurrenceReplayKeys,
@@ -27,7 +29,9 @@ import {
 	type RoutineRetiredReason,
 	retiredRoutineRecord,
 } from "../routines/routine-retired.ts";
-import { admittedProgressFields } from "./routine-run-state.ts";
+import { routineReceiptOrigin } from "../routines/routine-save-origin.ts";
+import { isEpochMillis } from "../util/value-guards.ts";
+import { admittedProgressFields, withRoutineRunState } from "./routine-run-state.ts";
 
 /** The routine state the store owns, shared with these modules by reference (reload clears the maps, never replaces them). */
 export interface RoutineStoreState {
@@ -113,31 +117,64 @@ export function recordRetiredRoutine(
 	}
 }
 
-export function createClaimedOccurrence(
-	state: RoutineStoreState,
-	definition: RoutineDefinitionView,
-	occurrenceId: string,
-	trigger: RoutineOccurrence["trigger"],
-	owner: string,
-	leaseMs: number,
-	nowMs: number,
-	parentOrigin: WorkerReceiptOrigin,
-): RoutineOccurrence {
-	return {
-		...createPendingOccurrence(state, definition, occurrenceId, trigger, nowMs, parentOrigin),
-		phase: "claimed",
-		claim: { token: randomUUID(), owner, leaseUntil: nowMs + leaseMs },
-	};
+type RoutineLease = Pick<RoutineOccurrenceClaimInput, "owner" | "leaseMs">;
+
+export function validRoutineLease({ owner, nowMs, leaseMs }: RoutineLease & { nowMs: number }): boolean {
+	return (
+		isEpochMillis(nowMs) &&
+		Number.isSafeInteger(leaseMs) &&
+		leaseMs > 0 &&
+		isEpochMillis(nowMs + leaseMs) &&
+		!!owner &&
+		owner.trim() === owner &&
+		owner.length <= 256 &&
+		!owner.includes("\0")
+	);
 }
 
-/** An accepted occurrence no host has claimed yet: whichever host may run it claims it through recovery. */
-export function createPendingOccurrence(
+export function routineClaim({ owner, leaseMs }: RoutineLease, nowMs: number): NonNullable<RoutineOccurrence["claim"]> {
+	return { token: randomUUID(), owner, leaseUntil: nowMs + leaseMs };
+}
+
+/** Host events and watch edges leave their cursor untouched until both journal limits admit the firing. */
+export function admitRoutineFiring(
+	state: RoutineStoreState,
+	routine: RoutineDefinitionView,
+	parentSessionId: string | undefined,
+	nowMs: number,
+): WorkerReceiptOrigin | "journal-full" | "share-full" | undefined {
+	const origin = routineReceiptOrigin(routine);
+	if (!origin || (parentSessionId !== undefined && origin.sessionId !== parentSessionId)) return undefined;
+	if (!routineJournalHasRoom(state, nowMs)) return "journal-full";
+	if (!routineHasJournalShare(state, routine.routineId, nowMs)) return "share-full";
+	return origin;
+}
+
+/** Spend the one-run allowance in the same write as the firing. A watch result may have reset the failure streak. */
+export function recordRoutineFiring(
+	state: RoutineStoreState,
+	routine: RoutineDefinitionView,
+	occurrence: RoutineOccurrence,
+	cursor: Extract<RoutineCursor, { kind: "event" | "watch" }>,
+): void {
+	state.occurrences.set(occurrence.occurrenceId, occurrence);
+	const current = state.routines.get(routine.routineId) ?? routine;
+	state.routines.set(routine.routineId, {
+		...withRoutineRunState(current, occurrence),
+		cursor:
+			routine.schedule.kind === "event" && routine.schedule.stopAfterFirstRun ? { ...cursor, spent: true } : cursor,
+	});
+}
+
+/** Without a lease the accepted occurrence waits for recovery by whichever host may run it. */
+export function createRoutineOccurrence(
 	state: RoutineStoreState,
 	definition: RoutineDefinitionView,
 	occurrenceId: string,
 	trigger: RoutineOccurrence["trigger"],
 	nowMs: number,
 	parentOrigin: WorkerReceiptOrigin,
+	lease?: RoutineLease,
 ): RoutineOccurrence {
 	if (!routineJournalHasRoom(state, nowMs))
 		throw new Error("Routine occurrence journal is full of active, uncertain or undelivered entries.");
@@ -167,11 +204,12 @@ export function createPendingOccurrence(
 		parentOrigin,
 		target: definition.target,
 		trigger,
-		phase: "pending",
+		phase: lease ? "claimed" : "pending",
 		createdAt: nowMs,
 		updatedAt: nowMs,
 		// A queued run's brief is refreshed when it is claimed to run (`reclaimed`), before its dispatch identity is fixed.
 		...admittedProgressFields(definition, { definition: definitionSnapshot, target: definition.target, trigger }),
+		...(lease ? { claim: routineClaim(lease, nowMs) } : {}),
 	};
 }
 

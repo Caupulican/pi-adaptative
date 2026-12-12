@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import type { Context, ToolResultMessage } from "@caupulican/pi-ai";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { configFile } from "../../../../src/core/agent-paths.ts";
+import { TranscriptRecallProvider } from "../../../../src/core/memory/providers/transcript-recall.ts";
 import { isTranscriptRecallWorkerRequest } from "../../../../src/core/memory/providers/transcript-recall-worker-protocol.ts";
+import { LaneMemorySnapshotStaleError, MemoryController } from "../../../../src/core/memory-controller.ts";
 import { calls, type ScriptStep, text } from "../scripted-provider.ts";
 import { type HarnessWorld, settlementState, withDeadline } from "../session-fixture.ts";
 import { rejectionOf } from "./shared.ts";
@@ -44,6 +46,7 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 			},
 		});
 		const prefetches: string[] = [];
+		const shutdown = vi.fn(async () => {});
 		if (opaqueControl) {
 			created.session.registerMemoryProvider({
 				name: "proactivity-opaque-control",
@@ -51,7 +54,7 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 				isAvailable: () => true,
 				getCapabilities: () => ({ surfaces: ["context"] }),
 				initialize: async () => {},
-				shutdown: async () => {},
+				shutdown,
 				prefetch: async (query) => {
 					prefetches.push(query);
 					return OPAQUE_TEXT;
@@ -74,6 +77,7 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 			...created,
 			memoryPath,
 			prefetches,
+			shutdown,
 			outcomes,
 			off,
 			async close() {
@@ -130,15 +134,31 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 		}),
 	);
 	const normalRequests = world.provider.requests.length;
-	expect(
-		(
-			await withDeadline(
-				trace,
-				"native memory evidence survives the next lane request",
-				normal.session.backgroundLanes.runProactiveReviewOnce(),
-			)
-		).delivered,
-	).toEqual([expect.objectContaining({ text: NOTE_TEXT, evidenceIds: ["e1"] })]);
+	const brokers = vi.spyOn(MemoryController.prototype, "createLaneMemoryBroker");
+	try {
+		expect(
+			(
+				await withDeadline(
+					trace,
+					"native memory evidence survives the next lane request",
+					normal.session.backgroundLanes.runProactiveReviewOnce(),
+				)
+			).delivered,
+		).toEqual([expect.objectContaining({ text: NOTE_TEXT, evidenceIds: ["e1"] })]);
+		const memory = brokers.mock.contexts.at(-1);
+		if (!(memory instanceof MemoryController)) throw new Error("The review did not open a memory broker.");
+		// The tree spends the remaining tokens between admission and delivery of an invalid-handle refusal.
+		const lane = { contextWindow: 32_000, currentPromptTokens: 200, reservedTokens: 500, revision: 1 };
+		const capacity = vi
+			.fn(() => ({ ...lane, remainingTokenAllowance: 0 }))
+			.mockReturnValueOnce({ ...lane, remainingTokenAllowance: 4_000 });
+		await expect(memory.createLaneMemoryBroker(capacity).readSource("invalid")).rejects.toBeInstanceOf(
+			LaneMemorySnapshotStaleError,
+		);
+		expect(capacity).toHaveBeenCalledTimes(2);
+	} finally {
+		brokers.mockRestore();
+	}
 	expect(world.provider.requests.length - normalRequests).toBe(2);
 	expect(normal.outcomes).toEqual(["raised"]);
 	expect(normal.prefetches, "native-only acquisition and revalidation never call opaque extension recall").toEqual([]);
@@ -177,7 +197,31 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 			],
 		},
 	});
-	await normal.close();
+	// Reject the first producer drain. Retiring the old manager must still close the extension and retry recall.
+	const warningMark = world.warnings.length;
+	const warning = "Memory subsystem init failed: Memory activation could not retire prior work";
+	const recall = vi
+		.spyOn(TranscriptRecallProvider.prototype, "shutdown")
+		.mockRejectedValueOnce(new Error("retirement fault"));
+	try {
+		await withDeadline(
+			trace,
+			"failed producer drain still retires memory providers",
+			normal.session.initializeMemory(),
+		);
+		expect(normal.shutdown).toHaveBeenCalledOnce();
+		expect(recall).toHaveBeenCalledTimes(2);
+		await withDeadline(
+			trace,
+			"retirement failure reported",
+			world.whenWarnings(warningMark, (seen) => seen.includes(warning)),
+		);
+		expect(world.warnings.slice(warningMark)).toEqual([warning]);
+		world.warnings.splice(warningMark, 1);
+	} finally {
+		recall.mockRestore();
+		await normal.close();
+	}
 
 	const stale = await createReview("changed-source");
 	world.provider.enqueue(

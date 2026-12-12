@@ -1,19 +1,12 @@
 /** Recovers old owner corrections only from retained canonical edit and completed journal ancestry. */
 import { isDeepStrictEqual } from "node:util";
-import type { SessionManager } from "../../kernel/node.ts";
 import { goalExecutorScopeKey } from "./goal-executor-refusal.ts";
+import { type GoalJournalSource, goalHistory, replayGoalEventBatches } from "./goal-journal.ts";
 import { goalOwnerActivationAt, laterOwnerActivation } from "./goal-owner-activation.ts";
 import { applyOwnerCorrection } from "./goal-owner-correction.ts";
 import { cloneGoalStateForStorage, type GoalEvent, type GoalState } from "./goal-state.ts";
+import { goalEventDisposition } from "./goal-status.ts";
 import { requirementKey } from "./requirement-proof.ts";
-import {
-	decodeGoalJournalPayload,
-	decodeGoalStateSnapshotPayload,
-	GOAL_STATE_CUSTOM_TYPE,
-	replayGoalEventBatches,
-} from "./session-goal-state.ts";
-
-type GoalJournalSource = Pick<SessionManager, "getLatestCustomEntryOnBranch">;
 
 interface RetainedGoalAuthority {
 	correction?: {
@@ -60,47 +53,29 @@ function retainedGoalAuthority(
 	state: GoalState,
 	from?: string,
 ): RetainedGoalAuthority | undefined {
-	const entries: NonNullable<ReturnType<GoalJournalSource["getLatestCustomEntryOnBranch"]>>[] = [];
-	let entry = source.getLatestCustomEntryOnBranch(GOAL_STATE_CUSTOM_TYPE, from);
-	while (entry) {
-		const checkpoint = decodeGoalStateSnapshotPayload(entry.data);
-		const payload = checkpoint ? undefined : decodeGoalJournalPayload(entry.data);
-		const recorded = checkpoint ?? (payload?.kind === "checkpoint" ? payload.state : undefined);
-		if ((!recorded && !payload) || payload?.kind === "cleared") break;
-		if (
-			recorded
-				? recorded.goalId !== state.goalId || recorded.createdAt !== state.createdAt
-				: payload?.kind !== "events" || payload.goalId !== state.goalId
-		)
-			break;
-		entries.push(entry);
-		if (!entry.parentId) break;
-		entry = source.getLatestCustomEntryOnBranch(GOAL_STATE_CUSTOM_TYPE, entry.parentId);
+	const entries = [];
+	for (const record of goalHistory(source, state, from)) {
+		if (!record) break;
+		entries.push(record);
 	}
 	let preceding: GoalState | undefined;
 	let precedingEntryId: string | undefined;
 	let admitted: RetainedGoalAuthority["correction"];
 	let ownerActivatedAt: string | undefined;
-	for (const record of entries.reverse()) {
-		const checkpoint = decodeGoalStateSnapshotPayload(record.data);
-		const payload = checkpoint ? undefined : decodeGoalJournalPayload(record.data);
-		const recorded = checkpoint ?? (payload?.kind === "checkpoint" ? payload.state : undefined);
-		if (recorded) {
+	for (const { id, payload } of entries.reverse()) {
+		if (payload.kind === "checkpoint") {
+			const recorded = payload.state;
 			if (preceding && (recorded.revision ?? 0) < (preceding.revision ?? 0)) return undefined;
 			preceding = recorded;
 			rememberPostCorrection(admitted, recorded.events, (recorded.revision ?? 0) - recorded.events.length);
-		} else if (payload?.kind === "events" && preceding && precedingEntryId) {
+		} else if (preceding && precedingEntryId) {
 			const target = preceding;
-			preceding = replayGoalEventBatches(target, [{ payload, entryId: record.id, targetEntryId: precedingEntryId }]);
+			preceding = replayGoalEventBatches(target, [{ payload, entryId: id, targetEntryId: precedingEntryId }]);
 			if (!preceding) return undefined;
 			const event = payload.events[0];
 			const correction = preceding.ownerCorrection;
-			const ended = payload.events.some(
-				(item) =>
-					item.type === "complete_goal" || item.type === "complete_goal_manually" || item.type === "cancel_goal",
-			);
-			if (ended) admitted = undefined;
-			else if (target.status === "completed" && event.type === "edit_goal" && correction?.ownerEntryId === record.id)
+			if (payload.events.some(goalEventDisposition)) admitted = undefined;
+			else if (target.status === "completed" && event.type === "edit_goal" && correction?.ownerEntryId === id)
 				admitted = { target, correction, now: event.now, postEvents: new Map() };
 			rememberPostCorrection(admitted, payload.events, payload.baseRevision);
 		} else if (!preceding) continue;
@@ -108,7 +83,7 @@ function retainedGoalAuthority(
 		ownerActivatedAt = laterOwnerActivation(ownerActivatedAt, goalOwnerActivationAt(preceding));
 		if (preceding.status === "cancelled") return { ownerActivatedAt };
 		if (preceding.status === "completed") admitted = undefined;
-		precedingEntryId = record.id;
+		precedingEntryId = id;
 	}
 	return { correction: admitted, ownerActivatedAt };
 }
@@ -147,9 +122,7 @@ export function recoverLegacyGoalCorrection(source: GoalJournalSource, state: Go
 		const definitionAt = requirement.definitionAt ?? definitionRecord?.event.now ?? now;
 		const laneRecord = admitted.postEvents.get(`lane:${requirement.id}`);
 		const laneEvent = laneRecord?.event;
-		const postLane =
-			laneRecord &&
-			laneRecord.revision > definitionRevision &&
+		const sameLane =
 			laneEvent?.type === "dispatch_worker" &&
 			laneEvent.laneId === requirement.boundLaneId &&
 			laneEvent.now === requirement.boundAt;
@@ -157,16 +130,12 @@ export function recoverLegacyGoalCorrection(source: GoalJournalSource, state: Go
 			requirement.boundAt !== undefined &&
 			Date.parse(requirement.boundAt) >
 				Math.max(Date.parse(now), Date.parse(definitionAt), Date.parse(definitionRecord?.event.now ?? now));
-		const knownStaleLane =
-			laneRecord &&
-			laneRecord.revision <= definitionRevision &&
-			laneEvent?.type === "dispatch_worker" &&
-			laneEvent.laneId === requirement.boundLaneId &&
-			laneEvent.now === requirement.boundAt;
+
 		const changedLane = requirement.boundLaneId !== before?.boundLaneId || requirement.boundAt !== before?.boundAt;
 		const newerLane =
-			!knownStaleLane &&
-			(postLane || laterLaneTime || (!newerDefinition && definitionRevision === correction.revision && changedLane));
+			laneRecord && sameLane
+				? laneRecord.revision > definitionRevision
+				: laterLaneTime || (!newerDefinition && definitionRevision === correction.revision && changedLane);
 		if (newerLane) {
 			recovered.boundLaneId = requirement.boundLaneId;
 			recovered.boundAt = requirement.boundAt;

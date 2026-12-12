@@ -15,8 +15,8 @@
 
 import type { ChannelChoice, ChannelProvider } from "../gateways/channel-provider.ts";
 import { isProcessAlive } from "../process-liveness.ts";
-import { boundedRedactedDiagnosticText, hasMaskableSecretText } from "../security/secret-text.ts";
-import { isShippedChannelProvider } from "./built-in-providers.ts";
+import { hasMaskableSecretText } from "../security/secret-text.ts";
+import { shippedChannelDiagnostic } from "./built-in-providers.ts";
 import {
 	type ChannelJournal,
 	type ChannelJournalState,
@@ -32,7 +32,7 @@ import {
 	isChannelSendPermanentUnsent,
 	isChannelSendUnsent,
 } from "./channel-transport.ts";
-import { type ExpectedChannelHolder, matchesHolder, schedulePendingFenceClear } from "./control-fence-store.ts";
+import { type ExpectedChannelHolder, matchesHolder, registerPendingCleanup } from "./control-fence-store.ts";
 import { listedOwnerDigests } from "./owner-channel.ts";
 
 /** The longest push but a draft presentation. */
@@ -99,28 +99,6 @@ function bounded(text: string): string {
 const pendingNoticeFinalizations = new Map<string, () => boolean>();
 const pendingNoticeAdmissions = new Map<string, () => boolean>();
 const pendingNoticeRetractions = new Map<string, () => boolean>();
-
-function registerPendingNoticeRetry(
-	map: Map<string, () => boolean>,
-	retryPrefix: string,
-	key: string,
-	work: () => boolean,
-): void {
-	map.set(key, work);
-	schedulePendingFenceClear(`${retryPrefix}:${key}`, () => {
-		const fn = map.get(key);
-		if (!fn) return true;
-		try {
-			if (fn()) {
-				map.delete(key);
-				return true;
-			}
-		} catch {
-			/* Keep parked for bounded retry or next drain flush. */
-		}
-		return false;
-	});
-}
 
 function flushPendingNoticeMap(map: Map<string, () => boolean>, journalPath: string, onFault?: () => void): boolean {
 	const prefix = `${journalPath}\0`;
@@ -341,7 +319,7 @@ export class OwnerPush {
 		const holder = expectedHolder ?? this.host.expectedHolder?.(channel);
 		if (!this.queueNotice(channel, key, said)) {
 			const admitKey = `${this.host.journal(channel).path}\0${key}`;
-			registerPendingNoticeRetry(pendingNoticeAdmissions, "notice-admit", admitKey, () => {
+			registerPendingCleanup(pendingNoticeAdmissions, "notice-admit", admitKey, () => {
 				if (!this.queueNotice(channel, key, said, false)) return false;
 				this.host.onRetryScheduled?.();
 				return true;
@@ -449,7 +427,7 @@ export class OwnerPush {
 			} catch {
 				allOk = false;
 				this.host.onFault?.(channel);
-				registerPendingNoticeRetry(pendingNoticeRetractions, "notice-retract", retractMapKey, () => {
+				registerPendingCleanup(pendingNoticeRetractions, "notice-retract", retractMapKey, () => {
 					const ok = applyRetract();
 					if (ok) this.host.onRetryScheduled?.();
 					return ok;
@@ -685,7 +663,7 @@ export class OwnerPush {
 				runFinalization(false);
 				if (persistedRetryAt) this.host.onRetryScheduled?.();
 			} catch {
-				registerPendingNoticeRetry(pendingNoticeFinalizations, "notice-final", noticeMapKey, () =>
+				registerPendingCleanup(pendingNoticeFinalizations, "notice-final", noticeMapKey, () =>
 					runFinalization(true),
 				);
 				onFault();
@@ -988,13 +966,12 @@ export class OwnerPush {
 				if (error instanceof ChannelAuthorizationError) {
 					kind = consumeFault() ? "custody_fault" : "auth_skipped";
 				} else {
-					const said = isShippedChannelProvider(provider)
-						? boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error))
-						: undefined;
-					this.host.warn(`Channel ${channel}: an update for the owner was not sent${said ? ` (${said})` : ""}.`);
+					const said = shippedChannelDiagnostic(provider, error);
 					if (isChannelSendPermanentUnsent(error)) kind = "permanent";
 					else if (isChannelSendUnsent(error)) kind = "transient";
 					else kind = "ambiguous";
+					const status = kind === "ambiguous" ? "may have been delivered" : "was not sent";
+					this.host.warn(`Channel ${channel}: an update for the owner ${status}${said ? ` (${said})` : ""}.`);
 				}
 			}
 			if (kind === "delivered") delivered.push(target.conversationKey);
@@ -1135,7 +1112,7 @@ export class OwnerPush {
 					applyRelease();
 					pendingNoticeFinalizations.delete(releaseMapKey);
 				} catch {
-					registerPendingNoticeRetry(pendingNoticeFinalizations, "direct-release", releaseMapKey, () => {
+					registerPendingCleanup(pendingNoticeFinalizations, "direct-release", releaseMapKey, () => {
 						const ok = applyRelease();
 						if (ok) this.host.onRetryScheduled?.();
 						return ok;

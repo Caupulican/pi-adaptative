@@ -9,6 +9,7 @@ import {
 	type RoutineDefinitionView,
 	type RoutineOccurrence,
 	type RoutineOccurrenceListFilter,
+	routineOwnsOccurrence,
 	routineTriggerAt,
 } from "../routines/routine-contract.ts";
 import { NO_SUMMARY_TEXT, renderRoutineProgressBrief } from "../routines/routine-progress.ts";
@@ -23,10 +24,12 @@ export function withRoutineRunState(
 	occurrence: RoutineOccurrence,
 ): RoutineDefinitionView {
 	// A claim admits the routine again, so an earlier away refusal no longer describes it.
-	const { lastSummary: _previousSummary, awayRefusal: _refusal, ...rest } = routine;
+	const { lastSummary: _previousSummary, awayRefusal, ...rest } = routine;
 	const result = occurrence.result;
 	return {
 		...rest,
+		// Resolving an older uncertainty is not a fresh admission of a refused away run.
+		...(occurrence.priorUncertaintyResult && awayRefusal ? { awayRefusal } : {}),
 		lastRunAt: routineTriggerAt(occurrence.trigger),
 		lastStatus: result?.outcome ?? "running",
 		...(result ? { lastSummary: result.summary } : {}),
@@ -43,6 +46,12 @@ export function awaySettlement(
 	return { awaySettlement: { at: nowMs, ...(costUsd === undefined ? {} : { costUsd }) } };
 }
 
+/** Only an actual session worker can receive a progress brief and report progress back. */
+export function carriesRoutineProgress(occurrence: Pick<RoutineOccurrence, "target" | "trigger">): boolean {
+	const { kind } = occurrence.trigger;
+	return occurrence.target.kind === "session" && kind !== "expiry" && kind !== "condition" && kind !== "watch";
+}
+
 /**
  * What a run reads from its routine's progress record when it is claimed to run: the brief, and whether that brief
  * carries a third party's words (`progressUntrusted`). Both are frozen with the run. Only a session run of a clock,
@@ -54,13 +63,7 @@ export function admittedProgressFields(
 	routine: RoutineDefinitionView,
 	occurrence: Pick<RoutineOccurrence, "definition" | "target" | "trigger">,
 ): Pick<RoutineOccurrence, "progressBrief" | "progressUntrusted"> {
-	if (
-		occurrence.target.kind !== "session" ||
-		occurrence.trigger.kind === "expiry" ||
-		occurrence.trigger.kind === "condition" ||
-		occurrence.trigger.kind === "watch"
-	)
-		return {};
+	if (!carriesRoutineProgress(occurrence)) return {};
 	const reportsProgress =
 		occurrence.definition.executionSnapshot?.savedIntent.executionContract.worker.profile.reportsProgress === true;
 	const progressBrief = renderRoutineProgressBrief(routine.routineId, routine.progress, reportsProgress);
@@ -104,7 +107,7 @@ export function latestBotOccurrenceIds(
 			item.target.kind === "bot" &&
 			routine?.target.kind === "bot" &&
 			item.target.agentId === routine.target.agentId &&
-			item.definition.incarnationId === routine.incarnationId &&
+			routineOwnsOccurrence(routine, item) &&
 			routineTriggerAt(item.trigger) === routine.lastRunAt
 		)
 			result.set(routine.incarnationId, item.occurrenceId);

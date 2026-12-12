@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
 import { stateFile } from "../agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
-import { isRecordObject as isRecord } from "../util/value-guards.ts";
+import { BoundedReadError, readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
+import {
+	hasOnlyKeys,
+	isCanonicalIsoTimestamp,
+	isPositiveSafeInteger,
+	isRecordObject as isRecord,
+} from "../util/value-guards.ts";
 
 export const DURABLE_LEARNING_MEMORY_POLICY_VERSION = "1";
 export const DURABLE_LEARNING_STATE_MAX_HISTORY = 32;
@@ -113,6 +118,8 @@ interface DurableLearningStateOptions {
 	writeState?: (filePath: string, contents: string) => void;
 }
 
+type ClaimAction = "renew" | "release" | "complete";
+
 type LoadResult =
 	| { kind: "missing" }
 	| { kind: "ok"; state: DurableLearningStateFileV1 }
@@ -128,7 +135,7 @@ const TOP_LEVEL_KEYS = [
 	"current",
 	"history",
 ] as const;
-const PENDING_KEYS = [
+const TRANSITION_KEYS = [
 	"transitionId",
 	"reason",
 	"previousRuntimeVersion",
@@ -136,30 +143,10 @@ const PENDING_KEYS = [
 	"previousMemoryPolicyVersion",
 	"memoryPolicyVersion",
 	"createdAt",
-	"updatedAt",
-	"claim",
 ] as const;
-const RESOLVED_KEYS = [
-	"transitionId",
-	"reason",
-	"previousRuntimeVersion",
-	"runtimeVersion",
-	"previousMemoryPolicyVersion",
-	"memoryPolicyVersion",
-	"createdAt",
-	"resolvedAt",
-	"status",
-] as const;
+const PENDING_KEYS = [...TRANSITION_KEYS, "updatedAt", "claim"] as const;
+const RESOLVED_KEYS = [...TRANSITION_KEYS, "resolvedAt", "status"] as const;
 const CLAIM_KEYS = ["claimId", "ownerId", "acquiredAt", "expiresAt"] as const;
-
-function hasUnknownKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
-	const allowedKeys = new Set(allowed);
-	return Object.keys(value).some((key) => !allowedKeys.has(key));
-}
-
-function hasExactKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
-	return Object.keys(value).length === allowed.length && !hasUnknownKeys(value, allowed);
-}
 
 function isVersion(value: unknown): value is string {
 	return (
@@ -173,12 +160,6 @@ function isVersion(value: unknown): value is string {
 
 function isUuid(value: unknown): value is string {
 	return typeof value === "string" && UUID_RE.test(value);
-}
-
-function isTimestamp(value: unknown): value is string {
-	if (typeof value !== "string" || value.length > 64) return false;
-	const parsed = new Date(value);
-	return Number.isFinite(parsed.getTime()) && parsed.toISOString() === value;
 }
 
 function isReason(value: unknown): value is DurableLearningTransitionReason {
@@ -208,9 +189,11 @@ export function isDurableLearningClaimToken(value: unknown): value is DurableLea
 }
 
 export function isDurableLearningReviewMetadata(value: unknown): value is DurableLearningReviewMetadata {
-	if (!isRecord(value)) return false;
+	return isRecord(value) && Object.keys(value).length === 5 && hasReviewMetadata(value);
+}
+
+function hasReviewMetadata(value: Record<string, unknown>): boolean {
 	return (
-		Object.keys(value).length === 5 &&
 		isReason(value.reason) &&
 		isNullableVersion(value.previousRuntimeVersion) &&
 		isVersion(value.runtimeVersion) &&
@@ -220,57 +203,54 @@ export function isDurableLearningReviewMetadata(value: unknown): value is Durabl
 }
 
 function inspectUnknownKeys(value: Record<string, unknown>): boolean {
-	if (hasUnknownKeys(value, TOP_LEVEL_KEYS)) return true;
+	if (!hasOnlyKeys(value, TOP_LEVEL_KEYS)) return true;
 	const current = value.current;
 	if (isRecord(current)) {
-		if (hasUnknownKeys(current, PENDING_KEYS)) return true;
-		if (isRecord(current.claim) && hasUnknownKeys(current.claim, CLAIM_KEYS)) return true;
+		if (!hasOnlyKeys(current, PENDING_KEYS)) return true;
+		if (isRecord(current.claim) && !hasOnlyKeys(current.claim, CLAIM_KEYS)) return true;
 	}
 	if (Array.isArray(value.history)) {
 		for (const entry of value.history) {
-			if (isRecord(entry) && hasUnknownKeys(entry, RESOLVED_KEYS)) return true;
+			if (isRecord(entry) && !hasOnlyKeys(entry, RESOLVED_KEYS)) return true;
 		}
 	}
 	return false;
 }
 
 function isClaim(value: unknown): value is DurableLearningClaim {
-	if (!isRecord(value) || !hasExactKeys(value, CLAIM_KEYS)) return false;
+	if (!isRecord(value) || Object.keys(value).length !== CLAIM_KEYS.length) return false;
 	return (
 		isUuid(value.claimId) &&
 		isUuid(value.ownerId) &&
-		isTimestamp(value.acquiredAt) &&
-		isTimestamp(value.expiresAt) &&
+		isCanonicalIsoTimestamp(value.acquiredAt) &&
+		isCanonicalIsoTimestamp(value.expiresAt) &&
 		value.expiresAt > value.acquiredAt
 	);
 }
 
-function hasValidTransitionIdentity(value: Record<string, unknown>): boolean {
+function hasValidTransitionIdentity(value: unknown): value is Record<string, unknown> {
 	return (
+		isRecord(value) &&
 		isUuid(value.transitionId) &&
-		isReason(value.reason) &&
-		isNullableVersion(value.previousRuntimeVersion) &&
-		isVersion(value.runtimeVersion) &&
-		isNullableVersion(value.previousMemoryPolicyVersion) &&
-		isVersion(value.memoryPolicyVersion) &&
-		isTimestamp(value.createdAt)
+		hasReviewMetadata(value) &&
+		isCanonicalIsoTimestamp(value.createdAt)
 	);
 }
 
 function isPendingTransition(value: unknown): value is PendingDurableLearningTransition {
-	if (!isRecord(value) || !hasExactKeys(value, PENDING_KEYS)) return false;
 	return (
 		hasValidTransitionIdentity(value) &&
-		isTimestamp(value.updatedAt) &&
+		Object.keys(value).length === PENDING_KEYS.length &&
+		isCanonicalIsoTimestamp(value.updatedAt) &&
 		(value.claim === null || isClaim(value.claim))
 	);
 }
 
 function isResolvedTransition(value: unknown): value is ResolvedDurableLearningTransition {
-	if (!isRecord(value) || !hasExactKeys(value, RESOLVED_KEYS)) return false;
 	return (
 		hasValidTransitionIdentity(value) &&
-		isTimestamp(value.resolvedAt) &&
+		Object.keys(value).length === RESOLVED_KEYS.length &&
+		isCanonicalIsoTimestamp(value.resolvedAt) &&
 		(value.status === "reviewed" || value.status === "superseded")
 	);
 }
@@ -279,8 +259,8 @@ function validateState(value: unknown): LoadResult {
 	if (!isRecord(value)) return { kind: "corrupt" };
 	if (value.schemaVersion !== 1) return { kind: "unsupported", warningCode: "unsupported-schema" };
 	if (inspectUnknownKeys(value)) return { kind: "unsupported", warningCode: "unknown-keys" };
-	if (!hasExactKeys(value, TOP_LEVEL_KEYS)) return { kind: "corrupt" };
-	if (!Number.isSafeInteger(value.revision) || (value.revision as number) < 1) return { kind: "corrupt" };
+	if (Object.keys(value).length !== TOP_LEVEL_KEYS.length || !isPositiveSafeInteger(value.revision))
+		return { kind: "corrupt" };
 	if (!isVersion(value.observedRuntimeVersion) || !isVersion(value.observedMemoryPolicyVersion)) {
 		return { kind: "corrupt" };
 	}
@@ -308,19 +288,13 @@ function validateState(value: unknown): LoadResult {
 	return { kind: "ok", state: value as unknown as DurableLearningStateFileV1 };
 }
 
-function exactTokenMatches(
-	current: PendingDurableLearningTransition | null,
-	token: DurableLearningClaimToken,
-): boolean {
-	const claim = current?.claim;
+export function sameDurableLearningClaim(left: DurableLearningClaimToken, right: DurableLearningClaimToken): boolean {
 	return (
-		!!current &&
-		!!claim &&
-		current.transitionId === token.transitionId &&
-		claim.claimId === token.claimId &&
-		claim.ownerId === token.ownerId &&
-		current.runtimeVersion === token.runtimeVersion &&
-		current.memoryPolicyVersion === token.memoryPolicyVersion
+		left.transitionId === right.transitionId &&
+		left.claimId === right.claimId &&
+		left.ownerId === right.ownerId &&
+		left.runtimeVersion === right.runtimeVersion &&
+		left.memoryPolicyVersion === right.memoryPolicyVersion
 	);
 }
 
@@ -361,7 +335,7 @@ export class DurableLearningState {
 		this.withLock = options.withLock ?? ((path, fn) => withFileLockSync(path, fn));
 		this.writeState =
 			options.writeState ?? ((path, contents) => writeFileAtomicSync(path, contents, { mode: 0o600 }));
-		if (!Number.isSafeInteger(this.leaseMs) || this.leaseMs <= 0) {
+		if (!isPositiveSafeInteger(this.leaseMs)) {
 			throw new TypeError("Durable learning claim lease must be a positive safe integer");
 		}
 	}
@@ -386,20 +360,20 @@ export class DurableLearningState {
 
 	private load(): LoadResult {
 		try {
-			if (!existsSync(this.filePath)) return { kind: "missing" };
-			if (statSync(this.filePath).size > DURABLE_LEARNING_STATE_MAX_BYTES) {
-				return { kind: "unsupported", warningCode: "oversize-state" };
-			}
-			const contents = readFileSync(this.filePath, "utf-8");
-			if (Buffer.byteLength(contents, "utf-8") > DURABLE_LEARNING_STATE_MAX_BYTES) {
-				return { kind: "unsupported", warningCode: "oversize-state" };
-			}
+			const contents = readOptionalBoundedTextFileSync(
+				this.filePath,
+				DURABLE_LEARNING_STATE_MAX_BYTES,
+				"durable learning state",
+			);
+			if (contents === undefined) return { kind: "missing" };
 			try {
 				return validateState(JSON.parse(contents));
 			} catch {
 				return { kind: "corrupt" };
 			}
-		} catch {
+		} catch (error) {
+			if (error instanceof BoundedReadError && error.reason === "limit")
+				return { kind: "unsupported", warningCode: "oversize-state" };
 			return { kind: "unavailable" };
 		}
 	}
@@ -415,11 +389,11 @@ export class DurableLearningState {
 		this.writeState(this.filePath, contents);
 	}
 
-	private newClaim(ownerId: string, now: Date): DurableLearningClaim {
+	private leaseClaim(ownerId: string, now: Date, active?: DurableLearningClaim): DurableLearningClaim {
 		return {
-			claimId: this.nextId(),
+			claimId: active?.claimId ?? this.nextId(),
 			ownerId,
-			acquiredAt: now.toISOString(),
+			acquiredAt: active?.acquiredAt ?? now.toISOString(),
 			expiresAt: new Date(now.getTime() + this.leaseMs).toISOString(),
 		};
 	}
@@ -442,7 +416,7 @@ export class DurableLearningState {
 			memoryPolicyVersion: versions.memoryPolicyVersion,
 			createdAt: at,
 			updatedAt: at,
-			claim: this.newClaim(ownerId, now),
+			claim: this.leaseClaim(ownerId, now),
 		};
 	}
 
@@ -455,18 +429,11 @@ export class DurableLearningState {
 		if (!current) return;
 		state.history.push({
 			transitionId: current.transitionId,
-			reason: current.reason,
-			previousRuntimeVersion: current.previousRuntimeVersion,
-			runtimeVersion: current.runtimeVersion,
-			previousMemoryPolicyVersion: current.previousMemoryPolicyVersion,
-			memoryPolicyVersion: current.memoryPolicyVersion,
+			...metadataFromTransition(current),
 			createdAt: current.createdAt,
 			resolvedAt: now.toISOString(),
 			status,
 		});
-		if (state.history.length > DURABLE_LEARNING_STATE_MAX_HISTORY) {
-			state.history = state.history.slice(-DURABLE_LEARNING_STATE_MAX_HISTORY);
-		}
 		state.current = null;
 	}
 
@@ -548,23 +515,16 @@ export class DurableLearningState {
 							ownerId,
 							now,
 						);
-						state.revision += 1;
 					} else if (!state.current) {
 						return { status: "unchanged" };
 					} else {
 						const claim = state.current.claim;
-						const live = !!claim && new Date(claim.expiresAt).getTime() > now.getTime();
+						const live = !!claim && Date.parse(claim.expiresAt) > now.getTime();
 						if (live && claim.ownerId !== ownerId) return { status: "busy" };
-						if (live) {
-							claim.expiresAt = new Date(now.getTime() + this.leaseMs).toISOString();
-							state.current.updatedAt = now.toISOString();
-							state.revision += 1;
-						} else {
-							state.current.claim = this.newClaim(ownerId, now);
-							state.current.updatedAt = now.toISOString();
-							state.revision += 1;
-						}
+						state.current.claim = this.leaseClaim(ownerId, now, live ? claim : undefined);
+						state.current.updatedAt = now.toISOString();
 					}
+					state.revision += 1;
 				}
 
 				const current = state.current;
@@ -577,15 +537,7 @@ export class DurableLearningState {
 				} catch {
 					outcome = "failed";
 				}
-				if (outcome === "disabled" || outcome === "failed") {
-					const settlingCurrent = state.current;
-					if (settlingCurrent && exactTokenMatches(settlingCurrent, token)) {
-						settlingCurrent.claim = null;
-						settlingCurrent.updatedAt = this.currentDate().toISOString();
-						state.revision += 1;
-						this.save(state);
-					}
-				}
+				if (outcome === "disabled" || outcome === "failed") this.applyClaim(state, token, "release");
 				return warningCode ? { status: outcome, warningCode } : { status: outcome };
 			});
 		} catch {
@@ -593,22 +545,32 @@ export class DurableLearningState {
 		}
 	}
 
-	private mutateExactClaim(
+	private applyClaim(
+		state: DurableLearningStateFileV1,
 		token: DurableLearningClaimToken,
-		mutate: (state: DurableLearningStateFileV1, current: PendingDurableLearningTransition) => boolean,
+		action: ClaimAction,
 	): boolean {
-		if (!this.validToken(token)) return false;
-		const preflight = this.load();
-		if (preflight.kind !== "ok") return false;
+		const current = state.current;
+		if (!current?.claim || !sameDurableLearningClaim(tokenFromTransition(current), token)) return false;
+		const now = this.currentDate();
+		if (action === "complete") {
+			this.resolveCurrent(state, "reviewed", now);
+		} else {
+			if (action === "renew" && Date.parse(current.claim.expiresAt) <= now.getTime()) return false;
+			current.claim = action === "renew" ? this.leaseClaim(current.claim.ownerId, now, current.claim) : null;
+			current.updatedAt = now.toISOString();
+		}
+		state.revision += 1;
+		this.save(state);
+		return true;
+	}
+
+	private mutateExactClaim(token: DurableLearningClaimToken, action: ClaimAction): boolean {
+		if (!isDurableLearningClaimToken(token) || this.load().kind !== "ok") return false;
 		try {
 			return this.withLock(this.filePath, () => {
 				const loaded = this.load();
-				if (loaded.kind !== "ok") return false;
-				const current = loaded.state.current;
-				if (!current || !exactTokenMatches(current, token) || !mutate(loaded.state, current)) return false;
-				loaded.state.revision += 1;
-				this.save(loaded.state);
-				return true;
+				return loaded.kind === "ok" && this.applyClaim(loaded.state, token, action);
 			});
 		} catch {
 			return false;
@@ -616,28 +578,15 @@ export class DurableLearningState {
 	}
 
 	renewClaim(token: DurableLearningClaimToken): boolean {
-		return this.mutateExactClaim(token, (_state, current) => {
-			const now = this.currentDate();
-			if (!current.claim || new Date(current.claim.expiresAt).getTime() <= now.getTime()) return false;
-			current.claim.expiresAt = new Date(now.getTime() + this.leaseMs).toISOString();
-			current.updatedAt = now.toISOString();
-			return true;
-		});
+		return this.mutateExactClaim(token, "renew");
 	}
 
 	releaseClaim(token: DurableLearningClaimToken): boolean {
-		return this.mutateExactClaim(token, (_state, current) => {
-			current.claim = null;
-			current.updatedAt = this.currentDate().toISOString();
-			return true;
-		});
+		return this.mutateExactClaim(token, "release");
 	}
 
 	completeReview(token: DurableLearningClaimToken): boolean {
-		return this.mutateExactClaim(token, (state) => {
-			this.resolveCurrent(state, "reviewed", this.currentDate());
-			return true;
-		});
+		return this.mutateExactClaim(token, "complete");
 	}
 
 	readSnapshot(): DurableLearningStateSnapshot | undefined {
@@ -652,9 +601,5 @@ export class DurableLearningState {
 			currentClaimOwnerId: loaded.state.current?.claim?.ownerId ?? null,
 			resolvedTransitions: loaded.state.history.length,
 		};
-	}
-
-	private validToken(token: DurableLearningClaimToken): boolean {
-		return isDurableLearningClaimToken(token);
 	}
 }

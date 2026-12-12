@@ -35,6 +35,7 @@ import { type FSWatcher, statSync } from "node:fs";
 import { basename, dirname, isAbsolute } from "node:path";
 import { warmHostIdentity } from "../../kernel/reliability/host-identity.ts";
 import { ownProcessOwner, type ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { configFile } from "../agent-paths.ts";
 import { AuthStorage } from "../auth-storage.ts";
@@ -74,10 +75,6 @@ const MAX_PENDING_REPORTS = 20;
 
 function isLockContention(error: unknown): boolean {
 	return (error as NodeJS.ErrnoException | undefined)?.code === "ELOCKED";
-}
-
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 /** Size and modification time of each owner credential file, or `absent`: a changed stamp means the owner edited one. */
@@ -144,7 +141,7 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 		resolveExit = resolve;
 	});
 	const fail = (error: unknown): void => {
-		void stop({ reason: "failed", detail: errorText(error) });
+		void stop({ reason: "failed", detail: causeHeadline(error) });
 	};
 	const flushReports = (): void => {
 		if (!store || pending.length === 0) return;
@@ -181,7 +178,7 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 			placesTold = undefined;
 		} catch (error) {
 			places = undefined;
-			const told = interfaceText().botTeam.daemonRootHostsUnread(errorText(error));
+			const told = interfaceText().botTeam.daemonRootHostsUnread(causeHeadline(error));
 			if (placesTold !== told) report(told);
 			placesTold = told;
 		}
@@ -216,7 +213,7 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 					botsStartTold = undefined;
 				},
 				(error: unknown) => {
-					const told = interfaceText().botTeam.daemonBotsNotHosted(errorText(error));
+					const told = interfaceText().botTeam.daemonBotsNotHosted(causeHeadline(error));
 					if (told !== botsStartTold) report(told);
 					botsStartTold = told;
 				},
@@ -281,19 +278,19 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 				await remoteHub.close();
 			} catch (error) {
 				code = 1;
-				ended = { reason: "failed", detail: `the away hub did not close: ${errorText(error)}` };
+				ended = { reason: "failed", detail: `the away hub did not close: ${causeHeadline(error)}` };
 			}
 			try {
 				await supervisor.close();
 			} catch (error) {
 				code = 1;
-				ended = { reason: "failed", detail: `the away supervisor did not close: ${errorText(error)}` };
+				ended = { reason: "failed", detail: `the away supervisor did not close: ${causeHeadline(error)}` };
 			}
 			try {
 				await channelHosts?.close();
 			} catch (error) {
 				code = 1;
-				ended = { reason: "failed", detail: `the channel hosts did not close: ${errorText(error)}` };
+				ended = { reason: "failed", detail: `the channel hosts did not close: ${causeHeadline(error)}` };
 			}
 			try {
 				// A start still running ends first (it never rejects); one that failed has hosted nothing.
@@ -301,7 +298,7 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 				await bots?.stop();
 			} catch (error) {
 				code = 1;
-				ended = { reason: "failed", detail: `the bot sessions did not close: ${errorText(error)}` };
+				ended = { reason: "failed", detail: `the bot sessions did not close: ${causeHeadline(error)}` };
 			}
 			flushReports();
 			// Without an end the lease is no longer this daemon's: whoever holds or released it owns the record.
@@ -361,7 +358,9 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 					listening,
 					bots
 						?.refresh(credentials)
-						.catch((error: unknown) => report(interfaceText().botTeam.daemonBotSourcesNotRead(errorText(error)))),
+						.catch((error: unknown) =>
+							report(interfaceText().botTeam.daemonBotSourcesNotRead(causeHeadline(error))),
+						),
 				]).then(() => {});
 			}, fail)
 			.finally(() => {
@@ -379,7 +378,7 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 			try {
 				ours = routineStore.daemonLeaseBelongsTo(token);
 			} catch (error) {
-				const told = interfaceText().botTeam.daemonLeaseChangeUnread(errorText(error));
+				const told = interfaceText().botTeam.daemonLeaseChangeUnread(causeHeadline(error));
 				if (told !== leaseWatchTold) report(told);
 				leaseWatchTold = told;
 				return;
@@ -458,9 +457,7 @@ async function runServiceBotDaemon(agentDir: string, options: BotDaemonCommandOp
 						{ at: clock.now(), message: previousDaemonFailureReport(launch.previousEnd) },
 					]);
 				} catch (error) {
-					writeDiagnostic(
-						`The previous daemon's failure was not recorded: ${error instanceof Error ? error.message : String(error)}`,
-					);
+					writeDiagnostic(`The previous daemon's failure was not recorded: ${causeHeadline(error)}`);
 				}
 			}
 			// This process exits once it returns: the daemon must have spawned (a failed spawn releases its claim first)
@@ -509,7 +506,7 @@ async function runClaimedBotDaemon(
 	process.once("SIGINT", () => void run.stop());
 	// An error nothing caught ends the daemon with its terminal record instead of a silent exit. The handlers stay for
 	// the whole stop: a second error while stopping joins the same idempotent stop instead of crashing it.
-	process.on("uncaughtException", (error) => void run.stop({ reason: "failed", detail: errorText(error) }));
-	process.on("unhandledRejection", (reason) => void run.stop({ reason: "failed", detail: errorText(reason) }));
+	process.on("uncaughtException", (error) => void run.stop({ reason: "failed", detail: causeHeadline(error) }));
+	process.on("unhandledRejection", (reason) => void run.stop({ reason: "failed", detail: causeHeadline(reason) }));
 	return run.exited;
 }

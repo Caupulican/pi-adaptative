@@ -32,6 +32,7 @@ import {
 	MAX_TURN_ORIGIN_REF_CHARS,
 	MAX_TURN_ORIGIN_SHOWN_CHARS,
 	parseTurnOriginRecord,
+	stampTurnOrigin,
 	turnOriginStampOf,
 	UNREADABLE_TURN_ORIGIN,
 } from "../kernel/turn-origin-stamp.ts";
@@ -48,7 +49,7 @@ import { LANE_RECORD_CUSTOM_TYPE } from "./autonomy/session-lane-record.ts";
 import {
 	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
 	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
-} from "./background-tool-task-controller.ts";
+} from "./background-tool-task-idempotency.ts";
 import { OWNER_CHANNEL_REVOCATION_TYPE, type OwnerChannelOrigin } from "./channels/owner-channel-types.ts";
 import { CHAT_EXTENSION_NAME } from "./chat/constants.ts";
 import { RETENTION_AUDIT_CUSTOM_TYPE } from "./compaction/evidence-retention-projection.ts";
@@ -123,7 +124,7 @@ import { TASK_DIRECTORY_STATE_CUSTOM_TYPE } from "./tasks/session-task-directory
 import { TASK_STEPS_STATE_CUSTOM_TYPE } from "./tasks/session-task-state.ts";
 import { TASK_DIRECTORY_CONTEXT_CUSTOM_TYPE } from "./tasks/task-directory-context.ts";
 import { OPTIONAL_TOOL_INTENT_CUSTOM_TYPE } from "./tool-applicability-gate.ts";
-import { isPlainRecord } from "./util/value-guards.ts";
+import { isNonNullObject, isPlainRecord, isRecordObject } from "./util/value-guards.ts";
 import { WATCH_AUTO_ARM_CUSTOM_TYPE } from "./watches/watch-auto-arm.ts";
 import { WORK_UNIT_CUSTOM_TYPE, WORKER_RECEIPTS_CUSTOM_TYPE } from "./work-units.ts";
 
@@ -262,22 +263,31 @@ export function ownerChannelTurnOrigin(
 	);
 }
 
+/** Keep direct and queued messages subject to the same stamp conflict checks. */
+export function stampChannelInput(
+	message: AgentMessage,
+	origin?: SendUserMessageOrigin,
+	owner?: OwnerChannelOrigin,
+): void {
+	if (origin) stampTurnOrigin(message, channelTurnOrigin(origin));
+	if (owner) stampTurnOrigin(message, ownerChannelTurnOrigin(owner));
+}
+
 /**
  * Why `origin` is not a `SendUserMessageOrigin` the session can carry, or undefined when it is one. Checked where an
  * extension hands a message in (`PromptSubmissionController.prompt`), so the message is refused there and never queued.
  */
 export function sendUserMessageOriginError(origin: unknown): string | undefined {
-	if (typeof origin !== "object" || origin === null || Array.isArray(origin)) return "origin must be an object";
-	const record = origin as Record<string, unknown>;
+	if (!isRecordObject(origin)) return "origin must be an object";
 	if (
-		typeof record.channel !== "string" ||
-		parseTurnOriginRecord({ v: 1, k: "inbound-channel", channel: record.channel }) === undefined
+		typeof origin.channel !== "string" ||
+		parseTurnOriginRecord({ v: 1, k: "inbound-channel", channel: origin.channel }) === undefined
 	)
 		return "origin.channel must be a non-empty string of at most 128 characters";
-	if (typeof record.sender !== "string") return "origin.sender must be a string";
-	if (typeof record.verified !== "boolean") return "origin.verified must be a boolean";
-	if (typeof record.text !== "string") return "origin.text must be a string";
-	if (record.ref !== undefined && parseTurnOriginRecord({ v: 1, k: "inbound-channel", ref: record.ref }) === undefined)
+	if (typeof origin.sender !== "string") return "origin.sender must be a string";
+	if (typeof origin.verified !== "boolean") return "origin.verified must be a boolean";
+	if (typeof origin.text !== "string") return "origin.text must be a string";
+	if (origin.ref !== undefined && parseTurnOriginRecord({ v: 1, k: "inbound-channel", ref: origin.ref }) === undefined)
 		return `origin.ref must be a non-empty string of at most ${MAX_TURN_ORIGIN_REF_CHARS} characters`;
 	return undefined;
 }
@@ -299,9 +309,8 @@ function customTurnOrigin(customType: string, wrapped: unknown): TurnOriginRecor
 	const details = isPlainRecord(wrapped) && "parentInput" in wrapped ? wrapped.originalDetails : wrapped;
 	switch (customType) {
 		case HOST_EVENT_CUSTOM_TYPE: {
-			const hostEvent = details && typeof details === "object" ? Reflect.get(details, "hostEvent") : undefined;
-			const authorship =
-				hostEvent && typeof hostEvent === "object" ? Reflect.get(hostEvent, "authorship") : undefined;
+			const hostEvent = isNonNullObject(details) ? details.hostEvent : undefined;
+			const authorship = isNonNullObject(hostEvent) ? hostEvent.authorship : undefined;
 			return authorship === undefined ? { v: 1, k: "host-event" } : { v: 1, k: "host-event", thirdParty: true };
 		}
 		case ORDINARY_WORK_CONTINUATION_TYPE:
@@ -309,7 +318,7 @@ function customTurnOrigin(customType: string, wrapped: unknown): TurnOriginRecor
 		case WATCH_AUTO_ARM_CUSTOM_TYPE:
 			return { v: 1, k: "harness" };
 		case ROUTINE_COMPLETION_TYPE:
-			return details && typeof details === "object" && Reflect.get(details, "thirdParty") === true
+			return isNonNullObject(details) && details.thirdParty === true
 				? { v: 1, k: "host-event", thirdParty: true }
 				: { v: 1, k: "routine" };
 		case ROUTINE_INTAKE_NOTICE_TYPE:
@@ -320,14 +329,13 @@ function customTurnOrigin(customType: string, wrapped: unknown): TurnOriginRecor
 			return { v: 1, k: "goal-continuation" };
 		case HUMAN_INPUT_WORKER_RESPONSE_CUSTOM_TYPE:
 			return { v: 1, k: "worker-result" };
-		case PLAN_UPDATE_CUSTOM_TYPE:
-			return details && typeof details === "object" && Reflect.get(details, "thirdParty") === true
-				? { v: 1, k: "worker-result", thirdParty: true }
-				: { v: 1, k: "worker-result" };
 		default:
-			if (!(HOST_TURN_CUSTOM_TYPES as readonly string[]).includes(customType))
+			if (
+				customType !== PLAN_UPDATE_CUSTOM_TYPE &&
+				!(HOST_TURN_CUSTOM_TYPES as readonly string[]).includes(customType)
+			)
 				return { v: 1, k: "extension-message" };
-			return details && typeof details === "object" && Reflect.get(details, "thirdParty") === true
+			return isNonNullObject(details) && details.thirdParty === true
 				? { v: 1, k: "worker-result", thirdParty: true }
 				: { v: 1, k: "worker-result" };
 	}
@@ -582,6 +590,18 @@ export function ownerOriginKind(
 	return isOwnerTurnOrigin(origin) ? origin.k : undefined;
 }
 
+/** Keep the original branch positions and stamp boundary even when looking up a single quote. */
+export function* ownerMessagesNewestFirst(branch: readonly SessionEntry[], entryId?: string) {
+	const stampedStart = stampedHistoryStart(branch);
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index]!;
+		if (entryId && entry.id !== entryId) continue;
+		if (entry.type !== "message" || entry.message.role !== "user") continue;
+		if (ownerOriginKind(entry, index, stampedStart) !== undefined)
+			yield { index, id: entry.id, content: entry.message.content };
+	}
+}
+
 /** The extension's message once its custom type is checked (see {@link assertExtensionCustomType}). */
 export function checkedExtensionMessage<T extends { readonly customType: string }>(message: T): T {
 	assertExtensionCustomType(message.customType);
@@ -595,6 +615,10 @@ export function isThirdPartyOrigin(origin: TurnOriginRecord | undefined): boolea
 /** The owner's words from a verified owner channel (a phone), which are not a third party's and not typed at the terminal. */
 export function isRemoteOwnerOrigin(origin: TurnOriginRecord | undefined): boolean {
 	return origin?.k === "owner-channel";
+}
+
+export function matchesOwnerBatch(origin: TurnOriginRecord | undefined, channel: string, ref: string): boolean {
+	return origin !== undefined && isRemoteOwnerOrigin(origin) && origin.channel === channel && origin.ref === ref;
 }
 
 /** The authority a decisive origin gives a run (`RunTurnOrigin`); no decisive origin is the owner's. */
@@ -640,7 +664,7 @@ export function branchHoldsTurnRef(manager: TurnRefBranch, ref: string): boolean
 	if (previous && previous.leaf === leaf) return previous.refs.has(ref);
 	const suffixRefs = new Set<string>();
 	let extendsPrevious = false;
-	visitSessionAncestry(leaf, { size: manager.getEntryCount(), get: (id) => manager.getEntry(id) }, (entry) => {
+	visitSessionAncestry(leaf, manager, (entry) => {
 		if (previous?.leaf === entry) {
 			extendsPrevious = true;
 			return false;
@@ -671,7 +695,7 @@ export function latestBranchOrigin(manager: TurnRefBranch): TurnOriginRecord | u
 	const cached = decisiveHeads.get(manager);
 	if (cached && cached.leaf === leaf) return cached.origin;
 	let origin: TurnOriginRecord | undefined;
-	visitSessionAncestry(leaf, { size: manager.getEntryCount(), get: (id) => manager.getEntry(id) }, (entry) => {
+	visitSessionAncestry(leaf, manager, (entry) => {
 		if (cached?.leaf === entry) {
 			origin = cached.origin;
 			return false;
@@ -871,15 +895,6 @@ export class RunTurnOrigin {
 	/** True while a run is in progress (between `begin` and `end`). */
 	isActive(): boolean {
 		return this.active;
-	}
-
-	/** True when an active run has already noted an owner-channel message matching `channel` and `ref`. */
-	hasActiveNoteFor(channel: string, ref: string): boolean {
-		if (!this.active) return false;
-		return this.noteHistory.some((entry) => {
-			const origin = turnOriginOf(entry);
-			return origin?.k === "owner-channel" && origin.channel === channel && origin.ref === ref;
-		});
 	}
 
 	/** True when an active run has already noted a message whose origin matches `predicate`. */

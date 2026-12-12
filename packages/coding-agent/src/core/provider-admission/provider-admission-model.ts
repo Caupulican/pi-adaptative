@@ -3,7 +3,7 @@
  * and admission-ledger hold cleanup (`gate.ts` + `ledger.ts` + `limit-state.ts`).
  */
 
-import { defineModel, type ModelAction, replaceModelStep } from "../../kernel/machine-model.ts";
+import { defineModel, type ModelAction, replaceModelStep, withoutModelSteps } from "../../kernel/machine-model.ts";
 
 export type LimitKind = "none" | "rate_limit" | "usage_window";
 export type RequestWireState = "idle" | "pre_send" | "wire_sent";
@@ -294,10 +294,7 @@ export const providerAdmissionModel = defineModel<AdmissionModelState>({
 			replaceModelStep(spec, fgAbortPreSendStep.name, {
 				apply: (s) => ({ ...s, fg: "idle", fgEpoch: 0, fgAborted: true, preSendAbortLeakedHold: true }),
 			}),
-		stallOnOrphanedLedgerHold: (spec) => ({
-			...spec,
-			actions: spec.actions.filter((step) => step.name !== pruneStaleHoldStep.name),
-		}),
+		stallOnOrphanedLedgerHold: (spec) => withoutModelSteps(spec, pruneStaleHoldStep.name),
 	},
 	machine: {
 		states: (s) =>

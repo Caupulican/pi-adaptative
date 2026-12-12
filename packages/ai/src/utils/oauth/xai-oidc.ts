@@ -1,11 +1,10 @@
 /** Grok OIDC discovery and ID-token verification. */
 
 import type { webcrypto } from "node:crypto";
-import { readBoundedResponseText } from "../../providers/account-request.ts";
+import { isRecord } from "../value-guards.ts";
 import { createOAuthRequestSignal } from "./request-signal.ts";
-import { trustedXaiAuthUrl, XAI_LOCAL_ISSUER, xaiIssuerBase } from "./xai-auth-url.ts";
+import { fetchXaiAuth, readXaiAuthBody, trustedXaiAuthUrl, XAI_LOCAL_ISSUER, xaiIssuerBase } from "./xai-auth-url.ts";
 
-const MAX_OIDC_RESPONSE_BYTES = 64 * 1024;
 const CLOCK_SKEW_SECONDS = 60;
 
 type JsonObject = Record<string, unknown>;
@@ -26,19 +25,9 @@ function requiredString(body: JsonObject, field: string): string {
 
 async function getJson(url: string, signal?: AbortSignal): Promise<JsonObject> {
 	const requestSignal = createOAuthRequestSignal(signal);
-	let response: Response;
+	const response = await fetchXaiAuth(url, { headers: { Accept: "application/json" }, signal: requestSignal }, signal);
 	try {
-		response = await fetch(url, {
-			headers: { Accept: "application/json" },
-			redirect: "error",
-			signal: requestSignal,
-		});
-	} catch (error) {
-		signal?.throwIfAborted();
-		throw error;
-	}
-	try {
-		const text = await readBoundedResponseText(response, MAX_OIDC_RESPONSE_BYTES);
+		const text = await readXaiAuthBody(response);
 		requestSignal.throwIfAborted();
 		if (text === undefined) throw new Error(`xAI OIDC response exceeded the 64 KiB limit (HTTP ${response.status})`);
 		let parsed: unknown;
@@ -48,10 +37,8 @@ async function getJson(url: string, signal?: AbortSignal): Promise<JsonObject> {
 			throw new Error(`xAI OIDC returned invalid JSON (HTTP ${response.status})`);
 		}
 		if (!response.ok) throw new Error(`xAI OIDC request failed (HTTP ${response.status})`);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-			throw new Error("xAI OIDC returned an invalid object");
-		}
-		return parsed as JsonObject;
+		if (!isRecord(parsed)) throw new Error("xAI OIDC returned an invalid object");
+		return parsed;
 	} finally {
 		await response.body?.cancel().catch(() => {});
 	}
@@ -86,7 +73,7 @@ export async function discoverXaiOidc(issuer: string, signal?: AbortSignal): Pro
 function decodeJwtPart(part: string, label: string): JsonObject {
 	try {
 		const parsed = JSON.parse(Buffer.from(part, "base64url").toString("utf8")) as unknown;
-		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as JsonObject;
+		if (isRecord(parsed)) return parsed;
 	} catch {
 		// The stable error below does not expose token contents.
 	}
@@ -166,12 +153,10 @@ export async function verifyXaiIdToken(options: {
 	if (!Array.isArray(keys)) throw new Error("xAI OIDC JWKS response is invalid");
 	const jwk = keys.find(
 		(value): value is webcrypto.JsonWebKey & JsonObject =>
-			!!value &&
-			typeof value === "object" &&
-			!Array.isArray(value) &&
-			(value as JsonObject).kid === kid &&
-			((value as JsonObject).alg === undefined || (value as JsonObject).alg === alg) &&
-			((value as JsonObject).use === undefined || (value as JsonObject).use === "sig"),
+			isRecord(value) &&
+			value.kid === kid &&
+			(value.alg === undefined || value.alg === alg) &&
+			(value.use === undefined || value.use === "sig"),
 	);
 	if (!jwk) throw new Error("xAI OIDC id_token signing key was not found");
 	let verified = false;

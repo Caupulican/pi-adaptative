@@ -1,16 +1,16 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type AssistantMessage, getProviderRetryDirective } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { classifyFailure } from "../../kernel/reliability/index.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { KeyedSignal } from "../util/keyed-signal.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { describeProviderAccountKey, splitProviderAccountKey } from "./account-key.ts";
 import { retainDirectoryWatch } from "./admission-watch.ts";
-import { providerAdmissionDir, safeSegment } from "./ledger.ts";
-import { readProviderAdmissionRecord } from "./record-storage.ts";
+import { providerAdmissionDir } from "./ledger.ts";
+import { providerRecordPath, providerRecordPaths, readProviderAdmissionRecord } from "./record-storage.ts";
 import { type ProviderAdmissionRefusal, ProviderAdmissionRefusedError } from "./refusal.ts";
 
 /**
@@ -81,7 +81,7 @@ const MAX_USAGE_CACHE_ENTRY_BYTES = 64 * 1024;
 
 interface CachedUsageRecord {
 	readonly raw: Buffer;
-	readonly record: ProviderUsageRecord | undefined;
+	readonly record: ProviderUsageRecord;
 }
 
 function isLimitRecord(value: unknown): value is ProviderLimitRecord {
@@ -150,7 +150,7 @@ const changedRecords = new KeyedSignal();
 /** Read the subscribed record only. Identical rewrites retain the same digest. */
 function recordDigest(path: string, name: string): ReadonlyMap<string, string> {
 	try {
-		return new Map([[name, createHash("sha256").update(readFileSync(path)).digest("hex")]]);
+		return new Map([[name, sha256Hex(readFileSync(path))]]);
 	} catch {
 		return new Map();
 	}
@@ -172,14 +172,6 @@ export class ProviderLimitStore {
 		this.sessionId = options.sessionId;
 	}
 
-	private limitPath(provider: string): string {
-		return join(this.limitsDir, `${safeSegment(provider)}.json`);
-	}
-
-	private usagePath(provider: string): string {
-		return join(this.usageDir, `${safeSegment(provider)}.json`);
-	}
-
 	/**
 	 * Record a limit. A later reset time replaces an earlier one; an earlier reset time never
 	 * shortens a live record, because the longer window is the one the provider will enforce.
@@ -188,10 +180,10 @@ export class ProviderLimitStore {
 		provider: string,
 		input: { limitedUntil: number; reason: ProviderLimitReason; detail?: string },
 	): ProviderLimitRecord {
-		const path = this.limitPath(provider);
+		const path = providerRecordPath(this.limitsDir, provider);
 		return withFileLockSync(path, () => {
 			const nowMs = this.now();
-			const existing = this.readPath(path);
+			const existing = this.readPath(path, provider);
 			if (existing && existing.limitedUntil >= input.limitedUntil) return existing;
 			const record: ProviderLimitRecord = {
 				provider,
@@ -218,11 +210,11 @@ export class ProviderLimitStore {
 	 * by another process through a watch of the limits directory held while anyone listens.
 	 */
 	subscribe(provider: string, onChange: () => void): () => void {
-		return this.subscribeRecord(this.limitsDir, this.limitPath(provider), onChange);
+		return this.subscribeRecord(this.limitsDir, providerRecordPath(this.limitsDir, provider), onChange);
 	}
 
 	subscribeUsage(provider: string, onChange: () => void): () => void {
-		const path = this.usagePath(provider);
+		const path = providerRecordPath(this.usageDir, provider);
 		return this.subscribeRecord(this.usageDir, path, () => {
 			try {
 				onChange();
@@ -255,8 +247,12 @@ export class ProviderLimitStore {
 	 * from them, and its own refusal records the real limit.
 	 */
 	read(provider: string): ProviderLimitRecord | undefined {
-		const path = this.limitPath(provider);
-		const record = withFileLockSync(path, () => this.readPath(path));
+		const path = providerRecordPath(this.limitsDir, provider);
+		return this.liveLimit(path, provider);
+	}
+
+	private liveLimit(path: string, provider?: string): ProviderLimitRecord | undefined {
+		const record = withFileLockSync(path, () => this.readPath(path, provider));
 		return record && this.coveredByCredits(record) ? undefined : record;
 	}
 
@@ -267,14 +263,14 @@ export class ProviderLimitStore {
 	}
 
 	/** Caller holds the path lock through any subsequent decision/write; cleanup mutates the file. */
-	private readPath(path: string): ProviderLimitRecord | undefined {
+	private readPath(path: string, provider?: string): ProviderLimitRecord | undefined {
 		const parsed = readProviderAdmissionRecord(path);
 		if (parsed === undefined) return undefined;
 		if (!isLimitRecord(parsed) || parsed.limitedUntil <= this.now()) {
 			rmSync(path, { force: true });
 			return undefined;
 		}
-		return parsed;
+		return provider === undefined || parsed.provider === provider ? parsed : undefined;
 	}
 
 	/** Forget a live limit whose reason is one of `reasons` (all reasons when omitted). */
@@ -283,9 +279,9 @@ export class ProviderLimitStore {
 		reasons?: readonly ProviderLimitReason[],
 		recordedBefore = Number.POSITIVE_INFINITY,
 	): boolean {
-		const path = this.limitPath(provider);
+		const path = providerRecordPath(this.limitsDir, provider);
 		return withFileLockSync(path, () => {
-			const existing = this.readPath(path);
+			const existing = this.readPath(path, provider);
 			if (!existing) return false;
 			if (existing.recordedAt >= recordedBefore) return false;
 			if (reasons && !reasons.includes(existing.reason)) return false;
@@ -300,13 +296,10 @@ export class ProviderLimitStore {
 	}
 
 	list(): ProviderLimitRecord[] {
-		if (!existsSync(this.limitsDir)) return [];
 		const records: ProviderLimitRecord[] = [];
-		for (const name of readdirSync(this.limitsDir)) {
-			if (!name.endsWith(".json")) continue;
-			const path = join(this.limitsDir, name);
-			const record = withFileLockSync(path, () => this.readPath(path));
-			if (record && !this.coveredByCredits(record)) records.push(record);
+		for (const path of providerRecordPaths(this.limitsDir)) {
+			const record = this.liveLimit(path);
+			if (record) records.push(record);
 		}
 		return records.sort((a, b) => a.provider.localeCompare(b.provider));
 	}
@@ -319,32 +312,30 @@ export class ProviderLimitStore {
 			rateLimits,
 			...(credits ? { credits } : {}),
 		};
-		mkdirSync(this.usageDir, { recursive: true });
-		const path = this.usagePath(provider);
+		const path = providerRecordPath(this.usageDir, provider);
 		writeFileAtomicSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
 		changedRecords.notify(path);
 		return record;
 	}
 
 	readUsage(provider: string): ProviderUsageRecord | undefined {
-		const path = this.usagePath(provider);
+		const path = providerRecordPath(this.usageDir, provider);
 		try {
 			const raw = readFileSync(path);
-			let cached = this.usageCache.get(path);
-			if (!cached || !raw.equals(cached.raw)) {
-				const record = parseUsageRecord(raw);
-				if (record === undefined || raw.byteLength > MAX_USAGE_CACHE_ENTRY_BYTES) {
-					this.usageCache.delete(path);
-					return record ? structuredClone(record) : undefined;
+			const cached = this.usageCache.get(path);
+			const hit = cached && raw.equals(cached.raw);
+			const record = hit ? cached.record : parseUsageRecord(raw);
+			if (!hit) {
+				this.usageCache.delete(path);
+				if (record && raw.byteLength <= MAX_USAGE_CACHE_ENTRY_BYTES) {
+					if (this.usageCache.size >= MAX_USAGE_CACHE_ENTRIES) {
+						const oldest = this.usageCache.keys().next().value;
+						if (oldest !== undefined) this.usageCache.delete(oldest);
+					}
+					this.usageCache.set(path, { raw, record });
 				}
-				if (!cached && this.usageCache.size >= MAX_USAGE_CACHE_ENTRIES) {
-					const oldest = this.usageCache.keys().next().value;
-					if (oldest !== undefined) this.usageCache.delete(oldest);
-				}
-				cached = { raw, record };
-				this.usageCache.set(path, cached);
 			}
-			return cached.record ? structuredClone(cached.record) : undefined;
+			return record?.provider === provider ? structuredClone(record) : undefined;
 		} catch {
 			this.usageCache.delete(path);
 			return undefined;
@@ -352,12 +343,10 @@ export class ProviderLimitStore {
 	}
 
 	listUsage(): ProviderUsageRecord[] {
-		if (!existsSync(this.usageDir)) return [];
 		const records: ProviderUsageRecord[] = [];
-		for (const name of readdirSync(this.usageDir)) {
-			if (!name.endsWith(".json")) continue;
+		for (const path of providerRecordPaths(this.usageDir)) {
 			try {
-				const record = parseUsageRecord(readFileSync(join(this.usageDir, name)));
+				const record = parseUsageRecord(readFileSync(path));
 				if (record) records.push(record);
 			} catch {
 				// A half-written usage file is not evidence.

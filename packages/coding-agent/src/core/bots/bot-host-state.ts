@@ -8,7 +8,7 @@
  * writes only on a change of state and compares the text, so a burst of session events is one write.
  */
 
-import { readFileSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { basename } from "node:path";
 import {
 	isProcessOwnerRecord,
@@ -24,7 +24,7 @@ import {
 	botHostStateFile,
 } from "../agent-paths.ts";
 import { processLockHolder } from "../remote/host-lock.ts";
-import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { readTextIfPresent, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
 /** What a loaded bot session is doing; a bot with no loaded session has no state. */
@@ -107,7 +107,7 @@ function publishedState(
 	holder: LockHolder,
 	isBot: (agentId: string) => boolean,
 ): BotHostState | undefined {
-	const text = stateText(botHomeHostStateFile(homeDir));
+	const text = readTextIfPresent(botHomeHostStateFile(homeDir));
 	const written = text === undefined ? undefined : parseState(text);
 	return written?.owner.pid === holder.owner.pid && written.holder === holder.holder && isBot(written.agentId)
 		? written
@@ -132,19 +132,6 @@ export function readRemoteBotHost(agentDir: string, agentId: string, ownHolder: 
 		hostKind: own?.hostKind,
 		hostSessionId: own?.hostSessionId,
 	};
-}
-
-/**
- * The text of a host's state file; undefined when there is none. Read without a check first: a closing host deletes the
- * file, so it can go between any check and the read.
- */
-function stateText(file: string): string | undefined {
-	try {
-		return readFileSync(file, "utf8");
-	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
-	}
 }
 
 /**

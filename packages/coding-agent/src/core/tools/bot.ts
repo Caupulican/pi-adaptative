@@ -4,6 +4,7 @@ import { BOT_TOOL_NAME, type BotToolPort, botCreationRequestFrom } from "../dele
 import { BotUnreachableError } from "../delegation/bot-unreachable.ts";
 import { LEAD_LIMITS, leadRequestFrom, refuseLeadFieldsOutsideLead } from "../delegation/leader-delegation.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { operationJsonResult } from "./operation-result.ts";
 
 /** The `lead` fields of the bot tool; the bot_message tool's `lead` action takes the same fields. */
 export const LEAD_PROPERTIES = {
@@ -108,16 +109,15 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 		async execute(_toolCallId, input, signal) {
 			if (signal?.aborted) throw signal.reason;
 			refuseLeadFieldsOutsideLead(input);
+			let result: object;
 			if (input.action === "lead") {
 				const createFields = CREATE_FIELDS.filter((field) => input[field] !== undefined);
 				if (createFields.length > 0 || input.message !== undefined)
 					throw new Error(
 						`Lead accepts goal, requirements, constraints, files, budgetUsd, minutes, context and agentId; not ${[...createFields, ...(input.message !== undefined ? ["message"] : [])].join(", ")}.`,
 					);
-				const result = port.lead(leadRequestFrom(input));
-				return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
-			}
-			if (input.action === "ask") {
+				result = port.lead(leadRequestFrom(input));
+			} else if (input.action === "ask") {
 				if (!input.agentId || !input.message) throw new Error("Ask requires agentId and message.");
 				harnessLog.info("bots", "the orchestrator asked a bot", {
 					agentId: input.agentId,
@@ -133,30 +133,26 @@ export function createBotToolDefinition(port: BotToolPort): ToolDefinition<typeo
 						);
 					throw error;
 				});
-				const sent = { sent: true, agentId: input.agentId };
-				return { content: [{ type: "text", text: JSON.stringify(sent) }], details: sent };
-			}
-			if (input.action === "retire") {
+				result = { sent: true, agentId: input.agentId };
+			} else if (input.action === "retire") {
 				const extra = CREATE_FIELDS.filter((field) => input[field] !== undefined);
 				if (!input.agentId || extra.length > 0 || input.message !== undefined)
 					throw new Error("Retire requires agentId, and accepts nothing else.");
-				const result = port.retire(input.agentId);
-				if (!result.retired) throw new Error(result.detail);
-				const retired = { retired: true, agentId: input.agentId, detail: result.detail };
-				return { content: [{ type: "text", text: JSON.stringify(retired) }], details: retired };
-			}
-			if (input.action === "list") {
+				const retired = port.retire(input.agentId);
+				if (!retired.retired) throw new Error(retired.detail);
+				result = { retired: true, agentId: input.agentId, detail: retired.detail };
+			} else if (input.action === "list") {
 				if (input.agentId || input.soul || input.model || input.canWrite !== undefined || input.forLeader)
 					throw new Error("List accepts only action.");
-				const bots = port.list();
-				return { content: [{ type: "text", text: JSON.stringify({ bots }) }], details: { bots } };
+				result = { bots: port.list() };
+			} else {
+				if (input.message !== undefined)
+					throw new Error(
+						"Create only creates an idle bot and does not accept message; call bot ask after create to send its first task (or bot lead for a goal).",
+					);
+				result = port.create(botCreationRequestFrom(input), input.forLeader);
 			}
-			if (input.message !== undefined)
-				throw new Error(
-					"Create only creates an idle bot and does not accept message; call bot ask after create to send its first task (or bot lead for a goal).",
-				);
-			const created = port.create(botCreationRequestFrom(input), input.forLeader);
-			return { content: [{ type: "text", text: JSON.stringify(created) }], details: created };
+			return operationJsonResult(result);
 		},
 	};
 }

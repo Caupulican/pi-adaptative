@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { lstatSync, opendirSync, type Stats } from "node:fs";
 import { join, relative } from "node:path";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import { observeMemoryDirectory, readObservedMemoryFileSync } from "../memory/memory-file-read.ts";
 import {
@@ -139,7 +139,7 @@ function walkFiles(rootDir: string, maxDocuments: number, projectId?: string, co
 		}
 	}
 	complete &&= pending.length === 0 && files.length < maxDocuments;
-	const revision = createHash("sha256").update(JSON.stringify(files)).digest("hex");
+	const revision = sha256Json(files);
 	const isCurrent = (): boolean => {
 		try {
 			return [...directories].every(([path, version]) => sameFileVersion(version, lstatSync(path)));
@@ -157,7 +157,7 @@ function walkFiles(rootDir: string, maxDocuments: number, projectId?: string, co
 				signal: next.signal,
 				deadlineAt: next.deadlineAt,
 			});
-			return isCurrent() && revision === createHash("sha256").update(JSON.stringify(current)).digest("hex");
+			return isCurrent() && revision === sha256Json(current);
 		},
 	});
 	return files;

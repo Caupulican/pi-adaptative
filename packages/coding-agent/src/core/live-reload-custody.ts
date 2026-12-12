@@ -71,27 +71,25 @@ export class LiveReloadCustody {
 			new Error(
 				`Cannot reload while ${typeof busy === "string" ? busy : "the agent is streaming or a tool call is active"}`,
 			);
+		const admitted = (stage: "prepare" | "apply"): boolean => {
+			if (this.generation() !== generation) {
+				if (exact) throw new Error("Runtime reload context changed");
+				return false;
+			}
+			const busy = this.busy();
+			if (!busy) return true;
+			if (exact) throw busyError(busy);
+			if (stage === "prepare") return true;
+			void this.request(kind, run, false).catch((error: unknown) => this.warn(String(error)));
+			return false;
+		};
 		const run = () => {
 			const previous = this.runtime;
 			const completion = (async () => {
 				await previous?.catch(() => {});
-				if (this.generation() !== generation) {
-					if (exact) throw new Error("Runtime reload context changed");
-					return;
-				}
-				const atStart = this.busy();
-				if (exact && atStart) throw busyError(atStart);
+				if (!admitted("prepare")) return;
 				await this.prepareRuntime();
-				if (this.generation() !== generation) {
-					if (exact) throw new Error("Runtime reload context changed");
-					return;
-				}
-				const busy = this.busy();
-				if (busy) {
-					if (exact) throw busyError(busy);
-					void this.request(kind, run, false).catch((error: unknown) => this.warn(String(error)));
-					return;
-				}
+				if (!admitted("apply")) return;
 				await apply();
 				if (this.generation() === generation)
 					this.custody.sanction(`live-reload:${kind}`, "live resource generation committed");

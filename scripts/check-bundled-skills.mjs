@@ -14,16 +14,15 @@
  *
  *   node scripts/check-bundled-skills.mjs
  */
+import { validateSkill } from "../packages/coding-agent/src/bundled-resources/skills/skill-creator/scripts/validate-skill.mjs";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
 import { readText, repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const skillsRoot = join(root, "packages/coding-agent/src/bundled-resources/skills");
 const promptsRoot = join(root, "packages/coding-agent/src/bundled-resources/prompts");
-const validator = join(skillsRoot, "skill-creator/scripts/validate-skill.mjs");
 const sourceRoot = join(root, "packages/coding-agent/src");
 const fanoutHeader = join(sourceRoot, "core/delegation/worker-fanout-header.ts");
 const literal = /"([a-z][a-z0-9_]*)"/g;
@@ -40,8 +39,6 @@ function toolRegistry() {
 	}
 	const defaults = readText(join(sourceRoot, "core/default-tool-surface.ts")).match(/getDefaultActiveToolNames[\s\S]*?return \[([\s\S]*?)\];/);
 	if (defaults) for (const name of defaults[1].matchAll(literal)) names.add(name[1]);
-	const factory = readText(join(sourceRoot, "core/tools/tool-definition-factory.ts")).match(/allToolNames[^=]*=\s*new Set\(\[([\s\S]*?)\]\)/);
-	if (factory) for (const name of factory[1].matchAll(literal)) names.add(name[1]);
 	return names;
 }
 
@@ -96,31 +93,6 @@ let checkedPrompts = 0;
 const seenNames = new Map();
 const seenDescriptions = new Map();
 
-function readSkillFrontmatterIdentity(skillPath) {
-	const normalized = readFileSync(skillPath, "utf8").replace(/\r\n/g, "\n");
-	if (!normalized.startsWith("---\n")) return {};
-	const end = normalized.indexOf("\n---\n", 4);
-	if (end < 0) return {};
-	let name;
-	let description;
-	for (const line of normalized.slice(4, end).split("\n")) {
-		if (!line || line.startsWith(" ") || line.startsWith("\t") || line.startsWith("-")) continue;
-		const sep = line.indexOf(":");
-		if (sep < 1) continue;
-		const key = line.slice(0, sep).trim();
-		const value = line.slice(sep + 1).trim();
-		if (key === "name") name = value;
-		if (key === "description") {
-			try {
-				description = JSON.parse(value);
-			} catch {
-				description = value;
-			}
-		}
-	}
-	return { name, description };
-}
-
 const skillDirectories = readdirSync(skillsRoot)
 	.map((name) => join(skillsRoot, name))
 	.filter((path) => statSync(path).isDirectory() && existsSync(join(path, "SKILL.md")))
@@ -128,13 +100,8 @@ const skillDirectories = readdirSync(skillsRoot)
 
 for (const directory of skillDirectories) {
 	const relDir = repoRelative(root, directory);
-	const result = spawnSync(process.execPath, [validator, directory], { encoding: "utf8" });
-	if (result.status !== 0) {
-		const detail = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim().split("\n").map((line) => `    ${line}`).join("\n");
-		failures.push(`${relDir}: fails the skill validator\n${detail}`);
-	}
-
-	const identity = readSkillFrontmatterIdentity(join(directory, "SKILL.md"));
+	const identity = validateSkill(directory);
+	for (const message of identity.errors) failures.push(relDir + ": fails the skill validator\n    Error: " + message);
 	if (identity.name) {
 		const prior = seenNames.get(identity.name);
 		if (prior) failures.push(`${relDir}: duplicate frontmatter name \`${identity.name}\` already defined by ${prior}`);
@@ -166,7 +133,7 @@ for (const directory of skillDirectories) {
 		for (const name of readdirSync(references).sort()) if (name.endsWith(".md")) documents.push(join(references, name));
 	}
 	for (const document of documents) {
-		const prose = readFileSync(document, "utf8").replace(/```[\s\S]*?```/g, "");
+		const prose = readText(document).replace(/```[\s\S]*?```/g, "");
 		const where = repoRelative(root, document);
 
 		const toolCall = /\b(?:call|calls|called|calling|invoke|invokes|invoking)\s+(?:the\s+)?`([a-z][a-z0-9_]*)`|`([a-z][a-z0-9_]*)`\s+tool\b/g;
@@ -198,7 +165,7 @@ if (existsSync(promptsRoot) && statSync(promptsRoot).isDirectory()) {
 		const promptPath = join(promptsRoot, name);
 		const where = repoRelative(root, promptPath);
 		checkedPrompts++;
-		const normalized = readFileSync(promptPath, "utf8").replace(/\r\n/g, "\n");
+		const normalized = readText(promptPath).replace(/\r\n/g, "\n");
 		if (!normalized.startsWith("---\n")) {
 			failures.push(`${where}: bundled prompt must start with YAML frontmatter`);
 			continue;

@@ -4,10 +4,10 @@
  * resident catalog: each lookup is a positioned read or a hash probe.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { type FileHandle, lstat, mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	assertBoundedReadActive,
@@ -16,7 +16,8 @@ import {
 	sameFileVersion,
 } from "../../kernel/storage/bounded-file.ts";
 import { readFileRangeInto, writeFileRangeFrom } from "../../kernel/storage/positioned-file.ts";
-import { isMissingFileError } from "../util/atomic-file.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { ignoreMissing, isMissingFileError } from "../util/atomic-file.ts";
 import { retryTransientWin32 } from "../util/win32-transient-fs.ts";
 import { checkpointContinuousChatRecovery } from "./continuous-chat-recovery.ts";
 
@@ -57,8 +58,7 @@ export async function readJsonFile(
 				? await readFile(filePath, { encoding: "utf8", signal: options?.signal })
 				: (await readBoundedPublishedFile(filePath, options.maxBytes, label, options)).toString("utf8");
 	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
+		return ignoreMissing(error);
 	}
 	assertBoundedReadActive(options);
 	try {
@@ -100,15 +100,20 @@ export function continuousChatDayName(dayNo: number): string {
 
 /** A 48-bit digest of a sourceKey. Equal digests can come from different keys, so a hit is always verified. */
 export function continuousChatSourceKeyDigest(sourceKey: string): number {
-	const hex = createHash("sha256").update(sourceKey).digest("hex").slice(0, DIGEST_HEX_DIGITS);
+	const hex = sha256Hex(sourceKey).slice(0, DIGEST_HEX_DIGITS);
 	return Number.parseInt(hex, 16);
 }
 
-export function encodeMessageIndexEntry(location: ContinuousChatMessageLocation): Buffer {
-	const buffer = Buffer.alloc(CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES);
+function encodeLocation(location: ContinuousChatSegmentLocation, bytes: number): Buffer {
+	const buffer = Buffer.alloc(bytes);
 	buffer.writeUInt32LE(location.dayNo, 0);
 	buffer.writeUIntLE(location.offset, 4, 6);
 	buffer.writeUInt32LE(location.length, 10);
+	return buffer;
+}
+
+export function encodeMessageIndexEntry(location: ContinuousChatMessageLocation): Buffer {
+	const buffer = encodeLocation(location, CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES);
 	buffer.writeUIntLE(location.digest, 14, 6);
 	return buffer;
 }
@@ -123,11 +128,7 @@ export function decodeMessageIndexEntry(buffer: Buffer): ContinuousChatMessageLo
 }
 
 export function encodeNodeIndexEntry(location: ContinuousChatSegmentLocation): Buffer {
-	const buffer = Buffer.alloc(CONTINUOUS_CHAT_NODE_INDEX_ENTRY_BYTES);
-	buffer.writeUInt32LE(location.dayNo, 0);
-	buffer.writeUIntLE(location.offset, 4, 6);
-	buffer.writeUInt32LE(location.length, 10);
-	return buffer;
+	return encodeLocation(location, CONTINUOUS_CHAT_NODE_INDEX_ENTRY_BYTES);
 }
 
 /** The node's line location, or undefined for a slot that was never written. */
@@ -282,6 +283,26 @@ export async function appendDurably(filePath: string, content: string | Buffer):
 	}
 }
 
+async function readOpenRecord(
+	handle: FileHandle,
+	filePath: string,
+	position: number,
+	bytes: number,
+	options?: BoundedReadOptions,
+): Promise<Buffer | undefined> {
+	const buffer = Buffer.alloc(bytes);
+	const complete = await readFileRangeInto(
+		handle,
+		buffer,
+		position,
+		filePath,
+		options?.signal,
+		true,
+		options?.deadlineAt,
+	);
+	return complete ? buffer : undefined;
+}
+
 /** The bytes at `position`, or undefined when the file is missing or ends before `bytes` are available. */
 export async function readRecordAt(
 	filePath: string,
@@ -292,22 +313,13 @@ export async function readRecordAt(
 	assertBoundedReadActive(options);
 	if (options !== undefined && (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 1024 * 1024))
 		throw new Error("Continuous-chat bounded record exceeds its byte limit.");
-	const before =
-		options === undefined
-			? undefined
-			: await lstat(filePath).catch((error: unknown) => {
-					if (isMissingFileError(error)) return undefined;
-					throw error;
-				});
+	const before = options === undefined ? undefined : await lstat(filePath).catch(ignoreMissing);
 	assertBoundedReadActive(options);
 	if (options !== undefined && before === undefined) return undefined;
 	if (before !== undefined && !before.isFile()) throw new Error("Continuous-chat read source is not a regular file.");
 	const flags =
 		options === undefined ? "r" : constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
-	const handle = await open(filePath, flags).catch((error: unknown) => {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
-	});
+	const handle = await open(filePath, flags).catch(ignoreMissing);
 	if (handle === undefined) return undefined;
 	try {
 		assertBoundedReadActive(options);
@@ -318,23 +330,14 @@ export async function readRecordAt(
 			if (!opened.isFile() || before.dev !== opened.dev || before.ino !== opened.ino)
 				throw new Error("Continuous-chat source changed while opening.");
 		}
-		const buffer = Buffer.alloc(bytes);
-		const complete = await readFileRangeInto(
-			handle,
-			buffer,
-			position,
-			filePath,
-			options?.signal,
-			true,
-			options?.deadlineAt,
-		);
+		const record = await readOpenRecord(handle, filePath, position, bytes, options);
 		if (before !== undefined) {
 			const after = await lstat(filePath);
 			if (after.dev !== before.dev || after.ino !== before.ino)
 				throw new Error("Continuous-chat source was replaced while reading.");
 		}
 		assertBoundedReadActive(options);
-		return complete ? buffer : undefined;
+		return record;
 	} finally {
 		await handle.close();
 	}
@@ -390,7 +393,10 @@ async function emptyKeysSlot(
 
 export async function readKeysHeader(filePath: string): Promise<ContinuousChatKeysHeader | undefined> {
 	const header = await readRecordAt(filePath, 0, KEYS_HEADER_BYTES);
-	if (header === undefined) return undefined;
+	return header && decodeKeysHeader(header, filePath);
+}
+
+function decodeKeysHeader(header: Buffer, filePath: string): ContinuousChatKeysHeader {
 	const capacity = header.readUIntLE(0, 6);
 	const count = header.readUIntLE(6, 6);
 	if (capacity < KEYS_MIN_CAPACITY || count * 2 > capacity) {
@@ -430,51 +436,31 @@ async function probeKeysDigest(
 
 export interface ContinuousChatBatchLookup {
 	findKeyIds(digest: number): Promise<number[]>;
-	readLocation(id: number): Promise<ContinuousChatMessageLocation>;
-	readSegmentLine(location: ContinuousChatSegmentLocation): Promise<string>;
+	readRecord: typeof readRecordAt;
 	close(): Promise<void>;
 }
 
 /** Reuses open read handles for keys, message-index, and segment files across a locked bulk append batch. */
-export function openContinuousChatBatchLookup(
-	keysIndexFile: string,
-	messageIndexFile: string,
-	mainDir: string,
-): ContinuousChatBatchLookup {
+function openContinuousChatBatchLookup(keysIndexFile: string): ContinuousChatBatchLookup {
 	let keysState: { handle: FileHandle; header: ContinuousChatKeysHeader } | null | undefined;
-	let messageHandle: FileHandle | undefined;
-	const segmentHandles = new Map<number, FileHandle>();
-
-	const openIfPresent = async (filePath: string): Promise<FileHandle | undefined> => {
-		try {
-			return await open(filePath, "r");
-		} catch (error) {
-			if (isMissingFileError(error)) return undefined;
-			throw error;
-		}
-	};
+	const records = new Map<string, FileHandle>();
 
 	const ensureKeys = async (): Promise<{ handle: FileHandle; header: ContinuousChatKeysHeader } | undefined> => {
 		if (keysState === null) return undefined;
 		if (keysState !== undefined) return keysState;
-		const handle = await openIfPresent(keysIndexFile);
+		const handle = await open(keysIndexFile, "r").catch(ignoreMissing);
 		if (handle === undefined) {
 			keysState = null;
 			return undefined;
 		}
 		try {
-			const headerBuf = Buffer.alloc(KEYS_HEADER_BYTES);
-			if (!(await readFileRangeInto(handle, headerBuf, 0, keysIndexFile, undefined, true))) {
+			const headerBuf = await readOpenRecord(handle, keysIndexFile, 0, KEYS_HEADER_BYTES);
+			if (headerBuf === undefined) {
 				await handle.close();
 				keysState = null;
 				return undefined;
 			}
-			const capacity = headerBuf.readUIntLE(0, 6);
-			const count = headerBuf.readUIntLE(6, 6);
-			if (capacity < KEYS_MIN_CAPACITY || count * 2 > capacity) {
-				throw new ContinuousChatCorruptError(keysIndexFile, "Invalid continuous-chat key index header");
-			}
-			keysState = { handle, header: { capacity, count } };
+			keysState = { handle, header: decodeKeysHeader(headerBuf, keysIndexFile) };
 			return keysState;
 		} catch (error) {
 			await handle.close().catch(() => undefined);
@@ -487,60 +473,22 @@ export function openContinuousChatBatchLookup(
 			const keys = await ensureKeys();
 			return keys === undefined ? [] : probeKeysDigest(keys.handle, keysIndexFile, keys.header, digest);
 		},
-		async readLocation(id: number): Promise<ContinuousChatMessageLocation> {
-			if (messageHandle === undefined) {
-				messageHandle = await openIfPresent(messageIndexFile);
-				if (messageHandle === undefined) {
-					throw new ContinuousChatCorruptError(
-						messageIndexFile,
-						`Message ${id} is missing from the message index`,
-					);
-				}
-			}
-			const entry = Buffer.alloc(CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES);
-			const complete = await readFileRangeInto(
-				messageHandle,
-				entry,
-				id * CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES,
-				messageIndexFile,
-				undefined,
-				true,
-			);
-			if (!complete) {
-				throw new ContinuousChatCorruptError(messageIndexFile, `Message ${id} is missing from the message index`);
-			}
-			return decodeMessageIndexEntry(entry);
-		},
-		async readSegmentLine(location: ContinuousChatSegmentLocation): Promise<string> {
-			const filePath = join(mainDir, `${continuousChatDayName(location.dayNo)}.jsonl`);
-			let handle = segmentHandles.get(location.dayNo);
+		async readRecord(filePath, position, bytes, options) {
+			// Bounded reads always verify identity on their own handle.
+			if (options !== undefined) return readRecordAt(filePath, position, bytes, options);
+			let handle = records.get(filePath);
 			if (handle === undefined) {
-				handle = await openIfPresent(filePath);
-				if (handle === undefined) {
-					throw new ContinuousChatCorruptError(
-						filePath,
-						`Continuous-chat line at byte ${location.offset} is truncated`,
-					);
-				}
-				segmentHandles.set(location.dayNo, handle);
+				handle = await open(filePath, "r").catch(ignoreMissing);
+				if (handle === undefined) return undefined;
+				records.set(filePath, handle);
 			}
-			const line = Buffer.alloc(location.length);
-			if (!(await readFileRangeInto(handle, line, location.offset, filePath, undefined, true))) {
-				throw new ContinuousChatCorruptError(
-					filePath,
-					`Continuous-chat line at byte ${location.offset} is truncated`,
-				);
-			}
-			return line.toString("utf8");
+			return readOpenRecord(handle, filePath, position, bytes);
 		},
 		async close(): Promise<void> {
-			const handles: FileHandle[] = [];
-			if (keysState) handles.push(keysState.handle);
-			if (messageHandle) handles.push(messageHandle);
-			handles.push(...segmentHandles.values());
+			const handles = [...records.values()];
+			if (keysState) handles.unshift(keysState.handle);
 			keysState = undefined;
-			messageHandle = undefined;
-			segmentHandles.clear();
+			records.clear();
 			const results = await Promise.allSettled(handles.map((handle) => handle.close()));
 			for (const result of results) {
 				if (result.status === "rejected") throw result.reason;
@@ -552,11 +500,9 @@ export function openContinuousChatBatchLookup(
 /** Opens a batch lookup reader, runs `fn`, and always closes every opened index/segment handle. */
 export async function withContinuousChatBatchLookup<T>(
 	keysIndexFile: string,
-	messageIndexFile: string,
-	mainDir: string,
 	fn: (lookup: ContinuousChatBatchLookup) => Promise<T>,
 ): Promise<T> {
-	const lookup = openContinuousChatBatchLookup(keysIndexFile, messageIndexFile, mainDir);
+	const lookup = openContinuousChatBatchLookup(keysIndexFile);
 	try {
 		return await fn(lookup);
 	} finally {

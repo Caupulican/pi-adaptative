@@ -204,7 +204,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		git: {
 			...input.initialGrants?.git,
 			...(explicitTagName ? { tag_name: explicitTagName } : {}),
-			...(grantTagPush ? { tag_push: true } : {}),
+			tag_push: grantTagPush,
 		},
 		release: input.initialGrants?.release,
 		admission: input.admission,

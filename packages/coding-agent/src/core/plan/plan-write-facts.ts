@@ -9,7 +9,7 @@
 import { resolve } from "node:path";
 import { pathWithinRoots } from "../delegation/worker-nested-start.ts";
 import type { WorkerCeiling } from "../delegation/worker-parent-ceiling.ts";
-import { type PlanNodeSpec, planPathExists, writeScopesOverlap } from "./plan-graph.ts";
+import { type PlanNodeSpec, plannedReviewSubjects, planPathExists, writeScopesOverlap } from "./plan-graph.ts";
 
 export interface WriteFactRefusal {
 	readonly fact: "F8" | "F9" | "F11";
@@ -93,15 +93,14 @@ export function unlentWriteRefusals(
 	});
 }
 
-/** Work steps that change files and have no verify step downstream of them: a doubt on each, never a refusal. */
+/** Writers outside every planned review receive a doubt, never a refusal. */
 export function unverifiedWriteSteps(nodes: readonly PlanNodeSpec[]): string[] {
-	const verifiers = nodes.filter((node) => node.kind === "verify");
+	const byId = new Map(nodes.map((node) => [node.id, node]));
+	const subjects = plannedReviewSubjects(
+		nodes.flatMap((node) => (node.kind === "verify" ? (node.join?.members ?? []) : [])),
+		byId,
+	);
 	return nodes
-		.filter(
-			(node) =>
-				node.kind === "work" &&
-				node.writeScope.length > 0 &&
-				!verifiers.some((verifier) => planPathExists(nodes, node.id, verifier.id)),
-		)
+		.filter((node) => node.kind === "work" && node.writeScope.length > 0 && !subjects.has(node.id))
 		.map((node) => node.id);
 }

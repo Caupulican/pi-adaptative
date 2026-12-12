@@ -29,12 +29,12 @@
  * strictly worse than leaving the raw content in place.
  */
 
-import { createHash } from "node:crypto";
 import type { ToolResultMessage } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import { immutableHistoryMessage, isImmutableHistoryMessage } from "../../kernel/message-revision.ts";
 import { HOST_REQUEST_ONLY_DETAILS } from "../../kernel/transient-records.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { classifyToolTrust, fenceToolOutput, toolTextForPreview } from "../security/untrusted-boundary.ts";
 import { type AcceptedPromptPreviews, acceptedPreview } from "./accepted-prompt-previews.ts";
 import {
@@ -208,12 +208,7 @@ function toolPreview(
 	const originalText = originalSnapshot ?? (untrusted ? untrustedPreviewSource(message) : getToolResultText(message));
 	const maxChars = visibility === "short" ? CONTEXT_VISIBILITY_SHORT_CHARS : CONTEXT_VISIBILITY_LONG_CHARS;
 	const preview = contextVisibilityExcerpt(originalText, maxChars);
-	const nonce = untrusted
-		? createHash("sha256")
-				.update(JSON.stringify([message.toolCallId, visibility, preview]))
-				.digest("hex")
-				.slice(0, 32)
-		: undefined;
+	const nonce = untrusted ? sha256Json([message.toolCallId, visibility, preview]).slice(0, 32) : undefined;
 	const [excerpt] = fenceToolOutput(message.toolName, [{ type: "text", text: preview }], nonce);
 	const result = {
 		chars: preview.length,
@@ -292,6 +287,22 @@ function skip(
 	};
 }
 
+/** A disabled or failed pass must still supersede previously accepted previews on acceptance. */
+export function rawPromptPolicyResult(
+	messages: AgentMessage[],
+	turnIndex: number,
+	previews?: PromptEnforcementContext["previews"],
+): EnforcePromptPolicyResult {
+	return {
+		messages,
+		transientMessages: [],
+		report: { turnIndex, items: [] },
+		isCurrent: previews?.isCurrent ?? (() => true),
+		acceptProviderHistory: previews?.accept,
+		isDispatchCurrent: previews?.isCurrent,
+	};
+}
+
 /**
  * Apply query-time visibility to the provider-visible `messages` after context GC. Raw aligned
  * evidence in `context.sourceMessages` remains the scoring source. Unsent raw entries may be
@@ -304,11 +315,13 @@ export function enforcePromptPolicy(
 	settings: ContextPromptEnforcementSettings,
 	context?: PromptEnforcementContext,
 ): EnforcePromptPolicyResult {
+	const previews = context?.previews;
+	if (!settings.enabled) return rawPromptPolicyResult(messages, shadowReport.turnIndex, previews);
+
 	const sourceMessages = context?.sourceMessages ?? messages;
 	const frozenBelow = Math.min(Math.max(0, Math.floor(context?.frozenBelow ?? 0)), messages.length);
 	const gcReport = context?.gcReport;
 	const relevanceReads: Array<{ scope: ContextRelevanceScope; verdict: ContextRelevanceVerdict | undefined }> = [];
-	const previews = context?.previews;
 	const requiredArtifacts = new Set<string>();
 	const dispatchCurrent = () => {
 		if (previews?.isCurrent() === false) return false;
@@ -320,16 +333,6 @@ export function enforcePromptPolicy(
 	const isCurrent = () =>
 		dispatchCurrent() &&
 		relevanceReads.every(({ scope, verdict }) => sameVerdict(settings.brainRelevance?.(scope), verdict));
-	if (!settings.enabled) {
-		return {
-			messages,
-			transientMessages: [],
-			report: { turnIndex: shadowReport.turnIndex, items: [] },
-			isCurrent,
-			acceptProviderHistory: previews?.accept,
-			isDispatchCurrent: previews?.isCurrent,
-		};
-	}
 
 	// Quantized like context GC's packing boundary: stubbing rewrites history in place, so a
 	// cutoff that advances one position per appended message re-prefills the conversation tail on

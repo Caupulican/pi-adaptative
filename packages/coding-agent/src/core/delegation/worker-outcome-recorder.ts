@@ -1,8 +1,7 @@
-import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+/** Records durable worker outcomes and publishes their bounded navigation digests. */
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { type MachineObserver, observeMachine, registerMachine } from "../../kernel/machine-spec.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { type OrchestrationHome, workerOutcomeDigestFile } from "../agent-paths.ts";
 import type { WorkerClaim } from "../autonomy/contracts.ts";
 import type { LaneStatus } from "../autonomy/lane-tracker.ts";
@@ -10,7 +9,6 @@ import { withSessionBundleAdmission } from "../orchestration/session-bundle-life
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import type { OutcomeLadderContext } from "./worker-escalation-facts.ts";
 import {
@@ -24,6 +22,7 @@ import {
 	sameOutcomeContent,
 } from "./worker-outcome.ts";
 import { type OutcomeMachineState, WORKER_OUTCOME_MACHINE } from "./worker-outcome-machine.ts";
+import { writeWorkerOutputArtifact } from "./worker-terminal-output-artifact.ts";
 
 /**
  * One outcome observer per session, listed in that session's status view. A session's lifecycles are built often and
@@ -209,16 +208,9 @@ export class WorkerOutcomeRecorder {
 			return undefined;
 		}
 		try {
-			const filePath = workerOutcomeDigestFile(
-				this.orchestrationHome,
-				this.sessionId,
-				createHash("sha256").update(outcome.outcomeId).digest("hex"),
-			);
+			const filePath = workerOutcomeDigestFile(this.orchestrationHome, this.sessionId, sha256Hex(outcome.outcomeId));
 			return withSessionBundleAdmission(this.orchestrationHome, this.sessionId, () => {
-				const directory = dirname(filePath);
-				mkdirSync(directory, { recursive: true, mode: 0o700 });
-				if (process.platform !== "win32") chmodSync(directory, 0o700);
-				writeFileAtomicSync(filePath, text, { mode: 0o600 });
+				writeWorkerOutputArtifact(filePath, text);
 				return filePath;
 			});
 		} catch (error) {

@@ -1,5 +1,5 @@
 /** Finite model of the ordinary-stop protocol. SQLite retains both the spent budget and the in-progress review marker across a crash. */
-import { defineModel, type ModelAction, type ModelSpec } from "../kernel/machine-model.ts";
+import { defineModel, type ModelAction, type ModelSpec, replaceModelStep } from "../kernel/machine-model.ts";
 import {
 	ORDINARY_WORK_MAX_CONTINUATIONS,
 	ordinaryReportingChangedAtSettlement,
@@ -315,42 +315,19 @@ export const ordinaryWorkStopModel = defineModel<StopState>({
 		{ path: "kernel/tool-protocol-residue.ts", symbols: ["rejectToolCallsFromToolFreeResponse"] },
 	],
 	variants: {
-		checkReportingBeforeWrite: (spec) => ({
-			...spec,
-			actions: spec.actions.map((step) =>
-				step.name === settleAnswer.name ? { ...step, apply: (s) => settleCapturedAnswer(s, false) } : step,
-			),
-		}),
-		ignorePresentationRestriction: (spec) => ({
-			...spec,
-			actions: spec.actions.map((step) =>
-				step.name === presentationConflict.name
-					? { ...step, apply: (s) => ({ ...close(s), restrictedRevision: true }) }
-					: step,
-			),
-		}),
-		closeOnPresentation: (spec) => ({
-			...spec,
-			actions: spec.actions.map((step) =>
-				step.name === presentationMet.name
-					? { ...step, apply: (s) => ({ ...close(s), unsupportedCompletion: true }) }
-					: step,
-			),
-		}),
-		executeDuringAnswer: (spec) => ({
-			...spec,
-			actions: spec.actions.map((step) =>
-				step.name === answerToolCall.name
-					? { ...step, apply: (s) => ({ ...close(s), toolExecutedDuringAnswer: true }) }
-					: step,
-			),
-		}),
-		spinOnVeto: (spec) => ({
-			...spec,
-			actions: spec.actions.map((step) =>
-				step.name === "hold" ? { ...step, apply: (s) => (s.review === "vetoed" ? s : close(s)) } : step,
-			),
-		}),
+		checkReportingBeforeWrite: (spec) =>
+			replaceModelStep(spec, settleAnswer.name, { apply: (s) => settleCapturedAnswer(s, false) }),
+		ignorePresentationRestriction: (spec) =>
+			replaceModelStep(spec, presentationConflict.name, {
+				apply: (s) => ({ ...close(s), restrictedRevision: true }),
+			}),
+		closeOnPresentation: (spec) =>
+			replaceModelStep(spec, presentationMet.name, { apply: (s) => ({ ...close(s), unsupportedCompletion: true }) }),
+		executeDuringAnswer: (spec) =>
+			replaceModelStep(spec, answerToolCall.name, {
+				apply: (s) => ({ ...close(s), toolExecutedDuringAnswer: true }),
+			}),
+		spinOnVeto: (spec) => replaceModelStep(spec, "hold", { apply: (s) => (s.review === "vetoed" ? s : close(s)) }),
 		ignoreRevocation: (spec) => ({
 			...spec,
 			actions: spec.actions.map((step) =>

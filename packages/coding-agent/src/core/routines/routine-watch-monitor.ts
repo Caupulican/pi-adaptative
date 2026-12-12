@@ -197,6 +197,20 @@ function watchesOf(
 	return routine.schedule.kind === "event" && routine.schedule.source === "watch";
 }
 
+/** Join every pending stop or observation. Keep synchronous release failures ahead of asynchronous ones. */
+export function finishRoutineShutdown(
+	done: PromiseWithResolvers<void>,
+	pending: readonly Promise<void>[],
+	message: string,
+	failures: unknown[] = [],
+): void {
+	void Promise.allSettled(pending).then((settled) => {
+		for (const entry of settled) if (entry.status === "rejected") failures.push(entry.reason);
+		if (failures.length) done.reject(new AggregateError(failures, message));
+		else done.resolve();
+	});
+}
+
 export class RoutineWatchMonitor {
 	private readonly deps: RoutineWatchMonitorDeps;
 	private readonly armed = new Map<string, ArmedWatch>();
@@ -225,31 +239,21 @@ export class RoutineWatchMonitor {
 	dispose(): Promise<void> {
 		if (this.disposeCompletion) return this.disposeCompletion;
 		this.disposed = true;
-		let complete!: () => void;
-		let fail!: (error: unknown) => void;
-		this.disposeCompletion = new Promise<void>((resolve, reject) => {
-			complete = resolve;
-			fail = reject;
-		});
+		const done = Promise.withResolvers<void>();
+		this.disposeCompletion = done.promise;
 		const failures: unknown[] = [];
-		const attempt = (operation: () => void): void => {
-			try {
-				operation();
-			} catch (error) {
-				failures.push(error);
-			}
-		};
-		attempt(() => this.unsubscribe?.());
+		try {
+			this.unsubscribe?.();
+		} catch (error) {
+			failures.push(error);
+		}
 		this.unsubscribe = undefined;
 		for (const watch of new Set([...this.armed.values(), ...this.retiredWatchers, ...this.observations.keys()]))
 			failures.push(...this.release(watch));
 		this.armed.clear();
 		const observations = [...this.observations.values()].flatMap((active) => [...active]);
-		void Promise.allSettled(observations).then((settled) => {
-			failures.push(...settled.flatMap((entry) => (entry.status === "rejected" ? [entry.reason] : [])));
-			if (failures.length === 0) complete();
-			else fail(new AggregateError(failures, "Routine watch disposal or observation failed during shutdown"));
-		});
+		const message = "Routine watch disposal or observation failed during shutdown";
+		finishRoutineShutdown(done, observations, message, failures);
 		return this.disposeCompletion;
 	}
 

@@ -4,6 +4,7 @@
  */
 
 import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
+import type { ForgetProgress } from "./transcript-forget-progress.ts";
 import type { PublishedRevocation } from "./transcript-job-outcome.ts";
 import type { TranscriptMemoryRevocationRecord } from "./transcript-memory-status.ts";
 import type { VerifiedLineage } from "./transcript-session-runtime.ts";
@@ -32,6 +33,11 @@ export function staleJobsOf(
 	host.maybeFinishBatch();
 }
 
+/**
+ * Mirror the durable revocation before any later write. Drop the removed session's cursor outright. A verified
+ * reread keeps its runtime and the caller reconciles it after this operation. Reconcile all other affected
+ * sessions here, after adopting pulled-back cursors and republishing surviving frontiers.
+ */
 export async function applyRevocationOf(
 	host: Pick<
 		CoordinatorHost,
@@ -90,6 +96,7 @@ export async function applyRevocationOf(
 	}
 }
 
+/** Even a stopped run mirrors a durable revocation synchronously, parking content before unindexing it (C6). */
 export function mirrorRevocationOf(
 	host: Pick<CoordinatorHost, "catalog" | "dormant" | "afterRevocation">,
 	result: PublishedRevocation,
@@ -121,6 +128,7 @@ export function dropFrontierSelections(
 	}
 }
 
+/** Resolve owners before the nodes are unindexed. */
 export function sessionsOfNodes(host: Pick<CoordinatorHost, "catalog">, nodeIds: readonly string[]): Set<string> {
 	const sessions = new Set<string>();
 	for (const id of nodeIds) {
@@ -130,15 +138,19 @@ export function sessionsOfNodes(host: Pick<CoordinatorHost, "catalog">, nodeIds:
 	return sessions;
 }
 
+/** Abort before discharging jobs. Keep a forget's drops across retries until the store publishes its revocation. */
 export function endSessionJobsOf(
-	host: Pick<CoordinatorHost, "run" | "ports" | "batch" | "maybeFinishBatch">,
+	host: Pick<CoordinatorHost, "run" | "ports" | "batch" | "maybeFinishBatch" | "abortSession">,
 	sessionId: string,
 	to: "cancelled" | "stale",
+	forget?: Pick<ForgetProgress, "addEarlyDropped">,
 ): number {
+	host.abortSession(sessionId);
 	const ended = host.run.scheduler?.endSession(sessionId, to, host.ports.now());
 	for (const _job of ended?.ended ?? []) host.batch.countTerminal(to);
 	host.maybeFinishBatch();
-	return ended?.droppedReady.length ?? 0;
+	const dropped = ended?.droppedReady.length ?? 0;
+	return forget ? forget.addEarlyDropped(sessionId, dropped) : dropped;
 }
 
 export function endRevokedReadmissionsOf(

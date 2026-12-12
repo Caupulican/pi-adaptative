@@ -50,7 +50,7 @@
  * `mkdirSync(dirname(filePath), { recursive: true })`), so duplicating that here would be redundant
  * and would blur the "pure function" contract readers rely on.
  */
-import { createHash } from "node:crypto";
+
 import { join } from "node:path";
 import {
 	type OrchestrationHome,
@@ -61,6 +61,8 @@ import {
 	workerConversationSessionsDir,
 } from "../kernel/session/session-bundle-paths.ts";
 import { sessionsDir, stateDir, stateFile } from "../kernel/storage/paths.ts";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
+import { isSha256Hex } from "./util/value-guards.ts";
 
 export {
 	type OrchestrationHome,
@@ -269,7 +271,7 @@ export function botHomeName(botId: string): string {
 			.replace(/[^a-z0-9_-]+/g, "-")
 			.replace(/^[^a-z0-9]+/, "")
 			.slice(0, 40) || "bot";
-	return `${slug}-${createHash("sha256").update(botId).digest("hex").slice(0, 12)}`;
+	return `${slug}-${sha256Hex(botId).slice(0, 12)}`;
 }
 
 /** `<agentDir>/bots/<name>` -- one bot's home (`botHomeName`). */
@@ -548,7 +550,7 @@ export function decisionLedgerFile(agentDir: string): string {
  * home: a specialist is claimed only by sessions of the home it was built in. Transcript metadata owns execution.
  */
 export function workerProjectSpecializationFile(home: OrchestrationHome, specializationKey: string): string {
-	if (!/^[a-f0-9]{64}$/.test(specializationKey)) throw new TypeError("Invalid worker specialization digest.");
+	if (!isSha256Hex(specializationKey)) throw new TypeError("Invalid worker specialization digest.");
 	return join(workerProjectSpecializationsDir(home), `${specializationKey}.json`);
 }
 

@@ -2,15 +2,24 @@ import { join } from "node:path";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
 import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
+import { validateHostEventGraph } from "../../../../src/core/events/host-event-codecs.ts";
 import {
 	type CiAttemptTerminalEvent,
 	type CiCurrentObservation,
 	type CiSubject,
 	createCiAttemptTerminalEvent,
 	type HostEventCatchUpSeal,
+	type HostEventSealObservation,
 	type HostEventSink,
+	isCiEnvelope,
+	parseCiAttemptTerminalEvent,
 } from "../../../../src/core/events/host-event-contract.ts";
 import { readHostEventPage } from "../../../../src/core/events/host-event-control.ts";
+import {
+	hostEventHoldsSnapshot,
+	hostEventIsCurrent,
+	hostEventSuperseded,
+} from "../../../../src/core/events/host-event-reducer.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "../../../../src/core/harness-notice.ts";
 import {
 	ORCHESTRATION_SCHEMA_VERSION,
@@ -145,6 +154,11 @@ export async function runJourney1HostEventsPhase(world: HarnessWorld): Promise<v
 	const oldFailure = terminal(1, "failure");
 	const currentFailure = terminal(2, "failure");
 	const success = terminal(3, "success");
+	expect(parseCiAttemptTerminalEvent(currentFailure)).toEqual(currentFailure);
+	expect(() => parseCiAttemptTerminalEvent({ ...currentFailure, conclusion: "success" })).toThrow("payload digest");
+	expect(() => parseCiAttemptTerminalEvent({ ...currentFailure, runUrl: "https://other.invalid/" })).toThrow(
+		"CI run URL",
+	);
 	const observation = (event: CiAttemptTerminalEvent): CiCurrentObservation => ({
 		subject,
 		runId: event.identity.runId,
@@ -464,7 +478,29 @@ export async function runJourney1HostEventsPhase(world: HarnessWorld): Promise<v
 			"external CI evidence is never owner-authored memory",
 		).toBe(false);
 		await runtime.source.stop();
-		const accepted = owner.session.backgroundLanes.getTaskRuntimeSnapshot()!.hostEvents[currentFailure.eventId];
+		const sealed = owner.session.backgroundLanes.getTaskRuntimeSnapshot()!;
+		const accepted = sealed.hostEvents[currentFailure.eventId];
+		const sourceId = accepted.envelope.sourceId;
+		const source = sealed.eventSources[sourceId];
+		const observing = (next: HostEventSealObservation, generation = source.catchUpGeneration) => ({
+			...sealed,
+			eventSources: {
+				...sealed.eventSources,
+				[sourceId]: { ...source, catchUpGeneration: generation, seal: { ...source.seal!, observations: [next] } },
+			},
+		});
+		const newer = { subject, runId: 700, runNumber: 2, runAttempt: 1, status: "in_progress" } as const;
+		const catchingUp = source.catchUpGeneration + 1;
+		const current = { ...observation(currentFailure), sourceSequence: accepted.envelope.sourceSequence };
+		expect(hostEventIsCurrent(sealed, accepted)).toBe(true);
+		expect(hostEventIsCurrent(observing(current, catchingUp), accepted)).toBe(false);
+		expect(hostEventSuperseded(observing(newer, catchingUp), accepted)).toBe(false);
+		expect(hostEventSuperseded(observing(newer), accepted), "run number orders runs even when IDs decrease").toBe(
+			true,
+		);
+		expect(hostEventSuperseded(observing({ ...newer, runId: 702, runNumber: 1 }), accepted)).toBe(false);
+		const mismatched = { ...current, runNumber: 2 };
+		expect(() => validateHostEventGraph(observing(mismatched))).toThrow("lacks exact canonical event");
 		expect(accepted.receipt.eventId).toBe(currentFailure.eventId);
 		expect(sourceStore.snapshot().retiredThrough).toBeGreaterThanOrEqual(accepted.envelope.sourceSequence);
 
@@ -573,8 +609,17 @@ export async function runJourney1HostEventsPhase(world: HarnessWorld): Promise<v
 			).toEqual([
 				["next-owner-turn", { kind: "host-event-source", reason: "waiting:repository-unavailable", generation: 0 }],
 			]);
-			const freshAccepted =
-				fresh.session.backgroundLanes.getTaskRuntimeSnapshot()!.hostEvents[currentFailure.eventId];
+			const freshState = fresh.session.backgroundLanes.getTaskRuntimeSnapshot()!;
+			const freshAccepted = freshState.hostEvents[currentFailure.eventId];
+			const snapshot = freshAccepted.envelope;
+			const custody = freshState.eventSources[snapshot.sourceId];
+			const frontier = custody.seal;
+			if (!frontier || !isCiEnvelope(snapshot)) throw new Error("Expected a sealed CI snapshot.");
+			const released = { hostEvents: {} };
+			expect(hostEventHoldsSnapshot(released, custody, frontier, snapshot)).toBe(true);
+			expect(() =>
+				hostEventHoldsSnapshot(released, custody, frontier, { ...snapshot, sourceEpoch: "other" }),
+			).toThrow("Snapshot is not a current terminal observation");
 			expect(freshAccepted.envelope).toEqual(accepted.envelope);
 			expect(freshAccepted.receipt.consumerId).not.toBe(accepted.receipt.consumerId);
 			expect(rootRequests() - initialRequests).toBe(4);

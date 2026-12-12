@@ -1,19 +1,11 @@
 import { isRecord } from "../utils/value-guards.ts";
-import { requestBoundedAccountJson } from "./account-request.ts";
+import { AccountRequestError, isAccountHeaderValue, requestBoundedAccountJson } from "./account-request.ts";
 
 export const DEFAULT_OPENROUTER_ACCOUNT_BASE_URL = "https://openrouter.ai/api/v1";
 const MAX_AMOUNT = 1e12;
 
-export class OpenRouterAccountError extends Error {
-	readonly status?: number;
-	readonly retryAfterMs?: number;
-
-	constructor(message: string, status?: number, retryAfterMs?: number) {
-		super(message);
-		this.name = "OpenRouterAccountError";
-		this.status = status;
-		this.retryAfterMs = retryAfterMs;
-	}
+export class OpenRouterAccountError extends AccountRequestError {
+	override name = "OpenRouterAccountError";
 }
 
 export interface OpenRouterAccountRequestOptions {
@@ -86,7 +78,7 @@ export async function getOpenRouterAccountUsage(
 	options: OpenRouterAccountRequestOptions,
 ): Promise<OpenRouterAccountUsage> {
 	const apiKey = options.apiKey;
-	if (!apiKey || apiKey.length > 64 * 1024 || /[^\x21-\x7e]/.test(apiKey)) {
+	if (!isAccountHeaderValue(apiKey)) {
 		throw new OpenRouterAccountError("OpenRouter API key is not a valid header value.");
 	}
 	const base = (options.baseUrl?.trim() || DEFAULT_OPENROUTER_ACCOUNT_BASE_URL).replace(/\/+$/, "");
@@ -98,7 +90,7 @@ export async function getOpenRouterAccountUsage(
 			signal: options.signal,
 			fetch: options.fetch,
 			label: "OpenRouter account",
-			createError: (message, status, retryAfterMs) => new OpenRouterAccountError(message, status, retryAfterMs),
+			errorType: OpenRouterAccountError,
 		});
 	const [creditsResult, keyResult] = await Promise.allSettled([get("/credits"), get("/key")]);
 	if (creditsResult.status === "rejected") throw creditsResult.reason;

@@ -16,15 +16,8 @@ import type { Outcome } from "../delegation/worker-outcome-contract.ts";
 import { receiptAlias } from "../delegation/worker-receipts.ts";
 import { resolvedCheckReceipt } from "../delegation/worker-report.ts";
 import { boundedText } from "../util/bounded-line.ts";
-import {
-	buildProofSheet,
-	type ProofCheck,
-	type ProofCommand,
-	type ProofSheetRecord,
-	proofSheetRecord,
-	renderProofSheet,
-} from "./proof-sheet.ts";
-import { type ProofStakes, type ProofStakesFacts, readProofStakes } from "./proof-stakes.ts";
+import { buildProofSheet, type ProofCheck, type ProofCommand, type ProofSheetRecord } from "./proof-sheet.ts";
+import { type ProofStakes, readProofStakes } from "./proof-stakes.ts";
 
 export interface WorkerProofSheetInput {
 	readonly laneId: string;
@@ -46,13 +39,13 @@ export interface WorkerProofSheetInput {
 	readonly maxTextBytes?: number;
 }
 
-type WorkerClaimInput = WorkerProofSheetInput["claim"];
+type WorkerResult = Pick<WorkerProofSheetInput, "claim" | "outcome">;
 
 /**
  * The checks the worker's report made and the lines it left open, each read against the host's receipts: a check the host
  * holds no receipt for is open, and so is a check the worker never ran.
  */
-function reviewWorkerClaim(claim: WorkerClaimInput): { checks: ProofCheck[]; inconclusive: string[] } {
+function reviewWorkerClaim({ claim, outcome }: WorkerResult) {
 	const receipts = claim?.commandReceipts ?? [];
 	const report = claim?.report;
 	const checks: ProofCheck[] = [];
@@ -69,39 +62,32 @@ function reviewWorkerClaim(claim: WorkerClaimInput): { checks: ProofCheck[]; inc
 			inconclusive.push(`check reported ${check.result} without a matching finished host receipt: ${check.command}`);
 			continue;
 		}
-		const { receipt, outcome } = resolved;
+		const { receipt, outcome: checkOutcome } = resolved;
 		// The worker's own map of the requirements this receipt evidences (by its id or its alias): its claim, which no count takes as coverage.
 		const claimedCovers = (report?.requirements ?? [])
 			.filter((requirement) =>
 				requirement.evidence.some((ref) => ref === receipt.id || ref === receiptAlias(receipt)),
 			)
 			.map((requirement) => requirement.id);
-		checks.push({ label: receipt.command, passed: outcome === "passed", covers: [], claimedCovers, ref: receipt.id });
+		checks.push({
+			label: receipt.command,
+			passed: checkOutcome === "passed",
+			covers: [],
+			claimedCovers,
+			ref: receipt.id,
+		});
 	}
 	for (const item of report?.inconclusiveRequirements ?? []) {
 		// The claim keeps the item bounded as its inconclusive lines are (worker-report), so the match is on that bounded text.
 		const claimText = boundedText(item.item.trim(), MAX_WORKER_CLAIM_BLOCKER_CHARS);
 		if (!inconclusive.includes(claimText)) inconclusive.push(`${item.requirementId}: ${item.item}`);
 	}
-	return { checks, inconclusive };
-}
-
-/**
- * The facts a worker result's stakes read: its changed files, protected-path findings, shell and python receipts, spend and
- * open items. A receipt scanned when it was built carries its facts, read from the full command; an older receipt is read
- * from its head: shell lines to the shell reader, python sources to the code scan.
- */
-function workerStakesFacts(
-	input: Pick<WorkerProofSheetInput, "claim" | "outcome">,
-	checks: readonly ProofCheck[],
-	inconclusive: readonly string[],
-): ProofStakesFacts {
-	const { claim, outcome } = input;
-	const receipts = claim?.commandReceipts ?? [];
+	// Full-command scans on newer receipts supersede the truncated command recorded for display.
+	const changedFiles = outcome?.changedFiles ?? claim?.changedFiles;
 	const scanned = receipts.filter((receipt) => receipt.stakesFacts !== undefined);
 	const unscanned = receipts.filter((receipt) => receipt.stakesFacts === undefined);
-	return {
-		changedFiles: outcome?.changedFiles ?? claim?.changedFiles ?? [],
+	const stakes = readProofStakes({
+		changedFiles: changedFiles ?? [],
 		protectedFiles: (claim?.hostFindings ?? [])
 			.filter((finding) => finding.code === "protected_path")
 			.map((finding) => finding.text),
@@ -113,16 +99,16 @@ function workerStakesFacts(
 		...(outcome ? { spendUsd: outcome.cost.usd } : {}),
 		failedChecks: checks.filter((check) => !check.passed).length,
 		inconclusive: inconclusive.length,
-	};
+	});
+	return { checks, inconclusive, changedFiles, stakes };
 }
 
 /**
  * The stakes of one worker result, read from the host's own records. The worker proof sheet shows this reading, and the plan
  * executor records it on the step it settles, so both rate a result the same way.
  */
-export function workerResultStakes(input: Pick<WorkerProofSheetInput, "claim" | "outcome">): ProofStakes {
-	const { checks, inconclusive } = reviewWorkerClaim(input.claim);
-	return readProofStakes(workerStakesFacts(input, checks, inconclusive));
+export function workerResultStakes(input: WorkerResult): ProofStakes {
+	return reviewWorkerClaim(input).stakes;
 }
 
 /** The proof sheet of one worker result, as owner text and the record a delivery stores under `details.proofSheet`. */
@@ -136,7 +122,7 @@ export function buildWorkerProofSheet(input: WorkerProofSheetInput): { text: str
 		ref: receipt.id,
 	}));
 	const report = claim?.report;
-	const { checks, inconclusive } = reviewWorkerClaim(claim);
+	const { checks, inconclusive, changedFiles, stakes } = reviewWorkerClaim(input);
 	const requirementIds =
 		outcome?.coverage.required ??
 		(report && report.requirements.length > 0
@@ -145,33 +131,27 @@ export function buildWorkerProofSheet(input: WorkerProofSheetInput): { text: str
 	const hostCovered = outcome
 		? outcome.coverage.covered.map((entry) => entry.id)
 		: (claim?.hostVerdict?.coveredRequirementIds ?? []);
-	const changedFiles = outcome?.changedFiles ?? claim?.changedFiles;
-	const fileServes: Record<string, string[]> = {};
-	for (const change of report?.changes ?? []) {
-		fileServes[change.file] = [...(fileServes[change.file] ?? []), ...(change.serves ?? [])];
-	}
-	const stakes = readProofStakes(workerStakesFacts(input, checks, inconclusive));
-	const sheet = buildProofSheet({
-		subject: { kind: "worker", id: input.laneId, title: input.title },
-		stakes,
-		commands,
-		checks,
-		requirementIds,
-		hostCoveredRequirementIds: hostCovered,
-		...(changedFiles ? { changedFiles } : {}),
-		fileServes,
-		inconclusive,
-		assumptions: report?.assumptions ?? [],
-		...(input.brief?.done ? { doneWhen: input.brief.done } : {}),
-		...(input.brief?.outOfScope ? { outOfScope: input.brief.outOfScope } : {}),
-		...(input.reviewWaiting !== undefined ? { reviewWaiting: input.reviewWaiting } : {}),
-		sourceRefs: [
-			`worker ${input.laneId}`,
-			...(input.outputUri ? [input.outputUri] : []),
-			...(outcome?.digestRef ? [outcome.digestRef] : []),
-		],
-	});
-	const recordText = renderProofSheet(sheet, input.maxTextBytes);
-	const modelText = renderProofSheet(sheet, input.maxTextBytes, { includeQuizOffer: false });
-	return { text: modelText, record: proofSheetRecord(sheet, recordText) };
+	return buildProofSheet(
+		{
+			subject: { kind: "worker", id: input.laneId, title: input.title },
+			stakes,
+			commands,
+			checks,
+			requirementIds,
+			hostCoveredRequirementIds: hostCovered,
+			...(changedFiles ? { changedFiles } : {}),
+			changes: report?.changes,
+			inconclusive,
+			assumptions: report?.assumptions ?? [],
+			...(input.brief?.done ? { doneWhen: input.brief.done } : {}),
+			...(input.brief?.outOfScope ? { outOfScope: input.brief.outOfScope } : {}),
+			...(input.reviewWaiting !== undefined ? { reviewWaiting: input.reviewWaiting } : {}),
+			sourceRefs: [
+				`worker ${input.laneId}`,
+				...(input.outputUri ? [input.outputUri] : []),
+				...(outcome?.digestRef ? [outcome.digestRef] : []),
+			],
+		},
+		input.maxTextBytes,
+	);
 }

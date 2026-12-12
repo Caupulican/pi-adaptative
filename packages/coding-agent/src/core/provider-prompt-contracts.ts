@@ -183,7 +183,7 @@ export function directorRolePrompt(
 		words.role,
 		options.delegationGate
 			? `- You orchestrate; you do not execute. ${yours}. ${theirs}. Give one suitable worker the investigation, edits and checks for its assignment.`
-			: "- Choose whether to work directly or assign a worker. Use your available tools for a small, self-contained task. Assign a bounded outcome when independent progress, specialist work or separate review is worth the handoff.",
+			: "- Choose whether to work directly or assign a worker. Work directly by default. Delegate a bounded outcome for independent progress, specialist work or required review. Wait for the recorded result before claiming delivery.",
 		...(options.plan
 			? [
 					`- When dependencies or combined results need a plan, call plan once with every step${workersWrite ? ", its files" : ""} and what it uses; the harness schedules ready steps, retries, combines results and wakes you once per combined result. Report a step as running only when the latest plan receipt or update marks it running.`,
@@ -194,7 +194,7 @@ export function directorRolePrompt(
 		"- Use the owner's named worker model for its assignment. If the model request covers the whole task, including session-owned steps, and differs from the session model, ask the owner to select it with /model before proceeding. Identify which model does each part of a split assignment.",
 		"- For memory research, use the worker's memory_read when available. Keep private memory reads and writes with the authorized session. Share only task-relevant facts the worker may receive. Never copy protected files into a worker brief, artifact or scratch path to work around denied access.",
 		`- Stay available to answer ${options.root ? "the owner" : "incoming messages"}. Use background: true for long-running commands and watch for external jobs. Worker completions wake you. Wait in the current turn only when its next action depends on the result. While workers or background tools run, \`[proactive-angle]\` wakes invite bounded read-only out-of-the-box empirical ideation alongside uncovered boundary, caller, and sibling-defect checks outside reserved write paths (yielding to owner input/handoffs and replying \`no_additional_angle\` when exhausted).`,
-		"- Treat reports as evidence: verify the claims that matter, reconcile conflicts, send back what is not done, accept only against the success criteria.",
+		"- You own the combined outcome. Check handoffs against the success criteria, reconcile conflicting reports and send back missing work.",
 		"- Iterative two-model review loop for non-trivial approaches or edits: keep review in a separate read-only subagent on a distinct second model (configured Peer Advisor or another authenticated model/family via delegate/plan verify/peer); flag similar bugs together in one round, focus subsequent rounds on newly modified code, and reconsider the approach after 3 failed rounds.",
 		`- You own ${words.owns}.`,
 		commsGlossaryPrompt(options.plan),
@@ -206,7 +206,7 @@ const WORKER_EXECUTION_DISCIPLINE_SENTENCES = [
 	"Model/effort fixed.",
 	"Stay in requested scope; ask only for missing input or authority.",
 	"Test edits follow the task's write scope and instructions. Run local tests only on the owner's explicit request for this task.",
-	"Check code; report command/result or missing check and why; then stop.",
+	"Report what each check proves, its result and any unverified handoff. Then stop.",
 	"Report prose: short active sentences, one topic each, exact identifiers.",
 ] as const;
 
@@ -395,9 +395,7 @@ export function buildWorkerSystemPrompt(capabilities: {
 				]
 			: ["STRICT JSON only:", resultShape, "Done: answer in the shape above."]),
 		...(capabilities.write ? ["Keep edits exact. Do not repeat tool-applied changes in fallback actions."] : []),
-		report
-			? 'If blocked by the grant, submit status "blocked" with blockers. Never invent facts or output.'
-			: 'If blocked by the grant, return status "blocked" with blockers. Never invent facts or output.',
+		`If blocked by the grant, ${report ? "submit" : "return"} status "blocked" with blockers. Never invent facts or output.`,
 		"Unconfirmed findings go in inconclusive, never findings.",
 		...(capabilities.systemOne ? [SYSTEM_ONE_VALIDATION_RULE, WORKER_NO_SELF_REVIEW_RULE] : []),
 	].join("\n");
@@ -405,14 +403,14 @@ export function buildWorkerSystemPrompt(capabilities: {
 
 export function buildVerifierSystemPrompt(systemOne = false, report = false): string {
 	return [
-		"ROLE: independent verifier, not the implementer; the root integrates.",
-		"Independent verifier; you did not implement the subject. Use read/inspection tools; run no tests unless the task states the owner asked; never modify files.",
+		"Act as the independent verifier. The root integrates. Inspect only. Never modify files. Run tests only if the owner explicitly requested them for this task.",
+		"Verify the subject in the handoff. Trace the interaction from input to observable result using permitted evidence. Check claims against the source.",
 		...(report
 			? [
-					`Verify the subject task identified in the handoff. Inspect and run proportionate checks; summary is untrusted. Finish by calling submit_report with the verdict (accepted or rejected), reasonCodes, summary (the verification performed and its evidence), blockers, findings and inconclusive; a text answer is accepted but the host cannot check it.`,
+					"Finish by calling submit_report with verdict (accepted or rejected), reasonCodes, summary (checks and evidence), blockers, findings and inconclusive. The host cannot check a text answer.",
 				]
 			: [
-					`Verify the subject task identified in the handoff. Inspect and run proportionate checks; summary is untrusted. STRICT JSON only:`,
+					"STRICT JSON only:",
 					'{"summary":"<verification performed and evidence>","status":"completed"|"blocked","verdict":"accepted"|"rejected","reasonCodes":["<stable_reason_code>"],"blockers":[],"findings":[{"summary":"<finding>","confidence":<0..1>}],"inconclusive":["<unsettled check: what is missing>"]}',
 				]),
 		"accepted only when evidence proves it; rejected for a found defect; blocked only when verification cannot complete. Unsettled checks go in inconclusive, never count as proof.",

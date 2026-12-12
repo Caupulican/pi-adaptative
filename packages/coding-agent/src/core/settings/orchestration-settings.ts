@@ -5,7 +5,7 @@
  */
 
 import { LEADER_MAX_DEPTH_CEILING, LEADER_MAX_DEPTH_DEFAULT } from "../delegation/leader-delegation.ts";
-import { clampOrchestrationRetentionDays, sanitizeIntegerSetting } from "./settings-rules.ts";
+import { clampIntegerSetting, sanitizeIntegerSetting } from "./settings-rules.ts";
 import type { LeaderSettings } from "./settings-schema.ts";
 
 export interface OrchestrationRetentionSettings {
@@ -21,7 +21,7 @@ export interface OrchestrationSettings {
 export function resolveOrchestrationRetention(settings: OrchestrationSettings | undefined): {
 	closedObjectiveDays: number;
 } {
-	return { closedObjectiveDays: clampOrchestrationRetentionDays(settings?.retention?.closedObjectiveDays) };
+	return { closedObjectiveDays: clampIntegerSetting(settings?.retention?.closedObjectiveDays, 0, 3650) ?? 14 };
 }
 
 /** Leaders as sub-orchestrators: the nesting depth, the default when unset or out of range. */

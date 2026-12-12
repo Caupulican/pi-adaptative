@@ -1,7 +1,24 @@
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { createResourceIgnoreMatcher, type ResourceIgnoreMatcher } from "./resource-ignore.ts";
-import { type ResourceTraversalOptions, readResourceDirectory } from "./resource-traversal.ts";
+import {
+	type ResourceDirectoryEntry,
+	type ResourceTraversalOptions,
+	readResourceDirectory,
+} from "./resource-traversal.ts";
 
 export type SkillDiscoveryMode = "pi" | "agents";
+
+export function resolveSkillEntryPath(entry: string | ResourceDirectoryEntry): string {
+	const path = typeof entry === "string" ? entry : entry.path;
+	try {
+		if (typeof entry === "string" ? !statSync(path).isDirectory() : !entry.isDirectory) return path;
+	} catch {
+		return path;
+	}
+	const file = join(path, "SKILL.md");
+	return existsSync(file) ? file : path;
+}
 
 export function discoverSkillFiles(
 	dir: string,

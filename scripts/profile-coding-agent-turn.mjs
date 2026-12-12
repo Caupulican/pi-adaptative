@@ -1,17 +1,12 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import inspector from "node:inspector";
-import { dirname, join, relative, resolve } from "node:path";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { agentLoop } from "../packages/coding-agent/src/kernel/agent-loop.ts";
 import { createAssistantMessageEventStream } from "../packages/ai/src/utils/event-stream.ts";
 import { createEmptyUsage } from "../packages/ai/src/usage.ts";
-import { parseIntegerFlag, tryConsumeHelpFlag } from "./lib/cli-flags.mjs";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(__dirname, "..");
-const defaultProfileDir = join(repoRoot, "profiles-node");
+import { defaultNodeProfileDir, parseIntegerFlag, parseProfileArgs, runMain, toDisplayPath } from "./lib/cli-flags.mjs";
 
 function printHelp() {
 	console.log(`Usage:
@@ -80,51 +75,6 @@ How to read the .cpuprofile:
 Example:
   node scripts/profile-coding-agent-turn.mjs --turns 800
 `);
-}
-
-function parseArgs(argv) {
-	const options = {
-		turns: 300,
-		profileDir: undefined,
-		label: "turn-profile",
-	};
-
-	for (let index = 0; index < argv.length; index++) {
-		const arg = argv[index];
-
-		if (tryConsumeHelpFlag(arg, options)) continue;
-
-		if ((arg === "--turns" || arg === "--profile-dir" || arg === "--label") && index + 1 >= argv.length) {
-			throw new Error(`Missing value for ${arg}`);
-		}
-
-		if (arg === "--turns") {
-			options.turns = parseIntegerFlag(argv[++index], "--turns", { min: 1 });
-			continue;
-		}
-
-		if (arg === "--profile-dir") {
-			options.profileDir = resolve(argv[++index]);
-			continue;
-		}
-
-		if (arg === "--label") {
-			options.label = argv[++index];
-			continue;
-		}
-
-		throw new Error(`Unknown option: ${arg}`);
-	}
-
-	return options;
-}
-
-function toDisplayPath(path) {
-	const relativePath = relative(repoRoot, path);
-	if (relativePath !== "" && !relativePath.startsWith("..")) {
-		return relativePath.replaceAll("\\", "/");
-	}
-	return path;
 }
 
 function createStubModel() {
@@ -327,13 +277,13 @@ function writeDecileTable(label, entries, valueOf) {
 }
 
 async function main() {
-	const options = parseArgs(process.argv.slice(2));
-	if (options.help) {
-		printHelp();
-		return;
-	}
+	const options = parseProfileArgs({ turns: 300, label: "turn-profile" }, printHelp, (arg, takeValue, options) => {
+		if (arg !== "--turns") throw new Error(`Unknown option: ${arg}`);
+		options.turns = parseIntegerFlag(takeValue(), arg, { min: 1 });
+	});
+	if (!options) return;
 
-	const profileDir = options.profileDir ?? defaultProfileDir;
+	const profileDir = options.profileDir ?? defaultNodeProfileDir;
 	mkdirSync(profileDir, { recursive: true });
 	const profilePath = join(profileDir, `${options.label}.cpuprofile`);
 
@@ -369,8 +319,4 @@ async function main() {
 	if (last) process.stdout.write(`METRIC turn_duration_last_ms=${last.durationMs.toFixed(2)}\n`);
 }
 
-main().catch((error) => {
-	const message = error instanceof Error ? error.message : String(error);
-	console.error(message);
-	process.exit(1);
-});
+runMain(main);

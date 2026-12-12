@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { observeMachine, registerMachine } from "../../kernel/machine-spec.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { type OrchestrationHome, orchestrationSessionDir } from "../agent-paths.ts";
 import type { WorkerClaim } from "../autonomy/contracts.ts";
 import { renderCommsStateLine } from "../comms/comms-records.ts";
@@ -28,7 +29,6 @@ import type { GoalState } from "../goals/goal-state.ts";
 import type { HarnessNoticeObservation } from "../harness-notice.ts";
 import { withSessionBundleAdmission } from "../orchestration/session-bundle-lifecycle.ts";
 import type { DurableTaskRuntime, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { currentTaskOf } from "../orchestration/task-successor.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
@@ -51,13 +51,15 @@ import {
 	workerJoinResult,
 } from "./joins.ts";
 import { acceptPlanCall } from "./plan-acceptance.ts";
-import { decidePlacement, planReleaseKey, tryBuildPlanDispatch } from "./plan-dispatch.ts";
+import { decidePlacement, tryBuildPlanDispatch } from "./plan-dispatch.ts";
+import { planStepTaskId } from "./plan-evidence.ts";
 import type { PlanCallContext, PlanExecutorPort, PlanToolInput, PlanToolResult } from "./plan-executor-port.ts";
 import { PlanFingerprint, sameVisibleView } from "./plan-fingerprint.ts";
 import {
 	checkPlanFacts,
 	derivePlanId,
 	isPlanFromNewerBuild,
+	nextPlanJoinNumber,
 	PLAN_LIMITS,
 	type PlanCloseStatus,
 	type PlanNodeSpec,
@@ -66,6 +68,7 @@ import {
 	type PlanRuntimeState,
 	planCriticalPath,
 	planNodeOrigin,
+	planReleaseKey,
 	planVersionOrigins,
 } from "./plan-graph.ts";
 import { lostPlanNotices } from "./plan-lost-notice.ts";
@@ -144,10 +147,6 @@ export interface PlanExecutorDeps {
 	readonly timers?: () => TimerPort;
 	readonly lanes?: () => WorkerLaneIsolationDeps;
 	readonly landGate?: () => { readonly gate: "on" | "off"; readonly gateCommand?: string };
-}
-
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 /** The `stakes` field of a settlement record, present only when a level was read for the step. */
@@ -448,7 +447,7 @@ export class PlanExecutor implements PlanExecutorPort {
 			if (this.dirty && passes >= MAX_DRAIN_PASSES)
 				harnessLog.warn("plan", "a plan drain reached its pass bound; the next event resumes it", { passes });
 		} catch (error) {
-			harnessLog.warn("plan", "a plan drain failed", { error: errorText(error) });
+			harnessLog.warn("plan", "a plan drain failed", { error: causeHeadline(error) });
 		} finally {
 			this.draining = false;
 		}
@@ -496,7 +495,7 @@ export class PlanExecutor implements PlanExecutorPort {
 				harnessLog.warn("plan", "a plan action failed and waits for the next change", {
 					action: action.kind,
 					planId: action.planId,
-					error: errorText(error),
+					error: causeHeadline(error),
 				});
 			}
 		}
@@ -582,28 +581,9 @@ export class PlanExecutor implements PlanExecutorPort {
 				harnessLog.info("plan", "a closed plan's worker is retired", { planId: action.planId });
 				return;
 			case "code_join":
-				this.decideJoin(action.planId, action.nodeId);
+			case "worker_join":
+				this.decideJoin(action);
 				return;
-			case "worker_join": {
-				const { snapshot, plan, record } = this.planOf(action.planId);
-				const node = this.nodeOf(record, action.nodeId);
-				const identity = this.joinIdentity(plan, action.planId, action.nodeId);
-				this.settleJoin(
-					action.planId,
-					action.nodeId,
-					workerJoinResult(
-						snapshot,
-						plan,
-						record,
-						node,
-						action.outcome,
-						identity,
-						this.stakesOfStep(snapshot, plan, action.nodeId, action.outcome),
-						this.resultGates.findingsOf(action.planId, action.nodeId),
-					),
-				);
-				return;
-			}
 			case "verify_wrap": {
 				const revised = this.hostRevision(
 					action.planId,
@@ -707,7 +687,7 @@ export class PlanExecutor implements PlanExecutorPort {
 	}
 
 	private joinIdentity(plan: PlanRuntimeState, planId: string, nodeId: string): JoinIdentity {
-		const n = (plan.nodes[nodeId]?.join?.n ?? 0) + 1;
+		const n = nextPlanJoinNumber(plan.nodes[nodeId]);
 		const relative = joinArtifactPath(planId, nodeId, n);
 		const absolute = join(orchestrationSessionDir(this.deps.orchestrationHome(), this.deps.sessionId()), relative);
 		return {
@@ -718,18 +698,28 @@ export class PlanExecutor implements PlanExecutorPort {
 		};
 	}
 
-	/** Rule 4: a code join's decision; a vote with accepted candidates is judged on its rubric first (S6). */
-	private decideJoin(planId: string, nodeId: string): void {
+	/** A join uses one current plan snapshot and settlement identity before dispatching on its rule. */
+	private decideJoin(action: Extract<PlanAction, { kind: "code_join" | "worker_join" }>): void {
+		const { planId, nodeId } = action;
 		const { snapshot, plan, record } = this.planOf(planId);
 		const node = this.nodeOf(record, nodeId);
 		const identity = this.joinIdentity(plan, planId, nodeId);
+		if (action.kind === "worker_join") {
+			const stakes = this.stakesOfStep(snapshot, plan, nodeId, action.outcome);
+			const findings = this.resultGates.findingsOf(planId, nodeId);
+			this.settleJoin(
+				planId,
+				nodeId,
+				workerJoinResult(snapshot, plan, record, node, action.outcome, identity, stakes, findings),
+			);
+			return;
+		}
 		const decision = decideCodeJoin(snapshot, plan, record, node, identity);
 		if (decision.kind === "wait") return;
 		if (decision.kind === "settle") {
 			this.settleJoin(planId, nodeId, decision.result);
 			for (const member of decision.cancel) {
-				const release = plan.nodes[member]?.release;
-				const taskId = release ? currentTaskOf(snapshot, release.taskId) : undefined;
+				const taskId = planStepTaskId(snapshot, plan.nodes[member]);
 				if (taskId && !plan.nodes[member]?.settled) this.cancelTask(taskId, "plan_join_settled");
 			}
 			return;
@@ -760,14 +750,14 @@ export class PlanExecutor implements PlanExecutorPort {
 				if (this.disposed || this.pendingJoins.get(key) !== version) return;
 				try {
 					if (this.planOf(planId).record.version === record.version)
-						this.holdStep(planId, nodeId, node.since, `The join could not finish: ${errorText(error)}`);
+						this.holdStep(planId, nodeId, node.since, `The join could not finish: ${causeHeadline(error)}`);
 					this.pendingJoins.delete(key);
 				} catch (holdError) {
 					harnessLog.warn("plan", "a failed join could not record its hold", {
 						planId,
 						nodeId,
-						error: errorText(error),
-						holdError: errorText(holdError),
+						error: causeHeadline(error),
+						holdError: causeHeadline(holdError),
 					});
 				}
 				this.requestDrain();
@@ -823,7 +813,11 @@ export class PlanExecutor implements PlanExecutorPort {
 			})
 		)
 			return;
-		this.settleJoin(planId, nodeId, settleVote(current.snapshot, current.plan, current.record, node, identity, step));
+		this.settleJoin(
+			planId,
+			nodeId,
+			settleVote(latest.candidates, current.plan, current.record, node, identity, step),
+		);
 	}
 
 	private mergeIsCurrent(planId: string, nodeId: string, version: number, since: number): boolean {
@@ -863,8 +857,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		outcome: Outcome,
 	): ProofStakesLevel | undefined {
 		try {
-			const release = plan.nodes[nodeId]?.release;
-			const taskId = release ? currentTaskOf(snapshot, release.taskId) : undefined;
+			const taskId = planStepTaskId(snapshot, plan.nodes[nodeId]);
 			const attemptId = outcome.attempts.at(-1)?.attemptId;
 			const claim =
 				taskId !== undefined && attemptId !== undefined ? this.deps.workerClaim(taskId, attemptId) : undefined;
@@ -872,7 +865,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		} catch (error) {
 			harnessLog.warn("proof", "a plan step's stakes could not be read; the step settles without a level", {
 				nodeId,
-				error: errorText(error),
+				error: causeHeadline(error),
 			});
 			return undefined;
 		}
@@ -893,7 +886,11 @@ export class PlanExecutor implements PlanExecutorPort {
 					writeFileAtomicSync(path, text, { mode: 0o600 });
 				});
 			} catch (error) {
-				harnessLog.warn("plan", "a join result could not be written", { planId, nodeId, error: errorText(error) });
+				harnessLog.warn("plan", "a join result could not be written", {
+					planId,
+					nodeId,
+					error: causeHeadline(error),
+				});
 			}
 		}
 		this.deps.runtime().settlePlanJoin({
@@ -935,7 +932,7 @@ export class PlanExecutor implements PlanExecutorPort {
 			openFindings: this.resultGates.findingsRead(record.planId, node.id, "open"),
 		});
 		if (!built.ok || (node.kind === "verify" && built.dispatch.verification === undefined)) {
-			const reason = !built.ok ? built.reason : "this verify step has no finished step to check";
+			const reason = !built.ok ? built.reason : "a result or attempt needed for this review is missing";
 			this.holdStep(record.planId, node.id, node.since, reason);
 			return;
 		}
@@ -1068,7 +1065,7 @@ export class PlanExecutor implements PlanExecutorPort {
 			});
 		} catch (error) {
 			if (this.abort.signal.aborted) return;
-			park("error", errorText(error));
+			park("error", causeHeadline(error));
 		}
 	}
 
@@ -1152,7 +1149,7 @@ export class PlanExecutor implements PlanExecutorPort {
 					if (!this.abort.signal.aborted)
 						harnessLog.warn("plan", "a plan update could not be delivered; the next change retries it", {
 							planId: intent.planId,
-							error: errorText(error),
+							error: causeHeadline(error),
 						});
 				})
 				.finally(() => this.delivering.delete(deliveryId));

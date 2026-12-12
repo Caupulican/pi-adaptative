@@ -1,12 +1,14 @@
 /**
  * Verifies a model blob file's size and SHA-256 in bounded memory and imports it into Ollama through a private staged copy, upload and cache verification.
  */
+
 import { createHash } from "node:crypto";
 import type { FileHandle } from "node:fs/promises";
 import { lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sameFileVersion } from "../../kernel/storage/bounded-file.ts";
+import { isPositiveSafeInteger, isSha256Hex } from "../util/value-guards.ts";
 
 /** Stable, bounded-memory verification; optionally makes the private upload copy. */
 export async function verifyOllamaBlobFile(
@@ -72,7 +74,7 @@ export async function importOllamaBlob(args: {
 	size: number;
 	signal: AbortSignal;
 }): Promise<void> {
-	if (!/^[0-9a-f]{64}$/.test(args.sha256) || !Number.isSafeInteger(args.size) || args.size <= 0)
+	if (!isSha256Hex(args.sha256) || !isPositiveSafeInteger(args.size))
 		throw new Error("Expected a lowercase SHA-256 and positive safe-integer byte count");
 	const directory = await mkdtemp(join(tmpdir(), "pi-ollama-blob-"));
 	let failure: unknown;

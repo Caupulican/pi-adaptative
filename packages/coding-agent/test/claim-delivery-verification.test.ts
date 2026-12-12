@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/core/background-tool-handoff-text.ts";
 import { AnswerClaimChecker, collectClaimReceipts, judgeClaims } from "../src/core/system-one/claim-delivery.ts";
 import { classifyShellVerificationCommand } from "../src/core/tools/shell-test-command.ts";
-import { turnWorkWindow, WORKER_RECEIPTS_CUSTOM_TYPE } from "../src/core/work-units.ts";
+import { WORKER_RECEIPTS_CUSTOM_TYPE, workUnitWindow } from "../src/core/work-units.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
@@ -27,6 +27,31 @@ it("recognizes static check chains without treating arbitrary shell status as ve
 	}
 });
 
+it("assigns one evidence parser per verification stage and excludes setup, tee and whitespace checks", () => {
+	const context = { cwd: "/repo", flavor: "posix" } as const;
+	const command = "cd /repo && set -o pipefail; npm exec vitest | tee log && node --test && tsc && git diff --check";
+	expect(classifyShellVerificationCommand(command, context)?.runners).toEqual(["vitest", "node-test", "command"]);
+	expect(classifyShellVerificationCommand(command, { ...context, staticOnly: true })).toBeUndefined();
+	expect(classifyShellVerificationCommand("pnpm EXEC vitest && pnpm dlx vitest", context)?.runners).toEqual([
+		"command",
+		"vitest",
+	]);
+	expect(classifyShellVerificationCommand("npm dlx vitest", context)).toBeUndefined();
+});
+
+it("distinguishes a stale saved boundary from a missing turn opening and retains steering after the opening", () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
+	manager.appendMessage({ role: "user", content: "Previous", timestamp: 0 });
+	const opening = manager.appendMessage({ role: "user", content: "Start", timestamp: 1 });
+	manager.appendMessage({ role: "user", content: "Steer", timestamp: 2 });
+	const turn = workUnitWindow(manager, WORKER_RECEIPTS_CUSTOM_TYPE, { turn: opening });
+	expect(turn?.entries).toHaveLength(2);
+	expect(workUnitWindow(manager, WORKER_RECEIPTS_CUSTOM_TYPE, { from: opening })).toEqual(turn);
+	expect(workUnitWindow(manager, WORKER_RECEIPTS_CUSTOM_TYPE, { from: null })?.entries).toHaveLength(3);
+	expect(workUnitWindow(manager, WORKER_RECEIPTS_CUSTOM_TYPE, { from: "gone" })).toBeUndefined();
+	expect(() => workUnitWindow(manager, WORKER_RECEIPTS_CUSTOM_TYPE, { turn: "gone" })).toThrow(/active branch/);
+});
+
 it("counts saved background check evidence once even when a waiter also delivered it", () => {
 	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()));
 	const opening = manager.appendMessage({ role: "user", content: "Check the source", timestamp: 0 });
@@ -48,7 +73,7 @@ it("counts saved background check evidence once even when a waiter also delivere
 	manager.appendCustomMessageEntry(BACKGROUND_TOOL_COMPLETION_TYPE, "Finished", true, {
 		records: [terminal, { ...terminal, taskId: "tool-task-2" }],
 	});
-	const window = turnWorkWindow(manager, WORKER_RECEIPTS_CUSTOM_TYPE, opening);
+	const window = workUnitWindow(manager, WORKER_RECEIPTS_CUSTOM_TYPE, { turn: opening })!.entries;
 	const messages: AgentMessage[] = window.flatMap((entry) => (entry.kind === "message" ? [entry.message] : []));
 	messages.push(
 		{

@@ -8,6 +8,7 @@ import { isLogLevel, type LogLevel } from "../../kernel/harness-log.ts";
 import { type CostGuardSettings, DEFAULT_COST_GUARD_SETTINGS } from "../cost-guard.ts";
 import {
 	DEFAULT_WORKBENCH_SETTINGS,
+	finiteNumberOrUndefined,
 	isWorkbenchGraphView,
 	MAX_GRAPH_FRACTION,
 	MIN_GRAPH_FRACTION,
@@ -17,28 +18,13 @@ import {
 } from "./settings-rules.ts";
 import type { Settings, StreamStallModelClass, StreamStallSettings, WorkbenchSettings } from "./settings-schema.ts";
 
-/** The cost guard as written to settings: explicit enablement, a finite non-negative ceiling and a known action. */
-export function normalizeCostGuardSettings(settings: CostGuardSettings): CostGuardSettings {
+/** Stored and live guards require explicit opt-in, a finite non-negative ceiling and a known action. */
+export function normalizeCostGuardSettings(settings: Partial<CostGuardSettings>): CostGuardSettings {
+	const maxTurnUsd = finiteNumberOrUndefined(settings.maxTurnUsd);
 	return {
 		enabled: settings.enabled === true,
-		maxTurnUsd:
-			Number.isFinite(settings.maxTurnUsd) && settings.maxTurnUsd >= 0
-				? settings.maxTurnUsd
-				: DEFAULT_COST_GUARD_SETTINGS.maxTurnUsd,
-		action: settings.action === "downgrade" ? "downgrade" : "warn",
-	};
-}
-
-/** The optional per-turn cost guard: explicit enablement, a finite non-negative ceiling and the action on breach. */
-export function resolveCostGuardSettings(settings: Pick<Settings, "costGuard">): CostGuardSettings {
-	const configuredMaxTurnUsd = settings.costGuard?.maxTurnUsd;
-	return {
-		enabled: settings.costGuard?.enabled === true,
-		maxTurnUsd:
-			typeof configuredMaxTurnUsd === "number" && Number.isFinite(configuredMaxTurnUsd) && configuredMaxTurnUsd >= 0
-				? configuredMaxTurnUsd
-				: DEFAULT_COST_GUARD_SETTINGS.maxTurnUsd,
-		action: settings.costGuard?.action === "downgrade" ? "downgrade" : DEFAULT_COST_GUARD_SETTINGS.action,
+		maxTurnUsd: maxTurnUsd !== undefined && maxTurnUsd >= 0 ? maxTurnUsd : DEFAULT_COST_GUARD_SETTINGS.maxTurnUsd,
+		action: settings.action === "downgrade" ? "downgrade" : DEFAULT_COST_GUARD_SETTINGS.action,
 	};
 }
 
@@ -111,13 +97,19 @@ export function resolveStreamStallSettings(
 	};
 }
 
+const MAX_UPPER_ROWS = 60;
+
+export function clampUpperRows(rows: number): number {
+	return Math.max(2, Math.min(MAX_UPPER_ROWS, Math.floor(rows)));
+}
+
 /** The workbench layout, every stored value clamped to its range and unknown values replaced by the default. */
 export function resolveWorkbenchSettings(settings: Pick<Settings, "workbench">): Required<WorkbenchSettings> {
 	const stored = settings.workbench ?? {};
-	const rows = typeof stored.rows === "number" && Number.isFinite(stored.rows) ? stored.rows : undefined;
+	const rows = finiteNumberOrUndefined(stored.rows);
 	return {
 		mouse: stored.mouse ?? DEFAULT_WORKBENCH_SETTINGS.mouse,
-		rows: rows === undefined ? "auto" : Math.max(2, Math.min(60, Math.floor(rows))),
+		rows: rows === undefined ? DEFAULT_WORKBENCH_SETTINGS.rows : clampUpperRows(rows),
 		collapsed: stored.collapsed ?? DEFAULT_WORKBENCH_SETTINGS.collapsed,
 		inspector: stored.inspector ?? DEFAULT_WORKBENCH_SETTINGS.inspector,
 		executionMaximized: stored.executionMaximized ?? DEFAULT_WORKBENCH_SETTINGS.executionMaximized,

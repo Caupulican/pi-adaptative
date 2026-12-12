@@ -8,17 +8,20 @@ import { hostEventCapacity } from "./host-event-capacity.ts";
 import {
 	assertHostEventReceiptMatchesBinding,
 	type CiHostEventEnvelope,
-	ciEventSubject,
 	ciSubjectKey,
+	compareCiAttempts,
+	type HostEventCatchUpSeal,
 	type HostEventDeliveryBinding,
 	type HostEventEnvelope,
 	HostEventError,
 	type HostEventSealObservation,
+	type HostEventSourceIdentity,
 	type HostEventSubscriptionInput,
 	type HostEventWorkerScope,
 	hostEventArray,
 	hostEventHash,
 	hostEventInteger,
+	hostEventMessageId,
 	hostEventRecord,
 	hostEventSealedFrontier,
 	hostEventSequenceRetired,
@@ -31,7 +34,6 @@ import {
 	isCiEnvelope,
 	MAX_HOST_EVENT_DELIVERIES,
 	MAX_HOST_EVENT_DOMAIN_BYTES,
-	MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
 	MAX_HOST_EVENT_TARGETS,
 	MAX_HOST_EVENTS,
 	parseHostEventCatchUp,
@@ -42,7 +44,7 @@ import {
 	parseHostEventReplayHorizon,
 	parseHostEventSourceEnd,
 	parseHostEventSourceRegistration,
-	parseHostEventSubscriptionInput,
+	parseHostEventSubscriptions,
 	parseHostEventTranscriptReceipt,
 } from "./host-event-contract.ts";
 import { HOST_EVENT_KINDS } from "./host-event-kinds.ts";
@@ -71,24 +73,35 @@ export function hostEventTaskDisposition(state: TaskRuntimeProjection, taskId: s
 		: "dormant";
 }
 
-export function hostEventSealDigest(source: HostEventSourceState): string | undefined {
-	return source.seal &&
+export function currentHostEventSeal(source: HostEventSourceState | undefined) {
+	return source?.seal &&
 		source.seal.generation === source.catchUpGeneration &&
 		source.seal.scopeVersion === source.registration.scopeVersion &&
 		source.seal.throughSequence === source.acceptedThrough
-		? hostEventHash("pi-host-event-seal-v2", source.seal)
+		? source.seal
 		: undefined;
+}
+
+export function hostEventSealDigest(source: HostEventSourceState): string | undefined {
+	const seal = currentHostEventSeal(source);
+	return seal && hostEventHash("pi-host-event-seal-v2", seal);
+}
+
+function ciObservation(state: TaskRuntimeProjection, envelope: CiHostEventEnvelope) {
+	const seal = currentHostEventSeal(state.eventSources[envelope.sourceId]);
+	if (!seal) return undefined;
+	const key = ciSubjectKey(envelope.event);
+	return seal.observations.find((candidate) => ciSubjectKey(candidate.subject) === key);
 }
 
 export function hostEventIsCurrent(state: TaskRuntimeProjection, event: AcceptedHostEvent): boolean {
 	const envelope = event.envelope;
-	const source = state.eventSources[envelope.sourceId];
-	if (!source || !hostEventSealDigest(source)) return false;
-	// An occurrence kind is current once its source has sealed through it: no later occurrence replaces it.
-	if (!isCiEnvelope(envelope)) return envelope.sourceSequence <= (source.seal?.throughSequence ?? 0);
-	const observation = source.seal?.observations.find(
-		(candidate) => ciSubjectKey(candidate.subject) === ciSubjectKey(ciEventSubject(envelope.event)),
-	);
+	// Occurrences remain current after their source seals through them.
+	if (!isCiEnvelope(envelope)) {
+		const seal = currentHostEventSeal(state.eventSources[envelope.sourceId]);
+		return seal !== undefined && envelope.sourceSequence <= seal.throughSequence;
+	}
+	const observation = ciObservation(state, envelope);
 	return observation?.status === "completed" && observation.eventId === envelope.event.eventId;
 }
 
@@ -98,41 +111,89 @@ export function hostEventIsCurrent(state: TaskRuntimeProjection, event: Accepted
  */
 export function hostEventSuperseded(state: TaskRuntimeProjection, event: AcceptedHostEvent): boolean {
 	const envelope = event.envelope;
-	const source = state.eventSources[envelope.sourceId];
-	if (!source || !hostEventSealDigest(source) || !isCiEnvelope(envelope)) return false;
+	if (!isCiEnvelope(envelope)) return false;
 	const { identity } = envelope.event;
-	const observation = source.seal?.observations.find(
-		(candidate) => ciSubjectKey(candidate.subject) === ciSubjectKey(ciEventSubject(envelope.event)),
-	);
+	const observation = ciObservation(state, envelope);
 	return (
 		observation !== undefined &&
-		(observation.runId > identity.runId ||
-			(observation.runId === identity.runId && observation.runAttempt > identity.runAttempt))
+		(observation.runNumber !== identity.runNumber || observation.runId === identity.runId) &&
+		compareCiAttempts(observation, identity) > 0
 	);
 }
 
-/**
- * A completed observation names an occurrence this consumer accepted and has since pruned: its position
- * is retired, accepted history and no retained event holds it. The seal then treats it as history.
- */
-export function hostEventObservationIsHistory(
+function matchesTerminalObservation(
+	source: HostEventSourceState,
+	observation: HostEventSealObservation,
+	envelope: HostEventEnvelope,
+): boolean {
+	return (
+		isCiEnvelope(envelope) &&
+		envelope.sourceId === source.registration.sourceId &&
+		envelope.sourceEpoch === source.registration.sourceEpoch &&
+		envelope.sourceSequence === observation.sourceSequence &&
+		envelope.event.eventId === observation.eventId &&
+		ciSubjectKey(envelope.event) === ciSubjectKey(observation.subject) &&
+		envelope.event.identity.runId === observation.runId &&
+		compareCiAttempts(envelope.event.identity, observation) === 0 &&
+		envelope.event.conclusion === observation.conclusion
+	);
+}
+
+export function hostEventObservationMatches(
 	state: Pick<TaskRuntimeProjection, "hostEvents">,
 	source: HostEventSourceState,
 	observation: HostEventSealObservation,
 ): boolean {
-	const sequence = observation.sourceSequence;
+	if (observation.status !== "completed") return true;
+	if (!observation.eventId || observation.sourceSequence === undefined) return false;
+	const retained = state.hostEvents[observation.eventId];
+	if (retained) return matchesTerminalObservation(source, observation, retained.envelope);
+	// A released occurrence is history only if its position was accepted and no other event holds it.
 	return (
-		observation.status === "completed" &&
-		sequence !== undefined &&
-		(observation.eventId === undefined || !state.hostEvents[observation.eventId]) &&
-		hostEventSequenceRetired(source, sequence) &&
+		hostEventSequenceRetired(source, observation.sourceSequence) &&
 		!Object.values(state.hostEvents).some(
-			(accepted) =>
-				accepted.envelope.sourceId === source.registration.sourceId &&
-				accepted.envelope.sourceEpoch === source.registration.sourceEpoch &&
-				accepted.envelope.sourceSequence === sequence,
+			({ envelope }) =>
+				envelope.sourceId === source.registration.sourceId &&
+				envelope.sourceEpoch === source.registration.sourceEpoch &&
+				envelope.sourceSequence === observation.sourceSequence,
 		)
 	);
+}
+
+/** Only an unaccepted gap can transfer custody. Retained and released occurrences never redeliver. */
+export function hostEventHoldsSnapshot(
+	state: Pick<TaskRuntimeProjection, "hostEvents">,
+	source: HostEventSourceState,
+	seal: HostEventCatchUpSeal,
+	snapshot: CiHostEventEnvelope,
+): boolean {
+	const observation = seal.observations.find((entry) => entry.eventId === snapshot.event.eventId);
+	if (
+		observation?.status !== "completed" ||
+		snapshot.sourceSequence >= source.replayFloor ||
+		!matchesTerminalObservation(source, observation, snapshot)
+	)
+		throw new HostEventError(
+			"source_conflict",
+			"Snapshot is not a current terminal observation below the stream replay floor.",
+		);
+	const retained = state.hostEvents[snapshot.event.eventId];
+	if (retained) {
+		if (!isDeepStrictEqual(retained.envelope, snapshot))
+			throw new HostEventError("identity_conflict", "Current snapshot differs from retained occurrence.");
+		return true;
+	}
+	if (hostEventSequenceUnaccepted(source.unaccepted, snapshot.sourceSequence)) return false;
+	if (!hostEventObservationMatches(state, source, observation))
+		throw new HostEventError(
+			"identity_conflict",
+			"Snapshot names a position this consumer holds without that occurrence.",
+		);
+	return true;
+}
+
+export function ciRootSubjectApplies(source: HostEventSourceState | undefined, key: string): boolean {
+	return source?.registration.rootSubjects.some((subject) => ciSubjectKey(subject) === key) === true;
 }
 
 export function hostEventDeliveryEligible(state: TaskRuntimeProjection, delivery: HostEventDelivery): boolean {
@@ -146,9 +207,7 @@ export function hostEventDeliveryEligible(state: TaskRuntimeProjection, delivery
 		const source = state.eventSources[envelope.sourceId];
 		return (
 			source.registration.scopeVersion === delivery.target.scopeVersion &&
-			source.registration.rootSubjects.some(
-				(subject) => ciSubjectKey(subject) === ciSubjectKey(ciEventSubject(envelope.event)),
-			)
+			ciRootSubjectApplies(source, ciSubjectKey(envelope.event))
 		);
 	}
 	const subscription = state.threadSubscriptions[delivery.target.subscriptionId];
@@ -251,12 +310,7 @@ export function replaceHostEventSubscriptions(
 ): void {
 	if (!state.tasks[taskId] || hostEventTaskDisposition(state, taskId) === "closed")
 		throw new HostEventError("task_closed", "Cannot subscribe a closed or unknown task.");
-	const inputs = hostEventArray(
-		declarations,
-		MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-		parseHostEventSubscriptionInput,
-		"task subscriptions",
-	);
+	const inputs = parseHostEventSubscriptions(declarations, "task subscriptions");
 	if (new Set(inputs.map((input) => input.threadKey)).size !== inputs.length)
 		throw new HostEventError("invalid", "Task subscriptions require unique canonical CI thread keys.");
 	const subscriptions = state.threadSubscriptions as Record<string, HostEventSubscription>;
@@ -421,7 +475,7 @@ function ciEventDeliveries(
 ): string[] {
 	const deliveries = state.eventDeliveries as Record<string, HostEventDelivery>;
 	const id = envelope.event.eventId;
-	const key = ciSubjectKey(ciEventSubject(envelope.event));
+	const key = ciSubjectKey(envelope.event);
 	if (!source.registration.subjects.some((subject) => ciSubjectKey(subject) === key))
 		throw new HostEventError("source_conflict", "Event is outside registered source scope.");
 	const subscriptions = Object.values(state.threadSubscriptions).filter(
@@ -452,7 +506,7 @@ function ciEventDeliveries(
 	}
 	const rootId = `hed-${hostEventHash("pi-host-event-root-v1", id)}`;
 	deliveryIds.push(rootId);
-	const rootApplicable = source.registration.rootSubjects.some((subject) => ciSubjectKey(subject) === key);
+	const rootApplicable = ciRootSubjectApplies(source, key);
 	deliveries[rootId] = {
 		deliveryId: rootId,
 		eventId: id,
@@ -465,6 +519,12 @@ function ciEventDeliveries(
 		generation: 0,
 	};
 	return deliveryIds;
+}
+
+function activeSource(state: TaskRuntimeProjection, aggregateId: string, identity: HostEventSourceIdentity) {
+	const source = state.eventSources[identity.sourceId];
+	if (!source || source.ended || aggregateId !== identity.sourceId) return undefined;
+	return source.registration.sourceEpoch === identity.sourceEpoch ? source : undefined;
 }
 
 /** Pure mutation of reducer-owned copied record maps; never performs I/O or owns another store. */
@@ -506,7 +566,7 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 				const nextRootSubjects = new Set(registration.rootSubjects.map(ciSubjectKey));
 				for (const accepted of Object.values(events)) {
 					if (accepted.envelope.sourceId !== registration.sourceId || !isCiEnvelope(accepted.envelope)) continue;
-					const subject = ciSubjectKey(ciEventSubject(accepted.envelope.event));
+					const subject = ciSubjectKey(accepted.envelope.event);
 					for (const id of accepted.deliveryIds) {
 						const delivery = deliveries[id];
 						if (
@@ -551,12 +611,9 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 		}
 		case "host_source.catchup_started": {
 			const catchUp = parseHostEventCatchUp(payload.catchUp);
-			const source = sources[catchUp.sourceId];
+			const source = activeSource(state, event.aggregateId, catchUp);
 			if (
 				!source ||
-				source.ended ||
-				event.aggregateId !== catchUp.sourceId ||
-				catchUp.sourceEpoch !== source.registration.sourceEpoch ||
 				catchUp.scopeVersion !== source.registration.scopeVersion ||
 				catchUp.generation !== source.catchUpGeneration + 1
 			)
@@ -566,16 +623,13 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 		}
 		case "host_source.replay_gap": {
 			const gap = parseHostEventReplayGap(payload.gap);
-			const source = sources[gap.sourceId];
+			const source = activeSource(state, event.aggregateId, gap);
 			if (
 				!source ||
-				source.ended ||
-				event.aggregateId !== gap.sourceId ||
-				gap.sourceEpoch !== source.registration.sourceEpoch ||
 				gap.scopeVersion !== source.registration.scopeVersion ||
 				gap.generation !== source.catchUpGeneration ||
 				gap.afterSequence !== source.acceptedThrough ||
-				hostEventSealDigest(source)
+				currentHostEventSeal(source)
 			)
 				throw new HostEventError("source_conflict", "Replay gap does not extend this unsealed consumer frontier.");
 			sources[gap.sourceId] = {
@@ -594,12 +648,9 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 		case "host_source.sealed": {
 			const seal = parseHostEventCatchUpSeal(payload.seal);
 			const frontier = hostEventSealedFrontier(seal);
-			const source = sources[seal.sourceId];
+			const source = activeSource(state, event.aggregateId, seal);
 			if (
 				!source ||
-				source.ended ||
-				event.aggregateId !== seal.sourceId ||
-				seal.sourceEpoch !== source.registration.sourceEpoch ||
 				seal.scopeVersion !== source.registration.scopeVersion ||
 				seal.generation !== source.catchUpGeneration ||
 				seal.throughSequence !== source.acceptedThrough
@@ -611,74 +662,31 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 			if (source.seal?.generation === seal.generation && !isDeepStrictEqual(source.seal, frontier))
 				throw new HostEventError("source_conflict", "Published source seal is immutable.");
 			for (const snapshot of seal.snapshots ?? []) {
-				const observation = seal.observations.find((candidate) => candidate.eventId === snapshot.event.eventId);
-				if (
-					observation?.status !== "completed" ||
-					observation.sourceSequence !== snapshot.sourceSequence ||
-					snapshot.sourceId !== seal.sourceId ||
-					snapshot.sourceEpoch !== seal.sourceEpoch ||
-					snapshot.sourceSequence >= source.replayFloor
-				)
-					throw new HostEventError(
-						"source_conflict",
-						"Snapshot is not a current terminal observation below the stream replay floor.",
-					);
-				const retained = events[snapshot.event.eventId];
 				const custody = sources[seal.sourceId];
-				if (retained) {
-					if (!isDeepStrictEqual(retained.envelope, snapshot))
-						throw new HostEventError("identity_conflict", "Current snapshot differs from retained occurrence.");
-				} else if (hostEventSequenceUnaccepted(custody.unaccepted, snapshot.sourceSequence)) {
-					acceptCanonicalHostEvent(state, event, snapshot, payload.consumerId, payload.origin);
-					sources[seal.sourceId] = {
-						...custody,
-						unaccepted: hostEventUnacceptedWithout(custody.unaccepted, snapshot.sourceSequence),
-					};
-				} else if (!hostEventObservationIsHistory(state, custody, observation))
-					throw new HostEventError(
-						"identity_conflict",
-						"Snapshot names a position this consumer holds without that occurrence.",
-					);
-				// Otherwise its custody was already transferred and released: a snapshot never delivers it again.
+				if (hostEventHoldsSnapshot(state, custody, seal, snapshot)) continue;
+				acceptCanonicalHostEvent(state, event, snapshot, payload.consumerId, payload.origin);
+				sources[seal.sourceId] = {
+					...custody,
+					unaccepted: hostEventUnacceptedWithout(custody.unaccepted, snapshot.sourceSequence),
+				};
 			}
 			for (const observation of seal.observations) {
 				const key = ciSubjectKey(observation.subject);
 				if (!source.registration.subjects.some((subject) => ciSubjectKey(subject) === key))
 					throw new HostEventError("source_conflict", "Seal observation is outside registered scope.");
 				const previous = source.seal?.observations.find((candidate) => ciSubjectKey(candidate.subject) === key);
-				if (
-					previous &&
-					(observation.runNumber < previous.runNumber ||
-						(observation.runNumber === previous.runNumber && observation.runAttempt < previous.runAttempt))
-				)
+				if (previous && compareCiAttempts(observation, previous) < 0)
 					throw new HostEventError("source_conflict", "Seal moves upstream attempt ordering backwards.");
 				if (previous && observation.runNumber === previous.runNumber && observation.runId !== previous.runId)
 					throw new HostEventError("source_conflict", "Workflow run number has conflicting run identity.");
 				if (
 					previous?.status === "completed" &&
-					observation.runNumber === previous.runNumber &&
-					observation.runAttempt === previous.runAttempt &&
+					compareCiAttempts(observation, previous) === 0 &&
 					!isDeepStrictEqual(observation, previous)
 				)
 					throw new HostEventError("source_conflict", "Completed attempt observation cannot change.");
-				if (observation.status === "completed") {
-					const terminal = observation.eventId ? events[observation.eventId] : undefined;
-					const item = terminal && isCiEnvelope(terminal.envelope) ? terminal.envelope.event : undefined;
-					// A released occurrence of this consumer's own history: the seal neither fails nor redelivers it.
-					if (!terminal && hostEventObservationIsHistory(state, sources[seal.sourceId], observation)) continue;
-					if (
-						!terminal ||
-						terminal.envelope.sourceId !== seal.sourceId ||
-						terminal.envelope.sourceSequence !== observation.sourceSequence ||
-						!item ||
-						ciSubjectKey(ciEventSubject(item)) !== key ||
-						item.identity.runId !== observation.runId ||
-						item.identity.runNumber !== observation.runNumber ||
-						item.identity.runAttempt !== observation.runAttempt ||
-						item.conclusion !== observation.conclusion
-					)
-						throw new HostEventError("source_conflict", "Seal terminal outcome has no matching accepted event.");
-				}
+				if (!hostEventObservationMatches(state, sources[seal.sourceId], observation))
+					throw new HostEventError("source_conflict", "Seal terminal outcome has no matching accepted event.");
 			}
 			// Accepted snapshots already narrowed this source's unaccepted positions.
 			sources[seal.sourceId] = { ...sources[seal.sourceId], seal: frontier };
@@ -687,7 +695,7 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 			)) {
 				if (!isCiEnvelope(accepted.envelope)) continue;
 				const current = hostEventIsCurrent(state, accepted);
-				const subjectKey = ciSubjectKey(ciEventSubject(accepted.envelope.event));
+				const subjectKey = ciSubjectKey(accepted.envelope.event);
 				const consumedPrior = Object.values(deliveries).filter((delivery) => {
 					const prior = events[delivery.eventId]?.envelope;
 					return (
@@ -696,7 +704,7 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 						prior !== undefined &&
 						isCiEnvelope(prior) &&
 						prior.event.conclusion === "failure" &&
-						ciSubjectKey(ciEventSubject(prior.event)) === subjectKey
+						ciSubjectKey(prior.event) === subjectKey
 					);
 				});
 				for (const id of accepted.deliveryIds) {
@@ -744,14 +752,8 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 		}
 		case "host_source.ended": {
 			const end = parseHostEventSourceEnd(payload.end);
-			const source = sources[end.sourceId];
-			if (
-				!source ||
-				source.ended ||
-				event.aggregateId !== end.sourceId ||
-				end.sourceEpoch !== source.registration.sourceEpoch
-			)
-				throw new HostEventError("source_conflict", "Only a registered, unended source epoch can end.");
+			const source = activeSource(state, event.aggregateId, end);
+			if (!source) throw new HostEventError("source_conflict", "Only a registered, unended source epoch can end.");
 			// Nothing of this source is current again: its open deliveries settle, a bound copy once its physical
 			// mailbox is reconciled (the session drain does that), and its history becomes prunable.
 			for (const accepted of Object.values(events)) {
@@ -780,12 +782,9 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 		}
 		case "host_source.retired": {
 			const horizon = parseHostEventReplayHorizon(payload.horizon);
-			const source = sources[horizon.sourceId];
+			const source = activeSource(state, event.aggregateId, horizon);
 			if (
 				!source ||
-				source.ended ||
-				event.aggregateId !== horizon.sourceId ||
-				horizon.sourceEpoch !== source.registration.sourceEpoch ||
 				horizon.throughSequence < source.retiredThrough ||
 				horizon.throughSequence > source.acceptedThrough
 			)
@@ -797,12 +796,7 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 			const taskId = hostEventString(payload.taskId, "taskId");
 			if (event.aggregateId !== taskId || (event.actor !== "human" && event.actor !== "worker"))
 				throw new HostEventError("authority", "Task subscriptions require root or scoped worker admission.");
-			const subscriptions = hostEventArray(
-				payload.subscriptions,
-				MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-				parseHostEventSubscriptionInput,
-				"subscriptions",
-			);
+			const subscriptions = parseHostEventSubscriptions(payload.subscriptions, "subscriptions");
 			if (event.actor === "worker") {
 				const scope = hostEventRecord(
 					payload.workerScope,
@@ -858,7 +852,7 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 				event.aggregateId !== id ||
 				envelope.sourceEpoch !== source.registration.sourceEpoch ||
 				source.catchUpGeneration === 0 ||
-				hostEventSealDigest(source) ||
+				currentHostEventSeal(source) ||
 				envelope.sourceSequence !== source.acceptedThrough + 1 ||
 				events[id]
 			)
@@ -886,8 +880,7 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 				binding.subscriptionRevision !== delivery.target.subscriptionRevision ||
 				binding.eventId !== delivery.eventId ||
 				binding.payloadDigest !== events[delivery.eventId].envelope.event.payloadDigest ||
-				binding.messageId !==
-					`host-event-${hostEventHash("pi-host-event-message-v1", [binding.deliveryId, binding.generation])}`
+				binding.messageId !== hostEventMessageId(binding.deliveryId, binding.generation)
 			)
 				throw new HostEventError("stale_delivery", "Cannot bind this delivery generation.");
 			const next: HostEventDelivery = { ...delivery, generation: binding.generation, binding };
@@ -898,27 +891,26 @@ export function applyHostEvent(state: TaskRuntimeProjection, event: Orchestratio
 			assertHostEventExecution(state, binding, Date.parse(event.occurredAt));
 			break;
 		}
-		case "host_event.binding_retired": {
-			const binding = parseHostEventDeliveryBinding(payload.binding);
-			const delivery = deliveries[binding.deliveryId];
-			if (
-				!delivery ||
-				event.aggregateId !== binding.deliveryId ||
-				!isDeepStrictEqual(delivery.binding, binding) ||
-				delivery.transcriptReceipt
-			)
-				throw new HostEventError("stale_delivery", "Cannot retire a changed or consumed binding.");
-			deliveries[binding.deliveryId] = { ...delivery, bindingRetired: true };
-			break;
-		}
+		case "host_event.binding_retired":
 		case "host_event.mailbox_accepted":
 		case "host_event.mailbox_settled":
 		case "host_event.consumed": {
 			const binding = parseHostEventDeliveryBinding(payload.binding);
 			const delivery = deliveries[binding.deliveryId];
-			if (!delivery || event.aggregateId !== binding.deliveryId || !isDeepStrictEqual(delivery.binding, binding))
-				throw new HostEventError("stale_delivery", "Receipt does not match retained binding.");
-			if (event.type === "host_event.mailbox_accepted") {
+			const retiring = event.type === "host_event.binding_retired";
+			if (
+				!delivery ||
+				event.aggregateId !== binding.deliveryId ||
+				!isDeepStrictEqual(delivery.binding, binding) ||
+				(retiring && delivery.transcriptReceipt)
+			)
+				throw new HostEventError(
+					"stale_delivery",
+					retiring ? "Cannot retire a changed or consumed binding." : "Receipt does not match retained binding.",
+				);
+			if (retiring) {
+				deliveries[binding.deliveryId] = { ...delivery, bindingRetired: true };
+			} else if (event.type === "host_event.mailbox_accepted") {
 				assertHostEventExecution(state, binding, Date.parse(event.occurredAt));
 				deliveries[binding.deliveryId] = { ...delivery, mailboxAccepted: true };
 			} else if (event.type === "host_event.mailbox_settled") {

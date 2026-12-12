@@ -4,19 +4,23 @@ import type { ModelRouterPoolPreference, ModelRouterSelectionMode } from "../set
 import { formatRouterPoolSourceLabel, type RouterPoolSource } from "./candidate-pool.ts";
 import type { ModelRouterIntent } from "./intent-classifier.ts";
 
-/**
- * Deterministic route preview: what the router would decide for an example task without any
- * provider call. Inspection only — it never mutates the session model or the router's sticky
- * status state.
- */
-export interface RoutePreview {
+interface RouteRecommendation {
 	readonly ownerChatModel: string | null;
-	readonly intent: ModelRouterIntent;
-	readonly baselineTier: string;
 	readonly risk: string;
 	readonly reasonCode: string;
-	readonly selectionMode: ModelRouterSelectionMode;
 	readonly poolPreference: ModelRouterPoolPreference;
+	readonly chosenModel?: string;
+	readonly selection?: RouteSelectionSource;
+	readonly fitness?: string;
+	/** Why no model resolves, when none does. */
+	readonly skipReason?: string;
+}
+
+/** Deterministic preview without any provider call or change to the session model or sticky routing status. */
+export interface RoutePreview extends RouteRecommendation {
+	readonly intent: ModelRouterIntent;
+	readonly baselineTier: string;
+	readonly selectionMode: ModelRouterSelectionMode;
 	/** The operator's pin for the baseline tier, when that tier is not auto-selected. */
 	readonly manualPin?: string;
 	/** The configured pin is excluded by live router eligibility. */
@@ -24,27 +28,14 @@ export interface RoutePreview {
 	readonly pool: { readonly customized: boolean; readonly count: number; readonly source: RouterPoolSource };
 	readonly subscriptionCandidates: number;
 	readonly eligibleCandidates: number;
-	readonly chosenModel?: string;
-	readonly selection?: RouteSelectionSource;
-	readonly fitness?: string;
-	/** Why no model resolves, when none does. */
-	readonly skipReason?: string;
 	/** Candidate lines (auto tiers only), bounded for display. */
 	readonly candidates: readonly string[];
 }
 
-/** Live preview: task recommendation with the routing judge and H-MoE, alongside the current owner chat model. */
-export interface LiveRoutePreview {
-	readonly ownerChatModel: string | null;
+/** Live preview with the routing judge and H-MoE. */
+export interface LiveRoutePreview extends RouteRecommendation {
 	readonly tier: string;
-	readonly risk: string;
-	readonly reasonCode: string;
-	readonly chosenModel?: string;
-	readonly selection?: RouteSelectionSource;
-	readonly poolPreference: ModelRouterPoolPreference;
-	readonly fitness?: string;
 	readonly reasons: readonly string[];
-	readonly skipReason?: string;
 }
 
 export function formatRouteSelectionSource(selection: RouteSelectionSource | undefined): string {
@@ -63,55 +54,38 @@ export function formatRouteSelectionSource(selection: RouteSelectionSource | und
 	}
 }
 
-export function formatRoutePreview(preview: RoutePreview): string {
+export function formatRoutePreview(preview: RoutePreview | LiveRoutePreview): string {
 	const words = interfaceText().localModels.routerSetup.preview;
-	const lines = [
-		words.ownerChatModel(preview.ownerChatModel ?? words.none),
-		words.intent(preview.intent),
-		words.baselineTier(preview.baselineTier),
-		words.risk(preview.risk),
-		words.reason(preview.reasonCode),
-		words.selectionMode(preview.selectionMode.toUpperCase()),
-		words.manualPin(preview.manualPin ?? words.none),
-		preview.pool.customized
-			? words.poolSelected(preview.pool.count, formatRouterPoolSourceLabel(preview.pool.source))
-			: words.poolFavorites(preview.pool.count),
-		words.poolPreference(preview.poolPreference),
-		words.subscriptionCandidates(preview.subscriptionCandidates),
-		words.eligibleCandidates(preview.eligibleCandidates),
+	const live = "tier" in preview;
+	const lines = [words.ownerChatModel(preview.ownerChatModel ?? words.none)];
+	if (live) lines.push(words.chosenTier(preview.tier));
+	else lines.push(words.intent(preview.intent), words.baselineTier(preview.baselineTier));
+	lines.push(words.risk(preview.risk), words.reason(preview.reasonCode));
+	if (!live) {
+		lines.push(
+			words.selectionMode(preview.selectionMode.toUpperCase()),
+			words.manualPin(preview.manualPin ?? words.none),
+			preview.pool.customized
+				? words.poolSelected(preview.pool.count, formatRouterPoolSourceLabel(preview.pool.source))
+				: words.poolFavorites(preview.pool.count),
+			words.poolPreference(preview.poolPreference),
+			words.subscriptionCandidates(preview.subscriptionCandidates),
+			words.eligibleCandidates(preview.eligibleCandidates),
+		);
+	}
+	lines.push(
 		words.taskRecommendation(preview.chosenModel ?? words.none),
 		words.source(formatRouteSelectionSource(preview.selection)),
-	];
-	if (preview.manualPinOutsidePool) {
-		lines.push(words.excludedPin);
-	}
+	);
+	if (live) lines.push(words.preference(preview.poolPreference));
+	else if (preview.manualPinOutsidePool) lines.push(words.excludedPin);
 	if (preview.fitness) lines.push(words.fitness(preview.fitness));
 	if (preview.skipReason) lines.push(words.skipReason(preview.skipReason));
-	if (preview.candidates.length > 0) {
-		lines.push(words.candidates);
-		for (const candidate of preview.candidates) lines.push(`- ${candidate}`);
+	const details = live ? preview.reasons : preview.candidates;
+	if (details.length > 0) {
+		lines.push(live ? words.reasons : words.candidates);
+		for (const detail of details) lines.push(`- ${detail}`);
 	}
-	lines.push(words.deterministic);
-	return lines.join("\n");
-}
-
-export function formatLiveRoutePreview(preview: LiveRoutePreview): string {
-	const words = interfaceText().localModels.routerSetup.preview;
-	const lines = [
-		words.ownerChatModel(preview.ownerChatModel ?? words.none),
-		words.chosenTier(preview.tier),
-		words.risk(preview.risk),
-		words.reason(preview.reasonCode),
-		words.taskRecommendation(preview.chosenModel ?? words.none),
-		words.source(formatRouteSelectionSource(preview.selection)),
-		words.preference(preview.poolPreference),
-	];
-	if (preview.fitness) lines.push(words.fitness(preview.fitness));
-	if (preview.skipReason) lines.push(words.skipReason(preview.skipReason));
-	if (preview.reasons.length > 0) {
-		lines.push(words.reasons);
-		for (const reason of preview.reasons) lines.push(`- ${reason}`);
-	}
-	lines.push(words.live);
+	lines.push(live ? words.live : words.deterministic);
 	return lines.join("\n");
 }

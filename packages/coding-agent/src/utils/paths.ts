@@ -1,11 +1,11 @@
 import { realpathSync } from "node:fs";
-import { isAbsolute, relative, sep } from "node:path";
-import { normalizePath, type PathInputOptions, resolvePath } from "../kernel/utils/paths.ts";
+import { relative } from "node:path";
+import { isRelativeContained, resolvePath, toPosixPath } from "../kernel/utils/paths.ts";
 import { spawnProcessSync } from "./child-process.ts";
 
 // normalizePath/resolvePath (and PathInputOptions) are promoted into the kernel's pure paths module.
 // Re-export them so existing coding-agent consumers keep importing from this module unchanged.
-export { normalizePath, type PathInputOptions, resolvePath };
+export { normalizePath, type PathInputOptions, resolvePath } from "../kernel/utils/paths.ts";
 
 /**
  * Resolve a path to its canonical (real) form, following symlinks.
@@ -54,18 +54,14 @@ export function getCwdRelativePath(filePath: string, cwd: string): string | unde
 	const resolvedCwd = resolvePath(cwd);
 	const resolvedPath = resolvePath(filePath, resolvedCwd);
 	const relativePath = relative(resolvedCwd, resolvedPath);
-	const isInsideCwd =
-		relativePath === "" ||
-		(relativePath !== ".." && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath));
-
-	return isInsideCwd ? relativePath || "." : undefined;
+	return isRelativeContained(relativePath) ? relativePath || "." : undefined;
 }
 
 export function formatPathRelativeToCwdOrAbsolute(filePath: string, cwd: string): string {
 	const absolutePath = resolvePath(filePath, cwd);
 	const resolvedCwd = resolvePath(cwd);
-	const absoluteDisplay = absolutePath.split(sep).join("/");
-	const relativeDisplay = (relative(resolvedCwd, absolutePath) || ".").split(sep).join("/");
+	const absoluteDisplay = toPosixPath(absolutePath);
+	const relativeDisplay = toPosixPath(relative(resolvedCwd, absolutePath) || ".");
 	return relativeDisplay.length < absoluteDisplay.length ? relativeDisplay : absoluteDisplay;
 }
 

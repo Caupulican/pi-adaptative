@@ -16,20 +16,24 @@ import {
 	assertSetLockOwned,
 	atomicWriteFile,
 	cellSidecarMatches,
+	codeGradeFiles,
 	clearStaleSetLocks,
-	computeRubricDigest,
-	computeRunnerDigest,
+	rubricPath,
+	textFileDigest,
 	hashDirectory,
 	isFullManifest,
 	isSafeIdentifier,
 	loadVerifiedDispatchRecord,
 	orderPair,
+	parseArmNames,
 	parseJudgesFile,
-	parseNonCommentLines,
 	parsePositiveIntArg,
 	parseTasksFile,
+	readCodeGrade,
+	readCompletedGeneration,
 	readJsonIfValid,
 	readJsonWithDigest,
+	readRunnerSnapshot,
 	removeFileIfExists,
 	resolveExecutableCommand,
 	runEvalCli,
@@ -40,6 +44,7 @@ import {
 	validateJudgmentProvenance,
 	verifyPairedDispatchFields,
 	withSetLock,
+	isRecord,
 } from "./eval-common.mjs";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -160,56 +165,38 @@ function resolveArms(evalDir, explicitArms) {
 		assertNoCaseCollisions(dirs, "arm");
 		if (dirs.length > 0) return dirs;
 	}
-	const armsTxt = parseNonCommentLines(join(evalDir, "arms.txt")).filter((arm) => isSafeIdentifier(arm));
+	const armsTxt = parseArmNames(evalDir);
 	assertNoCaseCollisions(armsTxt, "arm");
 	if (armsTxt.length > 0) return armsTxt;
 	return ["control", "candidate"];
 }
 
-function canSkipGeneration(outFile, metaFile, existingManifest, set, arm, task, runnerDigest, armDigest, rep, cohortId) {
+function canSkipGeneration(generation, existingManifest, set, runnerDigest, cohortId) {
+	const { outFile, genMetaFile, arm, taskIndex, taskDigest, armDigest, rep } = generation;
 	if (!existsSync(outFile)) return false;
-	const meta = readJsonIfValid(metaFile);
-	if (meta) {
-		const txtDigest = sha256Text(readFileSync(outFile, "utf8"));
-		return (
-			(!meta.status || meta.status === "completed") &&
-			cellSidecarMatches(meta, { set, arm, taskIndex: task.index, taskDigest: task.digest, rep }, isFullManifest(existingManifest)) &&
-			(!cohortId || meta.cohortId === cohortId) &&
-			meta.armDigest === armDigest &&
-			meta.taskDigest === task.digest &&
-			meta.runnerDigest === runnerDigest &&
-			meta.genDigest === txtDigest
-		);
-	}
-	if (isFullManifest(existingManifest)) {
-		return false;
-	}
-	// Preserve un-metadated pre-seeded outputs only before the first full manifest exists.
-	return true;
+	const meta = readJsonIfValid(genMetaFile);
+	const fullManifest = isFullManifest(existingManifest);
+	// Preserve pre-seeded outputs without metadata only before the first full manifest.
+	if (!meta) return !fullManifest;
+	return (
+		readCompletedGeneration(outFile, meta) !== null &&
+		cellSidecarMatches(meta, { set, arm, taskIndex, taskDigest, rep }, fullManifest) &&
+		(!cohortId || meta.cohortId === cohortId) &&
+		meta.armDigest === armDigest &&
+		meta.taskDigest === taskDigest &&
+		meta.runnerDigest === runnerDigest
+	);
 }
 
-function canSkipCodeGrade(
-	gradeFile,
-	gradeMetaFile,
-	genSkipped,
-	outFile,
-	existingManifest,
-	set,
-	arm,
-	task,
-	rep,
-	graderDigest,
-	rubricDigest,
-	cohortId,
-) {
-	if (!genSkipped || !existsSync(outFile)) return false;
-	const gradeData = readJsonWithDigest(gradeFile);
-	if (!gradeData.exists || !gradeData.parsed || validateGradeData(gradeData.parsed)) return false;
-	const meta = readJsonIfValid(gradeMetaFile);
+function canSkipCodeGrade(files, generation, existingManifest, set, graderDigest, rubricDigest, cohortId) {
+	const { skipped, outFile, arm, taskIndex, taskDigest, rep } = generation;
+	if (!skipped || !existsSync(outFile)) return false;
+	const gradeData = readCodeGrade(files);
+	const meta = gradeData.sidecar?.parsed;
 	if (!meta) return false;
 	const genDigest = sha256Text(readFileSync(outFile, "utf8"));
 	return (
-		cellSidecarMatches(meta, { set, arm, taskIndex: task.index, taskDigest: task.digest, rep }, isFullManifest(existingManifest)) &&
+		cellSidecarMatches(meta, { set, arm, taskIndex, taskDigest, rep }, isFullManifest(existingManifest)) &&
 		(!cohortId || meta.cohortId === cohortId) &&
 		meta.graderDigest === graderDigest &&
 		meta.genDigest === genDigest &&
@@ -223,9 +210,8 @@ function readVerifiedGenDigest(setOutDir, arm, taskIndex, rep) {
 	const genDir = join(setOutDir, "gen");
 	const genTxtPath = join(genDir, `${cell}.txt`);
 	const genMeta = readJsonIfValid(join(genDir, `${cell}.meta.json`));
-	if (!existsSync(genTxtPath) || !genMeta?.genDigest || (genMeta.status && genMeta.status !== "completed")) return null;
-	const actualDigest = sha256Text(readFileSync(genTxtPath, "utf8"));
-	return actualDigest === genMeta.genDigest ? actualDigest : null;
+	if (!existsSync(genTxtPath)) return null;
+	return readCompletedGeneration(genTxtPath, genMeta)?.genDigest ?? null;
 }
 
 function canSkipJudge(judgeFile, judgeMetaFile, genSkipped, genMetaFile, rubricDigest, pairedContext = null) {
@@ -275,7 +261,7 @@ function buildPlan(options) {
 	const tasks = parseTasksFile(evalDir, options.set);
 	const liveArms = resolveArms(evalDir, options.arms);
 	const liveJudges = parseJudgesFile(evalDir);
-	const rubricDigest = computeRubricDigest(evalDir);
+	const rubricDigest = textFileDigest(rubricPath(evalDir));
 
 	const setOutDir = join(evalDir, "out", options.set);
 	const manifestPath = join(setOutDir, "manifest.json");
@@ -302,14 +288,11 @@ function buildPlan(options) {
 		allowSlashCommands = registeredAllowSlash;
 	}
 
-	if (effectiveRunner === "command") {
-		const runnerSpec = readRunnerConfig(evalDir);
-		resolveExecutableCommand(runnerSpec.command, []);
-	} else if (!options.dryRun) {
-		resolveExecutableCommand("pi", []);
-	}
+	const snapshot = readRunnerSnapshot(evalDir, effectiveRunner, allowSlashCommands);
+	const runnerDigest = snapshot.digest;
+	const runnerSpec = effectiveRunner === "command" ? parseRunnerConfig(snapshot) : undefined;
+	if (runnerSpec || !options.dryRun) resolveExecutableCommand(runnerSpec?.command ?? "pi", []);
 
-	const runnerDigest = computeRunnerDigest(evalDir, effectiveRunner, allowSlashCommands);
 	if (isResume && existingManifest.runnerDigest !== runnerDigest) {
 		throw new Error(
 			`Runner configuration or runner.json changed since manifest.json was registered. Restore runner.json / prompt mode, or pass --reset to archive out/${options.set} and start a new registration.`,
@@ -361,8 +344,8 @@ function buildPlan(options) {
 	const codeGradeDir = join(setOutDir, "code-grade");
 	const judgeDir = join(setOutDir, "judge");
 	const graderPath = join(evalDir, "grader.mjs");
-	const hasCodeGrader = existsSync(graderPath);
-	const graderDigest = hasCodeGrader ? sha256Text(readFileSync(graderPath, "utf8")) : null;
+	const graderDigest = textFileDigest(graderPath);
+	const hasCodeGrader = graderDigest !== null;
 
 	const cohortId = !options.reset && isFullManifest(existingManifest) ? existingManifest.cohortId : randomBytes(12).toString("hex");
 	const generations = [];
@@ -373,20 +356,6 @@ function buildPlan(options) {
 			for (let rep = 1; rep <= effectiveReps; rep++) {
 				const outFile = join(genDir, `${arm}.t${task.index}.r${rep}.txt`);
 				const genMetaFile = join(genDir, `${arm}.t${task.index}.r${rep}.meta.json`);
-				const skipped =
-					!options.reset &&
-					canSkipGeneration(
-						outFile,
-						genMetaFile,
-						existingManifest,
-						options.set,
-						arm,
-						task,
-						runnerDigest,
-						armDigests[arm],
-						rep,
-						cohortId,
-					);
 				const entry = {
 					arm,
 					taskIndex: task.index,
@@ -397,36 +366,21 @@ function buildPlan(options) {
 					prompt: task.prompt,
 					outFile,
 					genMetaFile,
-					skipped,
 				};
+				entry.skipped = !options.reset && canSkipGeneration(entry, existingManifest, options.set, runnerDigest, cohortId);
 				generations.push(entry);
 				generationByCell.set(`${arm}:${task.index}:${rep}`, entry);
 				if (hasCodeGrader) {
-					const gradeFile = join(codeGradeDir, `${arm}.t${task.index}.r${rep}.json`);
-					const gradeMetaFile = join(codeGradeDir, `${arm}.t${task.index}.r${rep}.meta.json`);
+					const files = codeGradeFiles(codeGradeDir, entry);
 					const gradeSkipped =
 						!options.reset &&
-						canSkipCodeGrade(
-							gradeFile,
-							gradeMetaFile,
-							skipped,
-							outFile,
-							existingManifest,
-							options.set,
-							arm,
-							task,
-							rep,
-							graderDigest,
-							rubricDigest,
-							cohortId,
-						);
+						canSkipCodeGrade(files, entry, existingManifest, options.set, graderDigest, rubricDigest, cohortId);
 					codeGrades.push({
 						arm,
 						taskIndex: task.index,
 						rep,
 						outFile,
-						gradeFile,
-						gradeMetaFile,
+						...files,
 						graderScript: graderPath,
 						graderDigest,
 						skipped: gradeSkipped,
@@ -527,7 +481,7 @@ function buildPlan(options) {
 		pairOrders,
 	};
 
-	return {
+	const plan = {
 		ok: true,
 		dryRun: options.dryRun,
 		evalDir,
@@ -553,6 +507,8 @@ function buildPlan(options) {
 		skippedJudgePairs: judgePairs.filter((item) => item.skipped).length,
 		schedule: { generations, codeGrades, judgePairs },
 	};
+	// Keep command arguments private and pinned to the bytes that produced runnerDigest.
+	return { plan, runnerSpec };
 }
 
 function buildPiCommand(evalDir, item, allowSlashCommands = false) {
@@ -571,21 +527,18 @@ function buildPiCommand(evalDir, item, allowSlashCommands = false) {
 	return { command: "pi", args, stdin: item.prompt };
 }
 
-function readRunnerConfig(evalDir) {
-	const configPath = join(evalDir, "runner.json");
-	if (!existsSync(configPath)) {
+function parseRunnerConfig({ configPath, configBytes }) {
+	if (configBytes === undefined) {
 		throw new Error(`--runner command requires ${configPath} with { "command": "...", "args": [...] }.`);
 	}
 	let spec;
 	try {
-		spec = JSON.parse(readFileSync(configPath, "utf8"));
+		spec = JSON.parse(configBytes.toString("utf8"));
 	} catch (error) {
 		throw new Error(`Invalid JSON in ${configPath}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	if (
-		!spec ||
-		typeof spec !== "object" ||
-		Array.isArray(spec) ||
+		!isRecord(spec) ||
 		typeof spec.command !== "string" ||
 		!spec.command.trim() ||
 		!Array.isArray(spec.args)
@@ -595,8 +548,7 @@ function readRunnerConfig(evalDir) {
 	return spec;
 }
 
-function readCustomRunnerCommand(evalDir, item) {
-	const spec = readRunnerConfig(evalDir);
+function buildCustomRunnerCommand(spec, evalDir, item) {
 	const replacements = new Map([
 		["{evalDir}", evalDir],
 		["{arm}", item.arm],
@@ -651,13 +603,16 @@ function validateGradePayload(stdout) {
 	return parsed;
 }
 
+function jsonArtifacts(dirPath) {
+	return existsSync(dirPath) ? readdirSync(dirPath).filter((entry) => entry.endsWith(".json")) : [];
+}
+
 function cleanJudgeDirForCell(dirPath, cell, arm, taskIndex, rep) {
-	if (!existsSync(dirPath)) return;
 	const jsonSuffix = `__${cell}.json`;
 	const metaSuffix = `__${cell}.meta.json`;
 	const legacyMetaSuffix = `__${cell}.json.meta.json`;
 	const cellMetaSuffix = `.t${taskIndex}.r${rep}.meta.json`;
-	for (const entry of readdirSync(dirPath)) {
+	for (const entry of jsonArtifacts(dirPath)) {
 		if (entry.endsWith(jsonSuffix) || entry.endsWith(metaSuffix) || entry.endsWith(legacyMetaSuffix)) {
 			removeFileIfExists(join(dirPath, entry));
 			continue;
@@ -674,31 +629,24 @@ function cleanJudgeDirForCell(dirPath, cell, arm, taskIndex, rep) {
 }
 
 function cleanJsonDir(dirPath) {
-	if (!existsSync(dirPath)) return;
-	for (const entry of readdirSync(dirPath)) {
-		if (entry.endsWith(".json") || entry.endsWith(".meta.json")) {
-			removeFileIfExists(join(dirPath, entry));
-		}
-	}
+	for (const entry of jsonArtifacts(dirPath)) removeFileIfExists(join(dirPath, entry));
 }
 
-function cleanupDependentArtifactsForCell(setOutDir, arm, taskIndex, rep) {
+function removeCodeGrade({ gradeFile, gradeMetaFile }) {
+	removeFileIfExists(gradeFile);
+	removeFileIfExists(gradeMetaFile);
+}
+
+const JUDGE_DIRS = ["judge", "judge-pairs"];
+
+// The pending generation sidecar must survive an interrupted replacement.
+function cleanupCellArtifacts(setOutDir, item) {
+	const { arm, taskIndex, rep } = item;
 	const cell = `${arm}.t${taskIndex}.r${rep}`;
-	removeFileIfExists(join(setOutDir, "code-grade", `${cell}.json`));
-	removeFileIfExists(join(setOutDir, "code-grade", `${cell}.meta.json`));
-	cleanJudgeDirForCell(join(setOutDir, "judge"), cell, arm, taskIndex, rep);
-	cleanJudgeDirForCell(join(setOutDir, "judge-pairs"), cell, arm, taskIndex, rep);
-}
-
-function cleanupObsoleteCodeGrades(setOutDir) {
-	cleanJsonDir(join(setOutDir, "code-grade"));
-}
-
-function cleanupStaleOutputsOnRubricChange(setOutDir, existingManifest, rubricDigest) {
-	if (!existingManifest?.rubricDigest || existingManifest.rubricDigest === rubricDigest) return;
-	cleanJsonDir(join(setOutDir, "judge"));
-	cleanJsonDir(join(setOutDir, "judge-pairs"));
-	cleanupObsoleteCodeGrades(setOutDir);
+	removeFileIfExists(item.outFile);
+	removeFileIfExists(join(setOutDir, "gen", `${cell}.tok`));
+	removeCodeGrade(codeGradeFiles(join(setOutDir, "code-grade"), item));
+	for (const dir of JUDGE_DIRS) cleanJudgeDirForCell(join(setOutDir, dir), cell, arm, taskIndex, rep);
 }
 
 function archiveSetOutputs(evalDir, set, setOutDir) {
@@ -715,16 +663,6 @@ function archiveSetOutputs(evalDir, set, setOutDir) {
 	return archivePath;
 }
 
-function cleanupCellArtifacts(setOutDir, arm, taskIndex, rep, { preserveGenMeta = false } = {}) {
-	const cell = `${arm}.t${taskIndex}.r${rep}`;
-	removeFileIfExists(join(setOutDir, "gen", `${cell}.txt`));
-	if (!preserveGenMeta) {
-		removeFileIfExists(join(setOutDir, "gen", `${cell}.meta.json`));
-	}
-	removeFileIfExists(join(setOutDir, "gen", `${cell}.tok`));
-	cleanupDependentArtifactsForCell(setOutDir, arm, taskIndex, rep);
-}
-
 function cellMetaBase(plan, item) {
 	return {
 		...(plan.manifest.cohortId ? { cohortId: plan.manifest.cohortId } : {}),
@@ -736,7 +674,7 @@ function cellMetaBase(plan, item) {
 	};
 }
 
-function executePlan(plan, options, lock) {
+function executePlan({ plan, runnerSpec }, options, lock) {
 	assertSetLockOwned(lock);
 	let archivedTo = null;
 	if (options.reset) {
@@ -745,10 +683,9 @@ function executePlan(plan, options, lock) {
 	const genDir = join(plan.setOutDir, "gen");
 	mkdirSync(genDir, { recursive: true });
 	const existingManifest = options.reset ? null : readJsonIfValid(plan.manifestPath);
-	cleanupStaleOutputsOnRubricChange(plan.setOutDir, existingManifest, plan.rubricDigest);
-	if (!plan.hasCodeGrader) {
-		cleanupObsoleteCodeGrades(plan.setOutDir);
-	}
+	const rubricChanged = existingManifest?.rubricDigest && existingManifest.rubricDigest !== plan.rubricDigest;
+	if (rubricChanged) for (const dir of JUDGE_DIRS) cleanJsonDir(join(plan.setOutDir, dir));
+	if (rubricChanged || !plan.hasCodeGrader) cleanJsonDir(join(plan.setOutDir, "code-grade"));
 	assertSetLockOwned(lock);
 	atomicWriteFile(plan.manifestPath, `${JSON.stringify(plan.manifest, null, 2)}\n`);
 
@@ -778,11 +715,11 @@ function executePlan(plan, options, lock) {
 				// Persist pending state before removing prior outputs so interruption is distinguishable from failure.
 				assertSetLockOwned(lock);
 				atomicWriteFile(item.genMetaFile, `${JSON.stringify({ status: "pending", ...genMetaBase }, null, 2)}\n`);
-				cleanupCellArtifacts(plan.setOutDir, item.arm, item.taskIndex, item.rep, { preserveGenMeta: true });
+				cleanupCellArtifacts(plan.setOutDir, item);
 				const spec =
 					plan.runner === "pi"
 						? buildPiCommand(plan.evalDir, item, plan.allowSlashCommands)
-						: readCustomRunnerCommand(plan.evalDir, item);
+						: buildCustomRunnerCommand(runnerSpec, plan.evalDir, item);
 				const result = runBoundedChild(spec.command, spec.args, sandboxDir, plan.timeoutMs, spec.stdin ?? "");
 				if (result.error || result.status !== 0) {
 					const failure = formatChildFailure(result, plan.timeoutMs);
@@ -824,8 +761,7 @@ function executePlan(plan, options, lock) {
 
 			if (gradeSpec && generationAvailable && (!item.skipped || !gradeSpec.skipped)) {
 				assertSetLockOwned(lock);
-				removeFileIfExists(gradeSpec.gradeFile);
-				removeFileIfExists(gradeSpec.gradeMetaFile);
+				removeCodeGrade(gradeSpec);
 				const gradedOutputText = readFileSync(item.outFile, "utf8");
 				const preGradeGenDigest = sha256Text(gradedOutputText);
 				const graderOutputPath = join(sandboxDir, "output.txt");
@@ -862,7 +798,7 @@ function executePlan(plan, options, lock) {
 				} else {
 					const lockValid = !lock || readJsonIfValid(lock.lockPath)?.token === lock.token;
 					const outputMatches =
-						existsSync(item.outFile) && sha256Text(readFileSync(item.outFile, "utf8")) === preGradeGenDigest;
+						textFileDigest(item.outFile) === preGradeGenDigest;
 					if (!lockValid || !outputMatches) {
 						failedGrades.push({
 							arm: item.arm,
@@ -1011,23 +947,31 @@ function checkImportConflict(
 	return { ok: true, pairedFields };
 }
 
-function importJudgeMeta(options, lock) {
+function readImportManifest(options, lock) {
 	assertSetLockOwned(lock);
 	const evalDir = resolve(options.evalDir);
 	const setOutDir = join(evalDir, "out", options.set);
-	const manifest = readJsonIfValid(join(setOutDir, "manifest.json"));
+	const manifestPath = join(setOutDir, "manifest.json");
+	const manifest = readJsonIfValid(manifestPath);
 	if (!isFullManifest(manifest)) {
-		throw new Error(`--import-judge-meta requires a full manifest at ${join(setOutDir, "manifest.json")}.`);
+		throw new Error(`${options.importBlind ? "--import-blind" : "--import-judge-meta"} requires a full manifest at ${manifestPath}.`);
 	}
 	assertNoCaseCollisions(manifest.arms ?? [], "arm");
 	assertNoCaseCollisions(manifest.judges ?? [], "judge");
-	const rubricDigest = computeRubricDigest(evalDir);
+	if (options.importBlind && manifest.set && manifest.set !== options.set) {
+		throw new Error(`Manifest set (${manifest.set}) does not match --set ${options.set}.`);
+	}
+	const rubricDigest = textFileDigest(rubricPath(evalDir));
 	if (manifest.rubricDigest !== rubricDigest) {
 		throw new Error(
-			"rubric.md changed since manifest.json was generated. Rerun eval-runner.mjs to refresh manifest.json before importing judgments.",
+			`rubric.md changed since manifest.json was generated. Rerun eval-runner.mjs to refresh manifest.json before importing ${options.importBlind ? "blind " : ""}judgments.`,
 		);
 	}
-	const expectedRubricDigest = manifest.rubricDigest ?? rubricDigest ?? null;
+	return { setOutDir, manifest, expectedRubricDigest: rubricDigest };
+}
+
+function importJudgeMeta(options, lock) {
+	const { setOutDir, manifest, expectedRubricDigest } = readImportManifest(options, lock);
 	const judgeDir = join(setOutDir, "judge");
 	const imported = [];
 	const conflictingJudgments = [];
@@ -1101,27 +1045,7 @@ function importJudgeMeta(options, lock) {
 }
 
 function importBlindResponse(options, lock) {
-	assertSetLockOwned(lock);
-	const evalDir = resolve(options.evalDir);
-	const setOutDir = join(evalDir, "out", options.set);
-	const manifestPath = join(setOutDir, "manifest.json");
-	const manifest = readJsonIfValid(manifestPath);
-	if (!isFullManifest(manifest)) {
-		throw new Error(`--import-blind requires a full manifest at ${manifestPath}.`);
-	}
-	assertNoCaseCollisions(manifest.arms ?? [], "arm");
-	assertNoCaseCollisions(manifest.judges ?? [], "judge");
-	if (manifest.set && manifest.set !== options.set) {
-		throw new Error(`Manifest set (${manifest.set}) does not match --set ${options.set}.`);
-	}
-	const rubricDigest = computeRubricDigest(evalDir);
-	if (manifest.rubricDigest !== rubricDigest) {
-		throw new Error(
-			"rubric.md changed since manifest.json was generated. Rerun eval-runner.mjs to refresh manifest.json before importing blind judgments.",
-		);
-	}
-	const expectedRubricDigest = manifest.rubricDigest ?? rubricDigest ?? null;
-
+	const { setOutDir, manifest, expectedRubricDigest } = readImportManifest(options, lock);
 	const blindPath = resolve(options.importBlind);
 	const responseData = readJsonWithDigest(blindPath);
 	if (!responseData.exists) {
@@ -1172,7 +1096,7 @@ function importBlindResponse(options, lock) {
 	const plannedWrites = [];
 
 	for (const entry of items) {
-		if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+		if (!isRecord(entry)) {
 			throw new Error("Each blind response item must be an object.");
 		}
 		const { taskIndex, rep } = entry;
@@ -1211,7 +1135,7 @@ function importBlindResponse(options, lock) {
 					`Generation for ${sideSpec.arm} t${taskIndex}.r${rep} is missing or changed since dispatch ${dispatchId}.`,
 				);
 			}
-			if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+			if (!isRecord(rawPayload)) {
 				throw new Error(`Blind response item t${taskIndex}.r${rep} missing object 'option${optionLetter}'.`);
 			}
 			const gradeErr = validateGradeData(rawPayload);
@@ -1347,12 +1271,11 @@ runEvalCli(
 			throw new Error("Cannot combine --reset with --dry-run.");
 		}
 		if (options.clearStaleLocks) return clearStaleSetLocks(resolve(options.evalDir), options.set);
-		if (options.dryRun) return buildPlan(options);
+		if (options.dryRun) return buildPlan(options).plan;
 		return withSetLock(resolve(options.evalDir), options.set, (lock) => {
 			if (options.importBlind) return importBlindResponse(options, lock);
 			if (options.importJudgeMeta) return importJudgeMeta(options, lock);
-			const plan = buildPlan(options);
-			return executePlan(plan, options, lock);
+			return executePlan(buildPlan(options), options, lock);
 		});
 	},
 	formatRunnerText,

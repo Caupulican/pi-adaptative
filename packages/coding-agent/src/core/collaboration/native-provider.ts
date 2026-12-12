@@ -1,4 +1,4 @@
-import { ANTIGRAVITY_EFFORT_ORDER } from "@caupulican/pi-ai";
+import { ANTIGRAVITY_EFFORT_ORDER, asRecord } from "@caupulican/pi-ai";
 import { type LatestModelCandidate, selectLatestProviderModel } from "../models/latest-model-selector.ts";
 import { getStableSelfLaunchTarget } from "../process-matrix/self-launch-target.ts";
 import {
@@ -76,10 +76,7 @@ export function nativeCollaborationLaunchArgs(kind: string, args: readonly strin
 
 function jsonRecord(text: string): Record<string, unknown> | undefined {
 	try {
-		const value: unknown = JSON.parse(text);
-		return typeof value === "object" && value !== null && !Array.isArray(value)
-			? (value as Record<string, unknown>)
-			: undefined;
+		return asRecord(JSON.parse(text));
 	} catch {
 		return undefined;
 	}

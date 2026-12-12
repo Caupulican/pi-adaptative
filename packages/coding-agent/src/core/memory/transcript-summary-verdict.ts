@@ -20,6 +20,15 @@ export function countRecorded(receipts: readonly SystemOneReceipt[]): number {
 	return receipts.filter((receipt) => receipt.status === "recorded").length;
 }
 
+/** One sent request costs at least one transport attempt, even without a usage sink. */
+export function admissionWork(receipts: readonly SystemOneReceipt[]) {
+	return {
+		semanticRequests: 1,
+		transportAttempts: Math.max(1, receipts.length),
+		receiptsRecorded: countRecorded(receipts),
+	};
+}
+
 /**
  * The verdict kept on a job when a paid response's usage receipt is owed. A judgment keeps its disposition; a result
  * that is not a judgment (an outage with partial paid responses, an answer that failed the evaluator contract) is kept

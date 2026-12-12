@@ -22,6 +22,7 @@ import { observeMachine, registerMachine } from "../../kernel/machine-spec.ts";
 import type { SessionStorageRoots } from "../../kernel/session/session-bundle-paths.ts";
 import { alarmAt, type TimerPort, type WallAlarm } from "../../kernel/timer-port.ts";
 import { MAX_LIVE_WORKER_AGENTS_PER_SESSION } from "../delegation/worker-fleet-limits.ts";
+import { modelIdentityKey } from "../models/model-identity.ts";
 import type { PlacementCapacitySource } from "../placement/capacity-source.ts";
 import { type Placement, placementCapacityKey } from "../placement/placement-types.ts";
 import type { ResolvedFleetSettings } from "../settings/settings-schema.ts";
@@ -299,7 +300,13 @@ export class SessionFleetScheduler implements FleetScheduler {
 
 	/** Running local workers that hold write paths. */
 	private runningWriters(): number {
-		return this.local?.runningLanes().filter((lane) => lane.writes).length ?? 0;
+		return this.local?.runningLanes().reduce((count, lane) => count + Number(lane.writes), 0) ?? 0;
+	}
+
+	private budgetObjective(input: LocalRoomInput): string | undefined {
+		return (
+			input.objectiveId || (input.laneId !== undefined ? this.queue?.entry(input.laneId)?.objectiveId : undefined)
+		);
 	}
 
 	// ---- local admission ----
@@ -313,14 +320,22 @@ export class SessionFleetScheduler implements FleetScheduler {
 		const running = this.local?.runningCount() ?? 0;
 		const writers = input.writes ? this.runningWriters() : 0;
 		const pass = this.factsPass();
-		const objectiveId =
-			input.objectiveId ||
-			(input.laneId !== undefined ? this.queue?.entry(input.laneId)?.objectiveId : undefined) ||
-			"";
-		const memoKey = `${running}|${writers}|${input.writes}|${input.model ? `${input.model.provider}/${input.model.id}` : ""}|${objectiveId}`;
+		const objectiveId = this.budgetObjective(input);
+		const model = input.model;
+		const memoKey = JSON.stringify([
+			running,
+			writers,
+			input.writes,
+			model?.provider,
+			model?.id,
+			model?.cost?.input,
+			model?.cost?.output,
+			input.estimatedTokens,
+			objectiveId,
+		]);
 		let decision = pass.decisions.get(memoKey);
 		if (!decision) {
-			decision = decideRoom(this.localTerms({ ...input, objectiveId }, running, writers));
+			decision = decideRoom(this.localTerms(input, running, writers, objectiveId));
 			pass.decisions.set(memoKey, decision);
 		}
 		if (input.laneId !== undefined) this.recordLocalDecision(input.laneId, decision, running);
@@ -374,6 +389,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 		this.waits.release(laneId);
 		this.lastWait.delete(laneId);
 		this.claims.admitted(attemptId, model, objectiveId);
+		this.pass?.decisions.clear();
 		harnessLog.debug("fleet", "a node is admitted", () => ({
 			laneId,
 			running: this.local?.runningCount() ?? 0,
@@ -391,6 +407,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 			local?.attemptModel?.(attemptId),
 			local !== undefined && !local.isAttemptLive(attemptId),
 		);
+		this.pass?.decisions.clear();
 		const now = this.deps.timers.now();
 		if (this.lastReleaseAt !== undefined) {
 			const interval = Math.max(1, now - this.lastReleaseAt);
@@ -594,10 +611,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 	}
 
 	room(query: RoomQuery): RoomSnapshot {
-		const running = this.local?.runningCount() ?? 0;
-		const writes = query.weight === "write" || query.weight === "heavy";
-		const writers = writes ? this.runningWriters() : 0;
-		const terms = this.localTerms({ writes }, running, writers);
+		const terms = this.localTerms({ writes: query.weight === "write" || query.weight === "heavy" });
 		const decision = decideRoom(terms);
 		const queue = this.queue;
 		const queued =
@@ -816,21 +830,12 @@ export class SessionFleetScheduler implements FleetScheduler {
 		const model = port.preparedModel(key);
 		let binding: RoomTerm | undefined;
 		if (model) {
-			const writes = dispatch.writeScope.length > 0;
-			const running = this.local?.runningCount() ?? 0;
-			const writers = writes ? this.runningWriters() : 0;
-			const terms = this.localTerms(
-				{
-					model,
-					writes,
-					objectiveId: dispatch.demand.objectiveId,
-					...(dispatch.demand.estimatedTokens !== undefined
-						? { estimatedTokens: dispatch.demand.estimatedTokens }
-						: {}),
-				},
-				running,
-				writers,
-			);
+			const terms = this.localTerms({
+				model,
+				writes: dispatch.writeScope.length > 0,
+				objectiveId: dispatch.demand.objectiveId,
+				estimatedTokens: dispatch.demand.estimatedTokens,
+			});
 			// The dispatch starts only once every term has room: any closed term that reopens past the horizon refuses it.
 			const now = this.deps.timers.now();
 			const horizonMs = this.deps.settings().queueHorizonMs;
@@ -941,7 +946,12 @@ export class SessionFleetScheduler implements FleetScheduler {
 		return [...accounts.values()];
 	}
 
-	private localTerms(input: LocalRoomInput, running: number, writers: number): RoomTerm[] {
+	private localTerms(
+		input: LocalRoomInput,
+		running = this.local?.runningCount() ?? 0,
+		writers = input.writes ? this.runningWriters() : 0,
+		objectiveId = this.budgetObjective(input),
+	): RoomTerm[] {
 		const settings = this.deps.settings();
 		const terms: RoomTerm[] = [];
 		if (this.stopped)
@@ -949,8 +959,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 		terms.push(ceilingTerm("running", running, settings.ceiling.running));
 		if (input.writes) terms.push(ceilingTerm("writers", writers, settings.ceiling.writers));
 		if (input.model && this.deps.allowance) terms.push(allowanceRoomTerm(this.readAllowance(input.model)));
-		if (input.model)
-			terms.push(...this.claims.terms(input.model, input.objectiveId || undefined, input.estimatedTokens));
+		if (input.model) terms.push(...this.claims.terms(input.model, objectiveId, input.estimatedTokens));
 		const pass = this.factsPass();
 		pass.machine ??= this.readMachine();
 		terms.push(...machineRoomTerms(pass.machine, this.baseline, running, settings.reserve.memoryPercent));
@@ -959,7 +968,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 
 	private readAllowance(model: Model<Api>): AllowanceReading {
 		const pass = this.factsPass();
-		const modelKey = `${model.provider}/${model.id}`;
+		const modelKey = modelIdentityKey(model.provider, model.id);
 		let reading = pass.allowance.get(modelKey);
 		if (!reading) {
 			try {

@@ -11,6 +11,7 @@ import {
 	githubThreadEventId,
 	type HostEventSink,
 	isCiAttemptEvent,
+	parseGithubThreadEvent,
 } from "../../../../src/core/events/host-event-contract.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "../../../../src/core/harness-notice.ts";
 import {
@@ -324,8 +325,10 @@ export async function runJourney1GithubRoutinesPhase(
 		await owner.session.agent.waitForIdle();
 		// A scheduler pass while the source is still started and sealed: the delivered, body-free run's occurrences are
 		// known by their replay keys, so nothing reruns or fails.
+		const cursor = store().getRoutine(ROUTINE_ID)!.cursor;
 		const tick = await lanes.tickPersistentRoutines();
 		expect(tick.failed).toEqual([]);
+		expect(store().getRoutine(ROUTINE_ID)!.cursor, "replay leaves the accepted burst cursor intact").toEqual(cursor);
 		expect(runs(), "a pass over the sealed burst starts no second run").toHaveLength(1);
 		await source.source.stop();
 
@@ -353,6 +356,13 @@ export async function runJourney1GithubRoutinesPhase(
 		expect(run!.trigger).not.toHaveProperty("historyGap");
 		expect(run!.result).toMatchObject({ outcome: "succeeded", delivery: "acknowledged" });
 		const snapshot = lanes.getTaskRuntimeSnapshot()!;
+		const comment = snapshot.hostEvents[ids[0]!].envelope.event;
+		if (isCiAttemptEvent(comment)) throw new Error("Expected a GitHub comment.");
+		expect(parseGithubThreadEvent(comment)).toEqual(comment);
+		expect(() => parseGithubThreadEvent({ ...comment, thread: { ...comment.thread, extra: true } })).toThrow(
+			"unknown field",
+		);
+		expect(() => parseGithubThreadEvent({ ...comment, url: "https://other.invalid/" })).toThrow("GitHub thread URL");
 		const ledgerIds = Object.values(snapshot.hostEvents)
 			.map((accepted) => accepted.envelope.event)
 			.filter((event) => !isCiAttemptEvent(event))

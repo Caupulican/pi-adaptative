@@ -1,5 +1,11 @@
 import type { AutoLearnSettings, AutonomyMode } from "../settings/settings-schema.ts";
 
+/** Current settings read by learning, collection, and their diagnostics. */
+export interface AutoLearnSettingsSource {
+	getAutonomySettings(): { mode: AutonomyMode };
+	getAutoLearnSettings(): AutoLearnSettings;
+}
+
 /** The authoritative Auto Learn defaults used by runtime resolution and settings UI. */
 export const DEFAULT_AUTO_LEARN_SETTINGS = {
 	knowledgeMaxUsd: 0.05,
@@ -12,15 +18,10 @@ export const DEFAULT_AUTO_LEARN_SETTINGS = {
 	enabled: true,
 	model: "active",
 	thinkingLevel: "low",
-	longSessionMessages: 32,
-	longSessionContextPercent: 70,
-	cooldownMinutes: 24 * 60,
 	leaseMinutes: 90,
 	maxConcurrentLearners: 1,
 	applyHighConfidence: false,
 	reflectionReview: true,
-	reflectionMinToolCalls: 12,
-	reflectionCooldownMinutes: 24 * 60,
 	complexTaskToolCalls: 12,
 } as const satisfies Required<AutoLearnSettings>;
 
@@ -28,19 +29,11 @@ export const AUTONOMY_AUTO_LEARN_PRESETS = {
 	off: DEFAULT_AUTO_LEARN_SETTINGS,
 	safe: {
 		...DEFAULT_AUTO_LEARN_SETTINGS,
-		longSessionMessages: 64,
-		longSessionContextPercent: 85,
 		leaseMinutes: 60,
 	},
-	balanced: {
-		...DEFAULT_AUTO_LEARN_SETTINGS,
-		longSessionMessages: 64,
-		longSessionContextPercent: 85,
-	},
+	balanced: DEFAULT_AUTO_LEARN_SETTINGS,
 	full: {
 		...DEFAULT_AUTO_LEARN_SETTINGS,
-		longSessionMessages: 64,
-		longSessionContextPercent: 85,
 		applyHighConfidence: true,
 	},
 } as const satisfies Record<AutonomyMode, Required<AutoLearnSettings>>;
@@ -64,19 +57,20 @@ export function resolveAutoLearnSettings(
 		announce: settings.announce ?? preset.announce,
 		knowledgeMaxSourcesPerPass: settings.knowledgeMaxSourcesPerPass ?? preset.knowledgeMaxSourcesPerPass,
 		enabled: settings.enabled ?? preset.enabled,
-		model: settings.model?.trim() || preset.model,
+		model: preset.model,
 		thinkingLevel: settings.thinkingLevel ?? preset.thinkingLevel,
-		longSessionMessages: settings.longSessionMessages ?? preset.longSessionMessages,
-		longSessionContextPercent: settings.longSessionContextPercent ?? preset.longSessionContextPercent,
-		cooldownMinutes: settings.cooldownMinutes ?? preset.cooldownMinutes,
 		leaseMinutes: settings.leaseMinutes ?? preset.leaseMinutes,
 		maxConcurrentLearners: settings.maxConcurrentLearners ?? preset.maxConcurrentLearners,
 		applyHighConfidence: settings.applyHighConfidence ?? preset.applyHighConfidence,
 		reflectionReview: settings.reflectionReview ?? preset.reflectionReview,
-		reflectionMinToolCalls: settings.reflectionMinToolCalls ?? preset.reflectionMinToolCalls,
-		reflectionCooldownMinutes: settings.reflectionCooldownMinutes ?? preset.reflectionCooldownMinutes,
 		complexTaskToolCalls: settings.complexTaskToolCalls ?? preset.complexTaskToolCalls,
 	};
+}
+
+/** Resolve one current read without caching across settings changes or awaited work. */
+export function readAutoLearnPolicy(source: AutoLearnSettingsSource) {
+	const mode = source.getAutonomySettings().mode;
+	return { mode, autoLearn: resolveAutoLearnSettings(mode, source.getAutoLearnSettings()) };
 }
 
 /** One settings/environment gate shared by root prompt construction and current-turn cue delivery. */

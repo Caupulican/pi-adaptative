@@ -1,12 +1,13 @@
 /** Session transcript file reading: entry parsing, bounded strict snapshot recovery, streamed and offset-indexed loading, and header reads with parent lineage checks. */
+
 import { closeSync, existsSync, fstatSync, openSync, readSync, type Stats, statSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { StreamingLineDecoder } from "@caupulican/pi-ai/streaming-lines";
 import { isMissingFileError } from "../storage/atomic-file.ts";
 import { FileSnapshotChangedError, sameFileVersion } from "../storage/bounded-file.ts";
-import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { normalizePath } from "../utils/paths.ts";
+import { isRecordObject } from "../utils/value-guards.ts";
 import { validateLoadedLifecycleEntries } from "./lifecycle-ledger.ts";
 import type { SessionEntry } from "./session-entries.ts";
 import { MAX_SESSION_LINE_CHARS } from "./session-entry-limits.ts";
@@ -72,7 +73,7 @@ export function parseSessionEntryLine(line: string, requireComplete = false): Fi
 		// Ordinary history viewing may retain its readable records.
 		return null;
 	}
-	if (requireComplete && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)))
+	if (requireComplete && !isRecordObject(parsed))
 		throw new Error("Session history contains a non-object JSONL record.");
 	return parsed as FileEntry;
 }
@@ -98,6 +99,28 @@ export function readSessionFileRangeSync(file: string, { offset, length }: Sessi
 	return buffer.subarray(0, bytesRead).toString("utf8");
 }
 
+/** Viewing skips unreadable rows. Recovery validates every byte and row, including rows a visitor excludes. */
+function sessionLineReader({
+	maxLineChars = MAX_SESSION_LINE_CHARS,
+	requireComplete = false,
+}: VisitSessionEntriesOptions = {}) {
+	if (!Number.isSafeInteger(maxLineChars) || maxLineChars < 1 || maxLineChars > MAX_SESSION_LINE_CHARS)
+		throw new TypeError("Session line limit must be within its format bound.");
+	const decoder = new TextDecoder("utf-8", { fatal: requireComplete, ignoreBOM: true });
+	const lines = new StreamingLineDecoder(maxLineChars, {
+		overflow: requireComplete ? "throw" : "skip",
+		lineEndings: "lf",
+	});
+	return {
+		push: (bytes: Buffer) => lines.push(decoder.decode(bytes, { stream: true })),
+		finish() {
+			// A decoder flush can complete a code point but cannot supply a missing LF.
+			lines.push(decoder.decode());
+			return lines.finish();
+		},
+	};
+}
+
 export function loadEntriesFromFileInternal(
 	filePath: string,
 	options?: { maxLineChars?: number; requireComplete?: boolean; after?: Stats },
@@ -113,10 +136,6 @@ export function loadEntriesFromFileInternal(
 	}
 	if (!revision.isFile()) throw new Error("Session history is not a regular file.");
 
-	// Bound every row before parsing. Ordinary viewing can skip an unusable row;
-	// canonical recovery must report it rather than infer absence from a partial view.
-	const maxLineChars = options?.maxLineChars ?? MAX_SESSION_LINE_CHARS;
-
 	const entries: FileEntry[] = [];
 	const appendLine = (line: string, offset?: number, length?: number): void => {
 		const entry = parseSessionEntryLine(line, options?.requireComplete);
@@ -128,7 +147,6 @@ export function loadEntriesFromFileInternal(
 	const start = options?.after?.size ?? 0;
 	let indexedBytes = start;
 	let lineOffset = start;
-	let lineLength = 0;
 	let unterminatedTail = false;
 	try {
 		if (!sameFileVersion(revision, fstatSync(fd)))
@@ -140,14 +158,7 @@ export function loadEntriesFromFileInternal(
 		if (start === 0 && revision.size > 0 && !readSessionHeaderFromDescriptor(fd, MAX_SESSION_HEADER_BYTES).ok) {
 			return { entries: [], indexedBytes: revision.size, revision };
 		}
-		const decoder = new StringDecoder("utf8");
-		const strictDecoder = options?.requireComplete
-			? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
-			: undefined;
-		const lines = new StreamingLineDecoder(maxLineChars, {
-			overflow: options?.requireComplete ? "throw" : "skip",
-			lineEndings: "lf",
-		});
+		const lines = sessionLineReader(options);
 		const buffer = Buffer.allocUnsafe(Math.min(SESSION_READ_BUFFER_SIZE, Math.max(1, revision.size - start)));
 
 		while (indexedBytes < revision.size) {
@@ -156,37 +167,24 @@ export function loadEntriesFromFileInternal(
 			unterminatedTail = buffer[bytesRead - 1] !== 0x0a;
 			const chunkOffset = indexedBytes;
 			indexedBytes += bytesRead;
-			const offsets: number[] = [];
-			const lengths: number[] = [];
-			let segmentStart = 0;
-			while (segmentStart < bytesRead) {
-				const newlineIndex = buffer.indexOf(0x0a, segmentStart);
-				if (newlineIndex === -1 || newlineIndex >= bytesRead) break;
-				lineLength += newlineIndex - segmentStart;
-				offsets.push(lineOffset);
-				lengths.push(lineLength);
-				lineOffset = chunkOffset + newlineIndex + 1;
-				lineLength = 0;
-				segmentStart = newlineIndex + 1;
-			}
-			lineLength += bytesRead - segmentStart;
 			const bytes = buffer.subarray(0, bytesRead);
-			const decodedLines = lines.push(
-				strictDecoder ? strictDecoder.decode(bytes, { stream: true }) : decoder.write(bytes),
-			);
-			const locationsMatch = decodedLines.length === offsets.length;
-			for (let index = 0; index < decodedLines.length; index++) {
-				appendLine(
-					decodedLines[index],
-					locationsMatch ? offsets[index] : undefined,
-					locationsMatch ? lengths[index] : undefined,
-				);
+			const decodedLines = lines.push(bytes);
+			const ends: number[] = [];
+			for (let lf = bytes.indexOf(0x0a); lf !== -1; lf = bytes.indexOf(0x0a, lf + 1)) ends.push(chunkOffset + lf);
+			// Oversized skipped rows break ordinal correspondence. Never attach an unrelated cold payload.
+			if (decodedLines.length === ends.length) {
+				for (const [index, line] of decodedLines.entries()) {
+					const end = ends[index]!;
+					appendLine(line, lineOffset, end - lineOffset);
+					lineOffset = end + 1;
+				}
+			} else {
+				for (const line of decodedLines) appendLine(line);
+				if (ends.length) lineOffset = ends.at(-1)! + 1;
 			}
 		}
-
-		for (const line of lines.push(strictDecoder ? strictDecoder.decode() : decoder.end())) appendLine(line);
 		const finalLine = lines.finish();
-		if (finalLine !== undefined) appendLine(finalLine, lineOffset, lineLength);
+		if (finalLine !== undefined) appendLine(finalLine, lineOffset, indexedBytes - lineOffset);
 		if (
 			indexedBytes !== revision.size ||
 			!sameFileVersion(revision, fstatSync(fd)) ||
@@ -288,14 +286,7 @@ export async function visitSessionEntriesAsync(
 			(!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 1 || before.size > options.maxBytes)
 		)
 			throw new Error("Session history exceeds its recovery scan bound.");
-		if (
-			options?.maxLineChars !== undefined &&
-			(!Number.isSafeInteger(options.maxLineChars) ||
-				options.maxLineChars < 1 ||
-				options.maxLineChars > MAX_SESSION_LINE_CHARS)
-		)
-			throw new TypeError("Session line limit must be within its format bound.");
-		const maxLineChars = options?.maxLineChars ?? MAX_SESSION_LINE_CHARS;
+		const lines = sessionLineReader(options);
 		const scanLimit = options?.requireComplete ? before.size : options?.maxBytes;
 		const prefix = options?.prefixOfGrowing === true && !options.requireComplete;
 		const unchanged = (after: Stats): boolean => (prefix ? grownFrom(before, after) : sameFileVersion(before, after));
@@ -303,13 +294,6 @@ export async function visitSessionEntriesAsync(
 			throw new FileSnapshotChangedError("Session file changed while opening it.");
 		const headerResult = readSessionHeaderFromDescriptor(file.fd, MAX_SESSION_HEADER_BYTES);
 		if (!headerResult.ok) throw new InvalidSessionHeaderError();
-		const decoder = options?.requireComplete
-			? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
-			: new StringDecoder("utf8");
-		const lines = new StreamingLineDecoder(maxLineChars, {
-			overflow: options?.requireComplete ? "throw" : "skip",
-			lineEndings: "lf",
-		});
 		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
 		let position = 0;
 		const consume = (line: string): void => {
@@ -330,14 +314,8 @@ export async function visitSessionEntriesAsync(
 			if (scanLimit !== undefined && position + bytesRead > scanLimit)
 				throw new Error("Session history exceeds its recovery scan bound.");
 			position += bytesRead;
-			const chunk = buffer.subarray(0, bytesRead);
-			for (const line of lines.push(
-				decoder instanceof TextDecoder ? decoder.decode(chunk, { stream: true }) : decoder.write(chunk),
-			))
-				consume(line);
+			for (const line of lines.push(buffer.subarray(0, bytesRead))) consume(line);
 		}
-		const decodedTail = decoder instanceof TextDecoder ? decoder.decode() : decoder.end();
-		for (const line of lines.push(decodedTail)) consume(line);
 		const tail = lines.finish();
 		if (tail !== undefined) {
 			if (options?.requireComplete) throw new Error("Session history ends with an incomplete JSONL record.");
@@ -512,8 +490,4 @@ export function collectParentSessionIds(parentSession: unknown, relativeToDir: s
 export function getSessionHeaderCwd(header: SessionHeader): string | undefined {
 	const cwd = (header as { cwd?: unknown }).cwd;
 	return typeof cwd === "string" ? cwd : undefined;
-}
-
-export function sessionCwdMatches(cwd: string | undefined, resolvedCwd: string): boolean {
-	return cwd !== undefined && cwd !== "" && resolvePath(cwd) === resolvedCwd;
 }

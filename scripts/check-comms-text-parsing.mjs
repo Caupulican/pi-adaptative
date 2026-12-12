@@ -11,7 +11,7 @@
  *
  * Deterministic and secret-free: it reads the tree and exits non-zero on a match. It is a static check, not a test.
  */
-import { readdirSync, readFileSync } from "node:fs";
+import { readText, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
 import { join, relative } from "node:path";
 
 const REPO_ROOT = process.cwd();
@@ -70,16 +70,6 @@ const TEXT_VALUE = `(?:\\b(?:${TEXT_WORDS.join("|")})|[\\w$]*(?:${CAPITALIZED_TE
 const CALL_ON_TEXT = new RegExp(`(?<![\\w$])${TEXT_VALUE}\\s*\\??\\.\\s*(?:${PARSING_METHODS})\\s*\\(`, "g");
 const TEXT_AS_ARGUMENT = new RegExp(`\\.(?:test|exec|match)\\(\\s*(?:[\\w$]+\\??\\.)*${TEXT_VALUE}\\s*[),]`, "g");
 
-function listTypeScript(directory) {
-	const found = [];
-	for (const entry of readdirSync(directory, { withFileTypes: true })) {
-		const path = join(directory, entry.name);
-		if (entry.isDirectory()) found.push(...listTypeScript(path));
-		else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".d.ts")) found.push(path);
-	}
-	return found;
-}
-
 function isCommentLine(line) {
 	const trimmed = line.trim();
 	return trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*");
@@ -116,13 +106,13 @@ function scanSource(source) {
 }
 
 const files = [
-	...COMMS_DIRECTORIES.flatMap((directory) => listTypeScript(join(REPO_ROOT, directory))),
+	...COMMS_DIRECTORIES.flatMap((directory) => walkTypeScriptFiles(join(REPO_ROOT, directory))),
 	...COMMS_FILES.map((file) => join(REPO_ROOT, file)),
 ];
 
 const failures = [];
 for (const file of files) {
-	for (const violation of scanSource(readFileSync(file, "utf8"))) {
+	for (const violation of scanSource(readText(file))) {
 		failures.push(`${relative(REPO_ROOT, file)}:${violation.line}: ${violation.text}`);
 	}
 }

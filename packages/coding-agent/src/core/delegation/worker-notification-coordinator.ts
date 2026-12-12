@@ -1,5 +1,6 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { LaneRecord, LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord, type LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
+import { notifyActivity } from "../observer-dispatch.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { isOwnerStoppedEnd } from "./worker-fleet-stop.ts";
 
@@ -87,7 +88,7 @@ interface PendingWorkerNotification {
 }
 
 interface NotificationAlarm {
-	readonly purpose: "retry" | "handoff deadline";
+	readonly label: "Background worker retry timer" | "Background worker handoff deadline timer";
 	timer?: unknown;
 }
 
@@ -96,6 +97,7 @@ export interface WorkerNotificationCoordinatorOptions {
 	timers: TimerPort;
 	/** Bootstrap can retain notifications before the parent is ready to dispatch a wake-up. */
 	isReady?(): boolean;
+	onActivityChanged?(): void;
 	getWorkerRecords(): readonly LaneRecord[];
 	/** Bind a transient terminal to its durable notification before attempting delivery. */
 	ensureDurableNotification?(record: WorkerTerminalHandoffRecord): string | undefined;
@@ -108,6 +110,27 @@ export interface WorkerNotificationCoordinatorOptions {
 	notify(records: readonly WorkerTerminalHandoffRecord[]): Promise<void>;
 	warn(message: string): void;
 	markDurableDelivered(notificationIds: readonly string[]): void;
+}
+
+type WorkerAlarmOwner = Pick<WorkerNotificationCoordinatorOptions, "timers" | "warn">;
+
+/** Diagnostics cannot change delivery or retry outcomes. */
+export function warnWorker(owner: WorkerAlarmOwner, message: string): void {
+	try {
+		owner.warn(message);
+	} catch {
+		// Warning sinks may fail during shutdown.
+	}
+}
+
+/** Call only after invalidating the callback. */
+export function clearWorkerTimer(owner: WorkerAlarmOwner, timer: unknown, label: string): void {
+	try {
+		owner.timers.clearTimeout(timer);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		warnWorker(owner, `${label} could not be cleared; its callback is inactive: ${detail}`);
+	}
 }
 
 /**
@@ -125,6 +148,7 @@ export function workerTerminalGenerationIdentity(
 /** Event-driven, bounded terminal outbox. Durable worker events can be replayed into it on resume. */
 export class WorkerNotificationCoordinator {
 	private readonly options: WorkerNotificationCoordinatorOptions;
+	private readonly warn: (message: string) => void;
 	private readonly pending = new Map<string, PendingWorkerNotification>();
 	/**
 	 * Notifications currently being attempted by notify() — moved here from `pending` the instant
@@ -157,6 +181,12 @@ export class WorkerNotificationCoordinator {
 
 	constructor(options: WorkerNotificationCoordinatorOptions) {
 		this.options = options;
+		this.warn = warnWorker.bind(undefined, options);
+	}
+
+	/** A retained handoff is still live. A dormant bootstrap queue has no work scheduled yet. */
+	get hasActivity(): boolean {
+		return this.scheduled || this.retryAlarm !== undefined || this.inFlight.size !== 0;
 	}
 
 	/** Pending notifications still owned here; separate owners retain their own durable outbox custody. */
@@ -177,7 +207,7 @@ export class WorkerNotificationCoordinator {
 	}
 
 	recordTerminal(record: LaneRecord, durableNotificationId?: string): void {
-		if (this.disposed || record.status === "queued" || record.status === "running") return;
+		if (this.disposed || isActiveLaneStatus(record.status)) return;
 		const key = workerTerminalGenerationIdentity(record);
 		const inFlight = this.inFlight.get(key);
 		if (inFlight) {
@@ -193,9 +223,8 @@ export class WorkerNotificationCoordinator {
 			this.settleOwnerStopped(record, key, durableNotificationId);
 			return;
 		}
-		const identity = key;
-		const observedAt = this.observedTerminals.get(identity);
-		if (observedAt) this.rememberObserved(identity, observedAt);
+		const observedAt = this.observedTerminals.get(key);
+		if (observedAt) this.rememberObserved(key, observedAt);
 		// Consumed exactly once, here, at the same point `goalId` is read off the durable projection --
 		// see `noteAttemptOwnerEpoch`'s doc comment for why an absent entry must never be treated as epoch 0
 		// or any other sentinel; it is simply omitted, same as `goalId` is omitted when absent.
@@ -247,7 +276,7 @@ export class WorkerNotificationCoordinator {
 			const durableId = durableNotificationId ?? this.options.ensureDurableNotification?.(record);
 			if (durableId !== undefined) this.options.markDurableDelivered([durableId]);
 		} catch (error) {
-			this.warnBestEffort(
+			this.warn(
 				`Background worker stop acknowledgment failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
@@ -296,7 +325,7 @@ export class WorkerNotificationCoordinator {
 		this.inFlight.clear();
 		this.observedTerminals.clear();
 		this.attemptOwnerEpochs.clear();
-		for (const alarm of alarms) this.clearTimerBestEffort(alarm.timer, alarm.purpose);
+		for (const alarm of alarms) clearWorkerTimer(this.options, alarm.timer, alarm.label);
 	}
 
 	private schedule(): void {
@@ -306,13 +335,14 @@ export class WorkerNotificationCoordinator {
 		this.retryAlarm = undefined;
 		this.disarmAlarm(retryAlarm);
 		queueMicrotask(() => this.flush());
+		notifyActivity(this.options.onActivityChanged, this.warn);
 	}
 
 	private scheduleRetry(): void {
 		if (this.disposed || this.scheduled || this.retryAlarm !== undefined) return;
 		const delayMs = Math.min(100 * 2 ** Math.min(this.retryCount, 5), 5_000);
 		this.retryCount++;
-		const alarm: NotificationAlarm = { purpose: "retry" };
+		const alarm: NotificationAlarm = { label: "Background worker retry timer" };
 		this.retryAlarm = alarm;
 		const armed = this.armAlarm(alarm, delayMs, () => {
 			if (this.retryAlarm !== alarm) return;
@@ -320,6 +350,7 @@ export class WorkerNotificationCoordinator {
 			this.schedule();
 		});
 		if (!armed && this.retryAlarm === alarm) this.retryAlarm = undefined;
+		notifyActivity(this.options.onActivityChanged, this.warn);
 	}
 
 	/** Timer adapters cannot change delivery outcomes or reject the serialized delivery tail. */
@@ -335,11 +366,11 @@ export class WorkerNotificationCoordinator {
 				return true;
 			}
 			// An injected adapter can fire or dispose this owner before returning the handle.
-			this.clearTimerBestEffort(timer, alarm.purpose);
+			clearWorkerTimer(this.options, timer, alarm.label);
 		} catch (error) {
 			this.alarms.delete(alarm);
-			this.warnBestEffort(
-				`Background worker ${alarm.purpose} timer could not be armed: ${error instanceof Error ? error.message : String(error)}. Pending handoffs remain available to the next notification event or session recovery.`,
+			this.warn(
+				`${alarm.label} could not be armed: ${error instanceof Error ? error.message : String(error)}. Pending handoffs remain available to the next notification event or session recovery.`,
 			);
 		}
 		return false;
@@ -347,25 +378,7 @@ export class WorkerNotificationCoordinator {
 
 	private disarmAlarm(alarm: NotificationAlarm | undefined): void {
 		if (!alarm || !this.alarms.delete(alarm)) return;
-		this.clearTimerBestEffort(alarm.timer, alarm.purpose);
-	}
-
-	private clearTimerBestEffort(timer: unknown, purpose: NotificationAlarm["purpose"]): void {
-		try {
-			this.options.timers.clearTimeout(timer);
-		} catch (error) {
-			this.warnBestEffort(
-				`Background worker ${purpose} timer could not be cleared; its callback is inactive: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
-	}
-
-	private warnBestEffort(message: string): void {
-		try {
-			this.options.warn(message);
-		} catch {
-			// Diagnostics cannot consume or stop durable notification delivery.
-		}
+		clearWorkerTimer(this.options, alarm.timer, alarm.label);
 	}
 
 	/**
@@ -374,13 +387,13 @@ export class WorkerNotificationCoordinator {
 	 */
 	private async waitForHandoff<T>(work: Promise<T>, laneIds: readonly string[]): Promise<T | typeof HANDOFF_RETAINED> {
 		const expired = Promise.withResolvers<typeof HANDOFF_RETAINED>();
-		const alarm: NotificationAlarm = { purpose: "handoff deadline" };
+		const alarm: NotificationAlarm = { label: "Background worker handoff deadline timer" };
 		this.armAlarm(alarm, HANDOFF_DEADLINE_MS, () => {
 			harnessLog.warn("workers", "a worker handoff did not settle in time; it is retained and the queue continues", {
 				lanes: laneIds,
 				afterMs: HANDOFF_DEADLINE_MS,
 			});
-			this.warnBestEffort(
+			this.warn(
 				`Background worker handoff has not settled after ${HANDOFF_DEADLINE_MS}ms for lane(s): ${laneIds.join(", ")}. It stays outstanding without a second delivery; later handoffs continue.`,
 			);
 			expired.resolve(HANDOFF_RETAINED);
@@ -399,6 +412,7 @@ export class WorkerNotificationCoordinator {
 		// lifecycle after a replacement session may already have opened the same ledger.
 		if (this.disposed) return;
 		for (const notification of batch) this.inFlight.delete(notification.key);
+		notifyActivity(this.options.onActivityChanged, this.warn);
 		this.retryCount = 0;
 		harnessLog.info("workers", "worker results were handed to the parent", () => ({
 			count: batch.length,
@@ -415,7 +429,7 @@ export class WorkerNotificationCoordinator {
 			// Delivery is already confirmed. Retrying notify() would wake the parent twice just
 			// to repair a separate durable acknowledgment; keep the ledger pending for a future
 			// replay and make the acknowledgment failure observable instead.
-			this.warnBestEffort(
+			this.warn(
 				`Background worker durable handoff acknowledgment failed after delivery: ${
 					error instanceof Error ? error.message : String(error)
 				}`,
@@ -430,9 +444,7 @@ export class WorkerNotificationCoordinator {
 			this.inFlight.delete(notification.key);
 			this.pending.set(notification.key, notification);
 		}
-		this.warnBestEffort(
-			`Background worker handoff failed: ${error instanceof Error ? error.message : String(error)}`,
-		);
+		this.warn(`Background worker handoff failed: ${error instanceof Error ? error.message : String(error)}`);
 		this.scheduleRetry();
 		harnessLog.warn("workers", "a worker handoff failed; a retry is scheduled", {
 			lanes: batch.map((notification) => notification.record.laneId),
@@ -444,11 +456,13 @@ export class WorkerNotificationCoordinator {
 		if (this.disposed) return;
 		let batch = [...this.pending.values()];
 		this.pending.clear();
+		// Claim before any observer can reenter recordTerminal or snapshot the outbox.
+		for (const notification of batch) this.inFlight.set(notification.key, notification);
 		let workerRecords: readonly LaneRecord[] = [];
 		try {
 			workerRecords = this.options.getWorkerRecords();
 		} catch (error) {
-			this.warnBestEffort(
+			this.warn(
 				`Background worker status projection failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
@@ -465,7 +479,7 @@ export class WorkerNotificationCoordinator {
 			try {
 				notification.durableNotificationId = this.options.ensureDurableNotification?.(notification.record);
 			} catch (error) {
-				this.warnBestEffort(
+				this.warn(
 					`Failed to durably back the worker terminal notification for ${notification.record.laneId}: ${
 						error instanceof Error ? error.message : String(error)
 					}`,
@@ -486,7 +500,7 @@ export class WorkerNotificationCoordinator {
 		try {
 			this.options.emitStatus(status);
 		} catch (error) {
-			this.warnBestEffort(
+			this.warn(
 				`Background worker status observer failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
@@ -499,12 +513,17 @@ export class WorkerNotificationCoordinator {
 			batch = batch.filter((notification) => {
 				try {
 					if (!notification.durableNotificationId) throw new Error("Worker notification has no durable custody.");
-					return (
+					if (
 						this.options.deliveryOwner!(notification.record, notification.durableNotificationId) === "coordinator"
-					);
+					)
+						return true;
+					this.inFlight.delete(notification.key);
+					return false;
 				} catch (error) {
+					this.inFlight.delete(notification.key);
+					if (this.disposed) return false;
 					this.pending.set(notification.key, notification);
-					this.warnBestEffort(
+					this.warn(
 						`Worker notification ownership is unresolved: ${error instanceof Error ? error.message : String(error)}`,
 					);
 					harnessLog.warn("workers", "a worker notification's owner could not be resolved", {
@@ -519,13 +538,11 @@ export class WorkerNotificationCoordinator {
 			harnessLog.debug("workers", "worker notifications were left for another owner", {
 				count: offered - batch.length,
 			});
-		if (batch.length === 0) return;
+		if (batch.length === 0) {
+			notifyActivity(this.options.onActivityChanged, this.warn);
+			return;
+		}
 		const batchRecords = batch.map((notification) => notification.record);
-		// Moved into `inFlight`, not merely captured by the closure below: if notify() never
-		// settles, this batch stays durably visible via getOutstandingRecords() instead of being
-		// reachable ONLY through this one promise, which is exactly what previously starved every
-		// worker queued behind it with no trace of the lost batch anywhere.
-		for (const notification of batch) this.inFlight.set(notification.key, notification);
 		const delivery = this.deliveryTail.then(async () => {
 			if (this.disposed) return;
 			// A foreground lease wait is an in-flight side effect, not a failed attempt. Re-dispatching it

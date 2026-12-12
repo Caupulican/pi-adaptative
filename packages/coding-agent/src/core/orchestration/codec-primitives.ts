@@ -5,16 +5,21 @@
  */
 
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
+import { isCanonicalIsoTimestamp, isPositiveSafeInteger } from "../util/value-guards.ts";
 import { parseBoundedStringArray } from "./bounded-string-array.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "./contracts.ts";
 import { DurableTaskRuntimeError } from "./task-runtime-state.ts";
 
-/** The largest epoch milliseconds a JavaScript Date holds; a durable instant past it is invalid. */
-export const MAX_DATE_EPOCH_MS = 8_640_000_000_000_000;
-
 export function string(value: unknown, label: string): string {
 	if (typeof value !== "string" || value.length === 0) throw new DurableTaskRuntimeError(`${label} is required.`);
 	return value;
+}
+
+export function oneOf<T extends string>(value: unknown, allowed: readonly T[], label: string): T {
+	const text = string(value, label);
+	const match = allowed.find((entry) => entry === text);
+	if (match === undefined) throw new DurableTaskRuntimeError(`${label} is invalid.`);
+	return match;
 }
 
 export function number(value: unknown, label: string): number {
@@ -22,9 +27,19 @@ export function number(value: unknown, label: string): number {
 	return value;
 }
 
-export function dispatchIdentifier(value: unknown, label: string): string {
+export function positiveSafeInteger(value: unknown, label: string): number {
+	const count = number(value, label);
+	if (!isPositiveSafeInteger(count)) throw new DurableTaskRuntimeError(`${label} must be a positive safe integer.`);
+	return count;
+}
+
+export function dispatchIdentifier(
+	value: unknown,
+	label: string,
+	maxLength = MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
+): string {
 	const identifier = string(value, label);
-	if (identifier.length > MAX_ORCHESTRATION_IDENTIFIER_LENGTH) {
+	if (identifier.length > maxLength) {
 		throw new DurableTaskRuntimeError(`${label} exceeds its durable size bound.`);
 	}
 	return identifier;
@@ -59,8 +74,7 @@ export function stringArray(value: unknown, label: string): string[] {
 
 export function isoDate(value: unknown, label: string): string {
 	const date = dispatchIdentifier(value, label);
-	const epochMs = Date.parse(date);
-	if (!Number.isFinite(epochMs) || Math.abs(epochMs) > MAX_DATE_EPOCH_MS || new Date(epochMs).toISOString() !== date) {
+	if (!isCanonicalIsoTimestamp(date)) {
 		throw new DurableTaskRuntimeError(`${label} is invalid.`);
 	}
 	return date;

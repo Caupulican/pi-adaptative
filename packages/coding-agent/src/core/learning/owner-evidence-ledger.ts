@@ -1,9 +1,10 @@
 /** Original-owner evidence shared by reflection and durable knowledge learning. */
-import { createHash } from "node:crypto";
+
 import { mergeTextRanges } from "@caupulican/pi-tui";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { isCompatibleOwnerSourceEntry } from "../owner-input-ledger.ts";
 import {
 	appendSessionSnapshot,
@@ -11,6 +12,7 @@ import {
 	getSessionSnapshots,
 	type SessionSnapshotCodec,
 } from "../session-snapshot.ts";
+import { isCanonicalIsoTimestamp, isRecordObject } from "../util/value-guards.ts";
 
 /**
  * Durable mark that one persisted user message was genuine owner input (typed or sent by the
@@ -171,33 +173,26 @@ export function isCompleteOwnerSource(
 	);
 }
 
-function evidenceTextDigest(text: string): string {
-	return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
-}
-
 /** Shape and integrity: the stored words must carry the digest they were recorded with. */
 function isOwnerEvidenceRecord(value: unknown): value is OwnerEvidenceRecord {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const record = value as Record<string, unknown>;
+	if (!isRecordObject(value)) return false;
 	return (
-		(record.sessionId === undefined ||
-			(typeof record.sessionId === "string" &&
-				record.sessionId.length > 0 &&
-				record.sessionId.length <= 200 &&
-				record.sourceId === `${record.sessionId}/${record.entryId}`)) &&
-		typeof record.sourceId === "string" &&
-		record.sourceId.length > 0 &&
-		typeof record.entryId === "string" &&
-		typeof record.text === "string" &&
-		typeof record.digest === "string" &&
-		record.digest === evidenceTextDigest(record.text) &&
-		typeof record.chars === "number" &&
-		Number.isSafeInteger(record.chars) &&
-		record.chars >= record.text.length &&
-		typeof record.createdAt === "string" &&
-		Number.isFinite(Date.parse(record.createdAt)) &&
-		new Date(record.createdAt).toISOString() === record.createdAt &&
-		(record.pasted === undefined || isCanonicalOwnerRanges(record.pasted, record.text.length))
+		(value.sessionId === undefined ||
+			(typeof value.sessionId === "string" &&
+				value.sessionId.length > 0 &&
+				value.sessionId.length <= 200 &&
+				value.sourceId === `${value.sessionId}/${value.entryId}`)) &&
+		typeof value.sourceId === "string" &&
+		value.sourceId.length > 0 &&
+		typeof value.entryId === "string" &&
+		typeof value.text === "string" &&
+		typeof value.digest === "string" &&
+		value.digest === sha256Hex(value.text).slice(0, 16) &&
+		typeof value.chars === "number" &&
+		Number.isSafeInteger(value.chars) &&
+		value.chars >= value.text.length &&
+		isCanonicalIsoTimestamp(value.createdAt) &&
+		(value.pasted === undefined || isCanonicalOwnerRanges(value.pasted, value.text.length))
 	);
 }
 
@@ -588,6 +583,11 @@ function evidenceEntry(record: OwnerEvidenceRecord): OwnerEvidenceEntry {
 	};
 }
 
+/** Owner input and explicit knowledge commands must sort strictly after their last accepted evidence. */
+export function nextOwnerEvidenceTime(after?: string): string {
+	return new Date(Math.max(Date.now(), after === undefined ? 0 : Date.parse(after) + 1)).toISOString();
+}
+
 interface OwnerEvidenceLedgerDeps {
 	getSessionManager(): SessionManager;
 	warn(message: string): void;
@@ -694,21 +694,14 @@ export class OwnerEvidenceLedger {
 		// Load before appending: a first read that scans the branch must not see this record twice.
 		const ledger = this.loadOwnerEvidence();
 		if (this.sourceEntries?.has(entryId)) return true;
-		// Strictly increasing within the session, so evidence order is total even inside one millisecond.
-		let createdAtMs = Date.now();
-		const last = ledger.at(-1);
-		if (last) {
-			const lastMs = Date.parse(last.createdAt);
-			if (Number.isFinite(lastMs) && createdAtMs <= lastMs) createdAtMs = lastMs + 1;
-		}
-		const createdAt = new Date(createdAtMs).toISOString();
+		const createdAt = nextOwnerEvidenceTime(ledger.at(-1)?.createdAt);
 		const text = original.text;
 		const record: OwnerEvidenceRecord = {
 			sessionId,
 			sourceId,
 			entryId,
 			text,
-			digest: evidenceTextDigest(text),
+			digest: sha256Hex(text).slice(0, 16),
 			chars: text.length,
 			createdAt,
 			...(original.pasted ? { pasted: original.pasted } : {}),
@@ -796,7 +789,7 @@ export class OwnerEvidenceLedger {
 	private indexRecord(recordId: string, record: OwnerEvidenceRecord): void {
 		this.byRecord.set(recordId, this.records.length);
 		this.bySource.set(record.sourceId, this.records.length);
-		this.records.push({ recordId, record, digest: createHash("sha256").update(record.text, "utf8").digest("hex") });
+		this.records.push({ recordId, record, digest: sha256Hex(record.text) });
 	}
 
 	/**

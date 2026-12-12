@@ -21,16 +21,12 @@
  * check, refused before the judgment) does not change the digest when the work and the latest run are unchanged.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import type { AccountClaim } from "./completion-account.ts";
 import type { WorkDiff } from "./work-diff.ts";
 
 const OBSERVATION_PREFIX = "OBS-";
-
-function sha256(text: string): string {
-	return createHash("sha256").update(text).digest("hex");
-}
 
 /**
  * Observation id (with and without its `OBS-` prefix) to the digest of what the observation says; a requirement
@@ -45,10 +41,9 @@ function evidenceContentIds(
 	for (const entry of table) {
 		if (!isPlainRecord(entry) || typeof entry.id !== "string") continue;
 		const requirementId = checkRuns.get(entry.id);
-		const contentId =
-			requirementId !== undefined
-				? `C${sha256(JSON.stringify([requirementId, entry.trust, entry.freshness])).slice(0, 16)}`
-				: `E${sha256(JSON.stringify([entry.text, entry.trust, entry.freshness])).slice(0, 16)}`;
+		const isCheck = requirementId !== undefined;
+		const digest = sha256Json([isCheck ? requirementId : entry.text, entry.trust, entry.freshness]);
+		const contentId = `${isCheck ? "C" : "E"}${digest.slice(0, 16)}`;
 		ids.set(entry.id, contentId);
 		if (entry.id.startsWith(OBSERVATION_PREFIX)) ids.set(entry.id.slice(OBSERVATION_PREFIX.length), contentId);
 	}
@@ -79,13 +74,11 @@ export function completionJudgmentDigest(input: {
 	const ids = evidenceContentIds(input.projection, input.checkRuns);
 	const projection = renamed(input.projection, ids) as Record<string, unknown>;
 	const evidence = Array.isArray(projection.evidence) ? distinctSorted(projection.evidence) : [];
-	return sha256(
-		JSON.stringify({
-			projection: { ...projection, evidence },
-			claims: distinctSorted(input.claims.map((claim) => [claim.topic, claim.label, claim.fingerprint])),
-			work: input.work ? sha256(JSON.stringify(input.work)) : null,
-			isBugFix: input.isBugFix,
-			thresholds: input.thresholds,
-		}),
-	).slice(0, 16);
+	return sha256Json({
+		projection: { ...projection, evidence },
+		claims: distinctSorted(input.claims.map((claim) => [claim.topic, claim.label, claim.fingerprint])),
+		work: input.work ? sha256Json(input.work) : null,
+		isBugFix: input.isBugFix,
+		thresholds: input.thresholds,
+	}).slice(0, 16);
 }

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +11,7 @@ export { DEPENDENCY_FORKS };
 export function buildDependencyForkFiles(root, definition) {
 	const archive = resolve(root, definition.archive);
 	const bytes = readFileSync(archive);
-	const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+	const integrity = `sha512-${hash("sha512", bytes, "base64")}`;
 	if (integrity !== definition.integrity) throw new Error(`Dependency source integrity mismatch: ${definition.original}`);
 	const temporary = mkdtempSync(join(tmpdir(), "pi-fork-source-"));
 	try {
@@ -40,7 +40,7 @@ export function buildDependencyForkFiles(root, definition) {
 				if (previous.split(start).length !== 2 || previous.split(end).length !== 2)
 					throw new Error(`Dependency region boundary mismatch: ${definition.original}/${patch.file}`);
 				before = previous.slice(previous.indexOf(start), previous.indexOf(end));
-				if (createHash("sha256").update(before).digest("hex") !== sha256)
+				if (hash("sha256", before) !== sha256)
 					throw new Error(`Dependency region integrity mismatch: ${definition.original}/${patch.file}`);
 			}
 			if (previous === undefined || typeof before !== "string" || !before || previous.split(before).length - 1 !== (patch.count ?? 1))
@@ -59,7 +59,7 @@ export function buildDependencyForkFiles(root, definition) {
 			...(metadata.browser ? { browser: metadata.browser } : {}),
 		};
 		files.set("package.json", Buffer.from(`${JSON.stringify(packageJson, null, "\t")}\n`));
-		const hashes = Object.fromEntries([...files].map(([path, content]) => [path, createHash("sha256").update(content).digest("hex")]));
+		const hashes = Object.fromEntries([...files].map(([path, content]) => [path, hash("sha256", content)]));
 		files.set("PROVENANCE.json", Buffer.from(`${JSON.stringify({
 			upstream: { name: definition.original, version: definition.upstreamVersion, integrity: definition.integrity },
 			advisory: definition.advisory, patchedFiles: [...new Set(patched)], ownedHelpers: definition.helpers,

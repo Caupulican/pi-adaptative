@@ -7,7 +7,13 @@ import { awaitPreflight } from "../preflight.ts";
 import { createNativeTaskDirectoryBackend } from "../tasks/native-task-directory-backend.ts";
 import { createTaskDirectoryValidator } from "../tasks/task-directory-validation.ts";
 
-export const WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS = 10_000;
+const WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS = 10_000;
+
+export function workerPreflightSignal(owner?: AbortSignal, caller?: AbortSignal): AbortSignal {
+	const deadline = AbortSignal.timeout(WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS);
+	if (!owner) return caller ? AbortSignal.any([deadline, caller]) : deadline;
+	return AbortSignal.any(caller ? [owner, deadline, caller] : [owner, deadline]);
+}
 
 /** Fixed nonce used only to ask the directory backend for a comparable workspace identity. */
 const WORKER_SPECIALIST_NAMESPACE_NONCE = "pi-worker-specialist-namespace-v1";
@@ -24,8 +30,7 @@ export class WorkerDirectoryAdmission {
 			...tool,
 			execute: tool.execute.bind(tool),
 			bindInvocation: async (id, args, signal) => {
-				const deadline = AbortSignal.timeout(WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS);
-				await this.validateContext(executionContext, signal ? AbortSignal.any([signal, deadline]) : deadline);
+				await this.validateContext(executionContext, workerPreflightSignal(signal));
 				signal?.throwIfAborted();
 				// A host-supplied backend still owns its executor, context, and lease. Do not replace
 				// them with the native directory metadata or acquire the backend lease twice.

@@ -189,6 +189,48 @@ describe("usage-reset refusal identity", () => {
 		},
 	);
 
+	it("keeps a newer alarm when an older continuation fails after being replaced", async () => {
+		const { resume, messages, deps } = fixture();
+		let rejectOld!: (reason: Error) => void;
+		deps.continueTurn = vi
+			.fn<UsageResetResumeDeps["continueTurn"]>()
+			.mockImplementationOnce(
+				() =>
+					new Promise<boolean>((_, reject) => {
+						rejectOld = reject;
+					}),
+			)
+			.mockResolvedValue(true);
+		const first = messages[0]!;
+		resume.runStopped(first, { ...quota, retryAfterMs: delay });
+		await settleMicrotasks();
+		await vi.advanceTimersByTimeAsync(delay);
+		expect(resume.hasPendingResetFor(first)).toBe(true);
+		const next = { ...first, timestamp: Date.now() };
+		messages.push(next);
+		resume.runStopped(next, { ...quota, retryAfterMs: delay });
+		await settleMicrotasks();
+		rejectOld(new Error("late failure"));
+		await settleMicrotasks();
+		expect(deps.transcript.sessionManager.appendCustomEntry).not.toHaveBeenCalled();
+		expect(resume.hasPendingResetFor(next)).toBe(true);
+		await vi.advanceTimersByTimeAsync(delay);
+		expect(deps.continueTurn).toHaveBeenCalledTimes(2);
+		expect(deps.transcript.sessionManager.appendCustomEntry).toHaveBeenCalledOnce();
+		resume.dispose();
+	});
+
+	it("announces immediate continuation when the live reset passed during settlement", async () => {
+		const { resume, messages, warn } = fixture();
+		resume.runStopped(messages[0]!, { ...quota, retryAfterMs: delay });
+		vi.setSystemTime(now + delay);
+		await settleMicrotasks();
+		expect(warn).toHaveBeenCalledWith(interfaceText().notices.usageReset.sessionContinuesNow());
+		expect(resume.restoreWait(undefined)).toEqual({ until: now + delay, goal: false });
+		expect(warn).toHaveBeenCalledOnce();
+		resume.dispose();
+	});
+
 	it("wakes an exact cloned refusal once", async () => {
 		const { resume, messages, deps } = fixture();
 		resume.runStopped(messages[0]!, { ...quota, retryAfterMs: delay });

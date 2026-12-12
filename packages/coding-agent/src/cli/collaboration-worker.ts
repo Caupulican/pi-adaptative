@@ -6,11 +6,7 @@ import type { CollaborationBackend } from "../core/collaboration/backend.ts";
 import { resolveCollaborationBackend } from "../core/collaboration/backend-resolver.ts";
 import { stopCollaborationAgent } from "../core/collaboration/coordinator.ts";
 import { CollaborationJobStore } from "../core/collaboration/job-store.ts";
-import {
-	type KnowledgeChannelPort,
-	requestTurnKnowledge,
-	turnExpectsKnowledge,
-} from "../core/collaboration/knowledge-delivery.ts";
+import { requestTurnKnowledge, turnExpectsKnowledge } from "../core/collaboration/knowledge-delivery.ts";
 import { memberPeerInvocation } from "../core/collaboration/peer-credential-store.ts";
 import { COLLABORATION_WORK_RUN } from "../core/collaboration/state-directory.ts";
 import { executeCollaborationTurn } from "../core/collaboration/turn-runner.ts";
@@ -49,24 +45,6 @@ function notifyParent(message: { type: string; turnId: string }, onDelivered?: (
 	} catch {
 		// Best effort: an admitted turn is never abandoned because its parent could not be told.
 	}
-}
-
-/** The parent's IPC channel as the knowledge request port; absent when this helper was started without one. */
-function parentKnowledgeChannel(): KnowledgeChannelPort | undefined {
-	if (!process.send || !process.connected) return undefined;
-	return {
-		send: (message, onSent) => {
-			process.send?.(message, onSent);
-		},
-		onMessage: (listener) => {
-			process.on("message", listener);
-			return () => process.off("message", listener);
-		},
-		onClose: (listener) => {
-			process.once("disconnect", listener);
-			return () => process.off("disconnect", listener);
-		},
-	};
 }
 
 /** Internal CLI mode, never a model headless run. Its only model input is an already-admitted turn. */
@@ -132,8 +110,7 @@ export async function runCollaborationWorker(args: readonly string[]): Promise<v
 				// The block is asked from the parent's memory right before the prompt; it is never on disk.
 				...(turnExpectsKnowledge(agent, answer !== null)
 					? {
-							releaseKnowledge: () =>
-								requestTurnKnowledge(parentKnowledgeChannel(), turnId, cancellation.signal),
+							releaseKnowledge: () => requestTurnKnowledge(process, turnId, cancellation.signal),
 						}
 					: {}),
 			},

@@ -5,6 +5,7 @@
  */
 
 import type { AgentMessage } from "../../kernel/index.ts";
+import { awaitWithSignal } from "../preflight.ts";
 import type { ContinuousChatViewCache } from "./continuous-chat-cache.ts";
 import type { ContinuousChatIngestor } from "./continuous-chat-ingest.ts";
 import type { ContinuousChatRuntime, ContinuousChatTurnBoundary } from "./continuous-chat-runtime.ts";
@@ -122,27 +123,6 @@ export interface IcmTurnCoordinatorDeps {
 	started: Promise<void>;
 }
 
-/** The awaited step's result, or the abort that ends a turn's wait for it. */
-function untilAborted<T>(step: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-	if (signal === undefined) return step;
-	return new Promise<T>((resolve, reject) => {
-		const onAbort = (): void => reject(signal.reason);
-		// `step` is always observed, even when the abort already happened: a later failure of it stays handled.
-		if (signal.aborted) onAbort();
-		else signal.addEventListener("abort", onAbort, { once: true });
-		step.then(
-			(value) => {
-				signal.removeEventListener("abort", onAbort);
-				resolve(value);
-			},
-			(error: unknown) => {
-				signal.removeEventListener("abort", onAbort);
-				reject(error);
-			},
-		);
-	});
-}
-
 export class IcmTurnCoordinator {
 	private readonly deps: IcmTurnCoordinatorDeps;
 	private currentPhase: IcmTurnPhase = "idle";
@@ -167,9 +147,9 @@ export class IcmTurnCoordinator {
 		this.setPhase("awaitingPrefix");
 		let boundary: ContinuousChatTurnBoundary;
 		try {
-			await untilAborted(this.deps.started, signal);
-			await untilAborted(this.deps.ingestor.flush(), signal);
-			await untilAborted(this.deps.ingestor.settled(), signal);
+			await awaitWithSignal(this.deps.started, signal);
+			await awaitWithSignal(this.deps.ingestor.flush(), signal);
+			await awaitWithSignal(this.deps.ingestor.settled(), signal);
 			signal?.throwIfAborted();
 			boundary = await this.deps.runtime.reserveTurnBoundary(signal);
 		} catch (error) {

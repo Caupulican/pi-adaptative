@@ -17,7 +17,7 @@ export interface TextInputSelectionHost extends InteractiveSelectionHost {
 	readonly tui: TUI;
 }
 
-export interface ExternalResourceTrustPrompt {
+export interface ResourceChangePrompt {
 	title: string;
 	description: string;
 	acceptDescription: string;
@@ -65,10 +65,7 @@ export function promptForTextInput(
 	});
 }
 
-export function confirmExternalResourceTrust(
-	host: InteractiveSelectionHost,
-	prompt: ExternalResourceTrustPrompt,
-): Promise<boolean> {
+export function confirmResourceChange(host: InteractiveSelectionHost, prompt: ResourceChangePrompt): Promise<boolean> {
 	return showSettledSelection<boolean>(host, false, (settle) => {
 		const words = interfaceText().dialogs.selectionPrompts;
 		const submenu = new SelectSubmenu(

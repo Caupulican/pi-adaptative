@@ -1,7 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
+import { isEnabledSwitch } from "../../kernel/utils/environment-flags.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
 import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
+import { noulProbability } from "../system-one/answer-acceptance.ts";
 import {
 	afterWrapperOptions,
 	collectShellCommandWords,
@@ -79,11 +82,6 @@ const ACQUISITION_REQUEST_QUESTIONS: ReadonlySet<string> = new Set([
 /** A defect this likely is established; a request this unlikely to need the acquisition does not need it. */
 const DEFECT_ESTABLISHED = 0.8;
 const REQUEST_DOES_NOT_NEED = 0.2;
-
-function noulProbability(answer: unknown): number | undefined {
-	const noul = (answer as { noul?: unknown } | undefined)?.noul;
-	return typeof noul === "number" && Number.isFinite(noul) && noul >= 0 && noul <= 1 ? noul : undefined;
-}
 
 export interface ExternalCapabilityAcquisitionGateDeps {
 	decisionEngine?: DecisionEngine;
@@ -175,7 +173,6 @@ const MANAGER_INSTALL_SPECS: ReadonlyMap<
 	["gem", { valueFlags: GEM_VALUE_FLAGS, subcommands: new Set(["install"]) }],
 	["go", { valueFlags: GO_VALUE_FLAGS, subcommands: new Set(["install"]) }],
 ]);
-const TRUTHY_OFFLINE_ENV_VALUES = new Set(["1", "true", "yes", "on"]);
 const REMOTE_SCHEME_RE = /^(?:https?|ftp|ssh|git|git\+(?:ssh|https?|file)):\/\//iu;
 const REMOTE_HOST_PREFIX_RE = /^(?:github|gitlab|bitbucket|gist):/iu;
 const GIT_SUFFIX_RE = /\.git(?:$|[#@])/iu;
@@ -193,28 +190,20 @@ function mergeAssessments(
 	return next;
 }
 
-function isTruthyOfflineEnv(value: string): boolean {
-	return TRUTHY_OFFLINE_ENV_VALUES.has(value.trim().toLowerCase());
+function isRemotePackageSource(value: string): boolean {
+	return (
+		REMOTE_SCHEME_RE.test(value) ||
+		REMOTE_HOST_PREFIX_RE.test(value) ||
+		GIT_SUFFIX_RE.test(value) ||
+		(!LOCAL_OR_REGISTRY_PREFIX_RE.test(value) && GITHUB_SHORTHAND_RE.test(value))
+	);
 }
 
 function isRemotePackageSpecifier(arg: string): boolean {
 	const value = arg.trim();
-	if (!value) return false;
-	if (REMOTE_SCHEME_RE.test(value) || REMOTE_HOST_PREFIX_RE.test(value) || GIT_SUFFIX_RE.test(value)) return true;
-	const atIndex = value.startsWith("@") ? value.indexOf("@", 1) : value.indexOf("@");
-	const target = atIndex >= 0 ? value.slice(atIndex + 1) : "";
-	if (target && (REMOTE_SCHEME_RE.test(target) || REMOTE_HOST_PREFIX_RE.test(target) || GIT_SUFFIX_RE.test(target))) {
-		return true;
-	}
-	if (
-		target &&
-		!target.startsWith("@") &&
-		!LOCAL_OR_REGISTRY_PREFIX_RE.test(target) &&
-		GITHUB_SHORTHAND_RE.test(target)
-	) {
-		return true;
-	}
-	return !value.startsWith("@") && !LOCAL_OR_REGISTRY_PREFIX_RE.test(value) && GITHUB_SHORTHAND_RE.test(value);
+	if (isRemotePackageSource(value)) return true;
+	const at = value.indexOf("@", 1); // Skip a leading npm scope marker.
+	return at >= 0 && isRemotePackageSource(value.slice(at + 1));
 }
 
 function findSubcommandIndex(args: readonly string[], valueFlags: ReadonlySet<string>, start = 0): number {
@@ -352,7 +341,7 @@ function classifySimpleCommand(
 			const assign = ASSIGNMENT_RE.exec(args[start]!);
 			if (!assign) break;
 			if (assign[1]!.toLowerCase() === "npm_config_offline") {
-				segmentOfflineEnv = isTruthyOfflineEnv(assign[2]!);
+				segmentOfflineEnv = isEnabledSwitch(assign[2]!);
 			}
 			start++;
 		}
@@ -410,7 +399,7 @@ function classifySimpleCommand(
 				const assign = ASSIGNMENT_RE.exec(arg);
 				if (assign) {
 					if (assign[1]!.toLowerCase() === "npm_config_offline") {
-						segmentOfflineEnv = isTruthyOfflineEnv(assign[2]!);
+						segmentOfflineEnv = isEnabledSwitch(assign[2]!);
 					}
 					index++;
 					continue;
@@ -707,10 +696,10 @@ export class ExternalCapabilityAcquisitionGate {
 	async evaluateAcquisition(request: AcquisitionRequest): Promise<AcquisitionDecision> {
 		const targetContent = `${request.source} ${request.command ?? ""} ${request.scriptContent ?? ""}`;
 		const digest = request.scriptContent
-			? createHash("sha256").update(request.scriptContent).digest("hex")
+			? sha256Hex(request.scriptContent)
 			: request.command
-				? createHash("sha256").update(request.command).digest("hex")
-				: createHash("sha256").update(request.source).digest("hex");
+				? sha256Hex(request.command)
+				: sha256Hex(request.source);
 
 		const deterministicFindings = this.inspectDeterministic(request, targetContent);
 		const authority = this.authorityNow();

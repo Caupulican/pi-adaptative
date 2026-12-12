@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { AuthorityEnvelope, ProposedAction } from "./authority-envelope.ts";
 import { validateProposedAction } from "./authority-envelope.ts";
 
@@ -52,7 +52,7 @@ export function computeActionDigest(action: ProposedAction): string {
 		destructiveRequested: action.destructiveRequested,
 		costIncurred: action.costIncurred,
 	});
-	return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+	return sha256Hex(payload).slice(0, 16);
 }
 
 export function buildHumanEdgeRequest(input: {

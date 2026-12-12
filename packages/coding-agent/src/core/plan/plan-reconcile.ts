@@ -31,10 +31,15 @@
  * goal requirements no step cites and the root does not own.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Prefix } from "../../kernel/utils/sha256.ts";
 import { isOutcomeFromNewerBuild, type Outcome, type StoredOutcome } from "../delegation/worker-outcome-contract.ts";
 import type { GoalState } from "../goals/goal-state.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import {
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+	type TaskRuntimeProjection,
+	terminalAttemptStatus,
+	terminalTaskStatus,
+} from "../orchestration/task-runtime-state.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";
 import {
 	isCodeSettledJoin,
@@ -52,7 +57,7 @@ import {
 import { planNodeOfTask, planTaskChain } from "./plan-reducer.ts";
 import { voteChecksOf } from "./plan-revision.ts";
 import type { PlanUpdateInput } from "./plan-update.ts";
-import { planNodeReleasable } from "./plan-view.ts";
+import { isPlanNodeSettled, planNodeReleasable } from "./plan-view.ts";
 
 export type ReconcileProjection = Pick<
 	TaskRuntimeProjection,
@@ -116,25 +121,9 @@ const LANE_ACTIONS: ReadonlySet<string> = new Set([
 	"retry_after",
 	"wait_capacity",
 ]);
-const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
-const TERMINAL_ATTEMPT_STATUSES: ReadonlySet<string> = new Set([
-	"completed",
-	"partial",
-	"blocked",
-	"failed",
-	"cancelled",
-	"expired",
-]);
-
 /** A stable number for a set of ids: the same unowned requirements are one update, a changed set a new one. */
 function idSetSequence(ids: readonly string[]): number {
-	return Number.parseInt(
-		createHash("sha256")
-			.update([...ids].sort().join("\n"))
-			.digest("hex")
-			.slice(0, 8),
-		16,
-	);
+	return sha256Prefix([...ids].sort().join("\n"), 4);
 }
 
 function clipDetail(text: string): string {
@@ -210,9 +199,6 @@ function outcomeAction(
 	}
 }
 
-/** The attempt states in which a worker's turn is still open. */
-const OPEN_ATTEMPT_STATUSES: ReadonlySet<string> = new Set(["queued", "leased", "running", "suspended"]);
-
 /**
  * Rule 7: the workers of a closed plan that can be retired now. They are the workers of every task the plan released, for
  * its current steps and for the ones a revision replaced, through each task's successors. A worker with a turn still open
@@ -228,7 +214,7 @@ function workersToRetire(projection: ReconcileProjection, plan: PlanRuntimeState
 				const attempt = projection.attempts[attemptId];
 				if (attempt?.agentId === undefined) continue;
 				workers.add(attempt.agentId);
-				if (OPEN_ATTEMPT_STATUSES.has(attempt.status)) open.add(attempt.agentId);
+				if (NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) open.add(attempt.agentId);
 			}
 		}
 	}
@@ -240,17 +226,11 @@ function workersToRetire(projection: ReconcileProjection, plan: PlanRuntimeState
 		.map((agentId) => ({ kind: "retire_worker", planId, agentId }));
 }
 
-/** Whether a node's settlement is in: an unheld join settled, or an unheld released node settled. */
-function settledNode(plan: PlanRuntimeState, nodeId: string): boolean {
-	const runtime = plan.nodes[nodeId];
-	return runtime !== undefined && !runtime.held && (runtime.join !== undefined || runtime.settled !== undefined);
-}
-
 /** Rule 2: released tasks the plan must stop, with the reason code. */
 function tasksToCancel(projection: ReconcileProjection, plan: PlanRuntimeState, planId: string): PlanAction[] {
 	const live = (taskId: string) => {
 		const status = projection.tasks[taskId]?.task.status;
-		return status !== undefined && !TERMINAL_TASK_STATUSES.has(status);
+		return status !== undefined && !terminalTaskStatus(status);
 	};
 	const actions: PlanAction[] = plan.retired
 		.map((entry) => ({ entry, taskId: currentTaskOf(projection, entry.taskId) }))
@@ -351,15 +331,15 @@ function nodeActions(
 		}
 		if (runtime.held) return;
 		if (isCodeSettledJoin(node.kind)) {
-			const ordered = node.after.every((id) => settledNode(plan, id));
-			if (ordered && (node.join?.members ?? []).some((id) => settledNode(plan, id)))
+			const ordered = node.after.every((id) => isPlanNodeSettled(plan, id));
+			if (ordered && (node.join?.members ?? []).some((id) => isPlanNodeSettled(plan, id)))
 				actions.push({ ...ref, kind: "code_join" });
 			return;
 		}
 		// A step only joins already settled can never change the result (a race or quorum settled without it).
 		const needed =
 			node.id === record.final ||
-			record.nodes.some((other) => planNodeEdges(other).includes(node.id) && !settledNode(plan, other.id));
+			record.nodes.some((other) => planNodeEdges(other).includes(node.id) && !isPlanNodeSettled(plan, other.id));
 		if (releases && needed && planNodeReleasable(projection, plan, record, node)) {
 			const priority = node.kind === "verify" ? 3 : critical.has(node.id) ? 2 : 1;
 			actions.push({ ...ref, kind: "release", priority, order });
@@ -373,7 +353,7 @@ function openPlanUpdates(plan: PlanRuntimeState, record: PlanRecord, goal: GoalS
 	const updates: PlanUpdateIntent[] = [];
 	for (const node of record.nodes) {
 		const runtime = plan.nodes[node.id];
-		if (runtime?.join && node.id !== record.final) {
+		if (runtime?.join && node.id !== record.final && isPlanNodeSettled(plan, node.id)) {
 			updates.push({
 				planId: record.planId,
 				input: { kind: "join", nodeId: node.id, sequence: runtime.join.n, since: runtime.since },
@@ -418,7 +398,7 @@ function openPlanUpdates(plan: PlanRuntimeState, record: PlanRecord, goal: GoalS
  */
 function endedWithoutOutcome(projection: ReconcileProjection, taskId: string): boolean {
 	const task = projection.tasks[taskId];
-	if (!task || task.outcome || !TERMINAL_TASK_STATUSES.has(task.task.status)) return false;
+	if (!task || task.outcome || !terminalTaskStatus(task.task.status)) return false;
 	return Object.values(projection.notifications).some(
 		(notification) =>
 			notification.attemptId !== undefined && projection.attempts[notification.attemptId]?.taskId === taskId,
@@ -427,10 +407,10 @@ function endedWithoutOutcome(projection: ReconcileProjection, taskId: string): b
 
 /** A plan that can no longer move: nothing running, ready, held or decidable, and the final step unsettled. */
 function isStuck(projection: ReconcileProjection, plan: PlanRuntimeState, record: PlanRecord): boolean {
-	if (settledNode(plan, record.final)) return false;
+	if (isPlanNodeSettled(plan, record.final)) return false;
 	return record.nodes.every((node) => {
 		const runtime = plan.nodes[node.id];
-		if (!runtime || runtime.join || runtime.settled) return true;
+		if (!runtime || isPlanNodeSettled(plan, node.id)) return true;
 		if (runtime.held) return false;
 		if (runtime.release) return endedWithoutOutcome(projection, currentTaskOf(projection, runtime.release.taskId));
 		return !planNodeReleasable(projection, plan, record, node);
@@ -443,7 +423,7 @@ function consumedTerminals(projection: ReconcileProjection): string[] {
 	for (const notification of Object.values(projection.notifications)) {
 		if (notification.status !== "pending" || !notification.attemptId) continue;
 		const attempt = projection.attempts[notification.attemptId];
-		if (!attempt || !TERMINAL_ATTEMPT_STATUSES.has(attempt.status)) continue;
+		if (!attempt || !terminalAttemptStatus(attempt.status)) continue;
 		const owner = planNodeOfTask(projection, attempt.taskId);
 		if (!owner) continue;
 		const outcome = projection.tasks[attempt.taskId]?.outcome;
@@ -483,7 +463,7 @@ export function reconcilePlans(projection: ReconcileProjection, goal: GoalState 
 			actions.push({ kind: "close", planId, status: "cancelled", reason });
 			continue;
 		}
-		if (settledNode(plan, record.final)) {
+		if (isPlanNodeSettled(plan, record.final)) {
 			actions.push({ kind: "close", planId, status: "settled", reason: "the final step finished" });
 			continue;
 		}

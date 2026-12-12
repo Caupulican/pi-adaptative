@@ -4,7 +4,7 @@ import type { WorkerResultContract } from "../orchestration/contracts.ts";
 import type { AttemptParentWrite } from "../orchestration/task-runtime-state.ts";
 import { decodeWorkerReceiptReview, type WorkerReceiptReview } from "../orchestration/worker-receipt-publication.ts";
 import {
-	decodeSessionSnapshotPayload,
+	decodeSessionSnapshotValue,
 	getActiveSessionBranchEntries,
 	getSessionSnapshots,
 	isVersionOneSessionSnapshotPayload,
@@ -13,12 +13,7 @@ import {
 	type SessionSnapshotPayload,
 } from "../session-snapshot.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import {
-	cloneWorkerClaimForStorage,
-	isParentReviewRequired,
-	isWorkerClaim,
-	normalizeWorkerClaimForHost,
-} from "./worker-claim.ts";
+import { isParentReviewRequired, normalizeWorkerClaimForHost } from "./worker-claim.ts";
 
 export const WORKER_CLAIM_CUSTOM_TYPE = "worker_claim";
 
@@ -35,8 +30,7 @@ export type WorkerClaimSnapshotPayload = SessionSnapshotPayload<"claim", WorkerC
 const WORKER_CLAIM_SNAPSHOT_CODEC: SessionSnapshotCodec<WorkerClaim, "claim"> = {
 	customType: WORKER_CLAIM_CUSTOM_TYPE,
 	valueKey: "claim",
-	isValue: isWorkerClaim,
-	clone: cloneWorkerClaimForStorage,
+	normalize: normalizeWorkerClaimForHost,
 };
 
 export function appendWorkerClaimSnapshot(
@@ -50,25 +44,19 @@ export function appendWorkerClaimSnapshot(
 ): string {
 	return sessionManager.appendCustomEntry(
 		WORKER_CLAIM_CUSTOM_TYPE,
-		workerClaimSnapshotPayload(claim, request, options),
+		workerClaimSnapshotPayload(normalizeWorkerClaimForHost(claim), request, options),
 	);
 }
 
 /** The snapshot a claim is stored as: normalized for the host, with the parent-review marker its request decides. */
 function workerClaimSnapshotPayload(
-	claim: WorkerClaim,
+	stored: WorkerClaim,
 	request: WorkerRequest | undefined,
 	options: { cwd?: string; receiptReview?: WorkerReceiptReview; parentWriteId?: string } | undefined,
 ): WorkerClaimSnapshotPayload {
-	const normalizedClaim = normalizeWorkerClaimForHost(claim);
-	const stored = cloneWorkerClaimForStorage(normalizedClaim);
-	// Stamp the parent-review marker here by re-running the SAME gate
-	// (validateWorkerClaim, via isParentReviewRequired) that originally decided
-	// ask-user/parent_review_required, so the marker can never drift from the gate's own verdict.
-	// Only computable when `request` is available; externally managed lanes leave the field unset —
-	// "unknown", never falsely "false".
+	// A missing request leaves the review decision unknown.
 	if (request) {
-		stored.parentReviewRequired = isParentReviewRequired({ request, claim: normalizedClaim, cwd: options?.cwd });
+		stored.parentReviewRequired = isParentReviewRequired({ request, claim: stored, cwd: options?.cwd });
 	}
 	return {
 		version: 1,
@@ -94,9 +82,9 @@ export function readWorkerClaimSnapshotForAttempt(
 	const newestFirst = Object.values(pendingWrites ?? {}).sort((left, right) => right.sequence - left.sequence);
 	for (const write of newestFirst) {
 		const body = write.body;
-		if (body.kind !== "worker_claim" || !isWorkerClaim(body.claim)) continue;
-		const claim = body.claim as unknown as WorkerClaim;
-		if (claim.requestId !== requestId || claim.terminalAttemptId !== attemptId) continue;
+		if (body.kind !== "worker_claim") continue;
+		const claim = decodeSessionSnapshotValue(body.claim, WORKER_CLAIM_SNAPSHOT_CODEC);
+		if (!claim || claim.requestId !== requestId || claim.terminalAttemptId !== attemptId) continue;
 		const request = body.request;
 		return workerClaimSnapshotPayload(
 			claim,
@@ -148,7 +136,7 @@ function latestWorkerClaimSnapshot(
 		if (entry.type !== "custom" || entry.customType !== WORKER_CLAIM_CUSTOM_TYPE) continue;
 		const payload = entry.data;
 		if (!isVersionOneSessionSnapshotPayload(payload)) continue;
-		const claim = decodeSessionSnapshotPayload(payload, WORKER_CLAIM_SNAPSHOT_CODEC);
+		const claim = decodeSessionSnapshotValue(payload.claim, WORKER_CLAIM_SNAPSHOT_CODEC);
 		if (!claim || !matches(claim)) continue;
 		const request = payload.request;
 		const receiptReview = decodeWorkerReceiptReview(payload.receiptReview);

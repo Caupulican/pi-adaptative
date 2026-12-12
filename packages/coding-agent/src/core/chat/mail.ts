@@ -5,10 +5,12 @@
  * with an HMAC over the message, and the recipient finds it verified only when that proof checks against its own secret.
  */
 
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { InboxEntry, InboxEnvelope, InboxJson } from "../messaging/inbox.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import { MAX_REPLY_HOPS } from "./constants.ts";
-import { isPeerText, isRecord } from "./peer.ts";
+import { isPeerText } from "./peer.ts";
 import type { PeerRecord } from "./state.ts";
 
 const MAIL_VERSION = 1;
@@ -32,13 +34,13 @@ export interface SealMailInput {
 }
 
 export function sealMail(input: SealMailInput): InboxEnvelope {
-	const bodyDigest = createHash("sha256").update(input.body).digest("hex");
+	const bodyDigest = sha256Hex(input.body);
 	const metadata: unknown = input.metadata === undefined ? undefined : JSON.parse(JSON.stringify(input.metadata));
 	return {
 		v: MAIL_VERSION,
 		name: input.sender.name,
 		hops: input.hops,
-		...(isRecord(metadata) ? { metadata: metadata as { [key: string]: InboxJson } } : {}),
+		...(isRecordObject(metadata) ? { metadata: metadata as { [key: string]: InboxJson } } : {}),
 		...(input.secret
 			? { proof: mailProof(input.secret, input.sender.id, input.recipient, input.id, bodyDigest) }
 			: {}),
@@ -69,7 +71,7 @@ export function openMail(entry: InboxEntry, recipient: string, secret: string | 
 	return {
 		from: { id: entry.sender, name, address: `local:${entry.sender}`, scope: "local", verified },
 		hops,
-		...(isRecord(metadata) ? { metadata } : {}),
+		...(isRecordObject(metadata) ? { metadata } : {}),
 		queuedAt: entry.createdAt,
 	};
 }

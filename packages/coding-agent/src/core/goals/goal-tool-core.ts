@@ -1,6 +1,8 @@
-import { createHash } from "node:crypto";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { type BackgroundToolTaskRef, collectCitedRunningToolTaskIds } from "../background-tool-task-controller.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
+import type { VerificationObligationTracker } from "../../kernel/verification-obligations.ts";
+import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
+import { collectCitedToolTasks } from "../background-tool-task-views.ts";
 import { MAX_ORCHESTRATION_ACCEPTANCE_CRITERIA as MAX_GOAL_REQUIREMENTS } from "../orchestration/contracts.ts";
 import { taskStepReferencesRequirement } from "../tasks/task-projection.ts";
 import {
@@ -13,6 +15,7 @@ import {
 } from "./goal-acceptance.ts";
 import { hasCurrentCorrectedOutcomeProof } from "./goal-correction-proof.ts";
 import { goalEvidenceHasRoom, MAX_GOAL_EVIDENCE } from "./goal-evidence-ledger.ts";
+import { currentExecutorRefusal } from "./goal-executor-refusal.ts";
 import { formatGoalRecord, projectGoalRecord } from "./goal-record.ts";
 import { type GoalActionRefusal, refuseGoalAction } from "./goal-refusal.ts";
 import {
@@ -25,19 +28,19 @@ import {
 	isGoalExecutionActive,
 	isGoalUnfinishedStatus,
 	isTrustedGoalEvidence,
+	MAX_GOAL_ID_LENGTH,
 	MAX_GOAL_OBJECTIVE_LENGTH,
 	type RequirementCheck,
 } from "./goal-state.ts";
-import { currentExecutorRefusal, unmetRequirementDependencies } from "./requirement-dependencies.ts";
+import { unmetRequirementDependencies } from "./requirement-dependencies.ts";
 import { currentGoalRequirements } from "./requirement-proof.ts";
 
 /** Stable host identity shared by incremental requirements and atomic goal construction. */
 export function goalRequirementId(text: string, dependencies: readonly string[] = []): string {
 	const value = { text: text.trim(), dependencies: dependencies.map((id) => id.trim()).sort() };
-	return `req-${createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16)}`;
+	return `req-${sha256Json(value).slice(0, 16)}`;
 }
 
-const MAX_GOAL_ID_LENGTH = 128;
 const MAX_GOAL_LEDGER_TEXT_LENGTH = 4_000;
 const MAX_GOAL_URI_LENGTH = 4_096;
 const MIN_AGENT_BLOCK_STALL_TURNS = 3;
@@ -149,6 +152,7 @@ export interface ApplyGoalActionOptions {
 	openTaskSteps?: readonly OpenTaskStepRef[];
 	/** Live background tool_task records used to gate goal-owned work and re-check tool evidence. */
 	backgroundToolTasks?: readonly BackgroundToolTaskRef[];
+	verificationTracker?: Pick<VerificationObligationTracker, "isBackgroundResultSuperseded">;
 	/** Active ICM pipeline run; agent complete refuses while any active run remains. */
 	activePipeline?: { runId: string; pipelineName: string; goalId?: string; status: string };
 	/** Queued/running worker lanes owned by this goal or bound to one of its requirements. */
@@ -246,20 +250,10 @@ export function formatGoalEvidenceCatalog(
 }
 
 export function formatGoalRecoveryCatalogs(state: GoalState, maxChars = MAX_GOAL_RECOVERY_EVIDENCE_CHARS): string {
-	const reqEntries = state.requirements.map((requirement) => `${requirement.id} (${requirement.status})`);
-	const evEntries = state.evidence.map((evidence) => evidence.id);
 	const reqBudget = Math.max(24, Math.floor((maxChars - 1) / 2));
-	const requirements = formatBoundedCatalog("Requirements", reqEntries, reqBudget);
-	const evidence = formatBoundedCatalog("Evidence", evEntries, Math.max(24, maxChars - 1 - requirements.length));
+	const requirements = formatGoalRequirementCatalog(state, reqBudget);
+	const evidence = formatGoalEvidenceCatalog(state, Math.max(24, maxChars - 1 - requirements.length));
 	return `${requirements}\n${evidence}`;
-}
-
-function liveRequirementCatalog(state: GoalState): string {
-	return formatGoalRequirementCatalog(state);
-}
-
-function liveEvidenceCatalog(state: GoalState): string {
-	return formatGoalEvidenceCatalog(state);
 }
 
 export function nextRequirementToSatisfy(state: GoalState, requireProof: boolean) {
@@ -449,12 +443,12 @@ function toGoalEvent(
 			if (!id) {
 				return {
 					ok: false,
-					error: `satisfy_requirement requires a non-empty requirementId. ${liveRequirementCatalog(state)}`,
+					error: `satisfy_requirement requires a non-empty requirementId. ${formatGoalRequirementCatalog(state)}`,
 				};
 			}
 			const requirement = state.requirements.find((candidate) => candidate.id === id);
 			if (!requirement) {
-				return { ok: false, error: `Unknown requirement '${id}'. ${liveRequirementCatalog(state)}` };
+				return { ok: false, error: `Unknown requirement '${id}'. ${formatGoalRequirementCatalog(state)}` };
 			}
 			const requireVerified = options?.requireVerifiedEvidenceForCompletion !== false;
 			let evidenceIds = action.evidenceIds ?? [];
@@ -462,7 +456,7 @@ function toGoalEvent(
 				if (!evidenceExists(state, evidenceId)) {
 					return {
 						ok: false,
-						error: `Unknown evidence '${evidenceId}'. Record it with action 'add_evidence' first. ${liveEvidenceCatalog(state)}`,
+						error: `Unknown evidence '${evidenceId}'. Record it with action 'add_evidence' first. ${formatGoalEvidenceCatalog(state)}`,
 					};
 				}
 			}
@@ -618,10 +612,14 @@ function toGoalEvent(
 				blockers.push(
 					`Cannot complete goal: open task_steps work remains (${openStepIds.join(", ")}). Complete or explicitly cancel those steps first.`,
 				);
-			const pendingToolTasks = findBlockingToolTasks(state, options?.backgroundToolTasks);
-			if (pendingToolTasks.length > 0)
+			const { running, unreadFailures } = findBlockingToolTasks(state, options);
+			if (running.length > 0)
 				blockers.push(
-					`Cannot complete goal: goal-owned or cited tool_task(s) are still running (${pendingToolTasks.join(", ")}). Wait once via tool_task, then record the terminal result.`,
+					`Cannot complete goal: goal-owned or cited tool_task(s) are still running (${running.join(", ")}). Wait once via tool_task, then record the terminal result.`,
+				);
+			if (unreadFailures.length > 0)
+				blockers.push(
+					`Cannot complete goal: failed verification awaits delivery (${unreadFailures.join(", ")}). Read the result with tool_task wait before retrying completion.`,
 				);
 			const activePipeline = options?.activePipeline;
 			if (activePipeline?.status === "active")
@@ -718,22 +716,28 @@ function findOpenTaskStepIds(openTaskSteps: readonly OpenTaskStepRef[] | undefin
 	return openTaskSteps?.map((step) => step.id) ?? [];
 }
 
-function findBlockingToolTasks(
-	state: GoalState,
-	backgroundToolTasks: readonly BackgroundToolTaskRef[] | undefined,
-): string[] {
-	if (!backgroundToolTasks || backgroundToolTasks.length === 0) return [];
-	const pending = new Set<string>();
-	for (const task of backgroundToolTasks) {
-		if (task.goalId === state.goalId && task.status === "running") pending.add(task.taskId);
-	}
+function findBlockingToolTasks(state: GoalState, options?: ApplyGoalActionOptions) {
+	const tasks = options?.backgroundToolTasks ?? [];
+	const running: string[] = [];
+	const unreadFailures: string[] = [];
+	if (tasks.length === 0) return { running, unreadFailures };
 	const citedUris = state.evidence.flatMap((evidence) =>
-		evidence.kind === "tool" && evidence.uri ? [evidence.uri] : [],
+		(evidence.kind === "tool" || evidence.kind === "test") && evidence.uri ? [evidence.uri] : [],
 	);
-	for (const taskId of collectCitedRunningToolTaskIds({ records: backgroundToolTasks, uris: citedUris })) {
-		pending.add(taskId);
+	const cited = collectCitedToolTasks(tasks, citedUris);
+	for (const task of tasks) {
+		if (task.goalId !== state.goalId && !cited.has(task)) continue;
+		if (task.status === "running") running.push(task.taskId);
+		// A wait can mark a record observed before its result reaches the transcript.
+		else if (
+			task.terminalDelivery === "pending" &&
+			task.piVerification?.status === "failed" &&
+			(task.piVerification.originTaskId !== task.taskId ||
+				!options?.verificationTracker?.isBackgroundResultSuperseded(task.piVerification.id, task.taskId))
+		)
+			unreadFailures.push(task.taskId);
 	}
-	return [...pending];
+	return { running, unreadFailures };
 }
 
 /**

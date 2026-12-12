@@ -59,6 +59,7 @@ export class RpcClient {
 	private process: ChildProcess | null = null;
 	private stopReadingStdout: (() => void) | null = null;
 	private eventListeners: RpcEventListener[] = [];
+	private readonly pendingTurns = new Set<(error: Error) => void>();
 	private pendingRequests: Map<string, { resolve: (response: RpcResponse) => void; reject: (error: Error) => void }> =
 		new Map();
 	private requestId = 0;
@@ -153,10 +154,8 @@ export class RpcClient {
 		this.stopReadingStdout?.();
 		this.stopReadingStdout = null;
 		this.rejectPendingRequests(new Error("RPC client stopped"));
-		const terminationController = new AbortController();
-		terminationController.abort();
 		await waitForChildProcessWithTermination(childProcess, {
-			signal: terminationController.signal,
+			signal: AbortSignal.abort(),
 			killGraceMs: 1_000,
 		});
 
@@ -463,56 +462,46 @@ export class RpcClient {
 	// Helpers
 	// =========================================================================
 
-	/**
-	 * Wait for agent to become idle (no streaming).
-	 * Resolves when agent_end event is received.
-	 */
+	/** Subscribe before sending, and release the collector even if the prompt is refused. */
+	private async untilAgentEnd<T extends AgentEvent[] | undefined>(
+		events: T,
+		timeout: number,
+		send?: () => Promise<void>,
+	): Promise<T> {
+		if (this.exitError) throw this.exitError;
+		const end = Promise.withResolvers<void>();
+		this.pendingTurns.add(end.reject);
+		const timer = setTimeout(() => {
+			const action = events ? "collecting events" : "waiting for agent to become idle";
+			end.reject(new Error(`Timeout ${action}. Stderr: ${this.stderr}`));
+		}, timeout);
+		const unsubscribe = this.onEvent((event) => {
+			events?.push(event);
+			if (event.type === "agent_end") {
+				unsubscribe();
+				end.resolve();
+			}
+		});
+		try {
+			await Promise.all([end.promise, send?.()]);
+			return events;
+		} finally {
+			clearTimeout(timer);
+			unsubscribe();
+			this.pendingTurns.delete(end.reject);
+		}
+	}
+
 	waitForIdle(timeout = 60000): Promise<void> {
-		return new Promise((resolve, reject) => {
-			const timer = setTimeout(() => {
-				unsubscribe();
-				reject(new Error(`Timeout waiting for agent to become idle. Stderr: ${this.stderr}`));
-			}, timeout);
-
-			const unsubscribe = this.onEvent((event) => {
-				if (event.type === "agent_end") {
-					clearTimeout(timer);
-					unsubscribe();
-					resolve();
-				}
-			});
-		});
+		return this.untilAgentEnd(undefined, timeout);
 	}
 
-	/**
-	 * Collect events until agent becomes idle.
-	 */
 	collectEvents(timeout = 60000): Promise<AgentEvent[]> {
-		return new Promise((resolve, reject) => {
-			const events: AgentEvent[] = [];
-			const timer = setTimeout(() => {
-				unsubscribe();
-				reject(new Error(`Timeout collecting events. Stderr: ${this.stderr}`));
-			}, timeout);
-
-			const unsubscribe = this.onEvent((event) => {
-				events.push(event);
-				if (event.type === "agent_end") {
-					clearTimeout(timer);
-					unsubscribe();
-					resolve(events);
-				}
-			});
-		});
+		return this.untilAgentEnd([], timeout);
 	}
 
-	/**
-	 * Send prompt and wait for completion, returning all events.
-	 */
-	async promptAndWait(message: string, images?: ImageContent[], timeout = 60000): Promise<AgentEvent[]> {
-		const eventsPromise = this.collectEvents(timeout);
-		await this.prompt(message, images);
-		return eventsPromise;
+	promptAndWait(message: string, images?: ImageContent[], timeout = 60000): Promise<AgentEvent[]> {
+		return this.untilAgentEnd([], timeout, () => this.prompt(message, images));
 	}
 
 	// =========================================================================
@@ -553,6 +542,7 @@ export class RpcClient {
 			pending.reject(error);
 		}
 		this.pendingRequests.clear();
+		for (const reject of this.pendingTurns) reject(error);
 	}
 
 	private async send(command: RpcCommandBody): Promise<RpcResponse> {

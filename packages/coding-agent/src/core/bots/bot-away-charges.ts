@@ -17,18 +17,26 @@
  * whose set-asides do not list, is read as unreadable (`readBotAwayCharges`): spend that cannot be read is no room.
  */
 
-import { readdirSync, readFileSync, renameSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import type { Usage } from "@caupulican/pi-ai";
 import { botAwayChargesFile } from "../agent-paths.ts";
 import { isUsage } from "../cost/session-usage.ts";
 import { usageReach } from "../cost/usage-delta.ts";
+import type { InterfaceText } from "../language/interface-text.ts";
 import {
 	awayDayAllowanceUntil,
 	ROUTINE_AWAY_SPEND_WINDOW_MS,
 	type RoutineAwayCharge,
 } from "../routines/routine-away-spend.ts";
-import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import {
+	isMissingFileError,
+	readDirectoryNamesIfPresentSync,
+	setAsideUnreadableSync,
+	unreadableFilePrefix,
+	withFileLockSync,
+	writeFileAtomicSync,
+} from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import type { BotChargesHeld } from "./bot-charges-held.ts";
 import { errorText } from "./bot-error-text.ts";
@@ -125,17 +133,16 @@ export interface BotAwayChargesSetAside {
 	readonly until: number;
 }
 
-/** The name prefix of the record file's set-asides; the time it was set aside follows it. */
-function setAsidePrefix(file: string): string {
-	return `${basename(file)}.unreadable-`;
+export function botAwayChargeWarning(text: InterfaceText, record: BotAwayChargesSetAside): string {
+	const until = text.reports.formats.dateTime(new Date(record.until).toISOString());
+	return text.botTeam.botAwayChargesSetAside(record.file, record.to, record.reason, until);
 }
 
 /** Sets the file aside when it does not parse now (called under its lock); undefined when it parses or is gone. */
 function setAsideMalformed(file: string, at: number): BotAwayChargesSetAside | undefined {
 	const read = readRecords(file);
 	if (!("unreadable" in read) || !read.malformed) return undefined;
-	const to = join(dirname(file), `${setAsidePrefix(file)}${at}`);
-	renameSync(file, to);
+	const to = setAsideUnreadableSync(file, at);
 	return { file, to, reason: read.unreadable, until: at + ROUTINE_AWAY_SPEND_WINDOW_MS };
 }
 
@@ -145,14 +152,8 @@ function setAsideMalformed(file: string, at: number): BotAwayChargesSetAside | u
  * Throws when the directory does not list.
  */
 function setAsideTimes(file: string): number[] {
-	let names: string[];
-	try {
-		names = readdirSync(dirname(file));
-	} catch (error) {
-		if (isMissingFileError(error)) return [];
-		throw error;
-	}
-	const prefix = setAsidePrefix(file);
+	const names = readDirectoryNamesIfPresentSync(dirname(file));
+	const prefix = unreadableFilePrefix(basename(file));
 	return names.flatMap((name) => {
 		const time = name.startsWith(prefix) ? name.slice(prefix.length) : "";
 		return /^\d+$/.test(time) ? [Number(time)] : [];

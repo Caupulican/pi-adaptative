@@ -15,10 +15,10 @@
  * project, so a repeated look reads only what is new ({@link KnowledgeOriginLookJournal}). It is created the same way,
  * it changes no schema version, and what it holds is not owner evidence either.
  */
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
-import { MAX_KNOWLEDGE_NAME_CHARS, MAX_KNOWLEDGE_TEXT_CHARS } from "./knowledge-record.ts";
+import { knowledgePrefixEnd, MAX_KNOWLEDGE_NAME_CHARS, MAX_KNOWLEDGE_TEXT_CHARS } from "./knowledge-record.ts";
 
 export const KNOWLEDGE_PROPOSAL_SCHEMA = `CREATE TABLE IF NOT EXISTS knowledge_proposals (
  id TEXT PRIMARY KEY, project TEXT NOT NULL, kind TEXT NOT NULL, origin TEXT NOT NULL,
@@ -83,29 +83,23 @@ function normalized(text: string): string {
 }
 
 export function knowledgeProposalId(project: string, kind: string, text: string): string {
-	return createHash("sha256")
-		.update(JSON.stringify([project, kind, normalized(text)]))
-		.digest("hex");
+	return sha256Json([project, kind, normalized(text)]);
 }
 
-function requireText(value: unknown, max: number, what: string): string {
+function requireText(value: unknown, max: number, what: string, kind: "proposal" | "origin look" = "proposal"): string {
 	if (typeof value !== "string" || !value.trim() || value.length > max || value.includes("\0"))
-		throw new TypeError(`Invalid proposal ${what}`);
-	if (hasMaskableSecretText(value)) throw new TypeError(`A proposal ${what} must not contain secrets`);
+		throw new TypeError(`Invalid ${kind} ${what}`);
+	if (hasMaskableSecretText(value))
+		throw new TypeError(`${kind === "proposal" ? "A proposal" : "An origin look"} ${what} must not contain secrets`);
 	return value;
 }
 
 function validated(offer: KnowledgeProposalOffer): KnowledgeProposalOffer {
-	if (
-		typeof offer.project !== "string" ||
-		offer.project.length > MAX_KNOWLEDGE_NAME_CHARS ||
-		offer.project.includes("\0")
-	)
-		throw new TypeError("Invalid proposal project");
+	const project = requireProject(offer.project, "proposal");
 	if (!Array.isArray(offer.evidence) || offer.evidence.length > MAX_PROPOSAL_EVIDENCE)
 		throw new TypeError(`A proposal carries at most ${MAX_PROPOSAL_EVIDENCE} evidence entries`);
 	return {
-		project: offer.project,
+		project,
 		kind: requireText(offer.kind, MAX_KNOWLEDGE_NAME_CHARS, "kind"),
 		origin: requireText(offer.origin, MAX_ORIGIN_CHARS, "origin"),
 		subject: requireText(offer.subject, MAX_KNOWLEDGE_NAME_CHARS, "subject"),
@@ -208,11 +202,10 @@ export class KnowledgeProposalJournal {
 
 	/** Proposals of this project or global, in any status, whose id starts with `prefix`; two at most, so ambiguity shows. */
 	resolve(project: string, prefix: string): KnowledgeProposal[] {
-		if (!/^[a-f0-9]{8,64}$/.test(prefix)) throw new TypeError("Invalid proposal identity prefix");
-		// Hex identities sort below "g", so this range is exactly the identities that start with the prefix.
+		const end = knowledgePrefixEnd(prefix, "proposal");
 		return this.db
 			.prepare("SELECT * FROM knowledge_proposals WHERE id>=? AND id<? AND project IN('',?) ORDER BY id LIMIT 2")
-			.all(prefix, `${prefix}g`, project)
+			.all(prefix, end, project)
 			.map(decode);
 	}
 
@@ -245,18 +238,10 @@ export interface KnowledgeOriginLook {
 }
 
 /** A project key of a look: any bounded text, empty for a global look, exactly as a proposal's project. */
-function lookProject(project: unknown): string {
+function requireProject(project: unknown, kind: "origin look" | "proposal"): string {
 	if (typeof project !== "string" || project.length > MAX_KNOWLEDGE_NAME_CHARS || project.includes("\0"))
-		throw new TypeError("Invalid origin look project");
+		throw new TypeError(`Invalid ${kind} project`);
 	return project;
-}
-
-/** A bounded, non-empty, secret-free text field of a look; nothing here interprets its content. */
-function lookText(value: unknown, max: number, what: string): string {
-	if (typeof value !== "string" || !value.trim() || value.length > max || value.includes("\0"))
-		throw new TypeError(`Invalid origin look ${what}`);
-	if (hasMaskableSecretText(value)) throw new TypeError(`An origin look ${what} must not contain secrets`);
-	return value;
 }
 
 /**
@@ -277,7 +262,7 @@ export class KnowledgeOriginLookJournal {
 	last(project: string, origin: string): KnowledgeOriginLook | undefined {
 		const row = this.db
 			.prepare("SELECT cursor,recorded_at FROM knowledge_origin_looks WHERE project=? AND origin=?")
-			.get(lookProject(project), lookText(origin, MAX_ORIGIN_CHARS, "origin"));
+			.get(requireProject(project, "origin look"), requireText(origin, MAX_ORIGIN_CHARS, "origin", "origin look"));
 		if (row === undefined) return undefined;
 		if (typeof row.cursor !== "string" || typeof row.recorded_at !== "string")
 			throw new Error("Invalid origin look row");
@@ -287,12 +272,17 @@ export class KnowledgeOriginLookJournal {
 	/** Records a look, replacing this project's previous one for this origin. */
 	record(project: string, origin: string, cursor: string): KnowledgeOriginLook {
 		const look = {
-			cursor: lookText(cursor, MAX_ORIGIN_LOOK_CURSOR_CHARS, "cursor"),
+			cursor: requireText(cursor, MAX_ORIGIN_LOOK_CURSOR_CHARS, "cursor", "origin look"),
 			recordedAt: new Date(this.now()).toISOString(),
 		};
 		this.db
 			.prepare("INSERT OR REPLACE INTO knowledge_origin_looks(project,origin,cursor,recorded_at) VALUES(?,?,?,?)")
-			.run(lookProject(project), lookText(origin, MAX_ORIGIN_CHARS, "origin"), look.cursor, look.recordedAt);
+			.run(
+				requireProject(project, "origin look"),
+				requireText(origin, MAX_ORIGIN_CHARS, "origin", "origin look"),
+				look.cursor,
+				look.recordedAt,
+			);
 		return look;
 	}
 }

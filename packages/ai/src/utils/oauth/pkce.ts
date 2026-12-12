@@ -14,20 +14,17 @@ export function base64urlEncode(bytes: Uint8Array): string {
 	return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 }
 
+export function randomOAuthValue(bytes = 32): string {
+	return base64urlEncode(crypto.getRandomValues(new Uint8Array(bytes)));
+}
+
 /**
  * Generate PKCE code verifier and challenge.
  * Uses Web Crypto API for cross-platform compatibility.
  */
 export async function generatePKCE(): Promise<{ verifier: string; challenge: string }> {
-	// Generate random verifier
-	const verifierBytes = new Uint8Array(32);
-	crypto.getRandomValues(verifierBytes);
-	const verifier = base64urlEncode(verifierBytes);
-
-	// Compute SHA-256 challenge
-	const encoder = new TextEncoder();
-	const data = encoder.encode(verifier);
-	const hashBuffer = await crypto.subtle.digest("SHA-256", data);
+	const verifier = randomOAuthValue();
+	const hashBuffer = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
 	const challenge = base64urlEncode(new Uint8Array(hashBuffer));
 
 	return { verifier, challenge };

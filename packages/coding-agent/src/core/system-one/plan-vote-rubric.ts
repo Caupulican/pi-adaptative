@@ -11,13 +11,11 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { WorkerReportChange } from "../autonomy/contracts.ts";
 import { readNoul } from "../decision/noul.ts";
 import { RUBRIC_FAIL_MASS, RUBRIC_MEET_MASS, scoreBoundaryMass } from "../decision/thresholds.ts";
 import { OUTCOME_LIMITS, type Outcome } from "../delegation/worker-outcome-contract.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { currentTaskOf } from "../orchestration/task-successor.ts";
-import { clipBytes, type PacketReport, type ResultPacket, resultPacket } from "../plan/plan-evidence.ts";
+import { clipBytes, type PacketReport, planStepEvidence } from "../plan/plan-evidence.ts";
 import type { PlanNodeSpec, PlanRecord, PlanRuntimeState } from "../plan/plan-graph.ts";
 import {
 	type CandidateReading,
@@ -80,31 +78,7 @@ export function rubricProgram(criteria: readonly string[]) {
 }
 
 /** One candidate's evidence: its result packet and the changes its claim report states. */
-export interface VoteCandidateEvidence {
-	readonly memberId: string;
-	readonly packet: ResultPacket;
-	readonly changes: readonly WorkerReportChange[];
-}
-
-/**
- * A candidate's evidence as the rubric reads it: its result packet, and the changes its claim report states (of the attempt
- * the step settled on).
- */
-export function voteEvidence(
-	snapshot: TaskRuntimeProjection,
-	plan: PlanRuntimeState,
-	candidate: { readonly nodeId: string; readonly outcome: Outcome },
-	reportOf: PacketReport,
-): VoteCandidateEvidence {
-	const release = plan.nodes[candidate.nodeId]?.release;
-	const taskId = release ? currentTaskOf(snapshot, release.taskId) : undefined;
-	const report = taskId === undefined ? undefined : reportOf(taskId, candidate.outcome.attempts.at(-1)?.attemptId);
-	return {
-		memberId: candidate.nodeId,
-		packet: resultPacket(candidate.nodeId, candidate.outcome, report),
-		changes: report?.changes ?? [],
-	};
-}
+export type VoteCandidateEvidence = ReturnType<typeof planStepEvidence>;
 
 /** One candidate's reading, with the answered request it came from (undefined when the request was unanswered). */
 export interface RubricJudgment {
@@ -221,7 +195,9 @@ export async function judgeVoteStep(
 	const pre = decideVote(facts, undefined);
 	const candidates =
 		engine && pre.kind === "V0_unjudged"
-			? input.candidates.map((candidate) => voteEvidence(input.snapshot, input.plan, candidate, input.reportOf))
+			? input.candidates.map(({ nodeId, outcome }) =>
+					planStepEvidence(input.snapshot, input.plan, nodeId, outcome, input.reportOf),
+				)
 			: [];
 	const judgments = await judgeCandidates(engine, facts.criteria, candidates, { signal: input.signal });
 	const readings = judgments?.map((judgment) => judgment.reading);

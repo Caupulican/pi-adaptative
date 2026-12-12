@@ -4,7 +4,7 @@
  * to no one, so the bot is then opened here, which takes the inbox first (this message included); a refusal of that open
  * takes the message back and is the send's own, unless the host opens the session again later (`openLater`: a cause that
  * passes on its own, not past its cap): the message then waits, and unless another host took the bot meanwhile the owner
- * is told why, by the sender when it shows the result's `waitsFor` (`showsWaits`), else by the host (`sentWaits`).
+ * is told why, by the sender when it shows the result's `waitsFor` (`showsWaits`), else by the host (`waitsForOpen`).
  */
 
 import type {
@@ -44,9 +44,9 @@ export interface BotInboxSendPorts {
 	open(agentId: string): Promise<unknown>;
 	/**
 	 * The host's owed work: whether a failed open is asked again after a backoff (`openLater`), and why the message waits
-	 * when it is, told to the owner by the sender or the host (`sentWaits`).
+	 * when it is, told to the owner by the sender or the host (`waitsForOpen`).
 	 */
-	readonly owed: Pick<BotOwedWork, "openLater" | "sentWaits">;
+	readonly owed: Pick<BotOwedWork, "openLater" | "waitsForOpen">;
 }
 
 /**
@@ -128,7 +128,7 @@ export async function sendToBotHost(
 			if (later && !host)
 				waitsFor = interfaceText().botTeam.botWordsWaitForOpen(
 					agentId,
-					ports.owed.sentWaits(agentId, error, showsWaits),
+					ports.owed.waitsForOpen(agentId, error, showsWaits),
 				);
 		}
 	}

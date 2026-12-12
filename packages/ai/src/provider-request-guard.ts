@@ -407,9 +407,7 @@ export function dispatchGuardedProviderRequest<
 		const stream = new AssistantMessageEventStream();
 		const output = createAssistantMessage(model);
 		Object.defineProperty(output, "cause", { value: error, enumerable: false });
-		terminateAssistantStreamWithError(stream, output, options?.signal, error, {
-			formatError: (failure) => (failure instanceof Error ? failure.message : String(failure)),
-		});
+		terminateAssistantStreamWithError(stream, output, options?.signal, error);
 		return stream;
 	}
 	if (handoff === "provider" && providerOptions) {

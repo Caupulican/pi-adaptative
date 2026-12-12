@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { dirname, isAbsolute, relative, sep } from "node:path";
+import { dirname, isAbsolute, relative } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { isRelativeContained, isRelativeLabel } from "../../kernel/utils/paths.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import {
 	type EscalationPinnedAuthority,
 	type FleetDispatch,
@@ -11,6 +12,7 @@ import {
 } from "../fleet/fleet-types.ts";
 import { currentRequirementCheckEvidence, requirementKey } from "../goals/goal-acceptance.ts";
 import type { GoalState } from "../goals/goal-state.ts";
+import { currentHostCheckRequirement } from "../goals/prove-requirement-checks.ts";
 import type { HostRequirementChecks } from "../goals/session-requirement-check.ts";
 import { currentWorkerRequirementAttempt } from "../goals/worker-requirement-evidence.ts";
 import { sameGoalExecution } from "../objective-execution/current-objective-execution.ts";
@@ -90,20 +92,15 @@ export function placementOf(
 	if (lane.isLane) {
 		if (!lane.root) return undefined;
 		const workspace = relative(lane.root, cwd) || ".";
-		if (workspace === ".." || workspace.startsWith(`..${sep}`) || isAbsolute(workspace)) return undefined;
+		if (!isRelativeContained(workspace)) return undefined;
 		return { location: "lane", isolation: "worktree", laneWorkspace: workspace, workspaceFocused };
 	}
-	const inside = relative(sessionCwd, cwd);
-	if (inside === "") return { location: ".", isolation: "shared", workspaceFocused };
+	const inside = relative(sessionCwd, cwd) || ".";
 	return {
-		location: inside.startsWith("..") || isAbsolute(inside) ? cwd : inside,
+		location: isRelativeLabel(inside) ? inside : cwd,
 		isolation: "shared",
 		workspaceFocused,
 	};
-}
-
-function isWithinOffset(offset: string): boolean {
-	return offset === "" || (offset !== ".." && !offset.startsWith(`..${sep}`) && !isAbsolute(offset));
 }
 
 function laneRootOf(cwd: string, placement: RerunPlacement): string | undefined {
@@ -132,19 +129,7 @@ function laneRootOf(cwd: string, placement: RerunPlacement): string | undefined 
 export function authorityDigest(authority: WorkerExecutionAuthorityContract, placement: RerunPlacement): string {
 	const cwd = authority.cwd;
 	const laneRoot = cwd !== undefined ? laneRootOf(cwd, placement) : undefined;
-	const location = (path: string): string => {
-		if (cwd === undefined || !isAbsolute(path)) return path;
-		const inside = relative(cwd, path);
-		if (inside === "") return ".";
-		if (isWithinOffset(inside)) return inside;
-		if (laneRoot !== undefined) {
-			const insideLane = relative(laneRoot, path);
-			if (insideLane === "") return "lane:.";
-			if (isWithinOffset(insideLane)) return `lane:${insideLane.split(/[\\/]+/).join("/")}`;
-		}
-		return path;
-	};
-	const sorted = (values: readonly string[]) => values.map(location).sort();
+	const sorted = (values: readonly string[]) => scopePaths(cwd, values, laneRoot, "digest").sort();
 	const material = JSON.stringify({
 		placement: {
 			location: placement.location,
@@ -161,18 +146,24 @@ export function authorityDigest(authority: WorkerExecutionAuthorityContract, pla
 		deniedPaths: sorted(authority.deniedPaths),
 		budget: Object.entries(authority.budget).sort(([left], [right]) => left.localeCompare(right)),
 	});
-	return createHash("sha256").update(material).digest("hex").slice(0, 32);
+	return sha256Hex(material).slice(0, 32);
 }
 
-/** Paths relative to a directory, the directory itself as "."; a path outside it (and outside `laneRoot`, if given) stays absolute. */
-function relativeToDirectory(directory: string, paths: readonly string[], laneRoot?: string): string[] {
+/** Lane siblings use a stable lane tag in digests and a usable cwd-relative path in rerun requests. */
+function scopePaths(
+	directory: string | undefined,
+	paths: readonly string[],
+	laneRoot: string | undefined,
+	purpose: "digest" | "rerun",
+): string[] {
 	return paths.map((path) => {
-		if (!isAbsolute(path)) return path;
+		if (directory === undefined || !isAbsolute(path)) return path;
 		const inside = relative(directory, path);
-		if (inside === "") return ".";
-		if (isWithinOffset(inside)) return inside;
-		if (laneRoot !== undefined && isWithinOffset(relative(laneRoot, path))) return inside;
-		return path;
+		if (isRelativeContained(inside)) return inside || ".";
+		if (laneRoot === undefined) return path;
+		const lane = relative(laneRoot, path);
+		if (!isRelativeContained(lane)) return path;
+		return purpose === "rerun" ? inside : `lane:${lane.split(/[\\/]+/).join("/") || "."}`;
 	});
 }
 
@@ -205,7 +196,7 @@ function pinnedAuthorityOf(
 		...(laneDirectory !== undefined ? { laneDirectory } : {}),
 		...(freshLaneWorkspace !== undefined ? { freshLaneWorkspace } : {}),
 		...(contract.profile.workspacePath !== undefined ? { workspaceFocused: true as const } : {}),
-		...(readPaths !== undefined ? { readScope: relativeToDirectory(originCwd, readPaths, laneRoot) } : {}),
+		...(readPaths !== undefined ? { readScope: scopePaths(originCwd, readPaths, laneRoot, "rerun") } : {}),
 		budget: { ...contract.profile.budget },
 		// The rerun keeps who wrote its words and where its results go: a third party's taint is never laundered by a rerun.
 		...(origin.turnOrigin ? { turnOrigin: origin.turnOrigin } : {}),
@@ -315,38 +306,29 @@ export class WorkerEscalation {
 		for (const id of requirementIds) {
 			const requirement = requirements.get(id);
 			if (!requirement?.check) continue;
-			const isCurrentAttempt = () => {
-				const latestGoal = this.deps.goalState();
-				return (
-					sameGoalExecution(goal, latestGoal) &&
-					latestGoal !== undefined &&
-					currentWorkerRequirementAttempt(this.deps.runtime.getSnapshot(), latestGoal, id, attemptId)
-				);
-			};
-			if (!isCurrentAttempt()) continue;
-			const beforeRun = this.deps.goalState()!;
-			const expectedLatestCheckEvidenceId = currentRequirementCheckEvidence(beforeRun, requirement)?.id;
+			const isCurrentAttempt = (latest = this.deps.goalState()) =>
+				!this.deps.signal.aborted &&
+				latest !== undefined &&
+				sameGoalExecution(goal, latest) &&
+				currentWorkerRequirementAttempt(this.deps.runtime.getSnapshot(), latest, id, attemptId);
+			const beforeRun = this.deps.goalState();
+			if (!beforeRun || !isCurrentAttempt(beforeRun)) continue;
+			const definition = requirementKey(requirement);
+			const expectedLatestCheck = { evidenceId: currentRequirementCheckEvidence(beforeRun, requirement)?.id };
 			const result = await this.deps.requirementChecks.run(requirement.check, cwd, this.deps.signal);
 			if (this.deps.signal.aborted || this.transferOwnsSource(attemptId)) return;
-			const current = this.deps.goalState();
-			const currentRequirement = current?.requirements.find((item) => item.id === id);
-			const definition = requirementKey(requirement);
-			if (
-				current?.goalId !== goal.goalId ||
-				!currentRequirement ||
-				!isCurrentAttempt() ||
-				currentRequirementCheckEvidence(current, currentRequirement)?.id !== expectedLatestCheckEvidenceId ||
-				requirementKey(currentRequirement) !== definition
-			)
-				continue;
-			const recorded = await this.deps.requirementChecks.recordProof?.(
+			const proof = {
 				attemptId,
-				goal.goalId,
-				id,
+				goalId: goal.goalId,
+				requirementId: id,
 				definition,
 				result,
-				{ expectedLatestCheckEvidenceId, isCurrentAttempt },
-			);
+				expectedLatestCheck,
+				isCurrentAttempt,
+			};
+			const current = this.deps.goalState();
+			if (!current || !currentHostCheckRequirement(current, proof)) continue;
+			const recorded = await this.deps.requirementChecks.recordProof?.(proof);
 			if (recorded !== false && isCurrentAttempt()) checks.push({ id, passed: result.passed });
 		}
 		harnessLog.info("escalation", "host requirement checks ran after a worker attempt", {
@@ -354,9 +336,10 @@ export class WorkerEscalation {
 			passed: checks.filter((check) => check.passed).length,
 			failed: checks.filter((check) => !check.passed).length,
 		});
+		if (this.deps.signal.aborted || this.transferOwnsSource(attemptId)) return;
 		const latest = this.deps.goalState();
 		const currentChecks =
-			latest?.goalId === goal.goalId
+			latest && sameGoalExecution(goal, latest)
 				? checks.filter((check) => {
 						const requirement = latest.requirements.find((item) => item.id === check.id);
 						const measurement = requirement && currentRequirementCheckEvidence(latest, requirement);
@@ -538,10 +521,11 @@ export class WorkerEscalation {
 				freshLane,
 			),
 			...(attempt.dispatch.brief ? { brief: attempt.dispatch.brief } : {}),
-			writeScope: relativeToDirectory(
+			writeScope: scopePaths(
 				originCwd,
 				originContract.authority.writePaths,
 				laneRootOf(originCwd, placement),
+				"rerun",
 			),
 			isolation: freshLane ? "worktree" : "shared",
 			requirementIds,

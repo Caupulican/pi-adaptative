@@ -16,6 +16,7 @@ import {
 	hostEventHash,
 	isCiEnvelope,
 	MAX_HOST_EVENT_SUBJECTS,
+	sameCiSubjects,
 } from "../../core/events/host-event-contract.ts";
 import {
 	type GithubThreadInterest,
@@ -26,8 +27,16 @@ import {
 import { wordedNotice } from "../../core/harness-notice.ts";
 import type { CiFailureEvidenceReader } from "../../core/proactivity/act-ahead-record.ts";
 import { boundedRedactedDiagnosticText } from "../../core/security/secret-text.ts";
+import { isMissingFileError } from "../../core/util/atomic-file.ts";
 import { closeWatcher, FS_WATCH_RETRY_DELAY_MS, watchWithErrorHandler } from "../../utils/fs-watch.ts";
-import type { CiProvider, CiRepository } from "./ci-provider.ts";
+import {
+	CI_COMMIT_SHA,
+	CI_WORKFLOW,
+	type CiProvider,
+	type CiRepository,
+	ciSubjectFor,
+	sameCiWorkflow,
+} from "./ci-provider.ts";
 import { CiRunMonitor } from "./ci-run-monitor.ts";
 import {
 	CiConsumerHeldError,
@@ -35,23 +44,22 @@ import {
 	type CiSourceSnapshot,
 	CiSourceStore,
 	CiSourceVersionError,
-	ciSourceRetainedAttempts,
-	ciSourceRetiredRuns,
+	ciSourceRunHistory,
 	type GithubThreadCursor,
 } from "./ci-source-store.ts";
 import {
-	CI_REGISTRATION_GRACE_MS,
-	CI_WORKFLOW,
 	type CiGitPaths,
 	type CiStatusRecord,
+	ciDiagnostic,
 	ciWatcherAlive,
 	completedCiStatus,
+	missingCiRun,
 	readCiHead,
 	readCiStatusRecords,
 	resolveCiGitPathsAsync,
 	writeCiStatus,
 } from "./ci-status-record.ts";
-import { createCiCommandPort, GithubActionsCiProvider, isCiCommandMissing } from "./github-actions-ci-provider.ts";
+import { createCiCommandPort, GithubActionsCiProvider } from "./github-actions-ci-provider.ts";
 import { type GithubIdCursor, GithubThreadProvider, MAX_REVIEWED_PULL_REQUESTS } from "./github-thread-provider.ts";
 
 // Discover upstream runs/reruns that have no local filesystem event. Known runs use terminal monitors.
@@ -60,7 +68,6 @@ const CI_DISCOVERY_INTERVAL_MS = 2 * 60 * 1000;
 const CI_DISCOVERY_MAX_INTERVAL_MS = 30 * 60 * 1000;
 /** Failed reconciles in a row, once the repository resolved, before the source reports itself suspended. */
 const CI_SUSPEND_AFTER_FAILURES = 3;
-const COMMIT_SHA = /^(?:[a-f\d]{40}|[a-f\d]{64})$/;
 const ACCEPT_BATCH = 32;
 
 export interface CiHostRuntime {
@@ -159,18 +166,12 @@ function idCursor(previous: GithubIdCursor | undefined, anchor: string, floor: s
 	return previous.since < floor ? { afterId: previous.afterId, since: floor } : previous;
 }
 
-function sameSubjects(left: readonly CiSubject[], right: readonly CiSubject[]): boolean {
-	return JSON.stringify(left.map(ciSubjectKey).sort()) === JSON.stringify(right.map(ciSubjectKey).sort());
-}
-
 function addSubject(list: CiSubject[], subject: CiSubject): void {
 	if (!list.some((existing) => ciSubjectKey(existing) === ciSubjectKey(subject))) list.push(subject);
 }
 
 function errorText(error: unknown): string {
-	return (
-		boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error)) ?? "CI source unavailable"
-	);
+	return ciDiagnostic(error, "CI source unavailable");
 }
 
 /** The repository could not be resolved upstream: the source waits for its connection. */
@@ -297,14 +298,10 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		if (evidence && this.provideFailureEvidence) {
 			const lifetime = this.signal()!;
 			this.withdrawFailureEvidence = this.provideFailureEvidence(async (event, signal) => {
-				const repository = await this.provider.repository(AbortSignal.any([signal, lifetime]));
-				// Only an attempt of this source's own repository and workflow is read.
-				if (
-					event.identity.repositoryId !== repository.repositoryId ||
-					event.identity.workflowId !== repository.workflowId
-				)
-					return undefined;
-				return evidence(event.identity, AbortSignal.any([signal, lifetime]));
+				const active = AbortSignal.any([signal, lifetime]);
+				const repository = await this.provider.repository(active);
+				if (!sameCiWorkflow(repository, event.identity)) return undefined;
+				return evidence(event.identity, active);
 			});
 		}
 		mkdirSync(this.paths.statusDir, { recursive: true });
@@ -538,7 +535,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 					continue;
 				}
 				this.failures++;
-				if (isCiCommandMissing(error))
+				if (isMissingFileError(error))
 					// The footer still reads local records; installing the command resumes events at the next retry.
 					this.connect({
 						state: "waiting",
@@ -595,7 +592,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 				records.flatMap((record) =>
 					(record.state === "pending" || record.state === "watch_failed") &&
 					record.sha &&
-					COMMIT_SHA.test(record.sha)
+					CI_COMMIT_SHA.test(record.sha)
 						? [record.sha]
 						: [],
 				),
@@ -627,7 +624,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 			repository = await this.provider.repository(signal);
 		} catch (error) {
 			signal.throwIfAborted();
-			if (isCiCommandMissing(error)) throw error;
+			if (isMissingFileError(error)) throw error;
 			throw new CiRepositoryUnavailableError(errorText(error), { cause: error });
 		}
 		signal.throwIfAborted();
@@ -643,35 +640,30 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 			this.lastInputs = inputs.fingerprint;
 			return;
 		}
-		const roots = inputs.headSha ? [this.subjectOf(repository, inputs.headSha)] : [];
+		const roots = inputs.headSha ? [ciSubjectFor(repository, inputs.headSha)] : [];
 		if (
 			!this.opened ||
 			consumer.pendingStart ||
 			consumer.pendingGap ||
-			!sameSubjects(consumer.subjects, scope) ||
-			!sameSubjects(consumer.rootSubjects, roots)
+			!sameCiSubjects(consumer.subjects, scope) ||
+			!sameCiSubjects(consumer.rootSubjects, roots)
 		)
 			await this.open(sink, activationId, scope, roots, signal);
 
 		// Collection is isolated per subject: one failing revision cannot discard another's evidence.
 		// Only a revision a delivery can target (HEAD, subscribed, unaccepted events) blocks the seal;
 		// an unsettled watcher record that cannot be observed is reported and sealed without observation.
-		const retainedAttempts = ciSourceRetainedAttempts(snapshot);
+		const history = ciSourceRunHistory(snapshot, repository);
 		const observations: CiCurrentObservation[] = [];
 		const events = new Map<string, CiAttemptTerminalEvent>();
 		const runless = new Set<string>();
 		const unresolved = new Set<string>();
 		const failures: string[] = [];
 		for (const subject of scope) {
-			if (!this.ownWorkflow(repository, subject)) continue;
+			if (!sameCiWorkflow(repository, subject)) continue;
 			const key = ciSubjectKey(subject);
 			try {
-				const collection = await this.provider.collect(
-					subject.headSha,
-					signal,
-					retainedAttempts,
-					ciSourceRetiredRuns(snapshot, subject),
-				);
+				const collection = await this.provider.collect(subject.headSha, signal, ...history);
 				if (ciSubjectKey(collection.subject) !== key) throw new Error("CI provider returned a different subject.");
 				this.store.retain(collection.events);
 				this.reported.delete(`subject:${key}`);
@@ -685,7 +677,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 					);
 			} catch (error) {
 				signal.throwIfAborted();
-				if (isCiCommandMissing(error)) throw error;
+				if (isMissingFileError(error)) throw error;
 				unresolved.add(key);
 				const failure = `${subject.headSha.slice(0, 9)}: ${errorText(error)}`;
 				if (required.has(key)) failures.push(failure);
@@ -728,7 +720,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		// Acknowledgement stays contiguous: delivery stops at the first event outside the registered scope.
 		const blocked = pending.findIndex((event) =>
 			isCiEnvelope(event)
-				? !registered.has(ciSubjectKey(ciEventSubject(event.event)))
+				? !registered.has(ciSubjectKey(event.event))
 				: !repositories.has(`${event.event.repository.host}/${event.event.repository.repositoryId}`),
 		);
 		const deliverable = blocked < 0 ? pending : pending.slice(0, blocked);
@@ -813,66 +805,40 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		const written = new Map<string, CiStatusRecord>();
 		const now = Date.now();
 		for (const record of inputs.records) {
-			// A push whose watcher is gone and that never got a run settles by the watcher's own rule,
-			// so it leaves the observed scope instead of being collected forever.
-			const since = Date.parse(record.startedAt ?? record.completedAt ?? "");
-			if (
-				record.branch &&
-				record.sha &&
-				(record.state === "pending" || record.state === "watch_failed") &&
-				runless.has(record.sha) &&
-				Number.isFinite(since) &&
-				now - since > CI_REGISTRATION_GRACE_MS &&
-				(record.state === "watch_failed" || ciWatcherAlive(record) !== true)
-			) {
-				const next: CiStatusRecord = {
-					sha: record.sha,
-					branch: record.branch,
-					workflow: CI_WORKFLOW,
-					state: "no_run",
-					error: `no ${CI_WORKFLOW} run appeared for this revision`,
-					completedAt: new Date(now).toISOString(),
-					reconciledBy: "pi",
-				};
-				try {
-					writeCiStatus(this.paths, record.branch, next, record.sha);
-					written.set(record.branch, next);
-				} catch (error) {
-					this.report(`status:${record.branch}`, `CI status record not updated: ${errorText(error)}`);
-				}
-				continue;
-			}
-			const current = observations.find((observation) => observation.subject.headSha === record.sha);
-			if (
-				!record.branch ||
-				!record.sha ||
-				!current?.eventId ||
-				current.status !== "completed" ||
-				(record.state === "completed" &&
-					record.runId === current.runId &&
-					record.runAttempt === current.runAttempt &&
-					record.conclusion === current.conclusion)
-			)
-				continue;
-			const event =
-				events.get(current.eventId) ??
-				snapshot.runs.find((run) => run.latest.event.eventId === current.eventId)?.latest.event;
-			if (!event) continue;
+			const { branch, sha } = record;
+			if (!branch || !sha) continue;
+			// A push whose watcher is gone and that never got a run settles by the watcher's own rule.
+			const missing =
+				(record.state === "pending" || record.state === "watch_failed") && runless.has(sha)
+					? missingCiRun(sha, branch, Date.parse(record.startedAt ?? record.completedAt ?? ""), now)
+					: undefined;
 			try {
-				const status = await completedCiStatus(
-					this.provider,
-					{ sha: record.sha, branch: record.branch },
-					current,
-					event,
-					signal,
-				);
-				// Compare-and-set: a record another writer moved to a newer revision is never overwritten.
+				let status = missing;
+				if (status) {
+					if (record.state === "pending" && ciWatcherAlive(record) === true) continue;
+				} else {
+					const current = observations.find((observation) => observation.subject.headSha === sha);
+					if (
+						!current?.eventId ||
+						current.status !== "completed" ||
+						(record.state === "completed" &&
+							record.runId === current.runId &&
+							record.runAttempt === current.runAttempt &&
+							record.conclusion === current.conclusion)
+					)
+						continue;
+					const event =
+						events.get(current.eventId) ??
+						snapshot.runs.find((run) => run.latest.event.eventId === current.eventId)?.latest.event;
+					if (!event) continue;
+					status = await completedCiStatus(this.provider, { sha, branch }, current, event, signal);
+				}
 				const next = { ...status, reconciledBy: "pi" };
-				writeCiStatus(this.paths, record.branch, next, record.sha);
-				written.set(record.branch, next);
+				writeCiStatus(this.paths, branch, next, sha);
+				written.set(branch, next);
 			} catch (error) {
-				signal.throwIfAborted();
-				this.report(`status:${record.branch}`, `CI status record not updated: ${errorText(error)}`);
+				if (!missing) signal.throwIfAborted();
+				this.report(`status:${branch}`, `CI status record not updated: ${errorText(error)}`);
 			}
 		}
 		// The baseline is this reconcile's inputs plus its own record writes: those do not trigger another
@@ -988,23 +954,6 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		else this.reported.delete("threads-bound");
 	}
 
-	private subjectOf(repository: CiRepository, headSha: string): CiSubject {
-		return {
-			host: repository.host,
-			repositoryId: repository.repositoryId,
-			workflowId: repository.workflowId,
-			headSha,
-		};
-	}
-
-	private ownWorkflow(repository: CiRepository, subject: CiSubject): boolean {
-		return (
-			subject.host === repository.host &&
-			subject.repositoryId === repository.repositoryId &&
-			subject.workflowId === repository.workflowId
-		);
-	}
-
 	/**
 	 * HEAD, unacknowledged retained events, live subscriptions and unsettled watcher records.
 	 * Settled historical records are never re-collected. Retained events of more revisions than the subject bound
@@ -1018,7 +967,7 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 		acknowledged: number,
 	): { subjects: CiSubject[]; required: ReadonlySet<string> } {
 		const scope: CiSubject[] = [];
-		if (inputs.headSha) addSubject(scope, this.subjectOf(repository, inputs.headSha));
+		if (inputs.headSha) addSubject(scope, ciSubjectFor(repository, inputs.headSha));
 		let windowed = false;
 		for (const event of snapshot.events) {
 			if (event.sourceSequence <= acknowledged || !isCiEnvelope(event)) continue;
@@ -1041,10 +990,10 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 			return { subjects: scope, required: new Set(scope.map(ciSubjectKey)) };
 		}
 		this.reported.delete("backlog");
-		for (const subject of inputs.subscribed) if (this.ownWorkflow(repository, subject)) addSubject(scope, subject);
+		for (const subject of inputs.subscribed) if (sameCiWorkflow(repository, subject)) addSubject(scope, subject);
 		// A delivery can target only these: their observation must be current before a seal.
 		const required = new Set(scope.map(ciSubjectKey));
-		for (const headSha of inputs.unsettled) addSubject(scope, this.subjectOf(repository, headSha));
+		for (const headSha of inputs.unsettled) addSubject(scope, ciSubjectFor(repository, headSha));
 		if (scope.length <= MAX_HOST_EVENT_SUBJECTS) {
 			this.reported.delete("scope");
 			return { subjects: scope, required };
@@ -1146,7 +1095,10 @@ class CiHostEventSource implements HostEventSource, CiHostRuntime {
 			this.opened = true;
 			this.sealed = undefined;
 			// A replayed pending handshake may carry an older scope; begin once more with the current one.
-			if (sameSubjects(start.registration.subjects, scope) && sameSubjects(start.registration.rootSubjects, roots))
+			if (
+				sameCiSubjects(start.registration.subjects, scope) &&
+				sameCiSubjects(start.registration.rootSubjects, roots)
+			)
 				return;
 			if (round > 0) throw new Error("CI source scope handshake did not converge.");
 		}

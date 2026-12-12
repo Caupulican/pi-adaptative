@@ -36,7 +36,30 @@ import {
 	TOOL_PERFORMANCE_TOTAL_BYTES_BUDGET,
 	ToolPerformanceStore,
 } from "../src/core/tool-selection/tool-performance-store.ts";
-import { acquireWorkRun } from "../src/utils/work-directory.ts";
+import { ToolSelectionController } from "../src/core/tool-selection/tool-selection-controller.ts";
+import {
+	acquireWorkRun,
+	assertPortablePathSegment,
+	getProcessWorkRun,
+	hasActiveWorkRunLease,
+	isPortablePathSegment,
+} from "../src/utils/work-directory.ts";
+
+it("reacquires a released process lease even if the work directory still exists", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-reacquire-"));
+	try {
+		const lease = getProcessWorkRun(root, "outputs", "shell", "fixed");
+		lease.release();
+		const next = getProcessWorkRun(root, "outputs", "shell", "fixed");
+		expect(next).not.toBe(lease);
+		lease.release();
+		expect(getProcessWorkRun(root, "outputs", "shell", "fixed")).toBe(next);
+		expect(hasActiveWorkRunLease(next.path)).toBe(true);
+		next.release();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
 
 it("bounds verification probability observations and calibration history by age and capacity", () => {
 	using database = constructSqliteDatabase({ databasePath: ":memory:" }, (db) => {
@@ -113,7 +136,7 @@ it("prunes expired and over-cap decision ledger rows while preserving recent evi
 			"INSERT INTO compaction_outcomes (session_id, lane, observed_at, tokens_before, tokens_after, output_tokens) VALUES (?, ?, ?, ?, ?, ?)",
 		).run("s-keep", "openai/gpt-5", now - 10_000, 50_000, 5_000, 400);
 
-		const report = pruneDecisionLedger(db, now, {
+		const policy = {
 			defaultMaxAgeMs: 45 * 24 * 60 * 60 * 1_000,
 			pruneIntervalMs: 6 * 60 * 60 * 1_000,
 			tables: [
@@ -130,8 +153,12 @@ it("prunes expired and over-cap decision ledger rows while preserving recent evi
 					maxRows: 10,
 				},
 			],
-		});
-
+		};
+		db.exec("BEGIN IMMEDIATE");
+		expect(pruneDecisionLedger(db, now, policy).deletedRows).toBe(3);
+		expect(db.isTransaction).toBe(true);
+		db.exec("ROLLBACK");
+		const report = pruneDecisionLedger(db, now, policy);
 		expect(report.deletedRows).toBe(3); // 1 aged out + 2 oldest over maxRows=3
 		expect(report.perTable.cache_observations).toBe(3);
 		const remaining = db
@@ -204,6 +231,11 @@ it("caps stale hosts and total bytes in ToolPerformanceStore", () => {
 		expect(pruned["host-6"]).toBeDefined();
 		expect(pruned["host-2"]).toBeUndefined();
 
+		const two = { "host-1": hosts["host-1"]!, "host-6": hosts["host-6"]! };
+		const size = Buffer.byteLength(`${JSON.stringify({ version: 1, hosts: two })}\n`);
+		expect(pruneToolPerformanceHosts(two, "host-1", 2, size)).toEqual(two);
+		expect(Object.keys(pruneToolPerformanceHosts(two, "host-1", 2, size - 1))).toEqual(["host-1"]);
+
 		const storePath = join(dir, "tool-performance.json");
 		const store = new ToolPerformanceStore(storePath, {
 			fingerprint: () => ({ id: "active-host", cpu: "cpu", cores: 8, totalMemGb: 32 }),
@@ -213,6 +245,55 @@ it("caps stale hosts and total bytes in ToolPerformanceStore", () => {
 		const parsed = JSON.parse(readFileSync(storePath, "utf8")) as { hosts: Record<string, unknown> };
 		expect(parsed.hosts["active-host"]).toBeDefined();
 		expect(statSync(storePath).size).toBeLessThanOrEqual(TOOL_PERFORMANCE_TOTAL_BYTES_BUDGET);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("folds replayed tool history once and persists only the bounded ranking", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-tool-history-"));
+	const file = join(dir, "tool-performance.json");
+	const open = (id: string) =>
+		new ToolPerformanceStore(file, {
+			fingerprint: () => ({ id, cpu: "cpu", cores: 8, totalMemGb: 32 }),
+			readOnly: false,
+			writeBehind: {},
+		});
+	try {
+		const store = open("cpu-8c-32g");
+		const controller = new ToolSelectionController({
+			store,
+			getModelRef: () => "m",
+			getActiveTools: () => Array.from({ length: 10 }, (_, i) => ({ name: `read_${i}` })),
+			env: {},
+		});
+		try {
+			controller.begin("call", "read_0", {}, { modelRef: "m" });
+			controller.complete("call", true);
+			controller.complete("call", true);
+		} finally {
+			store.close();
+		}
+		const saved = JSON.parse(readFileSync(file, "utf8")).hosts["cpu-8c-32g"];
+		expect(saved.observations).toHaveLength(1);
+		const [record] = saved.observations;
+		expect(record.ranked).toHaveLength(6);
+		expect(Object.keys(record.ranked[0]).sort()).toEqual(["probability", "tool", "utility"]);
+		const peer = {
+			...saved,
+			host: { ...saved.host, id: "cpu-4c-32g" },
+			observations: [record, { ...record, recommendation: 42 }],
+		};
+		writeFileSync(file, JSON.stringify({ version: 1, hosts: { [saved.host.id]: saved, [peer.host.id]: peer } }));
+		const current = open("current");
+		try {
+			expect(current.getStatsForModel("m", "read")).toMatchObject([{ sampleCount: 1, tool: "read_0" }]);
+			expect(current.getAllIntentAgreements("m")).toMatchObject([{ sampleCount: 1 }]);
+			current.recordValidation({ modelRef: "m", intentClass: "read", tool: "read_0" }, "repaired");
+		} finally {
+			current.close();
+		}
+		expect(JSON.parse(readFileSync(file, "utf8")).hosts.current.observations).toEqual([record]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -290,6 +371,13 @@ it("removes an old continuous-chat image only after a complete journal proves it
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("distinguishes malformed work names from reserved device names", () => {
+	expect(isPortablePathSegment("build.1")).toBe(true);
+	expect(isPortablePathSegment("con.txt")).toBe(false);
+	expect(() => assertPortablePathSegment("Run", "con.txt")).toThrow("Run uses a Windows-reserved path name: con.txt");
+	expect(() => assertPortablePathSegment("Run", "con.")).toThrow("Run must be a lowercase portable path segment");
 });
 
 it("preserves live work leases while expiring builds and bounding runtime generations", async () => {

@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
 import { type Static, Type } from "typebox";
 import type { ExecutionContext } from "../../kernel/index.ts";
 import { stringifySessionJson } from "../../kernel/session/session-json.ts";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { formatWallClockCap } from "../autonomy/bounded-completion.ts";
-import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { markNativeParallelDispatch } from "../codemode/receipt.ts";
 import {
 	COMMS_RECORD_VERSION,
@@ -26,7 +26,7 @@ import {
 	taskBriefProblem,
 	taskBriefVersionFor,
 } from "../comms/comms-records.ts";
-import { reuseAcceptedMessage, reuseRefusal, startCompatibleFallback } from "../delegation/delegate-reuse-start.ts";
+import { isIncompatibleReuse, reuseAcceptedMessage, reuseRefusal } from "../delegation/delegate-reuse-start.ts";
 import type { SessionRootReply } from "../delegation/session-root-mailbox.ts";
 import {
 	normalizeWorkerAgentDependencyTaskIds,
@@ -57,6 +57,7 @@ import {
 import { formatFanoutGroupLine } from "../delegation/worker-fanout.ts";
 import { compactWorkerClaim, UNTRUSTED_WORKER_OUTPUT } from "../delegation/worker-fanout-aggregate.ts";
 import {
+	FANOUT_GROUP_ID_PATTERN,
 	FANOUT_MEMBER_ID_PATTERN,
 	MAX_FANOUT_MEMBER_ID_CHARS,
 	MAX_FANOUT_PARTITION_SLICES,
@@ -82,6 +83,7 @@ import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment
 import { hasRolePins, type WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts";
 import type { CommsStateCode } from "../provider-prompt-contracts.ts";
 import { partitionToolsForReadOnly } from "../tool-capability-policy.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import { WORKER_BRIEF_GUIDANCE } from "./assign-tool-name.ts";
 import {
 	createDelegateEventParameterSchemas,
@@ -331,7 +333,7 @@ function createDelegateSchema(actions: readonly DelegateAction[]) {
 							id: Type.String({
 								minLength: 1,
 								maxLength: MAX_FANOUT_MEMBER_ID_CHARS,
-								pattern: FANOUT_MEMBER_ID_PATTERN,
+								pattern: FANOUT_MEMBER_ID_PATTERN.source,
 							}),
 							instructions: Type.String({
 								minLength: 1,
@@ -1068,10 +1070,21 @@ function screenDelegateInput(
 	}
 	const { input, brief } = resolved;
 	const normalized = [...(pluralWait ? ["wait->wait_many"] : []), ...sanitized.normalized];
+	if (input.agentId !== undefined) {
+		if (typeof input.agentId !== "string")
+			return refuse("delegate agentId must be a string", { started: false, action, skipReason: "missing_agent_id" });
+		if (input.agentId.length > MAX_ORCHESTRATION_IDENTIFIER_LENGTH)
+			return refuse(`delegate agentId may not exceed ${MAX_ORCHESTRATION_IDENTIFIER_LENGTH} characters`, {
+				started: false,
+				action,
+				skipReason: "agent_id_too_long",
+			});
+		input.agentId = input.agentId.trim();
+	}
 	if (input.parallelWork !== undefined) {
 		try {
-			const intent = parseWorkerParallelWorkIntent(input.parallelWork);
-			if (input.agentId && intent.independentOf.includes(input.agentId)) {
+			input.parallelWork = parseWorkerParallelWorkIntent(input.parallelWork);
+			if (input.agentId && input.parallelWork.independentOf.includes(input.agentId)) {
 				throw new Error(`${input.agentId} cannot run independently of itself; name a different recipient`);
 			}
 		} catch (error) {
@@ -1096,19 +1109,16 @@ function screenDelegateInput(
 			});
 		}
 		agentIds = [];
-		for (const agentId of input.agentIds) {
-			if (
-				typeof agentId !== "string" ||
-				!agentId.trim() ||
-				agentId.trim().length > MAX_ORCHESTRATION_IDENTIFIER_LENGTH
-			) {
+		for (const raw of input.agentIds) {
+			const agentId = typeof raw === "string" ? raw.trim() : "";
+			if (!agentId || agentId.length > MAX_ORCHESTRATION_IDENTIFIER_LENGTH) {
 				return refuse("delegate agentIds contains an invalid logical worker id", {
 					started: false,
 					action,
 					skipReason: "agent_ids_invalid",
 				});
 			}
-			agentIds.push(agentId.trim());
+			agentIds.push(agentId);
 		}
 	}
 	let dependsOnTaskIds: string[] | undefined;
@@ -1138,13 +1148,6 @@ function screenDelegateInput(
 			started: false,
 			action,
 			skipReason: "profile_id_too_long",
-		});
-	}
-	if (input.agentId !== undefined && input.agentId.length > MAX_ORCHESTRATION_IDENTIFIER_LENGTH) {
-		return refuse(`delegate agentId may not exceed ${MAX_ORCHESTRATION_IDENTIFIER_LENGTH} characters`, {
-			started: false,
-			action,
-			skipReason: "agent_id_too_long",
 		});
 	}
 	const messageLimit = action === "interrupt" ? INLINE_WORKER_MESSAGE_CHARS : MAX_WORKER_MESSAGE_CHARS;
@@ -1605,22 +1608,21 @@ function workerModelPinAuthorityClause(policy: WorkerModelPinPolicy | undefined)
 }
 
 function normalizeDelegateCaller(value: unknown): DelegateCaller {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
+	if (!isRecordObject(value)) {
 		throw new TypeError("A valid delegate caller is required.");
 	}
-	const candidate = value as Record<string, unknown>;
-	const fields = Object.keys(candidate);
-	if (candidate.kind === "session_root" && fields.length === 1 && fields[0] === "kind") {
+	const fields = Object.keys(value);
+	if (value.kind === "session_root" && fields.length === 1 && fields[0] === "kind") {
 		return { kind: "session_root" };
 	}
 	if (
-		candidate.kind === "worker" &&
+		value.kind === "worker" &&
 		fields.length === 2 &&
 		fields.includes("kind") &&
 		fields.includes("agentId") &&
-		typeof candidate.agentId === "string"
+		typeof value.agentId === "string"
 	) {
-		const agentId = candidate.agentId.trim();
+		const agentId = value.agentId.trim();
 		if (agentId && agentId.length <= MAX_ORCHESTRATION_IDENTIFIER_LENGTH) return { kind: "worker", agentId };
 	}
 	throw new TypeError("A valid delegate caller is required.");
@@ -1651,11 +1653,7 @@ function messageIdempotencyKey(
 		throw new TypeError("Delegate message replay scope is invalid.");
 	}
 	const tuple = [callerIdentity, sessionId, branchId, toolCallId, action];
-	return `delegate-message-${createHash("sha256")
-		.update("pi-delegate-message-idempotency-v1")
-		.update("\0")
-		.update(JSON.stringify(tuple))
-		.digest("hex")}`;
+	return `delegate-message-${domainSha256("pi-delegate-message-idempotency-v1", JSON.stringify(tuple))}`;
 }
 
 function boundedDelegateControlCollectionJson<Item>(
@@ -1906,7 +1904,7 @@ function buildDelegateStartRequest(input: {
 		...(tool.forkTurns ? { forkTurns: tool.forkTurns } : {}),
 		// A named recipient is already the caller's routing decision and runs alongside any other worker;
 		// parallelWork only asks for a separate context when no recipient is named.
-		...(tool.parallelWork && !tool.agentId ? { parallelWork: parseWorkerParallelWorkIntent(tool.parallelWork) } : {}),
+		...(tool.parallelWork && !tool.agentId ? { parallelWork: tool.parallelWork } : {}),
 		...(input.dependsOnTaskIds || input.requirementIds.length > 0
 			? {
 					taskContext: {
@@ -1975,11 +1973,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 			if (!resolved.ok)
 				return invalid(resolved.message, { started: false, action, skipReason: resolved.skipReason });
 			const input: ResolvedDelegateToolInput = resolved.input;
-			const requireAgentId = (): string | undefined => {
-				const agentId = input.agentId?.trim();
-				if (agentId) return agentId;
-				return undefined;
-			};
+			const { agentId } = input;
 			const workerScope = caller.kind === "worker" ? { callerAgentId: caller.agentId } : undefined;
 			try {
 				if (action === "events" || action === "subscriptions") {
@@ -1997,13 +1991,6 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					);
 				}
 				if (action === "status" || action === "review") {
-					if (caller.kind !== "session_root") {
-						return invalid(`delegate ${action} is available only to the session root`, {
-							started: false,
-							action,
-							skipReason: "root_only_action",
-						});
-					}
 					if (!deps.status) {
 						return invalid(`delegate ${action} is unavailable`, {
 							started: false,
@@ -2011,10 +1998,11 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							skipReason: "worker_status_unavailable",
 						});
 					}
-					if (action === "status" && /^fo-[0-9a-f]{8}$/u.test(input.laneId?.trim() ?? "")) {
+					let laneId = input.laneId?.trim() || undefined;
+					if (action === "status" && laneId && FANOUT_GROUP_ID_PATTERN.test(laneId)) {
 						const group = deps.workerAgentControl
 							?.getWorkerFanoutGroups?.()
-							.find((item) => item.groupId === input.laneId?.trim());
+							.find((item) => item.groupId === laneId);
 						if (group) return formatDelegateFanoutStatus(group, deps.status, deps.workerAgentControl);
 					}
 					const readLastText = deps.workerAgentControl?.readWorkerAgentLastText?.bind(deps.workerAgentControl);
@@ -2050,11 +2038,9 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 									},
 								}
 							: status;
-					let laneId = input.laneId?.trim() || undefined;
 					let resolvedFromAgent: string | undefined;
 					let modelTransfer: ModelTransferRecord | undefined;
-					const statusAgentId = input.agentId?.trim();
-					if (!laneId && statusAgentId) {
+					if (!laneId && agentId) {
 						// An agent identity names its latest task lane; a status question about an agent
 						// has that one exact answer, so it is resolved instead of refused.
 						const resolver = deps.workerAgentControl?.resolveWorkerAgentLane;
@@ -2064,21 +2050,21 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								{
 									started: false,
 									action,
-									agentId: statusAgentId,
+									agentId,
 									skipReason: "worker_agent_control_unavailable",
 								},
 							);
 						}
-						const resolved = resolver.call(deps.workerAgentControl, statusAgentId);
+						const resolved = resolver.call(deps.workerAgentControl, agentId);
 						if (!resolved) {
 							return invalid(
-								`delegate ${action}: worker ${statusAgentId} has no task lane yet; nothing was inspected or acknowledged`,
-								{ started: false, action, agentId: statusAgentId, skipReason: "worker_agent_lane_missing" },
+								`delegate ${action}: worker ${agentId} has no task lane yet; nothing was inspected or acknowledged`,
+								{ started: false, action, agentId, skipReason: "worker_agent_lane_missing" },
 							);
 						}
 						laneId = resolved.laneId;
 						modelTransfer = resolved.modelTransfer;
-						resolvedFromAgent = `${statusAgentId} → lane ${resolved.laneId} (latest task, ${resolved.status})`;
+						resolvedFromAgent = `${agentId} → lane ${resolved.laneId} (latest task, ${resolved.status})`;
 					}
 					const rawStatusResult = executeDelegateStatusAction(action, { laneId }, statusDependencies);
 					const statusResult = resolvedFromAgent
@@ -2094,7 +2080,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								),
 								details: {
 									...rawStatusResult.details,
-									agentId: statusAgentId,
+									agentId,
 									...(modelTransfer ? { modelTransfer } : {}),
 								},
 							}
@@ -2124,13 +2110,6 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					};
 				}
 				if (action === "profile_inspect" || action === "profile_create") {
-					if (caller.kind !== "session_root") {
-						return invalid(`delegate ${action} is available only to the session root`, {
-							started: false,
-							action,
-							skipReason: "root_only_action",
-						});
-					}
 					if (!deps.profileWriter) {
 						return invalid(`delegate ${action} is unavailable`, {
 							started: false,
@@ -2216,13 +2195,6 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					};
 				}
 				if (action === "inbox" || action === "inbox_wait" || action === "inbox_ack") {
-					if (caller.kind !== "session_root") {
-						return invalid(`delegate ${action} is available only to the session root`, {
-							started: false,
-							action,
-							skipReason: "root_only_action",
-						});
-					}
 					if (!deps.workerAgentControl) {
 						return invalid(`delegate ${action} is unavailable`, {
 							started: false,
@@ -2253,10 +2225,9 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							details: { started: accepted, action, messageId, accepted },
 						};
 					}
-					const sourceAgentId = input.agentId?.trim();
 					const requestMessageId = input.requestMessageId?.trim();
 					const query = {
-						...(sourceAgentId ? { sourceAgentId } : {}),
+						...(agentId ? { sourceAgentId: agentId } : {}),
 						...(input.messageId ? { messageId: input.messageId } : {}),
 						...(requestMessageId ? { requestMessageId } : {}),
 						maxMessages: input.maxMessages ?? MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES,
@@ -2481,7 +2452,6 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					};
 				}
 				if (action !== "start") {
-					const agentId = requireAgentId();
 					if (!agentId)
 						return invalid(`delegate ${action} requires agentId`, {
 							started: false,
@@ -2801,98 +2771,90 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 				}
 				// Persistent reuse: start with agentId dispatches this task onto the existing worker's
 				// durable conversation instead of silently minting a context-free fresh agent.
-				const reuseAgentId = input.agentId?.trim();
-				if (reuseAgentId && (input.slices !== undefined || input.race !== undefined)) {
+				if (agentId && (input.slices !== undefined || input.race !== undefined)) {
 					// A named recipient is one worker's persistent context; a fan-out starts fresh ones. The
 					// recipient is never silently dropped to make the call work.
 					return invalid(
 						"delegate slices/race start fresh workers and cannot name an agentId; drop agentId, or start the named worker without slices/race",
-						{ started: false, action, agentId: reuseAgentId, skipReason: "fanout_agent_id_conflict" },
+						{ started: false, action, agentId, skipReason: "fanout_agent_id_conflict" },
 					);
 				}
-				if (reuseAgentId) {
-					if (!deps.workerAgentControl)
-						return invalid("delegate start with agentId is unavailable", {
-							started: false,
-							action,
-							agentId: reuseAgentId,
-							skipReason: "worker_agent_control_unavailable",
-						});
-					const reuseInstructions = input.instructions?.trim() ? input.instructions : undefined;
-					if (!reuseInstructions)
-						return invalid("delegate start requires goal or instructions", {
-							started: false,
-							action,
-							agentId: reuseAgentId,
-							skipReason: "missing_instructions",
-						});
-					const reuseOverrideFields = (
-						[
-							["model", input.model],
-							["thinkingLevel", input.thinkingLevel],
-							["path", input.path],
-							["writePaths", input.writePaths],
-							["readPaths", input.readPaths],
-							["toolNames", input.toolNames],
-							["readOnly", input.readOnly],
-							["profileId", input.profileId],
-							["forkTurns", input.forkTurns],
-							["knowledge", input.knowledge],
-							["subscriptions", input.subscriptions],
-						] as const
-					)
-						.filter((entry) => entry[1] !== undefined)
-						.map(([field]) => field);
+				const control = deps.workerAgentControl;
+				if (agentId && !control)
+					return invalid("delegate start with agentId is unavailable", {
+						started: false,
+						action,
+						agentId,
+						skipReason: "worker_agent_control_unavailable",
+					});
+				// Validate the trimmed view and forward the task verbatim.
+				const instructions = input.instructions;
+				if (!instructions?.trim())
+					return invalid("delegate start requires goal or instructions", {
+						started: false,
+						action,
+						...(agentId ? { agentId } : {}),
+						skipReason: "missing_instructions",
+					});
+				const requirementId = input.requirementId?.trim();
+				const requirementIds = [
+					...(requirementId ? [requirementId] : []),
+					...(input.requirementIds?.map((id) => id.trim()).filter(Boolean) ?? []),
+				];
+				if (agentId && control) {
+					const validatedReuse = [
+						input.model,
+						input.thinkingLevel,
+						input.path,
+						input.writePaths,
+						input.readPaths,
+						input.toolNames,
+						input.readOnly,
+						input.profileId,
+						input.forkTurns,
+						input.knowledge,
+						input.subscriptions,
+					].some((field) => field !== undefined);
 					// Explicit options on a named worker are not refused unheard: the host compiles them and
 					// admits the start only if they describe that worker's own effective specialization.
 					// Anything else is different work and is reported as incompatible, not duplicated.
-					const validatedReuse = reuseOverrideFields.length > 0;
 					const replayScope = deps.resolveMessageReplayScope?.();
 					if (!replayScope) {
 						return invalid("delegate start with agentId requires a durable message replay scope", {
 							started: false,
 							action,
-							agentId: reuseAgentId,
+							agentId,
 							skipReason: "message_replay_scope_unavailable",
 						});
 					}
-					const reuseRequirementIds = [
-						...(input.requirementId?.trim() ? [input.requirementId.trim()] : []),
-						...(input.requirementIds ? input.requirementIds.map((id) => id.trim()).filter(Boolean) : []),
-					];
-					const currentGoal = deps.getGoalStateSnapshot?.();
+					const replayKey = messageIdempotencyKey(caller, replayScope, toolCallId, "start", "session");
 					if (validatedReuse) {
-						const validatedRequest = buildDelegateStartRequest({
-							instructions: reuseInstructions,
-							...(brief ? { brief } : {}),
-							toolInput: input,
-							dispatchCwd: deps.getDispatchCwd?.(),
-							requirementIds: reuseRequirementIds,
-							reuseAgentId,
-							messageReplayKey: messageIdempotencyKey(caller, replayScope, toolCallId, "start", "session"),
-							...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
-						});
-						let validated = deps.startWorkerDelegation
-							? await deps.startWorkerDelegation(validatedRequest, signal)
-							: await deps.runWorkerDelegation(validatedRequest);
-						const fallbackResult = await startCompatibleFallback(
-							validated,
-							{
-								instructions: reuseInstructions,
+						const start = (recipient?: string) => {
+							const request = buildDelegateStartRequest({
+								instructions,
 								...(brief ? { brief } : {}),
-								toolInput: { ...input, agentId: undefined },
+								toolInput: recipient ? input : { ...input, agentId: undefined },
 								dispatchCwd: deps.getDispatchCwd?.(),
-								requirementIds: reuseRequirementIds,
+								requirementIds,
+								...(recipient ? { reuseAgentId: recipient, messageReplayKey: replayKey } : {}),
 								...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
-							},
-							buildDelegateStartRequest,
-							deps,
-							signal,
-						);
-						validated = fallbackResult.validated;
+							});
+							return deps.startWorkerDelegation
+								? deps.startWorkerDelegation(request, signal)
+								: deps.runWorkerDelegation(request);
+						};
+						let validated = await start(agentId);
+						let routedFrom: string | undefined;
+						if (!validated.started && isIncompatibleReuse(validated.skipReason)) {
+							const fallback = await start();
+							if (fallback.started) {
+								validated = fallback;
+								routedFrom = agentId;
+							}
+						}
 						if (!validated.started) {
 							const refusal = reuseRefusal(
-								reuseAgentId,
+								agentId,
 								action,
 								validated.skipReason,
 								input.writePaths !== undefined,
@@ -2907,13 +2869,13 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							}
 							return invalid(refusal.message, refusal.details as DelegateToolDetails, refusal.flags);
 						}
-						const validatedRecord = "record" in validated ? validated.record : undefined;
+						const validatedRecord = validated.record;
 						const acceptedText = withStateLine(
 							reuseAcceptedMessage({
-								agentId: validatedRecord?.agentId ?? reuseAgentId,
+								agentId,
 								record: validatedRecord,
 								waiting: queuedWaitLine(validatedRecord),
-								routedFrom: fallbackResult.rerouted ? reuseAgentId : undefined,
+								routedFrom,
 							}),
 							validatedRecord?.status === "queued" ? ["QUEUED"] : [],
 						);
@@ -2923,7 +2885,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								started: true,
 								action,
 								...(validatedRecord?.status === "queued" ? { h: ["QUEUED" as const] } : {}),
-								agentId: validatedRecord?.agentId ?? reuseAgentId,
+								agentId: validatedRecord?.agentId ?? agentId,
 								laneId: validatedRecord?.laneId,
 								status: validatedRecord?.status,
 								modelRef: validatedRecord?.modelRef,
@@ -2932,15 +2894,16 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							},
 						};
 					}
-					const followed = deps.workerAgentControl.startWorkerAgentTask(reuseAgentId, reuseInstructions, {
+					const currentGoal = deps.getGoalStateSnapshot?.();
+					const followed = control.startWorkerAgentTask(agentId, instructions, {
 						...(workerScope ?? {}),
 						...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
-						idempotencyKey: messageIdempotencyKey(caller, replayScope, toolCallId, "start", "session"),
+						idempotencyKey: replayKey,
 						// An explicit start is new work on this specialist, correlated to the goal that is
 						// current right now; `follow_up` remains the intentional continuation.
 						newTask: {
 							...(currentGoal ? { goal: currentGoal } : {}),
-							...(reuseRequirementIds.length > 0 ? { requirementIds: reuseRequirementIds } : {}),
+							...(requirementIds.length > 0 ? { requirementIds } : {}),
 						},
 					});
 					if (!followed.started && !followed.messageId) {
@@ -2949,29 +2912,24 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						if (followedReleaseHold) {
 							return refusalResult(
 								delegateStartRejection(skipReason),
-								{ started: false, action, agentId: reuseAgentId, skipReason },
+								{ started: false, action, agentId, skipReason },
 								"operation_outcome",
 							);
 						}
 						return invalid(
 							skipReason === "unknown_agent"
-								? `unknown_agent: no reusable worker named ${reuseAgentId} in this caller's control scope; nothing started or dropped. For a fresh worker, omit agentId and keep instructions unchanged. To name a model, use model (e.g. model: "sol"); to reuse a worker, use its returned agentId.`
-								: `delegate start could not reuse worker ${reuseAgentId}: ${skipReason}`,
+								? `unknown_agent: no reusable worker named ${agentId} in this caller's control scope; nothing started or dropped. For a fresh worker, omit agentId and keep instructions unchanged. To name a model, use model (e.g. model: "sol"); to reuse a worker, use its returned agentId.`
+								: `delegate start could not reuse worker ${agentId}: ${skipReason}`,
 							{
 								started: false,
 								action,
-								agentId: reuseAgentId,
+								agentId,
 								skipReason: followed.skipReason ?? "reuse_failed",
 							},
-							skipReason === "unknown_agent"
-								? { c: "E_REF", f: "agentId", h: "USE_ID", x: reuseAgentId }
-								: undefined,
+							skipReason === "unknown_agent" ? { c: "E_REF", f: "agentId", h: "USE_ID", x: agentId } : undefined,
 						);
 					}
-					const queued =
-						followed.record === undefined ||
-						followed.record.status === "queued" ||
-						followed.record.status === "running";
+					const queued = followed.record === undefined || isActiveLaneStatus(followed.record.status);
 					const acceptanceState = followed.skipReason ?? (followed.started ? "started" : "wake pending");
 					const effectiveBinding = followed.record?.modelRef
 						? `; effective model ${followed.record.modelRef}, thinking ${followed.record.thinkingLevel ?? "unknown"}`
@@ -2982,7 +2940,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							{
 								type: "text" as const,
 								text: withStateLine(
-									`worker ${reuseAgentId} durably accepted task message ${followed.messageId} on its persistent context (lane ${followed.record?.laneId ?? "queued"}; ${acceptanceState}${effectiveBinding}${followedWaiting ? `; ${followedWaiting}` : ""})`,
+									`worker ${agentId} durably accepted task message ${followed.messageId} on its persistent context (lane ${followed.record?.laneId ?? "queued"}; ${acceptanceState}${effectiveBinding}${followedWaiting ? `; ${followedWaiting}` : ""})`,
 									followed.record?.status === "queued" || followed.record === undefined ? ["QUEUED"] : [],
 								),
 							},
@@ -2993,7 +2951,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							...(followed.record?.status === "queued" || followed.record === undefined
 								? { h: ["QUEUED" as const] }
 								: {}),
-							agentId: reuseAgentId,
+							agentId,
 							laneId: followed.record?.laneId,
 							status: followed.record?.status,
 							modelRef: followed.record?.modelRef,
@@ -3005,14 +2963,6 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						},
 					};
 				}
-				// Validated on the trimmed view, forwarded verbatim: the brief is the worker's task text.
-				const instructions = input.instructions?.trim() ? input.instructions : undefined;
-				if (!instructions)
-					return invalid("delegate start requires goal or instructions", {
-						started: false,
-						action,
-						skipReason: "missing_instructions",
-					});
 				if (input.readOnly && input.toolNames) {
 					// readOnly narrows the capability set before tools are matched against it, so an
 					// explicit shell/write/network tool can never be granted. Say so here, before a lane
@@ -3026,10 +2976,6 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					}
 				}
 				const profileId = input.profileId?.trim();
-				const requirementIds = [
-					...(input.requirementId?.trim() ? [input.requirementId.trim()] : []),
-					...(input.requirementIds ? input.requirementIds.map((id) => id.trim()).filter(Boolean) : []),
-				];
 				if (input.slices !== undefined || input.race !== undefined) {
 					return await executeDelegateFanoutStart({
 						deps,
@@ -3093,6 +3039,12 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						: {}),
 					...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
 				});
+				const startRefusal = (reason: string) =>
+					refusalResult(
+						delegateStartRejection(reason),
+						{ started: false, skipReason: reason, ...(profileId ? { profileId } : {}) },
+						isSpecialistStateRefusal(reason) ? "operation_outcome" : undefined,
+					);
 				if (deps.startWorkerDelegation) {
 					signal?.throwIfAborted();
 					// Who existed before this start: a start that landed on one of them was a reuse, which needs no hint.
@@ -3103,13 +3055,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						)?.map((agent) => agent.agentId),
 					);
 					const started = await deps.startWorkerDelegation(request, signal);
-					if (!started.started) {
-						return refusalResult(
-							delegateStartRejection(started.skipReason),
-							{ started: false, skipReason: started.skipReason, ...(profileId ? { profileId } : {}) },
-							isSpecialistStateRefusal(started.skipReason) ? "operation_outcome" : undefined,
-						);
-					}
+					if (!started.started) return startRefusal(started.skipReason);
 					const startedAgentId = started.record.agentId ?? started.record.laneId;
 					const passedOver = (
 						deps.workerAgentControl && !rosterBefore.has(startedAgentId)
@@ -3154,14 +3100,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					};
 				}
 				const run = await deps.runWorkerDelegation(request);
-				if (!run.started) {
-					const reason = run.skipReason ?? "unknown";
-					return refusalResult(
-						delegateStartRejection(reason),
-						{ started: false, skipReason: reason, ...(profileId ? { profileId } : {}) },
-						isSpecialistStateRefusal(reason) ? "operation_outcome" : undefined,
-					);
-				}
+				if (!run.started) return startRefusal(run.skipReason ?? "unknown");
 
 				const outcome = run.outcome;
 				const lines: string[] = [
@@ -3220,7 +3159,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 					{
 						started: false,
 						action,
-						...(input.agentId?.trim() ? { agentId: input.agentId.trim() } : {}),
+						...(agentId ? { agentId } : {}),
 						skipReason: conflict ? "worker_control_identity_conflict" : "worker_agent_control_error",
 					},
 					conflict ? { c: "E_DUP" } : undefined,

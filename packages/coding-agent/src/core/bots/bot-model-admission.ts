@@ -5,14 +5,12 @@
  * listing and allowance reading, and no conversation's policy). One rule for both hosts; only the facts differ.
  */
 
-import { join } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
-import { ExhaustedProviderRegistry } from "../billing-failover-controller.ts";
+import { sharedExhaustions } from "../billing-failover-controller.ts";
 import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import { meteredModelRefusalFacts } from "../delegation/worker-authority-resolver.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { OrchestrationModelUnusableCause } from "../orchestration/model-binding.ts";
-import { providerAdmissionDir } from "../provider-admission/ledger.ts";
 import {
 	allowanceExhaustion,
 	heldModelExhaustion,
@@ -36,15 +34,6 @@ export interface BotModelFacts {
 	allowance(): SubscriptionAllowancePort;
 	/** The owner's model policy for this process; absent allows every model. */
 	isModelAllowed?(model: Model<Api>): boolean;
-}
-
-/**
- * The quota exhaustions every process shares (`state/provider-admission/exhausted/`), on the provider admission clock: an
- * exhaustion with a reset time is recorded there (one with none lasts for the process that met it).
- */
-export function sharedExhaustions(agentDir: string, timers: TimerSource): ExhaustedProviderRegistry {
-	const clock = timers.port("provider-admission");
-	return new ExhaustedProviderRegistry(join(providerAdmissionDir(agentDir), "exhausted"), () => clock.now());
 }
 
 /**

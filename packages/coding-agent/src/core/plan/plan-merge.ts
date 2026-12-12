@@ -20,7 +20,7 @@ import type { Outcome } from "../delegation/worker-outcome-contract.ts";
 import { boundedLine } from "../util/bounded-line.ts";
 import { laneBranch } from "../worktree-sync/git-engine.ts";
 import type { LandingItem, LaneLanding } from "../worktree-sync/lane-landing.ts";
-import { mergeChecksOf, mergeMemberOutcome } from "./joins.ts";
+import { mergeMemberOutcome } from "./joins.ts";
 import {
 	landStepOf,
 	mergeLandNodeId,
@@ -30,7 +30,7 @@ import {
 	type PlanRuntimeState,
 	planNodeIsLandStepOf,
 } from "./plan-graph.ts";
-import { type PlanProjection, planNodeOutcome } from "./plan-view.ts";
+import { type PlanProjection, planInputOutcome } from "./plan-view.ts";
 
 /** The wait before a landing that a lock held elsewhere refused is tried again, and how many such retries a join gets. */
 export const MERGE_RETRY_MS = 30_000;
@@ -388,28 +388,6 @@ function laneOf(projection: PlanProjection, outcome: Outcome): string | undefine
 		: projection.attempts[attemptId]?.dispatch.executionContract?.worker.authority.cwd;
 }
 
-function settledOutcome(projection: PlanProjection, plan: PlanRuntimeState, nodeId: string): Outcome | undefined {
-	return plan.nodes[nodeId]?.held ? undefined : planNodeOutcome(projection, plan, nodeId);
-}
-
-/**
- * The independent checks a merge orders before itself for one member: each must have accepted the member. Returns the words
- * of the first check that did not, or undefined when every check accepted (or none was made).
- */
-function uncheckedBy(
-	projection: PlanProjection,
-	plan: PlanRuntimeState,
-	record: PlanRecord,
-	merge: PlanNodeSpec,
-	memberId: string,
-): string | undefined {
-	for (const check of mergeChecksOf(record, merge, memberId)) {
-		if (settledOutcome(projection, plan, check.id)?.status !== "succeeded")
-			return `the independent check of step ${memberId} did not accept it`;
-	}
-	return undefined;
-}
-
 /**
  * The lanes a merge lands, in record order: each member whose work is accepted, as its own lane or, when the merge made one,
  * as its land step's lane. A member's work is accepted when its own result succeeded, or when it ended only unverified and
@@ -426,15 +404,10 @@ export function mergeLanes(
 	const members: MergeLane[] = [];
 	for (const member of record.nodes) {
 		if (!merge.join?.members.includes(member.id)) continue;
-		const stated = settledOutcome(projection, plan, member.id);
-		if (stated === undefined) continue;
-		// A check that did not accept blocks the landing for a member that could otherwise land: one that succeeded, or one
-		// that only lacks the verification the check was to give.
-		const rejected = uncheckedBy(projection, plan, record, merge, member.id);
-		if (rejected !== undefined && (stated.status === "succeeded" || stated.blocker === "unverified_result"))
-			return { members, blocked: rejected };
-		const own = mergeMemberOutcome(projection, plan, record, merge, member.id);
-		if (own?.status !== "succeeded") continue;
+		const result = mergeMemberOutcome(projection, plan, record, merge, member.id);
+		if ("blocked" in result) return { members, blocked: result.blocked };
+		const own = result.outcome;
+		if (own.status !== "succeeded") continue;
 		const landStep = landStepOf(record, merge.id, member.id);
 		if (landStep === undefined) {
 			members.push({
@@ -445,7 +418,7 @@ export function mergeLanes(
 			});
 			continue;
 		}
-		const landed = settledOutcome(projection, plan, landStep.id);
+		const landed = planInputOutcome(projection, plan, landStep.id);
 		if (landed?.status !== "succeeded")
 			return { members, blocked: `the merge worker for step ${member.id} has no accepted result` };
 		members.push({

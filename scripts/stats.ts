@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { localDayKey, nextLocalMidnight } from "../packages/coding-agent/src/kernel/utils/local-day.ts";
+import { scanProjectUsage } from "./session-stats-common.mjs";
 
 interface UsageCost {
 	input?: number;
@@ -22,16 +23,14 @@ interface Usage {
 }
 
 interface AssistantMessage {
-	role?: string;
 	provider?: string;
-	usage?: Usage;
+	usage: Usage;
 	timestamp?: number;
 }
 
 interface SessionEntry {
-	type?: string;
 	timestamp?: string;
-	message?: AssistantMessage;
+	message: AssistantMessage;
 }
 
 interface Totals {
@@ -99,18 +98,6 @@ function addUsage(totals: Totals, usage: Usage, sessionFile: string): void {
 	totals.sessions.add(sessionFile);
 }
 
-function encodeSessionDir(cwd: string): string {
-	const normalized = cwd.startsWith("/") ? cwd.slice(1) : cwd;
-	return `--${normalized.replace(/\//g, "-")}--`;
-}
-
-function localDayKey(date: Date): string {
-	const year = date.getFullYear();
-	const month = String(date.getMonth() + 1).padStart(2, "0");
-	const day = String(date.getDate()).padStart(2, "0");
-	return `${year}-${month}-${day}`;
-}
-
 function parseArgs(): Args {
 	const args = process.argv.slice(2);
 	let days = 7;
@@ -162,62 +149,40 @@ function printTotals(label: string, totals: Totals): void {
 }
 
 const { days, cwd, sessionsBase } = parseArgs();
-const sessionsDir = join(sessionsBase, encodeSessionDir(cwd));
-
-if (!existsSync(sessionsDir)) {
-	throw new Error(`Sessions directory not found: ${sessionsDir}`);
-}
 
 const now = new Date();
 const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 start.setDate(start.getDate() - days + 1);
-const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+const end = nextLocalMidnight(now);
 
 const stats = new Map<string, DayStats>();
 const grandTotal = createTotals();
 
-for (const file of readdirSync(sessionsDir)) {
-	if (!file.endsWith(".jsonl")) continue;
+const directories = await scanProjectUsage(cwd, sessionsBase, (entry: SessionEntry, file: string) => {
+	const timestamp = entry.message.timestamp !== undefined ? new Date(entry.message.timestamp) : new Date(entry.timestamp ?? 0);
+	if (timestamp < start || timestamp >= end) return;
 
-	const path = join(sessionsDir, file);
-	const lines = readFileSync(path, "utf8").split("\n");
-	for (const line of lines) {
-		if (!line.trim()) continue;
-
-		let entry: SessionEntry;
-		try {
-			entry = JSON.parse(line) as SessionEntry;
-		} catch {
-			continue;
-		}
-
-		if (entry.type !== "message" || entry.message?.role !== "assistant" || !entry.message.usage) continue;
-
-		const timestamp = entry.message.timestamp !== undefined ? new Date(entry.message.timestamp) : new Date(entry.timestamp ?? 0);
-		if (timestamp < start || timestamp >= end) continue;
-
-		const dayKey = localDayKey(timestamp);
-		let dayStats = stats.get(dayKey);
-		if (!dayStats) {
-			dayStats = createDayStats();
-			stats.set(dayKey, dayStats);
-		}
-
-		const provider = entry.message.provider ?? "unknown";
-		let providerStats = dayStats.providers.get(provider);
-		if (!providerStats) {
-			providerStats = createTotals();
-			dayStats.providers.set(provider, providerStats);
-		}
-
-		addUsage(dayStats, entry.message.usage, file);
-		addUsage(providerStats, entry.message.usage, file);
-		addUsage(grandTotal, entry.message.usage, file);
+	const dayKey = localDayKey(timestamp);
+	let dayStats = stats.get(dayKey);
+	if (!dayStats) {
+		dayStats = createDayStats();
+		stats.set(dayKey, dayStats);
 	}
-}
+
+	const provider = entry.message.provider ?? "unknown";
+	let providerStats = dayStats.providers.get(provider);
+	if (!providerStats) {
+		providerStats = createTotals();
+		dayStats.providers.set(provider, providerStats);
+	}
+
+	addUsage(dayStats, entry.message.usage, file);
+	addUsage(providerStats, entry.message.usage, file);
+	addUsage(grandTotal, entry.message.usage, file);
+});
 
 console.log(`Usage for ${cwd}`);
-console.log(`Sessions: ${sessionsDir}`);
+console.log(`Sessions: ${directories.join(", ")}`);
 console.log(`Period: ${localDayKey(start)} through ${localDayKey(new Date(end.getTime() - 1))} (${days} local days)`);
 console.log("".padEnd(160, "="));
 

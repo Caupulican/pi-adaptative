@@ -36,6 +36,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { realPathIdentity } from "../autonomy/path-scope.ts";
 import type {
@@ -239,7 +240,7 @@ export class BotSessionHost {
 				hostOf: (agentId) => this.view.hostOf(agentId),
 				savedSessionOf: (agentId) => this.view.savedSessionOf(agentId),
 				waiting: (agentId) => this.readInbox(agentId).waiting,
-				runsAsSession: (record) => this.runsAsSession(record),
+				sessionBot: this.lookupSessionBot,
 				definedCwd: (record, sender) => this.admission.define(record, sender).cwd,
 				currentKey: (record, sender) => this.admission.currentKey(record, sender),
 				modelRefusal: (record, sender) =>
@@ -301,7 +302,7 @@ export class BotSessionHost {
 			savedSessionOf: (agentId) => savedSessionFile(ports.agentDir(), agentId, "follow"),
 			closedSessionOf: (agentId) => this.view.savedSessionOf(agentId),
 			waiting: (agentId) => this.readInbox(agentId).waiting,
-			runsAsSession: (record) => this.runsAsSession(record),
+			sessionBot: this.lookupSessionBot,
 			hasHome: (agentId) => this.hasHome(agentId),
 			heldElsewhere: (agentId) => this.view.heldElsewhere(agentId),
 			released: (agentId) => this.owed.released(agentId),
@@ -671,6 +672,11 @@ export class BotSessionHost {
 		return !compiled.ok || profileBotSession(compiled).route === "session";
 	}
 
+	/** Release and recovery need a live record. Routing by profile alone also serves historical views. */
+	private readonly lookupSessionBot = (agentId: string) => this.sessionBot(this.ports.store().getBot(agentId));
+	private readonly sessionBot = (record: PersistentBotRecord | undefined) =>
+		record && !record.retired && this.runsAsSession(record) ? record : undefined;
+
 	/**
 	 * The root a bot's session is defined for: the one its loaded session was built for, else `sender` (a message's), else
 	 * the root attached last.
@@ -684,8 +690,10 @@ export class BotSessionHost {
 		const stopped = () => new BotOwnerError((text) => text.botTeam.botSessionsClosing(agentId));
 		if (this.stopped) throw stopped();
 		// A close that never ends (a disposal that hangs) refuses the message instead of holding it, and every later one, forever.
-		if (!(await this.endedWithinCloseWait([this.previousStop, this.closing.get(agentId)])))
+		const closing = Promise.all([this.previousStop, this.closing.get(agentId)]);
+		if (!(await runSettlesWithin(closing, BOT_SESSION_CLOSE_WAIT_MS, this.idleTimers())))
 			throw new BotOwnerError((text) => text.botTeam.botSessionStillClosing(agentId));
+		await closing;
 		// A stop that came while the previous session closed has already counted the sessions it must close: none is built now.
 		if (this.stopped) throw stopped();
 		const record = this.ports.store().getBot(agentId);
@@ -706,20 +714,6 @@ export class BotSessionHost {
 		const built = this.loader.load(record, sender).finally(() => this.loading.delete(agentId));
 		this.loading.set(agentId, built);
 		return built;
-	}
-
-	/** Whether `closes` all ended within `BOT_SESSION_CLOSE_WAIT_MS` on the host's timers; a close that failed rejects. */
-	private async endedWithinCloseWait(closes: readonly (Promise<void> | undefined)[]): Promise<boolean> {
-		const timers = this.idleTimers();
-		let alarm: unknown;
-		const expired = new Promise<false>((resolve) => {
-			alarm = timers.setTimeout(() => resolve(false), BOT_SESSION_CLOSE_WAIT_MS);
-		});
-		try {
-			return await Promise.race([Promise.all(closes).then(() => true), expired]);
-		} finally {
-			timers.clearTimeout(alarm);
-		}
 	}
 
 	/**
@@ -847,9 +841,7 @@ export class BotSessionHost {
 			this.armIdle(entry);
 			return;
 		}
-		void this.close(entry.agentId).catch((error: unknown) =>
-			this.ports.warn(interfaceText().botTeam.botSessionCloseFailed(entry.agentId, errorText(error))),
-		);
+		this.closeInBackground(entry.agentId);
 	}
 
 	/**
@@ -926,9 +918,7 @@ export class BotSessionHost {
 		for (const entry of [...this.entries.values()]) {
 			if (!this.ports.leavesTo?.(entry.cwd) || this.holdsLoaded(entry)) continue;
 			if (this.inboxMayHold(agentDir, entry.agentId)) continue;
-			void this.close(entry.agentId).catch((error: unknown) =>
-				this.ports.warn(interfaceText().botTeam.botSessionCloseFailed(entry.agentId, errorText(error))),
-			);
+			this.closeInBackground(entry.agentId);
 		}
 	}
 
@@ -983,6 +973,12 @@ export class BotSessionHost {
 		}
 	}
 
+	private closeInBackground(agentId: string, next?: "retake"): void {
+		void this.close(agentId).then(next === "retake" ? () => this.owed.ask(agentId) : undefined, (error: unknown) =>
+			this.ports.warn(interfaceText().botTeam.botSessionCloseFailed(agentId, errorText(error))),
+		);
+	}
+
 	/**
 	 * Closes the bot's session and gives its lock back; the next message builds a new one. Every step runs whatever an
 	 * earlier one threw, in order: the lock is given back only once the session's disposal settled, so no other host
@@ -1033,8 +1029,7 @@ export class BotSessionHost {
 	 */
 	interrupt(agentId: string): { readonly stopped: boolean; readonly elsewhere?: string } {
 		const entry = this.entries.get(agentId);
-		const record = this.ports.store().getBot(agentId);
-		if (!entry && (!record || record.retired || !this.runsAsSession(record))) return { stopped: false };
+		if (!entry && !this.lookupSessionBot(agentId)) return { stopped: false };
 		const sender = this.ports.sender();
 		const from = { pid: process.pid, ...inboxSender(sender) };
 		if (!entry) {
@@ -1084,11 +1079,7 @@ export class BotSessionHost {
 			return;
 		}
 		if (entry && entry.profileKey !== this.admission.currentKey(record, entry.builtFor))
-			void this.close(record.agentId).then(
-				() => this.owed.ask(record.agentId),
-				(error: unknown) =>
-					this.ports.warn(interfaceText().botTeam.botSessionCloseFailed(record.agentId, errorText(error))),
-			);
+			this.closeInBackground(record.agentId, "retake");
 		// A closed session owed work the old record could not run (a wake refused at its start) is taken up on the new one.
 		else if (!entry) this.owed.unhosted(record.agentId);
 	}
@@ -1103,7 +1094,7 @@ export class BotSessionHost {
 		let offPath = false;
 		try {
 			const record = this.ports.store().getBot(agentId);
-			offPath = record === undefined || record.retired || !this.runsAsSession(record);
+			offPath = !this.sessionBot(record);
 			if (record) this.recordChanged(record);
 			this.toldChangeNotApplied.delete(agentId);
 		} catch (error) {
@@ -1123,12 +1114,7 @@ export class BotSessionHost {
 	private retakeRefused(agentId: string): void {
 		const entry = this.entries.get(agentId);
 		if (!entry) this.owed.ask(agentId);
-		else if (!this.holdsLoaded(entry))
-			void this.close(agentId).then(
-				() => this.owed.ask(agentId),
-				(error: unknown) =>
-					this.ports.warn(interfaceText().botTeam.botSessionCloseFailed(agentId, errorText(error))),
-			);
+		else if (!this.holdsLoaded(entry)) this.closeInBackground(agentId, "retake");
 	}
 
 	private hasHome(agentId: string): boolean {

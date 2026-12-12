@@ -23,13 +23,17 @@
 
 import { randomUUID } from "node:crypto";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import {
+	type AttemptRuntimeState,
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+	type TaskRuntimeProjection,
+} from "../orchestration/task-runtime-state.ts";
 import { owesParentItsResult } from "../orchestration/worker-terminal-notification.ts";
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
 import type { BotAskRootResult } from "./bot-message-contract.ts";
 import { BotUnreachableError } from "./bot-unreachable.ts";
-import { ACTIVE_ATTEMPT_STATUSES, delegationBudgetLeftUsd, delegationBudgetStop } from "./delegation-spend.ts";
+import { delegationBudgetLeftUsd, delegationBudgetStop } from "./delegation-spend.ts";
 import type { LeaderControllerDeps } from "./leader-controller-ports.ts";
 import {
 	admitChain,
@@ -58,6 +62,7 @@ import {
 	type DelegationCloseReason,
 	type DelegationRecord,
 	earliestDeadlineMs,
+	isOpenDelegation,
 	LeaderDelegationLedger,
 	openDescendantsDeepestFirst,
 	readDelegations,
@@ -89,10 +94,6 @@ interface LeaderRetry {
 	at: number;
 	delay: number;
 	visited: boolean;
-}
-
-function isOpen(record: DelegationRecord): boolean {
-	return record.state !== "closed";
 }
 
 function iso(ms: number): string {
@@ -205,7 +206,7 @@ export class LeaderController {
 
 	/** True while a bot leads an open delegation: retiring it then would orphan the goal. */
 	leadsOpenDelegation(alias: string): boolean {
-		return this.ledger.list().some((record) => isOpen(record) && record.charter.leader === alias);
+		return this.ledger.list().some((record) => isOpenDelegation(record) && record.charter.leader === alias);
 	}
 
 	/**
@@ -479,7 +480,7 @@ export class LeaderController {
 	 */
 	mailSent(objectiveId: string, mail: Omit<GoalMail, "objectiveId" | "sentAt" | "awaitedAt" | "end">): boolean {
 		const record = this.ledger.get(objectiveId);
-		if (record === undefined || !isOpen(record)) return false;
+		if (record === undefined || !isOpenDelegation(record)) return false;
 		this.deps.mail.sent({ ...mail, objectiveId });
 		this.mailsInFlight.add(mail.mailId);
 		return true;
@@ -499,7 +500,7 @@ export class LeaderController {
 	goalOfMail(mailId: string): string | undefined {
 		const objectiveId = this.deps.mail.openMail(mailId)?.objectiveId;
 		const record = objectiveId === undefined ? undefined : this.ledger.get(objectiveId);
-		return record && isOpen(record) ? record.objectiveId : undefined;
+		return record && isOpenDelegation(record) ? record.objectiveId : undefined;
 	}
 
 	/** The mail the goal's workers sent bots that answer in sessions of their own, open and recently ended. */
@@ -577,7 +578,7 @@ export class LeaderController {
 		const records = readDelegations(snapshot);
 		// The mail kept for goals the store no longer holds open (or at all) is released.
 		this.deps.mail.retainGoals(
-			new Set(records.filter(isOpen).map((record) => record.objectiveId)),
+			new Set(records.filter(isOpenDelegation).map((record) => record.objectiveId)),
 			new Set(records.map((record) => record.objectiveId)),
 		);
 		if (records.length === 0) return;
@@ -594,7 +595,7 @@ export class LeaderController {
 			if (this.disposed) return;
 			// A nested goal that an earlier cascade of this pass closed is read from the store, not from the snapshot taken before it.
 			const record = this.ledger.get(listed.objectiveId) ?? listed;
-			if (record.state === "closed") {
+			if (!isOpenDelegation(record)) {
 				if (!this.settled.has(record.objectiveId)) await this.settleClosed(record, snapshot, bots, aliasOf);
 				continue;
 			}
@@ -643,10 +644,14 @@ export class LeaderController {
 				continue;
 			}
 			const last = leaderTurns.at(-1);
-			if (!last || ACTIVE_ATTEMPT_STATUSES.has(last.status)) continue;
+			if (!last || NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(last.status)) continue;
 			// A bot's result that has not reached the agent that started it is the goal's unfinished work: its handoff files
 			// that agent's next turn under the goal, and a goal that settled first would leave that turn outside it.
-			if (ownedTurns.some((turn) => ACTIVE_ATTEMPT_STATUSES.has(turn.status) || owesParentItsResult(snapshot, turn)))
+			if (
+				ownedTurns.some(
+					(turn) => NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(turn.status) || owesParentItsResult(snapshot, turn),
+				)
+			)
 				continue;
 			// A message filed under this goal still waiting in a bot's mailbox is the goal's unfinished work; an owner's chat is not.
 			if (this.deps.hasPendingDelegatedMessage(record.objectiveId)) continue;
@@ -665,7 +670,7 @@ export class LeaderController {
 			}
 			// A goal this leader handed on settles first: each one is open, or its Outcome has not reached this leader yet.
 			const handedOn = records.filter((child) => child.charter.parentObjectiveId === record.objectiveId);
-			if (handedOn.some((child) => isOpen(child) || !child.outcomeDeliveredToParent)) continue;
+			if (handedOn.some((child) => isOpenDelegation(child) || !child.outcomeDeliveredToParent)) continue;
 			const outcome = this.composeOutcome(record, snapshot, leaderTurns, ownedTurns, "settled");
 			const closed = this.ledger.close(record.objectiveId, outcome, "settled");
 			harnessLog.info("leaders", "a delegated goal ended", () => ({
@@ -726,7 +731,7 @@ export class LeaderController {
 	): DelegationRecord | undefined {
 		const parentId = record.charter.parentObjectiveId;
 		const parent = parentId === undefined ? undefined : records.find((entry) => entry.objectiveId === parentId);
-		return parent && isOpen(parent) ? parent : undefined;
+		return parent && isOpenDelegation(parent) ? parent : undefined;
 	}
 
 	private sendToLeader(
@@ -771,7 +776,7 @@ export class LeaderController {
 		for (const notification of Object.values(snapshot.notifications)) {
 			if (notification.status !== "pending" || !notification.attemptId) continue;
 			const attempt = snapshot.attempts[notification.attemptId];
-			if (!attempt || ACTIVE_ATTEMPT_STATUSES.has(attempt.status)) continue;
+			if (!attempt || NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) continue;
 			if (records.some((record) => this.belongs(snapshot, record, attempt))) ids.push(notification.notificationId);
 		}
 		if (ids.length > 0) this.deps.acknowledge(ids);
@@ -786,7 +791,7 @@ export class LeaderController {
 
 	/** One delegation per leader at a time, oldest first, and only once the leader has no other turn running. */
 	private async dispatchQueued(bots: ReadonlyMap<string, LeaderBotView>): Promise<boolean> {
-		const records = this.ledger.list().filter(isOpen);
+		const records = this.ledger.list().filter(isOpenDelegation);
 		const busy = new Set(
 			records.filter((record) => record.state !== "queued").map((record) => record.charter.leader),
 		);
@@ -823,7 +828,7 @@ export class LeaderController {
 					error: error instanceof Error ? error.message : String(error),
 				}));
 				const current = this.ledger.get(record.objectiveId);
-				if (current && isOpen(current)) this.forceClose(current, "leader_unavailable");
+				if (current && isOpenDelegation(current)) this.forceClose(current, "leader_unavailable");
 			}
 		}
 		return changed;

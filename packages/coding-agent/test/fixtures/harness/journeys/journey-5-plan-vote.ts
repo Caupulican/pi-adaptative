@@ -1,6 +1,8 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
+import { planNodePacket, planStepEvidence } from "../../../../src/core/plan/plan-evidence.ts";
+import { planNodeOutcome } from "../../../../src/core/plan/plan-view.ts";
 import { createBarrier } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {
@@ -91,6 +93,19 @@ export async function runJourney5PlanVotePhase(world: HarnessWorld, session: Age
 	await withDeadline(trace, "J5 vote: the plan's result woke the root", done.promise, 60_000);
 	await withDeadline(trace, "J5 vote: root idle", session.waitForForegroundIdle());
 	const plan = planTitled(session, TITLE);
+	// A selected vote carries its own outcome even if a later projection no longer exposes that task's result.
+	const snapshot = session.backgroundLanes.getTaskRuntimeSnapshot()!;
+	const member = CANDIDATES[0];
+	const selected = planNodeOutcome(snapshot, plan, member)!;
+	const later = { ...snapshot, tasks: {} };
+	expect(planNodePacket(later, plan, member, () => undefined)).toBeUndefined();
+	const reads: [string, string | undefined][] = [];
+	const evidence = planStepEvidence(later, plan, member, selected, (task, attempt) => {
+		reads.push([task, attempt]);
+		return undefined;
+	});
+	expect(reads).toEqual([[plan.nodes[member]!.release!.taskId, selected.attempts.at(-1)!.attemptId]]);
+	expect(evidence.packet).toEqual(planNodePacket(snapshot, plan, member, () => undefined));
 	const record = "title" in plan.record ? plan.record : undefined;
 	const join = plan.nodes.pick?.join;
 	// An outcome written by a newer build is opaque; this build wrote this one.

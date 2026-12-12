@@ -51,7 +51,7 @@ export const scalarQuestionSchema = Type.Union([
 	),
 ]);
 
-export const questionSchema = Type.Union([
+const questionSchema = Type.Union([
 	...scalarQuestionSchema.anyOf,
 	Type.Object({ type: Type.Literal("box"), instructions: contextSchema }, { additionalProperties: false }),
 ]);
@@ -162,7 +162,7 @@ export function validateTypeSafeInput(kind: "review" | "evaluation", value: unkn
 	}
 }
 
-const probability = Type.Number({ minimum: 0, maximum: 1 });
+export const probability = Type.Number({ minimum: 0, maximum: 1 });
 const distribution = Type.Record(Type.String(), probability);
 const answerSchema = Type.Union([
 	Type.Object({

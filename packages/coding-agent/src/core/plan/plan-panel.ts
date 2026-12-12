@@ -4,6 +4,7 @@
  * bounded: intents and titles are clipped and the inspection lists at most `PLAN_LIMITS.nodes` steps per plan.
  */
 
+import { singleLinePreview } from "@caupulican/pi-ai";
 import { interfaceText } from "../language/interface-text.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import type { OrchestrationPanelRow, OrchestrationRowStatus } from "../tools/orchestration-panel.ts";
@@ -13,12 +14,6 @@ import type { PlanCounts, PlanNodeView, PlanView } from "./plan-view.ts";
 
 /** Characters a step intent, a plan title and a held step's detail keep on screen. */
 export const PLAN_PANEL_LIMITS = { intentChars: 120, titleChars: 60, detailChars: 240 } as const;
-
-/** One line of model or owner text, whitespace folded, clipped to `max` characters. */
-function clip(text: string, max: number): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
-}
 
 function steps(count: number): string {
 	return interfaceText().autonomyCommands.plan.steps(count);
@@ -61,8 +56,8 @@ function stepDetailLines(node: PlanNodeView): string[] {
 			? [words.pinnedNoMachine(pinnedMachineWords(node))]
 			: [];
 	return [
-		...pinned.map((line) => clip(line, PLAN_PANEL_LIMITS.detailChars)),
-		...(node.doubts ?? []).map((doubt) => clip(words.doubt(doubt), PLAN_PANEL_LIMITS.detailChars)),
+		...pinned.map((line) => singleLinePreview(line, PLAN_PANEL_LIMITS.detailChars)),
+		...(node.doubts ?? []).map((doubt) => singleLinePreview(words.doubt(doubt), PLAN_PANEL_LIMITS.detailChars)),
 	];
 }
 
@@ -135,7 +130,7 @@ export function planCountWords(counts: PlanCounts): string[] {
 /** The section heading the plan's rows sit under: title, then counts or how it ended. */
 export function planSectionHeading(view: PlanView): string {
 	const words = interfaceText().autonomyCommands.plan;
-	const title = clip(view.title, PLAN_PANEL_LIMITS.titleChars);
+	const title = singleLinePreview(view.title, PLAN_PANEL_LIMITS.titleChars);
 	if (view.status === "unsupported" || view.status === "lost")
 		return [words.heading(title), words.status[view.status]].join(" · ");
 	const tail = view.status === "active" ? planCountWords(view.counts) : [words.status[view.status]];
@@ -145,11 +140,11 @@ export function planSectionHeading(view: PlanView): string {
 export function planNodePanelRow(view: PlanView, node: PlanNodeView): OrchestrationPanelRow {
 	return {
 		status: rowStatus(node),
-		label: clip(node.intent, PLAN_PANEL_LIMITS.intentChars),
+		label: singleLinePreview(node.intent, PLAN_PANEL_LIMITS.intentChars),
 		section: planSectionHeading(view),
 		meta: nodeWords(node),
 		details: [
-			...(node.held ? [clip(node.held.detail, PLAN_PANEL_LIMITS.detailChars)] : []),
+			...(node.held ? [singleLinePreview(node.held.detail, PLAN_PANEL_LIMITS.detailChars)] : []),
 			...stepDetailLines(node),
 		],
 	};
@@ -177,7 +172,7 @@ export function planStepByAttempt(
 	const byAttempt = new Map<string, string>();
 	for (const node of views.flatMap((view) => view.nodes)) {
 		if (node.taskId === undefined) continue;
-		const intent = clip(node.intent, PLAN_PANEL_LIMITS.intentChars);
+		const intent = singleLinePreview(node.intent, PLAN_PANEL_LIMITS.intentChars);
 		for (const attemptId of projection.tasks[node.taskId]?.attemptIds ?? []) byAttempt.set(attemptId, intent);
 	}
 	return byAttempt;
@@ -203,7 +198,7 @@ export function planStatusLine(view: Pick<PlanView, "title" | "status" | "counts
 		counts.heldOnOwner > 0 ? words.statusLineWaitingOnOwner(steps(counts.heldOnOwner)) : undefined,
 		view.status === "paused" ? words.paused : undefined,
 	].filter((part): part is string => part !== undefined);
-	return words.statusLine(clip(view.title, PLAN_LIMITS.titleChars), parts.join(", "));
+	return words.statusLine(singleLinePreview(view.title, PLAN_LIMITS.titleChars), parts.join(", "));
 }
 
 export interface PlanInspectionOptions {
@@ -216,22 +211,22 @@ function inspectOpenPlan(view: PlanView, options: PlanInspectionOptions): string
 	const shown = view.nodes.slice(0, PLAN_LIMITS.nodes);
 	const known = view.rootOwned.flatMap((id) => {
 		const text = options.requirementText?.(id);
-		return text ? [clip(text, PLAN_PANEL_LIMITS.intentChars)] : [];
+		return text ? [singleLinePreview(text, PLAN_PANEL_LIMITS.intentChars)] : [];
 	});
 	const unnamed = view.rootOwned.length - known.length;
 	return [
 		words.openHead(
-			clip(view.title, PLAN_LIMITS.titleChars),
+			singleLinePreview(view.title, PLAN_LIMITS.titleChars),
 			view.version,
 			words.status[view.status],
 			planCountWords(view.counts).join(", "),
 		),
 		...(view.unjudged ? [words.unjudged] : []),
 		...shown.flatMap((node, index) => {
-			const detail = node.held ? `: ${clip(node.held.detail, PLAN_PANEL_LIMITS.detailChars)}` : "";
+			const detail = node.held ? `: ${singleLinePreview(node.held.detail, PLAN_PANEL_LIMITS.detailChars)}` : "";
 			const step = words.openStep(
 				index + 1,
-				clip(node.intent, PLAN_PANEL_LIMITS.intentChars),
+				singleLinePreview(node.intent, PLAN_PANEL_LIMITS.intentChars),
 				nodeWords(node).join(", "),
 			);
 			return [`${step}${detail}`, ...stepDetailLines(node).map((line) => `     ${line}`)];
@@ -251,9 +246,11 @@ function inspectClosedPlan(view: PlanView): string {
 	const words = interfaceText().autonomyCommands.plan;
 	if (view.status === "unsupported") return words.unsupportedHeading(view.planId);
 	if (view.status === "lost") return words.lostHeading(view.planId);
-	const reason = view.closedReason ? words.closedReason(clip(view.closedReason, PLAN_PANEL_LIMITS.detailChars)) : "";
+	const reason = view.closedReason
+		? words.closedReason(singleLinePreview(view.closedReason, PLAN_PANEL_LIMITS.detailChars))
+		: "";
 	return words.closed(
-		clip(view.title, PLAN_LIMITS.titleChars),
+		singleLinePreview(view.title, PLAN_LIMITS.titleChars),
 		view.version,
 		words.status[view.status],
 		reason,

@@ -60,12 +60,6 @@ function pairingKey(message: AgentMessage): string {
 		: `${message.role}\u0000${message.timestamp}`;
 }
 
-function appendTo<K, V>(map: Map<K, V[]>, key: K, value: V): void {
-	const list = map.get(key);
-	if (list) list.push(value);
-	else map.set(key, [value]);
-}
-
 /**
  * The handler's messages with every host record restored. Each input message claims the first unclaimed output message with its key,
  * so the handler's own additions keep their place. A claimed host record the handler left unchanged stays as returned; one it changed
@@ -78,27 +72,26 @@ function restoreHostRecords(
 	hostKinds: ReadonlySet<string>,
 	report: GuardReport,
 ): AgentMessage[] {
-	const claimable = new Map<string, number[]>();
-	for (const [index, message] of output.entries()) appendTo(claimable, pairingKey(message), index);
-	const survivors = input.map((message) => ({ message, index: claimable.get(pairingKey(message))?.shift() }));
+	const claimable = Map.groupBy(output.keys(), (index) => pairingKey(output[index]!));
 	const inputOf = new Map<number, AgentMessage>();
-	for (const { message, index } of survivors) if (index !== undefined) inputOf.set(index, message);
-
-	// Keyed by the output index of the anchoring survivor; -1 is the head.
-	const returnAfter = new Map<number, AgentMessage[]>();
-	let anchor = -1;
-	for (const { message, index } of survivors) {
+	// Slot zero precedes all output. Each subsequent slot follows its surviving message.
+	const restored: AgentMessage[][] = [];
+	let slot = 0;
+	for (const message of input) {
+		const index = claimable.get(pairingKey(message))?.shift();
 		if (index !== undefined) {
-			anchor = index;
+			inputOf.set(index, message);
+			slot = index + 1;
 			continue;
 		}
 		const kind = hostRecordKind(message);
 		if (kind === undefined) continue;
 		report("restored", kind);
-		appendTo(returnAfter, anchor, message);
+		restored[slot] ??= [];
+		restored[slot].push(message);
 	}
 
-	const result: AgentMessage[] = [...(returnAfter.get(-1) ?? [])];
+	const result = restored[0] ?? [];
 	output.forEach((message, index) => {
 		const original = inputOf.get(index);
 		if (original === undefined) {
@@ -114,7 +107,8 @@ function restoreHostRecords(
 				result.push(message);
 			}
 		}
-		result.push(...(returnAfter.get(index) ?? []));
+		const following = restored[index + 1];
+		if (following) result.push(...following);
 	});
 	return result;
 }

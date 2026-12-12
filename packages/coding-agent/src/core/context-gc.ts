@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -18,10 +17,16 @@ import {
 } from "../kernel/message-revision.ts";
 import { parentInputMetadataOfMessage } from "../kernel/session/parent-input-ledger.ts";
 import { classifyTransientRecord, transientRecordPackedDetails } from "../kernel/transient-records.ts";
+import { domainSha256 } from "../kernel/utils/sha256.ts";
 import { normalizePath } from "../utils/paths.ts";
 import type { SentPrefixRewriteVerdict } from "./compaction/early-compaction-economics.ts";
 import { CONTEXT_ORIGINAL_KEY, type ContextOriginalMetadata } from "./context/artifact-retrieval.ts";
-import { type ContextGcPackedRecord, type ContextGcReport, recordPack } from "./context/context-gc-report.ts";
+import {
+	type ContextGcPackedRecord,
+	type ContextGcReport,
+	emptyContextGcReport,
+	recordPack,
+} from "./context/context-gc-report.ts";
 import { quantizeRecentBoundary, resolveRecentBoundaryStride } from "./context/prefix-stability.ts";
 import { PACKED_TOOL_OUTPUT_TOOLS } from "./context/tool-output-packer.ts";
 import { boundedTextPreview } from "./text-preview.ts";
@@ -253,7 +258,7 @@ function normalizeSemanticMemoryGcSettings(settings?: SemanticMemoryGcSettings):
 	};
 }
 
-function normalizeContextGcSettings(settings?: ContextGcSettings): NormalizedContextGcSettings {
+export function getContextGcSettings(settings?: ContextGcSettings): NormalizedContextGcSettings {
 	const preserveRecentMessages = Math.max(
 		0,
 		Math.floor(settings?.preserveRecentMessages ?? DEFAULT_CONTEXT_GC_SETTINGS.preserveRecentMessages),
@@ -269,10 +274,6 @@ function normalizeContextGcSettings(settings?: ContextGcSettings): NormalizedCon
 		tools: settings?.tools && settings.tools.length > 0 ? settings.tools : DEFAULT_CONTEXT_GC_SETTINGS.tools,
 		semanticMemory: normalizeSemanticMemoryGcSettings(settings?.semanticMemory),
 	};
-}
-
-export function getContextGcSettings(settings?: ContextGcSettings): NormalizedContextGcSettings {
-	return normalizeContextGcSettings(settings);
 }
 
 function textContentParts(content: unknown): string[] | undefined {
@@ -650,11 +651,7 @@ function emitMemoizedPack(pass: PackingPass, messageIndex: number, memo: PackedM
 	const retrievalAvailable =
 		memo.availabilityEpoch !== epoch ? contextOriginalAvailable(p) : memo.record.retrievalAvailable;
 	const record: ContextGcPackedRecord = { ...memo.record, messageIndex, retrievalAvailable };
-	writePacked(pass, messageIndex, memo);
-	recordPack(pass.report, record);
-	pass.report.originalTokens += record.originalTokens;
-	pass.report.packedTokens += record.packedTokens;
-	pass.pending.push({ record, originalText: memo.originalText, availabilityOwner: memo.record });
+	writePacked(pass, messageIndex, memo, record);
 }
 
 interface PackDecision {
@@ -664,7 +661,7 @@ interface PackDecision {
 	readonly originalText: string;
 	readonly key: string;
 	readonly record: ContextGcPackedRecord;
-	readonly makePacked: (message: AgentMessage, record: ContextGcPackedRecord) => AgentMessage;
+	readonly source: AgentMessage;
 }
 
 function packedShape(record: ContextGcPackedRecord): string {
@@ -717,9 +714,12 @@ function buildSummary(record: ContextGcPackedRecord): string {
 	return lines.join("\n");
 }
 
-function gcDetails(message: { details?: unknown }, record: ContextGcPackedRecord): Record<string, unknown> {
-	return {
-		...(typeof message.details === "object" && message.details !== null ? message.details : {}),
+/** Keep the source role and kind. Only superseded host records use string content. */
+function makePacked(message: AgentMessage, record: ContextGcPackedRecord): AgentMessage {
+	const summary = buildSummary(record);
+	const prior = "details" in message ? message.details : undefined;
+	const details = {
+		...(typeof prior === "object" && prior !== null ? prior : {}),
 		contextGc: {
 			packed: true,
 			originalChars: record.originalChars,
@@ -728,32 +728,9 @@ function gcDetails(message: { details?: unknown }, record: ContextGcPackedRecord
 			reason: record.reason,
 		},
 	};
-}
-
-function makePackedToolResult(message: ToolResultMessage, record: ContextGcPackedRecord): ToolResultMessage {
-	const summary = buildSummary(record);
 	return {
 		...message,
-		content: [{ type: "text", text: summary }],
-		details: gcDetails(message, record),
-	};
-}
-
-/** A superseded record keeps its role and kind, so record resolution still sees the kind's history. */
-function makePackedTransientRecord(message: AgentMessage, record: ContextGcPackedRecord): AgentMessage {
-	return {
-		...(message as unknown as Record<string, unknown>),
-		content: buildSummary(record),
-		details: transientRecordPackedDetails(gcDetails(message as { details?: unknown }, record), "context_gc"),
-	} as AgentMessage;
-}
-
-function makePackedSemanticMemoryMessage(message: AgentMessage, record: ContextGcPackedRecord): AgentMessage {
-	const summary = buildSummary(record);
-	const details = gcDetails(message as { details?: unknown }, record);
-	return {
-		...(message as unknown as Record<string, unknown>),
-		content: [{ type: "text", text: summary }],
+		content: record.reason === "superseded-transient-record" ? summary : [{ type: "text", text: summary }],
 		details: message.role === "custom" ? transientRecordPackedDetails(details, "context_gc") : details,
 	} as AgentMessage;
 }
@@ -776,7 +753,7 @@ interface PackingPass {
 	}>;
 }
 
-function writePacked(pass: PackingPass, index: number, memo: PackedMemo): void {
+function writePacked(pass: PackingPass, index: number, memo: PackedMemo, record: ContextGcPackedRecord): void {
 	if (!pass.nextMessages) {
 		const prefix = pass.prefix;
 		pass.nextMessages = prefix ? prefix.messages.slice(0, prefix.count) : pass.messages.slice();
@@ -787,10 +764,14 @@ function writePacked(pass: PackingPass, index: number, memo: PackedMemo): void {
 	}
 	if (pass.nextMessages[index] !== memo.packed) pass.nextMessages[index] = memo.packed;
 	pass.retained.push([index, memo]);
+	recordPack(pass.report, record);
+	pass.report.originalTokens += record.originalTokens;
+	pass.report.packedTokens += record.packedTokens;
+	pass.pending.push({ record, originalText: memo.originalText, availabilityOwner: memo.record });
 }
 
-function commitPackedMessage(pass: PackingPass, decision: PackDecision & { source: AgentMessage }): void {
-	const { index: messageIndex, message, source, memo, originalText, key, record, makePacked } = decision;
+function commitPackedMessage(pass: PackingPass, decision: PackDecision): void {
+	const { index: messageIndex, message, source, memo, originalText, key, record } = decision;
 	record.digest = pass.options.curation?.resolveDigest?.(key);
 	pass.resolvedDigests.set(key, record.digest);
 	// Fires before the replacement is measured, as it always has: the hook sees the record with its
@@ -822,15 +803,7 @@ function commitPackedMessage(pass: PackingPass, decision: PackDecision & { sourc
 		};
 		pass.published.set(message, accepted);
 	}
-	writePacked(pass, messageIndex, accepted);
-	recordPack(pass.report, record);
-	pass.report.originalTokens += record.originalTokens;
-	pass.report.packedTokens += record.packedTokens;
-	pass.pending.push({
-		record,
-		originalText,
-		availabilityOwner: accepted.record,
-	});
+	writePacked(pass, messageIndex, accepted, record);
 }
 
 function noEffectResult(messages: AgentMessage[], report: ContextGcReport): ContextGcResult {
@@ -850,15 +823,8 @@ export function applyContextGc(
 		admitSentPrefixRewrite?: (batch: SentPrefixRewriteBatch) => SentPrefixRewriteVerdict;
 	},
 ): ContextGcResult {
-	const settings = normalizeContextGcSettings(rawSettings);
-	const baseReport: ContextGcReport = {
-		enabled: settings.enabled,
-		packedCount: 0,
-		originalTokens: 0,
-		packedTokens: 0,
-		savedTokens: 0,
-		records: [],
-	};
+	const settings = getContextGcSettings(rawSettings);
+	const baseReport = emptyContextGcReport(settings.enabled);
 	if (!settings.enabled) return { ...noEffectResult(messages, baseReport), compressionPolicy: "disabled" };
 
 	const options: ContextGcOptions = {
@@ -930,12 +896,35 @@ export function applyContextGc(
 		}
 	}
 	countHistoryWork(messages, "oldRowsRead", options.frozenBelow - unchangedFrozen);
-	const decisions: Array<PackDecision & { source: AgentMessage }> = [];
-	const consider = (decision: PackDecision) => {
-		// Only offer replacements we can reproduce on a frozen follow-up. Disk-backed accessors
-		// stay in their original form and keep their payload under the session store's ownership.
-		const source = decision.memo?.source ?? immutableHistoryMessage(decision.message);
-		if (source) decisions.push({ ...decision, source });
+	const decisions: PackDecision[] = [];
+	const consider = (
+		index: number,
+		memo: PackedMemo | undefined,
+		originalText: string,
+		key: string,
+		fields: Pick<ContextGcPackedRecord, "toolName" | "toolCallId" | "reason" | "path" | "command" | "retrieved">,
+	) => {
+		const message = messages[index]!;
+		const storagePath = storagePathFor(options.storageDir, key);
+		const record: ContextGcPackedRecord = {
+			...fields,
+			messageIndex: index,
+			key,
+			originalChars: originalText.length,
+			originalTokens: memo?.originalTokens ?? estimateTokens(message),
+			packedTokens: 0,
+			storagePath,
+			retrievalAvailable: contextOriginalAvailable(storagePath),
+		};
+		if (
+			record.reason === "superseded-transient-record" &&
+			index < options.frozenBelow &&
+			originalText.length - buildSummary(record).length < Math.max(options.minToolResultChars, 2_000)
+		)
+			return;
+		// Disk-backed accessors must keep their original session-owned payload.
+		const source = memo?.source ?? immutableHistoryMessage(message);
+		if (source) decisions.push({ index, message, memo, originalText, key, record, source });
 	};
 
 	for (let index = unchangedFrozen; index < messages.length; index++) {
@@ -966,73 +955,26 @@ export function applyContextGc(
 		) {
 			const originalText = memo?.originalText ?? message.content;
 			if (originalText.length >= options.minToolResultChars) {
-				const originalTokens = memo?.originalTokens ?? estimateTokens(message);
-				const key =
-					memo?.key ??
-					createHash("sha256")
-						.update("transient-record\0")
-						.update(message.customType)
-						.update("\0")
-						.update(originalText)
-						.digest("hex")
-						.slice(0, 24);
-				const storagePath = storagePathFor(options.storageDir, key);
-				const record: ContextGcPackedRecord = {
+				const key = memo?.key ?? domainSha256("transient-record", message.customType, originalText).slice(0, 24);
+				consider(index, memo, originalText, key, {
 					toolName: message.customType,
 					toolCallId: `record-${index}`,
-					messageIndex: index,
 					reason: "superseded-transient-record",
-					originalChars: originalText.length,
-					originalTokens,
-					packedTokens: 0,
-					storagePath,
-					retrievalAvailable: contextOriginalAvailable(storagePath),
-					key,
-				};
-				if (
-					index >= options.frozenBelow ||
-					originalText.length - buildSummary(record).length >= Math.max(options.minToolResultChars, 2_000)
-				) {
-					consider({ index, message, memo, originalText, key, record, makePacked: makePackedTransientRecord });
-				}
+				});
 				continue;
 			}
 		}
 		if (semanticIndexSet.has(index) && !preservedSemanticIndexes.has(index) && index < recentStart) {
 			const originalText = memo?.originalText ?? agentMessageText(message);
 			if (originalText && originalText.length >= options.semanticMemory.minChars) {
-				const originalTokens = memo?.originalTokens ?? estimateTokens(message);
 				const key =
 					memo && memo.keyIndex === index
 						? memo.key
-						: createHash("sha256")
-								.update("semantic-memory\0")
-								.update(String(index))
-								.update("\0")
-								.update(originalText)
-								.digest("hex")
-								.slice(0, 24);
-				const storagePath = storagePathFor(options.storageDir, key);
-				const record: ContextGcPackedRecord = {
+						: domainSha256("semantic-memory", String(index), originalText).slice(0, 24);
+				consider(index, memo, originalText, key, {
 					toolName: message.role === "custom" ? message.customType : "semantic-context",
 					toolCallId: `semantic-${index}`,
-					messageIndex: index,
 					reason: "stale-semantic-memory",
-					originalChars: originalText.length,
-					originalTokens,
-					packedTokens: 0,
-					storagePath,
-					retrievalAvailable: contextOriginalAvailable(storagePath),
-					key,
-				};
-				consider({
-					index,
-					message,
-					memo,
-					originalText,
-					key,
-					record,
-					makePacked: makePackedSemanticMemoryMessage,
 				});
 				continue;
 			}
@@ -1054,44 +996,17 @@ export function applyContextGc(
 			reason = "superseded-read";
 		}
 
-		const originalTokens = memo?.originalTokens ?? estimateTokens(message);
 		// A retrieved slice of a stored original packs back to that original's key.
 		const retrievedKey = message.toolName === "artifact_retrieve" ? retrievedContextKey(message.details) : undefined;
 		const key =
-			retrievedKey ??
-			memo?.key ??
-			createHash("sha256")
-				.update(message.toolName)
-				.update("\0")
-				.update(message.toolCallId)
-				.update("\0")
-				.update(originalText)
-				.digest("hex")
-				.slice(0, 24);
-		const storagePath = storagePathFor(options.storageDir, key);
-		const record: ContextGcPackedRecord = {
+			retrievedKey ?? memo?.key ?? domainSha256(message.toolName, message.toolCallId, originalText).slice(0, 24);
+		consider(index, memo, originalText, key, {
 			toolName: message.toolName,
 			toolCallId: message.toolCallId,
-			messageIndex: index,
 			reason,
-			originalChars: originalText.length,
-			originalTokens,
-			packedTokens: 0,
-			storagePath,
-			retrievalAvailable: contextOriginalAvailable(storagePath),
 			path,
 			command,
-			key,
 			...(retrievedKey ? { retrieved: true } : {}),
-		};
-		consider({
-			index,
-			message,
-			memo,
-			originalText,
-			key,
-			record,
-			makePacked: (packable, packedRecord) => makePackedToolResult(packable as ToolResultMessage, packedRecord),
 		});
 	}
 
@@ -1109,8 +1024,7 @@ export function applyContextGc(
 		let savedTokens = 0;
 		for (const decision of sentDecisions) {
 			const packedTokens =
-				decision.memo?.packedTokens ??
-				estimateTokens(decision.makePacked(decision.message, { ...decision.record }));
+				decision.memo?.packedTokens ?? estimateTokens(makePacked(decision.source, decision.record));
 			savedTokens += Math.max(0, decision.record.originalTokens - packedTokens);
 		}
 		const batch: SentPrefixRewriteBatch = {

@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import { domainSha256, sha256Hex } from "../../kernel/utils/sha256.ts";
 import { okfMemoryDir, okfProjectMemoryDir } from "../agent-paths.ts";
 import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import {
@@ -11,15 +11,11 @@ import {
 } from "../context/okf-memory.ts";
 import { loadOkfMemoryBundle } from "../context/okf-memory-provider.ts";
 import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
-import { isMissingFileError, withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
+import { ignoreMissing, withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
 import { readBoundedTextFile } from "../util/bounded-file.ts";
 import { MemoryMutationAdmission } from "./memory-mutation-admission.ts";
 
 const MAX_OKF_DOCUMENT_BYTES = 16_384;
-
-function digest(content: string): string {
-	return createHash("sha256").update(content, "utf8").digest("hex");
-}
 
 export interface OkfProjectMemoryPutResult {
 	created: boolean;
@@ -52,10 +48,23 @@ export class OkfProjectMemoryStore {
 		this.projectDir = okfProjectMemoryDir(agentDir, identity.hash);
 	}
 
-	private recordPath(type: PiOkfType, title: string): string {
-		const path = join(this.projectDir, `${digest(`${type}\0${title}`)}.okf.md`);
+	private mutate<T>(
+		type: PiOkfType,
+		title: string,
+		admission: MemoryMutationAdmission,
+		apply: (path: string, existing: string | undefined) => Promise<T>,
+	): Promise<T> {
+		const path = join(this.projectDir, `${domainSha256(type, title)}.okf.md`);
 		if (!isPathWithinScope(path, this.projectDir)) throw new Error("OKF record escaped its project root.");
-		return path;
+		this.assertContained(path);
+		return withFileLock(path, async () => {
+			admission.assertPending();
+			this.assertContained(path);
+			const existing = await readBoundedTextFile(path, MAX_OKF_DOCUMENT_BYTES, "OKF project record").catch(
+				ignoreMissing,
+			);
+			return apply(path, existing);
+		});
 	}
 
 	private assertContained(path: string): void {
@@ -83,19 +92,15 @@ export class OkfProjectMemoryStore {
 		const errors = validateOkfMemoryDocumentInput(input, { projectOnly: true, requireEvidence: true });
 		if (errors.length > 0) throw new Error(`Invalid OKF record: ${errors.join("; ")}`);
 		const document = formatOkfMemoryDocument({ ...input, projectId: this.projectId });
-		const documentDigest = digest(document);
-		const path = this.recordPath(input.type, input.title);
-		this.assertContained(path);
-		return withFileLock(path, async () => {
-			admission.assertPending();
-			this.assertContained(path);
-			try {
-				const existing = await readBoundedTextFile(path, MAX_OKF_DOCUMENT_BYTES, "OKF project record");
+		// Every published record must fit the bounded reread used for idempotency and audited removal.
+		if (Buffer.byteLength(document) > MAX_OKF_DOCUMENT_BYTES)
+			throw new Error("OKF project record exceeds its byte limit.");
+		const documentDigest = sha256Hex(document);
+		return this.mutate(input.type, input.title, admission, async (path, existing) => {
+			if (existing !== undefined) {
 				admission.assertPending();
 				if (existing === document) return { created: false, digest: documentDigest, path };
 				throw new Error("A different structured record already exists for this type and title.");
-			} catch (error) {
-				if (!isMissingFileError(error)) throw error;
 			}
 			await writeFileAtomic(path, document, { mode: 0o600, beforeCommit: () => admission.begin() });
 			return { created: true, digest: documentDigest, path };
@@ -110,19 +115,9 @@ export class OkfProjectMemoryStore {
 	): Promise<OkfProjectMemoryRemoveResult> {
 		const admission = new MemoryMutationAdmission(signal);
 		admission.assertPending();
-		const path = this.recordPath(type, title);
-		this.assertContained(path);
-		return withFileLock(path, async () => {
-			admission.assertPending();
-			this.assertContained(path);
-			let existing: string;
-			try {
-				existing = await readBoundedTextFile(path, MAX_OKF_DOCUMENT_BYTES, "OKF project record");
-			} catch (error) {
-				if (isMissingFileError(error)) return { removed: false };
-				throw error;
-			}
-			if (expectedDigest !== undefined && digest(existing) !== expectedDigest) {
+		return this.mutate(type, title, admission, async (path, existing) => {
+			if (existing === undefined) return { removed: false };
+			if (expectedDigest !== undefined && sha256Hex(existing) !== expectedDigest) {
 				throw new Error("OKF record changed after the audited write; refusing removal.");
 			}
 			admission.begin();

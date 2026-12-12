@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { StringEnum } from "@caupulican/pi-ai/typebox-helpers";
 import { Type } from "typebox";
 import { getAgentDir } from "../config.ts";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
 import { getProcessWorkRun, getWorkRoot, getWorkRunDir, getWorkTenantDir } from "../utils/work-directory.ts";
 import { defineTool, type ToolDefinition } from "./extensions/types.ts";
 
@@ -153,25 +153,20 @@ export interface ImprovementLoopPaths {
 	loopId: string;
 }
 
-export interface ImprovementLoopInitInput {
-	cwd: string;
+export interface ImprovementLoopInitInput extends ImprovementLoopStatusInput {
 	objective: string;
 	metricName: string;
 	metricUnit?: string;
 	direction?: MetricDirection;
-	loopId?: string;
 	minDelta?: number;
 	minRelativeDelta?: number;
 	confidenceMode?: ConfidenceMode;
 	minConfidence?: number;
 	lowConfidenceAction?: LowConfidenceAction;
-	agentDir?: string;
 	reset?: boolean;
 }
 
-export interface ImprovementLoopRecordInput {
-	cwd: string;
-	loopId?: string;
+export interface ImprovementLoopRecordInput extends ImprovementLoopStatusInput {
 	runId?: string | number;
 	metric: number | null | undefined;
 	secondaryMetrics?: Record<string, number>;
@@ -180,7 +175,6 @@ export interface ImprovementLoopRecordInput {
 	changedFiles?: string[];
 	evidenceRef?: string;
 	nextHint?: string;
-	agentDir?: string;
 }
 
 export interface ImprovementLoopStatusInput {
@@ -440,7 +434,7 @@ export function decideImprovement(input: ImprovementDecisionInput): ImprovementD
 	return { decision: "keep", reason: "metric_improved", comparison, confidence: emptyConfidence };
 }
 
-export function serializeRunRecord(record: ImprovementRunRecord): string {
+export function serializeRunRecord(record: ImprovementRunRecord | ImprovementLoopLogEntry): string {
 	return JSON.stringify(record);
 }
 
@@ -449,22 +443,7 @@ export async function appendRunRecord(filePath: string, record: ImprovementRunRe
 	await writeFile(filePath, `${serializeRunRecord(record)}\n`, { flag: "a" });
 }
 
-export async function readRunRecords(filePath: string): Promise<ImprovementRunRecord[]> {
-	let text = "";
-	try {
-		text = await readFile(filePath, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		throw error;
-	}
-	const records: ImprovementRunRecord[] = [];
-	for (const line of text.split("\n")) {
-		if (!line.trim()) continue;
-		const parsed = JSON.parse(line) as ImprovementRunRecord;
-		records.push(parsed);
-	}
-	return records;
-}
+export const readRunRecords = readLoopLogEntries<ImprovementRunRecord>;
 
 function normalizeLoopId(loopId: string | undefined): string {
 	const normalized = (loopId ?? "default")
@@ -477,12 +456,12 @@ function normalizeLoopId(loopId: string | undefined): string {
 function workRunIdForLoop(loopId: string): string {
 	const portable = loopId.toLowerCase();
 	if (portable.length <= 64) return portable;
-	const suffix = createHash("sha256").update(portable).digest("hex").slice(0, 16);
+	const suffix = sha256Hex(portable).slice(0, 16);
 	return `${portable.slice(0, 47)}-${suffix}`;
 }
 
 function workspaceKeyFor(cwd: string): string {
-	return createHash("sha256").update(cwd).digest("hex").slice(0, 16);
+	return sha256Hex(cwd).slice(0, 16);
 }
 
 export function improvementLoopPaths(input: ImprovementLoopStatusInput): ImprovementLoopPaths {
@@ -503,9 +482,8 @@ export function improvementLoopPaths(input: ImprovementLoopStatusInput): Improve
 	};
 }
 
-function acquireImprovementLoopWork(input: ImprovementLoopStatusInput): void {
+function acquireImprovementLoopWork(input: ImprovementLoopStatusInput, paths: ImprovementLoopPaths): void {
 	const agentDir = input.agentDir ?? getAgentDir();
-	const paths = improvementLoopPaths(input);
 	getProcessWorkRun(agentDir, "improvement", paths.workspaceKey, workRunIdForLoop(paths.loopId));
 }
 
@@ -542,7 +520,9 @@ function configFromInit(input: ImprovementLoopInitInput, loopId: string): Improv
 	};
 }
 
-async function readLoopLogEntries(logPath: string): Promise<ImprovementLoopLogEntry[]> {
+async function readLoopLogEntries<T extends ImprovementLoopLogEntry | ImprovementRunRecord = ImprovementLoopLogEntry>(
+	logPath: string,
+): Promise<T[]> {
 	let text = "";
 	try {
 		text = await readFile(logPath, "utf8");
@@ -553,7 +533,7 @@ async function readLoopLogEntries(logPath: string): Promise<ImprovementLoopLogEn
 	return text
 		.split("\n")
 		.filter((line) => line.trim().length > 0)
-		.map((line) => JSON.parse(line) as ImprovementLoopLogEntry);
+		.map((line) => JSON.parse(line) as T);
 }
 
 function reconstructImprovementLoopState(
@@ -606,18 +586,17 @@ function reconstructImprovementLoopState(
 }
 
 export async function initImprovementLoop(input: ImprovementLoopInitInput): Promise<ImprovementLoopState> {
-	acquireImprovementLoopWork(input);
 	const paths = improvementLoopPaths(input);
+	acquireImprovementLoopWork(input, paths);
 	const existing = await readLoopLogEntries(paths.logPath);
 	if (existing.length > 0 && !input.reset) {
 		throw new Error(
 			`Improvement loop already exists at ${paths.logPath}; pass reset=true to replace user-level loop state.`,
 		);
 	}
-	const config = configFromInit(input, paths.loopId);
-	await mkdir(dirname(paths.logPath), { recursive: true });
-	await writeFile(paths.logPath, `${JSON.stringify({ type: "config", ...config })}\n`);
-	const state = reconstructImprovementLoopState([{ type: "config", ...config }], paths.logPath);
+	const config: ImprovementLoopLogEntry = { type: "config", ...configFromInit(input, paths.loopId) };
+	await writeFile(paths.logPath, `${serializeRunRecord(config)}\n`);
+	const state = reconstructImprovementLoopState([config], paths.logPath);
 	if (!state) throw new Error("Failed to initialize improvement loop state");
 	return state;
 }
@@ -627,26 +606,36 @@ export async function readImprovementLoopState(
 ): Promise<ImprovementLoopState | null> {
 	const paths = improvementLoopPaths(input);
 	if (!existsSync(paths.logPath)) return null;
-	acquireImprovementLoopWork(input);
+	acquireImprovementLoopWork(input, paths);
 	return reconstructImprovementLoopState(await readLoopLogEntries(paths.logPath), paths.logPath);
 }
 
 function createSandboxId(input: ImprovementSandboxCreateInput): string {
 	if (input.sandboxId) return normalizeLoopId(input.sandboxId);
 	const seed = `${input.cwd}:${input.loopId ?? "default"}:${Date.now()}:${Math.random()}`;
-	return `${Date.now()}-${createHash("sha256").update(seed).digest("hex").slice(0, 8)}`;
+	return `${Date.now()}-${sha256Hex(seed).slice(0, 8)}`;
 }
 
-async function appendSandboxRecord(
+async function requireImprovementLoop(input: ImprovementLoopStatusInput): Promise<ImprovementLoopState> {
+	const state = await readImprovementLoopState(input);
+	if (!state) throw new Error("Improvement loop is not initialized; call init first.");
+	return state;
+}
+
+async function appendLoopEntry(
 	input: ImprovementLoopStatusInput,
-	sandbox: ImprovementSandboxRecord,
+	entry: Exclude<ImprovementLoopLogEntry, { type: "config" }>,
 ): Promise<ImprovementLoopState> {
-	acquireImprovementLoopWork(input);
 	const paths = improvementLoopPaths(input);
-	await mkdir(dirname(paths.logPath), { recursive: true });
-	await writeFile(paths.logPath, `${JSON.stringify({ type: "sandbox", ...sandbox })}\n`, { flag: "a" });
+	acquireImprovementLoopWork(input, paths);
+	await writeFile(paths.logPath, `${serializeRunRecord(entry)}\n`, { flag: "a" });
 	const updated = await readImprovementLoopState(input);
-	if (!updated) throw new Error("Failed to read improvement loop after sandbox update");
+	if (!updated)
+		throw new Error(
+			entry.type === "sandbox"
+				? "Failed to read improvement loop after sandbox update"
+				: "Failed to read improvement loop after recording run",
+		);
 	return updated;
 }
 
@@ -659,11 +648,12 @@ async function runGit(
 	return exec("git", args, { cwd, timeout: 60_000, signal, maxBuffer: 64 * 1024 });
 }
 
-function requireActiveSandbox(
-	state: ImprovementLoopState,
-	sandboxId: string | undefined,
+async function requireActiveSandbox(
+	input: ImprovementSandboxExportInput | ImprovementSandboxCleanupInput,
 	errorMessage: string,
-): ImprovementSandboxRecord {
+): Promise<ImprovementSandboxRecord> {
+	const state = await requireImprovementLoop(input);
+	const { sandboxId } = input;
 	const sandbox = sandboxId
 		? state.sandboxes.find((candidate) => candidate.sandboxId === normalizeLoopId(sandboxId))
 		: state.activeSandbox;
@@ -672,8 +662,7 @@ function requireActiveSandbox(
 }
 
 export async function createImprovementSandbox(input: ImprovementSandboxCreateInput): Promise<ImprovementLoopState> {
-	const state = await readImprovementLoopState(input);
-	if (!state) throw new Error("Improvement loop is not initialized; call init first.");
+	const state = await requireImprovementLoop(input);
 	if (state.activeSandbox) {
 		throw new Error(
 			`Active sandbox already exists at ${state.activeSandbox.worktreePath}; clean it before creating another.`,
@@ -690,7 +679,7 @@ export async function createImprovementSandbox(input: ImprovementSandboxCreateIn
 	const sandboxId = createSandboxId(input);
 	const paths = improvementLoopPaths(input);
 	const worktreePath = join(paths.sandboxDir, sandboxId);
-	await mkdir(dirname(worktreePath), { recursive: true });
+	await mkdir(paths.sandboxDir, { recursive: true });
 	const add = await runGit(
 		input.exec,
 		input.cwd,
@@ -706,15 +695,13 @@ export async function createImprovementSandbox(input: ImprovementSandboxCreateIn
 		baseRef,
 		createdAt: Date.now(),
 	};
-	return appendSandboxRecord(input, sandbox);
+	return appendLoopEntry(input, { type: "sandbox", ...sandbox });
 }
 
 export async function exportImprovementSandboxPatch(
 	input: ImprovementSandboxExportInput,
 ): Promise<ImprovementLoopState> {
-	const state = await readImprovementLoopState(input);
-	if (!state) throw new Error("Improvement loop is not initialized; call init first.");
-	const sandbox = requireActiveSandbox(state, input.sandboxId, "No active sandbox found to export.");
+	const sandbox = await requireActiveSandbox(input, "No active sandbox found to export.");
 	const diff = await runGit(input.exec, sandbox.worktreePath, ["diff", "--binary", "HEAD"], input.signal);
 	if (diff.code !== 0) throw new Error(`Failed to export sandbox patch: ${(diff.stderr || diff.stdout).trim()}`);
 	if (!diff.stdout.trim() && !input.allowEmptyPatch) throw new Error("Sandbox has no changes to export.");
@@ -722,7 +709,8 @@ export async function exportImprovementSandboxPatch(
 	await mkdir(paths.artifactDir, { recursive: true });
 	const patchPath = join(paths.artifactDir, `${sandbox.sandboxId}.patch`);
 	await writeFile(patchPath, diff.stdout);
-	return appendSandboxRecord(input, {
+	return appendLoopEntry(input, {
+		type: "sandbox",
 		...sandbox,
 		exportedAt: Date.now(),
 		patchPath,
@@ -731,9 +719,7 @@ export async function exportImprovementSandboxPatch(
 }
 
 export async function cleanupImprovementSandbox(input: ImprovementSandboxCleanupInput): Promise<ImprovementLoopState> {
-	const state = await readImprovementLoopState(input);
-	if (!state) throw new Error("Improvement loop is not initialized; call init first.");
-	const sandbox = requireActiveSandbox(state, input.sandboxId, "No active sandbox found to clean up.");
+	const sandbox = await requireActiveSandbox(input, "No active sandbox found to clean up.");
 	const remove = await runGit(
 		input.exec,
 		sandbox.repoPath,
@@ -743,7 +729,8 @@ export async function cleanupImprovementSandbox(input: ImprovementSandboxCleanup
 	if (remove.code !== 0)
 		throw new Error(`Failed to remove git worktree sandbox: ${(remove.stderr || remove.stdout).trim()}`);
 	await runGit(input.exec, sandbox.repoPath, ["worktree", "prune"], input.signal);
-	return appendSandboxRecord(input, {
+	return appendLoopEntry(input, {
+		type: "sandbox",
 		...sandbox,
 		status: "cleaned",
 		cleanedAt: Date.now(),
@@ -752,8 +739,7 @@ export async function cleanupImprovementSandbox(input: ImprovementSandboxCleanup
 }
 
 export async function recordImprovementRun(input: ImprovementLoopRecordInput): Promise<ImprovementLoopState> {
-	const state = await readImprovementLoopState(input);
-	if (!state) throw new Error("Improvement loop is not initialized; call init first.");
+	const state = await requireImprovementLoop(input);
 	const runId = input.runId ?? state.runs.length + 1;
 	const priorMetrics = state.runs
 		.map((run) => run.metric)
@@ -788,10 +774,7 @@ export async function recordImprovementRun(input: ImprovementLoopRecordInput): P
 		nextHint: input.nextHint,
 		timestamp: Date.now(),
 	};
-	await mkdir(dirname(state.logPath), { recursive: true });
-	await writeFile(state.logPath, `${JSON.stringify({ type: "run", ...record })}\n`, { flag: "a" });
-	const updated = await readImprovementLoopState(input);
-	if (!updated) throw new Error("Failed to read improvement loop after recording run");
+	const updated = await appendLoopEntry(input, { type: "run", ...record });
 	return { ...updated, lastDecision: decision };
 }
 
@@ -1181,8 +1164,7 @@ export function createImprovementLoopTool(
 
 			if (params.action === "measure") {
 				if (!exec) throw new Error("improvement_loop measure requires createImprovementLoopTool(pi.exec)");
-				const before = await readImprovementLoopState({ cwd, loopId: params.loopId });
-				if (!before) throw new Error("Improvement loop is not initialized; call init first.");
+				const before = await requireImprovementLoop({ cwd, loopId: params.loopId });
 				const measurementCwd = params.useSandbox
 					? (before.activeSandbox?.worktreePath ??
 						(() => {

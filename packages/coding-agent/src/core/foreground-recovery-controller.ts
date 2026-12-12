@@ -181,7 +181,7 @@ export class ForegroundRecoveryController {
 				const msgOrigin = event.message.role === "user" ? turnOriginOf(event.message) : undefined;
 				if (msgOrigin?.k === "owner-channel" && deps.isLiveOriginAuthorized?.(msgOrigin) === false) return;
 				this.turnOrigin.note(event.message);
-				if (this.turnOrigin.isActive()) this.toolManifests.noteRootOrigin(this.turnOrigin.origin());
+				this.syncActiveOrigin();
 			},
 			{ publishesMessageEdits: true },
 		);
@@ -214,8 +214,11 @@ export class ForegroundRecoveryController {
 		const check = onlyIfLiveSurvives
 			? (origin: TurnOriginRecord) => this.deps.isLiveOriginAuthorized?.(origin) === true
 			: undefined;
-		if (this.turnOrigin.retract(message, check) && this.turnOrigin.isActive())
-			this.toolManifests.noteRootOrigin(this.turnOrigin.origin());
+		if (this.turnOrigin.retract(message, check)) this.syncActiveOrigin();
+	}
+
+	private syncActiveOrigin(): void {
+		if (this.turnOrigin.isActive()) this.toolManifests.noteRootOrigin(this.turnOrigin.origin());
 	}
 
 	private getRetryPolicy() {
@@ -418,16 +421,41 @@ export class ForegroundRecoveryController {
 	}
 
 	/** Wait until foreground ownership can be acquired without a check-then-act gap. */
-	async acquireSubmission(
+	acquireSubmission(
 		signal?: AbortSignal,
 		admission: ForegroundSubmissionAdmission = {},
 	): Promise<ForegroundSubmissionLease> {
+		return this.waitForSubmission(signal, admission);
+	}
+
+	/** Join only a run draining the queue. A cancelled join returns no submission. */
+	acquireSubmissionOrJoinLiveConsumer(
+		signal: AbortSignal,
+		runtimeLease?: RuntimeWorkLease,
+	): Promise<ForegroundSubmissionLease | "live_consumer" | undefined> {
+		return this.waitForSubmission(signal, { runtimeLease }, true);
+	}
+
+	private waitForSubmission(
+		signal: AbortSignal | undefined,
+		admission: ForegroundSubmissionAdmission,
+	): Promise<ForegroundSubmissionLease>;
+	private waitForSubmission(
+		signal: AbortSignal,
+		admission: ForegroundSubmissionAdmission,
+		join: true,
+	): Promise<ForegroundSubmissionLease | "live_consumer" | undefined>;
+	private async waitForSubmission(
+		signal: AbortSignal | undefined,
+		admission: ForegroundSubmissionAdmission,
+		join = false,
+	): Promise<ForegroundSubmissionLease | "live_consumer" | undefined> {
 		const watch = watchForegroundWait(
 			this.deps.timers,
 			(event) => this.deps.emit(event),
 			() => this.foregroundHolder(),
-			"foreground.acquire",
-			["agent.idle", "foreground.activity"],
+			join ? "foreground.acquire_or_join" : "foreground.acquire",
+			join ? ["foreground.activity"] : ["agent.idle", "foreground.activity"],
 			"the waiter is itself a submission: owner input queues to the run holding the foreground, which reads it",
 		);
 		let end: WaitEndReason = { kind: "disposed" };
@@ -435,56 +463,66 @@ export class ForegroundRecoveryController {
 		let acquisitionFailure: { readonly error: unknown } | undefined;
 		this.submissionWaiters++;
 		try {
-			while (true) {
-				signal?.throwIfAborted();
-				if (this.shutdownReason) throw this.shutdownReason;
-				const lease = this.tryAcquireSubmission(admission.runtimeLease, () => {
-					signal?.throwIfAborted();
-					admission.beforeOwnership?.();
-					signal?.throwIfAborted();
-				});
-				if (lease) {
-					if (signal?.aborted) {
-						this.releaseSubmission(lease);
-						signal.throwIfAborted();
-					}
-					end = { kind: "satisfied", by: "foreground.activity" };
-					acquired = lease;
-					break;
-				}
-				watch.blocked();
-				await this.waitForSubmissionChange(signal);
-			}
-		} catch (error) {
-			acquisitionFailure = { error };
-			end = signal?.aborted ? { kind: "aborted", reason: signal.reason } : this.foregroundWaitFailure(error);
-		} finally {
 			try {
+				while (true) {
+					if (join && signal?.aborted) {
+						end = { kind: "aborted", reason: signal.reason };
+						return undefined;
+					}
+					signal?.throwIfAborted();
+					if (this.shutdownReason) throw this.shutdownReason;
+					const lease = this.tryAcquireSubmission(
+						admission.runtimeLease,
+						join
+							? undefined
+							: () => {
+									signal?.throwIfAborted();
+									admission.beforeOwnership?.();
+									signal?.throwIfAborted();
+								},
+					);
+					if (lease) {
+						if (signal?.aborted) {
+							this.releaseSubmission(lease);
+							continue;
+						}
+						end = { kind: "satisfied", by: "foreground.activity" };
+						acquired = lease;
+						return lease;
+					}
+					if (join && this.hasLiveConsumer) {
+						end = { kind: "satisfied", by: "foreground.live_consumer" };
+						return "live_consumer";
+					}
+					watch.blocked();
+					await this.waitForSubmissionChange(signal, join);
+				}
+			} catch (error) {
+				acquisitionFailure = { error };
+				end =
+					!join && signal?.aborted
+						? { kind: "aborted", reason: signal.reason }
+						: this.foregroundWaitFailure(error);
+				throw error;
+			} finally {
 				runReleaseSteps(
 					[() => this.endSubmissionWait(), () => watch.end(end)],
 					"Foreground acquisition cleanup failed.",
 					acquisitionFailure,
 				);
-			} catch (error) {
-				acquisitionFailure = { error };
-				// A finally failure prevents the caller receiving a lease we would otherwise return.
-				// Release that unreturned ownership before surfacing the cleanup failure.
-				if (acquired && this.ownsSubmission(acquired))
-					try {
-						this.releaseSubmission(acquired);
-					} catch (releaseError) {
-						acquisitionFailure = {
-							error: new AggregateError(
-								[error, releaseError],
-								"Unreturned foreground lease could not release cleanly.",
-							),
-						};
-					}
 			}
+		} catch (error) {
+			// A cleanup failure prevents ownership transfer to the caller.
+			if (acquired && this.ownsSubmission(acquired)) {
+				const lease = acquired;
+				runReleaseSteps(
+					[() => this.releaseSubmission(lease)],
+					"Unreturned foreground lease could not release cleanly.",
+					{ error },
+				);
+			}
+			throw error;
 		}
-		if (acquisitionFailure) throw acquisitionFailure.error;
-		if (!acquired) throw new Error("Foreground acquisition ended without ownership.");
-		return acquired;
 	}
 
 	/** Cancellation removes the actual admission subscriptions; no abandoned waiter can later take a lease. */
@@ -539,51 +577,6 @@ export class ForegroundRecoveryController {
 		if (this.consumingRun === consuming) return;
 		this.consumingRun = consuming;
 		this.notifyActivity();
-	}
-
-	/**
-	 * Wait for the foreground to be either free or consumed by a live run, whichever comes first. Returns
-	 * the lease when it was free; "live_consumer" when a run that drains the agent's queue is live (the
-	 * caller queues behind it rather than waiting out that whole run); undefined when `signal` aborts.
-	 * Woken by every foreground activity change, never by polling.
-	 */
-	async acquireSubmissionOrJoinLiveConsumer(
-		signal: AbortSignal,
-		runtimeLease?: RuntimeWorkLease,
-	): Promise<ForegroundSubmissionLease | "live_consumer" | undefined> {
-		const watch = watchForegroundWait(
-			this.deps.timers,
-			(event) => this.deps.emit(event),
-			() => this.foregroundHolder(),
-			"foreground.acquire_or_join",
-			["foreground.activity"],
-			"the waiter is itself a submission: owner input queues to the run holding the foreground, which reads it",
-		);
-		let end: WaitEndReason = { kind: "aborted", reason: signal.reason };
-		this.submissionWaiters++;
-		try {
-			while (!signal.aborted) {
-				if (this.shutdownReason) throw this.shutdownReason;
-				const lease = this.tryAcquireSubmission(runtimeLease);
-				if (lease) {
-					end = { kind: "satisfied", by: "foreground.activity" };
-					return lease;
-				}
-				if (this.hasLiveConsumer) {
-					end = { kind: "satisfied", by: "foreground.live_consumer" };
-					return "live_consumer";
-				}
-				watch.blocked();
-				await this.waitForSubmissionChange(signal, true);
-			}
-			return undefined;
-		} catch (error) {
-			end = this.foregroundWaitFailure(error);
-			throw error;
-		} finally {
-			this.endSubmissionWait();
-			watch.end(end);
-		}
 	}
 
 	/**

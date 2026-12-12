@@ -8,6 +8,7 @@ import type {
 	ReportingRequirementClassification,
 	ReportingRequirementClassifier,
 } from "../system-one/reporting-requirement-admission.ts";
+import { type KnowledgeReadContext, memoryInPrompt } from "./knowledge-projection.ts";
 import { isReportingKnowledgeKind, type KnowledgeRecord, OWNER_COMMAND_SOURCE_PREFIX } from "./knowledge-record.ts";
 import type { OwnerPreferenceAttestationStore } from "./owner-preference-attestations.ts";
 import { ownerPreferenceAttestation } from "./owner-preference-attestations.ts";
@@ -195,12 +196,7 @@ export async function prepareOwnerPreferenceAttestation(input: {
 /** Binds first-verification admission to the same scoped whole-record/whole-line views used for the current request. */
 export async function prepareReportingMemoryRequest(input: {
 	admission: OwnerReportingAdmission;
-	context: {
-		reader: import("./knowledge-projection.ts").KnowledgeProjectionReader | undefined;
-		scope: import("./knowledge-record.ts").KnowledgeScope;
-		settings: { enabled: boolean; includeInPrompt: boolean };
-		isCurrent(): boolean;
-	};
+	context: KnowledgeReadContext;
 	store: OwnerPreferenceAttestationStore | undefined;
 	knowledge?: Pick<import("./knowledge-record.ts").KnowledgeStorePort, "snapshot" | "get">;
 	classify: ReportingRequirementClassifier | undefined;
@@ -210,7 +206,7 @@ export async function prepareReportingMemoryRequest(input: {
 	migrate?(preferences: readonly import("./user-preference-metadata.ts").ParsedUserPreferenceLine[]): void;
 }): Promise<void> {
 	const { context } = input;
-	if (!input.classify || input.withheld() || !context.settings.enabled || !context.settings.includeInPrompt) return;
+	if (!input.classify || input.withheld() || !memoryInPrompt(context.settings)) return;
 	try {
 		const budget = input.budget(),
 			user = input.user();

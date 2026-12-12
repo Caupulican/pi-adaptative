@@ -11,6 +11,9 @@ import {
 } from "@caupulican/pi-ai";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { AgentSessionMessageDelivery } from "../src/core/agent-session-message-delivery.ts";
+import { AgentSessionWorkState } from "../src/core/agent-session-work-state.ts";
+import { runningBackgroundToolTaskCount } from "../src/core/background-tool-task-views.ts";
+import { BashExecutionController } from "../src/core/bash-execution-controller.ts";
 import { compactionPricingFor } from "../src/core/compaction/early-compaction-economics.ts";
 import {
 	DEFAULT_SELF_COMPACTION_SETTINGS,
@@ -26,7 +29,11 @@ import {
 	SelfCompactionController,
 	type SelfCompactionControllerDeps,
 } from "../src/core/compaction/self-compaction-controller.ts";
-import { CompactionController, type CompactionControllerDeps } from "../src/core/compaction-controller.ts";
+import {
+	COMPACTION_PREPARED_CUSTOM_TYPE,
+	CompactionController,
+	type CompactionControllerDeps,
+} from "../src/core/compaction-controller.ts";
 import { CacheLaneGuard } from "../src/core/context/cache-lane-guard.ts";
 import { cacheLaneKey } from "../src/core/context/cache-observation-recorder.ts";
 import { sessionSemanticUsageOf } from "../src/core/cost/semantic-usage-delivery.ts";
@@ -70,6 +77,7 @@ import { projectParentInputs } from "../src/core/parent-input-projection.ts";
 import { RuntimeSupervisor } from "../src/core/runtime-supervisor.ts";
 import { SessionCacheController, type SessionCacheControllerDeps } from "../src/core/session-cache-controller.ts";
 import { stopSessionTurn } from "../src/core/session-turn-boundary.ts";
+import { SessionUnsettledLadderController } from "../src/core/session-unsettled-ladder-controller.ts";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import { runAgentLoop } from "../src/kernel/agent-loop.ts";
 import { estimateCharacterTokens, estimateContextTokens } from "../src/kernel/compaction/compaction.ts";
@@ -125,11 +133,10 @@ function handoffController(manager: SessionManager, overrides: Partial<SelfCompa
 		isToolActive: () => true,
 		getContextUsage: () => ({ tokens: 70_000, contextWindow: 100_000, percent: 70 }),
 		getCachedTokens: () => null,
-		getHardTriggerTokens: () => 90_000,
-		getEarlyTriggerTokens: () => undefined,
+		getTriggerTokens: () => ({ hard: 90_000 }),
 		hasCompactableHistory: () => true,
 		releasesAtTurnEnd: () => true,
-		turnReleaseFloorTokens: () => 4_000,
+		turnReleaseContext: () => ({ floorTokens: 4_000 }),
 		compact: async () => {
 			throw new Error("Unexpected compaction during ICM release");
 		},
@@ -264,14 +271,21 @@ describe("harness long-run stall and failure regressions", () => {
 				})),
 			})),
 		);
+		const source = {
+			sessionId: "s1",
+			readEntries: async () => new Map(),
+			findAncestors: async () => [],
+			isAncestor: async () => false,
+			entries: {
+				async *[Symbol.asyncIterator]() {
+					yield* entries.values();
+				},
+			},
+			close: async () => {},
+		};
 		const ingestor = new ContinuousChatIngestor({
 			readEntry: (id) => entries.get(id),
-			getParentInputConsumptionSource: () => ({
-				sessionId: "s1",
-				readEntries: async () => new Map(),
-				findAncestors: async () => [],
-				isAncestor: async () => false,
-			}),
+			getParentInputConsumptionSource: () => source,
 			appender: { append, appendMany },
 			warn: () => {},
 		});
@@ -282,6 +296,12 @@ describe("harness long-run stall and failure regressions", () => {
 		expect(append).not.toHaveBeenCalled();
 		expect(appendMany).toHaveBeenCalledTimes(1);
 		expect(appendMany.mock.calls[0]?.[0]).toHaveLength(2);
+		await ingestor.recoverSession("s1", source, "parent");
+		expect(appendMany).toHaveBeenCalledTimes(1);
+		await ingestor.recoverSession("s1", source, "canonical");
+		expect(appendMany.mock.calls[1]?.[0]).toEqual(appendMany.mock.calls[0]?.[0]);
+		ingestor.dispose();
+		await expect(ingestor.recoverSession("s1", source, "parent")).rejects.toThrow("closed");
 	});
 
 	it("restores queued messages to the editor if Send Now aborts before agent.prompt() runs", async () => {
@@ -335,6 +355,195 @@ describe("harness long-run stall and failure regressions", () => {
 		expect(shownStatus.length).toBeGreaterThan(0);
 	});
 
+	it("drops an answer judgment when the owner request changes during evaluation", async () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+		const opening: AgentMessage = { role: "user", content: "Review this change", timestamp: 1 };
+		let request = "Review this change";
+		const ladder = new SessionUnsettledLadderController({
+			getSessionManager: () => manager,
+			getLastUserRequest: () => request,
+			getMessages: () => [opening, assistantAnswer("Checks passed", 2)],
+		} as never);
+		const answers = vi.spyOn(ladder.answerClaims, "answers").mockImplementation(async () => {
+			request = "Review a different change";
+			return {};
+		});
+		const judge = vi.spyOn(ladder.answerClaims, "judge");
+		await expect(ladder.claimCorrection(opening)).resolves.toBeUndefined();
+		expect(answers).toHaveBeenCalledOnce();
+		expect(judge).not.toHaveBeenCalled();
+	});
+
+	it("releases a command if shell setup fails before dispatch", async () => {
+		const commands = new BashExecutionController({
+			getSettingsManager: () => {
+				throw new Error("settings unavailable");
+			},
+		} as never);
+		await expect(commands.executeBash("echo test")).rejects.toThrow("settings unavailable");
+		expect(commands.isBashRunning).toBe(false);
+		expect(commands.hasPendingBashMessages).toBe(false);
+	});
+
+	it("checks foreground custody and any turn armed by the watchdog before settlement", async () => {
+		let busy = true;
+		let pending = false;
+		let deliverable = 0;
+		let delivery = false;
+		let wake!: () => void;
+		const off = vi.fn();
+		const emitSettled = vi.fn(async () => {});
+		const work = new AgentSessionWorkState({
+			isDisposed: () => false,
+			foregroundRecovery: () => ({
+				isForegroundOccupied: busy,
+				subscribeActivity: (listener: () => void) => {
+					wake = listener;
+					return off;
+				},
+			}),
+			backgroundLanes: () => ({ hasActivity: false }),
+			backgroundToolTasks: () => ({ hasActivity: delivery }),
+			emitSettled,
+			isCompacting: () => false,
+			deliverablePendingMessageCount: () => deliverable,
+			hasPendingIdleContinuation: () => pending,
+		} as never);
+		const watchdog = vi
+			.spyOn(work, "checkOrphanedObjectiveWatchdog")
+			.mockImplementationOnce(() => {
+				pending = true;
+				return false;
+			})
+			.mockReturnValue(false);
+		const prompt = new AbortController();
+		await work.settlePrompt(prompt.signal, () => {});
+		expect(work.isSettled()).toBe(false);
+		busy = false;
+		deliverable = 1;
+		wake();
+		await Promise.resolve();
+		expect(work.isSettled()).toBe(false);
+		expect(watchdog).not.toHaveBeenCalled();
+		deliverable = 0;
+		wake();
+		await Promise.resolve();
+		expect(work.isSettled()).toBe(false);
+		expect(watchdog).toHaveBeenCalledTimes(1);
+		pending = false;
+		delivery = true;
+		wake();
+		await Promise.resolve();
+		expect(emitSettled).not.toHaveBeenCalled();
+		delivery = false;
+		work.backgroundChanged();
+		work.backgroundChanged();
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(work.isSettled()).toBe(true);
+		expect(emitSettled).toHaveBeenCalledOnce();
+		expect(off).toHaveBeenCalledOnce();
+
+		busy = true;
+		let stale = false;
+		await work.settlePrompt(prompt.signal, () => {
+			if (stale) throw new Error("branch changed");
+		});
+		stale = true;
+		busy = false;
+		wake();
+		await Promise.resolve();
+		expect(off).toHaveBeenCalledTimes(2);
+		busy = true;
+		await work.settlePrompt(prompt.signal, () => {});
+		wake();
+		prompt.abort();
+		busy = false;
+		await Promise.resolve();
+		expect(off).toHaveBeenCalledTimes(3);
+		expect(emitSettled).toHaveBeenCalledOnce();
+		stale = false;
+		watchdog.mockImplementationOnce(() => {
+			stale = true;
+			return false;
+		});
+		await work.settlePrompt(new AbortController().signal, () => {
+			if (stale) throw new Error("navigated during recovery");
+		});
+		expect(off).toHaveBeenCalledTimes(4);
+		expect(emitSettled).toHaveBeenCalledOnce();
+	});
+
+	it("keeps a detached tool busy and queues notices until its result, even under an owned lease", async () => {
+		const session = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+		const record = { taskId: "tool-1", status: "running" };
+		const getRunningTaskCount = vi.fn(() => runningBackgroundToolTaskCount([{ record }]));
+		const getHealth = vi.fn(() => ({ state: "idle" }));
+		const work = new AgentSessionWorkState({
+			getForegroundActivity: () => ({ sessionId: session.getSessionId(), busy: false }),
+			backgroundLanes: () => ({ getLaneRecords: () => [] }),
+			backgroundToolTasks: () => ({ getRunningTaskCount }),
+			hasPendingIdleContinuation: () => false,
+			getGoalStateSnapshot: () => ({ status: "blocked" }),
+			isStreaming: () => false,
+			isCompacting: () => false,
+			isRetrying: () => false,
+			foregroundRecovery: () => ({ isRunActive: false }),
+			semanticPlane: () => ({ health: { getHealth } }),
+			sessionManager: () => session,
+		} as never);
+		const steer = vi.fn();
+		const appendMessage = vi.fn();
+		const emit = vi.fn();
+		const lease = {};
+		const releaseSubmission = vi.fn();
+		const delivery = new AgentSessionMessageDelivery({
+			foregroundRecovery: () => ({
+				tryAcquireSubmission: () => lease,
+				ownsSubmission: (value: unknown) => value === lease,
+				releaseSubmission,
+			}),
+			queueSessionMutation: async (commit: () => void) => commit(),
+			getSessionWorkState: () => work.getSessionWorkState(),
+			agent: () => ({ steer, appendMessage }),
+			foregroundLifecycle: () => ({
+				appendCustomMessage: () => {
+					throw new SessionAppendCommittedError(
+						{
+							attempt: Symbol(),
+							sessionId: session.getSessionId(),
+							sessionFile: undefined,
+							entries: [],
+							durability: "memory",
+						},
+						new Error("published"),
+					);
+				},
+			}),
+			emit,
+		} as never);
+		const notice = { customType: "notice", content: "status", display: true };
+		const deliver = () =>
+			delivery.deliverCustomMessage(notice, { triggerTurn: false }, undefined, { assertCurrent: vi.fn() } as never);
+		await deliver();
+		expect(releaseSubmission).toHaveBeenCalledExactlyOnceWith(lease);
+		expect(getRunningTaskCount).toHaveBeenCalledTimes(1);
+		expect(getHealth).toHaveBeenCalledTimes(1);
+		expect(steer).toHaveBeenCalledTimes(1);
+		expect(appendMessage).not.toHaveBeenCalled();
+		expect(work.getSessionWorkState()).toMatchObject({
+			phase: "blocked",
+			foregroundBusy: false,
+			busyBesideWorkers: true,
+		});
+		record.status = "completed";
+		expect(work.getSessionWorkState().busyBesideWorkers).toBe(false);
+		await expect(deliver()).rejects.toThrow("published");
+		expect(releaseSubmission).toHaveBeenCalledTimes(2);
+		expect(appendMessage).toHaveBeenCalledTimes(1);
+		expect(emit.mock.calls.map(([event]) => event.type)).toEqual(["message_start", "message_end"]);
+	});
+
 	it("refuses to steer triggerTurn custom messages when no live consumer is running and abandons stale compacted handoffs on assistant reply", async () => {
 		const steer = vi.fn();
 		const runAgentPrompt = vi.fn(async () => {
@@ -355,7 +564,6 @@ describe("harness long-run stall and failure regressions", () => {
 				}) as never,
 			foregroundLifecycle: () => ({ appendCustomMessage: vi.fn() }) as never,
 			queueSessionMutation: async (fn) => fn(),
-			backgroundToolTasks: () => ({ list: () => [] }) as never,
 			agent: () => ({ steer, followUp: vi.fn(), appendMessage: vi.fn() }) as never,
 			pendingNextTurnMessages: () => [],
 			getSessionWorkState: () =>
@@ -709,7 +917,7 @@ describe("harness long-run stall and failure regressions", () => {
 		});
 		const released = vi.fn((outcome) => cache.onSelfCompactionTurnReleased(outcome));
 		const controller = handoffController(manager, {
-			turnReleaseFloorTokens: () => undefined,
+			turnReleaseContext: () => undefined,
 			onTurnContextReleased: released,
 		});
 		controller.schedule();
@@ -774,7 +982,6 @@ describe("harness long-run stall and failure regressions", () => {
 				let floor: number | undefined = 4_000;
 				const controller = handoffController(manager, {
 					turnReleaseContext: () => (floor === undefined ? undefined : { floorTokens: floor, laneKey: origin }),
-					getCacheLaneKey: () => lane,
 					waitForForegroundIdle: async () => {
 						floor = undefined;
 					},
@@ -1438,6 +1645,125 @@ describe("harness long-run stall and failure regressions", () => {
 		expect(controller.state().status).toBe("none");
 	});
 
+	it.each([
+		"close",
+		"abort",
+		"start error",
+		"checkpoint error",
+		"close on start receipt",
+		"close on checkpoint receipt",
+	] as const)("owns prepared compaction across synchronous %s", async (action) => {
+		const receipt =
+			action === "close on start receipt"
+				? "compaction_start"
+				: action === "close on checkpoint receipt"
+					? "compaction"
+					: undefined;
+		const manager = receipt ? backgroundManager() : SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+		const settings = { enabled: true, keepRecentTokens: 0, reserveTokens: 1000, triggerPercent: 0.9 };
+		const messages = [
+			{ role: "user" as const, content: "older history", timestamp: 1 },
+			{ role: "user" as const, content: "current request", timestamp: 2 },
+		];
+		manager.appendMessage(messages[0]!);
+		const firstKeptEntryId = manager.appendMessage(messages[1]!);
+		const { api, provider, id } = handoffModel;
+		manager.appendCustomEntry(COMPACTION_PREPARED_CUSTOM_TYPE, {
+			result: {
+				summary: "prepared",
+				firstKeptEntryId,
+				tokensBefore: 50000,
+				deterministic: { cause: "capacity" },
+			},
+			lane: { api, provider, id },
+			preparedAt: 1,
+			settingsKey: JSON.stringify({ settings, compactionModel: "", parentInputProjection: 1 }),
+		});
+		function publicationFailure(entryId: string): never {
+			const identity = captureSessionAppendIdentity(manager.getSessionId(), manager.getSessionFile(), [
+				manager.getEntry(entryId)!,
+			]);
+			throw new SessionAppendCommittedError({ ...identity, durability: "memory" }, new Error("publication failed"));
+		}
+		if (action === "checkpoint error") {
+			const append = manager.appendCompaction.bind(manager);
+			vi.spyOn(manager, "appendCompaction").mockImplementation((...args) => publicationFailure(append(...args)));
+		} else if (action === "start error") {
+			const append = manager.appendCompactionStart.bind(manager);
+			vi.spyOn(manager, "appendCompactionStart").mockImplementation((...args) =>
+				publicationFailure(append(...args)),
+			);
+		}
+		let joined: Promise<boolean> | undefined;
+		const started: boolean[] = [];
+		const ended: boolean[] = [];
+		const controller = new CompactionController({
+			sessionManager: manager,
+			agent: { state: { messages, tools: [] }, hasQueuedMessages: () => false },
+			getAdaptedSettings: () => settings,
+			getCompactionModelSetting: () => "",
+			getModel: () => handoffModel,
+			resolveModel: () => handoffModel,
+			getCacheEconomics: () => ({
+				retained: { retained: 0, standardError: 0 },
+				remainingRequests: 1,
+				outcome: { afterRatio: 0.1, outputRatio: 0.01 },
+			}),
+			emit(event: Parameters<CompactionControllerDeps["emit"]>[0]) {
+				if (event.type === "compaction_start") {
+					started.push(controller.isCompacting);
+					if (action === "checkpoint error") joined = controller.runAuto("threshold", false);
+					if (action === "close" || action === "abort") controller[action]();
+				}
+				if (event.type === "compaction_end") ended.push(event.aborted);
+			},
+		} as unknown as CompactionControllerDeps);
+		let closedOnReceipt = false;
+		if (receipt)
+			manager.onEntriesPersisted((event) => {
+				if (event.entryIds.some((entryId) => manager.getEntry(entryId)?.type === receipt)) {
+					closedOnReceipt = true;
+					controller.close();
+				}
+			});
+		const decision = await controller.admitProviderRequest({
+			model: handoffModel,
+			nonCompactableTokens: 1000,
+			requestTokens: 50000,
+			attempt: 0,
+		});
+		await controller.settled();
+		expect(started).toEqual([true]);
+		expect(closedOnReceipt).toBe(Boolean(receipt));
+		if (action === "checkpoint error") expect(await joined).toBe(false);
+		expect(controller.isCompacting).toBe(false);
+		const entries = manager.getBranch();
+		const checkpoints = entries.filter((entry) => entry.type === "compaction");
+		const starts = entries.filter((entry) => entry.type === "compaction_start");
+		const ends = entries.filter((entry) => entry.type === "compaction_end");
+		if (action === "close" || action === "abort") {
+			expect(ended).toEqual([true]);
+			expect([...starts, ...ends, ...checkpoints]).toHaveLength(0);
+		} else {
+			expect(ended).toEqual([receipt === "compaction_start"]);
+			expect(starts).toHaveLength(1);
+			expect(ends).toHaveLength(1);
+			expect(ends[0]?.compactionId).toBe(starts[0]?.compactionId);
+			if (action === "checkpoint error" || receipt === "compaction") {
+				expect(decision.action).toBe("replan");
+				expect(checkpoints).toHaveLength(1);
+				expect(ends[0]).toMatchObject({
+					outcome: "fallback",
+					error: "capacity",
+					compactionEntryId: checkpoints[0]?.id,
+				});
+			} else {
+				expect(checkpoints).toHaveLength(0);
+				expect(ends[0]?.outcome).toBe(receipt ? "cancelled" : "failure");
+			}
+		}
+	});
+
 	it("captures the releasing lane and floor from the admitted request despite a model switch", async () => {
 		const origin = handoffModel;
 		let selected = origin;
@@ -1458,7 +1784,6 @@ describe("harness long-run stall and failure regressions", () => {
 		const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
 		const controller = handoffController(manager, {
 			turnReleaseContext: () => compaction.turnRequestReleaseContext(),
-			getCacheLaneKey: () => cacheLaneKey(selected.api, selected.provider, selected.id),
 		});
 		expect(await controller.request("Continue the review")).toMatchObject({
 			accepted: true,

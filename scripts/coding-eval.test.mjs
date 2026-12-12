@@ -61,12 +61,14 @@ test("diagnosis requires the exact result and an unchanged checkout", (t) => {
 	assert.match(grade(task, cwd, diagnosis)[0], /unchanged/);
 });
 
-test("unexpected files and symlinked submissions fail grading", (t) => {
+test("unexpected files, oversized fixtures and symlinked submissions fail grading", (t) => {
 	const { cwd, task } = fixture(t, "slugify");
 	const src = join(cwd, "util.ts");
 	writeFileSync(join(cwd, "surprise"), "");
 	assert.match(grade(task, cwd, "")[0], /unexpected/);
 	rmSync(join(cwd, "surprise"));
+	writeFileSync(src, "x".repeat(64 * 1024 + 1));
+	assert.match(grade(task, cwd, "")[0], /readable fixture file util\.ts/);
 	rmSync(src);
 	symlinkSync(tmpdir(), src, "junction");
 	assert.match(grade(task, cwd, "")[0], /unexpected/);

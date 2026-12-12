@@ -1,3 +1,5 @@
+import { hasWindowsPathPrefix } from "./shell-command-parser.ts";
+
 export type ShellContractRoute =
 	| { kind: "passthrough"; command: string }
 	| { kind: "powershell"; command: string; argv: readonly string[] }
@@ -110,7 +112,7 @@ function tokenizePortableCommand(command: string): TokenizeResult {
 			continue;
 		}
 		if (character === "\\") {
-			if (/^[A-Za-z]:/u.test(token) || token.startsWith("\\\\")) {
+			if (hasWindowsPathPrefix(token)) {
 				token += character;
 				tokenStarted = true;
 				continue;

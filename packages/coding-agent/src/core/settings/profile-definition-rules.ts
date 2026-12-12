@@ -5,8 +5,9 @@
  */
 
 import { validateSkillName } from "../skills.ts";
-import { normalizeResourceProfileNames } from "./settings-rules.ts";
+import { isRelativeProfilePath, normalizeResourceProfileNames } from "./settings-rules.ts";
 import type { ProfileDefinitionInput, ResourceProfileSettings, Settings } from "./settings-schema.ts";
+import { RESOURCE_PROFILE_KINDS } from "./settings-schema.ts";
 
 export function normalizeProfileName(profileName: string): string {
 	const trimmed = profileName.trim();
@@ -22,7 +23,7 @@ export function normalizeProfileName(profileName: string): string {
 
 export function normalizeProfileSelection(profileName: string): string {
 	const trimmed = profileName.trim();
-	if (trimmed.startsWith("./") || trimmed.startsWith("../")) {
+	if (isRelativeProfilePath(trimmed)) {
 		return trimmed;
 	}
 	return normalizeProfileName(trimmed);
@@ -30,7 +31,7 @@ export function normalizeProfileSelection(profileName: string): string {
 
 export function sanitizeProfileResources(resources: ResourceProfileSettings): ResourceProfileSettings {
 	const result: ResourceProfileSettings = {};
-	for (const kind of ["extensions", "skills", "prompts", "themes", "agents", "tools"] as const) {
+	for (const kind of RESOURCE_PROFILE_KINDS) {
 		const filter = resources[kind];
 		if (!filter) {
 			continue;
@@ -107,12 +108,15 @@ export function renameStoredProfileDefinition(settings: Settings, oldName: strin
 	definitions[newName] = definitions[oldName];
 	delete definitions[oldName];
 	settings.resourceProfiles = definitions;
-	if (settings.activeResourceProfile === oldName) settings.activeResourceProfile = newName;
-	if (settings.activeResourceProfiles) {
-		settings.activeResourceProfiles = settings.activeResourceProfiles.map((name) =>
-			name === oldName ? newName : name,
-		);
-	}
+	rewriteActiveProfileReference(settings, oldName, newName);
+}
+
+export function deleteStoredProfileDefinition(settings: Settings, name: string): void {
+	const definitions = { ...settings.resourceProfiles };
+	delete definitions[name];
+	if (Object.keys(definitions).length) settings.resourceProfiles = definitions;
+	else delete settings.resourceProfiles;
+	rewriteActiveProfileReference(settings, name, undefined);
 }
 
 export function setActiveProfileInSettings(settings: Settings, profileName: string | undefined): void {
@@ -125,32 +129,28 @@ export function setActiveProfileInSettings(settings: Settings, profileName: stri
 	delete settings.activeResourceProfile;
 }
 
+export function rewriteProfileNames(names: readonly string[], oldName: string, newName: string | undefined): string[] {
+	return [...new Set(names.flatMap((name) => (name === oldName ? (newName ? [newName] : []) : [name])))];
+}
+
 export function rewriteActiveProfileReference(
 	settings: Settings,
 	oldName: string,
 	newName: string | undefined,
 ): boolean {
 	let changed = false;
-	const rewrite = (values: string[]): string[] => {
-		const next = values.flatMap((value) => {
-			if (value !== oldName) return [value];
-			changed = true;
-			return newName ? [newName] : [];
-		});
-		return [...new Set(next)];
-	};
-
-	if (settings.activeResourceProfiles !== undefined) {
-		const next = rewrite(normalizeResourceProfileNames(settings.activeResourceProfiles));
-		if (next.length > 0) settings.activeResourceProfiles = next;
-		else delete settings.activeResourceProfiles;
-	}
-	if (settings.activeResourceProfile !== undefined) {
-		const next = rewrite(normalizeResourceProfileNames(settings.activeResourceProfile));
-		if (next.length === 0) delete settings.activeResourceProfile;
-		else
-			settings.activeResourceProfile =
-				Array.isArray(settings.activeResourceProfile) || next.length > 1 ? next : next[0];
+	for (const key of ["activeResourceProfiles", "activeResourceProfile"] as const) {
+		const previous = settings[key];
+		if (previous === undefined) continue;
+		const names = normalizeResourceProfileNames(previous);
+		// An unrelated edit must preserve an explicit empty selection, which masks lower scopes.
+		if (!names.includes(oldName)) continue;
+		changed = true;
+		const next = rewriteProfileNames(names, oldName, newName);
+		if (!next.length) delete settings[key];
+		else if (key === "activeResourceProfile" && !Array.isArray(previous) && next.length === 1)
+			settings.activeResourceProfile = next[0];
+		else settings[key] = next;
 	}
 	return changed;
 }

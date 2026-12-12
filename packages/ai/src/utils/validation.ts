@@ -1,6 +1,6 @@
 import type { TLocalizedValidationError } from "typebox/error";
 import type { Tool, ToolCall } from "../types.ts";
-import { analyzeToolArgumentErrors } from "./tool-repair/analyzer.ts";
+import { getValueAtPath, parseInstancePath, schemaAlternatives } from "./tool-repair/analyzer.ts";
 import {
 	formatToolRepairNote,
 	type ToolRepairFailureModeName,
@@ -9,6 +9,7 @@ import {
 import { repairToolArguments } from "./tool-repair/repairer.ts";
 import { formatValidationPath, instancePathBase } from "./validation-path.ts";
 import { getValidator } from "./validator-cache.ts";
+import { asRecord, isRecord } from "./value-guards.ts";
 
 const EXPECTED_FRAGMENT_MAX_LENGTH = 320;
 const RECEIVED_VALUE_MAX_LENGTH = 200;
@@ -135,12 +136,6 @@ function uniqueFailureModes(modes: Iterable<ToolRepairModeName>): ToolRepairFail
 	return uniqueModes.length > 0 ? uniqueModes : ["other"];
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return typeof value === "object" && value !== null && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: undefined;
-}
-
 function truncateText(text: string, maxLength: number): string {
 	if (text.length <= maxLength) {
 		return text;
@@ -188,8 +183,8 @@ function schemaAtPath(schema: unknown, pathSegments: readonly string[]): unknown
 		if (alternatives.length > 0) {
 			const resolved = dedupeSchemas(
 				alternatives
-					.filter((alternative) => asRecord(asRecord(alternative)?.properties)?.[segment] !== undefined)
-					.map((alternative) => asRecord(asRecord(alternative)?.properties)?.[segment]),
+					.map((alternative) => asRecord(asRecord(alternative)?.properties)?.[segment])
+					.filter((property) => property !== undefined),
 			);
 			if (resolved.length === 0) return current;
 			current = resolved.length === 1 ? resolved[0] : { anyOf: resolved };
@@ -201,60 +196,16 @@ function schemaAtPath(schema: unknown, pathSegments: readonly string[]): unknown
 	return current;
 }
 
-const MISSING_POINTER_TARGET = Symbol("missing-pointer-target");
-
-/** Walk a `#/…` JSON pointer through a schema; a segment that does not resolve yields the sentinel. */
 function schemaAtPointer(schema: unknown, pointer: string): unknown {
-	let current: unknown = schema;
-	for (const encodedSegment of pointer.slice(2).split("/")) {
-		const segment = encodedSegment.replace(/~1/g, "/").replace(/~0/g, "~");
-		if (Array.isArray(current)) {
-			const index = Number(segment);
-			if (!Number.isInteger(index) || index < 0 || index >= current.length) return MISSING_POINTER_TARGET;
-			current = current[index];
-			continue;
-		}
-		const record = asRecord(current);
-		if (!record || !(segment in record)) return MISSING_POINTER_TARGET;
-		current = record[segment];
-	}
-	return current;
+	return getValueAtPath(schema, parseInstancePath(pointer.slice(1)), MISSING_VALUE);
 }
 
 function schemaAtValidationError(schema: unknown, error: TLocalizedValidationError): unknown {
 	const pointer = error.schemaPath;
-	const target = pointer.startsWith("#/") ? schemaAtPointer(schema, pointer) : MISSING_POINTER_TARGET;
+	const target = pointer.startsWith("#/") ? schemaAtPointer(schema, pointer) : MISSING_VALUE;
 	// A pointer that resolves to the `anyOf` array itself (or any non-schema value) names no
 	// schema; the instance path walk does, including through union alternatives.
-	return target === MISSING_POINTER_TARGET || asRecord(target) === undefined
-		? schemaAtPath(schema, validationPathSegments(error))
-		: target;
-}
-
-function receivedValueAtPath(args: unknown, pathSegments: readonly string[]): unknown {
-	let current: unknown = args;
-	for (const segment of pathSegments) {
-		const record = asRecord(current);
-		if (record) {
-			if (!(segment in record)) {
-				return MISSING_VALUE;
-			}
-			current = record[segment];
-			continue;
-		}
-
-		if (Array.isArray(current)) {
-			const index = Number(segment);
-			if (!Number.isInteger(index) || index < 0 || index >= current.length) {
-				return MISSING_VALUE;
-			}
-			current = current[index];
-			continue;
-		}
-
-		return MISSING_VALUE;
-	}
-	return current;
+	return asRecord(target) ?? schemaAtPath(schema, validationPathSegments(error));
 }
 
 function receivedTypeOf(value: unknown): string {
@@ -311,7 +262,7 @@ function requiredObjectSchema(schema: unknown, error: TLocalizedValidationError)
 	const pointer = error.schemaPath;
 	if (pointer === "#" || !pointer.startsWith("#/")) return asRecord(schema);
 	const target = schemaAtPointer(schema, pointer);
-	return asRecord(target === MISSING_POINTER_TARGET ? schema : target);
+	return asRecord(target === MISSING_VALUE ? schema : target);
 }
 
 /** The property names a `required` validation error is missing, in schema-declared order. */
@@ -409,7 +360,7 @@ function formatFailureShape(
 		pushUniqueFailureShapeEntry(shape, seen, {
 			path,
 			expectedType: expectedTypeFromSchema(propertySchema),
-			receivedType: receivedTypeOf(receivedValueAtPath(args, pathSegments)),
+			receivedType: receivedTypeOf(getValueAtPath(args, pathSegments, MISSING_VALUE)),
 			keyword: "required",
 		});
 	}
@@ -418,7 +369,7 @@ function formatFailureShape(
 		const path = formatValidationPath(error);
 		const pathSegments = path === "root" ? [] : path.split(".");
 		const expectedSchema = schemaAtValidationError(schema, error);
-		const value = receivedValueAtPath(args, pathSegments);
+		const value = getValueAtPath(args, pathSegments, MISSING_VALUE);
 		const constraint = constraintDescription(error, value);
 		pushUniqueFailureShapeEntry(shape, seen, {
 			path,
@@ -436,26 +387,6 @@ function errorKeywords(errors: readonly TLocalizedValidationError[]): string[] {
 	return [...new Set(errors.map((error) => error.keyword))].sort();
 }
 
-function normalizeValidationErrors(errors: TLocalizedValidationError[]): TLocalizedValidationError[] {
-	// TypeBox reports a false-schema child and an additionalProperties parent for
-	// the same rejection. Keep the actionable parent, without hiding independent
-	// false schemas or errors from another schema branch at the same instance path.
-	const coveredFalseSchemas = new Set<string>();
-	for (const error of errors) {
-		if (error.keyword !== "additionalProperties") continue;
-		for (const property of error.params.additionalProperties) {
-			coveredFalseSchemas.add(
-				JSON.stringify([`${error.schemaPath}/additionalProperties`, `${error.instancePath}/${property}`]),
-			);
-		}
-	}
-	return errors.filter(
-		(error) =>
-			error.keyword !== "boolean" ||
-			!coveredFalseSchemas.has(JSON.stringify([error.schemaPath, error.instancePath])),
-	);
-}
-
 function literalValues(schema: unknown, depth = 0): unknown[] | undefined {
 	if (depth > 8) {
 		return undefined;
@@ -470,10 +401,10 @@ function literalValues(schema: unknown, depth = 0): unknown[] | undefined {
 	if (record.const !== undefined) {
 		return [record.const];
 	}
-	const anyOf = Array.isArray(record.anyOf) ? record.anyOf : Array.isArray(record.oneOf) ? record.oneOf : undefined;
-	if (anyOf && anyOf.length > 0) {
+	const alternatives = schemaAlternatives(record);
+	if (alternatives.length > 0) {
 		const values: unknown[] = [];
-		for (const option of anyOf) {
+		for (const option of alternatives) {
 			const branchValues = literalValues(option, depth + 1);
 			if (!branchValues || branchValues.length === 0) {
 				return undefined;
@@ -504,9 +435,7 @@ export function selectUnionBranch(schema: unknown, args: unknown): Record<string
 		return undefined;
 	}
 
-	const alternatives = schemaAlternatives(root)
-		.map(asRecord)
-		.filter((alt): alt is Record<string, unknown> => alt !== undefined);
+	const alternatives = schemaAlternatives(root).filter(isRecord);
 	if (alternatives.length >= 2) {
 		const argKeys = Object.keys(record);
 		const candidates = alternatives.map((alt) => {
@@ -550,10 +479,10 @@ interface UnionDiscriminator {
  * chooses a branch with. Undefined unless the schema is a union of at least two object schemas.
  */
 function unionDiscriminators(schema: Record<string, unknown>): UnionDiscriminator[] | undefined {
-	const alternatives = schemaAlternatives(schema).map(asRecord);
-	if (alternatives.length < 2 || alternatives.some((alternative) => !alternative)) return undefined;
+	const alternatives = schemaAlternatives(schema);
+	if (alternatives.length < 2 || !alternatives.every(isRecord)) return undefined;
 	const literalKeys = alternatives.map((alternative) => {
-		const properties = asRecord(alternative?.properties);
+		const properties = asRecord(alternative.properties);
 		const keys = new Map<string, unknown>();
 		for (const [key, property] of Object.entries(properties ?? {})) {
 			const values = literalValues(property);
@@ -566,7 +495,7 @@ function unionDiscriminators(schema: Record<string, unknown>): UnionDiscriminato
 		key,
 		alternatives: alternatives.map((alternative, index) => ({
 			value: literalKeys[index]?.get(key),
-			schema: alternative as Record<string, unknown>,
+			schema: alternative,
 		})),
 	}));
 }
@@ -628,7 +557,7 @@ function consolidateUnionErrors(
 			continue;
 		}
 		const pathSegments = instancePathBase(union) ? instancePathBase(union).split(".") : [];
-		const received = asRecord(receivedValueAtPath(args, pathSegments));
+		const received = asRecord(getValueAtPath(args, pathSegments, MISSING_VALUE));
 		if (!received) {
 			for (const child of children) {
 				if (child.instancePath === union.instancePath && child.keyword === "type") rewrite.set(child, []);
@@ -667,15 +596,6 @@ function consolidateUnionErrors(
 		]);
 	}
 	return errors.flatMap((error) => rewrite.get(error) ?? [error]);
-}
-
-function schemaAlternatives(schema: Record<string, unknown>): unknown[] {
-	const alternatives = Array.isArray(schema.anyOf)
-		? schema.anyOf
-		: Array.isArray(schema.oneOf)
-			? schema.oneOf
-			: undefined;
-	return alternatives ?? [];
 }
 
 function compactSchemaFragment(schema: unknown): Record<string, unknown> {
@@ -806,7 +726,7 @@ function formatFailureLine(
 ): string {
 	const expectedFragment = formatCompactJson(compactSchemaFragment(expectedSchema), EXPECTED_FRAGMENT_MAX_LENGTH);
 	const example = minimalExample(expectedSchema);
-	const received = formatCompactJson(receivedValueAtPath(args, pathSegments), RECEIVED_VALUE_MAX_LENGTH);
+	const received = formatCompactJson(getValueAtPath(args, pathSegments, MISSING_VALUE), RECEIVED_VALUE_MAX_LENGTH);
 	const exampleText =
 		example === undefined ? "" : `; Example: ${formatCompactJson(example, RECEIVED_VALUE_MAX_LENGTH)}`;
 	return `  - ${path}: ${guidance}; Expected schema: ${expectedFragment}${exampleText}; Received: ${received}`;
@@ -905,16 +825,11 @@ export function validateToolArguments(
 	// a `list` call was told to fix the `set` branch's fields and its "true" was never coerced).
 	const branch = selectUnionBranch(parameters, args);
 	const schema = branch ?? parameters;
-	const branchValidator = branch ? getValidator(branch) : validator;
-	const validationErrors = normalizeValidationErrors([...branchValidator.Errors(args)]);
-	const repairIssues = analyzeToolArgumentErrors(toolCall.name, schema, args, validationErrors);
-	const failureModes = uniqueFailureModes(repairIssues.flatMap((issue) => issue.modes));
-	const repaired =
-		options?.repairEnabled === false
-			? undefined
-			: repairToolArguments(toolCall.name, schema, args, validationErrors, (candidate) =>
-					validator.Check(candidate),
-				);
+	const { validationErrors, modes, repaired } = repairToolArguments(toolCall.name, schema, args, {
+		repairEnabled: options?.repairEnabled,
+		wholeValidator: validator,
+	});
+	const failureModes = uniqueFailureModes(modes);
 	if (repaired) {
 		const repairsApplied = uniqueRepairModes(repaired.repairsApplied);
 		toolCall.repairNotes = repaired.repairs.map(

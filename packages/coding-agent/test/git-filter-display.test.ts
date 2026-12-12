@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executeBashWithOperations } from "../src/core/bash-executor.ts";
 import { createBashTool } from "../src/core/tools/bash.ts";
@@ -17,6 +17,18 @@ describe("filtered Git output for Bash and recorded commands", () => {
 	});
 	afterEach(async () => {
 		await rm(directory, { force: true, recursive: true });
+	});
+
+	it("gates interactive commits and keeps failed Git output out of success summaries", async () => {
+		expect((await executeFilteredGit(directory, "commit", [], [])).exitCode).toBe(-100);
+		execFileSync("git", ["init", "--quiet"], { cwd: directory });
+		const list = await executeFilteredGit(directory, "worktree", [], []);
+		expect(list.exitCode).toBe(0);
+		expect(list.output).toContain(basename(directory));
+		const failed = await executeFilteredGit(directory, "worktree", [], ["invalid-subcommand"]);
+		expect(failed.exitCode).toBeGreaterThan(0);
+		expect(failed.output).toBe(failed.rawOut);
+		expect(failed.rawOut.trim()).not.toBe("");
 	});
 
 	it("bounds filtered output at both model entry points and reports Git failures", async () => {

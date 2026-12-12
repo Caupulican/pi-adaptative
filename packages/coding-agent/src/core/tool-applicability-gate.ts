@@ -1,11 +1,14 @@
+import { asRecord } from "@caupulican/pi-ai";
 import type { BeforeToolCallResult } from "../kernel/index.ts";
 import { choiceProbability } from "./decision/thresholds.ts";
 import type { SourceInfo } from "./source-info.ts";
 import { DEFAULT_SYSTEM_ONE_CONFIG } from "./system-one/config.ts";
+import { isNonNullObject, isRecordObject } from "./util/value-guards.ts";
 
 export const OPTIONAL_TOOL_INTENT_CUSTOM_TYPE = "optional_tool_intent";
 export const MAX_OPTIONAL_TOOL_INTENT_TOOLS = 32;
 export const MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS = 4_000;
+export const MAX_PENDING_OPTIONAL_TOOL_REQUESTS = 8;
 
 export interface OptionalToolIdentity {
 	readonly toolName: string;
@@ -46,75 +49,72 @@ function readToolIdentities(value: unknown): OptionalToolIdentity[] | undefined 
 	if (!Array.isArray(value) || value.length > MAX_OPTIONAL_TOOL_INTENT_TOOLS) return undefined;
 	const tools: OptionalToolIdentity[] = [];
 	for (const tool of value) {
-		if (!tool || typeof tool !== "object" || Array.isArray(tool)) return undefined;
-		const item = tool as Record<string, unknown>;
+		if (!isRecordObject(tool)) return undefined;
 		if (
-			typeof item.toolName !== "string" ||
-			!item.toolName ||
-			item.toolName.length > 128 ||
-			typeof item.sourcePath !== "string" ||
-			item.sourcePath.length > 4096
+			typeof tool.toolName !== "string" ||
+			!tool.toolName ||
+			tool.toolName.length > 128 ||
+			typeof tool.sourcePath !== "string" ||
+			tool.sourcePath.length > 4096
 		)
 			return undefined;
-		tools.push({ toolName: item.toolName, sourcePath: item.sourcePath });
+		tools.push({ toolName: tool.toolName, sourcePath: tool.sourcePath });
 	}
 	return tools;
 }
 
 /** Only the newest host snapshot counts; malformed state never resurrects an older grant. */
 export function readOptionalToolIntent(value: unknown): OptionalToolIntent | undefined {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-	const record = value as Record<string, unknown>;
+	if (!isRecordObject(value)) return undefined;
 	if (
-		record.version !== 1 ||
-		(record.status !== "paused" && record.status !== "unresolved" && record.status !== "classified") ||
-		typeof record.taskRequest !== "string" ||
-		record.taskRequest.length > MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS ||
-		!Array.isArray(record.allowedTools) ||
-		record.allowedTools.length > MAX_OPTIONAL_TOOL_INTENT_TOOLS
+		value.version !== 1 ||
+		(value.status !== "paused" && value.status !== "unresolved" && value.status !== "classified") ||
+		typeof value.taskRequest !== "string" ||
+		value.taskRequest.length > MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS ||
+		!Array.isArray(value.allowedTools) ||
+		value.allowedTools.length > MAX_OPTIONAL_TOOL_INTENT_TOOLS
 	)
 		return undefined;
-	const allowedTools = readToolIdentities(record.allowedTools);
+	const allowedTools = readToolIdentities(value.allowedTools);
 	if (!allowedTools) return undefined;
 	let revokedTools: OptionalToolIdentity[] | undefined;
-	if (record.revokedTools !== undefined) {
-		if (record.status !== "classified") return undefined;
-		revokedTools = readToolIdentities(record.revokedTools);
+	if (value.revokedTools !== undefined) {
+		if (value.status !== "classified") return undefined;
+		revokedTools = readToolIdentities(value.revokedTools);
 		if (!revokedTools) return undefined;
 	}
-	if (record.pendingRequests !== undefined) {
+	if (value.pendingRequests !== undefined) {
 		if (
-			record.status === "classified" ||
-			!Array.isArray(record.pendingRequests) ||
-			record.pendingRequests.length > 8 ||
-			record.pendingRequests.some(
+			value.status === "classified" ||
+			!Array.isArray(value.pendingRequests) ||
+			value.pendingRequests.length > MAX_PENDING_OPTIONAL_TOOL_REQUESTS ||
+			value.pendingRequests.some(
 				(request) => typeof request !== "string" || request.length > MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS,
 			)
 		)
 			return undefined;
 	}
 	let resumeIntent: OptionalToolIntent | undefined;
-	if (record.resumeIntent !== undefined) {
-		const resume = record.resumeIntent as Record<string, unknown>;
+	if (value.resumeIntent !== undefined) {
+		const resume = value.resumeIntent;
 		if (
-			!resume ||
-			typeof resume !== "object" ||
+			!isNonNullObject(resume) ||
 			resume.status !== "classified" ||
 			resume.resumeIntent !== undefined ||
 			resume.pendingRequests !== undefined
 		)
 			return undefined;
 		resumeIntent = readOptionalToolIntent(resume);
-		if (!resumeIntent || record.status === "classified" || !Array.isArray(record.pendingRequests)) return undefined;
+		if (!resumeIntent || value.status === "classified" || !Array.isArray(value.pendingRequests)) return undefined;
 	}
 	return {
 		version: 1,
-		status: record.status,
-		taskRequest: record.taskRequest,
-		allowedTools: record.status === "classified" ? allowedTools : [],
+		status: value.status,
+		taskRequest: value.taskRequest,
+		allowedTools: value.status === "classified" ? allowedTools : [],
 		...(revokedTools?.length ? { revokedTools } : {}),
 		...(resumeIntent ? { resumeIntent } : {}),
-		...(Array.isArray(record.pendingRequests) ? { pendingRequests: [...record.pendingRequests] as string[] } : {}),
+		...(Array.isArray(value.pendingRequests) ? { pendingRequests: [...value.pendingRequests] as string[] } : {}),
 	};
 }
 
@@ -145,8 +145,8 @@ export function optionalToolRelationAsked(context: Pick<OptionalToolRequestConte
  * transform of its top probability. Malformed choices are not semantic approval.
  */
 function intentChoice(answer: unknown, allowed: readonly string[], floor: number): string | undefined {
-	if (!answer || typeof answer !== "object" || Array.isArray(answer)) return undefined;
-	const choice = (answer as { choice?: unknown }).choice;
+	if (!isRecordObject(answer)) return undefined;
+	const choice = answer.choice;
 	const probability = choiceProbability(answer);
 	return typeof choice === "string" && allowed.includes(choice) && probability !== undefined && probability >= floor
 		? choice
@@ -164,8 +164,7 @@ function describeJudgment(
 	uncertain: boolean;
 	text: string;
 } {
-	const value =
-		answer && typeof answer === "object" && !Array.isArray(answer) ? (answer as Record<string, unknown>) : {};
+	const value = asRecord(answer) ?? {};
 	const accepted = intentChoice(answer, allowed, floor);
 	const probability = choiceProbability(answer);
 	const confidence = probability === undefined ? "missing" : probability.toFixed(3);

@@ -183,6 +183,8 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 		return { scopes: baseScopes, hasDeltas: true };
 	};
 	const read = (objectiveId: string): readonly RepositoryWorkEvidenceScope[] => readState(objectiveId).scopes;
+	const readScope = (objectiveId: string, repositoryRoot: string) =>
+		read(objectiveId).find((scope) => scope.repositoryRoot === repositoryRoot);
 	const appendDelta = (
 		objectiveId: string,
 		op: "open" | "close",
@@ -220,7 +222,7 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 			const repository = await discoverWorkRepositoryAsync(cwd, options);
 			if (repository.diagnostic) {
 				assertCurrent(branchAnchor);
-				const existing = read(objectiveId).find((scope) => scope.repositoryRoot === cwd);
+				const existing = readScope(objectiveId, cwd);
 				// A transient discovery failure cannot replace already-admitted mutation evidence.
 				if (!existing?.observedMutation && !existing?.pendingObservationIds?.length)
 					save(objectiveId, {
@@ -236,10 +238,10 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 			const pending = baselineCaptures.get(captureKey);
 			if (pending) return pending.then((result) => ({ ...result, created: false }));
 			const capture = (async (): Promise<BaselineResult> => {
-				const existing = read(objectiveId).find((scope) => scope.repositoryRoot === repositoryRoot);
+				const existing = readScope(objectiveId, repositoryRoot);
 				const assertFreshCaptureState = (): RepositoryWorkEvidenceScope | undefined => {
 					assertCurrent(branchAnchor);
-					const latest = read(objectiveId).find((scope) => scope.repositoryRoot === repositoryRoot);
+					const latest = readScope(objectiveId, repositoryRoot);
 					if (!isDeepStrictEqual(latest, existing))
 						throw new Error("Repository evidence changed during baseline capture");
 					return latest;
@@ -254,7 +256,7 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 						// The failed observation did not establish a complete path set. Recover the whole
 						// outcome against the original baseline; delivery ownership remains a separate gate.
 						assertCurrent(branchAnchor);
-						const latest = read(objectiveId).find((scope) => scope.repositoryRoot === repositoryRoot);
+						const latest = readScope(objectiveId, repositoryRoot);
 						if (
 							!latest?.baseline ||
 							latest.baseline.revision !== existing.baseline.revision ||
@@ -274,16 +276,16 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 				}
 				if (existing?.observedMutation)
 					throw new Error("Recover the original repository baseline before further mutation");
+				const saveDiagnostic = (diagnostic: string) => {
+					const latest = assertFreshCaptureState();
+					save(objectiveId, { ...(latest ?? { repositoryRoot, changedPaths: [] }), diagnostic });
+				};
 				let baseline: WorkBaseline;
 				try {
 					baseline = await captureWorkBaseline(repositoryRoot, options);
 				} catch (error) {
 					const diagnostic = workEvidenceDiagnostic(error);
-					const latest = assertFreshCaptureState();
-					save(objectiveId, {
-						...(latest ?? { repositoryRoot, changedPaths: [] }),
-						diagnostic,
-					});
+					saveDiagnostic(diagnostic);
 					throw new Error(`Repository baseline capture is unavailable (${diagnostic})`, { cause: error });
 				}
 				assertFreshCaptureState();
@@ -295,11 +297,7 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 					);
 				} catch (error) {
 					const diagnostic = `repository_work_retain_failed:${workEvidenceDiagnostic(error)}`.slice(0, 512);
-					const latest = assertFreshCaptureState();
-					save(objectiveId, {
-						...(latest ?? { repositoryRoot, changedPaths: [] }),
-						diagnostic,
-					});
+					saveDiagnostic(diagnostic);
 					throw new Error(`Repository baseline retention is unavailable (${diagnostic})`, { cause: error });
 				}
 				assertFreshCaptureState();
@@ -315,13 +313,13 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 		},
 		async recordBaselineDiagnostic(objectiveId, repositoryRoot, diagnostic, branchAnchor) {
 			assertCurrent(branchAnchor);
-			const scope = read(objectiveId).find((item) => item.repositoryRoot === repositoryRoot);
+			const scope = readScope(objectiveId, repositoryRoot);
 			if (!scope || scope.observedMutation || scope.pendingObservationIds?.length) return;
 			save(objectiveId, { ...scope, diagnostic });
 		},
 		async openObservation(objectiveId, repositoryRoot, observationId, input) {
 			assertCurrent(input.branchAnchor);
-			const scope = read(objectiveId).find((item) => item.repositoryRoot === repositoryRoot);
+			const scope = readScope(objectiveId, repositoryRoot);
 			if (!scope?.baseline) throw new Error("Repository observation has no retained baseline in its owning branch");
 			// Once full-repo mutation evidence is durable on disk, crash recovery already diffs the entire
 			// repository against baseline; track subsequent pending observations in memory to avoid journal bloat.
@@ -340,7 +338,7 @@ export function createSessionWorkEvidenceJournal(getManager: () => SessionManage
 		async closeObservation(objectiveId, repositoryRoot, observationId, branchAnchor) {
 			assertCurrent(branchAnchor);
 			if (inMemoryObservations.delete(memoryKey(objectiveId, repositoryRoot, observationId))) return;
-			const scope = read(objectiveId).find((item) => item.repositoryRoot === repositoryRoot);
+			const scope = readScope(objectiveId, repositoryRoot);
 			if (!scope?.baseline) throw new Error("Repository observation has no retained baseline in its owning branch");
 			if (!scope.pendingObservationIds?.includes(observationId)) return;
 			appendDelta(objectiveId, "close", repositoryRoot, observationId);

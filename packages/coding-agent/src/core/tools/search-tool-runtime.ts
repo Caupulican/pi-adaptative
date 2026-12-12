@@ -1,8 +1,21 @@
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import type { BroadQueryTracker } from "../context/tool-output-packer.ts";
+import { awaitPreflight } from "../preflight.ts";
 import { defaultFffSearchBackend, type FffSearchBackend } from "./fff-search-backend.ts";
 import type { ReadOperationFactory } from "./read-operation-context.ts";
 import { defaultSearchRouter, type SearchRouter } from "./search-router.ts";
+
+/** Detach the caller from a pending read. The backend still owns any required cleanup. */
+export async function awaitSearchRead<T>(signal: AbortSignal | undefined, read: () => T | Promise<T>): Promise<T> {
+	try {
+		const value = await awaitPreflight(() => Promise.resolve(read()), signal);
+		signal?.throwIfAborted();
+		return value;
+	} catch (error) {
+		if (signal?.aborted) throw new Error("Operation aborted");
+		throw error;
+	}
+}
 
 export const MAX_SEARCH_CONCURRENT_SUBPROCESSES = 8;
 
@@ -74,34 +87,26 @@ export function createConcurrencyLimiter(
 	return (task, signal) => acquireConcurrencyPoolSlot(bucket, limit, task, signal);
 }
 
-const runSearchSubprocess = createConcurrencyLimiter(MAX_SEARCH_CONCURRENT_SUBPROCESSES);
-
-export function withSearchSubprocessSlot<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-	return runSearchSubprocess(task, signal);
-}
+export const withSearchSubprocessSlot = createConcurrencyLimiter(MAX_SEARCH_CONCURRENT_SUBPROCESSES);
 
 export interface SearchToolRuntimeOptions<Operations> {
 	readOperation?: ReadOperationFactory;
 	operations?: Operations;
+	/** Set false to force the managed executable instead of the resident index. */
 	fff?: FffSearchBackend | false;
 	searchRouter?: SearchRouter;
+	/** Optional artifact storage for results exceeding the preview budget. */
 	artifactStore?: ArtifactStore;
 	broadQueryTracker?: BroadQueryTracker;
 }
 
-export function resolveSearchToolRuntime<Operations>(options?: SearchToolRuntimeOptions<Operations>): {
-	strategy: "bounded-local" | "routed";
-	operations: Operations | undefined;
-	fffBackend: FffSearchBackend | undefined;
-	searchRouter: SearchRouter;
-	artifactStore: ArtifactStore | undefined;
-	broadQueryTracker: BroadQueryTracker | undefined;
-} {
+export function resolveSearchToolRuntime<Operations>(options?: SearchToolRuntimeOptions<Operations>) {
 	return {
-		strategy: options?.readOperation ? "bounded-local" : "routed",
 		operations: options?.operations,
 		fffBackend:
-			options?.readOperation || options?.fff === false ? undefined : (options?.fff ?? defaultFffSearchBackend),
+			options?.readOperation || options?.operations || options?.fff === false
+				? undefined
+				: (options?.fff ?? defaultFffSearchBackend),
 		searchRouter: options?.searchRouter ?? defaultSearchRouter,
 		artifactStore: options?.artifactStore,
 		broadQueryTracker: options?.broadQueryTracker,

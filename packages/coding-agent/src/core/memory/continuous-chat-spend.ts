@@ -21,21 +21,19 @@ import {
 import { type SemanticUsageLedgerIdentity, sameIdentity } from "../cost/session-ledger-port.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { TimerPort } from "../util/timer-port.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { hasOnlyKeys, isEpochMillis, isNonNegativeFinite, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import {
 	type Circuit,
 	hasCanonicalSummaryCandidate,
-	isObservationTime,
 	isUtcDay,
-	KEY_PATTERN,
 	MAX_CIRCUITS,
 	MAX_STATE_BYTES,
 	type PendingAck,
 	type PendingCancel,
+	parsePendingCancels,
 	readContinuousChatSpendState,
 	recoveryIdentity,
 	type SpendState,
-	TOKEN_PATTERN,
 } from "./continuous-chat-spend-recovery.ts";
 
 /** What the chat's background summaries may spend per day on metered (API) models when the setting is unset. */
@@ -65,6 +63,10 @@ const MAX_SCOPE_PENDING_CANCELS = 256;
 const MAX_SCOPE_PENDING_CANCEL_BYTES = 64 * 1024;
 const ZERO_TOKEN = "00000000-0000-0000-0000-000000000000";
 const LEGACY_CANCEL_SCOPE = "__legacy__";
+
+function serializeScopeCancels(entries: readonly PendingCancel[]): string {
+	return JSON.stringify({ version: 1, entries });
+}
 
 /** A physical request is already outstanding, or its accounting is cooling down. */
 export class ContinuousChatAccountingBusy extends Error {}
@@ -170,8 +172,15 @@ export class ContinuousChatSpendMeter {
 	 * usage windows hold it, so the daily dollar total does not count it. A charge recovered from a receipt after its
 	 * process died is read by the model its receipt names (`recoveredMetered`).
 	 */
-	private addMeasured(state: SpendState, costUsd: number, observedAtMs: number, metered = true): void {
-		if (!Number.isFinite(costUsd) || costUsd < 0 || !isObservationTime(observedAtMs))
+	private addMeasured(
+		state: SpendState,
+		token: string,
+		identity: SemanticUsageLedgerIdentity,
+		{ costUsd, observedAtMs }: Pick<PendingAck, "costUsd" | "observedAtMs">,
+		status: "held" | "settled",
+		metered: boolean,
+	): Circuit {
+		if (!isNonNegativeFinite(costUsd) || !isEpochMillis(observedAtMs))
 			throw new TypeError("Invalid measured summary cost or observation time.");
 		if (observedAtMs > this.timers.now())
 			throw new Error("Continuous-chat accounting clock moved before the response observation.");
@@ -179,11 +188,16 @@ export class ContinuousChatSpendMeter {
 		const observedDay = new Date(observedAtMs).toISOString().slice(0, 10);
 		if (observedDay > state.day)
 			throw new Error("Continuous-chat accounting clock moved before the response observation.");
-		if (!metered) return;
-		if (observedDay === state.day) state.usd += costUsd;
-		else state.archivedMeasuredUsd += costUsd;
-		if (!Number.isFinite(state.usd) || !Number.isFinite(state.archivedMeasuredUsd))
-			throw new Error("Continuous-chat spend overflow.");
+		if (metered) {
+			if (observedDay === state.day) state.usd += costUsd;
+			else state.archivedMeasuredUsd += costUsd;
+			if (!Number.isFinite(state.usd) || !Number.isFinite(state.archivedMeasuredUsd))
+				throw new Error("Continuous-chat spend overflow.");
+		}
+		const pendingAck = { identity, costUsd, observedAtMs, ackStarted: false };
+		return status === "settled"
+			? { status, token, pendingAck }
+			: { status, token, until: this.timers.now() + CONTINUOUS_CHAT_ACCOUNTING_COOLDOWN_MS, pendingAck };
 	}
 	private locked<T>(fn: (state: SpendState, validatedDay: string) => T): T {
 		return withFileLockSync(`${this.file}.lock`, () => {
@@ -233,7 +247,7 @@ export class ContinuousChatSpendMeter {
 			const list = state.pendingCancels;
 			if (!list?.length || skippedSpills.has(LEGACY_CANCEL_SCOPE)) return false;
 			try {
-				return this.withScopeCancelLock(LEGACY_CANCEL_SCOPE, true, (existingEntries) => {
+				const spilled = this.withScopeCancelLock(LEGACY_CANCEL_SCOPE, true, (existingEntries) => {
 					const existingTokens = new Set(existingEntries.map((e) => e.token));
 					const alreadyDurable = new Set<number>();
 					const fresh: Array<{ readonly idx: number; readonly entry: PendingCancel; readonly bytes: number }> = [];
@@ -263,7 +277,7 @@ export class ContinuousChatSpendMeter {
 						return true;
 					}
 					const maxNewCount = MAX_SCOPE_PENDING_CANCELS - existingEntries.length;
-					const destUsed = Buffer.byteLength(JSON.stringify({ version: 1, entries: existingEntries }), "utf8");
+					const destUsed = Buffer.byteLength(serializeScopeCancels(existingEntries), "utf8");
 					const destFreeBytes = MAX_SCOPE_PENDING_CANCEL_BYTES - destUsed;
 					const neededSourceBytes = measureOver(alreadyDurable);
 					if (maxNewCount <= 0 || destFreeBytes <= 0) {
@@ -277,8 +291,6 @@ export class ContinuousChatSpendMeter {
 						removeSet: ReadonlySet<number>,
 					): boolean => {
 						if (!removesEnough(removeSet)) return false;
-						const encoded = JSON.stringify({ version: 1, entries: [...existingEntries, ...chosenEntries] });
-						if (Buffer.byteLength(encoded, "utf8") > MAX_SCOPE_PENDING_CANCEL_BYTES) return false;
 						this.writeScopeCancels(LEGACY_CANCEL_SCOPE, [...existingEntries, ...chosenEntries]);
 						applySubset(removeSet);
 						return true;
@@ -341,6 +353,7 @@ export class ContinuousChatSpendMeter {
 					skippedSpills.add(LEGACY_CANCEL_SCOPE);
 					return false;
 				});
+				return spilled === true;
 			} catch {
 				skippedSpills.add(LEGACY_CANCEL_SCOPE);
 				return false;
@@ -379,13 +392,14 @@ export class ContinuousChatSpendMeter {
 		};
 		this.reclaimRoom(state, key, exceedsCount, bytesOver);
 	}
-	private ensureBytesForSave(state: SpendState, protectedKey?: string): void {
+	private saveProtected(state: SpendState, protectedKey: string): void {
 		this.reclaimRoom(
 			state,
 			protectedKey,
 			() => false,
 			() => Buffer.byteLength(JSON.stringify(state), "utf8") - MAX_STATE_BYTES,
 		);
+		this.save(state);
 	}
 	private remaining(state: SpendState, key: string): number {
 		const circuit = state.circuits[key];
@@ -419,40 +433,18 @@ export class ContinuousChatSpendMeter {
 	private fsOps(): FaultableFs {
 		return this.fs ?? nodeFs;
 	}
-	private readScopeCancels(key: string): PendingCancel[] {
+	private readScopeCancels(path: string): PendingCancel[] {
 		const text = readOptionalBoundedTextFileSync(
-			this.cancelFile(key),
+			path,
 			MAX_SCOPE_PENDING_CANCEL_BYTES,
 			"Continuous-chat scope cancellations",
 		);
 		if (text === undefined) return [];
 		const parsed: unknown = JSON.parse(text);
-		if (
-			!isPlainRecord(parsed) ||
-			!hasOnlyKeys(parsed, ["version", "entries"]) ||
-			parsed.version !== 1 ||
-			!Array.isArray(parsed.entries) ||
-			parsed.entries.length > MAX_SCOPE_PENDING_CANCELS
-		)
-			throw new Error("Continuous-chat scope cancellations are invalid.");
-		const entries: PendingCancel[] = [];
-		const seen = new Set<string>();
-		for (const item of parsed.entries) {
-			if (
-				!isPlainRecord(item) ||
-				!hasOnlyKeys(item, ["token", "identity"]) ||
-				typeof item.token !== "string" ||
-				!TOKEN_PATTERN.test(item.token)
-			)
-				throw new Error("Continuous-chat scope cancellations are invalid.");
-			const identity = recoveryIdentity(item.identity);
-			if (!identity) throw new Error("Continuous-chat scope cancellations are invalid.");
-			if (!seen.has(item.token)) {
-				seen.add(item.token);
-				entries.push({ token: item.token, identity });
-			}
-		}
-		return entries;
+		const error = "Continuous-chat scope cancellations are invalid.";
+		if (!isPlainRecord(parsed) || !hasOnlyKeys(parsed, ["version", "entries"]) || parsed.version !== 1)
+			throw new Error(error);
+		return parsePendingCancels(parsed.entries, error, MAX_SCOPE_PENDING_CANCELS);
 	}
 	private writeScopeCancels(key: string, entries: readonly PendingCancel[]): void {
 		const path = this.cancelFile(key);
@@ -466,14 +458,16 @@ export class ContinuousChatSpendMeter {
 		}
 		if (entries.length > MAX_SCOPE_PENDING_CANCELS)
 			throw new Error("Continuous-chat scope cancellation backlog is full.");
-		const serialized = JSON.stringify({ version: 1, entries });
+		const serialized = serializeScopeCancels(entries);
 		if (Buffer.byteLength(serialized, "utf8") > MAX_SCOPE_PENDING_CANCEL_BYTES)
 			throw new Error("Continuous-chat scope cancellation backlog exceeds its byte limit.");
 		writeFileAtomicSync(path, serialized, this.fs ? { fs: this.fs } : undefined);
 	}
-	private withScopeCancelLock<T>(key: string, createDir: boolean, fn: (entries: PendingCancel[]) => T): T {
+	private withScopeCancelLock<T>(key: string, createDir: boolean, fn: (entries: PendingCancel[]) => T): T | undefined {
+		const path = this.cancelFile(key);
 		if (createDir) this.fsOps().mkdirSync(this.cancelDir(), { recursive: true });
-		return withFileLockSync(`${this.cancelFile(key)}.lock`, () => fn(this.readScopeCancels(key)));
+		else if (!existsSync(path)) return undefined;
+		return withFileLockSync(`${path}.lock`, () => fn(this.readScopeCancels(path)));
 	}
 	private enqueueScopeCancel(key: string, token: string, identity: SemanticUsageLedgerIdentity): void {
 		this.withScopeCancelLock(key, true, (entries) => {
@@ -482,10 +476,10 @@ export class ContinuousChatSpendMeter {
 		});
 	}
 	private isScopeCancelBacklogFull(key: string, identity: SemanticUsageLedgerIdentity): boolean {
-		if (!existsSync(this.cancelFile(key))) return false;
 		const entries = this.withScopeCancelLock(key, false, (current) => current);
+		if (!entries) return false;
 		if (entries.length >= MAX_SCOPE_PENDING_CANCELS) return true;
-		const probe = JSON.stringify({ version: 1, entries: [...entries, { token: ZERO_TOKEN, identity }] });
+		const probe = serializeScopeCancels([...entries, { token: ZERO_TOKEN, identity }]);
 		return Buffer.byteLength(probe, "utf8") > MAX_SCOPE_PENDING_CANCEL_BYTES;
 	}
 	private retireUnsettledCircuit(
@@ -510,8 +504,7 @@ export class ContinuousChatSpendMeter {
 				until: this.timers.now() + CONTINUOUS_CHAT_ACCOUNTING_COOLDOWN_MS,
 				pendingCancel: identity,
 			};
-			this.ensureBytesForSave(state, key);
-			this.save(state);
+			this.saveProtected(state, key);
 			return true;
 		});
 		if (retired) this.clearPendingCancel(token, identity, key);
@@ -535,7 +528,7 @@ export class ContinuousChatSpendMeter {
 				}
 				if (changed) this.save(state);
 			});
-			if (scopeKey && existsSync(this.cancelFile(scopeKey))) {
+			if (scopeKey) {
 				this.withScopeCancelLock(scopeKey, false, (entries) => {
 					const remaining = entries.filter((entry) => entry.token !== token);
 					if (remaining.length !== entries.length) this.writeScopeCancels(scopeKey, remaining);
@@ -546,8 +539,7 @@ export class ContinuousChatSpendMeter {
 		}
 	}
 
-	private listCancelScopeKeys(onlyKey?: string): string[] {
-		if (onlyKey !== undefined) return existsSync(this.cancelFile(onlyKey)) ? [onlyKey] : [];
+	private listCancelScopeKeys(): string[] {
 		let names: string[];
 		try {
 			names = readdirSync(this.cancelDir());
@@ -558,7 +550,7 @@ export class ContinuousChatSpendMeter {
 			.filter((name) => {
 				if (!name.endsWith(".json")) return false;
 				const stem = name.slice(0, -".json".length);
-				return stem === LEGACY_CANCEL_SCOPE || KEY_PATTERN.test(stem);
+				return stem === LEGACY_CANCEL_SCOPE || isSha256Hex(stem);
 			})
 			.map((name) => name.slice(0, -".json".length))
 			.sort();
@@ -622,10 +614,12 @@ export class ContinuousChatSpendMeter {
 		for (const { key, token, identity } of pendingCancels.held) {
 			this.clearPendingCancel(token, identity, key);
 		}
-		for (const scopeKey of this.listCancelScopeKeys(only?.key)) {
+		for (const scopeKey of only ? [only.key] : this.listCancelScopeKeys()) {
 			let entries: PendingCancel[];
 			try {
-				entries = this.withScopeCancelLock(scopeKey, false, (current) => structuredClone(current));
+				const current = this.withScopeCancelLock(scopeKey, false, (rows) => rows);
+				if (!current) continue;
+				entries = current;
 			} catch {
 				continue;
 			}
@@ -699,20 +693,15 @@ export class ContinuousChatSpendMeter {
 							!sameIdentity(current.identity, circuit.identity)
 						)
 							return;
-						this.addMeasured(state, receipt.costUsd, receipt.observedAtMs, this.recoveredMetered(receipt));
-						state.circuits[key] = {
-							status: "held",
-							token: current.token,
-							until: this.timers.now() + CONTINUOUS_CHAT_ACCOUNTING_COOLDOWN_MS,
-							pendingAck: {
-								identity: circuit.identity!,
-								costUsd: receipt.costUsd,
-								observedAtMs: receipt.observedAtMs,
-								ackStarted: false,
-							},
-						};
-						this.ensureBytesForSave(state, key);
-						this.save(state);
+						state.circuits[key] = this.addMeasured(
+							state,
+							current.token,
+							circuit.identity!,
+							receipt,
+							"held",
+							this.recoveredMetered(receipt),
+						);
+						this.saveProtected(state, key);
 					});
 					continue;
 				}
@@ -738,8 +727,7 @@ export class ContinuousChatSpendMeter {
 						return false;
 					if (!pending.ackStarted) {
 						current.pendingAck!.ackStarted = true;
-						this.ensureBytesForSave(state, key);
-						this.save(state);
+						this.saveProtected(state, key);
 					}
 					return true;
 				});
@@ -893,7 +881,7 @@ export class ContinuousChatSpendMeter {
 	}
 	/** Reserves the physical slot under the shared lock before the provider can be called; `metered` as `hold` reads it. */
 	claim(key: string, identity: SemanticUsageLedgerIdentity, metered = true): string {
-		if (!KEY_PATTERN.test(key)) throw new TypeError("Invalid continuous-chat accounting key.");
+		if (!isSha256Hex(key)) throw new TypeError("Invalid continuous-chat accounting key.");
 		const reference = recoveryIdentity(identity);
 		if (!reference) throw new Error("Memory summary requires a persisted usage ledger identity.");
 		this.reconcile();
@@ -945,15 +933,9 @@ export class ContinuousChatSpendMeter {
 		physicalAttempted = true,
 		metered = true,
 	): void {
-		if (measuredCostUsd !== undefined && (!Number.isFinite(measuredCostUsd) || measuredCostUsd < 0))
+		if (measuredCostUsd !== undefined && !isNonNegativeFinite(measuredCostUsd))
 			throw new TypeError("Invalid measured summary cost.");
-		if (
-			measuredCostUsd !== undefined &&
-			(observedAtMs === undefined ||
-				!Number.isSafeInteger(observedAtMs) ||
-				observedAtMs < 0 ||
-				!Number.isFinite(new Date(observedAtMs).getTime()))
-		)
+		if (measuredCostUsd !== undefined && !isEpochMillis(observedAtMs))
 			throw new TypeError("Measured summary cost requires a valid observation time.");
 		if (!physicalAttempted && measuredCostUsd !== undefined)
 			throw new TypeError("An undispatched summary cannot have a measured cost.");
@@ -962,12 +944,10 @@ export class ContinuousChatSpendMeter {
 			if (!circuit || circuit.token !== token) return { needsReceiptReconciliation: false };
 			if (circuit.status !== "flight" && circuit.status !== "reserved") {
 				const heldCancel = circuit.status === "held" ? circuit.pendingCancel : undefined;
-				const existingCancel = heldCancel ?? state.pendingCancels?.find((entry) => entry.token === token)?.identity;
 				const scopeCancel =
-					existingCancel ??
-					(existsSync(this.cancelFile(key))
-						? this.withScopeCancelLock(key, false, (entries) => entries.find((e) => e.token === token)?.identity)
-						: undefined);
+					heldCancel ??
+					state.pendingCancels?.find((entry) => entry.token === token)?.identity ??
+					this.withScopeCancelLock(key, false, (entries) => entries.find((e) => e.token === token)?.identity);
 				return {
 					needsReceiptReconciliation:
 						(circuit.status === "held" || circuit.status === "settled") && circuit.pendingAck !== undefined,
@@ -978,21 +958,14 @@ export class ContinuousChatSpendMeter {
 			let cancelIdentity: SemanticUsageLedgerIdentity | undefined;
 			if (measuredCostUsd !== undefined) {
 				if (!circuit.identity) throw new ContinuousChatAccountingUnresolved();
-				this.addMeasured(state, measuredCostUsd, observedAtMs!, metered);
-				const pendingAck: PendingAck = {
-					identity: circuit.identity,
-					costUsd: measuredCostUsd,
-					observedAtMs: observedAtMs!,
-					ackStarted: false,
-				};
-				state.circuits[key] = healthy
-					? { status: "settled", token, pendingAck }
-					: {
-							status: "held",
-							token,
-							until: this.timers.now() + CONTINUOUS_CHAT_ACCOUNTING_COOLDOWN_MS,
-							pendingAck,
-						};
+				state.circuits[key] = this.addMeasured(
+					state,
+					token,
+					circuit.identity,
+					{ costUsd: measuredCostUsd, observedAtMs: observedAtMs! },
+					healthy ? "settled" : "held",
+					metered,
+				);
 			} else if (physicalAttempted && metered) {
 				state.circuits[key] = {
 					status: "unknown",
@@ -1008,8 +981,7 @@ export class ContinuousChatSpendMeter {
 					...(cancelIdentity ? { pendingCancel: cancelIdentity } : {}),
 				};
 			}
-			this.ensureBytesForSave(state, key);
-			this.save(state);
+			this.saveProtected(state, key);
 			const settled = state.circuits[key];
 			return {
 				needsReceiptReconciliation:

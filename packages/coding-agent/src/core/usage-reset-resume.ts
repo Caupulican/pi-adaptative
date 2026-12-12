@@ -80,12 +80,8 @@ export interface UsageResetResumeDeps {
 		isAuthorized?: () => boolean,
 		inheritedOrigin?: TurnOriginRecord,
 	): Promise<boolean>;
-	/** Capture repeatable authorization for the run that just hit a usage stop. */
-	captureRunAuthorization?(): (() => boolean) | undefined;
 	/** Capture paired repeatable authorization and owner-channel identity for the run that just hit a usage stop. */
 	captureRunScope?(): RunAuthorizationScope | undefined;
-	/** Derive repeatable authorization from the restored branch before continuing a trailing refusal. */
-	restoredRefusalAuthorization?(): (() => boolean) | undefined;
 	/** Derive paired repeatable authorization and owner-channel identity from the restored branch. */
 	restoredRefusalScope?(refusal?: AssistantMessage): RunAuthorizationScope | undefined;
 	/** Tell the owner now, or hold the notice until the session has a listener. */
@@ -98,31 +94,13 @@ export interface RestoredUsageWait {
 	readonly goal: boolean;
 }
 
-interface PendingResume {
-	readonly ref: string;
-	readonly provider: string;
-	/** The refusal that stopped the turn; absent for a goal's wait restored from its record, which resumes the goal only. */
-	readonly refusal?: AssistantMessage;
-	/** When the stop was made: a wake record at or after it answers it. */
-	readonly stopAt: number;
-	readonly at: number;
-	readonly isAuthorized?: () => boolean;
-	readonly inheritedOrigin?: TurnOriginRecord;
-	readonly alarm: WallAlarm;
-}
+type UsageWait = RestoredUsageStop["resume"] & { readonly at: number; readonly scope?: RunAuthorizationScope };
+type PendingResume = UsageWait & { readonly alarm: WallAlarm };
 
 export class UsageResetResume {
 	private pending: PendingResume | undefined;
-	private waking: { readonly pending: PendingResume; readonly stop: number } | undefined;
-	private settling:
-		| {
-				readonly stop: number;
-				readonly refusal: AssistantMessage;
-				readonly isAuthorized?: () => boolean;
-		  }
-		| undefined;
-	/** Counts the stops seen, so a stop settling after a newer one arms nothing. */
-	private stops = 0;
+	private waking: PendingResume | undefined;
+	private settling: UsageWait | undefined;
 	private readonly resetOffered = new Set<string>();
 	private resetLookup?: AbortController;
 	private resetCheck?: { account: string; controller: AbortController; verify(): void };
@@ -135,65 +113,29 @@ export class UsageResetResume {
 	/** Whether an active, authorized usage-reset wait is settling, waking, or armed for `refusal`. */
 	hasPendingResetFor(refusal: AssistantMessage): boolean {
 		if (this.deps.isDisposed()) return false;
-		const candidates: {
-			readonly refusal: AssistantMessage;
-			readonly stopAt: number;
-			readonly at: number;
-			readonly isAuthorized?: () => boolean;
-		}[] = [];
-		if (this.settling) {
-			candidates.push({
-				refusal: this.settling.refusal,
-				stopAt: this.settling.refusal.timestamp,
-				at: this.deps.clock.now(),
-				isAuthorized: this.settling.isAuthorized,
-			});
-		}
-		if (this.waking && this.waking.stop === this.stops && !this.pending && this.waking.pending.refusal) {
-			candidates.push({
-				refusal: this.waking.pending.refusal,
-				stopAt: this.waking.pending.stopAt,
-				at: this.waking.pending.at,
-				isAuthorized: this.waking.pending.isAuthorized,
-			});
-		}
-		if (this.pending?.refusal) {
-			candidates.push({
-				refusal: this.pending.refusal,
-				stopAt: this.pending.stopAt,
-				at: this.pending.at,
-				isAuthorized: this.pending.isAuthorized,
-			});
-		}
-		if (candidates.length === 0) return false;
+		const armed = this.pending ?? this.waking;
+		if (!this.settling && !armed?.refusal) return false;
 		const prior = latestUsageWake(this.deps.transcript.sessionManager);
-		return candidates.some(
-			(candidate) =>
-				(!candidate.isAuthorized || candidate.isAuthorized()) &&
-				isSameRefusal(candidate.refusal, refusal) &&
-				this.modelStillSelected(candidate.refusal) &&
-				isSameRefusal(this.lastMessage(), candidate.refusal) &&
-				usageStopContinuesAt(candidate.stopAt, candidate.at, prior) !== undefined,
+		return [this.settling, armed].some(
+			(wait) => wait && isSameRefusal(wait.refusal, refusal) && this.canContinueTurn(wait, prior),
 		);
 	}
 
 	/** A run ended on a classified provider failure no retry took. */
 	runStopped(message: AssistantMessage, classified: ClassifiedError): void {
-		const stop = ++this.stops;
-		const scope = this.captureScope();
+		this.clearWait();
 		const model = findRefusingModel(this.deps.modelRegistry, message.provider, message.model);
-		if (model && classified.reason === "billing_or_quota") void this.offerCodexReset(model);
-		const resetMs = model === undefined ? undefined : this.resetWaitMs(classified, model);
-		if (resetMs !== undefined) {
-			this.settling = {
-				stop,
-				refusal: message,
-				...(scope?.isAuthorized ? { isAuthorized: scope.isAuthorized } : {}),
-			};
-			void this.settle(stop, message, this.deps.clock.now() + resetMs, scope);
-		} else {
-			this.settling = undefined;
-		}
+		if (!model) return;
+		if (classified.reason === "billing_or_quota") void this.offerCodexReset(model);
+		if (!this.deps.enabled) return;
+		const resetMs = usageResetWait(classified, model, this.deps);
+		if (resetMs === undefined) return;
+		this.settling = {
+			...refusalResume(message),
+			at: this.deps.clock.now() + resetMs,
+			scope: this.deps.captureRunScope?.(),
+		};
+		void this.settle(this.settling);
 	}
 
 	/**
@@ -214,22 +156,12 @@ export class UsageResetResume {
 			return undefined;
 		}
 		if (this.pending) return { until: this.pending.at, goal: goalStopped };
-		const scope = restored.resume.refusal && !goalStopped ? this.restoredScope(restored.resume.refusal) : undefined;
-		const resume =
-			restored.resume.refusal && !goalStopped
-				? {
-						...restored.resume,
-						...(scope?.isAuthorized ? { isAuthorized: scope.isAuthorized } : {}),
-						...(scope?.origin ? { inheritedOrigin: scope.origin } : {}),
-					}
-				: restored.resume;
-		this.arm(resume, restored.at);
-		const words = interfaceText().notices.usageReset;
-		this.deps.warn(
-			restored.at > this.deps.clock.now()
-				? words.sessionWaits(new Date(restored.at).toISOString())
-				: words.sessionContinuesNow(),
-		);
+		const { refusal } = restored.resume;
+		this.start({
+			...restored.resume,
+			at: restored.at,
+			scope: refusal && !goalStopped ? this.deps.restoredRefusalScope?.(refusal) : undefined,
+		});
 		return { until: restored.at, goal: goalStopped };
 	}
 
@@ -252,6 +184,19 @@ export class UsageResetResume {
 		return modelsAreEqual(this.deps.transcript.agent.state.model, { provider: refusal.provider, id: refusal.model });
 	}
 
+	private currentRefusal(refusal: AssistantMessage): boolean {
+		return this.modelStillSelected(refusal) && isSameRefusal(this.lastMessage(), refusal);
+	}
+
+	private canContinueTurn(wait: UsageWait, prior: UsageWakeRecord | undefined): boolean {
+		return (
+			wait.refusal !== undefined &&
+			(!wait.scope?.isAuthorized || wait.scope.isAuthorized()) &&
+			this.currentRefusal(wait.refusal) &&
+			usageStopContinuesAt(wait.stopAt, wait.at, prior) !== undefined
+		);
+	}
+
 	private waitStillApplies(refusal: AssistantMessage | undefined): boolean {
 		if (!refusal || this.modelStillSelected(refusal)) return true;
 		const goal = this.deps.goals().getState();
@@ -269,11 +214,16 @@ export class UsageResetResume {
 	}
 
 	dispose(): void {
+		this.clearWait();
+		this.cancelCreditRead();
+	}
+
+	/** New stops and disposal revoke the exact wait, including a continuation still in flight. */
+	private clearWait(): void {
 		this.settling = undefined;
 		this.waking = undefined;
 		this.pending?.alarm.stop();
 		this.pending = undefined;
-		this.cancelCreditRead();
 	}
 
 	private cancelCreditRead(): void {
@@ -283,80 +233,49 @@ export class UsageResetResume {
 		this.resetCheck = undefined;
 	}
 
-	/** The usage reset a refusal on `model` is waited out for here ({@link usageResetWait}); none in a worker process's session. */
-	private resetWaitMs(classified: ClassifiedError, model: Model<Api>): number | undefined {
-		return this.deps.enabled ? usageResetWait(classified, model, this.deps) : undefined;
-	}
-
-	private captureScope(): RunAuthorizationScope | undefined {
-		if (this.deps.captureRunScope) return this.deps.captureRunScope();
-		const isAuthorized = this.deps.captureRunAuthorization?.();
-		return isAuthorized ? { isAuthorized } : undefined;
-	}
-
-	private restoredScope(refusal: AssistantMessage): RunAuthorizationScope | undefined {
-		if (this.deps.restoredRefusalScope) return this.deps.restoredRefusalScope(refusal);
-		const isAuthorized = this.deps.restoredRefusalAuthorization?.();
-		return isAuthorized ? { isAuthorized } : undefined;
-	}
-
-	/** Arms the wait once the stopped run has settled and nothing moved the work on from the refusal. */
-	private async settle(
-		stop: number,
-		refusal: AssistantMessage,
-		at: number,
-		scope: RunAuthorizationScope | undefined,
-	): Promise<void> {
+	/** A newer stop or disposal clears the settling wait before this foreground run finishes. */
+	private async settle(wait: UsageWait): Promise<void> {
 		try {
 			await this.deps.waitForIdle();
-			if (stop !== this.stops || this.deps.isDisposed()) return;
-			if (!isSameRefusal(this.lastMessage(), refusal) || !this.waitStillApplies(refusal)) return;
-			const resume = {
-				ref: `${refusal.provider}/${refusal.model}`,
-				provider: refusal.provider,
-				refusal,
-				...(scope?.isAuthorized ? { isAuthorized: scope.isAuthorized } : {}),
-				...(scope?.origin ? { inheritedOrigin: scope.origin } : {}),
-			};
-			this.arm({ ...resume, stopAt: refusal.timestamp }, at);
-			this.deps.warn(interfaceText().notices.usageReset.sessionWaits(new Date(at).toISOString()));
+			if (this.settling !== wait || this.deps.isDisposed() || !wait.refusal) return;
+			if (isSameRefusal(this.lastMessage(), wait.refusal) && this.waitStillApplies(wait.refusal)) this.start(wait);
 		} finally {
-			if (this.settling?.stop === stop) this.settling = undefined;
+			if (this.settling === wait) this.settling = undefined;
 		}
+	}
+
+	/** Only a newly found wait tells the owner. Later re-arms and retries keep the same governing scope. */
+	private start(wait: UsageWait): void {
+		this.arm(wait, wait.at);
+		const words = interfaceText().notices.usageReset;
+		this.deps.warn(
+			wait.at > this.deps.clock.now()
+				? words.sessionWaits(new Date(wait.at).toISOString())
+				: words.sessionContinuesNow(),
+		);
 	}
 
 	/**
 	 * A wall alarm for `at`: it fires once the clock reads `at`, however far off (no platform timer limit) and however long
 	 * the machine slept meanwhile.
 	 */
-	private arm(resume: Omit<PendingResume, "at" | "alarm">, at: number): void {
+	private arm(wait: UsageWait, at: number): void {
 		this.pending?.alarm.stop();
-		const { ref, provider, refusal, stopAt, isAuthorized, inheritedOrigin } = resume;
 		const alarm = alarmAt(this.deps.clock, at, () => {
 			this.wake().catch((error: unknown) => {
 				const detail = error instanceof Error ? error.message : String(error);
 				this.deps.warn(interfaceText().notices.usageReset.sessionWakeNotRecorded(detail));
 			});
 		});
-		this.pending = {
-			ref,
-			provider,
-			...(refusal ? { refusal } : {}),
-			...(isAuthorized ? { isAuthorized } : {}),
-			...(inheritedOrigin ? { inheritedOrigin } : {}),
-			stopAt,
-			at,
-			alarm,
-		};
+		this.pending = { ...wait, at, alarm };
 	}
 
 	private async wake(): Promise<void> {
 		const pending = this.pending;
-		const stop = this.stops;
 		this.pending = undefined;
 		if (!pending || this.deps.isDisposed()) return;
-		const activeWake = { pending, stop };
-		this.waking = activeWake;
+		this.waking = pending;
+		const current = () => this.waking === pending && !this.pending && !this.deps.isDisposed();
 		try {
 			const until = this.deps.modelExhaustion(pending.ref)?.until;
 			if (until !== undefined && until > this.deps.clock.now() && this.waitStillApplies(pending.refusal)) {
@@ -365,7 +284,7 @@ export class UsageResetResume {
 			}
 			await this.deps.waitForIdle();
 			// A newer refusal re-armed the wait, or the session closed, while the foreground finished.
-			if (this.pending || this.deps.isDisposed()) return;
+			if (!current()) return;
 			const transcript = this.deps.transcript.sessionManager;
 			const prior = latestUsageWake(transcript);
 			// The owner's stop declined this wait after it was armed (a failed try of the same stop is retried).
@@ -375,33 +294,21 @@ export class UsageResetResume {
 			let outcome: "resumed" | "lapsed";
 			try {
 				if (this.deps.goals().resumeUsageLimitedGoal()) outcome = "resumed";
-				else if (
-					pending.refusal &&
-					this.modelStillSelected(pending.refusal) &&
-					isSameRefusal(this.lastMessage(), pending.refusal)
-				) {
-					const refusal = pending.refusal;
+				else if (pending.refusal && this.currentRefusal(pending.refusal)) {
 					const continued = await this.deps.continueTurn(
-						() =>
-							!this.deps.isDisposed() &&
-							stop === this.stops &&
-							!this.pending &&
-							(!pending.isAuthorized || pending.isAuthorized()) &&
-							this.modelStillSelected(refusal) &&
-							isSameRefusal(this.lastMessage(), refusal) &&
-							usageStopContinuesAt(pending.stopAt, pending.at, latestUsageWake(transcript)) !== undefined,
-						pending.isAuthorized,
-						pending.inheritedOrigin,
+						() => current() && this.canContinueTurn(pending, latestUsageWake(transcript)),
+						pending.scope?.isAuthorized,
+						pending.scope?.origin,
 					);
 					outcome = continued ? "resumed" : "lapsed";
 				} else outcome = "lapsed";
 			} catch (error) {
-				this.retryAfterFailure(pending, prior, error);
+				if (current()) this.retryAfterFailure(pending, prior, error);
 				return;
 			}
-			recordUsageWake(transcript, outcome, pending.stopAt, this.deps.clock.now(), 0);
+			if (current()) recordUsageWake(transcript, outcome, pending.stopAt, this.deps.clock.now(), 0);
 		} finally {
-			if (this.waking === activeWake) this.waking = undefined;
+			if (this.waking === pending) this.waking = undefined;
 		}
 	}
 
@@ -553,13 +460,16 @@ function keptUsageStop(
 		rules,
 	);
 	if (resetMs === undefined) return undefined;
-	const resume = {
+	return { resume: refusalResume(refusal), at: refusal.timestamp + resetMs };
+}
+
+function refusalResume(refusal: AssistantMessage): RestoredUsageStop["resume"] {
+	return {
 		ref: `${refusal.provider}/${refusal.model}`,
 		provider: refusal.provider,
 		refusal,
 		stopAt: refusal.timestamp,
 	};
-	return { resume, at: refusal.timestamp + resetMs };
 }
 
 /** The usage reset a refusal on `model` is waited out for; a rate limit the turn's own retry waits out is not. */

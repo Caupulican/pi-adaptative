@@ -195,6 +195,11 @@ function styledRowLabel(theme: Theme, text: string, style: RowStyle): string {
 	return theme.fg(style.strike ? "dim" : "text", label);
 }
 
+function panelText(text: string, available: number, wrap?: boolean): string[] {
+	const width = Math.max(4, available);
+	return wrap ? wrapTextWithAnsi(text, width) : [truncateToWidth(text, width, "…")];
+}
+
 function renderRow(
 	theme: Theme,
 	row: OrchestrationPanelRow,
@@ -207,8 +212,7 @@ function renderRow(
 	const continuationPrefix = " ".repeat(visibleWidth(prefix));
 	const meta = row.meta?.filter(Boolean).join(" · ") ?? "";
 	const suffix = meta ? `  ${theme.fg("dim", meta)}` : "";
-	const labelWidth = Math.max(4, width - visibleWidth(prefix) - visibleWidth(suffix));
-	const labelLines = wrap ? wrapTextWithAnsi(row.label, labelWidth) : [truncateToWidth(row.label, labelWidth, "…")];
+	const labelLines = panelText(row.label, width - visibleWidth(prefix) - visibleWidth(suffix), wrap);
 	const firstLabel = labelLines[0] ?? "";
 	const lines = [`${prefix}${styledRowLabel(theme, firstLabel, style)}${suffix}`];
 	for (const continuation of labelLines.slice(1)) {
@@ -216,10 +220,7 @@ function renderRow(
 	}
 	if (expanded) {
 		for (const detail of row.details ?? []) {
-			const detailLines = wrap
-				? wrapTextWithAnsi(detail, Math.max(4, width - 4))
-				: [truncateToWidth(detail, Math.max(4, width - 4), "…")];
-			for (const detailLine of detailLines) lines.push(`    ${theme.fg("dim", detailLine)}`);
+			for (const line of panelText(detail, width - 4, wrap)) lines.push(`    ${theme.fg("dim", line)}`);
 		}
 	}
 	return lines;
@@ -272,10 +273,8 @@ export function renderOrchestrationPanelLines(
 	const summary = model.summary?.filter(Boolean).join(theme.fg("dim", " · ")) ?? "";
 	const lines = [summary ? `${title}  ${theme.fg("dim", summary)}` : title];
 	if (model.description) {
-		const descriptionLines = model.wrapRows
-			? wrapTextWithAnsi(model.description, Math.max(4, safeWidth - 2))
-			: [truncateToWidth(model.description, Math.max(4, safeWidth - 2), "…")];
-		for (const line of descriptionLines) lines.push(`  ${theme.fg("text", line)}`);
+		for (const line of panelText(model.description, safeWidth - 2, model.wrapRows))
+			lines.push(`  ${theme.fg("text", line)}`);
 	}
 	lines.push(...renderOrchestrationPanelRows(theme, model, safeWidth, expanded));
 	return lines.map((line) => truncateToWidth(line, safeWidth, ""));

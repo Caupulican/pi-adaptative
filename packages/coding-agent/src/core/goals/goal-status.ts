@@ -38,6 +38,12 @@ export function isRunawayStopReason(reason: string | undefined): boolean {
 	);
 }
 
+/** Explicit completion and cancellation events recorded in the durable journal. */
+export function goalEventDisposition(event: GoalEvent): "completed" | "cancelled" | undefined {
+	if (event.type === "cancel_goal") return "cancelled";
+	if (event.type === "complete_goal" || event.type === "complete_goal_manually") return "completed";
+}
+
 /** Events that can reopen a terminal goal without starting a new goal lifetime. */
 export function canReopenTerminalGoal(event: GoalEvent): boolean {
 	return (

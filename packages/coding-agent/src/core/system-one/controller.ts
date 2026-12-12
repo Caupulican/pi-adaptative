@@ -1,3 +1,4 @@
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { isDecisivelyFalse, isDecisivelyTrue } from "../decision/noul.ts";
 import { choiceProbability } from "../decision/thresholds.ts";
 import {
@@ -13,10 +14,10 @@ import {
 	WORKER_TASK_FIT_QUESTIONS,
 	WORKER_TASK_FIT_SUFFICIENT_ID,
 } from "../expert-routing/worker-task-fit-exits.ts";
-import { workerTaskFitKey } from "../expert-routing/worker-task-fitness.ts";
 import type { IntegrityGateResult } from "../hooks/index.ts";
 import { MODEL_POOLS, type ModelPool, type ModelPoolChange } from "../model-router/owner-model-policy.ts";
 import { ObjectiveExecutionInterruptedError } from "../objective-execution/current-objective-execution.ts";
+import type { ObjectiveRoute } from "../objective-execution/objective-route.ts";
 import { boundOwnerRequest, carriesOwnerPaste, OWNER_REQUEST_CHARACTERS } from "../security/owner-paste-boundary.ts";
 import {
 	MAX_OPTIONAL_TOOL_INTENT_TOOLS,
@@ -29,7 +30,7 @@ import {
 import { isSystemOneEnabled } from "./access.ts";
 import type { JevAdapter } from "./adapter.ts";
 import { AuditStore } from "./audit.ts";
-import { choiceGate } from "./authority-line.ts";
+import { confidenceGate } from "./authority-line.ts";
 import {
 	hashQuestions,
 	modelPoolFollowUp,
@@ -75,7 +76,12 @@ import {
 } from "./control-directive.ts";
 import type { CanonicalHydration, ExecutionStore } from "./execution-state.ts";
 import type { IntegrityHookCoordinator } from "./integrity-hooks.ts";
-import { ModelEvaluationBudgetError, planEvaluationBatches, planModelEvaluations } from "./model-evaluation-batches.ts";
+import {
+	type EvaluationBatch,
+	ModelEvaluationBudgetError,
+	planEvaluationBatches,
+	planModelEvaluations,
+} from "./model-evaluation-batches.ts";
 import { OrdinaryWorkStopJudge } from "./ordinary-work-stop.ts";
 import {
 	type CompletionRejectionDetail,
@@ -85,6 +91,7 @@ import {
 	evaluateDeterministicCompletionGates,
 	type FinalCompletionVerdict,
 	readNoulBand,
+	unavailableCompletionStage,
 } from "./policy.ts";
 import { StateProjector } from "./projector.ts";
 import type { SemanticDoubtDecision, SemanticUncertaintyPort } from "./semantic-doubts.ts";
@@ -219,6 +226,7 @@ export class SystemOneController {
 	private evaluationObserver?: SemanticEvaluationObserver;
 	private uncertaintyPort?: SemanticUncertaintyPort;
 	private truthSource?: () => CanonicalHydration | undefined;
+	private mayHaveObjective?: () => boolean;
 	private workDiffSource?: (signal?: AbortSignal) => Promise<WorkDiff | undefined> | WorkDiff | undefined;
 	private pendingDirective?: SystemOneControlDirective;
 	private stageExecutionScopeSource?: StageExecutionScopeSource;
@@ -297,18 +305,35 @@ export class SystemOneController {
 	}
 
 	/** Late-bound: the session exists after the controller is constructed. */
-	setTruthSource(source: (() => CanonicalHydration | undefined) | undefined): void {
+	setTruthSource(source: (() => CanonicalHydration | undefined) | undefined, mayHaveObjective?: () => boolean): void {
+		this.reviewedTurn = undefined;
 		this.truthSource = source;
+		this.mayHaveObjective = mayHaveObjective;
+	}
+
+	/** Skip directory admission only for known idle sessions. A previous objective must still
+	 * refresh after a branch change, and custom sources without a presence check must run. */
+	needsTurnValidation(): boolean {
+		return this.store.hasLiveObjective() || (this.mayHaveObjective?.() ?? this.truthSource !== undefined);
 	}
 
 	/** Host authority for goal-stage publications; explicit-payload/global evaluations do not use it. */
 	setStageExecutionScopeSource(source: StageExecutionScopeSource | undefined): void {
+		this.reviewedTurn = undefined;
 		this.stageExecutionScopeSource = source;
 	}
 
 	private captureStageExecution(stage: ValidationStage): StageExecutionScope | undefined {
 		const interruption = this.stageExecutionScopeSource?.();
 		return interruption ? { stage, interruption } : undefined;
+	}
+
+	private beginStage(stage: ValidationStage, signal?: AbortSignal): StageExecutionScope | undefined {
+		const scope = this.captureStageExecution(stage);
+		signal?.throwIfAborted();
+		this.syncCanonicalTruth();
+		this.assertStageCurrent(scope);
+		return scope;
 	}
 
 	private assertStageCurrent(scope: StageExecutionScope | undefined): void {
@@ -320,14 +345,11 @@ export class SystemOneController {
 		if (ownerCorrectionEntryId && this.store.hasOwnerCorrection(ownerCorrectionEntryId)) return;
 		const hydration = this.truthSource?.();
 		if (hydration && this.store.hydrateFromCanonical(hydration)) {
+			this.reviewedTurn = undefined;
 			this.judgedRefusal = undefined;
 			this.completionAccount = undefined;
 			this.pendingDirective = undefined;
 		}
-	}
-
-	hasLiveObjective(): boolean {
-		return this.store.hasLiveObjective();
 	}
 
 	noteControlDirective(directive: SystemOneControlDirective): void {
@@ -439,14 +461,8 @@ export class SystemOneController {
 			const questions = builtQuestions ?? selectQuestions(stage, omitQuestions);
 			const questionsHash = hashQuestions(questions);
 			const stateHash = this.store.computeStateHash();
-			const pinnedModel = this.config.model.production || SYSTEM_ONE_PINNED_MODEL;
-
-			const evaluationId = this.evaluationObserver?.start({
-				programId: `system-one:${stage}`,
-				consequence: consequenceForImpact(impact),
-				model: pinnedModel,
-			});
-			const response = await this.evaluateQuestions(evaluationId, pinnedModel, stateView, questions, impact, signal);
+			const { model, evaluationId } = this.startEvaluation(`system-one:${stage}`, impact);
+			const response = await this.evaluateQuestions(evaluationId, model, stateView, questions, impact, signal);
 			if (evaluationId !== undefined) this.evaluationObserver?.settleOk(evaluationId);
 
 			const decision: ValidationDecision = {
@@ -468,6 +484,16 @@ export class SystemOneController {
 			this.activeEvaluations--;
 			if (this.activeEvaluations === 0) this.evaluationIdleListener?.();
 		}
+	}
+
+	private startEvaluation(programId: string, impact: ToolImpact) {
+		const model = this.config.model.production || SYSTEM_ONE_PINNED_MODEL;
+		const evaluationId = this.evaluationObserver?.start({
+			programId,
+			consequence: consequenceForImpact(impact),
+			model,
+		});
+		return { model, evaluationId };
 	}
 
 	private async evaluateQuestions(
@@ -508,12 +534,7 @@ export class SystemOneController {
 		| { status: "evaluated"; response: Awaited<ReturnType<JevAdapter["evaluate"]>>; evaluationId: string | undefined }
 		| { status: "unavailable"; reason: string }
 	> {
-		const model = this.config.model.production || SYSTEM_ONE_PINNED_MODEL;
-		const evaluationId = this.evaluationObserver?.start({
-			programId,
-			consequence: consequenceForImpact("read_only"),
-			model,
-		});
+		const { model, evaluationId } = this.startEvaluation(programId, "read_only");
 		try {
 			const response = await this.evaluateQuestions(evaluationId, model, state, questions, "read_only", signal);
 			return { status: "evaluated", response, evaluationId };
@@ -703,33 +724,24 @@ export class SystemOneController {
 				questionStates.push({ question: questionId, uncertain: true });
 				continue;
 			}
-			if (answer.choice === "unchanged") {
-				if (choiceGate(answer) === "decide") {
-					reasons.push(`${questionId}: unchanged (P=${String(choiceProbability(answer))})`);
-					questionStates.push({ question: questionId, uncertain: false });
-				} else {
-					doubts.push(`${pool} models: unchanged at P=${String(choiceProbability(answer))}, not applied`);
-					reasons.push(doubtReason(`${questionId}: unchanged answer is inconclusive`));
-					questionStates.push({ question: questionId, uncertain: true });
-				}
-				continue;
-			}
-			const enable = answer.choice === "enable";
-			const gate = choiceGate(answer);
+			const choice = answer.choice;
+			const probability = choiceProbability(answer);
+			const gate = confidenceGate(probability);
 			if (gate === "decide") {
-				change[pool] = enable;
-				reasons.push(`${questionId}: ${answer.choice} (P=${String(choiceProbability(answer))})`);
-				questionStates.push({ question: questionId, uncertain: false });
-			} else if (gate === "ask_more") {
+				if (choice !== "unchanged") change[pool] = choice === "enable";
+				reasons.push(`${questionId}: ${choice} (P=${String(probability)})`);
+			} else if (gate === "ask_more" && choice !== "unchanged") {
+				const enable = choice === "enable";
 				followUps[questionId] = modelPoolFollowUp(pool, enable, pasted);
 				followUpDirections.set(pool, enable);
-				reasons.push(doubtReason(`${questionId}: ${answer.choice} awaits a follow-up`));
-				questionStates.push({ question: questionId, uncertain: true });
+				reasons.push(doubtReason(`${questionId}: ${choice} awaits a follow-up`));
 			} else {
-				doubts.push(`${pool} models: "${answer.choice}" at P=${String(choiceProbability(answer))}, not applied`);
-				reasons.push(doubtReason(`${questionId}: ${answer.choice} is below the decision threshold`));
-				questionStates.push({ question: questionId, uncertain: true });
+				const label = choice === "unchanged" ? choice : `"${choice}"`;
+				const reason = choice === "unchanged" ? "answer is inconclusive" : "is below the decision threshold";
+				doubts.push(`${pool} models: ${label} at P=${String(probability)}, not applied`);
+				reasons.push(doubtReason(`${questionId}: ${choice} ${reason}`));
 			}
+			questionStates.push({ question: questionId, uncertain: gate !== "decide" });
 		}
 		this.sealDecision(first.decision, "evaluated", first.evaluationId, reasons, questionStates);
 		if (Object.keys(followUps).length === 0) return { change, doubts };
@@ -762,13 +774,9 @@ export class SystemOneController {
 	 * Validate preflight step before execution.
 	 * R-018: A semantic preflight validation MUST run before each repo mutation and before high-impact external actions.
 	 */
-	async validatePreflight(stepId: string): Promise<{
-		route: "allow" | "retrieve" | "replan" | "test" | "block" | "escalate";
-		decision: ValidationDecision;
-	}> {
-		const scope = this.captureStageExecution("preflight");
-		this.syncCanonicalTruth();
-		this.assertStageCurrent(scope);
+	async validatePreflight(stepId: string): Promise<void> {
+		const scope = this.beginStage("preflight");
+		if (!this.store.hasLiveObjective()) return;
 		const projection = this.projector.preflight(this.store.snapshot(), stepId);
 		const { decision, answers, evaluationId } = await this.runStageValidation("preflight", projection);
 
@@ -780,23 +788,6 @@ export class SystemOneController {
 		}
 		const directive = directiveFromPreflight(route);
 		if (directive) this.noteControlDirective(directive);
-
-		return { route, decision };
-	}
-
-	/**
-	 * Record a tool call the deterministic gates admitted. No System One call: relevance and scope are judged
-	 * once per step in postflight, over these events, where the step and its evidence are known.
-	 */
-	recordToolCall(toolRequest: { tool: string; args?: unknown; impact: ToolImpact; call_id: string }): void {
-		this.store.recordToolEvent({
-			tool: toolRequest.tool,
-			intent: describeToolCall(toolRequest.tool, toolRequest.args),
-			impact: toolRequest.impact,
-			status: "allowed",
-			input_payload: toolRequest.args,
-			call_id: toolRequest.call_id,
-		});
 	}
 
 	/**
@@ -952,26 +943,14 @@ export class SystemOneController {
 						};
 			},
 		});
-		const combined: Record<string, unknown> = {};
-		for (const batch of batches) {
-			signal?.throwIfAborted();
-			const { decision, answers, evaluationId } = await this.runStageValidation(
-				"unsettled_item",
-				batch.state,
-				"read_only",
-				[],
-				batch.questions,
-				signal,
-			);
-			const reasons = batch.indexes.map(
-				(index) =>
-					`${items[Math.floor(index / 2)].statement.slice(0, 120)} P(shown ${index % 2 === 0 ? "true" : "false"})=${probabilityText(answers[questionId(index)])}`,
-			);
-			this.sealDecision(decision, "evaluated", evaluationId, reasons);
-			signal?.throwIfAborted();
-			for (const index of batch.indexes) combined[questionId(index)] = answers[questionId(index)];
-		}
-		return combined;
+		return this.evaluateBatches(
+			"unsettled_item",
+			batches,
+			questionId,
+			(index) =>
+				`${items[Math.floor(index / 2)].statement.slice(0, 120)} P(shown ${index % 2 === 0 ? "true" : "false"})`,
+			signal,
+		);
 	}
 
 	/**
@@ -985,17 +964,9 @@ export class SystemOneController {
 		const questions: QuestionPack = Object.fromEntries(
 			Object.entries(RESERVED_DECISION_KINDS).map(([id, question]) => [id, { type: "boolean", ...question }]),
 		);
-		const { decision, answers, evaluationId } = await this.runStageValidation(
-			"unsettled_item",
-			{ question: this.projector.redactText(input.question), request: this.projector.redactText(input.request) },
-			"read_only",
-			[],
-			questions,
-			signal,
-		);
-		const reasons = Object.keys(RESERVED_DECISION_KINDS).map((id) => `${id} P=${probabilityText(answers[id])}`);
-		this.sealDecision(decision, "evaluated", evaluationId, reasons);
-		return answers;
+		const question = this.projector.redactText(input.question);
+		const request = this.projector.redactText(input.request);
+		return this.judgeUnsettledItem({ question, request }, questions, signal);
 	}
 
 	/** Whether a consult answer's quoted basis tells the agent to do what the answer says. */
@@ -1004,17 +975,15 @@ export class SystemOneController {
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>> {
 		const redact = (text: string) => this.projector.redactText(text);
-		const { decision, answers, evaluationId } = await this.runStageValidation(
-			"unsettled_item",
-			{ basis: redact(input.basis), question: redact(input.question), answer: redact(input.answer) },
-			"read_only",
-			[],
-			CONSULT_GROUNDING_QUESTIONS,
-			signal,
-		);
-		const reasons = Object.keys(CONSULT_GROUNDING_QUESTIONS).map((id) => `${id} P=${probabilityText(answers[id])}`);
-		this.sealDecision(decision, "evaluated", evaluationId, reasons);
-		return answers;
+		const state = { basis: redact(input.basis), question: redact(input.question), answer: redact(input.answer) };
+		return this.judgeUnsettledItem(state, CONSULT_GROUNDING_QUESTIONS, signal);
+	}
+
+	private async judgeUnsettledItem(state: Record<string, string>, questions: QuestionPack, signal?: AbortSignal) {
+		const result = await this.runStageValidation("unsettled_item", state, "read_only", [], questions, signal);
+		const reasons = Object.keys(questions).map((id) => `${id} P=${probabilityText(result.answers[id])}`);
+		this.sealDecision(result.decision, "evaluated", result.evaluationId, reasons);
+		return result.answers;
 	}
 
 	/**
@@ -1070,7 +1039,7 @@ export class SystemOneController {
 		);
 		const fit = decideWorkerTaskFit(answers);
 		const uncertain = fit.verdict === "open" && options?.bound !== false;
-		const question = `worker_task_fit:${workerTaskFitKey(input)}`;
+		const question = `worker_task_fit:${sha256Json(input)}`;
 		const text = `${question}: ${fit.trace}`;
 		this.sealDecision(
 			decision,
@@ -1156,7 +1125,6 @@ export class SystemOneController {
 		}));
 	}
 
-	/** One classification owner: admit complete batches, record every evaluation, publish only after all finish. */
 	private async evaluatePerModel(
 		models: readonly { id: string; description: string }[],
 		questionId: (index: number) => string,
@@ -1178,58 +1146,75 @@ export class SystemOneController {
 			if (id !== undefined) this.evaluationObserver?.settleFailed(id, error);
 			throw error;
 		}
+		const caption = (index: number) => `${models[index].id} P(${label})`;
+		return this.evaluateBatches("route_choice", batches, questionId, caption, signal);
+	}
+
+	/** Record each decision, but publish answers only once all batches finish. */
+	private async evaluateBatches(
+		stage: "unsettled_item" | "route_choice",
+		batches: readonly EvaluationBatch<Record<string, unknown>>[],
+		questionId: (index: number) => string,
+		caption: (index: number) => string,
+		signal?: AbortSignal,
+	): Promise<Record<string, unknown>> {
 		const combined: Record<string, unknown> = {};
 		for (const batch of batches) {
 			signal?.throwIfAborted();
-			const { decision, answers, evaluationId } = await this.runStageValidation(
-				"route_choice",
-				batch.state,
-				"read_only",
-				[],
-				batch.questions,
-				signal,
+			const result = await this.runStageValidation(stage, batch.state, "read_only", [], batch.questions, signal);
+			const { decision, answers, evaluationId } = result;
+			const reasons = batch.indexes.map(
+				(index) => `${caption(index)}=${probabilityText(answers[questionId(index)])}`,
 			);
-			this.sealDecision(
-				decision,
-				"evaluated",
-				evaluationId,
-				batch.indexes.map(
-					(index) => `${models[index].id} P(${label})=${probabilityText(answers[questionId(index)])}`,
-				),
-			);
+			this.sealDecision(decision, "evaluated", evaluationId, reasons);
 			signal?.throwIfAborted();
 			for (const index of batch.indexes) combined[questionId(index)] = answers[questionId(index)];
 		}
 		return combined;
 	}
 
-	/** Record the real terminal after the call ran. No-op when the gate never admitted this call_id. */
-	recordToolTerminal(input: { call_id: string; succeeded: boolean; output?: unknown; aborted?: boolean }): void {
-		this.store.updateToolEvent(
-			{ call_id: input.call_id },
-			{
-				status: input.aborted ? "aborted" : input.succeeded ? "succeeded" : "failed",
-				output_payload: input.output,
-			},
-		);
-	}
+	// One sealed root result can cover only its own immediately following objective check.
+	private reviewedTurn?: { route: ObjectiveRoute; scope: StageExecutionScope; subject: string; stateHash: string };
 
 	/**
 	 * Validate postflight after tool or repo mutation.
 	 * R-019: A postflight validation MUST run after each repo mutation, material failed action, or material evidence update.
 	 */
-	async validatePostflight(stepId: string): Promise<{
-		nextStatus: "continue" | "verify" | "retrieve_more" | "replan" | "rollback" | "completion_candidate" | "blocked";
-		decision: ValidationDecision;
-	}> {
-		const scope = this.captureStageExecution("postflight");
-		this.syncCanonicalTruth();
-		this.assertStageCurrent(scope);
-		const projection = this.projector.postflight(this.store.snapshot(), stepId);
+	async validatePostflight(stepId: string, source: "turn" | "objective", route?: ObjectiveRoute): Promise<void> {
+		const scope = this.beginStage("postflight");
+		const previous = this.reviewedTurn;
+		this.reviewedTurn = undefined;
+		if (!this.store.hasLiveObjective()) return;
+		if (source === "objective" && this.peekControlDirective()) return;
+		const state = this.store.snapshot();
+		const projection = this.projector.postflight(state, stepId);
+		// The audit hash omits tool outcomes. A terminal update can change an existing call in place.
+		const subject =
+			route && scope && (source === "turn" || previous?.route === route)
+				? sha256Json([
+						stepId,
+						projection,
+						state.tool_events,
+						state.policy_pack,
+						this.config,
+						selectQuestions("postflight", []),
+					])
+				: undefined;
+		if (
+			source === "objective" &&
+			subject &&
+			previous?.subject === subject &&
+			!previous.scope.interruption() &&
+			previous.stateHash === this.store.computeStateHash()
+		)
+			return;
 		const { decision, answers, evaluationId } = await this.runStageValidation("postflight", projection);
 
-		const nextStatus = decidePostflight(answers, this.config);
+		const verdict = decidePostflight(answers, this.config);
+		const nextStatus = verdict ?? "continue";
 		this.sealDecision(decision, nextStatus, evaluationId, undefined, undefined, scope);
+		if (source === "turn" && verdict === "continue" && route && scope && subject)
+			this.reviewedTurn = { route, scope, subject, stateHash: decision.state_hash };
 
 		if (nextStatus === "rollback") {
 			this.store.transitionPhase("rollback_required", true);
@@ -1240,20 +1225,18 @@ export class SystemOneController {
 		}
 		const directive = directiveFromPostflight(nextStatus);
 		if (directive) this.noteControlDirective(directive);
-
-		return { nextStatus, decision };
 	}
 
-	/**
-	 * Production postflight owner for the objective loop. Skips a second Jev call when
-	 * the foreground preflight/postflight already recorded a control directive this cycle.
-	 */
-	async validateObjectivePostflight(objectiveId: string): Promise<void> {
-		const pending = this.peekControlDirective();
-		if (pending?.source === "preflight" || pending?.source === "postflight") return;
-		this.syncCanonicalTruth();
-		if (!this.hasLiveObjective()) return;
-		await this.validatePostflight(objectiveId);
+	private runCompletionHook(
+		hooks: IntegrityHookCoordinator,
+		hook: "terminal" | "completion_candidate",
+		signal?: AbortSignal,
+	) {
+		return hooks.runHook(
+			hook,
+			{ schema_version: "1.0", run_id: this.store.runId, session_id: this.store.runId, hook, impact: "read_only" },
+			{ signal },
+		);
 	}
 
 	/**
@@ -1276,17 +1259,7 @@ export class SystemOneController {
 		// Read-only notification. It runs before complete is stored, so a refusal cannot leave a
 		// persisted complete that a later mutation or a failed hook then contradicts.
 		if (this.hookCoordinator?.hasExtensions()) {
-			const hookResult = await this.hookCoordinator.runHook(
-				"terminal",
-				{
-					schema_version: "1.0",
-					run_id: this.store.runId,
-					session_id: this.store.runId,
-					hook: "terminal",
-					impact: "read_only",
-				},
-				{ signal: options?.signal },
-			);
+			const hookResult = await this.runCompletionHook(this.hookCoordinator, "terminal", options?.signal);
 			this.assertStageCurrent(scope);
 			if (hookResult.decision !== "allow") {
 				throw new TerminalHookRejectedError(hookResult.reasonCodes.join("; ") || hookResult.decision);
@@ -1325,9 +1298,7 @@ export class SystemOneController {
 	async completionView(
 		signal?: AbortSignal,
 	): Promise<{ view: Record<string, unknown>; repositoryOutcome: boolean; changedFiles?: readonly string[] }> {
-		const scope = this.captureStageExecution("completion");
-		this.syncCanonicalTruth();
-		this.assertStageCurrent(scope);
+		const scope = this.beginStage("completion");
 		const work = await this.workDiffSource?.(signal);
 		this.assertStageCurrent(scope);
 		const snapshot = this.store.snapshot();
@@ -1364,13 +1335,9 @@ export class SystemOneController {
 		options?: {
 			externalGate?: (snapshot: ExecutionState) => Promise<IntegrityGateResult | undefined>;
 			signal?: AbortSignal;
-			persistTerminal?: boolean;
 		},
 	): Promise<FinalCompletionVerdict> {
-		const scope = this.captureStageExecution("completion");
-		options?.signal?.throwIfAborted();
-		this.syncCanonicalTruth();
-		this.assertStageCurrent(scope);
+		const scope = this.beginStage("completion", options?.signal);
 		// A completion finding is answered by judging completion again on the evidence now recorded, so only the
 		// other findings hold it back.
 		const pendingVerification = this.verification
@@ -1472,6 +1439,10 @@ export class SystemOneController {
 		}
 		const stages = new Map<ValidationStage, StageValidation>();
 		const unavailable: CompletionRejectionDetail[] = [];
+		const recordUnavailable = (stage: "completion" | "completion_challenge" | "account", error: unknown) => {
+			options?.signal?.throwIfAborted();
+			unavailable.push(unavailableCompletionStage(stage, String(error instanceof Error ? error.message : error)));
+		};
 		// The account's claims are judged beside the stages, in the same round trip's time. Started here and
 		// awaited below; an abandoned wait must not surface as an unhandled rejection.
 		const judgingAccount: Promise<Awaited<ReturnType<typeof judgeAccountClaims>>> | undefined =
@@ -1502,13 +1473,7 @@ export class SystemOneController {
 			try {
 				stages.set(stage, await run);
 			} catch (error) {
-				options?.signal?.throwIfAborted();
-				unavailable.push({
-					id: `JEV-${stage}-unavailable`,
-					reason: `${stage} evaluation unavailable: ${String(error instanceof Error ? error.message : error).slice(0, 500)}`,
-					required_next_proof:
-						"Restore the evaluator and retry completion; this diagnostic is not a production finding.",
-				});
+				recordUnavailable(stage, error);
 			}
 		}
 		options?.signal?.throwIfAborted();
@@ -1537,13 +1502,7 @@ export class SystemOneController {
 					});
 			} catch (error) {
 				if (error instanceof SystemOneStageInterruptedError) throw error;
-				options?.signal?.throwIfAborted();
-				unavailable.push({
-					id: "JEV-account-unavailable",
-					reason: `account evaluation unavailable: ${String(error instanceof Error ? error.message : error).slice(0, 500)}`,
-					required_next_proof:
-						"Restore the evaluator and retry completion; this diagnostic is not a production finding.",
-				});
+				recordUnavailable("account", error);
 			}
 		}
 		sealSuperseded();
@@ -1625,16 +1584,10 @@ export class SystemOneController {
 			}
 
 			if (this.hookCoordinator?.hasExtensions() && finalVerdict.verdict === "complete") {
-				const hookResult = await this.hookCoordinator.runHook(
+				const hookResult = await this.runCompletionHook(
+					this.hookCoordinator,
 					"completion_candidate",
-					{
-						schema_version: "1.0",
-						run_id: this.store.runId,
-						session_id: this.store.runId,
-						hook: "completion_candidate",
-						impact: "read_only",
-					},
-					{ signal: options?.signal },
+					options?.signal,
 				);
 				this.assertStageCurrent(scope);
 				const mutationRequested = hookResult.reasonCodes.some(
@@ -1674,10 +1627,7 @@ export class SystemOneController {
 		return finalVerdict;
 	}
 
-	/**
-	 * Update state phase according to the verdict. Omitted or explicit persistTerminal does not persist terminal
-	 * complete. Only commitTerminalCompletion, called by the outer objective finalization, does.
-	 */
+	/** Update the nonterminal phase; outer objective finalization alone commits terminal completion. */
 	private settleCompletionPhase(verdict: FinalCompletionVerdict): void {
 		if (verdict.verdict === "blocked_external") {
 			this.store.transitionPhase("blocked_external", true);
@@ -1729,24 +1679,6 @@ function requirementCheckRuns(state: ExecutionState): Map<string, string> {
 			.filter((observation) => observation.source.kind === "test" && checked.has(observation.source.locator))
 			.map((observation) => [observation.id, observation.source.locator]),
 	);
-}
-
-const TOOL_INTENT_ARG_KEYS = ["command", "path", "file_path", "pattern", "query", "url", "action", "agentId"] as const;
-
-/**
- * What the call does, from its own arguments: the tool plus its identifying fields, bounded. This is
- * the `intent` postflight judges against the step, so it must describe the call, not just name it.
- */
-function describeToolCall(tool: string, args: unknown): string {
-	if (!args || typeof args !== "object") return tool;
-	const record = args as Record<string, unknown>;
-	const parts: string[] = [];
-	for (const key of TOOL_INTENT_ARG_KEYS) {
-		const value = record[key];
-		if (typeof value === "string" && value.trim()) parts.push(`${key}=${value.trim()}`);
-	}
-	const text = parts.length > 0 ? `${tool} ${parts.join(" ")}` : tool;
-	return text.length <= 240 ? text : `${text.slice(0, 239)}…`;
 }
 
 function probabilityText(answer: unknown): string {

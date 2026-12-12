@@ -1,5 +1,5 @@
 /** Links only ignored dependencies backed by a demonstrably read-only mount. */
-import { createHash } from "node:crypto";
+
 import { type BigIntStats, constants, lstatSync, readlinkSync, rmdirSync, unlinkSync } from "node:fs";
 import {
 	lstat,
@@ -15,7 +15,8 @@ import {
 	unlink,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { writeFileAtomic } from "../util/atomic-file.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { ignoreMissing, writeFileAtomic } from "../util/atomic-file.ts";
 import type { LaneRegistration } from "./codes.ts";
 import type { WorktreeSyncEngineDeps } from "./git-engine.ts";
 
@@ -148,10 +149,6 @@ interface DependencyDirectory {
 	links: { name: string; identity: string; target: string }[];
 }
 
-function ignoreMissing(error: NodeJS.ErrnoException): undefined {
-	if (error.code !== "ENOENT") throw error;
-}
-
 async function fileIdentity(path: string, kind: "link" | "directory" = "directory"): Promise<string> {
 	const entry = await lstat(path, { bigint: true }).catch(ignoreMissing);
 	return entry && (kind === "link" ? entry.isSymbolicLink() : entry.isDirectory()) ? statsIdentity(entry) : "";
@@ -166,7 +163,7 @@ export function workerDependencyReceipt(
 	lanesDir: string,
 	lane: Pick<LaneRegistration, "laneKey" | "createdAt">,
 ): string {
-	const creation = createHash("sha256").update(lane.createdAt).digest("hex").slice(0, 16);
+	const creation = sha256Hex(lane.createdAt).slice(0, 16);
 	return join(lanesDir, `${lane.laneKey}-${creation}.dependency-links`);
 }
 

@@ -1,14 +1,12 @@
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { FileSnapshotChangedError } from "../../kernel/storage/bounded-file.ts";
+import { captureSessionBinding, isSessionBindingCurrent, type SessionBinding } from "../session-snapshot.ts";
 import { readAccountingProjection, reconcileSessionAccounting } from "./accounting-history.ts";
 import { type HistoricalAccountingProjection, projectHistoricalAccounting } from "./accounting-projection.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE, SPAWNED_USAGE_CUSTOM_TYPE } from "./usage-records.ts";
 
-interface HistoryState {
-	session: SessionManager;
-	file: string | undefined;
-	sessionId: string;
+interface HistoryState extends SessionBinding {
 	projection?: HistoricalAccountingProjection;
 	entries: readonly SessionEntry[];
 	count: number;
@@ -56,7 +54,7 @@ export class SessionAccountingHistory {
 		this.reset();
 		await Promise.allSettled([...this.loads]);
 		if (!state) return;
-		const file = state.file;
+		const file = state.sessionFile;
 		if (!file || !state.session.hasDurableSessionFile()) return;
 		const behind = Boolean(hadScheduled || wasUnloadedWithoutLoad || state.needsRefresh || state.deferred);
 		if (!behind) return;
@@ -78,7 +76,7 @@ export class SessionAccountingHistory {
 	settled(): boolean {
 		const state = this.state;
 		if (!state) return false;
-		if (!state.file || !state.session.hasDurableSessionFile()) return true;
+		if (!state.sessionFile || !state.session.hasDurableSessionFile()) return true;
 		return (
 			state.loaded && !state.loading && !state.scheduled && !state.needsRefresh && !state.deferred && !state.failed
 		);
@@ -90,15 +88,11 @@ export class SessionAccountingHistory {
 
 	entries(): readonly SessionEntry[] {
 		const session = this.deps.getSession();
-		const file = session.getSessionFile();
-		const sessionId = session.getSessionId();
 		let state = this.state;
-		if (!state || state.session !== session || state.file !== file || state.sessionId !== sessionId) {
+		if (!state || !isSessionBindingCurrent(session, state)) {
 			this.reset();
 			state = {
-				session,
-				file,
-				sessionId,
+				...captureSessionBinding(session),
 				entries: session.getEntries(),
 				count: -1,
 				revision: 0,
@@ -116,7 +110,7 @@ export class SessionAccountingHistory {
 				if (
 					!this.isCurrent(observed) ||
 					event.sessionId !== observed.sessionId ||
-					event.sessionFile !== observed.file
+					event.sessionFile !== observed.sessionFile
 				)
 					return;
 				observed.revision++;
@@ -149,13 +143,7 @@ export class SessionAccountingHistory {
 	}
 
 	private isCurrent(state: HistoryState): boolean {
-		return (
-			this.state === state &&
-			!this.deps.isDisposed() &&
-			this.deps.getSession() === state.session &&
-			state.session.getSessionId() === state.sessionId &&
-			state.session.getSessionFile() === state.file
-		);
+		return this.state === state && !this.deps.isDisposed() && isSessionBindingCurrent(this.deps.getSession(), state);
 	}
 
 	private schedule(state: HistoryState): void {
@@ -163,7 +151,7 @@ export class SessionAccountingHistory {
 			!this.isCurrent(state) ||
 			state.loading ||
 			state.scheduled ||
-			!state.file ||
+			!state.sessionFile ||
 			!state.session.hasDurableSessionFile()
 		)
 			return;
@@ -175,10 +163,10 @@ export class SessionAccountingHistory {
 	}
 
 	private hydrate(state: HistoryState): void {
-		if (!state.file || state.loading) return;
+		if (!state.sessionFile || state.loading) return;
 		state.loading = true;
 		state.needsRefresh = false;
-		const file = state.file;
+		const file = state.sessionFile;
 		const revision = state.revision;
 		let updated = false;
 		let failure: { readonly error: unknown } | undefined;

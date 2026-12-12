@@ -1,12 +1,13 @@
 /** Stable system prompt, tool descriptions and the exact compaction task texts of the continuous chat. */
 
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import type { ContinuousChatRecord } from "./continuous-chat-contracts.ts";
 import {
 	CONTINUOUS_CHAT_NODE_TARGET_BYTES,
 	type ContinuousChatTreeNode,
+	continuousChatNodeEnd,
 	continuousChatNodeFirstMessage,
 	continuousChatNodeLabel,
-	continuousChatNodeMessageCount,
 	continuousChatParentCoordinate,
 	renderContinuousChatLeaf,
 	renderContinuousChatViewLine,
@@ -148,25 +149,6 @@ export function renderContinuousChatSystemPrompt(userInstructions?: string): str
 	return `${CONTINUOUS_CHAT_SYSTEM_PROMPT}\n\n${instructions}`;
 }
 
-/** Longest prefix of text within maxBytes UTF-8 bytes, never splitting a code point. */
-export function truncateContinuousChatUtf8(text: string, maxBytes: number): string {
-	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
-		throw new RangeError("Byte limit must be a non-negative safe integer.");
-	}
-	let byteLength = 0;
-	let end = 0;
-	while (end < text.length) {
-		const codePoint = text.codePointAt(end);
-		if (codePoint === undefined) break;
-		const codeUnits = codePoint > 0xffff ? 2 : 1;
-		const characterBytes = Buffer.byteLength(text.slice(end, end + codeUnits), "utf8");
-		if (byteLength + characterBytes > maxBytes) break;
-		byteLength += characterBytes;
-		end += codeUnits;
-	}
-	return text.slice(0, end);
-}
-
 /** Compaction task for one message leaf. The message text is placed whole, unmodified. */
 export function renderContinuousChatLeafTask(record: ContinuousChatRecord): string {
 	return [
@@ -186,7 +168,7 @@ export function renderContinuousChatMergeTask(left: ContinuousChatTreeNode, righ
 	}
 	const lines = `${continuousChatNodeLabel(left)} and ${continuousChatNodeLabel(right)}`;
 	const first = continuousChatNodeFirstMessage(left);
-	const end = continuousChatNodeFirstMessage(right) + continuousChatNodeMessageCount(right.level) - 1;
+	const end = continuousChatNodeEnd(right) - 1;
 	return [
 		`Compaction: merge lines ${lines}, adjacent, into one line of at most`,
 		`${CONTINUOUS_CHAT_NODE_TARGET_BYTES} bytes (about 70 words), the length of this ruler:`,
@@ -210,7 +192,7 @@ export function renderContinuousChatOverlengthCorrection(candidate: string): str
 		throw new RangeError("Continuous-chat overlength correction requires an overlong candidate.");
 	}
 	const excess = bytes - CONTINUOUS_CHAT_NODE_TARGET_BYTES;
-	const cut = truncateContinuousChatUtf8(candidate, CONTINUOUS_CHAT_NODE_TARGET_BYTES);
+	const cut = utf8PrefixByBytes(candidate, CONTINUOUS_CHAT_NODE_TARGET_BYTES, "source");
 	return [
 		`Too long: your line is ${bytes} bytes, ${excess} over the ${CONTINUOUS_CHAT_NODE_TARGET_BYTES}-byte limit.`,
 		`Remove at least ${excess} bytes, about ${bytes - CONTINUOUS_CHAT_NODE_AIM_BYTES} to land near ${CONTINUOUS_CHAT_NODE_AIM_BYTES}.`,

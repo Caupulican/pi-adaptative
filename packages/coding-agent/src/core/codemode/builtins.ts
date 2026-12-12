@@ -6,22 +6,13 @@ import { boundedJson } from "./bounded-json.ts";
 import { installCodecBuiltins } from "./builtins-codecs.ts";
 import {
 	assertAllowedPropertyKey,
-	BLOCKED_PROPERTY_KEYS,
 	type BuiltinsBudget,
 	callCallableSync,
 	createNullObject,
-	getMemberProperty,
-	invokeBuiltinMethod,
-	isVMClosure,
-	isVMHostFn,
+	isCallable,
 	makeHostFn,
 	promiseValue,
 	toPropertyKey,
-	VM_CLOSURE_BRAND,
-	VM_CLOSURE_CALL,
-	VM_CTOR_CLASS,
-	type VMClosure,
-	type VMHostFn,
 	writeMemberProperty,
 } from "./builtins-methods.ts";
 import { clonePlainData } from "./clone-data.ts";
@@ -38,24 +29,6 @@ import {
 } from "./limits.ts";
 import { BoundedText, safeRegExp, scriptNumber, scriptString } from "./native-bounds.ts";
 import { scriptScalar } from "./tool-result-value.ts";
-
-export {
-	assertAllowedPropertyKey,
-	BLOCKED_PROPERTY_KEYS,
-	type BuiltinsBudget,
-	callCallableSync,
-	createNullObject,
-	getMemberProperty,
-	invokeBuiltinMethod,
-	isVMClosure,
-	isVMHostFn,
-	toPropertyKey,
-	VM_CLOSURE_BRAND,
-	VM_CLOSURE_CALL,
-	VM_CTOR_CLASS,
-	type VMClosure,
-	type VMHostFn,
-};
 
 export function createSafeRegExp(pattern: string, flags: string, budget: BuiltinsBudget): RegExp {
 	budget.trackAlloc(1);
@@ -90,8 +63,7 @@ export function formatConsoleLine(args: readonly unknown[], byteLimit: number): 
 		if (typeof value === "string") {
 			if (value.length > byteLimit) throw new CodeModeLimitError("Console output limit exceeded");
 			out.append(depth ? JSON.stringify(value) : value);
-		} else if (isVMClosure(value) || isVMHostFn(value) || typeof value === "function")
-			out.append(`[Function${value.name ? `: ${value.name}` : ""}]`);
+		} else if (isCallable(value)) out.append(`[Function${value.name ? `: ${value.name}` : ""}]`);
 		else if (value === null || typeof value !== "object") out.append(String(value));
 		else if (value instanceof Date) out.append(Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString());
 		else if (value instanceof RegExp || value instanceof Error) out.append(value.toString());
@@ -137,7 +109,6 @@ export function formatConsoleLine(args: readonly unknown[], byteLimit: number): 
 }
 
 function inspectOwnKeys(obj: unknown): string[] {
-	obj = scriptScalar(obj);
 	if (obj === null || obj === undefined) {
 		throw new CodeModeRuntimeError("Cannot convert undefined or null to object");
 	}
@@ -194,7 +165,7 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 		const reviver = args[1];
 		budget.trackWork(text.length + 1);
 		const sanitized = sanitizeJsonValue(JSON.parse(text), budget);
-		if (reviver !== undefined && (isVMClosure(reviver) || isVMHostFn(reviver) || typeof reviver === "function")) {
+		if (isCallable(reviver)) {
 			const walk = (holder: Record<string, unknown>, key: string): unknown => {
 				const val = holder[key];
 				if (val !== null && typeof val === "object") {
@@ -215,10 +186,9 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 	});
 	safeJson.stringify = makeHostFn("stringify", (_t, args) => {
 		const replacer = args[1];
-		const replace =
-			isVMClosure(replacer) || isVMHostFn(replacer) || typeof replacer === "function"
-				? (holder: object, key: string, value: unknown) => callCallableSync(replacer, holder, [key, value])
-				: undefined;
+		const replace = isCallable(replacer)
+			? (holder: object, key: string, value: unknown) => callCallableSync(replacer, holder, [key, value])
+			: undefined;
 		const keys = Array.isArray(replacer)
 			? [...new Set(replacer.filter((key) => typeof key === "number" || typeof key === "string").map(String))]
 			: undefined;
@@ -256,26 +226,20 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 		}
 		return args[0];
 	};
+	const ownProperties = (method: "keys" | "values" | "entries") =>
+		makeHostFn(method, (_t, args) => {
+			const obj = scriptScalar(args[0]) as Record<string, unknown>;
+			const keys = inspectOwnKeys(obj);
+			budget.trackAlloc(1 + keys.length * (method === "entries" ? 2 : 1));
+			if (method === "keys") return keys;
+			return method === "values" ? keys.map((k) => obj[k]) : keys.map((k) => [k, obj[k]]);
+		});
 	globals.Object = makeHostFn("Object", (_t, args) => objectCtor(args), {
 		construct: objectCtor,
 		props: {
-			keys: makeHostFn("keys", (_t, args) => {
-				const keys = inspectOwnKeys(args[0]);
-				budget.trackAlloc(1 + keys.length);
-				return keys;
-			}),
-			values: makeHostFn("values", (_t, args) => {
-				const keys = inspectOwnKeys(args[0]);
-				budget.trackAlloc(1 + keys.length);
-				const obj = scriptScalar(args[0]) as Record<string, unknown>;
-				return keys.map((k) => obj[k]);
-			}),
-			entries: makeHostFn("entries", (_t, args) => {
-				const keys = inspectOwnKeys(args[0]);
-				budget.trackAlloc(1 + keys.length * 2);
-				const obj = scriptScalar(args[0]) as Record<string, unknown>;
-				return keys.map((k) => [k, obj[k]]);
-			}),
+			keys: ownProperties("keys"),
+			values: ownProperties("values"),
+			entries: ownProperties("entries"),
 			fromEntries: makeHostFn("fromEntries", (_t, args) => {
 				budget.trackAlloc(1);
 				const out = createNullObject();
@@ -355,19 +319,18 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 		},
 	});
 
+	globals.parseInt = makeHostFn("parseInt", (_t, args) =>
+		Number.parseInt(scriptString(args[0], budget), args[1] !== undefined ? scriptNumber(args[1], budget) : undefined),
+	);
+	globals.parseFloat = makeHostFn("parseFloat", (_t, args) => Number.parseFloat(scriptString(args[0], budget)));
 	globals.Number = makeHostFn("Number", (_t, args) => (args.length === 0 ? 0 : scriptNumber(args[0], budget)), {
 		props: {
 			isFinite: makeHostFn("isFinite", (_t, args) => Number.isFinite(args[0])),
 			isInteger: makeHostFn("isInteger", (_t, args) => Number.isInteger(args[0])),
 			isNaN: makeHostFn("isNaN", (_t, args) => Number.isNaN(args[0])),
 			isSafeInteger: makeHostFn("isSafeInteger", (_t, args) => Number.isSafeInteger(args[0])),
-			parseFloat: makeHostFn("parseFloat", (_t, args) => Number.parseFloat(scriptString(args[0], budget))),
-			parseInt: makeHostFn("parseInt", (_t, args) =>
-				Number.parseInt(
-					scriptString(args[0], budget),
-					args[1] !== undefined ? scriptNumber(args[1], budget) : undefined,
-				),
-			),
+			parseFloat: globals.parseFloat,
+			parseInt: globals.parseInt,
 			MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER,
 			MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER,
 			MAX_VALUE: Number.MAX_VALUE,
@@ -573,10 +536,6 @@ export function createSafeGlobals(budget: BuiltinsBudget): Record<string, unknow
 	globals.decodeURI = makeHostFn("decodeURI", (_t, args) =>
 		budget.trackString(decodeURI(scriptString(args[0], budget))),
 	);
-	globals.parseInt = makeHostFn("parseInt", (_t, args) =>
-		Number.parseInt(scriptString(args[0], budget), args[1] !== undefined ? scriptNumber(args[1], budget) : undefined),
-	);
-	globals.parseFloat = makeHostFn("parseFloat", (_t, args) => Number.parseFloat(scriptString(args[0], budget)));
 	globals.isNaN = makeHostFn("isNaN", (_t, args) => Number.isNaN(scriptNumber(args[0], budget)));
 	globals.isFinite = makeHostFn("isFinite", (_t, args) => Number.isFinite(scriptNumber(args[0], budget)));
 	globals.structuredClone = makeHostFn("structuredClone", (_t, args) =>

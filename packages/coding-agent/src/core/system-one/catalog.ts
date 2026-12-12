@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { OWNER_PASTE_RULE, ownerPasteAware } from "../security/owner-paste-boundary.ts";
 import { type OptionalToolRequestContext, optionalToolRelationAsked } from "../tool-applicability-gate.ts";
 import { REPORTING_REQUIREMENT_CRITERIA, REPORTING_REQUIREMENT_INSTRUCTION } from "./ordinary-reporting.ts";
@@ -603,9 +603,7 @@ export function hashQuestionPack(stage: ValidationStage): string {
 }
 
 /** The SHA-256 hash of the questions actually sent, so a decision record names what Jev answered. */
-export function hashQuestions(questions: Readonly<QuestionPack>): string {
-	return createHash("sha256").update(JSON.stringify(questions)).digest("hex");
-}
+export const hashQuestions: (questions: Readonly<QuestionPack>) => string = sha256Json;
 
 /**
  * A stage's pack without the questions the projection cannot ground. A question whose subject is

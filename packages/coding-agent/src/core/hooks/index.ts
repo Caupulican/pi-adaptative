@@ -11,7 +11,7 @@
  * - schemas/semantic-validation-response.schema.json
  */
 
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
 export type IntegrityImpact =
 	| "read_only"
@@ -167,9 +167,7 @@ export function canonicalJsonStringify(value: unknown): string {
 	return `{${pairs.join(",")}}`;
 }
 
-export function computeSha256(data: string): string {
-	return createHash("sha256").update(data, "utf8").digest("hex");
-}
+export const computeSha256: (data: string) => string = sha256Hex;
 
 export function computePolicyPackDigest(pack: Omit<ValidationPolicyPack, "digest"> | ValidationPolicyPack): string {
 	const normalized = {

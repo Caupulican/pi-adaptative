@@ -15,6 +15,7 @@
  * propagates. Every answered request records its exit in the ledger (`noteDecisionTrace`).
  */
 
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { type NoulDirection, type NoulReading, readNoul } from "../decision/noul.ts";
 import type { FindingPair, ResultPacket } from "../plan/plan-evidence.ts";
 import type { PlanNodeSpec } from "../plan/plan-graph.ts";
@@ -189,10 +190,6 @@ function traceRead(id: string) {
 		: undefined;
 }
 
-function failureText(reason: unknown): string {
-	return reason instanceof Error ? reason.message : String(reason);
-}
-
 /**
  * Reviews one settled step's result against each dependent (one request per dependent, all in flight together). Returns
  * a review per dependent, keyed by its id. Never throws on System One: an absent engine, a failed request or an expired
@@ -234,7 +231,7 @@ export async function reviewDependents(
 	dependents.forEach((dependent, index) => {
 		const outcome = settled[index];
 		if (outcome?.status === "rejected") {
-			reviews.set(dependent.id, unaskedDependentReview(failureText(outcome.reason)));
+			reviews.set(dependent.id, unaskedDependentReview(causeHeadline(outcome.reason)));
 			return;
 		}
 		// An expired request has no evaluation: both readings are unasked and the exit releases the dependent.

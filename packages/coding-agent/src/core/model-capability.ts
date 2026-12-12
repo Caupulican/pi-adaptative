@@ -15,6 +15,7 @@ import {
 	type Model,
 	TOOL_SCHEMA_SEARCH_NAME,
 } from "@caupulican/pi-ai";
+import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
 import type { ModelCapabilityClass } from "./capability-tier.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "./codemode/receipt.ts";
@@ -184,10 +185,24 @@ export function enforceModelCapabilitySystemPromptBudget(
 	profile: Pick<ModelCapabilityProfile, "class" | "systemPromptMaxChars">,
 ): string {
 	const maxChars = profile.systemPromptMaxChars;
-	if (maxChars === undefined || systemPrompt.length <= maxChars) return systemPrompt;
+	if (maxChars === undefined) return systemPrompt;
+	// Measure the stable text as dispatched, leaving the held prompt editable and unsealed.
+	const chars = sealSystemPrompt(systemPrompt).length;
+	if (chars <= maxChars) return systemPrompt;
 	throw new Error(
-		`${profile.class} system prompt exceeds its ${maxChars}-character capability budget (${systemPrompt.length} characters). Reduce custom, extension, or harness prompt guidance, or select a more capable profile.`,
+		`${profile.class} system prompt exceeds its ${maxChars}-character capability budget (${chars} characters including sealed directives). Reduce custom, extension, or harness prompt guidance, or select a more capable profile.`,
 	);
+}
+
+/** Apply the live session setting to the model actually selected for this turn or lane. */
+export function configuredModelCapabilityProfile(
+	model: Pick<Model<Api>, "contextWindow"> | undefined,
+	settings: { getModelCapabilitySettings(): { mode: ModelCapabilityMode } },
+): ModelCapabilityProfile {
+	return deriveModelCapabilityProfile({
+		contextWindow: model?.contextWindow,
+		mode: settings.getModelCapabilitySettings().mode,
+	});
 }
 
 export function deriveModelCapabilityProfile(args: {

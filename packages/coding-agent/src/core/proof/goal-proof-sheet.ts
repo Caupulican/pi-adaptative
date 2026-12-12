@@ -19,12 +19,10 @@ import {
 	type ProofCheck,
 	type ProofCommand,
 	type ProofSheetRecord,
-	proofSheetRecord,
 	readProofSheetRecords,
-	renderProofSheet,
 } from "./proof-sheet.ts";
 import { highestProofStakes, type ProofStakes, readProofStakes } from "./proof-stakes.ts";
-import { countSessionOutboundActions, readSessionCommandReceipts } from "./session-command-receipts.ts";
+import { readSessionCommandReceipts } from "./session-command-receipts.ts";
 
 const CHECK_OUTPUT_MARKER = " Output: ";
 
@@ -90,17 +88,16 @@ export function buildGoalProofSheet(input: GoalProofSheetInput): { text: string;
 	const cited = state.evidence.filter(
 		(entry) => (entry.kind === "test" || entry.kind === "tool") && entry.verified === true && entry.uri,
 	);
-	const receipts = readSessionCommandReceipts(input.sessionManager, {
-		toolCallIds: new Set(cited.map((entry) => entry.uri as string)),
-	});
-	const receiptByCall = new Map(receipts.map((receipt) => [receipt.ref, receipt]));
+	const branch = input.sessionManager.getBranch();
+	const citedCalls = new Set(cited.map((entry) => entry.uri!));
+	const { calls, lifetimeCommands, outboundActions } = readSessionCommandReceipts(branch, citedCalls, state.createdAt);
 	// A citation is a check only with a finished host receipt. Without one, the work's own summary is a claim, never a pass.
 	const claimed: string[] = [];
 	for (const entry of cited) {
 		const covers = state.requirements
 			.filter((requirement) => requirement.evidenceIds.includes(entry.id))
 			.map((requirement) => requirement.id);
-		const receipt = receiptByCall.get(entry.uri);
+		const receipt = calls.get(entry.uri!);
 		if (receipt) commands.push(receipt);
 		if (receipt?.outcome === "passed" || receipt?.outcome === "failed") {
 			checks.push({ label: receipt.command, passed: receipt.outcome === "passed", covers, ref: entry.id });
@@ -108,17 +105,15 @@ export function buildGoalProofSheet(input: GoalProofSheetInput): { text: string;
 			claimed.push(`claimed by the work, no finished host receipt: ${entry.summary}`);
 		}
 	}
-	const lifetimeCommands = readSessionCommandReceipts(input.sessionManager, { since: state.createdAt });
-	const fileServes: Record<string, string[]> = {};
 	const requirementIds = new Set(state.requirements.map((requirement) => requirement.id));
-	for (const change of input.account?.changes ?? []) {
-		const paths = Array.isArray(change.path) ? change.path : [change.path];
-		const serves = change.serves.filter((target) => requirementIds.has(target));
-		for (const file of paths) fileServes[file] = [...(fileServes[file] ?? []), ...serves];
-	}
-	// Observed files come from the work diff only; without one, the account's paths are what the work claims.
+	const changes = input.account?.changes.map((change) => ({
+		file: change.path,
+		serves: change.serves.filter((target) => requirementIds.has(target)),
+	}));
+	// Only the work diff supplies observed files.
 	const changedFiles = input.changedFiles;
-	const claimedFiles = input.changedFiles === undefined && input.account ? Object.keys(fileServes) : undefined;
+	const claimedFiles =
+		changedFiles === undefined && changes ? [...new Set(changes.map(({ file }) => file))] : undefined;
 	const inconclusive = [
 		...state.requirements
 			.filter((requirement) => requirement.status === "blocked")
@@ -146,36 +141,23 @@ export function buildGoalProofSheet(input: GoalProofSheetInput): { text: string;
 		spendUsd: (state.continuationSpendUsd ?? 0) + (state.continuationWorkerSpendUsd ?? 0),
 		failedChecks: checks.filter((check) => !check.passed).length,
 		inconclusive: inconclusive.length,
-		outboundActions: countSessionOutboundActions(input.sessionManager, state.createdAt),
+		outboundActions,
 	});
 	// The worker results delivered since the goal started carry their own stakes (their commands and protected files).
-	const stakes = highestProofStakes([
-		ownStakes,
-		...workerResultStakes(input.sessionManager.getBranch(), state.createdAt),
-	]);
-	const sheet = buildProofSheet({
+	const stakes = highestProofStakes([ownStakes, ...workerResultStakes(branch, state.createdAt)]);
+	return buildProofSheet({
 		subject: { kind: "goal", id: state.goalId, title: state.userGoal },
 		stakes,
 		commands,
+		uncitedCommands: lifetimeCommands.filter((command) => !citedCalls.has(command.ref!)).length,
 		checks,
-		requirementIds: state.requirements.map((requirement) => requirement.id),
+		requirementIds: [...requirementIds],
 		...(changedFiles ? { changedFiles } : {}),
 		...(claimedFiles ? { claimedFiles } : {}),
-		fileServes,
+		changes,
 		inconclusive,
 		assumptions: (input.account?.assumptions ?? []).map((assumption) => assumption.claim),
 		...(input.reviewWaiting !== undefined ? { reviewWaiting: input.reviewWaiting } : {}),
 		sourceRefs: [`goal ${state.goalId}`],
 	});
-	const citedCalls = new Set(receipts.map((receipt) => receipt.ref));
-	const otherCommands = lifetimeCommands.filter((command) => !citedCalls.has(command.ref)).length;
-	const otherCommandsLines =
-		otherCommands > 0
-			? [`${otherCommands} other command(s) ran during the goal without being cited as evidence.`]
-			: [];
-	const modelText = [renderProofSheet(sheet, undefined, { includeQuizOffer: false }), ...otherCommandsLines].join(
-		"\n",
-	);
-	const recordText = [renderProofSheet(sheet), ...otherCommandsLines].join("\n");
-	return { text: modelText, record: proofSheetRecord(sheet, recordText) };
 }

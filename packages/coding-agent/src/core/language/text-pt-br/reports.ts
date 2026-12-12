@@ -152,11 +152,8 @@ export const REPORTS = {
 		autoLearn: "Auto Learn:",
 		scavengerModel: "Modelo coletor:",
 		activeModel: "ativo",
-		reflectionCue: "Sinal de reflexão:",
-		reflectionCueDetail: (toolCalls: number) => ` (sinal durável só da raiz; gatilho de ${toolCalls} chamadas)`,
 		concurrency: "Concorrência do Auto Learn:",
-		concurrencyDetail: (learners: number, cooldown: number) =>
-			`${learners} ${learners === 1 ? "coletor" : "coletores"}, ${cooldown} min de espera`,
+		concurrencyDetail: (learners: number) => `${learners} ${learners === 1 ? "coletor" : "coletores"}`,
 		modelRouter: "Roteador de modelos",
 		manualControls: "Controles manuais",
 		manualCompact: "compactar o contexto ativo agora",

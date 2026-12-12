@@ -94,9 +94,9 @@ export const PROFILES_SCREEN = {
 		profileGone: (profile: string) => `O perfil "${profile}" não está mais disponível.`,
 		profileReadOnly: (profile: string, source: string) => `O perfil "${profile}" é somente leitura (${source}).`,
 		modelUnchanged: (profile: string) => `O modelo do perfil "${profile}" não mudou.`,
-		activeMissing: (profile: string) => `Perfil ou situação ativa "${profile}" não encontrada no registro.`,
+		activeConflict: (profile: string) =>
+			`Outro perfil ativo usa o nome "${profile}". Selecione apenas o perfil que deseja editar.`,
 		nameEmpty: "O nome do perfil ou situação não pode ficar vazio.",
-		nameEmptyError: "O nome do perfil ou situação não pode ficar vazio",
 		noExisting: "Nenhum perfil ou situação existente para selecionar. Crie um.",
 		invalidName: (errors: string) => `Nome de perfil ou situação inválido: ${errors}`,
 		alreadyExists: (profile: string) => `O perfil ou situação "${profile}" já existe`,
@@ -126,16 +126,7 @@ export const PROFILES_SCREEN = {
 	},
 	editor: {
 		title: (profile: string, scope: string) => `Biblioteca: editando "${profile}" (${scope})`,
-		hints: (
-			tab: string,
-			confirm: string,
-			allowKey: string,
-			blockKey: string,
-			scopeKey: string,
-			editKey: string,
-			enableAll: string,
-			clearAll: string,
-		) =>
+		hints: (tab, confirm, allowKey, blockKey, scopeKey, editKey, enableAll, clearAll) =>
 			`Navegar entre tipos: ${tab}. Ativar ou desativar: ${confirm}. Modo: ${allowKey} permitir / ${blockKey} bloquear. Escopo: ${scopeKey} alterar. Editar: ${editKey}. Em lote: ${enableAll} ativar todos / ${clearAll} limpar todos.`,
 		kinds: {
 			tools: "Ferramentas",

@@ -15,7 +15,7 @@ import type { GatedWriteOutcome } from "../reflection-controller.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { checkSkillEvolutionEligibility, isValidSkillName } from "../session-skill-policy.ts";
-import type { AutoLearnSettings, AutonomyMode, ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
+import type { AutoLearnSettings, ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
 import type { SkillInspectResult, SkillRepairInput, SkillRepairResult } from "../skill-repair.ts";
 import { MAX_ACTIVE_SKILL_BODY_BYTES } from "../skill-vault.ts";
 import { MAX_SKILL_DESCRIPTION_LENGTH, MAX_SKILL_NAME_LENGTH } from "../skills.ts";
@@ -29,6 +29,7 @@ import {
 	routeStewardshipLesson,
 	type StewardshipLessonInput,
 } from "./agents-md-stewardship.ts";
+import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "./auto-learn-settings.ts";
 import {
 	type AutoLearnSkillBaselines,
 	type AutoLearnSkillContext,
@@ -74,14 +75,9 @@ const REFLECTION_WRITE_KINDS: ReadonlySet<string> = new Set([
 
 /** autoLearn settings a learner may suggest and main may tune. Authority fields are deliberately absent. */
 const TUNABLE_AUTO_LEARN_SETTINGS = {
-	longSessionMessages: { type: "integer", min: 1, max: 100_000 },
-	longSessionContextPercent: { type: "integer", min: 1, max: 100 },
-	cooldownMinutes: { type: "integer", min: 0, max: 60 * 24 * 30 },
 	leaseMinutes: { type: "integer", min: 1, max: 24 * 60 },
 	maxConcurrentLearners: { type: "integer", min: 1, max: 8 },
 	reflectionReview: { type: "boolean" },
-	reflectionMinToolCalls: { type: "integer", min: 1, max: 10_000 },
-	reflectionCooldownMinutes: { type: "integer", min: 0, max: 60 * 24 * 30 },
 	complexTaskToolCalls: { type: "integer", min: 1, max: 10_000 },
 } as const;
 type TunableAutoLearnSettingKey = keyof typeof TUNABLE_AUTO_LEARN_SETTINGS;
@@ -358,9 +354,7 @@ export interface AutoLearnApplyPorts {
 	skillContext?(): AutoLearnSkillContext | undefined;
 	/** Captured before the whole batch; navigation never renews its execution authority. */
 	context: LearningApplicationGuard;
-	settingsManager: {
-		getAutonomySettings(): { mode: AutonomyMode };
-		getAutoLearnSettings(): AutoLearnSettings;
+	settingsManager: AutoLearnSettingsSource & {
 		getGlobalSettings(): { autoLearn?: AutoLearnSettings };
 		setAutoLearnSettings(settings: AutoLearnSettings, scope?: "global" | "project"): void;
 	};
@@ -505,11 +499,11 @@ export async function applyAutoLearnProposals(
 	for (const write of set.writes) {
 		const kind = isPlainRecord(write.raw) ? String(write.raw.kind) : "unknown";
 		if (recordIfContextChanged(write.index, kind, writeSubject(write.raw))) continue;
-		const skillEvolution = checkSkillEvolutionEligibility(
-			ports.settingsManager.getAutonomySettings().mode,
-			ports.settingsManager.getAutoLearnSettings(),
-		);
-		if (kind === "promote_skill" && !skillEvolution.eligible) {
+		const skillEvolution =
+			kind === "promote_skill"
+				? checkSkillEvolutionEligibility(readAutoLearnPolicy(ports.settingsManager))
+				: undefined;
+		if (skillEvolution && !skillEvolution.eligible) {
 			report.push({
 				index: write.index,
 				kind,
@@ -562,11 +556,12 @@ export async function applyAutoLearnProposals(
 		if (recordIfContextChanged(base.index, base.kind, base.subject)) continue;
 		// A preceding memory write can await I/O while the owner revokes automatic skill changes, and the session can load
 		// a skill meanwhile, so both facts are read here, at the decision.
-		const skillEvolution = checkSkillEvolutionEligibility(
-			ports.settingsManager.getAutonomySettings().mode,
-			ports.settingsManager.getAutoLearnSettings(),
-			{ name: update.name, loadedSkillNames: ports.skillVault.getLoadedSkillNames() },
-		);
+		const eligibility = () =>
+			checkSkillEvolutionEligibility(readAutoLearnPolicy(ports.settingsManager), {
+				name: update.name,
+				loadedSkillNames: ports.skillVault.getLoadedSkillNames(),
+			});
+		const skillEvolution = eligibility();
 		if (!skillEvolution.eligible) {
 			// An update the session did not load is kept as a proposal with its full text; authority refusals stay ineligible.
 			const proposal = skillEvolution.disposition === "proposal";
@@ -621,12 +616,7 @@ export async function applyAutoLearnProposals(
 					update: repair,
 					proposalId,
 					guard: ports.context,
-					eligible: () =>
-						checkSkillEvolutionEligibility(
-							ports.settingsManager.getAutonomySettings().mode,
-							ports.settingsManager.getAutoLearnSettings(),
-							{ name: update.name, loadedSkillNames: ports.skillVault.getLoadedSkillNames() },
-						).eligible,
+					eligible: () => eligibility().eligible,
 					apply: (input) => ports.skillVault.repairSkill(input),
 				})
 			: ports.skillVault.repairSkill(repair);
@@ -663,14 +653,13 @@ export async function applyAutoLearnProposals(
 			});
 			continue;
 		}
-		const mode = ports.settingsManager.getAutonomySettings().mode;
-		const autoLearn = ports.settingsManager.getAutoLearnSettings();
-		if (mode !== "full" || autoLearn.enabled === false) {
+		const { mode, autoLearn } = readAutoLearnPolicy(ports.settingsManager);
+		if (mode !== "full" || !autoLearn.enabled) {
 			report.push({
 				...base,
 				outcome: "ineligible",
 				reasonCode: "settings_tuning_requires_full_autonomy",
-				detail: `autonomy mode ${mode}, autoLearn enabled=${autoLearn.enabled !== false}`,
+				detail: `autonomy mode ${mode}, autoLearn enabled=${autoLearn.enabled}`,
 			});
 			continue;
 		}

@@ -8,8 +8,8 @@
  */
 
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { platform } from "node:process";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 
 export type ProofKind = "deterministic_test" | "task_specific_test";
@@ -79,7 +79,7 @@ export class CapabilityProofRunner implements CapabilityProofRunnerPort {
 			reason: "exited" | "aborted" | "timeout",
 		): ProofExecutionResult => {
 			const output = Buffer.concat(chunks).toString("utf-8");
-			const outputDigest = createHash("sha256").update(output).digest("hex");
+			const outputDigest = sha256Hex(output);
 			const passed = exitCode === 0 && reason === "exited" && !request.signal?.aborted;
 			return {
 				proofId: request.proofId,

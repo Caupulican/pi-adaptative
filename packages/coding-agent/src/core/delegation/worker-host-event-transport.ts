@@ -1,18 +1,19 @@
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { UserMessage } from "@caupulican/pi-ai";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { stampWorkerControl, workerControlOf } from "../../kernel/worker-control-stamp.ts";
 import { type HostEventDeliveryBinding, HostEventError } from "../events/host-event-contract.ts";
 import { hostEventEvidenceText } from "../events/host-event-delivery.ts";
 import { hostEventExecutionSuperseded } from "../events/host-event-reducer.ts";
 import type { HostEventDelivery } from "../events/host-event-state.ts";
+import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
+import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import type { AgentBindingContract } from "../orchestration/contracts.ts";
 import type { StartedDelegationAttempt } from "../orchestration/delegation-ledger.ts";
 import type { SpecialistContextClaim } from "../orchestration/specialist-context-ownership.ts";
 import type { WorkerAgentMailbox } from "./worker-agent-control.ts";
 import type { WorkerConversation, WorkerConversationStore } from "./worker-conversation-store.ts";
-import { selectedWorkerAttempt } from "./worker-lane-projection.ts";
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 
 interface WorkerHostEventTransportPort {
@@ -87,8 +88,8 @@ export class WorkerHostEventTransport {
 		}
 		if (!events.eligible(delivery.deliveryId)) return "dormant";
 		const snapshot = runtime.getSnapshot();
-		const attempt = selectedWorkerAttempt(snapshot, delivery.target.taskId);
-		const agentId = attempt?.agentId ?? attempt?.dispatch.logicalLaneId;
+		const attempt = selectedTaskAttempt(snapshot, delivery.target.taskId);
+		const agentId = workerIdForAttempt(attempt);
 		const agent = agentId ? snapshot.agents[agentId] : undefined;
 		// A queued, expired or retry-pending task has no executing agent yet.
 		if (!attempt || !agent) return "dormant";
@@ -145,11 +146,7 @@ export class WorkerHostEventTransport {
 					if (delivery.transcriptReceipt) return "queued";
 				}
 			}
-			const binding = events.bindDelivery(
-				input.deliveryId,
-				execution,
-				createHash("sha256").update(content).digest("hex"),
-			);
+			const binding = events.bindDelivery(input.deliveryId, execution, sha256Hex(content));
 			this.port.mailbox(agent.agentId).enqueueHostEvent(binding, content, events);
 			return "queued";
 		});

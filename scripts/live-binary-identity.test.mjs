@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { assertLiveBinaryUnchanged, pinLiveBinary } from "./lib/live-binary-identity.mjs";
+import { assertLiveBinaryUnchanged, pinLiveBinary, resolveLiveExecutable } from "./lib/live-binary-identity.mjs";
 
 const releaseCommit = "a".repeat(40);
 const releaseTag = `v${process.versions.node}`;
@@ -13,6 +13,12 @@ const options = {
 	releaseCommit,
 	resolveTagCommit: () => releaseCommit,
 };
+
+test("launch resolution rejects directories and relative paths and preserves absolute identity", () => {
+	assert.equal(resolveLiveExecutable(process.execPath), realpathSync(process.execPath));
+	assert.throws(() => resolveLiveExecutable(tmpdir()), /not a file/);
+	assert.throws(() => resolveLiveExecutable("./pi"), /absolute or a PATH command/);
+});
 
 test("pins one actual executable with resolved release identity and matching version", () => {
 	const pinned = pinLiveBinary(options);

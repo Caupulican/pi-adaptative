@@ -12,10 +12,11 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 const manifest = JSON.parse(readFileSync(new URL("../contracts.json", import.meta.url), "utf8"));
-const contracts = new Set(manifest.contracts);
+const registered = [...manifest.contracts, ...(manifest.composition ?? [])];
+const contracts = new Set(registered);
 const doctrine = manifest.doctrine;
-if (contracts.size !== manifest.contracts.length) {
-	const duplicates = [...new Set(manifest.contracts.filter((file, index) => manifest.contracts.indexOf(file) !== index))];
+if (contracts.size !== registered.length) {
+	const duplicates = [...new Set(registered.filter((file, index) => registered.indexOf(file) !== index))];
 	console.error(`check-contract-doctrine: duplicate contract registrations:\n  ${duplicates.join("\n  ")}`);
 	process.exit(1);
 }
@@ -34,8 +35,9 @@ try {
 	process.exit(2);
 }
 
-const touchedContracts = changed.filter((file) => contracts.has(file));
-const missingContracts = manifest.contracts.filter((file) => {
+// Removing a registration also changes the invariant coverage, even if the test file is untouched.
+const touchedContracts = changed.filter((file) => contracts.has(file) || file === "contracts.json");
+const missingContracts = registered.filter((file) => {
 	try {
 		readFileSync(new URL(`../${file}`, import.meta.url));
 		return false;
@@ -50,10 +52,9 @@ if (missingContracts.length > 0) {
 if (touchedContracts.length > 0 && !changed.includes(doctrine)) {
 	console.error(
 		[
-			"check-contract-doctrine: a contract test changed without a doctrine change.",
+			"check-contract-doctrine: a contract test or its registration changed without a doctrine change.",
 			`  changed contracts: ${touchedContracts.join(", ")}`,
 			`  ${doctrine} must change in the same commit: state which invariant moved and why,`,
-			"  or move the file out of contracts.json if it no longer pins an invariant.",
 		].join("\n"),
 	);
 	process.exit(1);

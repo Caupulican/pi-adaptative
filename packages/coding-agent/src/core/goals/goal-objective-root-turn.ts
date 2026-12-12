@@ -31,7 +31,7 @@ export function goalObjectiveRootExecutor(
 			const manager = deps.getSessionManager();
 			const assertBranch = manager.captureBranchContext();
 			const firstTurnEntryIndex = manager.getEntryCount();
-			const turn = goal && custody.openForeground(goal, signal);
+			const turn = goal && custody.openForeground(goal, signal, route);
 			let admitted = false;
 			outcome();
 			try {

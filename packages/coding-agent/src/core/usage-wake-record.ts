@@ -11,7 +11,7 @@
  */
 
 import type { SessionManager } from "../kernel/session/session-manager.ts";
-import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
+import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 
 export const USAGE_WAKE_CUSTOM_TYPE = "usage_wake";
 
@@ -75,7 +75,7 @@ export function recordUsageWake(
 	failures: number,
 ): void {
 	const record: UsageWakeRecord = { version: 1, outcome, stopAt, at, failures };
-	runOrQueueSessionMutation(writer, () => writer.appendCustomEntry(USAGE_WAKE_CUSTOM_TYPE, record));
+	runOrQueueCustomEntry(writer, USAGE_WAKE_CUSTOM_TYPE, record);
 }
 
 /**
@@ -87,7 +87,7 @@ export function declineUsageWaitForOwner(transcript: UsageWakeLog & UsageWakeWri
 	const latest = latestUsageWake(transcript);
 	if (latest?.outcome === "declined" && latest.by === "owner" && latest.stopAt === stopAt) return;
 	const record: UsageWakeRecord = { version: 1, outcome: "declined", stopAt, at, failures: 0, by: "owner" };
-	runOrQueueSessionMutation(transcript, () => transcript.appendCustomEntry(USAGE_WAKE_CUSTOM_TYPE, record));
+	runOrQueueCustomEntry(transcript, USAGE_WAKE_CUSTOM_TYPE, record);
 }
 
 /** The delay before the next try after `failures` failed continuations in a row. */

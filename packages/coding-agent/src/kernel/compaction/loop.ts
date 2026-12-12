@@ -151,6 +151,25 @@ async function runCompactionCycles(deps: CompactionLoopDeps): Promise<Compaction
 	let ownTrailingCompactionId: string | undefined;
 	let ownTrailingCompactionNeedsRetry = false;
 	const pendingVerificationReports: VerificationReport[] = [];
+	async function checkpoint(
+		params: CompactionCycleParams,
+		cycle: number,
+		cause: string,
+	): Promise<CompactionLoopOutcome> {
+		try {
+			const built = await deps.buildDeterministicCheckpoint(params);
+			const result = markDeterministic(
+				mergeCompactionVerificationReports(built.result, pendingVerificationReports),
+				cause,
+			);
+			pendingVerificationReports.length = 0;
+			await deps.apply(result);
+			return { kind: "success", result, cycles: cycle };
+		} catch (error) {
+			if (error instanceof NothingToCompactError) return nothingToCompactOutcome(error, appliedResult, cycle);
+			return { kind: "failed", reason: mapFailureCause(error).cause, cycles: cycle };
+		}
+	}
 	let baseKeepRecent = deps.getBaseKeepRecentTokens ? deps.getBaseKeepRecentTokens() : DEFAULT_KEEP_RECENT;
 	if (!Number.isFinite(baseKeepRecent) || baseKeepRecent <= 0) {
 		baseKeepRecent = DEFAULT_KEEP_RECENT;
@@ -191,12 +210,8 @@ async function runCompactionCycles(deps: CompactionLoopDeps): Promise<Compaction
 			}));
 		}
 
-		const selectedParams = deps.forceDeterministic
-			? {
-					...selectCycleParams(cycle, lastCause, lastParams, baseKeepRecent),
-					deterministicOnly: true,
-				}
-			: selectCycleParams(cycle, lastCause, lastParams, baseKeepRecent);
+		const selected = selectCycleParams(cycle, lastCause, lastParams, baseKeepRecent);
+		const selectedParams = deps.forceDeterministic ? { ...selected, deterministicOnly: true } : selected;
 		let params = enforceMonotonicProgress(selectedParams, lastParams, observedTokens, lastObservedTokens, lastCause);
 		lastObservedTokens = observedTokens;
 
@@ -204,20 +219,11 @@ async function runCompactionCycles(deps: CompactionLoopDeps): Promise<Compaction
 			if (deps.signal?.aborted) {
 				return { kind: "failed", reason: "aborted", cycles: cycle - 1 };
 			}
-			try {
-				const built = await Promise.resolve(deps.buildDeterministicCheckpoint(params));
-				const result = markDeterministic(
-					mergeCompactionVerificationReports(built.result, pendingVerificationReports),
-					// "start" is the loop's own sentinel for "no summarizer attempt yet", not a cause.
-					lastCause !== "start" ? lastCause : params.deterministicOnly ? "deterministic-only" : "max-llm-cycles",
-				);
-				pendingVerificationReports.length = 0;
-				await deps.apply(result);
-				return { kind: "success", result, cycles: cycle };
-			} catch (error) {
-				if (error instanceof NothingToCompactError) return nothingToCompactOutcome(error, appliedResult, cycle);
-				return { kind: "failed", reason: mapFailureCause(error).cause, cycles: cycle };
-			}
+			return checkpoint(
+				params,
+				cycle,
+				lastCause !== "start" ? lastCause : params.deterministicOnly ? "deterministic-only" : "max-llm-cycles",
+			);
 		}
 
 		let modelInfo: ModelAndAuth;
@@ -266,23 +272,7 @@ async function runCompactionCycles(deps: CompactionLoopDeps): Promise<Compaction
 			if (lastCause === "provider-failure") {
 				return { kind: "failed", reason: error instanceof Error ? error.message : String(error), cycles: cycle };
 			}
-			if (lastCause === "deterministic-required") {
-				try {
-					const built = await Promise.resolve(deps.buildDeterministicCheckpoint(params));
-					const deterministicResult = markDeterministic(
-						mergeCompactionVerificationReports(built.result, pendingVerificationReports),
-						"deterministic-required",
-					);
-					pendingVerificationReports.length = 0;
-					await deps.apply(deterministicResult);
-					return { kind: "success", result: deterministicResult, cycles: cycle };
-				} catch (deterministicError) {
-					if (deterministicError instanceof NothingToCompactError) {
-						return nothingToCompactOutcome(deterministicError, appliedResult, cycle);
-					}
-					return { kind: "failed", reason: mapFailureCause(deterministicError).cause, cycles: cycle };
-				}
-			}
+			if (lastCause === "deterministic-required") return checkpoint(params, cycle, lastCause);
 			transition(deps, { cycle: cycle + 1, from: "step3", cause: lastCause, detail: failure.detail });
 			continue;
 		}

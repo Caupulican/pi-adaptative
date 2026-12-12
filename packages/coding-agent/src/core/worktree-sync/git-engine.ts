@@ -112,6 +112,7 @@ export interface RepoContext {
 	slug: string;
 	/** Checkout where the main branch is checked out (the hub); undefined when main is not checked out. */
 	hubPath?: string;
+	worktrees: WorktreeListEntry[];
 }
 
 const GIT_TIMEOUT_MS = 60_000;
@@ -134,12 +135,15 @@ export function createDefaultWorktreeSyncExec(): WorktreeSyncExec {
 }
 
 export function runGit(deps: WorktreeSyncEngineDeps, cwd: string, args: string[]): Promise<ExecResult> {
-	return deps.exec("git", args, {
+	const rebase = args[0] === "rebase";
+	const env = withoutInheritedGitLocation();
+	if (rebase) Object.assign(env, { GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true" });
+	return deps.exec("git", rebase ? [...CONFLICT_SUBSTRATE_CONFIG, ...args] : args, {
 		cwd,
 		timeout: GIT_TIMEOUT_MS,
 		signal: deps.signal,
 		maxBuffer: GIT_MAX_BUFFER,
-		env: withoutInheritedGitLocation(),
+		env,
 	});
 }
 
@@ -161,35 +165,39 @@ export function laneBranch(laneKey: string): string {
 
 export interface WorktreeListEntry {
 	path: string;
-	headSha?: string;
 	/** Full ref (`refs/heads/x`) when a branch is checked out; undefined for detached/bare. */
 	branchRef?: string;
 }
 
 /** Parse `git worktree list --porcelain` blocks. */
-export function parseWorktreeList(output: string): WorktreeListEntry[] {
+async function listWorktrees(
+	deps: WorktreeSyncEngineDeps,
+	cwd: string,
+): Promise<WorktreeListEntry[] | WorktreeSyncRefusal<"git_error">> {
+	const result = await runGit(deps, cwd, ["worktree", "list", "--porcelain"]);
+	if (result.code !== 0 || result.stdoutTruncated) return gitError("could not read complete worktree list", result);
 	const entries: WorktreeListEntry[] = [];
 	let current: WorktreeListEntry | undefined;
-	for (const line of output.split(/\r?\n/)) {
+	for (const line of result.stdout.split(/\r?\n/)) {
 		if (line.startsWith("worktree ")) {
-			if (current) entries.push(current);
 			current = { path: line.slice("worktree ".length) };
-		} else if (line.startsWith("HEAD ") && current) {
-			current.headSha = line.slice("HEAD ".length);
+			entries.push(current);
 		} else if (line.startsWith("branch ") && current) {
 			current.branchRef = line.slice("branch ".length);
-		} else if (line.trim() === "" && current) {
-			entries.push(current);
+		} else if (line.trim() === "") {
 			current = undefined;
 		}
 	}
-	if (current) entries.push(current);
 	return entries;
 }
 
-async function revParseBranch(deps: WorktreeSyncEngineDeps, cwd: string, branch: string): Promise<string | undefined> {
+export async function revParseBranch(
+	deps: WorktreeSyncEngineDeps,
+	cwd: string,
+	branch: string,
+): Promise<string | undefined> {
 	const result = await runGit(deps, cwd, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
-	if (result.code !== 0) return undefined;
+	if (result.code !== 0 || result.stdoutTruncated) return undefined;
 	const sha = result.stdout.trim();
 	return sha || undefined;
 }
@@ -239,9 +247,9 @@ export async function resolveRepoContext(
 		};
 	}
 
-	const worktrees = await runGit(deps, topLevel, ["worktree", "list", "--porcelain"]);
-	if (worktrees.code !== 0) return gitError("git worktree list failed", worktrees);
-	const hub = parseWorktreeList(worktrees.stdout).find((entry) => entry.branchRef === `refs/heads/${mainBranch}`);
+	const worktrees = await listWorktrees(deps, topLevel);
+	if (!Array.isArray(worktrees)) return worktrees;
+	const hub = worktrees.find((entry) => entry.branchRef === `refs/heads/${mainBranch}`);
 
 	return {
 		topLevel,
@@ -252,6 +260,7 @@ export async function resolveRepoContext(
 		write: deps.atomicWrite ?? {},
 		slug: repoSlug(topLevel, gitCommonDir),
 		hubPath: hub?.path,
+		worktrees,
 	};
 }
 
@@ -290,7 +299,7 @@ export async function deriveLaneFacts(
 	deps: WorktreeSyncEngineDeps,
 	ctx: RepoContext,
 	lane: LaneRegistration,
-): Promise<LaneFacts> {
+): Promise<LaneFacts | WorktreeSyncRefusal<"git_error">> {
 	const branchSha = await revParseBranch(deps, ctx.topLevel, lane.branch);
 
 	let fresh = false;
@@ -312,20 +321,11 @@ export async function deriveLaneFacts(
 		}
 	}
 
-	let worktreePresent = fileExists(deps, lane.worktreePath);
-	let dirty = false;
-	let rebaseInProgress = false;
-	if (worktreePresent) {
-		const status = await runGit(deps, lane.worktreePath, ["status", "--porcelain"]);
-		if (status.code === 0) {
-			dirty = status.stdout.trim().length > 0;
-			rebaseInProgress = await isRebaseActive(deps, lane.worktreePath);
-		} else {
-			// The directory exists but is not a usable worktree (e.g. pruned metadata): not present.
-			worktreePresent = false;
-		}
-	}
-
+	const state = await rebaseState(deps, lane);
+	if (state.code === "git_error") return state;
+	const worktreePresent = state.code !== "worktree_missing";
+	const paths = worktreePresent ? await dirtyPaths(deps, lane.worktreePath) : [];
+	if (!Array.isArray(paths)) return paths;
 	const owner = laneOwner(lane);
 
 	return {
@@ -335,8 +335,8 @@ export async function deriveLaneFacts(
 		registrationStatus: lane.status,
 		branchSha,
 		fresh,
-		dirty,
-		rebaseInProgress,
+		dirty: paths.length > 0,
+		rebaseInProgress: state.code === "ok" && state.active,
 		aheadOfMain,
 		behindMain,
 		worktreePresent,
@@ -476,6 +476,7 @@ export async function releaseLane(deps: WorktreeSyncEngineDeps, args: ReleaseLan
 			};
 		}
 		const facts = await deriveLaneFacts(deps, ctx, lane);
+		if ("code" in facts) return facts;
 		let landed = true;
 		if (facts.branchSha) {
 			const ancestry = await runGit(deps, ctx.topLevel, [
@@ -548,8 +549,10 @@ function findUnregisteredLaneWorktrees(
 async function reconcileLandingTransaction(
 	deps: WorktreeSyncEngineDeps,
 	ctx: RepoContext,
-	transaction: LandingTransaction,
 ): Promise<WorktreeSyncRefusal<"git_error"> | undefined> {
+	// Read under the integration lock. A previous holder may have finished or replaced the record.
+	const transaction = await readLandingTransaction(ctx.paths);
+	if (!transaction) return undefined;
 	const currentMainSha = await revParseBranch(deps, ctx.topLevel, ctx.mainBranch);
 	if (currentMainSha === transaction.priorMainSha) {
 		await clearLandingTransaction(ctx.paths);
@@ -561,6 +564,17 @@ async function reconcileLandingTransaction(
 			message: `landing transaction is ambiguous: main is ${currentMainSha?.slice(0, 12) ?? "missing"}, expected prior ${transaction.priorMainSha.slice(0, 12)} or tested ${transaction.testedTipSha.slice(0, 12)}`,
 		};
 	}
+	const result = await completeLanding(deps, ctx, transaction, "recovery");
+	return typeof result === "number" ? undefined : result;
+}
+
+/** The named ref is at the gated tip. Resume from the last durable stage under the integration lock. */
+async function completeLanding(
+	deps: WorktreeSyncEngineDeps,
+	ctx: RepoContext,
+	transaction: LandingTransaction,
+	changedFiles: number | "recovery",
+): Promise<number | WorktreeSyncRefusal<"git_error">> {
 	if (transaction.stage === "ready_to_merge") {
 		const refresh = await refreshLandedHub(deps, ctx, transaction);
 		if (refresh) return refresh;
@@ -571,7 +585,7 @@ async function reconcileLandingTransaction(
 	const previous = await readEpoch(ctx.paths);
 	let epoch = previous?.epoch ?? 0;
 	const at = nowIso(deps);
-	if (previous?.mainSha !== transaction.testedTipSha) {
+	if (changedFiles !== "recovery" || previous?.mainSha !== transaction.testedTipSha) {
 		epoch++;
 		await writeEpoch(
 			ctx.paths,
@@ -593,7 +607,9 @@ async function reconcileLandingTransaction(
 		await appendAuditEvent(
 			ctx.paths,
 			{
-				event: "epoch_reconciled",
+				...(changedFiles === "recovery"
+					? { event: "epoch_reconciled" }
+					: { event: "epoch_advanced", previousMainSha: transaction.priorMainSha, changedFiles }),
 				epoch,
 				laneKey: transaction.laneKey,
 				mainSha: transaction.testedTipSha,
@@ -604,7 +620,7 @@ async function reconcileLandingTransaction(
 		await writeLandingTransaction(ctx.paths, { ...transaction, stage: "audit_logged" }, ctx.write);
 	}
 	await clearLandingTransaction(ctx.paths);
-	return undefined;
+	return epoch;
 }
 
 /**
@@ -617,8 +633,8 @@ export async function reconcile(deps: WorktreeSyncEngineDeps): Promise<Reconcile
 	const ctx = await resolveRepoContext(deps);
 	if ("code" in ctx) return ctx;
 
-	const landingTransaction = await readLandingTransaction(ctx.paths);
-	if (landingTransaction) {
+	let worktrees = ctx.worktrees;
+	if (await readLandingTransaction(ctx.paths)) {
 		const recoveryLock = await acquireIntegrationLock(
 			ctx.paths,
 			{ ...processOwnerFor(deps.pid), sessionId: deps.sessionId, laneKey: "reconcile" },
@@ -628,16 +644,16 @@ export async function reconcile(deps: WorktreeSyncEngineDeps): Promise<Reconcile
 			return { code: "git_error", message: "landing transaction recovery is blocked by an active integration lock" };
 		}
 		try {
-			const recovery = await reconcileLandingTransaction(deps, ctx, landingTransaction);
+			const recovery = await reconcileLandingTransaction(deps, ctx);
 			if (recovery) return recovery;
 		} finally {
 			await releaseIntegrationLock(ctx.paths, recoveryLock.token, { now: deps.now });
 		}
+		// The recovery lock may have delayed discovery across a checkout change.
+		const current = await listWorktrees(deps, ctx.topLevel);
+		if (!Array.isArray(current)) return current;
+		worktrees = current;
 	}
-
-	const worktreesResult = await runGit(deps, ctx.topLevel, ["worktree", "list", "--porcelain"]);
-	if (worktreesResult.code !== 0) return gitError("git worktree list failed", worktreesResult);
-	const worktrees = parseWorktreeList(worktreesResult.stdout);
 
 	const lanes = await listLanes(ctx.paths);
 	const registered = new Set(lanes.map((lane) => lane.laneKey));
@@ -774,21 +790,6 @@ const CONFLICT_SUBSTRATE_CONFIG = [
 	"merge.conflictStyle=zdiff3",
 ] as const;
 
-/** Rebase env for every rebase-driving call: never let git open an editor mid-automation. */
-function rebaseEnv(): NodeJS.ProcessEnv {
-	return { ...withoutInheritedGitLocation(), GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true" };
-}
-
-function runGitEnv(deps: WorktreeSyncEngineDeps, cwd: string, args: string[]): Promise<ExecResult> {
-	return deps.exec("git", [...CONFLICT_SUBSTRATE_CONFIG, ...args], {
-		cwd,
-		timeout: GIT_TIMEOUT_MS,
-		signal: deps.signal,
-		maxBuffer: GIT_MAX_BUFFER,
-		env: rebaseEnv(),
-	});
-}
-
 function readFileMaybe(deps: WorktreeSyncEngineDeps, path: string): string | undefined {
 	if (deps.readFile) return deps.readFile(path);
 	try {
@@ -799,7 +800,17 @@ function readFileMaybe(deps: WorktreeSyncEngineDeps, path: string): string | und
 }
 
 /** A rebase is in progress iff the worktree's rebase-merge or rebase-apply state dir exists. */
-async function isRebaseActive(deps: WorktreeSyncEngineDeps, worktreePath: string): Promise<boolean> {
+async function rebaseState(
+	deps: WorktreeSyncEngineDeps,
+	lane: LaneRegistration,
+): Promise<
+	| { code: "ok"; active: boolean; mergeDir: string; applyDir: string }
+	| WorktreeSyncRefusal<"git_error">
+	| WorktreeSyncRefusal<"worktree_missing">
+> {
+	const { worktreePath, laneKey } = lane;
+	if (!fileExists(deps, worktreePath))
+		return { code: "worktree_missing", message: `lane '${laneKey}' checkout missing at ${worktreePath}` };
 	const gitPaths = await runGit(deps, worktreePath, [
 		"rev-parse",
 		"--path-format=absolute",
@@ -808,12 +819,10 @@ async function isRebaseActive(deps: WorktreeSyncEngineDeps, worktreePath: string
 		"--git-path",
 		"rebase-apply",
 	]);
-	if (gitPaths.code !== 0) return false;
-	return gitPaths.stdout
-		.split(/\r?\n/)
-		.map((line) => line.trim())
-		.filter(Boolean)
-		.some((path) => fileExists(deps, path));
+	const [mergeDir, applyDir, extra] = gitPaths.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
+	if (gitPaths.code !== 0 || gitPaths.stdoutTruncated || !mergeDir || !applyDir || extra !== undefined)
+		return gitError("could not establish the worktree rebase state", gitPaths);
+	return { code: "ok", active: fileExists(deps, mergeDir) || fileExists(deps, applyDir), mergeDir, applyDir };
 }
 
 /** Complete paths with local modifications; unreadable/truncated status is not evidence of cleanliness. */
@@ -883,104 +892,49 @@ async function refreshLandedHub(
 	return undefined;
 }
 
-async function unmergedFiles(deps: WorktreeSyncEngineDeps, worktreePath: string): Promise<string[]> {
-	const diff = await runGit(deps, worktreePath, ["diff", "--name-only", "--diff-filter=U"]);
-	if (diff.code !== 0) return [];
-	return diff.stdout
-		.split(/\r?\n/)
-		.map((line) => line.trim())
-		.filter(Boolean);
-}
-
-/** Conflict kind per path from `git ls-files -u` index stages (1=base, 2=ours, 3=theirs). */
-async function unmergedKinds(
+/** One NUL-delimited index snapshot owns both conflict paths and their stage classifications. */
+async function unmergedFiles(
 	deps: WorktreeSyncEngineDeps,
 	worktreePath: string,
-): Promise<Map<string, ConflictWorklistFile["kind"]>> {
-	const lsFiles = await runGit(deps, worktreePath, ["ls-files", "-u"]);
-	const stagesByPath = new Map<string, Set<string>>();
-	if (lsFiles.code === 0) {
-		for (const line of lsFiles.stdout.split(/\r?\n/)) {
-			const match = line.match(/^\d+ [0-9a-f]+ ([123])\t(.+)$/);
-			if (!match?.[1] || !match[2]) continue;
-			const stages = stagesByPath.get(match[2]) ?? new Set<string>();
-			stages.add(match[1]);
-			stagesByPath.set(match[2], stages);
-		}
+): Promise<ConflictWorklistFile[] | WorktreeSyncRefusal<"git_error">> {
+	const index = await runGit(deps, worktreePath, ["ls-files", "-u", "-z"]);
+	if (index.code !== 0 || index.stdoutTruncated || (index.stdout && !index.stdout.endsWith("\0")))
+		return gitError("could not read the complete unmerged index", index);
+	const stages = new Map<string, number>();
+	for (const entry of index.stdout.split("\0")) {
+		if (!entry) continue;
+		const match = /^\d+ [0-9a-f]+ ([123])\t(.+)$/s.exec(entry);
+		if (!match) return gitError("invalid unmerged index entry", index);
+		const path = match[2]!;
+		stages.set(path, (stages.get(path) ?? 0) | (1 << (Number(match[1]) - 1)));
 	}
-	const kinds = new Map<string, ConflictWorklistFile["kind"]>();
-	for (const [path, stages] of stagesByPath) {
-		const has = (stage: string) => stages.has(stage);
-		if (has("1") && has("2") && has("3")) kinds.set(path, "both_modified");
-		else if (!has("1") && has("2") && has("3")) kinds.set(path, "both_added");
-		else if (has("1") && !has("2") && has("3")) kinds.set(path, "deleted_by_us");
-		else if (has("1") && has("2") && !has("3")) kinds.set(path, "deleted_by_them");
-		else kinds.set(path, "unknown");
-	}
-	return kinds;
-}
-
-/** Rebase progress ("<done>/<total>") plus the commit the rebase stopped at, from the rebase
- * state files (merge backend: msgnum/end/stopped-sha; apply backend: next/last). */
-async function rebaseProgress(
-	deps: WorktreeSyncEngineDeps,
-	worktreePath: string,
-): Promise<{ step: string; stoppedAtCommit?: { sha: string; subject: string } }> {
-	const gitPaths = await runGit(deps, worktreePath, [
-		"rev-parse",
-		"--path-format=absolute",
-		"--git-path",
-		"rebase-merge",
-		"--git-path",
-		"rebase-apply",
-	]);
-	let step = "?";
-	let stoppedSha: string | undefined;
-	if (gitPaths.code === 0) {
-		const [mergeDir, applyDir] = gitPaths.stdout
-			.split(/\r?\n/)
-			.map((line) => line.trim())
-			.filter(Boolean);
-		const readCounter = (dir: string | undefined, doneName: string, totalName: string): string | undefined => {
-			if (!dir) return undefined;
-			const done = readFileMaybe(deps, join(dir, doneName))?.trim();
-			const total = readFileMaybe(deps, join(dir, totalName))?.trim();
-			return done && total ? `${done}/${total}` : undefined;
-		};
-		step = readCounter(mergeDir, "msgnum", "end") ?? readCounter(applyDir, "next", "last") ?? "?";
-		stoppedSha = mergeDir ? readFileMaybe(deps, join(mergeDir, "stopped-sha"))?.trim() : undefined;
-	}
-	if (!stoppedSha) return { step };
-	const subject = await runGit(deps, worktreePath, ["log", "-1", "--format=%s", stoppedSha]);
-	return {
-		step,
-		stoppedAtCommit: { sha: stoppedSha, subject: subject.code === 0 ? subject.stdout.trim() : "" },
+	// The stage bits are base, ours and theirs respectively.
+	const kinds: Record<number, ConflictWorklistFile["kind"]> = {
+		7: "both_modified",
+		6: "both_added",
+		5: "deleted_by_us",
+		3: "deleted_by_them",
 	};
+	return Array.from(stages, ([path, mask]) => ({ path, kind: kinds[mask] ?? "unknown", resolvedByRerere: false }));
 }
 
-/**
- * Build the structured conflict worklist (G9's input): the agent edits exactly these files, then
- * calls `continue` -- staging, marker verification, and rebase continuation are harness work.
- * Files rerere auto-resolved never appear here (they are staged, not unmerged) -- the mechanical
- * drive loop below continues past fully-replayed stops without involving the agent at all, so
- * `resolvedByRerere` marks nothing today and is reserved for partial-replay surfacing.
- */
+/** Read progress from the same rebase paths that established the current stop. */
 async function buildWorklist(
 	deps: WorktreeSyncEngineDeps,
 	worktreePath: string,
-	unmerged: string[],
+	{ mergeDir, applyDir }: { mergeDir: string; applyDir: string },
+	files: ConflictWorklistFile[],
 ): Promise<ConflictWorklist> {
-	const kinds = await unmergedKinds(deps, worktreePath);
-	const progress = await rebaseProgress(deps, worktreePath);
-	return {
-		step: progress.step,
-		...(progress.stoppedAtCommit ? { stoppedAtCommit: progress.stoppedAtCommit } : {}),
-		files: unmerged.map((path) => ({
-			path,
-			kind: kinds.get(path) ?? "unknown",
-			resolvedByRerere: false,
-		})),
+	const readCounter = (dir: string, doneName: string, totalName: string): string | undefined => {
+		const done = readFileMaybe(deps, join(dir, doneName))?.trim();
+		const total = readFileMaybe(deps, join(dir, totalName))?.trim();
+		return done && total ? `${done}/${total}` : undefined;
 	};
+	const step = readCounter(mergeDir, "msgnum", "end") ?? readCounter(applyDir, "next", "last") ?? "?";
+	const sha = readFileMaybe(deps, join(mergeDir, "stopped-sha"))?.trim();
+	if (!sha) return { step, files };
+	const subject = await runGit(deps, worktreePath, ["log", "-1", "--format=%s", sha]);
+	return { step, files, stoppedAtCommit: { sha, subject: subject.code === 0 ? subject.stdout.trim() : "" } };
 }
 
 const CONFLICT_MARKER_RE = /^(?:<{7}|={7}|>{7}|\|{7})/m;
@@ -995,15 +949,21 @@ async function driveRebase(
 	deps: WorktreeSyncEngineDeps,
 	ctx: RepoContext,
 	lane: LaneRegistration,
+	first: "start" | "continue",
 ): Promise<
 	| { code: "sync_clean"; laneKey: string; autoContinued: number }
 	| { code: "sync_conflicts"; laneKey: string; worklist: ConflictWorklist }
-	| WorktreeSyncRefusal<"git_error">
+	| WorktreeSyncRefusal<"git_error" | "worktree_missing">
 > {
 	const worktreePath = lane.worktreePath;
 	let autoContinued = 0;
+	let action = first === "start" ? ctx.mainSha : "--continue";
 	for (let iteration = 0; iteration <= 1000; iteration++) {
-		if (!(await isRebaseActive(deps, worktreePath))) {
+		const result = await runGit(deps, worktreePath, ["rebase", action]);
+		const state = action === ctx.mainSha && result.code === 0 ? undefined : await rebaseState(deps, lane);
+		if (state && state.code !== "ok") return state;
+		if (!state?.active) {
+			if (result.code !== 0) return gitError(`git rebase ${action} failed for lane '${lane.laneKey}'`, result);
 			await appendAuditEvent(
 				ctx.paths,
 				{ event: "sync_completed", laneKey: lane.laneKey, autoContinued },
@@ -1012,8 +972,9 @@ async function driveRebase(
 			return { code: "sync_clean", laneKey: lane.laneKey, autoContinued };
 		}
 		const unmerged = await unmergedFiles(deps, worktreePath);
+		if (!Array.isArray(unmerged)) return unmerged;
 		if (unmerged.length > 0) {
-			const worklist = await buildWorklist(deps, worktreePath, unmerged);
+			const worklist = await buildWorklist(deps, worktreePath, state, unmerged);
 			await appendAuditEvent(
 				ctx.paths,
 				{ event: "sync_conflicts", laneKey: lane.laneKey, step: worklist.step, files: worklist.files.length },
@@ -1021,24 +982,20 @@ async function driveRebase(
 			);
 			return { code: "sync_conflicts", laneKey: lane.laneKey, worklist };
 		}
-		// Stopped with nothing unmerged: rerere fully replayed the resolution (auto-staged via
-		// rerere.autoUpdate) or the step reduced to nothing. Continue mechanically.
-		const cont = await runGitEnv(deps, worktreePath, ["rebase", "--continue"]);
-		autoContinued++;
-		if (cont.code === 0) continue;
-		if ((await unmergedFiles(deps, worktreePath)).length > 0) continue;
-		if (!(await isRebaseActive(deps, worktreePath))) continue;
-		const staged = await runGit(deps, worktreePath, ["diff", "--cached", "--quiet"]);
-		const unstaged = await runGit(deps, worktreePath, ["diff", "--quiet"]);
-		if (staged.code === 0 && unstaged.code === 0) {
-			// Provably-empty step: its changes are already on main. Skipping is the one correct move.
-			const skip = await runGitEnv(deps, worktreePath, ["rebase", "--skip"]);
-			if (skip.code !== 0 && (await isRebaseActive(deps, worktreePath))) {
-				return gitError("git rebase --skip failed on a provably-empty step", skip);
-			}
-			continue;
+		if (result.code !== 0 && action === "--skip") return gitError("git rebase --skip failed", result);
+		// A manual continuation can stop on a new step already staged by rerere.
+		// Only a failed automatic attempt at that step can justify skipping it.
+		if (iteration > 0 && result.code !== 0 && action === "--continue") {
+			// Skip only when both index and worktree prove the stopped step is empty.
+			const staged = await runGit(deps, worktreePath, ["diff", "--cached", "--quiet"]);
+			const unstaged = await runGit(deps, worktreePath, ["diff", "--quiet"]);
+			if (staged.code !== 0 || unstaged.code !== 0)
+				return gitError("git rebase --continue failed in an unrecognized state", result);
+			action = "--skip";
+		} else {
+			action = "--continue";
+			autoContinued++;
 		}
-		return gitError("git rebase --continue failed in an unrecognized state", cont);
 	}
 	return {
 		code: "git_error",
@@ -1059,6 +1016,7 @@ export interface SyncLaneArgs {
 export async function syncLane(deps: WorktreeSyncEngineDeps, args: SyncLaneArgs): Promise<SyncLaneResult> {
 	return withActiveLaneLifecycleLock<SyncLaneResult>(deps, args.laneKey, async (ctx, lane) => {
 		const facts = await deriveLaneFacts(deps, ctx, lane);
+		if ("code" in facts) return facts;
 		if (!facts.worktreePresent) {
 			return {
 				code: "worktree_missing",
@@ -1089,26 +1047,10 @@ export async function syncLane(deps: WorktreeSyncEngineDeps, args: SyncLaneArgs)
 			{ event: "sync_started", laneKey: lane.laneKey, ontoSha: ctx.mainSha },
 			nowIso(deps),
 		);
-		const rebase = await runGitEnv(deps, lane.worktreePath, ["rebase", ctx.mainSha]);
-		if (rebase.code === 0) {
-			await appendAuditEvent(
-				ctx.paths,
-				{ event: "sync_completed", laneKey: lane.laneKey, autoContinued: 0 },
-				nowIso(deps),
-			);
-			return { code: "sync_clean", laneKey: lane.laneKey, alreadyFresh: false, autoContinued: 0 };
-		}
-		if (!(await isRebaseActive(deps, lane.worktreePath))) {
-			return gitError(`git rebase failed to start for lane '${lane.laneKey}'`, rebase);
-		}
-		const driven = await driveRebase(deps, ctx, lane);
+		const driven = await driveRebase(deps, ctx, lane, "start");
 		if (driven.code === "sync_clean") return { ...driven, alreadyFresh: false };
 		return driven;
 	});
-}
-
-export interface ContinueSyncArgs {
-	laneKey: string;
 }
 
 /**
@@ -1116,22 +1058,20 @@ export interface ContinueSyncArgs {
  * the agent never self-certifies), stage it, and drive the rebase on. More conflicts return the
  * next worklist; completion returns sync_clean.
  */
-export async function continueSync(deps: WorktreeSyncEngineDeps, args: ContinueSyncArgs): Promise<ContinueSyncResult> {
+export async function continueSync(deps: WorktreeSyncEngineDeps, args: SyncLaneArgs): Promise<ContinueSyncResult> {
 	return withActiveLaneLifecycleLock<ContinueSyncResult>(deps, args.laneKey, async (ctx, lane) => {
-		if (!fileExists(deps, lane.worktreePath)) {
-			return {
-				code: "worktree_missing",
-				message: `lane '${lane.laneKey}' checkout missing at ${lane.worktreePath}`,
-			};
-		}
-		if (!(await isRebaseActive(deps, lane.worktreePath))) {
+		const state = await rebaseState(deps, lane);
+		if (state.code !== "ok") return state;
+		if (!state.active) {
 			return {
 				code: "no_rebase_in_progress",
 				message: `lane '${lane.laneKey}' has no rebase in progress; use sync`,
 			};
 		}
 
-		const unmerged = await unmergedFiles(deps, lane.worktreePath);
+		const files = await unmergedFiles(deps, lane.worktreePath);
+		if (!Array.isArray(files)) return files;
+		const unmerged = files.map((file) => file.path);
 		const withMarkers = unmerged.filter((path) => {
 			const content = readFileMaybe(deps, join(lane.worktreePath, path));
 			return content !== undefined && CONFLICT_MARKER_RE.test(content);
@@ -1144,35 +1084,23 @@ export async function continueSync(deps: WorktreeSyncEngineDeps, args: ContinueS
 			};
 		}
 		if (unmerged.length > 0) {
-			const add = await runGit(deps, lane.worktreePath, ["add", "--", ...unmerged]);
+			const add = await runGit(deps, lane.worktreePath, ["--literal-pathspecs", "add", "--", ...unmerged]);
 			if (add.code !== 0) return gitError("git add of resolved paths failed", add);
 		}
-		const cont = await runGitEnv(deps, lane.worktreePath, ["rebase", "--continue"]);
-		if (cont.code === 0 && !(await isRebaseActive(deps, lane.worktreePath))) {
-			await appendAuditEvent(
-				ctx.paths,
-				{ event: "sync_completed", laneKey: lane.laneKey, autoContinued: 0 },
-				nowIso(deps),
-			);
-			return { code: "sync_clean", laneKey: lane.laneKey, autoContinued: 0 };
-		}
-		const result = await driveRebase(deps, ctx, lane);
-		return result;
+		return driveRebase(deps, ctx, lane, "continue");
 	});
-}
-
-export interface AbortSyncArgs {
-	laneKey: string;
 }
 
 /** Abort an in-progress sync rebase: the lane returns to its pre-sync tip -- still stale, and
  * honestly reported as such by status. */
-export async function abortSync(deps: WorktreeSyncEngineDeps, args: AbortSyncArgs): Promise<AbortSyncResult> {
+export async function abortSync(deps: WorktreeSyncEngineDeps, args: SyncLaneArgs): Promise<AbortSyncResult> {
 	return withActiveLaneLifecycleLock<AbortSyncResult>(deps, args.laneKey, async (ctx, lane) => {
-		if (!(await isRebaseActive(deps, lane.worktreePath))) {
+		const state = await rebaseState(deps, lane);
+		if (state.code === "git_error") return state;
+		if (state.code === "worktree_missing" || !state.active) {
 			return { code: "no_rebase_in_progress", message: `lane '${lane.laneKey}' has no rebase in progress` };
 		}
-		const abort = await runGitEnv(deps, lane.worktreePath, ["rebase", "--abort"]);
+		const abort = await runGit(deps, lane.worktreePath, ["rebase", "--abort"]);
 		if (abort.code !== 0) return gitError("git rebase --abort failed", abort);
 		await appendAuditEvent(ctx.paths, { event: "sync_aborted", laneKey: lane.laneKey }, nowIso(deps));
 		return { code: "ok", laneKey: lane.laneKey };
@@ -1233,17 +1161,15 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 
 		try {
 			// Everything below happens INSIDE the lock: re-derive, never trust pre-lock derivations.
+			const recovery = await reconcileLandingTransaction(deps, ctx);
+			if (recovery) return recovery;
 			const mainShaNow = await revParseBranch(deps, ctx.topLevel, ctx.mainBranch);
 			if (!mainShaNow) {
 				return { code: "default_branch_unresolved", message: `main branch '${ctx.mainBranch}' vanished mid-land` };
 			}
-			if (!fileExists(deps, lane.worktreePath)) {
-				return {
-					code: "worktree_missing",
-					message: `lane '${lane.laneKey}' checkout missing at ${lane.worktreePath}`,
-				};
-			}
-			if (await isRebaseActive(deps, lane.worktreePath)) {
+			const state = await rebaseState(deps, lane);
+			if (state.code !== "ok") return state;
+			if (state.active) {
 				return {
 					code: "rebase_in_progress",
 					message: `lane '${lane.laneKey}' has a rebase in progress; finish (continue) or abort_sync before landing`,
@@ -1361,43 +1287,9 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 					message: `main resolved to ${landedSha?.slice(0, 12) ?? "missing"} after the guarded ref update; expected gated tip ${tipSha.slice(0, 12)}`,
 				};
 			}
-			const refresh = await refreshLandedHub(deps, ctx, landingTransaction);
-			if (refresh) return refresh;
-
-			await writeLandingTransaction(ctx.paths, { ...landingTransaction, stage: "main_moved" }, ctx.write);
-			const previous = await readEpoch(ctx.paths);
-			const epochNumber = (previous?.epoch ?? 0) + 1;
-			const at = nowIso(deps);
-			await writeEpoch(
-				ctx.paths,
-				{
-					epoch: epochNumber,
-					mainSha: tipSha,
-					previousMainSha: mainShaNow,
-					landedLaneKey: lane.laneKey,
-					landedAt: at,
-					changedPaths: landingFacts.changedPaths,
-					changedPathsTruncated: landingFacts.changedPathsTruncated,
-				},
-				ctx.write,
-			);
-			await writeLandingTransaction(ctx.paths, { ...landingTransaction, stage: "epoch_written" }, ctx.write);
-			await appendAuditEvent(
-				ctx.paths,
-				{
-					event: "epoch_advanced",
-					epoch: epochNumber,
-					laneKey: lane.laneKey,
-					mainSha: tipSha,
-					previousMainSha: mainShaNow,
-					changedFiles: changed.length,
-					gate: landingTransaction.gate,
-				},
-				at,
-			);
-			await writeLandingTransaction(ctx.paths, { ...landingTransaction, stage: "audit_logged" }, ctx.write);
-			await clearLandingTransaction(ctx.paths);
-			return { code: "ok", epoch: epochNumber, mainSha: tipSha, ...landingFacts };
+			const epoch = await completeLanding(deps, ctx, landingTransaction, changed.length);
+			if (typeof epoch !== "number") return epoch;
+			return { code: "ok", epoch, mainSha: tipSha, ...landingFacts };
 		} finally {
 			await releaseIntegrationLock(ctx.paths, acquisition.token, { now: deps.now });
 		}
@@ -1439,6 +1331,7 @@ export async function buildSyncStatus(deps: WorktreeSyncEngineDeps, args: SyncSt
 	for (const lane of await listLanes(ctx.paths)) {
 		if (lane.status === "released") continue;
 		const facts = await deriveLaneFacts(deps, ctx, lane);
+		if ("code" in facts) return facts;
 		let laneChanged: string[] = [];
 		if (facts.branchSha) {
 			const diff = await runGit(deps, ctx.topLevel, ["diff", "--name-only", `${ctx.mainBranch}...${lane.branch}`]);

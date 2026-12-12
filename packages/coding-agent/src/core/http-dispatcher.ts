@@ -2,6 +2,7 @@ import type * as Undici from "undici";
 import undiciDefault from "undici";
 import { isBunRuntime } from "../config.ts";
 import { DEFAULT_STREAM_IDLE, type StreamIdleOptions } from "../kernel/reliability/index.ts";
+import { runSettlesWithin } from "../kernel/timer-port.ts";
 
 // Both npm's CommonJS module and Bun's compatibility module expose this object as default.
 // Undici's default declaration omits EnvHttpProxyAgent, which its named declaration includes.
@@ -184,26 +185,17 @@ export async function disposeHttpDispatcher(timeoutMs: number = HTTP_DISPOSAL_GR
 		previousDispatcher = undefined;
 		retireHttpDispatcher(owner);
 	}
-	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
-		await Promise.race([
-			settleHttpDispatcherRetirements(),
-			new Promise<never>((_resolve, reject) => {
-				timer = setTimeout(
-					() =>
-						reject(
-							new Error(
-								`HTTP dispatcher disposal timed out after ${timeoutMs}ms; ${retirements.size} graceful close(s) remain pending`,
-							),
-						),
-					timeoutMs,
-				);
-			}),
-		]);
+		const pending = settleHttpDispatcherRetirements();
+		if (await runSettlesWithin(pending, timeoutMs)) await pending;
+		else
+			failures.push(
+				new Error(
+					`HTTP dispatcher disposal timed out after ${timeoutMs}ms; ${retirements.size} graceful close(s) remain pending`,
+				),
+			);
 	} catch (error) {
 		failures.push(error);
-	} finally {
-		clearTimeout(timer);
 	}
 	// Report causes already observed even when another close timed out. The losing settlement wait never drains later causes.
 	failures.push(...retirementFailures.splice(0));

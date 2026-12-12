@@ -42,11 +42,10 @@ import type {
 } from "../types.ts";
 import { type AssistantMessageDiagnostic, appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+import { hasAuthorizationHeader } from "../utils/headers.ts";
 import { parseJsonWithRepair, parseStreamingJson, stageToolArguments } from "../utils/json-parse.ts";
 import { awaitAuthorizationInput } from "../utils/oauth/authorization-input.ts";
-import { retryProviderRequest } from "../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
-import { StreamingLineDecoder } from "../utils/streaming-lines.ts";
 import { createToolNameMap, type IndexedToolNameMap, type ToolNameMap } from "../utils/tool-names.ts";
 import {
 	type AnthropicCacheBoundary,
@@ -65,25 +64,24 @@ import {
 } from "./anthropic-model-family.ts";
 import {
 	buildAnthropicOAuthClientOptions,
-	hasAnthropicAuthorizationHeader,
 	mergeAnthropicHeaders,
 	resolveAnthropicOAuthAuthentication,
 } from "./anthropic-oauth-headers.ts";
 import { AnthropicUsageAccumulator } from "./anthropic-usage.ts";
 import { resolveCloudflareBaseUrl } from "./cloudflare.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
+import { readLineEvents } from "./line-events.ts";
 import {
 	applyProviderPayloadHook,
 	assertProviderTransportAuthorized,
 	beginAssistantResponseStream,
 	completeAssistantStream,
 	createAssistantMessage,
-	createProviderRetryOptions,
-	createRetryFreeRequestOptions,
 	executeWithAuthRecovery,
 	getAnthropicCacheControl,
 	markProviderTransportPreWire,
 	prepareProviderWireSend,
+	prepareSdkRequest,
 	propagateProviderTransportGuard,
 	resolveCacheRetention,
 	terminateAssistantStreamWithError,
@@ -326,52 +324,13 @@ function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | 
 
 const MAX_SSE_EVENT_CHARS = 8 * 1024 * 1024;
 
-async function* iterateSseMessages(
-	body: ReadableStream<Uint8Array>,
-	signal?: AbortSignal,
-): AsyncGenerator<ServerSentEvent> {
-	const reader = body.getReader();
-	const decoder = new TextDecoder();
+function iterateSseMessages(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<ServerSentEvent> {
 	const state: SseDecoderState = { event: null, data: [], raw: [], chars: 0 };
-	const lines = new StreamingLineDecoder(MAX_SSE_EVENT_CHARS);
-	let complete = false;
-
-	try {
-		while (true) {
-			if (signal?.aborted) {
-				throw new Error("Request was aborted");
-			}
-
-			const { value, done } = await reader.read();
-			if (done) {
-				complete = true;
-				break;
-			}
-
-			for (const line of lines.push(decoder.decode(value, { stream: true }))) {
-				const event = decodeSseLine(line, state);
-				if (event) yield event;
-			}
-		}
-
-		for (const line of lines.push(decoder.decode())) {
-			const event = decodeSseLine(line, state);
-			if (event) yield event;
-		}
-		const finalLine = lines.finish();
-		if (finalLine !== undefined) {
-			const event = decodeSseLine(finalLine, state);
-			if (event) yield event;
-		}
-
-		const trailingEvent = flushSseEvent(state);
-		if (trailingEvent) {
-			yield trailingEvent;
-		}
-	} finally {
-		if (!complete) await reader.cancel().catch(() => {});
-		reader.releaseLock();
-	}
+	return readLineEvents(body, MAX_SSE_EVENT_CHARS, (line) => decodeSseLine(line, state), {
+		beforeRead() {
+			if (signal?.aborted) throw new Error("Request was aborted");
+		},
+	});
 }
 
 async function* iterateAnthropicEvents(
@@ -542,7 +501,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			);
 
 			const initClient = async (key: string | undefined) => {
-				if (!key && !hasAnthropicAuthorizationHeader(model.headers, options?.headers)) {
+				if (!key && !hasAuthorizationHeader(model.headers, options?.headers)) {
 					throw new Error(`No API key for provider: ${model.provider}`);
 				}
 
@@ -592,70 +551,50 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 				client = created.client;
 				isOAuth = created.isOAuthToken;
 			}
-			let toolNameMap = createToolNameMap(
-				context.tools ?? [],
-				isOAuth ? { normalizeName: toClaudeCodeName } : undefined,
-			);
-			let built = buildParams(model, context, isOAuth, toolNameMap, toolDisclosure, options);
-			let params = await applyProviderPayloadHook(built.params, model, options?.onPayload, {
-				message: output,
-				accountScope: options?.providerAccountKey,
-				cacheControlFormat: "anthropic",
-				supportsLongCacheRetention: getAnthropicCompat(model).supportsLongCacheRetention,
-			});
-			const requestOptions = createRetryFreeRequestOptions(options);
-			const retryOptions = createProviderRetryOptions(options);
-
-			const executeCreate = (c: Anthropic, p: typeof params) =>
-				retryProviderRequest(() => {
-					const guarded = wrapSdkClientWireFetch(c, options);
-					if (!guarded.wrapped) prepareProviderWireSend(options);
-					else assertProviderTransportAuthorized(options);
-					return guarded.client.messages.create({ ...p, stream: true }, requestOptions).asResponse();
-				}, retryOptions);
-
-			// Identical prefixes wait for the request that writes this cache entry to start.
-			const sharedWorkerPrefix = hasSharedWorkerPrefix(context);
-			let cachePrefixKey = cacheBoundaryPrefixKey(
-				model,
-				params,
-				built.cacheBoundary,
-				options?.providerAccountKey,
-				sharedWorkerPrefix,
-			);
-			if (cachePrefixKey !== undefined)
-				cacheWriteReservation = await acquirePromptCacheWrite(cachePrefixKey, options?.signal);
+			const preparePayload = async (prior?: {
+				send: ReturnType<typeof prepareSdkRequest>;
+				sharedWorkerPrefix: boolean;
+			}) => {
+				const toolNameMap = createToolNameMap(
+					context.tools ?? [],
+					isOAuth ? { normalizeName: toClaudeCodeName } : undefined,
+				);
+				cacheWriteReservation?.release(false);
+				cacheWriteReservation = undefined;
+				const built = buildParams(model, context, isOAuth, toolNameMap, toolDisclosure, options);
+				const params = await applyProviderPayloadHook(built.params, model, options?.onPayload, {
+					message: output,
+					accountScope: options?.providerAccountKey,
+					cacheControlFormat: "anthropic",
+					supportsLongCacheRetention: getAnthropicCompat(model).supportsLongCacheRetention,
+				});
+				const send = prior?.send ?? prepareSdkRequest(options);
+				const sharedWorkerPrefix = prior?.sharedWorkerPrefix ?? hasSharedWorkerPrefix(context);
+				const key = cacheBoundaryPrefixKey(
+					model,
+					params,
+					built.cacheBoundary,
+					options?.providerAccountKey,
+					sharedWorkerPrefix,
+				);
+				if (key !== undefined) cacheWriteReservation = await acquirePromptCacheWrite(key, options?.signal);
+				return { params, toolNameMap, send, sharedWorkerPrefix };
+			};
+			let payload = await preparePayload();
 			response = await executeWithAuthRecovery(model.provider, options, async (replacementKey) => {
 				if (replacementKey) {
 					apiKey = replacementKey;
 					const created = await initClient(apiKey);
 					client = created.client;
 					isOAuth = created.isOAuthToken;
-					toolNameMap = createToolNameMap(
-						context.tools ?? [],
-						isOAuth ? { normalizeName: toClaudeCodeName } : undefined,
-					);
-					cacheWriteReservation?.release(false);
-					cacheWriteReservation = undefined;
-					built = buildParams(model, context, isOAuth, toolNameMap, toolDisclosure, options);
-					params = await applyProviderPayloadHook(built.params, model, options?.onPayload, {
-						message: output,
-						accountScope: options?.providerAccountKey,
-						cacheControlFormat: "anthropic",
-						supportsLongCacheRetention: getAnthropicCompat(model).supportsLongCacheRetention,
-					});
-					cachePrefixKey = cacheBoundaryPrefixKey(
-						model,
-						params,
-						built.cacheBoundary,
-						options?.providerAccountKey,
-						sharedWorkerPrefix,
-					);
-					if (cachePrefixKey !== undefined) {
-						cacheWriteReservation = await acquirePromptCacheWrite(cachePrefixKey, options?.signal);
-					}
+					payload = await preparePayload(payload);
 				}
-				return executeCreate(client, params);
+				return payload.send((requestOptions) => {
+					const guarded = wrapSdkClientWireFetch(client, options);
+					if (!guarded.wrapped) prepareProviderWireSend(options);
+					else assertProviderTransportAuthorized(options);
+					return guarded.client.messages.create({ ...payload.params, stream: true }, requestOptions).asResponse();
+				});
 			});
 			appendAnthropicSubscriptionRateLimitDiagnostics(output, response.headers);
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
@@ -716,7 +655,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						const block: Block = {
 							type: "toolCall",
 							id: event.content_block.id,
-							name: toolNameMap.toOriginalName(event.content_block.name),
+							name: payload.toolNameMap.toOriginalName(event.content_block.name),
 							arguments: (event.content_block.input as Record<string, any>) ?? {},
 							partialJson: "",
 							index: event.index,
@@ -858,7 +797,7 @@ export const streamSimpleAnthropic: StreamFunction<"anthropic-messages", SimpleS
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream => {
 	const apiKey = options?.apiKey;
-	if (!apiKey && !hasAnthropicAuthorizationHeader(model.headers, options?.headers))
+	if (!apiKey && !hasAuthorizationHeader(model.headers, options?.headers))
 		throw new Error(`No API key for provider: ${model.provider}`);
 
 	const base = buildBaseOptions(model, options, apiKey);
@@ -915,21 +854,18 @@ async function createClient(
 	if (useFineGrainedToolStreamingBeta) betaFeatures.push(FINE_GRAINED_TOOL_STREAMING_BETA);
 	if (useToolSchemaDisclosure) betaFeatures.push(TOOL_SCHEMA_DISCLOSURE_BETA);
 	if (needsInterleavedBeta) betaFeatures.push(INTERLEAVED_THINKING_BETA);
+	const protocolHeaders = {
+		accept: "application/json",
+		"anthropic-dangerous-direct-browser-access": "true",
+		...(betaFeatures.length > 0 ? { "anthropic-beta": betaFeatures.join(",") } : {}),
+	};
 
-	if (!apiKey && hasAnthropicAuthorizationHeader(model.headers, optionsHeaders)) {
+	if (!apiKey && hasAuthorizationHeader(model.headers, optionsHeaders)) {
 		const client = createAnthropicSdkClient({
 			apiKey: null,
 			authToken: null,
 			baseURL: model.provider === "cloudflare-ai-gateway" ? resolveCloudflareBaseUrl(model) : model.baseUrl,
-			defaultHeaders: mergeAnthropicHeaders(
-				{
-					accept: "application/json",
-					"anthropic-dangerous-direct-browser-access": "true",
-					...(betaFeatures.length > 0 ? { "anthropic-beta": betaFeatures.join(",") } : {}),
-				},
-				model.headers,
-				optionsHeaders,
-			),
+			defaultHeaders: mergeAnthropicHeaders(protocolHeaders, model.headers, optionsHeaders),
 		});
 		return { client, isOAuthToken: false };
 	}
@@ -963,12 +899,10 @@ async function createClient(
 			baseURL: resolveCloudflareBaseUrl(model),
 			defaultHeaders: mergeAnthropicHeaders(
 				{
-					accept: "application/json",
-					"anthropic-dangerous-direct-browser-access": "true",
+					...protocolHeaders,
 					"cf-aig-authorization": `Bearer ${apiKey}`,
 					"x-api-key": null,
 					Authorization: null,
-					...(betaFeatures.length > 0 ? { "anthropic-beta": betaFeatures.join(",") } : {}),
 				},
 				model.headers,
 				optionsHeaders,
@@ -984,16 +918,7 @@ async function createClient(
 			apiKey: null,
 			authToken: apiKey,
 			baseURL: model.baseUrl,
-			defaultHeaders: mergeAnthropicHeaders(
-				{
-					accept: "application/json",
-					"anthropic-dangerous-direct-browser-access": "true",
-					...(betaFeatures.length > 0 ? { "anthropic-beta": betaFeatures.join(",") } : {}),
-				},
-				model.headers,
-				dynamicHeaders,
-				optionsHeaders,
-			),
+			defaultHeaders: mergeAnthropicHeaders(protocolHeaders, model.headers, dynamicHeaders, optionsHeaders),
 		});
 
 		return { client, isOAuthToken: false };
@@ -1010,16 +935,7 @@ async function createClient(
 		apiKey,
 		authToken: null,
 		baseURL: model.baseUrl,
-		defaultHeaders: mergeAnthropicHeaders(
-			{
-				accept: "application/json",
-				"anthropic-dangerous-direct-browser-access": "true",
-				...(betaFeatures.length > 0 ? { "anthropic-beta": betaFeatures.join(",") } : {}),
-			},
-			sessionAffinityHeaders,
-			model.headers,
-			optionsHeaders,
-		),
+		defaultHeaders: mergeAnthropicHeaders(protocolHeaders, sessionAffinityHeaders, model.headers, optionsHeaders),
 	});
 
 	return { client, isOAuthToken: false };
@@ -1033,11 +949,11 @@ function buildParams(
 	toolDisclosure: ToolSchemaDisclosurePlan,
 	options?: AnthropicOptions,
 ): AnthropicParamsBuild {
+	const compat = getAnthropicCompat(model);
 	const cacheControl = getAnthropicCacheControl(options?.cacheRetention, {
 		cacheControlFormat: "anthropic",
-		supportsLongCacheRetention: getAnthropicCompat(model).supportsLongCacheRetention,
+		supportsLongCacheRetention: compat.supportsLongCacheRetention,
 	});
-	const compat = getAnthropicCompat(model);
 	const sendsSearch = providerSendsToolSchemaSearch(toolDisclosure);
 	const requestTools = sendsSearch
 		? context.tools

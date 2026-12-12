@@ -7,34 +7,34 @@
  * incremental `PrefixFold` append check (`oldRowsRead === 0`, returning the input array untouched).
  */
 
-import { countHistoryWork, inheritHistoryWork } from "@caupulican/pi-ai/history-work";
+import { countHistoryWork, inheritHistoryWork, sameUnversionedSequence } from "@caupulican/pi-ai/history-work";
 import {
+	appendProjectedRows,
 	createVersionedMessageHistory,
-	immutableHistoryMessage,
-	isImmutableHistoryMessage,
 	type MessageHistoryVersion,
 	messageContentEpoch,
 	messageHistoryVersion,
+	projectHistoryMessage,
 	unchangedMessagePrefix,
-	withMessageSource,
 } from "./message-revision.ts";
+import {
+	type PathAliasLegendEntry as LegacyLegendEntry,
+	PATH_ALIAS_LEGEND_PAUSED_LINE,
+	PATH_ALIAS_LEGEND_RESUMED_LINE,
+	type PathAliasLegendRecord,
+	renderPathAliasLegend,
+	renderPathAliasLegendFrame,
+} from "./path-alias-legend.ts";
 import { PrefixFold } from "./prefix-fold.ts";
 import { readTransientRecordPayload } from "./transient-records.ts";
 import type { AgentMessage } from "./types.ts";
+import { DRIVE_LETTER_DISPLAY_RE, isAbsoluteAliasPath } from "./utils/paths.ts";
 import { isPlainRecord } from "./utils/value-guards.ts";
 
 const PATH_ALIAS_LEGEND_CUSTOM_TYPE = "path_alias_legend";
-const PATH_ALIAS_LEGEND_PAUSED_LINE = "(alias minting paused: the legend costs more than the aliases save)";
-const PATH_ALIAS_LEGEND_RESUMED_LINE = "(alias minting resumed: new paths get aliases again)";
-const PATH_ALIAS_LEGEND_FRAME_HEADER = "PATH ALIASES (cumulative: every line stays valid, new lines are added below)";
 const START_WORD_CHAR_RE = /[A-Za-z0-9_./-]/;
 const ABS_START_WORD_CHAR_RE = /[A-Za-z0-9_.-]/;
 const END_WORD_CHAR_RE = /[A-Za-z0-9_./-]/;
-
-interface LegacyLegendEntry {
-	readonly id: string;
-	readonly path: string;
-}
 
 interface ParsedLegacyLegend {
 	readonly entries: readonly LegacyLegendEntry[];
@@ -183,23 +183,6 @@ function parseLegacyLegend(message: Extract<AgentMessage, { role: "custom" }>): 
 	};
 }
 
-function renderSanitizedLegendContent(
-	entries: readonly LegacyLegendEntry[],
-	paused: boolean | undefined,
-	resumed: boolean | undefined,
-	isFrame: boolean,
-): string {
-	const lines = entries.map((entry) => `${entry.id}=${entry.path}`);
-	if (isFrame) return [PATH_ALIAS_LEGEND_FRAME_HEADER, ...lines].join("\n");
-	if (resumed === true && entries.length === 0) return PATH_ALIAS_LEGEND_RESUMED_LINE;
-	return [
-		`PATH ALIASES +${entries.length} (adds to every earlier PATH ALIASES list; earlier lines stay valid)`,
-		...(paused === true ? [PATH_ALIAS_LEGEND_PAUSED_LINE] : []),
-		...(resumed === true ? [PATH_ALIAS_LEGEND_RESUMED_LINE] : []),
-		...lines,
-	].join("\n");
-}
-
 function collectTextParts(content: unknown, out: string[]): void {
 	if (typeof content === "string") {
 		out.push(content.replace(/\\/g, "/"));
@@ -265,13 +248,13 @@ function normalizePosixPath(path: string): string {
 
 function normalizeWithDrive(path: string): string {
 	const slash = path.replace(/\\/g, "/");
-	if (/^[A-Za-z]:\//.test(slash)) return `${slash.slice(0, 2)}${normalizePosixPath(slash.slice(2))}`;
+	if (DRIVE_LETTER_DISPLAY_RE.test(slash)) return `${slash.slice(0, 2)}${normalizePosixPath(slash.slice(2))}`;
 	return normalizePosixPath(slash);
 }
 
 function candidateLiteralPaths(entryPath: string, cwd?: string): string[] {
 	const raw = entryPath.replace(/\\/g, "/");
-	const isAbsolute = raw.startsWith("/") || /^[A-Za-z]:\//.test(raw);
+	const isAbsolute = isAbsoluteAliasPath(raw);
 	const norm = normalizeWithDrive(raw);
 	const candidates = new Set<string>();
 	if (norm) candidates.add(norm);
@@ -308,11 +291,29 @@ function containsBoundaryPath(text: string, candidate: string): boolean {
 	return false;
 }
 
-function matchesAnyCandidate(text: string, candidates: readonly string[]): boolean {
-	for (const candidate of candidates) {
-		if (containsBoundaryPath(text, candidate)) return true;
+/** Charge one check per text visited, including the first matching text. */
+function scanLiteralPaths(
+	texts: readonly string[],
+	candidates: readonly string[],
+	workOwner?: object,
+	start = 0,
+	normalizeSlashes = false,
+): boolean {
+	if (candidates.length === 0) return false;
+	let matched = false;
+	let index = start;
+	while (!matched && index < texts.length) {
+		const raw = texts[index++]!;
+		const text = normalizeSlashes ? raw.replace(/\\/g, "/") : raw;
+		for (const candidate of candidates) {
+			if (containsBoundaryPath(text, candidate)) {
+				matched = true;
+				break;
+			}
+		}
 	}
-	return false;
+	if (workOwner && index > start) countHistoryWork(workOwner, "auditArtifactRefsChecked", index - start);
+	return matched;
 }
 
 /** True when any boundary-delimited literal path spelling for `entryPath` appears in `visibleTexts`. */
@@ -322,26 +323,7 @@ export function hasLiteralPathEvidence(
 	cwd?: string,
 	options?: { readonly countChecksOn?: object },
 ): boolean {
-	const candidates = candidateLiteralPaths(entryPath, cwd);
-	if (candidates.length === 0) return false;
-	let checks = 0;
-	for (const text of visibleTexts) {
-		checks++;
-		if (matchesAnyCandidate(text, candidates)) {
-			if (options?.countChecksOn && checks > 0) {
-				countHistoryWork(options.countChecksOn, "auditArtifactRefsChecked", checks);
-			}
-			return true;
-		}
-	}
-	if (options?.countChecksOn && checks > 0) {
-		countHistoryWork(options.countChecksOn, "auditArtifactRefsChecked", checks);
-	}
-	return false;
-}
-
-function sameMessageSequence(left: readonly AgentMessage[], right: readonly AgentMessage[]): boolean {
-	return left.length === right.length && left.every((item, index) => item === right[index]);
+	return scanLiteralPaths(visibleTexts, candidateLiteralPaths(entryPath, cwd), options?.countChecksOn);
 }
 
 /**
@@ -374,14 +356,7 @@ export class LegacyPathAliasLegendSanitizer {
 	>();
 	private readonly matchedPathCursors = new Map<string, { matched: boolean; cursor: number }>();
 	private lastFoldState: LegacyScanState | undefined;
-	private versionedOutput: AgentMessage[] | undefined;
 	private lastSanitized: LastSanitizedSnapshot | undefined;
-
-	private sameUnversionedSequence(left: readonly AgentMessage[], right: readonly AgentMessage[]): boolean {
-		const same = sameMessageSequence(left, right);
-		countHistoryWork(right, "oldRowsRead", right.length);
-		return same;
-	}
 
 	private getParsedLegend(message: Extract<AgentMessage, { role: "custom" }>, epoch: number): ParsedLegacyLegend {
 		const cached = this.parsedLegends.get(message);
@@ -403,39 +378,21 @@ export class LegacyPathAliasLegendSanitizer {
 
 	/** True when non-excluded, non-legend history (or optional extra wire texts) contains a literal boundary match for `entryPath`. */
 	hasLiteralEvidence(entryPath: string, cwd?: string, extraTexts?: readonly string[], workOwner?: object): boolean {
-		const visibleTexts = this.lastFoldState?.visibleTexts ?? [];
-		const candidates = candidateLiteralPaths(entryPath, cwd);
-		if (candidates.length === 0) return false;
 		const key = `${entryPath}\0${cwd ?? ""}`;
 		let memo = this.matchedPathCursors.get(key);
+		if (memo?.matched) return true;
+		const candidates = candidateLiteralPaths(entryPath, cwd);
+		if (candidates.length === 0) return false;
 		if (!memo) {
 			memo = { matched: false, cursor: 0 };
 			this.matchedPathCursors.set(key, memo);
 		}
-		if (memo.matched) return true;
-		if (memo.cursor > visibleTexts.length) memo.cursor = 0;
-		let checks = 0;
-		for (let index = memo.cursor; index < visibleTexts.length; index++) {
-			checks++;
-			if (matchesAnyCandidate(visibleTexts[index]!, candidates)) {
-				memo.matched = true;
-				memo.cursor = visibleTexts.length;
-				if (workOwner && checks > 0) countHistoryWork(workOwner, "auditArtifactRefsChecked", checks);
-				return true;
-			}
-		}
+		const visibleTexts = this.lastFoldState?.visibleTexts ?? [];
+		const start = memo.cursor > visibleTexts.length ? 0 : memo.cursor;
+		memo.matched = scanLiteralPaths(visibleTexts, candidates, workOwner, start);
 		memo.cursor = visibleTexts.length;
-		if (extraTexts) {
-			for (const text of extraTexts) {
-				checks++;
-				if (matchesAnyCandidate(text.replace(/\\/g, "/"), candidates)) {
-					if (workOwner && checks > 0) countHistoryWork(workOwner, "auditArtifactRefsChecked", checks);
-					return true;
-				}
-			}
-		}
-		if (workOwner && checks > 0) countHistoryWork(workOwner, "auditArtifactRefsChecked", checks);
-		return false;
+		// Wire-only evidence never certifies the persisted prefix.
+		return memo.matched || (extraTexts !== undefined && scanLiteralPaths(extraTexts, candidates, workOwner, 0, true));
 	}
 
 	private buildReplacement(
@@ -459,7 +416,7 @@ export class LegacyPathAliasLegendSanitizer {
 				},
 			};
 		} else {
-			const record = {
+			const record: PathAliasLegendRecord = {
 				v: 1,
 				k: PATH_ALIAS_LEGEND_CUSTOM_TYPE,
 				...(parsed.paused !== undefined ? { paused: parsed.paused } : {}),
@@ -470,13 +427,11 @@ export class LegacyPathAliasLegendSanitizer {
 			const { suppressed: _suppressed, ...restDetails } = isPlainRecord(message.details) ? message.details : {};
 			next = {
 				...message,
-				content: renderSanitizedLegendContent(kept, parsed.paused, parsed.resumed, parsed.isFrame),
+				content: parsed.isFrame ? renderPathAliasLegendFrame(kept) : renderPathAliasLegend(record),
 				details: { ...restDetails, record },
 			};
 		}
-		const wrapped = isImmutableHistoryMessage(message)
-			? (immutableHistoryMessage(withMessageSource(message, next)) ?? next)
-			: next;
+		const wrapped = projectHistoryMessage(message, next);
 		this.replacements.set(message, { key, message: wrapped });
 		return wrapped;
 	}
@@ -487,18 +442,25 @@ export class LegacyPathAliasLegendSanitizer {
 		evidenceMessages?: readonly AgentMessage[],
 	): AgentMessage[] {
 		const inputVersion = evidenceMessages === undefined ? messageHistoryVersion(messages) : undefined;
+		const prev = evidenceMessages === undefined && this.lastSanitized?.cwd === cwd ? this.lastSanitized : undefined;
+		const reusable =
+			prev !== undefined &&
+			(prev.changed.size === 0 ||
+				(prev.output.length === prev.inputLength && messageHistoryVersion(prev.output) === prev.projectedVersion));
+		const canExtend =
+			reusable &&
+			inputVersion !== undefined &&
+			prev.inputVersion !== undefined &&
+			unchangedMessagePrefix(prev.inputVersion, inputVersion) >= prev.inputLength;
 		if (
-			evidenceMessages === undefined &&
-			this.lastSanitized &&
-			this.lastSanitized.cwd === cwd &&
-			this.lastSanitized.inputLength === messages.length &&
-			(inputVersion !== undefined
-				? this.lastSanitized.inputVersion !== undefined &&
-					unchangedMessagePrefix(this.lastSanitized.inputVersion, inputVersion) >= messages.length
-				: this.lastSanitized.inputSnapshot !== undefined &&
-					this.sameUnversionedSequence(this.lastSanitized.inputSnapshot, messages))
+			reusable &&
+			prev.inputLength === messages.length &&
+			(canExtend ||
+				(!inputVersion &&
+					prev.inputSnapshot !== undefined &&
+					sameUnversionedSequence(prev.inputSnapshot, messages)))
 		) {
-			return this.lastSanitized.output;
+			return prev.changed.size === 0 ? (messages as AgentMessage[]) : prev.output;
 		}
 
 		let legacyIndices: number[];
@@ -521,93 +483,45 @@ export class LegacyPathAliasLegendSanitizer {
 			}
 			legacyIndices = state.legacyIndices;
 			visibleTexts = state.visibleTexts;
-			if (legacyIndices.length === 0) {
-				const output = messages as AgentMessage[];
+		}
+		const save = (
+			output: AgentMessage[],
+			changed: ReadonlyMap<number, AgentMessage>,
+			unresolvedPaths: ReadonlySet<string>,
+		) => {
+			if (evidenceMessages === undefined) {
 				this.lastSanitized = {
 					cwd,
 					inputVersion,
 					inputLength: messages.length,
 					inputSnapshot: inputVersion ? undefined : messages.slice(),
-					projectedVersion: inputVersion,
-					legacyCount: 0,
+					projectedVersion: changed.size === 0 ? inputVersion : messageHistoryVersion(output),
+					legacyCount: legacyIndices.length,
 					visibleTextStart: visibleTexts.length,
-					unresolvedPaths: new Set(),
-					changed: new Map(),
+					unresolvedPaths,
+					changed,
 					output,
 				};
-				return output;
 			}
-			const prevFast = this.lastSanitized;
-			const canExtendPrev =
-				prevFast !== undefined &&
-				prevFast.cwd === cwd &&
-				inputVersion !== undefined &&
-				prevFast.inputVersion !== undefined &&
-				unchangedMessagePrefix(prevFast.inputVersion, inputVersion) >= prevFast.inputLength;
-			if (canExtendPrev && prevFast && legacyIndices.length === prevFast.legacyCount) {
-				let resolvedOld = false;
-				if (prevFast.unresolvedPaths.size > 0 && prevFast.visibleTextStart < visibleTexts.length) {
-					let unresolvedChecks = 0;
-					for (const unresolvedPath of prevFast.unresolvedPaths) {
-						const candidates = candidateLiteralPaths(unresolvedPath, cwd);
-						if (candidates.length === 0) continue;
-						for (let textIndex = prevFast.visibleTextStart; textIndex < visibleTexts.length; textIndex++) {
-							unresolvedChecks++;
-							if (matchesAnyCandidate(visibleTexts[textIndex]!, candidates)) {
-								this.matchedPathCursors.set(`${unresolvedPath}\0${cwd ?? ""}`, {
-									matched: true,
-									cursor: visibleTexts.length,
-								});
-								resolvedOld = true;
-								break;
-							}
-						}
-						if (resolvedOld) break;
-					}
-					if (unresolvedChecks > 0) {
-						countHistoryWork(messages, "auditArtifactRefsChecked", unresolvedChecks);
+			return output;
+		};
+		if (legacyIndices.length === 0) return save(messages as AgentMessage[], new Map(), new Set());
+		if (canExtend && legacyIndices.length === prev.legacyCount) {
+			let resolvedOld = false;
+			if (prev.unresolvedPaths.size > 0 && prev.visibleTextStart < visibleTexts.length) {
+				for (const path of prev.unresolvedPaths) {
+					if (this.hasLiteralEvidence(path, cwd, undefined, messages)) {
+						resolvedOld = true;
+						break;
 					}
 				}
-				if (!resolvedOld) {
-					if (prevFast.changed.size === 0) {
-						const output = messages as AgentMessage[];
-						this.lastSanitized = {
-							cwd,
-							inputVersion,
-							inputLength: messages.length,
-							inputSnapshot: undefined,
-							projectedVersion: inputVersion,
-							legacyCount: legacyIndices.length,
-							visibleTextStart: visibleTexts.length,
-							unresolvedPaths: prevFast.unresolvedPaths,
-							changed: prevFast.changed,
-							output,
-						};
-						return output;
-					}
-					if (this.versionedOutput) {
-						const appendedCount = messages.length - prevFast.inputLength;
-						for (let index = prevFast.inputLength; index < messages.length; index++) {
-							this.versionedOutput.push(messages[index]!);
-						}
-						countHistoryWork(messages, "copiedRows", appendedCount);
-						inheritHistoryWork(messages, this.versionedOutput);
-						const projectedVersion = messageHistoryVersion(this.versionedOutput);
-						this.lastSanitized = {
-							cwd,
-							inputVersion,
-							inputLength: messages.length,
-							inputSnapshot: undefined,
-							projectedVersion,
-							legacyCount: legacyIndices.length,
-							visibleTextStart: visibleTexts.length,
-							unresolvedPaths: prevFast.unresolvedPaths,
-							changed: prevFast.changed,
-							output: this.versionedOutput,
-						};
-						return this.versionedOutput;
-					}
-				}
+			}
+			if (!resolvedOld) {
+				const output =
+					prev.changed.size === 0
+						? (messages as AgentMessage[])
+						: appendProjectedRows(messages, prev.output, (index) => messages[index]!);
+				return save(output, prev.changed, prev.unresolvedPaths);
 			}
 		}
 
@@ -634,34 +548,9 @@ export class LegacyPathAliasLegendSanitizer {
 				changed.set(index, this.buildReplacement(message, parsed, kept));
 			}
 		}
-		if (changed.size === 0) {
-			const output = messages as AgentMessage[];
-			if (evidenceMessages === undefined) {
-				this.lastSanitized = {
-					cwd,
-					inputVersion,
-					inputLength: messages.length,
-					inputSnapshot: inputVersion ? undefined : messages.slice(),
-					projectedVersion: inputVersion,
-					legacyCount: legacyIndices.length,
-					visibleTextStart: visibleTexts.length,
-					unresolvedPaths,
-					changed: new Map(),
-					output,
-				};
-			}
-			return output;
-		}
+		if (changed.size === 0) return save(messages as AgentMessage[], changed, unresolvedPaths);
 
-		const prev = this.lastSanitized;
-		let changedMatchesPrevious =
-			evidenceMessages === undefined &&
-			prev !== undefined &&
-			prev.cwd === cwd &&
-			prev.changed.size > 0 &&
-			inputVersion !== undefined &&
-			prev.inputVersion !== undefined &&
-			unchangedMessagePrefix(prev.inputVersion, inputVersion) >= prev.inputLength;
+		let changedMatchesPrevious = canExtend && prev.changed.size > 0;
 		if (changedMatchesPrevious && prev) {
 			for (const [index, prevReplacement] of prev.changed) {
 				if (changed.get(index) !== prevReplacement) {
@@ -679,55 +568,29 @@ export class LegacyPathAliasLegendSanitizer {
 			}
 		}
 
-		let output: AgentMessage[];
-		let projectedVersion: MessageHistoryVersion | undefined;
-		if (changedMatchesPrevious && prev && this.versionedOutput) {
-			const appendedCount = messages.length - prev.inputLength;
-			for (let index = prev.inputLength; index < messages.length; index++) {
-				this.versionedOutput.push(changed.get(index) ?? messages[index]!);
-			}
-			output = this.versionedOutput;
-			countHistoryWork(messages, "copiedRows", appendedCount);
-			inheritHistoryWork(messages, output);
-			projectedVersion = messageHistoryVersion(output);
-		} else {
-			if (prev !== undefined && evidenceMessages === undefined) {
-				countHistoryWork(messages, "oldRowsRead", Math.min(prev.inputLength, messages.length));
-			}
-			const initialRows = messages.slice();
-			let firstChanged = initialRows.length;
-			for (const [index, replacement] of changed) {
-				initialRows[index] = replacement;
-				if (index < firstChanged) firstChanged = index;
-			}
-			this.versionedOutput =
-				evidenceMessages === undefined
-					? createVersionedMessageHistory(
-							initialRows,
-							inputVersion !== undefined ? { version: inputVersion, prefix: firstChanged } : undefined,
-						)
-					: initialRows;
-			output = this.versionedOutput;
-			countHistoryWork(messages, "copiedRows", output.length);
-			inheritHistoryWork(messages, output);
-			projectedVersion = messageHistoryVersion(output);
+		if (changedMatchesPrevious && prev) {
+			const output = appendProjectedRows(messages, prev.output, (index) => changed.get(index) ?? messages[index]!);
+			return save(output, changed, unresolvedPaths);
 		}
-
-		if (evidenceMessages === undefined) {
-			this.lastSanitized = {
-				cwd,
-				inputVersion,
-				inputLength: messages.length,
-				inputSnapshot: inputVersion ? undefined : messages.slice(),
-				projectedVersion,
-				legacyCount: legacyIndices.length,
-				visibleTextStart: visibleTexts.length,
-				unresolvedPaths,
-				changed,
-				output,
-			};
+		if (this.lastSanitized !== undefined && evidenceMessages === undefined) {
+			countHistoryWork(messages, "oldRowsRead", Math.min(this.lastSanitized.inputLength, messages.length));
 		}
-		return output;
+		const initialRows = messages.slice();
+		let firstChanged = initialRows.length;
+		for (const [index, replacement] of changed) {
+			initialRows[index] = replacement;
+			if (index < firstChanged) firstChanged = index;
+		}
+		const output =
+			evidenceMessages === undefined
+				? createVersionedMessageHistory(
+						initialRows,
+						inputVersion !== undefined ? { version: inputVersion, prefix: firstChanged } : undefined,
+					)
+				: initialRows;
+		countHistoryWork(messages, "copiedRows", output.length);
+		inheritHistoryWork(messages, output);
+		return save(output, changed, unresolvedPaths);
 	}
 }
 

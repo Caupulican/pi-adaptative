@@ -11,19 +11,15 @@
  *
  *   node scripts/check-legacy-markers.mjs
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { readText, repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
+import { exportedDeclarations, readText } from "./lib/ratchet-files.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const sourceRoot = join(root, "packages/coding-agent/src");
 const baselinePath = join(root, "scripts/legacy-markers-baseline.json");
 const baseline = JSON.parse(readText(baselinePath));
 const listed = new Set(baseline.entries);
-
-const declaration =
-	/^export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\*?|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/;
 
 /** Doc block directly above line `index` (empty when there is none). */
 function docAbove(lines, index) {
@@ -36,17 +32,9 @@ function docAbove(lines, index) {
 
 /** Every exported declaration in scope, keyed `path#name`, with whether it carries @deprecated. */
 const scoped = new Map();
-for (const path of walkTypeScriptFiles(sourceRoot)) {
-	const lines = readFileSync(path, "utf8").split("\n");
-	const key = repoRelative(root, path);
-	lines.forEach((line, index) => {
-		const match = line.match(declaration);
-		if (!match) return;
-		const name = match[1];
-		const doc = docAbove(lines, index).join("\n");
-		if (!/legacy/i.test(name) && !/\blegacy\b/i.test(doc)) return;
-		scoped.set(`${key}#${name}`, /@deprecated\b/.test(doc));
-	});
+for (const { name, path, lines, index } of exportedDeclarations(root, sourceRoot)) {
+	const doc = docAbove(lines, index).join("\n");
+	if (/legacy/i.test(name) || /\blegacy\b/i.test(doc)) scoped.set(`${path}#${name}`, /@deprecated\b/.test(doc));
 }
 
 const failures = [];

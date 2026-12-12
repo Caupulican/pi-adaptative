@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { Text } from "@caupulican/pi-tui";
+import { getAgentDir } from "../../config.ts";
 import { requestedBackgroundForms } from "../../kernel/tool-call-arguments.ts";
 import type { AgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
 import {
@@ -15,9 +16,11 @@ import { readScopeRefusal, sessionReadScope } from "../autonomy/session-read-sco
 import { composeExecutionEnvironment, type ExecutionEnvironment } from "../execution-environment.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { withoutHarnessLaunchEnv } from "../harness-environment.ts";
+import { interfaceText } from "../language/interface-text.ts";
 import { awaitPreflight } from "../preflight.ts";
 import { MAX_SCRIPT_STAKES_FILE_BYTES, type ScriptStakes, scriptStakesOf } from "../proof/proof-stakes.ts";
 import { ensurePythonRuntime, type PythonRuntimeOutcome } from "../python-runtime.ts";
+import { clampPositiveInteger } from "../util/bounded-value.ts";
 import { isMissingPathError } from "../util/filesystem-errors.ts";
 import {
 	FILE_ENCODING_RECOVERY_TARGET_KIND,
@@ -26,6 +29,7 @@ import {
 } from "./file-failure-recovery.ts";
 import { releaseExclusiveHold, withExclusiveMutationBarrier } from "./file-mutation-queue.ts";
 import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
+import { loadToolOutputReducers, outputReductionEnabled } from "./output-reducers.ts";
 import {
 	createReductionProjector,
 	formatOutputReductionNotice,
@@ -34,23 +38,7 @@ import {
 	resolveOutputReductionLevel,
 } from "./output-reduction.ts";
 import type { OutputReductionDetails } from "./output-reduction-types.ts";
-import { createShellOutputDecoder } from "./shell-output-decoder.ts";
-import {
-	boundShellOutputProjection,
-	type ShellOutputProjectorLike,
-	settleShellOutputProjection,
-	shellOutputProjectionRequiresRaw,
-} from "./shell-output-projection.ts";
-import "./output-reducers.ts";
-import { getAgentDir } from "../../config.ts";
-import { interfaceText } from "../language/interface-text.ts";
-import { BUNDLED_OUTPUT_RULES } from "./output-rules.bundled.ts";
-import {
-	compileOutputRulesDocument,
-	createRuleOutputReducer,
-	loadOutputRules,
-	OUTPUT_RULES_FILE_NAME,
-} from "./output-rules.ts";
+import { compileOutputRulesDocument, OUTPUT_RULES_FILE_NAME } from "./output-rules.ts";
 import {
 	DEFAULT_PYTHON_TIMEOUT_SECONDS,
 	MAX_PYTHON_OUTPUT_BYTES,
@@ -60,6 +48,13 @@ import {
 	type PythonToolDetails,
 	pythonSchema,
 } from "./schemas/python.ts";
+import { createShellOutputDecoder } from "./shell-output-decoder.ts";
+import {
+	boundShellOutputProjection,
+	type ShellOutputProjectorLike,
+	settleShellOutputProjection,
+	shellOutputProjectionRequiresRaw,
+} from "./shell-output-projection.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const MIN_PYTHON_OUTPUT_BYTES = 1_000;
@@ -115,15 +110,10 @@ async function inspectPythonPath(
 		throw new Error(`${kind} is not a ${kind === "cwd" ? "directory" : "file"}: ${path}`);
 }
 
-function clampInteger(value: number | undefined, fallback: number, minimum: number, maximum: number): number {
-	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
-	return Math.max(minimum, Math.min(maximum, Math.trunc(value)));
-}
-
 /** As for bash: a background run blocks nothing, so without an explicit timeout it gets the ceiling. */
 function resolvePythonTimeoutMs(timeoutSeconds: number | undefined, background = false): number {
 	const fallback = background ? MAX_PYTHON_TIMEOUT_SECONDS : DEFAULT_PYTHON_TIMEOUT_SECONDS;
-	return clampInteger(timeoutSeconds, fallback, 1, MAX_PYTHON_TIMEOUT_SECONDS) * 1000;
+	return clampPositiveInteger(timeoutSeconds, fallback, 1, MAX_PYTHON_TIMEOUT_SECONDS) * 1000;
 }
 
 function createLocalPythonOperations(): PythonOperations {
@@ -272,7 +262,7 @@ export function createPythonToolDefinition(
 		options.failureRecoveryAuthority,
 	);
 	// Output reduction: on unless the operator turned it off (settings or PI_TOOL_FILTER_DISABLED=1).
-	const reductionEnabled = options.outputReduction?.enabled !== false && process.env.PI_TOOL_FILTER_DISABLED !== "1";
+	const reductionEnabled = outputReductionEnabled(options.outputReduction);
 	const reductionLevel = () => resolveOutputReductionLevel(options.outputReduction?.level);
 	return {
 		name: "python",
@@ -327,18 +317,7 @@ export function createPythonToolDefinition(
 						}
 					}, signal);
 					signal?.throwIfAborted();
-					reductionOptions = {
-						extraReducers: [
-							createRuleOutputReducer(
-								loadOutputRules({
-									projectRules,
-									agentDir: options.outputReduction?.agentDir ?? getAgentDir(),
-									extraFiles: options.outputReduction?.rulesFiles,
-									bundled: BUNDLED_OUTPUT_RULES,
-								}),
-							),
-						],
-					};
+					reductionOptions = loadToolOutputReducers(projectRules, options.outputReduction);
 				}
 				const runtime = await awaitPreflight(resolveRuntime, signal);
 				signal?.throwIfAborted();
@@ -354,7 +333,7 @@ export function createPythonToolDefinition(
 				};
 				const args = input.args ? [...input.args] : [];
 				const timeoutMs = resolvePythonTimeoutMs(input.timeoutSeconds, input.background === true);
-				const maxOutputBytes = clampInteger(
+				const maxOutputBytes = clampPositiveInteger(
 					input.maxOutputBytes,
 					50 * 1024,
 					MIN_PYTHON_OUTPUT_BYTES,

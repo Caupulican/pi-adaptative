@@ -68,7 +68,7 @@
 			"transport": "provider.send(",
 			"enclosing": ["dispatchTargets"],
 			"count": 1,
-			"reason": "owner push: the push's key is written to the channel journal before the send (a crash loses a push rather than sending it twice), and a failed send is warned, not retried"
+			"reason": "owner push: the channel journal records the push key before sending. Queued notices retry transient unsent targets with backoff and skip targets already delivered, ambiguous or permanently refused."
 		},
 		{
 			"file": "packages/coding-agent/src/core/channels/reply-parts.ts",

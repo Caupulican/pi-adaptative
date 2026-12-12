@@ -6,9 +6,9 @@
  * parent's, and every write path the child names must lie inside the parent's write roots (its envelope grant).
  */
 
-import { isAbsolute, relative } from "node:path";
-
+import { relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 import type {
 	OrchestrationDelegationLimits,
 	ResourcePointer,
@@ -96,10 +96,7 @@ export function childWriteRoots(contract: WorkerExecutionContract["worker"]): re
 
 /** Whether `path` is one of `roots` or lies beneath one (both absolute; compared by path segments, so `/a/bc` is not under `/a/b`). */
 export function pathWithinRoots(path: string, roots: readonly string[]): boolean {
-	return roots.some((root) => {
-		const inside = relative(root, path);
-		return inside === "" || (!inside.startsWith("..") && !isAbsolute(inside));
-	});
+	return roots.some((root) => isRelativeLabel(relative(root, path)));
 }
 
 /**

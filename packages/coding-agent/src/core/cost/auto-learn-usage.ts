@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Usage } from "@caupulican/pi-ai";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { validateProviderUsage } from "../orchestration/attempt-usage.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync, readFilePrefixSync } from "../util/bounded-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
@@ -22,9 +22,8 @@ export interface AutoLearnUsageSnapshot {
 
 export function assertAutoLearnUsageSourceCurrent(snapshot: AutoLearnUsageSnapshot): void {
 	if (
-		createHash("sha256")
-			.update(readBoundedTextFileSync(snapshot.sourceFile, MAX_SOURCE_BYTES, "Auto Learn child ledger"))
-			.digest("hex") !== snapshot.sourceDigest
+		sha256Hex(readBoundedTextFileSync(snapshot.sourceFile, MAX_SOURCE_BYTES, "Auto Learn child ledger")) !==
+		snapshot.sourceDigest
 	) {
 		throw new Error("Auto Learn child ledger changed during receipt delivery");
 	}
@@ -121,5 +120,5 @@ export function readAutoLearnUsageSnapshot(sessionDir: string, sessionId: string
 		aggregateCumulativeUsageFromSessionEntries(entries),
 		"Auto Learn cumulative usage",
 	);
-	return { usage, sourceFile, sourceDigest: createHash("sha256").update(text).digest("hex") };
+	return { usage, sourceFile, sourceDigest: sha256Hex(text) };
 }

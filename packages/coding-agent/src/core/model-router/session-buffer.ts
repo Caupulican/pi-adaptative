@@ -5,20 +5,10 @@ import {
 	SessionAppendCommittedError,
 	SessionAppendUncertainError,
 } from "../../kernel/session/session-append-receipt.ts";
-
-export type ModelRouterBufferedSessionMessage =
-	| {
-			kind: "message";
-			message: Message;
-			origin?: AgentMessageOrigin;
-	  }
-	| {
-			kind: "custom";
-			message: Extract<AgentMessage, { role: "custom" }>;
-	  };
+import type { SessionMessageBatchEntry } from "../../kernel/session/session-manager-types.ts";
 
 export type ModelRouterSessionBuffer = {
-	messages: ModelRouterBufferedSessionMessage[];
+	messages: SessionMessageBatchEntry[];
 	/** True after the complete routed turn has been accepted by the canonical session append owner. */
 	committed: boolean;
 	/** True after the prompt prefix was accepted; the storage receipt separately identifies physical durability. */
@@ -46,37 +36,18 @@ export function bufferModelRouterSessionCustomMessage(
 	buffer.messages.push({ kind: "custom", message });
 }
 
-export function flushModelRouterSessionBuffer(
-	buffer: ModelRouterSessionBuffer,
-	appendBatch: (entries: readonly ModelRouterBufferedSessionMessage[], attempt: symbol) => readonly string[],
-): Map<AgentMessage, string> {
-	return flushBufferedMessages(buffer, appendBatch, false);
-}
-
-/** Commit only the prompt prefix before provider transport; later assistant/tool messages remain buffered. */
-export function flushModelRouterSessionBufferPrefix(
-	buffer: ModelRouterSessionBuffer,
-	appendBatch: (entries: readonly ModelRouterBufferedSessionMessage[], attempt: symbol) => readonly string[],
-): Map<AgentMessage, string> {
-	return flushBufferedMessages(buffer, appendBatch, true);
-}
+export type RoutedCommitScope = "prefix" | "all";
 
 /** A publication can grow a suffix, with one commit owning the submitted prefix. */
 const publishingBuffers = new WeakSet<ModelRouterSessionBuffer>();
 
-type BufferPublication = Generator<
-	[readonly ModelRouterBufferedSessionMessage[], symbol],
-	Map<AgentMessage, string>,
-	readonly string[]
->;
+type PendingBatch = Promise<readonly string[]> | readonly string[];
+type Published = Map<AgentMessage, string>;
 
 export interface RoutedSessionAppendPort {
-	appendSessionMessageBatch(
-		entries: readonly ModelRouterBufferedSessionMessage[],
-		attempt?: symbol,
-	): readonly string[];
+	appendSessionMessageBatch(entries: readonly SessionMessageBatchEntry[], attempt?: symbol): readonly string[];
 	appendSessionMessageBatchAwaitable?(
-		entries: readonly ModelRouterBufferedSessionMessage[],
+		entries: readonly SessionMessageBatchEntry[],
 		attempt?: symbol,
 	): Promise<readonly string[]>;
 }
@@ -84,45 +55,38 @@ export interface RoutedSessionAppendPort {
 export async function flushModelRouterSessionBufferAwaitable(
 	buffer: ModelRouterSessionBuffer,
 	port: RoutedSessionAppendPort,
-): Promise<Map<AgentMessage, string>> {
-	const operation = bufferedPublication(buffer, false);
+): Promise<Published> {
+	const operation = bufferedPublication(buffer, port, "awaitable");
 	const prepared = operation.next();
 	if (prepared.done) return prepared.value;
 	let ids: readonly string[];
 	try {
-		ids = await (port.appendSessionMessageBatchAwaitable?.(...prepared.value) ??
-			port.appendSessionMessageBatch(...prepared.value));
+		ids = await prepared.value;
 	} catch (error) {
 		return finishBufferPublication(operation.throw(error));
 	}
 	return finishBufferPublication(operation.next(ids));
 }
 
-function flushBufferedMessages(
+export function flushModelRouterSessionBuffer(
 	buffer: ModelRouterSessionBuffer,
-	appendBatch: (entries: readonly ModelRouterBufferedSessionMessage[], attempt: symbol) => readonly string[],
-	prefixOnly: boolean,
-): Map<AgentMessage, string> {
-	const operation = bufferedPublication(buffer, prefixOnly);
-	const prepared = operation.next();
-	if (prepared.done) return prepared.value;
-	let ids: readonly string[];
-	try {
-		ids = appendBatch(...prepared.value);
-	} catch (error) {
-		return finishBufferPublication(operation.throw(error));
-	}
-	return finishBufferPublication(operation.next(ids));
+	port: RoutedSessionAppendPort,
+	scope: RoutedCommitScope,
+): Published {
+	return finishBufferPublication(bufferedPublication(buffer, port, scope).next());
 }
 
-function finishBufferPublication(
-	result: IteratorResult<unknown, Map<AgentMessage, string>>,
-): Map<AgentMessage, string> {
+function finishBufferPublication(result: IteratorResult<PendingBatch, Published>): Published {
 	if (!result.done) throw new Error("A routed session publication requested a second commit.");
 	return result.value;
 }
 
-function* bufferedPublication(buffer: ModelRouterSessionBuffer, prefixOnly: boolean): BufferPublication {
+function* bufferedPublication(
+	buffer: ModelRouterSessionBuffer,
+	port: RoutedSessionAppendPort,
+	scope: RoutedCommitScope | "awaitable",
+): Generator<PendingBatch, Published, readonly string[]> {
+	const prefixOnly = scope === "prefix";
 	if (buffer.uncertain) throw buffer.uncertain;
 	if (buffer.committed || (prefixOnly && buffer.prefixCommitted)) return new Map();
 	if (publishingBuffers.has(buffer)) throw new Error("A routed session buffer is already being published.");
@@ -135,7 +99,12 @@ function* bufferedPublication(buffer: ModelRouterSessionBuffer, prefixOnly: bool
 		let failure: SessionAppendCommittedError | undefined;
 		if (entries.length > 0) {
 			try {
-				ids = yield [entries, attempt];
+				if (scope === "awaitable") {
+					ids = yield port.appendSessionMessageBatchAwaitable?.(entries, attempt) ??
+						port.appendSessionMessageBatch(entries, attempt);
+				} else {
+					ids = port.appendSessionMessageBatch(entries, attempt);
+				}
 			} catch (error) {
 				if (
 					error instanceof SessionAppendUncertainError &&
@@ -189,10 +158,10 @@ function* bufferedPublication(buffer: ModelRouterSessionBuffer, prefixOnly: bool
 /** Retire exact descriptor occurrences after a confirmed or unresolved write, preserving later arrivals. */
 function removeSubmittedMessages(
 	buffer: ModelRouterSessionBuffer,
-	original: readonly ModelRouterBufferedSessionMessage[],
+	original: readonly SessionMessageBatchEntry[],
 ): boolean {
 	const prefixCurrent = original.every((entry, index) => buffer.messages[index] === entry);
-	const submitted = new Map<ModelRouterBufferedSessionMessage, number>();
+	const submitted = new Map<SessionMessageBatchEntry, number>();
 	for (const entry of original) submitted.set(entry, (submitted.get(entry) ?? 0) + 1);
 	buffer.messages = buffer.messages.filter((entry) => {
 		const remaining = submitted.get(entry) ?? 0;

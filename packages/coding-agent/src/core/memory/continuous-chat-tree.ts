@@ -43,13 +43,17 @@ export function continuousChatNodeFirstMessage(coordinate: ContinuousChatNodeCoo
 	return first;
 }
 
+/** Exclusive end of the messages covered by the node, including a leaf's own message. */
+export function continuousChatNodeEnd(coordinate: ContinuousChatNodeCoordinate): number {
+	return continuousChatNodeFirstMessage(coordinate) + continuousChatNodeMessageCount(coordinate.level);
+}
+
 /**
  * The context endpoint that orders deferred work: a leaf is its own message, a parent is the message after its range. Work
  * is built in endpoint order, a merge before a leaf at a tie. The scheduler's indexes spell the same expression in SQL.
  */
 export function continuousChatNodeContextEnd(coordinate: ContinuousChatNodeCoordinate): number {
-	const first = continuousChatNodeFirstMessage(coordinate);
-	return coordinate.level === 0 ? first : first + continuousChatNodeMessageCount(coordinate.level);
+	return coordinate.level === 0 ? continuousChatNodeFirstMessage(coordinate) : continuousChatNodeEnd(coordinate);
 }
 
 export function continuousChatNodeKey(coordinate: ContinuousChatNodeCoordinate): string {
@@ -70,16 +74,14 @@ export function continuousChatParentCoordinate(
 
 /** Model input for a message leaf. It is also the leaf itself when it already fits. */
 export function renderContinuousChatLeaf(record: ContinuousChatRecord): string {
-	const line = `${record.kind}: ${record.text}`;
 	return record.kind === "echo" && (record.toolClipping || record.toolOutput)
 		? `echo: [${continuousChatToolOutputLabel(record)}] ${continuousChatSummaryText(record)}`
-		: line;
+		: `${record.kind}: ${record.text}`;
 }
 
 export function createContinuousChatLeaf(record: ContinuousChatRecord, summary?: string): ContinuousChatTreeNode {
-	const source = renderContinuousChatLeaf(record);
-	const text = summary ?? source;
-	if (summary === undefined && Buffer.byteLength(source, "utf8") > CONTINUOUS_CHAT_NODE_MAX_BYTES) {
+	const text = summary ?? renderContinuousChatLeaf(record);
+	if (summary === undefined && Buffer.byteLength(text, "utf8") > CONTINUOUS_CHAT_NODE_MAX_BYTES) {
 		throw new RangeError("An overlong message leaf requires a summary.");
 	}
 	return createContinuousChatTreeNode({

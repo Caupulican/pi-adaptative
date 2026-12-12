@@ -3,12 +3,12 @@
  * of a routine, and the retirement of an ended routine with its terminal notice. The functions change the routine state they are
  * given; `persist` is the store's save.
  */
+
 import { isDeepStrictEqual } from "node:util";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import {
 	MAX_ROUTINE_COMMAND_ID_CHARS,
 	ROUTINE_JOURNAL_SHARE,
-	type RoutineCursor,
 	type RoutineOccurrence,
 	routineEnded,
 	routineOccurrenceId,
@@ -25,12 +25,14 @@ import {
 } from "../routines/routine-watch-edge.ts";
 import { WATCH_WAKE_SUMMARY } from "../routines/routine-watch-wake.ts";
 import {
-	createClaimedOccurrence,
-	createPendingOccurrence,
+	admitRoutineFiring,
+	createRoutineOccurrence,
 	type RoutineStoreState,
 	recordRetiredRoutine,
+	recordRoutineFiring,
 	routineHasJournalShare,
 	routineJournalHasRoom,
+	validRoutineLease,
 } from "./routine-occurrence-journal.ts";
 import { cancelUndispatchedRoutineOccurrences, withResult } from "./routine-result-writes.ts";
 import { assertRoutineRevision } from "./routine-revision.ts";
@@ -89,15 +91,14 @@ export function retireEndedRoutines(
 				journalFull = true;
 				continue;
 			}
-			const notice = createClaimedOccurrence(
+			const notice = createRoutineOccurrence(
 				state,
 				routine,
 				routineOccurrenceId(routine, trigger),
 				trigger,
-				ask.owner,
-				ask.leaseMs,
 				input.nowMs,
 				parentOrigin,
+				ask,
 			);
 			state.occurrences.set(
 				notice.occurrenceId,
@@ -152,10 +153,9 @@ export function observeWatch(
 			(occurrence.phase === "pending" || occurrence.phase === "claimed" || occurrence.result?.delivery === "pending")
 		)
 			return "held-busy";
-	const parentOrigin = routineReceiptOrigin(routine);
-	if (!parentOrigin || parentOrigin.sessionId !== input.parentSessionId) return "stale";
-	if (!routineJournalHasRoom(state, input.nowMs) || !routineHasJournalShare(state, routine.routineId, input.nowMs))
-		return "held-full";
+	const parentOrigin = admitRoutineFiring(state, routine, input.parentSessionId, input.nowMs);
+	if (!parentOrigin) return "stale";
+	if (typeof parentOrigin === "string") return "held-full";
 	const sequence = routine.cursor.fires + 1;
 	const trigger = { kind: "watch" as const, triggeredAt: input.nowMs, sequence, event: input.event };
 	const occurrenceId = routineOccurrenceId(routine, trigger);
@@ -166,23 +166,14 @@ export function observeWatch(
 		withResult(
 			state,
 			{
-				...createPendingOccurrence(state, routine, occurrenceId, trigger, input.nowMs, parentOrigin),
+				...createRoutineOccurrence(state, routine, occurrenceId, trigger, input.nowMs, parentOrigin),
 				phase: "terminal",
 			},
 			"succeeded",
 			WATCH_WAKE_SUMMARY,
 			parentOrigin.sessionId,
 		);
-	state.occurrences.set(occurrenceId, occurrence);
-	const cursor: RoutineCursor = {
-		...decision.cursor,
-		fires: sequence,
-		// A one-run routine is spent in the write that records its run, so no second edge can start it.
-		...(routine.schedule.stopAfterFirstRun ? { spent: true as const } : {}),
-	};
-	// The result's own write may have changed the routine (its failure streak ends): the firing builds on that record.
-	const written = state.routines.get(routine.routineId) ?? routine;
-	state.routines.set(routine.routineId, { ...withRoutineRunState(written, occurrence), cursor });
+	recordRoutineFiring(state, routine, occurrence, { ...decision.cursor, fires: sequence });
 	persist();
 	return "fired";
 }
@@ -201,20 +192,7 @@ export function claimManualRoutineOccurrence(
 	},
 	persist: () => void,
 ): RoutineOccurrence {
-	if (
-		!Number.isSafeInteger(input.nowMs) ||
-		input.nowMs < 0 ||
-		input.nowMs > 8_640_000_000_000_000 ||
-		!Number.isSafeInteger(input.leaseMs) ||
-		input.leaseMs <= 0 ||
-		!Number.isSafeInteger(input.nowMs + input.leaseMs) ||
-		input.nowMs + input.leaseMs > 8_640_000_000_000_000 ||
-		!input.owner ||
-		input.owner.trim() !== input.owner ||
-		input.owner.length > 256 ||
-		input.owner.includes("\0")
-	)
-		throw new Error("Routine manual claim requires a valid owner, clock and lease.");
+	if (!validRoutineLease(input)) throw new Error("Routine manual claim requires a valid owner, clock and lease.");
 	const routine = state.routines.get(input.routineId);
 	if (!routine) throw new Error("Routine does not exist.");
 	assertRoutineRevision(routine.revision, input.expectedRevision);
@@ -244,16 +222,7 @@ export function claimManualRoutineOccurrence(
 		throw new Error(
 			`Routine ${routine.routineId} already holds ${ROUTINE_JOURNAL_SHARE} unfinished, uncertain or undelivered runs; run it again once its results are delivered.`,
 		);
-	const occurrence = createClaimedOccurrence(
-		state,
-		routine,
-		id,
-		trigger,
-		input.owner,
-		input.leaseMs,
-		input.nowMs,
-		origin,
-	);
+	const occurrence = createRoutineOccurrence(state, routine, id, trigger, input.nowMs, origin, input);
 	state.occurrences.set(id, occurrence);
 	state.routines.set(routine.routineId, withRoutineRunState(routine, occurrence));
 	persist();

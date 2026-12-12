@@ -14,16 +14,13 @@ export function getParentPid(env: NodeJS.ProcessEnv = process.env): number | und
 }
 
 export function getParentSessionId(env: NodeJS.ProcessEnv = process.env): string | undefined {
-	const value = env[PI_PARENT_SESSION_ENV]?.trim();
-	return value && value.length > 0 ? value : undefined;
+	return env[PI_PARENT_SESSION_ENV]?.trim() || undefined;
 }
 
 export function getOrchestrationAgentId(env: NodeJS.ProcessEnv = process.env): string | undefined {
-	const value = env[PI_ORCHESTRATION_AGENT_ID_ENV]?.trim();
-	return value && value.length > 0 ? value : undefined;
+	return env[PI_ORCHESTRATION_AGENT_ID_ENV]?.trim() || undefined;
 }
 
 export function getProcessTaskRef(env: NodeJS.ProcessEnv = process.env): string | undefined {
-	const value = env[PI_TASK_REF_ENV]?.trim();
-	return value && value.length > 0 ? value : undefined;
+	return env[PI_TASK_REF_ENV]?.trim() || undefined;
 }

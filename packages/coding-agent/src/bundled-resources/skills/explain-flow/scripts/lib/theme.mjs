@@ -7,6 +7,8 @@
  * `text` and `dim` are on screen: a state colour appears only where something differs from rest.
  */
 
+import { isRecord } from "./read.mjs";
+
 export const MONO_STACK =
 	'"JetBrains Mono", "Fira Code", "IBM Plex Mono", "DejaVu Sans Mono", "Noto Sans Mono", Menlo, Consolas, monospace';
 
@@ -103,7 +105,7 @@ export function resolveTheme(input, problems) {
 		problems.push(`theme: no built-in theme "${input}" (built in: ${Object.keys(THEMES).join(", ")})`);
 		return fallback;
 	}
-	if (typeof input !== "object" || input === null || Array.isArray(input)) {
+	if (!isRecord(input)) {
 		problems.push("theme: must be a built-in name or an object of colour roles");
 		return fallback;
 	}

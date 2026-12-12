@@ -1,62 +1,46 @@
-import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { TSchema } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import { isSessionAppendAnchorCurrent } from "../session-snapshot.ts";
 import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
-import { captureCandidateSnapshot, captureCandidateSnapshotAsync } from "./candidate-snapshot.ts";
+import {
+	captureCandidateSnapshot,
+	captureCandidateSnapshotAsync,
+	findCandidateRepository,
+} from "./candidate-snapshot.ts";
 import type { StageExecutionScopeSource } from "./controller.ts";
 import type { VerificationCoordinator, VerificationHost } from "./verification-coordinator.ts";
 import { createSessionVerificationStorage } from "./verification-session-storage.ts";
-
-type CandidateLocation = { kind: "repository"; root: string } | { kind: "outcome"; cwd: string };
-
-/** The git worktree root above `cwd`, or `cwd` itself when none contains it. Reads only a few directory entries. */
-function locateCandidate(cwd: string): CandidateLocation {
-	let root = cwd;
-	while (
-		!(
-			existsSync(join(root, ".git")) &&
-			(statSync(join(root, ".git")).isFile() || existsSync(join(root, ".git", "HEAD")))
-		)
-	) {
-		const parent = dirname(root);
-		if (parent === root) return { kind: "outcome", cwd };
-		root = parent;
-	}
-	return { kind: "repository", root };
-}
-
-function outcomeCandidate(sessionId: string, cwd: string): { id: string; scope: string; kind: "outcome" } {
-	const identity = createHash("sha256")
-		.update(JSON.stringify([sessionId, cwd]))
-		.digest("hex");
-	return { id: `outcome:${identity}`, scope: cwd, kind: "outcome" };
-}
 
 /** Infrastructure adapter: the active branch journal and actual worktree own identity. */
 export function createSessionVerificationHost(
 	getManager: () => SessionManager,
 	getCwd: () => string,
 ): VerificationHost {
+	const getReceiverId = () => getManager().getSessionId();
+	const locateCandidate = (operationCwd?: string) => {
+		const cwd = operationCwd ? resolve(getCwd(), operationCwd) : getCwd();
+		const root = findCandidateRepository(cwd);
+		return root
+			? { kind: "repository" as const, scope: root }
+			: { id: `outcome:${sha256Json([getReceiverId(), cwd])}`, scope: cwd, kind: "outcome" as const };
+	};
 	return {
 		storage: createSessionVerificationStorage(getManager),
-		getReceiverId: () => getManager().getSessionId(),
+		getReceiverId,
 		getCandidate: (operationCwd) => {
-			const where = locateCandidate(operationCwd ? resolve(getCwd(), operationCwd) : getCwd());
-			return where.kind === "outcome"
-				? outcomeCandidate(getManager().getSessionId(), where.cwd)
-				: { id: captureCandidateSnapshot(where.root).digest, scope: where.root, kind: "repository" };
+			const where = locateCandidate(operationCwd);
+			return where.kind === "outcome" ? where : { id: captureCandidateSnapshot(where.scope).digest, ...where };
 		},
 		captureCandidate: async (operationCwd) => {
-			const where = locateCandidate(operationCwd ? resolve(getCwd(), operationCwd) : getCwd());
+			const where = locateCandidate(operationCwd);
 			return where.kind === "outcome"
-				? outcomeCandidate(getManager().getSessionId(), where.cwd)
-				: { id: (await captureCandidateSnapshotAsync(where.root)).digest, scope: where.root, kind: "repository" };
+				? where
+				: { id: (await captureCandidateSnapshotAsync(where.scope)).digest, ...where };
 		},
 		captureFence: () => {
 			const manager = getManager();

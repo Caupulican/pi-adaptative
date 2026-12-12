@@ -3,7 +3,7 @@
  * (`background-tool-task-controller.ts` + `background-tool-task-persistence.ts`).
  */
 
-import { defineModel, type ModelAction, replaceModelStep } from "../kernel/machine-model.ts";
+import { defineModel, type ModelAction, replaceModelStep, withoutModelSteps } from "../kernel/machine-model.ts";
 
 export type TaskStatus = "none" | "running" | "completed" | "failed" | "canceled";
 export type TerminalDeliveryState = "none" | "pending" | "delivered";
@@ -307,10 +307,7 @@ export const backgroundToolTaskModel = defineModel<BackgroundTaskModelState>({
 					lateSettledPastShutdown: true,
 				}),
 			}),
-		dropResumeRestore: (spec) => ({
-			...spec,
-			actions: spec.actions.filter((step) => step.name !== restoreAfterCrashStep.name),
-		}),
+		dropResumeRestore: (spec) => withoutModelSteps(spec, restoreAfterCrashStep.name),
 	},
 	machine: {
 		states: (s) =>

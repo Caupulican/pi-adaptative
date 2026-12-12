@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
+import { getPendingReloadBlockers, getReloadCoordinationDir } from "../src/core/reload-blockers.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 
@@ -49,5 +50,50 @@ it("disposes an unpublished reload candidate while the last good extension remai
 	} finally {
 		await loader.dispose();
 		rmSync(root, { force: true, recursive: true });
+	}
+});
+
+it("counts a live peer once across registries and keeps active and coordinator expiry separate", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "pi-reload-blockers-"));
+	try {
+		const dir = getReloadCoordinationDir(agentDir);
+		const peer = { pid: 11, active: true, updatedAt: 90, sessionId: "peer" };
+		const excluded = {
+			self: { ...peer, pid: 99 },
+			learn: { ...peer, sessionId: "auto-learn-work" },
+			dead: { ...peer, pid: 12 },
+		};
+		writeFileSync(
+			join(dir, "active-turns.json"),
+			JSON.stringify({ sessions: { peer, ...excluded, old: { ...peer, updatedAt: 89 } } }),
+		);
+		writeFileSync(
+			join(dir, "auto-reload-state.json"),
+			JSON.stringify({
+				changes: {
+					stale: { firstSeenAt: 79, reason: "stale", sessions: { other: peer } },
+					fresh: {
+						firstSeenAt: 80,
+						reason: "reload",
+						sessions: { peer, ...excluded, done: { ...peer, reloadedAt: 0 }, idle: { pid: 11, active: false } },
+					},
+				},
+			}),
+		);
+		const result = getPendingReloadBlockers({
+			agentDir,
+			now: 100,
+			activeTurnTtlMs: 10,
+			coordinatorTtlMs: 20,
+			ownPid: 99,
+			isProcessAlive: (pid) => pid !== 12,
+		});
+		expect(result.reason).toBe("reload");
+		expect(result.blockers.map(({ key, source }) => [key, source])).toEqual([
+			["idle", "coordinator"],
+			["peer", "active-turn"],
+		]);
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
 	}
 });

@@ -1,3 +1,6 @@
+import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import {
 	accumulateCurrentSessionCostsFromEntries,
@@ -5,13 +8,20 @@ import {
 	createCurrentSessionCostAccumulator,
 	projectPendingSemanticCost,
 } from "../src/core/cost/cost-summary.ts";
-import { aggregateDailyUsageFromEntries, formatDailyUsageBreakdown } from "../src/core/cost/daily-usage.ts";
+import {
+	aggregateDailyUsageAsync,
+	aggregateDailyUsageFromEntries,
+	formatDailyUsageBreakdown,
+} from "../src/core/cost/daily-usage.ts";
+import { aggregateCumulativeUsageFromSessionEntries } from "../src/core/cost/session-usage.ts";
 import { computeSessionTaskAndModelMetrics } from "../src/core/cost/task-cost-metrics.ts";
 import { USAGE_RECEIPT_CUSTOM_TYPE } from "../src/core/cost/usage-receipt.ts";
 import {
+	BOT_SESSION_USAGE_LABEL,
 	resolveEffectiveEntryCost,
 	SEMANTIC_USAGE_CUSTOM_TYPE,
 	type SemanticUsageReport,
+	SPAWNED_USAGE_CUSTOM_TYPE,
 } from "../src/core/cost/usage-records.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
 import { createEmptyUsage } from "../src/kernel/usage.ts";
@@ -58,6 +68,93 @@ function semantic(id: string, cost: number, priced = false): SessionEntry {
 		},
 	};
 }
+
+async function expectDailyParity(entries: SessionEntry[], pending: SemanticUsageReport[]) {
+	const directory = await mkdtemp(join(tmpdir(), "daily-usage-"));
+	try {
+		const live = { filePath: join(directory, "live.jsonl"), entries };
+		const expected = aggregateDailyUsageFromEntries(entries, window, pending);
+		const scan = () => aggregateDailyUsageAsync(directory, false, window, live, pending);
+		expect(await scan()).toEqual(expected);
+		await writeFile(live.filePath, "");
+		const recorded = new Date(window.startMs);
+		await utimes(live.filePath, recorded, recorded);
+		expect(await scan()).toEqual(expected);
+		return expected;
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+}
+
+it("counts a live pending receipt once before and after its file and canonical record appear", async () => {
+	const entry = semantic("pending", 2) as Extract<SessionEntry, { type: "custom" }>;
+	const start = { ...(entry.data as SemanticUsageReport), responseTimestamp: entry.timestamp };
+	const end = { ...start, reportId: "next-day", responseTimestamp: new Date(window.endMs).toISOString() };
+	for (const entries of [[], [entry]]) {
+		expect(await expectDailyParity(entries, [start, start, end])).toMatchObject({
+			sessions: 1,
+			ownCost: 2,
+			totalTokens: 10,
+		});
+	}
+	expect(await expectDailyParity([semantic("earlier", 3)], [start])).toMatchObject({ sessions: 1, ownCost: 5 });
+});
+
+it("counts bot overlap and replay once across cost readers while keeping history in its own id namespace", async () => {
+	const entry = semantic("job", 2) as Extract<SessionEntry, { type: "custom" }>;
+	const report = { ...(entry.data as SemanticUsageReport), route: "history_summary" as const };
+	const receipt = {
+		...entry,
+		id: "receipt",
+		customType: USAGE_RECEIPT_CUSTOM_TYPE,
+		data: { reportId: "job", label: "remote", costUsd: 1 },
+	};
+	const worker = { ...entry, id: "worker", customType: SPAWNED_USAGE_CUSTOM_TYPE };
+	const cumulative = (n: number) => {
+		const usage = createEmptyUsage();
+		usage.input = usage.totalTokens = usage.cost.input = usage.cost.total = n;
+		return usage;
+	};
+	const range = (from: number, through: number) => ({
+		...worker,
+		id: `range-${from}`,
+		data: {
+			reportId: "job",
+			label: BOT_SESSION_USAGE_LABEL,
+			sourceSessionId: "bot",
+			usage: cumulative(through - from),
+			from: cumulative(from),
+			through: cumulative(through),
+		},
+	});
+	const entries = [receipt, worker, range(0, 3), range(1, 5), { ...entry, data: report }, { ...entry, id: "retry" }];
+	const totals = accumulateCurrentSessionCostsFromEntries(createCurrentSessionCostAccumulator(), entries.slice(0, 3));
+	accumulateCurrentSessionCostsFromEntries(totals, entries.slice(3));
+	expect(projectPendingSemanticCost(totals, [report])).toMatchObject({
+		currentCost: 8,
+		subagentCost: 8,
+		subagentReports: 4,
+		historySummaryCost: 2,
+		historySummaryReports: 1,
+	});
+	expect(aggregateCumulativeUsageFromSessionEntries(entries).cost.total).toBe(8);
+	const metrics = computeSessionTaskAndModelMetrics({ entries });
+	expect(metrics.unassignedCostUsd).toBe(8);
+	expect(metrics.models.find((row) => row.role === "icm")).toMatchObject({ calls: 1, costUsd: 2 });
+	expect(metrics.systemOneReports).toBe(0);
+
+	// The earlier day owns the first three units, even when read after today's overlapping range.
+	const yesterday = { ...range(0, 3), timestamp: new Date(window.startMs - 1).toISOString() };
+	expect(
+		await expectDailyParity([range(1, 5), yesterday], [{ ...report, responseTimestamp: entry.timestamp }]),
+	).toMatchObject({
+		sessions: 1,
+		spawnedCost: 4,
+		historySummaryCost: 2,
+		reports: 2,
+		totalTokens: 12,
+	});
+});
 
 it("extends direct token totals on append and counts a replayed maintenance charge only once", () => {
 	const usage = { ...createEmptyUsage(), input: 4, output: 3, totalTokens: 7 };

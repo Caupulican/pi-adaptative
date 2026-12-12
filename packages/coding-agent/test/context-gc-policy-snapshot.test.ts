@@ -28,6 +28,7 @@ import { createCustomMessage } from "../src/kernel/messages.ts";
 import { parentInputMessage, parentInputMetadataOfMessage } from "../src/kernel/session/parent-input-ledger.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { SettledSessionPayloadReleaser } from "../src/kernel/session/session-payload-retention.ts";
+import { isTransientRecordPacked } from "../src/kernel/transient-records.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 
 function record(
@@ -85,6 +86,8 @@ it("preserves a digest-bound wake when a later event uses the same custom type",
 	expect(request.messages[0]).toBe(first);
 	expect(request.messages[1]).toBe(later);
 	expect(request.messages[2]).not.toBe(olderRecord);
+	expect(request.messages[2]).toMatchObject({ role: "custom", customType: "context", content: expect.any(String) });
+	expect(isTransientRecordPacked((request.messages[2] as typeof olderRecord).details)).toBe(true);
 	expect(request.messages[3]).toBe(latestRecord);
 	const summarized = packSupersededHostRecords(messages);
 	expect(summarized[0]).toBe(first);
@@ -111,6 +114,12 @@ it("keeps a digest-bound parent delivery out of semantic page packing", () => {
 	});
 	expect(gc.messages[0]).toBe(input);
 	expect(gc.messages[1]).not.toBe(page);
+	expect(gc.messages[1]).toMatchObject({
+		role: "custom",
+		customType: "memory-context",
+		content: [{ type: "text", text: expect.any(String) }],
+	});
+	expect(isTransientRecordPacked((gc.messages[1] as typeof input).details)).toBe(true);
 	expect(gc.report.records[0]).toMatchObject({ reason: "stale-semantic-memory", messageIndex: 1 });
 });
 

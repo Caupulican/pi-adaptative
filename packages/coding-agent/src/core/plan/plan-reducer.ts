@@ -13,20 +13,21 @@ import {
 } from "../orchestration/task-runtime-state.ts";
 import { currentTaskOf, successorOf } from "../orchestration/task-successor.ts";
 import {
+	holdFromValue,
+	joinSettlementFromValue,
 	planClosedFromValue,
 	planClosureOf,
-	planJoinSettledFromValue,
-	planNodeHeldFromValue,
-	planNodeReleasedFromValue,
-	planNodeSettledFromValue,
 	planRecordFromValue,
+	planStepFromValue,
+	releaseFromValue,
+	settlementFromValue,
 } from "./plan-codec.ts";
 import {
 	isPlanFromNewerBuild,
 	isPlanLostToOlderBuild,
+	nextPlanJoinNumber,
 	PLAN_LIMITS,
 	type PlanNodeRuntime,
-	type PlanRecord,
 	type PlanRetiredTask,
 	type PlanRuntimeState,
 	planTopologicalOrder,
@@ -60,17 +61,6 @@ function activePlan(plans: Record<string, PlanRuntimeState>, planId: string, eve
 		refuse(`${event.type} reached plan '${planId}', which this build keeps by its identity.`);
 	if (plan.closed) refuse(`${event.type} arrived after plan '${planId}' closed.`);
 	return { plan, record: plan.record };
-}
-
-function nodeOf(plan: PlanRuntimeState, record: PlanRecord, nodeId: string, type: string) {
-	const spec = record.nodes.find((node) => node.id === nodeId);
-	const runtime = plan.nodes[nodeId];
-	if (!spec || !runtime) return refuse(`${type} names step '${nodeId}' that plan '${record.planId}' does not run.`);
-	return { spec, runtime };
-}
-
-function withNode(plan: PlanRuntimeState, nodeId: string, runtime: PlanNodeRuntime): PlanRuntimeState {
-	return { ...plan, nodes: { ...plan.nodes, [nodeId]: runtime } };
 }
 
 function retire(retired: PlanRetiredTask[], entry: PlanRetiredTask): void {
@@ -193,103 +183,54 @@ export function reducePlanEvent(
 	event: OrchestrationEvent,
 ): void {
 	if (routeKeptPlanEvent(plans, event)) return;
-	const at = event.occurredAt;
-	switch (event.type) {
-		case "plan.recorded":
-			recordPlan(plans, event);
-			return;
+	const { type } = event;
+	if (type === "plan.recorded") {
+		recordPlan(plans, event);
+		return;
+	}
+	if (type === "plan.closed") {
+		const { planId, closed } = planClosedFromValue(event);
+		const { plan } = activePlan(plans, planId, event);
+		plans[planId] = { ...plan, closed };
+		pruneClosedFanouts(plans);
+		return;
+	}
+	const { planId, nodeId, fields, at } = planStepFromValue(event);
+	const { plan, record } = activePlan(plans, planId, event);
+	const spec = record.nodes.find((node) => node.id === nodeId);
+	const runtime = plan.nodes[nodeId];
+	if (!spec || !runtime) refuse(`${type} names step '${nodeId}' that plan '${planId}' does not run.`);
+	let next: PlanNodeRuntime;
+	switch (type) {
 		case "plan.node_released": {
-			const payload = planNodeReleasedFromValue(event.payload, event.type);
-			const found = activePlan(plans, payload.planId, event);
-			const { runtime } = nodeOf(found.plan, found.record, payload.nodeId, event.type);
-			if (runtime.since !== payload.version)
-				refuse(`Step '${payload.nodeId}' is released for a version it does not run.`);
-			if (runtime.release) refuse(`Step '${payload.nodeId}' version ${payload.version} was released twice.`);
-			if (!tasks[payload.taskId]) refuse(`Step '${payload.nodeId}' is bound to unknown task '${payload.taskId}'.`);
-			const { taskId, placement, exit, version } = payload;
-			plans[payload.planId] = withNode(found.plan, payload.nodeId, {
-				...runtime,
-				release: { version, taskId, placement, exit, releasedAt: at },
-			});
-			return;
+			const release = releaseFromValue(fields, type, at);
+			if (runtime.since !== release.version) refuse(`Step '${nodeId}' is released for a version it does not run.`);
+			if (runtime.release) refuse(`Step '${nodeId}' version ${release.version} was released twice.`);
+			if (!tasks[release.taskId]) refuse(`Step '${nodeId}' is bound to unknown task '${release.taskId}'.`);
+			next = { ...runtime, release };
+			break;
 		}
 		case "plan.node_settled": {
-			const payload = planNodeSettledFromValue(event.payload, event.type);
-			const found = activePlan(plans, payload.planId, event);
-			const { runtime } = nodeOf(found.plan, found.record, payload.nodeId, event.type);
+			const settled = settlementFromValue(fields, type, at);
 			const outcome = runtime.release ? tasks[currentTaskOf({ tasks }, runtime.release.taskId)]?.outcome : undefined;
-			if (!outcome)
-				throw new DurableTaskRuntimeError(`Step '${payload.nodeId}' settled without a recorded outcome.`);
-			if (!isOutcomeFromNewerBuild(outcome) && outcome.generation < payload.generation) {
-				refuse(`Step '${payload.nodeId}' settled on an outcome its task never recorded.`);
-			}
+			if (!outcome) refuse(`Step '${nodeId}' settled without a recorded outcome.`);
+			if (!isOutcomeFromNewerBuild(outcome) && outcome.generation < settled.generation)
+				refuse(`Step '${nodeId}' settled on an outcome its task never recorded.`);
 			const { held: _held, ...rest } = runtime;
-			plans[payload.planId] = withNode(found.plan, payload.nodeId, {
-				...rest,
-				settled: {
-					outcomeId: payload.outcomeId,
-					generation: payload.generation,
-					settledAt: at,
-					...(payload.stakes !== undefined ? { stakes: payload.stakes } : {}),
-				},
-			});
-			return;
+			next = { ...rest, settled };
+			break;
 		}
-		case "plan.node_held": {
-			const payload = planNodeHeldFromValue(event.payload, event.type);
-			const found = activePlan(plans, payload.planId, event);
-			const { runtime } = nodeOf(found.plan, found.record, payload.nodeId, event.type);
-			const { reason, detail, generation } = payload;
-			plans[payload.planId] = withNode(found.plan, payload.nodeId, {
-				...runtime,
-				held: { reason, detail, generation, heldAt: at },
-			});
-			return;
-		}
-		case "plan.join_settled": {
-			const payload = planJoinSettledFromValue(event.payload, event.type);
-			const found = activePlan(plans, payload.planId, event);
-			const { spec, runtime } = nodeOf(found.plan, found.record, payload.nodeId, event.type);
-			if (spec.kind === "work") refuse(`Step '${payload.nodeId}' is not a join.`);
-			plans[payload.planId] = withNode(found.plan, payload.nodeId, {
-				...runtime,
-				join: {
-					outcome: payload.outcome,
-					artifact: payload.artifact,
-					n: (runtime.join?.n ?? 0) + 1,
-					settledAt: at,
-					...(payload.stakes !== undefined ? { stakes: payload.stakes } : {}),
-				},
-			});
-			return;
-		}
-		case "plan.closed": {
-			const payload = planClosedFromValue(event.payload, event.type);
-			const { plan } = activePlan(plans, payload.planId, event);
-			plans[payload.planId] = {
-				...plan,
-				closed: { status: payload.status, reason: payload.reason, closedAt: at },
-			};
-			// A closing fan-out group can take the closed count past its bound; the bound holds at every close.
-			pruneClosedFanouts(plans);
-			return;
-		}
+		case "plan.node_held":
+			next = { ...runtime, held: holdFromValue(fields, type, at) };
+			break;
+		case "plan.join_settled":
+			if (spec.kind === "work") refuse(`Step '${nodeId}' is not a join.`);
+			next = { ...runtime, join: joinSettlementFromValue(fields, type, { at, n: nextPlanJoinNumber(runtime) }) };
+			break;
 		default:
-			refuse(`Event '${event.type}' is not a plan event.`);
+			refuse(`Event '${type}' is not a plan event.`);
 	}
-}
-
-/**
- * The idempotency key of a step's settlement, hold or join settlement. It names the step's spec version: a step a revise
- * restated runs on a new task, whose outcome generation starts again at 1, and its join's sequence starts again at 1, so
- * without the version the restated step's first settlement would read as a replay of the earlier version's and be dropped.
- */
-export function planStepEventKey(
-	plans: Readonly<Record<string, PlanRuntimeState>>,
-	step: { readonly planId: string; readonly nodeId: string },
-	event: string,
-): string {
-	return `plan:${step.planId}:${step.nodeId}:v${plans[step.planId]?.nodes[step.nodeId]?.since ?? 0}:${event}`;
+	plans[planId] = { ...plan, nodes: { ...plan.nodes, [nodeId]: next } };
 }
 
 /**

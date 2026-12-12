@@ -56,23 +56,11 @@ function isSubscriptionLogin(account: AuthenticatedAccount): boolean {
 	return account.auth === "subscription" || account.auth === "oauth";
 }
 
-function storedOAuthCredentialForToken(
-	registry: UsageOverviewRegistry,
-	provider: string,
-	accessToken: string | undefined,
-): OAuthCredential {
-	const credential = registry.authStorage.get(provider);
-	if (!accessToken || credential?.type !== "oauth" || credential.access !== accessToken) {
-		throw new AccountCredentialsUnavailableError();
-	}
-	return credential;
-}
-
-export function createOpenAICodexUsageAdapter(fetchImpl?: typeof fetch): AccountUsageAdapter {
+function createOpenAICodexUsageAdapter(fetchImpl?: typeof fetch): AccountUsageAdapter {
 	return {
 		provider: OPENAI_CODEX_PROVIDER,
 		request(account, registry) {
-			if (!isSubscriptionLogin(account)) return undefined;
+			if (account.provider !== OPENAI_CODEX_PROVIDER || !isSubscriptionLogin(account)) return undefined;
 			const model = registry.getAll().find((candidate) => candidate.provider === OPENAI_CODEX_PROVIDER);
 			return {
 				account,
@@ -95,142 +83,95 @@ export function createOpenAICodexUsageAdapter(fetchImpl?: typeof fetch): Account
 	};
 }
 
-export function createAnthropicUsageAdapter(fetchImpl?: typeof fetch): AccountUsageAdapter {
-	return {
-		provider: ANTHROPIC_PROVIDER,
-		request(account, registry) {
-			if (!isSubscriptionLogin(account)) return undefined;
-			return {
-				account,
-				run: async (signal, isCurrent) => {
-					const accessToken = await registry.getApiKeyForProvider(ANTHROPIC_PROVIDER);
-					if (!isCurrent()) return undefined;
-					const credential = storedOAuthCredentialForToken(registry, ANTHROPIC_PROVIDER, accessToken);
-					return anthropicUsageSnapshot(
-						await getAnthropicOAuthUsage({
-							accessToken: credential.access,
-							signal,
-							...(fetchImpl ? { fetch: fetchImpl } : {}),
-						}),
-					);
-				},
-			};
-		},
-	};
-}
+type UsageReading = ReturnType<AccountUsageRequest["run"]>;
 
-export function createAntigravityUsageAdapter(fetchImpl?: typeof fetch): AccountUsageAdapter {
-	return {
-		provider: ANTIGRAVITY_PROVIDER,
-		request(account, registry) {
-			if (!isSubscriptionLogin(account)) return undefined;
-			return {
-				account,
-				run: async (signal, isCurrent) => {
-					const accessToken = await registry.getApiKeyForProvider(ANTIGRAVITY_PROVIDER);
-					if (!isCurrent()) return undefined;
-					const credential = storedOAuthCredentialForToken(registry, ANTIGRAVITY_PROVIDER, accessToken);
-					return antigravityUsageSnapshot(
-						await getAntigravityAccountUsage({
-							accessToken: credential.access,
-							projectId: antigravityCredentialProjectId(credential),
-							signal,
-							...(fetchImpl ? { fetch: fetchImpl } : {}),
-						}),
-					);
-				},
-			};
-		},
-	};
-}
+export function createDefaultAccountUsageAdapters(fetchImpl?: typeof fetch): AccountUsageAdapter[] {
+	const transport = fetchImpl ? { fetch: fetchImpl } : {};
 
-export function createCommandCodeUsageAdapter(fetchImpl?: typeof fetch): AccountUsageAdapter {
-	return {
-		provider: COMMAND_CODE_PROVIDER,
+	const apiKeyAdapter = (
+		provider: string,
+		read: (apiKey: string, options: { baseUrl?: string; signal: AbortSignal; fetch?: typeof fetch }) => UsageReading,
+	): AccountUsageAdapter => ({
+		provider,
 		request(account, registry) {
-			const model = registry.getAll().find((candidate) => candidate.provider === COMMAND_CODE_PROVIDER);
+			if (account.provider !== provider) return undefined;
+			const model = registry.getAll().find((candidate) => candidate.provider === provider);
 			return {
 				account,
-				run: async (signal, isCurrent) => {
+				async run(signal, isCurrent) {
 					const apiKey = await accountUsageApiKey(account, registry);
 					if (!apiKey) throw new AccountCredentialsUnavailableError();
 					if (!isCurrent()) return undefined;
-					return commandCodeUsageSnapshot(
-						await fetchCommandCodeAccountUsage(apiKey, {
-							baseUrl: model?.baseUrl,
-							signal,
-							...(fetchImpl ? { fetch: fetchImpl } : {}),
-						}),
-					);
+					return read(apiKey, { baseUrl: model?.baseUrl, signal, ...transport });
 				},
 			};
 		},
-	};
-}
+	});
 
-export function createOpenRouterUsageAdapter(fetchImpl?: typeof fetch): AccountUsageAdapter {
-	return {
-		provider: OPENROUTER_PROVIDER,
+	const oauthAdapter = (
+		provider: string,
+		read: (
+			credential: OAuthCredential,
+			options: { accessToken: string; signal: AbortSignal; fetch?: typeof fetch },
+		) => UsageReading,
+	): AccountUsageAdapter => ({
+		provider,
 		request(account, registry) {
-			const model = registry.getAll().find((candidate) => candidate.provider === OPENROUTER_PROVIDER);
+			if (account.provider !== provider || !isSubscriptionLogin(account)) return undefined;
 			return {
 				account,
-				run: async (signal, isCurrent) => {
-					const apiKey = await accountUsageApiKey(account, registry);
-					if (!apiKey) throw new AccountCredentialsUnavailableError();
+				async run(signal, isCurrent) {
+					const accessToken = await registry.getApiKeyForProvider(provider);
 					if (!isCurrent()) return undefined;
-					return openRouterUsageSnapshot(
-						await getOpenRouterAccountUsage({
-							apiKey,
-							baseUrl: model?.baseUrl,
-							signal,
-							...(fetchImpl ? { fetch: fetchImpl } : {}),
-						}),
-					);
+					// A refresh can replace OAuth or return a runtime key. Bind metadata only to the resolved token.
+					const credential = registry.authStorage.get(provider);
+					if (!accessToken || credential?.type !== "oauth" || credential.access !== accessToken) {
+						throw new AccountCredentialsUnavailableError();
+					}
+					return read(credential, { accessToken, signal, ...transport });
 				},
 			};
 		},
-	};
+	});
+
+	return [
+		createOpenAICodexUsageAdapter(fetchImpl),
+		oauthAdapter(ANTHROPIC_PROVIDER, async (_, options) =>
+			anthropicUsageSnapshot(await getAnthropicOAuthUsage(options)),
+		),
+		oauthAdapter(ANTIGRAVITY_PROVIDER, async (credential, options) =>
+			antigravityUsageSnapshot(
+				await getAntigravityAccountUsage({ ...options, projectId: antigravityCredentialProjectId(credential) }),
+			),
+		),
+		apiKeyAdapter(COMMAND_CODE_PROVIDER, async (apiKey, options) =>
+			commandCodeUsageSnapshot(await fetchCommandCodeAccountUsage(apiKey, options)),
+		),
+		apiKeyAdapter(OPENROUTER_PROVIDER, async (apiKey, options) =>
+			openRouterUsageSnapshot(await getOpenRouterAccountUsage({ apiKey, ...options })),
+		),
+		oauthAdapter(XAI_PROVIDER, async (credential, options) => {
+			const userId = typeof credential.userId === "string" ? credential.userId.trim() : undefined;
+			return xaiUsageSnapshot(await getXaiAccountUsage({ ...options, ...(userId ? { userId } : {}) }));
+		}),
+	];
 }
 
-export function createXaiUsageAdapter(fetchImpl?: typeof fetch): AccountUsageAdapter {
-	return {
-		provider: XAI_PROVIDER,
-		request(account, registry) {
-			if (!isSubscriptionLogin(account)) return undefined;
-			return {
-				account,
-				run: async (signal, isCurrent) => {
-					const accessToken = await registry.getApiKeyForProvider(XAI_PROVIDER);
-					if (!isCurrent()) return undefined;
-					// Resolution may refresh OAuth or yield a runtime API key. Bind identity to the resolved credential.
-					const credential = storedOAuthCredentialForToken(registry, XAI_PROVIDER, accessToken);
-					const userId = typeof credential.userId === "string" ? credential.userId.trim() : undefined;
-					return xaiUsageSnapshot(
-						await getXaiAccountUsage({
-							accessToken: credential.access,
-							...(userId ? { userId } : {}),
-							signal,
-							...(fetchImpl ? { fetch: fetchImpl } : {}),
-						}),
-					);
-				},
-			};
-		},
-	};
-}
-
-export function describeAccountFailure(error: unknown): string {
-	if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) return "timed out";
-	if (error instanceof AccountCredentialsUnavailableError) return "credentials unavailable (run /login)";
-	if (
+function isAccountUsageError(error: unknown) {
+	return (
 		error instanceof OpenAICodexAccountError ||
 		error instanceof AnthropicAccountError ||
 		error instanceof CommandCodeAccountError ||
 		error instanceof OpenRouterAccountError ||
 		error instanceof XaiAccountError ||
 		error instanceof AntigravityAccountError
-	) {
+	);
+}
+
+export function describeAccountFailure(error: unknown): string {
+	if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) return "timed out";
+	if (error instanceof AccountCredentialsUnavailableError) return "credentials unavailable (run /login)";
+	if (isAccountUsageError(error)) {
 		const status = error.status;
 		if (status === undefined || status < 400) return "unreadable response";
 		if (status === 401) return "HTTP 401 (sign-in rejected)";
@@ -254,30 +195,6 @@ export interface AccountUsageMonitorOptions {
 	freshMs?: number;
 	minIntervalMs?: number;
 	concurrency?: number;
-}
-
-function retryAfterOf(error: unknown): number | undefined {
-	const isAccountError =
-		error instanceof OpenAICodexAccountError ||
-		error instanceof AnthropicAccountError ||
-		error instanceof CommandCodeAccountError ||
-		error instanceof OpenRouterAccountError ||
-		error instanceof XaiAccountError ||
-		error instanceof AntigravityAccountError;
-	return isAccountError && typeof error.retryAfterMs === "number" && error.retryAfterMs > 0
-		? error.retryAfterMs
-		: undefined;
-}
-
-export function createDefaultAccountUsageAdapters(fetchImpl?: typeof fetch): AccountUsageAdapter[] {
-	return [
-		createOpenAICodexUsageAdapter(fetchImpl),
-		createAnthropicUsageAdapter(fetchImpl),
-		createAntigravityUsageAdapter(fetchImpl),
-		createCommandCodeUsageAdapter(fetchImpl),
-		createOpenRouterUsageAdapter(fetchImpl),
-		createXaiUsageAdapter(fetchImpl),
-	];
 }
 
 export class AccountUsageMonitor {
@@ -404,19 +321,21 @@ export class AccountUsageMonitor {
 	private async run(request: AccountUsageRequest, currentAccountKey: (provider: string) => string): Promise<void> {
 		const key = request.account.accountKey;
 		const previous = this.cache.get(key)?.snapshot;
+		const isCurrent = () => currentAccountKey(request.account.provider) === key;
 		try {
-			const isCurrent = () => currentAccountKey(request.account.provider) === key;
 			if (!isCurrent()) return;
 			const result = await request.run(AbortSignal.timeout(this.timeoutMs), isCurrent);
-			if (!result) return;
-			if (currentAccountKey(request.account.provider) !== key) return;
+			if (!result || !isCurrent()) return;
 			this.cache.set(key, { snapshot: { ...result, observedAt: this.now(), source: "account_api" } });
 		} catch (error) {
-			const retryAfter = retryAfterOf(error);
+			const retryAfter =
+				isAccountUsageError(error) && typeof error.retryAfterMs === "number" && error.retryAfterMs > 0
+					? error.retryAfterMs
+					: undefined;
 			if (retryAfter !== undefined) {
 				this.notBefore.set(key, Math.max(this.notBefore.get(key) ?? 0, this.now() + retryAfter));
 			}
-			if (currentAccountKey(request.account.provider) !== key) return;
+			if (!isCurrent()) return;
 			const existingFailure = this.cache.get(key)?.failure;
 			const consecutiveFailures = (existingFailure?.consecutiveFailures ?? 0) + 1;
 			const backoffMs = Math.min(this.minIntervalMs * 2 ** (consecutiveFailures - 1), ACCOUNT_USAGE_MAX_BACKOFF_MS);

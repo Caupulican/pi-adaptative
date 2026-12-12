@@ -7,6 +7,7 @@
 import { DEFAULT_BACKGROUND_TOOL_CALL_AFTER_MS } from "../background-tool-task-controller.ts";
 import type { ToolkitScript } from "../toolkit/script-registry.ts";
 import type { FileEncodingRule } from "../tools/file-encoding-metadata.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import {
 	DEFAULT_TOOL_EXECUTION_CONCURRENCY,
 	MAX_BACKGROUND_TOOL_CALL_AFTER_MS,
@@ -76,6 +77,25 @@ export function resolveBackgroundToolSettings(
 	};
 }
 
+export interface ShellSettingsSource {
+	getShellCommandPrefix(): string | undefined;
+	getShellPath(): string | undefined;
+	getWindowsShellSettings(): ResolvedWindowsShellSettings;
+}
+
+/** Snapshot shell routing once per runtime generation or direct command. */
+export function readShellSettings(settings: ShellSettingsSource) {
+	const commandPrefix = settings.getShellCommandPrefix();
+	const shellPath = settings.getShellPath();
+	const { pythonEngine, gnuToolsDir } = settings.getWindowsShellSettings();
+	return {
+		...(commandPrefix !== undefined ? { commandPrefix } : {}),
+		...(shellPath !== undefined ? { shellPath } : {}),
+		windowsShellPythonEngine: pythonEngine,
+		windowsShellEngineOptions: { gnuToolsDir },
+	};
+}
+
 /** Windows shell options: the Python engine switch and the GNU tools directory. */
 export function resolveWindowsShellSettings(settings: Pick<Settings, "windowsShell">): ResolvedWindowsShellSettings {
 	const configured = settings.windowsShell ?? {};
@@ -91,7 +111,7 @@ export function resolveFileEncodingRules(layers: ReadonlyArray<Settings>): FileE
 	const claimed = new Set<string>();
 	for (const layer of layers) {
 		const configured = layer.fileEncodings;
-		if (!configured || typeof configured !== "object" || Array.isArray(configured)) continue;
+		if (!isRecordObject(configured)) continue;
 		for (const [pattern, value] of Object.entries(configured)) {
 			const glob = typeof pattern === "string" ? pattern.trim() : "";
 			const encoding = typeof value === "string" ? value.trim() : "";

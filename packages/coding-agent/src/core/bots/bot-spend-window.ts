@@ -24,10 +24,13 @@
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import { ACTIVE_ATTEMPT_STATUSES } from "../delegation/delegation-spend.ts";
 import type { RunCostBound } from "../delegation/parent-execution-context.ts";
 import { recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import {
+	type AttemptRuntimeState,
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+	type TaskRuntimeProjection,
+} from "../orchestration/task-runtime-state.ts";
 import { ROUTINE_COMPLETION_TYPE } from "../routines/routine-parent-input.ts";
 import { entryTurnOrigin, isOutsideInputKind, turnOriginOf } from "../turn-origin.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
@@ -240,7 +243,7 @@ export class BotSpendWindows {
 		const snapshot = this.ports.snapshot();
 		const workers = new Set<string>();
 		for (const attempt of Object.values(snapshot?.attempts ?? {}))
-			if (ACTIVE_ATTEMPT_STATUSES.has(attempt.status) && this.ports.attemptMetered(attempt))
+			if (NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status) && this.ports.attemptMetered(attempt))
 				workers.add(this.meteredRunOf(attempt, snapshot));
 		if (!turnsMetered) return { workers };
 		const leafId = this.transcript.getLeafId();
@@ -493,7 +496,7 @@ export class BotSpendWindows {
 		if (leafWindow !== undefined) held.add(leafWindow);
 		for (const [attemptId, windowId] of this.bounded) {
 			const attempt = snapshot?.attempts[attemptId];
-			if (attempt && !ACTIVE_ATTEMPT_STATUSES.has(attempt.status)) this.bounded.delete(attemptId);
+			if (attempt && !NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) this.bounded.delete(attemptId);
 			else held.add(windowId);
 		}
 		return held;
@@ -507,7 +510,7 @@ export class BotSpendWindows {
 		return window.attemptIds.some((attemptId) => {
 			const attempt = snapshot?.attempts[attemptId];
 			return attempt
-				? ACTIVE_ATTEMPT_STATUSES.has(attempt.status)
+				? NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)
 				: now - window.updatedAt < UNSEEN_ATTEMPT_RETENTION_MS;
 		});
 	}

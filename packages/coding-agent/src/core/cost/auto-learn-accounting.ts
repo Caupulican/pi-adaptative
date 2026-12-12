@@ -18,7 +18,7 @@ import { holdWorkRun, releaseWorkRunHold, type WorkRunHold, type WorkRunLease } 
 import { validateProviderUsage } from "../orchestration/attempt-usage.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import {
 	type AutoLearnUsageSnapshot,
 	assertAutoLearnUsageSourceCurrent,
@@ -214,8 +214,7 @@ export class AutoLearnAccounting {
 				!isPlainRecord(value.snapshot) ||
 				typeof value.snapshot.sourceFile !== "string" ||
 				dirname(resolve(value.snapshot.sourceFile)) !== this.sessionDirectory(value as unknown as Obligation) ||
-				typeof value.snapshot.sourceDigest !== "string" ||
-				!/^[a-f0-9]{64}$/.test(value.snapshot.sourceDigest)
+				!isSha256Hex(value.snapshot.sourceDigest)
 			)
 				throw new Error("Invalid Auto Learn usage snapshot");
 			validateProviderUsage(value.snapshot.usage);

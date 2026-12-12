@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
 const DEFAULT_MAX_LINE_CHARACTERS = 32 * 1024 * 1024;
@@ -228,8 +228,20 @@ export function startPiAcceptanceRpc({
 
 	return {
 		events,
-		checkpoint: () => events.length,
-		send: (value) => child.stdin.write(`${JSON.stringify(value)}\n`),
+		async request(command, responseTimeout = timeoutMs, targetRef) {
+			const startIndex = events.length;
+			child.stdin.write(`${JSON.stringify(command)}\n`);
+			const scope = targetRef ? ` for ${targetRef}` : "";
+			const label = command.type === "prompt" ? "prompt preflight" : command.type;
+			const response = await waitForEvent(
+				(event) => event.id === command.id && event.type === "response" && event.command === command.type,
+				`${label} response${scope}`,
+				responseTimeout,
+				startIndex,
+			);
+			if (!response.success) throw new Error(response.error || `${targetRef ? command.type : label} failed${scope}`);
+			return { startIndex, data: response.data };
+		},
 		waitForEvent,
 		close: ({ graceMs = 5_000 } = {}) => {
 			if (closePromise) return closePromise;
@@ -267,4 +279,29 @@ export function startPiAcceptanceRpc({
 			return closePromise;
 		},
 	};
+}
+
+export async function prepareAcceptanceDirs(scratch) {
+	const agentDir = path.join(scratch, "agent");
+	const sessionDir = path.join(scratch, "sessions");
+	await mkdir(agentDir, { recursive: true });
+	await mkdir(sessionDir, { recursive: true });
+	return { agentDir, sessionDir };
+}
+
+/** A single prompt in an isolated RPC process. Snapshot the turn before shutdown can add events. */
+export async function runPiAcceptanceTurn(options, { id, message, description, earlyEnd }) {
+	const rpc = startPiAcceptanceRpc(options);
+	try {
+		const { startIndex } = await rpc.request({ id, type: "prompt", message }, 60_000);
+		await rpc.waitForEvent(
+			(event) => event.type === "agent_end" || earlyEnd?.(event),
+			description,
+			options.timeoutMs,
+			startIndex,
+		);
+		return rpc.events.slice(startIndex);
+	} finally {
+		await rpc.close();
+	}
 }

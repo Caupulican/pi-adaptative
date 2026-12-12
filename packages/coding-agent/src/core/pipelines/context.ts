@@ -92,34 +92,16 @@ export function assembleStageContext(
 	const definitionStageDir = join(definition.stagesDir, currentStage.folderName);
 	const runStageDir = join(run.runRoot, currentStage.folderName);
 	for (const input of currentStage.contract.inputs) {
-		if (input.kind === "reference") {
-			const path = resolveUnder(definitionStageDir, definition.rootDir, input.path);
-			if (!path) continue;
-			if (contextMode === "on-demand") {
-				layers.push({
-					layer: 3,
-					path,
-					label: `L3 ${input.path}`,
-					text: "(on-demand: scoped read required)",
-					truncated: false,
-				});
-			} else {
-				remaining = pushLayer(layers, 3, path, definition.rootDir, `L3 ${input.path}`, remaining);
-			}
+		const reference = input.kind === "reference";
+		const root = reference ? definition.rootDir : run.runRoot;
+		const path = resolveUnder(reference ? definitionStageDir : runStageDir, root, input.path);
+		if (!path) continue;
+		const layer = reference ? 3 : 4;
+		const label = `L${layer} ${input.path}`;
+		if (contextMode === "on-demand") {
+			layers.push({ layer, path, label, text: "(on-demand: scoped read required)", truncated: false });
 		} else {
-			const path = resolveUnder(runStageDir, run.runRoot, input.path);
-			if (!path) continue;
-			if (contextMode === "on-demand") {
-				layers.push({
-					layer: 4,
-					path,
-					label: `L4 ${input.path}`,
-					text: "(on-demand: scoped read required)",
-					truncated: false,
-				});
-			} else {
-				remaining = pushLayer(layers, 4, path, run.runRoot, `L4 ${input.path}`, remaining);
-			}
+			remaining = pushLayer(layers, layer, path, root, label, remaining);
 		}
 	}
 

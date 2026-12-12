@@ -19,6 +19,8 @@
  * and conversation-wide token while preserving tokens explicitly scoped to sibling lanes.
  */
 
+import type { RequestPrefixEvidence } from "../../kernel/session/session-entries.ts";
+
 export type CacheBreakClassification =
 	| { readonly classification: "append" }
 	| { readonly classification: "first" }
@@ -31,15 +33,16 @@ export interface CustodyTarget {
 	readonly lane?: string;
 }
 
-/** What the guard reads of one request (the request snapshot's own fields). */
-export interface CustodyRequestFacts {
+/** The prompt revision and memory variant a foreground request actually sent. */
+export interface SentSystemPrompt {
+	readonly lineage: "owner" | "memory-withheld";
+	readonly revision?: { readonly reason: string };
+}
+
+export interface CustodyRequestFacts extends Readonly<RequestPrefixEvidence> {
+	readonly prompt?: SentSystemPrompt;
 	readonly conversation?: string;
 	readonly lane: string;
-	readonly prefixIntact?: boolean | "unknown";
-	readonly requestOnlyProjectionReplacement?: true;
-	readonly toolSchemaDisclosureExpansion?: true;
-	readonly firstDivergentKind?: string;
-	readonly firstDivergentIndex?: number;
 	readonly reasoning?: string;
 }
 
@@ -73,8 +76,7 @@ export class CacheCustody {
 	private readonly tokens = new Map<string, Token[]>();
 	private readonly queue: DeferredBreak[] = [];
 	private readonly reasoning = new Map<string, { sent: string | undefined; base: string | undefined }>();
-	/** The reasoning each lane's last request sent: a change breaks the cache as surely as a rewrite. */
-	private readonly lastSentReasoning = new Map<string, string | undefined>();
+	private readonly lastSent = new Map<string, Pick<CustodyRequestFacts, "reasoning" | "prompt">>();
 
 	/** Issue a token: the conversation's next request (on `lane`, or any lane) may break the prefix for `kind`. */
 	sanction(kind: string, reason: string, target: CustodyTarget = {}): void {
@@ -101,8 +103,7 @@ export class CacheCustody {
 			return "applied";
 		}
 		// One waiting change per kind: a newer request of the same kind supersedes the one waiting.
-		const waiting = this.queue.findIndex((pending) => pending.kind === input.kind);
-		if (waiting >= 0) this.queue.splice(waiting, 1);
+		this.withdraw(input.kind);
 		this.queue.push({
 			kind: input.kind,
 			reason: input.reason,
@@ -177,9 +178,9 @@ export class CacheCustody {
 	/** The guard: classify one request against its lane's surface, consuming its conversation's tokens. */
 	classify(facts: CustodyRequestFacts): CacheBreakClassification {
 		const key = laneKey(facts.conversation, facts.lane);
-		const firstOnLane = !this.lastSentReasoning.has(key);
-		const reasoningChanged = !firstOnLane && this.lastSentReasoning.get(key) !== facts.reasoning;
-		this.lastSentReasoning.set(key, facts.reasoning);
+		const previous = this.lastSent.get(key);
+		const reasoningChanged = previous !== undefined && previous.reasoning !== facts.reasoning;
+		this.lastSent.set(key, { reasoning: facts.reasoning, prompt: facts.prompt });
 		const conversation = facts.conversation ?? SESSION_CONVERSATION;
 		const pending = this.tokens.get(conversation) ?? [];
 		const retained = pending.filter((candidate) => candidate.lane !== undefined && candidate.lane !== facts.lane);
@@ -190,10 +191,32 @@ export class CacheCustody {
 			pending.find((candidate) => candidate.lane === undefined);
 		const unknownPrefix = facts.prefixIntact === "unknown" || facts.prefixIntact === undefined;
 		// Nothing to compare against: the lane's first request in this process.
-		if (firstOnLane && unknownPrefix) return { classification: "first" };
+		if (!previous && unknownPrefix) return { classification: "first" };
 		const rewritten = facts.prefixIntact === false;
 		if (!rewritten && !reasoningChanged) return { classification: "append" };
 		if (token) return { classification: "sanctioned", kind: token.kind, reason: token.reason };
+		// Owner edits apply to every lane when it next sends the revised prompt, while the
+		// memory variant can switch independently on each lane. Neither excuses drift in another surface.
+		const prompt = facts.prompt;
+		if (
+			!reasoningChanged &&
+			facts.systemPromptOnly &&
+			facts.firstDivergentKind === "system" &&
+			previous?.prompt &&
+			prompt
+		) {
+			if (prompt.revision && prompt.revision !== previous.prompt.revision)
+				return { classification: "sanctioned", kind: "system", reason: prompt.revision.reason };
+			if (previous.prompt.lineage !== prompt.lineage)
+				return {
+					classification: "sanctioned",
+					kind: "system",
+					reason:
+						prompt.lineage === "owner"
+							? "the owner's run sends the owner's memory again"
+							: "a run that carries a third party's words sends no owner memory",
+				};
+		}
 		if (facts.requestOnlyProjectionReplacement === true && !reasoningChanged) {
 			return {
 				classification: "sanctioned",

@@ -7,7 +7,9 @@
  * release, which is where the raise no longer matters. Every wake is one idempotent drain of the queue: it re-decides
  * each waiting start and fixes its wait reason, and the scheduler folds a wake that arrives during a pass into that pass.
  */
+
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isEmergencyStopEngaged, subscribeOwnerContinue } from "../provider-admission/emergency-stop.ts";
 
 /** What a queue wake needs from its owner: the machine-wide records, whether it may still act, and what to do. */
@@ -44,7 +46,7 @@ export function startWorkerQueueWakes(deps: WorkerQueueWakeDeps, settings: Worke
 			// A stop froze the work that held a write reservation, so the continue offers the queue that one may be free.
 			deps.drainQueue(true);
 		} catch (error) {
-			deps.warn(`Worker queue wake after the owner's continue failed: ${failureText(error)}`);
+			deps.warn(`Worker queue wake after the owner's continue failed: ${causeHeadline(error)}`);
 		}
 	});
 	// A settings change is announced synchronously inside the setter or the reload that made it, so this drain can run
@@ -55,15 +57,11 @@ export function startWorkerQueueWakes(deps: WorkerQueueWakeDeps, settings: Worke
 		try {
 			deps.drainQueue(false);
 		} catch (error) {
-			deps.warn(`Worker queue wake after a settings change failed: ${failureText(error)}`);
+			deps.warn(`Worker queue wake after a settings change failed: ${causeHeadline(error)}`);
 		}
 	});
 	return () => {
 		stopOwnerContinue();
 		stopSettingsChanges();
 	};
-}
-
-function failureText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }

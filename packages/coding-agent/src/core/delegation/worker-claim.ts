@@ -15,12 +15,13 @@ import type {
 	WorkerSubmittedReport,
 } from "../autonomy/contracts.ts";
 import { checkPathScope } from "../autonomy/path-scope.ts";
+import { createReportReader } from "../autonomy/report-reader.ts";
 import { INCONCLUSIVE_LINE_PREFIX } from "../extensions/managed-lane-records.ts";
 import { normalizeEvidenceBundleForStorage } from "../research/evidence-bundle.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isSha256Hex } from "../util/value-guards.ts";
 import { WORKER_DECLARABLE_BLOCKERS } from "./worker-outcome-contract.ts";
 import { parseWorkerReportProgress } from "./worker-report-progress.ts";
 
@@ -131,29 +132,11 @@ function invalidWorkerClaim(message: string): never {
 	throw new Error(`Invalid worker claim: ${message}`);
 }
 
-/**
- * The worker boundary must not evaluate accessors from managed/external reports. Copy only own
- * data descriptors, then validate and construct a fresh contract object from the bounded values.
- */
-function ownWorkerClaimDataRecord(value: unknown, label: string): Record<string, unknown> {
-	if (!isPlainRecord(value)) invalidWorkerClaim(`${label} must be a plain object.`);
-	const descriptors = Object.getOwnPropertyDescriptors(value);
-	const record: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-	for (const [key, descriptor] of Object.entries(descriptors)) {
-		if (!("value" in descriptor)) invalidWorkerClaim(`${label}.${key} must not be an accessor.`);
-		record[key] = descriptor.value;
-	}
-	return record;
-}
-
-function requiredWorkerClaimString(value: unknown, label: string, maximumChars: number): string {
-	if (typeof value !== "string" || value.length === 0) invalidWorkerClaim(`${label} must be a non-empty string.`);
-	if (value.length > maximumChars) invalidWorkerClaim(`${label} exceeds ${maximumChars} characters.`);
-	return value;
-}
+const { ownDataRecord, requiredBoundedString, optionalBoundedString, stringArray, recordArray } =
+	createReportReader(invalidWorkerClaim);
 
 function requiredWorkerClaimSummary(value: unknown): string {
-	const summary = requiredWorkerClaimString(value, "claim.summary", MAX_WORKER_CLAIM_SUMMARY_CHARS);
+	const summary = requiredBoundedString(value, "claim.summary", MAX_WORKER_CLAIM_SUMMARY_CHARS);
 	if (Buffer.byteLength(summary, "utf8") > MAX_WORKER_CLAIM_SUMMARY_BYTES) {
 		invalidWorkerClaim(`claim.summary exceeds ${MAX_WORKER_CLAIM_SUMMARY_BYTES} bytes.`);
 	}
@@ -169,25 +152,8 @@ export function clipWorkerClaimSummary(value: string, suffix = ""): string {
 	return `${utf8PrefixByBytes(value, MAX_WORKER_CLAIM_SUMMARY_BYTES - suffixBytes)}${suffix}`;
 }
 
-function optionalWorkerClaimString(value: unknown, label: string, maximumChars: number): string | undefined {
-	if (value === undefined) return undefined;
-	return requiredWorkerClaimString(value, label, maximumChars);
-}
-
 function workerClaimStringArray(value: unknown, label: string, maximumCount: number, maximumChars: number): string[] {
-	if (!Array.isArray(value)) invalidWorkerClaim(`${label} must be an array.`);
-	if (value.length > maximumCount) invalidWorkerClaim(`${label} exceeds ${maximumCount} entries.`);
-	const copied: string[] = [];
-	const seen = new Set<string>();
-	for (let index = 0; index < value.length; index++) {
-		const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-		if (!descriptor || !("value" in descriptor)) invalidWorkerClaim(`${label}[${index}] must be a data value.`);
-		const item = requiredWorkerClaimString(descriptor.value, `${label}[${index}]`, maximumChars);
-		if (seen.has(item)) continue;
-		seen.add(item);
-		copied.push(item);
-	}
-	return copied;
+	return [...new Set(stringArray(value, label, maximumCount, maximumChars))];
 }
 
 export function boundedWorkerClaimStrings(
@@ -323,12 +289,6 @@ const HOST_VERDICT_KINDS: ReadonlySet<unknown> = new Set([
 	"unverified",
 ]);
 
-function workerClaimRecordArray(value: unknown, label: string, maximumCount: number): Record<string, unknown>[] {
-	if (!Array.isArray(value)) invalidWorkerClaim(`${label} must be an array.`);
-	if (value.length > maximumCount) invalidWorkerClaim(`${label} exceeds ${maximumCount} entries.`);
-	return value.map((entry, index) => ownWorkerClaimDataRecord(entry, `${label}[${index}]`));
-}
-
 function optionalWorkerClaimInteger(value: unknown, label: string): number | undefined {
 	if (value === undefined) return undefined;
 	if (typeof value !== "number" || !Number.isInteger(value)) invalidWorkerClaim(`${label} must be an integer.`);
@@ -337,49 +297,45 @@ function optionalWorkerClaimInteger(value: unknown, label: string): number | und
 
 function optionalCommandDigest(value: unknown, label: string): string | undefined {
 	if (value === undefined) return undefined;
-	if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))
-		invalidWorkerClaim(`${label} must be a SHA-256 digest.`);
+	if (!isSha256Hex(value)) invalidWorkerClaim(`${label} must be a SHA-256 digest.`);
 	return value;
 }
 
 function normalizeCommandReceipts(value: unknown): WorkerCommandReceipt[] {
-	return workerClaimRecordArray(value, "claim.commandReceipts", MAX_WORKER_CLAIM_COMMAND_RECEIPTS).map(
-		(entry, index) => {
-			const label = `claim.commandReceipts[${index}]`;
-			if (typeof entry.isError !== "boolean") invalidWorkerClaim(`${label}.isError must be boolean.`);
-			const exitCode = optionalWorkerClaimInteger(entry.exitCode, `${label}.exitCode`);
-			const durationMs = optionalWorkerClaimInteger(entry.durationMs, `${label}.durationMs`);
-			const commandDigest = optionalCommandDigest(entry.commandDigest, `${label}.commandDigest`);
-			// The stakes fields are additive and forward-only: a receipt written before the scan has none, and its stakes read its head.
-			const stakesFacts =
-				entry.stakesFacts === undefined
-					? undefined
-					: workerClaimStringArray(
-							entry.stakesFacts,
-							`${label}.stakesFacts`,
-							MAX_WORKER_CLAIM_STAKES_FACTS,
-							MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS,
-						);
-			const stakesFileWrites = optionalWorkerClaimInteger(entry.stakesFileWrites, `${label}.stakesFileWrites`);
-			const stakesUnread = optionalWorkerClaimInteger(entry.stakesUnread, `${label}.stakesUnread`);
-			return {
-				id: requiredWorkerClaimString(entry.id, `${label}.id`, MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS),
-				tool: requiredWorkerClaimString(entry.tool, `${label}.tool`, MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS),
-				command: requiredWorkerClaimString(entry.command, `${label}.command`, MAX_WORKER_CLAIM_COMMAND_CHARS),
-				...(commandDigest ? { commandDigest } : {}),
-				isError: entry.isError,
-				...(exitCode !== undefined ? { exitCode } : {}),
-				...(durationMs !== undefined ? { durationMs } : {}),
-				...(stakesFacts !== undefined ? { stakesFacts } : {}),
-				...(stakesFileWrites !== undefined ? { stakesFileWrites } : {}),
-				...(stakesUnread !== undefined ? { stakesUnread } : {}),
-			};
-		},
-	);
+	return recordArray(value, "claim.commandReceipts", MAX_WORKER_CLAIM_COMMAND_RECEIPTS, (entry, label) => {
+		if (typeof entry.isError !== "boolean") invalidWorkerClaim(`${label}.isError must be boolean.`);
+		const exitCode = optionalWorkerClaimInteger(entry.exitCode, `${label}.exitCode`);
+		const durationMs = optionalWorkerClaimInteger(entry.durationMs, `${label}.durationMs`);
+		const commandDigest = optionalCommandDigest(entry.commandDigest, `${label}.commandDigest`);
+		// The stakes fields are additive and forward-only: a receipt written before the scan has none, and its stakes read its head.
+		const stakesFacts =
+			entry.stakesFacts === undefined
+				? undefined
+				: workerClaimStringArray(
+						entry.stakesFacts,
+						`${label}.stakesFacts`,
+						MAX_WORKER_CLAIM_STAKES_FACTS,
+						MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS,
+					);
+		const stakesFileWrites = optionalWorkerClaimInteger(entry.stakesFileWrites, `${label}.stakesFileWrites`);
+		const stakesUnread = optionalWorkerClaimInteger(entry.stakesUnread, `${label}.stakesUnread`);
+		return {
+			id: requiredBoundedString(entry.id, `${label}.id`, MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS),
+			tool: requiredBoundedString(entry.tool, `${label}.tool`, MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS),
+			command: requiredBoundedString(entry.command, `${label}.command`, MAX_WORKER_CLAIM_COMMAND_CHARS),
+			...(commandDigest ? { commandDigest } : {}),
+			isError: entry.isError,
+			...(exitCode !== undefined ? { exitCode } : {}),
+			...(durationMs !== undefined ? { durationMs } : {}),
+			...(stakesFacts !== undefined ? { stakesFacts } : {}),
+			...(stakesFileWrites !== undefined ? { stakesFileWrites } : {}),
+			...(stakesUnread !== undefined ? { stakesUnread } : {}),
+		};
+	});
 }
 
 function normalizeSubmittedReport(value: unknown): WorkerSubmittedReport {
-	const report = ownWorkerClaimDataRecord(value, "claim.report");
+	const report = ownDataRecord(value, "claim.report");
 	const refs = (entry: unknown, label: string) =>
 		workerClaimStringArray(entry ?? [], label, MAX_WORKER_REPORT_REFS, MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS);
 	const texts = (entry: unknown, label: string) =>
@@ -400,70 +356,64 @@ function normalizeSubmittedReport(value: unknown): WorkerSubmittedReport {
 		}
 	}
 	// The bounds `submittedReportFromArguments` keeps: a requirement id, and the open item it names.
-	const inconclusiveRequirements = workerClaimRecordArray(
+	const inconclusiveRequirements = recordArray(
 		report.inconclusiveRequirements ?? [],
 		"claim.report.inconclusiveRequirements",
 		MAX_WORKER_REPORT_ENTRIES,
-	).map((entry, index) => {
-		const label = `claim.report.inconclusiveRequirements[${index}]`;
-		if (Object.keys(entry).some((key) => key !== "requirementId" && key !== "item"))
-			invalidWorkerClaim(`${label} must be a closed object.`);
-		return {
-			requirementId: requiredWorkerClaimString(
-				entry.requirementId,
-				`${label}.requirementId`,
-				MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS,
-			),
-			item: requiredWorkerClaimString(entry.item, `${label}.item`, MAX_WORKER_REPORT_TEXT_CHARS),
-		};
-	});
+		(entry, label) => {
+			if (Object.keys(entry).some((key) => key !== "requirementId" && key !== "item"))
+				invalidWorkerClaim(`${label} must be a closed object.`);
+			return {
+				requirementId: requiredBoundedString(
+					entry.requirementId,
+					`${label}.requirementId`,
+					MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS,
+				),
+				item: requiredBoundedString(entry.item, `${label}.item`, MAX_WORKER_REPORT_TEXT_CHARS),
+			};
+		},
+	);
 	return {
-		requirements: workerClaimRecordArray(
+		requirements: recordArray(
 			report.requirements ?? [],
 			"claim.report.requirements",
 			MAX_WORKER_REPORT_ENTRIES,
-		).map((entry, index) => {
-			const label = `claim.report.requirements[${index}]`;
-			if (!REPORT_REQUIREMENT_STATUSES.has(entry.status)) invalidWorkerClaim(`${label}.status is invalid.`);
-			const note = optionalWorkerClaimString(entry.note, `${label}.note`, MAX_WORKER_REPORT_TEXT_CHARS);
-			return {
-				id: requiredWorkerClaimString(entry.id, `${label}.id`, MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS),
-				status: entry.status as WorkerReportRequirementStatus,
-				evidence: refs(entry.evidence, `${label}.evidence`),
-				...(note !== undefined ? { note } : {}),
-			};
-		}),
-		checks: workerClaimRecordArray(report.checks ?? [], "claim.report.checks", MAX_WORKER_REPORT_ENTRIES).map(
-			(entry, index) => {
-				const label = `claim.report.checks[${index}]`;
-				if (entry.result !== "passed" && entry.result !== "failed" && entry.result !== "not_run")
-					invalidWorkerClaim(`${label}.result is invalid.`);
-				const receiptId = optionalWorkerClaimString(
-					entry.receiptId,
-					`${label}.receiptId`,
-					MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS,
-				);
-				const note = optionalWorkerClaimString(entry.note, `${label}.note`, MAX_WORKER_REPORT_TEXT_CHARS);
-				const commandDigest = optionalCommandDigest(entry.commandDigest, `${label}.commandDigest`);
+			(entry, label) => {
+				if (!REPORT_REQUIREMENT_STATUSES.has(entry.status)) invalidWorkerClaim(`${label}.status is invalid.`);
+				const note = optionalBoundedString(entry.note, `${label}.note`, MAX_WORKER_REPORT_TEXT_CHARS);
 				return {
-					command: requiredWorkerClaimString(entry.command, `${label}.command`, MAX_WORKER_CLAIM_COMMAND_CHARS),
-					...(commandDigest ? { commandDigest } : {}),
-					...(receiptId !== undefined ? { receiptId } : {}),
-					result: entry.result,
+					id: requiredBoundedString(entry.id, `${label}.id`, MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS),
+					status: entry.status as WorkerReportRequirementStatus,
+					evidence: refs(entry.evidence, `${label}.evidence`),
 					...(note !== undefined ? { note } : {}),
 				};
 			},
 		),
-		changes: workerClaimRecordArray(report.changes ?? [], "claim.report.changes", MAX_WORKER_REPORT_ENTRIES).map(
-			(entry, index) => {
-				const label = `claim.report.changes[${index}]`;
-				return {
-					file: requiredWorkerClaimString(entry.file, `${label}.file`, MAX_WORKER_CLAIM_CHANGED_FILE_CHARS),
-					what: requiredWorkerClaimString(entry.what, `${label}.what`, MAX_WORKER_REPORT_TEXT_CHARS),
-					...(entry.serves !== undefined ? { serves: refs(entry.serves, `${label}.serves`) } : {}),
-				};
-			},
-		),
+		checks: recordArray(report.checks ?? [], "claim.report.checks", MAX_WORKER_REPORT_ENTRIES, (entry, label) => {
+			if (entry.result !== "passed" && entry.result !== "failed" && entry.result !== "not_run")
+				invalidWorkerClaim(`${label}.result is invalid.`);
+			const receiptId = optionalBoundedString(
+				entry.receiptId,
+				`${label}.receiptId`,
+				MAX_WORKER_CLAIM_RECEIPT_FIELD_CHARS,
+			);
+			const note = optionalBoundedString(entry.note, `${label}.note`, MAX_WORKER_REPORT_TEXT_CHARS);
+			const commandDigest = optionalCommandDigest(entry.commandDigest, `${label}.commandDigest`);
+			return {
+				command: requiredBoundedString(entry.command, `${label}.command`, MAX_WORKER_CLAIM_COMMAND_CHARS),
+				...(commandDigest ? { commandDigest } : {}),
+				...(receiptId !== undefined ? { receiptId } : {}),
+				result: entry.result,
+				...(note !== undefined ? { note } : {}),
+			};
+		}),
+		changes: recordArray(report.changes ?? [], "claim.report.changes", MAX_WORKER_REPORT_ENTRIES, (entry, label) => {
+			return {
+				file: requiredBoundedString(entry.file, `${label}.file`, MAX_WORKER_CLAIM_CHANGED_FILE_CHARS),
+				what: requiredBoundedString(entry.what, `${label}.what`, MAX_WORKER_REPORT_TEXT_CHARS),
+				...(entry.serves !== undefined ? { serves: refs(entry.serves, `${label}.serves`) } : {}),
+			};
+		}),
 		assumptions: texts(report.assumptions, "claim.report.assumptions"),
 		regressions: texts(report.regressions, "claim.report.regressions"),
 		remaining: texts(report.remaining, "claim.report.remaining"),
@@ -485,12 +435,11 @@ const HOST_FINDING_CODES: ReadonlySet<unknown> = new Set<WorkerHostFindingCode>(
 const CLAIM_PENDING_STATES: ReadonlySet<unknown> = new Set<WorkerClaimPending>(["verification"]);
 
 function normalizeHostFindings(value: unknown): WorkerHostFinding[] {
-	return workerClaimRecordArray(value, "claim.hostFindings", MAX_WORKER_CLAIM_BLOCKERS).map((entry, index) => {
-		const label = `claim.hostFindings[${index}]`;
+	return recordArray(value, "claim.hostFindings", MAX_WORKER_CLAIM_BLOCKERS, (entry, label) => {
 		if (!HOST_FINDING_CODES.has(entry.code)) invalidWorkerClaim(`${label}.code is invalid.`);
 		return {
 			code: entry.code as WorkerHostFindingCode,
-			text: requiredWorkerClaimString(entry.text, `${label}.text`, MAX_WORKER_CLAIM_BLOCKER_CHARS),
+			text: requiredBoundedString(entry.text, `${label}.text`, MAX_WORKER_CLAIM_BLOCKER_CHARS),
 		};
 	});
 }
@@ -507,7 +456,7 @@ function workerClaimBoolean(value: unknown, label: string): boolean {
 }
 
 function normalizeHostVerdict(value: unknown): WorkerHostVerdict {
-	const verdict = ownWorkerClaimDataRecord(value, "claim.hostVerdict");
+	const verdict = ownDataRecord(value, "claim.hostVerdict");
 	if (!HOST_VERDICT_KINDS.has(verdict.verdict)) invalidWorkerClaim("claim.hostVerdict.verdict is invalid.");
 	if (verdict.judgedBy !== "code" && verdict.judgedBy !== "system_one")
 		invalidWorkerClaim("claim.hostVerdict.judgedBy is invalid.");
@@ -540,12 +489,21 @@ function normalizeHostVerdict(value: unknown): WorkerHostVerdict {
 				}
 			: {}),
 		judgedBy: verdict.judgedBy,
-		at: requiredWorkerClaimString(verdict.at, "claim.hostVerdict.at", MAX_WORKER_CLAIM_TIMESTAMP_CHARS),
+		at: requiredBoundedString(verdict.at, "claim.hostVerdict.at", MAX_WORKER_CLAIM_TIMESTAMP_CHARS),
 	};
 }
 
+function claimChangedFiles(value: unknown): string[] {
+	return workerClaimStringArray(
+		value,
+		"claim.changedFiles",
+		MAX_WORKER_CLAIM_CHANGED_FILES,
+		MAX_WORKER_CLAIM_CHANGED_FILE_CHARS,
+	);
+}
+
 export function normalizeWorkerClaimForHost(value: unknown): WorkerClaim {
-	const claim = ownWorkerClaimDataRecord(value, "claim");
+	const claim = ownDataRecord(value, "claim");
 	const status = claim.status;
 	if (
 		status !== "completed" &&
@@ -569,13 +527,13 @@ export function normalizeWorkerClaimForHost(value: unknown): WorkerClaim {
 		invalidWorkerClaim("claim.parentReviewRequired must be boolean.");
 	}
 	const verification =
-		claim.verification === undefined ? undefined : ownWorkerClaimDataRecord(claim.verification, "claim.verification");
+		claim.verification === undefined ? undefined : ownDataRecord(claim.verification, "claim.verification");
 	if (verification && verification.verdict !== "accepted" && verification.verdict !== "rejected") {
 		invalidWorkerClaim("claim.verification.verdict is invalid.");
 	}
 	const normalizedVerification: WorkerClaim["verification"] = verification
 		? {
-				subjectTaskId: requiredWorkerClaimString(
+				subjectTaskId: requiredBoundedString(
 					verification.subjectTaskId,
 					"claim.verification.subjectTaskId",
 					MAX_WORKER_CLAIM_VERIFICATION_SUBJECT_ID_CHARS,
@@ -593,10 +551,10 @@ export function normalizeWorkerClaimForHost(value: unknown): WorkerClaim {
 		invalidWorkerClaim("claim.verification.reasonCodes must not be empty.");
 	}
 	return {
-		requestId: requiredWorkerClaimString(claim.requestId, "claim.requestId", MAX_WORKER_CLAIM_REQUEST_ID_CHARS),
+		requestId: requiredBoundedString(claim.requestId, "claim.requestId", MAX_WORKER_CLAIM_REQUEST_ID_CHARS),
 		...(claim.terminalAttemptId !== undefined
 			? {
-					terminalAttemptId: requiredWorkerClaimString(
+					terminalAttemptId: requiredBoundedString(
 						claim.terminalAttemptId,
 						"claim.terminalAttemptId",
 						MAX_WORKER_CLAIM_TERMINAL_ATTEMPT_ID_CHARS,
@@ -607,12 +565,7 @@ export function normalizeWorkerClaimForHost(value: unknown): WorkerClaim {
 		summary: requiredWorkerClaimSummary(claim.summary),
 		...(claim.outputFormat !== undefined ? { outputFormat: claim.outputFormat } : {}),
 		...(claim.evidence !== undefined ? { evidence: normalizeEvidenceBundleForStorage(claim.evidence) } : {}),
-		changedFiles: workerClaimStringArray(
-			claim.changedFiles,
-			"claim.changedFiles",
-			MAX_WORKER_CLAIM_CHANGED_FILES,
-			MAX_WORKER_CLAIM_CHANGED_FILE_CHARS,
-		),
+		changedFiles: claimChangedFiles(claim.changedFiles),
 		...(claim.blockers !== undefined
 			? {
 					blockers: workerClaimStringArray(
@@ -647,7 +600,7 @@ export function normalizeWorkerClaimForHost(value: unknown): WorkerClaim {
 			: {}),
 		...(claim.ownerFollowUp !== undefined
 			? {
-					ownerFollowUp: requiredWorkerClaimString(
+					ownerFollowUp: requiredBoundedString(
 						claim.ownerFollowUp,
 						"claim.ownerFollowUp",
 						MAX_WORKER_CLAIM_BLOCKER_CHARS,
@@ -656,7 +609,7 @@ export function normalizeWorkerClaimForHost(value: unknown): WorkerClaim {
 			: {}),
 		...(claim.usageReportId !== undefined
 			? {
-					usageReportId: requiredWorkerClaimString(
+					usageReportId: requiredBoundedString(
 						claim.usageReportId,
 						"claim.usageReportId",
 						MAX_WORKER_CLAIM_USAGE_REPORT_ID_CHARS,
@@ -665,17 +618,13 @@ export function normalizeWorkerClaimForHost(value: unknown): WorkerClaim {
 			: {}),
 		...(claim.createdAt !== undefined
 			? {
-					createdAt: optionalWorkerClaimString(
-						claim.createdAt,
-						"claim.createdAt",
-						MAX_WORKER_CLAIM_TIMESTAMP_CHARS,
-					),
+					createdAt: optionalBoundedString(claim.createdAt, "claim.createdAt", MAX_WORKER_CLAIM_TIMESTAMP_CHARS),
 				}
 			: {}),
 		...(claim.parentReviewRequired !== undefined ? { parentReviewRequired: claim.parentReviewRequired } : {}),
 		...(claim.parentReviewedAt !== undefined
 			? {
-					parentReviewedAt: optionalWorkerClaimString(
+					parentReviewedAt: optionalBoundedString(
 						claim.parentReviewedAt,
 						"claim.parentReviewedAt",
 						MAX_WORKER_CLAIM_TIMESTAMP_CHARS,
@@ -698,10 +647,6 @@ export function normalizeWorkerClaimReasonCode(value: unknown, fallback: string)
 	);
 }
 
-export function cloneWorkerClaimForStorage(claim: WorkerClaim): WorkerClaim {
-	return normalizeWorkerClaimForHost(claim);
-}
-
 export function isWorkerClaim(value: unknown): value is WorkerClaim {
 	try {
 		normalizeWorkerClaimForHost(value);
@@ -711,16 +656,9 @@ export function isWorkerClaim(value: unknown): value is WorkerClaim {
 	}
 }
 
-/**
- * True iff {@link validateWorkerClaim}'s gate would flag this claim "ask-user" /
- * "parent_review_required" (the two branches at :110 and :178 below) — an otherwise-completed
- * claim the parent must explicitly look at because it reports blockers, or reports file mutations
- * that passed path-scope validation. Reuses `validateWorkerClaim` itself rather than a
- * separately-maintained heuristic, so a persisted review marker can never drift from the
- * gate's actual verdict.
- */
+/** The host has already normalized the detached claim being stored. Derive its marker from the same decision as a live run. */
 export function isParentReviewRequired(args: { request: WorkerRequest; claim: WorkerClaim; cwd?: string }): boolean {
-	const acceptance = validateWorkerClaim(args);
+	const acceptance = assessClaim(args, args.claim);
 	if (acceptance.outcome === "ask-user" && acceptance.reasonCode === "parent_review_required") return true;
 	// A claim that did not complete (cancelled, failed, blocked) is not an ask-user outcome of the gate, but what the
 	// host itself observed about the worker is evidence the parent must review. The marker is still derived from
@@ -732,7 +670,7 @@ export function isParentReviewRequired(args: { request: WorkerRequest; claim: Wo
 	);
 }
 
-export function validateWorkerClaim(args: {
+interface WorkerClaimReview {
 	request: WorkerRequest;
 	claim: WorkerClaim;
 	/**
@@ -743,8 +681,16 @@ export function validateWorkerClaim(args: {
 	cwd?: string;
 	requirementIds?: readonly string[];
 	acceptanceCriteria?: readonly string[];
-}): GateOutcome {
-	const { request } = args;
+}
+
+/** Live execution and rejudgment return the exact normalized claim the gate examined. */
+export function reviewWorkerClaim(args: WorkerClaimReview) {
+	const claim = normalizeWorkerClaimForHost(args.claim);
+	const acceptance = assessClaim(args, claim);
+	return { claim, acceptance, accepted: acceptance.outcome === "allow" };
+}
+
+export function validateWorkerClaim(args: WorkerClaimReview): GateOutcome {
 	let claim: WorkerClaim;
 	try {
 		claim = normalizeWorkerClaimForHost(args.claim);
@@ -756,6 +702,11 @@ export function validateWorkerClaim(args: {
 			message: error instanceof Error ? error.message : "Worker claim failed host validation.",
 		};
 	}
+	return assessClaim(args, claim);
+}
+
+function assessClaim(args: WorkerClaimReview, claim: WorkerClaim): GateOutcome {
+	const { request } = args;
 	const baseDir = args.cwd ?? process.cwd();
 
 	if (claim.requestId !== request.id) {
@@ -807,83 +758,7 @@ export function validateWorkerClaim(args: {
 	}
 
 	const inconclusiveItems = allInconclusiveItems(claim);
-	if (claim.changedFiles.length > 0) {
-		if (!request.envelope.allowedPaths || request.envelope.allowedPaths.length === 0) {
-			return {
-				outcome: "block",
-				gate: "worker_claim",
-				reasonCode: "missing_path_scope",
-				message: "Worker changed files but no allowedPaths are configured in the envelope.",
-			};
-		}
-
-		// The runner reports changed files relative to the session cwd — resolve file and scope
-		// roots against the SAME baseline. Resolving per-root double-prefixed nested names and
-		// let a denied subtree slip past the deny rule.
-		const resolvedAllowed = request.envelope.allowedPaths.map((p) => path.resolve(baseDir, p));
-		const resolvedDenied = request.envelope.deniedPaths?.map((p) => path.resolve(baseDir, p));
-		for (const changedFile of claim.changedFiles) {
-			let isInsideAny = false;
-			let isDenied = false;
-
-			const scopedChangedFile = path.resolve(baseDir, changedFile);
-			for (const root of resolvedAllowed) {
-				const decision = checkPathScope(
-					{
-						root,
-						allowedPaths: resolvedAllowed,
-						deniedPaths: resolvedDenied,
-					},
-					scopedChangedFile,
-				);
-
-				if (decision.kind === "denied") {
-					isDenied = true;
-					break;
-				}
-				if (decision.kind === "inside") {
-					isInsideAny = true;
-				}
-			}
-
-			if (isDenied) {
-				return {
-					outcome: "block",
-					gate: "worker_claim",
-					reasonCode: "changed_file_denied",
-					message: `Worker changed file '${changedFile}' which matches a denied path.`,
-				};
-			}
-
-			if (!isInsideAny) {
-				return {
-					outcome: "block",
-					gate: "worker_claim",
-					reasonCode: "changed_file_outside_scope",
-					message: `Worker changed file '${changedFile}' outside allowed scope.`,
-				};
-			}
-		}
-
-		if (inconclusiveItems.length > 0) return inconclusiveReview(inconclusiveItems);
-		// The host checked the submitted report against its own receipts and recorded changes and accepted it: the
-		// files and checks are verified, so an extra explicit review would only latch the parent.
-		if (claim.hostVerdict?.verdict === "accepted") {
-			return {
-				outcome: "allow",
-				gate: "worker_claim",
-				reasonCode: "allowed",
-				message: "Worker claim changed files in scope and the host accepted its checked report.",
-			};
-		}
-		// Files are inside scope, but worker output is untrusted
-		return {
-			outcome: "ask-user",
-			gate: "worker_claim",
-			reasonCode: "parent_review_required",
-			message: "Worker changed files require parent review.",
-		};
-	}
+	if (claim.changedFiles.length > 0) return changedFilesGate(claim, request.envelope, baseDir, inconclusiveItems);
 
 	const hasBoundInconclusive = (claim.report?.inconclusiveRequirements?.length ?? 0) > 0;
 	if (hasBoundInconclusive || (inconclusiveItems.length > 0 && !isReadOnlySurveyClaim({ ...args, claim }))) {
@@ -958,67 +833,98 @@ function inconclusiveReview(inconclusive: readonly string[]): GateOutcome {
 	};
 }
 
-/**
- * Path-scope-only re-review for a SELF-REPORTED (out-of-process) worker's claimed `changedFiles`
- * -- e.g. a herdr worker's own completion report, which (unlike an in-process worker's) never
- * passed through this process's `applyWorkerActions` envelope enforcement before the write
- * happened; the herdr worker's tool loop runs in a separate process this session does not gate.
- * Reuses {@link validateWorkerClaim}'s exact symlink-safe scope check verbatim -- never
- * reimplement path resolution: synthesizes a minimal, always-"completed" request/claim pair
- * carrying only the reported `changedFiles` and the scope's `allowedPaths`/`deniedPaths`, so the
- * ONLY thing that can vary the verdict is the path-scope branch.
- *
- * Deliberately broader than {@link isParentReviewRequired}: that helper only flags the gate's
- * "ask-user" branch, which is correct for an in-process worker (a write that would have been
- * "block"-worthy was already refused before it could happen, by the SAME envelope, via
- * `applyWorkerActions`). A self-reported claim has no such backstop -- an out-of-scope or denied
- * path already happened on the real filesystem whether or not this gate would allow it, so here
- * ANY non-"allow" verdict (in scope, out of scope, or no scope configured at all) means a human
- * must look, not "the write didn't happen".
- */
+function changedFilesGate(
+	claim: Pick<WorkerClaim, "changedFiles" | "hostVerdict">,
+	envelope: Pick<CapabilityEnvelope, "allowedPaths" | "deniedPaths">,
+	baseDir: string,
+	inconclusiveItems: readonly string[],
+): GateOutcome {
+	if (!envelope.allowedPaths || envelope.allowedPaths.length === 0) {
+		return {
+			outcome: "block",
+			gate: "worker_claim",
+			reasonCode: "missing_path_scope",
+			message: "Worker changed files but no allowedPaths are configured in the envelope.",
+		};
+	}
+
+	// The runner reports changed files relative to the session cwd — resolve file and scope
+	// roots against the SAME baseline. Resolving per-root double-prefixed nested names and
+	// let a denied subtree slip past the deny rule.
+	const resolvedAllowed = envelope.allowedPaths.map((p) => path.resolve(baseDir, p));
+	const resolvedDenied = envelope.deniedPaths?.map((p) => path.resolve(baseDir, p));
+	for (const changedFile of claim.changedFiles) {
+		let isInsideAny = false;
+		let isDenied = false;
+
+		const scopedChangedFile = path.resolve(baseDir, changedFile);
+		for (const root of resolvedAllowed) {
+			const decision = checkPathScope(
+				{
+					root,
+					allowedPaths: resolvedAllowed,
+					deniedPaths: resolvedDenied,
+				},
+				scopedChangedFile,
+			);
+
+			if (decision.kind === "denied") {
+				isDenied = true;
+				break;
+			}
+			if (decision.kind === "inside") {
+				isInsideAny = true;
+			}
+		}
+
+		if (isDenied) {
+			return {
+				outcome: "block",
+				gate: "worker_claim",
+				reasonCode: "changed_file_denied",
+				message: `Worker changed file '${changedFile}' which matches a denied path.`,
+			};
+		}
+
+		if (!isInsideAny) {
+			return {
+				outcome: "block",
+				gate: "worker_claim",
+				reasonCode: "changed_file_outside_scope",
+				message: `Worker changed file '${changedFile}' outside allowed scope.`,
+			};
+		}
+	}
+
+	if (inconclusiveItems.length > 0) return inconclusiveReview(inconclusiveItems);
+	// The host checked the submitted report against its own receipts and recorded changes and accepted it: the
+	// files and checks are verified, so an extra explicit review would only latch the parent.
+	if (claim.hostVerdict?.verdict === "accepted") {
+		return {
+			outcome: "allow",
+			gate: "worker_claim",
+			reasonCode: "allowed",
+			message: "Worker claim changed files in scope and the host accepted its checked report.",
+		};
+	}
+	// Files are inside scope, but worker output is untrusted
+	return {
+		outcome: "ask-user",
+		gate: "worker_claim",
+		reasonCode: "parent_review_required",
+		message: "Worker changed files require parent review.",
+	};
+}
+
+/** Managed writes have already happened outside this host. Every blocked or unverified change requires review. */
 export function reviewManagedLaneChangedFiles(args: {
 	changedFiles: readonly string[];
 	/** The immutable managed-launch profile scope to validate against. */
 	envelope: Pick<CapabilityEnvelope, "allowedPaths" | "deniedPaths">;
 	cwd?: string;
 }): { reviewRequired: boolean; reasonCode: string } {
-	const boundedChangedFiles = normalizeWorkerClaimForHost({
-		requestId: "managed-lane-review",
-		status: "completed",
-		summary: "Managed lane changed-file review.",
-		changedFiles: args.changedFiles,
-		usageReportId: "managed-lane-review",
-	}).changedFiles;
-	if (boundedChangedFiles.length === 0) {
-		return { reviewRequired: false, reasonCode: "no_changed_files" };
-	}
-	const syntheticId = "managed-lane-review";
-	const acceptance = validateWorkerClaim({
-		request: {
-			id: syntheticId,
-			instructions: "",
-			route: {
-				tier: "cheap",
-				risk: "scoped-write",
-				confidence: 1,
-				reasonCode: "managed_lane_review",
-				reasons: [],
-			},
-			envelope: {
-				id: syntheticId,
-				capabilities: ["filesystem.write"],
-				allowedPaths: args.envelope.allowedPaths,
-				deniedPaths: args.envelope.deniedPaths,
-			},
-		},
-		claim: {
-			requestId: syntheticId,
-			status: "completed",
-			summary: "Managed lane changed-file review.",
-			changedFiles: boundedChangedFiles,
-			usageReportId: syntheticId,
-		},
-		cwd: args.cwd,
-	});
+	const changedFiles = claimChangedFiles(args.changedFiles);
+	if (!changedFiles.length) return { reviewRequired: false, reasonCode: "no_changed_files" };
+	const acceptance = changedFilesGate({ changedFiles }, args.envelope, args.cwd ?? process.cwd(), []);
 	return { reviewRequired: acceptance.outcome !== "allow", reasonCode: acceptance.reasonCode };
 }

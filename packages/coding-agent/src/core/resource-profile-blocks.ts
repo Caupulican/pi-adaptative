@@ -4,17 +4,11 @@ import type {
 	ResourceProfileKind,
 	ResourceProfileSettings,
 } from "./settings/settings-schema.ts";
+import { RESOURCE_PROFILE_KINDS } from "./settings/settings-schema.ts";
+import { isRecordObject } from "./util/value-guards.ts";
 
 const RESOURCE_PROFILE_TAG_RE = /<resource-profile\b([^>]*)>([\s\S]*?)<\/resource-profile>/gi;
 const RESOURCE_PROFILE_NAME_RE = /\bname\s*=\s*(?:"([^"]+)"|'([^']+)')/i;
-const RESOURCE_PROFILE_KINDS = new Set<ResourceProfileKind>([
-	"extensions",
-	"skills",
-	"prompts",
-	"themes",
-	"agents",
-	"tools",
-]);
 
 export interface ParseResourceProfileBlocksOptions {
 	/** Parse only these tag names. When omitted or empty, parse every resource-profile tag. */
@@ -60,7 +54,7 @@ export function mergeResourceProfileMap(
 	return result;
 }
 
-function asStringArray(value: unknown): string[] | undefined {
+export function asStringArray(value: unknown): string[] | undefined {
 	if (!Array.isArray(value)) return undefined;
 	const values = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
 	return values.length > 0 ? values : undefined;
@@ -75,15 +69,14 @@ export function normalizeResourceProfileFilter(filter: Record<string, unknown>):
 }
 
 function normalizeResourceProfileSettings(value: unknown): ResourceProfileSettings {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
+	if (!isRecordObject(value)) {
 		throw new Error("resource profile JSON must be an object");
 	}
-	const input = value as Record<string, unknown>;
 	const result: ResourceProfileSettings = {};
-	for (const [kind, filterValue] of Object.entries(input)) {
-		if (!RESOURCE_PROFILE_KINDS.has(kind as ResourceProfileKind)) continue;
-		if (!filterValue || typeof filterValue !== "object" || Array.isArray(filterValue)) continue;
-		result[kind as ResourceProfileKind] = normalizeResourceProfileFilter(filterValue as Record<string, unknown>);
+	for (const [kind, filterValue] of Object.entries(value)) {
+		if (!RESOURCE_PROFILE_KINDS.includes(kind as ResourceProfileKind)) continue;
+		if (!isRecordObject(filterValue)) continue;
+		result[kind as ResourceProfileKind] = normalizeResourceProfileFilter(filterValue);
 	}
 	return result;
 }
@@ -97,10 +90,17 @@ export function parseResourceProfileBlocks(
 	content: string,
 	options: ParseResourceProfileBlocksOptions = {},
 ): ParseResourceProfileBlocksResult {
-	const profiles: Record<string, ResourceProfileSettings> = {};
+	return collectResourceProfileBlocks(content, options.profileNames, {});
+}
+
+/** Append the matching definitions in file order. Discovery callers retain their own file admission rules. */
+export function collectResourceProfileBlocks(
+	content: string,
+	profileNames: readonly string[] | undefined,
+	profiles: Record<string, ResourceProfileSettings>,
+): ParseResourceProfileBlocksResult {
 	const errors: string[] = [];
-	const activeNames =
-		options.profileNames && options.profileNames.length > 0 ? new Set(options.profileNames) : undefined;
+	const activeNames = profileNames?.length ? new Set(profileNames) : undefined;
 
 	RESOURCE_PROFILE_TAG_RE.lastIndex = 0;
 	for (const match of content.matchAll(RESOURCE_PROFILE_TAG_RE)) {
@@ -126,13 +126,12 @@ export function parseResourceProfileBlocks(
 
 export function parseResourceProfileJson(json: string): ParseResourceProfileBlocksResult {
 	try {
-		const parsed = JSON.parse(json);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		const parsed: unknown = JSON.parse(json);
+		if (!isRecordObject(parsed)) {
 			throw new Error("resource profile JSON must be an object");
 		}
-		const input = parsed as Record<string, unknown>;
 		const profiles: Record<string, ResourceProfileSettings> = {};
-		for (const [name, value] of Object.entries(input)) {
+		for (const [name, value] of Object.entries(parsed)) {
 			profiles[name] = normalizeResourceProfileSettings(value);
 		}
 		return { profiles, errors: [] };
@@ -153,19 +152,17 @@ export function stripResourceProfileBlocks(content: string): string {
 	return content.replace(RESOURCE_PROFILE_TAG_RE, "").trim();
 }
 
-/** A session's one-shot resource-profile options, never persisted (see `CreateAgentSessionOptions`). */
+/** One-shot resource profiles for CLI and SDK launches. These options are never persisted. */
 export interface ResourceProfileOptions {
-	readonly resourceProfileDefinitions?: Record<string, ResourceProfileSettings | ProfileDefinitionInput>;
-	readonly resourceProfileJson?: string | string[];
-	readonly resourceProfiles?: string[];
+	/** Inline resource filters or complete situation profiles. */
+	resourceProfileDefinitions?: Record<string, ResourceProfileSettings | ProfileDefinitionInput>;
+	/** Definitions as JSON or <resource-profile> tag text. */
+	resourceProfileJson?: string | string[];
+	/** An explicit empty list clears the runtime selection. */
+	resourceProfiles?: string[];
 }
 
-/**
- * Applies a session's one-shot resource-profile options to its settings: the inline definitions, then the definitions
- * parsed from JSON or `<resource-profile>` text, are added, and the named profiles become the runtime's unless an
- * orchestration profile chose them (`orchestrated`). Returns whether the session's resources must be reloaded to take
- * them: any option given, or an orchestration profile.
- */
+/** Apply options in launch order and report whether a preloaded session needs a reload. */
 export function applyResourceProfileOptions(
 	settings: {
 		addInlineResourceProfileDefinitions(
@@ -174,15 +171,21 @@ export function applyResourceProfileOptions(
 		setRuntimeResourceProfiles(profileNames: string[]): void;
 	},
 	options: ResourceProfileOptions,
-	orchestrated: boolean,
+	orchestratedNames?: readonly string[],
+	reportError?: (message: string) => void,
 ): boolean {
 	const { resourceProfileDefinitions, resourceProfileJson, resourceProfiles } = options;
+	if (orchestratedNames) settings.setRuntimeResourceProfiles([...orchestratedNames]);
 	if (resourceProfileDefinitions) settings.addInlineResourceProfileDefinitions(resourceProfileDefinitions);
 	const inputs = resourceProfileJson ? [resourceProfileJson].flat() : [];
-	for (const input of inputs) settings.addInlineResourceProfileDefinitions(parseResourceProfileInput(input).profiles);
-	if (!orchestrated && resourceProfiles !== undefined) settings.setRuntimeResourceProfiles(resourceProfiles);
+	for (const input of inputs) {
+		const { profiles, errors } = parseResourceProfileInput(input);
+		if (reportError) for (const message of errors) reportError(message);
+		settings.addInlineResourceProfileDefinitions(profiles);
+	}
+	if (!orchestratedNames && resourceProfiles !== undefined) settings.setRuntimeResourceProfiles(resourceProfiles);
 	return (
-		orchestrated ||
+		orchestratedNames !== undefined ||
 		resourceProfileDefinitions !== undefined ||
 		resourceProfileJson !== undefined ||
 		resourceProfiles !== undefined

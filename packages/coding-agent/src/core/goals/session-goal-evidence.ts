@@ -1,13 +1,14 @@
 import type { ToolCall } from "@caupulican/pi-ai";
 import type { SessionManager } from "../../kernel/node.ts";
 import { isPassingTestVerification, retainedVerificationDetails } from "../../kernel/verification-obligations.ts";
-import { type BackgroundToolTaskRecord, findBackgroundToolTask } from "../background-tool-task-controller.ts";
+import type { BackgroundToolTaskRecord } from "../background-tool-task-controller.ts";
+import { findBackgroundToolTask } from "../background-tool-task-views.ts";
 import { textContentPrefix } from "../context/message-text.ts";
 import { awaitPreflight } from "../preflight.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
 import type { GoalToolDependencies, GoalToolEvidenceResolution, GoalUserEvidenceResolution } from "../tools/goal.ts";
 import { shellWord } from "../tools/shell-command-parser.ts";
-import { ownerOriginKind, stampedHistoryStart } from "../turn-origin.ts";
+import { ownerMessagesNewestFirst } from "../turn-origin.ts";
 
 import { resolveNativeGoalFileEvidence } from "./file-evidence.ts";
 import { requirementKey } from "./goal-acceptance.ts";
@@ -80,18 +81,8 @@ export function resolveSessionUserEvidence(
 	const entryId = locator?.replace(/^user-message:/, "");
 	if (locator && !entryId) return { verified: false, reason: "the user-message locator is missing its entry id" };
 	if (!quote) return { verified: false, reason: "quote the complete user statement" };
-	const branch = sessionManager.getBranch();
-	const stampedStart = stampedHistoryStart(branch);
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-		if (entryId && entry.id !== entryId) continue;
-		if (entry.type !== "message" || entry.message.role !== "user") continue;
-		// Only the owner's own words are evidence: typed at the terminal or sent from a verified owner channel (or typed before
-		// inputs carried an identity, in the branch's legacy prefix). A harness, routine, extension or third-party entry, and an
-		// entry whose origin names nobody after that prefix, is not the owner's statement (see `ownerOriginKind`).
-		if (ownerOriginKind(entry, index, stampedStart) === undefined) continue;
-		const text = textContentPrefix(entry.message.content);
-		if (text.trim() === quote) return { verified: true, messageEntryId: entry.id };
+	for (const turn of ownerMessagesNewestFirst(sessionManager.getBranch(), entryId)) {
+		if (textContentPrefix(turn.content).trim() === quote) return { verified: true, messageEntryId: turn.id };
 	}
 	return { verified: false, reason: "no user message on the active branch matches the complete quoted statement" };
 }

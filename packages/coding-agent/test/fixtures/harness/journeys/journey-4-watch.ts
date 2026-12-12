@@ -3,7 +3,9 @@ import { dirname } from "node:path";
 import { expect } from "vitest";
 import { ORCHESTRATION_SCHEMA_VERSION } from "../../../../src/core/orchestration/contracts.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
+import { ROUTINE_RESULT_WAKES_HOLD, routineParentInput } from "../../../../src/core/routines/routine-parent-input.ts";
 import { liveWatchCount } from "../../../../src/core/routines/routine-watch-arming.ts";
+import { routineWakeText } from "../../../../src/core/routines/routine-watch-wake.ts";
 import { buildOperatorPovSegments } from "../../../../src/modes/interactive/components/operator-pov-bar.ts";
 import { calls, createBarrier, text } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
@@ -194,6 +196,18 @@ export async function runJourney4WatchPhase(world: HarnessWorld): Promise<void> 
 	await first.settled();
 	expect(occurrences().length, "the change is one occurrence").toBe(1);
 	expectDelivered(ROUTINE_ID, 1);
+	const firing = occurrences()[0]!;
+	const delivery = { occurrence: firing, result: firing.result! };
+	const wake = routineParentInput(delivery);
+	expect(wake.mode).toBe("steer");
+	expect(wake.message.content).toBe(routineWakeText(delivery));
+	expect(manager.getParentInput(wake.deliveryId)?.metadata.payloadDigest).toBe(wake.payloadDigest);
+	const held = routineParentInput(delivery, true);
+	expect(held.deliveryId).toBe(wake.deliveryId);
+	expect(held.mode).toBe("next-owner-turn");
+	expect(held.message.content).toBe(routineWakeText(delivery, true));
+	expect(held.message.details).toMatchObject({ wake: true, deliveryHold: ROUTINE_RESULT_WAKES_HOLD });
+	expect(held.payloadDigest).not.toBe(wake.payloadDigest);
 
 	// The same content again is no change, and the one firing woke the root once, not again.
 	await untilFired(2);
@@ -218,6 +232,11 @@ export async function runJourney4WatchPhase(world: HarnessWorld): Promise<void> 
 	await second.settled();
 	expect(occurrences().length, "each change is its own occurrence").toBe(2);
 	expectDelivered(ROUTINE_ID, 2);
+	expect(store().getRoutine(ROUTINE_ID)?.cursor).toMatchObject({ kind: "watch", fires: 2 });
+	expect(
+		occurrences().map((run) => run.claim),
+		"watch firings never acquire worker leases",
+	).toEqual([undefined, undefined]);
 	// A file that appears and a file that goes: each is its own watch, and each fires once, at its own moment.
 	const flag = projectPath("release.flag");
 	const runsOf = (routineId: string) => store().listRoutineOccurrences({ routineId }).length;

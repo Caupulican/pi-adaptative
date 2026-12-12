@@ -3,6 +3,7 @@ import { observeHistoryWork } from "@caupulican/pi-ai/history-work";
 import { expect, it } from "vitest";
 import { createInMemoryArtifactStore } from "../src/core/context/context-artifacts.ts";
 import { ContextAuditHistory, runContextAudit } from "../src/core/context/context-audit.ts";
+import { estimateTokensFromText } from "../src/core/context/context-item.ts";
 import { planPromptPolicy } from "../src/core/context/context-prompt-policy.ts";
 import { createVersionedMessageHistory, immutableHistoryMessage } from "../src/kernel/message-revision.ts";
 
@@ -17,6 +18,23 @@ function tool(id: string, text: string, artifactId?: string): ToolResultMessage 
 		details: { artifactId },
 	};
 }
+
+it("measures exactly the newline-joined tool text across Unicode, empty and non-text blocks", () => {
+	const source = tool("joined", "λ");
+	source.content.push(
+		{ type: "text", text: "" },
+		{ type: "image", mimeType: "image/png", data: "AA==" },
+		{ type: "text", text: "🙂\ud83d" },
+		{ type: "text", text: "\ude00" },
+	);
+	const expected = "λ\n\n🙂\ud83d\n\ude00";
+	const report = new ContextAuditHistory().capture([source], { turnIndex: 1 });
+	source.content.length = 0;
+	expect(report.items[0].item).toMatchObject({
+		byteEstimate: Buffer.byteLength(expected),
+		tokenEstimate: estimateTokensFromText(expected),
+	});
+});
 
 it("keeps delayed reports equal to their full recompute across append, rewrite, truncate and reset", () => {
 	const audit = new ContextAuditHistory();

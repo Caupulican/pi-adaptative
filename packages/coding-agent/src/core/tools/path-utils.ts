@@ -2,7 +2,7 @@ import { accessSync, constants, type Dir, opendirSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { dirname } from "node:path";
 import { normalizePath, type PathInputOptions, readPathSpellings, resolvePath } from "../../kernel/utils/paths.ts";
-import { isMissingPathError } from "../util/filesystem-errors.ts";
+import { isMissingPathError, pathErrorCode } from "../util/filesystem-errors.ts";
 
 export async function pathExists(filePath: string): Promise<boolean> {
 	try {
@@ -70,12 +70,6 @@ function boundMissingPathEvidence(text: string): string {
 		: `${text.slice(0, MAX_MISSING_PATH_EVIDENCE_CHARS - 1)}…`;
 }
 
-function fsErrorCode(error: unknown): string | undefined {
-	return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
-		? error.code
-		: undefined;
-}
-
 function listBoundedAncestorEntries(dir: string): { names: string[]; truncated: boolean } | { error: string } {
 	let handle: Dir | undefined;
 	try {
@@ -88,7 +82,7 @@ function listBoundedAncestorEntries(dir: string): { names: string[]; truncated: 
 		}
 		return { names, truncated: true };
 	} catch (error) {
-		const code = fsErrorCode(error);
+		const code = pathErrorCode(error);
 		if (code === "EACCES" || code === "EPERM") return { error: "listing denied" };
 		if (code === "ENOTDIR") return { error: "not a directory" };
 		return { error: "listing unavailable" };
@@ -106,7 +100,7 @@ export function formatMissingPathLocateEvidence(filePath: string, cwd: string, o
 		try {
 			accessSync(dir, constants.F_OK);
 		} catch (error) {
-			const code = fsErrorCode(error);
+			const code = pathErrorCode(error);
 			if (code === "EACCES" || code === "EPERM") {
 				return boundMissingPathEvidence(`${prefix} Ancestor ${dir} is not accessible.`);
 			}

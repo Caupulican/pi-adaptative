@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { isMissingFileError, statIfPresentSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { KeyedSignal } from "../util/keyed-signal.ts";
 import { retainDirectoryWatch } from "./admission-watch.ts";
 
@@ -59,12 +59,7 @@ function stopIdentity(path: string): string | undefined {
 	} catch {
 		// An unreadable body is still an engaged stop: its mtime identifies it.
 	}
-	try {
-		return String(statSync(path).mtimeMs);
-	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
-	}
+	return statIfPresentSync(path)?.mtimeMs.toString();
 }
 
 function announce(path: string, engaged: boolean): void {

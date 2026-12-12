@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { Container, Text, truncateToWidth } from "@caupulican/pi-tui";
@@ -9,6 +9,7 @@ import type { SessionManager } from "../../kernel/node.ts";
 import { createSilenceWatchdog } from "../../kernel/reliability/index.ts";
 import { type AgentTool, AgentToolExecutionError } from "../../kernel/types.ts";
 import type { ExecutionPathFlavor } from "../../kernel/utils/paths.ts";
+import { sha256Base64Url } from "../../kernel/utils/sha256.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "../../kernel/utils/truncate.ts";
 import { keyHint } from "../../presentation/keybinding-hints.ts";
 import { theme } from "../../presentation/theme-model.ts";
@@ -43,11 +44,11 @@ import { classifyGitCommand, executeFilteredGit } from "./git-filter.ts";
 import { prepareFilteredGitDisplay } from "./git-filter-display.ts";
 import { prepareManagedShellEnvironment } from "./managed-shell-preparation.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
+import { loadToolOutputReducers, outputReductionEnabled } from "./output-reducers.ts";
 import {
 	createReductionProjector,
 	formatOutputReductionNotice,
 	type OutputReductionToolOptions,
-	type ReduceToolOutputOptions,
 	resolveOutputReductionLevel,
 } from "./output-reduction.ts";
 import { traceToolCalls } from "./read.ts";
@@ -68,10 +69,6 @@ import {
 	formatBroadSearchOutput,
 } from "./search-command-guard.ts";
 import { routeShellContract, type ShellContractRoute } from "./shell-contract-router.ts";
-import "./output-reducers.ts";
-import { getAgentDir } from "../../config.ts";
-import { BUNDLED_OUTPUT_RULES } from "./output-rules.bundled.ts";
-import { createRuleOutputReducer, loadOutputRules } from "./output-rules.ts";
 import { acquireShellSessionLanes } from "./shell-lane-pool.ts";
 import {
 	boundShellOutputProjection,
@@ -633,22 +630,9 @@ function createShellToolDefinition(
 	const familyFiltersAllowed = options?.operations === undefined && !commandPrefix;
 	// Output reduction: on unless the operator turned it off (settings or PI_TOOL_FILTER_DISABLED=1).
 	// Rules are loaded once per tool instance: bundled, then the user file, then the project file.
-	const reductionEnabled = options?.outputReduction?.enabled !== false && process.env.PI_TOOL_FILTER_DISABLED !== "1";
+	const reductionEnabled = outputReductionEnabled(options?.outputReduction);
 	const reductionLevel = () => resolveOutputReductionLevel(options?.outputReduction?.level);
-	const reductionOptions: ReduceToolOutputOptions | undefined = reductionEnabled
-		? {
-				extraReducers: [
-					createRuleOutputReducer(
-						loadOutputRules({
-							cwd,
-							agentDir: options?.outputReduction?.agentDir ?? getAgentDir(),
-							extraFiles: options?.outputReduction?.rulesFiles,
-							bundled: BUNDLED_OUTPUT_RULES,
-						}),
-					),
-				],
-			}
-		: undefined;
+	const reductionOptions = reductionEnabled ? loadToolOutputReducers(cwd, options?.outputReduction) : undefined;
 	// Where the POSIX lane pool is standing ($PWD after the last command that reported one): a
 	// filtered run must happen where the shell is, not where the tool was created. The pool owns it
 	// so every lane and every tool instance on this session key sees the same directory.
@@ -1210,9 +1194,7 @@ function createShellToolDefinition(
 								const text = raw ? formatOutput(raw).text : toolText;
 								// A spilled query has no complete stream in this accumulator. Preserve the retained
 								// error signature without writing its head to a second recovery file.
-								const retainedSignature = raw
-									? undefined
-									: createHash("sha256").update(res.rawOut).digest("base64url");
+								const retainedSignature = raw ? undefined : sha256Base64Url(res.rawOut);
 								throw createExitError(text, res.exitCode, gitCwd, exitDetails(res.exitCode), retainedSignature);
 							}
 							return {

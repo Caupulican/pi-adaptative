@@ -39,16 +39,15 @@ export class CredentialMigrationSourceError extends Error {
 	}
 }
 
-async function readBoundedCredentialFile(
-	rawPath: string,
-	cwd: string,
-	maxBytes: number,
-	signal?: AbortSignal,
-): Promise<string> {
+function migrationPath(rawPath: string, cwd: string): string {
 	if (rawPath.length === 0 || rawPath.length > MAX_SOURCE_PATH_CHARS || rawPath.includes("\0")) {
 		throw new CredentialMigrationSourceError("invalid_source", "Credential source path is invalid.");
 	}
-	const path = resolve(cwd, rawPath);
+	return resolve(cwd, rawPath);
+}
+
+/** Read one regular credential file, checking for growth and wiping the buffer on every exit. */
+export async function readBoundedCredentialFile(path: string, maxBytes: number, signal?: AbortSignal): Promise<string> {
 	let handle: Awaited<ReturnType<typeof open>>;
 	try {
 		handle = await open(path, "r");
@@ -56,13 +55,13 @@ async function readBoundedCredentialFile(
 		throw new CredentialMigrationSourceError("source_unavailable", "Credential source file could not be opened.");
 	}
 	try {
-		const metadata = await handle.stat();
-		if (!metadata.isFile() || metadata.size > maxBytes) {
-			throw new CredentialMigrationSourceError(
+		const invalidSize = () =>
+			new CredentialMigrationSourceError(
 				"invalid_source",
 				"Credential source must be a regular file within the supported size limit.",
 			);
-		}
+		const metadata = await handle.stat();
+		if (!metadata.isFile() || metadata.size > maxBytes) throw invalidSize();
 		const buffer = Buffer.allocUnsafe(maxBytes + 1);
 		try {
 			let offset = 0;
@@ -74,12 +73,7 @@ async function readBoundedCredentialFile(
 				if (bytesRead === 0) break;
 				offset += bytesRead;
 			}
-			if (offset > maxBytes) {
-				throw new CredentialMigrationSourceError(
-					"invalid_source",
-					"Credential source must be a regular file within the supported size limit.",
-				);
-			}
+			if (offset > maxBytes) throw invalidSize();
 			return buffer.subarray(0, offset).toString("utf8");
 		} finally {
 			buffer.fill(0);
@@ -109,13 +103,7 @@ export async function resolveCredentialMigrationSources(
 			}
 			if (source.kind === "environment") {
 				const name = validateDotenvVariableName(source.name);
-				if (!Object.hasOwn(environment, name)) {
-					throw new CredentialMigrationSourceError(
-						"source_not_found",
-						`Credential environment variable ${name} is unavailable.`,
-					);
-				}
-				const value = environment[name];
+				const value = Object.hasOwn(environment, name) ? environment[name] : undefined;
 				if (typeof value !== "string") {
 					throw new CredentialMigrationSourceError(
 						"source_not_found",
@@ -124,11 +112,19 @@ export async function resolveCredentialMigrationSources(
 				}
 				variables.push({ name, value: validateDotenvValue(value) });
 			} else if (source.kind === "dotenv_file") {
-				const document = await readBoundedCredentialFile(source.path, cwd, MAX_DOTENV_DOCUMENT_BYTES, signal);
+				const document = await readBoundedCredentialFile(
+					migrationPath(source.path, cwd),
+					MAX_DOTENV_DOCUMENT_BYTES,
+					signal,
+				);
 				variables.push(...parseDotenvDocument(document).variables);
 			} else if (source.kind === "file") {
 				const name = validateDotenvVariableName(source.variable);
-				const value = await readBoundedCredentialFile(source.path, cwd, MAX_DOTENV_VALUE_BYTES, signal);
+				const value = await readBoundedCredentialFile(
+					migrationPath(source.path, cwd),
+					MAX_DOTENV_VALUE_BYTES,
+					signal,
+				);
 				variables.push({ name, value: validateDotenvValue(value) });
 			} else {
 				throw new CredentialMigrationSourceError("invalid_source", "Credential migration source is invalid.");

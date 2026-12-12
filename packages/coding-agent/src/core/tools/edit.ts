@@ -1,16 +1,17 @@
 import { Box, Container, Spacer, Text } from "@caupulican/pi-tui";
 import { type FileHandle, open as fsOpen, readFile as fsReadFile, stat as fsStat } from "fs/promises";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { type AgentTool, createAgentToolFailureRecoveryAuthority } from "../../kernel/types.ts";
+import type { AgentTool } from "../../kernel/types.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { renderDiff } from "../../presentation/diff.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { isNonNullObject, isRecordObject } from "../util/value-guards.ts";
 import { decodeEditDocument } from "./edit-byte-codec.ts";
 import {
 	applyEditMatchPlanToSource,
 	boundedDiffForModel,
 	computeEditsPlannedDiff,
-	digestNormalizedEditSource,
 	type Edit,
 	type EditDiffError,
 	type EditDiffResult,
@@ -30,19 +31,13 @@ import {
 	resolveFileEncoding,
 } from "./file-encoding-metadata.ts";
 import {
-	EDIT_RETARGET_RECOVERY_TARGET_KIND,
-	FILE_CURRENT_TEXT_RECOVERY_TARGET_KIND,
-	FILE_ENCODING_RECOVERY_TARGET_KIND,
-	type FileFailureRecoveryAuthority,
-	fileRecoveryTarget,
-	selectFileFailureRecoveryAuthority,
-	WORKSPACE_MUTATED_RECOVERY_TARGET_KIND,
-} from "./file-failure-recovery.ts";
-import {
+	assertMutationActive,
+	bindFileMutation,
 	FileMutationIdentityError,
-	FileMutationIntentController,
+	type FileMutationIntentController,
 	type FileMutationLease,
 	FileMutationPreflightError,
+	type FileMutationToolOptions,
 	normalizeFilePathIdentity,
 	type OpenEditFileInspection,
 	resolveMutationPathTarget,
@@ -70,14 +65,6 @@ const MAX_STALE_LEASE_REFRESHES = 2;
 
 type EditRenderState = {
 	callComponent?: EditCallRenderComponent;
-};
-
-type LegacyEditToolInput = {
-	path?: unknown;
-	edits?: unknown;
-	payloadRef?: unknown;
-	oldText?: unknown;
-	newText?: unknown;
 };
 
 async function readOpenFile(handle: FileHandle): Promise<Buffer> {
@@ -125,41 +112,27 @@ export const localEditOperations: EditOperations = {
 	},
 };
 
-export interface EditToolOptions {
-	/** Custom operations for file editing. Default: local filesystem */
-	operations?: EditOperations;
+export interface EditToolOptions extends FileMutationToolOptions<EditOperations> {
 	/** User-declared source charsets by glob, consulted before the project's `.editorconfig`. */
 	fileEncodings?: readonly FileEncodingRule[];
-	/** Shared backend identity for exact cross-tool recovery with custom operations. */
-	failureRecoveryAuthority?: FileFailureRecoveryAuthority;
-	/** Session-owned harness preflight and exact-content-reference authority. */
-	intentController?: FileMutationIntentController;
 }
 
-function isSingleEditInput(value: unknown): value is Edit {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		!Array.isArray(value) &&
-		typeof (value as Record<string, unknown>).oldText === "string" &&
-		typeof (value as Record<string, unknown>).newText === "string"
-	);
+function isSingleEditInput(value: unknown, accepts: typeof isNonNullObject): value is Edit {
+	return accepts(value) && typeof value.oldText === "string" && typeof value.newText === "string";
 }
 
 function prepareEditArguments(input: unknown): EditToolInput {
-	if (!input || typeof input !== "object" || Array.isArray(input)) {
+	if (!isRecordObject(input)) {
 		return input as EditToolInput;
 	}
 
-	let args = input as Record<string, unknown>;
-
-	const legacy = args as LegacyEditToolInput;
-	if (typeof legacy.oldText === "string" && typeof legacy.newText === "string") {
-		const edits = Array.isArray(legacy.edits) ? [...legacy.edits] : [];
-		edits.push({ oldText: legacy.oldText, newText: legacy.newText });
-		const { oldText: _oldText, newText: _newText, ...rest } = legacy;
+	let args = input;
+	if (isSingleEditInput(args, isRecordObject)) {
+		const edits = Array.isArray(args.edits) ? [...args.edits] : [];
+		edits.push({ oldText: args.oldText, newText: args.newText });
+		const { oldText: _oldText, newText: _newText, ...rest } = args;
 		args = { ...rest, edits };
-	} else if (isSingleEditInput(args.edits)) {
+	} else if (isSingleEditInput(args.edits, isRecordObject)) {
 		args = { ...args, edits: [args.edits] };
 	}
 
@@ -171,12 +144,7 @@ function validateEdits(edits: unknown): Edit[] {
 		throw new Error("Edit tool input is invalid. edits must contain at least one replacement.");
 	}
 	for (const edit of edits) {
-		if (
-			typeof edit !== "object" ||
-			edit === null ||
-			typeof edit.oldText !== "string" ||
-			typeof edit.newText !== "string"
-		) {
+		if (!isSingleEditInput(edit, isNonNullObject)) {
 			throw new Error("Edit tool input is invalid. Every edit requires string oldText and newText fields.");
 		}
 	}
@@ -258,7 +226,7 @@ function getRenderablePreviewInput(args: RenderableEditArgs | undefined): { path
 		return { path, edits: args.edits };
 	}
 
-	if (isSingleEditInput(args.edits)) {
+	if (isSingleEditInput(args.edits, isRecordObject)) {
 		return { path, edits: [args.edits] };
 	}
 
@@ -412,28 +380,17 @@ function buildEditCallComponent(
 	const blockMeta =
 		blockCount === undefined ? "" : theme.fg("dim", ` · ${blockCount} block${blockCount === 1 ? "" : "s"}`);
 
-	if (!options?.expanded) {
-		component.addChild(new Text(`${header}${blockMeta}`, 0, 0));
-		if (component.preview) {
-			const body =
-				"error" in component.preview
-					? theme.fg("error", component.preview.error)
-					: renderDiff(component.preview.diff);
-			const snippet = snippetLines(body, COLLAPSED_EDIT_SNIPPET_LINES);
-			if (snippet) component.addChild(new Text(snippet, 0, 0));
-		}
-		return component;
-	}
-
-	component.addChild(new Text(header, 0, 0));
-	if (!component.preview) {
-		return component;
-	}
-
+	component.addChild(new Text(options?.expanded ? header : header + blockMeta, 0, 0));
+	if (!component.preview) return component;
 	const body =
 		"error" in component.preview ? theme.fg("error", component.preview.error) : renderDiff(component.preview.diff);
-	component.addChild(new Spacer(1));
-	component.addChild(new Text(body, 0, 0));
+	if (options?.expanded) {
+		component.addChild(new Spacer(1));
+		component.addChild(new Text(body, 0, 0));
+	} else {
+		const snippet = snippetLines(body, COLLAPSED_EDIT_SNIPPET_LINES);
+		if (snippet) component.addChild(new Text(snippet, 0, 0));
+	}
 	return component;
 }
 
@@ -464,16 +421,7 @@ function buildEditToolDefinition(
 	options?: EditToolOptions,
 ): ToolDefinition<typeof editSchema, EditToolDetails | undefined, EditRenderState> {
 	const ops = options?.operations ?? localEditOperations;
-	const failureRecoveryAuthority = selectFileFailureRecoveryAuthority(
-		options?.operations !== undefined,
-		options?.failureRecoveryAuthority,
-	);
-	if (options?.operations && !options.intentController) {
-		throw new Error("Custom edit operations require a matching file mutation intent controller.");
-	}
-	const intentController = options?.intentController ?? new FileMutationIntentController();
-	intentController.assertOperationsDialect(options?.operations !== undefined);
-	const retargetRecoveryAuthority = createAgentToolFailureRecoveryAuthority();
+	const { intentController, failureRecovery } = bindFileMutation("edit", cwd, options);
 	let cachedMatchPlan: CachedEditMatchPlan | undefined;
 	return {
 		name: "edit",
@@ -487,63 +435,9 @@ function buildEditToolDefinition(
 		renderShell: "self",
 		prepareArguments: prepareEditArguments,
 		failureRecovery: {
+			...failureRecovery,
 			getFailureEvidence: (_params, failure) =>
 				failure.failureCode === "edit_old_text_not_found" ? failure.message : undefined,
-			getFailureTargets: (params, failure) => {
-				if (failure.failureCode === "mutation_retarget_required") {
-					return [
-						{
-							authority: retargetRecoveryAuthority,
-							kind: EDIT_RETARGET_RECOVERY_TARGET_KIND,
-							scope: intentController.resolvePath(params.path, cwd),
-						},
-					];
-				}
-				if (
-					(failure.failureCode === "edit_old_text_not_found" || failure.failureCode === "encoding_corruption") &&
-					failureRecoveryAuthority
-				) {
-					return [
-						fileRecoveryTarget(
-							failureRecoveryAuthority,
-							failure.failureCode === "encoding_corruption"
-								? FILE_ENCODING_RECOVERY_TARGET_KIND
-								: FILE_CURRENT_TEXT_RECOVERY_TARGET_KIND,
-							params.path,
-							cwd,
-							intentController.pathOptions,
-						),
-					];
-				}
-				return [];
-			},
-			actions: [
-				{
-					kind: "correct",
-					authority: retargetRecoveryAuthority,
-					targetKind: EDIT_RETARGET_RECOVERY_TARGET_KIND,
-					instruction:
-						"Use edit with the retained payloadRef and a corrected path naming the intended existing file.",
-				},
-				...(failureRecoveryAuthority
-					? [
-							{
-								kind: "correct" as const,
-								authority: failureRecoveryAuthority.contractAuthority,
-								targetKind: FILE_ENCODING_RECOVERY_TARGET_KIND,
-								instruction:
-									"The harness already resolved the encoding; fix the replacement the diagnostic names, or pass encoding only when authoritative metadata shows the resolved codec is wrong. Its managed Python codec preserves BOM, individual newlines and untouched bytes.",
-							},
-							{
-								kind: "repair" as const,
-								authority: failureRecoveryAuthority.contractAuthority,
-								targetKind: WORKSPACE_MUTATED_RECOVERY_TARGET_KIND,
-								instruction:
-									"When a command failed because workspace contents need repair, edit the existing file and rerun that exact command.",
-							},
-						]
-					: []),
-			],
 		},
 		async execute(toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, _ctx?) {
 			const validated = validateEditInput(input);
@@ -566,15 +460,7 @@ function buildEditToolDefinition(
 			return intentController.withMutationQueue(
 				absolutePath,
 				async () => {
-					// Do not reject from an abort event listener here: that would release the
-					// mutation queue while an in-flight filesystem operation may still finish.
-					// Checking signal.aborted after each await observes the same aborts while
-					// keeping the queue locked until the current operation has settled.
-					const throwIfAborted = (): void => {
-						if (signal?.aborted) throw new Error("Operation aborted");
-					};
-
-					throwIfAborted();
+					assertMutationActive(signal);
 					let payloadRef: string | undefined;
 					let encoding = validated.encoding;
 					let edits: Edit[];
@@ -585,7 +471,7 @@ function buildEditToolDefinition(
 						const retained: unknown = JSON.parse(
 							await intentController.readMutationPayload(payloadRef, "edit", signal),
 						);
-						if (!retained || typeof retained !== "object" || !("edits" in retained))
+						if (!isNonNullObject(retained) || !("edits" in retained))
 							throw new Error("Invalid retained edit payload");
 						edits = validateEdits(retained.edits);
 						const retainedEncoding = "encoding" in retained ? retained.encoding : undefined;
@@ -607,7 +493,7 @@ function buildEditToolDefinition(
 							fileEncodings: options?.fileEncodings,
 							signal,
 						});
-						throwIfAborted();
+						assertMutationActive(signal);
 						encoding = resolved?.encoding;
 						encodingSource = resolved ? describeFileEncodingSource(resolved, cwd) : undefined;
 						if (encoding === undefined) {
@@ -615,7 +501,7 @@ function buildEditToolDefinition(
 								(stats) => stats.mtimeMs,
 								() => undefined,
 							);
-							throwIfAborted();
+							assertMutationActive(signal);
 							const cached =
 								sourceMtimeMs === undefined
 									? undefined
@@ -663,11 +549,11 @@ function buildEditToolDefinition(
 						  }
 						| undefined
 					> => {
-						throwIfAborted();
+						assertMutationActive(signal);
 						const opened = await ops.openFile(absolutePath);
 						try {
 							if (!(await confirmLeaseOrRefresh(opened))) return undefined;
-							throwIfAborted();
+							assertMutationActive(signal);
 
 							const buffer = await opened.readFile();
 							const {
@@ -675,7 +561,7 @@ function buildEditToolDefinition(
 								bom,
 								recovery: recovered,
 							} = await decodeEditDocument(buffer, path, encoding, signal);
-							throwIfAborted();
+							assertMutationActive(signal);
 
 							// Strip BOM before matching. The model will not include an invisible BOM in oldText.
 							const normalizedContent = normalizeToLF(content);
@@ -685,8 +571,7 @@ function buildEditToolDefinition(
 									: undefined;
 							if (cachedForInput) cachedMatchPlan = undefined;
 							const matchPlanReused =
-								cachedForInput !== undefined &&
-								cachedForInput.sourceDigest === digestNormalizedEditSource(normalizedContent);
+								cachedForInput !== undefined && cachedForInput.sourceDigest === sha256Hex(normalizedContent);
 							let applied: ReturnType<typeof applyEditMatchPlanToSource>;
 							try {
 								const plan = matchPlanReused
@@ -700,7 +585,7 @@ function buildEditToolDefinition(
 										)
 									: error;
 							}
-							throwIfAborted();
+							assertMutationActive(signal);
 
 							const finalContent = recovered
 								? await recovered.encode(applied.splices)
@@ -709,7 +594,7 @@ function buildEditToolDefinition(
 								rememberDetectedFileEncoding(absolutePath, sourceMtimeMs, recovered.encoding);
 							}
 							if (!(await confirmLeaseOrRefresh(opened))) return undefined;
-							throwIfAborted();
+							assertMutationActive(signal);
 							const expectedContent = Buffer.isBuffer(finalContent)
 								? Buffer.from(finalContent)
 								: Buffer.from(finalContent, "utf8");
@@ -731,7 +616,7 @@ function buildEditToolDefinition(
 								if (written !== undefined)
 									rememberDetectedFileEncoding(absolutePath, written, recovered.encoding);
 							}
-							throwIfAborted();
+							assertMutationActive(signal);
 							return {
 								baseContent: applied.baseContent,
 								newContent: applied.newContent,

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync, type FSWatcher, statSync, watch } from "node:fs";
 import { join, resolve } from "node:path";
 import { type Static, Type } from "typebox";
@@ -6,6 +5,7 @@ import { Value } from "typebox/value";
 import { getAgentDir, getBundledResourcesDir } from "../../config.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { readSessionLeaseHolders } from "../../kernel/session/session-bundle-lifecycle.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { canonicalizeWatchDir } from "../../utils/fs-watch.ts";
 import { getProcessWorkRun } from "../../utils/work-directory.ts";
 import {
@@ -490,21 +490,13 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 		}
 		// Tool-call identity is session-scoped; the mutable transcript leaf must not turn a replay
 		// into a new task after its result has already been appended.
-		const id =
-			params.launchKey ??
-			`job-${createHash("sha256")
-				.update(JSON.stringify([ctx.sessionManager.getSessionId(), toolCallId]))
-				.digest("hex")
-				.slice(0, 40)}`;
+		const id = params.launchKey ?? `job-${sha256Json([ctx.sessionManager.getSessionId(), toolCallId]).slice(0, 40)}`;
 		const cwd = resolve(ctx.cwd, params.cwd ?? ".");
 		const result: NewCollaborationJob = {
 			id,
 			parentSessionId: ctx.sessionManager.getSessionId(),
 			parentSessionFile: ctx.sessionManager.getSessionFile(),
-			sessionName: `pi-${createHash("sha256")
-				.update(JSON.stringify([ctx.sessionManager.getSessionId(), id]))
-				.digest("hex")
-				.slice(0, 40)}`,
+			sessionName: `pi-${sha256Json([ctx.sessionManager.getSessionId(), id]).slice(0, 40)}`,
 			cwd,
 			title: params.workspaceName ?? params.title ?? id,
 			createdAt: Date.now(),
@@ -566,9 +558,7 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 			Object.assign(env, invocation.environment);
 			const resources = !spec.resourceProfile ? pi.getEffectiveResourceProfile() : undefined;
 			const resourceJson = resources && Object.keys(resources).length ? JSON.stringify(resources) : undefined;
-			const resourceName = resourceJson
-				? `collaboration-${createHash("sha256").update(resourceJson).digest("hex").slice(0, 12)}`
-				: undefined;
+			const resourceName = resourceJson ? `collaboration-${sha256Hex(resourceJson).slice(0, 12)}` : undefined;
 			const profile = deriveWorkerLaunchProfile({
 				identity: `collaboration-profile:${id}:${agentId}`,
 				inheritedTools: provider === "pi" ? pi.getActiveTools() : undefined,

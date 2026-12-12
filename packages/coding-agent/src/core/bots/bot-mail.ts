@@ -7,7 +7,7 @@
  * send, `workerMail`),
  * never as the words name it, and its place in its chain. Mail is the owner's automation, never the owner's words: it
  * carries no owner evidence, starts no goal, and never makes a bot or brings a retired one back (only the owner's direct
- * word does, `isOwnerDirect`); mail a third party's words reached is a third party's mail (an `inbound-channel` record
+ * word does, `botMessageRoute`); mail a third party's words reached is a third party's mail (an `inbound-channel` record
  * that keeps its sender and its place). A receiver another process hosts finds it in its inbox as a mail record
  * (`bot-inbox.ts`).
  *
@@ -24,10 +24,11 @@
  * while that turn runs (`WorkerMailLedger`), and the turn's mail is one past it.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { MAX_TURN_ORIGIN_HOP, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import { BOT_MEMORY_BLOCK_SEPARATOR } from "../delegation/bot-chat-text.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { withBotMemoryBlock } from "../delegation/bot-chat-text.ts";
 import type {
 	BotDeliveryOptions,
 	BotDeliveryOrigin,
@@ -210,13 +211,13 @@ export function workerMail(input: {
 	readonly room?: string;
 }): ReturnedMail {
 	const { sessionId, runtime, name, text, thirdParty, mailId, room } = input;
-	const mail = returnedMail({ kind: "worker", sessionId, runtime }, text, thirdParty, mailId, name, input.hop ?? 1);
-	return room ? { ...mail, prompt: `${mail.prompt}${BOT_MEMORY_BLOCK_SEPARATOR}${room}` } : mail;
+	const mail = returnedMail({ kind: "worker", sessionId, runtime }, text, thirdParty, mailId, input.hop, name);
+	return room ? { ...mail, prompt: withBotMemoryBlock(mail.prompt, room) } : mail;
 }
 
 /** The mail id a send derives from its replay key (one tool invocation's), shaped as a random one is. */
 export function replayedMailId(replayKey: string): string {
-	const hex = createHash("sha256").update(replayKey).digest("hex");
+	const hex = sha256Hex(replayKey);
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
@@ -225,8 +226,8 @@ function returnedMail(
 	text: string,
 	thirdParty: boolean,
 	mailId: string,
-	workerName?: string,
 	hop = 1,
+	workerName?: string,
 ): ReturnedMail {
 	return {
 		prompt: botMailPrompt(address, hop, text, false, workerName),
@@ -278,17 +279,6 @@ export interface BotMailHost {
 	): Promise<BotOperatorMessageDispatchResult>;
 }
 
-/** The bots `from` may mail: every bot that answers in a session of its own, not retired, not a joined machine, not itself. */
-function botMailPeers(
-	bots: readonly PersistentBotRecord[],
-	from: string,
-	runsAsSession: (record: PersistentBotRecord) => boolean,
-): BotMailPeer[] {
-	return bots
-		.filter((bot) => bot.agentId !== from && bot.retired !== true && bot.remote !== true && runsAsSession(bot))
-		.map((bot) => ({ agentId: bot.agentId, displayName: bot.displayName }));
-}
-
 /**
  * Why `from` may not mail `to` (the bot `record`); undefined when it may. Mail never makes a bot nor brings a retired one
  * back, and a bot that answers only in a worker's run (a leader, a leader's bot, a profile only a worker holds) or a
@@ -331,7 +321,19 @@ export class BotMail {
 
 	private peers(agentId: string): readonly BotMailPeer[] {
 		const { sender } = this.sending(agentId);
-		return botMailPeers(this.host.store().listBots(), agentId, (record) => this.host.runsAsSession(record, sender));
+		const runsHere = (record: PersistentBotRecord) => this.host.runsAsSession(record, sender);
+		return this.host
+			.store()
+			.listBots()
+			.filter((bot) => !botMailTargetRefusal(agentId, bot.agentId, bot, runsHere))
+			.map(({ agentId, displayName }) => ({ agentId, displayName }));
+	}
+
+	private requireTarget(from: string, to: string, sender: BotSender): void {
+		const refusal = botMailTargetRefusal(from, to, this.host.store().getBot(to), (record) =>
+			this.host.runsAsSession(record, sender),
+		);
+		if (refusal) throw new Error(refusal);
 	}
 
 	/**
@@ -345,20 +347,10 @@ export class BotMail {
 			throw new Error(
 				`Not sent: this would be mail ${hop} in one chain of mails, past the bound of ${MAX_BOT_MAIL_HOPS}. Stop the exchange and report what you have in your answer.`,
 			);
-		const refusal = botMailTargetRefusal(fromId, to, this.host.store().getBot(to), (record) =>
-			this.host.runsAsSession(record, sender),
-		);
-		if (refusal) throw new Error(refusal);
+		this.requireTarget(fromId, to, sender);
 		const address: BotMailAddress = { kind: "bot", agentId: fromId };
 		const mailId = replayedMailId(JSON.stringify(["bot", fromId, to, invocationIdentity]));
-		const origin = agentMailTurnOrigin({
-			from: botMailAddressText(address),
-			hop,
-			ref: botMailRef(mailId),
-			shown: text,
-			thirdParty,
-		});
-		return this.deliver(to, { prompt: botMailPrompt(address, hop, text, false), origin }, sender);
+		return this.deliver(to, returnedMail(address, text, thirdParty, mailId, hop), sender);
 	}
 
 	/**
@@ -366,10 +358,7 @@ export class BotMail {
 	 * Refused, in words for the worker's model, when `to` takes no mail or its inbox is full, as a bot's mail is.
 	 */
 	async fromWorker(from: string, to: string, mail: ReturnedMail, sender: BotSender): Promise<BotMailSent> {
-		const refusal = botMailTargetRefusal(from, to, this.host.store().getBot(to), (record) =>
-			this.host.runsAsSession(record, sender),
-		);
-		if (refusal) throw new Error(refusal);
+		this.requireTarget(from, to, sender);
 		return this.deliver(to, mail, sender);
 	}
 

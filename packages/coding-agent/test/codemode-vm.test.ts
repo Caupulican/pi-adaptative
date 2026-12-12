@@ -16,6 +16,15 @@ it("lexes comments, template expressions and regexes with source locations", () 
 	expect(() => parseScript("\nconst x = ;")).toThrow(/line 2/);
 });
 
+it.each([
+	["'text\n", "string"],
+	["/pattern\r", "regular expression"],
+	["/pattern\\\n", "regular expression"],
+	["/pattern\\", "regular expression"],
+])("reports the opening location of an unterminated literal %j", (source, kind) => {
+	expect(() => tokenize(`\n  ${source}`)).toThrow(`Unterminated ${kind} literal (line 2:3)`);
+});
+
 it("erases TS declarations and annotations and preserves top-level return, destructuring and lexical closures", async () => {
 	const result = await runConfinedScript(`
 		type Row = { value: number };
@@ -31,6 +40,72 @@ it("erases TS declarations and annotations and preserves top-level return, destr
 	expect(result.value).toBe(7);
 	expect(result.logs).toEqual(["rows 2"]);
 	expect(result.steps).toBeGreaterThan(0);
+});
+
+it("applies typed defaults to declarations, named expressions and async methods", async () => {
+	const result = await runConfinedScript(`
+		function pick<T>(n: number = 3): number { return n; }
+		const other = function named<T>(n: number = 4): number { return n; };
+		const bag = { async run<T>({ a = 5, b: alias = 6 } = {}): Promise<number> { return a + alias; } };
+		let x;
+		({ x = 7 } = {});
+		return [pick(), other(), await bag.run(), x];
+	`);
+	expect(result.value).toEqual([3, 4, 11, 7]);
+	expect(() => parseScript("function () {}")).toThrow("Expected 'id'");
+	expect(() => parseScript("function f(...xs, n) {}")).toThrow("Expected ')' but found 'n'");
+});
+
+it("preserves labelled exits, per-iteration closures and rest bindings after suspension", async () => {
+	const result = await runConfinedScript(`
+		const visits = [];
+		outer: for (let i = 0; await Promise.resolve(i < 4); i++) {
+			if (i === 1) continue;
+			visits.push(() => i);
+			for (const [n] of [[i]]) { if (n === 2) break outer; }
+		}
+		let count = 0;
+		do { count++; } while (await Promise.resolve(false));
+		while (count < 3) { await Promise.resolve(count); count++; }
+		function unpack([first,,...rest], ...args) { return [first, rest, args]; }
+		try { throw [9, 8, 7]; } catch ([n,,...tail]) {
+			return [visits.map(fn => fn()), count, unpack([n, 8, ...tail], 2, 3)];
+		}
+	`);
+	expect(result.value).toEqual([[0, 2], 3, [9, [7], [2, 3]]]);
+});
+
+it("evaluates computed update targets once and keeps logical assignment lazy", async () => {
+	const result = await runConfinedScript(`
+		let calls = 0;
+		function key() { calls++; return "x"; }
+		const row = { x: 2, y: 8 };
+		const old = row[await Promise.resolve(key())]++;
+		const next = ++row[key()];
+		row[key()] ||= key();
+		row[key()] += await Promise.resolve(3);
+		const { x, ...rest } = row;
+		return [old, next, x, calls, Object.entries(rest)];
+	`);
+	expect(result.value).toEqual([2, 4, 7, 4, [["y", 8]]]);
+});
+
+it("distinguishes computed bindings from literal keys and rejects computed shorthand at the key", () => {
+	expect(() => parseScript("const {[a,b]: v} = row")).not.toThrow();
+	expect(() => parseScript("({[a,b]: 1})")).toThrow("Expected ']' but found ','");
+	expect(() => parseScript("const {[x]} = row")).toThrow("Expected ':' after computed destructuring key (line 1:8)");
+	expect(() => parseScript("({[x]})")).toThrow("Expected ':' after computed property name (line 1:3)");
+});
+
+it("keeps update locations, validates both targets and stops postfix parsing at newlines", () => {
+	expect(parseScript("  ++n;\n  n!--;\nx\n++y;").body).toMatchObject([
+		{ expression: { prefix: true, operator: "++", line: 1, column: 3, argument: { column: 5 } } },
+		{ expression: { prefix: false, operator: "--", line: 2, column: 3 } },
+		{ expression: { type: "Identifier", name: "x" } },
+		{ expression: { prefix: true, line: 4, column: 1 } },
+	]);
+	expect(() => parseScript("++1;")).toThrow("Invalid left-hand side in assignment (line 1:3)");
+	expect(() => parseScript("1++;")).toThrow("Invalid left-hand side in assignment (line 1:1)");
 });
 
 it.each(["Promise.all([start(1), start(2), start(3)])", "Promise.all([1, 2, 3].map(async n => await start(n)))"])(
@@ -125,6 +200,20 @@ it("charges array-like input and array growth against the same allocation budget
 	]) {
 		await expect(runConfinedScript(code, { maxAllocations: 5 })).rejects.toThrow(/allocation limit/);
 	}
+});
+
+it("snapshots matchAll cursors and advances empty Unicode matches across both engines", async () => {
+	const result = await runConfinedScript(`
+		return [/x*/gu, /(?:x|y)*/gu].map(rx => {
+			const matches = "😀".matchAll(rx);
+			rx.lastIndex = 2;
+			return [[...matches].map(m => m.index), rx.lastIndex, "😀".replace(rx, "-"), rx.lastIndex];
+		});
+	`);
+	expect(result.value).toEqual([
+		[[0, 2], 2, "-😀-", 0],
+		[[0, 2], 2, "-😀-", 0],
+	]);
 });
 
 it("matches full JS regex groups, alternations, quantifiers and replacements safely without ReDoS", async () => {
@@ -238,8 +327,14 @@ it("flattens repeated references in order, bounds visits, and rejects cyclic tra
 	);
 });
 
-it("checks string growth during joins and replacement, including UTF-8", async () => {
-	for (const code of ['return ["é","é","é"].join("");', 'return "abc".replaceAll("", "é");']) {
+it("checks UTF-8 string growth during joins, replacement and template evaluation", async () => {
+	for (const code of [
+		'return ["é","é","é"].join("");',
+		'return "abc".replaceAll("", "é");',
+		"return `ééé`;",
+		`return \`é\${"é"}é\`;`,
+		`return \`é\${await "é"}é\`;`,
+	]) {
 		await expect(runConfinedScript(code, { maxStringBytes: 5 })).rejects.toThrow(/maximum size/);
 	}
 });

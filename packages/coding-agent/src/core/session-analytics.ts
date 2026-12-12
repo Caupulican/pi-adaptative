@@ -7,18 +7,13 @@
  * /context window estimate, and HTML/JSONL export of the current branch.
  */
 
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Model, Usage } from "@caupulican/pi-ai";
 import { calculateContextTokens, estimateContextTokens } from "../kernel/compaction/compaction.ts";
 import { messageRevision } from "../kernel/message-revision.ts";
 import type { SessionEntry } from "../kernel/session/session-entries.ts";
-import {
-	CURRENT_SESSION_VERSION,
-	getLatestCompactionEntry,
-	type SessionHeader,
-	type SessionManager,
-} from "../kernel/session/session-manager.ts";
+import { CURRENT_SESSION_VERSION, type SessionHeader, type SessionManager } from "../kernel/session/session-manager.ts";
 import { FileSnapshotChangedError } from "../kernel/storage/bounded-file.ts";
 import type { AgentMessage, AgentState } from "../kernel/types.ts";
 import { addUsage, createEmptyUsage } from "../kernel/usage.ts";
@@ -72,18 +67,12 @@ import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
 import type { ContextUsage, ToolDefinition } from "./extensions/index.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
-import { resolveSessionEntryIndex } from "./session-entry-index.ts";
+import { LatestCompactionEntryScan } from "./session-entry-index.ts";
 import { writeJsonLinesSync } from "./session-jsonl-writer.ts";
+import { captureSessionBinding, isSessionBindingCurrent, type SessionBinding } from "./session-snapshot.ts";
 import type { SpawnedUsageOptions } from "./spawned-usage.ts";
-import { isToolArgumentValidationLogRecord, type ToolArgumentValidationLogRecord } from "./tool-recovery-records.ts";
-import {
-	consumeToolArgumentValidationRecord,
-	createEmptyToolArgumentValidationStats,
-	getToolRecoveryRecordSequence,
-	readPersistedToolRecoveryStats,
-	type ToolArgumentValidationRecord,
-	type ToolArgumentValidationStats,
-} from "./tool-recovery-stats.ts";
+import type { ToolArgumentValidationStats } from "./tool-recovery-stats.ts";
+import { isNonNullObject, isRecordObject } from "./util/value-guards.ts";
 
 export type { SpawnedUsageOptions };
 
@@ -103,8 +92,6 @@ export interface DurableUsageReading {
 export interface SessionAnalyticsSettingsSource {
 	getTheme(): string | undefined;
 }
-
-export const TOOL_ARGUMENT_VALIDATION_CUSTOM_TYPE = "tool_argument_validation";
 
 /**
  * The sessions cross-session totals cover: every project's default directory under this session's own agent dir (the
@@ -144,7 +131,7 @@ export interface SessionAnalyticsDeps {
 	/** Resolve a tool definition for the HTML export's custom-tool renderer. */
 	getToolDefinition(name: string): ToolDefinition | undefined;
 	/** Sidecar recovery telemetry log; read on demand so turn handling never writes session custom entries. */
-	getToolRecoveryEventLogPath(): string;
+	getToolArgumentValidationStats(): ToolArgumentValidationStats;
 	/** This session's real agent dir (may differ from the process-global default — see
 	 * `AgentSessionConfig.agentDir`); HTML export's path-alias table lives under it. */
 	getAgentDir(): string;
@@ -159,10 +146,7 @@ export class SessionAnalytics {
 	private dailyRefresh: Promise<void> | undefined;
 	private dailyRetryAfter = 0;
 	/** All accounting memos belong to one append-only session lineage, not to its entry count. */
-	private _accountingSession?: {
-		session: SessionManager;
-		sessionId: string;
-		sessionFile: string | undefined;
+	private _accountingSession?: SessionBinding & {
 		lastEntry: SessionEntry | undefined;
 		entryCount: number;
 	};
@@ -198,14 +182,7 @@ export class SessionAnalytics {
 		summary: SessionTaskAndModelSummary;
 	};
 	private _rawSpawnedReports?: { entryCount: number; entries: Map<string, string> };
-	/** Cumulative stats initialized once from persisted telemetry, then updated without retaining record details. */
-	private _toolArgumentValidationStats: ToolArgumentValidationStats | undefined;
-	/** Incremental context-usage state keyed by the append-only branch leaf. */
-	private _postCompactionUsageCache?: {
-		leafId: string | null;
-		hasCompaction: boolean;
-		hasPostCompactionUsage: boolean;
-	};
+	private readonly compaction = new LatestCompactionEntryScan();
 
 	private readonly deps: SessionAnalyticsDeps;
 	private readonly accountingHistory: SessionAccountingHistory;
@@ -269,7 +246,7 @@ export class SessionAnalytics {
 			}
 		}
 
-		const toolArgumentValidation = this.getToolArgumentValidationStats();
+		const toolArgumentValidation = this.deps.getToolArgumentValidationStats();
 		const compactionGates = this.getCompactionGateStats();
 
 		return {
@@ -302,20 +279,19 @@ export class SessionAnalytics {
 		for (const entry of this.deps.getSessionManager().getEntries()) {
 			if (entry.type !== "compaction") continue;
 			const details = entry.details;
-			if (!details || typeof details !== "object") continue;
-			const rawGateFailures = (details as { verificationGateFailures?: unknown }).verificationGateFailures;
-			const rawGapFills = (details as { deterministicGapFills?: unknown }).deterministicGapFills;
-			const rawChecks = (details as { verificationGateChecks?: unknown }).verificationGateChecks;
+			if (!isNonNullObject(details)) continue;
+			const rawGateFailures = details.verificationGateFailures;
+			const rawGapFills = details.deterministicGapFills;
+			const rawChecks = details.verificationGateChecks;
 			const entryGateFailures =
 				typeof rawGateFailures === "number" && Number.isFinite(rawGateFailures) ? rawGateFailures : 0;
 			const entryGapFills = typeof rawGapFills === "number" && Number.isFinite(rawGapFills) ? rawGapFills : 0;
 			gateFailures += entryGateFailures;
 			deterministicGapFills += entryGapFills;
 			if (entryGateFailures > 0) compactionsWithGateFailures++;
-			if (rawChecks && typeof rawChecks === "object" && !Array.isArray(rawChecks)) {
-				for (const [check, rawStats] of Object.entries(rawChecks)) {
-					if (!rawStats || typeof rawStats !== "object" || Array.isArray(rawStats)) continue;
-					const stats = rawStats as Record<string, unknown>;
+			if (isRecordObject(rawChecks)) {
+				for (const [check, stats] of Object.entries(rawChecks)) {
+					if (!isRecordObject(stats)) continue;
 					const failures = stats.failures;
 					if (typeof failures !== "number" || !Number.isFinite(failures) || failures <= 0) continue;
 					const current = checks.get(check) ?? { failures: 0 };
@@ -337,64 +313,6 @@ export class SessionAnalytics {
 			}
 		}
 		return { gateFailures, deterministicGapFills, compactionsWithGateFailures, checks: Object.fromEntries(checks) };
-	}
-
-	recordToolArgumentValidation(record: ToolArgumentValidationLogRecord): void {
-		const stats = this.getToolArgumentValidationStats();
-		consumeToolArgumentValidationRecord(stats, record);
-		this._toolArgumentValidationStats = stats;
-	}
-
-	private readToolArgumentValidationSidecarRecords(): ToolArgumentValidationLogRecord[] {
-		const filePath = this.deps.getToolRecoveryEventLogPath();
-		if (!existsSync(filePath)) return [];
-		const records: ToolArgumentValidationLogRecord[] = [];
-		try {
-			const sessionId = this.deps.getSessionManager().getSessionId();
-			for (const line of readFileSync(filePath, "utf-8").split("\n")) {
-				if (line.trim().length === 0) continue;
-				const parsed = JSON.parse(line) as unknown;
-				if (!isToolArgumentValidationLogRecord(parsed) || parsed.sessionId !== sessionId) continue;
-				records.push(parsed);
-			}
-		} catch {
-			return [];
-		}
-		return records;
-	}
-
-	getToolArgumentValidationStats(): ToolArgumentValidationStats {
-		if (this._toolArgumentValidationStats) return structuredClone(this._toolArgumentValidationStats);
-		const eventLogPath = this.deps.getToolRecoveryEventLogPath();
-		const sessionId = this.deps.getSessionManager().getSessionId();
-		const persisted = readPersistedToolRecoveryStats(eventLogPath, sessionId);
-		const stats = persisted ? structuredClone(persisted.stats) : createEmptyToolArgumentValidationStats();
-		const seen = new Set<string>();
-		const consume = (record: ToolArgumentValidationRecord, key: string): void => {
-			if (seen.has(key)) return;
-			seen.add(key);
-			consumeToolArgumentValidationRecord(stats, record);
-		};
-
-		for (const entry of this.deps.getSessionManager().getEntries()) {
-			if (entry.type !== "custom" || entry.customType !== TOOL_ARGUMENT_VALIDATION_CUSTOM_TYPE) continue;
-			const record = entry.data as ToolArgumentValidationRecord | undefined;
-			if (record?.version !== 1) continue;
-			consume(record, `legacy:${entry.id}`);
-		}
-		for (const record of this.readToolArgumentValidationSidecarRecords()) {
-			if (
-				persisted &&
-				record.sessionId === sessionId &&
-				getToolRecoveryRecordSequence(record) <= persisted.lastRecordSequence
-			) {
-				continue;
-			}
-			consume(record, record.recordId);
-		}
-
-		this._toolArgumentValidationStats = stats;
-		return structuredClone(stats);
 	}
 
 	/**
@@ -502,15 +420,13 @@ export class SessionAnalytics {
 		};
 	}
 
-	private getAccountingSession(): SessionManager {
+	private getAccountingSession() {
 		const sessionManager = this.deps.getSessionManager();
 		const entryCount = sessionManager.getEntryCount?.() ?? sessionManager.getEntries().length;
 		const previous = this._accountingSession;
 		const sameLineage =
 			previous &&
-			previous.session === sessionManager &&
-			previous.sessionId === sessionManager.getSessionId() &&
-			previous.sessionFile === sessionManager.getSessionFile() &&
+			isSessionBindingCurrent(sessionManager, previous) &&
 			entryCount >= previous.entryCount &&
 			(!previous.lastEntry ||
 				(sessionManager.getEntry ? sessionManager.getEntry(previous.lastEntry.id) === previous.lastEntry : true));
@@ -522,20 +438,13 @@ export class SessionAnalytics {
 			this._costSummaryCache = undefined;
 			this._taskMetricsCache = undefined;
 		}
-		if (!sameLineage || entryCount !== previous?.entryCount) {
-			const tail =
-				entryCount > 0
-					? (sessionManager.getEntriesSince?.(entryCount - 1) ?? sessionManager.getEntries()).at(-1)
-					: undefined;
-			this._accountingSession = {
-				session: sessionManager,
-				sessionId: sessionManager.getSessionId(),
-				sessionFile: sessionManager.getSessionFile(),
-				entryCount,
-				lastEntry: tail,
-			};
-		}
-		return sessionManager;
+		if (sameLineage && entryCount === previous.entryCount) return previous;
+		const tail =
+			entryCount > 0
+				? (sessionManager.getEntriesSince?.(entryCount - 1) ?? sessionManager.getEntries()).at(-1)
+				: undefined;
+		this._accountingSession = { ...captureSessionBinding(sessionManager), entryCount, lastEntry: tail };
+		return this._accountingSession;
 	}
 
 	/**
@@ -543,8 +452,7 @@ export class SessionAnalytics {
 	 * not consult recovered or virtual accounting rows.
 	 */
 	private getRawSpawnedReportEntries(): ReadonlyMap<string, string> {
-		const session = this.getAccountingSession();
-		const count = session.getEntryCount();
+		const { session, entryCount: count } = this.getAccountingSession();
 		const index = this._rawSpawnedReports ?? { entryCount: 0, entries: new Map<string, string>() };
 		for (const entry of session.getEntriesSince(index.entryCount)) {
 			if (entry.type !== "custom" || entry.customType !== SPAWNED_USAGE_CUSTOM_TYPE) continue;
@@ -557,9 +465,8 @@ export class SessionAnalytics {
 	}
 
 	private getCurrentSessionCostTotals(): CurrentSessionCostAccumulator {
-		const sessionManager = this.getAccountingSession();
-		const entries = this.getAccountingEntries();
-		const entryCount = sessionManager.getEntryCount?.() ?? sessionManager.getEntries().length;
+		const { session: sessionManager, entryCount } = this.getAccountingSession();
+		const entries = this.accountingHistory.entries();
 		let cache = this._currentSessionCostCache;
 		const getEntriesSince = sessionManager.getEntriesSince?.bind(sessionManager);
 		if (
@@ -636,8 +543,7 @@ export class SessionAnalytics {
 	}
 
 	getCostSummary(now = new Date()): SessionCostSummary {
-		const sessionManager = this.getAccountingSession();
-		const entryCount = sessionManager.getEntryCount?.() ?? sessionManager.getEntries().length;
+		const { entryCount } = this.getAccountingSession();
 		const window = getLocalDayWindow(now);
 		const dailyTotals = this.getDailyUsageTotals(now);
 		const pending = this.deps.getPendingSemanticUsage();
@@ -690,8 +596,7 @@ export class SessionAnalytics {
 			isStreaming: this.deps.isStreaming?.(),
 			...options,
 		};
-		const sessionManager = this.getAccountingSession();
-		const entryCount = sessionManager.getEntryCount?.() ?? sessionManager.getEntries().length;
+		const { entryCount } = this.getAccountingSession();
 		const nowMs = options.nowMs ?? Date.now();
 		const goal = options.goalState;
 		const goalKey = goal
@@ -726,7 +631,7 @@ export class SessionAnalytics {
 			};
 		}
 		const summary = computeSessionTaskAndModelMetrics({
-			entries: this.getAccountingEntries(),
+			entries: this.accountingHistory.entries(),
 			goalState: options.goalState,
 			taskState: options.taskState,
 			isStreaming: options.isStreaming,
@@ -744,53 +649,39 @@ export class SessionAnalytics {
 	}
 
 	getDailyUsageTotals(now = new Date()): DailyUsageTotals {
-		const sessionManager = this.getAccountingSession();
+		const binding = this.getAccountingSession();
+		const { session: sessionManager, sessionFile } = binding;
 		const scope = usageScope(sessionManager);
 		const nowMs = now.getTime();
 		const window = getLocalDayWindow(now);
-		if (
-			this._dailyUsageCache?.sessionDir === scope &&
-			this._dailyUsageCache.windowStartMs === window.startMs &&
-			this._dailyUsageCache.windowEndMs === window.endMs &&
-			this._dailyUsageCache.expiresAt > nowMs
-		) {
-			return this._dailyUsageCache.totals;
-		}
-		if (
-			(this.dailyRefresh || nowMs < this.dailyRetryAfter) &&
-			this._dailyUsageCache?.sessionDir === scope &&
-			this._dailyUsageCache.windowStartMs === window.startMs &&
-			this._dailyUsageCache.windowEndMs === window.endMs
-		)
-			return this._dailyUsageCache.totals;
-		const sessionFile = sessionManager.getSessionFile();
-		const sessionId = sessionManager.getSessionId();
-		const liveSession = sessionFile ? { filePath: sessionFile, entries: this.getAccountingEntries() } : undefined;
 		const previous = this._dailyUsageCache;
 		const sameWindow =
 			previous?.sessionDir === scope &&
 			previous.windowStartMs === window.startMs &&
 			previous.windowEndMs === window.endMs;
-		const totals = sameWindow ? previous.totals : aggregateDailyUsageFromEntries(liveSession?.entries ?? [], window);
-		if (!sameWindow) {
-			this.dailyRetryAfter = 0;
-			this._dailyUsageCache = {
-				sessionDir: scope,
-				windowStartMs: window.startMs,
-				windowEndMs: window.endMs,
-				expiresAt: 0,
-				totals,
-			};
-		}
+		if (sameWindow && (previous.expiresAt > nowMs || this.dailyRefresh || nowMs < this.dailyRetryAfter))
+			return previous.totals;
+		const liveSession = sessionFile
+			? { filePath: sessionFile, entries: this.accountingHistory.entries() }
+			: undefined;
+		if (!sameWindow) this.dailyRetryAfter = 0;
+		const projection = sameWindow
+			? previous
+			: {
+					sessionDir: scope,
+					windowStartMs: window.startMs,
+					windowEndMs: window.endMs,
+					expiresAt: 0,
+					totals: aggregateDailyUsageFromEntries(liveSession?.entries ?? [], window),
+				};
+		this._dailyUsageCache = projection;
+		const totals = projection.totals;
 		totals.pending = true;
 		if (!this.dailyRefresh && nowMs >= this.dailyRetryAfter) {
-			const projection = this._dailyUsageCache;
-			const sessionIsCurrent = () =>
+			const refreshIsCurrent = () =>
 				!this.deps.isDisposed?.() &&
-				this.deps.getSessionManager() === sessionManager &&
-				sessionManager.getSessionId() === sessionId &&
-				sessionManager.getSessionFile() === sessionFile;
-			const refreshIsCurrent = () => sessionIsCurrent() && this._dailyUsageCache === projection;
+				isSessionBindingCurrent(this.deps.getSessionManager(), binding) &&
+				this._dailyUsageCache === projection;
 			this.dailyRefresh = aggregateDailyUsageAsync(
 				scope,
 				sessionManager.usesDefaultSessionDir(),
@@ -800,9 +691,7 @@ export class SessionAnalytics {
 				.then((refreshed) => {
 					if (!refreshIsCurrent()) return;
 					this._dailyUsageCache = {
-						sessionDir: scope,
-						windowStartMs: window.startMs,
-						windowEndMs: window.endMs,
+						...projection,
 						expiresAt: Math.min(Date.now() + 10_000, window.endMs),
 						totals: refreshed,
 					};
@@ -838,9 +727,8 @@ export class SessionAnalytics {
 	 * aggregator's per-file cache keeps the rescan of unchanged files cheap.
 	 */
 	aggregateUsageWindow(window: DailyUsageWindow): Promise<DailyUsageTotals> {
-		const sessionManager = this.getAccountingSession();
-		const sessionFile = sessionManager.getSessionFile();
-		const entries = this.getAccountingEntries();
+		const { session: sessionManager, sessionFile } = this.getAccountingSession();
+		const entries = this.accountingHistory.entries();
 		const pending = this.deps.getPendingSemanticUsage().reports;
 		if (!sessionFile) return Promise.resolve(aggregateDailyUsageFromEntries(entries, window, pending));
 		return aggregateDailyUsageAsync(
@@ -850,69 +738,6 @@ export class SessionAnalytics {
 			{ filePath: sessionFile, entries },
 			pending,
 		);
-	}
-
-	private getPostCompactionUsageState(): { hasCompaction: boolean; hasPostCompactionUsage: boolean } {
-		const sessionManager = this.deps.getSessionManager();
-		const index = resolveSessionEntryIndex(sessionManager);
-		const leafId = index?.leafId;
-		if (index && leafId !== undefined) {
-			if (this._postCompactionUsageCache?.leafId === leafId) {
-				return { ...this._postCompactionUsageCache };
-			}
-			const appended: SessionEntry[] = [];
-			const cachedLeafId = this._postCompactionUsageCache?.leafId;
-			let currentId = leafId;
-			const seen = new Set<string>();
-			while (currentId !== null && currentId !== cachedLeafId && !seen.has(currentId)) {
-				seen.add(currentId);
-				const entry = index.getEntry(currentId);
-				if (!entry) break;
-				appended.push(entry);
-				currentId = entry.parentId;
-			}
-			const extendsCachedBranch = this._postCompactionUsageCache !== undefined && currentId === cachedLeafId;
-			const state = extendsCachedBranch
-				? { ...this._postCompactionUsageCache! }
-				: { leafId: null, hasCompaction: false, hasPostCompactionUsage: false };
-			if (!extendsCachedBranch && currentId !== null) {
-				while (currentId !== null && !seen.has(currentId)) {
-					seen.add(currentId);
-					const entry = index.getEntry(currentId);
-					if (!entry) break;
-					appended.push(entry);
-					currentId = entry.parentId;
-				}
-			}
-			for (let index = appended.length - 1; index >= 0; index--) {
-				const entry = appended[index];
-				if (entry.type === "compaction") {
-					state.hasCompaction = true;
-					state.hasPostCompactionUsage = false;
-				} else if (entry.type === "message" && entry.message.role === "assistant") {
-					const assistant = entry.message;
-					if (assistant.stopReason !== "aborted" && assistant.stopReason !== "error" && state.hasCompaction) {
-						state.hasPostCompactionUsage = calculateContextTokens(assistant.usage) > 0;
-					}
-				}
-			}
-			state.leafId = leafId;
-			this._postCompactionUsageCache = state;
-			return { ...state };
-		}
-
-		const branchEntries = sessionManager.getBranch();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		if (!latestCompaction) return { hasCompaction: false, hasPostCompactionUsage: false };
-		const compactionIndex = branchEntries.lastIndexOf(latestCompaction);
-		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
-			const entry = branchEntries[index];
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-			const assistant = entry.message;
-			if (assistant.stopReason === "aborted" || assistant.stopReason === "error") continue;
-			return { hasCompaction: true, hasPostCompactionUsage: calculateContextTokens(assistant.usage) > 0 };
-		}
-		return { hasCompaction: true, hasPostCompactionUsage: false };
 	}
 
 	private _contextUsageCache?: {
@@ -931,8 +756,8 @@ export class SessionAnalytics {
 		// After compaction, the last assistant usage reflects pre-compaction context size.
 		// Walk backward only to the nearest compaction instead of rebuilding the whole branch on
 		// every footer invalidation; the distance is bounded by the live post-compaction context.
-		const compactionState = this.getPostCompactionUsageState();
-		if (compactionState.hasCompaction && !compactionState.hasPostCompactionUsage) {
+		const { checkpoint, usage } = this.compaction.find(this.deps.getSessionManager());
+		if (checkpoint && !(usage && calculateContextTokens(usage) > 0)) {
 			return { tokens: null, contextWindow, percent: null };
 		}
 
@@ -996,11 +821,7 @@ export class SessionAnalytics {
 			outputPath ?? `session-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`,
 			process.cwd(),
 		);
-		const dir = dirname(filePath);
-		if (!existsSync(dir)) {
-			mkdirSync(dir, { recursive: true });
-		}
-
+		mkdirSync(dirname(filePath), { recursive: true });
 		const header: SessionHeader = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,

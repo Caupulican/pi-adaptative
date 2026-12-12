@@ -21,6 +21,7 @@
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { readSessionLeaseHolders } from "../../kernel/session/session-bundle-lifecycle.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { awayMeteredRunsFile, configFile } from "../agent-paths.ts";
 import type { AuthStorage } from "../auth-storage.ts";
 import { realPathIdentity } from "../autonomy/path-scope.ts";
@@ -39,7 +40,7 @@ import { AwayEventFeed, AwayEventFeedUnavailable, type AwayEventSourceFactory } 
 import {
 	type AwayMeteredRunInput,
 	awayMeteredRunHold,
-	awayMeteredRunReserved,
+	awaySpendGate,
 	reserveAwayMeteredRun,
 	settleAwayMeteredRuns,
 } from "./away-metered-runs.ts";
@@ -47,7 +48,6 @@ import { type AwayParentContext, AwayParentUnavailable, openAwayParentContext } 
 import {
 	AWAY_LEASES_UNREADABLE_REASON,
 	AWAY_OFF_BRANCH_REASON,
-	awayRunMetered,
 	awayRunRefusal,
 	awaySavedRoutineRefusal,
 } from "./away-routine-admission.ts";
@@ -138,10 +138,6 @@ function emptyParentWork(): ParentWork {
 	};
 }
 
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 function fileStamp(path: string | undefined): string {
 	if (path === undefined) return "none";
 	try {
@@ -203,7 +199,6 @@ async function openAwayRoutineHost(args: {
 			if (fileStamp(args.sessionFile) === "missing") return false;
 			const reader = context.reader();
 			return (
-				origin.sessionId === reader.getSessionId() &&
 				(origin.sessionFile === undefined || origin.sessionFile === reader.getSessionFile()) &&
 				isSessionAppendAnchorCurrent(reader, origin)
 			);
@@ -343,7 +338,7 @@ export class AwayRoutineSupervisor {
 					await this.runPass();
 					this.reported.delete("pass");
 				} catch (error) {
-					this.reportOnce("pass", `Away routine supervision failed: ${errorText(error)}`);
+					this.reportOnce("pass", `Away routine supervision failed: ${causeHeadline(error)}`);
 					this.arm(this.deps.timers.port("routines").now() + OPEN_RETRY_MS);
 				}
 			}
@@ -606,7 +601,7 @@ export class AwayRoutineSupervisor {
 				} else {
 					this.reportOnce(
 						`open|${parentSessionId}`,
-						`Routines of session ${parentSessionId} could not be opened away: ${errorText(error)}`,
+						`Routines of session ${parentSessionId} could not be opened away: ${causeHeadline(error)}`,
 					);
 					this.retryAt.set(parentSessionId, nowMs + OPEN_RETRY_MS);
 					next = Math.min(next, nowMs + OPEN_RETRY_MS);
@@ -733,7 +728,7 @@ export class AwayRoutineSupervisor {
 				else
 					this.reportOnce(
 						`feed|${parentSessionId}`,
-						`Event routines of session ${parentSessionId} could not be followed away: ${errorText(error)}`,
+						`Event routines of session ${parentSessionId} could not be followed away: ${causeHeadline(error)}`,
 					);
 			}
 		}
@@ -763,7 +758,7 @@ export class AwayRoutineSupervisor {
 			} catch (error) {
 				this.reportOnce(
 					`feed-close|${parentSessionId}`,
-					`Event routines of session ${parentSessionId} did not stop cleanly away: ${errorText(error)}`,
+					`Event routines of session ${parentSessionId} did not stop cleanly away: ${causeHeadline(error)}`,
 				);
 			}
 		}
@@ -802,16 +797,7 @@ export class AwayRoutineSupervisor {
 
 	/** The away spend bound every host's claim is admitted under; finished runs carry their own settled spend. */
 	private gate(): RoutineAwayClaimGate {
-		const settings = this.deps.settings();
-		const otherCharges = this.deps.otherAwayCharges?.();
-		return {
-			maxUsdPerRun: settings.maxUsdPerRun,
-			maxUsdPerDay: settings.maxUsdPerDay,
-			...(otherCharges ? { otherCharges } : {}),
-			spendsMetered: (definition) =>
-				awayRunMetered(definition.executionSnapshot?.savedIntent, this.deps.modelRegistry),
-			reservedMetered: awayMeteredRunReserved(this.deps.agentDir),
-		};
+		return awaySpendGate(this.deps, this.deps.settings(), this.deps.otherAwayCharges?.());
 	}
 
 	private async closeHosts(parentSessionIds: readonly string[]): Promise<void> {
@@ -831,7 +817,7 @@ export class AwayRoutineSupervisor {
 		} catch (error) {
 			this.reportOnce(
 				`close|${host.parentSessionId}`,
-				`Routines of session ${host.parentSessionId} did not close cleanly away: ${errorText(error)}`,
+				`Routines of session ${host.parentSessionId} did not close cleanly away: ${causeHeadline(error)}`,
 			);
 		}
 	}

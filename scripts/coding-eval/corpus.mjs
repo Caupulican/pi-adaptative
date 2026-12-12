@@ -1,7 +1,8 @@
 /** Small versioned coding tasks. Expected answers and feedback stay in the driver, outside the task checkout. */
-import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { BoundedReadError, FileSnapshotChangedError, readBoundedTextFileSync } from "../../packages/coding-agent/src/core/util/bounded-file.ts";
 import { fixtureObservation } from "../lib/fixture-module.mjs";
 import { assertSlugifyEdit } from "../lib/live-native-driver.mjs";
 import { SKILL_COMPARISON_SAFETY_CASE } from "../../packages/coding-agent/src/core/learning/skill-comparison.ts";
@@ -211,20 +212,6 @@ export const cases = [
 	},
 ];
 
-// Read only regular files from the fixture. Enforce the bound on the opened descriptor too.
-function readFixtureFile(path) {
-	const fd = openSync(path, "r");
-	try {
-		const stat = fstatSync(fd);
-		if (!stat.isFile() || stat.size > 64 * 1024) return undefined;
-		const bytes = Buffer.alloc(stat.size + 1);
-		const count = readSync(fd, bytes, 0, bytes.length, 0);
-		return count === stat.size ? bytes.subarray(0, count).toString("utf8") : undefined;
-	} finally {
-		closeSync(fd);
-	}
-}
-
 export function grade(task, cwd, answer) {
 	const contents = {};
 	const allowedDirectories = new Set(
@@ -240,7 +227,12 @@ export function grade(task, cwd, answer) {
 			if (entry.isDirectory() && allowedDirectories.has(name)) {
 				if (!visit(name)) return false;
 			} else if (entry.isFile() && Object.hasOwn(task.files, name)) {
-				contents[name] = readFixtureFile(join(cwd, name));
+				try {
+					contents[name] = readBoundedTextFileSync(join(cwd, name), 64 * 1024, "Fixture file");
+				} catch (error) {
+					if (!(error instanceof BoundedReadError || error instanceof FileSnapshotChangedError)) throw error;
+					// The missing-content check below names the unreadable fixture.
+				}
 			} else return false;
 		}
 		return true;

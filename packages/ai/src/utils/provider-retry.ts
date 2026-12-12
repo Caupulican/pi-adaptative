@@ -1,7 +1,9 @@
 import { unwrapProviderRequestGuardError } from "../provider-request-guard.ts";
 import { abortableSleep, createAbortError } from "./abort-signals.ts";
+import { getProviderHeader, getServerRetryDelayMs, getStructuredAvailability } from "./error-body.ts";
+import { asRecord, isNonNullObject } from "./value-guards.ts";
 
-const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
+export const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 
 export interface ProviderRetryTelemetry {
 	attempts: number;
@@ -73,17 +75,7 @@ export class ProviderRateLimitError extends Error {
 }
 
 function isProviderHeaders(value: unknown): value is ProviderHeaders | undefined {
-	return value === undefined || (typeof value === "object" && value !== null);
-}
-
-function getProviderHeader(headers: ProviderHeaders | undefined, name: string): string | undefined {
-	if (!headers) return undefined;
-	if ("get" in headers && typeof headers.get === "function") {
-		const value = headers.get(name);
-		return value === null ? undefined : value;
-	}
-	const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
-	return Array.isArray(entry) ? entry.join(", ") : entry;
+	return value === undefined || isNonNullObject(value);
 }
 
 function isProviderError(error: unknown): error is ProviderError {
@@ -98,61 +90,11 @@ function getExplicitShouldRetry(headers: ProviderHeaders | undefined): boolean |
 	return undefined;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
-}
-
-function getStructuredAvailability(error: ProviderError): Record<string, unknown> | undefined {
-	const body = asRecord(error.error);
-	if (!body) return undefined;
-	const direct = asRecord(body.availability);
-	if (direct) return direct;
-	return asRecord(asRecord(body.error)?.availability);
-}
-
-function getStructuredShouldRetry(error: ProviderError): boolean | undefined {
-	const retryable = getStructuredAvailability(error)?.retryable;
-	return typeof retryable === "boolean" ? retryable : undefined;
-}
-
-function getStructuredRetryDelayMs(error: ProviderError): number | undefined {
-	const seconds = getStructuredAvailability(error)?.retry_after;
-	return typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined;
-}
-
-function getHeaderRetryDelayMs(error: ProviderError, nowMs = Date.now()): number | undefined {
-	const retryAfterMs = getProviderHeader(error.headers, "retry-after-ms");
-	if (retryAfterMs !== null && retryAfterMs !== undefined) {
-		const value = Number.parseFloat(retryAfterMs);
-		if (Number.isFinite(value)) return Math.max(0, value);
-	}
-
-	const retryAfter = getProviderHeader(error.headers, "retry-after");
-	if (retryAfter !== null && retryAfter !== undefined) {
-		const seconds = Number.parseFloat(retryAfter);
-		const delayMs = Number.isNaN(seconds) ? Date.parse(retryAfter) - nowMs : seconds * 1000;
-		if (Number.isFinite(delayMs)) return Math.max(0, delayMs);
-	}
-	return undefined;
-}
-
-function getServerRetryDelayMs(error: ProviderError): number | undefined {
-	// Claude subscription 429s can carry only an absolute reset, with no Retry-After.
-	// A reset on an unrelated failure is usage metadata, not a retry instruction.
-	const resetSeconds =
-		error.status === 429 ? Number(getProviderHeader(error.headers, "anthropic-ratelimit-unified-reset")) : NaN;
-	const resetDelayMs = resetSeconds * 1000 - Date.now();
-	const delays = [
-		getHeaderRetryDelayMs(error),
-		getStructuredRetryDelayMs(error),
-		Number.isFinite(resetDelayMs) && resetDelayMs > 0 ? Math.ceil(resetDelayMs) : undefined,
-	].filter((delay): delay is number => delay !== undefined);
-	return delays.length > 0 ? Math.max(...delays) : undefined;
-}
-
-function combineShouldRetry(...values: Array<boolean | undefined>): boolean | undefined {
-	if (values.includes(false)) return false;
-	return values.includes(true) ? true : undefined;
+function providerRetryPreference(error: ProviderError): boolean | undefined {
+	const header = getExplicitShouldRetry(error.headers);
+	const retryable = getStructuredAvailability(error.error)?.retryable;
+	const body = typeof retryable === "boolean" ? retryable : undefined;
+	return header === false || body === false ? false : (header ?? body);
 }
 
 /** Extract redacted semantic retry guidance without retaining raw provider headers. */
@@ -162,7 +104,7 @@ export function getProviderRetryDirective(error: unknown): ProviderRetryDirectiv
 	if (override) return override;
 	if (!isProviderError(error)) return undefined;
 
-	const shouldRetry = combineShouldRetry(getExplicitShouldRetry(error.headers), getStructuredShouldRetry(error));
+	const shouldRetry = providerRetryPreference(error);
 	const retryAfterMs = getServerRetryDelayMs(error);
 	if (shouldRetry === undefined && retryAfterMs === undefined) return undefined;
 	return {
@@ -196,7 +138,7 @@ export function appendProviderRetryDirective(message: string, error: unknown): s
 /** Mirrors the pinned OpenAI and Anthropic SDK retry policy. */
 export function isRetryableProviderError(error: unknown): boolean {
 	if (!isProviderError(error)) return false;
-	const shouldRetry = combineShouldRetry(getExplicitShouldRetry(error.headers), getStructuredShouldRetry(error));
+	const shouldRetry = providerRetryPreference(error);
 	if (shouldRetry !== undefined) return shouldRetry;
 	if (error.status === undefined) return true;
 	return error.status === 408 || error.status === 409 || error.status === 429 || error.status >= 500;
@@ -222,25 +164,21 @@ export function isRateLimitError(error: unknown): boolean {
 	return false;
 }
 
-function createRetryDelayExceededError(error: ProviderError, delayMs: number, maxDelayMs: number): Error {
-	const boundedError = new Error(
-		`Server requested ${formatRetrySeconds(delayMs)}s retry delay (max: ${formatRetrySeconds(maxDelayMs)}s). ${error.message}`,
-		{ cause: error },
-	);
-	providerRetryDirectiveOverrides.set(boundedError, { shouldRetry: false, retryAfterMs: delayMs });
-	return boundedError;
-}
+export class RetryDelayExceededError extends Error {}
 
 export function validateServerRetryDelayMs(
 	delayMs: number,
-	maxRetryDelayMs: number | undefined,
-	error: ProviderError,
+	maxDelayMs = DEFAULT_MAX_RETRY_DELAY_MS,
+	error?: ProviderError,
 ): number {
-	const maxDelayMs = maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
-	if (maxDelayMs > 0 && delayMs > maxDelayMs) {
-		throw createRetryDelayExceededError(error, delayMs, maxDelayMs);
-	}
-	return delayMs;
+	if (Number.isFinite(delayMs) && !(maxDelayMs > 0 && delayMs > maxDelayMs)) return delayMs;
+	// Raw HTTP failures expose whole seconds and have no SDK cause or directive.
+	const seconds = error ? formatRetrySeconds : (ms: number) => Math.ceil(ms / 1000);
+	const message = `Server requested ${seconds(delayMs)}s retry delay (max: ${seconds(maxDelayMs)}s)`;
+	if (!error) throw new RetryDelayExceededError(message);
+	const boundedError = new RetryDelayExceededError(`${message}. ${error.message}`, { cause: error });
+	providerRetryDirectiveOverrides.set(boundedError, { shouldRetry: false, retryAfterMs: delayMs });
+	throw boundedError;
 }
 
 function getFallbackRetryDelayMs(retryIndex: number): number {

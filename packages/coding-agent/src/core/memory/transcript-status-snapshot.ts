@@ -6,7 +6,6 @@
 import { MAX_STATUS_BATCHES } from "./transcript-batch-account.ts";
 import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
 import { isTerminalSummaryJobState } from "./transcript-memory-contracts.ts";
-import { bounded, MAX_HELD_REASON_CHARS } from "./transcript-memory-reason-text.ts";
 import type {
 	TranscriptMemoryAdmissionStatus,
 	TranscriptMemoryFrontierStatus,
@@ -133,18 +132,11 @@ export function admissionStatusSnapshot(
 	}
 	const readmission = { admitted: 0, rejected: 0, uncertain: 0, unavailable: 0 };
 	for (const { state } of host.holds.readmission.values()) if (state !== "waiting") readmission[state] += 1;
-	const held = host.holds.first();
 	return {
 		contractVersion: TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
 		...(blocked ? { blocked } : {}),
 		heldJobs: host.holds.parked.size,
-		...(held
-			? {
-					heldKind: held.scope,
-					heldReason: bounded(held.reason, MAX_HELD_REASON_CHARS),
-					heldByKind: host.holds.counts(),
-				}
-			: {}),
+		...host.holds.summary(),
 		judgments: { ...host.batch.judgments },
 		reused: host.batch.reusedAdmissions,
 		unapprovedNodes: unapproved,

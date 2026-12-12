@@ -1,8 +1,9 @@
+import { singleLinePreview } from "@caupulican/pi-ai";
 import { type Static, Type } from "typebox";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
-import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import type { ToolDefinition } from "../extensions/types.ts";
 import {
 	LOOKUP_MAX_LABEL_CHARS,
 	LOOKUP_TOOL_NAME,
@@ -103,11 +104,6 @@ interface PlannedCall {
 	continuation(shownLines?: number, outcome?: NestedCallOutcome): string;
 }
 
-function singleLine(value: string): string {
-	const flat = value.replace(/\s+/g, " ").trim();
-	return flat.length <= LOOKUP_MAX_LABEL_CHARS ? flat : `${flat.slice(0, LOOKUP_MAX_LABEL_CHARS - 1)}…`;
-}
-
 function definedFields<T extends Record<string, unknown>>(fields: T): Record<string, unknown> {
 	return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
 }
@@ -119,7 +115,7 @@ function planRequest(request: LookupRequest): PlannedCall {
 
 		return {
 			kind: "read",
-			label: singleLine(`read ${read.path}${outline ? " (outline)" : ""}`),
+			label: singleLinePreview(`read ${read.path}${outline ? " (outline)" : ""}`, LOOKUP_MAX_LABEL_CHARS),
 			toolName: lookupTools.read,
 			args: definedFields(read),
 			continuation: (shown, outcome) => {
@@ -136,7 +132,7 @@ function planRequest(request: LookupRequest): PlannedCall {
 	if ("list" in request) {
 		return {
 			kind: "list",
-			label: singleLine(`list ${request.list.path}`),
+			label: singleLinePreview(`list ${request.list.path}`, LOOKUP_MAX_LABEL_CHARS),
 			toolName: lookupTools.list,
 			args: definedFields(request.list),
 			continuation: () => "list a narrower subdirectory",
@@ -146,7 +142,7 @@ function planRequest(request: LookupRequest): PlannedCall {
 		const repo = request.repo;
 		return {
 			kind: "repo",
-			label: singleLine(`repo ${repo.action}${repo.path ? ` ${repo.path}` : ""}`),
+			label: singleLinePreview(`repo ${repo.action}${repo.path ? ` ${repo.path}` : ""}`, LOOKUP_MAX_LABEL_CHARS),
 			toolName: lookupTools.repo,
 			args: definedFields(repo),
 			continuation: () => "narrow with paths, revisions or a smaller limit",
@@ -155,7 +151,10 @@ function planRequest(request: LookupRequest): PlannedCall {
 	const search = request.search;
 	return {
 		kind: "search",
-		label: singleLine(`search ${search.pattern}${search.path ? ` in ${search.path}` : ""}`),
+		label: singleLinePreview(
+			`search ${search.pattern}${search.path ? ` in ${search.path}` : ""}`,
+			LOOKUP_MAX_LABEL_CHARS,
+		),
 		toolName: lookupTools.search,
 		args: definedFields(search),
 		continuation: () => "narrow with path or glob, or lower limit",
@@ -276,14 +275,6 @@ export function createLookupToolDefinition(
 		renderCall(args, theme, context) {
 			return renderTextComponent(context.lastComponent, formatLookupCall(args, theme));
 		},
-		renderResult(result, renderOptions: ToolRenderResultOptions, theme, context) {
-			return renderCollapsedTextResult(
-				result as { content: Array<{ type: string; text?: string }>; details?: LookupToolDetails },
-				renderOptions,
-				theme,
-				context,
-				lookupWarnings,
-			);
-		},
+		renderResult: renderCollapsedTextResult(lookupWarnings),
 	};
 }

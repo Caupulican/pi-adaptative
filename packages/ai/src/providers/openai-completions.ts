@@ -36,7 +36,6 @@ import { formatProviderError, normalizeProviderError } from "../utils/error-body
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
 import { parseStreamingJsonState, stageToolArguments } from "../utils/json-parse.ts";
-import { retryProviderRequest } from "../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { createToolNameMap, type ToolNameMap } from "../utils/tool-names.ts";
 import { normalizeTextToolProtocolOptions } from "../utils/tool-repair/text-protocol.ts";
@@ -53,11 +52,11 @@ import {
 	beginAssistantResponseStream,
 	commitSuccessfulAssistantParse,
 	createAssistantMessage,
-	createProviderRetryOptions,
-	createRetryFreeRequestOptions,
 	getAnthropicCacheControl,
 	markProviderTransportPreWire,
+	prepareSdkRequest,
 	propagateProviderTransportGuard,
+	requireProviderApiKey,
 	resolveCacheRetention,
 	terminateAssistantStreamWithError,
 	wrapProviderWireFetch,
@@ -79,9 +78,8 @@ function hasToolHistory(messages: Message[]): boolean {
 }
 
 function getOpenAICompletionsApiKey(model: Model<"openai-completions">, apiKey: string | undefined): string {
-	if (apiKey) return apiKey;
-	if (model.provider === "llama-cpp") return "sk-no-key";
-	throw new Error(`No API key for provider: ${model.provider}`);
+	if (!apiKey && model.provider === "llama-cpp") return "sk-no-key";
+	return requireProviderApiKey(model.provider, apiKey);
 }
 
 function isTextContentBlock(block: { type: string }): block is TextContent {
@@ -199,11 +197,11 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 					supportsLongCacheRetention: compat.supportsLongCacheRetention,
 				},
 			);
-			const requestOptions = createRetryFreeRequestOptions(options);
-			const result = await retryProviderRequest(() => {
+			const send = prepareSdkRequest(options);
+			const result = await send((requestOptions) => {
 				assertProviderTransportAuthorized(options);
 				return client.chat.completions.create(params, requestOptions).withResponse();
-			}, createProviderRetryOptions(options));
+			});
 			response = result.response;
 			const openaiStream = result.data;
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);

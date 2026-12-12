@@ -3,7 +3,6 @@ import {
 	Container,
 	componentTerminalRows,
 	joinTerminalRows,
-	Markdown,
 	type MarkdownTheme,
 	type TerminalRows,
 	Text,
@@ -13,6 +12,7 @@ import { interfaceText } from "../../../core/language/interface-text.ts";
 import { plainLabel } from "../../../presentation/plain-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { REMOTE_MARK } from "./bot-state-mark.ts";
+import { noticeMarkdown } from "./expandable-markdown-message.ts";
 
 /**
  * A third party's words that opened a turn (a message from another machine, a chat, a mail), as the owner reads them: where
@@ -40,11 +40,7 @@ export class ChannelMessageComponent extends Container {
 				? text.fromAnotherMachine(REMOTE_MARK)
 				: text.onChannel(plainLabel(channel));
 		box.addChild(new Text(theme.fg("customMessageLabel", theme.bold(source)), 0, 0));
-		box.addChild(
-			new Markdown(words, 0, 0, markdownTheme, {
-				color: (content: string) => theme.fg("customMessageText", content),
-			}),
-		);
+		box.addChild(noticeMarkdown(words, markdownTheme));
 		this.addChild(box);
 	}
 

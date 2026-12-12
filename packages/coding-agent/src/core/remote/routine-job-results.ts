@@ -4,7 +4,7 @@ import type { RoutineDefinitionView, RoutineOccurrence } from "../routines/routi
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { endPlacedRecord } from "./job-client.ts";
 import { splitRecordName } from "./job-record-name.ts";
-import { endingOfCancel, JobStore, jobsDir, placedRecordName } from "./job-store.ts";
+import { endingOfCancel, JobStore, jobsDir } from "./job-store.ts";
 import { recentRoutineJobNames, stopRoutineJobScope } from "./routine-job-index.ts";
 import { routineJobScope } from "./routine-job-origin.ts";
 
@@ -17,7 +17,7 @@ export function readRoutineBotJobResults(
 	const store = new JobStore(agentDir);
 	return recentRoutineJobNames(jobsDir(agentDir), scope).flatMap((name) => {
 		const job = store.out.read(name);
-		if (!job || job.routineScope !== scope || placedRecordName(job.executorId, job.jobId) !== name) return [];
+		if (job?.routineScope !== scope) return [];
 		return [
 			{
 				jobId: job.jobId,

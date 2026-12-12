@@ -41,129 +41,69 @@ export interface RouteCompositionInput {
 	};
 	/** Root-owned worker-supervision request after the worker is no longer in flight. */
 	readonly supervisionRequest?: {
-		readonly action: "request_specialist" | "request_capability" | "request_verifier" | "mark_external_block";
+		readonly action: keyof typeof supervisionRoutes;
 		readonly reasonCodes: readonly string[];
 	};
 }
 
-/**
- * Composes an ObjectiveRoute following the strict precedence defined in JEV_ROUTING_CONTRACT.md:
- * 1. deterministic cancellation/budget/invariant;
- * 2. active required worker/tool waits;
- * 3. external/owner blocker;
- * 4. repeated strategy/stale context;
- * 5. work remaining;
- * 6. missing work class;
- * 7. independence & capability escalation;
- * 8. dispatch / continuation.
- */
-export function composeObjectiveRoute(input: RouteCompositionInput): ObjectiveRoute {
-	const cycleId = input.cycleId;
-	const objectiveId = input.objectiveId;
-	const sem = input.semantic ?? {};
+const supervisionRoutes = {
+	request_specialist: ["escalate_capability", "specialist_gap_detected"],
+	request_capability: ["escalate_capability", "capability_gap_detected"],
+	request_verifier: ["verify", INDEPENDENT_VERIFICATION_REASON_CODE],
+	mark_external_block: ["blocked_external", "external_dependency_unavailable"],
+} as const;
 
-	// 1. Deterministic cancellation / budget / invariant
-	if (input.cancelled) {
-		return buildRoute(cycleId, objectiveId, "cancel", ["deterministic_cancellation"], input);
-	}
-	if (input.budgetExhausted) {
-		return buildRoute(cycleId, objectiveId, "cancel", ["budget_exhausted"], input);
-	}
-	if (input.unrecoverable) {
-		return buildRoute(cycleId, objectiveId, "unrecoverable", ["deterministic_unrecoverable_state"], input);
-	}
+export function isSupervisionRouteAction(action: unknown): action is keyof typeof supervisionRoutes {
+	return typeof action === "string" && Object.hasOwn(supervisionRoutes, action);
+}
 
-	// 2. Active required worker / tool waits
-	if (input.requiredWorkerInFlight) {
-		return buildRoute(cycleId, objectiveId, "wait_for_worker", ["active_worker_in_flight"], input);
-	}
-	if (input.requiredToolInFlight) {
-		return buildRoute(cycleId, objectiveId, "wait_for_tool", ["active_tool_in_flight"], input);
-	}
+export function matchesSupervisionRoute(action: keyof typeof supervisionRoutes, route: ObjectiveRoute): boolean {
+	const [name, reason] = supervisionRoutes[action];
+	return route.route === name && route.reason_codes.includes(reason);
+}
 
-	// 3. External / owner blocker
-	if (input.externalBlocker || sem.externalBlockerPresent) {
-		return buildRoute(cycleId, objectiveId, "blocked_external", ["external_dependency_unavailable"], input);
-	}
-	if (input.ownerRequired) {
-		return buildRoute(cycleId, objectiveId, "owner_required", ["owner_authorization_required"], input);
-	}
+/** The fixed prefix of the route policy. Stop at the first unanswered predicate that can change the decision. */
+export function objectiveRoutePriority(
+	input: RouteCompositionInput,
+	pending?: "JEV-004" | "legacy",
+): [ObjectiveRouteName, string[]] | undefined {
+	const { systemOneDirective: directive, supervisionRequest: request, semantic } = input;
+	if (input.cancelled) return ["cancel", ["deterministic_cancellation"]];
+	if (input.budgetExhausted) return ["cancel", ["budget_exhausted"]];
+	if (input.unrecoverable) return ["unrecoverable", ["deterministic_unrecoverable_state"]];
+	if (input.requiredWorkerInFlight) return ["wait_for_worker", ["active_worker_in_flight"]];
+	if (input.requiredToolInFlight) return ["wait_for_tool", ["active_tool_in_flight"]];
+	if (input.externalBlocker || semantic?.externalBlockerPresent)
+		return ["blocked_external", ["external_dependency_unavailable"]];
 
-	if (input.supervisionRequest?.action === "mark_external_block") {
-		return buildRoute(
-			cycleId,
-			objectiveId,
-			"blocked_external",
-			["external_dependency_unavailable", ...input.supervisionRequest.reasonCodes],
-			input,
-		);
-	}
+	// Only the legacy evaluator can supply an external blocker. A same-lane finding already owns its proof turn.
+	const verification = isSameLaneVerificationDirective(directive);
+	if (pending === "legacy" && !verification) return undefined;
+	if (input.ownerRequired) return ["owner_required", ["owner_authorization_required"]];
 	if (
-		input.repeatedSameLaneVerification &&
-		input.systemOneDirective &&
-		isSameLaneVerificationDirective(input.systemOneDirective)
+		request &&
+		isSupervisionRouteAction(request.action) &&
+		(!verification || request.action === "mark_external_block")
 	) {
-		return buildRoute(
-			cycleId,
-			objectiveId,
-			"replan",
-			[SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE, ...input.systemOneDirective.reasonCodes],
-			input,
-		);
+		const [name, reason] = supervisionRoutes[request.action];
+		return [name, [reason, ...request.reasonCodes]];
 	}
-	if (input.systemOneDirective && isSameLaneVerificationDirective(input.systemOneDirective)) {
-		return buildRoute(
-			cycleId,
-			objectiveId,
-			input.systemOneDirective.objectiveRoute,
-			[...input.systemOneDirective.reasonCodes],
-			input,
-		);
+	if (directive) {
+		if (verification && input.repeatedSameLaneVerification)
+			return ["replan", [SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE, ...directive.reasonCodes]];
+		return [directive.objectiveRoute, [...directive.reasonCodes]];
 	}
-	if (input.supervisionRequest?.action === "request_specialist") {
-		return buildRoute(
-			cycleId,
-			objectiveId,
-			"escalate_capability",
-			["specialist_gap_detected", ...input.supervisionRequest.reasonCodes],
-			input,
-		);
-	}
-	if (input.supervisionRequest?.action === "request_capability") {
-		return buildRoute(
-			cycleId,
-			objectiveId,
-			"escalate_capability",
-			["capability_gap_detected", ...input.supervisionRequest.reasonCodes],
-			input,
-		);
-	}
-	if (input.supervisionRequest?.action === "request_verifier") {
-		return buildRoute(
-			cycleId,
-			objectiveId,
-			"verify",
-			[INDEPENDENT_VERIFICATION_REASON_CODE, ...input.supervisionRequest.reasonCodes],
-			input,
-		);
-	}
-	if (input.systemOneDirective) {
-		return buildRoute(
-			cycleId,
-			objectiveId,
-			input.systemOneDirective.objectiveRoute,
-			[...input.systemOneDirective.reasonCodes],
-			input,
-		);
-	}
+	if (input.strategyRepetition || semantic?.strategyRepetition) return ["replan", ["strategy_repetition_detected"]];
+	// A pending strategy judgment could still win over a stale context.
+	if (!pending && (input.contextStale || semantic?.contextStale)) return ["replan", ["worker_context_stale"]];
+	return undefined;
+}
 
-	// 4. Repeated strategy / stale context
-	if (input.strategyRepetition || sem.strategyRepetition) {
-		return buildRoute(cycleId, objectiveId, "replan", ["strategy_repetition_detected"], input);
-	}
-	if (input.contextStale || sem.contextStale) {
-		return buildRoute(cycleId, objectiveId, "replan", ["worker_context_stale"], input);
-	}
+/** After the higher-priority rules, use the settled judgment or the existing no-evaluator defaults. */
+export function composeObjectiveRoute(input: RouteCompositionInput): ObjectiveRoute {
+	const { cycleId, objectiveId, semantic: sem = {} } = input;
+	const priority = objectiveRoutePriority(input);
+	if (priority) return buildRoute(cycleId, objectiveId, ...priority, input);
 
 	// 5. Work remaining
 	if (

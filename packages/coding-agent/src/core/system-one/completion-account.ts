@@ -11,15 +11,15 @@
  * The questions stay fixed and catalogued (the model never authors one); the account is only state.
  */
 
-import { createHash } from "node:crypto";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { decideByAuthority } from "./authority-line.ts";
 import { DEFAULT_SYSTEM_ONE_CONFIG, type SystemOneConfig } from "./config.ts";
 import { ModelEvaluationBudgetError } from "./model-evaluation-batches.ts";
 import type { CompletionRejectionDetail } from "./policy.ts";
 import { type AddedSuppression, addedSuppressions } from "./suppression-scan.ts";
-import type { ExecutionState } from "./types.ts";
+import type { ExecutionState, Observation } from "./types.ts";
 import { unsettledQuestionId, verdictAt } from "./unsettled-ladder.ts";
 
 export const COMPLETION_ACCOUNT_LIMITS = {
@@ -114,7 +114,7 @@ export const completionAccountSchema = Type.Object(
 			{
 				maxItems: COMPLETION_ACCOUNT_LIMITS.claims,
 				description:
-					"Each behavior the change could plausibly break, with the evidence of the passing checks that exercise it. Empty when none.",
+					"Each behavior at risk, with evidence of its outcome. For interacting parts, name the sequence and combined result. Empty when none.",
 			},
 		),
 		cause: Type.Optional(
@@ -303,25 +303,52 @@ interface ResolvedEvidence {
 	readonly verified: boolean;
 }
 
-function resolveEvidence(id: string, state: AccountContext["state"]): ResolvedEvidence | undefined {
-	const observation = state.observations.find((item) => item.id === id || item.id === `OBS-${id}`);
-	if (observation) {
-		return {
-			id,
-			text: `${observation.source.trust === "authoritative" ? "[verified]" : "[unverified summary]"} ${observation.text} (${observation.source.locator})`,
-			verified: observation.source.trust === "authoritative" && observation.freshness !== "stale",
-		};
-	}
+function observationEvidence(observation: Observation, topic?: AccountTopic): ResolvedEvidence {
+	const verified =
+		observation.source.trust === "authoritative" &&
+		observation.freshness === "fresh" &&
+		observation.status === "observed";
+	return {
+		id: observation.id,
+		text:
+			topic === "regression" && !verified
+				? "[unverified observation]"
+				: `${verified ? "[verified]" : "[unverified summary]"} ${observation.text} (${observation.source.locator})`,
+		verified,
+	};
+}
+
+function resolveEvidence(
+	id: string,
+	state: AccountContext["state"],
+	topic?: AccountTopic,
+): ResolvedEvidence | undefined {
 	const run = state.verification.find((item) => item.id === id);
 	if (run) {
+		// A check's exit status alone loses the observed sequence. Only its own receipts describe that run.
+		const lines = [`[harness verification ${run.status}] ${run.command ?? run.kind}`];
+		if (topic === "regression" && run.observation_ids?.length) {
+			for (const linkedId of new Set(run.observation_ids)) {
+				const item = state.observations.find((candidate) => candidate.id === linkedId);
+				if (!item) continue;
+				const receipt = observationEvidence(item, topic);
+				// Host checks receive a new observation id on rerun. The same result must replay the same judgment.
+				if (receipt.verified) lines.push(receipt.text);
+			}
+		}
 		return {
 			id,
-			text: `[harness verification ${run.status}] ${run.command ?? run.kind}`,
+			text: lines.join("\n"),
 			verified: run.status === "passed",
 		};
 	}
-	return undefined;
+	const observation =
+		state.observations.find((item) => item.id === id) ?? state.observations.find((item) => item.id === `OBS-${id}`);
+	return observation ? { ...observationEvidence(observation, topic), id } : undefined;
 }
+
+const REGRESSION_PROOF =
+	"Cite fresh evidence of the behavior. Where parts interact, show the sequence and combined outcome in one workflow. Separate component successes leave the interaction unverified.";
 
 function citedEvidenceIds(state: AccountContext["state"]): string[] {
 	return [
@@ -336,10 +363,10 @@ function claimNamesPath(claim: string, path: string): boolean {
 	return claim.replaceAll("\\", "/").includes(name);
 }
 
-export const COMPLETION_ACCOUNT_GUIDANCE = `Complete repository work with \`account\`: { changes: [{ path, reason, serves: [requirement id or the file it supports], evidenceIds? }] for every changed file, assumptions: [{ claim, evidenceIds }], regressions: [{ path, evidenceIds }], cause: { claim, evidenceIds, paths? } for a bug fix. path may be a string or a list of up to ${COMPLETION_ACCOUNT_LIMITS.pathsPerChange} explicit paths sharing the same reason, serves, and evidenceIds; every file still receives its own scope review. Paths must identify one changed file each; no directories, globs, or ambiguous suffixes. Cite evidence ids from \`get\`. cause.paths selects complete changed-file diffs for the causal claim. Never shrink production code to fit review limits.`;
+export const COMPLETION_ACCOUNT_GUIDANCE = `Complete repository work with \`account\`: { changes: [{ path, reason, serves: [requirement id or supported file], evidenceIds? }], assumptions: [{ claim, evidenceIds }], regressions: [{ path, evidenceIds }], cause: { claim, evidenceIds, paths? } for a bug fix }. Cover every changed file. path accepts a string or up to ${COMPLETION_ACCOUNT_LIMITS.pathsPerChange} explicit paths sharing reason, serves and evidenceIds. No directories, globs or ambiguous suffixes. For interacting parts, name the sequence and combined outcome in regressions.path and cite evidence showing them together. Use ids from \`get\`. cause.paths selects complete diffs. Never shrink production code to fit review limits.`;
 
 function fingerprintOf(statement: string, evidence: string): string {
-	return createHash("sha256").update(statement).update("\u0000").update(evidence).digest("hex").slice(0, 16);
+	return domainSha256(statement, evidence).slice(0, 16);
 }
 
 /**
@@ -478,7 +505,7 @@ export function checkCompletionAccount(
 		ids: readonly string[],
 		extraEvidence = "",
 	): AccountClaim | undefined => {
-		const resolved = ids.map((id) => ({ id, found: resolveEvidence(id, context.state) }));
+		const resolved = ids.map((id) => ({ id, found: resolveEvidence(id, context.state, topic) }));
 		const unknown = resolved.filter((entry) => !entry.found).map((entry) => entry.id);
 		if (unknown.length) {
 			failures.push({
@@ -493,7 +520,10 @@ export function checkCompletionAccount(
 			failures.push({
 				id: `account_unverified_evidence:${topic}`,
 				reason: `${label}: none of the cited evidence is verified (a passing check, a verified tool, test or file result).`,
-				required_next_proof: "Cite evidence the harness verified, or run the check that shows it.",
+				required_next_proof:
+					topic === "regression"
+						? REGRESSION_PROOF
+						: "Cite evidence the harness verified, or run the check that shows it.",
 			});
 			return undefined;
 		}
@@ -539,7 +569,7 @@ export function checkCompletionAccount(
 		cited(
 			"regression",
 			`regression path "${regression.path.slice(0, 80)}"`,
-			`The behavior "${regression.path}" is exercised by passing checks`,
+			`The evidence shows "${regression.path}" in the actual workflow, including the combined outcome and relevant ordering when components interact.`,
 			regression.evidenceIds,
 		);
 	if (options.isBugFix) {
@@ -675,7 +705,9 @@ export function accountOutcome(
 		required_next_proof:
 			claim.topic === "mask"
 				? "Reproduce the defect against the current code, revise the change so it removes the cause rather than silencing the symptom, run the check again, and cite that run."
-				: "Correct the claim, or fix the work it describes.",
+				: claim.topic === "regression"
+					? `Correct the claim or repair the behavior. ${REGRESSION_PROOF}`
+					: "Correct the claim, or fix the work it describes.",
 	}));
 	for (const claim of judged.unsettled) {
 		const count = (passes.get(claim.fingerprint) ?? 0) + 1;
@@ -691,7 +723,9 @@ export function accountOutcome(
 						? "Add evidenceIds to that change (evidence that shows it does what it serves), or rewrite its reason to say what its diff does."
 						: claim.topic === "mask"
 							? "Cite a run that reproduces the defect before the change and passes after it, so the cause is shown removed."
-							: "Cite evidence that shows it directly, or run the check that does.",
+							: claim.topic === "regression"
+								? REGRESSION_PROOF
+								: "Cite evidence that shows it directly, or run the check that does.",
 		});
 	}
 	return { failures };

@@ -6,9 +6,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage, ImageContent, Model } from "@caupulican/pi-ai";
-import type { AutocompleteProvider, EditorComponent, MarkdownTheme, SelectItem, Terminal } from "@caupulican/pi-tui";
+import type { AutocompleteProvider, EditorComponent, MarkdownTheme, Terminal, TUI } from "@caupulican/pi-tui";
 import {
-	applyTerminalSettings,
 	type Component,
 	Container,
 	InputOnlyTerminal,
@@ -18,7 +17,6 @@ import {
 	Spacer,
 	setKeybindings,
 	Text,
-	TUI,
 } from "@caupulican/pi-tui";
 import { APP_NAME, APP_TITLE, VERSION } from "../../config.ts";
 import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
@@ -35,41 +33,35 @@ import type { AutocompleteProviderFactory, ExtensionCommandContext } from "../..
 import { FooterDataProvider } from "../../core/footer-data-provider.ts";
 import { configureHttpDispatcher } from "../../core/http-dispatcher.ts";
 import { subscribeHumanInputActivity } from "../../core/human-input-activity.ts";
-import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
+import { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText, onInterfaceLanguageChange } from "../../core/language/interface-text.ts";
+import { getAutoLearnPreset } from "../../core/learning/auto-learn-settings.ts";
 import {
 	OWNER_EVIDENCE_CUSTOM_TYPE,
-	type OwnerTextRange,
 	ownerPasteRestorer,
 	sliceOwnerRanges,
 	trimOwnerWords,
 } from "../../core/learning/owner-evidence-ledger.ts";
 import type { ForegroundRouteSnapshot } from "../../core/model-router-controller.ts";
 import type { FitnessRole } from "../../core/models/fitness-role.ts";
-import type { PrismLlamaCppRuntime } from "../../core/models/llamacpp-runtime.ts";
-import type { OllamaRuntime, TransformersRuntime } from "../../core/models/local-runtime.ts";
 import { planStepByAttempt } from "../../core/plan/plan-panel.ts";
 import { namedPlanViews } from "../../core/plan/plan-views-named.ts";
 import { formatMissingSessionCwdPrompt, type MissingSessionCwdError } from "../../core/session-cwd.ts";
 import { SessionImageStore } from "../../core/session-image-store.ts";
 import { getSessionRole } from "../../core/session-role.ts";
-import type {
-	AutoLearnSettings,
-	AutonomyMode,
-	SelfModificationSettings,
-	SettingsScope,
-} from "../../core/settings/settings-schema.ts";
+import type { AutonomyMode, SelfModificationSettings, SettingsScope } from "../../core/settings/settings-schema.ts";
 import { collectSelfModificationSourceCandidates } from "../../core/system-prompt-builder.ts";
+import { observeTaskStepsContract } from "../../core/tasks/task-contract-monitor.ts";
 import { describeCause, type TerminalWarnings } from "../../core/terminal-warnings.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
 import { getUserMessageText } from "../../kernel/messages.ts";
-import type { SessionManager, TruncationResult } from "../../kernel/node.ts";
+import type { SessionManager } from "../../kernel/node.ts";
 import { ownerInputIdOf } from "../../kernel/owner-input-stamp.ts";
 import type { SessionHistoryPage } from "../../kernel/session/session-history-page.ts";
 import { turnOriginStampOf } from "../../kernel/turn-origin-stamp.ts";
 import type { AgentMessage, ToolCallRepairInfo } from "../../kernel/types.ts";
 import * as clipboardInput from "../../presentation/clipboard-input.ts";
-import { formatKeyText, keyDisplayText } from "../../presentation/keybinding-hints.ts";
+import { keyDisplayText } from "../../presentation/keybinding-hints.ts";
 import { isModelFacingText } from "../../presentation/plain-text.ts";
 import {
 	initTheme,
@@ -82,7 +74,7 @@ import { getEditorTheme, getMarkdownTheme, theme } from "../../presentation/them
 import { resolvePath } from "../../utils/paths.ts";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import { AuthDialogsController } from "./auth-dialogs-controller.ts";
-import { AutoLearnController, type AutoLearnState } from "./auto-learn-controller.ts";
+import { AutoLearnController } from "./auto-learn-controller.ts";
 import * as autocompleteProvider from "./autocomplete-provider.ts";
 import * as autonomyCommands from "./autonomy-commands.ts";
 import { bindBotChatEscape } from "./bot-chat-escape.ts";
@@ -98,9 +90,9 @@ import { BotTeamSelectorComponent } from "./components/bot-team-selector.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
 import { ChannelMessageComponent } from "./components/channel-message.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
-import { CustomEditor } from "./components/custom-editor.ts";
+import { CustomEditor, editorWords } from "./components/custom-editor.ts";
 import { CustomMessageComponent } from "./components/custom-message.ts";
-import { ExpandableText, isExpandable } from "./components/expandable-text.ts";
+import { ExpandableText } from "./components/expandable-text.ts";
 import { FooterComponent, type FooterServices } from "./components/footer.ts";
 import type { MarkdownTransformFn } from "./components/markdown-transform.ts";
 import { ReplyBylineTracker, replyByline, replyModelRef } from "./components/reply-byline.ts";
@@ -138,6 +130,7 @@ import { LiveTranscriptRetention, WithdrawableUserEchoRetention } from "./live-t
 import { type LoadedResourcesViewOptions, renderLoadedResources } from "./loaded-resources-view.ts";
 import * as localModelCommands from "./local-model-commands.ts";
 import { type MisalignmentBlock, offerMisalignmentContinuation } from "./misalignment-continuation.ts";
+import { modelPickerOptions } from "./model-picker-options.ts";
 import * as modelRouterSetupCommands from "./model-router-setup-commands.ts";
 import { bindPersistenceFenceIndicator } from "./persistence-fence-indicator.ts";
 import { ProfileMenuController } from "./profile-menu-controller.ts";
@@ -147,12 +140,12 @@ import * as reportCommands from "./report-commands.ts";
 import { RuntimeStatusController } from "./runtime-status-controller.ts";
 import { describeSelfModificationSourceProblem } from "./self-modification-source.ts";
 import * as sessionFlows from "./session-flow-commands.ts";
-import { handleNonFatalSessionReplacementError } from "./session-replacement-errors.ts";
+import { handleNonFatalSessionReplacementError, replaceSession } from "./session-replacement-errors.ts";
 import * as settingsSelectorFlow from "./settings-selector-flow.ts";
 import * as signalLifecycle from "./signal-lifecycle.ts";
 import { SlashCommandController } from "./slash-command-controller.ts";
 import * as startupChecks from "./startup-checks.ts";
-import { terminalCapabilityOverridesFromSettings } from "./terminal-capability-settings.ts";
+import { createConfiguredTui } from "./terminal-capability-settings.ts";
 import { WorkbenchHistoryPager } from "./workbench-history-pager.ts";
 
 function isAnthropicSubscriptionAuthKey(apiKey: string | undefined): boolean {
@@ -240,6 +233,7 @@ export class InteractiveMode {
 	private readonly runtimeStatus: RuntimeStatusController;
 	private onInputCallback?: (submission: UserInputSubmission) => void;
 	private pendingUserInputs: UserInputSubmission[] = [];
+	private draftGeneration = 0;
 	private readonly clipboardQueue: clipboardInput.ClipboardQueueState = {
 		pendingClipboardImages: [],
 		clipboardImageCounter: 0,
@@ -263,7 +257,6 @@ export class InteractiveMode {
 	private transcriptActionsExpanded = false;
 
 	// Thinking block visibility state
-	private hideThinkingBlock = true;
 	/** Which replies carry a byline; shared by the live event path and history reload. */
 	replyBylines = new ReplyBylineTracker();
 	/** Routes of routed replies, by reply timestamp, read from the session while history reloads. */
@@ -301,9 +294,6 @@ export class InteractiveMode {
 
 	// Track if editor is in bash mode (text starts with !)
 	private isBashMode = false;
-
-	// Track current bash execution component
-	private bashComponent: BashExecutionComponent | undefined = undefined;
 
 	// Track pending bash components (shown in pending area, moved to chat on submit)
 	private pendingBashComponents: BashExecutionComponent[] = [];
@@ -386,18 +376,16 @@ export class InteractiveMode {
 			await this.rebindCurrentSession();
 		});
 		this.version = VERSION;
-		// Must run before anything (including TUI/ProcessTerminal construction) can call
-		// getCapabilities() and cache a settings-less result (P1g).
-		applyTerminalSettings(terminalCapabilityOverridesFromSettings(this.settingsManager));
-		this.ui = new TUI(
-			options.terminal ??
+		this.ui = createConfiguredTui(
+			this.settingsManager,
+			() =>
+				options.terminal ??
 				(this.hasHumanAudience
 					? new ProcessTerminal({
 							workbench: true,
 							mouse: this.settingsManager.getWorkbenchSettings().mouse === "on",
 						})
 					: new InputOnlyTerminal()),
-			this.settingsManager.getShowHardwareCursor(),
 		);
 		this.signals = new signalLifecycle.SignalLifecycle(
 			{
@@ -411,7 +399,6 @@ export class InteractiveMode {
 			},
 			options.signalIo,
 		);
-		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.headerContainer = new Container();
 		this.chatContainer = new Container();
 		this.pendingMessagesContainer = new Container();
@@ -430,7 +417,7 @@ export class InteractiveMode {
 			activityLane: this.activityLane,
 			hasHumanAudience: this.hasHumanAudience,
 			isStreaming: () => this.session.isStreaming,
-			isThinkingHidden: () => this.hideThinkingBlock,
+			isThinkingHidden: () => this.settingsManager.getHideThinkingBlock(),
 		});
 		// The runtime's own agent directory (the process default in production): one source for every per-agent file.
 		this.keybindings = KeybindingsManager.create(this.runtimeHost.services.agentDir);
@@ -488,7 +475,7 @@ export class InteractiveMode {
 					void this.maybeWarnAboutAnthropicSubscriptionAuth(model),
 				checkDaxnutsEasterEgg: (model) => this.checkDaxnutsEasterEgg(model),
 				showSettingsSelector: () => this.showSettingsSelector(),
-				getAutoLearnModelOptions: () => this.getAutoLearnModelOptions(),
+				getAutoLearnModelOptions: () => modelPickerOptions(this.modelRegistry, this.session.model).items,
 			},
 		});
 		this.authDialogs = new AuthDialogsController({
@@ -547,7 +534,8 @@ export class InteractiveMode {
 				setWorkingVisible: (visible) => this.setWorkingVisible(visible),
 				setWorkingIndicator: (options) => this.setWorkingIndicator(options),
 				setHiddenThinkingLabel: (label) => this.setHiddenThinkingLabel(label),
-				setWorkingMessage: (message) => this.setWorkingMessage(message),
+				setWorkingMessage: (message) =>
+					this.runtimeStatus.setWorkingMessage(message, this.events.getStreamingMessage()),
 				resetWorkingIndicators: () => this.resetWorkingIndicators(),
 				setToolsExpanded: (expanded) => this.setToolsExpanded(expanded),
 				toggleToolsExpanded: () => this.toggleToolOutputExpansion(),
@@ -594,24 +582,20 @@ export class InteractiveMode {
 			},
 		});
 		this.events = new InteractiveEventController({
-			hasHumanAudience: this.hasHumanAudience,
 			ui: this.ui,
 			footer: this.footer,
 			footerDataProvider: this.footerDataProvider,
-			statusContainer: this.statusContainer,
 			chatContainer: this.chatContainer,
 			activityLane: this.activityLane,
 			runtimeStatus: this.runtimeStatus,
-			replyBylines: this.replyBylines,
-			findModelName: (modelRef) => this.findModelName(modelRef),
+			createStreamingReply: (message) => this.createReply(message, "stream"),
 			activeToolCalls: this.activeToolCalls,
-			transformMarkdownForDisplay: this.transformMarkdownForDisplay,
 			getSession: () => this.session,
 			getSessionManager: () => this.sessionManager,
 			getSettings: () => this.settingsManager,
 			getWorkbench: () => this.layout.workbench,
 			isInitialized: () => this.isInitialized,
-			isThinkingHidden: () => this.hideThinkingBlock,
+			isThinkingHidden: () => this.settingsManager.getHideThinkingBlock(),
 			init: () => this.init(),
 			clearActiveToolCalls: (options) => this.clearActiveToolCalls(options),
 			updatePendingMessagesDisplay: () => this.queuedMessages.updatePendingMessagesDisplay(),
@@ -622,7 +606,6 @@ export class InteractiveMode {
 			addMessageToChat: (message) => this.addMessageToChat(message, { withdrawableEcho: true }),
 			removeUserMessageFromChat: (message) => this.userEchoes.withdraw(message, this.chatContainer),
 			reconcileUserMessageEchoes: () => this.reconcileUserMessageEchoes(),
-			getMarkdownThemeWithSettings: () => this.getMarkdownThemeWithSettings(),
 			trimLiveTuiHistory: () => {
 				this.reconcileUserMessageEchoes();
 				this.liveTranscript.trim();
@@ -637,10 +620,6 @@ export class InteractiveMode {
 			toolActivityKind: (toolName) => this.toolActivityKind(toolName),
 			toolActivityLabel: (toolName) => this.toolActivityLabel(toolName),
 			toolActivityTerminalStatus: (isError, details) => this.toolActivityTerminalStatus(isError, details),
-			isNativeReflectionEnabled: () => this.isNativeReflectionEnabled(),
-			maybeRunNativeReflection: (messages) => this.maybeRunNativeReflection(messages),
-			maybeStartAutoLearn: () => this.maybeStartAutoLearn(),
-			maybeStartAutonomyReview: (messages) => this.maybeStartAutonomyReview(messages),
 			offerMisalignmentContinuation: (block) => this.offerMisalignmentContinuation(block),
 			checkShutdownRequested: () => this.checkShutdownRequested(),
 			rebuildChatFromMessages: (options) => this.rebuildChatFromMessages(options),
@@ -710,10 +689,6 @@ export class InteractiveMode {
 			onSelectChatTarget: (target) => this.botTeamChat.selectTargetFromUi(target),
 			onSwitchChat: () => this.showBotTeamSelector(),
 		});
-		this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
-
-		// Load hide thinking block setting
-		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
 
 		// Register themes from resource loader and initialize
 		setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
@@ -821,16 +796,8 @@ export class InteractiveMode {
 					return `${sm.model.id}${thinkingStr}`;
 				})
 				.join(", ");
-			const cycleKeys = this.keybindings.getKeys("app.model.cycleForward");
-			const cycleHint =
-				cycleKeys.length > 0
-					? theme.fg(
-							"muted",
-							interfaceText().interactive.startup.cycleHint(
-								formatKeyText(cycleKeys.join("/"), { capitalize: true }),
-							),
-						)
-					: "";
+			const cycleKeys = keyDisplayText("app.model.cycleForward", this.keybindings);
+			const cycleHint = cycleKeys ? theme.fg("muted", interfaceText().interactive.startup.cycleHint(cycleKeys)) : "";
 			console.log(theme.fg("dim", interfaceText().interactive.startup.modelScope(modelList, cycleHint)));
 		}
 
@@ -894,7 +861,7 @@ export class InteractiveMode {
 
 		// Initialize available provider count and Auto Learn status for footer display
 		await this.updateAvailableProviderCount();
-		this.updateAutoLearnFooter();
+		this.autoLearnController.updateAutoLearnFooter();
 	}
 
 	private renderProjectTrustWarningIfNeeded(): void {
@@ -924,27 +891,15 @@ export class InteractiveMode {
 		if (this.hasHumanAudience) this.startAudienceChecks();
 
 		const { initialMessage, initialImages, initialMessages } = this.options;
-		if (initialMessage) {
+		// The leading prompt alone owns the attached images. Later prompts continue even after a refusal.
+		for (let index = initialMessage ? -1 : 0; index < (initialMessages?.length ?? 0); index++) {
 			try {
-				await this.session.prompt(initialMessage, { images: initialImages });
+				if (index < 0) await this.session.prompt(initialMessage!, { images: initialImages });
+				else await this.session.prompt(initialMessages![index]);
 			} catch (error: unknown) {
-				const errorMessage = error instanceof Error ? error.message : notices.unknownErrorOccurred;
-				this.showError(errorMessage);
+				this.showError(error instanceof Error ? error.message : notices.unknownErrorOccurred);
 			} finally {
 				this.refreshAutonomyFooterStatus();
-			}
-		}
-
-		if (initialMessages) {
-			for (const message of initialMessages) {
-				try {
-					await this.session.prompt(message);
-				} catch (error: unknown) {
-					const errorMessage = error instanceof Error ? error.message : notices.unknownErrorOccurred;
-					this.showError(errorMessage);
-				} finally {
-					this.refreshAutonomyFooterStatus();
-				}
 			}
 		}
 
@@ -1163,25 +1118,12 @@ export class InteractiveMode {
 			},
 			commandContextActions: {
 				waitForIdle: () => this.session.agent.waitForIdle(),
-				newSession: async (options) => {
-					if (this.loadingAnimation) {
-						this.loadingAnimation.stop();
-						this.loadingAnimation = undefined;
-					}
-					this.statusContainer.clear();
-					try {
-						const result = await this.runtimeHost.newSession(options);
-						if (!result.cancelled) {
-							this.renderCurrentSessionState();
-							this.ui.requestRender();
-						}
-						return result;
-					} catch (error: unknown) {
-						const disposition = this.handleNonFatalSessionReplacementError(error);
-						if (disposition) return { cancelled: disposition === "previous_restored" };
-						return this.handleFatalRuntimeError(interfaceText().notices.failedToCreateSession, error);
-					}
-				},
+				newSession: (options) =>
+					replaceSession(this.sessionFlowHost(), {
+						replace: () => this.runtimeHost.newSession(options),
+						committed: () => this.ui.requestRender(),
+						failed: interfaceText().notices.failedToCreateSession,
+					}),
 				fork: async (entryId, options) => {
 					try {
 						const result = await this.runtimeHost.fork(entryId, options);
@@ -1192,7 +1134,7 @@ export class InteractiveMode {
 						}
 						return { cancelled: result.cancelled };
 					} catch (error: unknown) {
-						const disposition = this.handleNonFatalSessionReplacementError(error);
+						const disposition = handleNonFatalSessionReplacementError(this.sessionFlowHost(), error);
 						if (disposition) return { cancelled: disposition === "previous_restored" };
 						return this.handleFatalRuntimeError(interfaceText().notices.failedToForkSession, error);
 					}
@@ -1208,12 +1150,11 @@ export class InteractiveMode {
 						return { cancelled: true };
 					}
 
-					await this.renderInitialMessages();
-					if (result.editorText && !this.editor.getText().trim()) {
-						this.editor.setText(result.editorText, result.pasted);
-					}
-					this.showStatus(interfaceText().interactive.navigated);
-					void this.queuedMessages.flushCompactionQueue({ willRetry: false });
+					await sessionFlows.finishTreeNavigation(
+						this.sessionFlowHost(),
+						result,
+						interfaceText().interactive.navigated,
+					);
 					return { cancelled: false };
 				},
 				switchSession: async (sessionPath, options) => {
@@ -1253,13 +1194,8 @@ export class InteractiveMode {
 
 	private applyRuntimeSettings(): void {
 		configureHttpDispatcher(this.settingsManager.getHttpIdleTimeoutMs());
-		this.footer.setSession(this.session, this.footerServices());
-		this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
-		this.footerDataProvider.setCwd(this.sessionManager.getCwd());
-		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
 		this.ui.setShowHardwareCursor(this.settingsManager.getShowHardwareCursor());
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
-		this.applyEditorPresentationSettings();
 	}
 
 	private applyEditorPresentationSettings(): void {
@@ -1273,19 +1209,21 @@ export class InteractiveMode {
 		}
 	}
 
-	private refreshExtensionPresentation(): void {
-		const activeHeader = this.extensionUiHost.getCustomHeader() ?? this.builtInHeader;
-		if (isExpandable(activeHeader)) {
-			activeHeader.setExpanded(this.toolOutputExpanded);
-		}
+	private refreshExtensionPresentation(source: "reload" | "live"): Promise<boolean> {
+		if (source === "reload") this.applyRuntimeSettings();
+		this.keybindings.reload();
+		if (source === "live") this.setupAutocompleteProvider();
+		this.extensionUiHost.syncHeaderExpansion();
 		setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
-		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
 		const themeName = this.settingsManager.getTheme();
 		const themeResult = themeName ? setTheme(themeName, true) : { success: true };
 		if (themeName && !themeResult.success) {
 			this.showError(interfaceText().notices.themeLoadFailed(themeName, themeResult.error ?? ""));
 		}
 		this.applyEditorPresentationSettings();
+		if (source === "reload") this.setupAutocompleteProvider();
+		this.extensionUiHost.setupExtensionShortcuts(this.extensionRunner);
+		return this.rebuildChatFromMessages();
 	}
 
 	private async rebindCurrentSession(): Promise<void> {
@@ -1312,7 +1250,10 @@ export class InteractiveMode {
 						directory: clipboardImageDirectory,
 					})
 				: undefined;
+		this.footer.setSession(this.session, this.footerServices());
+		this.footerDataProvider.setCwd(this.sessionManager.getCwd());
 		this.applyRuntimeSettings();
+		this.applyEditorPresentationSettings();
 		await this.bindCurrentSessionExtensions();
 		this.subscribeToAgent();
 		this.botTeamChat.bindSession();
@@ -1360,18 +1301,6 @@ export class InteractiveMode {
 		this.signals.fatalRuntimeError(text, error instanceof Error ? (error.stack ?? text) : text, stopThemeWatcher);
 		// The lifecycle's exit ends the process. Only an injected exit returns, and the failure then stays with the caller.
 		throw error;
-	}
-
-	private handleNonFatalSessionReplacementError(
-		error: unknown,
-	): "previous_restored" | "replacement_committed" | undefined {
-		return handleNonFatalSessionReplacementError(
-			{
-				renderCurrentSessionState: () => this.renderCurrentSessionState(),
-				showError: (message) => this.showError(message),
-			},
-			error,
-		);
 	}
 
 	private renderCurrentSessionState(): void {
@@ -1443,18 +1372,6 @@ export class InteractiveMode {
 		this.activeToolCalls.clearActive(options?.keepPendingResults);
 	}
 
-	private getWorkingLoaderMessage(): string {
-		return this.runtimeStatus.getWorkingLoaderMessage();
-	}
-
-	private createWorkingLoader(): Loader {
-		return this.runtimeStatus.createWorkingLoader();
-	}
-
-	private stopWorkingLoader(): void {
-		this.runtimeStatus.stopWorkingLoader();
-	}
-
 	private setWorkingVisible(visible: boolean): void {
 		this.runtimeStatus.setWorkingVisible(visible);
 		this.syncForegroundActivity();
@@ -1473,13 +1390,6 @@ export class InteractiveMode {
 
 	public updateRuntimeStatus(message?: AssistantMessage): void {
 		this.runtimeStatus.updateRuntimeStatus(message);
-	}
-
-	/**
-	 * Set the extension-provided working-loader message (undefined restores the default).
-	 */
-	private setWorkingMessage(message: string | undefined): void {
-		this.runtimeStatus.setWorkingMessage(message, this.events.getStreamingMessage());
 	}
 
 	/**
@@ -1558,11 +1468,26 @@ export class InteractiveMode {
 	}
 
 	private handleClipboardImagePaste(): Promise<void> {
-		const selectedModel = this.session?.model;
+		const generation = this.subscriptionGeneration;
+		const draft = this.draftGeneration;
+		const session = this.session;
+		const editor = this.editor;
+		const focus = this.ui.getFocusedComponent();
+		const target = this.botTeamChat.getActiveTarget();
+		const selectedModel = session.model;
 		const modelCannotSeeImages = selectedModel ? !selectedModel.input.includes("image") : false;
 		return clipboardInput.handleClipboardImagePaste(
 			clipboardInput.bindClipboardQueue(this.clipboardQueue, {
-				editor: this.editor,
+				isCurrent: () =>
+					generation === this.subscriptionGeneration &&
+					draft === this.draftGeneration &&
+					session === this.session &&
+					!this.runtimeHost.isReplacing &&
+					!this.signals.isShuttingDown &&
+					editor === this.editor &&
+					focus === this.ui.getFocusedComponent() &&
+					target === this.botTeamChat.getActiveTarget(),
+				editor,
 				ui: this.ui,
 				autoResizeImages: this.settingsManager.getImageAutoResize(),
 				blockImages: this.settingsManager.getBlockImages() || modelCannotSeeImages,
@@ -1579,13 +1504,6 @@ export class InteractiveMode {
 			clipboardInput.bindClipboardQueue(this.clipboardQueue, {
 				clipboardImageStore: this.clipboardImageStore,
 			}),
-			text,
-		);
-	}
-
-	private buildUserInputSubmission(text: string): UserInputSubmission {
-		return clipboardInput.buildUserInputSubmission(
-			{ takeClipboardImagesForText: (t) => this.takeClipboardImagesForText(t) },
 			text,
 		);
 	}
@@ -1643,12 +1561,6 @@ export class InteractiveMode {
 			set loadingAnimation(value) {
 				self.loadingAnimation = value;
 			},
-			get bashComponent() {
-				return self.bashComponent;
-			},
-			set bashComponent(value) {
-				self.bashComponent = value;
-			},
 			get pendingBashComponents() {
 				return self.pendingBashComponents;
 			},
@@ -1680,18 +1592,15 @@ export class InteractiveMode {
 			refreshActivityLane: (options) => this.refreshActivityLane(options),
 			refreshAutonomyFooterStatus: () => this.refreshAutonomyFooterStatus(),
 			renderCurrentSessionState: () => this.renderCurrentSessionState(),
-			handleNonFatalSessionReplacementError: (error) => this.handleNonFatalSessionReplacementError(error),
 			handleFatalRuntimeError: (prefix, error) => this.handleFatalRuntimeError(prefix, error),
 			promptForMissingSessionCwd: (error) => this.promptForMissingSessionCwd(error),
 			rebuildChatFromMessages: (options) => this.rebuildChatFromMessages(options),
-			refreshExtensionPresentation: () => this.refreshExtensionPresentation(),
-			setupAutocompleteProvider: () => this.setupAutocompleteProvider(),
+			refreshExtensionPresentation: (source) => this.refreshExtensionPresentation(source),
 			showLoadedResources: (options) => this.showLoadedResources(options),
 			sessionFlowHost: () => this.sessionFlowHost(),
-			getCurrentAutoLearnSettings: () => this.autoLearnController.getEffectiveAutoLearnSettings(),
 			getMarkdownThemeWithSettings: () => this.getMarkdownThemeWithSettings(),
-			getAppKeyDisplay: (action) => this.getAppKeyDisplay(action),
-			handleAutonomyCommand: (text) => this.handleAutonomyCommand(text),
+			getAppKeyDisplay: keyDisplayText,
+			handleAutonomyCommand: (text) => autonomyCommands.handleAutonomyCommand(this.autonomyHost(), text),
 			handleAutoLearnCommand: (text) => autonomyCommands.handleAutoLearnCommand(this.autonomyHost(), text),
 			handleModelsCommand: (argsText) => this.handleModelsCommand(argsText),
 			showFitnessModelSelector: () => this.showFitnessModelSelector(),
@@ -1703,39 +1612,50 @@ export class InteractiveMode {
 			shutdown: (options) => this.shutdown(options),
 			takeClipboardImagesForText: (text) => this.takeClipboardImagesForText(text),
 			updateEditorBorderColor: () => this.updateEditorBorderColor(),
-			buildUserInputSubmission: (text) => this.buildUserInputSubmission(text),
+			buildUserInputSubmission(text) {
+				return clipboardInput.buildUserInputSubmission(this, text);
+			},
 			deliverUserInput: (submission) => this.deliverUserInput(submission),
 		};
 	}
 
 	private setupEditorSubmitHandler(): void {
 		this.defaultEditor.onShortcuts = () => this.slashCommands.handleHotkeysCommand();
-		this.defaultEditor.onSubmit = (text: string, pasted?: readonly OwnerTextRange[]) =>
-			this.submitRouter.route(text, pasted);
+		this.defaultEditor.onSubmit = (text, pasted) => {
+			this.draftGeneration++;
+			return this.submitRouter.route(text, pasted);
+		};
 	}
 
 	private subscribeToAgent(): void {
 		const session = this.session;
 		const generation = ++this.subscriptionGeneration;
 		const hasHumanAudience = this.hasHumanAudience;
-		this.unsubscribe = session.subscribe(
+		const isCurrent = () => generation === this.subscriptionGeneration && session === this.session;
+		const unsubscribeEvents = session.subscribe(
 			async (event) => {
-				if (generation !== this.subscriptionGeneration || session !== this.session) return;
-				if (hasHumanAudience) await this.handleEvent(event);
+				if (!isCurrent()) return;
+				if (event.type === "agent_end") this.autoLearnController.onAgentEnd(hasHumanAudience);
+				if (hasHumanAudience) await this.events.handle(event);
 				else await this.handleUnattendedEvent(event);
 			},
 			{ publishesMessageEdits: true },
 		);
+		const unsubscribeContract = observeTaskStepsContract(session, isCurrent);
+		this.unsubscribe = () => {
+			unsubscribeEvents();
+			unsubscribeContract();
+		};
 		if (!hasHumanAudience) return;
 		this.unsubscribeForegroundActivity?.();
 		this.unsubscribeForegroundActivity = session.subscribeForegroundActivity(() => {
-			if (generation !== this.subscriptionGeneration || session !== this.session) return;
+			if (!isCurrent()) return;
 			this.syncForegroundActivity();
 		});
 		this.syncForegroundActivity();
 		this.unsubscribePlanChanges?.();
 		this.unsubscribePlanChanges = session.backgroundLanes.subscribePlanChanges(() => {
-			if (generation !== this.subscriptionGeneration || session !== this.session) return;
+			if (!isCurrent()) return;
 			this.refreshActivityLane();
 			this.ui.requestRender();
 		});
@@ -1750,7 +1670,7 @@ export class InteractiveMode {
 			},
 		});
 		const offRetain = this.sessionManager.onEntriesPersisted(({ entryIds }) => {
-			if (generation !== this.subscriptionGeneration || session !== this.session) return;
+			if (!isCurrent()) return;
 			this.activeToolCalls.settlePersistedResults(entryIds, (id) => this.sessionManager.getEntry(id));
 			this.reconcileUserMessageEchoes();
 			if (this.liveTranscript.trim()) this.ui.requestPresentationRender();
@@ -1761,15 +1681,15 @@ export class InteractiveMode {
 		};
 		this.unsubscribeHumanInputActivity?.();
 		this.unsubscribeHumanInputActivity = subscribeHumanInputActivity(this.sessionManager, (activity) => {
-			if (generation !== this.subscriptionGeneration || session !== this.session) return;
+			if (!isCurrent()) return;
 			this.activityLane?.syncHumanInputActivity({
 				requestId: activity.request.requestId,
 				toolCallId: activity.request.toolCallId,
 				waiting: activity.phase === "waiting",
 			});
-			this.loadingAnimation?.setMessage(
-				activity.phase === "waiting" ? interfaceText().frame.activity.awaitingYou : this.getWorkingLoaderMessage(),
-			);
+			if (activity.phase === "waiting")
+				this.loadingAnimation?.setMessage(interfaceText().frame.activity.awaitingYou);
+			else this.runtimeStatus.restoreWorkingLoaderMessage();
 			// The POV bar derives CONTROL from the durable human-input record on its next read; the
 			// render is what makes an opening or closing question visible the moment it happens.
 			this.ui.requestRender();
@@ -1782,21 +1702,12 @@ export class InteractiveMode {
 			this.layout.workbench?.beginCycle(this.sessionManager.getCwd(), activity.epoch);
 		this.activityLane?.setParentVisible(this.workingVisible && !this.workingIndicatorOptions);
 		this.activityLane?.syncForegroundActivity({ ...activity, sessionId: activity.sessionId ?? "unknown" });
-		if (activity.foregroundBusy && this.workingVisible && this.workingIndicatorOptions && !this.loadingAnimation) {
-			this.loadingAnimation = this.createWorkingLoader();
-			this.statusContainer.addChild(this.loadingAnimation);
-		} else if (!activity.foregroundBusy && this.loadingAnimation) {
-			this.stopWorkingLoader();
-		}
-	}
-
-	private handleEvent(event: AgentSessionEvent): Promise<void> {
-		return this.events.handle(event);
+		if (activity.foregroundBusy) this.runtimeStatus.mountWorkingLoader();
+		else if (this.loadingAnimation) this.runtimeStatus.stopWorkingLoader();
 	}
 
 	private async handleUnattendedEvent(event: AgentSessionEvent): Promise<void> {
 		if (event.type === "agent_end") {
-			this.maybeRunNativeReflection(event.messages);
 			await this.checkShutdownRequested();
 		} else if (event.type === "compaction_end") {
 			await this.queuedMessages.flushCompactionQueue({ willRetry: event.willRetry });
@@ -1909,6 +1820,33 @@ export class InteractiveMode {
 		this.userEchoes.reconcile((message) => this.sessionManager.getMessageEntryId(message) !== undefined);
 	}
 
+	private createReply(message: AssistantMessage, target: Container | "stream", bylines = this.replyBylines) {
+		const modelRef = replyModelRef(message);
+		const isStreaming = target === "stream";
+		const byline = bylines.shouldShow(modelRef)
+			? replyByline(
+					modelRef,
+					isStreaming
+						? this.session.getForegroundRouteSnapshot()
+						: target === this.chatContainer
+							? this.replyRoutes?.get(message.timestamp)
+							: undefined,
+					this.findModelName(modelRef),
+				)
+			: undefined;
+		return new AssistantMessageComponent(
+			isStreaming ? undefined : message,
+			this.settingsManager.getHideThinkingBlock(),
+			this.getMarkdownThemeWithSettings(),
+			{
+				isStreaming,
+				showCommentary: this.hasHumanAudience,
+				transformMarkdown: this.transformMarkdownForDisplay,
+				...(byline ? { byline } : {}),
+			},
+		);
+	}
+
 	private addMessageToChat(
 		rawMessage: AgentMessage,
 		options?: { withdrawableEcho?: boolean; isRoot?: boolean },
@@ -1924,12 +1862,7 @@ export class InteractiveMode {
 				if (message.output) {
 					component.appendOutput(message.output);
 				}
-				component.setComplete(
-					message.exitCode,
-					message.cancelled,
-					message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
-					message.fullOutputPath,
-				);
+				component.setComplete(message.exitCode, message.cancelled, message, message.fullOutputPath);
 				container.addChild(component);
 				break;
 			}
@@ -1943,16 +1876,14 @@ export class InteractiveMode {
 				container.addChild(component);
 				break;
 			}
-			case "compactionSummary": {
-				container.addChild(new Spacer(1));
-				const component = new CompactionSummaryMessageComponent(message, this.getMarkdownThemeWithSettings());
-				component.setExpanded(this.toolOutputExpanded);
-				container.addChild(component);
-				break;
-			}
+			case "compactionSummary":
 			case "branchSummary": {
 				container.addChild(new Spacer(1));
-				const component = new BranchSummaryMessageComponent(message, this.getMarkdownThemeWithSettings());
+				const mdTheme = this.getMarkdownThemeWithSettings();
+				const component =
+					message.role === "compactionSummary"
+						? new CompactionSummaryMessageComponent(message, mdTheme)
+						: new BranchSummaryMessageComponent(message, mdTheme);
 				component.setExpanded(this.toolOutputExpanded);
 				container.addChild(component);
 				break;
@@ -1994,26 +1925,7 @@ export class InteractiveMode {
 				break;
 			}
 			case "assistant": {
-				const modelRef = replyModelRef(message);
-				const byline = bylines.shouldShow(modelRef)
-					? replyByline(
-							modelRef,
-							container === this.chatContainer ? this.replyRoutes?.get(message.timestamp) : undefined,
-							this.findModelName(modelRef),
-						)
-					: undefined;
-				const assistantComponent = new AssistantMessageComponent(
-					message,
-					this.hideThinkingBlock,
-					this.getMarkdownThemeWithSettings(),
-					{
-						isStreaming: false,
-						showCommentary: this.hasHumanAudience,
-						transformMarkdown: this.transformMarkdownForDisplay,
-						...(byline ? { byline } : {}),
-					},
-				);
-				container.addChild(assistantComponent);
+				container.addChild(this.createReply(message, container, bylines));
 				break;
 			}
 			case "toolResult": {
@@ -2271,15 +2183,13 @@ export class InteractiveMode {
 	}
 
 	private async handleFollowUp(): Promise<void> {
-		const { text, pasted } = trimOwnerWords({
-			text: this.editor.getExpandedText?.() ?? this.editor.getText(),
-			pasted: this.editor.getPastedRanges?.(),
-		});
+		const { text, pasted } = trimOwnerWords(editorWords(this.editor));
 		if (!text) return;
-
-		// Queue input during compaction (extension commands execute immediately)
-		if (this.session.isCompacting) {
-			if (this.queuedMessages.isExtensionCommand(text)) {
+		// Live follow-ups bypass the editor's onSubmit callback.
+		if (this.session.isCompacting || this.session.isStreaming) {
+			this.draftGeneration++;
+			// During compaction only extension commands run immediately. Streaming prompts process them normally.
+			if (this.session.isCompacting && this.queuedMessages.isExtensionCommand(text)) {
 				this.editor.addToHistory?.(text);
 				this.editor.setText("");
 				try {
@@ -2287,36 +2197,19 @@ export class InteractiveMode {
 				} finally {
 					this.refreshAutonomyFooterStatus();
 				}
-			} else {
-				const images = this.takeClipboardImagesForText(text);
-				this.queuedMessages.queueCompactionMessage(text, "followUp", images, pasted);
+				return;
 			}
-			return;
-		}
-
-		// Alt+Enter queues a follow-up message (waits until agent finishes)
-		// This handles extension commands (execute immediately), prompt template expansion, and queueing
-		if (this.session.isStreaming) {
-			const images = this.takeClipboardImagesForText(text);
-			this.editor.addToHistory?.(text, pasted);
-			this.editor.setText("");
-			queueMicrotask(() => {
-				this.queuedMessages.updatePendingMessagesDisplay();
-				this.ui.requestRender();
+			return this.queuedMessages.submitLiveMessage(text, {
+				streamingBehavior: "followUp",
+				images: this.takeClipboardImagesForText(text),
+				pasted,
 			});
-			try {
-				await this.session.prompt(text, { streamingBehavior: "followUp", images, pasted });
-			} finally {
-				this.refreshAutonomyFooterStatus();
-			}
-			this.queuedMessages.updatePendingMessagesDisplay();
-			this.ui.requestRender();
 		}
 		// If not streaming, Alt+Enter acts like regular Enter (trigger onSubmit). While the session is
 		// busy without a live stream (an answer under evaluation, a retry backoff, an armed
 		// continuation) Enter would queue the text as steering; the follow-up intent is kept through the
 		// editor's own chord-free ">>" form. Commands are never prefixed: they run as commands.
-		else if (this.editor.onSubmit) {
+		if (this.editor.onSubmit) {
 			const isCommandText = text.startsWith("/") || text.startsWith("!");
 			const keepFollowUp = this.session.getSessionWorkState().foregroundBusy && !isCommandText;
 			this.editor.setText("");
@@ -2378,57 +2271,48 @@ export class InteractiveMode {
 	}
 
 	private syncTranscriptDisplay(state: Partial<HistoryDisplayState>, includeLive = true): void {
+		this.botTeamChat?.syncTranscriptDisplay(state);
 		if (includeLive) applyHistoryDisplayState(this.chatContainer.children, state);
 		for (const page of this.historyPager.visibleArchive()) applyHistoryDisplayState(page.children, state);
+		if (includeLive) {
+			this.layout.workbench?.view.conversation.invalidate();
+			this.ui.requestRender();
+		}
 	}
 
 	private setToolsExpanded(expanded: boolean): void {
 		this.toolOutputExpanded = expanded;
-		const activeHeader = this.extensionUiHost.getCustomHeader() ?? this.builtInHeader;
-		if (isExpandable(activeHeader)) {
-			activeHeader.setExpanded(expanded);
-		}
-		this.botTeamChat?.setToolsExpanded(expanded);
+		this.extensionUiHost.syncHeaderExpansion();
 		this.syncTranscriptDisplay({ toolsExpanded: expanded });
-		this.layout.workbench?.view.conversation.invalidate();
-		this.ui.requestRender();
 	}
 
-	/** Image visibility is a root-only setting until now; bot and team chats keep their own cached rows. */
+	/** Settings already updated the live rows and will request the render after the cached rows are current. */
 	setBotTeamShowImages(show: boolean): void {
-		this.botTeamChat.setShowImages(show);
 		this.syncTranscriptDisplay({ showImages: show }, false);
 	}
 
 	setBotTeamImageWidthCells(width: number): void {
-		this.botTeamChat.setImageWidthCells(width);
 		this.syncTranscriptDisplay({ imageWidthCells: width }, false);
 	}
 
 	private setTranscriptActionsExpanded(expanded: boolean): void {
 		this.transcriptActionsExpanded = expanded;
-		this.botTeamChat?.setTranscriptActionsExpanded(expanded);
 		this.syncTranscriptDisplay({ actionsExpanded: expanded });
-		this.layout.workbench?.view.conversation.invalidate();
-		this.ui.requestRender();
 	}
 
 	private async toggleThinkingBlockVisibility(): Promise<void> {
-		this.hideThinkingBlock = !this.hideThinkingBlock;
-		this.settingsManager.setHideThinkingBlock(this.hideThinkingBlock);
-		this.updateThinkingBlockVisibility();
-		this.showStatus(interfaceText().interactive.thinkingBlocks(this.hideThinkingBlock));
+		this.updateThinkingBlockVisibility(!this.settingsManager.getHideThinkingBlock());
+		this.showStatus(interfaceText().interactive.thinkingBlocks(this.settingsManager.getHideThinkingBlock()));
 	}
 
-	private updateThinkingBlockVisibility(): void {
+	private updateThinkingBlockVisibility(hidden: boolean): void {
+		this.settingsManager.setHideThinkingBlock(hidden);
+		const effective = this.settingsManager.getHideThinkingBlock();
 		const streamingComponent = this.events.getStreamingComponent();
 		if (streamingComponent && !this.chatContainer.children.includes(streamingComponent)) {
-			streamingComponent.setHideThinkingBlock(this.hideThinkingBlock);
+			streamingComponent.setHideThinkingBlock(effective);
 		}
-		this.botTeamChat?.setHideThinkingBlock(this.hideThinkingBlock);
-		this.syncTranscriptDisplay({ hideThinkingBlock: this.hideThinkingBlock });
-		this.layout.workbench?.view.conversation.invalidate();
-		this.ui.requestRender();
+		this.syncTranscriptDisplay({ hideThinkingBlock: effective });
 	}
 
 	private openExternalEditor(): Promise<void> {
@@ -2460,26 +2344,26 @@ export class InteractiveMode {
 	}
 
 	showError(errorMessage: string): void {
-		const targetContainer = this.getActiveChatContainer();
-		targetContainer.addChild(new Spacer(1));
-		targetContainer.addChild(new Text(theme.fg("error", interfaceText().notices.error(errorMessage)), 1, 0));
-		targetContainer.addChild(new Spacer(1));
-		this.ui.requestRender();
+		reportCommands.appendReport(
+			{ chatContainer: this.getActiveChatContainer(), ui: this.ui },
+			theme.fg("error", interfaceText().notices.error(errorMessage)),
+			new Spacer(1),
+		);
 	}
 
 	showWarning(warningMessage: string): void {
-		const targetContainer = this.getActiveChatContainer();
-		targetContainer.addChild(new Spacer(1));
-		targetContainer.addChild(new Text(theme.fg("warning", interfaceText().notices.warning(warningMessage)), 1, 0));
-		this.ui.requestRender();
+		reportCommands.appendReport(
+			{ chatContainer: this.getActiveChatContainer(), ui: this.ui },
+			theme.fg("warning", interfaceText().notices.warning(warningMessage)),
+		);
 	}
 
 	showNewVersionNotification(release: startupChecks.LatestPiRelease): void {
-		startupChecks.showNewVersionNotification(this.startupChecksHost(), release);
+		startupChecks.showUpdateNotification(this.startupChecksHost(), release);
 	}
 
 	showPackageUpdateNotification(packages: string[]): void {
-		startupChecks.showPackageUpdateNotification(this.startupChecksHost(), packages);
+		startupChecks.showUpdateNotification(this.startupChecksHost(), packages);
 	}
 
 	// =========================================================================
@@ -2535,7 +2419,9 @@ export class InteractiveMode {
 	private sessionFlowHost(): sessionFlows.SessionFlowHost {
 		const self = this;
 		return {
-			session: this.session,
+			get session() {
+				return self.session;
+			},
 			sessionManager: this.sessionManager,
 			settingsManager: this.settingsManager,
 			modelRegistry: this.modelRegistry,
@@ -2544,7 +2430,9 @@ export class InteractiveMode {
 			ui: this.ui,
 			chatContainer: this.chatContainer,
 			statusContainer: this.statusContainer,
-			editor: this.editor,
+			get editor() {
+				return self.editor;
+			},
 			footer: this.footer,
 			extensionUiHost: this.extensionUiHost,
 			keybindings: this.keybindings,
@@ -2581,37 +2469,6 @@ export class InteractiveMode {
 		return model ? model.name || model.id : undefined;
 	}
 
-	private getAutoLearnModelOptions(): SelectItem[] {
-		return this.autoLearnController.getAutoLearnModelOptions();
-	}
-
-	private getAutoLearnDataDir(): string {
-		return this.autoLearnController.getAutoLearnDataDir();
-	}
-
-	private getPrunedAutoLearnState(): AutoLearnState {
-		return this.autoLearnController.getPrunedAutoLearnState();
-	}
-
-	private getAutoLearnPresetForAutonomyMode(
-		mode: AutonomyMode,
-		current: AutoLearnSettings = {},
-	): Required<AutoLearnSettings> {
-		return this.autoLearnController.getAutoLearnPresetForAutonomyMode(mode, current);
-	}
-
-	private getEffectiveAutoLearnSettings(): Required<AutoLearnSettings> {
-		return this.autoLearnController.getEffectiveAutoLearnSettings();
-	}
-
-	private getAutoLearnTenantDataDir(): string {
-		return this.autoLearnController.getAutoLearnTenantDataDir();
-	}
-
-	private validateAutoLearnModelValue(...args: Parameters<AutoLearnController["validateAutoLearnModelValue"]>) {
-		return this.autoLearnController.validateAutoLearnModelValue(...args);
-	}
-
 	private getCurrentCwdForSettings(): string {
 		return this.runtimeHost?.sessionManager?.getCwd?.() || process.cwd();
 	}
@@ -2636,35 +2493,6 @@ export class InteractiveMode {
 		return describeSelfModificationSourceProblem(settings, this.getCurrentCwdForSettings());
 	}
 
-	private launchAutoLearn(
-		reason: string,
-		force = false,
-		options: {
-			cooldownKind?: "auto" | "reflection";
-			promptKind?: "auto" | "reflection";
-			turnDigest?: string;
-			bypassReflectionCooldown?: boolean;
-		} = {},
-	): string {
-		return this.autoLearnController.launchAutoLearn(reason, force, options);
-	}
-
-	private isNativeReflectionEnabled(): boolean {
-		return this.autoLearnController.isNativeReflectionEnabled();
-	}
-
-	private maybeRunNativeReflection(messages: AgentMessage[]): void {
-		this.autoLearnController.maybeRunNativeReflection(messages);
-	}
-
-	private maybeStartAutoLearn(): boolean {
-		return this.autoLearnController.maybeStartAutoLearn();
-	}
-
-	private maybeStartAutonomyReview(messages: AgentMessage[]): boolean {
-		return this.autoLearnController.maybeStartAutonomyReview(messages);
-	}
-
 	/** Event-host hook: the owner may continue past a Codex misalignment block (interactive-event-controller). */
 	offerMisalignmentContinuation(block: MisalignmentBlock): void {
 		offerMisalignmentContinuation(
@@ -2673,51 +2501,22 @@ export class InteractiveMode {
 		);
 	}
 
-	private updateAutoLearnFooter(): void {
-		this.autoLearnController.updateAutoLearnFooter();
-	}
-
-	private formatAutoLearnStatus(): string {
-		return this.autoLearnController.formatAutoLearnStatus();
-	}
-
 	private applyAutonomyMode(mode: AutonomyMode, scope: SettingsScope = "global"): void {
 		const currentAutoLearn = this.settingsManager.getAutoLearnSettings();
-		const preset = this.getAutoLearnPresetForAutonomyMode(mode, currentAutoLearn);
+		const preset = getAutoLearnPreset(mode, currentAutoLearn);
 		this.settingsManager.setAutonomySettings({ ...this.settingsManager.getAutonomySettings(), mode }, scope);
 		this.settingsManager.setAutoLearnSettings(preset, scope);
-		this.updateAutoLearnFooter();
-	}
-
-	/**
-	 * Delegates to the session rather than keeping its own instance (#27): the model router boots a
-	 * local server through AgentSession.getLocalRuntime() before a routed turn, and `/models`
-	 * commands need to see and be able to stop that SAME pi-managed process, not an unrelated one
-	 * tracked separately here.
-	 */
-	private get localRuntime(): OllamaRuntime {
-		return this.session.getLocalRuntime();
-	}
-
-	private getTransformersRuntime(modelId: string, baseUrl?: string): TransformersRuntime {
-		return this.session.getTransformersRuntime(modelId, baseUrl);
-	}
-
-	private getPrismLlamaCppRuntime(): PrismLlamaCppRuntime {
-		return this.session.getPrismLlamaCppRuntime();
+		this.autoLearnController.updateAutoLearnFooter();
 	}
 
 	/** Narrow seam shared by the /models and /fitness flows. */
 	private localModelHost(): localModelCommands.LocalModelHost {
 		return {
-			localRuntime: this.localRuntime,
 			session: this.session,
 			modelRegistry: this.modelRegistry,
 			settingsManager: this.settingsManager,
 			ui: this.ui,
 			chatContainer: this.chatContainer,
-			getTransformersRuntime: (modelId, baseUrl) => this.getTransformersRuntime(modelId, baseUrl),
-			getPrismLlamaCppRuntime: () => this.getPrismLlamaCppRuntime(),
 			showStatus: (message) => this.showStatus(message),
 			showError: (message) => this.showError(message),
 			showSelector: (create) => this.showSelector(create),
@@ -2757,27 +2556,11 @@ export class InteractiveMode {
 			ui: this.ui,
 			showStatus: (message) => this.showStatus(message),
 			applyAutonomyMode: (mode, scope) => this.applyAutonomyMode(mode, scope),
-			launchAutoLearn: (reason, force, options) => this.launchAutoLearn(reason, force, options),
-			formatAutoLearnStatus: () => this.formatAutoLearnStatus(),
-			getEffectiveAutoLearnSettings: () => this.getEffectiveAutoLearnSettings(),
-			getPrunedAutoLearnState: () => this.getPrunedAutoLearnState(),
-			getAutoLearnTenantKey: () => this.autoLearnController.getAutoLearnTenantKey(),
-			getAutoLearnDataDir: () => this.getAutoLearnDataDir(),
-			getAutoLearnTenantDataDir: () => this.getAutoLearnTenantDataDir(),
-			exportSkillComparison: (runId, index) => this.autoLearnController.exportSkillComparison(runId, index),
-			describeSkillComparison: (runId, index) => this.autoLearnController.describeSkillComparison(runId, index),
-			reofferSkillComparison: (runId, index, studyId) =>
-				this.autoLearnController.reofferSkillComparison(runId, index, studyId),
+			autoLearn: this.autoLearnController,
 		};
 	}
 
-	private handleAutonomyCommand(text: string): void {
-		autonomyCommands.handleAutonomyCommand(this.autonomyHost(), text);
-	}
-
-	/** Wide seam for the /settings selector; the hideThinkingBlock field is read+written here. */
 	private settingsSelectorHost(): settingsSelectorFlow.SettingsSelectorHost {
-		const self = this;
 		return {
 			session: this.session,
 			settingsManager: this.settingsManager,
@@ -2789,27 +2572,21 @@ export class InteractiveMode {
 			setBotTeamImageWidthCells: (width) => this.setBotTeamImageWidthCells(width),
 			defaultEditor: this.defaultEditor,
 			editor: this.editor,
-			get hideThinkingBlock() {
-				return self.hideThinkingBlock;
-			},
-			set hideThinkingBlock(value) {
-				self.hideThinkingBlock = value;
-			},
 			showSelector: (create) => this.showSelector(create),
 			showStatus: (message) => this.showStatus(message),
 			showWarning: (message) => this.showWarning(message),
 			showError: (message) => this.showError(message),
-			getAutoLearnModelOptions: () => this.getAutoLearnModelOptions(),
+			getAutoLearnModelOptions: () => modelPickerOptions(this.modelRegistry, this.session.model).items,
 			setupAutocompleteProvider: () => this.setupAutocompleteProvider(),
 			updateEditorBorderColor: () => this.updateEditorBorderColor(),
 			rebuildChatFromMessages: async () => {
 				await this.rebuildChatFromMessages();
 			},
-			updateThinkingBlockVisibility: () => this.updateThinkingBlockVisibility(),
+			updateThinkingBlockVisibility: (hidden) => this.updateThinkingBlockVisibility(hidden),
 			validateSelfModificationSource: (settings) => this.validateSelfModificationSource(settings),
 			applyAutonomyMode: (mode, scope) => this.applyAutonomyMode(mode, scope),
-			validateAutoLearnModelValue: (...args) => this.validateAutoLearnModelValue(...args),
-			updateAutoLearnFooter: () => this.updateAutoLearnFooter(),
+			validateAutoLearnModelValue: (...args) => this.autoLearnController.validateAutoLearnModelValue(...args),
+			updateAutoLearnFooter: () => this.autoLearnController.updateAutoLearnFooter(),
 			handleResourcesHubAction: (action) => this.handleResourcesHubAction(action),
 			handleModelRouterAction: (action) => this.handleModelRouterAction(action),
 		};
@@ -2927,13 +2704,6 @@ export class InteractiveMode {
 	// =========================================================================
 	// Command handlers
 	// =========================================================================
-
-	/**
-	 * Get capitalized display string for an app keybinding action.
-	 */
-	private getAppKeyDisplay(action: AppKeybinding): string {
-		return keyDisplayText(action);
-	}
 
 	/** The input's own hints: what to type and the few keys that matter every turn; `?` lists the rest. */
 	private editorPlaceholder(): string {

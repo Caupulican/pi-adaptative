@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { join, relative } from "node:path";
 import ignore from "ignore";
+import { toPosixPath } from "../kernel/utils/paths.ts";
 
 const RESOURCE_IGNORE_FILE_NAMES = [".gitignore", ".ignore", ".fdignore"];
 
@@ -8,10 +9,6 @@ export type ResourceIgnoreMatcher = ReturnType<typeof ignore>;
 
 export function createResourceIgnoreMatcher(): ResourceIgnoreMatcher {
 	return ignore();
-}
-
-export function toPosixResourcePath(path: string): string {
-	return path.split(sep).join("/");
 }
 
 function prefixResourceIgnorePattern(line: string, prefix: string): string | undefined {
@@ -32,7 +29,7 @@ function prefixResourceIgnorePattern(line: string, prefix: string): string | und
 
 export function addResourceIgnoreRules(matcher: ResourceIgnoreMatcher, dir: string, rootDir: string): void {
 	const relativeDir = relative(rootDir, dir);
-	const prefix = relativeDir ? `${toPosixResourcePath(relativeDir)}/` : "";
+	const prefix = relativeDir ? `${toPosixPath(relativeDir)}/` : "";
 
 	for (const filename of RESOURCE_IGNORE_FILE_NAMES) {
 		const ignorePath = join(dir, filename);

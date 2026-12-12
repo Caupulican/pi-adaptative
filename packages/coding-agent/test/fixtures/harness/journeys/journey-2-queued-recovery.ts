@@ -6,10 +6,8 @@ import {
 	sessionRootMailboxFile,
 	workerContextForkFile,
 } from "../../../../src/core/agent-paths.ts";
-import {
-	type BackgroundToolTaskRecord,
-	loadBackgroundToolTaskRecordsNewestFirst,
-} from "../../../../src/core/background-tool-task-controller.ts";
+import type { BackgroundToolTaskRecord } from "../../../../src/core/background-tool-task-controller.ts";
+import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
 import { sessionRootAddress, sessionRootReplyMessageId } from "../../../../src/core/delegation/session-root-mailbox.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { readWorkerMailboxRecord, workerMailboxPath } from "../../../../src/core/delegation/worker-mailbox-record.ts";
@@ -327,6 +325,7 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 		expect(native.binding?.reference.logicalAgentId, `${agentId}'s binding names its own worker`).toBe(agentId);
 		// The attempt's dispatch carries the birth fork reference, which must be the one its conversation holds.
 		expect(native.birth, `${agentId} has a durable birth fork reference`).toBeDefined();
+		expect(native.binding?.birthContextForkReference).toEqual(native.birth);
 		expect(native.dispatch, `${agentId}'s dispatch carries the reference its conversation holds`).toEqual(
 			native.birth,
 		);
@@ -813,10 +812,9 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 		"B resumes from its queued state and completes",
 	).toBe("completed");
 	world.faultMatrix.witness("E7", { control: false });
-	expect(
-		world.warnings.some((warning) => warning.includes("no proof of never-started")),
-		"the queued-context guard refuses A's busy lease",
-	).toBe(true);
+	expect(world.warnings, "the failed setup reports the queued-context guard's refusal of A's busy lease").toContain(
+		"Worker conversation setup failed: Worker queued context has no proof of never-started, dead-owner recovery.",
+	);
 	expect(await world.disposeSessionInBody(e7Fresh.session), "the recovered owner disposes cleanly").toBeUndefined();
 	await verifyEnrolledWorkerCleanReopen(world, true);
 	await verifyEnrolledWorkerCleanReopen(world);

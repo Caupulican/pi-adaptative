@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { basename } from "node:path";
 import { type Api, type Model, resolveModelThinkingLevel, type ServiceTier, streamSimple } from "@caupulican/pi-ai";
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
@@ -17,7 +16,6 @@ import {
 	CapabilityProofRunner,
 	RealCapabilityBuilder,
 	RealMechanicalVerifier,
-	RealScriptRegistry,
 	RealWorkerDispatcher,
 } from "./adaptive/index.ts";
 import type { AgentIdentity } from "./agent-identity.ts";
@@ -47,10 +45,11 @@ import { resolveFastModeServiceTier } from "./fast-mode.ts";
 import type { MachineFacts } from "./fleet/capacity/machine-room.ts";
 import type { WorkerTerminalDeliveryInterposer } from "./foreground-terminal-handoff-controller.ts";
 import { ObjectivePrimaryBindingError } from "./goals/goal-session-controller.ts";
-import { assertGoalIdentityUnambiguous } from "./goals/session-goal-state.ts";
+import { assertGoalIdentityUnambiguous, GOAL_STATE_CUSTOM_TYPE } from "./goals/session-goal-state.ts";
 import type { IntegrityExtension } from "./hooks/index.ts";
 import { configureHarnessLog } from "./log/configure-harness-log.ts";
 import { ModelRegistry } from "./model-registry.ts";
+import { requestAuthOrThrow } from "./model-registry-contract.ts";
 import { findInitialModel, resolveProfileModelSettings } from "./model-resolver.ts";
 import { accountModelCatalogOf } from "./model-router/account-models.ts";
 import { ModelAdaptationStore } from "./models/adaptation-store.ts";
@@ -59,20 +58,12 @@ import { observeDeliveryAdmission } from "./objective-execution/delivery-intent.
 import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
 import { SessionObjectiveRuntime } from "./objective-execution/session-objective-runtime.ts";
 import type { OrchestrationProfile } from "./orchestration/contracts.ts";
-import { OrchestrationEventStore } from "./orchestration/event-store.ts";
 import { resolveConfiguredOrchestrationModel } from "./orchestration/model-binding.ts";
 import {
 	assertOrchestrationProfileOwnsOptions,
 	validateOrchestrationProfile,
 } from "./orchestration/profile-registry.ts";
 import { ownerSessionStorageRoots, type SessionLeaseRole } from "./orchestration/session-bundle-lifecycle.ts";
-import {
-	SESSION_TASK_PROFILE_CUSTOM_TYPE,
-	SessionTaskProfileStore,
-} from "./orchestration/session-task-profile-store.ts";
-import { TaskProfileWriter } from "./orchestration/task-profile-writer.ts";
-import { DurableTaskRuntime } from "./orchestration/task-runtime.ts";
-import { createWorkerExecutionContract } from "./orchestration/worker-execution-contract.ts";
 import { canonicalPath } from "./orchestration-homes.ts";
 import { currentProviderLane } from "./provider-admission/lane-context.ts";
 import type { SubscriptionAllowancePort } from "./provider-admission/subscription-allowance.ts";
@@ -80,26 +71,19 @@ import { getAttributionHeaders } from "./provider-attribution-headers.ts";
 import { materializeRequestAuth } from "./request-auth.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
-import { applyResourceProfileOptions } from "./resource-profile-blocks.ts";
+import { applyResourceProfileOptions, type ResourceProfileOptions } from "./resource-profile-blocks.ts";
 import type { RuntimeUpdateController } from "./runtime-update-controller.ts";
-import type { CredentialExposureBoundary } from "./secrets/credential-exposure-guard.ts";
-import { createCredentialTextRedactor, redactCredentialValues } from "./secrets/credential-manager.ts";
 import { conditionalPayloadHook } from "./secrets/credential-request-projection.ts";
 import { acquireOpeningSessionLease, observeSessionCleanupRelease } from "./session-open-lease.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { watchSessionActivation } from "./session-shutdown.ts";
 import { resolveSessionStanding, type SessionStanding, sessionCapabilities } from "./session-standing.ts";
 import { markGuardedProviderHandoffStream } from "./session-stream-chain.ts";
-import type {
-	ProfileDefinitionInput,
-	ResourceProfileFilterSettings,
-	ResourceProfileSettings,
-} from "./settings/settings-schema.ts";
+import type { ResourceProfileFilterSettings } from "./settings/settings-schema.ts";
 import { SettingsManager } from "./settings-manager.ts";
-import { SteeringCertificateStore } from "./steering/certificate-store.ts";
-import { DEFAULT_STEERING_POLICY } from "./steering/policy.ts";
 import { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
 import { isSystemOneEnabled, type SystemOneProviderChoice, systemOneAccessFromSession } from "./system-one/access.ts";
+import { readGitHead } from "./system-one/candidate-snapshot.ts";
 import { projectCanonicalTruth } from "./system-one/canonical-truth.ts";
 import type { FileLister } from "./system-one/code-duplicates.ts";
 import type { SystemOneController } from "./system-one/controller.ts";
@@ -114,7 +98,7 @@ import type { BashOperations } from "./tools/schemas/bash.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "./util/timer-port.ts";
 import type { WorktreeSyncEnginePorts } from "./worktree-sync/runtime.ts";
 /** What a session is created with; its host's own decisions are `SessionHostOptions`. */
-export interface CreateAgentSessionOptions extends SessionHostOptions {
+export interface CreateAgentSessionOptions extends SessionHostOptions, ResourceProfileOptions {
 	/** Cancels startup and closes a constructed session before the host retires shared resources. */
 	activationSignal?: AbortSignal;
 	/** Working directory for project-local discovery. Default: process.cwd() */
@@ -180,12 +164,6 @@ export interface CreateAgentSessionOptions extends SessionHostOptions {
 	excludeTools?: string[];
 	/** Optional resource-profile allow/block filters for tool names. */
 	toolProfileFilter?: ResourceProfileFilterSettings;
-	/** Optional one-shot resource filters or complete situation profiles. Never persisted to disk. */
-	resourceProfileDefinitions?: Record<string, ResourceProfileSettings | ProfileDefinitionInput>;
-	/** Optional one-shot profile definitions as JSON or <resource-profile> tag text. Never persisted to disk. */
-	resourceProfileJson?: string | string[];
-	/** Optional runtime profile selection. Never persisted to disk. */
-	resourceProfiles?: string[];
 	/** Immutable owner-authored orchestration policy for this session. */
 	orchestrationProfile?: OrchestrationProfile;
 	/**
@@ -377,9 +355,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	if (orchestrationProfile) {
 		validateOrchestrationProfile(orchestrationProfile);
 		assertOrchestrationProfileOwnsOptions(orchestrationProfile, options);
-		settingsManager.setRuntimeResourceProfiles([...orchestrationProfile.resourceProfileNames]);
 	}
-	const needsProfileReload = applyResourceProfileOptions(settingsManager, options, orchestrationProfile !== undefined);
+	const needsProfileReload = applyResourceProfileOptions(
+		settingsManager,
+		options,
+		orchestrationProfile?.resourceProfileNames,
+	);
 	const sessionManager = options.sessionManager ?? SessionManager.create(cwd, ownerSessionStorageRoots(agentDir));
 	// The session's home is its manager's: its own writes are admitted against the bundle lease taken there.
 	const { orchestrationHome } = sessionManager.getStorageRoots();
@@ -388,11 +369,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const bundleLease = await acquireOpeningSessionLease(sessionManager, options.bundleLeaseRole ?? "session");
 	let bundleTransferred = false;
 	try {
-		if (!resourceLoader) {
-			resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
-			await resourceLoader.reload();
-			time("resourceLoader.reload");
-		} else if (needsProfileReload) {
+		const loadResources = !resourceLoader || needsProfileReload;
+		resourceLoader ??= new DefaultResourceLoader({ cwd, agentDir, settingsManager });
+		if (loadResources) {
 			await resourceLoader.reload();
 			time("resourceLoader.reload");
 		}
@@ -415,22 +394,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		let thinkingLevel = orchestrationModel?.binding.thinkingLevel ?? options.thinkingLevel;
 
-		const activeProfileNames = settingsManager.getActiveResourceProfileNames();
-		if (!orchestrationProfile && activeProfileNames.length > 0) {
-			const profileSettings = resolveProfileModelSettings({
-				activeProfileNames,
-				registry: settingsManager.getProfileRegistry(),
-				modelRegistry,
-				cwd,
+		if (!orchestrationProfile) {
+			const profileSettings = resolveProfileModelSettings(settingsManager, modelRegistry, cwd, {
+				model,
+				thinkingLevel,
 			});
+			model = profileSettings.model;
+			thinkingLevel = profileSettings.thinkingLevel;
 			if (profileSettings.error) {
 				modelFallbackMessage = `Profile model resolution error: ${profileSettings.error}`;
-			}
-			if (!model && profileSettings.model) {
-				model = profileSettings.model;
-			}
-			if (thinkingLevel === undefined && profileSettings.thinkingLevel) {
-				thinkingLevel = profileSettings.thinkingLevel;
 			}
 		}
 
@@ -447,18 +419,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// If still no model, use findInitialModel (checks settings default, then provider defaults)
 		if (!model) {
-			const result = await findInitialModel({
-				scopedModels: [],
-				isContinuing: hasExistingSession,
-				defaultProvider: settingsManager.getDefaultProvider(),
-				defaultModelId: settingsManager.getDefaultModel(),
-				defaultThinkingLevel: settingsManager.getDefaultThinkingLevel(),
-				modelRegistry,
-			});
-			model = result.model;
-			if (thinkingLevel === undefined && !(hasExistingSession && hasThinkingEntry)) {
-				thinkingLevel = result.thinkingLevel;
-			}
+			model = findInitialModel(settingsManager, modelRegistry).model;
 			if (!model) {
 				modelFallbackMessage = formatNoModelsAvailableMessage();
 			} else if (modelFallbackMessage) {
@@ -467,11 +428,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 
 		// If session has data, restore thinking level from it
-		if (thinkingLevel === undefined && hasExistingSession) {
-			thinkingLevel = hasThinkingEntry
-				? (existingSession.thinkingLevel as ThinkingLevel)
-				: settingsManager.getDefaultThinkingLevel();
-		}
+		if (thinkingLevel === undefined && hasExistingSession && hasThinkingEntry)
+			thinkingLevel = existingSession.thinkingLevel as ThinkingLevel;
 
 		// Preference, metadata, harness fallback and capability clamping resolve as CLI startup and lanes resolve them.
 		if (!model) {
@@ -488,9 +446,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const defaultActiveToolNames = configuredDefaultTools
 			? [...configuredDefaultTools]
 			: [...DEFAULT_ACTIVE_TOOL_NAMES, ...(settingsManager.getScoutSettings().enabled ? ["context_scout"] : [])];
-		const toolProfileFilter = orchestrationProfile
-			? settingsManager.getResourceProfileFilter("tools")
-			: (options.toolProfileFilter ?? settingsManager.getResourceProfileFilter("tools"));
+		const toolProfileFilter = options.toolProfileFilter ?? settingsManager.getResourceProfileFilter("tools");
 		const allowedToolNames = orchestrationProfile
 			? [...orchestrationProfile.toolNames]
 			: (options.tools ??
@@ -514,30 +470,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const extensionRunnerRef: { current?: ExtensionRunner } = {};
 		const sessionRef: { current?: AgentSession } = {};
 		const promptPrefixMonitor = new PromptPrefixMonitor();
-		const systemOneCredentialBoundary: Pick<
-			CredentialExposureBoundary,
-			"redactSensitiveText" | "createSensitiveTextRedactor" | "getSensitiveValues"
-		> = {
-			getSensitiveValues: async () => {
-				const boundary = sessionRef.current?.credentialExposureBoundary;
-				return boundary
-					? ((await boundary.getSensitiveValues?.()) ?? [])
-					: modelRegistry.getKnownCredentialValues();
-			},
-			redactSensitiveText: (text, additionalValues = []) => {
-				const boundary = sessionRef.current?.credentialExposureBoundary;
-				return boundary
-					? boundary.redactSensitiveText(text, additionalValues)
-					: redactCredentialValues(text, [...modelRegistry.getKnownCredentialValues(), ...additionalValues]);
-			},
-			createSensitiveTextRedactor: (additionalValues = []) => {
-				const boundary = sessionRef.current?.credentialExposureBoundary;
-				if (boundary?.createSensitiveTextRedactor) return boundary.createSensitiveTextRedactor(additionalValues);
-				const knownValues = modelRegistry.getKnownCredentialValues();
-				return createCredentialTextRedactor([...knownValues, ...additionalValues]);
-			},
-		};
-
 		agent = new Agent({
 			initialState: { systemPrompt: "", model, thinkingLevel, tools: [] },
 			convertToLlm: convertToLlmWithBlockImages,
@@ -549,11 +481,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const auth = await modelRegistry.getApiKeyAndHeaders(requestModel);
 				return auth.ok ? auth.apiKey : undefined;
 			},
-			resolveProviderRequestAuth: async (requestModel) => {
-				const auth = await modelRegistry.getApiKeyAndHeaders(requestModel);
-				if (!auth.ok) throw new Error(auth.error);
-				return materializeRequestAuth(auth);
-			},
+			resolveProviderRequestAuth: async (requestModel) =>
+				materializeRequestAuth(await requestAuthOrThrow(modelRegistry, requestModel)),
 			streamFn: markGuardedProviderHandoffStream(async (model, context, streamOptions) => {
 				// Stripped before transport: keys only the prefix monitor.
 				const { conversationId, ...options }: AgentStreamOptions = streamOptions ?? {};
@@ -718,7 +647,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					systemOneController = await createSessionSystemOneController({
 						access,
 						fetch: systemOneSource.fetch,
-						credentialBoundary: systemOneCredentialBoundary,
+						registry: modelRegistry,
+						boundary: () => sessionRef.current?.credentialExposureBoundary,
 						usage: semanticUsage,
 						cwd,
 						runId: sessionManager.getSessionId(),
@@ -747,18 +677,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					sessionManager.appendThinkingLevelChange(thinkingLevel);
 				}
 				if (systemOneController) {
-					try {
-						const currentRevision = execFileSync("git", ["rev-parse", "HEAD"], {
-							cwd,
-							encoding: "utf-8",
-							stdio: ["ignore", "pipe", "ignore"],
-						}).trim();
-						if (currentRevision) {
-							systemOneController.store.revalidateOnResume(currentRevision);
-						}
-					} catch {
-						// Non-git directory
-					}
+					const currentRevision = readGitHead(cwd);
+					if (currentRevision) systemOneController.store.revalidateOnResume(currentRevision);
 					await runSessionHook("resume");
 				}
 			} else {
@@ -850,13 +770,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			activationSignal?.throwIfAborted();
 			// Phase B — Adaptive runtime late binding to live session-owned ports
 			if ((steeringPlane || systemOneController) && !options.adaptiveReadiness) {
-				const persistentPath = steeringCertificatesFile(agentDir);
-				const certificates = steeringPlane?.certificates ?? new SteeringCertificateStore(persistentPath);
 				if (!steeringPlane && systemOneController) {
 					steeringPlane = new SystemOneSteeringPlane({
 						adapter: systemOneController.adapter,
-						certificates,
-						policy: DEFAULT_STEERING_POLICY,
+						persistentPath: steeringCertificatesFile(agentDir),
 						thresholds: systemOneController.config.thresholds,
 						captureOrigin: () => captureSessionAccountingOrigin(sessionManager),
 					});
@@ -864,167 +781,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 				const fitnessStore = FitnessStore.forAgentDir(agentDir);
 				const adaptationStore = ModelAdaptationStore.forAgentDir(agentDir);
-				const orchestrationClock = timers.port("orchestration");
-				const orchestrationStore = new OrchestrationEventStore({
-					orchestrationHome,
-					sessionId: sessionManager.getSessionId(),
-					now: () => new Date(orchestrationClock.now()).toISOString(),
-					sleepSync: (delayMs) => timers.sleepSync(delayMs),
-				});
-				const durableTaskRuntime = new DurableTaskRuntime({
-					store: orchestrationStore,
-					// The worker lifecycle's runtime records into this same store on this same clock (see TimerOwner).
-					now: () => orchestrationClock.now(),
-				});
-				const taskProfileStore = new SessionTaskProfileStore(sessionManager, (record) =>
-					sessionManager.appendCustomEntry(SESSION_TASK_PROFILE_CUSTOM_TYPE, record),
-				);
-				const foregroundBaseProfile =
-					orchestrationProfile ??
-					(model
-						? ({
-								schemaVersion: 1,
-								profileId: "default-foreground",
-								description: "Default foreground session profile",
-								role: "implementer",
-								modelPolicy: {
-									mode: "fixed",
-									candidates: [
-										{
-											provider: model.provider,
-											modelId: model.id,
-											thinkingLevel: (thinkingLevel as any) ?? "medium",
-										},
-									],
-								},
-								capabilityCeiling: [
-									"filesystem.read",
-									"filesystem.write",
-									"process.exec",
-									"tests.execute",
-									"repo.read",
-									"worktree.read",
-									"worktree.mutate",
-								],
-								toolNames: allowedToolNames ?? initialActiveToolNames,
-								resourceProfileNames: [],
-								dispatchProfileIds: [],
-								budget: {
-									maxTokens: 100_000,
-									maxCostUsd: 10,
-									maxWallClockMs: 60_000,
-									maxAttempts: 10,
-								},
-								maxConcurrent: 1,
-								leaseTtlMs: 120_000,
-								requireIndependentVerification: false,
-								createdAt: new Date().toISOString(),
-								updatedAt: new Date().toISOString(),
-							} as OrchestrationProfile)
-						: undefined);
-				const taskProfileWriter = new TaskProfileWriter({
-					agentDir,
-					cwd,
-					store: taskProfileStore,
-					getSettingsManager: () => settingsManager,
-					getModelRegistry: () => modelRegistry,
-					modelUnusableCause: () => undefined,
-					getActiveOrchestrationProfile: () => orchestrationProfile ?? foregroundBaseProfile,
-					getInheritedBaseProfile: () => orchestrationProfile ?? foregroundBaseProfile,
-				});
-				const contractFactory = {
-					createContract: (input: {
-						profileId: string;
-						specialistId: string;
-						expertBinding: {
-							providerId: string;
-							modelId: string;
-							routingBand: string;
-							capabilityTier: string;
-						};
-						authorityRole: string;
-						toolNames: readonly string[];
-					}) => {
-						const stored = taskProfileStore.load().registry.get(input.profileId);
-						const profile: OrchestrationProfile = stored?.profile ?? {
-							schemaVersion: 1,
-							profileId: input.profileId,
-							role: (input.authorityRole as any) || "implementer",
-							description: `Specialist worker profile for ${input.specialistId}`,
-							modelPolicy: {
-								mode: "fixed",
-								candidates: [
-									{
-										provider: input.expertBinding.providerId,
-										modelId: input.expertBinding.modelId,
-										thinkingLevel: "high" as const,
-									},
-								],
-							},
-							capabilityCeiling: [
-								"filesystem.read",
-								"filesystem.write",
-								"process.exec",
-								"tests.execute",
-								"repo.read",
-								"worktree.read",
-								"worktree.mutate",
-							],
-							toolNames: [...input.toolNames],
-							resourceProfileNames: [],
-							dispatchProfileIds: [],
-							budget: { maxTokens: 100_000, maxCostUsd: 10, maxWallClockMs: 60_000, maxAttempts: 10 },
-							maxConcurrent: 1,
-							leaseTtlMs: 120_000,
-							requireIndependentVerification: false,
-							createdAt: new Date().toISOString(),
-							updatedAt: new Date().toISOString(),
-						};
-						const contract = createWorkerExecutionContract({
-							worker: {
-								profile,
-								modelBinding: {
-									provider: input.expertBinding.providerId,
-									modelId: input.expertBinding.modelId,
-									thinkingLevel:
-										profile.modelPolicy.candidates.find(
-											(candidate) =>
-												candidate.provider === input.expertBinding.providerId &&
-												candidate.modelId === input.expertBinding.modelId,
-										)?.thinkingLevel ??
-										profile.modelPolicy.candidates[0]?.thinkingLevel ??
-										"high",
-								},
-								authority: {
-									cwd,
-									capabilities: [...profile.capabilityCeiling],
-									toolNames: [...profile.toolNames],
-									readPaths: profile.capabilityCeiling.some(
-										(cap) => cap === "filesystem.read" || cap === "worktree.read",
-									)
-										? [cwd]
-										: [],
-									writePaths: profile.capabilityCeiling.some(
-										(cap) => cap === "filesystem.write" || cap === "worktree.mutate",
-									)
-										? [cwd]
-										: [],
-									deniedPaths: [],
-									budget: { ...profile.budget },
-								},
-								resourcePointers: [],
-							},
-						});
-						return {
-							...contract,
-							authority: {
-								...contract.worker.authority,
-								role: input.authorityRole,
-							},
-							modelBinding: contract.worker.modelBinding,
-						};
-					},
-				};
+				const durableTaskRuntime = session.backgroundLanes.taskRuntime;
 				const getOwnerRules = () => session.renderOwnerRulesForMission();
 				const workerDispatcher = new RealWorkerDispatcher({
 					session,
@@ -1037,23 +794,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const capabilityArtifactRoot = capabilityArtifactsDir(orchestrationHome, sessionManager.getSessionId());
 
 				const capabilityBuilder = new RealCapabilityBuilder({
-					taskRuntime: durableTaskRuntime,
-					taskProfiles: taskProfileWriter,
-					contractFactory,
-					runWorkerOnce: (req) => session.runWorkerDelegationOnce(req as any),
-					cwd,
+					taskProfiles: session.backgroundLanes,
+					workerDispatcher,
 					capabilityArtifactRoot,
-					provenance: "production-live",
-					getOwnerRules,
 				});
-
-				const scriptRegistry = new RealScriptRegistry();
 				const proofRunner = new CapabilityProofRunner();
 				const mechanicalVerifier = new RealMechanicalVerifier({
 					proofRunner,
-					scriptRegistry,
-					extensionRunner: getExtensionRunner(),
-					skillVault: session.getSkillVault(),
 					cwd,
 					provenance: "production-live",
 				});
@@ -1084,8 +831,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				});
 				const stack = createProductionAdaptiveRuntimeStack({
 					agentDir,
-					persistentPath,
-					steeringPlane: steeringPlane ?? undefined,
+					steeringPlane,
 					modelRegistry,
 					getCandidateModels: () =>
 						session.getRouterCandidatePool().models.filter((candidate) => session.isModelAllowed(candidate)),
@@ -1093,7 +839,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					adaptationStore,
 					getSelectionJudge: () =>
 						settingsManager.getModelRouterSettings().enabled ? session.systemOneController : undefined,
-					taskRuntime: durableTaskRuntime,
 					objectiveRuntime,
 					loopMode: executionLoopMode,
 					completionProfile: resolveEffectiveCompletionProfile({
@@ -1112,19 +857,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								],
 							},
 					},
-					taskProfiles: taskProfileWriter,
-					contractFactory,
+					taskProfiles: session.backgroundLanes,
+					contractFactory: { createContract: (request) => session.backgroundLanes.previewWorkerContract(request) },
 					capabilityBuilder,
 					runtimeUpdateController: session.runtimeUpdates,
 					workerDispatcher,
 					mechanicalVerifier,
-					scriptRegistry,
-					skillVault: session.getSkillVault(),
-					extensionRunner: getExtensionRunner(),
 					charter,
 					cwd,
 					capabilityArtifactRoot,
-					getOwnerRules,
 					projectRules: session.projectRules,
 					proofRunner,
 					kindSupportContext: {
@@ -1144,43 +885,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					},
 				});
 
-				session.attachAdaptiveRuntime({ ...stack, charter });
+				session.attachAdaptiveRuntime(stack);
 			}
 			if (systemOneController) {
-				const readActiveRepository = () => {
-					const repositoryRoot = readWorkRepositoryRoot(session.taskCwd) ?? session.taskCwd;
-					let currentRevision = "unversioned";
-					try {
-						currentRevision =
-							execFileSync("git", ["rev-parse", "HEAD"], {
-								cwd: repositoryRoot,
-								encoding: "utf-8",
-								stdio: ["ignore", "pipe", "ignore"],
-							}).trim() || currentRevision;
-					} catch {
-						// A non-git task workspace has no repository revision to project.
-					}
-					const baselineRevision =
-						session.getGoalWorkEvidence().find((scope) => scope.baseline?.root === repositoryRoot)?.baseline
-							?.revision ?? currentRevision;
-					return {
-						repositoryRoot,
-						currentRevision,
-						baselineRevision,
-					};
-				};
-				systemOneController.setTruthSource(() => {
-					const repository = readActiveRepository();
-					return projectCanonicalTruth({
-						goal: session.getGoalStateSnapshot(),
-						observeGoalEvidence: (evidence) => session.observeGoalEvidence(evidence),
-						runtime: session.backgroundLanes.getTaskRuntimeSnapshot(),
-						verificationObligations: session.getVerificationObligations(),
-						lastRoute: session.objectiveExecutionController?.getLastRoute(),
-						currentRevision: repository.currentRevision,
-						repository: { root: repository.repositoryRoot, baseline_revision: repository.baselineRevision },
-					});
-				});
+				systemOneController.setTruthSource(
+					() => {
+						const repositoryRoot = readWorkRepositoryRoot(session.taskCwd) ?? session.taskCwd;
+						const currentRevision = readGitHead(repositoryRoot) || "unversioned";
+						const baselineRevision =
+							session.getGoalWorkEvidence().find((scope) => scope.baseline?.root === repositoryRoot)?.baseline
+								?.revision ?? currentRevision;
+						return projectCanonicalTruth({
+							goal: session.getGoalStateSnapshot(),
+							observeGoalEvidence: (evidence) => session.observeGoalEvidence(evidence),
+							runtime: session.backgroundLanes.getTaskRuntimeSnapshot(),
+							verificationObligations: session.getVerificationObligations(),
+							lastRoute: session.objectiveExecutionController?.getLastRoute(),
+							currentRevision,
+							repository: { root: repositoryRoot, baseline_revision: baselineRevision },
+						});
+					},
+					() =>
+						sessionManager.getLatestCustomEntryOnBranch(GOAL_STATE_CUSTOM_TYPE) !== undefined ||
+						session.objectiveExecutionController?.getLastRoute()?.objective_id !== undefined,
+				);
 				systemOneController.syncCanonicalTruth();
 				systemOneController.setWorkDiffSource(async (signal) => {
 					const goal = session.getGoalStateSnapshot();

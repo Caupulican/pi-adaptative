@@ -26,50 +26,30 @@ export function getExtensionDisplayName(extensionPath: string): string {
 	return stem || baseName;
 }
 
-/**
- * Best-effort one-line description for an extension. Tries, in order: `package.json` `description`,
- * the first heading/line of a sibling `README.md`, then the first line of a leading block/JSDoc
- * comment in the entry file. Returns `undefined` when nothing usable is found.
- */
-export function getExtensionDescription(extensionPath: string): string | undefined {
-	let dir = extensionPath;
-	let entryFile: string | undefined;
+/** The profile label uses only a declared package description. Prompt summaries may use sibling documentation. */
+export function getExtensionDescription(
+	extensionPath: string,
+	source: "package" | "summary" = "summary",
+): string | undefined {
+	let directory: boolean;
 	try {
-		if (existsSync(extensionPath) && statSync(extensionPath).isDirectory()) {
-			dir = extensionPath;
-		} else {
-			dir = dirname(extensionPath);
-			entryFile = extensionPath;
-		}
+		directory = statSync(extensionPath).isDirectory();
 	} catch {
-		return undefined;
+		if (source === "package" || existsSync(extensionPath)) return undefined;
+		directory = false;
 	}
-
-	// 1) package.json description
-	const pkgDesc = readPackageDescription(join(dir, "package.json"));
-	if (pkgDesc) return pkgDesc;
-
-	// 2) README.md first heading / first non-empty line
-	const readmeDesc = readReadmeSummary(join(dir, "README.md"));
-	if (readmeDesc) return readmeDesc;
-
-	// 3) leading comment of the entry file
-	if (entryFile) {
-		const commentDesc = readLeadingCommentSummary(entryFile);
-		if (commentDesc) return commentDesc;
-	}
-	return undefined;
-}
-
-function readPackageDescription(pkgPath: string): string | undefined {
+	const dir = directory ? extensionPath : dirname(extensionPath);
+	let description: string | undefined;
 	try {
-		if (!existsSync(pkgPath)) return undefined;
-		const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as { description?: unknown };
-		if (typeof pkg.description === "string" && pkg.description.trim()) {
-			return pkg.description.trim();
-		}
+		const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf-8"));
+		if (typeof pkg?.description === "string") description = pkg.description;
 	} catch {}
-	return undefined;
+	if (source === "package") return description;
+	return (
+		description?.trim() ||
+		readReadmeSummary(join(dir, "README.md")) ||
+		(directory ? undefined : readLeadingCommentSummary(extensionPath))
+	);
 }
 
 function readReadmeSummary(readmePath: string): string | undefined {

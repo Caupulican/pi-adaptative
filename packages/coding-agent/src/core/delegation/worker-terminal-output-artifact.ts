@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
+/** Private worker output files, with verified overflow pointers for terminal reports. */
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
 import { type OrchestrationHome, workerTerminalOutputArtifactFile } from "../agent-paths.ts";
 import type { ArtifactContract, WorkerResultContract } from "../orchestration/contracts.ts";
@@ -17,6 +18,14 @@ export interface CaptureWorkerTerminalOutputArtifactInput {
 	attemptId: string;
 	text: string;
 	createdAt: string;
+}
+
+/** Called under the parent session's bundle admission, including for existing output directories. */
+export function writeWorkerOutputArtifact(filePath: string, text: string): void {
+	const directory = dirname(filePath);
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	if (process.platform !== "win32") chmodSync(directory, 0o700);
+	writeFileAtomicSync(filePath, text, { mode: 0o600 });
 }
 
 /** Resolve only the host-produced lossless terminal report from a durable worker result. */
@@ -38,8 +47,8 @@ export function captureWorkerTerminalOutputArtifact(
 	const sizeBytes = Buffer.byteLength(input.text, "utf8");
 	if (sizeBytes <= WORKER_TERMINAL_OUTPUT_INLINE_BYTES) return undefined;
 
-	const attemptDigest = createHash("sha256").update(input.attemptId).digest("hex");
-	const contentDigest = createHash("sha256").update(input.text).digest("hex");
+	const attemptDigest = sha256Hex(input.attemptId);
+	const contentDigest = sha256Hex(input.text);
 	const filePath = workerTerminalOutputArtifactFile(
 		input.orchestrationHome,
 		input.parentSessionId,
@@ -47,12 +56,9 @@ export function captureWorkerTerminalOutputArtifact(
 		contentDigest,
 	);
 	return withSessionBundleAdmission(input.orchestrationHome, input.parentSessionId, () => {
-		const artifactDirectory = dirname(filePath);
-		mkdirSync(artifactDirectory, { recursive: true, mode: 0o700 });
-		if (process.platform !== "win32") chmodSync(artifactDirectory, 0o700);
-		writeFileAtomicSync(filePath, input.text, { mode: 0o600 });
+		writeWorkerOutputArtifact(filePath, input.text);
 		const persisted = readBoundedTextFileSync(filePath, sizeBytes, "Worker terminal output artifact");
-		const persistedDigest = createHash("sha256").update(persisted).digest("hex");
+		const persistedDigest = sha256Hex(persisted);
 		if (persistedDigest !== contentDigest || Buffer.byteLength(persisted, "utf8") !== sizeBytes) {
 			throw new Error("Worker terminal output artifact failed post-write verification.");
 		}

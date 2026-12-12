@@ -9,7 +9,7 @@
  * diff does, because the record does not hold the diff.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { ProofSheetRecord } from "./proof-sheet.ts";
 
@@ -39,8 +39,7 @@ export type ChangeQuiz =
 
 /** A stable order for the options, keyed by the question, so the right answer is not always first and a rerun matches. */
 function ordered(options: readonly ChangeQuizOption[], key: string): ChangeQuizOption[] {
-	const rank = (option: ChangeQuizOption) =>
-		createHash("sha256").update(`${key}\0${option.label}`).digest("hex").slice(0, 12);
+	const rank = (option: ChangeQuizOption) => sha256Hex(`${key}\0${option.label}`).slice(0, 12);
 	return [...options].sort((left, right) => rank(left).localeCompare(rank(right)));
 }
 

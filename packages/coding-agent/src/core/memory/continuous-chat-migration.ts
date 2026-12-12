@@ -15,8 +15,9 @@ import {
 	isValidSessionId,
 	readSessionHeaderResult,
 } from "../../kernel/session/session-manager.ts";
-import { isMissingFileError, writeFileAtomic } from "../util/atomic-file.ts";
-import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { ignoreMissing, isMissingFileError, writeFileAtomic } from "../util/atomic-file.ts";
+import { isCanonicalIsoTimestamp, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import { continuousChatDay } from "./continuous-chat-contracts.ts";
 import {
 	CONTINUOUS_CHAT_LEGACY_DUPLICATE_REASON,
@@ -159,8 +160,7 @@ async function readMigrationJsonFile(path: string, signal?: AbortSignal): Promis
 		raw = await readFile(path, { encoding: "utf8", signal });
 	} catch (error) {
 		signal?.throwIfAborted();
-		if (isMissingFileError(error)) return undefined;
-		throw error;
+		return ignoreMissing(error);
 	}
 	signal?.throwIfAborted();
 	try {
@@ -375,10 +375,6 @@ export const CONTINUOUS_CHAT_LEGACY_HEADER_REPAIR = "session header reconstructe
 const SESSION_FILE_NAME = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z_(.+)\.jsonl$/;
 const LEGACY_LIST_YIELD_BATCH = 32;
 
-function causeText(cause: unknown): string {
-	return cause instanceof Error ? cause.message : String(cause);
-}
-
 /**
  * The `.jsonl` files of one session directory, in name order. A missing directory holds no sessions. A directory that
  * exists but cannot be listed blocks the import: its sessions are unknown, so none may be silently left out.
@@ -391,7 +387,7 @@ function listSessionFileNames(directory: string): string[] {
 	} catch (error) {
 		if (isMissingFileError(error)) return [];
 		throw new ContinuousChatMigrationBlockedError(
-			`the session directory ${directory} cannot be listed: ${causeText(error)}`,
+			`the session directory ${directory} cannot be listed: ${causeHeadline(error)}`,
 		);
 	}
 }
@@ -404,9 +400,8 @@ function sessionFileNameIdentity(file: string): { sessionId: string; timestamp: 
 	// The kernel's header reader admits only ids this rule accepts; a reconstructed header is held to the same rule.
 	if (sessionId === undefined || !isValidSessionId(sessionId)) return undefined;
 	const timestamp = `${day}T${hours}:${minutes}:${seconds}.${milliseconds}Z`;
-	const time = Date.parse(timestamp);
 	// The round trip refuses a time the pattern admits but the calendar does not, such as month 13.
-	if (Number.isNaN(time) || new Date(time).toISOString() !== timestamp) return undefined;
+	if (!isCanonicalIsoTimestamp(timestamp)) return undefined;
 	return { sessionId, timestamp };
 }
 
@@ -449,7 +444,7 @@ async function readHeaderlessSessionFile(
 		return {
 			kind: "blocked",
 			sessionId: file,
-			reason: `${CONTINUOUS_CHAT_LEGACY_FILE_FAILURE_REASONS.read} ${causeText(error)}`,
+			reason: `${CONTINUOUS_CHAT_LEGACY_FILE_FAILURE_REASONS.read} ${causeHeadline(error)}`,
 		};
 	}
 	if (entries === 0) {
@@ -494,7 +489,7 @@ export async function readContinuousChatLegacySessionFile(
 		return {
 			kind: "blocked",
 			sessionId: file,
-			reason: `${CONTINUOUS_CHAT_LEGACY_FILE_FAILURE_REASONS.inspection} ${causeText(error)}`,
+			reason: `${CONTINUOUS_CHAT_LEGACY_FILE_FAILURE_REASONS.inspection} ${causeHeadline(error)}`,
 		};
 	}
 	if (!inspection.isFile() || inspection.size === 0) return { kind: "empty" };
@@ -505,7 +500,7 @@ export async function readContinuousChatLegacySessionFile(
 			return {
 				kind: "blocked",
 				sessionId: file,
-				reason: `${CONTINUOUS_CHAT_LEGACY_FILE_FAILURE_REASONS.read} ${causeText(header.cause)}`,
+				reason: `${CONTINUOUS_CHAT_LEGACY_FILE_FAILURE_REASONS.read} ${causeHeadline(header.cause)}`,
 			};
 		}
 		// A header is present but names an invalid id: nothing may be derived from it, so it is not repaired.

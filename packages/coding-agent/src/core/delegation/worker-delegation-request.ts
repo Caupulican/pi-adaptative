@@ -106,6 +106,20 @@ function uniqueStringArray(value: unknown, label: string, options: { maxEntries?
 	});
 }
 
+/** Admission returns a refusal to the caller. Fanout attaches its own slice identity to parse errors. */
+export function admitWorkerAuthority(
+	value: unknown,
+): { ok: true; authority: WorkerDelegationAuthorityRequest | undefined } | { ok: false; skipReason: string } {
+	try {
+		return { ok: true, authority: value === undefined ? undefined : parseWorkerDelegationAuthorityRequest(value) };
+	} catch (error) {
+		return {
+			ok: false,
+			skipReason: `orchestration_authority_invalid:${error instanceof Error ? error.message : String(error)}`,
+		};
+	}
+}
+
 /** Parse a caller authority request before it reaches admission or durable state. */
 export function parseWorkerDelegationAuthorityRequest(value: unknown): WorkerDelegationAuthorityRequest {
 	if (!isPlainRecord(value)) throw new WorkerDelegationRequestError("Delegation authority must be an object.");
@@ -241,7 +255,7 @@ export interface WorkerParallelWorkIntent {
 export const MAX_PARALLEL_WORK_JUSTIFICATION_LENGTH = 1_024;
 
 /** Parse a caller's independent-parallel intent before it reaches admission. */
-export function parseWorkerParallelWorkIntent(value: unknown): WorkerParallelWorkIntent {
+export function parseWorkerParallelWorkIntent(value: unknown) {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, ["independentOf", "justification"])) {
 		throw new WorkerDelegationRequestError("Delegation parallel work intent contains an unsupported field.");
 	}
@@ -252,7 +266,7 @@ export function parseWorkerParallelWorkIntent(value: unknown): WorkerParallelWor
 	return {
 		independentOf: uniqueStringArray(value.independentOf ?? [], "Delegation parallel work independentOf"),
 		justification,
-	};
+	} satisfies WorkerParallelWorkIntent;
 }
 
 /** A profile is an optional preset; authority is compiled and persisted by the host. */
@@ -307,6 +321,9 @@ export interface WorkerDelegationRequest {
 	 * run shared. Absent leaves the isolation policy in charge.
 	 */
 	isolation?: "shared" | "worktree";
+	/** Host-owned staging directory expires when this call returns. Its worker cannot queue or reuse a standing conversation. */
+	readonly turnScopedWorkspace?: true;
+
 	/** Host-only: the rerun is a new attempt of this task (an escalation rung on a non-completed source). */
 	attemptOf?: { readonly taskId: string };
 	/** Host-only: the rerun is a successor task that supersedes this completed source task (`X1` escalation rung). */
@@ -412,7 +429,8 @@ export function carriesOwnOrigin(request: WorkerDelegationRequest): boolean {
  */
 export function startsOwnWorker(request: WorkerDelegationRequest): boolean {
 	return Boolean(
-		request.verificationOfTaskId ||
+		request.turnScopedWorkspace ||
+			request.verificationOfTaskId ||
 			request.reviewOf ||
 			request.parentAgentId ||
 			request.turnOrigin?.thirdParty ||

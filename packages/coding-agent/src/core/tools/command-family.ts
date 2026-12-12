@@ -220,22 +220,18 @@ function familyFor(tool: string, argv: string[], command: string): CommandFamily
  * session every cargo, git and rg call went through such a wrapper and was classified as "powershell".
  */
 function unwrapShellWrapper(tool: string, argv: string[]): string | undefined {
-	if (tool === "powershell" || tool === "pwsh") {
-		const index = argv.findIndex((arg, position) => position > 0 && /^-c(?:ommand)?$/iu.test(arg));
-		if (index === -1 || index + 1 >= argv.length) return undefined;
-		return argv.slice(index + 1).join(" ");
-	}
-	if (tool === "bash" || tool === "sh" || tool === "zsh") {
-		const index = argv.findIndex((arg, position) => position > 0 && /^-[a-z]*c$/u.test(arg));
-		if (index === -1 || index + 1 >= argv.length) return undefined;
-		return argv[index + 1];
-	}
-	if (tool === "cmd") {
-		const index = argv.findIndex((arg, position) => position > 0 && /^\/[ck]$/iu.test(arg));
-		if (index === -1 || index + 1 >= argv.length) return undefined;
-		return argv.slice(index + 1).join(" ");
-	}
-	return undefined;
+	const posix = tool === "bash" || tool === "sh" || tool === "zsh";
+	const flag = posix
+		? /^-[a-z]*c$/u
+		: tool === "cmd"
+			? /^\/[ck]$/iu
+			: tool === "powershell" || tool === "pwsh"
+				? /^-c(?:ommand)?$/iu
+				: undefined;
+	if (!flag) return undefined;
+	const index = argv.findIndex((arg, position) => position > 0 && flag.test(arg));
+	if (index === -1 || index + 1 >= argv.length) return undefined;
+	return posix ? argv[index + 1] : argv.slice(index + 1).join(" ");
 }
 
 /** `Set-Location "D:\\repo"; …` or `cd /d C:\\repo && …` at the start of a wrapped script. */

@@ -20,15 +20,11 @@
  */
 import { StringEnum } from "@caupulican/pi-ai";
 import { type Static, Type } from "typebox";
-import {
-	type AgentTool,
-	type AgentToolResult,
-	type BeforeToolCallResult,
-	readAgentToolPolicyDeniedError,
-} from "../../kernel/index.ts";
+import type { AgentTool, AgentToolResult, BeforeToolCallResult } from "../../kernel/index.ts";
 import { defineTool, type ToolDefinition } from "../extensions/types.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
+import { operationFailureReason, operationJsonResult, operationTextResult } from "../tools/operation-result.ts";
 import type { SessionWatchView } from "../watches/session-watch-service.ts";
 import type { WatchAutoArmPort } from "../watches/watch-auto-arm.ts";
 import type { SessionWatchPort } from "../watches/watch-tool.ts";
@@ -169,16 +165,10 @@ async function cancelled(
 			throw new Error("A cancel call names only the watch.");
 		const watchId = watchIdOf(input);
 		await cancel(watchId);
-		const details = { watchId, cancelled: true };
-		return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+		return operationJsonResult({ watchId, cancelled: true });
 	} catch (error) {
 		const diagnostic = boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error));
-		return {
-			content: [{ type: "text", text: `Watch was not cancelled: ${diagnostic ?? "unavailable"}.` }],
-			details: undefined,
-			isError: true,
-			errorKind: "operation_outcome",
-		};
+		return operationTextResult(`Watch was not cancelled: ${diagnostic ?? "unavailable"}.`, true);
 	}
 }
 
@@ -186,18 +176,9 @@ async function cancelled(
 async function armed(arm: () => Promise<SessionWatchView>): Promise<AgentToolResult<unknown> & { isError?: boolean }> {
 	try {
 		const watch = await arm();
-		const details = { watchId: watch.watchId, expiresAt: watch.expiresAt, armed: true };
-		return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+		return operationJsonResult({ watchId: watch.watchId, expiresAt: watch.expiresAt, armed: true });
 	} catch (error) {
-		// A refused check is this call's policy refusal, read as the check's own call's would be.
-		if (readAgentToolPolicyDeniedError(error)) throw error;
-		const diagnostic = boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error));
-		return {
-			content: [{ type: "text", text: `Watch was not armed: ${diagnostic ?? "unavailable"}.` }],
-			details: undefined,
-			isError: true,
-			errorKind: "operation_outcome",
-		};
+		return operationTextResult(`Watch was not armed: ${operationFailureReason(error)}.`, true);
 	}
 }
 

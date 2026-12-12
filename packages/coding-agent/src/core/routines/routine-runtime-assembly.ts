@@ -6,9 +6,11 @@
  * through the worker runtime. The coordinator supplies the runtime and the operator sends through its host port and keeps the
  * routine state and the start of the runtime to itself.
  */
-import { createHash, randomUUID } from "node:crypto";
+
+import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { thirdPartyProtectedWritePaths } from "../autonomy/lane-private-paths.ts";
 import { realPathIdentity } from "../autonomy/path-scope.ts";
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
@@ -29,7 +31,8 @@ import { captureWorkerReceiptOrigin } from "../delegation/worker-receipt-origin.
 import { requirementKey } from "../goals/goal-acceptance.ts";
 import { GoalOutsideWait } from "../goals/goal-outside-wait.ts";
 import type { GoalWatchFacts } from "../goals/goal-runtime-snapshot.ts";
-import { matchesRequirementBinding } from "../goals/requirement-dependencies.ts";
+import { boundRequirement } from "../goals/requirement-dependencies.ts";
+import { currentGoalRequirements } from "../goals/requirement-proof.ts";
 import { admitRequirementWatchBinding } from "../goals/requirement-watch-binding.ts";
 import { type HarnessNotice, wordedNotice } from "../harness-notice.ts";
 import { envelopeCeilingUsd } from "../orchestration/risk-budget.ts";
@@ -37,6 +40,8 @@ import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { findSteeredDelivery } from "../parent-input-steer.ts";
 import { rollingDayWindow } from "../proactivity/proactivity-controller.ts";
+import { sessionLedgerPath } from "../session-ledger.ts";
+import { persistedSessionFile } from "../session-snapshot.ts";
 import { latestBranchOrigin, turnAuthorityOf } from "../turn-origin.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { type GithubWatchLink, GithubWatchPoller } from "../watches/github-watch-poller.ts";
@@ -44,7 +49,6 @@ import {
 	SessionWatchLedger,
 	type SessionWatchRequirement,
 	type SessionWatchServed,
-	sessionWatchLedgerPath,
 } from "../watches/session-watch-ledger.ts";
 import { SessionWatchService } from "../watches/session-watch-service.ts";
 import type { AutoArmContext, SessionAutoWatchPort, WatchAutoArmPort } from "../watches/watch-auto-arm.ts";
@@ -87,6 +91,7 @@ import { TASK_WATCH_TOOL_NAME } from "./routine-tool-names.ts";
 import { routineWakeAddress } from "./routine-wake-address.ts";
 import { agentArmedWatchCount, heldWatchCount, workerArmedWatchCount } from "./routine-watch-arming.ts";
 import {
+	finishRoutineShutdown,
 	RoutineWatchMonitor,
 	routineStoreWatches,
 	type WatchFailing,
@@ -331,7 +336,7 @@ export class RoutineRuntimeAssembly {
 	/** The open requirement of the session's goal a watch is armed for; any other id is the caller's mistake. */
 	private goalRequirement(requirementId: string): SessionWatchRequirement {
 		const goal = this.deps.getGoalStateSnapshot();
-		const requirement = goal?.requirements.find((entry) => entry.id === requirementId);
+		const requirement = goal && currentGoalRequirements(goal).find((entry) => entry.id === requirementId);
 		if (!goal || requirement?.status !== "open")
 			throw new Error(`forRequirement ${requirementId} names no open requirement of the session's goal`);
 		return { goalId: goal.goalId, requirementId, definitionKey: requirementKey(requirement) };
@@ -365,6 +370,13 @@ export class RoutineRuntimeAssembly {
 		};
 	}
 
+	private readonly warn = (message: string) => this.host.warn(message);
+	private readonly isDisposed = () => this.deps.isDisposed();
+	private readonly routineNow = () => this.deps.getTimers().port("routines").now();
+	private readonly captureOrigin = () => captureWorkerReceiptOrigin(this.deps.getSessionManager());
+	private readonly workerRuntimeLive = (runtimeId: string) =>
+		workerRuntimeLive(this.host.workerLifecycle().getTaskRuntimeSnapshot(), runtimeId);
+
 	/** What waking a worker runtime reads and asks of the worker runtime: its durable task state and the session root's follow-up. */
 	private workerWakeHost(): WorkerWakeHost {
 		return {
@@ -389,9 +401,9 @@ export class RoutineRuntimeAssembly {
 	private sessionWake(deliveryId: string, content: string, details: unknown): ParentInputDelivery {
 		return {
 			deliveryId,
-			payloadDigest: createHash("sha256").update(content).digest("hex"),
+			payloadDigest: sha256Hex(content),
 			message: { customType: ROUTINE_COMPLETION_TYPE, display: true, content, details },
-			origin: captureWorkerReceiptOrigin(this.deps.getSessionManager()),
+			origin: this.captureOrigin(),
 			mode: "steer",
 		};
 	}
@@ -416,12 +428,12 @@ export class RoutineRuntimeAssembly {
 		);
 		if (wake.kind === "sent") return { entryId: `worker-message:${wake.messageId}` };
 		if (wake.kind === "void") return { entryId: `worker-unwoken:${input.deliveryId}` };
-		if (this.deps.getTimers().port("routines").now() - delivery.occurrence.createdAt < WORKER_WAKE_RETRY_MS)
+		if (this.routineNow() - delivery.occurrence.createdAt < WORKER_WAKE_RETRY_MS)
 			throw new Error(`Worker ${runtimeId} could not take the watch wake now (${wake.reason}); it is tried again.`);
 		return send(
 			this.sessionWake(
 				routineResultInputIds(delivery)[1],
-				`${workerUnreachableLine(runtimeId, wake.reason)}\n${routineWakeText(delivery)}`,
+				`${workerUnreachableLine(runtimeId, wake.reason)}\n${input.message.content}`,
 				input.message.details,
 			),
 		);
@@ -441,9 +453,7 @@ export class RoutineRuntimeAssembly {
 		const expiresAt = routine.schedule.kind === "once" ? undefined : routine.schedule.expiresAt;
 		const text = watchFailingWakeText(plan, routine.incarnationId, condition, expiresAt, failing);
 		const fires = routine.cursor.kind === "watch" ? routine.cursor.fires : 0;
-		const deliveryId = `watch-failing:${createHash("sha256")
-			.update(JSON.stringify([routine.incarnationId, fires, text]))
-			.digest("hex")}`;
+		const deliveryId = `watch-failing:${sha256Json([routine.incarnationId, fires, text])}`;
 		const details = {
 			routineId: routine.routineId,
 			routineRevision: routine.revision,
@@ -491,24 +501,23 @@ export class RoutineRuntimeAssembly {
 		const sessionId = this.deps.getSessionId();
 		const manager = this.deps.getSessionManager();
 		const timers = this.deps.getTimers().port("routines");
-		const warn = (message: string) => this.host.warn(message);
 		const bot = this.deps.botAgentId;
 		const stopWaiting = () => bot !== undefined && botInboxStopWaiting(this.deps.getAgentDir(), bot);
 		const ledger = new SessionWatchLedger({
 			sessionId,
 			path: () => {
-				const file = manager.isPersisted() ? manager.getSessionFile() : undefined;
-				return file === undefined ? undefined : sessionWatchLedgerPath(file);
+				const file = persistedSessionFile(manager);
+				return file === undefined ? undefined : sessionLedgerPath(file, "watches");
 			},
 			now: () => timers.now(),
-			warn,
+			warn: this.warn,
 		});
 		return new SessionWatchService({
 			ledger,
 			sessionId,
 			timers,
 			checks,
-			requirementIsCurrent: (binding) => matchesRequirementBinding(this.deps.getGoalStateSnapshot(), binding),
+			requirementIsCurrent: (binding) => boundRequirement(this.deps.getGoalStateSnapshot(), binding) !== undefined,
 			admitRequirementBinding: (binding, condition, signal) =>
 				admitRequirementWatchBinding({
 					binding,
@@ -525,8 +534,7 @@ export class RoutineRuntimeAssembly {
 				),
 			legacyWorkerWatches: (runtimeId) =>
 				workerArmedWatchCount(store.listRoutines(), sessionId, runtimeId, timers.now()),
-			workerRuntimeLive: (runtimeId) =>
-				workerRuntimeLive(this.host.workerLifecycle().getTaskRuntimeSnapshot(), runtimeId),
+			workerRuntimeLive: this.workerRuntimeLive,
 			subscribeWorkers: (listener) => this.host.subscribeOrchestrationStore(listener),
 			deliverToSession: async (deliveryId, content, details, owed) => {
 				// Appended only while the wake is still owed and no owner's stop of the bot waits, as a routine result is.
@@ -541,11 +549,11 @@ export class RoutineRuntimeAssembly {
 			wakeWorker: (runtimeId, text, key, origin) =>
 				wakeWorkerRuntime(this.workerWakeHost(), runtimeId, text, key, origin),
 			armingEntry: () => this.armingEntry(),
-			warnOwner: warn,
+			warnOwner: this.warn,
 			tellOwner: (key, text) => this.host.tellOwner(key, text),
 			stopWaiting,
-			isDisposed: () => this.deps.isDisposed(),
-			warn,
+			isDisposed: this.isDisposed,
+			warn: this.warn,
 		});
 	}
 
@@ -566,13 +574,19 @@ export class RoutineRuntimeAssembly {
 			start: (input, signal) => this.host.workerController().startSavedIntent(input, signal),
 			isMeteredAttempt: (attempt) => this.host.workerController().attemptIsMetered(attempt),
 		});
+		const notificationAttempts = (occurrence: RoutineOccurrence) => {
+			const intent = occurrence.definition.executionSnapshot?.savedIntent;
+			return occurrence.dispatchKey && intent
+				? worker.notificationAttemptIds(routineWorkerRequest(occurrence, intent, occurrence.dispatchKey))
+				: undefined;
+		};
 		const scheduler = new RoutineSchedulerController({
 			...(scope === "session" && !this.deps.hostedChannels
 				? {
 						namedBotClock: new NamedBotScheduleClock({
 							agentDir: this.deps.getAgentDir(),
 							store,
-							now: () => this.deps.getTimers().port("routines").now(),
+							now: this.routineNow,
 							serves: (cwd) => realPathIdentity(cwd) === realPathIdentity(this.deps.getCwd()),
 						}),
 						projectBotFallback: (routine: RoutineDefinitionView) =>
@@ -587,9 +601,9 @@ export class RoutineRuntimeAssembly {
 			scope,
 			owner: randomUUID(),
 			timers: this.deps.getTimers().port("routines"),
-			isDisposed: () => this.deps.isDisposed(),
+			isDisposed: this.isDisposed,
 			canDispatch: () => scope === "session" && this.deps.isDelegateToolActive(),
-			getReceiptOrigin: () => captureWorkerReceiptOrigin(this.deps.getSessionManager()),
+			getReceiptOrigin: this.captureOrigin,
 			canUseOrigin,
 			captureOriginGuard: (origin) =>
 				this.sessionBranchGuard("Routine origin is not on the current durable parent branch.", () =>
@@ -599,8 +613,7 @@ export class RoutineRuntimeAssembly {
 			subscribeExecution: (listener) => this.host.subscribeOrchestrationStore(listener),
 			hostEvents: this.host.hostEventFeed(),
 			subscribeCapacity: (listener) => this.host.subscribeStateChanges(listener),
-			workerRuntimeLive: (runtimeId) =>
-				workerRuntimeLive(this.host.workerLifecycle().getTaskRuntimeSnapshot(), runtimeId),
+			workerRuntimeLive: this.workerRuntimeLive,
 			delivery: {
 				deliver: async (delivery) => {
 					const { occurrence } = delivery;
@@ -615,23 +628,18 @@ export class RoutineRuntimeAssembly {
 							() => bot !== undefined && botInboxStopWaiting(this.deps.getAgentDir(), bot),
 						);
 					if (address?.kind === "worker") return this.deliverToWorker(address.runtimeId, delivery, send);
-					const intent = occurrence.definition.executionSnapshot?.savedIntent;
-					// A run away recorded its claims for this parent; they explain its result, so they land first, and the
-					// result waits while one cannot land yet. A run of this session wrote its claims itself.
-					if (occurrence.executor === "away" && occurrence.dispatchKey && intent) {
-						const attemptIds = worker.notificationAttemptIds(
-							routineWorkerRequest(occurrence, intent, occurrence.dispatchKey),
-						);
+					// An away run's parent claims must land before its result. Local runs already wrote their claims.
+					const attemptIds = occurrence.executor === "away" ? notificationAttempts(occurrence) : undefined;
+					if (attemptIds) {
 						this.host.landRecordedParentWrites(this.host.workerLifecycle());
 						for (const attemptId of attemptIds)
 							if (this.host.parentWriteHolds().has(attemptId))
 								throw new Error("Routine result is waiting for the claims its run recorded away to land.");
 					}
 					const input = routineParentInput(delivery);
-					// Quiet results and expiry notices already ride with the owner's next turn and never count as wakes.
-					if (input.mode === "next-owner-turn") return send(input);
-					// A one-shot watch is bounded by its slots and its deadline: its wake is never held by the day's bound.
-					if (isOneShotWatch(occurrence.definition.schedule)) return send(input);
+					// Deferred results do not wake the owner. One-shot watches have separate slot and deadline bounds.
+					if (input.mode === "next-owner-turn" || isOneShotWatch(occurrence.definition.schedule))
+						return send(input);
 					const manager = this.deps.getSessionManager();
 					// A replay repeats the saved mode, so a saved or steered delivery is never measured again.
 					const saved = manager.getParentInput(input.deliveryId);
@@ -654,12 +662,8 @@ export class RoutineRuntimeAssembly {
 				findCarriedQuietResult: ({ occurrence, result }) =>
 					routineResultIsQuiet(result) ? this.findCarriedRoutineResult(occurrence.routineId, "quiet") : undefined,
 				acknowledgeWorkerNotification: (occurrence) => {
-					if (occurrence.target.kind !== "session" || !occurrence.dispatchKey) return;
-					const intent = occurrence.definition.executionSnapshot?.savedIntent;
-					if (!intent) return;
-					const attemptIds = worker.notificationAttemptIds(
-						routineWorkerRequest(occurrence, intent, occurrence.dispatchKey),
-					);
+					const attemptIds = occurrence.target.kind === "session" ? notificationAttempts(occurrence) : undefined;
+					if (!attemptIds) return;
 					const lifecycle = this.host.workerLifecycle();
 					const ids: string[] = [];
 					for (const attemptId of attemptIds) {
@@ -677,7 +681,7 @@ export class RoutineRuntimeAssembly {
 					this.deps.observeHarnessNotice?.(kind, () => ({ scope: routineId, state: notice ?? "clear" })),
 			},
 			dispatchMessage: (occurrence) => this.dispatchRoutineMessage(occurrence),
-			warn: (message) => this.host.warn(message),
+			warn: this.warn,
 		});
 		// One admission serves a watch when it is saved and at every evaluation, so a saved watch never runs with more
 		// authority than the session has now.
@@ -711,8 +715,8 @@ export class RoutineRuntimeAssembly {
 				onFailing,
 				timers: routineTimers,
 				agentDir: () => this.deps.getAgentDir(),
-				isDisposed: () => this.deps.isDisposed(),
-				warn: (message) => this.host.warn(message),
+				isDisposed: this.isDisposed,
+				warn: this.warn,
 			});
 		const watches = monitorOver(routineStoreWatches(store, { sessionId: parentSessionId, scope }), (failing) =>
 			this.reportWatchFailing(store, failing),
@@ -732,8 +736,8 @@ export class RoutineRuntimeAssembly {
 			saved: () => sessionWatches.requirementJudgments(),
 			save: (judgment) => sessionWatches.saveRequirementJudgment(judgment),
 			now: () => routineTimers.now(),
-			warn: (message) => this.host.warn(message),
-			isDisposed: () => this.deps.isDisposed(),
+			warn: this.warn,
+			isDisposed: this.isDisposed,
 		});
 		// One of the session's own watches ending is when its goal's open requirements are asked whether they wait outside.
 		let endedSeen = new Set(sessionWatches.endedOwn());
@@ -752,8 +756,8 @@ export class RoutineRuntimeAssembly {
 			link: this.host.githubWatches(),
 			hostEvents: this.host.hostEventFeed(),
 			timers: routineTimers,
-			isDisposed: () => this.deps.isDisposed(),
-			warn: (message) => this.host.warn(message),
+			isDisposed: this.isDisposed,
+			warn: this.warn,
 		});
 		const session = new RoutineSessionController({
 			awayHost: () => readRoutineAwayHost(this.deps, store, bot),
@@ -762,13 +766,13 @@ export class RoutineRuntimeAssembly {
 			parentSessionId,
 			...checks,
 			capture: (request, signal) => this.host.workerController().captureSavedIntent(request, signal),
-			captureOrigin: () => captureWorkerReceiptOrigin(this.deps.getSessionManager()),
+			captureOrigin: this.captureOrigin,
 			invocationKey: (callId) => this.deps.getToolInvocationKey(callId, "routine"),
 			eventAnchor: () => routineEventAnchor(this.host.workerLifecycle().getTaskRuntimeSnapshot()),
 			ownerTurnSources: () => this.deps.getOwnerEvidence().currentTurnSources(),
-			warnOwner: (message) => this.host.warn(message),
-			now: () => this.deps.getTimers().port("routines").now(),
-			isDisposed: () => this.deps.isDisposed(),
+			warnOwner: this.warn,
+			now: this.routineNow,
+			isDisposed: this.isDisposed,
 		});
 		const intake =
 			scope !== "session"
@@ -780,8 +784,7 @@ export class RoutineRuntimeAssembly {
 						evidence: this.deps.getOwnerEvidence(),
 						time: this.deps.getTimers().port("routine-intake"),
 						hostInactiveReason: () => {
-							const manager = this.deps.getSessionManager();
-							if (!manager.isPersisted() || !manager.getSessionFile()) return "ephemeral_session";
+							if (!persistedSessionFile(this.deps.getSessionManager())) return "ephemeral_session";
 							return this.deps.getSettingsManager().getRoutinesSettings().automaticIntake
 								? undefined
 								: "disabled";
@@ -801,7 +804,7 @@ export class RoutineRuntimeAssembly {
 							),
 						isForegroundBusy: () => this.deps.isForegroundBusy(),
 						subscribeActivity: (listener) => this.deps.subscribeForegroundActivity(listener),
-						captureOrigin: () => captureWorkerReceiptOrigin(this.deps.getSessionManager()),
+						captureOrigin: this.captureOrigin,
 						captureBranchGuard: () =>
 							this.sessionBranchGuard("Routine intake session changed before its decision was saved."),
 						deliver: (notice, signal) => this.deps.deliverParentInput(notice, { signal }),
@@ -815,7 +818,7 @@ export class RoutineRuntimeAssembly {
 								events.isSourceReady(sourceId),
 							);
 						},
-						warn: (message) => this.host.warn(message),
+						warn: this.warn,
 					});
 		let shutdown: Promise<void> | undefined;
 		// Aborted as the runtime stops: the host's reads for an arming after a call end with the session.
@@ -823,12 +826,8 @@ export class RoutineRuntimeAssembly {
 		const stop = (): Promise<void> => {
 			if (shutdown) return shutdown;
 			closing.abort();
-			let complete!: () => void;
-			let fail!: (error: unknown) => void;
-			shutdown = new Promise<void>((resolve, reject) => {
-				complete = resolve;
-				fail = reject;
-			});
+			const done = Promise.withResolvers<void>();
+			shutdown = done.promise;
 			const start = (label: string, operation: () => void | Promise<void>): Promise<void> => {
 				try {
 					return Promise.resolve(operation());
@@ -853,11 +852,7 @@ export class RoutineRuntimeAssembly {
 				start("stop routine scheduler", () => scheduler.close()),
 				start("stop routine intake", () => intake?.stop()),
 			];
-			void Promise.allSettled(completions).then((settled) => {
-				const failures = settled.flatMap((entry) => (entry.status === "rejected" ? [entry.reason] : []));
-				if (failures.length === 0) complete();
-				else fail(new AggregateError(failures, "Routine runtime shutdown failed"));
-			});
+			finishRoutineShutdown(done, completions, "Routine runtime shutdown failed");
 			return shutdown;
 		};
 		// The authority of the turn a call runs in: the latest decisive origin of the branch it extends.

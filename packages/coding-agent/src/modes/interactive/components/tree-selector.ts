@@ -20,12 +20,14 @@ import {
 	recalculateVisibleTreeLayout,
 } from "../../../core/export-html/session-tree-foundations.mjs";
 import { interfaceText } from "../../../core/language/interface-text.ts";
+import { type TreeFilterMode as FilterMode, TREE_FILTER_MODES } from "../../../core/settings/settings-schema.ts";
 import { isSessionLifecycleEntry, type SessionTreeNode } from "../../../kernel/node.ts";
 import { keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
 import { isModelFacingText, plainLabel } from "../../../presentation/plain-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { renderTitleBadge } from "../../../presentation/tool-title.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import { finishHistorySelector, getCenteredVisibleRange } from "./selector-list.ts";
 
 type FlatNode = FlatSessionTreeNode<SessionTreeNode>;
 
@@ -34,8 +36,15 @@ function shortenTreePath(path: string): string {
 	return home && path.startsWith(home) ? `~${path.slice(home.length)}` : path;
 }
 
-/** Filter mode for tree display */
-export type FilterMode = "default" | "no-tools" | "user-only" | "labeled-only" | "all";
+export type { FilterMode };
+
+const FILTER_KEYS = {
+	default: "app.tree.filter.default",
+	"no-tools": "app.tree.filter.noTools",
+	"user-only": "app.tree.filter.userOnly",
+	"labeled-only": "app.tree.filter.labeledOnly",
+	all: "app.tree.filter.all",
+} as const;
 
 /**
  * Tree list component with selection and ASCII art visualization
@@ -378,7 +387,7 @@ class TreeList implements Component {
 		if (this.filteredNodes.length === 0) {
 			const words = interfaceText().selectors.tree;
 			const clearSearchKey = keyText("tui.editor.deleteCharBackward");
-			const resetKey = keyText("app.tree.filter.all");
+			const resetKey = keyText(FILTER_KEYS.all);
 			lines.push(truncateToWidth(theme.fg("muted", words.empty), width));
 			lines.push(
 				truncateToWidth(theme.fg("dim", words.emptyHints(clearSearchKey, resetKey, this.getStatusLabels())), width),
@@ -386,14 +395,11 @@ class TreeList implements Component {
 			return lines;
 		}
 
-		const startIndex = Math.max(
-			0,
-			Math.min(
-				this.selectedIndex - Math.floor(this.maxVisibleLines / 2),
-				this.filteredNodes.length - this.maxVisibleLines,
-			),
+		const { startIndex, endIndex } = getCenteredVisibleRange(
+			this.selectedIndex,
+			this.filteredNodes.length,
+			this.maxVisibleLines,
 		);
-		const endIndex = Math.min(startIndex + this.maxVisibleLines, this.filteredNodes.length);
 
 		for (let i = startIndex; i < endIndex; i++) {
 			const flatNode = this.filteredNodes[i];
@@ -576,6 +582,23 @@ class TreeList implements Component {
 		return `${year}/${month}/${day} ${time}`;
 	}
 
+	private selectFilter(kb: ReturnType<typeof getKeybindings>, keyData: string): boolean {
+		for (const mode of TREE_FILTER_MODES) {
+			if (!kb.matches(keyData, FILTER_KEYS[mode])) continue;
+			this.filterMode = this.filterMode === mode ? "default" : mode;
+			return true;
+		}
+		const step = kb.matches(keyData, "app.tree.filter.cycleBackward")
+			? -1
+			: kb.matches(keyData, "app.tree.filter.cycleForward")
+				? 1
+				: 0;
+		if (!step) return false;
+		const index = TREE_FILTER_MODES.indexOf(this.filterMode);
+		this.filterMode = TREE_FILTER_MODES[(index + step + TREE_FILTER_MODES.length) % TREE_FILTER_MODES.length];
+		return true;
+	}
+
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
 		if (kb.matches(keyData, "tui.select.up")) {
@@ -617,43 +640,7 @@ class TreeList implements Component {
 			} else {
 				this.onCancel?.();
 			}
-		} else if (kb.matches(keyData, "app.tree.filter.default")) {
-			// Direct filter: default
-			this.filterMode = "default";
-			this.foldedNodes.clear();
-			this.applyFilter();
-		} else if (kb.matches(keyData, "app.tree.filter.noTools")) {
-			// Toggle filter: no-tools ↔ default
-			this.filterMode = this.filterMode === "no-tools" ? "default" : "no-tools";
-			this.foldedNodes.clear();
-			this.applyFilter();
-		} else if (kb.matches(keyData, "app.tree.filter.userOnly")) {
-			// Toggle filter: user-only ↔ default
-			this.filterMode = this.filterMode === "user-only" ? "default" : "user-only";
-			this.foldedNodes.clear();
-			this.applyFilter();
-		} else if (kb.matches(keyData, "app.tree.filter.labeledOnly")) {
-			// Toggle filter: labeled-only ↔ default
-			this.filterMode = this.filterMode === "labeled-only" ? "default" : "labeled-only";
-			this.foldedNodes.clear();
-			this.applyFilter();
-		} else if (kb.matches(keyData, "app.tree.filter.all")) {
-			// Toggle filter: all ↔ default
-			this.filterMode = this.filterMode === "all" ? "default" : "all";
-			this.foldedNodes.clear();
-			this.applyFilter();
-		} else if (kb.matches(keyData, "app.tree.filter.cycleBackward")) {
-			// Cycle filter backwards
-			const modes: FilterMode[] = ["default", "no-tools", "user-only", "labeled-only", "all"];
-			const currentIndex = modes.indexOf(this.filterMode);
-			this.filterMode = modes[(currentIndex - 1 + modes.length) % modes.length];
-			this.foldedNodes.clear();
-			this.applyFilter();
-		} else if (kb.matches(keyData, "app.tree.filter.cycleForward")) {
-			// Cycle filter forwards: default → no-tools → user-only → labeled-only → all → default
-			const modes: FilterMode[] = ["default", "no-tools", "user-only", "labeled-only", "all"];
-			const currentIndex = modes.indexOf(this.filterMode);
-			this.filterMode = modes[(currentIndex + 1) % modes.length];
+		} else if (this.selectFilter(kb, keyData)) {
 			this.foldedNodes.clear();
 			this.applyFilter();
 		} else if (kb.matches(keyData, "tui.editor.deleteCharBackward")) {
@@ -669,16 +656,10 @@ class TreeList implements Component {
 			}
 		} else if (kb.matches(keyData, "app.tree.toggleLabelTimestamp")) {
 			this.showLabelTimestamps = !this.showLabelTimestamps;
-		} else {
-			const hasControlChars = [...keyData].some((ch) => {
-				const code = ch.charCodeAt(0);
-				return code < 32 || code === 0x7f || (code >= 0x80 && code <= 0x9f);
-			});
-			if (!hasControlChars && keyData.length > 0) {
-				this.searchQuery += keyData;
-				this.foldedNodes.clear();
-				this.applyFilter();
-			}
+		} else if (keyData.length > 0 && !Input.hasControlCharacters(keyData)) {
+			this.searchQuery += keyData;
+			this.foldedNodes.clear();
+			this.applyFilter();
 		}
 	}
 
@@ -864,13 +845,7 @@ export class TreeSelectorComponent extends Container implements Focusable {
 		this.addChild(new DynamicBorder());
 		const words = interfaceText().selectors.tree;
 		this.addChild(new Text(theme.bold(words.title), 1, 0));
-		const filterKeys = [
-			keyText("app.tree.filter.default"),
-			keyText("app.tree.filter.noTools"),
-			keyText("app.tree.filter.userOnly"),
-			keyText("app.tree.filter.labeledOnly"),
-			keyText("app.tree.filter.all"),
-		].join("/");
+		const filterKeys = TREE_FILTER_MODES.map((mode) => keyText(FILTER_KEYS[mode])).join("/");
 		const cycleKeys = `${keyText("app.tree.filter.cycleForward")}/${keyText("app.tree.filter.cycleBackward")}`;
 		const branchKeys = `${keyText("app.tree.foldOrUp")}/${keyText("app.tree.unfoldOrDown")}`;
 		this.addChild(
@@ -894,12 +869,7 @@ export class TreeSelectorComponent extends Container implements Focusable {
 		this.addChild(new Spacer(1));
 		this.addChild(this.treeContainer);
 		this.addChild(this.labelInputContainer);
-		this.addChild(new Spacer(1));
-		this.addChild(new DynamicBorder());
-
-		if (tree.length === 0) {
-			setTimeout(() => onCancel(), 100);
-		}
+		finishHistorySelector(this, tree.length, onCancel);
 	}
 
 	private showLabelInput(entryId: string, currentLabel: string | undefined): void {

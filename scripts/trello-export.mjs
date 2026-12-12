@@ -13,12 +13,13 @@
  * `--boards` keeps the open boards whose name contains one of the words (case-insensitive); omitted, every open board is exported.
  * Exit 0: exported. 2: no credentials or unreadable file. 1: Trello refused or failed.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { flag, requireOut } from "./live-args.mjs";
+import { join } from "node:path";
+import { exportDirectory, exportJsonReader } from "./lib/export-json.mjs";
+import { flag } from "./live-args.mjs";
 
-const OUT = requireOut("trello-export");
+const prepareOutput = exportDirectory("trello-export");
 const candidates = [
 	flag("env", undefined),
 	process.env.TRELLO_ENV_FILE,
@@ -43,13 +44,7 @@ if (!values.TRELLO_API_KEY || !values.TRELLO_TOKEN) {
 	process.exit(2);
 }
 const authorization = `OAuth oauth_consumer_key="${values.TRELLO_API_KEY}", oauth_token="${values.TRELLO_TOKEN}"`;
-const get = async (path, query = {}) => {
-	const url = new URL(`https://api.trello.com/1${path}`);
-	for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
-	const response = await fetch(url, { method: "GET", headers: { Authorization: authorization, Accept: "application/json" } });
-	if (!response.ok) throw new Error(`Trello answered HTTP ${response.status} for GET ${path}`);
-	return response.json();
-};
+const get = exportJsonReader("Trello", "https://api.trello.com/1", authorization);
 const words = (flag("boards", "") ?? "")
 	.split(",")
 	.map((word) => word.trim().toLowerCase())
@@ -58,7 +53,7 @@ try {
 	const boards = (await get("/members/me/boards", { fields: "name,closed", filter: "open" })).filter(
 		(board) => words.length === 0 || words.some((word) => board.name.toLowerCase().includes(word)),
 	);
-	mkdirSync(resolve(OUT), { recursive: true });
+	const out = prepareOutput();
 	for (const board of boards) {
 		const lists = await get(`/boards/${board.id}/lists`, { filter: "open", fields: "name" });
 		const cards = await get(`/boards/${board.id}/cards`, {
@@ -82,7 +77,7 @@ try {
 					})),
 			})),
 		};
-		const file = join(resolve(OUT), `${board.name.replace(/[^A-Za-z0-9_-]+/g, "-").toLowerCase()}.json`);
+		const file = join(out, `${board.name.replace(/[^A-Za-z0-9_-]+/g, "-").toLowerCase()}.json`);
 		writeFileSync(file, `${JSON.stringify(exported, null, 1)}\n`);
 		console.log(`${board.name}: ${lists.length} list(s), ${cards.length} open card(s) -> ${file}`);
 	}

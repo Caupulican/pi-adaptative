@@ -271,17 +271,13 @@ export class HostEventSessionController {
 	private mutate<T>(signal: AbortSignal, operation: () => T): T {
 		this.assertCurrent();
 		signal.throwIfAborted();
-		const lease = runtimeGenerationAdmission(this.deps.agentDir).tryAdmitWork({
-			kind: "host-event",
-			label: "host event custody",
-		});
-		if (!lease) throw new HostEventError("runtime_replacing", "Host event waits for runtime replacement.");
-		try {
-			lease.assertCurrent();
-			return operation();
-		} finally {
-			lease.release();
-		}
+		return runtimeGenerationAdmission(this.deps.agentDir).runNow(
+			{ kind: "host-event", label: "host event custody" },
+			operation,
+			() => {
+				throw new HostEventError("runtime_replacing", "Host event waits for runtime replacement.");
+			},
+		);
 	}
 
 	/** Task and root deliveries are independent serialized lanes, both level-triggered by the same notifications. */
@@ -291,14 +287,15 @@ export class HostEventSessionController {
 		this.rootLane.request();
 	}
 
-	/** Task delivery is synchronous host work, so it runs under one runtime work lease. */
-	private async drainTasks(): Promise<void> {
+	private tryAdmitDelivery(label: string) {
 		this.assertCurrent();
-		if (!this.deps.canDeliver()) return;
-		const lease = runtimeGenerationAdmission(this.deps.agentDir).tryAdmitWork({
-			kind: "host-event",
-			label: "host event delivery",
-		});
+		if (!this.deps.canDeliver()) return undefined;
+		return runtimeGenerationAdmission(this.deps.agentDir).tryAdmitWork({ kind: "host-event", label });
+	}
+
+	/** Hold one reader through task delivery, including each asynchronous mailbox handoff. */
+	private async drainTasks(): Promise<void> {
+		const lease = this.tryAdmitDelivery("host event delivery");
 		if (!lease) return;
 		try {
 			const events = this.deps.runtime.hostEvents;
@@ -357,13 +354,8 @@ export class HostEventSessionController {
 		}
 		for (const delivery of events.pendingDeliveries()) {
 			if (delivery.target.kind !== "root") continue;
-			this.assertCurrent();
-			if (!this.deps.canDeliver()) return;
 			// A replacing runtime re-drives this lane through its availability notification.
-			const probe = runtimeGenerationAdmission(this.deps.agentDir).tryAdmitWork({
-				kind: "host-event",
-				label: "host event parent delivery",
-			});
+			const probe = this.tryAdmitDelivery("host event parent delivery");
 			if (!probe) return;
 			probe.release();
 			try {

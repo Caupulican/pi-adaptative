@@ -37,15 +37,7 @@ export const SMALL_COMMANDS = {
 		missing: (path: string) => `Nenhum arquivo soul em ${path}.`,
 		historyEmpty: "Nenhum histórico de soul ainda.",
 		historyHeader: "Histórico do soul, mais novo primeiro (restaure com /soul restore <n>):",
-		historyEntry: (args: {
-			index: number;
-			at: string;
-			author: string;
-			reviewer: string;
-			event?: string;
-			withheld: boolean;
-			bytes: number;
-		}) =>
+		historyEntry: (args) =>
 			`${args.index + 1}. ${args.at}  ${args.author}, revisão ${args.reviewer}${args.event ? `, ${args.event}` : ""}${args.withheld ? ", retido" : ""}  ${args.bytes} bytes`,
 		reviewMissing: (path: string) => `Nenhum arquivo soul em ${path}: nada para revisar.`,
 		reviewUnavailable:

@@ -1,10 +1,11 @@
 /** Host-only provenance for a rendered ICM view. Provider adapters project only the text and cache boundary. */
 
-import { createHash } from "node:crypto";
 import type { TextContent } from "@caupulican/pi-ai";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import {
 	type ContinuousChatNodeCoordinate,
+	continuousChatNodeEnd,
 	continuousChatNodeFirstMessage,
 	continuousChatNodeKey,
 	continuousChatNodeMessageCount,
@@ -118,9 +119,7 @@ export function fingerprintContinuousChatCache(
 	if (stableLines > cache.stablePrefixLineCount) return undefined;
 	return {
 		authority: cache.authority,
-		identity: createHash("sha256")
-			.update(JSON.stringify([cache.authority, cache.lines]))
-			.digest("hex"),
+		identity: sha256Json([cache.authority, cache.lines]),
 		stableLines,
 		lines,
 	};
@@ -138,7 +137,7 @@ export function compareContinuousChatCache(
 	if (before.authority !== after.authority) return { warning: "chat view projection authority changed" };
 	const current = new Map(after.lines.map((line) => [line.key, line]));
 	const last = after.lines.at(-1);
-	const currentEnd = last ? continuousChatNodeFirstMessage(last) + continuousChatNodeMessageCount(last.level) : 0;
+	const currentEnd = last ? continuousChatNodeEnd(last) : 0;
 	let partition = false;
 	let reconciliation = false;
 	for (const old of before.lines.slice(0, before.stableLines)) {

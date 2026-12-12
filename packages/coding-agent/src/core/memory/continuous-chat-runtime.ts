@@ -8,7 +8,8 @@
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
-import { AsyncRetainedReleases, type ReleaseOutcome, releaseFailureCause } from "../util/resource-release.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { AsyncRetainedReleases, type ReleaseOutcome } from "../util/resource-release.ts";
 import { alarmAt, SYSTEM_TIMER_PORT, type TimerPort, type WallAlarm } from "../util/timer-port.ts";
 import type { ContinuousChatViewCache } from "./continuous-chat-cache.ts";
 import {
@@ -28,11 +29,7 @@ import {
 import type { ContinuousChatNavigationSource } from "./continuous-chat-navigation.ts";
 import type { ContinuousChatClaim } from "./continuous-chat-scheduler.ts";
 import type { ContinuousChatStore, ContinuousChatTurnSnapshot } from "./continuous-chat-store.ts";
-import {
-	continuousChatNodeFirstMessage,
-	continuousChatNodeLabel,
-	continuousChatNodeMessageCount,
-} from "./continuous-chat-tree.ts";
+import { continuousChatNodeEnd, continuousChatNodeLabel } from "./continuous-chat-tree.ts";
 import {
 	CONTINUOUS_CHAT_MAX_CONCURRENT_COMPACTIONS,
 	type ContinuousChatWorkAbandonment,
@@ -185,7 +182,7 @@ export class ContinuousChatRuntime {
 					errorClass: error instanceof Error ? error.name : typeof error,
 				}));
 				this.warn(
-					`Continuous-chat work ${continuousChatNodeLabel(entry.value.item)} could not be recorded again: ${releaseFailureCause(error)}`,
+					`Continuous-chat work ${continuousChatNodeLabel(entry.value.item)} could not be recorded again: ${causeHeadline(error)}`,
 				);
 			},
 			reportListenerFailure: (error) =>
@@ -420,7 +417,6 @@ export class ContinuousChatRuntime {
 	 */
 	async stop(): Promise<void> {
 		this.refuseWork();
-		this.abort.abort();
 		await this.pumpTask;
 		await Promise.all([...this.jobs.values()]);
 		// Last pass for claims that could not be recorded; one still unrecorded stays claimed for the next owner's recovery.
@@ -457,13 +453,12 @@ export class ContinuousChatRuntime {
 		if (this.leaseLost) return;
 		this.leaseLost = true;
 		this.refuseWork();
-		this.abort.abort();
 		this.warn("Continuous-chat runtime lease was lost; this session no longer runs the ICM chat.");
 		harnessLog.warn("memory", "project chat lost its lease; dispatch stopped");
 	}
 
 	/** Stops accepting work. `stopped` resolves at the first call; later calls change nothing. */
-	private refuseWork(): void {
+	private refuseWork(reason?: unknown): void {
 		this.stopping = true;
 		this.unfollowForeground?.();
 		this.unfollowForeground = undefined;
@@ -471,6 +466,7 @@ export class ContinuousChatRuntime {
 		this.quietTimer = undefined;
 		this.clearHoldAlarm();
 		this.resolveStopped();
+		this.abort.abort(reason);
 	}
 
 	private assertRunning(): void {
@@ -554,8 +550,7 @@ export class ContinuousChatRuntime {
 				harnessLog.error("memory", "chat dispatch failed", () => ({
 					reason: safeErrorMessage(error, "unknown error"),
 				}));
-				this.refuseWork();
-				this.abort.abort(error);
+				this.refuseWork(error);
 			}
 		} finally {
 			this.pumping = false;
@@ -727,9 +722,7 @@ export class ContinuousChatRuntime {
 		if (left === undefined || right === undefined) {
 			throw new Error(`Continuous-chat children of ${continuousChatNodeLabel(item)} are not built.`);
 		}
-		const firstMessage = continuousChatNodeFirstMessage(rightCoordinate);
-		const end = firstMessage + continuousChatNodeMessageCount(rightCoordinate.level);
-		return { target: { kind: "merge", left, right }, end };
+		return { target: { kind: "merge", left, right }, end: continuousChatNodeEnd(rightCoordinate) };
 	}
 
 	private async settle(

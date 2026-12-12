@@ -258,36 +258,24 @@ export class CellCanvas {
 			if (from.x !== to.x && from.y !== to.y) {
 				throw new Error(`Canvas line segment ${i} is not axis-aligned: ${from.x},${from.y} to ${to.x},${to.y}`);
 			}
-			if (from.y === to.y) {
-				const lo = Math.min(from.x, to.x);
-				const hi = Math.max(from.x, to.x);
-				for (let x = Math.max(lo, 0); x <= Math.min(hi, this.width - 1); x++) {
-					this.mergeLine(
-						x,
-						from.y,
-						(x > lo ? LEFT : 0) | (x < hi ? RIGHT : 0),
-						LIGHT,
-						false,
-						dashed,
-						options.style,
-						options.hit,
-					);
-				}
-			} else {
-				const lo = Math.min(from.y, to.y);
-				const hi = Math.max(from.y, to.y);
-				for (let y = Math.max(lo, 0); y <= Math.min(hi, this.height - 1); y++) {
-					this.mergeLine(
-						from.x,
-						y,
-						(y > lo ? UP : 0) | (y < hi ? DOWN : 0),
-						LIGHT,
-						false,
-						dashed,
-						options.style,
-						options.hit,
-					);
-				}
+			const horizontal = from.y === to.y;
+			const axis = horizontal ? "x" : "y";
+			const lo = Math.min(from[axis], to[axis]);
+			const hi = Math.max(from[axis], to[axis]);
+			const end = Math.min(hi, (horizontal ? this.width : this.height) - 1);
+			const before = horizontal ? LEFT : UP;
+			const after = horizontal ? RIGHT : DOWN;
+			for (let pos = Math.max(lo, 0); pos <= end; pos++) {
+				this.mergeLine(
+					horizontal ? pos : from.x,
+					horizontal ? from.y : pos,
+					(pos > lo ? before : 0) | (pos < hi ? after : 0),
+					LIGHT,
+					false,
+					dashed,
+					options.style,
+					options.hit,
+				);
 			}
 		}
 		const arrow = options.arrow ?? "none";

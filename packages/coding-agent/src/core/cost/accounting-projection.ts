@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Usage } from "@caupulican/pi-ai";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { addUsage, createEmptyUsage } from "../../kernel/usage.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { validateProviderUsage } from "../orchestration/attempt-usage.ts";
 import type { AccountingEvidenceGroup, AccountingSourceRevision } from "./accounting-evidence.ts";
 import {
@@ -38,7 +38,7 @@ export function projectHistoricalAccounting(
 		for (const report of group.pendingReports ?? []) {
 			if (knownReports.has(report.reportId)) continue;
 			knownReports.add(report.reportId);
-			const digest = createHash("sha256").update(`${projection.sessionId}:${report.reportId}`).digest("hex");
+			const digest = sha256Hex(`${projection.sessionId}:${report.reportId}`);
 			pending.push({
 				type: "custom",
 				id: `accounting-pending-${digest}`,
@@ -159,9 +159,7 @@ export function projectHistoricalAccounting(
 			result.push({ ...entry, customType: "accounting_source_receipt" });
 			if (!emitted.has(group)) {
 				for (const component of group.components) {
-					const digest = createHash("sha256")
-						.update(`${projection.sessionId}:${component.sourceId}`)
-						.digest("hex");
+					const digest = sha256Hex(`${projection.sessionId}:${component.sourceId}`);
 					result.push({
 						type: "custom",
 						id: `accounting-${digest}`,
@@ -184,7 +182,7 @@ export function projectHistoricalAccounting(
 			}
 		}
 		if (!emitted.has(group) && group.activeTime) {
-			const digest = createHash("sha256").update(`${projection.sessionId}:${group.reportIds[0]}`).digest("hex");
+			const digest = sha256Hex(`${projection.sessionId}:${group.reportIds[0]}`);
 			result.push({
 				type: "custom",
 				id: `accounting-time-${digest}`,

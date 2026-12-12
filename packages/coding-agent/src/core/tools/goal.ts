@@ -1,13 +1,17 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { type Static, Type } from "typebox";
 import { RULE_IDS_DETAIL_KEY } from "../../kernel/session/message-retention.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { WorkerClaim } from "../autonomy/contracts.ts";
 import { EDGE_CLASSES, type EdgeClass, isEdgeClass } from "../autonomy/edge-policy.ts";
-import type { LaneRecord } from "../autonomy/lane-tracker.ts";
-import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
+import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { GoalFileEvidenceResolver } from "../goals/file-evidence.ts";
-import { decideGoalCompletion, goalCompletionKey } from "../goals/goal-completion-admission.ts";
+import {
+	decideGoalCompletion,
+	type GoalCompletionSources,
+	goalCompletionKey,
+} from "../goals/goal-completion-admission.ts";
 import { completionGateSet, type GoalCompletionEvidence } from "../goals/goal-completion-record.ts";
 import {
 	type GoalStateRevision,
@@ -33,7 +37,6 @@ import {
 	type GoalStartGrant,
 	goalRequirementId,
 	nextRequirementToSatisfy,
-	type OpenTaskStepRef,
 	summarizeGoalState,
 	unusedGoalEvidenceIds,
 	unverifiedEvidenceReason,
@@ -312,7 +315,7 @@ export type GoalUserEvidenceResolution =
 	| { verified: true; messageEntryId: string }
 	| { verified: false; reason: string };
 
-export interface GoalToolDependencies {
+export interface GoalToolDependencies extends GoalCompletionSources {
 	executionSignal?(objectiveId: string, activeOnly?: boolean): AbortSignal | undefined;
 	/**
 	 * The proof sheet of the goal this call completed, from the goal record, the account and the changed files the
@@ -334,13 +337,6 @@ export interface GoalToolDependencies {
 	): GoalCompletionPresentation | undefined;
 	/** Clock injection for deterministic tests. */
 	now?: () => string;
-	/**
-	 * Read the session's live worker lane records, for validating kind:"worker" evidence refs
-	 * (the `uri` is a laneId) at add_evidence time and refusing completion while goal-owned work is
-	 * queued or running. Read-defensive: when not wired, a "worker"
-	 * ref cannot be proven and is recorded as `verified: false` rather than assumed true.
-	 */
-	getLaneRecords?: () => readonly LaneRecord[];
 	/**
 	 * Read persisted worker claim snapshots (keyed by `WorkerClaim.requestId`, which is the same
 	 * id as the dispatching lane's laneId), for validating kind:"worker" evidence refs. See
@@ -403,31 +399,9 @@ export interface GoalToolDependencies {
 	cwd?: () => string;
 	/** Non-native file evidence never falls back to the operator's filesystem or directory. */
 	resolveFileEvidence?: GoalFileEvidenceResolver;
-	/**
-	 * Gate agent-facing 'complete' on verified/user evidence backing. Defaults to `true` (on)
-	 * when omitted -- the conservative default; set to a function returning `false` to opt out.
-	 */
-	requireVerifiedEvidenceForCompletion?: () => boolean;
-	/**
-	 * Read-only open (non-terminal) task_steps steps on the active branch, for the goal⇄task
-	 * cross-visibility nudge in the tool response. When omitted, `summarizeGoalState` gets
-	 * no task-step context and simply emits no nudge -- goal-tool-core stays pure and never reads
-	 * task state itself; this is the only place that supplies it.
-	 */
-	getOpenTaskSteps?: () => readonly OpenTaskStepRef[];
-	/** Live background tool_task records for kind:"tool" evidence and complete-time re-check. */
-	getBackgroundToolTasks?: () => readonly BackgroundToolTaskRef[];
-	/** Active ICM pipeline run for the complete/increment join. */
-	getActivePipeline?: () => { runId: string; pipelineName: string; goalId?: string; status: string } | undefined;
 	/** What the current foreground turn grants a model's start, or why it refuses it. Omitted by direct owner/test callers. */
 	admitWork?: (proposal: GoalWorkProposal, signal?: AbortSignal) => Promise<string | undefined>;
 	authorizeStart?: (input: Pick<GoalToolInput, "userGoal" | "tokenBudget">) => string | GoalStartGrant;
-	/**
-	 * Trusted verification obligations reconstructed from the active session context. A model-facing
-	 * transition to completed is refused while any remain; ordinary goal and tool actions do not
-	 * consult this gate.
-	 */
-	getActiveVerificationIds?: () => readonly string[];
 	/**
 	 * Completion preflight: the refusal a model-driven completion gets while the host's noticed-items rule is not in
 	 * the context (the text starts with the rule's `RULE <id>` line; the refused result lists the id in its details),
@@ -470,7 +444,7 @@ export interface GoalToolDependencies {
 }
 
 function generatedGoalRecordId(prefix: "req" | "ev", value: unknown): string {
-	return `${prefix}-${createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16)}`;
+	return `${prefix}-${sha256Json(value).slice(0, 16)}`;
 }
 
 /** The ledger action a goal tool call asks for; a start records `ownerSourceId`, granted by the host, never the model. */
@@ -1075,13 +1049,10 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 				const bound = boundRequirement?.boundLaneId;
 				if (bound !== undefined) {
 					const boundLaneRecord = deps.getLaneRecords?.().find((record) => record.laneId === bound);
-					const isLiveInFlight =
-						boundLaneRecord !== undefined &&
-						(boundLaneRecord.status === "queued" || boundLaneRecord.status === "running");
-					if (isLiveInFlight) {
+					if (isActiveLaneStatus(boundLaneRecord?.status)) {
 						dispatchSkipReason = "requirement_already_bound";
 					} else {
-						// `boundLaneRecord` present here is necessarily terminal (isLiveInFlight was false).
+						// `boundLaneRecord` present here is necessarily terminal.
 						const hasTerminalOutcome =
 							boundLaneRecord !== undefined ||
 							(deps.getWorkerClaimSnapshots?.().some((claim) => claim.requestId === bound) ?? false);
@@ -1283,14 +1254,12 @@ export function createGoalToolDefinition(deps: GoalToolDependencies): GoalToolDe
 						completionChangedFiles = completionView.changedFiles;
 						const completionDecision = await systemOne.executeCompletionTransaction(
 							requestsBugFix(result.state.goalId, result.state.userGoal),
-							{ persistTerminal: false, signal },
+							{ signal },
 						);
 						completionAdvisories = completionDecision.advisories;
 						if (completionDecision.verdict !== "complete") {
 							// A judged verdict names what it read; a code-only refusal is keyed by the view.
-							const fingerprint =
-								completionDecision.inputDigest ??
-								createHash("sha256").update(JSON.stringify(completionView.view)).digest("hex").slice(0, 16);
+							const fingerprint = completionDecision.inputDigest ?? sha256Json(completionView.view).slice(0, 16);
 							let evidence: GoalCompletionEvidence | undefined;
 							let evidenceUnavailable: string | undefined;
 							try {

@@ -1,8 +1,12 @@
-import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { stateFile } from "../agent-paths.ts";
-import type { CredentialStorageProvider, MachineCredentialSession } from "./credential-manager.ts";
+import {
+	type CredentialStorageProvider,
+	type MachineCredentialSession,
+	validSessionKey,
+} from "./credential-manager.ts";
+import { readBoundedCredentialFile } from "./credential-migration-source.ts";
 import { parseDotenvDocument } from "./secret-dotenv.ts";
 
 const MAX_BOOTSTRAP_FILES = 16;
@@ -21,54 +25,9 @@ export interface MachineCredentialSessionDiscoveryOptions {
 	signal?: AbortSignal;
 }
 
-function validSessionKey(value: string | undefined): string | undefined {
-	if (
-		value === undefined ||
-		value.trim().length === 0 ||
-		value.includes("\0") ||
-		/[\r\n]/u.test(value) ||
-		Buffer.byteLength(value, "utf8") > MAX_BOOTSTRAP_FILE_BYTES
-	) {
-		return undefined;
-	}
-	return value;
-}
-
-async function readBoundedBootstrapFile(path: string, signal?: AbortSignal): Promise<string | undefined> {
-	if (signal?.aborted) return undefined;
-	let handle: Awaited<ReturnType<typeof open>>;
-	try {
-		handle = await open(path, "r");
-	} catch {
-		return undefined;
-	}
-	try {
-		const metadata = await handle.stat();
-		if (!metadata.isFile() || metadata.size > MAX_BOOTSTRAP_FILE_BYTES) return undefined;
-		const buffer = Buffer.allocUnsafe(MAX_BOOTSTRAP_FILE_BYTES + 1);
-		try {
-			let offset = 0;
-			while (offset < buffer.length) {
-				if (signal?.aborted) return undefined;
-				const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, null);
-				if (bytesRead === 0) break;
-				offset += bytesRead;
-			}
-			if (offset > MAX_BOOTSTRAP_FILE_BYTES) return undefined;
-			return buffer.subarray(0, offset).toString("utf8");
-		} finally {
-			buffer.fill(0);
-		}
-	} catch {
-		return undefined;
-	} finally {
-		await handle.close().catch(() => {});
-	}
-}
-
-function sessionFromEnvironment(environment: NodeJS.ProcessEnv): MachineCredentialSession | undefined {
+function sessionFromVariables(read: (name: string) => string | undefined): MachineCredentialSession | undefined {
 	for (const candidate of PROVIDER_ENVIRONMENT_NAMES) {
-		const sessionKey = validSessionKey(environment[candidate.name]);
+		const sessionKey = validSessionKey(read(candidate.name));
 		if (sessionKey) return { provider: candidate.provider, sessionKey };
 	}
 	return undefined;
@@ -79,11 +38,7 @@ function sessionFromDocument(document: string): MachineCredentialSession | undef
 	try {
 		variables = parseDotenvDocument(document).variables;
 		const byName = new Map(variables.map((variable) => [variable.name, variable.value]));
-		for (const candidate of PROVIDER_ENVIRONMENT_NAMES) {
-			const sessionKey = validSessionKey(byName.get(candidate.name));
-			if (sessionKey) return { provider: candidate.provider, sessionKey };
-		}
-		return undefined;
+		return sessionFromVariables((name) => byName.get(name));
 	} catch {
 		return undefined;
 	} finally {
@@ -110,7 +65,7 @@ export async function discoverMachineCredentialSession(
 ): Promise<MachineCredentialSession | undefined> {
 	if (options.signal?.aborted) return undefined;
 	const environment = options.environment ?? process.env;
-	const processSession = sessionFromEnvironment(environment);
+	const processSession = sessionFromVariables((name) => environment[name]);
 	if (processSession) return processSession;
 
 	const rawSessionFiles = new Set(passwordManagerSessionFiles(environment));
@@ -121,7 +76,9 @@ export async function discoverMachineCredentialSession(
 	let passwordManagerSession: MachineCredentialSession | undefined;
 	for (const file of files) {
 		if (options.signal?.aborted) return undefined;
-		let document = await readBoundedBootstrapFile(file, options.signal);
+		let document = await readBoundedCredentialFile(file, MAX_BOOTSTRAP_FILE_BYTES, options.signal).catch(
+			() => undefined,
+		);
 		if (document === undefined) continue;
 		try {
 			if (options.signal?.aborted) return undefined;

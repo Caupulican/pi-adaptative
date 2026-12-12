@@ -1,21 +1,24 @@
-import { createHash } from "node:crypto";
-import {
-	existsSync,
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	renameSync,
-	statSync,
-	unlinkSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type {
-	ToolArgumentExecutionOutcome,
-	ToolArgumentTeachState,
-	ToolArgumentValidationTelemetryEvent,
-} from "@caupulican/pi-ai";
-import { isToolArgumentValidationLogRecord, type ToolArgumentValidationLogRecord } from "./tool-recovery-records.ts";
+import type { ToolArgumentExecutionOutcome, ToolArgumentTeachState } from "@caupulican/pi-ai";
+import type { SessionEntry } from "../kernel/session/session-entries.ts";
+import { readOptionalBoundedTextFileSync } from "../kernel/storage/bounded-file.ts";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
+import { isNonNegativeFinite, isNonNegativeSafeInteger, isRecordObject } from "../kernel/utils/value-guards.ts";
+import {
+	isToolArgumentValidationLogRecord,
+	isToolArgumentValidationRecord,
+	TOOL_ARGUMENT_VALIDATION_LOG_KIND,
+	type ToolArgumentValidationLogRecord,
+	type ToolArgumentValidationRecord,
+} from "./tool-recovery-records.ts";
+import { writeFileAtomicSync } from "./util/atomic-file.ts";
+
+export const TOOL_RECOVERY_EVENT_LIMITS = {
+	maxBytes: 4 * 1024 * 1024,
+	targetBytes: Math.floor(4 * 1024 * 1024 * 0.75),
+	maxRecords: 5_000,
+};
 
 const MAX_DETAIL_KEYS = 1_000;
 const MAX_STATS_FILES = 1_000;
@@ -41,10 +44,6 @@ export interface ToolArgumentValidationStats {
 	teachEfficacy: Record<string, ToolArgumentValidationTeachEfficacy>;
 }
 
-export interface ToolArgumentValidationRecord extends ToolArgumentValidationTelemetryEvent {
-	version: 1;
-}
-
 interface PersistedToolRecoveryStats {
 	version: 1;
 	sessionId: string;
@@ -66,7 +65,8 @@ export function createEmptyToolArgumentValidationStats(): ToolArgumentValidation
 }
 
 function boundedDetailKey(record: Record<string, unknown>, key: string): string {
-	if (record[key] !== undefined || Object.keys(record).length < MAX_DETAIL_KEYS - 1) return key;
+	if (Object.hasOwn(record, key)) return key;
+	if (!(key in record) && Object.keys(record).length < MAX_DETAIL_KEYS - 1) return key;
 	return OTHER_DETAIL_KEY;
 }
 
@@ -125,43 +125,46 @@ export function consumeToolArgumentValidationRecord(
 	}
 }
 
-export function getToolRecoveryRecordSequence(
+export function isRecordSequence(value: unknown): value is number {
+	return isNonNegativeSafeInteger(value) && value < Number.MAX_SAFE_INTEGER;
+}
+
+function getToolRecoveryRecordSequence(
 	record: Pick<ToolArgumentValidationLogRecord, "recordId" | "sessionId">,
 ): number {
 	const prefix = `${record.sessionId}:`;
 	if (!record.recordId.startsWith(prefix)) return -1;
-	const sequence = Number(record.recordId.slice(prefix.length));
-	return Number.isSafeInteger(sequence) && sequence >= 0 ? sequence : -1;
+	const raw = record.recordId.slice(prefix.length);
+	if (!/^(0|[1-9]\d*)$/.test(raw)) return -1;
+	const sequence = Number(raw);
+	return isRecordSequence(sequence) ? sequence : -1;
 }
 
 function statsPath(eventLogPath: string, sessionId: string): string {
-	const id = createHash("sha256").update(sessionId).digest("hex").slice(0, 24);
+	const id = sha256Hex(sessionId).slice(0, 24);
 	return join(dirname(eventLogPath), "tool-recovery-stats", `${id}.json`);
 }
 
-function isFiniteCount(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
-
 function isCountRecord(value: unknown): value is Record<string, number> {
-	return !!value && typeof value === "object" && Object.values(value).every(isFiniteCount);
+	return isRecordObject(value) && Object.values(value).every(isNonNegativeFinite);
 }
 
 function isStatsShape(value: unknown): value is ToolArgumentValidationStats {
 	if (!value || typeof value !== "object") return false;
 	const stats = value as Partial<ToolArgumentValidationStats>;
-	if (!isFiniteCount(stats.clean) || !isFiniteCount(stats.repaired) || !isFiniteCount(stats.bounced)) return false;
+	if (!isNonNegativeFinite(stats.clean) || !isNonNegativeFinite(stats.repaired) || !isNonNegativeFinite(stats.bounced))
+		return false;
 	if (!isCountRecord(stats.failureModes) || !isCountRecord(stats.repairsApplied)) return false;
 	if (!isCountRecord(stats.taught) || !isCountRecord(stats.executionOutcome)) return false;
 	if (!stats.teachEfficacy || typeof stats.teachEfficacy !== "object") return false;
 	return Object.values(stats.teachEfficacy).every(
 		(value) =>
 			!!value &&
-			isFiniteCount(value.recurrenceBefore) &&
-			isFiniteCount(value.recurrenceAfter) &&
-			isFiniteCount(value.repairedThenSucceeded) &&
-			isFiniteCount(value.repairedThenFailed) &&
-			isFiniteCount(value.repairedThenNotRun),
+			isNonNegativeFinite(value.recurrenceBefore) &&
+			isNonNegativeFinite(value.recurrenceAfter) &&
+			isNonNegativeFinite(value.repairedThenSucceeded) &&
+			isNonNegativeFinite(value.repairedThenFailed) &&
+			isNonNegativeFinite(value.repairedThenNotRun),
 	);
 }
 
@@ -171,12 +174,12 @@ function isPersistedStats(value: unknown, sessionId: string): value is Persisted
 	return (
 		record.version === 1 &&
 		record.sessionId === sessionId &&
-		isFiniteCount(record.lastRecordSequence) &&
+		isRecordSequence(record.lastRecordSequence) &&
 		isStatsShape(record.stats)
 	);
 }
 
-export function readPersistedToolRecoveryStats(
+function readPersistedToolRecoveryStats(
 	eventLogPath: string,
 	sessionId: string,
 ): PersistedToolRecoveryStats | undefined {
@@ -212,39 +215,67 @@ function pruneStatsFiles(directory: string, currentPath: string): void {
 
 function writePersistedToolRecoveryStats(eventLogPath: string, summary: PersistedToolRecoveryStats): void {
 	const path = statsPath(eventLogPath, summary.sessionId);
-	const directory = dirname(path);
-	mkdirSync(directory, { recursive: true });
 	const isNewSummary = !existsSync(path);
-	const temporaryPath = `${path}.${process.pid}.tmp`;
-	writeFileSync(temporaryPath, JSON.stringify(summary), "utf-8");
-	renameSync(temporaryPath, path);
-	if (isNewSummary) pruneStatsFiles(directory, path);
+	writeFileAtomicSync(path, JSON.stringify(summary));
+	if (isNewSummary) pruneStatsFiles(dirname(path), path);
+}
+
+/** The worker persists only sidecar counts. Session views also include historical custom entries. */
+export function recoverToolValidationStats(
+	eventLogPath: string,
+	sessionId: string,
+	entries: readonly SessionEntry[] = [],
+	nextSequence?: number,
+): PersistedToolRecoveryStats {
+	const persisted = readPersistedToolRecoveryStats(eventLogPath, sessionId);
+	// A gap can contain events that reached the log before an interrupted summary write.
+	if (persisted && nextSequence !== undefined && nextSequence <= persisted.lastRecordSequence + 1) return persisted;
+	const summary: PersistedToolRecoveryStats = persisted ?? {
+		version: 1,
+		sessionId,
+		lastRecordSequence: -1,
+		stats: createEmptyToolArgumentValidationStats(),
+	};
+	const seen = new Set<string>();
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== TOOL_ARGUMENT_VALIDATION_LOG_KIND || seen.has(entry.id))
+			continue;
+		const record = entry.data;
+		if (!isToolArgumentValidationRecord(record)) continue;
+		consumeToolArgumentValidationRecord(summary.stats, record);
+		seen.add(entry.id);
+	}
+	let text: string | undefined;
+	try {
+		text = readOptionalBoundedTextFileSync(eventLogPath, TOOL_RECOVERY_EVENT_LIMITS.maxBytes, "Tool recovery log");
+	} catch {
+		return summary;
+	}
+	if (!text) return summary;
+	seen.clear();
+	const through = summary.lastRecordSequence;
+	for (const line of text.split("\n")) {
+		if (!line) continue;
+		let record: unknown;
+		try {
+			record = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (!isToolArgumentValidationLogRecord(record) || record.sessionId !== sessionId) continue;
+		const sequence = getToolRecoveryRecordSequence(record);
+		if (sequence <= through || seen.has(record.recordId)) continue;
+		consumeToolArgumentValidationRecord(summary.stats, record);
+		summary.lastRecordSequence = Math.max(summary.lastRecordSequence, sequence);
+		seen.add(record.recordId);
+	}
+	return summary;
 }
 
 export function updatePersistedToolRecoveryStats(eventLogPath: string, record: ToolArgumentValidationLogRecord): void {
-	let summary = readPersistedToolRecoveryStats(eventLogPath, record.sessionId);
-	if (!summary) {
-		summary = {
-			version: 1,
-			sessionId: record.sessionId,
-			lastRecordSequence: -1,
-			stats: createEmptyToolArgumentValidationStats(),
-		};
-		try {
-			for (const line of readFileSync(eventLogPath, "utf-8").split("\n")) {
-				if (line.trim().length === 0) continue;
-				const parsed: unknown = JSON.parse(line);
-				if (!isToolArgumentValidationLogRecord(parsed) || parsed.sessionId !== record.sessionId) continue;
-				const sequence = getToolRecoveryRecordSequence(parsed);
-				if (sequence <= summary.lastRecordSequence) continue;
-				consumeToolArgumentValidationRecord(summary.stats, parsed);
-				summary.lastRecordSequence = sequence;
-			}
-		} catch {
-			// Fall through and at least account for the current record.
-		}
-	}
 	const sequence = getToolRecoveryRecordSequence(record);
+	if (sequence < 0) return;
+	const summary = recoverToolValidationStats(eventLogPath, record.sessionId, [], sequence);
 	if (sequence > summary.lastRecordSequence) {
 		consumeToolArgumentValidationRecord(summary.stats, record);
 		summary.lastRecordSequence = sequence;

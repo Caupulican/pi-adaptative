@@ -97,8 +97,13 @@ export class SessionSemanticPlaneController {
 		this.configuredSteeringPlane = plane;
 	}
 
+	/** Disabling evaluation leaves the owner in control of findings already held by this session. */
 	listVerificationFindings() {
 		return this.configuredController?.verification.status().obligations ?? [];
+	}
+
+	waiveVerificationFindings(ids: readonly string[] | "all", note: string) {
+		return this.configuredController?.verification.waive(ids, note) ?? [];
 	}
 
 	setEvaluationIdleListener(listener: (() => void) | undefined): void {

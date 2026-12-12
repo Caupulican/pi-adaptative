@@ -17,6 +17,7 @@ import {
 	type ModelServiceTier,
 	OPENAI_CODEX_CLIENT_VERSION,
 	type OpenAICodexAccountModel,
+	singleLinePreview,
 } from "@caupulican/pi-ai";
 import {
 	type ProviderResponseAccount,
@@ -133,13 +134,8 @@ function refusalOnRoute(
 	);
 }
 
-function bounded(text: string): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length <= MAX_REASON_CHARS ? flat : `${flat.slice(0, MAX_REASON_CHARS - 1)}…`;
-}
-
 function errorText(error: unknown): string {
-	return bounded(error instanceof Error ? error.message : String(error));
+	return singleLinePreview(error instanceof Error ? error.message : String(error), MAX_REASON_CHARS);
 }
 
 /** The providers that answer "which models may this account use", and how each is asked. */
@@ -460,7 +456,7 @@ export class AccountModelCatalog {
 			record = { byAccount: new Map() };
 			models.set(receipt.model, record);
 		}
-		const reason = bounded(providerMessage);
+		const reason = singleLinePreview(providerMessage, MAX_REASON_CHARS);
 		const previous = refusalOnRoute(record, receipt);
 		if (previous) previous.reason = reason;
 		else {

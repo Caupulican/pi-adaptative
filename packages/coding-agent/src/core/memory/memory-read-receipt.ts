@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { assertMemoryReadActive, type MemoryReadContext, type MemoryReadEvidence } from "./memory-read-context.ts";
 import type { MemoryReadFlights } from "./memory-read-flight.ts";
 import { TRANSCRIPT_FOREGROUND_READ_MS } from "./transcript-memory-contracts.ts";
@@ -17,10 +18,8 @@ export function createMemoryReadReceipt(input: {
 	const sources = Object.freeze(
 		evidence.flatMap((part) => part.sources).map((source) => Object.freeze({ ...source })),
 	);
-	const textDigest = createHash("sha256").update(input.text).digest("hex");
-	const id = createHash("sha256")
-		.update(JSON.stringify([input.kind, sources, textDigest, input.disposition]))
-		.digest("hex");
+	const textDigest = sha256Hex(input.text);
+	const id = sha256Json([input.kind, sources, textDigest, input.disposition]);
 	const validationKey = `revalidate:${randomUUID()}`;
 	const isCurrent = (): boolean => {
 		try {

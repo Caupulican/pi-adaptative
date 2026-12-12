@@ -6,7 +6,7 @@
  * commit run in one bundle admission, so no writer runs between the plan and its commit.
  */
 
-import { type DelegationRecord, readDelegations } from "../delegation/leader-delegation-ledger.ts";
+import { isOpenDelegation, readDelegations } from "../delegation/leader-delegation-ledger.ts";
 import { projectionForStorage } from "./dispatch-storage.ts";
 import type { OrchestrationEventStore } from "./event-store.ts";
 import type { ExternalKeep, ExternalKeepCounts } from "./retention.ts";
@@ -88,10 +88,6 @@ interface ExternalHolds {
 	readonly agents: ReadonlySet<string>;
 }
 
-function isOpenDelegation(record: DelegationRecord): boolean {
-	return record.state === "queued" || record.state === "running" || record.state === "paused";
-}
-
 function externalHolds(state: TaskRuntimeProjection, deps: RetentionPassDeps): ExternalHolds {
 	const objectives = new Map<string, ExternalHold>();
 	const hold = (objectiveId: string, reason: ExternalHold) => {
@@ -103,15 +99,15 @@ function externalHolds(state: TaskRuntimeProjection, deps: RetentionPassDeps): E
 	const attempts = new Set<string>();
 	let delegatedPending: ((objectiveId: string) => boolean) | undefined;
 	const delegations = readDelegations(state);
-	const openObjectives = new Set(delegations.filter(isOpenDelegation).map((record) => record.objectiveId));
-	const openFollowed = new Set(
-		delegations
-			.filter(isOpenDelegation)
-			.map((record) => record.charter.parentObjectiveId)
-			.filter((parentId): parentId is string => parentId !== undefined),
-	);
+	const openObjectives = new Set<string>();
+	const openFollowed = new Set<string>();
 	for (const record of delegations) {
-		if (!isOpenDelegation(record)) {
+		if (!isOpenDelegation(record)) continue;
+		openObjectives.add(record.objectiveId);
+		if (record.charter.parentObjectiveId !== undefined) openFollowed.add(record.charter.parentObjectiveId);
+	}
+	for (const record of delegations) {
+		if (!openObjectives.has(record.objectiveId)) {
 			// A nested goal waits while the goal that handed it on is open.
 			if (record.charter.parentObjectiveId !== undefined && openObjectives.has(record.charter.parentObjectiveId)) {
 				hold(record.objectiveId, "delegation_open_parent");
@@ -122,7 +118,7 @@ function externalHolds(state: TaskRuntimeProjection, deps: RetentionPassDeps): E
 			const delivered = record.outcomeDeliveredToParent || deps.hasDelivered(`leader-outcome:${record.objectiveId}`);
 			if (record.outcome !== undefined && !delivered) hold(record.objectiveId, "outcome_undelivered");
 			if (openFollowed.has(record.objectiveId)) hold(record.objectiveId, "follower_open");
-			delegatedPending ??= delegatedMessagesPending(deps, state);
+			delegatedPending ??= delegatedMessagesPending(deps, Object.keys(state.agents));
 			if (delegatedPending(record.objectiveId)) hold(record.objectiveId, "delegated_message_pending");
 		} else if (!record.filedByObjective && record.dispatchedAt !== undefined) {
 			// The legacy turnBelongsTo attributes an attempt to an open delegation by time window.

@@ -1,3 +1,4 @@
+import { isCanonicalIsoTimestamp, isRecordObject } from "../utils/value-guards.ts";
 import type {
 	CompactionEndEntry,
 	CompactionStartEntry,
@@ -79,8 +80,7 @@ function assertExternalId(value: unknown, path: string): asserts value is string
 
 function assertCanonicalIsoTimestamp(value: unknown, path: string): asserts value is string {
 	assertBoundedString(value, path, 128);
-	const timestamp = new Date(value);
-	if (Number.isNaN(timestamp.getTime()) || timestamp.toISOString() !== value) {
+	if (!isCanonicalIsoTimestamp(value)) {
 		throw lifecycleValidationError(path, "expected a canonical ISO timestamp with milliseconds and Z");
 	}
 }
@@ -97,6 +97,12 @@ function assertRecordKeys(value: Record<string, unknown>, expected: readonly str
 		if (!allowed.has(key)) throw lifecycleValidationError(key, "unknown field");
 	}
 }
+
+const PREFIX_PROOFS = [
+	"requestOnlyProjectionReplacement",
+	"toolSchemaDisclosureExpansion",
+	"systemPromptOnly",
+] as const;
 
 function fieldsForType(type: string): readonly string[] {
 	switch (type) {
@@ -117,8 +123,7 @@ function fieldsForType(type: string): readonly string[] {
 				"prefixIntact",
 				"firstDivergentIndex",
 				"firstDivergentKind",
-				"requestOnlyProjectionReplacement",
-				"toolSchemaDisclosureExpansion",
+				...PREFIX_PROOFS,
 				"messageCount",
 				"metered",
 				"requestOwnerChannel",
@@ -160,11 +165,10 @@ function assertStringArray(value: unknown, path: string): asserts value is strin
 }
 
 /** Runtime validation for all persisted lifecycle records. */
-export function validateSessionLifecycleEntry(value: unknown): asserts value is SessionLifecycleEntry {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
+export function validateSessionLifecycleEntry(record: unknown): asserts record is SessionLifecycleEntry {
+	if (!isRecordObject(record)) {
 		throw lifecycleValidationError("entry", "expected an object");
 	}
-	const record = value as Record<string, unknown>;
 	if (typeof record.type !== "string" || fieldsForType(record.type).length === 0) {
 		throw lifecycleValidationError("type", "unknown lifecycle entry type");
 	}
@@ -205,27 +209,18 @@ export function validateSessionLifecycleEntry(value: unknown): asserts value is 
 			}
 			if (record.firstDivergentKind !== undefined)
 				assertBoundedString(record.firstDivergentKind, "firstDivergentKind", 256);
-			if (
-				record.requestOnlyProjectionReplacement !== undefined &&
-				record.requestOnlyProjectionReplacement !== true
-			) {
-				throw lifecycleValidationError("requestOnlyProjectionReplacement", "expected true when present");
-			}
-			if (record.toolSchemaDisclosureExpansion !== undefined && record.toolSchemaDisclosureExpansion !== true) {
-				throw lifecycleValidationError("toolSchemaDisclosureExpansion", "expected true when present");
+			for (const key of PREFIX_PROOFS) {
+				if (record[key] !== undefined && record[key] !== true)
+					throw lifecycleValidationError(key, "expected true when present");
 			}
 			if (record.metered !== undefined && typeof record.metered !== "boolean") {
 				throw lifecycleValidationError("metered", "expected boolean when present");
 			}
 			if (record.requestOwnerChannel !== undefined && record.requestOwnerChannel !== "none") {
-				if (
-					!record.requestOwnerChannel ||
-					typeof record.requestOwnerChannel !== "object" ||
-					Array.isArray(record.requestOwnerChannel)
-				) {
+				const ownerChannel = record.requestOwnerChannel;
+				if (!isRecordObject(ownerChannel)) {
 					throw lifecycleValidationError("requestOwnerChannel", 'expected { channel, ref } or "none"');
 				}
-				const ownerChannel = record.requestOwnerChannel as Record<string, unknown>;
 				assertRecordKeys(ownerChannel, ["channel", "ref"]);
 				assertBoundedString(ownerChannel.channel, "requestOwnerChannel.channel", 256);
 				assertExternalId(ownerChannel.ref, "requestOwnerChannel.ref");
@@ -728,15 +723,15 @@ export function indexSessionLifecycle(entries: readonly SessionEntry[], leafId?:
 			const record = lifecycleRecord(entry.requestId, entry.assistantMessageEntryId, entry.callId);
 			(record.terminals as ForegroundToolTerminalEntry[]).push(entry);
 			if (!record.terminal) record.terminal = entry;
-		} else if (entry.type === "compaction_start") {
+		} else if (entry.type === "compaction_start" || entry.type === "compaction_end") {
 			const record = compactionsById.get(entry.compactionId) ?? createCompactionRecord();
-			(record.starts as CompactionStartEntry[]).push(entry);
-			if (!record.start) record.start = entry;
-			compactionsById.set(entry.compactionId, record);
-		} else if (entry.type === "compaction_end") {
-			const record = compactionsById.get(entry.compactionId) ?? createCompactionRecord();
-			(record.ends as CompactionEndEntry[]).push(entry);
-			if (!record.end) record.end = entry;
+			if (entry.type === "compaction_start") {
+				(record.starts as CompactionStartEntry[]).push(entry);
+				record.start ??= entry;
+			} else {
+				(record.ends as CompactionEndEntry[]).push(entry);
+				record.end ??= entry;
+			}
 			compactionsById.set(entry.compactionId, record);
 		}
 	}
@@ -783,18 +778,8 @@ export function inspectSessionLifecycle(
 		requestIds.add(request.requestId);
 		if (!snapshotsByRequest.has(request.requestId)) snapshotsByRequest.set(request.requestId, request);
 	}
-	const responsesByRequest = new Map<string, SessionLifecycleProviderResponse[]>();
-	for (const response of index.providerResponses) {
-		const responses = responsesByRequest.get(response.requestId) ?? [];
-		responses.push(response);
-		responsesByRequest.set(response.requestId, responses);
-	}
-	const terminalsByRequest = new Map<string, ProviderRequestTerminalEntry[]>();
-	for (const terminal of index.providerRequestTerminals) {
-		const terminals = terminalsByRequest.get(terminal.requestId) ?? [];
-		terminals.push(terminal);
-		terminalsByRequest.set(terminal.requestId, terminals);
-	}
+	const responsesByRequest = Map.groupBy(index.providerResponses, (response) => response.requestId);
+	const terminalsByRequest = Map.groupBy(index.providerRequestTerminals, (terminal) => terminal.requestId);
 	const unansweredProviderRequests: RequestSnapshotEntry[] = [];
 	const unmatchedProviderRequestTerminals: ProviderRequestTerminalEntry[] = [];
 	const duplicateProviderRequestTerminals: ProviderRequestTerminalEntry[] = [];

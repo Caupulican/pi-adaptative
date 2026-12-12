@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti/static";
 import { CONFIG_DIR_NAME, getAgentDir, isBunBinary } from "../../config.ts";
+import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { scheduleTransformCacheRetention } from "../agent-disk-retention.ts";
 import { cacheFile } from "../agent-paths.ts";
@@ -17,32 +18,21 @@ import { extensionToolNameError } from "../turn-origin.ts";
 import { resolveExtensionIndexEntry } from "./entry-resolution.ts";
 import {
 	createExtension,
-	createExtensionAPI,
 	createExtensionRuntime,
 	EXTENSION_FACTORY_TIMEOUT_MS,
-	ExtensionFactoryTimeoutError,
-	restoreExtensionLoadRuntime,
 	runExtensionFactory,
-	snapshotExtensionLoadRuntime,
 } from "./factory-runtime.ts";
-import { disposeExtensionEventSubscriptions, isExtensionGenerationInactive } from "./lifecycle.ts";
-import { createToolOnlyExtensionAPI, markToolOnlyExtension } from "./tool-only-api.ts";
-import type {
-	Extension,
-	ExtensionAPI,
-	ExtensionFactory,
-	ExtensionRuntime,
-	LoadExtensionsResult,
-	ToolDefinition,
-} from "./types.ts";
+import { isExtensionGenerationInactive } from "./lifecycle.ts";
+import { markToolOnlyExtension } from "./tool-only-api.ts";
+import type { Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult, ToolDefinition } from "./types.ts";
 import {
+	extensionModuleAliases,
 	getHostExtensionModules,
 	PI_AGENT_CORE_EXTENSION_SUBPATHS,
 	PI_AI_EXTENSION_SUBPATHS,
 } from "./virtual-modules.ts";
 
 export { createExtensionRuntime, loadExtensionFromFactory } from "./factory-runtime.ts";
-export { disposeExtensionEventSubscriptions } from "./lifecycle.ts";
 
 function uniquePaths(paths: string[]): string[] {
 	return [...new Set(paths)];
@@ -107,53 +97,24 @@ function getAliases(): Record<string, string> {
 		return resolveModule(specifier);
 	};
 
-	const piCodingAgentEntry = packageIndex;
-	const piAgentCoreEntry = resolveWorkspaceOrImport("coding-agent/src/kernel/index.ts", "@caupulican/pi-agent-core");
-	const piAgentCoreSubpathEntries = Object.fromEntries(
-		Object.entries(PI_AGENT_CORE_EXTENSION_SUBPATHS).map(([subpath, workspacePath]) => [
-			subpath,
-			resolveWorkspaceOrImport(workspacePath, `@caupulican/pi-agent-core/${subpath}`),
-		]),
-	);
-	const piTuiEntry = resolveWorkspaceOrImport("tui/src/index.ts", "@caupulican/pi-tui");
-	const piAiEntry = resolveWorkspaceOrImport("ai/src/index.ts", "@caupulican/pi-ai");
-	const piAiSubpathEntries = Object.fromEntries(
-		Object.entries(PI_AI_EXTENSION_SUBPATHS).map(([subpath, workspacePath]) => [
-			subpath,
-			resolveWorkspaceOrImport(workspacePath, `@caupulican/pi-ai/${subpath}`),
-		]),
-	);
-	const piAiAliases = (packageName: string): Record<string, string> =>
-		Object.fromEntries([
-			...Object.entries(piAiSubpathEntries).map(([subpath, entry]) => [`${packageName}/${subpath}`, entry]),
-			[packageName, piAiEntry],
-		]);
-	const piAgentCoreAliases = (packageName: string): Record<string, string> =>
-		Object.fromEntries([
-			...Object.entries(piAgentCoreSubpathEntries).map(([subpath, entry]) => [`${packageName}/${subpath}`, entry]),
-			[packageName, piAgentCoreEntry],
-		]);
-
-	_aliases = {
-		...piAgentCoreAliases("@caupulican/pi-agent-core"),
-		...piAiAliases("@caupulican/pi-ai"),
-		"@caupulican/pi-adaptative": piCodingAgentEntry,
-		"@caupulican/pi-tui": piTuiEntry,
-		...piAgentCoreAliases("@earendil-works/pi-agent-core"),
-		...piAiAliases("@earendil-works/pi-ai"),
-		"@earendil-works/pi-coding-agent": piCodingAgentEntry,
-		"@earendil-works/pi-tui": piTuiEntry,
-		...piAgentCoreAliases("@mariozechner/pi-agent-core"),
-		...piAiAliases("@mariozechner/pi-ai"),
-		"@mariozechner/pi-coding-agent": piCodingAgentEntry,
-		"@mariozechner/pi-tui": piTuiEntry,
+	const subpaths = (name: string, paths: Record<string, string>) =>
+		Object.fromEntries(
+			Object.entries(paths).map(([key, file]) => [
+				key,
+				resolveWorkspaceOrImport(file, `@caupulican/${name}/${key}`),
+			]),
+		);
+	_aliases = extensionModuleAliases<string>({
+		agent: packageIndex,
+		core: resolveWorkspaceOrImport("coding-agent/src/kernel/index.ts", "@caupulican/pi-agent-core"),
+		coreSubpaths: subpaths("pi-agent-core", PI_AGENT_CORE_EXTENSION_SUBPATHS),
+		ai: resolveWorkspaceOrImport("ai/src/index.ts", "@caupulican/pi-ai"),
+		aiSubpaths: subpaths("pi-ai", PI_AI_EXTENSION_SUBPATHS),
+		tui: resolveWorkspaceOrImport("tui/src/index.ts", "@caupulican/pi-tui"),
 		typebox: typeboxEntry,
-		"typebox/compile": typeboxCompileEntry,
-		"typebox/value": typeboxValueEntry,
-		"@sinclair/typebox": typeboxEntry,
-		"@sinclair/typebox/compile": typeboxCompileEntry,
-		"@sinclair/typebox/value": typeboxValueEntry,
-	};
+		compile: typeboxCompileEntry,
+		value: typeboxValueEntry,
+	});
 
 	return _aliases;
 }
@@ -212,47 +173,11 @@ async function loadExtensionModule(
 	// Every call gets a fresh jiti instance with moduleCache disabled. Do not append a query string:
 	// jiti's Windows path resolver treats it as part of the .ts filename.
 	const timeoutMs = opts?.moduleTimeoutMs ?? EXTENSION_FACTORY_TIMEOUT_MS;
-	let timeout: ReturnType<typeof setTimeout> | undefined;
-	try {
-		const module = await Promise.race([
-			jiti.import(extensionPath, { default: true }),
-			new Promise<never>((_resolve, reject) => {
-				timeout = setTimeout(
-					() => reject(new Error(`Extension module import timed out after ${timeoutMs}ms: ${extensionPath}`)),
-					Math.max(0, timeoutMs),
-				);
-			}),
-		]);
-		const factory = module as ExtensionFactory;
-		return typeof factory !== "function" ? undefined : factory;
-	} finally {
-		if (timeout) clearTimeout(timeout);
-	}
-}
-
-/**
- * The API a factory receives. With `toolOnly` (the tool names a worker launch profile granted from this
- * file) it is the restricted view of `tool-only-api.ts`; if that view cannot be built the load is refused,
- * never served the full API.
- */
-function createFactoryAPI(
-	extension: Extension,
-	runtime: ExtensionRuntime,
-	cwd: string,
-	eventBus: EventBus,
-	agentDir: string,
-	toolOnly: readonly string[] | undefined,
-): ExtensionAPI {
-	const api = createExtensionAPI(extension, runtime, cwd, eventBus, agentDir);
-	if (toolOnly === undefined) return api;
-	try {
-		return createToolOnlyExtensionAPI(api, extension, toolOnly);
-	} catch (error) {
-		const reason = error instanceof Error ? error.message : String(error);
-		throw new Error(
-			`Granted worker extension ${extension.path} was refused: its tool-only extension view could not be built (${reason}). The grant was not widened; fix the launch profile's extensionToolGrants entry.`,
-		);
-	}
+	const pending = jiti.import(extensionPath, { default: true });
+	if (!(await runSettlesWithin(pending, Math.max(0, timeoutMs))))
+		throw new Error(`Extension module import timed out after ${timeoutMs}ms: ${extensionPath}`);
+	const factory = (await pending) as ExtensionFactory;
+	return typeof factory !== "function" ? undefined : factory;
 }
 
 export async function loadExtension(
@@ -280,17 +205,7 @@ export async function loadExtension(
 		}
 
 		const extension = createExtension(extensionPath, resolvedPath);
-		const api = createFactoryAPI(extension, runtime, cwd, eventBus, resolvedAgentDir, opts?.toolOnly);
-		const runtimeSnapshot = snapshotExtensionLoadRuntime(runtime, extension);
-		try {
-			await runExtensionFactory(factory, api, opts?.factoryTimeoutMs);
-		} catch (err) {
-			await disposeExtensionEventSubscriptions([extension]);
-			restoreExtensionLoadRuntime(runtime, extension, runtimeSnapshot);
-			runtime.refreshTools?.();
-			throw err;
-		}
-
+		await runExtensionFactory(factory, extension, runtime, cwd, eventBus, resolvedAgentDir, opts);
 		return { extension, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -346,7 +261,6 @@ function createLazyExtension(
 	const extension = createExtension(extensionPath, resolvedPath);
 	// Marked before the factory has run: a granted lazy tool's very first call already gets the restricted context.
 	if (toolOnly !== undefined) markToolOnlyExtension(extension, toolOnly);
-	let restoreLazyToolPlaceholders = (): void => {};
 	const load = async (): Promise<void> => {
 		if (isExtensionGenerationInactive(extension)) {
 			throw new Error(`Lazy extension generation is no longer active: ${extension.path}`);
@@ -359,51 +273,26 @@ function createLazyExtension(
 			if (!factory) {
 				throw new Error(`Extension does not export a valid factory function: ${extensionPath}`);
 			}
-			const api = createFactoryAPI(extension, runtime, cwd, eventBus, agentDir, toolOnly);
-			const runtimeSnapshot = snapshotExtensionLoadRuntime(runtime, extension);
-			try {
-				await runExtensionFactory(factory, api);
-			} catch (error) {
-				await disposeExtensionEventSubscriptions([extension], { deactivate: false });
-				restoreExtensionLoadRuntime(runtime, extension, runtimeSnapshot);
-				throw error;
-			}
-			if (extension.lazy) {
-				extension.lazy.loaded = true;
-				extension.lazy.loading = undefined;
-			}
+			await runExtensionFactory(factory, extension, runtime, cwd, eventBus, agentDir, { toolOnly });
+			if (extension.lazy) extension.lazy.loaded = true;
 		})();
 
 		if (extension.lazy) extension.lazy.loading = loading;
 		try {
 			await loading;
-		} catch (err) {
-			await disposeExtensionEventSubscriptions([extension], {
-				deactivate: err instanceof ExtensionFactoryTimeoutError,
-			});
-			extension.handlers.clear();
-			extension.messageRenderers.clear();
-			extension.commands.clear();
-			extension.flags.clear();
-			extension.shortcuts.clear();
-			extension.tools.clear();
-			restoreLazyToolPlaceholders();
+		} finally {
 			if (extension.lazy) extension.lazy.loading = undefined;
-			throw err;
 		}
 	};
 
 	extension.lazy = { loaded: false, load };
-	restoreLazyToolPlaceholders = () => {
-		for (const tool of lazyTools) {
-			const name = String(tool.name).trim();
-			extension.tools.set(name, {
-				definition: createLazyToolDefinition(extension, tool, load),
-				sourceInfo: extension.sourceInfo,
-			});
-		}
-	};
-	restoreLazyToolPlaceholders();
+	for (const tool of lazyTools) {
+		const name = String(tool.name).trim();
+		extension.tools.set(name, {
+			definition: createLazyToolDefinition(extension, tool, load),
+			sourceInfo: extension.sourceInfo,
+		});
+	}
 	return extension;
 }
 
@@ -629,10 +518,6 @@ function resolveExtensionEntries(dir: string): ExtensionLoadSpec[] | null {
  * No recursion beyond one level. Complex packages must use package.json manifest.
  */
 function discoverExtensionsInDir(dir: string): ExtensionLoadSpec[] {
-	if (!fs.existsSync(dir)) {
-		return [];
-	}
-
 	const discovered: ExtensionLoadSpec[] = [];
 
 	try {

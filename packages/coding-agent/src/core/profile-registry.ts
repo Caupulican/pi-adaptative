@@ -1,18 +1,16 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
-import type { ThinkingLevel } from "../kernel/index.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { mergeResourceProfileSettings } from "./resource-profile-blocks.ts";
-import type {
-	ModelRouterSettings,
-	ProfileDefinitionInput,
-	ResourceProfileKind,
-	ResourceProfileSettings,
-	Settings,
-} from "./settings/settings-schema.ts";
+import {
+	isRelativeProfilePath,
+	normalizeActiveResourceProfiles,
+	normalizeProfileDefinition,
+} from "./settings/settings-rules.ts";
+import type { ProfileDefinitionInput, ResourceProfileSettings, Settings } from "./settings/settings-schema.ts";
+import { RESOURCE_PROFILE_KINDS } from "./settings/settings-schema.ts";
 import { validateSkillName } from "./skills.ts";
-import { isValidThinkingLevel } from "./thinking-level.ts";
 import { isRecordObject } from "./util/value-guards.ts";
 
 export type ProfileSource =
@@ -25,15 +23,8 @@ export type ProfileSource =
 	| "embedded"
 	| "bundle";
 
-export interface NormalizedProfile {
+export interface NormalizedProfile extends ProfileDefinitionInput {
 	name: string;
-	description?: string;
-	model?: string;
-	thinking?: ThinkingLevel;
-	modelRouter?: ModelRouterSettings;
-	/** Situational identity injected into the system prompt while this profile is active (R6). */
-	soul?: string;
-	resources: ResourceProfileSettings;
 	source: ProfileSource;
 	sourcePath?: string;
 	baseDir?: string;
@@ -52,10 +43,10 @@ export interface ProfileRegistryOptions {
 	inlineResourceProfileDefinitions: Record<string, ProfileDefinitionInput>;
 	discoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings>;
 	profilesDir?: string;
-	externalResourceRoots?: string[];
+	external: ReturnType<typeof readExternalProfiles>;
+	names: string[];
+	cwd: string;
 }
-
-const RESOURCE_PROFILE_KINDS: ResourceProfileKind[] = ["extensions", "skills", "prompts", "themes", "agents", "tools"];
 
 /** Name of the built-in, always-available profile that enables every discovered resource. */
 export const ALL_ACTIVE_PROFILE_NAME = "all-active";
@@ -69,8 +60,7 @@ function buildAllActiveResources(): ResourceProfileSettings {
 }
 
 /**
- * The built-in "all-active" profile. Registered as the weakest candidate in
- * `collectCandidates()` so any user-defined profile of the same name overrides it.
+ * The built-in "all-active" profile. Registered as the weakest candidate in the registry so any user-defined profile of the same name overrides it.
  */
 export const ALL_ACTIVE_BUILTIN_PROFILE: NormalizedProfile = {
 	name: ALL_ACTIVE_PROFILE_NAME,
@@ -79,367 +69,148 @@ export const ALL_ACTIVE_BUILTIN_PROFILE: NormalizedProfile = {
 	source: "embedded",
 };
 
-interface ProfileCandidate {
-	profile: NormalizedProfile;
-	precedence: number;
-	order: number;
+function readProfileJson(path: string): unknown {
+	return statSync(path).isFile() ? JSON.parse(stripBom(readFileSync(path, "utf8"))) : undefined;
 }
 
-function asNonEmptyString(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
-function asStringArray(value: unknown): string[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	const strings = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-	return strings.length > 0 ? strings : undefined;
-}
-
-function shouldResolveAgainstBaseDir(pattern: string): boolean {
-	return pattern.startsWith("./") || pattern.startsWith("../");
-}
-
-function normalizePattern(pattern: string, baseDir: string | undefined): string {
-	const trimmed = pattern.trim();
-	if (!baseDir || !shouldResolveAgainstBaseDir(trimmed)) return trimmed;
-	return resolvePath(trimmed, baseDir, { trim: true });
-}
-
-function normalizeStringArray(value: unknown, baseDir: string | undefined): string[] | undefined {
-	const strings = asStringArray(value);
-	if (!strings) return undefined;
-	return strings.map((pattern) => normalizePattern(pattern, baseDir));
-}
-
-function normalizeResourceProfileSettings(value: unknown, baseDir: string | undefined): ResourceProfileSettings {
-	if (!isRecordObject(value)) {
-		throw new Error("resources must be an object");
-	}
-	const result: ResourceProfileSettings = {};
-	for (const kind of RESOURCE_PROFILE_KINDS) {
-		const filterValue = value[kind];
-		if (filterValue === undefined) continue;
-		if (!isRecordObject(filterValue)) {
-			throw new Error(`${kind} filter must be an object`);
-		}
-		const allow = normalizeStringArray(filterValue.allow, baseDir);
-		const block = normalizeStringArray(filterValue.block, baseDir);
-		result[kind] = { allow, block };
-	}
-	return result;
-}
-
-function validateProfileName(name: string): string[] {
-	return validateSkillName(name);
-}
-
-function normalizeThinking(value: unknown): ThinkingLevel | undefined {
-	const thinking = asNonEmptyString(value);
-	if (!thinking) return undefined;
-	if (!isValidThinkingLevel(thinking)) {
-		throw new Error(`thinking must be one of off, minimal, low, medium, high, xhigh, max, ultra`);
-	}
-	return thinking;
-}
-
-function normalizeModelRouterSettings(value: unknown): ModelRouterSettings | undefined {
-	if (!isRecordObject(value)) return undefined;
-	const settings: ModelRouterSettings = {};
-	for (const key of ["enabled", "fitnessGate"] as const) {
-		const candidate = value[key];
-		if (typeof candidate === "boolean") settings[key] = candidate;
-	}
-	for (const key of ["cheapModel", "mediumModel", "expensiveModel", "learningModel", "executorModel"] as const) {
-		const candidate = asNonEmptyString(value[key]);
-		if (candidate) settings[key] = candidate;
-	}
-	for (const key of ["cheapThinking", "mediumThinking", "expensiveThinking", "executorThinking"] as const) {
-		const candidate = asNonEmptyString(value[key]);
-		if (!candidate) continue;
-		if (!isValidThinkingLevel(candidate)) {
-			throw new Error(`${key} must be one of off, minimal, low, medium, high, xhigh, max, ultra`);
-		}
-		settings[key] = candidate;
-	}
-	return Object.keys(settings).length > 0 ? settings : undefined;
-}
-
-function normalizeWrapperProfile(options: {
-	value: unknown;
-	source: ProfileSource;
-	sourcePath?: string;
-	baseDir?: string;
-	fallbackName?: string;
-}): NormalizedProfile {
-	if (!isRecordObject(options.value)) {
-		throw new Error("profile JSON must be an object");
-	}
-	const name = asNonEmptyString(options.value.name) ?? options.fallbackName;
-	if (!name) {
-		throw new Error("profile name is required");
-	}
-	const nameErrors = validateProfileName(name);
-	if (nameErrors.length > 0) {
-		throw new Error(`invalid profile name "${name}": ${nameErrors.join(", ")}`);
-	}
-	const resources = normalizeResourceProfileSettings(options.value.resources ?? {}, options.baseDir);
-	const description = asNonEmptyString(options.value.description);
-	const model = asNonEmptyString(options.value.model);
-	const thinking = normalizeThinking(options.value.thinking);
-	const modelRouter = normalizeModelRouterSettings(options.value.modelRouter);
-	const soul = asNonEmptyString(options.value.soul);
-	return {
-		name,
-		description,
-		model,
-		thinking,
-		modelRouter,
-		soul,
-		resources,
-		source: options.source,
-		sourcePath: options.sourcePath,
-		baseDir: options.baseDir,
-	};
-}
-
-function normalizeSettingsProfiles(
-	settings: Settings,
-	source: ProfileSource,
-	baseDir?: string,
-	sourcePath?: string,
-): Array<Omit<NormalizedProfile, "source"> & { source?: ProfileSource }> {
-	const profiles: Array<Omit<NormalizedProfile, "source"> & { source?: ProfileSource }> = [];
-	for (const [name, definition] of Object.entries(settings.resourceProfiles ?? {})) {
-		const nameErrors = validateProfileName(name);
-		if (nameErrors.length > 0) continue;
-		if (isRecordObject(definition) && Object.hasOwn(definition, "resources")) {
-			profiles.push(
-				normalizeWrapperProfile({
-					value: { ...definition, name },
-					source,
-					sourcePath,
-					baseDir,
-					fallbackName: name,
-				}),
-			);
-			continue;
-		}
-		profiles.push({
-			name,
-			resources: mergeResourceProfileSettings(undefined, definition as ResourceProfileSettings),
-			sourcePath,
-			baseDir,
-		});
-	}
-	return profiles.map((profile) => ({ ...profile, source }));
-}
-
-function normalizeInlineDefinitions(
-	definitions: Record<string, ProfileDefinitionInput>,
-	source: ProfileSource,
-): NormalizedProfile[] {
-	const profiles: NormalizedProfile[] = [];
-	for (const [name, definition] of Object.entries(definitions)) {
+/** Read only roots admitted by the settings manager. One file supplies both selection and definitions. */
+export function readExternalProfiles(roots: string[]) {
+	const active = new Set<string>();
+	const sources = roots.map((root) => {
+		const sourcePath = join(root, "settings.json");
 		try {
-			profiles.push(
-				normalizeWrapperProfile({
-					value: { ...definition, name },
-					source,
-					fallbackName: name,
-				}),
-			);
+			const settings = readProfileJson(sourcePath) as Settings | undefined;
+			if (settings) {
+				for (const name of normalizeActiveResourceProfiles(settings)) active.add(name);
+				return { root, sourcePath, settings };
+			}
 		} catch {
-			// Inline names/definitions are validated at the SettingsManager API boundary.
+			/* External settings are optional. Independent profile files remain available. */
+		}
+		return { root, sourcePath, settings: undefined };
+	});
+	return { sources, names: [...active] };
+}
+
+function normalizeWrapperProfile(
+	value: unknown,
+	source: ProfileSource,
+	fallbackName: string,
+	sourcePath?: string,
+): NormalizedProfile {
+	const baseDir = sourcePath ? dirname(sourcePath) : undefined;
+	const definition = normalizeProfileDefinition(value, fallbackName, "resourceProfile", baseDir);
+	const errors = validateSkillName(definition.name);
+	if (errors.length) throw new Error(`invalid profile name "${definition.name}": ${errors.join(", ")}`);
+	return { ...definition, source, sourcePath, baseDir };
+}
+
+function settingsProfiles(
+	definitions: Settings["resourceProfiles"],
+	source: ProfileSource,
+	sourcePath?: string,
+): NormalizedProfile[] {
+	const profiles: NormalizedProfile[] = [];
+	for (const [name, definition] of Object.entries(definitions ?? {})) {
+		if (validateSkillName(name).length) continue;
+		if (source !== "embedded" && isRecordObject(definition) && Object.hasOwn(definition, "resources")) {
+			profiles.push(normalizeWrapperProfile({ ...definition, name }, source, name, sourcePath));
+		} else {
+			profiles.push({
+				name,
+				resources: mergeResourceProfileSettings(undefined, definition as ResourceProfileSettings),
+				source,
+				sourcePath,
+				baseDir: sourcePath ? dirname(sourcePath) : undefined,
+			});
 		}
 	}
 	return profiles;
 }
 
-function loadSettingsFileProfiles(sourcePath: string, source: ProfileSource): NormalizedProfile[] {
-	try {
-		const stats = statSync(sourcePath);
-		if (!stats.isFile()) return [];
-		const parsed = JSON.parse(stripBom(readFileSync(sourcePath, "utf-8"))) as Settings;
-		return normalizeSettingsProfiles(parsed, source, dirname(resolve(sourcePath)), resolve(sourcePath)).map(
-			(profile) => ({
-				...profile,
-				source,
-			}),
-		);
-	} catch {
-		return [];
-	}
-}
-
-function normalizeDefinitions(
-	definitions: Record<string, ResourceProfileSettings>,
-	source: ProfileSource,
-): NormalizedProfile[] {
-	const profiles: NormalizedProfile[] = [];
-	for (const [name, resources] of Object.entries(definitions)) {
-		const nameErrors = validateProfileName(name);
-		if (nameErrors.length > 0) continue;
-		profiles.push({ name, resources: mergeResourceProfileSettings(undefined, resources), source });
-	}
-	return profiles;
-}
-
+/** One settings refresh owns one registry. Diagnostics, active references and listings see the same files. */
 export class ProfileRegistry {
-	private options: ProfileRegistryOptions;
-	private diagnostics: ProfileRegistryDiagnostic[] = [];
+	readonly active: readonly { ref: string; profile: NormalizedProfile | undefined }[];
+	private readonly diagnostics: ProfileRegistryDiagnostic[] = [];
+	private readonly winners = new Map<string, NormalizedProfile>();
+	private readonly files = new Map<string, NormalizedProfile | undefined>();
 
 	constructor(options: ProfileRegistryOptions) {
-		this.options = options;
+		// Read strongest to weakest. Within a layer the first root and then the first sorted filename win.
+		const add = (profile: NormalizedProfile) => {
+			if (!this.winners.has(profile.name)) this.winners.set(profile.name, profile);
+		};
+		for (const [name, definition] of Object.entries(options.inlineResourceProfileDefinitions)) {
+			try {
+				add(normalizeWrapperProfile({ ...definition, name }, "inline", name));
+			} catch {
+				/* Inline definitions are validated by SettingsManager. */
+			}
+		}
+		settingsProfiles(options.directoryProfileSettings.resourceProfiles, "directory-overlay").forEach(add);
+		settingsProfiles(options.projectSettings.resourceProfiles, "project-settings").forEach(add);
+		const dirs = options.external.sources.map(({ root }) => join(root, "profiles"));
+		if (options.profilesDir) dirs.unshift(options.profilesDir);
+		for (const dir of dirs) {
+			if (!existsSync(dir)) continue;
+			try {
+				for (const entry of readdirSync(dir)
+					.filter((name) => name.endsWith(".json"))
+					.sort()) {
+					const profile = this.loadProfileFile(join(dir, entry));
+					if (profile) add(profile);
+				}
+			} catch (error) {
+				this.diagnostics.push({ source: "profile-file", path: dir, message: String(error) });
+			}
+		}
+		for (const { settings, sourcePath } of options.external.sources) {
+			if (!settings) continue;
+			try {
+				settingsProfiles(settings.resourceProfiles, "external-settings", resolve(sourcePath)).forEach(add);
+			} catch {
+				/* Ignore malformed external definitions as a set, preserving unresolved selections. */
+			}
+		}
+		settingsProfiles(options.globalSettings.resourceProfiles, "global-settings").forEach(add);
+		settingsProfiles(options.discoveredResourceProfileDefinitions, "embedded").forEach(add);
+		add(ALL_ACTIVE_BUILTIN_PROFILE);
+		// Unresolved entries still withhold the authority of an active profile.
+		this.active = options.names.map((ref) => ({ ref, profile: this.resolveProfileRef(ref, options.cwd) }));
 	}
 
 	listDiagnostics(): ProfileRegistryDiagnostic[] {
-		this.collectCandidates();
 		return [...this.diagnostics];
 	}
-
 	listProfiles(): NormalizedProfile[] {
-		const candidates = this.collectCandidates();
-		const winners = new Map<string, ProfileCandidate>();
-		for (const candidate of candidates) {
-			const existing = winners.get(candidate.profile.name);
-			if (
-				!existing ||
-				candidate.precedence < existing.precedence ||
-				(candidate.precedence === existing.precedence && candidate.order < existing.order)
-			) {
-				winners.set(candidate.profile.name, candidate);
-			}
-		}
-		return Array.from(winners.values())
-			.sort((a, b) => a.profile.name.localeCompare(b.profile.name))
-			.map((candidate) => candidate.profile);
+		return [...this.winners.values()].sort((a, b) => a.name.localeCompare(b.name));
 	}
-
 	getProfile(name: string): NormalizedProfile | undefined {
-		const trimmed = name.trim();
-		if (!trimmed) return undefined;
-		return this.listProfiles().find((profile) => profile.name === trimmed);
+		return this.winners.get(name.trim());
 	}
-
 	resolveProfileRef(ref: string, fromDir: string): NormalizedProfile | undefined {
 		const trimmed = ref.trim();
-		if (!trimmed) return undefined;
-		if (trimmed.startsWith("./") || trimmed.startsWith("../")) {
-			const sourcePath = resolvePath(trimmed, fromDir, { trim: true });
-			return this.loadProfileFile(sourcePath, "profile-file", 0)?.profile;
-		}
-		return this.getProfile(trimmed);
+		return isRelativeProfilePath(trimmed)
+			? this.loadProfileFile(resolvePath(trimmed, fromDir, { trim: true }))
+			: this.getProfile(trimmed);
 	}
 
-	private collectCandidates(): ProfileCandidate[] {
-		this.diagnostics = [];
-		const candidates: ProfileCandidate[] = [];
-		let order = 0;
-		const add = (profile: NormalizedProfile, precedence: number): void => {
-			candidates.push({ profile, precedence, order: order++ });
-		};
-
-		for (const profile of normalizeInlineDefinitions(this.options.inlineResourceProfileDefinitions, "inline")) {
-			add(profile, 1);
-		}
-		for (const profile of normalizeSettingsProfiles(this.options.directoryProfileSettings, "directory-overlay")) {
-			add({ ...profile, source: "directory-overlay" }, 2);
-		}
-		for (const profile of normalizeSettingsProfiles(this.options.projectSettings, "project-settings")) {
-			add({ ...profile, source: "project-settings" }, 3);
-		}
-		for (const profile of this.loadProfileFiles()) {
-			add(profile.profile, profile.precedence);
-		}
-		for (const profile of this.loadExternalSettingsProfiles()) {
-			add(profile, 4.2);
-		}
-		for (const profile of normalizeSettingsProfiles(this.options.globalSettings, "global-settings")) {
-			add({ ...profile, source: "global-settings" }, 5);
-		}
-		for (const profile of normalizeDefinitions(this.options.discoveredResourceProfileDefinitions, "embedded")) {
-			add(profile, 6);
-		}
-		add(ALL_ACTIVE_BUILTIN_PROFILE, 7);
-
-		return candidates;
-	}
-
-	private loadProfileFiles(): ProfileCandidate[] {
-		const candidates: ProfileCandidate[] = [];
-		let order = 0;
-
-		const profilesDir = this.options.profilesDir;
-		if (profilesDir && existsSync(profilesDir)) {
-			try {
-				const entries = readdirSync(profilesDir)
-					.filter((entry) => entry.endsWith(".json"))
-					.sort();
-				for (const entry of entries) {
-					const sourcePath = join(profilesDir, entry);
-					const loaded = this.loadProfileFile(sourcePath, "profile-file", order++);
-					if (loaded) {
-						candidates.push({ ...loaded, precedence: 4 });
-					}
-				}
-			} catch (error) {
-				this.diagnostics.push({ source: "profile-file", path: profilesDir, message: String(error) });
-			}
-		}
-
-		const externalRoots = this.options.externalResourceRoots ?? [];
-		for (const root of externalRoots) {
-			const extProfilesDir = join(root, "profiles");
-			if (existsSync(extProfilesDir)) {
-				try {
-					const entries = readdirSync(extProfilesDir)
-						.filter((entry) => entry.endsWith(".json"))
-						.sort();
-					for (const entry of entries) {
-						const sourcePath = join(extProfilesDir, entry);
-						const loaded = this.loadProfileFile(sourcePath, "profile-file", order++);
-						if (loaded) {
-							candidates.push({ ...loaded, precedence: 4.1 });
-						}
-					}
-				} catch (error) {
-					this.diagnostics.push({ source: "profile-file", path: extProfilesDir, message: String(error) });
-				}
-			}
-		}
-
-		return candidates;
-	}
-
-	private loadExternalSettingsProfiles(): NormalizedProfile[] {
-		const profiles: NormalizedProfile[] = [];
-		for (const root of this.options.externalResourceRoots ?? []) {
-			profiles.push(...loadSettingsFileProfiles(join(root, "settings.json"), "external-settings"));
-		}
-		return profiles;
-	}
-
-	private loadProfileFile(sourcePath: string, source: ProfileSource, order: number): ProfileCandidate | undefined {
+	private loadProfileFile(path: string): NormalizedProfile | undefined {
+		const sourcePath = resolve(path);
+		if (this.files.has(sourcePath)) return this.files.get(sourcePath);
+		let profile: NormalizedProfile | undefined;
 		try {
-			const stats = statSync(sourcePath);
-			if (!stats.isFile()) return undefined;
-			const parsed = JSON.parse(stripBom(readFileSync(sourcePath, "utf-8")));
-			const fallbackName = basename(sourcePath, ".json");
-			return {
-				profile: normalizeWrapperProfile({
-					value: parsed,
-					source,
-					sourcePath: resolve(sourcePath),
-					baseDir: dirname(resolve(sourcePath)),
-					fallbackName,
-				}),
-				precedence: 0,
-				order,
-			};
+			const value = readProfileJson(sourcePath);
+			if (value !== undefined)
+				profile = normalizeWrapperProfile(value, "profile-file", basename(path, ".json"), sourcePath);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			this.diagnostics.push({ source, path: sourcePath, message });
-			return undefined;
+			this.diagnostics.push({
+				source: "profile-file",
+				path,
+				message: error instanceof Error ? error.message : String(error),
+			});
 		}
+		this.files.set(sourcePath, profile);
+		return profile;
 	}
 }

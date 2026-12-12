@@ -7,8 +7,13 @@ import {
 	MAX_GOAL_EVENT_HISTORY,
 } from "../src/core/goals/goal-state.ts";
 import { goalSourcePosition } from "../src/core/goals/session-goal-correction.ts";
-import { GOAL_STATE_CUSTOM_TYPE, getLatestGoalStateSnapshot } from "../src/core/goals/session-goal-state.ts";
+import {
+	GOAL_STATE_CUSTOM_TYPE,
+	getLatestGoalStateSnapshot,
+	hasRecordedGoalEvidence,
+} from "../src/core/goals/session-goal-state.ts";
 import { assertExtensionCustomType } from "../src/core/turn-origin.ts";
+import { currentWorkUnit } from "../src/core/work-units.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { GOAL_OWNER_CORRECTION_CUSTOM_TYPE } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
@@ -22,6 +27,59 @@ function oldCheckpoint(state: GoalState) {
 }
 
 describe("retained owner decisions", () => {
+	it("borrows journal entries during replay and publishes a separate frozen snapshot", () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+		const state = structuredClone(createGoalState({ goalId: "history", userGoal: "Review plan", now: before }));
+		manager.appendCustomEntry(GOAL_STATE_CUSTOM_TYPE, { version: 1, state, opensWorkUnit: true });
+		expect(currentWorkUnit(manager, state.goalId)).toBeUndefined();
+		const events = [{ type: "pause_goal", now: after }];
+		manager.appendCustomEntry(GOAL_STATE_CUSTOM_TYPE, {
+			version: 2,
+			kind: "events",
+			goalId: state.goalId,
+			baseRevision: state.revision ?? 0,
+			events,
+		});
+		const published = getLatestGoalStateSnapshot(manager)!;
+		expect(published.status).toBe("paused");
+		expect(Object.isFrozen(published.events)).toBe(true);
+		expect(Object.isFrozen(state.events)).toBe(false);
+		expect(Object.isFrozen(events[0])).toBe(false);
+		expect(state.status).toBe("active");
+		events[0]!.now = before;
+		expect(published.events.at(-1)?.now).toBe(after);
+		manager.appendCustomEntry(GOAL_STATE_CUSTOM_TYPE, { version: 2, kind: "checkpoint", state, opensWorkUnit: true });
+		expect(currentWorkUnit(manager, state.goalId)?.record.goalId).toBe(state.goalId);
+	});
+
+	it("keeps legacy receipt lookup within one lifetime and refuses malformed event batches", () => {
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+		const first = createGoalState({ goalId: "history", userGoal: "Prepare deployment", now: before });
+		const checkpoint = oldCheckpoint(
+			applyGoalEvent(first, {
+				type: "add_evidence",
+				id: "receipt",
+				kind: "finding",
+				summary: "Archived report",
+				now: before,
+			}),
+		);
+		manager.appendCustomEntry(GOAL_STATE_CUSTOM_TYPE, { version: 1, state: checkpoint });
+		expect(hasRecordedGoalEvidence(manager, first, "receipt")).toBe(true);
+		const next = createGoalState({ goalId: first.goalId, userGoal: "Replace deployment", now: after });
+		manager.appendCustomEntry(GOAL_STATE_CUSTOM_TYPE, { version: 2, kind: "checkpoint", state: next });
+		expect(hasRecordedGoalEvidence(manager, next, "receipt")).toBe(false);
+		manager.appendCustomEntry(GOAL_STATE_CUSTOM_TYPE, {
+			version: 2,
+			kind: "events",
+			goalId: next.goalId,
+			baseRevision: next.revision ?? 0,
+			events: [{}],
+		});
+		expect(getLatestGoalStateSnapshot(manager)).toBeUndefined();
+		expect(() => hasRecordedGoalEvidence(manager, next, "receipt")).toThrow(/malformed goal history/);
+	});
+
 	it.each(["owner", "system"] as const)(
 		"orders a delayed stop against a %s resume beyond the event window",
 		(source) => {

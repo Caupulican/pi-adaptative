@@ -8,7 +8,7 @@
  * inert-extension warnings and profile-denied-extension count; everything else is read through deps.
  */
 
-import type { Api, Model } from "@caupulican/pi-ai";
+import { type Api, type Model, resolveModelThinkingLevel } from "@caupulican/pi-ai";
 import type { Agent, ThinkingLevel } from "../kernel/index.ts";
 import {
 	type ExtensionImportAuthority,
@@ -18,10 +18,10 @@ import {
 import type { Extension } from "./extensions/index.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import { findInitialModel, resolveProfileModelSettings } from "./model-resolver.ts";
-import type { ProfileRegistry } from "./profile-registry.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { matchesResourceProfilePattern } from "./settings/settings-rules.ts";
 import type { ResourceProfileFilterSettings, ResourceProfileKind } from "./settings/settings-schema.ts";
+import type { SettingsManager } from "./settings-manager.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ProfileFilterControllerSettingsSource {
@@ -29,7 +29,7 @@ export interface ProfileFilterControllerSettingsSource {
 	getDefaultModel(): string | undefined;
 	getDefaultProvider(): string | undefined;
 	getDefaultThinkingLevel(): ThinkingLevel | undefined;
-	getProfileRegistry(): ProfileRegistry;
+	resolveActiveResourceProfiles: SettingsManager["resolveActiveResourceProfiles"];
 	getResourceProfileFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings>;
 	hasExplicitActiveResourceProfileSelection(): boolean;
 	isResourceAllowedByProfile(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
@@ -237,16 +237,11 @@ export class ProfileFilterController {
 	async reapplyActiveProfileModelSettings(assertCurrent?: () => void): Promise<void> {
 		if (this.deps.isExplicitModel() && this.deps.isExplicitThinking()) return;
 		const settingsManager = this.deps.getSettingsManager();
-		const activeProfileNames = settingsManager.getActiveResourceProfileNames();
-		const profileSettings =
-			activeProfileNames.length > 0
-				? resolveProfileModelSettings({
-						activeProfileNames,
-						registry: settingsManager.getProfileRegistry(),
-						modelRegistry: this.deps.getModelRegistry(),
-						cwd: this.deps.getCwd(),
-					})
-				: {};
+		const profileSettings = resolveProfileModelSettings(
+			settingsManager,
+			this.deps.getModelRegistry(),
+			this.deps.getCwd(),
+		);
 		if (profileSettings.error) {
 			throw new Error(`Profile model resolution error: ${profileSettings.error}`);
 		}
@@ -254,20 +249,11 @@ export class ProfileFilterController {
 			!this.deps.isExplicitModel() && this._profileControlledModel && !profileSettings.model;
 		const mustRestoreBaseThinking =
 			!this.deps.isExplicitThinking() && this._profileControlledThinking && !profileSettings.thinkingLevel;
-		const baseSelection =
-			mustRestoreBaseModel || mustRestoreBaseThinking
-				? await findInitialModel({
-						scopedModels: [],
-						isContinuing: true,
-						defaultProvider: settingsManager.getDefaultProvider(),
-						defaultModelId: settingsManager.getDefaultModel(),
-						defaultThinkingLevel: settingsManager.getDefaultThinkingLevel(),
-						modelRegistry: this.deps.getModelRegistry(),
-					})
-				: undefined;
+		const nextModel = mustRestoreBaseModel
+			? findInitialModel(settingsManager, this.deps.getModelRegistry()).model
+			: profileSettings.model;
 		assertCurrent?.();
 		let modelChanged = false;
-		const nextModel = profileSettings.model ?? (mustRestoreBaseModel ? baseSelection?.model : undefined);
 		if (!this.deps.isExplicitModel() && nextModel) {
 			const current = this.deps.getAgent().state.model;
 			const next = nextModel;
@@ -284,8 +270,12 @@ export class ProfileFilterController {
 		this._profileControlledModel = !this.deps.isExplicitModel() && Boolean(profileSettings.model);
 		if (!this.deps.isExplicitThinking() && profileSettings.thinkingLevel) {
 			this.deps.setThinkingLevel(profileSettings.thinkingLevel, assertCurrent);
-		} else if (mustRestoreBaseThinking && baseSelection) {
-			this.deps.setThinkingLevel(baseSelection.thinkingLevel, assertCurrent);
+		} else if (mustRestoreBaseThinking) {
+			const active = this.deps.getAgent().state.model;
+			this.deps.setThinkingLevel(
+				active ? resolveModelThinkingLevel(active, settingsManager.getDefaultThinkingLevel()) : "off",
+				assertCurrent,
+			);
 		} else if (modelChanged) {
 			// A model-only situation switch still has to clamp the inherited/explicit level. This
 			// prevents Sol/Terra Ultra from leaking into Luna or another model that stops at Max.

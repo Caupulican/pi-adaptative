@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { sha256Hex, sha256Json } from "../kernel/utils/sha256.ts";
 import { captureWorkerReceiptOrigin } from "./delegation/worker-receipt-origin.ts";
 import { englishText, type InterfaceText, interfaceText } from "./language/interface-text.ts";
 import type { ParentInputDelivery, ParentInputReceipt } from "./parent-input-delivery.ts";
@@ -185,9 +185,7 @@ export function harnessNoticeDeliveryId(
 	reason: string,
 	generation: number,
 ): string {
-	return `${HARNESS_NOTICE_CUSTOM_TYPE}:${createHash("sha256")
-		.update(JSON.stringify([sessionId, kind, reason, generation]))
-		.digest("hex")}`;
+	return `${HARNESS_NOTICE_CUSTOM_TYPE}:${sha256Json([sessionId, kind, reason, generation])}`;
 }
 
 /**
@@ -231,7 +229,7 @@ function harnessNoticeMessage(input: {
 			? []
 			: [
 					wrapUntrustedText(input.evidence, `harness-notice:${input.kind}`, {
-						nonce: createHash("sha256").update(input.deliveryId).digest("hex").slice(0, 32),
+						nonce: sha256Hex(input.deliveryId).slice(0, 32),
 					}),
 				];
 	return {
@@ -325,7 +323,7 @@ export class HarnessNoticeController {
 	private readonly kinds = new Map<string, KindState>();
 	/** Unsaved notices per kind, or per kind and scope, oldest first. */
 	private readonly pending = new Map<string, PendingNotice>();
-	private readonly inFlight = new Set<string>();
+	private readonly inFlight = new Map<string, PendingNotice>();
 	private readonly retryTimers = new Map<
 		string,
 		{ readonly notice: PendingNotice; readonly timer: ReturnType<typeof setTimeout> }
@@ -497,8 +495,10 @@ export class HarnessNoticeController {
 		}
 		const deliveryId = harnessNoticeDeliveryId(sessionId, kind, reason, generation);
 		state.covered = reason;
-		let notice = this.pending.get(key);
-		if (notice?.deliveryId !== deliveryId) {
+		// A → B → A can return to the same delivery before its first save settles.
+		const pending = this.pending.get(key);
+		let notice = pending ?? this.inFlight.get(deliveryId);
+		if (notice?.deliveryId !== deliveryId || notice.key !== key) {
 			const message = harnessNoticeMessage({
 				kind,
 				deliveryId,
@@ -510,7 +510,7 @@ export class HarnessNoticeController {
 					observation.evidence === undefined ? undefined : boundedRedactedNoticeEvidence(observation.evidence),
 				...(observation.audience ? { audience: observation.audience } : {}),
 			});
-			const payloadDigest = createHash("sha256").update(JSON.stringify(message)).digest("hex");
+			const payloadDigest = sha256Json(message);
 			const ownerLine = ownerHeadline ?? text;
 			notice = {
 				sessionId,
@@ -525,8 +525,8 @@ export class HarnessNoticeController {
 				contentions: 0,
 				lost: [],
 			};
-			this.keep(notice);
 		}
+		if (pending !== notice) this.keep(notice);
 		if (onLost) notice.lost.push(onLost);
 		this.save(notice);
 		return true;
@@ -548,10 +548,7 @@ export class HarnessNoticeController {
 				? [...this.pending.values()].find((waiting) => !this.inFlight.has(waiting.deliveryId))
 				: undefined;
 		if (oldest) {
-			this.clearRetryTimer(oldest);
-			this.pending.delete(oldest.key);
-			this.reopen(oldest);
-			this.lose(oldest);
+			this.discard(oldest);
 			this.report(oldest.kind, `${MAX_PENDING_NOTICES} newer notices wait to be saved`, "it is dropped");
 		}
 		this.pending.set(notice.key, notice);
@@ -582,8 +579,9 @@ export class HarnessNoticeController {
 		this.retryTimers.delete(notice.key);
 	}
 
-	private scheduleRetryTimer(notice: PendingNotice, delayMs: number): void {
+	private scheduleRetryTimer(notice: PendingNotice, attempt: number): void {
 		this.clearRetryTimer(notice);
+		const delayMs = Math.min(MAX_NOTICE_RETRY_DELAY_MS, 50 * 2 ** (attempt - 1));
 		const timer = setTimeout(() => {
 			if (this.retryTimers.get(notice.key)?.notice === notice) {
 				this.retryTimers.delete(notice.key);
@@ -621,43 +619,44 @@ export class HarnessNoticeController {
 			});
 	}
 
-	/** A dropped notice whose state is still observed leaves its episode open: the capability's next signal retries it. */
-	private reopen(notice: PendingNotice): void {
-		const state = this.kinds.get(notice.key);
+	/** Only the current episode may reopen on loss. A late save can belong to a superseded session or notice. */
+	private discard(notice: PendingNotice): void {
+		const state = this.pending.get(notice.key) === notice ? this.kinds.get(notice.key) : undefined;
+		this.drop(notice);
 		if (state?.covered === notice.reason && state.observed === notice.reason) {
 			state.covered = undefined;
 			state.unsaved = true;
 		}
+		this.lose(notice);
 	}
 
-	private handleSaveFailure(notice: PendingNotice, error: unknown): void {
+	private handleSaveFailure(notice: PendingNotice, error: unknown, contended = false): void {
 		if (this.closed) {
 			this.lose(notice);
 			return;
 		}
 		// The attempt's own foreground release notifies synchronously while the reason is still covered, so that
 		// echo starts nothing; a branch navigation during a busy turn is the usual cause of a failed save.
-		notice.failures++;
+		const attempt = contended ? ++notice.contentions : ++notice.failures;
 		const current = this.pending.get(notice.key) === notice;
-		const retried = current && notice.failures < MAX_NOTICE_SAVE_ATTEMPTS;
-		const ownerLineRetry = retried && this.deps.destination?.kind === "owner-line";
-		if (!retried) {
-			this.drop(notice);
-			this.reopen(notice);
-			this.lose(notice);
-		} else if (ownerLineRetry) {
-			this.scheduleRetryTimer(notice, Math.min(MAX_NOTICE_RETRY_DELAY_MS, 50 * 2 ** (notice.failures - 1)));
+		if (current && attempt < (contended ? MAX_NOTICE_CONTENTION_RETRIES : MAX_NOTICE_SAVE_ATTEMPTS)) {
+			const backoff = contended || this.deps.destination?.kind === "owner-line";
+			if (backoff) this.scheduleRetryTimer(notice, attempt);
+			if (!contended)
+				this.report(
+					notice.kind,
+					error,
+					backoff ? "it is retried after a short backoff" : "it is retried with the session's next saved entry",
+				);
+			return;
 		}
+		this.discard(notice);
 		this.report(
 			notice.kind,
 			error,
-			retried
-				? ownerLineRetry
-					? "it is retried after a short backoff"
-					: "it is retried with the session's next saved entry"
-				: current
-					? `it is dropped after ${notice.failures} failed saves`
-					: "a newer state replaced it",
+			current
+				? `it is dropped after ${attempt} ${contended ? "contended attempts" : "failed saves"}`
+				: "a newer state replaced it",
 		);
 	}
 
@@ -684,7 +683,7 @@ export class HarnessNoticeController {
 			this.handleSaveFailure(notice, error);
 			return;
 		}
-		this.inFlight.add(notice.deliveryId);
+		this.inFlight.set(notice.deliveryId, notice);
 		void Promise.resolve()
 			.then<boolean | "retry">(async () => {
 				// A closed runtime or a switched session has no owner left for this episode.
@@ -714,31 +713,11 @@ export class HarnessNoticeController {
 							this.lose(notice);
 							return;
 						}
-						notice.contentions++;
-						const current = this.pending.get(notice.key) === notice;
-						if (current && notice.contentions < MAX_NOTICE_CONTENTION_RETRIES) {
-							this.scheduleRetryTimer(
-								notice,
-								Math.min(MAX_NOTICE_RETRY_DELAY_MS, 50 * 2 ** (notice.contentions - 1)),
-							);
-							return;
-						}
-						this.drop(notice);
-						this.reopen(notice);
-						this.lose(notice);
-						this.report(
-							notice.kind,
-							"notice store remained contended",
-							current
-								? `it is dropped after ${notice.contentions} contended attempts`
-								: "a newer state replaced it",
-						);
+						this.handleSaveFailure(notice, "notice store remained contended", true);
 						return;
 					}
-					this.drop(notice);
-					if (outcome) return;
-					this.reopen(notice);
-					this.lose(notice);
+					if (outcome) this.drop(notice);
+					else this.discard(notice);
 				},
 				(error: unknown) => {
 					this.inFlight.delete(notice.deliveryId);

@@ -1,16 +1,18 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Message } from "@caupulican/pi-ai";
 import { AssistantMessageEventStream, createEmptyUsage } from "@caupulican/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runToolkitHit } from "../src/core/agent-session-composition.ts";
 import type { PromptOptions } from "../src/core/agent-session-contracts.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ModelRouterController } from "../src/core/model-router-controller.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import type { Agent } from "../src/kernel/agent.ts";
 import { ownerInputIdOf } from "../src/kernel/owner-input-stamp.ts";
 import {
 	captureSessionAppendIdentity,
@@ -20,7 +22,28 @@ import {
 } from "../src/kernel/session/session-append-receipt.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import type { AgentMessage } from "../src/kernel/types.ts";
 import { QueuedMessageController, type QueuedMessageHost } from "../src/modes/interactive/queued-message-controller.ts";
+
+// Exercise the synchronous custody contract with an explicit tool consumer. Ordinary
+// prompts go straight to foreground recovery and cannot select a script from owner text.
+async function runToolkitHit(
+	deps: { agent: Agent; persistMessage(message: Message): void },
+	script: string,
+	messages: readonly AgentMessage[],
+	signal?: AbortSignal,
+	onDispatched?: () => void,
+) {
+	const tool = deps.agent.state.tools.find((candidate) => candidate.name === "run_toolkit_script");
+	if (!tool) return;
+	for (const message of messages) {
+		if (message.role !== "user") continue;
+		deps.agent.appendMessage(message);
+		deps.persistMessage(message);
+	}
+	onDispatched?.();
+	await tool.execute("synthetic-toolkit", { script }, signal);
+}
 
 function createQueuedHost(
 	promptImpl: (
@@ -105,6 +128,18 @@ function createQueuedHost(
 
 describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer dispatch", () => {
 	afterEach(() => vi.unstubAllGlobals());
+
+	it("restores pasted ranges once when notification fails after a nondispatched send", async () => {
+		const { controller, host } = createQueuedHost(async () => {});
+		host.editor.getExpandedText = () => "draft";
+		host.editor.getPastedRanges = () => [{ start: 0, end: 5 }];
+		const set = vi.spyOn(host.editor, "setText");
+		host.showStatus = () => {
+			throw new Error("notification failed");
+		};
+		await controller.sendQueuedMessagesNow();
+		expect(set).toHaveBeenCalledExactlyOnceWith("steer me\n\ndraft", [{ start: 10, end: 15 }]);
+	});
 
 	it("passes streamingBehavior: 'steer' and skips editor restore when onDispatched fires", async () => {
 		const fixture = createQueuedHost(async (_text, options) => {
@@ -225,8 +260,6 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 			persistMessage: (message: unknown) => {
 				persisted.push(message);
 			},
-			bash: { recordBashResult: vi.fn() },
-			emit: vi.fn(),
 		};
 
 		const fixture = createQueuedHost(async (text, options) => {
@@ -260,8 +293,6 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 			persistMessage: () => {
 				throw new Error("disk full before persistence");
 			},
-			bash: { recordBashResult: vi.fn() },
-			emit: vi.fn(),
 		};
 		const failFixture = createQueuedHost(async (text, options) => {
 			options?.preflightResult?.(true);
@@ -389,7 +420,7 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 		}
 	});
 
-	it("drives real synchronous toolkit route for Send Now custody (pre-commit restore, committed/uncertain no-restore, single-shot onDispatched)", async () => {
+	it("drives synchronous and ordinary consumers through Send Now custody (pre-commit restore, committed/uncertain no-restore, single-shot onDispatched)", async () => {
 		// Unit custody check for onUncertain callback on QueuedMessageController:
 		const uncertainFixture = createQueuedHost(async (_text, options) => {
 			options?.onUncertain?.();
@@ -399,8 +430,7 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 		expect(uncertainFixture.getEditorText()).toBe("");
 		expect(uncertainFixture.errors).toEqual(["Session write outcome is unknown"]);
 
-		// Real synchronous toolkit route: ModelRouterController -> PromptSubmissionController -> dispatchToolkitHit
-		// -> runToolkitHit -> ForegroundLifecycleAdapter.appendMessage -> synchronous SessionManager.appendMessageBatchWithReceipt.
+		// Both consumers use the production lease, owner stamp and foreground append receipts.
 		const root = mkdtempSync(join(tmpdir(), "pi-send-now-custody-"));
 		const agentDir = join(root, "agent");
 		const authStorage = AuthStorage.inMemory({
@@ -461,30 +491,47 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 			],
 		});
 		session.setActiveToolsByName(["run_toolkit_script"]);
-		const routeSpy = vi
-			.spyOn(ModelRouterController.prototype, "routeOwnerMessage")
-			.mockImplementation(async () =>
-				appendMode === "pre_commit_ordinary" || appendMode === "ordinary_happy"
-					? ({ kind: "direct" } as never)
-					: ({ kind: "toolkit", scriptName: "deploy" } as never),
-			);
-
 		let appendMode:
 			| "pre_commit_error"
 			| "pre_commit_ordinary"
 			| "ordinary_happy"
+			| "ordinary_committed_error"
+			| "ordinary_uncertain"
 			| "committed_error"
 			| "uncertain"
 			| "happy" = "pre_commit_error";
-		const originalAppend = sessionManager.appendMessageBatchWithReceipt.bind(sessionManager);
-		const appendSpy = vi.spyOn(sessionManager, "appendMessageBatchWithReceipt").mockImplementation((args, finish) => {
-			const [entries, onReceipt, attempt] = args;
-			const isUserTurnPersist = entries.some((entry) => entry.kind === "message" && entry.message.role === "user");
-			if (!isUserTurnPersist) return originalAppend(args, finish);
-			if (appendMode === "pre_commit_error") {
-				throw new Error("disk full before commit");
+		const router = vi.spyOn(ModelRouterController.prototype, "runRoutedTurn");
+		const recovery = session["_foregroundRecovery"];
+		const ordinary = recovery.runAgentPrompt.bind(recovery);
+		const consumer = vi.spyOn(recovery, "runAgentPrompt").mockImplementation(async (...args) => {
+			if (appendMode.includes("ordinary")) return ordinary(...args);
+			const [messages, , signal, onDispatched] = args;
+			try {
+				await runToolkitHit(
+					{
+						agent: session.agent,
+						persistMessage: (message) => session["_foregroundLifecycle"].appendMessage(message),
+					},
+					"deploy",
+					Array.isArray(messages) ? messages : [messages],
+					signal,
+					onDispatched,
+				);
+			} finally {
+				session["_reflection"].ownerEvidence.endOwnerTurn();
 			}
-			if (appendMode === "uncertain") {
+		});
+		type AppendArgs = Parameters<SessionManager["appendMessageBatchWithReceipt"]>;
+		const appendWithOutcome = <T extends string[] | Promise<string[]>>(
+			[args, finish]: AppendArgs,
+			append: (...args: AppendArgs) => T,
+		) => {
+			const [entries, , attempt] = args;
+			if (!entries.some((entry) => entry.kind === "message" && entry.message.role === "user"))
+				return append(args, finish);
+			if (appendMode === "pre_commit_error") throw new Error("disk full before commit");
+			if (appendMode === "pre_commit_ordinary") throw new Error("ordinary pre-commit failure");
+			if (appendMode === "uncertain" || appendMode === "ordinary_uncertain") {
 				const identity = captureSessionAppendIdentity(
 					sessionManager.getSessionId(),
 					sessionManager.getSessionFile(),
@@ -512,33 +559,20 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 					),
 				});
 			}
-			if (appendMode === "committed_error") {
-				return originalAppend(
-					[
-						entries,
-						(receipt: SessionAppendReceipt) => {
-							onReceipt?.(receipt);
-						},
-						attempt,
-					],
-					() => finish({ error: new Error("post-commit observer failure") }),
-				);
-			}
-			return originalAppend(args, finish);
-		});
+			if (appendMode === "committed_error" || appendMode === "ordinary_committed_error")
+				return append(args, () => finish({ error: new Error("post-commit observer failure") }));
+			return append(args, finish);
+		};
+		const originalAppend = sessionManager.appendMessageBatchWithReceipt.bind(sessionManager);
+		const appendSpy = vi
+			.spyOn(sessionManager, "appendMessageBatchWithReceipt")
+			.mockImplementation((args, finish) => appendWithOutcome([args, finish], originalAppend));
 		const originalAppendAwaitable = sessionManager.appendMessageBatchAwaitable.bind(sessionManager);
 		const appendAwaitableSpy = vi
 			.spyOn(sessionManager, "appendMessageBatchAwaitable")
-			.mockImplementation(async (args, finish, beforeAdmit) => {
-				const [entries] = args;
-				const isUserTurnPersist = entries.some(
-					(entry) => entry.kind === "message" && entry.message.role === "user",
-				);
-				if (isUserTurnPersist && appendMode === "pre_commit_ordinary") {
-					throw new Error("ordinary pre-commit failure");
-				}
-				return await originalAppendAwaitable(args, finish, beforeAdmit);
-			});
+			.mockImplementation(async (args, finish, beforeAdmit) =>
+				appendWithOutcome([args, finish], (batch, done) => originalAppendAwaitable(batch, done, beforeAdmit)),
+			);
 
 		const capturedContexts: string[] = [];
 		session.agent.streamFn = (usedModel, context) => {
@@ -619,8 +653,15 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 			expect(JSON.stringify(session.agent.state.messages)).not.toContain("steer me");
 
 			appendMode = "ordinary_happy";
-			await session.prompt("after failure", { processSlashCommands: false });
+			const events = vi.spyOn(ExtensionRunner.prototype, "emit");
+			try {
+				await session.prompt("after failure", { processSlashCommands: false });
+				expect(events.mock.calls.filter(([event]) => event.type === "agent_settled")).toHaveLength(1);
+			} finally {
+				events.mockRestore();
+			}
 			await session.waitForForegroundIdle();
+			expect(router).not.toHaveBeenCalled();
 			expect(capturedContexts).toHaveLength(1);
 			expect(capturedContexts[0]).toContain("after failure");
 			expect(capturedContexts[0]).not.toContain("steer me");
@@ -640,8 +681,28 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 			expect(happy.editorText).toBe("");
 			expect(happy.dispatchCount).toBe(1);
 			expect(executeToolkit).toHaveBeenCalledTimes(1);
+
+			appendMode = "ordinary_happy";
+			const delivered = await runSendNow();
+			expect(delivered.editorText).toBe("");
+			expect(delivered.dispatchCount).toBe(1);
+			expect(capturedContexts).toHaveLength(2);
+
+			appendMode = "ordinary_committed_error";
+			const committed = await runSendNow();
+			expect(committed.editorText).toBe("");
+			expect(committed.dispatchCount).toBe(1);
+
+			appendMode = "ordinary_uncertain";
+			const uncertain = await runSendNow();
+			expect(uncertain.editorText).toBe("");
+			expect(uncertain.dispatchCount).toBe(0);
+			expect(capturedContexts).toHaveLength(2);
+			expect(executeToolkit).toHaveBeenCalledTimes(1);
+			expect(router).not.toHaveBeenCalled();
 		} finally {
-			routeSpy.mockRestore();
+			consumer.mockRestore();
+			router.mockRestore();
 			appendSpy.mockRestore();
 			appendAwaitableSpy.mockRestore();
 			await session.disposeAndWait();

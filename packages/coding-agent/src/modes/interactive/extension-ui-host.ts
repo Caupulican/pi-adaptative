@@ -59,7 +59,8 @@ import {
 	setThemeInstance,
 } from "../../presentation/theme/theme.ts";
 import { getEditorTheme, Theme, theme } from "../../presentation/theme-model.ts";
-import type { CustomEditor } from "./components/custom-editor.ts";
+import { type CustomEditor, editorWords, expandedEditorText } from "./components/custom-editor.ts";
+import { isExpandable } from "./components/expandable-text.ts";
 import { ExtensionEditorComponent, type ExtensionEditorOptions } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
@@ -67,15 +68,6 @@ import type { FooterComponent } from "./components/footer.ts";
 import type { WorkbenchComponent } from "./components/workbench.ts";
 import type { EditorOverlayHost } from "./editor-overlay-host.ts";
 import type { LiveSessionServices } from "./live-session.ts";
-
-/** Components that can be expanded/collapsed (custom headers may opt in). */
-interface Expandable {
-	setExpanded(expanded: boolean): void;
-}
-
-function isExpandable(obj: unknown): obj is Expandable {
-	return typeof obj === "object" && obj !== null && "setExpanded" in obj && typeof obj.setExpanded === "function";
-}
 
 /**
  * The narrow slice of InteractiveMode the extension UI host drives. Stable containers and the TUI are
@@ -133,9 +125,6 @@ export class ExtensionUiHost {
 	private readonly deps: ExtensionUiHostDeps;
 
 	// Extension UI state
-	private extensionSelector: ExtensionSelectorComponent | undefined = undefined;
-	private extensionInput: ExtensionInputComponent | undefined = undefined;
-	private extensionEditor: ExtensionEditorComponent | undefined = undefined;
 	/** Settles the mounted extension dialog before another dialog can replace its overlay. */
 	private activeExtensionDialogCancel: (() => void) | undefined;
 	private extensionTerminalInputUnsubscribers = new Set<() => void>();
@@ -164,9 +153,8 @@ export class ExtensionUiHost {
 		return this.deps.ui;
 	}
 
-	/** The active custom header, if an extension has installed one. */
-	getCustomHeader(): (Component & { dispose?(): void }) | undefined {
-		return this.customHeader;
+	syncHeaderExpansion(header = this.customHeader ?? this.ui.getBuiltInHeader()): void {
+		if (isExpandable(header)) header.setExpanded(this.ui.getToolsExpanded());
 	}
 
 	/**
@@ -315,16 +303,6 @@ export class ExtensionUiHost {
 	resetExtensionUI(): void {
 		// A reset/reload must settle the active dialog before disposing its component.
 		this.activeExtensionDialogCancel?.();
-		this.activeExtensionDialogCancel = undefined;
-		if (this.extensionSelector) {
-			this.hideExtensionSelector();
-		}
-		if (this.extensionInput) {
-			this.hideExtensionInput();
-		}
-		if (this.extensionEditor) {
-			this.hideExtensionEditor();
-		}
 		this.ui.tui.hideOverlay();
 		this.clearExtensionTerminalInputListeners();
 		this.setExtensionFooter(undefined);
@@ -424,28 +402,11 @@ export class ExtensionUiHost {
 		const currentHeader = this.customHeader || builtInHeader;
 		const index = this.ui.headerContainer.children.indexOf(currentHeader);
 
-		if (factory) {
-			// Create and add custom header
-			this.customHeader = factory(this.ui.tui, theme);
-			if (isExpandable(this.customHeader)) {
-				this.customHeader.setExpanded(this.ui.getToolsExpanded());
-			}
-			if (index !== -1) {
-				this.ui.headerContainer.children[index] = this.customHeader;
-			} else {
-				// If not found (e.g. builtInHeader was never added), add at the top
-				this.ui.headerContainer.children.unshift(this.customHeader);
-			}
-		} else {
-			// Restore built-in header
-			this.customHeader = undefined;
-			if (isExpandable(builtInHeader)) {
-				builtInHeader.setExpanded(this.ui.getToolsExpanded());
-			}
-			if (index !== -1) {
-				this.ui.headerContainer.children[index] = builtInHeader;
-			}
-		}
+		this.customHeader = factory?.(this.ui.tui, theme);
+		const header = this.customHeader ?? builtInHeader;
+		this.syncHeaderExpansion(header);
+		if (index !== -1) this.ui.headerContainer.children[index] = header;
+		else if (this.customHeader) this.ui.headerContainer.children.unshift(header);
 
 		this.ui.tui.requestRender();
 	}
@@ -507,7 +468,7 @@ export class ExtensionUiHost {
 			custom: (factory, options) => this.showExtensionCustom(factory, options),
 			pasteToEditor: (text) => pasteIntoEditor(this.ui.getEditor(), text),
 			setEditorText: (text) => this.ui.getEditor().setText(text),
-			getEditorText: () => this.ui.getEditor().getExpandedText?.() ?? this.ui.getEditor().getText(),
+			getEditorText: () => expandedEditorText(this.ui.getEditor()),
 			editor: (title, prefill) => this.showExtensionEditor(title, prefill),
 			addAutocompleteProvider: (factory) => {
 				this.ui.pushAutocompleteProviderWrapper(factory);
@@ -544,15 +505,16 @@ export class ExtensionUiHost {
 		request: HumanInputPresentationRequest,
 		opts?: Pick<ExtensionUIDialogOptions, "signal">,
 	): Promise<HumanInputPresentationResult> {
-		if (opts?.signal?.aborted) {
-			return Promise.resolve({ answers: [], cancelled: true, reason: "interrupted", imageContents: [] });
-		}
-		return this.showExtensionCustom<HumanInputPresentationResult>((tui, currentTheme, keybindings, done) => {
-			let onAbort: (() => void) | undefined;
-			const finish = (result: HumanInputPresentationResult) => {
-				if (onAbort) opts?.signal?.removeEventListener("abort", onAbort);
-				done(result);
-			};
+		const signal = opts?.signal;
+		const interrupted: HumanInputPresentationResult = {
+			answers: [],
+			cancelled: true,
+			reason: "interrupted",
+			imageContents: [],
+		};
+		if (signal?.aborted) return Promise.resolve(interrupted);
+		let onAbort: (() => void) | undefined;
+		const result = this.showExtensionCustom<HumanInputPresentationResult>((tui, currentTheme, keybindings, done) => {
 			const settings = this.deps.getSettingsManager();
 			const modelCannotSeeImages = !request.acceptsImages;
 			const dialog = new AskQuestionDialog({
@@ -560,7 +522,7 @@ export class ExtensionUiHost {
 				theme: currentTheme,
 				keybindings,
 				requestRender: () => tui.requestRender(),
-				finish,
+				finish: done,
 				createAnswerEditor: () => new Editor(tui, getEditorTheme()),
 				clipboard: {
 					autoResizeImages: settings.getImageAutoResize(),
@@ -574,9 +536,15 @@ export class ExtensionUiHost {
 				maxRows: () => Math.max(8, tui.terminal.rows - 14),
 			});
 			onAbort = () => dialog.cancel("interrupted");
-			opts?.signal?.addEventListener("abort", onAbort, { once: true });
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
 			return dialog;
-		}).catch(() => ({ answers: [], cancelled: true, reason: "interrupted", imageContents: [] }));
+		});
+		return result
+			.catch(() => interrupted)
+			.finally(() => {
+				if (onAbort) signal?.removeEventListener("abort", onAbort);
+			});
 	}
 
 	/**
@@ -588,29 +556,14 @@ export class ExtensionUiHost {
 		opts?: ExtensionUIDialogOptions,
 	): Promise<string | undefined> {
 		return this.showExtensionDialog(
-			opts,
+			opts?.signal,
 			(finish, cancel) =>
 				new ExtensionSelectorComponent(title, options, finish, cancel, {
 					tui: this.ui.tui,
 					timeout: opts?.timeout,
 					onToggleToolsExpanded: () => this.ui.toggleToolsExpanded(),
 				}),
-			(selector) => {
-				this.extensionSelector = selector;
-			},
-			(selector, restoreEditor) => this.hideExtensionSelector(selector, restoreEditor),
 		);
-	}
-
-	/**
-	 * Hide the extension selector.
-	 */
-	private hideExtensionSelector(selector = this.extensionSelector, restoreEditor = true): void {
-		if (!selector) return;
-		selector.dispose();
-		if (this.extensionSelector !== selector) return;
-		this.extensionSelector = undefined;
-		if (restoreEditor) this.ui.overlayHost.swap(this.ui.getEditor());
 	}
 
 	/**
@@ -632,104 +585,62 @@ export class ExtensionUiHost {
 		opts?: ExtensionUIDialogOptions,
 	): Promise<string | undefined> {
 		return this.showExtensionDialog(
-			opts,
+			opts?.signal,
 			(finish, cancel) =>
 				new ExtensionInputComponent(title, placeholder, finish, cancel, {
 					tui: this.ui.tui,
 					timeout: opts?.timeout,
 					sensitive: opts?.sensitive,
 				}),
-			(input) => {
-				this.extensionInput = input;
-			},
-			(input, restoreEditor) => this.hideExtensionInput(input, restoreEditor),
 		);
 	}
 
-	private showExtensionDialog<T, C extends Component>(
-		opts: ExtensionUIDialogOptions | undefined,
-		create: (finish: (value: T) => void, cancel: () => void) => C,
-		activate: (component: C) => void,
-		hide: (component: C, restoreEditor: boolean) => void,
-	): Promise<T | undefined> {
-		if (opts?.signal?.aborted) return Promise.resolve(undefined);
-		// Replacing an overlay without settling its promise strands the extension handler forever.
-		this.activeExtensionDialogCancel?.();
-		return new Promise((resolve) => {
-			let settled = false;
-			let component: C;
-			const finish = (value: T | undefined, restoreEditor = true) => {
-				if (settled) return;
-				settled = true;
-				opts?.signal?.removeEventListener("abort", cancel);
-				if (this.activeExtensionDialogCancel === cancel) {
-					this.activeExtensionDialogCancel = undefined;
-				}
-				hide(component, restoreEditor);
-				resolve(value);
-			};
-			const cancel = () => finish(undefined);
-
-			component = create((value) => finish(value), cancel);
-			activate(component);
-			this.activeExtensionDialogCancel = cancel;
-			this.ui.overlayHost.swap(component, { onUnmount: () => finish(undefined, false) });
-			opts?.signal?.addEventListener("abort", cancel, { once: true });
-		});
-	}
-
-	/**
-	 * Hide the extension input.
-	 */
-	private hideExtensionInput(input = this.extensionInput, restoreEditor = true): void {
-		if (!input) return;
-		input.dispose();
-		if (this.extensionInput !== input) return;
-		this.extensionInput = undefined;
-		if (restoreEditor) this.ui.overlayHost.swap(this.ui.getEditor());
-	}
-
-	/**
-	 * Show a multi-line editor for extensions (with Ctrl+G support).
-	 */
 	showExtensionEditor(title: string, prefill?: string, options?: ExtensionEditorOptions): Promise<string | undefined> {
+		// The dialog host owns cancellation. Disposing the editor also fences an outstanding external edit.
+		const { signal, ...editorOptions } = options ?? {};
+		return this.showExtensionDialog(
+			signal,
+			(finish, cancel) =>
+				new ExtensionEditorComponent(
+					this.ui.tui,
+					this.ui.keybindings,
+					title,
+					prefill,
+					finish,
+					cancel,
+					editorOptions,
+				),
+		);
+	}
+
+	private showExtensionDialog(
+		signal: AbortSignal | undefined,
+		create: (finish: (value: string) => void, cancel: () => void) => Component & { dispose(): void },
+	): Promise<string | undefined> {
+		if (signal?.aborted) return Promise.resolve(undefined);
 		this.activeExtensionDialogCancel?.();
 		return new Promise((resolve) => {
 			let settled = false;
-			let editor: ExtensionEditorComponent;
 			const finish = (value: string | undefined, restoreEditor = true) => {
 				if (settled) return;
 				settled = true;
-				if (this.activeExtensionDialogCancel === cancel) {
-					this.activeExtensionDialogCancel = undefined;
+				signal?.removeEventListener("abort", cancel);
+				try {
+					component.dispose();
+				} finally {
+					resolve(value);
+					if (this.activeExtensionDialogCancel === cancel) {
+						this.activeExtensionDialogCancel = undefined;
+						if (restoreEditor) this.ui.overlayHost.swap(this.ui.getEditor());
+					}
 				}
-				this.hideExtensionEditor(editor, restoreEditor);
-				resolve(value);
 			};
 			const cancel = () => finish(undefined);
-
-			editor = new ExtensionEditorComponent(
-				this.ui.tui,
-				this.ui.keybindings,
-				title,
-				prefill,
-				(value) => finish(value),
-				cancel,
-				options,
-			);
-			this.extensionEditor = editor;
+			const component = create((value) => finish(value), cancel);
 			this.activeExtensionDialogCancel = cancel;
-			this.ui.overlayHost.swap(editor, { onUnmount: () => finish(undefined, false) });
+			signal?.addEventListener("abort", cancel, { once: true });
+			this.ui.overlayHost.swap(component, { onUnmount: () => finish(undefined, false) });
 		});
-	}
-
-	/**
-	 * Hide the extension editor.
-	 */
-	private hideExtensionEditor(editor = this.extensionEditor, restoreEditor = true): void {
-		if (!editor || this.extensionEditor !== editor) return;
-		this.extensionEditor = undefined;
-		if (restoreEditor) this.ui.overlayHost.swap(this.ui.getEditor());
 	}
 
 	/**
@@ -741,9 +652,7 @@ export class ExtensionUiHost {
 
 		// Save the current editor's words before switching: expanded (a collapsed paste is its content, which the next
 		// editor does not hold) and with the ranges the owner pasted, which stay pasted in the next editor.
-		const previousEditor = this.ui.getEditor();
-		const currentText = previousEditor.getExpandedText?.() ?? previousEditor.getText();
-		const currentPasted = previousEditor.getPastedRanges?.();
+		const { text, pasted } = editorWords(this.ui.getEditor());
 
 		if (factory) {
 			// Create the custom editor with tui, theme, and keybindings
@@ -764,7 +673,7 @@ export class ExtensionUiHost {
 			}
 
 			// Copy text from previous editor
-			newEditor.setText(currentText, currentPasted);
+			newEditor.setText(text, pasted);
 
 			// Copy appearance settings if supported
 			if (newEditor.borderColor !== undefined) {
@@ -805,7 +714,7 @@ export class ExtensionUiHost {
 			this.ui.setEditor(newEditor);
 		} else {
 			// Restore default editor with text from custom editor
-			this.ui.defaultEditor.setText(currentText, currentPasted);
+			this.ui.defaultEditor.setText(text, pasted);
 			this.ui.setEditor(this.ui.defaultEditor);
 		}
 
@@ -840,17 +749,14 @@ export class ExtensionUiHost {
 		},
 	): Promise<T> {
 		this.activeExtensionDialogCancel?.();
-		const savedEditor = this.ui.getEditor();
-		const savedText = savedEditor.getExpandedText?.() ?? savedEditor.getText();
-		const savedPasted = savedEditor.getPastedRanges?.();
+		const saved = editorWords(this.ui.getEditor());
 		const isOverlay = options?.overlay ?? false;
 
 		return new Promise((resolve, reject) => {
-			let component: (Component & { dispose?(): void }) | undefined;
+			let component: DisposableComponent | undefined;
 			let overlayHandle: OverlayHandle | undefined;
 			let closed = false;
-			let cancel: () => void;
-			const dispose = (candidate: (Component & { dispose?(): void }) | undefined) => {
+			const dispose = (candidate: DisposableComponent | undefined) => {
 				try {
 					candidate?.dispose?.();
 				} catch {
@@ -863,29 +769,29 @@ export class ExtensionUiHost {
 				if (isOverlay) {
 					overlayHandle?.hide();
 				} else if (restoreEditor) {
-					this.ui.getEditor().setText(savedText, savedPasted);
+					this.ui.getEditor().setText(saved.text, saved.pasted);
 					this.ui.overlayHost.swap(this.ui.getEditor(), { focusMode: "restore" });
 				}
 			};
-			const close = (result: T) => {
+			const finish = (outcome: { value: T } | { error: unknown }, restoreEditor = true) => {
 				if (closed) return;
 				closed = true;
 				dispose(component);
-				restore();
-				resolve(result);
+				try {
+					restore(restoreEditor);
+				} catch (error) {
+					return reject("error" in outcome ? outcome.error : error);
+				}
+				if ("error" in outcome) reject(outcome.error);
+				else resolve(outcome.value);
 			};
-			const fail = (error: unknown, restoreEditor = true) => {
-				if (closed) return;
-				closed = true;
-				dispose(component);
-				restore(restoreEditor);
-				reject(error);
-			};
-			cancel = () => fail(new Error("Extension UI request was superseded or reset"));
+			const close = (value: T) => finish({ value });
+			const cancel = (restoreEditor = true) =>
+				finish({ error: new Error("Extension UI request was superseded or reset") }, restoreEditor);
 			this.activeExtensionDialogCancel = cancel;
 			let mountingComponent = false;
 			const onUnmount = () => {
-				if (!mountingComponent) fail(new Error("Extension UI request was superseded or reset"), false);
+				if (!mountingComponent) cancel(false);
 			};
 			if (!isOverlay) {
 				this.ui.overlayHost.swap(this.ui.getEditor(), {
@@ -922,7 +828,7 @@ export class ExtensionUiHost {
 						}
 					}
 				})
-				.catch(fail);
+				.catch((error) => finish({ error }));
 		});
 	}
 

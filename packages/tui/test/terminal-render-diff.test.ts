@@ -1,7 +1,75 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Terminal } from "../src/terminal.ts";
+import {
+	getCellDimensions,
+	resetCapabilitiesCache,
+	setCapabilities,
+	setCellDimensions,
+} from "../src/terminal-image.ts";
 import { paintChangedTerminalRows } from "../src/terminal-render-diff.ts";
 import { TUI } from "../src/tui.ts";
+import { getAmbiguousWidthMode, setAmbiguousWidthMode } from "../src/utils.ts";
+
+function frameTerminal(write: Terminal["write"]): Terminal {
+	return {
+		columns: 40,
+		rows: 10,
+		kittyProtocolActive: false,
+		start() {},
+		stop() {},
+		async drainInput() {},
+		write,
+		moveBy() {},
+		hideCursor() {},
+		showCursor() {},
+		clearLine() {},
+		clearFromCursor() {},
+		clearScreen() {},
+		setTitle() {},
+		setProgress() {},
+	};
+}
+
+it.each(["batched", "expired", "invalid"])("consumes only active terminal replies (%s cursor response)", (scenario) => {
+	const originalCell = getCellDimensions();
+	const originalWide = getAmbiguousWidthMode();
+	setAmbiguousWidthMode(false);
+	vi.useFakeTimers();
+	vi.stubEnv("PI_AMBIGUOUS_WIDTH", undefined);
+	setCapabilities({ images: "kitty", trueColor: true, hyperlinks: false });
+	let input!: (data: string) => void;
+	const cell = scenario === "invalid" ? "\x1b[6;0;0t" : "\x1b[6;22;11t";
+	const cursor = "\x1b[1;3R";
+	const terminal = frameTerminal((data) => {
+		if (scenario !== "batched" && data === "\x1b[16t") input(`${cell}a`);
+		if (scenario === "batched" && data.includes("\x1b[6n")) input(`${cursor}a${cell}`);
+	});
+	terminal.start = (receive) => {
+		input = receive;
+	};
+	const ui = new TUI(terminal);
+	const received: string[] = [];
+	ui.addInputListener((data) => {
+		received.push(data);
+		return { consume: true };
+	});
+	try {
+		ui.start();
+		expect(getCellDimensions()).toEqual(scenario === "invalid" ? originalCell : { widthPx: 11, heightPx: 22 });
+		expect(getAmbiguousWidthMode()).toBe(scenario === "batched");
+		input(cell);
+		vi.advanceTimersByTime(2000);
+		input(cursor);
+		expect(received).toEqual(["a", cell, cursor]);
+	} finally {
+		ui.stop();
+		setCellDimensions(originalCell);
+		setAmbiguousWidthMode(originalWide);
+		resetCapabilitiesCache();
+		vi.unstubAllEnvs();
+		vi.useRealTimers();
+	}
+});
 
 describe("differential terminal row output", () => {
 	it("skips a stable text row within the previous viewport", () => {
@@ -25,25 +93,7 @@ describe("differential terminal row output", () => {
 
 	it("erases the stale tail via TUI differential render when an updated row shrinks", async () => {
 		const writes: string[] = [];
-		const terminal: Terminal = {
-			columns: 40,
-			rows: 10,
-			kittyProtocolActive: false,
-			start() {},
-			stop() {},
-			async drainInput() {},
-			write(data) {
-				writes.push(data);
-			},
-			moveBy() {},
-			hideCursor() {},
-			showCursor() {},
-			clearLine() {},
-			clearFromCursor() {},
-			clearScreen() {},
-			setTitle() {},
-			setProgress() {},
-		};
+		const terminal = frameTerminal((data) => writes.push(data));
 		let rows = ["abcdef", "stable middle", "tail"];
 		const ui = new TUI(terminal);
 		try {

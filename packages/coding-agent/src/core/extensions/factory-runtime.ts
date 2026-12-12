@@ -2,22 +2,25 @@ import * as path from "node:path";
 import type { KeyId } from "@caupulican/pi-tui";
 import { getAgentDir } from "../../config.ts";
 import type { SessionManager } from "../../kernel/node.ts";
+import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import type { EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
 import { execCommand } from "../exec.ts";
-import { createSyntheticSourceInfo } from "../source-info.ts";
+import { createSyntheticSourceInfo, syntheticSourceName } from "../source-info.ts";
 import { assertExtensionCustomType, assertExtensionToolName } from "../turn-origin.ts";
 import { assertSessionIdentityDeclaration } from "./extension-session-scope.ts";
 import { disposeExtensionEventSubscriptions, isExtensionGenerationInactive } from "./lifecycle.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "./stale-context.ts";
 import { createExtensionStorage } from "./storage.ts";
+import { createToolOnlyExtensionAPI } from "./tool-only-api.ts";
 import type {
 	Extension,
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionFactory,
 	ExtensionRuntime,
+	HandlerFn,
 	MessageRenderer,
 	ProviderConfig,
 	RegisteredCommand,
@@ -26,9 +29,7 @@ import type {
 
 export const EXTENSION_FACTORY_TIMEOUT_MS = 30_000;
 
-export class ExtensionFactoryTimeoutError extends Error {}
-
-type HandlerFn = (...args: unknown[]) => Promise<unknown>;
+class ExtensionFactoryTimeoutError extends Error {}
 
 /** Create the shared pre-bind state used by both file-backed and inline extension factories. */
 export function createExtensionRuntime(): ExtensionRuntime {
@@ -39,8 +40,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 	const assertActive = () => {
 		if (state.staleMessage) throw new Error(state.staleMessage);
 	};
-	const providersByExtension = new Map<string, Set<string>>();
-	const providerRegistrations = new Map<string, { config: ProviderConfig; extensionPath?: string }>();
+	const providerRegistrations: ExtensionRuntime["providerRegistrations"] = new Map();
 	const memoryProvidersByExtension = new Map<string, Set<Parameters<ExtensionRuntime["registerMemoryProvider"]>[0]>>();
 	const contextMemoryProvidersByExtension = new Map<
 		string,
@@ -85,9 +85,13 @@ export function createExtensionRuntime(): ExtensionRuntime {
 				(entry) => entry.name !== name,
 			);
 		},
-		providersByExtension,
 		providerRegistrations,
-		getProvidersForExtension: (extensionPath) => [...(providersByExtension.get(extensionPath) ?? [])],
+		getProvidersForExtension: (extensionPath) => {
+			const names: string[] = [];
+			for (const [name, registration] of providerRegistrations)
+				if (registration.extensionPath === extensionPath) names.push(name);
+			return names;
+		},
 		memoryProvidersByExtension,
 		contextMemoryProvidersByExtension,
 		extensionStorageOwners,
@@ -95,11 +99,35 @@ export function createExtensionRuntime(): ExtensionRuntime {
 	return runtime;
 }
 
+/** Startup needs models before bindCore. Both phases admit only the selected generation
+ * and record the last successful owner for rollback and live unload. */
+export function applyPendingProviders(
+	runtime: ExtensionRuntime,
+	extensions: readonly Extension[],
+	register: (name: string, config: ProviderConfig) => void,
+	report: (path: string, error: unknown) => void,
+): ExtensionRuntime["registerProvider"] {
+	const apply: ExtensionRuntime["registerProvider"] = (name, config, extensionPath) => {
+		register(name, config);
+		runtime.providerRegistrations.set(name, { config, extensionPath });
+	};
+	if (runtime.pendingProviderRegistrations.length) {
+		const allowed = new Set(extensions.map((extension) => extension.path));
+		for (const { name, config, extensionPath } of runtime.pendingProviderRegistrations) {
+			if (!allowed.has(extensionPath)) continue;
+			try {
+				apply(name, config, extensionPath);
+			} catch (error) {
+				report(extensionPath, error);
+			}
+		}
+		runtime.pendingProviderRegistrations = [];
+	}
+	return apply;
+}
+
 export function createExtension(extensionPath: string, resolvedPath: string): Extension {
-	const source =
-		extensionPath.startsWith("<") && extensionPath.endsWith(">")
-			? extensionPath.slice(1, -1).split(":")[0] || "temporary"
-			: "local";
+	const source = syntheticSourceName(extensionPath) ?? "local";
 	const baseDir = extensionPath.startsWith("<") ? undefined : path.dirname(resolvedPath);
 	return {
 		path: extensionPath,
@@ -117,7 +145,7 @@ export function createExtension(extensionPath: string, resolvedPath: string): Ex
 	};
 }
 
-export function createExtensionAPI(
+function createExtensionAPI(
 	extension: Extension,
 	runtime: ExtensionRuntime,
 	cwd: string,
@@ -382,29 +410,63 @@ export function createExtensionAPI(
 	} as ExtensionAPI;
 }
 
-export async function runExtensionFactory(
-	factory: ExtensionFactory,
-	api: ExtensionAPI,
-	timeoutMs: number = EXTENSION_FACTORY_TIMEOUT_MS,
-): Promise<void> {
-	let timeout: ReturnType<typeof setTimeout> | undefined;
-	const completion = Promise.resolve().then(() => factory(api));
+/**
+ * The API a factory receives. With `toolOnly` (the tool names a worker launch profile granted from this
+ * file) it is the restricted view of `tool-only-api.ts`; if that view cannot be built the load is refused,
+ * never served the full API.
+ */
+function createFactoryAPI(
+	extension: Extension,
+	runtime: ExtensionRuntime,
+	cwd: string,
+	eventBus: EventBus,
+	agentDir: string,
+	toolOnly: readonly string[] | undefined,
+): ExtensionAPI {
+	const api = createExtensionAPI(extension, runtime, cwd, eventBus, agentDir);
+	if (toolOnly === undefined) return api;
 	try {
-		await Promise.race([
-			completion,
-			new Promise<never>((_resolve, reject) => {
-				timeout = setTimeout(
-					() => reject(new ExtensionFactoryTimeoutError(`Extension factory timed out after ${timeoutMs}ms`)),
-					Math.max(0, timeoutMs),
-				);
-			}),
-		]);
-	} finally {
-		if (timeout) clearTimeout(timeout);
+		return createToolOnlyExtensionAPI(api, extension, toolOnly);
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		throw new Error(
+			`Granted worker extension ${extension.path} was refused: its tool-only extension view could not be built (${reason}). The grant was not widened; fix the launch profile's extensionToolGrants entry.`,
+		);
 	}
 }
 
-export interface ExtensionLoadRuntimeSnapshot {
+/** All extension entry points share registration, timeout, disposal and rollback. */
+export async function runExtensionFactory(
+	factory: ExtensionFactory,
+	extension: Extension,
+	runtime: ExtensionRuntime,
+	cwd: string,
+	eventBus: EventBus,
+	agentDir: string,
+	{
+		factoryTimeoutMs: timeoutMs = EXTENSION_FACTORY_TIMEOUT_MS,
+		toolOnly,
+	}: { factoryTimeoutMs?: number; toolOnly?: readonly string[] } = {},
+): Promise<void> {
+	const snapshot = snapshotExtensionLoadRuntime(runtime, extension);
+	try {
+		const api = createFactoryAPI(extension, runtime, cwd, eventBus, agentDir, toolOnly);
+		const completion = Promise.resolve().then(() => factory(api));
+		if (!(await runSettlesWithin(completion, Math.max(0, timeoutMs))))
+			throw new ExtensionFactoryTimeoutError(`Extension factory timed out after ${timeoutMs}ms`);
+		await completion;
+	} catch (error) {
+		// A lazy factory may retry an ordinary failure. A timed-out factory can still be running.
+		await disposeExtensionEventSubscriptions([extension], {
+			deactivate: !extension.lazy || error instanceof ExtensionFactoryTimeoutError,
+		});
+		restoreExtensionLoadRuntime(runtime, extension, snapshot);
+		if (!extension.lazy) runtime.refreshTools?.();
+		throw error;
+	}
+}
+
+interface ExtensionLoadRuntimeSnapshot {
 	pendingProviderRegistrations: ExtensionRuntime["pendingProviderRegistrations"];
 	flagValues: Map<string, boolean | string>;
 	providerRegistrations: ExtensionRuntime["providerRegistrations"];
@@ -419,10 +481,7 @@ export interface ExtensionLoadRuntimeSnapshot {
  * transformers live on the `Extension` object itself, not the shared runtime, hence the extra
  * parameter.
  */
-export function snapshotExtensionLoadRuntime(
-	runtime: ExtensionRuntime,
-	extension: Extension,
-): ExtensionLoadRuntimeSnapshot {
+function snapshotExtensionLoadRuntime(runtime: ExtensionRuntime, extension: Extension): ExtensionLoadRuntimeSnapshot {
 	return {
 		pendingProviderRegistrations: [...runtime.pendingProviderRegistrations],
 		flagValues: new Map(runtime.flagValues),
@@ -433,7 +492,7 @@ export function snapshotExtensionLoadRuntime(
 	};
 }
 
-export function restoreExtensionLoadRuntime(
+function restoreExtensionLoadRuntime(
 	runtime: ExtensionRuntime,
 	extension: Extension,
 	snapshot: ExtensionLoadRuntimeSnapshot,
@@ -456,6 +515,11 @@ export function restoreExtensionLoadRuntime(
 	runtime.pendingProviderRegistrations = snapshot.pendingProviderRegistrations;
 	runtime.flagValues.clear();
 	for (const [name, value] of snapshot.flagValues) runtime.flagValues.set(name, value);
+	// Only lazy tool placeholders exist before the first factory call.
+	extension.handlers.clear();
+	extension.messageRenderers.clear();
+	extension.flags.clear();
+	extension.shortcuts.clear();
 	extension.tools.clear();
 	for (const [name, tool] of snapshot.tools) extension.tools.set(name, tool);
 	extension.commands.clear();
@@ -560,14 +624,9 @@ export async function loadExtensionFromFactory(
 	const extension = createExtension(extensionPath, extensionPath);
 	const resolvedCwd = resolvePath(cwd);
 	const resolvedAgentDir = resolvePath(options.agentDir ?? getAgentDir());
-	const api = createExtensionAPI(extension, runtime, resolvedCwd, eventBus, resolvedAgentDir);
-	const runtimeSnapshot = snapshotExtensionLoadRuntime(runtime, extension);
 	try {
-		await runExtensionFactory(factory, api, options.factoryTimeoutMs);
+		await runExtensionFactory(factory, extension, runtime, resolvedCwd, eventBus, resolvedAgentDir, options);
 	} catch (error) {
-		await disposeExtensionEventSubscriptions([extension]);
-		restoreExtensionLoadRuntime(runtime, extension, runtimeSnapshot);
-		runtime.refreshTools?.();
 		// Attach the rolled-back extension so callers (and tests) can confirm the doomed
 		// registrations are gone, without loosening the throw-on-failure contract.
 		if (error instanceof Error) (error as Error & { extension?: Extension }).extension = extension;

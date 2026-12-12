@@ -1,5 +1,6 @@
 import type { HumanInputRequest } from "./human-input-request.ts";
 import { IndependentObserverSet } from "./observer-dispatch.ts";
+import { reportTerminalFailure } from "./terminal-warnings.ts";
 
 export interface HumanInputActivity {
 	phase: "waiting" | "settled";
@@ -12,38 +13,37 @@ interface ActivityScope {
 }
 const scopes = new WeakMap<object, ActivityScope>();
 
-/** Session-object-scoped observation survives extension reloads without sharing questions across sessions. */
-export function subscribeHumanInputActivity(owner: object, listener: Listener): () => void {
+// One weakly held scope per session. Retiring an old listener cannot detach a newer subscription.
+function activityScope(owner: object): ActivityScope {
 	let scope = scopes.get(owner);
 	if (!scope) {
 		scope = { listeners: new IndependentObserverSet(), pending: new Map() };
 		scopes.set(owner, scope);
 	}
-	const unsubscribe = scope.listeners.subscribe(listener);
-	for (const request of scope.pending.values()) listener({ phase: "waiting", request });
-	return () => {
-		unsubscribe();
-		if (scope.listeners.size === 0 && scope.pending.size === 0) scopes.delete(owner);
-	};
+	return scope;
+}
+
+const observerFailed = (error: unknown) => reportTerminalFailure("Human input activity observer", error);
+
+export function subscribeHumanInputActivity(owner: object, listener: Listener): () => void {
+	const { listeners, pending } = activityScope(owner);
+	const unsubscribe = listeners.subscribe(listener);
+	for (const request of [...pending.values()]) {
+		if (pending.get(request.requestId) !== request) continue;
+		try {
+			listener({ phase: "waiting", request });
+		} catch (error) {
+			observerFailed(error);
+		}
+	}
+	return unsubscribe;
 }
 
 /** Called only by the mandatory human-input presentation owner. Observers cannot own or cancel the request. */
 export function publishHumanInputActivity(owner: object, activity: HumanInputActivity): void {
-	let scope = scopes.get(owner);
-	if (!scope) {
-		if (activity.phase === "settled") return;
-		scope = { listeners: new IndependentObserverSet(), pending: new Map() };
-		scopes.set(owner, scope);
-	}
+	const scope = activity.phase === "waiting" ? activityScope(owner) : scopes.get(owner);
+	if (!scope) return;
 	if (activity.phase === "waiting") scope.pending.set(activity.request.requestId, activity.request);
 	else scope.pending.delete(activity.request.requestId);
-	scope.listeners.notify(
-		(listener) => listener(activity),
-		(error) => {
-			process.stderr.write(
-				`Human input activity observer failed: ${error instanceof Error ? error.message.slice(0, 256) : "unknown failure"}\n`,
-			);
-		},
-	);
-	if (scope.listeners.size === 0 && scope.pending.size === 0) scopes.delete(owner);
+	scope.listeners.notify((listener) => listener(activity), observerFailed);
 }

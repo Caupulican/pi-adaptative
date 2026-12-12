@@ -4,7 +4,8 @@
  * Implements WORKER_CAPABILITY_REQUEST.md, reference/request-builder.ts, and HMOE-001.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { ObjectiveRoute } from "../objective-execution/objective-route.ts";
 import { type AttemptRuntimeState, attemptModelBinding } from "../orchestration/task-runtime-state.ts";
 import {
@@ -126,6 +127,7 @@ export function buildWorkerCapabilityRequest(input: BuildWorkerCapabilityRequest
 	// Extract failure signatures and excluded expert IDs from prior attempts
 	const excludedExpertIds: string[] = [...(input.excludedExpertIds ?? [])];
 	const excludedModelRefs: string[] = [...(input.excludedModelRefs ?? [])];
+	const excludedModelIds = new Set<string>();
 	const excludedProviders: string[] = [...(input.excludedProviders ?? [])];
 	const failureSignatures: string[] = [];
 
@@ -142,9 +144,12 @@ export function buildWorkerCapabilityRequest(input: BuildWorkerCapabilityRequest
 			// If independence is required, also exclude models/providers from prior attempts
 			if (input.decisionSignals?.independentWorkerRequired || workClass === "verify" || workClass === "review") {
 				const model = "dispatch" in attempt ? attemptModelBinding(attempt) : attempt;
-				const modelRef = model?.provider && model.modelId ? `${model.provider}/${model.modelId}` : model?.modelId;
-				if (modelRef && !excludedModelRefs.includes(modelRef)) {
-					excludedModelRefs.push(modelRef);
+				if (model?.modelId) {
+					if (independenceLevel === "distinct_model" || !model.provider) excludedModelIds.add(model.modelId);
+					else {
+						const ref = `${model.provider}/${model.modelId}`;
+						if (!excludedModelRefs.includes(ref)) excludedModelRefs.push(ref);
+					}
 				}
 				const provider = model?.provider;
 				if (independenceLevel === "distinct_provider" && provider && !excludedProviders.includes(provider)) {
@@ -176,10 +181,7 @@ export function buildWorkerCapabilityRequest(input: BuildWorkerCapabilityRequest
 		requiredCapabilities.push(`tier:${suggestedTier}`);
 	}
 
-	const requestId = createHash("sha256")
-		.update(`${objectiveId}:${taskId}:${workClass}:${Date.now()}:${randomUUID()}`)
-		.digest("hex")
-		.slice(0, 16);
+	const requestId = sha256Hex(`${objectiveId}:${taskId}:${workClass}:${Date.now()}:${randomUUID()}`).slice(0, 16);
 
 	return {
 		schema_version: EXPERT_ROUTING_SCHEMA_VERSION,
@@ -200,6 +202,7 @@ export function buildWorkerCapabilityRequest(input: BuildWorkerCapabilityRequest
 		independence_level: independenceLevel,
 		excluded_expert_ids: excludedExpertIds,
 		excluded_model_refs: excludedModelRefs,
+		...(excludedModelIds.size ? { excluded_model_ids: [...excludedModelIds] } : {}),
 		excluded_providers: excludedProviders,
 		local_only: input.localOnly ?? false,
 		remote_allowed: input.remoteAllowed ?? true,

@@ -5,7 +5,7 @@
 
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { ChannelProvider } from "../gateways/channel-provider.ts";
-import { boundedRedactedDiagnosticText, hasMaskableSecretText } from "../security/secret-text.ts";
+import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { branchHoldsTurnRef } from "../turn-origin.ts";
 import { channelServedBy } from "./away-channels.ts";
 import {
@@ -16,7 +16,7 @@ import {
 	readBatchOutcome,
 	resolveDeferredUsageWait,
 } from "./batch-outcome.ts";
-import { isShippedChannelProvider } from "./built-in-providers.ts";
+import { shippedChannelDiagnostic } from "./built-in-providers.ts";
 import {
 	type ChannelBatchRecord,
 	type ChannelDraftRecord,
@@ -165,9 +165,7 @@ export function sessionHoldsTurnRef(session: unknown, ref: string): boolean {
 
 /** Formats a safe failure reason for kept drafts without leaking non-shipped wrapper errors. */
 export function formatDraftFailureReason(provider: ChannelProvider, error: unknown): string {
-	const said = isShippedChannelProvider(provider)
-		? boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error))
-		: undefined;
+	const said = shippedChannelDiagnostic(provider, error);
 	return said ? `sending failed: ${said}` : "sending failed";
 }
 
@@ -875,10 +873,11 @@ export function superviseRecoverableOwnerBatches<TRun extends SupervisedOwnerRun
 			...current,
 			batches: current.batches.filter((entry) => entry.id !== batch.id),
 		});
-		const roomOk =
-			perTurnLimitUsd !== undefined
-				? (options.canAdmit?.(now) ?? true) && ownerPoolFits(name, candidateStateFor(state), policy, now)
-				: options.hasRoom(filteredState(state), now);
+		const canAdmit = (current: ChannelJournalState, at: number, limit: number | undefined) =>
+			limit !== undefined
+				? (options.canAdmit?.(at) ?? true) && ownerPoolFits(name, candidateStateFor(current), policy, at)
+				: options.hasRoom(filteredState(current), at);
+		const roomOk = canAdmit(state, now, perTurnLimitUsd);
 		const deferred = resolveDeferredUsageWait({
 			name,
 			batch,
@@ -897,12 +896,7 @@ export function superviseRecoverableOwnerBatches<TRun extends SupervisedOwnerRun
 			readBaseUsd: (at) =>
 				options.readBaseUsd?.(batch, at) ??
 				(source ? Math.max(batch.usd ?? 0, readBatchOutcome(source, name, batch, at).usd) : (batch.usd ?? 0)),
-			canAdmit: (at, limit) => {
-				const latest = journal?.read().result ?? state;
-				return limit !== undefined
-					? (options.canAdmit?.(at) ?? true) && ownerPoolFits(name, candidateStateFor(latest), policy, at)
-					: options.hasRoom(filteredState(latest), at);
-			},
+			canAdmit: (at, limit) => canAdmit(journal?.read().result ?? state, at, limit),
 		});
 		if (!roomOk && !deferred.deferResume) {
 			options.onStop(batch.id, run, "quota");

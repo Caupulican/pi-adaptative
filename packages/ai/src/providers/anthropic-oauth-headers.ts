@@ -4,6 +4,7 @@
  */
 
 import type { ProviderRequestContext } from "../utils/oauth/types.ts";
+import { isAccountHeaderValue } from "./account-request.ts";
 import type { AnthropicCompatibilitySnapshot } from "./anthropic-identity.ts";
 
 const ANTHROPIC_OAUTH_CONTEXT = Object.freeze({ provider: "anthropic", authentication: "oauth" } as const);
@@ -12,14 +13,6 @@ export function mergeAnthropicHeaders(
 	...headerSources: (Record<string, string | null> | undefined)[]
 ): Record<string, string | null> {
 	return Object.assign({}, ...headerSources.filter((headers) => headers !== undefined));
-}
-
-export function hasAnthropicAuthorizationHeader(...headerSources: (Record<string, string> | undefined)[]): boolean {
-	return headerSources.some((headers) =>
-		Object.entries(headers ?? {}).some(
-			([name, value]) => name.toLowerCase() === "authorization" && value.trim().length > 0,
-		),
-	);
 }
 
 /** The credential owner, rather than token spelling, marks stored Anthropic subscription OAuth. */
@@ -41,16 +34,6 @@ export function resolveAnthropicOAuthAuthentication(
 	return accessToken.startsWith("sk-ant-oat");
 }
 
-/** A session id is sent only when it is 1-200 printable, non-space ASCII characters. */
-function isValidOAuthSessionId(sessionId: unknown): sessionId is string {
-	return (
-		typeof sessionId === "string" &&
-		sessionId.length >= 1 &&
-		sessionId.length <= 200 &&
-		/^[\x21-\x7e]+$/.test(sessionId)
-	);
-}
-
 export function buildAnthropicOAuthHeaders(
 	betaFeatures: readonly string[],
 	userAgent: string,
@@ -64,7 +47,7 @@ export function buildAnthropicOAuthHeaders(
 		"x-app": "cli",
 	};
 
-	if (isValidOAuthSessionId(sessionId)) {
+	if (isAccountHeaderValue(sessionId, 200)) {
 		headers["X-Claude-Code-Session-Id"] = sessionId;
 	}
 

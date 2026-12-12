@@ -49,7 +49,7 @@ const NORMAL_TOKENS_PER_LINE = NORMAL_MAX_TOKENS / NORMAL_MAX_LINES;
  */
 export const LANE_READ_MAX_ESTIMATED_TOKENS = 2000;
 const DEFAULT_MAX_RESULTS = 5;
-const MIN_MEMORY_LINE_CHARS = 48;
+const MIN_MEMORY_LINE_TOKENS = estimateTokensFromChars(48);
 
 /** Generous bounded safety ceiling for maxChars, independent of token/line budget. */
 const GENEROUS_MAX_CHARS = 64_000;
@@ -111,10 +111,9 @@ export function resolveMemoryPromptBudget(input: MemoryPromptBudgetInput): Memor
 
 	const compact = contextWindow <= COMPACT_CONTEXT_WINDOW_MAX;
 	const currentPromptTokens = Math.max(0, Math.trunc(input.currentPromptTokens ?? 0));
-	if (!Number.isFinite(currentPromptTokens) || currentPromptTokens < 0)
-		return disabled("invalid_current_prompt_tokens");
+	if (!Number.isFinite(currentPromptTokens)) return disabled("invalid_current_prompt_tokens");
 	const reservedTokens = Math.max(0, Math.trunc(input.reservedTokens ?? 0));
-	if (!Number.isFinite(reservedTokens) || reservedTokens < 0) return disabled("invalid_reserved_tokens");
+	if (!Number.isFinite(reservedTokens)) return disabled("invalid_reserved_tokens");
 	const remainingTokenAllowance = input.remainingTokenAllowance;
 	if (remainingTokenAllowance !== undefined && !(remainingTokenAllowance > 0)) {
 		return disabled("no_token_allowance", compact);
@@ -126,41 +125,31 @@ export function resolveMemoryPromptBudget(input: MemoryPromptBudgetInput): Memor
 	if (availableTokens <= 0) return disabled("no_context_headroom", compact);
 
 	const configuredMaxResults = Math.max(1, Math.trunc(input.configuredMaxResults ?? DEFAULT_MAX_RESULTS));
-	if (compact) {
-		const maxEstimatedTokens = Math.min(
-			COMPACT_MAX_TOKENS,
-			input.ceilingTokens ?? COMPACT_MAX_TOKENS,
-			Math.max(0, availableTokens),
-		);
-		if (maxEstimatedTokens < estimateTokensFromChars(MIN_MEMORY_LINE_CHARS)) {
-			return disabled("memory_block_cannot_fit_minimum_line", true);
-		}
-		return {
-			enabled: true,
-			compact: true,
-			maxLines: COMPACT_MAX_LINES,
-			maxEstimatedTokens,
-			maxChars: GENEROUS_MAX_CHARS,
-			maxBytes: maxEstimatedTokens * MAX_BYTES_PER_ESTIMATED_TOKEN,
-			maxResults: Math.min(configuredMaxResults, 3),
-		};
-	}
-
-	const percentCap = Math.max(200, Math.floor(contextWindow * 0.03));
-	const effectiveCeiling =
-		input.ceilingTokens !== undefined ? input.ceilingTokens : Math.min(NORMAL_MAX_TOKENS, percentCap);
-	const maxEstimatedTokens = Math.min(effectiveCeiling, availableTokens);
-	if (maxEstimatedTokens < estimateTokensFromChars(MIN_MEMORY_LINE_CHARS)) {
-		return disabled("memory_block_cannot_fit_minimum_line", false);
-	}
+	const ceiling = compact
+		? Math.min(COMPACT_MAX_TOKENS, input.ceilingTokens ?? COMPACT_MAX_TOKENS)
+		: (input.ceilingTokens ?? Math.min(NORMAL_MAX_TOKENS, Math.max(200, Math.floor(contextWindow * 0.03))));
+	const maxEstimatedTokens = Math.min(ceiling, availableTokens);
+	if (!(maxEstimatedTokens >= MIN_MEMORY_LINE_TOKENS))
+		return disabled("memory_block_cannot_fit_minimum_line", compact);
 	return {
 		enabled: true,
-		compact: false,
-		maxLines: Math.max(NORMAL_MAX_LINES, Math.ceil(maxEstimatedTokens / NORMAL_TOKENS_PER_LINE)),
+		compact,
+		maxLines: compact
+			? COMPACT_MAX_LINES
+			: Math.max(NORMAL_MAX_LINES, Math.ceil(maxEstimatedTokens / NORMAL_TOKENS_PER_LINE)),
 		maxEstimatedTokens,
 		maxChars: GENEROUS_MAX_CHARS,
 		maxBytes: maxEstimatedTokens * MAX_BYTES_PER_ESTIMATED_TOKEN,
-		maxResults: Math.min(configuredMaxResults, 10),
+		maxResults: Math.min(configuredMaxResults, compact ? 3 : 10),
+	};
+}
+
+/** Charge a whole record before other records compete for its room. */
+export function memoryTextReserve(text: string) {
+	return {
+		bytes: Buffer.byteLength(text),
+		estimatedTokens: estimateTokensFromText(text),
+		lines: estimateLineCount(text),
 	};
 }
 
@@ -177,8 +166,8 @@ export function reserveMemoryPromptBudget(
 	const lines = reserved.lines ?? 0;
 	if (!budget.enabled || (reserved.bytes <= 0 && reserved.estimatedTokens <= 0 && lines <= 0)) return budget;
 	const maxEstimatedTokens = Math.max(0, budget.maxEstimatedTokens - reserved.estimatedTokens);
-	if (maxEstimatedTokens < estimateTokensFromChars(MIN_MEMORY_LINE_CHARS)) {
-		return { ...disabled("reserved_records_consume_budget", budget.compact) };
+	if (!(maxEstimatedTokens >= MIN_MEMORY_LINE_TOKENS)) {
+		return disabled("reserved_records_consume_budget", budget.compact);
 	}
 	return {
 		...budget,
@@ -195,7 +184,7 @@ export function reserveMemoryPromptBudget(
 export function shareOfMemoryPromptBudget(budget: MemoryPromptBudget, share: number): MemoryPromptBudget {
 	if (!budget.enabled) return budget;
 	const maxEstimatedTokens = Math.floor(budget.maxEstimatedTokens * share);
-	if (maxEstimatedTokens < estimateTokensFromChars(MIN_MEMORY_LINE_CHARS)) {
+	if (!(maxEstimatedTokens >= MIN_MEMORY_LINE_TOKENS)) {
 		return disabled("budget_share_cannot_fit_minimum_line", budget.compact);
 	}
 	return {
@@ -206,18 +195,10 @@ export function shareOfMemoryPromptBudget(budget: MemoryPromptBudget, share: num
 	};
 }
 
-/**
- * Bytes one record limited to `share` of the allowance may take. The byte ceiling is deliberately loose (it is
- * a multiple of the token ceiling), so a share of it alone would let the record spend every estimated token;
- * the record is also held to the share of the token ceiling, at the estimator's characters per token, which
- * bounds its characters because a character is at least one byte.
- */
-export function memoryShareAllowanceBytes(budget: MemoryPromptBudget, share: number): number {
+/** Even an ASCII record must respect the token ceiling as well as the looser UTF-8 byte ceiling. */
+export function memoryAllowanceBytes(budget: MemoryPromptBudget): number {
 	if (!budget.enabled || budget.maxBytes === undefined) return 0;
-	return Math.min(
-		Math.floor(budget.maxBytes * share),
-		charsWithinEstimatedTokens(Math.floor(budget.maxEstimatedTokens * share)),
-	);
+	return Math.min(Math.floor(budget.maxBytes), charsWithinEstimatedTokens(budget.maxEstimatedTokens));
 }
 
 /**

@@ -3,15 +3,17 @@ import type { SessionManager } from "../../kernel/node.ts";
 import { requestedBackgroundForms } from "../../kernel/tool-call-arguments.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { ToolkitScript } from "../toolkit/script-registry.ts";
-import { executeToolkitScript, type ScriptExecution, type ScriptExecutor } from "../toolkit/script-runner.ts";
-import type {
-	ToolkitScriptAuthorizationDecision,
-	ToolkitScriptAuthorizationRequest,
-	ToolkitScriptAuthorizer,
-} from "../tools/run-toolkit-script.ts";
+import {
+	executeToolkitScript,
+	type ScriptExecution,
+	type ScriptExecutor,
+	type ToolkitScriptAuthorizationDecision,
+	type ToolkitScriptAuthorizationRequest,
+	type ToolkitScriptAuthorizer,
+} from "../toolkit/script-runner.ts";
 import { parseShellCommandSequence, stripShellInvocationPrefixes } from "../tools/shell-command-parser.ts";
 import { createTaskAutomationToolDefinition, type TaskAutomationInput } from "../tools/task-automation.ts";
-import type { TaskStepLike } from "./contracts.ts";
+import type { TaskAutomationDefinition, TaskStepLike } from "./contracts.ts";
 import { TASK_AUTOMATION_STATE_CUSTOM_TYPE } from "./session-task-automation.ts";
 import { TaskAutomationController } from "./task-automation-controller.ts";
 
@@ -38,6 +40,34 @@ export interface TaskAutomationProvenance {
 	readonly scriptHash: string;
 	readonly generation: number;
 	readonly verifiedAt?: string;
+}
+
+function provenanceOf(script: ToolkitScript): TaskAutomationProvenance | undefined {
+	return (script as { [TASK_AUTOMATION_PROVENANCE]?: TaskAutomationProvenance })[TASK_AUTOMATION_PROVENANCE];
+}
+
+function scriptPathKey(cwd: string, file: string): string {
+	const resolved = path.resolve(cwd, file);
+	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function matchingAutomation(
+	automations: readonly TaskAutomationDefinition[],
+	cwd: string,
+	scriptPath: string,
+	name?: string,
+) {
+	const key = name?.toLowerCase();
+	return automations.find((entry) => {
+		if (key !== undefined && entry.name.toLowerCase() === key) return true;
+		// Direct invocations compare against the authoring workspace. Toolkit metadata uses the active registry.
+		const registeredCwd = key === undefined ? (entry.workspaceCwd ?? cwd) : cwd;
+		return scriptPathKey(registeredCwd, entry.path) === scriptPath;
+	});
+}
+
+function rejectedScript(stderr: string): ScriptExecution {
+	return { exitCode: 1, stdout: "", stderr, durationMs: 0, timedOut: false };
 }
 
 export interface TaskAutomationContextPlan {
@@ -165,14 +195,7 @@ export class TaskAutomationRuntimeAdapter {
 	}
 
 	getController(): TaskAutomationController {
-		if (!this._controller) {
-			this._controller = new TaskAutomationController({
-				getCwd: this.deps.getCwd,
-				getSessionManager: this.deps.getSessionManager,
-				executor: this.deps.executor,
-				authorize: this.deps.authorize,
-			});
-		}
+		this._controller ??= new TaskAutomationController(this.deps);
 		return this._controller;
 	}
 
@@ -182,17 +205,15 @@ export class TaskAutomationRuntimeAdapter {
 	 * Worker exclusion is governed canonically through WORKER_FORBIDDEN_TOOLS.
 	 */
 	createToolDefinition(): ToolDefinition {
-		const controller = this.getController();
-		const baseDefinition = createTaskAutomationToolDefinition(controller);
-
 		return {
-			...baseDefinition,
+			...createTaskAutomationToolDefinition(this.getController()),
 			backgroundArguments: (input: TaskAutomationInput) =>
 				input.action === "run" || input.action === "validate" ? requestedBackgroundForms(input) : undefined,
-			execute: async (toolCallId, input: TaskAutomationInput, signal, onUpdate, context) => {
-				return baseDefinition.execute(toolCallId, input, signal, onUpdate, context);
-			},
 		};
+	}
+
+	private scriptScope() {
+		return { cwd: this.deps.getCwd(), sessionId: this.deps.getSessionManager().getSessionId() };
 	}
 
 	/**
@@ -202,29 +223,17 @@ export class TaskAutomationRuntimeAdapter {
 	 * Returns mutable ToolkitScript[] to satisfy getScripts contracts.
 	 */
 	getCombinedScripts(staticScripts: readonly ToolkitScript[]): ToolkitScript[] {
-		const controller = this.getController();
-		const dynamic = controller.getAdmittedScripts();
-		const cwd = this.deps.getCwd();
-		const sessionManager = this.deps.getSessionManager();
-		const sessionId = sessionManager.getSessionId();
-		const automations = controller.getAutomations();
-
-		const stampedDynamic: ToolkitScript[] = dynamic.map((d) => {
-			const matchingAuto = automations.find((a) => a.name.toLowerCase() === d.name.toLowerCase());
+		const dynamic = this.getController().getAdmittedScripts();
+		const scope = this.scriptScope();
+		const stampedDynamic: ToolkitScript[] = dynamic.map(({ script, ...evidence }) => {
 			const provenance: TaskAutomationProvenance = Object.freeze({
-				sessionId,
-				cwd,
-				automationName: d.name,
-				scriptPath: d.path,
-				runner: d.runner,
-				scriptHash: matchingAuto?.evidence?.scriptHash ?? "",
-				generation: matchingAuto?.generation ?? 1,
-				verifiedAt: matchingAuto?.evidence?.verifiedAt,
+				...scope,
+				...evidence,
+				automationName: script.name,
+				scriptPath: script.path,
+				runner: script.runner,
 			});
-			return {
-				...d,
-				[TASK_AUTOMATION_PROVENANCE]: provenance,
-			};
+			return { ...script, [TASK_AUTOMATION_PROVENANCE]: provenance };
 		});
 
 		if (stampedDynamic.length === 0) return [...staticScripts];
@@ -261,156 +270,90 @@ export class TaskAutomationRuntimeAdapter {
 	): Promise<ScriptExecution> {
 		const controller = this.getController();
 		const automations = controller.getAutomations();
-		const currentCwd = this.deps.getCwd();
-		const currentSessionId = this.deps.getSessionManager().getSessionId();
-		const scriptCanonical = path.resolve(currentCwd, script.path);
-
-		const provenance = (script as { [TASK_AUTOMATION_PROVENANCE]?: TaskAutomationProvenance })[
-			TASK_AUTOMATION_PROVENANCE
-		];
+		const { cwd: currentCwd, sessionId: currentSessionId } = this.scriptScope();
+		const scriptCanonical = scriptPathKey(currentCwd, script.path);
+		const provenance = provenanceOf(script);
 
 		if (provenance) {
 			if (provenance.sessionId !== currentSessionId) {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${provenance.automationName}" execution rejected: dynamic script provenance belongs to session "${provenance.sessionId}", not current session "${currentSessionId}". Scope switch invalidates pending execution.`,
-					durationMs: 0,
-					timedOut: false,
-				};
+				return rejectedScript(
+					`Task automation "${provenance.automationName}" execution rejected: dynamic script provenance belongs to session "${provenance.sessionId}", not current session "${currentSessionId}". Scope switch invalidates pending execution.`,
+				);
 			}
 
 			if (provenance.cwd !== currentCwd) {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${provenance.automationName}" execution rejected: dynamic script provenance belongs to workspace "${provenance.cwd}", not current workspace "${currentCwd}". Scope switch invalidates pending execution.`,
-					durationMs: 0,
-					timedOut: false,
-				};
+				return rejectedScript(
+					`Task automation "${provenance.automationName}" execution rejected: dynamic script provenance belongs to workspace "${provenance.cwd}", not current workspace "${currentCwd}". Scope switch invalidates pending execution.`,
+				);
 			}
 
 			const matched = automations.find((a) => a.name.toLowerCase() === provenance.automationName.toLowerCase());
 			if (!matched) {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${provenance.automationName}" is no longer active in the current task scope. Execution rejected.`,
-					durationMs: 0,
-					timedOut: false,
-				};
+				return rejectedScript(
+					`Task automation "${provenance.automationName}" is no longer active in the current task scope. Execution rejected.`,
+				);
+			}
+
+			if (matched.name.toLowerCase() !== script.name.toLowerCase()) {
+				return rejectedScript(
+					`Task automation "${provenance.automationName}" name drift detected (requested: ${script.name}, registered: ${matched.name}). Execution rejected.`,
+				);
 			}
 
 			if (
-				script.name.toLowerCase() !== provenance.automationName.toLowerCase() ||
-				matched.name.toLowerCase() !== script.name.toLowerCase()
+				scriptPathKey(currentCwd, matched.path) !== scriptCanonical ||
+				scriptPathKey(currentCwd, provenance.scriptPath) !== scriptCanonical
 			) {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${provenance.automationName}" name drift detected (requested: ${script.name}, registered: ${matched.name}). Execution rejected.`,
-					durationMs: 0,
-					timedOut: false,
-				};
-			}
-
-			const expectedCanonical = path.resolve(currentCwd, matched.path);
-			const provenanceCanonical = path.resolve(currentCwd, provenance.scriptPath);
-			const pathMatches =
-				process.platform === "win32"
-					? expectedCanonical.toLowerCase() === scriptCanonical.toLowerCase() &&
-						provenanceCanonical.toLowerCase() === scriptCanonical.toLowerCase()
-					: expectedCanonical === scriptCanonical && provenanceCanonical === scriptCanonical;
-
-			if (!pathMatches) {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${matched.name}" path drift detected (registered: ${matched.path}, requested: ${script.path}, provenance: ${provenance.scriptPath}). Execution rejected.`,
-					durationMs: 0,
-					timedOut: false,
-				};
+				return rejectedScript(
+					`Task automation "${matched.name}" path drift detected (registered: ${matched.path}, requested: ${script.path}, provenance: ${provenance.scriptPath}). Execution rejected.`,
+				);
 			}
 
 			if (matched.runner !== script.runner || matched.runner !== provenance.runner) {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${matched.name}" runner drift detected (registered: ${matched.runner}, requested: ${script.runner}, provenance: ${provenance.runner}). Execution rejected.`,
-					durationMs: 0,
-					timedOut: false,
-				};
+				return rejectedScript(
+					`Task automation "${matched.name}" runner drift detected (registered: ${matched.runner}, requested: ${script.runner}, provenance: ${provenance.runner}). Execution rejected.`,
+				);
 			}
 
 			const currentGeneration = matched.generation ?? 1;
 			if (currentGeneration !== provenance.generation) {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${matched.name}" generation mismatch (provenance generation: ${provenance.generation}, current: ${currentGeneration}). Automation was re-authored or modified since selection. Execution rejected.`,
-					durationMs: 0,
-					timedOut: false,
-				};
+				return rejectedScript(
+					`Task automation "${matched.name}" generation mismatch (provenance generation: ${provenance.generation}, current: ${currentGeneration}). Automation was re-authored or modified since selection. Execution rejected.`,
+				);
 			}
 
 			const currentHash = matched.evidence?.scriptHash ?? "";
 			if (!provenance.scriptHash || provenance.scriptHash !== currentHash) {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${matched.name}" hash mismatch (provenance hash: ${provenance.scriptHash || "none"}, current evidence hash: ${currentHash || "none"}). Execution rejected.`,
-					durationMs: 0,
-					timedOut: false,
-				};
+				return rejectedScript(
+					`Task automation "${matched.name}" hash mismatch (provenance hash: ${provenance.scriptHash || "none"}, current evidence hash: ${currentHash || "none"}). Execution rejected.`,
+				);
 			}
 
 			if (provenance.verifiedAt !== matched.evidence?.verifiedAt) {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${matched.name}" was re-validated since selection (provenance verifiedAt: ${provenance.verifiedAt}, current: ${matched.evidence?.verifiedAt}). Execution rejected.`,
-					durationMs: 0,
-					timedOut: false,
-				};
+				return rejectedScript(
+					`Task automation "${matched.name}" was re-validated since selection (provenance verifiedAt: ${provenance.verifiedAt}, current: ${matched.evidence?.verifiedAt}). Execution rejected.`,
+				);
 			}
 
 			if (matched.state !== "ready") {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${matched.name}" is not in ready state (current: ${matched.state}). Execution rejected.`,
-					durationMs: 0,
-					timedOut: false,
-				};
+				return rejectedScript(
+					`Task automation "${matched.name}" is not in ready state (current: ${matched.state}). Execution rejected.`,
+				);
 			}
 
 			return controller.executeAdmittedScript(matched.name, scriptArgs, signal);
 		}
 
 		// Also verify un-stamped scripts against active automations
-		const matchedAutomation = automations.find((a) => {
-			if (a.name.toLowerCase() === script.name.toLowerCase()) return true;
-			const aCanonical = path.resolve(currentCwd, a.path);
-			return process.platform === "win32"
-				? aCanonical.toLowerCase() === scriptCanonical.toLowerCase()
-				: aCanonical === scriptCanonical;
-		});
-
+		const matchedAutomation = matchingAutomation(automations, currentCwd, scriptCanonical, script.name);
 		if (matchedAutomation) {
-			const expectedCanonical = path.resolve(currentCwd, matchedAutomation.path);
-			const pathMatches =
-				process.platform === "win32"
-					? expectedCanonical.toLowerCase() === scriptCanonical.toLowerCase()
-					: expectedCanonical === scriptCanonical;
-
-			if (!pathMatches || matchedAutomation.runner !== script.runner) {
-				return {
-					exitCode: 1,
-					stdout: "",
-					stderr: `Task automation "${matchedAutomation.name}" metadata drift detected (runner: expected ${matchedAutomation.runner}, got ${script.runner}; path: expected ${matchedAutomation.path}, got ${script.path}). Execution rejected.`,
-					durationMs: 0,
-					timedOut: false,
-				};
+			if (
+				scriptPathKey(currentCwd, matchedAutomation.path) !== scriptCanonical ||
+				matchedAutomation.runner !== script.runner
+			) {
+				return rejectedScript(
+					`Task automation "${matchedAutomation.name}" metadata drift detected (runner: expected ${matchedAutomation.runner}, got ${script.runner}; path: expected ${matchedAutomation.path}, got ${script.path}). Execution rejected.`,
+				);
 			}
 
 			return controller.executeAdmittedScript(matchedAutomation.name, scriptArgs, signal);
@@ -423,16 +366,6 @@ export class TaskAutomationRuntimeAdapter {
 			signal,
 			executor: this.deps.executor,
 		});
-	}
-
-	/**
-	 * Determines whether a script is a dynamic registered task automation stamped with
-	 * TASK_AUTOMATION_PROVENANCE. Only stamped scripts are treated as dynamic scripts.
-	 */
-	isDynamicScript(script: ToolkitScript): boolean {
-		return Boolean(
-			(script as { [TASK_AUTOMATION_PROVENANCE]?: TaskAutomationProvenance })[TASK_AUTOMATION_PROVENANCE],
-		);
 	}
 
 	/**
@@ -451,7 +384,7 @@ export class TaskAutomationRuntimeAdapter {
 		staticAuthorizer: ToolkitScriptAuthorizer,
 		signal?: AbortSignal,
 	): Promise<ToolkitScriptAuthorizationDecision> {
-		if (this.isDynamicScript(request.script)) {
+		if (provenanceOf(request.script)) {
 			// Defer ONLY immutable provenance-stamped scripts; controller.run is the single authorizer owner
 			return { authorized: true };
 		}
@@ -459,19 +392,16 @@ export class TaskAutomationRuntimeAdapter {
 		// Reject un-stamped script that matches any active registered automation
 		const automations = this.getController().getAutomations();
 		const cwd = this.deps.getCwd();
-		const scriptCanonical = path.resolve(cwd, request.script.path);
-		const matchingAutomation = automations.find((a) => {
-			if (a.name.toLowerCase() === request.script.name.toLowerCase()) return true;
-			const aCanonical = path.resolve(cwd, a.path);
-			return process.platform === "win32"
-				? aCanonical.toLowerCase() === scriptCanonical.toLowerCase()
-				: aCanonical === scriptCanonical;
-		});
-
-		if (matchingAutomation) {
+		const matched = matchingAutomation(
+			automations,
+			cwd,
+			scriptPathKey(cwd, request.script.path),
+			request.script.name,
+		);
+		if (matched) {
 			return {
 				authorized: false,
-				reason: `Script "${request.script.name}" matches task automation "${matchingAutomation.name}" but lacks dynamic provenance. Discover a fresh script from the registry before authorizing.`,
+				reason: `Script "${request.script.name}" matches task automation "${matched.name}" but lacks dynamic provenance. Discover a fresh script from the registry before authorizing.`,
 			};
 		}
 
@@ -485,24 +415,22 @@ export class TaskAutomationRuntimeAdapter {
 		this.getController().assertTaskStepsTransition(previous, next);
 	}
 
-	private matchesRegisteredScript(
-		candidatePath: string,
-		executionCwd?: string,
-	): { name: string; path: string } | undefined {
-		const execCwd = executionCwd ?? this.deps.getCwd();
-		const resolvedCandidate = path.resolve(execCwd, candidatePath);
-		const automations = this.getController().getAutomations();
-		const defaultCwd = this.deps.getCwd();
-
-		for (const automation of automations) {
-			const authoringCwd = automation.workspaceCwd ?? defaultCwd;
-			const resolvedScript = path.resolve(authoringCwd, automation.path);
-			const isMatch =
-				process.platform === "win32"
-					? resolvedCandidate.toLowerCase() === resolvedScript.toLowerCase()
-					: resolvedCandidate === resolvedScript;
-			if (isMatch) {
-				return { name: automation.name, path: automation.path };
+	private checkDirectInvocations(
+		kind: "shell" | "process",
+		invocations: readonly (readonly string[])[],
+		automations: readonly TaskAutomationDefinition[],
+		cwd?: string,
+	): { block: true; reason: string } | undefined {
+		const workspace = this.deps.getCwd();
+		for (const argv of invocations) {
+			for (const candidate of extractInvocationScriptCandidates(argv)) {
+				const matched = matchingAutomation(automations, workspace, scriptPathKey(cwd ?? workspace, candidate));
+				if (matched) {
+					return {
+						block: true,
+						reason: `Direct ${kind} execution of registered automation script "${matched.name}" (${matched.path}) is gated. Use 'task_automation' (run) or 'run_toolkit_script' to execute with verification evidence and audit tracking.`,
+					};
+				}
 			}
 		}
 		return undefined;
@@ -521,22 +449,7 @@ export class TaskAutomationRuntimeAdapter {
 		if (automations.length === 0) return undefined;
 
 		const parsed = parseShellCommandSequence(command, { redirects: "drop" });
-		if (!parsed) return undefined;
-
-		for (const argv of parsed.invocations) {
-			const candidates = extractInvocationScriptCandidates(argv);
-			for (const candidate of candidates) {
-				const matched = this.matchesRegisteredScript(candidate, cwd);
-				if (matched) {
-					return {
-						block: true,
-						reason: `Direct shell execution of registered automation script "${matched.name}" (${matched.path}) is gated. Use 'task_automation' (run) or 'run_toolkit_script' to execute with verification evidence and audit tracking.`,
-					};
-				}
-			}
-		}
-
-		return undefined;
+		return parsed ? this.checkDirectInvocations("shell", parsed.invocations, automations, cwd) : undefined;
 	}
 
 	/**
@@ -550,18 +463,7 @@ export class TaskAutomationRuntimeAdapter {
 		const automations = this.getController().getAutomations();
 		if (automations.length === 0) return undefined;
 
-		const candidates = extractInvocationScriptCandidates([executable, ...args]);
-		for (const candidate of candidates) {
-			const matched = this.matchesRegisteredScript(candidate, cwd);
-			if (matched) {
-				return {
-					block: true,
-					reason: `Direct process execution of registered automation script "${matched.name}" (${matched.path}) is gated. Use 'task_automation' (run) or 'run_toolkit_script' to execute with verification evidence and audit tracking.`,
-				};
-			}
-		}
-
-		return undefined;
+		return this.checkDirectInvocations("process", [[executable, ...args]], automations, cwd);
 	}
 
 	/**

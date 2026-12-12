@@ -38,7 +38,7 @@ function assertSuccessorHeadroom(state: TaskRuntimeProjection, taskId: string): 
 	const objective = state.objectives[task.task.objectiveId]?.objective;
 	if (objective?.status !== "active")
 		throw new DurableTaskRuntimeError(`Model transfer objective '${task.task.objectiveId}' is not active.`);
-	if (pendingApprovalForTask(state, taskId))
+	if (pendingApprovalForTask(state, task.task))
 		throw new DurableTaskRuntimeError(`Task '${taskId}' is awaiting approval.`);
 	assertTaskAttemptBudgetForState(task, objective);
 	assertRecordHasCapacity(state.agents, MAX_ORCHESTRATION_AGENT_BINDINGS, "agent binding");

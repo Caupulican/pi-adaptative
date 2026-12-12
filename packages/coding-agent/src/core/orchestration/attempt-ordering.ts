@@ -1,5 +1,9 @@
 import { nativeAgentIdForAttempt } from "./attempt-agent-identity.ts";
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "./task-runtime.ts";
+import {
+	type AttemptRuntimeState,
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+	type TaskRuntimeProjection,
+} from "./task-runtime-state.ts";
 
 /**
  * Project the latest logical-agent attempt from the attempt projection's durable insertion order.
@@ -19,7 +23,7 @@ export function selectedTaskAttempt(
 		const attempt = snapshot.attempts[ids[index]!];
 		if (!attempt) continue;
 		latest ??= attempt;
-		if (["queued", "leased", "running", "suspended"].includes(attempt.status)) return attempt;
+		if (NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) return attempt;
 	}
 	return latest;
 }

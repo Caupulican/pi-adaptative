@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { getOpenAICodexUsage, listOpenAICodexAccountModels } from "../src/providers/openai-codex-account.ts";
+import {
+	getOpenAICodexUsage,
+	listOpenAICodexAccountModels,
+	OpenAICodexAccountError,
+} from "../src/providers/openai-codex-account.ts";
 
 const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "fixture-account" } };
 const accessToken = `fixture.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.fixture`;
@@ -14,6 +18,15 @@ function catalogResponse(bytes: number): Response {
 }
 
 describe("Codex account response limits", () => {
+	it("retains provider-specific errors and server retry timing", async () => {
+		const usage = getOpenAICodexUsage({
+			accessToken,
+			fetch: async () => new Response(null, { status: 429, headers: { "retry-after": "3" } }),
+		});
+		await expect(usage).rejects.toBeInstanceOf(OpenAICodexAccountError);
+		await expect(usage).rejects.toMatchObject({ name: "OpenAICodexAccountError", status: 429, retryAfterMs: 3000 });
+	});
+
 	it.each([893_483, catalogLimit])("reads a %i-byte model listing containing provider instructions", async (bytes) => {
 		const models = await listOpenAICodexAccountModels({ accessToken, fetch: async () => catalogResponse(bytes) });
 		expect(models).toEqual([

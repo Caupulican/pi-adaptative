@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,6 +18,17 @@ import { runWorker } from "../src/core/delegation/worker-runner.ts";
 import { GoalLoopController } from "../src/core/goal-loop-controller.ts";
 import { createGoalState } from "../src/core/goals/goal-state.ts";
 import { applyAutoLearnProposals } from "../src/core/learning/auto-learn-proposals.ts";
+import {
+	appendLearningDecisionSnapshot,
+	getLearningDecisionSnapshots,
+} from "../src/core/learning/session-learning-decision.ts";
+import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import {
+	ReflectionController,
+	type ReflectionControllerDeps,
+	SKILL_OVERLAP_CONSOLIDATION_REASON_CODE,
+} from "../src/core/reflection-controller.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import {
 	DEFAULT_AUTO_DISCOVERED_SKILL_HEADERS,
 	MAX_DISCOVERED_SKILL_HEADERS,
@@ -51,6 +62,7 @@ import {
 	recordActiveRunInfraStall,
 } from "../src/kernel/reliability/index.ts";
 import { withRunInfraDegradationTracker } from "../src/kernel/reliability/node.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
 function writeTestSkill(root: string, name: string, description: string, body = `Steps for ${name}.`): string {
 	const dir = join(root, name);
@@ -77,6 +89,58 @@ function makeAssistantMessage(
 }
 
 describe("skill discovery dedup, repair hygiene, reliability guards, and read continuation", () => {
+	it("records a learner's overlapping skill as one proposal in the audit, snapshot and telemetry", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-learner-overlap-"));
+		const manager = SessionManager.inMemory(ownerSessionStorageRoots(root), root);
+		const settings = SettingsManager.inMemory({
+			memorySystem: "icm",
+			autonomy: { mode: "full" },
+			autoLearn: { enabled: true, applyHighConfidence: true },
+		});
+		const telemetry: AutonomyTelemetryEvent[] = [];
+		const deps: Partial<ReflectionControllerDeps> = {
+			getAgentDir: () => root,
+			getCwd: () => root,
+			getSettingsManager: () => settings,
+			getSessionManager: () => manager,
+			getReflectionSignal: () => new AbortController().signal,
+			getSkillsForAudit: () => loadSkillsFromDir({ dir: join(root, "skills"), source: "user" }).skills,
+			isDisposed: () => false,
+			standing: { ownsLearning: true },
+			saveLearningDecisionSnapshot: (decision) => appendLearningDecisionSnapshot(manager, decision),
+			emitAutonomyTelemetry: (event) => telemetry.push(event),
+		};
+		const controller = new ReflectionController(deps as ReflectionControllerDeps);
+		try {
+			const description = "Verify pipeline canary stages, checksums, rollout metrics and rollback thresholds.";
+			writeTestSkill(join(root, "skills"), "pipeline-review", description);
+			const result = await controller.applyLearnerWrites(
+				[{ kind: "promote_skill", name: "pipeline-check", description, body: "Verify rollout metrics." }],
+				{ runId: "overlap" },
+			);
+			const reasonCode = SKILL_OVERLAP_CONSOLIDATION_REASON_CODE;
+			const proposal = { kind: "proposal", reasonCode, layer: "skill" };
+			expect(result).toMatchObject({ applied: true, entries: [{ outcome: { action: "propose", reasonCode } }] });
+			const audits = controller.getLearningAuditRecords();
+			expect(audits).toMatchObject([
+				{ action: "propose", reasonCode, decision: { kind: "proposal", reasonCode, requiresApproval: true } },
+			]);
+			expect(audits[0]?.rollback).toBeUndefined();
+			expect(getLearningDecisionSnapshots(manager.getEntries())).toEqual([audits[0]?.decision]);
+			expect(telemetry.map(({ type, payload }) => ({ type, payload }))).toEqual([
+				{
+					type: AUTONOMY_TELEMETRY_EVENT_TYPES.learningDecision,
+					payload: { ...proposal, confidence: audits[0]?.decision.confidence, requiresApproval: true },
+				},
+				{ type: AUTONOMY_TELEMETRY_EVENT_TYPES.approvalRequest, payload: proposal },
+			]);
+			expect(existsSync(join(root, "skills", "pipeline-check", "SKILL.md"))).toBe(false);
+		} finally {
+			controller.dispose();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("suppresses near-duplicate skills in discoverTopK and defaults turn discovery to top-3 within 8 LRU slots", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-skill-dedup-test-"));
 		try {
@@ -510,9 +574,6 @@ describe("skill discovery dedup, repair hygiene, reliability guards, and read co
 				}),
 			getGoalStateSnapshot: () => undefined,
 			getActiveLaneCount: () => 0,
-			getSessionEvidenceBundleHistory: () => [],
-			getSessionWorkerClaimHistory: () => [],
-			getSessionLearningDecisionHistory: () => [],
 			getLearningAuditRecords: () => [],
 		});
 		telemetry.recordInfraDegradation({ ...snap, source: "worker", reasonCode: "infra_degraded" });
@@ -679,7 +740,9 @@ describe("skill discovery dedup, repair hygiene, reliability guards, and read co
 
 		// Multi-byte UTF-8 boundary stays valid and strictly bounded.
 		const utf8Lines = Array.from({ length: 200 }, (_, index) => `linha-${index + 1}: ${"é".repeat(35)}`).join("\n");
-		const utf8Bounded = boundReadResult(utf8Lines, { firstLine: 1 });
+		expect(boundReadResult("\uFEFFshort").text).toBe("\uFEFFshort");
+		const utf8Bounded = boundReadResult(`\uFEFF${utf8Lines}`, { firstLine: 1 });
+		expect(utf8Bounded.text.startsWith("\uFEFF")).toBe(false);
 		expect(utf8Bounded.truncated).toBe(true);
 		expect(Buffer.byteLength(utf8Bounded.text, "utf8")).toBeLessThanOrEqual(LOCAL_READ_RESULT_BYTES);
 		expect(utf8Bounded.text).not.toContain("\uFFFD");

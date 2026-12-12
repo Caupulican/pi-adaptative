@@ -23,6 +23,10 @@ export function circleEl(x, y, r, attrs) {
 	return `<circle cx="${px(x)}" cy="${px(y)}" r="${px(r)}" ${attrs}/>`;
 }
 
+export function pointRing(x, y, u, colour, progress, gap, radius = 0) {
+	return circleEl(x, y, radius + (gap + 1.6 * progress) * u, `${strokeOf(colour, u * 0.16)} opacity="${alphaOf((1 - progress) * 0.9)}"`);
+}
+
 /** One line of text from parts, each with its own colour and weight. */
 export function words(scene, x, y, size, parts, anchor = "start", alpha = 1) {
 	const spans = parts

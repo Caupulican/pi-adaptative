@@ -129,32 +129,9 @@ const SINGLE_CHAR_OPS = new Set(["+", "-", "*", "/", "%", "<", ">", "!", "~", "&
 const ID_START_NON_ASCII = /^[\p{ID_Start}$_]/u;
 const ID_CONT_NON_ASCII = /^[\p{ID_Continue}$\u200c\u200d]/u;
 
-export function utf8ByteLength(text: string): number {
-	let bytes = 0;
-	for (let i = 0; i < text.length; i++) {
-		const code = text.charCodeAt(i);
-		if (code < 0x80) {
-			bytes += 1;
-		} else if (code < 0x800) {
-			bytes += 2;
-		} else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-			const next = text.charCodeAt(i + 1);
-			if (next >= 0xdc00 && next <= 0xdfff) {
-				bytes += 4;
-				i++;
-				continue;
-			}
-			bytes += 3;
-		} else {
-			bytes += 3;
-		}
-	}
-	return bytes;
-}
-
 export function exceedsUtf8Limit(text: string, maxBytes: number): boolean {
 	if (text.length * 3 <= maxBytes) return false;
-	return utf8ByteLength(text) > maxBytes;
+	return Buffer.byteLength(text) > maxBytes;
 }
 
 function isDigit(code: number): boolean {
@@ -249,6 +226,11 @@ export function tokenize(source: string): Token[] {
 		startCol: number,
 		extra?: { numValue?: number; raw?: string; flags?: string },
 	): void {
+		if ((type === "string" || extra?.raw !== undefined) && exceedsUtf8Limit(value, MAX_STRING_BYTES)) {
+			throw new CodeModeLimitError(
+				`${type === "string" ? "String" : "Template"} literal exceeds maximum string size`,
+			);
+		}
 		if (type === "punc" && value === "(") {
 			const prev = tokens[tokens.length - 1];
 			const prev2 = tokens[tokens.length - 2];
@@ -294,21 +276,6 @@ export function tokenize(source: string): Token[] {
 				return "\f";
 			case "v":
 				return "\v";
-			case "\\":
-				return "\\";
-			case "'":
-				return "'";
-			case '"':
-				return '"';
-			case "`":
-				return "`";
-			case "$":
-				return "$";
-			case "0":
-				if (pos < len && isDigit(source.charCodeAt(pos))) {
-					throw new CodeModeSyntaxError("Octal escapes are not allowed", startLine, startCol);
-				}
-				return "\0";
 			case "x": {
 				const hex = source.slice(pos, pos + 2);
 				if (hex.length < 2 || !isHexDigit(hex.charCodeAt(0)) || !isHexDigit(hex.charCodeAt(1))) {
@@ -343,10 +310,10 @@ export function tokenize(source: string): Token[] {
 				return String.fromCharCode(Number.parseInt(hex, 16));
 			}
 			default:
-				if (!inTemplate && isDigit(ch.charCodeAt(0))) {
+				if (ch === "0" ? pos < len && isDigit(source.charCodeAt(pos)) : !inTemplate && isDigit(ch.charCodeAt(0))) {
 					throw new CodeModeSyntaxError("Octal escapes are not allowed", startLine, startCol);
 				}
-				return ch;
+				return ch === "0" ? "\0" : ch;
 		}
 	}
 
@@ -357,15 +324,10 @@ export function tokenize(source: string): Token[] {
 			const ch = source[pos];
 			if (ch === quote) {
 				pos++;
-				if (exceedsUtf8Limit(out, MAX_STRING_BYTES)) {
-					throw new CodeModeLimitError("String literal exceeds maximum string size");
-				}
 				pushToken("string", out, startLine, startCol);
 				return;
 			}
-			if (ch === "\n" || ch === "\r") {
-				throw new CodeModeSyntaxError("Unterminated string literal", startLine, startCol);
-			}
+			if (ch === "\n" || ch === "\r") break;
 			if (ch === "\\") {
 				pos++;
 				out += readEscape(false, line, col());
@@ -383,23 +345,19 @@ export function tokenize(source: string): Token[] {
 		const rawStart = pos;
 		while (pos < len) {
 			const ch = source[pos];
-			if (ch === "`") {
+			const substitution = ch === "$" && source[pos + 1] === "{";
+			if (ch === "`" || substitution) {
 				const raw = source.slice(rawStart, pos).replace(/\r\n?/g, "\n");
-				pos++;
-				if (exceedsUtf8Limit(cooked, MAX_STRING_BYTES)) {
-					throw new CodeModeLimitError("Template literal exceeds maximum string size");
-				}
-				pushToken(isHead ? "templateNoSub" : "templateTail", cooked, startLine, startCol, { raw });
-				return;
-			}
-			if (ch === "$" && source[pos + 1] === "{") {
-				const raw = source.slice(rawStart, pos).replace(/\r\n?/g, "\n");
-				pos += 2;
-				if (exceedsUtf8Limit(cooked, MAX_STRING_BYTES)) {
-					throw new CodeModeLimitError("Template literal exceeds maximum string size");
-				}
-				templateBraceStack.push(0);
-				pushToken(isHead ? "templateHead" : "templateMiddle", cooked, startLine, startCol, { raw });
+				pos += substitution ? 2 : 1;
+				if (substitution) templateBraceStack.push(0);
+				const type = substitution
+					? isHead
+						? "templateHead"
+						: "templateMiddle"
+					: isHead
+						? "templateNoSub"
+						: "templateTail";
+				pushToken(type, cooked, startLine, startCol, { raw });
 				return;
 			}
 			if (ch === "\\") {
@@ -421,14 +379,10 @@ export function tokenize(source: string): Token[] {
 		let inClass = false;
 		while (pos < len) {
 			const ch = source[pos];
-			if (ch === "\n" || ch === "\r") {
-				throw new CodeModeSyntaxError("Unterminated regular expression literal", startLine, startCol);
-			}
+			if (ch === "\n" || ch === "\r") break;
 			if (ch === "\\") {
 				pos++;
-				if (pos >= len || source[pos] === "\n" || source[pos] === "\r") {
-					throw new CodeModeSyntaxError("Unterminated regular expression literal", startLine, startCol);
-				}
+				if (pos >= len || source[pos] === "\n" || source[pos] === "\r") break;
 				pos++;
 				continue;
 			}

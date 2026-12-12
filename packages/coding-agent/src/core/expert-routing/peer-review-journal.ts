@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
@@ -47,10 +46,6 @@ const journalSchema = Type.Object({
 	sessionId: Type.String(),
 	reviews: Type.Array(receiptSchema, { maxItems: MAX_REVIEWS }),
 });
-
-export function peerReviewDigest(value: unknown): string {
-	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
 
 /** Branch-owned, bounded receipts. A pending record survives a crash without pretending review completed. */
 export class PeerReviewJournal {

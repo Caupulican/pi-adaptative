@@ -242,20 +242,12 @@ export class WorkerSupervisionCoordinator {
 		if (validationChurn) {
 			const steered = this.deps.supervisor.getPriorSteeringCount(observation.attemptId) > 0;
 			if (!steered || this.deps.supervisor.steerGraceElapsed(observation.attemptId, observation.toolCalls))
-				return this.steerValidationChurn(observation.agentId, observation, signal);
+				return this.steerValidationChurn(observation, steered, signal);
 		}
 		let verdict: WorkerSupervisionSignal | undefined;
 		try {
 			if (this.deps.isSemanticEnabled?.() === false) {
-				if (
-					!validationChurn &&
-					!observation.isStalled &&
-					!observation.isRepeating &&
-					this.deps.supervisor.getPriorSteeringCount(observation.attemptId) > 0 &&
-					this.deps.supervisor.steerGraceElapsed(observation.attemptId, observation.toolCalls)
-				) {
-					this.deps.supervisor.clearSteeringEpisode(observation.attemptId);
-				}
+				if (!validationChurn) this.deps.supervisor.clearRecoveredSteering(observation);
 				return undefined;
 			}
 			verdict = await this.deps.supervisor.observe(observation, signal);
@@ -279,25 +271,21 @@ export class WorkerSupervisionCoordinator {
 	 * building. This is deterministic: it does not need a semantic judgment to fire, and it is
 	 * applied through the same control surface as any other steer.
 	 */
-	async steerValidationChurn(
-		agentId: string,
-		attempt: LiveWorkerAttempt,
+	private async steerValidationChurn(
+		attempt: WorkerProgressObservation,
+		reroute: boolean,
 		signal?: AbortSignal,
 	): Promise<WorkerSupervisionSignal | undefined> {
-		const prior = this.deps.supervisor.getPriorSteeringCount(attempt.attemptId);
-		const reroute = prior > 0;
 		const verdict: WorkerSupervisionSignal = {
-			schema_version: "1.0",
-			signal_id: `sig-churn-${attempt.attemptId}-${++this.nextDeterministicSignalSequence}`,
-			objective_id: attempt.objectiveId,
-			task_id: attempt.taskId,
-			attempt_id: attempt.attemptId,
+			...this.deps.supervisor.signalIdentity(
+				attempt,
+				`sig-churn-${attempt.attemptId}-${++this.nextDeterministicSignalSequence}`,
+			),
 			action: reroute ? "stop_and_reroute" : "steer_once",
 			certificate_id: "deterministic:validation_churn",
 			reason_codes: reroute
 				? ["validation_churn_without_implementation", "worker_stalled_repeated_reroute"]
 				: ["validation_churn_without_implementation"],
-			created_at: new Date().toISOString(),
 			explanation: reroute
 				? "Worker rerouted · repeated broad validation after a prior steer"
 				: VALIDATION_CHURN_DIRECTIVE,
@@ -305,7 +293,7 @@ export class WorkerSupervisionCoordinator {
 				? "Worker rerouted · repeated broad validation with no new implementation"
 				: "Worker steered · repeated broad validation with no new implementation",
 		};
-		return this.applyAndRecord(verdict, { ...attempt, agentId }, VALIDATION_CHURN_DIRECTIVE, signal);
+		return this.applyAndRecord(verdict, { ...attempt }, VALIDATION_CHURN_DIRECTIVE, signal);
 	}
 
 	private async applyControl(

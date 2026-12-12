@@ -18,6 +18,7 @@
  * `<git-common-dir>/pi-audits/census/` (never tracked), or to `<agent-dir>/state/census/` outside a repository. An
  * explicit `--out` inside the working tree is refused. The default agent dir is `PI_CODING_AGENT_DIR` or `~/.pi/agent`.
  */
+import { isRecord } from "../packages/ai/src/utils/value-guards.ts";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -207,7 +208,7 @@ function readObservations(file, classes) {
 	const observations = { present: existsSync(file), keys: 0, invalid: 0, note: OBSERVATION_NOTE };
 	if (!observations.present) return observations;
 	const table = JSON.parse(readFileSync(file, "utf8"))?.observations;
-	if (!table || typeof table !== "object" || Array.isArray(table)) {
+	if (!isRecord(table)) {
 		throw new Error("learning-observations.json has no observations table");
 	}
 	for (const [hash, entry] of Object.entries(table)) {

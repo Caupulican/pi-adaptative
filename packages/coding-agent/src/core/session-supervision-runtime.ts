@@ -13,10 +13,9 @@ import {
 	type ResumeWorkerLaunchOutcome,
 	startProcessMatrixRuntime,
 } from "./process-matrix/runtime.ts";
-import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
+import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import { getBoundWorktreeLaneKey } from "./worktree-sync/lane-binding.ts";
-import type { WorktreeSyncRuntimeHandle } from "./worktree-sync/runtime.ts";
-import { startWorktreeSyncRuntime } from "./worktree-sync/runtime.ts";
+import { startWorktreeSyncRuntime, type WorktreeSyncRuntimeHandle } from "./worktree-sync/runtime.ts";
 
 function rejectionReasons(results: readonly PromiseSettledResult<unknown>[]): unknown[] {
 	return results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
@@ -25,17 +24,6 @@ function rejectionReasons(results: readonly PromiseSettledResult<unknown>[]): un
 function throwLifecycleErrors(errors: readonly unknown[], message: string): void {
 	if (errors.length === 1) throw errors[0];
 	if (errors.length > 1) throw new AggregateError(errors, message);
-}
-
-async function stopSupervisionHandles(
-	worktreeSync: WorktreeSyncRuntimeHandle | undefined,
-	processMatrix: ProcessMatrixRuntimeHandle | undefined,
-): Promise<void> {
-	const results = await Promise.allSettled([
-		Promise.resolve().then(() => worktreeSync?.stop()),
-		Promise.resolve().then(() => processMatrix?.stop()),
-	]);
-	throwLifecycleErrors(rejectionReasons(results), "Session supervision shutdown failed.");
 }
 
 export interface SessionSupervisionRuntimeOptions {
@@ -74,6 +62,8 @@ export class SessionSupervisionRuntime implements AgentSessionRuntimeResource {
 		generation: number,
 	): Promise<void> {
 		await this.stopHandles();
+		const current = () => generation === this.generation;
+		if (!current()) return;
 		const sessionManager = active.sessionManager;
 		const settingsManager = active.services.settingsManager;
 		const sessionId = sessionManager.getSessionId();
@@ -98,21 +88,35 @@ export class SessionSupervisionRuntime implements AgentSessionRuntimeResource {
 			contextPointers: [],
 		});
 
+		const notify = async (customType: string, content: string) => {
+			// A resolved process-matrix notice acknowledges a durable terminal handoff.
+			if (!current()) throw new Error("Session superseded.");
+			await session.sendCustomMessage(
+				{ customType, content, display: true },
+				{ triggerTurn: true, deliverAs: "steer" },
+			);
+		};
+		const launch = async <T>(start: () => Promise<T>) => (current() ? start() : undefined);
 		const [worktreeResult, processMatrixResult] = await Promise.allSettled([
-			Promise.resolve().then(() =>
+			launch(() =>
 				startWorktreeSyncRuntime({
 					cwd: sessionManager.getCwd(),
 					agentDir: this.options.agentDir,
-					settingsManager: settingsManager,
+					settingsManager,
 					sessionId,
 					integrationBranch: () => session.localCommitBranch() || undefined,
 					notify: (text) => {
-						void this.notify(session, "worktree-sync-notice", text).catch(() => {});
+						void notify("worktree-sync-notice", text).catch((error) => {
+							if (current())
+								this.options.onDiagnostic(
+									`worktree-sync-notice: failed to notify session: ${error instanceof Error ? error.message : String(error)}`,
+								);
+						});
 					},
 					onDiagnostic: this.options.onDiagnostic,
 				}),
 			),
-			Promise.resolve().then(() =>
+			launch(() =>
 				startProcessMatrixRuntime({
 					agentDir: this.options.agentDir,
 					parentOwnership: createCollaborationPeerContext()?.parentOwnership,
@@ -120,38 +124,36 @@ export class SessionSupervisionRuntime implements AgentSessionRuntimeResource {
 					...(taskRef ? { taskRef } : {}),
 					taskSummary: goal?.userGoal,
 					allowAutomaticRecovery: goal === undefined || isGoalExecutionActive(goal.status),
-					resumeWorker: (payload) => this.options.resumeWorker(payload, sessionId),
+					resumeWorker: async (payload) =>
+						current()
+							? this.options.resumeWorker(payload, sessionId)
+							: { started: false, reason: "Session superseded." },
 					settings: settingsManager.getProcessMatrixSettings(),
 					observeProcess: this.options.observeProcess,
-					notify: (text) => this.notify(session, "process-matrix-notice", text),
-					recordClockJump: (record) =>
-						runOrQueueSessionMutation(sessionManager, () =>
-							sessionManager.appendCustomEntry(CLOCK_JUMP_CUSTOM_TYPE, record),
-						),
+					notify: (text) => notify("process-matrix-notice", text),
+					recordClockJump: (record) => {
+						if (current()) runOrQueueCustomEntry(sessionManager, CLOCK_JUMP_CUSTOM_TYPE, record);
+					},
 					onDiagnostic: this.options.onDiagnostic,
-					requestExit: this.options.requestExit,
+					requestExit: async () => {
+						if (current()) await this.options.requestExit();
+					},
 				}),
 			),
 		]);
-		const worktreeSync = worktreeResult.status === "fulfilled" ? worktreeResult.value : undefined;
-		const processMatrix = processMatrixResult.status === "fulfilled" ? processMatrixResult.value : undefined;
+		this.worktreeSync = worktreeResult.status === "fulfilled" ? worktreeResult.value : undefined;
+		this.processMatrix = processMatrixResult.status === "fulfilled" ? processMatrixResult.value : undefined;
 		const startupErrors = rejectionReasons([worktreeResult, processMatrixResult]);
-		if (startupErrors.length > 0) {
-			try {
-				await stopSupervisionHandles(worktreeSync, processMatrix);
-			} catch (error) {
-				startupErrors.push(error);
-			}
-			throwLifecycleErrors(startupErrors, "Session supervision startup failed.");
-			return;
+		if (current()) {
+			if (!startupErrors.length) return;
+			this.generation++; // Invalidate callbacks before rolling back a partial start.
 		}
-
-		if (generation !== this.generation) {
-			await stopSupervisionHandles(worktreeSync, processMatrix);
-			return;
+		try {
+			await this.stopHandles();
+		} catch (error) {
+			startupErrors.push(error);
 		}
-		this.worktreeSync = worktreeSync;
-		this.processMatrix = processMatrix;
+		throwLifecycleErrors(startupErrors, "Session supervision startup failed.");
 	}
 
 	stop(): Promise<void> {
@@ -170,19 +172,10 @@ export class SessionSupervisionRuntime implements AgentSessionRuntimeResource {
 		const processMatrix = this.processMatrix;
 		this.worktreeSync = undefined;
 		this.processMatrix = undefined;
-		await stopSupervisionHandles(worktreeSync, processMatrix);
-	}
-
-	private async notify(session: AgentSession, customType: string, text: string): Promise<void> {
-		try {
-			await session.sendCustomMessage(
-				{ customType, content: text, display: true },
-				{ triggerTurn: true, deliverAs: "steer" },
-			);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			this.options.onDiagnostic(`${customType}: failed to notify session: ${message}`);
-			throw error;
-		}
+		const results = await Promise.allSettled([
+			Promise.resolve().then(() => worktreeSync?.stop()),
+			Promise.resolve().then(() => processMatrix?.stop()),
+		]);
+		throwLifecycleErrors(rejectionReasons(results), "Session supervision shutdown failed.");
 	}
 }

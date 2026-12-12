@@ -8,7 +8,7 @@
  * read accessors) while interactive-mode keeps thin delegating wrappers.
  */
 
-import type { Container, Keybinding, MarkdownTheme, TUI } from "@caupulican/pi-tui";
+import type { Component, Container, Keybinding, MarkdownTheme, TUI } from "@caupulican/pi-tui";
 import { Markdown, Spacer, Text, visibleWidth } from "@caupulican/pi-tui";
 import { getDebugLogPath } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
@@ -19,13 +19,13 @@ import {
 } from "../../core/cost/cost-summary.ts";
 import { retainedWorkerTaskSpend } from "../../core/cost/worker-task-spend.ts";
 import type { ExtensionRunner } from "../../core/extensions/index.ts";
-import type { AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
+import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../../core/learning/auto-learn-settings.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
-import type { AutoLearnSettings } from "../../core/settings/settings-schema.ts";
 import type { SettingsManager } from "../../core/settings-manager.ts";
 import { writeFileAtomicSync } from "../../core/util/atomic-file.ts";
-import { formatKeyText } from "../../presentation/keybinding-hints.ts";
+import { formatKeyText, keyDisplayText } from "../../presentation/keybinding-hints.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { getChangelogPath, parseChangelog } from "../../utils/changelog.ts";
@@ -38,31 +38,36 @@ import { selfCompactionGauge } from "./components/self-compaction-gauge.ts";
 import type { ShortcutSection } from "./components/shortcuts-window.ts";
 
 export interface ReportRenderHost {
-	readonly chatContainer: Container;
-	readonly ui: TUI;
+	readonly chatContainer: Pick<Container, "addChild">;
+	readonly ui: Pick<TUI, "requestRender">;
+}
+
+export function appendReport(host: ReportRenderHost, ...components: (Component | string)[]): void {
+	host.chatContainer.addChild(new Spacer(1));
+	for (const component of components)
+		host.chatContainer.addChild(typeof component === "string" ? new Text(component, 1, 0) : component);
+	host.ui.requestRender();
 }
 
 export interface UsageReportHost extends ReportRenderHost {
 	readonly session: AgentSession;
-	readonly settingsManager: Pick<SettingsManager, "getCostGuardSettings">;
+	readonly settingsManager: Pick<SettingsManager, "getCostGuardSettings"> & AutoLearnSettingsSource;
 	readonly modelRegistry: Pick<ModelRegistry, "isUsingSubscription">;
-	getCurrentAutoLearnSettings(): Required<AutoLearnSettings>;
 }
 
 export interface ChangelogReportHost extends ReportRenderHost {
 	getMarkdownThemeWithSettings(): MarkdownTheme;
 }
 
-export interface HotkeysReportHost extends ReportRenderHost {
+export interface HotkeysReportHost {
 	readonly extensionRunner: Pick<ExtensionRunner, "getShortcuts">;
 	readonly keybindings: KeybindingsManager;
 	/** Opens the shortcuts window over the conversation; nothing is written into it. */
 	showShortcuts(sections: readonly ShortcutSection[]): void;
-	getAppKeyDisplay(action: AppKeybinding): string;
-	getEditorKeyDisplay(action: Keybinding): string;
 }
 
 export interface DebugReportHost extends ReportRenderHost {
+	readonly ui: TUI;
 	readonly session: AgentSession;
 }
 
@@ -158,9 +163,7 @@ export function formatSelfCompactionInfo(session: Pick<AgentSession, "getSelfCom
 }
 
 export function handleSelfCompactInfoCommand(host: SelfCompactionReportHost): void {
-	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(new Text(formatSelfCompactionInfo(host.session), 1, 0));
-	host.ui.requestRender();
+	appendReport(host, formatSelfCompactionInfo(host.session));
 }
 
 export function handleUsageCommand(host: UsageReportHost): void {
@@ -168,7 +171,7 @@ export function handleUsageCommand(host: UsageReportHost): void {
 	const stats = host.session.getSessionStats();
 	const costs = host.session.getCostSummary();
 	const context = host.session.getContextUsage();
-	const autoLearn = host.getCurrentAutoLearnSettings();
+	const autoLearn = readAutoLearnPolicy(host.settingsManager).autoLearn;
 	const costGuard = host.session.getLastCostGuardDecision();
 	const costGuardSettings = host.settingsManager.getCostGuardSettings();
 	const activeModel = host.session.model;
@@ -304,8 +307,8 @@ export function handleUsageCommand(host: UsageReportHost): void {
 	}
 	info += `${theme.fg("dim", text.autoLearn)} ${autoLearn.enabled ? text.enabled : text.disabled}\n`;
 	info += `${theme.fg("dim", text.scavengerModel)} ${autoLearn.model || text.activeModel}\n`;
-	info += `${theme.fg("dim", text.reflectionCue)} ${autoLearn.reflectionReview ? text.enabled : text.disabled}${text.reflectionCueDetail(autoLearn.reflectionMinToolCalls)}\n`;
-	info += `${theme.fg("dim", text.concurrency)} ${text.concurrencyDetail(autoLearn.maxConcurrentLearners, autoLearn.cooldownMinutes)}\n\n`;
+	info += `${interfaceText().autoLearn.reflection(host.session.automaticReflectionEnabled, autoLearn.complexTaskToolCalls)}\n`;
+	info += `${theme.fg("dim", text.concurrency)} ${text.concurrencyDetail(autoLearn.maxConcurrentLearners)}\n\n`;
 
 	info += `${theme.bold(text.modelRouter)}\n`;
 	info += `${host.session.getModelRouterStatus((label) => theme.fg("dim", label))}\n\n`;
@@ -316,9 +319,7 @@ export function handleUsageCommand(host: UsageReportHost): void {
 	info += `${theme.fg("dim", "/auto-learn status|run")}: ${text.manualAutoLearn}\n`;
 	info += `${theme.fg("dim", "/context")}: ${text.manualContext}\n`;
 
-	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(new Text(info, 1, 0));
-	host.ui.requestRender();
+	appendReport(host, info);
 }
 
 export function handleChangelogCommand(host: ChangelogReportHost): void {
@@ -334,91 +335,57 @@ export function handleChangelogCommand(host: ChangelogReportHost): void {
 					.join("\n\n")
 			: text.empty;
 
-	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(new DynamicBorder());
-	host.chatContainer.addChild(new Text(theme.bold(theme.fg("accent", text.title)), 1, 0));
-	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(new Markdown(changelogMarkdown, 1, 1, host.getMarkdownThemeWithSettings()));
-	host.chatContainer.addChild(new DynamicBorder());
-	host.ui.requestRender();
+	appendReport(
+		host,
+		new DynamicBorder(),
+		new Text(theme.bold(theme.fg("accent", text.title)), 1, 0),
+		new Spacer(1),
+		new Markdown(changelogMarkdown, 1, 1, host.getMarkdownThemeWithSettings()),
+		new DynamicBorder(),
+	);
 }
 
 export function handleHotkeysCommand(host: HotkeysReportHost): void {
-	// Navigation keybindings
-	const cursorUp = host.getEditorKeyDisplay("tui.editor.cursorUp");
-	const cursorDown = host.getEditorKeyDisplay("tui.editor.cursorDown");
-	const cursorLeft = host.getEditorKeyDisplay("tui.editor.cursorLeft");
-	const cursorRight = host.getEditorKeyDisplay("tui.editor.cursorRight");
-	const cursorWordLeft = host.getEditorKeyDisplay("tui.editor.cursorWordLeft");
-	const cursorWordRight = host.getEditorKeyDisplay("tui.editor.cursorWordRight");
-	const cursorLineStart = host.getEditorKeyDisplay("tui.editor.cursorLineStart");
-	const cursorLineEnd = host.getEditorKeyDisplay("tui.editor.cursorLineEnd");
-	const jumpForward = host.getEditorKeyDisplay("tui.editor.jumpForward");
-	const jumpBackward = host.getEditorKeyDisplay("tui.editor.jumpBackward");
-	const pageUp = host.getEditorKeyDisplay("tui.editor.pageUp");
-	const pageDown = host.getEditorKeyDisplay("tui.editor.pageDown");
-
-	// Editing keybindings
-	const submit = host.getEditorKeyDisplay("tui.input.submit");
-	const newLine = host.getEditorKeyDisplay("tui.input.newLine");
-	const deleteWordBackward = host.getEditorKeyDisplay("tui.editor.deleteWordBackward");
-	const deleteWordForward = host.getEditorKeyDisplay("tui.editor.deleteWordForward");
-	const deleteToLineStart = host.getEditorKeyDisplay("tui.editor.deleteToLineStart");
-	const deleteToLineEnd = host.getEditorKeyDisplay("tui.editor.deleteToLineEnd");
-	const yank = host.getEditorKeyDisplay("tui.editor.yank");
-	const yankPop = host.getEditorKeyDisplay("tui.editor.yankPop");
-	const undo = host.getEditorKeyDisplay("tui.editor.undo");
-	const tab = host.getEditorKeyDisplay("tui.input.tab");
-
-	// App keybindings
-	const interrupt = host.getAppKeyDisplay("app.interrupt");
-	const clear = host.getAppKeyDisplay("app.clear");
-	const exit = host.getAppKeyDisplay("app.exit");
-	const suspend = host.getAppKeyDisplay("app.suspend");
-	const cycleThinkingLevel = host.getAppKeyDisplay("app.thinking.cycle");
-	const cycleModelForward = host.getAppKeyDisplay("app.model.cycleForward");
-	const selectModel = host.getAppKeyDisplay("app.model.select");
-	const expandTools = host.getAppKeyDisplay("app.tools.expand");
-	const toggleThinking = host.getAppKeyDisplay("app.thinking.toggle");
-	const externalEditor = host.getAppKeyDisplay("app.editor.external");
-	const cycleModelBackward = host.getAppKeyDisplay("app.model.cycleBackward");
-	const followUp = host.getAppKeyDisplay("app.message.followUp");
-	const dequeue = host.getAppKeyDisplay("app.message.dequeue");
-	const pasteImage = host.getAppKeyDisplay("app.clipboard.pasteImage");
-
-	const window = interfaceText().keys.window;
+	const keys = (...actions: Keybinding[]) =>
+		actions.map((action) => keyDisplayText(action, host.keybindings)).join(" / ");
+	const { window, bindings } = interfaceText().keys;
 	const rows = window.rows;
 	const sections: ShortcutSection[] = [
 		{
 			title: window.sections.navigation,
 			rows: [
 				{
-					keys: `${cursorUp} / ${cursorDown} / ${cursorLeft} / ${cursorRight}`,
+					keys: keys(
+						"tui.editor.cursorUp",
+						"tui.editor.cursorDown",
+						"tui.editor.cursorLeft",
+						"tui.editor.cursorRight",
+					),
 					action: rows.moveCursor,
 				},
-				{ keys: `${cursorWordLeft} / ${cursorWordRight}`, action: rows.moveByWord },
-				{ keys: cursorLineStart, action: rows.lineStart },
-				{ keys: cursorLineEnd, action: rows.lineEnd },
-				{ keys: jumpForward, action: rows.jumpForward },
-				{ keys: jumpBackward, action: rows.jumpBackward },
-				{ keys: `${pageUp} / ${pageDown}`, action: rows.scrollByPage },
+				{ keys: keys("tui.editor.cursorWordLeft", "tui.editor.cursorWordRight"), action: rows.moveByWord },
+				{ keys: keys("tui.editor.cursorLineStart"), action: rows.lineStart },
+				{ keys: keys("tui.editor.cursorLineEnd"), action: rows.lineEnd },
+				{ keys: keys("tui.editor.jumpForward"), action: rows.jumpForward },
+				{ keys: keys("tui.editor.jumpBackward"), action: rows.jumpBackward },
+				{ keys: keys("tui.editor.pageUp", "tui.editor.pageDown"), action: rows.scrollByPage },
 			],
 		},
 		{
 			title: window.sections.editing,
 			rows: [
-				{ keys: submit, action: rows.send },
+				{ keys: keys("tui.input.submit"), action: rows.send },
 				{
-					keys: newLine,
+					keys: keys("tui.input.newLine"),
 					action: rows.newLine(process.platform === "win32"),
 				},
-				{ keys: deleteWordBackward, action: rows.deleteWordBackwards },
-				{ keys: deleteWordForward, action: rows.deleteWordForwards },
-				{ keys: deleteToLineStart, action: rows.deleteToLineStart },
-				{ keys: deleteToLineEnd, action: rows.deleteToLineEnd },
-				{ keys: yank, action: rows.pasteDeleted },
-				{ keys: yankPop, action: rows.cyclePasted },
-				{ keys: undo, action: rows.undo },
+				{ keys: keys("tui.editor.deleteWordBackward"), action: rows.deleteWordBackwards },
+				{ keys: keys("tui.editor.deleteWordForward"), action: rows.deleteWordForwards },
+				{ keys: keys("tui.editor.deleteToLineStart"), action: rows.deleteToLineStart },
+				{ keys: keys("tui.editor.deleteToLineEnd"), action: rows.deleteToLineEnd },
+				{ keys: keys("tui.editor.yank"), action: rows.pasteDeleted },
+				{ keys: keys("tui.editor.yankPop"), action: rows.cyclePasted },
+				{ keys: keys("tui.editor.undo"), action: rows.undo },
 			],
 		},
 		{
@@ -438,25 +405,25 @@ export function handleHotkeysCommand(host: HotkeysReportHost): void {
 					"app.inspector.toggle",
 					"app.execution.maximize",
 				] as const
-			).map((action) => ({ keys: host.getAppKeyDisplay(action), action: interfaceText().keys.bindings[action] })),
+			).map((action) => ({ keys: keys(action), action: bindings[action] })),
 		},
 		{
 			title: window.sections.other,
 			rows: [
-				{ keys: tab, action: rows.pathCompletion },
-				{ keys: interrupt, action: rows.cancelAutocomplete },
-				{ keys: clear, action: rows.clearEditor },
-				{ keys: exit, action: rows.exitWhenEmpty },
-				{ keys: suspend, action: rows.suspend },
-				{ keys: cycleThinkingLevel, action: rows.cycleThinkingLevel },
-				{ keys: `${cycleModelForward} / ${cycleModelBackward}`, action: rows.cycleModels },
-				{ keys: selectModel, action: rows.openModelSelector },
-				{ keys: expandTools, action: rows.toggleToolOutput },
-				{ keys: toggleThinking, action: rows.toggleThinking },
-				{ keys: externalEditor, action: rows.externalEditor },
-				{ keys: followUp, action: rows.queueFollowUp },
-				{ keys: dequeue, action: rows.restoreQueued },
-				{ keys: pasteImage, action: rows.pasteImage },
+				{ keys: keys("tui.input.tab"), action: rows.pathCompletion },
+				{ keys: keys("app.interrupt"), action: rows.cancelAutocomplete },
+				{ keys: keys("app.clear"), action: rows.clearEditor },
+				{ keys: keys("app.exit"), action: rows.exitWhenEmpty },
+				{ keys: keys("app.suspend"), action: rows.suspend },
+				{ keys: keys("app.thinking.cycle"), action: rows.cycleThinkingLevel },
+				{ keys: keys("app.model.cycleForward", "app.model.cycleBackward"), action: rows.cycleModels },
+				{ keys: keys("app.model.select"), action: rows.openModelSelector },
+				{ keys: keys("app.tools.expand"), action: rows.toggleToolOutput },
+				{ keys: keys("app.thinking.toggle"), action: rows.toggleThinking },
+				{ keys: keys("app.editor.external"), action: rows.externalEditor },
+				{ keys: keys("app.message.followUp"), action: rows.queueFollowUp },
+				{ keys: keys("app.message.dequeue"), action: rows.restoreQueued },
+				{ keys: keys("app.clipboard.pasteImage"), action: rows.pasteImage },
 				{ keys: "/", action: rows.slashCommands },
 				{ keys: "!", action: rows.runBash },
 				{ keys: "!!", action: rows.runBashExcluded },
@@ -522,33 +489,22 @@ export function handleDebugCommand(host: DebugReportHost): void {
 
 	writeFileAtomicSync(debugLogPath, debugData, { mode: 0o600 });
 
-	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(
-		new Text(`${theme.fg("accent", text.written)}\n${theme.fg("muted", debugLogPath)}`, 1, 1),
-	);
-	host.ui.requestRender();
+	appendReport(host, new Text(`${theme.fg("accent", text.written)}\n${theme.fg("muted", debugLogPath)}`, 1, 1));
 }
 
-export function handleArminSaysHi(host: ReportRenderHost): void {
-	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(new ArminComponent(host.ui));
-	host.ui.requestRender();
+export function handleArminSaysHi(host: ReportRenderHost & { readonly ui: TUI }): void {
+	appendReport(host, new ArminComponent(host.ui));
 }
 
 export function handleDementedDelves(host: ReportRenderHost): void {
-	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(new EarendilAnnouncementComponent());
-	host.ui.requestRender();
+	appendReport(host, new EarendilAnnouncementComponent());
 }
 
-export function handleDaxnuts(host: ReportRenderHost): void {
-	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(new DaxnutsComponent(host.ui));
-	host.ui.requestRender();
-}
-
-export function checkDaxnutsEasterEgg(host: ReportRenderHost, model: { provider: string; id: string }): void {
+export function checkDaxnutsEasterEgg(
+	host: ReportRenderHost & { readonly ui: TUI },
+	model: { provider: string; id: string },
+): void {
 	if (model.provider === "opencode" && model.id.toLowerCase().includes("kimi-k2.5")) {
-		handleDaxnuts(host);
+		appendReport(host, new DaxnutsComponent(host.ui));
 	}
 }

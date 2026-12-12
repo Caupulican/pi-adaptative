@@ -5,7 +5,7 @@
 
 import { oneLine, truncateWithEllipsis } from "../provider-tool-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import type { OwnerDecisionItem } from "./owner-decision-queue.ts";
+import type { OwnerDecisionItem, OwnerDecisionSeenState } from "./owner-decision-queue.ts";
 
 export const RETURN_BRIEF_MAX_CHARS = 2000;
 
@@ -56,17 +56,31 @@ export interface ReturnBriefFacts {
 	readonly commits: ReturnBriefCommits | undefined;
 	readonly ci?: { readonly conclusion: string; readonly at: number };
 	readonly queue: readonly OwnerDecisionItem[];
-	/** Queue keys the owner has not been shown before. */
-	readonly newKeys: ReadonlySet<string>;
+	readonly previous: OwnerDecisionSeenState | undefined;
 }
 
-/** The brief's text, or undefined when nothing finished while the owner was away and nothing waits on them. */
-export function renderReturnBrief(facts: ReturnBriefFacts): string | undefined {
+/** The brief's text and the number of leading queue items that fit both size limits. */
+export function renderReturnBrief(facts: ReturnBriefFacts): { text: string; shown: number } | undefined {
 	const activity = activityLines(facts);
 	if (!activity.happened && facts.queue.length === 0) return undefined;
 	const lines = [`While you were away (${awayText(facts)}):`, ...activity.lines];
-	if (facts.queue.length > 0) lines.push("", `Waiting on you (${facts.queue.length}):`, ...queueLines(facts));
-	return fitBrief(lines);
+	if (facts.queue.length > 0) lines.push("", `Waiting on you (${facts.queue.length}):`);
+	const start = lines.length;
+	const items = facts.queue
+		.slice(0, QUEUE_SHOWN)
+		.map((item) => plain(`- ${facts.previous?.seen[item.key] === undefined ? "[new] " : ""}${item.what}`));
+	const { kept } = fitLines(items, QUEUE_MAX_CHARS);
+	lines.push(...kept);
+	const hidden = facts.queue.length - kept.length;
+	if (hidden > 0) lines.push(`- and ${hidden} more in /status`);
+	const whole = fenced(lines);
+	if (whole.length <= RETURN_BRIEF_MAX_CHARS) return { text: whole, shown: kept.length };
+	while (lines.length > 0) {
+		lines.pop();
+		const text = fenced([...lines, CUT_NOTICE]);
+		if (text.length <= RETURN_BRIEF_MAX_CHARS) return { text, shown: Math.max(0, lines.length - start) };
+	}
+	return undefined;
 }
 
 function awayText(facts: ReturnBriefFacts): string {
@@ -105,16 +119,6 @@ function activityLines(facts: ReturnBriefFacts): { readonly lines: string[]; rea
 	return { lines: fitted.kept, happened };
 }
 
-function queueLines(facts: ReturnBriefFacts): string[] {
-	const lines = facts.queue
-		.slice(0, QUEUE_SHOWN)
-		.map((item) => plain(`- ${facts.newKeys.has(item.key) ? "[new] " : ""}${item.what}`));
-	const fitted = fitLines(lines, QUEUE_MAX_CHARS);
-	const hidden = facts.queue.length - fitted.kept.length;
-	if (hidden > 0) fitted.kept.push(`- and ${hidden} more in /status`);
-	return fitted.kept;
-}
-
 /** The leading lines that fit `maxChars` together (one newline between lines), and how many lines were left out. */
 function fitLines(lines: readonly string[], maxChars: number): { readonly kept: string[]; readonly hidden: number } {
 	const kept: string[] = [];
@@ -126,17 +130,6 @@ function fitLines(lines: readonly string[], maxChars: number): { readonly kept: 
 		used += cost;
 	}
 	return { kept, hidden: lines.length - kept.length };
-}
-
-/** The whole brief when it fits; otherwise the longest prefix of whole lines that fits, then a notice that it was cut. */
-function fitBrief(lines: readonly string[]): string {
-	const whole = fenced(lines);
-	if (whole.length <= RETURN_BRIEF_MAX_CHARS) return whole;
-	for (let kept = lines.length - 1; kept > 0; kept--) {
-		const cut = fenced([...lines.slice(0, kept), CUT_NOTICE]);
-		if (cut.length <= RETURN_BRIEF_MAX_CHARS) return cut;
-	}
-	return fenced([CUT_NOTICE]);
 }
 
 function fenced(lines: readonly string[]): string {

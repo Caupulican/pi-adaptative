@@ -2,6 +2,19 @@
 
 Issues and PRs, interactive-mode herdr testing, changelog rules and the release procedure. Moved out of AGENTS.md so they load only when needed; the rules are unchanged.
 
+## Harness composition
+
+The [ownership map](objective-execution-current-ownership.md) connects the goal, worker,
+verification and delivery paths. The ordinary journey runner reads the `composition` list
+from [contracts.json](../contracts.json) alongside the four journey suites. Changes to
+contract registrations or their tests travel with a [doctrine](doctrine.md) update.
+For each new handoff, record a failure sequence and its control in the
+[interaction register](SYSTEM_INTERACTIONS.md).
+
+Local execution requires an explicit request. The aggregate `check:static` command includes
+bounded model exploration and model-derived chart generation. Use individual source checks
+and the no-emit compiler for a static-only review.
+
 ## Issues and PRs
 
 See `CONTRIBUTING.md` for the contributor gate (auto-close workflows, `lgtm`/`lgtmi`, quality bar).

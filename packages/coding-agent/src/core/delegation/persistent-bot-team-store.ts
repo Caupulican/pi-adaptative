@@ -1,8 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
-import { existsSync, type FSWatcher, mkdirSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { type FSWatcher, mkdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { getAgentDir } from "../../config.ts";
 import type { ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
+import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { checkSoulText } from "../agent-identity.ts";
 import { botTeamStoreFile } from "../agent-paths.ts";
@@ -39,17 +41,16 @@ import {
 	type RoutineOccurrence,
 	type RoutineOccurrenceClaimInput,
 	type RoutineOccurrenceListFilter,
-	type RoutineTerminalOutcome,
-	routineResultDigest,
 	type UpsertPersistentRoutineInput,
 } from "../routines/routine-contract.ts";
 import { holdsRoutine, type RoutineHolder } from "../routines/routine-holder.ts";
-import { parseRoutineProgress, type RoutineRunFacts, withRoutineOwnerNote } from "../routines/routine-progress.ts";
+import { parseRoutineProgress, withRoutineOwnerNote } from "../routines/routine-progress.ts";
 import { creationProvenance, routineWakeRefusal } from "../routines/routine-provenance.ts";
 import type { RoutineRetireInput } from "../routines/routine-retired.ts";
 import { parseRetiredRoutines, type RetiredRoutineRecord } from "../routines/routine-retired.ts";
 import { routineSaveOriginRefusal, savedRoutineOrigin } from "../routines/routine-save-origin.ts";
 import { ROUTINE_STORE_VERSIONS, routineStoreFormatVersion } from "../routines/routine-store-format.ts";
+import type { RoutineStorePort } from "../routines/routine-store-port.ts";
 import type { RoutineWatchObservationInput, RoutineWatchOutcome } from "../routines/routine-watch-edge.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
@@ -57,7 +58,7 @@ import { isRecordObject } from "../util/value-guards.ts";
 import { BOT_MEMORY_BLOCK_HEADER } from "./bot-chat-text.ts";
 import { groupRoomSections, readGroupRoom } from "./bot-group-room.ts";
 import { type BotMemoryRuntime, botMemoryClosingWords } from "./bot-memory-closing.ts";
-import { appendBoundedFile, createMemoryHeader, oneLineBotMemoryText } from "./bot-memory-files.ts";
+import { appendBoundedFile, createMemoryHeader, oneLineBotMemoryText, readMemoryExcerpt } from "./bot-memory-files.ts";
 import { assertBotId, isBotId } from "./bot-runtime-bindings.ts";
 import {
 	acceptsBotNotice,
@@ -97,6 +98,7 @@ import {
 	resolveTeamInboxAck,
 	syntheticBotReplyId,
 	type TeamChatAckSnapshot,
+	visibleTeamMessage,
 	withTeamMessageDelivery,
 } from "./bot-team-routine-helpers.ts";
 import { type BotStoreRead, readBotTeamStore } from "./bot-team-store-file.ts";
@@ -138,9 +140,8 @@ import {
 } from "./routine-occurrence-journal.ts";
 import {
 	cancelUndispatchedRoutineOccurrences,
-	recordRoutineConditionMet,
-	recordRoutineFailureStreak,
-	recordRoutineProgress,
+	pendingRoutineResult,
+	recordRoutineResult,
 	withResult,
 } from "./routine-result-writes.ts";
 import { assertRoutineRevision } from "./routine-revision.ts";
@@ -150,7 +151,6 @@ import {
 	latestBotOccurrenceIds,
 	listedRoutineOccurrences,
 	namedBotClockWork,
-	resultSummaryText,
 } from "./routine-run-state.ts";
 import {
 	type RoutineSaveRevertInput,
@@ -301,13 +301,16 @@ const MAX_TEAM_MESSAGES_PER_TEAM = 200;
 
 /** Legacy records retain a deterministic identity; every new group receives a fresh random identity. */
 export function teamIncarnation(team: PersistentTeamRecord): string {
-	return (
-		team.incarnationId ??
-		`legacy-${createHash("sha256")
-			.update(JSON.stringify([team.teamId, team.createdAt]))
-			.digest("hex")
-			.slice(0, 48)}`
-	);
+	return team.incarnationId ?? `legacy-${sha256Json([team.teamId, team.createdAt]).slice(0, 48)}`;
+}
+
+/** A previously admitted conversation must still belong to the same group generation. */
+export function isCurrentTeamMember(
+	team: PersistentTeamRecord | undefined,
+	agentId: string,
+	incarnation: string | undefined,
+): team is PersistentTeamRecord {
+	return team !== undefined && teamIncarnation(team) === incarnation && team.memberAgentIds.includes(agentId);
 }
 
 /**
@@ -723,14 +726,13 @@ export class PersistentBotTeamStore {
 		const raw = JSON.stringify(data, null, 2);
 		this.loadedVersion = undefined;
 		writeFileAtomicSync(this.filePath, raw);
-		this.loadedDigest = createHash("sha256").update(raw).digest("hex");
+		this.loadedDigest = sha256Hex(raw);
 		this.botClockWork = undefined;
 		this._cachedTeamList = undefined;
 		this.mutationChanged = true;
 	}
 
 	private mutate<T>(action: () => T): T {
-		mkdirSync(dirname(this.filePath), { recursive: true });
 		this.mutationChanged = false;
 		try {
 			return withFileLockSync(
@@ -764,7 +766,7 @@ export class PersistentBotTeamStore {
 		if (snapshot === "unchanged") return false;
 		const { raw, version } = snapshot;
 		this.loadedVersion = undefined;
-		const digest = raw === undefined ? undefined : createHash("sha256").update(raw).digest("hex");
+		const digest = raw === undefined ? undefined : sha256Hex(raw);
 		if (observeOnly && digest === this.loadedDigest) {
 			this.loadedVersion = version;
 			return false;
@@ -1105,13 +1107,20 @@ export class PersistentBotTeamStore {
 		return team ? this.teamView(team) : undefined;
 	}
 
+	private writeTeam(record: PersistentTeamRecord): PersistentTeamRecord {
+		this.teams.set(record.teamId, record);
+		this.ensureTeamMemoryFile(record.teamId);
+		this.save();
+		return this.teamView(record);
+	}
+
 	upsertTeam(input: UpsertPersistentTeamInput, nowIso?: string): PersistentTeamRecord {
 		return this.mutate(() => {
 			const teamId = normalizeBotOrTeamId(input.teamId, "teamId");
 			const now = nowIso ?? new Date().toISOString();
 			const existing = this.teams.get(teamId);
 
-			const record: PersistentTeamRecord = {
+			return this.writeTeam({
 				...existing,
 				teamId,
 				incarnationId: existing ? teamIncarnation(existing) : randomUUID(),
@@ -1125,12 +1134,7 @@ export class PersistentBotTeamStore {
 					input.lastReadAt !== undefined && Number.isFinite(input.lastReadAt)
 						? input.lastReadAt
 						: existing?.lastReadAt,
-			};
-
-			this.teams.set(teamId, record);
-			this.ensureTeamMemoryFile(teamId);
-			this.save();
-			return this.teamView(record);
+			});
 		});
 	}
 
@@ -1142,18 +1146,12 @@ export class PersistentBotTeamStore {
 				throw new Error(`Team not found: "${teamId}".`);
 			}
 
-			const now = nowIso ?? new Date().toISOString();
-			const updated: PersistentTeamRecord = {
+			return this.writeTeam({
 				...existing,
 				memberAgentIds: normalizedMemberIds(memberAgentIds),
-				updatedAt: now,
+				updatedAt: nowIso ?? new Date().toISOString(),
 				memoryFilePath: this.getTeamMemoryFilePath(normalizedId),
-			};
-
-			this.teams.set(normalizedId, updated);
-			this.ensureTeamMemoryFile(normalizedId);
-			this.save();
-			return this.teamView(updated);
+			});
 		});
 	}
 
@@ -1396,12 +1394,7 @@ export class PersistentBotTeamStore {
 		return latestBotOccurrenceIds(this.routineOccurrences.values(), this.routines);
 	}
 
-	markRoutineDispatching(input: {
-		occurrenceId: string;
-		claimToken: string;
-		dispatchKey: string;
-		nowMs: number;
-	}): void {
+	markRoutineDispatching(input: Parameters<RoutineStorePort["markRoutineDispatching"]>[0]): void {
 		this.updateClaimedOccurrence(input, (item) => ({
 			...item,
 			phase: "dispatching",
@@ -1436,13 +1429,7 @@ export class PersistentBotTeamStore {
 		});
 	}
 
-	markRoutineRunning(input: {
-		occurrenceId: string;
-		claimToken: string;
-		dispatchKey: string;
-		nowMs: number;
-		executionRef?: { taskId: string; attemptId: string };
-	}): void {
+	markRoutineRunning(input: Parameters<RoutineStorePort["markRoutineRunning"]>[0]): void {
 		this.updateClaimedOccurrence(input, (item) => {
 			if ((item.phase !== "dispatching" && item.phase !== "running") || item.dispatchKey !== input.dispatchKey)
 				throw new Error("Routine dispatch transition is stale.");
@@ -1454,55 +1441,31 @@ export class PersistentBotTeamStore {
 			};
 		});
 	}
-	markRoutineUncertain(input: {
-		occurrenceId: string;
-		claimToken: string;
-		reason: string;
-		recipient: string;
-		nowMs: number;
-		facts?: RoutineRunFacts;
-	}): void {
+	markRoutineUncertain(input: Parameters<RoutineStorePort["markRoutineUncertain"]>[0]): void {
 		const reason = cleanRedactBound(input.reason, MAX_ROUTINE_SUMMARY_CHARS, { lines: true });
 		if (!reason) throw new Error("Routine uncertainty requires a bounded reason.");
-		this.updateClaimedOccurrence(input, (item) =>
-			withResult(
-				this.routineState,
-				{ ...item, phase: "uncertain", uncertainty: reason, updatedAt: input.nowMs },
-				"uncertain",
-				reason,
-				input.recipient,
-				undefined,
-				undefined,
-				input.facts,
-			),
-		);
+		this.finishRoutineOccurrence({
+			occurrenceId: input.occurrenceId,
+			claimToken: input.claimToken,
+			nowMs: input.nowMs,
+			outcome: "uncertain",
+			summary: reason,
+			recipient: input.recipient,
+			facts: input.facts,
+		});
 	}
-	finishRoutineOccurrence(input: {
-		occurrenceId: string;
-		claimToken: string;
-		outcome: RoutineTerminalOutcome;
-		summary: string;
-		recipient: string;
-		nowMs: number;
-		ownerUpdate?: "none";
-		conditionMet?: true;
-		/** A run away's settled spend, read from its attempts' ledger usage; absent when unread. */
-		awaySpentUsd?: number;
-		facts?: RoutineRunFacts;
-	}): void {
-		const summary = resultSummaryText(input.summary);
+	finishRoutineOccurrence(input: Parameters<RoutineStorePort["finishRoutineOccurrence"]>[0]): void {
 		this.updateClaimedOccurrence(input, (item) => {
 			const finished = withResult(
 				this.routineState,
 				{
 					...item,
 					phase: input.outcome === "uncertain" ? "uncertain" : "terminal",
-					...(input.outcome === "uncertain" ? { uncertainty: summary } : {}),
 					...(input.outcome === "uncertain" ? {} : awaySettlement(item, input.nowMs, input.awaySpentUsd)),
 					updatedAt: input.nowMs,
 				},
 				input.outcome,
-				summary,
+				input.summary,
 				input.recipient,
 				input.ownerUpdate,
 				input.conditionMet,
@@ -1537,39 +1500,25 @@ export class PersistentBotTeamStore {
 		});
 	}
 
-	resolveUncertainRoutineOccurrence(input: {
-		occurrenceId: string;
-		claimToken: string;
-		dispatchKey: string;
-		executionRef: { taskId: string; attemptId: string };
-		outcome: Exclude<RoutineTerminalOutcome, "uncertain">;
-		summary: string;
-		recipient: string;
-		nowMs: number;
-		conditionMet?: true;
-		/** A run away's settled spend, read from its attempts' ledger usage; absent when unread. */
-		awaySpentUsd?: number;
-		facts?: RoutineRunFacts;
-	}): void {
+	resolveUncertainRoutineOccurrence(
+		input: Parameters<RoutineStorePort["resolveUncertainRoutineOccurrence"]>[0],
+	): void {
 		this.mutate(() => {
 			const current = this.routineOccurrences.get(input.occurrenceId);
-			const summary = resultSummaryText(input.summary);
-			if (input.conditionMet && input.outcome !== "succeeded")
-				throw new Error("Only a succeeded routine run can report its stated end met.");
-			const resolutionDigest = routineResultDigest(
+			const resolution = pendingRoutineResult(
 				input.outcome,
-				summary,
+				input.summary,
 				input.recipient,
-				false,
-				input.conditionMet === true,
+				undefined,
+				input.conditionMet,
 			);
 			if (
 				current?.phase === "terminal" &&
 				current.claim?.token === input.claimToken &&
 				current.dispatchKey === input.dispatchKey &&
 				current.result?.outcome === input.outcome &&
-				current.result.digest === resolutionDigest &&
-				current.result.summary === summary &&
+				current.result.digest === resolution.digest &&
+				current.result.summary === resolution.summary &&
 				current.result.recipient === input.recipient &&
 				current.executionRef?.taskId === input.executionRef.taskId &&
 				current.executionRef.attemptId === input.executionRef.attemptId
@@ -1587,16 +1536,8 @@ export class PersistentBotTeamStore {
 			)
 				throw new Error("Routine uncertainty resolution is stale or does not match the admitted worker attempt.");
 			if (current.priorUncertaintyResult) throw new Error("Routine uncertainty already has a retained resolution.");
-			const resolution = {
-				outcome: input.outcome,
-				summary,
-				digest: resolutionDigest,
-				delivery: "pending" as const,
-				recipient: input.recipient,
-				...(input.conditionMet ? { conditionMet: true as const } : {}),
-			};
 			const { uncertainty: _uncertainty, ...resolvedBase } = current;
-			const next: RoutineOccurrence = {
+			const next = {
 				...resolvedBase,
 				phase: "terminal",
 				executionRef: input.executionRef,
@@ -1604,14 +1545,11 @@ export class PersistentBotTeamStore {
 				result: resolution,
 				...awaySettlement(current, input.nowMs, input.awaySpentUsd),
 				updatedAt: input.nowMs,
-			};
+			} satisfies RoutineOccurrence;
 			if (!parseRoutineOccurrence(next))
 				throw new Error("Routine uncertainty resolution would produce invalid durable state.");
 			this.routineOccurrences.set(next.occurrenceId, next);
-			// The run's known outcome counts toward the failure streak now; its uncertainty did not.
-			recordRoutineFailureStreak(this.routineState, next, input.outcome, summary);
-			recordRoutineProgress(this.routineState, next, input.outcome, summary, input.facts);
-			if (input.conditionMet) recordRoutineConditionMet(this.routineState, next);
+			recordRoutineResult(this.routineState, next, input.facts);
 			this.save();
 		});
 	}
@@ -1634,13 +1572,7 @@ export class PersistentBotTeamStore {
 			.sort((a, b) => a.occurrence.createdAt - b.occurrence.createdAt)
 			.slice(0, Math.max(1, Math.min(limit, MAX_ROUTINE_OCCURRENCES * 2)));
 	}
-	acknowledgeRoutineDelivery(input: {
-		occurrenceId: string;
-		recipient: string;
-		resultDigest: string;
-		deliveryMarker: string;
-		nowMs: number;
-	}): void {
+	acknowledgeRoutineDelivery(input: Parameters<RoutineStorePort["acknowledgeRoutineDelivery"]>[0]): void {
 		this.mutate(() => {
 			const item = this.routineOccurrences.get(input.occurrenceId);
 			if (!item || item.parentOrigin.sessionId !== input.recipient)
@@ -1652,22 +1584,19 @@ export class PersistentBotTeamStore {
 				input.deliveryMarker.includes("\0")
 			)
 				throw new Error("Routine delivery marker is invalid.");
-			// Already settled for this recipient and digest, by this delivery or by another (an owner's stop's note): done.
+			const matches = (result: RoutineOccurrence["result"]) =>
+				result?.recipient === input.recipient && result.digest === input.resultDigest;
+			// Already settled by this delivery or an owner's stop, even if this acknowledgement arrived late.
 			if (
-				(item.result?.delivery === "acknowledged" &&
-					item.result.digest === input.resultDigest &&
-					item.result.recipient === input.recipient) ||
-				(item.priorUncertaintyResult?.delivery === "acknowledged" &&
-					item.priorUncertaintyResult.digest === input.resultDigest &&
-					item.priorUncertaintyResult.recipient === input.recipient)
+				[item.result, item.priorUncertaintyResult].some(
+					(result) => result?.delivery === "acknowledged" && matches(result),
+				)
 			)
 				return;
-			if (!Number.isSafeInteger(input.nowMs) || input.nowMs < item.updatedAt || input.nowMs > 8_640_000_000_000_000)
+			if (!Number.isSafeInteger(input.nowMs) || input.nowMs < item.updatedAt || input.nowMs > MAX_DATE_EPOCH_MS)
 				throw new Error("Routine delivery acknowledgement time is invalid.");
 			const acknowledge = (result: NonNullable<RoutineOccurrence["result"]>) =>
-				result.delivery === "pending" &&
-				result.recipient === input.recipient &&
-				result.digest === input.resultDigest
+				result.delivery === "pending" && matches(result)
 					? { ...result, delivery: "acknowledged" as const, deliveryMarker: input.deliveryMarker }
 					: result;
 			const latest = item.result ? acknowledge(item.result) : undefined;
@@ -1863,7 +1792,7 @@ export class PersistentBotTeamStore {
 							updatedAt: nowIso,
 						});
 				} else if (routine.target.kind === "team") {
-					this.recordTeamMessage({
+					this.stageTeamMessage({
 						messageId: `daemon-${routine.routineId}-${nowMs}`,
 						teamId: routine.target.teamId,
 						sender: { kind: "brain" },
@@ -1879,20 +1808,28 @@ export class PersistentBotTeamStore {
 		});
 	}
 
+	private assertTeamGeneration(teamId: string, incarnationId: string): void {
+		const team = this.teams.get(teamId);
+		if (!team || teamIncarnation(team) !== incarnationId)
+			throw new Error("Group was deleted or replaced before message publication.");
+	}
+
 	appendScopedTeamMessage(message: PersistentTeamMessage, incarnationId: string): PersistentTeamMessage {
 		return this.mutate(() => {
-			const team = this.teams.get(message.teamId);
-			if (!team || teamIncarnation(team) !== incarnationId)
-				throw new Error("Group was deleted or replaced before message publication.");
+			this.assertTeamGeneration(message.teamId, incarnationId);
 			return structuredClone(this.recordTeamMessage(message));
 		});
 	}
 
 	/** Records a member outcome and returns the authoritative group message from the same mutation. */
-	recordTeamMessageDelivery(teamId: string, messageId: string, delivery: PersistentTeamMemberDelivery) {
+	recordTeamMessageDelivery(team: PersistentTeamRecord, messageId: string, delivery: PersistentTeamMemberDelivery) {
 		return this.mutate(() => {
-			const messages = this.teamMessages.get(normalizeBotOrTeamId(teamId, "teamId")) ?? [];
-			const index = messages.findIndex((entry) => entry.messageId === messageId);
+			const incarnation = teamIncarnation(team);
+			this.assertTeamGeneration(team.teamId, incarnation);
+			const messages = this.teamMessages.get(team.teamId) ?? [];
+			const index = messages.findIndex(
+				(entry) => entry.messageId === messageId && visibleTeamMessage(entry, incarnation),
+			);
 			if (index < 0) throw new Error("Group message is not in the log; its delivery outcome was not stored.");
 			const message = messages[index]!;
 			const updated = withTeamMessageDelivery(message, delivery);
@@ -1904,16 +1841,24 @@ export class PersistentBotTeamStore {
 		});
 	}
 
-	/** Adds a message to the loaded state and saves. The caller has re-read the file: re-reading here would reset what it is iterating. */
 	private recordTeamMessage(message: PersistentTeamMessage): PersistentTeamMessage {
+		const result = this.stageTeamMessage(message);
+		if (result.added) this.save();
+		return result.message;
+	}
+
+	/** Stage in the locked state. The daemon commits all due groups and their schedule updates together. */
+	private stageTeamMessage(message: PersistentTeamMessage) {
 		const teamId = normalizeBotOrTeamId(message.teamId, "teamId");
 		const messages = this.teamMessages.get(teamId) ?? [];
+		const team = this.teams.get(teamId);
 		const existing = messages.find((entry) => entry.messageId === message.messageId);
 		if (existing) {
+			if (team && !visibleTeamMessage(existing, teamIncarnation(team)))
+				throw new Error("Group message identity belongs to a previous group generation.");
 			assertSameTeamMessage(existing, message);
-			return existing;
+			return { message: existing, added: false };
 		}
-		const team = this.teams.get(teamId);
 		const nextSeq = team ? maxTeamInboxSeq(team, messages) + 1 : undefined;
 		const recorded = structuredClone({
 			...message,
@@ -1924,8 +1869,7 @@ export class PersistentBotTeamStore {
 		if (team) {
 			this.teams.set(teamId, applyTeamMessageMetadata(team, message.timestamp, nextSeq));
 		}
-		this.save();
-		return recorded;
+		return { message: recorded, added: true };
 	}
 
 	getBotMemoryFilePath(agentId: string): string {
@@ -1941,32 +1885,24 @@ export class PersistentBotTeamStore {
 	}
 
 	ensureBotMemoryFile(agentId: string): string {
-		const normId = normalizeBotOrTeamId(agentId, "agentId");
-		const filePath = this.getBotMemoryFilePath(normId);
-		if (!existsSync(filePath)) {
-			mkdirSync(dirname(filePath), { recursive: true });
+		return createMemoryHeader(this.getBotMemoryFilePath(agentId), () => {
+			const normId = agentId.trim();
 			const bot = this.bots.get(normId);
 			const displayName = bot?.displayName ?? normId;
 			const model = bot ? `${bot.provider}/${bot.modelId}` : `anthropic/${defaultFallbackWorkhorseModelId()}`;
-			const header = `# Bot Memory: ${displayName} (${normId})\n\n- Model: ${model}\n\n## Continuity & Notes\n`;
-			createMemoryHeader(filePath, header);
-		}
-		return filePath;
+			return `# Bot Memory: ${displayName} (${normId})\n\n- Model: ${model}\n\n## Continuity & Notes\n`;
+		});
 	}
 
 	ensureTeamMemoryFile(teamId: string): string {
-		const normId = normalizeBotOrTeamId(teamId, "teamId");
-		const filePath = this.getTeamMemoryFilePath(normId);
-		if (!existsSync(filePath)) {
-			mkdirSync(dirname(filePath), { recursive: true });
+		return createMemoryHeader(this.getTeamMemoryFilePath(teamId), () => {
+			const normId = teamId.trim();
 			const team = this.teams.get(normId);
 			const name = team?.name ?? normId;
 			const members = team?.memberAgentIds.join(", ") || "none";
 			const mission = team?.description || "collaborative agent team";
-			const header = `# Team Blackboard: ${name} (${normId})\n\n- Members: ${members}\n- Mission: ${mission}\n\n## Shared Findings & Decisions\n`;
-			createMemoryHeader(filePath, header);
-		}
-		return filePath;
+			return `# Team Blackboard: ${name} (${normId})\n\n- Members: ${members}\n- Mission: ${mission}\n\n## Shared Findings & Decisions\n`;
+		});
 	}
 
 	/** A notice the bot's own session raised for the owner: the roster marks the bot unread and its inbox shows the words. */
@@ -2007,16 +1943,14 @@ export class PersistentBotTeamStore {
 			const oneLineSummary = oneLineBotMemoryText(input.summary);
 
 			if (!input.teamId) {
-				const memPath = this.getBotMemoryFilePath(normId);
 				if (bot) {
 					const updated = applyBotTurnOutcome(bot, input, timestamp, iso, randomUUID);
 					if (!updated) return;
 					this.bots.set(normId, updated);
 					this.save();
 				}
-				this.ensureBotMemoryFile(normId);
 				const refSuffix = input.transcriptRef ? ` (${input.transcriptRef})` : "";
-				appendBoundedFile(memPath, `- [${iso}] ${oneLineSummary}${refSuffix}`, 80);
+				appendBoundedFile(this.ensureBotMemoryFile(normId), `- [${iso}] ${oneLineSummary}${refSuffix}`);
 			}
 
 			if (team) {
@@ -2041,12 +1975,7 @@ export class PersistentBotTeamStore {
 					targetAgentIds: [],
 					deliveries: [],
 				});
-				this.ensureTeamMemoryFile(team.teamId);
-				appendBoundedFile(
-					this.getTeamMemoryFilePath(team.teamId),
-					`- [${iso}] **${normId}**: ${oneLineSummary}`,
-					80,
-				);
+				appendBoundedFile(this.ensureTeamMemoryFile(team.teamId), `- [${iso}] **${normId}**: ${oneLineSummary}`);
 			}
 		});
 	}
@@ -2062,67 +1991,36 @@ export class PersistentBotTeamStore {
 		memoryFiles: string[];
 	} {
 		const normId = normalizeBotOrTeamId(agentId, "agentId");
-		const memoryDir = join(this.agentDir, "memory");
-		const memoryFiles: string[] = [];
-
-		const botMemoryPath = this.getBotMemoryFilePath(normId);
-		if (!teamId) memoryFiles.push(botMemoryPath);
-
-		let botExcerpt = "";
-		if (!teamId && existsSync(botMemoryPath)) {
-			try {
-				const content = readFileSync(botMemoryPath, "utf8").trim();
-				botExcerpt = content.length > 1200 ? content.slice(-1200) : content;
-			} catch {
-				botExcerpt = "";
-			}
-		}
-
-		const bot = this.bots.get(normId);
-		const selectedTeam = teamId ? this.teams.get(teamId) : undefined;
-		if (
-			teamId &&
-			(!selectedTeam ||
-				teamIncarnation(selectedTeam) !== teamIncarnationId ||
-				!selectedTeam.memberAgentIds.includes(normId))
-		)
-			throw new Error("Bot is not a member of this group generation.");
-		const memberTeams = selectedTeam ? [selectedTeam] : [];
-		if (selectedTeam) memoryFiles.push(this.getTeamMemoryFilePath(selectedTeam.teamId));
-		const room = selectedTeam ? readGroupRoom(this, selectedTeam) : undefined;
-
-		const lines: string[] = [
+		let path: string;
+		const lines = [
 			BOT_MEMORY_BLOCK_HEADER,
 			`You are persistent bot "${normId}". You have persistent memory files you can read; the host appends a line to them from each report you finish.`,
-			...(teamId
-				? [`- Group: ${teamId}. This conversation and its messages belong only to this group.`]
-				: [`- Bot memory file: ${botMemoryPath}`]),
 		];
-
-		if (memberTeams.length > 0) {
+		if (teamId) {
+			const team = this.teams.get(teamId);
+			if (!isCurrentTeamMember(team, normId, teamIncarnationId))
+				throw new Error("Bot is not a member of this group generation.");
+			const room = readGroupRoom(this, team);
+			path = room.path;
 			lines.push(
-				`- Member of teams: ${memberTeams.map((t) => `${t.name ?? t.teamId} (${this.getTeamMemoryFilePath(t.teamId)})`).join(", ")}`,
+				`- Group: ${teamId}. This conversation and its messages belong only to this group.`,
+				`- Member of teams: ${team.name ?? team.teamId} (${path})`,
+				...groupRoomSections(room),
 			);
+		} else {
+			const bot = this.bots.get(normId);
+			path = this.getBotMemoryFilePath(normId);
+			lines.push(`- Bot memory file: ${path}`);
+			if (bot?.lastTranscriptRef) lines.push(`- Prior transcript reference: ${bot.lastTranscriptRef}`);
+			if (bot?.lastSummary) lines.push(`- Prior turn summary: ${bot.lastSummary}`);
+			const excerpt = readMemoryExcerpt(path);
+			if (excerpt) lines.push(`\n#### Your Memory Blackboard Excerpt:\n${excerpt}`);
 		}
-		if (!teamId && bot?.lastTranscriptRef) {
-			lines.push(`- Prior transcript reference: ${bot.lastTranscriptRef}`);
-		}
-		if (!teamId && bot?.lastSummary) {
-			lines.push(`- Prior turn summary: ${bot.lastSummary}`);
-		}
-
-		if (botExcerpt.length > 0) {
-			lines.push(`\n#### Your Memory Blackboard Excerpt:\n${botExcerpt}`);
-		}
-
-		if (room) lines.push(...groupRoomSections(room));
-
 		lines.push(botMemoryClosingWords(runtime));
-
 		return {
 			promptBlock: lines.join("\n"),
-			memoryDir,
-			memoryFiles,
+			memoryDir: join(this.agentDir, "memory"),
+			memoryFiles: [path],
 		};
 	}
 

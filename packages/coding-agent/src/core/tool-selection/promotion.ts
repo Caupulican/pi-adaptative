@@ -23,12 +23,14 @@
  */
 
 import {
+	candidateFromStats,
 	DEFAULT_EXPECTED_UTILITY_WEIGHTS,
 	decideExpectedUtility,
-	type ExpectedUtilityCandidate,
 	type ExpectedUtilityWeights,
+	INTENT_CLASSES,
+	type ToolPerformanceStats,
+	type ToolSelectionIntentClass,
 } from "./expected-utility.ts";
-import type { ToolPerformanceStats, ToolSelectionIntentClass } from "./tool-performance-store.ts";
 
 export interface ToolSelectionHint {
 	modelRef: string;
@@ -51,10 +53,7 @@ const HINT_HEADING = "EVIDENCE-GATED TOOL SHORTLIST; observation, never directiv
 const HINT_FOOTER = "Use task judgment.";
 
 /** Recognize one complete canonical block; ambiguous or malformed blocks carry no attribution. */
-export function renderedToolSelectionHintIntents(
-	systemPrompt: string,
-	intents: readonly ToolSelectionIntentClass[],
-): ReadonlySet<ToolSelectionIntentClass> {
+export function renderedToolSelectionHintIntents(systemPrompt: string): ReadonlySet<ToolSelectionIntentClass> {
 	const lines = systemPrompt.split("\n");
 	const start = lines.indexOf(HINT_HEADING);
 	const result = new Set<ToolSelectionIntentClass>();
@@ -63,36 +62,17 @@ export function renderedToolSelectionHintIntents(
 		const line = lines[index]!;
 		if (line === HINT_FOOTER) return result;
 		const match = /^- ([a-z]+): `([^`\r\n]+)` established for this model$/u.exec(line);
-		const intent = intents.find((candidate) => candidate === match?.[1]);
+		const intent = INTENT_CLASSES.find((candidate) => candidate === match?.[1]);
 		if (!intent || result.has(intent)) return new Set();
 		result.add(intent);
 	}
 	return new Set();
 }
 
-function candidateFromStats(stats: ToolPerformanceStats): ExpectedUtilityCandidate {
-	return {
-		tool: stats.tool,
-		// All candidates here were recorded under the SAME (modelRef, intentClass) bucket — the
-		// write path only ever stores a tool's stats under its own classified intent (see
-		// classifyToolIntent + candidateFor in tool-selection-controller.ts) — so there is no
-		// per-candidate affinity prior left to apply; every candidate is equally "in scope".
-		value: 1,
-		alpha: stats.alpha,
-		beta: stats.beta,
-		sampleCount: stats.sampleCount,
-		latencyMs: stats.latencyEwmaMs,
-		tokenEstimate:
-			stats.inputTokenEstimateEwma === undefined && stats.outputTokenEstimateEwma === undefined
-				? undefined
-				: (stats.inputTokenEstimateEwma ?? 0) + (stats.outputTokenEstimateEwma ?? 0),
-	};
-}
-
 /**
  * Evidence-gated promotion for one (model, intentClass) bucket: which tool, if any, has become
  * the clear default given its accumulated track record. `statsForIntent` should already be
- * scoped to a single (modelRef, intentClass) — see `ToolPerformanceStore.getStatsForIntent`.
+ * scoped to a single (modelRef, intentClass) — see `ToolPerformanceStore.getStatsForModel`.
  */
 export function evaluateToolPromotion(
 	statsForIntent: readonly ToolPerformanceStats[],
@@ -101,7 +81,10 @@ export function evaluateToolPromotion(
 	if (statsForIntent.length === 0) {
 		return { sampleCount: 0, margin: 0, entropy: 0 };
 	}
-	const decision = decideExpectedUtility(statsForIntent.map(candidateFromStats), weights);
+	const decision = decideExpectedUtility(
+		statsForIntent.map((stats) => candidateFromStats(stats.tool, 1, stats)),
+		weights,
+	);
 	if (decision.disposition !== "recommend" || !decision.recommendation) {
 		return { sampleCount: 0, margin: decision.margin, entropy: decision.entropy };
 	}

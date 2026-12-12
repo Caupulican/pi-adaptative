@@ -2,60 +2,24 @@
 
 import path from "node:path";
 import {
+	assistantMessageKey,
 	assistantRecordIdentity,
 	assistantToolCalls,
-	DEFAULT_SESSIONS_DIR,
-	escapeHtml,
+	DEFAULT_TOP,
 	formatInt,
 	formatPartPercent as formatPercent,
 	formatReportDay as formatDay,
 	getReportTimeZoneParts,
-	groupBy,
 	median,
-	parseSessionStatsArgs,
+	printSessionReportHtml,
 	REPORT_TIME_ZONE,
-	runMain,
 	runToolStatsCli,
 	scanSessionJsonl,
 	sessionScanHeaderLines,
 } from "./session-stats-common.mjs";
 
 const DEFAULT_ACTIVE_READ_TOOL_PATH = path.join(process.cwd(), "packages/coding-agent/src/core/tools/read.ts");
-const DEFAULT_TOP = 20;
 const CHART_WIDTH = 40;
-
-function parseArgs(argv) {
-	const options = {
-		sessionsDir: DEFAULT_SESSIONS_DIR,
-		json: false,
-		text: false,
-		includeRecords: false,
-		modelFilter: undefined,
-		top: DEFAULT_TOP,
-		help: false,
-		allSessions: false,
-		since: undefined,
-		autoSincePath: DEFAULT_ACTIVE_READ_TOOL_PATH,
-		bucket: "week",
-	};
-	return parseSessionStatsArgs(argv, options, parseReadStatsArg);
-}
-
-function parseReadStatsArg(arg, index, argv, options) {
-	if (arg === "--include-records") options.includeRecords = true;
-	else if (arg === "--model") options.modelFilter = argv[++index];
-	else if (arg === "--top") {
-		const value = Number.parseInt(argv[++index] ?? "", 10);
-		if (!Number.isFinite(value) || value <= 0) throw new Error("--top must be a positive integer");
-		options.top = value;
-	} else if (arg === "--auto-since-path") options.autoSincePath = argv[++index];
-	else if (arg === "--bucket") {
-		const value = argv[++index];
-		if (value !== "day" && value !== "week") throw new Error("--bucket must be day or week");
-		options.bucket = value;
-	} else return null;
-	return index;
-}
 
 function printHelp() {
 	console.log(`Usage: node scripts/read-tool-stats.mjs [options]
@@ -73,10 +37,6 @@ Options:
   --include-records      Include raw records in JSON output
   -h, --help             Show this help
 `);
-}
-
-function formatIso(ms) {
-	return new Date(ms).toISOString();
 }
 
 function startOfReportTimeZoneWeek(ms) {
@@ -101,9 +61,14 @@ function formatRate(value) {
 	return Number.isFinite(value) ? value.toFixed(2) : "n/a";
 }
 
-function bar(part, total) {
-	const filled = total === 0 ? 0 : Math.round((part / total) * CHART_WIDTH);
-	return `${"█".repeat(filled)}${"░".repeat(CHART_WIDTH - filled)}`;
+function formatReadShare(part, total, gap = " ") {
+	const percent = part === null ? "n/a" : formatPercent(part, total).padStart(6);
+	const filled = total === 0 ? 0 : Math.round(((part ?? 0) / total) * CHART_WIDTH);
+	return `${percent}${gap}${"█".repeat(filled)}${"░".repeat(CHART_WIDTH - filled)}`;
+}
+
+function formatReadTotal(count, total, gap = " ") {
+	return `${formatInt(count).padStart(8)}${gap}${formatReadShare(count, total, gap)}`;
 }
 
 function classifyRead(args) {
@@ -118,194 +83,131 @@ function classifyRead(args) {
 	};
 }
 
-function summarizeTimeBuckets(records, bucket) {
-	return summarizeGroups(records, (record) => getTimeBucket(record.timestampMs, bucket)).sort((a, b) => a.key.localeCompare(b.key));
+function readCounts(records) {
+	const reads = records.length;
+	let full = 0;
+	for (const record of records) if (record.mode === "full") full++;
+	const partial = reads - full;
+	return { full, partial, fullRate: reads ? full / reads : null, partialRate: reads ? partial / reads : null };
 }
 
-function summarizeNormalizedTimeBuckets(records, bucket) {
-	return summarizeNormalizedTimeBucketsByKey(records, (record) => getTimeBucket(record.timestampMs, bucket));
+function summarizeReads(key, records) {
+	const { full, partial, fullRate, partialRate } = readCounts(records);
+	const assistantMessages = new Set(records.map(assistantMessageKey)).size;
+	return { key, reads: records.length, assistantMessages, full, partial, fullRate, partialRate };
 }
 
-function summarizeNormalizedTimeBucketsByKey(records, keyFn) {
-	return [...groupBy(records, keyFn).entries()]
-		.map(([key, bucketRecords]) => {
-			const sessionGroups = groupBy(bucketRecords, (record) => record.sessionFile);
-			const sessions = [...sessionGroups.values()].map((sessionRecords) => {
-				const full = sessionRecords.filter((record) => record.mode === "full").length;
-				const partial = sessionRecords.length - full;
-				return { reads: sessionRecords.length, full, partial, partialRate: sessionRecords.length === 0 ? null : partial / sessionRecords.length };
-			});
-			const reads = bucketRecords.length;
-			const full = bucketRecords.filter((record) => record.mode === "full").length;
-			const partial = reads - full;
-			const sessionCount = sessions.length;
-			const medianSessionPartialRate = median(sessions.map((session) => session.partialRate));
-			return {
-				key,
-				sessions: sessionCount,
-				reads,
-				full,
-				partial,
-				readsPerSession: sessionCount === 0 ? null : reads / sessionCount,
-				fullPerSession: sessionCount === 0 ? null : full / sessionCount,
-				partialPerSession: sessionCount === 0 ? null : partial / sessionCount,
-				medianSessionPartialRate,
-			};
-		})
-		.sort((a, b) => a.key.localeCompare(b.key));
+function summarizeTimeBuckets(records, keyFn) {
+	const raw = [];
+	const normalized = [];
+	for (const [key, group] of [...Map.groupBy(records, keyFn)].sort(([a], [b]) => a.localeCompare(b))) {
+		const summary = summarizeReads(key, group);
+		raw.push(summary);
+		const { reads, full, partial } = summary;
+		const bySession = Map.groupBy(group, (record) => record.sessionFile);
+		const sessions = bySession.size;
+		normalized.push({
+			key, sessions, reads, full, partial,
+			readsPerSession: reads / sessions,
+			fullPerSession: full / sessions,
+			partialPerSession: partial / sessions,
+			medianSessionPartialRate: median([...bySession.values()].map((rows) => readCounts(rows).partialRate)),
+		});
+	}
+	return [raw, normalized];
 }
 
-function summarizeGroups(records, keyFn) {
-	return [...groupBy(records, keyFn).entries()]
-		.map(([key, group]) => {
-			const full = group.filter((record) => record.mode === "full").length;
-			const partial = group.length - full;
-			const assistantMessages = new Set(group.map((record) => `${record.sessionFile}::${record.assistantEntryId}`)).size;
-			return { key, reads: group.length, assistantMessages, full, partial, fullRate: group.length === 0 ? null : full / group.length, partialRate: group.length === 0 ? null : partial / group.length };
-		})
-		.sort((a, b) => b.reads - a.reads || a.key.localeCompare(b.key));
+function readTimeStats(records, bucket) {
+	const [timeStats, normalizedTimeStats] = summarizeTimeBuckets(records, (record) => getTimeBucket(record.timestampMs, bucket));
+	const [timeOfDayStats, normalizedTimeOfDayStats] = summarizeTimeBuckets(records, (record) => getHourOfDayBucket(record.timestampMs));
+	return { timeStats, normalizedTimeStats, timeOfDayStats, normalizedTimeOfDayStats };
 }
 
 function buildSummary(records, meta, options) {
-	const full = records.filter((record) => record.mode === "full").length;
-	const partial = records.length - full;
-	const providerStats = summarizeGroups(records, (record) => record.providerModel);
-	const timeStats = summarizeTimeBuckets(records, options.bucket);
-	const normalizedTimeStats = summarizeNormalizedTimeBuckets(records, options.bucket);
-	const timeOfDayStats = summarizeGroups(records, (record) => getHourOfDayBucket(record.timestampMs)).sort((a, b) => a.key.localeCompare(b.key));
-	const normalizedTimeOfDayStats = summarizeNormalizedTimeBucketsByKey(records, (record) => getHourOfDayBucket(record.timestampMs));
+	const providers = Map.groupBy(records, (record) => record.providerModel);
+	const providerStats = [...providers].map(([key, rows]) => summarizeReads(key, rows))
+		.sort((a, b) => b.reads - a.reads || a.key.localeCompare(b.key));
 	const timeStatsByProvider = providerStats.map((provider) => ({
 		providerModel: provider.key,
 		...provider,
-		timeStats: summarizeTimeBuckets(
-			records.filter((record) => record.providerModel === provider.key),
-			options.bucket
-		),
-		normalizedTimeStats: summarizeNormalizedTimeBuckets(
-			records.filter((record) => record.providerModel === provider.key),
-			options.bucket
-		),
-		timeOfDayStats: summarizeGroups(
-			records.filter((record) => record.providerModel === provider.key),
-			(record) => getHourOfDayBucket(record.timestampMs)
-		).sort((a, b) => a.key.localeCompare(b.key)),
-		normalizedTimeOfDayStats: summarizeNormalizedTimeBucketsByKey(
-			records.filter((record) => record.providerModel === provider.key),
-			(record) => getHourOfDayBucket(record.timestampMs)
-		),
+		...readTimeStats(providers.get(provider.key), options.bucket),
 	}));
 	return {
 		filters: { model: options.modelFilter ?? null, bucket: options.bucket },
-		scan: {
-			sessionsDir: meta.sessionsDir,
-			sessionFilesScanned: meta.sessionFilesScanned,
-			sessionFilesIncluded: meta.sessionFilesIncluded,
-			sessionFilesSkippedOlderThanSince: meta.sessionFilesSkippedOlderThanSince,
-			sessionFilesWithReadCalls: meta.sessionFilesWithReadCalls,
-			since: meta.since ? { ms: meta.since.ms, iso: formatIso(meta.since.ms), source: meta.since.source } : null,
-			malformedLines: meta.malformedLines,
-		},
+		scan: meta,
 		counts: {
-			assistantMessagesWithReadCalls: new Set(records.map((record) => `${record.sessionFile}::${record.assistantEntryId}`)).size,
+			assistantMessagesWithReadCalls: new Set(records.map(assistantMessageKey)).size,
 			totalReadCalls: records.length,
-			full,
-			partial,
-			fullRate: records.length === 0 ? null : full / records.length,
-			partialRate: records.length === 0 ? null : partial / records.length,
+			...readCounts(records),
 		},
 		providerStats,
-		timeStats,
-		normalizedTimeStats,
-		timeOfDayStats,
-		normalizedTimeOfDayStats,
+		...readTimeStats(records, options.bucket),
 		timeStatsByProvider,
 		examples: records.slice(0, options.top),
 	};
 }
 
 function buildHumanReport(summary) {
-	const lines = [];
-	const originalLog = console.log;
-	console.log = (line = "") => lines.push(String(line));
-	try {
-		printHumanReport(summary);
-	} finally {
-		console.log = originalLog;
-	}
-	return lines.join("\n") + "\n";
-}
-
-function printHtmlReport(summary) {
-	const text = buildHumanReport(summary);
-	console.log(`<!doctype html>
-<meta charset="utf-8">
-<title>Read tool stats</title>
-<style>
-body { margin: 24px; background: #fff; color: #111; }
-pre { font: 13px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; }
-</style>
-<pre>${escapeHtml(text)}</pre>`);
-}
-
-function printReadGroups(groups, indent) {
-	for (const group of groups) {
-		console.log(
-			`${indent}${group.key} reads=${formatInt(group.reads).padStart(5)} full=${formatPercent(group.full, group.reads).padStart(6)} partial=${formatPercent(group.partial, group.reads).padStart(6)} ${bar(group.partial, group.reads)}`,
-		);
-	}
-}
-
-function printNormalizedReadGroups(groups, indent) {
-	for (const group of groups) {
-		console.log(
-			`${indent}${group.key} sessions=${formatInt(group.sessions).padStart(4)} reads/session=${formatRate(group.readsPerSession).padStart(5)} full/session=${formatRate(group.fullPerSession).padStart(5)} partial/session=${formatRate(group.partialPerSession).padStart(5)} medianSessionPartial=${group.medianSessionPartialRate === null ? "n/a" : formatPercent(group.medianSessionPartialRate, 1).padStart(6)} ${bar(group.medianSessionPartialRate ?? 0, 1)}`,
-		);
-	}
-}
-
-function printHumanReport(summary) {
 	const { scan, counts, timeStats, normalizedTimeStats, timeOfDayStats, normalizedTimeOfDayStats, timeStatsByProvider, filters } = summary;
-	for (const line of sessionScanHeaderLines(scan)) console.log(line);
-	console.log(`Report timezone: ${REPORT_TIME_ZONE} (CET/CEST)`);
-	console.log(`Found ${formatInt(counts.totalReadCalls)} read tool calls in ${formatInt(counts.assistantMessagesWithReadCalls)} assistant messages`);
-	if (filters.model) console.log(`Filters: model contains "${filters.model}"`);
+	const lines = sessionScanHeaderLines(scan);
 
-	console.log("\nFull vs partial reads");
-	console.log(`  full:    ${formatInt(counts.full).padStart(8)}  ${formatPercent(counts.full, counts.totalReadCalls).padStart(6)}  ${bar(counts.full, counts.totalReadCalls)}`);
-	console.log(`  partial: ${formatInt(counts.partial).padStart(8)}  ${formatPercent(counts.partial, counts.totalReadCalls).padStart(6)}  ${bar(counts.partial, counts.totalReadCalls)}`);
+	function appendReadGroups(groups, indent) {
+		for (const group of groups) {
+			lines.push(
+				`${indent}${group.key} reads=${formatInt(group.reads).padStart(5)} full=${formatPercent(group.full, group.reads).padStart(6)} partial=${formatReadShare(group.partial, group.reads)}`,
+			);
+		}
+	}
 
-	console.log(`\nBy ${filters.bucket}`);
-	printReadGroups(timeStats, "  ");
+	function appendNormalizedReadGroups(groups, indent) {
+		for (const group of groups) {
+			lines.push(
+				`${indent}${group.key} sessions=${formatInt(group.sessions).padStart(4)} reads/session=${formatRate(group.readsPerSession).padStart(5)} full/session=${formatRate(group.fullPerSession).padStart(5)} partial/session=${formatRate(group.partialPerSession).padStart(5)} medianSessionPartial=${formatReadShare(group.medianSessionPartialRate, 1)}`,
+			);
+		}
+	}
 
-	console.log("\nBy time of day");
-	printReadGroups(timeOfDayStats, "  ");
+	lines.push(`Report timezone: ${REPORT_TIME_ZONE} (CET/CEST)`);
+	lines.push(`Found ${formatInt(counts.totalReadCalls)} read tool calls in ${formatInt(counts.assistantMessagesWithReadCalls)} assistant messages`);
+	if (filters.model) lines.push(`Filters: model contains "${filters.model}"`);
 
-	console.log("\nBy time of day, session-normalized");
-	printNormalizedReadGroups(normalizedTimeOfDayStats, "  ");
+	lines.push("\nFull vs partial reads");
+	lines.push(`  full:    ${formatReadTotal(counts.full, counts.totalReadCalls, "  ")}`);
+	lines.push(`  partial: ${formatReadTotal(counts.partial, counts.totalReadCalls, "  ")}`);
 
-	console.log(`\nBy ${filters.bucket}, session-normalized`);
-	printNormalizedReadGroups(normalizedTimeStats, "  ");
+	lines.push(`\nBy ${filters.bucket}`);
+	appendReadGroups(timeStats, "  ");
 
-	console.log(`\nBy provider/model, then by ${filters.bucket}`);
+	lines.push("\nBy time of day");
+	appendReadGroups(timeOfDayStats, "  ");
+
+	lines.push("\nBy time of day, session-normalized");
+	appendNormalizedReadGroups(normalizedTimeOfDayStats, "  ");
+
+	lines.push(`\nBy ${filters.bucket}, session-normalized`);
+	appendNormalizedReadGroups(normalizedTimeStats, "  ");
+
+	lines.push(`\nBy provider/model, then by ${filters.bucket}`);
 	for (const group of timeStatsByProvider) {
-		console.log(`\n${group.providerModel}`);
-		console.log(`  total reads=${formatInt(group.reads)} assistantMessages=${formatInt(group.assistantMessages)}`);
-		console.log(`  total full    ${formatInt(group.full).padStart(8)} ${formatPercent(group.full, group.reads).padStart(6)} ${bar(group.full, group.reads)}`);
-		console.log(`  total partial ${formatInt(group.partial).padStart(8)} ${formatPercent(group.partial, group.reads).padStart(6)} ${bar(group.partial, group.reads)}`);
-		console.log(`  By ${filters.bucket}`);
-		printReadGroups(group.timeStats, "    ");
-		console.log(`  By ${filters.bucket}, session-normalized`);
-		printNormalizedReadGroups(group.normalizedTimeStats, "    ");
-		console.log("  By time of day");
-		printReadGroups(group.timeOfDayStats, "    ");
-		console.log("  By time of day, session-normalized");
-		printNormalizedReadGroups(group.normalizedTimeOfDayStats, "    ");
+		lines.push(`\n${group.providerModel}`);
+		lines.push(`  total reads=${formatInt(group.reads)} assistantMessages=${formatInt(group.assistantMessages)}`);
+		lines.push(`  total full    ${formatReadTotal(group.full, group.reads)}`);
+		lines.push(`  total partial ${formatReadTotal(group.partial, group.reads)}`);
+		lines.push(`  By ${filters.bucket}`);
+		appendReadGroups(group.timeStats, "    ");
+		lines.push(`  By ${filters.bucket}, session-normalized`);
+		appendNormalizedReadGroups(group.normalizedTimeStats, "    ");
+		lines.push("  By time of day");
+		appendReadGroups(group.timeOfDayStats, "    ");
+		lines.push("  By time of day, session-normalized");
+		appendNormalizedReadGroups(group.normalizedTimeOfDayStats, "    ");
 	}
 
 	if (scan.malformedLines > 0) {
-		console.log("\nParser notes");
-		console.log(`  malformed lines skipped: ${formatInt(scan.malformedLines)}`);
+		lines.push("\nParser notes");
+		lines.push(`  malformed lines skipped: ${formatInt(scan.malformedLines)}`);
 	}
+	return lines.join("\n") + "\n";
 }
 
 async function scanSessions(sessionsDir, since) {
@@ -334,23 +236,20 @@ async function scanSessions(sessionsDir, since) {
 			if (session.fileHadReadCall) sessionFilesWithReadCalls++;
 		},
 	});
-	return { records, meta: { ...meta, sessionFilesWithReadCalls, since } };
+	const { malformedLines, ...scan } = meta;
+	return { records, meta: { ...scan, sessionFilesWithReadCalls, since, malformedLines } };
 }
 
-function applyFilters(records, options) {
-	return records.filter((record) => !options.modelFilter || record.providerModel.toLowerCase().includes(options.modelFilter.toLowerCase()));
-}
-
-function printRun({ options, records, summary }) {
-	if (options.json) {
-		console.log(JSON.stringify(options.includeRecords ? { summary, records } : { summary }, null, 2));
-		return;
-	}
-	if (options.text) {
-		printHumanReport(summary);
-		return;
-	}
-	printHtmlReport(summary);
-}
-
-runMain(() => runToolStatsCli(process.argv.slice(2), { parseArgs, printHelp, scanSessions, applyFilters, buildSummary }, printRun));
+runToolStatsCli({
+	defaults: { autoSincePath: DEFAULT_ACTIVE_READ_TOOL_PATH, bucket: "week" },
+	parseSpecific(arg, index, argv, options) {
+		if (arg !== "--bucket") return null;
+		const value = argv[++index];
+		if (value !== "day" && value !== "week") throw new Error("--bucket must be day or week");
+		options.bucket = value;
+		return index;
+	},
+	printHelp, scanSessions, buildSummary,
+	printHumanReport: (summary) => process.stdout.write(buildHumanReport(summary)),
+	printHtmlReport: (summary) => printSessionReportHtml("Read tool stats", buildHumanReport(summary)),
+});

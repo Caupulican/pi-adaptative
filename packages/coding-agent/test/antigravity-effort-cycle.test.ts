@@ -65,7 +65,7 @@ describe("fixed-effort subscription selection", () => {
 	});
 });
 
-it.each([true, false])("applies a preset switch through the session model policy (pinned=%s)", async (pinnedModel) => {
+it.each([true, false])("applies the session pin to both model and effort cycles (pinned=%s)", async (pinnedModel) => {
 	const root = await mkdtemp(join(tmpdir(), "pi-neon-cycle-"));
 	try {
 		const model = catalog.find((entry) => entry.id === "gemini-4-neon-high")!;
@@ -84,9 +84,9 @@ it.each([true, false])("applies a preset switch through the session model policy
 		try {
 			const edits = sessionManager.getBranch().length;
 			if (pinnedModel) {
-				await expect(session.cycleThinkingLevel()).rejects.toThrow(
-					/runs only on google-antigravity\/gemini-4-neon-high/,
-				);
+				const refusal = /runs only on google-antigravity\/gemini-4-neon-high/;
+				await expect(session.cycleThinkingLevel()).rejects.toThrow(refusal);
+				await expect(session.cycleModel()).rejects.toThrow(refusal);
 				expect(session.model?.id).toBe(model.id);
 				expect(session.thinkingLevel).toBe("high");
 				expect(sessionManager.getBranch()).toHaveLength(edits);
@@ -99,6 +99,21 @@ it.each([true, false])("applies a preset switch through the session model policy
 						expect.objectContaining({ type: "thinking_level_change", thinkingLevel: "xhigh" }),
 					]),
 				);
+				session.setScopedModels([
+					{ model: session.model! },
+					{ model: { ...model, provider: "unconfigured-fixture" } },
+					{ model, thinkingLevel: "low" },
+				]);
+				await expect(session.cycleModel("forward")).resolves.toMatchObject({
+					model: { id: model.id },
+					thinkingLevel: "high",
+					isScoped: true,
+				});
+				await expect(session.cycleModel("backward")).resolves.toMatchObject({
+					model: { id: "gemini-4-neon-xhigh" },
+					thinkingLevel: "xhigh",
+					isScoped: true,
+				});
 			}
 		} finally {
 			await session.disposeAndWait();

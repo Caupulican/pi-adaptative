@@ -20,6 +20,7 @@
  *   (macOS/Windows read it asynchronously), so it cannot tell its own records from a foreign machine's. Never reclaim
  *   on `unknown`.
  */
+import { isPositiveSafeInteger, isRecordObject } from "../utils/value-guards.ts";
 import { type HostIdentity, isRecordedOnHost, readHostIdentity } from "./host-identity.ts";
 import { type ProcessLivenessProbe, probeProcessIdentityLiveness, readOwnProcessStartTime } from "./process-tree.ts";
 
@@ -53,13 +54,10 @@ export function isOwnerMachineIdField(value: unknown): value is string | undefin
 }
 
 /** Whether a parsed persisted value is a well-formed {@link ProcessOwner}; unknown extra keys are the caller's concern. */
-export function isProcessOwnerRecord(value: unknown): value is ProcessOwner {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const record = value as Record<string, unknown>;
+export function isProcessOwnerRecord(record: unknown): record is ProcessOwner {
+	if (!isRecordObject(record)) return false;
 	return (
-		typeof record.pid === "number" &&
-		Number.isSafeInteger(record.pid) &&
-		record.pid > 0 &&
+		isPositiveSafeInteger(record.pid) &&
 		isOwnerStartTimeField(record.startTime) &&
 		(record.hostname === undefined || (typeof record.hostname === "string" && record.hostname.length <= 255)) &&
 		isOwnerMachineIdField(record.machineId)

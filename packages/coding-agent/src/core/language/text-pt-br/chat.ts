@@ -98,13 +98,7 @@ export const CHAT = {
 				"attempt-gone": "a sessão não guarda mais a identificação da tentativa de CI",
 				"read-failed": "a leitura dos jobs no GitHub falhou",
 			},
-			runEnded: (
-				subject: string,
-				conclusion: string,
-				failedJob: string | undefined,
-				jobUnread: string | undefined,
-				detail: string | undefined,
-			) =>
+			runEnded: (subject, conclusion, failedJob, jobUnread, detail) =>
 				`${subject} terminou: ${conclusion}${failedJob !== undefined ? ` (job com falha: ${failedJob})` : jobUnread !== undefined ? ` (não foi possível ler o job com falha: ${jobUnread}${detail === undefined ? "" : `: ${detail}`})` : ""}`,
 			released: (subject: string, prerelease: boolean) =>
 				`${subject} foi publicada${prerelease ? " como pré-release" : ""}`,

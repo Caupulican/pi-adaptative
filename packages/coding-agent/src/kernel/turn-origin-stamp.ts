@@ -15,6 +15,7 @@
  */
 
 import type { AgentMessage } from "./types.ts";
+import { isRecordObject } from "./utils/value-guards.ts";
 
 export type TurnOriginKind =
 	| "owner-typed"
@@ -89,9 +90,8 @@ const TURN_ORIGIN = Symbol("pi.turnOrigin");
 export const UNREADABLE_TURN_ORIGIN: TurnOriginRecord = { v: 1, k: "inbound-channel", thirdParty: true };
 
 /** Reads a record from a persisted entry or any foreign value, rebuilt field by field; `undefined` when malformed. */
-export function parseTurnOriginRecord(value: unknown): TurnOriginRecord | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-	const record = value as Record<string, unknown>;
+export function parseTurnOriginRecord(record: unknown): TurnOriginRecord | undefined {
+	if (!isRecordObject(record)) return undefined;
 	if (record.v !== 1 || !TURN_ORIGIN_KINDS.has(record.k)) return undefined;
 	if (
 		record.channel !== undefined &&

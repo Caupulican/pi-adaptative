@@ -99,6 +99,10 @@ export interface DelegationRecord {
 	readonly closedAt?: string;
 }
 
+export function isOpenDelegation(record: DelegationRecord): boolean {
+	return record.state !== "closed";
+}
+
 /** The runtime calls the ledger makes; the root session's durable task runtime satisfies it. */
 export type LeaderLedgerRuntime = Pick<
 	DurableTaskRuntime,
@@ -273,7 +277,7 @@ export function openDescendantsDeepestFirst(
 	for (let level = 0; level < LEADER_MAX_DEPTH_CEILING; level++) {
 		const next = records.filter(
 			(record) =>
-				record.state !== "closed" &&
+				isOpenDelegation(record) &&
 				record.charter.parentObjectiveId !== undefined &&
 				frontier.has(record.charter.parentObjectiveId),
 		);

@@ -13,6 +13,7 @@ import type {
 import type { Static, TSchema } from "typebox";
 import type { ExecutionContext, ExecutionPathAuthority } from "./execution-context.ts";
 import { type AgentToolFailureReceipt, readAgentToolFailureReceipt } from "./tool-failure-receipt.ts";
+import { hasProperties, isRecordObject } from "./utils/value-guards.ts";
 
 export type { ExecutionPathAuthority } from "./execution-context.ts";
 
@@ -257,7 +258,7 @@ const MAX_OUTCOME_DETAIL_STRING_CHARS = 64;
 
 /** Strict copy of a runtime-copy error's details; anything outside the flat bounded shape is dropped. */
 function readAgentToolOutcomeDetails(value: unknown): AgentToolOutcomeDetails | undefined {
-	if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+	if (!isRecordObject(value)) return undefined;
 	const keys = Object.keys(value);
 	if (keys.length === 0 || keys.length > MAX_OUTCOME_DETAIL_KEYS) return undefined;
 	const copy: Record<string, string | number | boolean | null> = {};
@@ -275,7 +276,7 @@ function readAgentToolOutcomeDetails(value: unknown): AgentToolOutcomeDetails | 
 
 /** The receipt a thrown error carries as its own data, read strictly: no getter runs, and a Proxy trap cannot throw out. */
 function readThrownToolReceipt(error: unknown): AgentToolFailureReceipt | undefined {
-	if (error === null || (typeof error !== "object" && typeof error !== "function")) return undefined;
+	if (!hasProperties(error)) return undefined;
 	try {
 		const descriptor = Object.getOwnPropertyDescriptor(error, "receipt");
 		return descriptor && "value" in descriptor ? readAgentToolFailureReceipt(descriptor.value) : undefined;
@@ -313,8 +314,8 @@ export function readAgentToolExecutionError(error: unknown): AgentToolExecutionE
 }
 
 /** Shared guarded identity check for host tool error contracts from other runtime copies. */
-function readNamedToolError(error: unknown, name: string): { error: object; message: string } | undefined {
-	if (error === null || (typeof error !== "object" && typeof error !== "function")) return undefined;
+export function readNamedToolError(error: unknown, name: string): { error: object; message: string } | undefined {
+	if (!hasProperties(error)) return undefined;
 	try {
 		if (Reflect.get(error, "name") !== name) return undefined;
 		const message = Reflect.get(error, "message");
@@ -333,7 +334,7 @@ function describeUnknownError(
 } {
 	try {
 		if (typeof error === "string" && error.length > 0) return { message: error, errorClass: "string" };
-		if (error !== null && (typeof error === "object" || typeof error === "function")) {
+		if (hasProperties(error)) {
 			let message = fallbackMessage;
 			let errorClass: string = typeof error;
 			const rawMessage = Reflect.get(error, "message");
@@ -364,7 +365,7 @@ export function describeThrownToolError(error: unknown): {
 	receipt: AgentToolFailureReceipt | undefined;
 } {
 	const structured = readAgentToolExecutionError(error);
-	const receipt = readThrownToolReceipt(error);
+	const receipt = structured ? structured.receipt : readThrownToolReceipt(error);
 	if (structured) {
 		return { structured, message: structured.message, errorClass: structured.name, receipt };
 	}
@@ -449,9 +450,7 @@ export function createAgentToolFailureRecoveryAuthority(): AgentToolFailureRecov
 /** Validate recovery authority values supplied by tool-owned contracts. */
 export function isAgentToolFailureRecoveryAuthority(value: unknown): value is AgentToolFailureRecoveryAuthority {
 	return (
-		typeof value === "object" &&
-		value !== null &&
-		!Array.isArray(value) &&
+		isRecordObject(value) &&
 		(value as { [AGENT_TOOL_FAILURE_RECOVERY_AUTHORITY]?: unknown })[AGENT_TOOL_FAILURE_RECOVERY_AUTHORITY] === true
 	);
 }

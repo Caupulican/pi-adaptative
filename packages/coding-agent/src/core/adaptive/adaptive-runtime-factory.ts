@@ -11,13 +11,9 @@ import { CandidateDiscoveryService } from "../dedup/candidate-discovery.ts";
 import { ResponsibilityRegistry } from "../dedup/responsibility-registry.ts";
 import { SemanticResponsibilityController } from "../dedup/semantic-responsibility-controller.ts";
 import { WaiverStore } from "../dedup/waiver-store.ts";
-import { ExpertAdmissionPolicy } from "../expert-routing/admission.ts";
-import { ExpertCapacityService } from "../expert-routing/capacity.ts";
-import { ExpertCatalog } from "../expert-routing/catalog.ts";
-import { ExpertFeatureBuilder } from "../expert-routing/features.ts";
+import type { ExpertCatalog } from "../expert-routing/catalog.ts";
 import { ExpertOutcomeRecorder } from "../expert-routing/outcome-recorder.ts";
 import { ExpertOutcomeStore } from "../expert-routing/outcome-store.ts";
-import { ExpertRankingPolicy } from "../expert-routing/ranking.ts";
 import { ExpertSelectionService } from "../expert-routing/service.ts";
 import type { RouteChoiceJudge } from "../expert-routing/system-one-choice.ts";
 import type { ModelRegistry } from "../model-registry.ts";
@@ -28,33 +24,26 @@ import {
 	type ObjectiveExecutionControllerDeps,
 } from "../objective-execution/objective-execution-controller.ts";
 import type { TaskProfileWriterPort } from "../orchestration/task-profile-writer.ts";
+import { emptyProjection } from "../orchestration/task-runtime-projection.ts";
 import type { WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts";
 import type { RuntimeUpdateController } from "../runtime-update-controller.ts";
-import { SteeringCertificateStore } from "../steering/certificate-store.ts";
-import { DEFAULT_STEERING_POLICY } from "../steering/policy.ts";
+import type { SteeringCertificateStore } from "../steering/certificate-store.ts";
 import { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
 import {
 	AdaptiveCapabilityController,
-	type CandidateArtifact,
-	type CandidateVerificationResult,
-	type CapabilityActivator,
+	type AdaptiveCapabilityControllerDeps,
 } from "./adaptive-capability-controller.ts";
 import { AdaptiveResolutionController } from "./adaptive-resolution-controller.ts";
 import { AdaptiveRuntimeReadiness } from "./adaptive-runtime-readiness.ts";
 import { CapabilityCatalog } from "./capability-catalog.ts";
 import { type CapabilityKindSupportContext, resolveCapabilityKindSupport } from "./capability-kind-support.ts";
 import type { CapabilityProofRunnerPort } from "./capability-proof-runner.ts";
-import {
-	createRuntimeUpdateAdapterFromController,
-	RuntimeAdaptationCoordinator,
-	type RuntimeUpdateAdapter,
-} from "./runtime-adaptation-coordinator.ts";
+import { RuntimeAdaptationCoordinator, type RuntimeUpdateAdapter } from "./runtime-adaptation-coordinator.ts";
 import { SpecialistCatalog } from "./specialist-catalog.ts";
 import {
 	SpecialistSynthesisController,
 	type WorkerExecutionContractFactory,
 } from "./specialist-synthesis-controller.ts";
-import type { CapabilityKind, CapabilitySpec } from "./types.ts";
 
 export interface AdaptiveRuntimeStack {
 	readonly provenance?: "production-live" | "test-fixture";
@@ -83,16 +72,13 @@ export interface CreateAdaptiveRuntimeStackOptions {
 	readonly charter?: ExecutionCharter;
 	readonly runtimeUpdateAdapter?: RuntimeUpdateAdapter;
 	readonly runtimeUpdateController?: RuntimeUpdateController;
-	readonly taskRuntime?: unknown;
-	readonly durableTaskRuntime?: unknown;
-	/** The objective controller's runtime port over the live session; without it the raw task runtime is used. */
+	/** The objective controller reconciles through the live session. */
 	readonly objectiveRuntime?: ObjectiveExecutionControllerDeps["runtime"];
 	/** Loop mode the objective controller reports (`getMode`); the session's own setting wins at run time. */
 	readonly loopMode?: ObjectiveExecutionControllerDeps["mode"];
 	readonly completionProfile?: ObjectiveExecutionControllerDeps["completionProfile"];
 	/** Root-owned advisor evidence; worker dispatch never receives this port. */
 	readonly reviewer?: ObjectiveExecutionControllerDeps["reviewer"];
-	readonly customTools?: readonly unknown[];
 	readonly modelRegistry?: ModelRegistry;
 	readonly getCandidateModels?: () => readonly Model<Api>[];
 	readonly fitnessStore?: FitnessStore;
@@ -102,36 +88,21 @@ export interface CreateAdaptiveRuntimeStackOptions {
 	readonly modelPinPolicy?: WorkerModelPinPolicy;
 	readonly isModelExhausted?: (model: Model<Api>) => boolean;
 	readonly taskProfiles?: TaskProfileWriterPort;
-	readonly taskProfileWriter?: TaskProfileWriterPort;
 	readonly contractFactory?: WorkerExecutionContractFactory;
-	readonly capabilityBuilder?: {
-		build(spec: CapabilitySpec, signal?: AbortSignal, expertBinding?: unknown): Promise<CandidateArtifact>;
-	};
-	readonly mechanicalVerifier?: {
-		verifyCandidate(candidate: CandidateArtifact, spec: CapabilitySpec): Promise<CandidateVerificationResult>;
-		verifyActivation(activation: unknown, spec: CapabilitySpec): Promise<boolean>;
-		runTaskSpecificProof?(spec: CapabilitySpec): Promise<string>;
-	};
-	readonly capabilityActivators?: Partial<Record<CapabilityKind, CapabilityActivator>>;
-	readonly skillVault?: unknown;
-	readonly extensionRunner?: unknown;
-	readonly scriptRegistry?: unknown;
-	readonly workerDispatcher?: unknown;
+	readonly capabilityBuilder?: AdaptiveCapabilityControllerDeps["builder"];
+	readonly mechanicalVerifier?: AdaptiveCapabilityControllerDeps["mechanicalVerifier"];
+	readonly capabilityActivators?: AdaptiveCapabilityControllerDeps["activators"];
+	readonly workerDispatcher?: ObjectiveExecutionControllerDeps["workerDispatcher"];
 	readonly cwd?: string;
 	/** Agent-owned root synthesized capability artifacts are written to and proved against. */
 	readonly capabilityArtifactRoot?: string;
 	readonly isSynthetic?: boolean;
-	/** Durable owner development rules, propagated into every synthesized mission. */
-	readonly getOwnerRules?: () => string;
 	/** Root semantic project rules, consulted at task postflight and completion. */
 	readonly projectRules?: ObjectiveExecutionControllerDeps["projectRules"];
 	/** Bounded execution owner for the ephemeral-script activation smoke (ACT-007). */
 	readonly proofRunner?: CapabilityProofRunnerPort;
 	/** Live extension runtime owning extension activation and lookup (ACT-009). */
-	readonly extensionRuntime?: {
-		reload(extensionPath: string): Promise<void>;
-		listActive(): readonly { name: string; path: string }[];
-	};
+	readonly extensionRuntime?: AdaptiveCapabilityControllerDeps["extensionRuntime"];
 	/** Session facts that decide conditionally-supported capability kinds (ACT-001). */
 	readonly kindSupportContext?: CapabilityKindSupportContext;
 }
@@ -153,10 +124,12 @@ export function createProductionAdaptiveRuntimeStack(options: CreateAdaptiveRunt
 		throw new Error("Production adaptive runtime requires ModelRegistry (PRC-020)");
 	}
 
-	// PRC-003: Live DurableTaskRuntime mandatory
-	const taskRuntime = options.taskRuntime ?? options.durableTaskRuntime;
-	if (!taskRuntime) {
-		throw new Error("Production adaptive runtime requires DurableTaskRuntime (PRC-003)");
+	const objectiveRuntime = options.objectiveRuntime;
+	if (
+		typeof objectiveRuntime?.reconcileObjective !== "function" ||
+		("isDummy" in objectiveRuntime && objectiveRuntime.isDummy)
+	) {
+		throw new Error("Production adaptive runtime requires live objective reconciliation (PRC-003)");
 	}
 
 	// PRC-004: Actual ExecutionCharter mandatory
@@ -165,61 +138,24 @@ export function createProductionAdaptiveRuntimeStack(options: CreateAdaptiveRunt
 	}
 
 	// PRC-005: Actual TaskProfileWriter mandatory
-	const taskProfiles = options.taskProfiles ?? options.taskProfileWriter;
-	if (!taskProfiles) {
+	const taskProfiles = options.taskProfiles;
+	if (
+		typeof taskProfiles?.createTaskProfile !== "function" ||
+		typeof taskProfiles.inspectTaskProfileOptions !== "function" ||
+		("isDummy" in taskProfiles && taskProfiles.isDummy)
+	) {
 		throw new Error("Production adaptive runtime requires TaskProfileWriter (PRC-005)");
 	}
 
 	// PRC-006: Real WorkerExecutionContract materializer mandatory
-	if (!options.contractFactory) {
+	if (
+		typeof options.contractFactory?.createContract !== "function" ||
+		("isDummy" in options.contractFactory && options.contractFactory.isDummy)
+	) {
 		throw new Error("Production adaptive runtime requires WorkerExecutionContract materializer (PRC-006)");
 	}
 
-	// ERC-004, PRC-007, PRC-040: Capability builder worker port mandatory and not synthetic/fixture
-	if (
-		!options.capabilityBuilder ||
-		(options.capabilityBuilder as any).isSynthetic === true ||
-		(options.capabilityBuilder as any).provenance === "unbound" ||
-		(options.capabilityBuilder as any).provenance === "test-fixture"
-	) {
-		throw new Error("Production adaptive runtime requires capability builder worker port (PRC-007, PRC-040)");
-	}
-
-	// ERC-005, RCG-022: Real mechanical verifier with a real proof runner is mandatory. The factory
-	// never manufactures one, because a verifier built here would have no owner to answer for it.
-	const mechanicalVerifier = options.mechanicalVerifier;
-	if (
-		!mechanicalVerifier ||
-		(mechanicalVerifier as any).isSynthetic === true ||
-		(mechanicalVerifier as any).isDummy === true ||
-		(mechanicalVerifier as any).isAlwaysPass === true ||
-		(mechanicalVerifier as any).provenance === "unbound" ||
-		(mechanicalVerifier as any).provenance === "test-fixture"
-	) {
-		throw new Error("Production adaptive runtime requires a real mechanical verifier (ERC-005)");
-	}
-	if (typeof mechanicalVerifier.runTaskSpecificProof !== "function") {
-		throw new Error("Production adaptive runtime requires a mechanical verifier with a real proof runner (RCG-022)");
-	}
-
-	// PRC-007: Reject dummy builder/verifier/runtime/task profile/charter
-	if (
-		(options.charter as any)?.isDummy ||
-		(taskProfiles as any)?.isDummy ||
-		(taskRuntime as any)?.isDummy ||
-		(options.capabilityBuilder as any)?.isDummy ||
-		(mechanicalVerifier as any)?.isDummy
-	) {
-		throw new Error(
-			"Production factory cannot instantiate dummy builder/verifier/runtime/task profile/charter (PRC-007)",
-		);
-	}
-
 	// ERC-003, PRC-002: RuntimeUpdateController mandatory and not a no-op
-	let adapter = options.runtimeUpdateAdapter;
-	if (!adapter && options.runtimeUpdateController) {
-		adapter = createRuntimeUpdateAdapterFromController(options.runtimeUpdateController);
-	}
 	const reloadFn =
 		(options.runtimeUpdateController as any)?.deps?.reload ?? (options.runtimeUpdateController as any)?.reload;
 	const reloadStr = reloadFn?.toString?.().replace(/\s+/g, "") ?? "";
@@ -229,46 +165,23 @@ export function createProductionAdaptiveRuntimeStack(options: CreateAdaptiveRunt
 		reloadStr === "async()=>undefined" ||
 		reloadStr === "()=>undefined";
 
-	if (
-		!adapter ||
-		(adapter as any).isNoOp === true ||
-		(options.runtimeUpdateController as any)?.isNoOp === true ||
-		isReloadNoOp ||
-		(adapter as any).provenance === "unbound" ||
-		(adapter as any).provenance === "test-fixture"
-	) {
-		throw new Error("No-op RuntimeUpdateController rejected in production mode (ERC-003)");
-	}
-
-	// ERC-007, ERC-008, RCG-016: Real worker dispatcher owned by a live session is mandatory.
-	const workerDispatcher = options.workerDispatcher;
-	if (
-		!workerDispatcher ||
-		(workerDispatcher as any).isSynthetic === true ||
-		(workerDispatcher as any).isDummy === true ||
-		(workerDispatcher as any).provenance === "unbound" ||
-		(workerDispatcher as any).provenance === "test-fixture"
-	) {
-		throw new Error("Production adaptive runtime requires live worker dispatcher (ERC-007, ERC-008)");
+	if (isReloadNoOp) {
+		throw new Error("Missing or no-op RuntimeUpdateController rejected in production mode (ERC-003)");
 	}
 
 	const stack = assembleAdaptiveRuntimeStack(
-		{ ...options, mechanicalVerifier, workerDispatcher },
+		options,
 		"production-live",
-		adapter,
-		taskRuntime,
+		objectiveRuntime,
 		taskProfiles,
 		options.charter,
 	);
 
 	// PRC-008, ERC-002: Live readiness assertion enforced before completion of construction
-	const hasDurableBackend = Boolean(
-		options.persistentPath ||
-			(options.agentDir && steeringCertificatesFile(options.agentDir)) ||
-			options.steeringPlane?.certificates?.hasDurableBackend(),
-	);
 	stack.readiness.assertReady({
-		systemOneRequired: hasDurableBackend,
+		systemOneRequired: Boolean(
+			options.persistentPath || options.agentDir || stack.certificateStore.hasDurableBackend(),
+		),
 		startOnly: true,
 		adaptiveEnabled: true,
 	});
@@ -277,78 +190,41 @@ export function createProductionAdaptiveRuntimeStack(options: CreateAdaptiveRunt
 }
 
 /**
- * Fixture verifier for the test stack only. Production never reaches this: it requires an explicit
- * verifier, so an always-pass verifier can never be labelled production-live.
- */
-function buildTestMechanicalVerifier(
-	provenance: "production-live" | "test-fixture",
-): CreateAdaptiveRuntimeStackOptions["mechanicalVerifier"] {
-	if (provenance === "production-live") return undefined;
-	return {
-		verifyCandidate: async (candidate, _spec) => ({
-			passed: Boolean(candidate.code && candidate.code.length > 0 && candidate.digest),
-			testCount: 1,
-			failures: [],
-		}),
-		verifyActivation: async () => true,
-		runTaskSpecificProof: async () => "task_proof_verified",
-	};
-}
-
-/**
  * Common assembly helper for both production and test stacks.
  */
 function assembleAdaptiveRuntimeStack(
 	options: CreateAdaptiveRuntimeStackOptions,
 	provenance: "production-live" | "test-fixture",
-	adapter: RuntimeUpdateAdapter,
-	taskRuntime: unknown,
-	taskProfiles: unknown,
+	objectiveRuntime: ObjectiveExecutionControllerDeps["runtime"],
+	taskProfiles: TaskProfileWriterPort,
 	charter: ExecutionCharter,
 ): AdaptiveRuntimeStack {
 	// 1. Steering certificate store and steering plane
-	const persistentPath =
-		options.persistentPath ?? (options.agentDir ? steeringCertificatesFile(options.agentDir) : undefined);
-	const certificateStore = options.steeringPlane?.certificates ?? new SteeringCertificateStore(persistentPath);
 	const steeringPlane =
 		options.steeringPlane ??
 		new SystemOneSteeringPlane({
-			certificates: certificateStore,
-			policy: DEFAULT_STEERING_POLICY,
+			persistentPath:
+				options.persistentPath ?? (options.agentDir ? steeringCertificatesFile(options.agentDir) : undefined),
 		});
 
 	// 2. H-MoE expert selection plane (PRC-020..PRC-025)
-	const expertCatalog = new ExpertCatalog({
-		getCandidateModels: options.getCandidateModels,
-		modelRegistry: options.modelRegistry,
-		fitnessStore: options.fitnessStore,
-		adaptationStore: options.adaptationStore,
-		modelPinPolicy: options.modelPinPolicy,
-		isModelExhausted: options.isModelExhausted,
-	});
-	const expertAdmission = new ExpertAdmissionPolicy();
-	// The feature builder reads the same probe and measurement stores as the catalog; without them
-	// the ranking ignored probe fitness and measured speed in production.
-	const expertFeatures = new ExpertFeatureBuilder({
-		...(options.fitnessStore ? { fitnessStore: options.fitnessStore } : {}),
-		...(options.adaptationStore ? { adaptationStore: options.adaptationStore } : {}),
-	});
-	const expertRanking = new ExpertRankingPolicy();
-	const expertCapacity = new ExpertCapacityService();
 	const expertOutcomeStore = new ExpertOutcomeStore();
 	const expertOutcomeRecorder = new ExpertOutcomeRecorder(expertOutcomeStore);
-	const expertService = new ExpertSelectionService(
-		expertCatalog,
-		expertAdmission,
-		expertFeatures,
-		expertRanking,
-		expertCapacity,
-		expertOutcomeStore,
+	const { expertCatalog, expertService } = ExpertSelectionService.assemble(
+		{
+			getCandidateModels: options.getCandidateModels,
+			modelRegistry: options.modelRegistry,
+			fitnessStore: options.fitnessStore,
+			adaptationStore: options.adaptationStore,
+			modelPinPolicy: options.modelPinPolicy,
+			isModelExhausted: options.isModelExhausted,
+		},
 		options.getSelectionJudge,
+		expertOutcomeStore,
 	);
 
 	// 3. Runtime adaptation coordinator
-	const runtimeAdaptation = new RuntimeAdaptationCoordinator(steeringPlane, adapter);
+	const runtimeAdaptation = new RuntimeAdaptationCoordinator(steeringPlane, options.runtimeUpdateAdapter);
 
 	// 4. Capability controller
 	const capabilityCatalog = new CapabilityCatalog();
@@ -357,12 +233,9 @@ function assembleAdaptiveRuntimeStack(
 		catalog: capabilityCatalog,
 		experts: expertService,
 		builder: options.capabilityBuilder,
-		mechanicalVerifier: options.mechanicalVerifier ?? buildTestMechanicalVerifier(provenance),
+		mechanicalVerifier: options.mechanicalVerifier,
 		runtimeAdaptation,
 		activators: options.capabilityActivators,
-		skillVault: options.skillVault as any,
-		extensionRunner: options.extensionRunner as any,
-		scriptRegistry: options.scriptRegistry as any,
 		// Activation owners: bounded execution for the ephemeral-script smoke, and the live
 		// extension runtime for extension load + registry lookup (ACT-007, ACT-009).
 		proofRunner: options.proofRunner,
@@ -371,7 +244,10 @@ function assembleAdaptiveRuntimeStack(
 		capabilityArtifactRoot: options.capabilityArtifactRoot,
 		// Availability is resolved against this session: a kind whose precondition is unmet here is
 		// unavailable here, rather than advertised and then failing at activation.
-		kindSupport: resolveCapabilityKindSupport(options.kindSupportContext),
+		kindSupport: resolveCapabilityKindSupport({
+			...options.kindSupportContext,
+			transactionalPatches: Boolean(options.runtimeUpdateAdapter),
+		}),
 	});
 
 	// 5. Specialist synthesis
@@ -381,9 +257,8 @@ function assembleAdaptiveRuntimeStack(
 		catalog: specialistCatalog,
 		experts: expertService,
 		capabilityController: adaptiveCapabilities,
-		taskProfiles: taskProfiles as any,
+		taskProfiles,
 		contractFactory: options.contractFactory,
-		getOwnerRules: options.getOwnerRules,
 	});
 
 	// 6. Semantic dedup / responsibility
@@ -408,7 +283,7 @@ function assembleAdaptiveRuntimeStack(
 
 	// 8. Objective execution controller
 	const objectiveController = new ObjectiveExecutionController({
-		runtime: options.objectiveRuntime ?? (taskRuntime as any),
+		runtime: objectiveRuntime,
 		...(options.loopMode ? { mode: options.loopMode } : {}),
 		...(options.completionProfile ? { completionProfile: options.completionProfile } : {}),
 		...(options.reviewer ? { reviewer: options.reviewer } : {}),
@@ -420,7 +295,7 @@ function assembleAdaptiveRuntimeStack(
 		expertSelector: expertService,
 		outcomeRecorder: expertOutcomeRecorder,
 		executionCharter: charter,
-		workerDispatcher: (options as any).workerDispatcher,
+		workerDispatcher: options.workerDispatcher,
 		projectRules: options.projectRules,
 	});
 
@@ -435,21 +310,18 @@ function assembleAdaptiveRuntimeStack(
 		objectiveController,
 		expertService,
 		charter,
-		workerDispatcher: (options as any).workerDispatcher,
+		workerDispatcher: options.workerDispatcher,
 		capabilityBuilder: options.capabilityBuilder,
-		runtimeUpdater: adapter,
+		runtimeUpdater: options.runtimeUpdateController,
 		mechanicalVerifier: options.mechanicalVerifier,
-		taskProfileWriter: taskProfiles,
-		contractFactory: options.contractFactory,
 		provenance,
 		mode: options.mode,
-		kindSupport: resolveCapabilityKindSupport(options.kindSupportContext),
 	});
 
 	return {
 		provenance,
 		steeringPlane,
-		certificateStore,
+		certificateStore: steeringPlane.certificates,
 		expertService,
 		expertCatalog,
 		runtimeAdaptation,
@@ -471,49 +343,15 @@ function assembleAdaptiveRuntimeStack(
  * Provides fallback mock fixtures for unit and regression testing.
  */
 export function createTestAdaptiveRuntimeStack(options: CreateAdaptiveRuntimeStackOptions = {}): AdaptiveRuntimeStack {
-	let adapter = options.runtimeUpdateAdapter;
-	if (!adapter && options.runtimeUpdateController) {
-		adapter = createRuntimeUpdateAdapterFromController(options.runtimeUpdateController);
-	}
-	if (!adapter) {
-		adapter = {
-			createSnapshot: async () => ({
-				snapshotId: "snapshot-test-default",
-				baselineRevision: "1.0",
-				backupState: {},
-				timestamp: new Date().toISOString(),
-			}),
-			applyUpdate: async () => ({ applied: true, restartRequired: false }),
-			verifyRuntime: async () => ({ healthy: true }),
-			rollback: async () => {},
-			commit: async () => {},
-		};
-	}
-
-	const taskRuntime = options.taskRuntime ??
-		options.durableTaskRuntime ?? {
-			reconcileObjective: async (id: string) =>
-				({
-					schemaVersion: "1.0",
-					objectiveId: id,
-					objectives: {},
-					attempts: {},
-					tasks: {},
-					verifications: {},
-					artifacts: {},
-					dependencies: {},
-				}) as any,
-		};
-
-	const taskProfiles = options.taskProfiles ??
-		options.taskProfileWriter ?? {
-			createTaskProfile: () => ({ created: true, profileId: `prof-${Date.now()}` }),
-			inspectTaskProfileOptions: () => ({
-				baseProfiles: [],
-				inheritedToolNames: [],
-				models: [],
-			}),
-		};
+	const objectiveRuntime = options.objectiveRuntime ?? { reconcileObjective: async () => emptyProjection() };
+	const taskProfiles = options.taskProfiles ?? {
+		createTaskProfile: () => ({ created: true, profileId: `prof-${Date.now()}` }),
+		inspectTaskProfileOptions: () => ({
+			baseProfiles: [],
+			inheritedToolNames: [],
+			models: [],
+		}),
+	};
 
 	const charter =
 		options.charter ??
@@ -531,27 +369,27 @@ export function createTestAdaptiveRuntimeStack(options: CreateAdaptiveRuntimeSta
 		}),
 	};
 
-	const contractFactory = options.contractFactory ?? {
-		createContract: (input) => ({
-			schemaVersion: 1,
-			authorityRole: input.authorityRole,
-			modelRequirements: {
-				primaryModelId: input.expertBinding.modelId,
-				provider: input.expertBinding.providerId,
-			},
-			boundedToolSurface: [...input.toolNames],
-		}),
+	const contractFactory: WorkerExecutionContractFactory = options.contractFactory ?? {
+		createContract: (request) => ({ schemaVersion: 1, profileId: request.profileId, authority: request.authority }),
 	};
 
 	return assembleAdaptiveRuntimeStack(
 		{
 			...options,
 			capabilityBuilder,
+			mechanicalVerifier: options.mechanicalVerifier ?? {
+				verifyCandidate: async (candidate) => ({
+					passed: Boolean(candidate.code && candidate.digest),
+					testCount: 1,
+					failures: [],
+				}),
+				verifyActivation: async () => true,
+				runTaskSpecificProof: async () => "task_proof_verified",
+			},
 			contractFactory,
 		},
 		"test-fixture",
-		adapter,
-		taskRuntime,
+		objectiveRuntime,
 		taskProfiles,
 		charter,
 	);

@@ -18,10 +18,10 @@
  * When none is readable the process records no machine id, and only the hostname identifies it.
  */
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { hostname as osHostname } from "node:os";
 import { join } from "node:path";
+import { sha256Hex } from "../utils/sha256.ts";
 
 /** Bound on the one macOS/Windows machine-id read a process performs. */
 const MACHINE_ID_READ_TIMEOUT_MS = 3_000;
@@ -78,7 +78,7 @@ export function isRecordedOnHost(recorded: RecordedHost, local: HostIdentity): b
 
 function digest(raw: string | undefined): string | undefined {
 	if (raw === undefined) return undefined;
-	return createHash("sha256").update(`pi-host-identity\0${process.platform}\0${raw}`).digest("hex").slice(0, 32);
+	return sha256Hex(`pi-host-identity\0${process.platform}\0${raw}`).slice(0, 32);
 }
 
 async function readPlatformMachineId(): Promise<string | undefined> {

@@ -12,7 +12,7 @@ import { visibleWidth } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { DecisionStage } from "../../../core/operator-projection/decision-stage-log.ts";
 import { formatCompactDuration } from "../../../core/util/format-duration.ts";
-import { type ThemeColor, theme } from "../../../presentation/theme-model.ts";
+import type { ThemeColor } from "../../../presentation/theme-model.ts";
 import { type DecisionGraphModel, type DecisionStageRow, goalClosure } from "./decision-graph-model.ts";
 import {
 	type DecisionGraphRows,
@@ -28,7 +28,8 @@ import {
 	shouldShowPlainTurnStatus,
 	stageLabel,
 } from "./decision-graph-render.ts";
-import { CellCanvas, type CellStyle } from "./graph/canvas.ts";
+import { CellCanvas } from "./graph/canvas.ts";
+import { paintCells, style } from "./graph/cells.ts";
 import { type BoxSpec, layout, type NodeSpec } from "./graph/layout.ts";
 
 /** Section titles: System One's own tone is reserved for System One. */
@@ -62,10 +63,6 @@ interface ListRow {
 /** Free text from the model on one logical line: runs of whitespace (newlines, tabs) become one space. */
 function flat(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
-}
-
-function style(run: Run): CellStyle {
-	return run.tone ? { tone: run.tone } : {};
 }
 
 /** A closed stage's accumulated total with its passes; the current stage's clock is this visit, not the total. */
@@ -136,13 +133,16 @@ function listRows(model: DecisionGraphModel, selected: DecisionStage | undefined
 			current: options.current,
 		});
 	};
+	const listItems = <T>(items: readonly T[], render: (item: T) => void): void => {
+		for (let i = 0; i < Math.min(items.length, MAX_LISTED); i++) render(items[i]!);
+		if (items.length > MAX_LISTED) line(ITEM_INDENT, text.more(items.length - MAX_LISTED), "dim");
+	};
 	const peerFindings = (): void => {
 		if (!model.peerFindings.length) return;
 		head(text.head.peerFindings, { text: text.active(model.peerFindings.length), tone: "warning" }, "warning");
-		for (const finding of model.peerFindings.slice(0, MAX_LISTED))
-			item(ITEM_INDENT, "!", "warning", `${finding.reason} · ${finding.scope}`, "warning");
-		if (model.peerFindings.length > MAX_LISTED)
-			line(ITEM_INDENT, text.more(model.peerFindings.length - MAX_LISTED), "dim");
+		listItems(model.peerFindings, (finding) =>
+			item(ITEM_INDENT, "!", "warning", `${finding.reason} · ${finding.scope}`, "warning"),
+		);
 	};
 	const historyFailure = (): void => {
 		if (model.stageHistoryFailure) item(0, "!", "warning", model.stageHistoryFailure, "dim");
@@ -152,12 +152,11 @@ function listRows(model: DecisionGraphModel, selected: DecisionStage | undefined
 		historyFailure();
 		if (!model.plan.length) {
 			line(0, text.empty, "dim");
-			peerFindings();
-			return rows;
+		} else {
+			head(text.head.plan, { text: planProgress(model), tone: "muted" });
+			for (const step of planItems(model)) item(ITEM_INDENT, step.glyph, step.glyphTone, step.text, step.tone);
+			line(0, noRunYet(), "dim");
 		}
-		head(text.head.plan, { text: planProgress(model), tone: "muted" });
-		for (const step of planItems(model)) item(ITEM_INDENT, step.glyph, step.glyphTone, step.text, step.tone);
-		line(0, noRunYet(), "dim");
 		peerFindings();
 		return rows;
 	}
@@ -255,13 +254,13 @@ function listRows(model: DecisionGraphModel, selected: DecisionStage | undefined
 		});
 	}
 	if (model.checks.length > 0) {
-		const ok = model.checks.filter((check) => check.status === "satisfied").length;
+		const openChecks = model.checks.filter((check) => check.status !== "satisfied");
+		const ok = model.checks.length - openChecks.length;
 		if (ok === model.checks.length) {
 			head(text.head.checks, { text: text.checksDone(ok, model.checks.length), tone: "success" });
 		} else {
 			head(text.head.checks, { text: text.checks(ok, model.checks.length), tone: "muted" });
-			const openChecks = model.checks.filter((check) => check.status !== "satisfied");
-			for (const check of openChecks.slice(0, MAX_LISTED)) {
+			listItems(openChecks, (check) => {
 				const failed = check.status === "failed";
 				item(
 					ITEM_INDENT,
@@ -270,8 +269,7 @@ function listRows(model: DecisionGraphModel, selected: DecisionStage | undefined
 					check.text,
 					check.status === "pending" ? "dim" : "muted",
 				);
-			}
-			if (openChecks.length > MAX_LISTED) line(ITEM_INDENT, text.more(openChecks.length - MAX_LISTED), "dim");
+			});
 		}
 	}
 	peerFindings();
@@ -338,17 +336,12 @@ export function renderDecisionList(
 		W,
 	);
 	const canvas = new CellCanvas(W, Math.max(1, placed.height));
-	const rectOf = (id: string) => {
-		const rect = placed.rects.get(id);
-		if (!rect) throw new Error(`decision graph list: no rect for ${id}`);
-		return rect;
-	};
 	const stageAt: (DecisionStage | undefined)[] = new Array<DecisionStage | undefined>(canvas.height).fill(undefined);
 	let currentRow = 0;
 	let foundCurrent = false;
 	rows.forEach((row, at) => {
 		const id = `r${at}`;
-		const box = rectOf(id);
+		const box = placed.rectOf(id);
 		if (row.current && !foundCurrent) {
 			currentRow = box.y;
 			foundCurrent = true;
@@ -361,19 +354,14 @@ export function renderDecisionList(
 		];
 		for (const [cellId, run] of cells) {
 			if (!run) continue;
-			const rect = rectOf(cellId);
+			const rect = placed.rectOf(cellId);
 			(placed.lines.get(cellId) ?? []).forEach((text, k) => {
-				canvas.text(rect.x, rect.y + k, text, style(run), { maxWidth: rect.w, ellipsis: true });
+				canvas.text(rect.x, rect.y + k, text, style(run.tone), { maxWidth: rect.w, ellipsis: true });
 			});
 		}
 	});
 	return {
-		rows: canvas.rows((text, cellStyle) => {
-			let out = text;
-			if (cellStyle.tone) out = theme.fg(cellStyle.tone, out);
-			if (cellStyle.bold) out = theme.bold(out);
-			return out;
-		}),
+		rows: canvas.rows(paintCells(1)),
 		stageAt,
 		currentRow,
 		focusKey: graphFocusKey(model),

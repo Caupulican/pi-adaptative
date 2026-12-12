@@ -15,7 +15,11 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { batchHitSchedule } from "../packages/coding-agent/src/bundled-resources/skills/explain-flow/scripts/lib/batch.mjs";
-import { drawLive, frameSvg } from "../packages/coding-agent/src/bundled-resources/skills/explain-flow/scripts/lib/draw.mjs";
+import {
+	drawLive,
+	drawStatic,
+	frameSvg,
+} from "../packages/coding-agent/src/bundled-resources/skills/explain-flow/scripts/lib/draw.mjs";
 import { specFromGraph } from "../packages/coding-agent/src/bundled-resources/skills/explain-flow/scripts/lib/graph-layout.mjs";
 import { readDiagram } from "../packages/coding-agent/src/bundled-resources/skills/explain-flow/scripts/lib/read-diagram.mjs";
 import {
@@ -84,6 +88,40 @@ test("existing plan-flow.json and round-loop.json render byte-for-byte identical
 			);
 		}
 	}
+});
+
+test("slot captions expand once in the still layer or follow the live round", () => {
+	const sceneFor = (tag) =>
+		buildScene({
+			rounds: tag.length,
+			vars: { tag },
+			bands: [{ id: "main", height: 24 }],
+			nodes: [{ id: "buf", kind: "slots", band: "main", at: [6, 4], cells: 1, captions: ["slot {round} {tag}"] }],
+		});
+	const single = sceneFor(["A"]);
+	assert.match(drawStatic(single), />slot 1 A<\/tspan>/);
+	assert.doesNotMatch(drawLive(single, stateAt(single, 0)), /slot /);
+	const multi = sceneFor(["A", "B"]);
+	assert.doesNotMatch(drawStatic(multi), /slot /);
+	assert.match(drawLive(multi, stateAt(multi, multi.loop)), />slot 2 B<\/tspan>/);
+});
+
+test("rail history survives skipped rounds until the period resets", () => {
+	const scene = buildScene({
+		loop: 4,
+		rounds: 3,
+		bands: [{ id: "main", height: 20 }],
+		nodes: [
+			{ id: "src", kind: "source", at: [2, 4], count: 1 },
+			{ id: "log", kind: "rail", at: [28, 4.5] },
+		],
+		wires: [{ from: "src:1", to: "log" }],
+		runs: [{ from: "src:1", rounds: [1, 3], steps: [{ to: "log", travel: 1, mark: "v{round}" }] }],
+	});
+	const marks = (time) => stateAt(scene, time).rails.get("log").dots.map((dot) => dot.mark);
+	assert.deepEqual(marks(5.5), ["v1"]);
+	assert.deepEqual(marks(9.5), ["v3", "v1"]);
+	assert.deepEqual(marks(scene.period), []);
 });
 
 test("stateful-workflow.json compiles cleanly and replays statelessly across rounds and themes", () => {
@@ -284,6 +322,15 @@ test("SpecError validates vars, run.rounds, per-round capacity, batch plans, slo
 	// Disjoint run.rounds at the same start time pass cleanly.
 	assert.doesNotThrow(() => buildScene(baseSpec()));
 
+	const malformed = baseSpec();
+	malformed.nodes.push(null);
+	malformed.wires.push([]);
+	malformed.runs.push(false);
+	assert.throws(() => buildScene(malformed), {
+		name: "SpecError",
+		problems: ["nodes[3]: must be an object", "wires[2]: must be an object", "runs[2]: must be an object"],
+	});
+
 	// Overlapping stays in the SAME round fail capacity check.
 	const overlap = baseSpec();
 	overlap.runs[1].rounds = [1, 2];
@@ -317,6 +364,23 @@ test("SpecError validates vars, run.rounds, per-round capacity, batch plans, slo
 		() => buildScene(blockedWire),
 		(err) => err instanceof SpecError && /runs through "scan"/.test(err.message),
 	);
+});
+
+test("nested diagram groups keep each reference once, in encounter order", () => {
+	const flow = readDiagram(
+		'flowchart LR\nsubgraph Outer\nA["A<br>B"] --> B\nsubgraph Inner\nB --> A\nend\nend',
+		"flow.mmd",
+	);
+	const dot = readDiagram(
+		'digraph G { subgraph outer { label="Outer"; A [label="A<br>B"]; A -> B; subgraph inner { label="Inner"; B -> A; } } }',
+		"flow.dot",
+	);
+	assert.deepEqual(flow, dot);
+	assert.equal(flow.nodes[0].text, "A B");
+	assert.deepEqual(flow.groups, [
+		{ title: "Outer", ids: ["A", "B"] },
+		{ title: "Inner", ids: ["B", "A"] },
+	]);
 });
 
 test("diagram and plan importers schedule independent branches concurrently and compile cleanly", () => {
@@ -361,5 +425,7 @@ test("diagram and plan importers schedule independent branches concurrently and 
   User->>Agent: ask
   Agent->>Tool: run
   Tool-->>Agent: output`;
-	assert.doesNotThrow(() => buildScene(specFromGraph(readDiagram(sequence, "seq.mmd")).spec));
+	const messages = readDiagram(sequence, "seq.mmd");
+	assert.deepEqual(messages.edges.map((edge) => edge.back), [false, false, true]);
+	assert.doesNotThrow(() => buildScene(specFromGraph(messages).spec));
 });

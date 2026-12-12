@@ -7,6 +7,7 @@ import { aggregateCurrentSessionCostsFromEntries } from "../core/cost/cost-summa
 import { computeSessionTaskAndModelMetrics } from "../core/cost/task-cost-metrics.ts";
 import { sessionStorageRootsOfFile } from "../core/orchestration-homes.ts";
 import { getDefaultSessionDirCandidates, readSessionHeaderResult } from "../kernel/session/session-manager.ts";
+import { readDirectoryNamesIfPresent } from "../kernel/storage/atomic-file.ts";
 import { ACCOUNTING_RECONCILE_HELP, answeringRefusals, CommandRefusal } from "./maintenance-command.ts";
 
 /** Explicit maintenance command; no session runtime, provider request, or transcript write. */
@@ -48,10 +49,7 @@ async function reconcileAccounting(args: string[]): Promise<void> {
 					.map((entry) => join(getSessionsDir(), entry.name))
 			: getDefaultSessionDirCandidates(cwd, agentDir);
 		for (const directory of directories) {
-			const files = await readdir(directory).catch((error: unknown) => {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-				throw error;
-			});
+			const files = await readDirectoryNamesIfPresent(directory);
 			for (const file of files) if (file.endsWith(".jsonl")) paths.add(join(directory, file));
 		}
 	}

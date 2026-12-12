@@ -1,16 +1,10 @@
-/**
- * Reload/live-op blocker sources for THIS process's reload gate (`RuntimeBuilder`, see
- * runtime-builder.ts): cross-process peer/coordinator sessions (file-backed, below) AND the
- * in-process quiesce registry (`registerInFlightWork`/`getInFlightWorkUnits`) that tracks background
- * lanes, context-scout runs, and isolated completions running in THIS process. The gate reads both;
- * `getPendingReloadBlockers` (cross-process) also backs the `/autonomy` status text.
- */
-import { existsSync, readFileSync } from "node:fs";
+/** Reads active-turn and coordinator registries for peer status and exposes in-process reload blockers. */
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "../config.ts";
 import { getProcessWorkRun } from "../utils/work-directory.ts";
 import { isProcessAlive } from "./process-liveness.ts";
-import { getInFlightWorkUnits, type InFlightWorkUnit } from "./runtime-generation-admission.ts";
+import { describeInFlightWorkUnit, getInFlightWorkUnits } from "./runtime-generation-admission.ts";
 import { isRecordObject } from "./util/value-guards.ts";
 
 export const ACTIVE_TURN_TTL_MS = 5 * 60_000;
@@ -55,20 +49,10 @@ export interface ReloadBlockerOptions {
 	isProcessAlive?: (pid: number | undefined) => boolean;
 }
 
-interface ParsedSession {
-	pid?: number;
-	sessionId?: string;
-	sessionFile?: string;
-	cwd?: string;
-	active?: boolean;
-	updatedAt?: number;
-	seenAt?: number;
-	reloadedAt?: number;
-}
+type ParsedSession = Omit<ReloadSessionRecord, "source" | "key" | "reason">;
 
 function readJsonFile(file: string): unknown {
 	try {
-		if (!existsSync(file)) return undefined;
 		return JSON.parse(readFileSync(file, "utf8")) as unknown;
 	} catch {
 		return undefined;
@@ -112,14 +96,6 @@ function isOwnSession(key: string, session: ParsedSession, options: ReloadBlocke
 	return false;
 }
 
-function isAutoLearnSession(session: ParsedSession): boolean {
-	return !!session.sessionId?.startsWith("auto-learn-");
-}
-
-function shouldIgnoreSession(session: ParsedSession, options: ReloadBlockerOptions): boolean {
-	return options.includeAutoLearnSessions !== true && isAutoLearnSession(session);
-}
-
 function addBlocker(blockers: Map<string, ReloadSessionRecord>, record: ReloadSessionRecord): void {
 	const identity = [
 		record.key,
@@ -128,58 +104,8 @@ function addBlocker(blockers: Map<string, ReloadSessionRecord>, record: ReloadSe
 		record.sessionFile ?? "",
 		record.cwd ?? "",
 	].join("\0");
-	const existing = blockers.get(identity);
-	if (!existing || (existing.source === "coordinator" && record.source === "active-turn")) {
-		blockers.set(identity, record);
-	}
-}
-
-function activeTurnBlockers(options: ReloadBlockerOptions): ReloadSessionRecord[] {
-	const agentDir = options.agentDir ?? getAgentDir();
-	const now = options.now ?? Date.now();
-	const ttl = options.activeTurnTtlMs ?? ACTIVE_TURN_TTL_MS;
-	const isAlive = options.isProcessAlive ?? isProcessAlive;
-	const registry = readJsonFile(join(getReloadCoordinationDir(agentDir), "active-turns.json"));
-	if (!isRecordObject(registry) || !isRecordObject(registry.sessions)) return [];
-
-	const blockers: ReloadSessionRecord[] = [];
-	for (const [key, rawSession] of Object.entries(registry.sessions)) {
-		const session = parseSession(rawSession);
-		if (!session?.active) continue;
-		if (isOwnSession(key, session, options) || shouldIgnoreSession(session, options)) continue;
-		if (session.updatedAt === undefined || now - session.updatedAt > ttl) continue;
-		if (!isAlive(session.pid)) continue;
-		blockers.push({ key, source: "active-turn", ...session });
-	}
-	return blockers;
-}
-
-function coordinatorBlockers(options: ReloadBlockerOptions): { blockers: ReloadSessionRecord[]; reason: string } {
-	const agentDir = options.agentDir ?? getAgentDir();
-	const now = options.now ?? Date.now();
-	const ttl = options.coordinatorTtlMs ?? AUTO_RELOAD_COORDINATOR_TTL_MS;
-	const isAlive = options.isProcessAlive ?? isProcessAlive;
-	const coordinator = readJsonFile(join(getReloadCoordinationDir(agentDir), "auto-reload-state.json"));
-	if (!isRecordObject(coordinator) || !isRecordObject(coordinator.changes)) return { blockers: [], reason: "" };
-
-	const blockers: ReloadSessionRecord[] = [];
-	let reason = "";
-	for (const rawChange of Object.values(coordinator.changes)) {
-		if (!isRecordObject(rawChange)) continue;
-		const firstSeenAt = numberValue(rawChange.firstSeenAt);
-		if (firstSeenAt === undefined || now - firstSeenAt > ttl) continue;
-		reason ||= stringValue(rawChange.reason) ?? "";
-		if (!isRecordObject(rawChange.sessions)) continue;
-		for (const [key, rawSession] of Object.entries(rawChange.sessions)) {
-			const session = parseSession(rawSession);
-			if (!session) continue;
-			if (session.reloadedAt !== undefined) continue;
-			if (isOwnSession(key, session, options) || shouldIgnoreSession(session, options)) continue;
-			if (!isAlive(session.pid)) continue;
-			blockers.push({ key, source: "coordinator", reason: stringValue(rawChange.reason), ...session });
-		}
-	}
-	return { blockers, reason };
+	// Active turns are collected first and take precedence over coordinator reports.
+	if (!blockers.has(identity)) blockers.set(identity, record);
 }
 
 export function describeReloadSession(
@@ -195,17 +121,44 @@ export function describeReloadSession(
 
 export function getPendingReloadBlockers(options: ReloadBlockerOptions = {}): PendingReloadBlockers {
 	const byIdentity = new Map<string, ReloadSessionRecord>();
-	for (const blocker of activeTurnBlockers(options)) addBlocker(byIdentity, blocker);
-	const coordinator = coordinatorBlockers(options);
-	for (const blocker of coordinator.blockers) addBlocker(byIdentity, blocker);
+	const directory = getReloadCoordinationDir(options.agentDir);
+	const now = options.now ?? Date.now();
+	const isAlive = options.isProcessAlive ?? isProcessAlive;
+	const activeTtl = options.activeTurnTtlMs ?? ACTIVE_TURN_TTL_MS;
+	const changeTtl = options.coordinatorTtlMs ?? AUTO_RELOAD_COORDINATOR_TTL_MS;
+	function collect(sessions: unknown, source: ReloadSessionRecord["source"], reason?: string) {
+		if (!isRecordObject(sessions)) return;
+		for (const [key, value] of Object.entries(sessions)) {
+			const session = parseSession(value);
+			if (!session || isOwnSession(key, session, options)) continue;
+			if (options.includeAutoLearnSessions !== true && session.sessionId?.startsWith("auto-learn-")) continue;
+			if (source === "active-turn") {
+				if (!session.active || session.updatedAt === undefined || now - session.updatedAt > activeTtl) continue;
+			} else if (session.reloadedAt !== undefined) continue;
+			if (isAlive(session.pid))
+				addBlocker(byIdentity, { key, source, ...session, ...(source === "coordinator" && { reason }) });
+		}
+	}
+	const registry = readJsonFile(join(directory, "active-turns.json"));
+	if (isRecordObject(registry)) collect(registry.sessions, "active-turn");
+	let reason = "";
+	const coordinator = readJsonFile(join(directory, "auto-reload-state.json"));
+	if (isRecordObject(coordinator) && isRecordObject(coordinator.changes)) {
+		for (const change of Object.values(coordinator.changes)) {
+			if (!isRecordObject(change)) continue;
+			const firstSeenAt = numberValue(change.firstSeenAt);
+			if (firstSeenAt === undefined || now - firstSeenAt > changeTtl) continue;
+			const detail = stringValue(change.reason);
+			reason ||= detail ?? "";
+			collect(change.sessions, "coordinator", detail);
+		}
+	}
 	const blockers = [...byIdentity.values()].sort((a, b) =>
 		describeReloadSession(a).localeCompare(describeReloadSession(b)),
 	);
 	return {
 		pending: blockers.length > 0,
-		reason:
-			coordinator.reason ||
-			(blockers.length ? "Pi auto-reload is waiting for active peer/background session(s)." : ""),
+		reason: reason || (blockers.length ? "Pi auto-reload is waiting for active peer/background session(s)." : ""),
 		blockers,
 		descriptions: blockers.map(describeReloadSession),
 	};
@@ -237,10 +190,6 @@ export {
 	registerInFlightWork,
 	resetInFlightWorkRegistryForTests,
 } from "./runtime-generation-admission.ts";
-
-export function describeInFlightWorkUnit(unit: InFlightWorkUnit): string {
-	return `${unit.kind}:${unit.label}`;
-}
 
 /** One quiescence predicate for extension mutation and in-place core restart. */
 export function assertReloadQuiescent(agentDir: string, streaming: boolean, compacting: boolean, action: string): void {

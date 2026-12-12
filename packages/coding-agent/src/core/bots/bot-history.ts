@@ -17,8 +17,7 @@
  * orchestration home (`ownerOrchestrationHome`).
  */
 
-import { createReadStream, type Dirent, existsSync, readFileSync, statSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
@@ -38,9 +37,9 @@ import { botHistoryFile, botHistoryScanFile } from "../agent-paths.ts";
 import { BOT_RUNTIME_BINDINGS_CUSTOM_TYPE, directBindingAlias, isBotId } from "../delegation/bot-runtime-bindings.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { readDirectoryEntriesIfPresent, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import { ensureBotHome } from "./bot-home.ts";
+import { ensureBotHome, writeBotHomeJsonIfChanged } from "./bot-home.ts";
 import { readTranscriptMessages } from "./bot-remote-view.ts";
 import type { BotSessionHolds } from "./bot-session-holds.ts";
 
@@ -245,9 +244,7 @@ function saveHistory(
 			scanned: false,
 			runs: [],
 		};
-		const next = update(current);
-		const text = `${JSON.stringify(next, null, 1)}\n`;
-		if (!existsSync(file) || readFileSync(file, "utf8") !== text) writeFileAtomicSync(file, text, { mode: 0o600 });
+		writeBotHomeJsonIfChanged(file, update(current));
 	});
 }
 
@@ -257,14 +254,7 @@ async function listSessionFiles(dir: string): Promise<string[]> {
 	const pending = [dir];
 	while (pending.length > 0) {
 		const current = pending.pop()!;
-		let entries: Dirent[];
-		try {
-			entries = await readdir(current, { withFileTypes: true });
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-			throw error;
-		}
-		for (const entry of entries) {
+		for (const entry of await readDirectoryEntriesIfPresent(current)) {
 			const path = join(current, entry.name);
 			if (entry.isDirectory()) pending.push(path);
 			else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(path);
@@ -335,19 +325,11 @@ interface RootScan {
 async function listWorkerTranscripts(home: OrchestrationHome, signal: AbortSignal): Promise<Set<string>> {
 	const files = new Set<string>();
 	const root = orchestrationSessionsDir(home);
-	const listing = async (dir: string): Promise<Dirent[]> => {
-		try {
-			return await readdir(dir, { withFileTypes: true });
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-			throw error;
-		}
-	};
-	for (const bundle of await listing(root)) {
+	for (const bundle of await readDirectoryEntriesIfPresent(root)) {
 		signal.throwIfAborted();
 		if (!bundle.isDirectory()) continue;
 		const dir = join(root, bundle.name, "worker-conversations");
-		for (const entry of await listing(dir))
+		for (const entry of await readDirectoryEntriesIfPresent(dir))
 			if (entry.isFile() && entry.name.endsWith(".jsonl")) files.add(resolve(dir, entry.name));
 	}
 	return files;

@@ -36,7 +36,18 @@ export interface OAuthLoopbackOptions {
 	authorizationDenied(error: string, description?: string): AuthorizationDenied;
 }
 
-const HTML_HEADERS = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" };
+export const HTML_HEADERS = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } as const;
+
+/** Only providers with a configurable callback listener opt into this host. */
+export function getCallbackHost(): string {
+	return (typeof process !== "undefined" && process.env.PI_OAUTH_CALLBACK_HOST) || "127.0.0.1";
+}
+
+export function sendHtml(response: ServerResponse, status: number, html: string): void {
+	response.statusCode = status;
+	response.setHeader("Content-Type", HTML_HEADERS["Content-Type"]);
+	response.end(html);
+}
 
 export async function startOAuthLoopbackCallback(options: OAuthLoopbackOptions): Promise<OAuthLoopbackCallback> {
 	if (typeof process === "undefined" || (!process.versions?.node && !process.versions?.bun)) {

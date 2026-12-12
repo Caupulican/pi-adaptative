@@ -4,12 +4,11 @@
 
 import { access, open, readFile, stat } from "node:fs/promises";
 import type { ImageContent } from "@caupulican/pi-ai";
-import chalk from "chalk";
 import { resolve } from "path";
-import { exitProcess } from "../core/process-end-recorder.ts";
 import { resolveReadPath } from "../core/tools/path-utils.ts";
-import { formatDimensionNote, resizeImage } from "../utils/image-resize.ts";
+import { prepareInlineImage } from "../utils/image-resize.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../utils/mime.ts";
+import { refuseInvocation } from "./args.ts";
 
 const MAX_ATTACHMENT_TEXT_BYTES = 16 * 1024 * 1024;
 const MAX_ATTACHMENT_IMAGE_BYTES = 128 * 1024 * 1024;
@@ -37,8 +36,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			await access(absolutePath);
 		} catch (error) {
 			const reason = error instanceof Error ? error.message : String(error);
-			console.error(chalk.red(`Error: ${reason}`));
-			exitProcess(1, "refused", reason);
+			refuseInvocation(`Error: ${reason}`, reason);
 		}
 
 		// Check if file is empty
@@ -61,39 +59,15 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			// Handle image file
 			const content = await readFile(absolutePath);
 
-			let attachment: ImageContent;
-			let dimensionNote: string | undefined;
-
-			if (autoResizeImages) {
-				const resized = await resizeImage(content, mimeType);
-				if (!resized) {
-					textParts.push(
-						`<file name="${absolutePath}">[Image omitted: could not be resized below the inline image size limit.]</file>\n`,
-					);
-					continue;
-				}
-				dimensionNote = formatDimensionNote(resized);
-				attachment = {
-					type: "image",
-					mimeType: resized.mimeType,
-					data: resized.data,
-				};
-			} else {
-				attachment = {
-					type: "image",
-					mimeType,
-					data: content.toString("base64"),
-				};
+			const prepared = await prepareInlineImage(content, mimeType, autoResizeImages);
+			if (!prepared) {
+				textParts.push(
+					`<file name="${absolutePath}">[Image omitted: could not be resized below the inline image size limit.]</file>\n`,
+				);
+				continue;
 			}
-
-			images.push(attachment);
-
-			// Add text reference to image with optional dimension note
-			if (dimensionNote) {
-				textParts.push(`<file name="${absolutePath}">${dimensionNote}</file>\n`);
-			} else {
-				textParts.push(`<file name="${absolutePath}"></file>\n`);
-			}
+			images.push(prepared.image);
+			textParts.push(`<file name="${absolutePath}">${prepared.dimensionNote ?? ""}</file>\n`);
 		} else {
 			// Handle text file
 			try {
@@ -121,8 +95,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 				textParts.push(`<file name="${absolutePath}">\n${content}\n</file>\n`);
 			} catch (error: unknown) {
 				const message = error instanceof Error ? error.message : String(error);
-				console.error(chalk.red(`Error: Could not read file ${absolutePath}: ${message}`));
-				exitProcess(1, "refused", message);
+				refuseInvocation(`Error: Could not read file ${absolutePath}: ${message}`, message);
 			}
 		}
 	}

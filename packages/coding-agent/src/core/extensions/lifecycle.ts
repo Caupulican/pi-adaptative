@@ -1,4 +1,18 @@
-import type { Extension } from "./types.ts";
+import { runSettlesWithin } from "../../kernel/timer-port.ts";
+import type { Extension, LoadExtensionsResult } from "./types.ts";
+
+/** Both reload phases reject the same bounded extension-load diagnostic. */
+export function assertNoExtensionReloadErrors(
+	errors: LoadExtensionsResult["errors"],
+	phase: "preflight" | "doctor",
+): void {
+	if (errors.length === 0) return;
+	const summary = errors
+		.slice(0, 6)
+		.map((error) => `${error.path}: ${error.error}`)
+		.join("; ");
+	throw new Error(`Extension reload failed ${phase}: ${summary}`);
+}
 
 const EXTENSION_DISPOSAL_TIMEOUT_MS = 5_000;
 const inactiveExtensions = new WeakSet<Extension>();
@@ -24,8 +38,7 @@ export async function disposeExtensionEventSubscriptions(
 		// own registries (tools/commands/etc.): this function is shared by every dispose caller
 		// (resource-loader reload paths, runtime-builder, the lazy-load deactivate:false retry
 		// path), not just factory-throw rollback. Rollback of a doomed registration is the
-		// factory-load transaction's job (see ExtensionLoadRuntimeSnapshot in factory-runtime.ts,
-		// and createLazyExtension's own explicit clear + restoreLazyToolPlaceholders in loader.ts).
+		// factory-load transaction's job (see ExtensionLoadRuntimeSnapshot in factory-runtime.ts).
 		for (const unsubscribe of extension.eventUnsubscribes) {
 			try {
 				unsubscribe();
@@ -42,14 +55,7 @@ export async function disposeExtensionEventSubscriptions(
 				const completion = Promise.resolve(result).catch(() => undefined);
 				const remainingMs = Math.max(0, deadline - Date.now());
 				if (remainingMs === 0) continue;
-				let timeout: ReturnType<typeof setTimeout> | undefined;
-				await Promise.race([
-					completion,
-					new Promise<void>((resolve) => {
-						timeout = setTimeout(resolve, remainingMs);
-					}),
-				]);
-				if (timeout) clearTimeout(timeout);
+				await runSettlesWithin(completion, remainingMs);
 			} catch {
 				// Disposal must never break a reload.
 			}

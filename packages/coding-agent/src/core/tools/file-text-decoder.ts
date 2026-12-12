@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { AgentToolExecutionError } from "../../kernel/types.ts";
+import { sha256Base64Url } from "../../kernel/utils/sha256.ts";
 import { ENCODING_EVIDENCE_REQUIRED, PythonCodecUnavailableError } from "./file-codec-runner.ts";
 import { createFileCodecReadSession } from "./file-codec-stream.ts";
 import { firstInvalidUtf8Offset } from "./file-encoding-policy.ts";
@@ -50,7 +50,7 @@ function readEncodingRequiredError(path: string, evidence: UndecodableByte, reas
 	return new AgentToolExecutionError(
 		`${READ_ENCODING_REQUIRED_MARKER}: ${path} is not valid UTF-8 (first invalid byte at line ${evidence.line}, byte offset ${evidence.offset}) and the managed Python codec is unavailable (${reason}). Run pi doctor to provision Python, or pass encoding.`,
 		READ_ENCODING_REQUIRED_FAILURE_CODE,
-		createHash("sha256").update(`${path}\0${evidence.offset}`).digest("base64url"),
+		sha256Base64Url(`${path}\0${evidence.offset}`),
 		"tool_failure",
 	);
 }

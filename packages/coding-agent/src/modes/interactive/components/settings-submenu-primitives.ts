@@ -8,7 +8,7 @@ import {
 	getKeybindings,
 	Input,
 	type SelectItem,
-	SelectList,
+	type SelectList,
 	type SettingItem,
 	SettingsList,
 	Spacer,
@@ -17,11 +17,11 @@ import {
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { DEFAULT_AUTO_LEARN_SETTINGS } from "../../../core/learning/auto-learn-settings.ts";
 import type { SettingsScope } from "../../../core/settings/settings-schema.ts";
-import { getSelectListTheme, getSettingsListTheme, theme } from "../../../presentation/theme-model.ts";
-import { COMPACT_SELECTOR_LIST_LAYOUT, SelectorHeading } from "./selector-list.ts";
+import { getSettingsListTheme, theme } from "../../../presentation/theme-model.ts";
+import { createSelectorList, handleSelectorFilterInput, SelectorHeading } from "./selector-list.ts";
 import { normalizeOptionalString } from "./settings-value-text.ts";
 
-export const AUTO_LEARN_CUSTOM_MODEL_VALUE = "__custom_auto_learn_model__";
+const AUTO_LEARN_CUSTOM_MODEL_VALUE = "__custom_auto_learn_model__";
 
 /**
  * The settings screen's words. A row stores and saves a machine value and reads the label for it here when
@@ -34,6 +34,21 @@ export function screenText() {
 /** Operator-facing name of a persistence scope. */
 export function scopeLabel(scope: SettingsScope | undefined): string {
 	return screenText().scopes[scope ?? "global"];
+}
+
+export function mountModelSearch(parent: Container, title: string, description: string): Input {
+	parent.addChild(new SelectorHeading(title, description));
+	const search = new Input();
+	search.focused = true;
+	parent.addChild(search);
+	parent.addChild(new Spacer(1));
+	return search;
+}
+
+export function mountSettingsControl(parent: Container, control: Input | SelectList, hint: string): void {
+	parent.addChild(control);
+	parent.addChild(new Spacer(1));
+	parent.addChild(new Text(theme.fg("dim", `  ${hint}`), 0, 0));
 }
 
 export class TextInputSubmenu extends Container {
@@ -56,10 +71,7 @@ export class TextInputSubmenu extends Container {
 		this.input.focused = true;
 		this.input.onSubmit = onSubmit;
 		this.input.onEscape = onCancel;
-		this.addChild(this.input);
-
-		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("dim", `  ${screenText().hints.textInput(emptyHint)}`), 0, 0));
+		mountSettingsControl(this, this.input, screenText().hints.textInput(emptyHint));
 	}
 
 	handleInput(data: string): void {
@@ -84,59 +96,58 @@ export class ModelSelectionSubmenu extends Container {
 			customDescription: string;
 			customEmptyHint: string;
 			customEmptyValue: string | undefined;
+			manualDescription?: string;
 		} = {
-			title: screenText().modelPicker.autoLearn.title,
-			description: screenText().modelPicker.autoLearn.description,
-			customTitle: screenText().modelPicker.autoLearn.customTitle,
-			customDescription: screenText().modelPicker.autoLearn.customDescription,
-			customEmptyHint: screenText().modelPicker.autoLearn.customEmptyHint,
+			...screenText().modelPicker.autoLearn,
 			customEmptyValue: DEFAULT_AUTO_LEARN_SETTINGS.model,
 		},
 	) {
 		super();
 
-		this.addChild(new SelectorHeading(labels.title, labels.description));
+		this.searchInput = mountModelSearch(this, labels.title, labels.description);
 
-		this.searchInput = new Input();
-		this.searchInput.focused = true;
-		this.addChild(this.searchInput);
-		this.addChild(new Spacer(1));
-
-		this.selectList = new SelectList(
-			options,
-			Math.min(options.length, 10),
-			getSelectListTheme(),
-			COMPACT_SELECTOR_LIST_LAYOUT,
-		);
-
-		const currentIndex = options.findIndex((option) => option.value === currentValue);
-		if (currentIndex !== -1) {
-			this.selectList.setSelectedIndex(currentIndex);
+		// Scope defaults and ranked candidates keep their first position. A missing saved
+		// model must remain selected, even after the catalogue changes or the picker reopens.
+		const items: SelectItem[] = [];
+		const seen = new Set([AUTO_LEARN_CUSTOM_MODEL_VALUE]);
+		for (const option of options) {
+			if (seen.has(option.value)) continue;
+			seen.add(option.value);
+			items.push(option);
 		}
-
-		this.selectList.onSelect = (item) => {
-			if (item.value === AUTO_LEARN_CUSTOM_MODEL_VALUE) {
-				this.customInput = new TextInputSubmenu(
-					labels.customTitle,
-					labels.customDescription,
-					currentValue === labels.customEmptyValue ? "" : currentValue,
-					(value) => {
-						onSelect(normalizeOptionalString(value) ?? labels.customEmptyValue ?? "");
-					},
-					() => {
-						this.customInput = null;
-					},
-					labels.customEmptyHint,
-				);
-				return;
-			}
-			onSelect(item.value);
-		};
-		this.selectList.onCancel = onCancel;
-		this.addChild(this.selectList);
-
-		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("dim", `  ${screenText().hints.filterAndSelect}`), 0, 0));
+		const text = screenText().modelPicker;
+		if (currentValue && !seen.has(currentValue)) {
+			items.push({ value: currentValue, label: currentValue, description: text.customSetting });
+		}
+		items.push({
+			value: AUTO_LEARN_CUSTOM_MODEL_VALUE,
+			label: text.manualOption,
+			description: labels.manualDescription ?? text.manualOptionDescription,
+		});
+		this.selectList = createSelectorList({
+			items,
+			currentValue,
+			onCancel,
+			onSelect: (value) => {
+				if (value === AUTO_LEARN_CUSTOM_MODEL_VALUE) {
+					this.customInput = new TextInputSubmenu(
+						labels.customTitle,
+						labels.customDescription,
+						currentValue === labels.customEmptyValue ? "" : currentValue,
+						(value) => {
+							onSelect(normalizeOptionalString(value) ?? labels.customEmptyValue ?? "");
+						},
+						() => {
+							this.customInput = null;
+						},
+						labels.customEmptyHint,
+					);
+					return;
+				}
+				onSelect(value);
+			},
+		});
+		mountSettingsControl(this, this.selectList, screenText().hints.filterAndSelect);
 	}
 
 	handleInput(data: string): void {
@@ -145,18 +156,7 @@ export class ModelSelectionSubmenu extends Container {
 			return;
 		}
 
-		const kb = getKeybindings();
-		if (kb.matches(data, "tui.select.up") || kb.matches(data, "tui.select.down")) {
-			this.selectList.handleInput(data);
-			return;
-		}
-		if (kb.matches(data, "tui.select.confirm") || kb.matches(data, "tui.select.cancel")) {
-			this.selectList.handleInput(data);
-			return;
-		}
-
-		this.searchInput.handleInput(data);
-		this.selectList.setFilter(this.searchInput.getValue());
+		handleSelectorFilterInput(data, this.searchInput, this.selectList);
 	}
 
 	render(width: number): string[] {
@@ -212,37 +212,8 @@ export class SelectSubmenu extends Container {
 
 		this.addChild(new SelectorHeading(title, description));
 
-		// Select list
-		this.selectList = new SelectList(
-			options,
-			Math.min(options.length, 10),
-			getSelectListTheme(),
-			COMPACT_SELECTOR_LIST_LAYOUT,
-		);
-
-		// Pre-select current value
-		const currentIndex = options.findIndex((o) => o.value === currentValue);
-		if (currentIndex !== -1) {
-			this.selectList.setSelectedIndex(currentIndex);
-		}
-
-		this.selectList.onSelect = (item) => {
-			onSelect(item.value);
-		};
-
-		this.selectList.onCancel = onCancel;
-
-		if (onSelectionChange) {
-			this.selectList.onSelectionChange = (item) => {
-				onSelectionChange(item.value);
-			};
-		}
-
-		this.addChild(this.selectList);
-
-		// Hint
-		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("dim", `  ${screenText().hints.select}`), 0, 0));
+		this.selectList = createSelectorList({ items: options, currentValue, onSelect, onCancel, onSelectionChange });
+		mountSettingsControl(this, this.selectList, screenText().hints.select);
 	}
 
 	handleInput(data: string): void {

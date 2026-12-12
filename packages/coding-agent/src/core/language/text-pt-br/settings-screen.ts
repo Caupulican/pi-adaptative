@@ -4,6 +4,8 @@
  * de configuração guardam e o código compara ficam no código; aqui está só o que a pessoa lê.
  */
 
+import type { InterfaceText } from "../interface-text.ts";
+
 export const SETTINGS_SCREEN = {
 	values: {
 		on: "Ligado",
@@ -167,17 +169,7 @@ export const SETTINGS_SCREEN = {
 			`ativado (máximo ${max}${inPrompt}, ${external})`,
 		contextMemoryInPrompt: ", no prompt",
 		contextMemoryExternal: (on: boolean): string => (on ? "externo ligado" : "somente local"),
-		router: (parts: {
-			state: string;
-			mode: string;
-			pool: string;
-			preference: string;
-			gate: string;
-			cheap: string;
-			medium: string;
-			expensive: string;
-			learn: string;
-		}) =>
+		router: (parts) =>
 			`${parts.state} · ${parts.mode} · conjunto ${parts.pool} · ${parts.preference} · ${parts.gate} · barato: ${parts.cheap} · médio: ${parts.medium} · caro: ${parts.expensive} · aprendizado: ${parts.learn}`,
 		routerGate: (on: boolean): string => (on ? "filtro ativo" : "filtro inativo"),
 		routerTier: (model: string, thinking: string) => `${model} · raciocínio ${thinking}`,
@@ -230,7 +222,7 @@ export const SETTINGS_SCREEN = {
 		modelRouterSaved: (scope: string) =>
 			`Configurações do roteador de modelos salvas no escopo ${scope}. Use /session ou /usage para inspecionar o roteamento.`,
 		autoLearnSaved: (scope: string) =>
-			`Configurações do Auto Learn salvas no escopo ${scope}. Use /auto-learn status ou /auto-learn run.`,
+			`Configurações de aprendizado salvas no escopo ${scope}. Use /auto-learn status ou /auto-learn run.`,
 		contextPolicySaved: (scope: string) =>
 			`Configurações de política de contexto e prompt salvas no escopo ${scope}.`,
 		contextMemorySaved: (scope: string) =>
@@ -332,8 +324,8 @@ export const SETTINGS_SCREEN = {
 				"Configuração do roteador: modo de seleção (Manual, Automática ou Híbrida), modelos favoritos candidatos, preferência Assinaturas primeiro, modelos fixados por faixa, calibração, prévia de rota e diagnóstico",
 		},
 		autoLearn: {
-			label: "Auto Learn avançado",
-			description: "Ajustes avançados do aprendizado e da coleta em segundo plano automáticos",
+			label: "Aprendizado e reflexão",
+			description: "Configurações de reflexão da sessão atual e de coleta explícita em segundo plano",
 		},
 		contextPolicy: {
 			label: "Política de contexto e prompt",
@@ -739,38 +731,27 @@ export const SETTINGS_SCREEN = {
 	autoLearn: {
 		scope: {
 			label: "Escopo de gravação",
-			description: "Salva esta configuração do Auto Learn globalmente ou no .pi/settings.json do projeto atual",
+			description:
+				"Salva as configurações de aprendizado e reflexão globalmente ou no .pi/settings.json do projeto atual",
 		},
 		enabled: {
 			label: "Ativado",
-			description: "Dispara automaticamente a coleta de histórico em segundo plano em sessões longas",
+			description: "Ativa a reflexão na sessão atual e o processamento de resultados de coleta concluídos",
 		},
 		model: {
-			label: "Modelo coletor",
+			label: "Modelo do coletor em segundo plano",
 			description: (pattern?: string) =>
 				pattern
-					? `Modelo para o aprendizado explícito e em segundo plano. "active" usa ${pattern}; modelos configurados por assinatura/API aparecem primeiro. A reflexão automática usa o turno atual da sessão do orquestrador.`
-					: 'Modelo para o aprendizado explícito e em segundo plano. Use "active" para o modelo da sessão atual, ou escolha um modelo configurado por assinatura/API. A reflexão automática usa o turno atual da sessão do orquestrador.',
-		},
-		messageTrigger: {
-			label: "Gatilho de mensagens",
-			description: "Dispara após esta quantidade de entradas de mensagem no branch ativo",
-		},
-		contextTrigger: {
-			label: "Gatilho de contexto %",
-			description: "Dispara quando o uso do contexto atual chega a esta porcentagem",
-		},
-		cooldown: {
-			label: "Intervalo de espera (min)",
-			description: "Intervalo por sessão e por dono da sessão entre execuções do coletor",
+					? `Modelo para a coleta em segundo plano iniciada explicitamente. "active" usa ${pattern}. Modelos configurados por assinatura/API aparecem primeiro. A reflexão automática usa o turno atual da sessão do orquestrador.`
+					: 'Modelo para a coleta em segundo plano iniciada explicitamente. Use "active" para o modelo da sessão atual, ou escolha um modelo configurado por assinatura/API. A reflexão automática usa o turno atual da sessão do orquestrador.',
 		},
 		lease: {
 			label: "Minutos da concessão",
-			description: "Duração da concessão de estado compartilhado de um coletor em segundo plano em execução",
+			description: "Duração da concessão de estado compartilhado de um coletor iniciado explicitamente",
 		},
 		maxLearners: {
 			label: "Máximo de coletores",
-			description: "Máximo de coletores do Auto Learn em execução por sessão e por dono da sessão",
+			description: "Máximo de coletores iniciados explicitamente por sessão e por dono da sessão",
 		},
 		applyHighConfidence: {
 			label: "Aplicar alta confiança",
@@ -782,14 +763,10 @@ export const SETTINGS_SCREEN = {
 			description:
 				"Inclui um sinal durável de reflexão da sessão raiz em turnos externos elegíveis, combinando os sinais de turnos concluídos",
 		},
-		reflectionToolTrigger: {
-			label: "Gatilho de ferramentas da reflexão",
+		complexTaskToolCalls: {
+			label: "Chamadas para tarefa complexa",
 			description:
-				"Enfileira um sinal de reflexão da sessão raiz após esta quantidade de chamadas de ferramenta em um turno concluído",
-		},
-		reflectionCooldown: {
-			label: "Intervalo de reflexão",
-			description: "Intervalo por sessão e por dono da sessão entre sinais automáticos de reflexão da sessão raiz",
+				"Classifica um turno concluído como tarefa complexa a partir deste número de chamadas de ferramenta. Os outros sinais de reflexão continuam valendo.",
 		},
 	},
 	contextPolicy: {
@@ -894,7 +871,7 @@ export const SETTINGS_SCREEN = {
 		learningModel: {
 			label: "Modelo de aprendizado",
 			description:
-				"Escolha o modelo para o aprendizado explícito e em segundo plano e para o trabalho do criador de skills; a reflexão automática usa o turno atual da sessão do orquestrador",
+				"Escolha o modelo para o aprendizado em segundo plano iniciado explicitamente e para o trabalho do criador de skills; a reflexão automática usa o turno atual da sessão do orquestrador",
 		},
 		cheapThinking: {
 			label: "Raciocínio da faixa barata",
@@ -1070,10 +1047,10 @@ export const SETTINGS_SCREEN = {
 		learning: {
 			title: "Modelo de aprendizado",
 			description:
-				'Escolha "active" ou um modelo das contas de assinatura ou API configuradas para o aprendizado explícito e em segundo plano. A reflexão automática usa o turno atual da sessão do orquestrador. Digite para filtrar; o modo manual é a alternativa.',
+				'Escolha "active" ou um modelo das contas de assinatura ou API configuradas para o aprendizado em segundo plano iniciado explicitamente. A reflexão automática usa o turno atual da sessão do orquestrador. Digite para filtrar; o modo manual é a alternativa.',
 			customTitle: "Modelo de aprendizado personalizado",
 			customDescription:
-				'Digite "active" ou um padrão provedor/modelo para o aprendizado explícito e em segundo plano, de pi --list-models.',
+				'Digite "active" ou um padrão provedor/modelo para o aprendizado em segundo plano iniciado explicitamente, de pi --list-models.',
 			customEmptyHint: 'vazio usa "active"',
 		},
 		peer: {
@@ -1100,10 +1077,10 @@ export const SETTINGS_SCREEN = {
 			customEmptyHint: "vazio limpa o pin padrão",
 		},
 		autoLearn: {
-			title: "Modelo coletor do Auto Learn",
+			title: "Modelo do coletor em segundo plano",
 			description:
 				'Escolha "active" ou um modelo das contas de assinatura ou API configuradas no momento. Digite para filtrar; escolha manual para um padrão personalizado.',
-			customTitle: "Modelo do Auto Learn personalizado",
+			customTitle: "Modelo personalizado do coletor em segundo plano",
 			customDescription: 'Digite "active" ou um padrão provedor/modelo como "openai/gpt-5.4".',
 			customEmptyHint: 'vazio usa "active"',
 		},
@@ -1115,4 +1092,4 @@ export const SETTINGS_SCREEN = {
 		allProjects: "todos os projetos",
 		thisDirectory: "este diretório",
 	},
-};
+} satisfies InterfaceText["settingsScreen"];

@@ -31,15 +31,17 @@
  */
 
 import { existsSync, mkdirSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { readSessionHeaderResult } from "../../kernel/session/session-header.ts";
 import { SessionManager } from "../../kernel/session/session-manager.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { pathContains } from "../../kernel/utils/paths.ts";
 import { channelsDir } from "../agent-paths.ts";
 import type { AgentSession } from "../agent-session.ts";
 import type { MeteredMoveGate } from "../agent-session-model-access.ts";
 import type { AuthStorage } from "../auth-storage.ts";
+import { loadAwayResources } from "../away-resources.ts";
 import { boundSessionTurnSpend, turnSpendExcess, unpricedModelRefusal } from "../cost/session-turn-spend-bound.ts";
 import type { MachineFacts } from "../fleet/capacity/machine-room.ts";
 import type { ChannelProvider } from "../gateways/channel-provider.ts";
@@ -55,9 +57,7 @@ import {
 } from "../orchestration/session-bundle-lifecycle.ts";
 import { isProcessAlive } from "../process-liveness.ts";
 import { isEmergencyStopEngaged, subscribeEmergencyStop } from "../provider-admission/emergency-stop.ts";
-import { DefaultResourceLoader } from "../resource-loader.ts";
-import { awayMeteredRunReserved, reserveAwayChannelTurns } from "../routines/away-metered-runs.ts";
-import { awayRunMetered } from "../routines/away-routine-admission.ts";
+import { awaySpendGate, reserveAwayChannelTurns } from "../routines/away-metered-runs.ts";
 import { type RoutineAwayChargesRead, routineAwaySpendRoom } from "../routines/routine-away-spend.ts";
 import type { RoutineOccurrence } from "../routines/routine-contract.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "../sdk.ts";
@@ -86,16 +86,6 @@ const REFUSAL_RETRY_MIN_MS = 60 * 1000;
 const REFUSAL_RETRY_MAX_MS = 60 * 60 * 1000;
 /** Notice states a host remembers so it reports each once; past it the oldest is forgotten. */
 const MAX_HOST_NOTICES = 256;
-
-/** Whether `child` is `parent` or inside it. */
-function isWithin(parent: string, child: string): boolean {
-	const rel = relative(resolve(parent), resolve(child));
-	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-}
-
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
 
 /** Whether the channel can carry the owner's words: they run in the daemon's phone session, not the child session. */
 function ownerWanted({ name, policy }: AwayChannel): boolean {
@@ -211,7 +201,7 @@ export class AwayChannelHosts {
 				} catch (error) {
 					harnessLog.warn("channels", "a channel host could not process a journal change", () => ({
 						channel: host.name,
-						reason: errorText(error),
+						reason: causeHeadline(error),
 					}));
 				}
 			}
@@ -242,14 +232,7 @@ export class AwayChannelHosts {
 		const away = this.input.settings.getRoutineAwaySettings();
 		return routineAwaySpendRoom(
 			this.input.routineOccurrences(),
-			{
-				maxUsdPerRun: away.maxUsdPerRun,
-				maxUsdPerDay: away.maxUsdPerDay,
-				otherCharges: this.input.otherAwayCharges(nowMs),
-				spendsMetered: (definition) =>
-					awayRunMetered(definition.executionSnapshot?.savedIntent, this.input.modelRegistry),
-				reservedMetered: awayMeteredRunReserved(this.input.agentDir),
-			},
+			awaySpendGate(this.input, away, this.input.otherAwayCharges(nowMs)),
 			nowMs,
 		);
 	}
@@ -345,7 +328,7 @@ export class AwayChannelHosts {
 				.map((holder) => holder.token)
 				.join(",");
 		} catch (error) {
-			return `unreadable:${errorText(error)}`;
+			return `unreadable:${causeHeadline(error)}`;
 		}
 	}
 
@@ -369,7 +352,7 @@ export class AwayChannelHosts {
 			this.hosts.delete(name);
 			const closing = this.closeHost(host)
 				.catch((error: unknown) =>
-					this.input.report(`Channel ${name} away: its session did not close cleanly (${errorText(error)}).`),
+					this.input.report(`Channel ${name} away: its session did not close cleanly (${causeHeadline(error)}).`),
 				)
 				.finally(() => {
 					if (this.closing.get(name) === closing) this.closing.delete(name);
@@ -396,7 +379,7 @@ export class AwayChannelHosts {
 			} catch (error) {
 				harnessLog.warn("channels", "a channel host could not be synced", () => ({
 					channel: name,
-					reason: errorText(error),
+					reason: causeHeadline(error),
 				}));
 			}
 		}
@@ -441,7 +424,7 @@ export class AwayChannelHosts {
 		} catch (error) {
 			harnessLog.warn("channels", "a channel journal could not be read for holder status", () => ({
 				channel: host.name,
-				reason: errorText(error),
+				reason: causeHeadline(error),
 			}));
 			if (forceExternalWake) wakeChannel();
 			return;
@@ -476,7 +459,7 @@ export class AwayChannelHosts {
 		} catch (error) {
 			this.report(
 				`transport:${name}`,
-				`Channel ${name} is not served while no session is open: its transport could not be built (${errorText(error)}).`,
+				`Channel ${name} is not served while no session is open: its transport could not be built (${causeHeadline(error)}).`,
 			);
 			return;
 		}
@@ -510,20 +493,18 @@ export class AwayChannelHosts {
 	}
 
 	/** What every session a host opens shares: its directory, the daemon's credential owners and clock, its warnings. */
-	private sessionOptions(
+	private async sessionOptions(
 		cwd: string,
-		settingsManager: SettingsManager,
-		resourceLoader: DefaultResourceLoader,
+		role: "phone" | "vehicle",
 		sessionManager: SessionManager,
 		warningSource: string,
-	): CreateAgentSessionOptions {
+	): Promise<CreateAgentSessionOptions> {
 		return {
 			cwd,
 			agentDir: this.input.agentDir,
 			...(this.input.authStorage ? { authStorage: this.input.authStorage } : {}),
 			...(this.input.modelRegistry ? { modelRegistry: this.input.modelRegistry } : {}),
-			settingsManager,
-			resourceLoader,
+			...(await loadAwayResources(cwd, this.input.agentDir, role)),
 			sessionManager,
 			timers: this.input.timers,
 			machineFacts: this.input.machineFacts,
@@ -545,7 +526,7 @@ export class AwayChannelHosts {
 			try {
 				stamp = this.refusalStamp(channel);
 			} catch (error) {
-				stamp = `unreadable:${errorText(error)}`;
+				stamp = `unreadable:${causeHeadline(error)}`;
 			}
 			this.refused.set(name, { stamp, retryAt: this.now() + delayMs, delayMs });
 			harnessLog.warn("channels", "a channel host refused to open; its messages wait", {
@@ -559,23 +540,9 @@ export class AwayChannelHosts {
 		let owner: AwayOwnerSession | undefined;
 		const sessionManager = SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd);
 		try {
-			// The directory's own owner-written layers decide the session's model, as for a parent opened away.
-			const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-			const resourceLoader = new DefaultResourceLoader({
-				cwd,
-				agentDir,
-				settingsManager,
-				noExtensions: true,
-				installMissingPackages: false,
-				noSkills: true,
-				noPromptTemplates: true,
-				noThemes: true,
-				noContextFiles: true,
-			});
-			await resourceLoader.reload();
 			session = (
 				await createAgentSession({
-					...this.sessionOptions(cwd, settingsManager, resourceLoader, sessionManager, awaySessionSource(name)),
+					...(await this.sessionOptions(cwd, "vehicle", sessionManager, awaySessionSource(name))),
 					standing: { kind: "vehicle" },
 					disableSystemOne: true,
 					tools: AWAY_CHANNEL_TOOLS,
@@ -583,7 +550,7 @@ export class AwayChannelHosts {
 					// settings, memory, sessions, channel tokens and journals), wherever the directory is.
 					privatePathScope: {
 						allowedPaths: [cwd],
-						deniedPaths: isWithin(agentDir, cwd) ? [] : [agentDir],
+						deniedPaths: pathContains(agentDir, cwd) ? [] : [agentDir],
 					},
 				})
 			).session;
@@ -610,7 +577,7 @@ export class AwayChannelHosts {
 			await this.closeOwnerSession(owner).catch(() => undefined);
 			if (session) await session.disposeAndWait().catch(() => undefined);
 			refuse(
-				errorText(error),
+				causeHeadline(error),
 				`Channel ${name} away in ${cwd} could not open a session ({reason}); its messages wait for an open session.`,
 			);
 		}
@@ -647,7 +614,7 @@ export class AwayChannelHosts {
 				try {
 					sessionManager = SessionManager.open(recorded.file, ownerSessionStorageRoots(agentDir));
 				} catch (error) {
-					lost = `it cannot be opened (${errorText(error)})`;
+					lost = `it cannot be opened (${causeHeadline(error)})`;
 				}
 			}
 			if (!sessionManager) {
@@ -661,19 +628,8 @@ export class AwayChannelHosts {
 		}
 		const fresh = !sessionManager;
 		sessionManager ??= SessionManager.create(cwd, ownerSessionStorageRoots(agentDir));
-		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-		const resourceLoader = new DefaultResourceLoader({
-			cwd,
-			agentDir,
-			settingsManager,
-			noExtensions: true,
-			installMissingPackages: false,
-			noPromptTemplates: true,
-			noThemes: true,
-		});
-		await resourceLoader.reload();
 		const { session } = await createAgentSession({
-			...this.sessionOptions(cwd, settingsManager, resourceLoader, sessionManager, phoneSessionSource(name)),
+			...(await this.sessionOptions(cwd, "phone", sessionManager, phoneSessionSource(name))),
 			bundleLeaseRole: "channel-host",
 			hostedChannels: "daemon",
 		});
@@ -695,7 +651,9 @@ export class AwayChannelHosts {
 						return true;
 					} catch (error) {
 						// Tried again at the session's next saved entry.
-						this.input.report(`Channel ${name}: the phone session is not recorded yet (${errorText(error)}).`);
+						this.input.report(
+							`Channel ${name}: the phone session is not recorded yet (${causeHeadline(error)}).`,
+						);
 						return false;
 					}
 				};

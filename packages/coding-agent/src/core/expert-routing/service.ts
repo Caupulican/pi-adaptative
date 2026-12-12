@@ -7,14 +7,15 @@
 import { randomUUID } from "node:crypto";
 import { clampThinkingLevel } from "@caupulican/pi-ai/models";
 import type { FitnessReportLookup } from "../models/fitness-store.ts";
-import type { ExpertAdmissionPolicy } from "./admission.ts";
+import { ExpertAdmissionPolicy } from "./admission.ts";
 import { describeModelCard, estimatedTurnMs, type ModelCapabilityCard, withFlashCategory } from "./capability-card.ts";
-import type { ExpertCapacityService } from "./capacity.ts";
-import type { ExpertCatalog } from "./catalog.ts";
+import { ExpertCapacityService } from "./capacity.ts";
+import { ExpertCatalog, type ExpertCatalogDeps } from "./catalog.ts";
 import {
 	EXPERT_ROUTING_SCHEMA_VERSION,
 	type ExpertBinding,
 	type ExpertCandidateRejection,
+	type ExpertCapacityLease,
 	type ExpertSelectionMode,
 	type ExpertSelectionPlan,
 	type ExpertSelectionTrace,
@@ -22,9 +23,9 @@ import {
 	type ScoredExpertCandidate,
 	type WorkerCapabilityRequest,
 } from "./contracts.ts";
-import type { ExpertFeatureBuilder } from "./features.ts";
+import { ExpertFeatureBuilder } from "./features.ts";
 import type { ExpertOutcomeStore } from "./outcome-store.ts";
-import type { ExpertRankingPolicy } from "./ranking.ts";
+import { ExpertRankingPolicy } from "./ranking.ts";
 import { buildSelectionTrace } from "./selection-trace.ts";
 import {
 	ALL_ROUTE_CATEGORIES,
@@ -42,6 +43,10 @@ export interface ExpertSelectionResult extends ExpertSelectionPlan {
 	readonly trace: ExpertSelectionTrace;
 }
 
+export interface ExpertReservation extends ExpertSelectionResult {
+	readonly leases: readonly ExpertCapacityLease[];
+}
+
 export class ExpertSelectionService {
 	private readonly catalog: ExpertCatalog;
 	private readonly admission: ExpertAdmissionPolicy;
@@ -50,6 +55,25 @@ export class ExpertSelectionService {
 	private readonly capacity: ExpertCapacityService;
 	readonly outcomeStore?: ExpertOutcomeStore;
 	private readonly getJudge: () => RouteChoiceJudge | undefined;
+
+	/** The live router and route probes must rank from the same catalog and measurements. */
+	static assemble(
+		deps: ExpertCatalogDeps,
+		getJudge?: () => RouteChoiceJudge | undefined,
+		outcomes?: ExpertOutcomeStore,
+	) {
+		const expertCatalog = new ExpertCatalog(deps);
+		const expertService = new ExpertSelectionService(
+			expertCatalog,
+			new ExpertAdmissionPolicy(),
+			new ExpertFeatureBuilder({ fitnessStore: deps.fitnessStore, adaptationStore: deps.adaptationStore }),
+			new ExpertRankingPolicy(),
+			new ExpertCapacityService(),
+			outcomes,
+			getJudge,
+		);
+		return { expertCatalog, expertService };
+	}
 
 	constructor(
 		catalog: ExpertCatalog,
@@ -131,7 +155,8 @@ export class ExpertSelectionService {
 		request: WorkerCapabilityRequest,
 		selection: ExpertSelectionResult,
 		signal?: AbortSignal,
-	): Promise<ExpertSelectionResult> {
+	): Promise<ExpertReservation> {
+		signal?.throwIfAborted();
 		const leases = await this.capacity.reserve(selection.bindings, request);
 		try {
 			await this.validateSelection(request, selection, signal);
@@ -139,24 +164,14 @@ export class ExpertSelectionService {
 			this.capacity.release(leases);
 			throw error;
 		}
-		return selection;
+		return { ...selection, leases };
 	}
 
-	/**
-	 * Selects the optimal materialized expert(s) for a given WorkerCapabilityRequest.
-	 */
+	/** Select and reserve for immediate work. Previews and profile creation only need plan(). */
 	async select(
 		request: WorkerCapabilityRequest,
-		options?: {
-			mode?: ExpertSelectionMode;
-			signal?: AbortSignal;
-			requestText?: string;
-			/** A category System One already judged for this request; it is not asked again. */
-			category?: Extract<CategoryOutcome, { kind: "chosen" }>;
-			/** A host-report snapshot already used by the caller while selecting this route. */
-			fitness?: FitnessReportLookup;
-		},
-	): Promise<ExpertSelectionResult> {
+		options?: Parameters<ExpertSelectionService["plan"]>[1],
+	): Promise<ExpertReservation> {
 		const planned = await this.plan(request, options);
 		return this.reserve(request, planned, options?.signal);
 	}
@@ -387,7 +402,7 @@ export class ExpertSelectionService {
 	/**
 	 * Releases capacity reserved by selected bindings.
 	 */
-	release(plan: ExpertSelectionPlan): void {
-		this.capacity.release(plan.bindings);
+	release(reservation: ExpertReservation): void {
+		this.capacity.release(reservation.leases);
 	}
 }

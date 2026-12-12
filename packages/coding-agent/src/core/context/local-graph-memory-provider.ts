@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { asRecord } from "@caupulican/pi-ai";
 import type { MemoryScope } from "./context-item.ts";
 import { fetchLocalMemoryItem, searchLocalMemoryItems, tokenOverlapScore } from "./local-memory-search.ts";
 import type {
@@ -42,10 +43,6 @@ export function resolveLocalGraphPath(cwd: string, agentDir: string): string | u
 interface CachedGraph {
 	mtimeMs: number;
 	items: MemoryItem[];
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
 function readString(value: unknown): string | undefined {

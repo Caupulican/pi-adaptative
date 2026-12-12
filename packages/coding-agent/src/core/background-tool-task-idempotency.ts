@@ -23,85 +23,70 @@ export function taskNumber(taskId: string): number | undefined {
 	return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-export function backgroundToolDeliveryIdentity(sessionId: string, taskId: string, completedAt: string): string {
+export function isTaskTimestamp(value: unknown): value is string {
+	return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+export function hasBackgroundToolIdentity(
+	value: Record<string, unknown>,
+): value is Record<string, unknown> & { sessionId: string; taskId: string } {
+	return (
+		typeof value.sessionId === "string" &&
+		value.sessionId.length > 0 &&
+		typeof value.taskId === "string" &&
+		taskNumber(value.taskId) !== undefined
+	);
+}
+
+function terminalIdentity(value: Record<string, unknown>): string | undefined {
+	const { sessionId, taskId, completedAt } = value;
+	if (
+		typeof sessionId !== "string" ||
+		!sessionId ||
+		typeof taskId !== "string" ||
+		typeof completedAt !== "string" ||
+		!completedAt
+	)
+		return undefined;
 	return `${sessionId}\0${taskId}\0${completedAt}`;
 }
 
-function deliveryReceiptIdentity(value: unknown): string | undefined {
-	if (!isPlainRecord(value) || !hasOnlyKeys(value, DELIVERY_RECEIPT_KEYS)) return undefined;
-	if (
-		typeof value.sessionId !== "string" ||
-		value.sessionId.length === 0 ||
-		typeof value.taskId !== "string" ||
-		taskNumber(value.taskId) === undefined ||
-		typeof value.completedAt !== "string" ||
-		!Number.isFinite(Date.parse(value.completedAt)) ||
-		value.terminalDelivery !== "delivered"
-	) {
-		return undefined;
-	}
-	return backgroundToolDeliveryIdentity(value.sessionId, value.taskId, value.completedAt);
-}
-
-function terminalRecordDeliveryIdentity(value: unknown): string | undefined {
-	if (
-		!isPlainRecord(value) ||
-		typeof value.sessionId !== "string" ||
-		typeof value.taskId !== "string" ||
-		typeof value.completedAt !== "string"
-	) {
-		return undefined;
-	}
-	return backgroundToolDeliveryIdentity(value.sessionId, value.taskId, value.completedAt);
-}
-
-/** Collects `${sessionId}\0${taskId}\0${completedAt}` identities already committed in `background-tool-completion` branch entries. */
+/** Both compact receipts and committed wake-ups prove delivery of an exact terminal generation. */
 export function deliveredBackgroundToolCompletionIdentities(entries: readonly SessionEntry[]): Set<string> {
 	const delivered = new Set<string>();
 	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE) {
+			const value = entry.data;
+			if (
+				isPlainRecord(value) &&
+				hasOnlyKeys(value, DELIVERY_RECEIPT_KEYS) &&
+				hasBackgroundToolIdentity(value) &&
+				isTaskTimestamp(value.completedAt) &&
+				value.terminalDelivery === "delivered"
+			)
+				delivered.add(terminalIdentity(value)!);
+		}
 		if (entry.type !== "custom_message" || entry.customType !== BACKGROUND_TOOL_COMPLETION_TYPE) continue;
 		if (!isPlainRecord(entry.details) || !Array.isArray(entry.details.records)) continue;
 		for (const item of entry.details.records) {
-			if (!isPlainRecord(item)) continue;
-			if (
-				typeof item.sessionId === "string" &&
-				item.sessionId.length > 0 &&
-				typeof item.taskId === "string" &&
-				typeof item.completedAt === "string" &&
-				item.completedAt.length > 0
-			) {
-				delivered.add(backgroundToolDeliveryIdentity(item.sessionId, item.taskId, item.completedAt));
-			}
+			const identity = isPlainRecord(item) && terminalIdentity(item);
+			if (identity) delivered.add(identity);
 		}
 	}
 	return delivered;
 }
 
-function collectBackgroundWorkerAttemptIds(
-	entries: readonly SessionEntry[],
-	predicate: (item: Record<string, unknown>) => boolean,
-): Set<string> {
+/** Committed worker completions on the active branch. */
+export function deliveredBackgroundWorkerAttemptIds(entries: readonly SessionEntry[]): Set<string> {
 	const ids = new Set<string>();
 	for (const entry of entries) {
 		if (entry.type !== "custom_message" || entry.customType !== BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE) continue;
 		if (!isPlainRecord(entry.details) || !Array.isArray(entry.details.records)) continue;
 		for (const item of entry.details.records) {
-			if (
-				isPlainRecord(item) &&
-				predicate(item) &&
-				typeof item.attemptId === "string" &&
-				item.attemptId.length > 0
-			) {
-				ids.add(item.attemptId);
-			}
+			if (isPlainRecord(item) && typeof item.attemptId === "string" && item.attemptId) ids.add(item.attemptId);
 		}
 	}
 	return ids;
-}
-
-/** Collects `attemptId`s already committed in `background-worker-completion` custom messages on the active branch. */
-export function deliveredBackgroundWorkerAttemptIds(entries: readonly SessionEntry[]): Set<string> {
-	return collectBackgroundWorkerAttemptIds(entries, () => true);
 }
 
 /** Filters unlanded durable pending terminals and forwards them for replay. */
@@ -149,36 +134,22 @@ export function filterAndAckLandedTerminals<
  * without rebuilding model context. An exact receipt or completion entry projects its matching full terminal
  * snapshot as delivered; it never replaces the snapshot or its output.
  */
-export function loadBackgroundToolTaskRecordsNewestFirst(
-	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch"> & Partial<Pick<SessionManager, "getBranch">>,
-): unknown[] {
-	const delivered = sessionManager.getBranch
-		? deliveredBackgroundToolCompletionIdentities(sessionManager.getBranch())
-		: new Set<string>();
-	let deliveryFromId: string | undefined;
-	for (;;) {
-		const entry = sessionManager.getLatestCustomEntryOnBranch(
-			BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
-			deliveryFromId,
-		);
-		if (!entry) break;
-		const identity = deliveryReceiptIdentity(entry.data);
-		if (identity) delivered.add(identity);
-		if (entry.parentId === null) break;
-		deliveryFromId = entry.parentId;
-	}
+export function loadBackgroundToolTaskRecordsNewestFirst(sessionManager: Pick<SessionManager, "getBranch">): unknown[] {
+	const branch = sessionManager.getBranch();
+	const delivered = deliveredBackgroundToolCompletionIdentities(branch);
 	const records: unknown[] = [];
-	let fromId: string | undefined;
-	for (;;) {
-		const entry = sessionManager.getLatestCustomEntryOnBranch(BACKGROUND_TOOL_TASK_CUSTOM_TYPE, fromId);
-		if (!entry) return records;
-		const identity = terminalRecordDeliveryIdentity(entry.data);
-		records.push(
-			identity && delivered.has(identity) && isPlainRecord(entry.data)
-				? { ...entry.data, terminalDelivery: "delivered" }
-				: entry.data,
-		);
-		if (entry.parentId === null) return records;
-		fromId = entry.parentId;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i]!;
+		if (entry.type !== "custom" || entry.customType !== BACKGROUND_TOOL_TASK_CUSTOM_TYPE) continue;
+		const value = entry.data;
+		if (isPlainRecord(value)) {
+			const identity = terminalIdentity(value);
+			if (identity && delivered.has(identity)) {
+				records.push({ ...value, terminalDelivery: "delivered" });
+				continue;
+			}
+		}
+		records.push(value);
 	}
+	return records;
 }

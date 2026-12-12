@@ -8,7 +8,7 @@
  * sent, so this lane cannot drift onto a costlier model.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { Api, Message, Model, Tool } from "@caupulican/pi-ai";
 import { getProviderResponseAccount, type ProviderResponseAccount } from "@caupulican/pi-ai/stream";
 import { harnessLog } from "../../kernel/harness-log.ts";
@@ -17,7 +17,9 @@ import { projectToolsForProvider } from "../../kernel/provider-tool-projection.t
 import { classifyFailure } from "../../kernel/reliability/classifier.ts";
 import { computeRetryDelayMs, DEFAULT_RETRY_POLICY, sleepAbortable } from "../../kernel/reliability/retry.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
+import { type CacheLaneModel, sameCacheLane } from "../compaction-support.ts";
 import {
 	CompletionAccountingAdmissionError,
 	CompletionResponseUsage,
@@ -56,14 +58,11 @@ import {
 } from "./continuous-chat-spend.ts";
 import type { ContinuousChatNodeCoordinate } from "./continuous-chat-tree.ts";
 
-/** The model a request ran on, as far as a provider's prompt cache tells models apart. */
-export type ContinuousChatPrefixModel = Pick<Model<Api>, "provider" | "id" | "api" | "baseUrl">;
-
 /** The exact system prompt, tools and model of a provider request. A compaction on the same model repeats all three. */
 export interface ContinuousChatPrefixSnapshot {
 	systemPrompt: string;
 	tools: readonly Tool[];
-	model: ContinuousChatPrefixModel | undefined;
+	model: CacheLaneModel | undefined;
 }
 
 /** The model and thinking level a node opened with; every request of the node runs on exactly these. */
@@ -76,13 +75,9 @@ function userText(text: string): Message {
 	return { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
 }
 
-function sameCacheModel(a: ContinuousChatPrefixModel, b: ContinuousChatPrefixModel): boolean {
-	return a.provider === b.provider && a.id === b.id && a.api === b.api && a.baseUrl === b.baseUrl;
-}
-
 /** The prefix an agent context sends, with its tools projected the way the request planner projects them. */
 export function continuousChatPrefixOf(
-	context: Pick<AgentContext, "systemPrompt" | "tools"> & { model?: ContinuousChatPrefixModel },
+	context: Pick<AgentContext, "systemPrompt" | "tools"> & { model?: CacheLaneModel },
 ): ContinuousChatPrefixSnapshot {
 	return {
 		systemPrompt: context.systemPrompt,
@@ -99,7 +94,7 @@ export class ContinuousChatPrefixSource {
 	private accepted: ContinuousChatPrefixSnapshot | undefined;
 
 	/** Records what an accepted provider request sent: its system prompt and tools, and the model that cached them. */
-	record(context: { systemPrompt?: string; tools?: readonly Tool[] }, model: ContinuousChatPrefixModel): void {
+	record(context: { systemPrompt?: string; tools?: readonly Tool[] }, model: CacheLaneModel): void {
 		this.accepted = { systemPrompt: context.systemPrompt ?? "", tools: context.tools ?? [], model };
 	}
 
@@ -185,10 +180,8 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		this.timers = deps.spend.timers;
 	}
 
-	private accountingKey(model: ContinuousChatPrefixModel, sessionId: string): string {
-		return createHash("sha256")
-			.update(JSON.stringify([sessionId, model.provider, model.id, model.api, model.baseUrl]))
-			.digest("hex");
+	private accountingKey(model: CacheLaneModel, sessionId: string): string {
+		return sha256Json([sessionId, model.provider, model.id, model.api, model.baseUrl]);
 	}
 
 	/** Whether a summary on `model` counts against the daily dollar limit (`countsAgainstDollars`). */
@@ -414,20 +407,16 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 		if (!summary.ok) return undefined;
 		const { provider, id, api, baseUrl } = summary.model;
 		const prefix = this.deps.prefixHead();
-		const shared = prefix.model !== undefined && sameCacheModel(prefix.model, summary.model);
-		return createHash("sha256")
-			.update(
-				JSON.stringify([
-					provider,
-					id,
-					api,
-					baseUrl,
-					summary.thinkingLevel,
-					shared ? prefix.systemPrompt : CONTINUOUS_CHAT_SYSTEM_PROMPT,
-					shared ? prefix.tools : [],
-				]),
-			)
-			.digest("hex");
+		const shared = prefix.model !== undefined && sameCacheLane(prefix.model, summary.model);
+		return sha256Json([
+			provider,
+			id,
+			api,
+			baseUrl,
+			summary.thinkingLevel,
+			shared ? prefix.systemPrompt : CONTINUOUS_CHAT_SYSTEM_PROMPT,
+			shared ? prefix.tools : [],
+		]);
 	}
 
 	private summaryModel(): Model<Api> {
@@ -447,7 +436,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 	private assertPinned(pinned: PinnedSummary, signal: AbortSignal | undefined): void {
 		signal?.throwIfAborted();
 		const current = this.summaryResolution();
-		if (sameCacheModel(pinned.model, current.model) && pinned.thinkingLevel === current.thinkingLevel) return;
+		if (sameCacheLane(pinned.model, current.model) && pinned.thinkingLevel === current.thinkingLevel) return;
 		this.refuseSubstitution(pinned, current);
 	}
 
@@ -532,7 +521,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 					const runTurn = async (toolFree = false) => {
 						this.assertPinned(pinned, signal);
 						const { model, thinkingLevel } = pinned;
-						const sharesCache = head.model !== undefined && sameCacheModel(head.model, model);
+						const sharesCache = head.model !== undefined && sameCacheLane(head.model, model);
 						const systemPrompt = sharesCache ? head.systemPrompt : CONTINUOUS_CHAT_SYSTEM_PROMPT;
 						const activeTools = sharesCache && !toolFree ? [...head.tools] : [];
 						let guardRejected = false;
@@ -555,7 +544,7 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 									usage.assertAvailable();
 								}
 								this.assertPinned(pinned, requestSignal);
-								if (!sameCacheModel(pinned.model, requestModel)) {
+								if (!sameCacheLane(pinned.model, requestModel)) {
 									this.refuseSubstitution(pinned, {
 										model: requestModel,
 										thinkingLevel: pinned.thinkingLevel,
@@ -670,12 +659,13 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 						usage.assertHealthy();
 						const reply = completion.messages?.at(-1);
 						const assistant = reply?.role === "assistant" ? reply : undefined;
-						return { completion, assistant, model, guardRejected, sentTools: activeTools.length > 0 };
+						return { completion, assistant, guardRejected, sentTools: activeTools.length > 0 };
 					};
-					let { completion: result, assistant, model: summaryModel, guardRejected, sentTools } = await runTurn();
+					let turn = await runTurn();
 					let toolFree = false;
 					while (true) {
 						signal?.throwIfAborted();
+						const { completion: result, assistant, guardRejected, sentTools } = turn;
 						if (guardRejected) break;
 						const failed = result.stopReason === "error";
 						if (failed && this.deps.onModelFailure) {
@@ -683,32 +673,27 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 								assistant && assistant.errorMessage === result.errorMessage
 									? getProviderResponseAccount(assistant)
 									: undefined;
-							await this.deps.onModelFailure(summaryModel, result.errorMessage, account);
+							await this.deps.onModelFailure(pinned.model, result.errorMessage, account);
 							signal?.throwIfAborted();
 						}
 						if (attempt >= DEFAULT_RETRY_POLICY.maxAttempts) break;
 						if (failed) {
 							const nextSummary = this.deps.summary();
 							if (!nextSummary.ok) break;
-							if (sameCacheModel(summaryModel, nextSummary.model)) {
-								const failure = classifyFailure({
-									message: result.errorMessage ?? "",
-									provider: summaryModel.provider,
-								});
-								if (!failure.retryable) break;
-								const delayMs = computeRetryDelayMs(DEFAULT_RETRY_POLICY, attempt, {
-									retryAfterMs: failure.retryAfterMs,
-								});
-								harnessLog.warn("memory", "a summary request failed and will be retried", () => ({
-									attempt,
-									failure: failure.reason,
-									delayMs,
-									model: summaryModel.id,
-								}));
-								await sleepAbortable(delayMs, signal, this.timers);
-							} else {
-								this.refuseSubstitution(pinned, nextSummary);
-							}
+							if (!sameCacheLane(pinned.model, nextSummary.model)) this.refuseSubstitution(pinned, nextSummary);
+							const failure = classifyFailure({
+								message: result.errorMessage ?? "",
+								provider: pinned.model.provider,
+							});
+							if (!failure.retryable) break;
+							const delayMs = computeRetryDelayMs(DEFAULT_RETRY_POLICY, attempt, failure);
+							harnessLog.warn("memory", "a summary request failed and will be retried", () => ({
+								attempt,
+								failure: failure.reason,
+								delayMs,
+								model: pinned.model.id,
+							}));
+							await sleepAbortable(delayMs, signal, this.timers);
 						} else if (
 							sentTools &&
 							(result.stopReason === "toolUse" || assistant?.content.some((block) => block.type === "toolCall"))
@@ -717,14 +702,9 @@ export class ContinuousChatCompactionAdapter implements ContinuousChatCompaction
 						} else {
 							break;
 						}
-						({
-							completion: result,
-							assistant,
-							model: summaryModel,
-							guardRejected,
-							sentTools,
-						} = await runTurn(toolFree));
+						turn = await runTurn(toolFree);
 					}
+					const { completion: result, assistant } = turn;
 					if (assistant === undefined) throw new Error("Continuous-chat compaction produced no assistant reply.");
 					if (result.stopReason !== "stop") {
 						const reason = result.errorMessage ?? "no error message";

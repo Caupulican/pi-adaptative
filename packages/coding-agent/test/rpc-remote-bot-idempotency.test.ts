@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -11,7 +11,7 @@ import { PersistentBotTeamStore, teamIncarnation } from "../src/core/delegation/
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { RemoteHub, RemotePreWriteError } from "../src/core/remote/hub.ts";
 import { RemoteHubController } from "../src/core/remote/hub-controller.ts";
-import { loadIdentity } from "../src/core/remote/registry.ts";
+import { loadIdentity, readHubMachines, renameIdentity } from "../src/core/remote/registry.ts";
 import { TerminalWarnings } from "../src/core/terminal-warnings.ts";
 import { createBotMailToolDefinition } from "../src/core/tools/bot-mail.ts";
 import { BOT_MAIL_TOOL_NAME } from "../src/core/tools/bot-mail-tool-name.ts";
@@ -129,12 +129,22 @@ it("returns the accepted member delivery when another store records a later fail
 		expect(concurrent.listTeamMessages(team.teamId)).toEqual([opened]);
 		const accepted = { agentId: "member", outcome: "queued", messageId: "member-message" } as const;
 		const failed = { agentId: "member", outcome: "failed", detail: "temporarily unavailable" } as const;
-		const acceptedMessage = first.recordTeamMessageDelivery(team.teamId, opened.messageId, accepted);
+		const acceptedMessage = first.recordTeamMessageDelivery(team, opened.messageId, accepted);
 
 		expect(acceptedMessage.deliveries).toEqual([accepted]);
 		expect(withTeamMessageDelivery(acceptedMessage, failed)).toBe(acceptedMessage);
-		expect(concurrent.recordTeamMessageDelivery(team.teamId, opened.messageId, failed)).toEqual(acceptedMessage);
+		expect(concurrent.recordTeamMessageDelivery(team, opened.messageId, failed)).toEqual(acceptedMessage);
 		expect(concurrent.listTeamMessages(team.teamId)).toEqual([acceptedMessage]);
+
+		first.deleteTeam(team.teamId);
+		const replacement = first.upsertTeam({ teamId: team.teamId, memberAgentIds: ["member"] });
+		const reopened = first.appendScopedTeamMessage(
+			{ ...opened, text: "New room", teamIncarnationId: teamIncarnation(replacement) },
+			teamIncarnation(replacement),
+		);
+		const staleWriter = concurrent;
+		expect(() => staleWriter.recordTeamMessageDelivery(team, opened.messageId, failed)).toThrow(/replaced/);
+		expect(concurrent.listTeamMessages(team.teamId)).toEqual([reopened]);
 	} finally {
 		concurrent?.dispose();
 		first.dispose();
@@ -249,6 +259,21 @@ it("reuses the Bot Mail reference within one provider request and scopes reused 
 		expect(refs[2]).not.toBe(refs[0]);
 	} finally {
 		store.dispose();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("keeps one machine ID across initial naming and rename, and distinguishes an unreadable registry", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-local-identity-"));
+	try {
+		const first = renameIdentity(dir, "first");
+		expect(loadIdentity(dir)).toEqual(first);
+		expect(renameIdentity(dir, "second")).toEqual({ ...first, name: "second" });
+		expect(loadIdentity(dir).machineId).toBe(first.machineId);
+		expect(readHubMachines(dir)).toEqual([]);
+		writeFileSync(join(dir, "remote", "machines.json"), "{");
+		expect(readHubMachines(dir)).toBeUndefined();
+	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

@@ -13,12 +13,10 @@
  *   node scripts/check-outbox-sites.mjs          check (exit 1 on any failure)
  *   node scripts/check-outbox-sites.mjs --list   print every resolved call site
  */
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
+import { readText, repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const scopeDirectory = join(root, "packages/coding-agent/src");
 const sitesPath = join(root, "scripts/outbox-sites.json");
 const adopterCall = "claimThenEffect(";
@@ -201,7 +199,7 @@ const key = (file, transport, enclosing) => `${file}\u0000${transport}\u0000${en
 
 const failures = [];
 const declared = new Map();
-const sitesDocument = JSON.parse(readFileSync(sitesPath, "utf8"));
+const sitesDocument = JSON.parse(readText(sitesPath));
 for (const [index, site] of sitesDocument.sites.entries()) {
 	const where = `scripts/outbox-sites.json sites[${index}]`;
 	if (typeof site.file !== "string" || site.file.length === 0) failures.push(`${where}: file must be a path string`);
@@ -246,7 +244,7 @@ const OUTBOX_CAST_MARKERS = ["OutboxClaim", "OUTBOX_CLAIM_BRAND"];
 
 for (const path of filesScanned) {
 	const file = repoRelative(root, path);
-	const raw = readFileSync(path, "utf8");
+	const raw = readText(path);
 	const hasOutboxMarker = file !== OUTBOX_MINT_FILE && OUTBOX_CAST_MARKERS.some((marker) => raw.includes(marker));
 	const hasTransport = TRANSPORT_CHECK_TOKENS.some((token) => raw.includes(token));
 	if (!hasOutboxMarker && !hasTransport) continue;

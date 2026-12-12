@@ -31,6 +31,23 @@ export function mergeTextRanges(ranges: readonly EditorTextRange[]): EditorTextR
 	return result;
 }
 
+/** Clip paste provenance to a trimmed copy of the text, in UTF-16 offsets. */
+export function trimmedTextRanges(
+	text: string,
+	trimmed: string,
+	ranges: readonly EditorTextRange[] = [],
+): EditorTextRange[] {
+	if (!ranges.length) return [];
+	const offset = text === trimmed ? 0 : text.length - text.trimStart().length;
+	const result: EditorTextRange[] = [];
+	for (const range of ranges) {
+		const start = Math.max(0, range.start - offset);
+		const end = Math.min(trimmed.length, range.end - offset);
+		if (start < end) result.push({ start, end });
+	}
+	return result;
+}
+
 /**
  * `ranges` after `[start, end)` of their text was replaced by `inserted` code units: ranges before it stay, ranges after
  * it shift, a range overlapping it keeps only its parts outside it. The inserted text is added as a range when `pasted`.

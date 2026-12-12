@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { runBoundedCompletion } from "../autonomy/bounded-completion.ts";
 import { parseModelOutputJsonObject } from "../model-output-json.ts";
 import {
@@ -167,9 +167,7 @@ export interface ContextRelevanceScope {
  * current query. The opaque digest keeps user/tool text out of persisted curation identities.
  */
 export function contextRelevanceKey(scope: ContextRelevanceScope): string {
-	return `relevance:${createHash("sha256")
-		.update(JSON.stringify([scope.itemId, scope.query, scope.content]))
-		.digest("hex")}`;
+	return `relevance:${sha256Json([scope.itemId, scope.query, scope.content])}`;
 }
 
 export function parseCurationDigest(text: string): string | undefined {

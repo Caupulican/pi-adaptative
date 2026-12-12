@@ -1,3 +1,40 @@
+export const MAX_SHORTLIST_TOOLS = 3;
+export const MAX_RANKED_TOOLS = 6;
+export const INTENT_WORDS = {
+	read: ["read", "cat", "ls", "list", "stat", "head", "tail"],
+	search: ["search", "grep", "find", "glob", "ripgrep", "query"],
+	execute: ["bash", "python", "powershell", "shell", "exec", "run", "process", "command", "script"],
+	write: ["write", "edit", "patch", "apply", "delete", "mkdir", "move", "rename"],
+	retrieve: ["retrieve", "artifact", "recall", "memory", "fetch", "download"],
+	explain: ["explain", "help", "describe", "inspect", "context"],
+	other: [],
+} as const;
+
+export type ToolSelectionIntentClass = keyof typeof INTENT_WORDS;
+export const INTENT_CLASSES: readonly ToolSelectionIntentClass[] = Object.keys(
+	INTENT_WORDS,
+) as ToolSelectionIntentClass[];
+
+export interface ToolPerformanceKey {
+	modelRef: string;
+	intentClass: ToolSelectionIntentClass;
+	tool: string;
+}
+
+export interface ToolPerformanceStats extends ToolPerformanceKey {
+	alpha: number;
+	beta: number;
+	sampleCount: number;
+	latencyEwmaMs?: number;
+	latencyDeviationEwmaMs?: number;
+	inputTokenEstimateEwma?: number;
+	outputTokenEstimateEwma?: number;
+	repairCount: number;
+	bounceCount: number;
+	failureCount: number;
+	lastUsedAt: string;
+}
+
 export interface ExpectedUtilityWeights {
 	latency: number;
 	tokens: number;
@@ -58,6 +95,25 @@ export interface ToolSelectionDecision {
 	entropy: number;
 	margin: number;
 	ranked: RankedToolCandidate[];
+}
+
+export function candidateFromStats(
+	tool: string,
+	value: number,
+	stats?: ToolPerformanceStats,
+): ExpectedUtilityCandidate {
+	return {
+		tool,
+		value,
+		alpha: stats?.alpha ?? 1,
+		beta: stats?.beta ?? 1,
+		sampleCount: stats?.sampleCount ?? 0,
+		latencyMs: stats?.latencyEwmaMs,
+		tokenEstimate:
+			stats?.inputTokenEstimateEwma === undefined && stats?.outputTokenEstimateEwma === undefined
+				? undefined
+				: (stats.inputTokenEstimateEwma ?? 0) + (stats.outputTokenEstimateEwma ?? 0),
+	};
 }
 
 function clampUnit(value: number): number {
@@ -131,7 +187,7 @@ export function decideExpectedUtility(
 	const runnerUp = ranked[1];
 	const entropy = normalizedEntropy(ranked.map((candidate) => candidate.probability));
 	const margin = best && runnerUp ? best.utility - runnerUp.utility : (best?.utility ?? 0);
-	const shortlist = ranked.slice(0, 3).map((candidate) => candidate.tool);
+	const shortlist = ranked.slice(0, MAX_SHORTLIST_TOOLS).map((candidate) => candidate.tool);
 	if (!best || best.utility <= 0) {
 		return { disposition: "abstain", shortlist: [], entropy, margin, ranked };
 	}

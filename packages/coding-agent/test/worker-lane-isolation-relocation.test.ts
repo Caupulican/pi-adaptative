@@ -317,8 +317,9 @@ describe("worker lane lookup from a nested workspace", () => {
 				worktreesBaseDir: join(temp, "lanes"),
 				options: { maxLanes: 4 },
 				exec: async (_command, args) => {
-					const stdout =
-						args[0] === "rev-parse" && args.includes("--show-toplevel")
+					const stdout = args.includes("--git-path")
+						? `${join(common, "rebase-merge")}\n${join(common, "rebase-apply")}\n`
+						: args[0] === "rev-parse" && args.includes("--show-toplevel")
 							? `${topLevel}\n${common}\n`
 							: args[0] === "rev-parse" && args[1] === "--verify"
 								? "abc123\n"
@@ -586,6 +587,9 @@ describe("worktree lane escalation authority digest and read scope", () => {
 		const placement2 = placementOf(lane2Src, checkoutRoot, { isLane: true, root: lane2Root }, true)!;
 		const digest1 = authorityDigest(makeAuthority(lane1Src, [lane1Src, lane1Root], [lane1Src]), placement1);
 		const digest2 = authorityDigest(makeAuthority(lane2Src, [lane2Src, lane2Root], [lane2Src]), placement2);
+		expect(authorityDigest(makeAuthority(lane1Src, [join(lane1Root, "..notes", "a")], []), placement1)).toBe(
+			authorityDigest(makeAuthority(lane2Src, [join(lane2Root, "..notes", "a")], []), placement2),
+		);
 		expect(digest1).toBe(digest2);
 	});
 

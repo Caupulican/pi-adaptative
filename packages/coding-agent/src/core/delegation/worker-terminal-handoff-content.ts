@@ -1,6 +1,6 @@
 /** Renders the terminal handoff a parent reads when a worker's lane ends: the fenced claim, the host verdict, the advice and the next step, as one durable mailbox text. */
 
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { WorkerHostVerdict } from "../autonomy/contracts.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import { renderCommsStateLine } from "../comms/comms-records.ts";
@@ -13,14 +13,7 @@ import {
 	handoffReasonCode,
 	workerClaimSettlementLines,
 } from "./worker-claim.ts";
-import {
-	describeWorkerDisposition,
-	describeWorkerHostVerdict,
-	WORKER_DISPOSITION_ADVICE_NOTE,
-	type WorkerDispositionAdvice,
-	workerDispositionGuidance,
-	workerLaneStateCodes,
-} from "./worker-disposition.ts";
+import { type WorkerDispositionAdvice, workerDispositionLines, workerLaneStateCodes } from "./worker-disposition.ts";
 
 export function buildWorkerTerminalHandoffContent(args: {
 	childAgentId: string;
@@ -44,10 +37,7 @@ export function buildWorkerTerminalHandoffContent(args: {
 	// This content is stored and replayed against a durable mailbox record, so the fence nonce is fixed per
 	// child and lane rather than random. A literal nonce inside worker text is still neutralized.
 	const source = `worker-claim:${args.record.laneId}`;
-	const nonce = createHash("sha256")
-		.update(`worker-terminal-handoff\0${args.childAgentId}\0${args.record.laneId}`)
-		.digest("hex")
-		.slice(0, 32);
+	const nonce = sha256Hex(`worker-terminal-handoff\0${args.childAgentId}\0${args.record.laneId}`).slice(0, 32);
 	const fence = (values: readonly string[], path = false): string =>
 		fenceWorkerClaimValues(values, handoffClaimValue, source, nonce, path);
 	const laneCodes = workerLaneStateCodes(args.record, {
@@ -83,13 +73,7 @@ export function buildWorkerTerminalHandoffContent(args: {
 			? [`blockers (untrusted worker evidence):\n${fence(args.claim.blockers)}`]
 			: []),
 		...(args.claim ? workerClaimSettlementLines(args.claim, handoffClaimValue, source, nonce) : []),
-		...(args.hostVerdict ? [describeWorkerHostVerdict(args.hostVerdict)] : []),
-		...(args.recommendedDisposition
-			? [
-					describeWorkerDisposition(args.recommendedDisposition),
-					`${WORKER_DISPOSITION_ADVICE_NOTE} Next step: ${workerDispositionGuidance(args.recommendedDisposition, args.hostVerdict)}.`,
-				]
-			: []),
+		...workerDispositionLines(args.hostVerdict, args.recommendedDisposition),
 		...(stateLine ? [stateLine] : []),
 		...(readsWholeTranscript
 			? [

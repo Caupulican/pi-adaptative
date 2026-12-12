@@ -36,7 +36,7 @@ import {
 	scanSourceLine,
 	sourceDialectOf,
 } from "../../../../src/core/security/source-scanner.ts";
-import { SoulHistory, soulSha256 } from "../../../../src/core/soul/soul-history.ts";
+import { SoulHistory } from "../../../../src/core/soul/soul-history.ts";
 import {
 	enforceExplicitOptionalToolRequest,
 	OPTIONAL_TOOL_INTENT_CUSTOM_TYPE,
@@ -50,6 +50,7 @@ import { QUEUED_INPUT_CUSTOM_TYPE } from "../../../../src/kernel/session/session
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import { requestedBackgroundForms, toolCallForm, toolCallHandoff } from "../../../../src/kernel/tool-call-arguments.ts";
 import type { AgentTool } from "../../../../src/kernel/types.ts";
+import { sha256Hex } from "../../../../src/kernel/utils/sha256.ts";
 import { calls, createBarrier, type ScriptStep, text } from "../scripted-provider.ts";
 import {
 	branchForClosingReflection,
@@ -1014,7 +1015,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		expect(classifiedAsLong, "no classification was fabricated for the unanswered request").toBe(false);
 		expect(world.io.existsSync(soulPath), "the held soul.md write left the file unwritten").toBe(false);
 		expect(
-			new SoulHistory(world.agentDir).list().filter((entry) => entry.sha256 === soulSha256(soulText)),
+			new SoulHistory(world.agentDir).list().filter((entry) => entry.sha256 === sha256Hex(soulText)),
 			"a held soul.md write records no entry while it waits",
 		).toEqual([]);
 		await soulNoticesSaved("held soul write notice", 1);
@@ -1117,7 +1118,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		expect(
 			{ author: applied?.author, reviewer: applied?.reviewer, sha256: applied?.sha256 },
 			"the applied write is an agent write System One allowed",
-		).toEqual({ author: "agent", reviewer: "allow", sha256: soulSha256(soulText) });
+		).toEqual({ author: "agent", reviewer: "allow", sha256: sha256Hex(soulText) });
 		expect(soulNoticeReasons(), "one notice for the held write, one for its recovery").toEqual([
 			"write-held",
 			"write-applied",

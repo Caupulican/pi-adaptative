@@ -255,7 +255,7 @@ function getBuiltinThemes(): Record<string, ThemeJson> {
 			const filePath = path.join(themesDir, `${name}.json`);
 			try {
 				if (fs.existsSync(filePath)) {
-					themes[name] = parseThemeJsonContent(filePath, fs.readFileSync(filePath, "utf-8"));
+					themes[name] = readThemeJson(filePath);
 				}
 			} catch (e) {
 				console.error(`Warning: Failed to load builtin theme ${name}:`, e);
@@ -334,7 +334,14 @@ function getCustomThemeInfos(): ThemeInfo[] {
 	return result;
 }
 
-function parseThemeJson(label: string, json: unknown): ThemeJson {
+function readThemeJson(file: string, label = file): ThemeJson {
+	const content = fs.readFileSync(file, "utf-8");
+	let json: unknown;
+	try {
+		json = JSON.parse(stripBom(content));
+	} catch (error) {
+		throw new Error(interfaceText().labels.theme.parseFailed(label, String(error)));
+	}
 	if (!validateThemeJson.Check(json)) {
 		const errors = Array.from(validateThemeJson.Errors(json));
 		const missingColors = new Set<string>();
@@ -374,26 +381,13 @@ function parseThemeJson(label: string, json: unknown): ThemeJson {
 	return json as ThemeJson;
 }
 
-function parseThemeJsonContent(label: string, content: string): ThemeJson {
-	let json: unknown;
-	try {
-		json = JSON.parse(stripBom(content));
-	} catch (error) {
-		throw new Error(interfaceText().labels.theme.parseFailed(label, String(error)));
-	}
-	return parseThemeJson(label, json);
-}
-
 function loadThemeJson(name: string): ThemeJson {
 	const builtinThemes = getBuiltinThemes();
 	if (name in builtinThemes) {
 		return builtinThemes[name];
 	}
 	const registeredTheme = registeredThemes.get(name);
-	if (registeredTheme?.sourcePath) {
-		const content = fs.readFileSync(registeredTheme.sourcePath, "utf-8");
-		return parseThemeJsonContent(registeredTheme.sourcePath, content);
-	}
+	if (registeredTheme?.sourcePath) return readThemeJson(registeredTheme.sourcePath);
 	if (registeredTheme) {
 		throw new Error(`Theme "${name}" does not have a source path for export`);
 	}
@@ -402,8 +396,7 @@ function loadThemeJson(name: string): ThemeJson {
 	if (!fs.existsSync(themePath)) {
 		throw new Error(interfaceText().labels.theme.notFound(name));
 	}
-	const content = fs.readFileSync(themePath, "utf-8");
-	return parseThemeJsonContent(name, content);
+	return readThemeJson(themePath, name);
 }
 
 function createTheme(themeJson: ThemeJson, mode?: ColorMode, sourcePath?: string): Theme {
@@ -442,18 +435,11 @@ function createTheme(themeJson: ThemeJson, mode?: ColorMode, sourcePath?: string
 }
 
 export function loadThemeFromPath(themePath: string, mode?: ColorMode): Theme {
-	const content = fs.readFileSync(themePath, "utf-8");
-	const themeJson = parseThemeJsonContent(themePath, content);
-	return createTheme(themeJson, mode, themePath);
+	return createTheme(readThemeJson(themePath), mode, themePath);
 }
 
-function loadTheme(name: string, mode?: ColorMode): Theme {
-	const registeredTheme = registeredThemes.get(name);
-	if (registeredTheme) {
-		return registeredTheme;
-	}
-	const themeJson = loadThemeJson(name);
-	return createTheme(themeJson, mode);
+function loadTheme(name: string): Theme {
+	return registeredThemes.get(name) ?? createTheme(loadThemeJson(name));
 }
 
 export function getThemeByName(name: string): Theme | undefined {
@@ -593,138 +579,81 @@ export function setRegisteredThemes(themes: Theme[]): void {
 	}
 }
 
-export function initTheme(themeName?: string, enableWatcher: boolean = false): void {
-	const name = themeName ?? getDefaultTheme();
-	currentThemeName = name;
-	try {
-		setGlobalTheme(loadTheme(name));
-		if (enableWatcher) {
-			startThemeWatcher();
-		}
-	} catch (_error) {
-		// Theme is invalid - fall back to dark theme silently
-		currentThemeName = "dark";
-		setGlobalTheme(loadTheme("dark"));
-		// Don't start watcher for fallback theme
-	}
+export function initTheme(themeName?: string, enableWatcher = false): void {
+	applyTheme(themeName ?? getDefaultTheme(), enableWatcher);
 }
 
-export function setTheme(name: string, enableWatcher: boolean = false): { success: boolean; error?: string } {
-	currentThemeName = name;
+export function setTheme(name: string, enableWatcher = false): { success: boolean; error?: string } {
+	return applyTheme(name, enableWatcher, onThemeChangeCallback);
+}
+
+/** Startup is silent. Interactive changes notify only after a successful installation. */
+function applyTheme(name: string, enableWatcher: boolean, notify?: () => void): { success: boolean; error?: string } {
+	stopThemeWatcher();
 	try {
 		setGlobalTheme(loadTheme(name));
-		if (enableWatcher) {
-			startThemeWatcher();
-		}
-		if (onThemeChangeCallback) {
-			onThemeChangeCallback();
-		}
+		currentThemeName = name;
+		if (enableWatcher && name && !BUILTIN_THEME_NAMES.has(name)) startThemeWatcher(name);
+		notify?.();
 		return { success: true };
 	} catch (error) {
-		// Theme is invalid - fall back to dark theme
+		stopThemeWatcher();
 		currentThemeName = "dark";
 		setGlobalTheme(loadTheme("dark"));
-		// Don't start watcher for fallback theme
-		return {
-			success: false,
-			error: error instanceof Error ? error.message : String(error),
-		};
+		return { success: false, error: error instanceof Error ? error.message : String(error) };
 	}
 }
 
 export function setThemeInstance(themeInstance: Theme): void {
+	stopThemeWatcher();
 	setGlobalTheme(themeInstance);
 	currentThemeName = "<in-memory>";
-	stopThemeWatcher(); // Can't watch a direct instance
-	if (onThemeChangeCallback) {
-		onThemeChangeCallback();
-	}
+	onThemeChangeCallback?.();
 }
 
 export function onThemeChange(callback: () => void): void {
 	onThemeChangeCallback = callback;
 }
 
-function startThemeWatcher(): void {
-	stopThemeWatcher();
+function startThemeWatcher(name: string): void {
+	const directory = getCustomThemesDir();
+	const fileName = `${name}.json`;
+	const file = path.join(directory, fileName);
+	if (!fs.existsSync(file)) return;
 
-	// Only watch if it's a custom theme (not built-in)
-	if (!currentThemeName || BUILTIN_THEME_NAMES.has(currentThemeName)) {
-		return;
-	}
-
-	const customThemesDir = getCustomThemesDir();
-	const watchedThemeName = currentThemeName;
-	const watchedFileName = `${watchedThemeName}.json`;
-	const themeFile = path.join(customThemesDir, watchedFileName);
-
-	// Only watch if the file exists
-	if (!fs.existsSync(themeFile)) {
-		return;
-	}
-
-	const scheduleReload = () => {
-		if (themeReloadTimer) {
+	// The same theme can be reopened. A delayed event from its previous watcher has no authority.
+	let watcher: fs.FSWatcher | null = null;
+	watcher = watchWithErrorHandler(
+		directory,
+		(_event, changed) => {
+			if (themeWatcher !== watcher || (changed && changed !== fileName)) return;
 			clearTimeout(themeReloadTimer);
-		}
-		themeReloadTimer = setTimeout(() => {
-			themeReloadTimer = undefined;
-
-			// Ignore stale timers after switching themes or stopping the watcher
-			if (currentThemeName !== watchedThemeName) {
-				return;
-			}
-
-			// Keep the last successfully loaded theme active if the file is temporarily missing
-			if (!fs.existsSync(themeFile)) {
-				return;
-			}
-
-			try {
-				// Reload the theme from disk and refresh the registry cache
-				const reloadedTheme = loadThemeFromPath(themeFile);
-				registeredThemes.set(watchedThemeName, reloadedTheme);
-				setGlobalTheme(reloadedTheme);
-				// Notify callback (to invalidate UI)
-				if (onThemeChangeCallback) {
-					onThemeChangeCallback();
+			themeReloadTimer = setTimeout(() => {
+				if (themeWatcher !== watcher) return;
+				themeReloadTimer = undefined;
+				try {
+					const reloaded = loadThemeFromPath(file);
+					registeredThemes.set(name, reloaded);
+					setGlobalTheme(reloaded);
+					onThemeChangeCallback?.();
+				} catch {
+					// Keep the last valid theme while an edit is incomplete or the file is missing.
 				}
-			} catch (_error) {
-				// Ignore errors (file might be in invalid state while being edited)
-			}
-		}, 100);
-	};
-
-	themeWatcher =
-		watchWithErrorHandler(
-			customThemesDir,
-			(_eventType, filename) => {
-				if (currentThemeName !== watchedThemeName) {
-					return;
-				}
-				if (!filename) {
-					scheduleReload();
-					return;
-				}
-				if (filename !== watchedFileName) {
-					return;
-				}
-				scheduleReload();
-			},
-			() => {
-				closeWatcher(themeWatcher);
-				themeWatcher = undefined;
-			},
-		) ?? undefined;
+			}, 100);
+		},
+		() => {
+			if (themeWatcher === watcher) stopThemeWatcher();
+		},
+	);
+	themeWatcher = watcher ?? undefined;
 }
 
 export function stopThemeWatcher(): void {
-	if (themeReloadTimer) {
-		clearTimeout(themeReloadTimer);
-		themeReloadTimer = undefined;
-	}
-	closeWatcher(themeWatcher);
+	const watcher = themeWatcher;
 	themeWatcher = undefined;
+	clearTimeout(themeReloadTimer);
+	themeReloadTimer = undefined;
+	closeWatcher(watcher);
 }
 
 // ============================================================================

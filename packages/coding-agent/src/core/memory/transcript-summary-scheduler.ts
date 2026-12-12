@@ -31,8 +31,9 @@ import {
 	RetryDelayExceededError,
 	type RetryPolicy,
 } from "../../kernel/reliability/index.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { SystemOneReceipt } from "../review/system-one-review-port.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { hasOnlyKeys, isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import {
 	canTransitionSummaryJob,
 	isTerminalSummaryJobState,
@@ -41,20 +42,17 @@ import {
 	TRANSCRIPT_SUMMARY_RECIPE_VERSION,
 	type TranscriptSourceRef,
 	type TranscriptSummaryJobState,
-	utf8ByteLength,
 } from "./transcript-memory-contracts.ts";
 import {
 	isTranscriptAdmissionJudgmentId,
 	parseSemanticReceipt,
 	parseSummaryAdmission,
-	summaryTextDigest,
 	type TranscriptAdmissionEvaluator,
 	type TranscriptAdmissionJudgmentId,
 	type TranscriptSummaryAdmissionRecord,
 } from "./transcript-summary-admission.ts";
 import {
 	isCurrentCaptureNode,
-	isNonNegativeInteger,
 	leafJobKey,
 	parentIdentity,
 	parentJobKey,
@@ -458,7 +456,7 @@ export function readmissionJobKey(
 	textDigest: string,
 	recipeVersion: number,
 ): string {
-	return `readmission:${summaryTextDigest(JSON.stringify([nodeId, contractVersion, textDigest, recipeVersion]))}`;
+	return `readmission:${sha256Json([nodeId, contractVersion, textDigest, recipeVersion])}`;
 }
 
 function slotKey(sessionId: string, level: number, ordinal: number): string {
@@ -840,34 +838,29 @@ export class TranscriptSummaryScheduler {
 		this.proof.delete(legacyKey);
 		const current = this.proof.get(id);
 		const job = this.jobs.get(id);
-		if (current === undefined) {
-			this.proof.set(id, record);
-			this.pendingRekeys.set(legacyKey, { to: id });
-			// A job already here starts no fewer attempts than the budget it now holds.
-			if (job) {
-				this.bumpAuthority(id);
-				this.applyDurableFloor(job);
-			}
-			return;
-		}
-		if (current.kind === "spent") {
+		if (current?.kind === "spent") {
 			// Final already: the version 1 record only leaves.
 			this.pendingRekeys.set(legacyKey, { to: id, merged: current.attempts });
 			return;
 		}
-		const own = Math.max(current.kind === "carried" ? current.attempts : 0, job?.attempts ?? 0);
-		const merged = Math.min(job?.maxAttempts ?? this.maxAttempts, own + record.attempts);
-		this.proof.set(
-			id,
-			current.kind === "carried"
-				? { ...current, attempts: merged }
-				: { ...current, attemptsFloor: Math.max(current.attemptsFloor ?? 0, merged) },
-		);
+		if (current === undefined) {
+			this.proof.set(id, record);
+			this.pendingRekeys.set(legacyKey, { to: id });
+		} else {
+			const own = Math.max(current.kind === "carried" ? current.attempts : 0, job?.attempts ?? 0);
+			const merged = Math.min(job?.maxAttempts ?? this.maxAttempts, own + record.attempts);
+			this.proof.set(
+				id,
+				current.kind === "carried"
+					? { ...current, attempts: merged }
+					: { ...current, attemptsFloor: Math.max(current.attemptsFloor ?? 0, merged) },
+			);
+			this.pendingRekeys.set(legacyKey, { to: id, merged });
+		}
 		if (job) {
 			this.bumpAuthority(id);
 			this.applyDurableFloor(job);
 		}
-		this.pendingRekeys.set(legacyKey, { to: id, merged });
 	}
 
 	/** Budget records moved or merged in memory and not yet durably, for the next save to apply. */
@@ -1082,8 +1075,7 @@ export class TranscriptSummaryScheduler {
 		const job = this.mustGet(jobId);
 		if (job.state !== "running") return undefined;
 		this.transition(job, "queued", now, { byClaim: true });
-		// Only the claim's own increment comes back: what the durable record says was started stays spent.
-		job.attempts = Math.max(this.durableFloor(job.id), job.attempts - 1, 0);
+		this.returnAttempt(job);
 		job.lastError = { message: cause.message, reason: cause.reason, transient: true };
 		return { ...job };
 	}
@@ -1093,8 +1085,7 @@ export class TranscriptSummaryScheduler {
 	 * returns any parent job it unlocks. A duplicate completion of a terminal job is ignored.
 	 */
 	completeJob(jobId: string, node: TranscriptSummaryReadyNode, now: number): TranscriptSummaryJob[] {
-		const job = this.jobs.get(jobId);
-		if (!job) throw new Error(`Unknown summary job ${jobId}.`);
+		const job = this.mustGet(jobId);
 		if (isTerminalSummaryJobState(job.state)) return [];
 		if (!sameCoverage(job, node))
 			throw new Error(`Node ${node.id} does not match the coverage of summary job ${jobId}.`);
@@ -1111,9 +1102,8 @@ export class TranscriptSummaryScheduler {
 		const job = this.mustGet(jobId);
 		if (job.kind !== "readmission") throw new Error(`Summary job ${jobId} is not a readmission.`);
 		if (isTerminalSummaryJobState(job.state)) return undefined;
-		this.transition(job, "ready", now);
-		this.returnedClaims.delete(job.id);
-		if (options.reused) job.attempts = Math.max(this.durableFloor(job.id), job.attempts - 1, 0);
+		this.settleReady(job, undefined, now);
+		if (options.reused) this.returnAttempt(job);
 		return { ...job };
 	}
 
@@ -1145,10 +1135,15 @@ export class TranscriptSummaryScheduler {
 		return ended;
 	}
 
-	/** The completion itself, shared by {@link completeJob} and recovery: the job is `ready` for exactly this node. */
-	private settleReady(job: TranscriptSummaryJob, node: Pick<TranscriptSummaryNode, "id">, now: number): void {
+	/** A readmission settles an existing node without registering as its producer. */
+	private settleReady(
+		job: TranscriptSummaryJob,
+		node: Pick<TranscriptSummaryNode, "id"> | undefined,
+		now: number,
+	): void {
 		this.transition(job, "ready", now);
 		this.returnedClaims.delete(job.id);
+		if (!node) return;
 		job.nodeId = node.id;
 		this.readyJobByNode.set(node.id, job.id);
 	}
@@ -1194,8 +1189,7 @@ export class TranscriptSummaryScheduler {
 		now: number,
 		options?: { readonly returnClaim?: boolean },
 	): TranscriptSummaryJob | undefined {
-		const job = this.jobs.get(jobId);
-		if (!job) throw new Error(`Unknown summary job ${jobId}.`);
+		const job = this.mustGet(jobId);
 		if (isTerminalSummaryJobState(job.state)) return undefined;
 		if (failure.kind === "malformed" || failure.kind === "policy" || failure.kind === "internal") {
 			return this.finishFailed(
@@ -1223,7 +1217,7 @@ export class TranscriptSummaryScheduler {
 		const returned = this.returnedClaims.get(job.id) ?? 0;
 		if (options?.returnClaim && returned < job.maxAttempts) {
 			this.returnedClaims.set(job.id, returned + 1);
-			job.attempts = Math.max(this.durableFloor(job.id), job.attempts - 1, 0);
+			this.returnAttempt(job);
 		}
 		if (job.attempts >= job.maxAttempts) {
 			return this.finishFailed(
@@ -1467,6 +1461,11 @@ export class TranscriptSummaryScheduler {
 		return job;
 	}
 
+	/** Only the claim's own increment comes back. The durable record stays spent. */
+	private returnAttempt(job: TranscriptSummaryJob): void {
+		job.attempts = Math.max(this.durableFloor(job.id), job.attempts - 1, 0);
+	}
+
 	private insert(
 		base: Pick<
 			TranscriptSummaryJob,
@@ -1580,6 +1579,10 @@ export class TranscriptSummaryScheduler {
 			this.releasedReceipts.push({ ownerSessionId: verdict.ownerSessionId, receipt: { ...receipt } });
 			this.releasedReceiptsVersion += 1;
 		}
+		this.trimReleasedReceipts();
+	}
+
+	private trimReleasedReceipts(): void {
 		while (this.releasedReceipts.length > TRANSCRIPT_SUMMARY_MAX_RELEASED_RECEIPTS) {
 			this.releasedReceipts.shift();
 			this.lostReceipts += 1;
@@ -1620,20 +1623,10 @@ export class TranscriptSummaryScheduler {
 	 */
 	returnReleasedReceipts(owed: { ownerSessionId: string; receipt: SystemOneReceipt }[]): void {
 		this.releasedReceiptsVersion += 1;
-		this.releasedReceipts.push(
-			...owed.filter(
-				(entry, index) =>
-					!this.queuesReceipt(entry.ownerSessionId, entry.receipt.reportId) &&
-					owed.findIndex(
-						(other) =>
-							other.ownerSessionId === entry.ownerSessionId && other.receipt.reportId === entry.receipt.reportId,
-					) === index,
-			),
-		);
-		while (this.releasedReceipts.length > TRANSCRIPT_SUMMARY_MAX_RELEASED_RECEIPTS) {
-			this.releasedReceipts.shift();
-			this.lostReceipts += 1;
+		for (const entry of owed) {
+			if (!this.queuesReceipt(entry.ownerSessionId, entry.receipt.reportId)) this.releasedReceipts.push(entry);
 		}
+		this.trimReleasedReceipts();
 	}
 
 	/**
@@ -1656,7 +1649,7 @@ export class TranscriptSummaryScheduler {
 			}
 			return;
 		}
-		if (utf8ByteLength(JSON.stringify(verdict)) > TRANSCRIPT_SUMMARY_MAX_VERDICT_BYTES) {
+		if (Buffer.byteLength(JSON.stringify(verdict)) > TRANSCRIPT_SUMMARY_MAX_VERDICT_BYTES) {
 			throw new RangeError(`Summary verdict of ${jobId} exceeds ${TRANSCRIPT_SUMMARY_MAX_VERDICT_BYTES} bytes.`);
 		}
 		// A different judgment replaces the kept one (its input or text changed): the receipts the replaced verdict still
@@ -1798,32 +1791,18 @@ function isFiniteNumber(value: unknown): value is number {
  */
 export function parseProofRecord(value: unknown): TranscriptSummaryProofRecord | undefined {
 	if (!isPlainRecord(value)) return undefined;
-	if (typeof value.sessionId !== "string" || value.sessionId.length === 0 || !isFiniteNumber(value.at)) {
-		return undefined;
-	}
+	const { sessionId, at, attempts, maxAttempts, attemptsFloor, reason, message } = value;
+	if (typeof sessionId !== "string" || !sessionId || !isFiniteNumber(at)) return undefined;
 	if (value.kind === "reserved") {
-		if (value.attemptsFloor === undefined) return { kind: "reserved", sessionId: value.sessionId, at: value.at };
-		return isNonNegativeInteger(value.attemptsFloor)
-			? { kind: "reserved", sessionId: value.sessionId, at: value.at, attemptsFloor: value.attemptsFloor }
-			: undefined;
+		if (attemptsFloor === undefined) return { kind: "reserved", sessionId, at };
+		return isNonNegativeSafeInteger(attemptsFloor) ? { kind: "reserved", sessionId, at, attemptsFloor } : undefined;
 	}
-	if (value.kind === "carried") {
-		return isNonNegativeInteger(value.attempts)
-			? { kind: "carried", sessionId: value.sessionId, attempts: value.attempts, at: value.at }
-			: undefined;
-	}
+	if (!isNonNegativeSafeInteger(attempts)) return undefined;
+	if (value.kind === "carried") return { kind: "carried", sessionId, attempts, at };
 	if (value.kind !== undefined && value.kind !== "spent") return undefined;
-	if (!isNonNegativeInteger(value.attempts) || !isNonNegativeInteger(value.maxAttempts)) return undefined;
-	if (typeof value.reason !== "string" || typeof value.message !== "string") return undefined;
-	return {
-		kind: "spent",
-		sessionId: value.sessionId,
-		attempts: value.attempts,
-		maxAttempts: value.maxAttempts,
-		reason: value.reason,
-		message: value.message,
-		at: value.at,
-	};
+	if (!isNonNegativeSafeInteger(maxAttempts) || typeof reason !== "string" || typeof message !== "string")
+		return undefined;
+	return { kind: "spent", sessionId, attempts, maxAttempts, reason, message, at };
 }
 
 /**
@@ -1833,13 +1812,13 @@ export function parseProofRecord(value: unknown): TranscriptSummaryProofRecord |
 function parsePendingReply(value: unknown): TranscriptSummaryPendingReply | undefined {
 	if (!isPlainRecord(value)) return undefined;
 	const { text, model, textDigest, inputKey, recipeVersion, captureVersion } = value;
-	if (typeof text !== "string" || text.trim().length === 0 || utf8ByteLength(text) > TRANSCRIPT_SUMMARY_MAX_BYTES) {
+	if (typeof text !== "string" || text.trim().length === 0 || Buffer.byteLength(text) > TRANSCRIPT_SUMMARY_MAX_BYTES) {
 		return undefined;
 	}
 	if (typeof model !== "string" || model.length === 0 || model.length > 200) return undefined;
-	if (typeof textDigest !== "string" || textDigest !== summaryTextDigest(text)) return undefined;
+	if (typeof textDigest !== "string" || textDigest !== sha256Hex(text)) return undefined;
 	if (typeof inputKey !== "string" || inputKey.length === 0 || inputKey.length > 64) return undefined;
-	if (!isNonNegativeInteger(recipeVersion)) return undefined;
+	if (!isNonNegativeSafeInteger(recipeVersion)) return undefined;
 	// A reply to sources of another capture version answered inputs that are no longer the current identity.
 	if (captureVersion !== TRANSCRIPT_CAPTURE_VERSION) return undefined;
 	// A damaged or foreign acceptance is dropped, not the reply: it only costs the evaluator call it would have saved.
@@ -1849,8 +1828,7 @@ function parsePendingReply(value: unknown): TranscriptSummaryPendingReply | unde
 
 /** One untrusted persisted kept acceptance of the reply whose digest is `textDigest`; undefined unless valid and its own. */
 function parseKeptAdmission(value: unknown, textDigest: string): TranscriptSummaryKeptAdmission | undefined {
-	if (!isPlainRecord(value) || typeof value.inputDigest !== "string" || !/^[0-9a-f]{64}$/.test(value.inputDigest))
-		return undefined;
+	if (!isPlainRecord(value) || !isSha256Hex(value.inputDigest)) return undefined;
 	const parsed = parseSummaryAdmission(value.record);
 	return parsed.ok && parsed.admission.textDigest === textDigest
 		? { record: parsed.admission, inputDigest: value.inputDigest }
@@ -1883,10 +1861,10 @@ function parsePendingVerdict(value: unknown): TranscriptSummaryPendingVerdict | 
 	const { ownerSessionId, inputDigest, textDigest, contractVersion, attempt, disposition, reason } = value;
 	if (typeof ownerSessionId !== "string" || ownerSessionId.length === 0 || ownerSessionId.length > 200)
 		return undefined;
-	if (typeof inputDigest !== "string" || !/^[0-9a-f]{64}$/.test(inputDigest)) return undefined;
-	if (typeof textDigest !== "string" || !/^[0-9a-f]{64}$/.test(textDigest)) return undefined;
-	if (!isNonNegativeInteger(contractVersion) || contractVersion < 1) return undefined;
-	if (!isNonNegativeInteger(attempt) || attempt < 1) return undefined;
+	if (!isSha256Hex(inputDigest)) return undefined;
+	if (!isSha256Hex(textDigest)) return undefined;
+	if (!isNonNegativeSafeInteger(contractVersion) || contractVersion < 1) return undefined;
+	if (!isNonNegativeSafeInteger(attempt) || attempt < 1) return undefined;
 	if (
 		disposition !== "accepted" &&
 		disposition !== "rejected" &&
@@ -1940,7 +1918,7 @@ function parsePendingVerdict(value: unknown): TranscriptSummaryPendingVerdict | 
 		evaluator: { engineId: evaluator.engineId, model: evaluator.model },
 		receipts: parsedReceipts,
 	};
-	return utf8ByteLength(JSON.stringify(verdict)) <= TRANSCRIPT_SUMMARY_MAX_VERDICT_BYTES ? verdict : undefined;
+	return Buffer.byteLength(JSON.stringify(verdict)) <= TRANSCRIPT_SUMMARY_MAX_VERDICT_BYTES ? verdict : undefined;
 }
 
 /** One untrusted persisted work-count record; undefined when any count is not a non-negative integer. */
@@ -1948,10 +1926,10 @@ function parseWorkLedger(value: unknown): TranscriptSummaryJobLedger | undefined
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, LEDGER_KEYS)) return undefined;
 	const { semanticRequests, transportAttempts, receiptsRecorded, reused } = value;
 	if (
-		!isNonNegativeInteger(semanticRequests) ||
-		!isNonNegativeInteger(transportAttempts) ||
-		!isNonNegativeInteger(receiptsRecorded) ||
-		!isNonNegativeInteger(reused)
+		!isNonNegativeSafeInteger(semanticRequests) ||
+		!isNonNegativeSafeInteger(transportAttempts) ||
+		!isNonNegativeSafeInteger(receiptsRecorded) ||
+		!isNonNegativeSafeInteger(reused)
 	) {
 		return undefined;
 	}
@@ -1969,12 +1947,15 @@ export function parseSummaryJob(value: unknown): TranscriptSummaryJobParse {
 	if (typeof value.state !== "string" || !JOB_STATES.includes(value.state as TranscriptSummaryJobState)) {
 		return fail("state is invalid");
 	}
-	if (!isNonNegativeInteger(value.attempts) || !isNonNegativeInteger(value.maxAttempts))
+	if (!isNonNegativeSafeInteger(value.attempts) || !isNonNegativeSafeInteger(value.maxAttempts))
 		return fail("attempts are invalid");
 	if (!isFiniteNumber(value.createdAt) || !isFiniteNumber(value.updatedAt)) return fail("timestamps are invalid");
 	if (value.nextRetryAt !== undefined && !isFiniteNumber(value.nextRetryAt)) return fail("nextRetryAt is invalid");
 	if (value.terminalAt !== undefined && !isFiniteNumber(value.terminalAt)) return fail("terminalAt is invalid");
-	if (value.captureVersion !== undefined && (!isNonNegativeInteger(value.captureVersion) || value.captureVersion < 1))
+	if (
+		value.captureVersion !== undefined &&
+		(!isNonNegativeSafeInteger(value.captureVersion) || value.captureVersion < 1)
+	)
 		return fail("captureVersion is invalid");
 	if (value.nodeId !== undefined && typeof value.nodeId !== "string") return fail("nodeId is invalid");
 	if (value.state === "retry_wait" && value.nextRetryAt === undefined) return fail("retry_wait needs nextRetryAt");

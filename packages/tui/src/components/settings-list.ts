@@ -3,7 +3,7 @@ import { getKeybindings } from "../keybindings.ts";
 import { libraryText } from "../library-text.ts";
 import { getCenteredVisibleRange } from "../list-window.ts";
 import type { Component } from "../tui.ts";
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import { padLine, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 import { Input } from "./input.ts";
 
 export interface SettingItem {
@@ -82,14 +82,17 @@ export class SettingsList implements Component {
 		}
 	}
 
+	private get displayItems(): SettingItem[] {
+		return this.searchEnabled ? this.filteredItems : this.items;
+	}
+
 	/**
 	 * Select the item with this id and open it, exactly as confirming it would: a submenu item
 	 * opens its submenu, a cycling item advances its value. Returns false when no item has that id,
 	 * so a caller can tell "opened" from "unknown id" instead of silently showing the plain list.
 	 */
 	openItem(id: string): boolean {
-		const displayItems = this.searchEnabled ? this.filteredItems : this.items;
-		const index = displayItems.findIndex((item) => item.id === id);
+		const index = this.displayItems.findIndex((item) => item.id === id);
 		if (index === -1) return false;
 		this.selectedIndex = index;
 		this.activateItem();
@@ -117,19 +120,11 @@ export class SettingsList implements Component {
 			lines.push("");
 		}
 
-		if (this.items.length === 0) {
-			lines.push(truncateToWidth(this.theme.hint(`  ${libraryText().noSettingsAvailable}`), width));
-			if (this.searchEnabled) {
-				this.addHintLine(lines, width);
-			}
-			return lines;
-		}
-
-		const displayItems = this.searchEnabled ? this.filteredItems : this.items;
-		if (displayItems.length === 0) {
-			lines.push(truncateToWidth(this.theme.hint(`  ${libraryText().noMatchingSettings}`), width));
-			this.addHintLine(lines, width);
-			return lines;
+		const displayItems = this.displayItems;
+		if (this.items.length === 0 || displayItems.length === 0) {
+			const message = this.items.length === 0 ? libraryText().noSettingsAvailable : libraryText().noMatchingSettings;
+			lines.push(this.hintLine(message, width));
+			return this.searchEnabled ? this.addHintLine(lines, width) : lines;
 		}
 
 		const { startIndex, endIndex } = getCenteredVisibleRange(
@@ -151,8 +146,7 @@ export class SettingsList implements Component {
 			const prefixWidth = visibleWidth(prefix);
 
 			// Pad label to align values
-			const labelPadded = item.label + " ".repeat(Math.max(0, maxLabelWidth - visibleWidth(item.label)));
-			const labelText = this.theme.label(labelPadded, isSelected);
+			const labelText = this.theme.label(padLine(item.label, maxLabelWidth), isSelected);
 
 			// Calculate space for value
 			const separator = "  ";
@@ -165,9 +159,7 @@ export class SettingsList implements Component {
 					: item.currentValue;
 			const valueText = this.theme.value(truncateToWidth(shownValue, valueMaxWidth, ""), isSelected);
 			const row = truncateToWidth(prefix + labelText + separator + valueText, width);
-			const padded =
-				isSelected && this.theme.selectedRow ? row + " ".repeat(Math.max(0, width - visibleWidth(row))) : row;
-			lines.push(isSelected && this.theme.selectedRow ? this.theme.selectedRow(padded) : padded);
+			lines.push(isSelected && this.theme.selectedRow ? this.theme.selectedRow(padLine(row, width)) : row);
 		}
 
 		// Add scroll indicator if needed
@@ -186,10 +178,7 @@ export class SettingsList implements Component {
 			}
 		}
 
-		// Add hint
-		this.addHintLine(lines, width);
-
-		return lines;
+		return this.addHintLine(lines, width);
 	}
 
 	handleInput(data: string): void {
@@ -202,7 +191,7 @@ export class SettingsList implements Component {
 
 		// Main list input handling
 		const kb = getKeybindings();
-		const displayItems = this.searchEnabled ? this.filteredItems : this.items;
+		const displayItems = this.displayItems;
 		const hasActiveSearchQuery = Boolean(
 			this.searchEnabled && this.searchInput && this.searchInput.getValue().length > 0,
 		);
@@ -227,7 +216,7 @@ export class SettingsList implements Component {
 	}
 
 	private activateItem(): void {
-		const item = this.searchEnabled ? this.filteredItems[this.selectedIndex] : this.items[this.selectedIndex];
+		const item = this.displayItems[this.selectedIndex];
 		if (!item) return;
 
 		if (item.submenu) {
@@ -264,8 +253,12 @@ export class SettingsList implements Component {
 		this.selectedIndex = 0;
 	}
 
-	private addHintLine(lines: string[], width: number): void {
-		lines.push("");
-		lines.push(truncateToWidth(this.theme.hint(`  ${libraryText().settingsHint(this.searchEnabled)}`), width));
+	private hintLine(text: string, width: number): string {
+		return truncateToWidth(this.theme.hint(`  ${text}`), width);
+	}
+
+	private addHintLine(lines: string[], width: number): string[] {
+		lines.push("", this.hintLine(libraryText().settingsHint(this.searchEnabled), width));
+		return lines;
 	}
 }

@@ -8,7 +8,7 @@ import { routineBotOccurrenceRef } from "../routines/routine-bot-reference.ts";
 import type { ChannelJournal, ChannelJournalState, ChannelOwnerConversation } from "./channel-journal.ts";
 import { DAY_MS, digest, MAX_OWNER_CONVERSATIONS } from "./channel-journal.ts";
 import type { ResolvedChannelPolicy } from "./channel-policy.ts";
-import { type ExpectedChannelHolder, matchesHolder, schedulePendingFenceClear } from "./control-fence-store.ts";
+import { type ExpectedChannelHolder, matchesHolder, registerPendingCleanup } from "./control-fence-store.ts";
 import { policyFingerprint } from "./owner-channel.ts";
 import {
 	MAX_PHONE_TASK_COMMANDS,
@@ -147,23 +147,6 @@ function admitTaskControl(
 
 const pendingTaskClaimCleanups = new Map<string, () => boolean>();
 
-function registerPendingTaskClaimCleanup(key: string, cleanup: () => boolean): void {
-	pendingTaskClaimCleanups.set(key, cleanup);
-	schedulePendingFenceClear(`task-claim:${key}`, () => {
-		const fn = pendingTaskClaimCleanups.get(key);
-		if (!fn) return true;
-		try {
-			if (fn()) {
-				pendingTaskClaimCleanups.delete(key);
-				return true;
-			}
-		} catch {
-			/* Keep registered for bounded backoff retry or next drainTaskControls flush. */
-		}
-		return false;
-	});
-}
-
 function flushPendingTaskClaimCleanups(journalPath: string): void {
 	const prefix = `${journalPath}\0`;
 	for (const [key, cleanup] of [...pendingTaskClaimCleanups.entries()]) {
@@ -294,7 +277,7 @@ export async function drainTaskControls(
 			try {
 				runReleaseOwnClaim();
 			} catch {
-				registerPendingTaskClaimCleanup(cleanupKey, runReleaseOwnClaim);
+				registerPendingCleanup(pendingTaskClaimCleanups, "task-claim", cleanupKey, runReleaseOwnClaim);
 			}
 		};
 		let text: string | undefined;
@@ -470,7 +453,9 @@ export async function drainTaskControls(
 			try {
 				runTerminalCleanup(true, true);
 			} catch {
-				registerPendingTaskClaimCleanup(cleanupKey, () => runTerminalCleanup(false, true));
+				registerPendingCleanup(pendingTaskClaimCleanups, "task-claim", cleanupKey, () =>
+					runTerminalCleanup(false, true),
+				);
 			}
 			throw error;
 		}
@@ -482,7 +467,7 @@ export async function drainTaskControls(
 		try {
 			committed = runTerminalCleanup(true);
 		} catch {
-			registerPendingTaskClaimCleanup(cleanupKey, () => runTerminalCleanup(false));
+			registerPendingCleanup(pendingTaskClaimCleanups, "task-claim", cleanupKey, () => runTerminalCleanup(false));
 			break;
 		}
 		if (!committed) break;

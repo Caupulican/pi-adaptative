@@ -23,7 +23,7 @@ import {
 import { captionRows, wordsLeft } from "./scene.mjs";
 import { slotsBody, slotsLive } from "./slots.mjs";
 import { stateAt } from "./state.mjs";
-import { alphaOf, circleEl, lineEl, pathEl, rectEl, strokeOf, words } from "./svg.mjs";
+import { alphaOf, circleEl, lineEl, pathEl, pointRing, rectEl, strokeOf, words } from "./svg.mjs";
 import { mixHex } from "./theme.mjs";
 import { trialBody, trialLive } from "./trial.mjs";
 
@@ -58,8 +58,7 @@ function pin(scene, at, colour) {
 }
 
 /** The pins an item is passing through now: the one it came in by, then the one it leaves by. */
-function litPins(scene, stay) {
-	const colour = toneOf(scene, stay.tone);
+function litPins(scene, stay, colour) {
 	let out = "";
 	if (stay.since < HOP_SECONDS * 1.5) out += pin(scene, stay.enter, colour);
 	if (stay.exit && stay.left < HOP_SECONDS * 1.5) out += pin(scene, stay.exit, colour);
@@ -161,7 +160,7 @@ function nodeBody(scene, node, round) {
 			break;
 		case "worker":
 			out += rectEl(shape.box, STATION_RADIUS * u, stroke);
-			out += lineEl(shape.box.x + 2 * u, shape.box.y + shape.box.h - 1.5 * u, shape.box.x + shape.box.w - 2 * u, shape.box.y + shape.box.h - 1.5 * u, faint);
+			out += lineEl(shape.rail.left, shape.rail.base, shape.rail.right, shape.rail.base, faint);
 			break;
 		case "trial":
 			out += trialBody(scene, node, stroke, faint, STATION_RADIUS * u);
@@ -173,7 +172,7 @@ function nodeBody(scene, node, round) {
 			out += batchBody(scene, node, stroke);
 			break;
 		case "slots":
-			out += slotsBody(scene, node, stroke);
+			out += slotsBody(scene, node, stroke, round);
 			break;
 		case "sweep":
 			out += rectEl(shape.box, STATION_RADIUS * u, stroke) + lineEl(shape.track.x1, shape.track.y, shape.track.x2, shape.track.y, faint);
@@ -333,23 +332,25 @@ function sourcePulses(scene, node, state) {
 	return out;
 }
 
+function stayProgress(scene, stay, colour, left, y, width) {
+	const stroke = strokeOf(colour, scene.unit * 0.3, 'stroke-linecap="round"');
+	return lineEl(left, y, left + width * stay.progress, y, stroke) + litPins(scene, stay, colour);
+}
+
 function queueStays(scene, node, stays) {
 	const u = scene.unit;
 	let out = "";
 	for (const stay of stays) {
 		const slot = node.shape.slots[stay.slot];
 		const colour = toneOf(scene, stay.tone);
-		const y = slot.y + slot.h - 0.5 * u;
-		const left = slot.x + 0.9 * u;
 		out += rectEl(slot, CHIP_RADIUS * u, `${strokeOf(colour, u * 0.16)} opacity="0.7"`);
-		out += lineEl(left, y, left + (slot.w - 1.8 * u) * stay.progress, y, strokeOf(colour, u * 0.3, 'stroke-linecap="round"'));
-		out += litPins(scene, stay);
+		out += stayProgress(scene, stay, colour, slot.x + 0.9 * u, slot.y + slot.h - 0.5 * u, slot.w - 1.8 * u);
 	}
 	return out;
 }
 
 /** The outline of a station while it holds an item: a soft glow and its edge in the item's colour, settling in. */
-function heldOutline(scene, box, colour, settle, failed) {
+function heldOutline(scene, box, colour, { settle, failed }) {
 	const u = scene.unit;
 	return (
 		rectEl(box, STATION_RADIUS * u, `${strokeOf(colour, u * 0.5)} opacity="${alphaOf(settle * 0.35)}" filter="url(#flow-glow)"`) +
@@ -357,49 +358,45 @@ function heldOutline(scene, box, colour, settle, failed) {
 	);
 }
 
+function bottomCaption(node, u) {
+	const { y, h } = node.shape.box;
+	return { x: wordsLeft(node, "bottom", u), y: y + h + 2.5 * u };
+}
+
 /** A trial: the frame of a station that holds an item, its rack through `trial.mjs`, and its progress on the rack's line. */
 function trialEl(scene, node, stay, view) {
 	const u = scene.unit;
 	const { shape } = node;
-	const caption = { x: wordsLeft(node, "bottom", u), y: shape.box.y + shape.box.h + 2.5 * u };
+	const caption = bottomCaption(node, u);
 	if (!stay) return trialLive(scene, node, view, scene.theme.line, caption);
 	const colour = toneOf(scene, stay.tone);
-	let out = heldOutline(scene, shape.box, colour, Math.min(1, stay.since / 0.25), stay.failed);
+	let out = heldOutline(scene, shape.box, colour, stay);
 	out += trialLive(scene, node, { ...view, phases: stay.phases }, colour, caption);
-	const reach = shape.line.x1 + (shape.line.x2 - shape.line.x1) * stay.progress;
-	out += lineEl(shape.line.x1, shape.base, reach, shape.base, strokeOf(colour, u * 0.3, 'stroke-linecap="round"'));
-	return out + litPins(scene, stay);
+	return out + stayProgress(scene, stay, colour, shape.line.x1, shape.base, shape.line.x2 - shape.line.x1);
 }
 
 function batchEl(scene, node, stay, view) {
-	const u = scene.unit;
-	const { shape } = node;
-	const caption = { x: wordsLeft(node, "bottom", u), y: shape.box.y + shape.box.h + 2.5 * u };
 	const wireAlpha = tierStyle(scene, node.tier).alpha * 0.48;
-	if (!stay) return batchLive(scene, node, view, scene.theme.line, caption, wireAlpha);
-	const colour = toneOf(scene, stay.tone);
-	return batchLive(scene, node, view, colour, caption, wireAlpha) + litPins(scene, stay);
+	const colour = stay ? toneOf(scene, stay.tone) : scene.theme.line;
+	const out = batchLive(scene, node, view, colour, bottomCaption(node, scene.unit), wireAlpha);
+	return stay ? out + litPins(scene, stay, colour) : out;
 }
 
 function workerEl(scene, node, stay, round) {
 	const u = scene.unit;
 	const { theme } = scene;
-	const { box } = node.shape;
-	const rail = { left: box.x + 2 * u, right: box.x + box.w - 2 * u, top: box.y + 1.5 * u, base: box.y + box.h - 1.5 * u };
-	const parts = { u, box, bench: node.shape.bench, rail, quiet: theme.line };
+	const { box, bench, rail } = node.shape;
+	const parts = { u, box, bench, rail, quiet: theme.line };
 	// At rest the mechanism waits in the quiet line colour, as faint as its tier.
 	if (!stay) return `<g opacity="${tierStyle(scene, node.tier).alpha}">${drawMechanism(node.mechanism, parts)}</g>`;
 	const colour = toneOf(scene, stay.tone);
-	const settle = Math.min(1, stay.since / 0.25);
-	let out = heldOutline(scene, box, colour, settle, stay.failed);
+	let out = heldOutline(scene, box, colour, stay);
 	out += drawMechanism(node.mechanism, { ...parts, colour, since: stay.since, progress: stay.progress, failed: stay.failed });
 	if (!stay.failed) out += activityMarks({ u, box, colour, since: stay.since });
-	out += lineEl(rail.left, rail.base, rail.left + (rail.right - rail.left) * stay.progress, rail.base, strokeOf(colour, u * 0.3, 'stroke-linecap="round"'));
-	out += litPins(scene, stay);
+	out += stayProgress(scene, stay, colour, rail.left, rail.base, rail.right - rail.left);
 	const size = TEXT_SIZE * u;
-	const x = wordsLeft(node, "bottom", u);
-	const first = box.y + box.h + 2.5 * u;
-	if (stay.lane) out += words(scene, x, first, size, [{ text: roundText(stay.lane, round, scene.vars), fill: toneOf(scene, stay.laneTone) }], "start", settle);
+	const { x, y: first } = bottomCaption(node, u);
+	if (stay.lane) out += words(scene, x, first, size, [{ text: roundText(stay.lane, round, scene.vars), fill: toneOf(scene, stay.laneTone) }], "start", stay.settle);
 	// One phase rolls out before the next rolls in, so two sets of words never sit on each other.
 	const row = first + SUB_STEP * u;
 	const leaving = stay.before ? Math.max(0, 1 - stay.blend * 2) : 0;
@@ -447,7 +444,7 @@ function railEl(scene, node, rail, round) {
 	if (rail.ring !== undefined) {
 		const x = shape.first.x - 0.5 * (1 - rail.slide) * shape.pitch;
 		const ring = rail.newest.result === "fail" ? theme.fail : rail.newest.result === "ok" ? theme.ok : theme.text;
-		out += circleEl(x, shape.first.y, radius + (0.5 + 1.6 * rail.ring) * u, `${strokeOf(ring, u * 0.16)} opacity="${alphaOf((1 - rail.ring) * 0.9)}"`);
+		out += pointRing(x, shape.first.y, u, ring, rail.ring, 0.5, radius);
 	}
 	return out;
 }
@@ -482,6 +479,14 @@ function chainEl(scene, node, pass, round) {
 	return out;
 }
 
+function trailEl({ path, from, to }, pieces, stroke, opacity) {
+	const span = (to - from) / pieces;
+	let out = "";
+	for (let piece = 0; piece < pieces; piece++)
+		out += pathEl(pieceOf(path, from + piece * span, from + (piece + 1) * span), `${stroke} opacity="${alphaOf(((piece + 1) / pieces) * opacity)}"`);
+	return out;
+}
+
 function itemEl(scene, item, round) {
 	const u = scene.unit;
 	const { theme } = scene;
@@ -490,12 +495,7 @@ function itemEl(scene, item, round) {
 	const h = 1.75 * u;
 	let out = "";
 	if (item.wire) out += pathEl(item.wire.path.d, `${strokeOf(colour, u * 0.16)} opacity="${alphaOf(0.3 * item.pace)}"`);
-	if (item.trail) {
-		const pieces = 5;
-		const span = (item.trail.to - item.trail.from) / pieces;
-		for (let piece = 0; piece < pieces; piece++)
-			out += pathEl(pieceOf(item.trail.path, item.trail.from + piece * span, item.trail.from + (piece + 1) * span), `${strokeOf(colour, h * 0.7)} opacity="${alphaOf(((piece + 1) / pieces) * 0.38)}"`);
-	}
+	if (item.trail) out += trailEl(item.trail, 5, strokeOf(colour, h * 0.7), 0.38);
 	const body = { x: -w / 2, y: -h / 2, w, h };
 	// Upright on a level wire and turned with the wire elsewhere; a wire travelled leftwards keeps the item upright too.
 	const turn = Math.abs(item.angle) > 90 ? item.angle - Math.sign(item.angle) * 180 : item.angle;
@@ -514,13 +514,7 @@ function itemEl(scene, item, round) {
 function beadEl(scene, bead) {
 	const u = scene.unit;
 	const colour = scene.theme.ok;
-	let out = "";
-	if (bead.trail) {
-		const pieces = 4;
-		const span = (bead.trail.to - bead.trail.from) / pieces;
-		for (let piece = 0; piece < pieces; piece++)
-			out += pathEl(pieceOf(bead.trail.path, bead.trail.from + piece * span, bead.trail.from + (piece + 1) * span), `${strokeOf(colour, 0.7 * u)} opacity="${alphaOf(((piece + 1) / pieces) * 0.4)}"`);
-	}
+	let out = bead.trail ? trailEl(bead.trail, 4, strokeOf(colour, 0.7 * u), 0.4) : "";
 	out += circleEl(bead.x, bead.y, 0.55 * u, `fill="${colour}" opacity="0.55" filter="url(#flow-glow)"`);
 	return out + circleEl(bead.x, bead.y, 0.45 * u, `fill="${colour}"`);
 }

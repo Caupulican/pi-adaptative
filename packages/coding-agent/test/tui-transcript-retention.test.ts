@@ -1,13 +1,20 @@
+import { stripVTControlCharacters } from "node:util";
 import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
-import { Container, Text } from "@caupulican/pi-tui";
-import { beforeAll, expect, it } from "vitest";
+import { Box, Container, Text, type TUI } from "@caupulican/pi-tui";
+import { beforeAll, expect, it, vi } from "vitest";
+import { interfaceLanguage, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
+import { TargetChatViewRegistry } from "../src/modes/interactive/bot-team-chat-target-view.ts";
+import { ActionTranscriptComponent } from "../src/modes/interactive/components/action-transcript.ts";
 import { ActiveToolCallRegistry } from "../src/modes/interactive/components/active-tool-call-registry.ts";
+import { BranchSummaryMessageComponent } from "../src/modes/interactive/components/branch-summary-message.ts";
+import { CompactionSummaryMessageComponent } from "../src/modes/interactive/components/compaction-summary-message.ts";
 import {
 	ConversationSnapshotBuilder,
 	ConversationWindow,
 } from "../src/modes/interactive/components/conversation-window.ts";
-import { ToolExecutionState } from "../src/modes/interactive/components/tool-execution.ts";
+import { ToolExecutionComponent, ToolExecutionState } from "../src/modes/interactive/components/tool-execution.ts";
 import {
 	messagesForTuiHistoryReload,
 	TUI_HISTORY_RELOAD_MAX_LINES,
@@ -22,6 +29,39 @@ import { initTheme } from "../src/presentation/theme/theme.ts";
 
 beforeAll(() => initTheme("dark"));
 
+it("applies image settings once to a pending action and agrees with the stored width", async () => {
+	const settings = SettingsManager.inMemory();
+	const registry = new TargetChatViewRegistry();
+	const view = registry.getOrCreate("bot:pending");
+	const tool = new ToolExecutionComponent(
+		"fixture",
+		"call",
+		{},
+		{ deferResultUntilExpanded: true },
+		undefined,
+		{ requestRender: vi.fn() } as unknown as TUI,
+		process.cwd(),
+	);
+	view.container.addChild(new ActionTranscriptComponent([tool]));
+	view.pendingToolCalls.set("call", tool);
+	const initial = tool.actionRevision;
+	tool.setImageWidthCells(settings.getImageWidthCells());
+	expect(tool.actionRevision).toBe(initial);
+	const show = vi.spyOn(tool, "setShowImages");
+	const width = vi.spyOn(tool, "setImageWidthCells");
+	registry.syncTranscriptDisplay({ showImages: false, imageWidthCells: 0.75 });
+	expect(show).toHaveBeenCalledExactlyOnceWith(false);
+	expect(width).toHaveBeenCalledExactlyOnceWith(0.75);
+	const updated = tool.actionRevision;
+	expect(updated).toBeGreaterThan(initial);
+	settings.setImageWidthCells(0.75);
+	await settings.flush();
+	expect(settings.getGlobalSettings().terminal?.imageWidthCells).toBe(1);
+	tool.setImageWidthCells(settings.getImageWidthCells());
+	expect(tool.actionRevision).toBe(updated);
+	expect(view.pendingToolCalls.get("call")).toBe(tool);
+});
+
 function retentionFor(root: Container, streaming?: Text): LiveTranscriptRetention {
 	return new LiveTranscriptRetention({
 		root,
@@ -31,18 +71,59 @@ function retentionFor(root: Container, streaming?: Text): LiveTranscriptRetentio
 	});
 }
 
-it("checks child changes in a plain Container before reusing a conversation frame", () => {
-	const root = new Container();
-	const nested = new Container();
-	const text = new Text("old", 0, 0);
-	nested.addChild(text);
-	root.addChild(nested);
-	const source = new ConversationSnapshotBuilder({ getRoot: () => root, getActive: () => root });
-	const viewport = new ConversationWindow(() => source.getSnapshot());
+it.each([new Container(), new Box(0, 0)])(
+	"checks aggregate child changes before reusing a conversation frame %#",
+	(nested) => {
+		const root = new Container();
+		const text = new Text("old", 0, 0);
+		nested.addChild(text);
+		root.addChild(nested);
+		const source = new ConversationSnapshotBuilder({ getRoot: () => root, getActive: () => root });
+		const viewport = new ConversationWindow(() => source.getSnapshot());
 
-	expect(viewport.render(12, 1)[0]).toContain("old");
-	text.setText("new");
-	expect(viewport.render(12, 1)[0]).toContain("new");
+		expect(viewport.render(12, 1)[0]).toContain("old");
+		text.setText("new");
+		expect(viewport.render(12, 1)[0]).toContain("new");
+	},
+);
+
+it("refreshes both expanded summary titles in a cached frame when the language changes", async () => {
+	const language = interfaceLanguage();
+	try {
+		await setInterfaceLanguage("en");
+		const root = new Container();
+		const branch = new BranchSummaryMessageComponent({
+			role: "branchSummary",
+			fromId: "from",
+			summary: "first",
+			timestamp: 1,
+		});
+		const compact = new CompactionSummaryMessageComponent({
+			role: "compactionSummary",
+			tokensBefore: 30,
+			summary: "second",
+			timestamp: 2,
+		});
+		for (const summary of [branch, compact]) {
+			summary.setExpanded(true);
+			root.addChild(summary);
+		}
+		const source = new ConversationSnapshotBuilder({ getRoot: () => root, getActive: () => root });
+		const viewport = new ConversationWindow(() => source.getSnapshot());
+		const read = () => stripVTControlCharacters(viewport.render(90, 24).join("\n"));
+		const before = read();
+		expect(before).toContain("Branch Summary");
+		expect(before).toContain("Compacted from 30 tokens");
+		await setInterfaceLanguage("pt-BR");
+		root.invalidate();
+		const after = read();
+		expect(after).toContain("Resumo do branch");
+		expect(after).toContain("Compactado a partir de 30 tokens");
+		expect(after).toContain("first");
+		expect(after).toContain("second");
+	} finally {
+		await setInterfaceLanguage(language);
+	}
 });
 
 it("appends the first root status after construction and reset", () => {

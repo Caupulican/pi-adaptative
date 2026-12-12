@@ -26,12 +26,12 @@ import {
 	DurableTaskRuntimeError,
 	type TaskRuntimeProjection,
 	terminalAttemptStatus,
+	terminalTaskStatus,
 } from "./task-runtime-state.ts";
 import { attemptAwaitsParent, taskAwaitsVerification } from "./verification-identity.ts";
 import { workerReceiptPublicationPending } from "./worker-receipt-publication.ts";
 
 const SESSION_OBJECTIVE_PREFIX = "session:";
-const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
 const CLOSED_OBJECTIVE_STATUSES: ReadonlySet<string> = new Set(["completed", "cancelled"]);
 
 /** Refuses a prune in plain words; typed `never` so callers narrow after it. */
@@ -299,7 +299,7 @@ export function retentionUnits(state: TaskRuntimeProjection): RetentionUnit[] {
 		if (objectiveId.startsWith(SESSION_OBJECTIVE_PREFIX)) {
 			for (const taskId of runtime.taskIds) {
 				const task = state.tasks[taskId];
-				if (!task || planned.has(taskId) || !TERMINAL_TASK_STATUSES.has(task.task.status)) continue;
+				if (!task || planned.has(taskId) || !terminalTaskStatus(task.task.status)) continue;
 				const attempts = task.attemptIds.map((id) => state.attempts[id]!);
 				const lastActivity = latestIso([task.task.updatedAt, ...attempts.map((attempt) => attempt.updatedAt)]);
 				units.push(
@@ -501,11 +501,7 @@ function projectionHoldOf(
 	const attempts = unit.attemptIds.map((id) => state.attempts[id]!);
 	const isObjective = unit.kind === "objective";
 	const isSession = !isObjective;
-	if (
-		tasks.some(
-			(task) => !TERMINAL_TASK_STATUSES.has(task.task.status) || taskAwaitsVerification(state, task.task.taskId),
-		)
-	)
+	if (tasks.some((task) => !terminalTaskStatus(task.task.status) || taskAwaitsVerification(state, task.task.taskId)))
 		return "unfinished_task";
 	if (
 		attempts.some(

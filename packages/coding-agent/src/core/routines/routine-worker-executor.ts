@@ -2,19 +2,21 @@ import { isDeepStrictEqual } from "node:util";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import { workerAgentMessageId } from "../delegation/worker-agent-control.ts";
-import { projectWorkerAttemptLaneRecord, selectedWorkerAttempt } from "../delegation/worker-lane-projection.ts";
+import { projectWorkerAttemptLaneRecord } from "../delegation/worker-lane-projection.ts";
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
-import type { AttemptStatus, WorkerResultContract } from "../orchestration/contracts.ts";
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
+import type { WorkerResultContract } from "../orchestration/contracts.ts";
+import {
+	type AttemptRuntimeState,
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+	type TaskRuntimeProjection,
+} from "../orchestration/task-runtime-state.ts";
 import { verificationSubjectAttempt } from "../orchestration/verification-identity.ts";
 import { isGoalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { RoutineOccurrence } from "./routine-contract.ts";
 import { routineTurnOrigin } from "./routine-parent-input.ts";
 import type { RoutineRunFacts } from "./routine-progress.ts";
 import { routineInstructions } from "./routine-run-brief.ts";
-
-/** Attempt states that can still spend: a settled run away reads only attempts past them. */
-const LIVE_ATTEMPT_STATUSES: ReadonlySet<AttemptStatus> = new Set(["queued", "leased", "running", "suspended"]);
 
 export interface RoutineWorkerRequest {
 	readonly intent: WorkerSavedIntent;
@@ -53,7 +55,7 @@ export class RoutineWorkerExecutor {
 		const snapshot = this.deps.getSnapshot();
 		const matches = this.matchingAttempts(request, snapshot);
 		if (matches.length === 0) return undefined;
-		const attempt = selectedWorkerAttempt(snapshot, matches[0]!.taskId);
+		const attempt = selectedTaskAttempt(snapshot, matches[0]!.taskId);
 		if (!attempt || !matches.some((candidate) => candidate.attemptId === attempt.attemptId))
 			throw new Error("Routine task selected an execution outside its original saved intent.");
 		const record = projectWorkerAttemptLaneRecord(snapshot, attempt.attemptId);
@@ -120,7 +122,7 @@ export class RoutineWorkerExecutor {
 			let costUsd = 0;
 			for (const attemptId of this.notificationAttemptIds(request)) {
 				const attempt = snapshot.attempts[attemptId];
-				if (!attempt?.usageAccounting || LIVE_ATTEMPT_STATUSES.has(attempt.status)) return undefined;
+				if (!attempt?.usageAccounting || NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status)) return undefined;
 				if (this.deps.isMeteredAttempt(attempt)) costUsd += attempt.usageAccounting.total.costUsd;
 			}
 			return costUsd;

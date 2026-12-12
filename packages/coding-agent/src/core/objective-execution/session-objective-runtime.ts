@@ -9,17 +9,20 @@
  * the objective System One routes.
  */
 
-import { execFileSync } from "node:child_process";
 import type { VerificationObligationView } from "../../kernel/verification-obligations.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
-import { reopenUnsupportedGoalCompletion, requirementKey } from "../goals/goal-acceptance.ts";
-import { goalExecutorScopeKey } from "../goals/goal-executor-refusal.ts";
-import { type GoalStateRevision, getGoalStateRevision } from "../goals/goal-lifecycle.ts";
+import { executorAdmissionExhausted, goalExecutorScopeKey } from "../goals/goal-executor-refusal.ts";
+import {
+	type GoalStateRevision,
+	getGoalStateRevision,
+	reopenUnsupportedGoalCompletion,
+} from "../goals/goal-lifecycle.ts";
 import { applyGoalEvent, type GoalState } from "../goals/goal-state.ts";
-import { currentGoalRequirements } from "../goals/requirement-proof.ts";
+import { currentGoalRequirements, requirementKey } from "../goals/requirement-proof.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
+import { readGitHead } from "../system-one/candidate-snapshot.ts";
 import { assertCurrentGoalObjective } from "./current-objective-execution.ts";
 import type { RepairWork } from "./objective-repair-work.ts";
 import type { ObjectiveRoute, ObjectiveTerminalResult } from "./objective-route.ts";
@@ -47,18 +50,6 @@ export function repairTaskId(repair: RepairWork): string {
 	return `repair:${repair.repair_id}`;
 }
 
-function readGitHead(cwd: string): string | undefined {
-	try {
-		return execFileSync("git", ["rev-parse", "HEAD"], {
-			cwd,
-			encoding: "utf-8",
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
-	} catch {
-		return undefined;
-	}
-}
-
 export class SessionObjectiveRuntime {
 	private readonly deps: SessionObjectiveRuntimeDeps;
 
@@ -69,27 +60,23 @@ export class SessionObjectiveRuntime {
 	/** The goal owning `objectiveId`, when the live goal is that objective. */
 	private goalFor(objectiveId: string): GoalState | undefined {
 		const goal = this.deps.getGoalState();
-		if (goal && goalObjectiveId(goal.goalId) === objectiveId) this.deps.assertGoalIdentity?.(goal);
-		return goal && goalObjectiveId(goal.goalId) === objectiveId ? goal : undefined;
+		if (!goal || goalObjectiveId(goal.goalId) !== objectiveId) return undefined;
+		this.deps.assertGoalIdentity?.(goal);
+		return goal;
 	}
 
 	/** Fold the live goal into the durable objective, then hand back the snapshot the routes read. */
 	async reconcileObjective(objectiveId: string): Promise<TaskRuntimeProjection> {
 		const goal = this.goalFor(objectiveId);
 		if (goal) {
-			// A completed goal that its trusted evidence does not support is reopened as active, with one warning, so the
-			// objective keeps working toward that evidence. A settled objective (completed or cancelled) has nothing left
-			// to complete, so the goal is left as it is.
-			const reopened = reopenUnsupportedGoalCompletion(
+			reopenUnsupportedGoalCompletion(
 				goal,
 				this.deps.runtime.getSnapshot().objectives[objectiveId]?.objective.status,
-				new Date().toISOString(),
+				this.deps,
 			);
-			if (reopened !== undefined) {
-				this.deps.saveGoalState(reopened.state, getGoalStateRevision(goal));
-				this.deps.emitWarning(reopened.warning);
-			}
-			this.deps.synchronizeGoalState(this.goalFor(objectiveId) ?? goal);
+			// A save or warning listener can replace the goal before projection.
+			const current = this.assertExecutionCurrent(objectiveId);
+			if (current) this.deps.synchronizeGoalState(current);
 		}
 		return this.deps.runtime.getSnapshot();
 	}
@@ -98,8 +85,8 @@ export class SessionObjectiveRuntime {
 		return this.deps.runtime.getSnapshot();
 	}
 
-	assertExecutionCurrent(objectiveId: string): void {
-		assertCurrentGoalObjective(objectiveId, this.goalFor(objectiveId) ?? this.deps.getGoalState());
+	assertExecutionCurrent(objectiveId: string): GoalState | undefined {
+		return assertCurrentGoalObjective(objectiveId, this.goalFor(objectiveId));
 	}
 
 	/** Persist the exact requested scope before returning a nonterminal admission disposition. */
@@ -108,37 +95,37 @@ export class SessionObjectiveRuntime {
 		route: ObjectiveRoute,
 		reasons: readonly string[],
 	): ObjectiveTerminalResult | undefined {
-		this.assertExecutionCurrent(objectiveId);
-		const goal = this.goalFor(objectiveId);
+		const goal = this.assertExecutionCurrent(objectiveId);
 		if (!goal) return undefined;
 		const requested = route.target_requirement_ids;
 		const open = currentGoalRequirements(goal).filter((item) => item.status === "open");
 		const scoped = requested?.length && requested.every((id) => open.some((item) => item.id === id));
 		const requirements = scoped ? open.filter((item) => requested.includes(item.id)) : [];
-		const now = new Date();
+		const ids = requirements.map((item) => item.id);
+		const observedAt = new Date();
+		const now = observedAt.toISOString();
+		const retryAt = new Date(observedAt.getTime() + 60_000).toISOString();
 		let basis = goal;
 		for (const item of requirements) {
 			if (goal.requirements.find((requirement) => requirement.id === item.id)?.status === "satisfied") {
-				basis = applyGoalEvent(basis, { type: "reopen_requirement", id: item.id, now: now.toISOString() });
+				basis = applyGoalEvent(basis, { type: "reopen_requirement", id: item.id, now });
 			}
 		}
 		const next = applyGoalEvent(basis, {
 			type: "executor_refused",
 			...(requirements.length === 0 ? { scopeKey: goalExecutorScopeKey(goal) } : {}),
-			ids: requirements.map((item) => item.id),
+			ids,
 			definitions: requirements.map(requirementKey),
 			reason: reasons.join(", ").slice(0, 500),
-			retryAt: new Date(now.getTime() + 60_000).toISOString(),
-			now: now.toISOString(),
+			retryAt,
+			now,
 		});
 		this.deps.saveGoalState(next, getGoalStateRevision(goal));
 		const exhausted =
 			next.status === "blocked" ||
-			requirements.some(
-				(item) => next.requirements.find((entry) => entry.id === item.id)?.executorRefusal?.attempts === 3,
-			);
+			next.requirements.some((item) => ids.includes(item.id) && executorAdmissionExhausted(item));
 		this.deps.emitWarning(
-			`The requested executor declined ${requirements.map((item) => item.id).join(", ") || objectiveId}. ${exhausted ? "Three admissions were refused. This scope now needs an executor or requirement change." : `This scope is eligible for another admission after ${new Date(now.getTime() + 60_000).toISOString()}.`}`,
+			`The requested executor declined ${ids.join(", ") || objectiveId}. ${exhausted ? "Three admissions were refused. This scope now needs an executor or requirement change." : `This scope is eligible for another admission after ${retryAt}.`}`,
 		);
 		return {
 			status: "executor_unavailable",

@@ -21,6 +21,12 @@ export const SUB_STEP = 2.25;
 /** How long an item takes to move between a station's port and its inside. */
 export const HOP_SECONDS = 0.22;
 
+/** The newest point on a rail or series keeps a ring until its fade finishes. */
+const RING_SECONDS = 1.4;
+export function ringProgress(age) {
+	return age < RING_SECONDS ? age / RING_SECONDS : undefined;
+}
+
 /** A round token in words: `{round}`, or `{round+1}`, `{round-2}` for a shift. */
 const ROUND_TOKEN = /\{round([+-]\d+)?\}/g;
 /** A named round variable in words, replaced only when the spec declared that variable in `vars`. */

@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { writeFileAtomicSync } from "../storage/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../storage/bounded-file.ts";
+import { isRelativeLabel } from "../utils/paths.ts";
+import { domainSha256 } from "../utils/sha256.ts";
 import { isPlainRecord } from "../utils/value-guards.ts";
 import type { AgentResumeContext } from "./agent-identity.ts";
 import {
@@ -18,14 +19,7 @@ import type { WorkerTranscriptIdentity } from "./worker-transcript-reference.ts"
 function stableWorkerSessionId(parentSessionId: string, logicalAgentId: string): string {
 	const normalizedAgentId = logicalAgentId.trim();
 	if (!normalizedAgentId) throw new TypeError("A logical worker agent id is required.");
-	const digest = createHash("sha256")
-		.update("pi-worker-conversation-v1")
-		.update("\0")
-		.update(parentSessionId)
-		.update("\0")
-		.update(normalizedAgentId)
-		.digest("hex")
-		.slice(0, 32);
+	const digest = domainSha256("pi-worker-conversation-v1", parentSessionId, normalizedAgentId).slice(0, 32);
 	return `worker-${digest}`;
 }
 
@@ -53,15 +47,8 @@ export function matchesWorkerTranscriptLocation(
 export function assertWorkerConversationFile(home: OrchestrationHome, sessionFile: string, sessionId: string): string {
 	const workersRoot = resolve(orchestrationSessionsDir(home));
 	const resolvedFile = resolve(sessionFile);
-	const fileRelativeToWorkersRoot = relative(workersRoot, resolvedFile);
-	if (
-		fileRelativeToWorkersRoot === "" ||
-		fileRelativeToWorkersRoot.startsWith("..") ||
-		isAbsolute(fileRelativeToWorkersRoot)
-	) {
-		throw new Error("Worker conversation session file must remain under the canonical worker sessions directory.");
-	}
-	const segments = fileRelativeToWorkersRoot.split(/[\\/]/);
+	const offset = relative(workersRoot, resolvedFile);
+	const segments = offset && isRelativeLabel(offset) ? offset.split(/[\\/]/) : [];
 	if (segments.length !== 3 || segments[1] !== "worker-conversations") {
 		throw new Error("Worker conversation session file must remain under the canonical worker sessions directory.");
 	}
@@ -181,7 +168,7 @@ function translatedPath(storage: WorkerStorageIdentity, recorded: string): strin
 	for (const former of storage.formerBundleDirs) {
 		if (recorded !== former && !recorded.startsWith(former + sep)) continue;
 		const inside = relative(former, resolve(recorded));
-		if (inside.startsWith("..") || isAbsolute(inside)) return undefined;
+		if (!isRelativeLabel(inside)) return undefined;
 		return inside === "" ? storage.bundleDir : join(storage.bundleDir, inside);
 	}
 	return undefined;

@@ -323,13 +323,14 @@ export function workerHostScope(
 	lanes: WorkerLanePlacement | undefined,
 ): WorkerHostScope {
 	const ceiling = host.workerCeiling();
-	const move = executionCwd !== undefined ? lanes?.laneOf(executionCwd, host.getCwd()) : undefined;
+	const cwd = host.getCwd();
+	const move = executionCwd !== undefined ? lanes?.laneOf(executionCwd, cwd) : undefined;
 	return {
-		deniedPaths: getPrivateLaneDeniedPaths(host.getCwd(), host.getAgentDir()),
+		deniedPaths: getPrivateLaneDeniedPaths(cwd, host.getAgentDir()),
 		...(host.workerReadRoot ? { readRoot: host.workerReadRoot() } : {}),
 		parentCeiling: move && ceiling !== "unbounded" ? ceilingInLane(ceiling, move) : ceiling,
 		...(typeof move === "function"
-			? { parentReadAnchor: move(host.getCwd()) }
+			? { parentReadAnchor: move(cwd) }
 			: move !== undefined
 				? { parentReadAnchor: null }
 				: {}),

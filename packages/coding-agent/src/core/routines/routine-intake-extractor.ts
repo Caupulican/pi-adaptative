@@ -1,15 +1,13 @@
 /** One bounded extraction request per intake pass; the intake owner grounds, judges and creates. */
+
 import type { Api, Model } from "@caupulican/pi-ai";
-import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import { StringEnum } from "@caupulican/pi-ai/typebox-helpers";
 import { Type } from "typebox";
-import type { AgentTool } from "../../kernel/types.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
-import { BoundedCompletionUsage } from "../cost/bounded-completion-usage.ts";
 import type { RequestSpendBudget } from "../cost/request-spend-budget.ts";
 import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
-import { isolatedCompletionError } from "../provider-admission/refusal.ts";
+import { runBoundedSubmissionCompletion } from "../memory/bounded-submission-completion.ts";
 import { MAX_ROUTINE_INTAKE_SOURCE_REQUESTS, MAX_ROUTINE_PROMPT_CHARS } from "./routine-contract.ts";
 import {
 	INTAKE_LIFETIMES,
@@ -101,79 +99,66 @@ export async function extractRoutineRequests(
 ): Promise<readonly (readonly ExtractedRoutineRequest[])[]> {
 	input.signal.throwIfAborted();
 	const ids = input.messages.map((_message, index) => `m${index + 1}`);
-	const usage = new BoundedCompletionUsage(
-		input.usageOwner,
-		"routine_intake",
-		input.budget,
-		MAX_EXTRACTION_TURNS,
-		input.origin,
-	);
-	const capture: { proposals?: readonly (readonly ExtractedRoutineRequest[])[] } = {};
-	const submit: AgentTool<typeof submissionParameters> = {
-		name: ROUTINE_INTAKE_SUBMISSION_TOOL_NAME,
-		label: "Submit automation requests",
-		description:
-			"Submit the automation requests of every supplied message. This ends extraction and schedules nothing.",
-		parameters: submissionParameters,
-		executionMode: "sequential",
-		execute: async (_id, params) => {
-			input.signal.throwIfAborted();
-			if (capture.proposals !== undefined) throw new Error("Automation requests were already submitted.");
-			if (params.messages.length !== ids.length || params.messages.some((entry, index) => entry.id !== ids[index]))
-				throw new Error(`Submit exactly one entry for each of ${ids.join(", ")}, in that order.`);
-			const proposals = params.messages.map((entry) =>
-				entry.requests.map((request) => ({
-					instruction: request.instruction,
-					when: request.when,
-					timing: request.timing,
-					...(request.lasts === undefined ? {} : { lasts: request.lasts }),
-				})),
-			);
-			capture.proposals = proposals;
-			return {
-				content: [{ type: "text", text: "Requests received for independent checking. Nothing was scheduled." }],
-				details: { requests: proposals.reduce((total, requests) => total + requests.length, 0) },
-				terminate: true,
-			};
+	const result = await runBoundedSubmissionCompletion({
+		systemPrompt: SYSTEM_PROMPT,
+		messages: [
+			{
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify({
+							timeZone: input.timeZone,
+							messages: input.messages.map((message, index) => ({ id: ids[index], ...message })),
+						}),
+					},
+				],
+				timestamp: Date.now(),
+			},
+		],
+		model: input.model,
+
+		maxTokens: Math.min(input.model.maxTokens, MAX_EXTRACTION_OUTPUT_TOKENS),
+		maxTurns: MAX_EXTRACTION_TURNS,
+		signal: input.signal,
+		lane: "routine_intake",
+		budget: input.budget,
+		usageOwner: input.usageOwner,
+		origin: input.origin,
+		settlement: "healthy",
+		stoppedLabel: "Routine intake extraction",
+		runIsolatedCompletion: (options) => input.runIsolatedCompletion(options),
+		submission: {
+			name: ROUTINE_INTAKE_SUBMISSION_TOOL_NAME,
+			label: "Submit automation requests",
+			description:
+				"Submit the automation requests of every supplied message. This ends extraction and schedules nothing.",
+			parameters: submissionParameters,
+			onlyCallReason: "Submit the requests as the only tool call in its message.",
+			repeatError: () => new Error("Automation requests were already submitted."),
+			accept(params) {
+				if (
+					params.messages.length !== ids.length ||
+					params.messages.some((entry, index) => entry.id !== ids[index])
+				)
+					throw new Error(`Submit exactly one entry for each of ${ids.join(", ")}, in that order.`);
+				const proposals = params.messages.map((entry) =>
+					entry.requests.map((request) => ({
+						instruction: request.instruction,
+						when: request.when,
+						timing: request.timing,
+						...(request.lasts === undefined ? {} : { lasts: request.lasts }),
+					})),
+				);
+
+				return {
+					submission: proposals,
+					text: "Requests received for independent checking. Nothing was scheduled.",
+					details: { requests: proposals.reduce((total, requests) => total + requests.length, 0) },
+				};
+			},
 		},
-	};
-	try {
-		const result = await input.runIsolatedCompletion({
-			systemPrompt: SYSTEM_PROMPT,
-			messages: [
-				{
-					role: "user",
-					content: [
-						{
-							type: "text",
-							text: JSON.stringify({
-								timeZone: input.timeZone,
-								messages: input.messages.map((message, index) => ({ id: ids[index], ...message })),
-							}),
-						},
-					],
-					timestamp: Date.now(),
-				},
-			],
-			model: input.model,
-			thinkingLevel: resolveModelThinkingLevel(input.model, "low"),
-			maxTokens: Math.min(input.model.maxTokens, MAX_EXTRACTION_OUTPUT_TOKENS),
-			maxTurns: MAX_EXTRACTION_TURNS,
-			maxRetries: 0,
-			signal: input.signal,
-			cacheRetention: "short",
-			laneKind: "routine_intake",
-			tools: [submit],
-			...usage.submissionHooks("Submit the requests as the only tool call in its message.", () =>
-				input.signal.throwIfAborted(),
-			),
-		});
-		usage.assertHealthy();
-		if (result.stopReason === "error" || result.stopReason === "aborted")
-			throw isolatedCompletionError(result, `Routine intake extraction ${result.stopReason}.`);
-		if (capture.proposals === undefined) throw new Error("Routine intake extraction ended without a submission.");
-		return capture.proposals;
-	} finally {
-		usage.release();
-	}
+	});
+	if (result.status === "no_submission") throw new Error("Routine intake extraction ended without a submission.");
+	return result.submission;
 }

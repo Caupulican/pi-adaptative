@@ -2,6 +2,7 @@
  * CodeMode `search` and `execute` tool definitions exposing the confined JS VM and in-process tool bridge.
  */
 
+import { singleLinePreview } from "@caupulican/pi-ai";
 import { Text } from "@caupulican/pi-tui";
 import { type Static, Type } from "typebox";
 import {
@@ -41,6 +42,7 @@ import {
 } from "../codemode/receipt.ts";
 import { isCodeModeSelfCompactionHandoffCall } from "../compaction/self-compaction.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { clampPositiveInteger } from "../util/bounded-value.ts";
 import type { NestedCallHost } from "./nested-tool-call.ts";
 import { renderTextComponent } from "./render-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -141,13 +143,10 @@ export interface CodeModeExecuteToolOptions {
 	readonly getCwd?: () => string;
 }
 
-function clampBound(value: number | undefined, fallback: number, min: number, max: number): number {
-	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
-	return Math.max(min, Math.min(max, Math.trunc(value)));
-}
-
 function resolveCodeModeTimeoutMs(timeoutSeconds: number | undefined): number {
-	return clampBound(timeoutSeconds, DEFAULT_CODEMODE_TIMEOUT_SECONDS, 1, MAX_CODEMODE_TIMEOUT_SECONDS) * 1000;
+	return (
+		clampPositiveInteger(timeoutSeconds, DEFAULT_CODEMODE_TIMEOUT_SECONDS, 1, MAX_CODEMODE_TIMEOUT_SECONDS) * 1000
+	);
 }
 
 function serializeValue(value: unknown): string | undefined {
@@ -199,11 +198,6 @@ function formatBoundedCodeModeOutput(body: string, summaryLine?: string): string
 		if (Buffer.byteLength(assembled, "utf8") <= MAX_OUTPUT_BYTES) return assembled;
 	}
 	return truncateHead(combined, { maxBytes: MAX_OUTPUT_BYTES, maxLines: Number.MAX_SAFE_INTEGER }).content;
-}
-
-function singleLinePreview(text: string, maxChars: number): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length <= maxChars ? flat : `${flat.slice(0, maxChars - 1)}…`;
 }
 
 function classifyExecutionFailure(error: unknown): {
@@ -388,7 +382,7 @@ export function createCodeModeExecuteToolDefinition(
 					throw new Error("Provide non-empty JavaScript code to execute.");
 				}
 				const timeoutMs = resolveCodeModeTimeoutMs(input.timeout);
-				const maxCalls = clampBound(input.maxCalls, DEFAULT_CODEMODE_MAX_CALLS, 1, MAX_CODEMODE_CALLS);
+				const maxCalls = clampPositiveInteger(input.maxCalls, DEFAULT_CODEMODE_MAX_CALLS, 1, MAX_CODEMODE_CALLS);
 				const timeout = new AbortController();
 				const grantedTools = options.getTools();
 				const host = options.getHost?.() ?? REFUSING_NESTED_HOST;

@@ -9,7 +9,9 @@ import {
 	HostEventError,
 } from "../../core/events/host-event-contract.ts";
 import { MAX_OWN_PULL_REQUESTS } from "../../core/events/host-event-kinds.ts";
+import { isPositiveSafeInteger, isRecordObject } from "../../kernel/utils/value-guards.ts";
 import type { CiCommandPort, CiRepository } from "./ci-provider.ts";
+import { readGithubJson } from "./github-actions-ci-provider.ts";
 
 /** Items per GitHub page, and the pages one endpoint reads per collection. */
 const PER_PAGE = 100;
@@ -56,18 +58,22 @@ function skippable(error: unknown): boolean {
 }
 
 function record(value: unknown): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new GithubItemError("Invalid GitHub object.");
-	return value as Record<string, unknown>;
-}
-
-function list(value: unknown): unknown[] {
-	if (!Array.isArray(value)) throw new Error("Invalid GitHub listing.");
+	if (!isRecordObject(value)) throw new GithubItemError("Invalid GitHub object.");
 	return value;
 }
 
+interface ThreadOccurrence {
+	kind: GithubThreadEventKind;
+	url: unknown;
+	thread: { number: number; pullRequest: boolean };
+	author: unknown;
+	at: string;
+	body?: unknown;
+	state?: GithubReviewState;
+}
+
 function positive(value: unknown): number {
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)
-		throw new GithubItemError("Invalid GitHub id.");
+	if (!isPositiveSafeInteger(value)) throw new GithubItemError("Invalid GitHub id.");
 	return value;
 }
 
@@ -79,8 +85,9 @@ function instant(value: unknown): string {
 
 /** The pull request or issue number a GitHub URL names, and whether it names a pull request. */
 function threadOf(url: unknown): { number: number; pullRequest: boolean } {
-	if (typeof url !== "string" || !URL.canParse(url)) throw new GithubItemError("Invalid GitHub URL.");
-	const match = /\/(pull|pulls|issues)\/(\d+)(?:[/#?]|$)/.exec(new URL(url).pathname);
+	const parsed = typeof url === "string" ? URL.parse(url) : null;
+	if (!parsed) throw new GithubItemError("Invalid GitHub URL.");
+	const match = /\/(pull|pulls|issues)\/(\d+)(?:[/#?]|$)/.exec(parsed.pathname);
 	if (!match) throw new GithubItemError("GitHub URL names no thread.");
 	return { number: positive(Number(match[2])), pullRequest: match[1] !== "issues" };
 }
@@ -98,19 +105,41 @@ export class GithubThreadProvider {
 		this.port = port;
 	}
 
-	private async api(repository: CiRepository, path: string, signal: AbortSignal): Promise<unknown> {
-		return JSON.parse(await this.port.run("gh", ["api", "--hostname", repository.host, path], signal));
+	private async listing(
+		repository: CiRepository,
+		endpoint: string,
+		signal: AbortSignal,
+		page?: number,
+	): Promise<unknown[]> {
+		const path = `repos/${repository.nameWithOwner}/${endpoint}${endpoint.includes("?") ? "&" : "?"}per_page=${PER_PAGE}`;
+		const items = await readGithubJson(
+			this.port,
+			repository.host,
+			page === undefined ? path : `${path}&page=${page}`,
+			signal,
+		);
+		if (!Array.isArray(items)) throw new Error("Invalid GitHub listing.");
+		return items;
 	}
 
 	/** The signed-in login: review requests and assignments are the ones naming it. */
 	private async login(repository: CiRepository, signal: AbortSignal): Promise<string> {
-		this.viewer ??= githubLogin(record(await this.api(repository, "user", signal)).login).toLowerCase();
+		this.viewer ??= githubLogin(
+			record(await readGithubJson(this.port, repository.host, "user", signal)).login,
+		).toLowerCase();
 		return this.viewer;
 	}
 
 	private async branchOf(repository: CiRepository, number: number, signal: AbortSignal): Promise<string | undefined> {
 		if (!this.branches.has(number)) {
-			const pull = record(await this.api(repository, `repos/${repository.nameWithOwner}/pulls/${number}`, signal));
+			const pull = record(
+				await readGithubJson(
+					this.port,
+					repository.host,
+					`repos/${repository.nameWithOwner}/pulls/${number}`,
+					signal,
+				),
+			);
 			const head = record(pull.head);
 			let branch: string | null = null;
 			try {
@@ -125,16 +154,8 @@ export class GithubThreadProvider {
 
 	private async event(
 		repository: CiRepository,
-		kind: GithubThreadEventKind,
-		item: {
-			id: unknown;
-			url: unknown;
-			thread: { number: number; pullRequest: boolean };
-			author: unknown;
-			at: unknown;
-			body?: unknown;
-			state?: GithubReviewState;
-		},
+		id: number,
+		item: ThreadOccurrence,
 		owned: ReadonlySet<number>,
 		signal: AbortSignal,
 	): Promise<GithubThreadEvent> {
@@ -144,8 +165,8 @@ export class GithubThreadProvider {
 			throw new GithubItemError("Invalid GitHub body.");
 		const text = typeof item.body === "string" && item.body ? item.body : undefined;
 		return createGithubThreadEvent({
-			kind,
-			githubId: positive(item.id),
+			kind: item.kind,
+			githubId: id,
 			repository: { host: repository.host, repositoryId: repository.repositoryId },
 			thread: {
 				...item.thread,
@@ -153,11 +174,41 @@ export class GithubThreadProvider {
 				...(ownedByViewer ? { ownedByViewer: true as const } : {}),
 			},
 			author: githubLogin(record(item.author).login),
-			occurredAt: instant(item.at),
+			occurredAt: item.at,
 			url: typeof item.url === "string" ? item.url : "",
-			...(kind === "review-submitted" ? { state: item.state } : {}),
+			...(item.kind === "review-submitted" ? { state: item.state } : {}),
 			...(text === undefined ? {} : { body: githubEventBody(text) }),
 		});
+	}
+
+	/** Finish a page even after reaching the cursor. Only malformed occurrences are skippable. */
+	private async collect(
+		repository: CiRepository,
+		endpoint: string,
+		signal: AbortSignal,
+		owned: ReadonlySet<number>,
+		select: (item: Record<string, unknown>, id: number) => ThreadOccurrence | "reached" | undefined,
+	) {
+		const events: GithubThreadEvent[] = [];
+		let skipped = 0;
+		for (let page = 1; page <= MAX_PAGES; page++) {
+			const items = await this.listing(repository, endpoint, signal, page);
+			let reached = items.length < PER_PAGE;
+			for (const value of items) {
+				try {
+					const item = record(value);
+					const id = positive(item.id);
+					const selected = select(item, id);
+					if (selected === "reached") reached = true;
+					else if (selected) events.push(await this.event(repository, id, selected, owned, signal));
+				} catch (error) {
+					if (!skippable(error)) throw error;
+					skipped++;
+				}
+			}
+			if (reached) return { events, skipped, truncated: false };
+		}
+		return { events, skipped, truncated: true };
 	}
 
 	/**
@@ -172,54 +223,30 @@ export class GithubThreadProvider {
 		owned: ReadonlySet<number>,
 	): Promise<GithubCollection<GithubCommentCursor>> {
 		const endpoint = kind === "review-comment" ? "pulls/comments" : "issues/comments";
-		const events: GithubThreadEvent[] = [];
 		const seen = new Set(cursor.ids);
 		let at = cursor.at;
 		let ids = [...cursor.ids];
-		let skipped = 0;
-		let truncated = false;
-		for (let page = 1; page <= MAX_PAGES; page++) {
-			const items = list(
-				await this.api(
-					repository,
-					`repos/${repository.nameWithOwner}/${endpoint}?since=${encodeURIComponent(cursor.at)}&sort=updated&direction=asc&per_page=${PER_PAGE}&page=${page}`,
-					signal,
-				),
-			);
-			for (const value of items) {
-				try {
-					const item = record(value);
-					const id = positive(item.id);
-					const created = instant(item.created_at);
-					// Edited earlier comments are listed by update time; only creation at or after the cursor is new.
-					if (created < cursor.at || (created === cursor.at && seen.has(id))) continue;
-					if (created > at) {
-						at = created;
-						ids = [];
-					}
-					if (created === at) ids.push(id);
-					seen.add(id);
-					const thread = threadOf(kind === "review-comment" ? item.pull_request_url : item.html_url);
-					// A conversation comment on a plain issue is no pull request occurrence.
-					if (!thread.pullRequest) continue;
-					events.push(
-						await this.event(
-							repository,
-							kind,
-							{ id, url: item.html_url, thread, author: item.user, at: item.created_at, body: item.body ?? "" },
-							owned,
-							signal,
-						),
-					);
-				} catch (error) {
-					if (!skippable(error)) throw error;
-					skipped++;
+		const collection = await this.collect(
+			repository,
+			`${endpoint}?since=${encodeURIComponent(cursor.at)}&sort=updated&direction=asc`,
+			signal,
+			owned,
+			(item, id) => {
+				const created = instant(item.created_at);
+				// Edited earlier comments are listed by update time. Only creation at or after the cursor is new.
+				if (created < cursor.at || (created === cursor.at && seen.has(id))) return;
+				if (created > at) {
+					at = created;
+					ids = [];
 				}
-			}
-			if (items.length < PER_PAGE) return { events, cursor: { at, ids: [...new Set(ids)] }, truncated, skipped };
-			truncated = page === MAX_PAGES;
-		}
-		return { events, cursor: { at, ids: [...new Set(ids)] }, truncated, skipped };
+				if (created === at) ids.push(id);
+				seen.add(id);
+				const thread = threadOf(kind === "review-comment" ? item.pull_request_url : item.html_url);
+				if (!thread.pullRequest) return;
+				return { kind, url: item.html_url, thread, author: item.user, at: created, body: item.body };
+			},
+		);
+		return { ...collection, cursor: { at, ids: [...new Set(ids)] } };
 	}
 
 	/**
@@ -234,49 +261,18 @@ export class GithubThreadProvider {
 		owned: ReadonlySet<number>,
 	): Promise<GithubCollection<GithubIdCursor>> {
 		const viewer = await this.login(repository, signal);
-		const events: GithubThreadEvent[] = [];
 		let afterId = cursor.afterId;
-		let skipped = 0;
-		for (let page = 1; page <= MAX_PAGES; page++) {
-			const items = list(
-				await this.api(
-					repository,
-					`repos/${repository.nameWithOwner}/issues/events?per_page=${PER_PAGE}&page=${page}`,
-					signal,
-				),
-			);
-			let reached = items.length < PER_PAGE;
-			for (const value of items) {
-				try {
-					const item = record(value);
-					const id = positive(item.id);
-					const created = instant(item.created_at);
-					if (id <= cursor.afterId || created < cursor.since) {
-						reached = true;
-						continue;
-					}
-					afterId = Math.max(afterId, id);
-					const issue = record(item.issue);
-					const thread = { number: positive(issue.number), pullRequest: issue.pull_request !== undefined };
-					const kind = this.issueEventKind(item, thread.pullRequest, viewer);
-					if (!kind) continue;
-					events.push(
-						await this.event(
-							repository,
-							kind,
-							{ id, url: issue.html_url, thread, author: item.actor, at: item.created_at },
-							owned,
-							signal,
-						),
-					);
-				} catch (error) {
-					if (!skippable(error)) throw error;
-					skipped++;
-				}
-			}
-			if (reached) return { events, cursor: { afterId, since: cursor.since }, truncated: false, skipped };
-		}
-		return { events, cursor: { afterId, since: cursor.since }, truncated: true, skipped };
+		const collection = await this.collect(repository, "issues/events", signal, owned, (item, id) => {
+			const created = instant(item.created_at);
+			if (id <= cursor.afterId || created < cursor.since) return "reached";
+			afterId = Math.max(afterId, id);
+			const issue = record(item.issue);
+			const thread = { number: positive(issue.number), pullRequest: issue.pull_request !== undefined };
+			const kind = this.issueEventKind(item, thread.pullRequest, viewer);
+			if (!kind) return;
+			return { kind, url: issue.html_url, thread, author: item.actor, at: created };
+		});
+		return { ...collection, cursor: { afterId, since: cursor.since } };
 	}
 
 	private issueEventKind(
@@ -305,64 +301,33 @@ export class GithubThreadProvider {
 		signal: AbortSignal,
 		owned: ReadonlySet<number>,
 	): Promise<GithubCollection<GithubIdCursor>> {
-		const events: GithubThreadEvent[] = [];
 		let afterId = cursor.afterId;
-		let skipped = 0;
-		for (let page = 1; page <= MAX_PAGES; page++) {
-			const items = list(
-				await this.api(
-					repository,
-					`repos/${repository.nameWithOwner}/pulls/${pullRequest}/reviews?per_page=${PER_PAGE}&page=${page}`,
-					signal,
-				),
-			);
-			for (const value of items) {
-				try {
-					const item = record(value);
-					const id = positive(item.id);
-					const state = typeof item.state === "string" ? REVIEW_STATES[item.state] : undefined;
-					if (id <= cursor.afterId || !state || item.submitted_at === undefined || item.submitted_at === null)
-						continue;
-					const submitted = instant(item.submitted_at);
-					afterId = Math.max(afterId, id);
-					if (submitted < cursor.since) continue;
-					events.push(
-						await this.event(
-							repository,
-							"review-submitted",
-							{
-								id,
-								url: item.html_url,
-								thread: { number: pullRequest, pullRequest: true },
-								author: item.user,
-								at: item.submitted_at,
-								body: item.body ?? "",
-								state,
-							},
-							owned,
-							signal,
-						),
-					);
-				} catch (error) {
-					if (!skippable(error)) throw error;
-					skipped++;
-				}
-			}
-			if (items.length < PER_PAGE)
-				return { events, cursor: { afterId, since: cursor.since }, truncated: false, skipped };
-		}
-		return { events, cursor: { afterId, since: cursor.since }, truncated: true, skipped };
+		const collection = await this.collect(repository, `pulls/${pullRequest}/reviews`, signal, owned, (item, id) => {
+			const state = typeof item.state === "string" ? REVIEW_STATES[item.state] : undefined;
+			if (id <= cursor.afterId || !state || item.submitted_at === undefined || item.submitted_at === null) return;
+			const submitted = instant(item.submitted_at);
+			afterId = Math.max(afterId, id);
+			if (submitted < cursor.since) return;
+			return {
+				kind: "review-submitted",
+				url: item.html_url,
+				thread: { number: pullRequest, pullRequest: true },
+				author: item.user,
+				at: submitted,
+				body: item.body,
+				state,
+			};
+		});
+		return { ...collection, cursor: { afterId, since: cursor.since } };
 	}
 
 	/** Pull requests, open or closed, whose head is `branch` in this repository. */
 	async pullRequestsOf(repository: CiRepository, branch: string, signal: AbortSignal): Promise<number[]> {
 		const owner = repository.nameWithOwner.split("/")[0]!;
-		const items = list(
-			await this.api(
-				repository,
-				`repos/${repository.nameWithOwner}/pulls?head=${encodeURIComponent(`${owner}:${branch}`)}&state=all&per_page=${PER_PAGE}`,
-				signal,
-			),
+		const items = await this.listing(
+			repository,
+			`pulls?head=${encodeURIComponent(`${owner}:${branch}`)}&state=all`,
+			signal,
 		);
 		return items.flatMap((value) => {
 			try {
@@ -384,13 +349,7 @@ export class GithubThreadProvider {
 		signal: AbortSignal,
 	): Promise<{ readonly numbers: ReadonlySet<number>; readonly bounded: boolean }> {
 		const viewer = await this.login(repository, signal);
-		const items = list(
-			await this.api(
-				repository,
-				`repos/${repository.nameWithOwner}/pulls?state=all&sort=updated&direction=desc&per_page=${PER_PAGE}`,
-				signal,
-			),
-		);
+		const items = await this.listing(repository, "pulls?state=all&sort=updated&direction=desc", signal);
 		const numbers: number[] = [];
 		for (const value of items) {
 			try {

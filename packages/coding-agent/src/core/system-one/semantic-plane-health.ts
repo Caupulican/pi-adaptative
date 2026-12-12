@@ -383,6 +383,13 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		return { resolved: true };
 	}
 
+	private trimRecent(records: SemanticEvaluationRecord[], doubts: SemanticDoubtTracker): void {
+		while (records.length > MAX_RECENT_EVALUATIONS) {
+			const removed = records.shift();
+			if (removed) doubts.forgetRecent(removed.evaluationId);
+		}
+	}
+
 	private refreshSession(): void {
 		const sink = this.durable?.();
 		const sessionId = this.getSessionId?.() ?? sink?.sessionId;
@@ -413,10 +420,7 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 					lastOutcome = record;
 				if (!recent.some((item) => item.evaluationId === record.evaluationId)) recent.push(record);
 				recent.sort((left, right) => left.endedAt - right.endedAt || left.startedAt - right.startedAt);
-				if (recent.length > MAX_RECENT_EVALUATIONS) {
-					const removed = recent.shift();
-					if (removed) restored.forgetRecent(removed.evaluationId);
-				}
+				this.trimRecent(recent, restored);
 			}
 			for (const decision of sink.readDoubtDecisions?.() ?? []) restored.resolveCurrent(decision);
 			this.doubts = restored;
@@ -498,10 +502,7 @@ export class SemanticPlaneHealthRecorder implements SemanticEvaluationObserver, 
 		const current = this.evaluationSessions.get(record.evaluationId) === this.sessionId;
 		if (current) {
 			this.recent.push(record);
-			while (this.recent.length > MAX_RECENT_EVALUATIONS) {
-				const removed = this.recent.shift();
-				if (removed) this.doubts.forgetRecent(removed.evaluationId);
-			}
+			this.trimRecent(this.recent, this.doubts);
 		}
 		this.toDurable((sink) => sink.settle(record), this.evaluationSinks.get(record.evaluationId));
 		this.evaluationSessions.delete(record.evaluationId);

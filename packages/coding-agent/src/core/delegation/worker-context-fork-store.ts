@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import { unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { AssistantMessage, TextContent, Usage, UserMessage } from "@caupulican/pi-ai";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { type OrchestrationHome, workerContextForkFile, workerContextForksDir } from "../agent-paths.ts";
 import {
 	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
@@ -25,7 +25,7 @@ import {
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { requireBoundedTrimmedText } from "../util/bounded-value.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeFinite, isNonNegativeSafeInteger, isPlainRecord, isRecordObject } from "../util/value-guards.ts";
 import {
 	parseSanitizedContextForkMode,
 	type SanitizedContextForkMessage,
@@ -154,18 +154,6 @@ class DurableWorkerContextForkReferenceIndex {
 	}
 }
 
-interface PersistedWorkerContextFork {
-	schemaVersion: 1;
-	parentSessionId: string;
-	logicalAgentId: string;
-	identityDigest: string;
-	contentDigest: string;
-	messageCount: number;
-	messageBytes: number;
-	declaration?: WorkerContextForkDeclaration;
-	messages: SanitizedContextForkMessage[];
-}
-
 /** Text blocks counted against one ceiling. A declared birth counts its view and its history separately. */
 interface TextBlockCounter {
 	count: number;
@@ -188,13 +176,12 @@ function exactObject(
 	label: string,
 	optionalKeys: readonly string[] = [],
 ): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`${label} must be an object.`);
-	const record = value as Record<string, unknown>;
+	if (!isRecordObject(value)) throw new TypeError(`${label} must be an object.`);
 	const allowed = (key: string) => keys.includes(key) || optionalKeys.includes(key);
-	if (Object.keys(record).some((key) => !allowed(key)) || keys.some((key) => !Object.hasOwn(record, key))) {
+	if (Object.keys(value).some((key) => !allowed(key)) || keys.some((key) => !Object.hasOwn(value, key))) {
 		throw new TypeError(`${label} has an unsupported shape.`);
 	}
-	return record;
+	return value;
 }
 
 /** Identifier-like fields: short protocol names bounded in characters. */
@@ -214,14 +201,14 @@ function boundedText(value: unknown, maximumBytes: number, label: string): strin
 }
 
 function safeTimestamp(value: unknown, label: string): number {
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+	if (!isNonNegativeSafeInteger(value)) {
 		throw new TypeError(`${label} must be a non-negative safe integer.`);
 	}
 	return value;
 }
 
 function nonNegativeFinite(value: unknown, label: string): number {
-	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+	if (!isNonNegativeFinite(value)) {
 		throw new TypeError(`${label} must be a non-negative finite number.`);
 	}
 	return value;
@@ -315,7 +302,7 @@ function normalizeMessageSequence(
 	const messages: SanitizedContextForkMessage[] = [];
 	let hasUser = false;
 	for (const candidate of candidates) {
-		if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+		if (!isRecordObject(candidate)) {
 			throw new TypeError("Worker context fork message must be an object.");
 		}
 		const role = Object.getOwnPropertyDescriptor(candidate, "role");
@@ -430,18 +417,14 @@ function normalizeMessages(value: unknown, declaration?: WorkerContextForkDeclar
 	return { messages, serialized, byteLength };
 }
 
-function sha256(domain: string, value: string): string {
-	return createHash("sha256").update(domain).update("\0").update(value).digest("hex");
-}
-
 function identityDigest(parentSessionId: string, logicalAgentId: string): string {
-	return sha256("pi-worker-context-fork-identity-v1", `${parentSessionId}\0${logicalAgentId}`);
+	return domainSha256("pi-worker-context-fork-identity-v1", parentSessionId, logicalAgentId);
 }
 
 /** Declared births digest their declaration with their messages; legacy births keep the messages-only domain. */
 function contentDigest(serializedMessages: string, declaration?: WorkerContextForkDeclaration): string {
-	if (declaration === undefined) return sha256("pi-worker-context-fork-content-v1", serializedMessages);
-	return sha256(
+	if (declaration === undefined) return domainSha256("pi-worker-context-fork-content-v1", serializedMessages);
+	return domainSha256(
 		"pi-worker-context-fork-content-v2",
 		JSON.stringify([declaration.view, declaration.forkMode, serializedMessages]),
 	);
@@ -460,30 +443,31 @@ function referenceKey(reference: WorkerContextForkReference): string {
 function canonicalEnvelope(
 	parentSessionId: string,
 	logicalAgentId: string,
-	reference: WorkerContextForkReference,
-	messages: SanitizedContextForkMessage[],
+	messages: unknown,
 	declaration?: WorkerContextForkDeclaration,
-): PersistedWorkerContextFork {
-	return {
+) {
+	const normalized = normalizeMessages(messages, declaration);
+	const fields = {
+		identityDigest: identityDigest(parentSessionId, logicalAgentId),
+		contentDigest: contentDigest(normalized.serialized, declaration),
+		messageCount: normalized.messages.length,
+		messageBytes: normalized.byteLength,
+	};
+	const reference: WorkerContextForkReference = { schemaVersion: SCHEMA_VERSION, ...fields };
+	// Legacy envelopes stay byte-identical, including field order and the absence of a declaration.
+	const envelope: WorkerContextForkSnapshot = {
 		schemaVersion: SCHEMA_VERSION,
 		parentSessionId,
 		logicalAgentId,
-		identityDigest: reference.identityDigest,
-		contentDigest: reference.contentDigest,
-		messageCount: reference.messageCount,
-		messageBytes: reference.messageBytes,
-		// Legacy envelopes stay byte-identical: the declaration key exists only on declared births.
+		...fields,
 		...(declaration ? { declaration: { view: declaration.view, forkMode: declaration.forkMode } } : {}),
-		messages,
+		messages: normalized.messages,
 	};
-}
-
-function serializeEnvelope(envelope: PersistedWorkerContextFork): string {
 	const serialized = `${JSON.stringify(envelope)}\n`;
 	if (Buffer.byteLength(serialized, "utf-8") > MAX_FILE_BYTES) {
 		throw new TypeError("Worker context fork snapshot exceeds its durable byte limit.");
 	}
-	return serialized;
+	return { reference, serialized, normalized };
 }
 
 function persistedIdentity(value: unknown, label: string): string {
@@ -537,42 +521,28 @@ function parseEnvelope(
 			);
 		}
 		const declaration = envelope.declaration === undefined ? undefined : normalizeDeclaration(envelope.declaration);
-		const messages = normalizeMessages(envelope.messages, declaration);
-		const actualReference: WorkerContextForkReference = {
-			schemaVersion: SCHEMA_VERSION,
-			identityDigest: identityDigest(parentSessionId, logicalAgentId),
-			contentDigest: contentDigest(messages.serialized, declaration),
-			messageCount: messages.messages.length,
-			messageBytes: messages.byteLength,
-		};
+		const {
+			reference: actualReference,
+			serialized,
+			normalized,
+		} = canonicalEnvelope(parentSessionId, logicalAgentId, envelope.messages, declaration);
 		if (
 			envelope.identityDigest !== actualReference.identityDigest ||
 			envelope.contentDigest !== actualReference.contentDigest ||
 			envelope.messageCount !== actualReference.messageCount ||
 			envelope.messageBytes !== actualReference.messageBytes ||
-			(expectedReference !== undefined &&
-				(expectedReference.identityDigest !== actualReference.identityDigest ||
-					expectedReference.contentDigest !== actualReference.contentDigest ||
-					expectedReference.messageCount !== actualReference.messageCount ||
-					expectedReference.messageBytes !== actualReference.messageBytes))
+			(expectedReference !== undefined && referenceKey(expectedReference) !== referenceKey(actualReference))
 		) {
 			throw new TypeError("Worker context fork snapshot digest or bounds metadata is invalid.");
 		}
-		const canonical = canonicalEnvelope(
-			parentSessionId,
-			logicalAgentId,
-			actualReference,
-			messages.messages,
-			declaration,
-		);
-		if (raw !== serializeEnvelope(canonical)) {
+		if (raw !== serialized) {
 			throw new TypeError("Worker context fork snapshot is not in canonical form.");
 		}
 		return {
 			...actualReference,
 			parentSessionId,
 			logicalAgentId,
-			messages: messages.messages,
+			messages: normalized.messages,
 			...(declaration ? { declaration } : {}),
 		};
 	} catch (error) {
@@ -696,14 +666,12 @@ export class WorkerContextForkStore {
 			view: request.view,
 			forkMode: JSON.stringify(request.forkMode),
 		});
-		const normalized = normalizeMessages(request.messages, declaration);
-		const reference: WorkerContextForkReference = {
-			schemaVersion: SCHEMA_VERSION,
-			identityDigest: identityDigest(this.parentSessionId, logicalAgentId),
-			contentDigest: contentDigest(normalized.serialized, declaration),
-			messageCount: normalized.messages.length,
-			messageBytes: normalized.byteLength,
-		};
+		const { reference, serialized, normalized } = canonicalEnvelope(
+			this.parentSessionId,
+			logicalAgentId,
+			request.messages,
+			declaration,
+		);
 		const targetFile = workerContextForkFile(
 			this.orchestrationHome,
 			this.parentSessionId,
@@ -711,9 +679,6 @@ export class WorkerContextForkStore {
 			reference.contentDigest,
 		);
 		const targetName = basename(targetFile);
-		const serialized = serializeEnvelope(
-			canonicalEnvelope(this.parentSessionId, logicalAgentId, reference, normalized.messages, declaration),
-		);
 		return { logicalAgentId, normalized, declaration, reference, targetFile, targetName, serialized };
 	}
 

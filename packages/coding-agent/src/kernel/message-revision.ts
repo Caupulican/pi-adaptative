@@ -2,6 +2,7 @@
  * Version evidence for owned transcript arrays and immutable request rows.
  */
 import { countHistoryWork, historyWorkFallback, inheritHistoryWork } from "@caupulican/pi-ai/history-work";
+import { snapshotMessageData } from "./message-data.ts";
 import type { AgentMessage } from "./types.ts";
 
 const revisions = new WeakMap<readonly object[], { revision: number; appendLineage: object }>();
@@ -81,6 +82,23 @@ export function messageSourceOf(message: AgentMessage): AgentMessage {
 	return messageSources.get(message) ?? message;
 }
 
+// The provider sees the summary first, then retained pre-checkpoint rows. A full-state
+// checkpoint already reflects those rows. Keep that relationship off the wire and branch-local.
+const checkpointHistory = new WeakMap<AgentMessage, WeakSet<AgentMessage>>();
+
+export function markCheckpointHistory(summary: AgentMessage, retained: AgentMessage): void {
+	let covered = checkpointHistory.get(summary);
+	if (!covered) {
+		covered = new WeakSet();
+		checkpointHistory.set(summary, covered);
+	}
+	covered.add(messageSourceOf(retained));
+}
+
+export function checkpointHistoryOf(summary: AgentMessage): WeakSet<AgentMessage> | undefined {
+	return checkpointHistory.get(messageSourceOf(summary));
+}
+
 const immutableHistoryMessages = new WeakMap<object, { source: AgentMessage; revision: number }>();
 const historyVersions = new WeakMap<
 	MessageHistoryVersion,
@@ -124,38 +142,19 @@ export function isImmutableHistoryMessage(message: object): boolean {
 /** Isolate a data-only message before any content-based cache can reuse it. */
 export function immutableHistoryMessage(message: AgentMessage): AgentMessage | undefined {
 	if (isImmutableHistoryMessage(message)) return message;
-	const copies = new WeakMap<object, object>();
-	const copy = (value: unknown): unknown => {
-		if (typeof value === "function") throw new TypeError("Function in history message");
-		if (value === null || typeof value !== "object") return value;
-		const existing = copies.get(value);
-		if (existing) return existing;
-		const prototype = Object.getPrototypeOf(value);
-		const isArray = Array.isArray(value);
-		if (isArray ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) {
-			throw new TypeError("Non-data history message");
-		}
-		const result: object = isArray ? [] : Object.create(prototype);
-		copies.set(value, result);
-		if (isArray) (result as unknown[]).length = (value as unknown[]).length;
-		for (const key of Reflect.ownKeys(value)) {
-			if (isArray && key === "length") continue;
-			const property = Object.getOwnPropertyDescriptor(value, key);
-			if (!property || !("value" in property)) throw new TypeError("Accessor in history message");
-			Object.defineProperty(result, key, {
-				value: copy(property.value),
-				enumerable: property.enumerable,
-			});
-		}
-		return Object.freeze(result);
-	};
 	try {
-		const snapshot = copy(message) as AgentMessage;
+		const snapshot = snapshotMessageData("history", message);
 		immutableHistoryMessages.set(snapshot, { source: message, revision: messageContentRevision(message) });
 		return withMessageSource(message, snapshot);
 	} catch {
 		return undefined;
 	}
+}
+
+/** Preserve the source and cacheability of a rewritten immutable history row. */
+export function projectHistoryMessage(source: AgentMessage, projection: AgentMessage): AgentMessage {
+	if (source === projection || !isImmutableHistoryMessage(source)) return projection;
+	return immutableHistoryMessage(withMessageSource(source, projection)) ?? projection;
 }
 
 function recordHistoryChange(history: HistoryRevision, index: number, append: boolean): void {
@@ -314,6 +313,19 @@ export function createVersionedMessageHistory(
 	histories.set(tracked, history);
 	advanceMessageRevision(tracked);
 	return tracked;
+}
+
+/** Append only the suffix after the caller has proved that the projected prefix is unchanged. */
+export function appendProjectedRows(
+	messages: readonly AgentMessage[],
+	rows: AgentMessage[],
+	rowAt: (index: number) => AgentMessage,
+): AgentMessage[] {
+	const start = rows.length;
+	for (let index = start; index < messages.length; index++) rows.push(rowAt(index));
+	countHistoryWork(messages, "copiedRows", messages.length - start);
+	inheritHistoryWork(messages, rows);
+	return rows;
 }
 
 function structuralHistoryVersion(items: readonly object[]): MessageHistoryVersion | undefined {

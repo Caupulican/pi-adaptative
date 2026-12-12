@@ -1,11 +1,13 @@
 import { realpath } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { AgentToolExecutionError } from "../../kernel/types.ts";
+import { isRelativeContained } from "../../kernel/utils/paths.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { truncateHead } from "../../kernel/utils/truncate.ts";
 import { INSTALLED_TOOL_METADATA_BOUND, resolveInstalledExecutable } from "../../utils/tools-manager.ts";
 import { withoutHarnessLaunchEnv } from "../harness-environment.ts";
 import { LocalReadSession } from "./local-read-io.ts";
-import { boundReadResult, type ReadOperation, readDigest } from "./read-operation-context.ts";
+import { boundReadResult, type ReadOperation } from "./read-operation-context.ts";
 import { runReadProcess } from "./read-process.ts";
 import { toolTextResult } from "./render-utils.ts";
 import type { RepoReadAction, RepoReadToolInput } from "./repo-read.ts";
@@ -70,8 +72,7 @@ export async function executeBoundedRepoRead(operation: ReadOperation, input: Re
 			/[\x00-\x1f\x7f*?[\]{}:]/.test(path) ||
 			path.startsWith("-") ||
 			isAbsolute(path) ||
-			local === ".." ||
-			local.startsWith(`..${sep}`)
+			!isRelativeContained(local)
 		)
 			throw new Error("Bounded repo_read requires literal paths inside its directory");
 	}
@@ -181,19 +182,17 @@ export async function executeBoundedRepoRead(operation: ReadOperation, input: Re
 			output,
 			text,
 			stderr,
-			identity: readDigest(
-				JSON.stringify({
-					canonicalDirectory,
-					directoryVersion: `${directory.dev}:${directory.ino}:${directory.mode}:${directory.mtimeMs}:${directory.ctimeMs}`,
-					repository: repository.stdout.toString("base64"),
-					head: { code: head.code, value: head.stdout.toString("base64") },
-					pins,
-					code: output.code,
-					capped: output.capped,
-					stdout: output.stdout.toString("base64"),
-					stderr: output.stderr.toString("base64"),
-				}),
-			),
+			identity: sha256Json({
+				canonicalDirectory,
+				directoryVersion: `${directory.dev}:${directory.ino}:${directory.mode}:${directory.mtimeMs}:${directory.ctimeMs}`,
+				repository: repository.stdout.toString("base64"),
+				head: { code: head.code, value: head.stdout.toString("base64") },
+				pins,
+				code: output.code,
+				capped: output.capped,
+				stdout: output.stdout.toString("base64"),
+				stderr: output.stderr.toString("base64"),
+			}),
 		};
 	};
 	const startedAt = Date.now();

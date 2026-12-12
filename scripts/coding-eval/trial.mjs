@@ -1,4 +1,5 @@
 // One production SDK session per arm. Only projected evidence crosses back to the comparison driver.
+import { formatModelRef } from "../../packages/coding-agent/src/core/models/model-identity.ts";
 import { clampThinkingLevel } from "@caupulican/pi-ai/models";
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -283,7 +284,7 @@ async function main() {
 			? registry
 					.getAvailable()
 					.filter(modelAllowed)
-					.map((m) => `${m.provider}/${m.id}`)
+					.map(formatModelRef)
 			: [probedModel ? config.probeWorker : config.model];
 		await send({
 			...(probedModel ? { probeWorker: config.probeWorker, probePrompt: assignment.prompt } : {}),

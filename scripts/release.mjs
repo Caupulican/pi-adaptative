@@ -175,18 +175,12 @@ function bumpOrSetVersion(target) {
 	// prevents a recently resolved dependency from making a release non-reproducible.
 	const lockfileRefreshEnv = { ...process.env, npm_config_min_release_age: "0" };
 
-	if (BUMP_TYPES.has(target)) {
-		console.log(`Bumping version (${target})...`);
-		run(`npm run version:${target}`, { env: lockfileRefreshEnv });
-		return getVersion();
-	}
-
-	console.log(`Setting explicit version (${target})...`);
-	run(
-		"npm version " +
-			`${target} --workspaces --no-git-tag-version --workspaces-update=false && node scripts/sync-versions.js && npm install --package-lock-only --ignore-scripts`,
-		{ env: lockfileRefreshEnv },
-	);
+	const bump = BUMP_TYPES.has(target);
+	console.log(`${bump ? "Bumping" : "Setting explicit"} version (${target})...`);
+	const command = bump
+		? `npm run version:${target}`
+		: `npm version ${target} --workspaces --no-git-tag-version --workspaces-update=false && node scripts/sync-versions.js && npm install --package-lock-only --ignore-scripts`;
+	run(command, { env: lockfileRefreshEnv });
 	return getVersion();
 }
 
@@ -198,45 +192,30 @@ function getChangelogs() {
 		.filter((path) => existsSync(path));
 }
 
-function updateChangelogsForRelease(version) {
-	const date = new Date().toISOString().split("T")[0];
-	const changelogs = getChangelogs();
-
-	for (const changelog of changelogs) {
-		const content = readFileSync(changelog, "utf-8");
-
-		if (!content.includes("## [Unreleased]")) {
-			throw new Error(`${changelog} has no "## [Unreleased]" section. Add one before releasing.`);
-		}
-
-		const updated = content.replace(
-			"## [Unreleased]",
-			`## [${version}] - ${date}`
-		);
-		writeFileSync(changelog, updated);
-		console.log(`  Updated ${changelog}`);
+function rewriteChangelogs(label, rewrite) {
+	for (const path of getChangelogs()) {
+		const content = readFileSync(path, "utf-8");
+		writeFileSync(path, rewrite(content, path));
+		console.log(`  ${label} ${path}`);
 	}
 }
 
+function updateChangelogsForRelease(version) {
+	const date = new Date().toISOString().split("T")[0];
+	rewriteChangelogs("Updated", (content, path) => {
+		if (!content.includes("## [Unreleased]"))
+			throw new Error(`${path} has no "## [Unreleased]" section. Add one before releasing.`);
+		return content.replace("## [Unreleased]", `## [${version}] - ${date}`);
+	});
+}
+
 function addUnreleasedSection() {
-	const changelogs = getChangelogs();
-	const unreleasedSection = "## [Unreleased]\n\n";
-
-	for (const changelog of changelogs) {
-		const content = readFileSync(changelog, "utf-8");
-
-		if (content.includes("## [Unreleased]")) {
-			throw new Error(`${changelog} unexpectedly already has a "## [Unreleased]" section for the next cycle.`);
-		}
-
-		// Insert after "# Changelog\n\n" when the header exists; otherwise the
-		// changelog starts directly with version sections, so prepend.
-		const updated = /^# Changelog\n\n/.test(content)
-			? content.replace(/^(# Changelog\n\n)/, `$1${unreleasedSection}`)
-			: unreleasedSection + content;
-		writeFileSync(changelog, updated);
-		console.log(`  Added [Unreleased] to ${changelog}`);
-	}
+	const section = "## [Unreleased]\n\n";
+	rewriteChangelogs("Added [Unreleased] to", (content, path) => {
+		if (content.includes("## [Unreleased]"))
+			throw new Error(`${path} unexpectedly already has a "## [Unreleased]" section for the next cycle.`);
+		return content.replace(/^(# Changelog\n\n)?/, `$1${section}`);
+	});
 }
 
 /**
@@ -275,15 +254,21 @@ function computeProspectiveVersion() {
 	return RELEASE_TARGET;
 }
 
+function hasLocalTag(tag) {
+	return run(`git tag -l ${shellQuote(tag)}`, { silent: true }).trim() !== "";
+}
+
+function readRemoteTag(tag) {
+	return run(`git ls-remote --tags origin ${shellQuote(tag)}`, { silent: true }).trim();
+}
+
 function assertTagIsFree(version) {
 	const tag = `v${version}`;
-	const localTag = run(`git tag -l ${shellQuote(tag)}`, { silent: true });
-	if (localTag && localTag.trim()) {
+	if (hasLocalTag(tag)) {
 		console.error(`Error: tag ${tag} already exists locally.`);
 		process.exit(1);
 	}
-	const remoteTag = run(`git ls-remote --tags origin ${shellQuote(tag)}`, { silent: true });
-	if (remoteTag && remoteTag.trim()) {
+	if (readRemoteTag(tag)) {
 		console.error(`Error: tag ${tag} already exists on origin. This version was already released.`);
 		process.exit(1);
 	}
@@ -481,8 +466,7 @@ function prepareReleaseRepair() {
 }
 
 function ensureTagPushed(tag) {
-	const remoteTag = run(`git ls-remote --tags origin ${shellQuote(tag)}`, { silent: true });
-	if (remoteTag && remoteTag.trim()) {
+	if (readRemoteTag(tag)) {
 		console.log(`  ${tag} already pushed to origin.`);
 		return;
 	}
@@ -496,9 +480,9 @@ function promoteRelease(versionArg) {
 	const version = versionArg ?? getVersion();
 	const tag = `v${version}`;
 
-	const existingLocalTag = run(`git tag -l ${shellQuote(tag)}`, { silent: true });
+	const existingLocalTag = hasLocalTag(tag);
 
-	const releaseSha = findReleaseCandidateSha(version);
+	const releaseSha = findReleaseCandidateSha(version, true, { fetch: false });
 	if (!releaseSha) {
 		throw new Error(
 			`Could not find a release candidate for v${version} on origin/main. Run ` +
@@ -506,12 +490,9 @@ function promoteRelease(versionArg) {
 		);
 	}
 	console.log(`  Release candidate: ${releaseSha}`);
-	if (existingLocalTag?.trim()) {
+	if (existingLocalTag) {
 		const taggedSha = run(`git rev-parse ${shellQuote(`${tag}^{commit}`)}`, { silent: true }).trim();
 		if (taggedSha !== releaseSha) throw new Error(`Existing ${tag} does not name release candidate ${releaseSha}.`);
-	}
-
-	if (existingLocalTag?.trim()) {
 		ensureTagPushed(tag);
 		console.log(`\n=== ${tag} already promoted ===\n`);
 		return;
@@ -532,9 +513,9 @@ function promoteRelease(versionArg) {
 }
 
 /** A tag's GitHub release is published (not a draft): `undefined` when the answer could not be read, `false` on a plain 404. */
-function isReleasePublished(tag) {
+function isReleasePublished(repo, tag) {
 	try {
-		return JSON.parse(run(`gh api repos/${getRepoSlug()}/releases/tags/${shellQuote(tag)}`, { silent: true })).draft === false;
+		return JSON.parse(run(`gh api repos/${repo}/releases/tags/${shellQuote(tag)}`, { silent: true })).draft === false;
 	} catch (error) {
 		return /HTTP 404/.test(error instanceof Error ? error.message : "") ? false : undefined;
 	}
@@ -546,8 +527,8 @@ function printReleaseStatus() {
 	const repo = getRepoSlug();
 	const tag = `v${version}`;
 	const sha = run("git rev-parse HEAD", { silent: true }).trim();
-	const remoteTag = run(`git ls-remote --tags origin ${shellQuote(tag)}`, { silent: true }).trim();
-	const tagLocal = run(`git tag -l ${shellQuote(tag)}`, { silent: true }).trim() !== "";
+	const remoteTag = readRemoteTag(tag);
+	const tagLocal = hasLocalTag(tag);
 	const candidate = findReleaseCandidateSha(version, true, { fetch: false });
 	const counted = candidate
 		? run(`git rev-list --count ${shellQuote(candidate)}..origin/main`, { silent: true, ignoreError: true })
@@ -558,7 +539,7 @@ function printReleaseStatus() {
 		newerCommits: counted === null ? undefined : Number(counted),
 		tagLocal,
 		tagOnOrigin: remoteTag !== "",
-		published: remoteTag === "" ? undefined : isReleasePublished(tag),
+		published: remoteTag === "" ? undefined : isReleasePublished(repo, tag),
 	});
 	console.log(`\nRelease phase: ${phase}\n${plain}\n`);
 	console.log(JSON.stringify({ version, repo, sha, phase, workingTree: run("git status --porcelain", { silent: true }).trim(), remoteTag }, null, 2));

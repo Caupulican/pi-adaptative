@@ -11,8 +11,8 @@
  * same work addresses the same node and a re-derivation after a recipe change addresses a different one.
  */
 
-import { createHash } from "node:crypto";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import {
 	formatTranscriptSourceHandle,
 	TRANSCRIPT_CAPTURE_VERSION,
@@ -23,7 +23,6 @@ import {
 	type TranscriptCaptureRole,
 	type TranscriptSourceRef,
 	type TranscriptSourceSpan,
-	utf8ByteLength,
 } from "./transcript-memory-contracts.ts";
 import { extractTranscriptSourceHandles } from "./transcript-source-tools.ts";
 import { parseSummaryAdmission, type TranscriptSummaryAdmissionRecord } from "./transcript-summary-admission.ts";
@@ -122,15 +121,6 @@ export function legacyCaptureRef(span: Pick<TranscriptSourceSpan, "ref" | "textD
 	return { ...span.ref, digest: span.textDigest };
 }
 
-function sha256(value: unknown): string {
-	return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
-}
-
-/** Project-free stable key for one source part; the store is already project-scoped. */
-function sourceKey(ref: TranscriptSourceRef): string {
-	return formatTranscriptSourceHandle(ref);
-}
-
 export interface LeafIdentityInput {
 	sessionId: string;
 	sourceRefs: readonly TranscriptSourceRef[];
@@ -139,15 +129,15 @@ export interface LeafIdentityInput {
 
 /** Leaf identity: schema/recipe versions, level 0, session, the covered parts, the context parts. */
 export function leafIdentity(input: LeafIdentityInput): string {
-	return sha256([
+	return sha256Json([
 		"leaf",
 		TRANSCRIPT_SUMMARY_SCHEMA_VERSION,
 		TRANSCRIPT_SUMMARY_RECIPE_VERSION,
 		0,
 		input.sessionId,
-		input.sourceRefs.map(sourceKey),
+		input.sourceRefs.map(formatTranscriptSourceHandle),
 		[],
-		input.contextRefs.map(sourceKey),
+		input.contextRefs.map(formatTranscriptSourceHandle),
 	]);
 }
 
@@ -161,7 +151,7 @@ export interface ParentIdentityInput {
 
 /** Parent identity: versions, level, session, the two child ids (which already commit to coverage), the context parts. */
 export function parentIdentity(input: ParentIdentityInput): string {
-	return sha256([
+	return sha256Json([
 		"parent",
 		TRANSCRIPT_SUMMARY_SCHEMA_VERSION,
 		TRANSCRIPT_SUMMARY_RECIPE_VERSION,
@@ -169,7 +159,7 @@ export function parentIdentity(input: ParentIdentityInput): string {
 		input.sessionId,
 		[],
 		[...input.children],
-		input.contextRefs.map(sourceKey),
+		input.contextRefs.map(formatTranscriptSourceHandle),
 	]);
 }
 
@@ -178,11 +168,22 @@ export function parentIdentity(input: ParentIdentityInput): string {
  * which is chosen when the job runs, so a node id is only known once its input has been built.
  */
 export function leafJobKey(input: { sessionId: string; sourceRefs: readonly TranscriptSourceRef[] }): string {
-	return sha256(["leaf-job", TRANSCRIPT_SUMMARY_RECIPE_VERSION, input.sessionId, input.sourceRefs.map(sourceKey)]);
+	return sha256Json([
+		"leaf-job",
+		TRANSCRIPT_SUMMARY_RECIPE_VERSION,
+		input.sessionId,
+		input.sourceRefs.map(formatTranscriptSourceHandle),
+	]);
 }
 
 export function parentJobKey(input: { sessionId: string; level: number; children: readonly [string, string] }): string {
-	return sha256(["parent-job", TRANSCRIPT_SUMMARY_RECIPE_VERSION, input.sessionId, input.level, [...input.children]]);
+	return sha256Json([
+		"parent-job",
+		TRANSCRIPT_SUMMARY_RECIPE_VERSION,
+		input.sessionId,
+		input.level,
+		[...input.children],
+	]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -218,7 +219,7 @@ const REFUSAL_OPENING =
  */
 export function validateSummaryText(text: string, inputs: TranscriptSummaryTextInputs): TranscriptSummaryTextCheck {
 	if (text.trim().length === 0) return { ok: false, reason: "empty", detail: "Summary text is empty." };
-	const bytes = utf8ByteLength(text);
+	const bytes = Buffer.byteLength(text);
 	if (bytes > TRANSCRIPT_SUMMARY_MAX_BYTES) {
 		return {
 			ok: false,
@@ -229,7 +230,7 @@ export function validateSummaryText(text: string, inputs: TranscriptSummaryTextI
 	if (REFUSAL_OPENING.test(text.trimStart().slice(0, REFUSAL_WINDOW_CHARS))) {
 		return { ok: false, reason: "refusal", detail: "Summary opens like a refusal rather than a summary." };
 	}
-	const allowed = new Set([...inputs.sourceRefs, ...inputs.contextRefs].map(sourceKey));
+	const allowed = new Set([...inputs.sourceRefs, ...inputs.contextRefs].map(formatTranscriptSourceHandle));
 	for (const handle of extractTranscriptSourceHandles(text, inputs.projectId)) {
 		if (!allowed.has(handle)) {
 			return {
@@ -277,7 +278,7 @@ export function renderSummaryInput(items: readonly TranscriptCaptureText[]): str
  */
 export function exactCopyText(items: readonly TranscriptCaptureText[]): string | undefined {
 	const rendered = renderSummaryInput(items);
-	return utf8ByteLength(rendered) <= TRANSCRIPT_SUMMARY_TARGET_BYTES ? rendered : undefined;
+	return Buffer.byteLength(rendered) <= TRANSCRIPT_SUMMARY_TARGET_BYTES ? rendered : undefined;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -396,15 +397,11 @@ export function groupLeafSpans(spans: readonly TranscriptSourceSpan[], fromIndex
 
 export type TranscriptSummaryNodeParse = { ok: true; node: TranscriptSummaryNode } | { ok: false; reason: string };
 
-export function isNonNegativeInteger(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
 function parseRef(value: unknown): TranscriptSourceRef | undefined {
 	if (!isPlainRecord(value)) return undefined;
 	const { projectId, sessionId, entryId, part, digest } = value;
 	if (typeof projectId !== "string" || typeof sessionId !== "string" || typeof entryId !== "string") return undefined;
-	if (!isNonNegativeInteger(part) || typeof digest !== "string") return undefined;
+	if (!isNonNegativeSafeInteger(part) || typeof digest !== "string") return undefined;
 	if (projectId.length === 0 || sessionId.length === 0 || entryId.length === 0 || digest.length === 0)
 		return undefined;
 	return { projectId, sessionId, entryId, part, digest };
@@ -442,13 +439,13 @@ export function parseSummaryHeader(value: Record<string, unknown>): TranscriptSu
 	const fail = (reason: string): TranscriptSummaryHeaderParse => ({ ok: false, reason });
 	if (typeof value.id !== "string" || value.id.length === 0) return fail("id is missing");
 	if (typeof value.sessionId !== "string" || value.sessionId.length === 0) return fail("sessionId is missing");
-	if (!isNonNegativeInteger(value.level)) return fail("level is invalid");
-	if (!isNonNegativeInteger(value.ordinal)) return fail("ordinal is invalid");
+	if (!isNonNegativeSafeInteger(value.level)) return fail("level is invalid");
+	if (!isNonNegativeSafeInteger(value.ordinal)) return fail("ordinal is invalid");
 	const range = value.spanRange;
 	if (
 		!isPlainRecord(range) ||
-		!isNonNegativeInteger(range.fromIndex) ||
-		!isNonNegativeInteger(range.toIndexExclusive)
+		!isNonNegativeSafeInteger(range.fromIndex) ||
+		!isNonNegativeSafeInteger(range.toIndexExclusive)
 	) {
 		return fail("spanRange is invalid");
 	}
@@ -491,7 +488,7 @@ export function parseSummaryNode(value: unknown): TranscriptSummaryNodeParse {
 	const contextRefs = parseSourceRefs(value.contextRefs);
 	if (contextRefs === undefined) return fail("contextRefs is invalid");
 	if (typeof value.text !== "string" || value.text.length === 0) return fail("text is empty");
-	const bytes = utf8ByteLength(value.text);
+	const bytes = Buffer.byteLength(value.text);
 	if (value.bytes !== bytes) return fail("bytes does not match the text");
 	if (bytes > TRANSCRIPT_SUMMARY_MAX_BYTES) return fail("text exceeds the summary ceiling");
 	if (value.quality !== "exact_copy" && value.quality !== "model_summary") return fail("quality is invalid");
@@ -512,12 +509,12 @@ export function parseSummaryNode(value: unknown): TranscriptSummaryNodeParse {
 	}
 	if (typeof value.createdAt !== "string" || Number.isNaN(Date.parse(value.createdAt)))
 		return fail("createdAt is invalid");
-	if (value.captureVersion !== undefined && (!isNonNegativeInteger(value.captureVersion) || value.captureVersion < 1))
-		return fail("captureVersion is invalid");
 	if (
-		value.legacyIdentity !== undefined &&
-		(typeof value.legacyIdentity !== "string" || !/^[a-f0-9]{64}$/.test(value.legacyIdentity))
+		value.captureVersion !== undefined &&
+		(!isNonNegativeSafeInteger(value.captureVersion) || value.captureVersion < 1)
 	)
+		return fail("captureVersion is invalid");
+	if (value.legacyIdentity !== undefined && !isSha256Hex(value.legacyIdentity))
 		return fail("legacyIdentity is invalid");
 
 	const children = value.children === undefined ? undefined : parseChildPair(value.children);

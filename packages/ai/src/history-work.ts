@@ -1,5 +1,6 @@
 /** Per-observation history work and accepted prefix evidence shared by the harness and provider adapters. */
 import type { Message } from "./types.ts";
+import { sameElements } from "./utils/value-guards.ts";
 
 export interface HistoryWork {
 	oldRowsRead: number;
@@ -58,6 +59,13 @@ export function countHistoryWork(
 	if (work) work[counter] += typeof amount === "number" ? amount : amount();
 }
 
+/** An unversioned snapshot needs a reference scan, charged once to the observed history. */
+export function sameUnversionedSequence<T>(snapshot: readonly T[], messages: readonly T[]): boolean {
+	const same = snapshot === messages || sameElements(snapshot, messages);
+	countHistoryWork(messages, "oldRowsRead", messages.length);
+	return same;
+}
+
 export function historyWorkFallback(owner: object, reason: string): void {
 	const work = observations.get(owner);
 	if (work) work.fallbacks.set(reason, (work.fallbacks.get(reason) ?? 0) + 1);
@@ -65,21 +73,22 @@ export function historyWorkFallback(owner: object, reason: string): void {
 
 // Proofs name a specific immutable accepted array, never a matching length or a matching first row.
 // Weak predecessors let an old accepted frame and its transport state be collected together.
-const providerPrefixes = new WeakMap<readonly Message[], { previous?: WeakRef<readonly Message[]>; count: number }>();
+type Rows = readonly unknown[];
+type Messages = readonly Message[];
+type Prefix<T extends Rows> = { previous?: WeakRef<T>; count: number };
+const providerPrefixes = new WeakMap<Messages, Prefix<Messages>>();
 
-export function registerProviderMessagePrefix(
-	next: readonly Message[],
-	previous: readonly Message[] | undefined,
-	count: number,
-): void {
+function predecessor<T extends Rows>(kind: string, next: T, previous: T | undefined, count: number) {
 	if (!Number.isSafeInteger(count) || count < 0 || count > Math.min(next.length, previous?.length ?? 0))
-		throw new RangeError("Invalid accepted provider prefix extent");
-	providerPrefixes.set(next, { previous: previous && new WeakRef(previous), count });
+		throw new RangeError(`Invalid accepted ${kind} prefix extent`);
+	return previous && new WeakRef(previous);
 }
 
-export function providerMessagePrefix(
-	next: readonly Message[],
-): { previous?: readonly Message[]; count: number } | undefined {
+export function registerProviderMessagePrefix(next: Messages, previous: Messages | undefined, count: number): void {
+	providerPrefixes.set(next, { previous: predecessor("provider", next, previous, count), count });
+}
+
+export function providerMessagePrefix(next: Messages): { previous?: Messages; count: number } | undefined {
 	const proof = providerPrefixes.get(next);
 	if (!proof) return undefined;
 	const previous = proof.previous?.deref();
@@ -97,29 +106,18 @@ export function acceptsReadOnlyProviderInput(hook: object | undefined): boolean 
 	return !hook || readOnlyHooks.has(hook);
 }
 
-export function canReuseProviderInput(messages: readonly Message[], hook: object | undefined): boolean {
+export function canReuseProviderInput(messages: Messages, hook: object | undefined): boolean {
 	return acceptsReadOnlyProviderInput(hook) && !!providerMessagePrefix(messages);
 }
 
 /** Native wire rows reused from a specific immutable provider input array. */
-type WireInput = readonly unknown[];
-const wirePrefixes = new WeakMap<
-	WireInput,
-	{ source: readonly Message[]; count: number; previous?: WeakRef<WireInput> }
->();
+const wirePrefixes = new WeakMap<Rows, Prefix<Rows> & { source: Messages }>();
 
-export function recordProviderInput(
-	input: WireInput,
-	source: readonly Message[],
-	count: number,
-	previous?: WireInput,
-): void {
-	if (!Number.isSafeInteger(count) || count < 0 || count > Math.min(input.length, previous?.length ?? 0))
-		throw new RangeError("Invalid accepted wire prefix extent");
-	wirePrefixes.set(input, { source, count, previous: previous && new WeakRef(previous) });
+export function recordProviderInput(input: Rows, source: Messages, count: number, previous?: Rows): void {
+	wirePrefixes.set(input, { source, count, previous: predecessor("wire", input, previous, count) });
 }
 
-export function providerInputPrefix(input: WireInput) {
+export function providerInputPrefix(input: Rows) {
 	const receipt = wirePrefixes.get(input);
 	if (!receipt) return undefined;
 	const previous = receipt.previous?.deref();

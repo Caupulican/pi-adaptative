@@ -10,8 +10,8 @@
  * chat's stable prompt; `zoom` and `date` navigate that history (see `continuous-chat-tools.ts`).
  */
 
-import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { sha256Hex } from "../../../kernel/utils/sha256.ts";
 import { resourceDir } from "../../agent-paths.ts";
 import { type MemoryPromptBudget, memoryTextFitsBudget } from "../../context/memory-prompt-budget.ts";
 import type { MemoryProvider, ToolDefinition } from "../../extensions/types.ts";
@@ -121,9 +121,7 @@ export class IcmProvider implements MemoryProvider {
 		if (this.context && !this.context.ownsHistory) return "child";
 		const chat = this.continuousChat();
 		if (chat !== undefined) {
-			return `continuous:${createHash("sha256")
-				.update(chat.userInstructions() ?? "")
-				.digest("hex")}`;
+			return `continuous:${sha256Hex(chat.userInstructions() ?? "")}`;
 		}
 		return this.isRetrievalEnabled() ? "history" : "history-disabled";
 	}

@@ -379,9 +379,6 @@ export interface ExtensionCommandContext extends ExtensionContext {
 		sessionPath: string,
 		options?: { withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	): Promise<{ cancelled: boolean }>;
-
-	/** Reload extensions, skills, prompts, and themes. */
-	reload(): Promise<void>;
 }
 
 /**
@@ -1673,7 +1670,7 @@ export interface ExtensionShortcut {
 	extensionPath: string;
 }
 
-type HandlerFn = (...args: unknown[]) => Promise<unknown>;
+export type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 
 export type SendMessageHandler = <T = unknown>(
 	message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
@@ -1769,8 +1766,6 @@ export interface ExtensionRuntimeState {
 	 */
 	registerProvider: (name: string, config: ProviderConfig, extensionPath?: string) => void;
 	unregisterProvider: (name: string, extensionPath?: string) => void;
-	/** Map tracking which providers are owned by each extension (for clean unregister on unload). */
-	providersByExtension: Map<string, Set<string>>;
 	/** Bound provider registrations, retained so failed factory transactions can restore removals/overrides. */
 	providerRegistrations: Map<string, { config: ProviderConfig; extensionPath?: string }>;
 	/** Get the list of provider names owned by an extension. */
@@ -1836,27 +1831,10 @@ export interface ExtensionContextActions {
  * Actions for ExtensionCommandContext (ctx.* in command handlers).
  * Only needed for interactive mode where extension commands are invokable.
  */
-export interface ExtensionCommandContextActions {
-	waitForIdle: () => Promise<void>;
-	newSession: (options?: {
-		parentSession?: string;
-		setup?: (sessionManager: SessionManager) => Promise<void>;
-		withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
-	}) => Promise<{ cancelled: boolean }>;
-	fork: (
-		entryId: string,
-		options?: { position?: "before" | "at"; withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
-	) => Promise<{ cancelled: boolean }>;
-	navigateTree: (
-		targetId: string,
-		options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string },
-	) => Promise<{ cancelled: boolean }>;
-	switchSession: (
-		sessionPath: string,
-		options?: { withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
-	) => Promise<{ cancelled: boolean }>;
-	reload: () => Promise<void>;
-}
+export type ExtensionCommandContextActions = Pick<
+	ExtensionCommandContext,
+	"waitForIdle" | "newSession" | "fork" | "navigateTree" | "switchSession" | "reload"
+>;
 
 /**
  * Full runtime = state + actions.

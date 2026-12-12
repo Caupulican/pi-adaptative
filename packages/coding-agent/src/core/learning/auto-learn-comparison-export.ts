@@ -11,7 +11,7 @@ import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
 import type { SkillInspectResult } from "../skill-repair.ts";
 import type { AutoLearnHandoffStore } from "./auto-learn-handoff-store.ts";
 import type { AutoLearnReportEntry } from "./auto-learn-proposals.ts";
-import { lookupSkillComparison, skillBodyDigest } from "./skill-comparison.ts";
+import { lookupSkillComparison, skillBodyDigest, skillComparisonSample } from "./skill-comparison.ts";
 
 export function exportAutoLearnComparison(input: {
 	agentDir: string;
@@ -88,11 +88,16 @@ function comparisonDirectory(context: AutoLearnComparisonContext, runId: string)
 	return context.handoffs.findForSession(context.tenantsDirectory, context.cwdHash, runId, context.session.sessionId);
 }
 
-export function exportHeldSkillComparison(context: AutoLearnComparisonContext, runId: string, index: number): string {
+function comparisonEntry(context: AutoLearnComparisonContext, runId: string, index: number) {
 	if (!context.isActive()) throw new Error("The session is no longer active");
+	const directory = comparisonDirectory(context, runId);
+	const record = context.handoffs.readForSession(directory, runId, context.session.sessionId);
+	return record.entries.find((entry) => entry.index === index);
+}
+
+export function exportHeldSkillComparison(context: AutoLearnComparisonContext, runId: string, index: number): string {
+	const entry = comparisonEntry(context, runId, index);
 	const session = context.session;
-	const record = context.handoffs.readForSession(comparisonDirectory(context, runId), runId, session.sessionId);
-	const entry = record.entries.find((entry) => entry.index === index);
 	if (!entry?.subject) throw new Error("Held skill update not found");
 	const exported = exportAutoLearnComparison({
 		agentDir: getAgentDir(),
@@ -151,13 +156,14 @@ export function exportHeldSkillComparison(context: AutoLearnComparisonContext, r
 }
 
 export function describeHeldSkillComparison(context: AutoLearnComparisonContext, runId: string, index: number): string {
-	if (!context.isActive()) throw new Error("The session is no longer active");
-	const record = context.handoffs.readForSession(
-		comparisonDirectory(context, runId),
-		runId,
-		context.session.sessionId,
-	);
-	const entry = record.entries.find((item) => item.index === index);
+	return describeComparison(context, runId, comparisonEntry(context, runId, index));
+}
+
+function describeComparison(
+	context: AutoLearnComparisonContext,
+	runId: string,
+	entry: AutoLearnReportEntry | undefined,
+): string {
 	if (entry?.kind !== "skill_update" || !entry.subject || !entry.skillEvidence?.thinkingLevel)
 		throw new Error("Select a held skill comparison with model and thinking evidence");
 	const evidence = entry.skillEvidence;
@@ -170,7 +176,17 @@ export function describeHeldSkillComparison(context: AutoLearnComparisonContext,
 	});
 	if (!receipt)
 		return `No recorded comparison for ${entry.subject} on ${evidence.model} at ${evidence.thinkingLevel}.`;
-	return `Skill ${entry.subject}\nStudy ${receipt.studyId}\nModel ${receipt.model}\nThinking ${receipt.thinkingLevel}\nGraded cases ${receipt.caseIds.join(", ")}\nVerdict ${receipt.verdict}\nReoffer requests application and accepts these tested cases as coverage for this particular skill. Other task behavior remains unmeasured.\n/auto-learn reoffer-comparison ${runId} ${index} ${receipt.studyId}`;
+	const sample = skillComparisonSample(receipt);
+	return `Skill ${entry.subject}
+Study ${receipt.studyId}
+Model ${receipt.model}
+Thinking ${receipt.thinkingLevel}
+Graded cases ${receipt.caseIds.join(", ")}
+Distinct work cases ${sample.workCases} · Work pairs ${sample.workPairs} · Safety pairs ${sample.safetyPairs}
+Total tokens including safety pairs · Baseline ${sample.baselineTokens} · Candidate ${sample.candidateTokens}
+Observed on this sample only — ${sample.sampleVerdict}.
+Reoffer requests application and accepts these tested cases as coverage for this particular skill. Other task behavior remains unmeasured.
+/auto-learn reoffer-comparison ${runId} ${entry.index} ${receipt.studyId}`;
 }
 
 export async function reofferHeldSkillComparison(
@@ -179,15 +195,14 @@ export async function reofferHeldSkillComparison(
 	index: number,
 	studyId?: string,
 ): Promise<string> {
-	if (!context.isActive()) throw new Error("The session is no longer active");
-	const session = context.session;
 	if (studyId === undefined) {
-		const record = context.handoffs.readForSession(comparisonDirectory(context, runId), runId, session.sessionId);
-		const entry = record.entries.find((item) => item.index === index);
+		const entry = comparisonEntry(context, runId, index);
 		if (entry?.outcome === "applied" || entry?.reasonCode === "skill_candidate_already_present")
 			return `${entry.subject}: ${entry.outcome} (${entry.reasonCode})`;
-		return describeHeldSkillComparison(context, runId, index);
+		return describeComparison(context, runId, entry);
 	}
+	if (!context.isActive()) throw new Error("The session is no longer active");
+	const session = context.session;
 	if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(studyId)) throw new Error("Invalid comparison study ID");
 	const result = await context.handoffs.reofferEntry(
 		comparisonDirectory(context, runId),

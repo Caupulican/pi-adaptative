@@ -75,6 +75,29 @@ afterEach(() => {
 });
 
 describe("Command Code provider regressions", () => {
+	it.each(["http", "stream"])("preserves embedded %s errors and releases the response reader", async (source) => {
+		const error = '400 {"error":{"type":"invalid_request","message":"missing field"}}';
+		const cancel = vi.fn();
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				const wire = source === "http" ? error : `${JSON.stringify({ type: "error", error })}\r\n`;
+				controller.enqueue(new TextEncoder().encode(wire));
+				if (source === "http") controller.close();
+			},
+			cancel,
+		});
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body, { status: source === "http" ? 400 : 200 })));
+		const output = await streamCommandCode(makeModel(), makeContext(), {
+			apiKey: "cc-test-key",
+			maxRetries: 0,
+		}).result();
+		expect(output.stopReason).toBe("error");
+		expect(output.errorMessage).toContain("invalid_request: missing field");
+		expect(output.errorMessage).toContain(source === "http" ? "HTTP 400" : "reported an error");
+		expect(body.locked).toBe(false);
+		expect(cancel).toHaveBeenCalledTimes(source === "http" ? 0 : 1);
+	});
+
 	describe("outputCap with and without reasoning effort", () => {
 		it("clamps max_tokens to Math.min(settings.maxTokens ?? model.maxTokens, model.maxTokens) in buildCommandCodeRequest", () => {
 			const model = makeModel({ maxTokens: 16_384 });

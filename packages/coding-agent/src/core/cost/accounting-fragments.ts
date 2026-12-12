@@ -1,12 +1,12 @@
-import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { parseSessionEntries } from "../../kernel/session/session-manager.ts";
 import { readBoundedFile, readBoundedFileSync, sameFileVersion } from "../../kernel/storage/bounded-file.ts";
 import { getSessionEntryUsage } from "../../kernel/usage.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { validateProviderUsage } from "../orchestration/attempt-usage.ts";
-import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { ignoreMissing, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
 const MAX_FRAGMENT_BYTES = 64 * 1024 * 1024;
@@ -44,7 +44,7 @@ function validateFragmentMarker(text: Buffer, bytes: Buffer, path: string): read
 		marker.kind !== "fragment" ||
 		marker.path !== path ||
 		marker.size !== bytes.length ||
-		marker.sha256 !== createHash("sha256").update(bytes).digest("hex")
+		marker.sha256 !== sha256Hex(bytes)
 	)
 		throw new Error("Accounting fragment source changed.");
 	return fragmentEntries(bytes);
@@ -56,8 +56,7 @@ export async function readAccountingFragment(path: string): Promise<readonly Ses
 		const bytes = await readBoundedFile(path, MAX_FRAGMENT_BYTES, "Accounting fragment");
 		return validateFragmentMarker(marker, bytes, path);
 	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
+		return ignoreMissing(error);
 	}
 }
 
@@ -66,8 +65,7 @@ export function readAccountingFragmentSync(path: string): readonly SessionEntry[
 		const marker = readBoundedFileSync(accountingFragmentPath(path), 4096, "Accounting fragment marker");
 		return validateFragmentMarker(marker, readBoundedFileSync(path, MAX_FRAGMENT_BYTES, "Accounting fragment"), path);
 	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
+		return ignoreMissing(error);
 	}
 }
 
@@ -81,7 +79,7 @@ export async function reconcileAccountingFragment(path: string): Promise<readonl
 		kind: "fragment",
 		path,
 		size: bytes.length,
-		sha256: createHash("sha256").update(bytes).digest("hex"),
+		sha256: sha256Hex(bytes),
 	});
 	writeFileAtomicSync(accountingFragmentPath(path), marker, {
 		beforeCommit: () => {

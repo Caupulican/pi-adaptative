@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import { sha256Hex } from "../../../kernel/utils/sha256.ts";
 import { okfMemoryDir } from "../../agent-paths.ts";
 import { formatOkfMemoryDocument, parseOkfMemoryDocument } from "../../context/okf-memory.ts";
 import { hasInvisibleUnicode, scanContextFileThreats } from "../../security/context-threat-scanner.ts";
@@ -234,25 +234,20 @@ export class UserMemoryArchive {
 		}
 	}
 
-	private async ensureArchiveDir(): Promise<void> {
-		await fs.mkdir(this.archiveDir, { recursive: true });
-		const stat = await fs.lstat(this.archiveDir);
-		if (!stat.isDirectory() || stat.isSymbolicLink()) {
-			throw new Error("User memory archive path must be a real directory, not a symlink.");
-		}
-	}
-
-	private async readArchive(context?: MemoryReadContext): Promise<ArchiveSnapshot> {
+	private async readArchive(
+		context?: MemoryReadContext,
+		missing: "empty" | "error" = "empty",
+	): Promise<ArchiveSnapshot> {
 		assertMemoryReadActive(context);
 		observeMemoryDirectory(this.archiveDir, context);
-		// Missing archive is empty. All other failures are unknown storage, never empty storage.
+		// Only readers tolerate a missing archive. Preparation has just created it and must see a real directory.
 		try {
 			const stat = await fs.lstat(this.archiveDir);
 			if (!stat.isDirectory() || stat.isSymbolicLink()) {
 				throw new Error("User memory archive path must be a real directory, not a symlink.");
 			}
 		} catch (error) {
-			if (isMissingFileError(error)) return { shards: [], directoryEntries: 0 };
+			if (missing === "empty" && isMissingFileError(error)) return { shards: [], directoryEntries: 0 };
 			throw error;
 		}
 		const names: string[] = [];
@@ -327,14 +322,14 @@ export class UserMemoryArchive {
 		budget: number,
 		supersedeNearDuplicate: (existing: string, content: string) => string | null,
 	): Promise<ArchiveMutationPlan> {
-		await this.ensureArchiveDir();
-		const snapshot = await this.readArchive();
+		await fs.mkdir(this.archiveDir, { recursive: true });
+		const snapshot = await this.readArchive(undefined, "error");
 		const original = snapshot.shards;
 		this.validateMutationCapacity(original);
 		const projected = new Map(original.map((shard) => [shard.name, shard]));
 		const changes: ArchiveFileChange[] = [];
 		const planNewShard = (body: string, identity: string): void => {
-			const hash = createHash("sha256").update(identity).digest("hex").slice(0, 16);
+			const hash = sha256Hex(identity).slice(0, 16);
 			const name = `user-preferences-${hash}.okf.md`;
 			const existing = projected.get(name);
 			if (existing) {
@@ -366,7 +361,7 @@ export class UserMemoryArchive {
 			this.validateArchiveContent(body);
 			const [first, ...overflow] = splitArchiveBody(body);
 			if (first === undefined) throw new Error("User preference replacement has no content.");
-			const mutationDigest = createHash("sha256").update(`${shard.name}\0${body}`).digest("hex");
+			const mutationDigest = sha256Hex(`${shard.name}\0${body}`);
 			// Preserve overflow before shortening its source; a later write error cannot discard the tail.
 			for (const [index, chunk] of overflow.entries()) planNewShard(chunk, `${mutationDigest}\0${index + 1}`);
 			const content = formatOkfMemoryDocument({
@@ -416,7 +411,7 @@ export class UserMemoryArchive {
 			const body = active.trim();
 			if (!body) throw new Error("USER.md index exceeds its character budget without archivable content.");
 			this.validateArchiveContent(body);
-			const migrationDigest = createHash("sha256").update(body).digest("hex");
+			const migrationDigest = sha256Hex(body);
 			for (const [index, chunk] of splitArchiveBody(body).entries())
 				planNewShard(chunk, `${migrationDigest}\0${index}`);
 			userContent = USER_ARCHIVE_POINTER;

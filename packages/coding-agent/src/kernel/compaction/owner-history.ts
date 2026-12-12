@@ -2,7 +2,7 @@
 
 import type { SessionEntry } from "../session/session-entries.ts";
 import type { AgentMessage } from "../types.ts";
-import { isPlainRecord } from "./utils.ts";
+import { isCanonicalIsoTimestamp, isPlainRecord } from "../utils/value-guards.ts";
 
 export interface CompactionOwnerInput {
 	readonly entryId: string;
@@ -40,9 +40,7 @@ function valid(value: unknown): value is CompactionOwnerInput {
 		value.sourceId.endsWith(`/${value.entryId}`) &&
 		typeof value.digest === "string" &&
 		/^[a-f0-9]{16}$/.test(value.digest) &&
-		typeof value.createdAt === "string" &&
-		Number.isFinite(Date.parse(value.createdAt)) &&
-		new Date(value.createdAt).toISOString() === value.createdAt &&
+		isCanonicalIsoTimestamp(value.createdAt) &&
 		typeof value.text === "string" &&
 		value.text.trim().length > 0 &&
 		value.text.length <= COMPACTION_OWNER_INPUT_MAX_CHARS

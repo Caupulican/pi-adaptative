@@ -8,6 +8,7 @@
 import { PI_PARENT_PID_ENV, PI_PARENT_SESSION_ENV, PI_TASK_REF_ENV } from "../core/process-identity.ts";
 import { getSessionRole, setTerminalSessionMode } from "../core/session-role.ts";
 import { PI_WORKTREE_LANE_ENV } from "../core/worktree-sync/lane-binding.ts";
+import { isTruthyEnvFlag } from "../kernel/utils/environment-flags.ts";
 import { type Args, resolveAppMode } from "./args.ts";
 
 /** First arguments that run a command instead of a session. */
@@ -23,11 +24,6 @@ const COMMAND_ARGUMENTS = new Set([
 	"config",
 	"auth",
 ]);
-
-export function isTruthyEnvFlag(value: string | undefined): boolean {
-	if (!value) return false;
-	return value === "1" || value.toLowerCase() === "true" || value.toLowerCase() === "yes";
-}
 
 /**
  * CLI sugar over the cross-process environment contract: the flags and a launcher-provided env are

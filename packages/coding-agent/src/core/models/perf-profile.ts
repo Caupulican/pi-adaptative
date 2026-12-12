@@ -12,6 +12,7 @@ import { createEmptyUsage } from "@caupulican/pi-ai/usage";
 import type { StreamFn } from "../../kernel/index.ts";
 import { estimateProviderRequestTokens } from "../../kernel/provider-request-estimator.ts";
 import { isStreamStallError, type StreamIdleOptions } from "../../kernel/reliability/index.ts";
+import { isPositiveSafeInteger, isRecordObject } from "../util/value-guards.ts";
 
 const PERF_EWMA_ALPHA = 0.3;
 const DEFERRED_HEADERS_MAX_GAP_MS = 100;
@@ -75,30 +76,39 @@ export interface ModelPerfProfileStreamRecorder {
 }
 
 export function isModelPerfProfile(value: unknown): value is ModelPerfProfile {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const record = value as Record<string, unknown>;
-	const samples = record.samples;
+	if (!isRecordObject(value)) return false;
+	const samples = value.samples;
 	return (
-		(record.prefillTokensPerSecond === undefined || isPositiveFiniteNumber(record.prefillTokensPerSecond)) &&
-		(record.decodeTokensPerSecond === undefined || isPositiveFiniteNumber(record.decodeTokensPerSecond)) &&
-		(record.loadMs === undefined || isPositiveFiniteNumber(record.loadMs)) &&
-		(record.firstProgressStall === undefined || isModelPerfStall(record.firstProgressStall)) &&
-		(record.connectStall === undefined || isModelPerfStall(record.connectStall)) &&
+		(value.prefillTokensPerSecond === undefined || isPositiveFiniteNumber(value.prefillTokensPerSecond)) &&
+		(value.decodeTokensPerSecond === undefined || isPositiveFiniteNumber(value.decodeTokensPerSecond)) &&
+		(value.loadMs === undefined || isPositiveFiniteNumber(value.loadMs)) &&
+		(value.firstProgressStall === undefined || isModelPerfStall(value.firstProgressStall)) &&
+		(value.connectStall === undefined || isModelPerfStall(value.connectStall)) &&
 		typeof samples === "number" &&
 		Number.isInteger(samples) &&
 		samples >= 0 &&
-		typeof record.updatedAt === "string"
+		typeof value.updatedAt === "string"
 	);
 }
 
+/** Measured work takes priority over a stall. A connect stall takes priority over a first-progress stall. */
+function perfObservation(sample: ModelPerfSample) {
+	const prefillTokensPerSecond = prefillRateFromSample(sample);
+	const decodeTokensPerSecond = decodeRateFromSample(sample);
+	const loadMs = isPositiveFiniteNumber(sample.loadMs) ? sample.loadMs : undefined;
+	if (prefillTokensPerSecond !== undefined || decodeTokensPerSecond !== undefined || loadMs !== undefined)
+		return { kind: "measured", prefillTokensPerSecond, decodeTokensPerSecond, loadMs } as const;
+	const { promptTokens, connectStallMs, firstProgressStallMs } = sample;
+	if (!isPositiveFiniteNumber(promptTokens)) return undefined;
+	if (isPositiveFiniteNumber(connectStallMs))
+		return { kind: "connectStall", elapsedMs: connectStallMs, promptTokens } as const;
+	if (isPositiveFiniteNumber(firstProgressStallMs))
+		return { kind: "firstProgressStall", elapsedMs: firstProgressStallMs, promptTokens } as const;
+	return undefined;
+}
+
 export function hasUsableModelPerfSample(sample: ModelPerfSample): boolean {
-	return (
-		prefillRateFromSample(sample) !== undefined ||
-		decodeRateFromSample(sample) !== undefined ||
-		isPositiveFiniteNumber(sample.loadMs) ||
-		((isPositiveFiniteNumber(sample.firstProgressStallMs) || isPositiveFiniteNumber(sample.connectStallMs)) &&
-			isPositiveFiniteNumber(sample.promptTokens))
-	);
+	return perfObservation(sample) !== undefined;
 }
 
 export function updateModelPerfProfile(
@@ -106,66 +116,32 @@ export function updateModelPerfProfile(
 	sample: ModelPerfSample,
 	at: string = sample.at ?? new Date().toISOString(),
 ): ModelPerfProfile | undefined {
-	const prefillRate = prefillRateFromSample(sample);
-	const decodeRate = decodeRateFromSample(sample);
-	const loadMs = isPositiveFiniteNumber(sample.loadMs) ? sample.loadMs : undefined;
-	const firstProgressStallMs = isPositiveFiniteNumber(sample.firstProgressStallMs)
-		? sample.firstProgressStallMs
-		: undefined;
-	const connectStallMs = isPositiveFiniteNumber(sample.connectStallMs) ? sample.connectStallMs : undefined;
-	const stallPromptTokens = isPositiveFiniteNumber(sample.promptTokens) ? sample.promptTokens : undefined;
-	if (
-		prefillRate === undefined &&
-		decodeRate === undefined &&
-		loadMs === undefined &&
-		(firstProgressStallMs !== undefined || connectStallMs !== undefined) &&
-		stallPromptTokens !== undefined
-	) {
-		const stallField = connectStallMs !== undefined ? "connectStall" : "firstProgressStall";
-		const elapsedMs = connectStallMs ?? firstProgressStallMs;
-		if (elapsedMs === undefined) return current;
-		const previous = current?.[stallField];
-		const comparablePrompt =
-			previous !== undefined &&
-			stallPromptTokens >= previous.promptTokens / 2 &&
-			stallPromptTokens <= previous.promptTokens * 2;
+	const observation = perfObservation(sample);
+	if (!observation) return current;
+	const samples = current?.samples ?? 0;
+	if (observation.kind !== "measured") {
+		const { kind, elapsedMs, promptTokens } = observation;
+		const previous = current?.[kind];
 		return {
 			...current,
-			[stallField]: {
+			[kind]: {
 				elapsedMs,
-				promptTokens: stallPromptTokens,
-				consecutive: comparablePrompt ? previous.consecutive + 1 : 1,
+				promptTokens,
+				consecutive: previous && isComparableStall(previous, promptTokens) ? previous.consecutive + 1 : 1,
 				observedAt: at,
 			},
-			samples: current?.samples ?? 0,
+			samples,
 			updatedAt: at,
 		};
 	}
-	if (prefillRate === undefined && decodeRate === undefined && loadMs === undefined) return current;
-
-	const previousSamples = current?.samples ?? 0;
-	const validPreviousDecode =
-		current?.decodeTokensPerSecond !== undefined && current.decodeTokensPerSecond <= MAX_DECODE_TOKENS_PER_SECOND
-			? current.decodeTokensPerSecond
-			: undefined;
-	return {
-		...(prefillRate !== undefined && {
-			prefillTokensPerSecond: updateEwma(current?.prefillTokensPerSecond, prefillRate, previousSamples),
-		}),
-		...(prefillRate === undefined && current?.prefillTokensPerSecond !== undefined
-			? { prefillTokensPerSecond: current.prefillTokensPerSecond }
-			: {}),
-		...(decodeRate !== undefined && {
-			decodeTokensPerSecond: updateEwma(validPreviousDecode, decodeRate, previousSamples),
-		}),
-		...(decodeRate === undefined && validPreviousDecode !== undefined
-			? { decodeTokensPerSecond: validPreviousDecode }
-			: {}),
-		...(loadMs !== undefined && { loadMs: updateEwma(current?.loadMs, loadMs, previousSamples) }),
-		...(loadMs === undefined && current?.loadMs !== undefined ? { loadMs: current.loadMs } : {}),
-		samples: previousSamples + 1,
-		updatedAt: at,
-	};
+	const next: ModelPerfProfile = { samples: samples + 1, updatedAt: at };
+	for (const field of ["prefillTokensPerSecond", "decodeTokensPerSecond", "loadMs"] as const) {
+		const measured = observation[field];
+		const previous = field === "decodeTokensPerSecond" ? boundedDecodeRate(current?.[field]) : current?.[field];
+		if (measured !== undefined) next[field] = updateEwma(previous, measured, samples);
+		else if (previous !== undefined) next[field] = previous;
+	}
+	return next;
 }
 
 export function resolveAdaptiveStreamIdleOptions(input: AdaptiveStreamIdleInput): Partial<StreamIdleOptions> {
@@ -417,23 +393,28 @@ function prefillRateFromSample(sample: ModelPerfSample): number | undefined {
 	const durationMs = isPositiveFiniteNumber(sample.headersToFirstTokenMs)
 		? sample.headersToFirstTokenMs
 		: sample.requestToFirstTokenMs;
-	if (!isPositiveFiniteNumber(durationMs) || durationMs < MIN_PREFILL_DURATION_MS) return undefined;
-	return tokensPerSecond(sample.promptTokens, durationMs);
+	return tokensPerSecond(sample.promptTokens, durationMs, MIN_PREFILL_DURATION_MS);
 }
 
 function decodeRateFromSample(sample: ModelPerfSample): number | undefined {
 	if (!isPositiveFiniteNumber(sample.completionTokens) || sample.completionTokens < MIN_DECODE_TOKENS) {
 		return undefined;
 	}
-	if (!isPositiveFiniteNumber(sample.firstTokenToDoneMs) || sample.firstTokenToDoneMs < MIN_DECODE_DURATION_MS) {
-		return undefined;
-	}
-	const rate = tokensPerSecond(sample.completionTokens, sample.firstTokenToDoneMs);
+	return boundedDecodeRate(
+		tokensPerSecond(sample.completionTokens, sample.firstTokenToDoneMs, MIN_DECODE_DURATION_MS),
+	);
+}
+
+function boundedDecodeRate(rate: number | undefined): number | undefined {
 	return rate !== undefined && rate <= MAX_DECODE_TOKENS_PER_SECOND ? rate : undefined;
 }
 
-function tokensPerSecond(tokens: number | undefined, durationMs: number | undefined): number | undefined {
-	if (!isPositiveFiniteNumber(tokens) || !isPositiveFiniteNumber(durationMs)) return undefined;
+function tokensPerSecond(
+	tokens: number | undefined,
+	durationMs: number | undefined,
+	minMs: number,
+): number | undefined {
+	if (!isPositiveFiniteNumber(tokens) || !isPositiveFiniteNumber(durationMs) || durationMs < minMs) return undefined;
 	return tokens / (durationMs / 1000);
 }
 
@@ -447,15 +428,12 @@ function isPositiveFiniteNumber(value: unknown): value is number {
 }
 
 function isModelPerfStall(value: unknown): value is ModelPerfStall {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const record = value as Record<string, unknown>;
+	if (!isRecordObject(value)) return false;
 	return (
-		isPositiveFiniteNumber(record.elapsedMs) &&
-		isPositiveFiniteNumber(record.promptTokens) &&
-		typeof record.consecutive === "number" &&
-		Number.isSafeInteger(record.consecutive) &&
-		record.consecutive > 0 &&
-		typeof record.observedAt === "string"
+		isPositiveFiniteNumber(value.elapsedMs) &&
+		isPositiveFiniteNumber(value.promptTokens) &&
+		isPositiveSafeInteger(value.consecutive) &&
+		typeof value.observedAt === "string"
 	);
 }
 

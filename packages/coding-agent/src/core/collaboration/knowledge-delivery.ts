@@ -3,15 +3,16 @@
  * immediately before the helper prompts. The block is never written to a job record, a process argument or the
  * environment; a helper whose parent is gone starts without it.
  */
+import { isRecordObject } from "../util/value-guards.ts";
 import { MAX_COLLABORATION_KNOWLEDGE_BYTES } from "./job-record.ts";
 
 /** The IPC surface both halves need: the child process on the parent side, `process` on the helper side. */
 export interface KnowledgeChannelPort {
-	/** Throws or reports an error when the channel is gone. */
-	send(message: object, onSent: (error: Error | null) => void): void;
-	onMessage(listener: (value: unknown) => void): () => void;
-	/** The channel ended: disconnect, or the other process exited. */
-	onClose(listener: () => void): () => void;
+	readonly connected: boolean;
+	send?(message: object, onSent: (error: Error | null) => void): void;
+	on(event: "message", listener: (value: unknown) => void): void;
+	once(event: "disconnect" | "exit", listener: () => void): void;
+	off(event: "message" | "disconnect" | "exit", listener: (value: unknown) => void): void;
 }
 
 /** What the helper got for a turn whose record names granted versions. */
@@ -30,16 +31,51 @@ export function turnExpectsKnowledge(
 	return !answering && (agent.knowledgeReferences?.length ?? 0) > 0;
 }
 
-function isTurnMessage(value: unknown, type: string, turnId: string): value is Record<string, unknown> {
+export function isTurnMessage(value: unknown, type: string, turnId: string): value is Record<string, unknown> {
 	return (
-		typeof value === "object" &&
-		value !== null &&
-		!Array.isArray(value) &&
-		"type" in value &&
-		value.type === type &&
-		"turnId" in value &&
-		value.turnId === turnId
+		isRecordObject(value) && "type" in value && value.type === type && "turnId" in value && value.turnId === turnId
 	);
+}
+
+/** Each end owns one listener set, released synchronously on the first terminal event. */
+function listenForKnowledge<T>(
+	port: KnowledgeChannelPort,
+	signal: AbortSignal | undefined,
+	ended: T,
+	onMessage: (value: unknown) => void,
+) {
+	const { promise, resolve } = Promise.withResolvers<T>();
+	const end = () => settle(ended);
+	const stopAbort = () => signal?.removeEventListener("abort", end);
+	let settled = false;
+	const settle = (result: T) => {
+		if (settled) return;
+		settled = true;
+		port.off("message", onMessage);
+		port.off("disconnect", end);
+		port.off("exit", end);
+		stopAbort();
+		resolve(result);
+	};
+	port.on("message", onMessage);
+	port.once("disconnect", end);
+	port.once("exit", end);
+	signal?.addEventListener("abort", end, { once: true });
+	const send = (message: object, success?: T) => {
+		if (settled) return;
+		try {
+			if (!port.send || !port.connected) return end();
+			// Only the reply commits the grant. An abort after handoff cannot take it back.
+			if (success !== undefined) stopAbort();
+			port.send(message, (error) => {
+				if (error) end();
+				else if (success !== undefined) settle(success);
+			});
+		} catch {
+			end();
+		}
+	};
+	return { promise, settle, send };
 }
 
 /** Helper side: ask once, then wait for the parent's answer or the channel's end. Never reads the block from disk. */
@@ -48,41 +84,23 @@ export function requestTurnKnowledge(
 	turnId: string,
 	signal?: AbortSignal,
 ): Promise<CollaborationKnowledgeRelease> {
-	if (!port || signal?.aborted) return Promise.resolve({ kind: "undelivered" });
-	return new Promise((resolve) => {
-		let settled = false;
-		const settle = (release: CollaborationKnowledgeRelease) => {
-			if (settled) return;
-			settled = true;
-			stopMessages();
-			stopClose();
-			signal?.removeEventListener("abort", onAbort);
-			resolve(release);
-		};
-		const onAbort = () => settle({ kind: "undelivered" });
-		const stopMessages = port.onMessage((value) => {
-			if (!isTurnMessage(value, "knowledge", turnId)) return;
-			const text = value.text;
-			if (text === undefined) return settle({ kind: "withdrawn" });
-			settle(
-				typeof text === "string" &&
-					text.trim() &&
-					!text.includes("\0") &&
-					Buffer.byteLength(text, "utf8") <= MAX_COLLABORATION_KNOWLEDGE_BYTES
-					? { kind: "delivered", text }
-					: { kind: "undelivered" },
-			);
-		});
-		const stopClose = port.onClose(() => settle({ kind: "undelivered" }));
-		signal?.addEventListener("abort", onAbort, { once: true });
-		try {
-			port.send({ type: "need-knowledge", turnId }, (error) => {
-				if (error) settle({ kind: "undelivered" });
-			});
-		} catch {
-			settle({ kind: "undelivered" });
-		}
+	const missing = { kind: "undelivered" } as const;
+	if (!port || signal?.aborted) return Promise.resolve(missing);
+	const turn = listenForKnowledge<CollaborationKnowledgeRelease>(port, signal, missing, (value) => {
+		if (!isTurnMessage(value, "knowledge", turnId)) return;
+		const text = value.text;
+		if (text === undefined) return turn.settle({ kind: "withdrawn" });
+		turn.settle(
+			typeof text === "string" &&
+				text.trim() &&
+				!text.includes("\0") &&
+				Buffer.byteLength(text, "utf8") <= MAX_COLLABORATION_KNOWLEDGE_BYTES
+				? { kind: "delivered", text }
+				: missing,
+		);
 	});
+	turn.send({ type: "need-knowledge", turnId });
+	return turn.promise;
 }
 
 /**
@@ -96,43 +114,19 @@ export function answerTurnKnowledge(
 	current: () => string | undefined,
 	signal?: AbortSignal,
 ): Promise<"answered" | "ended"> {
-	return new Promise((resolve) => {
-		let settled = false;
-		const settle = (outcome: "answered" | "ended") => {
-			if (settled) return;
-			settled = true;
-			stopMessages();
-			stopClose();
-			signal?.removeEventListener("abort", onAbort);
-			resolve(outcome);
-		};
-		// Once the answer is handed to the channel only its send result, or the channel's end, settles: an abort then
-		// could not take back an answer the helper may already be prompting with.
-		let answering = false;
-		const onAbort = () => {
-			if (!answering) settle("ended");
-		};
-		const stopMessages = port.onMessage((value) => {
-			if (isTurnMessage(value, "terminal", turnId)) return settle("ended");
-			if (answering || !isTurnMessage(value, "need-knowledge", turnId)) return;
-			answering = true;
-			let text: string | undefined;
-			try {
-				text = current() || undefined;
-			} catch {
-				// A grant that cannot be re-checked is not delivered; the helper is told it was withdrawn.
-				text = undefined;
-			}
-			try {
-				port.send({ type: "knowledge", turnId, ...(text === undefined ? {} : { text }) }, (error) =>
-					settle(error ? "ended" : "answered"),
-				);
-			} catch {
-				settle("ended");
-			}
-		});
-		const stopClose = port.onClose(() => settle("ended"));
-		if (signal?.aborted) settle("ended");
-		else signal?.addEventListener("abort", onAbort, { once: true });
+	if (!port.connected || !port.send || signal?.aborted) return Promise.resolve("ended");
+	let answering = false;
+	const turn = listenForKnowledge<"answered" | "ended">(port, signal, "ended", (value) => {
+		if (isTurnMessage(value, "terminal", turnId)) return turn.settle("ended");
+		if (answering || !isTurnMessage(value, "need-knowledge", turnId)) return;
+		answering = true;
+		let text: string | undefined;
+		try {
+			text = current() || undefined;
+		} catch {
+			// A grant that cannot be re-checked is withdrawn.
+		}
+		turn.send({ type: "knowledge", turnId, ...(text === undefined ? {} : { text }) }, "answered");
 	});
+	return turn.promise;
 }

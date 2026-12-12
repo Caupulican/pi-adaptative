@@ -5,19 +5,13 @@
  */
 
 import type { WorktreeSyncEngineDeps } from "./git-engine.ts";
-import { resolveRepoContext, runGit } from "./git-engine.ts";
+import { resolveRepoContext, revParseBranch, runGit } from "./git-engine.ts";
 import { readLane } from "./store.ts";
 
 export interface LaneTipContainedArgs {
 	readonly laneKey: string;
 	/** The lane whose branch must contain this lane's tip; main when omitted. */
 	readonly intoLaneKey?: string;
-}
-
-async function branchSha(deps: WorktreeSyncEngineDeps, topLevel: string, branch: string): Promise<string | undefined> {
-	const result = await runGit(deps, topLevel, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
-	if (result.code !== 0) return undefined;
-	return result.stdout.trim() || undefined;
 }
 
 /**
@@ -36,8 +30,8 @@ export async function laneTipContained(
 	const intoBranch =
 		args.intoLaneKey === undefined ? ctx.mainBranch : (await readLane(ctx.paths, args.intoLaneKey))?.branch;
 	if (intoBranch === undefined) return undefined;
-	const tip = await branchSha(deps, ctx.topLevel, lane.branch);
-	const target = await branchSha(deps, ctx.topLevel, intoBranch);
+	const tip = await revParseBranch(deps, ctx.topLevel, lane.branch);
+	const target = await revParseBranch(deps, ctx.topLevel, intoBranch);
 	if (!tip || !target) return false;
 	const result = await runGit(deps, ctx.topLevel, ["merge-base", "--is-ancestor", tip, target]);
 	if (result.code === 0) return true;

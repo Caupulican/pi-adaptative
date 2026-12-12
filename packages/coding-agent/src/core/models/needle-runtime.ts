@@ -1,16 +1,21 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { platform as osPlatform } from "node:os";
 import { join } from "node:path";
-import { type Readable, Transform } from "node:stream";
+import { Transform } from "node:stream";
+import { sha256File } from "../../kernel/storage/bounded-file.ts";
 import { modelsDir as agentModelsDir, runtimesDir as agentRuntimesDir } from "../agent-paths.ts";
 import {
 	createRuntimeCommandRunner,
 	fetchRuntimeDownload,
 	type RuntimeCommandRunner,
+	readRuntimeManifest,
 	runtimeCommandAvailable,
+	runtimeCommandErrorTail,
 	tryFileSizeBytes,
+	venvExecutable,
 	writeRuntimeDownload,
+	writeRuntimeManifest,
 } from "./runtime-process.ts";
 
 /**
@@ -126,7 +131,7 @@ const NEEDLE_COMMAND_TIMEOUT_MS = 10 * 60_000;
 const NEEDLE_KILL_GRACE_MS = 2_000;
 
 const NEEDLE_SMOKE_QUERY = "What's the weather in San Francisco?";
-const NEEDLE_SMOKE_TOOLS = [
+export const NEEDLE_SMOKE_TOOLS = [
 	{
 		name: "get_weather",
 		description: "Get current weather for a city.",
@@ -198,15 +203,6 @@ export interface NeedleRuntimeDeps {
 	weightsIntegrity?: NeedleWeightsIntegrity;
 }
 
-interface NeedleInstallMetadata {
-	commit: string;
-	entryCommand: string;
-}
-
-function tailLines(value: string | undefined, count = 3): string {
-	return value?.trim().split("\n").slice(-count).join("\n") || "unknown error";
-}
-
 /** Pass bytes through unchanged while feeding them into a running hash — lets a single `pipeline()`
  * call both write the download to disk and compute its sha256 in one streaming pass. */
 function hashingPassThrough(hash: ReturnType<typeof createHash>): Transform {
@@ -267,48 +263,22 @@ export class NeedleRuntime {
 		return join(this.runtimeDir(), "venv");
 	}
 
-	private _pythonPath(): string {
-		return this._platform() === "win32"
-			? join(this._venvDir(), "Scripts", "python.exe")
-			: join(this._venvDir(), "bin", "python");
-	}
-
 	/** The installed `needle` console script (from `[project.scripts]`, written by `pip install -e`)
 	 * — the only invokable entry point, since `needle/cli.py` has no `__main__` guard. */
 	private _entryPath(): string {
-		return this._platform() === "win32"
-			? join(this._venvDir(), "Scripts", "needle.exe")
-			: join(this._venvDir(), "bin", "needle");
-	}
-
-	private _manifestPath(): string {
-		return join(this.runtimeDir(), "install.json");
-	}
-
-	private _readManifest(): NeedleInstallMetadata | undefined {
-		try {
-			const parsed = JSON.parse(readFileSync(this._manifestPath(), "utf8")) as {
-				commit?: unknown;
-				entryCommand?: unknown;
-			};
-			return typeof parsed.commit === "string" && typeof parsed.entryCommand === "string"
-				? { commit: parsed.commit, entryCommand: parsed.entryCommand }
-				: undefined;
-		} catch {
-			return undefined;
-		}
-	}
-
-	private _writeManifest(metadata: NeedleInstallMetadata): void {
-		writeFileSync(this._manifestPath(), JSON.stringify(metadata, null, "\t"));
+		return venvExecutable(this._venvDir(), this._platform(), "needle");
 	}
 
 	async detect(): Promise<NeedleDetectResult> {
 		const installed = this._exists(this._entryPath());
+		const manifest = readRuntimeManifest(this.runtimeDir());
 		return {
 			installed,
 			installDir: installed ? this.runtimeDir() : undefined,
-			commit: this._readManifest()?.commit,
+			commit:
+				typeof manifest?.commit === "string" && typeof manifest.entryCommand === "string"
+					? manifest.commit
+					: undefined,
 			pythonAvailable: this._hasCommand("python3"),
 			checkpointPresent: this._exists(this.checkpointPath()),
 		};
@@ -345,37 +315,40 @@ export class NeedleRuntime {
 
 		onProgress?.(`Creating isolated Python venv at ${this._venvDir()}…`);
 		const venv = await this._runCommand("python3", ["-m", "venv", this._venvDir()]);
-		if (!venv.ok) return { ok: false, error: `setup-fail: ${tailLines(venv.error ?? venv.stderr)}` };
-		if (!this._exists(this._pythonPath())) {
-			return { ok: false, error: `setup-fail: venv created but ${this._pythonPath()} was not found` };
+		if (!venv.ok) return { ok: false, error: `setup-fail: ${runtimeCommandErrorTail(venv.error ?? venv.stderr)}` };
+		const python = venvExecutable(this._venvDir(), this._platform(), "python");
+		if (!this._exists(python)) {
+			return { ok: false, error: `setup-fail: venv created but ${python} was not found` };
 		}
 
 		onProgress?.("Upgrading pip inside the pi-managed venv…");
-		const pipUpgrade = await this._runCommand(this._pythonPath(), ["-m", "pip", "install", "--upgrade", "pip"]);
+		const pipUpgrade = await this._runCommand(python, ["-m", "pip", "install", "--upgrade", "pip"]);
 		if (!pipUpgrade.ok) {
-			return { ok: false, error: `setup-fail: ${tailLines(pipUpgrade.error ?? pipUpgrade.stderr)}` };
+			return { ok: false, error: `setup-fail: ${runtimeCommandErrorTail(pipUpgrade.error ?? pipUpgrade.stderr)}` };
 		}
 
 		onProgress?.("Installing needle (editable) into the pi-managed venv…");
-		const install = await this._runCommand(this._pythonPath(), ["-m", "pip", "install", "-e", srcDir]);
-		if (!install.ok) return { ok: false, error: `setup-fail: ${tailLines(install.error ?? install.stderr)}` };
+		const install = await this._runCommand(python, ["-m", "pip", "install", "-e", srcDir]);
+		if (!install.ok)
+			return { ok: false, error: `setup-fail: ${runtimeCommandErrorTail(install.error ?? install.stderr)}` };
 
 		const cudaAvailable = this._hasNvidiaGpu();
 		onProgress?.(cudaAvailable ? "Installing JAX (CUDA 12 backend)…" : "Installing JAX (CPU backend)…");
 		const jaxArgs = cudaAvailable ? ["jax[cuda12]"] : ["jax"];
-		const jax = await this._runCommand(this._pythonPath(), ["-m", "pip", "install", "-U", ...jaxArgs]);
-		if (!jax.ok) return { ok: false, error: `setup-fail: ${tailLines(jax.error ?? jax.stderr)}` };
+		const jax = await this._runCommand(python, ["-m", "pip", "install", "-U", ...jaxArgs]);
+		if (!jax.ok) return { ok: false, error: `setup-fail: ${runtimeCommandErrorTail(jax.error ?? jax.stderr)}` };
 
 		onProgress?.("Verifying the needle install…");
-		const verify = await this._runCommand(this._pythonPath(), ["-c", "import jax, needle; print(needle.__file__)"]);
-		if (!verify.ok) return { ok: false, error: `verify-fail: ${tailLines(verify.error ?? verify.stderr)}` };
+		const verify = await this._runCommand(python, ["-c", "import jax, needle; print(needle.__file__)"]);
+		if (!verify.ok)
+			return { ok: false, error: `verify-fail: ${runtimeCommandErrorTail(verify.error ?? verify.stderr)}` };
 
 		const entryCommand = this._entryPath();
 		if (!this._exists(entryCommand)) {
 			return { ok: false, error: `verify-fail: install reported success but ${entryCommand} was not found` };
 		}
 
-		this._writeManifest({ commit: NEEDLE_PINNED_COMMIT, entryCommand });
+		writeRuntimeManifest(this.runtimeDir(), { commit: NEEDLE_PINNED_COMMIT, entryCommand });
 		onProgress?.("needle installed.");
 		return { ok: true };
 	}
@@ -387,22 +360,16 @@ export class NeedleRuntime {
 	 * commit for a public repo via `git fetch <sha>`, not just refs.
 	 */
 	private async _cloneAtPinnedCommit(srcDir: string): Promise<{ ok: boolean; error?: string }> {
-		const init = await this._runCommand("git", ["init", "-q", srcDir]);
-		if (!init.ok) return { ok: false, error: `clone-fail: ${tailLines(init.error ?? init.stderr)}` };
-		const remote = await this._runCommand("git", ["-C", srcDir, "remote", "add", "origin", NEEDLE_REPO_URL]);
-		if (!remote.ok) return { ok: false, error: `clone-fail: ${tailLines(remote.error ?? remote.stderr)}` };
-		const fetched = await this._runCommand("git", [
-			"-C",
-			srcDir,
-			"fetch",
-			"--depth",
-			"1",
-			"origin",
-			NEEDLE_PINNED_COMMIT,
-		]);
-		if (!fetched.ok) return { ok: false, error: `clone-fail: ${tailLines(fetched.error ?? fetched.stderr)}` };
-		const checkout = await this._runCommand("git", ["-C", srcDir, "checkout", "-q", "FETCH_HEAD"]);
-		if (!checkout.ok) return { ok: false, error: `clone-fail: ${tailLines(checkout.error ?? checkout.stderr)}` };
+		for (const args of [
+			["init", "-q", srcDir],
+			["-C", srcDir, "remote", "add", "origin", NEEDLE_REPO_URL],
+			["-C", srcDir, "fetch", "--depth", "1", "origin", NEEDLE_PINNED_COMMIT],
+			["-C", srcDir, "checkout", "-q", "FETCH_HEAD"],
+		]) {
+			const result = await this._runCommand("git", args);
+			if (!result.ok)
+				return { ok: false, error: `clone-fail: ${runtimeCommandErrorTail(result.error ?? result.stderr)}` };
+		}
 		return { ok: true };
 	}
 
@@ -416,18 +383,29 @@ export class NeedleRuntime {
 	 * module-level SECURITY note) — so every download is verified against the pinned sha256+size
 	 * ({@link NEEDLE_WEIGHTS_SHA256}/{@link NEEDLE_WEIGHTS_BYTES}, overridable only via the
 	 * `weightsIntegrity` test seam) computed in the same streaming pass that writes the file, with the
-	 * partial/mismatched file deleted on ANY failure — this never leaves an unverified or wrong pickle
-	 * sitting where {@link runFunctionCall} would load it.
+	 * staged file discarded on failure. Existing matching-size checkpoints must pass the same pin
+	 * before reuse. A rejected cache entry is left untouched and never triggers an implicit download.
 	 */
 	async downloadWeights(onProgress?: (status: string) => void): Promise<NeedleWeightsDownloadResult> {
 		const destPath = this.checkpointPath();
 		const url = `https://huggingface.co/${NEEDLE_HF_MODEL_REPO}/resolve/main/${NEEDLE_CHECKPOINT_FILENAME}`;
 		mkdirSync(this.modelsDir(), { recursive: true });
 
-		if (this._exists(destPath) && tryFileSizeBytes(destPath) === this._weightsIntegrity.bytes) {
-			onProgress?.(
-				`${NEEDLE_CHECKPOINT_FILENAME} already downloaded (${this._weightsIntegrity.bytes} bytes) — skipping.`,
-			);
+		const expected = this._weightsIntegrity;
+		const verify = (bytes: number | undefined, digest: string) => {
+			if (bytes === expected.bytes && digest === expected.sha256) return undefined;
+			return `integrity-fail: downloaded ${NEEDLE_CHECKPOINT_FILENAME} does not match the pinned checksum — expected sha256 ${expected.sha256} (${expected.bytes} bytes), got ${digest} (${bytes ?? 0} bytes). Refusing to use a pickle file that failed integrity verification.`;
+		};
+		if (this._exists(destPath) && tryFileSizeBytes(destPath) === expected.bytes) {
+			let digest: string;
+			try {
+				digest = await sha256File(destPath, undefined, expected.bytes);
+			} catch (error) {
+				return { ok: false, error: `integrity-fail: ${error instanceof Error ? error.message : String(error)}` };
+			}
+			const error = verify(tryFileSizeBytes(destPath), digest);
+			if (error !== undefined) return { ok: false, error };
+			onProgress?.(`${NEEDLE_CHECKPOINT_FILENAME} already downloaded (${expected.bytes} bytes) — skipping.`);
 			return { ok: true, path: destPath, skipped: true };
 		}
 
@@ -436,24 +414,13 @@ export class NeedleRuntime {
 		if (!download.ok) return download;
 
 		const hash = createHash("sha256");
-		let actualBytes: number | undefined;
-		let actualSha256 = "";
-		const written = await writeRuntimeDownload(download.body as unknown as Readable, destPath, {
+		const written = await writeRuntimeDownload(download.body, destPath, {
 			transform: hashingPassThrough(hash),
-			validateStaged: (stagedPath) => {
-				actualBytes = tryFileSizeBytes(stagedPath);
-				actualSha256 = hash.digest("hex");
-				return actualBytes === this._weightsIntegrity.bytes && actualSha256 === this._weightsIntegrity.sha256
-					? { ok: true }
-					: {
-							ok: false,
-							error: `integrity-fail: downloaded ${NEEDLE_CHECKPOINT_FILENAME} does not match the pinned checksum — expected sha256 ${this._weightsIntegrity.sha256} (${this._weightsIntegrity.bytes} bytes), got ${actualSha256} (${actualBytes ?? 0} bytes). Refusing to keep a pickle file that failed integrity verification.`,
-						};
-			},
+			validateStaged: (bytes) => verify(bytes, hash.digest("hex")),
 		});
 		if (!written.ok) return written;
 
-		onProgress?.(`${NEEDLE_CHECKPOINT_FILENAME} downloaded and verified (sha256 ${actualSha256}).`);
+		onProgress?.(`${NEEDLE_CHECKPOINT_FILENAME} downloaded and verified (sha256 ${expected.sha256}).`);
 		return { ok: true, path: destPath };
 	}
 
@@ -493,7 +460,7 @@ export class NeedleRuntime {
 		const result = await this._runCommand(entryCommand, argv);
 		const rawOutput = [result.stdout, result.stderr].filter(Boolean).join("\n");
 		if (!result.ok) {
-			return { ok: false, error: `run-fail: ${tailLines(result.error ?? result.stderr)}`, rawOutput };
+			return { ok: false, error: `run-fail: ${runtimeCommandErrorTail(result.error ?? result.stderr)}`, rawOutput };
 		}
 		return this._parseFunctionCall(result.stdout, rawOutput);
 	}

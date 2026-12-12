@@ -1,14 +1,15 @@
 import { existsSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { isPathWithinScope, matchesReviewScope, resolveReviewPath, safeRealpathSync } from "../autonomy/path-scope.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import { captureRepoDeliveryFingerprint } from "../objective-execution/repo-delivery-fingerprint.ts";
+import { findCandidateRepository } from "../system-one/candidate-snapshot.ts";
 import { discoverWorkRepositoryAsync } from "../system-one/work-diff.ts";
 import { TASK_DIRECTORY_STATE_CUSTOM_TYPE } from "../tasks/session-task-directory-store.ts";
 import { restoreTaskDirectoryState } from "../tasks/task-directory-state.ts";
-import { type PeerReviewScope, peerReviewDigest } from "./peer-review-journal.ts";
+import type { PeerReviewScope } from "./peer-review-journal.ts";
 
 interface ContextOwner {
 	getSessionManager(): SessionManager;
@@ -25,13 +26,8 @@ function locateCandidateRoot(targetPath: string): { kind: "repository" | "outcom
 	} catch {
 		current = dirname(current);
 	}
-	let probe = current;
-	while (!(existsSync(`${probe}/.git`) && (statSync(`${probe}/.git`).isFile() || existsSync(`${probe}/.git/HEAD`)))) {
-		const parent = dirname(probe);
-		if (parent === probe) return { kind: "outcome", root: current };
-		probe = parent;
-	}
-	return { kind: "repository", root: probe };
+	const root = findCandidateRepository(current);
+	return root ? { kind: "repository", root } : { kind: "outcome", root: current };
 }
 
 function cleanExtractedPath(raw: string): string {
@@ -91,25 +87,13 @@ function safeRealpath(targetPath: string): string {
 	}
 }
 
-function resolveCandidatePath(baseCwd: string, rawPath: string): string {
-	if (rawPath === "~") return homedir();
-	if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) return resolve(homedir(), rawPath.slice(2));
-	return resolve(baseCwd, rawPath);
-}
-
-function isSameOrWithinScope(targetPath: string, scopeRoot: string): boolean {
-	return (
-		isPathWithinScope(targetPath, scopeRoot) || isPathWithinScope(safeRealpath(targetPath), safeRealpath(scopeRoot))
-	);
-}
-
 function isWithinSessionScope(
 	candidate: { kind: "repository" | "outcome"; root: string },
 	sessionCandidate: { kind: "repository" | "outcome"; root: string } | undefined,
 ): boolean {
 	if (!sessionCandidate) return false;
 	if (sessionCandidate.kind === "outcome" && candidate.kind === "repository") return false;
-	return isSameOrWithinScope(candidate.root, sessionCandidate.root);
+	return matchesReviewScope(candidate.root, sessionCandidate.root, safeRealpath);
 }
 
 function isFilesystemRoot(targetPath: string): boolean {
@@ -154,29 +138,26 @@ export function resolvePeerReviewOperationCwd(
 		(request.newlyModifiedFiles ?? []).some((raw) => {
 			const file = cleanExtractedPath(raw);
 			if (!file) return false;
-			return isWithinSessionScope(locateCandidateRoot(resolveCandidatePath(baseCwd, file)), sessionCandidate);
+			return isWithinSessionScope(locateCandidateRoot(resolveReviewPath(baseCwd, file)), sessionCandidate);
 		});
 	const explicit = request.cwd?.trim() || request.scope?.trim();
 	if (explicit && !hasModifiedFileInSession) {
-		const candidate = locateCandidateRoot(resolveCandidatePath(baseCwd, explicit));
+		const candidate = locateCandidateRoot(resolveReviewPath(baseCwd, explicit));
 		if (isWithinSessionScope(candidate, sessionCandidate)) return undefined;
 		if (!isDisallowedCandidateRoot(candidate)) return candidate.root;
 	}
 	const counts = new Map<string, number>();
 	const recordPath = (rawPath: string, weight: number, fromEvidence: boolean) => {
 		if (!rawPath) return;
-		const resolved = resolveCandidatePath(baseCwd, rawPath);
-		if (fromEvidence && !existsSync(resolved) && !existsSync(dirname(resolved))) {
-			const probe = locateCandidateRoot(resolved);
-			if (probe.kind !== "repository") return;
-		}
+		const resolved = resolveReviewPath(baseCwd, rawPath);
 		const candidate = locateCandidateRoot(resolved);
+		if (fromEvidence && candidate.kind !== "repository" && !existsSync(resolved) && !existsSync(dirname(resolved)))
+			return;
 		if (isWithinSessionScope(candidate, sessionCandidate)) {
 			counts.set(sessionCandidate!.root, (counts.get(sessionCandidate!.root) ?? 0) + weight);
 			return;
 		}
-		if (fromEvidence && candidate.kind !== "repository") return;
-		if (!sessionCwd && candidate.kind !== "repository") return;
+		if ((fromEvidence || !sessionCwd) && candidate.kind !== "repository") return;
 		if (isDisallowedCandidateRoot(candidate)) return;
 		counts.set(candidate.root, (counts.get(candidate.root) ?? 0) + weight);
 	};
@@ -229,7 +210,7 @@ export function filterAdditionalVerificationScopes(
 			scopes.push(scope);
 			continue;
 		}
-		if (getRegisteredRoots().some((root) => isSameOrWithinScope(scope, root))) scopes.push(scope);
+		if (getRegisteredRoots().some((root) => matchesReviewScope(scope, root, safeRealpath))) scopes.push(scope);
 	}
 	return [...new Set(scopes)];
 }
@@ -317,8 +298,8 @@ export async function capturePeerReviewContext(
 	};
 	const objective = objectiveOf();
 	const outcomeEvidence = owner.getGoal()?.evidence ?? [];
-	const outcomeDigest = peerReviewDigest(outcomeEvidence);
-	const contractDigest = peerReviewDigest(objective ?? null);
+	const outcomeDigest = sha256Json(outcomeEvidence);
+	const contractDigest = sha256Json(objective ?? null);
 	const assertOwner = () => {
 		signal?.throwIfAborted();
 		if (
@@ -329,7 +310,7 @@ export async function capturePeerReviewContext(
 		)
 			throw new Error("Root advisor ownership or mode changed; review is stale.");
 		assertBranch();
-		if (peerReviewDigest(objectiveOf() ?? null) !== contractDigest)
+		if (sha256Json(objectiveOf() ?? null) !== contractDigest)
 			throw new Error("Root objective changed; review is stale.");
 	};
 	assertOwner();
@@ -349,7 +330,7 @@ export async function capturePeerReviewContext(
 		...(objective ? { objectiveId: objective.goalId } : {}),
 		contractDigest,
 		semanticEnabled,
-		candidateId: fingerprint ? fingerprint.digest : `snapshot:${peerReviewDigest([targetCwd, outcomeEvidence])}`,
+		candidateId: fingerprint ? fingerprint.digest : `snapshot:${sha256Json([targetCwd, outcomeEvidence])}`,
 		candidateKind: fingerprint ? "repository" : "snapshot",
 		...(fingerprint?.head ? { sourceRevision: fingerprint.head } : {}),
 	};
@@ -362,7 +343,7 @@ export async function capturePeerReviewContext(
 			assertOwner();
 			if (fingerprint ? current?.digest !== fingerprint.digest : current !== undefined)
 				throw new Error("Root review candidate changed; review is stale.");
-			if (!fingerprint && peerReviewDigest(owner.getGoal()?.evidence ?? []) !== outcomeDigest)
+			if (!fingerprint && sha256Json(owner.getGoal()?.evidence ?? []) !== outcomeDigest)
 				throw new Error("Root outcome evidence changed; review is stale.");
 		},
 	};

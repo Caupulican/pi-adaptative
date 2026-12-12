@@ -17,7 +17,8 @@ import type { ManagedToolResolver } from "../utils/tools-manager.ts";
 import { classifyYoloBoundary } from "./autonomy/edge-policy.ts";
 import { executeBashWithOperations } from "./bash-executor.ts";
 import { withoutHarnessLaunchEnv } from "./harness-environment.ts";
-import type { ResolvedEdgeSettings, ResolvedWindowsShellSettings } from "./settings/settings-schema.ts";
+import type { ResolvedEdgeSettings } from "./settings/settings-schema.ts";
+import { readShellSettings, type ShellSettingsSource } from "./settings/tool-runtime-settings.ts";
 import {
 	buildShellSessionContext,
 	createLocalPlatformShellOperations,
@@ -28,12 +29,9 @@ import type { BashOperations, BashResult } from "./tools/schemas/bash.ts";
 import { createWindowsShellEngineOperations } from "./tools/windows-shell-engine.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
-export interface BashExecutionControllerSettingsSource {
+export interface BashExecutionControllerSettingsSource extends ShellSettingsSource {
 	getEdgeSettings(): ResolvedEdgeSettings;
 	getExposeSessionEnvironment(): boolean;
-	getShellCommandPrefix(): string | undefined;
-	getShellPath(): string | undefined;
-	getWindowsShellSettings(): ResolvedWindowsShellSettings;
 }
 
 export interface BashExecutionControllerDeps {
@@ -105,55 +103,53 @@ export class BashExecutionController {
 	): Promise<BashResult> {
 		const abortController = new AbortController();
 		this._bashAbortControllers.add(abortController);
-
-		const commandPrefix = this.deps.getSettingsManager().getShellCommandPrefix();
-		const shellPath = this.deps.getSettingsManager().getShellPath();
-		const windowsShell = this.deps.getSettingsManager().getWindowsShellSettings();
-		const platform = options?.platform ?? process.platform;
-		const shellOperations = options?.operations ?? this.deps.getShellOperations?.();
-		const enableGitFilter = !shellOperations && !commandPrefix && !shellPath;
-		const cwd = this.deps.getSessionManager().getCwd();
-		const edgeSettings = this.deps.getSettingsManager().getEdgeSettings?.();
-		if (edgeSettings?.mode === "yolo") {
-			const boundary = classifyYoloBoundary({
-				toolName: "bash",
-				args: { command },
-				cwd,
-				scopeCwd: cwd,
-				denyCommands: edgeSettings.deny,
-			});
-			if (boundary) {
-				harnessLog.warn("edge", "a shell command was stopped at the yolo boundary", { kind: boundary.kind });
-				this._bashAbortControllers.delete(abortController);
-				throw new Error(
-					boundary.kind === "confirm"
-						? `Owner approval required: ${boundary.reason}`
-						: `YOLO hardline: ${boundary.reason}`,
-				);
-			}
-		}
-		const inheritedEnvironment: NodeJS.ProcessEnv = withoutHarnessLaunchEnv({
-			...process.env,
-			...this.deps.getEnvironment?.(cwd),
-		});
-		const environment: NodeJS.ProcessEnv =
-			shellOperations === undefined
-				? getShellEnv(inheritedEnvironment, platform, buildShellSessionContext(this.deps))
-				: inheritedEnvironment;
-		delete environment.BW_SESSION;
-		const operations = createLocalPlatformShellOperations(
-			{
-				shellPath,
-				commandPrefix,
-				operations: shellOperations,
-				sessionKey: this.shellSessionKey,
-				pythonEngine: options?.pythonEngine ?? windowsShell.pythonEngine,
-				engineOptions: { gnuToolsDir: windowsShell.gnuToolsDir },
-			},
-			platform,
-		);
-
 		try {
+			const settings = this.deps.getSettingsManager();
+			const { commandPrefix, shellPath, windowsShellPythonEngine, windowsShellEngineOptions } =
+				readShellSettings(settings);
+			const platform = options?.platform ?? process.platform;
+			const shellOperations = options?.operations ?? this.deps.getShellOperations?.();
+			const enableGitFilter = !shellOperations && !commandPrefix && !shellPath;
+			const cwd = this.deps.getSessionManager().getCwd();
+			const edgeSettings = settings.getEdgeSettings?.();
+			if (edgeSettings?.mode === "yolo") {
+				const boundary = classifyYoloBoundary({
+					toolName: "bash",
+					args: { command },
+					cwd,
+					scopeCwd: cwd,
+					denyCommands: edgeSettings.deny,
+				});
+				if (boundary) {
+					harnessLog.warn("edge", "a shell command was stopped at the yolo boundary", { kind: boundary.kind });
+					throw new Error(
+						boundary.kind === "confirm"
+							? `Owner approval required: ${boundary.reason}`
+							: `YOLO hardline: ${boundary.reason}`,
+					);
+				}
+			}
+			const inheritedEnvironment: NodeJS.ProcessEnv = withoutHarnessLaunchEnv({
+				...process.env,
+				...this.deps.getEnvironment?.(cwd),
+			});
+			const environment: NodeJS.ProcessEnv =
+				shellOperations === undefined
+					? getShellEnv(inheritedEnvironment, platform, buildShellSessionContext(this.deps))
+					: inheritedEnvironment;
+			delete environment.BW_SESSION;
+			const operations = createLocalPlatformShellOperations(
+				{
+					shellPath,
+					commandPrefix,
+					operations: shellOperations,
+					sessionKey: this.shellSessionKey,
+					pythonEngine: options?.pythonEngine ?? windowsShellPythonEngine,
+					engineOptions: windowsShellEngineOptions,
+				},
+				platform,
+			);
+
 			const preparedEnvironment =
 				shellOperations === undefined
 					? await prepareManagedShellEnvironment(command, environment, options?.managedToolResolver)

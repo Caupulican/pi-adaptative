@@ -6,6 +6,7 @@
  * then the span from the first opening brace to the last closing brace). Schema and trust checks
  * remain the caller's responsibility.
  */
+import { asRecord } from "@caupulican/pi-ai";
 export function parseModelOutputJsonObject(text: string): Record<string, unknown> | undefined {
 	const whole = parseJsonObject(text);
 	if (whole !== undefined) return whole ?? undefined;
@@ -30,10 +31,7 @@ export function parseModelOutputJsonObject(text: string): Record<string, unknown
 /** `undefined` means invalid JSON; `null` means valid JSON with a non-object top level. */
 function parseJsonObject(candidate: string): Record<string, unknown> | null | undefined {
 	try {
-		const parsed: unknown = JSON.parse(candidate);
-		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-			? (parsed as Record<string, unknown>)
-			: null;
+		return asRecord(JSON.parse(candidate)) ?? null;
 	} catch {
 		return undefined;
 	}

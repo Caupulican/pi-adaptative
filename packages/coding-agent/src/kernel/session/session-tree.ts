@@ -9,22 +9,45 @@ export interface SessionTreeEntryLike {
 	parentId: string | null;
 }
 
-export function invalidSessionParentCycle(entryId: string): Error {
-	return new Error(`Invalid session entry graph: parent cycle detected at entry "${entryId}".`);
+class SessionParentCycleError extends Error {
+	constructor(entryId: string) {
+		super(`Invalid session entry graph: parent cycle detected at entry "${entryId}".`);
+	}
 }
 
-/** Visit one bounded leaf-to-root ancestry through the session tree owner. */
+type SessionReader<T> = { getEntryCount(): number; getEntry(id: string): T | undefined };
+
+/** Walk toward the root, returning the entry where the visitor stopped or undefined after exhaustion. */
 export function visitSessionAncestry<T extends SessionTreeEntryLike>(
 	start: T | undefined,
-	byId: Pick<ReadonlyMap<string, T>, "size" | "get">,
+	byId: Pick<ReadonlyMap<string, T>, "size" | "get"> | SessionReader<T>,
 	visitor: (entry: T) => false | undefined,
-): void {
+): T | undefined {
 	let current = start;
-	let remainingEntries = byId.size + 1;
+	const session = "getEntryCount" in byId;
+	let remainingEntries = (session ? byId.getEntryCount() : byId.size) + 1;
 	while (current) {
-		if (remainingEntries-- === 0) throw invalidSessionParentCycle(current.id);
-		if (visitor(current) === false) return;
-		current = current.parentId ? byId.get(current.parentId) : undefined;
+		if (remainingEntries-- === 0) throw new SessionParentCycleError(current.id);
+		if (visitor(current) === false) return current;
+		if (!current.parentId) break;
+		current = session ? byId.getEntry(current.parentId) : byId.get(current.parentId);
+	}
+	return undefined;
+}
+
+/** Inclusive ancestry for evidence checks. Missing entries and cyclic walks cannot certify a relationship. */
+export function sessionEntryDescendsFrom(
+	reader: SessionReader<SessionTreeEntryLike>,
+	from: string,
+	ancestor: string,
+): boolean {
+	try {
+		return !!visitSessionAncestry(reader.getEntry(from), reader, (entry) =>
+			entry.id === ancestor ? false : undefined,
+		);
+	} catch (error) {
+		if (error instanceof SessionParentCycleError) return false;
+		throw error;
 	}
 }
 
@@ -91,7 +114,7 @@ export function indexSessionTree(fileEntries: readonly FileEntry[]) {
 		visitSessionAncestry(entry, byId, (current) => {
 			if (settledEntryIds.has(current.id)) return false;
 			if (activeEntryIds.has(current.id)) {
-				throw invalidSessionParentCycle(current.id);
+				throw new SessionParentCycleError(current.id);
 			}
 			activeEntryIds.add(current.id);
 			traversedEntryIds.push(current.id);

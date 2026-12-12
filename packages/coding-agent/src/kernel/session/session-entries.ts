@@ -15,6 +15,10 @@ export interface SessionEntryBase {
 	timestamp: string;
 }
 
+export function sessionEntryHeader(id: string, parentId: string | null) {
+	return { id, parentId, timestamp: new Date().toISOString() };
+}
+
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
@@ -178,7 +182,27 @@ export type SessionEntry =
 	| SessionInfoEntry
 	| SessionLifecycleEntry;
 
-export interface RequestSnapshotEntry extends SessionEntryBase {
+export interface RequestPrefixEvidence {
+	/**
+	 * Whether this request's provider-visible prefix is exactly the previous request's on the same lane
+	 * (model): true when the system prompt, the tools and every message the previous request sent are
+	 * unchanged and in place; false when something already sent changed; "unknown" for the first request
+	 * a process sees on a lane. A cold cache on an intact prefix is the provider's; on a broken one, ours.
+	 */
+	prefixIntact?: boolean | "unknown";
+	/** Where the prefix first differs: -1 for the system prompt or tools, else the message index. */
+	firstDivergentIndex?: number;
+	/** What first differs: `system`, `tools`, `removed`, or the message's role (`custom:<type>` for records). */
+	firstDivergentKind?: string;
+	/** Exact bounded proof that only the known replaceable request-only projection changed. */
+	requestOnlyProjectionReplacement?: true;
+	/** Exact bounded proof that only monotonic deferred tool-schema activation via `tool_search` expanded tools. */
+	toolSchemaDisclosureExpansion?: true;
+	/** Exact evidence that only the system prompt changed, apart from appended messages. */
+	systemPromptOnly?: true;
+}
+
+export interface RequestSnapshotEntry extends SessionEntryBase, RequestPrefixEvidence {
 	type: "request_snapshot";
 	requestId: string;
 	retryOfAssistantEntryId?: string;
@@ -197,21 +221,6 @@ export interface RequestSnapshotEntry extends SessionEntryBase {
 	 * request-local policy lowered, such as host-started turns.
 	 */
 	reasoning?: string;
-	/**
-	 * Whether this request's provider-visible prefix is exactly the previous request's on the same lane
-	 * (model): true when the system prompt, the tools and every message the previous request sent are
-	 * unchanged and in place; false when something already sent changed; "unknown" for the first request
-	 * a process sees on a lane. A cold cache on an intact prefix is the provider's; on a broken one, ours.
-	 */
-	prefixIntact?: boolean | "unknown";
-	/** Where the prefix first differs: -1 for the system prompt or tools, else the message index. */
-	firstDivergentIndex?: number;
-	/** What first differs: `system`, `tools`, `removed`, or the message's role (`custom:<type>` for records). */
-	firstDivergentKind?: string;
-	/** Exact bounded proof that only the known replaceable request-only projection changed. */
-	requestOnlyProjectionReplacement?: true;
-	/** Exact bounded proof that only monotonic deferred tool-schema activation via `tool_search` expanded tools. */
-	toolSchemaDisclosureExpansion?: true;
 	/** How many provider messages the request carried. */
 	messageCount?: number;
 	/** Whether the request used metered (API) billing rather than a subscription at admission time. */

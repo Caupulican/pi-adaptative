@@ -7,10 +7,10 @@
  * and the caller tells the refusal.
  */
 
-import { readFileSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
 import { botClosedGoalFile } from "../agent-paths.ts";
-import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { readTextIfPresent, writeFileAtomicSync } from "../util/atomic-file.ts";
 
 /** A closed goal: the session file instance that held it and the goal's identity. */
 export interface ClosedGoalMark {
@@ -62,13 +62,8 @@ export class BotClosedGoals {
 
 	private read(agentId: string): ClosedGoalMark | undefined {
 		const file = this.file(agentId);
-		let text: string;
-		try {
-			text = readFileSync(file, "utf8");
-		} catch (error) {
-			if (isMissingFileError(error)) return undefined;
-			throw error;
-		}
+		const text = readTextIfPresent(file);
+		if (text === undefined) return undefined;
 		let value: unknown;
 		try {
 			value = JSON.parse(text);

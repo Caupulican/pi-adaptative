@@ -1,7 +1,6 @@
 import { join } from "node:path";
 import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
 import { privateMemoryPaths } from "../autonomy/lane-private-paths.ts";
-import { isPathWithinScope } from "../autonomy/path-scope.ts";
 import { readScopeRefusal } from "../autonomy/session-read-scope.ts";
 import { HARNESS_CAPABILITIES } from "../capability-contract.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
@@ -25,6 +24,7 @@ import type {
 import { buildLaneToolManifests } from "../orchestration/lane-tool-manifests.ts";
 import { ExecutionPolicyCompiler } from "../orchestration/policy-compiler.ts";
 import { intersectRiskBudgets } from "../orchestration/risk-budget.ts";
+import { createWorkerExecutionContract } from "../orchestration/worker-execution-contract.ts";
 import type { ResolvedWorkerDelegationSettings } from "../settings/settings-schema.ts";
 import {
 	getToolCapabilityPolicy,
@@ -33,7 +33,7 @@ import {
 } from "../tool-capability-policy.ts";
 import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import { isWorkerProcessToolAllowed } from "../worker-tool-ceiling.ts";
-import { resolveWorkerWorkspacePath, workerMachinePathRoots } from "./worker-machine-scope.ts";
+import { intersectPathScopes, resolveWorkerWorkspacePath, workerMachinePathRoots } from "./worker-machine-scope.ts";
 import {
 	capabilitiesUnderCeiling,
 	describeCeilingHolds,
@@ -41,6 +41,7 @@ import {
 	type WorkerCeiling,
 	type WorkerParentCeiling,
 } from "./worker-parent-ceiling.ts";
+import type { ResolvedWorkerProfile } from "./worker-profile-resolver.ts";
 
 export const READ_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
 export const REPO_READ_TOOL_NAME = "repo_read";
@@ -133,17 +134,6 @@ export interface WorkerExecutionPlan {
 	parentCeilingHolds?: readonly string[];
 }
 
-function intersectPathScopes(admittedPaths: readonly string[], currentPaths: readonly string[]): string[] {
-	const intersections = admittedPaths.flatMap((admitted) =>
-		currentPaths.flatMap((current) => {
-			if (isPathWithinScope(current, admitted)) return [current];
-			if (isPathWithinScope(admitted, current)) return [admitted];
-			return [];
-		}),
-	);
-	return [...new Set(intersections.map((entry) => resolveWorkerWorkspacePath(entry, entry)))];
-}
-
 /** What decides the project context files a worker's prompt carries: its named read scope, when it has one. */
 export type ContextFileReadScope = Pick<WorkerExecutionPlan, "cwd" | "readScopeNamed" | "readPaths" | "deniedPaths">;
 
@@ -185,7 +175,20 @@ export function withoutOwnerMemory(plan: WorkerExecutionPlan): WorkerExecutionPl
 	};
 }
 
-export function workerExecutionAuthorityFromPlan(plan: WorkerExecutionPlan): WorkerExecutionAuthorityContract {
+export function workerExecutionContractFromPlans(
+	worker: ResolvedWorkerProfile,
+	plan: WorkerExecutionPlan,
+	verifier?: { shipment: ResolvedWorkerProfile; plan: WorkerExecutionPlan },
+) {
+	return createWorkerExecutionContract({
+		worker: { ...worker, authority: workerExecutionAuthorityFromPlan(plan) },
+		...(verifier
+			? { verifier: { ...verifier.shipment, authority: workerExecutionAuthorityFromPlan(verifier.plan) } }
+			: {}),
+	});
+}
+
+function workerExecutionAuthorityFromPlan(plan: WorkerExecutionPlan): WorkerExecutionAuthorityContract {
 	return {
 		cwd: plan.cwd,
 		capabilities: [...plan.requiredCapabilities],

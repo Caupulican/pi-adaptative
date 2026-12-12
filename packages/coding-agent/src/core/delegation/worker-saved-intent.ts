@@ -1,10 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import {
-	type HostEventSubscriptionInput,
-	hostEventArray,
-	MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-	parseHostEventSubscriptionInput,
-} from "../events/host-event-contract.ts";
+import { type HostEventSubscriptionInput, parseHostEventSubscriptions } from "../events/host-event-contract.ts";
 import type { KnowledgeGrant, KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import { parseKnowledgeGrantReferences } from "../memory/knowledge-grant.ts";
 import {
@@ -59,12 +54,7 @@ export function parseWorkerSavedIntent(value: unknown): WorkerSavedIntent {
 	return {
 		executionContract,
 		knowledgeReferences: parseKnowledgeGrantReferences(value.knowledgeReferences),
-		subscriptions: hostEventArray(
-			value.subscriptions ?? [],
-			MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-			parseHostEventSubscriptionInput,
-			"saved worker subscriptions",
-		),
+		subscriptions: parseHostEventSubscriptions(value.subscriptions ?? [], "saved worker subscriptions"),
 		objectiveId: value.objectiveId,
 		receiptOrigin,
 	};

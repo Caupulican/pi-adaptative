@@ -10,6 +10,7 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { boundedLine } from "./bounded-line.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "./timer-port.ts";
 
@@ -105,11 +106,6 @@ interface MutableEntry<T> {
 	failures: number;
 }
 
-/** A failure as the message an outcome and a snapshot carry. */
-export function releaseFailureCause(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 function settledOutcome(result: ReleaseAttemptResult | undefined): SettledRelease<unknown>["outcome"] {
 	if (result === undefined || result === "released") return { kind: "released" };
 	if ("superseded" in result) return { kind: "superseded", detail: result.superseded };
@@ -192,7 +188,7 @@ abstract class RetainedReleaseSet<T> {
 	retain(key: string, value: T, error: unknown): Extract<ReleaseOutcome, { kind: "retained" }> {
 		if (this.entries.size === 0) this.failedPasses = 0;
 		const previous = this.entries.get(key);
-		const cause = releaseFailureCause(error);
+		const cause = causeHeadline(error);
 		this.entries.set(key, { key, value, cause, failures: (previous?.failures ?? 0) + 1 });
 		this.arm();
 		return { kind: "retained", cause, retryOwner: this.base.retryOwner };
@@ -254,7 +250,7 @@ abstract class RetainedReleaseSet<T> {
 				failed = true;
 				errors.push(error);
 				if (this.entries.get(entry.key) === entry) {
-					entry.cause = releaseFailureCause(error);
+					entry.cause = causeHeadline(error);
 					entry.failures += 1;
 				}
 				harnessLog.warn("process", "a retained release failed and stays queued", () => ({
@@ -306,7 +302,7 @@ abstract class RetainedReleaseSet<T> {
 
 	/** Infrastructure failure is an explicit result, never cancellation of the serial retry queue. */
 	protected reportRetryFailure(error: unknown): unknown[] {
-		const failure = new Error(`${this.retryOwner} retry infrastructure failed: ${releaseFailureCause(error)}`, {
+		const failure = new Error(`${this.retryOwner} retry infrastructure failed: ${causeHeadline(error)}`, {
 			cause: error,
 		});
 		this.retryError = boundedLine(failure.message, MAX_RETRY_ERROR_CHARS);

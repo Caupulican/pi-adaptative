@@ -5,16 +5,9 @@ import { join } from "node:path";
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { createRollingOutputBuffer } from "../exec.ts";
 import type { PreparedPackageArtifact } from "./delivery-coordinator.ts";
-import type { PackagePublishIntent } from "./delivery-intent.ts";
+import { type PackagePublishIntent, readPackageIdentity } from "./delivery-intent.ts";
 import type { DeployProofObservation, PublishProofObservation } from "./delivery-proof.ts";
 import { npmExec } from "./npm-exec.ts";
-
-interface PackageManifest {
-	readonly name?: unknown;
-	readonly version?: unknown;
-	readonly private?: unknown;
-	readonly scripts?: unknown;
-}
 
 export interface TrustedDeployAdapter {
 	readonly id: string;
@@ -57,23 +50,6 @@ const RELEASE_TIMEOUT_MS = 120_000;
 const RELEASE_OUTPUT_MAX_BYTES = 1_048_576;
 const RELEASE_KILL_GRACE_MS = 5_000;
 
-function readManifest(repoRoot: string): PackageManifest | undefined {
-	try {
-		const parsed = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as unknown;
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-		return parsed as PackageManifest;
-	} catch {
-		return undefined;
-	}
-}
-
-function publishableIdentity(manifest: PackageManifest | undefined): { name: string; version: string } | undefined {
-	if (!manifest || manifest.private === true) return undefined;
-	if (typeof manifest.name !== "string" || manifest.name.length === 0) return undefined;
-	if (typeof manifest.version !== "string" || manifest.version.length === 0) return undefined;
-	return { name: manifest.name, version: manifest.version };
-}
-
 /** Runs through `spawnProcess` so a Windows `npm.cmd` shim is launched (cross-spawn), never via `process.execPath`. */
 async function run(command: string, args: readonly string[], cwd: string, signal?: AbortSignal): Promise<string> {
 	const child = spawnProcess(command, [...args], {
@@ -105,10 +81,6 @@ async function run(command: string, args: readonly string[], cwd: string, signal
 	if (stdout.truncated())
 		throw new Error(`${commandLine} produced more than ${RELEASE_OUTPUT_MAX_BYTES} bytes of output`);
 	return stdout.text().trim();
-}
-
-function registryArgs(registry: string | undefined): string[] {
-	return registry ? ["--registry", registry] : [];
 }
 
 function artifactIdentity(bytes: Buffer): { shasum: string; integrity: string } {
@@ -153,6 +125,16 @@ export function createRepoReleaseDelivery(
 		return npmCommand;
 	}
 
+	function runRegistry(args: readonly string[], registry: string | undefined): Promise<string> {
+		const npm = getNpmCommand();
+		return run(
+			npm.command,
+			[...npm.args, ...args, "--workspaces=false", ...(registry ? ["--registry", registry] : [])],
+			repoRoot,
+			options?.signal,
+		);
+	}
+
 	function adapterList(): readonly TrustedDeployAdapter[] {
 		if (!adapters) return [];
 		if (isAdapterRegistry(adapters)) return adapters.list();
@@ -163,13 +145,16 @@ export function createRepoReleaseDelivery(
 		return adapterList().find((adapter) => adapter.targets.includes(target));
 	}
 
+	function assertPackageIdentity(name: string, version: string): void {
+		const current = readPackageIdentity(repoRoot);
+		if (!current || current.privatePackage || current.name !== name || current.version !== version)
+			throw new Error("package_identity_mismatch");
+	}
+
 	async function prepare(): Promise<PreparedPackageArtifact> {
 		if (!publishIdentity) throw new Error("package_identity_unavailable");
 		if (prepared) return prepared;
-		const current = publishableIdentity(readManifest(repoRoot));
-		if (!current || current.name !== publishIdentity.name || current.version !== publishIdentity.version) {
-			throw new Error("package_identity_mismatch");
-		}
+		assertPackageIdentity(publishIdentity.name, publishIdentity.version);
 		const npm = getNpmCommand();
 		const directory = mkdtempSync(join(tmpdir(), "pi-publish-"));
 		preparedDir = directory;
@@ -201,10 +186,7 @@ export function createRepoReleaseDelivery(
 					preparePublish: prepare,
 					async publish() {
 						const artifact = await prepare();
-						const current = publishableIdentity(readManifest(repoRoot));
-						if (!current || current.name !== artifact.packageName || current.version !== artifact.version) {
-							throw new Error("package_identity_mismatch");
-						}
+						assertPackageIdentity(artifact.packageName, artifact.version);
 						if (!preparedDir) throw new Error("package_artifact_unavailable");
 						const packedName = findPackedTarball(preparedDir);
 						if (!packedName) throw new Error("package_artifact_unavailable");
@@ -213,20 +195,7 @@ export function createRepoReleaseDelivery(
 						if (identity.integrity !== artifact.integrity || identity.shasum !== artifact.shasum) {
 							throw new Error("package_artifact_mismatch");
 						}
-						const npm = getNpmCommand();
-						await run(
-							npm.command,
-							[
-								...npm.args,
-								"publish",
-								join(preparedDir, packedName),
-								"--ignore-scripts",
-								"--workspaces=false",
-								...registryArgs(artifact.registry),
-							],
-							repoRoot,
-							options?.signal,
-						);
+						await runRegistry(["publish", join(preparedDir, packedName), "--ignore-scripts"], artifact.registry);
 						return {
 							id: artifact.id,
 							integrity: artifact.integrity,
@@ -238,22 +207,8 @@ export function createRepoReleaseDelivery(
 					async provePublish(publicationId: string) {
 						if (!prepared) throw new Error("publish_proof_unavailable");
 						if (publicationId !== prepared.id) throw new Error("publish_id_mismatch");
-						const npm = getNpmCommand();
 						const parsed = JSON.parse(
-							await run(
-								npm.command,
-								[
-									...npm.args,
-									"view",
-									prepared.id,
-									"dist",
-									"--json",
-									"--workspaces=false",
-									...registryArgs(prepared.registry),
-								],
-								repoRoot,
-								options?.signal,
-							),
+							await runRegistry(["view", prepared.id, "dist", "--json"], prepared.registry),
 						) as { integrity?: unknown; shasum?: unknown };
 						if (parsed.integrity !== prepared.integrity || parsed.shasum !== prepared.shasum) {
 							throw new Error("publish_integrity_mismatch");

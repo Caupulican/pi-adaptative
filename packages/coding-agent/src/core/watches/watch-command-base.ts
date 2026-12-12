@@ -7,11 +7,11 @@
  * 0.104.65 neither write nor read these records.
  */
 
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { stateFile } from "../../kernel/storage/paths.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { realPathIdentity } from "../autonomy/path-scope.ts";
-import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { readTextIfPresent, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
 /** The variables a watched command inherits: enough to find programs and format text, no credentials. */
@@ -42,7 +42,7 @@ export function watchCommandEnvironment(source: Readonly<Record<string, unknown>
 
 /** `<agentDir>/state/watches/base/<key>.json`: one record per directory (`realPathIdentity`), named by its hash. */
 function watchCommandBaseFile(agentDir: string, cwd: string): string {
-	const key = createHash("sha256").update(realPathIdentity(cwd)).digest("hex").slice(0, 32);
+	const key = sha256Hex(realPathIdentity(cwd)).slice(0, 32);
 	return stateFile(agentDir, "watches", "base", `${key}.json`);
 }
 
@@ -56,7 +56,7 @@ export function recordWatchCommandBase(agentDir: string, cwd: string): string | 
 		writeFileAtomicSync(watchCommandBaseFile(agentDir, cwd), `${JSON.stringify(record, null, 1)}\n`, { mode: 0o600 });
 		return undefined;
 	} catch (error) {
-		return error instanceof Error ? error.message : String(error);
+		return causeHeadline(error);
 	}
 }
 
@@ -66,13 +66,8 @@ export function recordWatchCommandBase(agentDir: string, cwd: string): string | 
  */
 export function readWatchCommandBase(agentDir: string, cwd: string): NodeJS.ProcessEnv | undefined {
 	const file = watchCommandBaseFile(agentDir, cwd);
-	let text: string;
-	try {
-		text = readFileSync(file, "utf8");
-	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
-	}
+	const text = readTextIfPresent(file);
+	if (text === undefined) return undefined;
 	const value: unknown = JSON.parse(text);
 	if (!isPlainRecord(value) || value.version !== 1 || !isPlainRecord(value.env))
 		throw new Error(`${file} is not a record of the environment watched commands start from.`);

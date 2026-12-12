@@ -5,6 +5,7 @@ import { join } from "path";
 
 import { getAgentDir } from "../config.ts";
 import { clipboard } from "./clipboard-native.ts";
+import { baseMimeType, IMAGE_MIME_TYPES, imageExtension } from "./mime.ts";
 import { loadPhoton } from "./photon.ts";
 import { isWslEnvironment } from "./platform.ts";
 import { getProcessWorkRun } from "./work-directory.ts";
@@ -13,8 +14,6 @@ export type ClipboardImage = {
 	bytes: Uint8Array;
 	mimeType: string;
 };
-
-const SUPPORTED_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
 
 const DEFAULT_LIST_TIMEOUT_MS = 1000;
 const DEFAULT_READ_TIMEOUT_MS = 3000;
@@ -25,17 +24,13 @@ export function isWaylandSession(env: NodeJS.ProcessEnv = process.env): boolean 
 	return Boolean(env.WAYLAND_DISPLAY) || env.XDG_SESSION_TYPE === "wayland";
 }
 
-function baseMimeType(mimeType: string): string {
-	return mimeType.split(";")[0]?.trim().toLowerCase() ?? mimeType.toLowerCase();
-}
-
 function selectPreferredImageMimeType(mimeTypes: string[]): string | null {
 	const normalized = mimeTypes
 		.map((t) => t.trim())
 		.filter(Boolean)
 		.map((t) => ({ raw: t, base: baseMimeType(t) }));
 
-	for (const preferred of SUPPORTED_IMAGE_MIME_TYPES) {
+	for (const preferred of IMAGE_MIME_TYPES) {
 		const match = normalized.find((t) => t.base === preferred);
 		if (match) {
 			return match.raw;
@@ -44,11 +39,6 @@ function selectPreferredImageMimeType(mimeTypes: string[]): string | null {
 
 	const anyImage = normalized.find((t) => t.base.startsWith("image/"));
 	return anyImage?.raw ?? null;
-}
-
-function isSupportedImageMimeType(mimeType: string): boolean {
-	const base = baseMimeType(mimeType);
-	return SUPPORTED_IMAGE_MIME_TYPES.some((t) => t === base);
 }
 
 /**
@@ -102,29 +92,26 @@ function runCommand(
 	return { ok: true, stdout };
 }
 
-function readClipboardImageViaWlPaste(): ClipboardImage | null {
-	const list = runCommand("wl-paste", ["--list-types"], { timeoutMs: DEFAULT_LIST_TIMEOUT_MS });
-	if (!list.ok) {
-		return null;
+function readClipboardImageViaCommand(command: "wl-paste" | "xclip"): ClipboardImage | null {
+	const list = runCommand(
+		command,
+		command === "wl-paste" ? ["--list-types"] : ["-selection", "clipboard", "-t", "TARGETS", "-o"],
+		{ timeoutMs: DEFAULT_LIST_TIMEOUT_MS },
+	);
+	const preferred = list.ok ? selectPreferredImageMimeType(list.stdout.toString("utf-8").split(/\r?\n/)) : null;
+	const tryTypes = preferred ? [preferred] : [];
+	if (command === "xclip") tryTypes.push(...IMAGE_MIME_TYPES);
+
+	for (const mimeType of tryTypes) {
+		const data = runCommand(
+			command,
+			command === "wl-paste"
+				? ["--type", mimeType, "--no-newline"]
+				: ["-selection", "clipboard", "-t", mimeType, "-o"],
+		);
+		if (data.ok && data.stdout.length > 0) return { bytes: data.stdout, mimeType: baseMimeType(mimeType) };
 	}
-
-	const types = list.stdout
-		.toString("utf-8")
-		.split(/\r?\n/)
-		.map((t) => t.trim())
-		.filter(Boolean);
-
-	const selectedType = selectPreferredImageMimeType(types);
-	if (!selectedType) {
-		return null;
-	}
-
-	const data = runCommand("wl-paste", ["--type", selectedType, "--no-newline"]);
-	if (!data.ok || data.stdout.length === 0) {
-		return null;
-	}
-
-	return { bytes: data.stdout, mimeType: baseMimeType(selectedType) };
+	return null;
 }
 
 /**
@@ -187,33 +174,6 @@ function readClipboardImageViaPowerShell(): ClipboardImage | null {
 	}
 }
 
-function readClipboardImageViaXclip(): ClipboardImage | null {
-	const targets = runCommand("xclip", ["-selection", "clipboard", "-t", "TARGETS", "-o"], {
-		timeoutMs: DEFAULT_LIST_TIMEOUT_MS,
-	});
-
-	let candidateTypes: string[] = [];
-	if (targets.ok) {
-		candidateTypes = targets.stdout
-			.toString("utf-8")
-			.split(/\r?\n/)
-			.map((t) => t.trim())
-			.filter(Boolean);
-	}
-
-	const preferred = candidateTypes.length > 0 ? selectPreferredImageMimeType(candidateTypes) : null;
-	const tryTypes = preferred ? [preferred, ...SUPPORTED_IMAGE_MIME_TYPES] : [...SUPPORTED_IMAGE_MIME_TYPES];
-
-	for (const mimeType of tryTypes) {
-		const data = runCommand("xclip", ["-selection", "clipboard", "-t", mimeType, "-o"]);
-		if (data.ok && data.stdout.length > 0) {
-			return { bytes: data.stdout, mimeType: baseMimeType(mimeType) };
-		}
-	}
-
-	return null;
-}
-
 async function readClipboardImageViaNativeClipboard(): Promise<ClipboardImage | null> {
 	if (!clipboard?.hasImage()) {
 		return null;
@@ -246,7 +206,7 @@ export async function readClipboardImage(options?: {
 		const wayland = isWaylandSession(env);
 
 		if (wayland || wsl) {
-			image = readClipboardImageViaWlPaste() ?? readClipboardImageViaXclip();
+			image = readClipboardImageViaCommand("wl-paste") ?? readClipboardImageViaCommand("xclip");
 		}
 
 		if (!image && wsl) {
@@ -265,7 +225,7 @@ export async function readClipboardImage(options?: {
 	}
 
 	// Convert unsupported formats (e.g., BMP from WSLg) to PNG
-	if (!isSupportedImageMimeType(image.mimeType)) {
+	if (!imageExtension(image.mimeType)) {
 		const pngBytes = await convertToPng(image.bytes);
 		if (!pngBytes) {
 			return null;

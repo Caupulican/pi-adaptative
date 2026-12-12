@@ -6,6 +6,7 @@ import { expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
+import { spendWatchApproval } from "../src/core/routines/watch-check-admission.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { startNestedCall } from "../src/core/tools/nested-tool-call.ts";
@@ -131,6 +132,29 @@ it("keeps a refused absolute path outside the project and reads the owner's rela
 		await provider.dispose();
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+it.each(["routine", "session"] as const)("undoes a %s watch before reporting an approval refusal", (kind) => {
+	const consume = vi.fn(() => {
+		throw new AgentToolPolicyDeniedError("Approval expired", undefined, "Request a new approval.");
+	});
+	const warnOwner = vi.fn();
+	const undo = vi.fn();
+	const spend = () => spendWatchApproval({ consume }, "build", kind, { warnOwner }, undo);
+	expect(spend).toThrow(
+		expect.objectContaining({
+			message: "Approval expired",
+			correction: expect.stringContaining('Watch "build" is not armed'),
+		}),
+	);
+	expect(undo).toHaveBeenCalledTimes(1);
+	expect(warnOwner).not.toHaveBeenCalled();
+	undo.mockImplementationOnce(() => {
+		throw new Error("write failed");
+	});
+	expect(spend()).toContain(kind === "routine" ? "delete the watch" : "cancel the watch");
+	expect(warnOwner).toHaveBeenCalledTimes(1);
+	expect(consume).toHaveBeenCalledTimes(2);
 });
 
 it("abandons an admitted nested call once when its executor refuses before dispatch", async () => {

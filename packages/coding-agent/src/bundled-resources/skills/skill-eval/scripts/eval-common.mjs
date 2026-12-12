@@ -1,6 +1,6 @@
 /** Shared CLI parsing, digest/validation utilities, pair ordering, and file loading for skill-eval scripts. */
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, hash, randomBytes } from "node:crypto";
 import {
 	existsSync,
 	linkSync,
@@ -15,6 +15,10 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+
+export function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 export const SAFE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
@@ -43,8 +47,15 @@ export function assertSetLockOwned(lock) {
 	}
 }
 
-function makeLockToken() {
-	return `${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}`;
+const DEFAULT_LOCK_DEPTH = 8;
+
+function makeLockPayload(targetToken) {
+	return {
+		pid: process.pid,
+		token: `${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}`,
+		targetToken,
+		startedAt: new Date().toISOString(),
+	};
 }
 
 function throwLiveLockError(holder, set) {
@@ -52,14 +63,10 @@ function throwLiveLockError(holder, set) {
 	throw new Error(`Another eval-runner process${pidDetail} holds the lock for set "${set}".`);
 }
 
-function assertValidLockMetadata(lockPath) {
-	let isRegularFile = false;
-	try {
-		isRegularFile = lstatSync(lockPath).isFile();
-	} catch (statErr) {
-		if (statErr?.code !== "ENOENT") throw statErr;
-	}
-	const record = isRegularFile ? readJsonIfValid(lockPath) : null;
+function readLockMetadata(lockPath, allowMissing = false) {
+	const stat = lstatSync(lockPath, { throwIfNoEntry: false });
+	if (!stat && allowMissing) return null;
+	const record = stat?.isFile() ? readJsonIfValid(lockPath) : null;
 	if (!record || !Number.isInteger(record.pid) || typeof record.token !== "string" || record.token.length === 0) {
 		throw new Error(
 			`Lock file ${lockPath} exists with unreadable or invalid metadata; inspect and remove it manually if no runner is active.`,
@@ -78,8 +85,8 @@ function throwActiveClearError(set, path, pid) {
 	throw new Error(`Cannot clear stale locks for set "${set}": active eval-runner process (pid ${pid}) holds ${path}.`);
 }
 
-function withStagedLockFile(outDir, set, token, payload, fn) {
-	const stagingPath = join(outDir, `.${set}.lock.${process.pid}.${token}.tmp`);
+function withStagedLockFile(outDir, set, payload, fn) {
+	const stagingPath = join(outDir, `.${set}.lock.${process.pid}.${payload.token}.tmp`);
 	writeFileSync(stagingPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
 	try {
 		return fn(stagingPath);
@@ -99,18 +106,17 @@ function linkLockOrThrowLive(stagingPath, targetPath, set) {
 	}
 }
 
-function acquirePublishedLock(outDir, set, targetPath, myToken, payload, maxDepth = 8) {
+function acquirePublishedLock(outDir, set, targetPath, maxDepth = DEFAULT_LOCK_DEPTH) {
 	const frames = [];
 	const seenPaths = new Set([targetPath]);
 	const seenTokens = new Set();
 	const reclaimedPaths = [];
 	let currentTarget = targetPath;
-	let currentToken = myToken;
-	let currentPayload = payload;
+	let currentPayload = makeLockPayload();
 	let held = null;
 
 	while (true) {
-		const linked = withStagedLockFile(outDir, set, currentToken, currentPayload, (stagingPath) => {
+		const linked = withStagedLockFile(outDir, set, currentPayload, (stagingPath) => {
 			try {
 				linkSync(stagingPath, currentTarget);
 				return true;
@@ -120,10 +126,10 @@ function acquirePublishedLock(outDir, set, targetPath, myToken, payload, maxDept
 			}
 		});
 		if (linked) {
-			held = { lockPath: currentTarget, token: currentToken };
+			held = { lockPath: currentTarget, token: currentPayload.token };
 			break;
 		}
-		const holder = assertValidLockMetadata(currentTarget);
+		const holder = readLockMetadata(currentTarget);
 		if (isPidAlive(holder.pid)) {
 			throwLiveLockError(holder, set);
 		}
@@ -143,41 +149,19 @@ function acquirePublishedLock(outDir, set, targetPath, myToken, payload, maxDept
 				`Lock recovery encountered a path cycle for set "${set}" at ${nextTarget}; inspect and remove stuck lock files manually.`,
 			);
 		}
-		const nextToken = makeLockToken();
-		const nextPayload = {
-			pid: process.pid,
-			token: nextToken,
-			targetToken: holder.token,
-			startedAt: new Date().toISOString(),
-		};
-		frames.push({
-			targetPath: currentTarget,
-			expectedHolderToken: holder.token,
-			myToken: currentToken,
-			myPayload: currentPayload,
-			guardPath: nextTarget,
-			guardToken: nextToken,
-		});
+		frames.push({ targetPath: currentTarget, expectedHolderToken: holder.token, payload: currentPayload });
 		seenTokens.add(holder.token);
 		seenPaths.add(nextTarget);
 		currentTarget = nextTarget;
-		currentToken = nextToken;
-		currentPayload = nextPayload;
+		currentPayload = makeLockPayload(holder.token);
 	}
 
 	try {
 		while (frames.length > 0) {
 			const frame = frames.pop();
-			withStagedLockFile(outDir, set, frame.myToken, frame.myPayload, (stagingPath) => {
-				let targetExists = true;
-				try {
-					lstatSync(frame.targetPath);
-				} catch (statErr) {
-					if (statErr?.code === "ENOENT") targetExists = false;
-					else throw statErr;
-				}
-				if (targetExists) {
-					const current = assertValidLockMetadata(frame.targetPath);
+			withStagedLockFile(outDir, set, frame.payload, (stagingPath) => {
+				const current = readLockMetadata(frame.targetPath, true);
+				if (current) {
 					if (current.token !== frame.expectedHolderToken || isPidAlive(current.pid)) {
 						throwLiveLockError(current, set);
 					}
@@ -186,7 +170,7 @@ function acquirePublishedLock(outDir, set, targetPath, myToken, payload, maxDept
 				}
 				linkLockOrThrowLive(stagingPath, frame.targetPath, set);
 				const prevHeld = held;
-				held = { lockPath: frame.targetPath, token: frame.myToken };
+				held = { lockPath: frame.targetPath, token: frame.payload.token };
 				try {
 					releaseOwnedLock(prevHeld.lockPath, prevHeld.token);
 				} catch {
@@ -202,66 +186,43 @@ function acquirePublishedLock(outDir, set, targetPath, myToken, payload, maxDept
 	return { lockPath: held.lockPath, token: held.token, reclaimedPaths };
 }
 
-function reclaimAndClearDeadLock(outDir, set, targetPath, maxDepth = 8) {
-	const token = makeLockToken();
-	const payload = { pid: process.pid, token, startedAt: new Date().toISOString() };
-	const lock = acquirePublishedLock(outDir, set, targetPath, token, payload, maxDepth);
-	try {
-		return lock.reclaimedPaths;
-	} finally {
-		releaseOwnedLock(lock.lockPath, lock.token);
-	}
+function reclaimAndClearDeadLock(outDir, set, targetPath, maxDepth) {
+	const lock = acquirePublishedLock(outDir, set, targetPath, maxDepth);
+	releaseOwnedLock(lock.lockPath, lock.token);
+	return lock.reclaimedPaths;
 }
 
 export function clearStaleSetLocks(evalDir, set) {
 	const outDir = join(evalDir, "out");
-	if (!existsSync(outDir)) {
-		return { ok: true, mode: "clear-stale-locks", set, clearedCount: 0, cleared: [] };
-	}
-	const candidatePaths = [];
-	const mainLockPath = join(outDir, `${set}.lock`);
-	try {
-		lstatSync(mainLockPath);
-		candidatePaths.push(mainLockPath);
-	} catch (statErr) {
-		if (statErr?.code !== "ENOENT") throw statErr;
-	}
+	const result = (cleared) => ({ ok: true, mode: "clear-stale-locks", set, clearedCount: cleared.length, cleared });
+	if (!existsSync(outDir)) return result([]);
 	const reclaimPrefix = `.${set}.lock.reclaim.`;
-	const reclaimPaths = readdirSync(outDir)
+	const listGuards = () => readdirSync(outDir)
 		.filter((name) => name.startsWith(reclaimPrefix))
 		.sort()
 		.map((name) => join(outDir, name));
-	candidatePaths.push(...reclaimPaths);
-	if (candidatePaths.length === 0) {
-		return { ok: true, mode: "clear-stale-locks", set, clearedCount: 0, cleared: [] };
+	function checkInactive(path, allowMissing) {
+		const record = readLockMetadata(path, allowMissing);
+		if (record && isPidAlive(record.pid)) throwActiveClearError(set, path, record.pid);
+		return record;
 	}
 
 	// Pre-flight validation across all candidate locks/guards before touching disk.
-	for (const candidatePath of candidatePaths) {
-		const record = assertValidLockMetadata(candidatePath);
-		if (isPidAlive(record.pid)) {
-			throwActiveClearError(set, candidatePath, record.pid);
-		}
-	}
+	const mainPath = join(outDir, `${set}.lock`);
+	const mainLock = lstatSync(mainPath, { throwIfNoEntry: false });
+	const reclaimPaths = listGuards();
+	if (!mainLock && reclaimPaths.length === 0) return result([]);
+	if (mainLock) checkInactive(mainPath, false);
+	for (const path of reclaimPaths) checkInactive(path, false);
 
-	const clearMaxDepth = Math.max(8, reclaimPaths.length + 8);
+	const clearMaxDepth = reclaimPaths.length + DEFAULT_LOCK_DEPTH;
 	const cleared = withSetLock(
 		evalDir,
 		set,
 		(lock) => {
 			const clearedSet = new Set(lock.reclaimedPaths);
-			for (const name of readdirSync(outDir).filter((entry) => entry.startsWith(reclaimPrefix)).sort()) {
-				const guardPath = join(outDir, name);
-				try {
-					lstatSync(guardPath);
-				} catch (statErr) {
-					if (statErr?.code === "ENOENT") continue;
-					throw statErr;
-				}
-				const record = assertValidLockMetadata(guardPath);
-				if (isPidAlive(record.pid)) {
-					throwActiveClearError(set, guardPath, record.pid);
-				}
+			for (const guardPath of listGuards()) {
+				if (!checkInactive(guardPath, true)) continue;
 				for (const path of reclaimAndClearDeadLock(outDir, set, guardPath, clearMaxDepth)) {
 					clearedSet.add(path);
 				}
@@ -270,7 +231,7 @@ export function clearStaleSetLocks(evalDir, set) {
 		},
 		{ maxDepth: clearMaxDepth, sweepOrphans: false },
 	);
-	return { ok: true, mode: "clear-stale-locks", set, clearedCount: cleared.length, cleared };
+	return result(cleared);
 }
 
 function sweepOrphanedReclaimGuards(outDir, set, ownToken) {
@@ -285,9 +246,9 @@ function sweepOrphanedReclaimGuards(outDir, set, ownToken) {
 		if (!entry.startsWith(prefix)) continue;
 		const guardPath = join(outDir, entry);
 		try {
-			const record = readJsonIfValid(guardPath);
-			if (record && Number.isInteger(record.pid) && !isPidAlive(record.pid) && record.targetToken !== ownToken) {
-				reclaimAndClearDeadLock(outDir, set, guardPath, 8);
+			const record = readLockMetadata(guardPath);
+			if (!isPidAlive(record.pid) && record.targetToken !== ownToken) {
+				reclaimAndClearDeadLock(outDir, set, guardPath);
 			}
 		} catch {
 			// Best-effort cleanup of orphaned dead reclaim guards only.
@@ -296,18 +257,15 @@ function sweepOrphanedReclaimGuards(outDir, set, ownToken) {
 }
 
 export function withSetLock(evalDir, set, fn, options = {}) {
-	const maxDepth = options.maxDepth ?? 8;
+	const maxDepth = options.maxDepth ?? DEFAULT_LOCK_DEPTH;
 	const sweepOrphans = options.sweepOrphans ?? true;
 	const outDir = join(evalDir, "out");
 	mkdirSync(outDir, { recursive: true });
 	const lockPath = join(outDir, `${set}.lock`);
-	const token = makeLockToken();
-	const payload = { pid: process.pid, token, startedAt: new Date().toISOString() };
-	const lock = acquirePublishedLock(outDir, set, lockPath, token, payload, maxDepth);
+	const lock = acquirePublishedLock(outDir, set, lockPath, maxDepth);
+	const { token } = lock;
 	assertSetLockOwned(lock);
-	if (sweepOrphans) {
-		sweepOrphanedReclaimGuards(outDir, set, token);
-	}
+	if (sweepOrphans) sweepOrphanedReclaimGuards(outDir, set, token);
 	try {
 		return fn(lock);
 	} finally {
@@ -355,7 +313,7 @@ export function sameStringSet(a, b) {
 }
 
 export function sha256Text(text) {
-	return createHash("sha256").update(text).digest("hex");
+	return hash("sha256", text);
 }
 
 export function hashDirectory(dirPath) {
@@ -410,18 +368,20 @@ export function hashDirectory(dirPath) {
 	return hash.digest("hex");
 }
 
-export function computeRunnerDigest(evalDir, runner, allowSlashCommands = false) {
+/** Hash the exact bytes selected for this plan. Scoring compares them even when the file no longer parses. */
+export function readRunnerSnapshot(evalDir, runner, allowSlashCommands = false) {
 	const hash = createHash("sha256");
 	hash.update(`runner:${runner}\0`);
 	if (allowSlashCommands) {
 		hash.update("slash:1\0");
 	}
+	const configPath = join(evalDir, "runner.json");
+	const configBytes = runner === "command" && existsSync(configPath) ? readFileSync(configPath) : undefined;
 	if (runner === "command") {
-		const runnerConfigPath = join(evalDir, "runner.json");
 		hash.update("runner.json:");
-		hash.update(existsSync(runnerConfigPath) ? readFileSync(runnerConfigPath) : "missing");
+		hash.update(configBytes ?? "missing");
 	}
-	return hash.digest("hex");
+	return { digest: hash.digest("hex"), configPath, configBytes };
 }
 
 function isExistingFile(filePath) {
@@ -552,9 +512,12 @@ export function resolveExecutableCommand(command, args = [], { platform = proces
 	return { command: resolved, args: stringArgs, windowsVerbatimArguments: false };
 }
 
-export function computeRubricDigest(evalDir) {
-	const rubricPath = join(evalDir, "rubric.md");
-	return existsSync(rubricPath) ? sha256Text(readFileSync(rubricPath, "utf8")) : null;
+export function rubricPath(evalDir) {
+	return join(evalDir, "rubric.md");
+}
+
+export function textFileDigest(file) {
+	return existsSync(file) ? sha256Text(readFileSync(file, "utf8")) : null;
 }
 
 export function orderPair(taskIndex, rep, armA, armB) {
@@ -567,7 +530,7 @@ export function readJsonWithDigest(filePath) {
 	const digest = sha256Text(raw);
 	try {
 		const parsed = JSON.parse(raw.toString("utf8"));
-		const validObj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+		const validObj = isRecord(parsed) ? parsed : null;
 		return { exists: true, digest, parsed: validObj };
 	} catch {
 		return { exists: true, digest, parsed: null };
@@ -576,6 +539,29 @@ export function readJsonWithDigest(filePath) {
 
 export function readJsonIfValid(filePath) {
 	return readJsonWithDigest(filePath).parsed;
+}
+
+/** Only legacy scoring accepts an output without verifying its recorded digest. Read the current bytes on each admission. */
+export function readCompletedGeneration(file, meta, requireDigest = true) {
+	if (meta?.status && meta.status !== "completed") return null;
+	if (requireDigest && !meta?.genDigest) return null;
+	const text = readFileSync(file, "utf8");
+	const genDigest = sha256Text(text);
+	return requireDigest && meta.genDigest !== genDigest ? null : { text, genDigest };
+}
+
+export function codeGradeFiles(directory, { arm, taskIndex, rep }) {
+	const cell = join(directory, `${arm}.t${taskIndex}.r${rep}`);
+	return { gradeFile: `${cell}.json`, gradeMetaFile: `${cell}.meta.json` };
+}
+
+/** Scheduling and scoring read the same grade. Each decides whether its manifest requires the sidecar. */
+export function readCodeGrade({ gradeFile, gradeMetaFile }) {
+	const grade = readJsonWithDigest(gradeFile);
+	if (!grade.exists) return grade;
+	const validationError = grade.parsed ? validateGradeData(grade.parsed) : "Malformed JSON";
+	if (validationError) return { ...grade, validationError };
+	return { ...grade, sidecar: readJsonWithDigest(gradeMetaFile) };
 }
 
 export function isFullManifest(manifest) {
@@ -590,7 +576,7 @@ export function isFullManifest(manifest) {
 }
 
 export function cellSidecarMatches(meta, expected, requireAll = true) {
-	if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+	if (!isRecord(meta)) return false;
 	for (const field of ["set", "arm", "taskIndex", "taskDigest", "rep"]) {
 		const val = meta[field];
 		if (val === undefined) {
@@ -603,7 +589,7 @@ export function cellSidecarMatches(meta, expected, requireAll = true) {
 }
 
 export function validateJudgmentProvenance(record, expected, { requireAll = true } = {}) {
-	if (!record || typeof record !== "object" || Array.isArray(record)) {
+	if (!isRecord(record)) {
 		return "Judgment record must be an object.";
 	}
 	const fields = ["set", "judge", "arm", "taskIndex", "taskDigest", "rep", "genDigest"];
@@ -790,7 +776,7 @@ export function verifyPairedDispatchFields(
 }
 
 export function validateGradeData(parsed) {
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+	if (!isRecord(parsed)) {
 		return "Grade JSON must be an object.";
 	}
 	if (parsed.scores !== undefined) {
@@ -850,6 +836,10 @@ export function parseTasksFile(evalDir, set) {
 				: { index: index + 1, id: `t${index + 1}`, prompt: line };
 		return { ...parsed, digest: sha256Text(parsed.prompt) };
 	});
+}
+
+export function parseArmNames(evalDir) {
+	return parseNonCommentLines(join(evalDir, "arms.txt")).filter(isSafeIdentifier);
 }
 
 export function parseJudgesFile(evalDir) {

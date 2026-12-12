@@ -6,8 +6,7 @@
  * replace, renumber or delete their source records.
  */
 
-import { createHash } from "node:crypto";
-import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 import { type ContinuousChatToolOutput, parseContinuousChatToolOutput } from "./continuous-chat-tool-output.ts";
 
@@ -102,7 +101,6 @@ export interface ContinuousChatRoot {
 
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2}))$/;
-const DIGEST_PATTERN = /^[a-f0-9]{64}$/;
 const MIME_TYPE_PATTERN = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/i;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const MESSAGE_KINDS: ReadonlySet<string> = new Set(["user", "pi", "tool", "echo", "work", "note"]);
@@ -239,13 +237,9 @@ export function normalizeContinuousChatAppend(input: ContinuousChatAppendInput):
 	});
 }
 
-export function continuousChatImageDigest(data: Uint8Array): string {
-	return createHash("sha256").update(data).digest("hex");
-}
-
 function parseImageRef(value: unknown): ContinuousChatImageRef | undefined {
 	if (!isPlainRecord(value)) return undefined;
-	if (typeof value.digest !== "string" || !DIGEST_PATTERN.test(value.digest)) return undefined;
+	if (!isSha256Hex(value.digest)) return undefined;
 	if (typeof value.mimeType !== "string" || !MIME_TYPE_PATTERN.test(value.mimeType)) return undefined;
 	if (!isNonNegativeSafeInteger(value.bytes) || value.bytes < 1 || value.bytes > CONTINUOUS_CHAT_MAX_IMAGE_BYTES) {
 		return undefined;

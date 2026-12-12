@@ -1,5 +1,7 @@
+import { countLines, repoRelative } from "./lib/ratchet-files.mjs";
+import { sha256Hex } from "../packages/coding-agent/src/kernel/utils/sha256.ts";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
-import { extname, join, relative, resolve, sep } from "node:path";
+import { extname, join, resolve } from "node:path";
 
 export const CLONE_SOURCE_ROOTS = [
 	"packages/ai/src",
@@ -67,31 +69,22 @@ const SOURCE_EXTENSIONS = new Set([
 
 export const CLONE_SCANNER_IGNORES = [...NON_PRODUCTION_GLOBS, ...CLONE_EXCLUSIONS.keys()];
 
-function normalizePath(filePath) {
-	return sep === "/" ? filePath : filePath.split(sep).join("/");
-}
-
 function isNonProductionSource(filePath) {
 	const filename = filePath.slice(filePath.lastIndexOf("/") + 1);
 	return filename.includes(".test.") || filename.includes(".spec.");
-}
-
-function countLines(source) {
-	if (source.length === 0) return 0;
-	const lines = source.split(/\r?\n/u).length;
-	return source.endsWith("\n") ? lines - 1 : lines;
 }
 
 export function discoverCloneCandidates(
 	repositoryRoot,
 	{ exclusions = CLONE_EXCLUSIONS, sourceRoots = CLONE_SOURCE_ROOTS } = {},
 ) {
+	validateCloneExclusions(repositoryRoot, exclusions);
 	const candidates = [];
 
 	function visit(directory) {
 		for (const entry of readdirSync(directory, { withFileTypes: true })) {
 			const absolutePath = join(directory, entry.name);
-			const repositoryPath = normalizePath(relative(repositoryRoot, absolutePath));
+			const repositoryPath = repoRelative(repositoryRoot, absolutePath);
 			if (entry.isSymbolicLink()) {
 				throw new Error(`production clone scope contains unsupported symlink: ${repositoryPath}`);
 			}
@@ -102,10 +95,11 @@ export function discoverCloneCandidates(
 			if (!entry.isFile() || !SOURCE_EXTENSIONS.has(extname(entry.name).toLowerCase())) continue;
 			if (isNonProductionSource(repositoryPath) || exclusions.has(repositoryPath)) continue;
 
-			const source = readFileSync(absolutePath, "utf8");
+			const source = readFileSync(absolutePath);
 			candidates.push({
-				bytes: Buffer.byteLength(source),
-				lines: countLines(source),
+				sha256: sha256Hex(source),
+				bytes: source.length,
+				lines: source.length ? countLines(source.toString("utf8")) : 0,
 				path: repositoryPath,
 			});
 		}
@@ -119,11 +113,12 @@ export function discoverCloneCandidates(
 		visit(absoluteRoot);
 	}
 
+	validateCandidateLimits(candidates);
 	return candidates.sort((left, right) => left.path.localeCompare(right.path));
 }
 
-export function validateCloneExclusions(repositoryRoot) {
-	for (const [repositoryPath, exclusion] of CLONE_EXCLUSIONS) {
+function validateCloneExclusions(repositoryRoot, exclusions) {
+	for (const [repositoryPath, exclusion] of exclusions) {
 		const absolutePath = resolve(repositoryRoot, repositoryPath);
 		const stat = lstatSync(absolutePath);
 		if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`clone exclusion is not an owned regular file: ${repositoryPath}`);
@@ -142,7 +137,7 @@ export function validateCloneExclusions(repositoryRoot) {
 	}
 }
 
-export function validateCandidateLimits(candidates) {
+function validateCandidateLimits(candidates) {
 	for (const candidate of candidates) {
 		if (candidate.lines > CLONE_LIMITS.maxLines) {
 			throw new Error(`${candidate.path}: ${candidate.lines} lines exceeds clone scanner maxLines ${CLONE_LIMITS.maxLines}`);

@@ -68,6 +68,13 @@ function createRpcClient({ executable, executableArgs, requestTimeoutMs, env }) 
 	const pending = new Map();
 
 	const capturedStderr = () => (stderr.trim() ? `: ${stderr.trim()}` : "");
+	const rejectPending = (message) => {
+		for (const request of pending.values()) {
+			clearTimeout(request.timer);
+			request.reject(new Error(message));
+		}
+		pending.clear();
+	};
 	const settleTerminal = (outcome) => {
 		if (terminal) return;
 		terminal = outcome;
@@ -76,11 +83,7 @@ function createRpcClient({ executable, executableArgs, requestTimeoutMs, env }) 
 			outcome.kind === "error"
 				? `Benchmark process failed before RPC response: ${outcome.error.message}${capturedStderr()}`
 				: `Benchmark process closed before RPC response (code ${outcome.code ?? "null"}, signal ${outcome.signal ?? "none"})${capturedStderr()}`;
-		for (const request of pending.values()) {
-			clearTimeout(request.timer);
-			request.reject(new Error(message));
-		}
-		pending.clear();
+		rejectPending(message);
 	};
 
 	const consumeLine = (line) => {
@@ -90,11 +93,7 @@ function createRpcClient({ executable, executableArgs, requestTimeoutMs, env }) 
 			response = JSON.parse(line);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			for (const request of pending.values()) {
-				clearTimeout(request.timer);
-				request.reject(new Error(`Benchmark process emitted invalid JSONL: ${message}`));
-			}
-			pending.clear();
+			rejectPending(`Benchmark process emitted invalid JSONL: ${message}`);
 			child.kill();
 			return;
 		}

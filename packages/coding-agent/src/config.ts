@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, realpathSync } from "fs";
 import { homedir } from "os";
-import { dirname, isAbsolute, join, relative, resolve } from "path";
+import { dirname, join, relative, resolve } from "path";
 import { fileURLToPath } from "url";
 import { getProcessDiagnosticWorkRun } from "./core/log/debug-work-run.ts";
+import { isRelativeLabel } from "./kernel/utils/paths.ts";
 import { normalizePath } from "./utils/paths.ts";
 
 // =============================================================================
@@ -70,8 +71,7 @@ export function isRunningManagedStandaloneRelease(): boolean {
 		const installDir = getManagedInstallDir();
 		const realExecPath = realpathSync(process.execPath);
 		const realInstallDir = realpathSync(installDir);
-		const rel = relative(realInstallDir, realExecPath);
-		return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+		return isRelativeLabel(relative(realInstallDir, realExecPath));
 	} catch {
 		return false;
 	}

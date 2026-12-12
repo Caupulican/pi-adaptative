@@ -1,10 +1,12 @@
 /** Decodes stored semantic evaluation rows, retaining verdicts from older ledger layouts and optional receipt links. */
-import { isReceiptCount, isReceiptText } from "../review/typesafe-usage-receipt-codec.ts";
+
+import { isReceiptText } from "../review/typesafe-usage-receipt-codec.ts";
 import type {
 	SemanticDecisionTrace,
 	SemanticQuestionState,
 	SemanticUsageReference,
 } from "../system-one/semantic-evaluation-ledger.ts";
+import { isNonNegativeSafeInteger, isNonNullObject } from "../util/value-guards.ts";
 import type { SemanticEvaluationLedgerRow } from "./decision-ledger-store.ts";
 
 export function asInteger(value: unknown): number | undefined {
@@ -13,6 +15,17 @@ export function asInteger(value: unknown): number | undefined {
 
 export function asText(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
+}
+
+/** Malformed optional reasons never hide the route or verdict they explain. */
+export function storedReasons(value: unknown): string[] | undefined {
+	if (typeof value !== "string") return undefined;
+	try {
+		const parsed: unknown = JSON.parse(value);
+		return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /** A legacy or malformed optional attribution field cannot hide the verdict. */
@@ -28,7 +41,7 @@ function parseUsageReferences(raw: string | undefined): SemanticUsageReference[]
 					isReceiptText(ref.reportId) &&
 					isReceiptText(ref.provider) &&
 					isReceiptText(ref.model) &&
-					isReceiptCount(ref.attempt),
+					isNonNegativeSafeInteger(ref.attempt),
 			)
 		)
 			return refs;
@@ -58,16 +71,7 @@ export function semanticEvaluationRows(
 		)
 			continue;
 		const outcome = asText(row.outcome);
-		let reasons: string[] | undefined;
-		const rawReasons = asText(row.reasons);
-		if (rawReasons !== undefined) {
-			try {
-				const parsed: unknown = JSON.parse(rawReasons);
-				if (Array.isArray(parsed)) reasons = parsed.filter((item): item is string => typeof item === "string");
-			} catch {
-				reasons = undefined;
-			}
-		}
+		const reasons = storedReasons(row.reasons);
 		const endedAt = asInteger(row.ended_at);
 		const verdict = asText(row.verdict);
 		let questionStates: SemanticQuestionState[] | undefined;
@@ -79,8 +83,7 @@ export function semanticEvaluationRows(
 					Array.isArray(parsed) &&
 					parsed.every(
 						(item) =>
-							typeof item === "object" &&
-							item !== null &&
+							isNonNullObject(item) &&
 							typeof item.question === "string" &&
 							typeof item.uncertain === "boolean" &&
 							(item.text === undefined || typeof item.text === "string"),

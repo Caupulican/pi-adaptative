@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
+import { UnrunWakeLedger } from "../src/core/bots/bot-owed-ledgers.ts";
 import { HARNESS_NOTICE_CUSTOM_TYPE } from "../src/core/harness-notice.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { projectParentInputs } from "../src/core/parent-input-projection.ts";
@@ -14,6 +15,7 @@ import { resolveParentInputConsumption } from "../src/kernel/session/parent-inpu
 import {
 	PARENT_INPUT_CONSUMED_CUSTOM_TYPE,
 	PARENT_NOTE_REQUEST_CUSTOM_TYPE,
+	type ParentInputMode,
 	parentInputConsumptionOf,
 	parentInputMessage,
 } from "../src/kernel/session/parent-input-ledger.ts";
@@ -59,26 +61,53 @@ function createFixture() {
 	return { manager, appendSnapshot, assistantMsg };
 }
 
+function appendInput(
+	session: SessionManager,
+	deliveryId: string,
+	mode: ParentInputMode,
+	customType = "background-note",
+	content = deliveryId,
+) {
+	const leafId = session.appendCustomEntry("anchor", { ok: true });
+	session.flushBufferedEntries();
+	session.appendParentInput(
+		parentInputMessage(
+			{
+				deliveryId,
+				payloadDigest: createHash("sha256").update(deliveryId).digest("hex"),
+				origin: { sessionId: session.getSessionId(), leafId },
+				mode,
+			},
+			{ customType, content, display: true, details: {} },
+		),
+	);
+}
+
+it("discards the empty branch's cached input owner when starting another session", () => {
+	const { manager } = createFixture();
+	expect(manager.getPendingParentInputs()).toEqual([]);
+	manager.newSession();
+	appendInput(manager, "first", "turn");
+	expect(manager.getPendingParentInputs("turn").map((input) => input.metadata.deliveryId)).toEqual(["first"]);
+});
+
+it("counts only local turn inputs as owed when a bot reopens a fork", () => {
+	const { manager } = createFixture();
+	const root = manager.getCwd();
+	appendInput(manager, "inherited", "turn");
+	const fork = SessionManager.forkFrom(manager.getSessionFile()!, root, manager.getStorageRoots(), root);
+	const ledger = new UnrunWakeLedger();
+	const read = () => ledger.read("bot", fork.getSessionFile()!, root);
+	expect(read()).toBe("");
+	appendInput(fork, "held", "next-owner-turn");
+	appendInput(fork, "local", "turn");
+	expect(read()).toBe("local");
+});
+
 describe("next-owner-turn parent_note_request dedupe and toolUse consumption", () => {
 	it("consumes harness-notice on the first toolUse response without looping parent_note_request", async () => {
 		const { manager, appendSnapshot, assistantMsg } = createFixture();
-		const anchorId = manager.appendCustomEntry("anchor", { ok: true });
-		manager.appendParentInput(
-			parentInputMessage(
-				{
-					deliveryId: "notice-1",
-					payloadDigest: createHash("sha256").update("notice-1").digest("hex"),
-					origin: { sessionId: manager.getSessionId(), leafId: anchorId },
-					mode: "next-owner-turn",
-				},
-				{
-					customType: HARNESS_NOTICE_CUSTOM_TYPE,
-					content: "Harness notice: hold active.",
-					display: true,
-					details: {},
-				},
-			),
-		);
+		appendInput(manager, "notice-1", "next-owner-turn", HARNESS_NOTICE_CUSTOM_TYPE, "Harness notice: hold active.");
 		const ownerMsg = { role: "user" as const, content: "Run check", timestamp: 1 };
 		const ownerInputId = "prompt:notice-1" as OwnerInputId;
 		stampOwnerInput(ownerMsg, ownerInputId);
@@ -122,18 +151,7 @@ describe("next-owner-turn parent_note_request dedupe and toolUse consumption", (
 
 	it("keeps proactive-note pending across toolUse, dedupes parent_note_request across steps, and settles on stop", async () => {
 		const { manager, appendSnapshot, assistantMsg } = createFixture();
-		const anchorId = manager.appendCustomEntry("anchor", { ok: true });
-		manager.appendParentInput(
-			parentInputMessage(
-				{
-					deliveryId: "proactive-1",
-					payloadDigest: createHash("sha256").update("proactive-1").digest("hex"),
-					origin: { sessionId: manager.getSessionId(), leafId: anchorId },
-					mode: "next-owner-turn",
-				},
-				{ customType: "proactive-note", content: "Actionable proactive reminder.", display: true, details: {} },
-			),
-		);
+		appendInput(manager, "proactive-1", "next-owner-turn", "proactive-note", "Actionable proactive reminder.");
 		const ownerMsg = { role: "user" as const, content: "Inspect work", timestamp: 1 };
 		const ownerInputId = "prompt:proactive-1" as OwnerInputId;
 		stampOwnerInput(ownerMsg, ownerInputId);
@@ -184,18 +202,7 @@ describe("next-owner-turn parent_note_request dedupe and toolUse consumption", (
 
 	it("does not consume proactive-note on a custom_message turn after a toolUse turn aborts", async () => {
 		const { manager, appendSnapshot, assistantMsg } = createFixture();
-		const anchorId = manager.appendCustomEntry("anchor", { ok: true });
-		manager.appendParentInput(
-			parentInputMessage(
-				{
-					deliveryId: "proactive-abort-1",
-					payloadDigest: createHash("sha256").update("proactive-abort-1").digest("hex"),
-					origin: { sessionId: manager.getSessionId(), leafId: anchorId },
-					mode: "next-owner-turn",
-				},
-				{ customType: "proactive-note", content: "Survives aborted toolUse.", display: true, details: {} },
-			),
-		);
+		appendInput(manager, "proactive-abort-1", "next-owner-turn", "proactive-note", "Survives aborted toolUse.");
 		const ownerMsg1 = { role: "user" as const, content: "Start work", timestamp: 1 };
 		const ownerInputId1 = "prompt:proactive-abort-1" as OwnerInputId;
 		stampOwnerInput(ownerMsg1, ownerInputId1);

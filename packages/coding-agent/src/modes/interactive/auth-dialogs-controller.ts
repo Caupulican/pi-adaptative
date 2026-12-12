@@ -120,9 +120,7 @@ export class AuthDialogsController {
 		const cancelSelector = this.activeOAuthSelectorCancel;
 		this.activeOAuthSelectorCancel = undefined;
 		cancelSelector?.();
-		const dialog = this.activeLoginDialog;
-		if (!dialog || !this.clearActiveDialog(dialog, "cancel")) return;
-		this.ui.overlayHost.swap(this.ui.getEditor());
+		if (this.activeLoginDialog) this.restoreEditorFromDialog(this.activeLoginDialog, "cancel");
 	}
 
 	private clearActiveDialog(dialog: LoginDialogComponent, outcome: "close" | "cancel"): boolean {
@@ -148,8 +146,8 @@ export class AuthDialogsController {
 		this.ui.overlayHost.swap(dialog, { onUnmount });
 	}
 
-	private restoreEditorFromDialog(dialog: LoginDialogComponent): boolean {
-		if (!this.clearActiveDialog(dialog, "close")) return false;
+	private restoreEditorFromDialog(dialog: LoginDialogComponent, outcome: "close" | "cancel" = "close"): boolean {
+		if (!this.clearActiveDialog(dialog, outcome)) return false;
 		this.ui.overlayHost.swap(this.ui.getEditor());
 		return true;
 	}
@@ -248,18 +246,14 @@ export class AuthDialogsController {
 	): AuthSelectorProvider | undefined {
 		const normalized = providerReference.trim().toLowerCase();
 		if (!normalized) return undefined;
-		const exactMatch = providerOptions.find((provider) => {
-			const id = provider.id.toLowerCase();
-			const name = provider.name.toLowerCase();
-			return id === normalized || name === normalized;
-		});
-		if (exactMatch) return exactMatch;
-		const aliasTarget = cliProviderAliases[normalized] ?? normalized;
-		return providerOptions.find((provider) => {
-			const id = provider.id.toLowerCase();
-			const name = provider.name.toLowerCase();
-			return id === aliasTarget || name === aliasTarget;
-		});
+		for (const reference of [normalized, cliProviderAliases[normalized]]) {
+			if (!reference) continue;
+			const match = providerOptions.find(
+				(provider) => provider.id.toLowerCase() === reference || provider.name.toLowerCase() === reference,
+			);
+			if (match) return match;
+		}
+		return undefined;
 	}
 
 	private async startProviderLogin(providerOption: AuthSelectorProvider): Promise<void> {

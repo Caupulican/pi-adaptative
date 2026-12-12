@@ -7,6 +7,8 @@
  * role (`directorRolePrompt`), so a result carries the code and not the explanation.
  */
 
+import { singleLinePreview } from "@caupulican/pi-ai";
+import { firstUnknownKey, isRecordObject } from "../../kernel/utils/value-guards.ts";
 import type { CommsErrCode, CommsHintCode, CommsStateCode } from "../provider-prompt-contracts.ts";
 
 /** Version of the machine records in `details` (`details.v`, `err.v`); a reader that meets a greater one rejects it. */
@@ -43,11 +45,6 @@ export interface CommsResultEnvelope {
 	readonly err?: CommsErrRecord;
 }
 
-function oneLine(value: string, maxChars: number): string {
-	const flat = value.replace(/\s+/g, " ").trim();
-	return flat.length > maxChars ? `${flat.slice(0, maxChars - 1)}…` : flat;
-}
-
 export function commsErr(input: {
 	c: CommsErrCode;
 	m: string;
@@ -59,10 +56,10 @@ export function commsErr(input: {
 		v: COMMS_RECORD_VERSION,
 		k: "err",
 		c: input.c,
-		...(input.f ? { f: oneLine(input.f, MAX_COMMS_ERR_FIELD_CHARS) } : {}),
-		m: oneLine(input.m, MAX_COMMS_ERR_MESSAGE_CHARS),
+		...(input.f ? { f: singleLinePreview(input.f, MAX_COMMS_ERR_FIELD_CHARS) } : {}),
+		m: singleLinePreview(input.m, MAX_COMMS_ERR_MESSAGE_CHARS),
 		...(input.h ? { h: input.h } : {}),
-		...(input.x ? { x: oneLine(input.x, MAX_COMMS_ERR_CONTEXT_CHARS) } : {}),
+		...(input.x ? { x: singleLinePreview(input.x, MAX_COMMS_ERR_CONTEXT_CHARS) } : {}),
 	};
 }
 
@@ -267,13 +264,10 @@ function sameList(left: readonly string[] | undefined, right: readonly string[] 
 
 /** Reads a stored brief back, rejecting anything outside the record's shape and budgets. */
 export function parseTaskBrief(value: unknown): TaskBrief {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("brief must be an object.");
-	const record = value as Record<string, unknown>;
-	const unknownField = Object.keys(record).find(
-		(key) => !["v", "goal", "note", "evid", "out", "refs", "done", "outOfScope"].includes(key),
-	);
-	if (unknownField) throw new Error(`brief.${unknownField} is unsupported.`);
-	const { v, goal, note, evid, out, refs, done, outOfScope } = record;
+	if (!isRecordObject(value)) throw new Error("brief must be an object.");
+	const unknownField = firstUnknownKey(value, ["v", "goal", "note", "evid", "out", "refs", "done", "outOfScope"]);
+	if (unknownField !== undefined) throw new Error(`brief.${unknownField} is unsupported.`);
+	const { v, goal, note, evid, out, refs, done, outOfScope } = value;
 	if (v !== 1 && v !== 2 && v !== 3) throw new Error("brief.v is unsupported.");
 	if (typeof goal !== "string" || !goal.trim()) throw new Error("brief.goal must be a non-empty string.");
 	if (note !== undefined && (typeof note !== "string" || !note.trim())) {

@@ -110,6 +110,8 @@ it.each([true, false])("recovers a persisted waiting request only for a matching
 		ledger = new DecisionLedgerStore({ databasePath });
 		manager = SessionManager.open(sessionFile, roots);
 		const restored = controller();
+		expect(restored.recoverableRecord()).toEqual(matching ? waiting : undefined);
+		expect(restored.current(), "checking recovery never consumes a worker report").toEqual(waiting);
 		const recovered = restored.recover();
 		if (matching) {
 			expect(recovered?.record).toEqual(waiting);
@@ -1211,8 +1213,8 @@ it("carries live owner-channel authorization into usage-reset wakes and skips re
 					continueHook?.();
 				}
 			},
-			captureRunAuthorization: () => ownerChannel.captureRunAuthorization(),
-			restoredRefusalAuthorization: () => ownerChannel.restoredRefusalAuthorization(),
+			captureRunScope: () => ownerChannel.captureRunScope(),
+			restoredRefusalScope: (message) => ownerChannel.restoredRefusalScope(message),
 			warn: () => {},
 		});
 		usage.restoreWait(undefined);
@@ -1229,7 +1231,7 @@ it("carries live owner-channel authorization into usage-reset wakes and skips re
 		expect(latestUsageWake(manager)?.outcome).toBe("lapsed");
 		expect(calls).toBe(0);
 
-		// Live runStopped -> arm() preserves captureRunAuthorization (switched to channel B when B takes over) across the alarm.
+		// Live runStopped -> arm() preserves captureRunScope (switched to channel B when B takes over) across the alarm.
 		const refusal2: AssistantMessage = {
 			...refusal,
 			errorMessage: "Quota exhausted. Try again in 2 minutes.",
@@ -1905,7 +1907,7 @@ it("carries live owner-channel authorization into usage-reset wakes and skips re
 		});
 		foregroundRef.turnOrigin.end();
 
-		// resolvePostflightAuthorization binds claim correction to the latest deciding authority in the turn window.
+		// resolvePostflightScope binds claim correction to the latest deciding authority in the turn window.
 		const pfBranch = SessionManager.create(dir, ownerSessionStorageRoots(dir));
 		const pfOpenId = pfBranch.appendMessage(snapOpen);
 		expect(pfOpenId).toBeTruthy();
@@ -1942,11 +1944,14 @@ it("carries live owner-channel authorization into usage-reset wakes and skips re
 			() => channelBLive,
 			() => {},
 		);
-		expect(pfChannel.resolvePostflightAuthorization(snapOpen, () => channelALive)?.()).toBe(true);
+		const decidingScope = pfChannel.resolvePostflightScope(snapOpen, { isAuthorized: () => channelALive });
+		expect(decidingScope?.origin?.k).toBe("owner-channel");
+		expect(decidingScope?.isAuthorized?.()).toBe(true);
 		channelBLive = false;
-		expect(pfChannel.resolvePostflightAuthorization(snapOpen, () => true)?.()).toBe(false);
+		expect(decidingScope?.isAuthorized?.()).toBe(false);
+		expect(pfChannel.resolvePostflightScope(snapOpen, { isAuthorized: () => true })?.isAuthorized?.()).toBe(false);
 		pfBranch.appendMessage(typedMsg);
-		expect(pfChannel.resolvePostflightAuthorization(snapOpen, () => true)).toBeUndefined();
+		expect(pfChannel.resolvePostflightScope(snapOpen, { isAuthorized: () => true })).toBeUndefined();
 
 		channelALive = true;
 		postToolBranch.appendCustomMessageEntry("claim_delivery", "Claim after post-tool ext steer", true);
@@ -1990,7 +1995,7 @@ it("carries live owner-channel authorization into usage-reset wakes and skips re
 			if (escalateMode === "takeover-revoke") channelBLive = false;
 			// Commit buffered prompt so escalation takes the canonical runAgentContinuation retry path.
 			expect(router.captureSessionMessage(ownerMsg)).toBe(true);
-			router.commitSessionBuffer();
+			router.commitSessionBuffer("all");
 			router.requestValidationFailureEscalation();
 			foregroundRef.turnOrigin.end();
 			(foregroundRef as unknown as { activeRunAuthorized?: () => boolean }).activeRunAuthorized = undefined;

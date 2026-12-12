@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { parentInputConsumptionOf, parentInputOriginalDetails } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { SemanticDecisionEngine } from "../decision/engine.ts";
 import type { DecisionEvaluation } from "../decision/evaluation.ts";
 import { type NoulReading, noulProbability, readAskedNoul } from "../decision/noul.ts";
@@ -80,10 +80,6 @@ export interface TopicFeedbackState {
 	readonly suppressed?: { readonly until: number; readonly fingerprint: string };
 }
 
-function digest(value: unknown): string {
-	return createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
-}
-
 function bounded(text: string): string {
 	const line = text.replace(/\s+/g, " ").trim();
 	return line.length > MAX_TOPIC_LABEL_CHARS ? `${line.slice(0, MAX_TOPIC_LABEL_CHARS - 1)}…` : line;
@@ -94,9 +90,9 @@ export function sourceTopic(sources: readonly { readonly ref: string; readonly r
 	const refs = [...new Set(sources.map((source) => source.ref))].sort();
 	const revisions = [...new Set(sources.map((source) => `${source.ref}@${source.revision}`))].sort();
 	return {
-		topic: `source:${digest(refs)}`,
+		topic: `source:${sha256Json(refs).slice(0, 16)}`,
 		label: bounded(`sources ${refs.join(", ")}`),
-		fingerprint: digest(revisions),
+		fingerprint: sha256Json(revisions).slice(0, 16),
 	};
 }
 
@@ -119,11 +115,11 @@ export function subjectTopic(input: {
 	readonly preferences: string;
 	readonly ownerProfile: string;
 }): NoteTopic {
-	const fingerprint = digest({
+	const fingerprint = sha256Json({
 		preferences: input.preferences,
 		ownerProfile: input.ownerProfile,
 		goal: input.goal?.summary ?? null,
-	});
+	}).slice(0, 16);
 	return {
 		topic: subjectTopicKey(input.goal?.goalId),
 		label: input.goal ? bounded(`goal ${input.goal.userGoal}`) : CONVERSATION_TOPIC,

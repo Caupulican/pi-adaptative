@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { writeFileAtomicSync } from "../storage/atomic-file.ts";
 import { readBoundedTextFileSync } from "../storage/bounded-file.ts";
-import { isPlainRecord } from "../utils/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../utils/value-guards.ts";
 import { type AgentResumeContext, cloneResumeContext, sameAgentResumeIdentity } from "./agent-identity.ts";
 import {
 	normalizeSpecialistContextOwnership,
@@ -65,8 +65,7 @@ export function readWorkerConversationMetadata(metadataFile: string): WorkerConv
 			!isPlainRecord(metadata.metadata) ||
 			!isPlainRecord(metadata.projectContext) ||
 			Object.keys(metadata.projectContext).length !== 2 ||
-			typeof metadata.projectContext.specializationKey !== "string" ||
-			!/^[a-f0-9]{64}$/.test(metadata.projectContext.specializationKey)
+			!isSha256Hex(metadata.projectContext.specializationKey)
 		)
 			throw new Error("Worker project context metadata is invalid.");
 		projectContext = {

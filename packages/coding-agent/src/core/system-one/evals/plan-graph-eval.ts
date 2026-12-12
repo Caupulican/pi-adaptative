@@ -324,7 +324,7 @@ export const PLAN_GRAPH_EVAL_CASES: readonly PlanGraphEvalCase[] = [
 ];
 
 /** A step the labels describe: the file-free intent, no write scope and no brief (the review reads only these). */
-function planNode(id: string, intent: string): PlanNodeSpec {
+export function planEvalStep(id: string, intent: string): PlanNodeSpec {
 	return {
 		id,
 		kind: "work",
@@ -339,7 +339,7 @@ function planNode(id: string, intent: string): PlanNodeSpec {
 }
 
 export function planGraphEvalInput(testCase: PlanGraphEvalCase): PlanGraphReviewInput {
-	const nodes = testCase.nodes.map((entry) => planNode(entry.id, entry.intent));
+	const nodes = testCase.nodes.map((entry) => planEvalStep(entry.id, entry.intent));
 	const byId = new Map(nodes.map((node) => [node.id, node]));
 	const pairs = testCase.pairs.map((pair) => {
 		const earlier = byId.get(pair.earlier);

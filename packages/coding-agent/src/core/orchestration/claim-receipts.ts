@@ -1,4 +1,5 @@
 import { readWireRecord } from "../../kernel/wire-record.ts";
+import { isNonNegativeSafeInteger } from "../util/value-guards.ts";
 
 /** Counts of host-observed delivery operations, independent of a worker's claim text. */
 export interface DeliveryReceipt {
@@ -38,13 +39,10 @@ const RECEIPT_KEYS = new Set([
 const VERIFICATION_KEYS = new Set(["passed", "failed", "lastPassed"]);
 const DELIVERY_KEYS = new Set(["succeeded", "failed"]);
 
-function count(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
 function delivery(value: unknown): DeliveryReceipt | undefined {
 	const record = readWireRecord(value, DELIVERY_KEYS);
-	if (!record || !count(record.succeeded) || !count(record.failed)) return undefined;
+	if (!record || !isNonNegativeSafeInteger(record.succeeded) || !isNonNegativeSafeInteger(record.failed))
+		return undefined;
 	return { succeeded: record.succeeded, failed: record.failed };
 }
 
@@ -52,8 +50,8 @@ function verification(value: unknown): VerificationReceipt | undefined {
 	const record = readWireRecord(value, VERIFICATION_KEYS);
 	if (
 		!record ||
-		!count(record.passed) ||
-		!count(record.failed) ||
+		!isNonNegativeSafeInteger(record.passed) ||
+		!isNonNegativeSafeInteger(record.failed) ||
 		(record.lastPassed !== undefined && typeof record.lastPassed !== "boolean") ||
 		(record.lastPassed === true && record.passed === 0) ||
 		(record.lastPassed === false && record.failed === 0) ||
@@ -85,8 +83,8 @@ export function decodeClaimReceipts(
 		!commits ||
 		!pushes ||
 		!publishes ||
-		!count(record.toolCalls) ||
-		!count(record.succeededToolCalls) ||
+		!isNonNegativeSafeInteger(record.toolCalls) ||
+		!isNonNegativeSafeInteger(record.succeededToolCalls) ||
 		record.succeededToolCalls > record.toolCalls ||
 		!Array.isArray(record.filesChanged) ||
 		record.filesChanged.length > maxSourceCharacters / 2 ||

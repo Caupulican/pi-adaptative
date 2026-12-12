@@ -23,7 +23,7 @@ import {
 } from "../extensions/managed-lane-records.ts";
 import type { ManagedLanePlacement } from "../orchestration/contracts.ts";
 import type { JobCancelReason } from "./job-protocol.ts";
-import { endingOfCancel, type JobStore, placedRecordName } from "./job-store.ts";
+import { endingOfCancel, type JobStore, remoteRecordName } from "./job-store.ts";
 
 /** The prefix of a placed job's lane id: `remote-<jobId>`. */
 export const REMOTE_LANE_PREFIX = "remote-";
@@ -109,7 +109,7 @@ export function endAbandonedPlacements(
 	store: Pick<JobStore, "placedState" | "placedCancelMarks">,
 ): number {
 	const marks = new Map<string, JobCancelReason>();
-	for (const mark of store.placedCancelMarks()) marks.set(placedRecordName(mark.machineId, mark.jobId), mark.reason);
+	for (const mark of store.placedCancelMarks()) marks.set(remoteRecordName(mark.machineId, mark.jobId), mark.reason);
 	let ended = 0;
 	for (const [laneId, binding] of session.managedLaneBindings()) {
 		if (binding.ended) continue;
@@ -119,7 +119,7 @@ export function endAbandonedPlacements(
 		const record = store.placedState(machineId, jobId);
 		if (record.kind === "valid") continue;
 		if (record.kind === "unreadable") {
-			const reason = marks.get(placedRecordName(machineId, jobId));
+			const reason = marks.get(remoteRecordName(machineId, jobId));
 			if (reason === undefined) {
 				harnessLog.warn("placement", "a placed job's record could not be read, so its lane was left open", {
 					laneId,

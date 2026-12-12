@@ -2,7 +2,7 @@ import "../builtin-install.ts";
 import { join, relative, resolve } from "node:path";
 import { expect } from "vitest";
 import { configFile, hostTransitionsFile } from "../../../../src/core/agent-paths.ts";
-import { getTamperWatchedPaths } from "../../../../src/core/autonomy/protected-path-watch.ts";
+import { protectedPathScope } from "../../../../src/core/autonomy/protected-path-watch.ts";
 import { SettingsManager } from "../../../../src/core/settings-manager.ts";
 import { createHarnessFileLister } from "../../../../src/core/system-one/code-duplicates.ts";
 import {
@@ -95,16 +95,15 @@ export async function runJourney1FffHostAttributionPhase(world: HarnessWorld): P
 		hostWatchedPathIdentity(detachedPath),
 		"detached-write control starts absent at the worker watch baseline",
 	).toBe("absent");
+	const scope = protectedPathScope(HARNESS_PROJECT_CWD, world.agentDir);
+	expect(scope.explained.has(resolve(settingsPath))).toBe(true);
+	expect(scope.hostJournal).toBe(hostTransitionsFile(world.agentDir));
 	expect(
-		getTamperWatchedPaths(HARNESS_PROJECT_CWD, world.agentDir).some(
-			(path) => resolve(path) === resolve(managedToolsDir),
-		),
+		scope.paths.some((path) => resolve(path) === resolve(managedToolsDir)),
 		"managed FFF publication is inside this worker's protected watch roots",
 	).toBe(true);
 	expect(
-		getTamperWatchedPaths(HARNESS_PROJECT_CWD, world.agentDir).some(
-			(path) => resolve(path) === resolve(settingsPath),
-		),
+		scope.paths.some((path) => resolve(path) === resolve(settingsPath)),
 		"the settings file written during worker B is part of this worker's protected watch",
 	).toBe(true);
 	world.io.seed(CANDIDATE_PATH, CANDIDATE);
@@ -549,9 +548,12 @@ export async function runJourney1FffHostAttributionPhase(world: HarnessWorld): P
 		await withDeadline(trace, "worker shell command remains guarded during forced publication", shellReached.promise);
 		activeForceAttempt = install(true, true);
 		await withDeadline(trace, "forced npm adapter enters while worker is active", forceInstallStarted.promise);
+		const joinedInstall = install(true, true);
 		world.io.writeFileSync(concurrentPath, "independent same-run write during force install\n");
 		releaseForceInstall.release();
-		const forcedModule = await activeForceAttempt;
+		const [forcedModule, joinedModule] = await Promise.all([activeForceAttempt, joinedInstall]);
+		expect(joinedModule).toBe(forcedModule);
+		expect(installCalls, "the second request joined the same target's forced installation").toBe(2);
 		activeForceAttempt = undefined;
 		expect(forcedModule, "forced replacement follows the managed FFF install owner").toBe(fakeModule);
 		const journalBeforeSettings = world.io.readFileSync(hostTransitionsFile(world.agentDir), "utf8").toString();

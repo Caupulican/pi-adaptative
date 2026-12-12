@@ -18,7 +18,7 @@ import {
 export interface ParentInputReconciliationOptions {
 	readonly projection: ParentProjectionReconciliationPort;
 	readonly legacy: ContinuousChatLegacySource;
-	readonly ingestor: Pick<ContinuousChatIngestor, "importParentInputConsumptions" | "settled">;
+	readonly ingestor: Pick<ContinuousChatIngestor, "recoverSession" | "settled">;
 	readonly currentSessionId: string;
 	openCurrent(): ContinuousChatLegacyEntrySource;
 	readonly active: readonly { sessionId: string; sessionFile?: string }[];
@@ -87,7 +87,7 @@ export async function reconcileParentInputHistory(
 					if (group.state === "superseded" || group.state === "unchanged") continue;
 					if (!legacyParentProjectionFamily(group.firstRecord)) continue;
 					const candidate = isLegacyParentProjectionCandidate(group.firstRecord) || group.state === "quarantined";
-					let state: ParentProjectionDecision["state"] = "unchanged";
+					let state: ParentProjectionDecision["state"];
 					if (!candidate) state = "unchanged";
 					else if (forgotten) state = "superseded";
 					else {
@@ -100,9 +100,9 @@ export async function reconcileParentInputHistory(
 							} catch (error) {
 								signal?.throwIfAborted();
 								failure = error;
-								state = candidate ? "quarantined" : "unchanged";
+								state = "quarantined";
 							}
-						} else state = candidate ? "quarantined" : "unchanged";
+						} else state = "quarantined";
 					}
 					if (state !== group.state) decisions.push({ sessionId, entryId: group.entryId, state });
 				}
@@ -114,7 +114,7 @@ export async function reconcileParentInputHistory(
 				const source = await open();
 				if (source && failure === undefined) {
 					try {
-						await options.ingestor.importParentInputConsumptions(sessionId, source, signal);
+						await options.ingestor.recoverSession(sessionId, source, "parent", signal);
 						await options.ingestor.settled();
 						await options.projection.markParentProjectionSourceReplayed(sessionId, signal);
 					} catch (error) {

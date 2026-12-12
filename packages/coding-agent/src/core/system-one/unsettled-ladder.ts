@@ -16,6 +16,7 @@
  * most {@link GATHER_MORE_LIMIT} System One passes and never re-asks System One on unchanged evidence.
  */
 
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isDecisivelyTrue } from "../decision/noul.ts";
 import { GATHER_MORE_LIMIT } from "./authority-line.ts";
 import { ModelEvaluationBudgetError } from "./model-evaluation-batches.ts";
@@ -159,10 +160,6 @@ export function verdictAt(answers: Record<string, unknown>, index: number): Unse
 	return shownTrue ? "confirmed" : "refuted";
 }
 
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 export async function settleUnsettledItems(
 	deps: UnsettledLadderDeps,
 	input: {
@@ -203,7 +200,7 @@ export async function settleUnsettledItems(
 		if (!(error instanceof ModelEvaluationBudgetError))
 			return {
 				settled,
-				unsettled: items.map((item) => ({ item, missing: `System One unavailable: ${errorText(error)}` })),
+				unsettled: items.map((item) => ({ item, missing: `System One unavailable: ${causeHeadline(error)}` })),
 			};
 		// A verbatim citation can select one complete call and result for a narrower judgment.
 		requiresCompleteResult = true;
@@ -289,7 +286,7 @@ export async function settleUnsettledItems(
 		const missing =
 			error instanceof ModelEvaluationBudgetError
 				? "the cited evidence and claim scope still exceed the review budget"
-				: `System One unavailable: ${errorText(error)}`;
+				: `System One unavailable: ${causeHeadline(error)}`;
 		for (const { entry } of withFact) unsettled.push({ item: entry.item, missing });
 	}
 	return { settled, unsettled };

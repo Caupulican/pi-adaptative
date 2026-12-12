@@ -1,5 +1,6 @@
 /** Composes Code Mode tool surfaces, nested admission, and the operator-facing discovery contract. */
 import type { AgentTool } from "../../kernel/types.ts";
+import { sameReviewModel } from "../expert-routing/independence.ts";
 import type { AdvisorSettings, CodeModeSettings } from "../settings/settings-schema.ts";
 import {
 	type CodeModeExecuteToolOptions,
@@ -86,10 +87,9 @@ export function codeModePrompt(
 
 export function advisorBadge(advisor: AdvisorSettings | undefined, lead?: { id: string }) {
 	if (!advisor?.model || advisor.enabled === false) return undefined;
-	// Match peer-review independence rules: identical model IDs across providers are still ineligible.
 	const modelId = advisor.model.slice(advisor.model.indexOf("/") + 1);
 	return {
 		value: "peer",
-		tone: modelId === lead?.id ? ("warning" as const) : ("muted" as const),
+		tone: sameReviewModel(modelId, lead?.id) ? ("warning" as const) : ("muted" as const),
 	};
 }

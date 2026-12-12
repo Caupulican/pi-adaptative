@@ -1,7 +1,9 @@
 /** OpenRouter OAuth PKCE flow. */
 
 import { randomUUID } from "node:crypto";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer } from "node:http";
+import { isRecord } from "../value-guards.ts";
+import { getCallbackHost, HTML_HEADERS, sendHtml } from "./loopback-callback.ts";
 import { oauthErrorHtml, oauthSuccessHtml } from "./oauth-page.ts";
 import { generatePKCE } from "./pkce.ts";
 import type { OAuthCredentials, OAuthLoginCallbacks, OAuthProviderInterface } from "./types.ts";
@@ -19,23 +21,12 @@ type OpenRouterCallbackServer = {
 	close(): void;
 };
 
-function getCallbackHost(): string {
-	return process.env.PI_OAUTH_CALLBACK_HOST || "127.0.0.1";
-}
-
-function sendHtml(response: ServerResponse, status: number, html: string): void {
-	response.statusCode = status;
-	response.setHeader("content-type", "text/html; charset=utf-8");
-	response.setHeader("cache-control", "no-store");
-	response.end(html);
-}
-
 function errorDetail(body: JsonObject): string | undefined {
 	if (typeof body.error_description === "string") return body.error_description;
 	if (typeof body.message === "string") return body.message;
 	if (typeof body.error === "string") return body.error;
-	if (body.error && typeof body.error === "object" && !Array.isArray(body.error)) {
-		const message = (body.error as JsonObject).message;
+	if (isRecord(body.error)) {
+		const message = body.error.message;
 		if (typeof message === "string") return message;
 	}
 	return undefined;
@@ -66,7 +57,7 @@ async function exchangeAuthorizationCode(
 		});
 		try {
 			const parsed = (await response.json()) as unknown;
-			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed as JsonObject;
+			if (isRecord(parsed)) body = parsed;
 		} catch {
 			if (response.ok) throw new Error("OpenRouter OAuth returned invalid JSON");
 		}
@@ -109,6 +100,7 @@ async function startCallbackServer(
 	let timeout: ReturnType<typeof setTimeout> | undefined;
 	let onAbort: (() => void) | undefined;
 	const server = createServer((request, response) => {
+		response.setHeader("cache-control", HTML_HEADERS["Cache-Control"]);
 		void (async () => {
 			const requestUrl = new URL(request.url ?? "/", `http://${callbackHost}`);
 			if (request.method !== "GET" || requestUrl.pathname !== callbackPath) {

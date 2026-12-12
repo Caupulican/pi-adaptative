@@ -160,6 +160,21 @@ test("replays cache observations per lane with wall-clock gaps, snapshot prefix 
 	assert.deepEqual(replay.compactionRatios.map((r) => r.ratio), [0.6]);
 });
 
+test("uses the prior response on the same lane for gap and counterfactual prompt size", () => {
+	const first = assistant(0, { input: 400, cacheRead: 0 });
+	first.message.usage.cacheWrite = 600;
+	const other = assistant(1, { input: 30, cacheRead: 0, model: "other" });
+	const next = assistant(2, { input: 100, cacheRead: 1200 });
+	const replay = survivalEntries([first, other, toolResult("done"), user("go"), next]);
+	assert.deepEqual(replay.requests.map((r) => r.previousPrompt), [undefined, undefined, 1000]);
+	assert.equal(replay.requests[2].holder, "owner");
+	const observation = replay.observations[2];
+	assert.equal(observation.observedAt, next.message.timestamp);
+	assert.equal(observation.gapMs, next.message.timestamp - first.message.streamEndAt);
+	assert.equal(observation.retained, 1);
+	assert.equal(censusEntries([first]).requests[0].prompt, 1000);
+});
+
 test("calibrates survival settings on held-out requests and beats the training mean", () => {
 	const lane = "api\u0000xai\u0000grok";
 	const observations = [];

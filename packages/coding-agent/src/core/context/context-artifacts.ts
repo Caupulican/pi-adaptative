@@ -21,23 +21,21 @@
 
 import { createHash } from "node:crypto";
 import {
-	closeSync,
 	existsSync,
-	fstatSync,
 	lstatSync,
 	mkdirSync,
-	openSync,
 	readdirSync,
 	readFileSync,
-	readSync,
 	rmdirSync,
 	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
-import { type ContextArtifactRef, estimateByteLength, estimateLineCount } from "./context-item.ts";
+import { readBoundedTextFileSync } from "../util/bounded-file.ts";
+import { type ContextArtifactRef, estimateLineCount } from "./context-item.ts";
 
 export interface ArtifactWriteRequest {
 	kind: ContextArtifactRef["kind"];
@@ -113,7 +111,7 @@ function createArtifactRef(id: string, request: ArtifactWriteRequest): ContextAr
 		toolName: request.toolName,
 		command: request.command,
 		path: request.path,
-		byteLength: estimateByteLength(request.content),
+		byteLength: Buffer.byteLength(request.content),
 		lineCount: estimateLineCount(request.content),
 		createdAtTurn: request.createdAtTurn,
 		reproducible: request.reproducible,
@@ -204,28 +202,6 @@ function allowsArtifactBytes(size: number, options: ArtifactReadOptions | undefi
 	);
 }
 
-/** A descriptor pins the payload; the extra byte detects growth without an unbounded read. */
-function readArtifactPayload(path: string, options?: ArtifactReadOptions): string {
-	if (!options) return readFileSync(path, "utf8");
-	const fd = openSync(path, "r");
-	try {
-		const stat = fstatSync(fd);
-		if (!stat.isFile() || !allowsArtifactBytes(stat.size, options))
-			throw new Error("Artifact payload exceeds read limit");
-		const buffer = Buffer.alloc(stat.size + 1);
-		let used = 0;
-		while (used < buffer.length) {
-			const count = readSync(fd, buffer, used, buffer.length - used, null);
-			if (count === 0) break;
-			used += count;
-		}
-		if (used > stat.size) throw new Error("Artifact payload changed during bounded read");
-		return buffer.subarray(0, used).toString("utf8");
-	} finally {
-		closeSync(fd);
-	}
-}
-
 export function createInMemoryArtifactStore(): ArtifactStore {
 	const artifacts = new Map<string, StoredArtifact>();
 	const cleanedUp = new Set<string>();
@@ -250,7 +226,7 @@ export function createInMemoryArtifactStore(): ArtifactStore {
 			if (!stored) {
 				return { id, missing: true, reason: cleanedUp.has(id) ? "cleaned_up" : "not_found" };
 			}
-			if (!allowsArtifactBytes(estimateByteLength(stored.content), options))
+			if (!allowsArtifactBytes(Buffer.byteLength(stored.content), options))
 				return { id, missing: true, reason: "unavailable" };
 			return { ref: stored.ref, content: stored.content };
 		},
@@ -329,20 +305,8 @@ function metaPath(baseDir: string, id: string): string {
 	return join(baseDir, `${id}${META_SUFFIX}`);
 }
 
-/** Either directory entry, including a dangling symlink, makes absence unproven. */
-function hasArtifactFiles(baseDir: string, id: string, payload: string): boolean {
-	return (
-		lstatSync(metaPath(baseDir, id), { throwIfNoEntry: false }) !== undefined ||
-		lstatSync(payload, { throwIfNoEntry: false }) !== undefined
-	);
-}
-
 function referencesDir(baseDir: string, id: string): string {
 	return join(baseDir, `${id}${REFERENCES_SUFFIX}`);
-}
-
-function referencePath(baseDir: string, id: string, holderId: string): string {
-	return join(referencesDir(baseDir, id), createHash("sha256").update(holderId).digest("hex"));
 }
 
 const VALID_ARTIFACT_KINDS: ReadonlySet<ContextArtifactRef["kind"]> = new Set([
@@ -384,13 +348,25 @@ function isValidPersistedArtifactMeta(value: unknown): value is PersistedArtifac
 }
 
 function readMeta(baseDir: string, id: string): PersistedArtifactMeta | undefined {
-	const path = metaPath(baseDir, id);
+	let parsed: unknown;
 	try {
-		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-		return isValidPersistedArtifactMeta(parsed) ? parsed : undefined;
+		parsed = JSON.parse(readFileSync(metaPath(baseDir, id), "utf8"));
 	} catch {
 		return undefined;
 	}
+	if (!isValidPersistedArtifactMeta(parsed)) return undefined;
+	if (parsed.ref.id !== id) throw new Error("Artifact metadata belongs to a different ID");
+	return parsed;
+}
+
+/** Only a confirmed miss may fall through to an ancestor. Even a dangling entry prevents that. */
+function lookupArtifact(baseDir: string, id: string) {
+	const meta = readMeta(baseDir, id);
+	const payload = payloadPath(baseDir, id);
+	if (meta) return { ref: meta.ref, payload };
+	if (lstatSync(metaPath(baseDir, id), { throwIfNoEntry: false }) || lstatSync(payload, { throwIfNoEntry: false }))
+		throw new Error("Artifact metadata is unavailable");
+	return undefined;
 }
 
 function writeMeta(baseDir: string, id: string, meta: PersistedArtifactMeta): void {
@@ -402,28 +378,26 @@ function writeMeta(baseDir: string, id: string, meta: PersistedArtifactMeta): vo
  * create is therefore already complete before it becomes observable; a temp-file rename would add
  * two Windows filesystem operations per holder without improving the visibility contract.
  */
-function writeReferenceMarker(baseDir: string, id: string, holderId: string): void {
-	const path = referencePath(baseDir, id, holderId);
-	mkdirSync(referencesDir(baseDir, id), { recursive: true });
-	writeFileSync(path, holderId, { encoding: "utf8", flag: "wx" });
-}
-
-/** Move the legacy shared reference array to O(1)-update holder markers exactly once. */
-function migratePersistedReferences(baseDir: string, id: string, meta: PersistedArtifactMeta): void {
-	if (meta.references.length === 0) return;
-	for (const holderId of meta.references) {
-		const path = referencePath(baseDir, id, holderId);
-		if (!existsSync(path)) writeReferenceMarker(baseDir, id, holderId);
+function changeReferenceMarker(dir: string, holderId: string, action: "add" | "remove"): boolean {
+	const path = join(dir, sha256Hex(holderId));
+	const marker = lstatSync(path, { throwIfNoEntry: false });
+	if (!marker) {
+		if (action === "remove") return false;
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(path, holderId, { encoding: "utf8", flag: "wx" });
+		return true;
 	}
-	meta.references = [];
-	writeMeta(baseDir, id, meta);
+	if (!marker.isFile() || marker.size !== Buffer.byteLength(holderId) || readFileSync(path, "utf8") !== holderId)
+		return false;
+	if (action === "remove") unlinkSync(path);
+	return true;
 }
 
 /** Undefined means the marker directory could not be inspected, so cleanup must fail closed. */
 function referenceMarkerCount(baseDir: string, id: string): number | undefined {
 	const dir = referencesDir(baseDir, id);
-	if (!existsSync(dir)) return 0;
 	try {
+		if (!lstatSync(dir, { throwIfNoEntry: false })) return 0;
 		return readdirSync(dir, { withFileTypes: true }).length;
 	} catch {
 		return undefined;
@@ -466,19 +440,46 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 		ensureBaseDir();
 		return true;
 	};
-	const mutateReference = (id: string, holderId: string, mutate: (path: string) => boolean): boolean => {
-		if (!isSafeArtifactId(id) || !ensureExistingBaseDir()) return false;
+	const readDirectory = () => {
+		try {
+			if (ensureExistingBaseDir()) return "present";
+			return lstatSync(baseDir, { throwIfNoEntry: false }) ? "unavailable" : "absent";
+		} catch {
+			return "unavailable";
+		}
+	};
+	const withReferences = <T>(id: string, use: () => T, directoryReady = false): T | undefined => {
+		if (!isSafeArtifactId(id) || (!directoryReady && !ensureExistingBaseDir())) return;
 		try {
 			return withFileLockSync(metaPath(baseDir, id), () => {
 				const meta = readMeta(baseDir, id);
-				if (!meta) return false;
-				migratePersistedReferences(baseDir, id, meta);
-				return mutate(referencePath(baseDir, id, holderId));
+				if (!meta) return;
+				// Keep the legacy array until every immutable marker has been written or verified.
+				if (meta.references.length) {
+					const dir = referencesDir(baseDir, id);
+					for (const holder of meta.references) if (!changeReferenceMarker(dir, holder, "add")) return;
+					meta.references = [];
+					writeMeta(baseDir, id, meta);
+				}
+				return use();
 			});
 		} catch {
-			return false;
+			return undefined;
 		}
 	};
+	const pruneReferences = (id: string) => {
+		try {
+			rmdirSync(referencesDir(baseDir, id));
+		} catch {}
+	};
+
+	const updateReference = (id: string, holderId: string, action: "add" | "remove") =>
+		withReferences(id, () => {
+			if (action === "add" && !existsSync(payloadPath(baseDir, id))) return false;
+			if (!changeReferenceMarker(referencesDir(baseDir, id), holderId, action)) return false;
+			if (action === "remove") pruneReferences(id);
+			return true;
+		}) ?? false;
 
 	const store: ArtifactStore = {
 		write(request: ArtifactWriteRequest): ArtifactRecord {
@@ -489,11 +490,11 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 				const existingPayloadPath = payloadPath(baseDir, id);
 				if (existingMeta && existsSync(existingPayloadPath)) {
 					cleanedUpThisInstance.delete(id);
-					return { ref: existingMeta.ref, content: readArtifactPayload(existingPayloadPath) };
+					return { ref: existingMeta.ref, content: readFileSync(existingPayloadPath, "utf8") };
 				}
 
 				const ref = createArtifactRef(id, request);
-				writeFileAtomicSync(payloadPath(baseDir, id), request.content);
+				writeFileAtomicSync(existingPayloadPath, request.content);
 				writeMeta(baseDir, id, { ref, references: [] });
 				cleanedUpThisInstance.delete(id);
 				return { ref, content: request.content };
@@ -502,33 +503,18 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 
 		read(id: string, options?: ArtifactReadOptions): ArtifactRecord | MissingArtifactMarker {
 			if (!isSafeArtifactId(id)) return { id, missing: true, reason: "not_found" };
+			const directory = readDirectory();
+			if (directory !== "present")
+				return { id, missing: true, reason: directory === "absent" ? "not_found" : "unavailable" };
 			try {
-				if (!ensureExistingBaseDir()) {
-					// existsSync also returns false for inaccessible paths. Only confirmed absence
-					// permits a caller to look elsewhere for this record.
-					return {
-						id,
-						missing: true,
-						reason: lstatSync(baseDir, { throwIfNoEntry: false }) ? "unavailable" : "not_found",
-					};
-				}
 				return withFileLockSync(metaPath(baseDir, id), () => {
-					const meta = readMeta(baseDir, id);
-					const pPath = payloadPath(baseDir, id);
-					if (!meta) {
-						return {
-							id,
-							missing: true,
-							reason: hasArtifactFiles(baseDir, id, pPath)
-								? "unavailable"
-								: cleanedUpThisInstance.has(id)
-									? "cleaned_up"
-									: "not_found",
-						};
-					}
-					if (meta.ref.id !== id) return { id, missing: true, reason: "unavailable" };
-					// A metadata record without a readable payload is an incomplete capture.
-					return { ref: meta.ref, content: readArtifactPayload(pPath, options) };
+					const artifact = lookupArtifact(baseDir, id);
+					if (!artifact)
+						return { id, missing: true, reason: cleanedUpThisInstance.has(id) ? "cleaned_up" : "not_found" };
+					const content = options
+						? readBoundedTextFileSync(artifact.payload, options.maxBytes, "Artifact payload")
+						: readFileSync(artifact.payload, "utf8");
+					return { ref: artifact.ref, content };
 				});
 			} catch {
 				return { id, missing: true, reason: "unavailable" };
@@ -539,35 +525,20 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 			return readSingleArtifactRef(store, id);
 		},
 		visitRefs(ids, visit) {
-			let directory: "present" | "absent" | "unavailable" | undefined;
+			let directory: ReturnType<typeof readDirectory> | undefined;
 			for (const id of ids) {
 				if (!isSafeArtifactId(id)) continue;
-				if (directory === undefined) {
-					try {
-						directory = ensureExistingBaseDir()
-							? "present"
-							: lstatSync(baseDir, { throwIfNoEntry: false })
-								? "unavailable"
-								: "absent";
-					} catch {
-						directory = "unavailable";
-					}
-				}
+				directory ??= readDirectory();
 				if (directory === "absent") break;
-				if (directory === "unavailable") {
-					visit(id, undefined);
-					continue;
-				}
 				let ref: ContextArtifactRef | undefined;
-				try {
-					const meta = readMeta(baseDir, id);
-					const payload = payloadPath(baseDir, id);
-					if (!meta && !hasArtifactFiles(baseDir, id, payload)) continue;
-					if (meta?.ref.id === id && statSync(payload, { throwIfNoEntry: false })?.isFile()) {
-						ref = meta.ref;
+				if (directory === "present") {
+					try {
+						const artifact = lookupArtifact(baseDir, id);
+						if (!artifact) continue;
+						if (statSync(artifact.payload, { throwIfNoEntry: false })?.isFile()) ref = artifact.ref;
+					} catch {
+						// Access failed and absence cannot be confirmed.
 					}
-				} catch {
-					// Access failed and absence cannot be confirmed.
 				}
 				visit(id, ref);
 			}
@@ -577,39 +548,11 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 			return store.readRef(id) !== undefined;
 		},
 
-		addReference(id: string, holderId: string): boolean {
-			return mutateReference(id, holderId, (path) => {
-				if (!existsSync(payloadPath(baseDir, id))) return false;
-				if (existsSync(path)) return readFileSync(path, "utf8") === holderId;
-				writeReferenceMarker(baseDir, id, holderId);
-				return true;
-			});
-		},
-
-		removeReference(id: string, holderId: string): boolean {
-			return mutateReference(id, holderId, (path) => {
-				if (!existsSync(path) || readFileSync(path, "utf8") !== holderId) return false;
-				unlinkSync(path);
-				try {
-					rmdirSync(referencesDir(baseDir, id));
-				} catch {}
-				return true;
-			});
-		},
+		addReference: (id, holderId) => updateReference(id, holderId, "add"),
+		removeReference: (id, holderId) => updateReference(id, holderId, "remove"),
 
 		referenceCount(id: string): number {
-			if (!isSafeArtifactId(id)) return 0;
-			if (!ensureExistingBaseDir()) return 0;
-			try {
-				return withFileLockSync(metaPath(baseDir, id), () => {
-					const meta = readMeta(baseDir, id);
-					if (!meta) return 0;
-					migratePersistedReferences(baseDir, id, meta);
-					return referenceMarkerCount(baseDir, id) ?? 0;
-				});
-			} catch {
-				return 0;
-			}
+			return withReferences(id, () => referenceMarkerCount(baseDir, id)) ?? 0;
 		},
 
 		cleanup(): string[] {
@@ -618,31 +561,22 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 			for (const entry of readdirSync(baseDir)) {
 				if (!entry.endsWith(META_SUFFIX)) continue;
 				const id = entry.slice(0, -META_SUFFIX.length);
-				if (!isSafeArtifactId(id)) continue;
-				try {
-					withFileLockSync(metaPath(baseDir, id), () => {
-						const meta = readMeta(baseDir, id);
-						if (!meta) return;
-						migratePersistedReferences(baseDir, id, meta);
-						const references = referenceMarkerCount(baseDir, id);
-						if (references === undefined || references > 0) return;
-						try {
-							unlinkSync(metaPath(baseDir, id));
-						} catch {
-							return;
-						}
+				withReferences(
+					id,
+					() => {
+						if (referenceMarkerCount(baseDir, id) !== 0) return;
+						unlinkSync(metaPath(baseDir, id));
 						try {
 							unlinkSync(payloadPath(baseDir, id));
 						} catch {
-							// Payload already gone; metadata removal above is what matters for reachability.
+							// Metadata removal above is what matters for reachability.
 						}
-						try {
-							rmdirSync(referencesDir(baseDir, id));
-						} catch {}
+						pruneReferences(id);
 						cleanedUpThisInstance.add(id);
 						deleted.push(id);
-					});
-				} catch {}
+					},
+					true,
+				);
 			}
 			return deleted;
 		},

@@ -5,6 +5,7 @@
  * can read. No path may record an evaluation any other way; that is how `S1 eval` under-reported.
  */
 
+import { singleLinePreview } from "@caupulican/pi-ai";
 import type { SemanticEvaluationOccupancy, SemanticEvaluationScope } from "../decision/engine.ts";
 import type { DecisionEvaluation } from "../decision/evaluation.ts";
 import { type NoulBand, type NoulDirection, noulBand } from "../decision/noul.ts";
@@ -140,7 +141,7 @@ export interface SemanticDecisionTrace {
 export const TRACE_LIMITS = Object.freeze({ gates: 8, judgments: 16, facts: 8, text: 120 });
 
 function traceText(value: string): string {
-	return bounded(redactSecrets(value), TRACE_LIMITS.text);
+	return singleLinePreview(redactSecrets(value), TRACE_LIMITS.text);
 }
 
 function traceProbability(value: number | undefined): number | undefined {
@@ -357,11 +358,6 @@ const SYSTEM_ONE_STAGE_LABELS: Readonly<Record<ValidationStage, string>> = {
 const STEERING_PROGRAM_PREFIX = "pi:steering:program:";
 const STEERING_PACK_PREFIX = "pi:steering:pack:";
 
-function bounded(value: string, limit: number): string {
-	const collapsed = value.replace(/\s+/g, " ").trim();
-	return collapsed.length <= limit ? collapsed : `${collapsed.slice(0, limit - 1)}…`;
-}
-
 function labelForCheckpoint(checkpointId: string): string {
 	const override = CHECKPOINT_LABEL_OVERRIDES[checkpointId];
 	if (override) return override;
@@ -386,11 +382,11 @@ export function semanticEvaluationLabel(programId: string): string {
 	}
 	if (programId.startsWith(STEERING_PROGRAM_PREFIX)) {
 		const checkpoint = programId.slice(STEERING_PROGRAM_PREFIX.length).split(":")[0] ?? "";
-		if (checkpoint) return bounded(labelForCheckpoint(checkpoint), LABEL_LIMIT);
+		if (checkpoint) return singleLinePreview(labelForCheckpoint(checkpoint), LABEL_LIMIT);
 	}
-	if (/^JEV-[A-Z0-9-]+$/.test(programId)) return bounded(labelForCheckpoint(programId), LABEL_LIMIT);
+	if (/^JEV-[A-Z0-9-]+$/.test(programId)) return singleLinePreview(labelForCheckpoint(programId), LABEL_LIMIT);
 	for (const family of HOST_PROGRAM_FAMILIES) if (family.pattern.test(programId)) return family.label;
-	return bounded(programId, LABEL_LIMIT);
+	return singleLinePreview(programId, LABEL_LIMIT);
 }
 
 /** Canonical identity for repeated semantic questions, independent of ephemeral invocation ids. */
@@ -420,7 +416,7 @@ export function evaluationResultText(
 export const DOUBT_REASON_PREFIX = "unsure: ";
 
 export function doubtReason(text: string): string {
-	return bounded(`${DOUBT_REASON_PREFIX}${text}`, REASON_LIMIT);
+	return singleLinePreview(`${DOUBT_REASON_PREFIX}${text}`, REASON_LIMIT);
 }
 
 export const PROGRAM_SETTLED_REASON = "settled: every predicate passed";
@@ -476,8 +472,8 @@ export function verdictFromEvaluation(evaluation: DecisionEvaluation): {
 				line = `${id}: unsupported (${result.reason})`;
 		}
 		if (result.kind !== "unsupported")
-			questionStates.push({ question: id, uncertain, text: bounded(line, REASON_LIMIT) });
-		if (includeInPreview) reasons.push(uncertain ? doubtReason(line) : bounded(line, REASON_LIMIT));
+			questionStates.push({ question: id, uncertain, text: singleLinePreview(line, REASON_LIMIT) });
+		if (includeInPreview) reasons.push(uncertain ? doubtReason(line) : singleLinePreview(line, REASON_LIMIT));
 	}
 	return { ...(verdict !== undefined ? { verdict } : {}), reasons, questionStates };
 }
@@ -501,20 +497,21 @@ export function verdictFromCertificate(certificate: SteeringCertificate): {
 			: [];
 	const settled =
 		certificate.semantic_outcome === "pass" && failed.length === 0 && unsure.length === 0 && adverse.length === 0;
-	if (!settled && adverse.length === 0) reasons.push(bounded(`directive: ${certificate.directive}`, REASON_LIMIT));
+	if (!settled && adverse.length === 0)
+		reasons.push(singleLinePreview(`directive: ${certificate.directive}`, REASON_LIMIT));
 	for (const id of adverse) {
-		questionStates.push({ question: id, uncertain: false, text: bounded(`${id}: adverse`, REASON_LIMIT) });
-		if (reasons.length < MAX_EVALUATION_REASONS) reasons.push(bounded(`adverse: ${id}`, REASON_LIMIT));
+		questionStates.push({ question: id, uncertain: false, text: singleLinePreview(`${id}: adverse`, REASON_LIMIT) });
+		if (reasons.length < MAX_EVALUATION_REASONS) reasons.push(singleLinePreview(`adverse: ${id}`, REASON_LIMIT));
 	}
 	for (const predicate of failed) {
-		questionStates.push({ question: predicate, uncertain: false, text: bounded(predicate, REASON_LIMIT) });
-		if (reasons.length < MAX_EVALUATION_REASONS) reasons.push(bounded(predicate, REASON_LIMIT));
+		questionStates.push({ question: predicate, uncertain: false, text: singleLinePreview(predicate, REASON_LIMIT) });
+		if (reasons.length < MAX_EVALUATION_REASONS) reasons.push(singleLinePreview(predicate, REASON_LIMIT));
 	}
 	// A predicate that was only unsure is an open doubt, not a rejection: it is why the checkpoint
 	// wants another look, and the pane has to be able to say so.
 	for (const predicate of unsure) {
 		if (failed.includes(predicate)) continue;
-		questionStates.push({ question: predicate, uncertain: true, text: bounded(predicate, REASON_LIMIT) });
+		questionStates.push({ question: predicate, uncertain: true, text: singleLinePreview(predicate, REASON_LIMIT) });
 		if (reasons.length < MAX_EVALUATION_REASONS) reasons.push(doubtReason(predicate));
 	}
 	if (settled) reasons.push(PROGRAM_SETTLED_REASON);

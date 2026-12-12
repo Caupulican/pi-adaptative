@@ -3,10 +3,8 @@ import { join } from "node:path";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { observeHistoryWork } from "@caupulican/pi-ai/history-work";
 import { expect } from "vitest";
-import {
-	type BackgroundToolTaskRecord,
-	loadBackgroundToolTaskRecordsNewestFirst,
-} from "../../../../src/core/background-tool-task-controller.ts";
+import type { BackgroundToolTaskRecord } from "../../../../src/core/background-tool-task-controller.ts";
+import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
 import { getContextStoreDir } from "../../../../src/core/context/context-store-retention.ts";
 import { DEFAULT_ACTIVE_TOOL_NAMES } from "../../../../src/core/default-tool-surface.ts";
 import { DEFAULT_GOAL_WORKER_WAIT_MS } from "../../../../src/core/goals/goal-continuation-defaults.ts";

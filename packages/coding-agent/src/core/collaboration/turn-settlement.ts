@@ -1,4 +1,4 @@
-import type { CollaborationAgent, CollaborationBackend } from "./backend.ts";
+import { type CollaborationAgent, type CollaborationBackend, samePaneOccupant } from "./backend.ts";
 import {
 	type CollaborationPendingQuestion,
 	type CollaborationResultClaim,
@@ -123,10 +123,12 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 			unsubscribeReport?.();
 		};
 
-		const onAbort = () => {
+		const fail = (reason: unknown) => {
+			if (settled) return;
 			cleanup();
-			reject(signal?.reason ?? new Error("Aborted"));
+			reject(reason);
 		};
+		const onAbort = () => fail(signal?.reason ?? new Error("Aborted"));
 
 		if (signal?.aborted) {
 			reject(signal.reason ?? new Error("Aborted"));
@@ -135,11 +137,9 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 		signal?.addEventListener("abort", onAbort, { once: true });
 
 		const remainingMs = Math.max(1, timeoutMs - (Date.now() - startTime));
-		const timer = setTimeout(() => {
-			cleanup();
-			reject(new Error(timeoutMessage));
-		}, remainingMs);
+		const timer = setTimeout(() => fail(new Error(timeoutMessage)), remainingMs);
 
+		const occupant = { terminalId, paneId };
 		let inFlight = false;
 		let rerun = false;
 
@@ -173,43 +173,26 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 		 */
 		const doCheck = async (entry = false) => {
 			if (settled) return;
-			if (signal?.aborted) {
-				cleanup();
-				reject(signal.reason ?? new Error("Aborted"));
-				return;
-			}
-			let current: CollaborationAgent;
+			if (signal?.aborted) return onAbort();
 			try {
-				current = await backend.getAgent(target);
-			} catch (err) {
+				const current = await backend.getAgent(target);
 				if (settled) return;
-				cleanup();
-				reject(err);
-				return;
-			}
-			if (settled) return;
-
-			if (current.terminalId !== terminalId || current.paneId !== paneId) {
-				cleanup();
-				reject(
-					new Error(
-						entry ? "Collaboration pane occupant changed." : "Collaboration pane occupant changed during wait.",
-					),
-				);
-				return;
-			}
-
-			try {
+				if (!samePaneOccupant(current, occupant)) {
+					return fail(
+						new Error(
+							entry
+								? "Collaboration pane occupant changed."
+								: "Collaboration pane occupant changed during wait.",
+						),
+					);
+				}
 				const res = await check(current);
 				if (res?.settled && !settled) {
 					cleanup();
 					resolve(res.value as T);
 				}
 			} catch (err) {
-				if (!settled) {
-					cleanup();
-					reject(err);
-				}
+				fail(err);
 			}
 		};
 
@@ -223,9 +206,7 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 			// Only reached when the entry pass did not settle: a wait that is already satisfied needs
 			// no event source and must not install one.
 			if (!backend.subscribeEvents && !subscribeReport) {
-				cleanup();
-				reject(new Error("No event sources available for event-driven waiting."));
-				return;
+				return fail(new Error("No event sources available for event-driven waiting."));
 			}
 
 			try {
@@ -240,9 +221,7 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 									event.type === "pane_closed" ||
 									event.type === "connection_closed"
 								) {
-									cleanup();
-									reject(new Error(`Collaboration agent terminated unexpectedly (${event.type}).`));
-									return;
+									return fail(new Error(`Collaboration agent terminated unexpectedly (${event.type}).`));
 								}
 								// A replacement occupant is reported as a detection with no status change of
 								// its own. It is not itself proof of anything: re-read and let the identity
@@ -262,24 +241,16 @@ export async function waitForAgentEventCondition<T>(options: AgentEventWaitOptio
 							// Closes the race between subscribing and the state the subscription reports.
 							triggerCheck();
 						})
-						.catch((err) => {
-							if (settled) return;
-							cleanup();
-							reject(err);
-						});
+						.catch(fail);
 				}
 
 				if (subscribeReport) {
-					unsubscribeReport = subscribeReport(() => {
-						triggerCheck();
-					});
+					unsubscribeReport = subscribeReport(triggerCheck);
 				}
 
 				triggerCheck();
 			} catch (err) {
-				if (settled) return;
-				cleanup();
-				reject(err);
+				fail(err);
 			}
 		})();
 	});
@@ -351,7 +322,7 @@ export async function waitForTurnSettlement(input: SettlementWaitInput): Promise
 	} = input;
 
 	signal?.throwIfAborted();
-	if (initialAgent.terminalId !== terminalId) {
+	if (!samePaneOccupant(initialAgent, input)) {
 		throw new Error("Collaboration pane occupant changed.");
 	}
 

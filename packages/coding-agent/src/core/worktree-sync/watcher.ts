@@ -62,7 +62,7 @@ export function startEpochWatcher(config: EpochWatcherConfig): EpochWatcherHandl
 	const evaluate = async (): Promise<void> => {
 		if (stopped) return;
 		const epoch = await readEpochFile(config.epochFile);
-		if (!epoch) return;
+		if (stopped || !epoch) return;
 		if (lastSeenEpoch === undefined) {
 			lastSeenEpoch = epoch.epoch;
 			return;

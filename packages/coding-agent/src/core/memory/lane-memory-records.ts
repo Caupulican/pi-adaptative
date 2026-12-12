@@ -5,20 +5,18 @@
  * from these.
  */
 
-import { estimateLineCount, estimateTokensFromText } from "../context/context-item.ts";
 import {
 	LANE_READ_MAX_ESTIMATED_TOKENS,
 	type MemoryPromptBudget,
+	memoryTextReserve,
 	resolveMemoryPromptBudget,
 } from "../context/memory-prompt-budget.ts";
 import type { MemorySearchResult } from "../context/memory-provider-contract.ts";
 import type { MemoryRetrievalReport } from "../context/memory-retrieval.ts";
 import type { MemoryTierCandidate } from "../context/memory-tier-composer.ts";
 import { TRANSCRIPT_MEMORY_PROVIDER_ID } from "../context/transcript-memory-provider.ts";
-import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedTextPreview } from "../text-preview.ts";
 import { TRANSCRIPT_RECALL_MAX_ERROR_CHARS } from "./providers/transcript-recall-worker-protocol.ts";
-import { utf8ByteLength } from "./transcript-memory-contracts.ts";
 import {
 	describeSummaryReference,
 	reasonSentence,
@@ -66,12 +64,11 @@ export function laneConstraintText(reason: string | undefined, capacityKnown: bo
 }
 
 /** What one whole record takes out of a lane's allowance: its text, the blank line that joins it, and its lines. */
-export function laneRecordReserve(text: string): { bytes: number; estimatedTokens: number; lines: number } {
-	return {
-		bytes: utf8ByteLength(text) + utf8ByteLength(LANE_RECORD_SEPARATOR),
-		estimatedTokens: estimateTokensFromText(text),
-		lines: estimateLineCount(text) + 1,
-	};
+export function laneRecordReserve(text: string) {
+	const cost = memoryTextReserve(text);
+	cost.bytes += Buffer.byteLength(LANE_RECORD_SEPARATOR);
+	cost.lines++;
+	return cost;
 }
 
 export function laneOmissionNote(parts: readonly string[]): string {
@@ -87,7 +84,6 @@ export const LANE_FRONTIER_HEADING =
 export const LANE_HANDLE_HINT =
 	"Pass a bracketed handle back as ref: a tx: handle opens that source's exact text, a txn: handle expands that summary one level.";
 export const LANE_STANDING_NOTE = "[Read-only snapshot for a delegated worker.]";
-export const LANE_WRAPPER = wrapUntrustedText("", "worker-memory", { nonce: "0".repeat(32) });
 export const LANE_RECORD_SEPARATOR = "\n\n";
 export const LANE_NO_MEMORY_TEXT = "No relevant standing memory was found.";
 export const LANE_NO_HISTORY_TEXT = "No matching conversation history was found.";

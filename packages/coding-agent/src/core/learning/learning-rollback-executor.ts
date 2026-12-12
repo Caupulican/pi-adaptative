@@ -1,15 +1,16 @@
 /** Applies exact, bounded filesystem inverses after the learning rollback journal grants execution. */
 
-import { createHash } from "node:crypto";
 import { lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { CONFIG_DIR_NAME } from "../../config.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { resourceDir } from "../agent-paths.ts";
 import { canonicalPathScopeIdentity, isPathWithinScope } from "../autonomy/path-scope.ts";
 import type { ReflectionControllerDeps } from "../reflection-controller.ts";
 import { withSkillDefinitionLock } from "../skill-mutation.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedFileSync } from "../util/bounded-file.ts";
+import { isSha256Hex } from "../util/value-guards.ts";
 import type { LearningRollbackPlan } from "./learning-audit.ts";
 import type { LearningRollbackResult, PreparedLearningRollback } from "./learning-rollback-controller.ts";
 import type { ReflectionWrite } from "./reflection-engine.ts";
@@ -32,8 +33,7 @@ export function isFileLearningRollback(plan: LearningRollbackPlan): plan is File
 		plan.target.length <= 4096 &&
 		!plan.target.includes("\0") &&
 		!plan.target.split(/[\\/]/u).includes("..") &&
-		typeof plan.expectedDigest === "string" &&
-		/^[a-f0-9]{64}$/u.test(plan.expectedDigest) &&
+		isSha256Hex(plan.expectedDigest) &&
 		(plan.kind !== "skill_restore" || typeof plan.previous === "string") &&
 		(plan.previous === undefined || Buffer.byteLength(plan.previous) <= MAX_EVOLUTION_SNAPSHOT_BYTES)
 	);
@@ -135,9 +135,8 @@ export async function executeFileLearningRollback(
 		const matches = () =>
 			current() &&
 			safeTarget(plan.kind, plan.target, scope) === file &&
-			createHash("sha256")
-				.update(readBoundedFileSync(file, MAX_EVOLUTION_SNAPSHOT_BYTES, "Learning rollback target"))
-				.digest("hex") === plan.expectedDigest;
+			sha256Hex(readBoundedFileSync(file, MAX_EVOLUTION_SNAPSHOT_BYTES, "Learning rollback target")) ===
+				plan.expectedDigest;
 		const restore = () => {
 			if (!matches()) return false;
 			begin();
@@ -185,7 +184,7 @@ export async function executeLearningInverse(
 		"rollbackStructuredReflectionWrite" | "archivePromotedSkill" | "refreshLiveSkills"
 	> & {
 		apply(
-			write: ReflectionWrite,
+			write: Extract<ReflectionWrite, { kind: "memory_add" | "memory_replace" | "memory_remove" }>,
 			signal?: AbortSignal,
 			explicit?: boolean,
 		): Promise<{ applied: boolean; partial?: boolean; outcomeUnknown?: boolean }>;

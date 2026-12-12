@@ -33,13 +33,12 @@ import {
 	type ContextArtifactRef,
 	type ContextEvidenceRef,
 	type ContextItem,
-	estimateByteLength,
-	estimateTokensFromText,
+	estimateTokensFromChars,
 } from "./context-item.ts";
 import { evaluateRetentionEligibility, type RetentionEligibility } from "./context-retention.ts";
-import { getToolResultArtifactIds, getToolResultText, isPromptPolicyEnforced } from "./context-tool-result.ts";
+import { getToolResultArtifactIds, isPromptPolicyEnforced, measureToolResultText } from "./context-tool-result.ts";
 import { evaluateHardConstraints } from "./policy-engine.ts";
-import type { HardConstraintFlags, PolicyFeatures, PolicyHardConstraintCode } from "./policy-types.ts";
+import type { HardConstraintFlags, PolicyHardConstraintCode } from "./policy-types.ts";
 import type { SessionToolResultEntrySnapshot } from "./session-tool-result-entries.ts";
 
 export interface ContextAuditOptions {
@@ -96,7 +95,10 @@ interface ToolRow extends AuditToolIdentity {
 }
 
 function measureToolResult(message: ToolResultMessage, messageIndex: number): ToolRow {
-	const text = getToolResultText(message);
+	const { parts, originalChars, separators } = measureToolResultText(message);
+	// Every separator is a one-byte newline, so a surrogate pair cannot span blocks.
+	let byteEstimate = separators;
+	for (const part of parts) byteEstimate += Buffer.byteLength(part);
 	return {
 		itemId: `tool-output:${message.toolCallId}`,
 		isError: message.isError,
@@ -105,8 +107,8 @@ function measureToolResult(message: ToolResultMessage, messageIndex: number): To
 		toolName: message.toolName,
 		messageIndex,
 		artifactIds: getToolResultArtifactIds(message.details),
-		tokenEstimate: estimateTokensFromText(text),
-		byteEstimate: estimateByteLength(text),
+		tokenEstimate: estimateTokensFromChars(originalChars),
+		byteEstimate,
 	};
 }
 
@@ -150,39 +152,14 @@ function buildToolOutputItem(
 	return { item, hasResolvedArtifact: artifacts.length > 0 && artifacts.length === row.artifactIds.length };
 }
 
-/**
- * Economic/probability fields are zeroed: `evaluateHardConstraints` does not read them for
- * pack_to_artifact/drop_from_prompt (only the break-even scoring math this audit
- * deliberately does not invoke would need real numbers here).
- */
-function buildPolicyFeatures(item: ContextItem, built: BuiltToolOutputItem, turnIndex: number): PolicyFeatures {
-	return {
-		turnIndex,
-		expectedRemainingTurns: 0,
-		inputTokens: 0,
-		outputTokens: 0,
-		cacheReadTokens: 0,
-		cacheWriteTokens: 0,
-		artifactBytes: built.hasResolvedArtifact ? item.byteEstimate : 0,
-		charEstimate: item.byteEstimate,
-		calibratedTokenEstimate: item.tokenEstimate,
-		promptSection: "volatile_tail",
-		retentionClass: item.retentionClass,
-		isReproducible: true,
-		isDecisionBearing: false,
-		isPinned: false,
-		isOpenRequirement: false,
-		isLatestFailure: false,
-		isCurrentDiff: false,
-		probabilityNeededAgain: 0,
-		probabilityErrorIfDropped: 0,
-		retrievalCostTokens: 0,
-		packCostTokens: 0,
-		retryCostTokens: 0,
-		failureCostTokens: 0,
-		validationCostTokens: 0,
-	};
-}
+// Tool-output hard constraints use these invariant facts. Cost and probability estimates are only for scoring.
+const TOOL_OUTPUT_FEATURES = {
+	isDecisionBearing: false,
+	isPinned: false,
+	isOpenRequirement: false,
+	isLatestFailure: false,
+	isCurrentDiff: false,
+} as const;
 
 function buildHardConstraintFlags(built: BuiltToolOutputItem, artifactStoreAvailable: boolean): HardConstraintFlags {
 	return {
@@ -210,14 +187,8 @@ function resolvedToolArtifacts(
 	return refs ? row.artifactIds.flatMap((id) => refs.get(id) ?? []) : [];
 }
 
-function evaluateRow(
-	row: ToolRow,
-	built: BuiltToolOutputItem,
-	turnIndex: number,
-	storeAvailable: boolean,
-): ContextAuditItemReport {
+function evaluateRow(row: ToolRow, built: BuiltToolOutputItem, storeAvailable: boolean): ContextAuditItemReport {
 	const { item } = built;
-	const features = buildPolicyFeatures(item, built, turnIndex);
 	const flags = buildHardConstraintFlags(built, storeAvailable);
 	return {
 		item,
@@ -225,10 +196,10 @@ function evaluateRow(
 		messageIndex: row.messageIndex,
 		...(row.artifactIds.length > 1 ? { artifactIds: row.artifactIds } : {}),
 		retention: evaluateRetentionEligibility(item),
-		keepRawHardConstraints: evaluateHardConstraints("keep_raw", features, flags),
-		packToArtifactHardConstraints: evaluateHardConstraints("pack_to_artifact", features, flags),
-		dropFromPromptHardConstraints: evaluateHardConstraints("drop_from_prompt", features, flags),
-		summarizeHardConstraints: evaluateHardConstraints("summarize", features, flags),
+		keepRawHardConstraints: evaluateHardConstraints("keep_raw", TOOL_OUTPUT_FEATURES, flags),
+		packToArtifactHardConstraints: evaluateHardConstraints("pack_to_artifact", TOOL_OUTPUT_FEATURES, flags),
+		dropFromPromptHardConstraints: evaluateHardConstraints("drop_from_prompt", TOOL_OUTPUT_FEATURES, flags),
+		summarizeHardConstraints: evaluateHardConstraints("summarize", TOOL_OUTPUT_FEATURES, flags),
 	};
 }
 
@@ -324,7 +295,7 @@ function captureReport(
 			resolvedToolArtifacts(row, artifacts),
 			sessionEntryIdForToolCallId?.(row.toolCallId),
 		);
-		return evaluateRow(row, built, turnIndex, storeAvailable);
+		return evaluateRow(row, built, storeAvailable);
 	}
 	let canonical: ContextAuditItemReport[] | undefined;
 	function materialize(): ContextAuditItemReport[] {

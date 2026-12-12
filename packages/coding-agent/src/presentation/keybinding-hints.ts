@@ -2,7 +2,7 @@
  * Utilities for formatting keybinding hints in the UI.
  */
 
-import { getKeybindings, type Keybinding, type KeyId } from "@caupulican/pi-tui";
+import { getKeybindings, type Keybinding, type KeybindingsManager } from "@caupulican/pi-tui";
 import { interfaceText } from "../core/language/interface-text.ts";
 import { theme } from "./theme-model.ts";
 
@@ -16,28 +16,19 @@ function formatKeyPart(part: string, options: KeyTextFormatOptions): string {
 }
 
 export function formatKeyText(key: string, options: KeyTextFormatOptions = {}): string {
-	return key
-		.split("/")
-		.map((k) =>
-			k
-				.split("+")
-				.map((part) => formatKeyPart(part, options))
-				.join("+"),
-		)
-		.join("/");
+	return key.replace(/[^+/]+/g, (part) => formatKeyPart(part, options));
 }
 
-function formatKeys(keys: KeyId[], options: KeyTextFormatOptions = {}): string {
-	if (keys.length === 0) return "";
-	return formatKeyText(keys.join("/"), options);
+function bindingKeys(keybinding: Keybinding, bindings = getKeybindings()): string {
+	return bindings.getKeys(keybinding).join("/");
 }
 
 export function keyText(keybinding: Keybinding): string {
-	return formatKeys(getKeybindings().getKeys(keybinding));
+	return formatKeyText(bindingKeys(keybinding));
 }
 
-export function keyDisplayText(keybinding: Keybinding): string {
-	return formatKeys(getKeybindings().getKeys(keybinding), { capitalize: true });
+export function keyDisplayText(keybinding: Keybinding, bindings?: KeybindingsManager): string {
+	return formatKeyText(bindingKeys(keybinding, bindings), { capitalize: true });
 }
 
 /**
@@ -45,8 +36,7 @@ export function keyDisplayText(keybinding: Keybinding): string {
  * finds it in their settings leaves it out and gets the binding's own description in the active language.
  */
 export function keyHint(keybinding: Keybinding, description?: string): string {
-	const wording = description ?? interfaceText().keys.bindings[keybinding];
-	return theme.fg("dim", keyText(keybinding)) + theme.fg("muted", ` ${wording}`);
+	return rawKeyHint(bindingKeys(keybinding), description ?? interfaceText().keys.bindings[keybinding]);
 }
 
 export function rawKeyHint(key: string, description: string): string {

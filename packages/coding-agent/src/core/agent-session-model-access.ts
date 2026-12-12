@@ -9,16 +9,14 @@ import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { getProviderResponseAccount } from "@caupulican/pi-ai/stream";
 import type { Agent } from "../kernel/agent.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
-import type { ThinkingLevel } from "../kernel/types.ts";
 import type { AgentSessionEvent } from "./agent-session-contracts.ts";
 import { formatNoApiKeyFoundMessage } from "./auth-guidance.ts";
-import type { RouteDecision } from "./autonomy/contracts.ts";
 import type { ExtensionRunner } from "./extensions/index.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { AccountModelCatalog } from "./model-router/account-models.ts";
-import { formatModelRouterModel, type ModelRouterController } from "./model-router-controller.ts";
-import type { ModelSelectionController } from "./model-selection-controller.ts";
+import type { ModelRouterController } from "./model-router-controller.ts";
+import { formatModelRef } from "./models/model-identity.ts";
 import type { OrchestrationModelUnusableCause } from "./orchestration/model-binding.ts";
 import { isMeteredSpend } from "./orchestration/risk-budget.ts";
 import { CONVERSATION_TALKER_CUSTOM_TYPE, type ConversationTalkerRecord } from "./reply-route.ts";
@@ -29,7 +27,6 @@ export interface AgentSessionModelAccessPorts {
 	accountModels(): AccountModelCatalog;
 	modelRegistry(): ModelRegistry;
 	modelRouter(): ModelRouterController;
-	modelSelection(): ModelSelectionController;
 	sessionManager(): SessionManager;
 	agent(): Agent;
 	model(): Model<Api> | undefined;
@@ -86,8 +83,7 @@ export class AgentSessionModelAccess {
 
 	/** Why a model cannot take work now: its quota is exhausted, or the owner's account does not offer it. */
 	unusableCause(model: Model<Api>): OrchestrationModelUnusableCause | undefined {
-		if (this.ports.foregroundRecovery().isModelExhausted(`${model.provider}/${model.id}`))
-			return "model_quota_exhausted";
+		if (this.ports.foregroundRecovery().isModelExhausted(formatModelRef(model))) return "model_quota_exhausted";
 		return this.ports.accountModels().unavailableCause(model);
 	}
 
@@ -108,7 +104,7 @@ export class AgentSessionModelAccess {
 		const refused = this.ports.model();
 		if (this.pinned || !refused || !modelsAreEqual(refused, identity) || !accounts.isCurrentRefusal(receipt, refused))
 			return undefined;
-		const from = `${refused.provider}/${refused.id}`;
+		const from = formatModelRef(refused);
 		// A routed turn's model is the turn's, never the session's: its replacement stays inside the
 		// routed turn, whose end restores the owner's model; the session model is never changed from here.
 		if (this.ports.modelRouter().isRoutedTurnOn(refused)) {
@@ -120,7 +116,7 @@ export class AgentSessionModelAccess {
 				});
 				return undefined;
 			}
-			const to = `${routed.provider}/${routed.id}`;
+			const to = formatModelRef(routed);
 			this.ports.emit({
 				type: "warning",
 				message: `${from} is not available on this account; this turn continues on ${to}.`,
@@ -139,7 +135,7 @@ export class AgentSessionModelAccess {
 		const current = this.ports.model();
 		if (this.pinned) return undefined;
 		if (!current || this.ports.accountModels().availability(current) !== "unavailable") return undefined;
-		const from = `${current.provider}/${current.id}`;
+		const from = formatModelRef(current);
 		const why = this.ports.accountModels().unavailableReason(current) ?? "unavailable";
 		const replacement = this.ports.accountModels().accountDefault(current);
 		if (!replacement) {
@@ -155,7 +151,7 @@ export class AgentSessionModelAccess {
 		await this.ports.switchSessionModel(replacement, { persistSettings: false });
 		if (!modelsAreEqual(this.ports.model(), replacement) || stillCurrent?.() === false) return undefined;
 		this.moveTalker(replacement, `${from} unavailable on this account`);
-		const to = `${replacement.provider}/${replacement.id}`;
+		const to = formatModelRef(replacement);
 		this.ports.emit({
 			type: "warning",
 			message: `${from} is not available on this account (${why}); this session continues on ${to}.`,
@@ -196,32 +192,6 @@ export class AgentSessionModelAccess {
 	}
 
 	/**
-	 * Router-swap gate (#27): a turn routed to a local model must not dead-end the turn just because
-	 * ollama isn't up. Delegates to {@link LocalRuntimeController}; see there for the full
-	 * consent-then-escalate contract (which includes the local-model readiness check itself).
-	 */
-	/**
-	 * The opening's route becomes the conversation's talker: the session model (a recorded model change,
-	 * so later turns and a resume run on it with no swap) at the judged thinking level, with the reason
-	 * recorded as the conversation route.
-	 */
-	async adoptTalker(model: Model<Api>, decision: RouteDecision): Promise<void> {
-		const current = this.ports.model();
-		if (!current || current.provider !== model.provider || current.id !== model.id) {
-			// A held move to a metered talker leaves the conversation on the session model, its route not adopted.
-			if (!this.admitMove(model)) return;
-			await this.ports.modelSelection().setModel(model, { persistSettings: false });
-		}
-		if (decision.thinkingLevel) {
-			this.ports
-				.modelSelection()
-				.setThinkingLevel(decision.thinkingLevel as ThinkingLevel, { persistSettings: false });
-		}
-		this.recordTalker(model, decision.reasons);
-		this.ports.modelRouter().recordOpeningRoute(decision, model);
-	}
-
-	/**
 	 * Holds the work's moves to metered models to `gate` too, until the returned release (each host holds its own: the
 	 * daemon's away bound, an owner channel's pool). A routed turn's swaps are admitted here as well (`admitMove`).
 	 */
@@ -241,8 +211,8 @@ export class AgentSessionModelAccess {
 	/**
 	 * Admits a move of the work to `model` before its first request: a metered one is reserved on each host's gate
 	 * (`MeteredMoveGate.reserve`), and one a gate refuses does not move (a gate that reserved before keeps it, the
-	 * stricter reading). Every automatic move to another model passes here: a failover, an opening's talker, a routed
-	 * turn's swap; a chosen one is charged instead (`chargeMove`).
+	 * stricter reading). Every automatic move to another model passes here: a failover or a routed turn's
+	 * swap; a chosen one is charged instead (`chargeMove`).
 	 */
 	admitMove(model: Model<Api>): boolean {
 		if (!isMeteredSpend(model, this.ports.modelRegistry())) return true;
@@ -281,7 +251,7 @@ export class AgentSessionModelAccess {
 		if (!this.admitMove(hop)) return undefined;
 		this.ports.agent().state.model = hop;
 		this.ports.sessionManager().appendModelChange(hop.provider, hop.id);
-		this.moveTalker(hop, `${failed.provider}/${failed.id} out of quota`);
+		this.moveTalker(hop, `${formatModelRef(failed)} out of quota`);
 		return hop;
 	}
 
@@ -308,7 +278,7 @@ export class AgentSessionModelAccess {
 	/** The conversation's talker from now on: later owner messages run on it with no route judged. */
 	recordTalker(model: Model<Api>, reasons: readonly string[]): void {
 		const record: ConversationTalkerRecord = {
-			model: formatModelRouterModel(model),
+			model: formatModelRef(model),
 			thinkingLevel: this.ports.agent().state.thinkingLevel,
 			reasons: [...reasons],
 			decidedAt: Date.now(),

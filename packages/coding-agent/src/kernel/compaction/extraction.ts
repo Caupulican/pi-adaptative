@@ -1,6 +1,7 @@
+import { createBranchSummaryMessage, createCustomMessage } from "../messages.ts";
 import type { SessionEntry } from "../session/session-entries.ts";
 import type { AgentMessage } from "../types.ts";
-import { isPlainRecord } from "./utils.ts";
+import { isPlainRecord } from "../utils/value-guards.ts";
 
 export interface CompactionFileFact {
 	path: string;
@@ -243,31 +244,13 @@ export function splitSentenceLines(text: string): string[] {
 		.filter(Boolean);
 }
 
-function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
-	switch (entry.type) {
-		case "message":
-			return entry.message;
-		case "custom_message":
-			return {
-				role: "custom",
-				customType: entry.customType,
-				content: entry.content,
-				details: entry.details,
-				display: entry.display,
-				timestamp: new Date(entry.timestamp).getTime(),
-			};
-		case "branch_summary":
-			return {
-				role: "branchSummary",
-				summary: entry.summary,
-				fromId: entry.fromId,
-				timestamp: new Date(entry.timestamp).getTime(),
-			};
-		case "compaction":
-			return undefined;
-		default:
-			return undefined;
-	}
+/** Compaction reads the original conversation. Its previous summary is carried separately. */
+export function getMessageFromEntryForCompaction(entry: SessionEntry): AgentMessage | undefined {
+	if (entry.type === "message") return entry.message;
+	if (entry.type === "custom_message")
+		return createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp);
+	if (entry.type === "branch_summary") return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
+	return undefined;
 }
 
 function isToolCallBlock(block: unknown): block is { type: "toolCall"; id?: string; name: string; arguments: unknown } {
@@ -413,7 +396,7 @@ export function extractCompactionFacts(
 	const sinceLastUser: string[] = [];
 
 	for (let i = rangeStart; i < rangeEnd; i++) {
-		const message = getMessageFromEntry(entries[i]);
+		const message = getMessageFromEntryForCompaction(entries[i]);
 		if (!message) {
 			continue;
 		}

@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { createJiti } from "jiti";
 
 const jiti = createJiti(import.meta.url);
+const { isRecord } = await jiti.import("../packages/ai/src/utils/value-guards.ts");
 const { isToolRepairCorpusRecord, replayToolRepairCorpus } = await jiti.import(
 	"../packages/ai/src/utils/tool-repair/replay.ts",
 );
@@ -33,10 +34,6 @@ function parseArgs(argv) {
 		else throw new Error(`Unknown argument: ${arg}`);
 	}
 	return options;
-}
-
-function isRecord(value) {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function parseLine(line, lineNumber) {

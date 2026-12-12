@@ -1,9 +1,40 @@
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it } from "vitest";
+import { currentGoalWorkSource } from "../src/core/goals/goal-work-admission.ts";
 import { resolvedGoalEvidenceObservation } from "../src/core/goals/requirement-coverage.ts";
-import { producingCommand, resolveSessionToolEvidence } from "../src/core/goals/session-goal-evidence.ts";
+import {
+	producingCommand,
+	resolveSessionToolEvidence,
+	resolveSessionUserEvidence,
+} from "../src/core/goals/session-goal-evidence.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import type { SessionMessageEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+
+it("uses the same owner history for goal context and pinned quotes across the first stamp", () => {
+	const user = (id: string, content: string, turnOrigin?: SessionMessageEntry["turnOrigin"]): SessionMessageEntry => ({
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "2026-01-01",
+		turnOrigin,
+		message: { role: "user", content, timestamp: 1 },
+	});
+	const branch = [
+		user("legacy", "first"),
+		user("owner", "second", { v: 1, k: "owner-typed" }),
+		user("unknown", "second"),
+		user("blank", " ", { v: 1, k: "owner-typed" }),
+	];
+	const ledger = { currentTurnSources: () => [], findSource: () => undefined, sourceOfEntry: () => undefined };
+	expect(currentGoalWorkSource(ledger, branch)).toMatchObject({
+		latestOwnerEntryId: "blank",
+		priorOwnerTurns: ["first", "second"],
+	});
+	const manager = { getBranch: () => branch };
+	expect(resolveSessionUserEvidence(manager, "second")).toEqual({ verified: true, messageEntryId: "owner" });
+	expect(resolveSessionUserEvidence(manager, "second", "user-message:unknown").verified).toBe(false);
+});
 
 it("selects the newest equivalent simple command and preserves quoted paths and Python indentation", () => {
 	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());

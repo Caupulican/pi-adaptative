@@ -14,6 +14,7 @@ import { peerReportFindingGroups } from "../src/core/expert-routing/peer-review-
 import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journal.ts";
 import { TypeSafeEvidenceMaterializer } from "../src/core/review/typesafe-evidence-materializer.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { findCandidateRepository } from "../src/core/system-one/candidate-snapshot.ts";
 import { createSessionVerificationHost } from "../src/core/system-one/session-verification-host.ts";
 import { VerificationCoordinator } from "../src/core/system-one/verification-coordinator.ts";
 import {
@@ -90,6 +91,10 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 				() => manager,
 				() => sessionRepo,
 			);
+			for (const cwd of ["../BinaryAnalysis", ".."]) {
+				expect(await host.captureCandidate(cwd)).toEqual(host.getCandidate(cwd));
+			}
+			expect(host.getCandidate("..")).toMatchObject({ kind: "outcome", scope: realpathSync(root) });
 			const judge = vi.fn(async (_state: Record<string, unknown>, questions: Record<string, unknown>) => {
 				if ("verification_operation_safe" in questions) {
 					return {
@@ -467,6 +472,15 @@ describe("cross-repo peer verification scope, recovery, and storage compaction",
 			const siblingRepo = initGitRepo(join(root, "BinaryAnalysis"), "analyzer.py", "def analyze():\n    return 1\n");
 			const symlinkRepo = join(root, "pi-adaptative-link");
 			symlinkSync(sessionRepo, symlinkRepo);
+
+			const nested = join(siblingRepo, "nested");
+			mkdirSync(join(nested, ".git"), { recursive: true });
+			const file = join(nested, "input.ts");
+			writeFileSync(file, "");
+			expect(findCandidateRepository(nested)).toBe(siblingRepo);
+			expect(resolvePeerReviewOperationCwd({ cwd: file, evidence: "" }, sessionRepo)).toBe(siblingRepo);
+			writeFileSync(join(nested, ".git", "HEAD"), "ref: refs/heads/main");
+			expect(resolvePeerReviewOperationCwd({ cwd: file, evidence: "" }, sessionRepo)).toBe(nested);
 
 			// Incidental external path in evidence (weight 1) must not beat newlyModifiedFiles in sessionRepo (weight 4).
 			expect(

@@ -19,7 +19,9 @@ import {
 	clearGoalStateJournal,
 	getLatestGoalStateSnapshot,
 } from "../src/core/goals/session-goal-state.ts";
+import { ObjectiveExecutionController } from "../src/core/objective-execution/objective-execution-controller.ts";
 import { projectBoundedCombinedState } from "../src/core/objective-execution/objective-route-projector.ts";
+import { SessionObjectiveRuntime } from "../src/core/objective-execution/session-objective-runtime.ts";
 import {
 	type EvidenceContract,
 	MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE,
@@ -41,7 +43,12 @@ import { terminalProofRef } from "../src/core/system-one/completion-proof.ts";
 import { ExecutionStore } from "../src/core/system-one/execution-state.ts";
 import { ownerOrchestrationHome, ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
-import { type GoalCommandHost, handleGoalCommand } from "../src/modes/interactive/session-flow-commands.ts";
+import {
+	type GoalCommandHost,
+	handleGoalCommand,
+	handleResumeSession,
+	type SessionFlowHost,
+} from "../src/modes/interactive/session-flow-commands.ts";
 
 const now = "2026-11-26T12:00:00.000Z";
 const goal = createGoalState({ goalId: "g", userGoal: "Current objective", now });
@@ -97,6 +104,77 @@ function sharedProofGoal(count: number, requirementText = "The recovery outcome 
 }
 
 describe("objective evidence synchronization", () => {
+	it("interrupts projection if the reopen warning replaces the live goal", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-reopen-"));
+		try {
+			const ledger = new DelegationOrchestrationLedger({
+				orchestrationHome: ownerOrchestrationHome(dir),
+				sessionId: "reopen",
+			});
+			const initial = { ...applyGoalEvent(sharedProofGoal(1), { type: "complete_goal", now }), evidence: [] };
+			let current: GoalState = initial;
+			const synchronizeGoalState = vi.fn();
+			const runtime = new SessionObjectiveRuntime({
+				runtime: ledger.runtime,
+				cwd: dir,
+				getGoalState: () => current,
+				saveGoalState: (next, expected) => {
+					expect(expected.basis).toBe(initial);
+					current = next;
+				},
+				emitWarning: () => {
+					expect(current.status).toBe("active");
+					current = createGoalState({ goalId: "replacement", userGoal: "New work", now });
+				},
+				synchronizeGoalState,
+			});
+			await expect(runtime.reconcileObjective("goal:g")).rejects.toMatchObject({ reason: "goal_replaced" });
+			expect(synchronizeGoalState).not.toHaveBeenCalled();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["same", "session", "branch", "revision"])(
+		"applies a delayed resume only to the goal shown (%s)",
+		async (change) => {
+			let state = applyGoalEvent(goal, { type: "pause_goal", now });
+			let goalEntryId = "entry";
+			const save = vi.fn(() => "saved");
+			const restore = vi.fn();
+			let session = {
+				getGoalStateSnapshot: () => state,
+				goalSourcePosition: () => ({ goalEntryId }),
+				saveGoalStateSnapshot: save,
+				restoreGoalRuntimeAfterResume: restore,
+			};
+			const host = {
+				get session() {
+					return session;
+				},
+				statusContainer: { clear: vi.fn() },
+				renderCurrentSessionState: vi.fn(),
+				runtimeHost: { switchSession: async () => ({ cancelled: false }) },
+				extensionUiHost: {
+					showExtensionSelector: async (_title: string, choices: string[]) => {
+						if (change === "session") session = { ...session };
+						if (change === "branch") goalEntryId = "other";
+						if (change === "revision") state = { ...state, userGoal: "Replacement" };
+						return choices[0];
+					},
+				},
+				refreshAutonomyFooterStatus: vi.fn(),
+				showStatus: vi.fn(),
+				handleFatalRuntimeError: (_prefix: string, error: unknown) => {
+					throw error;
+				},
+			} as unknown as SessionFlowHost;
+			await handleResumeSession(host, "session.jsonl");
+			expect(save).toHaveBeenCalledTimes(change === "same" ? 1 : 0);
+			expect(restore).toHaveBeenCalledTimes(change === "same" ? 1 : 0);
+		},
+	);
+
 	it("keeps a delayed owner edit tied to the exact completion shown in the editor", async () => {
 		const initial = applyGoalEvent(sharedProofGoal(1), { type: "complete_goal", now });
 		const replacement = { ...initial, userGoal: "A different branch" };
@@ -570,6 +648,32 @@ it.each(["outputContains", "outputExcludes"] as const)(
 		expect(output.judge(0).passed).toBe(predicate === "outputContains");
 	},
 );
+
+it("keeps cancellation observed during routing even when the runtime hook is false", async () => {
+	const runtime = emptyProjection();
+	const controller = new ObjectiveExecutionController({
+		runtime: {
+			isCancelled: () => false,
+			reconcileObjective: vi
+				.fn()
+				.mockResolvedValueOnce(runtime)
+				.mockResolvedValue({
+					...runtime,
+					objectives: {
+						[objective.objectiveId]: {
+							objective: { ...objective, status: "cancelled" },
+							taskIds: [],
+							evidence: [],
+						},
+					},
+				}),
+		},
+	});
+	await expect(controller.evaluateRouteOnce(objective.objectiveId)).resolves.toMatchObject({
+		route: "cancel",
+		reason_codes: ["deterministic_cancellation"],
+	});
+});
 
 it("routes only on this objective's ready work and explicitly linked trusted evidence", async () => {
 	const runtime = emptyProjection();

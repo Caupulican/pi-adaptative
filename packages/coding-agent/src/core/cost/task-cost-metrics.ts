@@ -2,25 +2,17 @@ import type { Usage } from "@caupulican/pi-ai";
 import { isUnknownRecoveredToolResult } from "../../kernel/session/lifecycle-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { getSessionEntryUsage, getSessionEntryUsageComponents } from "../../kernel/usage.ts";
+import { decodeGoalJournalPayload } from "../goals/goal-journal.ts";
 import { type GoalStatus, isGoalExecutionActive, isGoalTerminalStatus } from "../goals/goal-state.ts";
-import {
-	decodeGoalJournalPayload,
-	GOAL_STATE_CUSTOM_TYPE,
-	getLatestGoalStateSnapshot,
-} from "../goals/session-goal-state.ts";
+import { GOAL_STATE_CUSTOM_TYPE, getLatestGoalStateSnapshot } from "../goals/session-goal-state.ts";
 import type { AccountingOrigin } from "./accounting-evidence.ts";
-import { ChargedRanges } from "./charged-ranges.ts";
-import { chargedRangeOf } from "./session-usage.ts";
+import { createSessionReportCharges, takeSessionReport } from "./session-usage.ts";
 import { measureTaskExecutionTiming } from "./task-execution-timing.ts";
-import { usageReceiptOf } from "./usage-receipt.ts";
 import {
 	hasUnknownUsageModel,
-	isMaintenanceUsageRoute,
-	resolveEffectiveEntryCost,
-	resolveSemanticUsageEntry,
+	resolveOwnEntryCost,
 	resolveSpawnedUsageComponents,
-	SPAWNED_USAGE_CUSTOM_TYPE,
-	type SpawnedUsageReport,
+	semanticUsageRole,
 } from "./usage-records.ts";
 
 export interface ModelCostBreakdownRow {
@@ -224,10 +216,7 @@ export function computeSessionTaskAndModelMetrics(options: {
 			unpricedCalls: number;
 		}
 	>();
-	const seenSpawned = new Set<string>();
-	// Spawned reports that charge a range count as the union of their ranges.
-	const chargedRanges = new ChargedRanges();
-	const seenSemantic = new Set<string>();
+	const charges = createSessionReportCharges();
 	let systemOneCostUsd = 0;
 	let systemOneReports = 0;
 	let unassignedCostUsd = 0;
@@ -424,35 +413,19 @@ export function computeSessionTaskAndModelMetrics(options: {
 			continue;
 		}
 
-		const receipt = usageReceiptOf(entry);
-		if (receipt) {
-			// A usage receipt names no model and no origin: its cost and tokens go to the window of when it was recorded.
-			if (seenSpawned.has(receipt.reportId)) continue;
-			seenSpawned.add(receipt.reportId);
-			const owner = receiptOwner(undefined, undefined, Date.parse(entry.timestamp));
+		const charge = takeSessionReport(entry, charges);
+		if (charge?.kind === "receipt") {
+			// Receipts name no model or task origin, so their spend remains unassigned.
+			const { receipt } = charge;
 			const tokens = receipt.totalTokens ?? 0;
 			const cost = receipt.costUsd ?? 0;
-			if (owner) {
-				owner.tokens += tokens;
-				owner.subagentCostUsd += cost;
-			} else unassignedCostUsd += cost;
-			recordModelUsage(receipt.label, "subagent", tokens, cost, cost, receipt.costUsd !== undefined, owner);
+			unassignedCostUsd += cost;
+			recordModelUsage(receipt.label, "subagent", tokens, cost, cost, receipt.costUsd !== undefined, undefined);
 			continue;
 		}
 
-		if (entry.type === "custom" && entry.customType === SPAWNED_USAGE_CUSTOM_TYPE) {
-			const recorded = entry.data as SpawnedUsageReport | undefined;
-			if (!recorded) continue;
-			const range = chargedRangeOf(recorded);
-			let report = recorded;
-			if (range) {
-				const open = chargedRanges.take(range, recorded.usage);
-				if (!open) continue;
-				if (open !== recorded.usage) report = { ...recorded, usage: open };
-			} else if (recorded.reportId) {
-				if (seenSpawned.has(recorded.reportId)) continue;
-				seenSpawned.add(recorded.reportId);
-			}
+		if (charge?.kind === "spawned") {
+			const { report } = charge;
 			const owner = receiptOwner(report.origin, report.goalId, Date.parse(entry.timestamp));
 			for (const { part, cost: resolved } of resolveSpawnedUsageComponents(report, entry.timestamp)) {
 				const tok = part.usage.input + part.usage.output + part.usage.cacheRead + part.usage.cacheWrite;
@@ -476,15 +449,11 @@ export function computeSessionTaskAndModelMetrics(options: {
 			continue;
 		}
 
-		const semantic = resolveSemanticUsageEntry(entry);
-		if (semantic) {
-			const { report, cost: resolved } = semantic;
-			if (seenSemantic.has(report.reportId)) continue;
-			seenSemantic.add(report.reportId);
+		if (charge?.kind === "semantic") {
+			const { report, cost: resolved } = charge;
 			const tok = report.usage.input + report.usage.output + report.usage.cacheRead + report.usage.cacheWrite;
 			const owner = receiptOwner(report.origin, undefined, Date.parse(report.responseTimestamp ?? entry.timestamp));
-			const role =
-				report.route === "history_summary" ? "icm" : isMaintenanceUsageRoute(report.route) ? "root" : "system_one";
+			const role = semanticUsageRole(report);
 			recordModelUsage(
 				`${report.provider}/${report.model || role}`,
 				role,
@@ -529,11 +498,7 @@ export function computeSessionTaskAndModelMetrics(options: {
 		}
 		for (const part of getSessionEntryUsageComponents(entry)) {
 			const usage = part.usage;
-			const cost = resolveEffectiveEntryCost(usage, {
-				model: part.model,
-				provider: part.provider,
-				kind: "own",
-			});
+			const cost = resolveOwnEntryCost(part);
 			if (!cost) continue;
 			const tokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 			currentWindow.tokens += tokens;

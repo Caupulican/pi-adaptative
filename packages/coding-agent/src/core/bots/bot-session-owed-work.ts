@@ -138,8 +138,7 @@ export interface BotOwedWorkPorts {
 	savedSessionOf(agentId: string): SavedBotSession | undefined;
 	/** The messages waiting in the bot's inbox, oldest first. */
 	waiting(agentId: string): readonly BotInboxItem[];
-	/** Whether the record answers in a session of its own (`BotSessionHost.runsAsSession`). */
-	runsAsSession(record: PersistentBotRecord): boolean;
+	sessionBot(agentId: string): PersistentBotRecord | undefined;
 	/** The directory the record's session works in for `sender`; throws the owner's words when it cannot run as one. */
 	definedCwd(record: PersistentBotRecord, sender: BotSender): string;
 	/** What defines the record's session for `sender` now; undefined when it cannot run as one. */
@@ -276,13 +275,13 @@ export class BotOwedWork {
 	}
 
 	/**
-	 * Why a message the owner sent waits for the bot's session, which failed to open with `error` and opens later
-	 * ({@link openLater}). A sender that shows it (`shown`: the send's `waitsFor`) has told the owner, so it counts as
+	 * Why owed work waits for the bot's session, which failed to open with `error`.
+	 * A sender that shows it (`shown`: the send's `waitsFor`) has told the owner, so it counts as
 	 * told; else the owner is told here. Either way an open asked again for the same cause tells nothing more.
 	 */
-	sentWaits(agentId: string, error: unknown, shown: boolean): string {
+	waitsForOpen(agentId: string, error: unknown, shown = false): string {
 		const reason = botFailureText(agentId, error);
-		const text = this.waitsText(agentId, reason);
+		const text = interfaceText().botTeam.botWatchesNotResumed(agentId, reason);
 		if (shown) this.toldOf(agentId).add(text);
 		else this.tellWaits(agentId, text);
 		return reason;
@@ -329,8 +328,7 @@ export class BotOwedWork {
 		// Nor is a bot released (retired, or off the session path). One whose record does not read is told once per cause
 		// and read as owed all the same: the close it follows is done, and its open reads the record again.
 		try {
-			const record = ports.store().getBot(agentId);
-			if (!record || record.retired || !ports.runsAsSession(record)) return;
+			if (!ports.sessionBot(agentId)) return;
 		} catch (error) {
 			this.tellAskFailed(agentId, error, interfaceText().botTeam.botReadAgain.everyMinute);
 		}
@@ -794,12 +792,14 @@ export class BotOwedWork {
 		if (!again) return;
 		// Only listings asked: answered as the listing answers, not while the bot's next attempt is armed.
 		if (again.swept && this.openRetries.pending(agentId)) return;
-		// No caller waits on this pass (it runs as the one before it settles, or after its open did): a read that throws
-		// is told to the owner as the pass's own reads that fail are.
+		this.resumeOwed(agentId, again.swept);
+	}
+
+	private resumeOwed(agentId: string, swept = false): void {
 		try {
-			this.openIfOwed(agentId, again.swept);
+			this.openIfOwed(agentId, swept);
 		} catch (error) {
-			this.tellWaits(agentId, this.waitsText(agentId, botFailureText(agentId, error)));
+			this.waitsForOpen(agentId, error);
 		}
 	}
 
@@ -832,8 +832,8 @@ export class BotOwedWork {
 	private owesDaemon(agentId: string, places: ReadonlySet<string>, goalsContinue: boolean): boolean {
 		const { ports } = this;
 		if (ports.hostedHere(agentId) || this.asking.has(agentId) || ports.heldElsewhere(agentId)) return false;
-		const record = ports.store().getBot(agentId);
-		if (!record || record.retired || !ports.runsAsSession(record) || record.profileId !== undefined) return false;
+		const record = ports.sessionBot(agentId);
+		if (!record || record.profileId !== undefined) return false;
 		const saved = ports.savedSessionOf(agentId);
 		const worked = saved?.cwd === undefined ? undefined : { ...saved, cwd: saved.cwd };
 		const owed = this.owedTerms(agentId, worked, false, (error) =>
@@ -929,15 +929,8 @@ export class BotOwedWork {
 		// The owner's stop first, whatever else it is owed: a stop that failed for a cause that passes on its own is retried.
 		const stop = ports.heldElsewhere(agentId) ? undefined : this.applyOwnerStop(agentId, swept, stopNames);
 		const stopRetrying = stop?.retrying === true;
-		const record = ports.store().getBot(agentId);
-		// Nothing of it is this host's to open: no attempt stays armed for it.
-		if (
-			ports.hostedHere(agentId) ||
-			ports.heldElsewhere(agentId) ||
-			!record ||
-			record.retired ||
-			!ports.runsAsSession(record)
-		) {
+		const record = ports.hostedHere(agentId) || ports.heldElsewhere(agentId) ? undefined : ports.sessionBot(agentId);
+		if (!record) {
 			this.openRetries.forget(agentId);
 			this.told.delete(agentId);
 			return;
@@ -948,10 +941,10 @@ export class BotOwedWork {
 		let toldNow = false;
 		const notResumed = (error: unknown): boolean => {
 			toldNow = true;
-			const failure = botOpenFailure(error);
-			if (failure !== undefined && !retrying) retrying = this.openRetries.arm(agentId, cappedFailure(failure));
-			this.tellWaits(agentId, this.waitsText(agentId, botFailureText(agentId, error)));
-			return failure !== undefined && retrying;
+			const later = retrying ? botOpenFailure(error) !== undefined : this.openLater(agentId, error);
+			retrying ||= later;
+			this.waitsForOpen(agentId, error);
+			return later;
 		};
 		// A bot whose session never ran (no file, or one naming no directory) holds no watch: it is owed only its inbox. A
 		// home that does not read is asked again at the next change.
@@ -1100,8 +1093,7 @@ export class BotOwedWork {
 			const failure = storeFailure(agentId, error, undefined);
 			const cause = botFailureCause(STOP_TAKE, agentId, failure);
 			this.failedStops.set(agentId, { key, cause });
-			const passing = botOpenFailure(failure);
-			const retrying = passing !== undefined && this.openRetries.arm(agentId, cappedFailure(passing));
+			const retrying = this.openLater(agentId, failure);
 			if (known?.key !== key || known.cause !== cause)
 				this.ports.warn(interfaceText().botTeam.botStopNotApplied(agentId, botFailureText(agentId, failure)));
 			return { waits, failed: true, retrying };
@@ -1134,11 +1126,7 @@ export class BotOwedWork {
 				this.ports.warn(words.botStopDropped(agentId, why));
 			}
 		}
-		try {
-			this.openIfOwed(agentId);
-		} catch (error) {
-			this.tellWaits(agentId, this.waitsText(agentId, botFailureText(agentId, error)));
-		}
+		this.resumeOwed(agentId);
 		if (unwritten !== undefined) return undefined;
 		try {
 			const host = this.ports.hostOf(agentId);
@@ -1147,11 +1135,6 @@ export class BotOwedWork {
 			this.ports.warn(interfaceText().botTeam.botStopHostUnread(agentId, botFailureText(agentId, error)));
 			return undefined;
 		}
-	}
-
-	/** What the owner is told the bot's owed work waits on when its session did not open for `reason`. */
-	private waitsText(agentId: string, reason: string): string {
-		return interfaceText().botTeam.botWatchesNotResumed(agentId, reason);
 	}
 
 	/** What the owner was told the bot's owed work waits on ({@link told}). */

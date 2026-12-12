@@ -5,7 +5,7 @@ import {
 	routineScheduleInputOf,
 	type UpsertPersistentRoutineInput,
 } from "../routines/routine-contract.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 interface Witness {
 	key: string;
@@ -31,8 +31,7 @@ export function readStopWitnesses(value: unknown): Witness[] {
 	return value.map((row) => {
 		if (
 			!isPlainRecord(row) ||
-			typeof row.key !== "string" ||
-			!/^[a-f0-9]{64}$/.test(row.key) ||
+			!isSha256Hex(row.key) ||
 			seen.has(row.key) ||
 			typeof row.expiresAt !== "number" ||
 			!Number.isSafeInteger(row.expiresAt) ||

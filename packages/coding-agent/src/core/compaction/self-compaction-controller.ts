@@ -8,7 +8,7 @@ import { messageRevision } from "../../kernel/message-revision.ts";
 import { SessionAppendCommittedError } from "../../kernel/session/session-append-receipt.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
+import { isNonNegativeFinite, isPlainRecord } from "../../kernel/utils/value-guards.ts";
 import { isInterruptedAssistantStopReason } from "../agent-session-contracts.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import type { ContextUsage, ToolDefinition } from "../extensions/types.ts";
@@ -51,7 +51,6 @@ import {
 	selfCompactionPromptSource,
 	selfCompactionTemplateValues,
 	validateSelfCompactionNote,
-	validReleaseTokenCount,
 } from "./self-compaction.ts";
 
 export interface SelfCompactionControllerDeps {
@@ -64,10 +63,8 @@ export interface SelfCompactionControllerDeps {
 	 */
 	isToolActive(name: string): boolean;
 	getContextUsage(): ContextUsage | undefined;
-	getCacheLaneKey?(): string | undefined;
 	getCachedTokens(): number | null;
-	getHardTriggerTokens(): number | undefined;
-	getEarlyTriggerTokens(): number | undefined;
+	getTriggerTokens(): { hard: number; early?: number } | undefined;
 	hasCompactableHistory(): boolean;
 	/**
 	 * True when the end of the running turn releases its context by itself (ICM: the next turn is rebuilt from the chat
@@ -79,8 +76,7 @@ export interface SelfCompactionControllerDeps {
 	 * messages (system, tools, chat view, turn state), which a release cannot free. Undefined between turns and before
 	 * the running turn's first request.
 	 */
-	turnReleaseContext?(): { readonly floorTokens: number; readonly laneKey?: string } | undefined;
-	turnReleaseFloorTokens?(): number | undefined;
+	turnReleaseContext(): { readonly floorTokens: number; readonly laneKey?: string } | undefined;
 	compact(customInstructions: string): Promise<unknown>;
 	deliverNote(message: { customType: string; content: string; display: boolean; details: unknown }): Promise<void>;
 	askForHandoff(message: { customType: string; content: string; display: boolean; details?: unknown }): Promise<void>;
@@ -248,24 +244,15 @@ export class SelfCompactionController {
 		this.deps = deps;
 	}
 
-	thresholds(usage = this.deps.getContextUsage()): SelfCompactionThresholds | undefined {
-		if (!this.offersTool()) return undefined;
-		const settings = this.deps.getSettings();
-		return resolveSelfCompactionThresholds(
-			usage?.contextWindow ?? 0,
-			this.deps.getHardTriggerTokens(),
-			this.deps.getEarlyTriggerTokens(),
-			settings,
-		);
-	}
-
-	private offersTool(): boolean {
-		return this.deps.isToolActive(SELF_COMPACT_TOOL_NAME);
-	}
-
-	level(): SelfCompactionLevel {
+	private pressure(settings = this.deps.getSettings()) {
 		const usage = this.deps.getContextUsage();
-		return selfCompactionLevel(usage?.tokens, this.thresholds(usage));
+		const triggers = this.deps.getTriggerTokens();
+		const toolActive = this.deps.isToolActive(SELF_COMPACT_TOOL_NAME);
+		const thresholds = toolActive
+			? resolveSelfCompactionThresholds(usage?.contextWindow ?? 0, triggers?.hard, triggers?.early, settings)
+			: undefined;
+		const level = selfCompactionLevel(usage?.tokens, thresholds);
+		return { settings, usage, hard: triggers?.hard, toolActive, thresholds, level };
 	}
 
 	private readState(suppressedId?: string): SelfCompactionState {
@@ -382,18 +369,23 @@ export class SelfCompactionController {
 		this.renderedGuidance = undefined;
 	}
 
-	guidance(): string | undefined {
-		const usage = this.deps.getContextUsage();
-		const thresholds = this.thresholds(usage);
-		if (!thresholds) return undefined;
+	guidance() {
+		const cleared = (cause: SelfCompactionClearedCause) => ({
+			content: undefined,
+			cleared: SELF_COMPACTION_GUIDANCE_CLEARED_TEXTS[cause],
+		});
+		const { settings, usage, thresholds, level, toolActive } = this.pressure();
+		if (!thresholds) return cleared(toolActive ? "off" : "tool-not-offered");
 		const state = this.state();
-		if (isActiveSelfCompactionStatus(state.status)) return undefined;
-		const level = selfCompactionLevel(usage?.tokens, thresholds);
+		if (isActiveSelfCompactionStatus(state.status)) return cleared("handoff");
 		// From the warning line the agent is asked for a note. When a note cannot free context it is told why instead and
 		// the forced line refuses no tool (see `toolsLocked`), so no text asks for a call that would be refused.
 		const blocked = isSelfCompactionLevelAtLeast(level, "warning") ? this.releaseRefusal(thresholds) : undefined;
-		this.announce(level, blocked);
-		const prompts = this.deps.getSettings().prompts;
+		this.announce(level, blocked, usage?.tokens);
+		if (level === "unknown" || level === "idle")
+			return cleared(level === "unknown" ? "usage-unknown" : "below-notice");
+		const prompts = settings.prompts;
+		const template = level === "forced" ? undefined : prompts[level];
 		const releasesAtTurnEnd = this.deps.releasesAtTurnEnd();
 		const key = JSON.stringify([
 			level,
@@ -401,7 +393,8 @@ export class SelfCompactionController {
 			blocked ?? null,
 			thresholds,
 			state.cycles,
-			level === "notice" || level === "warning" ? prompts[level] : null,
+			template,
+			template && usage?.tokens,
 		]);
 		if (this.renderedGuidance?.key !== key) {
 			this.renderedGuidance = {
@@ -410,33 +403,16 @@ export class SelfCompactionController {
 					level,
 					thresholds,
 					prompts,
-					selfCompactionTemplateValues(thresholds, usage?.tokens ?? null, state.cycles),
+					template ? selfCompactionTemplateValues(thresholds, usage?.tokens ?? null, state.cycles) : undefined,
 					releasesAtTurnEnd,
 					blocked,
 				),
 			};
 		}
-		return this.renderedGuidance.text;
+		return { content: this.renderedGuidance.text, cleared: SELF_COMPACTION_GUIDANCE_CLEARED_TEXTS["below-notice"] };
 	}
 
-	/**
-	 * The record that replaces earlier guidance when this request carries none, worded by why: a routed turn or a run with
-	 * no tool route withholds the tool, a saved note's handoff is under way, or the context is below the notice line.
-	 */
-	guidanceClearedText(): string {
-		return SELF_COMPACTION_GUIDANCE_CLEARED_TEXTS[this.clearedCause()];
-	}
-
-	private clearedCause(): SelfCompactionClearedCause {
-		if (!this.offersTool()) return "tool-not-offered";
-		const usage = this.deps.getContextUsage();
-		const thresholds = this.thresholds(usage);
-		if (!thresholds) return "off";
-		if (isActiveSelfCompactionStatus(this.state().status)) return "handoff";
-		return selfCompactionLevel(usage?.tokens, thresholds) === "unknown" ? "usage-unknown" : "below-notice";
-	}
-
-	private announce(level: SelfCompactionLevel, blocked: string | undefined): void {
+	private announce(level: SelfCompactionLevel, blocked: string | undefined, tokens: number | null | undefined): void {
 		if (level === "unknown") return;
 		if (!isSelfCompactionLevelAtLeast(level, "warning")) {
 			if (level === "idle") this.announcedLevel = "idle";
@@ -444,16 +420,14 @@ export class SelfCompactionController {
 		}
 		if (isSelfCompactionLevelAtLeast(this.announcedLevel, level)) return;
 		this.announcedLevel = level;
-		const usage = this.deps.getContextUsage();
-		const at =
-			usage?.tokens === null || usage?.tokens === undefined ? "unknown" : usage.tokens.toLocaleString("en-US");
+		const at = tokens?.toLocaleString("en-US") ?? "unknown";
 		harnessLog.log(
 			level === "forced" ? "warn" : "info",
 			"compaction",
 			"context passed a self-compaction line",
 			() => ({
 				level,
-				tokens: usage?.tokens ?? null,
+				tokens: tokens ?? null,
 				releaseBlocked: blocked !== undefined,
 			}),
 		);
@@ -479,12 +453,6 @@ export class SelfCompactionController {
 		);
 	}
 
-	private turnReleaseContext() {
-		if (this.deps.turnReleaseContext) return this.deps.turnReleaseContext();
-		const floorTokens = this.deps.turnReleaseFloorTokens?.();
-		return floorTokens === undefined ? undefined : { floorTokens, laneKey: this.deps.getCacheLaneKey?.() };
-	}
-
 	/**
 	 * Why a saved note could not free context now, or undefined when it can. Outside ICM a note frees context when there
 	 * is history to compact. When the turn's end releases its context, a note frees it only while a turn is running and
@@ -498,7 +466,7 @@ export class SelfCompactionController {
 				? undefined
 				: "nothing to compact yet: the recent history the host always keeps covers the whole context";
 		}
-		const floor = this.turnReleaseContext()?.floorTokens;
+		const floor = this.deps.turnReleaseContext()?.floorTokens;
 		if (floor === undefined) {
 			return "no ICM chat turn is running with a sent request; the next turn starts from the chat view, so there is no turn context to release";
 		}
@@ -531,16 +499,18 @@ export class SelfCompactionController {
 	}
 
 	view(): SelfCompactionView {
-		const settings = this.deps.getSettings();
-		const usage = this.deps.getContextUsage();
-		const thresholds = this.thresholds(usage);
-		const level = selfCompactionLevel(usage?.tokens, thresholds);
-		const state = this.state();
+		return this.renderView(this.pressure(), this.state());
+	}
+
+	private renderView(
+		{ settings, usage, thresholds, level, toolActive, hard }: ReturnType<SelfCompactionController["pressure"]>,
+		state: SelfCompactionState,
+	): SelfCompactionView {
 		const tokens = usage?.tokens ?? null;
 		const toolsLocked = thresholds ? this.toolsLocked(state, level, thresholds) : false;
 		return {
 			enabled: settings.enabled,
-			toolActive: this.offersTool(),
+			toolActive,
 			settingsError: settings.error ?? null,
 			level,
 			phase: this.phase(thresholds, state, level, toolsLocked),
@@ -550,7 +520,7 @@ export class SelfCompactionController {
 			usedPercent: usage?.percent === null || usage?.percent === undefined ? null : Number(usage.percent.toFixed(1)),
 			contextWindow: usage?.contextWindow ?? null,
 			thresholds: thresholds ?? null,
-			hardTriggerTokens: this.deps.getHardTriggerTokens() ?? null,
+			hardTriggerTokens: hard ?? null,
 			tokensUntilWarning: thresholds && tokens !== null ? Math.max(0, thresholds.warningTokens - tokens) : null,
 			tokensUntilForced: thresholds && tokens !== null ? Math.max(0, thresholds.forcedTokens - tokens) : null,
 			toolsLocked,
@@ -573,7 +543,7 @@ export class SelfCompactionController {
 			SELF_COMPACTION_PROMPT_KINDS.map((kind) => [kind, selfCompactionPromptSource(settings, kind)]),
 		) as Record<SelfCompactionPromptKind, string>;
 		return {
-			view: this.view(),
+			view: this.renderView(this.pressure(settings), state),
 			settings,
 			promptSources,
 			note: state.request && isActiveSelfCompactionStatus(state.status) ? state.request.note : null,
@@ -582,10 +552,10 @@ export class SelfCompactionController {
 	}
 
 	private summaryInstructions(): string {
-		const summary = this.deps.getSettings().prompts.summary;
+		const settings = this.deps.getSettings();
+		const summary = settings.prompts.summary;
 		if (summary === undefined) return SELF_COMPACTION_SUMMARY_INSTRUCTIONS;
-		const usage = this.deps.getContextUsage();
-		const thresholds = this.thresholds(usage);
+		const { usage, thresholds } = this.pressure(settings);
 		return thresholds
 			? renderSelfCompactionTemplate(
 					summary,
@@ -594,12 +564,12 @@ export class SelfCompactionController {
 			: summary;
 	}
 
-	/** Why self-compaction has no lines in this session, when {@link thresholds} is undefined. */
-	private unavailableReason(): string {
-		if (!this.offersTool()) {
+	/** Why self-compaction has no lines in this session, when thresholds are unavailable. */
+	private unavailableReason({ toolActive, settings }: ReturnType<SelfCompactionController["pressure"]>): string {
+		if (!toolActive) {
 			return `self-compaction is not available: this session does not hold the ${SELF_COMPACT_TOOL_NAME} tool`;
 		}
-		const error = this.deps.getSettings().error;
+		const error = settings.error;
 		return error
 			? `self-compaction is disabled because its settings were rejected: ${error}`
 			: "self-compaction is not available: compaction is disabled or the model has no known context window";
@@ -616,8 +586,9 @@ export class SelfCompactionController {
 					return { kind: "refused", reason: "The session or handoff changed while its stop was being saved." };
 			}
 		}
-		const thresholds = this.thresholds();
-		if (!thresholds) return { kind: "refused", reason: this.unavailableReason() };
+		const pressure = this.pressure();
+		const { thresholds } = pressure;
+		if (!thresholds) return { kind: "refused", reason: this.unavailableReason(pressure) };
 		const state = this.state();
 		if (isActiveSelfCompactionStatus(state.status) && state.request) {
 			if (!this.schedule()) {
@@ -648,24 +619,20 @@ export class SelfCompactionController {
 		return { kind: "asked" };
 	}
 
-	private refusal(
-		note: unknown,
-	): { reason: string } | { note: string; level: SelfCompactionLevel; state: SelfCompactionState } {
-		const thresholds = this.thresholds();
+	private refusal(note: unknown, pressure = this.pressure(), current?: SelfCompactionState) {
+		const { thresholds, usage, level } = pressure;
 		if (!thresholds) {
-			const reason = this.unavailableReason();
+			const reason = this.unavailableReason(pressure);
 			return { reason: `${reason.charAt(0).toUpperCase()}${reason.slice(1)}.` };
 		}
 		const validation = validateSelfCompactionNote(note);
 		if (!validation.ok) return { reason: validation.reason };
-		const state = this.state();
+		const state = current ?? this.state();
 		if (state.status === "compacted" || state.status === "delivered") {
 			return {
 				reason: "The context was already compacted and your saved note is being returned; continue from it.",
 			};
 		}
-		const usage = this.deps.getContextUsage();
-		const level = selfCompactionLevel(usage?.tokens, thresholds);
 		if (state.status !== "pending" && !state.ownerRequested && !isSelfCompactionLevelAtLeast(level, "notice")) {
 			const left =
 				usage?.tokens === null || usage?.tokens === undefined ? undefined : thresholds.noticeTokens - usage.tokens;
@@ -679,20 +646,20 @@ export class SelfCompactionController {
 				reason: `${releaseRefusal.charAt(0).toUpperCase()}${releaseRefusal.slice(1)}. No note was saved and no tool is refused. Keep working and call ${SELF_COMPACT_TOOL_NAME} later.`,
 			};
 		}
-		return { note: validation.note, level, state };
+		return { note: validation.note, level, state, tokens: usage?.tokens };
 	}
 
 	async request(note: unknown, signal?: AbortSignal): Promise<SelfCompactionRequestOutcome> {
 		const stopGeneration = this.stopGeneration;
 		const preflight = this.refusal(note);
-		if ("reason" in preflight) {
+		if (preflight.reason !== undefined) {
 			harnessLog.warn("compaction", "a self-compaction note was refused", { reason: preflight.reason });
 			return { accepted: false, reason: preflight.reason };
 		}
 		const manager = this.deps.getSessionManager();
-		const usageTokens = this.deps.getContextUsage()?.tokens;
-		const tokens = validReleaseTokenCount(usageTokens) ? usageTokens : null;
-		const origin = this.deps.releasesAtTurnEnd() ? this.turnReleaseContext() : undefined;
+		const usageTokens = preflight.tokens;
+		const tokens = isNonNegativeFinite(usageTokens) ? usageTokens : null;
+		const origin = this.deps.releasesAtTurnEnd() ? this.deps.turnReleaseContext() : undefined;
 		const evidence = captureReleaseEvidence(origin?.floorTokens, tokens ?? undefined, origin?.laneKey);
 		try {
 			return await awaitSessionMutation<SelfCompactionRequestOutcome>(manager, () => {
@@ -705,7 +672,7 @@ export class SelfCompactionController {
 					return { accepted: false, reason: "The originating session or tool call is no longer active." };
 				}
 				const admission = this.refusal(note);
-				if ("reason" in admission) return { accepted: false, reason: admission.reason };
+				if (admission.reason !== undefined) return { accepted: false, reason: admission.reason };
 				const record: SelfCompactionRequestRecord = {
 					id: randomUUID(),
 					note: admission.note,
@@ -744,10 +711,10 @@ export class SelfCompactionController {
 		args?: unknown,
 	): BeforeToolCallResult | undefined {
 		if (toolName === SELF_COMPACT_TOOL_NAME) return undefined;
-		const thresholds = this.thresholds();
+		const pressure = this.pressure();
+		const { thresholds, level } = pressure;
 		if (!thresholds) return undefined;
 		const state = this.state();
-		const level = this.level();
 		const note = batchSelfCompactionNote(assistantMessage);
 		const handsOff = note !== undefined;
 		const terminate = handsOff ? { terminate: true } : {};
@@ -760,7 +727,7 @@ export class SelfCompactionController {
 			};
 		}
 		const isCodeModeHandoff = isCodeModeSelfCompactionHandoffCall(toolName, args);
-		if (!isCodeModeHandoff && handsOff && !("reason" in this.refusal(note))) {
+		if (!isCodeModeHandoff && handsOff && !("reason" in this.refusal(note, pressure, state))) {
 			return {
 				block: true,
 				failureCode: "self_compaction_pending",
@@ -1033,7 +1000,7 @@ export class SelfCompactionController {
 	private publishTurnRelease(request: SelfCompactionRequestRecord, legacyTokens: number | undefined): void {
 		const evidence =
 			request.releaseEvidence ??
-			captureReleaseEvidence(this.turnReleaseContext()?.floorTokens, legacyTokens, undefined);
+			captureReleaseEvidence(this.deps.turnReleaseContext()?.floorTokens, legacyTokens, undefined);
 		const noteTokens = Math.max(1, Math.ceil(request.note.length / 4));
 		const compactableBefore =
 			evidence?.tokensBefore !== undefined ? evidence.tokensBefore - evidence.floorTokens : undefined;

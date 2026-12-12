@@ -9,8 +9,7 @@
 import { statSync } from "node:fs";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
-import { isSessionAppendAnchorCurrent } from "../session-snapshot.ts";
-import type { RoutineOccurrence } from "./routine-contract.ts";
+import { type RoutineDefinitionView, type RoutineOccurrence, routineOwnsOccurrence } from "./routine-contract.ts";
 
 /** Why an origin can never pass: the session file it names is gone, or its anchor entry is absent from the session file. */
 export type RoutineOriginLoss = "session-file-gone" | "origin-entry-absent";
@@ -86,6 +85,16 @@ export function latestOriginSettlements(
 	return latest;
 }
 
+/** The current incarnation's latest loss, as shown by both the routine tool and status. */
+export function latestRoutineOriginLoss(
+	routine: RoutineDefinitionView,
+	occurrences: readonly RoutineOccurrence[],
+): RoutineOriginSettlement | undefined {
+	return latestOriginSettlements(occurrences.filter((item) => routineOwnsOccurrence(routine, item))).get(
+		routine.routineId,
+	);
+}
+
 /** Whether the session file `path` provably does not exist. An unreadable path is not proof: it may be readable again. */
 export function sessionFileGone(path: string): boolean {
 	try {
@@ -128,10 +137,6 @@ export function routineOriginReach(manager: SessionManager, origin: WorkerReceip
 			sessionFileGone(origin.sessionFile)
 			? "session-file-gone"
 			: "waiting";
-	if (
-		isSessionAppendAnchorCurrent(manager, origin) &&
-		Boolean(origin.leafId && manager.isEntryDurableForSession(origin.leafId))
-	)
-		return "usable";
+	if (origin.leafId && manager.isEntryOnDurableBranch(origin.leafId)) return "usable";
 	return origin.leafId && anchorEntryAbsent(manager, origin.leafId) ? "origin-entry-absent" : "waiting";
 }

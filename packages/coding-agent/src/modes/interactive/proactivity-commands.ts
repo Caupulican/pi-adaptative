@@ -104,11 +104,11 @@ export function formatProactivityStatus(host: Pick<ProactivityHost, "settingsMan
 export function handleProactivityCommand(host: ProactivityHost, text: string): void {
 	const labels = interfaceText().autonomyCommands.proactivity;
 	const action = text.slice("/proactivity".length).trim() || "status";
-	const settings = host.settingsManager.getProactivitySettings();
 	if (action === "status") {
 		host.showStatus(formatProactivityStatus(host));
 		return;
 	}
+	const settings = host.settingsManager.getProactivitySettings();
 	if (action === "on" || action === "off") {
 		host.settingsManager.setProactivitySettings(withProactivityChange(settings, { enabled: action === "on" }));
 		host.showStatus(action === "on" ? labels.switchedOn : labels.switchedOff);
@@ -147,17 +147,13 @@ export function handleProactivityCommand(host: ProactivityHost, text: string): v
 			);
 			return;
 		}
-		if (words === "clear") {
-			host.settingsManager.setProactivitySettings(withProactivityChange(settings, { preferences: "" }));
-			host.showStatus(labels.cleared);
-			return;
-		}
-		if (words.length > MAX_PROACTIVITY_PREFERENCES_CHARS) {
+		const preferences = words === "clear" ? "" : words;
+		if (preferences.length > MAX_PROACTIVITY_PREFERENCES_CHARS) {
 			host.showStatus(labels.preferencesTooLong(MAX_PROACTIVITY_PREFERENCES_CHARS, words.length));
 			return;
 		}
-		host.settingsManager.setProactivitySettings(withProactivityChange(settings, { preferences: words }));
-		host.showStatus(labels.preferencesSaved(words));
+		host.settingsManager.setProactivitySettings(withProactivityChange(settings, { preferences }));
+		host.showStatus(preferences ? labels.preferencesSaved(preferences) : labels.cleared);
 		return;
 	}
 	host.showStatus(labels.usage);

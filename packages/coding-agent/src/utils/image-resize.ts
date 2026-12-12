@@ -1,4 +1,6 @@
 import { Worker } from "node:worker_threads";
+import type { ImageContent } from "@caupulican/pi-ai";
+import { isNonNullObject } from "../kernel/utils/value-guards.ts";
 import { type ImageResizeOptions, type ResizedImage, resizeImageInProcess } from "./image-resize-core.ts";
 
 export type { ImageResizeOptions, ResizedImage } from "./image-resize-core.ts";
@@ -15,7 +17,7 @@ function toTransferableBytes(input: Uint8Array): Uint8Array<ArrayBuffer> {
 }
 
 function isResizeImageWorkerResponse(value: unknown): value is ResizeImageWorkerResponse {
-	return value !== null && typeof value === "object";
+	return isNonNullObject(value);
 }
 
 function createResizeWorker(workerSpecifier: string | URL): Worker {
@@ -120,4 +122,22 @@ export function formatDimensionNote(result: ResizedImage): string | undefined {
 
 	const scale = result.originalWidth / result.width;
 	return `[Image: original ${result.originalWidth}x${result.originalHeight}, displayed at ${result.width}x${result.height}. Multiply coordinates by ${scale.toFixed(2)} to map to original image.]`;
+}
+
+/** Prepare one inline attachment while callers retain admission, byte limits, and output placement. */
+export async function prepareInlineImage(
+	bytes: Buffer,
+	mimeType: string,
+	autoResizeImages: boolean,
+): Promise<{ image: ImageContent; dimensionNote: string | undefined } | null> {
+	const resized = autoResizeImages ? await resizeImage(bytes, mimeType) : undefined;
+	if (autoResizeImages && !resized) return null;
+	return {
+		image: {
+			type: "image",
+			data: resized?.data ?? bytes.toString("base64"),
+			mimeType: resized?.mimeType ?? mimeType,
+		},
+		dimensionNote: resized ? formatDimensionNote(resized) : undefined,
+	};
 }

@@ -351,6 +351,38 @@ function usageFooter(
 	return new FooterComponent({ state } as Args[0], { sessionManager } as Args[1], {} as Args[2]);
 }
 
+it("refreshes the footer when the session changes compaction without a selector event", () => {
+	type Args = ConstructorParameters<typeof FooterComponent>;
+	const session = {
+		autoCompactionEnabled: true,
+		state: { messages: [] },
+		getContextUsage: () => undefined,
+		getSelfCompactionView: () => ({ contextWindow: 0 }),
+		getCostSummary: () => ({}),
+	};
+	const services = {
+		sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd()),
+		settingsManager: { getCostGuardSettings: () => ({ enabled: false }) },
+	};
+	const data = {
+		getAvailableProviderCount: () => 0,
+		getGitBranch: () => null,
+		getAutonomyStatus: () => undefined,
+		getExtensionStatuses: () => new Map(),
+	};
+	const footer = new FooterComponent(
+		session as unknown as Args[0],
+		services as unknown as Args[1],
+		data as unknown as Args[2],
+	);
+	const label = interfaceText().frame.footer.autoCompaction;
+	const rev = footer.renderRevision;
+	expect(footer.render(180).join(" ")).toContain(label);
+	session.autoCompactionEnabled = false;
+	expect(footer.renderRevision).not.toBe(rev);
+	expect(footer.render(180).join(" ")).not.toContain(label);
+});
+
 it("keeps the prior cache hit rate through streaming placeholders and reuses persisted usage by entry count", () => {
 	const state = { messages: [assistant(20, 80), assistant(0, 0)] };
 	const entries = [{ type: "message", message: assistant(15, 85) }];

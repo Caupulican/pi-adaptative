@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import type { AgentMessage } from "../../kernel/index.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { isRootMemoryHistoryAction, ROOT_MEMORY_TOOL_NAME } from "../memory/worker-memory-tools.ts";
 import type { DemandSignals } from "./reflection-engine.ts";
 
@@ -145,10 +145,7 @@ export function analyzeReflectionTurn(messages: AgentMessage[], complexTaskThres
 				? "complex"
 				: "none";
 	const recentTurnText = boundReflectionSemanticText(semanticLines.join("\n"), REFLECTION_TURN_MAX_CHARS);
-	const digest = createHash("sha256")
-		.update(`${recentTurnText}\0${toolCallCount}\0${trigger}`)
-		.digest("hex")
-		.slice(0, 24);
+	const digest = sha256Hex(`${recentTurnText}\0${toolCallCount}\0${trigger}`).slice(0, 24);
 	return {
 		trigger,
 		toolCallCount,

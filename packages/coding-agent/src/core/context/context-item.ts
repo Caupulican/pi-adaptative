@@ -113,11 +113,6 @@ export const HARD_RETAINED_CONTEXT_KINDS: ReadonlySet<ContextItemKind> = new Set
 
 const NO_TOKENIZER_CHARS_PER_TOKEN = 4;
 
-/** UTF-8 byte length, matching how the runtime measures raw payload size elsewhere. */
-export function estimateByteLength(text: string): number {
-	return Buffer.byteLength(text, "utf8");
-}
-
 export function estimateLineCount(text: string): number {
 	return text.length === 0 ? 0 : text.split("\n").length;
 }

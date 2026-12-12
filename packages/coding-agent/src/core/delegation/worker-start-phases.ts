@@ -34,10 +34,10 @@ import {
 	type OrchestrationThinkingLevel,
 	type WorkerRole,
 } from "../orchestration/contracts.ts";
-import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
+import { type AttemptRuntimeState, isLeasedOrRunningAttemptStatus } from "../orchestration/task-runtime-state.ts";
 import { awaitWorkerStartSettlement, type WorkerModelMove } from "./worker-credential-health.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
-import { WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS } from "./worker-directory-admission.ts";
+import { workerPreflightSignal } from "./worker-directory-admission.ts";
 import type { WorkerDispatchWaitState } from "./worker-dispatch-scheduler.ts";
 import { authorityDigest, type RerunPlacement } from "./worker-escalation.ts";
 import type { ResolvedWorkerProfilePreset } from "./worker-profile-resolver.ts";
@@ -130,7 +130,7 @@ function raisedThinking(level: OrchestrationThinkingLevel | undefined): Orchestr
 	return ORCHESTRATION_THINKING_LEVELS[Math.min(ORCHESTRATION_THINKING_LEVELS.length - 1, index + 1)] ?? "off";
 }
 
-/** The directory a rerun's pinned location names: the session root, an absolute path, or a path under the session root. */
+/** Resolve a review or rerun location against the session root. */
 function locationBase(location: string, sessionCwd: string): string {
 	if (location === ".") return sessionCwd;
 	return isAbsolute(location) ? location : resolve(sessionCwd, location);
@@ -182,8 +182,10 @@ export function workerRequestForDispatch(
 		// A plan step that names no files is read-only work, as an assigned task that names none is: the plan runs such steps
 		// side by side in the shared checkout on that promise. A rerun keeps what its original was admitted with.
 		...(dispatch.plan && !pinned && writePaths.length === 0 ? { readOnly: true } : {}),
-		// A review inspects the workspace its subject worked in, which is a worktree lane until that work lands.
-		...(dispatch.verification?.directory && !pinned ? { path: dispatch.verification.directory } : {}),
+		// Explicitly select the shared checkout after landing, even when the anchor's preset still names its lane.
+		...(dispatch.verification?.directory && !pinned
+			? { path: locationBase(dispatch.verification.directory, sessionCwd) }
+			: {}),
 		...(pinned
 			? {
 					...(pinned.role !== undefined ? { role: pinned.role } : {}),
@@ -330,39 +332,27 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 				async (): Promise<{ ok: true } | { ok: false; skipReason: string }> => {
 					const selected = await this.port.prepare(captured, signal);
 					if (selected.kind === "refused") return { ok: false, skipReason: selected.skipReason };
-					let placement: RerunPlacement | undefined;
-					if (selected.kind === "fresh" && dispatch.escalation) {
-						try {
-							placement = await this.port.admittedPlacement(selected.admission);
-						} catch (error) {
-							selected.releaseAllocation?.();
-							this.discard(this.port.laneDirectory(selected.admission));
-							throw error;
+					try {
+						if (selected.kind === "fresh" && dispatch.escalation) {
+							const placement = await this.port.admittedPlacement(selected.admission);
+							if (signal?.aborted || this.port.closed.aborted)
+								return {
+									ok: false,
+									skipReason: this.port.closed.aborted ? "session_disposed" : "worker_start_aborted",
+								};
+							// Check the admitted rerun against the recorded authority before materialization.
+							if (
+								!placement ||
+								authorityDigest(this.port.admittedAuthority(selected.admission), placement) !==
+									dispatch.escalation.authorityDigest
+							)
+								return { ok: false, skipReason: ESCALATION_AUTHORITY_MISMATCH };
 						}
-						if (signal?.aborted || this.port.closed.aborted) {
-							selected.releaseAllocation?.();
-							this.discard(this.port.laneDirectory(selected.admission));
-							return {
-								ok: false,
-								skipReason: this.port.closed.aborted ? "session_disposed" : "worker_start_aborted",
-							};
-						}
+						this.prepared.set(key, { request: captured, selected });
+						return { ok: true };
+					} finally {
+						if (!this.prepared.has(key)) this.releaseUnused(selected);
 					}
-					// An escalation reruns under the authority its outcome was recorded under. Only the admission made here
-					// knows what the rerun would run under, so the comparison happens before anything is materialized.
-					if (
-						selected.kind === "fresh" &&
-						dispatch.escalation &&
-						(!placement ||
-							authorityDigest(this.port.admittedAuthority(selected.admission), placement) !==
-								dispatch.escalation.authorityDigest)
-					) {
-						selected.releaseAllocation?.();
-						this.discard(this.port.laneDirectory(selected.admission));
-						return { ok: false, skipReason: ESCALATION_AUTHORITY_MISMATCH };
-					}
-					this.prepared.set(key, { request: captured, selected });
-					return { ok: true };
 				},
 				() => ({ ok: false, skipReason: this.port.closed.aborted ? "session_disposed" : "worker_start_aborted" }),
 				signal,
@@ -402,12 +392,8 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			}
 		});
 		if (!outcome) return { started: false, skipReason: LOCAL_START_RUNTIME_REPLACING };
-		if (!outcome.started) {
-			this.discard(this.port.laneDirectory(selected.admission));
-			return outcome;
-		}
-		if (outcome.replayed) this.discard(this.port.laneDirectory(selected.admission));
-		return this.localStart(outcome.record);
+		if (!outcome.started || outcome.replayed) this.discard(this.port.laneDirectory(selected.admission));
+		return outcome.started ? this.localStart(outcome.record) : outcome;
 	}
 
 	/** Releases one prepared dispatch, or every one: its allocation is returned and its unused fresh lane removed. */
@@ -417,10 +403,14 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			const entry = this.prepared.get(key);
 			if (!entry) continue;
 			this.prepared.delete(key);
-			if (entry.selected.kind !== "fresh") continue;
-			entry.selected.releaseAllocation?.();
-			this.discard(this.port.laneDirectory(entry.selected.admission));
+			this.releaseUnused(entry.selected);
 		}
+	}
+
+	private releaseUnused(selected: PreparedDispatch<A>["selected"]): void {
+		if (selected.kind !== "fresh") return;
+		selected.releaseAllocation?.();
+		this.discard(this.port.laneDirectory(selected.admission));
 	}
 
 	// ---- internals ----
@@ -445,27 +435,15 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 		} finally {
 			selected.releaseAllocation?.();
 		}
-		if (!outcome.started) {
-			// A start that never ran leaves its fresh worktree lane unused: remove it.
+		if (!outcome.started || outcome.replayed) {
 			await this.port.discardLaneDirectory(this.port.laneDirectory(selected.admission));
-			return outcome;
-		}
-		if (outcome.replayed) {
-			await this.port.discardLaneDirectory(this.port.laneDirectory(selected.admission));
-			return { started: true, record: this.port.withWaitReason(outcome.record) };
+			return outcome.started ? { started: true, record: this.port.withWaitReason(outcome.record) } : outcome;
 		}
 		const { startSettled, ...started } = outcome;
 		// Wait for the start credential result so a scheduled replacement is reported as pending admission.
 		// Beyond the wait bound the lane’s status carries subsequent changes.
 		const modelMoves = startSettled
-			? await awaitWorkerStartSettlement(
-					startSettled,
-					AbortSignal.any([
-						this.port.closed,
-						AbortSignal.timeout(WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS),
-						...(signal ? [signal] : []),
-					]),
-				)
+			? await awaitWorkerStartSettlement(startSettled, workerPreflightSignal(this.port.closed, signal))
 			: undefined;
 		const record = (modelMoves ? this.port.currentRecord(started.record.laneId) : undefined) ?? started.record;
 		const parentCeilingHolds = this.port.parentCeilingHolds(selected.admission);
@@ -488,7 +466,7 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			started: true,
 			laneId: record.laneId,
 			attemptId: attempt.attemptId,
-			running: attempt.status === "leased" || attempt.status === "running",
+			running: isLeasedOrRunningAttemptStatus(attempt.status),
 			...(binding ? { modelRef: `${binding.provider}/${binding.modelId}`, provider: binding.provider } : {}),
 			...(wait ? { wait: { reason: wait.reason, ...(wait.detail ? { detail: wait.detail } : {}) } } : {}),
 		};

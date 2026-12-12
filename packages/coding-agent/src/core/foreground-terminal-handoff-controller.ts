@@ -28,7 +28,6 @@ import {
 } from "./delegation/worker-disposition.ts";
 import { FANOUT_LINE_MAX_CHARS, type FanoutGroupReport, fanoutNoteForLane } from "./delegation/worker-fanout.ts";
 import { recordLiveWorkerHandoff } from "./delegation/worker-handoff-provenance.ts";
-import { selectedWorkerAttempt } from "./delegation/worker-lane-projection.ts";
 import {
 	type WorkerTerminalHandoffRecord,
 	workerTerminalGenerationIdentity,
@@ -45,6 +44,7 @@ import { workerTerminalOutputArtifact } from "./delegation/worker-terminal-outpu
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import { type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
 import { conversationTurnOrigin } from "./orchestration/attempt-agent-identity.ts";
+import { selectedTaskAttempt } from "./orchestration/attempt-ordering.ts";
 import type { ArtifactContract, WorkerResultContract } from "./orchestration/contracts.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
 import {
@@ -60,6 +60,7 @@ import { buildWorkerProofSheet } from "./proof/worker-proof-sheet.ts";
 import type { CommsStateCode } from "./provider-prompt-contracts.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import { boundedUtf8Text } from "./util/bounded-line.ts";
+import { isRecordObject } from "./util/value-guards.ts";
 
 export type BackgroundActivitySummaryKind = "agent" | "task";
 export type BackgroundActivitySummaryStatus = "success" | "attention" | "failed" | "canceled";
@@ -92,25 +93,21 @@ export function createBackgroundActivitySummaryContract(
 }
 
 export function isBackgroundActivitySummaryContract(value: unknown): value is BackgroundActivitySummaryContract {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const summary = value as Record<string, unknown>;
+	if (!isRecordObject(value)) return false;
 	const counts = ["totalCount", "attentionCount", "failedCount", "canceledCount"] as const;
-	if (summary.kind !== "agent" && summary.kind !== "task") return false;
+	if (value.kind !== "agent" && value.kind !== "task") return false;
 	if (
 		counts.some(
 			(field) =>
-				typeof summary[field] !== "number" ||
-				!Number.isSafeInteger(summary[field]) ||
-				(summary[field] as number) < 0,
+				typeof value[field] !== "number" || !Number.isSafeInteger(value[field]) || (value[field] as number) < 0,
 		)
 	) {
 		return false;
 	}
-	const totalCount = summary.totalCount as number;
+	const totalCount = value.totalCount as number;
 	return (
 		totalCount > 0 &&
-		(summary.attentionCount as number) + (summary.failedCount as number) + (summary.canceledCount as number) <=
-			totalCount
+		(value.attentionCount as number) + (value.failedCount as number) + (value.canceledCount as number) <= totalCount
 	);
 }
 
@@ -739,7 +736,7 @@ export class ForegroundTerminalHandoffController {
 			...(stored ? { previous: stored } : {}),
 			recordedAt: new Date().toISOString(),
 		});
-		if (computed && selectedWorkerAttempt(snapshot, attempt.taskId)?.attemptId === attempt.attemptId) {
+		if (computed && selectedTaskAttempt(snapshot, attempt.taskId)?.attemptId === attempt.attemptId) {
 			harnessLog.warn("outcomes", "a terminal handoff found no recorded outcome for its attempt", () => ({
 				laneId,
 				attemptId: attempt.attemptId,

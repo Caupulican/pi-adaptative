@@ -3,6 +3,7 @@
  * cut, and the self-compaction handoff the compaction was run for (`SelfCompactionController.compactionDetails`), by
  * which the handoff's state machine finds its compaction.
  */
+
 import {
 	type Api,
 	collectToolActivationNames,
@@ -21,6 +22,7 @@ import { checkpointActivationPrefix } from "../../kernel/session/session-context
 import type { CompactionEntry, SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { VerificationObligationTracker } from "../../kernel/verification-obligations.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import type { SelfCompactionController } from "./self-compaction-controller.ts";
 
 export function compactionEntryDetails(
@@ -31,7 +33,7 @@ export function compactionEntryDetails(
 	const snapshot = new VerificationObligationTracker(messages).createSnapshotDetails();
 	const handoff = selfCompaction.compactionDetails();
 	if (!snapshot && !handoff) return details;
-	const base = !details || typeof details !== "object" || Array.isArray(details) ? {} : details;
+	const base = isRecordObject(details) ? details : {};
 	return { ...base, ...snapshot, ...handoff };
 }
 

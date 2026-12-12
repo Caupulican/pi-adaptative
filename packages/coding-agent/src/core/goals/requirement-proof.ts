@@ -1,6 +1,6 @@
 /** Definition identity, receipt eligibility, and withdrawal of requirement proof. */
 
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { GoalEvent, GoalEvidenceRef, GoalState, Requirement } from "./goal-state.ts";
 
 export function isTrustedGoalEvidence(evidence: GoalEvidenceRef): boolean {
@@ -56,19 +56,15 @@ const COVERAGE_PROOF_PREFIX = "coverage-v2:";
 
 export function requirementKey(requirement: Requirement): string {
 	const check = requirement.check;
-	return createHash("sha256")
-		.update(
-			JSON.stringify([
-				requirement.id,
-				requirement.text,
-				requirement.createdAt,
-				requirement.definitionAt,
-				[...(requirement.dependencies ?? [])].sort(),
-				check && [check.command, check.expectExitCode, check.outputContains, check.outputExcludes],
-				...(requirement.definitionRevision === undefined ? [] : [requirement.definitionRevision]),
-			]),
-		)
-		.digest("hex");
+	return sha256Json([
+		requirement.id,
+		requirement.text,
+		requirement.createdAt,
+		requirement.definitionAt,
+		[...(requirement.dependencies ?? [])].sort(),
+		check && [check.command, check.expectExitCode, check.outputContains, check.outputExcludes],
+		...(requirement.definitionRevision === undefined ? [] : [requirement.definitionRevision]),
+	]);
 }
 
 export function requirementProofKey(requirement: Requirement, evidence: readonly GoalEvidenceRef[]): string {
@@ -86,9 +82,7 @@ export function requirementProofKey(requirement: Requirement, evidence: readonly
 			...(item.directHostCheck === undefined ? [] : [item.directHostCheck]),
 		])
 		.sort(([left], [right]) => String(left).localeCompare(String(right)));
-	return `${COVERAGE_PROOF_PREFIX}${createHash("sha256")
-		.update(JSON.stringify([requirementKey(requirement), citations]))
-		.digest("hex")}`;
+	return `${COVERAGE_PROOF_PREFIX}${sha256Json([requirementKey(requirement), citations])}`;
 }
 
 /** The latest measurement for exactly the current check definition, in durable evidence order. */

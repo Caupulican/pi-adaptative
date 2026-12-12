@@ -1,67 +1,15 @@
 import type { ResourceProfileFilterSettings } from "./settings/settings-schema.ts";
 
-/**
- * Decode a stored allow/block filter into the set of enabled resource ids,
- * given the full universe of ids for that kind.
- *  - undefined / empty filter           -> all enabled
- *  - block contains "*"                  -> none enabled
- *  - allow non-empty                     -> exactly the allow entries that exist in allIds
- *  - block of specific ids (no "*")      -> all ids except blocked ones
- * (If both allow and block specific ids are present: start from allow-or-all, then remove blocked.)
- */
+/** Missing kinds are denied. An explicit empty filter starts with all known IDs. Blocks always win. */
 export function decodeResourceSelection(
 	filter: ResourceProfileFilterSettings | undefined,
 	allIds: string[],
 ): Set<string> {
-	// Strict UAC: an unmentioned kind is DENIED — decoding it as "all enabled" would both
-	// lie in the editor UI and, on save, convert silent denial into an explicit grant-all.
-	if (!filter) {
-		return new Set();
-	}
-
-	// If block contains "*", nothing is enabled
-	if (filter.block?.includes("*")) {
-		return new Set();
-	}
-
-	// Explicit grant-all: every id enabled except explicitly blocked ones.
-	if (filter.allow?.includes("*")) {
-		const blocked = new Set(filter.block ?? []);
-		return new Set(allIds.filter((id) => !blocked.has(id)));
-	}
-
-	// If allow is specified, start with the allow list filtered to valid IDs
-	if (filter.allow && filter.allow.length > 0) {
-		const allIdsSet = new Set(allIds);
-		const enabled = new Set<string>();
-		for (const id of filter.allow) {
-			if (allIdsSet.has(id)) {
-				enabled.add(id);
-			}
-		}
-		// If block is also specified, remove blocked ids
-		if (filter.block && filter.block.length > 0) {
-			const blockSet = new Set(filter.block);
-			for (const id of Array.from(enabled)) {
-				if (blockSet.has(id)) {
-					enabled.delete(id);
-				}
-			}
-		}
-		return enabled;
-	}
-
-	// No allow specified, start with all ids
-	const enabled = new Set(allIds);
-	// Remove any blocked ids
-	if (filter.block && filter.block.length > 0) {
-		const blockSet = new Set(filter.block);
-		for (const id of allIds) {
-			if (blockSet.has(id)) {
-				enabled.delete(id);
-			}
-		}
-	}
+	if (!filter || filter.block?.includes("*")) return new Set();
+	const known = new Set(allIds);
+	const enabled =
+		filter.allow?.length && !filter.allow.includes("*") ? new Set(filter.allow.filter((id) => known.has(id))) : known;
+	for (const id of filter.block ?? []) enabled.delete(id);
 	return enabled;
 }
 

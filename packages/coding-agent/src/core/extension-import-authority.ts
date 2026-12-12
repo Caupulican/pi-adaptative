@@ -1,7 +1,7 @@
 import { basename, dirname, extname } from "node:path";
 import { getBundledExtensionsDir } from "../config.ts";
+import { pathContains } from "../kernel/utils/paths.ts";
 import { canonicalizePath } from "../utils/paths.ts";
-import { isResourcePathWithin } from "./resource-traversal.ts";
 import type { ResourceProfileKind } from "./settings/settings-schema.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -37,7 +37,7 @@ export function isDefaultOnBundledExtension(extensionPath: string, source: strin
 /** True for a bundled, passive extension a worker-role process may import; every other path is refused for workers. */
 export function isWorkerSafeExtensionPath(extensionPath: string): boolean {
 	return (
-		isResourcePathWithin(extensionPath, getBundledExtensionsDir()) &&
+		pathContains(getBundledExtensionsDir(), extensionPath) &&
 		WORKER_SAFE_BUNDLED_EXTENSION_NAMES.has(extensionName(extensionPath))
 	);
 }

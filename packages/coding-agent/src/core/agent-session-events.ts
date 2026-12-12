@@ -36,6 +36,7 @@ import type { SkillVaultController } from "./skill-vault.ts";
 import { skillWorkPathsFromToolCall } from "./skill-work-paths.ts";
 import type { ToolRecoveryLogger } from "./tool-recovery-logger.ts";
 import type { ToolSelectionController } from "./tool-selection/tool-selection-controller.ts";
+import { hasProperties } from "./util/value-guards.ts";
 import {
 	type SessionAutoWatchPort,
 	WATCH_AUTO_ARM_CUSTOM_TYPE,
@@ -134,7 +135,7 @@ export class AgentSessionEvents {
 				// synchronously to preserve ordering, but contain both synchronous failures and rejected
 				// thenables so one observer cannot alter sibling delivery or reject the session operation.
 				const result = listener(event) as unknown;
-				if (result !== null && (typeof result === "object" || typeof result === "function") && "then" in result) {
+				if (hasProperties(result) && "then" in result) {
 					void Promise.resolve(result).catch(() => {});
 				}
 			} catch {

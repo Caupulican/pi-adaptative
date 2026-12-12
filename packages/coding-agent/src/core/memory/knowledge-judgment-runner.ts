@@ -1,10 +1,7 @@
 /** The session model as a judge for knowledge and routine intake: one isolated, bounded and accounted structured submission. */
 import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
-import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
-import type { AgentTool } from "../../kernel/types.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
-import { BoundedCompletionUsage } from "../cost/bounded-completion-usage.ts";
 import {
 	countsAgainstDollars,
 	RequestSpendBudget,
@@ -20,29 +17,34 @@ import {
 	StructuredLlmDecisionEngine,
 } from "../decision/engines/structured-llm-engine.ts";
 import { DecisionEngineProtocolError } from "../decision/protocol-error.ts";
-import { isolatedCompletionError } from "../provider-admission/refusal.ts";
 import type { MaintenanceUsageRoute } from "../review/system-one-review-port.ts";
 import type { AutoLearnSettings } from "../settings/settings-schema.ts";
 import { canonicalDigest } from "../steering/canonical.ts";
+import { runBoundedSubmissionCompletion } from "./bounded-submission-completion.ts";
 import { KNOWLEDGE_COLLECTION_OPERATION_PREFIX, knowledgeSpending } from "./knowledge-collector.ts";
 
 export const KNOWLEDGE_JUDGMENT_TOOL_NAME = "submit_judgment";
 const MAX_STATE_TOKENS = 32_000;
 const MAX_JUDGMENT_OUTPUT_TOKENS = 4_096;
 
-export interface KnowledgeJudgmentRunnerDeps {
+export interface SessionJudgmentHost {
+	usageOwner(): SessionSemanticUsageDelivery;
+	runIsolatedCompletion(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
+}
+
+interface KnowledgeJudgmentRunnerDeps {
 	readonly model: Model<Api>;
 	readonly usageOwner: SessionSemanticUsageDelivery;
 	/** The maintenance route every judgment is accounted to and the isolated lane it runs in. */
 	readonly route: Extract<MaintenanceUsageRoute, "knowledge_collection" | "routine_intake">;
-	runIsolatedCompletion(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
+	readonly host: SessionJudgmentHost;
 }
 
 /**
  * Every judgment spends from the caller's request budget under the caller's accounting origin, through the
  * same bounded-completion owner as extraction. A call without both is refused before any request.
  */
-export class KnowledgeJudgmentRunner implements LlmCompletionRunner {
+class KnowledgeJudgmentRunner implements LlmCompletionRunner {
 	readonly requestBudget = true;
 	readonly requestLifecycle = true;
 	readonly maxStateTokens: number;
@@ -63,29 +65,9 @@ export class KnowledgeJudgmentRunner implements LlmCompletionRunner {
 			throw new RequestSpendRefusal("A session-model judgment requires a bounded spending allowance.");
 		options.signal?.throwIfAborted();
 		const { model } = this.deps;
-		const usage = new BoundedCompletionUsage(this.deps.usageOwner, this.deps.route, budget, 1, origin);
 		const unsubscribe = options.onRequestAdmitted ? budget.subscribeAdmission(options.onRequestAdmitted) : undefined;
-		const capture: { answers?: unknown } = {};
-		// One fixed definition for every program: the offered tool never breaks the judge's cached prefix.
-		const submit: AgentTool<typeof STRUCTURED_JUDGMENT_SUBMISSION_SCHEMA> = {
-			name: KNOWLEDGE_JUDGMENT_TOOL_NAME,
-			label: "Submit judgment",
-			description: "Submit one answer for every decision of the program. This ends the judgment.",
-			parameters: STRUCTURED_JUDGMENT_SUBMISSION_SCHEMA,
-			executionMode: "sequential",
-			execute: async (_id, params) => {
-				if (capture.answers !== undefined)
-					throw new DecisionEngineProtocolError("The judgment was already submitted.");
-				capture.answers = params;
-				return {
-					content: [{ type: "text", text: "Judgment received." }],
-					details: {},
-					terminate: true,
-				};
-			},
-		};
 		try {
-			const result = await this.deps.runIsolatedCompletion({
+			const outcome = await runBoundedSubmissionCompletion({
 				systemPrompt: request.systemPrompt,
 				// The program is identical for every judgment of its kind; the boundary declares the prefix through it stable.
 				messages: [
@@ -99,51 +81,74 @@ export class KnowledgeJudgmentRunner implements LlmCompletionRunner {
 					},
 				],
 				model,
-				thinkingLevel: resolveModelThinkingLevel(model, "low"),
 				maxTokens: Math.min(model.maxTokens, MAX_JUDGMENT_OUTPUT_TOKENS),
 				maxTurns: 1,
-				maxRetries: 0,
 				signal: options.signal,
-				cacheRetention: "short",
-				laneKind: this.deps.route,
-				tools: [submit],
-				...usage.submissionHooks("Submit the judgment as the only tool call in its message."),
+				lane: this.deps.route,
+				budget,
+				origin,
+				usageOwner: this.deps.usageOwner,
+				stoppedLabel: "Session-model judgment",
+				settlement: "received",
+				runIsolatedCompletion: (options) => this.deps.host.runIsolatedCompletion(options),
+				// The offered tool is stable across programs for prefix reuse.
+				submission: {
+					name: KNOWLEDGE_JUDGMENT_TOOL_NAME,
+					label: "Submit judgment",
+					description: "Submit one answer for every decision of the program. This ends the judgment.",
+					parameters: STRUCTURED_JUDGMENT_SUBMISSION_SCHEMA,
+					onlyCallReason: "Submit the judgment as the only tool call in its message.",
+					repeatError: () => new DecisionEngineProtocolError("The judgment was already submitted."),
+					accept: (params) => ({ submission: params, text: "Judgment received." }),
+				},
 			});
-			// A received submission is the answer even if its measured charge failed the allowance. The failed
-			// allowance refuses the caller's next request, so a paid answer is never discarded and bought again.
-			if (capture.answers !== undefined) return capture.answers;
-			usage.assertHealthy();
-			if (result.stopReason === "error" || result.stopReason === "aborted")
-				throw isolatedCompletionError(result, `Session-model judgment ${result.stopReason}.`);
+			if (outcome.status === "submitted") return outcome.submission;
 			throw new DecisionEngineProtocolError("The session-model judgment ended without a submission.");
 		} finally {
 			unsubscribe?.();
-			usage.release();
 		}
 	}
 }
 
-export interface SessionKnowledgeJudgeDeps {
+export interface SessionJudgment extends Pick<KnowledgeJudgmentRunnerDeps, "host" | "route" | "usageOwner"> {
+	readonly key: string;
+	readonly engine: SemanticDecisionEngine;
+}
+
+/** Admission fences on engine identity. Each host keeps only its current model, route and accounting owner. */
+export function sessionJudgment(
+	host: SessionJudgmentHost,
+	model: Model<Api>,
+	route: SessionJudgment["route"],
+	current: SessionJudgment | undefined,
+): SessionJudgment {
+	const usageOwner = host.usageOwner();
+	const key = canonicalDigest(model);
+	if (current?.key === key && current.usageOwner === usageOwner && current.route === route && current.host === host)
+		return current;
+	const runner = new KnowledgeJudgmentRunner({ model, usageOwner, route, host });
+	return {
+		key,
+		host,
+		route,
+		usageOwner,
+		engine: new StructuredLlmDecisionEngine(`${model.provider}/${model.id}`, runner),
+	};
+}
+
+export interface SessionKnowledgeJudgeDeps extends SessionJudgmentHost {
 	/** The collection model (`autoLearn.model`), resolved exactly as extraction resolves it. */
 	model(): Model<Api> | undefined;
-	usageOwner(): SessionSemanticUsageDelivery;
 	autoLearn(): Required<AutoLearnSettings>;
 	/** The session's dollar ceiling on spend whose model is `model` (`KnowledgeCollectionRuntime.maxEstimatedUsd`). */
 	maxEstimatedUsd(model: Model<Api> | undefined): number | undefined;
 	/** The model registry's billing: the knowledge dollar limits then count metered spend only (`knowledgeSpending`). */
 	readonly billing?: SpendBilling;
-	runIsolatedCompletion(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
 }
 
-/**
- * The session model's knowledge engine. One instance per model and usage owner, because admission
- * fences on engine identity; it is offered only to knowledge, never to other System One consumers.
- */
 export class SessionKnowledgeJudge {
 	private readonly deps: SessionKnowledgeJudgeDeps;
-	private current:
-		| { key: string; usageOwner: SessionSemanticUsageDelivery; engine: SemanticDecisionEngine }
-		| undefined;
+	private current: SessionJudgment | undefined;
 
 	constructor(deps: SessionKnowledgeJudgeDeps) {
 		this.deps = deps;
@@ -152,21 +157,7 @@ export class SessionKnowledgeJudge {
 	engine(): SemanticDecisionEngine | undefined {
 		const model = this.deps.model();
 		if (!model) return undefined;
-		const usageOwner = this.deps.usageOwner();
-		const key = canonicalDigest(model);
-		if (this.current?.key !== key || this.current.usageOwner !== usageOwner) {
-			const runner = new KnowledgeJudgmentRunner({
-				model,
-				usageOwner,
-				route: "knowledge_collection",
-				runIsolatedCompletion: (options) => this.deps.runIsolatedCompletion(options),
-			});
-			this.current = {
-				key,
-				usageOwner,
-				engine: new StructuredLlmDecisionEngine(`${model.provider}/${model.id}`, runner),
-			};
-		}
+		this.current = sessionJudgment(this.deps, model, "knowledge_collection", this.current);
 		return this.current.engine;
 	}
 

@@ -22,7 +22,7 @@ import type {
 	CompactionOutcomeRow,
 	DecisionLedgerStore,
 } from "../operator-projection/decision-ledger-store.ts";
-import { CacheCustody } from "./cache-custody.ts";
+import { CacheCustody, type CustodyRequestFacts } from "./cache-custody.ts";
 import { CacheKnowledge } from "./cache-knowledge.ts";
 import {
 	type CacheIdleHolder,
@@ -191,21 +191,23 @@ export class CacheLaneGuard {
 	 * The guard, once per request: classify it against the lane's surface. A break the gate sanctioned is
 	 * recorded as priced; one it did not is recorded as unsanctioned, with its kind and index.
 	 */
-	guardSurface(snapshot: SessionRequestSnapshotInput | undefined, conversation?: string): void {
+	guardSurface(
+		snapshot: SessionRequestSnapshotInput | undefined,
+		{ conversation, prompt }: Pick<CustodyRequestFacts, "conversation" | "prompt">,
+	): void {
 		if (!snapshot) return;
 		const lane = cacheLaneKey(snapshot.api, snapshot.provider, snapshot.modelId);
 		const verdict = this.custody.classify({
-			// A worker conversation shares a model's lane but not its prefix: it is guarded as its own.
-			...(conversation ? { conversation } : {}),
+			conversation,
 			lane,
-			...(snapshot.prefixIntact !== undefined ? { prefixIntact: snapshot.prefixIntact } : {}),
-			...(snapshot.requestOnlyProjectionReplacement === true
-				? { requestOnlyProjectionReplacement: true as const }
-				: {}),
-			...(snapshot.toolSchemaDisclosureExpansion === true ? { toolSchemaDisclosureExpansion: true as const } : {}),
-			...(snapshot.firstDivergentKind !== undefined ? { firstDivergentKind: snapshot.firstDivergentKind } : {}),
-			...(snapshot.firstDivergentIndex !== undefined ? { firstDivergentIndex: snapshot.firstDivergentIndex } : {}),
-			...(snapshot.reasoning !== undefined ? { reasoning: snapshot.reasoning } : {}),
+			prompt,
+			prefixIntact: snapshot.prefixIntact,
+			systemPromptOnly: snapshot.systemPromptOnly,
+			requestOnlyProjectionReplacement: snapshot.requestOnlyProjectionReplacement,
+			toolSchemaDisclosureExpansion: snapshot.toolSchemaDisclosureExpansion,
+			firstDivergentKind: snapshot.firstDivergentKind,
+			firstDivergentIndex: snapshot.firstDivergentIndex,
+			reasoning: snapshot.reasoning,
 		});
 		if (verdict.classification === "append" || verdict.classification === "first") return;
 		if (verdict.classification === "sanctioned" && snapshot.requestId) {
@@ -276,10 +278,7 @@ export class CacheLaneGuard {
 						: "no compaction on record to learn a compaction's size and cost from",
 			};
 		} else {
-			const previous = this.knowledge.lastResponse(conversation, lane);
-			const last = previous?.observedAt;
-			const retained =
-				last === undefined ? undefined : this.knowledge.retainedAfter(lane, Math.max(0, now - last), now, previous);
+			const { retained } = this.knowledge.currentRetention(conversation, lane, now);
 			const lineage = this.knowledge.lineage(conversation, historyLineage(messages), now);
 			remainingRequests = Math.max(1, lineage ? (lineage.remaining ?? lineage.elapsed) : 1);
 			pricing = compactionPricingFor({
@@ -315,7 +314,7 @@ export class CacheLaneGuard {
 		prefixTokens: number | undefined,
 	): void {
 		const conversation = `${this.deps.getSessionId()}/worker:${agentId}`;
-		this.guardSurface(snapshot, conversation);
+		this.guardSurface(snapshot, { conversation });
 		if (prefixTokens === undefined || !Number.isFinite(prefixTokens) || prefixTokens <= 0) return;
 		rememberBoundedValue(
 			this.workerEnvelopeTokens,

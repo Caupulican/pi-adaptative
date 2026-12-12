@@ -25,3 +25,20 @@ export function waitInQueue<TWaiter, TValue>(
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
+
+/** A queue position settled before an abort wins even if its continuation has yet to run. */
+export async function raceAbort<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return pending;
+	if (signal.aborted) {
+		void pending.catch(() => {});
+		throw signal.reason;
+	}
+	const aborted = Promise.withResolvers<never>();
+	const abort = () => aborted.reject(signal.reason);
+	signal.addEventListener("abort", abort, { once: true });
+	try {
+		return await Promise.race([pending, aborted.promise]);
+	} finally {
+		signal.removeEventListener("abort", abort);
+	}
+}

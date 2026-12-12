@@ -1,18 +1,18 @@
 /** Exact placed-job references of a bot's scheduled occurrence. The canonical job still owns all state and results. */
 
-import { existsSync, type FSWatcher, mkdirSync, opendirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, type FSWatcher, lstatSync, mkdirSync, opendirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { readOptionalBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { isSha256Hex } from "../util/value-guards.ts";
 import { parseNamedFile, RECORD_EXTENSION, recordFileName, splitRecordName } from "./job-record-name.ts";
-import { isRoutineJobScope } from "./routine-job-origin.ts";
 
 const MAX_RECENT = 8;
 const MAX_RECENT_BYTES = MAX_RECENT * 160;
 
 function scopeDir(jobsDir: string, scope: string): string {
-	if (!isRoutineJobScope(scope)) throw new Error("Invalid scheduled job scope.");
+	if (!isSha256Hex(scope)) throw new Error("Invalid scheduled job scope.");
 	return join(jobsDir, "routine", scope);
 }
 
@@ -23,6 +23,11 @@ function recent(dir: string): string[] {
 	if (names.length > MAX_RECENT || !names.every((name) => splitRecordName(name) !== undefined))
 		throw new Error("Unreadable scheduled job references.");
 	return names;
+}
+
+function writeRecent(head: string, names: readonly string[]): void {
+	if (names.length === 0) rmSync(head, { force: true });
+	else writeFileAtomicSync(head, `${names.slice(0, MAX_RECENT).join("\n")}\n`, { mode: 0o600 });
 }
 
 export function recentRoutineJobNames(jobsDir: string, scope: string): string[] {
@@ -36,19 +41,18 @@ export class RoutineOccurrenceStopped extends Error {
 }
 
 /** Admission takes a temporary per-occurrence lock in one of 16 fixed directories. Only stops and jobs allocate occurrence directories. */
-function admissionLock(dir: string): string {
-	const scope = basename(dir);
-	return join(dirname(dir), "admission", scope[0]!, scope);
+function withScopeLock<T>(jobsDir: string, scope: string, run: (dir: string) => T): T {
+	const dir = scopeDir(jobsDir, scope);
+	return withFileLockSync(join(dirname(dir), "admission", scope[0]!, scope), () => run(dir));
 }
 
 function requireOpen(dir: string): void {
-	if (existsSync(join(dir, "stopped"))) throw new RoutineOccurrenceStopped();
+	if (lstatSync(join(dir, "stopped"), { throwIfNoEntry: false })) throw new RoutineOccurrenceStopped();
 }
 
 /** Every writer and submitter shares the canonical marker that prior builds check under the membership lock. */
 export function withRoutineScopeAdmission<T>(jobsDir: string, scope: string, admit: (dir: string) => T): T {
-	const dir = scopeDir(jobsDir, scope);
-	return withFileLockSync(admissionLock(dir), () => {
+	return withScopeLock(jobsDir, scope, (dir) => {
 		requireOpen(dir);
 		return admit(dir);
 	});
@@ -59,7 +63,11 @@ function watchOccurrenceStop(dir: string, abort: AbortController): () => void {
 	let watcher: FSWatcher | undefined;
 	const failed = (error: unknown) => abort.abort(error);
 	const check = () => {
-		if (existsSync(join(dir, "stopped"))) abort.abort(new RoutineOccurrenceStopped());
+		try {
+			requireOpen(dir);
+		} catch (error) {
+			failed(error);
+		}
 	};
 	const follow = () => {
 		if (!existsSync(dir)) return;
@@ -102,8 +110,7 @@ export function submitRoutineScope<T>(
 /** Record membership before creating the canonical record. A crash before creation leaves a harmless reference. */
 export function createRoutineJob<T>(jobsDir: string, scope: string, name: string, create: () => T): T {
 	if (!splitRecordName(name)) throw new Error("Invalid scheduled job reference.");
-	return withRoutineScopeAdmission(jobsDir, scope, () => {
-		const dir = scopeDir(jobsDir, scope);
+	return withRoutineScopeAdmission(jobsDir, scope, (dir) => {
 		const members = join(dir, "members");
 		const head = join(dir, "recent");
 		mkdirSync(members, { recursive: true });
@@ -111,37 +118,35 @@ export function createRoutineJob<T>(jobsDir: string, scope: string, name: string
 			requireOpen(dir); // A concurrent holder on an earlier build uses this membership lock.
 			const previous = recent(dir);
 			writeFileSync(join(members, recordFileName(name)), "", { mode: 0o600 });
-			if (!previous.includes(name))
-				writeFileAtomicSync(head, `${[name, ...previous].slice(0, MAX_RECENT).join("\n")}\n`, { mode: 0o600 });
+			if (!previous.includes(name)) writeRecent(head, [name, ...previous]);
 			return create();
 		});
 	});
 }
 
 /** Release the occurrence's references with the canonical job's retention. Keep an explicit owner-stop fence. */
-export function pruneRoutineJob(jobsDir: string, scope: string, name: string, remove: () => void): void {
+export function pruneRoutineJob(jobsDir: string, scope: string, name: string, remove: () => boolean): void {
 	const dir = scopeDir(jobsDir, scope);
 	const head = join(dir, "recent");
 	withFileLockSync(head, () => {
+		if (!remove()) return;
 		const previous = recent(dir);
 		const kept = previous.filter((entry) => entry !== name);
-		if (!kept.length) rmSync(head, { force: true });
-		else if (previous.length !== kept.length) writeFileAtomicSync(head, `${kept.join("\n")}\n`, { mode: 0o600 });
+		if (!kept.length || previous.length !== kept.length) writeRecent(head, kept);
 		rmSync(join(dir, "members", recordFileName(name)), { force: true });
-		remove();
 	});
 }
 
 /** Fence future admissions first. A replay can finish an interrupted stop by visiting these same exact references. */
 export function stopRoutineJobScope(jobsDir: string, scope: string, stop: (name: string) => void): void {
-	const dir = scopeDir(jobsDir, scope);
-	withFileLockSync(admissionLock(dir), () =>
+	// A replay must be able to finish a prior stop, even when the marker is already present.
+	const members = withScopeLock(jobsDir, scope, (dir) => {
 		withFileLockSync(join(dir, "recent"), () => {
 			writeFileAtomicSync(join(dir, "stopped"), "stopped\n", { mode: 0o600 });
-		}),
-	);
-	const members = join(dir, "members");
-	if (!existsSync(members)) return;
+		});
+		return join(dir, "members");
+	});
+	if (!lstatSync(members, { throwIfNoEntry: false })) return;
 	const entries = opendirSync(members);
 	try {
 		for (let entry = entries.readSync(); entry; entry = entries.readSync()) {

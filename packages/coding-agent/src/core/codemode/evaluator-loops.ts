@@ -2,8 +2,10 @@
  * Loop, switch, and try/catch/finally statement evaluators for the CodeMode VM interpreter.
  */
 
+import { isPromiseLike } from "../util/value-guards.ts";
 import type {
 	BlockStatement,
+	DoWhileStatement,
 	Expression,
 	ForInOfStatement,
 	ForStatement,
@@ -12,18 +14,16 @@ import type {
 	SwitchStatement,
 	TryStatement,
 	VariableDeclaration,
+	WhileStatement,
 } from "./ast.ts";
-import { BLOCKED_PROPERTY_KEYS } from "./builtins.ts";
+import { BLOCKED_PROPERTY_KEYS } from "./builtins-methods.ts";
 import {
 	chain,
-	collectPatternNames,
 	copyLoopBindings,
 	createEnv,
-	declareBinding,
+	declarePatternBindings,
 	type Env,
 	type ExecContext,
-	handleLoopSignal,
-	isPromiseLike,
 	isUncatchableVmError,
 	type MaybePromise,
 	NORMAL,
@@ -55,69 +55,66 @@ export interface LoopEvalOps {
 	hoistBlock(stmts: readonly Statement[], blockEnv: Env, ctx: ExecContext): void;
 }
 
-function exitSyncLoopSignal(sig: StmtSignal, activeLabel: string | null): StmtSignal | null {
+function loopExit(sig: StmtSignal, activeLabel: string | null): StmtSignal | null {
 	if (sig.kind === "return") return sig;
 	if (sig.kind === "break") return sig.label === null || sig.label === activeLabel ? NORMAL : sig;
 	if (sig.kind === "continue" && sig.label !== null && sig.label !== activeLabel) return sig;
 	return null;
 }
 
-export function evalForStmt(
-	stmt: ForStatement,
+export function evalLoopStmt(
+	stmt: ForStatement | WhileStatement | DoWhileStatement,
 	env: Env,
 	ctx: ExecContext,
 	activeLabel: string | null,
 	ops: LoopEvalOps,
 ): MaybePromise<StmtSignal> {
-	const loopEnv = createEnv(env, false, env.thisValue);
-	const letNames: string[] = [];
+	let iterEnv = stmt.type === "ForStatement" ? createEnv(env, false, env.thisValue) : env;
+	let skipTest = stmt.type === "DoWhileStatement";
+	let loopNames: string[] | undefined;
 	let initStep: MaybePromise<unknown>;
-	if (stmt.init) {
-		if (stmt.init.type === "VariableDeclaration") {
-			if (stmt.init.kind === "let" || stmt.init.kind === "const") {
-				for (const d of stmt.init.declarations) collectPatternNames(d.id, letNames);
-				for (const name of letNames) declareBinding(loopEnv, name, stmt.init.kind, undefined, false);
-			} else {
-				ops.hoistBlock([stmt.init], loopEnv, ctx);
+	if (stmt.type === "ForStatement" && stmt.init) {
+		const init = stmt.init;
+		if (init.type === "VariableDeclaration") {
+			if (init.kind === "var") ops.hoistBlock([init], iterEnv, ctx);
+			else {
+				loopNames = [];
+				for (const d of init.declarations) declarePatternBindings(d.id, iterEnv, init.kind, loopNames);
 			}
-			initStep = ops.evalVarDecl(stmt.init, loopEnv, ctx);
+			initStep = ops.evalVarDecl(init, iterEnv, ctx);
 		} else {
-			initStep = ops.evalExpr(stmt.init, loopEnv, ctx);
+			initStep = ops.evalExpr(init, iterEnv, ctx);
 		}
 	}
 
-	const afterBody = (sig: StmtSignal, iterEnv: Env): MaybePromise<StmtSignal> =>
-		handleLoopSignal(sig, activeLabel, () => {
-			const nextEnv = letNames.length > 0 ? copyLoopBindings(iterEnv, letNames) : iterEnv;
-			return stmt.update ? chain(ops.evalExpr(stmt.update, nextEnv, ctx), () => runIter(nextEnv)) : runIter(nextEnv);
-		});
+	const advance = (): MaybePromise<unknown> => {
+		if (loopNames?.length) iterEnv = copyLoopBindings(iterEnv, loopNames);
+		if (stmt.type === "ForStatement" && stmt.update) return ops.evalExpr(stmt.update, iterEnv, ctx);
+	};
+	const afterBody = (sig: StmtSignal): MaybePromise<StmtSignal> =>
+		loopExit(sig, activeLabel) ?? chain(advance(), runIter);
 
-	const runIter = (iterEnv: Env): MaybePromise<StmtSignal> => {
+	const runIter = (): MaybePromise<StmtSignal> => {
 		while (true) {
 			tick(ctx);
-			const testRes = stmt.test ? ops.evalExpr(stmt.test, iterEnv, ctx) : true;
-			if (isPromiseLike(testRes)) {
-				return testRes.then((cond) =>
-					!scriptScalar(cond)
-						? NORMAL
-						: chain(ops.evalStmt(stmt.body, iterEnv, ctx), (s) => afterBody(s, iterEnv)),
+			const test = !skipTest && stmt.test ? ops.evalExpr(stmt.test, iterEnv, ctx) : true;
+			skipTest = false;
+			if (isPromiseLike(test)) {
+				return test.then((cond) =>
+					scriptScalar(cond) ? chain(ops.evalStmt(stmt.body, iterEnv, ctx), afterBody) : NORMAL,
 				);
 			}
-			if (!scriptScalar(testRes)) return NORMAL;
-			const bodyRes = ops.evalStmt(stmt.body, iterEnv, ctx);
-			if (isPromiseLike(bodyRes)) return bodyRes.then((s) => afterBody(s, iterEnv));
-			const exit = exitSyncLoopSignal(bodyRes, activeLabel);
+			if (!scriptScalar(test)) return NORMAL;
+			const body = ops.evalStmt(stmt.body, iterEnv, ctx);
+			if (isPromiseLike(body)) return body.then(afterBody);
+			const exit = loopExit(body, activeLabel);
 			if (exit) return exit;
-			const nextEnv = letNames.length > 0 ? copyLoopBindings(iterEnv, letNames) : iterEnv;
-			if (stmt.update) {
-				const upd = ops.evalExpr(stmt.update, nextEnv, ctx);
-				if (isPromiseLike(upd)) return upd.then(() => runIter(nextEnv));
-			}
-			iterEnv = nextEnv;
+			const update = advance();
+			if (isPromiseLike(update)) return update.then(runIter);
 		}
 	};
 
-	return chain(initStep, () => runIter(loopEnv));
+	return chain(initStep, runIter);
 }
 
 export function evalForInOfStmt(
@@ -172,21 +169,17 @@ function iterateValues(
 		if (stmt.left.type === "VariableDeclaration") {
 			const decl = stmt.left;
 			const pat = decl.declarations[0].id;
-			if (decl.kind === "let" || decl.kind === "const") {
-				const names: string[] = [];
-				collectPatternNames(pat, names);
-				for (const name of names) declareBinding(iterEnv, name, decl.kind, undefined, false);
-			}
+			if (decl.kind !== "var") declarePatternBindings(pat, iterEnv, decl.kind);
 			return ops.bindPattern(pat, val, iterEnv, decl.kind, ctx);
 		}
 		return ops.bindPattern(stmt.left, val, iterEnv, "assign", ctx);
 	};
 
+	const afterBody = (sig: StmtSignal): MaybePromise<StmtSignal> => loopExit(sig, activeLabel) ?? step();
+	const resumeBody = (iterEnv: Env) => chain(ops.evalStmt(stmt.body, iterEnv, ctx), afterBody);
 	const runOneAsync = (val: unknown): MaybePromise<StmtSignal> => {
 		const iterEnv = createEnv(env, false, env.thisValue);
-		return chain(bindItem(val, iterEnv), () =>
-			chain(ops.evalStmt(stmt.body, iterEnv, ctx), (sig) => handleLoopSignal(sig, activeLabel, step)),
-		);
+		return chain(bindItem(val, iterEnv), () => resumeBody(iterEnv));
 	};
 
 	const step = (): MaybePromise<StmtSignal> => {
@@ -203,14 +196,10 @@ function iterateValues(
 			if (nextRes.done) return NORMAL;
 			const iterEnv = createEnv(env, false, env.thisValue);
 			const bound = bindItem(nextRes.value, iterEnv);
-			if (isPromiseLike(bound)) {
-				return bound.then(() =>
-					chain(ops.evalStmt(stmt.body, iterEnv, ctx), (sig) => handleLoopSignal(sig, activeLabel, step)),
-				);
-			}
+			if (isPromiseLike(bound)) return bound.then(() => resumeBody(iterEnv));
 			const sig = ops.evalStmt(stmt.body, iterEnv, ctx);
-			if (isPromiseLike(sig)) return sig.then((s) => handleLoopSignal(s, activeLabel, step));
-			const exit = exitSyncLoopSignal(sig, activeLabel);
+			if (isPromiseLike(sig)) return sig.then(afterBody);
+			const exit = loopExit(sig, activeLabel);
 			if (exit) return exit;
 		}
 	};
@@ -278,14 +267,9 @@ export function evalTryStmt(
 	const runCatch = (err: unknown): MaybePromise<StmtSignal> => {
 		if (isUncatchableVmError(err) || !stmt.handler) throw err;
 		const catchEnv = createEnv(env, false, env.thisValue);
-		const bindStep = stmt.handler.param
-			? (() => {
-					const names: string[] = [];
-					collectPatternNames(stmt.handler.param, names);
-					for (const name of names) declareBinding(catchEnv, name, "let", undefined, false);
-					return ops.bindPattern(stmt.handler.param, err, catchEnv, "let", ctx);
-				})()
-			: undefined;
+		const { param } = stmt.handler;
+		if (param) declarePatternBindings(param, catchEnv, "let");
+		const bindStep = param ? ops.bindPattern(param, err, catchEnv, "let", ctx) : undefined;
 		return chain(bindStep, () => {
 			ops.hoistBlock(stmt.handler!.body.body, catchEnv, ctx);
 			return ops.evalStatementList(stmt.handler!.body.body, 0, catchEnv, ctx);
@@ -328,36 +312,4 @@ export function evalTryStmt(
 						runFinally,
 					),
 	);
-}
-
-export function evalWhileStmt(
-	test: Expression,
-	body: Statement,
-	testFirst: boolean,
-	env: Env,
-	ctx: ExecContext,
-	activeLabel: string | null,
-	ops: LoopEvalOps,
-): MaybePromise<StmtSignal> {
-	let first = true;
-	const runBody = (): MaybePromise<StmtSignal> => {
-		first = false;
-		return chain(ops.evalStmt(body, env, ctx), (sig) => handleLoopSignal(sig, activeLabel, loop));
-	};
-	const loop = (): MaybePromise<StmtSignal> => {
-		while (true) {
-			tick(ctx);
-			if (testFirst || !first) {
-				const tRes = ops.evalExpr(test, env, ctx);
-				if (isPromiseLike(tRes)) return tRes.then((cond) => (scriptScalar(cond) ? runBody() : NORMAL));
-				if (!scriptScalar(tRes)) return NORMAL;
-			}
-			first = false;
-			const bRes = ops.evalStmt(body, env, ctx);
-			if (isPromiseLike(bRes)) return bRes.then((sig) => handleLoopSignal(sig, activeLabel, loop));
-			const exit = exitSyncLoopSignal(bRes, activeLabel);
-			if (exit) return exit;
-		}
-	};
-	return loop();
 }

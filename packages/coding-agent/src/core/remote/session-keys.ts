@@ -8,7 +8,8 @@
  * Nothing here logs: callers log a category and a machine label only, never a key, a secret or a frame.
  */
 
-import { createCipheriv, createDecipheriv, createHash, hkdfSync } from "node:crypto";
+import { createCipheriv, createDecipheriv, hkdfSync } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { CAP_FEATURE, featureOfJobFrame, JOBS_FEATURE, parseJobFrame } from "./job-protocol.ts";
 import {
 	commonFeatures,
@@ -60,16 +61,12 @@ export interface SealedHandshake {
 function directionKey(handshake: SealedHandshake, direction: Direction): Buffer {
 	// Both offers are bound, so a list changed on the way gives the two ends different keys. A digest keeps `info`
 	// short whatever the ids and lists hold; the salt separates the nonces because their lengths vary.
-	const transcript = createHash("sha256")
-		.update(
-			JSON.stringify([
-				handshake.hubId,
-				handshake.machineId,
-				[...handshake.hubFeatures].sort(),
-				[...handshake.joinerFeatures].sort(),
-			]),
-		)
-		.digest("hex");
+	const transcript = sha256Json([
+		handshake.hubId,
+		handshake.machineId,
+		[...handshake.hubFeatures].sort(),
+		[...handshake.joinerFeatures].sort(),
+	]);
 	return Buffer.from(
 		hkdfSync(
 			"sha256",

@@ -1,17 +1,10 @@
+import { createOAuthRequestSignal } from "../utils/oauth/request-signal.ts";
 import { isRecord } from "../utils/value-guards.ts";
-import { requestBoundedAccountJson } from "./account-request.ts";
+import { AccountRequestError, isAccountHeaderValue, requestBoundedAccountJson } from "./account-request.ts";
 import { XAI_CLI_PROXY_BASE_URL, xaiCliHeaders } from "./xai-cli-identity.ts";
 
-export class XaiAccountError extends Error {
-	readonly status?: number;
-	readonly retryAfterMs?: number;
-
-	constructor(message: string, status?: number, retryAfterMs?: number) {
-		super(message);
-		this.name = "XaiAccountError";
-		this.status = status;
-		this.retryAfterMs = retryAfterMs;
-	}
+export class XaiAccountError extends AccountRequestError {
+	override name = "XaiAccountError";
 }
 
 export interface XaiAccountUsage {
@@ -55,16 +48,11 @@ export async function getXaiAccountUsage(options: XaiAccountRequestOptions): Pro
 		["access token", options.accessToken],
 		["user id", options.userId],
 	] as const) {
-		if (
-			(field === "access token" || value !== undefined) &&
-			(!value || value.length > 64 * 1024 || /[^\x21-\x7e]/.test(value))
-		) {
+		if ((field === "access token" || value !== undefined) && !isAccountHeaderValue(value)) {
 			throw new XaiAccountError(`xAI ${field} is not a valid header value`);
 		}
 	}
-	const signal = options.signal
-		? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)])
-		: AbortSignal.timeout(30_000);
+	const signal = createOAuthRequestSignal(options.signal);
 	const json = await requestBoundedAccountJson({
 		url: `${XAI_CLI_PROXY_BASE_URL}/billing?format=credits`,
 		headers: new Headers({
@@ -76,7 +64,7 @@ export async function getXaiAccountUsage(options: XaiAccountRequestOptions): Pro
 		signal,
 		fetch: options.fetch,
 		label: "xAI account",
-		createError: (message, status, retryAfterMs) => new XaiAccountError(message, status, retryAfterMs),
+		errorType: XaiAccountError,
 	});
 	signal.throwIfAborted();
 	if (!isRecord(json) || !isRecord(json.config)) throw new XaiAccountError("xAI billing response has no config");

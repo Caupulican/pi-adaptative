@@ -58,62 +58,52 @@ function normalizeConnection(connection: BedrockScopeConnection): BedrockScopeCo
 	};
 }
 
-function commandOptions(signal: AbortSignal | undefined): { abortSignal?: AbortSignal } | undefined {
-	return signal ? { abortSignal: signal } : undefined;
+async function withSdkClient<C extends { destroy(): void }, T>(
+	client: C,
+	signal: AbortSignal | undefined,
+	send: (client: C, options?: { abortSignal: AbortSignal }) => Promise<T>,
+): Promise<T> {
+	try {
+		return await send(client, signal ? { abortSignal: signal } : undefined);
+	} finally {
+		client.destroy();
+	}
 }
 
 function createSdkOperations(): BedrockScopeOperations {
 	return {
-		async getCallerIdentity(connection) {
-			const client = new STSClient({ region: connection.region, profile: connection.profile });
-			try {
-				await client.send(new GetCallerIdentityCommand({}), commandOptions(connection.signal));
-			} finally {
-				client.destroy();
-			}
+		async getCallerIdentity({ region, profile, signal }) {
+			await withSdkClient(new STSClient({ region, profile }), signal, (client, options) =>
+				client.send(new GetCallerIdentityCommand({}), options),
+			);
 		},
-		async listInferenceProfiles(connection) {
-			const client = new BedrockClient({ region: connection.region, profile: connection.profile });
-			try {
-				const page = await client.send(
-					new ListInferenceProfilesCommand({
-						typeEquals: "SYSTEM_DEFINED",
-						nextToken: connection.nextToken,
-					}),
-					commandOptions(connection.signal),
-				);
-				return {
-					inferenceProfileIds: (page.inferenceProfileSummaries ?? [])
-						.map((profile) => profile.inferenceProfileId?.trim())
-						.filter((id): id is string => Boolean(id)),
-					...(page.nextToken ? { nextToken: page.nextToken } : {}),
-				};
-			} finally {
-				client.destroy();
-			}
-		},
-		async probeModel(connection) {
-			const config: BedrockRuntimeClientConfig = {
-				region: connection.region,
-				profile: connection.profile,
+		async listInferenceProfiles({ region, profile, signal, nextToken }) {
+			const page = await withSdkClient(new BedrockClient({ region, profile }), signal, (client, options) =>
+				client.send(new ListInferenceProfilesCommand({ typeEquals: "SYSTEM_DEFINED", nextToken }), options),
+			);
+			return {
+				inferenceProfileIds: (page.inferenceProfileSummaries ?? [])
+					.map((profile) => profile.inferenceProfileId?.trim())
+					.filter((id): id is string => Boolean(id)),
+				...(page.nextToken ? { nextToken: page.nextToken } : {}),
 			};
-			if (connection.bearerToken) {
-				config.token = { token: connection.bearerToken };
+		},
+		async probeModel({ region, profile, signal, modelId, bearerToken }) {
+			const config: BedrockRuntimeClientConfig = { region, profile };
+			if (bearerToken) {
+				config.token = { token: bearerToken };
 				config.authSchemePreference = ["httpBearerAuth"];
 			}
-			const client = new BedrockRuntimeClient(config);
-			try {
-				await client.send(
+			await withSdkClient(new BedrockRuntimeClient(config), signal, (client, options) =>
+				client.send(
 					new ConverseCommand({
-						modelId: connection.modelId,
+						modelId,
 						messages: [{ role: "user", content: [{ text: "Reply OK" }] }],
 						inferenceConfig: { maxTokens: 1 },
 					}),
-					commandOptions(connection.signal),
-				);
-			} finally {
-				client.destroy();
-			}
+					options,
+				),
+			);
 		},
 	};
 }
@@ -161,14 +151,16 @@ export async function probeBedrockModelAccess(
 		throw new Error(`Bedrock verification is bounded to ${MAX_PROBE_MODELS} model candidates.`);
 	}
 
+	function throwIfCancelled(): void {
+		const { signal } = normalized;
+		if (signal?.aborted)
+			throw signal.reason instanceof Error ? signal.reason : new Error("Bedrock verification was cancelled.");
+	}
+
 	const verifiedModelIds: string[] = [];
 	const failures: BedrockModelProbeFailure[] = [];
 	for (const modelId of modelIds) {
-		if (normalized.signal?.aborted) {
-			throw normalized.signal.reason instanceof Error
-				? normalized.signal.reason
-				: new Error("Bedrock verification was cancelled.");
-		}
+		throwIfCancelled();
 		try {
 			await operations.probeModel({
 				...normalized,
@@ -177,11 +169,7 @@ export async function probeBedrockModelAccess(
 			});
 			verifiedModelIds.push(modelId);
 		} catch (error) {
-			if (normalized.signal?.aborted) {
-				throw normalized.signal.reason instanceof Error
-					? normalized.signal.reason
-					: new Error("Bedrock verification was cancelled.");
-			}
+			throwIfCancelled();
 			failures.push({ modelId, reason: failureReason(error) });
 		}
 	}

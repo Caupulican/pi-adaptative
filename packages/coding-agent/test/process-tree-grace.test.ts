@@ -3,6 +3,33 @@ import { EventEmitter } from "node:events";
 import { expect, it, vi } from "vitest";
 import { killTree, killTreeNow, registerOwnedProcessGroupReaper } from "../src/kernel/reliability/process-tree.ts";
 
+import { waitForChildProcessWithTermination } from "../src/utils/child-process.ts";
+
+it("keeps the original deadline alive after the leader exits and ignores later cancellation", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const child = Object.assign(new EventEmitter(), {
+			exitCode: 0,
+			signalCode: null,
+			stdout: null,
+			stderr: null,
+		}) as unknown as ChildProcess;
+		const controller = new AbortController();
+		const options = { timeoutMs: 100, signal: controller.signal };
+		const wait = waitForChildProcessWithTermination(child, options, async (signal) => {
+			expect(signal.aborted).toBe(false);
+			await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+			controller.abort();
+		});
+		await vi.advanceTimersByTimeAsync(100);
+		await expect(wait).resolves.toEqual({ code: 0, reason: "timeout" });
+		await expect(waitForChildProcessWithTermination(child, options)).resolves.toEqual({ code: 0, reason: "exited" });
+		expect(vi.getTimerCount()).toBe(0);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
 it.skipIf(process.platform === "win32")("keeps the exit grace after the spawned child's streams close", async () => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	const pid = 1_000_000_000;

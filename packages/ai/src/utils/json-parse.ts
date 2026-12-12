@@ -1,5 +1,6 @@
 import { parse as partialParse } from "partial-json";
 import type { ToolCall } from "../types.ts";
+import { isNonNullObject, isRecord } from "./value-guards.ts";
 
 const VALID_JSON_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t", "u"]);
 
@@ -163,7 +164,7 @@ interface OpenToolArgumentString {
  * Compare against the authoritative partial parser before enabling incremental decoding.
  */
 function openToolArgumentString(text: string, value: ToolCall["arguments"]): OpenToolArgumentString | undefined {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	if (!isRecord(value)) return undefined;
 	const prefix = text.trimEnd();
 	let completed: ToolCall["arguments"];
 	try {
@@ -177,7 +178,7 @@ function openToolArgumentString(text: string, value: ToolCall["arguments"]): Ope
 	for (const field of keys) {
 		const before = value[field];
 		const after = completed[field];
-		if (!Object.hasOwn(value, field) || (before !== null && typeof before === "object")) return undefined;
+		if (!Object.hasOwn(value, field) || isNonNullObject(before)) return undefined;
 		if (Object.is(before, after)) continue;
 		if (key !== undefined || typeof before !== "string" || after !== `${before}~`) return undefined;
 		key = field;

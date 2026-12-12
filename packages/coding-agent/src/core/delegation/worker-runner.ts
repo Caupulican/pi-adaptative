@@ -30,6 +30,7 @@ import {
 	WORKER_WRITE_LANE_SYSTEM_PROMPT,
 } from "../provider-prompt-contracts.ts";
 import { createEvidenceBundle } from "../research/evidence-bundle.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import { BUDGET_EXHAUSTED_REASON_CODES } from "./budget-reason-codes.ts";
 import {
 	type AppliedActionsReport,
@@ -43,8 +44,7 @@ import {
 	collectBoundedWorkerClaimChangedFiles,
 	MAX_WORKER_CLAIM_BLOCKER_CHARS,
 	MAX_WORKER_CLAIM_BLOCKERS,
-	normalizeWorkerClaimForHost,
-	validateWorkerClaim,
+	reviewWorkerClaim,
 } from "./worker-claim.ts";
 import { WorkerConversationOwnershipError } from "./worker-conversation-revision.ts";
 import { WorkerCompletionProtocolError } from "./worker-provider-turn-protocol.ts";
@@ -78,7 +78,7 @@ export {
 
 /**
  * Pure execution for one bounded specialist delegation: bounded isolated completion ->
- * parse -> untrusted `WorkerClaim` -> parent validation via {@link validateWorkerClaim}.
+ * parse -> untrusted `WorkerClaim` -> parent validation via {@link reviewWorkerClaim}.
  *
  * The injected completion may be a bounded worker tool loop. Its tool surface is built and gated by
  * the host; this module keeps the structured-output contract and treats every claim as untrusted
@@ -162,7 +162,7 @@ export interface WorkerRunnerOptions {
 
 export interface WorkerRunOutcome {
 	claim: WorkerClaim;
-	/** Parent-review verdict from {@link validateWorkerClaim}; worker output stays untrusted. */
+	/** Parent-review verdict from {@link reviewWorkerClaim}; worker output stays untrusted. */
 	acceptance: GateOutcome;
 	accepted: boolean;
 	laneStatus: LaneTerminalStatus;
@@ -303,8 +303,7 @@ function workerOutputRecords(text: string): Record<string, unknown>[] {
 	for (const candidate of candidates) {
 		try {
 			const parsed: unknown = JSON.parse(candidate);
-			if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
-				records.push(parsed as Record<string, unknown>);
+			if (isRecordObject(parsed)) records.push(parsed);
 		} catch {
 			// Candidate extraction is deliberately best-effort; a later balanced candidate may still be valid.
 		}
@@ -435,12 +434,8 @@ function finishOutcome(args: {
 	costUsd: number;
 	cwd?: string;
 }): WorkerRunOutcome {
-	const claim = normalizeWorkerClaimForHost(args.claim);
-	const acceptance = validateWorkerClaim({ request: args.request, claim, cwd: args.cwd });
 	return {
-		claim,
-		acceptance,
-		accepted: acceptance.outcome === "allow",
+		...reviewWorkerClaim(args),
 		laneStatus: args.laneStatus,
 		reasonCode: args.reasonCode,
 		...(args.reasonDetail ? { reasonDetail: args.reasonDetail } : {}),

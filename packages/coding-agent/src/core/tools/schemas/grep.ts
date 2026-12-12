@@ -1,5 +1,5 @@
 import { type Static, Type } from "typebox";
-import type { TruncationResult } from "../../../kernel/utils/truncate.ts";
+import type { SearchOutputDetails } from "../../context/tool-output-packer.ts";
 
 export const grepSchema = Type.Object({
 	pattern: Type.String(),
@@ -13,14 +13,9 @@ export const grepSchema = Type.Object({
 
 export type GrepToolInput = Static<typeof grepSchema>;
 
-export interface GrepToolDetails {
-	truncation?: TruncationResult;
+export interface GrepToolDetails extends SearchOutputDetails {
 	matchLimitReached?: number;
 	linesTruncated?: boolean;
-	/** Set only when output was packed to an artifact; see tool-output-packer.ts. */
-	artifactId?: string;
-	/** Set when this exact query has repeatedly produced broad/truncated results. */
-	invalidationCandidate?: boolean;
 }
 
 /**

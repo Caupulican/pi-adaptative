@@ -8,10 +8,13 @@
  */
 
 import type { Api, Context, Model, SimpleStreamOptions, ToolActivationEvidence } from "@caupulican/pi-ai";
+import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
 import {
 	assessCompactionNeed,
 	type CompactionSettings,
+	earlyCompactionTriggerTokens,
+	getEffectiveContextWindow,
 	hardCompactionTriggerTokens,
 	type StructuredCompactionRequest,
 	summarizerCanIngest,
@@ -24,8 +27,9 @@ import { convertToLlm } from "../kernel/messages.ts";
 import { toolActivationHistory } from "../kernel/provider-tool-projection.ts";
 import { parentInputMetadataOfMessage } from "../kernel/session/parent-input-ledger.ts";
 import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
+import { causeHeadline } from "../kernel/utils/error-text.ts";
 
-/** Resolves final compaction lifecycle outcome, preferring an already-committed compaction entry on failure/cancel. */
+/** Resolves final compaction lifecycle outcome, using the durable checkpoint even when notification fails or the session closes. */
 export function resolveCompactionEndFields(
 	lifecycle: {
 		readonly latestCompactionEntryId?: string;
@@ -41,7 +45,7 @@ export function resolveCompactionEndFields(
 	readonly invalidSuccess: boolean;
 	readonly extra: { readonly compactionEntryId?: string; readonly error?: string } | undefined;
 } {
-	const committed = outcome !== "success" && outcome !== "fallback" && lifecycle.latestCompactionEntryId !== undefined;
+	const committed = lifecycle.latestCompactionEntryId !== undefined;
 	let terminalOutcome = committed ? (lifecycle.committedOutcome ?? "success") : outcome;
 	const rawError = committed ? lifecycle.committedCause : error;
 	let terminalError = rawError === undefined ? undefined : boundError(rawError);
@@ -71,7 +75,7 @@ import type {
 	HmoeWeights,
 } from "./expert-routing/vocabulary.ts";
 import type { ModelRegistry } from "./model-registry.ts";
-import { resolveCliModel } from "./model-resolver.ts";
+import { resolveConfiguredModel } from "./model-resolver.ts";
 import { evaluateSurfaceFitness } from "./model-router/fitness-gate.ts";
 import { resolveProviderAccountKey } from "./provider-admission/account-key.ts";
 import { materializeRequestAuth, type RequestAuth } from "./request-auth.ts";
@@ -139,9 +143,11 @@ function usesXaiSubscriptionSessionReplacement(model: Model<Api>): boolean {
 	return model.compat !== undefined && "requestFormat" in model.compat && model.compat.requestFormat === "xai-cli";
 }
 
+export type CacheLaneModel = Pick<Model<Api>, "provider" | "id" | "api" | "baseUrl">;
+
 /** Two models share a provider cache lane: the same deployment behind the same API and endpoint. */
-export function sameCacheLane(a: Model<Api>, b: Model<Api>): boolean {
-	return a.provider === b.provider && a.id === b.id && a.api === b.api && a.baseUrl === b.baseUrl;
+export function sameCacheLane(a: CacheLaneModel, b: CacheLaneModel): boolean {
+	return modelsAreEqual(a, b) && a.api === b.api && a.baseUrl === b.baseUrl;
 }
 
 /** The session lane's last sent provider request: its model, the context as sent, and the history it was planned from. */
@@ -293,19 +299,15 @@ export class CompactionSupport {
 	}
 
 	/** Both trigger readers use the same adapted policy as the compaction request. */
-	getHardTriggerTokens(): number | undefined {
+	getTriggerTokens() {
 		const model = this.deps.getModel();
-		const settings = this.getAdaptedSettings();
-		if (!model?.contextWindow || !settings.enabled) return undefined;
-		return hardCompactionTriggerTokens(model.contextWindow, settings, model.autoCompactionTriggerTokens);
-	}
-
-	getEarlyTriggerTokens(): number | undefined {
-		const model = this.deps.getModel();
-		const settings = this.getAdaptedSettings();
-		const percent = settings.triggerPercent ?? 0;
-		if (!model?.contextWindow || !settings.enabled || !(percent > 0 && percent < 1)) return undefined;
-		return Math.floor(model.contextWindow * percent);
+		if (!model?.contextWindow) return undefined;
+		const settings = this.getAdaptedSettings(model);
+		if (!settings.enabled) return undefined;
+		return {
+			hard: hardCompactionTriggerTokens(model.contextWindow, settings, model.autoCompactionTriggerTokens),
+			early: earlyCompactionTriggerTokens(model.contextWindow, settings),
+		};
 	}
 
 	/** Drop optional provider history before it can trigger a paid summary of the active turn. */
@@ -384,7 +386,7 @@ export class CompactionSupport {
 			await this.deps.ensureModelReady(model);
 			return undefined;
 		} catch (error) {
-			return error instanceof Error ? error.message : String(error);
+			return causeHeadline(error);
 		}
 	}
 
@@ -409,8 +411,7 @@ export class CompactionSupport {
 				readiness = await this.readinessFailure(auth.model);
 				if (!readiness) return { ...this.freezeRequestAuth(auth.model, auth), model: auth.model };
 			}
-			const isSameModel =
-				compactionModel.provider === sessionModel.provider && compactionModel.id === sessionModel.id;
+			const isSameModel = modelsAreEqual(compactionModel, sessionModel);
 			if (!isSameModel) {
 				auth = await registry.getApiKeyAndHeaders(sessionModel);
 				if (registry.canUseResolvedRequestAuth(sessionModel, auth)) {
@@ -446,107 +447,54 @@ export class CompactionSupport {
 		return setting && setting !== "auto" ? setting : undefined;
 	}
 
-	private modelRef(model: Model<Api>): string {
-		return `${model.provider}/${model.id}`;
-	}
-
-	private resolveConfiguredModel(pattern: string): { model?: Model<Api>; cause?: "unresolved" | "unauthed" } {
-		const registry = this.deps.getModelRegistry();
-		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: registry });
-		if (!resolved.model) return { cause: "unresolved" };
-		if (!registry.hasConfiguredAuth(resolved.model)) return { cause: "unauthed" };
-		return { model: resolved.model };
-	}
-
-	private selectConfiguredModel(pattern: string): { model?: Model<Api>; cause?: string } {
-		const resolved = this.resolveConfiguredModel(pattern);
-		if (!resolved.model) return { cause: resolved.cause };
-		if (this.deps.isModelExhausted(this.modelRef(resolved.model))) return { cause: "exhausted" };
-		return { model: resolved.model };
-	}
-
-	private effectiveContextWindow(model: Model<Api>): number {
-		const registered = model.contextWindow > 0 ? model.contextWindow : Number.POSITIVE_INFINITY;
-		const served = this.deps.getStoredFitnessReport(this.modelRef(model))?.capacity?.servedContextWindow;
-		return served && served > 0 ? Math.min(registered, served) : registered;
-	}
-
-	private modelWithEffectiveWindow(model: Model<Api>): Model<Api> {
-		const contextWindow = this.effectiveContextWindow(model);
-		return contextWindow === model.contextWindow ? model : { ...model, contextWindow };
-	}
-
-	private resolveDefaultModel(sessionModel: Model<Api>): Model<Api> {
-		if (usesXaiSubscriptionSessionReplacement(sessionModel)) {
-			this.lastSelectionReason = "session_replacement";
-			return sessionModel;
+	/** Explicit choices win. Automatic selection checks capacity and rejects known digest failures. */
+	resolveModel(sessionModel: Model<Api>): Model<Api> {
+		const explicit = this.getExplicitCompactionModelSetting();
+		let pattern = explicit;
+		if (!pattern) {
+			if (usesXaiSubscriptionSessionReplacement(sessionModel)) {
+				this.lastSelectionReason = "session_replacement";
+				return sessionModel;
+			}
+			const router = this.deps.getSettingsManager().getModelRouterSettings();
+			if (!router.enabled || !router.cheapModel) {
+				this.lastSelectionReason = "session_default";
+				return sessionModel;
+			}
+			pattern = router.cheapModel;
 		}
-		const router = this.deps.getSettingsManager().getModelRouterSettings();
-		if (!router.enabled || !router.cheapModel) {
-			this.lastSelectionReason = "session_default";
+		const fallback = (cause: string) => {
+			this.lastSelectionReason = `fallback:${cause}`;
+			this.deps.emitWarning(`Compaction summarizer ${this.lastSelectionReason}`);
 			return sessionModel;
-		}
-		const selected = this.selectConfiguredModel(router.cheapModel);
-		if (!selected.model) {
-			this.lastSelectionReason = `fallback:${selected.cause}`;
-			return sessionModel;
-		}
-		// Capacity is a hard constraint, independent of the fitness doctrine: a summarizer whose
-		// window cannot hold the actual span produces recall-empty checkpoints (local servers
-		// silently truncate over-window prompts instead of erroring), and the verification gate
-		// then fails deterministically.
+		};
+		const selected = resolveConfiguredModel(pattern, this.deps.getModelRegistry());
+		if (!selected.model) return fallback(selected.cause);
+		const { model } = selected;
+		const ref = `${model.provider}/${model.id}`;
+		if (this.deps.isModelExhausted(ref)) return fallback("exhausted");
+
+		if (explicit) this.lastSelectionReason = "explicit";
 		const estimatedInputTokens = this.deps.estimateSummarizationInputTokens();
-		const effectiveWindow = this.effectiveContextWindow(selected.model);
-		if (!summarizerCanIngest(this.modelWithEffectiveWindow(selected.model), estimatedInputTokens)) {
-			this.lastSelectionReason = `fallback:window_too_small(~${Math.ceil(estimatedInputTokens / 1000)}k input vs ${effectiveWindow} window)`;
-			return sessionModel;
+		const fitness = this.deps.getStoredFitnessReport(ref);
+		const measured = fitness?.capacity?.servedContextWindow;
+		if (!summarizerCanIngest(model, estimatedInputTokens, measured)) {
+			const window = getEffectiveContextWindow(model, measured);
+			const input = Math.ceil(estimatedInputTokens / 1000);
+			if (!explicit) return fallback(`window_too_small(~${input}k input vs ${window} window)`);
+			this.deps.emitWarning(
+				`Compaction summarizer (explicit setting) likely cannot ingest the current context: ~${input}k input tokens vs a ${window}-token window`,
+			);
 		}
-		const fitness = this.deps.getStoredFitnessReport(this.modelRef(selected.model));
+		if (explicit) return model;
+
 		const verdict = evaluateSurfaceFitness("compaction", fitness);
 		if (!verdict.fit) {
-			this.lastSelectionReason =
-				verdict.reason === "lane_failed"
-					? `fallback:digest_unfit(${verdict.succeeded}/${verdict.total})`
-					: "fallback:unprobed";
-			return sessionModel;
+			return fallback(
+				verdict.reason === "lane_failed" ? `digest_unfit(${verdict.succeeded}/${verdict.total})` : "unprobed",
+			);
 		}
 		this.lastSelectionReason = "router_cheap";
-		return selected.model;
-	}
-
-	private modelsAreEqual(left: Model<Api>, right: Model<Api>): boolean {
-		return left.provider === right.provider && left.id === right.id;
-	}
-
-	/**
-	 * Resolve the model used to SUMMARIZE during compaction. Selection:
-	 *   - an explicit `compaction.model` setting wins, but only if its provider is authed (else fall back);
-	 *   - `"auto"`/unset follows the model router's configured cheap model when the router is enabled;
-	 *   - otherwise the session model is used (safe default).
-	 */
-	resolveModel(sessionModel: Model<Api>): Model<Api> {
-		const explicitSetting = this.getExplicitCompactionModelSetting();
-		if (explicitSetting) {
-			const selected = this.selectConfiguredModel(explicitSetting);
-			this.lastSelectionReason = selected.model ? "explicit" : `fallback:${selected.cause}`;
-			if (!selected.model) this.deps.emitWarning(`Compaction summarizer ${this.lastSelectionReason}`);
-			// An explicit user choice is honored (Class C doctrine), but silently sending an
-			// over-window prompt yields a recall-empty summary — warn with the numbers.
-			if (selected.model) {
-				const estimatedInputTokens = this.deps.estimateSummarizationInputTokens();
-				const effectiveWindow = this.effectiveContextWindow(selected.model);
-				if (!summarizerCanIngest(this.modelWithEffectiveWindow(selected.model), estimatedInputTokens)) {
-					this.deps.emitWarning(
-						`Compaction summarizer (explicit setting) likely cannot ingest the current context: ~${Math.ceil(estimatedInputTokens / 1000)}k input tokens vs a ${effectiveWindow}-token window`,
-					);
-				}
-			}
-			return selected.model ?? sessionModel;
-		}
-		const model = this.resolveDefaultModel(sessionModel);
-		if (this.lastSelectionReason?.startsWith("fallback:")) {
-			this.deps.emitWarning(`Compaction summarizer ${this.lastSelectionReason}`);
-		}
 		return model;
 	}
 
@@ -560,13 +508,13 @@ export class CompactionSupport {
 
 		const router = this.deps.getSettingsManager().getModelRouterSettings();
 		if (router.enabled && router.cheapModel) {
-			const routerModel = this.resolveConfiguredModel(router.cheapModel).model;
-			if (routerModel && this.modelsAreEqual(routerModel, compactionModel)) {
+			const routerModel = resolveConfiguredModel(router.cheapModel, this.deps.getModelRegistry()).model;
+			if (routerModel && modelsAreEqual(routerModel, compactionModel)) {
 				return router.cheapThinking ?? "low";
 			}
 		}
 
-		return this.modelsAreEqual(compactionModel, sessionModel) ? "low" : sessionThinkingLevel;
+		return modelsAreEqual(compactionModel, sessionModel) ? "low" : sessionThinkingLevel;
 	}
 }
 

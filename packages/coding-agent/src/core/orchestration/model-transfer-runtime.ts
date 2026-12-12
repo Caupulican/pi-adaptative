@@ -1,8 +1,8 @@
 /** Commands over the durable task ledger for an exact worker-model transfer. */
 
-import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { generatedWorkerTransferAgentId } from "../delegation/worker-lane-id.ts";
 import { withFileLock } from "../util/atomic-file.ts";
 import {
@@ -12,7 +12,6 @@ import {
 	type OrchestrationEvent,
 	toJsonObject,
 } from "./contracts.ts";
-import { dispatchForStorage } from "./dispatch-storage.ts";
 import {
 	type ModelTransferInput,
 	type ModelTransferRecord,
@@ -20,7 +19,7 @@ import {
 	modelTransferIsPending,
 } from "./model-transfer.ts";
 import { pendingModelTransfers, retainedModelTransferCommand } from "./model-transfer-pending-index.ts";
-import { dispatchFromValue } from "./task-runtime-codecs.ts";
+import { prepareDispatch } from "./task-runtime-codecs.ts";
 import { type AttemptRuntimeState, DurableTaskRuntimeError, type TaskRuntimeProjection } from "./task-runtime-state.ts";
 import { assertWorkerReceiptAdmission } from "./worker-receipt-origin.ts";
 
@@ -32,24 +31,26 @@ interface ModelTransferPort {
 	commit(event: AppendOrchestrationEventInput, assertAdmission?: () => void): void;
 }
 
-function commandIdentity(sourceAttemptId: string, commandId: string): string {
-	return createHash("sha256")
-		.update(JSON.stringify([sourceAttemptId, commandId]))
-		.digest("hex");
+function commandIdentity(ownerId: string, commandId: string): string {
+	return sha256Json([ownerId, commandId]);
 }
 
-function eventKey(stage: "successor" | "settled", sourceAttemptId: string, commandId: string): string {
-	return `model-transfer-${stage}:${commandIdentity(sourceAttemptId, commandId)}`;
-}
-
-function requestKey(agentId: string, commandId: string): string {
-	return `model-transfer-requested:${commandIdentity(agentId, commandId)}`;
+// The original agent owns request replay. Later events belong to the exact source attempt.
+function eventKey(stage: "requested" | "successor" | "settled", ownerId: string, commandId: string): string {
+	return `model-transfer-${stage}:${commandIdentity(ownerId, commandId)}`;
 }
 
 function requireAttempt(state: TaskRuntimeProjection, attemptId: string): AttemptRuntimeState {
 	const attempt = state.attempts[attemptId];
 	if (!attempt) throw new DurableTaskRuntimeError(`Unknown model transfer attempt '${attemptId}'.`);
 	return attempt;
+}
+
+function requireTransfer(state: TaskRuntimeProjection, taskId: string, sourceAttemptId: string, commandId: string) {
+	const transfer = modelTransferByCommand(requireAttempt(state, sourceAttemptId), commandId);
+	if (!transfer || transfer.taskId !== taskId || transfer.sourceAttemptId !== sourceAttemptId)
+		throw new DurableTaskRuntimeError("Model transfer command is unavailable.");
+	return transfer;
 }
 
 export class ModelTransferRuntime {
@@ -69,15 +70,14 @@ export class ModelTransferRuntime {
 				prior.targetModelRef !== input.targetModelRef
 			)
 				throw new DurableTaskRuntimeError("Model transfer request conflicts with the retained command.");
-			return structuredClone(prior);
+			return prior;
 		}
-		this.port.read();
 		const identity = commandIdentity(input.sourceAttemptId, input.commandId);
 		this.port.commit({
 			type: "model_transfer.requested",
 			aggregateId: input.taskId,
 			actor: "runtime",
-			idempotencyKey: requestKey(input.sourceAgentId, input.commandId),
+			idempotencyKey: eventKey("requested", input.sourceAgentId, input.commandId),
 			payload: toJsonObject({
 				commandId: input.commandId,
 				sourceAgentId: input.sourceAgentId,
@@ -89,13 +89,11 @@ export class ModelTransferRuntime {
 				status: "requested",
 			}),
 		});
-		return structuredClone(
-			modelTransferByCommand(requireAttempt(this.port.read(), input.sourceAttemptId), input.commandId)!,
-		);
+		return structuredClone(requireTransfer(this.port.read(), input.taskId, input.sourceAttemptId, input.commandId));
 	}
 
 	findSourceCommand(agentId: string, commandId: string): ModelTransferRecord | undefined {
-		const event = this.port.findIdempotentEvent(requestKey(agentId, commandId));
+		const event = this.port.findIdempotentEvent(eventKey("requested", agentId, commandId));
 		const state = this.port.read();
 		if (event) {
 			const sourceId = event.payload.sourceAttemptId;
@@ -116,7 +114,7 @@ export class ModelTransferRuntime {
 
 	/** Serialize checkout changes and task admission across controllers recovering the same attempt. */
 	withEffectsLock(sourceAttemptId: string, effect: () => Promise<void>): Promise<void> {
-		const key = createHash("sha256").update(sourceAttemptId).digest("hex");
+		const key = sha256Hex(sourceAttemptId);
 		return withFileLock(join(this.port.effectLockDirectory, `model-transfer-${key}`), effect);
 	}
 
@@ -132,11 +130,10 @@ export class ModelTransferRuntime {
 		dispatch: OrchestrationDispatchRequest,
 	): AttemptRuntimeState {
 		const state = this.port.read();
-		const transfer = modelTransferByCommand(requireAttempt(state, sourceAttemptId), commandId);
-		if (!transfer || transfer.taskId !== taskId || transfer.status === "refused")
+		const transfer = requireTransfer(state, taskId, sourceAttemptId, commandId);
+		if (transfer.status === "refused")
 			throw new DurableTaskRuntimeError("Model transfer is unavailable for successor admission.");
-		const stored = dispatchForStorage(dispatch);
-		const normalized = dispatchFromValue(stored, "model transfer dispatch");
+		const { normalized, payload } = prepareDispatch(dispatch, "model transfer dispatch");
 		if (transfer.status !== "requested") {
 			const successor = requireAttempt(state, transfer.successorAttemptId);
 			if (!isDeepStrictEqual(successor.dispatch, normalized))
@@ -152,7 +149,7 @@ export class ModelTransferRuntime {
 				payload: toJsonObject({
 					sourceAttemptId,
 					commandId,
-					dispatch: { ...normalized, instructions: stored.instructions },
+					dispatch: payload,
 				}),
 			},
 			() => assertWorkerReceiptAdmission(dispatch.receiptOrigin),
@@ -189,10 +186,7 @@ export class ModelTransferRuntime {
 		status: "completed" | "refused",
 		reasonCode?: string,
 	): ModelTransferRecord {
-		const state = this.port.read();
-		const transfer = modelTransferByCommand(requireAttempt(state, sourceAttemptId), commandId);
-		if (!transfer || transfer.taskId !== taskId)
-			throw new DurableTaskRuntimeError("Model transfer command is unavailable.");
+		const transfer = requireTransfer(this.port.read(), taskId, sourceAttemptId, commandId);
 		if (!modelTransferIsPending(transfer)) {
 			if (transfer.status !== status || transfer.reasonCode !== reasonCode)
 				throw new DurableTaskRuntimeError("Model transfer already has a different disposition.");
@@ -210,6 +204,6 @@ export class ModelTransferRuntime {
 				...(reasonCode === undefined ? {} : { reasonCode }),
 			}),
 		});
-		return structuredClone(modelTransferByCommand(requireAttempt(this.port.read(), sourceAttemptId), commandId)!);
+		return structuredClone(requireTransfer(this.port.read(), taskId, sourceAttemptId, commandId));
 	}
 }

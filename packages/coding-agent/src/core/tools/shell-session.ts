@@ -43,12 +43,12 @@ import {
 	buildPowerShellEnvironmentPrelude,
 	buildPowerShellWire,
 	createPowerShellHostEnvironment,
+	MAX_STARTUP_DIAGNOSTIC_BYTES,
 	POWERSHELL_ARGS,
 	POWERSHELL_BOOTSTRAP,
 	POWERSHELL_ENV_ACK_LABEL,
-	POWERSHELL_SESSION_READY_MARKER,
-	POWERSHELL_SESSION_STDERR_READY_MARKER,
 	POWERSHELL_STDERR_BARRIER_LABEL,
+	PowerShellReadiness,
 } from "../../utils/powershell-session-protocol.ts";
 import {
 	awaitOwnedProcessDescendants,
@@ -71,6 +71,7 @@ import {
 import { parseShellSentinel, SENTINEL_BYTE } from "../../utils/shell-sentinel-parser.ts";
 import { claimCliPowerShellWarmStart } from "./early-powershell-session.ts";
 import { PersistentProcessCoordinator } from "./persistent-process-coordinator.ts";
+import { appendShellBytes, emitShellPrefix } from "./shell-output-decoder.ts";
 
 export {
 	buildPowerShellWire,
@@ -79,10 +80,7 @@ export {
 } from "../../utils/powershell-session-protocol.ts";
 export { ShellExportLedger } from "../../utils/shell.ts";
 
-const MAX_STARTUP_DIAGNOSTIC_BYTES = 16 * 1024;
 const BASH_SESSION_RELAY_READY_PREFIX = Buffer.from("\x1ePI_BASH_RELAY:", "latin1");
-const POWERSHELL_SESSION_READY_BYTES = Buffer.from(POWERSHELL_SESSION_READY_MARKER, "latin1");
-const POWERSHELL_SESSION_STDERR_READY_BYTES = Buffer.from(POWERSHELL_SESSION_STDERR_READY_MARKER, "latin1");
 
 export interface ShellSessionExecOptions {
 	onData: (data: Buffer) => void;
@@ -299,21 +297,26 @@ export class PersistentShellSession {
 		return this.coordinator.runSerialized(() => this.execNow(command, cwd, options));
 	}
 
+	private prepareEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+		const resolved = this.kind === "powershell" ? createPowerShellHostEnvironment(env) : env;
+		assertNoNulInEnv(resolved);
+		// Bash reads its environment at spawn, while PowerShell reconciles a running session in place.
+		if (
+			this.kind !== "powershell" &&
+			this.coordinator.child &&
+			this.childEnv &&
+			!shallowEnvEquals(this.childEnv, resolved)
+		)
+			this.killChild();
+		return resolved;
+	}
+
 	/** Start and validate the long-lived shell before the first user command. Idempotent per session. */
 	prewarm(cwd: string, env: NodeJS.ProcessEnv = getShellEnv()): Promise<void> {
 		return this.coordinator.runSerialized(async () => {
 			if (this.disposed) throw new Error(`Shell session "${this.key}" is disposed`);
 			if (cwd.includes("\0")) throw new Error("Shell command cannot contain NUL bytes.");
-			const resolvedEnv = this.kind === "powershell" ? createPowerShellHostEnvironment(env) : env;
-			assertNoNulInEnv(resolvedEnv);
-			if (
-				this.kind !== "powershell" &&
-				this.coordinator.child &&
-				this.childEnv &&
-				!shallowEnvEquals(this.childEnv, resolvedEnv)
-			) {
-				this.killChild();
-			}
+			const resolvedEnv = this.prepareEnvironment(env);
 			if (!this.coordinator.child) await this.spawnChild(cwd, resolvedEnv);
 			if (
 				this.kind === "powershell" &&
@@ -352,19 +355,7 @@ export class PersistentShellSession {
 		if (signal?.aborted) throw new Error("aborted");
 		if (command.includes("\0") || cwd.includes("\0")) throw new Error("Shell command cannot contain NUL bytes.");
 
-		const requestedEnv = env ?? getShellEnv();
-		const resolvedEnv = this.kind === "powershell" ? createPowerShellHostEnvironment(requestedEnv) : requestedEnv;
-		assertNoNulInEnv(resolvedEnv);
-		// The environment is spawn-time shell config: an env that differs from the running
-		// session's (e.g. a spawn hook rewriting it per command) requires a fresh shell.
-		if (
-			this.kind !== "powershell" &&
-			this.coordinator.child &&
-			this.childEnv &&
-			!shallowEnvEquals(this.childEnv, resolvedEnv)
-		) {
-			this.killChild();
-		}
+		const resolvedEnv = this.prepareEnvironment(env ?? getShellEnv());
 
 		// Unpinned calls retain shell-local cd. A task pin restores its directory under the same
 		// serialization as command execution, without resetting the process or its environment.
@@ -433,10 +424,7 @@ export class PersistentShellSession {
 					silenceMs !== undefined && silenceMs > 0
 						? createSilenceWatchdog({
 								silenceMs,
-								onSilence: () => {
-									this.killChild();
-									settle(() => reject(new Error(`silence:${silenceMs / 1000}`)));
-								},
+								onSilence: () => fail(new Error(`silence:${silenceMs / 1000}`)),
 							})
 						: undefined;
 
@@ -451,21 +439,15 @@ export class PersistentShellSession {
 					finish();
 				};
 
-				const onAbort = () => {
+				const rejectExecution = (error: unknown) =>
+					settle(() => reject(error instanceof Error ? error : new Error(String(error))));
+				const fail = (error: Error) => {
+					if (settled) return;
 					this.killChild();
-					settle(() => reject(new Error("aborted")));
+					rejectExecution(error);
 				};
+				const onAbort = () => fail(new Error("aborted"));
 
-				const emitStdoutPending = (upTo: number) => {
-					if (upTo <= 0) return;
-					onData(stdoutPending.subarray(0, upTo));
-					stdoutPending = stdoutPending.subarray(upTo);
-				};
-				const emitStderrPending = (upTo: number) => {
-					if (upTo <= 0) return;
-					onData(stderrPending.subarray(0, upTo));
-					stderrPending = stderrPending.subarray(upTo);
-				};
 				let tracking = false;
 				const resolveWhenComplete = () => {
 					const exitCode = commandExitCode;
@@ -479,7 +461,7 @@ export class PersistentShellSession {
 							await awaitOwnedProcessDescendants(child.pid, cwd, trackAbort.signal, this.bashInfrastructurePids);
 						}
 					} catch (error) {
-						if (!settled) settle(() => reject(error instanceof Error ? error : new Error(String(error))));
+						rejectExecution(error);
 						return;
 					}
 					if (settled) return;
@@ -555,6 +537,14 @@ export class PersistentShellSession {
 					return 0;
 				};
 
+				const consumeStderrMarker = (marker: Buffer): boolean => {
+					const index = stderrPending.indexOf(marker);
+					if (index === -1) return false;
+					stderrPending = emitShellPrefix(stderrPending, onData, index);
+					stderrPending = stderrPending.subarray(marker.length);
+					return true;
+				};
+
 				this.activeExec = {
 					onStdout: (data) => {
 						silenceWatchdog?.touch();
@@ -562,7 +552,7 @@ export class PersistentShellSession {
 							onData(data);
 							return;
 						}
-						stdoutPending = stdoutPending.length === 0 ? data : Buffer.concat([stdoutPending, data]);
+						stdoutPending = appendShellBytes(stdoutPending, data);
 						while (commandExitCode === undefined) {
 							const prefixIndex = stdoutPending.indexOf(sentinelPrefix);
 							if (prefixIndex === -1) break;
@@ -573,7 +563,7 @@ export class PersistentShellSession {
 								sentinelPrefix,
 							);
 							if (!parsed) break;
-							emitStdoutPending(prefixIndex);
+							stdoutPending = emitShellPrefix(stdoutPending, onData, prefixIndex);
 							stdoutPending = stdoutPending.subarray(parsed.closeIndex - prefixIndex + 1);
 							if (parsed.isPre || parsed.resyncOnly) {
 								if (parsed.isPre && emitPreSnapshot && !preSnapshotSeen) {
@@ -582,7 +572,7 @@ export class PersistentShellSession {
 								}
 								continue;
 							}
-							emitStdoutPending(stdoutPending.length);
+							stdoutPending = emitShellPrefix(stdoutPending, onData);
 							commandExitCode = parsed.exitCode;
 							commandCwd = parsed.cwd;
 							commandExports = parsed.exports;
@@ -593,7 +583,7 @@ export class PersistentShellSession {
 							return;
 						}
 						// Stream promptly but retain any tail that could be a split sentinel.
-						emitStdoutPending(stdoutPending.length - sentinelHoldback());
+						stdoutPending = emitShellPrefix(stdoutPending, onData, stdoutPending.length - sentinelHoldback());
 					},
 					onStderr: (data) => {
 						silenceWatchdog?.touch();
@@ -601,50 +591,37 @@ export class PersistentShellSession {
 							onData(data);
 							return;
 						}
-						stderrPending = stderrPending.length === 0 ? data : Buffer.concat([stderrPending, data]);
-						if (envAckMarker && !envAckSeen) {
-							const ackIndex = stderrPending.indexOf(envAckMarker);
-							if (ackIndex !== -1) {
-								emitStderrPending(ackIndex);
-								stderrPending = stderrPending.subarray(envAckMarker.length);
-								envAckSeen = true;
-							}
-						}
-						const barrierIndex = stderrPending.indexOf(stderrBarrier);
-						if (barrierIndex !== -1) {
-							emitStderrPending(barrierIndex);
-							stderrPending = stderrPending.subarray(stderrBarrier.length);
-							emitStderrPending(stderrPending.length);
+						stderrPending = appendShellBytes(stderrPending, data);
+						if (envAckMarker && !envAckSeen) envAckSeen = consumeStderrMarker(envAckMarker);
+						if (consumeStderrMarker(stderrBarrier)) {
+							stderrPending = emitShellPrefix(stderrPending, onData);
 							stderrBarrierSeen = true;
 							resolveWhenComplete();
 							return;
 						}
 						// Preserve enough bytes to recognize an env-ack or barrier split across chunks.
 						const holdback = Math.max(stderrBarrier.length, envAckMarker?.length ?? 0) - 1;
-						emitStderrPending(stderrPending.length - holdback);
+						stderrPending = emitShellPrefix(stderrPending, onData, stderrPending.length - holdback);
 					},
 					onChildClose: (code) => {
 						// The command terminated the shell itself (e.g. `exit 3`) or the shell
 						// crashed. Settlement follows the shell's exit, not stdio close: a grandchild
 						// holding inherited pipes must not block it. The group still ends with the shell.
-						emitStdoutPending(stdoutPending.length);
-						emitStderrPending(stderrPending.length);
+						stdoutPending = emitShellPrefix(stdoutPending, onData);
+						stderrPending = emitShellPrefix(stderrPending, onData);
 						if (settled) return;
 						void (async () => {
 							try {
 								if (this.kind !== "powershell") await reapOwnedProcessGroup(child, cwd);
 							} catch (error) {
-								if (!settled) settle(() => reject(error instanceof Error ? error : new Error(String(error))));
+								rejectExecution(error);
 								return;
 							}
 							if (settled) return;
 							settle(() => resolve({ exitCode: code, initialCwd, shellExited: true }));
 						})();
 					},
-					fail: (error) => {
-						this.killChild();
-						settle(() => reject(error));
-					},
+					fail,
 				};
 
 				if (signal) {
@@ -655,17 +632,12 @@ export class PersistentShellSession {
 					}
 				}
 				if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
-					timeoutTimer = setTimeout(() => {
-						this.killChild();
-						settle(() => reject(new Error(`timeout:${timeoutSeconds}`)));
-					}, timeoutSeconds * 1000);
+					timeoutTimer = setTimeout(() => fail(new Error(`timeout:${timeoutSeconds}`)), timeoutSeconds * 1000);
 					timeoutTimer.unref();
 				}
 
 				child.stdin?.write(wire, (error) => {
-					if (!error) return;
-					this.killChild();
-					settle(() => reject(new Error(`Failed to write to ${this.kind} session: ${error.message}`)));
+					if (error) fail(new Error(`Failed to write to ${this.kind} session: ${error.message}`));
 				});
 			});
 		} finally {
@@ -713,8 +685,9 @@ export class PersistentShellSession {
 				return text ? `: ${text}` : "";
 			};
 			const rejectStartup = (error: Error): void => {
-				this.coordinator.kill();
-				this.resetChildState();
+				// A late bootstrap write callback no longer owns this session's child.
+				if (startupSettled) return;
+				this.killChild();
 				settleStartup(() => reject(error));
 			};
 			const onStderr = (data: Buffer): void => {
@@ -762,8 +735,6 @@ export class PersistentShellSession {
 				return;
 			}
 			timeoutTimer = setTimeout(() => {
-				this.coordinator.kill();
-				this.resetChildState();
 				rejectStartup(
 					new Error(`Bash output relay startup timed out after ${this.startupTimeoutMs}ms${diagnostic()}`),
 				);
@@ -805,10 +776,7 @@ export class PersistentShellSession {
 	private spawnPowerShellCandidate(shell: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
 		return new Promise<void>((resolve, reject) => {
 			let startupSettled = false;
-			let startupStdout: Buffer = Buffer.alloc(0);
-			let startupStderr: Buffer = Buffer.alloc(0);
-			let stdoutReady = false;
-			let stderrReady = false;
+			const readiness = new PowerShellReadiness();
 			let timeoutTimer: NodeJS.Timeout | undefined;
 
 			const settleStartup = (finish: () => void): void => {
@@ -818,18 +786,9 @@ export class PersistentShellSession {
 				if (this.rejectStartup === rejectStartup) this.rejectStartup = null;
 				finish();
 			};
-			const startupDiagnostic = (): string => {
-				const combined = Buffer.concat([startupStdout, startupStderr]).toString("utf8").trim();
-				return combined ? `: ${combined}` : "";
-			};
 			const rejectStartup = (error: Error): void => {
 				settleStartup(() => reject(error));
 			};
-			const resolveWhenReady = (): void => {
-				if (!stdoutReady || !stderrReady) return;
-				settleStartup(resolve);
-			};
-
 			let child: ChildProcess;
 			try {
 				child = this.spawnOwnedShell(shell, [...POWERSHELL_ARGS, POWERSHELL_BOOTSTRAP], cwd, env);
@@ -846,43 +805,34 @@ export class PersistentShellSession {
 						this.activeExec?.onStdout(data);
 						return;
 					}
-					startupStdout =
-						startupStdout.length === 0
-							? data
-							: Buffer.concat([startupStdout, data]).subarray(-MAX_STARTUP_DIAGNOSTIC_BYTES);
-					stdoutReady ||= startupStdout.indexOf(POWERSHELL_SESSION_READY_BYTES) !== -1;
-					resolveWhenReady();
+					if (readiness.accept("stdout", data)) settleStartup(resolve);
 				},
 				onStderr: (data) => {
 					if (startupSettled) {
 						this.activeExec?.onStderr(data);
 						return;
 					}
-					startupStderr =
-						startupStderr.length === 0
-							? data
-							: Buffer.concat([startupStderr, data]).subarray(-MAX_STARTUP_DIAGNOSTIC_BYTES);
-					stderrReady ||= startupStderr.indexOf(POWERSHELL_SESSION_STDERR_READY_BYTES) !== -1;
-					resolveWhenReady();
+					if (readiness.accept("stderr", data)) settleStartup(resolve);
 				},
 				onError: (error) => {
 					this.resetChildState();
-					if (!startupSettled) rejectStartup(new Error(`${error.message}${startupDiagnostic()}`));
+					if (!startupSettled) rejectStartup(new Error(`${error.message}${readiness.diagnostic()}`));
 					else this.activeExec?.fail(error);
 				},
 				onClose: (code) => {
 					this.resetChildState();
 					if (!startupSettled) {
-						rejectStartup(new Error(`exited with code ${code ?? "null"} before readiness${startupDiagnostic()}`));
+						rejectStartup(
+							new Error(`exited with code ${code ?? "null"} before readiness${readiness.diagnostic()}`),
+						);
 					} else {
 						this.activeExec?.onChildClose(code);
 					}
 				},
 			});
 			timeoutTimer = setTimeout(() => {
-				this.coordinator.kill();
-				this.resetChildState();
-				rejectStartup(new Error(`startup timed out after ${this.startupTimeoutMs}ms${startupDiagnostic()}`));
+				this.killChild();
+				rejectStartup(new Error(`startup timed out after ${this.startupTimeoutMs}ms${readiness.diagnostic()}`));
 			}, this.startupTimeoutMs);
 			timeoutTimer.unref();
 		});

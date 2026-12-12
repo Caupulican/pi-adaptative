@@ -28,14 +28,12 @@ import type {
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import { digest } from "./channel-journal.ts";
 import { plainLine } from "./channel-message.ts";
 import {
 	type ApiOutcome,
 	assertChannelSendAuthorized,
-	type Backoff,
-	backoffDelay,
 	ChannelSendError,
 	ChannelTransport,
 	type ConnectionReport,
@@ -82,7 +80,6 @@ const REFRESH_TOKEN_SHAPE = /^1\/\/[A-Za-z0-9_-]{40,512}$/;
 const ACCESS_TOKEN_SHAPE = /^[A-Za-z0-9._~+/-]{20,4096}=*$/;
 const GMAIL_ID = /^[A-Za-z0-9]{1,64}$/;
 const HISTORY_ID = /^(?:0|[1-9]\d{0,19})$/;
-const ACCOUNT_DIGEST = /^[0-9a-f]{64}$/;
 const PAGE_TOKEN = /^[A-Za-z0-9_-]{1,512}$/;
 const ATTACHMENT_ID = /^[A-Za-z0-9_-]{1,1024}$/;
 /** An addr-spec with a dot-atom local part and a host name: what is read from `From` and written to `To`. */
@@ -107,9 +104,6 @@ const MAX_MAIL_REFUSALS = 3;
 const RETRIED_STATUSES = new Set([401, 403, 404, 408, 429]);
 const GAP_WARNING =
 	"Gmail no longer keeps the mailbox history from Pi's last read position; mail that arrived since then was not read. Reading goes on from now.";
-
-const TRANSIENT_BACKOFF: Backoff = { baseMs: 1000, maxMs: 5 * 60_000 };
-const CREDENTIALS_BACKOFF: Backoff = { baseMs: 60_000, maxMs: 30 * 60_000 };
 
 /** Google's reasons for a 403: compared only, never shown. */
 const RATE_LIMIT_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded", "RATE_LIMIT_EXCEEDED"]);
@@ -635,6 +629,9 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 				`the ${label} file ${path} does not hold exactly {"client_id", "client_secret", "refresh_token"} of a Google OAuth client`,
 			);
 		this.credentials = { clientId: client_id, clientSecret: client_secret, refreshToken: refresh_token };
+		// A replacement file can name a different mailbox.
+		this.access = undefined;
+		this.mailbox = undefined;
 	}
 
 	/** A usable access token: the one held until shortly before it expires, else a new one (one request at a time). */
@@ -730,34 +727,18 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 		reports: ConnectionReport,
 		signal: AbortSignal,
 	): Promise<void> {
-		let rejections = 0;
 		let handlerFailures = 0;
-		let reloadCredentials = false;
 		while (!signal.aborted) {
-			if (reloadCredentials) {
-				try {
-					this.readSecrets();
-					this.access = undefined;
-					// The file may name another mailbox: its address and read position are read again.
-					this.mailbox = undefined;
-					reloadCredentials = false;
-				} catch (error) {
-					reports.suspend(error instanceof Error ? error.message : CREDENTIALS_REJECTED_REASON);
-					await pause(this.timers, backoffDelay(CREDENTIALS_BACKOFF, ++rejections), signal);
-					continue;
-				}
-			}
 			const end = await this.pass(onInbound, signal);
 			if (end.kind === "stopped") return;
 			if (end.kind === "done" || end.kind === "more" || end.kind === "handler") {
-				rejections = 0;
 				reports.connected();
 				if (end.kind === "handler") {
 					harnessLog.warn("channels", "a mail was not taken; reading repeats it", {
 						channel: GMAIL_CHANNEL,
 						failures: handlerFailures + 1,
 					});
-					await pause(this.timers, backoffDelay(TRANSIENT_BACKOFF, ++handlerFailures), signal);
+					await reports.backoff(++handlerFailures);
 					continue;
 				}
 				handlerFailures = 0;
@@ -769,12 +750,10 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 				continue;
 			}
 			if (end.kind === "credentials" || end.kind === "suspend") {
-				reports.suspend(end.kind === "credentials" ? CREDENTIALS_REJECTED_REASON : end.reason);
-				reloadCredentials = true;
-				await pause(this.timers, backoffDelay(CREDENTIALS_BACKOFF, ++rejections), signal);
+				await reports.reloadSecrets(CREDENTIALS_REJECTED_REASON, end.kind === "suspend" ? end.reason : undefined);
 				continue;
 			}
-			await pause(this.timers, backoffDelay(TRANSIENT_BACKOFF, reports.failed(end.reason)), signal);
+			await reports.failed(end.reason);
 		}
 	}
 
@@ -844,12 +823,7 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 		}
 		const saved = isPlainRecord(parsed) ? parsed : {};
 		const { account: owner, historyId } = saved;
-		if (
-			typeof owner !== "string" ||
-			!ACCOUNT_DIGEST.test(owner) ||
-			typeof historyId !== "string" ||
-			!HISTORY_ID.test(historyId)
-		) {
+		if (!isSha256Hex(owner) || typeof historyId !== "string" || !HISTORY_ID.test(historyId)) {
 			this.warnOnce("cursor", "Pi's Gmail read position could not be read; reading starts from now.");
 			return undefined;
 		}

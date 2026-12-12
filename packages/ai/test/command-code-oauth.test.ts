@@ -146,6 +146,10 @@ describe("Command Code OAuth parity", () => {
 				body: "x".repeat(10_001),
 			});
 			expect(oversized.status).toBe(413);
+			expect(oversized.headers.get("connection")).toBe("close");
+			expect(oversized.headers.get("content-type")).toBe("application/json");
+			expect(oversized.headers.get("access-control-allow-origin")).toBe("http://localhost:3000");
+			expect(await oversized.json()).toEqual({ success: false, error: "Payload too large" });
 
 			const form = new URLSearchParams({
 				apiKey: "cc-browser-key",
@@ -237,6 +241,7 @@ describe("Command Code OAuth parity", () => {
 		try {
 			await slow.accepted;
 			const closing = callback.close();
+			expect(callback.close()).toBe(closing);
 			slow.request.end(`apiKey=late-browser-key&state=${state}&userId=late&userName=Late&keyName=late-key`);
 			const response = await slow.response;
 			expect(response).toEqual({ status: 503 });

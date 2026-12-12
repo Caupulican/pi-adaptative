@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
 import { parseWorkerHostEventRecord, type WorkerHostEventRecord } from "../../kernel/host-event-stamp.ts";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH, MAX_WORKER_AUTHORITY_PATH_LENGTH } from "../orchestration/contracts.ts";
+import { hasOnlyKeys, isCanonicalIsoTimestamp, isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 
 export const MAX_HOST_EVENT_SOURCES = 32;
 export const MAX_HOST_EVENTS = 256;
@@ -47,6 +48,14 @@ export interface CiAttemptIdentity {
 	readonly runId: number;
 	readonly runAttempt: number;
 	readonly runNumber: number;
+}
+
+/** Run IDs identify occurrences. Workflow run numbers and attempts order them. */
+export function compareCiAttempts(
+	left: Pick<CiAttemptIdentity, "runNumber" | "runAttempt">,
+	right: Pick<CiAttemptIdentity, "runNumber" | "runAttempt">,
+): number {
+	return left.runNumber - right.runNumber || left.runAttempt - right.runAttempt;
 }
 
 export interface CiAttemptTerminalEvent {
@@ -128,9 +137,12 @@ export function isCiAttemptEvent(event: HostEventPayload): event is CiAttemptTer
 	return event.kind === "ci-attempt-terminal";
 }
 
-interface HostEventPosition {
+export interface HostEventSourceIdentity {
 	readonly sourceId: string;
 	readonly sourceEpoch: string;
+}
+
+interface HostEventPosition extends HostEventSourceIdentity {
 	readonly sourceSequence: number;
 }
 
@@ -149,9 +161,7 @@ export function isCiEnvelope(envelope: HostEventEnvelope): envelope is CiHostEve
 	return isCiAttemptEvent(envelope.event);
 }
 
-export interface HostEventSourceRegistration {
-	readonly sourceId: string;
-	readonly sourceEpoch: string;
+export interface HostEventSourceRegistration extends HostEventSourceIdentity {
 	readonly scopeVersion: number;
 	readonly subjects: readonly CiSubject[];
 	/** Current root checkout applicability, distinct from historical task subjects. */
@@ -165,9 +175,7 @@ export interface HostEventSourceRegistration {
 	readonly storeIdentity?: string;
 }
 
-export interface HostEventCatchUp {
-	readonly sourceId: string;
-	readonly sourceEpoch: string;
+export interface HostEventCatchUp extends HostEventSourceIdentity {
 	readonly scopeVersion: number;
 	readonly generation: number;
 }
@@ -317,9 +325,7 @@ export function parseHostEventSequenceRanges(value: unknown): HostEventSequenceR
 }
 
 /** The source guarantees retired positions can never be replayed under a new sequence. */
-export interface HostEventReplayHorizon {
-	readonly sourceId: string;
-	readonly sourceEpoch: string;
+export interface HostEventReplayHorizon extends HostEventSourceIdentity {
 	readonly throughSequence: number;
 }
 
@@ -328,9 +334,7 @@ export const HOST_EVENT_SOURCE_END_REASONS = ["journal_replaced"] as const;
 export type HostEventSourceEndReason = (typeof HOST_EVENT_SOURCE_END_REASONS)[number];
 
 /** A source no later registration may extend: its unreceived history is gone, not paused. */
-export interface HostEventSourceEnd {
-	readonly sourceId: string;
-	readonly sourceEpoch: string;
+export interface HostEventSourceEnd extends HostEventSourceIdentity {
 	readonly reason: HostEventSourceEndReason;
 }
 
@@ -352,11 +356,8 @@ export function isHostEventReplayGapReason(value: unknown): value is HostEventRe
 	return HOST_EVENT_REPLAY_GAP_REASONS.some((reason) => reason === value);
 }
 
-export interface HostEventReceipt {
+export interface HostEventReceipt extends HostEventPosition {
 	readonly consumerId: string;
-	readonly sourceId: string;
-	readonly sourceEpoch: string;
-	readonly sourceSequence: number;
 	readonly eventId: string;
 	readonly payloadDigest: string;
 	readonly canonicalReceiptId: string;
@@ -448,12 +449,9 @@ export class HostEventError extends Error {
 }
 
 export function hostEventRecord(value: unknown, fields: readonly string[], label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value))
-		throw new HostEventError("invalid", `${label} must be an object.`);
-	const record = value as Record<string, unknown>;
-	if (Object.keys(record).some((field) => !fields.includes(field)))
-		throw new HostEventError("invalid", `${label} contains an unknown field.`);
-	return record;
+	if (!isRecordObject(value)) throw new HostEventError("invalid", `${label} must be an object.`);
+	if (!hasOnlyKeys(value, fields)) throw new HostEventError("invalid", `${label} contains an unknown field.`);
+	return value;
 }
 
 export function hostEventString(
@@ -472,11 +470,11 @@ export function hostEventString(
 	return value;
 }
 
-function sourceIdentifier(value: unknown): string {
-	const id = hostEventString(value, "sourceId");
-	if (Object.hasOwn(Object.prototype, id))
+function sourceIdentity(entry: Record<string, unknown>): HostEventSourceIdentity {
+	const sourceId = hostEventString(entry.sourceId, "sourceId");
+	if (Object.hasOwn(Object.prototype, sourceId))
 		throw new HostEventError("invalid", "Source identity conflicts with record storage.");
-	return id;
+	return { sourceId, sourceEpoch: hostEventString(entry.sourceEpoch, "sourceEpoch") };
 }
 
 export function hostEventInteger(value: unknown, label: string, minimum = 1): number {
@@ -493,18 +491,17 @@ export function hostEventArray<T>(value: unknown, maximum: number, parse: (entry
 
 export function hostEventDigest(value: unknown, label: string): string {
 	const digest = hostEventString(value, label, 64);
-	if (!/^[a-f0-9]{64}$/.test(digest)) throw new HostEventError("invalid", `${label} must be SHA-256.`);
+	if (!isSha256Hex(digest)) throw new HostEventError("invalid", `${label} must be SHA-256.`);
 	return digest;
 }
 
 export function hostEventHash(domain: string, value: unknown): string {
-	return createHash("sha256").update(domain).update("\0").update(JSON.stringify(value)).digest("hex");
+	return domainSha256(domain, JSON.stringify(value));
 }
 
 export function hostEventDate(value: unknown, label: string): string {
 	const date = hostEventString(value, label, 32);
-	if (!Number.isFinite(Date.parse(date)) || new Date(date).toISOString() !== date)
-		throw new HostEventError("invalid", `${label} must be canonical ISO time.`);
+	if (!isCanonicalIsoTimestamp(date)) throw new HostEventError("invalid", `${label} must be canonical ISO time.`);
 	return date;
 }
 
@@ -537,8 +534,13 @@ export function parseCiSubject(value: unknown): CiSubject {
 	};
 }
 
-export function ciSubjectKey(subject: CiSubject): string {
+export function ciSubjectKey(input: CiSubject | CiAttemptTerminalEvent): string {
+	const subject = "identity" in input ? ciEventSubject(input) : input;
 	return hostEventHash("pi-ci-subject-v1", [subject.host, subject.repositoryId, subject.workflowId, subject.headSha]);
+}
+
+export function sameCiSubjects(left: readonly CiSubject[], right: readonly CiSubject[]): boolean {
+	return JSON.stringify(left.map(ciSubjectKey).sort()) === JSON.stringify(right.map(ciSubjectKey).sort());
 }
 
 /** One workflow thread spans revisions; every delivery still checks its exact subject SHA. */
@@ -577,9 +579,27 @@ export function ciAttemptEventId(identity: CiAttemptIdentity): string {
 	return `ci-${hostEventHash("pi-ci-attempt-v1", [identity.host, identity.repositoryId, identity.workflowId, identity.runId, identity.runAttempt])}`;
 }
 
-export function createCiAttemptTerminalEvent(
+function assertEventUrl(value: string, host: string, label: string): void {
+	const url = URL.parse(value);
+	if (url?.protocol !== "https:" || url.hostname !== host || url.username || url.password)
+		throw new HostEventError("invalid", `${label} URL does not belong to its host.`);
+}
+
+function verifiedPayload<T extends HostEventPayload>(entry: Record<string, unknown>, event: T, label: string): T {
+	if (entry.eventId !== event.eventId || entry.payloadDigest !== event.payloadDigest)
+		throw new HostEventError(
+			"identity_conflict",
+			`${label} event identity or payload digest differs from canonical content.`,
+		);
+	return event;
+}
+
+// Producers supply typed fields. The decoder sends untrusted records through the same constructor once.
+export const createCiAttemptTerminalEvent: (
 	input: Omit<CiAttemptTerminalEvent, "version" | "kind" | "eventId" | "payloadDigest">,
-): CiAttemptTerminalEvent {
+) => CiAttemptTerminalEvent = canonicalCiAttempt;
+
+function canonicalCiAttempt(input: Record<string, unknown>): CiAttemptTerminalEvent {
 	const identity = parseCiAttemptIdentity(input.identity);
 	const event = {
 		version: 1 as const,
@@ -592,9 +612,7 @@ export function createCiAttemptTerminalEvent(
 		observedAt: hostEventDate(input.observedAt, "observedAt"),
 		runUrl: hostEventString(input.runUrl, "runUrl", 2_048),
 	};
-	const url = new URL(event.runUrl);
-	if (url.protocol !== "https:" || url.hostname !== identity.host || url.username || url.password)
-		throw new HostEventError("invalid", "CI run URL does not belong to its host.");
+	assertEventUrl(event.runUrl, identity.host, "CI run");
 	return { ...event, payloadDigest: hostEventHash("pi-ci-terminal-payload-v1", event) };
 }
 
@@ -617,20 +635,7 @@ export function parseCiAttemptTerminalEvent(value: unknown): CiAttemptTerminalEv
 	);
 	if (entry.version !== 1 || entry.kind !== "ci-attempt-terminal")
 		throw new HostEventError("invalid", "Unknown host event format.");
-	const event = createCiAttemptTerminalEvent({
-		identity: parseCiAttemptIdentity(entry.identity),
-		headSha: ciSha(entry.headSha),
-		conclusion: ciConclusion(entry.conclusion),
-		workflowPath: hostEventString(entry.workflowPath, "workflowPath", 2_048),
-		observedAt: hostEventDate(entry.observedAt, "observedAt"),
-		runUrl: hostEventString(entry.runUrl, "runUrl", 2_048),
-	});
-	if (entry.eventId !== event.eventId || entry.payloadDigest !== event.payloadDigest)
-		throw new HostEventError(
-			"identity_conflict",
-			"CI event identity or payload digest differs from canonical content.",
-		);
-	return event;
+	return verifiedPayload(entry, canonicalCiAttempt(entry), "CI");
 }
 
 export function githubLogin(value: unknown): string {
@@ -696,54 +701,56 @@ export function githubThreadEventId(
 	return `gh-${hostEventHash("pi-github-thread-v1", [repository.host, repository.repositoryId, kind, githubId])}`;
 }
 
-export function createGithubThreadEvent(
+export const createGithubThreadEvent: (
 	input: Omit<GithubThreadEvent, "version" | "eventId" | "payloadDigest">,
-): GithubThreadEvent {
-	if (!GITHUB_THREAD_EVENT_KINDS.some((kind) => kind === input.kind))
-		throw new HostEventError("invalid", "Unknown GitHub thread event kind.");
+) => GithubThreadEvent = canonicalGithubThread;
+
+function canonicalGithubThread(input: Record<string, unknown>): GithubThreadEvent {
+	const kind = GITHUB_THREAD_EVENT_KINDS.find((candidate) => candidate === input.kind);
+	if (!kind) throw new HostEventError("invalid", "Unknown GitHub thread event kind.");
+	const repo = hostEventRecord(input.repository, ["host", "repositoryId"], "GitHub repository");
+	const thread = hostEventRecord(input.thread, ["number", "pullRequest", "branch", "ownedByViewer"], "GitHub thread");
 	const repository = {
-		host: ciHost(input.repository.host),
-		repositoryId: hostEventInteger(input.repository.repositoryId, "repositoryId"),
+		host: ciHost(repo.host),
+		repositoryId: hostEventInteger(repo.repositoryId, "repositoryId"),
 	};
 	const githubId = hostEventInteger(input.githubId, "githubId");
-	const pullRequest = input.thread.pullRequest;
+	const pullRequest = thread.pullRequest;
 	if (typeof pullRequest !== "boolean") throw new HostEventError("invalid", "GitHub thread kind is invalid.");
-	if (input.thread.branch !== undefined && !pullRequest)
+	if (thread.branch !== undefined && !pullRequest)
 		throw new HostEventError("invalid", "Only a pull request has a head branch.");
-	if (input.thread.ownedByViewer !== undefined && (input.thread.ownedByViewer !== true || !pullRequest))
+	if (thread.ownedByViewer !== undefined && (thread.ownedByViewer !== true || !pullRequest))
 		throw new HostEventError("invalid", "Only a pull request is owned by the signed-in login.");
 	const body = input.body === undefined ? undefined : parseGithubEventBody(input.body);
-	const commented = input.kind === "pull-request-comment" || input.kind === "review-comment";
+	const commented = kind === "pull-request-comment" || kind === "review-comment";
 	if (
 		(commented && body === undefined) ||
-		(input.kind !== "review-submitted" && !commented && body !== undefined) ||
-		(input.kind === "review-submitted") !== (input.state !== undefined) ||
-		(input.kind !== "issue-assigned" && !pullRequest)
+		(kind !== "review-submitted" && !commented && body !== undefined) ||
+		(kind === "review-submitted") !== (input.state !== undefined) ||
+		(kind !== "issue-assigned" && !pullRequest)
 	)
 		throw new HostEventError("invalid", "GitHub thread event fields do not fit its kind.");
-	if (input.state !== undefined && !GITHUB_REVIEW_STATES.some((state) => state === input.state))
-		throw new HostEventError("invalid", "Unknown GitHub review state.");
+	const state = GITHUB_REVIEW_STATES.find((candidate) => candidate === input.state);
+	if (input.state !== undefined && !state) throw new HostEventError("invalid", "Unknown GitHub review state.");
 	const event = {
 		version: 1 as const,
-		kind: input.kind,
-		eventId: githubThreadEventId(repository, input.kind, githubId),
+		kind,
+		eventId: githubThreadEventId(repository, kind, githubId),
 		githubId,
 		repository,
 		thread: {
-			number: hostEventInteger(input.thread.number, "thread number"),
+			number: hostEventInteger(thread.number, "thread number"),
 			pullRequest,
-			...(input.thread.branch === undefined ? {} : { branch: githubBranchName(input.thread.branch) }),
-			...(input.thread.ownedByViewer ? { ownedByViewer: true as const } : {}),
+			...(thread.branch === undefined ? {} : { branch: githubBranchName(thread.branch) }),
+			...(thread.ownedByViewer ? { ownedByViewer: true as const } : {}),
 		},
 		author: githubLogin(input.author),
 		occurredAt: hostEventDate(input.occurredAt, "occurredAt"),
 		url: hostEventString(input.url, "url", 2_048),
 		...(body ? { body } : {}),
-		...(input.state === undefined ? {} : { state: input.state }),
+		...(state ? { state } : {}),
 	};
-	const url = new URL(event.url);
-	if (url.protocol !== "https:" || url.hostname !== repository.host || url.username || url.password)
-		throw new HostEventError("invalid", "GitHub thread URL does not belong to its host.");
+	assertEventUrl(event.url, repository.host, "GitHub thread");
 	return { ...event, payloadDigest: hostEventHash("pi-github-thread-payload-v1", event) };
 }
 
@@ -767,30 +774,7 @@ export function parseGithubThreadEvent(value: unknown): GithubThreadEvent {
 		"GitHub thread event",
 	);
 	if (entry.version !== 1) throw new HostEventError("invalid", "Unknown host event format.");
-	const repository = hostEventRecord(entry.repository, ["host", "repositoryId"], "GitHub repository");
-	const thread = hostEventRecord(entry.thread, ["number", "pullRequest", "branch", "ownedByViewer"], "GitHub thread");
-	const event = createGithubThreadEvent({
-		kind: entry.kind as GithubThreadEventKind,
-		githubId: entry.githubId as number,
-		repository: { host: repository.host as string, repositoryId: repository.repositoryId as number },
-		thread: {
-			number: thread.number as number,
-			pullRequest: thread.pullRequest as boolean,
-			...(thread.branch === undefined ? {} : { branch: thread.branch as string }),
-			...(thread.ownedByViewer === undefined ? {} : { ownedByViewer: thread.ownedByViewer as true }),
-		},
-		author: entry.author as string,
-		occurredAt: entry.occurredAt as string,
-		url: entry.url as string,
-		...(entry.body === undefined ? {} : { body: entry.body as GithubEventBody }),
-		...(entry.state === undefined ? {} : { state: entry.state as GithubReviewState }),
-	});
-	if (entry.eventId !== event.eventId || entry.payloadDigest !== event.payloadDigest)
-		throw new HostEventError(
-			"identity_conflict",
-			"GitHub event identity or payload digest differs from canonical content.",
-		);
-	return event;
+	return verifiedPayload(entry, canonicalGithubThread(entry), "GitHub");
 }
 
 export function parseHostEventPayload(value: unknown): HostEventPayload {
@@ -801,8 +785,7 @@ export function parseHostEventPayload(value: unknown): HostEventPayload {
 export function parseHostEventEnvelope(value: unknown): HostEventEnvelope {
 	const entry = hostEventRecord(value, ["sourceId", "sourceEpoch", "sourceSequence", "event"], "host event envelope");
 	const position = {
-		sourceId: sourceIdentifier(entry.sourceId),
-		sourceEpoch: hostEventString(entry.sourceEpoch, "sourceEpoch"),
+		...sourceIdentity(entry),
 		sourceSequence: hostEventInteger(entry.sourceSequence, "sourceSequence"),
 	};
 	const event = parseHostEventPayload(entry.event);
@@ -823,18 +806,17 @@ export function parseHostEventSourceRegistration(value: unknown): HostEventSourc
 		"host event source registration",
 	);
 	const subjects = hostEventArray(entry.subjects, MAX_HOST_EVENT_SUBJECTS, parseCiSubject, "source subjects");
-	if (subjects.length === 0 || new Set(subjects.map(ciSubjectKey)).size !== subjects.length)
+	const subjectKeys = new Set(subjects.map(ciSubjectKey));
+	if (subjects.length === 0 || subjectKeys.size !== subjects.length)
 		throw new HostEventError("invalid", "Source subjects must be nonempty and unique.");
 	const rootSubjects = hostEventArray(entry.rootSubjects, MAX_HOST_EVENT_SUBJECTS, parseCiSubject, "root subjects");
-	const subjectKeys = new Set(subjects.map(ciSubjectKey));
 	if (
 		new Set(rootSubjects.map(ciSubjectKey)).size !== rootSubjects.length ||
 		rootSubjects.some((subject) => !subjectKeys.has(ciSubjectKey(subject)))
 	)
 		throw new HostEventError("invalid", "Root subjects must be a unique subset of the registered scope.");
 	return {
-		sourceId: sourceIdentifier(entry.sourceId),
-		sourceEpoch: hostEventString(entry.sourceEpoch, "sourceEpoch"),
+		...sourceIdentity(entry),
 		scopeVersion: hostEventInteger(entry.scopeVersion, "scopeVersion"),
 		subjects,
 		rootSubjects,
@@ -852,8 +834,7 @@ export function parseHostEventSourceEnd(value: unknown): HostEventSourceEnd {
 	if (!HOST_EVENT_SOURCE_END_REASONS.some((reason) => reason === entry.reason))
 		throw new HostEventError("invalid", "Unknown host event source end reason.");
 	return {
-		sourceId: sourceIdentifier(entry.sourceId),
-		sourceEpoch: hostEventString(entry.sourceEpoch, "sourceEpoch"),
+		...sourceIdentity(entry),
 		reason: entry.reason as HostEventSourceEndReason,
 	};
 }
@@ -879,9 +860,12 @@ export function parseHostEventCatchUp(value: unknown): HostEventCatchUp {
 		["sourceId", "sourceEpoch", "scopeVersion", "generation"],
 		"host event catch-up",
 	);
+	return catchUpIdentity(entry);
+}
+
+function catchUpIdentity(entry: Record<string, unknown>): HostEventCatchUp {
 	return {
-		sourceId: sourceIdentifier(entry.sourceId),
-		sourceEpoch: hostEventString(entry.sourceEpoch, "sourceEpoch"),
+		...sourceIdentity(entry),
 		scopeVersion: hostEventInteger(entry.scopeVersion, "scopeVersion"),
 		generation: hostEventInteger(entry.generation, "generation"),
 	};
@@ -934,12 +918,7 @@ export function parseHostEventCatchUpSeal(value: unknown): HostEventCatchUpSeal 
 		["sourceId", "sourceEpoch", "scopeVersion", "generation", "throughSequence", "observations", "snapshots"],
 		"host event seal",
 	);
-	const identity = parseHostEventCatchUp({
-		sourceId: entry.sourceId,
-		sourceEpoch: entry.sourceEpoch,
-		scopeVersion: entry.scopeVersion,
-		generation: entry.generation,
-	});
+	const identity = catchUpIdentity(entry);
 	const observations = hostEventArray(
 		entry.observations,
 		MAX_HOST_EVENT_SUBJECTS,
@@ -965,8 +944,7 @@ export function parseHostEventCatchUpSeal(value: unknown): HostEventCatchUpSeal 
 export function parseHostEventReplayHorizon(value: unknown): HostEventReplayHorizon {
 	const entry = hostEventRecord(value, ["sourceId", "sourceEpoch", "throughSequence"], "host event replay horizon");
 	return {
-		sourceId: sourceIdentifier(entry.sourceId),
-		sourceEpoch: hostEventString(entry.sourceEpoch, "sourceEpoch"),
+		...sourceIdentity(entry),
 		throughSequence: hostEventInteger(entry.throughSequence, "throughSequence", 0),
 	};
 }
@@ -983,12 +961,7 @@ export function parseHostEventReplayGap(value: unknown): HostEventReplayGap {
 	if (throughSequence <= afterSequence || throughSequence === Number.MAX_SAFE_INTEGER)
 		throw new HostEventError("invalid", "Replay gap must advance to a bounded source position.");
 	return {
-		...parseHostEventCatchUp({
-			sourceId: entry.sourceId,
-			sourceEpoch: entry.sourceEpoch,
-			scopeVersion: entry.scopeVersion,
-			generation: entry.generation,
-		}),
+		...catchUpIdentity(entry),
 		afterSequence,
 		throughSequence,
 		reason: entry.reason,
@@ -1006,8 +979,16 @@ export function parseHostEventSubscriptionInput(value: unknown): HostEventSubscr
 	return { threadKey, subject, wake: entry.wake };
 }
 
+export function parseHostEventSubscriptions(value: unknown, label: string): HostEventSubscriptionInput[] {
+	return hostEventArray(value, MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK, parseHostEventSubscriptionInput, label);
+}
+
 export function hostEventSubscriptionId(taskId: string, threadKey: string): string {
 	return `hes-${hostEventHash("pi-host-event-subscription-v1", [taskId, threadKey])}`;
+}
+
+export function hostEventMessageId(deliveryId: string, generation: number): string {
+	return `host-event-${hostEventHash("pi-host-event-message-v1", [deliveryId, generation])}`;
 }
 
 export function parseHostEventDeliveryBinding(value: unknown): HostEventDeliveryBinding {

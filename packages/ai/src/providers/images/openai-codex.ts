@@ -1,6 +1,7 @@
 import { normalizeImageDataUrl } from "../../image-support.ts";
 import type { AssistantImages, ImageContent, ImagesFunction, ImagesModel, ImagesOptions, Usage } from "../../types.ts";
 import { combineAbortSignals } from "../../utils/abort-signals.ts";
+import { asRecord } from "../../utils/value-guards.ts";
 import { buildOpenAICodexHeaders, DEFAULT_OPENAI_CODEX_BASE_URL } from "../openai-codex-auth.ts";
 
 export const MAX_CODEX_EDIT_IMAGES = 5;
@@ -29,12 +30,6 @@ export interface OpenAICodexImagesOptions extends ImagesOptions {
 	turnId?: string;
 	/** Trusted transport injection for deterministic tests; never model-controlled. */
 	fetch?: typeof fetch;
-}
-
-function record(value: unknown): Record<string, unknown> | undefined {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: undefined;
 }
 
 /** Validate before decoding so oversized or malformed input cannot trigger an unbounded allocation. */
@@ -111,7 +106,7 @@ async function readImageResponse(response: Response, signal: AbortSignal | undef
 }
 
 function backendError(status: number, body: unknown): Error {
-	const error = record(record(body)?.error);
+	const error = asRecord(asRecord(body)?.error);
 	const code = error?.code ?? error?.type;
 	const detail =
 		status === 401
@@ -131,7 +126,7 @@ function backendError(status: number, body: unknown): Error {
 }
 
 function subscriptionUsage(value: unknown): Usage | undefined {
-	const usage = record(value);
+	const usage = asRecord(value);
 	if (!usage) return undefined;
 	const input = usage.input_tokens;
 	const output = usage.output_tokens;
@@ -242,11 +237,11 @@ export const generateImagesOpenAICodex: ImagesFunction<"openai-codex-images", Op
 		}
 		const json = await readImageResponse(response, combined.signal);
 		if (!response.ok) throw backendError(response.status, json);
-		const parsed = record(json);
+		const parsed = asRecord(json);
 		const data = parsed?.data;
 		if (!Array.isArray(data) || data.length !== 1)
 			throw new Error("Image backend must return exactly one generated image.");
-		const encoded = record(data[0])?.b64_json;
+		const encoded = asRecord(data[0])?.b64_json;
 		if (typeof encoded !== "string") throw new Error("Image backend returned invalid image data.");
 		const image: ImageContent = { type: "image", mimeType: "image/png", data: encoded };
 		validateCodexImageContent(image, MAX_CODEX_IMAGE_BYTES);

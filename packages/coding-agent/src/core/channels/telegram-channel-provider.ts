@@ -23,8 +23,6 @@ import type { TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
 	type ApiOutcome,
-	type Backoff,
-	backoffDelay,
 	boundedRetryAfterMs,
 	ChannelSendError,
 	ChannelTransport,
@@ -53,10 +51,6 @@ const CONFLICT_REASON =
 const TOKEN_REJECTED_REASON =
 	"Telegram rejected the bot token (HTTP 401 or 404). Replace the token file; it is read again on each retry";
 const UNREACHABLE_REASON = "Telegram's Bot API cannot be reached; polling is retried with backoff";
-
-const TRANSIENT_BACKOFF: Backoff = { baseMs: 1000, maxMs: 5 * 60_000 };
-const CONFLICT_BACKOFF: Backoff = { baseMs: 5000, maxMs: 5 * 60_000 };
-const TOKEN_BACKOFF: Backoff = { baseMs: 60_000, maxMs: 30 * 60_000 };
 
 const safeInteger = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
 
@@ -282,22 +276,9 @@ export class TelegramChannelProvider extends ChannelTransport implements Channel
 		signal: AbortSignal,
 	): Promise<void> {
 		let offset: number | undefined;
-		let conflicts = 0;
-		let rejections = 0;
 		let handlerFailures = 0;
-		let reloadToken = false;
 		let warnedUnreadable = false;
 		while (!signal.aborted) {
-			if (reloadToken) {
-				try {
-					this.readSecrets();
-					reloadToken = false;
-				} catch (error) {
-					reports.suspend(error instanceof Error ? error.message : TOKEN_REJECTED_REASON);
-					await pause(this.timers, backoffDelay(TOKEN_BACKOFF, ++rejections), signal);
-					continue;
-				}
-			}
 			const outcome = await this.call(
 				"getUpdates",
 				{
@@ -311,8 +292,6 @@ export class TelegramChannelProvider extends ChannelTransport implements Channel
 			if (outcome.kind === "stopped") return;
 			const updates = outcome.kind === "ok" ? outcome.payload.result : undefined;
 			if (Array.isArray(updates)) {
-				conflicts = 0;
-				rejections = 0;
 				reports.connected();
 				let handlerFailed = false;
 				const before = offset;
@@ -343,31 +322,27 @@ export class TelegramChannelProvider extends ChannelTransport implements Channel
 						handlerFailed,
 						failures: handlerFailures + 1,
 					});
-					await pause(this.timers, backoffDelay(TRANSIENT_BACKOFF, ++handlerFailures), signal);
+					await reports.backoff(++handlerFailures);
 				} else handlerFailures = 0;
 				continue;
 			}
 			if (outcome.kind === "refused" && outcome.status === 409) {
-				reports.suspend(CONFLICT_REASON);
-				await pause(this.timers, backoffDelay(CONFLICT_BACKOFF, ++conflicts), signal);
+				await reports.refused(CONFLICT_REASON);
 				continue;
 			}
 			if (outcome.kind === "refused" && (outcome.status === 401 || outcome.status === 404)) {
-				reports.suspend(TOKEN_REJECTED_REASON);
-				reloadToken = true;
-				await pause(this.timers, backoffDelay(TOKEN_BACKOFF, ++rejections), signal);
+				await reports.reloadSecrets(TOKEN_REJECTED_REASON);
 				continue;
 			}
 			if (outcome.kind === "refused" && outcome.status === 429) {
 				await pause(this.timers, outcome.retryAfterMs ?? DEFAULT_RETRY_AFTER_MS, signal);
 				continue;
 			}
-			const failures = reports.failed(
+			await reports.failed(
 				outcome.kind === "refused"
 					? `Telegram's Bot API answered getUpdates with HTTP ${outcome.status}; polling is retried with backoff`
 					: UNREACHABLE_REASON,
 			);
-			await pause(this.timers, backoffDelay(TRANSIENT_BACKOFF, failures), signal);
 		}
 	}
 }

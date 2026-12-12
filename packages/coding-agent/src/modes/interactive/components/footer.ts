@@ -1,4 +1,4 @@
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { relative, sep } from "node:path";
 import { type Component, RenderRevision, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../../core/agent-session.ts";
 import { formatFooterCostParts } from "../../../core/cost/cost-summary.ts";
@@ -9,6 +9,7 @@ import type { ModelRegistry } from "../../../core/model-registry.ts";
 import type { SettingsManager } from "../../../core/settings-manager.ts";
 import { messageContentEpoch, messageRevision } from "../../../kernel/message-revision.ts";
 import type { SessionManager } from "../../../kernel/node.ts";
+import { isRelativeContained } from "../../../kernel/utils/paths.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { isOfflineModeEnabled } from "../../../utils/managed-tool-policy.ts";
 import { formatExtensionStatuses, sanitizeStatusText } from "./footer-status-text.ts";
@@ -25,17 +26,38 @@ export function formatTokens(count: number): string {
 	return `${Math.round(count / 1000000)}M`;
 }
 
+export function styleFastBadge(label: string): string {
+	return theme.bg("selectedBg", theme.bold(theme.fg("accent", label)));
+}
+
+/** Shared cache readings and countdown for the footer and both status bars. */
+export function footerCacheStatus(hitPercent?: number, remainingMs?: number) {
+	const percent =
+		hitPercent !== undefined && Number.isFinite(hitPercent)
+			? Math.max(0, Math.min(100, Math.round(hitPercent)))
+			: undefined;
+	const known = remainingMs !== undefined && Number.isFinite(remainingMs);
+	const live = known && remainingMs > 0;
+	const seconds = live ? Math.ceil(remainingMs / 1000) : undefined;
+	return {
+		percent,
+		hitText: percent !== undefined ? interfaceText().frame.footer.cacheHitRate(percent) : undefined,
+		clock:
+			seconds !== undefined
+				? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
+				: known
+					? interfaceText().frame.operator.cacheCold
+					: undefined,
+		live,
+		expiring: live && remainingMs < 60_000,
+	};
+}
+
 export function formatCwdForFooter(cwd: string, home: string | undefined): string {
 	if (!home) return cwd;
 
-	const resolvedCwd = resolve(cwd);
-	const resolvedHome = resolve(home);
-	const relativeToHome = relative(resolvedHome, resolvedCwd);
-	const isInsideHome =
-		relativeToHome === "" ||
-		(relativeToHome !== ".." && !relativeToHome.startsWith(`..${sep}`) && !isAbsolute(relativeToHome));
-
-	if (!isInsideHome) return cwd;
+	const relativeToHome = relative(home, cwd);
+	if (!isRelativeContained(relativeToHome)) return cwd;
 	return relativeToHome === "" ? "~" : `~${sep}${relativeToHome}`;
 }
 
@@ -106,7 +128,7 @@ export class FooterComponent implements Component {
 			state.model,
 			state.thinkingLevel,
 			this.compact,
-			this.autoCompactEnabled,
+			this.session.autoCompactionEnabled,
 			this.getUsageSnapshot(state.messages?.length ?? 0),
 			this.cacheHitPercent(true),
 			...formatFooterCostParts(this.session.getCostSummary(), 3, { subscription: usingSubscription }),
@@ -126,7 +148,6 @@ export class FooterComponent implements Component {
 		]);
 	}
 
-	private autoCompactEnabled = true;
 	/** One status row when the width allows (Workbench); otherwise the classic stacked rows. */
 	private compact = false;
 	private operatorFooter = false;
@@ -174,10 +195,6 @@ export class FooterComponent implements Component {
 
 	isDiagnosticsMode(): boolean {
 		return this.diagnosticsMode;
-	}
-
-	setAutoCompactEnabled(enabled: boolean): void {
-		this.autoCompactEnabled = enabled;
 	}
 
 	/**
@@ -409,8 +426,8 @@ export class FooterComponent implements Component {
 		if (totalCacheRead) statsParts.push(`R${formatTokens(totalCacheRead)}`);
 		if (totalCacheWrite) statsParts.push(`W${formatTokens(totalCacheWrite)}`);
 
-		const hitRate = this.cacheHitPercent(true);
-		if (hitRate !== undefined) statsParts.push(text.cacheHitRate(hitRate));
+		const { hitText } = footerCacheStatus(this.cacheHitPercent(true));
+		if (hitText) statsParts.push(hitText);
 
 		const usingSubscription = state.model ? this.services.modelRegistry.isUsingSubscription(state.model) : false;
 		statsParts.push(...formatFooterCostParts(costSummary, 3, { subscription: usingSubscription }));
@@ -424,7 +441,7 @@ export class FooterComponent implements Component {
 			);
 		}
 
-		const autoIndicator = this.autoCompactEnabled ? ` ${text.autoCompaction}` : "";
+		const autoIndicator = this.session.autoCompactionEnabled ? ` ${text.autoCompaction}` : "";
 		const contextPercentDisplay =
 			contextPercent === "?"
 				? `?/${formatTokens(contextWindow)}${autoIndicator}`
@@ -490,37 +507,23 @@ export class FooterComponent implements Component {
 		}
 
 		const rightSideWidth = visibleWidth(rightSide);
-		const totalNeeded = statsLeftWidth + minPadding + rightSideWidth;
-
-		let statsLine: string;
-		if (totalNeeded <= width) {
-			// Both fit - add padding to right-align model
-			const padding = " ".repeat(width - statsLeftWidth - rightSideWidth);
-			statsLine = statsLeft + padding + rightSide;
-		} else {
-			// Need to truncate right side
-			const availableForRight = width - statsLeftWidth - minPadding;
-			if (availableForRight > 0) {
-				const truncatedRight = truncateToWidth(rightSide, availableForRight, "");
-				const truncatedRightWidth = visibleWidth(truncatedRight);
-				const padding = " ".repeat(Math.max(0, width - statsLeftWidth - truncatedRightWidth));
-				statsLine = statsLeft + padding + truncatedRight;
-			} else {
-				// Not enough space for right side at all
-				statsLine = statsLeft;
-			}
-		}
 
 		// Apply dim to each part separately. statsLeft may contain color codes (for context %)
 		// that end with a reset, which would clear an outer dim wrapper. So we dim the parts
 		// before and after the colored section independently.
 		const dimStatsLeft = theme.fg("dim", statsLeft);
-		const dimTail = (remainder: string): string => {
+		const dimTail = (leftWidth: number): string => {
+			const available = width - leftWidth - minPadding;
+			const fits = leftWidth + minPadding + rightSideWidth <= width;
+			if (!fits && available <= 0) return theme.fg("dim", "");
+			const shown = fits ? rightSide : truncateToWidth(rightSide, available, "");
+			const padding = Math.max(0, width - leftWidth - (fits ? rightSideWidth : visibleWidth(shown)));
+			const remainder = " ".repeat(padding) + shown;
 			const badgeIndex = fastModeEnabled ? remainder.indexOf(text.fastBadge) : -1;
 			return badgeIndex === -1
 				? theme.fg("dim", remainder)
 				: theme.fg("dim", remainder.slice(0, badgeIndex)) +
-						theme.bg("selectedBg", theme.bold(theme.fg("accent", text.fastBadge))) +
+						styleFastBadge(text.fastBadge) +
 						theme.fg("dim", remainder.slice(badgeIndex + text.fastBadge.length));
 		};
 
@@ -552,12 +555,12 @@ export class FooterComponent implements Component {
 			const leftWidth = visibleWidth(pwd) + 2 + statsLeftWidth + (statusLine ? 2 + visibleWidth(statusLine) : 0);
 			if (leftWidth + minPadding + rightSideWidth <= width) {
 				const left = [theme.fg("dim", pwd), dimStatsLeft, statusLine].filter(Boolean).join("  ");
-				return [left + dimTail(" ".repeat(width - leftWidth - rightSideWidth) + rightSide)];
+				return [left + dimTail(leftWidth)];
 			}
 		}
 
 		const pwdLine = truncateToWidth(theme.fg("dim", pwd), width, theme.fg("dim", "..."));
-		const lines = [pwdLine, dimStatsLeft + dimTail(statsLine.slice(statsLeft.length))];
+		const lines = [pwdLine, dimStatsLeft + dimTail(statsLeftWidth)];
 		if (statusLine) {
 			lines.push(truncateToWidth(statusLine, width, theme.fg("dim", "...")));
 		}

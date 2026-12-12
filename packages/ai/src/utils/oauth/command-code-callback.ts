@@ -2,10 +2,11 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isRecord } from "../value-guards.ts";
+import { HTML_HEADERS } from "./loopback-callback.ts";
 import { oauthErrorHtml, oauthSuccessHtml } from "./oauth-page.ts";
 
-const LOOPBACK_HOST = "127.0.0.1";
-const CALLBACK_PATH = "/callback";
+export const LOOPBACK_HOST = "127.0.0.1";
+export const CALLBACK_PATH = "/callback";
 const LANDING_PATH = "/callback/complete";
 const LANDING_GRACE_MS = 10_000;
 const MAX_CALLBACK_BYTES = 10_000;
@@ -40,21 +41,25 @@ function allowedCorsOrigin(origin: string | undefined): string {
 
 function sendHtml(response: ServerResponse, status: number, html: string, done?: () => void): void {
 	response.writeHead(status, {
-		"Content-Type": "text/html; charset=utf-8",
-		"Cache-Control": "no-store",
+		...HTML_HEADERS,
 		Connection: "close",
 	});
 	response.end(html, done);
 }
 
-function sendJson(response: ServerResponse, status: number, body: { success: boolean; error?: string }): void {
+function sendJson(response: ServerResponse, status: number, error?: string): void {
 	response.writeHead(status);
-	response.end(JSON.stringify(body));
+	response.end(JSON.stringify({ success: error === undefined, error }));
 }
 
-function errorPage(heading: string, message: string): string {
-	return oauthErrorHtml(message, heading);
-}
+const INVALID_STATE = [
+	"The state token did not match this login attempt. Return to your terminal and restart login.",
+	"Invalid state token",
+] as const;
+const RETURN_TO_TERMINAL = [
+	"This page completes login automatically during sign-in. Restart login from your terminal if you reached it directly.",
+	"Return to your terminal",
+] as const;
 
 function denialError(error: unknown, description: unknown): Error {
 	const described = description ? String(description) : undefined;
@@ -116,14 +121,21 @@ export async function startCommandCodeCallback(
 	let closePromise: Promise<void> | undefined;
 
 	let server!: Server;
-	const shutdownAfterCallback = () => {
-		if (closing) return;
+	const close = () => {
+		if (closePromise) return closePromise;
 		closing = true;
 		pending = undefined;
 		for (const timer of graceTimers) clearTimeout(timer);
 		graceTimers.clear();
-		server.closeIdleConnections?.();
-		server.close();
+		closePromise = closeServer(server);
+		return closePromise;
+	};
+
+	const finishHandoff = (handoff: CommandCodeHandoff | undefined, error?: unknown, description?: unknown) => {
+		if (closing) return;
+		void close().catch(() => {});
+		if (handoff) resolveHandoff(handoff);
+		else rejectHandoff(denialError(error, description));
 	};
 
 	const handleForm = (form: URLSearchParams, response: ServerResponse) => {
@@ -131,14 +143,7 @@ export async function startCommandCodeCallback(
 		const error = form.get("error");
 		if (error) {
 			if (form.get("state") !== expectedState) {
-				sendHtml(
-					response,
-					403,
-					errorPage(
-						"Invalid state token",
-						"The state token did not match this login attempt. Return to your terminal and restart login.",
-					),
-				);
+				sendHtml(response, 403, oauthErrorHtml(...INVALID_STATE));
 				return;
 			}
 			const description = form.get("error_description");
@@ -148,12 +153,8 @@ export async function startCommandCodeCallback(
 							"You denied the request. No API key was created for this terminal.",
 							"Authorization Denied",
 						)
-					: errorPage("Authentication failed", description || error);
-			sendHtml(response, 200, page, () => {
-				if (closing) return;
-				shutdownAfterCallback();
-				rejectHandoff(denialError(error, description));
-			});
+					: oauthErrorHtml(description || error, "Authentication failed");
+			sendHtml(response, 200, page, () => finishHandoff(undefined, error, description));
 			return;
 		}
 
@@ -166,32 +167,22 @@ export async function startCommandCodeCallback(
 			sendHtml(
 				response,
 				400,
-				errorPage(
-					"Invalid request",
+				oauthErrorHtml(
 					"Required parameters are missing. Return to your terminal and restart login, or paste your API key there manually.",
+					"Invalid request",
 				),
 			);
 			return;
 		}
 		if (state !== expectedState) {
-			sendHtml(
-				response,
-				403,
-				errorPage(
-					"Invalid state token",
-					"The state token did not match this login attempt. Return to your terminal and restart login.",
-				),
-			);
+			sendHtml(response, 403, oauthErrorHtml(...INVALID_STATE));
 			return;
 		}
 
 		pending = { apiKey, state, userId, userName, keyName };
 		const timer = setTimeout(() => {
 			graceTimers.delete(timer);
-			if (closing || !pending) return;
-			const handoff = pending;
-			shutdownAfterCallback();
-			resolveHandoff(handoff);
+			if (pending) finishHandoff(pending);
 		}, LANDING_GRACE_MS);
 		timer.unref();
 		graceTimers.add(timer);
@@ -209,37 +200,31 @@ export async function startCommandCodeCallback(
 		try {
 			parsed = JSON.parse(body) as unknown;
 		} catch {
-			sendJson(response, 400, { success: false, error: "Invalid JSON" });
+			sendJson(response, 400, "Invalid JSON");
 			return;
 		}
-		if (isRecord(parsed) && Object.hasOwn(parsed, "error")) {
-			if (parsed.state !== expectedState) {
-				sendJson(response, 403, { success: false, error: "Invalid state token" });
-				return;
-			}
-			sendJson(response, 200, { success: true });
-			shutdownAfterCallback();
-			rejectHandoff(denialError(parsed.error, parsed.error_description));
+		const denied = isRecord(parsed) && Object.hasOwn(parsed, "error") ? parsed : undefined;
+		const handoff = denied || !isLegacyHandoff(parsed) ? undefined : parsed;
+		if (!denied && !handoff) {
+			sendJson(response, 400, "Missing required fields");
 			return;
 		}
-		if (!isLegacyHandoff(parsed)) {
-			sendJson(response, 400, { success: false, error: "Missing required fields" });
+		if ((denied ?? handoff)?.state !== expectedState) {
+			sendJson(response, 403, "Invalid state token");
 			return;
 		}
-		if (parsed.state !== expectedState) {
-			sendJson(response, 403, { success: false, error: "Invalid state token" });
-			return;
-		}
-		sendJson(response, 200, { success: true });
-		shutdownAfterCallback();
-		resolveHandoff(parsed);
+		sendJson(response, 200);
+		finishHandoff(handoff, denied?.error, denied?.error_description);
 	};
 
 	const handleBody = (request: IncomingMessage, response: ServerResponse, contentType: string) => {
+		const rejectOversized = () => {
+			response.setHeader("Connection", "close");
+			sendJson(response, 413, "Payload too large");
+		};
 		const declaredLength = Number(request.headers["content-length"]);
 		if (Number.isFinite(declaredLength) && declaredLength > MAX_CALLBACK_BYTES) {
-			response.writeHead(413, { Connection: "close" });
-			response.end(JSON.stringify({ success: false, error: "Payload too large" }));
+			rejectOversized();
 			return;
 		}
 		const chunks: Buffer[] = [];
@@ -250,8 +235,7 @@ export async function startCommandCodeCallback(
 			size += chunk.length;
 			if (size > MAX_CALLBACK_BYTES) {
 				oversized = true;
-				response.writeHead(413, { Connection: "close" });
-				response.end(JSON.stringify({ success: false, error: "Payload too large" }));
+				rejectOversized();
 				request.destroy();
 				return;
 			}
@@ -260,8 +244,7 @@ export async function startCommandCodeCallback(
 		request.on("end", () => {
 			if (oversized) return;
 			if (closing) {
-				if (!response.headersSent)
-					sendJson(response, 503, { success: false, error: "Sign-in is already finishing" });
+				if (!response.headersSent) sendJson(response, 503, "Sign-in is already finishing");
 				return;
 			}
 			const body = Buffer.concat(chunks).toString("utf8");
@@ -269,29 +252,27 @@ export async function startCommandCodeCallback(
 			else handleJson(body, response);
 		});
 		request.on("error", () => {
-			if (!closing && !oversized && !response.headersSent)
-				sendJson(response, 500, { success: false, error: "Request error" });
+			if (!closing && !oversized && !response.headersSent) sendJson(response, 500, "Request error");
 		});
 	};
 
 	server = createServer((request, response) => {
+		response.setHeader("Content-Type", "application/json");
 		if (closing) {
-			response.writeHead(503, { "Content-Type": "application/json", Connection: "close" });
-			response.end(JSON.stringify({ success: false, error: "Sign-in is already finishing" }));
+			response.setHeader("Connection", "close");
+			sendJson(response, 503, "Sign-in is already finishing");
 			return;
 		}
 		let url: URL;
 		try {
 			url = new URL(request.url ?? "/", `http://${LOOPBACK_HOST}`);
 		} catch {
-			response.writeHead(400, { "Content-Type": "application/json" });
-			response.end(JSON.stringify({ success: false, error: "Bad request" }));
+			sendJson(response, 400, "Bad request");
 			return;
 		}
 		response.setHeader("Access-Control-Allow-Origin", allowedCorsOrigin(request.headers.origin));
 		response.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
 		response.setHeader("Access-Control-Allow-Headers", "Content-Type");
-		response.setHeader("Content-Type", "application/json");
 		if (request.method === "OPTIONS") {
 			if (request.headers["access-control-request-private-network"] === "true") {
 				response.setHeader("Access-Control-Allow-Private-Network", "true");
@@ -302,25 +283,11 @@ export async function startCommandCodeCallback(
 		}
 		if (request.method === "GET" && url.pathname === LANDING_PATH) {
 			if (url.searchParams.get("state") !== expectedState) {
-				sendHtml(
-					response,
-					403,
-					errorPage(
-						"Invalid state token",
-						"The state token did not match this login attempt. Return to your terminal and restart login.",
-					),
-				);
+				sendHtml(response, 403, oauthErrorHtml(...INVALID_STATE));
 				return;
 			}
 			if (!pending) {
-				sendHtml(
-					response,
-					404,
-					errorPage(
-						"Return to your terminal",
-						"This page completes login automatically during sign-in. Restart login from your terminal if you reached it directly.",
-					),
-				);
+				sendHtml(response, 404, oauthErrorHtml(...RETURN_TO_TERMINAL));
 				return;
 			}
 			const handoff = pending;
@@ -333,39 +300,28 @@ export async function startCommandCodeCallback(
 						? `Signed in as ${handoff.userName}. Close this tab and return to your terminal.`
 						: "Close this tab and return to your terminal.",
 				),
-				() => {
-					if (closing) return;
-					shutdownAfterCallback();
-					resolveHandoff(handoff);
-				},
+				() => finishHandoff(handoff),
 			);
 			return;
 		}
 		if (url.pathname !== CALLBACK_PATH) {
-			sendJson(response, 404, { success: false, error: "Not found" });
+			sendJson(response, 404, "Not found");
 			return;
 		}
 		if (request.method === "GET") {
 			response.setHeader("Allow", "POST, OPTIONS");
-			sendHtml(
-				response,
-				405,
-				errorPage(
-					"Return to your terminal",
-					"This page completes login automatically during sign-in. Restart login from your terminal if you reached it directly.",
-				),
-			);
+			sendHtml(response, 405, oauthErrorHtml(...RETURN_TO_TERMINAL));
 			return;
 		}
 		if (request.method !== "POST") {
 			response.setHeader("Allow", "POST, OPTIONS");
-			sendJson(response, 405, { success: false, error: "Method not allowed. Use POST." });
+			sendJson(response, 405, "Method not allowed. Use POST.");
 			return;
 		}
 		const contentType = (request.headers["content-type"] ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
 		if (contentType !== "application/json" && contentType !== "application/x-www-form-urlencoded") {
-			response.writeHead(415, { Connection: "close" });
-			response.end(JSON.stringify({ success: false, error: "Unsupported content type" }));
+			response.setHeader("Connection", "close");
+			sendJson(response, 415, "Unsupported content type");
 			return;
 		}
 		handleBody(request, response, contentType);
@@ -406,21 +362,9 @@ export async function startCommandCodeCallback(
 	try {
 		signal?.throwIfAborted();
 	} catch (error) {
-		await closeServer(server).catch(() => {});
+		await close().catch(() => {});
 		throw error;
 	}
 
-	return {
-		port,
-		waitForHandoff,
-		close: () => {
-			if (closePromise) return closePromise;
-			closing = true;
-			pending = undefined;
-			for (const timer of graceTimers) clearTimeout(timer);
-			graceTimers.clear();
-			closePromise = closeServer(server);
-			return closePromise;
-		},
-	};
+	return { port, waitForHandoff, close };
 }

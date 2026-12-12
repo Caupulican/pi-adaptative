@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import * as fs from "fs";
-import * as path from "path";
+import { join } from "node:path";
+import { scanProjectUsage } from "./session-stats-common.mjs";
 
 // Parse args
 const args = process.argv.slice(2);
@@ -28,21 +28,7 @@ if (!directory || !days) {
 	process.exit(1);
 }
 
-// Encode directory path to session folder name
-function encodeSessionDir(dir: string): string {
-	// Remove leading slash, replace remaining slashes with dashes
-	const normalized = dir.startsWith("/") ? dir.slice(1) : dir;
-	return "--" + normalized.replace(/\//g, "-") + "--";
-}
-
-const sessionsBase = path.join(process.env.HOME!, ".pi/agent/sessions");
-const encodedDir = encodeSessionDir(directory);
-const sessionsDir = path.join(sessionsBase, encodedDir);
-
-if (!fs.existsSync(sessionsDir)) {
-	console.error(`Sessions directory not found: ${sessionsDir}`);
-	process.exit(1);
-}
+const sessionsBase = join(process.env.HOME!, ".pi/agent/sessions");
 
 // Get cutoff date
 const cutoff = new Date();
@@ -58,6 +44,11 @@ interface DayCost {
 	requests: number;
 }
 
+interface CostEntry {
+	timestamp: string;
+	message: { provider: string; usage: { cost?: Partial<DayCost> } };
+}
+
 interface Stats {
 	[day: string]: {
 		[provider: string]: DayCost;
@@ -66,35 +57,13 @@ interface Stats {
 
 const stats: Stats = {};
 
-// Process session files
-const files = fs.readdirSync(sessionsDir).filter((f) => f.endsWith(".jsonl"));
-
-for (const file of files) {
-	// Extract timestamp from filename: <timestamp>_<uuid>.jsonl
-	// Format: 2025-12-17T08-25-07-381Z (dashes instead of colons)
-	const timestamp = file.split("_")[0];
-	// Convert back to valid ISO: replace T08-25-07-381Z with T08:25:07.381Z
-	const isoTimestamp = timestamp.replace(/T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/, "T$1:$2:$3.$4Z");
-	const fileDate = new Date(isoTimestamp);
-
-	if (fileDate < cutoff) continue;
-
-	const filepath = path.join(sessionsDir, file);
-	const content = fs.readFileSync(filepath, "utf8");
-	const lines = content.trim().split("\n");
-
-	for (const line of lines) {
-		if (!line) continue;
-
+try {
+	await scanProjectUsage(directory, sessionsBase, (entry: CostEntry) => {
 		try {
-			const entry = JSON.parse(line);
+			if (!entry.message.usage.cost) return;
 
-			if (entry.type !== "message") continue;
-			if (entry.message?.role !== "assistant") continue;
-			if (!entry.message?.usage?.cost) continue;
-
-			const { provider, usage } = entry.message;
-			const { cost } = usage;
+			const { provider } = entry.message;
+			const cost = entry.message.usage.cost;
 			const entryDate = new Date(entry.timestamp);
 			const day = entryDate.toISOString().split("T")[0];
 
@@ -117,9 +86,12 @@ for (const file of files) {
 			stats[day][provider].cacheWrite += cost.cacheWrite || 0;
 			stats[day][provider].requests += 1;
 		} catch {
-			// Skip malformed lines
+			// Skip malformed cost records.
 		}
-	}
+	}, cutoff.getTime());
+} catch (error) {
+	console.error(error instanceof Error ? error.message : error);
+	process.exit(1);
 }
 
 // Sort days and output

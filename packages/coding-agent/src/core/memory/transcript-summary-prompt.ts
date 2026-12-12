@@ -3,7 +3,7 @@
  * fences untrusted source text and derives the logical input key, and the handle rendering of context items.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import {
 	formatTranscriptSourceHandle,
@@ -47,16 +47,11 @@ export function summaryRequest(model: string, parts: readonly SummaryPromptPart[
 		prompt: parts
 			.map((part) => (typeof part === "string" ? part : wrapUntrustedText(part.untrusted, part.source)))
 			.join(""),
-		inputKey: createHash("sha256")
-			.update(
-				JSON.stringify({
-					recipeVersion: TRANSCRIPT_SUMMARY_RECIPE_VERSION,
-					model,
-					system: SUMMARY_SYSTEM_PROMPT,
-					parts,
-				}),
-				"utf8",
-			)
-			.digest("hex"),
+		inputKey: sha256Json({
+			recipeVersion: TRANSCRIPT_SUMMARY_RECIPE_VERSION,
+			model,
+			system: SUMMARY_SYSTEM_PROMPT,
+			parts,
+		}),
 	};
 }

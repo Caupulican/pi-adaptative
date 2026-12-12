@@ -9,6 +9,7 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
+import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import type { GoalContinuationDecision } from "../goals/goal-continuation-controller.ts";
 import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
 import { interfaceText } from "../language/interface-text.ts";
@@ -56,11 +57,6 @@ const BLOCKER_TEXT_LIMIT = 120;
 function boundedText(value: string, limit = BLOCKER_TEXT_LIMIT): string {
 	const collapsed = value.replace(/\s+/g, " ").trim();
 	return collapsed.length <= limit ? collapsed : `${collapsed.slice(0, limit - 1)}…`;
-}
-
-/** A lane is terminal once the tracker no longer counts it as dispatched work. */
-function isTerminalLaneStatus(status: string): boolean {
-	return status !== "queued" && status !== "running";
 }
 
 /** Whether the session is in a delivery step: an outward-facing action is running or authorized-and-due. */
@@ -235,7 +231,7 @@ export class SessionOperatorProjection {
 		this.bindStageLog();
 		const goal = this.deps.getGoalState();
 		const allLanes = this.deps.getLanes();
-		const lanes = allLanes.filter((lane) => lane.status === "running" || lane.status === "queued");
+		const lanes = allLanes.filter((lane) => isActiveLaneStatus(lane.status));
 		const proof = this.resolveProof(goal);
 		const adaptation = this.deps.getAdaptation();
 		const reviewableLane = this.resolveReviewableLane(goal, allLanes);
@@ -349,7 +345,7 @@ export class SessionOperatorProjection {
 		for (const requirement of goal.requirements) {
 			if (requirement.status !== "open" || requirement.boundLaneId === undefined) continue;
 			const lane = lanes.find((candidate) => candidate.laneId === requirement.boundLaneId);
-			if (lane && isTerminalLaneStatus(lane.status)) return lane;
+			if (lane && !isActiveLaneStatus(lane.status)) return lane;
 		}
 		return undefined;
 	}

@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { CredentialProjectIdentity } from "./credential-manager.ts";
 
 const MAX_GIT_POINTER_BYTES = 4 * 1024;
@@ -9,7 +9,7 @@ const MAX_GIT_HEAD_BYTES = 1024;
 const MAX_GIT_CONFIG_BYTES = 1024 * 1024;
 
 function opaqueKey(kind: "git" | "local", identity: string): string {
-	return `${kind}:${createHash("sha256").update(identity).digest("hex")}`;
+	return `${kind}:${sha256Hex(identity)}`;
 }
 
 function canonicalizeGitRemote(remote: string): string | undefined {

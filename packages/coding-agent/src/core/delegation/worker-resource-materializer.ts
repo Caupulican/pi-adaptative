@@ -1,9 +1,16 @@
-import { createHash } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, openSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isMissingFileError } from "../../kernel/storage/atomic-file.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { ResourcePointer } from "../orchestration/contracts.ts";
-import { readFileDescriptorBoundedSync, sameFileVersion } from "../util/bounded-file.ts";
+import {
+	BoundedReadError,
+	FileSnapshotChangedError,
+	readFileDescriptorBoundedSync,
+	sameFileVersion,
+	withStableFileDescriptorSync,
+} from "../util/bounded-file.ts";
 import { workerResourcePointerId } from "./worker-resource-catalog.ts";
 
 export const DEFAULT_WORKER_RESOURCE_MAX_BYTES = 64 * 1024;
@@ -41,13 +48,12 @@ function validLimit(value: number, label: string): number {
 	return value;
 }
 
-function admittedFilePath(pointer: ResourcePointer): string | undefined {
-	if (pointer.kind !== "skill" && pointer.kind !== "prompt") return undefined;
-	if (!pointer.readOnly || !pointer.uri.startsWith("file:")) return undefined;
+function admittedFilePath(kind: "skill" | "prompt", uri: string, id: string): string | undefined {
+	if (!uri.startsWith("file:")) return undefined;
 	try {
-		const filePath = resolve(fileURLToPath(pointer.uri));
-		if (pathToFileURL(filePath).href !== pointer.uri) return undefined;
-		return workerResourcePointerId(pointer.kind, filePath) === pointer.id ? filePath : undefined;
+		const filePath = resolve(fileURLToPath(uri));
+		if (pathToFileURL(filePath).href !== uri) return undefined;
+		return workerResourcePointerId(kind, filePath) === id ? filePath : undefined;
 	} catch {
 		return undefined;
 	}
@@ -81,48 +87,39 @@ export class WorkerResourceMaterializer {
 		if (pointer.kind !== "skill" && pointer.kind !== "prompt") {
 			return { ok: false, code: "unsupported_pointer", pointerId };
 		}
-		const filePath = admittedFilePath(pointer);
+		const filePath = pointer.readOnly && admittedFilePath(pointer.kind, pointer.uri, pointerId);
 		if (!filePath) return { ok: false, code: "invalid_pointer", pointerId };
-		let fileDescriptor: number | undefined;
+		const remaining = this.maxTotalBytes - this.totalBytes;
+		const limit = Math.min(this.maxResourceBytes, remaining);
 		try {
+			// Reject over-budget files before opening them, even when they are unreadable.
 			const initial = lstatSync(filePath);
 			if (!initial.isFile()) return { ok: false, code: "not_regular_file", pointerId };
 			if (initial.size > this.maxResourceBytes) return { ok: false, code: "resource_oversize", pointerId };
-			if (initial.size > this.maxTotalBytes - this.totalBytes) {
-				return { ok: false, code: "aggregate_oversize", pointerId };
-			}
-			fileDescriptor = openSync(filePath, "r");
-			const before = fstatSync(fileDescriptor);
-			if (!before.isFile() || !sameFileVersion(initial, before)) {
-				return { ok: false, code: "pointer_changed", pointerId };
-			}
-			const remainingTotalBytes = this.maxTotalBytes - this.totalBytes;
-			const readLimit = Math.min(this.maxResourceBytes, remainingTotalBytes);
-			const content = readFileDescriptorBoundedSync(fileDescriptor, readLimit);
-			if (!content) {
-				return {
-					ok: false,
-					code: readLimit < this.maxResourceBytes ? "aggregate_oversize" : "resource_oversize",
-					pointerId,
-				};
-			}
-			const after = fstatSync(fileDescriptor);
-			if (!sameFileVersion(before, after) || content.byteLength !== before.size) {
-				return { ok: false, code: "pointer_changed", pointerId };
-			}
-			if (content.byteLength > this.maxResourceBytes) return { ok: false, code: "resource_oversize", pointerId };
-			if (content.byteLength > this.maxTotalBytes - this.totalBytes) {
-				return { ok: false, code: "aggregate_oversize", pointerId };
-			}
-			const digest = createHash("sha256").update(content).digest("hex");
+			if (initial.size > remaining) return { ok: false, code: "aggregate_oversize", pointerId };
+			const content = withStableFileDescriptorSync(filePath, "Worker resource", (fd, opened) => {
+				if (!sameFileVersion(initial, opened)) return undefined;
+				const bytes = readFileDescriptorBoundedSync(fd, limit);
+				// The overflow probe takes priority over the subsequent version check on a growing file.
+				if (!bytes) throw new BoundedReadError("Worker resource grew past its byte limit.", "limit");
+				return bytes.byteLength === opened.size ? bytes : undefined;
+			});
+			if (!content) return { ok: false, code: "pointer_changed", pointerId };
+			const digest = sha256Hex(content);
 			if (pointer.digest && pointer.digest !== digest) return { ok: false, code: "digest_mismatch", pointerId };
 			this.totalBytes += content.byteLength;
 			return { ok: true, pointer: structuredClone(pointer), content: content.toString("utf-8"), digest };
 		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			return { ok: false, code: code === "ENOENT" ? "missing_pointer" : "read_failed", pointerId };
-		} finally {
-			if (fileDescriptor !== undefined) closeSync(fileDescriptor);
+			if (error instanceof BoundedReadError && error.reason === "limit") {
+				const code = limit < this.maxResourceBytes ? "aggregate_oversize" : "resource_oversize";
+				return { ok: false, code, pointerId };
+			}
+			if (
+				error instanceof FileSnapshotChangedError ||
+				(error instanceof BoundedReadError && error.reason === "not_regular")
+			)
+				return { ok: false, code: "pointer_changed", pointerId };
+			return { ok: false, code: isMissingFileError(error) ? "missing_pointer" : "read_failed", pointerId };
 		}
 	}
 }

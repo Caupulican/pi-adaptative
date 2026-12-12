@@ -148,15 +148,16 @@ export function settledAnswer(
 
 function decisiveAnswer(answer: unknown, expected: boolean, thresholds: NoulBandThresholds): boolean {
 	if (!answer || typeof answer !== "object") return false;
-	const record = answer as { band?: unknown; direction?: unknown; noul?: unknown };
-	if (typeof record.band === "string") {
-		if (record.band !== "hard_pass" && record.band !== "hard_fail") return false;
-		const direction = record.direction === "required_false" ? "required_false" : "required_true";
-		return settledFromBand(record.band, direction) === expected;
+	if ("band" in answer && typeof answer.band === "string") {
+		return (
+			(answer.band === "hard_pass" || answer.band === "hard_fail") && settledAnswer(answer, thresholds) === expected
+		);
 	}
+	// A hard failure in the opposite direction can fall short of this direction's hard pass.
 	return (
-		isNoulProbability(record.noul) &&
-		noulBand(record.noul, expected ? "required_true" : "required_false", thresholds) === "hard_pass"
+		"noul" in answer &&
+		isNoulProbability(answer.noul) &&
+		noulBand(answer.noul, expected ? "required_true" : "required_false", thresholds) === "hard_pass"
 	);
 }
 

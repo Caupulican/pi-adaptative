@@ -32,8 +32,9 @@ import {
 	type ProviderRefreshLease,
 } from "./auth-storage-backend.ts";
 import { IndependentObserverSet } from "./observer-dispatch.ts";
-import { getCachedCommandResult, isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
+import { resolveConfigValue } from "./resolve-config-value.ts";
 import { isCredentialSecretKey } from "./secrets/credential-content-mock.ts";
+import { isRecordObject } from "./util/value-guards.ts";
 
 export {
 	type AuthStorageBackend,
@@ -57,11 +58,10 @@ export type AuthCredential = ApiKeyCredential | OAuthCredential;
 export type AuthStorageData = Record<string, AuthCredential>;
 
 function storedOAuthCredential(credentials: OAuthCredentials): OAuthCredential {
-	const { type: _type, refreshRefused: _refreshRefused, ...providerCredentials } = credentials;
-	return { type: "oauth", ...providerCredentials };
+	return { type: "oauth", ...providerOAuthCredentials(credentials) };
 }
 
-function providerOAuthCredentials(credentials: OAuthCredential): OAuthCredentials {
+function providerOAuthCredentials(credentials: OAuthCredentials): OAuthCredentials {
 	const { type: _type, refreshRefused: _refreshRefused, ...providerCredentials } = credentials;
 	return providerCredentials;
 }
@@ -234,8 +234,7 @@ export class AuthStorage {
 			return {};
 		}
 		const data: unknown = JSON.parse(stripBom(content));
-		if (!data || typeof data !== "object" || Array.isArray(data))
-			throw new Error("Credential storage must contain a JSON object.");
+		if (!isRecordObject(data)) throw new Error("Credential storage must contain a JSON object.");
 		return data as AuthStorageData;
 	}
 
@@ -257,11 +256,7 @@ export class AuthStorage {
 			this.unpersistedChanges.clear();
 			this.staleRefreshAttempted.clear();
 			this.refusedRefreshTokens.clear();
-			for (const [providerId, cred] of Object.entries(this.data)) {
-				if (cred?.type === "oauth" && cred.refreshRefused && cred.refresh) {
-					this.refusedRefreshTokens.set(providerId, cred.refresh);
-				}
-			}
+			for (const [providerId, cred] of Object.entries(this.data)) this.syncRefreshRefusal(providerId, cred);
 			this.reloadRevision = ++this.dataRevision;
 			this.providerRevisions.clear();
 			this.loadError = null;
@@ -312,15 +307,19 @@ export class AuthStorage {
 		pending.abort(new Error(`The sign-in for ${provider} was superseded by a newer credential change.`));
 	}
 
-	private changeCredential(provider: string, credential: AuthCredential | undefined): boolean {
-		this.supersedeLogin(provider);
-		const type = credential?.type ?? this.data[provider]?.type ?? this.unpersistedChanges.get(provider);
-		this.staleRefreshAttempted.delete(provider);
+	private syncRefreshRefusal(provider: string, credential: AuthCredential | undefined): void {
 		if (credential?.type === "oauth" && credential.refreshRefused && credential.refresh) {
 			this.refusedRefreshTokens.set(provider, credential.refresh);
 		} else {
 			this.refusedRefreshTokens.delete(provider);
 		}
+	}
+
+	private changeCredential(provider: string, credential: AuthCredential | undefined): boolean {
+		this.supersedeLogin(provider);
+		const type = credential?.type ?? this.data[provider]?.type ?? this.unpersistedChanges.get(provider);
+		this.staleRefreshAttempted.delete(provider);
+		this.syncRefreshRefusal(provider, credential);
 		if (credential) this.data[provider] = credential;
 		else delete this.data[provider];
 		this.providerRevisions.set(provider, ++this.dataRevision);
@@ -389,12 +388,7 @@ export class AuthStorage {
 		const cred = this.get(provider);
 		if (cred !== undefined) {
 			if (cred.type === "oauth") {
-				if (
-					Date.now() < cred.expires ||
-					(Boolean(cred.refresh) &&
-						!cred.refreshRefused &&
-						this.refusedRefreshTokens.get(provider) !== cred.refresh)
-				) {
+				if (Date.now() < cred.expires || (Boolean(cred.refresh) && !this.refreshRefused(provider, cred))) {
 					return true;
 				}
 			} else {
@@ -446,17 +440,13 @@ export class AuthStorage {
 		};
 		for (const [providerId, credential] of Object.entries(this.data)) {
 			if (credential.type === "api_key") {
-				add(
-					isCommandConfigValue(credential.key)
-						? getCachedCommandResult(credential.key)?.value
-						: resolveConfigValue(credential.key),
-				);
+				add(resolveConfigValue(credential.key, "cached-only"));
 				continue;
 			}
 			add(credential.access);
 			add(credential.refresh);
 			for (const [name, value] of Object.entries(credential)) {
-				if (name === "access" || name === "refresh" || isCredentialSecretKey(name)) {
+				if (name !== "access" && name !== "refresh" && isCredentialSecretKey(name)) {
 					if (typeof value === "string") add(value);
 				}
 			}
@@ -650,29 +640,15 @@ export class AuthStorage {
 						const credential = current[providerId];
 						if (credential?.type !== "oauth") return { result: undefined };
 						const reconciled = reconcileRefreshCommit(credential);
-						if (reconciled) {
-							fallbackCandidate = reconciled;
-							fallbackRevision = commitRevision.provider;
-							return {
-								result: reconciled,
-								...(isDeepStrictEqual(credential, reconciled)
-									? {}
-									: { nextData: { ...current, [providerId]: reconciled } }),
-							};
-						}
-						if (!isDeepStrictEqual(credential, posted)) {
+						if (!reconciled && !isDeepStrictEqual(credential, posted)) {
 							return { result: Date.now() < credential.expires ? credential : undefined };
 						}
-						if (isDeepStrictEqual(posted, finalReceived)) {
-							fallbackCandidate = finalReceived;
-							fallbackRevision = commitRevision.provider;
-							return { result: finalReceived.refreshRefused ? undefined : finalReceived };
-						}
-						fallbackCandidate = finalReceived;
+						const next = reconciled ?? finalReceived;
+						fallbackCandidate = next;
 						fallbackRevision = commitRevision.provider;
 						return {
-							result: finalReceived.refreshRefused ? undefined : finalReceived,
-							nextData: { ...current, [providerId]: finalReceived },
+							result: next.refreshRefused ? undefined : next,
+							...(isDeepStrictEqual(credential, next) ? {} : { nextData: { ...current, [providerId]: next } }),
 						};
 					},
 					commitRevision,
@@ -734,13 +710,6 @@ export class AuthStorage {
 		if (assertAvailable) await assertAvailable.call(this.storage, providerId);
 	}
 
-	/**
-	 * Whether a stored OAuth credential must be refreshed before use: when it expired, or when the
-	 * provider finds it stale (still valid, stored by an older version that lacks data it now reads).
-	 * A stale credential stays usable, so its upgrade is tried once per credential state in this
-	 * process: a provider whose refresh keeps failing is not re-asked on every request, while a
-	 * newly stored or reloaded credential remains eligible.
-	 */
 	private noteRefreshRefusal(providerId: string, credential: OAuthCredentials, error: unknown): void {
 		const rejection = error instanceof Error && !(error instanceof OAuthRefreshRejectedError) ? error.cause : error;
 		if (rejection instanceof OAuthRefreshRejectedError) this.refusedRefreshTokens.set(providerId, credential.refresh);
@@ -758,6 +727,13 @@ export class AuthStorage {
 		this.staleRefreshAttempted.set(providerId, this.staleCredentialKey(credential));
 	}
 
+	/**
+	 * Whether a stored OAuth credential must be refreshed before use: when it expired, or when the
+	 * provider finds it stale (still valid, stored by an older version that lacks data it now reads).
+	 * A stale credential stays usable, so its upgrade is tried once per credential state in this
+	 * process: a provider whose refresh keeps failing is not re-asked on every request, while a
+	 * newly stored or reloaded credential remains eligible.
+	 */
 	private needsOAuthRefresh(providerId: string, provider: OAuthProviderInterface, cred: OAuthCredentials): boolean {
 		if (Date.now() >= cred.expires) return true;
 		return (
@@ -766,80 +742,52 @@ export class AuthStorage {
 		);
 	}
 
-	/**
-	 * Rotate an expired token or update stale provider-owned account state. Both operations share
-	 * the provider refresh lock, but only token rotation can permanently refuse a refresh token.
-	 */
-	private async refreshOAuthTokenWithLock(
-		providerId: OAuthProviderId,
-		onStaleUpgrade?: () => void,
-	): Promise<{ apiKey: string; newCredentials: OAuthCredentials } | null> {
-		const provider = getOAuthProvider(providerId);
-		if (!provider) {
-			return null;
-		}
-
-		const newCredentials = await this.withOAuthRefreshLock(providerId, provider, async (cred, signal) => {
-			if (!this.needsOAuthRefresh(providerId, provider, cred)) {
-				return cred;
-			}
-			if (cred.refreshRefused || this.refusedRefreshTokens.get(providerId) === cred.refresh) {
-				return Date.now() < cred.expires ? cred : undefined;
-			}
-			const expired = Date.now() >= cred.expires;
-			if (!expired) {
-				this.markStaleRefreshAttempted(providerId, cred);
-				onStaleUpgrade?.();
-			}
-			try {
-				if (expired && provider.requiresRefreshPersistencePreflight) {
-					await this.preflightRefreshPersistence(providerId);
-				}
-				return expired
-					? await refreshOAuthToken(provider, cred, { signal })
-					: await updateOAuthCredentials(provider, cred);
-			} catch (error) {
-				if (expired) this.noteRefreshRefusal(providerId, cred, error);
-				throw error;
-			}
-		});
-		return newCredentials ? { apiKey: provider.getApiKey(newCredentials), newCredentials } : null;
+	private refreshRefused(providerId: string, cred: OAuthCredential): boolean {
+		return !!cred.refreshRefused || this.refusedRefreshTokens.get(providerId) === cred.refresh;
 	}
 
-	/**
-	 * Recover an OAuth credential rejected before a response body was consumed.
-	 * The lock re-checks the file so a concurrent process's rotation wins without
-	 * causing an unnecessary refresh.
-	 */
-	async recoverRejectedOAuthApiKey(providerId: string, rejectedApiKey: string): Promise<string | undefined> {
-		if (this.runtimeOverrides.has(providerId)) return undefined;
-		const provider = getOAuthProvider(providerId);
-		if (!provider) return undefined;
-
-		const recovered = await this.withOAuthRefreshLock(providerId, provider, async (credential, signal) => {
-			const currentKey = provider.getApiKey(credential);
-			if (currentKey !== rejectedApiKey && Date.now() < credential.expires) {
-				return credential;
-			}
-			if (credential.refreshRefused || this.refusedRefreshTokens.get(providerId) === credential.refresh)
-				return undefined;
-
-			try {
-				if (provider.requiresRefreshPersistencePreflight) {
-					await this.preflightRefreshPersistence(providerId);
+	/** Choose reuse, metadata upgrade or rotation against the credential reread under the lock. */
+	private async refreshOAuthTokenWithLock(
+		providerId: string,
+		provider: OAuthProviderInterface,
+		intent: { rejectedApiKey: string } | { onStaleUpgrade: () => void },
+	): Promise<string | undefined> {
+		const refreshed = await this.withOAuthRefreshLock(providerId, provider, async (cred, signal) => {
+			if ("rejectedApiKey" in intent) {
+				if (provider.getApiKey(cred) !== intent.rejectedApiKey && Date.now() < cred.expires) return cred;
+				if (this.refreshRefused(providerId, cred)) return undefined;
+			} else {
+				if (!this.needsOAuthRefresh(providerId, provider, cred)) return cred;
+				if (this.refreshRefused(providerId, cred)) return Date.now() < cred.expires ? cred : undefined;
+				const expired = Date.now() >= cred.expires;
+				if (!expired) {
+					this.markStaleRefreshAttempted(providerId, cred);
+					intent.onStaleUpgrade();
+					return await updateOAuthCredentials(provider, cred);
 				}
-				return await refreshOAuthToken(provider, credential, { signal });
+			}
+			try {
+				if (provider.requiresRefreshPersistencePreflight) await this.preflightRefreshPersistence(providerId);
+				return await refreshOAuthToken(provider, cred, { signal });
 			} catch (error) {
-				if (error instanceof OAuthRefreshCompletedError) throw error;
-				this.noteRefreshRefusal(providerId, credential, error);
+				if ("rejectedApiKey" in intent && error instanceof OAuthRefreshCompletedError) throw error;
+				this.noteRefreshRefusal(providerId, cred, error);
+				if ("onStaleUpgrade" in intent) throw error;
 				this.recordError(error);
 				return undefined;
 			}
 		});
-		const recoveredKey = recovered ? provider.getApiKey(recovered) : undefined;
-		// A foreign metadata edit can retain the very key that triggered recovery.
-		// Preserve that write, but do not present the rejected key as a repaired one.
-		return recoveredKey !== rejectedApiKey ? recoveredKey : undefined;
+		const key = refreshed ? provider.getApiKey(refreshed) : undefined;
+		// A concurrent metadata edit can retain the key that triggered recovery.
+		return "rejectedApiKey" in intent && key === intent.rejectedApiKey ? undefined : key;
+	}
+
+	/** Recover a rejected stored key without rotating a concurrent replacement. */
+	async recoverRejectedOAuthApiKey(providerId: string, rejectedApiKey: string): Promise<string | undefined> {
+		if (this.runtimeOverrides.has(providerId)) return undefined;
+		const provider = getOAuthProvider(providerId);
+		if (!provider) return undefined;
+		return this.refreshOAuthTokenWithLock(providerId, provider, { rejectedApiKey });
 	}
 
 	/**
@@ -897,11 +845,11 @@ export class AuthStorage {
 		let staleOnlyUpgrade = false;
 		const revision = this.captureOAuthStorageRevision(providerId);
 		try {
-			const refreshed = (
-				await this.refreshOAuthTokenWithLock(providerId, () => {
+			const refreshed = await this.refreshOAuthTokenWithLock(providerId, provider, {
+				onStaleUpgrade: () => {
 					staleOnlyUpgrade = true;
-				})
-			)?.apiKey;
+				},
+			});
 			if (refreshed !== undefined) return refreshed;
 			// No refresh happened. Either the credential is gone from the file (another process
 			// logged out — then there genuinely is no credential) or it is still the expired one.

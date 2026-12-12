@@ -18,7 +18,7 @@ import {
 	MAX_JOB_HOPS,
 	MAX_RESUME_ENTRIES,
 } from "./job-protocol.ts";
-import { activeExecutorJobs, executorRecordName, type JobStore, journalJob, readRunner } from "./job-store.ts";
+import { activeExecutorJobs, type JobStore, journalJob, readRunner, remoteRecordName } from "./job-store.ts";
 import { type LinkSettings, loadLinkSettings } from "./registry.ts";
 
 /** Whether this machine runs jobs `peer` places: the owner's choice, else yes from the hub it joined and no otherwise. */
@@ -85,7 +85,7 @@ export class JobHost {
 	}
 
 	async offer(peer: LinkPeer, offer: JobOffer, now = Date.now()): Promise<void> {
-		const name = executorRecordName(peer.machineId, offer.jobId);
+		const name = remoteRecordName(peer.machineId, offer.jobId);
 		const digest = digestOffer(offer);
 		const existing = this.store.in.inspect(name);
 		// A record this build cannot read is neither absent nor a conflict it can judge: nothing is answered and nothing is written over it.
@@ -146,7 +146,7 @@ export class JobHost {
 	 * `offer_failed`. A record this build cannot read takes no answer, as in `offer`.
 	 */
 	async offerFailed(peer: LinkPeer, offer: JobOffer): Promise<void> {
-		if (this.store.in.inspect(executorRecordName(peer.machineId, offer.jobId)).kind !== "absent")
+		if (this.store.in.inspect(remoteRecordName(peer.machineId, offer.jobId)).kind !== "absent")
 			return this.offer(peer, offer);
 		this.refuse(peer, offer.jobId, "offer_failed");
 	}
@@ -225,7 +225,7 @@ export class JobHost {
 
 	/** The placer's resume names a job it placed here: unknown is refused (it ends as lost there), known is resent. */
 	resume(peer: LinkPeer, entry: JobResumeEntry): void {
-		const state = this.store.in.inspect(executorRecordName(peer.machineId, entry.jobId));
+		const state = this.store.in.inspect(remoteRecordName(peer.machineId, entry.jobId));
 		// An unreadable record is not an absent one: nothing is refused for it, so the placer keeps its job until the record reads again.
 		if (state.kind === "unreadable") return;
 		if (state.kind === "absent") {
@@ -242,7 +242,7 @@ export class JobHost {
 			if (held.peer === peer.machineId) this.cancel(peer, held.jobId, held.reason);
 		for (const record of this.store.in.list()) {
 			if (record.placerId !== peer.machineId) continue;
-			const name = executorRecordName(record.placerId, record.jobId);
+			const name = remoteRecordName(record.placerId, record.jobId);
 			let sent = Math.max(this.sent.get(name) ?? 0, record.ackedSeq);
 			for (const entry of record.outbox) {
 				if (entry.seq <= sent) continue;

@@ -69,10 +69,7 @@ export interface PendingControlRecovery {
 	readonly retirements?: ReadonlyMap<string, SidecarRetirementBucket>;
 }
 
-const orphanedControlRecovery = new Map<
-	string,
-	{ readonly rollbacks: Map<string, PendingControlRollback>; readonly replies: Map<string, PendingDecisionReply> }
->();
+const orphanedControlRecovery = new Map<string, RecoveryMaps>();
 
 /** Whether `channel` + `eventDigest` has any queued rollback or deferred reply awaiting recovery. */
 export function hasControlRecoveryFor(
@@ -545,6 +542,18 @@ export function storeOrphanedControlRecovery(agentDir: string, source: PendingCo
 	scheduleOrphanedRetry(agentDir);
 }
 
+function moveRecoveryItems<T extends { readonly channel: string }>(
+	source: Map<string, T>,
+	destination: (channel: string) => Map<string, T> | undefined,
+): void {
+	for (const [key, item] of source) {
+		const target = destination(item.channel);
+		if (!target) continue;
+		target.set(key, item);
+		source.delete(key);
+	}
+}
+
 /** Take and clear orphaned control recovery state waiting for `agentDir` (optionally scoped by `canHold`). */
 export function takeOrphanedControlRecovery(
 	agentDir: string,
@@ -567,16 +576,8 @@ export function takeOrphanedControlRecovery(
 	}
 	const rollbacks = new Map<string, PendingControlRollback>();
 	const replies = new Map<string, PendingDecisionReply>();
-	for (const [key, rb] of entry.rollbacks) {
-		if (!canHold(rb.channel)) continue;
-		rollbacks.set(key, rb);
-		entry.rollbacks.delete(key);
-	}
-	for (const [key, reply] of entry.replies) {
-		if (!canHold(reply.channel)) continue;
-		replies.set(key, reply);
-		entry.replies.delete(key);
-	}
+	moveRecoveryItems(entry.rollbacks, (channel) => (canHold(channel) ? rollbacks : undefined));
+	moveRecoveryItems(entry.replies, (channel) => (canHold(channel) ? replies : undefined));
 	if (entry.rollbacks.size === 0 && entry.replies.size === 0) {
 		orphanedControlRecovery.delete(agentDir);
 		clearOrphanedRetry(agentDir);
@@ -1033,11 +1034,9 @@ export function handoffControlRecovery<
 	},
 ): ReadonlySet<string> {
 	const targetChannel = options?.channel;
-	const byChannel = new Map<
-		string,
-		{ readonly rollbacks: Map<string, PendingControlRollback>; readonly replies: Map<string, PendingDecisionReply> }
-	>();
+	const byChannel = new Map<string, RecoveryMaps>();
 	const bucket = (channel: string) => {
+		if (targetChannel !== undefined && channel !== targetChannel) return undefined;
 		let entry = byChannel.get(channel);
 		if (!entry) {
 			entry = { rollbacks: new Map(), replies: new Map() };
@@ -1045,16 +1044,8 @@ export function handoffControlRecovery<
 		}
 		return entry;
 	};
-	for (const [key, rb] of [...rollbacks]) {
-		if (targetChannel !== undefined && rb.channel !== targetChannel) continue;
-		bucket(rb.channel).rollbacks.set(key, rb);
-		rollbacks.delete(key);
-	}
-	for (const [key, reply] of [...replies]) {
-		if (targetChannel !== undefined && reply.channel !== targetChannel) continue;
-		bucket(reply.channel).replies.set(key, reply);
-		replies.delete(key);
-	}
+	moveRecoveryItems(rollbacks, (channel) => bucket(channel)?.rollbacks);
+	moveRecoveryItems(replies, (channel) => bucket(channel)?.replies);
 	const retiredByChannel = options?.persistedChannels
 		? takeSessionRetirements(options.persistedChannels, targetChannel)
 		: new Map<string, SidecarRetirementBucket>();

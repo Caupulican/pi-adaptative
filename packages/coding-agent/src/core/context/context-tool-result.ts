@@ -2,6 +2,7 @@ import type { ToolResultMessage } from "@caupulican/pi-ai";
 import { isImmutableHistoryMessage } from "../../kernel/message-revision.ts";
 import { CURATION_RELEVANCE_CONTENT_MAX_CHARS } from "./brain-curator.ts";
 import { sliceContextVisibilityExcerpt } from "./context-query-visibility.ts";
+import { textBlockParts } from "./message-text.ts";
 import { formatArtifactNotice } from "./tool-output-packer.ts";
 
 export const MAX_TOOL_RESULT_ARTIFACT_IDS = 8;
@@ -45,16 +46,8 @@ export function uncoveredToolResultBlocks(
 	});
 }
 
-function toolResultTextParts(message: ToolResultMessage): string[] {
-	const parts: string[] = [];
-	for (const part of message.content) {
-		if (part.type === "text") parts.push(part.text);
-	}
-	return parts;
-}
-
 export function getToolResultText(message: ToolResultMessage): string {
-	return toolResultTextParts(message).join("\n");
+	return textBlockParts(message.content).join("\n");
 }
 
 interface ToolResultPolicyText {
@@ -64,12 +57,11 @@ interface ToolResultPolicyText {
 
 const policyTextByMessage = new WeakMap<ToolResultMessage, ToolResultPolicyText>();
 
-/** Measure the joined text and retain only the bounded evidence that curation actually reads. */
-export function getToolResultPolicyText(message: ToolResultMessage): ToolResultPolicyText {
-	const cached = policyTextByMessage.get(message);
-	if (cached) return cached;
-	const parts = toolResultTextParts(message);
-	let originalChars = Math.max(0, parts.length - 1);
+/** Match the joined text without allocating a second copy of a multi-block tool result. */
+export function measureToolResultText(message: ToolResultMessage) {
+	const parts = textBlockParts(message.content);
+	const separators = Math.max(0, parts.length - 1);
+	let originalChars = separators;
 	for (let index = 0; index < parts.length; index++) {
 		const part = parts[index]!;
 		// Match Array.join conversion even for malformed extension content.
@@ -77,6 +69,14 @@ export function getToolResultPolicyText(message: ToolResultMessage): ToolResultP
 		parts[index] = text;
 		originalChars += text.length;
 	}
+	return { parts, originalChars, separators };
+}
+
+/** Measure the joined text and retain only the bounded evidence that curation actually reads. */
+export function getToolResultPolicyText(message: ToolResultMessage): ToolResultPolicyText {
+	const cached = policyTextByMessage.get(message);
+	if (cached) return cached;
+	const { parts, originalChars } = measureToolResultText(message);
 	const excerpt = sliceContextVisibilityExcerpt(originalChars, CURATION_RELEVANCE_CONTENT_MAX_CHARS, (start, end) => {
 		const chunks: string[] = [];
 		let offset = 0;

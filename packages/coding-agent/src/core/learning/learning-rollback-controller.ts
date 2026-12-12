@@ -1,12 +1,14 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { PI_OKF_TYPES, type PiOkfType } from "../context/okf-memory.ts";
 import { KeyedSingleFlight } from "../models/runtime-operation-coordinator.ts";
-import { classifyCustomEntryPersisted, MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../session-entry-persistence.ts";
+import { MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../session-entry-persistence.ts";
 import { isSessionAppendAnchorCurrent, type SessionAppendAnchor } from "../session-snapshot.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { hasOnlyKeys, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import {
+	confirmLearningEntry,
 	createLearningAuditId,
 	getLearningAuditSnapshots,
 	isLearningAuditRecord,
@@ -96,10 +98,6 @@ export function prepareRollback(plan: LearningRollbackPlan): PreparedLearningRol
 	}
 }
 
-function auditDigest(audit: LearningAuditRecord): string {
-	return createHash("sha256").update(JSON.stringify(audit)).digest("hex");
-}
-
 function rollbackReceipt(audit: LearningAuditRecord, id: string, createdAt: string): LearningAuditRecord {
 	return {
 		id,
@@ -131,8 +129,7 @@ function parseSnapshot(value: unknown): RollbackSnapshot {
 		!value.operationId ||
 		typeof value.auditId !== "string" ||
 		!value.auditId ||
-		typeof value.auditDigest !== "string" ||
-		!/^[a-f0-9]{64}$/.test(value.auditDigest) ||
+		!isSha256Hex(value.auditDigest) ||
 		!isPlainRecord(value.anchor) ||
 		!hasOnlyKeys(value.anchor, ["sessionId", "leafId"]) ||
 		typeof value.anchor.sessionId !== "string" ||
@@ -180,7 +177,7 @@ export class LearningRollbackController {
 				if (receipt?.action !== "rollback" || receipt.rollbackOf !== auditId) continue;
 				if (audits.filter((candidate) => candidate.id === receipt.id).length !== 1)
 					return { ok: false, reason: "ambiguous_audit_id" };
-				if (!this.confirm(manager, entry.id, LEARNING_AUDIT_CUSTOM_TYPE, entry.data))
+				if (!confirmLearningEntry(manager, entry.id, LEARNING_AUDIT_CUSTOM_TYPE, entry.data))
 					return { ok: false, reason: "rollback_receipt_pending" };
 				this.retained.delete(auditId);
 				return { ok: false, reason: "already_rolled_back" };
@@ -190,7 +187,7 @@ export class LearningRollbackController {
 			if (!prepared) return { ok: false, reason: "invalid_rollback_plan" };
 			const blocked = this.deps.blocked?.(prepared);
 			if (blocked) return { ok: false, reason: blocked };
-			const digest = auditDigest(audit);
+			const digest = sha256Json(audit);
 			let retained = this.retained.get(auditId);
 			if (!retained) {
 				let previous: { snapshot: RollbackSnapshot; entryId: string } | undefined;
@@ -234,7 +231,7 @@ export class LearningRollbackController {
 					return { ok: false, reason: "rollback_outcome_unknown" };
 				if (
 					previous?.snapshot.phase === "unchanged" &&
-					!this.confirm(manager, previous.entryId, ROLLBACK_CUSTOM_TYPE, previous.snapshot)
+					!confirmLearningEntry(manager, previous.entryId, ROLLBACK_CUSTOM_TYPE, previous.snapshot)
 				)
 					return { ok: false, reason: "rollback_receipt_pending" };
 				if (this.retained.size >= MAX_PENDING_ROLLBACKS) return { ok: false, reason: "rollback_journal_capacity" };
@@ -275,7 +272,7 @@ export class LearningRollbackController {
 				const matching = getLearningAuditSnapshots(manager.getEntries()).filter(
 					(candidate) => candidate.id === auditId,
 				);
-				return matching.length === 1 && auditDigest(matching[0]) === digest;
+				return matching.length === 1 && sha256Json(matching[0]) === digest;
 			};
 			if (!current()) return { ok: false, reason: "rollback_context_changed" };
 			if (audits.some((candidate) => candidate.id === retained.snapshot.receipt.id))
@@ -285,7 +282,7 @@ export class LearningRollbackController {
 				return { ok: false, reason: "rollback_receipt_pending" };
 			if (retained.stage === "prepared") {
 				retained.intentEntryId ??= manager.appendCustomEntry(ROLLBACK_CUSTOM_TYPE, retained.snapshot);
-				if (!this.confirm(manager, retained.intentEntryId, ROLLBACK_CUSTOM_TYPE, retained.snapshot))
+				if (!confirmLearningEntry(manager, retained.intentEntryId, ROLLBACK_CUSTOM_TYPE, retained.snapshot))
 					return { ok: false, reason: "rollback_intent_pending" };
 				if (!current()) return { ok: false, reason: "rollback_context_changed" };
 				// A refusal permits retry only when the mutation owner proves that nothing changed.
@@ -309,7 +306,7 @@ export class LearningRollbackController {
 			}
 			if (!current()) return { ok: false, reason: "rollback_context_changed" };
 			retained.appliedEntryId ??= manager.appendCustomEntry(ROLLBACK_CUSTOM_TYPE, retained.snapshot);
-			if (!this.confirm(manager, retained.appliedEntryId, ROLLBACK_CUSTOM_TYPE, retained.snapshot))
+			if (!confirmLearningEntry(manager, retained.appliedEntryId, ROLLBACK_CUSTOM_TYPE, retained.snapshot))
 				return { ok: false, reason: "rollback_receipt_pending" };
 			if (!current()) return { ok: false, reason: "rollback_context_changed" };
 			if (
@@ -323,7 +320,7 @@ export class LearningRollbackController {
 				record: retained.snapshot.receipt,
 			});
 			if (
-				!this.confirm(manager, retained.receiptEntryId, LEARNING_AUDIT_CUSTOM_TYPE, {
+				!confirmLearningEntry(manager, retained.receiptEntryId, LEARNING_AUDIT_CUSTOM_TYPE, {
 					version: 1,
 					record: retained.snapshot.receipt,
 				})
@@ -351,20 +348,11 @@ export class LearningRollbackController {
 	private confirmUnchanged(retained: RetainedRollback): boolean {
 		const { manager, snapshot } = retained;
 		retained.unchangedEntryId ??= manager.appendCustomEntry(ROLLBACK_CUSTOM_TYPE, snapshot);
-		if (!this.confirm(manager, retained.unchangedEntryId, ROLLBACK_CUSTOM_TYPE, snapshot)) return false;
+		if (!confirmLearningEntry(manager, retained.unchangedEntryId, ROLLBACK_CUSTOM_TYPE, snapshot)) return false;
 		// The next attempt appends a fresh intent on the branch that contains this acknowledgement.
 		retained.snapshot = { ...snapshot, phase: "intent" };
 		retained.intentEntryId = undefined;
 		retained.stage = "prepared";
 		return true;
-	}
-
-	private confirm(manager: SessionManager, entryId: string, customType: string, data: unknown): boolean {
-		if (!manager.isPersisted()) return true;
-		const state = classifyCustomEntryPersisted(manager, entryId, customType, (stored) =>
-			isDeepStrictEqual(stored, data),
-		);
-		if (state === "conflict") throw new Error("Learning rollback persistence conflicts with its intended record");
-		return state === "persisted";
 	}
 }

@@ -42,6 +42,7 @@ import {
 	isTypeStartToken,
 	looksLikeArrowTokens,
 	type NodeFactory,
+	type NodeFields,
 	skipTypeAnnotation,
 	skipTypeArgs,
 	skipTypeScriptDeclaration,
@@ -80,6 +81,14 @@ const BINARY_PRECEDENCE: Readonly<Record<string, number>> = {
 
 const UNARY_OPS = new Set<UnaryOperator>(["!", "~", "+", "-", "typeof", "void", "delete"]);
 
+function isPropertyName(tok: Token): boolean {
+	return tok.type === "id" || tok.type === "kw" || tok.type === "string" || tok.type === "number";
+}
+
+function isUpdateOperator(tok: Token): boolean {
+	return tok.type === "op" && (tok.value === "++" || tok.value === "--");
+}
+
 export function parseScript(source: string): Program {
 	const tokens = tokenize(source);
 	const parser = new Parser(tokens);
@@ -111,18 +120,7 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		return tok;
 	}
 
-	private loc(tok: Token = this.cur()): SourceLoc {
-		return { line: tok.line, column: tok.column };
-	}
-
-	node<K extends string, T extends { readonly type: K }>(loc: SourceLoc, fields: T): T & SourceLoc {
-		if (++this.nodeCount > MAX_AST_NODES) {
-			throw new CodeModeLimitError(`Script exceeds maximum AST node limit of ${MAX_AST_NODES}`);
-		}
-		return { ...fields, line: loc.line, column: loc.column };
-	}
-
-	locNode<T extends object>(loc: SourceLoc, fields: T): T & SourceLoc {
+	node<const T extends NodeFields>(loc: SourceLoc, fields: T): T & SourceLoc {
 		if (++this.nodeCount > MAX_AST_NODES) {
 			throw new CodeModeLimitError(`Script exceeds maximum AST node limit of ${MAX_AST_NODES}`);
 		}
@@ -164,8 +162,21 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		return this.next();
 	}
 
-	private assertAllowedIdentifier(name: string, loc: SourceLoc): string {
-		return assertAllowedIdentifierName(name, loc);
+	private readIdentifier(): string {
+		const tok = this.expect("id");
+		return assertAllowedIdentifierName(tok.value, tok);
+	}
+
+	private identifierPattern(tok: Token): Pattern {
+		return this.node(tok, { type: "IdentifierPattern", name: assertAllowedIdentifierName(tok.value, tok) });
+	}
+
+	private eatAsyncFunctionPrefix(): boolean {
+		if (!this.match("id", "async")) return false;
+		const next = this.peek();
+		if (next.lineTerminatorBefore || next.type !== "kw" || next.value !== "function") return false;
+		this.next();
+		return true;
 	}
 
 	consumeSemicolon(): void {
@@ -178,7 +189,7 @@ class Parser implements TypeSkipCursor, NodeFactory {
 	}
 
 	parseProgram(): Program {
-		const start = this.loc();
+		const start = this.cur();
 		const body: Statement[] = [];
 		while (!this.match("eof")) {
 			body.push(this.parseStatement());
@@ -186,13 +197,18 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		return this.node(start, { type: "Program", body });
 	}
 
+	private allowedToken(context: "statement" | "construct"): Token {
+		const tok = this.cur();
+		if (tok.type === "kw" && FORBIDDEN_KEYWORDS.has(tok.value)) {
+			throw new CodeModeSecurityError(`Forbidden ${context} '${tok.value}' (line ${tok.line}:${tok.column})`);
+		}
+		return tok;
+	}
+
 	private parseStatement(): Statement {
 		this.enter();
 		try {
-			const tok = this.cur();
-			if (tok.type === "kw" && FORBIDDEN_KEYWORDS.has(tok.value)) {
-				throw new CodeModeSecurityError(`Forbidden statement '${tok.value}' (line ${tok.line}:${tok.column})`);
-			}
+			const tok = this.allowedToken("statement");
 			if (isTypeScriptDeclaration(this)) {
 				skipTypeScriptDeclaration(this);
 				return this.node(tok, { type: "EmptyStatement" });
@@ -235,16 +251,7 @@ class Parser implements TypeSkipCursor, NodeFactory {
 						throw new CodeModeSyntaxError("Class declarations are not supported", tok.line, tok.column);
 				}
 			}
-			if (
-				tok.type === "id" &&
-				tok.value === "async" &&
-				!this.peek(1).lineTerminatorBefore &&
-				this.peek(1).type === "kw" &&
-				this.peek(1).value === "function"
-			) {
-				this.next();
-				return this.parseFunctionDeclaration(true);
-			}
+			if (this.eatAsyncFunctionPrefix()) return this.parseFunctionDeclaration(true);
 			if (tok.type === "id" && this.peek(1).type === "punc" && this.peek(1).value === ":") {
 				const label = this.next().value;
 				this.next();
@@ -276,9 +283,8 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		const kind = start.value as "const" | "let" | "var";
 		const declarations: VariableDeclarator[] = [];
 		do {
-			const dLoc = this.loc();
-			const id = this.parseBindingPattern();
-			if (this.eat("punc", ":")) skipTypeAnnotation(this, false);
+			const dLoc = this.cur();
+			const id = this.parseTypedBinding();
 			let init: Expression | null = null;
 			if (this.eat("assign", "=")) {
 				init = this.parseAssignment(!inForHeader);
@@ -293,48 +299,48 @@ class Parser implements TypeSkipCursor, NodeFactory {
 
 	private parseFunctionDeclaration(isAsync: boolean): FunctionDeclaration {
 		const start = this.expect("kw", "function");
-		const idTok = this.expect("id");
-		const id = this.assertAllowedIdentifier(idTok.value, idTok);
-		if (this.match("op", "<")) skipTypeArgs(this);
-		const params = this.parseParamList();
-		if (this.eat("punc", ":")) skipTypeAnnotation(this, true);
-		const body = this.parseBlock();
-		return this.node(start, { type: "FunctionDeclaration", id, params, body, async: isAsync });
+		const id = this.readIdentifier();
+		return this.node(start, { type: "FunctionDeclaration", id, ...this.parseFunctionTail(), async: isAsync });
 	}
 
-	private parseParamList(): Pattern[] {
+	private parseFunctionTail() {
+		skipTypeArgs(this);
+		const params = this.parseParamList(true);
+		return { params, body: this.parseBlock() };
+	}
+
+	private parseParamList(stopBeforeBlock: boolean): Pattern[] {
 		this.expect("punc", "(");
 		const params: Pattern[] = [];
 		while (!this.match("punc", ")")) {
-			const pLoc = this.loc();
-			if (this.eat("punc", "...")) {
-				const arg = this.parseBindingPattern();
-				if (this.eat("punc", ":")) skipTypeAnnotation(this, false);
-				params.push(this.node(pLoc, { type: "RestElement", argument: arg }));
+			const start = this.cur();
+			const rest = this.eat("punc", "...");
+			const binding = this.parseTypedBinding(!rest);
+			if (rest) {
+				params.push(this.node(start, { type: "RestElement", argument: binding }));
 				this.eat("punc", ",");
 				break;
 			}
-			let pat = this.parseBindingPattern();
-			this.eat("punc", "?");
-			if (this.eat("punc", ":")) skipTypeAnnotation(this, false);
-			if (this.eat("assign", "=")) {
-				pat = this.node(pLoc, { type: "AssignmentPattern", left: pat, right: this.parseAssignment(true) });
-			}
-			params.push(pat);
+			params.push(this.parsePatternElementWithDefault(binding));
 			if (!this.eat("punc", ",")) break;
 		}
 		this.expect("punc", ")");
+		if (this.eat("punc", ":")) skipTypeAnnotation(this, stopBeforeBlock);
 		return params;
+	}
+
+	private parseTypedBinding(allowOptional = false): Pattern {
+		const binding = this.parseBindingPattern();
+		if (allowOptional) this.eat("punc", "?");
+		if (this.eat("punc", ":")) skipTypeAnnotation(this, false);
+		return binding;
 	}
 
 	private parseBindingPattern(): Pattern {
 		this.enter();
 		try {
 			const tok = this.cur();
-			if (tok.type === "id") {
-				this.next();
-				return this.node(tok, { type: "IdentifierPattern", name: this.assertAllowedIdentifier(tok.value, tok) });
-			}
+			if (tok.type === "id") return this.identifierPattern(this.next());
 			if (tok.type === "punc" && tok.value === "[") return this.parseArrayPattern();
 			if (tok.type === "punc" && tok.value === "{") return this.parseObjectPattern();
 			throw new CodeModeSyntaxError(
@@ -358,7 +364,7 @@ class Parser implements TypeSkipCursor, NodeFactory {
 				items.push(null);
 				continue;
 			}
-			const eLoc = this.loc();
+			const eLoc = this.cur();
 			if (this.eat("punc", "...")) {
 				items.push(parseRest(eLoc));
 				if (stopOnRest) {
@@ -374,11 +380,9 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		return items;
 	}
 
-	private parsePatternElementWithDefault(): Pattern {
-		const loc = this.loc();
-		const pat = this.parseBindingPattern();
+	private parsePatternElementWithDefault(pat = this.parseBindingPattern()): Pattern {
 		return this.eat("assign", "=")
-			? this.node(loc, { type: "AssignmentPattern", left: pat, right: this.parseAssignment(true) })
+			? this.node(pat, { type: "AssignmentPattern", left: pat, right: this.parseAssignment(true) })
 			: pat;
 	}
 
@@ -392,21 +396,26 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		return this.node(start, { type: "ArrayPattern", elements });
 	}
 
-	private readPropertyKey(
-		allowComputedExpr: boolean,
-		context: string,
-	): { key: string | Expression; computed: boolean } {
+	private readPropertyKey(context: "object literal" | "destructuring"): string | Expression {
 		if (this.eat("punc", "[")) {
-			const key = allowComputedExpr ? this.parseAssignment(true) : this.parseExpression(true);
+			const key = context === "object literal" ? this.parseAssignment(true) : this.parseExpression(true);
 			this.expect("punc", "]");
-			return { key, computed: true };
+			return key;
 		}
-		const kTok = this.cur();
-		if (kTok.type === "id" || kTok.type === "kw" || kTok.type === "string" || kTok.type === "number") {
-			this.next();
-			return { key: kTok.value, computed: false };
+		const tok = this.cur();
+		if (isPropertyName(tok)) return this.next().value;
+		throw new CodeModeSyntaxError(`Expected property key in ${context}`, tok.line, tok.column);
+	}
+
+	private shorthandName(
+		key: string | Expression,
+		loc: SourceLoc,
+		context: "property name" | "destructuring key",
+	): string {
+		if (typeof key !== "string") {
+			throw new CodeModeSyntaxError(`Expected ':' after computed ${context}`, loc.line, loc.column);
 		}
-		throw new CodeModeSyntaxError(`Expected property key in ${context}`, kTok.line, kTok.column);
+		return assertAllowedIdentifierName(key, loc);
 	}
 
 	private parseObjectPattern(): ObjectPattern {
@@ -414,37 +423,34 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		const properties: ObjectPatternProperty[] = [];
 		let rest: Pattern | null = null;
 		while (!this.match("punc", "}")) {
-			const pLoc = this.loc();
+			const pLoc = this.cur();
 			if (this.eat("punc", "...")) {
 				rest = this.parseBindingPattern();
 				this.eat("punc", ",");
 				break;
 			}
-			const { key, computed } = this.readPropertyKey(false, "destructuring");
-			let value: Pattern;
-			if (this.eat("punc", ":")) {
-				value = this.parsePatternElementWithDefault();
-			} else {
-				if (typeof key !== "string" || computed) {
-					throw new CodeModeSyntaxError("Expected ':' after computed destructuring key", pLoc.line, pLoc.column);
-				}
-				const idPat = this.node(pLoc, { type: "IdentifierPattern", name: this.assertAllowedIdentifier(key, pLoc) });
-				value = this.eat("assign", "=")
-					? this.node(pLoc, { type: "AssignmentPattern", left: idPat, right: this.parseAssignment(true) })
-					: idPat;
-			}
-			properties.push(this.locNode(pLoc, { key, computed, value }));
+			const key = this.readPropertyKey("destructuring");
+			const binding = this.eat("punc", ":")
+				? this.parseBindingPattern()
+				: this.node(pLoc, { type: "IdentifierPattern", name: this.shorthandName(key, pLoc, "destructuring key") });
+			const value = this.parsePatternElementWithDefault(binding);
+			properties.push(this.node(pLoc, { key, computed: typeof key !== "string", value }));
 			if (!this.eat("punc", ",")) break;
 		}
 		this.expect("punc", "}");
 		return this.node(start, { type: "ObjectPattern", properties, rest });
 	}
 
+	private parseParenthesizedExpression(): Expression {
+		this.expect("punc", "(");
+		const expression = this.parseExpression(true);
+		this.expect("punc", ")");
+		return expression;
+	}
+
 	private parseIf(): Statement {
 		const start = this.expect("kw", "if");
-		this.expect("punc", "(");
-		const test = this.parseExpression(true);
-		this.expect("punc", ")");
+		const test = this.parseParenthesizedExpression();
 		const consequent = this.parseStatement();
 		const alternate = this.eat("kw", "else") ? this.parseStatement() : null;
 		return this.node(start, { type: "IfStatement", test, consequent, alternate });
@@ -452,9 +458,7 @@ class Parser implements TypeSkipCursor, NodeFactory {
 
 	private parseWhile(): Statement {
 		const start = this.expect("kw", "while");
-		this.expect("punc", "(");
-		const test = this.parseExpression(true);
-		this.expect("punc", ")");
+		const test = this.parseParenthesizedExpression();
 		return this.node(start, { type: "WhileStatement", test, body: this.parseStatement() });
 	}
 
@@ -462,9 +466,7 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		const start = this.expect("kw", "do");
 		const body = this.parseStatement();
 		this.expect("kw", "while");
-		this.expect("punc", "(");
-		const test = this.parseExpression(true);
-		this.expect("punc", ")");
+		const test = this.parseParenthesizedExpression();
 		this.eat("punc", ";");
 		return this.node(start, { type: "DoWhileStatement", body, test });
 	}
@@ -496,7 +498,7 @@ class Parser implements TypeSkipCursor, NodeFactory {
 				}
 				left = init;
 			} else {
-				left = this.exprToPattern(init);
+				left = convertExprToPattern(init, this);
 			}
 			const right = kind === "of" ? this.parseAssignment(true) : this.parseExpression(true);
 			this.expect("punc", ")");
@@ -521,22 +523,18 @@ class Parser implements TypeSkipCursor, NodeFactory {
 
 	private parseSwitch(): Statement {
 		const start = this.expect("kw", "switch");
-		this.expect("punc", "(");
-		const discriminant = this.parseExpression(true);
-		this.expect("punc", ")");
+		const discriminant = this.parseParenthesizedExpression();
 		this.expect("punc", "{");
 		const cases: SwitchCase[] = [];
 		while (!this.match("punc", "}")) {
-			const cLoc = this.loc();
+			const cLoc = this.cur();
 			let test: Expression | null = null;
 			if (this.eat("kw", "case")) {
 				test = this.parseExpression(true);
-				this.expect("punc", ":");
-			} else if (this.eat("kw", "default")) {
-				this.expect("punc", ":");
-			} else {
+			} else if (!this.eat("kw", "default")) {
 				throw new CodeModeSyntaxError("Expected 'case' or 'default' inside switch", cLoc.line, cLoc.column);
 			}
+			this.expect("punc", ":");
 			const consequent: Statement[] = [];
 			while (
 				!this.match("kw", "case") &&
@@ -581,11 +579,10 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		const block = this.parseBlock();
 		let handler: CatchClause | null = null;
 		if (this.eat("kw", "catch")) {
-			const cLoc = this.loc();
+			const cLoc = this.cur();
 			let param: Pattern | null = null;
 			if (this.eat("punc", "(")) {
-				param = this.parseBindingPattern();
-				if (this.eat("punc", ":")) skipTypeAnnotation(this, false);
+				param = this.parseTypedBinding();
 				this.expect("punc", ")");
 			}
 			handler = this.node(cLoc, { type: "CatchClause", param, body: this.parseBlock() });
@@ -615,21 +612,10 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		return this.node(first, { type: "SequenceExpression", expressions });
 	}
 
-	private looksLikeArrow(): boolean {
-		return looksLikeArrowTokens(this.tokens, this.pos);
-	}
-
 	private parseArrowFunction(): Expression {
-		const start = this.loc();
+		const start = this.cur();
 		const isAsync = this.eat("id", "async");
-		let params: Pattern[];
-		if (this.match("id")) {
-			const tok = this.next();
-			params = [this.node(tok, { type: "IdentifierPattern", name: this.assertAllowedIdentifier(tok.value, tok) })];
-		} else {
-			params = this.parseParamList();
-			if (this.eat("punc", ":")) skipTypeAnnotation(this, false);
-		}
+		const params = this.match("id") ? [this.identifierPattern(this.next())] : this.parseParamList(false);
 		const arrow = this.expect("punc", "=>");
 		if (arrow.lineTerminatorBefore) {
 			throw new CodeModeSyntaxError("Illegal newline before '=>'", arrow.line, arrow.column);
@@ -641,11 +627,11 @@ class Parser implements TypeSkipCursor, NodeFactory {
 	private parseAssignment(allowIn: boolean): Expression {
 		this.enter();
 		try {
-			if (this.looksLikeArrow()) return this.parseArrowFunction();
+			if (looksLikeArrowTokens(this.tokens, this.pos)) return this.parseArrowFunction();
 			const left = this.parseConditional(allowIn);
 			if (this.match("assign")) {
 				const op = this.next().value as AssignmentOperator;
-				const pattern = op === "=" ? this.exprToPattern(left) : this.exprToSimpleTarget(left);
+				const pattern = op === "=" ? convertExprToPattern(left, this) : convertExprToSimpleTarget(left, this);
 				const right = this.parseAssignment(allowIn);
 				return this.node(left, { type: "AssignmentExpression", operator: op, left: pattern, right });
 			}
@@ -653,14 +639,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		} finally {
 			this.exit();
 		}
-	}
-
-	private exprToSimpleTarget(expr: Expression): Pattern {
-		return convertExprToSimpleTarget(expr, this);
-	}
-
-	private exprToPattern(expr: Expression): Pattern {
-		return convertExprToPattern(expr, this);
 	}
 
 	private parseConditional(allowIn: boolean): Expression {
@@ -717,62 +695,40 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		return left;
 	}
 
+	private updateExpression(tok: Token, argument: Expression, prefix: boolean): Expression {
+		convertExprToSimpleTarget(argument, this);
+		return this.node(prefix ? tok : argument, {
+			type: "UpdateExpression",
+			operator: tok.value as "++" | "--",
+			argument,
+			prefix,
+		});
+	}
+
 	private parseUnary(): Expression {
 		const tok = this.cur();
-		const parseNestedUnary = (): Expression => {
-			this.enter();
-			try {
-				return this.parseUnary();
-			} finally {
-				this.exit();
-			}
-		};
-		if (tok.type === "op" && (tok.value === "++" || tok.value === "--")) {
-			this.next();
-			const arg = parseNestedUnary();
-			this.exprToSimpleTarget(arg);
-			return this.node(tok, {
-				type: "UpdateExpression",
-				operator: tok.value as "++" | "--",
-				argument: arg,
-				prefix: true,
-			});
+		const update = isUpdateOperator(tok);
+		const awaiting = tok.type === "kw" && tok.value === "await";
+		const unary = (tok.type === "op" || tok.type === "kw") && UNARY_OPS.has(tok.value as UnaryOperator);
+		if (!update && !awaiting && !unary) return this.parsePostfix();
+		this.next();
+		this.enter();
+		let argument: Expression;
+		try {
+			argument = this.parseUnary();
+		} finally {
+			this.exit();
 		}
-		if (tok.type === "kw" && tok.value === "await") {
-			this.next();
-			return this.node(tok, { type: "AwaitExpression", argument: parseNestedUnary() });
-		}
-		if ((tok.type === "op" || tok.type === "kw") && UNARY_OPS.has(tok.value as UnaryOperator)) {
-			this.next();
-			return this.node(tok, {
-				type: "UnaryExpression",
-				operator: tok.value as UnaryOperator,
-				argument: parseNestedUnary(),
-			});
-		}
-		return this.parsePostfix();
+		if (update) return this.updateExpression(tok, argument, true);
+		if (awaiting) return this.node(tok, { type: "AwaitExpression", argument });
+		return this.node(tok, { type: "UnaryExpression", operator: tok.value as UnaryOperator, argument });
 	}
 
 	private parsePostfix(): Expression {
 		let expr = this.parseMemberOrCall(true);
-		while (true) {
-			const tok = this.cur();
-			if (tok.type === "op" && (tok.value === "++" || tok.value === "--") && !tok.lineTerminatorBefore) {
-				this.next();
-				this.exprToSimpleTarget(expr);
-				expr = this.node(expr, {
-					type: "UpdateExpression",
-					operator: tok.value as "++" | "--",
-					argument: expr,
-					prefix: false,
-				});
-				continue;
-			}
-			if (tok.type === "op" && tok.value === "!" && !tok.lineTerminatorBefore) {
-				this.next();
-				continue;
-			}
-			break;
+		while (!this.cur().lineTerminatorBefore) {
+			if (isUpdateOperator(this.cur())) expr = this.updateExpression(this.next(), expr, false);
+			else if (!this.eat("op", "!")) break;
 		}
 		return expr;
 	}
@@ -847,16 +803,16 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		throw new CodeModeSyntaxError(`Expected property name, found '${tok.value || tok.type}'`, tok.line, tok.column);
 	}
 
+	private parseSpread(start: SourceLoc): SpreadElement {
+		return this.node(start, { type: "SpreadElement", argument: this.parseAssignment(true) });
+	}
+
 	private parseArguments(): (Expression | SpreadElement)[] {
 		this.expect("punc", "(");
 		const args: (Expression | SpreadElement)[] = [];
 		while (!this.match("punc", ")")) {
-			const aLoc = this.loc();
-			args.push(
-				this.eat("punc", "...")
-					? this.node(aLoc, { type: "SpreadElement", argument: this.parseAssignment(true) })
-					: this.parseAssignment(true),
-			);
+			const aLoc = this.cur();
+			args.push(this.eat("punc", "...") ? this.parseSpread(aLoc) : this.parseAssignment(true));
 			if (!this.eat("punc", ",")) break;
 		}
 		this.expect("punc", ")");
@@ -866,23 +822,12 @@ class Parser implements TypeSkipCursor, NodeFactory {
 	private parsePrimary(): Expression {
 		this.enter();
 		try {
-			const tok = this.cur();
-			if (tok.type === "kw" && FORBIDDEN_KEYWORDS.has(tok.value)) {
-				throw new CodeModeSecurityError(`Forbidden construct '${tok.value}' (line ${tok.line}:${tok.column})`);
-			}
+			const tok = this.allowedToken("construct");
 			if (tok.type === "id") {
-				if (
-					tok.value === "async" &&
-					!this.peek(1).lineTerminatorBefore &&
-					this.peek(1).type === "kw" &&
-					this.peek(1).value === "function"
-				) {
-					this.next();
-					return this.parseFunctionExpression(true);
-				}
+				if (this.eatAsyncFunctionPrefix()) return this.parseFunctionExpression(true);
 				this.next();
 				if (tok.value === "undefined") return this.node(tok, { type: "Literal", value: undefined });
-				return this.node(tok, { type: "Identifier", name: this.assertAllowedIdentifier(tok.value, tok) });
+				return this.node(tok, { type: "Identifier", name: assertAllowedIdentifierName(tok.value, tok) });
 			}
 			if (tok.type === "number") {
 				this.next();
@@ -916,12 +861,7 @@ class Parser implements TypeSkipCursor, NodeFactory {
 				}
 			}
 			if (tok.type === "punc") {
-				if (tok.value === "(") {
-					this.next();
-					const expr = this.parseExpression(true);
-					this.expect("punc", ")");
-					return expr;
-				}
+				if (tok.value === "(") return this.parseParenthesizedExpression();
 				if (tok.value === "[") return this.parseArrayLiteral();
 				if (tok.value === "{") return this.parseObjectLiteral();
 			}
@@ -931,17 +871,10 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 	}
 
-	private parseFunctionExpression(isAsync: boolean): Expression {
-		const start = this.expect("kw", "function");
-		let id: string | null = null;
-		if (this.match("id")) {
-			const idTok = this.next();
-			id = this.assertAllowedIdentifier(idTok.value, idTok);
-		}
-		if (this.match("op", "<")) skipTypeArgs(this);
-		const params = this.parseParamList();
-		if (this.eat("punc", ":")) skipTypeAnnotation(this, true);
-		return this.node(start, { type: "FunctionExpression", id, params, body: this.parseBlock(), async: isAsync });
+	private parseFunctionExpression(isAsync: boolean, methodStart?: SourceLoc): Expression {
+		const start = methodStart ?? this.expect("kw", "function");
+		const id = !methodStart && this.match("id") ? this.readIdentifier() : null;
+		return this.node(start, { type: "FunctionExpression", id, ...this.parseFunctionTail(), async: isAsync });
 	}
 
 	private parseTemplateLiteral(): TemplateLiteral {
@@ -981,7 +914,7 @@ class Parser implements TypeSkipCursor, NodeFactory {
 	private parseArrayLiteral(): Expression {
 		const start = this.expect("punc", "[");
 		const elements = this.parseBracketList<Expression | SpreadElement>(
-			(eLoc) => this.node(eLoc, { type: "SpreadElement", argument: this.parseAssignment(true) }),
+			(eLoc) => this.parseSpread(eLoc),
 			() => this.parseAssignment(true),
 			false,
 		);
@@ -992,66 +925,41 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		const start = this.expect("punc", "{");
 		const properties: (ObjectProperty | SpreadElement)[] = [];
 		while (!this.match("punc", "}")) {
-			const pLoc = this.loc();
+			const pLoc = this.cur();
 			if (this.eat("punc", "...")) {
-				properties.push(this.node(pLoc, { type: "SpreadElement", argument: this.parseAssignment(true) }));
+				properties.push(this.parseSpread(pLoc));
 				if (!this.eat("punc", ",")) break;
 				continue;
 			}
-			let isAsyncMethod = false;
-			if (this.match("id", "async") && !this.peek(1).lineTerminatorBefore) {
-				const p1 = this.peek(1);
-				if (
-					p1.type === "id" ||
-					p1.type === "kw" ||
-					p1.type === "string" ||
-					p1.type === "number" ||
-					(p1.type === "punc" && p1.value === "[")
-				) {
-					isAsyncMethod = true;
-					this.next();
-				}
-			}
-			const { key, computed } = this.readPropertyKey(true, "object literal");
-			if (this.match("punc", "(") || (this.match("op", "<") && this.peek(1).type === "id")) {
-				if (this.match("op", "<")) skipTypeArgs(this);
-				const params = this.parseParamList();
-				if (this.eat("punc", ":")) skipTypeAnnotation(this, true);
-				const fnExpr = this.node(pLoc, {
-					type: "FunctionExpression",
-					id: null,
-					params,
-					body: this.parseBlock(),
-					async: isAsyncMethod,
-				});
-				properties.push(this.node(pLoc, { type: "ObjectProperty", key, computed, value: fnExpr, method: true }));
-			} else if (isAsyncMethod) {
+			const next = this.peek();
+			const isAsyncMethod =
+				this.match("id", "async") &&
+				!next.lineTerminatorBefore &&
+				(isPropertyName(next) || (next.type === "punc" && next.value === "["));
+			if (isAsyncMethod) this.next();
+			const key = this.readPropertyKey("object literal");
+			const method = this.match("punc", "(") || (this.match("op", "<") && this.peek().type === "id");
+			if (isAsyncMethod && !method) {
 				throw new CodeModeSyntaxError("Expected '(' after async method name", pLoc.line, pLoc.column);
-			} else if (this.eat("punc", ":")) {
-				properties.push(
-					this.node(pLoc, {
-						type: "ObjectProperty",
-						key,
-						computed,
-						value: this.parseAssignment(true),
-						method: false,
-					}),
-				);
-			} else {
-				if (typeof key !== "string" || computed) {
-					throw new CodeModeSyntaxError("Expected ':' after computed property name", pLoc.line, pLoc.column);
-				}
-				const idExpr = this.node(pLoc, { type: "Identifier", name: this.assertAllowedIdentifier(key, pLoc) });
-				const prop = this.node(pLoc, {
-					type: "ObjectProperty",
-					key,
-					computed: false,
-					value: idExpr,
-					method: false,
-				}) as ObjectProperty & { coverDefault?: Expression };
-				if (this.eat("assign", "=")) prop.coverDefault = this.parseAssignment(true);
-				properties.push(prop);
 			}
+			const shorthand = !method && !this.eat("punc", ":");
+			let value: Expression;
+			if (method) {
+				value = this.parseFunctionExpression(isAsyncMethod, pLoc);
+			} else if (shorthand) {
+				value = this.node(pLoc, { type: "Identifier", name: this.shorthandName(key, pLoc, "property name") });
+			} else {
+				value = this.parseAssignment(true);
+			}
+			const prop: ObjectProperty & { coverDefault?: Expression } = this.node(pLoc, {
+				type: "ObjectProperty",
+				key,
+				computed: typeof key !== "string",
+				value,
+				method,
+			});
+			if (shorthand && this.eat("assign", "=")) prop.coverDefault = this.parseAssignment(true);
+			properties.push(prop);
 			if (!this.eat("punc", ",")) break;
 		}
 		this.expect("punc", "}");

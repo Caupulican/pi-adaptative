@@ -4,7 +4,7 @@ import type { AgentMessage } from "../kernel/index.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
 import type { RuntimeMutationHandoff } from "./runtime-generation-admission.ts";
-import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
+import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 
 const UPDATE_ENTRY = "runtime-update";
 const MAX_ATTEMPTS = 3;
@@ -161,7 +161,7 @@ export class RuntimeUpdateController {
 
 	private save(state: RuntimeUpdateState): void {
 		const manager = this.deps.sessionManager;
-		runOrQueueSessionMutation(manager, () => manager.appendCustomEntry(UPDATE_ENTRY, state));
+		runOrQueueCustomEntry(manager, UPDATE_ENTRY, state);
 		this.state = state;
 	}
 

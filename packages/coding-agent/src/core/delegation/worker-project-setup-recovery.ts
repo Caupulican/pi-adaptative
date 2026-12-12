@@ -1,9 +1,13 @@
 import { existsSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
+import type { SessionStorageRoots } from "../../kernel/session/session-bundle-paths.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { WorkerAgentMailbox } from "./worker-agent-control.ts";
-import type { WorkerConversationStore, WorkerProjectContextReference } from "./worker-conversation-store.ts";
+import {
+	projectConversation,
+	type WorkerConversationStore,
+	type WorkerProjectContextReference,
+} from "./worker-conversation-store.ts";
 import { WorkerLifecycle } from "./worker-lifecycle.ts";
 import { isLocalProcessAlive, isLocalWorkerProcessOwnerProvenDead } from "./worker-process-owner.ts";
 import type { WorkerProjectAllocation, WorkerProjectPreparation } from "./worker-project-types.ts";
@@ -16,13 +20,11 @@ interface PreparedSetup {
 
 /** Reconcile only interrupted initial setup. A leased task or registered agent has another lifecycle. */
 export class WorkerProjectSetupRecovery {
-	private readonly agentDir: string;
-	private readonly orchestrationHome: OrchestrationHome;
+	private readonly roots: SessionStorageRoots;
 	private readonly conversations: WorkerConversationStore;
 
-	constructor(agentDir: string, orchestrationHome: OrchestrationHome, conversations: WorkerConversationStore) {
-		this.agentDir = agentDir;
-		this.orchestrationHome = orchestrationHome;
+	constructor(roots: SessionStorageRoots, conversations: WorkerConversationStore) {
+		this.roots = roots;
 		this.conversations = conversations;
 	}
 
@@ -35,12 +37,7 @@ export class WorkerProjectSetupRecovery {
 		if (reference.parentSessionId !== allocation.owner.parentSessionId)
 			throw new Error("Worker setup recovery has conflicting birth ownership.");
 		if (reference.resumeContext.sessionFile && existsSync(reference.resumeContext.sessionFile)) {
-			const binding = this.conversations.getProjectContextBinding({
-				agentDir: this.agentDir,
-				orchestrationHome: this.orchestrationHome,
-				resumeContext: reference.resumeContext,
-				expectedLogicalAgentId: reference.logicalAgentId,
-			});
+			const binding = this.conversations.getProjectContextBinding(projectConversation(this.roots, reference));
 			// An allocation receipt describes birth only. It stops being a recovery candidate once
 			// that context has moved on; the transcript remains the sole source of current ownership.
 			if (binding && !isDeepStrictEqual(binding.ownership.claim, { ...allocation.owner, generation: 1 })) return;
@@ -49,15 +46,13 @@ export class WorkerProjectSetupRecovery {
 		if (!setup?.attempt) return;
 		const attempt = setup.attempt;
 		const mailbox = new WorkerAgentMailbox({
-			agentDir: this.agentDir,
-			orchestrationHome: this.orchestrationHome,
+			...this.roots,
 			parentSessionId: reference.parentSessionId,
 			agentId: reference.logicalAgentId,
 		});
 		this.conversations.settleCancelledProjectSetup(
 			{
-				agentDir: this.agentDir,
-				orchestrationHome: this.orchestrationHome,
+				...this.roots,
 				reference,
 				...allocation,
 				withQuiescence: (operation) => mailbox.withQuiescentMailbox(operation),
@@ -97,8 +92,7 @@ export class WorkerProjectSetupRecovery {
 		if (!setup || (setup.attempt && setup.attempt.dispatch.controlMessageId !== preparation.controlMessageId))
 			throw new Error("Worker preparation cannot be proven quiescent for its exact command.");
 		const mailbox = new WorkerAgentMailbox({
-			agentDir: this.agentDir,
-			orchestrationHome: this.orchestrationHome,
+			...this.roots,
 			parentSessionId: allocation.owner.parentSessionId,
 			agentId: preparation.logicalAgentId,
 		});
@@ -119,7 +113,10 @@ export class WorkerProjectSetupRecovery {
 		logicalAgentId: string,
 		reference?: WorkerProjectContextReference,
 	): PreparedSetup | undefined {
-		const lifecycle = new WorkerLifecycle({ orchestrationHome: this.orchestrationHome, sessionId: parentSessionId });
+		const lifecycle = new WorkerLifecycle({
+			orchestrationHome: this.roots.orchestrationHome,
+			sessionId: parentSessionId,
+		});
 		const snapshot = lifecycle.getTaskRuntimeSnapshot();
 		const task = snapshot.tasks[logicalAgentId];
 		if ((task && task.attemptIds.length !== 1) || (!task && reference)) return;

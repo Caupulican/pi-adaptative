@@ -35,12 +35,13 @@ export interface ParsedShellSentinel {
 	exports?: Buffer;
 }
 
-function readLengthFramedField(
+/** The trailing separator must be buffered. Undefined waits for bytes, null rejects malformed framing. */
+export function readLengthFramedField(
 	buffer: Buffer,
 	lengthStart: number,
 	allowAbsent = false,
+	lengthEnd = buffer.indexOf(0x3a, lengthStart),
 ): { value: Buffer | undefined; end: number } | undefined | null {
-	const lengthEnd = buffer.indexOf(0x3a, lengthStart);
 	if (lengthEnd === -1) return undefined;
 	const lengthText = buffer.subarray(lengthStart, lengthEnd).toString("latin1");
 	if (allowAbsent && lengthText === "-1") {
@@ -154,9 +155,8 @@ function resolveResyncFromOpener(
 	sentinelPrefix: Buffer,
 	allowRecoveryScan: boolean,
 ): ParsedShellSentinel | undefined {
-	if (!allowRecoveryScan) return resyncAtPrefix(openerPos);
-	const found = findLaterTerminalFramePrefix(buffer, openerPos, buffer.length, isPowerShell, sentinelPrefix);
-	return typeof found === "number" && found !== -1 ? resyncAtPrefix(found) : undefined;
+	const action = resolveMatchedOpener(buffer, openerPos, isPowerShell, sentinelPrefix, allowRecoveryScan);
+	return typeof action === "string" ? undefined : action;
 }
 
 function resolveHeaderColon(
@@ -412,41 +412,34 @@ function parseVersionedFrameV1(
 		allowRecoveryScan,
 	);
 	if (typeof lengthEnd !== "number") return lengthEnd.done;
-	const exitCodeText = buffer.subarray(exitStart, exitEnd).toString("latin1");
-	const cwdLengthText = buffer.subarray(exitEnd + 1, lengthEnd).toString("latin1");
-	const cwdByteLength = /^\d+$/.test(cwdLengthText) ? Number.parseInt(cwdLengthText, 10) : Number.NaN;
-	let recoveryStart = lengthEnd + 1;
-	if (Number.isSafeInteger(cwdByteLength)) {
-		const cwdStart = lengthEnd + 1;
-		const closeIndex = cwdStart + cwdByteLength;
-		if (buffer.length <= closeIndex) return undefined;
-		recoveryStart = closeIndex;
-		if (buffer[closeIndex] === SENTINEL_BYTE) {
-			const checked = checkVersionedCloseBoundary(
-				buffer,
-				closeIndex,
-				exitStart,
-				isPowerShell,
-				sentinelPrefix,
-				false,
-				allowRecoveryScan,
-			);
-			if (checked === "hold") return undefined;
-			if (checked !== "ok") return checked;
-			return {
-				closeIndex,
-				exitCode: parseExitCode(exitCodeText),
-				...(cwdByteLength > 0 ? { cwd: buffer.subarray(cwdStart, closeIndex).toString("utf8") } : {}),
-			};
-		}
+	const cwd = readLengthFramedField(buffer, exitEnd + 1, false, lengthEnd);
+	if (cwd === undefined) return undefined;
+	const exitCode = parseExitCode(buffer.subarray(exitStart, exitEnd).toString("latin1"));
+	if (cwd && buffer[cwd.end] === SENTINEL_BYTE) {
+		const checked = checkVersionedCloseBoundary(
+			buffer,
+			cwd.end,
+			exitStart,
+			isPowerShell,
+			sentinelPrefix,
+			false,
+			allowRecoveryScan,
+		);
+		if (checked === "hold") return undefined;
+		if (checked !== "ok") return checked;
+		return {
+			closeIndex: cwd.end,
+			exitCode,
+			...(cwd.value?.length ? { cwd: cwd.value.toString("utf8") } : {}),
+		};
 	}
 	return recoverCorruptVersioned(
 		buffer,
 		exitStart,
-		recoveryStart,
+		cwd?.end ?? lengthEnd + 1,
 		isPowerShell,
 		sentinelPrefix,
-		parseExitCode(exitCodeText),
+		exitCode,
 		allowRecoveryScan,
 	);
 }

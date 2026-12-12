@@ -8,6 +8,7 @@ import { routineBotOccurrenceRef } from "../routines/routine-bot-reference.ts";
 import {
 	ROUTINE_FAILURE_PAUSE_THRESHOLD,
 	type RoutineOccurrence,
+	type RoutineResult,
 	type RoutineTerminalOutcome,
 	routineResultDigest,
 	routineTriggerAt,
@@ -15,7 +16,34 @@ import {
 import { routineTurnOrigin } from "../routines/routine-parent-input.ts";
 import { applyRoutineRunProgress, parseRoutineProgress, type RoutineRunFacts } from "../routines/routine-progress.ts";
 import type { RoutineStoreState } from "./routine-occurrence-journal.ts";
-import { resultSummaryText, withRoutineRunState } from "./routine-run-state.ts";
+import { carriesRoutineProgress, resultSummaryText, withRoutineRunState } from "./routine-run-state.ts";
+
+type FinishedRoutineOccurrence = RoutineOccurrence & { result: RoutineResult };
+
+export function pendingRoutineResult(
+	outcome: RoutineTerminalOutcome,
+	summaryRaw: string,
+	recipient: string,
+	ownerUpdate?: "none",
+	conditionMet?: true,
+): RoutineResult {
+	if (outcome !== "succeeded" && (ownerUpdate !== undefined || conditionMet !== undefined))
+		throw new Error(
+			ownerUpdate === undefined
+				? "Only a succeeded routine run can report its stated end met."
+				: "Only a succeeded routine run can skip the owner update or report its stated end met.",
+		);
+	const summary = resultSummaryText(summaryRaw);
+	return {
+		outcome,
+		summary,
+		recipient,
+		digest: routineResultDigest(outcome, summary, recipient, ownerUpdate === "none", conditionMet === true),
+		delivery: "pending",
+		...(ownerUpdate ? { ownerUpdate } : {}),
+		...(conditionMet ? { conditionMet } : {}),
+	};
+}
 
 export function withResult(
 	state: RoutineStoreState,
@@ -27,42 +55,45 @@ export function withResult(
 	conditionMet?: true,
 	facts?: RoutineRunFacts,
 ): RoutineOccurrence {
-	const summary = resultSummaryText(summaryRaw);
 	if (recipient !== occurrence.parentOrigin.sessionId)
 		throw new Error("Routine result recipient does not match its admitted parent.");
-	if ((ownerUpdate !== undefined || conditionMet !== undefined) && outcome !== "succeeded")
-		throw new Error("Only a succeeded routine run can skip the owner update or report its stated end met.");
-	const digest = routineResultDigest(outcome, summary, recipient, ownerUpdate === "none", conditionMet === true);
+	const result = pendingRoutineResult(outcome, summaryRaw, recipient, ownerUpdate, conditionMet);
 	// A named task's inbox acceptance and the owner's acknowledged stop have already reached their destination.
 	const namedTaskSettled =
 		occurrence.definition.botProjectCwd &&
 		((outcome === "succeeded" && facts?.reasonCode === "bot_inbox_accepted") ||
 			(outcome === "cancelled" && facts?.reasonCode === "owner_stop"));
-	const finished: RoutineOccurrence = {
+	const finished = {
 		...occurrence,
-		result: {
-			outcome,
-			summary,
-			digest,
-			...(namedTaskSettled
-				? { delivery: "acknowledged" as const, deliveryMarker: routineBotOccurrenceRef(occurrence.occurrenceId) }
-				: { delivery: "pending" as const }),
-			recipient,
-			...(ownerUpdate ? { ownerUpdate } : {}),
-			...(conditionMet ? { conditionMet } : {}),
-		},
+		...(outcome === "uncertain" ? { uncertainty: result.summary } : {}),
+		result: namedTaskSettled
+			? {
+					...result,
+					delivery: "acknowledged" as const,
+					deliveryMarker: routineBotOccurrenceRef(occurrence.occurrenceId),
+				}
+			: result,
 	};
-	// The routine's last run state follows the result of its most recently claimed occurrence only.
-	const routine = state.routines.get(occurrence.routineId);
-	if (
-		routine?.incarnationId === occurrence.definition.incarnationId &&
-		routine.lastRunAt === routineTriggerAt(occurrence.trigger)
-	)
-		state.routines.set(routine.routineId, withRoutineRunState(routine, finished));
-	recordRoutineFailureStreak(state, finished, outcome, summary);
-	recordRoutineProgress(state, finished, outcome, summary, facts);
-	if (conditionMet) recordRoutineConditionMet(state, finished);
+	recordRoutineResult(state, finished, facts);
 	return finished;
+}
+
+/** Apply a new result once, whether learned immediately or after an uncertainty. */
+export function recordRoutineResult(
+	state: RoutineStoreState,
+	finished: FinishedRoutineOccurrence,
+	facts?: RoutineRunFacts,
+): void {
+	const routine = state.routines.get(finished.routineId);
+	if (routine?.incarnationId !== finished.definition.incarnationId) return;
+	const latest = routine.lastRunAt === routineTriggerAt(finished.trigger);
+	// A later claim can share this trigger's millisecond. Resolve only a still-uncertain cache entry.
+	if (latest && (!finished.priorUncertaintyResult || routine.lastStatus === "uncertain"))
+		state.routines.set(routine.routineId, withRoutineRunState(routine, finished));
+	// Each step reads the state left by the previous one, including any cancellations it recorded.
+	recordRoutineFailureStreak(state, finished);
+	recordRoutineProgress(state, finished, latest, facts);
+	if (finished.result.conditionMet) recordRoutineConditionMet(state, finished);
 }
 
 /**
@@ -74,22 +105,15 @@ export function withResult(
  * worker) record nothing. Keyed by the run, so a replayed result changes nothing; never moves the revision. A record
  * the codec refuses is not kept: the previous record stands, so a progress record can never fail the result write.
  */
-export function recordRoutineProgress(
+function recordRoutineProgress(
 	state: RoutineStoreState,
-	occurrence: RoutineOccurrence,
-	outcome: RoutineTerminalOutcome,
-	summary: string,
+	occurrence: FinishedRoutineOccurrence,
+	latest: boolean,
 	facts: RoutineRunFacts | undefined,
 ): void {
-	if (
-		occurrence.target.kind !== "session" ||
-		occurrence.trigger.kind === "expiry" ||
-		occurrence.trigger.kind === "condition" ||
-		occurrence.trigger.kind === "watch"
-	)
-		return;
-	const routine = state.routines.get(occurrence.routineId);
-	if (routine?.incarnationId !== occurrence.definition.incarnationId) return;
+	if (!carriesRoutineProgress(occurrence)) return;
+	const { outcome, summary } = occurrence.result;
+	const routine = state.routines.get(occurrence.routineId)!;
 	const progress = applyRoutineRunProgress(routine.progress, {
 		routineId: routine.routineId,
 		occurrenceId: occurrence.occurrenceId,
@@ -99,7 +123,7 @@ export function recordRoutineProgress(
 		summary,
 		...(facts?.report === undefined ? {} : { report: facts.report }),
 		untrusted: routineTurnOrigin(occurrence)?.thirdParty === true,
-		latest: routine.lastRunAt === routineTriggerAt(occurrence.trigger),
+		latest,
 		dispatched: occurrence.dispatchKey !== undefined,
 		nowMs: occurrence.updatedAt,
 	});
@@ -124,14 +148,9 @@ export function recordRoutineProgress(
  * run belongs to only, and cancels its undispatched runs. The first report stands; the revision does not move. The
  * routine is removed, with its one notice, once its runs are settled (`retireEndedRoutines`).
  */
-export function recordRoutineConditionMet(state: RoutineStoreState, occurrence: RoutineOccurrence): void {
-	const routine = state.routines.get(occurrence.routineId);
-	if (
-		routine?.incarnationId !== occurrence.definition.incarnationId ||
-		routine.origin?.endCondition === undefined ||
-		routine.conditionMet
-	)
-		return;
+function recordRoutineConditionMet(state: RoutineStoreState, occurrence: RoutineOccurrence): void {
+	const routine = state.routines.get(occurrence.routineId)!;
+	if (routine.origin?.endCondition === undefined || routine.conditionMet) return;
 	state.routines.set(routine.routineId, {
 		...routine,
 		conditionMet: { at: occurrence.updatedAt, occurrenceId: occurrence.occurrenceId },
@@ -150,15 +169,10 @@ export function recordRoutineConditionMet(state: RoutineStoreState, occurrence: 
  * routine in that same write, with the reason recorded and its undispatched runs cancelled, without moving the
  * revision the owner resumes against. A result is recorded exactly once, so the pause is written exactly once.
  */
-export function recordRoutineFailureStreak(
-	state: RoutineStoreState,
-	occurrence: RoutineOccurrence,
-	outcome: RoutineTerminalOutcome,
-	summary: string,
-): void {
+function recordRoutineFailureStreak(state: RoutineStoreState, occurrence: FinishedRoutineOccurrence): void {
+	const { outcome, summary } = occurrence.result;
 	if (outcome !== "failed" && outcome !== "succeeded") return;
-	const routine = state.routines.get(occurrence.routineId);
-	if (routine?.incarnationId !== occurrence.definition.incarnationId) return;
+	const routine = state.routines.get(occurrence.routineId)!;
 	const { failureStreak: previous, ...rest } = routine;
 	const streak = outcome === "failed" ? (previous ?? 0) + 1 : 0;
 	if (streak < ROUTINE_FAILURE_PAUSE_THRESHOLD || !routine.enabled) {

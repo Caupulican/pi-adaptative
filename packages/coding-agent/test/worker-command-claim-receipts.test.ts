@@ -1,6 +1,10 @@
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it } from "vitest";
-import { commandReceiptFor } from "../src/core/delegation/worker-receipts.ts";
+import {
+	commandReceiptFor,
+	recordCommandReceipt,
+	workerCommandCheckCitation,
+} from "../src/core/delegation/worker-receipts.ts";
 import { collectClaimReceipts } from "../src/core/system-one/claim-delivery.ts";
 import { stampToolInvocation } from "../src/kernel/tool-invocation-receipt.ts";
 
@@ -70,4 +74,26 @@ it("requires a genuine static check before a cited worker command can support a 
 			piVerification: { version: 1, id: "partial", status: "failed", outcome: "unconfirmed" },
 		}),
 	).toMatchObject(noChecks);
+});
+
+it("keeps command evidence without advertising disabled report checks", () => {
+	const call = {
+		requestId: "request",
+		toolCallId: "call",
+		toolName: "bash",
+		args: { command: "pwd" },
+		isError: false,
+		result: { details: { exitCode: 0 } },
+	};
+	const receipt = commandReceiptFor(call)!;
+	for (const enabled of [true, false]) {
+		const receipts: (typeof receipt)[] = [];
+		const note = recordCommandReceipt(receipts, call, enabled);
+		expect(receipts).toEqual([receipt]);
+		expect(note).toBe(
+			enabled
+				? `Host command receipt. For submit_report.checks, use ${workerCommandCheckCitation(receipt)}`
+				: undefined,
+		);
+	}
 });

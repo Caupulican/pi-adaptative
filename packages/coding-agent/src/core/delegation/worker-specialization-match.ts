@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import { agentBasisTurnOrigin, agentTurnBasis, agentTurnDispatch } from "../orchestration/agent-turn-basis.ts";
+import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import type {
 	AgentBindingContract,
 	OrchestrationDispatchRequest,
@@ -9,8 +10,8 @@ import type {
 	WorkerProfileExecutionContract,
 } from "../orchestration/contracts.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import { NONTERMINAL_WORKER_ATTEMPT_STATUSES } from "../orchestration/task-runtime-state.ts";
 import { workerPromptSoul } from "../orchestration/worker-execution-contract.ts";
-import { NONTERMINAL_WORKER_ATTEMPT_STATUSES } from "./worker-lane-projection.ts";
 
 /**
  * Normalized description of ONE specialization, derived from the compiled execution contract.
@@ -261,7 +262,7 @@ export function selectReusableWorkerSpecialist(input: WorkerSpecialistReuseInput
 	// waits would be exactly the duplicate this decision exists to prevent.
 	const specialistIds = new Set<string>(Object.keys(input.snapshot.agents));
 	for (const attempt of Object.values(input.snapshot.attempts)) {
-		const specialistId = attempt.agentId ?? attempt.dispatch.logicalLaneId;
+		const specialistId = workerIdForAttempt(attempt);
 		if (specialistId) specialistIds.add(specialistId);
 	}
 	for (const specialistId of specialistIds) {

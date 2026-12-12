@@ -17,15 +17,21 @@ import {
 	type TOOL_OUTCOME_UNKNOWN,
 	UNKNOWN_RECOVERED_TOOL_RESULT_TEXT,
 } from "../kernel/session/lifecycle-ledger.ts";
-import type { SessionLifecycleInspection, SessionManager } from "../kernel/session/session-manager.ts";
+import type {
+	SessionLifecycleInspection,
+	SessionManager,
+	SessionRequestSnapshotInput,
+} from "../kernel/session/session-manager.ts";
 import { sessionLifecycleToolIdentityKey } from "../kernel/session/session-manager.ts";
 import { getResumableHumanInputSnapshot } from "./human-input.ts";
 import { humanInputToolName } from "./human-input-request.ts";
+import type { RoutedCommitScope } from "./model-router/session-buffer.ts";
 import type { ModelRouterController } from "./model-router-controller.ts";
 import { dumpProviderRequest } from "./request-dump.ts";
 import { buildRequestSnapshotInput } from "./request-snapshot-fingerprints.ts";
-import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
-import { announceToolCall, retireToolCall } from "./tools/file-mutation-queue.ts";
+import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
+import { getMutationLockScope } from "./tools/file-mutation-queue.ts";
+import { isRecordObject } from "./util/value-guards.ts";
 
 /**
  * Durable, per-request record of which transport actually carried a provider request and whether
@@ -71,10 +77,7 @@ export interface ForegroundLifecycleAgentDependency {
 	resetSanitizerPrefixHorizon: Agent["resetSanitizerPrefixHorizon"];
 }
 
-export type ForegroundLifecycleModelRouterDependency = Pick<
-	ModelRouterController,
-	"commitSessionBuffer" | "commitSessionBufferPrefix"
->;
+export type ForegroundLifecycleModelRouterDependency = Pick<ModelRouterController, "commitSessionBuffer">;
 
 type RequestSnapshotScopeInput =
 	| { readonly channel: string; readonly ref: string }
@@ -84,12 +87,16 @@ type RequestSnapshotScopeInput =
 			readonly requestGoverningOrigin?: "owner-typed" | "none";
 	  };
 
-interface ForegroundLifecycleControllerDeps {
+export interface ForegroundLifecycleControllerDeps {
 	agent: ForegroundLifecycleAgentDependency;
 	sessionManager: SessionManager;
 	modelRouter: ForegroundLifecycleModelRouterDependency;
 	emitWarning(message: string): void;
-	observeProviderRequest?(context: ProviderRequestSnapshotContext, deliveredNoteIds: readonly string[]): void;
+	observeProviderRequest?(
+		context: ProviderRequestSnapshotContext,
+		deliveredNoteIds: readonly string[],
+		snapshot: SessionRequestSnapshotInput,
+	): void;
 	/** Whether a provider request ran under metered (API) billing rather than a subscription at admission. */
 	isRequestMetered?(model: ProviderRequestSnapshotContext["model"]): boolean;
 	/** Told of a wave of calls before any of them is reserved. Advisory: a throw is reported and the wave proceeds. */
@@ -126,31 +133,30 @@ function boundedPreflightText(value: string): string {
 }
 
 function preflightRecord(value: unknown): ToolPreflightRejectionRecord | undefined {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-	const record = value as Record<string, unknown>;
-	if (record.version !== 1) return undefined;
+	if (!isRecordObject(value)) return undefined;
+	if (value.version !== 1) return undefined;
 	for (const key of ["requestId", "assistantMessageEntryId", "callId", "toolName", "message"]) {
-		if (typeof record[key] !== "string" || record[key].length === 0 || record[key].length > 4_000) return undefined;
+		if (typeof value[key] !== "string" || value[key].length === 0 || value[key].length > 4_000) return undefined;
 	}
-	const invocation = retainedToolInvocation({ piToolInvocation: record.invocation });
-	if (invocation?.execution !== "not_started" || invocation.requestId !== record.requestId) return undefined;
+	const invocation = retainedToolInvocation({ piToolInvocation: value.invocation });
+	if (invocation?.execution !== "not_started" || invocation.requestId !== value.requestId) return undefined;
 	const failureMemory = retainedToolFailureMemory({
 		piToolInvocation: invocation,
-		piToolFailureMemory: record.failureMemory,
+		piToolFailureMemory: value.failureMemory,
 	});
 	if (
 		failureMemory?.phase !== "preflight" ||
 		failureMemory.state !== "rejected" ||
-		failureMemory.tool !== record.toolName
+		failureMemory.tool !== value.toolName
 	)
 		return undefined;
 	return {
 		version: 1,
-		requestId: record.requestId as string,
-		assistantMessageEntryId: record.assistantMessageEntryId as string,
-		callId: record.callId as string,
-		toolName: record.toolName as string,
-		message: record.message as string,
+		requestId: value.requestId as string,
+		assistantMessageEntryId: value.assistantMessageEntryId as string,
+		callId: value.callId as string,
+		toolName: value.toolName as string,
+		message: value.message as string,
 		invocation,
 		failureMemory,
 	};
@@ -213,9 +219,6 @@ export class ForegroundLifecycleController {
 
 	/** Drop in-flight associations when the host swaps/reloads the active session branch. */
 	resetForSessionReload(): void {
-		const scope = this.deps.getMutationScope?.();
-		const announcer = this.deps.getAnnouncer?.();
-		for (const identity of this.startedTools.values()) retireToolCall(identity.callId, scope, announcer);
 		this.startedTools.clear();
 		this.pendingToolsByCall.clear();
 		this.completedResultMessages = new WeakSet();
@@ -238,19 +241,9 @@ export class ForegroundLifecycleController {
 				: undefined;
 	}
 
-	/**
-	 * Persists a cheap routed turn's held-back prompt prefix (once per routed turn; later calls find nothing) and notes
-	 * the entries. Every provider request does it before its snapshot; request admission does it earlier, before a
-	 * compaction reads the persisted turn.
-	 */
-	commitRoutedPromptPrefix(): void {
-		const flushed = this.deps.modelRouter.commitSessionBufferPrefix();
-		for (const [message, entryId] of flushed) this.onMessagePersisted(message, entryId);
-	}
-
-	/** Seal earlier routed messages before publishing an irrevocable input mid-turn. */
-	commitRoutedMessages(): void {
-		for (const [message, entryId] of this.deps.modelRouter.commitSessionBuffer())
+	/** Commit the prompt prefix before compaction or a provider snapshot, and all buffered messages before irrevocable work. */
+	commitRoutedMessages(scope: RoutedCommitScope): void {
+		for (const [message, entryId] of this.deps.modelRouter.commitSessionBuffer(scope))
 			this.onMessagePersisted(message, entryId);
 	}
 
@@ -260,7 +253,7 @@ export class ForegroundLifecycleController {
 	): Promise<void> {
 		await this.deps.sessionManager.queueMutation(() => {
 			signal?.throwIfAborted();
-			this.commitRoutedPromptPrefix();
+			this.commitRoutedMessages("prefix");
 			const requestId = context.requestId;
 			this.lastRequestId = requestId;
 			const provider = context.model.provider;
@@ -273,21 +266,18 @@ export class ForegroundLifecycleController {
 			this.retryOfAssistantEntryId = undefined;
 			const metered = this.deps.isRequestMetered?.(context.model);
 			const rawOwnerScope = this.deps.getRequestOwnerChannel?.();
-			const requestOwnerChannel =
+			const { requestOwnerChannel, requestGoverningOrigin } =
 				rawOwnerScope !== undefined && typeof rawOwnerScope === "object" && "requestOwnerChannel" in rawOwnerScope
-					? rawOwnerScope.requestOwnerChannel
-					: rawOwnerScope;
-			const requestGoverningOrigin =
-				rawOwnerScope !== undefined && typeof rawOwnerScope === "object" && "requestOwnerChannel" in rawOwnerScope
-					? rawOwnerScope.requestGoverningOrigin
-					: undefined;
-			this.deps.sessionManager.appendRequestSnapshot({
+					? rawOwnerScope
+					: { requestOwnerChannel: rawOwnerScope, requestGoverningOrigin: undefined };
+			const snapshot: SessionRequestSnapshotInput = {
 				...buildRequestSnapshotInput(context, this.deps.sessionManager),
 				...(retryOfAssistantEntryId ? { retryOfAssistantEntryId } : {}),
 				...(metered !== undefined ? { metered } : {}),
 				...(requestOwnerChannel !== undefined ? { requestOwnerChannel } : {}),
 				...(requestGoverningOrigin !== undefined ? { requestGoverningOrigin } : {}),
-			});
+			};
+			this.deps.sessionManager.appendRequestSnapshot(snapshot);
 			this.deps.sessionManager.recordParentInputWakeRequest(requestId, context.context.messages);
 			const deliveredNoteIds = this.deps.sessionManager.recordParentNoteRequest(
 				requestId,
@@ -296,18 +286,25 @@ export class ForegroundLifecycleController {
 			);
 			dumpProviderRequest(requestId, context.context);
 			signal?.throwIfAborted();
-			this.deps.observeProviderRequest?.(context, deliveredNoteIds);
+			this.deps.observeProviderRequest?.(context, deliveredNoteIds, snapshot);
 		});
+	}
+
+	private commitToolAssistant(
+		context: ToolCallStartContext | ToolCallPreflightRejectionContext,
+		signal?: AbortSignal,
+	) {
+		signal?.throwIfAborted();
+		this.commitRoutedMessages("all");
+		return this.getPersistedMessageEntryId(context.assistantMessage);
 	}
 
 	private async onToolCallPreflightRejected(
 		context: ToolCallPreflightRejectionContext,
-		_signal?: AbortSignal,
+		signal?: AbortSignal,
 	): Promise<void> {
 		await this.deps.sessionManager.queueMutation(() => {
-			_signal?.throwIfAborted();
-			this.commitRoutedMessages();
-			const assistantMessageEntryId = this.getPersistedMessageEntryId(context.assistantMessage);
+			const assistantMessageEntryId = this.commitToolAssistant(context, signal);
 			if (!assistantMessageEntryId) {
 				throw new Error("Tool preflight rejection cannot be retained before the assistant message is persisted");
 			}
@@ -329,18 +326,16 @@ export class ForegroundLifecycleController {
 			) {
 				throw new Error("Tool preflight rejection is missing its canonical failure receipt");
 			}
-			runOrQueueSessionMutation(this.deps.sessionManager, () =>
-				this.deps.sessionManager.appendCustomEntry(TOOL_PREFLIGHT_REJECTION_CUSTOM_TYPE, {
-					version: 1,
-					requestId: context.requestId,
-					assistantMessageEntryId,
-					callId: context.toolCall.id,
-					toolName: context.toolCall.name,
-					message: message || "Tool preflight failed before execution.",
-					invocation,
-					failureMemory,
-				} satisfies ToolPreflightRejectionRecord),
-			);
+			runOrQueueCustomEntry(this.deps.sessionManager, TOOL_PREFLIGHT_REJECTION_CUSTOM_TYPE, {
+				version: 1,
+				requestId: context.requestId,
+				assistantMessageEntryId,
+				callId: context.toolCall.id,
+				toolName: context.toolCall.name,
+				message: message || "Tool preflight failed before execution.",
+				invocation,
+				failureMemory,
+			} satisfies ToolPreflightRejectionRecord);
 		});
 	}
 
@@ -369,11 +364,9 @@ export class ForegroundLifecycleController {
 		event: ProviderRetryLifecycleEvent,
 	): { provider: string; id: string; accountKey: string } | undefined {
 		const model = this.lastRequestModel;
-		const failed = this.deps.agent.state.messages.at(-1);
-		this.retryOfAssistantEntryId =
-			event.type === "auto_retry_start" && failed?.role === "assistant" && failed.stopReason === "error"
-				? this.getPersistedMessageEntryId(failed)
-				: undefined;
+		this.noteRetryOfAssistantMessage(
+			event.type === "auto_retry_start" ? this.deps.agent.state.messages.at(-1) : undefined,
+		);
 		const data =
 			event.type === "auto_retry_start"
 				? {
@@ -424,10 +417,7 @@ export class ForegroundLifecycleController {
 		}
 
 		return this.deps.sessionManager.queueMutation(() => {
-			signal?.throwIfAborted();
-			this.commitRoutedMessages();
-			const assistantMessage = calls[0]!.assistantMessage;
-			const assistantMessageEntryId = this.getPersistedMessageEntryId(assistantMessage);
+			const assistantMessageEntryId = this.commitToolAssistant(calls[0]!, signal);
 			if (!assistantMessageEntryId) {
 				throw new Error("Foreground tool reservation rejected: assistant message is not canonically persisted.");
 			}
@@ -443,23 +433,14 @@ export class ForegroundLifecycleController {
 				if (this.startedTools.has(key)) throw new Error(`Duplicate foreground tool reservation: ${call.callId}.`);
 				identities.push(identity);
 			}
-			this.deps.sessionManager.appendForegroundToolStarts(
-				identities.map(
-					({ requestId: identityRequestId, assistantMessageEntryId: messageEntryId, callId, toolName }) => ({
-						requestId: identityRequestId,
-						assistantMessageEntryId: messageEntryId,
-						callId,
-						toolName,
-					}),
-				),
-			);
+			this.deps.sessionManager.appendForegroundToolStarts(identities);
 			// Emission-order announcement for the whole wave, before any body starts. A mutation tool only
 			// reaches the mutation queue deep inside its own execute, so without this a sibling exclusive
 			// run (bash, python) dispatched in the same batch takes the writer lock first and runs against
 			// the pre-mutation workspace. Announcing every call -- not only the mutations -- is what lets
 			// an exclusive run find its own emission index.
 			const batchId = `${requestId}\u0000${assistantMessageEntryId}`;
-			const mutationScope = this.deps.getMutationScope?.();
+			const mutationScope = getMutationLockScope(this.deps.getMutationScope?.());
 			const announcer = this.deps.getAnnouncer?.();
 			const releases = new Map<string, () => void>();
 			const reservation: ToolCallStartReservation = {
@@ -476,13 +457,11 @@ export class ForegroundLifecycleController {
 						: call.toolName === "bash" || call.toolName === "python"
 							? "shell"
 							: "other";
-					releases.set(
-						call.callId,
-						announceToolCall(call.callId, call.index, kind, batchId, mutationScope, announcer),
-					);
+					releases.set(call.callId, mutationScope.announce(call.toolCall, call.index, kind, batchId, announcer));
 				}
 				for (const identity of identities) this.trackStartedTool(identity);
 				signal?.throwIfAborted();
+				// Core owns each exact release from here. Persistence and replay can see a reused call id.
 				return reservation;
 			} catch (error) {
 				// The core cannot own a lease that this hook never returned. Durable starts remain for
@@ -493,9 +472,7 @@ export class ForegroundLifecycleController {
 		});
 	}
 
-	private toolKey(
-		identity: Pick<StartedToolIdentity, "requestId" | "assistantMessageEntryId" | "callId" | "toolName">,
-	): string {
+	private toolKey(identity: StartedToolIdentity): string {
 		return [identity.requestId, identity.assistantMessageEntryId, identity.callId, identity.toolName].join("\u0000");
 	}
 
@@ -505,9 +482,9 @@ export class ForegroundLifecycleController {
 		if (pending?.size !== 1) throw new Error("Tool invocation has no unique current canonical reservation.");
 		const key = pending.values().next().value;
 		const identity = key === undefined ? undefined : this.startedTools.get(key);
-		if (!identity || identity.callId !== callId || identity.toolName !== toolName)
+		if (key === undefined || !identity || identity.callId !== callId || identity.toolName !== toolName)
 			throw new Error("Tool invocation reservation is no longer current.");
-		return this.toolKey(identity);
+		return key;
 	}
 
 	private callKey(callId: string, toolName: string): string {
@@ -549,10 +526,8 @@ export class ForegroundLifecycleController {
 		if (message.role !== "toolResult") return;
 		if (this.completedResultMessages.has(message)) return;
 		const result = message as ToolResultMessage;
-		// Durable terminal for the emission-order announcement. ToolGateController already retires it
-		// at the execution terminal; this covers a reserved call that never reached execution at all.
-		retireToolCall(result.toolCallId, this.deps.getMutationScope?.(), this.deps.getAnnouncer?.());
-		const pending = this.pendingToolsByCall.get(this.callKey(result.toolCallId, result.toolName));
+		const callKey = this.callKey(result.toolCallId, result.toolName);
+		const pending = this.pendingToolsByCall.get(callKey);
 		if (pending?.size !== 1) return;
 		const key = pending.values().next().value as string;
 		const identity = this.startedTools.get(key);
@@ -570,7 +545,7 @@ export class ForegroundLifecycleController {
 		);
 		this.completedResultMessages.add(message);
 		this.startedTools.delete(key);
-		this.pendingToolsByCall.delete(this.callKey(result.toolCallId, result.toolName));
+		this.pendingToolsByCall.delete(callKey);
 	}
 
 	/**

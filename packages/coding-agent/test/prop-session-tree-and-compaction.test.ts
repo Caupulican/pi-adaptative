@@ -105,9 +105,12 @@ describe("prop: session-tree ancestry, compaction cut-point, and TokenBudget inv
 				const rootIdx = Number(rootOfBranch.id.slice(1));
 				cyclic[rootIdx] = { id: rootOfBranch.id, parentId: leafId };
 				const byId = new Map(cyclic.map((e) => [e.id, e]));
-				expect(() => visitSessionAncestry(byId.get(leafId), byId, () => undefined)).toThrow(
-					/parent cycle detected/,
-				);
+				const reader = { getEntryCount: () => byId.size, getEntry: (id: string) => byId.get(id) };
+				for (const source of [byId, reader]) {
+					expect(() => visitSessionAncestry(byId.get(leafId), source, () => undefined)).toThrow(
+						/parent cycle detected/,
+					);
+				}
 			}),
 			{ numRuns: 150 },
 		);

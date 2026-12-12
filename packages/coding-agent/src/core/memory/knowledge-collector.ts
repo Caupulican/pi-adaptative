@@ -1,6 +1,7 @@
 /** Idle original-owner learning, with durable claims and one extraction/admission spending allowance. */
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import {
 	countsAgainstDollars,
@@ -14,15 +15,11 @@ import {
 import type { SemanticOperationSpending, SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
 import type { ConfidenceProvenance } from "../decision/confidence.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
-import { resolveAutoLearnSettings } from "../learning/auto-learn-settings.ts";
+import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
 import type { OwnerEvidenceDescriptor, OwnerEvidenceLedger } from "../learning/owner-evidence-ledger.ts";
 import { logProviderLanePark, providerAdmissionRefusalOf } from "../provider-admission/refusal.ts";
 import type { LaneModelResolver } from "../research/lane-model-resolver.ts";
-import type {
-	AutoLearnSettings,
-	AutonomySettings,
-	ResolvedLearningPolicySettings,
-} from "../settings/settings-schema.ts";
+import type { AutoLearnSettings, ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
 import { canonicalDigest, strictCanonicalDigest } from "../steering/canonical.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import {
@@ -183,9 +180,7 @@ export interface KnowledgeCollectionHost {
 	createCollector(binding: KnowledgeCollectionBinding): KnowledgeCollector | undefined;
 }
 
-export interface KnowledgeCollectorSettings {
-	getAutoLearnSettings(): AutoLearnSettings;
-	getAutonomySettings(): Required<AutonomySettings>;
+export interface KnowledgeCollectorSettings extends AutoLearnSettingsSource {
 	getLearningPolicySettings(): ResolvedLearningPolicySettings;
 	subscribeChanges(listener: () => void): () => void;
 }
@@ -340,8 +335,10 @@ export class KnowledgeCollector {
 			config.reason ??
 			(spending.unresolved
 				? "accounting_unresolved"
-				: this.meteredRoomUsd(config.settings.knowledgeMaxUsd, spending, config.settings) <= 0 &&
-						this.spendsMetered(config)
+				: this.budgetExhausted(
+							this.meteredRoomUsd(config.settings.knowledgeMaxUsd, spending, config.settings),
+							config,
+						)
 					? "budget_exhausted"
 					: undefined);
 		return {
@@ -369,10 +366,7 @@ export class KnowledgeCollector {
 	}
 
 	private configuration(): Configuration {
-		const settings = resolveAutoLearnSettings(
-			this.deps.settings.getAutonomySettings().mode,
-			this.deps.settings.getAutoLearnSettings(),
-		);
+		const settings = readAutoLearnPolicy(this.deps.settings).autoLearn;
 		const model = this.deps.models.resolveModel(settings.model === "active" ? undefined : settings.model);
 		const engine = this.deps.engine();
 		const cap = this.deps.maxEstimatedUsd(undefined);
@@ -598,7 +592,7 @@ export class KnowledgeCollector {
 		// An unresolved charge is settled by a later pass, which may look then: this pass reads nothing and stays undecided.
 		if (spending.unresolved) return;
 		const remaining = this.meteredRoomUsd(config.settings.historyMaxUsd, spending, config.settings);
-		if (remaining <= 0 && this.spendsMetered(config)) {
+		if (this.budgetExhausted(remaining, config)) {
 			this.historyDecided = true;
 			return;
 		}
@@ -685,11 +679,11 @@ export class KnowledgeCollector {
 		);
 	}
 
-	/** Whether a source's requests spend metered dollars: extraction on its collection model, or its engine's judgments. */
-	private spendsMetered(config: Pick<Configuration, "model" | "engine">): boolean {
+	private budgetExhausted(remaining: number, config: Pick<Configuration, "model" | "engine">): boolean {
 		return (
-			countsAgainstDollars(config.model, this.deps.billing) ||
-			(config.engine !== undefined && referenceCountsAgainstDollars(config.engine.model, this.deps.billing))
+			remaining <= 0 &&
+			(countsAgainstDollars(config.model, this.deps.billing) ||
+				(config.engine !== undefined && referenceCountsAgainstDollars(config.engine.model, this.deps.billing)))
 		);
 	}
 
@@ -779,7 +773,7 @@ export class KnowledgeCollector {
 			}
 			// A source whose requests all run on subscription models (extraction and the engine's judgments) is read with no
 			// metered room left; one with a metered request (a System One judgment) is held before its first request.
-			if (remaining <= 0 && this.spendsMetered(config)) throw new RequestSpendRefusal("Knowledge spending is held.");
+			if (this.budgetExhausted(remaining, config)) throw new RequestSpendRefusal("Knowledge spending is held.");
 			// Every physical request of this source (extraction turns, window grounding, admission and identity judgments)
 			// passes the pass boundary at dispatch, before its work cell opens.
 			const budget = new RequestSpendBudget(Math.max(0, remaining), assertCurrent, this.deps.billing);
@@ -789,7 +783,7 @@ export class KnowledgeCollector {
 				hold("configuration:incomplete_source");
 				return false;
 			}
-			if (createHash("sha256").update(original.text, "utf8").digest("hex") !== source.digest)
+			if (sha256Hex(original.text) !== source.digest)
 				throw new Error("Original knowledge source changed after discovery");
 			const heldWindows = new Set<string>();
 			let sourceHold: string | undefined;
@@ -829,16 +823,11 @@ export class KnowledgeCollector {
 						}
 						changes = retained.candidates.map(parseKnowledgeChange);
 					} else {
-						let begun = false;
-						const unsubscribe = budget.subscribeAdmission((requestId) => {
-							if (!begun) {
-								this.deps.store.work.beginBatch(
-									[{ id: workId, owner: claim.id, window: window.id, kind: "extraction" }],
-									requestId,
-								);
-								begun = true;
-							}
-						});
+						const attempt = this.deps.store.work.attempt(
+							[{ id: workId, owner: claim.id, window: window.id, kind: "extraction" }],
+							signal,
+						);
+						const unsubscribe = budget.subscribeAdmission(attempt.admit);
 						try {
 							changes = await extractKnowledgeCandidates({
 								source: original,
@@ -877,10 +866,7 @@ export class KnowledgeCollector {
 							throw error;
 						} finally {
 							unsubscribe();
-							// An extraction whose every sent request was received and measured (a failure, or a yield before its
-							// next turn) releases its cell. One aborted in flight (deadline, shutdown) may have produced a result
-							// nobody received, so it is never replayed.
-							if (begun && !signal.aborted) this.deps.store.work.settle(workId);
+							attempt.settle();
 						}
 					}
 					assertCurrent();
@@ -937,11 +923,8 @@ export class KnowledgeCollector {
 				if (candidateHold) {
 					heldWindows.add(window.id);
 					sourceHold ??= candidateHold;
-					journal.windows.suspend(claim, window);
-					continue;
-				}
-				assertCurrent();
-				journal.windows.complete(claim, window);
+				} else assertCurrent();
+				journal.windows.checkpoint(claim, window, candidateHold ? "held" : "done");
 			}
 		} catch (error) {
 			if (signal.aborted) {

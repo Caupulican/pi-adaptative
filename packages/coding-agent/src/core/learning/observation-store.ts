@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { stateFile } from "../agent-paths.ts";
 import { isWorkerSession } from "../session-role.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
@@ -61,7 +61,7 @@ function isIsoLike(value: unknown): value is string {
  */
 export function observationKey(layer: string, summary: string): string {
 	const normalized = summary.toLowerCase().replace(/\s+/g, " ").trim();
-	return createHash("sha256").update(`${layer}\n${normalized}`).digest("hex").slice(0, 24);
+	return sha256Hex(`${layer}\n${normalized}`).slice(0, 24);
 }
 
 export class ObservationStore {

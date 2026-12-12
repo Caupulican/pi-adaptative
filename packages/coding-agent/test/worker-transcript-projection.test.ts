@@ -132,7 +132,18 @@ it("projects oversized >128 KiB messages, multi-toolCall messages, __proto__, no
 			timestamp: 2,
 		};
 		conversation.appendMessage(multiToolAssistant);
+		const cursor = conversation.transcriptEntryCount;
+		conversation.appendMessage({
+			role: "custom",
+			customType: "worker-note",
+			display: false,
+			content: "durable",
+			timestamp: 1,
+		});
 		conversation.appendMessage(hugeToolResult);
+		expect(conversation.getRawTranscript(cursor).map((message) => message.role)).toEqual(["toolResult"]);
+		expect(conversation.getRawTranscript(conversation.transcriptEntryCount)).toEqual([]);
+		expect(() => conversation.getRawTranscript(conversation.transcriptEntryCount + 1)).toThrow(/cursor/);
 
 		const page = conversation.getRawTranscriptPage({
 			projection: "inspection",

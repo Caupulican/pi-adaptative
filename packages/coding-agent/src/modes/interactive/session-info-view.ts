@@ -3,22 +3,19 @@
  * state. It only reads the session and draws one block, so it stands apart from the flows that change the session.
  */
 
-import { type Container, Spacer, Text } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { hasCostSummarySignal } from "../../core/cost/cost-summary.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
-import { formatCostReport } from "./report-commands.ts";
+import { appendReport, formatCostReport, type ReportRenderHost } from "./report-commands.ts";
 
-export interface SessionInfoCommandHost {
+export interface SessionInfoCommandHost extends ReportRenderHost {
 	readonly session: {
 		getSessionStats: () => ReturnType<AgentSession["getSessionStats"]>;
 		getCostSummary: () => ReturnType<AgentSession["getCostSummary"]>;
 		getModelRouterStatus: (formatLabel: (label: string) => string) => string;
 	};
 	readonly sessionManager: { getSessionName: () => string | undefined };
-	readonly chatContainer: Container;
-	readonly ui: { requestRender: () => void };
 }
 
 export function handleSessionCommand(host: SessionInfoCommandHost): void {
@@ -46,11 +43,9 @@ export function handleSessionCommand(host: SessionInfoCommandHost): void {
 		`${label(words.input)} ${stats.tokens.input.toLocaleString()}`,
 		`${label(words.output)} ${stats.tokens.output.toLocaleString()}`,
 	);
-	if (stats.tokens.cacheRead > 0) {
-		lines.push(`${label(words.cacheRead)} ${stats.tokens.cacheRead.toLocaleString()}`);
-	}
-	if (stats.tokens.cacheWrite > 0) {
-		lines.push(`${label(words.cacheWrite)} ${stats.tokens.cacheWrite.toLocaleString()}`);
+	for (const field of ["cacheRead", "cacheWrite"] as const) {
+		const tokens = stats.tokens[field];
+		if (tokens > 0) lines.push(`${label(words[field])} ${tokens.toLocaleString()}`);
 	}
 	lines.push(`${label(words.total)} ${stats.tokens.total.toLocaleString()}`);
 
@@ -60,7 +55,5 @@ export function handleSessionCommand(host: SessionInfoCommandHost): void {
 		: ["", "", theme.bold(words.modelRouter)];
 	const info = [...lines, ...costLines, host.session.getModelRouterStatus(label)].join("\n");
 
-	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(new Text(info, 1, 0));
-	host.ui.requestRender();
+	appendReport(host, info);
 }

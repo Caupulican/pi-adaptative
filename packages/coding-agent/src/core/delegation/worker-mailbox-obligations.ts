@@ -13,6 +13,19 @@ export interface WorkerMailboxMessageFacts {
 	readonly task?: { readonly kind: string };
 }
 
+export function isPendingMessage(message: WorkerMailboxMessageFacts): boolean {
+	return message.deliveredAt === undefined && message.failedAt === undefined;
+}
+
+/** Include undelivered requests when reserving space for their eventual reply. */
+export function awaitsReplyReceipt(message: WorkerMailboxMessageFacts): boolean {
+	return message.expectReply === true && message.repliedAt === undefined && message.failedAt === undefined;
+}
+
+export function hasOpenMessageObligation(message: WorkerMailboxMessageFacts): boolean {
+	return isPendingMessage(message) || awaitsReplyReceipt(message);
+}
+
 /**
  * A mailbox owes work while any message is undelivered and unfailed, a delivered request still awaits
  * its reply, or a reply acknowledgement is mid-flight. Quiescence and bundle retention share this rule.
@@ -21,17 +34,7 @@ export function workerMailboxHasOpenObligation(state: {
 	readonly messages: readonly WorkerMailboxMessageFacts[];
 	readonly replyAcknowledgements: readonly unknown[];
 }): boolean {
-	return (
-		state.replyAcknowledgements.length > 0 ||
-		state.messages.some(
-			(message) =>
-				(message.deliveredAt === undefined && message.failedAt === undefined) ||
-				(message.deliveredAt !== undefined &&
-					message.expectReply === true &&
-					message.repliedAt === undefined &&
-					message.failedAt === undefined),
-		)
-	);
+	return state.replyAcknowledgements.length > 0 || state.messages.some(hasOpenMessageObligation);
 }
 
 /**
@@ -39,10 +42,5 @@ export function workerMailboxHasOpenObligation(state: {
  * task other than a host event's. Its delivery opens its worker's transcript by the path the worker's records name.
  */
 export function isPendingTaskBearingMessage(message: WorkerMailboxMessageFacts): boolean {
-	return (
-		message.deliveredAt === undefined &&
-		message.failedAt === undefined &&
-		message.task !== undefined &&
-		message.task.kind !== "host_event"
-	);
+	return isPendingMessage(message) && message.task !== undefined && message.task.kind !== "host_event";
 }

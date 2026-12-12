@@ -77,6 +77,12 @@ export function getSessionEntryUsageComponents(entry: SessionEntry): readonly Se
 	];
 }
 
+/** Validate and detach a summary's response receipts before changing the active branch. */
+export function summaryUsageComponents(usage: Usage | undefined, components?: readonly UsageComponent[]) {
+	if (!components) return undefined;
+	return { usageComponents: structuredClone(validateUsageComponents(usage ?? createEmptyUsage(), components)) };
+}
+
 export function validateUsageComponents(
 	usage: Usage,
 	components: readonly UsageComponent[],

@@ -1,6 +1,7 @@
 import {
 	type Component,
 	CURSOR_MARKER,
+	getCenteredVisibleRange,
 	Input,
 	type Keybinding,
 	truncateToWidth,
@@ -442,6 +443,7 @@ export class AskQuestionDialog implements Component {
 		this.refresh();
 		let reported = false;
 		const host: ClipboardInputHost = bindClipboardQueue(this.clipboardQueue, {
+			isCurrent: () => !this.settled && this.input === input,
 			editor: {
 				handleInput: (data) => input.handleInput(data),
 				insertTextAtCursor: (text) => input.insertTextAtCursor(text),
@@ -473,12 +475,14 @@ export class AskQuestionDialog implements Component {
 		try {
 			await this.pasteClipboardImage(host);
 		} finally {
-			this.pasteInFlight = false;
-			const shouldSubmit = this.submitAfterPaste && this.input === input && !this.settled;
-			this.submitAfterPaste = false;
-			if (!reported) this.inputStatus = undefined;
-			if (shouldSubmit) input.onSubmit?.(input.getText());
-			if (this.input === input && !this.settled) this.refresh();
+			if (host.isCurrent()) {
+				this.pasteInFlight = false;
+				const shouldSubmit = this.submitAfterPaste;
+				this.submitAfterPaste = false;
+				if (!reported) this.inputStatus = undefined;
+				if (shouldSubmit) input.onSubmit?.(input.getText());
+				if (host.isCurrent()) this.refresh();
+			}
 		}
 	}
 
@@ -525,6 +529,7 @@ export class AskQuestionDialog implements Component {
 		if (this.settled) return;
 		if (this.input) {
 			if (this.keybindings.matches(data, "tui.select.cancel")) {
+				this.pasteInFlight = false;
 				this.submitAfterPaste = false;
 				this.input.focused = false;
 				this.input = undefined;
@@ -658,25 +663,16 @@ export class AskQuestionDialog implements Component {
 			lines.push("");
 			lines.push(this.theme.fg("muted", dialog.yourAnswer));
 			const renderedInput = this.input.render(Math.max(4, width - 2));
-			const cursorLine = Math.max(
-				0,
+			const { startIndex, endIndex } = getCenteredVisibleRange(
 				renderedInput.findIndex((line) => line.includes(CURSOR_MARKER)),
+				renderedInput.length,
+				ANSWER_EDITOR_VIEWPORT_LINES,
 			);
-			const viewportStart = Math.max(
-				0,
-				Math.min(
-					cursorLine - Math.floor(ANSWER_EDITOR_VIEWPORT_LINES / 2),
-					renderedInput.length - ANSWER_EDITOR_VIEWPORT_LINES,
-				),
-			);
-			const visibleInput = renderedInput.slice(viewportStart, viewportStart + ANSWER_EDITOR_VIEWPORT_LINES);
-			if (viewportStart > 0) {
-				lines.push(this.theme.fg("dim", dialog.earlierLines(viewportStart)));
+			if (startIndex > 0) lines.push(this.theme.fg("dim", dialog.earlierLines(startIndex)));
+			for (let i = startIndex; i < endIndex; i++) {
+				lines.push(truncateToWidth(`  ${renderedInput[i]}`, width, ""));
 			}
-			for (const inputLine of visibleInput) {
-				lines.push(truncateToWidth(`  ${inputLine}`, width, ""));
-			}
-			const remainingLines = renderedInput.length - viewportStart - visibleInput.length;
+			const remainingLines = renderedInput.length - endIndex;
 			if (remainingLines > 0) {
 				lines.push(this.theme.fg("dim", dialog.laterLines(remainingLines)));
 			}
@@ -785,16 +781,12 @@ export class AskQuestionDialog implements Component {
 		if (budget === undefined || !Number.isFinite(budget) || lines.length <= budget) return lines;
 		const tail = lines.length - bodyEnd;
 		const room = Math.max(1, Math.floor(budget) - head - tail - 2);
-		const body = lines.slice(head, bodyEnd);
-		const active = Math.max(0, Math.min(body.length - 1, this.activeLine - head));
-		const start = Math.max(0, Math.min(active - Math.floor(room / 2), body.length - room));
-		const shown = body.slice(start, start + room);
-		const above = start;
-		const below = body.length - start - shown.length;
+		const { startIndex: above, endIndex } = getCenteredVisibleRange(this.activeLine - head, bodyEnd - head, room);
+		const below = bodyEnd - head - endIndex;
 		return [
 			...lines.slice(0, head),
 			this.theme.fg("dim", above ? interfaceText().dialogs.askQuestion.moreAbove(above) : ""),
-			...shown,
+			...lines.slice(head + above, head + endIndex),
 			this.theme.fg("dim", below ? interfaceText().dialogs.askQuestion.moreBelow(below) : ""),
 			...lines.slice(bodyEnd),
 		];

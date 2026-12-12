@@ -268,8 +268,13 @@ function clonePin(pin: ResolvedWorkerModelPin): ResolvedWorkerModelPin {
 }
 
 /** An owner pin that cannot run keeps the refusal causes its resolver reported: `...:<role>:<causes>`. */
-export function pinnedModelSkipReason(role: string, refusal: string): string {
-	return `worker_model_pin_unavailable:${role}:${refusal.slice(refusal.indexOf(":") + 1)}`;
+export function pinnedModelSkipReason(
+	pin: ResolvedWorkerModelPin | undefined,
+	role: WorkerRole,
+	refusal: string,
+): string {
+	if (!pin || !refusal.startsWith("orchestration_model_unavailable:")) return refusal;
+	return `worker_model_pin_unavailable:${pin.tier === "leader" ? "leader" : role}:${refusal.slice(refusal.indexOf(":") + 1)}`;
 }
 
 /** The leader runtime pin of an active policy, cloned; undefined when no layer sets `leader`. */

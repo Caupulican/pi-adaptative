@@ -1,6 +1,7 @@
 /** Revalidates the source worker's grant and checkout against the exact requested successor model. */
-import { createHash } from "node:crypto";
+
 import { isDeepStrictEqual } from "node:util";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { formatWorkerTaskFitnessFailure } from "../expert-routing/worker-task-fitness.ts";
 import { conversationTurnOrigin, nativeAgentIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { contractForModelTransfer, type ModelTransferRecord } from "../orchestration/model-transfer.ts";
@@ -10,7 +11,7 @@ import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedUtf8Text } from "../util/bounded-line.ts";
 import type { WorkerAuthorityResolution, WorkerAuthorityResolutionInput } from "./worker-authority-resolver.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
-import { WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS, type WorkerDirectoryAdmission } from "./worker-directory-admission.ts";
+import { type WorkerDirectoryAdmission, workerPreflightSignal } from "./worker-directory-admission.ts";
 import type { WorkerAdmission, WorkerFitRoute, WorkerFitRoutePort } from "./worker-fit-route.ts";
 import type { WorkerLaneIsolation } from "./worker-lane-isolation.ts";
 
@@ -77,10 +78,7 @@ export async function preflightWorkerTransfer(
 ): Promise<ModelTransferPreflight> {
 	const { contract, request } = prepareTransfer(ports, source, targetModelRef);
 	const sessionId = ports.port.sessionId();
-	const signal = AbortSignal.any([
-		ports.port.abortSignal(),
-		AbortSignal.timeout(WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS),
-	]);
+	const signal = workerPreflightSignal(ports.port.abortSignal());
 	const sourceAgentId = nativeAgentIdForAttempt(source);
 	if (!sourceAgentId) throw new Error("worker_transfer_source_missing");
 	await ports.isolation?.assertTransferOwner(
@@ -160,7 +158,7 @@ export function transferTaskInstructions(
 		nextAction: result?.nextAction?.slice(0, 384),
 	};
 	const id = source.attemptId;
-	const nonce = createHash("sha256").update(`worker-model-transfer\0${id}`).digest("hex").slice(0, 32);
+	const nonce = sha256Hex(`worker-model-transfer\0${id}`).slice(0, 32);
 	const summary = wrapUntrustedText(boundedUtf8Text(JSON.stringify(evidence), 4096), "previous-worker", { nonce });
 	return `${instructions}\n\nContinuing task ${attempt.taskId} from attempt ${id} (${source.status}). Prior worker evidence:\n${summary}`;
 }

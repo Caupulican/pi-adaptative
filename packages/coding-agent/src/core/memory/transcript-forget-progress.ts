@@ -4,24 +4,19 @@
  * the commands below.
  */
 export class ForgetProgress {
-	/** Ready jobs dropped when a forget stopped the session's work, counted by the removal that follows. */
-	private earlyDropped = 0;
+	/** A failed removal can retry alongside another session's forget. Only publication settles its count. */
+	private readonly earlyDropped = new Map<string, number>();
 	/** A refresh of the permanent forget state is already queued on the mailbox. */
 	private refreshQueued = false;
 
-	addEarlyDropped(count: number): void {
-		this.earlyDropped += count;
+	addEarlyDropped(sessionId: string, count: number): number {
+		const total = (this.earlyDropped.get(sessionId) ?? 0) + count;
+		if (count > 0) this.earlyDropped.set(sessionId, total);
+		return total;
 	}
 
-	clearEarlyDropped(): void {
-		this.earlyDropped = 0;
-	}
-
-	/** The early-dropped count is taken by the removal that reports it; the count starts again at zero. */
-	takeEarlyDropped(): number {
-		const dropped = this.earlyDropped;
-		this.earlyDropped = 0;
-		return dropped;
+	revocationPublished(sessionId: string): void {
+		this.earlyDropped.delete(sessionId);
 	}
 
 	/** Marks a refresh queued; false when one already is (nothing new is queued then). */
@@ -37,7 +32,7 @@ export class ForgetProgress {
 	}
 
 	reset(): void {
-		this.earlyDropped = 0;
+		this.earlyDropped.clear();
 		this.refreshQueued = false;
 	}
 }

@@ -66,10 +66,6 @@ export interface StartupChecksHost {
 }
 
 export async function checkForPackageUpdates(host: StartupChecksHost): Promise<string[]> {
-	if (process.env.PI_OFFLINE) {
-		return [];
-	}
-
 	try {
 		const packageManager = new DefaultPackageManager({
 			cwd: host.sessionManager.getCwd(),
@@ -177,11 +173,7 @@ export function showStartupNoticesIfNeeded(host: StartupChecksHost): void {
 		host.chatContainer.addChild(
 			new Text(theme.bold(theme.fg("accent", interfaceText().reports.changelog.title)), 1, 0),
 		);
-		host.chatContainer.addChild(new Spacer(1));
-		host.chatContainer.addChild(
-			new Markdown(host.changelogMarkdown.trim(), 1, 0, host.getMarkdownThemeWithSettings()),
-		);
-		host.chatContainer.addChild(new Spacer(1));
+		addNoticeMarkdown(host, host.changelogMarkdown.trim());
 	}
 	host.chatContainer.addChild(new DynamicBorder());
 }
@@ -199,46 +191,45 @@ export function renderProjectTrustWarningIfNeeded(host: StartupChecksHost): void
 	);
 }
 
-function beginWarningNotification(host: StartupChecksHost): void {
+function addNoticeMarkdown(host: StartupChecksHost, markdown: string, muted = false): void {
 	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
-}
-
-function finishWarningNotification(host: StartupChecksHost): void {
-	host.chatContainer.addChild(new DynamicBorder((text) => theme.fg("warning", text)));
-	host.ui.requestRender();
-}
-
-export function showNewVersionNotification(host: StartupChecksHost, release: LatestPiRelease): void {
-	const action = theme.fg("accent", `${APP_NAME} update`);
-	const updateInstruction =
-		theme.fg("muted", interfaceText().commandController.startup.newVersion(APP_NAME, release.version)) + action;
-	const changelogUrl = "https://github.com/Caupulican/pi-adaptative/blob/main/packages/coding-agent/CHANGELOG.md";
-	const changelogLink = getCapabilities().hyperlinks
-		? hyperlink(theme.fg("accent", interfaceText().commandController.startup.openChangelog), changelogUrl)
-		: theme.fg("accent", changelogUrl);
-	const changelogLine = theme.fg("muted", interfaceText().commandController.startup.changelogLabel) + changelogLink;
-	const note = release.note?.trim();
-
-	beginWarningNotification(host);
 	host.chatContainer.addChild(
-		new Text(
-			`${theme.bold(theme.fg("warning", interfaceText().commandController.startup.updateAvailable))}\n${updateInstruction}`,
+		new Markdown(
+			markdown,
 			1,
 			0,
+			host.getMarkdownThemeWithSettings(),
+			muted ? { color: (text) => theme.fg("muted", text) } : undefined,
 		),
 	);
-	if (note) {
-		host.chatContainer.addChild(new Spacer(1));
-		host.chatContainer.addChild(
-			new Markdown(note, 1, 0, host.getMarkdownThemeWithSettings(), {
-				color: (text) => theme.fg("muted", text),
-			}),
-		);
-		host.chatContainer.addChild(new Spacer(1));
+	host.chatContainer.addChild(new Spacer(1));
+}
+
+export function showUpdateNotification(host: StartupChecksHost, update: LatestPiRelease | string[]): void {
+	const text = interfaceText().commandController.startup;
+	const action = theme.fg("accent", `${APP_NAME} update`);
+	const packages = Array.isArray(update);
+	const title = packages ? text.packageUpdatesAvailable : text.updateAvailable;
+	const instruction = packages ? text.packageUpdates(APP_NAME) : text.newVersion(APP_NAME, update.version);
+	let message = `${theme.bold(theme.fg("warning", title))}\n${theme.fg("muted", instruction)}${action}`;
+	if (packages) {
+		message += `\n${theme.fg("muted", text.packagesLabel)}\n${update.map((pkg) => `- ${pkg}`).join("\n")}`;
 	}
-	host.chatContainer.addChild(new Text(changelogLine, 1, 0));
-	finishWarningNotification(host);
+	const border = (line: string) => theme.fg("warning", line);
+	host.chatContainer.addChild(new Spacer(1));
+	host.chatContainer.addChild(new DynamicBorder(border));
+	host.chatContainer.addChild(new Text(message, 1, 0));
+	if (!packages) {
+		const note = update.note?.trim();
+		if (note) addNoticeMarkdown(host, note, true);
+		const url = "https://github.com/Caupulican/pi-adaptative/blob/main/packages/coding-agent/CHANGELOG.md";
+		const link = getCapabilities().hyperlinks
+			? hyperlink(theme.fg("accent", text.openChangelog), url)
+			: theme.fg("accent", url);
+		host.chatContainer.addChild(new Text(theme.fg("muted", text.changelogLabel) + link, 1, 0));
+	}
+	host.chatContainer.addChild(new DynamicBorder(border));
+	host.ui.requestRender();
 }
 
 /** Install GitHub's latest stable release when this process is a managed standalone binary and that release is newer. */
@@ -264,21 +255,4 @@ export async function applyManagedPiRelease(
 		return;
 	}
 	notify(release);
-}
-
-export function showPackageUpdateNotification(host: StartupChecksHost, packages: string[]): void {
-	const action = theme.fg("accent", `${APP_NAME} update`);
-	const updateInstruction =
-		theme.fg("muted", interfaceText().commandController.startup.packageUpdates(APP_NAME)) + action;
-	const packageLines = packages.map((pkg) => `- ${pkg}`).join("\n");
-
-	beginWarningNotification(host);
-	host.chatContainer.addChild(
-		new Text(
-			`${theme.bold(theme.fg("warning", interfaceText().commandController.startup.packageUpdatesAvailable))}\n${updateInstruction}\n${theme.fg("muted", interfaceText().commandController.startup.packagesLabel)}\n${packageLines}`,
-			1,
-			0,
-		),
-	);
-	finishWarningNotification(host);
 }

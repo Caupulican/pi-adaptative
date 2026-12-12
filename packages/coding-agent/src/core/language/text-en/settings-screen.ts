@@ -229,7 +229,7 @@ export const SETTINGS_SCREEN = {
 		modelRouterSaved: (scope: string) =>
 			`Model Router settings saved to ${scope}. Use /session or /usage to inspect routing.`,
 		autoLearnSaved: (scope: string) =>
-			`Auto Learn settings saved to ${scope}. Use /auto-learn status or /auto-learn run.`,
+			`Learning settings saved to ${scope}. Use /auto-learn status or /auto-learn run.`,
 		contextPolicySaved: (scope: string) => `Context/prompt-policy settings saved to ${scope}.`,
 		contextMemorySaved: (scope: string) => `Context/memory-retrieval settings saved to ${scope}.`,
 	},
@@ -292,7 +292,7 @@ export const SETTINGS_SCREEN = {
 		},
 		autonomy: {
 			label: "Autonomy",
-			description: "Choose one autonomy preset instead of tuning many background-learning knobs",
+			description: "Choose an autonomy preset for permissions and learning behavior",
 		},
 		researchLane: {
 			label: "Research Lane",
@@ -326,8 +326,8 @@ export const SETTINGS_SCREEN = {
 				"Router Setup: selection mode (Manual, Automatic or Hybrid), favorite candidate models, Subscriptions first preference, tier pins, calibration, route preview and diagnostics",
 		},
 		autoLearn: {
-			label: "Auto Learn Advanced",
-			description: "Advanced overrides for background history learning and extraction",
+			label: "Learning and reflection",
+			description: "Current-session reflection and explicit background learning settings",
 		},
 		contextPolicy: {
 			label: "Context / Prompt Policy",
@@ -725,38 +725,26 @@ export const SETTINGS_SCREEN = {
 	autoLearn: {
 		scope: {
 			label: "Save scope",
-			description: "Save this Auto Learn configuration globally or in the current project's .pi/settings.json",
+			description: "Save learning and reflection settings globally or in the current project's .pi/settings.json",
 		},
 		enabled: {
 			label: "Enabled",
-			description: "Automatically extract learnings from longer sessions in the background",
+			description: "Enable current-session reflection and processing of completed learning runs",
 		},
 		model: {
-			label: "Collector model",
+			label: "Background learner model",
 			description: (pattern?: string) =>
 				pattern
-					? `Model for explicit/background learning. "active" uses ${pattern}; configured subscription/API models are listed first. Automatic reflection uses the orchestrator's current session turn.`
-					: 'Model for explicit/background learning. Use "active" for the current session model, or choose a configured subscription/API model. Automatic reflection uses the orchestrator\'s current session turn.',
-		},
-		messageTrigger: {
-			label: "Message trigger",
-			description: "Trigger after this many message entries in the active branch",
-		},
-		contextTrigger: {
-			label: "Context trigger %",
-			description: "Trigger when current context usage reaches this percentage",
-		},
-		cooldown: {
-			label: "Cooldown minutes",
-			description: "Per-session-tenant cooldown between learner launches",
+					? `Model for explicitly launched background learning. "active" uses ${pattern}. Configured subscription/API models are listed first. Automatic reflection uses the orchestrator's current session turn.`
+					: 'Model for explicitly launched background learning. Use "active" for the current session model, or choose a configured subscription/API model. Automatic reflection uses the orchestrator\'s current session turn.',
 		},
 		lease: {
 			label: "Lease minutes",
-			description: "Shared-state lease duration for a running background learner",
+			description: "Shared-state lease duration for an explicitly launched background learner",
 		},
 		maxLearners: {
 			label: "Max learners",
-			description: "Maximum running Auto Learn background learners per session tenant",
+			description: "Maximum explicitly launched background learners per session tenant",
 		},
 		applyHighConfidence: {
 			label: "Apply high confidence",
@@ -768,13 +756,10 @@ export const SETTINGS_SCREEN = {
 			description:
 				"Include one durable root-session reflection cue on eligible external turns, combining signals from completed turns",
 		},
-		reflectionToolTrigger: {
-			label: "Reflection tool trigger",
-			description: "Queue a root-session reflection cue after this many tool calls in one completed turn",
-		},
-		reflectionCooldown: {
-			label: "Reflection cooldown",
-			description: "Per-session-tenant cooldown between automatic root-session reflection cues",
+		complexTaskToolCalls: {
+			label: "Complex task tool calls",
+			description:
+				"Classify a completed turn as a complex task at this many tool calls. Other reflection signals still apply.",
 		},
 	},
 	contextPolicy: {
@@ -874,7 +859,7 @@ export const SETTINGS_SCREEN = {
 		learningModel: {
 			label: "Learning model",
 			description:
-				"Pick the model for explicit/background learning and skill-creator work; automatic reflection uses the orchestrator's current session turn",
+				"Pick the model for explicit background learning and skill-creator work; automatic reflection uses the orchestrator's current session turn",
 		},
 		cheapThinking: {
 			label: "Cheap thinking",
@@ -1047,10 +1032,10 @@ export const SETTINGS_SCREEN = {
 		learning: {
 			title: "Learning Model",
 			description:
-				"Choose active or a model from configured subscription/API accounts for explicit/background learning. Automatic reflection uses the orchestrator's current session turn. Type to filter; manual is fallback.",
+				"Choose active or a model from configured subscription/API accounts for explicit background learning. Automatic reflection uses the orchestrator's current session turn. Type to filter; manual is fallback.",
 			customTitle: "Custom Learning Model",
 			customDescription:
-				'Enter "active" or a provider/model pattern for explicit/background learning from pi --list-models.',
+				'Enter "active" or a provider/model pattern for explicit background learning from pi --list-models.',
 			customEmptyHint: 'empty uses "active"',
 		},
 		peer: {
@@ -1077,10 +1062,10 @@ export const SETTINGS_SCREEN = {
 			customEmptyHint: "empty clears the default pin",
 		},
 		autoLearn: {
-			title: "Auto Learn Collector Model",
+			title: "Background learner model",
 			description:
 				"Choose active or a model from currently configured subscription/API accounts. Type to filter; choose manual for a custom pattern.",
-			customTitle: "Custom Auto Learn Model",
+			customTitle: "Custom background learner model",
 			customDescription: 'Enter "active" or a provider/model pattern like "openai/gpt-5.4".',
 			customEmptyHint: 'empty uses "active"',
 		},

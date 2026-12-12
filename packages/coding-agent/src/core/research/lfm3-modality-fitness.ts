@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { Lfm3MediaClient } from "../models/lfm3-media.ts";
+import { awaitWithSignal } from "../preflight.ts";
 
 export type Lfm3FitnessModality = "text" | "vision" | "speech" | "transcription" | "audio-understanding" | "omni";
 export interface Lfm3FitnessJudgment {
@@ -107,51 +108,33 @@ export async function runLfm3ModalityFitness(args: {
 					awaitingSpeechTranscript = modality === "speech";
 					const transcript = await args.client.transcribe({ model: args.model, audio: clip, signal: bounded() });
 					awaitingSpeechTranscript = false;
-					evidence = `Synthesized WAV: ${clip.length} bytes, SHA-256 ${createHash("sha256").update(clip).digest("hex")}\nTranscript: ${transcript}`;
+					evidence = `Synthesized WAV: ${clip.length} bytes, SHA-256 ${sha256Hex(clip)}\nTranscript: ${transcript}`;
 					break;
 				}
 				case "audio-understanding":
-					criterion = "The answer identifies a red boat and a green bridge from the spoken sentence.";
+				case "omni": {
+					const omni = modality === "omni";
+					criterion = omni
+						? "The answer identifies a blue image and the spoken sentence about a red boat beside a green bridge."
+						: "The answer identifies a red boat and a green bridge from the spoken sentence.";
 					evidence = await args.client.chat({
 						model: args.model,
-						prompt: "Describe what the speaker says.",
+						prompt: omni
+							? "What is the image color, and what does the speaker say?"
+							: "Describe what the speaker says.",
+						...(omni ? { images: [OMNI_IMAGE] } : {}),
 						audio: await synthesize(),
 						signal: bounded(),
 					});
 					break;
-				case "omni":
-					criterion =
-						"The answer identifies a blue image and the spoken sentence about a red boat beside a green bridge.";
-					evidence = await args.client.chat({
-						model: args.model,
-						prompt: "What is the image color, and what does the speaker say?",
-						images: [OMNI_IMAGE],
-						audio: await synthesize(),
-						signal: bounded(),
-					});
-					break;
+				}
 			}
 			const judgeSignal = bounded();
-			const judgment = await new Promise<Lfm3FitnessJudgment>((resolve, reject) => {
-				const onAbort = () => reject(judgeSignal.reason);
-				if (judgeSignal.aborted) return onAbort();
-				judgeSignal.addEventListener("abort", onAbort, { once: true });
-				Promise.resolve()
-					.then(() => {
-						judgeSignal.throwIfAborted();
-						return args.judge({ criterion, evidence, signal: judgeSignal });
-					})
-					.then(
-						(value) => {
-							judgeSignal.removeEventListener("abort", onAbort);
-							resolve(value);
-						},
-						(error: unknown) => {
-							judgeSignal.removeEventListener("abort", onAbort);
-							reject(error);
-						},
-					);
+			const pending = Promise.resolve().then(() => {
+				judgeSignal.throwIfAborted();
+				return args.judge({ criterion, evidence, signal: judgeSignal });
 			});
+			const judgment = await awaitWithSignal(pending, judgeSignal);
 			const valid =
 				typeof judgment.pass === "boolean" &&
 				Number.isFinite(judgment.confidence) &&

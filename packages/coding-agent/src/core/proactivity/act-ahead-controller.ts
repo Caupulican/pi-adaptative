@@ -10,31 +10,27 @@
  * controller; nothing polls.
  */
 
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, symlinkSync } from "node:fs";
+import { existsSync, readdirSync, symlinkSync } from "node:fs";
 import { join, relative } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { ExecutionContext } from "../../kernel/utils/paths.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { isSecretEnvironmentName } from "../autonomy/worker-run-environment.ts";
 import type { DailyUsageTotals } from "../cost/daily-usage.ts";
 import { workerAgentMessageId } from "../delegation/worker-agent-control.ts";
 import type { WorkerDelegationRequest } from "../delegation/worker-delegation-request.ts";
 import { projectWorkerLaneRecord } from "../delegation/worker-lane-projection.ts";
-import {
-	type CiAttemptTerminalEvent,
-	ciEventSubject,
-	ciSubjectKey,
-	ciThreadKey,
-} from "../events/host-event-contract.ts";
+import { type CiAttemptTerminalEvent, ciSubjectKey, ciThreadKey } from "../events/host-event-contract.ts";
 import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import type { RoutineHostEventFact, RoutineHostEventFeed } from "../routines/routine-contract.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { runOrQueueSessionMutation } from "../session-mutation-queue.ts";
+import { runOrQueueCustomEntry } from "../session-mutation-queue.ts";
+import { persistedSessionFile } from "../session-snapshot.ts";
 import type { ResolvedActAheadSettings } from "../settings/settings-schema.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import {
@@ -126,13 +122,9 @@ interface CheckRun {
 	readonly output: string;
 }
 
-function digest(...parts: readonly string[]): string {
-	return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-}
-
 /** One episode per CI attempt: its id is derived from the attempt's event id. */
 export function actAheadEpisodeId(eventId: string): string {
-	return `aa-${digest(eventId).slice(0, 16)}`;
+	return `aa-${sha256Json([eventId]).slice(0, 16)}`;
 }
 
 /** The worker's replay identity: the same episode can never start a second worker. */
@@ -189,10 +181,14 @@ export class ActAheadController {
 		);
 	}
 
+	private workerMessageId(episode: string): string {
+		return workerAgentMessageId(this.deps.sessionId(), workerReplayKey(episode));
+	}
+
 	private refreshOwnedMessageIds(): void {
 		for (const episode of this.episodes().values())
 			if (episode.records.some((record) => record.phase === "admitted"))
-				this.ownedMessageIds.add(workerAgentMessageId(this.deps.sessionId(), workerReplayKey(episode.id)));
+				this.ownedMessageIds.add(this.workerMessageId(episode.id));
 	}
 
 	private schedule(): void {
@@ -233,13 +229,12 @@ export class ActAheadController {
 
 	private append(record: Omit<ActAheadRecord, "v">): void {
 		const manager = this.deps.getSessionManager();
-		runOrQueueSessionMutation(manager, () => manager.appendCustomEntry(ACT_AHEAD_CUSTOM_TYPE, { v: 1, ...record }));
+		runOrQueueCustomEntry(manager, ACT_AHEAD_CUSTOM_TYPE, { v: 1, ...record });
 	}
 
 	private async pass(): Promise<void> {
 		const manager = this.deps.getSessionManager();
-		if (this.abort.signal.aborted || this.deps.isDisposed() || !manager.isPersisted() || !manager.getSessionFile())
-			return;
+		if (this.abort.signal.aborted || this.deps.isDisposed() || !persistedSessionFile(manager)) return;
 		const episodes = this.episodes();
 		// One episode at a time: an unfinished one is carried forward before anything new starts.
 		for (const episode of episodes.values()) {
@@ -317,11 +312,11 @@ export class ActAheadController {
 				`Acting ahead could not read the CI failure evidence: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
-		const failureKey = digest(
+		const failureKey = sha256Json([
 			event.headSha,
 			event.workflowPath,
 			JSON.stringify((evidence?.jobs ?? []).map((job) => [job.name, [...job.failedSteps].sort()])),
-		);
+		]);
 		const seen = [...episodes.values()].some((episode) =>
 			episode.records.some((record) => record.failureKey === failureKey && record.phase === "admitted"),
 		);
@@ -352,7 +347,7 @@ export class ActAheadController {
 		if (admission === undefined) return this.end(base, lane, "capped", "day_bound");
 		const { chargeUsd, maxCostUsd } = admission;
 		this.append({ ...base, phase: "admitted", failureKey, chargeUsd, basis, ...lane });
-		this.ownedMessageIds.add(workerAgentMessageId(this.deps.sessionId(), workerReplayKey(base.episode)));
+		this.ownedMessageIds.add(this.workerMessageId(base.episode));
 		const started = await this.deps.workers.start(
 			{
 				instructions: workerInstructions(event, check, basis, first, evidence),
@@ -385,7 +380,7 @@ export class ActAheadController {
 		const lane = laneOf(episode);
 		const admitted = episode.records.find((record) => record.phase === "admitted");
 		const snapshot = this.deps.workers.snapshot();
-		const messageId = workerAgentMessageId(this.deps.sessionId(), workerReplayKey(episode.id));
+		const messageId = this.workerMessageId(episode.id);
 		const taskId =
 			last.taskId ??
 			Object.values(snapshot.attempts).find((attempt) => attempt.dispatch.controlMessageId === messageId)?.taskId;
@@ -448,9 +443,7 @@ export class ActAheadController {
 		});
 		if (diff.code !== 0) return "git_error";
 		if (diff.stdoutTruncated || Buffer.byteLength(diff.stdout) > MAX_PATCH_BYTES) return "patch_too_large";
-		const directory = join(context.gitCommonDir, "pi-act-ahead");
-		mkdirSync(directory, { recursive: true });
-		const patchPath = join(directory, `${base.episode}.patch`);
+		const patchPath = join(context.gitCommonDir, "pi-act-ahead", `${base.episode}.patch`);
 		writeFileAtomicSync(patchPath, diff.stdout);
 		const basis = admitted.basis ?? "reproduced";
 		this.append({ ...base, phase: "ready", basis, patchPath, check, files: final.files.slice(0, 50) });
@@ -576,22 +569,22 @@ function supersededByPassingCi(
 	acceptedOrdinal: number,
 	events: readonly RoutineHostEventFact[],
 ): boolean {
-	const threadKey = ciThreadKey(ciEventSubject(event));
+	const threadKey = ciThreadKey(event.identity);
 	return events.some((later) => {
 		if (
 			later.acceptedOrdinal <= acceptedOrdinal ||
 			later.event.kind !== "ci-attempt-terminal" ||
 			later.event.conclusion !== "success" ||
-			ciThreadKey(ciEventSubject(later.event)) !== threadKey
+			ciThreadKey(later.event.identity) !== threadKey
 		)
 			return false;
-		const laterSubject = ciSubjectKey(ciEventSubject(later.event));
+		const laterSubject = ciSubjectKey(later.event);
 		return !events.some(
 			(after) =>
 				after.acceptedOrdinal > later.acceptedOrdinal &&
 				after.event.kind === "ci-attempt-terminal" &&
 				after.event.conclusion !== "success" &&
-				ciSubjectKey(ciEventSubject(after.event)) === laterSubject,
+				ciSubjectKey(after.event) === laterSubject,
 		);
 	});
 }

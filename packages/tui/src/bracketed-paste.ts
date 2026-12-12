@@ -24,12 +24,7 @@ export function pasteIntoEditor(editor: PasteableTarget, text: string): void {
 	}
 }
 
-export type BracketedPasteResult =
-	| { kind: "unhandled"; data: string }
-	| { kind: "pending" }
-	| { kind: "complete"; content: string; remainder: string };
-
-export type ActiveBracketedPasteResult = Exclude<BracketedPasteResult, { kind: "unhandled" }>;
+type BracketedPasteResult = { kind: "pending" } | { kind: "complete"; content: string; remainder: string };
 
 function closingMarkerPrefixLength(text: string): number {
 	const maxLength = Math.min(BRACKETED_PASTE_END.length - 1, text.length);
@@ -55,32 +50,30 @@ export class BracketedPasteBuffer {
 		return this.active;
 	}
 
-	consume(input: string): BracketedPasteResult {
-		if (!this.active) {
+	consume(input: string, target: Required<PasteableTarget>): boolean {
+		let result: BracketedPasteResult;
+		if (this.active) result = this.appendChunk(input);
+		else {
 			const startIndex = input.indexOf(BRACKETED_PASTE_START);
-			if (startIndex === -1) return { kind: "unhandled", data: input };
-			return this.start(input.slice(0, startIndex) + input.slice(startIndex + BRACKETED_PASTE_START.length));
+			if (startIndex === -1) return false;
+			result = this.start(input.slice(0, startIndex) + input.slice(startIndex + BRACKETED_PASTE_START.length));
 		}
-		return this.appendChunk(input);
+		if (result.kind === "complete") {
+			target.pasteText(result.content);
+			if (result.remainder) target.handleInput(result.remainder);
+		}
+		return true;
 	}
 
-	start(content: string = ""): ActiveBracketedPasteResult {
-		this.reset();
+	start(content: string = ""): BracketedPasteResult {
+		this.clear();
 		this.active = true;
 		return this.consumeActive(content);
 	}
 
-	appendChunk(input: string): ActiveBracketedPasteResult {
+	appendChunk(input: string): BracketedPasteResult {
 		if (!this.active) return this.start(input);
 		return this.consumeActive(input);
-	}
-
-	flushPending(): string | undefined {
-		if (!this.active) return undefined;
-		this.appendContent(this.closingMarkerPrefix);
-		const content = this.drainPending();
-		this.reset();
-		return content;
 	}
 
 	/** Release collected text without treating an idle gap as a closing delimiter. */
@@ -94,10 +87,13 @@ export class BracketedPasteBuffer {
 	}
 
 	clear(): void {
-		this.reset();
+		this.groups.length = 0;
+		this.chunks.length = 0;
+		this.closingMarkerPrefix = "";
+		this.active = false;
 	}
 
-	private consumeActive(input: string): ActiveBracketedPasteResult {
+	private consumeActive(input: string): BracketedPasteResult {
 		// The retained prefix is at most five bytes, so this copy is bounded by the
 		// current input chunk rather than the complete paste size.
 		const candidate = this.closingMarkerPrefix + input;
@@ -106,7 +102,7 @@ export class BracketedPasteBuffer {
 			this.appendContent(candidate.slice(0, endIndex));
 			const content = this.drainPending() ?? "";
 			const remainder = candidate.slice(endIndex + BRACKETED_PASTE_END.length);
-			this.reset();
+			this.clear();
 			return { kind: "complete", content, remainder };
 		}
 
@@ -129,12 +125,5 @@ export class BracketedPasteBuffer {
 		if (this.chunks.length === 0) return;
 		this.groups.push(this.chunks.join(""));
 		this.chunks.length = 0;
-	}
-
-	private reset(): void {
-		this.groups.length = 0;
-		this.chunks.length = 0;
-		this.closingMarkerPrefix = "";
-		this.active = false;
 	}
 }

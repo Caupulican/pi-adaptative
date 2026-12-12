@@ -57,9 +57,7 @@ export interface Rect {
 export interface LayoutResult {
 	readonly width: number;
 	readonly height: number;
-	readonly rects: ReadonlyMap<string, Rect>;
-	/** Ids in depth-first pre-order. */
-	readonly order: readonly string[];
+	rectOf(id: string): Rect;
 	/** Text node id to its final lines: wrapped when `wrap`, otherwise the unwrapped source lines. */
 	readonly lines: ReadonlyMap<string, readonly string[]>;
 }
@@ -358,9 +356,15 @@ function offsetFor(align: Align | undefined, slack: number): number {
 }
 
 /** Positions (pass 6): children run along the main axis from the padding; slack only shifts when nothing grows. */
-function place(item: Item, x: number, y: number, rects: Map<string, Rect>, order: string[]): void {
+function place(
+	item: Item,
+	x: number,
+	y: number,
+	rects: Map<string, Rect>,
+	lines: Map<string, readonly string[]>,
+): void {
 	rects.set(item.spec.id, { x, y, w: item.size.w, h: item.size.h });
-	order.push(item.spec.id);
+	if (item.spec.kind === "text") lines.set(item.spec.id, item.lines);
 	if (item.spec.kind !== "box") return;
 	const alignMain = item.spec.alignMain;
 	const alignCross = item.spec.alignCross;
@@ -378,15 +382,10 @@ function place(item: Item, x: number, y: number, rects: Map<string, Rect>, order
 	const crossStart = row ? y + item.pad.top : x + item.pad.left;
 	for (const child of item.children) {
 		const crossAt = crossStart + offsetFor(alignCross, Math.max(0, availCross - child.size[cross]));
-		if (row) place(child, cursor, crossAt, rects, order);
-		else place(child, crossAt, cursor, rects, order);
+		if (row) place(child, cursor, crossAt, rects, lines);
+		else place(child, crossAt, cursor, rects, lines);
 		cursor += child.size[main] + item.gap;
 	}
-}
-
-function collectLines(item: Item, out: Map<string, readonly string[]>): void {
-	if (item.spec.kind === "text") out.set(item.spec.id, item.lines);
-	for (const child of item.children) collectLines(child, out);
 }
 
 /** Pass 3: wrapped text takes its final width; the next height pass sees the wrapped line counts. */
@@ -424,9 +423,16 @@ export function layout(root: NodeSpec, width: number, height?: number): LayoutRe
 	resolve(item, "h", rootHeight);
 
 	const rects = new Map<string, Rect>();
-	const order: string[] = [];
-	place(item, 0, 0, rects, order);
 	const lines = new Map<string, readonly string[]>();
-	collectLines(item, lines);
-	return { width: item.size.w, height: item.size.h, rects, order, lines };
+	place(item, 0, 0, rects, lines);
+	return {
+		width: item.size.w,
+		height: item.size.h,
+		lines,
+		rectOf(id) {
+			const rect = rects.get(id);
+			if (!rect) throw new Error(`decision graph: no rect for ${id}`);
+			return rect;
+		},
+	};
 }

@@ -7,22 +7,14 @@
  * the run continues with the rest of its work instead of waiting on a human who handed it off.
  */
 
-import { createHash } from "node:crypto";
-import {
-	appendFileSync,
-	closeSync,
-	existsSync,
-	fstatSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	readSync,
-	statSync,
-} from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { ownerFollowUpsDir } from "../agent-paths.ts";
 import { isDecisivelyFalse, isDecisivelyTrue } from "../decision/noul.ts";
 import { untrustedContentForOwner, withoutUntrustedContent } from "../security/owner-paste-boundary.ts";
+import { ignoreMissing, statIfPresentSync } from "../util/atomic-file.ts";
+import { readFileTailSync } from "../util/bounded-file.ts";
 import { quotedIn, RESERVED_DECISION_KINDS, type UnsettledItemJudge } from "./unsettled-ladder.ts";
 
 /**
@@ -155,12 +147,7 @@ export function sessionOwnerFollowUpWriter(agentDir: string, sessionId: () => st
 }
 
 export function ownerFollowUpBytes(path: string): number {
-	try {
-		return statSync(path).size;
-	} catch (error) {
-		if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return 0;
-		throw error;
-	}
+	return statIfPresentSync(path)?.size ?? 0;
 }
 
 /** One question the owner's follow-up document holds: the decision, its reason, and where it was asked. */
@@ -242,7 +229,7 @@ function parseOwnerFollowUps(text: string): OwnerFollowUpEntry[] {
 		const question = draft.question.join("\n").trim();
 		const why = draft.why.join("\n").trim();
 		return {
-			id: createHash("sha256").update(question).digest("hex").slice(0, 16),
+			id: sha256Hex(question).slice(0, 16),
 			question,
 			...(why === "" ? {} : { why }),
 			...(draft.requestId === undefined ? {} : { requestId: draft.requestId }),
@@ -253,36 +240,21 @@ function parseOwnerFollowUps(text: string): OwnerFollowUpEntry[] {
 
 /** The document's text: its last 256 KiB, starting at a request heading when it is longer; undefined when absent. */
 function readFollowUpTail(path: string): string | undefined {
-	let descriptor: number;
 	try {
-		descriptor = openSync(path, "r");
-	} catch (error) {
-		if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return undefined;
-		throw error;
-	}
-	try {
-		const size = fstatSync(descriptor).size;
-		const start = Math.max(0, size - OWNER_FOLLOW_UP_READ_MAX_BYTES);
-		const buffer = Buffer.alloc(size - start);
-		let filled = 0;
-		while (filled < buffer.length) {
-			const read = readSync(descriptor, buffer, filled, buffer.length - filled, start + filled);
-			if (read === 0) break;
-			filled += read;
-		}
-		const text = buffer.subarray(0, filled).toString("utf8");
-		if (start === 0) return text;
+		const { content, truncated } = readFileTailSync(path, OWNER_FOLLOW_UP_READ_MAX_BYTES, "Owner follow-ups");
+		const text = content.toString("utf8");
+		if (!truncated) return text;
 		const heading = text.indexOf("\n## Request (");
 		if (heading !== -1) return text.slice(heading + 1);
 		const lineEnd = text.indexOf("\n");
 		return lineEnd === -1 ? "" : text.slice(lineEnd + 1);
-	} finally {
-		closeSync(descriptor);
+	} catch (error) {
+		return ignoreMissing(error);
 	}
 }
 
 function requestMarker(request: string): string {
-	return `<!-- request:${createHash("sha256").update(request).digest("hex").slice(0, 16)} -->`;
+	return `<!-- request:${sha256Hex(request).slice(0, 16)} -->`;
 }
 
 /**

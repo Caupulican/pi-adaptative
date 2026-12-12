@@ -13,6 +13,8 @@ import { BUILTIN_SLASH_COMMANDS, type BuiltinSlashCommand } from "../../core/sla
 import { keyText } from "../../presentation/keybinding-hints.ts";
 import type { AuthDialogsController } from "./auth-dialogs-controller.ts";
 import type { BotTeamChatController } from "./bot-team-chat-controller.ts";
+import { targetKey } from "./chat-target-badge.ts";
+import { expandedEditorText } from "./components/custom-editor.ts";
 import { handleEdgeCommand } from "./edge-commands.ts";
 import { handleFastModeCommand } from "./fast-mode-command.ts";
 import { handleKnowledgeCommand } from "./knowledge-commands.ts";
@@ -186,60 +188,42 @@ export class EditorSubmitRouter {
 			await handleEstopCommand(this.slashCommands.loadHost(), text);
 			return;
 		}
-		if (text === "/chat" || text.startsWith("/chat ")) {
+		const chat = /^\/(chat|remote|bots?|teams?)(?: |$)/.exec(text);
+		if (chat) {
 			this.host.editor.addToHistory?.(text);
 			this.host.editor.setText("");
-			await this.host.botTeamChat.handleChatCommand(text);
-			return;
-		}
-		if (text === "/remote" || text.startsWith("/remote ")) {
-			this.host.editor.addToHistory?.(text);
-			this.host.editor.setText("");
-			await this.host.botTeamChat.handleRemoteCommand(text);
-			return;
-		}
-		if (text === "/bot" || text.startsWith("/bot ") || text === "/bots" || text.startsWith("/bots ")) {
-			this.host.editor.addToHistory?.(text);
-			this.host.editor.setText("");
-			await this.host.botTeamChat.handleBotCommand(text);
-			return;
-		}
-		if (text === "/team" || text.startsWith("/team ") || text === "/teams" || text.startsWith("/teams ")) {
-			this.host.editor.addToHistory?.(text);
-			this.host.editor.setText("");
-			await this.host.botTeamChat.handleTeamCommand(text);
-			return;
+			if (chat[1] === "chat") return this.host.botTeamChat.handleChatCommand(text);
+			if (chat[1] === "remote") return this.host.botTeamChat.handleRemoteCommand(text);
+			return this.host.botTeamChat.handleTargetCommand(
+				chat[1].startsWith("bot") ? "bot" : "team",
+				text.slice(chat[0].length),
+			);
 		}
 		if (!text.startsWith("/") && !text.startsWith("!")) {
 			const originatingTarget = this.host.botTeamChat.getActiveTarget();
-			const editorText = () => this.host.editor.getExpandedText?.() ?? this.host.editor.getText();
 			const editorUndoLen = () =>
 				(Reflect.get(this.host.editor, "undoStack") as { length?: number } | undefined)?.length ?? 0;
 			let preCleared = false;
 			if (
 				!this.host.botTeamChat.isRootChatActive() &&
 				this.host.botTeamChat.rootAddressBodyStart(text) === 0 &&
-				editorText() === text
+				expandedEditorText(this.host.editor) === text
 			) {
 				this.host.editor.addToHistory?.(text);
 				this.host.editor.setText("");
 				preCleared = true;
 			}
-			const beforeText = editorText();
+			const beforeText = expandedEditorText(this.host.editor);
 			const beforeUndoLen = editorUndoLen();
 			const intercepted = await this.host.botTeamChat.tryInterceptSubmission(text);
 			if (intercepted) {
 				const currentTarget = this.host.botTeamChat.getActiveTarget();
-				const sameTarget =
-					originatingTarget.kind === currentTarget.kind &&
-					(originatingTarget.kind === "root" ||
-						(originatingTarget.kind === "bot" &&
-							currentTarget.kind === "bot" &&
-							originatingTarget.agentId === currentTarget.agentId) ||
-						(originatingTarget.kind === "team" &&
-							currentTarget.kind === "team" &&
-							originatingTarget.teamId === currentTarget.teamId));
-				if (!preCleared && sameTarget && editorText() === beforeText && editorUndoLen() === beforeUndoLen) {
+				if (
+					!preCleared &&
+					targetKey(originatingTarget) === targetKey(currentTarget) &&
+					expandedEditorText(this.host.editor) === beforeText &&
+					editorUndoLen() === beforeUndoLen
+				) {
 					this.host.editor.addToHistory?.(text);
 					this.host.editor.setText("");
 				}
@@ -270,32 +254,12 @@ export class EditorSubmitRouter {
 			return;
 		}
 		if (!builtin && workState.foregroundBusy && (!isCommandText || foregroundTurnLive)) {
-			const images = this.host.takeClipboardImagesForText(text);
-			this.host.editor.addToHistory?.(text, pasted);
-			this.host.editor.setText("");
-			if (this.host.session.isCompacting) {
-				this.queue.queueCompactionMessage(text, queueAsFollowUp ? "followUp" : "steer", images, pasted);
-				this.queue.updatePendingMessagesDisplay();
-				this.host.ui.requestRender();
-				return;
-			}
-			queueMicrotask(() => {
-				this.queue.updatePendingMessagesDisplay();
-				this.host.ui.requestRender();
+			return this.queue.submitLiveMessage(text, {
+				streamingBehavior: queueAsFollowUp ? "followUp" : "steer",
+				images: this.host.takeClipboardImagesForText(text),
+				pasted,
+				processSlashCommands: false,
 			});
-			try {
-				await this.host.session.prompt(text, {
-					streamingBehavior: queueAsFollowUp ? "followUp" : "steer",
-					images,
-					pasted,
-					processSlashCommands: false,
-				});
-			} finally {
-				this.host.refreshAutonomyFooterStatus();
-			}
-			this.queue.updatePendingMessagesDisplay();
-			this.host.ui.requestRender();
-			return;
 		}
 
 		// Handle commands

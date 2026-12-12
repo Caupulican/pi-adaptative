@@ -11,7 +11,7 @@ import { lexShellCommand } from "../objective-execution/git-shell-lexer.ts";
 import { parseShellCommandSequence, type ShellCommandSequence, shellWord } from "../tools/shell-command-parser.ts";
 import { classifyShellVerificationCommand } from "../tools/shell-test-command.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import { PROOF_STAKES_LEVEL_RANK, type ProofStakesLevel } from "./stakes-levels.ts";
+import { highestStakesLevel, type ProofStakesLevel } from "./stakes-levels.ts";
 
 export { highestStakesLevel, PROOF_STAKES_LEVELS, type ProofStakesLevel } from "./stakes-levels.ts";
 
@@ -469,11 +469,7 @@ export function readProofStakes(facts: ProofStakesFacts): ProofStakes {
 
 /** Several readings of one result's stakes as one: the highest level, and every fact behind any of them. */
 export function highestProofStakes(readings: readonly ProofStakes[]): ProofStakes {
-	const level = readings.reduce<ProofStakesLevel>(
-		(best, reading) =>
-			PROOF_STAKES_LEVEL_RANK[reading.level] > PROOF_STAKES_LEVEL_RANK[best] ? reading.level : best,
-		"low",
-	);
+	const level = highestStakesLevel(readings.map((reading) => reading.level)) ?? "low";
 	return { level, facts: [...new Set(readings.flatMap((reading) => reading.facts))] };
 }
 

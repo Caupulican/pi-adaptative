@@ -86,6 +86,23 @@ it("rotates a refused first assign and gives its first admitted sibling the spec
 	expect(assignBatchContext("b", signal)).toBeUndefined();
 });
 
+it.each([true, false])(
+	"settles a sibling assign in arrival order when cancellation comes first = %s",
+	async (cancelFirst) => {
+		const controller = new AbortController();
+		const bound = bindToolCallBatch(controller.signal, ["a", "b"].map(assignCall));
+		const first = assignBatchContext("a", bound)!;
+		const intent = assignBatchContext("b", bound)!.intent();
+		if (cancelFirst) controller.abort();
+		first.settle("worker-a");
+		if (cancelFirst) await expect(intent).rejects.toBe(bound.reason);
+		else {
+			controller.abort();
+			await expect(intent).resolves.toMatchObject({ independentOf: ["worker-a"] });
+		}
+	},
+);
+
 it("does not join later Code Mode assigns to an earlier pending cohort", async () => {
 	const bind = createAssignBatchBinder();
 	const signal = () => new AbortController().signal;

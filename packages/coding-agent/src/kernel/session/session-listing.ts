@@ -1,4 +1,5 @@
 /** Session discovery and listing: the most recent session lookup, bounded-concurrency session info loading, and the per-directory session file listing. */
+
 import {
 	constants,
 	type Dirent,
@@ -12,24 +13,34 @@ import {
 import { lstat, open, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { StreamingLineDecoder } from "@caupulican/pi-ai/streaming-lines";
 import type { Message, TextContent } from "@caupulican/pi-ai/types";
-import { isMissingFileError } from "../storage/atomic-file.ts";
+import { ignoreMissing, isMissingFileError } from "../storage/atomic-file.ts";
 import { BoundedReadError, sameFileVersion } from "../storage/bounded-file.ts";
 import type { AgentMessage } from "../types.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { isRecordObject } from "../utils/value-guards.ts";
 import { isSessionLifecycleEntry } from "./lifecycle-ledger.ts";
-import { getDefaultSessionDir, getDefaultSessionDirCandidates } from "./session-default-dirs.ts";
+import { getDefaultSessionDirCandidates, sessionCwdMatches } from "./session-default-dirs.ts";
 import {
 	GOAL_OWNER_CORRECTION_CUSTOM_TYPE,
 	GOAL_STATE_CUSTOM_TYPE,
 	QUEUED_INPUT_CUSTOM_TYPE,
 	type SessionMessageEntry,
 } from "./session-entries.ts";
-import { getSessionHeaderCwd, parseSessionEntryLine, sessionCwdMatches } from "./session-file-reading.ts";
+import { getSessionHeaderCwd, parseSessionEntryLine } from "./session-file-reading.ts";
 import { readSessionHeaderFromDescriptor, readSessionHeaderResult, type SessionHeader } from "./session-header.ts";
 import { isAutoLearnSessionId } from "./session-id-generation.ts";
 import { MAX_SESSION_HEADER_BYTES } from "./session-identity.ts";
 import type { FileEntry, SessionInfo } from "./session-manager-types.ts";
+
+/** Explicit directories are searched alone. Only a custom directory can mix working directories. */
+export function sessionDirectorySearch(cwd: string, agentDir: string, sessionDir?: string) {
+	const dirs = getDefaultSessionDirCandidates(cwd, agentDir);
+	if (!sessionDir) return { dirs, filterCwd: undefined };
+	const dir = normalizePath(sessionDir);
+	return { dirs: [dir] as [string], filterCwd: dirs.includes(dir) ? undefined : cwd };
+}
 
 /** Exported for testing */
 export function findMostRecentSession(
@@ -106,8 +117,7 @@ function findNewestSessionHeader(
 	try {
 		names = readdirSync(dir);
 	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
+		return ignoreMissing(error);
 	}
 	const files = names.flatMap((name) => {
 		if (!name.endsWith(".jsonl")) return [];
@@ -304,24 +314,24 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 				allMessagesText += `${prefix}${text.slice(0, remaining)}`;
 			};
 
-			const processLine = (rawLine: string): boolean => {
+			const processLine = (rawLine: string): void => {
 				const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
 				if (!sawHeaderLine) {
-					if (!line.trim()) return true;
+					if (!line.trim()) return;
 					sawHeaderLine = true;
-					return true;
+					return;
 				}
 				const entry = parseSessionEntryLine(line);
-				if (!entry || typeof entry !== "object" || Array.isArray(entry)) return true;
+				if (!isRecordObject(entry)) return;
 
 				if (entry.type === "session_info") {
 					name = entry.name?.trim() || undefined;
-					return true;
+					return;
 				}
-				if (entry.type !== "message") return true;
+				if (entry.type !== "message") return;
 				const message = entry.message;
 				if (!message || typeof message !== "object" || typeof (message as { role?: unknown }).role !== "string") {
-					return true;
+					return;
 				}
 				messageCount++;
 
@@ -330,24 +340,23 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 					lastActivityTime = Math.max(lastActivityTime ?? 0, activityTime);
 				}
 
-				if (firstMessage && allMessagesText.length >= MAX_SESSION_SEARCH_TEXT_CHARS) return true;
-				if (!isMessageWithContent(message)) return true;
-				if (message.role !== "user" && message.role !== "assistant") return true;
+				if (firstMessage && allMessagesText.length >= MAX_SESSION_SEARCH_TEXT_CHARS) return;
+				if (!isMessageWithContent(message)) return;
+				if (message.role !== "user" && message.role !== "assistant") return;
 
 				const textContent = extractTextContent(message);
-				if (!textContent) return true;
+				if (!textContent) return;
 
 				appendSearchText(textContent);
 				if (!firstMessage && message.role === "user") {
 					firstMessage = boundSessionFirstMessage(textContent);
 				}
-				return true;
 			};
 
 			const buffer = Buffer.allocUnsafe(Math.min(SESSION_INFO_READ_BUFFER_SIZE, Math.max(1, stats.size)));
 			const decoder = new StringDecoder("utf8");
 			let position = 0;
-			let carry = "";
+			const lines = new StreamingLineDecoder(Math.max(1, stats.size), { lineEndings: "lf" });
 			while (position < stats.size) {
 				const { bytesRead } = await handle.read(
 					buffer,
@@ -357,18 +366,11 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 				);
 				if (bytesRead === 0) break;
 				position += bytesRead;
-				const chunk = carry + decoder.write(buffer.subarray(0, bytesRead));
-				let lineStart = 0;
-				while (true) {
-					const nl = chunk.indexOf("\n", lineStart);
-					if (nl === -1) break;
-					processLine(chunk.slice(lineStart, nl));
-					lineStart = nl + 1;
-				}
-				carry = chunk.slice(lineStart);
+				for (const line of lines.push(decoder.write(buffer.subarray(0, bytesRead)))) processLine(line);
 			}
-			const tail = carry + decoder.end();
-			if (tail.length > 0) processLine(tail);
+			for (const line of lines.push(decoder.end())) processLine(line);
+			const tail = lines.finish();
+			if (tail !== undefined) processLine(tail);
 
 			const [openedAfter, pathAfter] = await Promise.all([handle.stat(), lstat(filePath)]);
 			const stable =
@@ -552,11 +554,8 @@ export async function listCwdSessions(
 	sessionDir?: string,
 	onProgress?: SessionListProgress,
 ): Promise<SessionInfo[]> {
-	const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd, agentDir);
-	const defaultDirs = getDefaultSessionDirCandidates(cwd, agentDir);
-	const filterCwd = sessionDir !== undefined && !defaultDirs.includes(dir);
-	const resolvedCwd = resolvePath(cwd);
-	const dirs = sessionDir ? [dir] : defaultDirs;
+	const { dirs, filterCwd } = sessionDirectorySearch(cwd, agentDir, sessionDir);
+	const resolvedCwd = filterCwd === undefined ? undefined : resolvePath(filterCwd);
 	const progressCounts = await Promise.all(dirs.map((candidateDir) => countSessionFiles(candidateDir)));
 	const progressTotal = progressCounts.reduce((sum, count) => sum + count, 0);
 	const allSessions: SessionInfo[] = [];
@@ -564,7 +563,7 @@ export async function listCwdSessions(
 	for (let i = 0; i < dirs.length; i++) {
 		const candidateDir = dirs[i];
 		const sessions = (await listSessionsFromDir(candidateDir, onProgress, progressOffset, progressTotal)).filter(
-			(session) => !filterCwd || sessionCwdMatches(session.cwd, resolvedCwd),
+			(session) => !resolvedCwd || sessionCwdMatches(session.cwd, resolvedCwd),
 		);
 		progressOffset += progressCounts[i];
 		allSessions.push(...sessions);

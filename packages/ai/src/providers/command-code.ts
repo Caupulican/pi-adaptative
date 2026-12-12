@@ -19,15 +19,14 @@ import type {
 	ThinkingContent,
 	ToolCall,
 } from "../types.ts";
-import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
+import { appendAssistantMessageDiagnostic, singleLinePreview } from "../utils/diagnostics.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { parseStreamingJsonState } from "../utils/json-parse.ts";
 import { dropNullOptionals } from "../utils/nullable-optionals.ts";
 import { retryProviderRequest } from "../utils/provider-retry.ts";
-import { StreamingLineDecoder } from "../utils/streaming-lines.ts";
 import { createToolNameMap, type ToolNameMap } from "../utils/tool-names.ts";
 import { uuidv7 } from "../utils/uuid.ts";
-import { isRecord } from "../utils/value-guards.ts";
+import { asRecord, isRecord } from "../utils/value-guards.ts";
 import { readBoundedResponseText } from "./account-request.ts";
 import {
 	buildCommandCodeRequest,
@@ -36,6 +35,7 @@ import {
 	resolveCommandCodeSessionId,
 	sendsNullForUnset,
 } from "./command-code-request.ts";
+import { readLineEvents } from "./line-events.ts";
 import {
 	applyProviderPayloadHook,
 	beginAssistantResponseStream,
@@ -121,29 +121,26 @@ class CommandCodeError extends Error {
 	}
 }
 
-function boundedText(text: string): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length <= MAX_ERROR_TEXT_CHARS ? flat : `${flat.slice(0, MAX_ERROR_TEXT_CHARS - 1)}…`;
-}
-
-/** A service error that travels as text: an optional status, then JSON holding `error.message`. */
-function readEmbeddedError(
-	text: string,
-): { status?: number; message: string; body: Record<string, unknown> } | undefined {
+/** Both HTTP and stream failures may carry a status followed by JSON or just a plain message. */
+function errorDetail(text: string): { status?: number; message: string; body?: Record<string, unknown> } {
 	const at = text.indexOf("{");
-	if (at < 0) return undefined;
 	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text.slice(at));
-	} catch {
-		return undefined;
+	if (at >= 0) {
+		try {
+			parsed = JSON.parse(text.slice(at));
+		} catch {
+			// Plain provider messages may contain braces.
+		}
 	}
-	const error = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : undefined;
-	if (!error || typeof error.message !== "string") return undefined;
+	const error = asRecord(asRecord(parsed)?.error);
+	if (!error || typeof error.message !== "string") return { message: singleLinePreview(text, MAX_ERROR_TEXT_CHARS) };
 	const prefix = text.slice(0, at).trim();
 	return {
 		...(/^\d{3}$/.test(prefix) ? { status: Number(prefix) } : {}),
-		message: boundedText(typeof error.type === "string" ? `${error.type}: ${error.message}` : error.message),
+		message: singleLinePreview(
+			typeof error.type === "string" ? `${error.type}: ${error.message}` : error.message,
+			MAX_ERROR_TEXT_CHARS,
+		),
 		body: error,
 	};
 }
@@ -160,7 +157,7 @@ function usedUpUsageWindow(
 	message: string,
 	nowMs: number,
 ): { retryable: false; retryAfterSeconds?: number } | undefined {
-	const limit = isRecord(body?.rateLimit) ? body.rateLimit : undefined;
+	const limit = asRecord(body?.rateLimit);
 	const named = typeof limit?.window === "string" && USAGE_WINDOWS.has(limit.window);
 	if (!named && !USAGE_WINDOW_WORDS.test(message)) return undefined;
 	const opensAt =
@@ -176,31 +173,29 @@ function usedUpUsageWindow(
 
 async function httpFailure(response: Response): Promise<CommandCodeError> {
 	const raw = ((await readBoundedResponseText(response, MAX_ERROR_BODY_BYTES).catch(() => "")) ?? "").trim();
-	const embedded = readEmbeddedError(raw);
-	const detail = embedded?.message ?? boundedText(raw);
+	const { message: detail, body } = errorDetail(raw);
 	return new CommandCodeError(`Command Code request failed (HTTP ${response.status})${detail ? `: ${detail}` : ""}`, {
 		status: response.status,
 		headers: response.headers,
-		...(response.status === 429 ? usedUpUsageWindow(embedded?.body, detail, Date.now()) : {}),
+		...(response.status === 429 ? usedUpUsageWindow(body, detail, Date.now()) : {}),
 	});
 }
 
 /** The failure an `error` event reports, before or in the middle of an answer. */
 function streamFailure(event: ServiceEvent): CommandCodeError {
-	const reported = isRecord(event.error) ? event.error : undefined;
+	const reported = asRecord(event.error);
 	const text =
 		typeof event.error === "string" && event.error
 			? event.error
 			: typeof reported?.message === "string" && reported.message
 				? reported.message
 				: "Stream error";
-	const embedded = readEmbeddedError(text);
-	const status = embedded?.status ?? (typeof reported?.statusCode === "number" ? reported.statusCode : undefined);
-	const message = embedded?.message ?? boundedText(text);
+	const { message, body, status: embeddedStatus } = errorDetail(text);
+	const status = embeddedStatus ?? (typeof reported?.statusCode === "number" ? reported.statusCode : undefined);
 	// A used-up usage window is final whatever else the event says: no flag of the event makes another try succeed.
 	const usedUp =
 		status === 429 || reported?.code === "RATE_LIMITED"
-			? usedUpUsageWindow(embedded?.body ?? reported, message, Date.now())
+			? usedUpUsageWindow(body ?? reported, message, Date.now())
 			: undefined;
 	if (usedUp) return new CommandCodeError(`Command Code reported an error: ${message}`, { status, ...usedUp });
 	const lower = message.toLowerCase();
@@ -266,34 +261,13 @@ function parseEventLine(line: string): ServiceEvent | undefined {
 		: { ...value, type: UNTYPED_EVENT_KIND };
 }
 
-async function* readEvents(response: Response, signal: AbortSignal | undefined): AsyncGenerator<ServiceEvent> {
-	const reader = response.body!.getReader();
-	const decoder = new TextDecoder();
-	const lines = new StreamingLineDecoder(MAX_EVENT_CHARS);
-	try {
-		for (;;) {
-			let chunk: Awaited<ReturnType<typeof reader.read>>;
-			try {
-				chunk = await reader.read();
-			} catch (error) {
-				signal?.throwIfAborted();
-				throw new CommandCodeError("Command Code's stream broke mid-answer", { retryable: true, cause: error });
-			}
-			if (chunk.done) break;
-			for (const line of lines.push(decoder.decode(chunk.value, { stream: true }))) {
-				const event = parseEventLine(line);
-				if (event) yield event;
-			}
-		}
-		const rest = [...lines.push(decoder.decode()), lines.finish() ?? ""];
-		for (const line of rest) {
-			const event = parseEventLine(line);
-			if (event) yield event;
-		}
-	} finally {
-		await reader.cancel().catch(() => {});
-		reader.releaseLock();
-	}
+function readEvents(response: Response, signal: AbortSignal | undefined): AsyncGenerator<ServiceEvent> {
+	return readLineEvents(response.body!, MAX_EVENT_CHARS, parseEventLine, {
+		readError(cause) {
+			signal?.throwIfAborted();
+			return new CommandCodeError("Command Code's stream broke mid-answer", { retryable: true, cause });
+		},
+	});
 }
 
 function tokenCount(value: unknown): number {
@@ -596,8 +570,8 @@ class CommandCodeTurn {
 	private finishLeg(finish: ServiceEvent, cacheWriteSeen: number | undefined): string | undefined {
 		const reason = typeof finish.finishReason === "string" ? finish.finishReason : undefined;
 		const raw = typeof finish.rawFinishReason === "string" ? finish.rawFinishReason : reason;
-		const reported = isRecord(finish.totalUsage) ? finish.totalUsage : {};
-		const details = isRecord(reported.inputTokenDetails) ? reported.inputTokenDetails : {};
+		const reported = asRecord(finish.totalUsage) ?? {};
+		const details = asRecord(reported.inputTokenDetails) ?? {};
 		const cacheRead = tokenCount(details.cacheReadTokens);
 		const cacheWrite = tokenCount(details.cacheWriteTokens) || (cacheWriteSeen ?? 0);
 		const usage = this.output.usage;
@@ -678,7 +652,6 @@ export const streamCommandCode: StreamFunction<"command-code-generate", CommandC
 		} catch (error) {
 			turn?.reportUnreadEventKinds();
 			terminateAssistantStreamWithError(stream, output, options?.signal, error, {
-				formatError: (failure) => (failure instanceof Error ? failure.message : String(failure)),
 				requestOptions: options,
 			});
 		}

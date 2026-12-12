@@ -5,7 +5,7 @@ import type { WorkerAgentControlPort } from "../../../../src/core/delegation/wor
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { readWorkerMailboxRecord, workerMailboxPath } from "../../../../src/core/delegation/worker-mailbox-record.ts";
 import { isWorkerTaskPrompt } from "../../../../src/core/delegation/worker-runner.ts";
-import { cancelPersistedGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
+import { persistGoalAction } from "../../../../src/core/goals/goal-lifecycle.ts";
 import { createGoalState } from "../../../../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../../../../src/core/goals/goal-tool-core.ts";
 import { sameAgentResumeIdentity } from "../../../../src/core/orchestration/agent-resume.ts";
@@ -265,7 +265,7 @@ export async function verifyCancelledWorkerCleanReopen(world: HarnessWorld): Pro
 			ownership: beforeBinding?.ownership,
 		};
 		// No await: close this controller before aborted execution can reconcile the pending task into new work.
-		const cancelled = cancelPersistedGoal(owner.session);
+		const cancelled = persistGoalAction(owner.session, "cancel");
 		owner.session.dispose();
 		const disposal = await world.disposeSessionInBody(owner.session);
 		ownerClosed = true;

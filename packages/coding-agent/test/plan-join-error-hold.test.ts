@@ -6,9 +6,14 @@ import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import { storedOutcomeFromValue } from "../src/core/delegation/worker-outcome-codec.ts";
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
-import { settleVote } from "../src/core/plan/joins.ts";
+import { decideCodeJoin, settleVote } from "../src/core/plan/joins.ts";
 import { PlanExecutor, type PlanExecutorDeps } from "../src/core/plan/plan-executor.ts";
-import { PLAN_RECORD_VERSION, type PlanNodeSpec, type PlanRecord } from "../src/core/plan/plan-graph.ts";
+import {
+	PLAN_RECORD_VERSION,
+	type PlanNodeSpec,
+	type PlanRecord,
+	planTopologicalOrder,
+} from "../src/core/plan/plan-graph.ts";
 import { MergeLandings } from "../src/core/plan/plan-merge.ts";
 
 const at = "2026-11-20T00:00:00.000Z";
@@ -116,14 +121,19 @@ async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promi
 	}
 	if (kind === "vote") {
 		const snapshot = runtime.getSnapshot();
-		const result = settleVote(
-			snapshot,
-			snapshot.plans[planId]!,
-			record,
-			joinNode,
-			{ outcomeId: "outcome-vote", generation: 1, recordedAt: at, artifact: "vote.json" },
-			{ kind: "read_all", gaps: ["The vote received no rubric judgment."] },
-		);
+		const plan = snapshot.plans[planId]!;
+		const identity = { outcomeId: "outcome-vote", generation: 1, recordedAt: at, artifact: "vote.json" };
+		const decision = decideCodeJoin(snapshot, plan, record, joinNode, identity);
+		if (decision.kind !== "rubric") throw new Error("Expected the two eligible candidates to require judgment");
+		const winner = settleVote(decision.candidates, plan, record, joinNode, identity, {
+			kind: "winner",
+			memberId: "second",
+		});
+		expect(winner).toMatchObject({ winner: "second", members: [{ nodeId: "second" }] });
+		const result = settleVote(decision.candidates, plan, record, joinNode, identity, {
+			kind: "read_all",
+			gaps: ["The vote received no rubric judgment."],
+		});
 		expect(result.outcome).toMatchObject({
 			status: "partial",
 			blocker: "needs_root_answer",
@@ -131,6 +141,7 @@ async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promi
 			assurance: "unverified",
 			nextAction: { kind: "ask_root" },
 		});
+		expect(result.members.map((member) => member.nodeId)).toEqual(memberIds);
 		expect(storedOutcomeFromValue(result.outcome, "inconclusive vote")).toEqual(result.outcome);
 	}
 	const unrelated: PlanRecord = { ...record, planId: "pl-abcdef01", nodes: [memberNodes[0]!], final: "first" };
@@ -259,3 +270,26 @@ async function checkErrorHold(kind: "vote" | "merge", holdFails: boolean): Promi
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
+
+it("orders repeated edges once and keeps self dependencies blocked", () => {
+	const nodes = [
+		{ id: "a", inputs: [], after: [] },
+		{ id: "b", inputs: ["a"], after: ["a", "external"] },
+		{ id: "c", inputs: [], after: [] },
+		{ id: "d", inputs: ["b"], after: ["c"] },
+	];
+	expect(planTopologicalOrder(nodes)).toEqual({
+		acyclic: true,
+		order: ["a", "c", "b", "d"],
+		levels: new Map([
+			["a", 0],
+			["c", 0],
+			["b", 1],
+			["d", 2],
+		]),
+	});
+	expect(planTopologicalOrder([...nodes, { id: "e", inputs: ["e"], after: ["e"] }])).toEqual({
+		acyclic: false,
+		cycle: ["e"],
+	});
+});

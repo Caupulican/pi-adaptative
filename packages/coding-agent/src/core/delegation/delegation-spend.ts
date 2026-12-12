@@ -7,7 +7,11 @@
 
 import { recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
 import { isLeaderDelegationObjectiveId } from "../orchestration/delegation-ledger.ts";
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import {
+	type AttemptRuntimeState,
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+	type TaskRuntimeProjection,
+} from "../orchestration/task-runtime-state.ts";
 import { costRefusalTokenFor, DELEGATION_BUDGET_REFUSAL_REASONS } from "./budget-reason-codes.ts";
 import { LEADER_MAX_DEPTH_CEILING } from "./leader-delegation.ts";
 import { type LeaderCharter, readDelegations } from "./leader-delegation-ledger.ts";
@@ -27,13 +31,6 @@ export type GoalMailSpend = (objectiveId: string) => number;
 /** A walk visits its start record and at most `LEADER_MAX_DEPTH_CEILING` parents: no chain can be deeper than that. */
 const MAX_ANCESTRY_RECORDS = LEADER_MAX_DEPTH_CEILING + 1;
 const DELEGATION_BUDGET_REFUSAL_CODES: ReadonlySet<string> = new Set(Object.values(DELEGATION_BUDGET_REFUSAL_REASONS));
-/** The statuses of a turn that has not ended. */
-export const ACTIVE_ATTEMPT_STATUSES = new Set<AttemptRuntimeState["status"]>([
-	"queued",
-	"leased",
-	"running",
-	"suspended",
-]);
 
 /** The key a delegation's budget port lives under in its aggregate. */
 export function delegationBudgetTreeKey(objectiveId: string): string {
@@ -200,7 +197,7 @@ export function delegationBudgetStop(
  * field, so the text reader meets only records written before it.
  */
 function delegationRefusalCode(turn: AttemptRuntimeState, treeKey: string): string | undefined {
-	if (ACTIVE_ATTEMPT_STATUSES.has(turn.status)) return undefined;
+	if (NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(turn.status)) return undefined;
 	const structured = turn.result?.budgetRefusal;
 	if (structured !== undefined) {
 		const ownRefusal = structured.treeKey === treeKey && DELEGATION_BUDGET_REFUSAL_CODES.has(structured.reasonCode);

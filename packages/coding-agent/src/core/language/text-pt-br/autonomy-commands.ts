@@ -16,22 +16,12 @@ export const AUTONOMY_COMMANDS = {
 		goalLoopRounds: (rounds: number) => `Rodadas do ciclo do objetivo: ${rounds}`,
 		autoLearn: (enabled: boolean, model: string, applyHighConfidence: boolean) =>
 			`Auto Learn: ${enabled ? "ativado" : "desativado"}; modelo=${model}; applyHighConfidence=${applyHighConfidence}`,
-		longSession: (messages: number, percent: number, cooldown: number) =>
-			`Gatilho de sessão longa: ${messages} mensagens ou ${percent}% de contexto; espera=${cooldown}m`,
-		reflectionRoot: (enabled: boolean, cooldown: number) =>
-			`Sinal de reflexão: ${enabled ? "ativado" : "desativado"}; sinal durável só da raiz para o próximo turno comum; espera=${cooldown}m`,
-		reflectionTool: (enabled: boolean, toolCalls: number, cooldown: number) =>
-			`Sinal de reflexão: ${enabled ? "ativado" : "desativado"}; gatilho de ${toolCalls} chamadas de ferramenta; próximo turno comum; espera=${cooldown}m`,
-		runningLearners: (running: number, maximum: number) => `Coletores rodando: ${running}/${maximum}`,
-		otherProjectLearners: (count: number) => `Coletores de outros projetos: ${count}`,
-		historyRetention: "Retenção do histórico: 7 dias para prompts, logs e sessões internos do Auto Learn",
 		learningAuthority: (authority: string) => `Autoridade de aprendizado: ${authority}`,
 		authorityFull:
 			"coletores somente leitura devolvem propostas; esta sessão aplica memória, skills e ajustes de autoLearn elegíveis e registra extensão, código-fonte e entradas inelegíveis como achados",
 		authorityGated: "propostas passam por aprovação fora da política de memória de alta confiança configurada",
 		executionAuthority: "Autoridade de execução: /edge list (independente do preset de aprendizado)",
 		auditDir: (dir: string) => `Pasta de auditoria e logs: ${dir}`,
-		artifactFolder: (dir: string) => `Pasta de artefatos: ${dir}`,
 		presets:
 			"Use /autonomy off|safe|balanced|full para trocar de preset. Os ajustes avançados continuam em /settings → Auto Learn Advanced.",
 		modeSet: (mode: string, standing: boolean) =>
@@ -146,7 +136,7 @@ export const AUTONOMY_COMMANDS = {
 		title: "Verificação",
 		none: "Verificação: nenhum achado aberto.",
 		open: (count: number) =>
-			`Verificação: ${count} ${count === 1 ? "achado aberto" : "achados abertos"}; cada um segura o trabalho até ser respondido com evidência ou dispensado`,
+			`Verificação: ${count} ${count === 1 ? "achado aberto" : "achados abertos"}. Revise as evidências de cada achado. A dispensa registra sua decisão sem comprovar que a verificação passou.`,
 		finding: (id: string, source: string, reason: string) => `${id}  [${source}]\n    ${reason}`,
 		unknownAction: (action: string, usage: string) => `Ação desconhecida de /verification "${action}". ${usage}`,
 		nameOne: (usage: string) => `Informe o id de um achado aberto ou "all". ${usage}`,
@@ -159,15 +149,17 @@ export const AUTONOMY_COMMANDS = {
 	verify: {
 		where: (cwd: string) => ` (em ${cwd})`,
 		commandMissing: "(comando não registrado)",
+		overflow: (id: string) =>
+			`O histórico atingiu o limite e o Pi perdeu os IDs de algumas verificações que falharam. Repetir as verificações ou usar /verify dismiss all mantém o aviso ativo. Para reconhecer a perda dos IDs, use /verify dismiss ${id} [nota]. Isso não registra uma aprovação.`,
 		setupFailure: " · falha de preparação com teste vazio",
 		idLine: (id: string) => `\n   id ${id}`,
 		none: "Nenhuma obrigação de verificação está ativa.",
 		active: (count: number) =>
-			`${count} ${count > 1 ? "obrigações de verificação ativas" : "obrigação de verificação ativa"}; rode a mesma verificação de novo, ou /verify dismiss <id|all> [nota]`,
+			`${count} ${count > 1 ? "obrigações de verificação ativas" : "obrigação de verificação ativa"}. Para verificações com IDs conhecidos, rode a verificação de novo ou use /verify dismiss <id|all> [nota].`,
 		unknown: (id: string) => `Nenhuma obrigação ativa ${id}.`,
 		nothingDismissed: "Nada foi dispensado.",
 		dismissed: (count: number) =>
-			`${count} ${count > 1 ? "obrigações de verificação dispensadas" : "obrigação de verificação dispensada"} por autoridade do operador; a conclusão do objetivo não espera mais por ${count > 1 ? "elas" : "ela"}.`,
+			`Dispensa solicitada para ${count} ${count > 1 ? "obrigações de verificação" : "obrigação de verificação"}. Use /verify para ver o que continua ativo.`,
 	},
 	quiz: {
 		usage: "/quiz faz algumas perguntas sobre o resultado recém-concluído",

@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { sealSystemPrompt } from "../../kernel/sealed-directives.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { checkSoulText } from "../agent-identity.ts";
 import type { AuthStorage } from "../auth-storage.ts";
 import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
@@ -21,6 +22,7 @@ import {
 	resolveAntigravityEffortSibling,
 	selectLatestProviderModel,
 } from "../models/latest-model-selector.ts";
+import { formatModelRef } from "../models/model-identity.ts";
 import type { OutcomeRankQuery } from "../models/outcome-ledger-store.ts";
 import {
 	type HarnessCapability,
@@ -54,7 +56,7 @@ import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import { BOT_MESSAGE_TOOL_NAME } from "./bot-message-contract.ts";
 import { selectReviewerSubagentModel } from "./review-loop.ts";
 import type { WorkerDelegationAuthorityRequest } from "./worker-delegation-request.ts";
-import { YOLO_WORKER_CAPABILITIES } from "./worker-execution-policy.ts";
+import { type WorkerExecutionPlan, YOLO_WORKER_CAPABILITIES } from "./worker-execution-policy.ts";
 import { LEAF_WORKER_DELEGATION_LIMITS } from "./worker-fleet-limits.ts";
 import { resolveWorkerWorkspacePath, workerAuthorityPathBase } from "./worker-machine-scope.ts";
 import { workerDelegationLimitsOf } from "./worker-nested-start.ts";
@@ -228,7 +230,7 @@ export type WorkerAuthorityResolution =
  * configured source id would make the execution contract internally inconsistent. Rebinding changes compiled
  * content and therefore derives a fresh implementation identity as well.
  */
-export function bindCompiledVerifierIdentity(
+function bindCompiledVerifierIdentity(
 	shipment: ResolvedWorkerProfile,
 	verifierProfileId: string,
 ): ResolvedWorkerProfile {
@@ -247,12 +249,13 @@ export function bindCompiledVerifierIdentity(
 /** Bind the immutable profile snapshot to the exact native tools its host plan materialized. */
 export function bindCompiledToolSurface(
 	shipment: ResolvedWorkerProfile,
-	toolNames: readonly string[],
+	plan: WorkerExecutionPlan,
 ): ResolvedWorkerProfile {
+	const toolNames = plan.toolManifests.map((manifest) => manifest.toolName);
 	if (isDeepStrictEqual(shipment.profile.toolNames, toolNames)) return shipment;
 	const profile: OrchestrationProfile = {
 		...shipment.profile,
-		toolNames: [...toolNames],
+		toolNames,
 		profileId: adaptiveProfileId({
 			baseProfileId: shipment.profile.profileId,
 			toolNames,
@@ -262,7 +265,7 @@ export function bindCompiledToolSurface(
 }
 
 /**
- * Give a new worker's shipment the soul of the persistent bot it runs as, so the admitted contract carries it and every
+ * Link the compiled verifier and apply any persistent bot soul to the admitted worker, so every
  * turn of that worker (mailbox reuse, queued dispatch, retry, restart recovery) opens its system prompt with it, before
  * the profile soul. It is kept apart from the profile soul: the profile soul is what a child inherits and is held to,
  * the bot's soul is this worker's alone. The soul is judged again here because this is where it becomes standing
@@ -271,11 +274,14 @@ export function bindCompiledToolSurface(
  * executor would fail on the first provider request. Each refusal is a skip reason that names the limit exceeded, never
  * a throw.
  */
-export function bindBotSoul(
-	shipment: ResolvedWorkerProfile,
-	botSoul: string,
+export function bindCompiledWorker(
+	worker: ResolvedWorkerProfile,
+	verifier: ResolvedWorkerProfile | undefined,
+	botSoul: string | undefined,
 	systemPromptMaxChars: number | undefined,
 ): { ok: true; shipment: ResolvedWorkerProfile } | { ok: false; skipReason: string } {
+	const shipment = verifier ? bindCompiledVerifierIdentity(worker, verifier.profile.profileId) : worker;
+	if (botSoul === undefined) return { ok: true, shipment };
 	const checked = checkSoulText(botSoul);
 	if (!checked.ok) return { ok: false, skipReason: `bot_soul_invalid:${checked.reason}` };
 	if (checked.soul === undefined) return { ok: true, shipment };
@@ -287,11 +293,11 @@ export function bindBotSoul(
 		};
 	}
 	// Separator included: the prompt is the core, a blank line, then the soul.
-	const minimumPromptChars = SUBAGENT_CORE_SYSTEM_PROMPT.length + 2 + soul.length;
+	const minimumPromptChars = sealSystemPrompt(SUBAGENT_CORE_SYSTEM_PROMPT).length + 2 + soul.length;
 	if (systemPromptMaxChars !== undefined && minimumPromptChars > systemPromptMaxChars) {
 		return {
 			ok: false,
-			skipReason: `bot_soul_exceeds_prompt_budget:the worker core and the soul take ${minimumPromptChars} characters; this model's system prompt budget (systemPromptMaxChars) is ${systemPromptMaxChars}`,
+			skipReason: `bot_soul_exceeds_prompt_budget:the sealed worker core and the soul take ${minimumPromptChars} characters; this model's system prompt budget (systemPromptMaxChars) is ${systemPromptMaxChars}`,
 		};
 	}
 	return { ok: true, shipment: { ...shipment, botSoul: checked.soul } };
@@ -546,7 +552,7 @@ function selectModelBinding(
 		};
 		const entries = collectRoutedWorkerEntries(routeInput, Number.POSITIVE_INFINITY);
 		const dynamicFamilyRefs = new Set(
-			entries.filter((entry) => entry.dynamicFamily).map((entry) => `${entry.model.provider}/${entry.model.id}`),
+			entries.filter((entry) => entry.dynamicFamily).map((entry) => formatModelRef(entry.model)),
 		);
 		const eligible = appendForegroundFallback(
 			entries.map((entry) => entry.model),
@@ -580,7 +586,7 @@ function selectModelBinding(
 						(candidate) => candidate.provider === routedSibling.provider && candidate.id === routedSibling.id,
 					);
 					if (siblingIndex > 0) order.unshift(...order.splice(siblingIndex, 1));
-				} else if (dynamicFamilyRefs.has(`${primary.provider}/${primary.id}`)) {
+				} else if (dynamicFamilyRefs.has(formatModelRef(primary))) {
 					// Only bare-provider or automatic routing promotes from the live registry; explicit `provider/modelId`
 					// routes never substitute an unlisted sibling.
 					const registrySiblings = modelRegistry
@@ -661,7 +667,7 @@ export function defaultWorkerRole(
 const ADAPTIVE_PROFILE_PREFIX = "adaptive-";
 
 function adaptiveProfileId(value: object): string {
-	return `${ADAPTIVE_PROFILE_PREFIX}${createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32)}`;
+	return `${ADAPTIVE_PROFILE_PREFIX}${sha256Json(value).slice(0, 32)}`;
 }
 
 /** Whether a profile id was compiled from admission rather than registered: the one place that prefix is read. */
@@ -713,7 +719,7 @@ export type ExplicitModelAdmissionInput = Pick<
 
 /** The refusal of a model the owner's model policy disallows, when an explicit request names it. */
 export function modelNotAllowedReason(model: Model<Api>): string {
-	return `worker_model_not_allowed:${model.provider}/${model.id}`;
+	return `worker_model_not_allowed:${formatModelRef(model)}`;
 }
 
 /**
@@ -745,7 +751,7 @@ export function meteredModelRefusalFacts(
 	const routing = input.accountRouting;
 	const role = defaultWorkerRole(input.authority, input.base);
 	const named = [...(routing?.routeProviders ?? []), ...(routing?.routeProvidersByRole?.[role] ?? [])];
-	if (named.some((entry) => entry === model.provider || entry === `${model.provider}/${model.id}`)) return undefined;
+	if (named.some((entry) => entry === model.provider || entry === formatModelRef(model))) return undefined;
 	const usable = modelRegistry
 		.getAvailable()
 		.filter(
@@ -756,10 +762,10 @@ export function meteredModelRefusalFacts(
 				(!input.isModelAllowed || input.isModelAllowed(candidate)),
 		);
 	if (usable.length === 0) return undefined;
-	const ref = `${model.provider}/${model.id}`;
+	const ref = formatModelRef(model);
 	const alternatives = [...new Map(usable.map((candidate) => [candidate.provider, candidate])).values()]
 		.slice(0, 3)
-		.map((candidate) => `${candidate.provider}/${candidate.id}`);
+		.map(formatModelRef);
 	harnessLog.info("delegation", "an explicit API-key model was refused while subscription models are usable", () => ({
 		model: ref,
 		subscriptionProviders: new Set(usable.map((candidate) => candidate.provider)).size,
@@ -789,7 +795,7 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 	);
 	if (!selected) {
 		harnessLog.warn("delegation", "no model could be chosen for a worker", () => ({
-			foreground: input.foregroundModel ? `${input.foregroundModel.provider}/${input.foregroundModel.id}` : null,
+			foreground: input.foregroundModel ? formatModelRef(input.foregroundModel) : null,
 			account: input.accountRouting?.account,
 		}));
 		return { ok: false, reason: "orchestration_model_required" };
@@ -837,20 +843,15 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 						input.modelUnusableCause(model) === undefined,
 				);
 			const excluded = input.excludeLeadModels.map((item) => ({ provider: item.provider, id: item.modelId }));
-			const choice = selectReviewerSubagentModel(
-				excluded[0]!,
-				availableAllowed.map((model) => ({ provider: model.provider, id: model.id, available: true })),
-				undefined,
-				excluded,
-			);
+			const choice = selectReviewerSubagentModel(excluded[0]!, availableAllowed, undefined, excluded);
 			if (choice.mode === "distinct_subagent") {
-				allowed = availableAllowed.find((model) => `${model.provider}/${model.id}` === choice.modelRef) ?? allowed;
+				allowed = availableAllowed.find((model) => formatModelRef(model) === choice.modelRef) ?? allowed;
 			}
 		}
 		harnessLog.info("delegation", "the worker's model was outside the owner's policy", () => ({
-			wanted: `${boundModel.model.provider}/${boundModel.model.id}`,
-			reallocatedTo: allowed ? `${allowed.provider}/${allowed.id}` : null,
-			foreground: input.foregroundModel ? `${input.foregroundModel.provider}/${input.foregroundModel.id}` : null,
+			wanted: formatModelRef(boundModel.model),
+			reallocatedTo: allowed ? formatModelRef(allowed) : null,
+			foreground: input.foregroundModel ? formatModelRef(input.foregroundModel) : null,
 			foregroundAllowed: input.foregroundModel ? input.isModelAllowed?.(input.foregroundModel) : null,
 			account: input.accountRouting?.account,
 			routeProviders: input.accountRouting?.routeProviders,

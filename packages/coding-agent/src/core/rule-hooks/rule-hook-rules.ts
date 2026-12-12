@@ -1,3 +1,4 @@
+import { asRecord } from "@caupulican/pi-ai";
 import { getCwdRelativePath, resolvePath } from "../../utils/paths.ts";
 import { PLAN_OFFERED_JOIN_KINDS } from "../plan/plan-graph.ts";
 import { ASSIGN_TOOL_NAME } from "../tools/assign-tool-name.ts";
@@ -6,7 +7,7 @@ import type { RuleHookCall, RuleHookSource, RuleHookTrigger } from "./rule-hook-
 
 /** The `action` of a tool call's arguments, when it names one. */
 function callAction(args: unknown): unknown {
-	return args && typeof args === "object" && !Array.isArray(args) ? (args as { action?: unknown }).action : undefined;
+	return asRecord(args)?.action;
 }
 
 /** `read`, `edit` and `write` name their file in `path` (core/tools/read.ts, edit.ts, write.ts). */
@@ -71,7 +72,7 @@ export const RULE_HOOKS: readonly RuleHookSource[] = [
 			_context,
 			facts,
 		) => `- Delegate when the work is independent, bounded and parallelizable, a read- or context-heavy exploration, a disjoint write scope, or a separate review. The benefit must exceed coordination plus context-transfer cost, at any provider or reasoning level; long work alone never mandates a team. Keep interactive work and quick inspections with the director.
-- Split by independence and write ownership: no two workers write the same files (overlapping write scopes wait for each other); slice so each result verifies alone; fan out only as wide as the work is independent. Workers cannot delegate: never chain.
+- Split by independence and write ownership: no two workers write the same files (overlapping write scopes wait for each other); name shared assumptions and handoffs; fan out only as wide as the work is independent. Workers cannot delegate: never chain.
 - Reuse: one specialist per role; retire a worker when its line of work is done.
 - Right-size each worker: readOnly unless it must write; only the tools and paths it needs; the cheapest model and thinkingLevel that can do the task (exploration cheap, design and review strong). Token, cost and wall-clock ceilings come only from host settings or an owner-authored profileId.
 - Give each worker the outcome, relevant context it cannot read, permitted files and expected evidence in the first assignment.
@@ -79,7 +80,7 @@ export const RULE_HOOKS: readonly RuleHookSource[] = [
 - Review in proportion: spot-check cheap claims against files, diffs and check commands; verify risky ones with an independent verifier (a fresh readOnly worker). Send back the specific delta; never redo the work yourself.
 - Steer early: follow_up with a targeted message at the first drift, interrupt when off track, cancel when obsolete. A blocked report is your decision: decide, follow up once, never re-dispatch the identical task.
 - Cost: do not spawn for work smaller than its coordination; batch related questions to one worker. Respect explicit user restrictions and granted authority. On an admission failure use the reported reason and continue locally or report the blocker; never change settings to force a worker.${facts.servesLaneMemory ? "\n- Worker memory is read-only (memory_read broker; root memory owns mutation)." : ""}
-- Integrate: merge results, resolve overlaps, run the final checks, then deliver.`,
+- Integrate: resolve overlaps and check the combined result within your grants. Report remaining gaps.`,
 	},
 	{
 		topic: "plan",
@@ -88,7 +89,7 @@ export const RULE_HOOKS: readonly RuleHookSource[] = [
 		// The director role says that plan exists; this says when a plan beats single assignments and how to shape one.
 		requiresTool: PLAN_TOOL_NAME,
 		body: `- Use plan to schedule dependencies between assignments or combine their results. Use a single assignment when one worker can deliver the outcome in its write scope.
-- A step that changes files names them; steps that change the same files wait for each other, unless a merge combines them (it lands each step's worktree in order). End with a join (${PLAN_OFFERED_JOIN_KINDS.join(", ")}) so you read one result, not each worker's.`,
+- A step that changes files names them; steps that change the same files wait for each other, unless a merge combines them (it lands each step's worktree in order). End with a join (${PLAN_OFFERED_JOIN_KINDS.join(", ")}) to combine results. A merge lands changes. To review their interaction, make the merge a member of a verify step. Ordering alone gives no coverage.`,
 	},
 	{
 		topic: "noticed-items",

@@ -1,5 +1,5 @@
 import { DEFAULT_MAX_BYTES } from "../utils/truncate.ts";
-import { isPlainRecord } from "../utils/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../utils/value-guards.ts";
 import { CONTINUOUS_CHAT_TURN_VIEW_HIGH_BYTES } from "./continuous-chat-view-limits.ts";
 
 export const WORKER_CONTEXT_FORK_REFERENCE_SCHEMA_VERSION = 1 as const;
@@ -49,7 +49,6 @@ export interface WorkerContextForkReference {
 }
 
 const REFERENCE_FIELDS = ["schemaVersion", "identityDigest", "contentDigest", "messageCount", "messageBytes"] as const;
-const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
 /** Sole shape, bounds, canonicalization, and detached-copy owner for durable fork references. */
 export function normalizeWorkerContextForkReference(value: unknown): WorkerContextForkReference {
@@ -64,12 +63,7 @@ export function normalizeWorkerContextForkReference(value: unknown): WorkerConte
 	if (value.schemaVersion !== WORKER_CONTEXT_FORK_REFERENCE_SCHEMA_VERSION) {
 		throw new TypeError("Worker context fork reference schema is unsupported.");
 	}
-	if (
-		typeof value.identityDigest !== "string" ||
-		typeof value.contentDigest !== "string" ||
-		!SHA256_PATTERN.test(value.identityDigest) ||
-		!SHA256_PATTERN.test(value.contentDigest)
-	) {
+	if (!isSha256Hex(value.identityDigest) || !isSha256Hex(value.contentDigest)) {
 		throw new TypeError("Worker context fork reference digests are invalid.");
 	}
 	if (

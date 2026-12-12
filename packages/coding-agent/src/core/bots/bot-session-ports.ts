@@ -7,6 +7,7 @@
  */
 
 import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
+import { sharedExhaustions } from "../billing-failover-controller.ts";
 import { classifyCustomEntryPersisted, deliverSpawnedUsageReceipt } from "../cost/spawned-usage-receipt.ts";
 import { BOT_SESSION_USAGE_LABEL, SPAWNED_USAGE_CUSTOM_TYPE } from "../cost/usage-records.ts";
 import { botWorkerStart } from "../delegation/bot-worker-start.ts";
@@ -15,7 +16,7 @@ import { costCeilingUsd, envelopeCostBudget } from "../orchestration/risk-budget
 import type { SubscriptionAllowancePort } from "../provider-admission/subscription-allowance.ts";
 import { usageScope } from "../session-analytics.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import { type BotModelFacts, botModelRefusal, sharedExhaustions } from "./bot-model-admission.ts";
+import { type BotModelFacts, botModelRefusal } from "./bot-model-admission.ts";
 import { attachBotSessionHost, type BotSessionAttachment, type BotSessionRootPorts } from "./bot-session-registry.ts";
 import type { BotSpendCeiling } from "./bot-session-turns.ts";
 

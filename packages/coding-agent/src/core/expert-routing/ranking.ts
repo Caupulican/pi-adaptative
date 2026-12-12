@@ -120,36 +120,16 @@ export class ExpertRankingPolicy {
 				selectedCandidates = [sorted[0]];
 				break;
 			}
-			case "parallel_scouts": {
-				const primary = sorted[0];
-				selectedCandidates = [primary];
-
-				const secondary = findCandidate(sorted.slice(1), [primary]);
-				if (secondary) {
-					selectedCandidates.push(secondary);
-				} else if (independence !== "none" && independence !== "fresh_context") {
-					throw new NoEligibleExpertError(request, [
-						{
-							candidate: sorted[0].candidate,
-							reasonCodes: [`insufficient_diversity_for_${independence}`],
-						},
-					]);
-				}
-				break;
-			}
+			case "parallel_scouts":
 			case "primary_critic": {
 				const primary = sorted[0];
 				selectedCandidates = [primary];
-
-				const critic = findCandidate(sorted.slice(1), [primary]);
-				if (critic) {
-					selectedCandidates.push(critic);
-				} else if (independence !== "none" && independence !== "fresh_context") {
+				const secondary = findCandidate(sorted.slice(1), selectedCandidates);
+				if (secondary) selectedCandidates.push(secondary);
+				else if (independence !== "none" && independence !== "fresh_context") {
+					const code = effectiveMode === "primary_critic" ? "no_independent_critic" : "insufficient_diversity";
 					throw new NoEligibleExpertError(request, [
-						{
-							candidate: sorted[0].candidate,
-							reasonCodes: [`no_independent_critic_for_${independence}`],
-						},
+						{ candidate: primary.candidate, reasonCodes: [`${code}_for_${independence}`] },
 					]);
 				}
 				break;

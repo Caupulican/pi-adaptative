@@ -16,7 +16,7 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
 import { WORKER_OUTCOME_MACHINE } from "../packages/coding-agent/src/core/delegation/worker-outcome-machine.ts";
 import { FLEET_STOP_MACHINE } from "../packages/coding-agent/src/core/fleet/fleet-admission-machine.ts";
 import { PLAN_NODE_MACHINE } from "../packages/coding-agent/src/core/plan/plan-node-machine.ts";
@@ -24,7 +24,6 @@ import { remoteJobDeliveryModel } from "../packages/coding-agent/src/core/remote
 import { exploreGraph } from "../packages/coding-agent/src/kernel/machine-model-explore.ts";
 import { projectMachine } from "../packages/coding-agent/src/kernel/machine-model.ts";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const outputDir = join(root, "docs/machines");
 
 /** Every chart, with the file its table is declared in. */

@@ -77,3 +77,33 @@ export function registerHostExtensionModules(modules: Record<string, unknown>): 
 export function getHostExtensionModules(): Readonly<Record<string, unknown>> | undefined {
 	return hostExtensionModules;
 }
+
+/** Disk and bundled loaders expose the same specifiers. Subpaths must precede package roots for jiti. */
+export function extensionModuleAliases<T>(modules: {
+	agent: T;
+	core: T;
+	ai: T;
+	tui: T;
+	coreSubpaths: Record<string, T>;
+	aiSubpaths: Record<string, T>;
+	typebox: T;
+	compile: T;
+	value: T;
+}): Record<string, T> {
+	const aliases: Record<string, T> = {};
+	for (const scope of ["@caupulican", "@earendil-works", "@mariozechner"]) {
+		for (const [name, entry] of Object.entries(modules.coreSubpaths))
+			aliases[`${scope}/pi-agent-core/${name}`] = entry;
+		aliases[`${scope}/pi-agent-core`] = modules.core;
+		for (const [name, entry] of Object.entries(modules.aiSubpaths)) aliases[`${scope}/pi-ai/${name}`] = entry;
+		aliases[`${scope}/pi-ai`] = modules.ai;
+		aliases[scope === "@caupulican" ? "@caupulican/pi-adaptative" : `${scope}/pi-coding-agent`] = modules.agent;
+		aliases[`${scope}/pi-tui`] = modules.tui;
+	}
+	for (const name of ["typebox", "@sinclair/typebox"]) {
+		aliases[name] = modules.typebox;
+		aliases[`${name}/compile`] = modules.compile;
+		aliases[`${name}/value`] = modules.value;
+	}
+	return aliases;
+}

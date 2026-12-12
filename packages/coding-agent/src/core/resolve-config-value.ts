@@ -166,15 +166,17 @@ export function isLegacyEnvVarNameConfigValue(config: string): boolean {
 
 /**
  * Resolve a config value (API key, header value, etc.) to an actual value.
- * - If starts with "!", executes the rest as a shell command and uses stdout (cached)
+ * - If starts with "!", uses cached stdout. Only "allow" runs a missing command.
  * - Interpolates "$ENV_VAR" or "${ENV_VAR}" references with the named environment variable
  * - In non-command values, "$$" escapes a literal "$" and "$!" escapes a literal "!"
  * - Otherwise treats the value as a literal
  */
-export function resolveConfigValue(config: string): string | undefined {
+export function resolveConfigValue(config: string, commands: "allow" | "cached-only" = "allow"): string | undefined {
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
-		return executeCommand(reference.config);
+		return commands === "cached-only"
+			? getCachedCommandResult(reference.config)?.value
+			: executeCommand(reference.config);
 	}
 	return resolveTemplate(reference.parts);
 }
@@ -233,7 +235,7 @@ function executeCommandUncached(commandConfig: string): string | undefined {
 }
 
 function executeCommand(commandConfig: string, refresh = false, preserveCachedOnFailure = false): string | undefined {
-	const cached = commandResultCache.get(commandConfig);
+	const cached = getCachedCommandResult(commandConfig);
 	if (!refresh && cached) return cached.value;
 
 	const result = executeCommandUncached(commandConfig);

@@ -3,8 +3,9 @@ import { writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
-import { OllamaRuntime } from "../../packages/coding-agent/src/core/models/local-runtime.ts";
 import { readJsonIfExists } from "./live-acceptance-rpc.mjs";
+
+export const DEFAULT_ACCEPTANCE_MODEL = "ollama/qwen3:1.7b";
 
 export function acceptanceAgentDir() {
 	return process.env.PI_CODING_AGENT_DIR || process.env.PI_ADAPTATIVE_CODING_AGENT_DIR || path.join(homedir(), ".pi", "agent");
@@ -40,6 +41,7 @@ async function freePort() {
 export async function startLowImpactAcceptanceOllama({ model, storeDir, agentDir = acceptanceAgentDir() }) {
 	const selectedStore = storeDir ?? defaultAcceptanceOllamaStore(model, agentDir);
 	if (!existsSync(selectedStore)) throw new Error(`Ollama model store does not exist: ${selectedStore}`);
+	const { OllamaRuntime } = await import("../../packages/coding-agent/src/core/models/local-runtime.ts");
 	const port = await freePort();
 	const baseUrl = `http://127.0.0.1:${port}`;
 	const runtime = new OllamaRuntime({ agentDir, baseUrl, profileMode: "low-impact" });
@@ -51,42 +53,60 @@ export async function startLowImpactAcceptanceOllama({ model, storeDir, agentDir
 	return { runtime, baseUrl, storeDir: selectedStore };
 }
 
-/**
- * Builds a models.json config that replaces any existing `providers.ollama` entry with exactly
- * one model pointed at `baseUrl`. Meant for an isolated scratch agent dir, not a real user
- * config: any other previously configured ollama models are discarded.
- */
-export async function buildSingleOllamaModelsConfig(baseUrl, model, contextWindow) {
-	const modelsConfig = await readJsonIfExists(path.join(homedir(), ".pi", "agent", "models.json"));
-	modelsConfig.providers ??= {};
-	modelsConfig.providers.ollama = {
-		baseUrl: `${baseUrl}/v1`,
-		api: "openai-completions",
-		apiKey: "ollama",
-		models: [
-			{
-				id: model,
-				name: model,
-				contextWindow,
-				maxTokens: 2048,
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			},
-		],
-	};
-	return modelsConfig;
+/** A listening server is ready for a turn only once its model list contains the requested model. */
+export async function waitForOllamaModel(baseUrl, model, { attempts = 20, intervalMs = 500 } = {}) {
+	let failure;
+	for (let attempt = 0; attempt < attempts; attempt++) {
+		if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, intervalMs));
+		try {
+			const response = await fetch(`${baseUrl}/api/tags`, { signal: AbortSignal.timeout(2_000) });
+			if (!response.ok) throw new Error(`Ollama model listing at ${baseUrl} returned HTTP ${response.status}`);
+			const data = await response.json();
+			const names = data.models.map((entry) => entry.name).filter(Boolean);
+			if (names.includes(model)) return;
+			failure = new Error(`${model} is not present in ${baseUrl}; installed models: ${names.join(", ") || "(none)"}`);
+		} catch (error) {
+			failure = error;
+		}
+	}
+	throw failure ?? new Error(`No readiness attempts for ${model} at ${baseUrl}`);
 }
 
-/**
- * Writes a scratch agent dir's models.json from `modelsConfig`, then auth.json (optionally
- * ensuring an ollama API-key entry so the provider above can authenticate) and an empty
- * settings.json.
- */
-export async function writeScratchAgentConfig(agentDir, modelsConfig, { ensureOllamaAuth = false } = {}) {
+export function scratchTextModel(id, contextWindow, maxTokens = 2048, name = id) {
+	return {
+		id,
+		name,
+		contextWindow,
+		maxTokens,
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+}
+
+/** Only replace the Ollama provider in the isolated scratch configuration. */
+export function writeSingleOllamaConfig(agentDir, baseUrl, model) {
+	return writeScratchAgentConfig(agentDir, (providers) => {
+		providers.ollama = {
+			baseUrl: `${baseUrl}/v1`,
+			api: "openai-completions",
+			apiKey: "ollama",
+			// Pi requires 8192 to expose read. The runtime's serving context stays independent.
+			models: [scratchTextModel(model, 8_192)],
+		};
+		return { ensureOllamaAuth: true };
+	});
+}
+
+/** Start from a fresh copy of the owner's models for every scratch run. */
+export async function writeScratchAgentConfig(agentDir, configure) {
+	const source = path.join(homedir(), ".pi", "agent");
+	const modelsConfig = await readJsonIfExists(path.join(source, "models.json"));
+	if (configure) modelsConfig.providers ??= {};
+	const { ensureOllamaAuth = false, settings = {} } = (await configure?.(modelsConfig.providers)) ?? {};
 	await writeFile(path.join(agentDir, "models.json"), JSON.stringify(modelsConfig, null, 2), "utf8");
-	const auth = await readJsonIfExists(path.join(homedir(), ".pi", "agent", "auth.json"));
+	const auth = await readJsonIfExists(path.join(source, "auth.json"));
 	if (ensureOllamaAuth) auth.ollama ??= { type: "api_key", key: "ollama" };
 	await writeFile(path.join(agentDir, "auth.json"), JSON.stringify(auth, null, 2), "utf8");
-	await writeFile(path.join(agentDir, "settings.json"), JSON.stringify({}, null, 2), "utf8");
+	await writeFile(path.join(agentDir, "settings.json"), JSON.stringify(settings, null, 2), "utf8");
 }

@@ -16,6 +16,7 @@
 import { readFileSync } from "node:fs";
 import { awayMeteredRunsFile } from "../agent-paths.ts";
 import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { type AwayModelSource, awayRunMetered } from "./away-routine-admission.ts";
 import {
 	type RoutineAwayClaimGate,
 	routineAwayCharged,
@@ -77,6 +78,21 @@ export function awayMeteredReservations(agentDir: string): (key: string) => bool
 /** The gate's `reservedMetered`, read at each call, so a reservation made after the gate was built counts. */
 export function awayMeteredRunReserved(agentDir: string): (dispatchKey: string) => boolean {
 	return (dispatchKey) => awayMeteredReservations(agentDir)(dispatchKey);
+}
+
+/** The daemon charges the same metered and reserved runs for routines, channels and bot turns. */
+export function awaySpendGate(
+	host: { readonly agentDir: string; readonly modelRegistry?: AwayModelSource },
+	{ maxUsdPerRun, maxUsdPerDay }: Pick<RoutineAwayClaimGate, "maxUsdPerRun" | "maxUsdPerDay">,
+	otherCharges: RoutineAwayClaimGate["otherCharges"],
+): RoutineAwayClaimGate {
+	return {
+		maxUsdPerRun,
+		maxUsdPerDay,
+		...(otherCharges ? { otherCharges } : {}),
+		spendsMetered: (definition) => awayRunMetered(definition.executionSnapshot?.savedIntent, host.modelRegistry),
+		reservedMetered: awayMeteredRunReserved(host.agentDir),
+	};
 }
 
 /** The dispatch keys of the runs away the bound still charges (`routineAwayCharged`). */

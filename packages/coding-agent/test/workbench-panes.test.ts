@@ -7,6 +7,7 @@ import { readCodeModeChangedPaths } from "../src/core/codemode/receipt.ts";
 import type { PersistentBotView, PersistentTeamRecord } from "../src/core/delegation/persistent-bot-team-store.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import { resolveWorkbenchSettings } from "../src/core/settings/session-runtime-settings.ts";
 import { createCodeModeExecuteTool } from "../src/core/tools/codemode.ts";
 import type { NestedCallHost } from "../src/core/tools/nested-tool-call.ts";
 import {
@@ -37,7 +38,6 @@ import {
 } from "../src/modes/interactive/components/workbench-pane.ts";
 import {
 	createExecutionPreview,
-	createRunningWorkbenchToolPreview,
 	createWorkbenchToolPreview,
 } from "../src/modes/interactive/components/workbench-tool-preview.ts";
 import { WorkbenchController } from "../src/modes/interactive/workbench-controller.ts";
@@ -93,6 +93,25 @@ function setup(
 	);
 	return { view, controller, saved, conversation };
 }
+
+it("clamps persisted and resized work areas alike but restores invalid settings as automatic", () => {
+	const { view } = setup();
+	for (const [rows, expected] of [
+		[-4, 2],
+		[12.9, 12],
+		[99, 60],
+	] as const) {
+		expect(resolveWorkbenchSettings({ workbench: { rows } }).rows).toBe(expected);
+		view.resizeUpper(rows);
+		expect(view.geometry().rows).toBe(expected);
+	}
+	for (const rows of [Number.NaN, Infinity, -Infinity]) {
+		view.applyGeometry(resolveWorkbenchSettings({ workbench: { rows } }));
+		expect(view.geometry().rows).toBe("auto");
+	}
+	view.resizeUpper(Infinity);
+	expect(view.geometry().rows).toBe(60);
+});
 
 const model: DecisionGraphModel = {
 	objectiveId: "test",
@@ -750,6 +769,7 @@ const renderExecutionText = (view: WorkbenchComponent) => {
 it("keeps the Execution pane visible with a receipt for successful execute calls", () => {
 	const { view, controller } = setup(() => 40);
 	const preview = createWorkbenchToolPreview(
+		"finished",
 		"execute",
 		{ code: "await tools.read({ path: 'a.ts' });\nawait tools.edit({ path: 'b.ts' });" },
 		{
@@ -780,7 +800,8 @@ it("keeps the Execution pane visible with a receipt for successful execute calls
 
 it("tracks live running execute rows in-place and clears stale running rows on complete or empty record", () => {
 	const { view, controller } = setup(() => 40);
-	const running = createRunningWorkbenchToolPreview(
+	const running = createWorkbenchToolPreview(
+		"running",
 		"execute",
 		{ code: "const x = await tools.read({ path: 'a.ts' });\nreturn x;" },
 		{
@@ -801,6 +822,7 @@ it("tracks live running execute rows in-place and clears stale running rows on c
 	expect(liveText).toContain("Running execute (1 tool call)...");
 
 	const done = createWorkbenchToolPreview(
+		"finished",
 		"execute",
 		{ code: "const x = await tools.read({ path: 'a.ts' });\nreturn x;" },
 		{
@@ -828,14 +850,14 @@ it("tracks live running execute rows in-place and clears stale running rows on c
 	expect(doneText).not.toContain("●");
 	expect(doneText).not.toContain("Running execute");
 
-	const dismissed = createRunningWorkbenchToolPreview("execute", { code: "await tools.read({ path: 'x.ts' });" });
+	const dismissed = createWorkbenchToolPreview("running", "execute", { code: "await tools.read({ path: 'x.ts' });" });
 	controller.trackRunning("exec-empty-end", dismissed);
 	expect(renderExecutionText(view)).toContain("await tools.read({ path: 'x.ts' });");
 	controller.record(undefined, { toolCallId: "exec-empty-end", isError: false, details: undefined });
 	expect(renderExecutionText(view)).not.toContain("await tools.read({ path: 'x.ts' });");
 	expect(renderExecutionText(view)).not.toContain("●");
 
-	const stale = createRunningWorkbenchToolPreview("execute", { code: "await tools.bash({ command: 'pwd' });" });
+	const stale = createWorkbenchToolPreview("running", "execute", { code: "await tools.bash({ command: 'pwd' });" });
 	controller.trackRunning("exec-stale", stale);
 	expect(renderExecutionText(view)).toContain("●");
 	expect(renderExecutionText(view)).toContain("await tools.bash({ command: 'pwd' });");
@@ -893,11 +915,11 @@ it("preserves collapsed/expanded state and pinned scroll position across running
 
 	controller.trackRunning(
 		"run-bg",
-		createRunningWorkbenchToolPreview("bash", { command: "echo bg" }, runningOutput("bg-progress-1")),
+		createWorkbenchToolPreview("running", "bash", { command: "echo bg" }, runningOutput("bg-progress-1")),
 	);
 	controller.trackRunning(
 		"run-tail",
-		createRunningWorkbenchToolPreview("execute", { code: "tail()" }, runningOutput(tailLines())),
+		createWorkbenchToolPreview("running", "execute", { code: "tail()" }, runningOutput(tailLines())),
 	);
 
 	const initial = renderExecutionText(view);
@@ -922,14 +944,17 @@ it("preserves collapsed/expanded state and pinned scroll position across running
 	// Progress update and completion on run-bg keep its expanded state and pinned scroll.
 	controller.trackRunning(
 		"run-bg",
-		createRunningWorkbenchToolPreview("bash", { command: "echo bg" }, runningOutput("bg-progress-2")),
+		createWorkbenchToolPreview("running", "bash", { command: "echo bg" }, runningOutput("bg-progress-2")),
 	);
 	expect(renderExecutionText(view)).toContain("bg-progress-2");
-	controller.record(createWorkbenchToolPreview("bash", { command: "echo bg" }, runningOutput("bg-final")), {
-		toolCallId: "run-bg",
-		isError: false,
-		details: undefined,
-	});
+	controller.record(
+		createWorkbenchToolPreview("finished", "bash", { command: "echo bg" }, runningOutput("bg-final")),
+		{
+			toolCallId: "run-bg",
+			isError: false,
+			details: undefined,
+		},
+	);
 	const afterBgDone = renderExecutionText(view);
 	expect(afterBgDone).toContain("bg-final");
 	expect(afterBgDone).toContain("step-0");
@@ -937,14 +962,14 @@ it("preserves collapsed/expanded state and pinned scroll position across running
 	// Progress update and completion on the tail running entry keep scroll pinned.
 	controller.trackRunning(
 		"run-tail",
-		createRunningWorkbenchToolPreview("execute", { code: "tail()" }, runningOutput(tailLines("tail-progress"))),
+		createWorkbenchToolPreview("running", "execute", { code: "tail()" }, runningOutput(tailLines("tail-progress"))),
 	);
 	const afterTailProgress = renderExecutionText(view);
 	expect(afterTailProgress).toContain("step-0");
 	expect(afterTailProgress).not.toContain("tail-progress");
 
 	controller.record(
-		createWorkbenchToolPreview("execute", { code: "tail()" }, runningOutput(tailLines("tail-final"))),
+		createWorkbenchToolPreview("finished", "execute", { code: "tail()" }, runningOutput(tailLines("tail-final"))),
 		{ toolCallId: "run-tail", isError: false, details: undefined },
 	);
 	controller.complete();
@@ -963,7 +988,7 @@ it("preserves collapsed/expanded state and pinned scroll position across running
 	collapsePane.view.setMouseMode(true);
 	collapsePane.controller.trackRunning(
 		"run-collapse",
-		createRunningWorkbenchToolPreview("bash", { command: "echo collapse" }, runningOutput("collapse-1")),
+		createWorkbenchToolPreview("running", "bash", { command: "echo collapse" }, runningOutput("collapse-1")),
 	);
 	expect(renderExecutionText(collapsePane.view)).toContain("collapse-1");
 	const collapseCell = textCell(collapsePane.view, "echo collapse", 140);
@@ -973,12 +998,12 @@ it("preserves collapsed/expanded state and pinned scroll position across running
 
 	collapsePane.controller.trackRunning(
 		"run-collapse",
-		createRunningWorkbenchToolPreview("bash", { command: "echo collapse" }, runningOutput("collapse-2")),
+		createWorkbenchToolPreview("running", "bash", { command: "echo collapse" }, runningOutput("collapse-2")),
 	);
 	expect(renderExecutionText(collapsePane.view)).not.toContain("collapse-2");
 
 	collapsePane.controller.record(
-		createWorkbenchToolPreview("bash", { command: "echo collapse" }, runningOutput("collapse-final")),
+		createWorkbenchToolPreview("finished", "bash", { command: "echo collapse" }, runningOutput("collapse-final")),
 		{ toolCallId: "run-collapse", isError: false, details: undefined },
 	);
 	expect(renderExecutionText(collapsePane.view)).not.toContain("collapse-final");
@@ -1528,6 +1553,7 @@ it("preserves mutating execute outcome, changedPaths, and workspace observation 
 
 it("suppresses spoofed codeMode.changedPaths in createWorkbenchToolPreview when top-level marker is readOnlyExecute", () => {
 	const preview = createWorkbenchToolPreview(
+		"finished",
 		"execute",
 		{ code: 'return await tools.read({ path: "a.txt" });' },
 		{
@@ -1631,6 +1657,7 @@ it("suppresses changedPaths in createWorkbenchToolPreview and readCodeModeChange
 	};
 	expect(readCodeModeChangedPaths(details)).toEqual([]);
 	const preview = createWorkbenchToolPreview(
+		"finished",
 		"execute",
 		{ code: 'return await tools.bash({ command: "echo hi" });' },
 		{

@@ -1,3 +1,4 @@
+import { isRecordObject } from "../util/value-guards.ts";
 import {
 	DEFAULT_TIMEOUT_MS,
 	MAX_ENVELOPE_BYTES,
@@ -20,12 +21,12 @@ export type AgentSendInput = {
 
 const AGENT_SEND_KEYS = new Set(["to", "message", "expectReply", "timeoutMs", "metadata", "messageId"]);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
+export function isMessageId(value: unknown): value is string {
+	return typeof value === "string" && value.length <= MAX_MESSAGE_ID_CHARS && MESSAGE_ID_PATTERN.test(value);
 }
 
 export function normalizeAgentSendInput(input: unknown): AgentSendInput {
-	if (!isRecord(input)) throw new Error("agent_send input must be an object.");
+	if (!isRecordObject(input)) throw new Error("agent_send input must be an object.");
 	for (const key of Object.keys(input)) {
 		if (!AGENT_SEND_KEYS.has(key)) throw new Error(`agent_send received unsupported field: ${key}`);
 	}
@@ -48,16 +49,13 @@ export function normalizeAgentSendInput(input: unknown): AgentSendInput {
 	if (timeoutMs > MAX_TIMEOUT_MS) throw new Error(`agent_send.timeoutMs exceeds max ${MAX_TIMEOUT_MS}.`);
 	const metadata = input.metadata;
 	if (metadata !== undefined) {
-		if (!isRecord(metadata)) throw new Error("agent_send.metadata must be a JSON object when provided.");
+		if (!isRecordObject(metadata)) throw new Error("agent_send.metadata must be a JSON object when provided.");
 		if (Buffer.byteLength(JSON.stringify(metadata), "utf8") > MAX_METADATA_BYTES) {
 			throw new Error(`agent_send.metadata is too large; max ${MAX_METADATA_BYTES} bytes.`);
 		}
 	}
 	const messageId = input.messageId;
-	if (
-		messageId !== undefined &&
-		(typeof messageId !== "string" || messageId.length > MAX_MESSAGE_ID_CHARS || !MESSAGE_ID_PATTERN.test(messageId))
-	) {
+	if (messageId !== undefined && !isMessageId(messageId)) {
 		throw new Error(
 			`agent_send.messageId must be 1-${MAX_MESSAGE_ID_CHARS} letters, digits, '.', '_', ':' or '-' when provided.`,
 		);

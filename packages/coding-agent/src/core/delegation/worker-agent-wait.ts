@@ -26,7 +26,6 @@ const WORKER_WAIT_RESTORE_MAX_MS = 300_000;
 export const WORKER_WAIT_DEFAULT_MS = 30_000;
 
 /** The bounded duration of one worker wait: whole milliseconds in [1, 300s]; non-finite input waits the default. */
-/** The bounded duration of one worker wait: whole milliseconds in [1, 300s]; non-finite input waits the default. */
 export function boundWorkerWaitTimeoutMs(timeoutMs: number): number {
 	return Number.isFinite(timeoutMs) ? Math.max(1, Math.min(Math.floor(timeoutMs), 300_000)) : WORKER_WAIT_DEFAULT_MS;
 }
@@ -34,10 +33,17 @@ export function boundWorkerWaitTimeoutMs(timeoutMs: number): number {
 export interface WorkerAgentWaitOptions {
 	getLifecycle(): WorkerLifecycle;
 	scheduler: Partial<Pick<WorkerDispatchScheduler, "getWaitState">>;
+	/**
+	 * False while the specialist's last execution still holds resources -- its tool surface has not
+	 * finished disposing. Durable idleness is not evidence of release, so every acceptance path
+	 * consults this owner before admitting new work onto the same context.
+	 */
 	isSpecialistSettled?(agentId: string): boolean;
+	/** Give up the caller's slot and reservation until the returned restore function succeeds. */
 	yieldCallerForWait?(callerAgentId: string): (() => boolean | undefined) | undefined;
-	waitBlockedByCaller?(callerAgentId: string, targetAgentIds: readonly string[]): readonly string[];
+	/** Reservation releases wake blocked restores independently of worker state changes. */
 	subscribeReservationAvailability?(listener: () => void): () => void;
+	/** Drives the wait timeout and the separate reservation restore watchdog. */
 	timers?: TimerPort;
 }
 
@@ -53,21 +59,10 @@ interface WorkerAgentWaitPort {
 
 /** Settles one wait over durable agent projections; the coordinator owns the state it reads and the admission around it. */
 export class WorkerAgentWaiter {
-	private readonly options: WorkerAgentWaitOptions;
-	private readonly subscribeStateChanges: (listener: () => void) => () => void;
-	private readonly projectAgentActivity: (
-		agent: AgentBindingContract,
-		attempt: AttemptRuntimeState | undefined,
-	) => WorkerAgentActivity;
-	private readonly latestAttemptsByAgent: (
-		snapshot: TaskRuntimeProjection,
-	) => ReadonlyMap<string, AttemptRuntimeState>;
+	private readonly port: WorkerAgentWaitPort;
 
 	constructor(port: WorkerAgentWaitPort) {
-		this.options = port.options;
-		this.subscribeStateChanges = port.subscribeStateChanges;
-		this.projectAgentActivity = port.projectAgentActivity;
-		this.latestAttemptsByAgent = port.latestAttemptsByAgent;
+		this.port = port;
 	}
 
 	waitForAgents(
@@ -77,7 +72,8 @@ export class WorkerAgentWaiter {
 		scope: WorkerAgentControlScope,
 		signal?: AbortSignal,
 	): Promise<WorkerAgentWaitResult> {
-		const baselineSnapshot = this.options.getLifecycle().getTaskRuntimeSnapshot();
+		const currentSnapshot = () => this.port.options.getLifecycle().getTaskRuntimeSnapshot();
+		const baselineSnapshot = currentSnapshot();
 		let callerAgentId: string | undefined;
 		if (scope.callerAgentId) {
 			callerAgentId = scope.callerAgentId.trim();
@@ -87,7 +83,7 @@ export class WorkerAgentWaiter {
 		}
 		const boundedTimeoutMs = boundWorkerWaitTimeoutMs(timeoutMs);
 		const statusesFromSnapshot = (snapshot: TaskRuntimeProjection) => {
-			const latestAttempts = this.latestAttemptsByAgent(snapshot);
+			const latestAttempts = this.port.latestAttemptsByAgent(snapshot);
 			return canonicalAgentIds.map((agentId) => {
 				const agent = snapshot.agents[agentId];
 				const attempt = latestAttempts.get(agentId);
@@ -95,11 +91,10 @@ export class WorkerAgentWaiter {
 				return {
 					agentId,
 					...(laneId ? { laneId } : {}),
-					status: agent ? this.projectAgentActivity(agent, attempt) : ("unknown" as const),
+					status: agent ? this.port.projectAgentActivity(agent, attempt) : ("unknown" as const),
 				};
 			});
 		};
-		const currentSnapshot = () => this.options.getLifecycle().getTaskRuntimeSnapshot();
 		const baselineStatuses = statusesFromSnapshot(baselineSnapshot);
 		const baselineByAgentId = new Map(baselineStatuses.map(({ agentId, status }) => [agentId, status]));
 		const updatedAgentIds = new Set<string>();
@@ -112,7 +107,7 @@ export class WorkerAgentWaiter {
 			// Durable idleness can precede tool-surface disposal. The same resource owner that
 			// gates reuse must release the specialist before an idle wait can report readiness.
 			const ready = ({ agentId, status }: (typeof statuses)[number]) =>
-				status !== "active" && (status !== "idle" || this.options.isSpecialistSettled?.(agentId) !== false);
+				status !== "active" && (status !== "idle" || this.port.options.isSpecialistSettled?.(agentId) !== false);
 			return mode === "any" ? statuses.some(ready) : statuses.every(ready);
 		};
 		const result = (statuses: typeof baselineStatuses, timedOut: boolean, snapshot: TaskRuntimeProjection) => {
@@ -131,27 +126,23 @@ export class WorkerAgentWaiter {
 			};
 		};
 		if (waitSatisfied(baselineStatuses)) return Promise.resolve(result(baselineStatuses, false, baselineSnapshot));
-		if (callerAgentId) {
-			const activeAgentIds = new Set(
-				baselineStatuses.filter(({ status }) => status === "active").map(({ agentId }) => agentId),
+		if (callerAgentId && baselineByAgentId.get(callerAgentId) === "active") {
+			throw new Error(
+				`Worker wait would deadlock: logical worker '${callerAgentId}' cannot wait for itself. Finish the caller task instead.`,
 			);
-			if (activeAgentIds.has(callerAgentId)) {
-				throw new Error(
-					`Worker wait would deadlock: logical worker '${callerAgentId}' cannot wait for itself. Finish the caller task instead.`,
-				);
-			}
 		}
 		if (signal?.aborted) return Promise.resolve(result(baselineStatuses, false, baselineSnapshot));
 		// A root wait on a worker the scheduler holds for the foreground turn can never be satisfied inside
 		// this turn: the hold lifts only when the turn ends, and a model waiting through it burns its own
 		// turn. Return at once and say so. Workers waiting on a sibling keep the ordinary wait.
 		if (callerAgentId === undefined && scope.returnWhenForegroundHeld === true) {
-			const latestAttempts = this.latestAttemptsByAgent(baselineSnapshot);
+			const latestAttempts = this.port.latestAttemptsByAgent(baselineSnapshot);
 			const activeIds = baselineStatuses.filter(({ status }) => status === "active").map(({ agentId }) => agentId);
 			const heldIds = activeIds.filter((agentId) => {
 				const attempt = latestAttempts.get(agentId);
 				return (
-					attempt !== undefined && this.options.scheduler.getWaitState?.(attempt.taskId)?.reason === "foreground"
+					attempt !== undefined &&
+					this.port.options.scheduler.getWaitState?.(attempt.taskId)?.reason === "foreground"
 				);
 			});
 			if (heldIds.length > 0 && (mode === "all" || heldIds.length === activeIds.length)) {
@@ -170,7 +161,7 @@ export class WorkerAgentWaiter {
 			let yieldInitialized = callerAgentId === undefined;
 			let restoreYield: (() => boolean | undefined) | undefined;
 			let unsubscribeState = (): void => undefined;
-			const timers = this.options.timers ?? SYSTEM_TIMER_PORT;
+			const timers = this.port.options.timers ?? SYSTEM_TIMER_PORT;
 			let timeout: unknown;
 			// A blocked restore (another lane still holds the caller's write reservation) is a
 			// live-lock, not a terminal failure or success. subscribeStateChanges is not that
@@ -235,9 +226,9 @@ export class WorkerAgentWaiter {
 				if (hasFailure) reject(failure);
 				else resolve(result(statuses, completionTimedOut ?? false, snapshot));
 			};
-			unsubscribeState = this.subscribeStateChanges(settle);
-			if (this.options.subscribeReservationAvailability) {
-				unsubscribeReservation = this.options.subscribeReservationAvailability(settle);
+			unsubscribeState = this.port.subscribeStateChanges(settle);
+			if (this.port.options.subscribeReservationAvailability) {
+				unsubscribeReservation = this.port.options.subscribeReservationAvailability(settle);
 			}
 			if (signal?.aborted) {
 				abortedBySignal = true;
@@ -252,35 +243,12 @@ export class WorkerAgentWaiter {
 				settle();
 			}, boundedTimeoutMs);
 			try {
-				let yielded = false;
-				if (callerAgentId && this.options.yieldCallerForWait) {
-					restoreYield = this.options.yieldCallerForWait(callerAgentId);
-					yielded = restoreYield !== undefined;
-				}
-				if (!yielded && callerAgentId) {
-					const statuses = statusesFromSnapshot(currentSnapshot());
-					const activeAgentIds = new Set(
-						statuses.filter(({ status }) => status === "active").map(({ agentId }) => agentId),
-					);
-					const blockedAgentIdSet = new Set(
-						this.options.waitBlockedByCaller?.(callerAgentId, canonicalAgentIds) ?? [],
-					);
-					const blockedAgentIds = canonicalAgentIds.filter(
-						(agentId) => activeAgentIds.has(agentId) && blockedAgentIdSet.has(agentId),
-					);
-					if (blockedAgentIds.length > 0) {
-						hasFailure = true;
-						failure = new Error(
-							`Worker wait would deadlock: ${blockedAgentIds.join(", ")} ${blockedAgentIds.length === 1 ? "is" : "are"} blocked by the caller's write reservation.`,
-						);
-					}
-				}
-				yieldInitialized = true;
+				if (callerAgentId) restoreYield = this.port.options.yieldCallerForWait?.(callerAgentId);
 			} catch (error) {
-				yieldInitialized = true;
 				hasFailure = true;
 				failure = error;
 			}
+			yieldInitialized = true;
 			settle();
 		});
 	}

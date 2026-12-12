@@ -13,7 +13,7 @@ import {
 } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundToolTaskRecord } from "../background-tool-task-controller.ts";
 import { captureWorkerReceiptOrigin } from "../delegation/worker-receipt-origin.ts";
 import type { GoalState } from "../goals/goal-state.ts";
@@ -23,16 +23,18 @@ import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceip
 import { truncateWithEllipsis } from "../provider-tool-text.ts";
 import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
 import type { SessionCapabilities } from "../session-standing.ts";
+import { resolveActiveWorkProactivitySettings } from "../settings/proactivity-lane-settings.ts";
+import type { ResolvedProactivitySettings } from "../settings/settings-schema.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { messageContentText } from "../util/message-content-text.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import type { ProactivityControllerSettingsSource } from "./proactivity-controller.ts";
 
 export { PROACTIVE_ANGLE_CUSTOM_TYPE };
 export const NO_ADDITIONAL_ANGLE_MARKER = "no_additional_angle";
 
 const MAX_RESERVED_WRITE_PATHS_SHOWN = 24;
+const ACTIVE_WORK_DEFAULTS = resolveActiveWorkProactivitySettings();
 
 export interface ActiveInFlightWorker {
 	readonly id: string;
@@ -54,16 +56,18 @@ export interface ActiveInFlightWorkSnapshot {
 export interface ActiveWorkProactivityDeps {
 	isDisposed(): boolean;
 	readonly standing: Pick<SessionCapabilities, "runsProactiveReview">;
+	/** True while the owner's turn, retry or follow-up holds the session. */
 	isForegroundBusy(): boolean;
 	getSessionId(): string;
 	getSessionManager(): SessionManager;
-	getSettingsManager(): Pick<ProactivityControllerSettingsSource, "getProactivitySettings">;
+	getSettingsManager(): { getProactivitySettings(): ResolvedProactivitySettings };
 	getGoalStateSnapshot(): GoalState | undefined;
 	subscribeForegroundActivity(listener: () => void): () => void;
 	getInFlightWorkSnapshot?(): ActiveInFlightWorkSnapshot;
 	hasPendingOwnerInput?(): boolean;
 	isToolReadOnly?(toolName: string): boolean | undefined;
 	isToolBuiltin?(toolName: string): boolean;
+	/** Resolves on canonical acceptance. The parent ledger owns consumption. */
 	deliverParentInput(input: ParentInputDelivery, options?: ParentInputDeliveryOptions): Promise<ParentInputReceipt>;
 	timers?: TimerPort;
 }
@@ -194,7 +198,7 @@ export function collectInFlightWorkSnapshot(
 ): ActiveInFlightWorkSnapshot {
 	const workers: ActiveInFlightWorker[] = [];
 	for (const record of lanes) {
-		if (record.status !== "queued" && record.status !== "running") continue;
+		if (!isActiveLaneStatus(record.status)) continue;
 		const attempt = record.attemptId ? snapshot?.attempts[record.attemptId] : undefined;
 		const summary = truncateWithEllipsis(record.label ?? attempt?.dispatch.instructions ?? record.laneId, 200);
 		const writeScope = [...(attempt?.dispatch.executionContract?.worker.authority.writePaths ?? [])];
@@ -394,22 +398,38 @@ export function buildActiveWorkAnglePrompt(input: {
 	return lines.join("\n");
 }
 
-/** Shared foreground-idle timer + activity subscription shared by active-work and conversation proactivity. */
+/** One idle timer, activity subscription and run lifetime per proactive lane. */
 export class ForegroundIdleScheduler {
+	running = false;
+	lastSkipReason: string | undefined;
+	private aborted = false;
+	private readonly abortController = new AbortController();
 	private timer: unknown;
 	private unsubscribeActivity: (() => void) | undefined;
-	private readonly deps: {
-		readonly timers?: TimerPort;
-		isForegroundBusy(): boolean;
-		subscribeForegroundActivity(listener: () => void): () => void;
-	};
+	private readonly deps: ActiveWorkProactivityDeps;
 
-	constructor(deps: {
-		readonly timers?: TimerPort;
-		isForegroundBusy(): boolean;
-		subscribeForegroundActivity(listener: () => void): () => void;
-	}) {
+	constructor(deps: ActiveWorkProactivityDeps) {
 		this.deps = deps;
+	}
+
+	get stopped(): boolean {
+		return this.aborted || this.deps.isDisposed();
+	}
+
+	get signal(): AbortSignal {
+		return this.abortController.signal;
+	}
+
+	captureSession() {
+		const manager = this.deps.getSessionManager();
+		const branchGuard = manager.captureBranchContext();
+		const origin = captureWorkerReceiptOrigin(manager);
+		const isCurrent = (signal: AbortSignal) => {
+			signal.throwIfAborted();
+			branchGuard();
+			return !this.stopped && this.deps.getSessionManager() === manager && !this.deps.isForegroundBusy();
+		};
+		return { manager, origin, isCurrent };
 	}
 
 	clear(): void {
@@ -418,20 +438,33 @@ export class ForegroundIdleScheduler {
 		this.timer = undefined;
 	}
 
-	dispose(): void {
+	abort(): void {
+		if (this.aborted) return;
+		this.aborted = true;
 		this.unsubscribeActivity?.();
 		this.unsubscribeActivity = undefined;
 		this.clear();
+		this.abortController.abort();
 	}
 
-	subscribe(onIdle: () => void): void {
+	schedule(
+		onIdle: () => void,
+		gate: () => string | undefined,
+		delay: (settings: ResolvedProactivitySettings) => number,
+		run: () => Promise<void>,
+	): string | undefined {
+		if (this.running || this.stopped || !this.deps.standing.runsProactiveReview) return;
 		this.unsubscribeActivity ??= this.deps.subscribeForegroundActivity(() => {
 			if (this.deps.isForegroundBusy()) this.clear();
 			else if (this.timer === undefined) onIdle();
 		});
-	}
-
-	arm(delayMs: number, run: () => Promise<void>): void {
+		const reason = gate();
+		this.lastSkipReason = reason;
+		if (reason !== undefined) {
+			this.clear();
+			return reason;
+		}
+		const delayMs = delay(this.deps.getSettingsManager().getProactivitySettings());
 		const timers = this.deps.timers ?? SYSTEM_TIMER_PORT;
 		const next = timers.setTimeout(() => {
 			if (this.timer !== next) return;
@@ -446,11 +479,7 @@ export class ForegroundIdleScheduler {
 
 /** Host-owned scheduler for bounded, deadlock-free empirical proactivity while background work executes. */
 export class ActiveWorkProactivityController {
-	private _isRunning = false;
-	private _aborted = false;
-	private _lastSkipReason: string | undefined;
 	private readonly scheduler: ForegroundIdleScheduler;
-	private readonly abortController = new AbortController();
 	private readonly deps: ActiveWorkProactivityDeps;
 
 	constructor(deps: ActiveWorkProactivityDeps) {
@@ -459,14 +488,11 @@ export class ActiveWorkProactivityController {
 	}
 
 	getLastSkipReason(): string | undefined {
-		return this._lastSkipReason;
+		return this.scheduler.lastSkipReason;
 	}
 
 	abort(): void {
-		if (this._aborted) return;
-		this._aborted = true;
-		this.scheduler.dispose();
-		this.abortController.abort();
+		this.scheduler.abort();
 	}
 
 	clearTimer(): void {
@@ -474,16 +500,12 @@ export class ActiveWorkProactivityController {
 	}
 
 	scheduleFromIdle(): void {
-		if (this._isRunning || this._aborted || this.deps.isDisposed() || !this.deps.standing.runsProactiveReview) return;
-		this.scheduler.subscribe(() => this.scheduleFromIdle());
-		const evalResult = this.evaluateGate();
-		this._lastSkipReason = evalResult.skipReason;
-		if (evalResult.skipReason !== undefined) {
-			this.clearTimer();
-			return;
-		}
-		const activeSettings = this.deps.getSettingsManager().getProactivitySettings().activeWork;
-		this.scheduler.arm(activeSettings?.idleDelayMs ?? 8_000, () => this.runScheduled());
+		this.scheduler.schedule(
+			() => this.scheduleFromIdle(),
+			() => this.evaluateGate().skipReason,
+			(settings) => settings.activeWork?.idleDelayMs ?? ACTIVE_WORK_DEFAULTS.idleDelayMs,
+			() => this.runScheduled(),
+		);
 	}
 
 	private async runScheduled(): Promise<void> {
@@ -498,21 +520,13 @@ export class ActiveWorkProactivityController {
 		return this.deps.getInFlightWorkSnapshot?.() ?? EMPTY_IN_FLIGHT_SNAPSHOT;
 	}
 
-	private evaluateGate(): {
-		readonly skipReason?: string;
-		readonly snapshot?: ActiveInFlightWorkSnapshot;
-		readonly workEpochKey?: string;
-		readonly angleIndex?: number;
-		readonly maxAngles?: number;
-		readonly priorAngles?: readonly string[];
-	} {
-		if (!this.deps.standing.runsProactiveReview) return { skipReason: "child_session" };
-		if (this.deps.isForegroundBusy()) return { skipReason: "foreground_busy" };
+	/** A pending wake still needs eligible live work, but has already counted against the start caps. */
+	private eligibleWork() {
 		const settings = this.deps.getSettingsManager().getProactivitySettings();
 		const activeSettings = settings.activeWork;
 		if (!settings.enabled || activeSettings?.enabled === false) return { skipReason: "proactivity_disabled" };
-		const maxEpoch = activeSettings?.maxAnglesPerWorkEpoch ?? 2;
-		const maxSession = activeSettings?.maxAnglesPerSession ?? 8;
+		const maxEpoch = activeSettings?.maxAnglesPerWorkEpoch ?? ACTIVE_WORK_DEFAULTS.maxAnglesPerWorkEpoch;
+		const maxSession = activeSettings?.maxAnglesPerSession ?? ACTIVE_WORK_DEFAULTS.maxAnglesPerSession;
 		if (maxEpoch <= 0 || maxSession <= 0) return { skipReason: "active_work_cap_zero" };
 		if (this.deps.hasPendingOwnerInput?.() === true) return { skipReason: "pending_owner_input" };
 
@@ -522,6 +536,15 @@ export class ActiveWorkProactivityController {
 			return { skipReason: "no_in_flight_work" };
 		}
 
+		return { snapshot, maxEpoch, maxSession };
+	}
+
+	private evaluateGate() {
+		if (!this.deps.standing.runsProactiveReview) return { skipReason: "child_session" };
+		if (this.deps.isForegroundBusy()) return { skipReason: "foreground_busy" };
+		const work = this.eligibleWork();
+		if ("skipReason" in work) return { skipReason: work.skipReason };
+		const { snapshot, maxEpoch, maxSession } = work;
 		const manager = this.deps.getSessionManager();
 		const entries = getActiveSessionBranchEntries(manager);
 		const goal = this.deps.getGoalStateSnapshot();
@@ -557,47 +580,24 @@ export class ActiveWorkProactivityController {
 	shouldSkipPendingTurnInput(input: PersistedParentInput): boolean {
 		const entry = this.deps.getSessionManager().getEntry(input.entryId);
 		if (entry?.type !== "custom_message" || entry.customType !== PROACTIVE_ANGLE_CUSTOM_TYPE) return false;
-		if (this._aborted || this.deps.isDisposed()) return true;
-		const settings = this.deps.getSettingsManager().getProactivitySettings();
-		const activeSettings = settings.activeWork;
-		if (
-			!settings.enabled ||
-			activeSettings?.enabled === false ||
-			(activeSettings?.maxAnglesPerWorkEpoch ?? 2) <= 0 ||
-			(activeSettings?.maxAnglesPerSession ?? 8) <= 0
-		) {
-			return true;
-		}
-		if (this.deps.hasPendingOwnerInput?.() === true) return true;
-		const liveSnapshot = this.currentSnapshot();
-		if (liveSnapshot.hasPendingHandoff) return true;
-		if (liveSnapshot.workers.length === 0 && liveSnapshot.backgroundTools.length === 0) return true;
+		if (this.scheduler.stopped) return true;
+		const work = this.eligibleWork();
+		if ("skipReason" in work) return true;
 		const recordedEpochKey = angleDetailsOf(entry)?.workEpochKey;
-		const liveEpochKey = computeWorkEpochKey(liveSnapshot, this.deps.getGoalStateSnapshot()?.goalId);
+		const liveEpochKey = computeWorkEpochKey(work.snapshot, this.deps.getGoalStateSnapshot()?.goalId);
 		return recordedEpochKey !== liveEpochKey;
 	}
 
 	/** Inject one bounded active-work `[proactive-angle]` turn if every anti-deadlock & empirical gate holds. */
 	async runOnce(): Promise<ActiveWorkProactivityOutcome> {
-		if (this._isRunning) return { started: false, skipReason: "active_work_already_running" };
-		if (this._aborted || this.deps.isDisposed()) return { started: false, skipReason: "session_disposed" };
+		if (this.scheduler.running) return { started: false, skipReason: "active_work_already_running" };
+		if (this.scheduler.stopped) return { started: false, skipReason: "session_disposed" };
 
 		const evaluated = this.evaluateGate();
-		this._lastSkipReason = evaluated.skipReason;
-		if (
-			evaluated.skipReason !== undefined ||
-			!evaluated.snapshot ||
-			!evaluated.workEpochKey ||
-			evaluated.angleIndex === undefined ||
-			evaluated.maxAngles === undefined ||
-			!evaluated.priorAngles
-		) {
-			return { started: false, skipReason: evaluated.skipReason };
-		}
+		this.scheduler.lastSkipReason = evaluated.skipReason;
+		if ("skipReason" in evaluated) return { started: false, skipReason: evaluated.skipReason };
 
-		const manager = this.deps.getSessionManager();
-		const branchGuard = manager.captureBranchContext();
-		const origin = captureWorkerReceiptOrigin(manager);
+		const { origin, isCurrent } = this.scheduler.captureSession();
 		const goal = this.deps.getGoalStateSnapshot();
 		const { snapshot, workEpochKey, angleIndex, maxAngles, priorAngles } = evaluated;
 		const anglePlan = resolveProactiveAnglePlan(angleIndex, maxAngles);
@@ -632,9 +632,8 @@ export class ActiveWorkProactivityController {
 		const payloadDigest = strictCanonicalDigest({ message, mode });
 		const deliveryId = `proactive-angle:${strictCanonicalDigest({ origin, workEpochKey, angleIndex })}`;
 
-		const runAbort = new AbortController();
-		const signal = AbortSignal.any([this.abortController.signal, runAbort.signal]);
-		this._isRunning = true;
+		const signal = AbortSignal.any([this.scheduler.signal]);
+		this.scheduler.running = true;
 		try {
 			await this.deps.deliverParentInput(
 				{
@@ -648,15 +647,7 @@ export class ActiveWorkProactivityController {
 				{
 					signal,
 					beforeOwnership: () => {
-						signal.throwIfAborted();
-						branchGuard();
-						if (
-							this._aborted ||
-							this.deps.isDisposed() ||
-							this.deps.getSessionManager() !== manager ||
-							this.deps.isForegroundBusy() ||
-							this.deps.hasPendingOwnerInput?.() === true
-						) {
+						if (!isCurrent(signal) || this.deps.hasPendingOwnerInput?.() === true) {
 							throw new Error("Active-work proactivity yielded before foreground ownership.");
 						}
 						const liveSnapshot = this.currentSnapshot();
@@ -672,7 +663,7 @@ export class ActiveWorkProactivityController {
 			);
 			return { started: true, workEpochKey, angleIndex };
 		} catch (error) {
-			if (signal.aborted || this._aborted || this.deps.isDisposed()) {
+			if (signal.aborted || this.scheduler.stopped) {
 				return { started: false, skipReason: "yielded" };
 			}
 			const reason = error instanceof Error ? error.message : String(error);
@@ -681,7 +672,7 @@ export class ActiveWorkProactivityController {
 			}
 			throw error;
 		} finally {
-			this._isRunning = false;
+			this.scheduler.running = false;
 		}
 	}
 }

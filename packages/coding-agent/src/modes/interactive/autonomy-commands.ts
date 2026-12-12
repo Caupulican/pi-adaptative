@@ -1,16 +1,5 @@
-/**
- * `/autonomy` and `/auto-learn` command bodies extracted from interactive-mode.
- *
- * These render the autonomy/auto-learn status blocks and dispatch the autonomy
- * sub-actions (mode presets, diagnostics, rollback, one-off fitness/research
- * lanes) through a narrow `AutonomyHost` seam. `applyAutonomyMode`,
- * `launchAutoLearn`, and the auto-learn getters stay host-side (shared with the
- * settings selector and AutoLearnController); interactive-mode keeps thin
- * delegating wrappers.
- */
+/** Interactive commands for autonomy, manual learning and review of learner proposals. */
 
-import type { Container, TUI } from "@caupulican/pi-tui";
-import { Spacer, Text } from "@caupulican/pi-tui";
 import { getAgentDir } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { formatAutonomyDiagnostics } from "../../core/autonomy/status.ts";
@@ -22,7 +11,6 @@ import {
 	reviewAgentsMdStewardship,
 } from "../../core/learning/agents-md-stewardship.ts";
 import type {
-	AutoLearnSettings,
 	AutonomyMode,
 	AutonomySettings,
 	ResolvedEdgeSettings,
@@ -31,8 +19,9 @@ import type {
 } from "../../core/settings/settings-schema.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
-import { AUTONOMY_MODES, type AutoLearnState } from "./auto-learn-controller.ts";
+import { AUTONOMY_MODES, type AutoLearnController } from "./auto-learn-controller.ts";
 import { presentModelFitnessOutcome } from "./model-fitness-presentation.ts";
+import { appendReport, type ReportRenderHost } from "./report-commands.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface AutonomyCommandsSettingsSource {
@@ -41,75 +30,39 @@ export interface AutonomyCommandsSettingsSource {
 	getEdgeSettings?(): ResolvedEdgeSettings;
 }
 
-export interface AutonomyHost {
+export interface AutonomyHost extends ReportRenderHost {
 	readonly session: AgentSession;
 	readonly settingsManager: AutonomyCommandsSettingsSource;
-	readonly chatContainer: Container;
-	readonly ui: TUI;
 	showStatus(message: string): void;
 	applyAutonomyMode(mode: AutonomyMode, scope?: SettingsScope): void;
-	launchAutoLearn(
-		reason: string,
-		force?: boolean,
-		options?: {
-			cooldownKind?: "auto" | "reflection";
-			promptKind?: "auto" | "reflection";
-			turnDigest?: string;
-			bypassReflectionCooldown?: boolean;
-		},
-	): string;
-	formatAutoLearnStatus(): string;
-	getEffectiveAutoLearnSettings(): Required<AutoLearnSettings>;
-	getPrunedAutoLearnState(): AutoLearnState;
-	getAutoLearnTenantKey(): string;
-	getAutoLearnDataDir(): string;
-	getAutoLearnTenantDataDir(): string;
-	exportSkillComparison?(runId: string, index: number): string;
-	describeSkillComparison?(runId: string, index: number): string;
-	reofferSkillComparison?(runId: string, index: number, studyId?: string): Promise<string>;
+	readonly autoLearn: Pick<
+		AutoLearnController,
+		| "launchManualAutoLearn"
+		| "formatAutoLearnStatus"
+		| "getEffectiveAutoLearnSettings"
+		| "getRunStatus"
+		| "getAutoLearnDataDir"
+		| "describeSkillComparison"
+		| "exportSkillComparison"
+		| "reofferSkillComparison"
+	>;
 }
 
-export function formatAutonomyStatus(
-	host: Pick<
-		AutonomyHost,
-		| "settingsManager"
-		| "getEffectiveAutoLearnSettings"
-		| "getPrunedAutoLearnState"
-		| "getAutoLearnTenantKey"
-		| "getAutoLearnDataDir"
-		| "getAutoLearnTenantDataDir"
-	>,
-): string {
+export function formatAutonomyStatus(host: Pick<AutonomyHost, "settingsManager" | "autoLearn">): string {
 	const words = interfaceText().autonomyCommands.autonomy;
 	const autonomy = host.settingsManager.getAutonomySettings();
-	const settings = host.getEffectiveAutoLearnSettings();
-	const autoLearnState = host.getPrunedAutoLearnState();
-	const tenant = host.getAutoLearnTenantKey();
-	const running = Object.entries(autoLearnState.runs ?? {}).filter(([, run]) => run.tenant === tenant);
-	const otherTenantRunning = Object.values(autoLearnState.runs ?? {}).filter((run) => run.tenant !== tenant).length;
+	const settings = host.autoLearn.getEffectiveAutoLearnSettings();
+	const { summary } = host.autoLearn.getRunStatus(settings);
 	const safety = autonomy.mode === "full" ? words.authorityFull : words.authorityGated;
-	const reflectionLine =
-		autonomy.mode === "full"
-			? words.reflectionRoot(settings.reflectionReview, settings.reflectionCooldownMinutes)
-			: words.reflectionTool(
-					settings.reflectionReview,
-					settings.reflectionMinToolCalls,
-					settings.reflectionCooldownMinutes,
-				);
 	return [
 		words.statusTitle,
 		words.mode(autonomy.mode, autonomy.mode === "full"),
 		words.goalLoopRounds(autonomy.maxStallTurns),
 		words.autoLearn(settings.enabled, settings.model, settings.applyHighConfidence),
-		words.longSession(settings.longSessionMessages, settings.longSessionContextPercent, settings.cooldownMinutes),
-		reflectionLine,
-		words.runningLearners(running.length, settings.maxConcurrentLearners),
-		words.otherProjectLearners(otherTenantRunning),
-		words.historyRetention,
+		summary,
 		words.learningAuthority(safety),
 		words.executionAuthority,
-		words.auditDir(host.getAutoLearnDataDir()),
-		words.artifactFolder(host.getAutoLearnTenantDataDir()),
+		words.auditDir(host.autoLearn.getAutoLearnDataDir()),
 		words.presets,
 	].join("\n");
 }
@@ -124,17 +77,11 @@ export function handleAutonomyCommand(host: AutonomyHost, text: string): void {
 		return;
 	}
 	if (action === "status") {
-		host.chatContainer.addChild(new Spacer(1));
-		host.chatContainer.addChild(new Text(formatAutonomyStatus(host), 1, 0));
-		host.ui.requestRender();
+		appendReport(host, formatAutonomyStatus(host));
 		return;
 	}
 	if (action === "diagnostics") {
-		host.chatContainer.addChild(new Spacer(1));
-		host.chatContainer.addChild(
-			new Text(formatAutonomyDiagnostics(host.session.getAutonomyDiagnosticSnapshot()), 1, 0),
-		);
-		host.ui.requestRender();
+		appendReport(host, formatAutonomyDiagnostics(host.session.getAutonomyDiagnosticSnapshot()));
 		return;
 	}
 	if (action.startsWith("rollback")) {
@@ -235,22 +182,17 @@ function handleAgentsMdStewardshipCommand(host: AutonomyHost, argsText: string):
 			host.showStatus("No pending AGENTS.md stewardship updates.");
 			return;
 		}
-		host.chatContainer.addChild(new Spacer(1));
-		host.chatContainer.addChild(new Text(formatAgentsMdStewardshipProposal(result.proposal), 1, 0));
-		host.ui.requestRender();
+		appendReport(host, formatAgentsMdStewardshipProposal(result.proposal));
 		return;
 	}
 	host.showStatus("Usage: /learn [review|apply <id>|reject <id>]");
 }
 
 export function handleAutoLearnCommand(host: AutonomyHost, text: string): void {
-	if (text === "/learn" || text.startsWith("/learn ")) {
-		handleAgentsMdStewardshipCommand(host, text.slice("/learn".length).trim());
-		return;
-	}
-	const action = text.slice("/auto-learn".length).trim() || "status";
-	if (action === "agents-md" || action.startsWith("agents-md ")) {
-		handleAgentsMdStewardshipCommand(host, action.slice("agents-md".length).trim());
+	const alias = text === "/learn" || text.startsWith("/learn ");
+	const action = alias ? text : text.slice("/auto-learn".length).trim() || "status";
+	if (alias || action === "agents-md" || action.startsWith("agents-md ")) {
+		handleAgentsMdStewardshipCommand(host, action.slice(alias ? "/learn".length : "agents-md".length));
 		return;
 	}
 	const match =
@@ -266,11 +208,11 @@ export function handleAutoLearnCommand(host: AutonomyHost, text: string): void {
 		}
 		try {
 			if (operation === "comparison") {
-				host.showStatus(host.describeSkillComparison?.(runId!, index) ?? "Comparison details are unavailable");
+				host.showStatus(host.autoLearn.describeSkillComparison(runId!, index));
 			} else if (operation === "export-comparison") {
-				host.showStatus(host.exportSkillComparison?.(runId!, index) ?? "Comparison export is unavailable");
+				host.showStatus(host.autoLearn.exportSkillComparison(runId!, index));
 			} else {
-				void host.reofferSkillComparison?.(runId!, index, studyId).then(
+				void host.autoLearn.reofferSkillComparison(runId!, index, studyId).then(
 					(message) => host.showStatus(message),
 					(error) => host.showStatus(String(error)),
 				);
@@ -281,13 +223,11 @@ export function handleAutoLearnCommand(host: AutonomyHost, text: string): void {
 		return;
 	}
 	if (action === "run" || action === "now" || action === "run-now") {
-		host.showStatus(host.launchAutoLearn("manual", true));
+		host.showStatus(host.autoLearn.launchManualAutoLearn());
 		return;
 	}
 	if (action === "status") {
-		host.chatContainer.addChild(new Spacer(1));
-		host.chatContainer.addChild(new Text(host.formatAutoLearnStatus(), 1, 0));
-		host.ui.requestRender();
+		appendReport(host, host.autoLearn.formatAutoLearnStatus());
 		return;
 	}
 	host.showStatus(interfaceText().autonomyCommands.autonomy.autoLearnUsage);

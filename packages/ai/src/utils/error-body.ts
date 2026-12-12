@@ -13,6 +13,8 @@
 // Anthropic / `@google/genai` happy path where the SDK already folded the body
 // into the message, so providers can preserve it without double-printing.
 
+import { asRecord, isNonNullObject, isRecord } from "./value-guards.ts";
+
 export const MAX_PROVIDER_ERROR_BODY_CHARS = 4000;
 /** Bounded depth for the `cause` chain behind a transport failure. */
 const MAX_CAUSE_DEPTH = 4;
@@ -28,7 +30,7 @@ export interface NormalizedProviderError {
 	messageCarriesBody: boolean;
 	/**
 	 * Delay the provider asked for before the next attempt, from `retry-after-ms` / `retry-after`
-	 * response headers or a structured `availability.retry_after` body field. Surfaced in the
+	 * response headers, structured availability or a 429 reset. Surfaced in the
 	 * formatted text as "retry after N seconds" so a classifier that only sees the message still
 	 * learns the true reset instead of guessing one.
 	 */
@@ -52,40 +54,59 @@ type SdkErrorShape = Error & {
 	headers?: unknown;
 };
 
-function headerValue(headers: unknown, name: string): string | undefined {
-	if (!headers) return undefined;
-	if (typeof (headers as { get?: unknown }).get === "function") {
-		const value = (headers as { get(name: string): string | null }).get(name);
-		return value ?? undefined;
-	}
-	if (typeof headers === "object") {
-		const entry = Object.entries(headers as Record<string, unknown>).find(([key]) => key.toLowerCase() === name);
-		return typeof entry?.[1] === "string" ? entry[1] : undefined;
-	}
-	return undefined;
+/** SDKs expose either Headers or a case-insensitive record, sometimes with array values. */
+export function getProviderHeader(headers: unknown, name: string): string | undefined {
+	if (!isRecord(headers)) return undefined;
+	const value =
+		typeof headers.get === "function"
+			? headers.get(name)
+			: Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
+	if (typeof value === "string") return value;
+	return Array.isArray(value) && value.every((item) => typeof item === "string") ? value.join(", ") : undefined;
 }
 
-/** Provider-requested delay from headers or a structured body, in milliseconds; undefined when none. */
-function extractRetryAfterMs(sdkError: SdkErrorShape, nowMs = Date.now()): number | undefined {
-	const retryAfterMs = headerValue(sdkError.headers, "retry-after-ms");
-	if (retryAfterMs !== undefined) {
-		const value = Number.parseFloat(retryAfterMs);
-		if (Number.isFinite(value) && value >= 0) return value;
+export function getStructuredAvailability(body: unknown): Record<string, unknown> | undefined {
+	if (!isRecord(body)) return undefined;
+	return asRecord(body.availability) ?? asRecord(asRecord(body.error)?.availability);
+}
+
+/** Codex uses whole numeric values. SDK clients also accept a numeric prefix. */
+export function getHeaderRetryDelayMs(
+	headers: unknown,
+	parseNumber = Number.parseFloat,
+	nowMs = Date.now(),
+): number | undefined {
+	const millis = getProviderHeader(headers, "retry-after-ms");
+	if (millis !== undefined) {
+		const value = parseNumber(millis);
+		if (Number.isFinite(value)) return Math.max(0, value);
 	}
-	const retryAfter = headerValue(sdkError.headers, "retry-after");
-	if (retryAfter !== undefined) {
-		const seconds = Number.parseFloat(retryAfter);
-		const delayMs = Number.isNaN(seconds) ? Date.parse(retryAfter) - nowMs : seconds * 1000;
-		if (Number.isFinite(delayMs) && delayMs >= 0) return delayMs;
+	const raw = getProviderHeader(headers, "retry-after");
+	if (!raw) return undefined;
+	const seconds = parseNumber(raw);
+	// Preserve overflow so the delay limit rejects it instead of selecting local backoff.
+	if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+	if (!Number.isNaN(seconds)) return undefined;
+	const delay = Date.parse(raw) - nowMs;
+	return Number.isFinite(delay) ? Math.max(0, delay) : undefined;
+}
+
+/** Error text and request scheduling must agree on the longest applicable provider delay. */
+export function getServerRetryDelayMs(
+	error: { headers?: unknown; error?: unknown; status?: unknown },
+	status = error.status,
+): number | undefined {
+	const now = Date.now();
+	let delay = getHeaderRetryDelayMs(error.headers, Number.parseFloat, now);
+	const seconds = getStructuredAvailability(error.error)?.retry_after;
+	if (typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0)
+		delay = Math.max(delay ?? 0, seconds * 1000);
+	// Only a 429 makes Claude's absolute usage reset a retry instruction.
+	if (status === 429) {
+		const reset = Number(getProviderHeader(error.headers, "anthropic-ratelimit-unified-reset")) * 1000 - now;
+		if (Number.isFinite(reset) && reset > 0) delay = Math.max(delay ?? 0, Math.ceil(reset));
 	}
-	const body = sdkError.error;
-	if (body && typeof body === "object") {
-		const record = body as { availability?: unknown; error?: { availability?: unknown } };
-		const availability = (record.availability ?? record.error?.availability) as { retry_after?: unknown } | undefined;
-		const seconds = availability?.retry_after;
-		if (typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
-	}
-	return undefined;
+	return delay;
 }
 
 export function normalizeProviderError(error: unknown): NormalizedProviderError {
@@ -98,7 +119,7 @@ export function normalizeProviderError(error: unknown): NormalizedProviderError 
 	const body = extractBody(sdkError);
 	const messageCarriesBody = body === undefined || error.message.includes(body);
 	const cause = status === undefined ? extractCauseChain(error) : undefined;
-	const retryAfterMs = extractRetryAfterMs(sdkError);
+	const retryAfterMs = getServerRetryDelayMs(sdkError, status);
 
 	return {
 		status,
@@ -117,14 +138,14 @@ export function normalizeProviderError(error: unknown): NormalizedProviderError 
 function extractCauseChain(error: Error): string | undefined {
 	const steps: string[] = [];
 	const seen = new Set<string>([error.message.trim()]);
-	let current: unknown = (error as { cause?: unknown }).cause;
+	let current = error.cause;
 	for (let depth = 0; depth < MAX_CAUSE_DEPTH && current !== undefined && current !== null; depth++) {
 		const step = describeCause(current);
 		if (step && !seen.has(step)) {
 			steps.push(step);
 			seen.add(step);
 		}
-		current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
+		current = isNonNullObject(current) ? current.cause : undefined;
 	}
 	return steps.length > 0 ? steps.join(" → ") : undefined;
 }
@@ -137,9 +158,8 @@ function describeCause(cause: unknown): string | undefined {
 		return text ? truncateErrorText(text, 200) : undefined;
 	}
 	if (typeof cause === "string") return cause.trim() ? truncateErrorText(cause.trim(), 200) : undefined;
-	if (typeof cause === "object") {
-		const code = (cause as { code?: unknown }).code;
-		const message = (cause as { message?: unknown }).message;
+	if (isNonNullObject(cause)) {
+		const { code, message } = cause;
 		const parts = [typeof code === "string" ? code : "", typeof message === "string" ? message : ""].filter(Boolean);
 		return parts.length ? truncateErrorText(parts.join(" "), 200) : undefined;
 	}
@@ -185,11 +205,11 @@ function pickBodyText(error: SdkErrorShape): string | undefined {
 }
 
 function isReadableStreamLike(value: unknown): boolean {
-	return typeof value === "object" && value !== null && "pipe" in value && typeof value.pipe === "function";
+	return isNonNullObject(value) && "pipe" in value && typeof value.pipe === "function";
 }
 
 function isNonEmptyObject(value: unknown): boolean {
-	return typeof value === "object" && value !== null && Object.keys(value).length > 0;
+	return isNonNullObject(value) && Object.keys(value).length > 0;
 }
 
 /**

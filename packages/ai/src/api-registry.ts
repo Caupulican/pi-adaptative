@@ -1,25 +1,8 @@
-import type {
-	Api,
-	AssistantMessageEventStream,
-	Context,
-	Model,
-	SimpleStreamOptions,
-	StreamFunction,
-	StreamOptions,
-} from "./types.ts";
-import { SourceRegistry } from "./utils/source-registry.ts";
+import type { Api, SimpleStreamOptions, StreamFunction, StreamOptions } from "./types.ts";
+import { guardProviderApi, SourceRegistry } from "./utils/source-registry.ts";
 
-export type ApiStreamFunction = (
-	model: Model<Api>,
-	context: Context,
-	options?: StreamOptions,
-) => AssistantMessageEventStream;
-
-export type ApiStreamSimpleFunction = (
-	model: Model<Api>,
-	context: Context,
-	options?: SimpleStreamOptions,
-) => AssistantMessageEventStream;
+export type ApiStreamFunction = StreamFunction;
+export type ApiStreamSimpleFunction = StreamFunction<Api, SimpleStreamOptions>;
 
 export interface ApiProvider<TApi extends Api = Api, TOptions extends StreamOptions = StreamOptions> {
 	api: TApi;
@@ -27,45 +10,15 @@ export interface ApiProvider<TApi extends Api = Api, TOptions extends StreamOpti
 	streamSimple: StreamFunction<TApi, SimpleStreamOptions>;
 }
 
-interface ApiProviderInternal {
-	api: Api;
-	stream: ApiStreamFunction;
-	streamSimple: ApiStreamSimpleFunction;
-}
-
-const apiProviderRegistry = new SourceRegistry<ApiProviderInternal>();
+const apiProviderRegistry = new SourceRegistry<ApiProvider>();
 
 function wrapProvider<TApi extends Api, TOptions extends StreamOptions>(
 	provider: ApiProvider<TApi, TOptions>,
-): ApiProviderInternal {
+): ApiProvider {
 	return {
 		api: provider.api,
-		stream: wrapStream(provider.api, provider.stream),
-		streamSimple: wrapStreamSimple(provider.api, provider.streamSimple),
-	};
-}
-
-function wrapStream<TApi extends Api, TOptions extends StreamOptions>(
-	api: TApi,
-	stream: StreamFunction<TApi, TOptions>,
-): ApiStreamFunction {
-	return (model, context, options) => {
-		if (model.api !== api) {
-			throw new Error(`Mismatched api: ${model.api} expected ${api}`);
-		}
-		return stream(model as Model<TApi>, context, options as TOptions);
-	};
-}
-
-function wrapStreamSimple<TApi extends Api>(
-	api: TApi,
-	streamSimple: StreamFunction<TApi, SimpleStreamOptions>,
-): ApiStreamSimpleFunction {
-	return (model, context, options) => {
-		if (model.api !== api) {
-			throw new Error(`Mismatched api: ${model.api} expected ${api}`);
-		}
-		return streamSimple(model as Model<TApi>, context, options);
+		stream: guardProviderApi(provider.api, provider.stream) as ApiStreamFunction,
+		streamSimple: guardProviderApi(provider.api, provider.streamSimple) as ApiStreamSimpleFunction,
 	};
 }
 
@@ -83,11 +36,11 @@ export function registerBaseApiProvider<TApi extends Api, TOptions extends Strea
 	apiProviderRegistry.setBase(provider.api, wrapProvider(provider));
 }
 
-export function getApiProvider(api: Api): ApiProviderInternal | undefined {
+export function getApiProvider(api: Api): ApiProvider | undefined {
 	return apiProviderRegistry.get(api);
 }
 
-export function getApiProviders(): ApiProviderInternal[] {
+export function getApiProviders(): ApiProvider[] {
 	return apiProviderRegistry.values();
 }
 

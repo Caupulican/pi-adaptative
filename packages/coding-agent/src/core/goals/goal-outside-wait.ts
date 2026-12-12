@@ -9,20 +9,18 @@
  * (`GoalWatchFacts.waitsOutside`), so the continuation decision stays synchronous. Nothing is written to the goal's state. With System One off or out, only bound watches count.
  */
 
-import { createHash } from "node:crypto";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { ACCEPT_ABSENCE_AT, ACCEPT_AT, noulProbability } from "../system-one/answer-acceptance.ts";
+import { evidencedAnswer, noulProbability } from "../system-one/answer-acceptance.ts";
 import type { OperationEffectEngine, OperationEvaluation } from "../system-one/operation-classifier.ts";
 import { noteDecisionTrace } from "../system-one/semantic-evaluation-ledger.ts";
 import type { RequirementWaitAnswer, SessionRequirementJudgment } from "../watches/session-watch-ledger.ts";
 import { requirementKey } from "./goal-acceptance.ts";
+import { evaluateGoalJudgment } from "./goal-judgment.ts";
 import { type GoalState, isGoalExecutionActive, type Requirement } from "./goal-state.ts";
 import { currentGoalRequirements } from "./requirement-proof.ts";
-
-/** How long one judgment may take before it counts as an outage; it runs off the turn, so it delays no one. */
-const GOAL_OUTSIDE_WAIT_TIMEOUT_MS = 10_000;
 
 export const GOAL_OUTSIDE_WAIT_PROGRAM = {
 	schema_version: "2.0",
@@ -71,9 +69,7 @@ export interface GoalOutsideWaitPorts {
 
 /** One requirement's question, keyed by its goal, its id and its text: changed words are a new question. */
 function questionKey(goalId: string, requirement: Requirement): string {
-	return createHash("sha256")
-		.update(JSON.stringify([goalId, requirementKey(requirement)]))
-		.digest("hex");
+	return sha256Json([goalId, requirementKey(requirement)]);
 }
 
 export class GoalOutsideWait {
@@ -162,28 +158,23 @@ export class GoalOutsideWait {
 	}
 
 	private async judge(engine: OperationEffectEngine, requirement: Requirement): Promise<GoalOutsideWaitExit> {
-		const evaluation: OperationEvaluation = await engine.evaluate(
+		const evaluation: OperationEvaluation = await evaluateGoalJudgment(
+			engine,
 			GOAL_OUTSIDE_WAIT_PROGRAM,
 			{
 				requirement: wrapUntrustedText(requirement.text, "goal-requirement", {
-					nonce: createHash("sha256").update(requirement.text).digest("hex").slice(0, 32),
+					nonce: sha256Hex(requirement.text).slice(0, 32),
 				}),
 			},
 			{
 				consequence: "low",
-				signal: AbortSignal.any([this.closing.signal, AbortSignal.timeout(GOAL_OUTSIDE_WAIT_TIMEOUT_MS)]),
+				signal: this.closing.signal,
 				occupancy: "background",
 			},
 		);
 		const waits = noulProbability(evaluation.answers?.waits_on_outside_state);
 		const sufficient = noulProbability(evaluation.answers?.requirement_evidence_sufficient);
-		// Ordered exits: only a sufficiently evidenced, established "yes" counts; every other case leaves the goal as it was.
-		let exit: GoalOutsideWaitExit;
-		if (waits === undefined || sufficient === undefined) exit = "unasked";
-		else if (sufficient < ACCEPT_AT) exit = "evidence_insufficient";
-		else if (waits >= ACCEPT_AT) exit = "waits_outside";
-		else if (waits <= ACCEPT_ABSENCE_AT) exit = "within_session";
-		else exit = "open";
+		const exit = evidencedAnswer(waits, sufficient, "waits_outside", "within_session");
 		harnessLog.info("goal-outside-wait", "a goal requirement was judged for an outside wait", () => ({
 			exit,
 			waitsOnOutsideState: waits ?? null,

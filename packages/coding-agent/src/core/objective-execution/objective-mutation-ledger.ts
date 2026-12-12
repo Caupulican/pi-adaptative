@@ -5,9 +5,11 @@
  * Isolated per-objective worktrees are the future mode that could attribute shell edits.
  * This ledger does not infer that mode: shell mutation stays unattributed.
  */
-import { createHash } from "node:crypto";
+
 import { readFileSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, resolve } from "node:path";
+import { relativePathInside } from "../../kernel/utils/paths.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
 export interface OwnedPathDigest {
 	readonly path: string;
@@ -18,14 +20,12 @@ export type DeliveryOwnershipBlock = "shell_mutation_unattributed" | "ownership_
 
 export function normalizeRepoRelativePath(repoRoot: string, filePath: string): string | undefined {
 	const absolute = isAbsolute(filePath) ? resolve(filePath) : resolve(repoRoot, filePath);
-	const repoRelative = relative(resolve(repoRoot), absolute);
-	if (!repoRelative || repoRelative.startsWith("..") || isAbsolute(repoRelative)) return undefined;
-	return repoRelative.split(sep).join("/");
+	return relativePathInside(repoRoot, absolute) || undefined;
 }
 
 export function hashFileContents(absolutePath: string): string | undefined {
 	try {
-		return createHash("sha256").update(readFileSync(absolutePath)).digest("hex");
+		return sha256Hex(readFileSync(absolutePath));
 	} catch {
 		return undefined;
 	}

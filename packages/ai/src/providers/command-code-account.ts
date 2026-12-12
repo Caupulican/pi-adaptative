@@ -3,8 +3,15 @@
  * proactive subscription-allowance checks.
  */
 
+import { createOAuthRequestSignal } from "../utils/oauth/request-signal.ts";
 import { isRecord } from "../utils/value-guards.ts";
-import { MAX_ACCOUNT_RESPONSE_BYTES, readBoundedResponseText, requestBoundedAccountJson } from "./account-request.ts";
+import {
+	AccountRequestError,
+	isAccountHeaderValue,
+	MAX_ACCOUNT_RESPONSE_BYTES,
+	readBoundedResponseText,
+	requestBoundedAccountJson,
+} from "./account-request.ts";
 import { COMMAND_CODE_BASE_URL, COMMAND_CODE_CLIENT_VERSION } from "./command-code-request.ts";
 
 export const DEFAULT_COMMAND_CODE_ACCOUNT_BASE_URL = COMMAND_CODE_BASE_URL;
@@ -13,16 +20,8 @@ const MAX_AMOUNT = 1e12;
 const MAX_STRING_CHARS = 256;
 const MAX_ORG_LIMITS = 64;
 
-export class CommandCodeAccountError extends Error {
-	readonly status?: number;
-	readonly retryAfterMs?: number;
-
-	constructor(message: string, status?: number, retryAfterMs?: number) {
-		super(message);
-		this.name = "CommandCodeAccountError";
-		this.status = status;
-		this.retryAfterMs = retryAfterMs;
-	}
+export class CommandCodeAccountError extends AccountRequestError {
+	override name = "CommandCodeAccountError";
 }
 
 export interface CommandCodeAccountRequestOptions {
@@ -259,13 +258,13 @@ export async function validateCommandCodeApiKey(
 			},
 			signal: options?.signal,
 		});
-		if (response.status === 401) {
-			await response.body?.cancel().catch(() => {});
-			return { valid: false, error: "invalid_key", status: response.status };
-		}
 		if (!response.ok) {
 			await response.body?.cancel().catch(() => {});
-			return { valid: false, error: "server_error", status: response.status };
+			return {
+				valid: false,
+				error: response.status === 401 ? "invalid_key" : "server_error",
+				status: response.status,
+			};
 		}
 		const body = await readBoundedResponseText(response, MAX_ACCOUNT_RESPONSE_BYTES);
 		if (body === undefined) {
@@ -395,9 +394,8 @@ function parseBillingCredits(json: unknown): CommandCodeBillingCredits | undefin
 }
 
 function parseSubscription(json: unknown): CommandCodeSubscription | undefined {
-	if (!isRecord(json) || json.success === false) return undefined;
-	const data = isRecord(json.data) ? json.data : undefined;
-	if (!data) return undefined;
+	if (!isRecord(json) || json.success === false || !isRecord(json.data)) return undefined;
+	const { data } = json;
 	const planId = cleanString(data.planId, 64);
 	const status = cleanString(data.status, 32);
 	const currentPeriodStart = parseIsoTimestamp(data.currentPeriodStart);
@@ -412,8 +410,8 @@ function parseSubscription(json: unknown): CommandCodeSubscription | undefined {
 }
 
 function parseUsageSummary(json: unknown): CommandCodeUsageSummary | undefined {
-	const root = isRecord(json) ? (json.totalCost === undefined && isRecord(json.data) ? json.data : json) : undefined;
-	if (!root) return undefined;
+	if (!isRecord(json)) return undefined;
+	const root = json.totalCost === undefined && isRecord(json.data) ? json.data : json;
 	const totalCost = nonNegativeAmount(root.totalCost);
 	const rawCount = nonNegativeAmount(root.totalCount);
 	const totalCount = rawCount !== undefined ? Math.round(rawCount) : undefined;
@@ -431,13 +429,11 @@ export async function fetchCommandCodeAccountUsage(
 	options?: CommandCodeAccountRequestOptions,
 ): Promise<CommandCodeAccountUsage> {
 	options?.signal?.throwIfAborted();
-	if (!apiKey || apiKey.length > 64 * 1024 || /[^\x21-\x7e]/.test(apiKey)) {
+	if (!isAccountHeaderValue(apiKey)) {
 		throw new CommandCodeAccountError("Command Code API key is not a valid header value.");
 	}
 	const base = resolveBaseUrl(options?.baseUrl);
-	const signal = options?.signal
-		? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)])
-		: AbortSignal.timeout(30_000);
+	const signal = createOAuthRequestSignal(options?.signal);
 
 	const getJson = (route: string, params?: Record<string, string | undefined>) =>
 		requestBoundedAccountJson({
@@ -447,7 +443,7 @@ export async function fetchCommandCodeAccountUsage(
 			signal,
 			fetch: options?.fetch,
 			label: "Command Code account",
-			createError: (message, status, retryAfterMs) => new CommandCodeAccountError(message, status, retryAfterMs),
+			errorType: CommandCodeAccountError,
 		});
 
 	const whoamiJson = await getJson("/v1/whoami", { limits: "1" });

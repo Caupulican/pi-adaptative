@@ -4,7 +4,7 @@
  * Implements idempotent, backup-preserving dry-run and apply migration.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { SystemOneController } from "../system-one/controller.ts";
@@ -45,7 +45,7 @@ export function computeGoalStateDigest(state: GoalState): string {
 		requirements: state.requirements?.map((r) => ({ id: r.id, desc: r.text, status: r.status })),
 		evidence: state.evidence?.map((e) => ({ id: e.id, kind: e.kind, summary: e.summary })),
 	};
-	return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+	return sha256Json(canonical);
 }
 
 /**

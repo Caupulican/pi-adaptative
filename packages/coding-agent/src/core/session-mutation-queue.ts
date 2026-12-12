@@ -10,68 +10,38 @@ export interface SessionMutationQueueTarget {
 	queueMutation?<T>(commit: () => T): Promise<T>;
 }
 
-function getQueueMutation(
-	sessionManager: SessionMutationQueueTarget | object,
-): SessionMutationQueueTarget["queueMutation"] | undefined {
-	return "queueMutation" in sessionManager && typeof sessionManager.queueMutation === "function"
-		? (sessionManager.queueMutation as SessionMutationQueueTarget["queueMutation"])
-		: undefined;
-}
-
-/**
- * Run a synchronous session mutation immediately when the session write fence is idle, or queue it
- * onto `sessionManager.queueMutation` when `SessionMutationBusyError` (`PI_SESSION_WRITE_BUSY`)
- * is raised so background appends finish in order without dropping or crashing the caller.
- */
-export function runOrQueueSessionMutation<T>(
-	sessionManager: SessionMutationQueueTarget | object,
-	operation: () => T,
-	onQueuedError?: (error: unknown) => void,
-): T | undefined {
+// Only a synchronous busy fence can defer a mutation. Every other failure belongs to the caller.
+function commit<T, Q>(target: object, operation: () => T, queued: (pending: Promise<T>) => Q): T | Q {
 	try {
 		return operation();
 	} catch (error) {
-		const queueMutation = getQueueMutation(sessionManager);
-		if (!(error instanceof SessionMutationBusyError) || !queueMutation) {
-			throw error;
-		}
-		void queueMutation.call(sessionManager, operation).catch((queuedError: unknown) => {
-			if (onQueuedError) {
-				onQueuedError(queuedError);
-				return;
-			}
-			harnessLog.warn("session", "queued session mutation failed after busy fence", () => ({
-				reason: queuedError instanceof Error ? queuedError.message : String(queuedError),
-			}));
-		});
-		return undefined;
+		if (!(error instanceof SessionMutationBusyError)) throw error;
+		const manager = target as SessionMutationQueueTarget;
+		if (typeof manager.queueMutation !== "function") throw error;
+		return queued(manager.queueMutation(operation));
 	}
 }
 
-/**
- * Await a session mutation, running it inline when the fence is idle and falling back to
- * `sessionManager.queueMutation` if a background worker commit is in progress.
- */
-export async function awaitSessionMutation<T>(
-	sessionManager: SessionMutationQueueTarget | object,
-	operation: () => T,
-): Promise<T> {
-	try {
-		return operation();
-	} catch (error) {
-		const queueMutation = getQueueMutation(sessionManager);
-		if (!(error instanceof SessionMutationBusyError) || !queueMutation) {
-			throw error;
-		}
-		return queueMutation.call(sessionManager, operation) as Promise<T>;
-	}
+export async function awaitSessionMutation<T>(sessionManager: object, operation: () => T): Promise<T> {
+	return commit(sessionManager, operation, (pending) => pending);
 }
 
-/** Run `appendCustomEntry` or queue it on the session mutation fence when background writes are busy. */
-export function runOrQueueCustomEntry(
-	sessionManager: SessionMutationQueueTarget & { appendCustomEntry(customType: string, data?: unknown): string },
+/** Return the immediate entry ID. Deferred writes report failures through the session log. */
+export function runOrQueueCustomEntry<T>(
+	sessionManager: { appendCustomEntry(customType: string, data?: unknown): T },
 	customType: string,
 	data?: unknown,
-): string | undefined {
-	return runOrQueueSessionMutation(sessionManager, () => sessionManager.appendCustomEntry(customType, data));
+): T | undefined {
+	return commit(
+		sessionManager,
+		() => sessionManager.appendCustomEntry(customType, data),
+		(pending) => {
+			void pending.catch((error) =>
+				harnessLog.warn("session", "queued session mutation failed after busy fence", () => ({
+					reason: error instanceof Error ? error.message : String(error),
+				})),
+			);
+			return undefined;
+		},
+	);
 }

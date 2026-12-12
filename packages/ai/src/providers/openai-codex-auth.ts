@@ -1,3 +1,6 @@
+import { isNonNullObject, isRecord } from "../utils/value-guards.ts";
+import { isAccountHeaderValue } from "./account-request.ts";
+
 const OPENAI_CODEX_JWT_CLAIM_PATH = "https://api.openai.com/auth" as const;
 
 export const DEFAULT_OPENAI_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
@@ -21,7 +24,7 @@ function decodeJwtPayload(token: string): OpenAICodexJwtPayload | undefined {
 			.replace(/_/g, "/")
 			.padEnd(Math.ceil(encoded.length / 4) * 4, "=");
 		const decoded = JSON.parse(atob(base64)) as unknown;
-		return typeof decoded === "object" && decoded !== null ? (decoded as OpenAICodexJwtPayload) : undefined;
+		return isNonNullObject(decoded) ? decoded : undefined;
 	} catch {
 		return undefined;
 	}
@@ -46,8 +49,8 @@ export function getOpenAICodexFedrampClaim(idToken: string): boolean | undefined
 	if (!payload) return undefined;
 	const auth: unknown = payload[OPENAI_CODEX_JWT_CLAIM_PATH];
 	if (auth === undefined || auth === null) return false;
-	if (typeof auth !== "object" || Array.isArray(auth)) return undefined;
-	const fedramp = (auth as { chatgpt_account_is_fedramp?: unknown }).chatgpt_account_is_fedramp;
+	if (!isRecord(auth)) return undefined;
+	const fedramp = auth.chatgpt_account_is_fedramp;
 	if (fedramp === undefined) return false;
 	return typeof fedramp === "boolean" ? fedramp : undefined;
 }
@@ -68,11 +71,11 @@ export function buildOpenAICodexHeaders(options: {
 }): Headers {
 	// Headers constructors include invalid values in thrown errors. Validate credential fields
 	// first so callers can safely report failures without accidentally logging bearer material.
-	if (!options.token || options.token.length > 64 * 1024 || /[^\x21-\x7e]/.test(options.token)) {
+	if (!isAccountHeaderValue(options.token)) {
 		throw new Error("Invalid ChatGPT OAuth access token.");
 	}
 	const accountId = options.accountId ?? requireOpenAICodexAccountId(options.token);
-	if (!accountId || accountId.length > 1024 || /[^\x21-\x7e]/.test(accountId)) {
+	if (!isAccountHeaderValue(accountId, 1024)) {
 		throw new Error("Invalid ChatGPT account identifier.");
 	}
 	const headers = new Headers(options.initial);

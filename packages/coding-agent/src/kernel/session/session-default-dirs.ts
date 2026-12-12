@@ -5,34 +5,31 @@
 import { join } from "node:path";
 import { resolvePath } from "../utils/paths.ts";
 
+export function getDefaultSessionDir(cwd: string, agentDir: string): string {
+	return getDefaultSessionDirCandidates(cwd, agentDir)[0];
+}
+
+export function sessionCwdMatches(cwd: string | undefined, resolvedCwd: string): boolean {
+	return cwd !== undefined && cwd !== "" && resolvePath(cwd) === resolvedCwd;
+}
+
 /**
- * Compute the default session directory for a cwd without creating it.
- * Encodes cwd into a safe directory name under ~/.pi/agent/sessions/; persistence creates the
- * parent only when the first durable entry is written.
+ * Migration uses the path as recorded, even if another host wrote it.
+ * @deprecated Use getDefaultSessionDir for new sessions. Remove when root transcripts and old namespaces are retired.
  */
-function getEncodedSessionDirName(cwd: string): string {
-	return `--${encodeURIComponent(resolvePath(cwd))}--`;
-}
-
-function getLegacySessionDirPath(cwd: string, agentDir: string): string {
-	const resolvedCwd = resolvePath(cwd);
-	const resolvedAgentDir = resolvePath(agentDir);
-	const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-	return join(resolvedAgentDir, "sessions", safePath);
-}
-
-function getDefaultSessionDirPath(cwd: string, agentDir: string): string {
-	const resolvedAgentDir = resolvePath(agentDir);
-	return join(resolvedAgentDir, "sessions", getEncodedSessionDirName(cwd));
+export function legacySessionDirName(cwd: string): string {
+	return `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
 /** Current default session directory first, then the legacy-encoded one when it differs. */
-export function getDefaultSessionDirCandidates(cwd: string, agentDir: string): string[] {
-	const current = getDefaultSessionDirPath(cwd, agentDir);
-	const legacy = getLegacySessionDirPath(cwd, agentDir);
-	return current === legacy ? [current] : [current, legacy];
+export function getDefaultSessionDirCandidates(cwd: string, agentDir: string): [string, ...string[]] {
+	return projectSessionDirs(cwd, join(resolvePath(agentDir), "sessions"));
 }
 
-export function getDefaultSessionDir(cwd: string, agentDir: string): string {
-	return getDefaultSessionDirPath(cwd, agentDir);
+/** A caller with an explicit sessions root must keep both project namespaces inside that root. */
+export function projectSessionDirs(cwd: string, sessionsBase: string): [string, ...string[]] {
+	const project = resolvePath(cwd);
+	const current = join(sessionsBase, `--${encodeURIComponent(project)}--`);
+	const previous = join(sessionsBase, legacySessionDirName(project));
+	return current === previous ? [current] : [current, previous];
 }

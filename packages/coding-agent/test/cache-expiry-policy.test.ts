@@ -253,11 +253,19 @@ it("migrates legacy rows as unknown and resumes the exact session/lane/account p
 		prefixIntact: true,
 		cachePolicy: policy({ accountScope: "account-b", capturedAt: 12000 }),
 	});
-	expect(same).toMatchObject({ gapMs: 1000, retained: 1, measuredCachePolicy: { accountScope: "account-b" } });
+	expect(same).toMatchObject({
+		observedAt: 13000,
+		gapMs: 1000,
+		retained: 1,
+		measuredCachePolicy: { accountScope: "account-b" },
+	});
 	if (!same) throw Error("Missing observation");
 	reopened.recordCacheObservation({ ...same, sessionId: "owner", cwd: dir });
 	const knowledge = new CacheKnowledge(() => reopened, settings);
-	const previous = knowledge.lastResponse("owner", lane);
+	const { previous, retained } = knowledge.currentRetention("owner", lane, 14000);
+	expect(previous?.cachePolicy?.accountScope).toBe("account-b");
+	expect(retained?.retained).toBe(1);
+	expect(knowledge.currentRetention("owner/worker:1", lane, 14000).previous).toBeUndefined();
 	expect(knowledge.retainedAfter(lane, 600000, 14000, previous)?.retained).toBe(1);
 	expect(knowledge.retainedAfter("different-lane", 600000, 14000, previous)).toBeUndefined();
 	for (const changed of [
@@ -285,6 +293,19 @@ it("migrates legacy rows as unknown and resumes the exact session/lane/account p
 	expect(reopened.measuredCacheObservationsForProvider(`${model.provider}-peer`, 0)).toHaveLength(1);
 	expect(reopened.measuredCacheObservationsForProvider(model.provider, same.observedAt + 1)).toHaveLength(0);
 	expect(reopened.recentCacheObservations(lane, 10).some((entry) => entry.sessionId === "legacy")).toBe(true);
+});
+
+it("attributes worker measurements and keeps unbounded ledger lookbacks independent of session", () => {
+	const ledger = storeAt(":memory:");
+	for (const [sessionId, observedAt, prefixTokens] of [
+		["root", 10, 100],
+		["root/worker:1", 20, 201],
+	] as const)
+		ledger.recordWorkerPrefix({ sessionId, lane, observedAt, prefixTokens });
+	expect(ledger.sessionAttribution("root/worker:1")?.role).toBe("worker");
+	expect(ledger.medianWorkerPrefixTokens(-Infinity)).toBe(151);
+	expect(ledger.medianWorkerPrefixTokens(20)).toBe(201);
+	expect(ledger.medianWorkerPrefixTokens(21)).toBeUndefined();
 });
 
 it("does not reclassify legacy or differently scoped hit observations using the current policy", () => {

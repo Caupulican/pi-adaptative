@@ -746,7 +746,8 @@ export const ORCHESTRATION_EVENT_TYPES = [
 ] as const;
 
 export type OrchestrationEventType = (typeof ORCHESTRATION_EVENT_TYPES)[number];
-export type OrchestrationActorKind = "human" | "kernel" | "runtime" | "policy" | "router" | "worker";
+export const ORCHESTRATION_ACTORS = ["human", "kernel", "runtime", "policy", "router", "worker"] as const;
+export type OrchestrationActorKind = (typeof ORCHESTRATION_ACTORS)[number];
 
 export interface OrchestrationEvent {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
@@ -810,7 +811,7 @@ export function isOrchestrationEvent(value: unknown): value is OrchestrationEven
 		isNonEmptyString(value.eventId) &&
 		includesString(ORCHESTRATION_EVENT_TYPES, value.type) &&
 		isNonEmptyString(value.aggregateId) &&
-		includesString(["human", "kernel", "runtime", "policy", "router", "worker"] as const, value.actor) &&
+		includesString(ORCHESTRATION_ACTORS, value.actor) &&
 		isNonEmptyString(value.occurredAt) &&
 		(value.correlationId === undefined || isNonEmptyString(value.correlationId)) &&
 		(value.causationId === undefined || isNonEmptyString(value.causationId)) &&

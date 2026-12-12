@@ -1,6 +1,7 @@
+import { isRequestSpendRefusal } from "../cost/request-spend-budget.ts";
 import type { SystemOneReceipt } from "../review/system-one-review-port.ts";
 import { semanticFailureReceipts } from "../review/system-one-review-port.ts";
-import { DecisionActionPolicy } from "./action-policy.ts";
+import { DecisionActionPolicy, type DecisionPolicyDisposition } from "./action-policy.ts";
 import { supportsProgram } from "./capabilities.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "./engine.ts";
 import type { DecisionEvaluation } from "./evaluation.ts";
@@ -28,17 +29,15 @@ export class DecisionEngineRouter {
 	}
 
 	select(program: DecisionProgram, consequence: Consequence = "medium"): SemanticDecisionEngine | undefined {
-		const candidates = this.engines.filter(
-			(engine) => supportsProgram(engine.capabilities(), program) && this.policy.allowed(engine, consequence),
-		);
+		return this.rankedCandidates(program, consequence)[0];
+	}
 
-		if (candidates.length === 0) {
-			return undefined;
-		}
-
-		return candidates
-			.slice()
-			.sort((a, b) => this.policy.score(b, consequence) - this.policy.score(a, consequence))[0];
+	private rankedCandidates(program: DecisionProgram, consequence: Consequence): SemanticDecisionEngine[] {
+		return this.engines
+			.filter(
+				(engine) => supportsProgram(engine.capabilities(), program) && this.policy.allowed(engine, consequence),
+			)
+			.sort((a, b) => this.policy.score(b, consequence) - this.policy.score(a, consequence));
 	}
 
 	async evaluateOrFallback(
@@ -48,11 +47,7 @@ export class DecisionEngineRouter {
 		observeDiscarded?: (response: { receipts: readonly SystemOneReceipt[] }) => void,
 	): Promise<DecisionEvaluation> {
 		const consequence = options?.consequence ?? "medium";
-		const candidates = this.engines
-			.filter(
-				(engine) => supportsProgram(engine.capabilities(), program) && this.policy.allowed(engine, consequence),
-			)
-			.sort((a, b) => this.policy.score(b, consequence) - this.policy.score(a, consequence));
+		const candidates = this.rankedCandidates(program, consequence);
 
 		if (candidates.length === 0) {
 			throw new Error(
@@ -64,32 +59,36 @@ export class DecisionEngineRouter {
 		let lastEvaluation: DecisionEvaluation | undefined;
 		const fallbackChain: string[] = [];
 
+		const requiredDecisionIds = program.decisions.map((decision) => decision.id);
+		const audited = (
+			evaluation: DecisionEvaluation,
+			engineId: string,
+			policyDisposition: DecisionPolicyDisposition | "fallback_exhausted",
+		): DecisionEvaluation => ({
+			...evaluation,
+			audit: {
+				...evaluation.audit,
+				engineId,
+				model: evaluation.engine.model,
+				programId: program.id,
+				programVersion: program.version,
+				confidenceProvenance: evaluation.engine.confidence_provenance,
+				consequence,
+				fallbackChain,
+				policyDisposition,
+			},
+		});
+
 		for (const engine of candidates) {
 			fallbackChain.push(engine.id);
 			try {
 				const evaluation = await engine.evaluate(program, state, options);
 				lastEvaluation = evaluation;
 
-				const policyResult = this.actionPolicy.evaluate(evaluation, {
-					consequence,
-					requiredDecisionIds: program.decisions.map((d) => d.id),
-				});
+				const policyResult = this.actionPolicy.evaluate(evaluation, { consequence, requiredDecisionIds });
 
 				if (policyResult.disposition === "accept" || policyResult.disposition === "gather_more") {
-					return {
-						...evaluation,
-						audit: {
-							...evaluation.audit,
-							engineId: engine.id,
-							model: evaluation.engine.model,
-							programId: program.id,
-							programVersion: program.version,
-							confidenceProvenance: evaluation.engine.confidence_provenance,
-							consequence,
-							fallbackChain,
-							policyDisposition: policyResult.disposition,
-						},
-					};
+					return audited(evaluation, engine.id, policyResult.disposition);
 				}
 
 				if (evaluation.audit?.receipts?.length) observeDiscarded?.({ receipts: evaluation.audit.receipts });
@@ -105,25 +104,7 @@ export class DecisionEngineRouter {
 			}
 		}
 
-		if (lastEvaluation) {
-			return {
-				...lastEvaluation,
-				audit: {
-					...lastEvaluation.audit,
-					engineId: lastEvaluation.engine.id,
-					model: lastEvaluation.engine.model,
-					programId: program.id,
-					programVersion: program.version,
-					confidenceProvenance: lastEvaluation.engine.confidence_provenance,
-					consequence,
-					fallbackChain,
-					policyDisposition: "fallback_exhausted",
-				},
-			};
-		}
-
+		if (lastEvaluation) return audited(lastEvaluation, lastEvaluation.engine.id, "fallback_exhausted");
 		throw lastError ?? new Error(`All decision engines failed for program ${program.id}`);
 	}
 }
-
-import { isRequestSpendRefusal } from "../cost/request-spend-budget.ts";

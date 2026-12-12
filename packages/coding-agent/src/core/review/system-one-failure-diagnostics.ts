@@ -1,4 +1,4 @@
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import { SystemOneReviewError } from "./system-one-review-port.ts";
 
 const VALIDATION_CODES = new Set([
@@ -49,7 +49,7 @@ function validationLocation(value: unknown): string {
 	for (const [index, item] of value.slice(0, 12).entries()) {
 		const dynamic = inState || value[index - 1] === "questions" || value[index - 1] === "criteria";
 		path.push(
-			typeof item === "number" && Number.isSafeInteger(item) && item >= 0 && item <= 1_000_000
+			isNonNegativeSafeInteger(item) && item <= 1_000_000
 				? String(item)
 				: !dynamic && typeof item === "string" && SCHEMA_FIELDS.has(item)
 					? item
@@ -82,7 +82,7 @@ export function systemOneFailureReasons(error: unknown): readonly string[] {
 				`attempts=${receipt.transportAttempts.length}`,
 			].join(" "),
 		);
-		if (/^[a-f0-9]{64}$/.test(receipt.requestSha256)) reasons.push(`request sha256=${receipt.requestSha256}`);
+		if (isSha256Hex(receipt.requestSha256)) reasons.push(`request sha256=${receipt.requestSha256}`);
 		const questions = Object.values(receipt.request.questions);
 		reasons.push(
 			`request bytes=${Buffer.byteLength(JSON.stringify(receipt.request))} questions=${questions.length} choice=${questions.filter((q) => q.type === "choice").length} noul=${questions.filter((q) => q.type === "noul").length} score=${questions.filter((q) => q.type === "score").length}`,

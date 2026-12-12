@@ -268,6 +268,13 @@ describe("request prefix proof for replaceable request-only projections", () => 
 			firstDivergentKind: "tools",
 			toolSchemaDisclosureExpansion: true,
 		});
+		const appended = { ...current, messages: previous.messages, exactMessages: previous.exactMessages };
+		expect(compareRequestPrefix(previous, appended, [])).toEqual(divergence);
+		for (const change of [{ exactSystem: undefined }, { exactTools: undefined }, { reasoning: "changed" }]) {
+			expect(
+				compareRequestPrefix(previous, { ...appended, ...change }, []).toolSchemaDisclosureExpansion,
+			).toBeUndefined();
+		}
 		custody.classify({ lane: "tool-search", prefixIntact: true, reasoning: "same" });
 		expect(
 			custody.classify({
@@ -329,5 +336,68 @@ describe("request prefix proof for replaceable request-only projections", () => 
 		const harness = materializeProviderRequest({ messages: [], tools }, undefined, overridden);
 		expect(harness.toolDisclosure?.plan.mode).toBe("harness");
 		expect(harness.context.tools?.length).toBeLessThan(tools.length);
+	});
+});
+
+describe("system prompt custody", () => {
+	const owner = { lineage: "owner" } as const;
+	const withheld = { lineage: "memory-withheld" } as const;
+	const range = { start: 0, count: 0 };
+	const previous = prefix("owner", [], [user("history")], range);
+	const current = prefix("withheld", [], [user("history"), user("append")], range);
+	const system = compareRequestPrefix(previous, current, []);
+
+	it("rejects a prompt switch that obscures other changes or lacks exact evidence", () => {
+		expect(system.systemPromptOnly).toBe(true);
+		for (const changed of [
+			prefix("withheld", ["added"], [user("history")], range),
+			prefix("withheld", [], [user("rewritten")], range),
+			{ ...current, exactTools: undefined },
+			{ ...current, exactMessages: [undefined] },
+		]) {
+			const custody = new CacheCustody();
+			custody.classify({ lane: "a", prompt: owner });
+			const proof = compareRequestPrefix(previous, changed, []);
+			expect(proof.firstDivergentKind).toBe("system");
+			expect(custody.classify({ ...proof, lane: "a", prompt: withheld })).toMatchObject({
+				classification: "unsanctioned",
+			});
+		}
+	});
+
+	it("compares memory variants within the same conversation and model", () => {
+		const custody = new CacheCustody();
+		custody.classify({ lane: "a", prompt: owner });
+		custody.classify({ lane: "b", prompt: withheld });
+		expect(custody.classify({ ...system, lane: "a", prompt: withheld })).toMatchObject({
+			classification: "sanctioned",
+			kind: "system",
+		});
+		custody.classify({ conversation: "worker", lane: "a", prompt: owner });
+		expect(custody.classify({ ...system, lane: "a", prompt: withheld })).toMatchObject({
+			classification: "unsanctioned",
+		});
+		expect(custody.classify({ ...system, lane: "b", prompt: owner, firstDivergentKind: "tools" })).toMatchObject({
+			classification: "unsanctioned",
+		});
+	});
+
+	it("recognizes each edit once on every previously used lane, even for consecutive edits with the same reason", () => {
+		const custody = new CacheCustody();
+		for (const lane of ["a", "b"]) custody.classify({ lane, prompt: owner });
+		for (let i = 0; i < 2; i++) {
+			const prompt = { ...owner, revision: { reason: "edit" } };
+			for (const lane of ["b", "a"]) {
+				expect(custody.classify({ ...system, lane, prompt })).toEqual({
+					classification: "sanctioned",
+					kind: "system",
+					reason: "edit",
+				});
+				expect(custody.classify({ ...system, lane, prompt })).toMatchObject({ classification: "unsanctioned" });
+			}
+		}
+		expect(custody.classify({ ...system, lane: "a", prompt: withheld, reasoning: "changed" })).toMatchObject({
+			classification: "unsanctioned",
+		});
 	});
 });

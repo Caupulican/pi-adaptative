@@ -189,6 +189,25 @@ export function continuousChatEntryParts(entry: SessionEntry): ContinuousChatMes
 	];
 }
 
+/** Live and recovered records must have identical source keys and occurrence times. */
+function appendInput(
+	sessionId: string,
+	entry: SessionEntry,
+	piece: ContinuousChatMessagePart,
+	asNote = false,
+): ContinuousChatAppendInput {
+	const key = `${sessionId}:${entry.id}:${piece.part}`;
+	return {
+		kind: asNote ? "note" : piece.kind,
+		date: asNote ? entry.timestamp : (piece.date ?? entry.timestamp),
+		text: asNote ? `${piece.kind}: ${piece.text}` : piece.text,
+		...(piece.images ? { images: piece.images } : {}),
+		...(piece.toolOutput ? { toolOutput: piece.toolOutput } : {}),
+		sourceKey: asNote ? key : (piece.sourceKey ?? key),
+		source: { sessionId, entryId: piece.sourceEntryId ?? entry.id },
+	};
+}
+
 export interface ContinuousChatIngestorDeps {
 	appender: Pick<ContinuousChatRuntime, "append" | "appendMany">;
 	/** The entry of an announced persistence; the ingestor never reads the session file itself. */
@@ -253,31 +272,16 @@ export class ContinuousChatIngestor {
 		await this.logSessionEntries(sessionId, source, "legacy", signal);
 	}
 
-	/**
-	 * Recovers an earlier unsettled ICM session in bounded bulk calls, preserving canonical message kinds,
-	 * occurrence timestamps, and source keys (including `work:<claimId>`).
-	 */
-	importCanonicalSession(
+	/** Recover an unsettled session or only its proven parent inputs, ordered with live appends. */
+	recoverSession(
 		sessionId: string,
 		source: ContinuousChatLegacyEntrySource,
+		mode: "canonical" | "parent",
 		signal?: AbortSignal,
 	): Promise<void> {
-		if (this.closed) {
+		if (this.closed)
 			return Promise.reject(new Error("Continuous-chat ingestion is closed; cannot recover session entries."));
-		}
-		const run = this.tail.then(() => this.logSessionEntries(sessionId, source, "canonical", signal));
-		this.tail = run.catch(() => undefined);
-		return run;
-	}
-
-	/** Re-derive only proven parent work during projection upgrades; never replay ordinary owner history. */
-	importParentInputConsumptions(
-		sessionId: string,
-		source: ContinuousChatLegacyEntrySource,
-		signal?: AbortSignal,
-	): Promise<void> {
-		if (this.closed) return Promise.reject(new Error("Continuous-chat ingestion is closed."));
-		const run = this.tail.then(() => this.logSessionEntries(sessionId, source, "parent", signal));
+		const run = this.tail.then(() => this.logSessionEntries(sessionId, source, mode, signal));
 		this.tail = run.catch(() => undefined);
 		return run;
 	}
@@ -368,7 +372,8 @@ export class ContinuousChatIngestor {
 			let parts: ContinuousChatMessagePart[];
 			try {
 				entry = this.deps.readEntry(task.entryId);
-				if (entry === undefined) throw new Error(`Persisted session entry ${task.entryId} is not readable.`);
+				if (entry === undefined || entry.id !== task.entryId)
+					throw new Error(`Persisted session entry ${task.entryId} is not readable.`);
 				parts = await this.entryParts(entry, source);
 			} catch (error) {
 				if (tasksProcessed > 0) break;
@@ -378,15 +383,7 @@ export class ContinuousChatIngestor {
 			const workerReport = this.liveWorkerReport(entry) !== undefined;
 			for (const piece of parts) {
 				pending.push({
-					input: {
-						kind: piece.kind,
-						date: piece.date ?? entry.timestamp,
-						text: piece.text,
-						...(piece.images ? { images: piece.images } : {}),
-						...(piece.toolOutput ? { toolOutput: piece.toolOutput } : {}),
-						sourceKey: piece.sourceKey ?? `${task.sessionId}:${task.entryId}:${piece.part}`,
-						source: { sessionId: task.sessionId, entryId: piece.sourceEntryId ?? task.entryId },
-					},
+					input: appendInput(task.sessionId, entry, piece),
 					sessionId: task.sessionId,
 					entryId: task.entryId,
 					trackArrival:
@@ -507,29 +504,15 @@ export class ContinuousChatIngestor {
 			for (const piece of await this.entryParts(entry, source, signal)) {
 				if (mode === "parent" && piece.sourceEntryId === undefined) continue;
 				if (mode === "legacy" && piece.kind === "echo") continue;
-				const canonicalPiece = mode !== "legacy" || piece.sourceEntryId !== undefined;
-				const target = mode === "legacy" && piece.sourceEntryId !== undefined ? derived : batch;
-				target.push({
-					kind: canonicalPiece ? piece.kind : "note",
-					date: canonicalPiece ? (piece.date ?? entry.timestamp) : entry.timestamp,
-					text: canonicalPiece ? piece.text : `${piece.kind}: ${piece.text}`,
-					...(piece.images ? { images: piece.images } : {}),
-					...(piece.toolOutput ? { toolOutput: piece.toolOutput } : {}),
-					sourceKey: canonicalPiece
-						? (piece.sourceKey ?? `${sessionId}:${entry.id}:${piece.part}`)
-						: `${sessionId}:${entry.id}:${piece.part}`,
-					source: { sessionId, entryId: piece.sourceEntryId ?? entry.id },
-				});
-				if (derived.length === CONTINUOUS_CHAT_MAX_BULK_INPUTS) {
-					await this.deps.appender.appendMany(derived);
+				const asNote = mode === "legacy" && piece.sourceEntryId === undefined;
+				const target = mode === "legacy" && !asNote ? derived : batch;
+				target.push(appendInput(sessionId, entry, piece, asNote));
+				if (!asNote && target.length === CONTINUOUS_CHAT_MAX_BULK_INPUTS) {
+					await this.deps.appender.appendMany(target);
 					signal?.throwIfAborted();
-					derived = [];
-				}
-				if (mode !== "legacy" && batch.length === CONTINUOUS_CHAT_MAX_BULK_INPUTS) {
-					await this.deps.appender.appendMany(batch);
-					signal?.throwIfAborted();
-					batch = [];
-				} else if (mode === "legacy" && batch.length > maxLegacyParts * 2) {
+					if (target === derived) derived = [];
+					else batch = [];
+				} else if (asNote && batch.length > maxLegacyParts * 2) {
 					batch = batch.slice(-maxLegacyParts);
 				}
 			}

@@ -11,7 +11,7 @@ import type {
 	HumanInputRequest,
 	HumanInputSource,
 } from "./human-input-request.ts";
-import type { SessionImageStore } from "./session-image-store.ts";
+import { type SessionImageStore, sessionImageContent } from "./session-image-store.ts";
 import { getActiveSessionBranchEntries, type SessionBranchEntrySource } from "./session-snapshot.ts";
 import { isPlainRecord, isStringArray } from "./util/value-guards.ts";
 
@@ -310,11 +310,7 @@ function persistPresentationImages(
 			const stored = imageStore.retainContent(content, sequenceMatch ? Number(sequenceMatch[1]) : undefined);
 			const durableLabel = `[Image #${stored.sequence}]`;
 			if (custom?.includes(image.label)) custom = custom.split(image.label).join(durableLabel);
-			durableContents.push({
-				type: "image",
-				data: Buffer.from(stored.bytes).toString("base64"),
-				mimeType: stored.mimeType,
-			});
+			durableContents.push(sessionImageContent(stored));
 			return {
 				label: durableLabel,
 				mimeType: stored.mimeType,
@@ -345,11 +341,7 @@ export function restoreHumanInputImages(
 			try {
 				const stored = imageStore.read(sequence, undefined, image.stored?.name);
 				if (!stored || stored.mimeType !== image.mimeType) continue;
-				images.push({
-					type: "image",
-					data: Buffer.from(stored.bytes).toString("base64"),
-					mimeType: stored.mimeType,
-				});
+				images.push(sessionImageContent(stored));
 			} catch {
 				// The replay caller discloses each attachment that could not be restored.
 			}

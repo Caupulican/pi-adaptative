@@ -137,7 +137,7 @@ export async function runJourney5PlanReducePhase(world: HarnessWorld, session: A
 	await withDeadline(trace, "J5 reduce: the plan's result woke the root", done.promise, 60_000);
 	await withDeadline(trace, "J5 reduce: root idle", session.waitForForegroundIdle());
 	const combine =
-		"Combine the results of steps read-limit, read-callers into one answer. It answers: How many retries does the project allow? Name every place the results disagree and resolve it or say why it stays open.";
+		"Combine the results of steps read-limit, read-callers. Answer: How many retries does the project allow? Check combined behavior where steps interact. Resolve each conflict or explain the gap.";
 	expect(
 		{
 			task: reducerTask.filter((line) => line.startsWith("Task: ")),

@@ -81,8 +81,6 @@ export const LOCAL_MODELS = {
 		progress: (stage: string, progress: string) => `  ${stage}: ${progress}`,
 		indented: (progress: string) => `  ${progress}`,
 		installFailed: (stage: string, reason: string) => `Installation failed at the ${stage} step: ${reason}`,
-		installedRegistered: (ref: string, modelRef: string) =>
-			`${ref} installed and registered as ${modelRef}. Probing fitness…`,
 		/** The pi-managed Transformers pipeline. */
 		installingTransformers: (modelId: string, venvDir: string) =>
 			`Installing isolated Transformers runtime for ${modelId} at ${venvDir}…`,
@@ -123,6 +121,8 @@ export const LOCAL_MODELS = {
 		prismServerNote: (port: number) =>
 			`Its llama-server will be stopped if this session started it; if it was started by a different pi process or session, it will keep serving on 127.0.0.1:${port} until stopped manually.`,
 		removeFailed: (error: string) => `Remove failed: ${error}`,
+		weightsRemovedRegistrationFailed: (ref: string, reason: string) =>
+			`Weights for ${ref} were deleted. Registration cleanup failed and the fitness report was kept. ${reason}`,
 		removed: (ref: string) => `${ref} removed: weights deleted, registration and fitness report dropped.`,
 		droppedWeightsRemain: (modelId: string, cacheDir: string) =>
 			`${modelId} registration and fitness report dropped; cached weights remain under ${cacheDir}.`,

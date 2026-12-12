@@ -28,6 +28,7 @@ import {
 	type RepoContext,
 	releaseLane,
 	resolveRepoContext,
+	runGit,
 	type WorktreeSyncEngineDeps,
 } from "./git-engine.ts";
 import { WORKTREE_LANE_KEY_PATTERN } from "./lane-binding.ts";
@@ -108,13 +109,8 @@ export async function createWorkerLane(
 			message: "installed dependencies live in the checkout and a fresh lane would not have them",
 		};
 	}
-	const status = await deps.exec("git", ["status", "--porcelain"], {
-		cwd: context.topLevel,
-		timeout: 60_000,
-		signal: deps.signal,
-		maxBuffer: 1024 * 1024,
-	});
-	if (status.code !== 0) {
+	const status = await runGit(deps, context.topLevel, ["status", "--porcelain"]);
+	if (status.code !== 0 || status.stdoutTruncated) {
 		return { kind: "shared", reason: "git_error", message: (status.stderr || status.stdout).trim().slice(0, 300) };
 	}
 	if (status.stdout.trim().length > 0) {
@@ -354,12 +350,14 @@ export async function describeWorkerLane(
 ): Promise<WorkerLaneState | undefined> {
 	const found = await resolveLaneAt(deps, worktreePath);
 	if (!found) return undefined;
+	const facts = await deriveLaneFacts({ ...deps, cwd: worktreePath }, found.context, found.lane);
+	if ("code" in facts) throw new Error(facts.message);
 	return {
 		laneKey: found.lane.laneKey,
 		branch: found.lane.branch,
 		worktreePath: found.lane.worktreePath,
 		...(found.lane.boundLaneId ? { boundLaneId: found.lane.boundLaneId } : {}),
-		facts: await deriveLaneFacts({ ...deps, cwd: worktreePath }, found.context, found.lane),
+		facts,
 	};
 }
 

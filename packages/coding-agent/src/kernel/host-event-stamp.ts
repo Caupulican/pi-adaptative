@@ -3,7 +3,7 @@ import {
 	normalizeSpecialistContextOwnership,
 	type SpecialistContextClaim,
 } from "./session/specialist-context-ownership.ts";
-import { isPlainRecord } from "./utils/value-guards.ts";
+import { isPlainRecord, isPositiveSafeInteger, isSha256Hex } from "./utils/value-guards.ts";
 
 type NodeCrypto = typeof import("node:crypto");
 
@@ -48,7 +48,6 @@ export interface WorkerHostEventRecord {
 }
 
 const MAX_STAMP_BYTES = 1024 * 1024;
-const DIGEST = /^[a-f0-9]{64}$/;
 const EXECUTION_FIELDS = [
 	"taskId",
 	"attemptId",
@@ -85,14 +84,6 @@ function identifier(value: unknown): value is string {
 	);
 }
 
-function positiveInteger(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
-}
-
-function digest(value: unknown): value is string {
-	return typeof value === "string" && DIGEST.test(value);
-}
-
 let utf8ByteLengthEncoder: TextEncoder | undefined;
 
 /** UTF-8 byte length without the Node `Buffer` global; TextEncoder exists in browsers and Node and counts the same bytes. */
@@ -110,7 +101,7 @@ export function parseHostEventExecutionIdentity(value: unknown): HostEventExecut
 		!identifier(value.agentId) ||
 		!identifier(value.leaseId) ||
 		!identifier(value.sessionId) ||
-		!positiveInteger(value.fencingToken) ||
+		!isPositiveSafeInteger(value.fencingToken) ||
 		typeof value.sessionFile !== "string" ||
 		!value.sessionFile.trim() ||
 		value.sessionFile.length > MAX_WORKER_AUTHORITY_PATH_LENGTH ||
@@ -151,13 +142,13 @@ function parseBindingBody(value: unknown): Omit<WorkerHostEventRecord, "bindingD
 		!identifier(value.eventId) ||
 		!identifier(value.subscriptionId) ||
 		!identifier(value.messageId) ||
-		!positiveInteger(value.subscriptionRevision) ||
-		!positiveInteger(value.generation) ||
-		!positiveInteger(value.sourceGeneration) ||
-		!positiveInteger(value.scopeVersion) ||
-		!digest(value.payloadDigest) ||
-		!digest(value.sourceSealDigest) ||
-		!digest(value.contentDigest)
+		!isPositiveSafeInteger(value.subscriptionRevision) ||
+		!isPositiveSafeInteger(value.generation) ||
+		!isPositiveSafeInteger(value.sourceGeneration) ||
+		!isPositiveSafeInteger(value.scopeVersion) ||
+		!isSha256Hex(value.payloadDigest) ||
+		!isSha256Hex(value.sourceSealDigest) ||
+		!isSha256Hex(value.contentDigest)
 	)
 		return undefined;
 	const body = {
@@ -199,7 +190,7 @@ export function parseWorkerHostEventRecord(value: unknown): WorkerHostEventRecor
 	if (
 		!body ||
 		!isPlainRecord(value) ||
-		!digest(value.bindingDigest) ||
+		!isSha256Hex(value.bindingDigest) ||
 		hostEventBindingDigest(body) !== value.bindingDigest
 	)
 		return undefined;

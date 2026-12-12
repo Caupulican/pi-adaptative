@@ -2,7 +2,14 @@
  * Appends JSON records to a JSONL file under byte and record limits, rotating to the newest tail under an exclusive lock.
  */
 import { appendFileSync, chmodSync, promises as fsPromises, type Stats, statSync } from "node:fs";
-import { withFileLock, withFileLockSync, writeFileAtomic, writeFileAtomicSync } from "./atomic-file.ts";
+import {
+	ignoreMissing,
+	statIfPresentSync,
+	withFileLock,
+	withFileLockSync,
+	writeFileAtomic,
+	writeFileAtomicSync,
+} from "./atomic-file.ts";
 import { readBoundedTextFile, readBoundedTextFileSync, sameFileVersion } from "./bounded-file.ts";
 
 export interface BoundedJsonlLimits {
@@ -13,7 +20,6 @@ export interface BoundedJsonlLimits {
 	lockRetries?: number;
 }
 
-const asyncAppendTails = new Map<string, Promise<void>>();
 const MAX_CACHED_FILES = 128;
 
 interface JsonlFileState {
@@ -22,14 +28,6 @@ interface JsonlFileState {
 }
 
 const fileStates = new Map<string, JsonlFileState>();
-
-function cachedRecordCount(filePath: string, stats: Stats): number | undefined {
-	const cached = fileStates.get(filePath);
-	if (!cached || !sameFileVersion(cached.stats, stats)) return undefined;
-	fileStates.delete(filePath);
-	fileStates.set(filePath, cached);
-	return cached.recordCount;
-}
 
 function rememberFileState(filePath: string, stats: Stats, recordCount: number): void {
 	fileStates.delete(filePath);
@@ -49,7 +47,7 @@ function recordCount(content: string): number {
 	return count;
 }
 
-function validateLimits(limits: BoundedJsonlLimits): void {
+function prepareRecord(value: unknown, limits: BoundedJsonlLimits) {
 	if (
 		!Number.isSafeInteger(limits.maxBytes) ||
 		!Number.isSafeInteger(limits.targetBytes) ||
@@ -61,9 +59,15 @@ function validateLimits(limits: BoundedJsonlLimits): void {
 	) {
 		throw new TypeError("Bounded JSONL limits require positive integers and targetBytes <= maxBytes.");
 	}
+	const encoded = JSON.stringify(value);
+	if (encoded === undefined) throw new TypeError("Bounded JSONL records must be JSON-serializable values.");
+	const line = `${encoded}\n`;
+	const bytes = Buffer.byteLength(line);
+	if (bytes > limits.maxBytes) throw new Error("Bounded JSONL record exceeds maxBytes.");
+	return { line, bytes };
 }
 
-function retainedContent(content: string, limits: BoundedJsonlLimits): string {
+function retainedContent(content: string, limits: BoundedJsonlLimits) {
 	const lines = content.split("\n").filter((line) => line.trim().length > 0);
 	const retained: string[] = [];
 	let retainedBytes = 0;
@@ -77,79 +81,59 @@ function retainedContent(content: string, limits: BoundedJsonlLimits): string {
 		if (retainedBytes >= limits.targetBytes) break;
 	}
 	retained.reverse();
-	return retained.length > 0 ? `${retained.join("\n")}\n` : "";
+	return { data: `${retained.join("\n")}\n`, count: retained.length, append: false };
 }
 
-function serializeLine(value: unknown): string {
-	const encoded = JSON.stringify(value);
-	if (encoded === undefined) throw new TypeError("Bounded JSONL records must be JSON-serializable values.");
-	return `${encoded}\n`;
-}
-
-function assertLineFits(line: string, limits: BoundedJsonlLimits): number {
-	const bytes = Buffer.byteLength(line, "utf-8");
-	if (bytes > limits.maxBytes) throw new Error("Bounded JSONL record exceeds maxBytes.");
-	return bytes;
-}
-
-function existingStatsSync(filePath: string): Stats | undefined {
-	try {
-		return statSync(filePath);
-	} catch (error) {
-		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
-		throw error;
-	}
-}
-
-async function existingStats(filePath: string): Promise<Stats | undefined> {
-	try {
-		return await fsPromises.stat(filePath);
-	} catch (error) {
-		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
-		throw error;
-	}
+/** Called under the file lock. Only a version-matched, appendable tail can skip the read. */
+function planAppend(
+	filePath: string,
+	before: Stats | undefined,
+	limits: BoundedJsonlLimits,
+	{ line, bytes }: ReturnType<typeof prepareRecord>,
+) {
+	const cached = fileStates.get(filePath);
+	// Invalidate until the post-write stat commits the new count, including on I/O failure.
+	fileStates.delete(filePath);
+	const replace = !before || before.size > limits.maxBytes;
+	const mode =
+		!replace &&
+		limits.fileMode !== undefined &&
+		process.platform !== "win32" &&
+		(before.mode & 0o777) !== limits.fileMode
+			? limits.fileMode
+			: undefined;
+	const known = before && cached && sameFileVersion(cached.stats, before) ? cached.recordCount : undefined;
+	const fits = (count: number, separator: number) =>
+		(before?.size ?? 0) + bytes + separator <= limits.maxBytes && count < limits.maxRecords;
+	return {
+		mode,
+		read: !replace && (known === undefined || !fits(known, 0)),
+		write(content: string) {
+			if (replace) return { data: line, append: false, count: 1 };
+			const count = known ?? recordCount(content);
+			const separator = content && !content.endsWith("\n") ? "\n" : "";
+			const data = separator + line;
+			return fits(count, separator.length)
+				? { data, append: true, count: count + 1 }
+				: retainedContent(content + data, limits);
+		},
+	};
 }
 
 /** Append one JSON record and rotate to the newest low-water tail under one exclusive lock. */
 export function appendBoundedJsonLineSync(filePath: string, value: unknown, limits: BoundedJsonlLimits): void {
-	validateLimits(limits);
-	const line = serializeLine(value);
-	const lineBytes = assertLineFits(line, limits);
+	const record = prepareRecord(value, limits);
 	withFileLockSync(
 		filePath,
 		() => {
-			try {
-				const before = existingStatsSync(filePath);
-				if (!before || before.size > limits.maxBytes) {
-					writeFileAtomicSync(filePath, line, { mode: limits.fileMode });
-					rememberFileState(filePath, statSync(filePath), 1);
-					return;
-				}
-				if (
-					limits.fileMode !== undefined &&
-					process.platform !== "win32" &&
-					(before.mode & 0o777) !== limits.fileMode
-				)
-					chmodSync(filePath, limits.fileMode);
-				let content: string | undefined;
-				let count = cachedRecordCount(filePath, before);
-				if (count === undefined) {
-					content = readBoundedTextFileSync(filePath, limits.maxBytes, "Bounded JSONL file");
-					count = recordCount(content);
-				}
-				if (before.size + lineBytes <= limits.maxBytes && count + 1 <= limits.maxRecords) {
-					appendFileSync(filePath, line, "utf-8");
-					rememberFileState(filePath, statSync(filePath), count + 1);
-					return;
-				}
-				content ??= readBoundedTextFileSync(filePath, limits.maxBytes, "Bounded JSONL file");
-				const retained = retainedContent(`${content}${line}`, limits);
-				writeFileAtomicSync(filePath, retained, { mode: limits.fileMode });
-				rememberFileState(filePath, statSync(filePath), recordCount(retained));
-			} catch (error) {
-				fileStates.delete(filePath);
-				throw error;
-			}
+			const plan = planAppend(filePath, statIfPresentSync(filePath), limits, record);
+			if (plan.mode !== undefined) chmodSync(filePath, plan.mode);
+			const write = plan.write(
+				plan.read ? readBoundedTextFileSync(filePath, limits.maxBytes, "Bounded JSONL file") : "",
+			);
+			if (write.append) appendFileSync(filePath, write.data, "utf-8");
+			else writeFileAtomicSync(filePath, write.data, { mode: limits.fileMode });
+			rememberFileState(filePath, statSync(filePath), write.count);
 		},
 		{ retries: limits.lockRetries },
 	);
@@ -161,56 +145,20 @@ export async function appendBoundedJsonLine(
 	value: unknown,
 	limits: BoundedJsonlLimits,
 ): Promise<void> {
-	validateLimits(limits);
-	const line = serializeLine(value);
-	const lineBytes = assertLineFits(line, limits);
-	const previous = asyncAppendTails.get(filePath) ?? Promise.resolve();
-	const operation = previous
-		.catch(() => undefined)
-		.then(async () => {
-			await withFileLock(
-				filePath,
-				async () => {
-					try {
-						const before = await existingStats(filePath);
-						if (!before || before.size > limits.maxBytes) {
-							await writeFileAtomic(filePath, line, { mode: limits.fileMode });
-							rememberFileState(filePath, await fsPromises.stat(filePath), 1);
-							return;
-						}
-						if (
-							limits.fileMode !== undefined &&
-							process.platform !== "win32" &&
-							(before.mode & 0o777) !== limits.fileMode
-						)
-							await fsPromises.chmod(filePath, limits.fileMode);
-						let content: string | undefined;
-						let count = cachedRecordCount(filePath, before);
-						if (count === undefined) {
-							content = await readBoundedTextFile(filePath, limits.maxBytes, "Bounded JSONL file");
-							count = recordCount(content);
-						}
-						if (before.size + lineBytes <= limits.maxBytes && count + 1 <= limits.maxRecords) {
-							await fsPromises.appendFile(filePath, line, "utf-8");
-							rememberFileState(filePath, await fsPromises.stat(filePath), count + 1);
-							return;
-						}
-						content ??= await readBoundedTextFile(filePath, limits.maxBytes, "Bounded JSONL file");
-						const retained = retainedContent(`${content}${line}`, limits);
-						await writeFileAtomic(filePath, retained, { mode: limits.fileMode });
-						rememberFileState(filePath, await fsPromises.stat(filePath), recordCount(retained));
-					} catch (error) {
-						fileStates.delete(filePath);
-						throw error;
-					}
-				},
-				{ retries: limits.lockRetries },
+	const record = prepareRecord(value, limits);
+	// The file lock already queues same-path writers in invocation order.
+	await withFileLock(
+		filePath,
+		async () => {
+			const plan = planAppend(filePath, await fsPromises.stat(filePath).catch(ignoreMissing), limits, record);
+			if (plan.mode !== undefined) await fsPromises.chmod(filePath, plan.mode);
+			const write = plan.write(
+				plan.read ? await readBoundedTextFile(filePath, limits.maxBytes, "Bounded JSONL file") : "",
 			);
-		});
-	asyncAppendTails.set(filePath, operation);
-	try {
-		await operation;
-	} finally {
-		if (asyncAppendTails.get(filePath) === operation) asyncAppendTails.delete(filePath);
-	}
+			if (write.append) await fsPromises.appendFile(filePath, write.data, "utf-8");
+			else await writeFileAtomic(filePath, write.data, { mode: limits.fileMode });
+			rememberFileState(filePath, await fsPromises.stat(filePath), write.count);
+		},
+		{ retries: limits.lockRetries },
+	);
 }

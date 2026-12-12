@@ -1,3 +1,6 @@
+// Native timers wrap larger delays to about 1 ms.
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 export interface CombinedAbortSignal {
 	signal?: AbortSignal;
 	cleanup: () => void;
@@ -32,10 +35,17 @@ export function sleepWithAbortError(
 			clearTimeout(timeout);
 			reject(createError());
 		};
-		const timeout = setTimeout(() => {
+		const deadline = ms > MAX_TIMER_DELAY_MS ? performance.now() + ms : 0;
+		const onTimeout = () => {
+			const remaining = deadline && Math.ceil(deadline - performance.now());
+			if (remaining > 0) {
+				timeout = setTimeout(onTimeout, Math.min(remaining, MAX_TIMER_DELAY_MS));
+				return;
+			}
 			signal?.removeEventListener("abort", onAbort);
 			resolve();
-		}, ms);
+		};
+		let timeout = setTimeout(onTimeout, Math.min(ms, MAX_TIMER_DELAY_MS));
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }

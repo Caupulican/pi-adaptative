@@ -84,17 +84,14 @@ export class SessionRuntimeAdmissionController {
 
 	mutateResources<T>(label: string, operation: () => T, assertCurrent?: () => void): T {
 		// An accepted mutation may finish through its explicit candidate validator during close.
-		if (!assertCurrent) this.closed.signal.throwIfAborted();
-		const reader = assertCurrent ? undefined : this.admission.tryAdmitWork({ kind: "resource", label });
-		if (!assertCurrent && !reader)
-			throw new RuntimeGenerationAdmissionError(`Cannot change ${label} during runtime generation replacement.`);
-		try {
-			if (assertCurrent) assertCurrent();
-			else reader!.assertCurrent();
+		if (assertCurrent) {
+			assertCurrent();
 			return operation();
-		} finally {
-			reader?.release();
 		}
+		this.closed.signal.throwIfAborted();
+		return this.admission.runNow({ kind: "resource", label }, operation, () => {
+			throw new RuntimeGenerationAdmissionError(`Cannot change ${label} during runtime generation replacement.`);
+		});
 	}
 
 	admit(

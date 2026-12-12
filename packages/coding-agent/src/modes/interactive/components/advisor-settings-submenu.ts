@@ -6,9 +6,8 @@
 import type { SelectItem, SettingItem } from "@caupulican/pi-tui";
 import type { AdvisorSettings, SettingsScope } from "../../../core/settings/settings-schema.ts";
 import type { ThinkingLevel } from "../../../kernel/index.ts";
-import { THINKING_LEVEL_DESCRIPTIONS } from "../thinking-level-descriptions.ts";
+import { thinkingLevelOption } from "../thinking-level-descriptions.ts";
 import {
-	AUTO_LEARN_CUSTOM_MODEL_VALUE,
 	ModelSelectionSubmenu,
 	SelectSubmenu,
 	SettingsListSubmenu,
@@ -42,7 +41,6 @@ export function formatAdvisorSummary(settings: AdvisorSettings): string {
 
 function buildAdvisorModelPickerOptions(
 	modelOptions: SelectItem[],
-	currentModel: string | undefined,
 	saveScope: SettingsScope,
 	canClear: boolean,
 ): SelectItem[] {
@@ -61,26 +59,7 @@ function buildAdvisorModelPickerOptions(
 			description: `Remove ${scopeLabel} peer override and inherit from parent scope`,
 		});
 	}
-	const seen = new Set(options.map((option) => option.value));
-	for (const option of modelOptions) {
-		if (seen.has(option.value)) continue;
-		options.push(option);
-		seen.add(option.value);
-	}
-	if (currentModel && !seen.has(currentModel)) {
-		options.push({
-			value: currentModel,
-			label: currentModel,
-			description: screenText().modelPicker.customSetting,
-		});
-		seen.add(currentModel);
-	}
-	options.push({
-		value: AUTO_LEARN_CUSTOM_MODEL_VALUE,
-		label: screenText().modelPicker.manualOption,
-		description: screenText().modelPicker.manualOptionDescription,
-	});
-	return options;
+	return [...options, ...modelOptions];
 }
 
 export class AdvisorSettingsSubmenu extends SettingsListSubmenu {
@@ -140,7 +119,7 @@ export class AdvisorSettingsSubmenu extends SettingsListSubmenu {
 				currentValue: formatAdvisorModelSummary(state),
 				submenu: (_value, done) =>
 					new ModelSelectionSubmenu(
-						buildAdvisorModelPickerOptions(modelOptions, state.model, saveScope, Boolean(options.onClear)),
+						buildAdvisorModelPickerOptions(modelOptions, saveScope, Boolean(options.onClear)),
 						state.model ?? "",
 						(value) => {
 							if (value === ADVISOR_CLEAR_OVERRIDE_VALUE && options.onClear) {
@@ -166,11 +145,7 @@ export class AdvisorSettingsSubmenu extends SettingsListSubmenu {
 						},
 						() => done(),
 						{
-							title: screenText().modelPicker.peer.title,
-							description: screenText().modelPicker.peer.description,
-							customTitle: screenText().modelPicker.peer.customTitle,
-							customDescription: screenText().modelPicker.peer.customDescription,
-							customEmptyHint: screenText().modelPicker.peer.customEmptyHint,
+							...screenText().modelPicker.peer,
 							customEmptyValue: "",
 						},
 					),
@@ -186,11 +161,7 @@ export class AdvisorSettingsSubmenu extends SettingsListSubmenu {
 						screenText().peer.thinkingDescription,
 						[
 							{ value: "", label: screenText().values.agentChooses },
-							...(state.model ? (resolveLevels(state.model) ?? []) : []).map((level) => ({
-								value: level,
-								label: level,
-								description: THINKING_LEVEL_DESCRIPTIONS[level],
-							})),
+							...(state.model ? (resolveLevels(state.model) ?? []) : []).map(thinkingLevelOption),
 						],
 						state.thinkingLevel ?? "",
 						(value) => {

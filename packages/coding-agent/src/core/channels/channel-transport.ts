@@ -7,6 +7,7 @@
 import { statSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { EffectFailureDisposition } from "../../kernel/outbox-machine.ts";
+import { computeRetryDelayMs } from "../../kernel/reliability/retry.ts";
 import type { ChannelInboundHandler, ChannelMessage, ChannelStatusReporter } from "../gateways/channel-provider.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
@@ -21,16 +22,10 @@ const MAX_PACED_DESTINATIONS = 256;
 /** Transport failures in a row before the owner is told the channel is not receiving. */
 const FAILURES_BEFORE_REPORT = 3;
 
-export interface Backoff {
-	readonly baseMs: number;
-	readonly maxMs: number;
-}
-
-/** Exponential delay with jitter: half the step plus up to the other half at random. */
-export function backoffDelay(backoff: Backoff, attempt: number): number {
-	const step = Math.min(backoff.maxMs, backoff.baseMs * 2 ** Math.min(Math.max(0, attempt - 1), 20));
-	return Math.round(step / 2 + Math.random() * (step / 2));
-}
+// Equal jitter doubles these lower bounds at most, including at the cap.
+const TRANSIENT_BACKOFF = { baseDelayMs: 500, maxDelayMs: 150_000, jitterRatio: 1 };
+const REFUSED_BACKOFF = { baseDelayMs: 2500, maxDelayMs: 150_000, jitterRatio: 1 };
+const CREDENTIALS_BACKOFF = { baseDelayMs: 30_000, maxDelayMs: 900_000, jitterRatio: 1 };
 
 /** Resolves after `ms`, or at once when `signal` aborts; leaves no timer or listener behind either way. */
 export function pause(timers: TimerPort, ms: number, signal: AbortSignal): Promise<void> {
@@ -409,34 +404,67 @@ export async function sendPaced(send: PacedSend): Promise<void> {
  * one, and transient failures only once they repeat.
  */
 export class ConnectionReport {
-	private readonly report: ChannelStatusReporter | undefined;
+	private readonly run: {
+		readonly report?: ChannelStatusReporter;
+		readonly timers: TimerPort;
+		readonly signal: AbortSignal;
+		readonly readSecrets: () => void;
+	};
 	private reported: string | undefined;
 	private failures = 0;
+	private refusals = 0;
+	private rejections = 0;
 
-	constructor(report: ChannelStatusReporter | undefined) {
-		this.report = report;
+	constructor(run: ConnectionReport["run"]) {
+		this.run = run;
 	}
 
-	suspend(reason: string): void {
+	private suspend(reason: string): void {
 		if (this.reported === reason) return;
 		this.reported = reason;
-		this.report?.({ state: "suspended", reason });
+		this.run.report?.({ state: "suspended", reason });
 	}
 
 	/** The transport receives again: the failure count restarts and a reported suspension ends. */
 	connected(): void {
-		this.failures = 0;
+		this.failures = this.refusals = this.rejections = 0;
 		if (this.reported === undefined) return;
 		this.reported = undefined;
-		this.report?.({ state: "connected" });
+		this.run.report?.({ state: "connected" });
 	}
 
-	/** One more transient failure in a row; from the third on the owner is told `reason`. Returns the count. */
-	failed(reason: string): number {
+	/** Provider refusals and broken connections have independent retry clocks. */
+	refused(reason: string): Promise<void> {
+		this.suspend(reason);
+		return pause(this.run.timers, computeRetryDelayMs(REFUSED_BACKOFF, ++this.refusals), this.run.signal);
+	}
+
+	/** Read replacement credentials after each rejection. A read error keeps the run suspended. */
+	async reloadSecrets(rejected: string, reason = rejected): Promise<void> {
+		const { timers, signal, readSecrets } = this.run;
+		this.suspend(reason);
+		while (!signal.aborted) {
+			await pause(timers, computeRetryDelayMs(CREDENTIALS_BACKOFF, ++this.rejections), signal);
+			if (signal.aborted) return;
+			try {
+				readSecrets();
+				return;
+			} catch (error) {
+				this.suspend(error instanceof Error ? error.message : rejected);
+			}
+		}
+	}
+
+	backoff(attempt: number): Promise<void> {
+		return pause(this.run.timers, computeRetryDelayMs(TRANSIENT_BACKOFF, attempt), this.run.signal);
+	}
+
+	/** One more transient failure in a row. From the third on the owner is told `reason`. */
+	failed(reason: string): Promise<void> {
 		this.failures++;
 		harnessLog.warn("channels", "a channel receive failed; it is retried", { failures: this.failures, reason });
 		if (this.failures >= FAILURES_BEFORE_REPORT) this.suspend(reason);
-		return this.failures;
+		return this.backoff(this.failures);
 	}
 }
 
@@ -470,7 +498,13 @@ export abstract class ChannelTransport {
 		this.readSecrets();
 		const abort = new AbortController();
 		this.abort = abort;
-		this.loop = this.receive(onInbound, new ConnectionReport(report), abort.signal);
+		const reports = new ConnectionReport({
+			report,
+			timers: this.timers,
+			signal: abort.signal,
+			readSecrets: () => this.readSecrets(),
+		});
+		this.loop = this.receive(onInbound, reports, abort.signal);
 	}
 
 	async stop(): Promise<void> {

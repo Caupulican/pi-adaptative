@@ -12,11 +12,13 @@
  * for a record carrying that machine's id. A registry that does not read, or that
  * names a session whose tombstone it is not beside, is left as it is and logged.
  */
+
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { harnessLog } from "../harness-log.ts";
 import { isOwnerProvenDeadOnThisMachine, judgeOwner } from "../reliability/owner-identity.ts";
 import { isMissingFileError, withFileLockSync } from "../storage/atomic-file.ts";
+import { causeHeadline } from "../utils/error-text.ts";
 import {
 	readLeaseRegistry,
 	type SessionLeaseHolderRef,
@@ -49,7 +51,7 @@ export async function sweepSessionLeaseRegistries(
 		if (!isMissingFileError(error))
 			harnessLog.warn("sessions", "a home's lease registries do not list", {
 				home: logName,
-				detail: describe(error),
+				detail: causeHeadline(error),
 			});
 		return heldElsewhere;
 	}
@@ -82,13 +84,9 @@ export async function sweepSessionLeaseRegistries(
 			harnessLog.warn("sessions", "a lease registry was not swept; it is left", {
 				home: logName,
 				file,
-				detail: describe(error),
+				detail: causeHeadline(error),
 			});
 		}
 	}
 	return heldElsewhere;
-}
-
-function describe(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }

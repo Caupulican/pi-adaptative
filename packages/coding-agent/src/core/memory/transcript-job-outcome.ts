@@ -59,7 +59,7 @@ export type SourceReadFailure = Extract<JobOutcome, { kind: "fail" | "stale" }>;
 export type PublishedRevocation = Extract<TranscriptSummaryRevokeResult, { status: "published" }>;
 
 /**
- * What one read of a leaf's whole dependency answered ({@link TranscriptMemory.readLiveDependency}): its spans are
+ * What one read of a leaf's whole dependency answered (`readLiveDependencyOf`): its spans are
  * exactly live (`covered`), the index answered that they are not (`not_covered`, with why), or the index did not
  * answer (`unanswered`, the transient failure that read is): nothing is known about the spans then.
  */

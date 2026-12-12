@@ -5,6 +5,7 @@
 
 import type { TaskContract } from "./contracts.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "./task-runtime-state.ts";
+import { attemptVerification } from "./verification-identity.ts";
 import type { VerifierVerdict } from "./verification-verdict.ts";
 
 /** A review run: a verifier-role task with no subject it reconciles. */
@@ -40,12 +41,15 @@ export function reviewEvidenceVerdict(
 	return undefined;
 }
 
-/** The verdict of a review run's attempt (accepted or rejected); undefined for any other attempt or when no trusted review exists. */
-export function reviewRunVerdict(
-	state: Pick<TaskRuntimeProjection, "tasks">,
+/** A reconciled independent verdict takes precedence over the attempt's own review evidence. */
+export function attemptReviewVerdict(
+	state: Pick<TaskRuntimeProjection, "tasks" | "attempts">,
 	attempt: AttemptRuntimeState,
-): VerifierVerdict | undefined {
+): { verdict: VerifierVerdict["kind"]; review?: VerifierVerdict } | undefined {
+	const verification = attemptVerification(state, attempt);
+	if (verification) return { verdict: verification.verdict };
 	const task = state.tasks[attempt.taskId]?.task;
 	if (!task || !isReviewRun(task)) return undefined;
-	return reviewEvidenceVerdict(attempt);
+	const review = reviewEvidenceVerdict(attempt);
+	return review && { verdict: review.kind, review };
 }

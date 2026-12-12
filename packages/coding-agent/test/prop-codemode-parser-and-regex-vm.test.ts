@@ -7,6 +7,20 @@ import { parseRegExp } from "../src/core/codemode/regex-parser.ts";
 import { compilePikeProgram, execPikeVM } from "../src/core/codemode/regex-vm.ts";
 
 describe("prop: codemode parser totality, Pike regex VM bounds, and mutation key canonicalization", () => {
+	it("distinguishes named captures and both signs and directions of lookaround", () => {
+		expect(parseRegExp("(?<word>a)", "").groupNames.word).toBe(1);
+		for (const [marker, direction, positive] of [
+			["=", "ahead", true],
+			["!", "ahead", false],
+			["<=", "behind", true],
+			["<!", "behind", false],
+		] as const) {
+			expect(parseRegExp(`(?${marker}a)`, "").ast).toMatchObject({ kind: "lookaround", direction, positive });
+			expect(() => parseRegExp(`(?${marker}a`, "")).toThrow(`Unterminated look${direction}`);
+			expect(() => parseRegExp(`(?${marker}a+)`, "")).toThrow("Quantified lookarounds");
+		}
+	});
+
 	it("Pike regex VM terminates strictly within budget on nested-quantifier adversarial inputs", () => {
 		const adversarialPatternArb = fc.constantFrom(
 			"(a+)+b",

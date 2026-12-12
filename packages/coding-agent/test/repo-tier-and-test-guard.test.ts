@@ -3,9 +3,11 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { collectEdgeGrants } from "../src/core/autonomy/edge-policy.ts";
+import { findRepositoryGitPaths } from "../src/core/autonomy/path-scope.ts";
 import {
 	classifyTier1BoundaryOperations,
 	enforceRepoTierBoundary,
+	readGitRemoteUrls,
 	resolveRepoTier,
 } from "../src/core/autonomy/repo-tier-policy.ts";
 import {
@@ -13,10 +15,47 @@ import {
 	enforceLocalTestOnDemand,
 	ownerTurnRequestsLocalTests,
 } from "../src/core/autonomy/test-execution-guard.ts";
+import { FooterDataProvider } from "../src/core/footer-data-provider.ts";
 import { normalizeOwnerRule } from "../src/core/project-rules/durable-owner-rules.ts";
 import { resolveEdgeSettings } from "../src/core/settings/autonomy-edge-settings.ts";
+import { findDirectoryProfileRoot } from "../src/core/settings/settings-rules.ts";
 
 describe("repo-tier two-tier approval policy", () => {
+	it("shares linked worktree discovery while keeping malformed scope boundaries local", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-linked-repo-"));
+		const main = join(root, "main");
+		const common = join(main, ".git");
+		const admin = join(common, "worktrees", "lane");
+		const lane = join(root, "lane");
+		const cwd = join(lane, "src");
+		try {
+			mkdirSync(admin, { recursive: true });
+			mkdirSync(cwd, { recursive: true });
+			writeFileSync(join(lane, ".git"), "gitdir: ../main/.git/worktrees/lane\n");
+			writeFileSync(join(admin, "commondir"), "../..\n");
+			writeFileSync(join(admin, "config"), '[remote "origin"]\nurl = local\n');
+			writeFileSync(join(common, "config"), '[remote "origin"]\nurl = local\n[remote "other"]\nurl = common\n');
+			expect(findRepositoryGitPaths(cwd)).toEqual({ root: lane, gitDirs: [admin, common], commonDir: common });
+			expect(findDirectoryProfileRoot(cwd)).toBe(main);
+			expect(readGitRemoteUrls(cwd)).toEqual(["local", "common"]);
+			const footer = new FooterDataProvider(cwd, { watchGit: false });
+			try {
+				expect(footer.getGitHeadRef()).toBeNull();
+				writeFileSync(join(admin, "HEAD"), "ref: refs/heads/work\n");
+				footer.setCwd(lane);
+				expect(footer.getGitHeadRef()).toBe("work");
+				writeFileSync(join(cwd, ".git"), "broken\n");
+				footer.setCwd(cwd);
+				expect(footer.getGitHeadRef()).toBeNull();
+				expect(findRepositoryGitPaths(cwd)).toEqual({ root: cwd, gitDirs: [] });
+				expect(readGitRemoteUrls(cwd)).toEqual(["local", "common"]);
+			} finally {
+				footer.dispose();
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 	it("resolves precedence overrides > client > shared > personal > defaultTier from repo-tiers.json", () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-repo-tiers-"));
 		try {

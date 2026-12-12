@@ -1,8 +1,8 @@
 /** Stable delivery identity shared by a scheduled bot turn and the jobs that turn places. */
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
 export const ROUTINE_BOT_CHANNEL = "routine";
 
 export function routineBotOccurrenceRef(occurrenceId: string): string {
-	return `routine:${createHash("sha256").update(occurrenceId).digest("hex").slice(0, 32)}`;
+	return `routine:${sha256Hex(occurrenceId).slice(0, 32)}`;
 }

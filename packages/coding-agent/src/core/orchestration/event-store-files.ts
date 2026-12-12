@@ -5,7 +5,9 @@
  */
 
 import { lstatSync, opendirSync, type Stats } from "node:fs";
+import { ignoreMissing } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
+import { isNonNegativeSafeInteger, isRecordObject } from "../util/value-guards.ts";
 import { OrchestrationEventStoreError } from "./event-store-errors.ts";
 
 export const MAX_CURSOR_BYTES = 64 * 1024;
@@ -18,30 +20,15 @@ export interface EventCursor {
 	tailBytes?: number;
 }
 
-/** What one lstat tells about a small state file; a change in any of it means re-read and re-parse. */
-interface FileSignature {
-	size: number;
-	mtimeMs: number;
-	ctimeMs: number;
-	ino: number;
-}
+export type SnapshotFileSignature = Pick<Stats, "size" | "mtimeMs" | "ctimeMs">;
 
 export interface SignedRead<T> {
-	signature: FileSignature;
+	signature: SnapshotFileSignature & Pick<Stats, "ino">;
 	value: T;
 }
 
-function fileSignature(stats: Stats): FileSignature {
-	return { size: stats.size, mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, ino: stats.ino };
-}
-
-function sameFileSignature(left: FileSignature, right: FileSignature): boolean {
-	return (
-		left.size === right.size &&
-		left.mtimeMs === right.mtimeMs &&
-		left.ctimeMs === right.ctimeMs &&
-		left.ino === right.ino
-	);
+export function sameSnapshotSignature(left: SnapshotFileSignature, right: SnapshotFileSignature): boolean {
+	return left.size === right.size && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs;
 }
 
 /**
@@ -60,41 +47,43 @@ export function readIfChanged<T>(
 	try {
 		stats = lstatSync(filePath);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw error;
+		return ignoreMissing(error);
 	}
-	const signature = fileSignature(stats);
-	if (cached && sameFileSignature(cached.signature, signature)) return cached;
-	return { signature, value: parse() };
+	// The mutable pointer and cursor must also match the inode. An immutable snapshot is bound by its digest.
+	if (cached && sameSnapshotSignature(cached.signature, stats) && cached.signature.ino === stats.ino) return cached;
+	const { size, mtimeMs, ctimeMs, ino } = stats;
+	return { signature: { size, mtimeMs, ctimeMs, ino }, value: parse() };
+}
+
+/** Only a malformed derived cursor is disposable. Failure to read any file, including the cursor, is fatal. */
+export function readStoreJson(
+	filePath: string,
+	maxBytes: number,
+	kind: "cursor" | "snapshot baseline" | "projection snapshot" | `event ${string}`,
+): unknown {
+	let content: string | undefined;
+	try {
+		content = readBoundedTextFileSync(filePath, maxBytes, `Orchestration ${kind}`);
+		return JSON.parse(content);
+	} catch (error) {
+		if (kind === "cursor" && content !== undefined) return undefined;
+		const operation = kind === "cursor" ? "read" : "parse";
+		throw new OrchestrationEventStoreError(
+			`Failed to ${operation} orchestration ${kind}: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
 }
 
 export function parseCursor(filePath: string): EventCursor | undefined {
-	let content: string;
-	try {
-		content = readBoundedTextFileSync(filePath, MAX_CURSOR_BYTES, "Orchestration cursor");
-	} catch (error) {
-		throw new OrchestrationEventStoreError(
-			`Failed to read orchestration cursor: ${error instanceof Error ? error.message : String(error)}`,
-		);
-	}
-	try {
-		const parsed: unknown = JSON.parse(content);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-		const record = parsed as Record<string, unknown>;
-		if (record.version !== 1 || !Number.isSafeInteger(record.lastOrdinal) || Number(record.lastOrdinal) < 0) {
-			return undefined;
-		}
-		if (record.tailBytes !== undefined && (!Number.isSafeInteger(record.tailBytes) || Number(record.tailBytes) < 0)) {
-			return undefined;
-		}
-		return {
-			version: 1,
-			lastOrdinal: Number(record.lastOrdinal),
-			...(record.tailBytes !== undefined ? { tailBytes: Number(record.tailBytes) } : {}),
-		};
-	} catch {
+	const parsed = readStoreJson(filePath, MAX_CURSOR_BYTES, "cursor");
+	if (!isRecordObject(parsed) || parsed.version !== 1 || !isNonNegativeSafeInteger(parsed.lastOrdinal))
 		return undefined;
-	}
+	if (parsed.tailBytes !== undefined && !isNonNegativeSafeInteger(parsed.tailBytes)) return undefined;
+	return {
+		version: 1,
+		lastOrdinal: parsed.lastOrdinal,
+		...(parsed.tailBytes !== undefined ? { tailBytes: parsed.tailBytes } : {}),
+	};
 }
 
 function serialize(value: unknown): string {
@@ -140,8 +129,8 @@ export function forEachDirectoryEntrySync(dir: string, visit: (name: string) => 
 	try {
 		directory = opendirSync(dir);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-		throw error;
+		ignoreMissing(error);
+		return;
 	}
 	try {
 		for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) visit(entry.name);

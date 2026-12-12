@@ -7,13 +7,12 @@
 
 import type { BotOperatorMessageDispatchResult } from "../../core/delegation/bot-operator-message-options.ts";
 import type { PersistentBotView, PersistentTeamRecord } from "../../core/delegation/persistent-bot-team-store.ts";
-import { goalProgressMark } from "../../core/goals/goal-progress.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { nextRoutineAt, type RoutineDefinitionView } from "../../core/routines/routine-contract.ts";
 import { describeRoutineProgress, routineProgressLine } from "../../core/routines/routine-progress.ts";
 import { boundedLine } from "../../core/util/bounded-line.ts";
 import { routineScheduleLabel } from "./chat-routines.ts";
-import { botWatchCount, REMOTE_MARK } from "./components/bot-state-mark.ts";
+import { botActivityMarks, REMOTE_MARK } from "./components/bot-state-mark.ts";
 
 /** The bots this session knows, one line each: its id, its roles, its state, its model and what waits for it. */
 export function formatBotList(bots: readonly PersistentBotView[]): string {
@@ -22,11 +21,8 @@ export function formatBotList(bots: readonly PersistentBotView[]): string {
 	return bots
 		.map((bot) => {
 			const unread = (bot.unreadCount ?? 0) > 0 ? words.unread(bot.unreadCount ?? 0) : "";
-			const scheduled = (bot.routineCount ?? 0) > 0 ? ` · ⏱${bot.routineCount}` : "";
-			const watching = (bot.watchCount ?? 0) > 0 ? ` · ${botWatchCount(bot.watchCount ?? 0)}` : "";
-			const goal = bot.goal ? ` · ${goalProgressMark(bot.goal)}` : "";
 			const role = `${bot.leader ? words.leaderMark : ""}${bot.remote ? words.remoteMark(REMOTE_MARK) : ""}`;
-			return `${bot.agentId}${role} · ${interfaceText().common.botState(bot.state)} · ${bot.modelRef}${unread}${scheduled}${watching}${goal}`;
+			return `${bot.agentId}${role} · ${interfaceText().common.botState(bot.state)} · ${bot.modelRef}${unread}${botActivityMarks(bot)}`;
 		})
 		.join("\n");
 }

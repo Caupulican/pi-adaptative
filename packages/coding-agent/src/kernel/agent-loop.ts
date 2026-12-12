@@ -25,6 +25,7 @@ import { collapseDegenerateAssistantMessage, StreamingDegenerationDetector } fro
 import type {
 	AgentContext,
 	AgentLoopConfig,
+	AgentRunawayStopInfo,
 	BeforeToolCallResult,
 	ProviderRequestPrefixState,
 	StreamFn,
@@ -63,6 +64,7 @@ import {
 	normalizeToolSignature,
 	noteToolFailureInBatch,
 	rememberToolFailure,
+	retainToolFailure,
 	type ToolFailureContextMemory,
 	type ToolFailureMemoryRecord,
 	type ToolFailureMemoryTracker,
@@ -91,7 +93,6 @@ import {
 	capturePreHookReceipts,
 	cloneExecutionArgs,
 	cloneToolEventArgs,
-	createToolResultMessage,
 	declineCallsAfterCompletion,
 	detailsWithoutVerification,
 	drainPendingBackgroundCompletions,
@@ -132,8 +133,9 @@ import {
 	safeErrorMessage,
 } from "./types.ts";
 import { createEmptyUsage } from "./usage.ts";
+import { isEnabledSwitch } from "./utils/environment-flags.ts";
 import { sanitizeBinaryOutput } from "./utils/shell-output.ts";
-import { isPlainRecord } from "./utils/value-guards.ts";
+import { isPlainRecord, isRecordObject } from "./utils/value-guards.ts";
 import { retainedVerificationDetails, VerificationObligationTracker } from "./verification-obligations.ts";
 import { isExternalEvidenceMessage } from "./worker-control-stamp.ts";
 
@@ -485,7 +487,7 @@ async function runLoop(
 		...config,
 		providerRequestPrefixState,
 		onTransientRecordsCommitted: emitCommittedTransientRecords,
-		toolArgumentRepairEnabled: !isToolArgumentRepairEmergencyDisabled(),
+		toolArgumentRepairEnabled: !isEnabledSwitch(toolEnvironment()?.PI_TOOL_REPAIR_DISABLED),
 	};
 	const validationFailureTracker: ToolValidationFailureTracker = new Map();
 	const repairTeachTracker: ToolRepairTeachTracker = new Map();
@@ -771,13 +773,41 @@ async function runLoop(
 			// keyed on the ledger's own count, not on batch or result-text repetition.
 			const repeatLimit = config.maxRepeatedFailures ?? DEFAULT_MAX_REPEATED_FAILURES;
 			const repeated = repeatLimit > 0 && toolCalls.length > 0 ? mostRepeatedToolFailure(toolResults) : undefined;
+			let runaway: AgentRunawayStopInfo | undefined;
 			if (repeated && repeated.occurrence >= repeatLimit) {
-				config.onRunawayStop?.({
+				runaway = {
 					reason: "repeated_tool_call",
 					signature: repeated.failureKey,
 					repeats: repeated.occurrence,
 					...(repeated.diagnostic ? { detail: repeated.diagnostic } : {}),
-				});
+				};
+			} else if (stallLimit > 0 && toolCalls.length > 0) {
+				const signature = normalizeToolSignature(toolCalls.map((c) => [c.name, c.arguments ?? null]));
+				const stagnantSignature = `${signature}:${toolResultBatchSignature(toolResults)}`;
+				stagnantResultWindow.push(stagnantSignature);
+				if (stagnantResultWindow.length > STAGNANT_RESULT_REPEAT_LIMIT * STALL_WINDOW_PERIODS) {
+					stagnantResultWindow.shift();
+				}
+				const unchangedBatches = toolResultProgress.observe(toolCalls, toolResults);
+				if (
+					repeatsToolCallPattern(stagnantResultWindow, STAGNANT_RESULT_REPEAT_LIMIT) ||
+					unchangedBatches >= STAGNANT_RESULT_REPEAT_LIMIT
+				) {
+					runaway = {
+						reason: "stagnant_tool_cycle",
+						signature,
+						repeats: STAGNANT_RESULT_REPEAT_LIMIT,
+					};
+				} else {
+					// Count only suffix cycles. A recurring check among distinct edits can still make progress.
+					stallWindow.push(signature);
+					if (stallWindow.length > stallLimit * STALL_WINDOW_PERIODS) stallWindow.shift();
+					if (repeatsToolCallPattern(stallWindow, stallLimit))
+						runaway = { reason: "repeated_tool_call", signature, repeats: stallLimit };
+				}
+			}
+			if (runaway) {
+				config.onRunawayStop?.(runaway);
 				await streamToollessClosingTurn(
 					currentContext,
 					newMessages,
@@ -790,65 +820,7 @@ async function runLoop(
 					previousAssistantForDegenerateCollapse,
 					verificationObligations,
 				);
-				await emit({ type: "agent_end", messages: newMessages });
-				return;
-			}
-
-			// Runaway-loop backstop (cost guard): detect only a repeated suffix cycle. Counting
-			// signatures anywhere in the window falsely stopped progressing workflows whose status
-			// checks recurred among distinct edits, reads, and verification operations.
-			if (stallLimit > 0 && toolCalls.length > 0) {
-				const signature = normalizeToolSignature(toolCalls.map((c) => [c.name, c.arguments ?? null]));
-				const stagnantSignature = `${signature}:${toolResultBatchSignature(toolResults)}`;
-				stagnantResultWindow.push(stagnantSignature);
-				if (stagnantResultWindow.length > STAGNANT_RESULT_REPEAT_LIMIT * STALL_WINDOW_PERIODS) {
-					stagnantResultWindow.shift();
-				}
-				const unchangedBatches = toolResultProgress.observe(toolCalls, toolResults);
-				if (
-					repeatsToolCallPattern(stagnantResultWindow, STAGNANT_RESULT_REPEAT_LIMIT) ||
-					unchangedBatches >= STAGNANT_RESULT_REPEAT_LIMIT
-				) {
-					config.onRunawayStop?.({
-						reason: "stagnant_tool_cycle",
-						signature,
-						repeats: STAGNANT_RESULT_REPEAT_LIMIT,
-					});
-					await streamToollessClosingTurn(
-						currentContext,
-						newMessages,
-						config,
-						continuationState,
-						providerTurnLimit,
-						signal,
-						emit,
-						streamFn,
-						previousAssistantForDegenerateCollapse,
-						verificationObligations,
-					);
-					await emit({ type: "agent_end", messages: newMessages });
-					return;
-				}
-
-				stallWindow.push(signature);
-				if (stallWindow.length > stallLimit * STALL_WINDOW_PERIODS) stallWindow.shift();
-				if (repeatsToolCallPattern(stallWindow, stallLimit)) {
-					config.onRunawayStop?.({ reason: "repeated_tool_call", signature, repeats: stallLimit });
-					await streamToollessClosingTurn(
-						currentContext,
-						newMessages,
-						config,
-						continuationState,
-						providerTurnLimit,
-						signal,
-						emit,
-						streamFn,
-						previousAssistantForDegenerateCollapse,
-						verificationObligations,
-					);
-					await emit({ type: "agent_end", messages: newMessages });
-					return;
-				}
+				break run;
 			}
 
 			const nextTurnContext = {
@@ -1203,7 +1175,7 @@ async function executeToolCalls(
 	let batch: ExecutedToolCallBatch;
 	try {
 		batch =
-			config.toolExecution === "sequential" || isToolParallelismDisabled()
+			config.toolExecution === "sequential" || isEnabledSwitch(toolEnvironment()?.PI_TOOL_PARALLELISM_DISABLED)
 				? await executeToolCallsSequential(execCtx, toolCalls)
 				: await executeToolCallsPartitioned(execCtx, toolCalls);
 		if (typeof batch.handoff === "object")
@@ -1426,8 +1398,7 @@ async function executeBarrierToolCall(
 	execCtx.toolFailureRecoveryGate.apply(finalized.executionGateEffect);
 
 	await emitToolExecutionEnd(finalized, execCtx.emit);
-	const toolResultMessage = createToolResultMessage(finalized);
-	await emitToolResultMessage(toolResultMessage, execCtx.emit);
+	const { message: toolResultMessage } = await emitToolResultMessage(finalized, execCtx.emit);
 	// A handoff may publish a foreground placeholder, but a barrier call still owns the execution
 	// ordering contract. Do not let the caller continue until the detached execution has reached
 	// its normal policy-finalized terminal state.
@@ -1681,8 +1652,7 @@ async function executeToolCallsPartitioned(
 		// of the whole batch produces an identical observable event stream.
 		const settled = await pooledExecuteToolCalls(execCtx, group.entries, width);
 		for (const finalized of settled.finalized) {
-			const toolResultMessage = createToolResultMessage(finalized);
-			await emitToolResultMessage(toolResultMessage, execCtx.emit);
+			const { message: toolResultMessage } = await emitToolResultMessage(finalized, execCtx.emit);
 			orderedFinalizedCalls.push(finalized);
 			messages.push(toolResultMessage);
 		}
@@ -1918,24 +1888,8 @@ function toolValidationEscalationThreshold(config: AgentLoopConfig): number {
 	return config.toolValidationEscalationThreshold ?? DEFAULT_TOOL_VALIDATION_ESCALATION_THRESHOLD;
 }
 
-function isToolArgumentRepairEmergencyDisabled(): boolean {
-	const env = typeof process === "object" && process ? process.env : undefined;
-	const value = env?.PI_TOOL_REPAIR_DISABLED;
-	if (!value) return false;
-	return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
-}
-
-/**
- * S1 emergency switch. Bypasses partition scheduling and the pool entirely: every batch runs
- * through the legacy `executeToolCallsSequential` branch, same as `config.toolExecution ===
- * "sequential"`. Parsed exactly like `isToolArgumentRepairEmergencyDisabled` above (house pattern).
- * Takes precedence over `PI_TOOL_CONCURRENCY` and `AgentOptions.toolConcurrency`.
- */
-function isToolParallelismDisabled(): boolean {
-	const env = typeof process === "object" && process ? process.env : undefined;
-	const value = env?.PI_TOOL_PARALLELISM_DISABLED;
-	if (!value) return false;
-	return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
+function toolEnvironment(): Record<string, string | undefined> | undefined {
+	return typeof process === "object" && process ? process.env : undefined;
 }
 
 function isValidToolConcurrency(value: number): boolean {
@@ -1953,12 +1907,11 @@ function parseToolConcurrencyEnv(value: string | undefined): number | undefined 
 
 /**
  * S1 pool-width resolution. Precedence: `PI_TOOL_CONCURRENCY` env > `config.toolConcurrency` >
- * `DEFAULT_TOOL_CONCURRENCY`. Callers must check `isToolParallelismDisabled()` first - that switch
+ * `DEFAULT_TOOL_CONCURRENCY`. The PI_TOOL_PARALLELISM_DISABLED switch
  * bypasses this function entirely, it is not folded in here.
  */
 function resolveToolConcurrency(config: AgentLoopConfig): number {
-	const env = typeof process === "object" && process ? process.env : undefined;
-	const envConcurrency = parseToolConcurrencyEnv(env?.PI_TOOL_CONCURRENCY);
+	const envConcurrency = parseToolConcurrencyEnv(toolEnvironment()?.PI_TOOL_CONCURRENCY);
 	if (envConcurrency !== undefined) return envConcurrency;
 	if (config.toolConcurrency !== undefined && isValidToolConcurrency(config.toolConcurrency)) {
 		return config.toolConcurrency;
@@ -1979,13 +1932,7 @@ function recordValidationBounce(
 		repeats: (previous?.repeats ?? 0) + 1,
 		escalated: previous?.escalated ?? false,
 	};
-	tracker.delete(episodeKey);
-	tracker.set(episodeKey, episode);
-	while (tracker.size > MAX_TRACKED_VALIDATION_FAILURE_EPISODES) {
-		const oldest = tracker.keys().next().value;
-		if (oldest === undefined) break;
-		tracker.delete(oldest);
-	}
+	retainToolFailure(tracker, episodeKey, episode, MAX_TRACKED_VALIDATION_FAILURE_EPISODES);
 
 	const threshold = toolValidationEscalationThreshold(config);
 	if (threshold <= 0 || episode.repeats < threshold || episode.escalated) {
@@ -2041,10 +1988,9 @@ function truncateProviderValidationFeedback(value: string, maxChars: number): st
 
 function parserDiagnosticFromRawArguments(toolCall: AgentToolCall): string | undefined {
 	const rawArguments = toolCall.rawArguments;
-	if (!rawArguments || typeof rawArguments !== "object" || Array.isArray(rawArguments)) return undefined;
-	const candidate = rawArguments.parseDiagnostic;
-	if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return undefined;
-	const detail = candidate as Record<string, unknown>;
+	if (!isRecordObject(rawArguments)) return undefined;
+	const detail = rawArguments.parseDiagnostic;
+	if (!isRecordObject(detail)) return undefined;
 	const kind = typeof detail.kind === "string" ? detail.kind : "malformed call";
 	const offset =
 		typeof detail.offset === "number" && Number.isFinite(detail.offset) ? ` at offset ${detail.offset}` : "";
@@ -2197,7 +2143,7 @@ async function prepareToolCall(
 		const validatedArgs = validateToolArguments(tool, preparedToolCall, {
 			model: config.model.id,
 			provider: config.model.provider,
-			repairEnabled: config.toolArgumentRepairEnabled ?? !isToolArgumentRepairEmergencyDisabled(),
+			repairEnabled: config.toolArgumentRepairEnabled,
 			telemetry: (event) => {
 				validationEvent = event;
 			},

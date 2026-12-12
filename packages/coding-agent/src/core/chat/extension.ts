@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { getBundledResourcesDir } from "../../config.ts";
 import type { ReadonlySessionManager } from "../../kernel/session/session-manager.ts";
 import type { ExtensionAPI, ExtensionUIContext } from "../extensions/types.ts";
-import type { InboxExpiredUnread } from "../messaging/inbox.ts";
+import { expiredInboxKey, type InboxExpiredUnread } from "../messaging/inbox.ts";
 import { queuedRecordHoldsOriginRef } from "../queued-input-record.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { isWorkerSession } from "../session-role.ts";
@@ -88,9 +88,10 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 		}
 		const sentHops = message.metadata?.hops;
 		const hops = typeof sentHops === "number" && Number.isInteger(sentHops) && sentHops > 0 ? sentHops : 1;
+		const record = incomingPeerRecord(message, hops, MAX_REPLY_HOPS);
 		// A peer receives an ACK only when the session has taken the turn or its queued input.
 		const admission = new Promise<boolean>((resolve) => {
-			pi.sendUserMessage(incomingPrompt(message, hops, MAX_REPLY_HOPS), {
+			pi.sendUserMessage(incomingPrompt(message, record), {
 				deliverAs: "steer",
 				processSlashCommands: false,
 				origin: {
@@ -142,7 +143,7 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 					from: message.from,
 					to: message.to,
 					expectReply: message.expectReply,
-					replyAllowed: incomingPeerRecord(message, hops, MAX_REPLY_HOPS).replyAllowed,
+					replyAllowed: record.replyAllowed,
 					hops,
 					maxHops: MAX_REPLY_HOPS,
 					metadata: message.metadata,
@@ -163,7 +164,6 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 
 	// Expired mail is acknowledged in the inbox only once this session's branch holds the card that names it.
 	const toldExpired = new Set<string>();
-	const expiredKey = (item: InboxExpiredUnread) => `${item.sender}\0${item.id}`;
 	const handleExpired = (expired: readonly InboxExpiredUnread[]): boolean => {
 		const recorded = new Set(
 			(sessionManager?.getBranch() ?? []).flatMap((entry) =>
@@ -176,17 +176,17 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 					: [],
 			),
 		);
-		if (expired.every((item) => recorded.has(expiredKey(item)))) return true;
-		const untold = expired.filter((item) => !toldExpired.has(expiredKey(item)));
+		if (expired.every((item) => recorded.has(expiredInboxKey(item)))) return true;
+		const untold = expired.filter((item) => !toldExpired.has(expiredInboxKey(item)));
 		if (!sessionManager || untold.length === 0) return false;
-		for (const item of untold) toldExpired.add(expiredKey(item));
+		for (const item of untold) toldExpired.add(expiredInboxKey(item));
 		const senders = [...new Set(untold.map((item) => item.sender))];
 		sendVisibleCard({
 			customType: CHAT_CUSTOM_MESSAGE_TYPE,
 			// Sender ids come from the inbox file, unverified for expired mail: they reach the model only fenced.
 			content: `[pi-chat] ${untold.length} held ${untold.length === 1 ? "message" : "messages"} expired before this session collected ${untold.length === 1 ? "it" : "them"}; the oldest was sent ${untold[0]!.createdAt}. The bodies are gone: ask the sender to resend if it still matters. Sender ids as the inbox recorded them:\n${wrapUntrustedText(`${senders.slice(0, 8).join("\n")}${senders.length > 8 ? `\n(${senders.length - 8} more)` : ""}`, "pi-chat:expired-senders")}`,
 			display: true,
-			details: { kind: "expired", keys: untold.map(expiredKey) },
+			details: { kind: "expired", keys: untold.map(expiredInboxKey) },
 		});
 		return false;
 	};
@@ -211,6 +211,7 @@ export function piChatExtension(pi: ExtensionAPI, options: ChatExtensionOptions 
 		// Another session taking over this process leaves the mesh under its old id first.
 		if (bound.id !== runtime.identity.id) {
 			sessionManager = undefined;
+			runtime.inboundHops.clear();
 			await runtime.mesh.stop();
 		}
 		activeUi = ctx.ui;

@@ -26,11 +26,11 @@
  * a daemon of an older build run the service manager.
  */
 
-import { createHash } from "node:crypto";
 import { existsSync, type FSWatcher, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { APP_NAME } from "../../config.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { configFile, stateFile } from "../agent-paths.ts";
 import { daemonServiceEnvironment, environmentOnlyCredentialNames } from "../daemon-environment.ts";
@@ -105,7 +105,7 @@ export type AwayServiceResolution =
 /** The unit, label and task name of `agentDir`: one service per agent directory, as one daemon serves it. */
 export function awayServiceName(agentDir: string, separator: "-" | "."): string {
 	const app = APP_NAME.replace(/[^A-Za-z0-9_-]/g, "-") || "pi";
-	const hash = createHash("sha256").update(agentDir).digest("hex").slice(0, 12);
+	const hash = sha256Hex(agentDir).slice(0, 12);
 	return [app, "routines", hash].join(separator);
 }
 
@@ -346,19 +346,15 @@ export function renderAwayServiceDefinition(spec: AwayServiceSpec): string {
 
 /** The identity a current install must match: what the manager runs and where; the environment is refreshed by an install. */
 export function awayServiceDigest(spec: AwayServiceSpec): string {
-	return createHash("sha256")
-		.update(
-			JSON.stringify([
-				spec.platform,
-				spec.name,
-				spec.definitionPath,
-				spec.command,
-				spec.workingDirectory,
-				spec.user ?? "",
-				spec.uid ?? "",
-			]),
-		)
-		.digest("hex");
+	return sha256Json([
+		spec.platform,
+		spec.name,
+		spec.definitionPath,
+		spec.command,
+		spec.workingDirectory,
+		spec.user ?? "",
+		spec.uid ?? "",
+	]);
 }
 
 /** The agent directory's install record and the notice marker. */
@@ -478,9 +474,7 @@ function installCommands(spec: AwayServiceSpec, host: AwayServiceHost, existed: 
 		return [systemctl("daemon-reload"), systemctl("enable", unitName(spec)), systemctl("restart", unitName(spec))];
 	if (spec.platform === "darwin")
 		return [
-			...(existed
-				? [{ file: LAUNCHCTL, args: ["bootout", `${launchdDomain(spec)}/${spec.name}`], tolerated: true }]
-				: []),
+			...(existed ? uninstallCommands(spec, host) : []),
 			{ file: LAUNCHCTL, args: ["enable", `${launchdDomain(spec)}/${spec.name}`] },
 			{ file: LAUNCHCTL, args: ["bootstrap", launchdDomain(spec), spec.definitionPath] },
 		];
@@ -750,24 +744,23 @@ export interface AwayServiceInspection {
 	};
 }
 
-export function inspectAwayService(input: {
-	readonly store: PersistentBotTeamStore;
-	readonly projectDir: string;
-	readonly clock: TimerPort;
-	readonly autostart: RoutineAwayAutostart;
-	readonly host?: AwayServiceHost;
-}): AwayServiceInspection {
-	const host = input.host ?? processAwayServiceHost();
-	const agentDir = input.store.getAgentDir();
-	const resolution = resolveAwayServiceSpec(agentDir, input.projectDir, host);
+interface ResolvedAwayService extends AwayServiceManagerDeps {
+	readonly agentDir: string;
+	readonly resolution: AwayServiceResolution;
+}
+
+function inspectAwayService(
+	{ store, clock, host, agentDir, resolution }: ResolvedAwayService,
+	autostart: RoutineAwayAutostart,
+): AwayServiceInspection {
 	const record = readAwayServiceRecord(agentDir);
-	const now = input.clock.now();
-	const status = input.store.getDaemonStatus(now);
+	const now = clock.now();
+	const status = store.getDaemonStatus(now);
 	const unavailable = resolution.ok ? awayServiceManagerAbsence(resolution.spec, host) : resolution.reason;
 	const definitionPath =
 		record?.install?.definitionPath ?? (resolution.ok ? resolution.spec.definitionPath : undefined);
 	return {
-		autostart: input.autostart,
+		autostart,
 		...(unavailable !== undefined ? { unavailable } : {}),
 		installed: record?.install !== undefined && existsSync(record.install.definitionPath),
 		current: resolution.ok && isAwayServiceCurrent(record, resolution.spec),
@@ -811,11 +804,9 @@ function ageText(ms: number): string {
 }
 
 /** The explicit status: the inspection plus the manager's own state, and why an installed service runs no daemon. */
-export async function awayServiceStatus(
-	inspection: AwayServiceInspection,
-	spec: AwayServiceSpec | undefined,
-	deps: AwayServiceManagerDeps,
-): Promise<string[]> {
+async function awayServiceStatus(deps: ResolvedAwayService, autostart: RoutineAwayAutostart): Promise<string[]> {
+	const inspection = inspectAwayService(deps, autostart);
+	const spec = deps.resolution.ok ? deps.resolution.spec : undefined;
 	const words = interfaceText().botTeam;
 	const lines = [describeAwayServiceInspection(inspection)];
 	const { lease } = inspection;
@@ -871,8 +862,8 @@ export async function awayServiceStatus(
 		if (!lease.running && why) lines.push(words.serviceWhyNoDaemon(why));
 	}
 	const shellOnly = environmentOnlyCredentialNames(deps.host.env, [
-		configFile(deps.store.getAgentDir(), "auth.json"),
-		configFile(deps.store.getAgentDir(), "models.json"),
+		configFile(deps.agentDir, "auth.json"),
+		configFile(deps.agentDir, "models.json"),
 	]);
 	if (shellOnly.length > 0) lines.push(words.serviceShellCredentials(shellOnly.join(", ")));
 	lines.push(words.serviceGhSignIn);
@@ -910,12 +901,19 @@ export class AwayService {
 		this.deps = deps;
 	}
 
-	private host(): AwayServiceHost {
-		return this.deps.host ?? processAwayServiceHost();
-	}
-
-	private managerDeps(): AwayServiceManagerDeps {
-		return { store: this.deps.store(), clock: this.deps.clock, host: this.host(), signal: this.abort.signal };
+	/** Resolve once per operation so the manager uses the same home and host as the definition. */
+	private resolve(): ResolvedAwayService {
+		const store = this.deps.store();
+		const host = this.deps.host ?? processAwayServiceHost();
+		const agentDir = store.getAgentDir();
+		return {
+			store,
+			host,
+			agentDir,
+			clock: this.deps.clock,
+			signal: this.abort.signal,
+			resolution: resolveAwayServiceSpec(agentDir, this.deps.projectDir(), host),
+		};
 	}
 
 	/**
@@ -927,9 +925,8 @@ export class AwayService {
 		if (this.closed || awayWork === 0) return;
 		const mode = this.deps.autostart();
 		if (mode === "off") return;
-		const host = this.host();
-		const agentDir = this.deps.store().getAgentDir();
-		const resolution = resolveAwayServiceSpec(agentDir, this.deps.projectDir(), host);
+		const service = this.resolve();
+		const { host, agentDir, resolution } = service;
 		const record = readAwayServiceRecord(agentDir);
 		if (resolution.ok && isAwayServiceCurrent(record, resolution.spec)) return;
 		const unavailable = resolution.ok ? awayServiceManagerAbsence(resolution.spec, host) : resolution.reason;
@@ -948,18 +945,17 @@ export class AwayService {
 		if (this.refused === key) return;
 		if (!resolution.ok || unavailable !== undefined) {
 			this.refused = key;
-			const reason = resolution.ok ? (unavailable ?? key) : (unavailable ?? resolution.reason);
-			this.deps.warn(interfaceText().botTeam.serviceRefused(reason));
+			this.deps.warn(interfaceText().botTeam.serviceRefused(unavailable ?? key));
 			return;
 		}
-		void this.runInstall(resolution.spec).then((outcome) => {
+		void this.track(installAwayService(resolution.spec, service)).then((outcome) => {
 			if (outcome.ok || this.closed) return;
 			this.refused = key;
 			this.deps.warn(outcome.detail);
 		});
 	}
 
-	/** One manager operation (an install or a restart) at a time; `close` joins it. */
+	/** One manager operation at a time; `close` joins it. */
 	private track(operation: Promise<AwayServiceOutcome>): Promise<AwayServiceOutcome> {
 		const running = operation.finally(() => {
 			if (this.managing === running) this.managing = undefined;
@@ -968,22 +964,18 @@ export class AwayService {
 		return running;
 	}
 
-	private runInstall(spec: AwayServiceSpec): Promise<AwayServiceOutcome> {
-		return this.track(installAwayService(spec, this.managerDeps()));
-	}
-
 	/**
 	 * Replaces a running daemon of an older build through the installed service, so this machine's installed build runs
 	 * under the manager: only while the install is current and its manager is present, and not again in this runtime
 	 * after a restart for the same install failed. False when the service cannot take it (the caller launches the
 	 * daemon detached); `fallback` runs, once, with why a restart did not bring a daemon of this build up. An install or
-	 * restart in flight already restarts the service, so it is joined (true).
+	 * restart in flight already restarts the service. An explicit removal also takes precedence over replacement.
 	 */
 	replaceDaemon(fallback: (reason: string) => void): boolean {
 		if (this.closed) return false;
 		if (this.managing) return true;
-		const host = this.host();
-		const resolution = this.resolve();
+		const service = this.resolve();
+		const { host, resolution } = service;
 		if (
 			!resolution.ok ||
 			!isAwayServiceCurrent(readAwayServiceRecord(resolution.spec.agentDir), resolution.spec) ||
@@ -992,7 +984,7 @@ export class AwayService {
 			return false;
 		const key = awayServiceDigest(resolution.spec);
 		if (this.restartFailed === key) return false;
-		void this.track(restartAwayService(resolution.spec, this.managerDeps(), OWN_DAEMON_BUILD)).then((outcome) => {
+		void this.track(restartAwayService(resolution.spec, service, OWN_DAEMON_BUILD)).then((outcome) => {
 			if (outcome.ok || this.closed) return;
 			this.restartFailed = key;
 			fallback(outcome.detail);
@@ -1000,44 +992,43 @@ export class AwayService {
 		return true;
 	}
 
-	private resolve(): AwayServiceResolution {
-		return resolveAwayServiceSpec(this.deps.store().getAgentDir(), this.deps.projectDir(), this.host());
-	}
-
-	/** The explicit install: whatever `routines.away.autostart` says. */
-	async install(): Promise<AwayServiceOutcome> {
-		if (this.closed) return { ok: false, detail: interfaceText().botTeam.serviceClosing };
-		const resolution = this.resolve();
-		if (!resolution.ok) return { ok: false, detail: interfaceText().botTeam.serviceRefused(resolution.reason) };
-		await this.managing;
-		const outcome = await this.runInstall(resolution.spec);
+	/** Explicit commands ignore autostart. Callers waiting on the same operation must take turns. */
+	private async manage(action: "install" | "uninstall"): Promise<AwayServiceOutcome> {
+		while (!this.closed) {
+			await this.managing;
+			if (!this.managing) break;
+		}
+		const words = interfaceText().botTeam;
+		if (this.closed) return { ok: false, detail: words.serviceClosing };
+		const service = this.resolve();
+		const { resolution } = service;
+		if (!resolution.ok) {
+			const refuse = action === "install" ? words.serviceRefused : words.serviceNoServiceHere;
+			return { ok: false, detail: refuse(resolution.reason) };
+		}
+		if (action === "uninstall") return this.track(uninstallAwayService(resolution.spec, service));
+		const outcome = await this.track(installAwayService(resolution.spec, service));
 		if (outcome.ok) this.refused = undefined;
 		return outcome;
 	}
 
-	async uninstall(): Promise<AwayServiceOutcome> {
-		const resolution = this.resolve();
-		if (!resolution.ok) return { ok: false, detail: interfaceText().botTeam.serviceNoServiceHere(resolution.reason) };
-		await this.managing;
-		return uninstallAwayService(resolution.spec, this.managerDeps());
+	install(): Promise<AwayServiceOutcome> {
+		return this.manage("install");
+	}
+
+	uninstall(): Promise<AwayServiceOutcome> {
+		return this.manage("uninstall");
 	}
 
 	inspect(): AwayServiceInspection {
-		return inspectAwayService({
-			store: this.deps.store(),
-			projectDir: this.deps.projectDir(),
-			clock: this.deps.clock,
-			autostart: this.deps.autostart(),
-			host: this.host(),
-		});
+		return inspectAwayService(this.resolve(), this.deps.autostart());
 	}
 
 	async status(): Promise<string[]> {
-		const resolution = this.resolve();
-		return awayServiceStatus(this.inspect(), resolution.ok ? resolution.spec : undefined, this.managerDeps());
+		return awayServiceStatus(this.resolve(), this.deps.autostart());
 	}
 
-	/** Stops an install or restart in flight (its manager command is aborted) and joins it. */
+	/** Prevent queued commands from starting and abort and join the active manager operation. */
 	async close(): Promise<void> {
 		this.closed = true;
 		this.abort.abort();

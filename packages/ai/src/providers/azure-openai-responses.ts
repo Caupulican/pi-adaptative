@@ -1,30 +1,21 @@
 import { AzureOpenAI } from "openai";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses.js";
-import { canReuseProviderInput } from "../history-work.ts";
 import type { Context, Model, SimpleStreamOptions, StreamFunction, StreamOptions } from "../types.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
-import { retryProviderRequest } from "../utils/provider-retry.ts";
+import { prepareResponsesRequest } from "./openai-client.ts";
 import { type AzureRouteOptions, resolveAzureConfig, resolveDeploymentName } from "./openai-endpoints.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
-import {
-	buildResponsesInstructions,
-	convertResponsesMessages,
-	convertResponsesTools,
-	createOpenAIResponsesToolNameMap,
-	processResponsesStream,
-} from "./openai-responses-shared.ts";
+import { buildResponsesInput, processResponsesStream } from "./openai-responses-shared.ts";
 import {
 	applyProviderPayloadHook,
-	assertProviderTransportAuthorized,
 	beginAssistantResponseStream,
 	buildClampedSimpleOptions,
 	completeAssistantStream,
 	createAssistantMessage,
-	createProviderRetryOptions,
-	createRetryFreeRequestOptions,
 	markProviderTransportPreWire,
 	propagateProviderTransportGuard,
+	requireProviderApiKey,
 	terminateAssistantStreamWithError,
 	wrapProviderWireFetch,
 } from "./provider-runtime.ts";
@@ -59,22 +50,12 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 
 		try {
 			// Create Azure OpenAI client
-			const apiKey = options?.apiKey;
-			if (!apiKey) {
-				throw new Error(`No API key for provider: ${model.provider}`);
-			}
+			const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 			const client = createClient(model, apiKey, options);
-			const toolNameMap = createOpenAIResponsesToolNameMap(context.tools ?? []);
-			const params = await applyProviderPayloadHook(
-				buildParams(model, context, options, deploymentName),
-				model,
-				options?.onPayload,
-			);
-			const requestOptions = createRetryFreeRequestOptions(options);
-			const { data: openaiStream, response } = await retryProviderRequest(() => {
-				assertProviderTransportAuthorized(options);
-				return client.responses.create(params, requestOptions).withResponse();
-			}, createProviderRetryOptions(options));
+			const { params: payload, toolNameMap } = buildParams(model, context, options, deploymentName);
+			const params = await applyProviderPayloadHook(payload, model, options?.onPayload);
+			const send = prepareResponsesRequest(params, options);
+			const { data: openaiStream, response } = await send(client);
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
 
 			await processResponsesStream(openaiStream, output, stream, model, { toolNameMap });
@@ -136,33 +117,19 @@ function buildParams(
 	options: AzureOpenAIResponsesOptions | undefined,
 	deploymentName: string,
 ) {
-	const toolNameMap = createOpenAIResponsesToolNameMap(context.tools ?? []);
-	const messages = convertResponsesMessages(
+	const { prompt, limits, tools, toolNameMap } = buildResponsesInput(
 		model,
 		context,
+		options,
 		AZURE_TOOL_CALL_PROVIDERS,
-		canReuseProviderInput(context.messages, options?.onPayload) ? { reuseAcceptedPrefix: true } : { toolNameMap },
 	);
-
 	const params: ResponseCreateParamsStreaming = {
 		model: deploymentName,
-		instructions: buildResponsesInstructions(context),
-		input: messages,
-		stream: true,
+		...prompt,
 		prompt_cache_key: options?.cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId),
+		...limits,
+		...(tools ? { tools } : {}),
 	};
-
-	if (options?.maxTokens) {
-		params.max_output_tokens = options?.maxTokens;
-	}
-
-	if (options?.temperature !== undefined) {
-		params.temperature = options?.temperature;
-	}
-
-	if (context.tools && context.tools.length > 0) {
-		params.tools = convertResponsesTools(context.tools, { toolNameMap });
-	}
 
 	if (model.reasoning) {
 		if (options?.reasoningEffort || options?.reasoningSummary !== undefined) {
@@ -181,5 +148,5 @@ function buildParams(
 		}
 	}
 
-	return params;
+	return { params, toolNameMap };
 }

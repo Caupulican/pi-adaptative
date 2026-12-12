@@ -1,26 +1,19 @@
-/**
- * Local-runtime (Ollama) lifecycle controller.
- *
- * Extracted verbatim from agent-session.ts (god-file decomposition). Owns the cached, per-server
- * {@link OllamaRuntime} instances, the "confirmed up this session" flag, and the router's readiness
- * gate for a turn routed to a local (`ollama`) model and graceful tier-escalation fallback. Takes narrow deps (agent dir, a last-assistant-message
- * accessor, the session's event emitter, and the router's own tier resolver) rather than
- * the whole AgentSession.
- */
-
+/** Owns session-local runtime processes and model readiness. */
 import { totalmem } from "node:os";
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
 import type { AgentSessionEvent } from "./agent-session-contracts.ts";
-import type { RouteDecision } from "./autonomy/contracts.ts";
 import { type PrismLlamaCppDeps, PrismLlamaCppRuntime } from "./models/llamacpp-runtime.ts";
 import { HF_TRANSFORMERS_PROVIDER, OLLAMA_PROVIDER } from "./models/local-registration.ts";
 import {
 	type LocalRuntimeDeps,
+	localRuntimeServerUrl,
+	normalizeOllamaBaseUrl,
 	OllamaRuntime,
 	resolveTransformersBaseUrl,
 	TransformersRuntime,
 } from "./models/local-runtime.ts";
 import { isLoopbackModelEndpoint } from "./models/model-endpoint.ts";
+import { formatModelRef } from "./models/model-identity.ts";
 import { matchesInstalledLocalModel } from "./models/model-ref.ts";
 import {
 	ensurePrismModelFilesThenServe,
@@ -38,21 +31,13 @@ import {
 } from "./models/runtime-arbiter.ts";
 import { KeyedSingleFlight } from "./models/runtime-operation-coordinator.ts";
 
-/** User-facing router tiers in ascending order — "learning" is never selected for a user turn, so
- * it has no place in the escalation ladder (#27's ensureRouteModelReady walks this forward only). */
-const MODEL_ROUTER_TIER_ORDER: readonly ("cheap" | "medium" | "expensive")[] = ["cheap", "medium", "expensive"];
-
 const LOCAL_MODEL_ANTI_THRASH_MS = 5 * 60_000;
 const RUNTIME_RECONCILED_REASON = "runtime_reconciled";
 
-interface RuntimeOperationFence {
-	readonly key: string;
+interface RuntimeOperation {
 	readonly controller: AbortController;
-}
-
-interface RuntimeReadinessOperation {
-	readonly confirmedKey: string;
-	readonly fence: RuntimeOperationFence;
+	readonly signal: AbortSignal;
+	readonly runtime: OllamaRuntime | TransformersRuntime | PrismLlamaCppRuntime;
 }
 
 interface LocalRuntimeReadiness {
@@ -61,19 +46,22 @@ interface LocalRuntimeReadiness {
 	installGuide?: string[];
 }
 
-function parseWrongOllamaStoreReason(
-	reason: string,
-): { activePath: string; modelCount: number; ownedPath: string } | undefined {
-	if (!reason.startsWith("wrong_store:")) return undefined;
-	const parts = reason.slice("wrong_store:".length).split(":");
-	if (parts.length < 3) return undefined;
-	const [activePath, countText, ...ownedPathParts] = parts;
-	const modelCount = Number(countText);
-	return {
-		activePath,
-		modelCount: Number.isFinite(modelCount) ? modelCount : 0,
-		ownedPath: ownedPathParts.join(":"),
-	};
+/** Process ownership can be shared. Admission and confirmation always belong to one exact model. */
+function managedTarget(model: Model<Api>) {
+	let kind: "ollama" | "transformers" | "llamacpp";
+	let serverUrl: string;
+	if (model.provider === OLLAMA_PROVIDER || model.provider === HF_TRANSFORMERS_PROVIDER) {
+		if (!isLoopbackModelEndpoint(model.baseUrl)) return undefined;
+		kind = model.provider === OLLAMA_PROVIDER ? "ollama" : "transformers";
+		serverUrl =
+			kind === "ollama"
+				? normalizeOllamaBaseUrl(model.baseUrl)
+				: resolveTransformersBaseUrl(model.id, model.baseUrl);
+	} else if (isPiManagedPrismLlamaCppModel(model)) {
+		kind = "llamacpp";
+		serverUrl = localRuntimeServerUrl(model.baseUrl);
+	} else return undefined;
+	return { kind, serverUrl, key: `${model.provider}\0${serverUrl}\0${model.id}` };
 }
 
 export interface LocalRuntimeControllerDeps {
@@ -87,21 +75,16 @@ export interface LocalRuntimeControllerDeps {
 	/** The session's last assistant message, to detect a just-failed local call and drop a stale
 	 * "confirmed up" flag. */
 	getLastAssistantMessage(): AssistantMessage | undefined;
-	/** Emits a warning when a runtime is unavailable or route selection changes. */
+	/** Emits a warning when a runtime is unavailable. */
 	emit(event: AgentSessionEvent): void;
-	/** Resolves the model configured for a router tier, respecting configured auth — owned by the
-	 * router itself, not this controller. */
-	resolveConfiguredTierModel(tier: "medium" | "expensive"): Model<Api> | undefined;
-	/** `${provider}/${id}` label for warnings. */
-	formatModel(model: Model<Api>): string;
 	/** Check whether an operator disabled a given local runtime in settings. */
 	isRuntimeDisabled?(runtime: "ollama" | "llamacpp" | "transformers"): boolean;
 }
 
 export class LocalRuntimeController {
-	/** Lazy, cached by baseUrl so the router path and any other caller share one instance per server. */
+	/** Lazy, cached by baseUrl so foreground and background callers share one instance per server. */
 	private readonly _runtimes = new Map<string, OllamaRuntime>();
-	/** Lazy, cached by model+baseUrl so the router and `/models` share one sidecar handle per HF model. */
+	/** Lazy, cached by model+baseUrl so inference and `/models` share one sidecar handle per HF model. */
 	private readonly _transformersRuntimes = new Map<string, TransformersRuntime>();
 	/** Lazy, cached (not baseUrl-keyed like the two above — pi's prism install is a single managed
 	 * instance under agentDir, never an externally-configured server) so `/models add`, `/models
@@ -109,14 +92,11 @@ export class LocalRuntimeController {
 	 * reliably reattach to a process this session started (`stop()`/`isRunning()` rely on in-memory
 	 * child-process state). */
 	private _prismLlamaCppRuntime: PrismLlamaCppRuntime | undefined;
-	/** Server URLs confirmed reachable THIS session — skips the health-check round trip on every
-	 * local-routed turn once warm. Keyed the same way as _runtimes. */
-	private readonly _confirmedUp = new Set<string>();
 	/** All live runtime adapters participate in one session-wide residency view. */
 	private readonly _residencyAdapters = new Map<string, RuntimeResidencyAdapter>();
 	private readonly _recentEvictions: RuntimeEvictionRecord[] = [];
-	/** Exact-model readiness generations. Reconcile aborts only removed models; retained work keeps its fence. */
-	private readonly _runtimeOperationFences = new Map<string, AbortController>();
+	/** In-flight or admitted models. A stop invalidates every admission for that process. */
+	private readonly _operations = new Map<string, RuntimeOperation>();
 	/** Exact provider/server/model readiness shares detection, residency, download, and publication. */
 	private readonly _readiness = new KeyedSingleFlight<LocalRuntimeReadiness>();
 
@@ -126,14 +106,9 @@ export class LocalRuntimeController {
 		this.deps = deps;
 	}
 
-	/**
-	 * Shared {@link OllamaRuntime} for a given server, lazily created and cached by baseUrl so every
-	 * caller — the router's readiness gate below and any host UI's own model-lifecycle commands
-	 * (e.g. `/models`) — sees and can stop the SAME pi-managed process instead of each tracking its
-	 * own untracked child.
-	 */
+	/** Readiness checks and host commands share one managed process per server. */
 	getLocalRuntime(baseUrl?: string): OllamaRuntime {
-		const key = baseUrl ?? "default";
+		const key = normalizeOllamaBaseUrl(baseUrl);
 		let runtime = this._runtimes.get(key);
 		if (!runtime) {
 			runtime = new OllamaRuntime({ agentDir: this.deps.agentDir, baseUrl, deps: this.deps.localRuntimeDeps });
@@ -143,14 +118,14 @@ export class LocalRuntimeController {
 	}
 
 	getTransformersRuntime(modelId: string, baseUrl?: string): TransformersRuntime {
-		const resolvedBaseUrl = baseUrl?.replace(/\/$/, "") ?? resolveTransformersBaseUrl(modelId);
+		const resolvedBaseUrl = resolveTransformersBaseUrl(modelId, baseUrl);
 		const key = this._transformersRuntimeKey(modelId, resolvedBaseUrl);
 		let runtime = this._transformersRuntimes.get(key);
 		if (!runtime) {
 			runtime = new TransformersRuntime({
 				agentDir: this.deps.agentDir,
 				modelId,
-				baseUrl: resolvedBaseUrl,
+				baseUrl,
 				deps: this.deps.localRuntimeDeps,
 			});
 			this._transformersRuntimes.set(key, runtime);
@@ -173,142 +148,32 @@ export class LocalRuntimeController {
 		return this._prismLlamaCppRuntime;
 	}
 
-	/** models.json registers a local model's baseUrl as `<server>/v1` (OpenAI-compat); the runtime's
-	 * own health/boot endpoints are on the Ollama-native server root. */
-	deriveOllamaServerUrl(modelBaseUrl: string): string {
-		return modelBaseUrl.replace(/\/v1\/?$/, "");
-	}
-
-	private deriveOpenAICompatServerUrl(modelBaseUrl: string): string {
-		return modelBaseUrl.replace(/\/v1\/?$/, "");
-	}
-
-	private isManagedLocalProvider(provider: string): boolean {
-		return provider === OLLAMA_PROVIDER || provider === HF_TRANSFORMERS_PROVIDER;
-	}
-
-	/** Ollama/Transformers (provider-scoped) OR a pi-registered prism llama.cpp model (id-scoped —
-	 * see {@link isPiManagedPrismLlamaCppModel}, which never matches a user's own hand-configured
-	 * `llama-cpp` entry such as the built-in `llama-cpp/local` catalog model). */
-	private isManagedLocalModel(model: Model<Api>): boolean {
-		if (this.isManagedLocalProvider(model.provider)) return isLoopbackModelEndpoint(model.baseUrl);
-		return isPiManagedPrismLlamaCppModel(model);
-	}
-
-	/** Three-way readiness dispatch shared by ensureIsolatedModelReady/ensureForegroundModelReady/
-	 * ensureRouteModelReady — one place to add a new managed-local kind instead of tripling a ternary. */
-	private async ensureManagedLocalReadiness(model: Model<Api>): Promise<LocalRuntimeReadiness> {
-		if (model.provider === OLLAMA_PROVIDER) {
-			if (this.deps.isRuntimeDisabled?.("ollama")) {
-				return { ready: false, reason: "runtime disabled: ollama is disabled by operator settings" };
-			}
-			return this.ensureLocalModelReady(model);
-		}
-		if (model.provider === HF_TRANSFORMERS_PROVIDER) {
-			if (this.deps.isRuntimeDisabled?.("transformers")) {
-				return { ready: false, reason: "runtime disabled: transformers is disabled by operator settings" };
-			}
-			return this.ensureTransformersModelReady(model);
-		}
-		if (this.deps.isRuntimeDisabled?.("llamacpp")) {
-			return { ready: false, reason: "runtime disabled: llama.cpp / prism is disabled by operator settings" };
-		}
-		return this.ensurePrismLlamaCppModelReady(model);
-	}
-
-	/**
-	 * ALWAYS scoped to both the server AND the exact model — never bare `serverUrl`. A single Ollama
-	 * (or prism) server can host several models, and a serverUrl-only key let the FIRST model
-	 * confirmed on a server silently wave through every other model requested on that same server:
-	 * the cache hit at {@link ensureLocalModelReady}/{@link ensurePrismLlamaCppModelReady} short-
-	 * circuits BEFORE the installed-model check and the residency arbiter run, so a genuinely missing
-	 * model surfaced as a raw runtime error instead of `model_missing_on_server`, and residency
-	 * bookkeeping silently skipped a model it never actually admitted. Provider is also part of the
-	 * identity: adapters may expose the same model id and URL with different lifecycle semantics.
-	 */
-	private confirmationKey(model: Model<Api>, serverUrl: string): string {
-		return `${model.provider}\0${serverUrl}\0${model.id}`;
-	}
-
-	private invalidateIfLastCallFailed(model: Model<Api>, serverUrl: string): void {
-		const lastAssistant = this.deps.getLastAssistantMessage();
-		if (
-			lastAssistant?.stopReason === "error" &&
-			lastAssistant.provider === model.provider &&
-			lastAssistant.model === model.id
-		) {
-			this._confirmedUp.delete(this.confirmationKey(model, serverUrl));
-		}
-	}
-
-	private unconfirmedKey(model: Model<Api>, serverUrl: string): string {
-		const key = this.confirmationKey(model, serverUrl);
-		this.invalidateIfLastCallFailed(model, serverUrl);
-		return this._confirmedUp.has(key) ? "" : key;
-	}
-
-	private captureRuntimeOperation(model: Model<Api>, serverUrl: string): RuntimeOperationFence {
-		const key = this.confirmationKey(model, serverUrl);
-		let controller = this._runtimeOperationFences.get(key);
-		if (!controller || controller.signal.aborted) {
-			controller = new AbortController();
-			this._runtimeOperationFences.set(key, controller);
-		}
-		return { key, controller };
-	}
-
-	private beginRuntimeReadiness(model: Model<Api>, serverUrl: string): RuntimeReadinessOperation | undefined {
-		const confirmedKey = this.unconfirmedKey(model, serverUrl);
-		if (!confirmedKey) return undefined;
-		return { confirmedKey, fence: this.captureRuntimeOperation(model, serverUrl) };
-	}
-
-	private isRuntimeOperationCurrent(fence: RuntimeOperationFence): boolean {
-		return !fence.controller.signal.aborted && this._runtimeOperationFences.get(fence.key) === fence.controller;
-	}
-
-	private trackRuntimeOperation(fence: RuntimeOperationFence, ownsRuntime: () => boolean): () => boolean {
-		return () => this.isRuntimeOperationCurrent(fence) && ownsRuntime();
-	}
-
-	private publishRuntimeReady(confirmedKey: string, isCurrent: () => boolean): boolean {
-		if (!isCurrent()) return false;
-		this._confirmedUp.add(confirmedKey);
-		return true;
-	}
-
 	private reconciledReadiness(): { ready: false; reason: string } {
 		return { ready: false, reason: RUNTIME_RECONCILED_REASON };
 	}
 
-	private refusedResidency(result: { reason?: string }): { ready: false; reason: string } {
-		return { ready: false, reason: result.reason ?? "residency_refused" };
-	}
-
-	private ollamaResidencyAdapterId(serverUrl: string): string {
-		return `ollama:${serverUrl}`;
-	}
-
-	private transformersResidencyAdapterId(modelId: string, serverUrl: string): string {
-		return `transformers:${modelId}:${serverUrl}`;
-	}
-
-	private deleteResidencyAdapter(adapterId: string, adapter: RuntimeResidencyAdapter): void {
-		if (this._residencyAdapters.get(adapterId) === adapter) this._residencyAdapters.delete(adapterId);
-	}
-
-	private async ensureResidentWithAdapter(
+	private async admit(
 		model: Model<Api>,
-		adapterId: string,
-		adapter: RuntimeResidencyAdapter,
+		runtime: OllamaRuntime | TransformersRuntime,
 		bytes: number,
-		fence: RuntimeOperationFence,
-		ownsRuntime: () => boolean,
-	): Promise<{ ok: boolean; reason?: string }> {
-		const isCurrent = this.trackRuntimeOperation(fence, ownsRuntime);
-		if (!isCurrent()) return { ok: false, reason: RUNTIME_RECONCILED_REASON };
-		this._residencyAdapters.set(adapterId, adapter);
-		const arbiter = this.createResidencyArbiter();
+		signal: AbortSignal,
+	): Promise<string | undefined> {
+		const adapterId =
+			runtime instanceof OllamaRuntime ? `ollama:${runtime.baseUrl}` : `transformers:${model.id}:${runtime.baseUrl}`;
+		if (!this._residencyAdapters.has(adapterId)) {
+			// A stopped listener must not participate in another model's residency check.
+			runtime.lifetime.addEventListener("abort", () => this._residencyAdapters.delete(adapterId), { once: true });
+			this._residencyAdapters.set(
+				adapterId,
+				runtime instanceof OllamaRuntime
+					? new OllamaRuntimeResidencyAdapter(adapterId, runtime)
+					: new TransformersRuntimeResidencyAdapter(adapterId, runtime, model.id, bytes),
+			);
+		}
+		const arbiter = new RuntimeResidencyArbiter({
+			budgetBytes: Math.floor(totalmem() * 0.85),
+			adapters: [...this._residencyAdapters.values()],
+		});
 		try {
 			const nowMs = Date.now();
 			const plan = await arbiter.ensureResident(
@@ -326,72 +191,14 @@ export class LocalRuntimeController {
 					// must not front-run it with an empty generation.
 					loadModel: false,
 				},
-				fence.controller.signal,
+				signal,
 			);
+			if (plan.status !== "fits") return `residency_refused:${plan.reason}`;
 			this.recordEvictions(plan.evict, model.id, nowMs, adapterId);
-			if (!isCurrent()) {
-				this.deleteResidencyAdapter(adapterId, adapter);
-				return { ok: false, reason: RUNTIME_RECONCILED_REASON };
-			}
-			return plan.status === "fits" ? { ok: true } : { ok: false, reason: `residency_refused:${plan.reason}` };
+			return undefined;
 		} catch (error) {
-			if (!isCurrent()) {
-				this.deleteResidencyAdapter(adapterId, adapter);
-				return { ok: false, reason: RUNTIME_RECONCILED_REASON };
-			}
-			return { ok: false, reason: `residency_error:${error instanceof Error ? error.message : String(error)}` };
+			return `residency_error:${error instanceof Error ? error.message : String(error)}`;
 		}
-	}
-
-	private async ensureOllamaResident(
-		model: Model<Api>,
-		runtime: OllamaRuntime,
-		fence: RuntimeOperationFence,
-		knownSizeBytes?: number,
-	): Promise<{ ok: boolean; reason?: string }> {
-		let bytes = knownSizeBytes ?? 0;
-		if (knownSizeBytes === undefined) {
-			try {
-				const installed = await runtime.list();
-				bytes = installed.find((entry) => matchesInstalledLocalModel(model.id, entry.name))?.sizeBytes ?? 0;
-			} catch {
-				// Residency is best-effort; a list failure falls back to a zero-byte admission request.
-			}
-		}
-		const serverUrl = this.deriveOllamaServerUrl(model.baseUrl);
-		const adapterId = this.ollamaResidencyAdapterId(serverUrl);
-		return this.ensureResidentWithAdapter(
-			model,
-			adapterId,
-			new OllamaRuntimeResidencyAdapter(adapterId, runtime),
-			bytes,
-			fence,
-			() => this._runtimes.get(serverUrl) === runtime,
-		);
-	}
-
-	private async ensureTransformersResident(
-		model: Model<Api>,
-		runtime: TransformersRuntime,
-		fence: RuntimeOperationFence,
-	): Promise<{ ok: boolean; reason?: string }> {
-		const serverUrl = this.deriveOpenAICompatServerUrl(model.baseUrl);
-		const adapterId = this.transformersResidencyAdapterId(model.id, serverUrl);
-		return this.ensureResidentWithAdapter(
-			model,
-			adapterId,
-			new TransformersRuntimeResidencyAdapter(adapterId, runtime, model.id, 0),
-			0,
-			fence,
-			() => this._transformersRuntimes.get(this._transformersRuntimeKey(model.id, serverUrl)) === runtime,
-		);
-	}
-
-	private createResidencyArbiter(): RuntimeResidencyArbiter {
-		return new RuntimeResidencyArbiter({
-			budgetBytes: Math.floor(totalmem() * 0.85),
-			adapters: [...this._residencyAdapters.values()],
-		});
 	}
 
 	private recordEvictions(
@@ -413,223 +220,151 @@ export class LocalRuntimeController {
 		while (this._recentEvictions[0]?.atMs < cutoff) this._recentEvictions.shift();
 	}
 
-	/**
-	 * Readiness gate for every isolated/background completion. Unlike the foreground route gate it
-	 * never prompts or changes tiers: lanes either use the configured model or fail visibly.
-	 */
+	/** Isolated lanes report the reason and any available installation guidance. */
 	async ensureIsolatedModelReady(model: Model<Api>): Promise<void> {
-		if (!this.isManagedLocalModel(model)) return;
-		const readiness = await this.ensureManagedLocalReadiness(model);
+		const readiness = await this.ensureLocalModelReady(model);
 		if (readiness.ready) return;
 		const guide = readiness.installGuide?.length ? `\n${readiness.installGuide.join("\n")}` : "";
 		throw new Error(
-			`Managed local model ${this.deps.formatModel(model)} is unavailable for isolated execution (${readiness.reason}).${guide}`,
+			`Managed local model ${formatModelRef(model)} is unavailable for isolated execution (${readiness.reason}).${guide}`,
 		);
 	}
 
-	/**
-	 * Readiness gate for a manually selected/default foreground model when no router route owns the
-	 * turn. Missing runtimes are reported with their installation guidance.
-	 */
+	/** Report installation guidance for the selected foreground model. */
 	async ensureForegroundModelReady(model: Model<Api>): Promise<void> {
-		if (!this.isManagedLocalModel(model)) return;
-		const readiness = await this.ensureManagedLocalReadiness(model);
+		const readiness = await this.ensureLocalModelReady(model);
 		if (readiness.ready) return;
 		const detail = readiness.installGuide?.join("\n") ?? readiness.reason;
-		throw new Error(`Managed local model ${this.deps.formatModel(model)} is unavailable: ${detail}`);
+		throw new Error(`Managed local model ${formatModelRef(model)} is unavailable: ${detail}`);
 	}
 
-	/**
-	 * Ensure a routed managed-local model is actually reachable before the turn calls it. No-op (and
-	 * free) for non-local/API models. Caches a "confirmed up this session" flag per server (and per
-	 * Transformers model) so steady-state routing pays the health-check round trip once; invalidated
-	 * above when a prior local call failed so a dead sidecar gets re-detected instead of trusted.
-	 */
-	ensureLocalModelReady(model: Model<Api>): Promise<{ ready: boolean; reason: string; installGuide?: string[] }> {
-		if (model.provider !== OLLAMA_PROVIDER) {
-			return Promise.resolve({ ready: true, reason: "not_local" });
+	ensureLocalModelReady(model: Model<Api>): Promise<LocalRuntimeReadiness> {
+		const target = managedTarget(model);
+		if (!target) return Promise.resolve({ ready: true, reason: "remote_external_server" });
+		const { kind, key, serverUrl } = target;
+		if (this.deps.isRuntimeDisabled?.(kind)) {
+			const label = kind === "llamacpp" ? "llama.cpp / prism" : kind;
+			return Promise.resolve({
+				ready: false,
+				reason: `runtime disabled: ${label} is disabled by operator settings`,
+			});
 		}
-		if (!isLoopbackModelEndpoint(model.baseUrl)) {
-			return Promise.resolve({ ready: true, reason: "remote_external_server" });
-		}
-		const serverUrl = this.deriveOllamaServerUrl(model.baseUrl);
-		return this._readiness.run(this.confirmationKey(model, serverUrl), () =>
-			this.ensureLocalModelReadyTransaction(model, serverUrl),
-		);
-	}
-
-	private async ensureLocalModelReadyTransaction(
-		model: Model<Api>,
-		serverUrl: string,
-	): Promise<LocalRuntimeReadiness> {
-		const operation = this.beginRuntimeReadiness(model, serverUrl);
-		if (!operation) return { ready: true, reason: "confirmed_up_cached" };
-		const { confirmedKey, fence } = operation;
-		const runtime = this.getLocalRuntime(serverUrl);
-		const isCurrent = this.trackRuntimeOperation(fence, () => this._runtimes.get(serverUrl) === runtime);
-		const status = await runtime.detect();
-		if (!isCurrent()) return this.reconciledReadiness();
-		if (status.serverUp) {
-			// Server ownership is not a capability boundary. Reuse a configured user/system server
-			// when it exposes the requested model; this preserves its accelerator settings and warm
-			// cache instead of forcing a slower duplicate Pi-owned process/store.
-			const installedEntry = status.serverModels.find((entry) => matchesInstalledLocalModel(model.id, entry.name));
-			if (!installedEntry) {
-				return {
-					ready: false,
-					reason: `model_missing_on_server:${model.id}:${status.activeStore?.path ?? "external/unknown"}`,
-				};
-			}
-			const resident = await this.ensureOllamaResident(model, runtime, fence, installedEntry.sizeBytes);
-			if (!resident.ok) return this.refusedResidency(resident);
-			if (!this.publishRuntimeReady(confirmedKey, isCurrent)) return this.reconciledReadiness();
-			return {
-				ready: true,
-				reason: status.managedByPi ? "already_running_managed" : "already_running_configured_server",
-			};
-		}
-		if (!status.binaryPath) {
-			return { ready: false, reason: "binary_missing", installGuide: runtime.installGuide() };
-		}
-		const started = await runtime.start();
-		if (!isCurrent()) {
-			if (started.started) runtime.stop();
-			return this.reconciledReadiness();
-		}
-		if (started.started) {
-			let installedEntry: { name: string; sizeBytes: number } | undefined;
-			try {
-				const installed = await runtime.list();
-				if (!isCurrent()) {
-					runtime.stop();
-					return this.reconciledReadiness();
+		if (this._operations.get(key)?.signal.aborted) this._readiness.retire(key);
+		return this._readiness.run(key, async () => {
+			const previous = this._operations.get(key);
+			if (previous && !previous.signal.aborted && kind !== "llamacpp") {
+				const last = this.deps.getLastAssistantMessage();
+				if (last?.stopReason !== "error" || last.provider !== model.provider || last.model !== model.id) {
+					return { ready: true, reason: "confirmed_up_cached" };
 				}
-				installedEntry = installed.find((entry) => matchesInstalledLocalModel(model.id, entry.name));
-			} catch (error) {
-				runtime.stop();
-				if (!isCurrent()) return this.reconciledReadiness();
+			}
+			const runtime =
+				kind === "ollama"
+					? this.getLocalRuntime(model.baseUrl)
+					: kind === "transformers"
+						? this.getTransformersRuntime(model.id, model.baseUrl)
+						: this.getPrismLlamaCppRuntime();
+			const controller = new AbortController();
+			const signal = AbortSignal.any([controller.signal, runtime.lifetime]);
+			const operation = { controller, signal, runtime };
+			this._operations.set(key, operation);
+			let confirmed = false;
+			try {
+				const result =
+					runtime instanceof PrismLlamaCppRuntime
+						? await this.ensurePrismLlamaCppModelReady(model, runtime, serverUrl, signal)
+						: await this.prepareRuntime(model, runtime, signal, key);
+				if (controller.signal.aborted || (result.ready && signal.aborted)) return this.reconciledReadiness();
+				confirmed = result.ready && kind !== "llamacpp";
+				return result;
+			} finally {
+				if (!confirmed && this._operations.get(key) === operation) this._operations.delete(key);
+			}
+		});
+	}
+
+	private async prepareRuntime(
+		model: Model<Api>,
+		runtime: OllamaRuntime | TransformersRuntime,
+		signal: AbortSignal,
+		key: string,
+	): Promise<LocalRuntimeReadiness> {
+		const status = await runtime.detect();
+		if (signal.aborted) return this.reconciledReadiness();
+		let started = false;
+		let reason = "already_running";
+		if (!status.serverUp) {
+			const ollama = "serverModels" in status;
+			if (ollama ? !status.binaryPath : !status.runtimeInstalled) {
 				return {
 					ready: false,
-					reason: `model_list_failed_after_start:${error instanceof Error ? error.message : String(error)}`,
+					reason: ollama ? "binary_missing" : "runtime_missing",
+					installGuide: runtime.installGuide(),
 				};
 			}
-			if (!installedEntry) {
-				runtime.stop();
-				return { ready: false, reason: `model_missing_on_started_server:${model.id}` };
+			const result = await runtime.start();
+			started = result.started;
+			reason = result.reason;
+			// Another caller or a system listener may have won the race after detect().
+			if (
+				!started &&
+				reason !== "already_running" &&
+				reason !== "already_running_managed" &&
+				reason !== "already_running_system"
+			) {
+				return { ready: false, reason };
 			}
-			const resident = await this.ensureOllamaResident(model, runtime, fence, installedEntry.sizeBytes);
-			if (!resident.ok) {
-				runtime.stop();
-				return this.refusedResidency(resident);
-			}
-			if (!this.publishRuntimeReady(confirmedKey, isCurrent)) {
-				runtime.stop();
-				return this.reconciledReadiness();
+			if (signal.aborted) return this.reconciledReadiness();
+		} else if ("serverModels" in status) {
+			reason = status.managedByPi ? "already_running_managed" : "already_running_configured_server";
+		}
+
+		let bytes = 0;
+		let failure: string | undefined;
+		if (runtime instanceof OllamaRuntime && "serverModels" in status) {
+			if (status.serverModelsError) return { ready: false, reason: `model_list_failed:${status.serverModelsError}` };
+			try {
+				const installed = status.serverUp ? status.serverModels : await runtime.list(signal);
+				const entry = installed.find((item) => matchesInstalledLocalModel(model.id, item.name));
+				if (entry) bytes = entry.sizeBytes;
+				else
+					failure = status.serverUp
+						? `model_missing_on_server:${model.id}:${status.activeStore?.path ?? "external/unknown"}`
+						: `model_missing_on_started_server:${model.id}`;
+			} catch (error) {
+				failure = `model_list_failed_after_start:${error instanceof Error ? error.message : String(error)}`;
 			}
 		}
-		return { ready: started.started, reason: started.reason };
+		if (!failure && !signal.aborted) failure = await this.admit(model, runtime, bytes, signal);
+		if (signal.aborted) return this.reconciledReadiness();
+		if (!failure) return { ready: true, reason };
+
+		// A single start may serve multiple callers. Only roll back our own unshared Ollama start.
+		if (started && runtime instanceof OllamaRuntime) {
+			this._operations.delete(key);
+			const shared = [...this._operations.values()].some(
+				(other) => other.runtime === runtime && !other.signal.aborted,
+			);
+			if (!shared) runtime.stop();
+		}
+		return { ready: false, reason: failure };
 	}
 
-	ensureTransformersModelReady(
+	/** Prism must probe the actual served model each time and start only after both files verify. */
+	private async ensurePrismLlamaCppModelReady(
 		model: Model<Api>,
-	): Promise<{ ready: boolean; reason: string; installGuide?: string[] }> {
-		if (model.provider !== HF_TRANSFORMERS_PROVIDER) {
-			return Promise.resolve({ ready: true, reason: "not_transformers" });
-		}
-		if (!isLoopbackModelEndpoint(model.baseUrl)) {
-			return Promise.resolve({ ready: true, reason: "remote_external_server" });
-		}
-		const serverUrl = this.deriveOpenAICompatServerUrl(model.baseUrl);
-		return this._readiness.run(this.confirmationKey(model, serverUrl), () =>
-			this.ensureTransformersModelReadyTransaction(model, serverUrl),
-		);
-	}
-
-	private async ensureTransformersModelReadyTransaction(
-		model: Model<Api>,
+		runtime: PrismLlamaCppRuntime,
 		serverUrl: string,
+		signal: AbortSignal,
 	): Promise<LocalRuntimeReadiness> {
-		const operation = this.beginRuntimeReadiness(model, serverUrl);
-		if (!operation) return { ready: true, reason: "confirmed_up_cached" };
-		const { confirmedKey, fence } = operation;
-		const runtime = this.getTransformersRuntime(model.id, serverUrl);
-		const runtimeKey = this._transformersRuntimeKey(model.id, serverUrl);
-		const isCurrent = this.trackRuntimeOperation(fence, () => this._transformersRuntimes.get(runtimeKey) === runtime);
-		const status = await runtime.detect();
-		if (!isCurrent()) return this.reconciledReadiness();
-		if (status.serverUp) {
-			const resident = await this.ensureTransformersResident(model, runtime, fence);
-			if (!resident.ok) return this.refusedResidency(resident);
-			if (!this.publishRuntimeReady(confirmedKey, isCurrent)) return this.reconciledReadiness();
-			return { ready: true, reason: "already_running" };
-		}
-		if (!status.runtimeInstalled) {
-			return { ready: false, reason: "runtime_missing", installGuide: runtime.installGuide() };
-		}
-		const started = await runtime.start();
-		if (!isCurrent()) {
-			if (started.started || started.reason === "already_running") runtime.stop();
-			return this.reconciledReadiness();
-		}
-		if (started.started || started.reason === "already_running") {
-			const resident = await this.ensureTransformersResident(model, runtime, fence);
-			if (!resident.ok) {
-				if (resident.reason === RUNTIME_RECONCILED_REASON) runtime.stop();
-				return this.refusedResidency(resident);
-			}
-			if (!this.publishRuntimeReady(confirmedKey, isCurrent)) {
-				runtime.stop();
-				return this.reconciledReadiness();
-			}
-			return { ready: true, reason: started.reason };
-		}
-		return { ready: false, reason: started.reason };
-	}
-
-	/**
-	 * Readiness gate for a pi-registered prism llama.cpp model (Bonsai-27B) — "usable when needed",
-	 * not "served once at install time": healthy at its registered baseUrl -> proceed (no downloads,
-	 * no spawn); not healthy -> re-verify BOTH GGUF files exist on disk, re-downloading any missing
-	 * one, then serve with the vision projector ALWAYS attached (see
-	 * {@link ensurePrismModelFilesThenServe} — the sole path allowed to call `runtime.serve()` for
-	 * this model) -> proceed; any stage fails -> the turn fails with that stage's error and
-	 * llama-server is never spawned half-configured. No consent dialog here (contrast
-	 * foreground runtime installation). Reuses the model's already-registered
-	 * `contextWindow` for a re-serve rather than re-deriving from current host RAM, so a restarted
-	 * server can never end up with a different served context than the rest of the session (e.g.
-	 * compaction) already assumes.
-	 */
-	private ensurePrismLlamaCppModelReady(
-		model: Model<Api>,
-	): Promise<{ ready: boolean; reason: string; installGuide?: string[] }> {
-		if (!isPiManagedPrismLlamaCppModel(model)) {
-			return Promise.resolve({ ready: true, reason: "not_pi_managed_llama_cpp" });
-		}
-		const serverUrl = this.deriveOpenAICompatServerUrl(model.baseUrl);
-		return this._readiness.run(this.confirmationKey(model, serverUrl), () =>
-			this.ensurePrismLlamaCppModelReadyTransaction(model, serverUrl),
-		);
-	}
-
-	private async ensurePrismLlamaCppModelReadyTransaction(
-		model: Model<Api>,
-		serverUrl: string,
-	): Promise<LocalRuntimeReadiness> {
-		const fence = this.captureRuntimeOperation(model, serverUrl);
-		const runtime = this.getPrismLlamaCppRuntime();
-		const isCurrent = this.trackRuntimeOperation(fence, () => this._prismLlamaCppRuntime === runtime);
 		const probe = await probePrismLlamaCppServer(serverUrl, model.id, this.deps.prismLlamaCppDeps?.fetchFn);
-		if (!isCurrent()) return this.reconciledReadiness();
+		if (signal.aborted) return this.reconciledReadiness();
 		if (probe.status === "matching") {
 			return { ready: true, reason: "already_running" };
 		}
-		if (probe.status === "conflict") {
-			if (!runtime.isRunning() || !runtime.stop().stopped) {
-				return {
-					ready: false,
-					reason: `server_model_conflict:${probe.servedModelIds.join(",") || "unknown"}`,
-				};
-			}
+		// serve() rechecks identity and replaces an owned child only after its files are ready.
+		if (probe.status === "conflict" && !runtime.isRunning()) {
+			return { ready: false, reason: `server_model_conflict:${probe.servedModelIds.join(",") || "unknown"}` };
 		}
 		const descriptor = PRISM_LLAMACPP_DESCRIPTORS[model.id];
 		if (!descriptor) {
@@ -640,177 +375,54 @@ export class LocalRuntimeController {
 		const served = await ensurePrismModelFilesThenServe(
 			runtime,
 			descriptor,
-			{ port: PRISM_LLAMACPP_SERVE_PORT, numCtx: model.contextWindow },
+			{ port: PRISM_LLAMACPP_SERVE_PORT, numCtx: model.contextWindow, signal },
 			() => {},
 		);
-		if (!isCurrent()) {
-			runtime.stop();
-			return this.reconciledReadiness();
-		}
+		if (signal.aborted) return this.reconciledReadiness();
 		if (!served.ok) {
 			return { ready: false, reason: `${served.stage}:${served.error}` };
 		}
 		return { ready: true, reason: "started" };
 	}
 
-	/**
-	 * Router-swap gate (#27): a turn routed to a local model (any tier, including an executor-direct
-	 * route — both carry tier "cheap") must not dead-end the turn just because ollama isn't up.
-	 * Never a SILENT swap: every fallback is announced in a warning that states (i) the local model
-	 * was unavailable and WHY — binary missing surfaces the install guide inline; any other reason
-	 * gets a "check that ollama is running" hint — and (ii) which tier is now handling the turn, so
-	 * the cost shift is never a surprise. Escalates cheap -> medium -> expensive, skipping any
-	 * unconfigured intermediate tier, reusing the router's own existing "model unavailable"
-	 * resolution (resolveConfiguredTierModel) rather than inventing a new fallback mechanism.
-	 * Escalation is bounded: tier strictly increases each hop, so it terminates within two hops.
-	 */
-	async ensureRouteModelReady(
-		resolved: { decision: RouteDecision; model: Model<Api> } | undefined,
-	): Promise<{ decision: RouteDecision; model: Model<Api> } | undefined> {
-		let current = resolved;
-		while (current && this.isManagedLocalModel(current.model)) {
-			const readiness = await this.ensureManagedLocalReadiness(current.model);
-			if (readiness.ready) return current;
-
-			// Walk the remaining tiers in order (never back down to cheap) and take the first one that
-			// actually resolves — an unconfigured intermediate tier (e.g. no mediumModel set) must be
-			// skipped, not treated as "no fallback available".
-			const startIndex = MODEL_ROUTER_TIER_ORDER.indexOf(current.decision.tier as "cheap" | "medium" | "expensive");
-			let escalated: { tier: "medium" | "expensive"; model: Model<Api> } | undefined;
-			for (let i = startIndex + 1; startIndex !== -1 && i < MODEL_ROUTER_TIER_ORDER.length; i++) {
-				const tier = MODEL_ROUTER_TIER_ORDER[i] as "medium" | "expensive";
-				const model = this.deps.resolveConfiguredTierModel(tier);
-				if (model) {
-					escalated = { tier, model };
-					break;
-				}
-			}
-
-			const modelLabel = this.deps.formatModel(current.model);
-			const localRuntimeName =
-				current.model.provider === OLLAMA_PROVIDER
-					? "ollama"
-					: current.model.provider === HF_TRANSFORMERS_PROVIDER
-						? "Transformers"
-						: "prism llama.cpp";
-			const wrongStore = parseWrongOllamaStoreReason(readiness.reason);
-			const whyText = readiness.installGuide
-				? [
-						current.model.provider === OLLAMA_PROVIDER
-							? "the ollama binary is not installed."
-							: "the pi-managed Transformers runtime is not installed.",
-						...readiness.installGuide,
-					].join("\n")
-				: wrongStore
-					? `an Ollama server is already running with store ${wrongStore.activePath} (${wrongStore.modelCount} model(s)); pi's owned store is ${wrongStore.ownedPath}. Stop the other server or run /models import, then retry.`
-					: current.model.provider === OLLAMA_PROVIDER
-						? `its ${localRuntimeName} server is not reachable (${readiness.reason}) — check that ollama is running.`
-						: `its ${localRuntimeName} server is not reachable (${readiness.reason}) — check that the runtime is running.`;
-			const fallbackText = escalated
-				? `Falling back to the ${escalated.tier} tier for this turn.`
-				: "No other tier is configured — falling back to the session's default model.";
-			this.deps.emit({
-				type: "warning",
-				message: `Local model "${modelLabel}" is unavailable: ${whyText}\n${fallbackText}`,
-			});
-
-			if (!escalated) return undefined; // no higher tier resolves — caller falls back to the session default
-			current = {
-				model: escalated.model,
-				decision: {
-					...current.decision,
-					tier: escalated.tier,
-					fallbackFrom: current.decision.tier,
-					reasonCode: "local_model_not_ready_fallback",
-					reasons: [
-						...current.decision.reasons,
-						`Local model not ready (${readiness.reason}); escalated to ${escalated.tier}`,
-					],
-					model: this.deps.formatModel(escalated.model),
-				},
-			};
-		}
-		return current;
-	}
-
-	/**
-	 * Stop every pi-spawned local runtime (Ollama, Transformers, prism llama.cpp) that no longer
-	 * backs any model in `eligibleModels` — the caller's post-reload/profile-switch configuration
-	 * (typically: the foreground model plus whatever the model router's tiers still resolve to).
-	 * Called by the reload path so a local model dropped from the live configuration doesn't leave
-	 * its child process running untracked for the rest of the process lifetime.
-	 *
-	 * Never touches a server this session merely DETECTED (a user/system-run Ollama server, or any
-	 * server that was already up when first probed): {@link OllamaRuntime.stop}/
-	 * {@link TransformersRuntime.stop}/{@link PrismLlamaCppRuntime.stop} already no-op unless the
-	 * instance holds a live pi-spawned child-process handle (see each class's own `stop()`), so
-	 * calling `stop()` unconditionally on every cached instance below is safe by construction — it
-	 * can never kill a process pi didn't start.
-	 *
-	 * Never stops a runtime still backing an eligible model. Eligibility is checked at the SAME
-	 * granularity each map is keyed at: `_runtimes` is keyed by Ollama serverUrl (one server can host
-	 * several models), so it survives as long as ANY eligible model still points at that server;
-	 * `_transformersRuntimes` is keyed by (modelId, serverUrl) — one runtime per model, so eligibility
-	 * is exact; the prism runtime is a single pi-owned instance that survives while ANY eligible model
-	 * is pi-managed prism.
-	 *
-	 * The `_confirmedUp` cache is pruned separately, in ONE pass over every provider: since
-	 * `confirmationKey` is uniformly `${provider}\0${serverUrl}\0${model.id}` across every provider, a single
-	 * eligible-keys set built the same way covers all three providers. This also correctly drops a
-	 * model's stale confirmation even when its SERVER survives (e.g. two Ollama models on one server,
-	 * only one still eligible) — a case the coarser per-server runtime eviction above can't see on
-	 * its own.
-	 */
+	/** Retire removed models before stopping processes. Shared servers live until their last model leaves. */
 	reconcile(eligibleModels: readonly Model<Api>[]): void {
-		// Fence removed exact-model operations before any runtime is stopped. A continuation resuming
-		// from an earlier await then observes cancellation before it can start, evict, or publish.
-		const eligibleConfirmationKeys = new Set(
-			eligibleModels
-				.filter((model) => this.isManagedLocalModel(model))
-				.map((model) => this.confirmationKey(model, this.deriveOllamaServerUrl(model.baseUrl))),
-		);
-		for (const [key, controller] of this._runtimeOperationFences) {
-			if (eligibleConfirmationKeys.has(key)) continue;
-			controller.abort(new Error(RUNTIME_RECONCILED_REASON));
+		const eligibleKeys = new Set<string>();
+		const eligibleOllamaServers = new Set<string>();
+		const eligibleTransformersRuntimeKeys = new Set<string>();
+		let keepPrism = false;
+		for (const model of eligibleModels) {
+			const target = managedTarget(model);
+			if (!target) continue;
+			eligibleKeys.add(target.key);
+			if (target.kind === "ollama") eligibleOllamaServers.add(target.serverUrl);
+			else if (target.kind === "transformers")
+				eligibleTransformersRuntimeKeys.add(this._transformersRuntimeKey(model.id, target.serverUrl));
+			else keepPrism = true;
+		}
+		for (const [key, operation] of this._operations) {
+			if (eligibleKeys.has(key)) continue;
+			this._operations.delete(key);
 			this._readiness.retire(key);
-			this._runtimeOperationFences.set(key, new AbortController());
+			operation.controller.abort(new Error(RUNTIME_RECONCILED_REASON));
 		}
 
-		const eligibleOllamaServers = new Set(
-			eligibleModels
-				.filter((model) => model.provider === OLLAMA_PROVIDER && isLoopbackModelEndpoint(model.baseUrl))
-				.map((model) => this.deriveOllamaServerUrl(model.baseUrl)),
-		);
 		for (const [serverUrl, runtime] of this._runtimes) {
 			if (eligibleOllamaServers.has(serverUrl)) continue;
 			this._runtimes.delete(serverUrl);
-			this._residencyAdapters.delete(this.ollamaResidencyAdapterId(serverUrl));
 			this.stopRuntimeBestEffort(`Ollama runtime ${serverUrl}`, () => runtime.stop());
 		}
 
-		const eligibleTransformersRuntimeKeys = new Set(
-			eligibleModels
-				.filter((model) => model.provider === HF_TRANSFORMERS_PROVIDER && isLoopbackModelEndpoint(model.baseUrl))
-				.map((model) => this._transformersRuntimeKey(model.id, this.deriveOllamaServerUrl(model.baseUrl))),
-		);
 		for (const [runtimeKey, runtime] of this._transformersRuntimes) {
 			if (eligibleTransformersRuntimeKeys.has(runtimeKey)) continue;
 			this._transformersRuntimes.delete(runtimeKey);
-			this._residencyAdapters.delete(this.transformersResidencyAdapterId(runtime.modelId, runtime.baseUrl));
 			this.stopRuntimeBestEffort(`Transformers runtime ${runtimeKey.replace("\0", "/")}`, () => runtime.stop());
 		}
 
-		if (this._prismLlamaCppRuntime && !eligibleModels.some((model) => isPiManagedPrismLlamaCppModel(model))) {
+		if (this._prismLlamaCppRuntime && !keepPrism) {
 			const runtime = this._prismLlamaCppRuntime;
 			this._prismLlamaCppRuntime = undefined;
 			this.stopRuntimeBestEffort("prism llama.cpp runtime", () => runtime.stop());
-		}
-
-		// deriveOllamaServerUrl strips a trailing `/v1` regardless of provider (same body as the
-		// private deriveOpenAICompatServerUrl it mirrors), so it's safe to reuse here for every
-		// managed-local provider's baseUrl when building the confirmationKey-shaped eligible set.
-		for (const key of this._confirmedUp) {
-			if (!eligibleConfirmationKeys.has(key)) this._confirmedUp.delete(key);
 		}
 	}
 

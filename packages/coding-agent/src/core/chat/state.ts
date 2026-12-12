@@ -1,22 +1,21 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
-	closeSync,
 	existsSync,
-	fsyncSync,
 	mkdirSync,
-	openSync,
 	readdirSync,
 	readFileSync,
-	renameSync,
 	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
+import { isMissingFileError, readTextIfPresent, writeFileAtomicSync } from "../../kernel/storage/atomic-file.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { MessageInbox } from "../messaging/inbox.ts";
 import { isWorkerSession } from "../session-role.ts";
 import { appendBoundedJsonLineSync } from "../util/bounded-jsonl.ts";
+import { isNonNullObject } from "../util/value-guards.ts";
 import { CHAT_CONFIG_VERSION } from "./constants.ts";
 
 export type ChatConfig = {
@@ -92,41 +91,27 @@ function chmodBestEffort(targetPath: string, mode: number): void {
 	}
 }
 
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-	return typeof error === "object" && error !== null && "code" in error;
-}
-
-export function ensureChatStateDirs(root: string): void {
+export function ensureChatStateDirs(root: string): ChatStatePaths {
 	const paths = getChatStatePaths(root);
 	mkdirSync(paths.localSessions, { recursive: true, mode: 0o700 });
 	chmodBestEffort(paths.root, 0o700);
 	chmodBestEffort(dirname(paths.localSessions), 0o700);
 	chmodBestEffort(paths.localSessions, 0o700);
+	return paths;
 }
 
 export function readJsonFile<T>(filePath: string): T | undefined {
-	try {
-		return JSON.parse(readFileSync(filePath, "utf8")) as T;
-	} catch (error: unknown) {
-		if (isNodeError(error) && error.code === "ENOENT") return undefined;
-		throw error;
-	}
+	const text = readTextIfPresent(filePath);
+	return text === undefined ? undefined : JSON.parse(text);
 }
 
-export function atomicWriteJson(filePath: string, value: JsonValue, mode = 0o600): void {
-	mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-	chmodBestEffort(dirname(filePath), 0o700);
-	const tempPath = join(dirname(filePath), `.${basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
-	const fd = openSync(tempPath, "w", mode);
-	try {
-		writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-		fsyncSync(fd);
-	} finally {
-		closeSync(fd);
-	}
-	chmodBestEffort(tempPath, mode);
-	renameSync(tempPath, filePath);
-	chmodBestEffort(filePath, mode);
+export function writeChatState(
+	root: string,
+	...[name, value]: ["config", ChatConfig] | ["identity", ChatIdentity] | ["peers", { peers: PeerRecord[] }]
+): void {
+	const file = ensureChatStateDirs(root)[name];
+	writeFileAtomicSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flush: true });
+	chmodBestEffort(file, 0o600);
 }
 
 export function createDefaultChatConfig(now = new Date()): ChatConfig {
@@ -152,7 +137,7 @@ function readOrCreateSecretFile(file: string, beforeCreate?: () => void): string
 	try {
 		return readSecret();
 	} catch (error: unknown) {
-		if (!isNodeError(error) || error.code !== "ENOENT") throw error;
+		if (!isMissingFileError(error)) throw error;
 	}
 	beforeCreate?.();
 	const created = randomBytes(32).toString("hex");
@@ -160,7 +145,7 @@ function readOrCreateSecretFile(file: string, beforeCreate?: () => void): string
 		writeFileSync(file, `${created}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
 		return created;
 	} catch (error: unknown) {
-		if (!isNodeError(error) || error.code !== "EEXIST") throw error;
+		if (!isNonNullObject(error) || !("code" in error) || error.code !== "EEXIST") throw error;
 		return readSecret();
 	}
 }
@@ -188,7 +173,7 @@ function pruneCredentialFiles(dir: string, now: number): void {
 		try {
 			if (now - statSync(file).mtimeMs > CREDENTIAL_MAX_AGE_MS) unlinkSync(file);
 		} catch (error: unknown) {
-			if (!isNodeError(error) || error.code !== "ENOENT") throw error;
+			if (!isMissingFileError(error)) throw error;
 		}
 	}
 }
@@ -201,11 +186,10 @@ function pruneCredentialFiles(dir: string, now: number): void {
  */
 export function loadSessionCredential(root: string, peerId: string): string | undefined {
 	if (isWorkerSession()) return undefined;
-	ensureChatStateDirs(root);
-	const dir = getChatStatePaths(root).credentials;
+	const dir = ensureChatStateDirs(root).credentials;
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	chmodBestEffort(dir, 0o700);
-	const digest = createHash("sha256").update(`pi-chat-credential-v1\0${peerId}`).digest("hex").slice(0, 40);
+	const digest = sha256Hex(`pi-chat-credential-v1\0${peerId}`).slice(0, 40);
 	const file = join(dir, `${digest}.key`);
 	return readOrCreateSecretFile(file, () => pruneCredentialFiles(dir, Date.now()));
 }
@@ -214,28 +198,13 @@ export function readChatConfig(root: string): ChatConfig | undefined {
 	return readJsonFile<ChatConfig>(getChatStatePaths(root).config);
 }
 
-export function writeChatConfig(root: string, config: ChatConfig): void {
-	ensureChatStateDirs(root);
-	atomicWriteJson(getChatStatePaths(root).config, config as unknown as JsonValue);
-}
-
 export function readChatIdentity(root: string): ChatIdentity | undefined {
 	return readJsonFile<ChatIdentity>(getChatStatePaths(root).identity);
-}
-
-export function writeChatIdentity(root: string, identity: ChatIdentity): void {
-	ensureChatStateDirs(root);
-	atomicWriteJson(getChatStatePaths(root).identity, identity as unknown as JsonValue);
 }
 
 export function readChatPeers(root: string): PeerRecord[] {
 	const value = readJsonFile<{ peers?: PeerRecord[] }>(getChatStatePaths(root).peers);
 	return Array.isArray(value?.peers) ? value.peers : [];
-}
-
-export function writeChatPeers(root: string, peers: PeerRecord[]): void {
-	ensureChatStateDirs(root);
-	atomicWriteJson(getChatStatePaths(root).peers, { peers } as unknown as JsonValue);
 }
 
 const CHAT_AUDIT_LIMITS = {
@@ -249,9 +218,8 @@ const CHAT_AUDIT_LIMITS = {
 /** Records peer delivery metadata without letting an audit failure change the delivery result. */
 export function appendChatAudit(root: string, event: { [key: string]: JsonValue }): void {
 	try {
-		ensureChatStateDirs(root);
 		appendBoundedJsonLineSync(
-			getChatStatePaths(root).audit,
+			ensureChatStateDirs(root).audit,
 			{ ...event, at: new Date().toISOString() },
 			CHAT_AUDIT_LIMITS,
 		);

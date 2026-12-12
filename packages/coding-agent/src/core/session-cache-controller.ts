@@ -9,8 +9,9 @@ import { cleanupSessionResources } from "@caupulican/pi-ai/session-resources";
 import { estimateTokens } from "../kernel/compaction/compaction.ts";
 import type { ProviderRequestSnapshotContext } from "../kernel/loop-config.ts";
 import { capturePublishedMessagePrefix, messageHistoryVersion } from "../kernel/message-revision.ts";
-import type { SessionManager, SessionRequestSnapshotInput } from "../kernel/session/session-manager.ts";
+import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../kernel/types.ts";
+import { causeHeadline } from "../kernel/utils/error-text.ts";
 import type { WorkerDelegationRunOutcome } from "./agent-session-contracts.ts";
 import type { LaneRecord } from "./autonomy/lane-tracker.ts";
 import { markToolFreeCacheRequest } from "./cache-trace.ts";
@@ -18,8 +19,6 @@ import {
 	type EffectiveModelPricing,
 	priceExecutor,
 	resolveEffectiveModelPricing,
-	switchCostUsd,
-	usd,
 } from "./compaction/early-compaction-economics.ts";
 import type { SelfCompactionReleaseOutcome } from "./compaction/self-compaction.ts";
 import type { CompactionCacheFacts } from "./compaction-controller.ts";
@@ -41,7 +40,6 @@ import {
 	gatherWithMinions,
 	minionInstructions,
 } from "./minion-gathering.ts";
-import { sideTripBrief } from "./model-router/side-trip-brief.ts";
 import {
 	assertCurrentGoalObjective,
 	ObjectiveExecutionInterruptedError,
@@ -148,7 +146,7 @@ export class SessionCacheController {
 		this.liveReload.requestPromptChange(kind, () => {
 			refresh?.();
 			const changed = this.deps.refreshBaseSystemPrompt();
-			return changed && !this.isSystemPromptCold(undefined);
+			return changed && !this.isSystemPromptCold();
 		});
 	}
 
@@ -158,7 +156,12 @@ export class SessionCacheController {
 		sourceBoundary,
 		sourceContext,
 	}: Pick<ProviderRequestSnapshotContext, "model" | "context" | "sourceBoundary" | "sourceContext">): void {
-		if (sourceContext.surfaceChange) markToolFreeCacheRequest(context);
+		if (sourceContext.surfaceChange) {
+			markToolFreeCacheRequest(context);
+			this.custody.sanction("safety_removal", sourceContext.surfaceChange, {
+				lane: cacheLaneKey(model.api, model.provider, model.id),
+			});
+		}
 		const sessionManager = this.deps.getSessionManager();
 		const assertBranch = sessionManager.captureBranchContext();
 		const boundary = sourceBoundary ?? {
@@ -209,14 +212,6 @@ export class SessionCacheController {
 		}
 	}
 
-	/** The guard, once per foreground request (see `CacheLaneGuard.guardSurface`). */
-	guardSurface(
-		snapshot: SessionRequestSnapshotInput | undefined = latestRequestSnapshot(this.deps.getSessionManager()),
-		conversation?: string,
-	): void {
-		this.guard.guardSurface(snapshot, conversation);
-	}
-
 	/**
 	 * A cold moment: every surface change that waited applies, and the prompt's pinned date advances to
 	 * today. Each is sanctioned for the next request.
@@ -229,18 +224,10 @@ export class SessionCacheController {
 		}
 	}
 
-	/**
-	 * No warm cache the system prompt could break: the turn's lane and the talker's lane (the system prompt
-	 * is shared) each have no answer yet in this session or their cache expected gone.
-	 */
-	isSystemPromptCold(turnModel: Model<Api> | undefined): boolean {
-		const currentModel = this.deps.getModel();
-		const laneCold = (model: Model<Api> | undefined) =>
-			!model ||
-			this.knowledge.lastResponseAt(this.deps.getSessionId(), cacheLaneKey(model.api, model.provider, model.id)) ===
-				undefined ||
-			this.laneCacheGone(model);
-		return laneCold(turnModel ?? currentModel) && laneCold(currentModel);
+	/** A system prompt change is cold only when the selected session lane has no warm prefix. */
+	isSystemPromptCold(): boolean {
+		const model = this.deps.getModel();
+		return !model || this.laneCold(cacheLaneKey(model.api, model.provider, model.id)) !== false;
 	}
 
 	/** A compaction's measured effect on the session's own lane (see `CacheLaneGuard.recordCompactionOutcome`). */
@@ -251,13 +238,9 @@ export class SessionCacheController {
 	/** The learned cache facts an early compaction of the session's own lane on `model` is priced with, at `now`. */
 	compactionEconomics(model: Model<Api>, now: number): CompactionCacheFacts {
 		const lane = cacheLaneKey(model.api, model.provider, model.id);
-		const previous = this.knowledge.lastResponse(this.deps.getSessionId(), lane);
-		const lastResponseAt = previous?.observedAt;
-		const retained =
-			lastResponseAt === undefined
-				? undefined
-				: this.knowledge.retainedAfter(lane, Math.max(0, now - lastResponseAt), now, previous);
-		const lineage = this.knowledge.lineage(this.deps.getSessionId(), this.deps.getForegroundLineage(), now);
+		const sessionId = this.deps.getSessionId();
+		const { previous, retained } = this.knowledge.currentRetention(sessionId, lane, now);
+		const lineage = this.knowledge.lineage(sessionId, this.deps.getForegroundLineage(), now);
 		const outcome = this.knowledge.compactionOutcome(lane, now);
 		return {
 			retainedAt: (gapMs) => this.knowledge.retainedAfter(lane, gapMs, now, previous),
@@ -272,13 +255,18 @@ export class SessionCacheController {
 
 	/** Whether the lane's cache is expected gone at the real idle gap: a surface change there costs nothing. */
 	laneCacheGone(model: Model<Api>, conversation?: string): boolean {
-		const lane = cacheLaneKey(model.api, model.provider, model.id);
-		const now = Date.now();
-		const previous = this.knowledge.lastResponse(conversation ?? this.deps.getSessionId(), lane);
-		const last = previous?.observedAt;
-		if (last === undefined) return false;
-		const estimate = this.knowledge.retainedAfter(lane, Math.max(0, now - last), now, previous);
-		return estimate !== undefined && estimate.retained + estimate.standardError <= 0;
+		return this.laneCold(cacheLaneKey(model.api, model.provider, model.id), conversation) === true;
+	}
+
+	/** A never-used lane is safe for a prompt change, but proves no cache has expired. */
+	private laneCold(lane: string, conversation?: string): boolean | undefined {
+		const { previous, retained } = this.knowledge.currentRetention(
+			conversation ?? this.deps.getSessionId(),
+			lane,
+			Date.now(),
+		);
+		if (!previous) return undefined;
+		return retained !== undefined && retained.retained + retained.standardError <= 0;
 	}
 
 	recordDecision(decision: Omit<CacheDecisionRow, "sessionId" | "cwd">): void {
@@ -302,10 +290,8 @@ export class SessionCacheController {
 		} catch (error) {
 			const detail =
 				error instanceof AggregateError
-					? `${error.message}: ${error.errors.map((inner) => (inner instanceof Error ? inner.message : String(inner))).join("; ")}`
-					: error instanceof Error
-						? error.message
-						: String(error);
+					? `${error.message}: ${error.errors.map(causeHeadline).join("; ")}`
+					: causeHeadline(error);
 			this.deps.warn(
 				`Provider session resources were not released after compaction (the compaction stays applied): ${detail}`,
 			);
@@ -334,24 +320,6 @@ export class SessionCacheController {
 				outputTokens: outcome.outputTokens,
 			});
 		}
-	}
-
-	/**
-	 * A side-trip model approval: switch cost against the prefix read tokens, when prices exist.
-	 * always does. Without prices on either side there is no evidence, and the talker answers.
-	 */
-	sideTripApproves(model: Model<Api>, text: string): boolean {
-		const prefixTokens = this.deps.getContextUsage()?.tokens ?? 0;
-		const messages = this.deps.getMessages();
-		const briefTokens =
-			sideTripBrief(messages, messages.length).reduce((sum, message) => sum + estimateTokens(message), 0) +
-			estimateTokens({ role: "user", content: text, timestamp: 0 });
-		const cost = switchCostUsd(model, prefixTokens, briefTokens);
-		if (cost === undefined) return false;
-		if (cost === 0) return true;
-		const talker = this.deps.getModel();
-		const pricing = talker ? resolveEffectiveModelPricing(talker, prefixTokens) : undefined;
-		return pricing !== undefined && cost < usd(prefixTokens, pricing.cacheRead);
 	}
 
 	/**

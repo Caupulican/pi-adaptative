@@ -1,12 +1,15 @@
 import { BracketedPasteBuffer } from "../bracketed-paste.ts";
 import {
+	adjacentGrapheme,
 	DELETE_CHARACTER_BACKWARD,
 	DELETE_CHARACTER_FORWARD,
-	DELETE_TO_LINE_END,
-	DELETE_TO_LINE_START,
-	DELETE_WORD_BACKWARD,
-	DELETE_WORD_FORWARD,
-	dispatchDeletionInput,
+	dispatchEditingInput,
+	KILL,
+	type KillDirection,
+	type KillUnit,
+	killBoundary,
+	YANK,
+	YANK_POP,
 } from "../editing-actions.ts";
 import { getKeybindings } from "../keybindings.ts";
 import { decodeKittyPrintable } from "../keys.ts";
@@ -79,16 +82,7 @@ export class Input implements Component, Focusable {
 	}
 
 	handleInput(data: string): void {
-		const pasteResult = this.bracketedPaste.consume(data);
-		if (pasteResult.kind === "pending") return;
-		if (pasteResult.kind === "complete") {
-			this.handlePaste(pasteResult.content);
-			if (pasteResult.remainder) {
-				this.handleInput(pasteResult.remainder);
-			}
-			return;
-		}
-		data = pasteResult.data;
+		if (this.bracketedPaste.consume(data, this)) return;
 
 		const kb = getKeybindings();
 
@@ -110,26 +104,13 @@ export class Input implements Component, Focusable {
 			return;
 		}
 
-		if (dispatchDeletionInput(data, this)) return;
-
-		// Kill ring actions
-		if (kb.matches(data, "tui.editor.yank")) {
-			if (!this.sensitive) this.yank();
-			return;
-		}
-		if (kb.matches(data, "tui.editor.yankPop")) {
-			if (!this.sensitive) this.yankPop();
-			return;
-		}
+		if (dispatchEditingInput(data, this)) return;
 
 		// Cursor movement
 		if (kb.matches(data, "tui.editor.cursorLeft")) {
 			this.lastAction = null;
 			if (this.cursor > 0) {
-				const beforeCursor = this.value.slice(0, this.cursor);
-				const graphemes = [...segmenter.segment(beforeCursor)];
-				const lastGrapheme = graphemes[graphemes.length - 1];
-				this.cursor -= lastGrapheme ? lastGrapheme.segment.length : 1;
+				this.cursor -= adjacentGrapheme(this.value, this.cursor, -1)?.length ?? 1;
 			}
 			return;
 		}
@@ -137,10 +118,7 @@ export class Input implements Component, Focusable {
 		if (kb.matches(data, "tui.editor.cursorRight")) {
 			this.lastAction = null;
 			if (this.cursor < this.value.length) {
-				const afterCursor = this.value.slice(this.cursor);
-				const graphemes = [...segmenter.segment(afterCursor)];
-				const firstGrapheme = graphemes[0];
-				this.cursor += firstGrapheme ? firstGrapheme.segment.length : 1;
+				this.cursor += adjacentGrapheme(this.value, this.cursor, 1)?.length ?? 1;
 			}
 			return;
 		}
@@ -180,19 +158,16 @@ export class Input implements Component, Focusable {
 		// Unframed clipboard paste arrives as one chunk. A trailing newline or tab
 		// must not drop the whole payload as a control sequence.
 		if (data.length > 1 && /[\r\n\t]/.test(data) && !data.includes("\x1b")) {
-			this.handlePaste(data);
+			this.pasteText(data);
 			return;
 		}
 
-		// Regular character input - accept printable characters including Unicode,
-		// but reject control characters (C0: 0x00-0x1F, DEL: 0x7F, C1: 0x80-0x9F)
-		const hasControlChars = [...data].some((ch) => {
-			const code = ch.charCodeAt(0);
-			return code < 32 || code === 0x7f || (code >= 0x80 && code <= 0x9f);
-		});
-		if (!hasControlChars) {
-			this.insertCharacter(data);
-		}
+		if (!Input.hasControlCharacters(data)) this.insertCharacter(data);
+	}
+
+	/** Raw key text rejects C0, DEL and C1. Paste and keyboard protocols are handled separately. */
+	static hasControlCharacters(data: string): boolean {
+		return /\p{Cc}/u.test(data);
 	}
 
 	private insertCharacter(char: string): void {
@@ -210,10 +185,7 @@ export class Input implements Component, Focusable {
 		this.lastAction = null;
 		if (this.cursor > 0) {
 			this.pushUndo();
-			const beforeCursor = this.value.slice(0, this.cursor);
-			const graphemes = [...segmenter.segment(beforeCursor)];
-			const lastGrapheme = graphemes[graphemes.length - 1];
-			const graphemeLength = lastGrapheme ? lastGrapheme.segment.length : 1;
+			const graphemeLength = adjacentGrapheme(this.value, this.cursor, -1)?.length ?? 1;
 			this.value = this.value.slice(0, this.cursor - graphemeLength) + this.value.slice(this.cursor);
 			this.cursor -= graphemeLength;
 		}
@@ -223,91 +195,32 @@ export class Input implements Component, Focusable {
 		this.lastAction = null;
 		if (this.cursor < this.value.length) {
 			this.pushUndo();
-			const afterCursor = this.value.slice(this.cursor);
-			const graphemes = [...segmenter.segment(afterCursor)];
-			const firstGrapheme = graphemes[0];
-			const graphemeLength = firstGrapheme ? firstGrapheme.segment.length : 1;
+			const graphemeLength = adjacentGrapheme(this.value, this.cursor, 1)?.length ?? 1;
 			this.value = this.value.slice(0, this.cursor) + this.value.slice(this.cursor + graphemeLength);
 		}
 	}
 
-	[DELETE_TO_LINE_START](): void {
-		if (this.cursor === 0) return;
+	[KILL](direction: KillDirection, unit: KillUnit): void {
+		const target = killBoundary(this.value, this.cursor, direction, unit);
+		if (target === this.cursor) return;
 		this.pushUndo();
-		const deletedText = this.value.slice(0, this.cursor);
+		const start = Math.min(this.cursor, target);
+		const end = Math.max(this.cursor, target);
 		if (!this.sensitive) {
-			this.killRing.push(deletedText, { prepend: true, accumulate: this.lastAction === "kill" });
+			this.killRing.push(this.value.slice(start, end), {
+				prepend: direction === "backward",
+				accumulate: this.lastAction === "kill",
+			});
 			this.lastAction = "kill";
 		} else {
 			this.lastAction = null;
 		}
-		this.value = this.value.slice(this.cursor);
-		this.cursor = 0;
+		this.value = this.value.slice(0, start) + this.value.slice(end);
+		this.cursor = start;
 	}
 
-	[DELETE_TO_LINE_END](): void {
-		if (this.cursor >= this.value.length) return;
-		this.pushUndo();
-		const deletedText = this.value.slice(this.cursor);
-		if (!this.sensitive) {
-			this.killRing.push(deletedText, { prepend: false, accumulate: this.lastAction === "kill" });
-			this.lastAction = "kill";
-		} else {
-			this.lastAction = null;
-		}
-		this.value = this.value.slice(0, this.cursor);
-	}
-
-	[DELETE_WORD_BACKWARD](): void {
-		if (this.cursor === 0) return;
-
-		// Save lastAction before cursor movement (moveWordBackwards resets it)
-		const wasKill = this.lastAction === "kill";
-
-		this.pushUndo();
-
-		const oldCursor = this.cursor;
-		this.moveWordBackwards();
-		const deleteFrom = this.cursor;
-		this.cursor = oldCursor;
-
-		const deletedText = this.value.slice(deleteFrom, this.cursor);
-		if (!this.sensitive) {
-			this.killRing.push(deletedText, { prepend: true, accumulate: wasKill });
-			this.lastAction = "kill";
-		} else {
-			this.lastAction = null;
-		}
-
-		this.value = this.value.slice(0, deleteFrom) + this.value.slice(this.cursor);
-		this.cursor = deleteFrom;
-	}
-
-	[DELETE_WORD_FORWARD](): void {
-		if (this.cursor >= this.value.length) return;
-
-		// Save lastAction before cursor movement (moveWordForwards resets it)
-		const wasKill = this.lastAction === "kill";
-
-		this.pushUndo();
-
-		const oldCursor = this.cursor;
-		this.moveWordForwards();
-		const deleteTo = this.cursor;
-		this.cursor = oldCursor;
-
-		const deletedText = this.value.slice(this.cursor, deleteTo);
-		if (!this.sensitive) {
-			this.killRing.push(deletedText, { prepend: false, accumulate: wasKill });
-			this.lastAction = "kill";
-		} else {
-			this.lastAction = null;
-		}
-
-		this.value = this.value.slice(0, this.cursor) + this.value.slice(deleteTo);
-	}
-
-	private yank(): void {
+	[YANK](): void {
+		if (this.sensitive) return;
 		const text = this.killRing.peek();
 		if (!text) return;
 
@@ -318,7 +231,8 @@ export class Input implements Component, Focusable {
 		this.lastAction = "yank";
 	}
 
-	private yankPop(): void {
+	[YANK_POP](): void {
+		if (this.sensitive) return;
 		if (this.lastAction !== "yank" || this.killRing.length <= 1) return;
 
 		this.pushUndo();
@@ -362,11 +276,7 @@ export class Input implements Component, Focusable {
 	}
 
 	/** Direct paste ingestion without wrapping into terminal escape sequences. */
-	pasteText(text: string): void {
-		this.handlePaste(text);
-	}
-
-	private handlePaste(pastedText: string): void {
+	pasteText(pastedText: string): void {
 		this.lastAction = null;
 		this.pushUndo();
 
@@ -439,11 +349,8 @@ export class Input implements Component, Focusable {
 
 		// Build line with fake cursor
 		// Insert cursor character at cursor position
-		const graphemes = [...segmenter.segment(visibleText.slice(cursorDisplay))];
-		const cursorGrapheme = graphemes[0];
-
 		const beforeCursor = visibleText.slice(0, cursorDisplay);
-		const atCursor = cursorGrapheme?.segment ?? " "; // Character at cursor, or space if at end
+		const atCursor = adjacentGrapheme(visibleText, cursorDisplay, 1) ?? " "; // Character at cursor, or space if at end
 		const afterCursor = visibleText.slice(cursorDisplay + atCursor.length);
 
 		// Hardware cursor marker (zero-width, emitted before fake cursor for IME positioning)

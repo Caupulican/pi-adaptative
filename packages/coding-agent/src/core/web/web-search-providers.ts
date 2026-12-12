@@ -1,5 +1,5 @@
 /** Maps configured search APIs onto the same public-address-checked web transport. */
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { PublicWebClient, PublicWebHttpError } from "./public-web-client.ts";
 import { convertWebContent } from "./web-content.ts";
@@ -267,8 +267,6 @@ export function configuredWebSearchProviders(client = new PublicWebClient(), env
 		});
 
 	// Credential rotation partitions search results; the cache receives only this digest.
-	const key = createHash("sha256")
-		.update(JSON.stringify([brave, tavily, exa, searx]))
-		.digest("hex");
+	const key = sha256Json([brave, tavily, exa, searx]);
 	return { providers, key };
 }

@@ -2118,7 +2118,7 @@ export class VirtualGit {
 			if (conflict.ours !== undefined) lines.push(`100644 ${blob(conflict.ours)} 2\t${path}`);
 			if (conflict.theirs !== undefined) lines.push(`100644 ${blob(conflict.theirs)} 3\t${path}`);
 		}
-		return { code: 0, stdout: lines.map((line) => `${line}\n`).join(""), stderr: "" };
+		return { code: 0, stdout: lines.map((line) => `${line}${nul}`).join(""), stderr: "" };
 	}
 
 	private mergeBaseCommand(args: readonly string[], cwd: string): GitOutcome {

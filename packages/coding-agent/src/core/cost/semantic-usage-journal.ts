@@ -1,12 +1,11 @@
-import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isSessionIdentity, visitSessionEntriesAsync } from "../../kernel/session/session-manager.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { truncateWithEllipsis } from "../provider-tool-text.ts";
 import type { TypeSafeUsageReceipt, UnresolvedUsageRequest } from "../review/system-one-review-port.ts";
 import {
-	isReceiptCount,
 	isReceiptText,
 	isSystemOneUsageRoute,
 	MAX_RECEIPT_TEXT_CHARS,
@@ -20,7 +19,8 @@ import {
 	withFileLockSync,
 	writeFileAtomicSync,
 } from "../util/atomic-file.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { BoundedReadError, readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
+import { hasOnlyKeys, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import { receiptCountsAgainstDollars, type SpendBilling } from "./request-spend-budget.ts";
 import {
 	normalizedHeaderTimestamp,
@@ -265,7 +265,7 @@ const summaryRecoveryQueue: string[] = [];
 let activeSummaryRecoveryScans = 0;
 
 function shortToken(text: string): string {
-	return createHash("sha256").update(text).digest("hex").slice(0, 24);
+	return sha256Hex(text).slice(0, 24);
 }
 
 /** The stem every sidecar of one session file shares: its base name, or a hash of it when the base name is long. */
@@ -494,7 +494,7 @@ function validateDocument(value: unknown): JournalDocument | undefined {
 		value;
 	if (version !== 1 || kind !== "semantic-usage-pending") return undefined;
 	if (typeof sessionId !== "string" || !isSessionIdentity(sessionId)) return undefined;
-	if (!isReceiptText(updatedAt) || !isReceiptCount(droppedConflicts)) return undefined;
+	if (!isReceiptText(updatedAt) || !isNonNegativeSafeInteger(droppedConflicts)) return undefined;
 	if (typeof sessionFile !== "string" || sessionFile.length === 0 || sessionFile.length > MAX_SESSION_FILE_CHARS) {
 		return undefined;
 	}
@@ -540,28 +540,36 @@ function validateDocument(value: unknown): JournalDocument | undefined {
 	};
 }
 
+/** Only a missing file starts an empty ledger. A changed or unreadable file must stay in place. */
+function readUsageDocument(path: string, label: "usage journal" | "usage retirement proof", maxBytes: number): unknown {
+	let text: string | undefined;
+	try {
+		text = readOptionalBoundedTextFileSync(path, maxBytes, label);
+	} catch (error) {
+		if (error instanceof BoundedReadError && error.reason === "limit")
+			throw new SemanticUsageJournalError(
+				"corrupt",
+				label === "usage journal"
+					? "usage journal is corrupt: exceeds its size bound"
+					: "usage retirement proof exceeds its size bound",
+			);
+		throw new SemanticUsageJournalError("unavailable", `${label} read failed: ${errorCodeOf(error)}`);
+	}
+	if (text === undefined) return undefined;
+	try {
+		return JSON.parse(text);
+	} catch {
+		throw new SemanticUsageJournalError("corrupt", `${label} is corrupt: not valid JSON`);
+	}
+}
+
 /**
  * Read one identity's sidecar: `undefined` when absent. Throws `unavailable` when the file cannot be read, and `corrupt`
  * when its content is not a valid journal or belongs to another session identity (that content is evidence, never imported).
  */
 export function readJournal(slot: JournalSlot): JournalDocument | undefined {
-	let text: string;
-	try {
-		if (statSync(slot.path).size > MAX_SIDECAR_BYTES) {
-			throw new SemanticUsageJournalError("corrupt", "usage journal is corrupt: exceeds its size bound");
-		}
-		text = readFileSync(slot.path, "utf8");
-	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		if (error instanceof SemanticUsageJournalError) throw error;
-		throw new SemanticUsageJournalError("unavailable", `usage journal read failed: ${errorCodeOf(error)}`);
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text);
-	} catch {
-		throw new SemanticUsageJournalError("corrupt", "usage journal is corrupt: not valid JSON");
-	}
+	const parsed = readUsageDocument(slot.path, "usage journal", MAX_SIDECAR_BYTES);
+	if (parsed === undefined) return undefined;
 	const document = validateDocument(parsed);
 	if (!document) throw new SemanticUsageJournalError("corrupt", "usage journal is corrupt: does not match its schema");
 	// The sidecar location already binds the file to its session file; the session id and header timestamp bind the content.
@@ -834,9 +842,7 @@ export function requestSummarySpendRecovery(identity: SemanticUsageLedgerIdentit
 		return;
 	}
 	if (request?.summarySpendPending !== true || request.route !== "history_summary") return;
-	const key = createHash("sha256")
-		.update(JSON.stringify([slot.path, slot.sessionId, slot.headerTimestamp, receiptId]))
-		.digest("hex");
+	const key = sha256Json([slot.path, slot.sessionId, slot.headerTimestamp, receiptId]);
 	const now = Date.now();
 	const existing = summaryRecoveryJobs.get(key);
 	if (existing?.running || existing?.queued || (existing && existing.retryAt > now)) return;
@@ -879,13 +885,9 @@ export function acknowledgeSummarySpend(
 			throw new SemanticUsageJournalError("corrupt", "summary spend acknowledgment does not match a known receipt");
 		}
 		const record = current.records.find((candidate) => candidate.reportId === receiptId)!;
-		if (record.summarySpendPending === false) {
-			return record.canonicalConfirmed === true
-				? withoutRecord(current, receiptId, record.payload, new Date().toISOString())
-				: current;
-		}
 		if (record.canonicalConfirmed === true)
 			return withoutRecord(current, receiptId, record.payload, new Date().toISOString());
+		if (record.summarySpendPending === false) return current;
 		return {
 			...current,
 			updatedAt: new Date().toISOString(),
@@ -945,23 +947,8 @@ function retiredProofPath(slot: JournalSlot, shard?: number): string {
 }
 
 function readRetiredIdsFromPathStrict(path: string, slot: JournalSlot): Set<string> {
-	let text: string;
-	try {
-		if (statSync(path).size > MAX_RETIRED_PROOF_BYTES) {
-			throw new SemanticUsageJournalError("corrupt", "usage retirement proof exceeds its size bound");
-		}
-		text = readFileSync(path, "utf8");
-	} catch (error) {
-		if (isMissingFileError(error)) return new Set();
-		if (error instanceof SemanticUsageJournalError) throw error;
-		throw new SemanticUsageJournalError("unavailable", `usage retirement proof read failed: ${errorCodeOf(error)}`);
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text);
-	} catch {
-		throw new SemanticUsageJournalError("corrupt", "usage retirement proof is corrupt: not valid JSON");
-	}
+	const parsed = readUsageDocument(path, "usage retirement proof", MAX_RETIRED_PROOF_BYTES);
+	if (parsed === undefined) return new Set();
 	if (
 		!isPlainRecord(parsed) ||
 		!hasOnlyKeys(parsed, ["version", "sessionId", "headerTimestamp", "ids"]) ||

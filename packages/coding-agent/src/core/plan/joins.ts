@@ -10,7 +10,7 @@
  *   checks settled is decided by their verdicts here, in code.
  * - reduce and verify: run a worker task over the members (the reducer answers `criterion`, the verifier reviews the
  *   results the members ran). A reduce join's outcome is the reducer's alone; a verify join settles through its verifier
- *   alone (`verifyJoinResult`): the members only ever lift an accepted review, never a failed one.
+ *   alone: the members only ever lift an accepted review, never a failed one.
  * - merge: every member settled, then the executor lands the members' lanes in order (`plan-merge.ts`); the landed join
  *   settles with `mergeResult`, collect semantics over the settled members.
  *
@@ -25,11 +25,11 @@ import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.
 import { highestStakesLevel, type ProofStakesLevel } from "../proof/stakes-levels.ts";
 import type { ConflictReading } from "../system-one/plan-result-review.ts";
 import { boundedLine } from "../util/bounded-line.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isStringArray } from "../util/value-guards.ts";
 import type { FindingPair } from "./plan-evidence.ts";
 import type { PlanNodeKind, PlanNodeSpec, PlanRecord, PlanRuntimeState } from "./plan-graph.ts";
 import { voteChecksOf } from "./plan-revision.ts";
-import { planNodeOutcome } from "./plan-view.ts";
+import { planInputOutcome } from "./plan-view.ts";
 import { type VoteStep, verifiedVote } from "./plan-vote-decision.ts";
 
 export const JOIN_RESULT_MAX_BYTES = 256 * 1024;
@@ -63,10 +63,6 @@ export interface JoinResult {
 	readonly artifact: string;
 	/** The highest stakes the members recorded at their settlement, and a reduce or verify step's own worker result. */
 	readonly stakes?: ProofStakesLevel;
-}
-
-function isStringArray(value: unknown): value is string[] {
-	return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
 /** Every field the combined update and its proof sheet read: a record missing one of them is not a join result. */
@@ -122,7 +118,7 @@ export type JoinDecision =
 	/** Vote with eligible candidates and no recorded checks. The executor applies the rubric. */
 	| {
 			readonly kind: "rubric";
-			readonly candidates: readonly { readonly nodeId: string; readonly outcome: Outcome }[];
+			readonly candidates: readonly VoteCandidate[];
 	  };
 
 type JoinProjection = Pick<TaskRuntimeProjection, "plans" | "tasks" | "attempts">;
@@ -144,6 +140,19 @@ interface SettledMember {
 	readonly stakes?: ProofStakesLevel;
 }
 
+type VoteCandidate = SettledMember & { readonly outcome: Outcome & { readonly status: "succeeded" } };
+
+function settledMember(projection: JoinProjection, plan: PlanRuntimeState, nodeId: string): SettledMember | undefined {
+	const outcome = planInputOutcome(projection, plan, nodeId);
+	if (!outcome) return undefined;
+	const runtime = plan.nodes[nodeId];
+	return { nodeId, outcome, stakes: runtime?.settled?.stakes ?? runtime?.join?.stakes };
+}
+
+function acceptedReview(verdict: Outcome | undefined): boolean {
+	return verdict?.status === "succeeded" && verdict.assurance === "independently_verified";
+}
+
 function memberOutcomes(
 	projection: JoinProjection,
 	plan: PlanRuntimeState,
@@ -152,9 +161,8 @@ function memberOutcomes(
 	const settled: SettledMember[] = [];
 	const pending: string[] = [];
 	for (const member of node.join?.members ?? []) {
-		const runtime = plan.nodes[member];
-		const outcome = runtime?.held ? undefined : planNodeOutcome(projection, plan, member);
-		if (outcome) settled.push({ nodeId: member, outcome, stakes: runtime?.settled?.stakes ?? runtime?.join?.stakes });
+		const result = settledMember(projection, plan, member);
+		if (result) settled.push(result);
 		else pending.push(member);
 	}
 	return { settled, pending };
@@ -195,6 +203,10 @@ export function findingConflicts(
 		}));
 }
 
+export function joinStepGaps(members: readonly JoinMember[]): string[] {
+	return members.flatMap(({ nodeId, status }) => (status === "succeeded" ? [] : [`step ${nodeId} ended ${status}`]));
+}
+
 function buildResult(
 	node: PlanNodeSpec,
 	members: readonly SettledMember[],
@@ -205,22 +217,28 @@ function buildResult(
 	findingNames: readonly JoinConflict[] = [],
 ): JoinResult {
 	const stakes = highestStakesLevel([...members.map((member) => member.stakes), ownStakes]);
+	const joined = members.map(({ nodeId, outcome }) => ({
+		nodeId,
+		status: outcome.status,
+		outcomeId: outcome.outcomeId,
+	}));
 	const gaps = [
-		...members
-			.filter((member) => member.outcome.status !== "succeeded")
-			.map((member) => `step ${member.nodeId} ended ${member.outcome.status}`),
+		...joinStepGaps(joined),
 		...outcome.coverage.uncovered.map((entry) => `requirement ${entry.id} not met (${entry.reason})`),
 	];
+	if (
+		outcome.status === "succeeded" &&
+		(node.kind === "merge" || node.kind === "collect") &&
+		members.filter((member) => member.outcome.changedFiles.length > 0).length > 1
+	) {
+		gaps.push("Multiple steps changed files. Check their combined behavior before claiming it verified.");
+	}
 	const changedFiles = [...new Set(members.flatMap((member) => member.outcome.changedFiles))];
 	return {
 		v: 1,
 		kind: node.kind,
 		outcome: { ...outcome, artifacts: [...outcome.artifacts, { kind: "join_result", ref: identity.artifact }] },
-		members: members.map((member) => ({
-			nodeId: member.nodeId,
-			status: member.outcome.status,
-			outcomeId: member.outcome.outcomeId,
-		})),
+		members: joined,
 		coverage: coverageRecord(outcome),
 		...(winner ? { winner } : {}),
 		conflicts: [...fileConflicts(members), ...findingNames],
@@ -234,10 +252,13 @@ function buildResult(
 function aggregate(
 	record: PlanRecord,
 	node: PlanNodeSpec,
-	children: readonly Outcome[],
+	members: readonly SettledMember[],
 	policy: "all" | "any" | { quorum: number },
 	identity: JoinIdentity,
+	worker?: Outcome,
 ): Outcome {
+	const children = members.map((member) => member.outcome);
+	if (worker) children.push(worker);
 	return aggregateOutcomes(children, policy, "join", {
 		outcomeId: identity.outcomeId,
 		nodeId: node.id,
@@ -256,20 +277,14 @@ export function decideCodeJoin(
 	identity: JoinIdentity,
 ): JoinDecision {
 	const { settled, pending } = memberOutcomes(projection, plan, node);
-	const succeeded = settled.filter((member) => member.outcome.status === "succeeded");
+	const succeeded = settled.filter((member): member is VoteCandidate => member.outcome.status === "succeeded");
 	const settle = (
 		policy: "all" | "any" | { quorum: number },
 		members = settled,
 		winner?: string,
 		cancel: string[] = [],
 	) => {
-		const outcome = aggregate(
-			record,
-			node,
-			members.map((member) => member.outcome),
-			policy,
-			identity,
-		);
+		const outcome = aggregate(record, node, members, policy, identity);
 		return { kind: "settle" as const, result: buildResult(node, members, outcome, identity, winner), cancel };
 	};
 	switch (node.kind) {
@@ -280,7 +295,7 @@ export function decideCodeJoin(
 		}
 		case "race": {
 			const first = succeeded[0];
-			if (first) return settle("any", [first], first.nodeId, [...pending]);
+			if (first) return settle("any", [first], first.nodeId, pending);
 			return pending.length === 0 ? settle("any") : { kind: "wait" };
 		}
 		case "merge":
@@ -291,16 +306,16 @@ export function decideCodeJoin(
 			const checks = voteChecksOf(record, node);
 			if (checks.length > 0) {
 				// The checks gate this join in the reconcile, so a settled vote has settled checks; a missing one waits.
-				if (checks.some((check) => plan.nodes[check.id]?.join === undefined)) return { kind: "wait" };
-				const verdict = verifiedVote(
-					checks.map((check) => ({
-						memberId: check.memberId,
-						accepted: planNodeOutcome(projection, plan, check.id)?.status === "succeeded",
-					})),
-				);
+				const readings = [];
+				for (const check of checks) {
+					const review = planInputOutcome(projection, plan, check.id);
+					if (!review) return { kind: "wait" };
+					readings.push({ memberId: check.memberId, accepted: acceptedReview(review) });
+				}
+				const verdict = verifiedVote(readings);
 				return {
 					kind: "settle",
-					result: settleVote(projection, plan, record, node, identity, verdict),
+					result: settleVote(succeeded, plan, record, node, identity, verdict),
 					cancel: [],
 				};
 			}
@@ -316,34 +331,17 @@ export function decideCodeJoin(
  * in the partial result that returns to the root.
  */
 export function settleVote(
-	projection: JoinProjection,
+	eligible: readonly VoteCandidate[],
 	plan: PlanRuntimeState,
 	record: PlanRecord,
 	node: PlanNodeSpec,
 	identity: JoinIdentity,
 	step: VoteStep,
 ): JoinResult {
-	const { settled } = memberOutcomes(projection, plan, node);
-	const chosen =
-		step.kind === "winner"
-			? settled.find((member) => member.nodeId === step.memberId && member.outcome.status === "succeeded")
-			: undefined;
+	const chosen = step.kind === "winner" ? eligible.find((member) => member.nodeId === step.memberId) : undefined;
 	if (chosen)
-		return buildResult(
-			node,
-			[chosen],
-			aggregate(record, node, [chosen.outcome], "any", identity),
-			identity,
-			chosen.nodeId,
-		);
-	const eligible = settled.filter((member) => member.outcome.status === "succeeded");
-	const outcome = aggregate(
-		record,
-		node,
-		eligible.map((member) => member.outcome),
-		"all",
-		identity,
-	);
+		return buildResult(node, [chosen], aggregate(record, node, [chosen], "any", identity), identity, chosen.nodeId);
+	const outcome = aggregate(record, node, eligible, "all", identity);
 	const result = buildResult(
 		node,
 		eligible,
@@ -374,7 +372,7 @@ export function settleVote(
  * The independent checks a merge waits for before it lands one member: the verify steps over that member alone, ordered
  * before the merge.
  */
-export function mergeChecksOf(record: PlanRecord, merge: PlanNodeSpec, memberId: string): readonly PlanNodeSpec[] {
+function mergeChecksOf(record: PlanRecord, merge: PlanNodeSpec, memberId: string): readonly PlanNodeSpec[] {
 	return record.nodes.filter(
 		(check) =>
 			check.kind === "verify" &&
@@ -385,10 +383,8 @@ export function mergeChecksOf(record: PlanRecord, merge: PlanNodeSpec, memberId:
 }
 
 /**
- * A merge member's outcome as its merge reads it. A member whose only shortfall is an unverified result, and that every
- * independent check the merge waits for accepted, counts as verified, the way a verify join counts the members its accepted
- * review covers (`verifyJoinResult`): the check's verdict is what the member's own result could not carry. Any other member
- * keeps its own outcome. Undefined while the member is held or has no outcome.
+ * Landing and settlement both require every ordered review of an otherwise landable member to accept it.
+ * Only a positive review can supply missing verification. Other failures stay visible as gaps.
  */
 export function mergeMemberOutcome(
 	projection: JoinProjection,
@@ -396,19 +392,17 @@ export function mergeMemberOutcome(
 	record: PlanRecord,
 	merge: PlanNodeSpec,
 	memberId: string,
-): Outcome | undefined {
-	const settledOutcome = (nodeId: string) =>
-		plan.nodes[nodeId]?.held ? undefined : planNodeOutcome(projection, plan, nodeId);
-	const own = settledOutcome(memberId);
-	if (own?.blocker !== "unverified_result") return own;
+): SettledMember | { readonly blocked: string } {
+	const member = settledMember(projection, plan, memberId);
+	if (!member) return { blocked: `step ${memberId} has no settled result for this merge` };
+	const needsReview = member.outcome.blocker === "unverified_result";
+	if (member.outcome.status !== "succeeded" && !needsReview) return member;
 	const checks = mergeChecksOf(record, merge, memberId);
-	const accepted =
-		checks.length > 0 &&
-		checks.every((check) => {
-			const verdict = settledOutcome(check.id);
-			return verdict?.status === "succeeded" && verdict.assurance === "independently_verified";
-		});
-	return accepted ? verifiedOutcome(own) : own;
+	for (const check of checks) {
+		if (!acceptedReview(planInputOutcome(projection, plan, check.id)))
+			return { blocked: `the independent check of step ${memberId} did not accept it` };
+	}
+	return needsReview && checks.length > 0 ? { ...member, outcome: verifiedOutcome(member.outcome) } : member;
 }
 
 /**
@@ -423,22 +417,13 @@ export function mergeResult(
 	node: PlanNodeSpec,
 	identity: JoinIdentity,
 ): JoinResult {
-	const settled = memberOutcomes(projection, plan, node).settled.map((member) => ({
-		...member,
-		outcome: mergeMemberOutcome(projection, plan, record, node, member.nodeId) ?? member.outcome,
-	}));
-	return buildResult(
-		node,
-		settled,
-		aggregate(
-			record,
-			node,
-			settled.map((member) => member.outcome),
-			"all",
-			identity,
-		),
-		identity,
-	);
+	const settled = (node.join?.members ?? []).map((memberId) => {
+		const member = mergeMemberOutcome(projection, plan, record, node, memberId);
+		// Landing is asynchronous. The executor holds the join if an input became unavailable in the meantime.
+		if ("blocked" in member) throw new Error(member.blocked);
+		return member;
+	});
+	return buildResult(node, settled, aggregate(record, node, settled, "all", identity), identity);
 }
 
 /**
@@ -456,75 +441,45 @@ export function workerJoinResult(
 	findings?: { readonly pairs: readonly FindingPair[]; readonly readings: ReadonlyMap<string, ConflictReading> },
 ): JoinResult {
 	const { settled } = memberOutcomes(projection, plan, node);
-	if (node.kind === "verify")
-		return verifyJoinResult(
-			record,
-			node,
-			settled,
-			worker,
-			identity,
-			findings ? findingConflicts(findings.pairs, findings.readings) : [],
-			workerStakes,
-		);
-	// The reducer's answer is the join's; the verifier's verdict gates every subject.
-	const children = node.kind === "reduce" ? [worker] : [...settled.map((member) => member.outcome), worker];
+	// Only a complete, independently accepted review can lift members that lacked verification.
+	const complete = settled.length > 0 && settled.length === node.join?.members.length;
+	const verified = node.kind === "verify" && complete && acceptedReview(worker);
+	const counted = verified
+		? settled.map((member) =>
+				member.outcome.status === "succeeded" || member.outcome.blocker === "unverified_result"
+					? { ...member, outcome: verifiedOutcome(member.outcome) }
+					: member,
+			)
+		: settled;
+	// Reducers own their answer. The member records still contribute conflicts, gaps and stakes.
+	let outcome = aggregate(record, node, node.kind === "reduce" ? [] : counted, "all", identity, worker);
+	if (node.kind === "verify" && !verified) {
+		const unverified = worker.status === "succeeded";
+		const blocker = unverified ? "unverified_result" : worker.blocker;
+		outcome = {
+			...outcome,
+			status: "failed",
+			assurance: "unverified",
+			blocker,
+			attribution: BLOCKER_ATTRIBUTION[blocker],
+			nextAction: unverified
+				? {
+						kind: "ask_root",
+						question: complete
+							? "The verifier finished without a verdict; the step is not verified."
+							: "The verifier lacks settled results for all subjects. Review the complete set.",
+					}
+				: worker.nextAction,
+		};
+	} else if (verified && outcome.status === "succeeded") outcome = { ...outcome, assurance: worker.assurance };
 	return buildResult(
 		node,
-		settled,
-		aggregate(record, node, children, "all", identity),
+		counted,
+		outcome,
 		identity,
 		undefined,
 		workerStakes,
 		findings ? findingConflicts(findings.pairs, findings.readings) : [],
-	);
-}
-
-/**
- * A verify join settles through its verifier (R6). A verifier that did not succeed fails the step with its blocker and next action,
- * whatever its members did. An independently verified verifier counts each member it accepted as verified, the way an accepted
- * verification settles a subject: succeeded, every required requirement covered by the verification. That is each member that
- * succeeded and each whose only shortfall is an unverified result, so the join's own assurance reads independently verified; a
- * member that ended any other way keeps its outcome and the join does not succeed.
- */
-function verifyJoinResult(
-	record: PlanRecord,
-	node: PlanNodeSpec,
-	settled: readonly SettledMember[],
-	worker: Outcome,
-	identity: JoinIdentity,
-	conflicts: readonly JoinConflict[],
-	workerStakes?: ProofStakesLevel,
-): JoinResult {
-	// Only an accepted review (independently verified) settles the step. A review that finished with no verdict leaves it unverified.
-	if (worker.status !== "succeeded" || worker.assurance !== "independently_verified") {
-		const aggregated = aggregate(record, node, [...settled.map((member) => member.outcome), worker], "all", identity);
-		const unverified = worker.status === "succeeded";
-		const blocker = unverified ? "unverified_result" : worker.blocker;
-		const failed: Outcome = {
-			...aggregated,
-			status: "failed",
-			blocker,
-			attribution: BLOCKER_ATTRIBUTION[blocker],
-			nextAction: unverified
-				? { kind: "ask_root", question: "The verifier finished without a verdict; the step is not verified." }
-				: worker.nextAction,
-		};
-		return buildResult(node, settled, failed, identity, undefined, workerStakes, conflicts);
-	}
-	const counted = settled.map((member) =>
-		member.outcome.status === "succeeded" || member.outcome.blocker === "unverified_result"
-			? { ...member, outcome: verifiedOutcome(member.outcome) }
-			: member,
-	);
-	const children = [...counted.map((member) => member.outcome), worker];
-	return buildResult(
-		node,
-		counted,
-		aggregate(record, node, children, "all", identity),
-		identity,
-		undefined,
-		workerStakes,
-		conflicts,
 	);
 }
 

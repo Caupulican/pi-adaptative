@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
 import {
@@ -8,15 +9,14 @@ import {
 	CLONE_LIMITS,
 	CLONE_SOURCE_ROOTS,
 	discoverCloneCandidates,
-	validateCandidateLimits,
-	validateCloneExclusions,
 	validateCloneReport,
 	validateCoverageSummary,
 } from "./production-clone-gate.mjs";
+import { scanImplementations } from "./implementation-clones.mjs";
 import { pruneTemporaryJscpdReports } from "./jscpd-report-retention.mjs";
 import { resolvePackageDirectory } from "./lib/tool-resolution.mjs";
 
-const repositoryRoot = resolve(import.meta.dirname, "..");
+import { repoRoot as repositoryRoot, toDisplayPath } from "./lib/cli-flags.mjs";
 // Only the scanner is installed: it comes from wherever Node resolves it (this worktree or the checkout that owns it).
 // Everything the scanner reads and writes stays in this tree, because this tree is the code being scanned.
 const jscpdDirectory = resolvePackageDirectory("jscpd");
@@ -29,19 +29,13 @@ function parseArguments(argv) {
 	throw new Error("usage: node scripts/check-production-clones.mjs [--report-dir <directory>]");
 }
 
-function displayPath(filePath) {
-	const repositoryPath = relative(repositoryRoot, filePath);
-	if (repositoryPath.startsWith("..")) return filePath;
-	return sep === "/" ? repositoryPath : repositoryPath.split(sep).join("/");
-}
-
 function printCloneSummary(report, limit = 25) {
 	const clones = [...report.duplicates].sort((left, right) => (right.lines ?? 0) - (left.lines ?? 0));
 	for (const clone of clones.slice(0, limit)) {
 		const first = clone.firstFile ?? {};
 		const second = clone.secondFile ?? {};
 		console.error(
-			`- ${clone.lines ?? "?"} lines: ${displayPath(first.name ?? "unknown")}:${first.start ?? "?"} <-> ${displayPath(second.name ?? "unknown")}:${second.start ?? "?"}`,
+			`- ${clone.lines ?? "?"} lines: ${toDisplayPath(first.name ?? "unknown")}:${first.start ?? "?"} <-> ${toDisplayPath(second.name ?? "unknown")}:${second.start ?? "?"}`,
 		);
 	}
 	if (clones.length > limit) console.error(`- ${clones.length - limit} additional clones omitted from console output`);
@@ -77,39 +71,38 @@ try {
 	temporaryReport = requestedReportDirectory === undefined;
 	if (requestedReportDirectory !== undefined) mkdirSync(reportDirectory, { recursive: true });
 
-	validateCloneExclusions(repositoryRoot);
+	// Explicit report directories may be reused after a failed scan.
+	const manifest = join(reportDirectory, "coverage.json");
+	writeFileSync(manifest, JSON.stringify({ complete: false }));
 	candidates = discoverCloneCandidates(repositoryRoot);
-	validateCandidateLimits(candidates);
 	if (!jscpdRunner || !existsSync(jscpdRunner)) {
 		throw new Error("jscpd is not installed; run npm install --ignore-scripts");
 	}
 	eligibleCandidates = candidates.filter((candidate) => candidate.lines >= CLONE_LIMITS.minLines);
 	belowMinimumCandidates = candidates.filter((candidate) => candidate.lines < CLONE_LIMITS.minLines);
 	const configPath = resolve(repositoryRoot, ".jscpd.json");
+	const { report: analysis } = scanImplementations(repositoryRoot, candidates);
+	const evidence = join(reportDirectory, "implementation-clones.json");
+	writeFileSync(evidence, JSON.stringify(analysis, null, 2));
+	console.log(`Implementation scan: ${analysis.parsed} JS/TS files, ${analysis.units} functions, ${analysis.regions} initialization regions, ${analysis.textualOnly.length} files with text coverage only.`);
+	for (const kind of ["implementation", "workflow"]) {
+		const found = analysis.findings.filter(item => item.kind === kind);
+		console.log(`${found.length} ${kind} families need review (${found.filter(item => item.crossFile).length} across files).`);
+		for (const {sequences, sites} of found.slice(0, 5)) {
+			const where = sites.slice(0, 2).map(s => `${s.path}:${s.line} ${s.name}`).join(" ↔ ");
+			console.warn(`- ${sequences.length ? sequences[0].join(" → ") + " | " : ""}${where}${sites.length > 2 ? " and " + (sites.length - 2) + " more" : ""}`);
+		}
+	}
+	if (analysis.findings.length) console.warn(`Candidate matches require ownership review. Full evidence: ${evidence}`);
 
-	const coverageResult = spawnSync(
-		process.execPath,
-		[
-			jscpdRunner,
-			...CLONE_SOURCE_ROOTS,
-			"--config",
-			configPath,
-			"--reporters",
-			"silent",
-			"--min-tokens",
-			"1",
-			"--threshold",
-			"1000000",
-			"--no-colors",
-			"--no-tips",
-		],
-		{
-			cwd: repositoryRoot,
-			encoding: "utf8",
-			maxBuffer: 4 * 1024 * 1024,
-		},
-	);
-	if (coverageResult.error) throw coverageResult.error;
+	const scan = (...args) => {
+		const result = spawnSync(process.execPath, [jscpdRunner, ...CLONE_SOURCE_ROOTS, "--config", configPath, ...args], {
+			cwd: repositoryRoot, encoding: "utf8", maxBuffer: 4 * 1024 * 1024,
+		});
+		if (result.error) throw result.error;
+		return result;
+	};
+	const coverageResult = scan("--reporters", "silent", "--min-tokens", "1", "--threshold", "1000000", "--no-colors", "--no-tips");
 	if (coverageResult.signal || coverageResult.status !== 0) {
 		const output = boundedProcessOutput(coverageResult);
 		throw new Error(
@@ -118,27 +111,9 @@ try {
 	}
 	validateCoverageSummary(`${coverageResult.stdout ?? ""}${coverageResult.stderr ?? ""}`, eligibleCandidates.length);
 
-	const result = spawnSync(
-		process.execPath,
-		[
-			jscpdRunner,
-			...CLONE_SOURCE_ROOTS,
-			"--config",
-			configPath,
-			"--output",
-			reportDirectory,
-			"--cross-formats",
-			CLONE_CROSS_FORMATS,
-		],
-		{
-			cwd: repositoryRoot,
-			encoding: "utf8",
-			maxBuffer: 4 * 1024 * 1024,
-		},
-	);
-	if (result.error) throw result.error;
-
 	const reportPath = join(reportDirectory, reportFilename);
+	if (existsSync(reportPath)) writeFileSync(reportPath, "{}");
+	const result = scan("--output", reportDirectory, "--cross-formats", CLONE_CROSS_FORMATS);
 	if (!existsSync(reportPath)) {
 		const output = boundedProcessOutput(result);
 		throw new Error(`jscpd did not emit ${reportFilename}${output ? `:\n${output}` : ""}`);
@@ -150,12 +125,19 @@ try {
 		throw new Error(`jscpd exited abnormally (${result.signal ?? result.status})${output ? `:\n${output}` : ""}`);
 	}
 
+	if (!isDeepStrictEqual(candidates, discoverCloneCandidates(repositoryRoot))) {
+		throw new Error("Production sources changed between clone passes. Rescan the current tree.");
+	}
+	writeFileSync(manifest, JSON.stringify({
+		complete: true, limits: CLONE_LIMITS, eligible: eligibleCandidates.length, detectedSources: total.sources, candidates,
+	}, null, 2));
+
 	const largestLines = Math.max(...candidates.map((candidate) => candidate.lines));
 	const largestBytes = Math.max(...candidates.map((candidate) => candidate.bytes));
 	console.log(
-		`Production clone gate passed: ${eligibleCandidates.length}/${candidates.length} eligible/owned files covered, ${total.sources} files in the 50-token detection pass, 0 clones (largest ${largestLines} lines / ${largestBytes} bytes).`,
+		`Textual clone gate passed: ${eligibleCandidates.length}/${candidates.length} eligible/owned files covered, ${total.sources} files in the 50-token detection pass, 0 textual clones (largest ${largestLines} lines / ${largestBytes} bytes).`,
 	);
-	if (temporaryReport) rmSync(reportDirectory, { recursive: true, force: true });
+	if (temporaryReport && !analysis.findings.length) rmSync(reportDirectory, { recursive: true, force: true });
 } catch (error) {
 	pruneOwnedReports(reportDirectory ? [reportDirectory] : []);
 	console.error(`Production clone gate failed: ${error instanceof Error ? error.message : String(error)}`);

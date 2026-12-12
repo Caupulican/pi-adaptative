@@ -1,35 +1,31 @@
 /** Linux-only PTY child custody for the terminal-detachment acceptance journey. */
 import { spawn } from "node:child_process";
-import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, opendirSync, readlinkSync, readSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, linkSync, openSync, opendirSync, readlinkSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
+import { readBoundedTextFileSync, readFileDescriptorBoundedSync } from "../../packages/coding-agent/src/core/util/bounded-file.ts";
 
 const MAX_STAT = 16_384;
 const MAX_CUSTODY = 8_192;
 const MAX_PROCESSES = 32_768;
 const MAX_MEMBERS = 512;
 
-function boundedFile(path, max) {
-	const fd = openSync(path, constants.O_RDONLY | constants.O_CLOEXEC);
-	try {
-		const buffer = Buffer.alloc(max + 1);
-		let count = 0;
-		while (count < buffer.length) {
-			const n = readSync(fd, buffer, count, buffer.length - count, null);
-			if (n === 0) break;
-			count += n;
-		}
-		if (count > max) throw new Error(`Custody input exceeds ${max} bytes`);
-		return buffer.subarray(0, count).toString("utf8");
-	} finally { closeSync(fd); }
-}
-
 /** PID/start ticks/SID bind signals to the originally observed Linux process. */
 export function readLinuxProcessIdentity(pid) {
 	if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("Invalid custody PID");
 	let stat;
-	try { stat = boundedFile(`/proc/${pid}/stat`, MAX_STAT); }
-	catch (error) { if (error?.code === "ENOENT" || error?.code === "ESRCH") return undefined; throw error; }
+	try {
+		// procfs reports size zero. Bound the descriptor without a regular-file snapshot.
+		const fd = openSync(`/proc/${pid}/stat`, constants.O_RDONLY | constants.O_CLOEXEC);
+		try {
+			const bytes = readFileDescriptorBoundedSync(fd, MAX_STAT);
+			if (!bytes) throw new Error(`Custody input exceeds ${MAX_STAT} bytes`);
+			stat = bytes.toString("utf8");
+		} finally { closeSync(fd); }
+	} catch (error) {
+		if (error?.code === "ENOENT" || error?.code === "ESRCH") return undefined;
+		throw error;
+	}
 	if (!stat.startsWith(`${pid} (`)) throw new Error("Malformed process identity");
 	const end = stat.lastIndexOf(")");
 	if (end < 0) throw new Error("Malformed process identity");
@@ -53,19 +49,7 @@ function validateIdentity(value) {
 
 /** Read the pane anchor's bounded PTY identity; the gate owns the separately spawned child. */
 export function readTerminalAnchor(path) {
-	const initial = lstatSync(path);
-	if (!initial.isFile() || initial.isSymbolicLink()) throw new Error("Custody record is not a regular file");
-	const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-	let value;
-	try {
-		const actual = fstatSync(fd);
-		if (!actual.isFile() || actual.dev !== initial.dev || actual.ino !== initial.ino || actual.size > MAX_CUSTODY)
-			throw new Error("Custody record changed or exceeded its bound");
-		const buffer = Buffer.alloc(MAX_CUSTODY + 1);
-		const count = readSync(fd, buffer, 0, buffer.length, 0);
-		if (count > MAX_CUSTODY) throw new Error("Custody record exceeds its bound");
-		value = JSON.parse(buffer.subarray(0, count).toString("utf8"));
-	} finally { closeSync(fd); }
+	const value = JSON.parse(readBoundedTextFileSync(path, MAX_CUSTODY, "Custody record"));
 	if (value?.version !== 2 || !validateIdentity(value.anchor) ||
 		!value.tty || !/^\/dev\/pts\/\d+$/.test(value.tty.path ?? "") || ![value.tty.dev, value.tty.ino, value.tty.rdev].every((item) => typeof item === "string" && /^\d+$/.test(item)))
 		throw new Error("Invalid terminal anchor record");

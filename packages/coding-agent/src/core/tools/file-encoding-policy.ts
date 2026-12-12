@@ -70,10 +70,3 @@ export function isConsistentlyCRLF(text: string): boolean {
 	const withoutCRLF = text.replace(/\r\n/g, "");
 	return !withoutCRLF.includes("\n");
 }
-
-/**
- * Get the byte length of a string in UTF-8.
- */
-export function utf8ByteLength(text: string): number {
-	return Buffer.byteLength(text, "utf-8");
-}

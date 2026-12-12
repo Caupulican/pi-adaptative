@@ -1,4 +1,5 @@
 import type { SessionEntry, SessionManager } from "../../kernel/node.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import type { OrchestrationProfile } from "./contracts.ts";
 import { parseOrchestrationProfile } from "./profile-registry.ts";
 
@@ -26,7 +27,7 @@ export interface PersistedSessionTaskProfileRecord {
 }
 
 function parseRecord(value: unknown): SessionTaskProfileRecord {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
+	if (!isRecordObject(value)) {
 		throw new Error("session task profile record must be an object");
 	}
 	const candidate = value as Partial<PersistedSessionTaskProfileRecord>;

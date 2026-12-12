@@ -7,6 +7,13 @@ import {
 	type Model,
 } from "@caupulican/pi-ai";
 import { describe, expect, it } from "vitest";
+import {
+	deriveModelCapabilityProfile,
+	enforceModelCapabilitySystemPromptBudget,
+} from "../src/core/model-capability.ts";
+import { buildVerifierSystemPrompt } from "../src/core/provider-prompt-contracts.ts";
+import { buildSystemPrompt } from "../src/core/system-prompt.ts";
+import { Agent } from "../src/kernel/agent.ts";
 import type {
 	AgentContext,
 	AgentContextPlan,
@@ -16,6 +23,7 @@ import type {
 import { convertToLlm, createCustomMessage } from "../src/kernel/messages.ts";
 import { estimateProviderRequestTokens } from "../src/kernel/provider-request-estimator.ts";
 import { startPlannedAgentProviderRequestWithId } from "../src/kernel/provider-request-planner.ts";
+import { sealedPrefix } from "../src/kernel/sealed-directives.ts";
 import { HOST_REQUEST_ONLY_DETAILS } from "../src/kernel/transient-records.ts";
 
 const model: Model<Api> = {
@@ -115,6 +123,45 @@ function setup(textProtocol = false, withFrame = true) {
 		},
 	};
 }
+
+it.each(["chat", "minimal", "lean"] as const)("budgets the sealed %s prompt exactly once", (mode) => {
+	const profile = deriveModelCapabilityProfile({ mode });
+	const base = buildSystemPrompt({ cwd: "/project", modelCapability: profile, selectedTools: [] });
+	expect(base).toContain("YOLO");
+	const remaining = profile.systemPromptMaxChars! - sealedPrefix().length - base.length;
+	const body = base + "x".repeat(remaining);
+	for (const prompt of [body, sealedPrefix() + body]) {
+		expect(enforceModelCapabilitySystemPromptBudget(prompt, profile)).toBe(prompt);
+		expect(() => enforceModelCapabilitySystemPromptBudget(`${prompt}x`, profile)).toThrow(/capability budget/);
+	}
+});
+
+it("restores the same composition standard once for custom provider and compaction prompts", async () => {
+	const fixture = setup();
+	const stale = '<sealed-directive id="craft-law">old rule</sealed-directive>';
+	const body = "Custom agent";
+	const prompt = `${stale}${body}${stale}`;
+	fixture.source.systemPrompt = prompt;
+	await fixture.send();
+	const expected = sealedPrefix() + body;
+	expect(expected).toContain("Reuse one owner and delete proven duplicates.");
+	expect(expected).toContain("Isolated successes cannot prove the combined outcome.");
+	expect(fixture.dispatched[0]!.systemPrompt).toBe(expected);
+	const agent = new Agent({ initialState: { systemPrompt: prompt } });
+	expect(agent.requestSystemPrompt()).toBe(expected);
+	expect(agent.state.systemPrompt).toBe(prompt);
+});
+
+it("gives both verifier report formats the same interaction and execution rules", () => {
+	const text = buildVerifierSystemPrompt(false, false);
+	const tool = buildVerifierSystemPrompt(false, true);
+	expect(tool.split("\n").slice(0, 2)).toEqual(text.split("\n").slice(0, 2));
+	expect(tool).toContain("Trace the interaction from input to observable result");
+	expect(tool).toContain("Run tests only if the owner explicitly requested them for this task.");
+	expect(tool).toContain("Finish by calling submit_report");
+	expect(tool).not.toContain("STRICT JSON only:");
+	expect(text).toContain("STRICT JSON only:");
+});
 
 describe("request-only knowledge at the provider boundary", () => {
 	it.each([false, true])(

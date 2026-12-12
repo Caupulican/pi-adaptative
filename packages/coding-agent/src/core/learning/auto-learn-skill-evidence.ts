@@ -7,10 +7,15 @@ import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
 import type { SkillInspectResult, SkillInspectSuccess } from "../skill-repair.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import type { AutoLearnHandoffStore } from "./auto-learn-handoff-store.ts";
 import type { AutoLearnHandoffRecord, AutoLearnProposalSet } from "./auto-learn-proposals.ts";
-import { lookupSkillComparison, recentSkillComparisons, skillBodyDigest } from "./skill-comparison.ts";
+import {
+	lookupSkillComparison,
+	recentSkillComparisons,
+	skillBodyDigest,
+	skillComparisonSample,
+} from "./skill-comparison.ts";
 
 export interface AutoLearnSkillContext {
 	agentDir: string;
@@ -71,9 +76,7 @@ export function isAutoLearnSkillEvidence(value: unknown): value is AutoLearnSkil
 		(value.preparedAt === undefined ||
 			value.preparedAt === "learner_launch" ||
 			value.preparedAt === "application_review") &&
-		[value.baselineDigest, value.candidateDigest].every(
-			(digest) => typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest),
-		) &&
+		[value.baselineDigest, value.candidateDigest].every(isSha256Hex) &&
 		(value.studyId === undefined || (typeof value.studyId === "string" && /^[a-f0-9-]{36}$/.test(value.studyId)))
 	);
 }
@@ -170,7 +173,7 @@ export function autoLearnSkillOutcomeEvidence(context: AutoLearnSkillContext): s
 			.map((row) => ({
 				studyId: row.studyId,
 				skill: row.skill,
-				verdict: row.verdict,
+				...skillComparisonSample(row),
 				baselineDigest: row.baselineDigest,
 				candidateDigest: row.candidateDigest,
 				pairs: row.pairs,
@@ -178,11 +181,9 @@ export function autoLearnSkillOutcomeEvidence(context: AutoLearnSkillContext): s
 				otherCases: Math.max(0, row.caseIds.length - 8),
 				newFailures: row.newFailures,
 				extraCorrections: row.extraCorrections,
-				baselineTokens: row.baselineTokens,
-				candidateTokens: row.candidateTokens,
 			}));
 		return rows.length
-			? `\n\nPrior paired skill comparisons for the active project/model/thinking level. Results cover only the named cases; the owner must review applicability.\n${wrapUntrustedText(JSON.stringify(rows), "auto-learn-skill-comparisons")}`
+			? `\n\nPrior paired skill comparisons for the active project/model/thinking level. Token totals include safety pairs. Results cover only the sampled cases. The owner must review applicability.\n${wrapUntrustedText(JSON.stringify(rows), "auto-learn-skill-comparisons")}`
 			: "";
 	} catch {
 		return "\n\nPrior skill comparisons could not be read; no measured benefit is established.";

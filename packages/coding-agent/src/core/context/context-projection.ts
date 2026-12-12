@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import type { AgentMessage } from "../../kernel/index.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { ContextItemKind, ContextSource } from "./context-item.ts";
 
 export const CONTEXT_PROJECTION_SCHEMA_VERSION = 1 as const;
@@ -49,10 +49,6 @@ interface ContextProjectionEntryBase {
 	kind: ContextItemKind;
 	source: ContextSource;
 	sourceTimestamp: number;
-}
-
-function sha256(value: string): string {
-	return createHash("sha256").update(value).digest("hex");
 }
 
 function assertNever(value: never): never {
@@ -108,7 +104,7 @@ function buildEntryBase(message: AgentMessage): ContextProjectionEntryBase {
 	const metadata = roleMetadata(message);
 	return {
 		...metadata,
-		revision: sha256(JSON.stringify(message)),
+		revision: sha256Json(message),
 		role: message.role,
 		sourceTimestamp: message.timestamp,
 	};
@@ -139,7 +135,7 @@ export function buildContextProjection(
 			const identitySeed = `${provenance.kind}:${provenance.sourceId}`;
 			const occurrence = (identityOccurrences.get(identitySeed) ?? 0) + 1;
 			identityOccurrences.set(identitySeed, occurrence);
-			const identity = `context:${sha256(identitySeed).slice(0, 24)}`;
+			const identity = `context:${sha256Hex(identitySeed).slice(0, 24)}`;
 
 			entries.push({
 				id: occurrence === 1 ? identity : `${identity}:${occurrence}`,
@@ -157,7 +153,7 @@ export function buildContextProjection(
 		}
 
 		materialized = {
-			revision: sha256(
+			revision: sha256Hex(
 				`${CONTEXT_PROJECTION_SCHEMA_VERSION}\n${entries.map((entry) => `${entry.id}:${entry.revision}`).join("\n")}`,
 			),
 			entries,

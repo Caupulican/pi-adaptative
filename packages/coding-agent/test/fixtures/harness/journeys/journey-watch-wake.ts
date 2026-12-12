@@ -3,11 +3,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "vitest";
 import { UNTRUSTED_BOUNDARY_TAG } from "../../../../src/core/provider-prompt-contracts.ts";
-import {
-	parseSessionWatchRecord,
-	SESSION_WATCH_LEDGER_SUFFIX,
-	type SessionWatchRecord,
-} from "../../../../src/core/watches/session-watch-ledger.ts";
+import { SESSION_LEDGER_SUFFIX } from "../../../../src/core/session-ledger.ts";
+import { parseSessionWatchRecord, type SessionWatchRecord } from "../../../../src/core/watches/session-watch-ledger.ts";
 import { createBarrier, type ScriptedRequest, type ScriptStep, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 
@@ -220,7 +217,7 @@ export async function settleWatchWake(
 export function sessionLedgerWatches(directory: string): SessionWatchRecord[] {
 	if (!existsSync(directory)) return [];
 	return readdirSync(directory)
-		.filter((name) => name.endsWith(SESSION_WATCH_LEDGER_SUFFIX))
+		.filter((name) => name.endsWith(SESSION_LEDGER_SUFFIX.watches))
 		.flatMap((name) => {
 			const ledger = JSON.parse(readFileSync(join(directory, name), "utf8")) as { readonly watches: unknown[] };
 			return ledger.watches.map(parseSessionWatchRecord);

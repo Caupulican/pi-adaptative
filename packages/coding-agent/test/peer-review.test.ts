@@ -15,6 +15,7 @@ import { capturePeerReviewContext } from "../src/core/expert-routing/peer-review
 import { peerFindingReason, peerReportId } from "../src/core/expert-routing/peer-review-contract.ts";
 import { PeerReviewJournal } from "../src/core/expert-routing/peer-review-journal.ts";
 import { setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import { findExactModelReferenceMatch, resolveCliModel } from "../src/core/model-resolver.ts";
 import { resolveRouterCandidatePool } from "../src/core/model-router/candidate-pool.ts";
 import { ReflectionController } from "../src/core/reflection-controller.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -26,7 +27,12 @@ import { Agent } from "../src/kernel/agent.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { AdvisorSettingsSubmenu } from "../src/modes/interactive/components/advisor-settings-submenu.ts";
-import { handlePeerCommand, type PeerCommandHost } from "../src/modes/interactive/peer-command.ts";
+import { modelPickerOptions } from "../src/modes/interactive/model-picker-options.ts";
+import {
+	handlePeerCommand,
+	type PeerCommandHost,
+	reportLiveConfiguration,
+} from "../src/modes/interactive/peer-command.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
 
 const lead: Model<Api> = {
@@ -149,6 +155,53 @@ describe("independent peer review", () => {
 		expect(controller.options().reason).toMatch(/disabled/i);
 	});
 
+	it("keeps strict peer identity separate from CLI disambiguation and preserves slashes in model IDs", () => {
+		const alias = { ...lead, provider: "other" };
+		const nested = { ...lead, id: "other/lead" };
+		const models = [lead, alias, nested];
+		expect(findExactModelReferenceMatch("lead", models)).toBeUndefined();
+		expect(findExactModelReferenceMatch("other/lead", models)).toBe(alias);
+		expect(findExactModelReferenceMatch(" FIXTURE / other/lead ", models)).toBe(nested);
+		const registry = {
+			getAll: () => models,
+			getAvailable: () => [alias],
+			find: vi.fn(),
+			hasConfiguredAuth: () => true,
+		};
+		for (const cliModel of ["lead", " lead "])
+			expect(resolveCliModel({ cliModel, modelRegistry: registry }).model).toBe(alias);
+		const settings = SettingsManager.inMemory({ modelFavorites: [{ provider: " fixture ", modelId: " lead " }] });
+		expect(settings.getModelFavorites(["fixture/lead", "fixture/other/lead"])).toEqual([
+			{ provider: "fixture", modelId: "lead" },
+			{ provider: "fixture", modelId: "other/lead" },
+		]);
+		expect(settings.getModelFavorites()).toHaveLength(1);
+		expect(() => settings.getModelFavorites(["missing-provider"])).toThrow(/Invalid model favorite reference/);
+	});
+
+	it("labels only the exact lead while excluding its ID through any provider", () => {
+		const { controller, deps, settings } = reviewHarness();
+		const alias = { ...lead, provider: "other" };
+		const pin = "other/lead";
+		settings.setAdvisorSettings({ model: pin });
+		deps.getModels = () => [lead, alias, peer];
+		expect(controller.options().peers).toEqual([]);
+
+		const registry = {
+			refresh: vi.fn(),
+			getAvailable: () => [lead, alias, peer],
+			getProviderDisplayName: (provider: string) => provider,
+			hasConfiguredAuth: () => true,
+			isUsingSubscription: () => true,
+			authStorage: { get: () => ({ type: "oauth" }) },
+		} as unknown as Parameters<typeof modelPickerOptions>[0];
+		const { items } = modelPickerOptions(registry, lead, settings.getAdvisorSettings());
+		expect(items.map((item) => item.value)).toEqual([peerRef, pin, "fixture/lead"]);
+		expect(items[1].description).toContain("(same model ID as lead)");
+		expect(items[2].description).toContain("(current lead)");
+		expect(modelPickerOptions(registry, lead).items[0].value).toBe("fixture/lead");
+	});
+
 	it.each(["fenced", "prose"])(
 		"accepts %s JSON and prunes extra properties while grounding quoted evidence",
 		async (style) => {
@@ -185,6 +238,51 @@ describe("independent peer review", () => {
 			outcome: "reviewed",
 			verificationRecorded: true,
 		});
+	});
+
+	it("retries verification after a receipt write failure before releasing the report marker", async () => {
+		const { controller, deps, journal, captureContext, runCompletion } = reviewHarness();
+		const target = { objectiveId: "root", sourceRevision: "revision" };
+		deps.runtime!.isSystemOneEnabled = () => true;
+		deps.runtime!.captureContext = async () => {
+			const context = await captureContext();
+			return { ...context, scope: { ...context.scope, ...target, semanticEnabled: true } };
+		};
+		vi.mocked(deps.requestVerification).mockImplementationOnce(() => {
+			vi.spyOn(journal, "record").mockImplementationOnce(() => {
+				throw new Error("receipt unavailable");
+			});
+		});
+		const result = await controller.review({ ...request, stage: "delivery" });
+		expect(result).toMatchObject({
+			status: "reviewed",
+			verificationWarning: expect.stringContaining("receipt unavailable"),
+		});
+		expect(journal.read()[0]?.verificationRecorded).toBe(false);
+		expect(deps.releaseVerification).not.toHaveBeenCalled();
+		await expect(controller.reviewCompletion(target)).resolves.toMatchObject({ passed: true });
+		expect(deps.requestVerification).toHaveBeenCalledTimes(2);
+		expect(journal.read()[0]).toMatchObject({ verificationRecorded: true, settled: true });
+		expect(deps.releaseVerification).toHaveBeenCalledWith(peerReportId(result.reviewKey!));
+		vi.mocked(journal.record).mockClear();
+		await expect(controller.reviewCompletion(target)).resolves.toMatchObject({ passed: true });
+		expect(journal.record).not.toHaveBeenCalled();
+		expect(deps.requestVerification).toHaveBeenCalledTimes(2);
+		expect(deps.releaseVerification).toHaveBeenCalledTimes(1);
+		expect(runCompletion).toHaveBeenCalledTimes(1);
+	});
+
+	it("refuses an acknowledgement that raced a newer disposition on the same branch", async () => {
+		const { controller, deps, journal, assertCurrent } = reviewHarness();
+		const review = await controller.review(request);
+		assertCurrent.mockImplementationOnce(async () => {
+			journal.record({ ...journal.read()[0]!, acknowledgement: "newer evidence", settled: true });
+		});
+		await expect(controller.acknowledge(review.reviewKey!, "older evidence")).rejects.toThrow(
+			/changed during acknowledgement/,
+		);
+		expect(journal.read()[0]?.acknowledgement).toBe("newer evidence");
+		expect(deps.releaseVerification).not.toHaveBeenCalled();
 	});
 
 	it("keeps the peer tool discoverable and accepts a disposition only for a real report with evidence", async () => {
@@ -399,6 +497,25 @@ describe("advisor controls", () => {
 		}
 		expect(host.showStatus).toHaveBeenLastCalledWith(expect.stringMatching(/Cleared.*project/i));
 		expect(settings.getAdvisorSettings().model).toBe(peerRef);
+	});
+
+	it("warns when a saved advisor selection has no eligible peer even without a controller reason", () => {
+		const { controller, settings } = reviewHarness();
+		vi.spyOn(controller, "options").mockReturnValue({ ...controller.options(), peers: [], reason: undefined });
+		const showStatus = vi.fn();
+		const showWarning = vi.fn();
+		const effective = reportLiveConfiguration(
+			{
+				session: { getPeerReviewController: () => controller } as unknown as PeerCommandHost["session"],
+				settingsManager: settings,
+				showStatus,
+				showWarning,
+			},
+			"global",
+		);
+		expect(effective).toEqual(settings.getAdvisorSettings());
+		expect(showWarning).toHaveBeenCalledWith(expect.stringContaining("No eligible peer models"));
+		expect(showStatus).not.toHaveBeenCalled();
 	});
 
 	it("reads the scope selected in the advisor submenu before updating its fields", () => {

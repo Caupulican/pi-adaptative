@@ -9,7 +9,7 @@ import { formatToolRepairStandingRule } from "@caupulican/pi-ai/tool-repair-regi
 import { ToolArgumentValidationError, type ToolArgumentValidationTelemetryEvent } from "@caupulican/pi-ai/validation";
 import type { AgentLoopConfig, BackgroundToolCallContext } from "./loop-config.ts";
 import { sanitizeToolFailureEvidence } from "./tool-failure-memory.ts";
-import type { AgentTool, AgentToolCall, ToolCallBackgroundForms } from "./types.ts";
+import { type AgentTool, type AgentToolCall, readNamedToolError, type ToolCallBackgroundForms } from "./types.ts";
 
 /**
  * A call's forms: the arguments it runs with in the foreground and, for a call that can start as a background task, the
@@ -40,15 +40,14 @@ export interface ToolArgumentFailure {
 }
 
 export function readToolArgumentValidationError(error: unknown): ToolArgumentFailure | undefined {
-	if (error === null || (typeof error !== "object" && typeof error !== "function")) return undefined;
+	const identity = readNamedToolError(error, "ToolArgumentValidationError");
+	if (!identity?.message) return undefined;
 	try {
-		if (Reflect.get(error, "name") !== "ToolArgumentValidationError") return undefined;
-		const message = Reflect.get(error, "message");
+		const { error, message } = identity;
 		const toolName = Reflect.get(error, "toolName");
 		const signature = Reflect.get(error, "signature");
 		const local = error instanceof ToolArgumentValidationError;
 		const enrichment = local ? () => error.enrichment : Reflect.get(error, "enrichment");
-		if (typeof message !== "string" || message.length === 0) return undefined;
 		if (typeof toolName !== "string" || typeof signature !== "string" || (!local && typeof enrichment !== "string")) {
 			return undefined;
 		}

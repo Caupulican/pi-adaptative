@@ -1,11 +1,14 @@
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { parseAntigravityModels } from "../../ai/src/utils/antigravity.ts";
+import { resolveExpertBinding } from "../src/core/adaptive/execution-ports.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { NativeProviderRegistry } from "../src/core/collaboration/native-provider.ts";
 import { normalizeNativeProviderSelection } from "../src/core/collaboration/native-selection.ts";
 import { resolveWorkerAuthority } from "../src/core/delegation/worker-authority-resolver.ts";
 import { buildWorkerUserPromptParts } from "../src/core/delegation/worker-runner.ts";
+import { CapacityExhaustedError, ExpertCapacityService } from "../src/core/expert-routing/capacity.ts";
+import type { ExpertBinding } from "../src/core/expert-routing/contracts.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
 
 it("selects an admitted preset in the same Flash family for a deep assignment", () => {
@@ -153,4 +156,30 @@ it("names the granted edit targets without adding them to the worker's task body
 	);
 	expect(prompt.slice(body.from, body.to)).toBe(instructions);
 	expect(prompt).toContain('Write grant (change only what the task requests): ["adapter.ts"]');
+});
+
+it("releases only the exact reservation, even when a plan is reused", async () => {
+	const capacity = new ExpertCapacityService({ maxSlotsPerExpert: 2 });
+	const binding: ExpertBinding = {
+		schema_version: "1.0",
+		selection_id: "same-plan",
+		request_id: "req",
+		expert_id: "shared",
+		provider: "fixture",
+		model_id: "model",
+		thinking_level: "ultra",
+		selection_trace_id: "trace",
+	};
+	expect(resolveExpertBinding("build", binding).thinkingLevel).toBe("ultra");
+	const first = await capacity.reserve([binding], { task_id: "first" });
+	const second = await capacity.reserve([binding], { task_id: "second" });
+	capacity.release(second);
+	capacity.release(second);
+	capacity.release([{ ...first[0], fencing_token: second[0].fencing_token }]);
+	await expect(capacity.reserve([binding, binding], { task_id: "team" })).rejects.toBeInstanceOf(
+		CapacityExhaustedError,
+	);
+	expect(capacity.getAllActiveLeases()).toEqual(first);
+	capacity.release(first);
+	expect(capacity.getAllActiveLeases()).toEqual([]);
 });

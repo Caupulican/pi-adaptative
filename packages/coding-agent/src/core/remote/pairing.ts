@@ -2,7 +2,8 @@
  * reconnect secret. The owner carries the hub public key and a random invitation secret.
  * Capturing that invitation and the public hello cannot recover an enrolled machine's key.
  */
-import { createECDH, createHash, hkdfSync } from "node:crypto";
+import { createECDH, hkdfSync } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { isMachineName, newSecret } from "./protocol.ts";
 
 const INVITATION_MS = 10 * 60_000;
@@ -57,9 +58,7 @@ export function preparePairing(token: PairingToken) {
 }
 
 export function pairingId(token: PairingToken): string {
-	return createHash("sha256")
-		.update(JSON.stringify([token.hubName, token.name, token.salt, token.publicKey]))
-		.digest("hex");
+	return sha256Json([token.hubName, token.name, token.salt, token.publicKey]);
 }
 
 export function offeredPairingSecret(privateKey: string, pending: PendingPairing, peerKey: string): string | undefined {

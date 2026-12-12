@@ -54,8 +54,8 @@ const OK_STATUS = new Set([
 
 /** An item the model must not lose: it carries an error, or a status that is not a plain success. */
 export function isAnomalousItem(value: unknown): boolean {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+	if (!isObjectRecord(value)) return false;
+	for (const [key, entry] of Object.entries(value)) {
 		if (ANOMALY_KEY_RE.test(key)) {
 			if (entry === null || entry === undefined || entry === false || entry === 0 || entry === "") continue;
 			if (Array.isArray(entry) && entry.length === 0) continue;

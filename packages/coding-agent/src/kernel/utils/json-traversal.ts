@@ -1,4 +1,6 @@
 /** Iterative JSON serialization order shared by encoding and allocation-free length measurement. */
+import { hasProperties, isNonNullObject } from "./value-guards.ts";
+
 const isRawJson = (JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON;
 
 interface ContainerFrame {
@@ -11,11 +13,11 @@ interface ContainerFrame {
 }
 
 function prepareValue(value: unknown, key: string, unboxValue: (value: object) => unknown): unknown {
-	if ((typeof value === "object" && value !== null) || typeof value === "function" || typeof value === "bigint") {
+	if (hasProperties(value) || typeof value === "bigint") {
 		const toJSON = (value as { toJSON?: unknown }).toJSON;
 		if (typeof toJSON === "function") value = Reflect.apply(toJSON, value, [key]);
 	}
-	return value !== null && typeof value === "object" ? unboxValue(value) : value;
+	return isNonNullObject(value) ? unboxValue(value) : value;
 }
 
 function createFrame(value: object): ContainerFrame {
@@ -54,7 +56,7 @@ export function visitJsonTokens(
 					writeLiteral(":");
 				}
 			}
-			if (value !== null && typeof value === "object") {
+			if (isNonNullObject(value)) {
 				if (isRawJson?.(value)) {
 					writeLiteral((value as { rawJSON: string }).rawJSON);
 				} else {

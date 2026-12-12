@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { SessionCapabilities } from "../session-standing.ts";
 import { RULE_HOOKS } from "./rule-hook-rules.ts";
 
@@ -76,7 +76,7 @@ export interface RuleHook extends Omit<RuleHookSource, "body"> {
 const TEMPLATE_CONTEXT: RuleHookContext = { packageRoot: "<package-root>" };
 
 export function ruleHookId(topic: string, body: string): string {
-	return `${topic}@${createHash("sha256").update(body, "utf8").digest("hex").slice(0, 8)}`;
+	return `${topic}@${sha256Hex(body).slice(0, 8)}`;
 }
 
 function normalizeBody(topic: string, text: string): string {

@@ -7,10 +7,10 @@ import {
 
 it("skips argument serialization, tool queries and stats reads when observations are disabled", () => {
 	const getActiveTools = vi.fn(() => []);
-	const getStatsForIntent = vi.fn(() => []);
+	const getStatsForModel = vi.fn(() => []);
 	const args = { toJSON: vi.fn(() => ({ path: "a.txt" })) };
 	const controller = new ToolSelectionController({
-		store: { getStatsForIntent } as unknown as ToolPerformanceStore,
+		store: { getStatsForModel } as unknown as ToolPerformanceStore,
 		getActiveTools,
 		getModelRef: () => "fixture",
 		env: { PI_TOOL_SELECTION_OBSERVE: "0" },
@@ -19,7 +19,7 @@ it("skips argument serialization, tool queries and stats reads when observations
 	expect(controller.begin("call", "read", args, { modelRef: "fixture" })).toBeUndefined();
 	controller.complete("call", false);
 	expect(getActiveTools).not.toHaveBeenCalled();
-	expect(getStatsForIntent).not.toHaveBeenCalled();
+	expect(getStatsForModel).not.toHaveBeenCalled();
 	expect(args.toJSON).not.toHaveBeenCalled();
 });
 

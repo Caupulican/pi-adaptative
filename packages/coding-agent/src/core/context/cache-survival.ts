@@ -59,6 +59,18 @@ export interface CacheResponsePolicy {
 	readonly cachePolicy?: CacheExpiryPolicy;
 }
 
+export interface CachePromptUsage {
+	readonly input?: number;
+	readonly cacheRead?: number;
+	readonly cacheWrite?: number;
+}
+
+/** Prompt size excludes generated output. Older usage records can omit any of the three input counts. */
+export function cachePromptCounts(usage: CachePromptUsage) {
+	const cacheRead = usage.cacheRead ?? 0;
+	return { cacheRead, prompt: (usage.input ?? 0) + cacheRead + (usage.cacheWrite ?? 0) };
+}
+
 export interface SurvivalObservation {
 	readonly measuredCachePolicy?: CacheExpiryPolicy;
 	/** `cacheLaneKey(api, provider, modelId)`. */

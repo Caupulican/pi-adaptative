@@ -24,9 +24,10 @@ import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/htt
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { resolveCliModel } from "../../core/model-resolver.ts";
-import { describeRouterCalibration, formatRouterCalibrationRow } from "../../core/model-router/calibration.ts";
+import { formatRouterCalibrationRow } from "../../core/model-router/calibration.ts";
 import { formatRouterPoolSummary } from "../../core/model-router/candidate-pool.ts";
 import { selectLatestProviderModel } from "../../core/models/latest-model-selector.ts";
+import { formatModelBinding, formatModelRef } from "../../core/models/model-identity.ts";
 import { resolveWorkerModelPin, type WorkerModelPinPolicy } from "../../core/orchestration/worker-model-pins.ts";
 import type { ProfileRegistry } from "../../core/profile-registry.ts";
 import type {
@@ -54,6 +55,7 @@ import type {
 	SystemOneSettings,
 	ThinkingLevel,
 	TransportSetting,
+	TreeFilterMode,
 	WarningSettings,
 	WorkerAccountRouting,
 	WorkerDelegationSettings,
@@ -65,14 +67,14 @@ import type { SystemOneProviderChoice } from "../../core/system-one/access.ts";
 import { describeSystemOneAccess } from "../../core/system-one/access.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
 import { getAvailableThemes, setTheme } from "../../presentation/theme/theme.ts";
-import { ActionTranscriptComponent } from "./components/action-transcript.ts";
-
 import type { CustomEditor } from "./components/custom-editor.ts";
 import type { FooterComponent } from "./components/footer.ts";
 import { type ModelRouterPoolView, SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { scopeLabel } from "./components/settings-submenu-primitives.ts";
 import type { WorkerDelegationEditableView } from "./components/worker-delegation-settings-submenu.ts";
-import { clearAdvisorOverride } from "./peer-command.ts";
+import { applyHistoryDisplayState } from "./history-render-support.ts";
+import { routerCalibration } from "./model-router-setup-commands.ts";
+import { clearAdvisorOverride, reportLiveConfiguration } from "./peer-command.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface SettingsSelectorFlowSettingsSource {
@@ -147,7 +149,7 @@ export interface SettingsSelectorFlowSettingsSource {
 	getPlain<K extends PlainSettingKey>(key: K): Settings[K];
 	getTheme(): string | undefined;
 	getTransport(): TransportSetting;
-	getTreeFilterMode(): "default" | "no-tools" | "user-only" | "labeled-only" | "all";
+	getTreeFilterMode(): TreeFilterMode;
 	getTrustedResourceRoots(): string[];
 	getWarnings(): WarningSettings;
 	getWorkerAccountRouting(): WorkerAccountRouting;
@@ -166,7 +168,7 @@ export interface SettingsSelectorFlowSettingsSource {
 	setDoubleEscapeAction(action: "fork" | "tree" | "none"): void;
 	setEditorPaddingX(padding: number): void;
 	setEnableSkillCommands(enabled: boolean): void;
-	setHideThinkingBlock(hide: boolean): void;
+	getHideThinkingBlock(): boolean;
 	setHttpIdleTimeoutMs(timeoutMs: number): void;
 	setImageAutoResize(enabled: boolean): void;
 	setImageWidthCells(width: number): void;
@@ -184,7 +186,7 @@ export interface SettingsSelectorFlowSettingsSource {
 	setSystemOneProvider(provider: SystemOneProviderChoice): void;
 	setTheme(theme: string): void;
 	setTransport(transport: TransportSetting): void;
-	setTreeFilterMode(mode: "default" | "no-tools" | "user-only" | "labeled-only" | "all"): void;
+	setTreeFilterMode(mode: TreeFilterMode): void;
 	setWarnings(warnings: WarningSettings): void;
 	patchWorkerDelegationSettings(patch: WorkerDelegationSettingsPatch, scope?: SettingsScope): void;
 	setWorkerDelegationSettings(settings: WorkerDelegationSettings, scope?: SettingsScope): void;
@@ -203,7 +205,6 @@ export interface SettingsSelectorHost {
 	readonly ui: TUI;
 	readonly defaultEditor: CustomEditor;
 	readonly editor: EditorComponent;
-	hideThinkingBlock: boolean;
 	showSelector(create: (done: () => void) => { component: Component; focus: Component }): void;
 	showStatus(message: string): void;
 	showWarning(message: string): void;
@@ -212,7 +213,7 @@ export interface SettingsSelectorHost {
 	setupAutocompleteProvider(): void;
 	updateEditorBorderColor(): void;
 	rebuildChatFromMessages(): Promise<void>;
-	updateThinkingBlockVisibility(): void;
+	updateThinkingBlockVisibility(hidden: boolean): void;
 	validateSelfModificationSource(settings: SelfModificationSettings): string | undefined;
 	applyAutonomyMode(mode: AutonomyMode, scope?: SettingsScope): void;
 	validateAutoLearnModelValue(value: string | undefined, setting?: "autoLearn" | "modelRouter"): string | undefined;
@@ -230,16 +231,8 @@ export interface SettingsSelectorHost {
 export function buildModelRouterPoolView(
 	host: Pick<SettingsSelectorHost, "session" | "settingsManager" | "modelRegistry">,
 ): ModelRouterPoolView {
-	const pool = host.session.getRouterCandidatePool();
-	const registry = host.modelRegistry;
-	const rows = describeRouterCalibration(pool.models, {
-		fitnessReports: host.session.getStoredFitnessReports(),
-		toolProbe: (model) => host.session.getToolProbeRecord(model),
-		isSubscription: (model) => registry.isUsingSubscription(model),
-	});
-	const favorites = new Set(
-		host.settingsManager.getModelFavorites().map((favorite) => `${favorite.provider}/${favorite.modelId}`),
-	);
+	const { pool, rows } = routerCalibration(host);
+	const favorites = new Set(host.settingsManager.getModelFavorites().map(formatModelBinding));
 	return {
 		customized: pool.customized,
 		summary: formatRouterPoolSummary(pool),
@@ -347,7 +340,7 @@ function readWorkerDelegationState(
 		scopeLayer,
 		...(defaultPinSource ? { defaultPinSource } : {}),
 		globalHasRouteProviders: (globalLayer?.routeProviders?.length ?? 0) > 0,
-		previewModel: preview ? `${preview.provider}/${preview.id}` : undefined,
+		previewModel: preview ? formatModelRef(preview) : undefined,
 		latestWorkhorseByProvider,
 	};
 }
@@ -399,7 +392,7 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 				availableThemes: getAvailableThemes().filter((name) =>
 					host.settingsManager.isResourceAllowedByProfile("themes", name),
 				),
-				hideThinkingBlock: host.hideThinkingBlock,
+				hideThinkingBlock: host.settingsManager.getHideThinkingBlock(),
 				projectContextFiles: host.settingsManager.getProjectContextFiles(),
 				projectContextFilesScope: host.settingsManager.getProjectContextFilesScope(),
 				collapseChangelog: host.settingsManager.getCollapseChangelog(),
@@ -450,9 +443,7 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 				contextPolicyEnforcementScope: projectSettings.contextPolicy?.enforcement ? "project" : "global",
 				contextMemoryRetrieval: host.settingsManager.getMemoryRetrievalSettings(),
 				contextMemoryRetrievalScope: projectSettings.contextPolicy?.memory ? "project" : "global",
-				currentModelPattern: host.session.model
-					? `${host.session.model.provider}/${host.session.model.id}`
-					: undefined,
+				currentModelPattern: host.session.model ? formatModelRef(host.session.model) : undefined,
 				activeProfileName: host.settingsManager.getActiveResourceProfileNames()[0],
 				profileOptions,
 				externalResourceRoots: host.settingsManager.getExternalResourceRoots(),
@@ -460,10 +451,7 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 				initialItemId,
 			},
 			{
-				onAutoCompactChange: (enabled) => {
-					host.session.setAutoCompactionEnabled(enabled);
-					host.footer.setAutoCompactEnabled(enabled);
-				},
+				onAutoCompactChange: (enabled) => host.session.setAutoCompactionEnabled(enabled),
 				onCostGuardChange: (settings, scope) => {
 					host.session.setCostGuardSettings(settings, scope);
 					host.footer.invalidate();
@@ -480,21 +468,13 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 				},
 				onShowImagesChange: (enabled) => {
 					host.settingsManager.setShowImages(enabled);
-					for (const child of host.chatContainer.children) {
-						if (child instanceof ActionTranscriptComponent) {
-							child.setShowImages(enabled);
-						}
-					}
+					applyHistoryDisplayState(host.chatContainer.children, { showImages: enabled });
 					host.setBotTeamShowImages(enabled);
 					host.ui.requestRender();
 				},
 				onImageWidthCellsChange: (width) => {
 					host.settingsManager.setImageWidthCells(width);
-					for (const child of host.chatContainer.children) {
-						if (child instanceof ActionTranscriptComponent) {
-							child.setImageWidthCells(width);
-						}
-					}
+					applyHistoryDisplayState(host.chatContainer.children, { imageWidthCells: width });
 					host.setBotTeamImageWidthCells(width);
 					host.ui.requestRender();
 				},
@@ -565,11 +545,7 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 						mode === "on-demand" ? text.statuses.projectContextOn : text.statuses.projectContextGlobalOnly;
 					host.showStatus(text.statuses.projectContextFiles(load, where));
 				},
-				onHideThinkingBlockChange: (hidden) => {
-					host.hideThinkingBlock = hidden;
-					host.settingsManager.setHideThinkingBlock(hidden);
-					host.updateThinkingBlockVisibility();
-				},
+				onHideThinkingBlockChange: (hidden) => host.updateThinkingBlockVisibility(hidden),
 				onCollapseChangelogChange: (collapsed) => {
 					host.settingsManager.setCollapseChangelog(collapsed);
 				},
@@ -648,37 +624,7 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 					clearAdvisorOverride(host.settingsManager, scope, (message) => host.showStatus(message)),
 				onAdvisorChange: (settings, scope) => {
 					host.settingsManager.setAdvisorSettings(settings, scope);
-					const activeScope = host.settingsManager.getAdvisorSettingsScope();
-					const effective = host.settingsManager.getAdvisorSettings();
-					if (effective.error) {
-						host.showWarning(interfaceText().settingsScreen.statuses.peerError(effective.error));
-						return effective;
-					}
-					const text = interfaceText().settingsScreen;
-					const selection =
-						effective.enabled === false
-							? text.statuses.peerSelectionDisabled
-							: text.statuses.peerSelection(
-									effective.model ?? text.values.agentChoosesLower,
-									effective.thinkingLevel ?? text.values.agentChoosesEffort,
-								);
-					if (activeScope !== scope) {
-						host.showWarning(text.statuses.peerOtherScope(scopeLabel(scope), scopeLabel(activeScope), selection));
-						return effective;
-					}
-					const options = host.session.getPeerReviewController()?.options();
-					if (effective.enabled && (!options || options.reason)) {
-						host.showWarning(
-							text.statuses.peerSaved(scopeLabel(scope), options?.reason ?? text.statuses.peerToolUnavailable),
-						);
-						return effective;
-					}
-					host.showStatus(
-						effective.enabled === false
-							? text.statuses.peerDisabled
-							: text.statuses.peerApplied(selection, scopeLabel(scope)),
-					);
-					return effective;
+					return reportLiveConfiguration(host, scope);
 				},
 				onModelCapabilityChange: (settings, scope) => {
 					host.settingsManager.setModelCapabilitySettings(settings, scope);
@@ -690,8 +636,14 @@ export function showSettingsSelector(host: SettingsSelectorHost, initialItemId?:
 				},
 				onModelRouterChange: (settings, scope) => {
 					host.settingsManager.setModelRouterSettings(settings, scope);
-					for (const value of [settings.cheapModel, settings.expensiveModel, settings.learningModel]) {
-						const validationMessage = host.validateAutoLearnModelValue(value, "modelRouter");
+					for (const key of [
+						"cheapModel",
+						"mediumModel",
+						"expensiveModel",
+						"learningModel",
+						"executorModel",
+					] as const) {
+						const validationMessage = host.validateAutoLearnModelValue(settings[key], "modelRouter");
 						if (validationMessage) host.showWarning(validationMessage);
 					}
 					host.updateAutoLearnFooter();

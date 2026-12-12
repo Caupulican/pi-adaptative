@@ -3,6 +3,7 @@ import { readdir, realpath, stat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import type { CredentialVariable } from "./credential-manager.ts";
 import { type CredentialMigrationSource, resolveCredentialMigrationSources } from "./credential-migration-source.ts";
+import { isDotenvFilename } from "./secret-dotenv.ts";
 
 const MAX_DISCOVERY_DEPTH = 6;
 const MAX_DISCOVERY_ROOTS = 8;
@@ -81,9 +82,7 @@ function isCredentialEnvironmentName(name: string): boolean {
 }
 
 function isDotenvCandidateName(name: string): boolean {
-	if (DOTENV_TEMPLATE_NAME_RE.test(name)) return false;
-	const lower = name.toLowerCase();
-	return lower === ".env" || lower.startsWith(".env.") || lower.endsWith(".env");
+	return !DOTENV_TEMPLATE_NAME_RE.test(name) && isDotenvFilename(name.toLowerCase());
 }
 
 function candidateMetadataBytes(candidate: CredentialMigrationSourceCandidate): number {
@@ -99,16 +98,25 @@ function candidateMetadataBytes(candidate: CredentialMigrationSourceCandidate): 
 	);
 }
 
+async function discoveryDirectory(path: string): Promise<string | undefined> {
+	try {
+		const canonical = await realpath(path);
+		return (await stat(canonical)).isDirectory() ? canonical : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 async function inspectSource(
 	source: CredentialMigrationSource,
 	cwd: string,
 	signal: AbortSignal | undefined,
 	environment: NodeJS.ProcessEnv,
-): Promise<string[] | undefined> {
+): Promise<CredentialMigrationSourceCandidate | undefined> {
 	let variables: CredentialVariable[] = [];
 	try {
 		variables = await resolveCredentialMigrationSources([source], cwd, signal, environment);
-		return variables.map((variable) => variable.name);
+		return { source, variableNames: variables.map((variable) => variable.name) };
 	} catch {
 		return undefined;
 	} finally {
@@ -129,11 +137,8 @@ export async function discoverCredentialMigrationSources(
 	options: CredentialMigrationDiscoveryOptions = {},
 ): Promise<CredentialMigrationDiscoveryResult> {
 	throwIfCancelled(signal);
-	let root: string;
-	try {
-		root = await realpath(cwd);
-		if (!(await stat(root)).isDirectory()) throw new Error("not a directory");
-	} catch {
+	const root = await discoveryDirectory(cwd);
+	if (root === undefined) {
 		throw new CredentialMigrationDiscoveryError("discovery_unavailable", "Credential discovery root is unavailable.");
 	}
 
@@ -145,10 +150,13 @@ export async function discoverCredentialMigrationSources(
 	let variableNameCount = 0;
 	let metadataBytes = 0;
 	const excludedFiles = new Set((options.excludedFiles ?? []).map((path) => resolve(path)));
-	const addCandidate = (
-		candidate: CredentialMigrationSourceCandidate,
-		category: "environment" | "dotenv",
-	): boolean => {
+	const addCandidate = (candidate: CredentialMigrationSourceCandidate | undefined): boolean => {
+		throwIfCancelled(signal);
+		if (!candidate) {
+			skipped++;
+			return true;
+		}
+		const category = candidate.source.kind;
 		const categoryCount = category === "environment" ? environmentCandidateCount : dotenvCandidateCount;
 		const categoryLimit =
 			category === "environment" ? MAX_DISCOVERY_ENVIRONMENT_CANDIDATES : MAX_DISCOVERY_DOTENV_CANDIDATES;
@@ -173,38 +181,29 @@ export async function discoverCredentialMigrationSources(
 		throwIfCancelled(signal);
 		if (!isCredentialEnvironmentName(name)) continue;
 		const source = { kind: "environment" as const, name };
-		const variableNames = await inspectSource(source, root, signal, environment);
-		throwIfCancelled(signal);
-		if (!variableNames) {
-			skipped++;
-			continue;
-		}
-		if (!addCandidate({ source, variableNames }, "environment")) break;
+		if (!addCandidate(await inspectSource(source, root, signal, environment))) break;
 	}
 
-	const scanRoots: Array<{ path: string; relativeToProject: boolean }> = [{ path: root, relativeToProject: true }];
-	const seenRoots = new Set([root]);
+	const directories: Array<{ path: string; depth: number; relativeToProject: boolean }> = [];
+	const queuedDirectories = new Set<string>();
+	const queueDirectory = (path: string, depth: number, relativeToProject: boolean) => {
+		if (queuedDirectories.has(path)) return;
+		queuedDirectories.add(path);
+		directories.push({ path, depth, relativeToProject });
+	};
+	queueDirectory(root, 0, true);
 	const requestedAdditionalRoots = options.additionalRoots ?? [];
 	if (requestedAdditionalRoots.length > MAX_DISCOVERY_ROOTS - 1) truncated = true;
 	for (const candidate of requestedAdditionalRoots.slice(0, MAX_DISCOVERY_ROOTS - 1)) {
 		throwIfCancelled(signal);
-		let canonical: string;
-		try {
-			canonical = await realpath(candidate);
-			if (!(await stat(canonical)).isDirectory()) throw new Error("not a directory");
-		} catch {
+		const canonical = await discoveryDirectory(candidate);
+		if (canonical === undefined) {
 			skipped++;
 			continue;
 		}
-		if (seenRoots.has(canonical)) continue;
-		seenRoots.add(canonical);
-		scanRoots.push({ path: canonical, relativeToProject: false });
+		queueDirectory(canonical, 0, false);
 	}
 
-	const directories: Array<{ path: string; depth: number; relativeToProject: boolean }> = scanRoots.map(
-		(scanRoot) => ({ ...scanRoot, depth: 0 }),
-	);
-	const queuedDirectories = new Set(scanRoots.map((scanRoot) => scanRoot.path));
 	let directoryIndex = 0;
 	let visitedEntries = 0;
 	let stopDirectoryScan = false;
@@ -234,17 +233,8 @@ export async function discoverCredentialMigrationSources(
 			if (entry.isSymbolicLink()) continue;
 			const path = join(current.path, entry.name);
 			if (entry.isDirectory()) {
-				if (
-					current.depth < MAX_DISCOVERY_DEPTH &&
-					!EXCLUDED_DIRECTORY_NAMES.has(entry.name.toLowerCase()) &&
-					!queuedDirectories.has(path)
-				) {
-					queuedDirectories.add(path);
-					directories.push({
-						path,
-						depth: current.depth + 1,
-						relativeToProject: current.relativeToProject,
-					});
+				if (current.depth < MAX_DISCOVERY_DEPTH && !EXCLUDED_DIRECTORY_NAMES.has(entry.name.toLowerCase())) {
+					queueDirectory(path, current.depth + 1, current.relativeToProject);
 				}
 				continue;
 			}
@@ -256,13 +246,7 @@ export async function discoverCredentialMigrationSources(
 				kind: "dotenv_file" as const,
 				path: current.relativeToProject ? relative(root, path) : path,
 			};
-			const variableNames = await inspectSource(source, root, signal, environment);
-			throwIfCancelled(signal);
-			if (!variableNames) {
-				skipped++;
-				continue;
-			}
-			if (!addCandidate({ source, variableNames }, "dotenv")) {
+			if (!addCandidate(await inspectSource(source, root, signal, environment))) {
 				stopDirectoryScan = true;
 				break;
 			}

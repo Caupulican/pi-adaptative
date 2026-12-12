@@ -1,6 +1,6 @@
 // Offline plan by default. Paid execution requires an explicit run and a fresh private output directory.
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, hash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,7 +57,7 @@ function measuredSourceDigest() {
 		if (!stat.isSymbolicLink() && !stat.isFile()) throw new Error(`Cannot fingerprint evaluation source ${path}`);
 		const bytes = stat.isSymbolicLink() ? readlinkSync(name, {encoding: "buffer"}) : readFileSync(name);
 		const kind = stat.isSymbolicLink() ? "link" : "file";
-		digest.update(JSON.stringify([path, kind, createHash("sha256").update(bytes).digest("hex")])).update("\n");
+		digest.update(JSON.stringify([path, kind, hash("sha256", bytes)])).update("\n");
 	}
 	return digest.digest("hex");
 }

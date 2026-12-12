@@ -1,7 +1,7 @@
 import type { Usage } from "@caupulican/pi-ai";
 import { INCONCLUSIVE_LINE_PREFIX, MAX_MANAGED_LANE_SUMMARY_BYTES } from "../extensions/managed-lane-records.ts";
 import { WORKER_EXECUTION_DISCIPLINE_RULE } from "../provider-prompt-contracts.ts";
-import type { CollaborationBackend, CollaborationQuestionAnswer } from "./backend.ts";
+import { type CollaborationBackend, type CollaborationQuestionAnswer, samePaneOccupant } from "./backend.ts";
 import type { CollaborationTerminal } from "./job-record.ts";
 import { boundCollaborationEvidence } from "./job-store.ts";
 import type { CollaborationKnowledgeRelease } from "./knowledge-delivery.ts";
@@ -163,8 +163,7 @@ export async function executeCollaborationTurn(
 	const current = await backend.getAgent(input.target);
 	signal?.throwIfAborted();
 	if (
-		current.terminalId !== finalSettled.terminalId ||
-		current.paneId !== finalSettled.paneId ||
+		!samePaneOccupant(current, finalSettled) ||
 		current.stateChangeSequence !== finalSettled.stateChangeSequence ||
 		current.status !== finalSettled.status ||
 		current.question !== finalSettled.question ||

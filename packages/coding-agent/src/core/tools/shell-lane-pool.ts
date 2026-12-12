@@ -8,9 +8,8 @@
  * beyond the warm minimum that has been idle long enough is disposed so a burst does not leave
  * processes behind forever.
  *
- * The pool owns lane lifetime and nothing else. What a lane IS (a persistent POSIX shell session
- * key, a Windows engine coordinator key) belongs to the caller, which supplies `createLane` and
- * `disposeLane`.
+ * The pool allocates persistent shell lane keys and owns their lifetime. The POSIX session or
+ * Windows coordinator owner supplies `disposeLane` to release its engine resources.
  */
 
 import { buildBashExportReplayGate } from "../../utils/shell.ts";
@@ -25,11 +24,9 @@ export const DEFAULT_MAX_SHELL_LANES = 8;
 /** How long a lane beyond the warm minimum may sit idle before it is disposed. */
 export const DEFAULT_SHELL_LANE_IDLE_RETIRE_MS = 60_000;
 
-export interface ShellLanePoolOptions<TLane> {
-	/** Build lane number `index`. Called at most once per index; indexes are never reused. */
-	createLane: (index: number) => TLane;
+export interface ShellLanePoolOptions {
 	/** Release everything the lane owns. Awaited by {@link ShellLanePool.dispose}. */
-	disposeLane: (lane: TLane) => Promise<void> | void;
+	disposeLane: (lane: string) => Promise<void> | void;
 	minLanes?: number;
 	maxLanes?: number;
 	/** Zero or less keeps every lane the pool ever created. */
@@ -48,8 +45,8 @@ export interface ShellLanePoolStats {
 	waiting: number;
 }
 
-interface LaneEntry<TLane> {
-	lane: TLane;
+interface LaneEntry {
+	lane: string;
 	index: number;
 	busy: boolean;
 	/** Clock reading at the moment the lane last became idle. */
@@ -57,8 +54,8 @@ interface LaneEntry<TLane> {
 	retireHandle: unknown;
 }
 
-interface LaneWaiter<TLane> {
-	admit: (lane: TLane) => void;
+interface LaneWaiter {
+	admit: (lane: string) => void;
 	reject: (reason: unknown) => void;
 	/** Detaches the abort listener, so a waiter served normally leaves nothing armed behind it. */
 	detach: () => void;
@@ -76,24 +73,24 @@ function disposedError(): Error {
 	return new Error("The shell lane pool is disposed.");
 }
 
-export class ShellLanePool<TLane> {
-	private readonly createLane: (index: number) => TLane;
-	private readonly disposeLane: (lane: TLane) => Promise<void> | void;
+export class ShellLanePool {
+	private readonly sessionKey: string;
+	private readonly disposeLane: (lane: string) => Promise<void> | void;
 	private readonly minLanes: number;
 	private readonly maxLanes: number;
 	private readonly idleRetireMs: number;
 	private readonly now: () => number;
 	private readonly armTimer: (handler: () => void, ms: number) => unknown;
 	private readonly disarmTimer: (handle: unknown) => void;
-	private readonly lanes: LaneEntry<TLane>[] = [];
-	private readonly waiters: LaneWaiter<TLane>[] = [];
+	private readonly lanes: LaneEntry[] = [];
+	private readonly waiters: LaneWaiter[] = [];
 	/** Disposals still in flight, so `dispose()` resolves only once every lane is really gone. */
 	private readonly disposals = new Set<Promise<void>>();
 	private nextIndex = 0;
 	private disposed = false;
 
-	constructor(options: ShellLanePoolOptions<TLane>) {
-		this.createLane = options.createLane;
+	constructor(sessionKey: string, options: ShellLanePoolOptions) {
+		this.sessionKey = sessionKey;
 		this.disposeLane = options.disposeLane;
 		this.minLanes = Math.max(1, options.minLanes ?? DEFAULT_MIN_SHELL_LANES);
 		this.maxLanes = Math.max(this.minLanes, options.maxLanes ?? DEFAULT_MAX_SHELL_LANES);
@@ -114,7 +111,7 @@ export class ShellLanePool<TLane> {
 	 * below its cap; at the cap it waits in arrival order. An abort rejects with the signal's reason
 	 * and removes the wait, so an abandoned caller never holds a lane it will not use.
 	 */
-	acquire(signal?: AbortSignal): Promise<TLane> {
+	acquire(signal?: AbortSignal): Promise<string> {
 		if (this.disposed) return Promise.reject(disposedError());
 		if (signal?.aborted) return Promise.reject(signal.reason);
 		this.ensureWarmLanes();
@@ -128,7 +125,7 @@ export class ShellLanePool<TLane> {
 	 * Give a lane back. The oldest waiter takes it over directly; otherwise the lane goes idle and,
 	 * when it is one of the on-demand lanes, arms its retirement.
 	 */
-	release(lane: TLane): void {
+	release(lane: string): void {
 		const entry = this.lanes.find((candidate) => candidate.lane === lane);
 		// A lane retired or disposed while its command was running is no longer the pool's: the
 		// command owned it to the end, and there is nothing to hand on.
@@ -150,7 +147,7 @@ export class ShellLanePool<TLane> {
 	 * This synchronous admission lets pool disposal retain custody of every process/session created
 	 * for a lane; no await may separate this check from resource registration.
 	 */
-	assertLeased(lane: TLane): void {
+	assertLeased(lane: string): void {
 		if (this.disposed || !this.lanes.some((entry) => entry.lane === lane && entry.busy)) {
 			throw disposedError();
 		}
@@ -179,10 +176,10 @@ export class ShellLanePool<TLane> {
 		while (this.lanes.length < this.minLanes) this.addLane();
 	}
 
-	private addLane(): LaneEntry<TLane> {
+	private addLane(): LaneEntry {
 		const index = this.nextIndex++;
-		const entry: LaneEntry<TLane> = {
-			lane: this.createLane(index),
+		const entry: LaneEntry = {
+			lane: `${this.sessionKey}#lane-${index}`,
 			index,
 			busy: false,
 			idleSince: this.now(),
@@ -192,33 +189,33 @@ export class ShellLanePool<TLane> {
 		return entry;
 	}
 
-	private occupy(entry: LaneEntry<TLane>): TLane {
+	private occupy(entry: LaneEntry): string {
 		this.disarmRetirement(entry);
 		entry.busy = true;
 		return entry.lane;
 	}
 
-	private waitForLane(signal: AbortSignal | undefined): Promise<TLane> {
-		return waitInQueue<LaneWaiter<TLane>, TLane>(this.waiters, signal, (admit, reject, detach) => ({
+	private waitForLane(signal: AbortSignal | undefined): Promise<string> {
+		return waitInQueue<LaneWaiter, string>(this.waiters, signal, (admit, reject, detach) => ({
 			admit,
 			reject,
 			detach,
 		}));
 	}
 
-	private armRetirement(entry: LaneEntry<TLane>): void {
+	private armRetirement(entry: LaneEntry): void {
 		// The warm lanes are the pool's floor: they stay for the life of the session.
 		if (entry.index < this.minLanes || this.idleRetireMs <= 0 || this.disposed) return;
 		entry.retireHandle = this.armTimer(() => this.retire(entry), this.idleRetireMs);
 	}
 
-	private disarmRetirement(entry: LaneEntry<TLane>): void {
+	private disarmRetirement(entry: LaneEntry): void {
 		if (entry.retireHandle === undefined) return;
 		this.disarmTimer(entry.retireHandle);
 		entry.retireHandle = undefined;
 	}
 
-	private retire(entry: LaneEntry<TLane>): void {
+	private retire(entry: LaneEntry): void {
 		entry.retireHandle = undefined;
 		if (this.disposed || entry.busy) return;
 		// The clock, not the timer, decides: a timer that fires early (or a lane that went idle again
@@ -234,22 +231,16 @@ export class ShellLanePool<TLane> {
 		this.trackDisposal(entry.lane);
 	}
 
-	private trackDisposal(lane: TLane): void {
+	private trackDisposal(lane: string): void {
 		let disposal: Promise<void>;
 		try {
 			disposal = Promise.resolve(this.disposeLane(lane));
 		} catch (error) {
 			disposal = Promise.reject(error);
 		}
-		const settled = disposal.then(
-			() => {
-				this.disposals.delete(settled);
-			},
-			(error: unknown) => {
-				this.disposals.delete(settled);
-				throw error;
-			},
-		);
+		const settled = disposal.finally(() => {
+			this.disposals.delete(settled);
+		});
 		this.disposals.add(settled);
 		// `dispose()` awaits `settled` itself and still sees a disposal failure. This subscription
 		// only marks the background retirement path as handled, so a failure cannot surface as an
@@ -272,16 +263,15 @@ export class ShellLanePool<TLane> {
  * contributes the delta its commands produced and replays what it lacks before its next command.
  */
 export class ShellSessionLanes {
-	readonly pool: ShellLanePool<string>;
+	readonly pool: ShellLanePool;
 	/** Directory the pool is standing in; undefined until a command has reported one. */
 	currentCwd: string | undefined;
 	/** Exported variables of the session, merged from every lane's reports. */
 	readonly exports = new ShellExportLedger();
 
 	constructor(sessionKey: string) {
-		this.pool = new ShellLanePool<string>({
-			createLane: (index) => `${sessionKey}#lane-${index}`,
-			disposeLane: (laneKey) => disposePersistentShellSession(laneKey),
+		this.pool = new ShellLanePool(sessionKey, {
+			disposeLane: disposePersistentShellSession,
 		});
 	}
 

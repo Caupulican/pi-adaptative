@@ -1,5 +1,6 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { FitnessStore } from "../models/fitness-store.ts";
+import { formatModelRef } from "../models/model-identity.ts";
 import {
 	type OutcomeLedgerPolicy,
 	OutcomeLedgerStore,
@@ -66,7 +67,7 @@ export class WorkerOutcomeLearning {
 		const fitness = FitnessStore.forAgentDir(this.agentDir).createReportLookup();
 		return this.ledger().rank(
 			models,
-			(model) => `${model.provider}/${model.id}`,
+			formatModelRef,
 			query,
 			(modelRef) => this.prior(fitness(modelRef)?.worker),
 			policy,

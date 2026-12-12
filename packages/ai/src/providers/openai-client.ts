@@ -1,7 +1,9 @@
 import OpenAI from "openai";
-import type { Api, Context, Model, SessionAffinityFormat } from "../types.ts";
+import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses.js";
+import type { Api, Context, Model, SessionAffinityFormat, StreamOptions } from "../types.ts";
 import { isCloudflareProvider, resolveCloudflareBaseUrl } from "./cloudflare.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
+import { assertProviderTransportAuthorized, prepareSdkRequest } from "./provider-runtime.ts";
 
 interface OpenAIClientSession {
 	id: string;
@@ -66,4 +68,18 @@ export function createOpenAIClient<TApi extends Api>(
 		defaultHeaders: buildOpenAIClientHeaders(model, apiKey, options),
 		...(options.fetch ? { fetch: options.fetch } : {}),
 	});
+}
+
+/** Keep the same request options when auth recovery replaces the client. */
+export function prepareResponsesRequest(
+	params: ResponseCreateParamsStreaming,
+	options: StreamOptions | undefined,
+	defaults?: Pick<StreamOptions, "timeoutMs" | "maxRetries">,
+) {
+	const send = prepareSdkRequest(options, defaults);
+	return (client: OpenAI) =>
+		send((request) => {
+			assertProviderTransportAuthorized(options);
+			return client.responses.create(params, request).withResponse();
+		});
 }

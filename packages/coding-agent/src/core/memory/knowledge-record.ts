@@ -1,6 +1,7 @@
 /** Durable owner knowledge, distinct from the conversation that supplied its evidence. */
-import { createHash } from "node:crypto";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+
+import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { hasOnlyKeys, isCanonicalIsoTimestamp, isPlainRecord } from "../util/value-guards.ts";
 import type { KnowledgeWorkCache } from "./knowledge-work-journal.ts";
 
 export const KNOWLEDGE_KINDS = ["profile", "behavior", "procedure", "taste", "workstream", "world", "journal"] as const;
@@ -98,13 +99,9 @@ export const MAX_KNOWLEDGE_TEXT_CHARS = 2_000;
 export const MAX_KNOWLEDGE_CITATIONS = 16;
 export const MAX_KNOWLEDGE_PAGE_SIZE = 100;
 export const MAX_KNOWLEDGE_NAME_CHARS = 200;
+const SLOT_KEYS = ["id", "revision", "kind", "scope", "subject", "key"];
 const RECORD_KEYS = [
-	"id",
-	"revision",
-	"kind",
-	"scope",
-	"subject",
-	"key",
+	...SLOT_KEYS,
 	"text",
 	"basis",
 	"firstEvidencedAt",
@@ -124,12 +121,7 @@ function boundedString(value: unknown, max: number, allowEmpty = false): value i
 }
 
 export function isKnowledgeTimestamp(value: unknown): value is string {
-	return (
-		typeof value === "string" &&
-		/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) &&
-		Number.isFinite(Date.parse(value)) &&
-		new Date(value).toISOString() === value
-	);
+	return isCanonicalIsoTimestamp(value) && value.length === 24;
 }
 
 export function isKnowledgeScope(value: unknown): value is KnowledgeScope {
@@ -155,33 +147,32 @@ export function isKnowledgeCitation(value: unknown): value is KnowledgeCitation 
 
 /** Semantic matching resolves corrections; this identity deduplicates the resulting exact slot. */
 export function knowledgeId(input: Pick<KnowledgeRecord, "kind" | "scope" | "subject" | "key">): string {
-	return createHash("sha256")
-		.update(
-			JSON.stringify([
-				input.kind,
-				input.scope.project,
-				input.scope.role,
-				input.scope.audience,
-				input.subject.normalize("NFKC").toLowerCase().trim(),
-				input.key.normalize("NFKC").toLowerCase().trim(),
-			]),
-		)
-		.digest("hex");
+	return sha256Json([
+		input.kind,
+		input.scope.project,
+		input.scope.role,
+		input.scope.audience,
+		input.subject.normalize("NFKC").toLowerCase().trim(),
+		input.key.normalize("NFKC").toLowerCase().trim(),
+	]);
+}
+
+export function isKnowledgePrefix(prefix: string): boolean {
+	return /^[a-f0-9]{8,64}$/.test(prefix);
+}
+
+/** All suffixes of a hexadecimal identity sort below "g". */
+export function knowledgePrefixEnd(prefix: string, kind: "knowledge" | "proposal"): string {
+	if (!isKnowledgePrefix(prefix)) throw new TypeError(`Invalid ${kind} identity prefix`);
+	return `${prefix}g`;
 }
 
 export function parseKnowledgeRecord(value: unknown): KnowledgeRecord {
 	if (
 		!isPlainRecord(value) ||
 		!hasOnlyKeys(value, RECORD_KEYS) ||
-		!KNOWLEDGE_KINDS.some((kind) => kind === value.kind) ||
-		!isKnowledgeScope(value.scope) ||
-		!boundedString(value.subject, MAX_KNOWLEDGE_NAME_CHARS) ||
-		!boundedString(value.key, MAX_KNOWLEDGE_NAME_CHARS) ||
 		!boundedString(value.text, MAX_KNOWLEDGE_TEXT_CHARS) ||
 		(value.basis !== "explicit" && value.basis !== "inferred") ||
-		typeof value.revision !== "number" ||
-		!Number.isSafeInteger(value.revision) ||
-		value.revision < 1 ||
 		!isKnowledgeTimestamp(value.firstEvidencedAt) ||
 		!isKnowledgeTimestamp(value.lastEvidencedAt) ||
 		value.firstEvidencedAt > value.lastEvidencedAt ||
@@ -196,12 +187,7 @@ export function parseKnowledgeRecord(value: unknown): KnowledgeRecord {
 		throw new TypeError("Invalid durable knowledge record");
 	}
 	const record: KnowledgeRecord = {
-		id: String(value.id),
-		revision: value.revision,
-		kind: value.kind as KnowledgeKind,
-		scope: { ...value.scope },
-		subject: value.subject,
-		key: value.key,
+		...slotFields(value),
 		text: value.text,
 		basis: value.basis,
 		firstEvidencedAt: value.firstEvidencedAt,
@@ -210,16 +196,19 @@ export function parseKnowledgeRecord(value: unknown): KnowledgeRecord {
 		...(value.validUntil === undefined ? {} : { validUntil: value.validUntil }),
 		citations: value.citations.map((citation) => ({ ...citation })),
 	};
-	if (record.id !== knowledgeId(record) || record.citations.some((citation) => citation.at > record.lastEvidencedAt)) {
+	if (record.citations.some((citation) => citation.at > record.lastEvidencedAt)) {
 		throw new TypeError("Knowledge identity or evidence interval does not match its record");
 	}
 	return record;
 }
 
 export function parseKnowledgeSlot(value: unknown): KnowledgeSlot {
+	if (!isPlainRecord(value) || !hasOnlyKeys(value, SLOT_KEYS)) throw new TypeError("Invalid knowledge slot identity");
+	return slotFields(value);
+}
+
+function slotFields(value: Record<string, unknown>): KnowledgeSlot {
 	if (
-		!isPlainRecord(value) ||
-		!hasOnlyKeys(value, ["id", "revision", "kind", "scope", "subject", "key"]) ||
 		!KNOWLEDGE_KINDS.some((kind) => kind === value.kind) ||
 		!isKnowledgeScope(value.scope) ||
 		!boundedString(value.subject, MAX_KNOWLEDGE_NAME_CHARS) ||

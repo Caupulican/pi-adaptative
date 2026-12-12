@@ -2,12 +2,11 @@ import type { AgentMessage } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { VerificationObligationTracker } from "../../kernel/verification-obligations.ts";
 import type { EvidenceBundle, LearningDecision, WorkerClaim } from "../autonomy/contracts.ts";
-import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
 import { getWorkerClaimSnapshots } from "../delegation/session-worker-claim.ts";
 import { getLearningDecisionSnapshots } from "../learning/session-learning-decision.ts";
-import type { AttemptStatus } from "../orchestration/contracts.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import { isInFlightAttemptStatus, type TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { projectSessionWorkState, type SessionWorkStateProjection } from "../orchestration/work-state-projection.ts";
 import { activeRootPlan, planLastActivityAt } from "../plan/plan-view.ts";
 import { getLatestEvidenceBundleSnapshot } from "../research/session-evidence-bundle.ts";
@@ -23,8 +22,8 @@ import {
 } from "./goal-continuation-controller.ts";
 import { DEFAULT_GOAL_WORKER_WAIT_MS } from "./goal-continuation-defaults.ts";
 import type { GoalState } from "./goal-state.ts";
-import { projectRunnableRequirements, requirementCoverageProbe } from "./requirement-dependencies.ts";
-import { attachCurrentWorkerEvidence, currentGoalRequirements } from "./requirement-proof.ts";
+import { requirementCoverageProbe } from "./requirement-dependencies.ts";
+import { attachCurrentWorkerEvidence } from "./requirement-proof.ts";
 import { getLatestGoalStateSnapshot, goalIdentityConflict } from "./session-goal-state.ts";
 import { currentWorkerEvidenceIds } from "./worker-requirement-evidence.ts";
 
@@ -80,7 +79,7 @@ export interface GoalRuntimeSnapshot {
 	workerClaims: readonly WorkerClaim[];
 	learningDecisions: readonly LearningDecision[];
 	continuation: GoalContinuationDecision;
-	runnableRequirementIds?: readonly string[];
+
 	/**
 	 * Open (non-terminal) task_steps steps on the active branch, latest-wins. Read-only.
 	 * Optional (like `goalState`/`latestEvidenceBundle`) so hand-built snapshots in existing
@@ -145,9 +144,6 @@ export function goalRuntimeFactsOf(
 	};
 }
 
-/** An attempt that carries its retry while it waits for it and once it runs again after it. */
-const RETRY_IN_FLIGHT_STATUSES: ReadonlySet<AttemptStatus> = new Set<AttemptStatus>(["suspended", "leased", "running"]);
-
 /**
  * Whether work dispatched for `state` still runs: a worker bound to one of its requirements, a background tool task of the
  * goal, or a live watch bound to one of its open requirements (the same bound watches the continuation waits on).
@@ -157,9 +153,7 @@ export function goalHasInFlightWork(
 	{ laneRecords = [], backgroundToolTasks = [], watches }: GoalRuntimeFacts,
 ): boolean {
 	const inFlightLanes = new Set(
-		laneRecords
-			.filter((r) => r.goalId === state.goalId && (r.status === "queued" || r.status === "running"))
-			.map((r) => r.laneId),
+		laneRecords.filter((r) => r.goalId === state.goalId && isActiveLaneStatus(r.status)).map((r) => r.laneId),
 	);
 	if (state.requirements.some((r) => r.boundLaneId !== undefined && inFlightLanes.has(r.boundLaneId))) return true;
 	if (watches && boundWatchesOf(state, watches.boundTo(state.goalId)).live.length > 0) return true;
@@ -256,7 +250,7 @@ export function buildGoalRuntimeSnapshot(args: {
 		let workerSpendUsd = 0;
 		for (const record of args.laneRecords) {
 			if (record.goalId !== goalId) continue;
-			if (record.status === "queued" || record.status === "running") inFlight.add(record.laneId);
+			if (isActiveLaneStatus(record.status)) inFlight.add(record.laneId);
 			workerSpendUsd += record.costUsd ?? 0;
 		}
 		inFlightGoalLaneIds = inFlight;
@@ -309,7 +303,7 @@ export function buildGoalRuntimeSnapshot(args: {
 		for (const record of args.laneRecords) {
 			if (!inFlightGoalLaneIds.has(record.laneId) || record.attemptId === undefined) continue;
 			const attempt = args.taskRuntime.attempts[record.attemptId];
-			if (attempt?.retry === undefined || !RETRY_IN_FLIGHT_STATUSES.has(attempt.status)) continue;
+			if (attempt?.retry === undefined || !isInFlightAttemptStatus(attempt.status)) continue;
 			const offsetMs = Date.parse(attempt.retry.notBefore) - orchestrationNow();
 			if (!Number.isFinite(offsetMs)) continue;
 			workerRetryOffsetMs ??= new Map();
@@ -342,19 +336,6 @@ export function buildGoalRuntimeSnapshot(args: {
 			.flatMap((entry) => (entry.type === "message" ? [entry.message as AgentMessage] : [])),
 	).getActiveIds();
 	const watches = args.watches;
-	const boundWatches = goalState && boundWatchesOf(goalState, watches?.boundTo(goalState.goalId));
-	const readiness =
-		goalState &&
-		projectRunnableRequirements(
-			currentGoalRequirements(goalState),
-			new Set(boundWatches ? boundWatches.live.map((watch) => watch.requirementId) : []),
-			requirementCoverageProbe({
-				goal: goalState,
-				snapshot: () => args.taskRuntime,
-				claims: () => workerClaims,
-			}),
-			Date.parse(now),
-		);
 	const continuation = evaluateGoalContinuation({
 		state: goalState,
 		identityConflict: goalState && goalIdentityConflict(args.sessionManager, goalState),
@@ -369,11 +350,16 @@ export function buildGoalRuntimeSnapshot(args: {
 		...(inFlightToolTaskIds.size > 0 ? { inFlightToolTaskIds } : {}),
 		...(planStepsInFlight > 0 ? { planStepsInFlight, planInFlightStepIds } : {}),
 		...(planRemainingMs !== undefined ? { planRemainingMs } : {}),
-		waitingExecutorRequirementIds: readiness?.waitingOnExecutor,
+		isCovered:
+			goalState &&
+			requirementCoverageProbe({
+				goal: goalState,
+				snapshot: () => args.taskRuntime,
+				claims: () => workerClaims,
+			}),
 		...(goalState && watches
 			? {
-					boundWatches: boundWatches ? [...boundWatches.live, ...boundWatches.ended] : undefined,
-					waitingRequirementIds: readiness?.waitingOnWatch,
+					boundWatches: watches.boundTo(goalState.goalId),
 					sessionWatchLive: watches.anyLive(),
 					outsideWaitRequirementIds: watches.waitsOutside(goalState),
 				}
@@ -386,7 +372,7 @@ export function buildGoalRuntimeSnapshot(args: {
 		workerClaims,
 		learningDecisions,
 		continuation,
-		runnableRequirementIds: readiness?.runnable,
+
 		openTaskSteps,
 		workState,
 		...(requirementWorktreeStates !== undefined ? { requirementWorktreeStates } : {}),

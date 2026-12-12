@@ -1,25 +1,12 @@
-/**
- * Session import/export/share/copy/name command bodies extracted from
- * interactive-mode.
- *
- * These drive session serialization (JSONL/HTML export, JSONL import, secret
- * gist share), clipboard copy of the last agent message, and session naming
- * through narrow per-command host seams. `getPathCommandArgument` stays host-side
- * (pure parser, tested directly and shared by export/import); interactive-mode
- * keeps thin delegating wrappers, so the `/import` behaviour test keeps
- * exercising it unchanged.
- */
+/** Session serialization, sharing, clipboard copy and naming through per-command host ports. */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { EditorComponent, TUI } from "@caupulican/pi-tui";
-import { Spacer, Text } from "@caupulican/pi-tui";
 import { getAgentDir, getShareViewerUrl } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
-import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
-import { SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
+import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { MissingSessionCwdError } from "../../core/session-cwd.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
@@ -28,28 +15,20 @@ import { acquireWorkRun } from "../../utils/work-directory.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
 import type { EditorOverlayHost } from "./editor-overlay-host.ts";
 import type { ExtensionUiHost } from "./extension-ui-host.ts";
-import { handleNonFatalSessionReplacementError } from "./session-replacement-errors.ts";
+import { appendReport, type ReportRenderHost } from "./report-commands.ts";
+import { replaceSession, type SessionReplacementHost } from "./session-replacement-errors.ts";
 
 type PathCommand = "/export" | "/import";
 
 export interface ExportCommandHost {
 	readonly session: Pick<AgentSession, "exportToJsonl" | "exportToHtml">;
-	getPathCommandArgument(text: string, command: PathCommand): string | undefined;
 	showStatus(message: string): void;
 	showError(message: string): void;
 }
 
-export interface ImportCommandHost {
-	getPathCommandArgument(text: string, command: PathCommand): string | undefined;
-	showError(message: string): void;
-	showStatus(message: string): void;
+export interface ImportCommandHost extends SessionReplacementHost {
 	readonly extensionUiHost: Pick<ExtensionUiHost, "showExtensionConfirm">;
-	loadingAnimation: { stop: () => void } | undefined;
-	readonly statusContainer: { clear: () => void };
 	readonly runtimeHost: Pick<AgentSessionRuntime, "importFromJsonl">;
-	renderCurrentSessionState(): void;
-	promptForMissingSessionCwd(error: MissingSessionCwdError): Promise<string | undefined>;
-	handleFatalRuntimeError(prefix: string, error: unknown): Promise<never>;
 }
 
 export interface ShareCommandHost {
@@ -73,17 +52,44 @@ export interface CopyCommandHost {
 	getSelectionText?(): string | undefined;
 }
 
-export interface NameCommandHost {
+export interface NameCommandHost extends ReportRenderHost {
 	readonly sessionManager: Pick<SessionManager, "getSessionName">;
-	readonly chatContainer: { addChild: (child: Text | Spacer) => void };
 	showWarning(message: string): void;
 	readonly session: Pick<AgentSession, "setSessionNameAsync">;
-	readonly ui: { requestRender: () => void };
+}
+
+function getPathCommandArgument(text: string, command: PathCommand): string | undefined {
+	if (text === command) {
+		return undefined;
+	}
+	if (!text.startsWith(`${command} `)) {
+		return undefined;
+	}
+
+	const argsString = text.slice(command.length + 1).trimStart();
+	if (!argsString) {
+		return undefined;
+	}
+
+	const firstChar = argsString[0];
+	if (firstChar === '"' || firstChar === "'") {
+		const closingQuoteIndex = argsString.indexOf(firstChar, 1);
+		if (closingQuoteIndex < 0) {
+			return undefined;
+		}
+		return argsString.slice(1, closingQuoteIndex);
+	}
+
+	const firstWhitespaceIndex = argsString.search(/\s/);
+	if (firstWhitespaceIndex < 0) {
+		return argsString;
+	}
+	return argsString.slice(0, firstWhitespaceIndex);
 }
 
 export async function handleExportCommand(host: ExportCommandHost, text: string): Promise<void> {
 	const words = interfaceText().sessions.io;
-	const outputPath = host.getPathCommandArgument(text, "/export");
+	const outputPath = getPathCommandArgument(text, "/export");
 
 	try {
 		if (outputPath?.endsWith(".jsonl")) {
@@ -100,7 +106,7 @@ export async function handleExportCommand(host: ExportCommandHost, text: string)
 
 export async function handleImportCommand(host: ImportCommandHost, text: string): Promise<void> {
 	const words = interfaceText().sessions.io;
-	const inputPath = host.getPathCommandArgument(text, "/import");
+	const inputPath = getPathCommandArgument(text, "/import");
 	if (!inputPath) {
 		host.showError(words.importUsage);
 		return;
@@ -115,47 +121,22 @@ export async function handleImportCommand(host: ImportCommandHost, text: string)
 		return;
 	}
 
-	try {
-		if (host.loadingAnimation) {
-			host.loadingAnimation.stop();
-			host.loadingAnimation = undefined;
-		}
-		host.statusContainer.clear();
-		const result = await host.runtimeHost.importFromJsonl(inputPath);
-		if (result.cancelled) {
-			host.showStatus(words.importCancelled);
-			return;
-		}
-		host.renderCurrentSessionState();
-		host.showStatus(words.imported(inputPath));
-	} catch (error: unknown) {
-		if (handleNonFatalSessionReplacementError(host, error)) return;
-		if (error instanceof MissingSessionCwdError) {
-			const selectedCwd = await host.promptForMissingSessionCwd(error);
-			if (!selectedCwd) {
-				host.showStatus(words.importCancelled);
-				return;
-			}
+	await replaceSession(host, {
+		replace: async (cwd) => {
 			try {
-				const result = await host.runtimeHost.importFromJsonl(inputPath, selectedCwd);
-				if (result.cancelled) {
-					host.showStatus(words.importCancelled);
-					return;
-				}
-				host.renderCurrentSessionState();
-				host.showStatus(words.imported(inputPath));
-				return;
-			} catch (retryError: unknown) {
-				if (handleNonFatalSessionReplacementError(host, retryError)) return;
-				await host.handleFatalRuntimeError(words.importFailed, retryError);
+				const result = await host.runtimeHost.importFromJsonl(inputPath, cwd);
+				if (result.cancelled) host.showStatus(words.importCancelled);
+				return result;
+			} catch (error) {
+				if (cwd || !(error instanceof SessionImportFileNotFoundError)) throw error;
+				host.showError(`${words.importFailed}: ${error.message}`);
+				return { cancelled: true };
 			}
-		}
-		if (error instanceof SessionImportFileNotFoundError) {
-			host.showError(`${words.importFailed}: ${error.message}`);
-			return;
-		}
-		await host.handleFatalRuntimeError(words.importFailed, error);
-	}
+		},
+		committed: () => host.showStatus(words.imported(inputPath)),
+		failed: words.importFailed,
+		cwdCancelled: words.importCancelled,
+	});
 }
 
 const GH_AUTH_TIMEOUT_MS = 15_000;
@@ -291,18 +272,14 @@ export async function handleNameCommand(host: NameCommandHost, text: string): Pr
 	const name = text.replace(/^\/name\s*/, "").trim();
 	if (!name) {
 		const currentName = host.sessionManager.getSessionName();
-		if (currentName) {
-			host.chatContainer.addChild(new Spacer(1));
-			host.chatContainer.addChild(new Text(theme.fg("dim", words.sessionName(currentName)), 1, 0));
-		} else {
+		if (currentName) appendReport(host, theme.fg("dim", words.sessionName(currentName)));
+		else {
 			host.showWarning(words.nameUsage);
+			host.ui.requestRender();
 		}
-		host.ui.requestRender();
 		return;
 	}
 
 	await host.session.setSessionNameAsync(name);
-	host.chatContainer.addChild(new Spacer(1));
-	host.chatContainer.addChild(new Text(theme.fg("dim", words.sessionNameSet(name)), 1, 0));
-	host.ui.requestRender();
+	appendReport(host, theme.fg("dim", words.sessionNameSet(name)));
 }

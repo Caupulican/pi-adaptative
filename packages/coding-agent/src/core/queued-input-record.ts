@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, unlinkSync } from "node:fs";
+import { unlinkSync } from "node:fs";
 import { basename } from "node:path";
 import type { ImageContent } from "@caupulican/pi-ai";
 import type { SessionEntry, SessionManager } from "../kernel/node.ts";
 import { QUEUED_INPUT_CUSTOM_TYPE } from "../kernel/session/session-entries.ts";
 import type { SendUserMessageOrigin } from "./extensions/types.ts";
 import { normalizeOwnerRanges, type OwnerTextRange } from "./learning/owner-evidence-ledger.ts";
-import { isImagePinClaimId, type SessionImageStore } from "./session-image-store.ts";
-import { isMissingFileError, writeFileAtomicSync } from "./util/atomic-file.ts";
+import { isImagePinClaimId, type SessionImageStore, sessionImageContent } from "./session-image-store.ts";
+import { isMissingFileError, readTextIfPresent, writeFileAtomicSync } from "./util/atomic-file.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
 /*
@@ -116,11 +116,7 @@ function readRecordedImage(
 ): { content: ImageContent; name: string } | undefined {
 	const stored = imageStore?.read(image.sequence, pinClaim, image.name);
 	if (!stored) return undefined;
-	const content: ImageContent = {
-		type: "image",
-		data: Buffer.from(stored.bytes).toString("base64"),
-		mimeType: stored.mimeType,
-	};
+	const content = sessionImageContent(stored);
 	retainedSequences.set(content, image.sequence);
 	return { content, name: basename(stored.path) };
 }
@@ -466,33 +462,29 @@ export interface RestoredQueuedInputs {
 	key: string;
 }
 
-type QueuedRecordScopeReader = Partial<Pick<SessionManager, "getSessionId" | "getSessionLineageIds" | "getHeader">>;
+type QueuedRecordReader = Pick<SessionManager, "getLatestCustomEntryOnBranch"> &
+	Partial<Pick<SessionManager, "getSessionId" | "getSessionLineageIds" | "getHeader">>;
 
-/** Rejects records stamped for another session and legacy version-1 records inherited into a forked session. */
-function isOwnedQueuedPayload(payload: QueuedInputPayload, sessionManager: QueuedRecordScopeReader): boolean {
-	const sessionId = sessionManager.getSessionId?.();
-	if (payload.sessionId !== undefined) return sessionId === undefined || payload.sessionId === sessionId;
-	if (sessionManager.getHeader?.()?.parentSession !== undefined) return false;
-	return (sessionManager.getSessionLineageIds?.().length ?? 0) <= 1;
+/** Never restore or deduplicate against an inherited record, including an unstamped v1 record in a fork. */
+function ownedQueuedPayload(manager: QueuedRecordReader): QueuedInputPayload | undefined {
+	const payload = recordedPayloadOf(manager.getLatestCustomEntryOnBranch(QUEUED_INPUT_CUSTOM_TYPE)?.data);
+	if (!payload) return undefined;
+	if (payload.sessionId !== undefined) {
+		const id = manager.getSessionId?.();
+		return id === undefined || id === payload.sessionId ? payload : undefined;
+	}
+	if (manager.getHeader?.()?.parentSession !== undefined || (manager.getSessionLineageIds?.().length ?? 0) > 1)
+		return undefined;
+	return payload;
 }
 
-/** Whether the active branch's latest owned `queued_input` record already holds an input for `origin.ref`. */
-export function queuedRecordHoldsOriginRef(
-	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch"> & QueuedRecordScopeReader,
-	ref: string,
-): boolean {
-	const payload = recordedPayloadOf(sessionManager.getLatestCustomEntryOnBranch(QUEUED_INPUT_CUSTOM_TYPE)?.data);
-	if (payload === undefined || !isOwnedQueuedPayload(payload, sessionManager)) return false;
-	return payload.inputs.some((input) => input.origin?.ref === ref);
+export function queuedRecordHoldsOriginRef(manager: QueuedRecordReader, ref: string): boolean {
+	return ownedQueuedPayload(manager)?.inputs.some((input) => input.origin?.ref === ref) ?? false;
 }
 
 /** The selected branch's raw queue baseline, without reading images or filtering delivered input. */
-export function readQueuedInputRecordKey(
-	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch"> & QueuedRecordScopeReader,
-): string | undefined {
-	const payload = recordedPayloadOf(sessionManager.getLatestCustomEntryOnBranch(QUEUED_INPUT_CUSTOM_TYPE)?.data);
-	if (payload === undefined || !isOwnedQueuedPayload(payload, sessionManager)) return undefined;
-	return JSON.stringify(payload);
+export function readQueuedInputRecordKey(manager: QueuedRecordReader): string | undefined {
+	return JSON.stringify(ownedQueuedPayload(manager));
 }
 
 /**
@@ -501,12 +493,11 @@ export function readQueuedInputRecordKey(
  * (`SessionMessageEntry.ownerInputId`). Inherited records from a parent session never resurrect in a fork.
  */
 export function readQueuedInputRecord(
-	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch" | "getBranch"> & QueuedRecordScopeReader,
+	sessionManager: QueuedRecordReader & Pick<SessionManager, "getBranch">,
 	imageStore: Pick<SessionImageStore, "read" | "pin"> | undefined,
 ): RestoredQueuedInputs | undefined {
-	const payload = recordedPayloadOf(sessionManager.getLatestCustomEntryOnBranch(QUEUED_INPUT_CUSTOM_TYPE)?.data);
-	if (payload === undefined || payload.inputs.length === 0 || !isOwnedQueuedPayload(payload, sessionManager))
-		return undefined;
+	const payload = ownedQueuedPayload(sessionManager);
+	if (!payload?.inputs.length) return undefined;
 	return restoreRecordedInputs(payload, payload.inputs, deliveredInputIds(sessionManager.getBranch()), imageStore);
 }
 
@@ -522,13 +513,8 @@ export function readOwnTurnInputRecord(
 	imageStore: Pick<SessionImageStore, "read" | "pin"> | undefined,
 	namedElsewhere: ReadonlySet<string>,
 ): RestoredQueuedInputs | undefined {
-	let text: string;
-	try {
-		text = readFileSync(path, "utf8");
-	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
-	}
+	const text = readTextIfPresent(path);
+	if (text === undefined) return undefined;
 	const payload = recordedPayloadOf(JSON.parse(text));
 	if (payload === undefined) throw new Error(`${path} is not an own-turn input record`);
 	const restorable = payload.inputs.filter((input) => input.id === undefined || !namedElsewhere.has(input.id));

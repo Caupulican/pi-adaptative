@@ -1,4 +1,5 @@
 /** Private project evidence for comparing two skill bodies on matched hosted-model tasks. */
+
 import { isDeepStrictEqual } from "node:util";
 import { stateFile } from "../agent-paths.ts";
 import { isPathWithinScope, realPathIdentity } from "../autonomy/path-scope.ts";
@@ -8,7 +9,7 @@ import { computeSkillDigest } from "../skill-repair.ts";
 import { validateSkillName } from "../skills.ts";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
-import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
+import { isCanonicalIsoTimestamp, isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 export interface SkillComparisonKey {
 	skill: string;
@@ -49,7 +50,21 @@ export interface SkillComparisonReceipt extends StudyIdentity {
 	verdict: "improved" | "regressed" | "inconclusive";
 }
 
-const DIGEST = /^[a-f0-9]{64}$/;
+/** Report the measured sample without changing the stored verdict used for replay and review. */
+export function skillComparisonSample(receipt: SkillComparisonReceipt) {
+	return {
+		workCases: receipt.caseIds.length - Number(receipt.safetyPairs > 0),
+		workPairs: receipt.pairs - receipt.safetyPairs,
+		safetyPairs: receipt.safetyPairs,
+		baselineTokens: receipt.baselineTokens,
+		candidateTokens: receipt.candidateTokens,
+		sampleVerdict:
+			receipt.verdict === "improved"
+				? "fewer total tokens, all candidate checks passed, no extra corrections"
+				: receipt.verdict,
+	};
+}
+
 const STUDY_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const MAX_STUDIES = 128;
 const MAX_PAIRS = 512;
@@ -71,13 +86,9 @@ function validIdentity(row: Record<string, unknown>): boolean {
 		/^[\w.-]+\/[\w.:/@+-]+$/.test(row.model) &&
 		typeof row.studyId === "string" &&
 		STUDY_ID.test(row.studyId) &&
-		[row.baselineDigest, row.candidateDigest, row.corpusDigest, row.sourceDigest].every(
-			(d) => typeof d === "string" && DIGEST.test(d),
-		) &&
+		[row.baselineDigest, row.candidateDigest, row.corpusDigest, row.sourceDigest].every(isSha256Hex) &&
 		row.baselineDigest !== row.candidateDigest &&
-		typeof row.completedAt === "string" &&
-		Number.isFinite(Date.parse(row.completedAt)) &&
-		new Date(row.completedAt).toISOString() === row.completedAt
+		isCanonicalIsoTimestamp(row.completedAt)
 	);
 }
 
@@ -139,8 +150,7 @@ function validReceipt(row: unknown, projectHash: string): row is SkillComparison
 		Object.keys(row).some((key) => !RECEIPT_FIELDS.has(key as keyof SkillComparisonReceipt)) ||
 		!validIdentity(row) ||
 		row.projectHash !== projectHash ||
-		typeof row.pairDigest !== "string" ||
-		!DIGEST.test(row.pairDigest) ||
+		!isSha256Hex(row.pairDigest) ||
 		!Array.isArray(row.caseIds) ||
 		!row.caseIds.length ||
 		row.caseIds.length > MAX_CASES ||

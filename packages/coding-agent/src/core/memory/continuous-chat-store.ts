@@ -1,15 +1,16 @@
 /** Durable, append-only storage adapter for the project-wide ICM conversation. */
 
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, stat, truncate, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { safeErrorMessage } from "../../kernel/types.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { stateFile } from "../agent-paths.ts";
 import { isMissingFileError, withFileLock } from "../util/atomic-file.ts";
 import { readBoundedFile } from "../util/bounded-file.ts";
 import { boundedLine } from "../util/bounded-line.ts";
-import { AsyncRetainedReleases, type ReleaseOutcome, releaseFailureCause } from "../util/resource-release.ts";
+import { AsyncRetainedReleases, type ReleaseOutcome } from "../util/resource-release.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { isNonNegativeSafeInteger } from "../util/value-guards.ts";
 import type {
@@ -29,7 +30,6 @@ import {
 	type ContinuousChatRecord,
 	type ContinuousChatRoot,
 	continuousChatDay,
-	continuousChatImageDigest,
 	normalizeContinuousChatAppend,
 	parseContinuousChatRecord,
 	parseContinuousChatRoot,
@@ -94,9 +94,8 @@ import {
 	ContinuousChatNodeCache,
 	type ContinuousChatNodeCoordinate,
 	type ContinuousChatTreeNode,
-	continuousChatNodeFirstMessage,
+	continuousChatNodeEnd,
 	continuousChatNodeKey,
-	continuousChatNodeMessageCount,
 	parseContinuousChatTreeNode,
 } from "./continuous-chat-tree.ts";
 import {
@@ -231,13 +230,19 @@ interface UnindexedLog {
 	newest: SegmentEnd | undefined;
 }
 
+function coversPublishedMessages(node: ContinuousChatTreeNode, published: number): boolean {
+	const end = continuousChatNodeEnd(node);
+	return Number.isSafeInteger(end) && end <= published;
+}
+
 function readLineAt(
 	filePath: string,
 	offset: number,
 	length: number,
 	context?: MemoryReadContext,
+	read = readRecordAt,
 ): Promise<ContinuousChatJournalLine> {
-	return readRecordAt(filePath, offset, length, context).then((buffer) => {
+	return read(filePath, offset, length, context).then((buffer) => {
 		if (buffer === undefined) {
 			throw new ContinuousChatCorruptError(filePath, `Continuous-chat line at byte ${offset} is truncated`);
 		}
@@ -328,7 +333,7 @@ async function persistImages(imagesDir: string, images: ContinuousChatImageInput
 	const references: ContinuousChatImageRef[] = [];
 	for (const image of images) {
 		const data = Buffer.from(image.data, "base64");
-		const digest = continuousChatImageDigest(data);
+		const digest = sha256Hex(data);
 		const path = join(imagesDir, digest);
 		try {
 			const existing = await stat(path);
@@ -391,9 +396,10 @@ export class ContinuousChatStore {
 	/** Views caught up to the root revision they name. Undefined after a failed locked step. */
 	private settled: SettledViews | undefined;
 	private viewFit: Promise<void> | undefined;
-	/** The rendered turn view for one root revision. */
-	private rendered: { revision: number; view: RenderedContinuousChatView } | undefined;
-	private renderedBirth: { revision: number; view: RenderedContinuousChatView } | undefined;
+	/** Both budgets describe the same turn and expire together. */
+	private rendered:
+		| { revision: number; view: RenderedContinuousChatView; birthView: RenderedContinuousChatView }
+		| undefined;
 
 	constructor(options: ContinuousChatStoreOptions) {
 		if (!PROJECT_KEY_PATTERN.test(options.projectKey)) {
@@ -415,12 +421,10 @@ export class ContinuousChatStore {
 			retryOwner: "continuous-chat store",
 			...(options.timers !== undefined ? { timers: options.timers } : {}),
 			release: (lease) => this.removeLeaseFile(lease),
-			...(warn !== undefined
-				? {
-						reportFailure: (_entry, error) =>
-							warn(`Continuous-chat lease release failed again: ${releaseFailureCause(error)}`),
-					}
-				: {}),
+			...(warn && {
+				reportFailure: (_entry, error) =>
+					warn(`Continuous-chat lease release failed again: ${causeHeadline(error)}`),
+			}),
 		});
 	}
 
@@ -430,19 +434,20 @@ export class ContinuousChatStore {
 	 * dead on this host is replaced. Every later locked operation fences on the token (see `withWriterLock`).
 	 */
 	async acquireRuntimeLease(options: ContinuousChatRuntimeLeaseOptions, signal?: AbortSignal): Promise<void> {
-		signal?.throwIfAborted();
-		if (this.lease !== undefined || this.leaseRelease.size > 0)
-			throw new Error("Continuous-chat runtime lease is held or still releasing.");
+		const assertAvailable = () => {
+			signal?.throwIfAborted();
+			if (this.lease !== undefined || this.leaseRelease.size > 0)
+				throw new Error("Continuous-chat runtime lease is held or still releasing.");
+		};
+		assertAvailable();
 		const record = createContinuousChatLeaseRecord({ label: options.label, now: new Date() });
 		const token = record.token;
 		const releaseAtExit = (): void => releaseContinuousChatLeaseSync(this.leaseFile, token);
 		const candidate: HeldRuntimeLease = { token, onLost: options.onLost, releaseAtExit };
 		try {
 			await this.withProjectLock(async () => {
-				signal?.throwIfAborted();
 				// Another acquisition may have passed the first check while this one waited for the lock.
-				if (this.lease !== undefined || this.leaseRelease.size > 0)
-					throw new Error("Continuous-chat runtime lease is held or still releasing.");
+				assertAvailable();
 				const existing = await readContinuousChatLease(this.leaseFile);
 				signal?.throwIfAborted();
 				if (existing !== undefined && !isContinuousChatLeaseOwnerProvenDead(existing)) {
@@ -467,10 +472,13 @@ export class ContinuousChatStore {
 			throw error;
 		}
 		// Caches built before this lease may describe another owner's later writes; the next locked step reloads them.
+		this.clearReadCaches();
+	}
+
+	private clearReadCaches(): void {
 		this.indexedRevision = undefined;
 		this.settled = undefined;
 		this.rendered = undefined;
-		this.renderedBirth = undefined;
 		this.nodeCache.clear();
 	}
 
@@ -717,8 +725,7 @@ export class ContinuousChatStore {
 		return this.withWriterLock(async () => {
 			const state = await this.reconcileLocked();
 			const [turn] = state.views;
-			const view = await this.renderTurnLocked(state.root.revision, turn);
-			const birthView = await this.renderBirthLocked(state.root.revision, turn);
+			const { view, birthView } = await this.renderTurnLocked(state.root.revision, turn);
 			return {
 				queue: state.queue,
 				visibility: this.rangeVersion(this.projection, state.root.nextId),
@@ -732,8 +739,12 @@ export class ContinuousChatStore {
 		});
 	}
 
+	private readReconciledState(): Promise<LockedState> {
+		return this.withWriterLock(() => this.reconcileLocked());
+	}
+
 	async readQueue(): Promise<ContinuousChatSchedulerSnapshot> {
-		return this.withWriterLock(async () => (await this.reconcileLocked()).queue);
+		return (await this.readReconciledState()).queue;
 	}
 
 	/** Published messages. */
@@ -791,7 +802,7 @@ export class ContinuousChatStore {
 	private isProjectionCurrent(coordinate: ContinuousChatNodeCoordinate, revision: number): boolean {
 		if (!this.projection) return revision === 0;
 		const current = this.projection.meta().revision;
-		const end = continuousChatNodeFirstMessage(coordinate) + continuousChatNodeMessageCount(coordinate.level);
+		const end = continuousChatNodeEnd(coordinate);
 		return revision <= current && revision >= this.projection.requiredRevision(end);
 	}
 
@@ -875,7 +886,7 @@ export class ContinuousChatStore {
 	async findBySourceKey(sourceKey: string): Promise<ContinuousChatRecord | undefined> {
 		const published = (await loadRoot(this.rootFile)).nextId;
 		await this.readProjection();
-		return withContinuousChatBatchLookup(this.keysIndexFile, this.messageIndexFile, this.mainDir, (lookup) =>
+		return withContinuousChatBatchLookup(this.keysIndexFile, (lookup) =>
 			this.findPublished(sourceKey, published, lookup),
 		);
 	}
@@ -884,7 +895,7 @@ export class ContinuousChatStore {
 		coordinate: ContinuousChatNodeCoordinate,
 		context?: MemoryReadContext,
 	): Promise<ContinuousChatTreeNode | undefined> {
-		const end = continuousChatNodeFirstMessage(coordinate) + continuousChatNodeMessageCount(coordinate.level);
+		const end = continuousChatNodeEnd(coordinate);
 		return observeContinuousChatRead(
 			`${this.rootDir}/node/${continuousChatNodeKey(coordinate)}`,
 			(active) => this.nodeAt(coordinate, active),
@@ -900,11 +911,11 @@ export class ContinuousChatStore {
 	 * every compaction request would carry that excess, so the oldest pairs collapse down to the low-water mark instead.
 	 */
 	async readCausalPrefix(endMessage: number): Promise<ContinuousChatCausalPrefix> {
-		if (!Number.isSafeInteger(endMessage) || endMessage < 0) {
+		if (!isNonNegativeSafeInteger(endMessage)) {
 			throw new TypeError("Continuous-chat prefix end must be a non-negative integer.");
 		}
-		const built = (await this.readQueue()).builtLeafPrefix;
-		const viewed = Math.min(endMessage, built);
+		const { queue, views } = await this.readReconciledState();
+		const viewed = Math.min(endMessage, queue.builtLeafPrefix);
 		if (viewed === 0) {
 			const empty = new Map<string, ContinuousChatTreeNode>();
 			return {
@@ -913,16 +924,16 @@ export class ContinuousChatStore {
 			};
 		}
 		const filePath = join(this.rootDir, viewFileName("causal"));
-		const view = this.settled?.views[1] ?? (await readViewFile(this.rootDir, "causal"));
-		if (view === undefined) throw new ContinuousChatCorruptError(filePath, "Persisted view is missing");
+		const view = views[1];
 		if (view.totalMessages < viewed) {
 			throw new ContinuousChatCorruptError(filePath, "Persisted causal view does not cover the built prefix");
 		}
-		const entries = await cutContinuousChatView(this.viewPort().readNode, view.entries, viewed, filePath);
+		const { readNode } = this.viewPort();
+		const entries = await cutContinuousChatView(readNode, view.entries, viewed, filePath);
 		const causal = { ...view, totalMessages: viewed, batchPending: false, entries };
 		// Past high water a collapsed line may name a parent node, so the entries' ancestors are read too.
 		const nodes = await presentContinuousChatNodes(
-			this.viewPort().readNode,
+			readNode,
 			entries,
 			continuousChatViewBytes(causal) > causal.highBytes,
 		);
@@ -931,24 +942,15 @@ export class ContinuousChatStore {
 
 	async readView(kind: ContinuousChatViewKind): Promise<ContinuousChatViewState> {
 		if (this.lease) {
-			await this.readQueue();
-			const current = this.settled?.views[kind === "turn" ? 0 : 1];
-			if (current) return { ...current, entries: [...current.entries] };
-		} else {
-			const projection = await this.readProjection();
-			const meta = projection?.meta();
-			if (meta && meta.revision !== meta.derivedRevision)
-				throw new Error("Continuous-chat projection views require writer reconciliation.");
+			const current = (await this.readReconciledState()).views[kind === "turn" ? 0 : 1];
+			return { ...current, entries: [...current.entries] };
 		}
+		const meta = (await this.readProjection())?.meta();
+		if (meta && meta.revision !== meta.derivedRevision)
+			throw new Error("Continuous-chat projection views require writer reconciliation.");
 		const root = await loadRoot(this.rootFile);
-		const view = await readViewFile(this.rootDir, kind);
-		if (view === undefined) {
-			if (root.nextId === 0) return createContinuousChatView(kind);
-			throw new ContinuousChatCorruptError(join(this.rootDir, viewFileName(kind)), "Persisted view is missing");
-		}
-		if (view.totalMessages > root.nextId) {
-			throw new ContinuousChatCorruptError(join(this.rootDir, viewFileName(kind)), "Invalid persisted view");
-		}
+		const view = await readViewFile(this.rootDir, kind, root.nextId);
+		if (view === undefined) return createContinuousChatView(kind);
 		const nodes = await presentContinuousChatNodes(this.viewPort().readNode, view.entries, true);
 		return refreshContinuousChatView(view, nodes, "background");
 	}
@@ -999,7 +1001,7 @@ export class ContinuousChatStore {
 			filePath,
 			async (active) => {
 				const data = await readBoundedFile(filePath, ref.bytes, "Continuous-chat image", active);
-				if (data.byteLength !== ref.bytes || continuousChatImageDigest(data) !== ref.digest) {
+				if (data.byteLength !== ref.bytes || sha256Hex(data) !== ref.digest) {
 					throw new ContinuousChatCorruptError(filePath, "Continuous-chat image failed integrity validation");
 				}
 				return data;
@@ -1021,11 +1023,7 @@ export class ContinuousChatStore {
 				await this.confirmPendingAbandonmentsLocked();
 				return await run();
 			} catch (error) {
-				this.indexedRevision = undefined;
-				this.settled = undefined;
-				this.rendered = undefined;
-				this.renderedBirth = undefined;
-				this.nodeCache.clear();
+				this.clearReadCaches();
 				throw error;
 			}
 		});
@@ -1061,7 +1059,7 @@ export class ContinuousChatStore {
 			this.closeScheduler();
 		} catch (error) {
 			this.leaseRelease.retain(RUNTIME_LEASE_RELEASE_KEY, lease, error);
-			reason += `; scheduler close failed (${releaseFailureCause(error)})`;
+			reason += `; scheduler close failed (${causeHeadline(error)})`;
 		}
 		lease.onLost();
 		throw new ContinuousChatLeaseLostError(this.leaseFile, reason);
@@ -1086,10 +1084,7 @@ export class ContinuousChatStore {
 			await this.reconcileNodeIndexesLocked(root.nextId, signal);
 			await this.reconcileQueueLocked(root, signal);
 			this.requireScheduler().invalidateSuffix(cutoff);
-			this.nodeCache.clear();
-			this.settled = undefined;
-			this.rendered = undefined;
-			this.renderedBirth = undefined;
+			this.clearReadCaches();
 			root = await this.writeRootLocked({ ...root, revision: root.revision + 1 });
 		}
 		await checkpointContinuousChatRecovery(signal);
@@ -1162,27 +1157,13 @@ export class ContinuousChatStore {
 		const last = indexed === 0 ? undefined : await this.readMessageLocation(indexed - 1);
 		const unindexed = await this.scanLogLocked(indexed, last, signal);
 		signal?.throwIfAborted();
-		if (unindexed.locations.length > 0) {
-			const entries = unindexed.locations.map((location, offset) => ({
-				digest: location.digest,
-				id: indexed + offset,
-			}));
-			await appendDurably(this.messageIndexFile, Buffer.concat(unindexed.locations.map(encodeMessageIndexEntry)));
-			await this.insertKeysLocked(entries, signal);
-		}
 		if (unindexed.nextId === root.nextId) return root;
 		const newest: SegmentEnd | undefined =
 			unindexed.newest ??
 			(last === undefined
 				? undefined
 				: { day: continuousChatDayName(last.dayNo), bytes: last.offset + last.length + 1 });
-		return this.writeRootLocked({
-			schemaVersion: CONTINUOUS_CHAT_SCHEMA_VERSION,
-			revision: root.revision + 1,
-			nextId: unindexed.nextId,
-			lastSegment: newest?.day,
-			lastSegmentBytes: newest?.bytes ?? 0,
-		});
+		return this.publishMessagesLocked(root, indexed, unindexed.locations, newest, signal);
 	}
 
 	/** The key index is derived from the message index. A missing or mismatched table is rebuilt from it. */
@@ -1264,8 +1245,7 @@ export class ContinuousChatStore {
 				(line) => {
 					const node = decodeLine(filePath, line, "continuous-chat tree", parseContinuousChatTreeNode);
 					if (!this.isProjectionCurrent(node, node.projectionRevision ?? 0)) return;
-					const coveredUntil = continuousChatNodeFirstMessage(node) + continuousChatNodeMessageCount(node.level);
-					if (!Number.isSafeInteger(coveredUntil) || coveredUntil > published) {
+					if (!coversPublishedMessages(node, published)) {
 						throw new ContinuousChatCorruptError(
 							filePath,
 							`Tree node ${continuousChatNodeKey(node)} exceeds the published log`,
@@ -1276,7 +1256,7 @@ export class ContinuousChatStore {
 						level = { highest: -1, entries: new Map() };
 						byLevel.set(node.level, level);
 					}
-					const digest = createHash("sha256").update(JSON.stringify(node)).digest("hex");
+					const digest = sha256Json(node);
 					const revisionKey = `${continuousChatNodeKey(node)}@${node.projectionRevision ?? 0}`;
 					const seen = seenRevisions.get(revisionKey);
 					if (seen !== undefined && seen !== digest)
@@ -1371,15 +1351,15 @@ export class ContinuousChatStore {
 			signal,
 		);
 		signal?.throwIfAborted();
-		let state = this.scheduler.snapshot();
+		const state = this.scheduler.snapshot();
 		if (state.totalMessages > root.nextId) {
 			throw new ContinuousChatCorruptError(this.queueFile, "Work queue is ahead of the published log");
 		}
+		if (state.totalMessages === root.nextId && state.running.length === 0) return state;
 		if (state.totalMessages < root.nextId) this.scheduler.arrival(root.nextId);
 		for (const claim of state.running)
 			if ((await this.nodeAt(claim)) !== undefined) await this.completePublishedWorkLocked(claim);
-		state = this.scheduler.snapshot();
-		return state;
+		return this.scheduler.snapshot();
 	}
 
 	private requireScheduler(): ContinuousChatScheduler {
@@ -1415,7 +1395,7 @@ export class ContinuousChatStore {
 		const planned = new Map<string, ContinuousChatRecord>();
 		const created: ContinuousChatRecord[] = [];
 		const outcomes: Array<{ records: ContinuousChatRecord[]; deduplicated: boolean }> = [];
-		await withContinuousChatBatchLookup(this.keysIndexFile, this.messageIndexFile, this.mainDir, async (lookup) => {
+		await withContinuousChatBatchLookup(this.keysIndexFile, async (lookup) => {
 			for (const units of inputs) {
 				const records: ContinuousChatRecord[] = [];
 				let fresh = 0;
@@ -1493,14 +1473,28 @@ export class ContinuousChatStore {
 			}
 			newest = { day: group.day, bytes: offset };
 		}
-		await appendDurably(this.messageIndexFile, Buffer.concat(locations.map(encodeMessageIndexEntry)));
-		await this.insertKeysLocked(
-			locations.map((location, offset) => ({ digest: location.digest, id: root.nextId + offset })),
-		);
+		return this.publishMessagesLocked(root, root.nextId, locations, newest);
+	}
+
+	/** Live appends and recovered tails publish the same durable message index, keys, then root. */
+	private async publishMessagesLocked(
+		root: ContinuousChatRoot,
+		indexed: number,
+		locations: ContinuousChatMessageLocation[],
+		newest: SegmentEnd | undefined,
+		signal?: AbortSignal,
+	): Promise<ContinuousChatRoot> {
+		if (locations.length > 0) {
+			await appendDurably(this.messageIndexFile, Buffer.concat(locations.map(encodeMessageIndexEntry)));
+			await this.insertKeysLocked(
+				locations.map((location, offset) => ({ digest: location.digest, id: indexed + offset })),
+				signal,
+			);
+		}
 		return this.writeRootLocked({
 			schemaVersion: CONTINUOUS_CHAT_SCHEMA_VERSION,
 			revision: root.revision + 1,
-			nextId: root.nextId + created.length,
+			nextId: indexed + locations.length,
 			lastSegment: newest?.day,
 			lastSegmentBytes: newest?.bytes ?? 0,
 		});
@@ -1570,8 +1564,7 @@ export class ContinuousChatStore {
 
 	/** A node covers only published messages, and both its children must already be in the tree. */
 	private async assertNodeCanPublish(node: ContinuousChatTreeNode, published: number): Promise<void> {
-		const coveredUntil = continuousChatNodeFirstMessage(node) + continuousChatNodeMessageCount(node.level);
-		if (!Number.isSafeInteger(coveredUntil) || coveredUntil > published)
+		if (!coversPublishedMessages(node, published))
 			throw new TypeError("Continuous-chat tree node covers messages that are not logged.");
 		for (const child of node.children ?? []) {
 			if ((await this.nodeAt(child)) === undefined)
@@ -1657,49 +1650,26 @@ export class ContinuousChatStore {
 		return kinds;
 	}
 
-	/** The turn view collapsed to the causal view's budget, rendered once per root revision. */
-	private async renderBirthLocked(
-		revision: number,
-		turn: ContinuousChatViewState,
-	): Promise<RenderedContinuousChatView> {
-		const rendered = this.renderedBirth;
-		if (rendered !== undefined && rendered.revision === revision) return rendered.view;
-		const nodes = await presentContinuousChatNodes(this.viewPort().readNode, turn.entries, true);
-		const view = renderContinuousChatView(
+	private async renderTurnLocked(revision: number, turn: ContinuousChatViewState) {
+		if (this.rendered?.revision === revision) return this.rendered;
+		const { readNode } = this.viewPort();
+		// The birth view always needs ancestors. Both budgets render the same locked snapshot.
+		const nodes = await presentContinuousChatNodes(readNode, turn.entries, true);
+		const projection = this.viewProjection();
+		const kinds = await this.recentViewKinds(turn.totalMessages);
+		const view = renderContinuousChatView(turn, nodes, projection, kinds);
+		const birthView = renderContinuousChatView(
 			{
 				...turn,
 				lowBytes: CONTINUOUS_CHAT_CAUSAL_VIEW_LOW_BYTES,
 				highBytes: CONTINUOUS_CHAT_CAUSAL_VIEW_HIGH_BYTES,
 			},
 			nodes,
-			this.viewProjection(),
-			await this.recentViewKinds(turn.totalMessages),
+			projection,
+			kinds,
 		);
-		this.renderedBirth = { revision, view };
-		return view;
-	}
-
-	/** The turn view's text, rendered once per root revision. */
-	private async renderTurnLocked(
-		revision: number,
-		turn: ContinuousChatViewState,
-	): Promise<RenderedContinuousChatView> {
-		const rendered = this.rendered;
-		if (rendered !== undefined && rendered.revision === revision) return rendered.view;
-		// Past high water a collapsed line may name a parent node, so the entries' ancestors are read too.
-		const nodes = await presentContinuousChatNodes(
-			this.viewPort().readNode,
-			turn.entries,
-			continuousChatViewBytes(turn) > turn.highBytes,
-		);
-		const view = renderContinuousChatView(
-			turn,
-			nodes,
-			this.viewProjection(),
-			await this.recentViewKinds(turn.totalMessages),
-		);
-		this.rendered = { revision, view };
-		return view;
+		this.rendered = { revision, view, birthView };
+		return this.rendered;
 	}
 
 	private viewPort() {
@@ -1713,13 +1683,13 @@ export class ContinuousChatStore {
 	}
 
 	/** The location of one indexed message. A missing entry for an id below the published count is corruption. */
-	private async readMessageLocation(id: number, context?: MemoryReadContext): Promise<ContinuousChatMessageLocation> {
-		const entry = await readRecordAt(
-			this.messageIndexFile,
-			id * CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES,
-			CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES,
-			context,
-		);
+	private async readMessageLocation(
+		id: number,
+		context?: MemoryReadContext,
+		read = readRecordAt,
+	): Promise<ContinuousChatMessageLocation> {
+		const width = CONTINUOUS_CHAT_MESSAGE_INDEX_ENTRY_BYTES;
+		const entry = await read(this.messageIndexFile, id * width, width, context);
 		if (entry === undefined) {
 			throw new ContinuousChatCorruptError(this.messageIndexFile, `Message ${id} is missing from the message index`);
 		}
@@ -1733,18 +1703,15 @@ export class ContinuousChatStore {
 		assertMemoryReadActive(context);
 		return projection?.project(record) ?? record;
 	}
-	private decodeRecord(filePath: string, id: number, text: string, offset: number): ContinuousChatRecord {
-		const record = decodeLine(filePath, { text, offset, length: 0 }, "continuous-chat", parseContinuousChatRecord);
+
+	private async rawRecordAt(id: number, context?: MemoryReadContext, read = readRecordAt) {
+		const location = await this.readMessageLocation(id, context, read);
+		const filePath = segmentPath(this.mainDir, location.dayNo);
+		const line = await readLineAt(filePath, location.offset, location.length, context, read);
+		const record = decodeLine(filePath, line, "continuous-chat", parseContinuousChatRecord);
 		if (record.id !== id)
 			throw new ContinuousChatCorruptError(filePath, `Indexed message ${id} holds record ${record.id}`);
 		return record;
-	}
-
-	private async rawRecordAt(id: number, context?: MemoryReadContext): Promise<ContinuousChatRecord> {
-		const location = await this.readMessageLocation(id, context);
-		const filePath = segmentPath(this.mainDir, location.dayNo);
-		const line = await readLineAt(filePath, location.offset, location.length, context);
-		return this.decodeRecord(filePath, id, line.text, line.offset);
 	}
 
 	private async findPublished(
@@ -1754,9 +1721,7 @@ export class ContinuousChatStore {
 	): Promise<ContinuousChatRecord | undefined> {
 		for (const id of await lookup.findKeyIds(continuousChatSourceKeyDigest(sourceKey))) {
 			if (id >= published) continue;
-			const loc = await lookup.readLocation(id);
-			const filePath = segmentPath(this.mainDir, loc.dayNo);
-			const raw = this.decodeRecord(filePath, id, await lookup.readSegmentLine(loc), loc.offset);
+			const raw = await this.rawRecordAt(id, undefined, lookup.readRecord);
 			const record = this.projection?.project(raw) ?? raw;
 			if (record.sourceKey === sourceKey) return record;
 		}

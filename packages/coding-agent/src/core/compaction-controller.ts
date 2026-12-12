@@ -16,7 +16,12 @@ import {
 	prepareCompaction,
 	shouldCompact,
 } from "../kernel/compaction/compaction.ts";
-import { NothingToCompactError, runCompactionLoop } from "../kernel/compaction/loop.ts";
+import {
+	type CompactionCycleParams,
+	type CompactionLoopDeps,
+	NothingToCompactError,
+	runCompactionLoop,
+} from "../kernel/compaction/loop.ts";
 import type { CompactionOwnerHistoryPort } from "../kernel/compaction/owner-history.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { ResolvedProviderRequestAuth } from "../kernel/index.ts";
@@ -29,10 +34,8 @@ import {
 	type RetryPolicy,
 	sleepAbortable,
 } from "../kernel/reliability/index.ts";
-import { SessionAppendCommittedError } from "../kernel/session/session-append-receipt.ts";
 import type { CompactionEntry, SessionEntry } from "../kernel/session/session-entries.ts";
 import {
-	getLatestCompactionEntry,
 	isSessionLifecycleEntry,
 	isWholePathCompaction,
 	type SessionManager,
@@ -80,6 +83,7 @@ import {
 } from "./compaction-support.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
 import { IdlePreparationTimer } from "./context/idle-preparation-timer.ts";
+import { latestAssistantMessage } from "./context/message-text.ts";
 import { estimateRequestEnvelopeTokens } from "./context/prompt-headroom.ts";
 import { packSupersededHostRecords } from "./context-gc.ts";
 import type { AccountingOrigin } from "./cost/accounting-evidence.ts";
@@ -90,7 +94,7 @@ import type { IcmTurnHandle } from "./memory/continuous-chat-turn-coordinator.ts
 import type { RequestAuth } from "./request-auth.ts";
 import type { RuntimeGenerationAdmission } from "./runtime-generation-admission.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
-import { LatestCompactionEntryScan, resolveSessionEntryIndex } from "./session-entry-index.ts";
+import { LatestCompactionEntryScan } from "./session-entry-index.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 import { type WaitStatusEvent, waitFor } from "./util/wait.ts";
 
@@ -320,15 +324,8 @@ export interface CompactionControllerDeps {
 	projectOwnerHistory?: CompactionOwnerHistoryPort;
 	refreshAfterCompaction(): void;
 	getFailureCorpus(): FailureCorpusRecorder;
-	measureLiveContextTokens(): number;
-	runAutoCompaction(reason: AutoCompactionReason, willRetry: boolean): Promise<boolean>;
-	compactWithRetry(
-		run: () => Promise<CompactionResult>,
-		signal: AbortSignal,
-		provider?: string,
-	): Promise<CompactionResult>;
 	onCompactionSettled?(): void;
-	/** The `compaction-retry` port {@link compactWithRetry} backs off on; defaults to the system timers. */
+	/** The `compaction-retry` port {@link runCompactionWithRetry} backs off on; defaults to the system timers. */
 	retryTimers?: TimerPort;
 	retentionPlanner?: EvidenceRetentionPlanner;
 	/**
@@ -474,8 +471,7 @@ export class CompactionController {
 		() => this.deps.agent.requestGuard,
 	);
 	private manualAbortController: AbortController | undefined;
-	private autoAbortController: AbortController | undefined;
-	private autoRunPromise: Promise<boolean> | undefined;
+	private automaticRun?: { abort: AbortController; done: Promise<boolean>; prepared: boolean };
 	private activeCompactionLifecycle: ActiveCompactionLifecycle | undefined;
 	private readonly latestCompactionScan = new LatestCompactionEntryScan();
 	private overflowRecoveryAttempted = false;
@@ -805,47 +801,7 @@ export class CompactionController {
 		return value;
 	}
 	isRunning(): boolean {
-		return (
-			this.manualAbortController !== undefined ||
-			this.autoAbortController !== undefined ||
-			this.autoRunPromise !== undefined
-		);
-	}
-	private buildExecutionOptions(
-		preparation: CompactionPreparation,
-		compactionModel: Model<Api>,
-		sessionModel: Model<Api>,
-		chunked: boolean,
-		summaryBudgetScale = 1,
-		usageComponents = this.activeCompactionLifecycle?.usageComponents,
-	): CompactionExecutionOptions {
-		const sm = this.deps.sessionManager;
-		const angleIds = sm.getProactiveAngleWakeEntryIds();
-		const structuredRequest = sessionLaneSummarizerRequest({
-			compactionModel,
-			sessionModel,
-			// The variant the run's own requests send: a run that carries a third party's words summarizes without the owner's memory.
-			systemPrompt: this.deps.agent.requestSystemPrompt(),
-			tools: projectToolsForProvider(this.deps.agent.state.tools),
-			messagesToSummarize: preparation.messagesToSummarize,
-			liveMessages: this.deps.agent.state.messages,
-			lastSent: this.summarizerReadsSentPrefix() ? this.deps.getLastSentRequest?.() : undefined,
-			textToolCallProtocol: this.deps.agent.textToolCallProtocol,
-			sessionId: sm.getSessionId(),
-			hiddenParentDeliveryIds: sm.getParentCompactionInputs().hiddenDeliveryIds,
-			...(angleIds.size > 0 ? { excludeToolActivation: (m) => angleIds.has(sm.getMessageEntryId(m) ?? "") } : {}),
-		});
-		const origin = this.deps.captureUsageOrigin?.();
-		return {
-			chunked,
-			summaryBudgetScale,
-			...(structuredRequest ? { structuredRequest } : {}),
-			...(this.deps.recordMaintenanceUsage ? { usageReceiptOwned: true as const } : {}),
-			onUsage: (component: UsageComponent) => {
-				this.deps.recordMaintenanceUsage?.(component, "compaction", compactionCallOrigin(origin, component));
-				usageComponents?.push(component);
-			},
-		};
+		return this.manualAbortController !== undefined || this.automaticRun !== undefined;
 	}
 
 	/** Open durable compaction only after preparation; summarizer reads packed projection, never full stale host records. */
@@ -898,20 +854,18 @@ export class CompactionController {
 		return coveredThroughEntryId ? { ...preparation, coveredThroughEntryId } : preparation;
 	}
 
-	private beginCompactionLifecycle(preparation: CompactionPreparation, trigger: CompactionTrigger): void {
-		// The one start of a durable lifecycle on the preparation paths: a compaction that reaches it after the session closed (it was
-		// held at `abortForeground`, evidence planning or an extension) starts nothing, so no start record can follow the close.
+	private beginCompactionLifecycle(
+		{
+			firstKeptEntryId,
+			tokensBefore,
+			summarizerInputTokens,
+		}: Pick<CompactionPreparation, "firstKeptEntryId" | "tokensBefore" | "summarizerInputTokens">,
+		trigger: CompactionTrigger,
+	): ActiveCompactionLifecycle {
 		if (this.closed) throw new Error("Compaction cancelled");
-		if (this.activeCompactionLifecycle) return;
+		if (this.activeCompactionLifecycle) return this.activeCompactionLifecycle;
 		const compactionId = randomUUID();
-		this.deps.sessionManager.appendCompactionStart(
-			compactionId,
-			preparation.firstKeptEntryId,
-			preparation.tokensBefore,
-			preparation.summarizerInputTokens,
-		);
-		logCompactionTriggered(trigger, preparation.tokensBefore, preparation.summarizerInputTokens);
-		this.activeCompactionLifecycle = {
+		const lifecycle: ActiveCompactionLifecycle = {
 			compactionId,
 			endAttempted: false,
 			usageComponents: [],
@@ -919,6 +873,19 @@ export class CompactionController {
 			startedAt: Date.now(),
 			loopEnded: false,
 		};
+		// Persisted-entry observers may close the session before the append returns.
+		this.deps.sessionManager.appendCompactionStart(
+			compactionId,
+			firstKeptEntryId,
+			tokensBefore,
+			summarizerInputTokens,
+			() => {
+				this.activeCompactionLifecycle = lifecycle;
+			},
+		);
+		if (this.closed) throw new Error("Compaction cancelled");
+		logCompactionTriggered(trigger, tokensBefore, summarizerInputTokens);
+		return lifecycle;
 	}
 
 	/** The loop has returned and logged its run's end; the lifecycle's own end line is then not written again. */
@@ -926,8 +893,12 @@ export class CompactionController {
 		if (this.activeCompactionLifecycle) this.activeCompactionLifecycle.loopEnded = true;
 	}
 
-	private recordAppliedCompaction(compactionEntryId: string): void {
-		if (this.activeCompactionLifecycle) this.activeCompactionLifecycle.latestCompactionEntryId = compactionEntryId;
+	private recordAppliedCompaction(compactionEntryId: string, applied: CompactionResult): void {
+		const lifecycle = this.activeCompactionLifecycle;
+		if (!lifecycle) return;
+		lifecycle.latestCompactionEntryId = compactionEntryId;
+		lifecycle.committedOutcome = applied.deterministic ? "fallback" : "success";
+		lifecycle.committedCause = applied.deterministic?.cause;
 	}
 
 	/**
@@ -1040,7 +1011,7 @@ export class CompactionController {
 		const requestNeed = assessCompactionNeed(input.requestTokens, contextWindow, settings, triggerTokens);
 		const envelopeNeed = assessCompactionNeed(input.nonCompactableTokens, contextWindow, settings, triggerTokens);
 		if (this.pendingRequestFrontier !== undefined) {
-			const latestCompactionId = this.latestCompactionEntryOnBranch()?.id;
+			const latestCompactionId = this.latestCompactionScan.find(this.deps.sessionManager).checkpoint?.id;
 			if (
 				latestCompactionId === this.pendingRequestFrontier.compactionEntryId &&
 				this.frontierSettingsMatch(this.pendingRequestFrontier, model, settings) &&
@@ -1083,7 +1054,7 @@ export class CompactionController {
 		// An optional cost trigger caused entirely by fixed context cannot be improved by history compaction.
 		if (requestNeed === "early" && envelopeNeed === "early") return { action: "send" };
 		if (requestNeed === "early" && this.shouldDeferThresholdRetry(input.requestTokens, model, settings)) {
-			this.emitIneffectiveThresholdSkip();
+			this.emitThresholdSkip(INEFFECTIVE_THRESHOLD_SKIP_REASON);
 			return { action: "send" };
 		}
 		// Early compaction is a cost optimization: one paid summary is its complete budget.
@@ -1104,7 +1075,7 @@ export class CompactionController {
 			);
 		}
 
-		const latestBefore = this.latestCompactionEntryOnBranch()?.id;
+		const latestBefore = this.latestCompactionScan.find(this.deps.sessionManager).checkpoint?.id;
 		// Written by the run's skip callback; a holder, since a closure assignment does not widen a narrowed local.
 		const skipped: { reason?: string } = {};
 		await this.runAuto("threshold", false, {
@@ -1118,7 +1089,7 @@ export class CompactionController {
 				skipped.reason = reason;
 			},
 		});
-		const latestAfter = this.latestCompactionEntryOnBranch()?.id;
+		const latestAfter = this.latestCompactionScan.find(this.deps.sessionManager).checkpoint?.id;
 		if (latestAfter && latestAfter !== latestBefore) {
 			this.pendingRequestFrontier = this.pendingFrontier(latestAfter, model, settings);
 			return { action: "replan" };
@@ -1131,7 +1102,7 @@ export class CompactionController {
 
 	abort(): void {
 		this.manualAbortController?.abort();
-		this.autoAbortController?.abort();
+		this.automaticRun?.abort.abort();
 	}
 
 	/**
@@ -1148,12 +1119,7 @@ export class CompactionController {
 		// record is the evidence. The later cancellation path finds the lifecycle already ended and appends no duplicate. If that
 		// terminal append itself is refused (a fenced or failed session file), the start record stays without a terminal, which is
 		// the preserved evidence of an interrupted compaction; the refusal is thrown to the closing sequence, which discloses it.
-		const lifecycle = this.activeCompactionLifecycle;
-		if (lifecycle?.latestCompactionEntryId) {
-			this.finishCompactionLifecycle(lifecycle.committedOutcome ?? "success", lifecycle.committedCause);
-		} else {
-			this.finishCompactionLifecycle("cancelled");
-		}
+		this.finishCompactionLifecycle("cancelled");
 	}
 
 	checkContextWindowUsageWarning(): void {
@@ -1194,7 +1160,7 @@ export class CompactionController {
 
 	/** Resolves once every manual and automatic compaction that was running has ended, whatever its outcome. */
 	async settled(): Promise<void> {
-		await Promise.allSettled([...this.manualRuns, ...(this.autoRunPromise ? [this.autoRunPromise] : [])]);
+		await Promise.allSettled([...this.manualRuns, ...(this.automaticRun ? [this.automaticRun.done] : [])]);
 	}
 
 	private async runManual(customInstructions?: string): Promise<CompactionResult> {
@@ -1279,6 +1245,88 @@ export class CompactionController {
 		return result;
 	}
 
+	private prepareRetry(
+		branch: SessionEntry[],
+		settings: CompactionSettings,
+		params: CompactionCycleParams,
+		reason: CompactionTrigger,
+	): CompactionPreparation {
+		const preparation = this.prepareCompactionWithPackedHostRecords(
+			branch,
+			{ ...settings, keepRecentTokens: params.keepRecentTokens },
+			COMPACTION_RETRY_PREPARATION_OPTIONS,
+		);
+		if (!preparation)
+			throw new NothingToCompactError(
+				reason === "manual" ? "Nothing to compact (session too small)" : this.nothingToCompactReason(branch),
+			);
+		if (reason !== "manual") this.beginCompactionLifecycle(preparation, reason);
+		return preparation;
+	}
+
+	private retrySummary(
+		preparation: CompactionPreparation,
+		model: Model<Api>,
+		sessionModel: Model<Api>,
+		auth: ResolvedProviderRequestAuth,
+		instructions: string | undefined,
+		signal: AbortSignal,
+		thinking: () => ThinkingLevel | undefined,
+		params: Pick<CompactionCycleParams, "chunked" | "summaryBudgetScale">,
+		idleUsage?: UsageComponent[],
+	): Promise<CompactionResult> {
+		const executionOptions = (): CompactionExecutionOptions => {
+			const usageComponents = idleUsage ?? this.activeCompactionLifecycle?.usageComponents;
+			const sm = this.deps.sessionManager;
+			const angleIds = sm.getProactiveAngleWakeEntryIds();
+			const structuredRequest = sessionLaneSummarizerRequest({
+				compactionModel: model,
+				sessionModel,
+				// The variant the run's own requests send: a run that carries a third party's words summarizes without the owner's memory.
+				systemPrompt: this.deps.agent.requestSystemPrompt(),
+				tools: projectToolsForProvider(this.deps.agent.state.tools),
+				messagesToSummarize: preparation.messagesToSummarize,
+				liveMessages: this.deps.agent.state.messages,
+				lastSent: this.summarizerReadsSentPrefix() ? this.deps.getLastSentRequest?.() : undefined,
+				textToolCallProtocol: this.deps.agent.textToolCallProtocol,
+				sessionId: sm.getSessionId(),
+				hiddenParentDeliveryIds: sm.getParentCompactionInputs().hiddenDeliveryIds,
+				...(angleIds.size > 0 ? { excludeToolActivation: (m) => angleIds.has(sm.getMessageEntryId(m) ?? "") } : {}),
+			});
+			const origin = this.deps.captureUsageOrigin?.();
+			return {
+				chunked: params.chunked,
+				summaryBudgetScale: params.summaryBudgetScale,
+				...(structuredRequest ? { structuredRequest } : {}),
+				...(this.deps.recordMaintenanceUsage ? { usageReceiptOwned: true as const } : {}),
+				onUsage: (component: UsageComponent) => {
+					this.deps.recordMaintenanceUsage?.(component, "compaction", compactionCallOrigin(origin, component));
+					usageComponents?.push(component);
+				},
+			};
+		};
+		return runCompactionWithRetry({
+			run: () =>
+				compact(
+					preparation,
+					model,
+					auth.apiKey,
+					auth.headers,
+					instructions,
+					signal,
+					thinking(),
+					this.streamWithFrozenAuth(auth),
+					this.deps.buildPreDigest(),
+					executionOptions(),
+				),
+			signal,
+			provider: model.provider,
+			getRetrySettings: () => this.deps.settingsManager.getRetrySettings(),
+			recordFailure: (record) => this.deps.getFailureCorpus().record(record),
+			...(this.deps.retryTimers ? { timers: this.deps.retryTimers } : {}),
+		});
+	}
+
 	private async runManualCompaction(
 		customInstructions: string | undefined,
 		signal: AbortSignal,
@@ -1305,16 +1353,11 @@ export class CompactionController {
 
 		// Resolve once for the complete retry ladder. Provider hooks can perform durable flushes and
 		// must not be repeated for every summarizer/gate retry.
-		const effectiveInstructions = await this.buildCompactionInstructions(customInstructions);
-		const extension = await this.getExtensionCompaction(
-			initialPreparation,
-			initialBranch,
-			effectiveInstructions,
-			signal,
-		);
+		const instructions = await this.buildCompactionInstructions(customInstructions);
+		const extension = await this.getExtensionCompaction(initialPreparation, initialBranch, instructions, signal);
 		if (extension.cancelled) throw new Error("Compaction cancelled");
 		if (extension.result) {
-			this.recordAppliedCompaction(await this.applyResult(extension.result, true));
+			await this.applyResult(extension.result, true);
 			this.finishCompactionLifecycle("success");
 			this.deps.emit({
 				type: "compaction_end",
@@ -1338,56 +1381,31 @@ export class CompactionController {
 				return this.deps.resolveModelAndAuth(model, sessionModel);
 			},
 			summarizeAndVerify: async (params, model, auth, branch) => {
-				const preparation = this.prepareCompactionWithPackedHostRecords(
-					branch,
-					{ ...settings, keepRecentTokens: params.keepRecentTokens },
-					COMPACTION_RETRY_PREPARATION_OPTIONS,
-				);
-				if (!preparation) throw new NothingToCompactError("Nothing to compact (session too small)");
-				const compactionThinkingLevel = this.deps.resolveThinkingLevel(model, sessionModel);
-				const result = await this.deps.compactWithRetry(
-					() =>
-						compact(
-							preparation,
-							model,
-							auth.apiKey,
-							auth.headers,
-							effectiveInstructions,
-							signal,
-							compactionThinkingLevel,
-							this.streamWithFrozenAuth(auth),
-							this.deps.buildPreDigest(),
-							this.buildExecutionOptions(
-								preparation,
-								model,
-								sessionModel,
-								params.chunked,
-								params.summaryBudgetScale,
-							),
-						),
+				const preparation = this.prepareRetry(branch, settings, params, "manual");
+				const thinking = this.deps.resolveThinkingLevel(model, sessionModel);
+				const result = await this.retrySummary(
+					preparation,
+					model,
+					sessionModel,
+					auth,
+					instructions,
 					signal,
-					model.provider,
+					() => thinking,
+					params,
 				);
 				return { result };
 			},
 			buildDeterministicCheckpoint: (params) => {
-				const preparation = this.prepareCompactionWithPackedHostRecords(
-					initialBranch,
-					{ ...settings, keepRecentTokens: params.keepRecentTokens },
-					COMPACTION_RETRY_PREPARATION_OPTIONS,
-				);
-				if (!preparation) throw new NothingToCompactError("Nothing to compact (session too small)");
+				const preparation = this.prepareRetry(initialBranch, settings, params, "manual");
 				return { result: createDeterministicCompaction(preparation) };
 			},
 			apply: async (result) => {
 				if (signal.aborted) throw new Error("Compaction cancelled");
-				this.recordAppliedCompaction(await this.applyResult(result, false));
+				await this.applyResult(result, false);
 				appliedResult = result;
 			},
 			verifyPostApplyEffect: () => false,
-			onTransition: ({ cycle, cause, detail }) => {
-				this.emitCompactionRetryWarning(cycle, cause, detail);
-			},
+			onTransition: this.onCompactionRetry,
 			signal,
 		});
 		this.markCompactionLoopEnded();
@@ -1405,10 +1423,7 @@ export class CompactionController {
 		if (outcome.kind === "skip" || !appliedResult) {
 			throw new Error(outcome.kind === "skip" ? outcome.reason : "Compaction failed");
 		}
-		this.finishCompactionLifecycle(
-			appliedResult.deterministic ? "fallback" : "success",
-			appliedResult.deterministic?.cause,
-		);
+		this.finishCompactionLifecycle("success");
 		if (appliedResult.deterministic) this.emitDeterministicFallbackWarning(appliedResult.deterministic.cause);
 		this.deps.emit({
 			type: "compaction_end",
@@ -1434,7 +1449,7 @@ export class CompactionController {
 	}
 
 	/** A checkpoint attempt failed and the run tries again: the owner hears why in words; the raw cause, detail and summarizer stay in the log. */
-	private emitCompactionRetryWarning(attempt: number, cause: string, detail: string | undefined): void {
+	private readonly onCompactionRetry: CompactionLoopDeps["onTransition"] = ({ cycle: attempt, cause, detail }) => {
 		harnessLog.debug("ui", "a compaction attempt failed and is retried", () => ({
 			attempt,
 			cause,
@@ -1445,7 +1460,7 @@ export class CompactionController {
 			type: "warning",
 			message: `Retrying the compaction (attempt ${attempt}) because ${compactionCauseWords(cause)}.`,
 		});
-	}
+	};
 
 	async check(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
 		const settings = this.deps.getAdaptedSettings();
@@ -1457,7 +1472,7 @@ export class CompactionController {
 		const model = this.deps.getModel();
 		const contextWindow = model?.contextWindow ?? 0;
 		const sameModel = model && assistantMessage.provider === model.provider && assistantMessage.model === model.id;
-		const compactionEntry = this.latestCompactionEntryOnBranch();
+		const compactionEntry = this.latestCompactionScan.find(this.deps.sessionManager).checkpoint;
 		const assistantIsFromBeforeCompaction = this.isAssistantFromBeforeCompaction(assistantMessage, compactionEntry);
 		if (assistantIsFromBeforeCompaction) return false;
 
@@ -1477,7 +1492,7 @@ export class CompactionController {
 			if (this.declineUnscopedRecovery("overflow")) return this.deps.agent.hasQueuedMessages();
 			this.overflowRecoveryAttempted = true;
 			this.dropTrailingAssistantErrors();
-			return this.deps.runAutoCompaction("overflow", true);
+			return this.runAuto("overflow", true);
 		}
 		const classified =
 			assistantMessage.stopReason === "error" && assistantMessage.errorMessage
@@ -1488,7 +1503,7 @@ export class CompactionController {
 			if (this.declineUnscopedRecovery("provider_recovery")) return this.deps.agent.hasQueuedMessages();
 			this.providerRecoveryAttempted = true;
 			this.dropTrailingAssistantErrors();
-			return this.deps.runAutoCompaction("provider_recovery", true);
+			return this.runAuto("provider_recovery", true);
 		}
 
 		if (assistantMessage.stopReason !== "error") {
@@ -1544,11 +1559,11 @@ export class CompactionController {
 				const rawUsageTokens = calculateContextTokens(assistantMessage.usage);
 				const liveTokens = rawUsageTokens > 0 ? rawUsageTokens : this.measureLiveContextTokens();
 				if (this.shouldDeferThresholdRetry(liveTokens, model, settings)) {
-					this.emitIneffectiveThresholdSkip();
+					this.emitThresholdSkip(INEFFECTIVE_THRESHOLD_SKIP_REASON);
 					return false;
 				}
 			}
-			return this.deps.runAutoCompaction("threshold", false);
+			return this.runAuto("threshold", false);
 		}
 		return false;
 	}
@@ -1586,11 +1601,11 @@ export class CompactionController {
 
 	measureLiveContextTokens(): number {
 		const estimatedTokens = this.deps.estimateCurrentContextTokens(this.deps.agent.state.messages);
-		const assistantMessage = this.findLastAssistantMessage();
+		const assistantMessage = latestAssistantMessage(this.deps.agent.state.messages);
 		if (!assistantMessage || assistantMessage.stopReason === "error" || assistantMessage.stopReason === "aborted") {
 			return estimatedTokens;
 		}
-		const compactionEntry = this.latestCompactionEntryOnBranch();
+		const compactionEntry = this.latestCompactionScan.find(this.deps.sessionManager).checkpoint;
 		if (this.isAssistantFromBeforeCompaction(assistantMessage, compactionEntry)) {
 			return estimatedTokens;
 		}
@@ -1598,25 +1613,10 @@ export class CompactionController {
 	}
 
 	/**
-	 * The newest compaction entry on the active branch, found by walking parent pointers from the
-	 * leaf and remembered together with the leaf it was resolved at. The next call walks only the
-	 * entries appended since that leaf: if none of them is a compaction, the remembered entry still
-	 * stands. Materializing the whole branch for this answer (and then scanning it again per
-	 * assistant message) was the single largest branch walk per request in the long-session profile.
-	 * A leaf that does not descend from the remembered one -- a branch switch -- falls back to a full
-	 * walk, which is what the first call does too.
-	 */
-	private latestCompactionEntryOnBranch(): CompactionEntry | null {
-		const manager = this.deps.sessionManager;
-		const index = resolveSessionEntryIndex(manager);
-		return index ? this.latestCompactionScan.find(index) : getLatestCompactionEntry(manager.getBranch());
-	}
-
-	/**
 	 * Prefer authoritative branch order; timestamps are only a fallback for reconstructed messages.
 	 *
 	 * Same answer as scanning the whole branch for the message, at the cost of the recent tail: the
-	 * walk from the leaf stops at the compaction (which {@link latestCompactionEntryOnBranch} found on
+	 * walk from the leaf stops at the compaction (which {@link LatestCompactionEntryScan.find} found on
 	 * this branch), and meeting the assistant's own entry on the way means it came after. A message
 	 * object that is not persisted at all -- a reconstructed one -- is known in O(1) and takes the
 	 * timestamp fallback at once; only a persisted message not seen above the compaction is looked
@@ -1650,21 +1650,34 @@ export class CompactionController {
 
 	runAuto(reason: AutoCompactionReason, willRetry: boolean, options: AutoCompactionRunOptions = {}): Promise<boolean> {
 		if (this.closed) return Promise.resolve(false);
-		if (this.autoRunPromise) return this.autoRunPromise;
+		const active = this.automaticRun;
+		if (active) {
+			if (!active.prepared) return active.done;
+			// Prepared admission reports whether history changed. Recovery reports whether to continue the turn.
+			return active.done.then((applied) => {
+				if (this.closed || active.abort.signal.aborted) return false;
+				if (!applied) return this.runAuto(reason, willRetry, options);
+				return willRetry || this.deps.agent.hasQueuedMessages();
+			});
+		}
 		this.cancelIdlePreparation();
 		if (this.manualAbortController) return Promise.resolve(this.deps.agent.hasQueuedMessages());
 
-		const abortController = new AbortController();
-		this.autoAbortController = abortController;
-		let runPromise: Promise<boolean>;
-		runPromise = Promise.resolve()
-			.then(() => this.runAutoOnce(reason, willRetry, abortController.signal, options))
+		return this.trackAutomaticCompaction((signal) => this.runAutoOnce(reason, willRetry, signal, options));
+	}
+
+	private trackAutomaticCompaction(
+		run: (signal: AbortSignal) => Promise<boolean>,
+		preparedAbort?: AbortController,
+	): Promise<boolean> {
+		const abortController = preparedAbort ?? new AbortController();
+		const runPromise = Promise.resolve()
+			.then(() => run(abortController.signal))
 			.finally(() => {
-				if (this.autoRunPromise === runPromise) this.autoRunPromise = undefined;
-				if (this.autoAbortController === abortController) this.autoAbortController = undefined;
+				if (this.automaticRun?.done === runPromise) this.automaticRun = undefined;
 				this.deps.onCompactionSettled?.();
 			});
-		this.autoRunPromise = runPromise;
+		this.automaticRun = { abort: abortController, done: runPromise, prepared: preparedAbort !== undefined };
 		return runPromise;
 	}
 
@@ -1681,8 +1694,8 @@ export class CompactionController {
 		let fromExtension = false;
 		let lastCompaction: CompactionResult | undefined;
 		let extensionCancelled = false;
-		let effectiveInstructions: string | undefined;
-		let effectiveInstructionsReady = false;
+		let instructions: string | undefined;
+		let instructionsReady = false;
 		try {
 			const scope = this.compactionScope();
 			if (scope.kind === "none") {
@@ -1722,7 +1735,7 @@ export class CompactionController {
 			}
 			const outcome = await runCompactionLoop({
 				getBranch: () => this.getCompactionBranch(),
-				measureLiveTokens: () => options.initialTokens ?? this.deps.measureLiveContextTokens(),
+				measureLiveTokens: () => options.initialTokens ?? this.measureLiveContextTokens(),
 				shouldCompact:
 					reason === "threshold"
 						? (tokens) => shouldCompact(tokens, contextWindow, settings, model.autoCompactionTriggerTokens)
@@ -1733,28 +1746,14 @@ export class CompactionController {
 					this.deps.resolveModelAndAuth(modelTier === "session" ? model : this.deps.resolveModel(model), model),
 				summarizeAndVerify: async (params, compactModel, auth, branchEntries) => {
 					fromExtension = false;
-					const preparation = this.prepareCompactionWithPackedHostRecords(
-						branchEntries,
-						{
-							...settings,
-							keepRecentTokens: params.keepRecentTokens,
-						},
-						COMPACTION_RETRY_PREPARATION_OPTIONS,
-					);
-					if (!preparation) throw new NothingToCompactError(this.nothingToCompactReason(branchEntries));
-					this.beginCompactionLifecycle(preparation, reason);
+					const preparation = this.prepareRetry(branchEntries, settings, params, reason);
 					// One event-driven handoff per compaction run; every retry reuses this bounded value.
-					if (!effectiveInstructionsReady) {
-						effectiveInstructions = await this.buildCompactionInstructions();
-						effectiveInstructionsReady = true;
+					if (!instructionsReady) {
+						instructions = await this.buildCompactionInstructions();
+						instructionsReady = true;
 					}
-					const compactionThinkingLevel = this.deps.resolveThinkingLevel(compactModel, model);
-					const extension = await this.getExtensionCompaction(
-						preparation,
-						branchEntries,
-						effectiveInstructions,
-						signal,
-					);
+					const thinking = this.deps.resolveThinkingLevel(compactModel, model);
+					const extension = await this.getExtensionCompaction(preparation, branchEntries, instructions, signal);
 					if (extension.cancelled) {
 						extensionCancelled = true;
 						throw new Error("auto-compaction-cancelled");
@@ -1763,53 +1762,32 @@ export class CompactionController {
 						fromExtension = true;
 						return { result: extension.result };
 					}
-					const result = await this.deps.compactWithRetry(
-						() =>
-							compact(
-								preparation,
-								compactModel,
-								auth.apiKey,
-								auth.headers,
-								effectiveInstructions,
-								signal,
-								compactionThinkingLevel,
-								this.streamWithFrozenAuth(auth),
-								this.deps.buildPreDigest(),
-								this.buildExecutionOptions(
-									preparation,
-									compactModel,
-									model,
-									params.chunked,
-									params.summaryBudgetScale,
-								),
-							),
+					const result = await this.retrySummary(
+						preparation,
+						compactModel,
+						model,
+						auth,
+						instructions,
 						signal,
-						compactModel.provider,
+						() => thinking,
+						params,
 					);
 					return { result };
 				},
 				buildDeterministicCheckpoint: (params) => {
 					const branch = this.getCompactionBranch();
-					const preparation = this.prepareCompactionWithPackedHostRecords(
-						branch,
-						{ ...settings, keepRecentTokens: params.keepRecentTokens },
-						COMPACTION_RETRY_PREPARATION_OPTIONS,
-					);
-					if (!preparation) throw new NothingToCompactError(this.nothingToCompactReason(branch));
-					this.beginCompactionLifecycle(preparation, reason);
+					const preparation = this.prepareRetry(branch, settings, params, reason);
 					fromExtension = false;
 					return { result: createDeterministicCompaction(preparation) };
 				},
 				apply: async (result) => {
 					lastCompaction = result;
-					this.recordAppliedCompaction(await this.applyResult(result, fromExtension));
+					await this.applyResult(result, fromExtension);
 				},
 				verifyPostApplyEffect: reason !== "threshold" || options.singlePass ? () => false : undefined,
 				allowTrailingCompactionAsPrevious: options.allowTrailingCompactionAsPrevious,
 				forceDeterministic: options.forceDeterministic,
-				onTransition: ({ cycle, cause, detail }) => {
-					this.emitCompactionRetryWarning(cycle, cause, detail);
-				},
+				onTransition: this.onCompactionRetry,
 				signal,
 			});
 			this.markCompactionLoopEnded();
@@ -1827,18 +1805,13 @@ export class CompactionController {
 				});
 				return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
 			}
-			if (outcome.kind === "failed") {
-				if (outcome.reason === "aborted") {
-					this.finishCompactionLifecycle("cancelled");
-					this.deps.emit({ type: "compaction_end", reason, result: undefined, aborted: true, willRetry: false });
-					return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
-				}
+			if (outcome.kind === "failed" && outcome.reason !== "aborted") {
 				harnessLog.debug("ui", "an automatic compaction ended after its retry ladder", {
 					reason: outcome.reason,
 				});
 				throw new Error(compactionFailureWords(outcome.reason));
 			}
-			if (extensionCancelled || signal.aborted) {
+			if (outcome.kind === "failed" || extensionCancelled || signal.aborted) {
 				this.finishCompactionLifecycle("cancelled");
 				this.deps.emit({ type: "compaction_end", reason, result: undefined, aborted: true, willRetry: false });
 				return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
@@ -1853,49 +1826,63 @@ export class CompactionController {
 			}
 			this.pendingRequestFrontier =
 				reason === "threshold"
-					? this.pendingFrontier(this.latestCompactionEntryOnBranch()?.id, model, settings)
+					? this.pendingFrontier(
+							this.latestCompactionScan.find(this.deps.sessionManager).checkpoint?.id,
+							model,
+							settings,
+						)
 					: undefined;
 			if (willRetry) {
 				this.dropTrailingAssistantErrors();
 				if (reason === "provider_recovery") this.appendProviderRecoveryContinuation();
 			}
-			this.finishCompactionLifecycle(result.deterministic ? "fallback" : "success", result.deterministic?.cause);
+			this.finishCompactionLifecycle("success");
 			if (result.deterministic) this.emitDeterministicFallbackWarning(result.deterministic.cause);
 			this.deps.emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
 			if (willRetry) return true;
 			return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
 		} catch (error) {
-			const errorMessage = boundedCompactionLifecycleError(error);
-			const aborted = extensionCancelled || signal.aborted || errorMessage === "Compaction cancelled";
-			this.finishCompactionLifecycle(aborted ? "cancelled" : "failure", aborted ? undefined : error);
-			if (!aborted) {
-				this.deps.emit({
-					type: "session_compact_failed",
-					reason,
-					errorMessage,
-					aborted: false,
-					willRetry: false,
-					fromExtension,
-				});
-			}
-			this.deps.emit({
-				type: "compaction_end",
-				reason,
-				result: undefined,
-				aborted,
-				willRetry: false,
-				errorMessage: aborted
-					? undefined
-					: reason === "overflow"
-						? `Context overflow recovery failed: ${errorMessage}`
-						: reason === "provider_recovery"
-							? `Provider failure recovery failed: ${errorMessage}`
-							: `Auto-compaction failed: ${errorMessage}`,
-			});
+			this.failAutomaticCompaction(reason, error, extensionCancelled || signal.aborted, fromExtension);
 			return hadQueuedMessages || this.deps.agent.hasQueuedMessages();
 		} finally {
 			this.activeRetentionDecisions = undefined;
 		}
+	}
+
+	private failAutomaticCompaction(
+		reason: AutoCompactionReason,
+		error: unknown,
+		cancelled: boolean,
+		fromExtension: boolean,
+		prepared?: { committed: boolean; result: CompactionResult },
+	): void {
+		const errorMessage = boundedCompactionLifecycleError(error);
+		const aborted = cancelled || errorMessage === "Compaction cancelled";
+		this.finishCompactionLifecycle(aborted ? "cancelled" : "failure", aborted ? undefined : error);
+		if (!aborted)
+			this.deps.emit({
+				type: "session_compact_failed",
+				reason,
+				errorMessage,
+				aborted,
+				willRetry: false,
+				fromExtension,
+			});
+		const label = prepared
+			? "Prepared compaction"
+			: reason === "overflow"
+				? "Context overflow recovery"
+				: reason === "provider_recovery"
+					? "Provider failure recovery"
+					: "Auto-compaction";
+		this.deps.emit({
+			type: "compaction_end",
+			reason,
+			result: prepared?.committed ? prepared.result : undefined,
+			aborted,
+			willRetry: false,
+			errorMessage: aborted ? undefined : `${label} failed: ${errorMessage}`,
+		});
 	}
 
 	/** `liveTokens` must be on the same live, per-moment basis as `recordThresholdFrontier`'s `tokensAfter` — see the call site in `check()`. */
@@ -1903,7 +1890,7 @@ export class CompactionController {
 		const frontier = this.ineffectiveThresholdFrontier;
 		if (!frontier) return false;
 		if (
-			frontier.compactionEntryId !== this.latestCompactionEntryOnBranch()?.id ||
+			frontier.compactionEntryId !== this.latestCompactionScan.find(this.deps.sessionManager).checkpoint?.id ||
 			!this.frontierSettingsMatch(frontier, model, settings) ||
 			liveTokens >= frontier.retryAtTokens
 		) {
@@ -1956,7 +1943,7 @@ export class CompactionController {
 	private recordThresholdFrontier(model: Model<Api>, settings: CompactionSettings, margin: number): void {
 		let tokensAfter: number;
 		try {
-			tokensAfter = this.deps.measureLiveContextTokens();
+			tokensAfter = this.measureLiveContextTokens();
 		} catch {
 			this.ineffectiveThresholdFrontier = undefined;
 			return;
@@ -1979,7 +1966,7 @@ export class CompactionController {
 		}
 		const minimumGrowth = Math.max(1, margin, Math.floor(settings.keepRecentTokens / 2));
 		this.ineffectiveThresholdFrontier = {
-			compactionEntryId: this.latestCompactionEntryOnBranch()?.id,
+			compactionEntryId: this.latestCompactionScan.find(this.deps.sessionManager).checkpoint?.id,
 			...this.frontierSettings(model, settings),
 			tokensAfter: frontierTokens,
 			retryAtTokens: Math.min(Number.MAX_SAFE_INTEGER, frontierTokens + minimumGrowth),
@@ -2028,20 +2015,28 @@ export class CompactionController {
 	 * compaction is expected to leave and generate (learned shares of the prefix), and the lane's prices,
 	 * with the summarizer's own when it runs on another lane.
 	 */
+	private idleCompactableTokens(settings: CompactionSettings): number | undefined {
+		const messages = this.compactableMessages();
+		if (!messages) return undefined;
+		const tokens = estimateCharacterTokens(messages);
+		return tokens > settings.keepRecentTokens ? tokens : undefined;
+	}
+
 	private compactionPricing(
 		model: Model<Api>,
-		summarizer: Model<Api>,
 		prefixTokens: number,
 		outcome: { readonly afterRatio: number; readonly outputRatio: number },
 		remainingRequests: number,
-		nonCompactableTokens?: number,
+		compactableTokens: number,
+		nonCompactableTokens = Math.max(0, prefixTokens - compactableTokens),
 	): Omit<CompactionEconomicsInput, "retained"> {
+		const summarizer = this.deps.resolveModel(model);
 		return compactionPricingFor({
 			model,
 			summarizer,
 			summarizerSharesLane: sameCacheLane(summarizer, model) && this.summarizerReadsSentPrefix(),
 			prefixTokens,
-			...(nonCompactableTokens !== undefined ? { nonCompactableTokens } : {}),
+			nonCompactableTokens,
 			outcome,
 			remainingRequests,
 		});
@@ -2074,10 +2069,8 @@ export class CompactionController {
 			return;
 		const settings = this.deps.getAdaptedSettings();
 		if (!settings.enabled) return;
-		const compactable = this.compactableMessages();
-		if (compactable === undefined) return;
-		const compactableTokens = estimateCharacterTokens(compactable);
-		if (compactableTokens <= settings.keepRecentTokens) return;
+		const compactableTokens = this.idleCompactableTokens(settings);
+		if (compactableTokens === undefined) return;
 		const now = Date.now();
 		const facts = this.deps.getCacheEconomics?.(model, now);
 		if (!facts?.outcome || !facts.retainedAt || !facts.returnGapsMs) return;
@@ -2085,16 +2078,14 @@ export class CompactionController {
 		const prefixTokens =
 			(usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0) + (usage?.output ?? 0);
 		if (prefixTokens <= 0) return;
-		const nonCompactableTokens = Math.max(0, prefixTokens - compactableTokens);
 		const holder = reply.stopReason === "toolUse" ? "tool" : "owner";
 		const plan = planIdlePreparation({
 			...this.compactionPricing(
 				model,
-				this.deps.resolveModel(model),
 				prefixTokens,
 				facts.outcome,
 				Math.max(1, facts.remainingRequests ?? 1),
-				nonCompactableTokens,
+				compactableTokens,
 			),
 			retainedAt: facts.retainedAt,
 			returnGapsMs: facts.returnGapsMs(holder),
@@ -2261,10 +2252,7 @@ export class CompactionController {
 		if (signal.aborted || this.closed) return undefined;
 		const model = this.deps.getModel();
 		if (!model) return undefined;
-		const compactable = this.compactableMessages();
-		if (compactable === undefined || estimateCharacterTokens(compactable) <= settings.keepRecentTokens) {
-			return undefined;
-		}
+		if (this.idleCompactableTokens(settings) === undefined) return undefined;
 		const scope = this.compactionScope();
 		const scopeStartEntryId = scope.kind === "turn" ? scope.startEntryId : undefined;
 		const sessionId = this.deps.sessionManager.getSessionId();
@@ -2276,23 +2264,17 @@ export class CompactionController {
 		if (auth.failure) throw new Error(auth.failure);
 		if (signal.aborted || this.closed) return undefined;
 		const usageComponents: UsageComponent[] = [];
-		const runIdleCompact = (budgetScale?: number) =>
-			this.deps.compactWithRetry(
-				() =>
-					compact(
-						preparation,
-						auth.model,
-						auth.apiKey,
-						auth.headers,
-						undefined,
-						signal,
-						this.deps.resolveThinkingLevel(auth.model, model),
-						this.streamWithFrozenAuth(auth),
-						this.deps.buildPreDigest(),
-						this.buildExecutionOptions(preparation, auth.model, model, false, budgetScale, usageComponents),
-					),
+		const runIdleCompact = (summaryBudgetScale = 1) =>
+			this.retrySummary(
+				preparation,
+				auth.model,
+				model,
+				auth,
+				undefined,
 				signal,
-				auth.model.provider,
+				() => this.deps.resolveThinkingLevel(auth.model, model),
+				{ chunked: false, summaryBudgetScale },
+				usageComponents,
 			);
 		let result: CompactionResult;
 		try {
@@ -2347,7 +2329,10 @@ export class CompactionController {
 	 * no request or compaction after it on the branch. Once a request has gone out on the full history the
 	 * summary no longer describes what the lane caches, and a compaction replaced the history it read.
 	 */
-	private findPreparedCompaction(model: Model<Api>, settingsKey: string): PreparedCompactionRecord | undefined {
+	private findPreparedCompaction(
+		model: Model<Api>,
+		settingsKey: string,
+	): { entryId: string; result: CompactionResult } | undefined {
 		const scope = this.compactionScope();
 		if (scope.kind === "none") return undefined;
 		// A summary read over another scope (a different ICM turn, or the whole session) does not describe this one.
@@ -2376,18 +2361,10 @@ export class CompactionController {
 				// leaf the summary read. Messages after that leaf, including the one that opens the
 				// next turn, were not in the summary. The returned record is a copy so applying it
 				// cannot rewrite the summary stored on this entry.
-				const isolated = isolatedPreparedRecord(record);
-				if (
-					isolated.result.retention?.mode === "original-user" &&
-					!isolated.result.coveredThroughEntryId &&
-					entry.parentId
-				) {
-					return {
-						...isolated,
-						result: { ...isolated.result, coveredThroughEntryId: entry.parentId },
-					};
-				}
-				return isolated;
+				const { result } = isolatedPreparedRecord(record);
+				if (result.retention?.mode === "original-user" && !result.coveredThroughEntryId && entry.parentId)
+					result.coveredThroughEntryId = entry.parentId;
+				return { entryId: entry.id, result };
 			}
 		}
 		return undefined;
@@ -2410,12 +2387,12 @@ export class CompactionController {
 		const inFlight =
 			candidate && !candidate.abort.signal.aborted && candidate.settingsKey === settingsKey ? candidate : undefined;
 		if (this.idlePreparation && !inFlight) this.idlePreparation.abort.abort();
+		const sessionId = this.deps.sessionManager.getSessionId();
 		const recorded = this.findPreparedCompaction(model, settingsKey);
 		if (!recorded && !inFlight) return false;
 		const settings = this.deps.getAdaptedSettings(model);
-		const compactable = this.compactableMessages();
-		const compactableTokens = compactable === undefined ? 0 : estimateCharacterTokens(compactable);
-		if (compactable === undefined || compactableTokens <= settings.keepRecentTokens) {
+		const compactableTokens = this.idleCompactableTokens(settings);
+		if (compactableTokens === undefined) {
 			inFlight?.abort.abort();
 			this.idleView = undefined;
 			return false;
@@ -2427,14 +2404,13 @@ export class CompactionController {
 			this.idleView = undefined;
 			return false;
 		}
-		const effectiveNonCompactable = nonCompactableTokens ?? Math.max(0, requestTokens - compactableTokens);
 		const pricing = this.compactionPricing(
 			model,
-			this.deps.resolveModel(model),
 			requestTokens,
 			facts.outcome,
 			Math.max(1, facts.remainingRequests ?? 1),
-			effectiveNonCompactable,
+			compactableTokens,
+			nonCompactableTokens,
 		);
 		const verdict = priceCompaction({
 			...pricing,
@@ -2452,73 +2428,48 @@ export class CompactionController {
 			this.idleView = { state: "resumed", fresh: false, at: now };
 			return false;
 		}
-		const prepared = recorded ?? (await inFlight?.done);
-		if (!prepared) return false;
-		// The idle-resume path starts its lifecycle here: it is fenced the same way as beginCompactionLifecycle, before
-		// anything announces a compaction.
-		if (this.closed) return false;
-		const { result } = prepared;
-		// An in-flight preparation was read over the scope current when it started; the turn may have changed since.
-		const scope = this.compactionScope();
-		if (
-			scope.kind === "none" ||
-			result.scopeStartEntryId !== (scope.kind === "turn" ? scope.startEntryId : undefined)
-		) {
-			return false;
-		}
-		this.idleView = {
-			state: "resumed",
-			fresh: true,
-			...(verdict.savingUsd !== undefined ? { savedUsd: verdict.savingUsd } : {}),
-			at: now,
-		};
-		this.deps.emit({ type: "compaction_start", reason: "threshold" });
-		const compactionId = randomUUID();
-		this.deps.sessionManager.appendCompactionStart(compactionId, result.firstKeptEntryId, result.tokensBefore);
-		logCompactionTriggered("threshold", result.tokensBefore);
-		const lifecycle: ActiveCompactionLifecycle = {
-			compactionId,
-			endAttempted: false,
-			usageComponents: [],
-			trigger: "threshold",
-			startedAt: Date.now(),
-			loopEnded: false,
-		};
-		this.activeCompactionLifecycle = lifecycle;
-		try {
-			const compactionEntryId = await this.applyResult(result, false);
-			this.recordAppliedCompaction(compactionEntryId);
-			this.pendingRequestFrontier = this.pendingFrontier(compactionEntryId, model, settings);
-			this.finishCompactionLifecycle(result.deterministic ? "fallback" : "success", result.deterministic?.cause);
-		} catch (error) {
-			// Ended like an automatic run's failure: the lifecycle and the UI hear it. A checkpoint already committed
-			// stays applied and the request is replanned over it; otherwise admission decides as if nothing was prepared.
-			const committed = lifecycle.latestCompactionEntryId !== undefined;
-			const errorMessage = boundedCompactionLifecycleError(error);
-			this.finishCompactionLifecycle(
-				committed ? (lifecycle.committedOutcome ?? "success") : "failure",
-				committed ? lifecycle.committedCause : error,
-			);
-			this.deps.emit({
-				type: "session_compact_failed",
-				reason: "threshold",
-				errorMessage,
-				aborted: false,
-				willRetry: false,
-				fromExtension: false,
-			});
-			this.deps.emit({
-				type: "compaction_end",
-				reason: "threshold",
-				result: committed ? result : undefined,
-				aborted: false,
-				willRetry: false,
-				errorMessage: `Prepared compaction failed: ${errorMessage}`,
-			});
-			return committed;
-		}
-		this.deps.emit({ type: "compaction_end", reason: "threshold", result, aborted: false, willRetry: false });
-		return true;
+		if (this.closed || this.isRunning()) return false;
+		// Publish occupancy before yielding to preparation or a start listener. Re-read the live branch
+		// instead of applying the result of a promise that may belong to a superseded turn.
+		return this.trackAutomaticCompaction(async (signal) => {
+			if (!recorded && !(await inFlight?.done)) return false;
+			if (signal.aborted || this.closed) return false;
+			const prepared = this.findPreparedCompaction(model, settingsKey);
+			if (!prepared || (recorded && recorded.entryId !== prepared.entryId)) return false;
+			const { result } = prepared;
+			let lifecycle: ActiveCompactionLifecycle | undefined;
+			try {
+				this.deps.emit({ type: "compaction_start", reason: "threshold" });
+				if (
+					signal.aborted ||
+					this.closed ||
+					this.deps.sessionManager.getSessionId() !== sessionId ||
+					this.idlePreparationKey(this.deps.getAdaptedSettings(model)) !== settingsKey ||
+					this.findPreparedCompaction(model, settingsKey)?.entryId !== prepared.entryId
+				)
+					throw new Error("Compaction cancelled");
+				lifecycle = this.beginCompactionLifecycle(result, "threshold");
+				if (signal.aborted) throw new Error("Compaction cancelled");
+				const entryId = await this.applyResult(result, false);
+				this.pendingRequestFrontier = this.pendingFrontier(entryId, model, settings);
+				this.finishCompactionLifecycle("success");
+			} catch (error) {
+				const committed = lifecycle?.latestCompactionEntryId !== undefined;
+				this.failAutomaticCompaction("threshold", error, signal.aborted && !committed, false, {
+					committed,
+					result,
+				});
+				return committed;
+			}
+			this.idleView = {
+				state: "resumed",
+				fresh: true,
+				...(verdict.savingUsd !== undefined ? { savedUsd: verdict.savingUsd } : {}),
+				at: now,
+			};
+			this.deps.emit({ type: "compaction_end", reason: "threshold", result, aborted: false, willRetry: false });
+			return true;
+		}, inFlight?.abort ?? new AbortController());
 	}
 
 	private idlePreparationKey(settings: CompactionSettings): string {
@@ -2541,7 +2492,6 @@ export class CompactionController {
 		const now = Date.now();
 		const facts = this.deps.getCacheEconomics?.(model, now);
 		const remainingRequests = Math.max(1, facts?.remainingRequests ?? 1);
-		const summarizer = this.deps.resolveModel(model);
 		let verdict: CompactionEconomicsVerdict;
 		let detail: Record<string, number | string> = { prefixTokens: contextTokens, remainingRequests };
 		if (!facts?.outcome) {
@@ -2551,16 +2501,12 @@ export class CompactionController {
 				detail: "no compaction on record to learn a compaction's size and cost from",
 			};
 		} else {
-			const compactable = this.compactableMessages();
-			const compactableTokens = compactable === undefined ? 0 : estimateCharacterTokens(compactable);
-			const nonCompactableTokens = Math.max(0, contextTokens - compactableTokens);
 			const pricing = this.compactionPricing(
 				model,
-				summarizer,
 				contextTokens,
 				facts.outcome,
 				remainingRequests,
-				nonCompactableTokens,
+				estimateCharacterTokens(this.compactableMessages() ?? []),
 			);
 			verdict = priceCompaction({ ...pricing, ...(facts.retained ? { retained: facts.retained } : {}) });
 			detail = {
@@ -2589,19 +2535,11 @@ export class CompactionController {
 		}
 		if (!changed) return false;
 		harnessLog.debug("ui", "an early compaction was deferred", { reason: verdict.reason, detail: verdict.detail });
-		this.deps.emit({ type: "compaction_start", reason: "threshold" });
-		this.deps.emit({
-			type: "compaction_end",
-			reason: "threshold",
-			result: undefined,
-			aborted: false,
-			willRetry: false,
-			skipReason: EARLY_COMPACTION_DEFERRAL_WORDS[verdict.reason],
-		});
+		this.emitThresholdSkip(EARLY_COMPACTION_DEFERRAL_WORDS[verdict.reason]);
 		return false;
 	}
 
-	private emitIneffectiveThresholdSkip(): void {
+	private emitThresholdSkip(skipReason: string): void {
 		this.deps.emit({ type: "compaction_start", reason: "threshold" });
 		this.deps.emit({
 			type: "compaction_end",
@@ -2609,31 +2547,8 @@ export class CompactionController {
 			result: undefined,
 			aborted: false,
 			willRetry: false,
-			skipReason: INEFFECTIVE_THRESHOLD_SKIP_REASON,
+			skipReason,
 		});
-	}
-
-	async compactWithRetry(
-		run: () => Promise<CompactionResult>,
-		signal: AbortSignal,
-		provider?: string,
-	): Promise<CompactionResult> {
-		return runCompactionWithRetry({
-			run,
-			signal,
-			provider,
-			getRetrySettings: () => this.deps.settingsManager.getRetrySettings(),
-			recordFailure: (record) => this.deps.getFailureCorpus().record(record),
-			...(this.deps.retryTimers ? { timers: this.deps.retryTimers } : {}),
-		});
-	}
-
-	private findLastAssistantMessage(): AssistantMessage | undefined {
-		for (let index = this.deps.agent.state.messages.length - 1; index >= 0; index--) {
-			const message = this.deps.agent.state.messages[index];
-			if (message.role === "assistant") return message;
-		}
-		return undefined;
 	}
 
 	private dropTrailingAssistantErrors(): void {
@@ -2730,38 +2645,25 @@ export class CompactionController {
 				applied = { ...applied, summary: `${applied.summary.trimEnd()}\n\n${transcriptPointer}` };
 			}
 		}
-		let compactionEntryId: string;
-		try {
-			compactionEntryId = this.deps.sessionManager.appendCompaction(
-				applied.summary,
-				applied.firstKeptEntryId,
-				applied.tokensBefore,
-				applied.details,
-				fromExtension,
-				applied.usage,
-				applied.retention,
-				applied.coveredThroughEntryId,
-				applied.summarizedGapEntryIds,
-				scopeStartEntryId,
-				applied.usageComponents,
-				applied.usageReceiptOwned,
-			);
-		} catch (error) {
-			if (error instanceof SessionAppendCommittedError) {
-				const committed = error.receipt.entries.find((entry) => entry.type === "compaction");
-				if (committed) this.recordAppliedCompaction(committed.id);
+		const compactionEntryId = this.deps.sessionManager.appendCompaction(
+			applied.summary,
+			applied.firstKeptEntryId,
+			applied.tokensBefore,
+			applied.details,
+			fromExtension,
+			applied.usage,
+			applied.retention,
+			applied.coveredThroughEntryId,
+			applied.summarizedGapEntryIds,
+			scopeStartEntryId,
+			applied.usageComponents,
+			applied.usageReceiptOwned,
+			(entryId) => {
 				if (received) received.length = 0;
-			}
-			throw error;
-		}
-		if (received) received.length = 0;
-		// The entry is durable from here: the lifecycle names it at once, so a close that lands while the extensions' `session_compact`
-		// handlers are still awaited records this compaction as committed, not as cancelled.
-		this.recordAppliedCompaction(compactionEntryId);
-		if (this.activeCompactionLifecycle) {
-			this.activeCompactionLifecycle.committedOutcome = applied.deterministic ? "fallback" : "success";
-			this.activeCompactionLifecycle.committedCause = applied.deterministic?.cause;
-		}
+				this.recordAppliedCompaction(entryId, applied);
+			},
+		);
+		if (this.closed) return compactionEntryId;
 		// Telemetry only: the messages compaction could shrink, before and after. A turn whose start no longer resolves
 		// measures as empty here; the chat projection refuses that turn's next request with the precise reason.
 		const messageTokensBefore = estimateCharacterTokens(this.compactableMessages() ?? []);

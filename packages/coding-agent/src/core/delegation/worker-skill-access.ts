@@ -4,7 +4,7 @@
  * Built over any vault that serves reads, so a parent opened away composes it the same way the foreground does.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { SkillVaultController } from "../skill-vault.ts";
 import { workerEligibleSkills } from "../skills.ts";
 import type { ParentExecutionPolicy } from "./parent-execution-context.ts";
@@ -30,7 +30,7 @@ export function createWorkerSkillAccess(
 		},
 		getSkillAuditSource: () => ({
 			getSkills: () => workerEligibleSkills(source.getSkillsSnapshot()),
-			redactPath: (path: string) => `skill:${createHash("sha256").update(path).digest("hex").slice(0, 12)}`,
+			redactPath: (path: string) => `skill:${sha256Hex(path).slice(0, 12)}`,
 		}),
 	};
 }

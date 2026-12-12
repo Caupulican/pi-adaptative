@@ -388,6 +388,10 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 				expect(visible[0]?.text, "ordinary history keeps its identity and text").toBe(control);
 				expect(visible[6]?.text).toContain("unavailable pending source verification");
 				expect(visible[6]?.text).not.toContain(unavailable);
+				expect(
+					await store.findBySourceKey("parent:missing-parent:0"),
+					"source-key lookup preserves the unavailable history projection",
+				).toEqual(visible[6]);
 				expect(visible[7]?.text, "missing source cannot quarantine unrelated ordinary history").toBe(
 					ordinaryUnavailable,
 				);

@@ -2,11 +2,11 @@ import { closeSync, existsSync, fstatSync, openSync, readSync, type Stats, statS
 import { basename, dirname, join, resolve } from "path";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import type { ThinkingLevel } from "../kernel/index.ts";
+import { pathContains } from "../kernel/utils/paths.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import type { ResourceDiagnostic } from "./diagnostics.ts";
-import { isResourcePathWithin } from "./resource-traversal.ts";
+import { admitNamedResource, type ResourceDiagnostic } from "./diagnostics.ts";
 import { isWorkerSession } from "./session-role.ts";
 import { discoverSkillFiles } from "./skill-discovery.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
@@ -404,27 +404,8 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 		for (const skill of result.skills) {
 			const realPath = canonicalizePath(skill.filePath);
 
-			if (realPathSet.has(realPath)) {
-				continue;
-			}
-
-			const existing = skillMap.get(skill.name);
-			if (existing) {
-				collisionDiagnostics.push({
-					type: "collision",
-					message: `name "${skill.name}" collision`,
-					path: skill.filePath,
-					collision: {
-						resourceType: "skill",
-						name: skill.name,
-						winnerPath: existing.filePath,
-						loserPath: skill.filePath,
-					},
-				});
-			} else {
-				skillMap.set(skill.name, skill);
+			if (!realPathSet.has(realPath) && admitNamedResource("skill", skillMap, skill, collisionDiagnostics))
 				realPathSet.add(realPath);
-			}
 		}
 	}
 
@@ -454,8 +435,8 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 
 	const getSource = (resolvedPath: string): "user" | "project" | "path" => {
 		if (!includeDefaults) {
-			if (isResourcePathWithin(resolvedPath, userSkillsDir)) return "user";
-			if (isResourcePathWithin(resolvedPath, projectSkillsDir)) return "project";
+			if (pathContains(userSkillsDir, resolvedPath)) return "user";
+			if (pathContains(projectSkillsDir, resolvedPath)) return "project";
 		}
 		return "path";
 	};

@@ -13,9 +13,10 @@ import { CapabilityGateway, CapabilityGatewayDeniedError } from "../src/core/orc
 import type { ExecutionGrant, ToolCapabilityManifest } from "../src/core/orchestration/contracts.ts";
 import { ToolGateController } from "../src/core/tool-gate-controller.ts";
 import {
-	announceToolCall,
 	disposeMutationLockScope,
+	getMutationLockScope,
 	retainMutationLockScope,
+	retireToolCall,
 	withExclusiveMutationBarrier,
 	withFileMutationQueue,
 } from "../src/core/tools/file-mutation-queue.ts";
@@ -35,6 +36,7 @@ import { compactRetainedDetails } from "../src/kernel/session/message-retention.
 import {
 	cloneExecutionArgs,
 	cloneToolEventArgs,
+	emitToolResultMessage,
 	readPreservedExecuteOutcomeDetails,
 	snapshotBatchToolCalls,
 } from "../src/kernel/tool-result-events.ts";
@@ -1095,6 +1097,30 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 		expect(items[0]!.index).toBe(0);
 	});
 
+	it("publishes one result in order without awaiting a listener-added then method", async () => {
+		const events: string[] = [];
+		const messages: object[] = [];
+		const then = vi.fn(() => {
+			throw new Error("result messages are data");
+		});
+		const { message } = await emitToolResultMessage(
+			{
+				toolCall: { type: "toolCall", id: "r", name: "read", arguments: {} },
+				isError: false,
+				result: { content: [], details: undefined },
+			},
+			(event) => {
+				events.push(event.type);
+				if (event.type === "message_start" || event.type === "message_end") messages.push(event.message);
+				if (event.type === "message_end") Reflect.set(event.message, "then", then);
+			},
+		);
+		expect(events).toEqual(["message_start", "message_end"]);
+		expect(messages[0]).toBe(message);
+		expect(messages[1]).toBe(message);
+		expect(then).not.toHaveBeenCalled();
+	});
+
 	it("prevents post-message_end toolCall.name mutation during tool_execution_start from altering execution or tool_execution_end", async () => {
 		const schema = Type.Object({ action: Type.String() });
 		const executedTools: string[] = [];
@@ -1918,6 +1944,25 @@ describe("runAgentLoop post-hook backgroundArguments re-evaluation", () => {
 });
 
 describe("withFileMutationQueue emission-order deadlock regression", () => {
+	it("keeps a reused id reserved through the previous execution's terminal and final release", () => {
+		const scope = "reused-call-terminal";
+		const lock = getMutationLockScope(scope);
+		const previous = { id: "shared" };
+		const current = { id: "shared" };
+		const releasePrevious = lock.announce(previous, 0, "mutation", "wave-1", "owner");
+		const releaseCurrent = lock.announce(current, 0, "mutation", "wave-2", "owner");
+		try {
+			retireToolCall(previous, scope, "owner");
+			releasePrevious();
+			expect(lock.idle).toBe(false);
+			retireToolCall(current, scope, "owner");
+			expect(lock.idle).toBe(true);
+		} finally {
+			releaseCurrent();
+			disposeMutationLockScope(scope);
+		}
+	});
+
 	it("settles [edit A (0), execute (1, announced other, child exec#1), edit B (2)] on one file when edit B arrives before edit A", async () => {
 		const temp = mkdtempSync(join(tmpdir(), "pi-mutation-deadlock-"));
 		const targetFile = join(temp, "shared.txt");
@@ -1926,9 +1971,10 @@ describe("withFileMutationQueue emission-order deadlock regression", () => {
 		const announcer = "session-1";
 		const batchId = "batch-1";
 		retainMutationLockScope(scope);
-		const releaseEditA = announceToolCall("edit-a", 0, "mutation", batchId, scope, announcer);
-		const releaseExec = announceToolCall("exec", 1, "other", batchId, scope, announcer);
-		const releaseEditB = announceToolCall("edit-b", 2, "mutation", batchId, scope, announcer);
+		const lock = getMutationLockScope(scope);
+		const releaseEditA = lock.announce({ id: "edit-a" }, 0, "mutation", batchId, announcer);
+		const releaseExec = lock.announce({ id: "exec" }, 1, "other", batchId, announcer);
+		const releaseEditB = lock.announce({ id: "edit-b" }, 2, "mutation", batchId, announcer);
 		try {
 			const events: string[] = [];
 			// 1. execute(bash) registers synthetic child "exec#1" at index 1 and waits for edit A (index 0).
@@ -2001,9 +2047,10 @@ describe("withFileMutationQueue emission-order deadlock regression", () => {
 		const announcer = "session-1";
 		const batchId = "batch-1";
 		retainMutationLockScope(scope);
-		const releaseEditA = announceToolCall("edit-a", 0, "mutation", batchId, scope, announcer);
-		const releaseExec = announceToolCall("exec", 1, "shell", batchId, scope, announcer);
-		const releaseEditB = announceToolCall("edit-b", 2, "mutation", batchId, scope, announcer);
+		const lock = getMutationLockScope(scope);
+		const releaseEditA = lock.announce({ id: "edit-a" }, 0, "mutation", batchId, announcer);
+		const releaseExec = lock.announce({ id: "exec" }, 1, "shell", batchId, announcer);
+		const releaseEditB = lock.announce({ id: "edit-b" }, 2, "mutation", batchId, announcer);
 		try {
 			const events: string[] = [];
 			// 1. edit B (index 2) enters BEFORE edit A (index 0) and BEFORE exec#1 registers.

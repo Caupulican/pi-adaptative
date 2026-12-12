@@ -1,6 +1,12 @@
+import { lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { ENV_AGENT_DIR, getAgentDir } from "../../config.ts";
 import { getWorkRunDir } from "../../utils/work-directory.ts";
+
+export function ensureCollaborationDirectory(directory: string, label: string): void {
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	if (lstatSync(directory).isSymbolicLink()) throw new Error(`Collaboration ${label} cannot be a symlink.`);
+}
 
 /** The `pi-collaboration` work run under the agent directory. Its lease is held by the coordinator only. */
 export const COLLABORATION_WORK_RUN = { category: "background", tenant: "pi-collaboration", runId: "state" } as const;

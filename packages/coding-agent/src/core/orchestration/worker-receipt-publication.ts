@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { readWireRecord } from "../../kernel/wire-record.ts";
+import { isSha256Hex } from "../util/value-guards.ts";
 import { selectedTaskAttempt } from "./attempt-ordering.ts";
 import type { ClaimReceipts } from "./claim-receipts.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "./contracts.ts";
@@ -74,35 +75,31 @@ function identifier(value: unknown): value is string {
 }
 
 function receiptId(origin: WorkerReceiptOrigin, attemptId: string, resultId: string): string {
-	return createHash("sha256")
-		.update(JSON.stringify([origin.sessionId, origin.sessionFile ?? null, origin.leafId, attemptId, resultId]))
-		.digest("hex");
+	return sha256Json([origin.sessionId, origin.sessionFile ?? null, origin.leafId, attemptId, resultId]);
 }
 
 export function decodeWorkerReceiptReview(value: unknown): WorkerReceiptReview | undefined {
 	const record = readWireRecord(value, REVIEW_KEYS);
-	return record &&
-		identifier(record.attemptId) &&
-		identifier(record.resultId) &&
-		typeof record.factsDigest === "string" &&
-		/^[a-f0-9]{64}$/.test(record.factsDigest)
+	return record && identifier(record.attemptId) && identifier(record.resultId) && isSha256Hex(record.factsDigest)
 		? { attemptId: record.attemptId, resultId: record.resultId, factsDigest: record.factsDigest }
 		: undefined;
 }
 
-export function decodeWorkerReceiptAcknowledgement(value: unknown): WorkerReceiptAcknowledgement | undefined {
+export function decodeWorkerReceiptAcknowledgement(
+	value: unknown,
+	error = "Invalid worker receipt acknowledgement.",
+): WorkerReceiptAcknowledgement {
 	const record = readWireRecord(value, ACK_KEYS);
 	if (
 		!record ||
 		!identifier(record.receiptId) ||
 		!identifier(record.resultId) ||
 		!identifier(record.parentEntryId) ||
-		typeof record.factsDigest !== "string" ||
-		!/^[a-f0-9]{64}$/.test(record.factsDigest) ||
+		!isSha256Hex(record.factsDigest) ||
 		(record.parentReviewEntryId !== undefined && !identifier(record.parentReviewEntryId)) ||
 		(record.verifierAttemptId !== undefined && !identifier(record.verifierAttemptId))
 	)
-		return undefined;
+		throw new DurableTaskRuntimeError(error);
 	return {
 		receiptId: record.receiptId,
 		resultId: record.resultId,
@@ -189,6 +186,16 @@ export function workerReceiptPublicationAllowed(
 	const current = selectedTaskAttempt(state, attempt.taskId)?.attemptId === attempt.attemptId;
 	const status = state.tasks[attempt.taskId]?.task.status;
 	return !current || (status !== "cancelled" && status !== "failed");
+}
+
+export function workerReceiptAcknowledgementFor(
+	state: TaskRuntimeProjection,
+	attempt: AttemptRuntimeState,
+	input: unknown,
+): WorkerReceiptAcknowledgement {
+	const acknowledgement = decodeWorkerReceiptAcknowledgement(input);
+	assertWorkerReceiptAcknowledgement(state, attempt, acknowledgement);
+	return acknowledgement;
 }
 
 export function assertWorkerReceiptAcknowledgement(

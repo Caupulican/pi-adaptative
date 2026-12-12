@@ -11,7 +11,9 @@ const MAX_FINDINGS = 12;
  * A claim blocker longer than 1000 characters is dropped whole, so a finding is kept well inside it. A longer path
  * puts its leading directories behind an elision and keeps the trailing components that fit, file name included.
  */
-const MAX_PATH_CHARS = 300;
+function quotedPath(file: string): string {
+	return quotedSpan(boundedText(file, 300, { path: true }));
+}
 
 export interface WorkerWriteSpanInput {
 	attemptId: string;
@@ -58,7 +60,7 @@ function uncertainPeerFinding(writer: PeerEvidence, peer: PeerEvidence): WorkerH
 		if (peer.files.has(file)) continue; // The exact-path finding already identifies both writers.
 		return hostFinding(
 			"mutation_uncertain",
-			`Worker ${peer.laneId} (agent ${peer.agentId}) ran an operation with unknown file effects in the same checkout as worker ${writer.laneId} (agent ${writer.agentId}). Their runs overlapped. Check ${quotedSpan(boundedText(file, MAX_PATH_CHARS, { path: true }))} and the writer's other tracked changes before accepting them.`,
+			`Worker ${peer.laneId} (agent ${peer.agentId}) ran an operation with unknown file effects in the same checkout as worker ${writer.laneId} (agent ${writer.agentId}). Their runs overlapped. Check ${quotedPath(file)} and the writer's other tracked changes before accepting them.`,
 		);
 	}
 	return undefined;
@@ -118,7 +120,7 @@ export class WorkerWriteOverlapTracker {
 				findings.push(
 					hostFinding(
 						"overlap",
-						`${quotedSpan(boundedText(file, MAX_PATH_CHARS, { path: true }))} was changed by both worker ${mine.laneId} (agent ${mine.agentId}) and worker ${other.laneId} (agent ${other.agentId}) while their runs overlapped, with no write reservation between them. Neither was blocked; compare both changes before accepting either.`,
+						`${quotedPath(file)} was changed by both worker ${mine.laneId} (agent ${mine.agentId}) and worker ${other.laneId} (agent ${other.agentId}) while their runs overlapped, with no write reservation between them. Neither was blocked; compare both changes before accepting either.`,
 					),
 				);
 			}

@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CONFIG_DIR_NAME } from "../../config.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { resourceDir } from "../agent-paths.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
@@ -36,16 +37,22 @@ function authoredProfile(profile: OrchestrationProfile): Omit<OrchestrationProfi
 	return authored;
 }
 
-function messageFrom(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 function serializeBoundedProfile(profile: Omit<OrchestrationProfile, "sourcePath">): string {
 	const serialized = `${JSON.stringify(profile, null, 2)}\n`;
 	if (Buffer.byteLength(serialized, "utf-8") > MAX_PROFILE_FILE_BYTES) {
 		throw new OrchestrationProfileError("Orchestration profile exceeds its byte limit.");
 	}
 	return serialized;
+}
+
+export function loadOwnerProfiles(options: {
+	agentDir: string;
+	cwd: string;
+	getSettingsManager(): { isProjectTrusted(): boolean };
+}): OrchestrationProfileLoadResult {
+	const { agentDir, cwd } = options;
+	const projectTrusted = options.getSettingsManager().isProjectTrusted();
+	return new OrchestrationProfileStore({ agentDir, cwd, projectTrusted }).load();
 }
 
 export class OrchestrationProfileStore {
@@ -87,51 +94,17 @@ export class OrchestrationProfileStore {
 		}
 		const profilesById = new Map(globalProfiles.map((profile) => [profile.profileId, profile]));
 		for (const profile of projectProfiles) profilesById.set(profile.profileId, profile);
-		let profiles = [...profilesById.values()].sort((left, right) => left.profileId.localeCompare(right.profileId));
-		let removed = true;
-		while (removed) {
-			removed = false;
-			const available = new Map(profiles.map((profile) => [profile.profileId, profile]));
-			profiles = profiles.filter((profile) => {
-				const invalidTarget = profile.dispatchProfileIds.find((profileId) => {
-					const target = available.get(profileId);
-					return !target || target.role === "orchestrator";
-				});
-				const verifier = profile.verificationProfileId ? available.get(profile.verificationProfileId) : undefined;
-				const invalidVerifier =
-					profile.verificationProfileId && verifier?.role !== "verifier"
-						? profile.verificationProfileId
-						: undefined;
-				const unauthorizedVerifier =
-					profile.role === "orchestrator"
-						? profile.dispatchProfileIds
-								.map((profileId) => available.get(profileId))
-								.find(
-									(target) =>
-										target?.verificationProfileId &&
-										!profile.dispatchProfileIds.includes(target.verificationProfileId),
-								)
-						: undefined;
-				if (!invalidTarget && !invalidVerifier && !unauthorizedVerifier) return true;
-				removed = true;
-				const message = invalidTarget
-					? `Dispatch target '${invalidTarget}' is missing or is another orchestrator.`
-					: invalidVerifier
-						? `Verifier target '${invalidVerifier}' is missing or is not a verifier.`
-						: `Dispatched profile '${unauthorizedVerifier?.profileId}' requires verifier '${unauthorizedVerifier?.verificationProfileId}', which this orchestrator does not authorize.`;
-				diagnostics.push({
-					scope: profile.sourcePath?.startsWith(this.directory("project")) ? "project" : "global",
-					path: profile.sourcePath ?? profile.profileId,
-					message,
-				});
-				return false;
+		const profiles = [...profilesById.values()].sort((left, right) => left.profileId.localeCompare(right.profileId));
+		const project = this.directory("project");
+		const registry = new OrchestrationProfileRegistry(profiles, (profile, message) => {
+			diagnostics.push({
+				scope: profile.sourcePath?.startsWith(project) ? "project" : "global",
+				path: profile.sourcePath ?? profile.profileId,
+				message,
 			});
-		}
-		return {
-			registry: new OrchestrationProfileRegistry(profiles),
-			profiles,
-			diagnostics,
-		};
+			profilesById.delete(profile.profileId);
+		});
+		return { registry, profiles: profiles.filter((profile) => profilesById.has(profile.profileId)), diagnostics };
 	}
 
 	save(
@@ -176,7 +149,7 @@ export class OrchestrationProfileStore {
 				.filter((entry) => entry.endsWith(".json"))
 				.sort((left, right) => left.localeCompare(right));
 		} catch (error) {
-			diagnostics.push({ scope, path: directory, message: messageFrom(error) });
+			diagnostics.push({ scope, path: directory, message: causeHeadline(error) });
 			return [];
 		}
 		const profilesById = new Map<string, OrchestrationProfile>();
@@ -194,7 +167,7 @@ export class OrchestrationProfileStore {
 				}
 				profilesById.set(profile.profileId, profile);
 			} catch (error) {
-				diagnostics.push({ scope, path: sourcePath, message: messageFrom(error) });
+				diagnostics.push({ scope, path: sourcePath, message: causeHeadline(error) });
 			}
 		}
 		return [...profilesById.values()];

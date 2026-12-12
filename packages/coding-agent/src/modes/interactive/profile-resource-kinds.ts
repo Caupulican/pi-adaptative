@@ -7,6 +7,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentSession } from "../../core/agent-session.ts";
+import { getExtensionDescription } from "../../core/extension-metadata.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { allToolNames } from "../../core/tools/index.ts";
 import { getAvailableThemesWithPaths } from "../../presentation/theme/theme.ts";
@@ -34,24 +35,6 @@ function frontmatterDescription(filePath: string): string | undefined {
 		const content = fs.readFileSync(filePath, "utf-8");
 		const { frontmatter } = parseFrontmatter<Record<string, unknown>>(content);
 		if (typeof frontmatter.description === "string") return frontmatter.description;
-	} catch {}
-	return undefined;
-}
-
-/** The description a package.json beside an extension declares, or nothing when it declares none. */
-function extensionDescription(filePath: string): string | undefined {
-	try {
-		let dir = filePath;
-		if (fs.existsSync(filePath) && !fs.statSync(filePath).isDirectory()) {
-			dir = path.dirname(filePath);
-		}
-		const pkgPath = path.join(dir, "package.json");
-		if (fs.existsSync(pkgPath)) {
-			const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
-			if (typeof pkg.description === "string") {
-				return pkg.description;
-			}
-		}
 	} catch {}
 	return undefined;
 }
@@ -134,7 +117,7 @@ export async function profileResourceKinds(session: AgentSession): Promise<Profi
 			kind: "extensions",
 			label: kinds.extensions,
 			items: allDiscoverableExtensions.map((extensionPath) => {
-				const description = extensionDescription(extensionPath);
+				const description = getExtensionDescription(extensionPath, "package");
 				return {
 					id: path.resolve(extensionPath),
 					label: getProfileExtensionDisplayLabel(extensionPath, description),

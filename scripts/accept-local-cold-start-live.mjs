@@ -1,29 +1,27 @@
 #!/usr/bin/env node
-import { mkdir, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { parseSingleModelFlag, startPiAcceptanceRpc } from "./lib/live-acceptance-rpc.mjs";
+import { repoRoot as root, runMain } from "./lib/cli-flags.mjs";
+import { parseSingleModelFlag, prepareAcceptanceDirs, runPiAcceptanceTurn } from "./lib/live-acceptance-rpc.mjs";
 import { acquireScriptWorkRun, removeScriptWorkRun } from "./lib/work-directory.mjs";
 import {
-	acceptanceAgentDir,
-	buildSingleOllamaModelsConfig,
+	DEFAULT_ACCEPTANCE_MODEL,
+	waitForOllamaModel,
 	defaultAcceptanceOllamaStore,
 	startLowImpactAcceptanceOllama,
-	writeScratchAgentConfig,
+	writeSingleOllamaConfig,
 } from "./lib/ollama-acceptance-runtime.mjs";
 
-const DEFAULT_MODEL = "ollama/qwen3:1.7b";
 const TIMEOUT_MS = Number(process.env.PI_ACCEPT_COLD_TIMEOUT_MS ?? 900_000);
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function usage() {
-	console.log(`Usage: node scripts/accept-local-cold-start-live.mjs [--model <ollama/model>] [--store <ollama-models-dir>] [--keep-session]\n\nStarts a fresh isolated low-impact Ollama serve on a random loopback port, unloads the requested model, then runs one real read-tool turn through pi RPC. The turn fails if a stream stall appears.\n\nDefault model: ${DEFAULT_MODEL}\nDefault store: PI_ACCEPT_OLLAMA_MODELS, else the pi-owned store when it contains the model, else ~/.ollama/models`);
+	console.log(`Usage: node scripts/accept-local-cold-start-live.mjs [--model <ollama/model>] [--store <ollama-models-dir>] [--keep-session]\n\nStarts a fresh isolated low-impact Ollama serve on a random loopback port, unloads the requested model, then runs one real read-tool turn through pi RPC. The turn fails if a stream stall appears.\n\nDefault model: ${DEFAULT_ACCEPTANCE_MODEL}\nDefault store: PI_ACCEPT_OLLAMA_MODELS, else the pi-owned store when it contains the model, else ~/.ollama/models`);
 }
 
 function parseArgs(argv) {
 	let explicitStoreDir;
 	let keepSession = false;
-	const modelRef = parseSingleModelFlag(argv, usage, DEFAULT_MODEL, (arg, index, args) => {
+	const modelRef = parseSingleModelFlag(argv, usage, DEFAULT_ACCEPTANCE_MODEL, (arg, index, args) => {
 		if (arg === "--store" && args[index + 1]) {
 			explicitStoreDir = args[++index];
 			return index;
@@ -39,23 +37,6 @@ function parseArgs(argv) {
 	return { modelRef, model, storeDir: explicitStoreDir ?? defaultAcceptanceOllamaStore(model), keepSession };
 }
 
-async function waitForOllama(baseUrl, model) {
-	for (let attempt = 0; attempt < 120; attempt++) {
-		try {
-			const response = await fetch(`${baseUrl}/api/tags`, { signal: AbortSignal.timeout(2_000) });
-			if (response.ok) {
-				const data = await response.json().catch(() => ({}));
-				const names = (data.models ?? []).map((entry) => entry.name).filter(Boolean);
-				if (names.includes(model)) return;
-				throw new Error(`${model} is not present in ${baseUrl}; installed models: ${names.join(", ") || "(none)"}`);
-			}
-		} catch (error) {
-			if (attempt === 119) throw error;
-		}
-		await new Promise((resolve) => setTimeout(resolve, 1_000));
-	}
-}
-
 async function unloadModel(baseUrl, model) {
 	await fetch(`${baseUrl}/api/generate`, {
 		method: "POST",
@@ -63,15 +44,6 @@ async function unloadModel(baseUrl, model) {
 		body: JSON.stringify({ model, prompt: "", stream: false, keep_alive: 0, options: { num_predict: 0 } }),
 		signal: AbortSignal.timeout(60_000),
 	}).catch(() => undefined);
-}
-
-// Must stay >= MODEL_CAPABILITY_MINIMAL_MIN_CONTEXT (8192) so pi exposes the `read` tool instead of
-// classifying the model as "chat" class; Ollama's low-impact serving runtime remains isolated separately.
-const COLD_START_CONTEXT_WINDOW = 8_192;
-
-async function hydrateAgentDir(agentDir, baseUrl, model) {
-	const modelsConfig = await buildSingleOllamaModelsConfig(baseUrl, model, COLD_START_CONTEXT_WINDOW);
-	await writeScratchAgentConfig(agentDir, modelsConfig, { ensureOllamaAuth: true });
 }
 
 function eventText(event) {
@@ -89,43 +61,18 @@ function isToolReadSuccess(event, marker) {
 }
 
 async function runPiTurn({ agentDir, sessionDir, model, markerPath, marker }) {
-	const rpc = startPiAcceptanceRpc({
-		root,
-		provider: "ollama",
-		model,
-		agentDir,
-		sessionDir,
-		timeoutMs: TIMEOUT_MS,
-	});
-	try {
-		const promptStartIndex = rpc.checkpoint();
-		rpc.send({
+	const events = await runPiAcceptanceTurn(
+		{ root, provider: "ollama", model, agentDir, sessionDir, timeoutMs: TIMEOUT_MS },
+		{
 			id: "cold-turn",
-			type: "prompt",
 			message: `Read the file ${markerPath} and tell me exactly what it contains.`,
-		});
-		const promptResponse = await rpc.waitForEvent(
-			(event) => event.id === "cold-turn" && event.type === "response" && event.command === "prompt",
-			"prompt preflight response",
-			60_000,
-			promptStartIndex,
-		);
-		if (!promptResponse.success) throw new Error(promptResponse.error || "prompt preflight failed");
-		await rpc.waitForEvent(
-			(event) => event.type === "agent_end" || isToolReadSuccess(event, marker),
-			"cold tool turn",
-			TIMEOUT_MS,
-			promptStartIndex,
-		);
-		let successfulRead = false;
-		for (let index = promptStartIndex; index < rpc.events.length; index++) {
-			const event = rpc.events[index];
-			if (eventText(event).includes("stream stalled")) throw new Error("Cold-start turn hit a stream stall");
-			if (isToolReadSuccess(event, marker)) successfulRead = true;
-		}
-		if (!successfulRead) throw new Error("Cold-start turn completed without a successful read tool result");
-	} finally {
-		await rpc.close();
+			description: "cold tool turn",
+			earlyEnd: (event) => isToolReadSuccess(event, marker),
+		},
+	);
+	if (events.some((event) => eventText(event).includes("stream stalled"))) throw new Error("Cold-start turn hit a stream stall");
+	if (!events.some((event) => isToolReadSuccess(event, marker))) {
+		throw new Error("Cold-start turn completed without a successful read tool result");
 	}
 }
 
@@ -134,21 +81,17 @@ async function main() {
 	const managed = await startLowImpactAcceptanceOllama({
 		model: args.model,
 		storeDir: args.storeDir,
-		agentDir: acceptanceAgentDir(),
 	});
 	const baseUrl = managed.baseUrl;
 	const workRun = acquireScriptWorkRun("acceptance", "local-cold-start");
 	const scratch = workRun.path;
-	const agentDir = path.join(scratch, "agent");
-	const sessionDir = path.join(scratch, "sessions");
 	const markerPath = path.join(scratch, "marker.txt");
 	const marker = `cold-ok-${Math.random().toString(36).slice(2, 10)}`;
 	try {
-		await mkdir(agentDir, { recursive: true });
-		await mkdir(sessionDir, { recursive: true });
-		await waitForOllama(baseUrl, args.model);
+		const { agentDir, sessionDir } = await prepareAcceptanceDirs(scratch);
+		await waitForOllamaModel(baseUrl, args.model, { attempts: 120, intervalMs: 1_000 });
 		await unloadModel(baseUrl, args.model);
-		await hydrateAgentDir(agentDir, baseUrl, args.model);
+		await writeSingleOllamaConfig(agentDir, baseUrl, args.model);
 		await writeFile(markerPath, marker, "utf8");
 		await runPiTurn({ agentDir, sessionDir, model: args.model, markerPath, marker });
 		console.log(`cold-start ok | ${args.modelRef} | store ${args.storeDir} | session ${args.keepSession ? sessionDir : "removed"}`);
@@ -160,7 +103,4 @@ async function main() {
 	}
 }
 
-main().catch((error) => {
-	console.error(error instanceof Error ? error.message : String(error));
-	process.exit(1);
-});
+runMain(main);

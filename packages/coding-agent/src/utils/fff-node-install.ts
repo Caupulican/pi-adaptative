@@ -9,6 +9,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { type ModuleRequire, nativeModuleRoots } from "./native-module-roots.ts";
 /**
  * Owns FFF platform selection, module loading, per-target install cooldown and the staged managed-package lifecycle.
  * npm/module access is an explicit port; all production bytes publish through the managed-install owner.
@@ -21,6 +22,7 @@ import { pathToFileURL } from "node:url";
 import chalk from "chalk";
 import { getAgentDir, getBinDir, getPackageDependencyVersion } from "../config.ts";
 import { hostTransitionsFile } from "../core/agent-paths.ts";
+import { KeyedSingleFlight } from "../core/models/runtime-operation-coordinator.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "./child-process.ts";
 import { publishHostFile, publishHostTree } from "./host-tree-publication.ts";
 import {
@@ -28,9 +30,7 @@ import {
 	isOfflineModeEnabled,
 } from "./managed-tool-policy.ts";
 
-type ModuleRequire = ((id: string) => unknown) & { resolve?: (id: string) => string };
-const moduleRequire = createRequire(import.meta.url);
-const executableDirRequire = createRequire(pathToFileURL(join(dirname(process.execPath), "package.json")).href);
+const moduleRoots = nativeModuleRoots(import.meta.url);
 export const FFF_NODE_VERSION = getPackageDependencyVersion("@ff-labs/fff-node");
 function fffManagedDir(): string {
 	return join(getBinDir(), "fff-node");
@@ -47,7 +47,7 @@ const FFF_PLATFORM_PACKAGES: Record<string, string> = {
 	"win32/x64": "@ff-labs/fff-bin-win32-x64",
 };
 
-const fffNodeInstallPromises = new Map<string, Promise<unknown | undefined>>();
+const fffInstalls = new KeyedSingleFlight<unknown>();
 
 function detectLinuxLibc(): "glibc" | "musl" {
 	let output = "";
@@ -189,7 +189,7 @@ export function loadFffNodeFromManagedInstall(managedToolsDirectory: string = ge
  * @param requires Override the resolution candidates, for tests (mirrors
  * fff-search-backend.ts's loadFffModule(requires?)). Whether this resolves
  * depends on the ambient environment -- @ff-labs/fff-node is a real npm
- * dependency (package.json), so moduleRequire succeeds wherever a normal
+ * dependency (package.json), so module resolution succeeds wherever a normal
  * `npm install`/`npm ci` provisioned it (e.g. CI) even though it fails on a
  * dev checkout that never ran that install here (this repo resolves fff-node
  * via the separate managed-dir path instead). A test asserting "nothing is
@@ -198,9 +198,7 @@ export function loadFffNodeFromManagedInstall(managedToolsDirectory: string = ge
 export function loadAvailableFffNodePackage(requires?: readonly ModuleRequire[]): unknown | undefined {
 	const candidates =
 		requires ??
-		[moduleRequire, executableDirRequire, createManagedFffRequire()].filter((candidate): candidate is ModuleRequire =>
-			Boolean(candidate),
-		);
+		[...moduleRoots, createManagedFffRequire()].filter((candidate): candidate is ModuleRequire => Boolean(candidate));
 	for (const requireFff of candidates) {
 		const loaded = loadFffNodeWith(requireFff);
 		if (loaded) return loaded;
@@ -326,7 +324,13 @@ function isFffInstallCoolingDown(targetKey: string): boolean {
 }
 
 /** Records a genuine install failure and stamps when it happened, so the cooldown above has a start time to measure from. */
-function recordFffInstallFailure(reason: string, targetKey: string): void {
+function recordFffInstallFailure(
+	reason: string,
+	targetKey: string,
+	silent: boolean,
+	prefix = "Failed to install FFF native search: ",
+): undefined {
+	if (!silent) console.log(chalk.yellow(prefix + reason));
 	lastFffInstallOutcome = { status: "install-failed", reason };
 	fffInstallFailures.delete(targetKey);
 	fffInstallFailures.set(targetKey, Date.now());
@@ -374,11 +378,10 @@ async function installManagedFffNodePackage(
 	platformPackage: string,
 	silent: boolean,
 	io: FffManagedInstallIo,
-	agentDir: string,
-	managedDirectory: string,
+	{ agentDir, managedDirectory }: { agentDir: string; managedDirectory: string },
+	targetKey: string,
 ): Promise<unknown | undefined> {
 	let stagingDir: string | undefined;
-	const targetKey = `${agentDir}\0${managedDirectory}`;
 	try {
 		const npmDir = join(agentDir, "npm");
 		mkdirSync(npmDir, { recursive: true });
@@ -408,30 +411,20 @@ async function installManagedFffNodePackage(
 		const result = await io.runNpmInstall(args, stagingDir);
 		if (result.code !== 0) {
 			const reason = result.stderr.trim() || `npm exited with code ${result.code}`;
-			if (!silent) {
-				console.log(chalk.yellow(`Failed to install FFF native search: ${reason}`));
-			}
-			recordFffInstallFailure(reason, targetKey);
-			return undefined;
+			return recordFffInstallFailure(reason, targetKey, silent);
 		}
 		stageFfiRsNativeBindings(stagingDir);
 		const publication = publishHostTree(stagingDir, managedDirectory, hostTransitionsFile(agentDir), npmDir);
 		if (publication.status === "failed" || !publication.attributed) {
 			const reason =
 				publication.status === "failed" ? publication.reason : "Publication provenance was unavailable.";
-			if (!silent) console.log(chalk.yellow(`Failed to publish managed FFF package: ${reason}`));
-			recordFffInstallFailure(reason, targetKey);
-			return undefined;
+			return recordFffInstallFailure(reason, targetKey, silent, "Failed to publish managed FFF package: ");
 		}
 		lastFffLoadError = undefined;
 		const loaded = io.loadManagedPackage(managedDirectory);
 		if (!loaded) {
 			const reason = `Managed FFF install completed but @ff-labs/fff-node could not be loaded${lastFffLoadError ? `: ${lastFffLoadError}` : "."}`;
-			if (!silent) {
-				console.log(chalk.yellow(reason));
-			}
-			recordFffInstallFailure(reason, targetKey);
-			return undefined;
+			return recordFffInstallFailure(reason, targetKey, silent, "");
 		}
 		lastFffInstallOutcome = { status: "installed" };
 		fffInstallFailures.delete(targetKey);
@@ -441,11 +434,7 @@ async function installManagedFffNodePackage(
 		// crash the caller: fall back like any other install failure, but keep
 		// the reason observable.
 		const reason = error instanceof Error ? error.message : String(error);
-		if (!silent) {
-			console.log(chalk.yellow(`Failed to install FFF native search: ${reason}`));
-		}
-		recordFffInstallFailure(reason, targetKey);
-		return undefined;
+		return recordFffInstallFailure(reason, targetKey, silent);
 	} finally {
 		if (stagingDir && existsSync(stagingDir)) {
 			try {
@@ -518,18 +507,7 @@ export async function ensureFffNodePackage(
 		return undefined;
 	}
 
-	let installPromise = fffNodeInstallPromises.get(targetKey);
-	if (!installPromise) {
-		installPromise = installManagedFffNodePackage(
-			platformPackage,
-			silent,
-			installIo,
-			installTarget.agentDir,
-			installTarget.managedDirectory,
-		).finally(() => {
-			if (fffNodeInstallPromises.get(targetKey) === installPromise) fffNodeInstallPromises.delete(targetKey);
-		});
-		fffNodeInstallPromises.set(targetKey, installPromise);
-	}
-	return installPromise;
+	return fffInstalls.run(targetKey, () =>
+		installManagedFffNodePackage(platformPackage, silent, installIo, installTarget, targetKey),
+	);
 }

@@ -1,10 +1,9 @@
 /** Reserves aggregate fan-out headroom against the ordinary worker and fleet admission facts. */
 import type { LocalRoomInput } from "../fleet/fleet-scheduler.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { isCurrentVerificationSubject } from "../orchestration/verification-identity.ts";
 import type { WorkerDelegationRequest, WorkerFanoutAdmissionMember } from "./worker-delegation-request.ts";
 import type { WorkerAdmission } from "./worker-fit-route.ts";
-import { pendingVerifierSubjectTaskIds } from "./worker-fleet-limits.ts";
+import { pendingVerifierSlots } from "./worker-fleet-limits.ts";
 
 type Admitted = Extract<WorkerAdmission, { ok: true }>;
 
@@ -29,28 +28,23 @@ export function workerBatchHeadroom(
 		freeQueueSlots: number;
 	},
 ): string | undefined {
-	const pending = pendingVerifierSubjectTaskIds(port.snapshot);
 	const ready: LocalRoomInput[] = [];
-	let firstRequest: WorkerDelegationRequest | undefined;
+	const admitted: WorkerDelegationRequest[] = [];
 	let verifierSlots = 0;
-	let starts = 0;
 	for (const { request, dependencyGated } of members) {
 		if (port.willReplay(request)) continue;
-		if (isCurrentVerificationSubject(port.snapshot, request.verificationOfTaskId, request.verificationOfAttemptId))
-			pending.delete(request.verificationOfTaskId!);
 		const admission = port.resolve(request);
 		if (!admission.ok) continue;
-		starts++;
-		const verified = admission.verifierShipment ? 1 : 0;
-		verifierSlots += verified;
-		firstRequest ??= request;
+		admitted.push(request);
+		if (admission.verifierShipment) verifierSlots++;
 		if (dependencyGated || request.taskContext?.dependsOnTaskIds.length || !port.canStartNow(admission)) continue;
 		ready.push(workerFleetRoomInput(admission, port.objectiveOf(request)));
 	}
 	// Model-facing fan-out is one session-root command; all members share its admitting parent.
-	if (!firstRequest) return undefined;
-	const refusal = port.identitySkipReason(firstRequest, starts + verifierSlots + pending.size);
+	if (!admitted.length) return undefined;
+	const slots = admitted.length + verifierSlots + pendingVerifierSlots(port.snapshot, admitted);
+	const refusal = port.identitySkipReason(admitted[0]!, slots);
 	if (refusal) return refusal;
-	const queueSlots = starts - port.directStarts(ready) + verifierSlots + pending.size;
+	const queueSlots = slots - port.directStarts(ready);
 	return queueSlots > port.freeQueueSlots ? "worker_dispatch_queue_full" : undefined;
 }

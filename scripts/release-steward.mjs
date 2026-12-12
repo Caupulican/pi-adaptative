@@ -36,7 +36,7 @@ import {
 	validateNotes,
 	verifiedBreakingEvidence,
 } from "./release-steward-rules.mjs";
-import { releaseCandidateSubjects } from "./release-staging.mjs";
+import { matchesReleaseCandidateSubject, releaseCandidateSubjects } from "./release-staging.mjs";
 
 const NOTES_MARKER = "<!-- release-steward:summary -->";
 const MODEL_TIMEOUT_MS = 60_000;
@@ -365,7 +365,7 @@ function tagFacts(repo, tag) {
 		packageVersion: read(() => JSON.parse(git("show", `${tag}:packages/ai/package.json`)).version),
 		subjectMatches: read(() => {
 			const subject = git("log", "-1", "--format=%s", commit).trim();
-			return subject === `Release v${version}` || subject === `Repair release v${version}`;
+			return matchesReleaseCandidateSubject(subject, version);
 		}),
 		onMain: read(() => {
 			git("merge-base", "--is-ancestor", commit, "origin/main");

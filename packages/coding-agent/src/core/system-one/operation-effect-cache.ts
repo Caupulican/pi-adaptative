@@ -7,7 +7,7 @@
  * asked fresh whenever a cached reading shows an effect.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	OPERATION_EFFECT_IDS,
 	OPERATION_EFFECT_PROGRAM,
@@ -16,15 +16,11 @@ import {
 	type OperationJudgmentIdentity,
 } from "./operation-classifier.ts";
 
-const EFFECT_QUESTIONS_DIGEST = createHash("sha256")
-	.update(
-		JSON.stringify(
-			OPERATION_EFFECT_PROGRAM.decisions.filter((decision) =>
-				(OPERATION_EFFECT_IDS as readonly string[]).includes(decision.id),
-			),
-		),
-	)
-	.digest("hex");
+const EFFECT_QUESTIONS_DIGEST = sha256Json(
+	OPERATION_EFFECT_PROGRAM.decisions.filter((decision) =>
+		(OPERATION_EFFECT_IDS as readonly string[]).includes(decision.id),
+	),
+);
 
 export const OPERATION_EFFECT_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_ENTRIES = 1024;
@@ -35,17 +31,12 @@ export function operationEffectKey(input: {
 	readonly operation: string;
 	readonly identity: OperationJudgmentIdentity;
 }): string {
-	return createHash("sha256")
-		.update(JSON.stringify([EFFECT_QUESTIONS_DIGEST, input.model, input.toolName, input.operation, input.identity]))
-		.digest("hex");
+	return sha256Json([EFFECT_QUESTIONS_DIGEST, input.model, input.toolName, input.operation, input.identity]);
 }
 
 /** A short, non-reversible name for an operation identity, for the ledger (the command is never stored). */
 export function operationIdentityHash(identity: OperationJudgmentIdentity, operation: string): string {
-	return createHash("sha256")
-		.update(JSON.stringify([operation, identity]))
-		.digest("hex")
-		.slice(0, 16);
+	return sha256Json([operation, identity]).slice(0, 16);
 }
 
 /** The durable side: the decision ledger's `operation_effects` table. */

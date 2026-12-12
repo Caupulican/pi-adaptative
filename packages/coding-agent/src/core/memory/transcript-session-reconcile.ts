@@ -47,6 +47,7 @@ export async function reconcileAllSessions(
 	await host.reconcileHeldSessions(visited, epoch);
 }
 
+/** Probe recovered leaves absent from a listing, including sessions skipped, deleted or beyond the listing limit. */
 export async function reconcileHeldSessionsOf(
 	host: Pick<CoordinatorHost, "run" | "holds" | "live" | "reconcileSession">,
 	visited: ReadonlySet<string>,
@@ -66,6 +67,7 @@ export async function reconcileHeldSessionsOf(
 	}
 }
 
+/** Project the final read cause once. Only enumeration that adopts a leaf's budget releases its hold. */
 export async function reconcileSessionOf(
 	host: Pick<CoordinatorHost, "reconcileSessionRead" | "run" | "live" | "holds">,
 	sessionId: string,
@@ -87,6 +89,10 @@ export async function reconcileSessionOf(
 	}
 }
 
+/**
+ * All verification and enumeration pages must match the probe's lineage stamp. A moved lineage leaves
+ * revocation due. Recursive reads return any unanswered cause to the original caller for projection.
+ */
 export async function reconcileSessionReadOf(
 	host: Pick<
 		CoordinatorHost,
@@ -210,6 +216,7 @@ export async function dropOrphanedRecordsOf(
 	return dropped !== false;
 }
 
+/** Restart at the live cursor since skipped groups may differ on the new lineage. */
 export function restartDiscoveryOf(
 	host: Pick<CoordinatorHost, "cursors" | "sessions">,
 	sessionId: string,

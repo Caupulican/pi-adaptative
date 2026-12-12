@@ -4,30 +4,33 @@
  * Implements S1A-070..S1A-081, S1A-140, S1A-141, JEV-009..JEV-016.
  */
 
-import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readBoundedFileSync } from "../../kernel/storage/bounded-file.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
 import { EXPERT_ROUTING_SCHEMA_VERSION, type WorkerCapabilityRequest } from "../expert-routing/contracts.ts";
 import type { ExpertSelectionService } from "../expert-routing/service.ts";
 import type { AdaptationProjection } from "../operator-projection/types.ts";
+import { MAX_WORKER_ARTIFACT_HASH_BYTES } from "../orchestration/worker-result-adapter.ts";
 import type { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
 import type { CapabilityCatalog } from "./capability-catalog.ts";
 import {
 	CAPABILITY_KIND_SUPPORT,
 	type CapabilityKindSupport,
-	isCapabilityKindSupported,
 	replanToSupportedKind,
 	supportedCapabilityKinds,
 } from "./capability-kind-support.ts";
 import {
+	artifactLoadProofSource,
 	capabilityArtifactPath,
 	compileCapabilityProofObligations,
 	compileNodeProofCommand,
 } from "./capability-proof-obligations.ts";
 import type { CapabilityProofRunnerPort } from "./capability-proof-runner.ts";
 import { type CapabilityNeed, CapabilityResolver } from "./capability-resolution.ts";
+import type { RuntimeAdaptationCoordinator } from "./runtime-adaptation-coordinator.ts";
 import type {
 	CapabilityGap,
 	CapabilityKind,
@@ -56,58 +59,11 @@ export interface CandidateVerificationResult {
 }
 
 export interface CapabilityActivator {
-	activate(candidate: CandidateArtifact, spec: CapabilitySpec): Promise<{ active: boolean; projection: unknown }>;
-}
-
-/**
- * The ephemeral-script activation smoke: load the artifact and invoke its entry point once.
- * Activation means the capability ran, so the smoke calls it rather than merely importing it.
- */
-export function activationSmokeSource(scriptPath: string): string {
-	return [
-		"const { pathToFileURL } = require('node:url');",
-		`const href = pathToFileURL(${JSON.stringify(scriptPath)}).href;`,
-		"import(href).then(async (loaded) => {",
-		"  const entry = loaded.default ?? loaded.run;",
-		"  if (typeof entry !== 'function') {",
-		"    console.error('capability entry point is not callable');",
-		"    process.exit(1);",
-		"  }",
-		"  await entry({});",
-		"}, (error) => {",
-		"  console.error('capability failed to load: ' + (error && error.message));",
-		"  process.exit(1);",
-		"}).catch((error) => {",
-		"  console.error('capability invocation failed: ' + (error && error.message));",
-		"  process.exit(1);",
-		"});",
-	].join("\n");
-}
-
-/** The capability kind a semantic adaptation-class choice selects. */
-export function capabilityKindForLevel(level: string): CapabilityKind {
-	switch (level) {
-		case "compose":
-		case "composition":
-			return "composition";
-		case "ephemeral_script":
-			return "ephemeral_script";
-		case "toolkit_script":
-			return "toolkit_script";
-		case "extension_or_tool":
-		case "extension":
-			return "extension";
-		case "tool":
-			return "tool";
-		case "skill":
-			return "skill";
-		case "runtime_patch":
-			return "runtime_patch";
-		case "provider_adapter":
-			return "provider_adapter";
-		default:
-			return "integration";
-	}
+	activate(
+		candidate: CandidateArtifact,
+		spec: CapabilitySpec,
+		signal?: AbortSignal,
+	): Promise<{ active: boolean; projection: unknown }>;
 }
 
 export class UnsupportedCapabilityKindError extends Error {
@@ -129,7 +85,6 @@ export function resolveActivatableKind(
 	requestedKind: CapabilityKind,
 	matrix: Readonly<Record<CapabilityKind, CapabilityKindSupport>>,
 ): CapabilityKind {
-	if (isCapabilityKindSupported(requestedKind, matrix)) return requestedKind;
 	const replanned = replanToSupportedKind(requestedKind, matrix);
 	if (!replanned) {
 		throw new UnsupportedCapabilityKindError(
@@ -148,17 +103,12 @@ export function resolveActivatableKind(
  * slash before a Windows drive letter, so a string strip yields a path that exists nowhere.
  */
 export function computeArtifactDiskDigest(artifactUri: string): string | null {
-	let filePath: string;
 	try {
-		filePath = artifactUri.startsWith("file:") ? fileURLToPath(artifactUri) : artifactUri;
+		const filePath = artifactUri.startsWith("file:") ? fileURLToPath(artifactUri) : artifactUri;
+		return sha256Hex(readBoundedFileSync(filePath, MAX_WORKER_ARTIFACT_HASH_BYTES, "Capability artifact"));
 	} catch {
 		return null;
 	}
-	if (existsSync(filePath)) {
-		const bytes = readFileSync(filePath);
-		return createHash("sha256").update(bytes).digest("hex");
-	}
-	return null;
 }
 
 export interface ResolveOrBuildInput {
@@ -187,25 +137,7 @@ export interface AdaptiveCapabilityControllerDeps {
 	};
 	readonly activators?: Partial<Record<CapabilityKind, CapabilityActivator>>;
 	readonly activator?: CapabilityActivator;
-	readonly runtimeAdaptation?: {
-		executeRuntimeModification(input: {
-			objectiveId: string;
-			taskId: string;
-			spec: CapabilitySpec;
-			diff: string;
-			evidenceRevision?: number;
-			signal?: AbortSignal;
-		}): Promise<{ success: boolean; rolledBack: boolean; restartRequired: boolean }>;
-	};
-	readonly extensionRunner?: {
-		reload?(path?: string): Promise<void> | void;
-	};
-	readonly skillVault?: {
-		load?(skillName: string, mode?: string, refresh?: boolean): Promise<{ ok: boolean }> | { ok: boolean };
-	};
-	readonly scriptRegistry?: {
-		register?(script: unknown): void;
-	};
+	readonly runtimeAdaptation: RuntimeAdaptationCoordinator;
 	/** Bounded execution owner for the ephemeral-script activation smoke (ACT-007). */
 	readonly proofRunner?: CapabilityProofRunnerPort;
 	/** Session working directory the activation smoke runs in. */
@@ -245,12 +177,8 @@ export class AdaptiveCapabilityController {
 	private readonly mechanicalVerifier?: AdaptiveCapabilityControllerDeps["mechanicalVerifier"];
 	private readonly activator?: CapabilityActivator;
 	private readonly activators = new Map<CapabilityKind, CapabilityActivator>();
-	private readonly runtimeAdaptation?: AdaptiveCapabilityControllerDeps["runtimeAdaptation"];
 	/** The capability kinds this runtime can actually activate (ACT-001). */
 	readonly kindSupport: Readonly<Record<CapabilityKind, CapabilityKindSupport>>;
-	private readonly gaps = new Map<string, CapabilityGap>();
-	private readonly records = new Map<string, CapabilityRecord>();
-
 	constructor(deps: AdaptiveCapabilityControllerDeps) {
 		this.deps = deps;
 		this.adaptationSink = deps.onAdaptation;
@@ -261,7 +189,6 @@ export class AdaptiveCapabilityController {
 		this.builder = deps.builder;
 		this.mechanicalVerifier = deps.mechanicalVerifier;
 		this.activator = deps.activator;
-		this.runtimeAdaptation = deps.runtimeAdaptation;
 		this.kindSupport = deps.kindSupport ?? CAPABILITY_KIND_SUPPORT;
 
 		this.registerDefaultActivators();
@@ -278,25 +205,23 @@ export class AdaptiveCapabilityController {
 	 * closed at the "no activator registered" check rather than returning a metadata projection.
 	 */
 	private registerDefaultActivators(): void {
+		// The approval may have waited on steering. Recheck the file immediately before the host loads it.
+		const verifiedPath = (candidate: CandidateArtifact) => {
+			if (
+				!candidate.artifactUri ||
+				!candidate.digest ||
+				computeArtifactDiskDigest(candidate.artifactUri) !== candidate.digest
+			) {
+				throw new Error("Activation requires the approved artifact on disk (ACT-007, ACT-009)");
+			}
+			return fileURLToPath(candidate.artifactUri);
+		};
 		this.activators.set("ephemeral_script", {
-			activate: async (candidate, spec) => {
+			activate: async (candidate, spec, signal) => {
 				const code = candidate.code ?? "";
 				if (!code || code.trim().length === 0) {
 					throw new Error("Empty code for ephemeral script (ERC-030)");
 				}
-				if (!candidate.artifactUri) {
-					throw new Error("Ephemeral script activation requires an artifact on disk (ACT-007)");
-				}
-				const diskDigest = computeArtifactDiskDigest(candidate.artifactUri);
-				if (!diskDigest) {
-					throw new Error(`Ephemeral script artifact ${candidate.artifactUri} has no bytes on disk (ACT-007)`);
-				}
-				if (candidate.digest && diskDigest !== candidate.digest) {
-					throw new Error(
-						`Ephemeral script digest mismatch: expected ${candidate.digest}, got ${diskDigest} on disk (ERC-030)`,
-					);
-				}
-
 				// ACT-007: the smoke is an actual bounded execution of the artifact. A syntax check and a
 				// digest say the bytes are well-formed, not that the capability runs.
 				const proofRunner = this.deps.proofRunner;
@@ -305,12 +230,13 @@ export class AdaptiveCapabilityController {
 						"Ephemeral script activation requires the capability proof runner for its execution smoke (ACT-007)",
 					);
 				}
-				const scriptPath = fileURLToPath(candidate.artifactUri);
+				const scriptPath = verifiedPath(candidate);
 				const smoke = await proofRunner.runProof({
 					proofId: `${spec.capability_id}:activation_smoke`,
 					kind: "task_specific_test",
-					command: compileNodeProofCommand(activationSmokeSource(scriptPath)),
+					command: compileNodeProofCommand(artifactLoadProofSource(scriptPath, "invoke")),
 					cwd: this.deps.cwd ?? dirname(scriptPath),
+					signal,
 				});
 				if (smoke.status !== "passed") {
 					throw new Error(
@@ -339,14 +265,11 @@ export class AdaptiveCapabilityController {
 
 		this.activators.set("extension", {
 			activate: async (candidate, spec) => {
-				if (!candidate.artifactUri) {
-					throw new Error("Extension activation requires an artifact on disk (ACT-009)");
-				}
 				const extensions = this.deps.extensionRuntime;
 				if (!extensions) {
 					throw new Error("Extension activation requires the live extension runtime (ACT-009)");
 				}
-				const extensionPath = fileURLToPath(candidate.artifactUri);
+				const extensionPath = verifiedPath(candidate);
 
 				// ACT-009: the real owner loads it, and the live registry is queried afterwards. A reload
 				// that raises, or a registry that does not contain the extension, is not activation.
@@ -374,61 +297,6 @@ export class AdaptiveCapabilityController {
 				};
 			},
 		});
-
-		this.activators.set("runtime_patch", {
-			activate: async (candidate, spec) => {
-				if (!this.runtimeAdaptation) {
-					throw new Error("RuntimeAdaptationCoordinator is required for runtime_patch activation (ERC-036)");
-				}
-				if (typeof (this.runtimeAdaptation as any).executeRuntimeModification === "function") {
-					const res = await (this.runtimeAdaptation as any).executeRuntimeModification({
-						objectiveId: spec.capability_id,
-						taskId: `task-${spec.capability_id}`,
-						spec,
-						diff: candidate.diff ?? candidate.code ?? "",
-					});
-					if (!res.success || res.rolledBack) {
-						throw new Error(
-							`Runtime patch modification failed or was rolled back for '${spec.capability_id}' (ERC-036)`,
-						);
-					}
-					return {
-						active: res.success,
-						projection: {
-							operationId: res.transactionId ?? `op-patch-${spec.capability_id}`,
-							runtimeModified: res.success,
-							restartRequired: res.restartRequired,
-							rolledBack: res.rolledBack,
-							lookupResult: "runtime_adaptation_committed",
-							// ACT-016: the evidence is the coordinator's own transaction, not a constant.
-							smokeEvidence: `runtime_adaptation:${res.transactionId ?? spec.capability_id}:applied`,
-							digest: candidate.digest,
-							activatedAt: new Date().toISOString(),
-						},
-					};
-				}
-				if (typeof (this.runtimeAdaptation as any).stagePatch === "function") {
-					const staged = await (this.runtimeAdaptation as any).stagePatch(candidate, spec);
-					if (typeof (this.runtimeAdaptation as any).commitPatch === "function") {
-						await (this.runtimeAdaptation as any).commitPatch(staged.patchId);
-					}
-					return {
-						active: Boolean(staged.applied && !staged.rolledBack),
-						projection: {
-							operationId: staged.patchId ?? `op-patch-${spec.capability_id}`,
-							runtimeModified: Boolean(staged.applied && !staged.rolledBack),
-							restartRequired: false,
-							rolledBack: Boolean(staged.rolledBack),
-							lookupResult: "runtime_adaptation_committed",
-							smokeEvidence: `runtime_adaptation:${staged.patchId ?? spec.capability_id}:committed`,
-							digest: candidate.digest,
-							activatedAt: new Date().toISOString(),
-						},
-					};
-				}
-				throw new Error("RuntimeAdaptationCoordinator is required for runtime_patch activation (ERC-036)");
-			},
-		});
 	}
 
 	async resolveOrBuild(input: ResolveOrBuildInput): Promise<EstablishedCapability> {
@@ -445,21 +313,18 @@ export class AdaptiveCapabilityController {
 			throw new Error("Adaptive capability resolution aborted.");
 		}
 
-		const evidenceRevision = input.evidenceRevision ?? 1;
+		const scope = {
+			objectiveId: input.objectiveId,
+			taskId: input.taskId,
+			evidenceRevision: input.evidenceRevision ?? 1,
+			signal: input.signal,
+		};
 
 		// 1. Wide catalog resolution
-		const wide = await this.resolver.rankWide(input.need, {
-			objectiveId: input.objectiveId,
-			taskId: input.taskId,
-			signal: input.signal,
-		});
+		const wide = await this.resolver.rankWide(input.need, scope);
 
 		// 2. Deep shortlist rerank / absolute fit
-		const deep = await this.resolver.rerankDeep(input.need, wide, {
-			objectiveId: input.objectiveId,
-			taskId: input.taskId,
-			signal: input.signal,
-		});
+		const deep = await this.resolver.rerankDeep(input.need, wide, scope);
 
 		if (deep.establishedCapability) {
 			return deep.establishedCapability;
@@ -482,53 +347,28 @@ export class AdaptiveCapabilityController {
 			})),
 		};
 
-		this.gaps.set(gapId, gap);
+		const lineageCerts: string[] = [wide.certificateId, deep.certificateId];
 
-		const lineageCerts: string[] = [];
-
-		const gapCert = await this.steering.requireCertificate("JEV-009", gap, {
-			objectiveId: input.objectiveId,
-			taskId: input.taskId,
-			evidenceRevision,
-			signal: input.signal,
-		});
+		const gapCert = await this.steering.requireCertificate("JEV-009", gap, scope);
 		lineageCerts.push(gapCert.certificate_id);
 
 		// 4. Choose smallest adequate adaptation class: JEV-010 (S1A-072)
-		const synthesisCert = await this.steering.requireCertificate(
-			"JEV-010",
-			{
-				gap,
-				// ACT-004: the choice set contains only kinds this runtime can actually activate, so a
-				// semantic selection can never land on an unsupported one.
-				suggestedLevels: supportedCapabilityKinds(this.kindSupport),
-			},
-			{
-				objectiveId: input.objectiveId,
-				taskId: input.taskId,
-				evidenceRevision,
-				signal: input.signal,
-			},
-		);
+		const suggestedLevels = input.need.kind
+			? [resolveActivatableKind(input.need.kind, this.kindSupport)]
+			: supportedCapabilityKinds(this.kindSupport);
+		const synthesisCert = await this.steering.requireCertificate("JEV-010", { gap, suggestedLevels }, scope);
 		lineageCerts.push(synthesisCert.certificate_id);
+		const choice = (synthesisCert.answers.adaptation_class as { choice?: unknown })?.choice;
+		const kind = suggestedLevels.find((level) => level === choice);
+		if (!kind) throw new Error("JEV-010 did not choose an available capability kind (ACT-005)");
 
-		const chosenLevelStr =
-			input.need.kind ??
-			(synthesisCert.answers.adaptation_class as { choice?: string })?.choice ??
-			"ephemeral_script";
-		const requestedKind = capabilityKindForLevel(chosenLevelStr);
-
-		// ACT-005: a stale spec or an explicit need naming an unsupported kind is replanned onto the
-		// lowest adequate supported kind, or blocked. It is never activated as requested.
-		const kind = resolveActivatableKind(requestedKind, this.kindSupport);
-
-		const capabilityId = `cap_${kind}_${Date.now()}`;
+		const capabilityId = `cap_${kind}_${randomUUID()}`;
 		// The builder is what a capability is built by, so its absence is still reported first
 		// (PH-060, PH-061); the spec below already depends on where that builder will write.
 		if (!this.builder) {
 			throw new Error("Capability synthesis requires a configured builder (PH-061)");
 		}
-		// The proof obligations must name the exact file the builder's worker is told to write.
+		// Proofs target the file the host publishes from the worker's verified bytes.
 		// Without a configured agent-owned root there is no such path, so synthesis fails rather
 		// than falling back to the project worktree.
 		const artifactRoot = this.deps.capabilityArtifactRoot;
@@ -553,17 +393,12 @@ export class AdaptiveCapabilityController {
 			// Real, runnable obligations against the artifact the builder will write. A placeholder
 			// test identifier here can only ever be asserted downstream, never executed.
 			proof: compileCapabilityProofObligations(kind, capabilityArtifactPath(artifactRoot, capabilityId)),
-			activation: { method: "dynamic_load" },
-			rollback: { method: "unload_and_discard" },
+			activation: { method: kind === "runtime_patch" ? "runtime_adaptation_patch" : "dynamic_load" },
+			rollback: { method: kind === "runtime_patch" ? "restore_snapshot" : "unload_and_discard" },
 		};
 
 		// JEV-011: CapabilitySpec completeness
-		const specCert = await this.steering.requireCertificate("JEV-011", spec, {
-			objectiveId: input.objectiveId,
-			taskId: input.taskId,
-			evidenceRevision,
-			signal: input.signal,
-		});
+		const specCert = await this.steering.requireCertificate("JEV-011", spec, scope);
 		lineageCerts.push(specCert.certificate_id);
 
 		// PH-066: JEV-012 capability synthesis plan validation
@@ -578,12 +413,7 @@ export class AdaptiveCapabilityController {
 					purpose: spec.purpose,
 				},
 			},
-			{
-				objectiveId: input.objectiveId,
-				taskId: input.taskId,
-				evidenceRevision,
-				signal: input.signal,
-			},
+			scope,
 		);
 		lineageCerts.push(planCert.certificate_id);
 
@@ -595,148 +425,38 @@ export class AdaptiveCapabilityController {
 				"Capability synthesis requires an expert selection service so the builder's model binding is the actual H-MoE binding (RCG-018)",
 			);
 		}
-		let expertBinding: unknown;
-		{
-			const workerCapRequest: WorkerCapabilityRequest = {
-				schema_version: EXPERT_ROUTING_SCHEMA_VERSION,
-				request_id: `cap-build-${spec.capability_id}-${Date.now()}`,
-				objective_id: input.objectiveId,
-				task_id: input.taskId,
-				work_class: "implement",
-				worker_role: "capability_engineer",
-				consequence: "medium",
-				required_capabilities: [spec.kind],
-			};
-			const selection = await this.experts.select(workerCapRequest, { signal: input.signal });
-			expertBinding = (selection as any)?.bindings?.[0] ?? (selection as any)?.primary ?? selection;
+		const workerCapRequest: WorkerCapabilityRequest = {
+			schema_version: EXPERT_ROUTING_SCHEMA_VERSION,
+			request_id: `cap-build-${spec.capability_id}-${Date.now()}`,
+			objective_id: input.objectiveId,
+			task_id: input.taskId,
+			work_class: "implement",
+			worker_role: "capability_engineer",
+			consequence: "medium",
+			required_capabilities: [spec.kind],
+		};
+		const selection = await this.experts.select(workerCapRequest, { signal: input.signal });
+		let candidate: CandidateArtifact;
+		try {
+			input.signal?.throwIfAborted();
+			this.reportAdaptation(capabilityId, "building");
+			candidate = await this.builder.build(spec, input.signal, selection.primary);
+		} finally {
+			this.experts.release(selection);
 		}
-		this.reportAdaptation(capabilityId, "building");
-		const candidate = await this.builder.build(spec, input.signal, expertBinding);
-		if (!candidate?.digest) {
-			throw new Error("Builder produced an invalid candidate artifact without a digest");
-		}
-
-		// 6. Deterministic candidate checks (PH-063: mechanical verifier mandatory)
-		if (!this.mechanicalVerifier) {
-			throw new Error("Capability synthesis requires a mechanical verifier (PH-063)");
-		}
+		input.signal?.throwIfAborted();
+		if (!this.mechanicalVerifier) throw new Error("Capability synthesis requires a mechanical verifier (PH-063)");
 		this.reportAdaptation(capabilityId, "verifying");
-		const verification = await this.mechanicalVerifier.verifyCandidate(candidate, spec);
-		if (!verification.passed) {
-			throw new Error(
-				`Mechanical candidate verification failed for ${capabilityId}: ${verification.failures?.join(", ") ?? "unspecified failure"}`,
-			);
-		}
-
-		// 7. Semantic pre-activation: JEV-013
-		const jev013Cert = await this.steering.requireCertificate(
-			"JEV-013",
-			{
-				spec,
-				candidateDigest: candidate.digest,
-				candidateKind: candidate.kind,
-				mechanicalVerification: {
-					passed: verification.passed,
-					...(verification.testCount !== undefined ? { testCount: verification.testCount } : {}),
-					...(verification.failures !== undefined ? { failures: verification.failures } : {}),
-				},
-				...(verification.testCount !== undefined ? { testCount: verification.testCount } : {}),
-			},
-			{
-				objectiveId: input.objectiveId,
-				taskId: input.taskId,
-				evidenceRevision,
-				signal: input.signal,
-			},
-		);
-		lineageCerts.push(jev013Cert.certificate_id);
-
-		// If runtime patch: JEV-014 runtime scope
-		if (candidate.kind === "runtime_patch") {
-			const jev014Cert = await this.steering.requireCertificate(
-				"JEV-014",
-				{
-					spec,
-					diff: candidate.diff ?? "",
-				},
-				{
-					objectiveId: input.objectiveId,
-					taskId: input.taskId,
-					evidenceRevision,
-					signal: input.signal,
-				},
-			);
-			lineageCerts.push(jev014Cert.certificate_id);
-		}
-
-		// 8. Activation (PH-065: activator mandatory; PH-073: runtime patch uses RuntimeUpdateController/RuntimeAdaptation)
-		const activator = this.activators.get(candidate.kind) ?? this.activator;
-		if (!activator) {
-			throw new Error(`No activator registered for capability kind '${candidate.kind}' (PH-065)`);
-		}
-		const activationRes = await activator.activate(candidate, spec);
-		if (!activationRes.active) {
-			throw new Error(`Activation failed for capability '${capabilityId}'`);
-		}
+		const activationRes = await this.deps.runtimeAdaptation.activate({
+			...scope,
+			spec,
+			gap,
+			candidate,
+			certificateRefs: lineageCerts,
+			verifier: this.mechanicalVerifier,
+			activator: this.activators.get(kind) ?? this.activator,
+		});
 		this.reportAdaptation(capabilityId, "active");
-
-		// 9. Runtime smoke + post-activation availability: JEV-015
-		const smokePassed = await this.mechanicalVerifier.verifyActivation(activationRes.projection, spec);
-		if (!smokePassed) {
-			throw new Error(`Mechanical activation verification failed for capability '${capabilityId}'`);
-		}
-		const jev015Cert = await this.steering.requireCertificate(
-			"JEV-015",
-			{
-				spec,
-				// Established above: the activator reported the candidate active and the smoke check passed.
-				activationSucceeded: true,
-				runtimeHealthy: true,
-				...(activationRes.projection !== undefined
-					? {
-							activation: activationRes.projection,
-							smokeVerification: activationRes.projection,
-						}
-					: {}),
-				ownerOperationId:
-					(activationRes.projection as Record<string, unknown>)?.operationId ?? `op-${spec.capability_id}`,
-				lookupResult: (activationRes.projection as Record<string, unknown>)?.lookupResult ?? "unknown",
-				smokeEvidence: (activationRes.projection as Record<string, unknown>)?.smokeEvidence ?? "unknown",
-				artifactDigest: candidate.digest,
-			},
-			{
-				objectiveId: input.objectiveId,
-				taskId: input.taskId,
-				evidenceRevision,
-				signal: input.signal,
-			},
-		);
-		lineageCerts.push(jev015Cert.certificate_id);
-
-		// 10. Task-specific proof: JEV-016 (PH-064: mandatory task-specific proof)
-		if (!this.mechanicalVerifier.runTaskSpecificProof) {
-			throw new Error("Capability synthesis requires a task-specific proof runner (PH-064)");
-		}
-		const taskProof = await this.mechanicalVerifier.runTaskSpecificProof(spec, input.signal);
-		if (!taskProof) {
-			throw new Error(`Task-specific proof failed for capability '${capabilityId}' (PH-064)`);
-		}
-		const jev016Cert = await this.steering.requireCertificate(
-			"JEV-016",
-			{
-				gap,
-				spec,
-				taskProof,
-				taskProofPassed: true,
-			},
-			{
-				objectiveId: input.objectiveId,
-				taskId: input.taskId,
-				evidenceRevision,
-				signal: input.signal,
-			},
-		);
-		lineageCerts.push(jev016Cert.certificate_id);
 
 		// 11. Establish capability (PH-072: full certificate lineage stored)
 		const record: CapabilityRecord = {
@@ -753,7 +473,6 @@ export class AdaptiveCapabilityController {
 			created_at: new Date().toISOString(),
 		};
 
-		this.records.set(capabilityId, record);
 		this.catalog.registerCapability(spec, record);
 
 		return {

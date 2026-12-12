@@ -1,9 +1,7 @@
 import { expect } from "vitest";
-import {
-	type BackgroundToolTaskRecord,
-	loadBackgroundToolTaskRecordsNewestFirst,
-} from "../../../../src/core/background-tool-task-controller.ts";
-import { cancelPersistedGoal, replaceGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
+import type { BackgroundToolTaskRecord } from "../../../../src/core/background-tool-task-controller.ts";
+import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
+import { persistGoalAction, replaceGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
 import { createGoalState, type GoalState } from "../../../../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../../../../src/core/goals/goal-tool-core.ts";
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
@@ -182,7 +180,7 @@ export async function verifyToolHandoffOwnership(
 					expect(record(), `${label}: physical body starts before task handoff`).toBeUndefined();
 					const now = new Date().toISOString();
 					if (variant === "adopt-b") {
-						const cancelled = cancelPersistedGoal(session, now);
+						const cancelled = persistGoalAction(session, "cancel", now);
 						if (!cancelled.ok) throw new Error(cancelled.error);
 						const started = applyGoalAction(
 							cancelled.state,

@@ -259,7 +259,7 @@ function handoffsCurrent(handoffs: readonly HandoffEvidence[]): boolean {
 	}
 }
 
-function uniqueHandoffs(handoffs: readonly HandoffEvidence[]): boolean {
+function admissibleHandoffs(handoffs: readonly HandoffEvidence[]): boolean {
 	const seen = new Set<string>();
 	for (const { keys } of handoffs) {
 		for (const key of keys) {
@@ -267,7 +267,7 @@ function uniqueHandoffs(handoffs: readonly HandoffEvidence[]): boolean {
 			seen.add(key);
 		}
 	}
-	return true;
+	return handoffsCurrent(handoffs);
 }
 
 function indexedAliases(aliases: ReadonlyMap<string, string>): PathAliasLegendEntry[] {
@@ -402,7 +402,7 @@ export class ContinuousChatProviderHistory {
 				continuation = prove();
 				if (!previous || !continuation) return undefined;
 				const handoffs = handoffEvidence(previous);
-				if (!uniqueHandoffs(handoffs) || !handoffsCurrent(handoffs)) return undefined;
+				if (!admissibleHandoffs(handoffs)) return undefined;
 				const priorMappings = mergeRetainedAliases([], previous.request.aliases)!;
 				const merged = mergeRetainedAliases(previous.request.aliases, offeredAliases);
 				if (!merged) return undefined;
@@ -478,7 +478,7 @@ export class ContinuousChatProviderHistory {
 				retainedDependencies.add(prefix ? messages.slice(prefix.messages.length) : messages);
 				if (!retainedDependencies.complete || !retainedDependencies.isCurrent()) return;
 				const handoffs = retained?.handoffs ?? handoffEvidence();
-				if (!uniqueHandoffs(handoffs) || !handoffsCurrent(handoffs)) return;
+				if (!admissibleHandoffs(handoffs)) return;
 				const stableMessages = certified ? messages : this.copyMessages(messages);
 				if (!stableMessages) return;
 				const skillHeaders = new Map<string, string>();

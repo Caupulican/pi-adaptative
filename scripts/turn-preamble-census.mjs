@@ -13,6 +13,7 @@
  *   node scripts/turn-preamble-census.mjs --json ... > census.json
  */
 import fs from "node:fs";
+import { sessionEntriesFromText } from "./session-stats-common.mjs";
 
 const WORK_TOOLS = new Set(["read", "edit", "write", "bash", "python", "grep", "find", "ls", "repo_read", "webfetch"]);
 const PREAMBLE_DIRECTIVES = {
@@ -68,9 +69,9 @@ function census(files) {
 	};
 	let sessions = 0;
 	for (const file of files) {
-		let lines;
+		let text;
 		try {
-			lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
+			text = fs.readFileSync(file, "utf8");
 		} catch {
 			continue;
 		}
@@ -97,13 +98,7 @@ function census(files) {
 			working = false;
 			requestsInTurn = 0;
 		};
-		for (const line of lines) {
-			let record;
-			try {
-				record = JSON.parse(line);
-			} catch {
-				continue;
-			}
+		for (const record of sessionEntriesFromText(text)) {
 			if (record.type === "request_snapshot") {
 				if (turnOpen) requestsInTurn++;
 				continue;

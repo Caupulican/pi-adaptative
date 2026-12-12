@@ -1,4 +1,4 @@
-import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
+import { basename, dirname, join, relative, resolve as resolvePath } from "node:path";
 import type { Api, ImageContent, Model, TextContent } from "@caupulican/pi-ai";
 import { StreamingLineDecoder, type StreamingLineRecord } from "@caupulican/pi-ai/streaming-lines";
 import { Text } from "@caupulican/pi-tui";
@@ -15,10 +15,11 @@ import type { TSchema } from "typebox";
 import { getAgentDir, getReadmePath } from "../../config.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentTool, AgentToolResult } from "../../kernel/types.ts";
+import { isRelativeContained, toPosixPath } from "../../kernel/utils/paths.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
 import { keyHint, keyText } from "../../presentation/keybinding-hints.ts";
 import { getLanguageFromPath, highlightCode, type Theme } from "../../presentation/theme-model.ts";
-import { formatDimensionNote, resizeImage } from "../../utils/image-resize.ts";
+import { prepareInlineImage } from "../../utils/image-resize.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
 import type { PathInputOptions } from "../../utils/paths.ts";
 import { formatPathRelativeToCwdOrAbsolute } from "../../utils/paths.ts";
@@ -366,22 +367,10 @@ function getNonVisionImageNote(model: Model<Api> | undefined): string | undefine
 	return "[Current model does not support images. The image will be omitted from this request.]";
 }
 
-function toPosixPath(filePath: string): string {
-	return filePath.split(sep).join("/");
-}
-
 function getPiDocsClassification(absolutePath: string): CompactReadClassification | undefined {
 	const packageRoot = dirname(getReadmePath());
 	const relativePath = relative(resolvePath(packageRoot), resolvePath(absolutePath));
-	if (
-		relativePath === "" ||
-		relativePath === ".." ||
-		relativePath.startsWith(`..${sep}`) ||
-		isAbsolute(relativePath)
-	) {
-		return undefined;
-	}
-
+	if (!relativePath || !isRelativeContained(relativePath)) return undefined;
 	const label = toPosixPath(relativePath);
 	if (label === "README.md" || label.startsWith("docs/") || label.startsWith("examples/")) {
 		return { kind: "docs", label };
@@ -808,31 +797,13 @@ function buildReadToolDefinition(
 							}
 							// Read image as binary.
 							const buffer = await readOperations.readFile(absolutePath);
-							if (autoResizeImages) {
-								// Resize image if needed before sending it back to the model.
-								const resized = await resizeImage(buffer, mimeType);
-								if (!resized) {
-									let textNote = `Read image file [${mimeType}]\n[Image omitted: could not be resized below the inline image size limit.]`;
-									if (nonVisionImageNote) textNote += `\n${nonVisionImageNote}`;
-									content = [{ type: "text", text: textNote }];
-								} else {
-									const dimensionNote = formatDimensionNote(resized);
-									let textNote = `Read image file [${resized.mimeType}]`;
-									if (dimensionNote) textNote += `\n${dimensionNote}`;
-									if (nonVisionImageNote) textNote += `\n${nonVisionImageNote}`;
-									content = [
-										{ type: "text", text: textNote },
-										{ type: "image", data: resized.data, mimeType: resized.mimeType },
-									];
-								}
-							} else {
-								let textNote = `Read image file [${mimeType}]`;
-								if (nonVisionImageNote) textNote += `\n${nonVisionImageNote}`;
-								content = [
-									{ type: "text", text: textNote },
-									{ type: "image", data: buffer.toString("base64"), mimeType },
-								];
-							}
+							const prepared = await prepareInlineImage(buffer, mimeType, autoResizeImages);
+							let textNote = `Read image file [${prepared?.image.mimeType ?? mimeType}]`;
+							if (!prepared)
+								textNote += "\n[Image omitted: could not be resized below the inline image size limit.]";
+							else if (prepared.dimensionNote) textNote += `\n${prepared.dimensionNote}`;
+							if (nonVisionImageNote) textNote += `\n${nonVisionImageNote}`;
+							content = [{ type: "text", text: textNote }, ...(prepared ? [prepared.image] : [])];
 						} else if (mode === "outline" && !projectSessionTranscript) {
 							// Orientation instead of paging: the declarations with their line numbers, so the
 							// next read is the range the model needs. Verbatim reads are untouched.

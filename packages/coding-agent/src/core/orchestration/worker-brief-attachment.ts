@@ -1,5 +1,7 @@
 /** Encodes long worker instructions and mail in the durable record that owns their delivery and retention. */
-import { createHash } from "node:crypto";
+
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 
 export const MAX_WORKER_BRIEF_CHARS = 262_144;
 
@@ -43,7 +45,7 @@ export function encodeWorkerBrief(text: string, inlineLimit: number): string | W
 	if (text.length <= inlineLimit) return text;
 	const bytes = Buffer.from(text, "utf16le");
 	return {
-		...attachmentHeader(bytes.length, createHash("sha256").update(bytes).digest("hex")),
+		...attachmentHeader(bytes.length, sha256Hex(bytes)),
 		data: bytes.toString("base64"),
 	};
 }
@@ -51,8 +53,7 @@ export function encodeWorkerBrief(text: string, inlineLimit: number): string | W
 /** Short briefs stay inline. Reopened attachments must pass integrity checks before their contents reach a worker. */
 export function decodeWorkerBrief(value: unknown, inlineLimit: number): string {
 	if (typeof value === "string" && value.length <= inlineLimit) return value;
-	if (value === null || typeof value !== "object" || Array.isArray(value))
-		throw new Error("Invalid stored worker brief.");
+	if (!isRecordObject(value)) throw new Error("Invalid stored worker brief.");
 	const body = value as Partial<WorkerBriefAttachment>;
 	if (
 		(Object.getPrototypeOf(body) !== Object.prototype && Object.getPrototypeOf(body) !== null) ||
@@ -71,16 +72,11 @@ export function decodeWorkerBrief(value: unknown, inlineLimit: number): string {
 		body.bytes > maxBytes ||
 		typeof body.data !== "string" ||
 		body.data.length !== 4 * Math.ceil(body.bytes / 3) ||
-		typeof body.sha256 !== "string" ||
-		!/^[a-f0-9]{64}$/u.test(body.sha256)
+		!isSha256Hex(body.sha256)
 	)
 		throw new Error("Invalid worker brief attachment.");
 	const bytes = Buffer.from(body.data, "base64");
-	if (
-		bytes.length !== body.bytes ||
-		bytes.toString("base64") !== body.data ||
-		createHash("sha256").update(bytes).digest("hex") !== body.sha256
-	)
+	if (bytes.length !== body.bytes || bytes.toString("base64") !== body.data || sha256Hex(bytes) !== body.sha256)
 		throw new Error("Worker brief attachment failed integrity validation.");
 	return bytes.toString("utf16le");
 }

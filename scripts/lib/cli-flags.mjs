@@ -1,12 +1,20 @@
-/**
- * Shared CLI integer-flag parsing for the profiling scripts (scripts/profile-coding-agent-node.mjs
- * and scripts/profile-coding-agent-turn.mjs), which otherwise hand-roll the identical validation
- * independently - flagged by the production clone gate (scripts/check-production-clones.mjs).
- *
- * The two callers differ only in their lower bound: `--runs`/`--warmup` may be 0 (a warmup of 0 is
- * "no warmup", a valid choice), while `--turns` must be at least 1 (a zero-turn profiling run is
- * meaningless). `min` expresses that without duplicating the surrounding validation.
- */
+import { join, relative, resolve } from "node:path";
+
+export const repoRoot = resolve(import.meta.dirname, "../..");
+export const defaultNodeProfileDir = join(repoRoot, "profiles-node");
+
+export function toDisplayPath(path) {
+	const local = relative(repoRoot, path);
+	return local && !local.startsWith("..") ? local.replaceAll("\\", "/") : path;
+}
+
+export function runMain(main) {
+	main().catch((error) => {
+		console.error(error instanceof Error ? error.message : String(error));
+		process.exit(1);
+	});
+}
+
 export function parseIntegerFlag(value, name, { min = 0 } = {}) {
 	const parsed = Number.parseInt(value, 10);
 	if (!Number.isFinite(parsed) || parsed < min) {
@@ -15,14 +23,20 @@ export function parseIntegerFlag(value, name, { min = 0 } = {}) {
 	return parsed;
 }
 
-/**
- * Universal `--help`/`-h` escape hatch shared by both profiling scripts' argv loops. Sets
- * `options.help` and reports whether `arg` was the help flag, so a caller's `for` loop can write
- * `if (tryConsumeHelpFlag(arg, options)) continue;` as its first check instead of re-declaring the
- * same two-line conditional in every script.
- */
-export function tryConsumeHelpFlag(arg, options) {
-	if (arg !== "--help" && arg !== "-h") return false;
-	options.help = true;
-	return true;
+export function parseProfileArgs(options, printHelp, parseSpecific) {
+	const argv = process.argv.slice(2);
+	for (let index = 0; index < argv.length; index++) {
+		const arg = argv[index];
+		const takeValue = () => {
+			if (++index >= argv.length) throw new Error(`Missing value for ${arg}`);
+			return argv[index];
+		};
+		if (arg === "--help" || arg === "-h") options.help = true;
+		else if (arg === "--profile-dir") options.profileDir = resolve(takeValue());
+		else if (arg === "--label") options.label = takeValue();
+		else parseSpecific(arg, takeValue, options);
+	}
+	if (!options.help) return options;
+	printHelp();
+	return null;
 }

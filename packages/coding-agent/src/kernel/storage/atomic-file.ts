@@ -19,11 +19,22 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { promises as fsPromises, mkdirSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
+import {
+	promises as fsPromises,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+} from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import lockfile from "proper-lockfile";
-import type { TimerPort } from "../timer-port.ts";
+import { blockingSleepMs, type TimerPort } from "../timer-port.ts";
+import { isNonNullObject } from "../utils/value-guards.ts";
 import { type FaultableFs, nodeFs } from "./faultable-fs.ts";
 import { retryTransientWin32, retryTransientWin32Sync } from "./win32-transient-fs.ts";
 
@@ -185,7 +196,48 @@ export interface AtomicFileWriteOptions {
 
 /** Narrow an unknown Node filesystem failure without unsafe casts at every storage owner. */
 export function isMissingFileError(error: unknown): boolean {
-	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+	return isNonNullObject(error) && "code" in error && error.code === "ENOENT";
+}
+
+/** Only absence is optional. Permission, traversal and other I/O failures propagate. */
+export function ignoreMissing(error: unknown): undefined {
+	if (!isMissingFileError(error)) throw error;
+}
+
+/** Read UTF-8 directly, so a concurrent removal has the same result as an absent file. */
+export function readTextIfPresent(path: string): string | undefined {
+	try {
+		return readFileSync(path, "utf8");
+	} catch (error) {
+		return ignoreMissing(error);
+	}
+}
+
+/** A missing directory has no entries. An unreadable directory must still fail. */
+export function readDirectoryNamesIfPresentSync(directory: string): string[] {
+	try {
+		return readdirSync(directory);
+	} catch (error) {
+		if (isMissingFileError(error)) return [];
+		throw error;
+	}
+}
+
+export async function readDirectoryNamesIfPresent(directory: string): Promise<string[]> {
+	return (await fsPromises.readdir(directory).catch(ignoreMissing)) ?? [];
+}
+
+export async function readDirectoryEntriesIfPresent(directory: string) {
+	return (await fsPromises.readdir(directory, { withFileTypes: true }).catch(ignoreMissing)) ?? [];
+}
+
+/** Follow symlinks. Only ENOENT means absent here. A non-directory ancestor must still fail. */
+export function statIfPresentSync(path: string) {
+	try {
+		return statSync(path);
+	} catch (error) {
+		return ignoreMissing(error);
+	}
 }
 
 const DEFAULT_RETRIES = 10;
@@ -227,12 +279,12 @@ const fileLockContentions = new WeakSet<object>();
 
 /** Whether this storage owner identified `error` as acquisition contention, rather than a data-write failure. */
 export function isFileLockContentionError(error: unknown): boolean {
-	return typeof error === "object" && error !== null && fileLockContentions.has(error);
+	return isNonNullObject(error) && fileLockContentions.has(error);
 }
 
 function isLockedError(err: unknown): boolean {
-	if (typeof err !== "object" || err === null) return false;
-	const code = (err as { code?: string }).code;
+	if (!isNonNullObject(err)) return false;
+	const code = err.code;
 	// On win32, mkdir-ing the lock directory can transiently surface EPERM (rather than the
 	// expected EEXIST) when a previous incarnation of that directory is concurrently being
 	// rmdir'd by the racing releaser — the mkdir lands mid-teardown and the OS reports "operation
@@ -257,17 +309,6 @@ function addFileLockContext(error: unknown, filePath: string, lockfilePath?: str
 	} catch {
 		// Diagnostics must never replace the acquisition failure, including a nonwritable stack.
 	}
-}
-
-/**
- * Block the calling thread for `ms` without spinning the CPU (Atomics.wait on a private buffer): the default
- * {@link AtomicFileLockOptions.sleepSync}, and the system timer source's `sleepSync` (`util/timer-port.ts`). It cannot
- * take an abort: the whole thread is blocked, so no signal, timer or event can run until it returns. It is bounded
- * instead: {@link acquireFileLockSync} asks for one capped retry gap per attempt, so its total is the gap schedule over
- * the retry count, and that total is reported on the final `ELOCKED`.
- */
-export function blockingSleepMs(ms: number): void {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 type PendingPathOperations = Map<string, Promise<void>>;
@@ -587,6 +628,18 @@ export function atomicTemporaryTarget(name: string): string | undefined {
 	return TEMPORARY_NAME_PATTERN.exec(name)?.[1];
 }
 
+export function unreadableFilePrefix(filePath: string): string {
+	return `${filePath}.unreadable-`;
+}
+
+/** Move a damaged file aside while its caller holds the write lease or lock. */
+export function setAsideUnreadableSync(filePath: string, now: number): string {
+	const aside = unreadableFilePrefix(filePath) + now;
+	if (lstatSync(aside, { throwIfNoEntry: false })) throw new Error(`Unreadable backup already exists at ${aside}`);
+	renameSync(filePath, aside);
+	return aside;
+}
+
 /**
  * The paths of a file kept by atomic writes and every file it left beside it: the file, the copies set aside under its
  * name as unreadable (`<name>.unreadable-<suffix>`) and the temporaries of its crashed writes. Empty when its directory
@@ -594,16 +647,10 @@ export function atomicTemporaryTarget(name: string): string | undefined {
  */
 export function atomicFileFamily(filePath: string): string[] {
 	const [directory, name] = [dirname(filePath), basename(filePath)];
-	let names: string[];
-	try {
-		names = readdirSync(directory);
-	} catch (error) {
-		if (isMissingFileError(error)) return [];
-		throw error;
-	}
-	return names
+	return readDirectoryNamesIfPresentSync(directory)
 		.filter(
-			(entry) => entry === name || entry.startsWith(`${name}.unreadable-`) || atomicTemporaryTarget(entry) === name,
+			(entry) =>
+				entry === name || entry.startsWith(unreadableFilePrefix(name)) || atomicTemporaryTarget(entry) === name,
 		)
 		.map((entry) => join(directory, entry));
 }
@@ -640,14 +687,18 @@ async function removeTemporaryPath(tmpPath: string): Promise<void> {
 	}
 }
 
-export function writeFileAtomicSync(filePath: string, content: string, options?: AtomicFileWriteOptions): void {
+export function writeFileAtomicSync(
+	filePath: string,
+	content: string,
+	options?: AtomicFileWriteOptions & { flush?: boolean },
+): void {
 	const fs = options?.fs ?? nodeFs;
 	fs.mkdirSync(dirname(filePath), { recursive: true });
 	const tmpPath = temporaryPath(filePath);
 	let renamed = false;
 	try {
 		// `wx` makes a nonce collision harmless: never truncate another writer's temporary file.
-		fs.writeFileSync(tmpPath, content, { encoding: "utf-8", flag: "wx", mode: options?.mode });
+		fs.writeFileSync(tmpPath, content, { encoding: "utf-8", flag: "wx", mode: options?.mode, flush: options?.flush });
 		renameSyncWithRetry(tmpPath, filePath, fs, options?.beforeCommit);
 		renamed = true;
 	} finally {

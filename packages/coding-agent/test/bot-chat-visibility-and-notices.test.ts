@@ -22,11 +22,13 @@ import {
 	abortRoutedBotNotice,
 	beginRoutedBotNotice,
 	botNoticeLine,
+	completeRoutedBotNotice,
 	keepBotNotice,
 	keepBotNoticeWithStatus,
 	readBotNotices,
 } from "../src/core/bots/bot-notices.ts";
 import { BotChatTranscript } from "../src/core/delegation/bot-chat-transcript.ts";
+import { BotOperatorDispatch } from "../src/core/delegation/bot-operator-dispatch.ts";
 import {
 	botNoticeUnread,
 	botReplyUnread,
@@ -219,6 +221,29 @@ describe("resolveBotLead and routeBotNotice", () => {
 		expect(changed).toEqual(["ops-lead", "standalone-bot"]);
 		expect(botUnread(store.getBot("standalone-bot")!)).toBe(true);
 		expect(readBotNotices(dir, "standalone-bot", () => {})).toHaveLength(1);
+	});
+
+	it("keeps a confirmed target when origin receipt storage fails and retries cleanup after repair", () => {
+		const { dir } = createTempStore();
+		const origin = botNoticesDir(dir, "sub");
+		const delivered = join(origin, "delivered.json");
+		const pinned = join(origin, "routed-pending.json");
+		const warn = vi.fn();
+		const begin = () => beginRoutedBotNotice(dir, "sub", "id", () => "lead", warn);
+		expect(begin().status).toBe("target");
+		mkdirSync(botNoticesDir(dir, "lead"), { recursive: true });
+		writeFileSync(join(botNoticesDir(dir, "lead"), "delivered.json"), '["lead-route:sub:id"]');
+		faultHooks.writeFileAtomicSync = (path, content, options, original) => {
+			if (path === delivered) throw new Error("receipt unavailable");
+			original(path, content, options);
+		};
+		expect(completeRoutedBotNotice(dir, "sub", "id", warn)).toBe("failed");
+		expect(begin().status).toBe("already-delivered");
+		expect(JSON.parse(readFileSync(pinned, "utf8"))).toHaveProperty("id");
+		faultHooks.writeFileAtomicSync = undefined;
+		expect(begin().status).toBe("already-delivered");
+		expect(JSON.parse(readFileSync(delivered, "utf8"))).toEqual(["id"]);
+		expect(JSON.parse(readFileSync(pinned, "utf8"))).toEqual({});
 	});
 
 	it("preserves committed destination writes on prune failures, pins across team lead changes, fails closed, and retries contention", async () => {
@@ -646,6 +671,8 @@ describe("resolveBotLead and routeBotNotice", () => {
 		expect(existsSync(roDelivered)).toBe(true);
 		expect(existsSync(`${roDelivered}.unreadable`)).toBe(false);
 		expect(roWarnings.length).toBeGreaterThan(0);
+		expect(completeRoutedBotNotice(dir, "ro-bot", "id", () => {})).toBe("failed");
+		expect(readFileSync(`${roDelivered}.unreadable`, "utf8")).toBe("{malformed");
 
 		store.upsertBot({ agentId: "rec-lead", leader: true });
 		store.upsertBot({ agentId: "rec-sub", createdBy: "rec-lead" });
@@ -1103,6 +1130,112 @@ describe("shouldDisplayCustomMessageInChat and ActivityLane root scoping", () =>
 });
 
 describe("BotChatTranscript, TargetChatViewRegistry, and BotTeamChatController", () => {
+	it("keeps room chat and memory in the current generation, with legacy messages visible only to the owner", () => {
+		const { store } = createTempStore();
+		store.upsertBot({ agentId: "member", remote: true });
+		const team = store.upsertTeam({ teamId: "room", memberAgentIds: ["member"] });
+		const incarnation = teamIncarnation(team);
+		const current = store.appendScopedTeamMessage(
+			{
+				teamId: "room",
+				messageId: "now",
+				text: "Current",
+				timestamp: 3,
+				sender: { kind: "operator" },
+				targetAgentIds: ["member"],
+				deliveries: [],
+			},
+			incarnation,
+		);
+		vi.spyOn(store, "listTeamMessages").mockReturnValue([
+			{ ...current, text: "Replaced", messageId: "old", timestamp: 1, teamIncarnationId: "old" },
+			{ ...current, text: "Legacy", messageId: "legacy", timestamp: 2, teamIncarnationId: undefined },
+			current,
+		]);
+		const chat = vi.fn(() => []);
+		const transcript = new BotChatTranscript(
+			{ runtime: () => "room-runtime" },
+			{
+				getBotTeamStore: () => store,
+				getRemoteHub: () => ({ chat }),
+				openWorkerTranscript: () => undefined,
+				getLaneRecords: () => [],
+				botSessions: {} as never,
+			},
+		);
+		expect(transcript.readTeamChatMessages("room")).toMatchObject([
+			{ content: "Legacy", details: { teamIncarnationId: incarnation } },
+			{ content: "Current" },
+		]);
+		expect(transcript.readBotChatMessages("member", "room")).toMatchObject([
+			{ content: [{ text: "[Team room] Legacy" }] },
+			{ content: [{ text: "[Team room] Current" }] },
+		]);
+		expect(chat).not.toHaveBeenCalled();
+		transcript.readBotChatMessages("member");
+		expect(chat).toHaveBeenCalledWith("member");
+		const memory = store.composeBotUnifiedMemoryContext("member", "room", incarnation);
+		expect(memory.memoryFiles).toEqual([team.memoryFilePath]);
+		expect(memory.promptBlock).toContain("Current");
+		expect(memory.promptBlock).not.toMatch(/Replaced|Legacy/);
+		store.deleteTeam("room");
+		expect(transcript.readTeamChatMessages("room")).toEqual([]);
+		store.upsertTeam({ teamId: "room", memberAgentIds: ["member"] });
+		expect(() => store.composeBotUnifiedMemoryContext("member", "room", incarnation)).toThrow(/generation/);
+	});
+
+	it("records a worker-bound send once and skips the unused startup memory on a follow-up", async () => {
+		const { store } = createTempStore();
+		store.upsertBot({ agentId: "member" });
+		const recorded = vi.spyOn(store, "ensureBotForDispatch");
+		const startup = vi.spyOn(store, "composeBotUnifiedMemoryContext");
+		const manager = { getSessionId: () => "owner", captureBranchContext: () => () => {} } as never;
+		const dispatch = new BotOperatorDispatch(
+			{
+				getSessionManager: () => manager,
+				isDisposed: () => false,
+				getSettingsManager: () => {
+					throw new Error("unexpected start");
+				},
+			},
+			{ runtime: () => "active", bind: () => {} },
+			{
+				getBotTeamStore: () => store,
+				botSessions: { runsAsSession: () => false },
+				listWorkerAgents: () => [{ agentId: "active", status: "running" }],
+				followUpSessionRootWorkerAgent: () => ({ started: true, messageId: "sent" }),
+			} as never,
+		);
+		expect(await dispatch.sendOperatorMessageToBot("member", "hello")).toMatchObject({ mode: "followed_up" });
+		expect(recorded).toHaveBeenCalledTimes(1);
+		expect(startup).not.toHaveBeenCalled();
+	});
+
+	it("publishes due group messages and their queue markers once per daemon tick", () => {
+		const { store } = createTempStore();
+		const team = store.upsertTeam({ teamId: "room", memberAgentIds: ["member"] });
+		const nowMs = Date.now();
+		const at = nowMs + 60_000;
+		for (const routineId of ["first", "second"]) {
+			store.upsertRoutine({
+				routineId,
+				target: { kind: "team", teamId: team.teamId },
+				prompt: routineId,
+				schedule: { kind: "once", at },
+				nowMs,
+			});
+		}
+		let commits = 0;
+		faultHooks.writeFileAtomicSync = (file, content, options, write) => {
+			if (file === store.getStoreFilePath()) commits++;
+			write(file, content, options);
+		};
+		expect(store.queueDueRoutinesForDaemon(at)).toBe(2);
+		expect(store.queueDueRoutinesForDaemon(at)).toBe(0);
+		expect(commits).toBe(1);
+		expect(store.listTeamMessages(team.teamId).map((m) => m.inboxSeq)).toEqual([1, 2]);
+	});
+
 	it("preserves stored notices, keeps distinct parent-session runs for same runtime, and handles live worker errors", () => {
 		const { store } = createTempStore();
 		store.upsertBot({ agentId: "lead-bot", leader: true });

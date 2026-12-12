@@ -59,7 +59,7 @@ export class CapabilityResolver {
 	 */
 	async rankWide(
 		need: CapabilityNeed,
-		options: { objectiveId?: string; taskId?: string; signal?: AbortSignal } = {},
+		options: { objectiveId?: string; taskId?: string; evidenceRevision?: number; signal?: AbortSignal } = {},
 	): Promise<WideResolutionResult> {
 		if (options.signal?.aborted) {
 			throw new Error("Capability resolution aborted.");
@@ -73,11 +73,7 @@ export class CapabilityResolver {
 				need: this.normalizeNeed(need),
 				roster,
 			},
-			{
-				objectiveId: options.objectiveId,
-				taskId: options.taskId,
-				signal: options.signal,
-			},
+			options,
 		);
 
 		const whichCandidateAns = cert.answers.which_candidate as
@@ -117,7 +113,7 @@ export class CapabilityResolver {
 	async rerankDeep(
 		need: CapabilityNeed,
 		wide: WideResolutionResult,
-		options: { objectiveId?: string; taskId?: string; signal?: AbortSignal } = {},
+		options: { objectiveId?: string; taskId?: string; evidenceRevision?: number; signal?: AbortSignal } = {},
 	): Promise<DeepResolutionResult> {
 		if (options.signal?.aborted) {
 			throw new Error("Capability resolution aborted.");
@@ -145,11 +141,7 @@ export class CapabilityResolver {
 					...(c.outputShape !== undefined ? { outputShape: c.outputShape } : {}),
 				})),
 			},
-			{
-				objectiveId: options.objectiveId,
-				taskId: options.taskId,
-				signal: options.signal,
-			},
+			options,
 		);
 
 		const answers = cert.answers;

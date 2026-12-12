@@ -11,6 +11,7 @@ import type {
 	ToolCallRepairInfo,
 } from "./types.ts";
 import { isPlainRecord } from "./utils/value-guards.ts";
+import { ownDataValue } from "./verification-obligations.ts";
 
 export const READ_ONLY_EXECUTE_MARKER = {
 	kind: "codemode_execute",
@@ -37,26 +38,21 @@ export interface CapturedPreHookReceipts {
 	readonly execute?: ExecuteReceipt;
 }
 
-function ownDataProperty(record: Record<string, unknown>, key: string): unknown {
-	const desc = Object.getOwnPropertyDescriptor(record, key);
-	return desc && "value" in desc ? desc.value : undefined;
-}
-
 export function readPreservedReadOnlyExecuteDetails(details: unknown): typeof READ_ONLY_EXECUTE_MARKER | undefined {
 	if (!isPlainRecord(details)) return undefined;
 	if (
-		ownDataProperty(details, "kind") === "codemode_execute" &&
-		typeof ownDataProperty(details, "readOnlyExecute") === "boolean"
+		ownDataValue(details, "kind") === "codemode_execute" &&
+		typeof ownDataValue(details, "readOnlyExecute") === "boolean"
 	) {
-		return ownDataProperty(details, "readOnlyExecute") === true && ownDataProperty(details, "settledMutations") === 0
+		return ownDataValue(details, "readOnlyExecute") === true && ownDataValue(details, "settledMutations") === 0
 			? READ_ONLY_EXECUTE_MARKER
 			: undefined;
 	}
-	const rawCodeMode = ownDataProperty(details, "codeMode");
+	const rawCodeMode = ownDataValue(details, "codeMode");
 	const cm = isPlainRecord(rawCodeMode) ? rawCodeMode : undefined;
 	if (!cm) return undefined;
-	const cmSettled = ownDataProperty(cm, "settledMutations");
-	return ownDataProperty(cm, "readOnly") === true && (cmSettled === undefined || cmSettled === 0)
+	const cmSettled = ownDataValue(cm, "settledMutations");
+	return ownDataValue(cm, "readOnly") === true && (cmSettled === undefined || cmSettled === 0)
 		? READ_ONLY_EXECUTE_MARKER
 		: undefined;
 }
@@ -66,10 +62,10 @@ function positiveSafeInt(value: unknown): number | undefined {
 }
 
 function countValidChangedPaths(record: Record<string, unknown>): number | undefined {
-	const paths = ownDataProperty(record, "changedPaths");
+	const paths = ownDataValue(record, "changedPaths");
 	if (!Array.isArray(paths) || paths.length === 0) return undefined;
 	for (let i = 0; i < paths.length; i++) {
-		const item = ownDataProperty(paths as unknown as Record<string, unknown>, String(i));
+		const item = ownDataValue(paths, String(i));
 		if (typeof item !== "string" || item.length === 0) return undefined;
 	}
 	return positiveSafeInt(paths.length);
@@ -83,10 +79,10 @@ export function readPreservedExecuteOutcomeDetails(
 	if (toolName !== "execute") return undefined;
 	const readOnly = readPreservedReadOnlyExecuteDetails(details);
 	if (readOnly) return readOnly;
-	const rawCodeMode = isPlainRecord(details) ? ownDataProperty(details, "codeMode") : undefined;
+	const rawCodeMode = isPlainRecord(details) ? ownDataValue(details, "codeMode") : undefined;
 	const cm = isPlainRecord(rawCodeMode) ? rawCodeMode : isPlainRecord(fallbackCodeMode) ? fallbackCodeMode : undefined;
-	const explicitCmSettled = cm ? ownDataProperty(cm, "settledMutations") : undefined;
-	const explicitDetailSettled = isPlainRecord(details) ? ownDataProperty(details, "settledMutations") : undefined;
+	const explicitCmSettled = cm ? ownDataValue(cm, "settledMutations") : undefined;
+	const explicitDetailSettled = isPlainRecord(details) ? ownDataValue(details, "settledMutations") : undefined;
 	const settledMutations =
 		positiveSafeInt(explicitCmSettled) ??
 		positiveSafeInt(explicitDetailSettled) ??
@@ -316,8 +312,7 @@ export async function declineCallsAfterCompletion(
 		};
 		await emitToolExecutionStart(toolCall, emit);
 		await emitToolExecutionEnd(outcome, emit);
-		const message = createToolResultMessage(outcome);
-		await emitToolResultMessage(message, emit);
+		const { message } = await emitToolResultMessage(outcome, emit);
 		messages.push(message);
 	}
 }
@@ -352,7 +347,10 @@ export async function emitToolExecutionEnd(finalized: ToolCallEventOutcome, emit
 	});
 }
 
-export function createToolResultMessage(finalized: ToolCallEventOutcome): ToolResultMessage {
+export async function emitToolResultMessage(
+	finalized: ToolCallEventOutcome,
+	emit: AgentEventSink,
+): Promise<{ message: ToolResultMessage }> {
 	const message: ToolResultMessage = {
 		role: "toolResult",
 		toolCallId: finalized.toolCall.id,
@@ -375,12 +373,10 @@ export function createToolResultMessage(finalized: ToolCallEventOutcome): ToolRe
 		timestamp: Date.now(),
 	};
 	if (finalized.committedReport) retainCommittedToolReceipt(message);
-	return message;
-}
-
-export async function emitToolResultMessage(toolResultMessage: ToolResultMessage, emit: AgentEventSink): Promise<void> {
-	await emit({ type: "message_start", message: toolResultMessage });
-	await emit({ type: "message_end", message: toolResultMessage });
+	await emit({ type: "message_start", message });
+	await emit({ type: "message_end", message });
+	// A listener can mutate the message. Keep any listener-added `then` out of promise resolution.
+	return { message };
 }
 
 const MAX_RECEIPT_FREEZE_DEPTH = 16;
@@ -453,7 +449,7 @@ export function capturePreHookReceipts(
 		if (preserved.readOnlyExecute) {
 			execute = { kind: "read_only", settledMutations: 0 };
 		} else {
-			const detailCodeMode = isPlainRecord(details) ? ownDataProperty(details, "codeMode") : undefined;
+			const detailCodeMode = isPlainRecord(details) ? ownDataValue(details, "codeMode") : undefined;
 			const frozenDetail = isPlainRecord(detailCodeMode) ? freezePlainReceiptValue(detailCodeMode) : undefined;
 			const frozenFallback =
 				!isPlainRecord(frozenDetail) && isPlainRecord(options.failureReceiptCodeMode)

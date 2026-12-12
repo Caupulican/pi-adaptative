@@ -17,8 +17,9 @@ import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { keyHint } from "../../../presentation/keybinding-hints.ts";
 import { getEditorTheme, theme } from "../../../presentation/theme-model.ts";
-import { editInExternalEditor } from "../external-editor.ts";
+import { openExternalEditor, resolveEditorCommand } from "../external-editor.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import { mountSelectorHeading } from "./selector-list.ts";
 
 export interface ExtensionEditorOptions extends EditorOptions {
 	/** Visible owner-only content that must not enter editor history, autocomplete, or external files. */
@@ -38,8 +39,8 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 	private tui: TUI;
 	private keybindings: KeybindingsManager;
 	private readonly allowExternalEditor: boolean;
-	private readonly signal: AbortSignal | undefined;
-	private readonly onAbort: (() => void) | undefined;
+	private readonly lifetime = new AbortController();
+	private readonly signal: AbortSignal;
 
 	private _focused = false;
 	get focused(): boolean {
@@ -66,17 +67,10 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		this.onSubmitCallback = onSubmit;
 		this.onCancelCallback = onCancel;
 		this.allowExternalEditor = options?.privateContent ? false : (options?.allowExternalEditor ?? true);
-		this.signal = options?.signal;
-		this.onAbort = this.signal ? () => this.onCancelCallback() : undefined;
-		if (this.onAbort) this.signal?.addEventListener("abort", this.onAbort, { once: true });
+		this.signal = options?.signal ? AbortSignal.any([options.signal, this.lifetime.signal]) : this.lifetime.signal;
+		if (options?.signal) this.signal.addEventListener("abort", onCancel, { once: true });
 
-		// Add top border
-		this.addChild(new DynamicBorder());
-		this.addChild(new Spacer(1));
-
-		// Add title
-		this.addChild(new Text(theme.fg("accent", title), 1, 0));
-		this.addChild(new Spacer(1));
+		mountSelectorHeading(this, "input", title, onCancel);
 		const text = interfaceText().selectors;
 		const notice = options?.notice ?? (options?.privateContent ? text.extension.privateEditor : undefined);
 		if (notice) {
@@ -98,7 +92,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		this.addChild(new Spacer(1));
 
 		// Add hint
-		const hasExternalEditor = this.allowExternalEditor && !!(process.env.VISUAL || process.env.EDITOR);
+		const hasExternalEditor = this.allowExternalEditor && resolveEditorCommand();
 		const hint =
 			keyHint("tui.select.confirm", text.shared.submit) +
 			"  " +
@@ -124,7 +118,9 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 
 		// External editor (app keybinding)
 		if (this.keybindings.matches(keyData, "app.editor.external")) {
-			if (this.allowExternalEditor) this.openExternalEditor();
+			if (this.allowExternalEditor) {
+				void openExternalEditor({ editor: this.editor, ui: this.tui, signal: this.signal });
+			}
 			return;
 		}
 
@@ -132,30 +128,9 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		this.editor.handleInput(keyData);
 	}
 
-	private async openExternalEditor(): Promise<void> {
-		if (!this.allowExternalEditor) return;
-		const editorCmd = process.env.VISUAL || process.env.EDITOR;
-		if (!editorCmd) {
-			return;
-		}
-
-		const currentText = this.editor.getText();
-
-		try {
-			this.tui.stop();
-			const result = await editInExternalEditor({ command: editorCmd, content: currentText });
-			if (result.status === "complete") {
-				this.editor.setText(result.content);
-			}
-		} finally {
-			this.tui.start();
-			// Force full re-render since external editor uses alternate screen
-			this.tui.requestRender(true);
-		}
-	}
-
 	dispose(): void {
-		if (this.onAbort) this.signal?.removeEventListener("abort", this.onAbort);
+		this.signal.removeEventListener("abort", this.onCancelCallback);
+		this.lifetime.abort();
 		this.editor.clear();
 	}
 }

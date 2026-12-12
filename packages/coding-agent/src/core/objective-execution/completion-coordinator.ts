@@ -1,4 +1,4 @@
-import { type CandidateSnapshot, captureCandidateSnapshotAsync } from "../system-one/candidate-snapshot.ts";
+import type { CandidateSnapshot } from "../system-one/candidate-snapshot.ts";
 import { buildCompletionProof } from "../system-one/completion-proof.ts";
 /**
  * Completion Coordinator.
@@ -6,10 +6,9 @@ import { buildCompletionProof } from "../system-one/completion-proof.ts";
  * Conforms to COMPLETION_COORDINATOR.md, DELIVERY_CONTRACT.md, and FINAL_PATCH_SPEC v2.1.
  */
 
-import { execSync } from "node:child_process";
 import type { CompletionAssuranceProfile } from "../decision/policy.ts";
 import { objectiveNeedsCorrectedOutcome, provenObjectiveCriterionIds } from "../orchestration/objective-criteria.ts";
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import type { ObjectiveRuntimeState } from "../orchestration/task-runtime.ts";
 import {
 	buildDeliveryBundle,
 	type DeliveryArtifact,
@@ -29,12 +28,12 @@ export interface IndependentReviewerVerdict {
 }
 
 export interface CompletionEvaluationContext {
-	readonly runtime: TaskRuntimeProjection;
-	readonly getExecutionState?: () => import("../system-one/types.ts").ExecutionState;
-	readonly getSourceRevision?: (objectiveId: string) => Promise<string> | string;
-	readonly getArtifacts?: (objectiveId: string) => Promise<readonly DeliveryArtifact[]> | readonly DeliveryArtifact[];
-	readonly getLimitations?: (objectiveId: string) => Promise<readonly string[]> | readonly string[];
-	readonly cwd?: string;
+	readonly objective: ObjectiveRuntimeState;
+	readonly executionState?: import("../system-one/types.ts").ExecutionState;
+	readonly sourceRevision: string;
+	readonly isCandidateCurrent: () => Promise<boolean>;
+	readonly artifacts: readonly DeliveryArtifact[];
+	readonly limitations: readonly string[];
 	readonly repoRoot?: string;
 	readonly candidateSnapshot?: CandidateSnapshot;
 	readonly reviewer?: {
@@ -54,12 +53,11 @@ export interface CompletionEvaluationContext {
 			failedGates?: readonly string[];
 		}>;
 	};
-	readonly hasCalibratedEngine?: () => boolean;
+	readonly hasCalibratedEngine?: boolean;
 	readonly fallbackPolicy?: SemanticEnhancedFallbackPolicy;
 }
 
-export interface CompletionEvaluationResult {
-	readonly verdict: CompletionVerdict;
+export type CompletionEvaluationResult = {
 	readonly assuranceProfileRequested: CompletionAssuranceProfile;
 	readonly assuranceProfileUsed?: CompletionAssuranceProfile;
 	readonly deterministicGateRecords: readonly DeliveryVerificationRecord[];
@@ -68,146 +66,58 @@ export interface CompletionEvaluationResult {
 	readonly failedGates: readonly string[];
 	readonly requiredNextProof: readonly string[];
 	readonly fallbackChain: readonly string[];
-	readonly deliveryBundle?: DeliveryBundle;
 	readonly candidateSnapshot?: CandidateSnapshot;
-}
+} & (
+	| { readonly verdict: "complete"; readonly deliveryBundle: DeliveryBundle }
+	| { readonly verdict: Exclude<CompletionVerdict, "complete">; readonly deliveryBundle?: never }
+);
 
-function resolveGitRevision(cwd?: string): string {
-	if (!cwd) {
-		return "HEAD";
-	}
-	try {
-		const out = execSync("git rev-parse HEAD", {
-			cwd,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
-		if (out.length >= 7) {
-			return out;
-		}
-	} catch {
-		// Git not available or not in a git repository
-	}
-	return "HEAD";
-}
-
-export class CompletionCoordinator {
-	evaluate(
-		objectiveId: string,
-		profile: CompletionAssuranceProfile,
-		context: CompletionEvaluationContext,
-		options?: { signal?: AbortSignal },
-	): Promise<CompletionEvaluationResult> {
-		return CompletionCoordinator.evaluate(objectiveId, profile, context, options);
-	}
-
-	/**
-	 * Single implementation entry point for evaluating objective completion.
-	 * No other code path may construct terminal complete.
-	 */
-	static async evaluate(
-		objectiveId: string,
+/** The sole producer of a successful completion verdict and its matching delivery bundle. */
+export const CompletionCoordinator = {
+	async evaluate(
 		profile: CompletionAssuranceProfile,
 		context: CompletionEvaluationContext,
 		options?: { signal?: AbortSignal },
 	): Promise<CompletionEvaluationResult> {
 		options?.signal?.throwIfAborted();
 
-		if (profile === "system_one_required") {
-			const isCalibrated = context.hasCalibratedEngine ? context.hasCalibratedEngine() : false;
-			if (!isCalibrated || !context.semanticEvaluator) {
-				return {
-					verdict: "semantic_gate_unavailable",
-					assuranceProfileRequested: profile,
-					deterministicGateRecords: [],
-					failedGates: ["system_one_required_but_unavailable", "semantic_gate_unavailable"],
-					requiredNextProof: ["provide_calibrated_decision_engine"],
-					fallbackChain: [],
-				};
-			}
-			if (!context.getExecutionState?.()) {
-				return {
-					verdict: "semantic_gate_unavailable",
-					assuranceProfileRequested: profile,
-					deterministicGateRecords: [],
-					failedGates: ["execution_state_unavailable"],
-					requiredNextProof: ["supply_canonical_system_one_execution_state"],
-					fallbackChain: [],
-				};
-			}
-		}
-
+		const required = profile === "system_one_required";
 		const deterministicGateRecords: DeliveryVerificationRecord[] = [];
 		const failedGates: string[] = [];
 		const requiredNextProof: string[] = [];
 		const fallbackChain: string[] = [];
-
-		const repoRoot = context.repoRoot ?? context.cwd;
-		let snapshot = context.candidateSnapshot;
-		if (!snapshot && repoRoot) {
-			try {
-				snapshot = await captureCandidateSnapshotAsync(repoRoot);
-			} catch (error) {
-				if (profile === "system_one_required") {
-					return {
-						verdict: "semantic_gate_unavailable",
-						assuranceProfileRequested: profile,
-						deterministicGateRecords,
-						failedGates: ["candidate_snapshot_unavailable"],
-						requiredNextProof: [error instanceof Error ? error.message : "capture_candidate_snapshot_failed"],
-						fallbackChain,
-					};
-				}
-			}
+		const unavailable = (gates: string[], proof: string): CompletionEvaluationResult => ({
+			verdict: "semantic_gate_unavailable",
+			assuranceProfileRequested: profile,
+			deterministicGateRecords,
+			failedGates: gates,
+			requiredNextProof: [proof],
+			fallbackChain,
+		});
+		const {
+			objective,
+			executionState: execState,
+			candidateSnapshot: snapshot,
+			repoRoot,
+			artifacts,
+			limitations,
+		} = context;
+		const { objectiveId, acceptanceCriteria } = objective.objective;
+		const candidateRevision = snapshot?.candidateRevision ?? context.sourceRevision;
+		if (required) {
+			if (!context.hasCalibratedEngine || !context.semanticEvaluator)
+				return unavailable(
+					["system_one_required_but_unavailable", "semantic_gate_unavailable"],
+					"provide_calibrated_decision_engine",
+				);
+			if (!execState)
+				return unavailable(["execution_state_unavailable"], "supply_canonical_system_one_execution_state");
+			if (repoRoot && !snapshot)
+				return unavailable(["candidate_snapshot_unavailable"], "capture_candidate_snapshot_failed");
+			if (["", "HEAD", "unversioned", "unresolved"].includes(candidateRevision.trim()))
+				return unavailable(["candidate_revision_unavailable"], "resolve_exact_candidate_revision");
 		}
-
-		// 1. Freeze exact candidate revision from the snapshot when present.
-		let candidateRevision = snapshot?.candidateRevision ?? "HEAD";
-		if (candidateRevision === "HEAD" || !candidateRevision) {
-			if (context.getSourceRevision) {
-				try {
-					candidateRevision = await context.getSourceRevision(objectiveId);
-				} catch {
-					candidateRevision = "HEAD";
-				}
-			}
-		}
-		if (candidateRevision === "HEAD" || !candidateRevision) {
-			const resolved = resolveGitRevision(repoRoot);
-			if (resolved && resolved !== "HEAD") {
-				candidateRevision = resolved;
-			}
-		}
-		if ((candidateRevision === "HEAD" || !candidateRevision) && profile === "system_one_required") {
-			return {
-				verdict: "semantic_gate_unavailable",
-				assuranceProfileRequested: profile,
-				deterministicGateRecords,
-				failedGates: ["candidate_revision_unavailable"],
-				requiredNextProof: ["resolve_exact_candidate_revision"],
-				fallbackChain,
-			};
-		}
-		if (candidateRevision === "HEAD" || !candidateRevision) {
-			candidateRevision = "unresolved";
-		}
-
-		// 2. Evaluate deterministic proof from live System One state when supplied.
-		const execState = context.getExecutionState?.();
-		if (!execState) {
-			const diagnostic = "execution_state_unavailable";
-			if (profile === "system_one_required") {
-				return {
-					verdict: "semantic_gate_unavailable",
-					assuranceProfileRequested: profile,
-					deterministicGateRecords,
-					failedGates: [diagnostic],
-					requiredNextProof: ["supply_canonical_system_one_execution_state"],
-					fallbackChain,
-					candidateSnapshot: snapshot,
-				};
-			}
-		} else if (snapshot) {
+		if (execState && snapshot) {
 			const proof = buildCompletionProof(execState, snapshot);
 			for (const gate of proof.gates) {
 				deterministicGateRecords.push({
@@ -225,12 +135,11 @@ export class CompletionCoordinator {
 			}
 		}
 
-		const objective = context.runtime.objectives[objectiveId];
-		const requiredCriteria = (objective?.objective.acceptanceCriteria ?? [])
+		const requiredCriteria = acceptanceCriteria
 			.filter((criterion) => criterion.required)
 			.map((criterion) => criterion.id);
-		const evidenceList = objective?.evidence ?? [];
-		const proven = objective && provenObjectiveCriterionIds(objective);
+		const acceptance = { criteria: requiredCriteria, evidence: objective.evidence };
+		const proven = provenObjectiveCriterionIds(objective);
 		if (objectiveNeedsCorrectedOutcome(objective)) {
 			failedGates.push("corrected_outcome_unverified");
 			deterministicGateRecords.push({
@@ -241,7 +150,7 @@ export class CompletionCoordinator {
 			});
 		}
 		for (const criterion of requiredCriteria) {
-			if (!proven?.has(criterion)) {
+			if (!proven.has(criterion)) {
 				failedGates.push(`criterion_unresolved:${criterion}`);
 				deterministicGateRecords.push({
 					gateId: `criterion:${criterion}`,
@@ -252,8 +161,7 @@ export class CompletionCoordinator {
 			}
 		}
 
-		// 4. Verify hard constraints (budget, cancellation)
-		if (objective?.objective.status === "cancelled") {
+		if (objective.objective.status === "cancelled") {
 			failedGates.push("objective_cancelled");
 			deterministicGateRecords.push({
 				gateId: "objective_status",
@@ -263,15 +171,7 @@ export class CompletionCoordinator {
 			});
 		}
 
-		// 5. Gather artifacts and limitations
-		const artifacts = (await context.getArtifacts?.(objectiveId)) ?? [];
-		const limitations = (await context.getLimitations?.(objectiveId)) ?? [];
-
-		// Common mandatory stage check:
-		const mandatoryStagePassed = failedGates.length === 0;
-
-		if (!mandatoryStagePassed) {
-			// Mandatory gate failure defeats every profile
+		if (failedGates.length) {
 			return {
 				verdict: "not_complete",
 				assuranceProfileRequested: profile,
@@ -283,339 +183,106 @@ export class CompletionCoordinator {
 			};
 		}
 
-		const assertReviewedCandidateCurrent = async () => {
+		const reject = (
+			gates: readonly string[],
+			proof: string,
+			reviewerRefs?: string[],
+		): CompletionEvaluationResult => ({
+			verdict: "not_complete",
+			assuranceProfileRequested: profile,
+			deterministicGateRecords,
+			...(reviewerRefs ? { reviewerRefs } : {}),
+			failedGates: gates,
+			requiredNextProof: [proof],
+			fallbackChain,
+		});
+		const complete = async (
+			used: CompletionAssuranceProfile,
+			refs: Pick<CompletionEvaluationResult, "reviewerRefs" | "semanticRefs"> = {},
+		): Promise<CompletionEvaluationResult> => {
 			options?.signal?.throwIfAborted();
-			if (snapshot && repoRoot && (await captureCandidateSnapshotAsync(repoRoot)).digest !== snapshot.digest)
-				throw new Error("Candidate changed while the root advisor was checked; evaluate completion again.");
+			const current = await context.isCandidateCurrent();
 			options?.signal?.throwIfAborted();
-		};
-
-		// Mandatory stage passed. Now evaluate the requested assurance profile:
-		switch (profile) {
-			case "mechanical": {
-				// FIN-061: Mechanical completion profile produces complete DeliveryBundle
-				const bundle = buildDeliveryBundle({
+			if (!current) return reject(["candidate_changed"], "review_current_candidate");
+			// Only the mechanical and required profiles include the raw snapshot in the verdict.
+			const includeSnapshot = profile === "mechanical" || required;
+			const assurance = { assuranceProfileRequested: profile, assuranceProfileUsed: used };
+			return {
+				verdict: "complete",
+				...assurance,
+				deterministicGateRecords,
+				...refs,
+				failedGates: [],
+				requiredNextProof: [],
+				fallbackChain,
+				deliveryBundle: buildDeliveryBundle({
 					objectiveId,
 					terminalStatus: "complete",
 					sourceRevision: candidateRevision,
-					acceptance: { criteria: requiredCriteria, evidence: evidenceList },
+					acceptance,
 					verification: deterministicGateRecords,
 					artifacts,
 					limitations,
-					assuranceProfileRequested: "mechanical",
-					assuranceProfileUsed: "mechanical",
-					diffDigest: snapshot?.digest,
-				});
+					decisionRefs: refs.semanticRefs?.length ? refs.semanticRefs : undefined,
+					reviewerRefs: refs.reviewerRefs,
+					...assurance,
+					diffDigest: includeSnapshot ? snapshot?.digest : undefined,
+				}),
+				...(includeSnapshot ? { candidateSnapshot: snapshot } : {}),
+			};
+		};
 
-				return {
-					verdict: "complete",
-					assuranceProfileRequested: "mechanical",
-					assuranceProfileUsed: "mechanical",
-					deterministicGateRecords,
-					failedGates: [],
-					requiredNextProof: [],
-					fallbackChain: [],
-					deliveryBundle: bundle,
-					candidateSnapshot: snapshot,
-				};
-			}
-
-			case "mechanical_plus_reviewer": {
-				// FIN-062: Fresh independent reasoning reviewer
-				if (!context.reviewer) {
-					return {
-						verdict: "not_complete",
-						assuranceProfileRequested: "mechanical_plus_reviewer",
-						deterministicGateRecords,
-						failedGates: ["reviewer_unavailable"],
-						requiredNextProof: ["invoke_independent_reviewer"],
-						fallbackChain: [],
-					};
-				}
-
+		if (profile === "mechanical") return complete(profile);
+		if (required || profile === "semantic_enhanced") {
+			if (!required) fallbackChain.push("semantic_enhanced");
+			if (context.semanticEvaluator) {
+				let result: Awaited<ReturnType<typeof context.semanticEvaluator.evaluateCompletion>> | undefined;
 				try {
-					const review = await context.reviewer.review({
-						objectiveId,
-						sourceRevision: candidateRevision,
-						acceptanceMatrix: { criteria: requiredCriteria, evidence: evidenceList },
-					});
-					await assertReviewedCandidateCurrent();
-
-					if (!review.passed) {
-						return {
-							verdict: "not_complete",
-							assuranceProfileRequested: "mechanical_plus_reviewer",
-							deterministicGateRecords,
-							reviewerRefs: [review.reviewerRef],
-							failedGates: ["reviewer_rejected", ...(review.blockingIssues ?? [])],
-							requiredNextProof: ["address_reviewer_feedback"],
-							fallbackChain: [],
-						};
-					}
-
-					const bundle = buildDeliveryBundle({
-						objectiveId,
-						terminalStatus: "complete",
-						sourceRevision: candidateRevision,
-						acceptance: { criteria: requiredCriteria, evidence: evidenceList },
-						verification: deterministicGateRecords,
-						artifacts,
-						limitations,
-						assuranceProfileRequested: "mechanical_plus_reviewer",
-						assuranceProfileUsed: "mechanical_plus_reviewer",
-						reviewerRefs: [review.reviewerRef],
-					});
-
-					return {
-						verdict: "complete",
-						assuranceProfileRequested: "mechanical_plus_reviewer",
-						assuranceProfileUsed: "mechanical_plus_reviewer",
-						deterministicGateRecords,
-						reviewerRefs: [review.reviewerRef],
-						failedGates: [],
-						requiredNextProof: [],
-						fallbackChain: [],
-						deliveryBundle: bundle,
-					};
-				} catch (_err) {
+					result = await context.semanticEvaluator.evaluateCompletion(objectiveId, options);
 					options?.signal?.throwIfAborted();
-					return {
-						verdict: "not_complete",
-						assuranceProfileRequested: "mechanical_plus_reviewer",
-						deterministicGateRecords,
-						failedGates: ["reviewer_exception"],
-						requiredNextProof: ["retry_reviewer"],
-						fallbackChain: [],
-					};
+					if (typeof result?.passed !== "boolean")
+						return reject(["semantic_evaluation_invalid"], "retry_semantic_evaluation");
+				} catch (error) {
+					options?.signal?.throwIfAborted();
+					if (required) return reject(["semantic_evaluation_exception"], "retry_semantic_evaluation");
+					fallbackChain.push(`semantic_exception:${String(error)}`);
+				}
+				if (result) {
+					if (!result.passed)
+						return required
+							? reject(result.failedGates ?? ["semantic_verification_failed"], "resolve_semantic_gates")
+							: reject(result.failedGates ?? ["semantic_check_failed"], "verify_finding_revise_and_recheck");
+					return complete(profile, { semanticRefs: result.decisionRef ? [result.decisionRef] : [] });
 				}
 			}
-
-			case "system_one_required": {
-				// FIN-064: Requires calibrated compatible engine
-				const isCalibrated = context.hasCalibratedEngine ? context.hasCalibratedEngine() : false;
-				if (!isCalibrated || !context.semanticEvaluator) {
-					return {
-						verdict: "semantic_gate_unavailable",
-						assuranceProfileRequested: "system_one_required",
-						deterministicGateRecords,
-						failedGates: ["system_one_required_but_unavailable", "semantic_gate_unavailable"],
-						requiredNextProof: ["provide_calibrated_decision_engine"],
-						fallbackChain: [],
-					};
-				}
-
-				try {
-					const semanticResult = await context.semanticEvaluator.evaluateCompletion(objectiveId, options);
-					options?.signal?.throwIfAborted();
-					if (semanticResult.passed) {
-						const bundle = buildDeliveryBundle({
-							objectiveId,
-							terminalStatus: "complete",
-							sourceRevision: candidateRevision,
-							acceptance: { criteria: requiredCriteria, evidence: evidenceList },
-							verification: deterministicGateRecords,
-							artifacts,
-							limitations,
-							decisionRefs: semanticResult.decisionRef ? [semanticResult.decisionRef] : undefined,
-							assuranceProfileRequested: "system_one_required",
-							assuranceProfileUsed: "system_one_required",
-							diffDigest: snapshot?.digest,
-						});
-
-						return {
-							verdict: "complete",
-							assuranceProfileRequested: "system_one_required",
-							assuranceProfileUsed: "system_one_required",
-							deterministicGateRecords,
-							semanticRefs: semanticResult.decisionRef ? [semanticResult.decisionRef] : [],
-							failedGates: [],
-							requiredNextProof: [],
-							fallbackChain: [],
-							deliveryBundle: bundle,
-							candidateSnapshot: snapshot,
-						};
-					}
-
-					return {
-						verdict: "not_complete",
-						assuranceProfileRequested: "system_one_required",
-						deterministicGateRecords,
-						failedGates: semanticResult.failedGates
-							? [...semanticResult.failedGates]
-							: ["semantic_verification_failed"],
-						requiredNextProof: ["resolve_semantic_gates"],
-						fallbackChain: [],
-					};
-				} catch (_err) {
-					options?.signal?.throwIfAborted();
-					// FIN-066: Semantic exception never directly becomes success
-					return {
-						verdict: "not_complete",
-						assuranceProfileRequested: "system_one_required",
-						deterministicGateRecords,
-						failedGates: ["semantic_evaluation_exception"],
-						requiredNextProof: ["retry_semantic_evaluation"],
-						fallbackChain: [],
-					};
-				}
-			}
-
-			default: {
-				// FIN-063: Semantic enhanced with explicit gate-backed fallback
-				fallbackChain.push("semantic_enhanced");
-
-				let semanticPassed = false;
-				let semanticRef: string | undefined;
-
-				if (context.semanticEvaluator) {
-					try {
-						const semanticResult = await context.semanticEvaluator.evaluateCompletion(objectiveId, options);
-						options?.signal?.throwIfAborted();
-						if (semanticResult.passed) {
-							semanticPassed = true;
-							semanticRef = semanticResult.decisionRef;
-						} else {
-							return {
-								verdict: "not_complete",
-								assuranceProfileRequested: profile,
-								deterministicGateRecords,
-								failedGates: [...(semanticResult.failedGates ?? ["semantic_check_failed"])],
-								requiredNextProof: ["verify_finding_revise_and_recheck"],
-								fallbackChain,
-							};
-						}
-					} catch (err) {
-						options?.signal?.throwIfAborted();
-						// Exception recorded in fallback chain
-						fallbackChain.push(`semantic_exception:${String(err)}`);
-					}
-				}
-
-				if (semanticPassed) {
-					const bundle = buildDeliveryBundle({
-						objectiveId,
-						terminalStatus: "complete",
-						sourceRevision: candidateRevision,
-						acceptance: { criteria: requiredCriteria, evidence: evidenceList },
-						verification: deterministicGateRecords,
-						artifacts,
-						limitations,
-						decisionRefs: semanticRef ? [semanticRef] : undefined,
-						assuranceProfileRequested: "semantic_enhanced",
-						assuranceProfileUsed: "semantic_enhanced",
-					});
-
-					return {
-						verdict: "complete",
-						assuranceProfileRequested: "semantic_enhanced",
-						assuranceProfileUsed: "semantic_enhanced",
-						deterministicGateRecords,
-						semanticRefs: semanticRef ? [semanticRef] : [],
-						failedGates: [],
-						requiredNextProof: [],
-						fallbackChain,
-						deliveryBundle: bundle,
-					};
-				}
-
-				// Fallback is explicit policy:
-				const fallback = context.fallbackPolicy ?? "mechanical";
-				fallbackChain.push(`fallback_to:${fallback}`);
-
-				if (fallback === "hold_semantic_gate") {
-					return {
-						verdict: "not_complete",
-						assuranceProfileRequested: "semantic_enhanced",
-						deterministicGateRecords,
-						failedGates: failedGates.length > 0 ? failedGates : ["semantic_gate_unmet"],
-						requiredNextProof: ["satisfy_semantic_gate"],
-						fallbackChain,
-					};
-				}
-
-				if (fallback === "mechanical_plus_reviewer" && context.reviewer) {
-					try {
-						const review = await context.reviewer.review({
-							objectiveId,
-							sourceRevision: candidateRevision,
-							acceptanceMatrix: { criteria: requiredCriteria, evidence: evidenceList },
-						});
-						await assertReviewedCandidateCurrent();
-						if (review.passed) {
-							const bundle = buildDeliveryBundle({
-								objectiveId,
-								terminalStatus: "complete",
-								sourceRevision: candidateRevision,
-								acceptance: { criteria: requiredCriteria, evidence: evidenceList },
-								verification: deterministicGateRecords,
-								artifacts,
-								limitations,
-								reviewerRefs: [review.reviewerRef],
-								assuranceProfileRequested: "semantic_enhanced",
-								assuranceProfileUsed: "mechanical_plus_reviewer",
-							});
-
-							return {
-								verdict: "complete",
-								assuranceProfileRequested: "semantic_enhanced",
-								assuranceProfileUsed: "mechanical_plus_reviewer",
-								deterministicGateRecords,
-								reviewerRefs: [review.reviewerRef],
-								failedGates: [],
-								requiredNextProof: [],
-								fallbackChain,
-								deliveryBundle: bundle,
-							};
-						}
-					} catch {
-						options?.signal?.throwIfAborted();
-						// Reviewer failed under fallback
-					}
-					return {
-						verdict: "not_complete",
-						assuranceProfileRequested: "semantic_enhanced",
-						deterministicGateRecords,
-						failedGates: ["reviewer_fallback_failed"],
-						requiredNextProof: ["resolve_reviewer_failures"],
-						fallbackChain,
-					};
-				}
-
-				if (fallback === "mechanical") {
-					// Fallback to mechanical passes deterministic gates
-					const bundle = buildDeliveryBundle({
-						objectiveId,
-						terminalStatus: "complete",
-						sourceRevision: candidateRevision,
-						acceptance: { criteria: requiredCriteria, evidence: evidenceList },
-						verification: deterministicGateRecords,
-						artifacts,
-						limitations,
-						assuranceProfileRequested: "semantic_enhanced",
-						assuranceProfileUsed: "mechanical",
-					});
-
-					return {
-						verdict: "complete",
-						assuranceProfileRequested: "semantic_enhanced",
-						assuranceProfileUsed: "mechanical",
-						deterministicGateRecords,
-						failedGates: [],
-						requiredNextProof: [],
-						fallbackChain,
-						deliveryBundle: bundle,
-					};
-				}
-
-				return {
-					verdict: "not_complete",
-					assuranceProfileRequested: "semantic_enhanced",
-					deterministicGateRecords,
-					failedGates: ["unknown_fallback_policy"],
-					requiredNextProof: ["configure_valid_fallback"],
-					fallbackChain,
-				};
-			}
+			const fallback = context.fallbackPolicy ?? "mechanical";
+			fallbackChain.push(`fallback_to:${fallback}`);
+			if (fallback === "hold_semantic_gate") return reject(["semantic_gate_unmet"], "satisfy_semantic_gate");
+			if (fallback === "mechanical") return complete(fallback);
+			if (fallback !== "mechanical_plus_reviewer")
+				return reject(["unknown_fallback_policy"], "configure_valid_fallback");
 		}
-	}
-}
+
+		if (profile !== "mechanical_plus_reviewer" && profile !== "semantic_enhanced")
+			return reject(["unknown_completion_profile"], "configure_valid_profile");
+		if (!context.reviewer) return reject(["reviewer_unavailable"], "invoke_independent_reviewer");
+		try {
+			const review = await context.reviewer.review({
+				objectiveId,
+				sourceRevision: candidateRevision,
+				acceptanceMatrix: acceptance,
+			});
+			options?.signal?.throwIfAborted();
+			if (review.passed === true)
+				return complete("mechanical_plus_reviewer", { reviewerRefs: [review.reviewerRef] });
+			if (profile === "mechanical_plus_reviewer")
+				return reject(["reviewer_rejected", ...(review.blockingIssues ?? [])], "address_reviewer_feedback", [
+					review.reviewerRef,
+				]);
+		} catch {
+			options?.signal?.throwIfAborted();
+			if (profile === "mechanical_plus_reviewer") return reject(["reviewer_exception"], "retry_reviewer");
+		}
+		return reject(["reviewer_fallback_failed"], "resolve_reviewer_failures");
+	},
+};

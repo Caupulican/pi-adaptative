@@ -16,6 +16,7 @@ import type { SourceInfo } from "../../core/source-info.ts";
 import type { BashResult } from "../../core/tools/schemas/bash.ts";
 import type { AgentMessage, ThinkingLevel } from "../../kernel/index.ts";
 import type { CompactionResult } from "../../kernel/node.ts";
+import { isRecordObject } from "../../kernel/utils/value-guards.ts";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -82,9 +83,8 @@ export type RpcCommand =
 	// Commands (available for invocation via prompt)
 	| { id?: string; type: "get_commands" };
 
-function isRpcImageContent(value: unknown): value is ImageContent {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const record = value as Record<string, unknown>;
+function isRpcImageContent(record: unknown): record is ImageContent {
+	if (!isRecordObject(record)) return false;
 	return record.type === "image" && typeof record.data === "string" && typeof record.mimeType === "string";
 }
 
@@ -101,9 +101,8 @@ function hasOptionalBoolean(value: unknown): boolean {
 }
 
 /** Fail-closed runtime decoder for the full untrusted JSONL command union. */
-export function decodeRpcCommand(value: unknown): RpcCommand | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-	const record = value as Record<string, unknown>;
+export function decodeRpcCommand(record: unknown): RpcCommand | undefined {
+	if (!isRecordObject(record)) return undefined;
 	if (typeof record.type !== "string" || (record.id !== undefined && typeof record.id !== "string")) {
 		return undefined;
 	}
@@ -434,9 +433,8 @@ export type RpcExtensionUIResponse =
 	| { type: "extension_ui_response"; id: string; cancelled: true };
 
 /** Fail-closed decoder for the untrusted JSONL extension-UI boundary. */
-export function decodeRpcExtensionUIResponse(value: unknown): RpcExtensionUIResponse | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-	const record = value as Record<string, unknown>;
+export function decodeRpcExtensionUIResponse(record: unknown): RpcExtensionUIResponse | undefined {
+	if (!isRecordObject(record)) return undefined;
 	if (record.type !== "extension_ui_response" || typeof record.id !== "string") return undefined;
 	const isCancelled = record.cancelled === true;
 	const hasValue = typeof record.value === "string";

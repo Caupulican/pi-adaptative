@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../utils/sha256.ts";
 import type { SessionEntry } from "./session-entries.ts";
 import type { SessionMessageBatchEntry } from "./session-manager.ts";
 
@@ -74,7 +74,7 @@ export function captureSessionAppendWriteIdentity(
 			identity.entries.map((entry, index) =>
 				Object.freeze({
 					...entry,
-					encodedDigest: createHash("sha256").update(encodedEntries[index]!).digest("hex"),
+					encodedDigest: sha256Hex(encodedEntries[index]!),
 				}),
 			),
 		),

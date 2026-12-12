@@ -153,78 +153,25 @@ function scanTerminalPrefix(text: string, keepWidth: number, stopAfterWidth: num
 	let width = 0;
 	let totalWidth = 0;
 	let keepContiguousPrefix = true;
-	let overflowed = false;
-
-	if (!text.includes("\x1b") && !text.includes("\t")) {
-		for (const { segment } of graphemeSegmenter.segment(text)) {
-			const segmentWidth = graphemeWidth(segment);
-			if (keepContiguousPrefix && width + segmentWidth <= keepWidth) {
-				parts.push(segment);
-				width += segmentWidth;
-			} else {
-				keepContiguousPrefix = false;
-			}
-			totalWidth += segmentWidth;
-			if (totalWidth > stopAfterWidth) {
-				overflowed = true;
-				break;
-			}
-		}
-		return { text: parts.join(""), width, totalWidth, overflowed };
-	}
-
 	const pendingAnsi: string[] = [];
-	let index = 0;
-
-	while (index < text.length) {
-		const ansi = extractAnsiCode(text, index);
-		if (ansi) {
-			pendingAnsi.push(ansi.code);
-			index += ansi.length;
-			continue;
-		}
-
-		if (text[index] === "\t") {
-			if (keepContiguousPrefix && width + 3 <= keepWidth) {
-				movePendingParts(parts, pendingAnsi);
-				parts.push("\t");
-				width += 3;
-			} else {
-				keepContiguousPrefix = false;
-				pendingAnsi.length = 0;
-			}
-			totalWidth += 3;
-			index++;
-			if (totalWidth > stopAfterWidth) {
-				overflowed = true;
-				break;
-			}
-			continue;
-		}
-
-		const end = findTextRunEnd(text, index);
-		for (const { segment } of graphemeSegmenter.segment(text.slice(index, end))) {
-			const segmentWidth = graphemeWidth(segment);
+	walkStyledLine(
+		text,
+		(code) => {
+			if (keepContiguousPrefix) pendingAnsi.push(code);
+		},
+		(segment, segmentWidth) => {
 			if (keepContiguousPrefix && width + segmentWidth <= keepWidth) {
 				movePendingParts(parts, pendingAnsi);
 				parts.push(segment);
 				width += segmentWidth;
 			} else {
 				keepContiguousPrefix = false;
-				pendingAnsi.length = 0;
 			}
-
 			totalWidth += segmentWidth;
-			if (totalWidth > stopAfterWidth) {
-				overflowed = true;
-				break;
-			}
-		}
-		if (overflowed) break;
-		index = end;
-	}
-
-	return { text: parts.join(""), width, totalWidth, overflowed };
+			return totalWidth > stopAfterWidth;
+		},
+	);
+	return { text: parts.join(""), width, totalWidth, overflowed: totalWidth > stopAfterWidth };
 }
 
 function truncateFragmentToWidth(text: string, maxWidth: number): { text: string; width: number } {
@@ -434,8 +381,6 @@ function splitIntoTokensWithAnsi(text: string): string[] {
  */
 const pooledWrapTracker = new AnsiCodeTracker();
 let pooledWrapTrackerBusy = false;
-const pooledWrapLineTracker = new AnsiCodeTracker();
-let pooledWrapLineTrackerBusy = false;
 
 export function wrapTextWithAnsi(text: string, width: number): string[] {
 	if (!text) {
@@ -457,12 +402,12 @@ export function wrapTextWithAnsi(text: string, width: number): string[] {
 		for (const inputLine of inputLines) {
 			// Prepend active ANSI codes from previous lines (except for first line)
 			const prefix = result.length > 0 ? tracker.getActiveCodes() : "";
-			const wrappedLines = wrapSingleLine(prefix + inputLine, width);
+			// The carried codes become input to the first token, including an overlong first word.
+			if (prefix) tracker.clear();
+			const wrappedLines = wrapSingleLine(prefix + inputLine, width, tracker);
 			for (const wrappedLine of wrappedLines) {
 				result.push(wrappedLine);
 			}
-			// Update tracker with codes from this line for next iteration
-			updateTrackerFromText(inputLine, tracker);
 		}
 	} finally {
 		if (!ownTracker) {
@@ -474,15 +419,16 @@ export function wrapTextWithAnsi(text: string, width: number): string[] {
 	return result.length > 0 ? result : [""];
 }
 
-function breakPlainAsciiWord(word: string, width: number): string[] {
+function breakPlainAsciiWord(word: string, width: number, activeCodes = "", lineEndReset = ""): string[] {
 	const lines: string[] = [];
 	for (let start = 0; start < word.length; start += width) {
-		lines.push(word.slice(start, start + width));
+		const isFinal = start + width >= word.length;
+		lines.push(`${activeCodes}${word.slice(start, start + width)}${isFinal ? "" : lineEndReset}`);
 	}
 	return lines;
 }
 
-function wrapSingleLine(line: string, width: number): string[] {
+function wrapSingleLine(line: string, width: number, tracker: AnsiCodeTracker): string[] {
 	if (!line) {
 		return [""];
 	}
@@ -491,96 +437,76 @@ function wrapSingleLine(line: string, width: number): string[] {
 		return breakPlainAsciiWord(line, width);
 	}
 
-	const visibleLength = visibleWidth(line);
-	if (visibleLength <= width) {
+	if (visibleWidth(line) <= width) {
+		updateTrackerFromText(line, tracker);
 		return [line];
 	}
 
 	const wrapped: string[] = [];
-	const ownTracker = pooledWrapLineTrackerBusy;
-	const tracker = ownTracker ? new AnsiCodeTracker() : pooledWrapLineTracker;
-	if (!ownTracker) {
-		pooledWrapLineTrackerBusy = true;
-		tracker.clear();
-	}
-	try {
-		const tokens = splitIntoTokensWithAnsi(line);
+	const tokens = splitIntoTokensWithAnsi(line);
 
-		const currentParts: string[] = [];
-		let currentVisibleLength = 0;
+	const currentParts: string[] = [];
+	let currentVisibleLength = 0;
 
-		for (const token of tokens) {
-			const tokenVisibleLength = visibleWidth(token);
-			const isWhitespace = token.trim() === "";
+	for (const token of tokens) {
+		const tokenVisibleLength = visibleWidth(token);
+		const isWhitespace = token.trim() === "";
 
-			// Token itself is too long - break it character by character
-			if (tokenVisibleLength > width && !isWhitespace) {
-				if (currentParts.length > 0) {
-					// Add specific reset for underline only (preserves background)
-					const lineEndReset = tracker.getLineEndReset();
-					if (lineEndReset) currentParts.push(lineEndReset);
-					wrapped.push(currentParts.join(""));
-					currentParts.length = 0;
-					currentVisibleLength = 0;
-				}
-
-				// Break long token - breakLongWord handles its own resets
-				const broken = breakLongWord(token, width, tracker);
-				for (let i = 0; i < broken.length - 1; i++) {
-					wrapped.push(broken[i]!);
-				}
-				const finalBrokenLine = broken[broken.length - 1] ?? "";
-				currentParts.push(finalBrokenLine);
-				currentVisibleLength = visibleWidth(finalBrokenLine);
-				continue;
-			}
-
-			// Check if adding this token would exceed width
-			const totalNeeded = currentVisibleLength + tokenVisibleLength;
-
-			if (totalNeeded > width && currentVisibleLength > 0) {
-				// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
-				let lineToWrap = currentParts.join("").trimEnd();
+		// Token itself is too long - break it character by character
+		if (tokenVisibleLength > width && !isWhitespace) {
+			if (currentParts.length > 0) {
+				// Add specific reset for underline only (preserves background)
 				const lineEndReset = tracker.getLineEndReset();
-				if (lineEndReset) {
-					lineToWrap += lineEndReset;
-				}
-				wrapped.push(lineToWrap);
+				if (lineEndReset) currentParts.push(lineEndReset);
+				wrapped.push(currentParts.join(""));
 				currentParts.length = 0;
-				if (isWhitespace) {
-					// Don't start new line with whitespace
-					const activeCodes = tracker.getActiveCodes();
-					if (activeCodes) currentParts.push(activeCodes);
-					currentVisibleLength = 0;
-				} else {
-					const activeCodes = tracker.getActiveCodes();
-					if (activeCodes) currentParts.push(activeCodes);
-					currentParts.push(token);
-					currentVisibleLength = tokenVisibleLength;
-				}
-			} else {
-				// Add to current line
-				currentParts.push(token);
-				currentVisibleLength += tokenVisibleLength;
+				currentVisibleLength = 0;
 			}
 
-			updateTrackerFromText(token, tracker);
+			// Break long token - breakLongWord handles its own resets
+			const broken = breakLongWord(token, width, tracker);
+			for (let i = 0; i < broken.length - 1; i++) {
+				wrapped.push(broken[i]!);
+			}
+			const finalBrokenLine = broken[broken.length - 1] ?? "";
+			currentParts.push(finalBrokenLine);
+			currentVisibleLength = visibleWidth(finalBrokenLine);
+			continue;
 		}
 
-		const currentLine = currentParts.join("");
-		if (currentLine) {
-			// No reset at end of final line - let caller handle it
-			wrapped.push(currentLine);
+		// Check if adding this token would exceed width
+		const totalNeeded = currentVisibleLength + tokenVisibleLength;
+
+		if (totalNeeded > width && currentVisibleLength > 0) {
+			// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
+			let lineToWrap = currentParts.join("").trimEnd();
+			const lineEndReset = tracker.getLineEndReset();
+			if (lineEndReset) {
+				lineToWrap += lineEndReset;
+			}
+			wrapped.push(lineToWrap);
+			currentParts.length = 0;
+			const activeCodes = tracker.getActiveCodes();
+			if (activeCodes) currentParts.push(activeCodes);
+			if (!isWhitespace) currentParts.push(token);
+			currentVisibleLength = isWhitespace ? 0 : tokenVisibleLength;
+		} else {
+			// Add to current line
+			currentParts.push(token);
+			currentVisibleLength += tokenVisibleLength;
 		}
 
-		// Trailing whitespace can cause lines to exceed the requested width
-		return wrapped.length > 0 ? wrapped.map((line) => line.trimEnd()) : [""];
-	} finally {
-		if (!ownTracker) {
-			tracker.clear();
-			pooledWrapLineTrackerBusy = false;
-		}
+		updateTrackerFromText(token, tracker);
 	}
+
+	const currentLine = currentParts.join("");
+	if (currentLine) {
+		// No reset at end of final line - let caller handle it
+		wrapped.push(currentLine);
+	}
+
+	// Trailing whitespace can cause lines to exceed the requested width
+	return wrapped.length > 0 ? wrapped.map((line) => line.trimEnd()) : [""];
 }
 
 export const PUNCTUATION_REGEX = /[(){}[\]<>.,;:'"!?+\-=*/\\|&%^$#@~`]/;
@@ -608,14 +534,7 @@ function finishBrokenWordLines(lines: string[], currentParts: string[]): string[
 
 function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): string[] {
 	if (width > 0 && isPrintableAscii(word)) {
-		const activeCodes = tracker.getActiveCodes();
-		const lineEndReset = tracker.getLineEndReset();
-		const lines: string[] = [];
-		for (let start = 0; start < word.length; start += width) {
-			const isFinal = start + width >= word.length;
-			lines.push(`${activeCodes}${word.slice(start, start + width)}${isFinal ? "" : lineEndReset}`);
-		}
-		return lines.length > 0 ? lines : [activeCodes];
+		return breakPlainAsciiWord(word, width, tracker.getActiveCodes(), tracker.getLineEndReset());
 	}
 
 	const initialCodes = tracker.getActiveCodes();
@@ -661,70 +580,32 @@ function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): s
 		return finishBrokenWordLines(lines, currentParts);
 	}
 
-	// First, separate ANSI codes from visible content
-	// We need to handle ANSI codes specially since they're not graphemes
-	let i = 0;
-	const segments: Array<{ type: "ansi" | "grapheme"; value: string }> = [];
-
-	while (i < word.length) {
-		const ansiResult = extractAnsiCode(word, i);
-		if (ansiResult) {
-			segments.push({ type: "ansi", value: ansiResult.code });
-			i += ansiResult.length;
-		} else {
-			const end = findTextRunEnd(word, i);
-			// Segment this non-ANSI portion into graphemes
-			const textPortion = word.slice(i, end);
-			for (const seg of graphemeSegmenter.segment(textPortion)) {
-				segments.push({ type: "grapheme", value: seg.segment });
+	walkStyledLine(
+		word,
+		(code) => {
+			currentParts.push(code);
+			tracker.process(code);
+		},
+		(segment, cells) => {
+			if (currentWidth + cells > width) {
+				currentParts = flushBrokenWordLine(lines, currentParts, tracker);
+				currentWidth = 0;
 			}
-			i = end;
-		}
-	}
-
-	// Now process segments
-	for (const seg of segments) {
-		if (seg.type === "ansi") {
-			currentParts.push(seg.value);
-			tracker.process(seg.value);
-			continue;
-		}
-
-		const grapheme = seg.value;
-		// Skip empty graphemes to avoid issues with string-width calculation
-		if (!grapheme) continue;
-
-		const graphemeWidth = visibleWidth(grapheme);
-
-		if (currentWidth + graphemeWidth > width) {
-			currentParts = flushBrokenWordLine(lines, currentParts, tracker);
-			currentWidth = 0;
-		}
-
-		currentParts.push(grapheme);
-		currentWidth += graphemeWidth;
-	}
-
+			currentParts.push(segment);
+			currentWidth += cells;
+			return false;
+		},
+	);
 	return finishBrokenWordLines(lines, currentParts);
 }
 
-/**
- * Apply background color to a line, padding to full width.
- *
- * @param line - Line of text (may contain ANSI codes)
- * @param width - Total width to pad to
- * @param bgFn - Background color function
- * @returns Line with background applied and padded to width
- */
-export function applyBackgroundToLine(line: string, width: number, bgFn: (text: string) => string): string {
-	// Calculate padding needed
-	const visibleLen = visibleWidth(line);
-	const paddingNeeded = Math.max(0, width - visibleLen);
-	const padding = " ".repeat(paddingNeeded);
+/** Pad to a minimum cell width without clipping an overlong line. */
+export function padLine(line: string, width: number): string {
+	return line + " ".repeat(Math.max(0, width - visibleWidth(line)));
+}
 
-	// Apply background to content + padding
-	const withPadding = line + padding;
-	return bgFn(withPadding);
+export function applyBackgroundToLine(line: string, width: number, bgFn: (text: string) => string): string {
+	return bgFn(padLine(line, width));
 }
 
 /**
@@ -914,12 +795,6 @@ function walkStyledLine(
 				i = safeEnd;
 				continue;
 			}
-		}
-		const ansi = extractAnsiCode(line, i);
-		if (ansi) {
-			onAnsi(ansi.code);
-			i += ansi.length;
-			continue;
 		}
 		const textEnd = findTextRunEnd(line, i);
 		for (const { segment } of graphemeSegmenter.segment(line.slice(i, textEnd))) {

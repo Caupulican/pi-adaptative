@@ -24,9 +24,15 @@ interface SearchFailure {
 	reason: string;
 }
 
+interface CachedHit extends Omit<WebSearchResult, "cached"> {
+	host: string;
+	path: string;
+	published: number;
+}
+
 interface CachedSearch {
 	succeeded: boolean;
-	results: Omit<WebSearchResult, "cached">[];
+	results: CachedHit[];
 	failures: SearchFailure[];
 }
 
@@ -51,19 +57,23 @@ function matchesDomain(hostname: string, names: readonly string[]): boolean {
 	return names.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
 }
 
-function normalizedHost(url: URL): string {
-	return url.hostname.replace(/\.$/u, "").toLowerCase();
+function normalizedHost(url: URL | null): string {
+	return url?.hostname.replace(/\.$/u, "").toLowerCase() ?? "";
 }
 
-function normalizedHit(hit: WebSearchHit, input: WebSearchQuery, cutoff?: number): WebSearchHit | undefined {
+function publishedWithin(date: number, cutoff: number, now = Date.now()): boolean {
+	return date >= cutoff && date <= now + 86_400_000;
+}
+
+function normalizedHit(
+	hit: WebSearchHit,
+	input: WebSearchQuery,
+	provider: WebSearchProvider,
+	cutoff?: number,
+): CachedHit | undefined {
 	if (hit.url.length > 2048) return undefined;
-	let url: URL;
-	try {
-		url = new URL(hit.url);
-	} catch {
-		return undefined;
-	}
-	if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return undefined;
+	const url = URL.parse(hit.url);
+	if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password) return undefined;
 	const hostname = normalizedHost(url);
 	if (
 		matchesDomain(hostname, input.excludeDomains) ||
@@ -71,8 +81,7 @@ function normalizedHit(hit: WebSearchHit, input: WebSearchQuery, cutoff?: number
 	)
 		return undefined;
 	const date = hit.publishedDate ? Date.parse(hit.publishedDate) : NaN;
-	const maxAllowedDate = Date.now() + 86_400_000;
-	if (cutoff !== undefined && (!Number.isFinite(date) || date < cutoff || date > maxAllowedDate)) return undefined;
+	if (cutoff !== undefined && !publishedWithin(date, cutoff)) return undefined;
 	url.hash = "";
 	for (const key of [...url.searchParams.keys()]) {
 		if (/^(utm_|fbclid$|gclid$)/iu.test(key)) url.searchParams.delete(key);
@@ -87,15 +96,30 @@ function normalizedHit(hit: WebSearchHit, input: WebSearchQuery, cutoff?: number
 		);
 	const title = display(hit.title, 240);
 	if (!title) return undefined;
-	return {
+	const publishedDate = Number.isFinite(date) ? new Date(date).toISOString() : undefined;
+	const normalized = {
 		title,
 		url: url.href,
 		snippet: display(hit.snippet, 800),
-		...(Number.isFinite(date) ? { publishedDate: new Date(date).toISOString() } : {}),
+		...(publishedDate && { publishedDate }),
+	};
+	const result = provider.redactResult ? provider.redactResult(normalized) : normalized;
+	if (!result) return undefined;
+	// A custom redactor may replace fields. Keep only metadata for the returned evidence.
+	const source = result.url === url.href ? url : URL.parse(result.url);
+	return {
+		...result,
+		provider: provider.name,
+		host: source === url ? hostname : normalizedHost(source),
+		path: source?.pathname.toLowerCase() ?? "",
+		published: result.publishedDate === publishedDate ? date : Date.parse(result.publishedDate ?? ""),
 	};
 }
 
-function rankAndDiversifyResults(entries: readonly WebSearchResult[], queries: readonly string[]): WebSearchResult[] {
+function rankAndDiversifyResults(
+	entries: readonly (CachedHit & { cached: boolean })[],
+	queries: readonly string[],
+): WebSearchResult[] {
 	if (entries.length === 0) return [];
 	const tokens = [
 		...new Set(
@@ -109,27 +133,16 @@ function rankAndDiversifyResults(entries: readonly WebSearchResult[], queries: r
 	].slice(0, 16);
 	const now = Date.now();
 	const recentCutoff = now - 90 * 86_400_000;
-	const maxAllowedDate = now + 86_400_000;
-	const scored = entries.map((entry, index) => {
+	const scored = entries.map(({ host, path, published, ...entry }, index) => {
 		const title = entry.title.toLowerCase();
 		const snippet = entry.snippet.toLowerCase();
-		let path = "";
-		let host = "";
-		try {
-			const parsed = new URL(entry.url);
-			host = normalizedHost(parsed);
-			path = parsed.pathname.toLowerCase();
-		} catch {
-			// URL was already validated by normalizedHit.
-		}
 		let relevance = 0;
 		for (const token of tokens) {
 			if (title.includes(token)) relevance += 2.5;
 			if (snippet.includes(token)) relevance += 1;
 			if (path.includes(token)) relevance += 0.5;
 		}
-		const published = entry.publishedDate ? Date.parse(entry.publishedDate) : NaN;
-		const recency = Number.isFinite(published) && published >= recentCutoff && published <= maxAllowedDate ? 0.5 : 0;
+		const recency = publishedWithin(published, recentCutoff, now) ? 0.5 : 0;
 		return { entry, host, index, score: relevance > 0 ? relevance + recency : 0 };
 	});
 	scored.sort((a, b) => b.score - a.score || a.index - b.index);
@@ -194,13 +207,10 @@ export async function searchWeb(
 							try {
 								const hits = await provider.search(criteria, owner);
 								succeeded = true;
-								const byUrl = new Map<string, Omit<WebSearchResult, "cached">>();
+								const byUrl = new Map<string, CachedHit>();
 								for (const hit of hits) {
-									const normalized = normalizedHit(hit, criteria, cutoff);
-									const result =
-										normalized && (provider.redactResult ? provider.redactResult(normalized) : normalized);
-									if (result && !byUrl.has(result.url))
-										byUrl.set(result.url, { ...result, provider: provider.name });
+									const result = normalizedHit(hit, criteria, provider, cutoff);
+									if (result && !byUrl.has(result.url)) byUrl.set(result.url, result);
 									if (byUrl.size >= limit) break;
 								}
 								if (!byUrl.size) continue;
@@ -227,7 +237,7 @@ export async function searchWeb(
 			}, signal),
 		),
 	);
-	const results = new Map<string, WebSearchResult>();
+	const results = new Map<string, CachedHit & { cached: boolean }>();
 	const failures = new Map<string, SearchFailure>();
 	for (const { value, cached } of batches) {
 		for (const item of value.results) {

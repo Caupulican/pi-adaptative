@@ -1,8 +1,7 @@
-import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { decodeExecutionContext, type ExecutionContext } from "../../kernel/index.ts";
 import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
-import { parseBoundedStringArray } from "./bounded-string-array.ts";
+import { isWorkerAuthorityPath, parseBoundedStringArray } from "./bounded-string-array.ts";
 import {
 	isHarnessCapability,
 	isResourcePointerKind,
@@ -129,13 +128,7 @@ function parseAuthority(
 		throw new WorkerExecutionContractError(`${label} authority is invalid.`);
 	}
 	const cwd = value.cwd;
-	if (
-		cwd !== undefined &&
-		(typeof cwd !== "string" ||
-			!cwd.trim() ||
-			cwd.length > MAX_WORKER_AUTHORITY_PATH_LENGTH ||
-			(!path.isAbsolute(cwd) && !path.win32.isAbsolute(cwd)))
-	) {
+	if (cwd !== undefined && !isWorkerAuthorityPath(cwd)) {
 		throw new WorkerExecutionContractError(`${label} authority cwd must be an absolute path.`);
 	}
 	const capabilities = stringArray(value.capabilities, `${label} authority capabilities`);
@@ -160,11 +153,7 @@ function parseAuthority(
 	const readPaths = stringArray(value.readPaths, `${label} authority readPaths`, pathArrayOptions);
 	const writePaths = stringArray(value.writePaths, `${label} authority writePaths`, pathArrayOptions);
 	const deniedPaths = stringArray(value.deniedPaths, `${label} authority deniedPaths`, pathArrayOptions);
-	if (
-		[...readPaths, ...writePaths, ...deniedPaths].some(
-			(entry) => !path.isAbsolute(entry) && !path.win32.isAbsolute(entry),
-		)
-	) {
+	if (![readPaths, writePaths, deniedPaths].every((paths) => paths.every(isWorkerAuthorityPath))) {
 		throw new WorkerExecutionContractError(`${label} authority paths must be absolute.`);
 	}
 	let budget: RiskBudget;

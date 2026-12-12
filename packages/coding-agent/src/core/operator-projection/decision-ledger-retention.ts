@@ -1,5 +1,5 @@
 /** Bounded age and row-count retention for `decision-ledger.sqlite`. */
-import type { SqliteDatabase } from "../context/sqlite-database.ts";
+import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 
 export interface DecisionLedgerTablePolicy {
 	readonly table: string;
@@ -108,9 +108,7 @@ export function pruneDecisionLedger(
 	);
 	const perTable: Record<string, number> = {};
 	let deletedRows = 0;
-	const ownTransaction = !database.isTransaction;
-	if (ownTransaction) database.exec("BEGIN IMMEDIATE");
-	try {
+	const prune = () => {
 		for (const entry of policy.tables) {
 			if (!existingTables.has(entry.table)) continue;
 			const tableDeleted = pruneDecisionLedgerTable(database, entry, nowMs);
@@ -124,11 +122,9 @@ export function pruneDecisionLedger(
 				.prepare("INSERT OR REPLACE INTO ledger_meta (key, value) VALUES ('last_pruned_at', ?)")
 				.run(String(Math.trunc(nowMs)));
 		}
-		if (ownTransaction) database.exec("COMMIT");
-	} catch (error) {
-		if (ownTransaction && database.isTransaction) database.exec("ROLLBACK");
-		throw error;
-	}
+	};
+	if (database.isTransaction) prune();
+	else withSqliteTransaction(database, prune, "Decision ledger retention");
 	if (!database.isTransaction) {
 		try {
 			const free = database.prepare("PRAGMA freelist_count").get()?.freelist_count;

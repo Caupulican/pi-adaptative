@@ -1,6 +1,6 @@
 import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import type { OutcomeEvidenceRow } from "./completion-evidence-gaps.ts";
-import type { ExecutionState } from "./types.ts";
+import type { ExecutionState, PlanStep } from "./types.ts";
 import { hasRepositoryOutcome, WORK_DIFF_PATCH_LIMIT, type WorkDiff } from "./work-diff.ts";
 
 export const MAX_PROJECTION_BYTES = 24 * 1024;
@@ -110,6 +110,17 @@ export class StateProjector {
 		return redactSecrets(text, this.userKeys);
 	}
 
+	private stepRequirements(step: Pick<PlanStep, "proof_obligations" | "allowed_paths">) {
+		return {
+			proof_obligations: step.proof_obligations.map((proof) => this.redactText(proof)),
+			allowed_paths: step.allowed_paths?.map((path) => this.redactText(path)),
+		};
+	}
+
+	private boundedGoal(goal: string): string {
+		return utf8PrefixByBytes(this.redactText(goal), 2000);
+	}
+
 	private constraints(state: ExecutionState) {
 		return state.objective.constraints.map((constraint) => ({
 			id: constraint.id,
@@ -161,16 +172,15 @@ export class StateProjector {
 		return boundedProjection(
 			{
 				objective: {
-					normalized_goal: utf8PrefixByBytes(this.redactText(state.objective.normalized_goal), 2000),
+					normalized_goal: this.boundedGoal(state.objective.normalized_goal),
 					constraints: this.constraints(state),
 					non_goals: state.objective.non_goals.map((ng) => this.redactText(ng)),
 				},
 				current_step: {
 					id: step.id,
-					goal: utf8PrefixByBytes(this.redactText(step.goal), 2000),
+					goal: this.boundedGoal(step.goal),
 					action_class: step.action_class,
-					proof_obligations: step.proof_obligations.map((obligation) => this.redactText(obligation)),
-					allowed_paths: step.allowed_paths?.map((path) => this.redactText(path)),
+					...this.stepRequirements(step),
 				},
 			},
 			{
@@ -212,13 +222,8 @@ export class StateProjector {
 				constraints: this.constraints(state),
 				current_step: {
 					id: step.id,
-					goal: utf8PrefixByBytes(this.redactText(step.goal), 2000),
-					...("proof_obligations" in step
-						? {
-								proof_obligations: step.proof_obligations.map((proof) => this.redactText(proof)),
-								allowed_paths: step.allowed_paths?.map((path) => this.redactText(path)),
-							}
-						: {}),
+					goal: this.boundedGoal(step.goal),
+					...("proof_obligations" in step ? this.stepRequirements(step) : {}),
 				},
 			},
 			{
@@ -249,14 +254,8 @@ export class StateProjector {
 			{
 				constraints: this.constraints(state),
 				current_step: {
-					goal: utf8PrefixByBytes(this.redactText(activeStep.goal), 2000),
-					...("id" in activeStep
-						? {
-								id: activeStep.id,
-								proof_obligations: activeStep.proof_obligations.map((proof) => this.redactText(proof)),
-								allowed_paths: activeStep.allowed_paths?.map((path) => this.redactText(path)),
-							}
-						: {}),
+					goal: this.boundedGoal(activeStep.goal),
+					...("id" in activeStep ? { id: activeStep.id, ...this.stepRequirements(activeStep) } : {}),
 				},
 				architecture_context: {
 					allowed_paths: state.repo.allowed_paths.map((filePath) => this.redactText(filePath)),
@@ -396,11 +395,7 @@ export class StateProjector {
 			},
 			active_steps: state.plan.steps
 				.filter(({ status }) => status === "active")
-				.map(({ id, proof_obligations, allowed_paths }) => ({
-					id,
-					proof_obligations: proof_obligations.map((proof) => this.redactText(proof)),
-					allowed_paths: allowed_paths?.map((path) => this.redactText(path)),
-				})),
+				.map((step) => ({ id: step.id, ...this.stepRequirements(step) })),
 			acceptance_matrix: acceptanceMatrix,
 			evidence_reference_contract:
 				"Resolve each outcome evidence or check observation reference by its id in the evidence table. An unresolved reference supplies no evidence. Constraint verified flags are recorded status, not independent proof.",

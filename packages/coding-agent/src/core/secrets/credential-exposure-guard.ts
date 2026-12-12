@@ -33,7 +33,12 @@ import {
 	mockCredentialFields,
 	mockedValue,
 } from "./credential-content-mock.ts";
-import type { CredentialPathPolicy, CredentialPathProbe, CredentialPathProtection } from "./credential-path-policy.ts";
+import type {
+	CredentialPathPolicy,
+	CredentialPathProbe,
+	CredentialPathProtection,
+	CredentialPathQueryKind,
+} from "./credential-path-policy.ts";
 import { createExposureMock, type ExposureMock, type ExposureTextKind, errorMaskFor } from "./exposure-mock.ts";
 import { createCredentialPathPolicy } from "./native-credential-path-probe.ts";
 import { pythonCredentialPathCandidates } from "./python-credential-literals.ts";
@@ -236,30 +241,12 @@ export function isProtectedCredentialPath(
 
 /** A filesystem fact the credential walk asks for, answered by the policy's synchronous or asynchronous method. */
 interface PathQuery {
-	readonly kind: "protected" | "token" | "file" | "storage" | "extension";
+	readonly kind: CredentialPathQueryKind;
 	readonly path: string;
 	readonly policy: CredentialPathPolicy;
 }
 type PathAnswer = boolean | undefined;
 type CredentialWalk<T> = Generator<PathQuery, T, PathAnswer>;
-
-const SYNC_PATH_ANSWERS: Record<PathQuery["kind"], (policy: CredentialPathPolicy, path: string) => PathAnswer> = {
-	protected: (policy, path) => policy.isProtected(path),
-	token: (policy, path) => policy.isProtectedToken(path),
-	file: (policy, path) => policy.isFile(path),
-	storage: (policy, path) => policy.containsProtectedPath(path),
-	extension: (policy, path) => policy.keepsExtension(path),
-};
-const ASYNC_PATH_ANSWERS: Record<
-	PathQuery["kind"],
-	(policy: CredentialPathPolicy, path: string, signal?: AbortSignal) => Promise<PathAnswer>
-> = {
-	protected: (policy, path, signal) => policy.isProtectedAsync(path, signal),
-	token: (policy, path, signal) => policy.isProtectedTokenAsync(path, signal),
-	file: (policy, path, signal) => policy.isFileAsync(path, signal),
-	storage: (policy, path, signal) => policy.containsProtectedPathAsync(path, signal),
-	extension: (policy, path, signal) => policy.keepsExtensionAsync(path, signal),
-};
 
 /** An absent or overlong candidate is an unknown file type; every other failure stays the caller's. */
 function missingFileAnswer(query: PathQuery, error: unknown): PathAnswer {
@@ -272,7 +259,7 @@ function runCredentialWalk<T>(walk: CredentialWalk<T>): T {
 	while (!step.done) {
 		let answer: PathAnswer;
 		try {
-			answer = SYNC_PATH_ANSWERS[step.value.kind](step.value.policy, step.value.path);
+			answer = step.value.policy.query(step.value.kind, step.value.path);
 		} catch (error) {
 			answer = missingFileAnswer(step.value, error);
 		}
@@ -287,7 +274,7 @@ async function runCredentialWalkAsync<T>(walk: CredentialWalk<T>, signal?: Abort
 		signal?.throwIfAborted();
 		let answer: PathAnswer;
 		try {
-			answer = await ASYNC_PATH_ANSWERS[step.value.kind](step.value.policy, step.value.path, signal);
+			answer = await step.value.policy.queryAsync(step.value.kind, step.value.path, signal);
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			answer = missingFileAnswer(step.value, error);

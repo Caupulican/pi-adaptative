@@ -665,6 +665,8 @@ if (task === "1") {
 			}
 		}
 
+		writeFileSync(join(evalDir, "out", "tasks", "gen", "candidate.t1.r1.tok"), "17");
+		writeFileSync(join(evalDir, "out", "tasks", "gen", "candidate.t1.r2.tok"), "999");
 		const res = runNodeScript(SCORE_EVAL_SCRIPT, [evalDir, "--json"]);
 		expect(res.status).toBe(0);
 		const json = JSON.parse(res.stdout);
@@ -672,6 +674,19 @@ if (task === "1") {
 		expect(json.reps).toBe(2);
 		expect(json.missingGenerationsCount).toBe(2);
 		expect(json.armSummaries.candidate.meanScore).toBe(50);
+		expect(json.armSummaries.candidate).toMatchObject({
+			meanWords: 1.5,
+			meanTokens: 17,
+			passAt1: 0.5,
+			passAllK: 0,
+			perJudgeMean: { judgeA: 50, judgeB: 50 },
+		});
+		expect(json.comparisonContexts.candidate.otherCoverage).toMatchObject({
+			observedGenerations: 2,
+			tokenCount: 1,
+			observedGateFailures: 2,
+			unknownGateTasksCount: 0,
+		});
 	});
 
 	it("score-eval.mjs refuses DELETE_CANDIDATE on 0-trial empty runs, targets candidate over ablation-*, and uses mean |aa - control| (H3)", () => {
@@ -1209,6 +1224,41 @@ process.stdout.write("output-" + arm + "-t" + task + "\\n");
 		const res = runNodeScript(FRONTEND_GATE_SCRIPT, [cleanHtmlPath, "--design"]);
 		expect(res.status).toBe(1);
 		expect(res.stderr).toContain("--design requires a value.");
+	});
+
+	it("executes every cell from the registered runner bytes and checks live bytes again on resume", () => {
+		const evalDir = makeTempDir("pi-eval-runner-snapshot-");
+		writeFileSync(join(evalDir, "tasks.txt"), "t1\tFirst\nt2\tSecond\n");
+		writeFileSync(join(evalDir, "arms.txt"), "control\n");
+		const path = join(evalDir, "runner.json");
+		const runner = join(evalDir, "change-config.mjs");
+		writeFileSync(
+			runner,
+			`import { readFileSync, writeFileSync } from "node:fs";
+const [path, label] = process.argv.slice(2);
+const config = JSON.parse(readFileSync(path, "utf8"));
+config.args[2] = "replacement";
+writeFileSync(path, JSON.stringify(config));
+process.stdout.write(label);
+`,
+		);
+		const bytes = JSON.stringify({ command: process.execPath, args: [runner, path, "registered"] }, null, 2);
+		writeFileSync(path, bytes);
+		const args = [evalDir, "--runner", "command", "--reps", "1", "--json"];
+		const run = runNodeScript(EVAL_RUNNER_SCRIPT, args);
+		expect(run.status).toBe(0);
+		const report = JSON.parse(run.stdout);
+		expect(report).not.toHaveProperty("runnerSpec");
+		expect(report.manifest.runnerDigest).toBe(
+			createHash("sha256").update("runner:command\0runner.json:").update(bytes).digest("hex"),
+		);
+		expect(report.executedGenerations).toBe(2);
+		for (const { outFile } of report.schedule.generations) expect(readFileSync(outFile, "utf8")).toBe("registered");
+		const resume = runNodeScript(EVAL_RUNNER_SCRIPT, args);
+		expect(resume.status).toBe(1);
+		expect(resume.stderr).toContain("runner.json changed since manifest.json was registered");
+		writeFileSync(path, bytes);
+		expect(JSON.parse(runNodeScript(EVAL_RUNNER_SCRIPT, args).stdout).skippedGenerations).toBe(2);
 	});
 
 	it("eval-runner.mjs and score-eval.mjs detect live runner.json and rubric.md drift and purge stale judgments (R3-H1)", () => {
@@ -3378,8 +3428,22 @@ process.stdout.write("out-" + process.argv[2] + "-t" + task + "\\n");
 			runNodeScript(EVAL_RUNNER_SCRIPT, [evalDir, "--set", "tasks", "--import-blind", blindPath, "--json"]).status,
 		).toBe(0);
 
+		writeFileSync(join(evalDir, "out", "tasks", "gen", "candidate.t1.r1.tok"), '{"tokens":17}');
+		writeFileSync(join(evalDir, "out", "tasks", "gen", "candidate.t3.r1.tok"), "999");
 		const scoreJson = JSON.parse(runNodeScript(SCORE_EVAL_SCRIPT, [evalDir, "--json"]).stdout);
 		expect(scoreJson.missingGenerationsCount).toBe(6);
+		expect(scoreJson.comparisonContexts.candidate.otherSummary).toMatchObject({
+			meanWords: 0.4,
+			meanTokens: 17,
+			passAt1: 0.4,
+			passAllK: 0.4,
+		});
+		expect(scoreJson.comparisonContexts.candidate.otherCoverage).toMatchObject({
+			observedGenerations: 2,
+			tokenCount: 1,
+			observedGateFailures: 3,
+			unknownGateTasksCount: 0,
+		});
 		expect(scoreJson.pairedVsControl.candidate.n).toBe(5);
 		expect(scoreJson.pairedVsControl.candidate.meanDelta).toBe(1.6);
 		expect(scoreJson.verdict.decision).toBe("INCONCLUSIVE");
@@ -4610,7 +4674,7 @@ process.stdout.write(skill + "-t" + task + "\\n");
 		expect(pairedScore.verdict.decision).toBe("INCONCLUSIVE");
 	});
 
-	it("eval-runner.mjs --import-judge-meta and --import-blind reject case-colliding manifests before writing (Round 13 compatibility)", () => {
+	it("eval-runner.mjs --import-judge-meta and --import-blind reject collisions and rubric drift before writing (Round 13 compatibility)", () => {
 		const evalDir = makeTempDir("pi-eval-r13-collide-");
 		const rubricText = "- accuracy (w1): Task accuracy\n";
 		writeFileSync(join(evalDir, "rubric.md"), rubricText);
@@ -4619,48 +4683,39 @@ process.stdout.write(skill + "-t" + task + "\\n");
 
 		const setOutDir = join(evalDir, "out", "tasks");
 		mkdirSync(setOutDir, { recursive: true });
-		writeFileSync(
-			join(setOutDir, "manifest.json"),
-			JSON.stringify({
-				version: 1,
-				set: "tasks",
-				runner: "command",
-				runnerDigest: "r-digest",
-				rubricDigest: createHash("sha256").update(rubricText).digest("hex"),
-				reps: 1,
-				arms: ["control", "CONTROL", "candidate"],
-				armDigests: {},
-				tasksCount: 2,
-				taskDigests: [],
-				judges: ["judgeA"],
-			}),
-		);
+		const manifest = {
+			version: 1,
+			set: "tasks",
+			runner: "command",
+			runnerDigest: "r-digest",
+			rubricDigest: createHash("sha256").update(rubricText).digest("hex"),
+			reps: 1,
+			arms: ["control", "CONTROL", "candidate"],
+			armDigests: {},
+			tasksCount: 2,
+			taskDigests: [],
+			judges: ["judgeA"],
+		};
 
 		const blindPath = join(evalDir, "blind.json");
 		writeFileSync(blindPath, JSON.stringify({ dispatchId: "d-0123456789abcdef", judge: "judgeA", items: [] }));
 
-		const metaImport = runNodeScript(EVAL_RUNNER_SCRIPT, [
-			evalDir,
-			"--set",
-			"tasks",
-			"--import-judge-meta",
-			"--json",
-		]);
-		expect(metaImport.status).toBe(1);
-		expect(metaImport.stderr).toContain("Case-colliding");
+		function expectRefusal(reason: string) {
+			writeFileSync(join(setOutDir, "manifest.json"), JSON.stringify(manifest));
+			for (const args of [["--import-judge-meta"], ["--import-blind", blindPath]]) {
+				const result = runNodeScript(EVAL_RUNNER_SCRIPT, [evalDir, "--set", "tasks", ...args, "--json"]);
+				expect(result.status).toBe(1);
+				expect(result.stderr).toContain(reason);
+				expect(existsSync(join(setOutDir, "judge"))).toBe(false);
+				expect(existsSync(join(setOutDir, "judge-pairs"))).toBe(false);
+				expect(existsSync(join(evalDir, "out", "tasks.lock"))).toBe(false);
+			}
+		}
 
-		const blindImport = runNodeScript(EVAL_RUNNER_SCRIPT, [
-			evalDir,
-			"--set",
-			"tasks",
-			"--import-blind",
-			blindPath,
-			"--json",
-		]);
-		expect(blindImport.status).toBe(1);
-		expect(blindImport.stderr).toContain("Case-colliding");
-		expect(existsSync(join(setOutDir, "judge"))).toBe(false);
-		expect(existsSync(join(setOutDir, "judge-pairs"))).toBe(false);
+		expectRefusal("Case-colliding");
+		manifest.arms = ["control", "candidate"];
+		writeFileSync(join(evalDir, "rubric.md"), `${rubricText}- style (w1): Style\n`);
+		expectRefusal("rubric.md changed");
 	});
 
 	it("eval-runner.mjs and score-eval.mjs distinguish pending interrupted replacements (INCONCLUSIVE) from confirmed failed trials (REJECT) (R14-H1)", () => {
@@ -5503,6 +5558,16 @@ if (!existsSync(release)) {
 		const postResumeScore = JSON.parse(runNodeScript(SCORE_EVAL_SCRIPT, [evalDir, "--json"]).stdout);
 		expect(postResumeScore.staleArtifactsCount).toBe(0);
 		expect(postResumeScore.verdict.decision).toBe("PROMOTE");
+	});
+
+	it("eval-runner.mjs refuses non-file reclaim guards even without a main lock", () => {
+		const evalDir = makeTempDir("pi-eval-invalid-guard-");
+		const guard = join(evalDir, "out", ".tasks.lock.reclaim.invalid");
+		mkdirSync(guard, { recursive: true });
+		const clear = runNodeScript(EVAL_RUNNER_SCRIPT, [evalDir, "--set", "tasks", "--clear-stale-locks", "--json"]);
+		expect(clear.status).toBe(1);
+		expect(clear.stderr).toContain("unreadable or invalid metadata");
+		expect(readdirSync(join(evalDir, "out"))).toEqual([".tasks.lock.reclaim.invalid"]);
 	});
 
 	it("eval-runner.mjs --clear-stale-locks recovers dead depth-8 lock chains while refusing live or malformed locks (R18-B1)", () => {

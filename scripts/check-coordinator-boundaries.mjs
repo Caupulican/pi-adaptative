@@ -2,7 +2,8 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const root = resolve(import.meta.dirname, "..");
+import { repoRoot as root } from "./lib/cli-flags.mjs";
+
 // Owner-approved headroom until the next coordinator refactor. Responsibility guards still apply.
 export const COORDINATOR_MAX_LINES = 8_000;
 

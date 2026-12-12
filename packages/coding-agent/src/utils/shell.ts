@@ -12,6 +12,7 @@ import {
 	POWERSHELL_ARGS,
 	POWERSHELL_STARTUP_PROBE_TIMEOUT_MS,
 } from "./powershell-session-protocol.ts";
+import { readLengthFramedField } from "./shell-sentinel-parser.ts";
 
 export { POWERSHELL_STARTUP_PROBE_TIMEOUT_MS } from "./powershell-session-protocol.ts";
 
@@ -423,10 +424,24 @@ function buildBashSubshellVarReset(argOffset: number, names: readonly string[]):
 	return `${cleanOne("__pi_u")}; for __pi_u in ${names.join(" ")}; do ${cleanOne('"$__pi_u"')}; done`;
 }
 
-function buildBashSnapshotCollector(emit: (fmtExpr: string, ...args: string[]) => string): string {
+function buildBashSnapshotCollector(argOffset: number): string {
+	function emit(fmtExpr: string, ...args: string[]): string {
+		return `'builtin' printf -v __pi_entry ${fmtExpr} ${args.join(" ")} && __pi_snap+="$__pi_entry"`;
+	}
 	const emitSaved = (name: string, presentSlot: number, valueSlot: number, attrSlot: number) =>
 		`[[ "$${attrSlot}" == *x* ]] && { if [[ -n "$${presentSlot}" ]]; then ${emit(`'${name}=%s:%s;'`, `"\${#${valueSlot}}"`, `"$${valueSlot}"`)}; else ${emit(`'${name}=-1:;'`)}; fi; }`;
 	return [
+		buildBashSubshellVarReset(argOffset, [
+			"IFS",
+			"__pi_k",
+			"__pi_l",
+			"__pi_v",
+			"__pi_d",
+			"__pi_seen",
+			"__pi_snap",
+			"__pi_entry",
+		]),
+		"__pi_snap=",
 		`'set' +a -f`,
 		`IFS=$'\\n'`,
 		`for __pi_k in $('builtin' compgen -e); do case "$__pi_k" in ${BASH_SNAPSHOT_SKIP_PATTERN}) continue;; esac; __pi_v=\${!__pi_k}; ${emit("'%s=%s:%s;'", '"$__pi_k"', `"\${#__pi_v}"`, '"$__pi_v"')}; done`,
@@ -438,14 +453,6 @@ function buildBashSnapshotCollector(emit: (fmtExpr: string, ...args: string[]) =
 	].join("; ");
 }
 
-function emitBashSnapshotToVar(fmtExpr: string, ...args: string[]): string {
-	return `'builtin' printf -v __pi_entry ${fmtExpr} ${args.join(" ")} && __pi_snap+="$__pi_entry"`;
-}
-
-function emitBashSnapshotToStdout(fmtExpr: string, ...args: string[]): string {
-	return args.length > 0 ? `'builtin' printf ${fmtExpr} ${args.join(" ")}` : `'builtin' printf ${fmtExpr}`;
-}
-
 function buildBashVarProbeSubshell(name: string): string {
 	if (name === "PATH") {
 		return `( ${BASH_CLEAR_BUILTIN_FUNC.replace(/\|\| 'exit' 1/gu, "|| 'exit' 2")}; if [[ -R PATH ]]; then ('unset' -n -- PATH) 2>/dev/null && 'exit' 11 || 'exit' 2; fi; if ( PATH=/dev/null ) 2>/dev/null; then 'exit' 10; fi; 'exit' 2 ) 2>/dev/null`;
@@ -454,19 +461,13 @@ function buildBashVarProbeSubshell(name: string): string {
 }
 
 /**
- * Pure-Bash subshell capturing exported scalars as length-framed `<name>=<bytes>:<value>;`
- * records (`-1` for unset-valued exports) via trusted builtin dispatch and verified C locale.
- */
-export const BASH_EXPORT_SNAPSHOT_EXPR = `$(if ${BASH_ENTER_POSIX_COND}; then 'set' -- "\${LC_ALL+1}" "\${LC_ALL-}" "\${LC_ALL@a}" "\${IFS+1}" "\${IFS-}" "\${IFS@a}" "\${PATH+1}" "\${PATH-}" "\${PATH@a}"; ${BASH_CLEAR_BUILTIN_FUNC}; ${BASH_NEUTRALIZE_PATH}; 'builtin' printf '' >/dev/null 2>&1 && 'builtin' declare -p >/dev/null 2>&1 && 'builtin' compgen -b >/dev/null 2>&1 && 'builtin' export -p >/dev/null 2>&1 && 'builtin' shopt -u nocasematch >/dev/null 2>&1 || 'exit' 1; ${buildBashEnsureCLocale(9)} || 'exit' 1; 'set' -- "\${@:1:9}"; ${buildBashSubshellVarReset(9, ["IFS", "__pi_k", "__pi_l", "__pi_v", "__pi_d", "__pi_seen"])}; ${buildBashSnapshotCollector(emitBashSnapshotToStdout)}; [[ 0 -eq 0 ]]; else [[ 0 -eq 1 ]]; fi)`;
-
-/**
  * Emit readonly harness functions installed once at Bash session startup (`__pi_wait_jobs`,
  * `__pi_pre_snap`, `__pi_finish`) paired with `'readonly' -f` locks so startup can chain every
  * definition and lock with `&&`.
  */
 export function buildBashBootstrapHelpers(): string[] {
-	const preSnapBody = `(if ${BASH_ENTER_POSIX_COND}; then 'set' -- "\${LC_ALL+1}" "\${LC_ALL-}" "\${LC_ALL@a}" "\${IFS+1}" "\${IFS-}" "\${IFS@a}" "\${PATH+1}" "\${PATH-}" "\${PATH@a}" "$1"; ${BASH_CLEAR_BUILTIN_FUNC}; ${BASH_NEUTRALIZE_PATH}; 'builtin' printf '' >/dev/null 2>&1 && 'builtin' declare -p >/dev/null 2>&1 && 'builtin' compgen -b >/dev/null 2>&1 && 'builtin' export -p >/dev/null 2>&1 && 'builtin' shopt -u nocasematch >/dev/null 2>&1 || 'exit' 1; ${buildBashEnsureCLocale(10)} || 'exit' 1; 'set' -- "\${@:1:10}"; ${buildBashSubshellVarReset(10, ["IFS", "__pi_k", "__pi_l", "__pi_v", "__pi_d", "__pi_seen", "__pi_snap", "__pi_entry"])}; __pi_snap=; ${buildBashSnapshotCollector(emitBashSnapshotToVar)}; 'builtin' printf '\\n\\036%s:pre:%s:%s\\036' "\${10}" "\${#__pi_snap}" "$__pi_snap"; fi) 2>/dev/null || [[ 0 -eq 0 ]]`;
-	const capturePart = ` 'set' -- "\${@:1:15}" "$({ 'set' -- "\${@:1:9}"; 'builtin' compgen -b >/dev/null 2>&1 && 'builtin' export -p >/dev/null 2>&1 && 'builtin' shopt -u nocasematch >/dev/null 2>&1 || 'exit' 1; ${buildBashSubshellVarReset(9, ["IFS", "__pi_k", "__pi_l", "__pi_v", "__pi_d", "__pi_seen", "__pi_snap", "__pi_entry"])}; __pi_snap=; ${buildBashSnapshotCollector(emitBashSnapshotToVar)}; 'builtin' printf '1%s' "$__pi_snap"; } 2>/dev/null)"; case "\${16-}" in 1*) 'set' -- "\${@:1:15}" "\${16#1}"; 'set' -- "\${@:1:15}" "\${#16}" "\${16}";; *) 'set' -- "\${@:1:15}" -1 '';; esac;`;
+	const preSnapBody = `(if ${BASH_ENTER_POSIX_COND}; then 'set' -- "\${LC_ALL+1}" "\${LC_ALL-}" "\${LC_ALL@a}" "\${IFS+1}" "\${IFS-}" "\${IFS@a}" "\${PATH+1}" "\${PATH-}" "\${PATH@a}" "$1"; ${BASH_CLEAR_BUILTIN_FUNC}; ${BASH_NEUTRALIZE_PATH}; 'builtin' printf '' >/dev/null 2>&1 && 'builtin' declare -p >/dev/null 2>&1 && 'builtin' compgen -b >/dev/null 2>&1 && 'builtin' export -p >/dev/null 2>&1 && 'builtin' shopt -u nocasematch >/dev/null 2>&1 || 'exit' 1; ${buildBashEnsureCLocale(10)} || 'exit' 1; 'set' -- "\${@:1:10}"; ${buildBashSnapshotCollector(10)}; 'builtin' printf '\\n\\036%s:pre:%s:%s\\036' "\${10}" "\${#__pi_snap}" "$__pi_snap"; fi) 2>/dev/null || [[ 0 -eq 0 ]]`;
+	const capturePart = ` 'set' -- "\${@:1:15}" "$({ 'set' -- "\${@:1:9}"; 'builtin' compgen -b >/dev/null 2>&1 && 'builtin' export -p >/dev/null 2>&1 && 'builtin' shopt -u nocasematch >/dev/null 2>&1 || 'exit' 1; ${buildBashSnapshotCollector(9)}; 'builtin' printf '1%s' "$__pi_snap"; } 2>/dev/null)"; case "\${16-}" in 1*) 'set' -- "\${@:1:15}" "\${16#1}"; 'set' -- "\${@:1:15}" "\${#16}" "\${16}";; *) 'set' -- "\${@:1:15}" -1 '';; esac;`;
 	const finishWriter = `(if ${BASH_ENTER_POSIX_COND}; then 'set' -- "\${LC_ALL+1}" "\${LC_ALL-}" "\${LC_ALL@a}" "\${IFS+1}" "\${IFS-}" "\${IFS@a}" "\${PATH+1}" "\${PATH-}" "\${PATH@a}" "$1" "$PWD" "$2" "$3"; ${BASH_CLEAR_BUILTIN_FUNC}; ${BASH_NEUTRALIZE_PATH}; 'builtin' printf '' >/dev/null 2>&1 && 'builtin' declare -p >/dev/null 2>&1 || 'exit' 1; if ${buildBashEnsureCLocale(13)}; then 'set' -- "\${@:1:13}" -1 ''; if [[ "\${13}" == 1 ]]; then${capturePart} else 'set' -- "\${@:1:15}" -1 ''; fi; 'builtin' printf '\\n\\036%s:v2:%s:%s:%s:%s:%s:%s:%s\\036' "\${12}" "\${10}" "\${#11}" "\${11}" "\${14}" "\${15}" "\${16}" "\${17}"; else 'builtin' printf '\\n\\036%s:%s\\036' "\${12}" "\${10}"; fi; else [[ 0 -eq 1 ]]; fi) || { if ${BASH_ENTER_POSIX_COND}; then 'exit' "$1"; fi; 'builtin' exit "$1" 2>/dev/null; 'command' exit "$1" 2>/dev/null; 'exit' "$1"; }`;
 	return [
 		[
@@ -539,27 +540,21 @@ export function parseExportListing(listing: Buffer | string): Map<string, string
 	let offset = 0;
 	while (offset < buffer.length) {
 		const eq = buffer.indexOf(0x3d, offset);
-		const colon = eq === -1 ? -1 : buffer.indexOf(0x3a, eq + 1);
-		if (eq === -1 || colon === -1) return null;
+		if (eq === -1) return null;
 		const name = buffer.subarray(offset, eq).toString("latin1");
-		const lenText = buffer.subarray(eq + 1, colon).toString("latin1");
 		if (!EXPORT_NAME_RE.test(name)) return null;
-		const valueStart = colon + 1;
-		const isUnset = lenText === "-1";
-		if (!isUnset && !/^\d+$/u.test(lenText)) return null;
-		const byteLength = isUnset ? 0 : Number.parseInt(lenText, 10);
-		const valueEnd = valueStart + byteLength;
-		if (!Number.isSafeInteger(byteLength) || valueEnd >= buffer.length || buffer[valueEnd] !== 0x3b) return null;
+		const field = readLengthFramedField(buffer, eq + 1, true);
+		if (!field || buffer[field.end] !== 0x3b) return null;
 		let value: string | null = null;
-		if (!isUnset) {
+		if (field.value !== undefined) {
 			try {
-				value = EXPORT_VALUE_DECODER.decode(buffer.subarray(valueStart, valueEnd));
+				value = EXPORT_VALUE_DECODER.decode(field.value);
 			} catch {
 				return null;
 			}
 		}
 		if (!VOLATILE_EXPORT_NAMES.has(name)) entries.set(name, value);
-		offset = valueEnd + 1;
+		offset = field.end + 1;
 	}
 	return entries;
 }

@@ -1,5 +1,5 @@
 import type { Context, Message, NativeToolSearchCompat, Tool, ToolResultMessage } from "./types.ts";
-import { isRecord } from "./utils/value-guards.ts";
+import { isRecord, sameElements } from "./utils/value-guards.ts";
 
 export const TOOL_SCHEMA_SEARCH_NAME = "tool_search";
 export const TOOL_SCHEMA_SEARCH_DETAILS_KIND = "deferred_tool_schema_search";
@@ -132,6 +132,10 @@ function estimatedTokens(characters: number): number {
 	return Math.ceil(characters / 4);
 }
 
+export function estimatedToolSchemaTokens(tool: Tool): number {
+	return estimatedTokens(schemaCharacters(tool));
+}
+
 function disclosureMetrics(
 	tools: readonly Tool[],
 	eagerToolNames: ReadonlySet<string>,
@@ -209,11 +213,11 @@ function residentToolNames(searchableTools: readonly Tool[]): Set<string> {
 	for (const tool of searchableTools) {
 		if (tool.neverDefer !== true) continue;
 		resident.add(tool.name);
-		tokens += estimatedTokens(schemaCharacters(tool));
+		tokens += estimatedToolSchemaTokens(tool);
 	}
 	for (const tool of searchableTools) {
 		if (resident.has(tool.name)) continue;
-		const cost = estimatedTokens(schemaCharacters(tool));
+		const cost = estimatedToolSchemaTokens(tool);
 		if (tokens + cost > DEFAULT_RESIDENT_TOOL_SCHEMA_TOKENS) continue;
 		resident.add(tool.name);
 		tokens += cost;
@@ -257,10 +261,9 @@ export function providerSendsToolSchemaSearch(plan: ToolSchemaDisclosurePlan): b
 	return plan.mode === "native" || plan.mode === "disclosed";
 }
 
-export function isToolSchemaSearchDetails(value: unknown): value is ToolSchemaSearchDetails {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const details = value as Record<string, unknown>;
+export function isToolSchemaSearchDetails(details: unknown): details is ToolSchemaSearchDetails {
 	return (
+		isRecord(details) &&
 		details.kind === TOOL_SCHEMA_SEARCH_DETAILS_KIND &&
 		typeof details.query === "string" &&
 		details.query.length >= 1 &&
@@ -473,10 +476,6 @@ function renderSearchResult(matches: readonly Tool[]): string {
 /** Rewritten search results by source message, with the tools they were resolved to. */
 const rewrittenSearchResults = new WeakMap<Message, { matches: readonly Tool[]; message: ToolResultMessage }>();
 
-function sameTools(left: readonly Tool[], right: readonly Tool[]): boolean {
-	return left.length === right.length && left.every((tool, index) => tool === right[index]);
-}
-
 /**
  * Harness disclosure of one request, for a provider without native tool search. Pure in its inputs, so every request
  * of one history renders the same bytes:
@@ -553,7 +552,7 @@ export function discloseToolSchemas(
 		if (matches === undefined || message.role !== "toolResult") return;
 		const cached = rewrittenSearchResults.get(message);
 		const rewritten: ToolResultMessage =
-			cached && sameTools(cached.matches, matches)
+			cached && sameElements(cached.matches, matches)
 				? cached.message
 				: { ...message, content: [{ type: "text", text: renderSearchResult(matches) }] };
 		if (rewritten !== cached?.message) rewrittenSearchResults.set(message, { matches, message: rewritten });

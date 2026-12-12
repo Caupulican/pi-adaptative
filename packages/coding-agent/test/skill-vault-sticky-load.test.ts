@@ -89,3 +89,25 @@ it("allocates pins released by the same batch's evictions", () => {
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+it("rechecks earlier skills against the catalog refreshed by a later file change", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-vault-reconcile-"));
+	try {
+		writeSkill(root, "first", "Earlier guidance.");
+		writeSkill(root, "second", "Later guidance.");
+		const discover = () => loadSkillsFromDir({ dir: root, source: "user" }).skills;
+		let skills = discover();
+		const refreshSkills = vi.fn(() => {
+			skills = discover().filter((skill) => skill.name !== "first");
+		});
+		const vault = new SkillVaultController({ getSkills: () => skills, refreshSkills });
+		expect(vault.loadMany(["first", "second"], "model")).toMatchObject({ ok: true });
+		writeSkill(root, "second", "Revised later guidance.");
+		const sections = vault.previewSkillSections();
+		expect(sections.map((section) => section.name)).toEqual(["second"]);
+		expect(sections[0]?.section).toContain("Revised later guidance.");
+		expect(refreshSkills).toHaveBeenCalledOnce();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

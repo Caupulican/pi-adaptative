@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { isPathWithinScope } from "../autonomy/path-scope.ts";
 
 type PathExists = (candidate: string) => boolean;
 
@@ -8,6 +9,17 @@ export function resolveWorkerWorkspacePath(cwd: string, candidate: string): stri
 	if (path.isAbsolute(candidate)) return path.resolve(candidate);
 	if (path.win32.isAbsolute(candidate)) return path.win32.normalize(candidate);
 	return path.resolve(cwd, candidate);
+}
+
+export function intersectPathScopes(admittedPaths: readonly string[], currentPaths: readonly string[]): string[] {
+	const intersections = admittedPaths.flatMap((admitted) =>
+		currentPaths.flatMap((current) => {
+			if (isPathWithinScope(current, admitted)) return [current];
+			if (isPathWithinScope(admitted, current)) return [admitted];
+			return [];
+		}),
+	);
+	return [...new Set(intersections.map((entry) => resolveWorkerWorkspacePath(entry, entry)))];
 }
 
 /** Resolve extra write roots and an explicit workspace focus against the same execution root. */

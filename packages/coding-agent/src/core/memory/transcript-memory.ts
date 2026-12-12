@@ -17,12 +17,12 @@
  * USER/MEMORY/OKF, declares a gate passed or marks a goal done.
  */
 
-import { createHash } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { SystemOneReceipt } from "../review/system-one-review-port.ts";
 import { semanticFailureReceipts } from "../review/system-one-review-port.ts";
 import { assertMemoryReadActive, type MemoryReadContext, type MemoryReadEvidence } from "./memory-read-context.ts";
-import { BatchAccount, CauseSlots, type TerminalHolds } from "./transcript-batch-account.ts";
+import { BatchAccount, CauseSlots } from "./transcript-batch-account.ts";
 import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
 import {
 	applyRevocationOf,
@@ -49,16 +49,12 @@ import {
 	isNodeDenied,
 } from "./transcript-frontier-reads.ts";
 import { HoldLedger } from "./transcript-hold-ledger.ts";
-import type {
-	DependencyVerdict,
-	JobOutcome,
-	PublishedRevocation,
-	SourceReadFailure,
-} from "./transcript-job-outcome.ts";
+import type { JobOutcome } from "./transcript-job-outcome.ts";
 import { ENUMERATION_PAGE_SPANS, enumerateSummaryLeaves } from "./transcript-leaf-enumeration.ts";
 import {
 	formatTranscriptSourceHandle,
 	isTerminalSummaryJobState,
+	sessionOfHandle,
 	TRANSCRIPT_CAPTURE_VERSION,
 	TRANSCRIPT_SUMMARY_CHANGED_IN_FLIGHT,
 	TRANSCRIPT_SUMMARY_MAX_BYTES,
@@ -76,7 +72,6 @@ import type {
 	TranscriptSummarizerPort,
 } from "./transcript-memory-ports.ts";
 import {
-	bounded,
 	CLAIM_SUPERSEDED_AFTER_SUMMARY,
 	CLAIM_SUPERSEDED_BEFORE_ADMISSION,
 	CLAIM_SUPERSEDED_BEFORE_DISPATCH,
@@ -87,19 +82,13 @@ import {
 	describeSaveRefusal,
 	forgetStateBlock,
 	holdReason,
-	MAX_HELD_REASON_CHARS,
 	persistenceHoldReason,
 	proofHoldReason,
 	READMISSION_WAIT_TEXT,
 	RECONCILIATION_WAITING,
 	receiptCause,
 } from "./transcript-memory-reason-text.ts";
-import type {
-	TranscriptMemoryModelWorkBlock,
-	TranscriptMemoryRevocationRecord,
-	TranscriptMemoryStatus,
-	TranscriptReadmissionWait,
-} from "./transcript-memory-status.ts";
+import type { TranscriptMemoryRevocationRecord, TranscriptMemoryStatus } from "./transcript-memory-status.ts";
 import {
 	enqueueReadmissionJobs,
 	readmissionCandidatesOf,
@@ -120,7 +109,12 @@ import {
 	spansExpired,
 	spanTimeOf,
 } from "./transcript-retention-policy.ts";
-import { ReceiptRetryState, RetryBackoff, StoreRetryState } from "./transcript-retry-backoff.ts";
+import {
+	type DeferredStoreWork,
+	ReceiptRetryState,
+	RetryBackoff,
+	StoreRetryState,
+} from "./transcript-retry-backoff.ts";
 import { TranscriptRunState } from "./transcript-run-lifecycle.ts";
 import {
 	abortDeniedJobInputs,
@@ -134,7 +128,7 @@ import {
 } from "./transcript-session-reconcile.ts";
 import {
 	type CoverageVerdict,
-	lineageStamp,
+	hasLineageStamp,
 	type SessionRuntime,
 	SessionRuntimes,
 	UNVERIFIED_LINEAGE_DIGEST,
@@ -153,7 +147,6 @@ import {
 	admissionRecordFromResult,
 	needsReadmission,
 	parseSemanticReceipt,
-	summaryTextDigest,
 	TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
 	type TranscriptSummaryAdmissionPort,
 	type TranscriptSummaryAdmissionRecord,
@@ -198,13 +191,12 @@ import {
 	afterTerminalOf,
 	forgetDenialOf,
 	readLiveDependencyOf,
-	readPublishedDependencyOf,
 	returnsClaimOf,
 	runSummaryJob,
 	SummarizerCallError,
 	settleAbortedJob,
 	settleJobFailure,
-	settlePublicationFailureOf,
+	settlePublicationOf,
 	thrownPublicationFailureOf,
 } from "./transcript-summary-settle.ts";
 import {
@@ -224,7 +216,7 @@ import {
 	type TranscriptSummaryStoreUnavailable,
 	type TranscriptSummaryWriter,
 } from "./transcript-summary-store.ts";
-import { countRecorded, owedKey, resultFromVerdict, verdictOf } from "./transcript-summary-verdict.ts";
+import { admissionWork, countRecorded, owedKey, resultFromVerdict, verdictOf } from "./transcript-summary-verdict.ts";
 
 export { TRANSCRIPT_MEMORY_CONTEXT_BYTES, TRANSCRIPT_MEMORY_CONTEXT_SPANS } from "./transcript-summary-build.ts";
 
@@ -323,7 +315,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		this.causes = new CauseSlots(() => this.ports.now());
 		// Reads of a forgotten session's text are refused at the catalog's one read gate from the moment it is recorded,
 		// while the nodes stay indexed for the removal that follows.
-		this.catalog.setDenial((node) => this.nodeDenied(node));
+		this.catalog.setDenial((node) => this.host.nodeDenied(node));
 		const owner = this;
 		this.host = {
 			batch: this.batch,
@@ -390,7 +382,6 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			pump: (...args) => this.pump(...args),
 			queueForgetRefresh: (...args) => this.queueForgetRefresh(...args),
 			readContext: (...args) => readSummaryContext(this.host, ...args),
-			readLiveDependency: (...args) => readLiveDependencyOf(this.host, ...args),
 			readmissionCandidates: (...args) => readmissionCandidatesOf(this.host, ...args),
 			readmissionFailed: (...args) => readmissionFailedOf(this.host, ...args),
 			readmissionRequest: (...args) => readmissionRequestFor(this.host, ...args),
@@ -405,22 +396,14 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			restartDiscovery: (...args) => restartDiscoveryOf(this.host, ...args),
 			resumeDeferredEnumeration: (...args) => this.resumeDeferredEnumeration(...args),
 			retentionCutoff: (...args) => retentionCutoffAt(this.host, ...args),
-			returnsClaim: (...args) => returnsClaimOf(this.host, ...args),
 			reusableDormant: (...args) => reusableDormantNode(this.host, ...args),
 			revokeDeadCoverage: (...args) => this.revokeDeadCoverage(...args),
 			sessionsOf: (...args) => sessionsOfNodes(this.host, ...args),
 			sessionTimestamp: (...args) => sessionTimestampOf(this.host, ...args),
-			settleAborted: (...args) => settleAbortedJob(this.host, ...args),
-			settleFailure: (...args) => settleJobFailure(this.host, ...args),
 			spanTime: (...args) => spanTimeOf(this.host, ...args),
 			summarizeChecked: (...args) => this.summarizeChecked(...args),
 			unapprovedWait: (...args) => unapprovedWaitOf(this.host, ...args),
 		};
-	}
-
-	/** Whether the permanent forget state denies this node: it names a forgotten session, or a summary it is built on does. */
-	private nodeDenied(node: TranscriptSummaryNode, seen: Set<string> = new Set()): boolean {
-		return isNodeDenied(this.host, node, seen);
 	}
 
 	// ---- lifecycle ----------------------------------------------------------------------------
@@ -573,9 +556,9 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 					// An invalidated session is revoked by its one read below, never read a second time here.
 					for (const sessionId of event.invalidatedSessionIds) this.sessions.markDue(sessionId);
 					const touched = new Set([...event.sessionIds, ...event.invalidatedSessionIds]);
-					for (const sessionId of touched) await this.reconcileSession(sessionId, scheduled);
+					for (const sessionId of touched) await this.host.reconcileSession(sessionId, scheduled);
 					// The index changed: held recovered leaves of sessions it did not name are tried again.
-					await this.reconcileHeldSessions(touched, scheduled);
+					await this.host.reconcileHeldSessions(touched, scheduled);
 					this.pump(scheduled);
 				});
 			}),
@@ -652,13 +635,13 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		// is tried again after the store backoff.
 		if (!(await this.retireLegacyCapture(epoch)) || !this.live(epoch)) return;
 		await this.anchorUndatedNodes(epoch);
-		await this.applyRetention(epoch);
+		await this.host.applyRetention(epoch);
 		// Nodes accepted before the admission contract are not approved: frontiers published with them are rebuilt without.
 		await this.republishFrontiers(
 			[...this.frontiers.keys()].filter((name) => this.frontierNotAdmitted(name)),
 			epoch,
 		);
-		await this.reconcileAll(epoch);
+		await reconcileAllSessions(this.host, epoch);
 		this.pump(epoch);
 	}
 
@@ -723,12 +706,12 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		const before = new Set(this.catalog.ids());
 		const gone = [...before].filter((id) => !state.nodes.has(id));
 		// Read before the mirror is replaced: the sessions of the nodes that are gone.
-		const goneSessions = this.sessionsOf(gone);
+		const goneSessions = this.host.sessionsOf(gone);
 		this.loadMirror(state);
 		this.sessions.clear();
 		const now = this.ports.now();
 		scheduler.revokeNodes(gone, now, { readmit: false });
-		this.endRevokedReadmissions(goneSessions, new Set(gone));
+		endRevokedReadmissionsOf(this.host, goneSessions, new Set(gone));
 		for (const node of state.nodes.values()) {
 			if (!before.has(node.id) && isCurrentCaptureNode(node)) scheduler.onNodeReady(node, now);
 		}
@@ -765,10 +748,10 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		}
 		if (!this.live(epoch)) {
 			// Durable already: the mirror takes it with its revision even though this run will not continue (C6).
-			this.mirrorRevocation(result, "invalidated", undefined, 0);
+			this.host.mirrorRevocation(result, "invalidated", undefined, 0);
 			return false;
 		}
-		await this.applyRevocation(result, epoch, { reason: "invalidated" });
+		await this.host.applyRevocation(result, epoch, { reason: "invalidated" });
 		return true;
 	}
 
@@ -891,14 +874,8 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			// state is adopted (and every pending removal applied) instead of only this revision number.
 			this.forgottenSessions.add(sessionId);
 			// Whatever the state read and the removal do next, the session's own model work stops now.
-			this.abortSession(sessionId);
-			this.forgets.addEarlyDropped(this.endSessionJobs(sessionId, "cancelled"));
-			let pending: string | undefined;
-			try {
-				pending = await this.refreshForgetState(scheduled);
-			} finally {
-				this.forgets.clearEarlyDropped();
-			}
+			endSessionJobsOf(this.host, sessionId, "cancelled", this.forgets);
+			const pending = await this.refreshForgetState(scheduled);
 			outcome = pending === undefined ? { status: "forgotten" } : { status: "forgotten", cleanupPending: pending };
 			this.pump(scheduled);
 		});
@@ -922,19 +899,11 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		const writer = this.run.writer;
 		if (!writer || !this.run.scheduler || !this.live(epoch))
 			return "the memory generation changed before the removal ran";
-		this.abortSession(sessionId);
-		const droppedReady = this.forgets.takeEarlyDropped() + this.endSessionJobs(sessionId, "cancelled");
+		const droppedReady = endSessionJobsOf(this.host, sessionId, "cancelled", this.forgets);
 		const dormantDenied = this.deniedDormantIds();
-		const result = await writer.revokeNodes(
-			(_id, entry) =>
-				entry.sessionId === sessionId || entry.contextRefs.some((handle) => handle.split(":")[1] === sessionId),
-			"retention",
-			{
-				dropSessionCursor: sessionId,
-				// Parked (dormant) nodes of the session and the ones that consulted it as context go with it.
-				purgeDormant: (id) => dormantDenied.has(id),
-			},
-		);
+		const result = await writer.revokeNodes(sessionId, "retention", {
+			purgeDormant: (id) => dormantDenied.has(id),
+		});
 		if (result.status === "unavailable") {
 			this.deferStoreWork(result.reason, { forgets: [sessionId] }, epoch);
 			return `removing the derived summaries of ${sessionId} could not be written: ${result.reason}`;
@@ -944,9 +913,10 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			this.fatal(reason);
 			return reason;
 		}
+		this.forgets.revocationPublished(sessionId);
 		// The mirror takes the revocation in the same step as its revision, before any later write: a later write's
 		// revision must never be adopted while revoked nodes are still indexed (contract C6).
-		await this.applyRevocation(result, epoch, { reason: "forgotten", dropSession: sessionId, droppedReady });
+		await this.host.applyRevocation(result, epoch, { reason: "forgotten", dropSession: sessionId, droppedReady });
 		// A forgotten session is never summarized again: its anchors and spent budgets can no longer matter.
 		// The session's finished jobs leave the list first: a later job save would write their carried budgets again.
 		this.run.scheduler?.dropTerminalJobsOfSession(sessionId);
@@ -1065,21 +1035,11 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 
 	// ---- admission ----------------------------------------------------------------------------
 
-	/** How many jobs each kind of hold holds, so no claim made for the first hold is read as true of all of them. */
-	/**
-	 * Why model summary work cannot run now, or undefined when it can. Exact copies never depend on it. Checked
-	 * before any provider call so a summary that admission could not follow is not paid for.
-	 */
-	private modelWorkBlock(): TranscriptMemoryModelWorkBlock | undefined {
-		return modelWorkBlockOf(this.host);
-	}
-
 	/** True while a persisted frontier names a summary that has no admission under the current contract. */
 	frontierNotAdmitted(lineageKey: string): boolean {
-		return frontierNotAdmittedAt(this.host, lineageKey);
+		return this.host.frontierNotAdmitted(lineageKey);
 	}
 
-	/** Parked jobs that are no longer queued (finished, stale, revoked) have nothing left to release. */
 	/** The persisted selection and its accepted nodes for one lineage, for the prompt projection to render. */
 	frontierSnapshot(lineageKey: string):
 		| {
@@ -1097,7 +1057,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	 * rule decides; approval stays with {@link frontierNotAdmitted}.
 	 */
 	frontierExpired(lineageKey: string): boolean {
-		return frontierExpiredAt(this.host, lineageKey);
+		return this.host.frontierExpired(lineageKey);
 	}
 
 	/**
@@ -1110,9 +1070,9 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			...this.catalogReadContext(options),
 			...(unavailable ? { unavailable } : {}),
 			unapprovedReason: (node) => {
-				const wait = this.unapprovedWait(node) ?? "not_yet_judged";
+				const wait = this.host.unapprovedWait(node) ?? "not_yet_judged";
 				return wait === "not_yet_judged"
-					? (this.modelWorkBlock()?.reason ?? READMISSION_WAIT_TEXT.not_yet_judged)
+					? (this.host.modelWorkBlock()?.reason ?? READMISSION_WAIT_TEXT.not_yet_judged)
 					: READMISSION_WAIT_TEXT[wait];
 			},
 		});
@@ -1138,7 +1098,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		return {
 			...options,
 			reader: this.ports.reader,
-			cutoff: () => this.retentionCutoff(),
+			cutoff: () => this.host.retentionCutoff(),
 			priority: "foreground",
 			...(options.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
 			confirm: (context = options) => this.confirmMirror(context),
@@ -1225,12 +1185,6 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		return this.run.starting
 			? { status: "pending", reason: "the summary hierarchy is still loading" }
 			: { status: "unavailable", reason: this.run.disabledReason ?? "the summary hierarchy is not running" };
-	}
-
-	/** Record what re-admission found for a node; `wait` says why a judgment has not happened or was discarded. */
-	/** Why an accepted node is not approved, or undefined when it is approved. Pure apart from the re-admission record. */
-	private unapprovedWait(node: TranscriptSummaryNode): TranscriptReadmissionWait | undefined {
-		return unapprovedWaitOf(this.host, node);
 	}
 
 	/**
@@ -1355,7 +1309,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	): void {
 		this.manifestRevision = revision;
 		const revokedSet = new Set(revoked);
-		this.endRevokedReadmissions(this.sessionsOf(revoked), revokedSet);
+		endRevokedReadmissionsOf(this.host, this.host.sessionsOf(revoked), revokedSet);
 		for (const id of revoked) {
 			this.catalog.unindex(id);
 		}
@@ -1375,45 +1329,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		};
 	}
 
-	/**
-	 * End the re-admission jobs of revoked nodes in these sessions: a judgment of a node that is gone is no longer wanted, so
-	 * its in-flight request is aborted rather than left to pay, and each ended job counts as stale.
-	 */
-	private endRevokedReadmissions(sessionIds: Iterable<string>, revoked: ReadonlySet<string>): void {
-		endRevokedReadmissionsOf(this.host, sessionIds, revoked);
-	}
-
-	/** Sessions that own any of these nodes. Call before the nodes are unindexed. */
-	private sessionsOf(nodeIds: readonly string[]): Set<string> {
-		return sessionsOfNodes(this.host, nodeIds);
-	}
-
-	/** End a session's jobs and count them in the open batch. */
-	private endSessionJobs(sessionId: string, to: "cancelled" | "stale"): number {
-		return endSessionJobsOf(this.host, sessionId, to);
-	}
-
-	private dropFrontiers(names: readonly string[]): void {
-		dropFrontierSelections(this.host, names);
-	}
-
 	// ---- reconcile ----------------------------------------------------------------------------
-
-	private reconcileAll(epoch: number): Promise<void> {
-		return reconcileAllSessions(this.host, epoch);
-	}
-
-	/**
-	 * Reach every session that still owns a recovered leaf held for reconciliation and was not visited: a session
-	 * deleted while pi was down, skipped or unsupported by the index, or beyond a listing that failed or was cut off.
-	 * The probe in {@link reconcileSession} ends a session that is gone through invalidation (its held jobs end stale)
-	 * and enumerates a readable one, which adopts and releases its held leaves. A probe that is unavailable leaves
-	 * them held; this runs again on the next index change and lifecycle timer wake (never by polling), until each is
-	 * reconciled or ended. Bounded by the held set.
-	 */
-	private reconcileHeldSessions(visited: ReadonlySet<string>, epoch: number): Promise<void> {
-		return reconcileHeldSessionsOf(this.host, visited, epoch);
-	}
 
 	/**
 	 * Remove anchors, spent budgets and dormant nodes of these sessions from the store and from the local mirrors. False
@@ -1439,42 +1355,6 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		// The only reclaim of spent budgets: a freed slot gives held work another chance (never a lost-proof scope).
 		if (result.spent > 0 && this.live(this.run.epoch)) this.releaseProofHolds(this.run.epoch);
 		return true;
-	}
-
-	/**
-	 * Reconcile one session and project the outcome onto its recovered leaves still held for reconciliation: the
-	 * one wrapper every caller uses (start-up discovery, index changes, held sessions, revocations). While the run
-	 * is live, an unanswered read sets their reason to its real cause, and a read that went through resets it to the
-	 * current waiting reason. It never releases a hold: only enumeration that adopts a leaf's budget does.
-	 */
-	private reconcileSession(sessionId: string, epoch: number): Promise<void> {
-		return reconcileSessionOf(this.host, sessionId, epoch);
-	}
-
-	/**
-	 * Probe, then revoke dead coverage or enumerate. Returns the real cause when the session could not be read now:
-	 * the probe (neither readable nor confirmed gone), the verification read after a lineage change, the read that
-	 * rediscovers the session after a revocation, or an enumeration page; undefined otherwise. It never projects:
-	 * the wrapper whose read started it does. Dead coverage is revoked when the runtime does not vouch for the probe's
-	 * lineage ({@link vouchesFor}: neither the verified digest nor, after a pure append, the verified stamp) or when
-	 * the index invalidated the session ({@link SessionRuntimes.isDue}); a due revocation is taken only by a read that
-	 * answers, and stays due when its verification does not. Every page the verification and the enumeration read
-	 * must carry the probe's {@link lineageStamp}: one that does not means the lineage moved during verification,
-	 * nothing is recorded and the revocation is due again. A read that enumerated certifies the cursor when the
-	 * runtime vouches for a lineage the cursor does not name ({@link certifyCursor}).
-	 */
-	private reconcileSessionRead(sessionId: string, epoch: number): Promise<string | undefined> {
-		return reconcileSessionReadOf(this.host, sessionId, epoch);
-	}
-
-	/**
-	 * Discovery of a session restarts from its cursor, the end of its live prefix: groups enumeration passed over
-	 * without a job (expired ones) may differ on the new lineage. The runtime vouches for `verified`, a verification
-	 * of the session's whole coverage its caller just completed with nothing dead left, else for the cursor's digest
-	 * as a fresh runtime does.
-	 */
-	private restartDiscovery(sessionId: string, runtime: SessionRuntime, verified: VerifiedLineage | undefined): void {
-		restartDiscoveryOf(this.host, sessionId, runtime, verified);
 	}
 
 	/**
@@ -1505,9 +1385,19 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		}
 		if (!this.live(epoch)) return;
 		// Not certified: the session's next read (or the store retry) certifies it.
-		if (result.status === "unavailable") this.deferStoreWork(result.reason, { sessions: [sessionId] }, epoch);
+		return this.mirrorWriteRefused(result, { sessions: [sessionId] }, epoch, `certifying the cursor of ${sessionId}`);
+	}
+
+	/** Only an acknowledged publication advances the mirror. A stale revision needs a complete reload. */
+	private async mirrorWriteRefused(
+		result: Exclude<TranscriptSummaryPublishResult, { status: "published" }>,
+		retry: DeferredStoreWork,
+		epoch: number,
+		operation: string,
+	): Promise<void> {
+		if (result.status === "unavailable") this.deferStoreWork(result.reason, retry, epoch);
 		else if (result.status === "stale_revision") await this.reloadMirror(epoch);
-		else this.fatal(`certifying the cursor of ${sessionId} was refused: ${result.status}`);
+		else this.fatal(`${operation} was refused: ${result.status}`);
 	}
 
 	/**
@@ -1523,12 +1413,12 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	 * read, every check at most 8 spans plus its context). A session that is gone is invalidated whole; a read
 	 * that does not answer decides nothing: no node is kept or revoked on missing evidence (expansion and
 	 * discovery revalidate every leaf live on their own) and the next read tries again.
-	 * After a change the session is read again through {@link reconcileSessionRead}, never through the wrapper:
+	 * After a change the session is read again through {@link reconcileSessionReadOf}, never through the wrapper:
 	 * that read's unanswered cause returns as `unreadable`, so the caller's wrapper projects it once. What is left
-	 * of the session passed this verification, so its runtime restarts vouching for it ({@link restartDiscovery}):
+	 * of the session passed this verification, so its runtime restarts vouching for it ({@link restartDiscoveryOf}):
 	 * the re-read verifies again only if the lineage moved since, or a mirror reload dropped the runtime.
-	 * Every page must carry `stamp`, the {@link lineageStamp} of the read that started the verification; a page
-	 * that does not means the lineage moved during verification: nothing is judged ({@link lineageMoved}).
+	 * Every page must carry `stamp`, the lineage stamp of the read that started the verification. A page
+	 * that does not means the lineage moved during verification: nothing is judged ({@link lineageMovedDuring}).
 	 * `unchanged` carries the digest of the newest page read, the lineage every check was verified on.
 	 */
 	private async revokeDeadCoverage(
@@ -1578,11 +1468,10 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 						cause: `verifying the lineage after a change: ${read.status}: ${read.reason}`,
 					};
 				}
-				const readStamp = lineageStamp(read);
-				if (readStamp === undefined || readStamp !== stamp) {
+				if (!hasLineageStamp(read, stamp)) {
 					return {
 						kind: "unreadable",
-						cause: this.lineageMoved(sessionId, "verifying the lineage after a change"),
+						cause: this.host.lineageMoved(sessionId, "verifying the lineage after a change"),
 					};
 				}
 				page = read;
@@ -1595,24 +1484,25 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		if (deadLeaves.size === 0 && deadJobs.length === 0) return { kind: "unchanged", digest: page?.lineageDigest };
 		const verified: VerifiedLineage | undefined = page ? { digest: page.lineageDigest, stamp } : undefined;
 		if (deadLeaves.size === 0) {
-			this.staleJobs(deadJobs);
+			staleJobsOf(this.host, deadJobs);
 			const runtime = this.sessions.get(sessionId);
-			if (runtime) this.restartDiscovery(sessionId, runtime, verified);
+			if (runtime) this.host.restartDiscovery(sessionId, runtime, verified);
 			this.markJobsDirty();
-			const unread = await this.reconcileSessionRead(sessionId, epoch);
+			const unread = await this.host.reconcileSessionRead(sessionId, epoch);
 			return unread === undefined ? { kind: "changed" } : { kind: "unreadable", cause: unread };
 		}
 		const result = await writer.revokeNodes(
 			(id, entry) =>
 				deadLeaves.has(id) ||
-				(entry.sessionId !== sessionId && entry.contextRefs.some((handle) => handle.split(":")[1] === sessionId)),
+				(entry.sessionId !== sessionId &&
+					entry.contextRefs.some((handle) => sessionOfHandle(handle) === sessionId)),
 			"invalidated",
 			// Their content is parked dormant: switching back republishes the identical identity without paying again.
 			{ park: true },
 		);
 		if (!this.live(epoch)) {
 			// Durable already: the mirror takes it with its revision even though this run will not continue (C6).
-			if (result.status === "published") this.mirrorRevocation(result, "invalidated", undefined, 0);
+			if (result.status === "published") this.host.mirrorRevocation(result, "invalidated", undefined, 0);
 			return { kind: "changed" };
 		}
 		if (result.status === "unavailable") {
@@ -1633,81 +1523,25 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			)
 				deadJobs.push(job.id);
 		}
-		this.staleJobs(deadJobs);
-		await this.applyRevocation(result, epoch, { reason: "invalidated", rereadSession: { sessionId, verified } });
-		const unread = await this.reconcileSessionRead(sessionId, epoch);
+		staleJobsOf(this.host, deadJobs);
+		await this.host.applyRevocation(result, epoch, { reason: "invalidated", rereadSession: { sessionId, verified } });
+		const unread = await this.host.reconcileSessionRead(sessionId, epoch);
 		return unread === undefined ? { kind: "changed" } : { kind: "unreadable", cause: unread };
-	}
-
-	/**
-	 * The lineage of a session moved while one derivation was reading it (a page's {@link lineageStamp} differs from
-	 * the read that started it): nothing that derivation gathered is recorded, and the session's next read verifies
-	 * its coverage whatever the digests say. Returns the cause.
-	 */
-	private lineageMoved(sessionId: string, during: string): string {
-		return lineageMovedDuring(this.host, sessionId, during);
-	}
-
-	/** End these jobs `stale` (their coverage is no longer live): in-flight work is aborted, the batch counts them. */
-	private staleJobs(jobIds: readonly string[]): void {
-		staleJobsOf(this.host, jobIds);
 	}
 
 	/** The session is gone: everything derived from it is revoked and its cursor dropped. */
 	private async invalidateSession(sessionId: string, epoch: number): Promise<void> {
 		const { writer, scheduler } = this.run;
 		if (!this.live(epoch) || !writer || !scheduler) return;
-		this.abortSession(sessionId);
-		const droppedReady = this.endSessionJobs(sessionId, "stale");
-		const result = await writer.invalidateSession(sessionId);
+		const droppedReady = endSessionJobsOf(this.host, sessionId, "stale");
+		const result = await writer.revokeNodes(sessionId, "invalidated");
 		if (result.status === "unavailable") {
 			// Its jobs ended above; the probe that finds the session gone runs again after the store backoff.
 			this.deferStoreWork(result.reason, { sessions: [sessionId] }, epoch);
 			return;
 		}
 		if (result.status !== "published") return this.fatal(`invalidating ${sessionId} was refused: ${result.status}`);
-		await this.applyRevocation(result, epoch, { reason: "invalidated", dropSession: sessionId, droppedReady });
-	}
-
-	/**
-	 * The one local transition for a published revocation, whatever caused it (invalidation, retention,
-	 * forgetting): unindex the revoked nodes, reconcile the scheduler, drop the frontiers they were in, take
-	 * back the cursors the store pulled, reset discovery for every affected session, republish the frontiers
-	 * of the sessions that kept nodes and discover again what the revocation uncovered. `dropSession`, when
-	 * given, loses its cursor and discovery state outright; its caller discovers it again. `rereadSession`, when
-	 * given, takes its pulled-back cursor like every affected session but keeps its runtime, restarted to vouch for
-	 * the verification its caller just made ({@link restartDiscovery}; a reload below drops it with every runtime),
-	 * and is not discovered here: its caller reads it again itself and hands the outcome to its own wrapper.
-	 */
-	private applyRevocation(
-		result: PublishedRevocation,
-		epoch: number,
-		options: {
-			reason: TranscriptMemoryRevocationRecord["reason"];
-			dropSession?: string;
-			rereadSession?: { sessionId: string; verified: VerifiedLineage | undefined };
-			droppedReady?: number;
-		},
-	): Promise<void> {
-		return applyRevocationOf(this.host, result, epoch, options);
-	}
-
-	/**
-	 * The mirror side of a published revocation, in one synchronous step with its revision (contract C6): parked
-	 * content is taken before the catalog lets it go, then the nodes leave the catalog and the scheduler. A durable
-	 * revocation is always mirrored, even by a run that is no longer live; everything after it is the caller's.
-	 */
-	private mirrorRevocation(
-		result: PublishedRevocation,
-		reason: TranscriptMemoryRevocationRecord["reason"],
-		dropSession: string | undefined,
-		droppedReady: number,
-	): void {
-		mirrorRevocationOf(this.host, result, reason, dropSession, droppedReady);
-	}
-
-	private abortSession(sessionId: string): void {
-		abortSessionJobs(this.host, sessionId);
+		await this.host.applyRevocation(result, epoch, { reason: "invalidated", dropSession: sessionId, droppedReady });
 	}
 
 	// ---- retention ----------------------------------------------------------------------------
@@ -1716,23 +1550,6 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	// canonical session timestamp; with none, the instant it was first captured. That anchor is persisted per
 	// canonical source (not per recipe, job or node), so invalidation, re-admission and rebuilds never reset
 	// it, and time is never inferred from order or digests.
-
-	private retentionCutoff(): number | undefined {
-		return retentionCutoffAt(this.host);
-	}
-
-	/** The instant the next accepted node expires; undefined when retention is off or nothing can expire. */
-	private nextRetentionAt(): number | undefined {
-		return nextRetentionDeadline(this.host);
-	}
-
-	/**
-	 * The canonical session timestamp; `null` when the session records none. `undefined` means the listing is
-	 * unavailable right now, which must not decide an anchor's basis for good.
-	 */
-	private sessionTimestamp(sessionId: string): Promise<string | null | undefined> {
-		return sessionTimestampOf(this.host, sessionId);
-	}
 
 	/**
 	 * Persist an anchor for each source that has none yet (set-if-absent in the store). Returns false when the
@@ -1751,7 +1568,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			const handle = formatTranscriptSourceHandle(ref);
 			if (this.catalog.anchorAt(ref) !== undefined || seen.has(handle)) continue;
 			seen.add(handle);
-			const stamp = await this.sessionTimestamp(ref.sessionId);
+			const stamp = await this.host.sessionTimestamp(ref.sessionId);
 			// The listing is unavailable: hold this drain and retry, rather than settle for a weaker basis for good.
 			if (stamp === undefined) return false;
 			requests.push({
@@ -1801,20 +1618,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		if (anchored !== true && anchored !== false) this.deferStoreWork(anchored.reason, { anchors: true }, epoch);
 	}
 
-	/**
-	 * Revoke the accepted nodes that depend on a source past the retention window, with every ancestor and
-	 * frontier built on them. At most {@link RETENTION_REVOKE_BATCH} expired roots are taken per drain; the
-	 * rest follow through the mailbox. Revoked ids are tombstoned, so a late result can never republish them.
-	 */
-	private applyRetention(epoch: number): Promise<void> {
-		return applyRetentionPass(this.host, epoch);
-	}
-
 	// ---- frontier -----------------------------------------------------------------------------
-
-	private computeFrontier(sessionId: string, extra?: TranscriptSummaryNode) {
-		return computeFrontierSelection(this.host, sessionId, extra);
-	}
 
 	/** Recompute and publish frontiers for sessions whose nodes changed outside a normal completion. */
 	private async republishFrontiers(sessionIds: readonly string[], epoch: number): Promise<void> {
@@ -1830,7 +1634,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 				if (this.frontiers.has(sessionId)) removeFrontiers.push(sessionId);
 				continue;
 			}
-			const result = this.computeFrontier(sessionId);
+			const result = computeFrontierSelection(this.host, sessionId);
 			this.frontierBytes.set(sessionId, { bytes: result.bytes, ...(result.gap ? { gap: result.gap } : {}) });
 			if (result.changed) frontiers[sessionId] = result.selection;
 		}
@@ -1840,17 +1644,10 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			frontiers,
 			...(removeFrontiers.length > 0 ? { removeFrontiers } : {}),
 		});
-		if (published.status !== "published") {
-			// A revision is never adopted without its mirror (C6): the store moved past it, so the mirror is reloaded. A
-			// write that could not be served is tried again after the store backoff.
-			if (published.status === "unavailable")
-				this.deferStoreWork(published.reason, { frontiers: sessionIds }, epoch);
-			else if (published.status === "stale_revision") await this.reloadMirror(epoch);
-			else this.fatal(`publishing frontiers was refused: ${published.status}`);
-			return;
-		}
+		if (published.status !== "published")
+			return this.mirrorWriteRefused(published, { frontiers: sessionIds }, epoch, "publishing frontiers");
 		this.manifestRevision = published.revision;
-		this.dropFrontiers(removeFrontiers);
+		this.host.dropFrontiers(removeFrontiers);
 		for (const [name, selection] of Object.entries(frontiers)) {
 			this.frontiers.set(name, selection);
 			this.ports.onFrontierChanged(name, selection.revision);
@@ -1864,12 +1661,12 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		const summarizer = this.ports.summarizer;
 		if (!this.live(epoch) || !scheduler || !summarizer) return;
 		// Model work becoming possible again releases the jobs held for it and gives re-admission its turn.
-		const blocked = this.modelWorkBlock() !== undefined;
+		const blocked = this.host.modelWorkBlock() !== undefined;
 		this.holds.modelWork(blocked);
 		if (this.receipts.at === undefined && scheduler.hasReleasedReceipts(this.ports.ownerSessionId())) {
 			this.retryReleasedReceipts();
 		}
-		this.enqueueReadmissions();
+		enqueueReadmissionJobs(this.host);
 		this.holds.prune((id) => this.run.scheduler?.get(id)?.state);
 		// Parents held at the live-job cap come back once live work fell below it.
 		if (scheduler.admitBelowLiveBound(this.ports.now()).length > 0) this.batch.noteEnqueued();
@@ -1925,7 +1722,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 									// claim (while its save was pending) makes it stale, whatever the acknowledged count says.
 									!scheduler.isClaimCurrent(token)
 									? { kind: "abandoned", reason: CLAIM_SUPERSEDED_BEFORE_DISPATCH }
-									: this.runJob(job, token, summarizer, controller.signal, epoch),
+									: runSummaryJob(this.host, job, token, summarizer, controller.signal, epoch),
 				)
 				.then((outcome) => this.enqueue(async () => this.settle(job, token, outcome, epoch)));
 			this.inFlight.set(token.claimId, { jobId: job.id, controller, done });
@@ -1973,7 +1770,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		const candidates = [
 			this.run.scheduler?.nextWakeAt(),
 			// Deferred retention waits for the store retry, so a due deadline cannot re-arm the timer at once.
-			this.storeRetry.work.retention ? undefined : this.nextRetentionAt(),
+			this.storeRetry.work.retention ? undefined : this.host.nextRetentionAt(),
 			this.saveBackoff.at,
 			this.storeRetry.at,
 			this.receipts.at,
@@ -1997,10 +1794,10 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 					}
 					this.markJobsDirty();
 					try {
-						const due = this.nextRetentionAt();
+						const due = this.host.nextRetentionAt();
 						if (!this.storeRetry.work.retention && due !== undefined && due <= this.ports.now()) {
 							try {
-								await this.applyRetention(epoch);
+								await this.host.applyRetention(epoch);
 							} catch (error) {
 								// Retention that threw stays due: it is retried on the store backoff, not on a timer that is
 								// due again at once.
@@ -2014,7 +1811,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 						// A lifecycle wake also retries held recovered leaves whose sessions could not be read before.
 						if (this.run.phase === "open") {
 							try {
-								await this.reconcileHeldSessions(new Set(), epoch);
+								await this.host.reconcileHeldSessions(new Set(), epoch);
 							} catch (error) {
 								// Its cause is recorded and the next wake reads those sessions again; the store retry below still runs,
 								// so a due backoff is never left to re-arm the timer at once.
@@ -2035,16 +1832,6 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			},
 			Math.min(MAX_TIMER_DELAY_MS, Math.max(0, at - this.ports.now())),
 		);
-	}
-
-	private runJob(
-		job: TranscriptSummaryJob,
-		token: TranscriptSummaryClaimToken,
-		summarizer: TranscriptSummarizerPort,
-		signal: AbortSignal,
-		epoch: number,
-	): Promise<JobOutcome> {
-		return runSummaryJob(this.host, job, token, summarizer, signal, epoch);
 	}
 
 	/**
@@ -2124,7 +1911,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			await this.keepReply(token, {
 				text: reply.text,
 				model: reply.model,
-				textDigest: summaryTextDigest(reply.text),
+				textDigest: sha256Hex(reply.text),
 				inputKey,
 				recipeVersion: TRANSCRIPT_SUMMARY_RECIPE_VERSION,
 				captureVersion: TRANSCRIPT_CAPTURE_VERSION,
@@ -2144,13 +1931,13 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		// again, not asked again, so the evaluator is neither paid twice nor able to flip it, and is counted as reused,
 		// never as a judgment. Publication re-checks the policy and contract fences whatever produced the judgment.
 		const request = { recipeVersion: TRANSCRIPT_SUMMARY_RECIPE_VERSION, ...admissionInput };
-		const inputDigest = createHash("sha256").update(JSON.stringify(request), "utf8").digest("hex");
+		const inputDigest = sha256Json(request);
 		const keptAdmission = paid ? undefined : kept?.admission;
 		if (
 			keptAdmission !== undefined &&
 			keptAdmission.inputDigest === inputDigest &&
 			keptAdmission.record.contractVersion === TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION &&
-			keptAdmission.record.textDigest === summaryTextDigest(reply.text)
+			keptAdmission.record.textDigest === sha256Hex(reply.text)
 		) {
 			this.batch.countReuse();
 			return { ...reply, admission: keptAdmission.record };
@@ -2162,7 +1949,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			this.batch.countJudgment(result.disposition, judged.reused);
 			const admission = admissionRecordFromResult(result, reply.text, new Date(this.ports.now()).toISOString());
 			// A broken invariant, not a provider failure: it ends the job with its own class instead of reaching
-			// `runJob`'s provider classification.
+			// `runSummaryJob`'s provider classification.
 			if (!admission) {
 				return {
 					outcome: {
@@ -2234,7 +2021,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		signal: AbortSignal,
 	): Promise<{ result: TranscriptSummaryAdmissionResult; reused: boolean } | { outcome: JobOutcome }> {
 		const scheduler = this.run.scheduler;
-		const textDigest = summaryTextDigest(request.candidate);
+		const textDigest = sha256Hex(request.candidate);
 		const verdictKey = { inputDigest, textDigest, contractVersion: TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION };
 		// A paid answer whose usage receipt was owed (the write failed) is kept on the job: the receipt is recorded again
 		// (same id, so totals count it once) and the answer is used, never bought again.
@@ -2271,12 +2058,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		// refusal of the exact input, a usage lease refused before payment) reports no semantic request and no transport attempt.
 		// Its logical claim attempt is still consumed (a conservative policy): the counters above are the only thing it leaves at zero.
 		if (scheduler?.get(job.id) !== undefined && result.requestSent)
-			scheduler.addWork(job.id, {
-				semanticRequests: 1,
-				// At least one per counted request, even when no usage sink is bound and no response carried a receipt.
-				transportAttempts: Math.max(1, receipts.length),
-				receiptsRecorded: countRecorded(receipts),
-			});
+			scheduler.addWork(job.id, admissionWork(receipts));
 		if (receipts.some((receipt) => receipt.status === "unrecorded")) {
 			// Kept on the job whatever the disposition: a verdict is not lost, and no receipt is dropped.
 			const kept = await this.keepVerdict(
@@ -2303,11 +2085,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		const owner = this.ports.ownerSessionId();
 		const settled = this.settleReceipts(port, carried, owner);
 		if (scheduler.get(jobId) !== undefined) {
-			scheduler.addWork(jobId, {
-				semanticRequests: 1,
-				transportAttempts: Math.max(1, settled.length),
-				receiptsRecorded: countRecorded(settled),
-			});
+			scheduler.addWork(jobId, admissionWork(settled));
 			// The counters are made durable with the next save, also when every receipt was recorded.
 			this.markJobsDirty();
 		}
@@ -2454,7 +2232,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	/**
 	 * Attach an acceptance to the kept reply it judged, for the claim that still owns the job and only while that same
 	 * reply is kept (a reply that was not kept carries nothing). No save of its own: the job's settlement saves the job
-	 * list ({@link afterTerminal}), so the acceptance is durable with the retry state it serves, and one lost before
+	 * list ({@link afterTerminalOf}), so the acceptance is durable with the retry state it serves, and one lost before
 	 * that save (a crash before settlement) is only judged again.
 	 */
 	private async keepAdmission(
@@ -2499,19 +2277,19 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		}
 		if (outcome.kind === "readmitted") {
 			await this.settleReadmitted(job, token, outcome, epoch);
-			this.afterTerminal(job, epoch);
+			afterTerminalOf(this.host, job, epoch);
 			return;
 		}
 		if (outcome.kind === "approved") {
 			// No provider call was made under this claim, so its attempt is returned (as for a reused verdict).
 			scheduler.completeReadmission(job.id, now, { reused: true });
-			this.afterTerminal(job, epoch);
+			afterTerminalOf(this.host, job, epoch);
 			return;
 		}
 		if (outcome.kind === "stale" || outcome.kind === "fail") {
 			// A re-admission that failed before any paid call gives its claim back; a summary job's failure keeps its attempt.
-			this.settleFailure(job, outcome, now, job.kind === "readmission" && !paidCall);
-			this.afterTerminal(job, epoch);
+			settleJobFailure(this.host, job, outcome, now, job.kind === "readmission" && !paidCall);
+			afterTerminalOf(this.host, job, epoch);
 			return;
 		}
 		if (outcome.kind === "held" && outcome.scope === "usage_receipt") {
@@ -2574,24 +2352,10 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 				token,
 				epoch,
 				paidCall,
-				this.thrownPublicationFailure("settling the summary publication", error),
+				thrownPublicationFailureOf(this.host, "settling the summary publication", error),
 			);
 		}
-		this.afterTerminal(job, epoch);
-	}
-
-	/**
-	 * End the owning claim's run on a stale or failed outcome, with its real cause: `stale` is terminal; a failure
-	 * goes through the scheduler's retry rule (a transient one keeps the job's kept reply for the retry) and is
-	 * recorded once it is final. The caller checked ownership with no await since, and runs {@link afterTerminal}.
-	 */
-	private settleFailure(
-		job: TranscriptSummaryJob,
-		outcome: Extract<JobOutcome, { kind: "stale" | "fail" }>,
-		now: number,
-		returnClaim = false,
-	): void {
-		settleJobFailure(this.host, job, outcome, now, returnClaim);
+		afterTerminalOf(this.host, job, epoch);
 	}
 
 	/**
@@ -2611,20 +2375,26 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		if (!scheduler || !writer) return;
 		const now = this.ports.now();
 		// The summarized sources and their context must still be the live ones at the moment of publication, by one
-		// read ({@link readLiveDependency}). The lineage they were verified against vouches for this leaf only; the
+		// read ({@link readLiveDependencyOf}). The lineage they were verified against vouches for this leaf only; the
 		// cursor records it only when the rest of the session was verified on that same lineage ({@link advanceCursor}).
 		let live: Extract<TranscriptLineageSpansResult, { status: "ok" }> | undefined;
 		if (job.kind === "leaf") {
 			live = await this.readPublishedDependency(job, token, node, epoch, paidCall);
 			if (!live) return;
 		} else if (!job.children?.every((id) => this.catalog.has(id))) {
-			this.settleFailure(job, { kind: "stale", reason: "a child node was revoked before publication" }, now);
+			settleJobFailure(
+				this.host,
+				job,
+				{ kind: "stale", reason: "a child node was revoked before publication" },
+				now,
+			);
 			return;
 		} else if (
 			node.quality === "model_summary" &&
 			!job.children.every((id) => this.catalog.isApproved(this.catalog.get(id)))
 		) {
-			this.settleFailure(
+			settleJobFailure(
+				this.host,
 				job,
 				{ kind: "stale", reason: "a child summary lost its admission before publication" },
 				now,
@@ -2634,17 +2404,19 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		// The policy fence is read again after the asynchronous admission: if the evaluator can no longer be used (an
 		// egress setting withdrawn, System One unbound), the admitted text is discarded, never published on a
 		// judgment the owner has since stopped permitting. The call was made, so the attempt stays counted.
-		if (node.quality === "model_summary" && this.modelWorkBlock() !== undefined)
-			return this.settleAborted(token, epoch);
+		if (node.quality === "model_summary" && this.host.modelWorkBlock() !== undefined)
+			return settleAbortedJob(this.host, token, epoch);
 		if (needsReadmission(node)) {
 			const reason = "the model summary carries no admission under the current contract; it is not published";
-			const failed = scheduler.failJob(
-				job.id,
-				{ kind: "malformed", reason: "admission_missing", message: reason },
+			settleJobFailure(
+				this.host,
+				job,
+				{
+					kind: "fail",
+					failure: { kind: "malformed", reason: "admission_missing", message: reason },
+				},
 				now,
 			);
-			this.batch.recordFailure(job, "admission_missing", reason);
-			if (failed) this.batch.countTerminal("failed", job, "admission_missing", reason);
 			return;
 		}
 		if (this.forgottenSessions.has(job.sessionId)) {
@@ -2654,12 +2426,17 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		}
 		// A result that depends on a source past the retention window is never published, however late it arrives.
 		// The job ends `failed` (not `stale`, which a rediscovery would replace and rebuild in a loop).
-		if (this.catalog.isNodeExpired(node, this.retentionCutoff())) {
+		if (this.catalog.isNodeExpired(node, this.host.retentionCutoff())) {
 			const reason =
 				"the summary depends on a source past the retention window (retentionDays); it is not published";
-			const failed = scheduler.failJob(job.id, { kind: "policy", message: reason }, now);
-			this.batch.recordFailure(job, "retention_expired", reason);
-			if (failed) this.batch.countTerminal("failed", job, failed.lastError?.reason ?? "policy", reason);
+			settleJobFailure(
+				this.host,
+				job,
+				{ kind: "fail", failure: { kind: "policy", message: reason } },
+				now,
+				false,
+				"retention_expired",
+			);
 			return;
 		}
 
@@ -2675,14 +2452,14 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			}
 			try {
 				cursorUpdate = live ? this.advanceCursor(node, live) : undefined;
-				frontier = this.computeFrontier(node.sessionId, node);
+				frontier = computeFrontierSelection(this.host, node.sessionId, node);
 			} catch (error) {
 				return this.settlePublicationFailure(
 					job,
 					token,
 					epoch,
 					paidCall,
-					this.thrownPublicationFailure("preparing the publication", error),
+					thrownPublicationFailureOf(this.host, "preparing the publication", error),
 				);
 			}
 			// A claim that no longer owns its job never publishes (a reload below can end the job, too).
@@ -2700,7 +2477,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 					token,
 					epoch,
 					paidCall,
-					this.thrownPublicationFailure("publishing the summary node", error),
+					thrownPublicationFailureOf(this.host, "publishing the summary node", error),
 				);
 			}
 			if (result.status === "unavailable") {
@@ -2722,10 +2499,10 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 					token,
 					epoch,
 					paidCall,
-					this.thrownPublicationFailure("reloading the summary mirror", error),
+					thrownPublicationFailureOf(this.host, "reloading the summary mirror", error),
 				);
 			}
-			if (reloaded === "stopped") return this.settleAborted(token, epoch);
+			if (reloaded === "stopped") return settleAbortedJob(this.host, token, epoch);
 			// The store could not be read: the same cause as a write that failed, retried on the same backoff (the reload
 			// recorded it), never an interrupt that is claimed again at once and spends the budget with no backoff.
 			if (reloaded !== "reloaded") {
@@ -2787,7 +2564,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 					token,
 					epoch,
 					paidCall,
-					this.thrownPublicationFailure("adopting the published summary node", error),
+					thrownPublicationFailureOf(this.host, "adopting the published summary node", error),
 				);
 				// The mirror already holds the new frontier (the publication is durable and indexed): its listener is told
 				// even though the job's completion failed, so the exposed view never lags the accepted state.
@@ -2803,46 +2580,39 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		if (result.status === "revoked") {
 			// Forgotten by retention: the identity is permanently refused, so the job ends `failed` and is not rebuilt.
 			const reason = "the node was forgotten by retention; it is not republished";
-			const failed = scheduler.failJob(job.id, { kind: "policy", message: reason }, this.ports.now());
-			this.batch.recordFailure(job, "revoked", reason);
-			if (failed) this.batch.countTerminal("failed", job, failed.lastError?.reason ?? "policy", reason);
+			settleJobFailure(
+				this.host,
+				job,
+				{ kind: "fail", failure: { kind: "policy", message: reason } },
+				this.ports.now(),
+				false,
+				"revoked",
+			);
 			return;
 		}
 		const reason = result.status === "invalid" ? result.reason : `the revision moved twice (${result.status})`;
-		const failed = scheduler.failJob(
-			job.id,
-			result.status === "invalid"
-				? { kind: "malformed", message: reason }
-				: { kind: "transient", reason: "store_revision_moved", message: reason },
+		settleJobFailure(
+			this.host,
+			job,
+			{
+				kind: "fail",
+				failure:
+					result.status === "invalid"
+						? { kind: "malformed", message: reason }
+						: { kind: "transient", reason: "store_revision_moved", message: reason },
+			},
 			this.ports.now(),
-			{ returnClaim: this.returnsClaim(job, paidCall) },
+			returnsClaimOf(this.host, job, paidCall),
 		);
-		if (failed?.state === "failed") {
-			this.batch.recordFailure(job, failed.lastError?.reason ?? "publish", reason);
-			this.batch.countTerminal("failed", job, failed.lastError?.reason ?? "publish", reason);
-		}
-	}
-
-	private settleAborted(token: TranscriptSummaryClaimToken, epoch: number): void {
-		settleAbortedJob(this.host, token, epoch);
-	}
-
-	/**
-	 * The failure a publication step that threw settles with, classified by the store ({@link storeUnavailable}) and
-	 * recorded as the internal cause: an I/O or lock failure is `transient` (`store_unavailable`); anything else broke
-	 * an invariant (a programming error) and is `internal` (`internal_error`), which is never retried.
-	 */
-	private thrownPublicationFailure(what: string, error: unknown): TranscriptSummaryFailure {
-		return thrownPublicationFailureOf(this.host, what, error);
 	}
 
 	/**
 	 * Settle a claim whose publication could not be completed, checked with no await since the step that failed: a run
 	 * that is no longer live interrupts it as a stop does, a claim that lost its job settles nothing, and the owning
-	 * claim ends this attempt through the scheduler's retry rule ({@link settleFailure}). A transient failure keeps the
+	 * claim ends this attempt through the scheduler's retry rule ({@link settleJobFailure}). A transient failure keeps the
 	 * job's kept reply and kept acceptance for the retry, so neither paid call is made again; a reply whose own save was
 	 * never acknowledged is not kept ({@link keepReply}), and that retry pays for it again. The caller returns to
-	 * {@link settle}, which runs {@link afterTerminal}: the job list is saved and the batch can end.
+	 * {@link settle}, which runs {@link afterTerminalOf}: the job list is saved and the batch can end.
 	 *
 	 * A write that landed before it threw (the manifest renamed, then a failure) is retried safely: the mirror kept its
 	 * older revision, so a publication answers `stale_revision` and the mirror is reloaded with the node accepted, and
@@ -2855,42 +2625,24 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		paidCall: boolean,
 		failure: TranscriptSummaryFailure,
 	): void {
-		settlePublicationFailureOf(this.host, job, token, epoch, paidCall, failure);
+		settlePublicationOf(this.host, job, token, epoch, paidCall, { kind: "fail", failure });
 	}
 
 	/**
-	 * One read of a leaf's whole dependency, its context and covered spans as the catalog places them (the one
-	 * validity rule), judged from that one observation ({@link DependencyVerdict}). A read the index did not answer
-	 * is classified as for a build ({@link failureFor}): `pending` and `unavailable` are `unanswered`, any other refusal
-	 * (the session is gone, a source expired) is an answer that the spans are not live.
-	 */
-	private readLiveDependency(node: TranscriptSummaryNode): Promise<DependencyVerdict> {
-		return readLiveDependencyOf(this.host, node);
-	}
-
-	/**
-	 * Whether a retryable failure gives its claim's attempt back: the claim made no paid call and only reused the job's
-	 * kept paid reply, so the budget that bounds paid calls is not spent by republishing it. A claim with no kept reply
-	 * (an exact copy builds locally) has no paid work to protect and keeps its counted attempt.
-	 */
-	private returnsClaim(job: TranscriptSummaryJob, paidCall: boolean): boolean {
-		return returnsClaimOf(this.host, job, paidCall);
-	}
-
-	/**
-	 * {@link readLiveDependency} for the claim publishing `node`: the covering read, or undefined when the publication
+	 * {@link readLiveDependencyOf} for the claim publishing `node`: the covering read, or undefined when the publication
 	 * must stop, already settled: an aborted run, a lost claim, the job ended `stale` because the index answered that
 	 * its spans or their context are not live, or a transient failure because the index did not answer (the job
 	 * retries with its kept reply).
 	 */
-	private readPublishedDependency(
+	private async readPublishedDependency(
 		job: TranscriptSummaryJob,
 		token: TranscriptSummaryClaimToken,
 		node: TranscriptSummaryNode,
 		epoch: number,
 		paidCall: boolean,
 	): Promise<Extract<TranscriptLineageSpansResult, { status: "ok" }> | undefined> {
-		return readPublishedDependencyOf(this.host, job, token, node, epoch, paidCall);
+		const verdict = await readLiveDependencyOf(this.host, node);
+		return settlePublicationOf(this.host, job, token, epoch, paidCall, verdict);
 	}
 
 	/**
@@ -2925,11 +2677,6 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		return { lineageDigest, coveredSpanCount: covered, nextOrdinal };
 	}
 
-	/** After any terminal transition: resume deferred enumeration, save jobs, close the batch, arm the timer. */
-	private afterTerminal(job: TranscriptSummaryJob, epoch: number): void {
-		afterTerminalOf(this.host, job, epoch);
-	}
-
 	/** A finished job frees room: enumeration that stopped at the active-job ceiling resumes. */
 	private resumeDeferredEnumeration(sessionId: string, epoch: number): void {
 		if (!this.sessions.get(sessionId)?.backpressured) return;
@@ -2937,7 +2684,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			if (!this.live(epoch)) return;
 			// Through the one wrapper: an enumeration page that does not answer is projected onto the session's
 			// held leaves like any other read.
-			if (this.sessions.has(sessionId)) await this.reconcileSession(sessionId, epoch);
+			if (this.sessions.has(sessionId)) await this.host.reconcileSession(sessionId, epoch);
 			this.pump(epoch);
 		});
 	}
@@ -3098,18 +2845,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	 * keep failing. The task goes on with what does not depend on the write, so one outage never loses discovery,
 	 * reconciliation or a frontier for the rest of the run.
 	 */
-	private deferStoreWork(
-		cause: string,
-		work: {
-			discover?: boolean;
-			retention?: boolean;
-			anchors?: boolean;
-			sessions?: Iterable<string>;
-			frontiers?: Iterable<string>;
-			forgets?: Iterable<string>;
-		},
-		epoch: number,
-	): void {
+	private deferStoreWork(cause: string, work: DeferredStoreWork, epoch: number): void {
 		this.causes.noteInternal(cause);
 		if (!this.live(epoch)) return;
 		this.storeRetry.defer(work);
@@ -3136,12 +2872,12 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			} else {
 				if (work.anchors && this.sessions.undatedPending) await this.anchorUndatedNodes(epoch);
 				remaining.anchors = false;
-				if (work.retention) await this.applyRetention(epoch);
+				if (work.retention) await this.host.applyRetention(epoch);
 				remaining.retention = false;
 			}
 			for (const sessionId of work.sessions) {
 				if (!this.live(epoch)) return;
-				await this.reconcileSession(sessionId, epoch);
+				await this.host.reconcileSession(sessionId, epoch);
 				remaining.sessions.delete(sessionId);
 			}
 			if (work.frontiers.size > 0) await this.republishFrontiers([...work.frontiers], epoch);
@@ -3177,15 +2913,6 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	// data that a judge found unsupported, so it is revoked and rebuilt through the normal pipeline. Uncertain: the
 	// same, since the verdict is on this exact text. Unavailable or waiting on a child: it stays
 	// accepted-but-unapproved, with the cause in the diagnostics.
-
-	/**
-	 * Each unapproved model summary is a scheduler job: its attempts, retry waits, reservation and kept paid verdict are
-	 * the scheduler's and the store's, so re-admission is bounded, durable across a restart and counted like every other
-	 * paid work. The job identity binds the node, the contract, the recipe and the exact text.
-	 */
-	private enqueueReadmissions(): void {
-		enqueueReadmissionJobs(this.host);
-	}
 
 	/**
 	 * Apply a re-admission judgment (behind the source and policy fences, in {@link applyReadmission}) and settle its
@@ -3224,7 +2951,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 				job.id,
 				verdictOf(result, result.receipts, token.attempt, this.ports.ownerSessionId(), {
 					inputDigest,
-					textDigest: summaryTextDigest(node.text),
+					textDigest: sha256Hex(node.text),
 					contractVersion: TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
 				}),
 			);
@@ -3235,7 +2962,8 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 				this.holds.park(job.id, { scope: "model_work", reason: result.reason });
 			} else if (result.cause === "evaluator_error") {
 				// A replayed outage made no paid call, so its claim's attempt is returned; a fresh one keeps it (its call was paid).
-				this.settleFailure(
+				settleJobFailure(
+					this.host,
 					job,
 					{
 						kind: "fail",
@@ -3245,7 +2973,8 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 					reused,
 				);
 			} else {
-				this.settleFailure(
+				settleJobFailure(
+					this.host,
 					job,
 					{
 						kind: "fail",
@@ -3274,7 +3003,8 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			this.holds.park(job.id, { scope: "children", reason: "a child summary is not approved yet" });
 		} else if (state?.state === "waiting" && (wait === "source_unreadable" || wait === "store_unavailable")) {
 			keepJudgment();
-			this.settleFailure(
+			settleJobFailure(
+				this.host,
 				job,
 				{
 					kind: "fail",
@@ -3287,7 +3017,11 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 				now,
 				reused,
 			);
-		} else if (state?.state === "waiting" && wait === "judgment_discarded" && this.modelWorkBlock() !== undefined) {
+		} else if (
+			state?.state === "waiting" &&
+			wait === "judgment_discarded" &&
+			this.host.modelWorkBlock() !== undefined
+		) {
 			keepJudgment();
 			scheduler.interrupt(job.id, now);
 			this.holds.park(job.id, { scope: "model_work", reason: "the judgment waits for the policy fence" });
@@ -3298,7 +3032,8 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		} else {
 			// The source changed, was refused for good, or the judgment cannot be used: the identity is spent. It ends as a
 			// failed job (remembered with its budget), not a stale one that the next pump would recreate and pay again.
-			this.settleFailure(
+			settleJobFailure(
+				this.host,
 				job,
 				{
 					kind: "fail",
@@ -3315,42 +3050,6 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	}
 
 	/**
-	 * Why a re-admission source read that returned no text, or a lineage read that answered the sources are not
-	 * covered (passed as `stale` with that answer's reason), waits: the one place every re-admission source wait is
-	 * decided, classified as for a build ({@link failureFor} and {@link readText}), with its cause recorded. Only a
-	 * transient failure (the index did not answer: nothing is known yet) is `source_unreadable`, read again after the
-	 * backoff. Anything else is an answer, not retried on the backoff: a source that changed, is gone or is no longer
-	 * covered (`stale`) is `source_coverage_changed`, a part the read refuses for good (beyond the read bound) is
-	 * `source_read_refused`.
-	 */
-	private readmissionSourceWait(node: TranscriptSummaryNode, outcome: SourceReadFailure): TranscriptReadmissionWait {
-		return readmissionSourceWaitOf(this.host, node, outcome);
-	}
-
-	/**
-	 * Record why `node` waits and return that wait: the one writer of a re-admission cause, for the source waits
-	 * ({@link readmissionSourceWait}) and for a judgment a live fence discarded (`judgment_discarded`).
-	 */
-	private readmissionWait(
-		node: TranscriptSummaryNode,
-		wait: TranscriptReadmissionWait,
-		cause: string,
-	): TranscriptReadmissionWait {
-		return readmissionWaitOf(this.host, node, wait, cause);
-	}
-
-	/**
-	 * A re-admission's store write did not record its verdict. When the store could not serve it (`transient`), the node
-	 * waits `store_unavailable` and the verdict is kept with the text it judged: after the re-admission backoff it is
-	 * applied again, never asked of the evaluator again. Any other failure broke an invariant: the judgment is discarded
-	 * with its cause and not tried again this run. A run that ended, or a node the mirror replaced meanwhile, only
-	 * records the cause.
-	 */
-	private readmissionWriteFailed(node: TranscriptSummaryNode, epoch: number, cause: string, transient: boolean): void {
-		readmissionWriteFailure(this.host, node, epoch, cause, transient);
-	}
-
-	/**
 	 * Apply a re-admission judgment on the mailbox, behind the same fences as a publication.
 	 */
 	private async applyReadmission(
@@ -3363,12 +3062,16 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		this.holds.clearReadmission(node.id);
 		if (!writer || !this.live(epoch) || this.catalog.get(node.id) !== node) return;
 		// Source and policy fences, read again after the asynchronous judgment.
-		const block = this.modelWorkBlock();
+		const block = this.host.modelWorkBlock();
 		if (block !== undefined) {
 			this.holds.setReadmission(
 				node.id,
 				"waiting",
-				this.readmissionWait(node, "judgment_discarded", `judgment discarded by the policy fence: ${block.reason}`),
+				this.host.readmissionWait(
+					node,
+					"judgment_discarded",
+					`judgment discarded by the policy fence: ${block.reason}`,
+				),
 			);
 			return;
 		}
@@ -3378,20 +3081,20 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 				return;
 			}
 		} else {
-			const verdict = await this.readLiveDependency(node);
+			const verdict = await readLiveDependencyOf(this.host, node);
 			if (!this.live(epoch) || this.catalog.get(node.id) !== node) return;
 			if (verdict.kind === "unanswered") {
 				// Nothing is known about the sources: the judgment is not recorded, and the node is judged again later. The
 				// verdict itself was paid for and says nothing about the read, so it is kept with the text it judged and applied
 				// again after the backoff (behind these same fences), never asked of the evaluator again.
-				this.holds.setReadmission(node.id, "waiting", this.readmissionSourceWait(node, verdict.outcome));
+				this.holds.setReadmission(node.id, "waiting", this.host.readmissionSourceWait(node, verdict.outcome));
 				return;
 			}
 			if (verdict.kind === "not_covered") {
 				this.holds.setReadmission(
 					node.id,
 					"waiting",
-					this.readmissionSourceWait(node, { kind: "stale", reason: verdict.reason }),
+					this.host.readmissionSourceWait(node, { kind: "stale", reason: verdict.reason }),
 				);
 				return;
 			}
@@ -3403,7 +3106,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 				this.holds.setReadmission(
 					node.id,
 					"waiting",
-					this.readmissionWait(node, "judgment_discarded", "an accepted re-admission produced no record"),
+					this.host.readmissionWait(node, "judgment_discarded", "an accepted re-admission produced no record"),
 				);
 				return;
 			}
@@ -3411,7 +3114,8 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			try {
 				annotated = await writer.annotateAdmission(node.id, admission);
 			} catch (error) {
-				return this.readmissionWriteFailed(
+				return readmissionWriteFailure(
+					this.host,
 					node,
 					epoch,
 					`recording an admission failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -3419,7 +3123,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 				);
 			}
 			if (annotated.status === "unavailable")
-				return this.readmissionWriteFailed(node, epoch, annotated.reason, true);
+				return readmissionWriteFailure(this.host, node, epoch, annotated.reason, true);
 			// Durable already: the mirror takes it with its revision whether or not this run continues (C6).
 			if (annotated.status === "annotated") {
 				this.manifestRevision = annotated.revision;
@@ -3461,27 +3165,29 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			try {
 				revoked = await writer.revokeNodes((id) => id === node.id, "recovery");
 			} catch (error) {
-				return this.readmissionWriteFailed(
+				return readmissionWriteFailure(
+					this.host,
 					node,
 					epoch,
 					`revoking a ${result.disposition} summary failed: ${error instanceof Error ? error.message : String(error)}`,
 					false,
 				);
 			}
-			if (revoked.status === "unavailable") return this.readmissionWriteFailed(node, epoch, revoked.reason, true);
+			if (revoked.status === "unavailable")
+				return readmissionWriteFailure(this.host, node, epoch, revoked.reason, true);
 			// Counted once, here: the verdict is final for this text once its revocation is durable. An outage, a refused or a
 			// failed store write is counted when its job ends, and a replay of the same verdict is not counted again.
 			if (revoked.status === "published") this.batch.countTerminal("failed", subject, reason, detail);
 			if (!this.live(epoch)) {
 				// Durable already: the mirror takes it with its revision even though this run will not continue (C6).
-				if (revoked.status === "published") this.mirrorRevocation(revoked, reason, undefined, 0);
+				if (revoked.status === "published") this.host.mirrorRevocation(revoked, reason, undefined, 0);
 				return;
 			}
 			if (revoked.status !== "published") {
 				this.fatal(`revoking a ${result.disposition} summary was refused: ${revoked.status}`);
 				return;
 			}
-			await this.applyRevocation(revoked, epoch, { reason });
+			await this.host.applyRevocation(revoked, epoch, { reason });
 			return;
 		}
 		this.holds.setReadmission(node.id, "unavailable");
@@ -3500,7 +3206,10 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	}
 
 	private finishBatch(outcome: "completed" | "stopped", interrupted: number, stopReason?: string): void {
-		const event = this.batch.close(outcome, interrupted, stopReason, () => this.terminalHolds());
+		const event = this.batch.close(outcome, interrupted, stopReason, () => {
+			const held = this.holds.summary();
+			return held && { held: this.holds.parked.size, ...held };
+		});
 		if (!event) return;
 		const writer = this.run.writer;
 		const handoff = async (): Promise<void> => {
@@ -3519,17 +3228,5 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		};
 		if (outcome === "stopped") this.stopHandoff = handoff();
 		else void this.enqueue(handoff);
-	}
-
-	/** The hold summary a closing batch's terminal event carries: read at the close, from the parked holds only. */
-	private terminalHolds(): TerminalHolds | undefined {
-		const held = this.holds.first();
-		if (!held) return undefined;
-		return {
-			held: this.holds.parked.size,
-			heldKind: held.scope,
-			heldReason: bounded(held.reason, MAX_HELD_REASON_CHARS),
-			heldByKind: this.holds.counts(),
-		};
 	}
 }

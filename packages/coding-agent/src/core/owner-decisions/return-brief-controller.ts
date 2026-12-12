@@ -22,7 +22,7 @@ import { getResumableHumanInputSnapshot } from "../human-input.ts";
 import { ownerPasteRestorer } from "../learning/owner-evidence-ledger.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { isOwnerSpokenInputId, type OwnerInputDelivery, type OwnerInputLedger } from "../owner-input-ledger.ts";
-import { listPlanViews } from "../plan/plan-view.ts";
+import { listPlanViews, type PlanView } from "../plan/plan-view.ts";
 import { actAheadRecordOf } from "../proactivity/act-ahead-record.ts";
 import { ownerTypedText } from "../security/owner-paste-boundary.ts";
 import type { SessionBranchEntrySource } from "../session-snapshot.ts";
@@ -33,19 +33,13 @@ import {
 	advanceOwnerDecisionSeen,
 	decodeOwnerDecisionSeen,
 	type OwnerActAheadPort,
-	type OwnerDecisionInputs,
 	type OwnerDecisionItem,
 	type OwnerDecisionSeenState,
 	type OwnerWorkerQuestionPort,
 	ownerDecisionQueue,
 	ownerMessageAnswers,
 } from "./owner-decision-queue.ts";
-import {
-	type ReturnBriefCommits,
-	type ReturnBriefFacts,
-	type ReturnBriefPlan,
-	renderReturnBrief,
-} from "./return-brief.ts";
+import { type ReturnBriefCommits, type ReturnBriefPlan, renderReturnBrief } from "./return-brief.ts";
 
 /** An owner who returns after this long without a typed message gets the brief. A constant: no setting. */
 export const RETURN_BRIEF_IDLE_GAP_MS = 30 * 60_000;
@@ -55,6 +49,8 @@ const WORDS = /[\p{L}\p{N}]/u;
 
 /** The brief one owner turn was armed for. Its commit read starts at arming, so a plan rarely waits for it. */
 interface ArmedBrief {
+	readonly agentDir: string;
+	readonly sessionId: string;
 	readonly awaySince: number;
 	readonly armedAt: number;
 	/** The time of the owner message that armed the brief: the message a worker question must precede to be answered by it. */
@@ -69,7 +65,9 @@ interface ArmedBrief {
 /** A rendered brief and the queue items it showed, which the seen state records once a request carrying it is committed. */
 interface RenderedBrief {
 	readonly text: string;
-	readonly shown: readonly OwnerDecisionItem[];
+	readonly file: string;
+	readonly queue: readonly OwnerDecisionItem[];
+	readonly shown: number;
 }
 
 export interface ReturnBriefControllerDeps {
@@ -111,22 +109,33 @@ export class ReturnBriefController {
 		armed.epoch ??= this.deps.currentSubmissionEpoch();
 		const epoch = armed.epoch;
 		const isCurrent = (): boolean =>
-			this.armed === armed && epoch !== undefined && this.deps.currentSubmissionEpoch() === epoch;
+			this.armed === armed &&
+			epoch !== undefined &&
+			this.deps.currentSubmissionEpoch() === epoch &&
+			armed.sessionId === this.deps.getSessionId() &&
+			armed.agentDir === this.deps.getAgentDir();
 		if (!isCurrent()) return NO_BRIEF;
-		armed.rendering ??= this.render(armed).catch((error: unknown) => {
-			this.deps.warn(`The return brief was not built: ${error instanceof Error ? error.message : String(error)}`);
-			return undefined;
-		});
+		armed.rendering ??= armed.commits
+			.then((commits) => (isCurrent() ? this.render(armed, commits) : undefined))
+			.catch((error: unknown) => {
+				this.deps.warn(`The return brief was not built: ${error instanceof Error ? error.message : String(error)}`);
+				return undefined;
+			});
 		const rendered = await armed.rendering;
 		if (!isCurrent()) return NO_BRIEF;
 		if (rendered === undefined) return { content: undefined, isCurrent };
-		return { content: rendered.text, isCurrent, commit: () => this.markShown(rendered.shown) };
+		return {
+			content: rendered.text,
+			isCurrent,
+			commit: () => {
+				if (isCurrent()) this.markShown(rendered);
+			},
+		};
 	}
 
 	/** The calls waiting on the owner now, most urgent first. The `/status` section reads it; nothing is written. */
 	queue(): readonly OwnerDecisionItem[] {
-		const branch = this.deps.sessionManager.getBranch();
-		return ownerDecisionQueue(this.readQueueInputs(branch, this.liveOwnerMessageAt(branch)));
+		return this.readQueue().queue;
 	}
 
 	/** The status with its `ownerDecisions` section: the queue as it stands, read from the same stores the brief reads. */
@@ -156,8 +165,7 @@ export class ReturnBriefController {
 		try {
 			const branch = this.deps.sessionManager.getBranch();
 			const restore = ownerPasteRestorer(branch);
-			const text = messageContentText(delivery.message.content);
-			if (!hasTypedWords(text, restore, delivery.entryId)) return;
+			if (!hasTypedWords(delivery.message.content, restore, delivery.entryId)) return;
 			const armedAt = this.deps.now();
 			const awaySince = previousTypedOwnerAt(branch, delivery.id, restore);
 			if (awaySince === undefined || armedAt - awaySince < RETURN_BRIEF_IDLE_GAP_MS) return;
@@ -166,6 +174,8 @@ export class ReturnBriefController {
 			if (!Number.isFinite(messageAt))
 				throw new Error("the owner message is not on the session branch with a readable time");
 			this.armed = {
+				agentDir: this.deps.getAgentDir(),
+				sessionId: this.deps.getSessionId(),
 				awaySince,
 				armedAt,
 				messageAt,
@@ -176,29 +186,21 @@ export class ReturnBriefController {
 		}
 	}
 
-	private async render(armed: ArmedBrief): Promise<RenderedBrief | undefined> {
-		const commits = await armed.commits;
-		const branch = this.deps.sessionManager.getBranch();
-		const ledger = this.deps.taskProjection();
-		const queue = ownerDecisionQueue(this.readQueueInputs(branch, armed.messageAt));
+	private render(armed: ArmedBrief, commits: ReturnBriefCommits | undefined): RenderedBrief | undefined {
+		const { branch, ledger, plans, queue } = this.readQueue(armed);
 		const ci = ciSince(branch, armed.awaySince);
-		const { newKeys } = advanceOwnerDecisionSeen(
-			readSeenState(seenStateFile(this.deps.getAgentDir(), this.deps.getSessionId())),
-			queue,
-			this.deps.now(),
-		);
-		const facts: ReturnBriefFacts = {
+		const file = stateFile(armed.agentDir, "owner-decisions", `${armed.sessionId}.json`);
+		const rendered = renderReturnBrief({
 			awaySince: armed.awaySince,
 			now: armed.armedAt,
-			plansSettled: ledger === undefined ? [] : plansClosedSince(ledger, armed.awaySince),
+			plansSettled: ledger === undefined ? [] : plansClosedSince(ledger, plans, armed.awaySince),
 			workerOutcomes: ledger === undefined ? {} : workerOutcomesSince(ledger, armed.awaySince),
 			commits,
 			...(ci === undefined ? {} : { ci }),
 			queue,
-			newKeys,
-		};
-		const text = renderReturnBrief(facts);
-		return text === undefined ? undefined : { text, shown: queue };
+			previous: readSeenState(file),
+		});
+		return rendered && { ...rendered, file, queue };
 	}
 
 	/**
@@ -206,11 +208,10 @@ export class ReturnBriefController {
 	 * not committed marks nothing, so its items show as new on the next return. A write that fails is reported: the request
 	 * already carries the brief, and only the `[new]` marks are affected.
 	 */
-	private markShown(shown: readonly OwnerDecisionItem[]): void {
-		const file = seenStateFile(this.deps.getAgentDir(), this.deps.getSessionId());
+	private markShown({ file, queue, shown }: RenderedBrief): void {
 		try {
 			withFileLockSync(file, () => {
-				const { state } = advanceOwnerDecisionSeen(readSeenState(file), shown, this.deps.now());
+				const state = advanceOwnerDecisionSeen(readSeenState(file), queue, shown, this.deps.now());
 				writeFileAtomicSync(file, `${JSON.stringify(state)}\n`);
 			});
 		} catch (error) {
@@ -220,39 +221,41 @@ export class ReturnBriefController {
 		}
 	}
 
-	/**
-	 * The owner message the live run is processing, when the owner's own words started or steered it: the newest owner
-	 * message on the branch. Undefined when no run is live, or when the run only inherits an owner's authority from the branch.
-	 */
-	private liveOwnerMessageAt(branch: readonly SessionEntry[]): number | undefined {
-		const live = this.deps.liveRun();
-		if (live === undefined || !live.decidedInRun) return undefined;
-		if (live.origin.k !== "owner-typed" && live.origin.k !== "owner-channel") return undefined;
-		let newest: number | undefined;
-		for (const at of ownerSpokenTimes(branch)) newest = newest === undefined || at > newest ? at : newest;
-		return newest;
-	}
-
-	private readQueueInputs(branch: readonly SessionEntry[], processingAt: number | undefined): OwnerDecisionInputs {
-		const humanInput = getResumableHumanInputSnapshot(this.deps.sessionManager);
+	private readQueue(armed?: ArmedBrief) {
+		const branch = this.deps.sessionManager.getBranch();
+		const humanInput = getResumableHumanInputSnapshot({ getBranch: () => branch });
 		const ledger = this.deps.taskProjection();
 		const liveRun = this.deps.liveRun();
-		return {
+		const plans = ledger === undefined ? [] : listPlanViews(ledger);
+		const times = ledger === undefined ? [] : ownerSpokenTimes(branch);
+		let processingAt = armed?.messageAt;
+		// Status excludes the newest live owner input only if it decided this run.
+		if (
+			!armed &&
+			liveRun?.decidedInRun &&
+			(liveRun.origin.k === "owner-typed" || liveRun.origin.k === "owner-channel")
+		) {
+			for (const at of times) if (processingAt === undefined || at > processingAt) processingAt = at;
+		}
+		const queue = ownerDecisionQueue({
 			drafts: outwardDraftStates(branch, liveRun?.origin.k === "owner-typed", liveRun ? { liveRun } : {}),
 			...(humanInput === undefined ? {} : { humanInput }),
-			workerQuestions:
-				ledger === undefined ? [] : openWorkerQuestions(ledger, ownerSpokenTimes(branch), processingAt),
-			plans: ledger === undefined ? [] : listPlanViews(ledger),
-			followUps: readOwnerFollowUps(ownerFollowUpPath(this.deps.getAgentDir(), this.deps.getSessionId())),
+			workerQuestions: ledger === undefined ? [] : openWorkerQuestions(ledger, times, processingAt),
+			plans,
+			followUps: readOwnerFollowUps(
+				ownerFollowUpPath(armed?.agentDir ?? this.deps.getAgentDir(), armed?.sessionId ?? this.deps.getSessionId()),
+			),
 			actAhead: latestActAhead(branch),
-		};
+		});
+		return { branch, ledger, plans, queue };
 	}
 }
 
 type OwnerPasteRestorer = ReturnType<typeof ownerPasteRestorer>;
 
 /** Whether the owner's typed words (pasted spans elided) hold a letter or a digit. */
-function hasTypedWords(text: string, restore: OwnerPasteRestorer, entryId: string | undefined): boolean {
+function hasTypedWords(content: unknown, restore: OwnerPasteRestorer, entryId: string): boolean {
+	const text = messageContentText(content);
 	const pasted = restore(entryId, text);
 	return WORDS.test(ownerTypedText({ text, ...(pasted ? { pasted } : {}) }));
 }
@@ -271,8 +274,7 @@ function previousTypedOwnerAt(
 		if (entry === undefined || entry.type !== "message" || entry.message.role !== "user") continue;
 		const id = entry.ownerInputId;
 		if (id === undefined || id === deliveredId || !isOwnerSpokenInputId(id)) continue;
-		const text = messageContentText(entry.message.content);
-		if (!hasTypedWords(text, restore, entry.id)) continue;
+		if (!hasTypedWords(entry.message.content, restore, entry.id)) continue;
 		const at = Date.parse(entry.timestamp);
 		return Number.isFinite(at) ? at : undefined;
 	}
@@ -352,9 +354,10 @@ function ciSince(branch: readonly SessionEntry[], awaySince: number): { conclusi
 
 function plansClosedSince(
 	ledger: TaskRuntimeProjection,
+	plans: readonly PlanView[],
 	awaySince: number,
 ): { planId: string; title: string; outcome: string }[] {
-	return listPlanViews(ledger)
+	return plans
 		.filter((view) => {
 			const closedAt = Date.parse(ledger.plans[view.planId]?.closed?.closedAt ?? "");
 			return closedAt > awaySince;
@@ -399,13 +402,8 @@ async function readCommitsSince(cwd: string, sinceMs: number): Promise<ReturnBri
 	}
 }
 
-function seenStateFile(agentDir: string, sessionId: string): string {
-	return stateFile(agentDir, "owner-decisions", `${sessionId}.json`);
-}
-
 /** The seen state on disk. A file this build cannot read counts as no state: every waiting call is then shown as new. */
 function readSeenState(file: string): OwnerDecisionSeenState | undefined {
-	if (!existsSync(file)) return undefined;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(readFileSync(file, "utf-8"));

@@ -144,6 +144,7 @@ async function askForProposals(input: TasteHistoryMiningInput): Promise<readonly
 		assertCurrent: () => input.assertCurrent(),
 		runIsolatedCompletion: (options) => input.runIsolatedCompletion(options),
 		stoppedLabel: "Taste history mining",
+		settlement: "received",
 		submission: {
 			name: TASTE_HISTORY_SUBMISSION_TOOL_NAME,
 			label: "Submit taste proposals",

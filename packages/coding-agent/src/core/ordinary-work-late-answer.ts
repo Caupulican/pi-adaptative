@@ -11,7 +11,7 @@ import { ORDINARY_WORK_CONTINUATION_TYPE } from "./ordinary-work-policy.ts";
 import type { OrdinaryWorkRecord } from "./ordinary-work-store.ts";
 import { awaitsLaunchedWork } from "./ordinary-work-wait.ts";
 import { isOwnerSpokenInputId } from "./owner-input-ledger.ts";
-import { entryTurnOrigin, isDecisiveOrigin, isHostContextEntry } from "./turn-origin.ts";
+import { entryTurnOrigin, isDecisiveOrigin, isHostContextEntry, matchesOwnerBatch } from "./turn-origin.ts";
 
 /** What one model call of the request's later turns cost, by the model that made it. */
 export interface OrdinaryLateSpend {
@@ -30,20 +30,24 @@ export type OrdinaryLateAnswer =
 	| { readonly state: "none"; readonly spend: readonly OrdinaryLateSpend[] }
 	| { readonly state: "ready"; readonly text: string; readonly spend: readonly OrdinaryLateSpend[] };
 
-function isEnrolledOwnerEntry(entry: SessionEntry, index: number, openIdx: number): boolean {
-	return (
+function enrolledOrigin(entry: SessionEntry | undefined, index: number, openIdx: number): TurnOriginRecord | undefined {
+	if (!entry) return undefined;
+	if (
 		index === openIdx ||
 		(entry.type === "message" &&
 			entry.message.role === "user" &&
 			entry.ownerInputId !== undefined &&
 			isOwnerSpokenInputId(entry.ownerInputId))
-	);
+	)
+		return entryTurnOrigin(entry);
+	return undefined;
 }
 
-function findOrdinaryWorkEnrolledBounds(
+/** The opening and joined owner inputs, through the work frontier, with the latest correlated request snapshot. */
+export function ordinaryWorkOwnership(
 	branch: readonly SessionEntry[],
 	record: Pick<OrdinaryWorkRecord, "openingEntryId" | "frontierEntryId">,
-): { readonly openIdx: number; readonly endIdx: number; readonly lastEnrolledIdx: number } | undefined {
+) {
 	const openIdx = branch.findIndex((entry) => entry.id === record.openingEntryId);
 	if (openIdx === -1) return undefined;
 	const frontierIdx = branch.findIndex((entry) => entry.id === record.frontierEntryId);
@@ -51,27 +55,12 @@ function findOrdinaryWorkEnrolledBounds(
 	let lastEnrolledIdx = openIdx;
 	for (let i = endIdx; i > openIdx; i--) {
 		const entry = branch[i];
-		if (!entry || !isEnrolledOwnerEntry(entry, i, openIdx)) continue;
-		const origin = entryTurnOrigin(entry);
+		const origin = enrolledOrigin(entry, i, openIdx);
 		if (origin && (origin.k === "owner-channel" || origin.k === "owner-typed")) {
 			lastEnrolledIdx = i;
 			break;
 		}
 	}
-	return { openIdx, endIdx, lastEnrolledIdx };
-}
-
-/**
- * The enrolled owner-spoken origin within `record` (through `record.frontierEntryId`) named by the latest correlated
- * `request_snapshot` after `lastEnrolledIdx`, or undefined when no such snapshot has landed yet.
- */
-export function ordinaryWorkSnapshotOwner(
-	branch: readonly SessionEntry[],
-	record: Pick<OrdinaryWorkRecord, "openingEntryId" | "frontierEntryId">,
-): TurnOriginRecord | undefined {
-	const bounds = findOrdinaryWorkEnrolledBounds(branch, record);
-	if (!bounds) return undefined;
-	const { openIdx, endIdx, lastEnrolledIdx } = bounds;
 	let matchedOrigin: TurnOriginRecord | undefined;
 	for (let j = lastEnrolledIdx + 1; j < branch.length; j++) {
 		const entry = branch[j];
@@ -85,30 +74,28 @@ export function ordinaryWorkSnapshotOwner(
 			break;
 		}
 		if (entry.type !== "request_snapshot") continue;
-		if (entry.requestOwnerChannel && entry.requestOwnerChannel !== "none") {
-			const target = entry.requestOwnerChannel;
-			for (let i = lastEnrolledIdx; i >= openIdx; i--) {
-				const candidate = branch[i];
-				if (!candidate || !isEnrolledOwnerEntry(candidate, i, openIdx)) continue;
-				const origin = entryTurnOrigin(candidate);
-				if (origin?.k === "owner-channel" && origin.channel === target.channel && origin.ref === target.ref) {
-					matchedOrigin = origin;
-					break;
-				}
-			}
-		} else if (entry.requestOwnerChannel === "none" && entry.requestGoverningOrigin === "owner-typed") {
-			for (let i = lastEnrolledIdx; i >= openIdx; i--) {
-				const candidate = branch[i];
-				if (!candidate || !isEnrolledOwnerEntry(candidate, i, openIdx)) continue;
-				const origin = entryTurnOrigin(candidate);
-				if (origin?.k === "owner-typed") {
-					matchedOrigin = origin;
-					break;
-				}
+		const target = entry.requestOwnerChannel;
+		if (!target || (target === "none" && entry.requestGoverningOrigin !== "owner-typed")) continue;
+		for (let i = lastEnrolledIdx; i >= openIdx; i--) {
+			const origin = enrolledOrigin(branch[i], i, openIdx);
+			if (target === "none" ? origin?.k === "owner-typed" : matchesOwnerBatch(origin, target.channel, target.ref)) {
+				matchedOrigin = origin;
+				break;
 			}
 		}
 	}
-	return matchedOrigin;
+	return {
+		committed: matchedOrigin,
+		governing: matchedOrigin ?? entryTurnOrigin(branch[lastEnrolledIdx]!),
+		enrolled() {
+			const origins: TurnOriginRecord[] = [];
+			for (let i = openIdx; i <= endIdx; i++) {
+				const origin = enrolledOrigin(branch[i], i, openIdx);
+				if (origin) origins.push(origin);
+			}
+			return origins;
+		},
+	};
 }
 
 /**
@@ -120,9 +107,7 @@ export function governingOrdinaryWorkOrigin(
 	branch: readonly SessionEntry[],
 	record: Pick<OrdinaryWorkRecord, "openingEntryId" | "frontierEntryId">,
 ): TurnOriginRecord | undefined {
-	const bounds = findOrdinaryWorkEnrolledBounds(branch, record);
-	if (!bounds) return undefined;
-	return ordinaryWorkSnapshotOwner(branch, record) ?? entryTurnOrigin(branch[bounds.lastEnrolledIdx]!);
+	return ordinaryWorkOwnership(branch, record)?.governing;
 }
 
 /** Whether `entry` is an owner-channel approval turn (`ownerInputId` not owner-spoken) rather than a joined owner request. */

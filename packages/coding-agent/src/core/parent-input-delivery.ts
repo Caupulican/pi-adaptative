@@ -14,7 +14,7 @@ import { ParentInputSteerController, type ParentInputSteerDeps } from "./parent-
 import { batchCarriesProactiveAngle } from "./proactivity/active-work-proactivity.ts";
 import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import { boundedRedactedDiagnosticText } from "./security/secret-text.ts";
-import { isSessionAppendAnchorCurrent } from "./session-snapshot.ts";
+import { isSessionAppendAnchorCurrent, persistedSessionFile } from "./session-snapshot.ts";
 
 /**
  * How an input reaches the session. `turn` starts a turn of its own and `next-owner-turn` rides with the owner's next turn
@@ -39,9 +39,8 @@ type LedgerParentInput = Omit<ParentInputDelivery, "mode"> & { readonly mode?: P
 function assertOriginCurrent(manager: SessionManager, origin: WorkerReceiptOrigin): void {
 	if (
 		origin.sessionId !== manager.getSessionId() ||
-		(manager.isPersisted() ? origin.sessionFile !== manager.getSessionFile() : origin.sessionFile !== undefined) ||
-		!isSessionAppendAnchorCurrent(manager, origin) ||
-		!manager.isEntryDurableForSession(origin.leafId)
+		origin.sessionFile !== persistedSessionFile(manager) ||
+		!manager.isEntryOnDurableBranch(origin.leafId)
 	)
 		throw new Error("Parent input session or branch changed before acceptance.");
 }
@@ -384,9 +383,7 @@ export class ParentInputDeliveryController {
 			throw new Error("Parent input wake lost its foreground turn: it was aborted or replaced.");
 		if (
 			this.deps.getSessionManager() !== manager ||
-			(manager.isPersisted()
-				? origin.sessionFile !== undefined && origin.sessionFile !== manager.getSessionFile()
-				: origin.sessionFile !== undefined)
+			(origin.sessionFile !== undefined && origin.sessionFile !== persistedSessionFile(manager))
 		)
 			throw new Error("Parent input wake lost its original session: the session or its file changed.");
 		if (!isSessionAppendAnchorCurrent(manager, origin))

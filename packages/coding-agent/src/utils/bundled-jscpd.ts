@@ -1,16 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
 import { arch, platform } from "node:os";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { getAgentDir, getBinDir, getPackageDependencyVersion } from "../config.ts";
 import { hostTransitionsFile } from "../core/agent-paths.ts";
 import { publishHostFile } from "./host-tree-publication.ts";
+import { type ModuleRequire, nativeModuleRoots } from "./native-module-roots.ts";
 
 export const JSCPD_VERSION = getPackageDependencyVersion("jscpd");
-
-type ModuleRequire = ((id: string) => unknown) & { resolve?(id: string): string };
 
 export interface BundledJscpdSource {
 	sourcePath: string;
@@ -23,8 +20,7 @@ export interface InstallBundledJscpdBinaryOptions extends BundledJscpdSource {
 	probeVersion?: (path: string) => string | undefined;
 }
 
-const moduleRequire = createRequire(import.meta.url);
-const executableDirRequire = createRequire(pathToFileURL(join(dirname(process.execPath), "package.json")).href);
+const moduleRoots = nativeModuleRoots(import.meta.url);
 let cachedManagedPath: { path: string; mtimeMs: number } | undefined;
 
 export function resolveJscpdPlatformPackage(
@@ -81,7 +77,7 @@ function readSourceFromPackage(
 export function resolveBundledJscpdSource(
 	targetPlatform: string = platform(),
 	targetArchitecture: string = arch(),
-	requires: readonly ModuleRequire[] = [moduleRequire, executableDirRequire],
+	requires: readonly ModuleRequire[] = moduleRoots,
 ): BundledJscpdSource | undefined {
 	const standaloneBinary = join(dirname(process.execPath), "bundled-tools", binaryName(targetPlatform));
 	const standaloneVersion = join(dirname(process.execPath), "bundled-tools", "jscpd.version");

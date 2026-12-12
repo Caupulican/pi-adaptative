@@ -1,0 +1,266 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
+import { withoutInheritedGitLocation } from "../src/core/exec.ts";
+import { ObjectiveExecutionInterruptedError } from "../src/core/objective-execution/current-objective-execution.ts";
+import {
+	type DeliveryExecutionInput,
+	deliveryCandidateIdentityLost,
+	executeDelivery,
+} from "../src/core/objective-execution/delivery-coordinator.ts";
+import { readPackageIdentity } from "../src/core/objective-execution/delivery-intent.ts";
+import {
+	candidateTreeDigest,
+	createRepoGitDelivery,
+	type DeliveryProofQuery,
+} from "../src/core/objective-execution/delivery-proof.ts";
+import { applyLocalCommitCharter } from "../src/core/objective-execution/local-commit-delivery.ts";
+import { createRepoReleaseDelivery } from "../src/core/objective-execution/release-delivery.ts";
+
+const upstream = { remote: "origin", ref: "refs/heads/main" };
+
+function fixture(commit = true) {
+	const charter = compileExecutionCharter({
+		objectiveId: "deliver",
+		initialGrants: { git: { commit, push: true } },
+		admission: { upstream, baselineDirty: false, detached: false },
+	});
+	const head = commit ? "committed" : "reviewed";
+	const local = { head, tree: "tree", parent: "reviewed", attributableResidue: [] };
+	const git = {
+		commit: vi.fn(async () => ({ sha: head })),
+		push: vi.fn(async () => upstream),
+		tag: vi.fn(async () => ({ tag: "v1", targetSha: head })),
+		pushTag: vi.fn(async () => ({ remote: upstream.remote, tag: "v1", observedSha: head })),
+		proveTag: vi.fn(async () => ({ tag: "v1", commitSha: head })),
+		proveDelivery: vi.fn(async ({ push }: DeliveryProofQuery) => ({
+			...local,
+			push: push ? { ...upstream, observedSha: head } : undefined,
+		})),
+	};
+	const input: DeliveryExecutionInput = {
+		charter,
+		git,
+		approvedCandidate: { parent: "reviewed", tree: "tree", digest: candidateTreeDigest("tree") },
+		candidateRevision: "reviewed",
+		candidateUntrackedPaths: [],
+		attributedPaths: ["src/main.ts"],
+		worktreeClean: !commit,
+	};
+	return { input, git, local, charter };
+}
+
+it("proves a local commit without a remote and suppresses both push paths under a local binding", async () => {
+	const { input, git } = fixture();
+	const granted = compileExecutionCharter({
+		objectiveId: "deliver",
+		initialGrants: { git: { commit: true, push: true, tag_name: "v1", tag_push: true } },
+		admission: { upstream, baselineDirty: false, detached: false },
+	});
+	expect(granted.delivery.git.tag).toMatchObject({ push: true });
+	const result = await executeDelivery({ ...input, charter: applyLocalCommitCharter(granted) });
+	expect(result.commit?.state).toBe("proven");
+	expect(result.tag?.state).toBe("proven");
+	expect(git.proveDelivery).toHaveBeenCalledExactlyOnceWith({ candidateUntrackedPaths: [] }, undefined);
+	expect(git.push).not.toHaveBeenCalled();
+	expect(git.pushTag).not.toHaveBeenCalled();
+});
+
+it("respects an explicit no-push instruction when the initial grant included a tag push", () => {
+	const charter = compileExecutionCharter({
+		objectiveId: "tag",
+		prompt: "No push",
+		initialGrants: { git: { push: true, tag_name: "v1", tag_push: true } },
+		admission: { upstream, baselineDirty: false, detached: false },
+	});
+	expect(charter.delivery.git.push).toBe(false);
+	expect(charter.delivery.git.tag).toMatchObject({ push: false });
+});
+
+it.each(["rejection", "tree drift", "no observer"])("stops before dependent effects on commit %s", async (failure) => {
+	const { input, git, local, charter } = fixture();
+	if (failure === "rejection") git.commit.mockRejectedValueOnce(new Error("hook refused"));
+	if (failure === "tree drift") git.proveDelivery.mockResolvedValueOnce({ ...local, tree: "other", push: undefined });
+	const deploy = vi.fn(async () => ({ id: "unused" }));
+	const result = await executeDelivery({
+		...input,
+		git: failure === "no observer" ? { ...git, proveDelivery: undefined } : git,
+		charter: { ...charter, release: { ...charter.release, deploy_targets: ["preview"] } },
+		release: { deploy },
+	});
+	expect(result.commit?.state).toBe("failed");
+	expect(deliveryCandidateIdentityLost(result)).toBe(false);
+	if (failure === "no observer") expect(git.commit).not.toHaveBeenCalled();
+	expect(git.push).not.toHaveBeenCalled();
+	expect(deploy).not.toHaveBeenCalled();
+});
+
+it.each([true, false])("pins the exact revision and verifies the observed remote (commit %s)", async (commit) => {
+	const { input, git, local } = fixture(commit);
+	const result = await executeDelivery(input);
+	const target = { ...upstream, expectedSha: local.head };
+	expect(git.push).toHaveBeenCalledExactlyOnceWith(target, undefined, undefined);
+	expect(git.proveDelivery).toHaveBeenLastCalledWith({ candidateUntrackedPaths: [], push: target }, undefined);
+	expect(result.push).toEqual({ state: "proven", detail: { ...upstream, observedSha: local.head } });
+	if (commit) expect(git.proveDelivery.mock.invocationCallOrder[0]).toBeLessThan(git.push.mock.invocationCallOrder[0]);
+});
+
+it("keeps a proven local commit when the remote fails and does not retry the whole sequence", async () => {
+	const { input, git } = fixture();
+	git.push.mockRejectedValueOnce(new Error("stale_candidate"));
+	const result = await executeDelivery(input);
+	expect(result.commit?.state).toBe("proven");
+	expect(result.push).toEqual({ state: "failed", error: "stale_candidate" });
+	expect(deliveryCandidateIdentityLost(result)).toBe(false);
+});
+
+it("rejects a dirty push before dispatch but permits re-evaluation before any effect", async () => {
+	const { input, git } = fixture(false);
+	const result = await executeDelivery({ ...input, worktreeClean: false });
+	expect(git.push).not.toHaveBeenCalled();
+	expect(deliveryCandidateIdentityLost(result)).toBe(true);
+});
+
+it("does not certify a remote ref that disagrees with the reviewed revision", async () => {
+	const { input, git, local } = fixture(false);
+	git.proveDelivery.mockResolvedValueOnce({ ...local, push: { ...upstream, observedSha: "another" } });
+	expect((await executeDelivery(input)).push).toEqual({ state: "failed", error: "push_sha_mismatch" });
+});
+
+it("refuses a missing pre-review candidate even if the adapter could certify the current tree", async () => {
+	const { input, git } = fixture();
+	const certifyOwnedCandidate = vi.fn(async () => input.approvedCandidate!);
+	const result = await executeDelivery({
+		...input,
+		approvedCandidate: undefined,
+		git: { ...git, certifyOwnedCandidate },
+	});
+	expect(result.commit).toEqual({ state: "failed", error: "candidate_tree_unavailable" });
+	expect(certifyOwnedCandidate).not.toHaveBeenCalled();
+	expect(git.commit).not.toHaveBeenCalled();
+});
+
+it("holds deployment when the registry matches the adapter but differs from the reviewed artifact", async () => {
+	const charter = compileExecutionCharter({
+		objectiveId: "publish",
+		initialGrants: {
+			release: {
+				package_publish: true,
+				package_name: "example",
+				package_version: "1.0.0",
+				deploy_targets: ["preview"],
+			},
+		},
+	});
+	const deploy = vi.fn(async () => ({ id: "unreachable" }));
+	const result = await executeDelivery({
+		charter,
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		expectedArtifactDigest: "reviewed",
+		release: {
+			publish: async () => ({ id: "example@1.0.0", integrity: "different" }),
+			provePublish: async (publicationId) => ({ publicationId, integrity: "different" }),
+			deploy,
+			proveDeploy: async (target) => ({ target, deploymentId: "unreachable" }),
+		},
+	});
+	expect(result.publish).toEqual({ state: "failed", error: "publish_integrity_mismatch" });
+	expect(deploy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])(
+	"checks admission again after local Git preparation with no upstream (invalidate %s)",
+	async (invalidate) => {
+		const cwd = mkdtempSync(join(tmpdir(), "pi-delivery-"));
+		const git = (...args: string[]) =>
+			execFileSync("git", args, {
+				cwd,
+				encoding: "utf8",
+				env: withoutInheritedGitLocation(),
+				stdio: ["ignore", "pipe", "pipe"],
+			}).trim();
+		try {
+			git("init", "--quiet");
+			git("config", "user.name", "Fixture");
+			git("config", "user.email", "fixture@example.invalid");
+			writeFileSync(join(cwd, "tracked.txt"), "before\n");
+			git("add", "tracked.txt");
+			git("commit", "-m", "base");
+			const adapter = createRepoGitDelivery(cwd);
+			writeFileSync(join(cwd, "tracked.txt"), "after\n");
+			const paths = ["tracked.txt"];
+			const approved = await adapter.certifyOwnedCandidate(paths);
+			const approve = vi.fn();
+			if (invalidate)
+				approve
+					.mockImplementationOnce(() => {})
+					.mockImplementation(() => {
+						throw new Error("held");
+					});
+			const result = await executeDelivery({
+				charter: compileExecutionCharter({
+					objectiveId: "local",
+					initialGrants: { git: { commit: true } },
+					admission: { upstream: null, baselineDirty: false, detached: false },
+				}),
+				git: adapter,
+				beforeEffect: approve,
+				candidateRevision: approved.parent,
+				approvedCandidate: approved,
+				attributedPaths: paths,
+				candidateUntrackedPaths: [],
+			});
+			expect(approve).toHaveBeenCalledTimes(2);
+			const head = git("rev-parse", "HEAD");
+			if (invalidate) {
+				expect(head).toBe(approved.parent);
+				expect(result.commit).toEqual({ state: "failed", error: "held" });
+			} else {
+				expect(head).not.toBe(approved.parent);
+				expect(result.commit).toEqual({ state: "proven", detail: { sha: head } });
+			}
+		} finally {
+			rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
+		}
+	},
+);
+
+it("returns an interrupted admission to the goal loop, retaining receipts if delivery already began", async () => {
+	const { input, git } = fixture();
+	const held = new ObjectiveExecutionInterruptedError("goal_changed");
+	const beforeEffect = vi.fn<() => void>(() => {
+		throw held;
+	});
+	await expect(executeDelivery({ ...input, beforeEffect })).rejects.toBe(held);
+	expect(git.commit).not.toHaveBeenCalled();
+	beforeEffect.mockImplementationOnce(() => undefined);
+	const result = await executeDelivery({ ...input, beforeEffect });
+	expect(result.commit?.state).toBe("proven");
+	expect(result.push).toEqual({ state: "failed", error: held.message });
+	expect(git.push).not.toHaveBeenCalled();
+	expect(deliveryCandidateIdentityLost(result)).toBe(false);
+});
+
+it("checks the current manifest again before preparing a previously admitted package", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-package-identity-"));
+	try {
+		const file = join(root, "package.json");
+		const admitted = { name: "example", version: "1.0.0" };
+		writeFileSync(file, JSON.stringify(admitted));
+		expect(readPackageIdentity(root)).toEqual({ ...admitted, privatePackage: false });
+		const release = createRepoReleaseDelivery(root, {
+			packageIntent: { packageName: admitted.name, version: admitted.version, registry: "https://registry.invalid" },
+			npmCommand: ["unused-fixture-command"],
+		});
+		for (const changed of [{ ...admitted, private: true }, { ...admitted, version: "2.0.0" }, [], null]) {
+			writeFileSync(file, JSON.stringify(changed));
+			await expect(release!.preparePublish!()).rejects.toThrow("package_identity_mismatch");
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

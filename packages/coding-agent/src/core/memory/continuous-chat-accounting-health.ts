@@ -3,7 +3,7 @@
  * continuous-chat summary accounting holds.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { ContinuousChatAccountingRepairResult, ContinuousChatUnresolvedCircuit } from "./continuous-chat-spend.ts";
@@ -25,7 +25,7 @@ export function buildContinuousChatAccountingDiagnostic(
 	const actionable = circuits.filter((circuit) => circuit.ownerActionable);
 	if (actionable.length === 0) return undefined;
 	const tokens = [...new Set(actionable.map((circuit) => circuit.token))].sort();
-	const reasonKey = createHash("sha256").update(JSON.stringify(tokens)).digest("hex").slice(0, 16);
+	const reasonKey = sha256Json(tokens).slice(0, 16);
 	let oldestDay: string | undefined;
 	const sessionIds = new Set<string>();
 	for (const circuit of actionable) {

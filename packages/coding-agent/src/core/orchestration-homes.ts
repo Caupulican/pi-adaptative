@@ -9,7 +9,7 @@
  * attempt from a bot's home, and a bot's controller never one from the owner's or another bot's.
  */
 import { type Dirent, existsSync, readdirSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { orchestrationHomeHoldsSession, type SessionHomeNow } from "../kernel/session/session-bundle-lifecycle.ts";
 import {
 	botHomeOrchestrationHome,
@@ -22,6 +22,7 @@ import {
 import { readSessionHeaderResult } from "../kernel/session/session-header.ts";
 import { SessionManager } from "../kernel/session/session-manager.ts";
 import { isMissingFileError } from "../kernel/storage/atomic-file.ts";
+import { isRelativeLabel } from "../kernel/utils/paths.ts";
 import { botsDir } from "./agent-paths.ts";
 import { safeRealpathSync } from "./autonomy/path-scope.ts";
 import { sessionHomeChangeOf } from "./session-switch-failures.ts";
@@ -83,7 +84,7 @@ export function botHomeOfDir(agentDir: string, dir: string): OrchestrationHome |
 /** {@link botHomeOfDir} for one spelling of `bots/` and `dir`; the name keeps `spelled`'s case, the match ignores it. */
 function botHomeAt(bots: string, botsPath: string, dirPath: string, spelled: string): OrchestrationHome | undefined {
 	const offset = relative(foldCase(botsPath), foldCase(dirPath));
-	if (offset === "" || offset.startsWith("..") || isAbsolute(offset)) return undefined;
+	if (offset === "" || !isRelativeLabel(offset)) return undefined;
 	const depth = offset.split(sep).length;
 	const [name, area] = spelled.split(sep).slice(-depth);
 	if (name === undefined || !((area === "sessions" && depth === 2) || area === "orchestration")) return undefined;

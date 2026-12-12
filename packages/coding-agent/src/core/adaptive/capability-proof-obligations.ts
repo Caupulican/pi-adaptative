@@ -15,16 +15,9 @@ import { join } from "node:path";
 import { getJavaScriptRuntime } from "../process-matrix/javascript-runtime.ts";
 import type { CapabilityKind, CapabilitySpecProof } from "./types.ts";
 
-/**
- * Where the capability builder writes a synthesized artifact.
- *
- * Synthesized artifacts are agent runtime state, never project sources: the root is agent-owned
- * (`<agentDir>/runtime/capabilities/<session-id>`), so building a capability never dirties the
- * project worktree. This is the single derivation both the spec's proof obligations and the
- * builder's worker mission use, so the path a proof checks is by construction the path the worker
- * was told to write.
- */
+/** The host publishes the verified bytes at the same target that the capability proofs inspect. */
 export function capabilityArtifactPath(artifactRoot: string, capabilityId: string): string {
+	if (!capabilityId || /[\\/\0:]/.test(capabilityId)) throw new Error("Invalid capability artifact name");
 	return join(artifactRoot, `${capabilityId}.mjs`);
 }
 
@@ -58,23 +51,21 @@ function artifactBytesProofSource(artifactPath: string): string {
 	].join("\n");
 }
 
-function artifactLoadProofSource(artifactPath: string, requireCallableEntryPoint: boolean): string {
+/** Load, inspect or invoke the same published module for the requested proof. */
+export function artifactLoadProofSource(artifactPath: string, mode: "load" | "callable" | "invoke"): string {
 	return [
 		"const { pathToFileURL } = require('node:url');",
-		"const { resolve } = require('node:path');",
-		`const href = pathToFileURL(resolve(${JSON.stringify(artifactPath)})).href;`,
-		"import(href).then((loaded) => {",
-		requireCallableEntryPoint
-			? [
+		`const href = pathToFileURL(${JSON.stringify(artifactPath)}).href;`,
+		"import(href).then(async (loaded) => {",
+		...(mode === "load"
+			? []
+			: [
 					"  const entry = loaded.default ?? loaded.run;",
-					"  if (typeof entry !== 'function') {",
-					"    console.error('capability entry point is not callable');",
-					"    process.exit(1);",
-					"  }",
-				].join("\n")
-			: "  void loaded;",
-		"}, (error) => {",
-		"  console.error('capability artifact failed to load: ' + (error && error.message));",
+					"  if (typeof entry !== 'function') throw new Error('capability entry point is not callable');",
+				]),
+		...(mode === "invoke" ? ["  await entry({});"] : []),
+		"}).catch((error) => {",
+		`  console.error('capability ${mode} failed: ' + (error && error.message));`,
 		"  process.exit(1);",
 		"});",
 	].join("\n");
@@ -101,7 +92,7 @@ export function compileCapabilityProofObligations(kind: CapabilityKind, artifact
 	}
 
 	return {
-		deterministic_tests: [bytesProof, compileNodeProofCommand(artifactLoadProofSource(artifactPath, false))],
-		task_specific_test: compileNodeProofCommand(artifactLoadProofSource(artifactPath, true)),
+		deterministic_tests: [bytesProof, compileNodeProofCommand(artifactLoadProofSource(artifactPath, "load"))],
+		task_specific_test: compileNodeProofCommand(artifactLoadProofSource(artifactPath, "callable")),
 	};
 }

@@ -10,6 +10,8 @@
  */
 import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { readAgentToolPolicyDeniedError } from "../../kernel/index.ts";
+import { interfaceText } from "../language/interface-text.ts";
 import type { NestedCallAdmission, NestedCallAdmitter } from "../tools/nested-tool-call.ts";
 import type { WatchCondition } from "./watch-contract.ts";
 import { type WorkerWatchAuthority, watchCheckCall, watchCheckRefusal } from "./worker-watch-scope.ts";
@@ -73,4 +75,42 @@ export async function admitWatchCheck(
 		throw watchCheckRefusal(request.watchId, admission);
 	}
 	return { condition, check: admission };
+}
+
+/** Spend the saved check once. A failed spend refuses the call only if the watch could be undone. */
+export function spendWatchApproval(
+	check: Pick<NestedCallAdmission, "consume">,
+	watchId: string,
+	kind: "session" | "routine",
+	host: { warnOwner(message: string): void },
+	undoSave: () => void,
+): string | undefined {
+	try {
+		check.consume();
+		return undefined;
+	} catch (error) {
+		const cause = () => (error instanceof Error ? error.message : String(error));
+		try {
+			undoSave();
+		} catch (undoError) {
+			const undo = undoError instanceof Error ? undoError.message : String(undoError);
+			if (kind === "routine")
+				harnessLog.warn("routines", "a watch stays armed with its approval unrecorded", () => ({
+					routineId: watchId,
+					cause: cause(),
+					undo,
+				}));
+			host.warnOwner(interfaceText().notices.watchArmedApprovalUnrecorded(watchId, undo));
+			const action = kind === "routine" ? "undoing the save" : "removing it";
+			return `Watch "${watchId}" is armed, but the use of the owner's approval that admitted its check could not be recorded, and ${action} failed (${undo}). The owner was warned; report it, and ${kind === "routine" ? "delete" : "cancel"} the watch if it should not run.`;
+		}
+		if (kind === "routine")
+			harnessLog.warn("routines", "a watch's save was undone: its approval's use could not be recorded", () => ({
+				routineId: watchId,
+				cause: cause(),
+			}));
+		const denial = readAgentToolPolicyDeniedError(error);
+		if (denial) throw watchCheckRefusal(watchId, { reason: denial.message, correction: denial.correction });
+		throw error;
+	}
 }

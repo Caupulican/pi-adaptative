@@ -88,12 +88,30 @@ it("keeps input queued during self-compaction for the run that receives the save
 		expect(agent.state.messages.filter((message) => message === work)).toHaveLength(1);
 		expect(agent.hasQueuedMessages()).toBe(false);
 		provider.assertDrained();
+		const cancellation = new AbortController();
+		const stop = foreground.subscribeActivity(() => cancellation.abort());
+		try {
+			await expect(foreground.acquireSubmissionOrJoinLiveConsumer(cancellation.signal)).resolves.toBeUndefined();
+			expect(foreground.isForegroundOccupied).toBe(false);
+			await expect(foreground.acquireSubmission(cancellation.signal)).rejects.toBe(cancellation.signal.reason);
+		} finally {
+			stop();
+		}
+		let failCleanup = true;
 		foreground.bindInput({
-			hasHandableInput: () => true,
+			hasHandableInput: () => {
+				if (failCleanup) throw new Error("waiting input cleanup");
+				return true;
+			},
 			handOff: () => {
 				throw new Error("handoff fixture");
 			},
 		});
+		await expect(foreground.acquireSubmissionOrJoinLiveConsumer(new AbortController().signal)).rejects.toThrow(
+			"waiting input cleanup",
+		);
+		expect(foreground.isForegroundOccupied).toBe(false);
+		failCleanup = false;
 		expect(() => foreground.noteInputWaiting()).toThrow("handoff fixture");
 		expect(foreground.isForegroundOccupied).toBe(false);
 	} finally {
@@ -128,11 +146,10 @@ function createSelfCompactionHarness(manager: SessionManager, overrides: Partial
 		isToolActive: () => true,
 		getContextUsage: () => ({ tokens: 70_000, contextWindow: 100_000, percent: 70 }),
 		getCachedTokens: () => null,
-		getHardTriggerTokens: () => 90_000,
-		getEarlyTriggerTokens: () => undefined,
+		getTriggerTokens: () => ({ hard: 90_000 }),
 		hasCompactableHistory: () => true,
 		releasesAtTurnEnd: () => true,
-		turnReleaseFloorTokens: () => 4_000,
+		turnReleaseContext: () => ({ floorTokens: 4_000 }),
 		compact: async () => {
 			throw new Error("Unexpected compaction during ICM release");
 		},
@@ -153,6 +170,34 @@ function createSelfCompactionHarness(manager: SessionManager, overrides: Partial
 		...overrides,
 	});
 }
+
+it("uses one usage observation per prompt or tool decision and refreshes custom guidance within a level", () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+	let tokens = 70_000;
+	const getContextUsage = vi.fn(() => ({ tokens, contextWindow: 100_000, percent: tokens / 1000 }));
+	const controller = createSelfCompactionHarness(manager, {
+		getContextUsage,
+		getSettings: () => ({ ...DEFAULT_SELF_COMPACTION_SETTINGS, prompts: { notice: "Used {{used_tokens}}" } }),
+	});
+	expect(controller.guidance().content).toBe("Used 70,000");
+	tokens = 71_000;
+	expect(controller.guidance().content).toBe("Used 71,000");
+	tokens = 88_000;
+	expect(controller.gateToolCall("read", handoffAssistantMessage("", 1, "toolUse"))?.block).toBe(true);
+	expect(getContextUsage).toHaveBeenCalledTimes(3);
+});
+
+it("keeps missing usage distinct from a second reading when projecting guidance", () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));
+	const getContextUsage = vi
+		.fn<SelfCompactionControllerDeps["getContextUsage"]>()
+		.mockReturnValueOnce(undefined)
+		.mockReturnValue({ tokens: 88_000, contextWindow: 100_000, percent: 88 });
+	const controller = createSelfCompactionHarness(manager, { getContextUsage });
+	expect(controller.guidance()).toMatchObject({ content: undefined, cleared: expect.stringContaining("off") });
+	expect(controller.guidance().content).toContain("forced");
+	expect(getContextUsage).toHaveBeenCalledTimes(2);
+});
 
 it("delivers consecutive self-compaction handoffs without stalling on the 2nd request", async () => {
 	const manager = SessionManager.inMemory(ownerSessionStorageRoots(tmpdir()));

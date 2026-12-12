@@ -6,8 +6,9 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, test } from "node:test";
 
-import { readJsonIfExists, startPiAcceptanceRpc } from "./lib/live-acceptance-rpc.mjs";
+import { readJsonIfExists, runPiAcceptanceTurn, startPiAcceptanceRpc } from "./lib/live-acceptance-rpc.mjs";
 import { assistantReportedToolMarker, failedToolResult, successfulToolResults } from "./lib/live-tool-results.mjs";
+import { waitForOllamaModel } from "./lib/ollama-acceptance-runtime.mjs";
 
 const temporaryDirectories = [];
 
@@ -76,8 +77,16 @@ test("RPC acceptance streams fragmented JSON lines once and preserves process ow
 	child.stdin.on("data", (chunk) => {
 		command += chunk;
 	});
-	client.send({ id: "command", type: "get_state" });
+	const stale = { id: "command", type: "response", command: "get_state", success: true, data: "stale" };
+	child.stdout.write(`${JSON.stringify(stale)}\n`);
+	const request = client.request({ id: "command", type: "get_state" });
 	assert.equal(command, '{"id":"command","type":"get_state"}\n');
+	child.stdout.write(`${JSON.stringify({ ...stale, command: "prompt" })}\n`);
+	child.stdout.write(`${JSON.stringify({ ...stale, data: "current" })}\n`);
+	assert.deepEqual(await request, { startIndex: 2, data: "current" });
+	const failed = client.request({ id: "rejected", type: "prompt", message: "fixture" });
+	child.stdout.write('{"id":"rejected","type":"response","command":"prompt","success":false,"error":"denied"}\n');
+	await assert.rejects(failed, /denied/);
 	child.stderr.write("diagnostic");
 	assert.equal(stderr, "diagnostic");
 
@@ -93,6 +102,26 @@ test("RPC acceptance streams fragmented JSON lines once and preserves process ow
 	await closed;
 	assert.equal(closeSettled, true);
 	assert.deepEqual(child.killedWith, []);
+});
+
+test("single-turn RPC accepts an early marker only when requested and closes on preflight failure", async () => {
+	for (const outcome of ["agent_end", "marker", "rejected"]) {
+		const child = createFakeChild();
+		child.stdin.once("finish", () => child.emit("exit", 0, null));
+		const turn = runPiAcceptanceTurn(
+			{ root: "/repo", provider: "p", model: "m", agentDir: "/a", sessionDir: "/s", timeoutMs: 1000, spawnProcess: () => child },
+			{ id: "one", message: "fixture", description: "test turn", earlyEnd: outcome === "marker" ? (event) => event.type === "marker" : undefined },
+		);
+		child.stdout.write(`${JSON.stringify({ type: "response", id: "one", command: "prompt", success: outcome !== "rejected", error: "refused" })}\n`);
+		if (outcome === "rejected") {
+			await assert.rejects(turn, /refused/);
+		} else {
+			child.stdout.write('{"type":"marker"}\n');
+			if (outcome === "agent_end") child.stdout.write('{"type":"agent_end"}\n');
+			assert.equal((await turn).at(-1).type, outcome);
+		}
+		assert.equal(child.stdin.writableEnded, true);
+	}
 });
 
 test("RPC acceptance close escalates from stdin EOF to SIGTERM and SIGKILL when child ignores both", async () => {
@@ -327,15 +356,32 @@ test("live acceptance scripts delegate RPC framing instead of accumulating prefi
 	]);
 	assert.match(owner, /fragments\.join\(""\)/);
 	assert.doesNotMatch(owner, /(?:buffer|pending|line|text)\s*\+=\s*chunk/);
-	for (const source of [coldStart, textProtocol]) {
-		assert.match(source, /startPiAcceptanceRpc/);
-		assert.doesNotMatch(source, /function makeLineReader|function waitForEvent|function readJsonIfExists/);
+	for (const source of [coldStart, parallelEmission]) {
+		assert.match(source, /await runPiAcceptanceTurn\(/);
+		assert.doesNotMatch(source, /startPiAcceptanceRpc|rpc\.waitForEvent/);
+	}
+	for (const source of [owner, textProtocol]) {
+		assert.match(source, /startPiAcceptanceRpc\(/);
+		assert.match(source, /finally\s*\{\s*await rpc\.close\(\)/);
 	}
 	for (const source of [coldStart, textProtocol, parallelEmission]) {
-		assert.match(source, /await rpc\.close\(\)/);
+		assert.doesNotMatch(source, /function makeLineReader|function waitForEvent|function readJsonIfExists/);
 	}
 	assert.match(textProtocol, /waitForEvent\(\s*\(event\) => event\.type === "agent_end"/);
 	assert.doesNotMatch(textProtocol, /message\.stopReason !== "toolUse"/);
+});
+
+test("Ollama readiness requires a successful listing containing the requested model", async (t) => {
+	const url = "http://ollama.invalid";
+	const listing = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+	const budget = { attempts: 2, intervalMs: 0 };
+	await assert.rejects(waitForOllamaModel(url, "requested", budget), /HTTP 503/);
+	assert.equal(listing.mock.callCount(), 2);
+	listing.mock.mockImplementation(async () => Response.json({ models: [{ name: "other" }] }));
+	await assert.rejects(waitForOllamaModel(url, "requested", budget), /not present/);
+	listing.mock.mockImplementation(async () => Response.json({ models: [{ name: "requested" }] }));
+	await waitForOllamaModel(url, "requested", budget);
+	assert.equal(listing.mock.callCount(), 5);
 });
 
 test("live Ollama acceptance always owns an isolated low-impact runtime", async () => {

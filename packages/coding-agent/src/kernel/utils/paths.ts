@@ -1,7 +1,9 @@
 /**
  * Normalizes user and tool path input (tilde, @ prefix, unicode spaces) against a base directory and re-exports the execution path primitives.
  */
+
 import { homedir } from "node:os";
+import * as nativePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExecutionPathFlavor, executionPathApi, resolveExecutionPath } from "../execution-paths.ts";
 
@@ -17,6 +19,42 @@ export {
 	resolveExecutionPath,
 	resolveExecutionResource,
 } from "../execution-paths.ts";
+
+export const DRIVE_LETTER_DISPLAY_RE = /^[A-Za-z]:\//;
+/** Alias displays use forward slashes even for paths persisted by a Windows host. */
+export function isAbsoluteAliasPath(path: string): boolean {
+	return path.startsWith("/") || DRIVE_LETTER_DISPLAY_RE.test(path);
+}
+
+/** Portable path labels and search patterns may carry separators from either host. */
+export function normalizeSlashes(value: string): string {
+	return value.replaceAll("\\", "/");
+}
+
+/** Convert native separators only. A backslash can be part of a POSIX filename. */
+export function toPosixPath(value: string): string {
+	return nativePath.sep === "/" ? value : normalizeSlashes(value);
+}
+
+/** Stricter than path containment. Exclude every leading double dot, including names like ..notes. */
+export function isRelativeLabel(offset: string): boolean {
+	return !offset.startsWith("..") && !nativePath.isAbsolute(offset);
+}
+
+export function relativePathInside(basePath: string, targetPath: string): string | undefined {
+	const offset = nativePath.relative(basePath, targetPath);
+	return isRelativeLabel(offset) ? toPosixPath(offset) : undefined;
+}
+
+/** Accept only the root or descendants in a normalized path.relative result. */
+export function isRelativeContained(offset: string, api: nativePath.PlatformPath = nativePath): boolean {
+	return offset !== ".." && !offset.startsWith(`..${api.sep}`) && !api.isAbsolute(offset);
+}
+
+/** Lexical containment. Resolve symlinks first when checking physical ownership. */
+export function pathContains(root: string, target: string, api: nativePath.PlatformPath = nativePath): boolean {
+	return isRelativeContained(api.relative(root, target), api);
+}
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 

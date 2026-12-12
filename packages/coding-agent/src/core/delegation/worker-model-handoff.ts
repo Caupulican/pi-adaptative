@@ -5,7 +5,12 @@ import {
 	type ModelTransferRecord,
 	modelTransferIsPending,
 } from "../orchestration/model-transfer.ts";
-import { type AttemptRuntimeState, terminalAttemptStatus } from "../orchestration/task-runtime-state.ts";
+import {
+	type AttemptRuntimeState,
+	attemptAwaitsDispatch,
+	isLeasedOrRunningAttemptStatus,
+	terminalAttemptStatus,
+} from "../orchestration/task-runtime-state.ts";
 import type { WorkerAgentControlScope } from "./worker-agent-control.ts";
 import type { WorkerAgentControlCoordinator } from "./worker-agent-control-coordinator.ts";
 import type { WorkerLaneIsolation } from "./worker-lane-isolation.ts";
@@ -231,7 +236,7 @@ export class WorkerModelHandoffCoordinator {
 		const transfer = source?.modelTransfer;
 		if (!source || !transfer || transfer.commandId !== entry.transfer.commandId) return false;
 		if (transfer.status === "requested")
-			return !!entry.haltRequested && (source.status === "running" || source.status === "leased");
+			return !!entry.haltRequested && isLeasedOrRunningAttemptStatus(source.status);
 		if (transfer.status !== "successor_admitted" || transfer.successorStarted) return false;
 		const successor = state.attempts[transfer.successorAttemptId];
 		return !!successor && !terminalAttemptStatus(successor.status);
@@ -291,7 +296,7 @@ export class WorkerModelHandoffCoordinator {
 			return;
 		}
 		if (!terminalAttemptStatus(source.status)) {
-			if (source.status === "queued" || source.status === "suspended") {
+			if (attemptAwaitsDispatch(source)) {
 				if (!this.host.isSettled(t.sourceAgentId)) return;
 				const release = this.host.claimSource(source);
 				try {

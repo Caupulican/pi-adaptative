@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { sameElements } from "@caupulican/pi-ai";
 import { Value } from "typebox/value";
 import type { SessionManager } from "../../kernel/node.ts";
 import type { ToolkitScript } from "../toolkit/script-registry.ts";
-import { executeToolkitScript, type ScriptExecution, type ScriptExecutor } from "../toolkit/script-runner.ts";
-import type { ToolkitScriptAuthorizer } from "../tools/run-toolkit-script.ts";
+import {
+	executeToolkitScript,
+	prepareToolkitScript,
+	type ScriptExecution,
+	type ScriptExecutor,
+	type ToolkitScriptAuthorizer,
+} from "../toolkit/script-runner.ts";
 import {
 	boundedUtf8Excerpt,
 	cloneTaskAutomationContract,
@@ -32,7 +38,7 @@ import {
 	appendTaskAutomationStateSnapshot,
 	cloneTaskAutomationDefinition,
 	cloneTaskAutomationState,
-	getLatestTaskAutomationStateSnapshot,
+	decodeTaskAutomationStateSnapshotPayload,
 	isTaskAutomationState,
 	recoverAutomationInFlight,
 	TASK_AUTOMATION_STATE_CUSTOM_TYPE,
@@ -47,17 +53,6 @@ export interface AuthorTaskAutomationInput {
 	readonly contract: TaskAutomationOperationContract;
 	readonly binding?: TaskAutomationStepBinding;
 	readonly danger?: boolean;
-}
-
-/** A script the host authorized for one validation or execution, detached from later edits of its definition. */
-interface AuthorizedAutomationExecution {
-	readonly authorized: true;
-	readonly opCtx: AutomationOperationContext;
-	readonly detachedScript: ToolkitScript;
-	readonly detachedArgs: readonly string[];
-	readonly initialGeneration: number;
-	readonly initialToken: string | undefined;
-	readonly initialState: TaskAutomationDefinition["state"];
 }
 
 /** The host policy refused a script before it ran; `correction` is the policy's own next action, when it gave one. */
@@ -94,33 +89,33 @@ export interface TaskAutomationControllerDeps {
 	readonly authorize?: ToolkitScriptAuthorizer;
 }
 
-interface AutomationOperationContext {
+interface AutomationScope {
 	readonly name: string;
-	readonly operationToken: string;
+	readonly operationToken: string | undefined;
 	readonly generation: number;
 	readonly cwd: string;
 	readonly sessionId?: string;
 	readonly branchId?: string;
 }
 
+type AutomationOperationContext = AutomationScope & { readonly operationToken: string };
+
 export class TaskAutomationController {
 	private readonly contextPort: TaskAutomationContextPort;
-	private readonly storagePort: TaskAutomationStoragePort;
+	private readonly storagePort?: TaskAutomationStoragePort;
 	private readonly hashPort: TaskAutomationHashPort;
 	private readonly executor?: ScriptExecutor;
 	private readonly authorize?: ToolkitScriptAuthorizer;
-	private readonly getSessionManager?: () => Pick<
-		SessionManager,
-		"appendCustomEntry" | "getLatestCustomEntryOnBranch"
-	> & { readonly getSessionId?: () => string };
+	private readonly getSessionManager?: TaskAutomationControllerDeps["getSessionManager"];
 	private state: TaskAutomationState;
-	private lastSeenCwd: string;
+	private lastSeenCwd?: string;
 	private lastSeenBranchId?: string;
 	private lastSeenSessionId?: string;
 	private lastAppendedEntryId?: string;
 
 	constructor(deps: TaskAutomationControllerDeps) {
-		this.getSessionManager = deps.getSessionManager;
+		// A custom store owns revisions even when the session manager supplies the current session ID.
+		this.getSessionManager = deps.storage ? undefined : deps.getSessionManager;
 		if (deps.context) {
 			this.contextPort = deps.context;
 		} else if (deps.getCwd) {
@@ -144,136 +139,94 @@ export class TaskAutomationController {
 			throw new Error("TaskAutomationController requires either context port or getCwd dependency.");
 		}
 
-		if (deps.storage) {
-			this.storagePort = deps.storage;
-		} else if (deps.getSessionManager) {
-			const getSm = deps.getSessionManager;
-			this.storagePort = {
-				appendSnapshot: (state: TaskAutomationState): string => {
-					const sm = getSm();
-					if (!sm || typeof sm.appendCustomEntry !== "function") {
-						throw new Error(
-							"SessionManager appendCustomEntry is unavailable; cannot persist task automation state.",
-						);
-					}
-					return appendTaskAutomationStateSnapshot(sm, state);
-				},
-				getLatestSnapshot: (): TaskAutomationState | undefined => {
-					try {
-						const sm = getSm();
-						if (!sm || typeof sm.getLatestCustomEntryOnBranch !== "function") {
-							return undefined;
-						}
-						return getLatestTaskAutomationStateSnapshot(sm);
-					} catch {
-						return undefined;
-					}
-				},
-			};
-		} else {
+		if (!deps.storage && !deps.getSessionManager) {
 			throw new Error("TaskAutomationController requires either storage port or getSessionManager dependency.");
 		}
-
+		this.storagePort = deps.storage;
 		this.hashPort = deps.hash ?? defaultTaskAutomationHashPort;
 		this.executor = deps.executor;
 		this.authorize = deps.authorize;
-
-		this.lastSeenCwd = this.contextPort.getCwd();
-		this.lastSeenBranchId = this.contextPort.getBranchId?.();
-		this.lastSeenSessionId = this.contextPort.getSessionId?.();
-
-		this.lastAppendedEntryId = this.getLatestCustomEntryId();
 		this.state = this.loadStateFromStorage();
 	}
 
-	private getLatestCustomEntryId(): string | undefined {
-		if (!this.getSessionManager) return undefined;
+	private latestCustomEntry() {
 		try {
-			const sm = this.getSessionManager();
-			if (typeof sm?.getLatestCustomEntryOnBranch === "function") {
-				return sm.getLatestCustomEntryOnBranch(TASK_AUTOMATION_STATE_CUSTOM_TYPE)?.id;
-			}
+			return this.getSessionManager?.()?.getLatestCustomEntryOnBranch(TASK_AUTOMATION_STATE_CUSTOM_TYPE);
 		} catch {
-			// ignore
+			return undefined;
 		}
-		return undefined;
 	}
 
-	private loadStateFromStorage(): TaskAutomationState {
-		const latest = this.storagePort.getLatestSnapshot();
-		if (latest) {
-			return {
-				version: 1,
-				revision: latest.revision,
-				automations: latest.automations.map((a) => recoverAutomationInFlight(a)),
-				createdAt: latest.createdAt,
-				updatedAt: latest.updatedAt,
-			};
+	private loadStateFromStorage(previous?: TaskAutomationState): TaskAutomationState {
+		const cwd = this.contextPort.getCwd();
+		const branchId = this.contextPort.getBranchId?.() ?? this.lastSeenBranchId;
+		const sessionId = this.contextPort.getSessionId?.() ?? this.lastSeenSessionId;
+		const entry = this.latestCustomEntry();
+		const retained =
+			cwd === this.lastSeenCwd &&
+			branchId === this.lastSeenBranchId &&
+			sessionId === this.lastSeenSessionId &&
+			(!this.getSessionManager || entry?.id === this.lastAppendedEntryId)
+				? previous
+				: undefined;
+		// Only a standalone storage port needs revision polling. Never restore over its own live operation.
+		if (
+			retained &&
+			(this.getSessionManager ||
+				retained.automations.some((a) => a.state === "validating" || a.state === "executing"))
+		)
+			return retained;
+
+		let latest: TaskAutomationState | undefined;
+		if (this.storagePort) {
+			try {
+				latest = this.storagePort.getLatestSnapshot();
+			} catch (error) {
+				if (retained) return retained;
+				throw error;
+			}
+			if (retained && (!latest || latest.revision === retained.revision)) return retained;
+		} else if (entry) {
+			// Decode only the entry whose id we observed. A malformed newest entry invalidates older state.
+			try {
+				latest = decodeTaskAutomationStateSnapshotPayload(entry.data);
+			} catch {
+				latest = undefined;
+			}
 		}
+
 		const now = new Date().toISOString();
-		return {
+		const state: TaskAutomationState = {
 			version: 1,
-			revision: 0,
-			automations: [],
-			createdAt: now,
-			updatedAt: now,
+			revision: latest?.revision ?? 0,
+			automations: latest?.automations.map((a) => recoverAutomationInFlight(a)) ?? [],
+			createdAt: latest?.createdAt ?? now,
+			updatedAt: latest?.updatedAt ?? now,
 		};
-	}
-
-	private hasInFlightOperation(): boolean {
-		return this.state.automations.some((a) => a.state === "validating" || a.state === "executing");
+		this.lastSeenCwd = cwd;
+		this.lastSeenBranchId = branchId;
+		this.lastSeenSessionId = sessionId;
+		this.lastAppendedEntryId = entry?.id;
+		return state;
 	}
 
 	private ensureRefreshedScope(): void {
-		const currentCwd = this.contextPort.getCwd();
-		const currentBranch = this.contextPort.getBranchId?.();
-		const currentSession = this.contextPort.getSessionId?.();
-
-		let needsRefresh = false;
-		if (currentCwd !== this.lastSeenCwd) {
-			this.lastSeenCwd = currentCwd;
-			needsRefresh = true;
-		}
-		if (currentBranch !== undefined && currentBranch !== this.lastSeenBranchId) {
-			this.lastSeenBranchId = currentBranch;
-			needsRefresh = true;
-		}
-		if (currentSession !== undefined && currentSession !== this.lastSeenSessionId) {
-			this.lastSeenSessionId = currentSession;
-			needsRefresh = true;
-		}
-
-		if (this.getSessionManager) {
-			const latestEntryId = this.getLatestCustomEntryId();
-			if (latestEntryId !== this.lastAppendedEntryId) {
-				this.lastAppendedEntryId = latestEntryId;
-				needsRefresh = true;
-			}
-		} else if (!this.hasInFlightOperation()) {
-			try {
-				const latest = this.storagePort.getLatestSnapshot();
-				if (latest && latest.revision !== this.state.revision) {
-					needsRefresh = true;
-				}
-			} catch {
-				// ignore
-			}
-		}
-
-		if (needsRefresh) {
-			this.refresh();
-		}
+		this.state = this.loadStateFromStorage(this.state);
 	}
 
-	private isOperationCurrent(opCtx: AutomationOperationContext): boolean {
+	private currentOperation(
+		opCtx: AutomationScope,
+		expectedState?: TaskAutomationDefinition["state"],
+	): TaskAutomationDefinition | undefined {
 		const current = this.getInternalAutomation(opCtx.name);
-		if (!current) return false;
-		if ((current.generation ?? 1) !== opCtx.generation) return false;
-		if (current.activeToken !== opCtx.operationToken) return false;
-		if (this.contextPort.getCwd() !== opCtx.cwd) return false;
-		if (this.contextPort.getSessionId?.() !== opCtx.sessionId) return false;
-		if (opCtx.branchId !== undefined && this.contextPort.getBranchId?.() !== opCtx.branchId) return false;
-		return true;
+		if (!current) return undefined;
+		if ((current.generation ?? 1) !== opCtx.generation) return undefined;
+		if (current.activeToken !== opCtx.operationToken) return undefined;
+		if (expectedState !== undefined && current.state !== expectedState) return undefined;
+		if (this.contextPort.getCwd() !== opCtx.cwd) return undefined;
+		if (this.contextPort.getSessionId?.() !== opCtx.sessionId) return undefined;
+		if (opCtx.branchId !== undefined && this.contextPort.getBranchId?.() !== opCtx.branchId) return undefined;
+		return current;
 	}
 
 	/**
@@ -295,8 +248,15 @@ export class TaskAutomationController {
 			throw new Error("Invalid task automation state mutation violates canonical schema or invariants.");
 		}
 		// Mutate in-memory state ONLY AFTER durable append succeeds
-		const entryId = this.storagePort.appendSnapshot(updatedState);
-		this.lastAppendedEntryId = entryId;
+		if (this.storagePort) {
+			this.storagePort.appendSnapshot(updatedState);
+		} else {
+			const sm = this.getSessionManager?.();
+			if (typeof sm?.appendCustomEntry !== "function") {
+				throw new Error("SessionManager appendCustomEntry is unavailable; cannot persist task automation state.");
+			}
+			this.lastAppendedEntryId = appendTaskAutomationStateSnapshot(sm, updatedState);
+		}
 		this.state = updatedState;
 		return updatedState;
 	}
@@ -323,7 +283,7 @@ export class TaskAutomationController {
 	}
 
 	private failValidation(opCtx: AutomationOperationContext, reason: string): ValidateTaskAutomationResult {
-		if (this.isOperationCurrent(opCtx)) {
+		if (this.currentOperation(opCtx)) {
 			this.updateAutomation(opCtx.name, (existing) => ({
 				...existing,
 				state: "failed",
@@ -346,7 +306,6 @@ export class TaskAutomationController {
 	}
 
 	refresh(): TaskAutomationState {
-		this.lastAppendedEntryId = this.getLatestCustomEntryId();
 		this.state = this.loadStateFromStorage();
 		return cloneTaskAutomationState(this.state);
 	}
@@ -375,9 +334,7 @@ export class TaskAutomationController {
 	}
 
 	getAutomation(name: string): TaskAutomationDefinition | undefined {
-		this.ensureRefreshedScope();
-		const normalized = name.trim().toLowerCase();
-		const found = this.state.automations.find((a) => a.name.toLowerCase() === normalized);
+		const found = this.getInternalAutomation(name);
 		return found ? cloneTaskAutomationDefinition(found) : undefined;
 	}
 
@@ -469,9 +426,7 @@ export class TaskAutomationController {
 				// Exact argv check ALWAYS performed, including empty []
 				const actualArgs = automation.lastExecution.args ?? [];
 				const expectedArgs = automation.binding.expectedArgs;
-				const matches =
-					expectedArgs.length === actualArgs.length && expectedArgs.every((arg, i) => arg === actualArgs[i]);
-				if (!matches) {
+				if (!sameElements(expectedArgs, actualArgs)) {
 					throw new TaskAutomationBindingError(
 						`Task step "${stepId}" is bound to automation "${automation.name}" expecting args ${JSON.stringify(expectedArgs)}, but last execution ran with ${JSON.stringify(actualArgs)}.`,
 					);
@@ -585,161 +540,69 @@ export class TaskAutomationController {
 		return cloneTaskAutomationDefinition(resultDefinition!);
 	}
 
-	/**
-	 * Validate a task-local automation script against its contract.
-	 *
-	 * Host authorizer is checked for dangerous scripts and ordinary scripts if authorizer is configured.
-	 * Positive fixture requires actual bounded output match (exit 0 alone rejected).
-	 * Negative controls: exit null/timeout/abort is NEVER passing; expectedCode 0 is forbidden.
-	 * Negative controls are authorized independently through authorizer.
-	 * Hashes before and after; commits fenced by per-automation generation/token.
-	 */
-	private isPreClaimScopeAndIdentityCurrent(
-		name: string,
-		expectedGeneration: number,
-		expectedActiveToken: string | undefined,
-		expectedCwd: string,
-		expectedSessionId?: string,
-		expectedBranchId?: string,
-		expectedState?: TaskAutomationDefinition["state"],
-	): boolean {
-		const current = this.getInternalAutomation(name);
-		if (!current) return false;
-		if ((current.generation ?? 1) !== expectedGeneration) return false;
-		if (current.activeToken !== expectedActiveToken) return false;
-		if (expectedState !== undefined && current.state !== expectedState) return false;
-		if (this.contextPort.getCwd() !== expectedCwd) return false;
-		if (this.contextPort.getSessionId?.() !== expectedSessionId) return false;
-		if (expectedBranchId !== undefined && this.contextPort.getBranchId?.() !== expectedBranchId) return false;
-		return true;
-	}
-
-	/** Whether the authorized automation and its scope are still the ones authorized, in `expectedState`. */
-	private isAuthorizedExecutionCurrent(
-		prepared: AuthorizedAutomationExecution,
-		expectedState: TaskAutomationDefinition["state"],
-	): boolean {
-		return this.isPreClaimScopeAndIdentityCurrent(
-			prepared.opCtx.name,
-			prepared.initialGeneration,
-			prepared.initialToken,
-			prepared.opCtx.cwd,
-			prepared.opCtx.sessionId,
-			prepared.opCtx.branchId,
-			expectedState,
-		);
-	}
-
 	private async prepareAuthorizedExecution(
 		automation: TaskAutomationDefinition,
 		args: readonly string[],
 		actionLabel: "Validation" | "Execution",
 		signal?: AbortSignal,
-	): Promise<
-		| AuthorizedAutomationExecution
-		| {
-				readonly authorized: false;
-				readonly reason: string;
-				/** Set when the host policy refused the script before anything ran, with its own next action. */
-				readonly policy?: TaskAutomationPolicyRefusal;
-		  }
-	> {
-		const cwd = this.contextPort.getCwd();
-		const initialGeneration = automation.generation ?? 1;
-		const initialToken = automation.activeToken;
-		const initialState = automation.state;
-		const sessionId = this.contextPort.getSessionId?.();
-		const branchId = this.contextPort.getBranchId?.();
-
-		const detachedScript = Object.freeze(taskAutomationToToolkitScript(automation));
-
-		// Canonical host authorization check: if dangerous, authorizer is mandatory
-		if (automation.danger && !this.authorize) {
-			return {
-				authorized: false,
-				reason: `${actionLabel} of dangerous script "${automation.name}" requires host authorization, but no authorizer is configured.`,
-			};
-		}
-
-		const detachedArgs = Object.freeze([...args]);
-		if (this.authorize) {
-			const authDecision = await this.authorize({ script: detachedScript, args: detachedArgs }, signal);
-			signal?.throwIfAborted();
-			if (!authDecision.authorized) {
-				return {
-					authorized: false,
-					reason:
-						authDecision.reason ?? `${actionLabel} of script "${automation.name}" denied by host authorizer.`,
-					policy: authDecision.correction ? { correction: authDecision.correction } : {},
-				};
-			}
-		}
-
-		if (
-			!this.isPreClaimScopeAndIdentityCurrent(
-				automation.name,
-				initialGeneration,
-				initialToken,
-				cwd,
-				sessionId,
-				branchId,
-				actionLabel === "Execution" ? "ready" : undefined,
-			)
-		) {
-			return {
-				authorized: false,
-				reason: `Automation was modified during authorization. ${actionLabel} aborted.`,
-			};
-		}
-		if (actionLabel === "Execution") {
-			const currentAfterAuth = this.getInternalAutomation(automation.name);
-			if (!currentAfterAuth?.evidence) {
-				return {
-					authorized: false,
-					reason: `Automation was modified during authorization. ${actionLabel} aborted.`,
-				};
-			}
-		}
-
-		const operationToken = randomUUID();
-		const opCtx: AutomationOperationContext = {
+	) {
+		const initial: AutomationScope = {
 			name: automation.name,
-			operationToken,
-			generation: initialGeneration,
-			cwd,
-			sessionId,
-			branchId,
+			cwd: this.contextPort.getCwd(),
+			generation: automation.generation ?? 1,
+			operationToken: automation.activeToken,
+			sessionId: this.contextPort.getSessionId?.(),
+			branchId: this.contextPort.getBranchId?.(),
 		};
+		const initialState = automation.state;
+
+		const prepared = await prepareToolkitScript(
+			taskAutomationToToolkitScript(automation),
+			args,
+			this.authorize,
+			signal,
+		);
+		if (!prepared.authorized) {
+			const { refusal } = prepared;
+			return {
+				authorized: false,
+				reason: refusal
+					? (refusal.reason ?? `${actionLabel} of script "${automation.name}" denied by host authorizer.`)
+					: `${actionLabel} of dangerous script "${automation.name}" requires host authorization, but no authorizer is configured.`,
+				policy: refusal ? (refusal.correction ? { correction: refusal.correction } : {}) : undefined,
+			} as const;
+		}
+
+		// Fence host approval here. Callers must recheck after awaiting this method before claiming the token.
+		const current = this.currentOperation(initial, actionLabel === "Execution" ? "ready" : undefined);
+		if (!current || (actionLabel === "Execution" && !current.evidence)) {
+			return {
+				authorized: false,
+				policy: undefined,
+				reason: `Automation was modified during authorization. ${actionLabel} aborted.`,
+			} as const;
+		}
 
 		return {
 			authorized: true,
-			opCtx,
-			detachedScript,
-			detachedArgs,
-			initialGeneration,
-			initialToken,
+			opCtx: { ...initial, operationToken: randomUUID() },
+			script: prepared.script,
+			args: prepared.args,
+			initial,
 			initialState,
-		};
+		} as const;
 	}
 
 	async validate(name: string, signal?: AbortSignal): Promise<ValidateTaskAutomationResult> {
-		this.ensureRefreshedScope();
 		const automation = this.getInternalAutomation(name);
 		if (!automation) {
 			return { success: false, state: "failed", reason: `Automation "${name}" not found.` };
 		}
-		if (automation.state === "executing") {
+		if (automation.state === "executing" || automation.state === "validating") {
 			return {
 				success: false,
 				state: automation.state,
-				reason: `Automation "${automation.name}" is currently executing; concurrent validation rejected.`,
-			};
-		}
-		if (automation.state === "validating") {
-			return {
-				success: false,
-				state: automation.state,
-				reason: `Automation "${automation.name}" is currently validating; concurrent validation rejected.`,
+				reason: `Automation "${automation.name}" is currently ${automation.state}; concurrent validation rejected.`,
 			};
 		}
 
@@ -778,7 +641,8 @@ export class TaskAutomationController {
 			};
 		}
 
-		if (!this.isAuthorizedExecutionCurrent(prepared, prepared.initialState)) {
+		signal?.throwIfAborted();
+		if (!this.currentOperation(prepared.initial, prepared.initialState)) {
 			return {
 				success: false,
 				state: "failed",
@@ -786,7 +650,7 @@ export class TaskAutomationController {
 			};
 		}
 
-		const { opCtx, detachedScript } = prepared;
+		const { opCtx, script } = prepared;
 
 		// Transition to validating
 		this.updateAutomation(automation.name, (existing) => ({
@@ -801,26 +665,23 @@ export class TaskAutomationController {
 		let validationSucceeded = false;
 		try {
 			const verifier = automation.contract.verifier;
-			const positiveArgs = Object.freeze([...(verifier.args ?? [])]);
+			const fixture = { cwd, signal, executor: this.executor };
+			const obsolete = {
+				success: false,
+				state: "building",
+				reason: "Intervening mutation occurred during validation. Obsolete validation discarded.",
+			} as const;
 
 			// 1. Positive verification run
 			const positiveExecution = await executeToolkitScript({
-				script: detachedScript,
-				scriptArgs: positiveArgs,
-				cwd,
+				...fixture,
+				script,
+				scriptArgs: prepared.args,
 				timeoutMs: verifier.timeoutMs ?? 30_000,
-				signal,
-				executor: this.executor,
 			});
 
 			signal?.throwIfAborted();
-			if (!this.isOperationCurrent(opCtx)) {
-				return {
-					success: false,
-					state: "building",
-					reason: "Intervening mutation occurred during validation. Obsolete validation discarded.",
-				};
-			}
+			if (!this.currentOperation(opCtx)) return obsolete;
 
 			if (positiveExecution.timedOut) {
 				return this.failValidation(opCtx, "Verifier execution timed out.");
@@ -856,58 +717,34 @@ export class TaskAutomationController {
 			const negativeResults: TaskAutomationNegativeControlResult[] = [];
 			for (const control of verifier.negativeControls) {
 				signal?.throwIfAborted();
-				if (!this.isOperationCurrent(opCtx)) {
+				if (!this.currentOperation(opCtx)) return obsolete;
+
+				const checked = await prepareToolkitScript(script, control.args, this.authorize, signal);
+				signal?.throwIfAborted();
+				if (!this.currentOperation(opCtx)) {
 					return {
 						success: false,
 						state: "building",
-						reason: "Intervening mutation occurred during validation. Obsolete validation discarded.",
+						reason: "Intervening mutation occurred during authorization. Obsolete validation discarded.",
 					};
 				}
-
-				const controlArgs = Object.freeze([...control.args]);
-				// Negative controls independently authorized through host authorizer
-				if (this.authorize) {
-					const authDecision = await this.authorize(
-						{
-							script: detachedScript,
-							args: controlArgs,
-						},
-						signal,
-					);
-					signal?.throwIfAborted();
-					if (!this.isOperationCurrent(opCtx)) {
-						return {
-							success: false,
-							state: "building",
-							reason: "Intervening mutation occurred during authorization. Obsolete validation discarded.",
-						};
-					}
-					if (!authDecision.authorized) {
-						const refusal =
-							authDecision.reason ??
-							`Host policy refused negative control fixture for "${control.description}".`;
-						const reason = authDecision.correction ? `${refusal} ${authDecision.correction}` : refusal;
-						return this.failValidation(opCtx, reason);
-					}
+				if (!checked.authorized) {
+					const refusal =
+						checked.refusal?.reason ??
+						`Host policy refused negative control fixture for "${control.description}".`;
+					const correction = checked.refusal?.correction;
+					return this.failValidation(opCtx, correction ? `${refusal} ${correction}` : refusal);
 				}
 
 				const controlExecution = await executeToolkitScript({
-					script: detachedScript,
-					scriptArgs: controlArgs,
-					cwd,
+					...fixture,
+					script: checked.script,
+					scriptArgs: checked.args,
 					timeoutMs: 15_000,
-					signal,
-					executor: this.executor,
 				});
 
 				signal?.throwIfAborted();
-				if (!this.isOperationCurrent(opCtx)) {
-					return {
-						success: false,
-						state: "building",
-						reason: "Intervening mutation occurred during validation. Obsolete validation discarded.",
-					};
-				}
+				if (!this.currentOperation(opCtx)) return obsolete;
 
 				// Negative control: exit null, timeout, or abort is NEVER passing
 				if (controlExecution.timedOut || controlExecution.exitCode === null) {
@@ -915,43 +752,23 @@ export class TaskAutomationController {
 					return this.failValidation(opCtx, reason);
 				}
 
-				// Expected code cannot be 0
-				if (controlExecution.exitCode === 0) {
-					const reason = `Negative control "${control.description}" failed: script unexpectedly succeeded or did not produce expected error on invalid input. Exit: 0`;
+				if (
+					controlExecution.exitCode === 0 ||
+					(control.expectedExitCode !== undefined && controlExecution.exitCode !== control.expectedExitCode) ||
+					(control.expectedError &&
+						!controlExecution.stderr.includes(control.expectedError) &&
+						!controlExecution.stdout.includes(control.expectedError))
+				) {
+					const reason = `Negative control "${control.description}" failed: script unexpectedly succeeded or did not produce expected error on invalid input. Exit: ${controlExecution.exitCode}`;
 					return this.failValidation(opCtx, reason);
 				}
 
-				const passedCode =
-					control.expectedExitCode !== undefined
-						? controlExecution.exitCode === control.expectedExitCode
-						: controlExecution.exitCode !== 0;
-
-				let passedPattern = true;
-				if (control.expectedError) {
-					passedPattern =
-						controlExecution.stderr.includes(control.expectedError) ||
-						controlExecution.stdout.includes(control.expectedError);
-				}
-
-				const controlPassed = passedCode && passedPattern;
 				negativeResults.push({
 					description: control.description,
 					args: control.args,
 					exitCode: controlExecution.exitCode,
-					passed: controlPassed,
-					...(controlPassed
-						? {}
-						: {
-								error: boundedUtf8Excerpt(
-									`Expected non-zero exit/error pattern not met. Exit: ${controlExecution.exitCode}`,
-								),
-							}),
+					passed: true,
 				});
-
-				if (!controlPassed) {
-					const reason = `Negative control "${control.description}" failed: script unexpectedly succeeded or did not produce expected error on invalid input. Exit: ${controlExecution.exitCode}`;
-					return this.failValidation(opCtx, reason);
-				}
 			}
 
 			// Re-hash script after validation to verify no concurrent disk modifications occurred
@@ -962,10 +779,7 @@ export class TaskAutomationController {
 			}
 
 			// Per-operation fencing
-			if (!this.isOperationCurrent(opCtx)) {
-				const reason = "Intervening mutation occurred during validation. Obsolete validation discarded.";
-				return { success: false, state: "building", reason };
-			}
+			if (!this.currentOperation(opCtx)) return obsolete;
 
 			const evidence: TaskAutomationEvidence = {
 				scriptHash: endHash,
@@ -990,7 +804,7 @@ export class TaskAutomationController {
 			return { success: true, state: "ready", evidence };
 		} finally {
 			if (!validationSucceeded) {
-				if (this.isOperationCurrent(opCtx)) {
+				if (this.currentOperation(opCtx)) {
 					this.updateAutomation(automation.name, (existing) => ({
 						...existing,
 						state: "failed",
@@ -1028,16 +842,10 @@ export class TaskAutomationController {
 			return { outcome: "failed", error: `Automation "${name}" not found.` };
 		}
 
-		if (automation.state === "validating") {
+		if (automation.state === "validating" || automation.state === "executing") {
 			return {
 				outcome: "failed",
-				error: `Automation "${name}" is currently validating; concurrent run rejected.`,
-			};
-		}
-		if (automation.state === "executing") {
-			return {
-				outcome: "failed",
-				error: `Automation "${name}" is currently executing; concurrent run rejected.`,
+				error: `Automation "${name}" is currently ${automation.state}; concurrent run rejected.`,
 			};
 		}
 
@@ -1072,18 +880,19 @@ export class TaskAutomationController {
 			};
 		}
 
-		if (!this.isAuthorizedExecutionCurrent(prepared, "ready")) {
+		signal?.throwIfAborted();
+		const current = this.currentOperation(prepared.initial, prepared.initialState);
+		if (!current) {
 			return {
 				outcome: "failed",
 				error: "Automation was modified during authorization. Execution aborted.",
 			};
 		}
 
-		const { opCtx, detachedScript, detachedArgs } = prepared;
+		const { opCtx, script, args: detachedArgs } = prepared;
 
-		const current = this.getInternalAutomation(automation.name);
 		const initialHash = this.hashPort.computeFileHash(automation.path, cwd);
-		if (!initialHash || initialHash !== current?.evidence?.scriptHash) {
+		if (!initialHash || initialHash !== current.evidence?.scriptHash) {
 			// Hash drift invalidates evidence immediately!
 			this.updateAutomation(automation.name, (existing) => ({
 				...existing,
@@ -1125,7 +934,7 @@ export class TaskAutomationController {
 
 		try {
 			execution = await executeToolkitScript({
-				script: detachedScript,
+				script,
 				scriptArgs: detachedArgs,
 				cwd,
 				signal,
@@ -1140,7 +949,7 @@ export class TaskAutomationController {
 		// Check per-operation fencing on failure branch
 		if (executionError) {
 			const boundedError = boundedUtf8Excerpt(executionError.message);
-			if (this.isOperationCurrent(opCtx)) {
+			if (this.currentOperation(opCtx)) {
 				this.updateAutomation(automation.name, (existing) => ({
 					...existing,
 					state: "failed",
@@ -1165,7 +974,7 @@ export class TaskAutomationController {
 		}
 
 		// Check per-operation fencing on normal completion
-		if (!this.isOperationCurrent(opCtx)) {
+		if (!this.currentOperation(opCtx)) {
 			return {
 				outcome: "failed",
 				execution,
@@ -1239,17 +1048,22 @@ export class TaskAutomationController {
 	 * Return admitted ToolkitScript definitions for all ready automations whose hash is intact
 	 * and scoped to the current working directory.
 	 */
-	getAdmittedScripts(): readonly ToolkitScript[] {
+	getAdmittedScripts() {
 		this.ensureRefreshedScope();
 		const cwd = this.contextPort.getCwd();
-		const scripts: ToolkitScript[] = [];
+		const scripts: { script: ToolkitScript; scriptHash: string; generation: number; verifiedAt: string }[] = [];
 		for (const automation of this.state.automations) {
 			if (automation.state !== "ready" || !automation.evidence) continue;
 			if (automation.evidence.workspaceCwd && automation.evidence.workspaceCwd !== cwd) continue;
 			if (automation.workspaceCwd && automation.workspaceCwd !== cwd) continue;
-			const diskHash = this.hashPort.computeFileHash(automation.path, cwd);
-			if (diskHash === automation.evidence.scriptHash) {
-				scripts.push(taskAutomationToToolkitScript(automation));
+			const { scriptHash, verifiedAt } = automation.evidence;
+			if (this.hashPort.computeFileHash(automation.path, cwd) === scriptHash) {
+				scripts.push({
+					script: taskAutomationToToolkitScript(automation),
+					scriptHash,
+					generation: automation.generation ?? 1,
+					verifiedAt,
+				});
 			}
 		}
 		return scripts;

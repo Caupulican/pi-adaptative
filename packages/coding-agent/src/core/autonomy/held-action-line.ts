@@ -22,11 +22,6 @@ export function heldPurpose(operations: readonly Pick<EdgeOperation, "purpose">[
 	return operations.find((operation) => operation.purpose)?.purpose;
 }
 
-/** A held operation as the model reads it: the action, its class and the reason it was held. */
-export function describedOperation(operation: EdgeOperation): string {
-	return `${operation.operation} (${operation.class}: ${operation.reason})`;
-}
-
 /**
  * One line of at most `bound` characters naming the held `actions` between `head` and `tail` (`boundedActionLine`).
  * When the line would not fit, a watch's id is shortened first (to no fewer than {@link MIN_HELD_WATCH_ID_CHARS}

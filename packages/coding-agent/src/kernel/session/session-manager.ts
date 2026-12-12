@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, type Stats, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { countHistoryWork } from "@caupulican/pi-ai/history-work";
@@ -9,9 +8,11 @@ import { ownerInputIdOf } from "../owner-input-stamp.ts";
 import { isMissingFileError } from "../storage/atomic-file.ts";
 import { sameFileVersion } from "../storage/bounded-file.ts";
 import type { AgentMessage, AgentMessageOrigin } from "../types.ts";
-import { createEmptyUsage, validateUsageComponents } from "../usage.ts";
+import { summaryUsageComponents } from "../usage.ts";
 import type { UsageComponent } from "../usage-components.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { sha256Json } from "../utils/sha256.ts";
+import { isCanonicalIsoTimestamp } from "../utils/value-guards.ts";
 import {
 	encodeSessionEntry,
 	type ForegroundToolStartInput,
@@ -32,6 +33,7 @@ import { compactToolResultDetailsForRetention } from "./message-retention.ts";
 import {
 	appendWithParentInputGuard,
 	assertParentInputVisible,
+	branchParentInputs,
 	isParentNoteOwnerId,
 	MAX_PARENT_WAKE_CHARS,
 	MAX_PARENT_WAKE_INPUTS,
@@ -44,7 +46,7 @@ import {
 	type ParentInputAppendGuard,
 	type ParentInputAppendReceipt,
 	type ParentInputConsumptionSource,
-	ParentInputIndex,
+	type ParentInputIndex,
 	type ParentInputMode,
 	type ParentInputOrigin,
 	type ParentInputWake,
@@ -86,9 +88,6 @@ import {
 	advanceSessionContextCache,
 	buildSessionContext,
 	cloneSessionContext,
-	deliveredOwnerInput,
-	deliveredTurnOrigin,
-	deliveredWorkerControl,
 	type SessionContextCache,
 	sessionContextMessageEntries,
 } from "./session-context-builder.ts";
@@ -100,18 +99,15 @@ import type {
 	CompactionRetention,
 	CompactionStartEntry,
 	CustomEntry,
-	CustomMessageEntry,
 	ForegroundToolStartEntry,
 	ForegroundToolTerminalEntry,
 	LabelEntry,
-	ModelChangeEntry,
 	ProviderRequestTerminalEntry,
 	RequestSnapshotEntry,
 	SessionEntry,
-	SessionInfoEntry,
 	SessionMessageEntry,
-	ThinkingLevelChangeEntry,
 } from "./session-entries.ts";
+import { sessionEntryHeader } from "./session-entries.ts";
 import { MAX_SESSION_ENTRY_VISIT_COUNT } from "./session-entry-limits.ts";
 import {
 	canOffloadSessionAppend,
@@ -148,6 +144,7 @@ import {
 	listCwdSessions,
 	requiresSessionFile,
 	type SessionListProgress,
+	sessionDirectorySearch,
 } from "./session-listing.ts";
 import type {
 	FileEntry,
@@ -159,14 +156,19 @@ import type {
 	SessionObserverErrorListener,
 	SessionTreeNode,
 } from "./session-manager-types.ts";
-import { prepareSessionMessageBatch, type SessionMessageBatchCommitArgs } from "./session-message-batch.ts";
+import {
+	prepareSessionMessageBatch,
+	type SessionMessageBatchCommitArgs,
+	sessionCustomMessageEntry,
+	sessionMessageEntry,
+} from "./session-message-batch.ts";
 import {
 	releasableSessionMessageProperties,
 	releaseSessionMessageProperty,
 	type SessionMessagePayloadProperty,
 	SettledSessionPayloadReleaser,
 } from "./session-payload-retention.ts";
-import { indexSessionTree, visitSessionAncestry } from "./session-tree.ts";
+import { indexSessionTree, sessionEntryDescendsFrom, visitSessionAncestry } from "./session-tree.ts";
 import {
 	CURRENT_SESSION_VERSION,
 	FIRST_SESSION_VERSION_WITH_ENTRY_IDS,
@@ -309,6 +311,7 @@ export type ReadonlySessionManager = Pick<
 	| "getTree"
 	| "getSessionName"
 	| "getActiveParentInputWake"
+	| "getPendingParentInputs"
 	| "getSessionLifecycleIndex"
 	| "inspectSessionLifecycle"
 	| "planSessionLifecycleRepair"
@@ -441,7 +444,7 @@ export class SessionManager {
 		// Judged before this manager changes any state: a rejected file leaves the manager and the file as they were.
 		assertAdoptableSessionHeader(resolvePath(sessionFile));
 		const previousNavigationRevision = this.navigationRevision;
-		this.leaveBranch();
+		this.leaveBranch(null);
 		const recoveringUncertainWrite = this.persistenceStateUncertain;
 		this.persistenceStateUncertain = true;
 		let receipt: SessionEntriesPersistedEvent | undefined;
@@ -617,7 +620,7 @@ export class SessionManager {
 
 	newSession(options?: NewSessionOptions): string | undefined {
 		this.assertMutationReady();
-		this.leaveBranch();
+		this.leaveBranch(null);
 		this.payloadsHaveStoredIds = true;
 		this.storageRevision = undefined;
 		if (options?.id !== undefined) {
@@ -635,21 +638,12 @@ export class SessionManager {
 			parentSession: options?.parentSession,
 		};
 		this.fileEntries = [header];
-		this.entries = [];
-		this.byId.clear();
-		this.messageEntryIndex = undefined;
-		this.labelsById.clear();
-		this.labelTimestampsById.clear();
-		this.leafId = null;
-		this.lifecycleActiveCache = undefined;
-		this.latestCustomEntryCache = undefined;
-		this.branchCustomEntriesCache = undefined;
+		this._resetEntryFileIndex(true);
+		this._buildIndex();
 		this.flushed = false;
 		this.settledPayloads.reset();
 		this.persistenceStateUncertain = false;
 		this._announcePersistenceFence();
-		this._invalidateSessionContextCache();
-		this._resetEntryFileIndex(true);
 
 		if (this.persist) {
 			const fileTimestamp = timestamp.replace(/[:.]/g, "-");
@@ -665,24 +659,25 @@ export class SessionManager {
 	}
 
 	private _buildIndex(): void {
-		this._invalidateSessionContextCache();
 		const { entries, byId, labelsById, labelTimestampsById, leafId } = indexSessionTree(this.fileEntries);
 		this.entries = entries;
 		this.byId = byId;
 		this.labelsById = labelsById;
 		this.labelTimestampsById = labelTimestampsById;
 		this.leafId = leafId;
-		this.lifecycleActiveCache = undefined;
-		this.latestCustomEntryCache = undefined;
-		this.branchCustomEntriesCache = undefined;
+		this._resetTreeCaches();
 		for (const id of this.coldPayloadEntryIds) {
 			if (!byId.has(id)) this.coldPayloadEntryIds.delete(id);
 		}
 	}
 
-	private _ensureSessionFileParent(targetFile: string): void {
-		const parentDir = dirname(targetFile);
-		if (!existsSync(parentDir)) mkdirSync(parentDir, { recursive: true });
+	private _resetTreeCaches(): void {
+		this._invalidateSessionContextCache();
+		this.messageEntryIndex = undefined;
+		this.parentInputCache = undefined;
+		this.lifecycleActiveCache = undefined;
+		this.latestCustomEntryCache = undefined;
+		this.branchCustomEntriesCache = undefined;
 	}
 
 	private _rewriteFile(targetFile = this.sessionFile, expected?: Stats): SessionEntriesPersistedEvent | undefined {
@@ -695,7 +690,7 @@ export class SessionManager {
 			expected ? (expected.size === 0 ? "initialize" : "rewrite") : "create",
 			() => {
 				const assertCurrent = this._capturePersistenceContext();
-				this._ensureSessionFileParent(targetFile);
+				mkdirSync(dirname(targetFile), { recursive: true });
 				// Write-then-rename keeps the session file valid at every instant: truncating
 				// in place leaves a torn-file window for crashes or a concurrent process
 				// appending to the same session.
@@ -789,7 +784,8 @@ export class SessionManager {
 		}
 	}
 
-	private leaveBranch(): void {
+	private leaveBranch(nextParentId: string | null): void {
+		if (nextParentId !== null && !this.byId.has(nextParentId)) throw new Error(`Entry ${nextParentId} not found`);
 		this.navigationRevision.departedLeaf = this.leafId;
 		this.navigationRevision = {};
 	}
@@ -951,8 +947,7 @@ export class SessionManager {
 	}
 
 	private _releaseExistingCompactedMessagePayloads(): void {
-		const leaf = this.leafId ? this.byId.get(this.leafId) : undefined;
-		visitSessionAncestry(leaf, this.byId, (current) => {
+		visitSessionAncestry(this.getLeafEntry(), this.byId, (current) => {
 			if (current.type === "compaction") {
 				this._releaseCompactedMessagePayloads(
 					current.firstKeptEntryId,
@@ -988,8 +983,7 @@ export class SessionManager {
 					}
 				});
 			}
-			const leaf = this.leafId ? this.byId.get(this.leafId) : undefined;
-			visitSessionAncestry(leaf, this.byId, (current) => {
+			visitSessionAncestry(this.getLeafEntry(), this.byId, (current) => {
 				if (current.id === compactionEntryId) return false;
 				if (current.type === "message") keptEntryIds.add(current.id);
 			});
@@ -1162,9 +1156,9 @@ export class SessionManager {
 		}
 	}
 
-	private _generateAppendId(): string {
+	private _nextEntryHeader(parentId = this.leafId) {
 		this.assertMutationReady();
-		return generateId(this.byId);
+		return sessionEntryHeader(generateId(this.byId), parentId);
 	}
 
 	assertMutationReady(): void {
@@ -1369,15 +1363,15 @@ export class SessionManager {
 		return this.isEntryDurableForSession(entryId) && this._getLifecycleActiveCache().positions.has(entryId);
 	}
 
-	private _appendEntry(entry: SessionEntry, beforeNotify?: () => void): void {
+	private _appendEntry(entry: SessionEntry, beforeNotify?: () => void): string {
 		this._appendEntries([entry], undefined, undefined, { beforeNotify });
+		return entry.id;
 	}
 
 	private _getLifecycleActiveCache(): LifecycleActiveCache {
 		if (this.lifecycleActiveCache?.leafId === this.leafId) return this.lifecycleActiveCache;
 		const branch: SessionEntry[] = [];
-		const leaf = this.leafId === null ? undefined : this.byId.get(this.leafId);
-		visitSessionAncestry(leaf, this.byId, (entry) => {
+		visitSessionAncestry(this.getLeafEntry(), this.byId, (entry) => {
 			branch.push(entry);
 		});
 		branch.reverse();
@@ -1470,19 +1464,7 @@ export class SessionManager {
 	/** Append a message as child of current leaf and advance leaf (returns entry id).
 	 * CompactionSummaryMessage and BranchSummaryMessage must use appendCompaction()/appendBranchSummary() as top-level entries. */
 	appendMessage(message: Message | CustomMessage | BashExecutionMessage, origin?: AgentMessageOrigin): string {
-		const entry: SessionMessageEntry = {
-			type: "message",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
-			...deliveredWorkerControl(message),
-			message,
-			...(origin === undefined ? {} : { origin }),
-			...deliveredOwnerInput(message),
-			...deliveredTurnOrigin(message),
-		};
-		this._appendEntry(entry);
-		return entry.id;
+		return this._appendEntry(sessionMessageEntry(this._nextEntryHeader(), message, origin));
 	}
 
 	/** Encode a mixed batch before its one durable publication. */
@@ -1555,29 +1537,21 @@ export class SessionManager {
 
 	/** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */
 	appendThinkingLevelChange(thinkingLevel: string): string {
-		const entry: ThinkingLevelChangeEntry = {
+		return this._appendEntry({
 			type: "thinking_level_change",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(),
 			thinkingLevel,
-		};
-		this._appendEntry(entry);
-		return entry.id;
+		});
 	}
 
 	/** Append a model change as child of current leaf, then advance leaf. Returns entry id. */
 	appendModelChange(provider: string, modelId: string): string {
-		const entry: ModelChangeEntry = {
+		return this._appendEntry({
 			type: "model_change",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(),
 			provider,
 			modelId,
-		};
-		this._appendEntry(entry);
-		return entry.id;
+		});
 	}
 
 	/** Append a compaction summary as child of current leaf, then advance leaf. Returns entry id. */
@@ -1594,31 +1568,23 @@ export class SessionManager {
 		scopeStartEntryId?: string,
 		usageComponents?: readonly UsageComponent[],
 		usageReceiptOwned?: true,
+		onCommitted?: (entryId: string) => void,
 	): string {
 		this.assertMutationReady();
-		if (usageComponents) validateUsageComponents(usage ?? createEmptyUsage(), usageComponents);
+		const receipts = summaryUsageComponents(usage, usageComponents);
 		const compactionParentId = this.leafId;
-		const leaf = compactionParentId ? this.byId.get(compactionParentId) : undefined;
 		for (const [field, id] of [
 			["coveredThroughEntryId", coveredThroughEntryId],
 			["scopeStartEntryId", scopeStartEntryId],
 		] as const) {
 			if (id === undefined) continue;
-			let onBranch = false;
-			visitSessionAncestry(leaf, this.byId, (current) => {
-				if (current.id === id) {
-					onBranch = true;
-					return false;
-				}
-			});
-			if (!onBranch) throw new Error(`Compaction ${field} is not on the active branch: ${id}.`);
+			if (!compactionParentId || !sessionEntryDescendsFrom(this, compactionParentId, id))
+				throw new Error(`Compaction ${field} is not on the active branch: ${id}.`);
 		}
 		const entry: CompactionEntry<T> = {
 			...(usageReceiptOwned ? { usageReceiptOwned } : {}),
 			type: "compaction",
-			id: this._generateAppendId(),
-			parentId: compactionParentId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(compactionParentId),
 			summary,
 			firstKeptEntryId,
 			tokensBefore,
@@ -1628,13 +1594,13 @@ export class SessionManager {
 			...(scopeStartEntryId !== undefined ? { scopeStartEntryId } : {}),
 			details,
 			usage,
-			...(usageComponents ? { usageComponents: structuredClone(usageComponents) } : {}),
+			...receipts,
 			fromHook,
 		};
-		this._appendEntry(entry, () =>
-			this._releaseCompactedMessagePayloads(firstKeptEntryId, compactionParentId, retention, entry.id),
-		);
-		return entry.id;
+		return this._appendEntry(entry, () => {
+			onCommitted?.(entry.id);
+			this._releaseCompactedMessagePayloads(firstKeptEntryId, compactionParentId, retention, entry.id);
+		});
 	}
 
 	private _findAssistantToolCall(assistantMessageEntryId: string, callId: string): AssistantToolReference {
@@ -1789,19 +1755,15 @@ export class SessionManager {
 
 	/** Append a bounded provider request snapshot before its transport starts. */
 	appendRequestSnapshot(snapshot: SessionRequestSnapshotInput): string {
-		this.assertMutationReady();
 		const entry: RequestSnapshotEntry = {
 			type: "request_snapshot",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(),
 			...snapshot,
 			messageEntryIds: [...snapshot.messageEntryIds],
 		};
 		validateSessionLifecycleEntry(entry);
 		validateRequestSnapshotReferences(entry, this._getLifecycleActiveCache(), this.byId);
-		this._appendEntry(entry);
-		return entry.id;
+		return this._appendEntry(entry);
 	}
 
 	/** Append the bounded terminal outcome for one provider request. */
@@ -1810,12 +1772,9 @@ export class SessionManager {
 		outcome: ProviderRequestTerminalEntry["outcome"],
 		assistantMessageEntryId?: string,
 	): string {
-		this.assertMutationReady();
 		const entry: ProviderRequestTerminalEntry = {
 			type: "provider_request_terminal",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(),
 			requestId,
 			outcome,
 			...(assistantMessageEntryId === undefined ? {} : { assistantMessageEntryId }),
@@ -1848,9 +1807,7 @@ export class SessionManager {
 		for (const start of starts) {
 			const entry: ForegroundToolStartEntry = {
 				type: "foreground_tool_start",
-				id: generateId(ids),
-				parentId,
-				timestamp: new Date().toISOString(),
+				...sessionEntryHeader(generateId(ids), parentId),
 				...start,
 			};
 			entries.push(entry);
@@ -1881,12 +1838,9 @@ export class SessionManager {
 		outcome: ForegroundToolTerminalEntry["outcome"],
 		metadata: Pick<ForegroundToolTerminalEntry, "resultMessageEntryId" | "errorKind">,
 	): string {
-		this.assertMutationReady();
 		const entry: ForegroundToolTerminalEntry = {
 			type: "foreground_tool_terminal",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(),
 			requestId,
 			assistantMessageEntryId,
 			callId,
@@ -1895,8 +1849,7 @@ export class SessionManager {
 			...metadata,
 		};
 		this._validateForegroundToolTerminal(entry);
-		this._appendEntry(entry);
-		return entry.id;
+		return this._appendEntry(entry);
 	}
 
 	/** Append a bounded compaction transaction start marker. */
@@ -1905,20 +1858,18 @@ export class SessionManager {
 		firstKeptEntryId: string,
 		tokensBefore: number,
 		summarizerInputTokens?: number,
+		onCommitted?: () => void,
 	): string {
 		const entry: CompactionStartEntry = {
 			type: "compaction_start",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(),
 			compactionId,
 			firstKeptEntryId,
 			tokensBefore,
 			...(summarizerInputTokens !== undefined ? { summarizerInputTokens } : {}),
 		};
 		this._validateCompactionStart(entry);
-		this._appendEntry(entry);
-		return entry.id;
+		return this._appendEntry(entry, onCommitted);
 	}
 
 	/** Append a bounded compaction transaction end marker. */
@@ -1929,43 +1880,32 @@ export class SessionManager {
 	): string {
 		const entry: CompactionEndEntry = {
 			type: "compaction_end",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(),
 			compactionId,
 			outcome,
 			...metadata,
 		};
 		this._validateCompactionEnd(entry);
-		this._appendEntry(entry);
-		return entry.id;
+		return this._appendEntry(entry);
 	}
 
 	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. */
 	appendCustomEntry(customType: string, data?: unknown): string {
-		const entry: CustomEntry = {
+		return this._appendEntry({
 			type: "custom",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(),
 			customType,
 			data,
-		};
-		this._appendEntry(entry);
-		return entry.id;
+		});
 	}
 
 	/** Append a session info entry (e.g., display name). Returns entry id. */
 	appendSessionInfo(name: string): string {
-		const entry: SessionInfoEntry = {
+		return this._appendEntry({
 			type: "session_info",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(),
 			name: name.trim(),
-		};
-		this._appendEntry(entry);
-		return entry.id;
+		});
 	}
 
 	/** Get the current session name from the latest session_info entry, if any. */
@@ -2009,8 +1949,7 @@ export class SessionManager {
 	private _parentInputIndex(): ParentInputIndex {
 		if (this.parentInputCache?.byId === this.byId && this.parentInputCache.leafId === this.leafId)
 			return this.parentInputCache.index;
-		const index = new ParentInputIndex(this.sessionId);
-		for (const entry of this.getBranch()) index.apply(entry, (id) => this.byId.get(id));
+		const index = branchParentInputs(this.getBranch(), this.sessionId, this.byId);
 		this.parentInputCache = { byId: this.byId, leafId: this.leafId, index };
 		return index;
 	}
@@ -2045,19 +1984,16 @@ export class SessionManager {
 	): boolean {
 		this.assertMutationReady();
 		const held = () =>
-			this._parentInputIndex()
-				.pendingInputs(options?.allowUnopenedTurn ? undefined : "next-owner-turn")
-				.find((input) => input.metadata.deliveryId === deliveryId);
+			this.getPendingParentInputs(options?.allowUnopenedTurn ? undefined : "next-owner-turn").find(
+				(input) => input.metadata.deliveryId === deliveryId,
+			);
 		const selected = () =>
 			[
 				this.plannedParentNotes,
 				...[...(this.parentNoteAdmission?.owners.values() ?? [])].map((owner) => owner.selection),
 			].some((selection) => selection?.inputs.some((input) => input.deliveryId === deliveryId)) ||
 			this._parentInputIndex().bound(deliveryId) ||
-			(this._parentInputIndex()
-				.openWake()
-				?.inputs.some((input) => input.deliveryId === deliveryId) ??
-				false);
+			(this.getParentInputWake()?.inputs.some((input) => input.deliveryId === deliveryId) ?? false);
 		const input = held();
 		if (!input || selected()) return false;
 		return this._withParentInputMutation(input.metadata.origin, () => {
@@ -2168,9 +2104,7 @@ export class SessionManager {
 				);
 			}
 			if (!inputs.length) return undefined;
-			const selectionId = createHash("sha256")
-				.update(JSON.stringify({ ownerInputId: id, inputs }))
-				.digest("hex");
+			const selectionId = sha256Json({ ownerInputId: id, inputs });
 			const selection: ParentNoteSelection = {
 				ownerInputId: id,
 				inputs,
@@ -2225,23 +2159,22 @@ export class SessionManager {
 				return message.content;
 			}),
 		);
-		if (this._parentInputIndex().hasActiveOwnerNoteBinding(ownerEntryId, selection.inputs)) {
-			if (owner) owner.ownerEntryId = ownerEntryId;
-			return selection.inputs.map((input) => input.deliveryId);
-		}
-		const origin = this._parentInputIndex().find(selection.inputs[0]!.deliveryId)!.metadata.origin;
-		this._withParentInputMutation(origin, () => {
-			const entryId = this.appendCustomEntry(PARENT_NOTE_REQUEST_CUSTOM_TYPE, {
-				version: 1,
-				requestId,
-				ownerInputId: selection.ownerInputId,
-				ownerEntryId,
-				inputs: selection.inputs,
+		const index = this._parentInputIndex();
+		if (!index.hasActiveOwnerNoteBinding(ownerEntryId, selection.inputs)) {
+			const origin = index.find(selection.inputs[0]!.deliveryId)!.metadata.origin;
+			this._withParentInputMutation(origin, () => {
+				const entryId = this.appendCustomEntry(PARENT_NOTE_REQUEST_CUSTOM_TYPE, {
+					version: 1,
+					requestId,
+					ownerInputId: selection.ownerInputId,
+					ownerEntryId,
+					inputs: selection.inputs,
+				});
+				if (!this.isEntryDurableForSession(entryId))
+					throw new Error("Parent note binding was not physically persisted.");
 			});
-			if (!this.isEntryDurableForSession(entryId))
-				throw new Error("Parent note binding was not physically persisted.");
-			if (owner) owner.ownerEntryId = ownerEntryId;
-		});
+		}
+		if (owner) owner.ownerEntryId = ownerEntryId;
 		return selection.inputs.map((input) => input.deliveryId);
 	}
 	getParentInputWake(): ParentInputWake | undefined {
@@ -2327,7 +2260,7 @@ export class SessionManager {
 	/** One durable detached batch, reused after restart until its exact provider answer settles it. */
 	beginParentInputWake(): ParentInputWake | undefined {
 		this.assertMutationReady();
-		const existing = this._parentInputIndex().openWake();
+		const existing = this.getParentInputWake();
 		if (existing) return existing;
 		const pending = this._pendingParentBatch("turn");
 		if (!pending.length) return undefined;
@@ -2337,13 +2270,13 @@ export class SessionManager {
 				deliveryId: input.metadata.deliveryId,
 				payloadDigest: input.metadata.payloadDigest,
 			}));
-			const wakeId = createHash("sha256").update(JSON.stringify(inputs)).digest("hex");
+			const wakeId = sha256Json(inputs);
 			const details = { version: 2, wakeId, inputs, detached: true };
 			const now = new Date().toISOString();
 			this._appendParentMessage(
 				createCustomMessage(PARENT_INPUT_WAKE_CUSTOM_TYPE, parentWakeContent(wakeId, inputs), false, details, now),
 			);
-			return this._parentInputIndex().openWake()!;
+			return this.getParentInputWake()!;
 		});
 	}
 
@@ -2387,10 +2320,11 @@ export class SessionManager {
 			throw new Error("Parent wake has no matching terminal provider answer.");
 		const origin = index.find(wake.inputs[0]!.deliveryId)!.metadata.origin;
 		this._withParentInputMutation(origin, () => {
-			const current = this._parentInputIndex().openWake();
+			const admitted = this._parentInputIndex();
+			const current = admitted.openWake();
 			if (current?.wakeId !== wakeId || !current.completed)
 				throw new Error("Parent wake changed before settlement.");
-			const consumption = this._parentInputIndex().wakeConsumption(wakeId);
+			const consumption = admitted.wakeConsumption(wakeId);
 			if (!consumption) throw new Error("Parent wake consumption proof is missing.");
 			const ids = pendingIdSpace(this.byId);
 			const id = generateId(ids);
@@ -2452,20 +2386,15 @@ export class SessionManager {
 		details?: T,
 		source?: object,
 	): string {
-		const entry: CustomMessageEntry<T> = {
-			type: "custom_message",
+		const entry = sessionCustomMessageEntry(this._nextEntryHeader(), {
 			customType,
 			content,
 			display,
 			details,
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
-		};
-		this._appendEntry(entry, () => {
+		});
+		return this._appendEntry(entry, () => {
 			if (source !== undefined) sessionContextMessageEntries.set(source, entry);
 		});
-		return entry.id;
 	}
 
 	getLeafId(): string | null {
@@ -2511,13 +2440,11 @@ export class SessionManager {
 		}
 		const entry: LabelEntry = {
 			type: "label",
-			id: this._generateAppendId(),
-			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(),
 			targetId,
 			label,
 		};
-		this._appendEntry(entry, () => {
+		return this._appendEntry(entry, () => {
 			if (label) {
 				this.labelsById.set(targetId, label);
 				this.labelTimestampsById.set(targetId, entry.timestamp);
@@ -2526,7 +2453,6 @@ export class SessionManager {
 				this.labelTimestampsById.delete(targetId);
 			}
 		});
-		return entry.id;
 	}
 
 	/**
@@ -2601,8 +2527,7 @@ export class SessionManager {
 		const cache = this._latestCustomEntryCacheForIndex();
 		const cached = cache.perType.get(customType);
 		if (cached && cached.leafId === this.leafId) return cached.match;
-		const leaf = this.leafId ? this.byId.get(this.leafId) : undefined;
-		const match = this._findLatestCustomEntry(customType, leaf, cached);
+		const match = this._findLatestCustomEntry(customType, this.getLeafEntry(), cached);
 		// Re-insert so the map's insertion order doubles as a least-recently-refreshed order.
 		cache.perType.delete(customType);
 		cache.perType.set(customType, { leafId: this.leafId, match });
@@ -2628,18 +2553,10 @@ export class SessionManager {
 		const cached = this.branchCustomEntriesCache.perKey.get(key);
 		if (cached && cached.leafId === this.leafId) return cached.entries;
 		const appended: CustomEntry[] = [];
-		let resumed = false;
-		for (
-			let entry = this.leafId ? this.byId.get(this.leafId) : undefined;
-			entry;
-			entry = entry.parentId ? this.byId.get(entry.parentId) : undefined
-		) {
-			if (cached && cached.leafId !== null && entry.id === cached.leafId) {
-				resumed = true;
-				break;
-			}
+		const resumed = visitSessionAncestry(this.getLeafEntry(), this.byId, (entry) => {
+			if (entry.id === cached?.leafId) return false;
 			if (entry.type === "custom" && types.has(entry.customType)) appended.push(entry);
-		}
+		});
 		appended.reverse();
 		let entries: readonly CustomEntry[] = appended;
 		if (resumed && cached) entries = appended.length ? cached.entries.concat(appended) : cached.entries;
@@ -2665,18 +2582,11 @@ export class SessionManager {
 		start: SessionEntry | undefined,
 		cached: { leafId: string | null; match: CustomEntry | undefined } | undefined,
 	): CustomEntry | undefined {
-		let match: CustomEntry | undefined;
-		let reachedCachedLeaf = false;
-		visitSessionAncestry(start, this.byId, (entry) => {
-			if (cached !== undefined && entry.id === cached.leafId) {
-				reachedCachedLeaf = true;
-				return false;
-			}
-			if (entry.type !== "custom" || entry.customType !== customType) return;
-			match = entry;
-			return false;
+		const stop = visitSessionAncestry(start, this.byId, (entry) => {
+			if (entry.id === cached?.leafId || (entry.type === "custom" && entry.customType === customType)) return false;
 		});
-		return reachedCachedLeaf ? cached!.match : match;
+		if (cached && stop?.id === cached.leafId) return cached.match;
+		return stop?.type === "custom" ? stop : undefined;
 	}
 
 	/**
@@ -2901,13 +2811,10 @@ export class SessionManager {
 		return roots;
 	}
 
-	/** Select an existing entry as the parent of future appends, preserving existing branches. */
-	branch(branchFromId: string): void {
+	/** Select an existing parent or the root for future appends, preserving existing branches. */
+	branch(branchFromId: string | null): void {
 		this.assertMutationReady();
-		if (!this.byId.has(branchFromId)) {
-			throw new Error(`Entry ${branchFromId} not found`);
-		}
-		this.leaveBranch();
+		this.leaveBranch(branchFromId);
 		this._invalidateSessionContextCache();
 		this.leafId = branchFromId;
 		this.lifecycleActiveCache = undefined;
@@ -2915,11 +2822,7 @@ export class SessionManager {
 
 	/** Select the root so the next append has no parent. */
 	resetLeaf(): void {
-		this.assertMutationReady();
-		this.leaveBranch();
-		this._invalidateSessionContextCache();
-		this.leafId = null;
-		this.lifecycleActiveCache = undefined;
+		this.branch(null);
 	}
 
 	/** Branch from an entry or the root and append a summary of the path being left. */
@@ -2934,21 +2837,16 @@ export class SessionManager {
 		usageReceiptOwned?: true,
 	): string {
 		this.assertMutationReady();
-		if (usageComponents) validateUsageComponents(usage ?? createEmptyUsage(), usageComponents);
-		if (branchFromId !== null && !this.byId.has(branchFromId)) {
-			throw new Error(`Entry ${branchFromId} not found`);
-		}
-		this.leaveBranch();
+		const receipts = summaryUsageComponents(usage, usageComponents);
+		this.leaveBranch(branchFromId);
 		// The canonical append publishes the new leaf and advances/invalidates its caches
 		// after persistence. Moving the leaf first strands navigation on a failed write.
 		const entry: BranchSummaryEntry = {
 			...(usageReceiptOwned ? { usageReceiptOwned } : {}),
 			type: "branch_summary",
-			id: this._generateAppendId(),
-			parentId: branchFromId,
-			timestamp: new Date().toISOString(),
+			...this._nextEntryHeader(branchFromId),
 			fromId: branchFromId ?? "root",
-			...(usageComponents ? { usageComponents: structuredClone(usageComponents) } : {}),
+			...receipts,
 			summary,
 			details,
 			usage,
@@ -3049,21 +2947,18 @@ export class SessionManager {
 		this.assertMutationReady();
 		// Made current on this manager, whose roots are fixed: the branch stays in them.
 		const branched = this.createBranchedSessionManager(leafId, this.roots);
-		this.leaveBranch();
-		this._invalidateSessionContextCache();
+		this.leaveBranch(null);
 		this.sessionId = branched.sessionId;
 		this.sessionFile = branched.sessionFile;
 		this.flushed = branched.flushed;
 		this.fileEntries = branched.fileEntries;
 		this.entries = branched.entries;
 		this.byId = branched.byId;
-		this.settledPayloads.reset();
 		this.labelsById = branched.labelsById;
 		this.labelTimestampsById = branched.labelTimestampsById;
 		this.leafId = branched.leafId;
-		this.lifecycleActiveCache = undefined;
-		this.latestCustomEntryCache = undefined;
-		this.branchCustomEntriesCache = undefined;
+		this._resetTreeCaches();
+		this.settledPayloads.reset();
 		this.persistenceStateUncertain = branched.persistenceStateUncertain;
 		this._announcePersistenceFence();
 		this.inheritedSessionIds = new Set(branched.inheritedSessionIds);
@@ -3102,11 +2997,7 @@ export class SessionManager {
 		version: number;
 	}): SessionManager {
 		assertValidSessionId(args.id);
-		if (
-			args.version !== CURRENT_SESSION_VERSION ||
-			!Number.isFinite(Date.parse(args.timestamp)) ||
-			new Date(args.timestamp).toISOString() !== args.timestamp
-		)
+		if (args.version !== CURRENT_SESSION_VERSION || !isCanonicalIsoTimestamp(args.timestamp))
 			throw new Error("Invalid original empty-session header");
 		const sessionFile = resolvePath(args.sessionFile);
 		const expectedName = `${args.timestamp.replace(/[:.]/g, "-")}_${args.id}.jsonl`;
@@ -3249,10 +3140,7 @@ export class SessionManager {
 	 * @param sessionDir Optional session directory. If omitted, uses default (<agentDir>/sessions/<encoded-cwd>/).
 	 */
 	static continueRecent(cwd: string, roots: SessionStorageRoots, sessionDir?: string): SessionManager {
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd, roots.agentDir);
-		const defaultDirs = getDefaultSessionDirCandidates(cwd, roots.agentDir);
-		const filterCwd = sessionDir !== undefined && !defaultDirs.includes(dir);
-		const searchDirs = sessionDir ? [dir] : defaultDirs;
+		const { dirs, filterCwd } = sessionDirectorySearch(cwd, roots.agentDir, sessionDir);
 		// A session a channel or bot host holds is skipped: opening it here is refused while that host holds it.
 		const hosted = (id: string): boolean => {
 			try {
@@ -3261,9 +3149,9 @@ export class SessionManager {
 				return false; // An unreadable registry is reported by the open's own lease acquisition.
 			}
 		};
-		const mostRecent = findMostRecentSessionInDirs(searchDirs, filterCwd ? cwd : undefined, hosted);
+		const mostRecent = findMostRecentSessionInDirs(dirs, filterCwd, hosted);
 		if (mostRecent) return new SessionManager(cwd, resolve(mostRecent, ".."), mostRecent, true, roots);
-		return new SessionManager(cwd, dir, undefined, true, roots);
+		return new SessionManager(cwd, dirs[0], undefined, true, roots);
 	}
 
 	/**

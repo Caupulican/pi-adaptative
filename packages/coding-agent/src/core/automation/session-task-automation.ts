@@ -152,29 +152,7 @@ export function appendTaskAutomationStateSnapshot(
 	return appendSessionSnapshot(sessionManager, TASK_AUTOMATION_STATE_SNAPSHOT_CODEC, state);
 }
 
+/** The caller recovers interrupted operations on restore for both session and custom storage. */
 export function decodeTaskAutomationStateSnapshotPayload(data: unknown): TaskAutomationState | undefined {
-	const decoded = decodeSessionSnapshotPayload(data, TASK_AUTOMATION_STATE_SNAPSHOT_CODEC);
-	return decoded
-		? {
-				...decoded,
-				automations: decoded.automations.map((a) => recoverAutomationInFlight(a)),
-			}
-		: undefined;
+	return decodeSessionSnapshotPayload(data, TASK_AUTOMATION_STATE_SNAPSHOT_CODEC);
 }
-
-/**
- * Resolves the newest snapshot on the active branch.
- * If the latest snapshot entry is malformed, it invalidates immediately (returns undefined);
- * it does NOT fall back to older entries.
- */
-export function getLatestTaskAutomationStateSnapshot(
-	sessionManager: Pick<SessionManager, "getLatestCustomEntryOnBranch">,
-): TaskAutomationState | undefined {
-	const entry = sessionManager.getLatestCustomEntryOnBranch(TASK_AUTOMATION_STATE_CUSTOM_TYPE);
-	if (!entry) return undefined;
-	return decodeTaskAutomationStateSnapshotPayload(entry.data);
-}
-
-export type LiveSessionManagerResolver =
-	| Pick<SessionManager, "appendCustomEntry" | "getLatestCustomEntryOnBranch">
-	| (() => Pick<SessionManager, "appendCustomEntry" | "getLatestCustomEntryOnBranch">);

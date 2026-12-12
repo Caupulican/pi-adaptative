@@ -67,6 +67,8 @@ export interface WorkerCapabilityRequest {
 
 	excluded_expert_ids?: readonly string[];
 	excluded_model_refs?: readonly string[];
+	/** Exact IDs excluded across providers for independent review. IDs may contain slashes. */
+	excluded_model_ids?: readonly string[];
 	excluded_providers?: readonly string[];
 
 	local_only?: boolean;

@@ -49,6 +49,23 @@ interface ParsedDiagnostics {
 	droppedLines: number;
 }
 
+function locatedDiagnostic(
+	match: RegExpExecArray,
+	severity: Diagnostic["severity"],
+	message: string,
+	code?: string,
+): Diagnostic {
+	return {
+		path: match[1],
+		line: Number.parseInt(match[2], 10),
+		...(match[3] !== undefined ? { column: Number.parseInt(match[3], 10) } : {}),
+		severity,
+		code,
+		message,
+		frame: [],
+	};
+}
+
 const PROGRESS_LINE_RE =
 	/^\s*(?:Compiling|Checking|Downloading|Downloaded|Updating|Fresh|Blocking|Building|Documenting|Installing|Locking|Adding|Removing|Waiting)\b/u;
 const NPM_PROGRESS_RE = /^\s*[▐▌█░#=>-]*\s*(?:progress|reify|idealTree|fetchMetadata)\b/iu;
@@ -57,8 +74,10 @@ const NPM_PROGRESS_RE = /^\s*[▐▌█░#=>-]*\s*(?:progress|reify|idealTree|f
 const BUILD_PROGRESS_RE =
 	/^\s*(?:\[\s*\d+%\]|\[\d+\/\d+\]|go: (?:downloading|finding|extracting)\b|make(?:\[\d+\])?: (?:Entering|Leaving) directory|Restored\b|Determining projects to restore|Free Pascal Compiler version|Target (?:OS|CPU):|Compiling \S+\.p(?:as|p)$|Linking\b|\d+ lines compiled,)/u;
 
-function isProgressLine(line: string): boolean {
-	return PROGRESS_LINE_RE.test(line) || NPM_PROGRESS_RE.test(line) || BUILD_PROGRESS_RE.test(line);
+function recordOther(line: string, other: string[]): 0 | 1 {
+	if (PROGRESS_LINE_RE.test(line) || NPM_PROGRESS_RE.test(line) || BUILD_PROGRESS_RE.test(line)) return 1;
+	other.push(line);
+	return 0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -97,15 +116,7 @@ function parseRustc(lines: string[]): ParsedDiagnostics | undefined {
 		}
 		const location = RUSTC_LOCATION_RE.exec(line);
 		if (location && pendingHeader) {
-			current = {
-				path: location[1],
-				line: Number.parseInt(location[2], 10),
-				column: Number.parseInt(location[3], 10),
-				severity: pendingHeader.severity,
-				code: pendingHeader.code,
-				message: pendingHeader.message,
-				frame: [],
-			};
+			current = locatedDiagnostic(location, pendingHeader.severity, pendingHeader.message, pendingHeader.code);
 			pendingHeader = undefined;
 			continue;
 		}
@@ -140,11 +151,7 @@ function parseRustc(lines: string[]): ParsedDiagnostics | undefined {
 			pendingHeader = undefined;
 		}
 		if (line.trim() === "") continue;
-		if (isProgressLine(line)) {
-			dropped++;
-			continue;
-		}
-		other.push(line);
+		dropped += recordOther(line, other);
 	}
 	flush();
 	if (pendingHeader) other.push(`${pendingHeader.severity}: ${pendingHeader.message}`);
@@ -179,15 +186,7 @@ function parseTsc(lines: string[]): ParsedDiagnostics | undefined {
 		const line = rawLine.replace(/\r$/u, "");
 		const match = TSC_LINE_RE.exec(line) ?? TSC_PRETTY_LINE_RE.exec(line);
 		if (match) {
-			current = {
-				path: match[1],
-				line: Number.parseInt(match[2], 10),
-				column: Number.parseInt(match[3], 10),
-				severity: match[4] as "error" | "warning",
-				code: match[5],
-				message: clipMessage(match[6]),
-				frame: [],
-			};
+			current = locatedDiagnostic(match, match[4] as "error" | "warning", clipMessage(match[6]), match[5]);
 			diagnostics.push(current);
 			continue;
 		}
@@ -207,8 +206,7 @@ function parseTsc(lines: string[]): ParsedDiagnostics | undefined {
 			current.frame.push(`    ${line.trimEnd()}`);
 			continue;
 		}
-		if (isProgressLine(line)) dropped++;
-		else other.push(line);
+		dropped += recordOther(line, other);
 	}
 	if (diagnostics.length === 0) return undefined;
 	return { diagnostics, other, droppedLines: dropped };
@@ -255,8 +253,7 @@ function parseEslint(lines: string[]): ParsedDiagnostics | undefined {
 			dropped++;
 			continue;
 		}
-		if (isProgressLine(line)) dropped++;
-		else other.push(line);
+		dropped += recordOther(line, other);
 	}
 	if (diagnostics.length === 0) return undefined;
 	return { diagnostics, other, droppedLines: dropped };
@@ -286,15 +283,7 @@ function parseBiome(lines: string[]): ParsedDiagnostics | undefined {
 		if (header) {
 			if (current) diagnostics.push(current);
 			inAdvice = false;
-			current = {
-				path: header[1],
-				line: Number.parseInt(header[2], 10),
-				column: Number.parseInt(header[3], 10),
-				severity: "warning",
-				code: header[4],
-				message: "",
-				frame: [],
-			};
+			current = locatedDiagnostic(header, "warning", "", header[4]);
 			awaitingMessage = true;
 			continue;
 		}
@@ -324,11 +313,7 @@ function parseBiome(lines: string[]): ParsedDiagnostics | undefined {
 			continue;
 		}
 		if (line.trim() === "") continue;
-		if (isProgressLine(line)) {
-			dropped++;
-			continue;
-		}
-		other.push(line);
+		dropped += recordOther(line, other);
 	}
 	if (current) diagnostics.push(current);
 	if (diagnostics.length === 0) return undefined;
@@ -355,7 +340,7 @@ function severityOf(word: string | undefined, fallback: Severity = "error"): Sev
 interface LocationGrammar {
 	name: string;
 	pattern: RegExp;
-	build(match: RegExpExecArray): Omit<Diagnostic, "frame">;
+	build(match: RegExpExecArray): Diagnostic;
 }
 
 const LOCATION_GRAMMARS: LocationGrammar[] = [
@@ -369,20 +354,15 @@ const LOCATION_GRAMMARS: LocationGrammar[] = [
 			line: Number.parseInt(match[4], 10),
 			severity: severityOf(match[1], "error"),
 			message: clipMessage(match[2]),
+			frame: [],
 		}),
 	},
 	{
 		// ruff / flake8 / pycodestyle: `src/app.py:12:5: F401 'os' imported but unused`.
 		name: "code-first",
 		pattern: /^(\S[^:\n]*?):(\d+):(\d+): ([A-Z]{1,4}\d{3,4}) (.+)$/u,
-		build: (match) => ({
-			path: match[1],
-			line: Number.parseInt(match[2], 10),
-			column: Number.parseInt(match[3], 10),
-			severity: /^[EF]/u.test(match[4]) ? "error" : "warning",
-			code: match[4],
-			message: clipMessage(match[5]),
-		}),
+		build: (match) =>
+			locatedDiagnostic(match, /^[EF]/u.test(match[4]) ? "error" : "warning", clipMessage(match[5]), match[4]),
 	},
 	{
 		// GNU: `src/main.cpp:12:5: error: 'x' was not declared in this scope`; mypy `x.py:3: error: msg  [name-defined]`;
@@ -394,14 +374,12 @@ const LOCATION_GRAMMARS: LocationGrammar[] = [
 			const word = match[4];
 			const codeLike = /^[CRWEF]\d{4}$/u.test(word);
 			const bracketed = /\s+\[([A-Za-z0-9_.-]+)\]$/u.exec(match[5]);
-			return {
-				path: match[1],
-				line: Number.parseInt(match[2], 10),
-				...(match[3] !== undefined ? { column: Number.parseInt(match[3], 10) } : {}),
-				severity: codeLike ? (/^[EF]/u.test(word) ? "error" : "warning") : severityOf(word),
-				...(codeLike ? { code: word } : bracketed ? { code: bracketed[1] } : {}),
-				message: clipMessage(bracketed ? match[5].slice(0, -bracketed[0].length) : match[5]),
-			};
+			return locatedDiagnostic(
+				match,
+				codeLike ? (/^[EF]/u.test(word) ? "error" : "warning") : severityOf(word),
+				clipMessage(bracketed ? match[5].slice(0, -bracketed[0].length) : match[5]),
+				codeLike ? word : bracketed?.[1],
+			);
 		},
 	},
 	{
@@ -410,26 +388,13 @@ const LOCATION_GRAMMARS: LocationGrammar[] = [
 		name: "parenthesised",
 		pattern:
 			/^(\S[^(\n]*?)\((\d+)(?:,(\d+))?\)\s*:?\s*(fatal error|fatal|error|warning|hint|note|info)\s*:?\s*(?:([A-Z]{1,3}\d{3,5}):\s*)?(.+)$/iu,
-		build: (match) => ({
-			path: match[1],
-			line: Number.parseInt(match[2], 10),
-			...(match[3] !== undefined ? { column: Number.parseInt(match[3], 10) } : {}),
-			severity: severityOf(match[4]),
-			...(match[5] ? { code: match[5] } : {}),
-			message: clipMessage(match[6]),
-		}),
+		build: (match) => locatedDiagnostic(match, severityOf(match[4]), clipMessage(match[6]), match[5]),
 	},
 	{
 		// Go build/vet: `./main.go:12:5: undefined: x` (no severity word; a `.go` path is the tell).
 		name: "go",
 		pattern: /^(\S+\.go):(\d+):(\d+): (.+)$/u,
-		build: (match) => ({
-			path: match[1],
-			line: Number.parseInt(match[2], 10),
-			column: Number.parseInt(match[3], 10),
-			severity: "error",
-			message: clipMessage(match[4]),
-		}),
+		build: (match) => locatedDiagnostic(match, "error", clipMessage(match[4])),
 	},
 ];
 
@@ -437,7 +402,7 @@ const FRAME_LINE_RE = /^(?:\s+\S|\s*\d+\s*\||\s*[~^]+)/u;
 /** A report is worth restructuring when at least this many lines are diagnostics. */
 const MIN_GENERIC_DIAGNOSTICS = 3;
 
-function matchLocation(line: string): Omit<Diagnostic, "frame"> | undefined {
+function matchLocation(line: string): Diagnostic | undefined {
 	for (const grammar of LOCATION_GRAMMARS) {
 		const match = grammar.pattern.exec(line);
 		if (match) return grammar.build(match);
@@ -463,7 +428,7 @@ function parseGeneric(lines: string[]): ParsedDiagnostics | undefined {
 		const line = rawLine.replace(/\r$/u, "");
 		const located = matchLocation(line);
 		if (located) {
-			current = { ...located, frame: [] };
+			current = located;
 			diagnostics.push(current);
 			continue;
 		}
@@ -475,11 +440,7 @@ function parseGeneric(lines: string[]): ParsedDiagnostics | undefined {
 			else dropped++;
 			continue;
 		}
-		if (isProgressLine(line)) {
-			dropped++;
-			continue;
-		}
-		other.push(line);
+		dropped += recordOther(line, other);
 	}
 	if (diagnostics.length < MIN_GENERIC_DIAGNOSTICS) return undefined;
 	return { diagnostics, other, droppedLines: dropped };
@@ -570,81 +531,15 @@ class FrameBudget {
 	constructor(level: OutputReductionLevel) {
 		this.level = level;
 	}
-	take(diagnostic: Diagnostic): boolean {
-		if (diagnostic.frame.length === 0) return false;
-		const key = `${diagnostic.code ?? ""}\0${diagnostic.message}`;
-		const used = this.perMessage.get(key) ?? 0;
-		if (used >= FRAMED_ERRORS_PER_MESSAGE[this.level] || this.total >= FRAMED_ERRORS_TOTAL[this.level]) return false;
-		this.perMessage.set(key, used + 1);
-		this.total++;
-		return true;
-	}
-}
-
-/**
- * Grouped by file: one line per distinct message within a file, listing every position
- * (`at 12:5, 40:5`), frames for the first framed errors. Used when messages are mostly distinct.
- */
-function renderByFile(parsed: ParsedDiagnostics, budget: FrameBudget, out: string[]): void {
-	const byFile = new Map<string, Diagnostic[]>();
-	for (const diagnostic of parsed.diagnostics) {
-		const list = byFile.get(diagnostic.path);
-		if (list) list.push(diagnostic);
-		else byFile.set(diagnostic.path, [diagnostic]);
-	}
-	for (const [path, list] of byFile) {
-		out.push(path);
-		const merged = new Map<string, { diagnostic: Diagnostic; positions: string[]; frames: Diagnostic[] }>();
-		for (const diagnostic of list) {
-			const entry = merged.get(messageKey(diagnostic));
-			if (entry) {
-				entry.positions.push(positionOf(diagnostic));
-				entry.frames.push(diagnostic);
-			} else {
-				merged.set(messageKey(diagnostic), {
-					diagnostic,
-					positions: [positionOf(diagnostic)],
-					frames: [diagnostic],
-				});
-			}
-		}
-		for (const { diagnostic, positions, frames } of merged.values()) {
-			if (positions.length === 1) out.push(`  ${positions[0]} ${labelOf(diagnostic)}`);
-			else out.push(`  ${labelOf(diagnostic)}  at ${positions.join(", ")}`);
-			for (const framed of frames) {
-				if (!budget.take(framed)) break;
-				for (const frameLine of framed.frame) out.push(frameLine);
-			}
-		}
-	}
-}
-
-/**
- * Grouped by message: one label line per distinct message with its total count, then one line per
- * file listing the positions. Used when the same messages repeat across files (a type change that
- * breaks twenty call sites, a lint rule firing everywhere): the message is the information, the
- * positions are the list.
- */
-function renderByMessage(parsed: ParsedDiagnostics, budget: FrameBudget, out: string[]): void {
-	const byMessage = new Map<string, Diagnostic[]>();
-	for (const diagnostic of parsed.diagnostics) {
-		const list = byMessage.get(messageKey(diagnostic));
-		if (list) list.push(diagnostic);
-		else byMessage.set(messageKey(diagnostic), [diagnostic]);
-	}
-	for (const list of byMessage.values()) {
-		const first = list[0];
-		out.push(list.length === 1 ? `${labelOf(first)}` : `${labelOf(first)}  (${list.length} places)`);
-		const byFile = new Map<string, string[]>();
-		for (const diagnostic of list) {
-			const positions = byFile.get(diagnostic.path);
-			if (positions) positions.push(positionOf(diagnostic));
-			else byFile.set(diagnostic.path, [positionOf(diagnostic)]);
-		}
-		for (const [path, positions] of byFile) out.push(`  ${path} ${positions.join(", ")}`);
-		for (const framed of list) {
-			if (!budget.take(framed)) break;
-			for (const frameLine of framed.frame) out.push(frameLine);
+	append(diagnostics: readonly Diagnostic[], out: string[]): void {
+		for (const diagnostic of diagnostics) {
+			if (diagnostic.frame.length === 0) break;
+			const key = `${diagnostic.code ?? ""}\0${diagnostic.message}`;
+			const used = this.perMessage.get(key) ?? 0;
+			if (used >= FRAMED_ERRORS_PER_MESSAGE[this.level] || this.total >= FRAMED_ERRORS_TOTAL[this.level]) break;
+			this.perMessage.set(key, used + 1);
+			this.total++;
+			for (const line of diagnostic.frame) out.push(line);
 		}
 	}
 }
@@ -652,12 +547,29 @@ function renderByMessage(parsed: ParsedDiagnostics, budget: FrameBudget, out: st
 function renderGrouped(parsed: ParsedDiagnostics, level: OutputReductionLevel): string {
 	const out: string[] = [];
 	const budget = new FrameBudget(level);
-	const files = new Set(parsed.diagnostics.map((diagnostic) => diagnostic.path)).size;
-	const messages = new Set(parsed.diagnostics.map(messageKey)).size;
-	// Repetition across files decides the layout: when the distinct messages are at most half the
-	// diagnostics and more than one file is involved, the message is the unit; otherwise the file is.
-	if (files > 1 && messages * 2 <= parsed.diagnostics.length) renderByMessage(parsed, budget, out);
-	else renderByFile(parsed, budget, out);
+	const pathOf = (diagnostic: Diagnostic) => diagnostic.path;
+	const byFile = Map.groupBy(parsed.diagnostics, pathOf);
+	const byMessage = byFile.size > 1 ? Map.groupBy(parsed.diagnostics, messageKey) : undefined;
+	// Lead with the message when the same few diagnostics recur across files.
+	if (byMessage && byMessage.size * 2 <= parsed.diagnostics.length) {
+		for (const list of byMessage.values()) {
+			const label = labelOf(list[0]);
+			out.push(list.length === 1 ? label : `${label}  (${list.length} places)`);
+			for (const [path, entries] of Map.groupBy(list, pathOf))
+				out.push(`  ${path} ${entries.map(positionOf).join(", ")}`);
+			budget.append(list, out);
+		}
+	} else {
+		for (const [path, list] of byFile) {
+			out.push(path);
+			for (const entries of Map.groupBy(list, messageKey).values()) {
+				const label = labelOf(entries[0]);
+				const positions = entries.map(positionOf);
+				out.push(positions.length === 1 ? `  ${positions[0]} ${label}` : `  ${label}  at ${positions.join(", ")}`);
+				budget.append(entries, out);
+			}
+		}
+	}
 	// Summary and unrecognized lines close the report so counts and failures stay visible.
 	for (const line of parsed.other) out.push(line);
 	return `${out.join("\n")}\n`;

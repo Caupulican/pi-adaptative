@@ -86,12 +86,7 @@ export class ContinuousChatRecordProjection {
 		const row = this.db
 			.prepare("SELECT identity,revision,derived_revision,indexed_through FROM meta WHERE id=1")
 			.get();
-		if (
-			!row ||
-			![row.revision, row.derived_revision, row.indexed_through].every(
-				(n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0,
-			)
-		)
+		if (!row || ![row.revision, row.derived_revision, row.indexed_through].every(isNonNegativeSafeInteger))
 			throw new Error("Invalid continuous-chat projection metadata.");
 		if (
 			typeof row.identity !== "string" ||

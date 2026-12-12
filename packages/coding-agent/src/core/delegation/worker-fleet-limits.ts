@@ -1,4 +1,5 @@
 import { agentTurnDispatch } from "../orchestration/agent-turn-basis.ts";
+import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import {
 	type AgentBindingContract,
@@ -7,8 +8,16 @@ import {
 	MAX_ORCHESTRATION_DIRECT_CHILDREN,
 	type OrchestrationDelegationLimits,
 } from "../orchestration/contracts.ts";
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { attemptVerification, verificationSubjectAttempt } from "../orchestration/verification-identity.ts";
+import {
+	type AttemptRuntimeState,
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+	type TaskRuntimeProjection,
+} from "../orchestration/task-runtime-state.ts";
+import {
+	attemptVerification,
+	isCurrentVerificationSubject,
+	verificationSubjectAttempt,
+} from "../orchestration/verification-identity.ts";
 
 /**
  * Process-independent safety ceilings for one durable session fleet. These limits bound persisted
@@ -96,19 +105,25 @@ export type WorkerIdentityHeadroomAdmission =
 /** The verifier counter: one scan per projection revision (each revision is a new frozen snapshot object). */
 const pendingVerifierSubjectsByRevision = new WeakMap<object, ReadonlySet<string>>();
 
-/**
- * Subjects whose admitted verifier identity has not yet been materialized. Admission asks this several times per
- * dispatch and once per queued lane in a selection pass; the scan runs once per projection revision and each caller
- * gets its own copy to narrow.
- */
-export function pendingVerifierSubjectTaskIds(
+/** Only admitted verifiers of the current attempt consume a pending reservation, once per subject. */
+export function pendingVerifierSlots(
 	snapshot: Pick<TaskRuntimeProjection, "agents" | "tasks" | "attempts">,
-): Set<string> {
-	const known = pendingVerifierSubjectsByRevision.get(snapshot);
-	if (known) return new Set(known);
-	const pending = scanPendingVerifierSubjects(snapshot);
-	if (Object.isFrozen(snapshot)) pendingVerifierSubjectsByRevision.set(snapshot, new Set(pending));
-	return pending;
+	admitted: readonly { verificationOfTaskId?: string; verificationOfAttemptId?: string }[] = [],
+): number {
+	let pending = pendingVerifierSubjectsByRevision.get(snapshot);
+	if (!pending) {
+		pending = scanPendingVerifierSubjects(snapshot);
+		if (Object.isFrozen(snapshot)) pendingVerifierSubjectsByRevision.set(snapshot, pending);
+	}
+	if (!pending.size) return 0;
+	let claimed: Set<string> | undefined;
+	for (const { verificationOfTaskId: taskId, verificationOfAttemptId: attemptId } of admitted) {
+		if (!taskId || !pending.has(taskId) || !isCurrentVerificationSubject(snapshot, taskId, attemptId)) continue;
+		if (admitted.length === 1) return pending.size - 1;
+		claimed ??= new Set();
+		claimed.add(taskId);
+	}
+	return pending.size - (claimed?.size ?? 0);
 }
 
 function scanPendingVerifierSubjects(
@@ -126,10 +141,7 @@ function scanPendingVerifierSubjects(
 		if (attempt && attemptVerification(snapshot, attempt)) continue;
 		if (!attempt?.dispatch.executionContract?.verifier) continue;
 		if (
-			attempt.status === "queued" ||
-			attempt.status === "leased" ||
-			attempt.status === "running" ||
-			attempt.status === "suspended" ||
+			NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status) ||
 			attempt.result?.nextAction === "independent_verification_required"
 		) {
 			pending.add(subject.task.taskId);
@@ -151,8 +163,7 @@ function scanPendingVerifierSubjects(
 			verifierAttempt = attempts[verifierTask.attemptIds[index]!];
 			if (verifierAttempt) break;
 		}
-		const verifierAgentId =
-			verifierAttempt?.agentId ?? verifierAttempt?.dispatch.logicalLaneId ?? verifierTask.task.taskId;
+		const verifierAgentId = workerIdForAttempt(verifierAttempt) ?? verifierTask.task.taskId;
 		if (agents[verifierAgentId]) pending.delete(verificationOfTaskId);
 		if (pending.size === 0) break;
 	}
@@ -190,8 +201,7 @@ export function evaluateReusableWorkerTaskAdmission(
 	limits: Readonly<WorkerFleetLimits> = DEFAULT_WORKER_FLEET_LIMITS,
 ): WorkerIdentityHeadroomAdmission {
 	const dispatch = agentTurnDispatch(snapshot, agentId);
-	const requiredAgentSlots =
-		pendingVerifierSubjectTaskIds(snapshot).size + (dispatch?.executionContract?.verifier ? 1 : 0);
+	const requiredAgentSlots = pendingVerifierSlots(snapshot) + (dispatch?.executionContract?.verifier ? 1 : 0);
 	return evaluateWorkerIdentityHeadroom(snapshot.agents, requiredAgentSlots, limits);
 }
 

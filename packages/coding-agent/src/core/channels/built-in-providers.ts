@@ -5,6 +5,7 @@
  */
 
 import type { ChannelProvider } from "../gateways/channel-provider.ts";
+import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import type { ResolvedChannelPolicy } from "./channel-policy.ts";
 import { GMAIL_CHANNEL, GmailChannelProvider } from "./gmail-channel-provider.ts";
@@ -37,6 +38,12 @@ const shippedProviders = new WeakSet<ChannelProvider>();
  */
 export function isShippedChannelProvider(provider: ChannelProvider | undefined): boolean {
 	return provider !== undefined && shippedProviders.has(provider);
+}
+
+/** Only a shipped transport may supply diagnostic text, even if a wrapper uses its name. */
+export function shippedChannelDiagnostic(provider: ChannelProvider | undefined, error: unknown): string | undefined {
+	if (!isShippedChannelProvider(provider)) return undefined;
+	return boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error));
 }
 
 function buildShipped(channel: string, deps: BuiltInChannelProviderDeps): ChannelProvider | undefined {

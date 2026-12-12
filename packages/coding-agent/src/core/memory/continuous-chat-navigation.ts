@@ -3,11 +3,12 @@
  * through the ports declared here. `readMessageDate` yields the exact persisted RFC 3339 timestamp.
  */
 
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import {
 	parseWorkerTranscriptReference,
 	WORKER_TRANSCRIPT_REFERENCE_PREFIX,
 } from "../delegation/worker-transcript-reference.ts";
-import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
+import { firstUnknownKey, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import {
 	CONTINUOUS_CHAT_MAX_IMAGE_BYTES,
 	type ContinuousChatImageRef,
@@ -17,8 +18,7 @@ import {
 	type ContinuousChatToolOutput,
 	continuousChatToolOutputLabel,
 } from "./continuous-chat-contracts.ts";
-import { truncateContinuousChatUtf8 } from "./continuous-chat-prompt.ts";
-import { buildContinuousChatToolLeaf } from "./continuous-chat-tool-leaf.ts";
+import { buildContinuousChatLeafWithoutCall } from "./continuous-chat-tool-leaf.ts";
 import { reductionZoomDetails } from "./continuous-chat-tool-output.ts";
 import {
 	type ContinuousChatNodeCoordinate,
@@ -167,7 +167,7 @@ export function pageContinuousChatText(
 	for (const chunk of chunks) {
 		let rest = chunk;
 		while (rest.length > 0) {
-			const piece = truncateContinuousChatUtf8(rest, maxBytes - pageBytes);
+			const piece = utf8PrefixByBytes(rest, maxBytes - pageBytes, "source");
 			if (piece.length === 0) {
 				// Nothing fits an empty page only when one character is larger than a page: no progress is possible.
 				if (pageBytes === 0) throw new RangeError(`Page size ${maxBytes} cannot hold one character.`);
@@ -208,7 +208,7 @@ export function parseContinuousChatNavigationCommand(
 	if (tool !== "zoom" && tool !== "date") return invalidArguments(`Unknown tool "${tool}".`);
 	if (!isPlainRecord(args)) return invalidArguments(`${tool} arguments must be an object.`);
 	const allowedKeys = tool === "date" ? DATE_ARGUMENT_KEYS : ZOOM_ARGUMENT_KEYS;
-	const unknownKey = Object.keys(args).find((key) => !allowedKeys.includes(key));
+	const unknownKey = firstUnknownKey(args, allowedKeys);
 	if (unknownKey !== undefined) return invalidArguments(`Unknown ${tool} argument "${unknownKey}".`);
 	let id = args.id;
 	if (tool === "date") {
@@ -404,7 +404,7 @@ export class ContinuousChatNavigator {
 				reads++;
 				assertMemoryReadActive(context);
 				if (!record) return rejected("not-found", `No message ${first}.`);
-				node = buildContinuousChatToolLeaf(record);
+				if (record.kind === "tool" || record.kind === "echo") node = buildContinuousChatLeafWithoutCall(record);
 				if (!node) {
 					line = `${first}+1|${record.kind}: ${record.text}${record.images?.length ? ` [images: ${reference}]` : ""}`;
 					if (Buffer.byteLength(line, "utf8") > textBudget) line = `${first}+1|Full message: ${reference}`;

@@ -9,7 +9,8 @@ import {
 import {
 	contextSchema,
 	type EvaluationInput,
-	questionSchema,
+	evaluationInputSchema,
+	probability,
 	serializeEvaluation,
 	TypeSafeInputError,
 } from "./typesafe-contract.ts";
@@ -32,12 +33,11 @@ const rectangleSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-const probabilitySchema = Type.Number({ minimum: 0, maximum: 1 });
 
 export const visionInputSchema = Type.Object(
 	{
 		state: contextSchema,
-		questions: Type.Record(Type.String(), questionSchema, { minProperties: 1 }),
+		questions: evaluationInputSchema.properties.questions,
 		images: Type.Record(
 			Type.String({ pattern: SYSTEM_ONE_IMAGE_REFERENCE_PATTERN }),
 			Type.Object(
@@ -57,8 +57,8 @@ export const visionInputSchema = Type.Object(
 					{
 						image: Type.String(),
 						presenceQuestion: Type.String({ minLength: 1 }),
-						minimumPresence: probabilitySchema,
-						minimumConfidence: probabilitySchema,
+						minimumPresence: probability,
+						minimumConfidence: probability,
 					},
 					{ additionalProperties: false },
 				),

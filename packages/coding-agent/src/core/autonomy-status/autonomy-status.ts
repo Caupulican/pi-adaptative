@@ -55,7 +55,7 @@ import {
 } from "../routines/routine-contract.ts";
 import type { RoutineIntakeStatus } from "../routines/routine-intake.ts";
 import {
-	latestOriginSettlements,
+	latestRoutineOriginLoss,
 	type RoutineOriginLoss,
 	type RoutineOriginSettledRun,
 } from "../routines/routine-origin-reach.ts";
@@ -553,9 +553,7 @@ function routineItem(
 	// Only a worker session's run records where its task stood; a bot or team routine shows none.
 	const progressLine = routine.target.kind === "session" ? routineProgressLine(routine.progress) : undefined;
 	const progress = text(describeRoutineProgress(progressLine, englishText().chat.routineProgress));
-	const originLoss = latestOriginSettlements(
-		occurrences.filter((occurrence) => occurrence.definition.incarnationId === routine.incarnationId),
-	).get(routine.routineId);
+	const originLoss = latestRoutineOriginLoss(routine, occurrences);
 	return {
 		routineId: routine.routineId,
 		state: ended ? "ended" : routine.enabled ? "enabled" : routine.failurePause ? "paused-after-failures" : "paused",

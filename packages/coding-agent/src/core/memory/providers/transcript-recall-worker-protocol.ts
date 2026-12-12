@@ -1,3 +1,4 @@
+import { isNonNegativeSafeInteger, isNonNullObject, isPositiveSafeInteger } from "../../util/value-guards.ts";
 import {
 	TRANSCRIPT_LINEAGE_MAX_RANGE_CHECKS,
 	TRANSCRIPT_MAX_PARTS_PER_ENTRY,
@@ -236,20 +237,16 @@ export type TranscriptRecallWorkerResponse =
 	| TranscriptRecallFailedResponse
 	| TranscriptRecallStoppedResponse;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object";
-}
-
 function isBoundedString(value: unknown, maxChars: number): value is string {
 	return typeof value === "string" && value.length <= maxChars;
 }
 
 function isNonEmptyBoundedString(value: unknown, maxChars: number): value is string {
-	return typeof value === "string" && value.length > 0 && value.length <= maxChars;
+	return isBoundedString(value, maxChars) && value.length > 0;
 }
 
-function isCount(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+function isRecallId(value: unknown): value is string {
+	return isNonEmptyBoundedString(value, TRANSCRIPT_RECALL_MAX_ID_CHARS);
 }
 
 function isIntegerInRange(value: unknown, min: number, max: number): value is number {
@@ -264,10 +261,10 @@ const RANGE_DIGEST = /^[0-9a-f]{32}$/;
  */
 export function isTranscriptRecallRangeCheck(value: unknown): value is TranscriptLineageRangeCheck {
 	return (
-		isRecord(value) &&
-		isNonEmptyBoundedString(value.sessionId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-		isCount(value.fromIndex) &&
-		isIntegerInRange(value.count, 1, Number.MAX_SAFE_INTEGER) &&
+		isNonNullObject(value) &&
+		isRecallId(value.sessionId) &&
+		isNonNegativeSafeInteger(value.fromIndex) &&
+		isPositiveSafeInteger(value.count) &&
 		Number.isSafeInteger(value.fromIndex + value.count) &&
 		typeof value.digest === "string" &&
 		RANGE_DIGEST.test(value.digest)
@@ -275,22 +272,39 @@ export function isTranscriptRecallRangeCheck(value: unknown): value is Transcrip
 }
 
 export function isTranscriptRecallWorkerRequest(value: unknown): value is TranscriptRecallWorkerRequest {
-	if (!isRecord(value) || !Number.isSafeInteger(value.generation)) return false;
-	if (
-		["query", "source", "sessions", "lineage", "verify"].includes(String(value.type)) &&
-		(!isRecord(value.control) ||
-			!Number.isFinite(value.control.deadlineAt) ||
-			!(value.control.cancelled instanceof Int32Array) ||
-			!(value.control.cancelled.buffer instanceof SharedArrayBuffer) ||
-			value.control.cancelled.length !== 1)
-	)
-		return false;
+	if (!isNonNullObject(value) || !Number.isSafeInteger(value.generation)) return false;
 	switch (value.type) {
 		case "shutdown":
 			return true;
+		case "ingest":
+			return (
+				isRecallId(value.sessionId) &&
+				isNonEmptyBoundedString(value.sessionFile, TRANSCRIPT_RECALL_MAX_PATH_CHARS) &&
+				typeof value.rewritten === "boolean" &&
+				isPositiveSafeInteger(value.seq)
+			);
+		case "initialize":
+			return (
+				isRecallId(value.sessionId) &&
+				isNonEmptyBoundedString(value.agentDir, TRANSCRIPT_RECALL_MAX_PATH_CHARS) &&
+				isNonEmptyBoundedString(value.cwd, TRANSCRIPT_RECALL_MAX_PATH_CHARS) &&
+				isRecallId(value.projectId) &&
+				(value.sessionFile === undefined ||
+					isNonEmptyBoundedString(value.sessionFile, TRANSCRIPT_RECALL_MAX_PATH_CHARS))
+			);
+	}
+	if (
+		!isNonNullObject(value.control) ||
+		!Number.isFinite(value.control.deadlineAt) ||
+		!(value.control.cancelled instanceof Int32Array) ||
+		!(value.control.cancelled.buffer instanceof SharedArrayBuffer) ||
+		value.control.cancelled.length !== 1 ||
+		!isNonNegativeSafeInteger(value.requestId)
+	)
+		return false;
+	switch (value.type) {
 		case "query":
 			return (
-				isCount(value.requestId) &&
 				isBoundedString(value.query, TRANSCRIPT_RECALL_MAX_QUERY_CHARS) &&
 				isIntegerInRange(value.maxResults, 1, TRANSCRIPT_RECALL_MAX_HITS) &&
 				typeof value.includeAlternateBranches === "boolean" &&
@@ -298,12 +312,8 @@ export function isTranscriptRecallWorkerRequest(value: unknown): value is Transc
 			);
 		case "source":
 			return (
-				isCount(value.requestId) &&
-				isNonEmptyBoundedString(value.sessionId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-				isNonEmptyBoundedString(value.entryId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-				isIntegerInRange(value.part, 0, MAX_PART_INDEX) &&
-				isNonEmptyBoundedString(value.digest, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-				isCount(value.cursor) &&
+				isSourcePart(value) &&
+				isNonNegativeSafeInteger(value.cursor) &&
 				isIntegerInRange(
 					value.maxBytes,
 					TRANSCRIPT_RECALL_MIN_SOURCE_PAGE_BYTES,
@@ -311,37 +321,19 @@ export function isTranscriptRecallWorkerRequest(value: unknown): value is Transc
 				)
 			);
 		case "sessions":
-			return isCount(value.requestId);
+			return true;
 		case "lineage":
 			return (
-				isCount(value.requestId) &&
-				isNonEmptyBoundedString(value.sessionId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-				isCount(value.fromIndex) &&
+				isRecallId(value.sessionId) &&
+				isNonNegativeSafeInteger(value.fromIndex) &&
 				isIntegerInRange(value.maxSpans, 1, TRANSCRIPT_RECALL_MAX_LINEAGE_SPANS)
 			);
 		case "verify":
 			return (
-				isCount(value.requestId) &&
 				Array.isArray(value.checks) &&
 				value.checks.length >= 1 &&
 				value.checks.length <= TRANSCRIPT_LINEAGE_MAX_RANGE_CHECKS &&
 				value.checks.every(isTranscriptRecallRangeCheck)
-			);
-		case "ingest":
-			return (
-				isNonEmptyBoundedString(value.sessionId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-				isNonEmptyBoundedString(value.sessionFile, TRANSCRIPT_RECALL_MAX_PATH_CHARS) &&
-				typeof value.rewritten === "boolean" &&
-				isIntegerInRange(value.seq, 1, Number.MAX_SAFE_INTEGER)
-			);
-		case "initialize":
-			return (
-				isNonEmptyBoundedString(value.sessionId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-				isNonEmptyBoundedString(value.agentDir, TRANSCRIPT_RECALL_MAX_PATH_CHARS) &&
-				isNonEmptyBoundedString(value.cwd, TRANSCRIPT_RECALL_MAX_PATH_CHARS) &&
-				isNonEmptyBoundedString(value.projectId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-				(value.sessionFile === undefined ||
-					isNonEmptyBoundedString(value.sessionFile, TRANSCRIPT_RECALL_MAX_PATH_CHARS))
 			);
 		default:
 			return false;
@@ -361,18 +353,20 @@ const UNAVAILABLE_STATUSES: ReadonlySet<TranscriptReadUnavailableStatus> = new S
 ]);
 
 function isSourceRef(value: unknown): value is TranscriptSourceRef {
+	return isNonNullObject(value) && isRecallId(value.projectId) && isSourcePart(value);
+}
+
+function isSourcePart(value: Record<string, unknown>): boolean {
 	return (
-		isRecord(value) &&
-		isNonEmptyBoundedString(value.projectId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-		isNonEmptyBoundedString(value.sessionId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-		isNonEmptyBoundedString(value.entryId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
+		isRecallId(value.sessionId) &&
+		isRecallId(value.entryId) &&
 		isIntegerInRange(value.part, 0, MAX_PART_INDEX) &&
-		isNonEmptyBoundedString(value.digest, TRANSCRIPT_RECALL_MAX_ID_CHARS)
+		isRecallId(value.digest)
 	);
 }
 
 function isSourceSpan(value: unknown): value is TranscriptSourceSpan {
-	if (!isRecord(value) || !isSourceRef(value.ref)) return false;
+	if (!isNonNullObject(value) || !isSourceRef(value.ref)) return false;
 	return (
 		typeof value.role === "string" &&
 		CAPTURE_ROLES.has(value.role as TranscriptCaptureRole) &&
@@ -383,26 +377,26 @@ function isSourceSpan(value: unknown): value is TranscriptSourceSpan {
 		(value.toolCallId === undefined || isBoundedString(value.toolCallId, TRANSCRIPT_RECALL_MAX_ID_CHARS)) &&
 		(value.isError === undefined || typeof value.isError === "boolean") &&
 		(value.origin === undefined || value.origin === "host") &&
-		isCount(value.bytes) &&
-		isNonEmptyBoundedString(value.textDigest, TRANSCRIPT_RECALL_MAX_ID_CHARS)
+		isNonNegativeSafeInteger(value.bytes) &&
+		isRecallId(value.textDigest)
 	);
 }
 
 function isObservation(value: unknown): value is TranscriptIndexObservation {
 	return (
-		isRecord(value) &&
+		isNonNullObject(value) &&
 		Number.isSafeInteger(value.generation) &&
-		isCount(value.ingestSeq) &&
-		(value.indexRevision === undefined || isCount(value.indexRevision)) &&
+		isNonNegativeSafeInteger(value.ingestSeq) &&
+		(value.indexRevision === undefined || isNonNegativeSafeInteger(value.indexRevision)) &&
 		Array.isArray(value.sessions) &&
 		value.sessions.length <= TRANSCRIPT_LINEAGE_MAX_RANGE_CHECKS &&
 		value.sessions.every(
 			(session) =>
-				isRecord(session) &&
-				isNonEmptyBoundedString(session.sessionId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-				isCount(session.lineageRevision) &&
-				isCount(session.dependsThrough) &&
-				(session.captureRevision === undefined || isCount(session.captureRevision)),
+				isNonNullObject(session) &&
+				isRecallId(session.sessionId) &&
+				isNonNegativeSafeInteger(session.lineageRevision) &&
+				isNonNegativeSafeInteger(session.dependsThrough) &&
+				(session.captureRevision === undefined || isNonNegativeSafeInteger(session.captureRevision)),
 		)
 	);
 }
@@ -413,17 +407,17 @@ function isLineageBumps(value: unknown): boolean {
 		value.length <= TRANSCRIPT_RECALL_MAX_LISTED_SESSIONS &&
 		value.every(
 			(bump) =>
-				isRecord(bump) &&
-				isNonEmptyBoundedString(bump.sessionId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
+				isNonNullObject(bump) &&
+				isRecallId(bump.sessionId) &&
 				isIntegerInRange(bump.lineageRevision, 1, Number.MAX_SAFE_INTEGER) &&
-				isCount(bump.lowestChanged),
+				isNonNegativeSafeInteger(bump.lowestChanged),
 		)
 	);
 }
 
 function isSearchHit(value: unknown): value is TranscriptSearchHit {
 	return (
-		isRecord(value) &&
+		isNonNullObject(value) &&
 		isSourceSpan(value.span) &&
 		typeof value.score === "number" &&
 		Number.isFinite(value.score) &&
@@ -432,17 +426,17 @@ function isSearchHit(value: unknown): value is TranscriptSearchHit {
 }
 
 function isReasonCounts(value: unknown): boolean {
-	if (!isRecord(value)) return false;
+	if (!isNonNullObject(value)) return false;
 	const reasons = Object.entries(value);
 	return (
 		reasons.length <= MAX_SKIP_REASONS &&
-		reasons.every(([reason, count]) => reason.length <= MAX_SKIP_REASON_CHARS && isCount(count))
+		reasons.every(([reason, count]) => reason.length <= MAX_SKIP_REASON_CHARS && isNonNegativeSafeInteger(count))
 	);
 }
 
 function isLastError(value: unknown): value is NonNullable<TranscriptCoverage["lastError"]> {
 	return (
-		isRecord(value) &&
+		isNonNullObject(value) &&
 		isNonEmptyBoundedString(value.at, MAX_TIMESTAMP_CHARS) &&
 		isBoundedString(value.message, TRANSCRIPT_RECALL_MAX_ERROR_CHARS)
 	);
@@ -450,14 +444,14 @@ function isLastError(value: unknown): value is NonNullable<TranscriptCoverage["l
 
 function isCoverage(value: unknown): value is TranscriptCoverage {
 	if (
-		!isRecord(value) ||
-		!isCount(value.sessionsEligible) ||
-		!isCount(value.sessionsIndexed) ||
-		!isCount(value.sessionsUnsupported) ||
-		!isCount(value.sessionsSkipped) ||
-		!isCount(value.spansIndexed) ||
-		!isCount(value.spansUncaptured) ||
-		!isCount(value.activeFailures) ||
+		!isNonNullObject(value) ||
+		!isNonNegativeSafeInteger(value.sessionsEligible) ||
+		!isNonNegativeSafeInteger(value.sessionsIndexed) ||
+		!isNonNegativeSafeInteger(value.sessionsUnsupported) ||
+		!isNonNegativeSafeInteger(value.sessionsSkipped) ||
+		!isNonNegativeSafeInteger(value.spansIndexed) ||
+		!isNonNegativeSafeInteger(value.spansUncaptured) ||
+		!isNonNegativeSafeInteger(value.activeFailures) ||
 		typeof value.truncated !== "boolean" ||
 		(value.lastError !== undefined && !isLastError(value.lastError)) ||
 		(value.lastRecoveryAt !== undefined && !isNonEmptyBoundedString(value.lastRecoveryAt, MAX_TIMESTAMP_CHARS))
@@ -468,15 +462,11 @@ function isCoverage(value: unknown): value is TranscriptCoverage {
 }
 
 function isIdList(value: unknown): boolean {
-	return (
-		Array.isArray(value) &&
-		value.length <= TRANSCRIPT_RECALL_MAX_LISTED_SESSIONS &&
-		value.every((id) => isNonEmptyBoundedString(id, TRANSCRIPT_RECALL_MAX_ID_CHARS))
-	);
+	return Array.isArray(value) && value.length <= TRANSCRIPT_RECALL_MAX_LISTED_SESSIONS && value.every(isRecallId);
 }
 
 function isIndexChange(value: unknown): value is TranscriptIndexChangeEvent {
-	return isRecord(value) && isIdList(value.sessionIds) && isIdList(value.invalidatedSessionIds);
+	return isNonNullObject(value) && isIdList(value.sessionIds) && isIdList(value.invalidatedSessionIds);
 }
 
 function isUnavailable(value: Record<string, unknown>): boolean {
@@ -491,95 +481,79 @@ function isUnavailable(value: Record<string, unknown>): boolean {
 
 function isSessionSummary(value: unknown): value is TranscriptSessionSummary {
 	return (
-		isRecord(value) &&
-		isNonEmptyBoundedString(value.sessionId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
+		isNonNullObject(value) &&
+		isRecallId(value.sessionId) &&
 		(value.timestamp === undefined || isBoundedString(value.timestamp, MAX_TIMESTAMP_CHARS)) &&
 		typeof value.current === "boolean" &&
-		isCount(value.selectedSpanCount) &&
-		isNonEmptyBoundedString(value.lineageDigest, TRANSCRIPT_RECALL_MAX_ID_CHARS)
+		isNonNegativeSafeInteger(value.selectedSpanCount) &&
+		isRecallId(value.lineageDigest)
 	);
-}
-
-function isSessionsResult(value: unknown): value is TranscriptRecallSessionsResult {
-	if (!isRecord(value)) return false;
-	if (value.status === "ok") {
-		return (
-			Array.isArray(value.sessions) &&
-			value.sessions.length <= TRANSCRIPT_RECALL_MAX_LISTED_SESSIONS &&
-			value.sessions.every(isSessionSummary) &&
-			isCoverage(value.coverage)
-		);
-	}
-	return isUnavailable(value);
-}
-
-function isLineageResult(value: unknown): value is TranscriptLineageSpansResult {
-	if (!isRecord(value)) return false;
-	if (value.status === "ok") {
-		return (
-			isNonEmptyBoundedString(value.sessionId, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-			isNonEmptyBoundedString(value.lineageDigest, TRANSCRIPT_RECALL_MAX_ID_CHARS) &&
-			isCount(value.fromIndex) &&
-			isCount(value.total) &&
-			Array.isArray(value.spans) &&
-			value.spans.length <= TRANSCRIPT_RECALL_MAX_LINEAGE_SPANS &&
-			value.spans.every(isSourceSpan) &&
-			isObservation(value.observation)
-		);
-	}
-	return isUnavailable(value);
 }
 
 const RANGE_VERDICTS: ReadonlySet<TranscriptLineageRangeVerdict> = new Set(["live", "moved", "session_gone"]);
 
-function isVerifyResult(value: unknown): value is TranscriptLineageVerifyResult {
-	if (!isRecord(value)) return false;
-	if (value.status === "ok") {
-		return (
-			Array.isArray(value.verdicts) &&
-			value.verdicts.length <= TRANSCRIPT_LINEAGE_MAX_RANGE_CHECKS &&
-			value.verdicts.every(
-				(verdict) => typeof verdict === "string" && RANGE_VERDICTS.has(verdict as TranscriptLineageRangeVerdict),
-			) &&
-			isObservation(value.observation)
-		);
+function isReadResult(type: "sessions" | "lineage" | "verify" | "source", value: unknown): boolean {
+	if (!isNonNullObject(value)) return false;
+	if (value.status !== "ok") return isUnavailable(value);
+	switch (type) {
+		case "sessions":
+			return (
+				Array.isArray(value.sessions) &&
+				value.sessions.length <= TRANSCRIPT_RECALL_MAX_LISTED_SESSIONS &&
+				value.sessions.every(isSessionSummary) &&
+				isCoverage(value.coverage)
+			);
+		case "lineage":
+			return (
+				isRecallId(value.sessionId) &&
+				isRecallId(value.lineageDigest) &&
+				isNonNegativeSafeInteger(value.fromIndex) &&
+				isNonNegativeSafeInteger(value.total) &&
+				Array.isArray(value.spans) &&
+				value.spans.length <= TRANSCRIPT_RECALL_MAX_LINEAGE_SPANS &&
+				value.spans.every(isSourceSpan) &&
+				isObservation(value.observation)
+			);
+		case "verify":
+			return (
+				Array.isArray(value.verdicts) &&
+				value.verdicts.length <= TRANSCRIPT_LINEAGE_MAX_RANGE_CHECKS &&
+				value.verdicts.every(
+					(verdict) => typeof verdict === "string" && RANGE_VERDICTS.has(verdict as TranscriptLineageRangeVerdict),
+				) &&
+				isObservation(value.observation)
+			);
+		case "source":
+			return (
+				isSourceSpan(value.span) &&
+				isObservation(value.observation) &&
+				isBoundedString(value.text, TRANSCRIPT_RECALL_MAX_SOURCE_PAGE_BYTES) &&
+				isNonNegativeSafeInteger(value.cursor) &&
+				(value.nextCursor === undefined || isNonNegativeSafeInteger(value.nextCursor)) &&
+				(value.nextPartHandle === undefined || isBoundedString(value.nextPartHandle, MAX_HANDLE_CHARS))
+			);
 	}
-	return isUnavailable(value);
-}
-
-function isSourcePageResult(value: unknown): value is TranscriptSourcePageResult {
-	if (!isRecord(value)) return false;
-	if (value.status === "ok") {
-		return (
-			isSourceSpan(value.span) &&
-			isObservation(value.observation) &&
-			isBoundedString(value.text, TRANSCRIPT_RECALL_MAX_SOURCE_PAGE_BYTES) &&
-			isCount(value.cursor) &&
-			(value.nextCursor === undefined || isCount(value.nextCursor)) &&
-			(value.nextPartHandle === undefined || isBoundedString(value.nextPartHandle, MAX_HANDLE_CHARS))
-		);
-	}
-	return isUnavailable(value);
 }
 
 export function isTranscriptRecallWorkerResponse(value: unknown): value is TranscriptRecallWorkerResponse {
-	if (!isRecord(value) || !Number.isSafeInteger(value.generation)) return false;
+	if (!isNonNullObject(value) || !Number.isSafeInteger(value.generation)) return false;
 	switch (value.type) {
 		case "ready":
-			return isCoverage(value.coverage) && (value.change === undefined || isIndexChange(value.change));
 		case "coverage":
 			return (
 				isCoverage(value.coverage) &&
 				(value.change === undefined || isIndexChange(value.change)) &&
-				(value.bumps === undefined || isLineageBumps(value.bumps))
+				(value.type === "ready" || value.bumps === undefined || isLineageBumps(value.bumps))
 			);
 		case "failed":
 			return isBoundedString(value.error, TRANSCRIPT_RECALL_MAX_ERROR_CHARS);
 		case "stopped":
 			return true;
+	}
+	if (!isNonNegativeSafeInteger(value.requestId)) return false;
+	switch (value.type) {
 		case "result":
 			return (
-				isCount(value.requestId) &&
 				Array.isArray(value.hits) &&
 				value.hits.length <= TRANSCRIPT_RECALL_MAX_HITS &&
 				value.hits.every(isSearchHit) &&
@@ -587,15 +561,12 @@ export function isTranscriptRecallWorkerResponse(value: unknown): value is Trans
 				isCoverage(value.coverage)
 			);
 		case "queryFailed":
-			return isCount(value.requestId) && isBoundedString(value.error, TRANSCRIPT_RECALL_MAX_ERROR_CHARS);
+			return isBoundedString(value.error, TRANSCRIPT_RECALL_MAX_ERROR_CHARS);
 		case "source":
-			return isCount(value.requestId) && isSourcePageResult(value.result);
 		case "sessions":
-			return isCount(value.requestId) && isSessionsResult(value.result);
 		case "lineage":
-			return isCount(value.requestId) && isLineageResult(value.result);
 		case "verify":
-			return isCount(value.requestId) && isVerifyResult(value.result);
+			return isReadResult(value.type, value.result);
 		default:
 			return false;
 	}

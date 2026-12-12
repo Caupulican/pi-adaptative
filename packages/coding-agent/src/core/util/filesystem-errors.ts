@@ -1,6 +1,7 @@
 /** Classify filesystem errors for missing-path handling and speculative metadata lookups. */
-function pathErrorCode(error: unknown): unknown {
-	return typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+export function pathErrorCode(error: unknown): string | undefined {
+	const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+	return typeof code === "string" ? code : undefined;
 }
 
 /** A missing leaf or non-directory ancestor permits an alternate path lookup. */

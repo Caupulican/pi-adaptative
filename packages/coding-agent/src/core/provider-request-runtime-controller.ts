@@ -14,6 +14,7 @@ import type { AgentMessage } from "../kernel/types.ts";
 import { isPlainRecord } from "../kernel/utils/value-guards.ts";
 import type { CompactionController } from "./compaction-controller.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
+import { modelIdentityKey } from "./models/model-identity.ts";
 import type { OrdinaryWorkController, OrdinaryWorkRecord } from "./ordinary-work-controller.ts";
 import { assertOrdinaryDispatch, ORDINARY_WORK_CONTINUATION_TYPE } from "./ordinary-work-policy.ts";
 import { projectParentInputs } from "./parent-input-projection.ts";
@@ -117,10 +118,6 @@ export class ProviderRequestRuntimeController {
 		};
 	}
 
-	private modelKey(model: Pick<Model<Api>, "provider" | "id">): string {
-		return `${model.provider}\u0000${model.id}`;
-	}
-
 	/**
 	 * A provider usage sample already includes the system/tool envelope of the request that produced
 	 * it. Reuse that authoritative same-model total and charge only the envelope change plus trailing
@@ -144,7 +141,7 @@ export class ProviderRequestRuntimeController {
 			return fallbackTokens;
 		}
 
-		const modelKey = this.modelKey(request.model);
+		const modelKey = modelIdentityKey(request.model.provider, request.model.id);
 		if (this.usageEnvelopeAnchor?.message !== usageMessage || this.usageEnvelopeAnchor.modelKey !== modelKey) {
 			this.usageEnvelopeAnchor = {
 				message: usageMessage,
@@ -163,7 +160,7 @@ export class ProviderRequestRuntimeController {
 	}
 
 	private recordSentEnvelope(model: Model<Api>, tokens: number): void {
-		this.pendingSentEnvelope = { modelKey: this.modelKey(model), tokens };
+		this.pendingSentEnvelope = { modelKey: modelIdentityKey(model.provider, model.id), tokens };
 	}
 
 	install(): void {

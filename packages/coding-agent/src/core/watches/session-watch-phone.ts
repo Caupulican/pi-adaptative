@@ -6,7 +6,7 @@
  * result is keyed by its subject and the result it tells, so two watches on one subject tell that result once: a firing's,
  * and a timeout's holding a result done or read only after its end time, which tells that result as such.
  */
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { InterfaceText } from "../language/interface-text.ts";
 import { describeWatchFired, watchFiredLine } from "../routines/watch-contract.ts";
 import {
@@ -46,7 +46,7 @@ export function sessionWatchPhoneKey(record: SessionWatchRecord, wake: SessionWa
 	// A firing, or a timeout holding a result done or read only after the end time, tells that result.
 	if (isGithubWatchSource(condition) && wake.kind !== "failing" && result?.state === "done") {
 		const told = `${githubWatchSubject(condition)}\n${result.runId === undefined ? result.status : `${result.runId}:${result.runAttempt ?? 1}`}`;
-		return `watch:github:${createHash("sha256").update(told).digest("hex").slice(0, 16)}`;
+		return `watch:github:${sha256Hex(told).slice(0, 16)}`;
 	}
 	return `watch:${record.watchId}:${wake.deliveryId.replace(/^watch:/u, "").slice(0, 16)}`;
 }

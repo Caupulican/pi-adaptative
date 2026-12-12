@@ -16,18 +16,18 @@ import {
 	stampSessionMessageEntryId,
 } from "../../kernel/message-revision.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
+import { createEmptyUsage } from "../../kernel/usage.ts";
 import { workerControlOf } from "../../kernel/worker-control-stamp.ts";
 import { isModelFacingText } from "../../presentation/plain-text.ts";
-import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { BotChatChronology, followedBotTranscript, mergeByTime } from "../bots/bot-chat-chronology.ts";
 import { type BotHistoryRead, MAX_HISTORY_MESSAGES } from "../bots/bot-history.ts";
 import type { BotSessionHost } from "../bots/bot-session-host.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { defaultFallbackWorkhorseModelId } from "../models/latest-model-selector.ts";
 import type { RemoteHubController } from "../remote/hub-controller.ts";
-import { botChatOperatorText, botReplyText } from "./bot-chat-text.ts";
+import { botChatOperatorText, botReplyText, botUserText } from "./bot-chat-text.ts";
 import type { BotRuntimeBindings } from "./bot-runtime-bindings.ts";
-import { isSyntheticBotReplyId } from "./bot-team-routine-helpers.ts";
+import { isSyntheticBotReplyId, visibleTeamMessage } from "./bot-team-routine-helpers.ts";
 import {
 	normalizeBotOrTeamId,
 	type PersistentBotRecord,
@@ -53,6 +53,12 @@ export interface BotChatHost {
 
 const MAX_LIVE_OVERLAY_CACHE_BOTS = 8;
 const EMPTY_CURRENT: readonly AgentMessage[] = Object.freeze([]);
+
+function rememberOverlay<T>(cache: Map<string, T>, id: string, value: T): void {
+	cache.delete(id);
+	cache.set(id, value);
+	if (cache.size > MAX_LIVE_OVERLAY_CACHE_BOTS) cache.delete(cache.keys().next().value!);
+}
 
 /** Reads the chat of a bot (its own generation, or a group's) and the message log of a group. */
 export class BotChatTranscript {
@@ -92,25 +98,18 @@ export class BotChatTranscript {
 		this.host = host;
 	}
 
-	private createSyntheticBotSummaryMessage(bot: PersistentBotRecord | undefined, summary: string): AssistantMessage {
+	private createSyntheticBotSummaryMessage(bot: PersistentBotRecord, summary: string): AssistantMessage {
 		const msg: AssistantMessage = {
 			role: "assistant",
 			content: [{ type: "text", text: `[Prior turn summary]: ${summary}` }],
 			api: "anthropic-messages",
-			provider: bot?.provider ?? "anthropic",
-			model: bot?.modelId ?? defaultFallbackWorkhorseModelId(),
-			usage: {
-				totalTokens: 0,
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				cost: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			},
+			provider: bot.provider,
+			model: bot.modelId,
+			usage: createEmptyUsage(),
 			stopReason: "stop",
-			timestamp: bot?.lastOutcomeAt ?? bot?.lastMessageAt ?? Date.now(),
+			timestamp: bot.lastOutcomeAt ?? bot.lastMessageAt ?? Date.now(),
 		};
-		if (bot?.lastReplyId) stampSessionMessageEntryId(msg, bot.lastReplyId);
+		if (bot.lastReplyId) stampSessionMessageEntryId(msg, bot.lastReplyId);
 		return msg;
 	}
 
@@ -119,11 +118,7 @@ export class BotChatTranscript {
 		chat: readonly AgentMessage[],
 		bot: PersistentBotRecord | undefined,
 	): readonly AgentMessage[] {
-		if (!bot?.lastSummary) {
-			this.syntheticSummaryCache.delete(normId);
-			return chat;
-		}
-		if (chat.length > 0 && !isSyntheticBotReplyId(bot.lastReplyId)) {
+		if (!bot?.lastSummary || (chat.length > 0 && !isSyntheticBotReplyId(bot.lastReplyId))) {
 			this.syntheticSummaryCache.delete(normId);
 			return chat;
 		}
@@ -171,8 +166,7 @@ export class BotChatTranscript {
 		const synthetic = this.createSyntheticBotSummaryMessage(bot, bot.lastSummary);
 		const result = chat.length === 0 ? [synthetic] : mergeByTime(chat, [synthetic]);
 		followedBotTranscript(result);
-		this.syntheticSummaryCache.delete(normId);
-		this.syntheticSummaryCache.set(normId, {
+		rememberOverlay(this.syntheticSummaryCache, normId, {
 			source: chat,
 			sourceCount: chat.length,
 			epoch,
@@ -184,10 +178,6 @@ export class BotChatTranscript {
 			summaryTimestamp: synthetic.timestamp,
 			result,
 		});
-		if (this.syntheticSummaryCache.size > MAX_LIVE_OVERLAY_CACHE_BOTS) {
-			const oldest = this.syntheticSummaryCache.keys().next().value;
-			if (oldest !== undefined) this.syntheticSummaryCache.delete(oldest);
-		}
 		return result;
 	}
 
@@ -198,26 +188,23 @@ export class BotChatTranscript {
 
 	viewBotChatMessages(agentId: string, teamId?: string): readonly AgentMessage[] {
 		const normId = normalizeBotOrTeamId(agentId, "agentId");
+		// The remote hub only carries direct chat. A group never inherits it.
+		if (teamId) return this.readGroupChatMessages(normId, teamId);
 		const bot = this.host.getBotTeamStore().getBot(normId);
 		if (bot?.remote) return this.host.getRemoteHub().chat(normId);
-		// A group's chat is the group's own conversation with the bot, still a worker.
-		if (teamId) return this.readGroupChatMessages(normId, teamId);
 		// Nothing here resolves through this session's bindings or transcripts: another process reads the same chat.
 		const history = this.host.botSessions.readHistory(normId);
 		const current = this.host.botSessions.readMessages(normId) ?? EMPTY_CURRENT;
 		const inbox = this.inboxMessages(normId, bot);
 		const runtime = this.botBindings.runtime(normId);
 		const live = this.readLiveWorkerContext(normId, runtime);
-		if (live && live.rawMessages.length > 0) {
-			const rawSlice =
-				live.rawMessages.length > MAX_HISTORY_MESSAGES
-					? live.rawMessages.slice(-MAX_HISTORY_MESSAGES)
-					: live.rawMessages;
+		let earlier: AgentMessage[] | undefined;
+		if (live) {
+			const rawSlice = live.rawMessages;
 			const resolvedLiveFile = live.sessionFile ? resolve(live.sessionFile) : undefined;
 			const liveKey = resolvedLiveFile ? `file:${resolvedLiveFile}` : `runtime:${runtime}`;
 			const epoch = messageContentEpoch();
 			const cached = this.liveOverlayCache.get(normId);
-			let earlierWithLive: AgentMessage[] | undefined;
 			if (
 				cached &&
 				cached.history === history &&
@@ -226,29 +213,22 @@ export class BotChatTranscript {
 				cached.rawSlice.length === rawSlice.length &&
 				cached.rawSlice.every((message, index) => message === rawSlice[index])
 			) {
-				this.liveOverlayCache.delete(normId);
-				this.liveOverlayCache.set(normId, cached);
-				earlierWithLive = cached.combined;
+				rememberOverlay(this.liveOverlayCache, normId, cached);
+				earlier = cached.combined;
 			} else {
 				const liveMessages = this.shapeWorkerMessages(rawSlice);
 				if (liveMessages && liveMessages.length > 0) {
-					const earlier = this.shapeHistory(history, resolvedLiveFile, resolvedLiveFile ? undefined : runtime);
-					const merged = mergeByTime(earlier, liveMessages);
-					earlierWithLive = merged.length > MAX_HISTORY_MESSAGES ? merged.slice(-MAX_HISTORY_MESSAGES) : merged;
-					this.liveOverlayCache.delete(normId);
-					this.liveOverlayCache.set(normId, { history, liveKey, epoch, rawSlice, combined: earlierWithLive });
-					if (this.liveOverlayCache.size > MAX_LIVE_OVERLAY_CACHE_BOTS) {
-						const oldest = this.liveOverlayCache.keys().next().value;
-						if (oldest !== undefined) this.liveOverlayCache.delete(oldest);
-					}
+					const saved = this.shapeHistory(history, resolvedLiveFile, resolvedLiveFile ? undefined : runtime);
+					const merged = mergeByTime(saved, liveMessages);
+					earlier = merged.length > MAX_HISTORY_MESSAGES ? merged.slice(-MAX_HISTORY_MESSAGES) : merged;
+					rememberOverlay(this.liveOverlayCache, normId, { history, liveKey, epoch, rawSlice, combined: earlier });
 				}
 			}
-			if (earlierWithLive) {
-				return this.withSyntheticBotSummary(normId, this.chronology.view(earlierWithLive, current, inbox), bot);
-			}
 		}
-		this.liveOverlayCache.delete(normId);
-		const earlier = this.shapeHistory(history, undefined, undefined);
+		if (!earlier) {
+			this.liveOverlayCache.delete(normId);
+			earlier = this.shapeHistory(history, undefined, undefined);
+		}
 		return this.withSyntheticBotSummary(normId, this.chronology.view(earlier, current, inbox), bot);
 	}
 
@@ -259,8 +239,10 @@ export class BotChatTranscript {
 		try {
 			const liveWorker = this.host.openWorkerTranscript(runtime);
 			if (!liveWorker) return undefined;
+			const { messages } = liveWorker.getProviderContext({ maxMessages: MAX_HISTORY_MESSAGES });
+			if (messages.length === 0) return undefined;
 			return {
-				rawMessages: liveWorker.getProviderContext({ maxMessages: MAX_HISTORY_MESSAGES }).messages,
+				rawMessages: messages.length > MAX_HISTORY_MESSAGES ? messages.slice(-MAX_HISTORY_MESSAGES) : messages,
 				sessionFile: liveWorker.getResumeContext?.().sessionFile,
 			};
 		} catch (error) {
@@ -317,21 +299,9 @@ export class BotChatTranscript {
 			...(details ? { details } : {}),
 			timestamp,
 		});
-		const notices = this.host.botSessions
-			.readNotices(agentId)
-			.map((notice) => line(notice.text, notice.at, { botNoticeId: notice.id }));
-		const markedId = bot?.lastNotice?.id;
-		if (
-			bot?.lastNotice &&
-			markedId &&
-			!notices.some(
-				(row) =>
-					row.role === "custom" &&
-					(row.details as { botNoticeId?: unknown } | undefined)?.botNoticeId === markedId,
-			)
-		) {
-			notices.push(line(bot.lastNotice.text, bot.lastNotice.at, { botNoticeId: markedId }));
-		}
+		const stored = this.host.botSessions.readNotices(agentId);
+		const latest = bot?.lastNotice;
+		const notices = latest?.id && !stored.some((notice) => notice.id === latest.id) ? [...stored, latest] : stored;
 		return [
 			...refused.map(({ message }) =>
 				line(words.botInboxRefusedLine(message.reason, message.origin?.shown ?? message.text), message.at),
@@ -339,7 +309,7 @@ export class BotChatTranscript {
 			...waiting.map(({ message }) =>
 				line(words.botInboxWaitingLine(message.origin?.shown ?? message.text), message.at),
 			),
-			...notices,
+			...notices.map((notice) => line(notice.text, notice.at, { botNoticeId: notice.id })),
 		].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
 	}
 
@@ -350,17 +320,8 @@ export class BotChatTranscript {
 	private shapeWorkerMessages(msgs: readonly DeepReadonly<AgentMessage>[]): AgentMessage[] | undefined {
 		const filtered = msgs.filter((msg) => {
 			if (msg.role !== "user") return true;
-			let text = "";
-			if (typeof msg.content === "string") {
-				text = msg.content;
-			} else if (Array.isArray(msg.content)) {
-				text = msg.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
-			}
-			const trimmed = text.trimStart();
-			const isSyntheticBirth =
-				(trimmed.startsWith("<chat>\n") || trimmed.startsWith("<chat>")) &&
-				(trimmed.includes("The view") || trimmed.includes("id+n|"));
-			return !isSyntheticBirth;
+			const trimmed = botUserText(msg).trimStart();
+			return !(trimmed.startsWith("<chat>") && (trimmed.includes("The view") || trimmed.includes("id+n|")));
 		});
 		if (filtered.length === 0) return undefined;
 		const shown: AgentMessage[] = [];
@@ -393,35 +354,35 @@ export class BotChatTranscript {
 			// A follow-up reaches the bot twice, as its wake task and as its mailbox message: one line in the chat.
 			const previous = shown.at(-1);
 			if (previous?.role === "user" && previous.timestamp !== undefined && msg.timestamp !== undefined) {
-				const previousText =
-					typeof previous.content === "string"
-						? previous.content
-						: previous.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
-				if (previousText === text) continue;
+				if (botUserText(previous) === text) continue;
 			}
 			shown.push({ ...msg, content: [{ type: "text", text }] } as AgentMessage);
 		}
 		return shown;
 	}
 
+	private currentGroup(teamId: string) {
+		const store = this.host.getBotTeamStore();
+		const team = store.getTeam(teamId);
+		if (!team) return undefined;
+		const incarnation = teamIncarnation(team);
+		return {
+			incarnation,
+			messages: () => store.listTeamMessages(team.teamId).filter((msg) => visibleTeamMessage(msg, incarnation)),
+		};
+	}
+
 	/** What the bot said in the group's worker conversation, shaped for the chat; the lane and group records when none exists. */
 	private readGroupChatMessages(normId: string, teamId: string): AgentMessage[] {
-		const team = this.host.getBotTeamStore().getTeam(teamId);
-		const runtime = this.botBindings.runtime(normId, teamId, team ? teamIncarnation(team) : undefined);
+		const group = this.currentGroup(teamId);
+		if (!group) return [];
+		const runtime = this.botBindings.runtime(normId, teamId, group.incarnation);
 		const live = this.readLiveWorkerContext(normId, runtime);
-		if (live && live.rawMessages.length > 0) {
-			const bounded =
-				live.rawMessages.length > MAX_HISTORY_MESSAGES
-					? live.rawMessages.slice(-MAX_HISTORY_MESSAGES)
-					: live.rawMessages;
-			const shown = this.shapeWorkerMessages(bounded);
+		if (live) {
+			const shown = this.shapeWorkerMessages(live.rawMessages);
 			if (shown) return shown;
 		}
 
-		const relevantTeamMessages = this.host
-			.getBotTeamStore()
-			.listTeamMessages(teamId)
-			.filter((m) => m.targetAgentIds.includes(normId));
 		const laneRecords = this.host.getLaneRecords().filter((r) => r.agentId === runtime || r.laneId === runtime);
 
 		const fallbackMessages: AgentMessage[] = [];
@@ -434,7 +395,7 @@ export class BotChatTranscript {
 					timestamp: record.startedAt ? new Date(record.startedAt).getTime() : Date.now(),
 				});
 			}
-			if (record.status !== "running" && record.status !== "queued") {
+			if (!isActiveLaneStatus(record.status)) {
 				fallbackMessages.push({
 					role: "custom",
 					customType: "bot-lane-status",
@@ -444,7 +405,8 @@ export class BotChatTranscript {
 				});
 			}
 		}
-		for (const tm of relevantTeamMessages) {
+		for (const tm of group.messages()) {
+			if (!tm.targetAgentIds.includes(normId)) continue;
 			fallbackMessages.push({
 				role: "user",
 				content: [{ type: "text", text: `[Team ${tm.teamId}] ${tm.text}` }],
@@ -456,14 +418,11 @@ export class BotChatTranscript {
 	}
 
 	readTeamChatMessages(teamId: string): AgentMessage[] {
-		const store = this.host.getBotTeamStore();
-		const team = store.getTeam(teamId);
-		const fallbackIncarnation = team ? teamIncarnation(team) : undefined;
-		const teamMessages = store.listTeamMessages(teamId);
+		const group = this.currentGroup(teamId);
+		if (!group) return [];
 		const result: AgentMessage[] = [];
 
-		for (const msg of teamMessages) {
-			const incarnation = msg.teamIncarnationId ?? fallbackIncarnation;
+		for (const msg of group.messages()) {
 			// One shape for every speaker: the text as written, and who spoke to whom as fields the chat view draws.
 			result.push({
 				role: "custom",
@@ -473,7 +432,7 @@ export class BotChatTranscript {
 				details: {
 					teamId,
 					messageId: msg.messageId,
-					...(incarnation ? { teamIncarnationId: incarnation } : {}),
+					teamIncarnationId: group.incarnation,
 					from:
 						msg.sender.kind === "bot" ? { kind: "bot", agentId: msg.sender.agentId } : { kind: msg.sender.kind },
 					to: [...msg.targetAgentIds],

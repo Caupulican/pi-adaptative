@@ -7,6 +7,7 @@ import { CONFIG_DIR_NAME } from "../src/config.ts";
 import { AutoLearnHandoffStore } from "../src/core/learning/auto-learn-handoff-store.ts";
 import { type AutoLearnHandoffRecord, parseAutoLearnProposals } from "../src/core/learning/auto-learn-proposals.ts";
 import {
+	autoLearnSkillOutcomeEvidence,
 	captureAutoLearnSkillBaselines,
 	evaluateAutoLearnSkillEvidence,
 	isAutoLearnSkillBaselines,
@@ -20,6 +21,7 @@ import {
 	SKILL_COMPARISON_SAFETY_CASE,
 	type SkillComparisonInput,
 	skillBodyDigest,
+	skillComparisonSample,
 } from "../src/core/learning/skill-comparison.ts";
 import { inspectSkillFile } from "../src/core/skill-repair.ts";
 
@@ -72,6 +74,36 @@ it("reuses exact project, model and revision evidence and makes an identical stu
 	mkdirSync(join(otherProject, ".git"), { recursive: true });
 	expect(lookupSkillComparison(agent, otherProject, input)).toBeUndefined();
 	expect(() => recordSkillComparison(agent, cwd, { ...input, pairs: input.pairs.slice(1) })).toThrow(/Conflicting/);
+});
+
+it("distinguishes repeated work from coverage when only the safety task saves a token", () => {
+	const input = study();
+	const [work, safety] = input.pairs;
+	const unchanged = { ...work, candidate: work.baseline };
+	input.pairs = [
+		unchanged,
+		{ ...unchanged, repetition: 2 },
+		{ ...safety, candidate: { ...safety.candidate, tokens: 99 } },
+	];
+	const receipt = recordSkillComparison(agent, cwd, input);
+	expect(receipt.verdict).toBe("improved");
+	expect(skillComparisonSample(receipt)).toEqual({
+		workCases: 1,
+		workPairs: 2,
+		safetyPairs: 1,
+		baselineTokens: 300,
+		candidateTokens: 299,
+		sampleVerdict: "fewer total tokens, all candidate checks passed, no extra corrections",
+	});
+	const evidence = autoLearnSkillOutcomeEvidence({
+		agentDir: agent,
+		cwd,
+		model: input.model,
+		thinkingLevel: input.thinkingLevel,
+	});
+	expect(evidence).toContain("Token totals include safety pairs");
+	expect(evidence).toContain("fewer total tokens");
+	expect(evidence).not.toContain("improved");
 });
 
 it("holds untested safety, a safety-only comparison, and unresolved failures", () => {

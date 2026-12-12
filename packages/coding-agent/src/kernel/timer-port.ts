@@ -33,6 +33,11 @@ export const SYSTEM_TIMER_PORT: TimerPort = {
 	clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
+/** Synchronous file retries block the thread, so callers bound the total delay through their retry schedule. */
+export function blockingSleepMs(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 /** Longest single wait of an {@link alarmAt} alarm: a third of the shortest start window a routine slot can have. */
 export const WALL_ALARM_RECHECK_MS = 20_000;
 
@@ -117,4 +122,27 @@ export function repeatEvery(
 			timers.clearTimeout(handle);
 		},
 	};
+}
+
+/**
+ * Resolves true once `run` has ended, false when `ms` pass first. A run that ENDED IN FAILURE has still ended: its failure belongs to
+ * the caller that started it, and the closing sequence only needs to know the run is over (rejecting here would skip the rest of the
+ * ordered shutdown). The default wait keeps the process alive. A supplied watchdog uses its own clock and lifetime.
+ */
+export async function runSettlesWithin(run: Promise<unknown>, ms: number, watchdog?: TimerPort): Promise<boolean> {
+	const timers = watchdog ?? SYSTEM_TIMER_PORT;
+	let timer: unknown;
+	try {
+		return await Promise.race([
+			run.then(
+				() => true,
+				() => true,
+			),
+			new Promise<boolean>((resolve) => {
+				timer = timers.setTimeout(() => resolve(false), ms, watchdog ? undefined : { keepAlive: true });
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) timers.clearTimeout(timer);
+	}
 }

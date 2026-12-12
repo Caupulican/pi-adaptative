@@ -1,6 +1,7 @@
 import { accessSync, constants, mkdirSync, statSync } from "node:fs";
 import { getAgentDir } from "../config.ts";
 import { assertExecutionAbsolutePath } from "../kernel/utils/paths.ts";
+import { isOfflineModeEnabled } from "../utils/managed-tool-policy.ts";
 import { ensureTool, getToolPath } from "../utils/tools-manager.ts";
 import { cacheFile, runtimesDir } from "./agent-paths.ts";
 import { execCommand } from "./exec.ts";
@@ -82,10 +83,6 @@ export interface PythonRuntimeEnsureOptions {
 export interface PythonRuntimeManager {
 	ensure(options?: PythonRuntimeEnsureOptions): Promise<PythonRuntimeOutcome>;
 	getLastOutcome(): PythonRuntimeOutcome | undefined;
-}
-
-function isTruthyEnvFlag(value: string | undefined): boolean {
-	return value === "1" || value?.toLowerCase() === "true";
 }
 
 function boundedDiagnostic(value: string): string {
@@ -314,7 +311,7 @@ const realPythonRuntimeDependencies: PythonRuntimeDependencies = {
 	ensureUv: (silent) => ensureTool("uv", silent),
 	findUv: () => getToolPath("uv", { installedOnly: true }) ?? undefined,
 	findInstalledPython: (assertCurrent) => installedPythonCandidates(getAgentDir(), assertCurrent),
-	isOffline: () => isTruthyEnvFlag(process.env.PI_OFFLINE),
+	isOffline: isOfflineModeEnabled,
 	makeDirectory: (path) => mkdirSync(path, { recursive: true, mode: 0o700 }),
 	inspectInterpreter: inspectPythonInterpreter,
 	run: async (command, args, cwd, options) => {

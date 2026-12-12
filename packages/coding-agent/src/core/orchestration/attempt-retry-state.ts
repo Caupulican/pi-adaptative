@@ -5,26 +5,15 @@
  * counts one reset wait, which does not spend the attempt ceiling (`delegation/worker-retry-policy.ts`).
  */
 
-import { MAX_DATE_EPOCH_MS, number, string } from "./codec-primitives.ts";
+import { isoDate, number, positiveSafeInteger } from "./codec-primitives.ts";
 import type { AttemptRetryState } from "./contracts.ts";
 import { exactRecord } from "./task-runtime-projection.ts";
 import { DurableTaskRuntimeError } from "./task-runtime-state.ts";
 
 export function retryStateFromValue(raw: unknown, label: string): AttemptRetryState {
 	const value = exactRecord(raw, label, ["retriesUsed", "notBefore", "resetWaits"]);
-	const retriesUsed = number(value.retriesUsed, `${label}.retriesUsed`);
-	if (!Number.isSafeInteger(retriesUsed) || retriesUsed < 1) {
-		throw new DurableTaskRuntimeError(`${label}.retriesUsed must be a positive safe integer.`);
-	}
-	const notBefore = string(value.notBefore, `${label}.notBefore`);
-	const notBeforeMs = Date.parse(notBefore);
-	if (
-		!Number.isFinite(notBeforeMs) ||
-		Math.abs(notBeforeMs) > MAX_DATE_EPOCH_MS ||
-		new Date(notBeforeMs).toISOString() !== notBefore
-	) {
-		throw new DurableTaskRuntimeError(`${label}.notBefore is invalid.`);
-	}
+	const retriesUsed = positiveSafeInteger(value.retriesUsed, `${label}.retriesUsed`);
+	const notBefore = isoDate(value.notBefore, `${label}.notBefore`);
 	if (value.resetWaits === undefined) return { retriesUsed, notBefore };
 	const resetWaits = number(value.resetWaits, `${label}.resetWaits`);
 	if (!Number.isSafeInteger(resetWaits) || resetWaits < 1 || resetWaits > retriesUsed) {

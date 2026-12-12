@@ -5,9 +5,9 @@ const TIMEOUT_MESSAGE = "Device flow timed out";
 const SLOW_DOWN_TIMEOUT_MESSAGE =
 	"Device flow timed out after the authorization server asked to slow down. Start sign-in again.";
 const MINIMUM_INTERVAL_MS = 1000;
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
 // RFC 8628 section 3.2: if the authorization server omits `interval`, the client must use 5 seconds.
-const DEFAULT_POLL_INTERVAL_SECONDS = 5;
+export const DEFAULT_POLL_INTERVAL_SECONDS = 5;
+export const DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 // RFC 8628 section 3.5: `slow_down` means the polling interval must increase by 5 seconds.
 const SLOW_DOWN_INTERVAL_INCREMENT_MS = 5000;
 
@@ -47,8 +47,7 @@ export async function pollOAuthDeviceCodeFlow<T>(options: OAuthDeviceCodePollOpt
 		const now = performance.now();
 		if (!(now < deadline)) break;
 		if (now < nextPoll) {
-			// Oversized timer delays wrap to 1 ms in Node. Wake in chunks and recheck elapsed time.
-			const delay = Math.min(MAX_TIMER_DELAY_MS, Math.ceil(Math.min(nextPoll, deadline) - now));
+			const delay = Math.ceil(Math.min(nextPoll, deadline) - now);
 			await sleepWithAbortError(delay, options.signal, () => new Error(CANCEL_MESSAGE));
 			continue;
 		}

@@ -12,9 +12,9 @@ import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AuthCredential } from "./auth-storage.ts";
 import { accountWindowsFor } from "./fleet/capacity/account-window.ts";
 import { constrainStreamIdleToHttpTimeout } from "./http-dispatcher.ts";
-import { formatModelRouterModel } from "./model-router-controller.ts";
 import type { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { isLocalExecutionModel } from "./models/model-endpoint.ts";
+import { formatModelRef } from "./models/model-identity.ts";
 import {
 	DEFAULT_ADAPTIVE_STREAM_IDLE_CEILING_MS,
 	estimateContextPromptTokens,
@@ -256,7 +256,7 @@ export function buildSessionStreamFn(input: SessionStreamChainInput): StreamFn {
 		let profile = profiledByLane.get(lane);
 		if (!profile) {
 			profile = withModelPerfProfile(credentialed, {
-				modelKey: (target) => perfAttributionKey(formatModelRouterModel(target), lane),
+				modelKey: (target) => perfAttributionKey(formatModelRef(target), lane),
 				recordSample: (modelKey, sample) => {
 					modelAdaptationStore.recordPerfSample(modelKey, sample);
 				},
@@ -276,7 +276,7 @@ export function buildSessionStreamFn(input: SessionStreamChainInput): StreamFn {
 		};
 		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
 		const httpBounded = constrainStreamIdleToHttpTimeout(configured, httpIdleTimeoutMs);
-		const modelKey = formatModelRouterModel(model);
+		const modelKey = formatModelRef(model);
 		const lane = currentProviderLane();
 		// A worker request reads its own lane's profile once it has one, else the model's.
 		const profile =

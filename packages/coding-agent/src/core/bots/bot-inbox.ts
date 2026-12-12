@@ -35,7 +35,7 @@ import {
 	parseTurnOriginRecord,
 	type TurnOriginRecord,
 } from "../../kernel/turn-origin-stamp.ts";
-import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../../kernel/utils/value-guards.ts";
 import { botInboxDir } from "../agent-paths.ts";
 import { isOwnerChannelName } from "../channels/channel-policy.ts";
 import { type FleetStopScope, WHOLE_FLEET_STOP_SCOPE } from "../delegation/worker-fleet-stop.ts";
@@ -98,8 +98,7 @@ function validPhoneCommand(value: unknown): value is BotPhoneCommand {
 		typeof value.channel === "string" &&
 		isOwnerChannelName(value.channel) &&
 		(value.action === "stop" || value.action === "steer") &&
-		typeof value.command === "string" &&
-		/^[a-f0-9]{64}$/.test(value.command)
+		isSha256Hex(value.command)
 	);
 }
 

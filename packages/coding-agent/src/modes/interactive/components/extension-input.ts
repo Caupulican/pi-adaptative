@@ -5,9 +5,9 @@
 import { Container, type Focusable, getKeybindings, Input, Spacer, Text, type TUI } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { keyHint } from "../../../presentation/keybinding-hints.ts";
-import { theme } from "../../../presentation/theme-model.ts";
-import { CountdownTimer } from "./countdown-timer.ts";
+import type { CountdownTimer } from "./countdown-timer.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import { mountSelectorHeading } from "./selector-list.ts";
 
 export interface ExtensionInputOptions {
 	tui?: TUI;
@@ -19,9 +19,7 @@ export class ExtensionInputComponent extends Container implements Focusable {
 	private input: Input;
 	private onSubmitCallback: (value: string) => void;
 	private onCancelCallback: () => void;
-	private titleText: Text;
-	private baseTitle: string;
-	private countdown: CountdownTimer | undefined;
+	private readonly countdown: CountdownTimer | undefined;
 
 	// Focusable implementation - propagate to input for IME cursor positioning
 	private _focused = false;
@@ -44,27 +42,7 @@ export class ExtensionInputComponent extends Container implements Focusable {
 
 		this.onSubmitCallback = onSubmit;
 		this.onCancelCallback = onCancel;
-		this.baseTitle = title;
-
-		this.addChild(new DynamicBorder());
-		this.addChild(new Spacer(1));
-
-		this.titleText = new Text(theme.fg("accent", title), 1, 0);
-		this.addChild(this.titleText);
-		this.addChild(new Spacer(1));
-		if (opts?.sensitive) {
-			this.addChild(new Text(theme.fg("muted", interfaceText().selectors.extension.hiddenInput), 1, 0));
-			this.addChild(new Spacer(1));
-		}
-
-		if (opts?.timeout && opts.timeout > 0 && opts.tui) {
-			this.countdown = new CountdownTimer(
-				opts.timeout,
-				opts.tui,
-				(s) => this.titleText.setText(theme.fg("accent", `${this.baseTitle} (${s}s)`)),
-				() => this.onCancelCallback(),
-			);
-		}
+		this.countdown = mountSelectorHeading(this, "input", title, () => this.onCancelCallback(), opts);
 
 		this.input = new Input({ sensitive: opts?.sensitive });
 		this.addChild(this.input);

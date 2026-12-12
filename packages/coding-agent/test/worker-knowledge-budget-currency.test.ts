@@ -1,14 +1,24 @@
 import type { Api, Model } from "@caupulican/pi-ai";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { appendWorkerKnowledgeContext } from "../src/core/delegation/worker-knowledge-context.ts";
 import { WorkerProviderTurnProtocol } from "../src/core/delegation/worker-provider-turn-protocol.ts";
 import {
 	boundedByRunBudget,
 	WorkerTreeBudgetCoordinator,
 } from "../src/core/delegation/worker-tree-budget-coordinator.ts";
-import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts";
+import {
+	attemptUsageFromGatewayUsage,
+	EMPTY_ATTEMPT_USAGE,
+	usageDeltaFromProviderUsage,
+	validateAttemptUsageSnapshot,
+} from "../src/core/orchestration/attempt-usage.ts";
+import {
+	beginAttemptUsageGeneration,
+	recordAttemptGenerationUsage,
+} from "../src/core/orchestration/attempt-usage-generations.ts";
 import { CapabilityGateway, type SharedCapabilityBudget } from "../src/core/orchestration/capability-gateway.ts";
 import type { ExecutionGrant } from "../src/core/orchestration/contracts.ts";
+import { createEmptyUsage } from "../src/kernel/usage.ts";
 
 const model: Model<Api> = {
 	id: "worker-budget-fixture",
@@ -144,5 +154,89 @@ describe("worker knowledge context budget currency", () => {
 		const local = await standalone.reserveProviderBudget(400);
 		expect(standalone.remainingContextTokenBudget()).toBe(standalone.remainingTokenBudget());
 		local.release();
+	});
+});
+
+describe("gateway accounting", () => {
+	it("retains provider totals and distinguishes absent component costs from reported zero", () => {
+		const gate = new CapabilityGateway({ grant: grant("totals"), cwd: "/workspace", now: () => 1 });
+		gate.recordUsage({ inputTokens: 5, cacheReadTokens: 4, inputCostUsd: 0 });
+		const partial = gate.getUsage();
+		expect(partial.totalTokens).toBe(9);
+		expect(partial.inputCostUsd).toBe(0);
+		expect(partial).not.toHaveProperty("outputCostUsd");
+		partial.inputTokens = 100;
+		const provider = { ...createEmptyUsage(), input: 3, totalTokens: 1 };
+		gate.recordUsage(usageDeltaFromProviderUsage(provider));
+		expect(attemptUsageFromGatewayUsage(gate.getUsage())).toMatchObject({
+			inputTokens: 8,
+			totalTokens: 10,
+			inputCostUsd: 0,
+			outputCostUsd: 0,
+		});
+		const getter = vi.fn(() => 2);
+		Object.defineProperty(provider.cost, "total", { get: getter });
+		expect(() => usageDeltaFromProviderUsage(provider)).toThrow("cost.total must be a data field");
+		expect(getter).not.toHaveBeenCalled();
+	});
+
+	it("rejects malformed usage and cumulative overflow before charging or binding", () => {
+		const initialUsage = {
+			...EMPTY_ATTEMPT_USAGE,
+			inputTokens: Number.MAX_SAFE_INTEGER,
+			outputCostUsd: Number.MAX_VALUE,
+		};
+		const gate = new CapabilityGateway({ grant: grant("overflow"), cwd: "/workspace", now: () => 1, initialUsage });
+		const before = gate.getUsage();
+		initialUsage.inputTokens = 0;
+		expect(() => gate.recordUsage({ inputTokens: 1, costUsd: 2 })).toThrow("safe cumulative usage bounds");
+		expect(() => gate.recordUsage({ outputTokens: 1, outputCostUsd: Number.MAX_VALUE })).toThrow(
+			"safe cumulative usage bounds",
+		);
+		expect(() => gate.recordUsage({ cacheWriteCostUsd: Number.NaN })).toThrow("usage delta must contain");
+		expect(() => validateAttemptUsageSnapshot({ ...EMPTY_ATTEMPT_USAGE, costUsd: null })).toThrow("costUsd");
+		expect(gate.getUsage()).toStrictEqual(before);
+		const identity = { leaseId: "registered", fencingToken: 1 };
+		const baseline = EMPTY_ATTEMPT_USAGE;
+		gate.bindUsageAccounting({
+			identity,
+			baseline,
+			read: () => beginAttemptUsageGeneration(undefined, identity, baseline),
+			record: vi.fn(),
+		});
+		expect(gate.getUsage().inputTokens).toBe(0);
+	});
+
+	it("freezes rebound time and records only local charges after a foreign correction", () => {
+		let now = 100;
+		const gate = new CapabilityGateway({ grant: grant("resume"), cwd: "/workspace", now: () => now });
+		now = 200;
+		expect(gate.getUsage().wallClockMs).toBe(100);
+		const first = { leaseId: "first", fencingToken: 1 };
+		const identity = { leaseId: "second", fencingToken: 2 };
+		const baseline = { ...EMPTY_ATTEMPT_USAGE, activeWallClockMs: 5 };
+		const previous = beginAttemptUsageGeneration(undefined, first, baseline);
+		const registered = beginAttemptUsageGeneration(previous, identity);
+		const corrected = recordAttemptGenerationUsage(registered, first, {
+			...baseline,
+			inputTokens: 11,
+			totalTokens: 11,
+		});
+		const port = { identity, baseline, read: () => corrected, record: vi.fn() };
+		gate.bindUsageAccounting(port);
+		expect(() => gate.bindUsageAccounting(port)).toThrow("already bound");
+		now = 220;
+		expect(gate.getUsage().wallClockMs).toBe(25);
+		now = 210;
+		gate.stopUsageClock();
+		now = 500;
+		gate.recordUsage({ outputTokens: 4, costUsd: 0.25 });
+		expect(port.record).not.toHaveBeenCalled();
+		expect(gate.getUsage()).toMatchObject({ wallClockMs: 25, totalTokens: 15 });
+		gate.flushUsage();
+		expect(port.record).toHaveBeenCalledWith(
+			{ ...baseline, activeWallClockMs: 25, outputTokens: 4, totalTokens: 4, costUsd: 0.25 },
+			{ final: true },
+		);
 	});
 });

@@ -28,7 +28,7 @@ import type { SessionSemanticPlaneController } from "./session-semantic-plane-co
 import type { SessionCapabilities } from "./session-standing.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import type { NestedCallAdmitter } from "./tools/nested-tool-call.ts";
-import type { WorktreeSyncEnginePorts } from "./worktree-sync/runtime.ts";
+import type { WorktreeSyncEngineDeps } from "./worktree-sync/git-engine.ts";
 
 /** The parent execution context serves worker execution; the other members serve the remaining lanes and routines. */
 export interface BackgroundLaneControllerDeps
@@ -68,8 +68,7 @@ export interface BackgroundLaneControllerDeps
 	getSessionManager(): SessionManager;
 	/** The full settings manager: this coordinator hands it to every lane, each of which reads only its own port. */
 	getSettingsManager(): SettingsManager;
-	/** Host-supplied worktree-sync engine ports, forwarded into every engine-deps build. */
-	getWorktreeSyncEnginePorts(): WorktreeSyncEnginePorts | undefined;
+	getWorktreeSyncEngineDeps(cwd: string): WorktreeSyncEngineDeps;
 	/** True iff the active surface can terminalize a goal through `goal` or `update_goal`.
 	 * Explicit tool/profile exclusion and the worker-role ceiling still disable continuation. */
 	isGoalToolActive(): boolean;
@@ -122,6 +121,7 @@ export interface BackgroundLaneControllerDeps
 	>;
 	/** The session's confinement: with its tools and envelope, the ceiling it holds its workers to (`worker-parent-ceiling.ts`). */
 	getSessionConfinement(): SessionConfinement;
+	onBackgroundActivity?(): void;
 	getToolInvocationKey(callId: string, toolName: string): string;
 	/** The session gate's admission of a sub-call of an admitted call: a routine save admits its watch's check through it. */
 	admitNestedToolCall: NestedCallAdmitter;

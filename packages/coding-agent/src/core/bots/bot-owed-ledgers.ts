@@ -6,7 +6,6 @@
  */
 
 import { existsSync, statSync } from "node:fs";
-import { ParentInputIndex } from "../../kernel/session/parent-input-ledger.ts";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { type WorkerWorkFacts, workerWorkFacts } from "../delegation/worker-owed-work.ts";
@@ -23,20 +22,6 @@ import { botSessionInstance } from "./bot-charge-mark.ts";
 import { botHomeOf } from "./bot-home.ts";
 import { fileIdentity } from "./bot-home-records.ts";
 import { readSessionSnapshot } from "./bot-remote-view.ts";
-
-/**
- * The delivery ids of the wakes the session file holds accepted and never ran: the store counts a fired watch's result
- * delivered once the session saved it, and a turn refused at its start (an outdated compile, an unusable model) leaves it
- * pending in the file, where only the session's own recovery, when it opens, runs it. Reads the whole file.
- */
-export function unrunWakes(file: string, agentDir: string): readonly string[] {
-	return readSessionSnapshot(file, agentDir, (view) => {
-		// The session's own reading of its branch (`getPendingParentInputs`), on a view that opens nothing for writing.
-		const index = new ParentInputIndex();
-		for (const entry of view.getBranch()) index.apply(entry, (id) => view.getEntry(id));
-		return index.pendingInputs("turn").map((input) => input.metadata.deliveryId);
-	});
-}
 
 /** The orchestration home bot `agentId`'s session `sessionId` keeps its workers in (`botSessionStorageRoots`). */
 export function botSessionHome(agentDir: string, agentId: string, sessionId: string): OrchestrationHome {
@@ -229,9 +214,8 @@ function committedNothingAfter(store: OrchestrationEventStore, ordinal: number):
 }
 
 /**
- * What the host knows of the wakes each bot's session file holds unrun (see {@link unrunWakes}): the ids it read, read
- * again only once the file's size or modification time changed, so an idle bot's whole transcript is not parsed at every
- * attach and host change (the ids alone are kept, one record per bot).
+ * A watch counts a saved wake as delivered even if its turn was refused. Cache the ids recovery still owes
+ * until the file changes so each host sweep need not parse the whole transcript.
  */
 export class UnrunWakeLedger {
 	private readonly reads = new Map<string, { file: string; size: number; mtimeMs: number; ids: string }>();
@@ -242,7 +226,12 @@ export class UnrunWakeLedger {
 		const { size, mtimeMs } = statSync(file);
 		const known = this.reads.get(agentId);
 		if (known?.file === file && known.size === size && known.mtimeMs === mtimeMs) return known.ids;
-		const ids = unrunWakes(file, agentDir).join(" ");
+		const ids = readSessionSnapshot(file, agentDir, (view) =>
+			view
+				.getPendingParentInputs("turn")
+				.map((input) => input.metadata.deliveryId)
+				.join(" "),
+		);
 		this.reads.set(agentId, { file, size, mtimeMs, ids });
 		return ids;
 	}

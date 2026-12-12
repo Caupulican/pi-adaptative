@@ -1,5 +1,5 @@
 /** Copies confined data while projecting annotated strings back to their scalar value. */
-import { assertAllowedPropertyKey, createNullObject, isVMClosure, isVMHostFn } from "./builtins-methods.ts";
+import { assertAllowedPropertyKey, createNullObject, isCallable } from "./builtins-methods.ts";
 import { CodeModeLimitError, CodeModeRuntimeError, MAX_ALLOCATIONS } from "./limits.ts";
 import { safeRegExp } from "./native-bounds.ts";
 import { scriptScalar } from "./tool-result-value.ts";
@@ -10,7 +10,7 @@ export function clonePlainData(input: unknown, charge: (count: number) => void):
 		if (depth > 128) throw new CodeModeLimitError("Data clone depth exceeded");
 		charge(1);
 		const value = scriptScalar(input);
-		if (typeof value === "function" || typeof value === "symbol" || isVMClosure(value) || isVMHostFn(value))
+		if (typeof value === "symbol" || isCallable(value))
 			throw new CodeModeRuntimeError("Functions and symbols cannot be cloned as tool data");
 		if (value === null || typeof value !== "object") return value;
 		if (seen.has(value)) return seen.get(value);

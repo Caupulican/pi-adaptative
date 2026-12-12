@@ -3,7 +3,7 @@
  * `outbox-machine.ts` so the checked model and runtime choreography share one transition table.
  */
 
-import { defineModel, type ModelAction, type ModelSpec } from "./machine-model.ts";
+import { defineModel, type ModelAction, replaceModelStep, withoutModelSteps } from "./machine-model.ts";
 import { type OutboxState, stepOutboxState } from "./outbox-machine.ts";
 
 interface OutboxModelState {
@@ -22,7 +22,6 @@ interface OutboxModelState {
 }
 
 type Step = ModelAction<OutboxModelState>;
-type Spec = ModelSpec<OutboxModelState>;
 
 function enterClaimed(
 	state: OutboxModelState,
@@ -135,13 +134,6 @@ const actions: Step[] = [
 	crashReconcileStep,
 ];
 
-function replaceStep(spec: Spec, stepName: string, patch: Partial<Pick<Step, "guard" | "apply">>): Spec {
-	return {
-		...spec,
-		actions: spec.actions.map((step) => (step.name === stepName ? { ...step, ...patch } : step)),
-	};
-}
-
 export const OUTBOX_CASCADES: Readonly<Record<string, readonly string[]>> = {
 	releaseOnUnknown: [
 		"no automatic duplicate effect after an unverified unknown outcome",
@@ -207,8 +199,8 @@ export const outboxIdempotencyModel = defineModel<OutboxModelState>({
 		{ path: "kernel/outbox.ts", symbols: ["claimThenEffect", "OutboxClaim"] },
 	],
 	variants: {
-		releaseOnUnknown: (spec: Spec) =>
-			replaceStep(spec, failUnknownStep.name, {
+		releaseOnUnknown: (spec) =>
+			replaceModelStep(spec, failUnknownStep.name, {
 				apply: (s) => ({
 					...s,
 					durable: "pending",
@@ -217,25 +209,21 @@ export const outboxIdempotencyModel = defineModel<OutboxModelState>({
 					ambiguousRelease: true,
 				}),
 			}),
-		autoRetryUnknown: (spec: Spec) =>
-			replaceStep(spec, claimStep.name, {
+		autoRetryUnknown: (spec) =>
+			replaceModelStep(spec, claimStep.name, {
 				guard: (s) => (s.durable === "pending" || s.durable === "unknown") && !s.inFlight,
 				apply: (s) => enterClaimed(s, { duplicateSend: s.duplicateSend || s.effectMayHaveHappened }),
 			}),
-		resetSettled: (spec: Spec) =>
-			replaceStep(spec, claimStep.name, {
+		resetSettled: (spec) =>
+			replaceModelStep(spec, claimStep.name, {
 				guard: (s) => (s.durable === "pending" || s.durable === "settled") && !s.inFlight,
 				apply: (s) => enterClaimed(s, { settledViolated: s.settledViolated || s.durable === "settled" }),
 			}),
-		loopOnUnsentWithoutSettle: (spec: Spec) =>
-			replaceStep(
-				{ ...spec, actions: spec.actions.filter((step) => step.name !== effectOkStep.name) },
-				failUnsentStep.name,
-				{
-					guard: (s) => s.durable === "claimed" && s.inFlight,
-					apply: (s) => applyEffectFailure(s, "unsent", true),
-				},
-			),
+		loopOnUnsentWithoutSettle: (spec) =>
+			replaceModelStep(withoutModelSteps(spec, effectOkStep.name), failUnsentStep.name, {
+				guard: (s) => s.durable === "claimed" && s.inFlight,
+				apply: (s) => applyEffectFailure(s, "unsent", true),
+			}),
 	},
 	machine: { states: (s) => s.durable, events: actions.map((step) => step.name) },
 });

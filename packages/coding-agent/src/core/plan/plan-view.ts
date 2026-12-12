@@ -94,9 +94,24 @@ export function planNodeOutcome(
 	return planStepSettledOutcome(projection, plan.nodes[nodeId]);
 }
 
+/** A join or worker settlement becomes available to the plan only while the step is unheld. */
+export function isPlanNodeSettled(plan: PlanRuntimeState, nodeId: string): boolean {
+	const runtime = plan.nodes[nodeId];
+	return runtime !== undefined && !runtime.held && (runtime.join !== undefined || runtime.settled !== undefined);
+}
+
+/** Held results remain visible in the plan view but cannot feed a dependent step or a join. */
+export function planInputOutcome(
+	projection: PlanProjection,
+	plan: PlanRuntimeState,
+	nodeId: string,
+): Outcome | undefined {
+	return isPlanNodeSettled(plan, nodeId) ? planNodeOutcome(projection, plan, nodeId) : undefined;
+}
+
 /** A node is accepted when the outcome that settles it asks for no further action. */
 export function isPlanNodeAccepted(projection: PlanProjection, plan: PlanRuntimeState, node: PlanNodeSpec): boolean {
-	return acceptedPlanOutcome(plan, node, planNodeOutcome(projection, plan, node.id));
+	return acceptedPlanOutcome(plan, node, planInputOutcome(projection, plan, node.id));
 }
 
 function acceptedPlanOutcome(plan: PlanRuntimeState, node: PlanNodeSpec, outcome: Outcome | undefined): boolean {
@@ -123,20 +138,10 @@ function nodeState(
 	const runtime = plan.nodes[node.id];
 	if (!runtime) return "superseded";
 	if (runtime.held) return "held";
-	if (runtime.join || runtime.settled) return "settled";
+	if (isPlanNodeSettled(plan, node.id)) return "settled";
 	if (plan.closed) return "cancelled";
 	if (runtime.release) return releasedState(projection, currentTaskOf(projection, runtime.release.taskId));
 	return planNodeReleasable(projection, plan, record, node) ? "ready" : "planned";
-}
-
-/** A node whose predecessor settled: a join reads every member's outcome, accepted or not, and decides itself. */
-function isPlanNodeSettled(plan: PlanRuntimeState, node: PlanNodeSpec): boolean {
-	const runtime = plan.nodes[node.id];
-	return (
-		runtime !== undefined &&
-		runtime.held === undefined &&
-		(runtime.settled !== undefined || runtime.join !== undefined)
-	);
 }
 
 /**
@@ -153,9 +158,7 @@ export function planNodeReleasable(
 	return planNodeEdges(node).every((edge) => {
 		const predecessor = byId.get(edge);
 		if (!predecessor) return false;
-		return node.kind === "work"
-			? isPlanNodeAccepted(projection, plan, predecessor)
-			: isPlanNodeSettled(plan, predecessor);
+		return node.kind === "work" ? isPlanNodeAccepted(projection, plan, predecessor) : isPlanNodeSettled(plan, edge);
 	});
 }
 

@@ -1,10 +1,11 @@
-import { createHash } from "node:crypto";
 import {
 	assertExecutionAbsolutePath,
 	type ExecutionPathFlavor,
 	executionPathApi,
+	pathContains,
 	resolveExecutionPath,
 } from "../../kernel/utils/paths.ts";
+import { sha256Base64Url } from "../../kernel/utils/sha256.ts";
 import {
 	isChangeDirectoryInvocation,
 	parseShellCommandSequence,
@@ -74,61 +75,58 @@ function verificationArguments(invocation: string[]): string[] {
 	return parsed.args;
 }
 
-function isTestInvocation(invocation: string[]): boolean {
-	const args = verificationArguments(invocation);
-	if (args.length === 0) return false;
+/** Test recognition also selects the evidence parser. Opaque wrappers retain command evidence. */
+function testRunner(args: string[]): VerificationRunner | undefined {
+	if (args.length === 0) return undefined;
 	const executable = executableStem(args[0]);
-	if (executable === "test" || executable === "[") return false;
-	if (isNamedTestScript(args[0])) return true;
-	if (DIRECT_TEST_RUNNERS.has(executable)) return true;
+	if (executable === "test" || executable === "[") return undefined;
+	if (isNamedTestScript(args[0])) return "command";
+	if (DIRECT_TEST_RUNNERS.has(executable)) return executable === "vitest" ? "vitest" : "command";
 
 	if (executable === "node") {
-		if (args.slice(1).some((token) => token === "--test" || token.startsWith("--test="))) return true;
-		return isRunnerToken(firstNonOption(args, 1)) || isNamedTestScript(firstNonOption(args, 1) ?? "");
+		if (args.slice(1).some((token) => token === "--test" || token.startsWith("--test="))) return "node-test";
+		const script = firstNonOption(args, 1) ?? "";
+		if (!isRunnerToken(script) && !isNamedTestScript(script)) return undefined;
+		return /(?:^|[\\/])node_modules[\\/]vitest[\\/]/u.test(script) ? "vitest" : "command";
 	}
 	if (executable === "python" || executable === "python3" || executable === "py") {
 		const moduleIndex = args.indexOf("-m");
-		if (moduleIndex !== -1 && isRunnerToken(args[moduleIndex + 1])) return true;
-		return isNamedTestScript(firstNonOption(args, 1) ?? "");
+		if (moduleIndex !== -1 && isRunnerToken(args[moduleIndex + 1])) return "command";
+		return isNamedTestScript(firstNonOption(args, 1) ?? "") ? "command" : undefined;
 	}
 	if (executable === "npx" || executable === "pnpx" || executable === "bunx") {
-		return isRunnerToken(firstNonOption(args, 1));
+		const runner = firstNonOption(args, 1);
+		if (!isRunnerToken(runner)) return undefined;
+		return executableStem(runner ?? "") === "vitest" ? "vitest" : "command";
 	}
-	if (executable === "npm") {
-		const action = args[1]?.toLowerCase();
-		if (action === "test" || action === "t" || action === "tst") return true;
-		if (action === "run" || action === "run-script") {
-			return isTestScriptName(args[2]);
-		}
-		if (action === "exec") return isRunnerToken(firstNonOption(args, 2));
-		return false;
+	const action = args[1]?.toLowerCase();
+	const npm = executable === "npm";
+	if (npm || executable === "pnpm" || executable === "yarn" || executable === "bun") {
+		if (action === "test" || (npm && (action === "t" || action === "tst"))) return "command";
+		if (action === "run" || (npm && action === "run-script"))
+			return isTestScriptName(args[2]) ? "command" : undefined;
+		const indirect = action === "exec" || (!npm && action === "dlx");
+		if (npm && !indirect) return undefined;
+		const runner = indirect ? firstNonOption(args, 2) : args[1];
+		if (!isRunnerToken(indirect ? runner : action)) return undefined;
+		// Recognize wrapper actions case-insensitively but grant Vitest evidence only to the literal command.
+		return runner === "vitest" && (!indirect || args[1] === action) ? "vitest" : "command";
 	}
-	if (executable === "pnpm" || executable === "yarn" || executable === "bun") {
-		const action = args[1]?.toLowerCase();
-		if (action === "test") return true;
-		if (action === "run") return isTestScriptName(args[2]);
-		if (action === "exec" || action === "dlx") return isRunnerToken(firstNonOption(args, 2));
-		if (isRunnerToken(action)) return true;
-		return false;
-	}
-	if (executable === "deno") return args[1]?.toLowerCase() === "test";
 	if (executable === "uv" || executable === "poetry" || executable === "pipenv") {
-		return args[1]?.toLowerCase() === "run" && isRunnerToken(firstNonOption(args, 2));
+		return action === "run" && isRunnerToken(firstNonOption(args, 2)) ? "command" : undefined;
 	}
-	if (executable === "make" || executable === "just") return isTestScriptName(args[1]);
-	if (executable === "cargo" || executable === "go" || executable === "dotnet") {
-		return args[1]?.toLowerCase() === "test" || (executable === "dotnet" && args[1]?.toLowerCase() === "vstest");
+	if (executable === "make" || executable === "just") return isTestScriptName(args[1]) ? "command" : undefined;
+	if (executable === "deno" || executable === "cargo" || executable === "go" || executable === "dotnet") {
+		return action === "test" || (executable === "dotnet" && action === "vstest") ? "command" : undefined;
 	}
 	if (executable === "mvn" || executable === "mvnw" || executable === "gradle" || executable === "gradlew") {
-		return args.slice(1).some((token) => token.toLowerCase() === "test");
+		return args.slice(1).some((token) => token.toLowerCase() === "test") ? "command" : undefined;
 	}
-	return false;
+	return undefined;
 }
 
 /** Static verification has command-exit evidence; it never certifies executed tests. */
-function isVerificationInvocation(invocation: string[]): boolean {
-	if (isTestInvocation(invocation)) return true;
-	const args = verificationArguments(invocation);
+function isStaticVerification(args: string[]): boolean {
 	// Information, configuration generation and dry-run modes supply no compile/lint/build evidence.
 	if (
 		args
@@ -182,7 +180,7 @@ function commandArguments(command: string): string[] | undefined {
 /** Conservatively identifies commands whose stdout is owned by a test runner. */
 export function isProjectableTestCommand(command: string): boolean {
 	const args = commandArguments(command);
-	return args !== undefined && isTestInvocation(args);
+	return args !== undefined && testRunner(verificationArguments(args)) !== undefined;
 }
 
 export interface ShellVerificationCommand {
@@ -219,8 +217,7 @@ function isTeeInvocation(args: string[]): boolean {
 	return executableStem(args[0] ?? "") === "tee";
 }
 
-function isWhitespaceCheck(invocation: string[]): boolean {
-	const args = verificationArguments(invocation);
+function isWhitespaceCheck(args: string[]): boolean {
 	if (executableStem(args[0] ?? "") !== "git" || args[1] !== "diff") return false;
 	const operands = args.slice(2);
 	if (!operands.includes("--check")) return false;
@@ -232,40 +229,45 @@ function isWhitespaceCheck(invocation: string[]): boolean {
 	);
 }
 
-function hasOnlyVerificationStages(sequence: ShellCommandSequence): boolean {
+function verificationRunners(sequence: ShellCommandSequence, staticOnly = false): VerificationRunner[] | undefined {
 	let index = 0;
 	if (isChangeDirectoryInvocation(sequence.invocations[index] ?? [])) {
-		if (sequence.connectors[index] !== "&&") return false;
+		if (sequence.connectors[index] !== "&&") return undefined;
 		index++;
 	}
 
 	let hasPipefail = false;
 	if (isPipefailSetup(sequence.invocations[index] ?? [])) {
 		const connector = sequence.connectors[index];
-		if (connector !== ";" && connector !== "&&") return false;
+		if (connector !== ";" && connector !== "&&") return undefined;
 		hasPipefail = true;
 		index++;
 	}
 
 	// A supplemental whitespace check can share a run but cannot certify a static suite on its own.
-	let hasVerification = false;
+	const runners: VerificationRunner[] = [];
 	for (; ; index++) {
-		const invocation = sequence.invocations[index] ?? [];
-		if (isVerificationInvocation(invocation)) hasVerification = true;
-		else if (!isWhitespaceCheck(invocation)) return false;
+		const args = verificationArguments(sequence.invocations[index] ?? []);
+		const runner = testRunner(args);
+		if (runner) {
+			if (staticOnly) return undefined;
+			runners.push(runner);
+		} else if (isStaticVerification(args)) runners.push("command");
+		else if (!isWhitespaceCheck(args)) return undefined;
 		const connector = sequence.connectors[index];
-		if (connector === undefined) return hasVerification;
+		if (connector === undefined) break;
 		if (connector === "&&") continue;
 		if (connector === "|" && hasPipefail && isTeeInvocation(sequence.invocations[index + 1] ?? [])) {
 			const teeIndex = index + 1;
 			const afterTee = sequence.connectors[teeIndex];
-			if (afterTee === undefined) return hasVerification;
-			if (afterTee !== "&&") return false;
+			if (afterTee === undefined) break;
+			if (afterTee !== "&&") return undefined;
 			index = teeIndex;
 			continue;
 		}
-		return false;
+		return undefined;
 	}
+	return runners.length ? runners : undefined;
 }
 
 /**
@@ -278,12 +280,9 @@ export function classifyShellVerificationCommand(
 	context: { cwd: string; workspaceRoot?: string; flavor: ExecutionPathFlavor; staticOnly?: boolean },
 ): ShellVerificationCommand | undefined {
 	const sequence = parseShellCommandSequence(command);
-	if (
-		!sequence ||
-		!hasOnlyVerificationStages(sequence) ||
-		(context.staticOnly && sequence.invocations.some(isTestInvocation))
-	)
-		return undefined;
+	if (!sequence) return undefined;
+	const runners = verificationRunners(sequence, context.staticOnly);
+	if (!runners) return undefined;
 	const { cwd: initialCwd, workspaceRoot, flavor } = context;
 	try {
 		assertExecutionAbsolutePath(initialCwd, flavor);
@@ -318,8 +317,7 @@ export function classifyShellVerificationCommand(
 			...stages,
 		};
 		if (workspaceRoot !== undefined && paths.isAbsolute(workspaceRoot)) {
-			const relative = paths.relative(workspaceRoot, executionCwd);
-			if (relative !== ".." && !relative.startsWith(`..${paths.sep}`) && !paths.isAbsolute(relative)) {
+			if (pathContains(workspaceRoot, executionCwd, paths)) {
 				// Environment values select package/configuration identity. Workspace containment
 				// cannot prove equivalent package roots, so preserve every assignment.
 				const repairInvocations = stages.invocations.map((invocation) => {
@@ -327,46 +325,23 @@ export function classifyShellVerificationCommand(
 					const retained = prefixes.filter((prefix) => prefix !== envExecutable);
 					return [...retained, ...args];
 				});
-				repairGroup = `shell-repair-${createHash("sha256")
-					.update(
-						JSON.stringify({
-							version: 1,
-							workspace: paths.normalize(workspaceRoot),
-							...stages,
-							invocations: repairInvocations,
-						}),
-					)
-					.digest("base64url")}`;
+				repairGroup = `shell-repair-${sha256Base64Url(
+					JSON.stringify({
+						version: 1,
+						workspace: paths.normalize(workspaceRoot),
+						...stages,
+						invocations: repairInvocations,
+					}),
+				)}`;
 			}
 		}
 	}
 	return {
 		kind: "test",
-		runners: sequence.invocations
-			.filter((args) => isVerificationInvocation(args))
-			.map((invocation): VerificationRunner => {
-				const args = verificationArguments(invocation);
-				const executable = executableStem(args[0] ?? "");
-				if (executable === "node" && args.slice(1).some((arg) => arg === "--test" || arg.startsWith("--test=")))
-					return "node-test";
-				if (executable === "vitest") return "vitest";
-				if (["npx", "pnpx", "bunx"].includes(executable))
-					return executableStem(firstNonOption(args, 1) ?? "") === "vitest" ? "vitest" : "command";
-				if (executable === "npm" && args[1] === "exec")
-					return firstNonOption(args, 2) === "vitest" ? "vitest" : "command";
-				if (["pnpm", "yarn", "bun"].includes(executable)) {
-					return (args[1] === "exec" || args[1] === "dlx" ? firstNonOption(args, 2) : args[1]) === "vitest"
-						? "vitest"
-						: "command";
-				}
-				return executable === "node" &&
-					/(?:^|[\\/])node_modules[\\/]vitest[\\/]/u.test(firstNonOption(args, 1) ?? "")
-					? "vitest"
-					: "command";
-			}),
+		runners,
 		cwd: executionCwd,
 		...(repairGroup !== undefined ? { repairGroup } : {}),
-		id: `shell-test-${createHash("sha256").update(JSON.stringify(identity)).digest("base64url")}`,
+		id: `shell-test-${sha256Base64Url(JSON.stringify(identity))}`,
 		display: displayCommand(sequence),
 	};
 }

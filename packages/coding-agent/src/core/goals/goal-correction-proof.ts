@@ -1,8 +1,10 @@
 /** Whole-outcome acceptance for an owner correction, independent of the bounded criteria ledger. */
-import { createHash } from "node:crypto";
+
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { ACCEPT_AT, noulProbability } from "../system-one/answer-acceptance.ts";
+import { evaluateGoalJudgment } from "./goal-judgment.ts";
 import { applyGoalEvent, type GoalState } from "./goal-state.ts";
 import type { RequirementCoveragePort } from "./requirement-coverage.ts";
 import {
@@ -46,9 +48,7 @@ export function correctedOutcomeProofKey(
 ): string | undefined {
 	const facts = correctionFacts(state, selectedIds);
 	if (!facts) return undefined;
-	return `correction-v1:${createHash("sha256")
-		.update(JSON.stringify([state.ownerCorrection, state.userGoal, facts]))
-		.digest("hex")}`;
+	return `correction-v1:${sha256Json([state.ownerCorrection, state.userGoal, facts])}`;
 }
 
 export function hasCurrentCorrectedOutcomeProof(state: GoalState): boolean {
@@ -108,9 +108,9 @@ export async function reviewCorrectedGoalOutcome(
 	const evidenceIds = selected.map((item) => item.id);
 	const proofKey = correctedOutcomeProofKey(state, evidenceIds);
 	if (!proofKey) return state;
-	signal?.throwIfAborted();
 	try {
-		const result = await engine.evaluate(
+		const result = await evaluateGoalJudgment(
+			engine,
 			{
 				schema_version: "2.0",
 				program_id: "S1-GOAL-CORRECTED-OUTCOME",
@@ -126,7 +126,7 @@ export async function reviewCorrectedGoalOutcome(
 			reviewState(),
 			{
 				consequence: "high",
-				signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+				signal,
 			},
 		);
 		signal?.throwIfAborted();

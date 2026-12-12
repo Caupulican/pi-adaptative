@@ -32,16 +32,16 @@ import type { ForegroundRecoveryController } from "./foreground-recovery-control
 import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { isMeteredSpend, type ModelBilling } from "./orchestration/risk-budget.ts";
 import type { OrdinaryWorkController } from "./ordinary-work-controller.ts";
-import { governingOrdinaryWorkOrigin, ordinaryWorkSnapshotOwner } from "./ordinary-work-late-answer.ts";
+import { governingOrdinaryWorkOrigin, ordinaryWorkOwnership } from "./ordinary-work-late-answer.ts";
 import { cancelScheduledOrdinaryWorkResume } from "./ordinary-work-resume.ts";
 import { awaitsLaunchedWork } from "./ordinary-work-wait.ts";
 import type { OwnerDecisionItem } from "./owner-decisions/owner-decision-queue.ts";
-import { isOwnerSpokenInputId } from "./owner-input-ledger.ts";
 import { awaitSessionMutation } from "./session-mutation-queue.ts";
 import {
 	entryTurnOrigin,
 	isDecisiveOrigin,
 	isRemoteOwnerOrigin,
+	matchesOwnerBatch,
 	ownerChannelTurnOrigin,
 	type RunAuthorizationScope,
 } from "./turn-origin.ts";
@@ -324,49 +324,12 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		return this.host.holdMeteredMoves(gate);
 	}
 
-	private enrolledOwnerOrigins(record: {
-		readonly openingEntryId: string;
-		readonly frontierEntryId: string;
-	}): TurnOriginRecord[] {
-		const branch = this.getSessionManager().getBranch();
-		const openIdx = branch.findIndex((entry) => entry.id === record.openingEntryId);
-		if (openIdx === -1) return [];
-		const frontierIdx = branch.findIndex((entry) => entry.id === record.frontierEntryId);
-		const endIdx = frontierIdx >= openIdx ? frontierIdx : branch.length - 1;
-		const origins: TurnOriginRecord[] = [];
-		for (let i = openIdx; i <= endIdx; i++) {
-			const entry = branch[i];
-			if (!entry) continue;
-			const enrolled =
-				i === openIdx ||
-				(entry.type === "message" &&
-					entry.message.role === "user" &&
-					entry.ownerInputId !== undefined &&
-					isOwnerSpokenInputId(entry.ownerInputId));
-			if (!enrolled) continue;
-			const origin = entryTurnOrigin(entry);
-			if (origin) origins.push(origin);
-		}
-		return origins;
-	}
-
-	private isEnrolledInRecord(
-		record: { readonly openingEntryId: string; readonly frontierEntryId: string },
-		ref: string,
-	): boolean {
-		return this.enrolledOwnerOrigins(record).some((origin) => origin.k === "owner-channel" && origin.ref === ref);
-	}
-
-	private hasOtherLiveEnrolledOwner(
-		record: { readonly openingEntryId: string; readonly frontierEntryId: string },
-		excludedRef: string,
-	): boolean {
-		for (const origin of this.enrolledOwnerOrigins(record)) {
+	private hasOtherLiveEnrolledOwner(origins: readonly TurnOriginRecord[], excludedRef: string): boolean {
+		for (const origin of origins) {
 			if (origin.k === "owner-typed") return true;
 			if (origin.k === "owner-channel" && origin.channel && origin.ref && origin.ref !== excludedRef) {
 				if (this.isBatchRevoked(origin.channel, origin.ref)) continue;
-				const kept = this.runs.get(origin.ref);
-				if (kept !== undefined && kept.authorityEnded !== true && answersLive(kept.live)) return true;
+				if (this.isOwnerChannelLive(origin)) return true;
 			}
 		}
 		return false;
@@ -378,15 +341,13 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 			? (this.host.ordinaryWork.current?.() ?? this.host.ordinaryWork.recoverableRecord?.())
 			: this.host.ordinaryWork.recoverableRecord?.();
 		if (!record) return;
-		const committed = ordinaryWorkSnapshotOwner(this.getSessionManager().getBranch(), record);
-		if (committed !== undefined) {
-			if (!isRemoteOwnerOrigin(committed) || committed.ref !== ref) return;
-		} else if (stop.ordinaryWork === "hold") {
-			if (!this.isEnrolledInRecord(record, ref) || this.hasOtherLiveEnrolledOwner(record, ref)) return;
-		} else {
-			const origin = this.governingOriginOf(record);
-			if (!isRemoteOwnerOrigin(origin) || origin?.ref !== ref) return;
-		}
+		const ownership = ordinaryWorkOwnership(this.getSessionManager().getBranch(), record);
+		if (!ownership) return;
+		if (!ownership.committed && stop.ordinaryWork === "hold") {
+			const enrolled = ownership.enrolled();
+			if (!enrolled.some((origin) => remoteRef(origin) === ref) || this.hasOtherLiveEnrolledOwner(enrolled, ref))
+				return;
+		} else if (remoteRef(ownership.governing) !== ref) return;
 		cancelScheduledOrdinaryWorkResume(this.host.ordinaryWork as OrdinaryWorkController, stop.reason);
 		this.host.ordinaryWork.onAbort(stop.reason, stop.ordinaryWork);
 	}
@@ -395,20 +356,8 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		const persist = (): boolean => {
 			const manager = this.getSessionManager();
 			const branch = manager.getBranch();
-			let resolvedChannel = channel;
-			if (!resolvedChannel) {
-				for (let i = branch.length - 1; i >= 0; i--) {
-					const entry = branch[i];
-					if (!entry) continue;
-					const origin = entryTurnOrigin(entry);
-					if (origin?.k === "owner-channel" && origin.ref === ref && origin.channel) {
-						resolvedChannel = origin.channel;
-						break;
-					}
-				}
-			}
-			if (!resolvedChannel) return false;
-			const activeChannel = resolvedChannel;
+			const activeChannel = channel || this.committedChannel(ref, branch);
+			if (!activeChannel) return false;
 			if (branch.some((entry) => isOwnerChannelRevocationEntry(entry, activeChannel, ref))) return true;
 			const data: OwnerChannelRevocationData = {
 				source: "host",
@@ -449,14 +398,15 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		const turnOrigin = this.getForeground().turnOrigin;
 		const deadForegroundOwner =
 			turnOrigin.isActive() &&
-			(this.isRunning(ref) ||
-				turnOrigin.hasActiveNoteMatching((origin) => origin.k === "owner-channel" && origin.ref === ref)) &&
+			(this.isRunning(ref) || turnOrigin.hasActiveNoteMatching((origin) => remoteRef(origin) === ref)) &&
 			!turnOrigin.hasSurvivingLiveOwner((origin) => this.isOwnerChannelLive(origin)) &&
 			(kept?.committed === true ||
-				this.hasCommittedBranchEntry(ref) ||
+				this.committedChannel(ref) !== undefined ||
 				turnOrigin.hasActiveNoteMatching(
 					(origin) =>
-						origin.k === "owner-channel" && origin.ref !== undefined && this.hasCommittedBranchEntry(origin.ref),
+						origin.k === "owner-channel" &&
+						origin.ref !== undefined &&
+						this.committedChannel(origin.ref) !== undefined,
 				));
 		if (this.isCommittedForegroundOwner(ref, kept) || deadForegroundOwner) {
 			this.abortForeground(stop, ref);
@@ -497,14 +447,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		const source = this.getForeground().turnOrigin;
 		const ref = source.deliveryRef();
 		if (!source.isActive() || !ref || !refs.has(ref)) return false;
-		const origin = source.origin();
-		if (
-			isRemoteOwnerOrigin(origin) &&
-			origin?.ref === ref &&
-			!this.isCommittedForegroundOwner(ref, this.runs.get(ref))
-		) {
-			return false;
-		}
+		if (remoteRef(source.origin()) === ref && !this.isCommittedForegroundOwner(ref, this.runs.get(ref))) return false;
 		this.abortForeground(stop, ref);
 		return true;
 	}
@@ -513,7 +456,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		const { reason, ordinaryWork } = stop;
 		const foreground = this.getForeground();
 		const foregroundOrigin = foreground.turnOrigin.origin();
-		const targetRef = ref ?? (isRemoteOwnerOrigin(foregroundOrigin) ? foregroundOrigin?.ref : undefined);
+		const targetRef = ref ?? remoteRef(foregroundOrigin);
 		this.abortPromptSubmission(reason);
 		foreground.abortSubmission(reason);
 		foreground.abortRetry();
@@ -697,8 +640,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		canWake?: () => boolean,
 	): OwnerChannelRun | undefined {
 		if (this.runs.size >= MAX_OWNER_CHANNEL_RUNS) {
-			const deciding = this.getForeground().turnOrigin.origin();
-			const decidingRef = isRemoteOwnerOrigin(deciding) ? deciding?.ref : undefined;
+			const decidingRef = remoteRef(this.getForeground().turnOrigin.origin());
 			let evicted = false;
 			for (const [ref, kept] of this.runs) {
 				if (kept.approvalPending || ref === decidingRef) continue;
@@ -727,7 +669,8 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 
 	/** The kept batch the remote-owner `origin` names. */
 	private runOf(origin: TurnOriginRecord | undefined): OwnerChannelRun | undefined {
-		return isRemoteOwnerOrigin(origin) && origin?.ref !== undefined ? this.runs.get(origin.ref) : undefined;
+		const ref = remoteRef(origin);
+		return ref === undefined ? undefined : this.runs.get(ref);
 	}
 
 	/** Whether the turn `ref` opened holds the foreground: its run is in progress, or it is being prepared as its own turn. */
@@ -770,7 +713,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 			this.host.ordinaryWork.recoverableRecord?.() ??
 			(kept !== undefined && answersLive(kept.live) ? this.activeResumableRecord() : undefined);
 		const origin = record ? this.governingOriginOf(record) : undefined;
-		return origin?.k === "owner-channel" && origin.channel === channel && origin.ref === ref;
+		return matchesOwnerBatch(origin, channel, ref);
 	}
 
 	/** Whether durable ordinary work on `ref` still needs stop/reporting review before its candidate answer is final. */
@@ -778,7 +721,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		const current = this.host.ordinaryWork.recoverableRecord?.();
 		if (!current || awaitsLaunchedWork(current)) return false;
 		const origin = this.governingOriginOf(current);
-		return origin?.k === "owner-channel" && origin.channel === channel && origin.ref === ref;
+		return matchesOwnerBatch(origin, channel, ref);
 	}
 
 	/**
@@ -800,8 +743,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 			return false;
 		const current = this.host.ordinaryWork.recoverableRecord?.();
 		const governing = current ? this.governingOriginOf(current) : undefined;
-		if (governing?.k !== "owner-channel" || governing.channel !== origin.channel || governing.ref !== origin.ref)
-			return false;
+		if (!matchesOwnerBatch(governing, origin.channel, origin.ref)) return false;
 		this.runs.delete(origin.ref);
 		const authorityEnded = options?.authorityEnded === true;
 		const effectiveOrigin: OwnerChannelOrigin = {
@@ -824,24 +766,20 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 
 	isAnsweringBatch(channel: string, ref: string): boolean {
 		const turn = this.getForeground().turnOrigin.live();
-		return (
-			turn?.decidedInRun === true &&
-			turn.origin.k === "owner-channel" &&
-			turn.origin.channel === channel &&
-			turn.origin.ref === ref
-		);
+		return turn?.decidedInRun === true && matchesOwnerBatch(turn.origin, channel, ref);
 	}
 
 	isBatchInActiveRun(channel: string, ref: string): boolean {
 		return (
-			this.getForeground().turnOrigin.hasActiveNoteFor(channel, ref) &&
+			this.getForeground().turnOrigin.hasActiveNoteMatching((origin) => matchesOwnerBatch(origin, channel, ref)) &&
 			this.isOwnerChannelLive(ownerChannelTurnOrigin({ channel, ref }))
 		);
 	}
 
 	/** Captures paired repeatable channel/run authorization and governing origin before foreground context clears. */
 	captureRunScope(): RunAuthorizationScope | undefined {
-		const live = this.getForeground().turnOrigin.live();
+		const foreground = this.getForeground();
+		const live = foreground.turnOrigin.live();
 		if (live?.decidedInRun === true) {
 			if (live.origin.k === "owner-channel") {
 				const origin = live.origin;
@@ -849,7 +787,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 			}
 			return isDecisiveOrigin(live.origin) ? { origin: live.origin } : undefined;
 		}
-		const active = this.getForeground().currentRunAuthorized?.();
+		const active = foreground.currentRunAuthorized?.();
 		if (active) {
 			return {
 				isAuthorized: active,
@@ -869,21 +807,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 
 	/** Authoritative owner-channel scope governing the active foreground provider request (`"none"` for non-channel runs). */
 	activeRequestOwnerChannel(): { readonly channel: string; readonly ref: string } | "none" {
-		const live = this.getForeground().turnOrigin.live();
-		if (live?.decidedInRun === true) {
-			return live.origin.k === "owner-channel" && live.origin.channel && live.origin.ref
-				? { channel: live.origin.channel, ref: live.origin.ref }
-				: "none";
-		}
-		if (
-			this.getForeground().currentRunAuthorized?.() !== undefined &&
-			live?.origin.k === "owner-channel" &&
-			live.origin.channel &&
-			live.origin.ref
-		) {
-			return { channel: live.origin.channel, ref: live.origin.ref };
-		}
-		return "none";
+		return this.activeRequestSnapshotScope().requestOwnerChannel;
 	}
 
 	/** Authoritative dispatch-time scope for `request_snapshot`, distinguishing typed work from unowned runs. */
@@ -891,16 +815,12 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		readonly requestOwnerChannel: { readonly channel: string; readonly ref: string } | "none";
 		readonly requestGoverningOrigin?: "owner-typed" | "none";
 	} {
-		const requestOwnerChannel = this.activeRequestOwnerChannel();
-		if (requestOwnerChannel !== "none") return { requestOwnerChannel };
-		const fg = this.getForeground();
-		const live = fg.turnOrigin.live();
-		const isTypedRun =
-			live?.origin.k === "owner-typed" &&
-			(live.decidedInRun === true || live.explicitlyInherited === true || fg.currentRunAuthorized?.() !== undefined);
+		const origin = this.captureRunScope()?.origin;
+		if (origin?.k === "owner-channel" && origin.channel && origin.ref)
+			return { requestOwnerChannel: { channel: origin.channel, ref: origin.ref } };
 		return {
 			requestOwnerChannel: "none",
-			requestGoverningOrigin: isTypedRun ? "owner-typed" : "none",
+			requestGoverningOrigin: origin?.k === "owner-typed" ? "owner-typed" : "none",
 		};
 	}
 
@@ -927,7 +847,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		const branch = this.getSessionManager().getBranch();
 		const current = this.host.ordinaryWork.recoverableRecord?.() ?? this.activeResumableRecord();
 		const governing = current ? governingOrdinaryWorkOrigin(branch, current) : undefined;
-		if (governing?.k !== "owner-channel" || governing.channel !== channel || governing.ref !== ref) return false;
+		if (!matchesOwnerBatch(governing, channel, ref)) return false;
 		for (let i = branch.length - 1; i >= 0; i--) {
 			const entry = branch[i];
 			if (!entry) continue;
@@ -935,7 +855,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 			if (entry.type !== "message") continue;
 			if (entry.message.role !== "assistant" || entry.message.stopReason !== "error") break;
 			const origin = resolveRestoredRefusalOrigin(branch, entry.id);
-			if (origin?.k !== "owner-channel" || origin.channel !== channel || origin.ref !== ref) return false;
+			if (!matchesOwnerBatch(origin, channel, ref)) return false;
 			const prev = this.probingRecoveryRef;
 			this.probingRecoveryRef = ref;
 			try {
@@ -965,11 +885,6 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		return fallback;
 	}
 
-	/** Resolves the governing authorization for postflight claim correction on the turn opened by `opening`. */
-	resolvePostflightAuthorization(opening: AgentMessage, fallback?: () => boolean): (() => boolean) | undefined {
-		return this.resolvePostflightScope(opening, fallback ? { isAuthorized: fallback } : undefined)?.isAuthorized;
-	}
-
 	/** Derives repeatable scope (authorization + owner-channel origin) for a restored refusal on the branch. */
 	restoredRefusalScope(refusal?: AssistantMessage): RunAuthorizationScope | undefined {
 		const manager = this.getSessionManager();
@@ -993,7 +908,7 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 			!origin.channel ||
 			!origin.ref ||
 			this.isBatchRevoked(origin.channel, origin.ref) ||
-			!this.hasCommittedBranchEntry(origin.ref)
+			this.committedChannel(origin.ref) === undefined
 		) {
 			return false;
 		}
@@ -1023,27 +938,31 @@ export class OwnerChannelSession implements OwnerChannelDelivery {
 		return undefined;
 	}
 
-	private hasCommittedBranchEntry(ref: string): boolean {
-		const branch = this.getSessionManager().getBranch();
+	/** Only a verified owner-channel user entry can commit a delivery or identify its revocation channel. */
+	private committedChannel(ref: string, branch = this.getSessionManager().getBranch()): string | undefined {
 		for (let i = branch.length - 1; i >= 0; i--) {
 			const entry = branch[i];
 			if (entry?.type !== "message" || entry.message.role !== "user") continue;
 			const origin = entryTurnOrigin(entry);
-			if (origin?.k === "owner-channel" && origin.ref === ref) return true;
+			if (origin?.k === "owner-channel" && origin.ref === ref) return origin.channel;
 		}
-		return false;
+		return undefined;
 	}
 
 	private isCommittedForegroundOwner(ref: string, kept: OwnerChannelRun | undefined): boolean {
-		return this.isRunning(ref) && (kept?.committed === true || this.hasCommittedBranchEntry(ref));
+		return this.isRunning(ref) && (kept?.committed === true || this.committedChannel(ref) !== undefined);
 	}
 
 	/** Whether the foreground run in progress is the one the batch `ref` decided. */
 	private isRunning(ref: string): boolean {
 		const turnOrigin = this.getForeground().turnOrigin;
 		const origin = turnOrigin.origin();
-		return turnOrigin.isActive() && isRemoteOwnerOrigin(origin) && origin?.ref === ref;
+		return turnOrigin.isActive() && remoteRef(origin) === ref;
 	}
+}
+
+function remoteRef(origin: TurnOriginRecord | undefined): string | undefined {
+	return isRemoteOwnerOrigin(origin) ? origin?.ref : undefined;
 }
 
 /** The channels core's liveness answer; a check that throws is not live. */

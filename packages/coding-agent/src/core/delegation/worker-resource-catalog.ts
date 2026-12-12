@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import {
 	MAX_WORKER_RESOURCE_METADATA_NAME_LENGTH,
 	MAX_WORKER_RESOURCE_PATH_LENGTH,
@@ -72,7 +72,7 @@ function permittedByWorkerResourceProfile(
 
 export function workerResourcePointerId(kind: "skill" | "prompt", resourcePath: string): string {
 	const uri = pathToFileURL(resolve(resourcePath)).href;
-	const digest = createHash("sha256").update(kind).update("\0").update(uri).digest("hex");
+	const digest = domainSha256(kind, uri);
 	return `${kind}:${digest}`;
 }
 
@@ -130,7 +130,7 @@ export function catalogWorkerResourcePointers(options: CatalogWorkerResourcePoin
 /** Select exact admitted pointers only. Unknown and duplicate request ids remain denial reasons. */
 export function selectWorkerResourcePointers(
 	admittedPointers: readonly ResourcePointer[],
-	requestedPointerIds: readonly string[],
+	requestedPointerIds: readonly string[] = admittedPointers.map((pointer) => pointer.id),
 ): WorkerResourcePointerSelection {
 	const admittedById = new Map(admittedPointers.map((pointer) => [pointer.id, pointer]));
 	const selected: ResourcePointer[] = [];

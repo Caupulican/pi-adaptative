@@ -7,8 +7,9 @@
  * its attempt runs and, once it stopped reading its mailbox, telling the session only what the host left unwatched (also
  * what a note the worker never took asked of it).
  */
-import { createHash } from "node:crypto";
+
 import type { AgentTool } from "../../kernel/index.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { TASK_EVENTS_TOOL_NAME } from "../events/host-event-tool-names.ts";
 import { createTaskEventsTool } from "../events/task-events-tool.ts";
 import { TASK_WATCH_TOOL_NAME } from "../routines/routine-tool-names.ts";
@@ -126,12 +127,8 @@ function followOwnCalls(
 	// Keyed by the attempt, whose count starts again at one: the same words told in a later attempt are a message of their own.
 	// The worker's and the attempt's ids (a worker's up to 512 characters) are digested, so the key stays inside the 256 a
 	// session's parent input id holds when a note goes to the session; the same note keeps its key on every retry.
-	const attempt = createHash("sha256")
-		.update(JSON.stringify([options.agentId, options.durableHandle.attemptId]))
-		.digest("hex")
-		.slice(0, 32);
-	const key = (text: string) =>
-		`watch-auto-arm:${attempt}:${++notes}:${createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
+	const attempt = sha256Json([options.agentId, options.durableHandle.attemptId]).slice(0, 32);
+	const key = (text: string) => `watch-auto-arm:${attempt}:${++notes}:${sha256Hex(text).slice(0, 16)}`;
 	const toSession = (action: readonly string[], callStartedAt: number) => {
 		if (action.length === 0) return;
 		const text = action.join("\n");

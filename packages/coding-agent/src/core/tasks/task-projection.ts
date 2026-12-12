@@ -1,6 +1,6 @@
 import { escapeRegExp } from "@caupulican/pi-ai";
 import type { OpenTaskStepRef } from "../goals/goal-tool-core.ts";
-import type { TaskStepStatus, TaskStepsState } from "./task-state.ts";
+import { isOpenTaskStep, type TaskStepStatus, type TaskStepsState } from "./task-state.ts";
 
 export interface OpenTaskStepProjection {
 	id: string;
@@ -35,17 +35,15 @@ export function taskStepReferencesRequirement(
 }
 
 export function projectOpenTaskSteps(state: TaskStepsState | undefined): OpenTaskStepProjection[] {
-	return (state?.steps ?? [])
-		.filter((step) => step.status !== "completed" && step.status !== "cancelled")
-		.map((step) => ({
-			id: step.id,
-			status: step.status,
-			content: step.activeForm || step.content,
-			requirementIds: [...(step.requirementIds ?? [])],
-			evidence: [...(step.evidence ?? [])],
-			...(step.pipelineRunId ? { pipelineRunId: step.pipelineRunId } : {}),
-			...(step.pipelineStageId ? { pipelineStageId: step.pipelineStageId } : {}),
-		}));
+	return (state?.steps ?? []).filter(isOpenTaskStep).map((step) => ({
+		id: step.id,
+		status: step.status,
+		content: step.activeForm || step.content,
+		requirementIds: [...(step.requirementIds ?? [])],
+		evidence: [...(step.evidence ?? [])],
+		...(step.pipelineRunId ? { pipelineRunId: step.pipelineRunId } : {}),
+		...(step.pipelineStageId ? { pipelineStageId: step.pipelineStageId } : {}),
+	}));
 }
 
 export function resolveTaskStepRequirementIds(

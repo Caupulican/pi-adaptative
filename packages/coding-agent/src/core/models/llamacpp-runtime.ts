@@ -1,4 +1,4 @@
-import { type Dirent, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { type Dirent, mkdirSync, readdirSync } from "node:fs";
 import { arch as osArch, platform as osPlatform } from "node:os";
 import { dirname, join, relative } from "node:path";
 import type { Readable } from "node:stream";
@@ -20,11 +20,13 @@ import {
 	installRuntimeArchive,
 	type ManagedRuntimeChild,
 	type ManagedRuntimeSpawn,
+	readRuntimeManifest,
 	requireRuntimeStdin,
 	resolveRuntimeLifecycleDependencies,
 	runtimeCommandAvailable,
 	tryFileSizeBytes,
 	writeRuntimeDownload,
+	writeRuntimeManifest,
 } from "./runtime-process.ts";
 
 /**
@@ -52,6 +54,14 @@ import {
 export const PRISM_LLAMACPP_PINNED_RELEASE = "prism-b9594-38c66ad";
 
 export const PRISM_LLAMACPP_RELEASES_BASE_URL = "https://github.com/PrismML-Eng/llama.cpp/releases/download";
+
+interface PrismServeOptions {
+	modelPath: string;
+	modelAlias: string;
+	mmprojPath?: string;
+	port: number;
+	numCtx: number;
+}
 
 export interface PrismModelDescriptor {
 	repo: string;
@@ -184,12 +194,6 @@ export interface PrismProcessLifecycle {
 	terminate(child: OwnedProcessHandle): void;
 }
 
-interface PrismInstallManifest {
-	release: string;
-	binaryRelPath: string;
-	backend: PrismBackend;
-}
-
 type PrismExtractArchiveFn = (
 	input: Readable,
 	destDir: string,
@@ -201,7 +205,7 @@ export interface PrismLlamaCppDeps {
 	spawnFn?: ManagedRuntimeSpawn;
 	existsFn?: (path: string) => boolean;
 	sleepFn?: (ms: number) => Promise<void>;
-	/** Whether a named command exists on PATH (nvidia-smi, tar — for zip extraction on Windows). */
+	/** Whether a named command exists on PATH (used to detect nvidia-smi). */
 	hasCommand?: (command: string) => boolean;
 	/** Decided once at install time and persisted as `backend` — serve() reads the persisted value
 	 * so `-ngl 99` reflects what was actually installed, not the host's current GPU state. */
@@ -288,48 +292,32 @@ export class PrismLlamaCppRuntime {
 		return agentModelsDir("llamacpp", this._agentDir);
 	}
 
-	private _binaryName(): string {
-		return this._platform() === "win32" ? "llama-server.exe" : "llama-server";
+	modelPath(repo: string, file: string): string {
+		return join(this.modelsDir(), repo, file);
 	}
 
-	private _manifestPath(): string {
-		return join(this.runtimeDir(), "install.json");
-	}
-
-	private _readManifest(): PrismInstallManifest | undefined {
-		try {
-			const parsed = JSON.parse(readFileSync(this._manifestPath(), "utf8")) as {
-				release?: unknown;
-				binaryRelPath?: unknown;
-				backend?: unknown;
-			};
-			if (
-				typeof parsed.release === "string" &&
-				typeof parsed.binaryRelPath === "string" &&
-				(parsed.backend === "cpu" || parsed.backend === "cuda")
-			) {
-				return { release: parsed.release, binaryRelPath: parsed.binaryRelPath, backend: parsed.backend };
-			}
+	private _installedRuntime() {
+		const dir = this.runtimeDir();
+		const manifest = readRuntimeManifest(dir);
+		if (
+			typeof manifest?.release !== "string" ||
+			typeof manifest.binaryRelPath !== "string" ||
+			(manifest.backend !== "cpu" && manifest.backend !== "cuda")
+		)
 			return undefined;
-		} catch {
-			return undefined;
-		}
-	}
-
-	private _writeManifest(manifest: PrismInstallManifest): void {
-		writeFileSync(this._manifestPath(), JSON.stringify(manifest, null, "\t"));
+		const binaryPath = join(dir, manifest.binaryRelPath);
+		return {
+			release: manifest.release,
+			backend: manifest.backend,
+			binaryPath: this._exists(binaryPath) ? binaryPath : undefined,
+		};
 	}
 
 	async detect(): Promise<PrismDetectResult> {
-		const manifest = this._readManifest();
-		if (!manifest) return { runtimeInstalled: false };
-		const binaryPath = join(this.runtimeDir(), manifest.binaryRelPath);
-		const runtimeInstalled = this._exists(binaryPath);
-		return {
-			runtimeInstalled,
-			binaryPath: runtimeInstalled ? binaryPath : undefined,
-			release: manifest.release,
-		};
+		const installed = this._installedRuntime();
+		if (!installed) return { runtimeInstalled: false };
+		const { release, binaryPath } = installed;
+		return { runtimeInstalled: binaryPath !== undefined, binaryPath, release };
 	}
 
 	/** One-time recursive scan for the `llama-server` binary inside a freshly extracted release
@@ -337,7 +325,7 @@ export class PrismLlamaCppRuntime {
 	 * this locates it deterministically instead of assuming a fixed path, then the result is
 	 * persisted so later calls never need to re-scan. */
 	private _findBinaryRelPath(root: string): string | undefined {
-		const targetName = this._binaryName();
+		const targetName = this._platform() === "win32" ? "llama-server.exe" : "llama-server";
 		const stack: string[] = [root];
 		while (stack.length > 0) {
 			const dir = stack.pop();
@@ -367,38 +355,30 @@ export class PrismLlamaCppRuntime {
 		const asset = resolvePrismLlamaAsset(this._platform(), this._arch(), this._hasNvidiaGpu());
 		if (!asset) return { ok: false, error: "unsupported-platform" };
 
+		const destDir = this.runtimeDir();
 		const archives: readonly PrismArchiveAsset[] = [asset, ...(asset.companionAssets ?? [])];
 		for (const archive of archives) {
 			const downloadUrl = `${PRISM_LLAMACPP_RELEASES_BASE_URL}/${PRISM_LLAMACPP_PINNED_RELEASE}/${archive.name}`;
-			const extracted = await this._installArchive(downloadUrl, archive, onProgress);
+			const extracted = await installRuntimeArchive(
+				this._fetch,
+				downloadUrl,
+				destDir,
+				archive,
+				this._extractArchiveFn,
+				onProgress,
+			);
 			if (!extracted.ok) return extracted;
 		}
 
 		onProgress?.("Locating llama-server binary…");
-		const destDir = this.runtimeDir();
 		const binaryRelPath = this._findBinaryRelPath(destDir);
 		if (!binaryRelPath) {
 			return { ok: false, error: "binary-missing: no llama-server binary found in the extracted archive" };
 		}
 
-		this._writeManifest({ release: PRISM_LLAMACPP_PINNED_RELEASE, binaryRelPath, backend: asset.backend });
+		writeRuntimeManifest(destDir, { release: PRISM_LLAMACPP_PINNED_RELEASE, binaryRelPath, backend: asset.backend });
 		onProgress?.("Prism llama.cpp runtime installed.");
 		return { ok: true };
-	}
-
-	private _installArchive(
-		downloadUrl: string,
-		asset: PrismArchiveAsset,
-		onProgress?: (status: string) => void,
-	): Promise<{ ok: boolean; error?: string }> {
-		return installRuntimeArchive(
-			this._fetch,
-			downloadUrl,
-			this.runtimeDir(),
-			asset,
-			this._extractArchiveFn,
-			onProgress,
-		);
 	}
 
 	private async _extractArchive(
@@ -407,7 +387,9 @@ export class PrismLlamaCppRuntime {
 		kind: PrismAssetKind,
 	): Promise<{ ok: boolean; error?: string }> {
 		try {
-			return kind === "zip" ? await this._extractZip(input, destDir) : await this._extractTarGz(input, destDir);
+			return kind === "zip"
+				? await extractZipArchive(input, destDir, "prism-llamacpp-download")
+				: await this._extractTarGz(input, destDir);
 		} catch (error) {
 			return { ok: false, error: `extract-fail: ${error instanceof Error ? error.message : String(error)}` };
 		}
@@ -444,18 +426,6 @@ export class PrismLlamaCppRuntime {
 		return { ok: true };
 	}
 
-	private async _extractZip(input: Readable, destDir: string): Promise<{ ok: boolean; error?: string }> {
-		return extractZipArchive({
-			input,
-			destDir,
-			tempPrefix: "prism-llamacpp-download",
-			platform: this._platform,
-			hasCommand: this._hasCommand,
-			timeoutMs: EXTRACTION_TIMEOUT_MS,
-			killGraceMs: COMMAND_KILL_GRACE_MS,
-		});
-	}
-
 	private async _remoteContentLength(url: string): Promise<number | undefined> {
 		try {
 			const response = await this._fetch(url, {
@@ -478,13 +448,19 @@ export class PrismLlamaCppRuntime {
 		args: { repo: string; file: string },
 		onProgress?: (status: string) => void,
 	): Promise<PrismDownloadResult> {
-		const destPath = join(this.modelsDir(), args.repo, args.file);
-		return this._downloads.run(destPath, () => this._downloadModel(args, destPath, onProgress));
+		const destPath = this.modelPath(args.repo, args.file);
+		return this._downloads.run(destPath, (isCurrent) => this._downloadModel(args, destPath, isCurrent, onProgress));
+	}
+
+	/** Uninstall retires these exact files. A normal server stop can keep shared downloads. */
+	retireDownloads(paths: readonly string[]): void {
+		for (const path of paths) this._downloads.retire(path);
 	}
 
 	private async _downloadModel(
 		args: { repo: string; file: string },
 		destPath: string,
+		isCurrent: () => boolean,
 		onProgress?: (status: string) => void,
 	): Promise<PrismDownloadResult> {
 		const url = `https://huggingface.co/${args.repo}/resolve/main/${args.file}`;
@@ -492,6 +468,7 @@ export class PrismLlamaCppRuntime {
 
 		if (this._exists(destPath)) {
 			const remoteSize = await this._remoteContentLength(url);
+			if (!isCurrent()) return { ok: false, error: "download_cancelled" };
 			if (remoteSize !== undefined && remoteSize === tryFileSizeBytes(destPath)) {
 				onProgress?.(`${args.file} already downloaded (${remoteSize} bytes) — skipping.`);
 				return { ok: true, path: destPath, skipped: true };
@@ -503,18 +480,17 @@ export class PrismLlamaCppRuntime {
 		if (!download.ok) return download;
 
 		const expectedBytes = parseContentLength(download.response.headers.get("content-length"));
-		let actualBytes: number | undefined;
-		const written = await writeRuntimeDownload(download.body as unknown as Readable, destPath, {
-			validateStaged: (stagedPath) => {
-				actualBytes = tryFileSizeBytes(stagedPath);
-				return expectedBytes === undefined || actualBytes === expectedBytes
-					? { ok: true }
-					: { ok: false, error: `size-mismatch: expected ${expectedBytes} bytes, got ${actualBytes ?? 0}` };
-			},
+		const written = await writeRuntimeDownload(download.body, destPath, {
+			validateStaged: (bytes) =>
+				!isCurrent()
+					? "download_cancelled"
+					: expectedBytes === undefined || bytes === expectedBytes
+						? undefined
+						: `size-mismatch: expected ${expectedBytes} bytes, got ${bytes ?? 0}`,
 		});
 		if (!written.ok) return written;
 
-		onProgress?.(`${args.file} downloaded (${actualBytes ?? 0} bytes).`);
+		onProgress?.(`${args.file} downloaded (${written.bytes ?? 0} bytes).`);
 		return { ok: true, path: destPath };
 	}
 
@@ -523,32 +499,15 @@ export class PrismLlamaCppRuntime {
 	 * calling stop()) and poll `/health` until ready. `-ngl 99` is only added when the installed
 	 * asset's persisted `backend` is `"cuda"`, not from the host's current GPU state.
 	 */
-	serve(args: {
-		modelPath: string;
-		modelAlias: string;
-		mmprojPath?: string;
-		port: number;
-		numCtx: number;
-	}): Promise<PrismServeResult> {
+	serve(args: PrismServeOptions): Promise<PrismServeResult> {
 		const key = JSON.stringify([args.modelPath, args.modelAlias, args.mmprojPath ?? null, args.port, args.numCtx]);
 		return this._serves.run(key, (isCurrent) => this._serve(args, isCurrent));
 	}
 
-	private async _serve(
-		args: {
-			modelPath: string;
-			modelAlias: string;
-			mmprojPath?: string;
-			port: number;
-			numCtx: number;
-		},
-		isCurrent: () => boolean,
-	): Promise<PrismServeResult> {
+	private async _serve(args: PrismServeOptions, isCurrent: () => boolean): Promise<PrismServeResult> {
 		if (!isCurrent()) return { ok: false, error: "serve_cancelled" };
-		const manifest = this._readManifest();
-		if (!manifest) return { ok: false, error: "binary-missing" };
-		const binaryPath = join(this.runtimeDir(), manifest.binaryRelPath);
-		if (!this._exists(binaryPath)) return { ok: false, error: "binary-missing" };
+		const manifest = this._installedRuntime();
+		if (!manifest?.binaryPath) return { ok: false, error: "binary-missing" };
 
 		const baseUrl = `http://127.0.0.1:${args.port}`;
 		const existing = await probePrismLlamaCppServer(baseUrl, args.modelAlias, this._fetch, HEALTH_CHECK_TIMEOUT_MS);
@@ -587,7 +546,7 @@ export class PrismLlamaCppRuntime {
 			...(manifest.backend === "cuda" ? ["-ngl", "99"] : []),
 		];
 
-		const child = this._spawn(binaryPath, argv, {
+		const child = this._spawn(manifest.binaryPath, argv, {
 			detached: process.platform !== "win32",
 			stdio: "ignore",
 			env: process.env,
@@ -614,6 +573,10 @@ export class PrismLlamaCppRuntime {
 		}
 		this._stopOwnedChild();
 		return { ok: false, error: "health-timeout" };
+	}
+
+	get lifetime(): AbortSignal {
+		return this._serves.signal;
 	}
 
 	stop(): { stopped: boolean } {

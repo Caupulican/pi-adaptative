@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { VERSION, VERSION_SOURCE_AVAILABLE } from "../../config.ts";
 import { sessionMessageEntryIdOf } from "../../kernel/message-revision.ts";
@@ -16,8 +15,8 @@ import {
 	routineOpensAt,
 } from "../routines/routine-contract.ts";
 import {
-	isMissingFileError,
 	LOW_LATENCY_FILE_LOCK_OPTIONS,
+	readTextIfPresent,
 	withFileLockSync,
 	writeFileAtomicSync,
 } from "../util/atomic-file.ts";
@@ -86,13 +85,18 @@ export function maxTeamInboxSeq(
 	return maxSeq;
 }
 
+/** Owner views also show messages recorded before group generations were stamped. */
+export function visibleTeamMessage(msg: PersistentTeamMessage, incarnation: string): boolean {
+	return !msg.teamIncarnationId || msg.teamIncarnationId === incarnation;
+}
+
 /** Whether a team message is unread in the team's active incarnation. */
 export function isTeamMessageUnread(
 	team: PersistentTeamRecord,
 	msg: PersistentTeamMessage,
 	ackedIds: ReadonlySet<string> = new Set(team.acknowledgedMessageIds),
 ): boolean {
-	if (msg.teamIncarnationId && msg.teamIncarnationId !== teamIncarnation(team)) return false;
+	if (!visibleTeamMessage(msg, teamIncarnation(team))) return false;
 	if (msg.sender.kind === "operator" || ackedIds.has(msg.messageId)) return false;
 	return msg.inboxSeq !== undefined ? msg.inboxSeq > (team.lastReadSeq ?? 0) : msg.timestamp > (team.lastReadAt ?? 0);
 }
@@ -175,11 +179,7 @@ export function applyTeamInboxSnapshotAck(
 	if (snapshot.incarnationId && snapshot.incarnationId !== currentIncarnation) return undefined;
 	const retainedValidIds = new Set(
 		messages
-			.filter(
-				(msg) =>
-					(!msg.teamIncarnationId || msg.teamIncarnationId === currentIncarnation) &&
-					msg.sender.kind !== "operator",
-			)
+			.filter((msg) => visibleTeamMessage(msg, currentIncarnation) && msg.sender.kind !== "operator")
 			.map((msg) => msg.messageId),
 	);
 	const prior = new Set((team.acknowledgedMessageIds ?? []).filter((id) => retainedValidIds.has(id)));
@@ -649,7 +649,7 @@ export function collectTeamInboxEntries(
 	const ackedIds = new Set(team.acknowledgedMessageIds);
 	const entries: PersistentBotInboxEntry[] = [];
 	for (const msg of messages) {
-		if (msg.teamIncarnationId && msg.teamIncarnationId !== currentIncarnation) continue;
+		if (!visibleTeamMessage(msg, currentIncarnation)) continue;
 		const sender = msg.sender.kind === "bot" ? msg.sender.agentId : msg.sender.kind;
 		entries.push({
 			id: msg.messageId,
@@ -818,13 +818,8 @@ function isFresh(renewedAt: number | undefined, nowMs: number): boolean {
 
 /** The JSON record in a lease file; undefined for no file or unreadable content (a legacy writer is not atomic). */
 function readLeaseJson(path: string): Record<string, unknown> | undefined {
-	let raw: string;
-	try {
-		raw = readFileSync(path, "utf8");
-	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
-	}
+	const raw = readTextIfPresent(path);
+	if (raw === undefined) return undefined;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(raw);

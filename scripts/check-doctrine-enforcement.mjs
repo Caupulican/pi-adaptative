@@ -10,9 +10,8 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const doctrinePath = join(root, "docs/doctrine.md");
 const baselinePath = join(root, "scripts/doctrine-prose-only-baseline.json");
 const baseline = JSON.parse(readFileSync(baselinePath, "utf8"));

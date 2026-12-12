@@ -2,8 +2,13 @@ import { stateFile } from "../agent-paths.ts";
 import { MAX_FITNESS_DIAGNOSTIC_CHARS, MAX_FITNESS_DIAGNOSTICS } from "../research/fitness-diagnostic-contract.ts";
 import { type ModelFitnessReport, projectModelFitnessReport } from "../research/model-fitness.ts";
 import { isWorkerSession } from "../session-role.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
-import { type HostFingerprint, HostStateStore, isHostFingerprint } from "./host-state-store.ts";
+import { isPlainRecord, isPositiveSafeInteger, isStringArray } from "../util/value-guards.ts";
+import {
+	foldKeyedByLargerSample,
+	type HostFingerprint,
+	HostStateStore,
+	isHostFingerprint,
+} from "./host-state-store.ts";
 
 /**
  * Durable, HOST-KEYED storage for model fitness reports. Fitness is a property of a model ON a
@@ -23,25 +28,19 @@ export interface StoredFitnessReport {
 /** Exact lookup by the canonical provider/model ID written by calibration. */
 export type FitnessReportLookup = (modelRef: string) => ModelFitnessReport | undefined;
 
-function isFiniteNumber(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value);
-}
-
 function isLaneScore(value: unknown): boolean {
 	return (
 		isPlainRecord(value) &&
-		isFiniteNumber(value.succeeded) &&
-		isFiniteNumber(value.total) &&
-		Array.isArray(value.outcomes) &&
-		value.outcomes.every((outcome) => typeof outcome === "string") &&
+		Number.isFinite(value.succeeded) &&
+		Number.isFinite(value.total) &&
+		isStringArray(value.outcomes) &&
 		(value.diagnostics === undefined ||
 			(Array.isArray(value.diagnostics) &&
 				value.diagnostics.length <= MAX_FITNESS_DIAGNOSTICS &&
 				value.diagnostics.every(
 					(diagnostic) =>
 						isPlainRecord(diagnostic) &&
-						Number.isSafeInteger(diagnostic.trial) &&
-						Number(diagnostic.trial) > 0 &&
+						isPositiveSafeInteger(diagnostic.trial) &&
 						typeof diagnostic.outcome === "string" &&
 						diagnostic.outcome.length <= MAX_FITNESS_DIAGNOSTIC_CHARS &&
 						[diagnostic.stopReason, diagnostic.excerpt, diagnostic.detail].every(
@@ -49,8 +48,8 @@ function isLaneScore(value: unknown): boolean {
 								item === undefined || (typeof item === "string" && item.length <= MAX_FITNESS_DIAGNOSTIC_CHARS),
 						),
 				))) &&
-		isFiniteNumber(value.meanMs) &&
-		(value.tokensPerSecond === undefined || isFiniteNumber(value.tokensPerSecond))
+		Number.isFinite(value.meanMs) &&
+		(value.tokensPerSecond === undefined || Number.isFinite(value.tokensPerSecond))
 	);
 }
 
@@ -62,8 +61,8 @@ function isLaneScore(value: unknown): boolean {
 function isFitnessReport(value: unknown): value is ModelFitnessReport {
 	return (
 		isPlainRecord(value) &&
-		isFiniteNumber(value.trials) &&
-		(value.tokensPerSecond === undefined || isFiniteNumber(value.tokensPerSecond)) &&
+		Number.isFinite(value.trials) &&
+		(value.tokensPerSecond === undefined || Number.isFinite(value.tokensPerSecond)) &&
 		isLaneScore(value.research) &&
 		isLaneScore(value.worker) &&
 		isLaneScore(value.search) &&
@@ -71,11 +70,10 @@ function isFitnessReport(value: unknown): value is ModelFitnessReport {
 		isLaneScore(value.digest) &&
 		(value.capacity === undefined ||
 			(isPlainRecord(value.capacity) &&
-				isFiniteNumber(value.capacity.registeredContextWindow) &&
-				Array.isArray(value.capacity.outcomes) &&
-				value.capacity.outcomes.every((outcome) => typeof outcome === "string") &&
-				isFiniteNumber(value.capacity.meanMs))) &&
-		isFiniteNumber(value.totalCostUsd)
+				Number.isFinite(value.capacity.registeredContextWindow) &&
+				isStringArray(value.capacity.outcomes) &&
+				Number.isFinite(value.capacity.meanMs))) &&
+		Number.isFinite(value.totalCostUsd)
 	);
 }
 
@@ -110,17 +108,12 @@ function foldLegacyFitnessHosts(
 	legacy: readonly Record<string, StoredFitnessReport>[],
 	host: HostFingerprint,
 ): { data: Record<string, StoredFitnessReport>; rows: number } {
-	const data: Record<string, StoredFitnessReport> = {};
-	for (const reports of legacy) {
-		for (const [model, entry] of Object.entries(reports)) {
-			const current = data[model];
-			const better =
-				!current ||
-				entry.report.trials > current.report.trials ||
-				(entry.report.trials === current.report.trials && Date.parse(entry.at) > Date.parse(current.at));
-			if (better) data[model] = { ...entry, host };
-		}
-	}
+	const data = foldKeyedByLargerSample(
+		legacy,
+		(entry) => entry.report.trials,
+		(entry) => entry.at,
+	);
+	for (const [model, entry] of Object.entries(data)) data[model] = { ...entry, host };
 	return { data, rows: Object.keys(data).length };
 }
 

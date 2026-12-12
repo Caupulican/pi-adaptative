@@ -3,7 +3,7 @@
  * Implements EXPERT_IDENTITY.md and HMOE-030/HMOE-031.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	EXPERT_ROUTING_SCHEMA_VERSION,
 	type ExpertDescriptor,
@@ -65,7 +65,7 @@ export function computeExpertIdentityDigest(input: CreateExpertDescriptorInput):
 		privacyClass: input.privacyClass ?? input.privacy_class ?? "remote_allowed",
 		hostKey: input.hostKey ?? input.host_key ?? null,
 	};
-	return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+	return sha256Json(canonical);
 }
 
 /**

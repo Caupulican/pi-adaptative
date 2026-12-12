@@ -1,16 +1,19 @@
 import { StringEnum } from "@caupulican/pi-ai";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { readAgentToolPolicyDeniedError } from "../../kernel/index.ts";
 import { MAX_PROGRESS_LINE_CHARS } from "../delegation/worker-report-progress.ts";
 import { defineTool, type ToolDefinition } from "../extensions/types.ts";
 import {
 	type KnowledgeGrantReference,
-	MAX_KNOWLEDGE_GRANT_REFERENCES,
+	knowledgeGrantReferencesSchema,
 	parseKnowledgeGrantReferences,
 } from "../memory/knowledge-grant.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../orchestration/contracts.ts";
-import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
+import {
+	operationFailureReason,
+	operationTextResult,
+	operationJsonResult as result,
+} from "../tools/operation-result.ts";
 import type { RoutineAwayReadiness } from "./routine-away-readiness.ts";
 import {
 	parseRoutineAuthoringInput,
@@ -143,13 +146,6 @@ export interface RoutineToolPort {
 	resetProgress(routineId: string, signal?: AbortSignal): Promise<RoutineToolView>;
 }
 
-const referenceSchema = Type.Object(
-	{
-		id: Type.String({ pattern: "^[a-f0-9]{64}$" }),
-		revision: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
-	},
-	{ additionalProperties: false },
-);
 const authoringFields = {
 	...routineAuthoringSchema.properties,
 	profileId: Type.Optional(
@@ -160,11 +156,9 @@ const authoringFields = {
 		}),
 	),
 	knowledge: Type.Optional(
-		Type.Array(referenceSchema, {
-			maxItems: MAX_KNOWLEDGE_GRANT_REFERENCES,
-			description:
-				"Exact current knowledge references for this routine's runs only. Omit for none; never copy fact text. A watch runs no worker and takes none.",
-		}),
+		knowledgeGrantReferencesSchema(
+			"Exact current knowledge references for this routine's runs only. Omit for none; never copy fact text. A watch runs no worker and takes none.",
+		),
 	),
 };
 const noteText = Type.String({ minLength: 1, maxLength: MAX_PROGRESS_LINE_CHARS });
@@ -303,10 +297,6 @@ export function parseRoutineToolInput(value: RoutineToolFields): RoutineToolInpu
 	return { ...authored, ...(value.profileId === undefined ? {} : { profileId: value.profileId }), knowledge };
 }
 
-function result(value: object) {
-	return { content: [{ type: "text" as const, text: JSON.stringify(value) }], details: value };
-}
-
 export function createRoutineToolDefinition(getPort: () => RoutineToolPort | undefined): ToolDefinition {
 	return defineTool({
 		name: ROUTINE_TOOL_NAME,
@@ -360,23 +350,9 @@ export function createRoutineToolDefinition(getPort: () => RoutineToolPort | und
 						return result({ routine: await port.resetProgress(params.routineId, signal) });
 				}
 			} catch (error) {
-				// A policy refusal (a watch's refused check) is this call's own, read as a standalone call's would be.
-				if (readAgentToolPolicyDeniedError(error)) throw error;
-				const diagnostic = boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error));
-				// The reasons are sentences of their own; one without an end gets its period here.
-				const reason =
-					diagnostic === undefined ? "unavailable." : /[.!?]$/u.test(diagnostic) ? diagnostic : `${diagnostic}.`;
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Routine operation failed: ${reason} Read current state before retrying.`,
-						},
-					],
-					details: undefined,
-					isError: true,
-					errorKind: "operation_outcome",
-				};
+				const diagnostic = operationFailureReason(error);
+				const reason = /[.!?]$/u.test(diagnostic) ? diagnostic : `${diagnostic}.`;
+				return operationTextResult(`Routine operation failed: ${reason} Read current state before retrying.`, true);
 			}
 		},
 	}) as ToolDefinition;

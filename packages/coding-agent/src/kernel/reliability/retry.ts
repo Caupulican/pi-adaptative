@@ -49,7 +49,11 @@ export class RetryDelayExceededError extends Error {
 	}
 }
 
-export function computeRetryDelayMs(policy: RetryPolicy, attempt: number, opts?: ComputeRetryDelayOptions): number {
+export function computeRetryDelayMs(
+	policy: Omit<RetryPolicy, "maxAttempts">,
+	attempt: number,
+	opts?: ComputeRetryDelayOptions,
+): number {
 	if (opts?.retryAfterMs !== undefined) {
 		const retryAfterMs = Math.max(0, opts.retryAfterMs);
 		if (!Number.isFinite(retryAfterMs)) throw new TypeError("Provider retry delay must be finite");

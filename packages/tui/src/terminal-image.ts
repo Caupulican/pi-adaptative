@@ -230,26 +230,25 @@ export function propagateTrustedImageRow(
 	targetIndex: number,
 	targetLine: string,
 ): void {
-	const srcLine = trustedRowTables.get(source)?.get(sourceIndex);
-	if (srcLine === undefined || srcLine !== source[sourceIndex]) return;
-	const srcCore = imagePlacementCore(srcLine);
-	const dstCore = imagePlacementCore(targetLine);
-	if (srcCore !== undefined && srcCore === dstCore) markTrustedImageRow(target, targetIndex, targetLine);
+	const srcCore = trustedImageCore(source, sourceIndex);
+	if (srcCore !== undefined && srcCore === imagePlacementCore(targetLine))
+		markTrustedImageRow(target, targetIndex, targetLine);
+}
+
+function trustedImageCore(rows: readonly string[], index: number, line = rows[index]): string | undefined {
+	return typeof line === "string" && trustedRowTables.get(rows)?.get(index) === line
+		? imagePlacementCore(line)
+		: undefined;
 }
 
 /** Whether `(rows, index)` carries valid producer-owned image placement metadata for `line`. */
 export function isTrustedImageRow(rows: readonly string[], index: number, line = rows[index]): boolean {
-	return (
-		typeof line === "string" &&
-		trustedRowTables.get(rows)?.get(index) === line &&
-		imagePlacementCore(line) !== undefined
-	);
+	return trustedImageCore(rows, index, line) !== undefined;
 }
 
 /** Upward cursor row offset for a trusted multi-row placement, or undefined if not a trusted image row. */
 export function trustedImageRowOffset(rows: readonly string[], index: number, line = rows[index]): number | undefined {
-	if (!isTrustedImageRow(rows, index, line)) return undefined;
-	const core = imagePlacementCore(line!);
+	const core = trustedImageCore(rows, index, line);
 	if (!core) return undefined;
 	const match = /^\x1b\[(\d+)A/.exec(core);
 	return match ? Number.parseInt(match[1]!, 10) : 0;
@@ -303,14 +302,14 @@ export function sliceOverlayRowsPreservingImageMeta(
 	if (end <= start) return [];
 	const sliced = rawLines.slice(start, end);
 	const clipped: { top: number; bottom: number }[] = [];
-	for (const span of clippedFallbackSpans.get(rawLines) ?? []) {
-		const visTop = Math.max(start, span.top);
-		const visBottom = Math.min(end - 1, span.bottom);
-		if (visTop > visBottom) continue;
-		if (span.top >= start && span.top < end && visTop !== span.top) sliced[span.top - start] = "";
-		sliced[visTop - start] = overlayImageFallbackText();
-		clipped.push({ top: visTop - start, bottom: visBottom - start });
-	}
+	const clip = (top: number, bottom: number) => {
+		const visibleTop = Math.max(start, top) - start;
+		const visibleBottom = Math.min(end - 1, bottom) - start;
+		if (visibleTop > visibleBottom) return;
+		sliced[visibleTop] = overlayImageFallbackText();
+		clipped.push({ top: visibleTop, bottom: visibleBottom });
+	};
+	for (const span of clippedFallbackSpans.get(rawLines) ?? []) clip(span.top, span.bottom);
 	const table = trustedRowTables.get(rawLines);
 	if (table) {
 		for (const [anchor, line] of table.entries()) {
@@ -322,13 +321,8 @@ export function sliceOverlayRowsPreservingImageMeta(
 				markTrustedImageRow(sliced, anchor - start, line);
 				continue;
 			}
-			const visTop = Math.max(start, top);
-			const visBottom = Math.min(end - 1, anchor);
-			if (visTop <= visBottom) {
-				if (anchor < end) sliced[anchor - start] = "";
-				sliced[visTop - start] = overlayImageFallbackText();
-				clipped.push({ top: visTop - start, bottom: visBottom - start });
-			}
+			if (anchor >= start && anchor < end) sliced[anchor - start] = "";
+			clip(top, anchor);
 		}
 	}
 	if (clipped.length > 0) clippedFallbackSpans.set(sliced, clipped);
@@ -475,7 +469,10 @@ export function compositeOverlayLayers(
 }
 
 /** Normalizes non-image rendered rows while preserving trusted image placement rows and their metadata. */
-export function normalizeRenderedRows(lines: readonly string[], normalizeLine: (line: string) => string): string[] {
+export function normalizeRenderedRows(
+	lines: readonly string[],
+	normalizeLine: (line: string, index: number) => string,
+): string[] {
 	const result = new Array<string>(lines.length);
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i]!;
@@ -483,7 +480,7 @@ export function normalizeRenderedRows(lines: readonly string[], normalizeLine: (
 			result[i] = line;
 			markTrustedImageRow(result, i, line);
 		} else {
-			result[i] = normalizeLine(line);
+			result[i] = normalizeLine(line, i);
 		}
 	}
 	return result;

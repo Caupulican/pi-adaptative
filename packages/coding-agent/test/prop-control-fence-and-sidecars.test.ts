@@ -67,6 +67,40 @@ describe("prop: control-fence-store & control-recovery-store sidecar invariants"
 		}
 	});
 
+	it("requires attemptAt on a notice claim even when a draft-style at is present", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-notice-claim-"));
+		tempDirs.push(dir);
+		const journal = new ChannelJournal(dir, "telegram");
+		journal.update(1000, (state) => {
+			const inFlight = { sessionId: "owner", pid: process.pid, attemptAt: 1000 };
+			state.ownerNotices = [{ key: "notice", text: "held", at: 999, inFlight }];
+		});
+		expect(journal.read().reset).toBe(false);
+		journal.update(1000, (state) => {
+			Object.assign(state.ownerNotices![0]!.inFlight!, { attemptAt: undefined, at: 1000 });
+		});
+		expect(journal.read().reset).toBe(true);
+	});
+
+	it.each([{ gen: 1 }, { pid: -1 }, { at: -1 }, { at: undefined, attemptAt: 1000 }, { acceptanceId: false }])(
+		"rejects a malformed deferred reply claim %j without trusting a partial journal",
+		(invalid) => {
+			const dir = mkdtempSync(join(tmpdir(), "pi-fence-claim-"));
+			tempDirs.push(dir);
+			const journal = new ChannelJournal(dir, "telegram");
+			const holder = { sessionId: "owner", pid: process.pid, gen: "current" };
+			journal.update(1000, (state) => {
+				Object.assign(state, makeBaseState(holder));
+				state.pendingControls![0]!.replyPendingBy = { ...holder, at: 1000, acceptanceId: "first" };
+			});
+			expect(journal.read().reset).toBe(false);
+			journal.update(1000, (state) => {
+				Object.assign(state.pendingControls![0]!.replyPendingBy!, invalid);
+			});
+			expect(journal.read()).toMatchObject({ reset: true, result: { pending: [], batches: [] } });
+		},
+	);
+
 	it("matchesHolder enforces sessionId, optional pid, and optional gen consistently", () => {
 		const idArb = fc.constantFrom("s1", "s2");
 		const pidArb = fc.constantFrom(100, 200);

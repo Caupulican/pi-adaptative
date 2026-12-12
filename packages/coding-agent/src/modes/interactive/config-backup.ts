@@ -11,7 +11,6 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Component } from "@caupulican/pi-tui";
 import { getAgentDir, getProfilesDir } from "../../config.ts";
 import { configBackupsDir } from "../../core/agent-paths.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
@@ -22,9 +21,10 @@ import type {
 	ResourceProfileSettings,
 	Settings,
 	SettingsReloadSnapshot,
-	ThinkingLevel,
 } from "../../core/settings/settings-schema.ts";
-import { SelectSubmenu } from "./components/settings-selector.ts";
+import { isValidThinkingLevel } from "../../core/thinking-level.ts";
+import { isRecordObject } from "../../core/util/value-guards.ts";
+import { confirmResourceChange, type InteractiveSelectionHost } from "./interactive-selection-prompts.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ConfigBackupSettingsSource {
@@ -42,43 +42,21 @@ export interface ConfigBackupHost {
 	showError(errorMessage: string): void;
 }
 
-export interface ConfigRestoreHost extends ConfigBackupHost {
-	showSelector(
-		create: (done: () => void) => { component: Component; focus: Component; onSuperseded?: () => void },
-	): void;
+export interface ConfigRestoreHost extends ConfigBackupHost, InteractiveSelectionHost {
 	handleReloadCommand(): Promise<boolean>;
 }
 
-const PROFILE_THINKING_LEVELS = new Set<ThinkingLevel>([
-	"off",
-	"minimal",
-	"low",
-	"medium",
-	"high",
-	"xhigh",
-	"max",
-	"ultra",
-]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function decodeBackupProfile(name: string, value: unknown): ProfileDefinitionInput | undefined {
-	if (!isRecord(value)) return undefined;
+	if (!isRecordObject(value)) return undefined;
 	const isWrapper = Object.hasOwn(value, "resources");
 	const resources = isWrapper ? value.resources : value;
-	if (!isRecord(resources)) return undefined;
-	const thinking =
-		typeof value.thinking === "string" && PROFILE_THINKING_LEVELS.has(value.thinking as ThinkingLevel)
-			? (value.thinking as ThinkingLevel)
-			: undefined;
+	if (!isRecordObject(resources)) return undefined;
 	return {
 		name,
 		description: typeof value.description === "string" ? value.description : undefined,
 		model: typeof value.model === "string" ? value.model : undefined,
-		thinking,
-		modelRouter: isRecord(value.modelRouter) ? (value.modelRouter as ModelRouterSettings) : undefined,
+		thinking: isValidThinkingLevel(value.thinking) ? value.thinking : undefined,
+		modelRouter: isRecordObject(value.modelRouter) ? (value.modelRouter as ModelRouterSettings) : undefined,
 		soul: typeof value.soul === "string" ? value.soul : undefined,
 		resources: resources as ResourceProfileSettings,
 	};
@@ -114,7 +92,7 @@ function decodeActiveResourceProfiles(settings: Record<string, unknown>): string
 
 function decodeResourceProfiles(value: unknown): Record<string, ProfileDefinitionInput> {
 	if (value === undefined) return {};
-	if (!isRecord(value)) {
+	if (!isRecordObject(value)) {
 		throw new Error(interfaceText().configScreen.validation.profilesObject);
 	}
 	const profiles: Record<string, ProfileDefinitionInput> = {};
@@ -128,7 +106,7 @@ function decodeResourceProfiles(value: unknown): Record<string, ProfileDefinitio
 
 function decodeProfileFiles(value: unknown): Record<string, unknown> {
 	if (value === undefined) return {};
-	if (!isRecord(value)) throw new Error(interfaceText().configScreen.validation.profilesMustBeObject);
+	if (!isRecordObject(value)) throw new Error(interfaceText().configScreen.validation.profilesMustBeObject);
 	for (const filename of Object.keys(value)) {
 		if (path.basename(filename) !== filename || !filename.endsWith(".json")) {
 			throw new Error(interfaceText().configScreen.validation.unsafeProfileFile(filename));
@@ -137,22 +115,23 @@ function decodeProfileFiles(value: unknown): Record<string, unknown> {
 	return value;
 }
 
+function profileFileNames(profilesDir: string): string[] | undefined {
+	return fs.existsSync(profilesDir) ? fs.readdirSync(profilesDir).filter((name) => name.endsWith(".json")) : undefined;
+}
+
 export function captureProfileFiles(profilesDir: string): ProfileFilesSnapshot {
 	const files = new Map<string, string>();
-	if (!fs.existsSync(profilesDir)) return { directoryExisted: false, files };
-	for (const filename of fs.readdirSync(profilesDir)) {
-		if (!filename.endsWith(".json")) continue;
+	const names = profileFileNames(profilesDir);
+	for (const filename of names ?? []) {
 		const profilePath = path.join(profilesDir, filename);
 		if (!fs.lstatSync(profilePath).isFile()) continue;
 		files.set(filename, fs.readFileSync(profilePath, "utf-8"));
 	}
-	return { directoryExisted: true, files };
+	return { directoryExisted: names !== undefined, files };
 }
 
 function clearProfileFiles(profilesDir: string): void {
-	if (!fs.existsSync(profilesDir)) return;
-	for (const filename of fs.readdirSync(profilesDir)) {
-		if (!filename.endsWith(".json")) continue;
+	for (const filename of profileFileNames(profilesDir) ?? []) {
 		const profilePath = path.join(profilesDir, filename);
 		const stat = fs.lstatSync(profilePath);
 		if (stat.isFile() || stat.isSymbolicLink()) fs.rmSync(profilePath, { force: true });
@@ -195,19 +174,12 @@ export async function handleConfigBackupCommand(host: ConfigBackupHost, fileArg?
 	try {
 		const profilesDir = getProfilesDir();
 		const profiles: Record<string, unknown> = {};
-		if (fs.existsSync(profilesDir)) {
-			const entries = fs.readdirSync(profilesDir);
-			for (const entry of entries) {
-				if (entry.endsWith(".json")) {
-					const pPath = path.join(profilesDir, entry);
-					try {
-						if (!fs.lstatSync(pPath).isFile()) continue;
-						const content = fs.readFileSync(pPath, "utf-8");
-						profiles[entry] = JSON.parse(content);
-					} catch {
-						// skip
-					}
-				}
+		for (const name of profileFileNames(profilesDir) ?? []) {
+			const file = path.join(profilesDir, name);
+			try {
+				if (fs.lstatSync(file).isFile()) profiles[name] = JSON.parse(fs.readFileSync(file, "utf-8"));
+			} catch {
+				// Export skips unreadable profiles. Rollback snapshots must preserve every readable byte.
 			}
 		}
 
@@ -269,7 +241,7 @@ export async function handleConfigRestoreCommand(host: ConfigRestoreHost, fileAr
 			return;
 		}
 
-		if (!isRecord(bundle)) {
+		if (!isRecordObject(bundle)) {
 			host.showError(interfaceText().configScreen.backup.notObject);
 			return;
 		}
@@ -280,7 +252,7 @@ export async function handleConfigRestoreCommand(host: ConfigRestoreHost, fileAr
 		let restoredExternalRoots: string[];
 		try {
 			profileFiles = decodeProfileFiles(bundle.profiles);
-			const backupSettings = isRecord(bundle.settings) ? bundle.settings : {};
+			const backupSettings = isRecordObject(bundle.settings) ? bundle.settings : {};
 			restoredResourceProfiles = decodeResourceProfiles(backupSettings.resourceProfiles);
 			restoredActiveProfiles = decodeActiveResourceProfiles(backupSettings);
 			restoredExternalRoots = decodeStringArray(
@@ -293,38 +265,12 @@ export async function handleConfigRestoreCommand(host: ConfigRestoreHost, fileAr
 		}
 
 		// Confirm before clobbering
-		const confirm = await new Promise<boolean>((resolve) => {
-			host.showSelector((done) => {
-				let settled = false;
-				const settle = (value: boolean) => {
-					if (settled) return;
-					settled = true;
-					resolve(value);
-				};
-				const text = interfaceText().configScreen.backup;
-				const submenu = new SelectSubmenu(
-					text.confirmTitle,
-					text.confirmBody,
-					[
-						{ value: "yes", label: interfaceText().settingsScreen.values.yes, description: text.proceed },
-						{ value: "no", label: interfaceText().settingsScreen.values.no, description: text.abort },
-					],
-					"no",
-					(value) => {
-						done();
-						settle(value === "yes");
-					},
-					() => {
-						done();
-						settle(false);
-					},
-				);
-				return {
-					component: submenu,
-					focus: submenu.getSelectList(),
-					onSuperseded: () => settle(false),
-				};
-			});
+		const text = interfaceText().configScreen.backup;
+		const confirm = await confirmResourceChange(host, {
+			title: text.confirmTitle,
+			description: text.confirmBody,
+			acceptDescription: text.proceed,
+			rejectDescription: text.abort,
 		});
 
 		if (!confirm) {

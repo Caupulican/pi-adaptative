@@ -3,7 +3,27 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { readTerminalAnchor } from "./lib/live-isolated-terminal-child.mjs";
+import { readProcessEndRecord } from "./lib/live-process-evidence.mjs";
 import { createNativeInputDriver } from "./lib/live-native-driver.mjs";
+
+test("process evidence and terminal anchors use their own size and identity checks", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-process-records-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const name = "2026-12-11T12-34-56-000Z-42-1.routine.txt";
+	const path = join(dir, name);
+	const text = "wind-down; exit 0\npid 42\nat 2026-12-11T12:34:56.000Z\n";
+	writeFileSync(path, text.padEnd(64 * 1024));
+	assert.equal(readProcessEndRecord(dir, name).pid, 42);
+	assert.throws(() => readTerminalAnchor(path), /byte limit/);
+	writeFileSync(path, text.padEnd(64 * 1024 + 1));
+	assert.throws(() => readProcessEndRecord(dir, name), /byte limit/);
+	writeFileSync(path, text.replace("pid 42", "pid 43"));
+	assert.throws(() => readProcessEndRecord(dir, name), /malformed/);
+	const anchor = { version: 2, anchor: { pid: 42, parentPid: 1, groupId: 42, sessionId: 42, state: "S", startTime: "5" }, tty: { path: "/dev/pts/1", dev: "8", ino: "9", rdev: "10" } };
+	writeFileSync(path, JSON.stringify(anchor).padEnd(8192));
+	assert.deepEqual(readTerminalAnchor(path), anchor);
+});
 
 test("a required blocked worker stops the wait only after its owner-only outcome is delivered and answered", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-worker-settlement-"));

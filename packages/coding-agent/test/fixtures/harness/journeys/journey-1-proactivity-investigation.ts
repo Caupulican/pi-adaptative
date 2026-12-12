@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import type { Context, ToolResultMessage } from "@caupulican/pi-ai";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { configFile } from "../../../../src/core/agent-paths.ts";
 import type { IsolatedCompletionResult } from "../../../../src/core/agent-session.ts";
 import { createLaneToolSurface } from "../../../../src/core/autonomy/lane-tool-surface.ts";
+import { LaneModelResolver } from "../../../../src/core/research/lane-model-resolver.ts";
 import { retainedToolInvocation } from "../../../../src/kernel/tool-invocation-receipt.ts";
 import { calls, createBarrier, type ScriptStep, text } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
@@ -110,15 +111,24 @@ export async function runJourney1ProactivityInvestigation(world: HarnessWorld): 
 		}),
 	);
 	const normalRequests = world.provider.requests.length;
-	const raised = await withDeadline(
-		trace,
-		"read evidence then raise a note",
-		normal.session.backgroundLanes.runProactiveReviewOnce(),
-	);
+	const shipments = vi.spyOn(LaneModelResolver.prototype, "resolveShipment");
+	try {
+		const raised = await withDeadline(
+			trace,
+			"read evidence then raise a note",
+			normal.session.backgroundLanes.runProactiveReviewOnce(),
+		);
+		expect(
+			shipments.mock.calls.filter(([, reason]) => reason === "no_proactivity_model"),
+			"the review dispatches the shipment whose background capability passed admission",
+		).toHaveLength(1);
+		expect(raised.delivered).toEqual([expect.objectContaining({ text: NOTE_TEXT, evidenceIds: ["e1"] })]);
+	} finally {
+		shipments.mockRestore();
+	}
 	expect(world.provider.requests.length - normalRequests, "a natural read then note uses exactly two responses").toBe(
 		2,
 	);
-	expect(raised.delivered).toEqual([expect.objectContaining({ text: NOTE_TEXT, evidenceIds: ["e1"] })]);
 	expect(normal.outcomes).toEqual(["raised"]);
 	expect(
 		readCount(normalIo, SOURCE_PATH),

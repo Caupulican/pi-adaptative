@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
+import { scanImplementations } from "./implementation-clones.mjs";
 import {
 	CLONE_EXCLUSIONS,
 	CLONE_CROSS_FORMATS,
@@ -152,6 +153,9 @@ test("candidate discovery includes supported source files and excludes non-produ
 		sourceRoots: ["source"],
 	});
 
+	assert.ok(candidates.every(({ sha256 }) => /^[a-f0-9]{64}$/.test(sha256)));
+	writeFileSync(join(fixtureRoot, "source", "owned.ts"), "export const owned = false;\n");
+	assert.throws(() => scanImplementations(fixtureRoot, candidates), /Source changed since discovery/);
 	assert.deepEqual(
 		candidates.map((candidate) => candidate.path),
 		["source/owned.cts", "source/owned.d.mts", "source/owned.ts", "source/runtime.py"],
@@ -164,6 +168,7 @@ test("report validation has a positive control and rejects omissions or clones",
 		statistics: { total: { clones: 0, sources: 3 } },
 	};
 	assert.doesNotThrow(() => validateCloneReport(cleanReport, 3));
+	assert.throws(() => validateCloneReport({}), /missing its duplicates array/);
 	assert.throws(() => validateCloneReport(cleanReport, 4), /analyzed 3 of 4 candidate files/);
 	assert.throws(
 		() =>
@@ -351,4 +356,275 @@ test("Google providers share one streaming and payload implementation owner", ()
 	assert.match(vertex, /function createClientWithApiKey\(/);
 	assert.match(vertex, /function resolveProject\(/);
 	assert.match(vertex, /function resolveLocation\(/);
+});
+
+test("offline review detects renamed bodies, preserves scope and compares every member", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-renamed-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	const files = {
+		"core.ts": `export function total(input: {value: number}[]) {
+			const normalized = input.map(({value: input = 0}) => input * 2);
+			if (!normalized.length) throw new Error("No elements");
+			return normalized.reduce((a, b) => a + b, 0);
+		}`,
+		"ui.js": `const summarize = (values) => {
+			const scaled = values.map(({value: n = 0}) => n * 2);
+			if (!scaled.length) throw new Error("Empty collection");
+			return scaled.reduce((subtotal, next) => subtotal + next, 0);
+		}`,
+		"host.cts": `class Host { compute(list: {value: number}[]) {
+			const items = list.map(({value: item = 0}) => item * 2);
+			if (!items.length) throw new Error("No items here");
+			return items.reduce((prior, current) => prior + current, 0);
+		} }`,
+	};
+	files["opposite.js"] = files["ui.js"].replace("!scaled.length", "scaled.length");
+	for (const [path, code] of Object.entries(files)) writeFileSync(join(root, path), code);
+	const candidates = Object.keys(files).map(path => ({path}));
+	const {report, additionalPairs, locate} = scanImplementations(root, candidates, {retainSource: true});
+	const group = report.findings.find(f => f.kind === "implementation" && f.sites.some(s => s.name === "total"));
+	assert.deepEqual(group.sites.map(s => s.name), ["total", "summarize", "compute"]);
+	assert.equal(additionalPairs.length, 3);
+	assert.equal(JSON.stringify(report).includes("Empty collection"), false);
+	assert.throws(() => locate("ui.js", "changed"), /Source changed/);
+});
+
+test("a repeated workflow survives aliases and different control flow across layers", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-workflow-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	const files = {
+		"store.mjs": 'import { commit as finish } from "./api.js"; export function save(x) { validate(x); finish(x); publish(x); }',
+		"panel.tsx": `class Panel { async submit(value: unknown) {
+			/* ${"padding".repeat(700)} */
+			if (!this.validate(value)) return;
+			await this.commit(value);
+			return this.publish(value);
+		} }`,
+		"form.ts": 'function persist(x: unknown) { (validate as Function)(x); bus["commit"](x); publish!(x); }',
+		"dynamic.js": 'function dynamic(x, commit) { validate(x); bus[commit](x); publish(x); }',
+		"reversed.js": 'function reversed(x) { publish(x); commit(x); validate(x); }',
+		"adapter.js": 'const delegate = x => save(x);',
+		"fake.ts": 'const text = "validate(x); commit(x); publish(x);";',
+		"other.py": 'def unrelated(): pass',
+	};
+	for (const [path, code] of Object.entries(files)) writeFileSync(join(root, path), code);
+	const candidates = Object.keys(files).map(path => ({path}));
+	const {report, additionalPairs} = scanImplementations(root, candidates, {retainSource: true});
+	assert.equal(report.parsed, 7);
+	assert.ok(report.findings.every(f => f.sites.every(s => s.name !== "reversed")));
+	assert.deepEqual(report.textualOnly, ["other.py"]);
+	const workflow = report.findings.find(f => f.kind === "workflow");
+	assert.deepEqual(workflow.sequences, [["validate", "commit", "publish"]]);
+	assert.deepEqual(workflow.sites.map(s => s.name), ["save", "submit", "persist"]);
+	assert.equal(additionalPairs[0].candidate.code.endsWith("}"), true);
+	assert.ok(additionalPairs[0].candidate.code.length > 4000);
+	writeFileSync(join(root, "fake.ts"), "function broken(");
+	assert.throws(() => scanImplementations(root, candidates), /Cannot analyze fake.ts/);
+});
+
+test("review recognizes short composite keys across expression and statement forms", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-key-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	const files = {
+		"router.ts": 'function modelKey(model: Model) { return `${model.provider}/${model.id}`; }',
+		"menu.js": 'const value = row => `${row.provider}/${row.id}`;',
+		"worker.ts": 'class Worker { key(item: Model) { return `${item.provider}/${item.id}` as const; } }',
+		"cache.js": 'const scoped = x => `${x.provider}:${x.id}`;',
+		"inverted.js": 'const inverted = x => `${x.id}/${x.provider}`;',
+	};
+	for (const [path, code] of Object.entries(files)) writeFileSync(join(root, path), code);
+	const { report } = scanImplementations(root, Object.keys(files).map(path => ({ path })));
+	assert.deepEqual(report.findings.map(group => group.sites.map(site => site.name)), [["modelKey", "value", "key"]]);
+});
+
+test("qualified steps keep one receiver across guards, writes, and shadowed names", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-receiver-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	writeFileSync(join(root, "owners.ts"), `
+		function inline(x) { return new Date(Date.parse(x)).toISOString(); }
+		function checked(s) { const t = Date.parse(s); if (!Number.isFinite(t)) return; const d = new Date(t); return d.toISOString(); }
+		function shadow(Date, x) { Date.parse(x); return new Date(x).toISOString(); }
+		function first(x) { const a = new Date(x); a.getTime(); a.toISOString(); }
+		function second(y) { const b = new Date(y); if (b.getTime()) return b.toISOString(); }
+		function split(x,y) { const a = new Date(x); const b = new Date(y); a.getTime(); b.toISOString(); }
+		function nested(x,y) { let a = new Date(x); const later = () => { a = y; }; a.getTime(); a.toISOString(); }
+		function destructure(x,y) { let a = new Date(x); ({ a } = y); a.getTime(); a.toISOString(); }
+		function loop(x,y) { let a = new Date(x); for (a of y) { a.getTime(); a.toISOString(); } }
+		function replaced(x,y) { let a = new Date(x); a = y; a.getTime(); a.toISOString(); }
+	`);
+	const { report } = scanImplementations(root, [{ path: "owners.ts" }]);
+	const owners = steps => report.findings.find(f => f.sequences.some(s => s.join("/") === steps))?.sites.map(s => s.name);
+	assert.deepEqual(owners("Date.parse/new Date/Date#toISOString"), ["inline", "checked"]);
+	assert.deepEqual(owners("new Date/Date#getTime/Date#toISOString"), ["first", "second", "nested"]);
+});
+
+test("overlapping families retain their evidence while each pair counts once", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-pairs-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	writeFileSync(join(root, "overlap.js"), `
+		function one() { validate(); commit(); publish(); close(); }
+		function two() { validate(); commit(); publish(); close(); }
+		function three() { validate(); commit(); publish(); }
+	`);
+	const { report, additionalPairs } = scanImplementations(root, [{ path: "overlap.js" }], { retainSource: true });
+	assert.equal(report.findings.length, 2);
+	assert.deepEqual(additionalPairs.map(p => [p.unit.name, p.candidate.name]).sort(), [["one","three"], ["one","two"], ["two","three"]]);
+});
+
+test("repeated factory payloads retain each exit and cross-layer aliases without inflating the function index", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-factory-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	const branch = `import { deliver as send } from "./api.js";
+		function finish(mode, id, revision, proof, items) {
+			if (mode === 1) return send({id, revision, proof, items, role: "first"});
+			if (mode === 2) return send({revision, id, items, proof, refs: [mode]});
+			if (mode === 3) return send({id, revision, proof, items, refs: []});
+			if (mode === 4) return send({id, revision, proof, items, flags: {mode}});
+			if (mode === 5) return send({id, revision, proof, items, message: "different wording"});
+			return send({id, revision, proof, items});
+		}
+		function shadow(send, id, revision, proof, items) { return send({id, revision, proof, items}); }
+		function dynamic(id, revision, proof, items, other) {
+			send({id, revision, proof, items, ...other});
+			send({id, revision, proof, items, [other]: false});
+			send({id, revision, proof, other});
+		}`;
+	writeFileSync(join(root, "branch.js"), branch);
+	writeFileSync(join(root, "adapter.js"), `import { deliver } from "./api.js";
+		export const adapt = (a,b,c,d) => deliver({proof: c, revision: b, items: d, id: a});`);
+	const { report, additionalPairs, locate } = scanImplementations(root, [{path:"branch.js"},{path:"adapter.js"}], {retainSource:true});
+	const match = report.findings.find(f => f.sequences.some(s => s[0] === "call deliver"));
+	assert.equal(match.crossFile, true);
+	assert.deepEqual(match.sites.map(s => s.name), ["adapt", ...Array(6).fill("finish")]);
+	assert.equal(new Set(match.sites.map(s => s.path + ":" + s.line)).size, 7);
+	assert.equal(report.units, 4);
+	assert.equal(locate("branch.js", branch).length, 3);
+	assert.equal(additionalPairs.length, 21);
+	assert.ok(additionalPairs.some(({candidate}) => candidate.code.includes("different wording")));
+	assert.equal(JSON.stringify(report).includes("different wording"), false);
+});
+
+test("module record copies survive renaming and type wrappers without changing the function index", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-records-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	const record = `{ name: "lookup", description: "Look up a place",
+		parameters: { city: { type: "string", description: "City name", required: true } } }`;
+	const copy = record.replace("Look up a place", "Find a location");
+	const list = JSON.stringify(Array.from({ length: 32 }, (_, i) => i));
+	const core = `export const tools: Tool[] = [${record}], schema = ${record};
+		const numbers = ${list}, small = { a: 1 };
+		function local() { const embedded = [${record}]; return embedded; }`;
+	const ui = `const defaults = [${copy}] as const satisfies readonly Tool[];
+		const fallback = ${copy} as const, values = ${list}, tiny = { a: 1 };
+		const different = [${copy.replace("required: true", "required: false")}];
+		let mutable = [${copy}];`;
+	writeFileSync(join(root, "core.ts"), core);
+	writeFileSync(join(root, "ui.ts"), ui);
+	const { report, additionalPairs, locate } = scanImplementations(
+		root, [{ path: "core.ts" }, { path: "ui.ts" }], { retainSource: true },
+	);
+	assert.deepEqual(report.findings.map(f => f.sites.map(s => s.name)), [["tools", "defaults"], ["schema", "fallback"]]);
+	assert.equal(report.units, 1);
+	assert.deepEqual(locate("core.ts", core).map(s => s.name), ["local"]);
+	assert.equal(additionalPairs.length, 2);
+	assert.ok(additionalPairs.every(pair => pair.candidate.code.includes("Find a location")));
+	assert.doesNotMatch(JSON.stringify(report), /Look up a place|Find a location|City name/);
+});
+
+test("one compound rule survives reversed polarity and order without mixing bindings or exposing literals", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-rules-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	writeFileSync(join(root, "a.ts"), [
+		'function inside(x) { return x !== "sentinel" && !x.startsWith(`..${sep}`) && !isAbsolute(x); }',
+		'function split(x,y) { return x !== "sentinel" && !x.startsWith(`..${sep}`) && !isAbsolute(y); }',
+		'function shadow(x) { return x === "sentinel" || x.startsWith(`..${sep}`) || list.some(x => isAbsolute(x)); }',
+		'function other(x) { return x === "other" || isAbsolute(x) || x.startsWith(`..${sep}`); }',
+		'function label(x) { return !x.startsWith("double-dot") && !isAbsolute(x); }',
+		'function repeated(x) { return x === "sentinel" || x.startsWith("x") || x.startsWith("y"); }',
+	].join("\n"));
+	writeFileSync(join(root, "b.js"), 'const outside = y => api.isAbsolute(y) || "sentinel" === y || y.startsWith(`..${api.sep}`); const rejected = z => isAbsolute(z) || z.startsWith("double-dot");');
+	const { report } = scanImplementations(root, [{path:"a.ts"}, {path:"b.js"}]);
+	const matches = report.findings.filter(f => f.sequences.some(s => s[0] === "compound guard"));
+	assert.deepEqual(matches.map(f => f.sites.map(s => s.name)), [["inside", "outside"], ["label", "rejected"]]);
+	assert.doesNotMatch(JSON.stringify(report), /sentinel|double-dot/);
+});
+
+test("short object guards group renamed and reordered checks on one binding and distinguish arrays", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-object-guards-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	writeFileSync(join(root, "a.ts"), [
+		'function record(x: unknown) { return x !== null && typeof x === "object" && !Array.isArray(x); }',
+		'function object(x: unknown) { return typeof x === "object" && x !== null; }',
+		'function split(x,y) { return x !== null && typeof y === "object"; }',
+	].join("\n"));
+	writeFileSync(join(root, "b.js"), [
+		'function entry(y) { if (!Boolean(y) || Array.isArray(y) || "object" !== typeof y) return; use(y); }',
+		'const field = z => !!z && typeof z === "object";',
+	].join("\n"));
+	const { report } = scanImplementations(root, [{path:"a.ts"}, {path:"b.js"}]);
+	const matches = report.findings.filter(f => f.sequences.some(s => s[0] === "object guard"));
+	assert.deepEqual(matches.map(f => f.sites.map(s => s.name)), [["record", "entry"], ["object", "field"]]);
+});
+
+test("repeated branch exits retain independent ranges and module work leaves the function index intact", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-workflow-regions-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	const source = [
+		"function route(primary) {",
+		"  if (primary) { claim(primary); persist(primary); return announce(primary); }",
+		"  else { claim(fallback); persist(fallback); return announce(fallback); }",
+		"}",
+		"class Boot { static { lookup(); resolveConfig(); boot(); } }",
+		"class Setup { static source = lookup(); static config = resolveConfig(); static ready = boot(); }",
+		"class Instance { field = lookup(); config = resolveConfig(); ready = boot(); }",
+	].join("\n");
+	writeFileSync(join(root, "logic.ts"), source);
+	writeFileSync(join(root, "run.mjs"), "lookup(); resolveConfig(); boot();");
+	const { report, additionalPairs, locate } = scanImplementations(root, [{path:"logic.ts"}, {path:"run.mjs"}], { retainSource: true });
+	assert.equal(report.units, 1);
+	assert.equal(locate("logic.ts", source).length, 1);
+	const branches = report.findings.find(f => f.sequences.some(sequence => sequence[0] === "branch"));
+	assert.deepEqual(branches.sites.map(site => site.line), [2, 3]);
+	assert.ok(additionalPairs.some(({unit, candidate}) => unit.code.includes("claim(primary)") && candidate.code.includes("claim(fallback)")));
+	assert.ok(report.findings.some(f => f.sites.map(site => site.name).join() === "<static>,<static>,<instance>,<module>"));
+});
+
+test("module, functions and their class initializers own distinct calls even with overlapping spans", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-workflow-owners-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	const calls = "openStore(); restoreState(); launch();";
+	writeFileSync(join(root, "boot.js"), [
+		"openStore();",
+		`function first() { ${calls} class A { static { ${calls} } } }`,
+		`function second() { class B { static { ${calls} } } }`,
+		"restoreState(); launch();",
+	].join("\n"));
+	const { report } = scanImplementations(root, [{ path: "boot.js" }]);
+	const flow = report.findings.find(f => f.sequences.some(s => s.join() === "openStore,restoreState,launch"));
+	assert.deepEqual(flow.sites.map(s => s.name), ["<module>", "first", "<static>", "<static>"]);
+});
+
+test("rank formulas match when only the length factor moves, preserving noncommutative operations", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-rank-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	writeFileSync(join(root, "stats.ts"), [
+		"function rank(list, q) { if (!list.length) return NaN; const sorted = [...list].sort((a,b) => a-b); return sorted[Math.floor(q * sorted.length)]; }",
+		"function percentile(samples, p) { if (!samples.length) return NaN; const values = [...samples].sort((x,y) => x-y); return values[Math.floor(values.length * p)]; }",
+		"function divisor(list, q) { if (!list.length) return NaN; const sorted = [...list].sort((a,b) => a-b); return sorted[Math.floor(q / sorted.length)]; }",
+	].join("\n"));
+	const { report } = scanImplementations(root, [{path:"stats.ts"}]);
+	assert.deepEqual(report.findings.filter(f => f.kind === "implementation").map(f => f.sites.map(s => s.name)), [["rank","percentile"]]);
+});
+
+test("short type-dependent projections preserve the constructor and fallback", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-conditional-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	writeFileSync(join(root, "cause.ts"), [
+		"const brief = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);",
+		"function label(err) { return err instanceof Error ? err.message : String(err); }",
+		"const other = err => err instanceof TypeError ? err.message : String(err);",
+		"const custom = err => err instanceof Error ? err.message : describe(err);",
+	].join("\n"));
+	const { report } = scanImplementations(root, [{ path: "cause.ts" }]);
+	assert.deepEqual(report.findings.map(f => f.sites.map(s => s.name)), [["brief", "label"]]);
 });

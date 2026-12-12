@@ -17,7 +17,7 @@
  *   stale, and pruned as above).
  * Only the lifecycle writes them.
  */
-import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, readdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { harnessLog } from "../harness-log.ts";
 import { isMissingFileError, writeFileAtomicSync } from "../storage/atomic-file.ts";
@@ -109,7 +109,6 @@ export function forgetBundleWhole(home: OrchestrationHome, parentSessionId: stri
 export function recordRetentionInFlight(home: OrchestrationHome, parentSessionId: string): void {
 	const entry = indexEntry(home, parentSessionId);
 	if (exists(entry)) return;
-	mkdirSync(indexDir(home), { recursive: true });
 	writeFileAtomicSync(entry, `${parentSessionId}\n`);
 }
 

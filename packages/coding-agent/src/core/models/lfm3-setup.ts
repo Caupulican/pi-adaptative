@@ -17,13 +17,10 @@ import { isMeteredSpend } from "../orchestration/risk-budget.ts";
 import { ownerSessionStorageRoots } from "../orchestration/session-bundle-lifecycle.ts";
 import { type Lfm3FitnessModality, runLfm3ModalityFitness } from "../research/lfm3-modality-fitness.ts";
 import { isProbeAllFailed, projectModelFitnessReport } from "../research/model-fitness.ts";
-import { SystemOneReviewer } from "../review/typesafe-reviewer.ts";
 import { createAgentSession } from "../sdk.ts";
-import { createCredentialTextRedactor, redactCredentialValues } from "../secrets/credential-manager.ts";
 import { InMemorySettingsStorage, SettingsManager } from "../settings-manager.ts";
 import { systemOneAccessFromSession } from "../system-one/access.ts";
-import { SystemOneJevAdapter } from "../system-one/adapter.ts";
-import { createSystemOneConfig } from "../system-one/config.ts";
+import { createSystemOneAdapter } from "../system-one/session-source.ts";
 import type { ToolProbeResult } from "../tool-protocol-controller.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
@@ -76,7 +73,7 @@ function createFitnessSettings(
 	cwd: string,
 ): SettingsManager {
 	const projected = structuredClone(settings.settings);
-	projected.modelFavorites = settings.getModelFavoritesIncluding(refs);
+	projected.modelFavorites = settings.getModelFavorites(refs);
 	projected.enabledModels = [...refs];
 	projected.localRuntimes = {
 		...projected.localRuntimes,
@@ -106,21 +103,7 @@ export async function setupLfm3(options: Lfm3SetupOptions): Promise<void> {
 	);
 	const manager = SessionManager.create(options.cwd, ownerSessionStorageRoots(options.agentDir));
 	options.log(`Fitness session ${manager.getSessionId()} in ${options.cwd}`);
-	const reviewer = new SystemOneReviewer({
-		access,
-		usage: sessionSemanticUsageOf(manager),
-		credentialBoundary: {
-			getSensitiveValues: async () => registry.getKnownCredentialValues(),
-			createSensitiveTextRedactor: (extra: readonly string[] = []) =>
-				createCredentialTextRedactor([...registry.getKnownCredentialValues(), ...extra]),
-			redactSensitiveText: (text: string, extra: readonly string[] = []) =>
-				redactCredentialValues(text, [...registry.getKnownCredentialValues(), ...extra]),
-		},
-	});
-	const adapter = new SystemOneJevAdapter(reviewer, createSystemOneConfig({ enabled: true }), {
-		access,
-		getUserKeys: () => access.keys(),
-	});
+	const { reviewer, adapter } = createSystemOneAdapter({ access, registry, usage: sessionSemanticUsageOf(manager) });
 	const evidence: { at: string; stages: unknown[]; activated: boolean } = {
 		at: new Date().toISOString(),
 		stages: [{ stage: "session", id: manager.getSessionId(), cwd: options.cwd, file: manager.getSessionFile() }],
@@ -423,13 +406,7 @@ export async function setupLfm3(options: Lfm3SetupOptions): Promise<void> {
 				});
 				if (!validatedSummary.ok)
 					throw new Error(`History summary model is not usable: ${validatedSummary.reason}`);
-				const names = settings.getActiveResourceProfileNames();
-				const profile = resolveProfileModelSettings({
-					activeProfileNames: names,
-					registry: settings.getProfileRegistry(),
-					modelRegistry: registry,
-					cwd: options.cwd,
-				});
+				const profile = resolveProfileModelSettings(settings, registry, options.cwd);
 				if (
 					profile.error ||
 					(profile.model && !successful.includes(`${profile.model.provider}/${profile.model.id}`)) ||
@@ -481,10 +458,7 @@ export async function setupLfm3(options: Lfm3SetupOptions): Promise<void> {
 						);
 					}
 					for (const name of orchestration.resourceProfileNames) {
-						const resource =
-							name.startsWith("./") || name.startsWith("../")
-								? settings.getProfileRegistry().resolveProfileRef(name, options.cwd)
-								: settings.getProfileRegistry().getProfile(name);
+						const resource = settings.getProfileRegistry().resolveProfileRef(name, options.cwd);
 						if (!resource) throw new Error(`Active orchestration resource profile ${name} could not be resolved`);
 						const router = resource.modelRouter;
 						if (

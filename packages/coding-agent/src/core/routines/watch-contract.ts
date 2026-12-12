@@ -10,7 +10,7 @@ import { join, parse } from "node:path";
 import { StringEnum } from "@caupulican/pi-ai/typebox-helpers";
 import { Type } from "typebox";
 import type { InterfaceText } from "../language/interface-text.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { hasOnlyKeys, isCanonicalIsoTimestamp, isPlainRecord } from "../util/value-guards.ts";
 
 /** Shortest cadence of a timer-based condition, and the one an omitted `everyMs` takes. */
 export const WATCH_MIN_EVERY_MS = 1_000;
@@ -467,9 +467,7 @@ export function parseWatchFiredEvent(value: unknown): WatchFiredEvent {
 	}
 	const observedAt = value.observedAt;
 	if (
-		typeof observedAt !== "string" ||
-		!Number.isFinite(Date.parse(observedAt)) ||
-		new Date(observedAt).toISOString() !== observedAt ||
+		!isCanonicalIsoTimestamp(observedAt) ||
 		typeof value.label !== "string" ||
 		value.label.length > MAX_WATCH_LABEL_CHARS ||
 		value.label.includes("\0") ||

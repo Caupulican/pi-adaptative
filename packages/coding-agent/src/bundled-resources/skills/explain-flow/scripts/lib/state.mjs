@@ -6,7 +6,7 @@
 
 import { batchAt, batchHitSchedule } from "./batch.mjs";
 import { cornerPath, easeInOut, easeSpeed, pointAt } from "./geometry.mjs";
-import { HOP_SECONDS, roundText } from "./metrics.mjs";
+import { HOP_SECONDS, ringProgress, roundText } from "./metrics.mjs";
 import { slotsAt } from "./slots.mjs";
 import { runInRound } from "./stays.mjs";
 import { keptText, trialAt } from "./trial.mjs";
@@ -18,7 +18,6 @@ const EMIT_PULSE_SECONDS = 0.7;
 const ARRIVE_PULSE_SECONDS = 1.8;
 /** How long a rail's dots take to make room for a new one. */
 export const RAIL_SLIDE_SECONDS = 0.5;
-export const RAIL_RING_SECONDS = 1.4;
 const PHASE_BLEND_SECONDS = 0.28;
 
 function wrap(value, loop) {
@@ -30,10 +29,9 @@ function between(a, b, amount) {
 }
 
 /** Where an item rests inside the station of a stay. */
-function restingPlace(segment) {
-	const { node } = segment;
+function restingPlace(node, slotIndex) {
 	if (node.kind === "queue") {
-		const slot = node.shape.slots[segment.slot ?? 0];
+		const slot = node.shape.slots[slotIndex];
 		return { x: slot.x + slot.w / 2, y: slot.y + slot.h / 2 - 2 };
 	}
 	return node.shape.bench;
@@ -44,7 +42,8 @@ function itemOnWire(segment, local, first) {
 	const part = (local - segment.from) / span;
 	const along = segment.wire.path.length * easeInOut(part);
 	const at = pointAt(segment.wire.path, along);
-	const trail = Math.min(along, (segment.wire.path.length / span) * easeSpeed(part) * TRAIL_SECONDS);
+	const speed = easeSpeed(part);
+	const trail = Math.min(along, (segment.wire.path.length / span) * speed * TRAIL_SECONDS);
 	return {
 		x: at.x,
 		y: at.y,
@@ -57,23 +56,20 @@ function itemOnWire(segment, local, first) {
 		carryAlpha: Math.min(1, Math.max(0, (Math.min(along, segment.wire.path.length - along) - 28) / 20)),
 		passed: segment.passed,
 		wire: segment.wire,
-		pace: easeSpeed(part) / 3,
+		pace: speed / 3,
 	};
 }
 
-function itemInStation(segment, local) {
-	const since = local - segment.from;
-	const left = segment.to - local;
-	const rest = restingPlace(segment);
+function itemInStation(node, { slot, since, left, enter, exit, tone }) {
+	const rest = restingPlace(node, slot);
 	let place = rest;
 	let alpha = 1;
-	if (since < HOP_SECONDS) place = between(segment.enter, rest, easeInOut(since / HOP_SECONDS));
+	if (since < HOP_SECONDS) place = between(enter, rest, easeInOut(since / HOP_SECONDS));
 	else if (left < HOP_SECONDS) {
-		if (segment.exit) place = between(rest, segment.exit, easeInOut(1 - left / HOP_SECONDS));
+		if (exit) place = between(rest, exit, easeInOut(1 - left / HOP_SECONDS));
 		else alpha = left / HOP_SECONDS;
 	}
-	const failed = segment.result === "fail" && since / (segment.to - segment.from) > 0.8;
-	return { x: place.x, y: place.y, angle: 0, tone: failed ? "fail" : segment.tone, alpha, trail: undefined };
+	return { x: place.x, y: place.y, angle: 0, tone, alpha, trail: undefined };
 }
 
 /** What a station shows for the item it holds: its progress, and the phase it is in with the blend from the last. */
@@ -88,6 +84,7 @@ function stayOf(segment, local) {
 		slot: segment.slot ?? 0,
 		progress,
 		since,
+		settle: Math.min(1, since / 0.25),
 		left: segment.to - local,
 		enter: segment.enter,
 		exit: segment.exit,
@@ -114,28 +111,24 @@ function railAt(scene, node, now, periodNow) {
 		for (const landing of run.landings)
 			if (landing.node === node) {
 				const at = run.start + landing.at;
-				landings.push({ run, at, age: wrap(now - at, scene.loop), result: landing.result, mark: landing.mark, trial: landing.trial });
+				const latest = Math.floor((periodNow - at) / scene.loop);
+				landings.push({ run, latest, age: wrap(now - at, scene.loop), result: landing.result, mark: landing.mark, trial: landing.trial });
 			}
-	if (landings.length === 0) return { dots: [], slide: 1, newest: undefined, ring: undefined };
 	landings.sort((a, b) => a.age - b.age);
 	const dots = [];
-	for (let cycle = 0; dots.length <= node.dots; cycle++) {
-		let shown = 0;
+	// A skipped round can have older landings behind it. Only a single round repeats before the period.
+	const cycles = scene.rounds === 1 ? node.dots + 1 : scene.rounds;
+	for (let cycle = 0; landings.length && cycle < cycles && dots.length <= node.dots; cycle++) {
 		for (const landing of landings) {
 			if (dots.length > node.dots) break;
-			// The round the landing is from: the rounds that passed since it landed, less the ones already shown.
-			const landed = Math.floor((periodNow - landing.at) / scene.loop) - cycle;
-			if (scene.rounds > 1 && landed < 0) continue;
-			const landedRound = scene.rounds > 1 ? landed : 0;
-			if (!runInRound(landing.run, landedRound)) continue;
+			const landedRound = scene.rounds === 1 ? 0 : landing.latest - cycle;
+			if (landedRound < 0 || !runInRound(landing.run, landedRound)) continue;
 			dots.push({
 				age: landing.age + cycle * scene.loop,
 				result: landing.result,
 				mark: roundText(keptText(landing.mark, scene, landing.trial, landedRound), landedRound, scene.vars),
 			});
-			shown++;
 		}
-		if (shown === 0) break;
 	}
 	if (dots.length === 0) return { dots: [], slide: 1, newest: undefined, ring: undefined };
 	const newest = dots[0];
@@ -143,7 +136,7 @@ function railAt(scene, node, now, periodNow) {
 		dots,
 		slide: easeInOut(Math.min(1, newest.age / RAIL_SLIDE_SECONDS)),
 		newest,
-		ring: newest.age < RAIL_RING_SECONDS ? newest.age / RAIL_RING_SECONDS : undefined,
+		ring: ringProgress(newest.age),
 	};
 }
 
@@ -221,10 +214,11 @@ export function stateAt(scene, time) {
 			// What it carries may name the candidate its last trial kept in this round.
 			items.push({ run, ...item, carry: keptText(item.carry, scene, item.trial, round) });
 		} else {
+			const stay = stayOf(segment, local);
 			if (segment.node.kind !== "card" && segment.node.kind !== "batch")
-				items.push({ run, ...itemInStation(segment, local) });
+				items.push({ run, ...itemInStation(segment.node, stay) });
 			const held = stays.get(segment.node.id) ?? [];
-			held.push(stayOf(segment, local));
+			held.push(stay);
 			stays.set(segment.node.id, held);
 		}
 	}

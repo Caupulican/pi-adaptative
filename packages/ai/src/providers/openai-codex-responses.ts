@@ -52,12 +52,18 @@ import {
 	createAssistantMessageDiagnostic,
 	formatThrownValue,
 } from "../utils/diagnostics.ts";
-import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
+import { formatProviderError, getHeaderRetryDelayMs, normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
+import {
+	DEFAULT_MAX_RETRY_DELAY_MS,
+	RetryDelayExceededError,
+	validateServerRetryDelayMs,
+} from "../utils/provider-retry.ts";
 import { isQuotaExhaustedMessage } from "../utils/quota-exhaustion.ts";
 import { StreamingLineDecoder } from "../utils/streaming-lines.ts";
 import { uuidv7 } from "../utils/uuid.ts";
+import { asRecord, isNonNullObject, isRecord, trimmedString } from "../utils/value-guards.ts";
 import {
 	buildOpenAICodexHeaders,
 	DEFAULT_OPENAI_CODEX_BASE_URL,
@@ -95,7 +101,7 @@ import {
 	type OpenAIResponsesStreamOptions,
 	processResponsesStream,
 } from "./openai-responses-shared.ts";
-import { buildClampedSimpleOptions, prepareProviderWireSend } from "./provider-runtime.ts";
+import { buildClampedSimpleOptions, prepareProviderWireSend, requireProviderApiKey } from "./provider-runtime.ts";
 
 // ============================================================================
 // Configuration
@@ -103,7 +109,6 @@ import { buildClampedSimpleOptions, prepareProviderWireSend } from "./provider-r
 
 const DEFAULT_MAX_RETRIES = 0;
 const BASE_DELAY_MS = 1000;
-const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 const CODEX_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
 const WEBSOCKET_CONNECTION_LIMIT_ERROR_CODE = "websocket_connection_limit_reached";
 const WEBSOCKET_CONNECTION_LIMIT_RETRIES = 1;
@@ -202,46 +207,7 @@ function isRetryableError(status: number, errorText: string): boolean {
 	);
 }
 
-function getRetryAfterDelayMs(headers: Headers): number | undefined {
-	const retryAfterMs = headers.get("retry-after-ms");
-	if (retryAfterMs !== null) {
-		const millis = Number(retryAfterMs);
-		if (Number.isFinite(millis)) {
-			return Math.max(0, millis);
-		}
-	}
-
-	const retryAfter = headers.get("retry-after");
-	if (!retryAfter) {
-		return undefined;
-	}
-
-	const seconds = Number(retryAfter);
-	if (Number.isFinite(seconds)) {
-		return Math.max(0, seconds * 1000);
-	}
-
-	const date = Date.parse(retryAfter);
-	if (!Number.isNaN(date)) {
-		return Math.max(0, date - Date.now());
-	}
-
-	return undefined;
-}
-
-class RetryDelayExceededError extends Error {}
-
 class CodexFinalHttpError extends Error {}
-
-function validateRetryDelayMs(delayMs: number, options?: StreamOptions): number {
-	const maxRetryDelayMs = options?.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
-	if (maxRetryDelayMs > 0 && delayMs > maxRetryDelayMs) {
-		throw new RetryDelayExceededError(
-			`Server requested ${Math.ceil(delayMs / 1000)}s retry delay (max: ${Math.ceil(maxRetryDelayMs / 1000)}s)`,
-		);
-	}
-	return delayMs;
-}
 
 function normalizeTimeoutMs(value: number | undefined): number | undefined {
 	if (value === undefined) return undefined;
@@ -344,9 +310,8 @@ function appendCodexRateLimitDiagnostic(
 	];
 }
 
-function codexEventRateLimitWindow(value: unknown): CodexRateLimitWindow | undefined {
-	if (!value || typeof value !== "object") return undefined;
-	const raw = value as Record<string, unknown>;
+function codexEventRateLimitWindow(raw: unknown): CodexRateLimitWindow | undefined {
+	if (!isNonNullObject(raw)) return undefined;
 	const window: CodexRateLimitWindow = {};
 	if (typeof raw.used_percent === "number") window.usedPercent = raw.used_percent;
 	if (typeof raw.window_minutes === "number") window.windowMinutes = raw.window_minutes;
@@ -367,17 +332,13 @@ async function* withCodexRateLimitEvents(
 			yield event;
 			continue;
 		}
-		const details =
-			event.rate_limits && typeof event.rate_limits === "object"
-				? (event.rate_limits as Record<string, unknown>)
-				: {};
+		const details = isNonNullObject(event.rate_limits) ? event.rate_limits : {};
 		const limitName = [event.metered_limit_name, event.limit_name].find(
 			(name) => typeof name === "string" && name.length > 0,
 		);
 		const primary = codexEventRateLimitWindow(details.primary);
 		const secondary = codexEventRateLimitWindow(details.secondary);
-		const rawCredits =
-			event.credits && typeof event.credits === "object" ? (event.credits as Record<string, unknown>) : undefined;
+		const rawCredits = isNonNullObject(event.credits) ? event.credits : undefined;
 		const credits: CodexCreditsSnapshot | undefined =
 			typeof rawCredits?.has_credits === "boolean" && typeof rawCredits.unlimited === "boolean"
 				? {
@@ -453,8 +414,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					...(tool.neverDefer === true ? { neverDefer: true } : {}),
 				})),
 			};
-			const apiKey = options?.apiKey;
-			if (!apiKey) throw new Error(`No API key for provider: ${model.provider}`);
+			const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 			const requestStartedAt = Date.now();
 
 			const accountId = requireOpenAICodexAccountId(apiKey);
@@ -690,11 +650,11 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					}
 					const errorText = await response.text();
 					if (attempt < maxRetries && isRetryableError(response.status, errorText)) {
-						const retryAfterDelayMs = getRetryAfterDelayMs(response.headers);
+						const retryAfterDelayMs = getHeaderRetryDelayMs(response.headers, Number);
 						await abortableSleep(
 							retryAfterDelayMs === undefined
 								? BASE_DELAY_MS * 2 ** attempt
-								: validateRetryDelayMs(retryAfterDelayMs, options),
+								: validateServerRetryDelayMs(retryAfterDelayMs, options?.maxRetryDelayMs),
 							options?.signal,
 						);
 						attempt++;
@@ -1061,17 +1021,14 @@ class CodexApiError extends Error {
 	}
 }
 
-function parseCodexMisalignment(value: unknown): CodexMisalignmentDetails | undefined {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-	const record = value as Record<string, unknown>;
-	const text = (field: unknown) => (typeof field === "string" && field.trim() ? field.trim() : undefined);
-	const steer =
-		record.steer && typeof record.steer === "object"
-			? text((record.steer as { message?: unknown }).message)
-			: undefined;
+function parseCodexMisalignment(record: unknown): CodexMisalignmentDetails | undefined {
+	if (!isRecord(record)) return undefined;
+	const errorType = trimmedString(record.error_type);
+	const detailedExplanation = trimmedString(record.detailed_explanation);
+	const steer = isNonNullObject(record.steer) ? trimmedString(record.steer.message) : undefined;
 	const details = {
-		...(text(record.error_type) ? { errorType: text(record.error_type) } : {}),
-		...(text(record.detailed_explanation) ? { detailedExplanation: text(record.detailed_explanation) } : {}),
+		...(errorType ? { errorType } : {}),
+		...(detailedExplanation ? { detailedExplanation } : {}),
 		...(steer ? { steer } : {}),
 	};
 	return Object.keys(details).length > 0 ? details : undefined;
@@ -1132,10 +1089,7 @@ async function* mapCodexEvents(events: AsyncIterable<Record<string, unknown>>): 
 		if (!type) continue;
 
 		if (type === "error") {
-			const nestedError =
-				event.error && typeof event.error === "object" && !Array.isArray(event.error)
-					? (event.error as Record<string, unknown>)
-					: undefined;
+			const nestedError = asRecord(event.error);
 			const rawCode = nestedError?.code ?? event.code;
 			const rawMessage = nestedError?.message ?? event.message;
 			const code = typeof rawCode === "string" ? rawCode : "";
@@ -1230,12 +1184,11 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 			if (signal?.aborted) {
 				throw new Error("Request was aborted");
 			}
-			const { done, value } = await reader.read();
+			const chunk = await reader.read();
 			if (signal?.aborted) {
 				throw new Error("Request was aborted");
 			}
-			const decoded = done ? decoder.decode() : decoder.decode(value, { stream: true });
-			for (const line of lines.push(decoded)) {
+			for (const line of lines.pushBytes(decoder, chunk)) {
 				if (line.length === 0) {
 					const event = parseSSELines(frameLines);
 					frameLines = [];
@@ -1245,11 +1198,7 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 				}
 				appendFrameLine(line);
 			}
-			if (done) {
-				const finalLine = lines.finish();
-				if (finalLine !== undefined) {
-					appendFrameLine(finalLine);
-				}
+			if (chunk.done) {
 				const finalEvent = parseSSELines(frameLines);
 				if (finalEvent !== undefined) yield finalEvent;
 				break;
@@ -1376,24 +1325,20 @@ async function decodeWebSocketData(data: unknown): Promise<string | null> {
 		assertWebSocketFrameSize(data.length, "character");
 		return data;
 	}
-	const decoder = new TextDecoder("utf-8", { fatal: true });
-	if (data instanceof ArrayBuffer) {
-		assertWebSocketFrameSize(data.byteLength, "byte");
-		return decoder.decode(new Uint8Array(data));
-	}
-	if (ArrayBuffer.isView(data)) {
-		const view = data as ArrayBufferView;
-		assertWebSocketFrameSize(view.byteLength, "byte");
-		return decoder.decode(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
-	}
-	if (data && typeof data === "object" && "arrayBuffer" in data) {
+	if (
+		data &&
+		typeof data === "object" &&
+		!(data instanceof ArrayBuffer) &&
+		!ArrayBuffer.isView(data) &&
+		"arrayBuffer" in data
+	) {
 		const blobLike = data as { size?: unknown; arrayBuffer: () => Promise<ArrayBuffer> };
 		if (typeof blobLike.size === "number") assertWebSocketFrameSize(blobLike.size, "byte");
-		const arrayBuffer = await blobLike.arrayBuffer();
-		assertWebSocketFrameSize(arrayBuffer.byteLength, "byte");
-		return decoder.decode(new Uint8Array(arrayBuffer));
+		data = await blobLike.arrayBuffer();
 	}
-	return null;
+	if (!(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) return null;
+	assertWebSocketFrameSize(data.byteLength, "byte");
+	return new TextDecoder("utf-8", { fatal: true }).decode(data);
 }
 
 async function* parseWebSocket(
@@ -1431,28 +1376,19 @@ async function* parseWebSocket(
 		queuedStallingMessages = 0;
 	};
 	const hasPendingMessageWork = () => decodingMessage || messageDataIndex < messageDataQueue.length;
-	const finishDeferredSocketFailure = () => {
-		if (hasPendingMessageWork() || done || !deferredSocketFailure) return;
-		if (!sawCompletion && !failed) failed = deferredSocketFailure;
-		deferredSocketFailure = null;
+	const failStream = (error: Error) => {
+		failed = error;
 		done = true;
 		clearPendingMessageData();
 		wake();
 	};
-	const finishOrDeferSocketFailure = (error: Error) => {
-		if (sawCompletion) {
-			done = true;
-			wake();
-			return;
-		}
-		if (hasPendingMessageWork()) {
-			deferredSocketFailure ??= error;
-			return;
-		}
-		if (!failed) failed = error;
-		done = true;
-		clearPendingMessageData();
-		wake();
+	const finishOrDeferSocketFailure = (error?: Error) => {
+		// A queued completion or decode failure takes precedence over a later socket close.
+		if (done) return;
+		if (error) deferredSocketFailure ??= error;
+		if (!deferredSocketFailure || hasPendingMessageWork()) return;
+		failStream(deferredSocketFailure);
+		deferredSocketFailure = null;
 	};
 	const messageDecodeError = (cause: unknown, text: string | null): CodexProtocolError =>
 		cause instanceof CodexProtocolError
@@ -1462,12 +1398,9 @@ async function* parseWebSocket(
 					payload: text,
 				});
 	const failMessageDecode = (cause: unknown, text: string | null) => {
-		failed = messageDecodeError(cause, text);
 		messageAdmissionClosed = true;
 		deferredAdmissionFailure = null;
-		done = true;
-		clearPendingMessageData();
-		wake();
+		failStream(messageDecodeError(cause, text));
 	};
 	const rejectMessageAdmission = (cause: unknown) => {
 		const error = messageDecodeError(cause, null);
@@ -1518,7 +1451,7 @@ async function* parseWebSocket(
 				deferredAdmissionFailure = null;
 				failMessageDecode(error, null);
 			} else {
-				finishDeferredSocketFailure();
+				finishOrDeferSocketFailure();
 			}
 		}
 	};
@@ -1568,12 +1501,7 @@ async function* parseWebSocket(
 		finishOrDeferSocketFailure(extractWebSocketCloseError(event));
 	};
 
-	const onAbort = () => {
-		failed = new Error("Request was aborted");
-		done = true;
-		clearPendingMessageData();
-		wake();
-	};
+	const onAbort = () => failStream(new Error("Request was aborted"));
 
 	socket.addEventListener("message", onMessage);
 	socket.addEventListener("error", onError);
@@ -1601,10 +1529,8 @@ async function* parseWebSocket(
 				if (idleTimeoutMs !== undefined && idleTimeoutMs > 0) {
 					timeout = setTimeout(() => {
 						const error = new Error(`WebSocket idle timeout after ${idleTimeoutMs}ms`);
-						failed = error;
-						done = true;
-						clearPendingMessageData();
 						pending = null;
+						failStream(error);
 						closeWebSocketSilently(socket, 1000, "idle_timeout");
 						reject(error);
 					}, idleTimeoutMs);
@@ -1638,7 +1564,7 @@ function requestBodyWithoutInput(body: RequestBody): RequestBody {
 
 function jsonValuesEqual(left: unknown, right: unknown): boolean {
 	if (Object.is(left, right)) return true;
-	if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
+	if (!isNonNullObject(left) || !isNonNullObject(right)) return false;
 	if (Array.isArray(left) || Array.isArray(right)) {
 		if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
 		for (let index = 0; index < left.length; index++) {
@@ -1646,17 +1572,15 @@ function jsonValuesEqual(left: unknown, right: unknown): boolean {
 		}
 		return true;
 	}
-	const leftRecord = left as Record<string, unknown>;
-	const rightRecord = right as Record<string, unknown>;
 	let leftKeyCount = 0;
 	let rightKeyCount = 0;
-	for (const key in leftRecord) {
-		if (leftRecord[key] === undefined) continue;
+	for (const key in left) {
+		if (left[key] === undefined) continue;
 		leftKeyCount++;
-		if (!jsonValuesEqual(leftRecord[key], rightRecord[key])) return false;
+		if (!jsonValuesEqual(left[key], right[key])) return false;
 	}
-	for (const key in rightRecord) {
-		if (rightRecord[key] !== undefined) rightKeyCount++;
+	for (const key in right) {
+		if (right[key] !== undefined) rightKeyCount++;
 	}
 	return leftKeyCount === rightKeyCount;
 }
@@ -1674,35 +1598,24 @@ function appendCachedWebSocketInput(
 }
 
 function responseItemsMatchAfterRedaction(actual: unknown, expected: unknown): boolean {
+	if (!isRecord(actual) || !isRecord(expected)) return false;
 	if (
-		!actual ||
-		!expected ||
-		typeof actual !== "object" ||
-		typeof expected !== "object" ||
-		Array.isArray(actual) ||
-		Array.isArray(expected)
+		typeof actual.type !== "string" ||
+		actual.type !== expected.type ||
+		typeof actual.id !== "string" ||
+		actual.id.length === 0 ||
+		actual.id !== expected.id
 	) {
 		return false;
 	}
-	const actualRecord = actual as Record<string, unknown>;
-	const expectedRecord = expected as Record<string, unknown>;
-	if (
-		typeof actualRecord.type !== "string" ||
-		actualRecord.type !== expectedRecord.type ||
-		typeof actualRecord.id !== "string" ||
-		actualRecord.id.length === 0 ||
-		actualRecord.id !== expectedRecord.id
-	) {
-		return false;
+	if (actual.type === "reasoning") {
+		return actual.encrypted_content === expected.encrypted_content;
 	}
-	if (actualRecord.type === "reasoning") {
-		return actualRecord.encrypted_content === expectedRecord.encrypted_content;
+	if (actual.type === "message") {
+		return actual.role === expected.role;
 	}
-	if (actualRecord.type === "message") {
-		return actualRecord.role === expectedRecord.role;
-	}
-	if (actualRecord.type === "function_call") {
-		return actualRecord.call_id === expectedRecord.call_id && actualRecord.name === expectedRecord.name;
+	if (actual.type === "function_call") {
+		return actual.call_id === expected.call_id && actual.name === expected.name;
 	}
 	return false;
 }

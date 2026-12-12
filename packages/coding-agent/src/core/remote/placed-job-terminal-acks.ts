@@ -6,7 +6,7 @@
  */
 import type { WorkerLifecycle } from "../delegation/worker-lifecycle.ts";
 import { placedJobRef } from "./job-protocol.ts";
-import { placedJobFinished } from "./job-store.ts";
+import { finishedPlacedJobReferences, JobStore, placedJobFinished } from "./job-store.ts";
 
 /** What an acknowledgement reads from its owner: the live worker lifecycle, the agent directory, and whether it is disposed. */
 export interface PlacedJobAckPorts {
@@ -28,7 +28,9 @@ export class PlacedJobTerminalAcks {
 	 * Queues one pass for the references not already queued, and returns before it runs: reading a terminal can append to the
 	 * runtime, and a caller may be inside a lane-record listener. A lane with no terminal yet is left as it is.
 	 */
-	acknowledge(references: readonly string[]): void {
+	acknowledge(
+		references: readonly string[] = finishedPlacedJobReferences(new JobStore(this.ports.agentDir()).in.list()),
+	): void {
 		const fresh = references.filter((ref) => !this.queued.has(ref));
 		if (fresh.length === 0) return;
 		for (const ref of fresh) this.queued.add(ref);

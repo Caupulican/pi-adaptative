@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { readNoul } from "../decision/noul.ts";
 import {
 	noteDecisionTrace,
@@ -19,6 +19,12 @@ import type {
 	SemanticRule,
 	TaskPostflightRuleInput,
 } from "./types.ts";
+import { isBlockingViolation } from "./types.ts";
+
+export interface ProjectRuleEngine {
+	getDecisionEngine(): DecisionEngine | undefined;
+	isSystemOneConfigured(): boolean;
+}
 
 export interface DecisionEngineProgram {
 	readonly schema_version: "2.0";
@@ -57,48 +63,14 @@ function markerField<T extends string>(fields: string, name: string, allowed: re
 	return allowed.find((candidate) => candidate === value);
 }
 
-export class SemanticRuleRegistry {
-	private readonly rules = new Map<string, SemanticRule>();
-
-	register(rule: SemanticRule): void {
-		this.rules.set(rule.rule_id, rule);
-	}
-
-	registerAll(rules: readonly SemanticRule[]): void {
-		for (const rule of rules) {
-			this.register(rule);
-		}
-	}
-
-	get(id: string): SemanticRule | undefined {
-		return this.rules.get(id);
-	}
-
-	list(): readonly SemanticRule[] {
-		return Array.from(this.rules.values());
-	}
-
-	applicable(changedFiles: readonly string[], phase: RulePhase): SemanticRule[] {
-		return Array.from(this.rules.values()).filter((rule) => {
-			if (!rule.enabled || rule.phase !== phase) return false;
-			if (!rule.scope || rule.scope.length === 0 || rule.scope.includes("*") || rule.scope.includes("**/*")) {
-				return true;
-			}
-			return changedFiles.some((file) =>
-				rule.scope?.some((scopePattern) => {
-					if (scopePattern.endsWith("/**")) {
-						const prefix = scopePattern.slice(0, -3);
-						return file.startsWith(prefix);
-					}
-					if (scopePattern.includes("*")) {
-						const regex = new RegExp(`^${scopePattern.replace(/\./g, "\\.").replace(/\*/g, ".*")}$`);
-						return regex.test(file);
-					}
-					return file.includes(scopePattern) || file.startsWith(scopePattern);
-				}),
-			);
-		});
-	}
+function matchesScope({ scope }: SemanticRule, changedFiles: readonly string[]): boolean {
+	if (!scope?.length || scope.includes("*") || scope.includes("**/*")) return true;
+	return scope.some((pattern) => {
+		if (pattern.endsWith("/**")) return changedFiles.some((file) => file.startsWith(pattern.slice(0, -3)));
+		if (!pattern.includes("*")) return changedFiles.some((file) => file.includes(pattern));
+		const regex = new RegExp(`^${pattern.replace(/\./g, "\\.").replace(/\*/g, ".*")}$`);
+		return changedFiles.some((file) => regex.test(file));
+	});
 }
 
 /**
@@ -108,12 +80,11 @@ export class SemanticRuleRegistry {
  * (style, process and conversation rules cannot be settled from a change). FR-041, FR-042.
  */
 export function compileRulesFromText(text: string, sourcePath: string): SemanticRule[] {
-	const digest = createHash("sha256").update(text).digest("hex");
+	const digest = sha256Hex(text);
 	const lines = text.split(/\r?\n/);
 	const rules: SemanticRule[] = [];
 
 	let currentPhase: RulePhase = "mutation";
-	let consequence: RuleConsequence = "medium";
 
 	for (let i = 0; i < lines.length; i++) {
 		const marker = SEMANTIC_RULE_MARKER.exec(lines[i]!);
@@ -138,7 +109,7 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 				.replace(/[^a-z0-9]+/g, "-")
 				.slice(0, 40)
 				.replace(/^-|-$/g, "");
-			const ruleId = `rule-${ruleSlug || randomUUID().slice(0, 8)}`;
+			const ruleId = `rule-${ruleSlug || sha256Hex(ruleText).slice(0, 16)}`;
 
 			const isDeterministic =
 				ruleText.includes("inline import") ||
@@ -147,7 +118,7 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 				ruleText.includes("hardcode key") ||
 				ruleText.includes("models.generated.ts");
 
-			consequence =
+			const consequence =
 				ruleText.toLowerCase().includes("never") || ruleText.toLowerCase().includes("mandatory")
 					? "critical"
 					: "medium";
@@ -252,83 +223,38 @@ function doubtObligation(doubt: RuleDoubt, phase: RulePhase, consequence: RuleCo
  * Implements FR-040..FR-050.
  */
 export class SemanticProjectRuleController {
-	readonly registry: SemanticRuleRegistry;
-	/** Resolved at every evaluation: an engine bound after the rules compiled is the one that judges them. */
-	private readonly getDecisionEngine: () => DecisionEngine | undefined;
-	/** Whether System One is configured for the session, so a missing engine is named as its configuration fault. */
-	private readonly isSystemOneConfigured: () => boolean;
-	private readonly repairLog: Array<{ ruleId: string; summary: string; timestamp: string }> = [];
+	readonly rules: readonly SemanticRule[];
 
-	constructor(deps: {
-		registry?: SemanticRuleRegistry;
-		getDecisionEngine?: () => DecisionEngine | undefined;
-		isSystemOneConfigured?: () => boolean;
-		initialRules?: readonly SemanticRule[];
-	}) {
-		this.registry = deps.registry ?? new SemanticRuleRegistry();
-		this.getDecisionEngine = deps.getDecisionEngine ?? (() => undefined);
-		this.isSystemOneConfigured = deps.isSystemOneConfigured ?? (() => false);
+	private readonly engine: ProjectRuleEngine;
 
-		if (deps.initialRules) {
-			this.registry.registerAll(deps.initialRules);
+	constructor(rules: readonly SemanticRule[], engine: ProjectRuleEngine) {
+		this.engine = engine;
+		// A readable slug can coincide for different instructions or for different phases of the same rule.
+		const unique = new Map<string, SemanticRule>();
+		for (const rule of rules) {
+			const prior = unique.get(rule.rule_id);
+			if (
+				prior &&
+				(prior.text !== rule.text ||
+					prior.phase !== rule.phase ||
+					prior.owner !== rule.owner ||
+					prior.consequence !== rule.consequence)
+			) {
+				const id = `${rule.rule_id}:${sha256Json([rule.text, rule.phase, rule.owner, rule.consequence]).slice(0, 16)}`;
+				unique.set(id, { ...rule, rule_id: id });
+			} else unique.set(rule.rule_id, rule);
 		}
+		this.rules = Object.freeze([...unique.values()]);
 	}
 
-	registerRule(rule: SemanticRule): SemanticRule {
-		this.registry.register(rule);
-		return rule;
-	}
-
-	getRules(): readonly SemanticRule[] {
-		return this.registry.list();
-	}
-
-	getRepairLog(): readonly { ruleId: string; summary: string; timestamp: string }[] {
-		return [...this.repairLog];
-	}
-
-	/**
-	 * FR-044: Mutation phase validation.
-	 */
-	async validateMutation(input: MutationRuleInput): Promise<RuleValidationResult> {
-		input.signal?.throwIfAborted();
-		const applicable = this.registry.applicable(input.changedFiles, "mutation");
-		return this.evaluateRules(applicable, input, "mutation");
-	}
-
-	/**
-	 * FR-045: Task postflight phase validation.
-	 */
-	async validateTaskPostflight(input: TaskPostflightRuleInput): Promise<RuleValidationResult> {
-		input.signal?.throwIfAborted();
-		const applicable = this.registry.applicable(input.changedFiles, "task_postflight");
-		return this.evaluateRules(applicable, input, "task_postflight");
-	}
-
-	/**
-	 * FR-046: Completion phase validation.
-	 */
-	async validateCompletion(input: CompletionRuleInput): Promise<RuleValidationResult> {
-		input.signal?.throwIfAborted();
-		const applicable = this.registry.applicable(input.changedFiles, "completion");
-		return this.evaluateRules(applicable, input, "completion");
-	}
-
-	private async evaluateRules(
-		applicable: readonly SemanticRule[],
-		input: {
-			objectiveId?: string;
-			taskId?: string;
-			changedFiles: readonly string[];
-			diffContent?: string;
-			boundedDiffEvidence?: string | Record<string, unknown>;
-			artifacts?: readonly unknown[];
-			evidence?: readonly unknown[];
-			fileContents?: Record<string, string>;
-			signal?: AbortSignal;
-		},
+	async validate(
 		phase: RulePhase,
+		input: MutationRuleInput & Pick<TaskPostflightRuleInput, "artifacts"> & Pick<CompletionRuleInput, "evidence">,
 	): Promise<RuleValidationResult> {
+		input.signal?.throwIfAborted();
+		const applicable = this.rules.filter(
+			(rule) => rule.enabled && rule.phase === phase && matchesScope(rule, input.changedFiles),
+		);
 		if (applicable.length === 0) {
 			return { passed: true, violations: [], checkedRules: 0 };
 		}
@@ -347,7 +273,8 @@ export class SemanticProjectRuleController {
 		// 1. Deterministic Mechanical Evaluation
 		for (const rule of deterministic) {
 			if (rule.check) {
-				const checkResult = await rule.check(input as MutationRuleInput);
+				const checkResult = await rule.check(input);
+				input.signal?.throwIfAborted();
 				if (checkResult) {
 					violations.push(checkResult);
 				}
@@ -398,6 +325,9 @@ export class SemanticProjectRuleController {
 
 		// If deterministic checks failed, return immediately
 		if (violations.length > 0) {
+			// The repair, operator projection and blocked tool result all name the same violation.
+			const blocking = violations.findIndex(isBlockingViolation);
+			if (blocking > 0) violations.unshift(...violations.splice(blocking, 1));
 			return this.toValidationResult(violations, applicable.length, input.objectiveId, input.taskId);
 		}
 
@@ -446,10 +376,10 @@ export class SemanticProjectRuleController {
 			doubts: rules.map((rule) => ({ ruleId: rule.rule_id, text: rule.text, cause: "unavailable" as const })),
 			unavailable: reason.slice(0, 500),
 		});
-		const engine = this.getDecisionEngine();
+		const engine = this.engine.getDecisionEngine();
 		if (!engine)
 			return unjudged(
-				this.isSystemOneConfigured()
+				this.engine.isSystemOneConfigured()
 					? SYSTEM_ONE_NO_ENGINE_CAUSE
 					: "no System One engine is configured for this session",
 			);
@@ -464,6 +394,7 @@ export class SemanticProjectRuleController {
 			signal?.throwIfAborted();
 			return unjudged(String(error instanceof Error ? error.message : error));
 		}
+		signal?.throwIfAborted();
 		const read = readSemanticRules(rules, phase, evaluation.answers);
 		noteDecisionTrace(engine, evaluation, {
 			decision: `${phase}: ${read.findings.length} violated, ${read.doubts.length} undecided, ${rules.length - read.findings.length - read.doubts.length} held`,
@@ -477,7 +408,7 @@ export class SemanticProjectRuleController {
 		checkedRules: number,
 		objectiveId?: string,
 		taskId?: string,
-		mode: "deterministic" | "verification" | "advisory" = "deterministic",
+		mode: "deterministic" | "verification" = "deterministic",
 	): RuleValidationResult {
 		if (violations.length === 0) {
 			// FR-049: pass is silent in operator UI
@@ -487,13 +418,13 @@ export class SemanticProjectRuleController {
 				checkedRules,
 			};
 		}
-		if (mode !== "deterministic") {
+		if (mode === "verification") {
 			return {
 				passed: false,
-				...(mode === "advisory" ? { advisory: true } : { verificationRequired: true }),
+				verificationRequired: true,
 				violations,
 				checkedRules,
-				summaryEvent: `${mode === "advisory" ? "Project rule diagnostic" : "Verify project rule findings in this lane before continuing"}: ${violations
+				summaryEvent: `Verify project rule findings in this lane before continuing: ${violations
 					.map((violation) => violation.explanation)
 					.join("; ")
 					.slice(0, 2000)}`,
@@ -521,17 +452,11 @@ export class SemanticProjectRuleController {
 				role: "implementer",
 				routing_band: "fast_code",
 			},
-			blocking: first.consequence === "critical" || first.consequence === "high",
+			blocking: isBlockingViolation(first),
 		};
 
 		// FR-050: repair event visible
 		const summaryEvent = `Rule violation detected · ${first.ruleId} · RepairWork queued`;
-		this.repairLog.push({
-			ruleId: first.ruleId,
-			summary: summaryEvent,
-			timestamp: new Date().toISOString(),
-		});
-
 		return {
 			passed: false,
 			violations,

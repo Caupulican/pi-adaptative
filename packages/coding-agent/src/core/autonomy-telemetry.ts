@@ -11,7 +11,7 @@
 import type { SessionManager } from "../kernel/node.ts";
 import type { InfraDegradationSnapshot } from "../kernel/reliability/index.ts";
 import { getProcessMemoryMb } from "../utils/process-memory.ts";
-import type { EvidenceBundle, GateOutcome, LearningDecision, WorkerClaim } from "./autonomy/contracts.ts";
+import type { GateOutcome } from "./autonomy/contracts.ts";
 import { getLaneRecordSnapshots } from "./autonomy/session-lane-record.ts";
 import type {
 	AutonomyDiagnosticSnapshot,
@@ -31,10 +31,13 @@ import {
 	hasSubagentCostSignal,
 	type SessionCostSummary,
 } from "./cost/cost-summary.ts";
+import { getWorkerClaimSnapshots } from "./delegation/session-worker-claim.ts";
 import type { GoalState } from "./goals/goal-state.ts";
 import type { LearningAuditRecord } from "./learning/learning-audit.ts";
+import { getLearningDecisionSnapshots } from "./learning/session-learning-decision.ts";
 import { getRecentModelRouterDecisions, type ModelRouterDecisionStatus } from "./model-router/status.ts";
-import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
+import { getEvidenceBundleSnapshots } from "./research/session-evidence-bundle.ts";
+import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 
 /** Custom-entry type for G3 autonomy telemetry. Distinct from the router/lane record types so a
  * telemetry consumer can filter on it without decoding operational snapshots. */
@@ -56,12 +59,6 @@ export interface AutonomyTelemetryDeps {
 	getGoalStateSnapshot(): GoalState | undefined;
 	/** Live count of active lanes from the lane tracker — never inferred from historical snapshots. */
 	getActiveLaneCount(): number;
-	/** Research evidence bundles across the complete session tree, including sibling branches. */
-	getSessionEvidenceBundleHistory(): EvidenceBundle[];
-	/** Worker-delegation claims across the complete session tree, including sibling branches. */
-	getSessionWorkerClaimHistory(): WorkerClaim[];
-	/** Learning decisions across the complete session tree, including sibling branches. */
-	getSessionLearningDecisionHistory(): LearningDecision[];
 	/** Learning audit records recorded this session. */
 	getLearningAuditRecords(): LearningAuditRecord[];
 }
@@ -88,9 +85,7 @@ export class AutonomyTelemetry {
 		try {
 			const redacted = redactTelemetryValue(event) as Record<string, unknown>;
 			const manager = this.deps.getSessionManager();
-			runOrQueueSessionMutation(manager, () =>
-				manager.appendCustomEntry(AUTONOMY_TELEMETRY_CUSTOM_TYPE, { version: 1, ...redacted }),
-			);
+			runOrQueueCustomEntry(manager, AUTONOMY_TELEMETRY_CUSTOM_TYPE, { version: 1, ...redacted });
 		} catch {
 			// Telemetry is best-effort: swallow so a sink failure cannot break the observed turn.
 		}
@@ -106,12 +101,8 @@ export class AutonomyTelemetry {
 	recordGateOutcome(outcome: GateOutcome): void {
 		this._lastAutonomyGateOutcome = outcome;
 		const at = new Date().toISOString();
-		this._gateOutcomeHistory.push({
-			outcome: outcome.outcome,
-			gate: outcome.gate,
-			reasonCode: outcome.reasonCode,
-			at,
-		});
+		const payload = { outcome: outcome.outcome, gate: outcome.gate, reasonCode: outcome.reasonCode };
+		this._gateOutcomeHistory.push({ ...payload, at });
 		while (this._gateOutcomeHistory.length > GATE_OUTCOME_HISTORY_LIMIT) {
 			this._gateOutcomeHistory.shift();
 		}
@@ -119,11 +110,7 @@ export class AutonomyTelemetry {
 		this.emitTelemetry({
 			type: AUTONOMY_TELEMETRY_EVENT_TYPES.gateOutcome,
 			timestamp: at,
-			payload: {
-				outcome: outcome.outcome,
-				gate: outcome.gate,
-				reasonCode: outcome.reasonCode,
-			},
+			payload,
 		});
 	}
 
@@ -199,10 +186,9 @@ export class AutonomyTelemetry {
 		const snapshot: AutonomyDiagnosticSnapshot = {};
 		const goal = this.deps.getGoalStateSnapshot();
 
-		const recentDecisions = getRecentModelRouterDecisions(
-			this.deps.getSessionManager().getEntries(),
-			maxEntriesPerFamily,
-		);
+		// Every historical family describes the same session tree, including sibling branches.
+		const entries = this.deps.getSessionManager().getEntries();
+		const recentDecisions = getRecentModelRouterDecisions(entries, maxEntriesPerFamily);
 		if (recentDecisions.length > 0) {
 			snapshot.routes = recentDecisions.map(
 				(decision): DiagnosticEntry => ({
@@ -242,48 +228,31 @@ export class AutonomyTelemetry {
 		}
 		if (costs.length > 0) snapshot.costs = costs;
 
-		const researchEntries: DiagnosticEntry[] = [];
-		const researchLaneRecords = getLaneRecordSnapshots(this.deps.getSessionManager().getEntries()).filter(
-			(record) => record.type === "research",
-		);
-		for (const record of researchLaneRecords.slice(-maxEntriesPerFamily)) {
-			researchEntries.push({
-				title: `Lane ${record.laneId} (${record.status})`,
-				reasonCode: record.reasonCode,
-				metadata: {
-					costUsd: record.costUsd,
-					startedAt: record.startedAt,
-					completedAt: record.completedAt,
-					goalId: record.goalId,
-				},
-			});
-		}
-		for (const bundle of this.deps.getSessionEvidenceBundleHistory().slice(-maxEntriesPerFamily)) {
+		const lanes = getLaneRecordSnapshots(entries);
+		const laneEntries = (type: "research" | "worker"): DiagnosticEntry[] =>
+			lanes
+				.filter((lane) => lane.type === type)
+				.slice(-maxEntriesPerFamily)
+				.map(({ laneId, status, reasonCode, costUsd, startedAt, completedAt, goalId }) => ({
+					title: `Lane ${laneId} (${status})`,
+					reasonCode,
+					metadata: { costUsd, startedAt, completedAt, ...(type === "research" ? { goalId } : {}) },
+				}));
+		const researchEntries = laneEntries("research");
+		for (const bundle of getEvidenceBundleSnapshots(entries).slice(-maxEntriesPerFamily)) {
 			researchEntries.push({
 				title: `Research: ${bundle.query}`,
 				metadata: { sourceCount: bundle.sources.length, findingCount: bundle.findings.length },
 			});
 		}
-		if (this.deps.getLastResearchLaneSkipReason()) {
-			researchEntries.push({ title: "Last skip", reasonCode: this.deps.getLastResearchLaneSkipReason() });
-		}
+		const skip = this.deps.getLastResearchLaneSkipReason();
+		if (skip) researchEntries.push({ title: "Last skip", reasonCode: skip });
 		if (researchEntries.length > 0) {
 			snapshot.research = researchEntries;
 		}
 
-		const delegationEntries: DiagnosticEntry[] = [];
-		const workerLaneRecords = getLaneRecordSnapshots(this.deps.getSessionManager().getEntries()).filter(
-			(record) => record.type === "worker",
-		);
-		for (const record of workerLaneRecords.slice(-maxEntriesPerFamily)) {
-			delegationEntries.push({
-				title: `Lane ${record.laneId} (${record.status})`,
-				reasonCode: record.reasonCode,
-				metadata: { costUsd: record.costUsd, startedAt: record.startedAt, completedAt: record.completedAt },
-			});
-		}
-		const workerClaims = this.deps.getSessionWorkerClaimHistory();
-		for (const claim of workerClaims.slice(-maxEntriesPerFamily)) {
+		const delegationEntries = laneEntries("worker");
+		for (const claim of getWorkerClaimSnapshots(entries).slice(-maxEntriesPerFamily)) {
 			delegationEntries.push({
 				title: `Worker ${claim.requestId} (${claim.status})`,
 				summary: claim.summary,
@@ -299,8 +268,7 @@ export class AutonomyTelemetry {
 		}
 
 		const learningEntries: DiagnosticEntry[] = [];
-		const learningDecisions = this.deps.getSessionLearningDecisionHistory();
-		for (const decision of learningDecisions.slice(-maxEntriesPerFamily)) {
+		for (const decision of getLearningDecisionSnapshots(entries).slice(-maxEntriesPerFamily)) {
 			learningEntries.push({
 				title: `Learning (${decision.kind})`,
 				summary: decision.summary,

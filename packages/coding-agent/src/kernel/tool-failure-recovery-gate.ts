@@ -8,6 +8,7 @@ import {
 	getToolFailureRecordExecutionScope,
 	getToolFailureRecordRawKey,
 	getToolRawOperationKey,
+	isOperationEnvelopeField,
 	isPromptScopedFailureCode,
 	isSelfCompactionRefusal,
 	readToolFailureReplay,
@@ -23,10 +24,10 @@ import type {
 	AgentMessage,
 	AgentTool,
 	AgentToolFailureEvidenceContext,
-	AgentToolFailureRecoveryAction,
 	AgentToolFailureRecoveryTarget,
 } from "./types.ts";
 import { isAgentToolFailureRecoveryAuthority } from "./types.ts";
+import { isRecordObject } from "./utils/value-guards.ts";
 import { isExternalEvidenceMessage } from "./worker-control-stamp.ts";
 
 const MAX_TRACKED_OPERATIONS = 64;
@@ -43,21 +44,6 @@ const TARGET_KIND_PATTERN = /^[a-z0-9][a-z0-9._:-]*$/;
 const MAX_BOUND_ESCALATIONS_PER_EPISODE = 2;
 /** A bound must at least double to count as a repair; +1ms increments must buy nothing. */
 const MIN_BOUND_ESCALATION_FACTOR = 2;
-/**
- * Resource-envelope field names, matched case-insensitively after removing separators. Mirrors the
- * set that `tool-failure-memory` excludes from operation identity — these name the bound, not the work.
- */
-const ENVELOPE_BOUND_KEYS = new Set([
-	"timeout",
-	"timeoutms",
-	"timeoutsec",
-	"timeoutseconds",
-	"maxwait",
-	"maxwaitms",
-	"waitms",
-	"waitsec",
-	"waitseconds",
-]);
 
 interface EnvelopeBound {
 	/** Null identifies the executor-owned timeout in milliseconds, never an argument alias. */
@@ -69,10 +55,10 @@ interface EnvelopeBound {
 function readEnvelopeBound(args: unknown, tool?: AgentTool<any>, snapshot?: number | null): EnvelopeBound | undefined {
 	const timeoutMs = snapshot === undefined ? readToolFailureTimeoutMs(args, tool) : snapshot;
 	if (timeoutMs !== undefined) return { field: null, value: timeoutMs ?? undefined };
-	if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+	if (!isRecordObject(args)) return undefined;
 	let bound: EnvelopeBound | undefined;
-	for (const [key, value] of Object.entries(args as Record<string, unknown>)) {
-		if (!ENVELOPE_BOUND_KEYS.has(key.toLowerCase().replaceAll(/[_-]/g, ""))) continue;
+	for (const [key, value] of Object.entries(args)) {
+		if (!isOperationEnvelopeField(key)) continue;
 		if (bound || typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
 		bound = { field: key, value };
 	}
@@ -823,13 +809,13 @@ function sanitizeRecoveryTargets(value: unknown): readonly AgentToolFailureRecov
 	const targets: AgentToolFailureRecoveryTarget[] = [];
 	for (const candidate of value) {
 		if (targets.length >= MAX_RECOVERY_TARGETS) break;
-		if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
-		const { authority, kind, scope } = candidate as { authority?: unknown; kind?: unknown; scope?: unknown };
+		if (!isRecordObject(candidate)) continue;
+		const { authority, kind, scope } = candidate;
 		if (!isAgentToolFailureRecoveryAuthority(authority) || !validTargetKind(kind) || !validTargetScope(scope)) {
 			continue;
 		}
-		if (targets.some((target) => sameRecoveryTarget(target, { authority, kind, scope }))) continue;
-		targets.push({ authority, kind, scope });
+		const target = { authority, kind, scope };
+		if (!targets.some((prior) => sameRecoveryTarget(prior, target))) targets.push(target);
 	}
 	return targets;
 }
@@ -859,19 +845,12 @@ function readAvailableRecoveryActions(
 	for (const tool of tools) {
 		for (const candidate of readDeclaredRecoveryActions(tool)) {
 			if (actions.length >= MAX_RECOVERY_ACTIONS) return actions;
-			const action = parseRecoveryAction(candidate);
-			if (
-				!action ||
-				!targets.some((target) => target.authority === action.authority && target.kind === action.targetKind)
-			) {
-				continue;
-			}
-			const instruction = truncate(action.instruction.trim(), MAX_ACTION_INSTRUCTION_CHARS);
-			if (!instruction) continue;
-			const key = `${tool.name}\0${action.kind}\0${instruction}`;
+			const action = parseRecoveryAction(candidate, targets);
+			if (!action) continue;
+			const key = `${tool.name}\0${action.kind}\0${action.instruction}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			actions.push({ toolName: tool.name, kind: action.kind, instruction });
+			actions.push({ toolName: tool.name, ...action });
 		}
 	}
 	return actions;
@@ -890,29 +869,20 @@ function readDeclaredRecoveryActions(tool: AgentTool<any>): readonly unknown[] {
 	}
 }
 
-function parseRecoveryAction(value: unknown): AgentToolFailureRecoveryAction | undefined {
+function parseRecoveryAction(candidate: unknown, targets: readonly AgentToolFailureRecoveryTarget[]) {
 	try {
-		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-		const candidate = value as {
-			kind?: unknown;
-			authority?: unknown;
-			targetKind?: unknown;
-			instruction?: unknown;
-		};
-		if (
-			(candidate.kind !== "correct" && candidate.kind !== "repair") ||
-			!isAgentToolFailureRecoveryAuthority(candidate.authority) ||
-			!validTargetKind(candidate.targetKind) ||
-			typeof candidate.instruction !== "string"
-		) {
-			return undefined;
-		}
-		return {
-			kind: candidate.kind,
-			authority: candidate.authority,
-			targetKind: candidate.targetKind,
-			instruction: candidate.instruction,
-		};
+		if (!isRecordObject(candidate)) return undefined;
+		const kind = candidate.kind;
+		if (kind !== "correct" && kind !== "repair") return undefined;
+		const authority = candidate.authority;
+		if (!isAgentToolFailureRecoveryAuthority(authority)) return undefined;
+		const targetKind = candidate.targetKind;
+		// Only an exact match to a validated failure target can supply the action's target kind.
+		if (!targets.some((target) => target.authority === authority && target.kind === targetKind)) return undefined;
+		const raw = candidate.instruction;
+		if (typeof raw !== "string") return undefined;
+		const instruction = truncate(raw.trim(), MAX_ACTION_INSTRUCTION_CHARS);
+		return instruction ? ({ kind, instruction } as const) : undefined;
 	} catch {
 		return undefined;
 	}

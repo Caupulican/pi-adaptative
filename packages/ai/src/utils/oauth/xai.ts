@@ -1,16 +1,16 @@
 /** xAI OAuth browser/OIDC and device-code flows. */
 
-import { readBoundedResponseText } from "../../providers/account-request.ts";
 import { XAI_CLI_PROXY_BASE_URL, XAI_CLI_VERSION_HEADERS, xaiCliHeaders } from "../../providers/xai-cli-identity.ts";
 import type { Api, Model } from "../../types.ts";
+import { asRecord, trimmedString } from "../value-guards.ts";
 import { awaitAuthorizationInput, parseAuthorizationInput } from "./authorization-input.ts";
-import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
-import { base64urlEncode, generatePKCE } from "./pkce.ts";
+import { DEVICE_CODE_GRANT, pollOAuthDeviceCodeFlow } from "./device-code.ts";
+import { generatePKCE, randomOAuthValue } from "./pkce.ts";
 import { OAuthRefreshRejectedError } from "./refresh-rejected-error.ts";
-import { createOAuthRequestSignal } from "./request-signal.ts";
+import { oauthFormRequest } from "./request-signal.ts";
 import { parseOAuthTokenCredentials } from "./token-credentials.ts";
 import type { OAuthCredentials, OAuthLoginCallbacks, OAuthProviderInterface } from "./types.ts";
-import { trustedXaiAuthUrl, XAI_LOCAL_ISSUER, xaiIssuerBase } from "./xai-auth-url.ts";
+import { fetchXaiAuth, readXaiAuthBody, trustedXaiAuthUrl, XAI_LOCAL_ISSUER, xaiIssuerBase } from "./xai-auth-url.ts";
 import { startXaiCallback } from "./xai-callback.ts";
 import { discoverXaiOidc, verifyXaiIdToken, type XaiOidcDiscovery } from "./xai-oidc.ts";
 
@@ -42,7 +42,6 @@ const XAI_CONSUMER_SCOPES = [
 const XAI_CUSTOM_OIDC_SCOPES = ["openid", "profile", "email", "offline_access", "api:access"] as const;
 const DEFAULT_TOKEN_LIFETIME_SECONDS = 30 * 24 * 60 * 60;
 const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
-const MAX_OAUTH_RESPONSE_BYTES = 64 * 1024;
 const XAI_DEVICE_FLOW_HEADERS = {
 	...XAI_CLI_VERSION_HEADERS,
 	"x-grok-client-surface": "cli",
@@ -126,12 +125,6 @@ function positiveInteger(body: JsonObject, field: string): number {
 		throw new Error(`Invalid xAI OAuth response field: ${field}`);
 	}
 	return value;
-}
-
-function nonEmptyString(value: unknown): string | undefined {
-	if (typeof value !== "string") return undefined;
-	const trimmed = value.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function enabledEnvironmentValue(name: string): boolean {
@@ -223,24 +216,9 @@ async function postForm(
 	options: { signal?: AbortSignal; headers?: Record<string, string>; statusWithoutBody?: number } = {},
 ): Promise<OAuthHttpResponse> {
 	const { signal } = options;
-	const requestSignal = createOAuthRequestSignal(signal);
-	let response: Response;
-	try {
-		response = await fetch(url, {
-			method: "POST",
-			headers: {
-				...options.headers,
-				Accept: "application/json",
-				"Content-Type": "application/x-www-form-urlencoded",
-			},
-			body: new URLSearchParams(fields),
-			redirect: "error",
-			signal: requestSignal,
-		});
-	} catch (error) {
-		signal?.throwIfAborted();
-		throw error;
-	}
+	const request = oauthFormRequest(fields, signal, options.headers);
+	const requestSignal = request.signal;
+	const response = await fetchXaiAuth(url, request, signal);
 
 	if (response.status === options.statusWithoutBody) {
 		void response.body?.cancel().catch(() => {});
@@ -251,7 +229,7 @@ async function postForm(
 	let body: JsonObject;
 	try {
 		requestSignal.throwIfAborted();
-		const text = await readBoundedResponseText(response, MAX_OAUTH_RESPONSE_BYTES);
+		const text = await readXaiAuthBody(response);
 		requestSignal.throwIfAborted();
 		if (text === undefined) {
 			throw new XaiOAuthHttpError(
@@ -259,8 +237,7 @@ async function postForm(
 				response.status,
 			);
 		}
-		const parsed = JSON.parse(text) as unknown;
-		body = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as JsonObject) : {};
+		body = asRecord(JSON.parse(text)) ?? {};
 	} catch (error) {
 		signal?.throwIfAborted();
 		requestSignal.throwIfAborted();
@@ -275,8 +252,8 @@ async function postForm(
 
 function parseDeviceCode(body: JsonObject): XaiDeviceCode {
 	const interval = body.interval;
-	const complete = nonEmptyString(body.verification_uri_complete);
-	const verification = nonEmptyString(body.verification_uri);
+	const complete = trimmedString(body.verification_uri_complete);
+	const verification = trimmedString(body.verification_uri);
 	const userCode = requiredString(body, "user_code");
 	if (/[^A-Za-z0-9-]/.test(userCode)) throw new Error("Invalid xAI OAuth response field: user_code");
 	if (!complete && !verification) throw new Error("Invalid xAI OAuth response field: verification_uri");
@@ -296,9 +273,7 @@ function jwtClaims(token: unknown): JsonObject | undefined {
 	const payload = token.split(".")[1];
 	if (!payload) return undefined;
 	try {
-		const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as unknown;
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-		return parsed as JsonObject;
+		return asRecord(JSON.parse(Buffer.from(payload, "base64url").toString("utf8")));
 	} catch {
 		return undefined;
 	}
@@ -308,7 +283,7 @@ function identityValue(body: JsonObject, keys: readonly string[], trustedClaims?
 	for (const source of [body, trustedClaims, jwtClaims(body.access_token)]) {
 		if (!source) continue;
 		for (const key of keys) {
-			const value = nonEmptyString(source[key]);
+			const value = trimmedString(source[key]);
 			if (value) return value;
 		}
 	}
@@ -326,8 +301,8 @@ function credentialsFromTokenResponse(
 		5 * 60,
 		previous?.refresh,
 	);
-	const userId = identityValue(body, ["user_id", "userId", "sub"], trustedClaims) ?? nonEmptyString(previous?.userId);
-	const email = identityValue(body, ["email"], trustedClaims) ?? nonEmptyString(previous?.email);
+	const userId = identityValue(body, ["user_id", "userId", "sub"], trustedClaims) ?? trimmedString(previous?.userId);
+	const email = identityValue(body, ["email"], trustedClaims) ?? trimmedString(previous?.email);
 	return {
 		...credentials,
 		...(userId ? { userId } : {}),
@@ -363,7 +338,7 @@ async function pollForTokens(
 			const response = await postForm(
 				oauthEndpoint(config.issuer, "/oauth2/token"),
 				{
-					grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+					grant_type: DEVICE_CODE_GRANT,
 					client_id: config.clientId,
 					device_code: device.deviceCode,
 				},
@@ -413,12 +388,6 @@ async function loginXaiDevice(callbacks: OAuthLoginCallbacks): Promise<OAuthCred
 		expiresInSeconds: device.expiresInSeconds,
 	});
 	return pollForTokens(config, device, callbacks.signal);
-}
-
-function randomOAuthValue(): string {
-	const value = new Uint8Array(32);
-	crypto.getRandomValues(value);
-	return base64urlEncode(value);
 }
 
 function buildAuthorizationUrl(
@@ -565,8 +534,8 @@ function refreshIdentity(previous?: OAuthCredentials): Pick<XaiOAuth2Config, "is
 	if (previous.authMethod === undefined && previous.issuer === undefined && previous.clientId === undefined) {
 		return { issuer: XAI_ISSUER, clientId: XAI_CLIENT_ID };
 	}
-	const issuer = nonEmptyString(previous.issuer);
-	const clientId = nonEmptyString(previous.clientId);
+	const issuer = trimmedString(previous.issuer);
+	const clientId = trimmedString(previous.clientId);
 	if (!issuer || !clientId) throw new Error("Saved xAI login is missing its issuer or client ID. Sign in again.");
 	return { issuer, clientId };
 }
@@ -628,8 +597,8 @@ export const xaiOAuthProvider: OAuthProviderInterface = {
 		refreshXaiToken(credentials.refresh, { previous: credentials, signal: options?.signal }),
 	getApiKey: (credentials) => credentials.access,
 	modifyModels(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[] {
-		const userId = nonEmptyString(credentials.userId);
-		const email = nonEmptyString(credentials.email);
+		const userId = trimmedString(credentials.userId);
+		const email = trimmedString(credentials.email);
 		return models.map((model) => {
 			if (model.provider !== "xai" || model.api !== "openai-responses") return model;
 			const { "x-userid": _previousUserId, "x-email": _previousEmail, ...preservedHeaders } = model.headers ?? {};

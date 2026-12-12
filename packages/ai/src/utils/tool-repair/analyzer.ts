@@ -1,3 +1,4 @@
+import type { TLocalizedValidationError } from "typebox/error";
 import type { Tool } from "../../types.ts";
 import { isRecord } from "../value-guards.ts";
 import type { ToolRepairModeName } from "./registry.ts";
@@ -16,26 +17,13 @@ export interface JsonSchemaObject {
 	default?: unknown;
 }
 
-export interface ValidationErrorLike {
-	instancePath: string;
-	keyword: string;
-	message: string;
-}
-
 export interface ToolRepairIssue {
 	path: string[];
 	pathText: string;
 	value: unknown;
 	schema: JsonSchemaObject;
-	parentSchema?: JsonSchemaObject;
-	parentValue?: unknown;
-	propertyKey?: string;
 	required: boolean;
 	modes: ToolRepairModeName[];
-}
-
-export function isJsonSchemaObject(value: unknown): value is JsonSchemaObject {
-	return isRecord(value);
 }
 
 export function parseInstancePath(instancePath: string): string[] {
@@ -43,7 +31,6 @@ export function parseInstancePath(instancePath: string): string[] {
 	return instancePath
 		.replace(/^\//, "")
 		.split("/")
-		.filter((segment) => segment.length > 0)
 		.map((segment) => segment.replace(/~1/g, "/").replace(/~0/g, "~"));
 }
 
@@ -51,17 +38,22 @@ export function formatRepairPath(path: readonly string[]): string {
 	return path.length === 0 ? "root" : path.join(".");
 }
 
-export function getValueAtPath(value: unknown, path: readonly string[]): unknown {
+export function arrayIndex(segment: string): number | undefined {
+	const index = Number(segment);
+	return Number.isInteger(index) ? index : undefined;
+}
+
+export function getValueAtPath(value: unknown, path: readonly string[], missing?: symbol): unknown {
 	let cursor = value;
 	for (const segment of path) {
 		if (Array.isArray(cursor)) {
-			const index = Number(segment);
-			if (!Number.isInteger(index)) return undefined;
+			const index = arrayIndex(segment);
+			if (index === undefined || index < 0 || index >= cursor.length) return missing;
 			cursor = cursor[index];
-		} else if (isRecord(cursor)) {
+		} else if (isRecord(cursor) && segment in cursor) {
 			cursor = cursor[segment];
 		} else {
-			return undefined;
+			return missing;
 		}
 	}
 	return cursor;
@@ -92,7 +84,12 @@ export function getSchemaTypes(schema: JsonSchemaObject): string[] {
 	return [...types];
 }
 
-export function getEnumValues(schema: JsonSchemaObject): string[] {
+export function schemaAlternatives(schema: Record<string, unknown>): unknown[] {
+	if (Array.isArray(schema.anyOf)) return schema.anyOf;
+	return Array.isArray(schema.oneOf) ? schema.oneOf : [];
+}
+
+function getEnumValues(schema: JsonSchemaObject): string[] {
 	const values: string[] = [];
 	const addValues = (candidate: JsonSchemaObject): void => {
 		if (Array.isArray(candidate.enum)) {
@@ -124,7 +121,7 @@ export function resolveSchemaAtPath(
 	let parentSchema: JsonSchemaObject | undefined;
 	let propertyKey: string | undefined;
 
-	for (const segment of path) {
+	walk: for (const segment of path) {
 		if (!cursor) return { schema: undefined, parentSchema, propertyKey };
 		parentSchema = cursor;
 		propertyKey = segment;
@@ -137,25 +134,23 @@ export function resolveSchemaAtPath(
 			...(cursor.oneOf ?? []),
 			...(cursor.allOf ?? []),
 		];
-		if (unionBranches.length > 0) {
-			const matchingBranch = unionBranches.find((branch: JsonSchemaObject) =>
-				isJsonSchemaObject(branch.properties?.[segment]),
-			);
-			if (matchingBranch && isJsonSchemaObject(matchingBranch.properties?.[segment])) {
-				cursor = matchingBranch.properties[segment];
-				continue;
+		for (const branch of unionBranches) {
+			const property = branch.properties?.[segment];
+			if (isRecord(property)) {
+				cursor = property;
+				continue walk;
 			}
 		}
 		if (Array.isArray(cursor.items)) {
-			const index = Number(segment);
-			cursor = Number.isInteger(index) ? cursor.items[index] : undefined;
+			const index = arrayIndex(segment);
+			cursor = index === undefined ? undefined : cursor.items[index];
 			continue;
 		}
-		if (isJsonSchemaObject(cursor.items)) {
+		if (isRecord(cursor.items)) {
 			cursor = cursor.items;
 			continue;
 		}
-		if (isJsonSchemaObject(cursor.additionalProperties)) {
+		if (isRecord(cursor.additionalProperties)) {
 			cursor = cursor.additionalProperties;
 			continue;
 		}
@@ -169,70 +164,49 @@ function isRequired(parentSchema: JsonSchemaObject | undefined, propertyKey: str
 	return Boolean(propertyKey && parentSchema?.required?.includes(propertyKey));
 }
 
-function isScalarSchema(schema: JsonSchemaObject): boolean {
-	return getSchemaTypes(schema).some((type) => ["string", "number", "integer", "boolean"].includes(type));
-}
-
-function isArraySchema(schema: JsonSchemaObject): boolean {
-	return getSchemaTypes(schema).includes("array");
-}
-
-function isObjectSchema(schema: JsonSchemaObject): boolean {
-	return getSchemaTypes(schema).includes("object");
-}
-
-export function normalizeEnumValue(value: string): string {
+function normalizeEnumValue(value: string): string {
 	return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-function enumNormalizeHasMatch(schema: JsonSchemaObject, value: string): boolean {
+export function findNormalizedEnumValue(schema: JsonSchemaObject, value: string): string | undefined {
 	const normalized = normalizeEnumValue(value);
-	return getEnumValues(schema).filter((candidate) => normalizeEnumValue(candidate) === normalized).length === 1;
+	let match: string | undefined;
+	for (const candidate of getEnumValues(schema)) {
+		if (normalizeEnumValue(candidate) !== normalized) continue;
+		if (match !== undefined) return undefined;
+		match = candidate;
+	}
+	return match;
 }
 
-function isEmptyObject(value: unknown): boolean {
+export function isEmptyObject(value: unknown): boolean {
 	return isRecord(value) && Object.keys(value).length === 0;
 }
 
-function isScalarValue(value: unknown): boolean {
+export function isScalarValue(value: unknown): boolean {
 	return ["string", "number", "boolean"].includes(typeof value);
 }
 
-function getParentPath(path: readonly string[]): string[] {
-	return path.slice(0, -1);
-}
-
-function isNumericArrayParentIssue(
-	args: Record<string, unknown>,
-	rootSchema: JsonSchemaObject,
-	path: readonly string[],
-): ToolRepairIssue | undefined {
+function numericArrayParent(args: Record<string, unknown>, rootSchema: JsonSchemaObject, path: readonly string[]) {
 	if (path.length === 0) return undefined;
-	const parentPath = getParentPath(path);
+	const parentPath = path.slice(0, -1);
 	const parentLookup = resolveSchemaAtPath(rootSchema, parentPath);
 	const parentSchema = parentLookup.schema;
-	if (!parentSchema || !isArraySchema(parentSchema) || Array.isArray(parentSchema.items)) return undefined;
-	if (!isJsonSchemaObject(parentSchema.items)) return undefined;
+	if (!parentSchema || !getSchemaTypes(parentSchema).includes("array") || !isRecord(parentSchema.items))
+		return undefined;
 	const itemTypes = getSchemaTypes(parentSchema.items);
 	if (!itemTypes.some((type) => type === "number" || type === "integer")) return undefined;
 	const parentValue = getValueAtPath(args, parentPath);
 	if (!Array.isArray(parentValue) || !parentValue.every((item) => typeof item === "string")) return undefined;
-	return {
-		path: parentPath,
-		pathText: formatRepairPath(parentPath),
-		value: parentValue,
-		schema: parentSchema,
-		parentSchema: parentLookup.parentSchema,
-		parentValue: getValueAtPath(args, getParentPath(parentPath)),
-		propertyKey: parentLookup.propertyKey,
-		required: isRequired(parentLookup.parentSchema, parentLookup.propertyKey),
-		modes: ["stringifiedNumberInArray"],
-	};
+	return { path: parentPath, lookup: parentLookup, value: parentValue };
 }
 
 function classifyModes(toolName: string, issue: Omit<ToolRepairIssue, "modes">): ToolRepairModeName[] {
 	const modes: ToolRepairModeName[] = [];
 	const expectedTypes = getSchemaTypes(issue.schema);
+	const array = expectedTypes.includes("array");
+	const object = expectedTypes.includes("object");
+	const scalar = expectedTypes.some((type) => ["string", "number", "integer", "boolean"].includes(type));
 
 	if ((toolName === "bash" || toolName === "powershell") && issue.pathText === "command") {
 		if (Array.isArray(issue.value) && issue.value.every((item) => typeof item === "string")) {
@@ -243,14 +217,14 @@ function classifyModes(toolName: string, issue: Omit<ToolRepairIssue, "modes">):
 		}
 	}
 
-	if (typeof issue.value === "string" && (isArraySchema(issue.schema) || isObjectSchema(issue.schema))) {
+	if (typeof issue.value === "string" && (array || object)) {
 		modes.push("jsonStringParse");
-		if (isObjectSchema(issue.schema)) modes.push("jsonObjectPropertySalvage");
+		if (object) modes.push("jsonObjectPropertySalvage");
 	}
-	if (isArraySchema(issue.schema) && isRecord(issue.value)) {
+	if (array && isRecord(issue.value)) {
 		modes.push("singleObjectWrap", "emptyObjectPlaceholder");
 	}
-	if (isArraySchema(issue.schema) && isScalarValue(issue.value)) {
+	if (array && isScalarValue(issue.value)) {
 		modes.push("bareScalarWrap");
 	}
 	if (typeof issue.value === "string" && expectedTypes.some((type) => type === "number" || type === "integer")) {
@@ -259,13 +233,13 @@ function classifyModes(toolName: string, issue: Omit<ToolRepairIssue, "modes">):
 	if (typeof issue.value === "string" && expectedTypes.includes("boolean")) {
 		modes.push("boolFromString");
 	}
-	if (typeof issue.value === "string" && enumNormalizeHasMatch(issue.schema, issue.value)) {
+	if (typeof issue.value === "string" && findNormalizedEnumValue(issue.schema, issue.value) !== undefined) {
 		modes.push("enumCaseNormalize");
 	}
-	if (Array.isArray(issue.value) && issue.value.length === 1 && isScalarSchema(issue.schema)) {
+	if (Array.isArray(issue.value) && issue.value.length === 1 && scalar) {
 		modes.push("singleElementUnwrap");
 	}
-	if (!issue.required && isEmptyObject(issue.value) && isScalarSchema(issue.schema)) {
+	if (!issue.required && isEmptyObject(issue.value) && scalar) {
 		modes.push("emptyObjectPlaceholder");
 	}
 	if (issue.value === null) {
@@ -294,34 +268,27 @@ export function analyzeToolArgumentErrors(
 	toolName: string,
 	schema: Tool["parameters"],
 	args: Record<string, unknown>,
-	errors: readonly ValidationErrorLike[],
+	errors: readonly TLocalizedValidationError[],
 ): ToolRepairIssue[] {
 	const rootSchema = schema as JsonSchemaObject;
 	const issues = new Map<string, ToolRepairIssue>();
 
 	for (const error of errors) {
 		if (error.keyword === "required") continue;
-		const path = parseInstancePath(error.instancePath);
-		const numericArrayIssue = isNumericArrayParentIssue(args, rootSchema, path);
-		if (numericArrayIssue) {
-			issues.set(numericArrayIssue.pathText, numericArrayIssue);
-			continue;
-		}
-
-		const lookup = resolveSchemaAtPath(rootSchema, path);
+		const reported = parseInstancePath(error.instancePath);
+		const parent = numericArrayParent(args, rootSchema, reported);
+		const path = parent?.path ?? reported;
+		const lookup = parent?.lookup ?? resolveSchemaAtPath(rootSchema, path);
 		if (!lookup.schema) continue;
-		const value = getValueAtPath(args, path);
+		const value = parent?.value ?? getValueAtPath(args, path);
 		const issueBase = {
 			path,
 			pathText: formatRepairPath(path),
 			value,
 			schema: lookup.schema,
-			parentSchema: lookup.parentSchema,
-			parentValue: getValueAtPath(args, getParentPath(path)),
-			propertyKey: lookup.propertyKey,
 			required: isRequired(lookup.parentSchema, lookup.propertyKey),
 		};
-		const modes = classifyModes(toolName, issueBase);
+		const modes: ToolRepairModeName[] = parent ? ["stringifiedNumberInArray"] : classifyModes(toolName, issueBase);
 		if (modes.length > 0) {
 			issues.set(issueBase.pathText, { ...issueBase, modes });
 		}

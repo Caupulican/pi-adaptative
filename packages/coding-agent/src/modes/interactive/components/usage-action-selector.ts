@@ -1,8 +1,6 @@
-import { Container, type SelectItem, SelectList, type SelectListLayoutOptions, Spacer, Text } from "@caupulican/pi-tui";
+import { Container, type SelectItem, type SelectList, type SelectListLayoutOptions } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { getSelectListTheme, theme } from "../../../presentation/theme-model.ts";
-import { DynamicBorder } from "./dynamic-border.ts";
-import { SelectorNavigationFooter } from "./selector-list.ts";
+import { createSelectorList, mountSelectorHeading, SelectorNavigationFooter } from "./selector-list.ts";
 
 const USAGE_ACTION_LAYOUT: SelectListLayoutOptions = {
 	minPrimaryColumnWidth: 20,
@@ -23,21 +21,13 @@ export class UsageActionSelectorComponent extends Container {
 
 	constructor(options: UsageActionSelectorOptions) {
 		super();
-		this.addChild(new DynamicBorder());
-		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("accent", theme.bold(options.title)), 1, 0));
-		if (options.subtitle) this.addChild(new Text(theme.fg("muted", options.subtitle), 1, 0));
-		this.addChild(new Spacer(1));
+		mountSelectorHeading(this, "select", options.title, options.onCancel, undefined, options.subtitle || undefined);
 
-		this.selectList = new SelectList(
-			options.items,
-			Math.min(8, Math.max(2, options.items.length)),
-			getSelectListTheme(),
-			USAGE_ACTION_LAYOUT,
-		);
-		this.selectList.setSelectedIndex(options.initialSelectedIndex ?? 0);
-		this.selectList.onSelect = (item) => options.onSelect(item.value);
-		this.selectList.onCancel = options.onCancel;
+		this.selectList = createSelectorList({
+			...options,
+			maxVisible: Math.min(8, Math.max(2, options.items.length)),
+			layout: USAGE_ACTION_LAYOUT,
+		});
 		this.addChild(this.selectList);
 		this.addChild(new SelectorNavigationFooter(interfaceText().selectors.shared.select));
 	}

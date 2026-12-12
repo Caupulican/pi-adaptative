@@ -1,7 +1,7 @@
 import type { ParentInputMode } from "../../kernel/session/parent-input-ledger.ts";
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { ciEventSubject, ciThreadKey, HostEventError, hostEventHash, isCiEnvelope } from "./host-event-contract.ts";
+import { ciThreadKey, HostEventError, hostEventHash, isCiEnvelope } from "./host-event-contract.ts";
 import { hostEventAuthorship } from "./host-event-kinds.ts";
 import type { AcceptedHostEvent, HostEventDelivery } from "./host-event-state.ts";
 
@@ -13,7 +13,7 @@ export function hostEventEvidenceText(accepted: AcceptedHostEvent, delivery: Hos
 	const identity = event.identity;
 	const evidence = JSON.stringify({
 		eventId: event.eventId,
-		threadKey: ciThreadKey(ciEventSubject(event)),
+		threadKey: ciThreadKey(event.identity),
 		headSha: event.headSha,
 		workflow: event.workflowPath,
 		runId: identity.runId,

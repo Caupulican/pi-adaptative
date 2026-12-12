@@ -4,7 +4,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { AgentTool } from "../../kernel/index.ts";
 import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "../../kernel/utils/truncate.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
-import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import type { ToolDefinition } from "../extensions/types.ts";
 import {
 	FILE_EXISTS_RECOVERY_TARGET_KIND,
 	type FileFailureRecoveryAuthority,
@@ -14,13 +14,7 @@ import { LocalReadSession } from "./local-read-io.ts";
 import { pathExists, resolveToCwd } from "./path-utils.ts";
 import { traceToolCalls } from "./read.ts";
 import { boundReadResult, type ReadOperationFactory } from "./read-operation-context.ts";
-import {
-	formatCollapsibleToolResult,
-	renderTextComponent,
-	renderToolPath,
-	str,
-	toolTextResult,
-} from "./render-utils.ts";
+import { renderSearchResult, renderTextComponent, renderToolPath, str, toolTextResult } from "./render-utils.ts";
 import { type LsOperations, type LsToolDetails, lsSchema } from "./schemas/ls.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -48,32 +42,6 @@ function formatLsCall(args: { path?: string; limit?: number } | undefined, theme
 		text += theme.fg("toolOutput", ` (limit ${limit})`);
 	}
 	return text;
-}
-
-function formatLsResult(
-	result: {
-		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
-		details?: LsToolDetails;
-	},
-	options: ToolRenderResultOptions,
-	theme: Theme,
-	showImages: boolean,
-): string {
-	return formatCollapsibleToolResult({
-		result,
-		options,
-		theme,
-		showImages,
-		collapsedLineLimit: 20,
-		warnings: (details) => {
-			const warnings: string[] = [];
-			if (details?.entryLimitReached) warnings.push(`${details.entryLimitReached} entries limit`);
-			if (details?.truncation?.truncated) {
-				warnings.push(`${formatSize(details.truncation.maxBytes ?? DEFAULT_MAX_BYTES)} limit`);
-			}
-			return warnings;
-		},
-	});
 }
 
 function getPermissionString(mode: number, isDirectory: boolean): string {
@@ -352,12 +320,7 @@ function buildLsToolDefinition(
 		renderCall(args, theme, context) {
 			return renderTextComponent(context.lastComponent, formatLsCall(args, theme, context.cwd));
 		},
-		renderResult(result, options, theme, context) {
-			return renderTextComponent(
-				context.lastComponent,
-				formatLsResult(result as Parameters<typeof formatLsResult>[0], options, theme, context.showImages),
-			);
-		},
+		renderResult: renderSearchResult,
 	};
 }
 

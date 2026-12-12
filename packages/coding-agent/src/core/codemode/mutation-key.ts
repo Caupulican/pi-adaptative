@@ -5,6 +5,7 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
+import { isMissingFileError } from "../../kernel/storage/atomic-file.ts";
 import { normalizePath, resolvePath } from "../../kernel/utils/paths.ts";
 import { expandPath } from "../tools/path-utils.ts";
 
@@ -18,10 +19,6 @@ function foldNativeCase(filePath: string): string {
 	return process.platform === "win32" || process.platform === "darwin" ? filePath.toLowerCase() : filePath;
 }
 
-function isEnoent(error: unknown): boolean {
-	return Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT");
-}
-
 function canonicalizeMutationPath(normalized: string, isWin: boolean): string {
 	const sepPattern = isWin ? /[\\/]/ : /\//;
 	const api = isWin ? win32 : posix;
@@ -31,7 +28,7 @@ function canonicalizeMutationPath(normalized: string, isWin: boolean): string {
 		try {
 			return foldNativeCase(realpathSync(normalized));
 		} catch (error) {
-			if (!isEnoent(error)) return foldNativeCase(normalized);
+			if (!isMissingFileError(error)) return foldNativeCase(normalized);
 		}
 	}
 	let resolved: string[] = [];
@@ -71,7 +68,7 @@ function canonicalizeMutationPath(normalized: string, isWin: boolean): string {
 			}
 			resolved.push(seg);
 		} catch (error) {
-			if (!isEnoent(error)) return foldNativeCase(normalized);
+			if (!isMissingFileError(error)) return foldNativeCase(normalized);
 			missingPrefix = true;
 			resolved.push(seg);
 		}

@@ -1,10 +1,11 @@
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { settleIndependentLifecycle } from "../lifecycle-settlement.ts";
 import {
 	COLLABORATION_PANE_NOT_FOUND,
 	type CollaborationBackend,
 	CollaborationBackendError,
 	type CollaborationAgent as NativeAgent,
+	samePaneOccupant,
 } from "./backend.ts";
 import type { CollaborationAgent, CollaborationJob } from "./job-record.ts";
 import { type CollaborationJobStore, collaborationAcquisitionAbandoned } from "./job-store.ts";
@@ -20,34 +21,29 @@ export function assertCollaborationNativeIdentity(expected: CollaborationAgent, 
 		!expected.terminalId ||
 		!actual ||
 		actual.name !== expected.backendName ||
-		actual.paneId !== expected.paneId ||
-		actual.terminalId !== expected.terminalId ||
+		!samePaneOccupant(actual, expected) ||
 		actual.kind !== expected.provider
 	)
 		throw new Error(`Saved agent ${expected.id} is missing or its native identity changed.`);
 }
 
 function recoveryIdentity(job: CollaborationJob): string {
-	return createHash("sha256")
-		.update(
-			JSON.stringify([
-				job.createdAt,
-				job.sessionName,
-				job.placement,
-				job.socketPath,
-				job.dismissed,
-				job.agents.map((agent) => [
-					agent.id,
-					agent.turnId,
-					agent.backendName,
-					agent.paneId,
-					agent.terminalId,
-					agent.closed,
-					agent.steering?.requestId,
-				]),
-			]),
-		)
-		.digest("hex");
+	return sha256Json([
+		job.createdAt,
+		job.sessionName,
+		job.placement,
+		job.socketPath,
+		job.dismissed,
+		job.agents.map((agent) => [
+			agent.id,
+			agent.turnId,
+			agent.backendName,
+			agent.paneId,
+			agent.terminalId,
+			agent.closed,
+			agent.steering?.requestId,
+		]),
+	]);
 }
 
 export type PaneOwnership = "ours" | "gone" | "unverifiable";

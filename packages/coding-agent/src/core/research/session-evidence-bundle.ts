@@ -6,15 +6,14 @@ import {
 	getSessionSnapshots,
 	type SessionSnapshotCodec,
 } from "../session-snapshot.ts";
-import { cloneEvidenceBundleForStorage, isEvidenceBundle } from "./evidence-bundle.ts";
+import { normalizeEvidenceBundleForStorage } from "./evidence-bundle.ts";
 
 export const EVIDENCE_BUNDLE_CUSTOM_TYPE = "evidence_bundle";
 
 const EVIDENCE_BUNDLE_SNAPSHOT_CODEC: SessionSnapshotCodec<EvidenceBundle, "bundle"> = {
 	customType: EVIDENCE_BUNDLE_CUSTOM_TYPE,
 	valueKey: "bundle",
-	isValue: isEvidenceBundle,
-	clone: cloneEvidenceBundleForStorage,
+	normalize: normalizeEvidenceBundleForStorage,
 };
 
 export function appendEvidenceBundleSnapshot(

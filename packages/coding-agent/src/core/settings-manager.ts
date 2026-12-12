@@ -8,19 +8,15 @@ import { normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { type ChannelPolicyResolution, resolveChannelPolicies } from "./channels/channel-policy.ts";
 import { resolveSelfCompactionSettings, type SelfCompactionSettings } from "./compaction/self-compaction.ts";
+import { getContextGcSettings } from "./context-gc.ts";
 import type { CostGuardSettings } from "./cost-guard.ts";
-import type {
-	HmoeIndependence,
-	HmoePreference,
-	HmoePreset,
-	HmoeTeamStrategy,
-	HmoeWeights,
-} from "./expert-routing/vocabulary.ts";
 import type { FastModePreference } from "./fast-mode.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "./http-dispatcher.ts";
+import { DEFAULT_AUTO_LEARN_SETTINGS } from "./learning/auto-learn-settings.ts";
+import { IndependentObserverSet } from "./observer-dispatch.ts";
 import { compileWorkerModelPinPolicy, type WorkerModelPinPolicy } from "./orchestration/worker-model-pins.ts";
 import { resolveActAheadSettings, resolveProactivityFeedbackSettings } from "./proactivity/proactivity-settings.ts";
-import { ProfileRegistry } from "./profile-registry.ts";
+import { ProfileRegistry, readExternalProfiles } from "./profile-registry.ts";
 import { normalizeSteStrictness } from "./provider-prompt-contracts.ts";
 import { mergeResourceProfileMap, mergeResourceProfileSettings } from "./resource-profile-blocks.ts";
 import { isWorkerSession } from "./session-role.ts";
@@ -33,7 +29,6 @@ import {
 	normalizeMemoryHistorySettings,
 	normalizeMemoryRetrievalSettings,
 	resolveContextCurationSettings,
-	resolveContextGcSettings,
 	resolveContextPromptEnforcementSettings,
 	resolveMemoryHistorySettings,
 	resolveMemoryRetrievalSettings,
@@ -46,12 +41,10 @@ import {
 } from "./settings/fleet-capacity-settings.ts";
 import {
 	clearAdvisorSettingFromRecord,
-	normalizeModelRouterSettings,
 	resolveAdvisorSettings,
 	resolveBedrockScopeSettings,
 	resolveModelCapabilitySettings,
 	resolveModelFavorites,
-	resolveModelFavoritesIncluding,
 	resolveModelRouterSettings,
 	resolveSystemOneSettings,
 } from "./settings/model-routing-settings.ts";
@@ -63,19 +56,20 @@ import {
 	resolveRoutinesSettings,
 } from "./settings/proactivity-lane-settings.ts";
 import {
+	deleteStoredProfileDefinition,
 	encodeStoredProfileDefinition,
 	mergeProfileDefinition,
 	normalizeProfileName,
 	normalizeProfileSelection,
 	renameStoredProfileDefinition,
 	rewriteActiveProfileReference,
+	rewriteProfileNames,
 	sanitizeProfileResources,
 	setActiveProfileInSettings,
 	updateStoredProfileDefinition,
 } from "./settings/profile-definition-rules.ts";
 import {
 	normalizeCostGuardSettings,
-	resolveCostGuardSettings,
 	resolveCuratorSettings,
 	resolveLoggingSettings,
 	resolveProviderRetrySettings,
@@ -85,11 +79,13 @@ import {
 } from "./settings/session-runtime-settings.ts";
 import { migrateSettings } from "./settings/settings-migration.ts";
 import {
-	appendFilter,
+	clampImageWidthCells,
 	collectLegacyDisabledFilterFromSettings,
+	DEFAULT_IMAGE_WIDTH_CELLS,
 	DEFAULT_MAX_OUTPUT_TOKENS,
 	DEFAULT_REVIEW_WAITING_NOTICE_AT,
 	deepMergeSettings,
+	finiteNumberOrUndefined,
 	hasExplicitActiveResourceProfileSelection,
 	hasExplicitEmptyActiveResourceProfileSelection,
 	hasLegacyStreamStallBounds,
@@ -108,6 +104,7 @@ import {
 	parseTimeoutSetting,
 	RETIRED_WORKER_DELEGATION_KEYS,
 	resolveMemorySystem,
+	resourceProfileAllowsPath,
 	sanitizeIntegerSetting,
 } from "./settings/settings-rules.ts";
 import type {
@@ -130,8 +127,6 @@ import type {
 	MemorySystem,
 	ModelCapabilitySettings,
 	ModelFavorite,
-	ModelRouterPoolPreference,
-	ModelRouterSelectionMode,
 	ModelRouterSettings,
 	PackageSource,
 	ProactivitySettings,
@@ -169,6 +164,7 @@ import type {
 	StreamStallModelClass,
 	StreamStallSettings,
 	SystemOneSettings,
+	TerminalSettings,
 	ThinkingBudgetsSettings,
 	ThinkingLevel,
 	ToolkitSettings,
@@ -179,6 +175,7 @@ import type {
 	WorkerDelegationSettings,
 	WorkerThinkingPolicy,
 } from "./settings/settings-schema.ts";
+import { TREE_FILTER_MODES, type TreeFilterMode } from "./settings/settings-schema.ts";
 import { FileSettingsStorage, InMemorySettingsStorage, type SettingsStorage } from "./settings/settings-storage.ts";
 import {
 	resolveBackgroundToolSettings,
@@ -241,7 +238,6 @@ export class SettingsManager {
 	private modifiedFields = new Set<keyof Settings>(); // Track global fields modified during session
 	private modifiedNestedFields = new Map<keyof Settings, Set<string>>(); // Track global nested field modifications
 	private modifiedProjectFields = new Set<keyof Settings>(); // Track project fields modified during session
-	private modifiedProjectNestedFields = new Map<keyof Settings, Set<string>>(); // Track project nested field modifications
 	private globalSettingsLoadError: Error | null = null; // Track if global settings file had parse errors
 	/** An unset `modelRouter.enabled`: off until the session reports that it has System One. */
 	private modelRouterDefaultEnabled = false;
@@ -251,10 +247,9 @@ export class SettingsManager {
 	private observedAdvisorSettings = "";
 	private directoryProfileSettingsLoadError: Error | null = null;
 	private directoryProfileInfo: DirectoryResourceProfileInfo | null = null;
-	private profileRegistry!: ProfileRegistry;
 	private writeQueue: Promise<void> = Promise.resolve();
 	private errors: SettingsError[];
-	private readonly changeListeners = new Set<() => void>();
+	private readonly changeListeners = new IndependentObserverSet<() => void>();
 
 	private constructor(
 		storage: SettingsStorage,
@@ -287,18 +282,6 @@ export class SettingsManager {
 		// shows it, rather than only a later request-time read.
 		this.reportLegacyStreamStallScopeDiagnostic();
 		this.refreshProfileRegistry();
-	}
-
-	private createProfileRegistry(): ProfileRegistry {
-		return new ProfileRegistry({
-			globalSettings: this.globalSettings,
-			projectSettings: this.projectSettings,
-			directoryProfileSettings: this.directoryProfileSettings,
-			inlineResourceProfileDefinitions: this.inlineResourceProfileDefinitions,
-			discoveredResourceProfileDefinitions: this.discoveredResourceProfileDefinitions,
-			profilesDir: this.storage.getProfilesDir?.(),
-			externalResourceRoots: this.getEffectiveExternalResourceRoots(),
-		});
 	}
 
 	private profileDiagnosticKeys = new Set<string>();
@@ -360,65 +343,48 @@ export class SettingsManager {
 		);
 	}
 
-	private getActiveProfileNamesForDiagnostics(): string[] {
-		// Mirror getActiveResourceProfileNames()'s source precedence (runtime profiles from
-		// --resource-profile take priority) so a bad runtime profile name still surfaces a
-		// "profile not found" diagnostic instead of silently applying zero filtering.
-		if (this.runtimeResourceProfiles !== undefined) {
-			return normalizeResourceProfileNames(this.runtimeResourceProfiles);
-		}
-		// `/profiles none` is persisted globally as an explicit empty array. It is a durable
-		// user-level off switch and must dominate project/directory/default/external fallbacks until
-		// the user explicitly selects another profile.
-		if (hasExplicitEmptyActiveResourceProfileSelection(this.globalSettings)) {
-			return [];
-		}
-		const explicitProfiles =
-			this.settings.activeResourceProfiles && this.settings.activeResourceProfiles.length > 0
-				? this.settings.activeResourceProfiles
-				: this.settings.activeResourceProfile
-					? [this.settings.activeResourceProfile]
-					: [];
-		const names = normalizeResourceProfileNames(explicitProfiles);
-		return names.length > 0 || hasExplicitActiveResourceProfileSelection(this.settings)
-			? names
-			: this.getExternalRootActiveResourceProfileNames();
+	private profileSelection(configured: string[] | undefined) {
+		const external = readExternalProfiles(this.getEffectiveExternalResourceRoots());
+		return { external, names: configured ?? external.names };
 	}
 
-	private getExternalRootActiveResourceProfileNames(): string[] {
-		const names: string[] = [];
-		for (const root of this.getEffectiveExternalResourceRoots()) {
-			try {
-				const settingsPath = join(root, "settings.json");
-				if (!existsSync(settingsPath)) continue;
-				const parsed = JSON.parse(stripBom(readFileSync(settingsPath, "utf-8"))) as Settings;
-				names.push(...normalizeActiveResourceProfiles(parsed));
-			} catch {
-				// External-root settings are optional; ignore malformed files for active-profile fallback.
-			}
-		}
-		return [...new Set(names)];
-	}
-
-	private refreshProfileRegistry(): void {
+	private refreshProfileRegistry(
+		{ external, names } = this.profileSelection(this.configuredProfileNames()),
+		cwd = this.storage.getProfileResolutionBaseDir?.() ?? process.cwd(),
+	) {
 		this.profileDiagnosticKeys.clear();
-		this.profileRegistry = this.createProfileRegistry();
-		const registryDiagnostics = this.profileRegistry.listDiagnostics();
-		for (const diagnostic of registryDiagnostics) {
+		const registry = new ProfileRegistry({
+			globalSettings: this.globalSettings,
+			projectSettings: this.projectSettings,
+			directoryProfileSettings: this.directoryProfileSettings,
+			inlineResourceProfileDefinitions: this.inlineResourceProfileDefinitions,
+			discoveredResourceProfileDefinitions: this.discoveredResourceProfileDefinitions,
+			profilesDir: this.storage.getProfilesDir?.(),
+			external,
+			names,
+			cwd,
+		});
+		for (const diagnostic of registry.listDiagnostics()) {
 			const path = diagnostic.path ? ` (${diagnostic.path})` : "";
 			this.reportProfileDiagnostic("global", `Profile diagnostic${path}: ${diagnostic.message}`);
 		}
-		for (const profileName of this.getActiveProfileNamesForDiagnostics()) {
-			if (!this.resolveProfileFromRegistry(this.profileRegistry, profileName)) {
-				this.reportProfileDiagnostic("global", `Active profile not found: ${profileName}`);
-			}
+		for (const { ref, profile } of registry.active) {
+			if (!profile) this.reportProfileDiagnostic("global", `Active profile not found: ${ref}`);
 		}
+		return registry;
 	}
 
-	private resolveProfileFromRegistry(registry: ProfileRegistry, profileRef: string) {
-		return profileRef.startsWith("./") || profileRef.startsWith("../")
-			? registry.resolveProfileRef(profileRef, this.storage.getProfileResolutionBaseDir?.() ?? process.cwd())
-			: registry.getProfile(profileRef);
+	resolveActiveResourceProfiles(cwd?: string) {
+		const names = this.configuredProfileNames();
+		if (names?.length === 0) return [];
+		const selection = this.profileSelection(names);
+		return selection.names.length
+			? this.refreshProfileRegistry(selection, cwd).active.map((entry) => entry.profile)
+			: [];
+	}
+
+	resolveProfileRef(profileRef: string, registry = this.getProfileRegistry()) {
+		return registry.resolveProfileRef(profileRef, this.storage.getProfileResolutionBaseDir?.() ?? process.cwd());
 	}
 
 	private mergeEffectiveSettings(globalSettings: Settings = this.globalSettings): Settings {
@@ -455,8 +421,7 @@ export class SettingsManager {
 
 	/** Subscribe to effective-settings transitions. Listeners start synchronously; returned promises are not awaited. */
 	subscribeChanges(listener: () => void): () => void {
-		this.changeListeners.add(listener);
-		return () => this.changeListeners.delete(listener);
+		return this.changeListeners.subscribe(listener);
 	}
 
 	/** The effective value of a plain setting: what the merged settings layers resolve to. */
@@ -477,13 +442,7 @@ export class SettingsManager {
 			this.observedAdvisorSettings = advisor;
 			this.advisorSettingsRevision += 1;
 		}
-		for (const listener of [...this.changeListeners]) {
-			try {
-				void Promise.resolve(listener()).catch(() => {});
-			} catch {
-				// Settings persistence is authoritative; a runtime projection can recover on its next refresh.
-			}
-		}
+		this.changeListeners.notifyDetached((listener) => listener());
 	}
 
 	/** Create a SettingsManager that loads from files */
@@ -505,7 +464,7 @@ export class SettingsManager {
 		const projectTrusted = options.projectTrusted ?? true;
 		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global");
 		const projectLoad = SettingsManager.tryLoadFromStorage(storage, "project", projectTrusted);
-		const directoryProfileLoad = SettingsManager.tryLoadDirectoryProfileFromStorage(storage);
+		const directoryProfileLoad = SettingsManager.tryLoadFromStorage(storage, "directoryProfile");
 		const initialErrors: SettingsError[] = [
 			...(globalLoad.error ? [{ scope: "global" as const, error: globalLoad.error }] : []),
 			...(projectLoad.error ? [{ scope: "project" as const, error: projectLoad.error }] : []),
@@ -535,55 +494,22 @@ export class SettingsManager {
 		return SettingsManager.fromStorage(storage);
 	}
 
-	private static loadFromStorage(storage: SettingsStorage, scope: SettingsScope, projectTrusted = true): Settings {
-		if (scope === "project" && !projectTrusted) {
-			return {};
-		}
-
-		let content: string | undefined;
-		storage.withLock(scope, (current) => {
-			content = current;
-			return undefined;
-		});
-
-		if (!content) {
-			return {};
-		}
-		const settings = JSON.parse(stripBom(content));
-		return migrateSettings(settings);
-	}
-
 	private static tryLoadFromStorage(
 		storage: SettingsStorage,
 		scope: SettingsScope,
 		projectTrusted = true,
-	): { settings: Settings; error: Error | null } {
-		try {
-			return { settings: SettingsManager.loadFromStorage(storage, scope, projectTrusted), error: null };
-		} catch (error) {
-			return { settings: {}, error: error as Error };
-		}
-	}
-
-	private static tryLoadDirectoryProfileFromStorage(storage: SettingsStorage): {
-		settings: Settings;
-		error: Error | null;
-		info: DirectoryResourceProfileInfo | null;
-	} {
-		const info = storage instanceof FileSettingsStorage ? storage.getDirectoryResourceProfileInfo() : null;
+	): { settings: Settings; error: Error | null; info: DirectoryResourceProfileInfo | null } {
+		const directory = scope === "directoryProfile" && storage instanceof FileSettingsStorage ? storage : undefined;
+		const info = directory?.getDirectoryResourceProfileInfo() ?? null;
 		try {
 			let content: string | undefined;
-			if (storage instanceof FileSettingsStorage) {
-				content = storage.readDirectoryResourceProfile();
-			} else {
-				storage.withLock("directoryProfile", (current) => {
+			if (directory) content = directory.readDirectoryResourceProfile();
+			else if (scope !== "project" || projectTrusted)
+				storage.withLock(scope, (current) => {
 					content = current;
 					return undefined;
 				});
-			}
-			if (!content) return { settings: {}, error: null, info };
-			const settings = JSON.parse(stripBom(content));
-			return { settings: migrateSettings(settings), error: null, info };
+			return { settings: content ? migrateSettings(JSON.parse(stripBom(content))) : {}, error: null, info };
 		} catch (error) {
 			return { settings: {}, error: error as Error, info };
 		}
@@ -606,11 +532,14 @@ export class SettingsManager {
 	}
 
 	getProfileRegistry(): ProfileRegistry {
-		this.refreshProfileRegistry();
-		return this.profileRegistry;
+		return this.refreshProfileRegistry();
 	}
 
 	getActiveResourceProfileNames(): string[] {
+		return this.configuredProfileNames() ?? readExternalProfiles(this.getEffectiveExternalResourceRoots()).names;
+	}
+
+	private configuredProfileNames(): string[] | undefined {
 		if (this.runtimeResourceProfiles !== undefined) {
 			return [...this.runtimeResourceProfiles];
 		}
@@ -618,9 +547,7 @@ export class SettingsManager {
 			return [];
 		}
 		const names = normalizeActiveResourceProfiles(this.settings);
-		return names.length > 0 || hasExplicitActiveResourceProfileSelection(this.settings)
-			? names
-			: this.getExternalRootActiveResourceProfileNames();
+		return names.length > 0 || hasExplicitActiveResourceProfileSelection(this.settings) ? names : undefined;
 	}
 
 	hasExplicitActiveResourceProfileSelection(): boolean {
@@ -640,46 +567,32 @@ export class SettingsManager {
 	 * profile").
 	 */
 	private computeProfileOnlyResourceFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings> {
-		const profileFilter: ResourceProfileFilterSettings = {};
-		const seenProfiles = new Set<string>();
-		const registry = this.getProfileRegistry();
-		const activeProfileNames = this.getActiveResourceProfileNames();
-		let kindMentionedByProfile = false;
-		for (const profileName of activeProfileNames) {
-			if (seenProfiles.has(profileName)) continue;
-			seenProfiles.add(profileName);
-			const kindFilter = this.resolveProfileFromRegistry(registry, profileName)?.resources[kind];
-			if (kindFilter && ((kindFilter.allow?.length ?? 0) > 0 || (kindFilter.block?.length ?? 0) > 0)) {
-				kindMentionedByProfile = true;
-			}
-			appendFilter(profileFilter, kindFilter);
-		}
-
+		const profiles = this.resolveActiveResourceProfiles();
+		const filter = mergeResourceProfileFilters(profiles.map((profile) => profile?.resources[kind]));
 		// Strict UAC: an active profile set is the COMPLETE grant. An authority-bearing kind that no
 		// active profile explicitly mentions is denied outright — grant-all must be said out loud
 		// via `allow: ["*"]`. Themes are exempt (cosmetic, no authority). With no active profile,
 		// behavior is unchanged: profiles are the opt-in least-privilege boundary.
-		if (activeProfileNames.length > 0 && kind !== "themes" && !kindMentionedByProfile) {
+		if (profiles.length > 0 && kind !== "themes" && !filter.allow.length && !filter.block.length) {
 			return { allow: [], block: ["*"] };
 		}
 
-		return {
-			allow: [...new Set(profileFilter.allow ?? [])],
-			block: [...new Set(profileFilter.block ?? [])],
-		};
+		return filter;
 	}
 
-	getResourceProfileFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings> {
-		const legacyFilter = mergeResourceProfileFilters(
+	private legacyResourceFilter(kind: ResourceProfileKind): ResourceProfileFilterSettings {
+		return mergeResourceProfileFilters([
 			collectLegacyDisabledFilterFromSettings(this.globalSettings, kind),
 			collectLegacyDisabledFilterFromSettings(this.projectSettings, kind),
 			collectLegacyDisabledFilterFromSettings(this.directoryProfileSettings, kind),
-		);
-		const filter = mergeResourceProfileFilters(legacyFilter, this.computeProfileOnlyResourceFilter(kind));
-		return {
-			allow: [...new Set(filter.allow ?? [])],
-			block: [...new Set(filter.block ?? [])],
-		};
+		]);
+	}
+
+	getResourceProfileFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings> {
+		return mergeResourceProfileFilters([
+			this.legacyResourceFilter(kind),
+			this.computeProfileOnlyResourceFilter(kind),
+		]);
 	}
 
 	/**
@@ -689,22 +602,14 @@ export class SettingsManager {
 	 * available without weakening the import boundary for ordinary authority-bearing extensions.
 	 */
 	isResourceExplicitlyDisabled(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {
-		const userDisabled = mergeResourceProfileFilters(
-			collectLegacyDisabledFilterFromSettings(this.globalSettings, kind),
-			collectLegacyDisabledFilterFromSettings(this.projectSettings, kind),
-			collectLegacyDisabledFilterFromSettings(this.directoryProfileSettings, kind),
-		).block;
+		const userDisabled = this.legacyResourceFilter(kind).block;
 		if (matchesResourceProfilePattern(resourcePath, userDisabled ?? [], baseDir)) return true;
 		if (isResourceDisabledByTopLevelOverrides(this.settings, kind, resourcePath, baseDir)) {
 			return true;
 		}
 
-		const registry = this.getProfileRegistry();
-		const seen = new Set<string>();
-		for (const profileName of this.getActiveResourceProfileNames()) {
-			if (seen.has(profileName)) continue;
-			seen.add(profileName);
-			const explicitBlocks = this.resolveProfileFromRegistry(registry, profileName)?.resources[kind]?.block ?? [];
+		for (const profile of this.resolveActiveResourceProfiles()) {
+			const explicitBlocks = profile?.resources[kind]?.block ?? [];
 			if (matchesResourceProfilePattern(resourcePath, explicitBlocks, baseDir)) return true;
 		}
 		return false;
@@ -720,10 +625,9 @@ export class SettingsManager {
 	getProfileGrantsOverriddenByUserDisable(kind: ResourceProfileKind): string[] {
 		const disabled = this.settings.disabledResources?.[kind] ?? [];
 		if (!Array.isArray(disabled) || disabled.length === 0) return [];
-		const registry = this.getProfileRegistry();
 		const conflicts = new Set<string>();
-		for (const profileName of this.getActiveResourceProfileNames()) {
-			const filter = this.resolveProfileFromRegistry(registry, profileName)?.resources[kind];
+		for (const profile of this.resolveActiveResourceProfiles()) {
+			const filter = profile?.resources[kind];
 			for (const allowEntry of filter?.allow ?? []) {
 				if (allowEntry === "*") continue;
 				if (disabled.includes(allowEntry) || matchesResourceProfilePattern(allowEntry, disabled)) {
@@ -735,14 +639,7 @@ export class SettingsManager {
 	}
 
 	isResourceAllowedByProfile(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {
-		const filter = this.getResourceProfileFilter(kind);
-		if (filter.allow.length > 0 && !matchesResourceProfilePattern(resourcePath, filter.allow, baseDir)) {
-			return false;
-		}
-		if (matchesResourceProfilePattern(resourcePath, filter.block, baseDir)) {
-			return false;
-		}
-		return true;
+		return resourceProfileAllowsPath(this.getResourceProfileFilter(kind), resourcePath, baseDir);
 	}
 
 	/**
@@ -753,12 +650,7 @@ export class SettingsManager {
 	 * to the profile.
 	 */
 	isResourceDeniedByActiveProfile(kind: ResourceProfileKind, resourcePath: string, baseDir = ""): boolean {
-		if (this.getActiveResourceProfileNames().length === 0) return false;
-		const filter = this.computeProfileOnlyResourceFilter(kind);
-		if (filter.allow.length > 0 && !matchesResourceProfilePattern(resourcePath, filter.allow, baseDir)) {
-			return true;
-		}
-		return matchesResourceProfilePattern(resourcePath, filter.block, baseDir);
+		return !resourceProfileAllowsPath(this.computeProfileOnlyResourceFilter(kind), resourcePath, baseDir);
 	}
 
 	/**
@@ -768,12 +660,8 @@ export class SettingsManager {
 	getActiveProfileSoul(): string | undefined {
 		// First-wins precedence (like profile model/thinking): the most-specific active profile's soul
 		// is the identity — concatenating multiple souls would inject contradictory identities.
-		const registry = this.getProfileRegistry();
-		const seen = new Set<string>();
-		for (const profileName of this.getActiveResourceProfileNames()) {
-			if (seen.has(profileName)) continue;
-			seen.add(profileName);
-			const soul = this.resolveProfileFromRegistry(registry, profileName)?.soul?.trim();
+		for (const profile of this.resolveActiveResourceProfiles()) {
+			const soul = profile?.soul?.trim();
 			if (soul) return soul;
 		}
 		return undefined;
@@ -790,7 +678,6 @@ export class SettingsManager {
 
 		this.projectTrusted = trusted;
 		this.modifiedProjectFields.clear();
-		this.modifiedProjectNestedFields.clear();
 
 		if (!trusted) {
 			this.projectSettings = {};
@@ -825,7 +712,6 @@ export class SettingsManager {
 		this.modifiedFields.clear();
 		this.modifiedNestedFields.clear();
 		this.modifiedProjectFields.clear();
-		this.modifiedProjectNestedFields.clear();
 
 		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.projectTrusted);
 		if (!projectLoad.error) {
@@ -837,7 +723,7 @@ export class SettingsManager {
 			this.recordError("project", projectLoad.error);
 		}
 
-		const directoryProfileLoad = SettingsManager.tryLoadDirectoryProfileFromStorage(this.storage);
+		const directoryProfileLoad = SettingsManager.tryLoadFromStorage(this.storage, "directoryProfile");
 		this.directoryProfileInfo = directoryProfileLoad.info;
 		this.directoryProfileSettingsLoadError = directoryProfileLoad.error;
 		if (!directoryProfileLoad.error) {
@@ -863,9 +749,8 @@ export class SettingsManager {
 			effectiveSettings: structuredClone(this.settings),
 			projectTrusted: this.projectTrusted,
 			modifiedFields: new Set(this.modifiedFields),
-			modifiedNestedFields: this.cloneModifiedNestedFields(this.modifiedNestedFields),
+			modifiedNestedFields: structuredClone(this.modifiedNestedFields),
 			modifiedProjectFields: new Set(this.modifiedProjectFields),
-			modifiedProjectNestedFields: this.cloneModifiedNestedFields(this.modifiedProjectNestedFields),
 			globalSettingsLoadError: this.globalSettingsLoadError,
 			projectSettingsLoadError: this.projectSettingsLoadError,
 			directoryProfileSettingsLoadError: this.directoryProfileSettingsLoadError,
@@ -880,15 +765,14 @@ export class SettingsManager {
 		this.projectSettings = structuredClone(snapshot.projectSettings);
 		this.directoryProfileSettings = structuredClone(snapshot.directoryProfileSettings);
 		this.runtimeResourceProfiles =
-			snapshot.runtimeResourceProfiles === undefined ? undefined : [...snapshot.runtimeResourceProfiles];
+			snapshot.runtimeResourceProfiles === undefined ? undefined : [...new Set(snapshot.runtimeResourceProfiles)];
 		this.inlineResourceProfileDefinitions = structuredClone(snapshot.inlineResourceProfileDefinitions);
 		this.discoveredResourceProfileDefinitions = structuredClone(snapshot.discoveredResourceProfileDefinitions);
 		this.settings = structuredClone(snapshot.effectiveSettings);
 		this.projectTrusted = snapshot.projectTrusted;
 		this.modifiedFields = new Set(snapshot.modifiedFields);
-		this.modifiedNestedFields = this.cloneModifiedNestedFields(snapshot.modifiedNestedFields);
+		this.modifiedNestedFields = structuredClone(snapshot.modifiedNestedFields);
 		this.modifiedProjectFields = new Set(snapshot.modifiedProjectFields);
-		this.modifiedProjectNestedFields = this.cloneModifiedNestedFields(snapshot.modifiedProjectNestedFields);
 		this.globalSettingsLoadError = snapshot.globalSettingsLoadError;
 		this.projectSettingsLoadError = snapshot.projectSettingsLoadError;
 		this.directoryProfileSettingsLoadError = snapshot.directoryProfileSettingsLoadError;
@@ -948,17 +832,15 @@ export class SettingsManager {
 		this.refreshProfileRegistry();
 	}
 
-	private rewriteReusableProfileSelections(oldName: string, newName: string | undefined): void {
+	private rewriteProfileSelections(scope: "session" | "reusable-file", oldName: string, newName?: string): void {
 		if (this.runtimeResourceProfiles?.includes(oldName)) {
-			this.runtimeResourceProfiles = [
-				...new Set(
-					this.runtimeResourceProfiles.flatMap((profile) =>
-						profile === oldName ? (newName ? [newName] : []) : [profile],
-					),
-				),
-			];
+			this.runtimeResourceProfiles = rewriteProfileNames(this.runtimeResourceProfiles, oldName, newName);
 		}
-
+		if (scope === "session") {
+			if (this.runtimeResourceProfiles) this.recomputeSettings();
+			else this.refreshProfileRegistry();
+			return;
+		}
 		if (rewriteActiveProfileReference(this.globalSettings, oldName, newName)) {
 			this.markModified("activeResourceProfile");
 			this.markModified("activeResourceProfiles");
@@ -967,53 +849,18 @@ export class SettingsManager {
 
 		const projectSettings = structuredClone(this.projectSettings);
 		if (rewriteActiveProfileReference(projectSettings, oldName, newName)) {
-			this.markProjectModified("activeResourceProfile");
-			this.markProjectModified("activeResourceProfiles");
-			this.saveProjectSettings(projectSettings);
+			this.modifiedProjectFields.add("activeResourceProfile");
+			this.modifiedProjectFields.add("activeResourceProfiles");
+			this.save(projectSettings);
 		}
 
 		if (rewriteActiveProfileReference(this.directoryProfileSettings, oldName, newName)) {
-			this.persistDirectoryProfiles(() => {});
+			this.updateScopedSection("directoryProfile", "activeResourceProfile", () => {});
 		}
 		this.recomputeSettings();
 	}
 
-	private persistDirectoryProfiles(update: (settings: Settings) => void, section?: keyof Settings): void {
-		const next = structuredClone(this.directoryProfileSettings);
-		update(next);
-		this.directoryProfileSettings = next;
-		this.recomputeSettings();
-
-		this.enqueueWrite("directoryProfile", () => {
-			this.storage.withLock("directoryProfile", (current) => {
-				const currentSettings = current
-					? migrateSettings(JSON.parse(stripBom(current)) as Record<string, unknown>)
-					: {};
-				if (section) {
-					if (Object.hasOwn(next, section)) Object.assign(currentSettings, { [section]: next[section] });
-					else delete currentSettings[section];
-					return JSON.stringify(currentSettings, null, 2);
-				}
-				const merged: Settings = {
-					...currentSettings,
-					...next,
-					resourceProfiles: next.resourceProfiles,
-					activeResourceProfiles: next.activeResourceProfiles,
-					activeResourceProfile: next.activeResourceProfile,
-				};
-				if (!next.resourceProfiles) {
-					delete merged.resourceProfiles;
-				}
-				if (!next.activeResourceProfiles && next.activeResourceProfile === undefined) {
-					delete merged.activeResourceProfiles;
-					delete merged.activeResourceProfile;
-				}
-				return JSON.stringify(merged, null, 2);
-			});
-		});
-	}
-
-	private getProfileFilePath(profileName: string): string {
+	getProfileFilePath(profileName: string): string {
 		const normalized = normalizeProfileName(profileName);
 		const profilesDir = this.storage.getProfilesDir?.();
 		if (!profilesDir) {
@@ -1022,9 +869,6 @@ export class SettingsManager {
 		return join(resolve(profilesDir), `${normalized}.json`);
 	}
 
-	/**
-	 * Create or update a profile definition in the selected persistence scope.
-	 */
 	setProfileDefinition(profileName: string, definition: ProfileDefinitionInput, scope: ProfilePersistenceScope): void {
 		const name = normalizeProfileName(profileName);
 		const resources = sanitizeProfileResources(definition.resources);
@@ -1042,26 +886,10 @@ export class SettingsManager {
 			return;
 		}
 
-		if (scope === "global") {
-			const next = structuredClone(this.globalSettings);
-			updateStoredProfileDefinition(next, name, definition, resources);
-			this.globalSettings = next;
-			this.markModified("resourceProfiles");
-			this.save();
-			return;
-		}
-
-		if (scope === "project") {
-			this.updateProjectSettings("resourceProfiles", (settings) => {
-				updateStoredProfileDefinition(settings, name, definition, resources);
-			});
-			return;
-		}
-
-		if (scope === "directory") {
-			this.persistDirectoryProfiles((current) => {
-				updateStoredProfileDefinition(current, name, definition, resources);
-			});
+		if (scope !== "reusable-file") {
+			this.updateScopedSection(scope, "resourceProfiles", (settings) =>
+				updateStoredProfileDefinition(settings, name, definition, resources),
+			);
 			return;
 		}
 
@@ -1086,78 +914,14 @@ export class SettingsManager {
 			const next = { ...this.inlineResourceProfileDefinitions };
 			delete next[name];
 			this.inlineResourceProfileDefinitions = next;
-			this.refreshProfileRegistry();
-			if (this.runtimeResourceProfiles) {
-				this.setRuntimeResourceProfiles(this.runtimeResourceProfiles.filter((profile) => profile !== name));
-			}
+			this.rewriteProfileSelections(scope, name);
 			return;
 		}
 
-		if (scope === "global") {
-			const next = { ...(this.globalSettings.resourceProfiles ?? {}) };
-			delete next[name];
-			if (Object.keys(next).length > 0) {
-				this.globalSettings.resourceProfiles = next;
-			} else {
-				delete this.globalSettings.resourceProfiles;
-			}
-			if (this.globalSettings.activeResourceProfile === name) {
-				delete this.globalSettings.activeResourceProfile;
-			}
-			if (this.globalSettings.activeResourceProfiles) {
-				this.globalSettings.activeResourceProfiles = this.globalSettings.activeResourceProfiles.filter(
-					(profile) => profile !== name,
-				);
-				if (this.globalSettings.activeResourceProfiles.length === 0) {
-					delete this.globalSettings.activeResourceProfiles;
-				}
-			}
-			this.markModified("resourceProfiles");
-			this.save();
-			return;
-		}
-
-		if (scope === "project") {
-			this.updateProjectSettings("resourceProfiles", (settings) => {
-				const next = { ...(settings.resourceProfiles ?? {}) };
-				delete next[name];
-				if (Object.keys(next).length > 0) {
-					settings.resourceProfiles = next;
-				} else {
-					delete settings.resourceProfiles;
-				}
-				if (settings.activeResourceProfile === name) {
-					delete settings.activeResourceProfile;
-				}
-				if (settings.activeResourceProfiles) {
-					settings.activeResourceProfiles = settings.activeResourceProfiles.filter((profile) => profile !== name);
-					if (settings.activeResourceProfiles.length === 0) {
-						delete settings.activeResourceProfiles;
-					}
-				}
-			});
-			return;
-		}
-
-		if (scope === "directory") {
-			this.persistDirectoryProfiles((current) => {
-				const next = { ...(current.resourceProfiles ?? {}) };
-				delete next[name];
-				if (Object.keys(next).length > 0) {
-					current.resourceProfiles = next;
-				} else {
-					delete current.resourceProfiles;
-				}
-				if (current.activeResourceProfile === name) {
-					delete current.activeResourceProfile;
-				}
-				if (current.activeResourceProfiles) {
-					current.activeResourceProfiles = current.activeResourceProfiles.filter((profile) => profile !== name);
-					if (current.activeResourceProfiles.length === 0) {
-						delete current.activeResourceProfiles;
-					}
-				}
-			});
+		if (scope !== "reusable-file") {
+			this.updateScopedSection(scope, "resourceProfiles", (settings) =>
+				deleteStoredProfileDefinition(settings, name),
+			);
 			return;
 		}
 
@@ -1166,7 +930,7 @@ export class SettingsManager {
 			throw new Error(`Profile not found: ${name}`);
 		}
 		this.mutateProfileFiles(() => rmSync(profilePath, { force: true }));
-		this.rewriteReusableProfileSelections(name, undefined);
+		this.rewriteProfileSelections(scope, name);
 	}
 
 	renameProfile(profileName: string, newProfileName: string, scope: ProfilePersistenceScope): void {
@@ -1183,38 +947,14 @@ export class SettingsManager {
 			}
 			delete this.inlineResourceProfileDefinitions[oldName];
 			this.inlineResourceProfileDefinitions[newName] = profile;
-			if (this.runtimeResourceProfiles) {
-				this.runtimeResourceProfiles = this.runtimeResourceProfiles.map((name) =>
-					name === oldName ? newName : name,
-				);
-				this.setRuntimeResourceProfiles(this.runtimeResourceProfiles);
-			}
-			this.refreshProfileRegistry();
+			this.rewriteProfileSelections(scope, oldName, newName);
 			return;
 		}
 
-		if (scope === "global") {
-			const next = structuredClone(this.globalSettings);
-			renameStoredProfileDefinition(next, oldName, newName);
-			this.globalSettings = next;
-			this.markModified("resourceProfiles");
-			this.markModified("activeResourceProfile");
-			this.markModified("activeResourceProfiles");
-			this.save();
-			return;
-		}
-
-		if (scope === "project") {
-			this.updateProjectSettings("resourceProfiles", (settings) => {
-				renameStoredProfileDefinition(settings, oldName, newName);
-			});
-			return;
-		}
-
-		if (scope === "directory") {
-			this.persistDirectoryProfiles((current) => {
-				renameStoredProfileDefinition(current, oldName, newName);
-			});
+		if (scope !== "reusable-file") {
+			this.updateScopedSection(scope, "resourceProfiles", (settings) =>
+				renameStoredProfileDefinition(settings, oldName, newName),
+			);
 			return;
 		}
 
@@ -1232,7 +972,7 @@ export class SettingsManager {
 			writeFileSync(newPath, JSON.stringify(parsed, null, 2), "utf-8");
 			rmSync(oldPath, { force: true });
 		});
-		this.rewriteReusableProfileSelections(oldName, newName);
+		this.rewriteProfileSelections(scope, oldName, newName);
 	}
 
 	/**
@@ -1241,38 +981,12 @@ export class SettingsManager {
 	setActiveProfile(profileName: string | undefined, scope: Exclude<ProfilePersistenceScope, "reusable-file">): void {
 		const name = profileName ? normalizeProfileSelection(profileName) : undefined;
 		if (scope === "session") {
-			if (name) {
-				this.setRuntimeResourceProfiles([name]);
-			} else {
-				this.setRuntimeResourceProfiles([]);
-			}
+			this.setRuntimeResourceProfiles(name ? [name] : []);
 			return;
 		}
-
-		if (scope === "global") {
-			if (name) {
-				this.globalSettings.activeResourceProfile = name;
-				this.globalSettings.activeResourceProfiles = [name];
-			} else {
-				delete this.globalSettings.activeResourceProfile;
-				this.globalSettings.activeResourceProfiles = [];
-			}
-			this.markModified("activeResourceProfile");
-			this.markModified("activeResourceProfiles");
-			this.save();
-			return;
-		}
-
-		if (scope === "project") {
-			this.updateProjectSettings("activeResourceProfile", (settings) => {
-				setActiveProfileInSettings(settings, name);
-			});
-			return;
-		}
-
-		this.persistDirectoryProfiles((current) => {
-			setActiveProfileInSettings(current, name);
-		});
+		this.updateScopedSection(scope, "activeResourceProfile", (settings) =>
+			setActiveProfileInSettings(settings, name),
+		);
 	}
 
 	/** Atomically replace the global profile/authority fields used by config restore and rollback. */
@@ -1320,21 +1034,13 @@ export class SettingsManager {
 			else delete settings.resourceProfiles;
 		};
 
-		if (scope === "global") {
-			restoreDefinition(this.globalSettings, snapshot.globalSettings);
-			this.markModified("resourceProfiles");
-			this.save();
-			return;
-		}
-		if (scope === "project") {
-			this.updateProjectSettings("resourceProfiles", (settings) => {
-				restoreDefinition(settings, snapshot.projectSettings);
-			});
-			return;
-		}
-		this.persistDirectoryProfiles((settings) => {
-			restoreDefinition(settings, snapshot.directoryProfileSettings);
-		});
+		const previous =
+			scope === "global"
+				? snapshot.globalSettings
+				: scope === "project"
+					? snapshot.projectSettings
+					: snapshot.directoryProfileSettings;
+		this.updateScopedSection(scope, "resourceProfiles", (settings) => restoreDefinition(settings, previous));
 	}
 
 	/** Mark a global field as modified during this session */
@@ -1345,17 +1051,6 @@ export class SettingsManager {
 				this.modifiedNestedFields.set(field, new Set());
 			}
 			this.modifiedNestedFields.get(field)!.add(nestedKey);
-		}
-	}
-
-	/** Mark a project field as modified during this session */
-	private markProjectModified(field: keyof Settings, nestedKey?: string): void {
-		this.modifiedProjectFields.add(field);
-		if (nestedKey) {
-			if (!this.modifiedProjectNestedFields.has(field)) {
-				this.modifiedProjectNestedFields.set(field, new Set());
-			}
-			this.modifiedProjectNestedFields.get(field)!.add(nestedKey);
 		}
 	}
 
@@ -1377,8 +1072,7 @@ export class SettingsManager {
 			return;
 		}
 
-		this.modifiedProjectFields.clear();
-		this.modifiedProjectNestedFields.clear();
+		if (scope === "project") this.modifiedProjectFields.clear();
 	}
 
 	/**
@@ -1393,8 +1087,8 @@ export class SettingsManager {
 
 	private enqueueWrite(scope: SettingsScope, task: () => void): void {
 		// Zero-footprint (worker session): this is the universal disk-write choke for every settings
-		// scope (save() -> "global", saveProjectSettings() -> "project", directoryProfile writes) --
-		// a worker session never writes settings.json (or any scoped variant) to disk. In-memory
+		// scope, including separately queued directory profile writes.
+		// A worker session never writes settings.json (or any scoped variant) to disk. In-memory
 		// settings are already updated by the caller before reaching here, so reads are unaffected.
 		if (isWorkerSession()) return;
 		this.writeQueue = this.writeQueue
@@ -1410,19 +1104,11 @@ export class SettingsManager {
 			});
 	}
 
-	private cloneModifiedNestedFields(source: Map<keyof Settings, Set<string>>): Map<keyof Settings, Set<string>> {
-		const snapshot = new Map<keyof Settings, Set<string>>();
-		for (const [key, value] of source.entries()) {
-			snapshot.set(key, new Set(value));
-		}
-		return snapshot;
-	}
-
 	private persistScopedSettings(
 		scope: SettingsScope,
 		snapshotSettings: Settings,
 		modifiedFields: Set<keyof Settings>,
-		modifiedNestedFields: Map<keyof Settings, Set<string>>,
+		modifiedNestedFields?: Map<keyof Settings, Set<string>>,
 	): void {
 		this.storage.withLock(scope, (current) => {
 			const currentFileSettings = current
@@ -1431,8 +1117,8 @@ export class SettingsManager {
 			const mergedSettings: Settings = { ...currentFileSettings };
 			for (const field of modifiedFields) {
 				const value = snapshotSettings[field];
-				if (modifiedNestedFields.has(field) && typeof value === "object" && value !== null) {
-					const nestedModified = modifiedNestedFields.get(field)!;
+				const nestedModified = modifiedNestedFields?.get(field);
+				if (nestedModified && typeof value === "object" && value !== null) {
 					const baseNested = (currentFileSettings[field] as Record<string, unknown>) ?? {};
 					const inMemoryNested = value as Record<string, unknown>;
 					const mergedNested = { ...baseNested };
@@ -1449,45 +1135,18 @@ export class SettingsManager {
 		});
 	}
 
-	private save(): void {
-		this.recomputeSettings();
-
-		if (this.globalSettingsLoadError) {
-			return;
+	private save(project?: Settings): void {
+		if (project) {
+			this.assertProjectTrustedForWrite();
+			this.projectSettings = structuredClone(project);
 		}
-
-		const snapshotGlobalSettings = structuredClone(this.globalSettings);
-		const modifiedFields = new Set(this.modifiedFields);
-		const modifiedNestedFields = this.cloneModifiedNestedFields(this.modifiedNestedFields);
-
-		this.enqueueWrite("global", () => {
-			this.persistScopedSettings("global", snapshotGlobalSettings, modifiedFields, modifiedNestedFields);
-		});
-	}
-
-	private saveProjectSettings(settings: Settings): void {
-		this.assertProjectTrustedForWrite();
-		this.projectSettings = structuredClone(settings);
 		this.recomputeSettings();
-
-		if (this.projectSettingsLoadError) {
-			return;
-		}
-
-		const snapshotProjectSettings = structuredClone(this.projectSettings);
-		const modifiedFields = new Set(this.modifiedProjectFields);
-		const modifiedNestedFields = this.cloneModifiedNestedFields(this.modifiedProjectNestedFields);
-		this.enqueueWrite("project", () => {
-			this.persistScopedSettings("project", snapshotProjectSettings, modifiedFields, modifiedNestedFields);
-		});
-	}
-
-	private updateProjectSettings(field: keyof Settings, update: (settings: Settings) => void): void {
-		this.assertProjectTrustedForWrite();
-		const projectSettings = structuredClone(this.projectSettings);
-		update(projectSettings);
-		this.markProjectModified(field);
-		this.saveProjectSettings(projectSettings);
+		if (project ? this.projectSettingsLoadError : this.globalSettingsLoadError) return;
+		const scope = project ? "project" : "global";
+		const snapshot = structuredClone(this.scopeRecord(scope));
+		const fields = new Set(project ? this.modifiedProjectFields : this.modifiedFields);
+		const nested = project ? undefined : structuredClone(this.modifiedNestedFields);
+		this.enqueueWrite(scope, () => this.persistScopedSettings(scope, snapshot, fields, nested));
 	}
 
 	/** Validate and publish against the locked, current settings generation. */
@@ -1544,7 +1203,7 @@ export class SettingsManager {
 		if (this.globalSettingsLoadError) throw new Error("Global settings could not be loaded; activation refused");
 		const primary = refs[0]!;
 		const next = structuredClone(this.globalSettings);
-		next.modelFavorites = this.getModelFavoritesIncluding(refs);
+		next.modelFavorites = this.getModelFavorites(refs);
 		next.enabledModels = [...refs];
 		next.defaultProvider = "ollama";
 		next.defaultModel = primary.slice("ollama/".length);
@@ -1751,9 +1410,7 @@ export class SettingsManager {
 	}
 
 	setCompactionEnabled(enabled: boolean): void {
-		if (!this.globalSettings.compaction) {
-			this.globalSettings.compaction = {};
-		}
+		this.globalSettings.compaction ??= {};
 		this.globalSettings.compaction.enabled = enabled;
 		this.markModified("compaction", "enabled");
 		this.save();
@@ -1790,21 +1447,11 @@ export class SettingsManager {
 	 * thresholds written by older releases dormant instead of silently restoring a spend guard.
 	 */
 	getCostGuardSettings(): CostGuardSettings {
-		return resolveCostGuardSettings(this.settings);
+		return normalizeCostGuardSettings(this.settings.costGuard ?? {});
 	}
 
 	setCostGuardSettings(settings: CostGuardSettings, scope: SettingsScope = "global"): void {
-		const normalized = normalizeCostGuardSettings(settings);
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.costGuard = normalized;
-			this.markProjectModified("costGuard");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-		this.globalSettings.costGuard = normalized;
-		this.markModified("costGuard");
-		this.save();
+		this.updateGlobalOrProjectSection(scope, "costGuard", () => normalizeCostGuardSettings(settings));
 	}
 
 	private readonly reasoningLevelRejected = new Map<string, unknown>();
@@ -1856,32 +1503,9 @@ export class SettingsManager {
 	}
 
 	private getProfileModelRouterSettings(): ModelRouterSettings | undefined {
-		const activeProfileNames = this.getActiveResourceProfileNames();
-		if (activeProfileNames.length === 0) return undefined;
-		const registry = this.getProfileRegistry();
 		const merged: ModelRouterSettings = {};
-		for (let index = activeProfileNames.length - 1; index >= 0; index--) {
-			const profile = this.resolveProfileFromRegistry(registry, activeProfileNames[index]);
-			const router = profile?.modelRouter;
-			if (!router) continue;
-			if (router.enabled !== undefined) merged.enabled = router.enabled;
-			if (router.selectionMode !== undefined) merged.selectionMode = router.selectionMode;
-			if (router.poolPreference !== undefined) merged.poolPreference = router.poolPreference;
-			if (router.fitnessGate !== undefined) merged.fitnessGate = router.fitnessGate;
-			if (router.cheapModel !== undefined) merged.cheapModel = router.cheapModel;
-			if (router.mediumModel !== undefined) merged.mediumModel = router.mediumModel;
-			if (router.expensiveModel !== undefined) merged.expensiveModel = router.expensiveModel;
-			if (router.learningModel !== undefined) merged.learningModel = router.learningModel;
-			if (router.executorModel !== undefined) merged.executorModel = router.executorModel;
-			if (router.cheapThinking !== undefined) merged.cheapThinking = router.cheapThinking;
-			if (router.mediumThinking !== undefined) merged.mediumThinking = router.mediumThinking;
-			if (router.expensiveThinking !== undefined) merged.expensiveThinking = router.expensiveThinking;
-			if (router.executorThinking !== undefined) merged.executorThinking = router.executorThinking;
-			if (router.hmoePreset !== undefined) merged.hmoePreset = router.hmoePreset;
-			if (router.hmoeTeamStrategy !== undefined) merged.hmoeTeamStrategy = router.hmoeTeamStrategy;
-			if (router.hmoeIndependence !== undefined) merged.hmoeIndependence = router.hmoeIndependence;
-			if (router.hmoePreference !== undefined) merged.hmoePreference = router.hmoePreference;
-			if (router.hmoeWeights !== undefined) merged.hmoeWeights = router.hmoeWeights;
+		for (const profile of this.resolveActiveResourceProfiles().reverse()) {
+			if (profile?.modelRouter) Object.assign(merged, profile.modelRouter);
 		}
 		return Object.keys(merged).length > 0 ? merged : undefined;
 	}
@@ -1894,46 +1518,16 @@ export class SettingsManager {
 		this.modelRouterDefaultEnabled = enabled;
 	}
 
-	getModelRouterSettings(): {
-		enabled: boolean;
-		selectionMode: ModelRouterSelectionMode;
-		poolPreference: ModelRouterPoolPreference;
-		cheapModel?: string;
-		mediumModel?: string;
-		expensiveModel?: string;
-		learningModel?: string;
-		executorModel?: string;
-		fitnessGate: boolean;
-		cheapThinking?: ThinkingLevel;
-		mediumThinking?: ThinkingLevel;
-		expensiveThinking?: ThinkingLevel;
-		executorThinking?: ThinkingLevel;
-		hmoePreset?: HmoePreset;
-		hmoeTeamStrategy?: HmoeTeamStrategy;
-		hmoeIndependence?: HmoeIndependence;
-		hmoePreference?: HmoePreference;
-		hmoeWeights?: HmoeWeights;
-	} {
+	getModelRouterSettings() {
 		return resolveModelRouterSettings(
-			this.settings,
-			this.getProfileModelRouterSettings(),
+			this.settings.modelRouter,
 			this.modelRouterDefaultEnabled,
+			this.getProfileModelRouterSettings(),
 		);
 	}
 
 	setModelRouterSettings(settings: ModelRouterSettings, scope: SettingsScope = "global"): void {
-		const normalized = normalizeModelRouterSettings(settings);
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.modelRouter = normalized;
-			this.markProjectModified("modelRouter");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.modelRouter = normalized;
-		this.markModified("modelRouter");
-		this.save();
+		this.updateGlobalOrProjectSection(scope, "modelRouter", () => resolveModelRouterSettings(settings, false));
 	}
 
 	isLocalRuntimeEnabled(runtime: "ollama" | "llamacpp" | "transformers"): boolean {
@@ -1951,17 +1545,7 @@ export class SettingsManager {
 			...current,
 			[runtime]: { ...current[runtime], enabled },
 		};
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.localRuntimes = updated;
-			this.markProjectModified("localRuntimes");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.localRuntimes = updated;
-		this.markModified("localRuntimes");
-		this.save();
+		this.updateGlobalOrProjectSection(scope, "localRuntimes", () => updated);
 	}
 
 	/** Configured auxiliary summarizer model id, or "auto" (default) to pick the cheapest authed model. */
@@ -2008,7 +1592,7 @@ export class SettingsManager {
 	}
 
 	setScoutSettings(settings: ScoutSettings, scope: SettingsScope = "global"): void {
-		this.replaceGlobalOrProjectSection(scope, "scout", { ...settings });
+		this.updateGlobalOrProjectSection(scope, "scout", () => ({ ...settings }));
 	}
 
 	getSystemOneSettings(): {
@@ -2028,128 +1612,55 @@ export class SettingsManager {
 	}
 
 	setSystemOneSettings(settings: SystemOneSettings, scope: SettingsScope = "global"): void {
-		this.replaceGlobalOrProjectSection(scope, "systemOne", { ...settings });
+		this.updateGlobalOrProjectSection(scope, "systemOne", () => ({ ...settings }));
 	}
 
-	getContextGcSettings(): {
-		enabled: boolean;
-		preserveRecentMessages: number;
-		packStrideMessages: number;
-		minToolResultChars: number;
-		tools: string[];
-		semanticMemory: {
-			enabled: boolean;
-			preserveRecentPages: number;
-			minChars: number;
-			markers: string[];
-		};
-	} {
-		return resolveContextGcSettings(this.settings);
+	getContextGcSettings() {
+		return getContextGcSettings(this.settings.contextGc);
 	}
 
-	getContextPromptEnforcementSettings(): { enabled: boolean; preserveRecentMessages: number; minChars: number } {
+	getContextPromptEnforcementSettings() {
 		return resolveContextPromptEnforcementSettings(this.settings, this.getContextGcSettings());
 	}
 
-	getContextCurationSettings(): { enabled: boolean; model?: string; maxJobsPerTurn: number } {
+	getContextCurationSettings() {
 		return resolveContextCurationSettings(this.settings);
 	}
 
 	setContextCurationSettings(settings: ContextCurationSettings, scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.contextPolicy = { ...projectSettings.contextPolicy, curation: { ...settings } };
-			this.markProjectModified("contextPolicy");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-		this.globalSettings.contextPolicy = { ...this.globalSettings.contextPolicy, curation: { ...settings } };
-		this.markModified("contextPolicy");
-		this.save();
+		this.updateGlobalOrProjectSection(scope, "contextPolicy", (policy) => ({ ...policy, curation: { ...settings } }));
 	}
 
 	setContextPromptEnforcementSettings(
 		settings: ContextPromptEnforcementSettings,
 		scope: SettingsScope = "global",
 	): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.contextPolicy = { ...projectSettings.contextPolicy, enforcement: { ...settings } };
-			this.markProjectModified("contextPolicy");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.contextPolicy = { ...this.globalSettings.contextPolicy, enforcement: { ...settings } };
-		this.markModified("contextPolicy");
-		this.save();
+		this.updateGlobalOrProjectSection(scope, "contextPolicy", (policy) => ({
+			...policy,
+			enforcement: { ...settings },
+		}));
 	}
 
-	getMemoryRetrievalSettings(): {
-		enabled: boolean;
-		maxResults: number;
-		includeInPrompt: boolean;
-		allowExternalEgress: boolean;
-	} {
+	getMemoryRetrievalSettings() {
 		return resolveMemoryRetrievalSettings(this.settings);
 	}
 
 	setMemoryRetrievalSettings(settings: MemoryRetrievalSettings, scope: SettingsScope = "global"): void {
-		const normalized = normalizeMemoryRetrievalSettings(settings);
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			const history = projectSettings.contextPolicy?.memory?.history;
-			projectSettings.contextPolicy = {
-				...projectSettings.contextPolicy,
-				memory: { ...normalized, history },
-			};
-			this.markProjectModified("contextPolicy");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		const history = this.globalSettings.contextPolicy?.memory?.history;
-		this.globalSettings.contextPolicy = {
-			...this.globalSettings.contextPolicy,
-			memory: { ...normalized, history },
-		};
-		this.markModified("contextPolicy");
-		this.save();
+		this.updateGlobalOrProjectSection(scope, "contextPolicy", (policy) => ({
+			...policy,
+			memory: { ...normalizeMemoryRetrievalSettings(settings), history: policy?.memory?.history },
+		}));
 	}
 
-	getMemoryHistorySettings(): {
-		hierarchy: boolean;
-		summaryModel: string | undefined;
-		compactionThinkingLevel: MemoryHistorySettings["compactionThinkingLevel"];
-		compactionMaxUsdPerDay: number | undefined;
-		allowExternalSummaryEgress: boolean;
-		allowExternalAdmissionEgress: boolean;
-		maxConcurrentSummaries: number;
-		frontierMaxBytes: number;
-		retentionDays: number | undefined;
-	} {
+	getMemoryHistorySettings() {
 		return resolveMemoryHistorySettings(this.settings);
 	}
 
 	setMemoryHistorySettings(settings: MemoryHistorySettings, scope: SettingsScope = "global"): void {
-		const normalized = normalizeMemoryHistorySettings(settings);
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.contextPolicy = {
-				...projectSettings.contextPolicy,
-				memory: { ...projectSettings.contextPolicy?.memory, history: normalized },
-			};
-			this.markProjectModified("contextPolicy");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.contextPolicy = {
-			...this.globalSettings.contextPolicy,
-			memory: { ...this.globalSettings.contextPolicy?.memory, history: normalized },
-		};
-		this.markModified("contextPolicy");
-		this.save();
+		this.updateGlobalOrProjectSection(scope, "contextPolicy", (policy) => ({
+			...policy,
+			memory: { ...policy?.memory, history: normalizeMemoryHistorySettings(settings) },
+		}));
 	}
 
 	getBranchSummarySettings(): { reserveTokens: number; skipPrompt: boolean } {
@@ -2168,9 +1679,7 @@ export class SettingsManager {
 	}
 
 	setRetryEnabled(enabled: boolean): void {
-		if (!this.globalSettings.retry) {
-			this.globalSettings.retry = {};
-		}
+		this.globalSettings.retry ??= {};
 		this.globalSettings.retry.enabled = enabled;
 		this.markModified("retry", "enabled");
 		this.save();
@@ -2205,9 +1714,7 @@ export class SettingsManager {
 		if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
 			throw new Error(`Invalid httpIdleTimeoutMs setting: ${String(timeoutMs)}`);
 		}
-		this.globalSettings.httpIdleTimeoutMs = Math.floor(timeoutMs);
-		this.markModified("httpIdleTimeoutMs");
-		this.save();
+		this.setPlain("httpIdleTimeoutMs", Math.floor(timeoutMs));
 	}
 
 	getProviderRetrySettings(): { timeoutMs?: number; maxRetries?: number; maxRetryDelayMs: number } {
@@ -2277,21 +1784,9 @@ export class SettingsManager {
 	}
 
 	setProjectContextFiles(mode: "on-demand" | "off", scope: SettingsScope = "directoryProfile"): void {
-		if (scope === "directoryProfile") {
-			this.persistDirectoryProfiles((settings) => {
-				settings.projectContextFiles = mode;
-			});
-			return;
-		}
-		if (scope === "project") {
-			this.updateProjectSettings("projectContextFiles", (settings) => {
-				settings.projectContextFiles = mode;
-			});
-			return;
-		}
-		this.globalSettings.projectContextFiles = mode;
-		this.markModified("projectContextFiles");
-		this.save();
+		this.updateScopedSection(scope, "projectContextFiles", (settings) => {
+			settings.projectContextFiles = mode;
+		});
 	}
 
 	setQuietStartup(quiet: boolean): void {
@@ -2335,7 +1830,7 @@ export class SettingsManager {
 	}
 
 	setProjectPackages(packages: PackageSource[]): void {
-		this.updateProjectSettings("packages", (settings) => {
+		this.updateScopedSection("project", "packages", (settings) => {
 			settings.packages = packages;
 		});
 	}
@@ -2351,7 +1846,7 @@ export class SettingsManager {
 	}
 
 	setProjectExtensionPaths(paths: string[]): void {
-		this.updateProjectSettings("extensions", (settings) => {
+		this.updateScopedSection("project", "extensions", (settings) => {
 			settings.extensions = paths;
 		});
 	}
@@ -2367,7 +1862,7 @@ export class SettingsManager {
 	}
 
 	setProjectSkillPaths(paths: string[]): void {
-		this.updateProjectSettings("skills", (settings) => {
+		this.updateScopedSection("project", "skills", (settings) => {
 			settings.skills = paths;
 		});
 	}
@@ -2383,7 +1878,7 @@ export class SettingsManager {
 	}
 
 	setProjectPromptTemplatePaths(paths: string[]): void {
-		this.updateProjectSettings("prompts", (settings) => {
+		this.updateScopedSection("project", "prompts", (settings) => {
 			settings.prompts = paths;
 		});
 	}
@@ -2399,7 +1894,7 @@ export class SettingsManager {
 	}
 
 	setProjectThemePaths(paths: string[]): void {
-		this.updateProjectSettings("themes", (settings) => {
+		this.updateScopedSection("project", "themes", (settings) => {
 			settings.themes = paths;
 		});
 	}
@@ -2420,22 +1915,9 @@ export class SettingsManager {
 		if (!isValidMemorySystem(system)) {
 			throw new Error(`Invalid memory system '${system}'. Must be 'okf' or 'icm'.`);
 		}
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.memorySystem = system;
-			this.markProjectModified("memorySystem");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-		if (scope === "directoryProfile") {
-			this.persistDirectoryProfiles((settings) => {
-				settings.memorySystem = system;
-			});
-			return;
-		}
-		this.globalSettings.memorySystem = system;
-		this.markModified("memorySystem");
-		this.save();
+		this.updateScopedSection(scope, "memorySystem", (settings) => {
+			settings.memorySystem = system;
+		});
 	}
 
 	getSteStrictness(): number {
@@ -2446,13 +1928,18 @@ export class SettingsManager {
 		if (!Number.isInteger(strictness) || strictness < 0 || strictness > 10) {
 			throw new Error(`Invalid steStrictness '${strictness}'. Must be an integer from 0 (off) to 10.`);
 		}
-		this.globalSettings.steStrictness = strictness;
-		this.markModified("steStrictness");
-		this.save();
+		this.setPlain("steStrictness", strictness);
 	}
 
 	getThinkingBudgets(): ThinkingBudgetsSettings | undefined {
 		return this.settings.thinkingBudgets;
+	}
+
+	private setTerminal<K extends keyof TerminalSettings>(key: K, value: TerminalSettings[K]): void {
+		this.globalSettings.terminal ??= {};
+		this.globalSettings.terminal[key] = value;
+		this.markModified("terminal", key);
+		this.save();
 	}
 
 	getShowImages(): boolean {
@@ -2460,29 +1947,16 @@ export class SettingsManager {
 	}
 
 	setShowImages(show: boolean): void {
-		if (!this.globalSettings.terminal) {
-			this.globalSettings.terminal = {};
-		}
-		this.globalSettings.terminal.showImages = show;
-		this.markModified("terminal", "showImages");
-		this.save();
+		this.setTerminal("showImages", show);
 	}
 
 	getImageWidthCells(): number {
-		const width = this.settings.terminal?.imageWidthCells;
-		if (typeof width !== "number" || !Number.isFinite(width)) {
-			return 60;
-		}
-		return Math.max(1, Math.floor(width));
+		const width = finiteNumberOrUndefined(this.settings.terminal?.imageWidthCells);
+		return width === undefined ? DEFAULT_IMAGE_WIDTH_CELLS : clampImageWidthCells(width);
 	}
 
 	setImageWidthCells(width: number): void {
-		if (!this.globalSettings.terminal) {
-			this.globalSettings.terminal = {};
-		}
-		this.globalSettings.terminal.imageWidthCells = Math.max(1, Math.floor(width));
-		this.markModified("terminal", "imageWidthCells");
-		this.save();
+		this.setTerminal("imageWidthCells", clampImageWidthCells(width));
 	}
 
 	getClearOnShrink(): boolean {
@@ -2494,12 +1968,7 @@ export class SettingsManager {
 	}
 
 	setClearOnShrink(enabled: boolean): void {
-		if (!this.globalSettings.terminal) {
-			this.globalSettings.terminal = {};
-		}
-		this.globalSettings.terminal.clearOnShrink = enabled;
-		this.markModified("terminal", "clearOnShrink");
-		this.save();
+		this.setTerminal("clearOnShrink", enabled);
 	}
 
 	getShowTerminalProgress(): boolean {
@@ -2507,12 +1976,7 @@ export class SettingsManager {
 	}
 
 	setShowTerminalProgress(enabled: boolean): void {
-		if (!this.globalSettings.terminal) {
-			this.globalSettings.terminal = {};
-		}
-		this.globalSettings.terminal.showTerminalProgress = enabled;
-		this.markModified("terminal", "showTerminalProgress");
-		this.save();
+		this.setTerminal("showTerminalProgress", enabled);
 	}
 
 	getTerminalHyperlinks(): boolean | undefined {
@@ -2520,12 +1984,7 @@ export class SettingsManager {
 	}
 
 	setTerminalHyperlinks(enabled: boolean | undefined): void {
-		if (!this.globalSettings.terminal) {
-			this.globalSettings.terminal = {};
-		}
-		this.globalSettings.terminal.hyperlinks = enabled;
-		this.markModified("terminal", "hyperlinks");
-		this.save();
+		this.setTerminal("hyperlinks", enabled);
 	}
 
 	getTerminalImages(): "kitty" | "iterm2" | "none" | null | undefined {
@@ -2533,12 +1992,7 @@ export class SettingsManager {
 	}
 
 	setTerminalImages(protocol: "kitty" | "iterm2" | "none" | null | undefined): void {
-		if (!this.globalSettings.terminal) {
-			this.globalSettings.terminal = {};
-		}
-		this.globalSettings.terminal.images = protocol;
-		this.markModified("terminal", "images");
-		this.save();
+		this.setTerminal("images", protocol);
 	}
 
 	getTerminalTrueColor(): boolean | undefined {
@@ -2546,12 +2000,7 @@ export class SettingsManager {
 	}
 
 	setTerminalTrueColor(enabled: boolean | undefined): void {
-		if (!this.globalSettings.terminal) {
-			this.globalSettings.terminal = {};
-		}
-		this.globalSettings.terminal.trueColor = enabled;
-		this.markModified("terminal", "trueColor");
-		this.save();
+		this.setTerminal("trueColor", enabled);
 	}
 
 	getShowCacheMissNotices(): boolean {
@@ -2577,9 +2026,7 @@ export class SettingsManager {
 	}
 
 	setImageAutoResize(enabled: boolean): void {
-		if (!this.globalSettings.images) {
-			this.globalSettings.images = {};
-		}
+		this.globalSettings.images ??= {};
 		this.globalSettings.images.autoResize = enabled;
 		this.markModified("images", "autoResize");
 		this.save();
@@ -2590,9 +2037,7 @@ export class SettingsManager {
 	}
 
 	setBlockImages(blocked: boolean): void {
-		if (!this.globalSettings.images) {
-			this.globalSettings.images = {};
-		}
+		this.globalSettings.images ??= {};
 		this.globalSettings.images.blockImages = blocked;
 		this.markModified("images", "blockImages");
 		this.save();
@@ -2603,9 +2048,7 @@ export class SettingsManager {
 	}
 
 	setClipboardImageDirectory(directory: string | undefined): void {
-		if (!this.globalSettings.images) {
-			this.globalSettings.images = {};
-		}
+		this.globalSettings.images ??= {};
 		if (directory?.trim()) {
 			this.globalSettings.images.clipboardDirectory = directory.trim();
 		} else {
@@ -2625,13 +2068,9 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getModelFavorites(): ModelFavorite[] {
-		return resolveModelFavorites(this.settings);
-	}
-
-	/** Return the current canonical favorites unioned with provider/model references, without persisting. */
-	getModelFavoritesIncluding(refs: readonly string[]): ModelFavorite[] {
-		return resolveModelFavoritesIncluding(this.settings, refs);
+	/** Merge any supplied references into the canonical favorites without persisting them. */
+	getModelFavorites(refs?: readonly string[]): ModelFavorite[] {
+		return resolveModelFavorites(this.settings, refs);
 	}
 
 	isModelFavorite(provider: string, modelId: string): boolean {
@@ -2681,13 +2120,12 @@ export class SettingsManager {
 		this.setPlain("doubleEscapeAction", action);
 	}
 
-	getTreeFilterMode(): "default" | "no-tools" | "user-only" | "labeled-only" | "all" {
+	getTreeFilterMode(): TreeFilterMode {
 		const mode = this.settings.treeFilterMode;
-		const valid = ["default", "no-tools", "user-only", "labeled-only", "all"];
-		return mode && valid.includes(mode) ? mode : "default";
+		return mode && TREE_FILTER_MODES.includes(mode) ? mode : "default";
 	}
 
-	setTreeFilterMode(mode: "default" | "no-tools" | "user-only" | "labeled-only" | "all"): void {
+	setTreeFilterMode(mode: TreeFilterMode): void {
 		this.setPlain("treeFilterMode", mode);
 	}
 
@@ -2704,9 +2142,7 @@ export class SettingsManager {
 	}
 
 	setEditorPaddingX(padding: number): void {
-		this.globalSettings.editorPaddingX = Math.max(0, Math.min(3, Math.floor(padding)));
-		this.markModified("editorPaddingX");
-		this.save();
+		this.setPlain("editorPaddingX", Math.max(0, Math.min(3, Math.floor(padding))));
 	}
 
 	getAutocompleteMaxVisible(): number {
@@ -2714,9 +2150,7 @@ export class SettingsManager {
 	}
 
 	setAutocompleteMaxVisible(maxVisible: number): void {
-		this.globalSettings.autocompleteMaxVisible = Math.max(3, Math.min(20, Math.floor(maxVisible)));
-		this.markModified("autocompleteMaxVisible");
-		this.save();
+		this.setPlain("autocompleteMaxVisible", Math.max(3, Math.min(20, Math.floor(maxVisible))));
 	}
 
 	getCodeBlockIndent(): string {
@@ -2738,27 +2172,11 @@ export class SettingsManager {
 	}
 
 	setSelfModificationSettings(settings: SelfModificationSettings, scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			const existing = projectSettings.selfModification;
-			projectSettings.selfModification = {
-				...existing,
-				...settings,
-				sourcePaths: settings.sourcePaths ?? existing?.sourcePaths,
-			};
-			this.markProjectModified("selfModification");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		const existing = this.globalSettings.selfModification;
-		this.globalSettings.selfModification = {
+		this.updateGlobalOrProjectSection(scope, "selfModification", (existing) => ({
 			...existing,
 			...settings,
 			sourcePaths: settings.sourcePaths ?? existing?.sourcePaths,
-		};
-		this.markModified("selfModification");
-		this.save();
+		}));
 	}
 
 	getAutonomySettings(): Required<AutonomySettings> {
@@ -2766,7 +2184,7 @@ export class SettingsManager {
 	}
 
 	setAutonomySettings(settings: AutonomySettings, scope: SettingsScope = "global"): void {
-		this.replaceGlobalOrProjectSection(scope, "autonomy", { ...settings });
+		this.updateGlobalOrProjectSection(scope, "autonomy", () => ({ ...settings }));
 	}
 
 	/** Results waiting for the owner's review at which the one review-backlog notice is raised; 0 means never. */
@@ -2810,22 +2228,11 @@ export class SettingsManager {
 
 	/** Replaces the layer's proactivity settings; the layer's `actAhead` and `feedback` stay unless `settings` sets them. */
 	setProactivitySettings(settings: ProactivitySettings, scope: SettingsScope = "global"): void {
-		const keep = (layer: ProactivitySettings | undefined): ProactivitySettings => {
+		this.updateGlobalOrProjectSection(scope, "proactivity", (layer) => {
 			const actAhead = settings.actAhead ?? layer?.actAhead;
 			const feedback = settings.feedback ?? layer?.feedback;
 			return { ...settings, ...(actAhead ? { actAhead } : {}), ...(feedback ? { feedback } : {}) };
-		};
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.proactivity = keep(projectSettings.proactivity);
-			this.markProjectModified("proactivity");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.proactivity = keep(this.globalSettings.proactivity);
-		this.markModified("proactivity");
-		this.save();
+		});
 	}
 
 	/** Leaders as sub-orchestrators: the nesting depth, the default when unset or out of range. */
@@ -2867,7 +2274,7 @@ export class SettingsManager {
 	}
 
 	setResearchLaneSettings(settings: ResearchLaneSettings, scope: SettingsScope = "global"): void {
-		this.replaceGlobalOrProjectSection(scope, "researchLane", { ...settings });
+		this.updateGlobalOrProjectSection(scope, "researchLane", () => ({ ...settings }));
 	}
 
 	getToolOutputSettings(): ResolvedToolOutputSettings {
@@ -2979,20 +2386,9 @@ export class SettingsManager {
 	}
 
 	patchWorkerDelegationSettings(patch: WorkerDelegationSettingsPatch, scope: SettingsScope = "global"): void {
-		const source = scope === "project" ? this.projectSettings : this.globalSettings;
-		const next = applyWorkerDelegationPatch(source.workerDelegation, patch, scope);
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			if (next) projectSettings.workerDelegation = next;
-			else delete projectSettings.workerDelegation;
-			this.markProjectModified("workerDelegation");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-		if (next) this.globalSettings.workerDelegation = next;
-		else delete this.globalSettings.workerDelegation;
-		this.markModified("workerDelegation");
-		this.save();
+		this.updateGlobalOrProjectSection(scope, "workerDelegation", (layer) =>
+			applyWorkerDelegationPatch(layer, patch, scope),
+		);
 	}
 
 	setWorkerDelegationSettings(settings: WorkerDelegationSettings, scope: SettingsScope = "global"): void {
@@ -3008,7 +2404,7 @@ export class SettingsManager {
 	}
 
 	setToolkitSettings(settings: ToolkitSettings, scope: SettingsScope = "global"): void {
-		this.replaceGlobalOrProjectSection(scope, "toolkit", { ...settings });
+		this.updateGlobalOrProjectSection(scope, "toolkit", () => ({ ...settings }));
 	}
 
 	getAdvisorSettings(): AdvisorSettings & { enabled: boolean; error?: string } {
@@ -3038,22 +2434,45 @@ export class SettingsManager {
 		}
 	}
 
-	private replaceGlobalOrProjectSection<K extends keyof Settings>(
+	/** These settings have two writable layers. A directory-profile selection retains the global destination. */
+	private updateGlobalOrProjectSection<K extends keyof Settings>(
 		scope: SettingsScope,
 		key: K,
-		value: Settings[K],
+		update: (current: Settings[K]) => Settings[K],
 	): void {
 		this.updateScopedSection(scope === "project" ? scope : "global", key, (record) => {
-			record[key] = value;
+			const next = update(record[key]);
+			if (next === undefined) delete record[key];
+			else record[key] = next;
 		});
 	}
 
-	private updateScopedSection(scope: SettingsScope, key: keyof Settings, update: (record: Settings) => void): void {
-		if (scope === "directoryProfile") this.persistDirectoryProfiles(update, key);
-		else if (scope === "project") this.updateProjectSettings(key, update);
-		else {
-			update(this.scopeRecord(scope));
-			this.markModified(key);
+	/** Commit a section and any changed profile selection aliases together, preserving unrelated on-disk edits. */
+	private updateScopedSection(
+		scope: SettingsScope | "directory",
+		key: keyof Settings,
+		update: (record: Settings) => void,
+	): void {
+		if (scope === "directory") scope = "directoryProfile";
+		if (scope === "project") this.assertProjectTrustedForWrite();
+		const next = structuredClone(this.scopeRecord(scope));
+		const { activeResourceProfile, activeResourceProfiles } = next;
+		update(next);
+		const fields = new Set<keyof Settings>([key]);
+		if (next.activeResourceProfile !== activeResourceProfile) fields.add("activeResourceProfile");
+		if (key === "activeResourceProfile" || next.activeResourceProfiles !== activeResourceProfiles)
+			fields.add("activeResourceProfiles");
+		if (scope === "directoryProfile") {
+			this.directoryProfileSettings = next;
+			this.recomputeSettings();
+			const snapshot = structuredClone(next);
+			this.enqueueWrite(scope, () => this.persistScopedSettings("directoryProfile", snapshot, fields));
+		} else if (scope === "project") {
+			for (const field of fields) this.modifiedProjectFields.add(field);
+			this.save(next);
+		} else {
+			this.globalSettings = next;
+			for (const field of fields) this.markModified(field);
 			this.save();
 		}
 	}
@@ -3093,7 +2512,7 @@ export class SettingsManager {
 	}
 
 	setModelCapabilitySettings(settings: ModelCapabilitySettings, scope: SettingsScope = "global"): void {
-		this.replaceGlobalOrProjectSection(scope, "modelCapability", { ...settings });
+		this.updateGlobalOrProjectSection(scope, "modelCapability", () => ({ ...settings }));
 	}
 
 	getBedrockScopeSettings(): BedrockScopeSettings | undefined {
@@ -3115,7 +2534,7 @@ export class SettingsManager {
 	}
 
 	setLearningPolicySettings(settings: LearningPolicySettings, scope: SettingsScope = "global"): void {
-		this.replaceGlobalOrProjectSection(scope, "learningPolicy", { ...settings });
+		this.updateGlobalOrProjectSection(scope, "learningPolicy", () => ({ ...settings }));
 	}
 
 	getAutoLearnSettings(): AutoLearnSettings {
@@ -3123,13 +2542,13 @@ export class SettingsManager {
 		return {
 			...settings,
 			model: settings.model ?? this.getModelRouterSettings().learningModel,
-			thinkingLevel: settings.thinkingLevel ?? "low",
-			complexTaskToolCalls: settings.complexTaskToolCalls ?? 12,
+			thinkingLevel: settings.thinkingLevel ?? DEFAULT_AUTO_LEARN_SETTINGS.thinkingLevel,
+			complexTaskToolCalls: settings.complexTaskToolCalls ?? DEFAULT_AUTO_LEARN_SETTINGS.complexTaskToolCalls,
 		};
 	}
 
 	setAutoLearnSettings(settings: AutoLearnSettings, scope: SettingsScope = "global"): void {
-		this.replaceGlobalOrProjectSection(scope, "autoLearn", { ...settings });
+		this.updateGlobalOrProjectSection(scope, "autoLearn", () => ({ ...settings }));
 	}
 
 	getExternalResourceRoots(): string[] {
@@ -3137,17 +2556,7 @@ export class SettingsManager {
 	}
 
 	setExternalResourceRoots(roots: string[], scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.externalResourceRoots = [...roots];
-			this.markProjectModified("externalResourceRoots");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.externalResourceRoots = [...roots];
-		this.markModified("externalResourceRoots");
-		this.save();
+		this.updateGlobalOrProjectSection(scope, "externalResourceRoots", () => [...roots]);
 	}
 
 	getTrustedResourceRoots(): string[] {
@@ -3155,17 +2564,7 @@ export class SettingsManager {
 	}
 
 	setTrustedResourceRoots(roots: string[], scope: SettingsScope = "global"): void {
-		if (scope === "project") {
-			const projectSettings = structuredClone(this.projectSettings);
-			projectSettings.trustedResourceRoots = [...roots];
-			this.markProjectModified("trustedResourceRoots");
-			this.saveProjectSettings(projectSettings);
-			return;
-		}
-
-		this.globalSettings.trustedResourceRoots = [...roots];
-		this.markModified("trustedResourceRoots");
-		this.save();
+		this.updateGlobalOrProjectSection(scope, "trustedResourceRoots", () => [...roots]);
 	}
 
 	addTrustedResourceRoot(path: string, scope: SettingsScope = "global"): void {

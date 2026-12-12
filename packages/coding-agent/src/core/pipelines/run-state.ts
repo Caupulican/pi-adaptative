@@ -2,11 +2,11 @@ import { lstatSync, mkdirSync, opendirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { assertPortablePathSegment } from "../../utils/work-directory.ts";
 import { canonicalPathScopeIdentity, isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
-import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { isRealDirectory } from "../context/context-store-retention.ts";
+import { ignoreMissing, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { assertProjectPipelineDirectory } from "./discover.ts";
 import {
-	clonePipelineRun,
 	isPipelineRun,
 	isPipelineRunActive,
 	type PipelineDefinition,
@@ -25,10 +25,6 @@ const PIPELINE_LIFECYCLE_LOCK_NAME = ".lifecycle";
 
 interface StageOutputScanBudget {
 	visitedEntries: number;
-}
-
-function isRealOutputFile(name: string): boolean {
-	return name !== ".gitkeep" && name !== ".DS_Store" && !name.startsWith(".");
 }
 
 function collectOutputFiles(
@@ -54,7 +50,7 @@ function collectOutputFiles(
 			if (!dirent) break;
 			budget.visitedEntries++;
 			const entry = dirent.name;
-			if (!isRealOutputFile(entry)) continue;
+			if (entry.startsWith(".")) continue;
 			const fullPath = join(currentDir, entry);
 			const relPath = relativePrefix ? `${relativePrefix}/${entry}` : entry;
 			try {
@@ -87,8 +83,7 @@ function collectOutputFiles(
 
 export function scanStageOutput(outputDir: string): { status: StageDiskStatus; outputFiles: string[] } {
 	try {
-		const root = lstatSync(outputDir);
-		if (root.isSymbolicLink() || !root.isDirectory()) return { status: "empty", outputFiles: [] };
+		if (!isRealDirectory(outputDir)) return { status: "empty", outputFiles: [] };
 		const outputFiles = collectOutputFiles(safeRealpathSync(outputDir), outputDir).sort();
 		return { status: outputFiles.length > 0 ? "complete" : "empty", outputFiles };
 	} catch {
@@ -107,34 +102,25 @@ export function scanPipelineRun(definition: PipelineDefinition, run: PipelineRun
 	});
 }
 
-export function runManifestPath(runRoot: string): string {
+function checkedRunManifestPath(runRoot: string): string {
+	const rootStats = lstatSync(runRoot);
+	if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
+		throw new Error(`Pipeline run root is not a real directory: ${runRoot}`);
+	}
 	return join(runRoot, RUN_MANIFEST_NAME);
-}
-
-export function parsePipelineRun(value: unknown): PipelineRun | undefined {
-	if (!isPipelineRun(value)) return undefined;
-	return clonePipelineRun(value);
 }
 
 export function readPipelineRun(runRoot: string): PipelineRun | undefined {
 	try {
-		const rootStats = lstatSync(runRoot);
-		if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) return undefined;
-		const manifestPath = runManifestPath(runRoot);
-		const manifestStats = lstatSync(manifestPath);
-		if (
-			!manifestStats.isFile() ||
-			manifestStats.isSymbolicLink() ||
-			manifestStats.size > MAX_PIPELINE_RUN_MANIFEST_BYTES
-		) {
-			return undefined;
-		}
-		const parsed: unknown = JSON.parse(
-			readBoundedTextFileSync(manifestPath, MAX_PIPELINE_RUN_MANIFEST_BYTES, "Pipeline run manifest"),
+		const run: unknown = JSON.parse(
+			readBoundedTextFileSync(
+				checkedRunManifestPath(runRoot),
+				MAX_PIPELINE_RUN_MANIFEST_BYTES,
+				"Pipeline run manifest",
+			),
 		);
-		const run = parsePipelineRun(parsed);
 		if (
-			!run ||
+			!isPipelineRun(run) ||
 			canonicalPathScopeIdentity(run.runRoot) !== canonicalPathScopeIdentity(runRoot) ||
 			basename(runRoot) !== run.runId
 		) {
@@ -146,18 +132,22 @@ export function readPipelineRun(runRoot: string): PipelineRun | undefined {
 	}
 }
 
-export function writePipelineRun(run: PipelineRun): void {
+export function writePipelineRun(run: PipelineRun, initialStages?: readonly PipelineStage[]): void {
 	if (!isPipelineRun(run)) throw new Error("Pipeline run state is invalid and was not persisted.");
-	assertPortablePathSegment("Pipeline run id", run.runId);
 	if (basename(run.runRoot) !== run.runId) {
 		throw new Error("Pipeline run root must end with its exact run id.");
 	}
-	mkdirSync(run.runRoot, { recursive: true });
-	const rootStats = lstatSync(run.runRoot);
-	if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
-		throw new Error(`Pipeline run root is not a real directory: ${run.runRoot}`);
+	const manifest = `${JSON.stringify(run, null, 2)}\n`;
+	if (Buffer.byteLength(manifest) > MAX_PIPELINE_RUN_MANIFEST_BYTES) {
+		throw new Error("Pipeline run manifest exceeds its byte limit.");
 	}
-	writeFileAtomicSync(runManifestPath(run.runRoot), `${JSON.stringify(run, null, 2)}\n`);
+	mkdirSync(run.runRoot, { recursive: true });
+	if (initialStages) {
+		// Check before creating outputs and again before committing their manifest.
+		checkedRunManifestPath(run.runRoot);
+		for (const stage of initialStages) mkdirSync(stageOutputDir(run.runRoot, stage), { recursive: true });
+	}
+	writeFileAtomicSync(checkedRunManifestPath(run.runRoot), manifest);
 }
 
 export function createPipelineRunRoot(cwd: string, runId: string): string {
@@ -177,28 +167,37 @@ export function withPipelineLifecycleLock<T>(cwd: string, mutate: () => T): T {
 	});
 }
 
-/** A restored run may operate only on its exact project-owned run directory. */
-export function isProjectPipelineRun(cwd: string, run: PipelineRun): boolean {
+function expectedProjectRunRoot(cwd: string, run: PipelineRun): string | undefined {
 	try {
 		const expectedRoot = createPipelineRunRoot(cwd, run.runId);
-		if (canonicalPathScopeIdentity(run.runRoot) !== canonicalPathScopeIdentity(expectedRoot)) return false;
-		const rootStats = lstatSync(expectedRoot);
-		return rootStats.isDirectory() && !rootStats.isSymbolicLink();
+		return canonicalPathScopeIdentity(run.runRoot) === canonicalPathScopeIdentity(expectedRoot)
+			? expectedRoot
+			: undefined;
 	} catch {
-		return false;
+		return undefined;
 	}
+}
+
+/** A restored run may operate only on its exact project-owned run directory. */
+export function isProjectPipelineRun(cwd: string, run: PipelineRun): boolean {
+	const root = expectedProjectRunRoot(cwd, run);
+	return root !== undefined && isRealDirectory(root);
 }
 
 /** Resolve the exact validated durable manifest for a project-owned session snapshot. */
 export function resolveProjectPipelineRun(cwd: string, run: PipelineRun): PipelineRun | undefined {
-	if (!isProjectPipelineRun(cwd, run)) return undefined;
-	return readPipelineRun(createPipelineRunRoot(cwd, run.runId));
+	const root = expectedProjectRunRoot(cwd, run);
+	return root === undefined ? undefined : readPipelineRun(root);
 }
 
 /** Resolve the durable project-wide current run, using a session snapshot only as an identity hint. */
 export function resolveCurrentProjectPipelineRun(cwd: string, snapshot?: PipelineRun): PipelineRun | undefined {
-	const durableSnapshot = snapshot ? resolveProjectPipelineRun(cwd, snapshot) : undefined;
-	return findActivePipelineRun(cwd) ?? durableSnapshot;
+	return findActivePipelineRun(cwd) ?? (snapshot && resolveProjectPipelineRun(cwd, snapshot));
+}
+
+export function resolveActiveProjectPipelineRun(cwd: string, snapshot?: PipelineRun): PipelineRun | undefined {
+	const run = resolveCurrentProjectPipelineRun(cwd, snapshot);
+	return run && isPipelineRunActive(run) ? run : undefined;
 }
 
 export function instantiatePipelineRun(args: {
@@ -210,9 +209,6 @@ export function instantiatePipelineRun(args: {
 }): PipelineRun {
 	const first = args.definition.stages[0];
 	if (!first) throw new Error("Pipeline definition has no stages.");
-	for (const stage of args.definition.stages) {
-		mkdirSync(stageOutputDir(args.runRoot, stage), { recursive: true });
-	}
 	const run: PipelineRun = {
 		version: 1,
 		revision: 1,
@@ -226,7 +222,7 @@ export function instantiatePipelineRun(args: {
 		createdAt: args.now,
 		updatedAt: args.now,
 	};
-	writePipelineRun(run);
+	writePipelineRun(run, args.definition.stages);
 	return run;
 }
 
@@ -238,18 +234,12 @@ export function persistPipelineRun(run: PipelineRun, now: string): PipelineRun {
 
 export function findActivePipelineRun(cwd: string): PipelineRun | undefined {
 	let root: string;
-	try {
-		root = assertProjectPipelineDirectory(cwd, "pipeline-runs");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw error;
-	}
 	let names: string[];
 	try {
+		root = assertProjectPipelineDirectory(cwd, "pipeline-runs");
 		names = readBoundedDirectoryNamesSync(root, MAX_PIPELINE_RUN_SCAN_ENTRIES, "Pipeline run directory");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw error;
+		return ignoreMissing(error);
 	}
 	let active: PipelineRun | undefined;
 	for (const name of names) {

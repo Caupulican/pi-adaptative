@@ -5,10 +5,11 @@
  * its host does, its evidence in its own bundle as every session's.
  */
 
-import { execFileSync } from "node:child_process";
 import { SystemOneReviewer, type SystemOneReviewerDeps } from "../review/typesafe-reviewer.ts";
+import { createCredentialTextRedactor } from "../secrets/credential-manager.ts";
 import { type SystemOneAccessResolver, type SystemOneProviderChoice, systemOneAccessFromSession } from "./access.ts";
 import { SystemOneJevAdapter } from "./adapter.ts";
+import { readGitHead } from "./candidate-snapshot.ts";
 import { createSystemOneConfig } from "./config.ts";
 import { SystemOneController, type SystemOneControllerDeps } from "./controller.ts";
 import { ExecutionStore } from "./execution-state.ts";
@@ -88,47 +89,55 @@ export function sessionSystemOneReviewer(input: Parameters<typeof sessionSystemO
 	return new SystemOneReviewer(sessionSystemOneReviewerDeps(input));
 }
 
-/** The repository revision the session starts at; "unknown" outside a git work tree. */
-function baselineRevisionOf(cwd: string): string {
-	try {
-		return (
-			execFileSync("git", ["rev-parse", "HEAD"], {
-				cwd,
-				encoding: "utf-8",
-				stdio: ["ignore", "pipe", "ignore"],
-			}).trim() || "unknown"
-		);
-	} catch {
-		// Not a git work tree.
-		return "unknown";
-	}
+interface SystemOneAdapterInput {
+	readonly access: SystemOneAccessResolver & { keys(): Promise<string[]> };
+	readonly registry: { getKnownCredentialValues(): readonly string[] };
+	readonly boundary?: () => SystemOneReviewerDeps["credentialBoundary"];
+	readonly fetch?: typeof fetch;
+	readonly usage?: SystemOneReviewerDeps["usage"];
+}
+
+/** The live session boundary becomes available after creation. Standalone reviews always use the registry. */
+export function createSystemOneAdapter({ access, registry, boundary, fetch, usage }: SystemOneAdapterInput) {
+	const registryRedactor = (extra: readonly string[] = []) =>
+		createCredentialTextRedactor([...registry.getKnownCredentialValues(), ...extra]);
+	const reviewer = new SystemOneReviewer({
+		access,
+		fetch,
+		usage,
+		credentialBoundary: {
+			getSensitiveValues: async () => {
+				const current = boundary?.();
+				return current ? ((await current.getSensitiveValues?.()) ?? []) : registry.getKnownCredentialValues();
+			},
+			createSensitiveTextRedactor: (extra = []) =>
+				boundary?.()?.createSensitiveTextRedactor?.(extra) ?? registryRedactor(extra),
+			redactSensitiveText: (text, extra = []) =>
+				boundary?.()?.redactSensitiveText(text, extra) ?? registryRedactor(extra)(text),
+		},
+	});
+	const adapter = new SystemOneJevAdapter(reviewer, createSystemOneConfig({ enabled: true }), {
+		access,
+		getUserKeys: () => access.keys(),
+	});
+	return { adapter, reviewer };
 }
 
 /**
  * The session's System One controller, once its access resolved a key: one reviewer over that access and transport, the
  * engine adapter, and the execution store of this session's run at the repository's current revision.
  */
-export async function createSessionSystemOneController(input: {
-	readonly access: SystemOneAccessResolver & { keys(): Promise<string[]> };
-	readonly fetch?: typeof fetch;
-	readonly credentialBoundary: SystemOneReviewerDeps["credentialBoundary"];
-	readonly usage: SystemOneReviewerDeps["usage"];
-	readonly cwd: string;
-	readonly runId: string;
-	readonly hookCoordinator?: SystemOneControllerDeps["hookCoordinator"];
-}): Promise<SystemOneController> {
+export async function createSessionSystemOneController(
+	input: SystemOneAdapterInput & {
+		readonly usage: SystemOneReviewerDeps["usage"];
+		readonly cwd: string;
+		readonly runId: string;
+		readonly hookCoordinator?: SystemOneControllerDeps["hookCoordinator"];
+	},
+): Promise<SystemOneController> {
 	const { access, cwd } = input;
-	const reviewer = new SystemOneReviewer({
-		access,
-		fetch: input.fetch,
-		credentialBoundary: input.credentialBoundary,
-		usage: input.usage,
-	});
-	const adapter = new SystemOneJevAdapter(reviewer, createSystemOneConfig({ enabled: true }), {
-		access,
-		getUserKeys: () => access.keys(),
-	});
-	const baselineRevision = baselineRevisionOf(cwd);
+	const { adapter } = createSystemOneAdapter(input);
+	const baselineRevision = readGitHead(cwd) || "unknown";
 	const store = new ExecutionStore({
 		run_id: input.runId,
 		objective: { request: "", normalized_goal: "", acceptance_criteria: [], constraints: [] },

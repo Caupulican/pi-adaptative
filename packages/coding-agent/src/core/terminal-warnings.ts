@@ -2,6 +2,7 @@
  * Where the warnings of a session that closes go when no live session can show them. The default is stderr, one line per warning.
  * A host that owns the terminal holds them until it releases the terminal; a host with an open stream routes them there.
  */
+import { causeHeadline, plainText } from "../kernel/utils/error-text.ts";
 
 /**
  * Shows each control character (C0, DEL, C1) as a visible `\xNN` escape, so a warning cannot move the cursor, end its line, or inject
@@ -15,31 +16,6 @@ export function neutralizeControls(message: string): string {
 		shown += control ? `\\x${code.toString(16).padStart(2, "0")}` : char;
 	}
 	return shown;
-}
-
-/**
- * A thrown value as text, never throwing: a value whose own conversion throws (no usable `toString`) is named by its object tag, and
- * one whose tag also throws (a throwing `Symbol.toStringTag`) by its type.
- */
-function plainText(value: unknown): string {
-	try {
-		return String(value);
-	} catch {
-		try {
-			return Object.prototype.toString.call(value);
-		} catch {
-			return `[${typeof value}]`;
-		}
-	}
-}
-
-/** One failure's own text without its causes, never throwing: an Error's message, else the value's plain text. */
-export function causeHeadline(cause: unknown): string {
-	try {
-		return cause instanceof Error ? plainText(cause.message) : plainText(cause);
-	} catch {
-		return plainText(cause);
-	}
 }
 
 /**
@@ -72,8 +48,7 @@ const CAUSE_MAX_CHARS = 2_000;
  */
 export function describeCause(cause: unknown): string {
 	const describeChecked = (value: unknown, depth: number): string => {
-		if (!(value instanceof AggregateError))
-			return value instanceof Error ? plainText(value.message) : plainText(value);
+		if (!(value instanceof AggregateError)) return causeHeadline(value);
 		if (depth >= CAUSE_MAX_DEPTH) return `${plainText(value.message)} (${value.errors.length} more causes)`;
 		const listed = value.errors.slice(0, CAUSE_MAX_LISTED).map((inner) => describe(inner, depth + 1));
 		const omitted = value.errors.length - listed.length;
@@ -95,6 +70,17 @@ export function describeCause(cause: unknown): string {
 /** The default route: stderr, one line per warning, control characters escaped (see neutralizeControls). */
 export function writeTerminalWarnings(warnings: readonly string[]): void {
 	for (const message of warnings) process.stderr.write(`${neutralizeControls(message)}\n`);
+}
+
+/** An observer or detached handoff cannot fail its caller through the diagnostic sink. */
+export function reportTerminalFailure(operation: string, error: unknown): void {
+	try {
+		writeTerminalWarnings([
+			`${operation} failed: ${error instanceof Error ? causeHeadline(error).slice(0, 256) : "unknown failure"}`,
+		]);
+	} catch {
+		// The terminal may already be closed.
+	}
 }
 
 export class TerminalWarnings {

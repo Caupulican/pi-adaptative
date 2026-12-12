@@ -39,16 +39,22 @@ export class ExpertAdmissionPolicy {
 		}
 
 		// 3. Excluded Experts / Models / Providers
-		if (request.excluded_expert_ids?.includes(desc.expert_id)) {
+		const expertExcluded = request.excluded_expert_ids?.includes(desc.expert_id);
+		if (expertExcluded) {
 			reasons.push("expert_excluded");
 		}
 
 		const modelRef = `${desc.provider}/${desc.model_id}`;
-		if (request.excluded_model_refs?.includes(desc.model_id) || request.excluded_model_refs?.includes(modelRef)) {
+		const modelExcluded =
+			request.excluded_model_ids?.includes(desc.model_id) ||
+			request.excluded_model_refs?.includes(desc.model_id) ||
+			request.excluded_model_refs?.includes(modelRef);
+		if (modelExcluded) {
 			reasons.push("model_excluded");
 		}
 
-		if (request.excluded_providers?.includes(desc.provider)) {
+		const providerExcluded = request.excluded_providers?.includes(desc.provider);
+		if (providerExcluded) {
 			reasons.push("provider_denied");
 		}
 
@@ -133,28 +139,13 @@ export class ExpertAdmissionPolicy {
 			}
 		}
 
-		// 10. Independence Requirements
-		if (request.independence_level && request.independence_level !== "none") {
-			if (request.independence_level === "distinct_provider") {
-				if (request.excluded_providers?.includes(desc.provider)) {
-					reasons.push("independence_violation");
-				}
-			} else if (
-				request.independence_level === "distinct_model" ||
-				request.independence_level === "distinct_family"
-			) {
-				if (
-					request.excluded_model_refs?.includes(desc.model_id) ||
-					request.excluded_model_refs?.includes(modelRef)
-				) {
-					reasons.push("independence_violation");
-				}
-			} else if (request.independence_level === "distinct_profile") {
-				if (request.excluded_expert_ids?.includes(desc.expert_id)) {
-					reasons.push("independence_violation");
-				}
-			}
-		}
+		const level = request.independence_level;
+		if (
+			(level === "distinct_provider" && providerExcluded) ||
+			((level === "distinct_model" || level === "distinct_family") && modelExcluded) ||
+			(level === "distinct_profile" && expertExcluded)
+		)
+			reasons.push("independence_violation");
 
 		return {
 			allowed: reasons.length === 0,

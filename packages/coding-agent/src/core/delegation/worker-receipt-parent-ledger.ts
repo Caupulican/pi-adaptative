@@ -13,9 +13,9 @@ import {
 	type WorkerReceiptPublication,
 } from "../orchestration/worker-receipt-publication.ts";
 import { classifyCustomEntryPersisted, MAX_PERSISTED_CUSTOM_ENTRY_BYTES } from "../session-entry-persistence.ts";
-import { isSessionAppendAnchorCurrent } from "../session-snapshot.ts";
 import { WORKER_RECEIPTS_CUSTOM_TYPE } from "../work-units.ts";
 import { WORKER_CLAIM_CUSTOM_TYPE } from "./session-worker-claim.ts";
+import { isWorkerReceiptAnchorCurrent } from "./worker-receipt-origin.ts";
 
 const MAX_PARENT_SCAN_BYTES = 64 * 1024 * 1024;
 const MAX_PARENT_ENTRIES = 100_000;
@@ -187,12 +187,7 @@ export class WorkerReceiptParentLedger {
 	): WorkerReceiptAcknowledgement | undefined {
 		const base = candidate.publication;
 		const origin = base.origin;
-		if (
-			session.getSessionId() !== origin.sessionId ||
-			session.getSessionFile() !== origin.sessionFile ||
-			!isSessionAppendAnchorCurrent(session, origin)
-		)
-			return undefined;
+		if (!isWorkerReceiptAnchorCurrent(session, origin)) return undefined;
 		const memoryOnly = !origin.sessionFile;
 		if (memoryOnly && session.isPersisted()) return undefined;
 		const assertContext = session.captureBranchContext();
@@ -218,7 +213,7 @@ export class WorkerReceiptParentLedger {
 				if (session.isPersistenceStateUncertain()) return undefined;
 				assertCurrent();
 				assertContext();
-				if (!isSessionAppendAnchorCurrent(session, origin)) return undefined;
+				if (!isWorkerReceiptAnchorCurrent(session, origin)) return undefined;
 				// Include the complete enclosing JSONL row in the physical-read limit.
 				const maximumRowBytes = Buffer.byteLength(
 					JSON.stringify({

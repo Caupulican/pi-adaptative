@@ -54,7 +54,7 @@ import {
 	WorkerCompletionProtocolError,
 	WorkerProviderTurnProtocol,
 } from "./worker-provider-turn-protocol.ts";
-import { appendCommandReceipt, commandReceiptFor, workerCommandCheckCitation } from "./worker-receipts.ts";
+import { appendCommandReceipt, recordCommandReceipt } from "./worker-receipts.ts";
 import {
 	buildNeedsMoreRequest,
 	buildReportRequest,
@@ -104,6 +104,7 @@ export interface WorkerAttemptExecutionLedger {
 
 export interface WorkerAttemptExecutionResult {
 	rawOutcome: WorkerRunOutcome;
+	transcriptStartEntry: number;
 	/** The parent halted this run and its loop acted on it: the outcome is a halt report, not a retryable failure. */
 	haltDelivered: boolean;
 	usage: AttemptUsageSnapshot;
@@ -376,7 +377,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 	const { changedFiles } = mutations;
 	const attemptStartedAt = Date.now();
 	/** Where this attempt's messages begin, set when it runs: a reused specialist's earlier tasks are not its own. */
-	let attemptTranscriptStart = 0;
+	let transcriptStartEntry = 0;
 	const commandReceipts: WorkerCommandReceipt[] = [];
 	const reportHandshake = options.reportHandshake !== false;
 	const reportCapture: WorkerReportCapture = {};
@@ -468,10 +469,9 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 	const observeToolCall = async (toolName: string, args: unknown, isError: boolean): Promise<void> => {
 		if (!options.observeWorkerProgress) return;
 		const facts = progressWindow.record({ name: toolName, args, isError }, changedFiles, toolIssues);
-		let outputTail = "";
+		let outputTail: string;
 		try {
-			// Only this attempt's own output: supervision judges the current task, never an earlier one's report.
-			outputTail = assistantOutputTail(options.conversation.getRawTranscript().slice(attemptTranscriptStart));
+			outputTail = assistantOutputTail(options.conversation.getRawTranscript(transcriptStartEntry));
 		} catch {
 			outputTail = "";
 		}
@@ -791,9 +791,9 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		waitForPhysicalSettlement,
 		whenPhysicallySettled,
 		async run(): Promise<WorkerAttemptExecutionResult> {
-			attemptTranscriptStart = options.conversation.getRawTranscript().length;
 			if (ran) throw new Error("A worker attempt executor may run only once.");
 			ran = true;
+			transcriptStartEntry = options.conversation.transcriptEntryCount;
 			const runStartedAt = Date.now();
 			harnessLog.info("workers", "a worker attempt started", () => ({
 				agentId: options.agentId,
@@ -805,8 +805,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 			try {
 				const gateway = options.toolSurface.gateway;
 				if (!gateway) throw new Error("Worker execution requires a capability gateway with durable accounting.");
-				// The surface's single-owner accounting binds to the executor that runs, never to one that is built:
-				// the controller replaces an unrun executor when admission moves the attempt to a fallback model.
+				// Bind only on run. Admission can replace an unrun executor with a fallback model.
 				options.toolSurface.toolUsage.bindCheckpoint(() => {
 					gateway.flushUsage();
 				});
@@ -1033,6 +1032,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 										mutations,
 										successfulMutations,
 										commandReceipts,
+										reportHandshake,
 										reportCapture,
 										requestId: () => requireRequest(currentRequest?.requestId).requestId,
 									}),
@@ -1157,30 +1157,27 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 													});
 												signal.throwIfAborted();
 												const request = requireRequest(requestId);
-												const receipt = commandReceiptFor({
-													requestId: request.requestId,
-													toolCallId: toolCall.id,
-													toolName: toolCall.name,
-													args,
-													isError,
-													result,
-												});
-												if (receipt) appendCommandReceipt(commandReceipts, receipt);
+												const receiptNote = recordCommandReceipt(
+													commandReceipts,
+													{
+														requestId: request.requestId,
+														toolCallId: toolCall.id,
+														toolName: toolCall.name,
+														args,
+														isError,
+														result,
+													},
+													reportHandshake,
+												);
 												await observeToolCall(toolCall.name, args, isError);
-												const citation =
-													reportHandshake && receipt ? workerCommandCheckCitation(receipt) : undefined;
 												const recordedPath =
 													reportHandshake && !isError ? mutation?.recordedPath : undefined;
 												const fenced = fenceToolOutput(toolCall.name, result.content);
-												if (!duplicateNote && !citation && !recordedPath)
+												if (!duplicateNote && !receiptNote && !recordedPath)
 													return fenced === result.content ? undefined : { content: fenced };
 												const content = fenced.slice();
 												if (duplicateNote) content.push({ type: "text", text: duplicateNote });
-												if (citation)
-													content.push({
-														type: "text",
-														text: `Host command receipt. For submit_report.checks, use ${citation}`,
-													});
+												if (receiptNote) content.push({ type: "text", text: receiptNote });
 												if (recordedPath)
 													content.push({
 														type: "text",
@@ -1559,6 +1556,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 					: undefined;
 				return {
 					rawOutcome,
+					transcriptStartEntry,
 					haltDelivered: options.agentControl.deliveredLaneHalt(options.laneId) !== undefined,
 					usage,
 					changedFiles: [...changedFiles],

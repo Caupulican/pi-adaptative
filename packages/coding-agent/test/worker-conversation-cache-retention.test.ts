@@ -50,6 +50,20 @@ it("weakly indexes worker cores while active views still share and fence the exa
 		second.abortTranscriptCommit(cursor);
 		store.clearCache();
 		expect(cache.references.size).toBe(0);
+		const reopened = store.open({
+			...roots,
+			resumeContext: context,
+			expectedLogicalAgentId: "cache-retention-worker",
+		});
+		expect(reopened.getResumeContext()).toEqual(second.getResumeContext());
+		expect(reopened.getResumeContext().sessionFile).toBe(sessionFile);
+		expect(() =>
+			new WorkerConversationStore().open({
+				...roots,
+				resumeContext: { ...context, cwd: agentDir },
+				expectedLogicalAgentId: "cache-retention-worker",
+			}),
+		).toThrow(/session header changed identity/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -1,13 +1,17 @@
 /**
  * Validates, parses and formats dotenv documents of secret variables under limits on name, value, document size and variable count.
  */
-const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
 export const SECRET_VARIABLE_NAME_MAX_CHARS = 128;
 export const SECRET_VARIABLE_NAME_PATTERN = "^[A-Za-z_][A-Za-z0-9_]*$";
+const ENV_NAME_RE = new RegExp(SECRET_VARIABLE_NAME_PATTERN);
 export const MAX_DOTENV_VARIABLES = 64;
 export const MAX_DOTENV_VALUE_BYTES = 64 * 1024;
 export const MAX_DOTENV_DOCUMENT_BYTES = 512 * 1024;
+
+/** Match a basename using the caller's case policy. The suffix also includes .env itself. */
+export function isDotenvFilename(name: string): boolean {
+	return name.endsWith(".env") || name.startsWith(".env.");
+}
 
 export class SecretDotenvError extends Error {
 	readonly line?: number;

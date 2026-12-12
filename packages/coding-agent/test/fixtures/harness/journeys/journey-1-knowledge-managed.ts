@@ -37,21 +37,15 @@ const TURN_USAGE = {
 function knowledgeChannelPair(): { parent: KnowledgeChannelPort; helper: KnowledgeChannelPort } {
 	const toParent = new EventEmitter();
 	const toHelper = new EventEmitter();
-	const port = (inbox: EventEmitter, outbox: EventEmitter): KnowledgeChannelPort => ({
-		send: (message, onSent) =>
-			queueMicrotask(() => {
-				outbox.emit("message", message);
-				onSent(null);
-			}),
-		onMessage: (listener) => {
-			inbox.on("message", listener);
-			return () => inbox.off("message", listener);
-		},
-		onClose: (listener) => {
-			inbox.on("close", listener);
-			return () => inbox.off("close", listener);
-		},
-	});
+	const port = (inbox: EventEmitter, outbox: EventEmitter): KnowledgeChannelPort =>
+		Object.assign(inbox, {
+			connected: true,
+			send: (message: object, onSent: (error: Error | null) => void) =>
+				queueMicrotask(() => {
+					outbox.emit("message", message);
+					onSent(null);
+				}),
+		});
 	return { parent: port(toParent, toHelper), helper: port(toHelper, toParent) };
 }
 

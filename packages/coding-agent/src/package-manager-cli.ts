@@ -24,7 +24,6 @@ interface PackageCommandOptions {
 	source?: string;
 	updateTarget?: UpdateTarget;
 	local: boolean;
-	force: boolean;
 	projectTrustOverride?: boolean;
 	help: boolean;
 	invalidOption?: string;
@@ -59,9 +58,8 @@ function reportSettingsErrors(settingsManager: SettingsManager, context: string)
 function getPackageCommandUsage(command: PackageCommand): string {
 	switch (command) {
 		case "install":
-			return `${APP_NAME} install <source> [-l] [--approve|--no-approve]`;
 		case "remove":
-			return `${APP_NAME} remove <source> [-l] [--approve|--no-approve]`;
+			return `${APP_NAME} ${command} <source> [-l] [--approve|--no-approve]`;
 		case "update":
 			return `${APP_NAME} update [source|self|pi] [--self] [--extensions] [--extension <source>] [--approve|--no-approve] [--force]`;
 		case "list":
@@ -70,10 +68,10 @@ function getPackageCommandUsage(command: PackageCommand): string {
 }
 
 function printPackageCommandHelp(command: PackageCommand): void {
+	const usage = `${chalk.bold("Usage:")}\n  ${getPackageCommandUsage(command)}`;
 	switch (command) {
 		case "install":
-			console.log(`${chalk.bold("Usage:")}
-  ${getPackageCommandUsage("install")}
+			console.log(`${usage}
 
 Install a package and add it to settings.
 
@@ -93,8 +91,7 @@ Examples:
 			return;
 
 		case "remove":
-			console.log(`${chalk.bold("Usage:")}
-  ${getPackageCommandUsage("remove")}
+			console.log(`${usage}
 
 Remove a package and its source from settings.
 Alias: ${APP_NAME} uninstall <source> [-l]
@@ -111,8 +108,7 @@ Examples:
 			return;
 
 		case "update":
-			console.log(`${chalk.bold("Usage:")}
-  ${getPackageCommandUsage("update")}
+			console.log(`${usage}
 
 Update installed packages and run the standalone installer to update pi.
 
@@ -132,8 +128,7 @@ Short forms:
 			return;
 
 		case "list":
-			console.log(`${chalk.bold("Usage:")}
-  ${getPackageCommandUsage("list")}
+			console.log(`${usage}
 
 List installed packages from user and project settings.
 
@@ -158,7 +153,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 	}
 
 	let local = false;
-	let force = false;
 	let projectTrustOverride: boolean | undefined;
 	let help = false;
 	let invalidOption: string | undefined;
@@ -186,40 +180,17 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 			continue;
 		}
 
-		if (arg === "--self") {
-			if (command === "update") {
-				selfFlag = true;
-			} else {
-				invalidOption = invalidOption ?? arg;
-			}
+		if (arg === "--self" || arg === "--extensions" || arg === "--force") {
+			if (command !== "update") invalidOption ??= arg;
+			else if (arg === "--self") selfFlag = true;
+			else if (arg === "--extensions") extensionsFlag = true;
+			// --force remains accepted for compatibility with standalone updates.
 			continue;
 		}
 
-		if (arg === "--extensions") {
-			if (command === "update") {
-				extensionsFlag = true;
-			} else {
-				invalidOption = invalidOption ?? arg;
-			}
-			continue;
-		}
-
-		if (arg === "--approve" || arg === "-a") {
-			projectTrustOverride = true;
-			continue;
-		}
-
-		if (arg === "--no-approve" || arg === "-na") {
-			projectTrustOverride = false;
-			continue;
-		}
-
-		if (arg === "--force") {
-			if (command === "update") {
-				force = true;
-			} else {
-				invalidOption = invalidOption ?? arg;
-			}
+		const trust = projectTrustFlag(arg);
+		if (trust !== undefined) {
+			projectTrustOverride = trust;
 			continue;
 		}
 
@@ -291,7 +262,6 @@ function parsePackageCommand(args: string[]): PackageCommandOptions | undefined 
 		source,
 		updateTarget,
 		local,
-		force,
 		projectTrustOverride,
 		help,
 		invalidOption,
@@ -351,16 +321,10 @@ export async function updateRunningStandaloneRelease(): Promise<{ status: "unava
 	return { status: "updated" };
 }
 
-function parseProjectTrustOverride(args: readonly string[]): boolean | undefined {
-	let trustOverride: boolean | undefined;
-	for (const arg of args) {
-		if (arg === "--approve" || arg === "-a") {
-			trustOverride = true;
-		} else if (arg === "--no-approve" || arg === "-na") {
-			trustOverride = false;
-		}
-	}
-	return trustOverride;
+function projectTrustFlag(arg: string): boolean | undefined {
+	if (arg === "--approve" || arg === "-a") return true;
+	if (arg === "--no-approve" || arg === "-na") return false;
+	return undefined;
 }
 
 function resolveProjectTrusted(cwd: string, agentDir: string, trustOverride: boolean | undefined): boolean {
@@ -371,25 +335,34 @@ function resolveProjectTrusted(cwd: string, agentDir: string, trustOverride: boo
 	return resolveProjectTrust(cwd, new ProjectTrustStore(agentDir), trustDefault);
 }
 
-export async function handleConfigCommand(args: string[]): Promise<boolean> {
-	if (args[0] !== "config") {
-		return false;
-	}
-
+function openPackageManager(
+	trustOverride: boolean | undefined,
+	command: "config" | "package",
+	writesProjectConfig = false,
+) {
 	const cwd = process.cwd();
 	const agentDir = getAgentDir();
-	const projectTrusted = resolveProjectTrusted(cwd, agentDir, parseProjectTrustOverride(args));
+	const projectTrusted = resolveProjectTrusted(cwd, agentDir, trustOverride);
+	if (!projectTrusted && writesProjectConfig) {
+		console.error(chalk.red("Project is not trusted. Use --approve to modify local package config."));
+		process.exitCode = 1;
+		return undefined;
+	}
 	const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
-	reportSettingsErrors(settingsManager, "config command");
+	reportSettingsErrors(settingsManager, `${command} command`);
 	const packageManager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
-	const resolvedPaths = await packageManager.resolve();
+	return { cwd, agentDir, settingsManager, packageManager };
+}
 
-	await selectConfig({
-		resolvedPaths,
-		settingsManager,
-		cwd,
-		agentDir,
-	});
+export async function handleConfigCommand(args: string[]): Promise<boolean> {
+	if (args[0] !== "config") return false;
+
+	const trustOverride = args.reduce<boolean | undefined>(
+		(current, arg) => projectTrustFlag(arg) ?? current,
+		undefined,
+	);
+	const { packageManager, ...config } = openPackageManager(trustOverride, "config")!;
+	await selectConfig({ ...config, resolvedPaths: await packageManager.resolve() });
 
 	process.exit(0);
 }
@@ -408,54 +381,27 @@ export async function handlePackageCommand(
 		return true;
 	}
 
-	if (options.invalidOption) {
-		console.error(chalk.red(`Unknown option ${options.invalidOption} for "${options.command}".`));
-		console.error(chalk.dim(`Use "${APP_NAME} --help" or "${getPackageCommandUsage(options.command)}".`));
-		process.exitCode = 1;
-		return true;
-	}
-
-	if (options.missingOptionValue) {
-		console.error(chalk.red(`Missing value for ${options.missingOptionValue}.`));
-		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
-		process.exitCode = 1;
-		return true;
-	}
-
-	if (options.invalidArgument) {
-		console.error(chalk.red(`Unexpected argument ${options.invalidArgument}.`));
-		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
-		process.exitCode = 1;
-		return true;
-	}
-
-	if (options.conflictingOptions) {
-		console.error(chalk.red(options.conflictingOptions));
-		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
-		process.exitCode = 1;
-		return true;
-	}
-
 	const source = options.source;
-	if ((options.command === "install" || options.command === "remove") && !source) {
-		console.error(chalk.red(`Missing ${options.command} source.`));
-		console.error(chalk.dim(`Usage: ${getPackageCommandUsage(options.command)}`));
+	const sourceRequired = options.command === "install" || options.command === "remove";
+	const usageError = options.invalidOption
+		? `Unknown option ${options.invalidOption} for "${options.command}".`
+		: options.missingOptionValue
+			? `Missing value for ${options.missingOptionValue}.`
+			: options.invalidArgument
+				? `Unexpected argument ${options.invalidArgument}.`
+				: options.conflictingOptions ||
+					(sourceRequired && !source ? `Missing ${options.command} source.` : undefined);
+	if (usageError) {
+		console.error(chalk.red(usageError));
+		const usage = getPackageCommandUsage(options.command);
+		console.error(chalk.dim(options.invalidOption ? `Use "${APP_NAME} --help" or "${usage}".` : `Usage: ${usage}`));
 		process.exitCode = 1;
 		return true;
 	}
 
-	const cwd = process.cwd();
-	const agentDir = getAgentDir();
-	const writesProjectPackageConfig = (options.command === "install" || options.command === "remove") && options.local;
-	const projectTrusted = resolveProjectTrusted(cwd, agentDir, options.projectTrustOverride);
-	if (!projectTrusted && writesProjectPackageConfig) {
-		console.error(chalk.red("Project is not trusted. Use --approve to modify local package config."));
-		process.exitCode = 1;
-		return true;
-	}
-	const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
-	reportSettingsErrors(settingsManager, "package command");
-	const packageManager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
+	const context = openPackageManager(options.projectTrustOverride, "package", sourceRequired && options.local);
+	if (!context) return true;
+	const { packageManager } = context;
 
 	packageManager.setProgressCallback((event) => {
 		if (event.type === "start") {
@@ -483,35 +429,26 @@ export async function handlePackageCommand(
 
 			case "list": {
 				const configuredPackages = packageManager.listConfiguredPackages();
-				const userPackages = configuredPackages.filter((pkg) => pkg.scope === "user");
-				const projectPackages = configuredPackages.filter((pkg) => pkg.scope === "project");
-
 				if (configuredPackages.length === 0) {
 					console.log(chalk.dim("No packages installed."));
 					return true;
 				}
 
-				const formatPackage = (pkg: (typeof configuredPackages)[number]) => {
-					const display = pkg.filtered ? `${pkg.source} (filtered)` : pkg.source;
-					console.log(`  ${display}`);
-					if (pkg.installedPath) {
-						console.log(chalk.dim(`    ${pkg.installedPath}`));
+				let printed = false;
+				for (const [scope, label] of [
+					["user", "User"],
+					["project", "Project"],
+				] as const) {
+					const packages = configuredPackages.filter((pkg) => pkg.scope === scope);
+					if (!packages.length) continue;
+					if (printed) console.log();
+					console.log(chalk.bold(`${label} packages:`));
+					for (const pkg of packages) {
+						const display = pkg.filtered ? `${pkg.source} (filtered)` : pkg.source;
+						console.log(`  ${display}`);
+						if (pkg.installedPath) console.log(chalk.dim(`    ${pkg.installedPath}`));
 					}
-				};
-
-				if (userPackages.length > 0) {
-					console.log(chalk.bold("User packages:"));
-					for (const pkg of userPackages) {
-						formatPackage(pkg);
-					}
-				}
-
-				if (projectPackages.length > 0) {
-					if (userPackages.length > 0) console.log();
-					console.log(chalk.bold("Project packages:"));
-					for (const pkg of projectPackages) {
-						formatPackage(pkg);
-					}
+					printed = true;
 				}
 
 				return true;

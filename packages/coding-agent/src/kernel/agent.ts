@@ -699,7 +699,7 @@ export class Agent {
 			);
 		}
 
-		await this.runContinuation();
+		await this.runPromptMessages(undefined, {}, this.loopContinuationState);
 	}
 
 	/** Host-admitted follow-up to the same logical request, preserving its provider and repeated-tool limits. */
@@ -729,7 +729,7 @@ export class Agent {
 	}
 
 	private async runPromptMessages(
-		messages: AgentMessage[],
+		messages: AgentMessage[] | undefined,
 		options: { skipInitialSteeringPoll?: boolean } = {},
 		previous?: AgentLoopContinuationState,
 	): Promise<void> {
@@ -742,39 +742,19 @@ export class Agent {
 		this.loopContinuationState = continuationState;
 		await this.runWithLifecycle(async (signal) => {
 			try {
-				await runAgentLoop(
-					messages,
+				const args = [
 					this.contextWithMessages(this.canonicalRequestMessages()),
 					this.createLoopConfig(options),
-					(event) => this.processEvents(event),
+					(event: AgentEvent) => this.processEvents(event),
 					signal,
 					this.streamFn,
 					continuationState,
-				);
+				] as const;
+				if (messages) await runAgentLoop(messages, ...args);
+				else await runAgentLoopContinue(...args);
 			} finally {
 				// Inside the run, before it ends: `finishRun` wakes `waitForIdle()` callers, and one that starts the next prompt
 				// immediately must seed it from marks this run already advanced, not from the previous run's.
-				this.syncSanitizerPrefixHorizon(continuationState);
-			}
-		});
-	}
-
-	private async runContinuation(): Promise<void> {
-		const continuationState =
-			this.loopContinuationState ??
-			createAgentLoopContinuationState(this.sanitizerSentPrefixCount, this.sanitizerMemory, this.sentPrefixCount);
-		this.loopContinuationState = continuationState;
-		await this.runWithLifecycle(async (signal) => {
-			try {
-				await runAgentLoopContinue(
-					this.contextWithMessages(this.canonicalRequestMessages()),
-					this.createLoopConfig(),
-					(event) => this.processEvents(event),
-					signal,
-					this.streamFn,
-					continuationState,
-				);
-			} finally {
 				this.syncSanitizerPrefixHorizon(continuationState);
 			}
 		});

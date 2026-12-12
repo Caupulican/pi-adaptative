@@ -7,6 +7,7 @@
  *
  * The directory is private harness storage like the rest of the bot's home.
  */
+
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
@@ -15,7 +16,13 @@ import { botNoticeUnread } from "../delegation/bot-team-routine-helpers.ts";
 import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import type { OwnerNoticeLine } from "../harness-notice.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { isFileLockContentionError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import {
+	isFileLockContentionError,
+	isMissingFileError,
+	withFileLockSync,
+	writeFileAtomicSync,
+} from "../util/atomic-file.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import { errorText } from "./bot-error-text.ts";
 import {
 	type BotHomeRecord,
@@ -104,43 +111,30 @@ export function botNoticeLine(
 				port.warn(interfaceText().botTeam.botNoticeDeliveriesNotKept(agentId, inspection.firstError));
 			}
 			const confirmed = new Set(inspection.confirmed);
-			const targetCommitments = new Map<string, ReadonlySet<string>>();
-			for (const [deliveryId, entry] of Object.entries(readPendingRoutesBestEffort(agentDir, agentId))) {
-				if (confirmed.has(deliveryId)) continue;
-				let targetConfirmed = targetCommitments.get(entry.target);
-				if (!targetConfirmed) {
-					targetConfirmed = inspectBotNoticeCommitments(agentDir, entry.target).confirmed;
-					targetCommitments.set(entry.target, targetConfirmed);
-				}
-				if (targetConfirmed.has(routedTargetDeliveryId(agentId, entry.target, deliveryId))) {
-					confirmed.add(deliveryId);
-				}
-			}
+			const pending = readPendingRoutesBestEffort(agentDir, agentId);
+			for (const id of inspectPendingTargets(agentDir, agentId, pending, confirmed).committed) confirmed.add(id);
 			return confirmed;
 		},
 		keep: ({ deliveryId, text }) => port.keep(text, deliveryId),
 	};
 }
 
-/**
- * The delivery ids kept apart from the chat, oldest first; none before the first is kept. A record that is not a list of
- * ids is set aside (renamed `.unreadable`) and thrown, so it is reported once and the next notice told starts a new one;
- * a file that cannot be read is thrown and kept. Must only be called under the agent's notice lock.
- */
-function readDeliveries(agentDir: string, agentId: string): string[] {
-	const file = join(botNoticesDir(agentDir, agentId), DELIVERED_FILE);
+/** Only the lock holder may set aside corrupt receipts. A read failure always leaves the file in place. */
+function readDeliveries(agentDir: string, agentId: string, access: "inspect" | "locked"): string[] {
+	const file = deliveredPath(agentDir, agentId);
 	let text: string;
 	try {
 		text = readFileSync(file, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		if (isMissingFileError(error)) return [];
 		throw error;
 	}
 	try {
 		const value: unknown = JSON.parse(text);
 		if (Array.isArray(value) && value.every((id) => typeof id === "string")) return value;
-		throw new Error("not a list of delivery ids");
+		throw new Error(`${access === "inspect" ? `${file}: ` : ""}not a list of delivery ids`);
 	} catch (error) {
+		if (access === "inspect") throw error;
 		renameSync(file, `${file}.unreadable`);
 		throw new Error(`${file} was set aside as ${file}.unreadable: ${errorText(error)}`);
 	}
@@ -158,7 +152,7 @@ function readBotNoticeDeliveries(
 ): ReadonlySet<string> {
 	const ids = new Set<string>();
 	try {
-		for (const id of readDeliveries(agentDir, agentId)) ids.add(id);
+		for (const id of readDeliveries(agentDir, agentId, "locked")) ids.add(id);
 	} catch (error) {
 		warn(interfaceText().botTeam.botNoticeDeliveriesNotKept(agentId, errorText(error)));
 	}
@@ -199,40 +193,29 @@ function inspectBotNoticeCommitments(
 	agentId: string,
 ): { readonly confirmed: ReadonlySet<string>; readonly incomplete: boolean; readonly firstError?: string } {
 	const confirmed = new Set<string>();
-	let incomplete = false;
 	let firstError: string | undefined;
-	const recordIncomplete = (message: string) => {
-		incomplete = true;
-		firstError ??= message;
-	};
-	const dPath = deliveredPath(agentDir, agentId);
 	try {
-		const value: unknown = JSON.parse(readFileSync(dPath, "utf8"));
-		if (Array.isArray(value) && value.every((id) => typeof id === "string")) {
-			for (const id of value) confirmed.add(id);
-		} else {
-			recordIncomplete(`${dPath}: not a list of delivery ids`);
-		}
+		for (const id of readDeliveries(agentDir, agentId, "inspect")) confirmed.add(id);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") recordIncomplete(errorText(error));
+		firstError = errorText(error);
 	}
 	const dir = botNoticesDir(agentDir, agentId);
 	let names: string[] = [];
 	try {
 		names = readdirSync(dir).filter((name) => NOTICE.test(name));
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") recordIncomplete(errorText(error));
+		if (!isMissingFileError(error)) firstError ??= errorText(error);
 	}
 	for (const name of names) {
 		try {
 			const parsed = parseNotice(JSON.parse(readFileSync(join(dir, name), "utf8")), agentId);
-			if (!parsed) recordIncomplete(`${name}: unreadable notice record`);
+			if (!parsed) firstError ??= `${name}: unreadable notice record`;
 			else if (parsed.deliveryId) confirmed.add(parsed.deliveryId);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") recordIncomplete(errorText(error));
+			if (!isMissingFileError(error)) firstError ??= errorText(error);
 		}
 	}
-	return { confirmed, incomplete, ...(firstError === undefined ? {} : { firstError }) };
+	return firstError === undefined ? { confirmed, incomplete: false } : { confirmed, incomplete: true, firstError };
 }
 
 function hasNoticeIdOnDisk(agentDir: string, agentId: string, noticeId: string): boolean {
@@ -250,7 +233,7 @@ function readPendingRoutes(agentDir: string, agentId: string): PendingRouteMap {
 	const file = routedPendingPath(agentDir, agentId);
 	if (!existsSync(file)) return {};
 	const value: unknown = JSON.parse(readFileSync(file, "utf8"));
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+	if (!isRecordObject(value)) {
 		throw new Error(`${file} is not a pending route map`);
 	}
 	const result: PendingRouteMap = {};
@@ -259,17 +242,11 @@ function readPendingRoutes(agentDir: string, agentId: string): PendingRouteMap {
 			result[key] = { target: raw, attemptId: "", pinnedAt: 0 };
 			continue;
 		}
-		if (
-			typeof raw === "object" &&
-			raw !== null &&
-			!Array.isArray(raw) &&
-			typeof (raw as { target?: unknown }).target === "string" &&
-			typeof (raw as { attemptId?: unknown }).attemptId === "string"
-		) {
-			const rawPinned = (raw as { pinnedAt?: unknown }).pinnedAt;
+		if (isRecordObject(raw) && typeof raw.target === "string" && typeof raw.attemptId === "string") {
+			const rawPinned = raw.pinnedAt;
 			result[key] = {
-				target: (raw as { target: string }).target,
-				attemptId: (raw as { attemptId: string }).attemptId,
+				target: raw.target,
+				attemptId: raw.attemptId,
 				pinnedAt: typeof rawPinned === "number" && Number.isFinite(rawPinned) ? rawPinned : 0,
 			};
 			continue;
@@ -283,33 +260,66 @@ function writePendingRoutesUnlocked(agentDir: string, agentId: string, routes: P
 	writeFileAtomicSync(routedPendingPath(agentDir, agentId), `${JSON.stringify(routes)}\n`, { mode: 0o600 });
 }
 
-/** Adds a told notice's delivery id to `delivered.json`; caller must hold the `delivered.json` file lock. */
-function recordDeliveryUnlocked(agentDir: string, agentId: string, deliveryId: string): void {
-	const kept = readDeliveries(agentDir, agentId);
-	const ids = [...kept.filter((id) => id !== deliveryId), deliveryId].slice(-MAX_DELIVERIES_KEPT);
-	writeFileAtomicSync(deliveredPath(agentDir, agentId), `${JSON.stringify(ids)}\n`, {
-		mode: 0o600,
-	});
+/** Move confirmed ids to the end of the bounded receipt list under the notice lock. */
+function recordDeliveriesUnlocked(agentDir: string, agentId: string, incoming: string | ReadonlySet<string>): void {
+	const additions = typeof incoming === "string" ? new Set([incoming]) : incoming;
+	const kept = readDeliveries(agentDir, agentId, "locked").filter((id) => !additions.has(id));
+	const ids = [...kept, ...additions].slice(-MAX_DELIVERIES_KEPT);
+	writeFileAtomicSync(deliveredPath(agentDir, agentId), `${JSON.stringify(ids)}\n`, { mode: 0o600 });
 }
 
 export function routedTargetDeliveryId(originAgentId: string, targetAgentId: string, deliveryId: string): string {
 	return targetAgentId !== originAgentId ? `lead-route:${originAgentId}:${deliveryId}` : deliveryId;
 }
 
-function reconcileConfirmedPendingUnlocked(
+/** Read each destination once, even when many unresolved deliveries share it. */
+function inspectPendingTargets(
+	agentDir: string,
+	originAgentId: string,
+	pending: PendingRouteMap,
+	delivered: ReadonlySet<string>,
+) {
+	const targets = new Map<string, ReturnType<typeof inspectBotNoticeCommitments>>();
+	const committed = new Set<string>();
+	const incomplete = new Set<string>();
+	for (const [id, { target }] of Object.entries(pending)) {
+		if (delivered.has(id)) continue;
+		let inspection = targets.get(target);
+		if (!inspection) {
+			inspection = inspectBotNoticeCommitments(agentDir, target);
+			targets.set(target, inspection);
+		}
+		if (inspection.confirmed.has(routedTargetDeliveryId(originAgentId, target, id))) committed.add(id);
+		else if (inspection.incomplete) incomplete.add(id);
+	}
+	return { committed, incomplete };
+}
+
+function clearPendingUnlocked(agentDir: string, agentId: string, deliveryId: string, pending: PendingRouteMap): void {
+	if (!Object.hasOwn(pending, deliveryId)) return;
+	delete pending[deliveryId];
+	writePendingRoutesUnlocked(agentDir, agentId, pending);
+}
+
+/** Replays with a confirmed target keep that proof even if the origin receipt cannot be written. */
+function completeRouteUnlocked(
 	agentDir: string,
 	originAgentId: string,
 	deliveryId: string,
-	pending: PendingRouteMap,
 	warn: (message: string) => void,
-): void {
+	confirmedPending?: PendingRouteMap,
+): "kept" {
+	let confirmed = confirmedPending !== undefined;
 	try {
-		recordDeliveryUnlocked(agentDir, originAgentId, deliveryId);
-		delete pending[deliveryId];
-		writePendingRoutesUnlocked(agentDir, originAgentId, pending);
+		recordDeliveriesUnlocked(agentDir, originAgentId, deliveryId);
+		confirmed = true;
+		const pending = confirmedPending ?? readPendingRoutes(agentDir, originAgentId);
+		clearPendingUnlocked(agentDir, originAgentId, deliveryId, pending);
 	} catch (error) {
+		if (!confirmed) throw error;
 		warn(interfaceText().botTeam.botNoticeDeliveriesNotKept(originAgentId, errorText(error)));
 	}
+	return "kept";
 }
 
 function readPendingRoutesBestEffort(agentDir: string, originAgentId: string): PendingRouteMap {
@@ -320,12 +330,31 @@ function readPendingRoutesBestEffort(agentDir: string, originAgentId: string): P
 	}
 }
 
-function isPinnedTargetConfirmed(agentDir: string, originAgentId: string, deliveryId: string): boolean {
-	const pinned = readPendingRoutesBestEffort(agentDir, originAgentId)[deliveryId];
-	if (!pinned) return false;
-	return inspectBotNoticeCommitments(agentDir, pinned.target).confirmed.has(
-		routedTargetDeliveryId(originAgentId, pinned.target, deliveryId),
+function isPinnedTargetConfirmed(
+	agentDir: string,
+	originAgentId: string,
+	deliveryId: string,
+	pinned: PendingRouteEntry | undefined,
+): boolean {
+	return (
+		!!pinned &&
+		hasConfirmedBotNotice(agentDir, pinned.target, routedTargetDeliveryId(originAgentId, pinned.target, deliveryId))
 	);
+}
+
+function withOriginLock<T>(
+	agentDir: string,
+	originAgentId: string,
+	warn: (message: string) => void,
+	action: () => T,
+): T | "contended" | "failed" {
+	try {
+		return withFileLockSync(deliveredPath(agentDir, originAgentId), action, NOTICE_LOCK_OPTIONS);
+	} catch (error) {
+		if (isFileLockContentionError(error)) return "contended";
+		warn(interfaceText().botTeam.botNoticeDeliveriesNotKept(originAgentId, errorText(error)));
+		return "failed";
+	}
 }
 
 /**
@@ -350,100 +379,59 @@ export function beginRoutedBotNotice(
 			readonly attemptId: string;
 			readonly resumed: boolean;
 	  } {
-	try {
-		return withFileLockSync(
-			deliveredPath(agentDir, originAgentId),
-			() => {
-				const delivered = readBotNoticeDeliveries(agentDir, originAgentId, warn);
-				const pending = readPendingRoutes(agentDir, originAgentId);
-				let reconciled = false;
-				for (const key of Object.keys(pending)) {
-					if (delivered.has(key)) {
-						delete pending[key];
-						reconciled = true;
-					}
-				}
-				if (delivered.has(deliveryId)) {
-					if (reconciled) writePendingRoutesUnlocked(agentDir, originAgentId, pending);
-					return { status: "already-delivered" } as const;
-				}
-				const pinned = Object.hasOwn(pending, deliveryId) ? pending[deliveryId] : undefined;
-				if (pinned) {
-					const pinnedTargetDeliveryId = routedTargetDeliveryId(originAgentId, pinned.target, deliveryId);
-					if (inspectBotNoticeCommitments(agentDir, pinned.target).confirmed.has(pinnedTargetDeliveryId)) {
-						reconcileConfirmedPendingUnlocked(agentDir, originAgentId, deliveryId, pending, warn);
-						return { status: "already-delivered" } as const;
-					}
-					const attemptId = randomUUID();
-					pending[deliveryId] = { target: pinned.target, attemptId, pinnedAt: nowMs };
-					writePendingRoutesUnlocked(agentDir, originAgentId, pending);
-					return {
-						status: "target",
-						targetAgentId: pinned.target,
-						attemptId,
-						resumed: true,
-					} as const;
-				}
-				if (Object.keys(pending).length >= MAX_PENDING_ROUTES) {
-					const inspections = new Map<string, ReturnType<typeof inspectBotNoticeCommitments>>();
-					const inspectTarget = (target: string) => {
-						let found = inspections.get(target);
-						if (!found) {
-							found = inspectBotNoticeCommitments(agentDir, target);
-							inspections.set(target, found);
-						}
-						return found;
-					};
-					const committedKeys: string[] = [];
-					for (const [key, entry] of Object.entries(pending)) {
-						const targetId = routedTargetDeliveryId(originAgentId, entry.target, key);
-						if (inspectTarget(entry.target).confirmed.has(targetId)) committedKeys.push(key);
-					}
-					if (committedKeys.length > 0) {
-						const committedSet = new Set(committedKeys);
-						const kept = readDeliveries(agentDir, originAgentId);
-						const ids = [...kept.filter((id) => !committedSet.has(id)), ...committedKeys].slice(
-							-MAX_DELIVERIES_KEPT,
-						);
-						writeFileAtomicSync(deliveredPath(agentDir, originAgentId), `${JSON.stringify(ids)}\n`, {
-							mode: 0o600,
-						});
-						for (const key of committedKeys) delete pending[key];
-						reconciled = true;
-					}
-					if (Object.keys(pending).length >= MAX_PENDING_ROUTES) {
-						for (const [key, entry] of Object.entries(pending)) {
-							if (nowMs - entry.pinnedAt < STALE_PENDING_ROUTE_MS) continue;
-							const status = inspectTarget(entry.target);
-							if (
-								!status.incomplete &&
-								!status.confirmed.has(routedTargetDeliveryId(originAgentId, entry.target, key))
-							) {
-								delete pending[key];
-								reconciled = true;
-							}
-						}
-					}
-					if (reconciled) writePendingRoutesUnlocked(agentDir, originAgentId, pending);
-					if (Object.keys(pending).length >= MAX_PENDING_ROUTES) return { status: "contended" } as const;
-				}
-				const targetAgentId = resolveTarget() ?? originAgentId;
-				const attemptId = randomUUID();
-				pending[deliveryId] = { target: targetAgentId, attemptId, pinnedAt: nowMs };
-				writePendingRoutesUnlocked(agentDir, originAgentId, pending);
-				return { status: "target", targetAgentId, attemptId, resumed: false } as const;
-			},
-			NOTICE_LOCK_OPTIONS,
-		);
-	} catch (error) {
-		if (isFileLockContentionError(error)) {
-			return isPinnedTargetConfirmed(agentDir, originAgentId, deliveryId)
-				? ({ status: "already-delivered" } as const)
-				: ({ status: "contended" } as const);
+	const result = withOriginLock(agentDir, originAgentId, warn, () => {
+		const delivered = readBotNoticeDeliveries(agentDir, originAgentId, warn);
+		const pending = readPendingRoutes(agentDir, originAgentId);
+		let reconciled = false;
+		for (const key of Object.keys(pending)) {
+			if (delivered.has(key)) {
+				delete pending[key];
+				reconciled = true;
+			}
 		}
-		warn(interfaceText().botTeam.botNoticeDeliveriesNotKept(originAgentId, errorText(error)));
-		return { status: "failed" };
+		if (delivered.has(deliveryId)) {
+			if (reconciled) writePendingRoutesUnlocked(agentDir, originAgentId, pending);
+			return { status: "already-delivered" } as const;
+		}
+		const pinned = Object.hasOwn(pending, deliveryId) ? pending[deliveryId] : undefined;
+		if (isPinnedTargetConfirmed(agentDir, originAgentId, deliveryId, pinned)) {
+			completeRouteUnlocked(agentDir, originAgentId, deliveryId, warn, pending);
+			return { status: "already-delivered" } as const;
+		}
+		if (!pinned && Object.keys(pending).length >= MAX_PENDING_ROUTES) {
+			const { committed, incomplete } = inspectPendingTargets(agentDir, originAgentId, pending, delivered);
+			if (committed.size) {
+				recordDeliveriesUnlocked(agentDir, originAgentId, committed);
+				for (const id of committed) delete pending[id];
+				reconciled = true;
+			}
+			if (Object.keys(pending).length >= MAX_PENDING_ROUTES) {
+				for (const [id, entry] of Object.entries(pending)) {
+					if (nowMs - entry.pinnedAt < STALE_PENDING_ROUTE_MS || incomplete.has(id)) continue;
+					delete pending[id];
+					reconciled = true;
+				}
+			}
+			if (reconciled) writePendingRoutesUnlocked(agentDir, originAgentId, pending);
+			if (Object.keys(pending).length >= MAX_PENDING_ROUTES) return { status: "contended" } as const;
+		}
+		const targetAgentId = pinned?.target ?? resolveTarget() ?? originAgentId;
+		const attemptId = randomUUID();
+		pending[deliveryId] = { target: targetAgentId, attemptId, pinnedAt: nowMs };
+		writePendingRoutesUnlocked(agentDir, originAgentId, pending);
+		return { status: "target", targetAgentId, attemptId, resumed: pinned !== undefined } as const;
+	});
+	if (result === "failed") return { status: "failed" };
+	if (result === "contended") {
+		const pending = readPendingRoutesBestEffort(agentDir, originAgentId);
+		const pinned = Object.hasOwn(pending, deliveryId) ? pending[deliveryId] : undefined;
+		return {
+			status: isPinnedTargetConfirmed(agentDir, originAgentId, deliveryId, pinned)
+				? "already-delivered"
+				: "contended",
+		};
 	}
+	return result;
 }
 
 /** Records the origin delivery receipt and clears any matching pinned route intent under the origin lock. */
@@ -453,29 +441,9 @@ export function completeRoutedBotNotice(
 	deliveryId: string,
 	warn: (message: string) => void,
 ): BotNoticeKeepOutcome {
-	try {
-		withFileLockSync(
-			deliveredPath(agentDir, originAgentId),
-			() => {
-				recordDeliveryUnlocked(agentDir, originAgentId, deliveryId);
-				try {
-					const pending = readPendingRoutes(agentDir, originAgentId);
-					if (Object.hasOwn(pending, deliveryId)) {
-						delete pending[deliveryId];
-						writePendingRoutesUnlocked(agentDir, originAgentId, pending);
-					}
-				} catch (error) {
-					warn(interfaceText().botTeam.botNoticeDeliveriesNotKept(originAgentId, errorText(error)));
-				}
-			},
-			NOTICE_LOCK_OPTIONS,
-		);
-		return "kept";
-	} catch (error) {
-		if (isFileLockContentionError(error)) return "contended";
-		warn(interfaceText().botTeam.botNoticeDeliveriesNotKept(originAgentId, errorText(error)));
-		return "failed";
-	}
+	return withOriginLock(agentDir, originAgentId, warn, () =>
+		completeRouteUnlocked(agentDir, originAgentId, deliveryId, warn),
+	);
 }
 
 export type BotNoticeAbortOutcome = "reconciled" | "aborted" | "contended" | "incomplete";
@@ -493,36 +461,25 @@ export function abortRoutedBotNotice(
 	targetDeliveryId: string,
 	warn: (message: string) => void,
 ): BotNoticeAbortOutcome {
-	try {
-		return withFileLockSync(
-			deliveredPath(agentDir, originAgentId),
-			() => {
-				const pending = readPendingRoutes(agentDir, originAgentId);
-				const entry = Object.hasOwn(pending, deliveryId) ? pending[deliveryId] : undefined;
-				if (!entry || entry.attemptId !== attemptId) {
-					const originConfirmed = inspectBotNoticeCommitments(agentDir, originAgentId).confirmed.has(deliveryId);
-					if (originConfirmed) return "reconciled" as const;
-					return inspectBotNoticeCommitments(agentDir, targetAgentId).confirmed.has(targetDeliveryId)
-						? ("reconciled" as const)
-						: ("incomplete" as const);
-				}
-				const inspection = inspectBotNoticeCommitments(agentDir, targetAgentId);
-				if (inspection.confirmed.has(targetDeliveryId)) {
-					reconcileConfirmedPendingUnlocked(agentDir, originAgentId, deliveryId, pending, warn);
-					return "reconciled" as const;
-				}
-				if (inspection.incomplete) return "incomplete" as const;
-				delete pending[deliveryId];
-				writePendingRoutesUnlocked(agentDir, originAgentId, pending);
-				return "aborted" as const;
-			},
-			NOTICE_LOCK_OPTIONS,
-		);
-	} catch (error) {
-		if (isFileLockContentionError(error)) return "contended";
-		warn(interfaceText().botTeam.botNoticeDeliveriesNotKept(originAgentId, errorText(error)));
-		return "incomplete";
-	}
+	const result = withOriginLock(agentDir, originAgentId, warn, () => {
+		const pending = readPendingRoutes(agentDir, originAgentId);
+		const entry = Object.hasOwn(pending, deliveryId) ? pending[deliveryId] : undefined;
+		if (!entry || entry.attemptId !== attemptId) {
+			return hasConfirmedBotNotice(agentDir, originAgentId, deliveryId) ||
+				hasConfirmedBotNotice(agentDir, targetAgentId, targetDeliveryId)
+				? ("reconciled" as const)
+				: ("incomplete" as const);
+		}
+		const inspection = inspectBotNoticeCommitments(agentDir, targetAgentId);
+		if (inspection.confirmed.has(targetDeliveryId)) {
+			completeRouteUnlocked(agentDir, originAgentId, deliveryId, warn, pending);
+			return "reconciled" as const;
+		}
+		if (inspection.incomplete) return "incomplete" as const;
+		clearPendingUnlocked(agentDir, originAgentId, deliveryId, pending);
+		return "aborted" as const;
+	});
+	return result === "failed" ? "incomplete" : result;
 }
 
 /**
@@ -560,16 +517,19 @@ function writeBotNotice(
 	return notice.id;
 }
 
+function markWords(input: BotNoticeInput): string {
+	return input.text.trim().slice(0, MAX_MARK_CHARS);
+}
+
 /** Always advances `lastNotice.id` to the newly committed notice ID so prior snapshots never clear newer notices. */
 function markBotNotice(
 	store: Pick<PersistentBotTeamStore, "getBot" | "recordBotNotice">,
 	input: BotNoticeInput,
 	noticeId: string | undefined,
 ): void {
-	const words = input.text.trim().slice(0, MAX_MARK_CHARS);
 	const bot = store.getBot(input.agentId);
 	if (!bot || bot.lastNotice?.id !== noticeId || !botNoticeUnread(bot)) {
-		store.recordBotNotice(input.agentId, { id: noticeId, at: input.at, text: words });
+		store.recordBotNotice(input.agentId, { id: noticeId, at: input.at, text: markWords(input) });
 	}
 }
 
@@ -590,7 +550,6 @@ export function keepBotNoticeWithStatus(
 	const words = interfaceText().botTeam;
 	const { deliveryId } = notice;
 	let written = false;
-	let writtenNoticeId: string | undefined;
 	const lockOptions = deliveryId !== undefined ? NOTICE_LOCK_OPTIONS : UNKEYED_NOTICE_LOCK_OPTIONS;
 	try {
 		// Serialize notice file creation and roster mark ordering per recipient across concurrent origins.
@@ -598,37 +557,28 @@ export function keepBotNoticeWithStatus(
 			deliveredPath(agentDir, notice.agentId),
 			() => {
 				const existingBot = store.getBot(notice.agentId);
-				const preserveNoticeId = mark ? undefined : existingBot?.lastNotice?.id;
-				if (deliveryId !== undefined) {
-					if (readBotNoticeDeliveries(agentDir, notice.agentId, warn).has(deliveryId)) {
-						try {
-							recordDeliveryUnlocked(agentDir, notice.agentId, deliveryId);
-						} catch (error) {
-							warn(words.botNoticeDeliveriesNotKept(notice.agentId, errorText(error)));
-						}
-						return;
-					}
-					writtenNoticeId = writeBotNotice(agentDir, notice, warn, preserveNoticeId);
+				if (
+					deliveryId === undefined &&
+					mark &&
+					existingBot?.lastNotice?.id &&
+					existingBot.lastNotice.text === markWords(notice) &&
+					botNoticeUnread(existingBot) &&
+					hasNoticeIdOnDisk(agentDir, notice.agentId, existingBot.lastNotice.id)
+				)
+					return;
+				const duplicate =
+					deliveryId !== undefined && readBotNoticeDeliveries(agentDir, notice.agentId, warn).has(deliveryId);
+				let writtenNoticeId: string | undefined;
+				if (!duplicate) {
+					writtenNoticeId = writeBotNotice(agentDir, notice, warn, mark ? undefined : existingBot?.lastNotice?.id);
 					written = true;
+				}
+				if (deliveryId !== undefined) {
 					try {
-						recordDeliveryUnlocked(agentDir, notice.agentId, deliveryId);
+						recordDeliveriesUnlocked(agentDir, notice.agentId, deliveryId);
 					} catch (error) {
 						warn(words.botNoticeDeliveriesNotKept(notice.agentId, errorText(error)));
 					}
-				} else {
-					if (mark) {
-						const markWords = notice.text.trim().slice(0, MAX_MARK_CHARS);
-						if (
-							existingBot?.lastNotice?.id &&
-							existingBot.lastNotice.text === markWords &&
-							botNoticeUnread(existingBot) &&
-							hasNoticeIdOnDisk(agentDir, notice.agentId, existingBot.lastNotice.id)
-						) {
-							return;
-						}
-					}
-					writtenNoticeId = writeBotNotice(agentDir, notice, warn, preserveNoticeId);
-					written = true;
 				}
 				if (written && mark) {
 					try {

@@ -1,11 +1,11 @@
-import { createHash } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { type BigIntStats, lstatSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { WorkerClaim } from "../autonomy/contracts.ts";
 import { WORKER_UNCERTAIN_MUTATION_OBSERVATION } from "../autonomy/host-findings.ts";
 import { normalizeWorkerClaimForHost } from "../delegation/worker-claim.ts";
-import { sameFileVersion } from "../util/bounded-file.ts";
+import { isMissingFileError } from "../util/atomic-file.ts";
+import { sha256ObservedFileSync } from "../util/bounded-file.ts";
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
 import {
 	type ArtifactContract,
@@ -23,7 +23,6 @@ import { decodeWorkerResultReceipts, type WorkerResultReceipts } from "./worker-
 export const MAX_WORKER_ARTIFACT_HASH_BYTES = 16 * 1024 * 1024;
 /** A terminal result may report many files; bound their cumulative synchronous reads too. */
 export const MAX_WORKER_ARTIFACT_HASH_TOTAL_BYTES = 32 * 1024 * 1024;
-const WORKER_ARTIFACT_HASH_CHUNK_BYTES = 64 * 1024;
 const WORKER_RESULT_SUMMARY_TRUNCATION_NOTICE =
 	"\n\n[Worker summary truncated; full output remains in the worker transcript.]";
 
@@ -35,14 +34,6 @@ interface ChangedFileArtifactObservation {
 	digestBytesCaptured: number;
 }
 
-function metadataForFileState(fileState: HostFileState, digestStatus: string): ArtifactContract["metadata"] {
-	return {
-		hostObservation: "file_state_captured",
-		fileState,
-		digestStatus,
-	};
-}
-
 function artifactForChangedFile(
 	cwd: string,
 	changedPath: string,
@@ -51,141 +42,61 @@ function artifactForChangedFile(
 	remainingDigestBytes: number,
 ): ChangedFileArtifactObservation {
 	const absolutePath = path.isAbsolute(changedPath) ? path.resolve(changedPath) : path.resolve(cwd, changedPath);
-	const artifactId = `changed-file-${index + 1}`;
-	const base = {
-		artifactId,
-		kind: "file" as const,
+	const artifact: ArtifactContract = {
+		artifactId: `changed-file-${index + 1}`,
+		kind: "file",
 		uri: pathToFileURL(absolutePath).href,
 		createdAt,
 	};
-	let initialStats: ReturnType<typeof lstatSync>;
+	function observe(
+		fileState: HostFileState,
+		digestStatus: string,
+		sizeBytes?: number,
+		digest?: string,
+	): ChangedFileArtifactObservation {
+		let digestBytesCaptured = 0;
+		const metadata: NonNullable<ArtifactContract["metadata"]> = {
+			hostObservation: "file_state_captured",
+			fileState,
+			digestStatus,
+		};
+		if (digestStatus === "omitted_size_limit") metadata.digestMaxBytes = MAX_WORKER_ARTIFACT_HASH_BYTES;
+		if (digestStatus === "omitted_aggregate_limit")
+			metadata.digestTotalMaxBytes = MAX_WORKER_ARTIFACT_HASH_TOTAL_BYTES;
+		if (digest !== undefined && sizeBytes !== undefined) {
+			artifact.digest = digest;
+			metadata.digestAlgorithm = "sha256";
+			metadata.digestBytes = sizeBytes;
+			digestBytesCaptured = sizeBytes;
+		}
+		if (sizeBytes !== undefined) artifact.sizeBytes = sizeBytes;
+		artifact.metadata = metadata;
+		return { artifact, fileState, digestBytesCaptured };
+	}
+
+	let stats: BigIntStats;
 	try {
-		initialStats = lstatSync(absolutePath);
+		stats = lstatSync(absolutePath, { bigint: true });
 	} catch (error: unknown) {
-		if (isMissingFileError(error)) {
-			return {
-				artifact: { ...base, metadata: metadataForFileState("missing", "not_available") },
-				fileState: "missing",
-				digestBytesCaptured: 0,
-			};
-		}
-		return {
-			artifact: { ...base, metadata: metadataForFileState("read_error", "not_available") },
-			fileState: "read_error",
-			digestBytesCaptured: 0,
-		};
+		return observe(isMissingFileError(error) ? "missing" : "read_error", "not_available");
 	}
-
-	if (!initialStats.isFile()) {
-		return {
-			artifact: {
-				...base,
-				sizeBytes: initialStats.size,
-				metadata: metadataForFileState("non_regular", "not_applicable"),
-			},
-			fileState: "non_regular",
-			digestBytesCaptured: 0,
-		};
-	}
-
-	let fileDescriptor: number | undefined;
+	const size = Number(stats.size);
+	if (!stats.isFile()) return observe("non_regular", "not_applicable", size);
 	try {
-		fileDescriptor = openSync(absolutePath, "r");
-		const stats = fstatSync(fileDescriptor);
-		if (!stats.isFile()) {
-			return {
-				artifact: {
-					...base,
-					sizeBytes: stats.size,
-					metadata: metadataForFileState("non_regular", "not_applicable"),
-				},
-				fileState: "non_regular",
-				digestBytesCaptured: 0,
-			};
-		}
-		if (!sameFileVersion(initialStats, stats)) throw new Error("File changed before hashing");
-		if (stats.size > MAX_WORKER_ARTIFACT_HASH_BYTES) {
-			return {
-				artifact: {
-					...base,
-					sizeBytes: stats.size,
-					metadata: {
-						...metadataForFileState("regular", "omitted_size_limit"),
-						digestMaxBytes: MAX_WORKER_ARTIFACT_HASH_BYTES,
-					},
-				},
-				fileState: "regular",
-				digestBytesCaptured: 0,
-			};
-		}
-		if (stats.size > remainingDigestBytes) {
-			return {
-				artifact: {
-					...base,
-					sizeBytes: stats.size,
-					metadata: {
-						...metadataForFileState("regular", "omitted_aggregate_limit"),
-						digestTotalMaxBytes: MAX_WORKER_ARTIFACT_HASH_TOTAL_BYTES,
-					},
-				},
-				fileState: "regular",
-				digestBytesCaptured: 0,
-			};
-		}
-
-		const hash = createHash("sha256");
-		const buffer = Buffer.allocUnsafe(Math.min(WORKER_ARTIFACT_HASH_CHUNK_BYTES, Math.max(stats.size, 1)));
-		let bytesHashed = 0;
-		while (bytesHashed < stats.size) {
-			const bytesRead = readSync(
-				fileDescriptor,
-				buffer,
-				0,
-				Math.min(buffer.length, stats.size - bytesHashed),
-				bytesHashed,
-			);
-			if (bytesRead === 0) throw new Error("File changed while hashing");
-			hash.update(buffer.subarray(0, bytesRead));
-			bytesHashed += bytesRead;
-		}
-		if (!sameFileVersion(stats, fstatSync(fileDescriptor))) throw new Error("File changed while hashing");
-		return {
-			artifact: {
-				...base,
-				digest: hash.digest("hex"),
-				sizeBytes: stats.size,
-				metadata: {
-					...metadataForFileState("regular", "computed"),
-					digestAlgorithm: "sha256",
-					digestBytes: bytesHashed,
-				},
-			},
-			fileState: "regular",
-			digestBytesCaptured: bytesHashed,
-		};
+		const digest = sha256ObservedFileSync(
+			absolutePath,
+			stats,
+			Math.min(MAX_WORKER_ARTIFACT_HASH_BYTES, remainingDigestBytes),
+		);
+		if (digest !== undefined) return observe("regular", "computed", size, digest);
+		return observe(
+			"regular",
+			size > MAX_WORKER_ARTIFACT_HASH_BYTES ? "omitted_size_limit" : "omitted_aggregate_limit",
+			size,
+		);
 	} catch {
-		return {
-			artifact: {
-				...base,
-				sizeBytes: initialStats.size,
-				metadata: metadataForFileState("read_error", "not_available"),
-			},
-			fileState: "read_error",
-			digestBytesCaptured: 0,
-		};
-	} finally {
-		if (fileDescriptor !== undefined) {
-			try {
-				closeSync(fileDescriptor);
-			} catch {
-				// The captured state remains valid even if the descriptor close reports an error.
-			}
-		}
+		return observe("read_error", "not_available", size);
 	}
-}
-
-function isMissingFileError(error: unknown): boolean {
-	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
 function hostFileStateEvidence(

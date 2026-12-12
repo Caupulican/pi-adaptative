@@ -1,6 +1,7 @@
 /** Retains the artifact views a provider accepted for one conversation and isolates speculative requests. */
 import { createHash } from "node:crypto";
 import type { ToolResultMessage } from "@caupulican/pi-ai";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { ContextVisibility } from "./context-query-visibility.ts";
 
 export interface AcceptedPreview {
@@ -44,8 +45,6 @@ export class AcceptedPromptPreviews {
 }
 
 export function acceptedPreview(row: ToolResultMessage, visibility: AcceptedPreview["visibility"]): AcceptedPreview {
-	const fingerprint = createHash("sha256")
-		.update(JSON.stringify([row.toolCallId, row.content]))
-		.digest("hex");
+	const fingerprint = sha256Json([row.toolCallId, row.content]);
 	return { row, visibility, fingerprint };
 }

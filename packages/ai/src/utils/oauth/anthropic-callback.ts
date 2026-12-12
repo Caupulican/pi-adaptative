@@ -1,6 +1,6 @@
 /** Configures the shared OAuth loopback owner for Claude's callback contract. */
 
-import { startOAuthLoopbackCallback } from "./loopback-callback.ts";
+import { getCallbackHost, startOAuthLoopbackCallback } from "./loopback-callback.ts";
 
 interface AnthropicCallback {
 	redirectUri: string;
@@ -14,7 +14,7 @@ const FAILED = "Anthropic authentication did not complete.";
 export async function startAnthropicCallback(expectedState: string): Promise<AnthropicCallback> {
 	const callback = await startOAuthLoopbackCallback({
 		expectedState,
-		listenHost: typeof process === "undefined" ? "127.0.0.1" : process.env.PI_OAUTH_CALLBACK_HOST || "127.0.0.1",
+		listenHost: getCallbackHost(),
 		redirectHost: "localhost",
 		callbackPath: CALLBACK_PATH,
 		environmentError: "Anthropic OAuth is only available in Node.js environments",

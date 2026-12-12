@@ -1,5 +1,7 @@
 /** Bounded, sanitized SQLite observations and versioned weights for verification calibration. */
-import { createHash, randomUUID } from "node:crypto";
+
+import { randomUUID } from "node:crypto";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 import { isNoulProbability } from "../decision/noul.ts";
 import type {
@@ -15,6 +17,7 @@ import {
 	captureVerificationOperationWeights,
 	type VerificationOperationDecision,
 } from "../system-one/verification-operation-policy.ts";
+import { isSha256Hex } from "../util/value-guards.ts";
 import {
 	pruneDecisionLedgerTable,
 	VERIFICATION_CALIBRATION_RETENTION,
@@ -45,12 +48,11 @@ export function initializeVerificationCalibrationSchema(database: SqliteDatabase
 
 const TOOL_CATEGORIES = new Set(["bash", "shell", "powershell", "run_process", "python", "read", "write", "edit"]);
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
-const DIGEST = /^[a-f0-9]{64}$/u;
 // Existing ledgers require a primary value. An out-of-domain marker encodes no model observation.
 const UNOBSERVED_NOUL = -1;
 
 function opaqueId(domain: "session" | "candidate", value: string): string {
-	return createHash("sha256").update(`${domain}\0`).update(value).digest("hex");
+	return domainSha256(domain, value);
 }
 
 function calibrationFromRow(row: Record<string, unknown>): VerificationCalibration {
@@ -124,9 +126,7 @@ export class VerificationCalibrationStore implements VerificationCalibrationRepo
 						isNoulProbability(missing) ? missing : null,
 						isNoulProbability(independence) ? independence : null,
 						observation.decision,
-						observation.calibrationId && DIGEST.test(observation.calibrationId)
-							? observation.calibrationId
-							: null,
+						isSha256Hex(observation.calibrationId) ? observation.calibrationId : null,
 						now,
 						deterministic ? 0 : null,
 						deterministic ? "host_deterministic_hold" : null,
@@ -243,7 +243,7 @@ export class VerificationCalibrationStore implements VerificationCalibrationRepo
 	}
 
 	promoteCalibration(calibration: VerificationCalibration, expectedActiveId: string | undefined): boolean {
-		if (!DIGEST.test(calibration.id)) throw new Error("Invalid verification calibration identity");
+		if (!isSha256Hex(calibration.id)) throw new Error("Invalid verification calibration identity");
 		const weights = captureVerificationOperationWeights(calibration.weights);
 		return withSqliteTransaction(
 			this.database,

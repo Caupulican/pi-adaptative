@@ -8,6 +8,7 @@ import type { LearningAuditRecord } from "../src/core/learning/learning-audit.ts
 import { KnowledgeProjectionReader } from "../src/core/memory/knowledge-projection.ts";
 import { type KnowledgeRecord, knowledgeId } from "../src/core/memory/knowledge-record.ts";
 import { KnowledgeStore } from "../src/core/memory/knowledge-store.ts";
+import { projectLaneKnowledge } from "../src/core/memory/lane-knowledge-view.ts";
 import { ownerPreferenceAttestation } from "../src/core/memory/owner-preference-attestations.ts";
 import { migrateOwnerPreferenceProofs } from "../src/core/memory/owner-preference-proof-migration.ts";
 import {
@@ -373,6 +374,13 @@ describe("owner reporting requirement exposure", () => {
 		try {
 			store.put(record, 0, () => {});
 			const reader = new KnowledgeProjectionReader(store);
+			const context = { reader, scope, settings: { enabled: true, includeInPrompt: false }, isCurrent: () => true };
+			const grant = [{ id: record.id, revision: record.revision }];
+			for (const surface of ["worker_prompt", "managed_handoff"] as const)
+				expect(projectLaneKnowledge(context, grant, budget, surface).references).toEqual([]);
+			expect(projectLaneKnowledge(context, grant, budget, "memory_read").references).toEqual(grant);
+			context.settings.enabled = false;
+			expect(projectLaneKnowledge(context, grant, budget, "memory_read").references).toEqual([]);
 			const pending = knowledgeReportingRequirements(
 				reader.preview(scope, budget),
 				store,

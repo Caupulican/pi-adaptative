@@ -6,9 +6,10 @@
  * and decisions in the executor.
  */
 
-import { createHash } from "node:crypto";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { renderTaskBrief, type TaskBrief } from "../comms/comms-records.ts";
 import { measureVerifyDispatchFloorBytes } from "../delegation/verifier-brief.ts";
+import { isFanoutMemberId, MAX_FANOUT_MEMBER_ID_CHARS } from "../delegation/worker-fanout-header.ts";
 import type { StoredOutcome } from "../delegation/worker-outcome-contract.ts";
 import type { HostEventSubscriptionInput } from "../events/host-event-contract.ts";
 import type { KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
@@ -87,7 +88,7 @@ export const PLAN_LIMITS = {
 	versions: 16,
 	recordBytes: 64 * 1024,
 	retainedPlans: 8,
-	idChars: 24,
+	idChars: MAX_FANOUT_MEMBER_ID_CHARS,
 	titleChars: 120,
 	intentChars: 4_096,
 	criterionChars: 1_000,
@@ -134,9 +135,6 @@ export function landStepOf(record: PlanRecord, mergeId: string, member: string):
 	const merge = record.nodes.find((node) => node.id === mergeId);
 	return merge ? record.nodes.find((node) => planNodeIsLandStepOf(merge, member, node)) : undefined;
 }
-
-/** The step id pattern, shared with the fan-out member ids. */
-export const PLAN_NODE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
 export interface PlanJoinSpec {
 	/** Node ids joined (2..24); always the node's `inputs`, so every member is a predecessor. */
@@ -327,6 +325,15 @@ export function isPlanCarried(record: StoredPlanRecord | undefined): record is P
 	return isPlanFromNewerBuild(record) && !isPlanLostToOlderBuild(record);
 }
 
+/** The fleet and journal idempotency key of one step's spec version: one release per version. */
+export function planReleaseKey(planId: string, nodeId: string, version: number): string {
+	return `plan:${planId}:${nodeId}:v${version}`;
+}
+
+export function nextPlanJoinNumber(node: PlanNodeRuntime | undefined): number {
+	return (node?.join?.n ?? 0) + 1;
+}
+
 /** The binding of a node's spec version to the orchestration task that runs it. */
 export interface PlanNodeRelease {
 	readonly version: number;
@@ -411,7 +418,7 @@ export type PlanNodeState =
 
 /** Deterministic plan identity: a replayed tool call rebuilds the same plan and its record replays inertly. */
 export function derivePlanId(sessionId: string, toolCallId: string): string {
-	return `pl-${createHash("sha256").update(sessionId).update("\0").update(toolCallId).digest("hex").slice(0, 8)}`;
+	return `pl-${domainSha256(sessionId, toolCallId).slice(0, 8)}`;
 }
 
 export function planNodeEdges(node: Pick<PlanNodeSpec, "inputs" | "after">): readonly string[] {
@@ -436,22 +443,20 @@ export function planTopologicalOrder(nodes: readonly Pick<PlanNodeSpec, "id" | "
 	const indegree = new Map<string, number>();
 	const dependents = new Map<string, string[]>();
 	for (const node of nodes) {
-		const edges = planNodeEdges(node).filter((id) => known.has(id) && id !== node.id);
-		indegree.set(node.id, edges.length + (planNodeEdges(node).includes(node.id) ? 1 : 0));
-		for (const edge of edges) dependents.set(edge, [...(dependents.get(edge) ?? []), node.id]);
+		const edges = planNodeEdges(node).filter((id) => known.has(id));
+		indegree.set(node.id, edges.length);
+		for (const edge of edges) if (edge !== node.id) dependents.set(edge, [...(dependents.get(edge) ?? []), node.id]);
 	}
 	const levels = new Map<string, number>();
-	const queue = nodes.filter((node) => indegree.get(node.id) === 0).map((node) => node.id);
-	for (const id of queue) levels.set(id, 0);
-	const order: string[] = [];
-	while (queue.length > 0) {
-		const id = queue.shift() as string;
-		order.push(id);
+	// The ordered prefix is also the FIFO queue. Append newly ready nodes in input order.
+	const order = nodes.filter((node) => indegree.get(node.id) === 0).map((node) => node.id);
+	for (const id of order) levels.set(id, 0);
+	for (const id of order) {
 		for (const dependent of dependents.get(id) ?? []) {
 			levels.set(dependent, Math.max(levels.get(dependent) ?? 0, (levels.get(id) ?? 0) + 1));
 			const remaining = (indegree.get(dependent) ?? 0) - 1;
 			indegree.set(dependent, remaining);
-			if (remaining === 0) queue.push(dependent);
+			if (remaining === 0) order.push(dependent);
 		}
 	}
 	if (order.length === nodes.length) return { acyclic: true, order, levels };
@@ -606,7 +611,7 @@ export type PlanFactsResult = PlanFactsAccepted | { readonly ok: false; readonly
 function checkIds(nodes: readonly PlanNodeSpec[], final: string, problems: PlanFactProblem[]): void {
 	const seen = new Set<string>();
 	for (const node of nodes) {
-		if (node.id.length > PLAN_LIMITS.idChars || !PLAN_NODE_ID_PATTERN.test(node.id)) {
+		if (!isFanoutMemberId(node.id)) {
 			problems.push({ fact: "F1", nodeId: node.id, fix: `rename step "${node.id}" to letters, digits, . _ or -` });
 		}
 		if (seen.has(node.id)) problems.push({ fact: "F1", nodeId: node.id, fix: `use step id "${node.id}" once` });
@@ -746,7 +751,11 @@ function requiredSlots(nodes: readonly PlanNodeSpec[]): number {
 	return nodes.length + nodes.filter((node) => node.kind === "verify").length;
 }
 
-function countVerifySubjects(members: readonly string[], nodesById: ReadonlyMap<string, PlanNodeSpec>): number {
+/** Potential review subjects before joins select their winners. Ordering and input edges never confer coverage. */
+export function plannedReviewSubjects(
+	members: readonly string[],
+	nodesById: ReadonlyMap<string, PlanNodeSpec>,
+): ReadonlySet<string> {
 	const visited = new Set<string>();
 	const leaves = new Set<string>();
 	const visit = (nodeId: string): void => {
@@ -761,7 +770,7 @@ function countVerifySubjects(members: readonly string[], nodesById: ReadonlyMap<
 		leaves.add(nodeId);
 	};
 	for (const member of members) visit(member);
-	return leaves.size;
+	return leaves;
 }
 
 function checkVerifyDispatchBudget(
@@ -770,7 +779,7 @@ function checkVerifyDispatchBudget(
 	problems: PlanFactProblem[],
 ): void {
 	if (node.kind !== "verify" || !node.join) return;
-	const expandedSubjects = countVerifySubjects(node.join.members, nodesById);
+	const expandedSubjects = plannedReviewSubjects(node.join.members, nodesById).size;
 	const briefBytes = node.brief ? Buffer.byteLength(renderTaskBrief(node.brief), "utf8") : 0;
 	const reqBytes =
 		node.requirementIds.length > 0

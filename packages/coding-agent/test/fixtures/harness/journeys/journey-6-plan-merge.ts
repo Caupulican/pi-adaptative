@@ -3,8 +3,12 @@ import { basename, join } from "node:path";
 import { expect } from "vitest";
 import { ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
+import { workerRequestForDispatch } from "../../../../src/core/delegation/worker-start-phases.ts";
 import { OrchestrationEventStore } from "../../../../src/core/orchestration/event-store.ts";
 import { readTaskRuntimeProjection } from "../../../../src/core/orchestration/task-runtime-reader.ts";
+import { buildPlanDispatch } from "../../../../src/core/plan/plan-dispatch.ts";
+import { isPlanFromNewerBuild } from "../../../../src/core/plan/plan-graph.ts";
+import { verifyWrapNodes } from "../../../../src/core/plan/plan-revision.ts";
 import { createBarrier, type ScriptStep } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { TIMEOUTS_PATH } from "./journey-5-plan-verify-rejected.ts";
@@ -310,11 +314,11 @@ export async function runJourney6PlanMergePhase(world: HarnessWorld, session: Ag
 			gaps: result.gaps,
 			conflicts: result.conflicts,
 		},
-		"the merge's result names both members as succeeded, with no gap and no conflict",
+		"both members succeeded, but their separate checks leave the combined behavior unverified",
 	).toEqual({
 		kind: "merge",
 		members: MEMBERS.map((member) => [member.id, "succeeded"]),
-		gaps: [],
+		gaps: ["Multiple steps changed files. Check their combined behavior before claiming it verified."],
 		conflicts: [],
 	});
 	expect(
@@ -323,8 +327,28 @@ export async function runJourney6PlanMergePhase(world: HarnessWorld, session: Ag
 	).toEqual([
 		"h PLAN_UPDATE,JOIN_DONE,READ_REPORT",
 		"h PLAN_UPDATE,JOIN_DONE,READ_REPORT",
-		"h PLAN_UPDATE,PLAN_DONE,READ_REPORT",
+		"h PLAN_UPDATE,PLAN_DONE,READ_ALL",
 	]);
+	// Build a follow-on review from the actual landed attempts. The two pre-merge reviews above still need their lanes.
+	const snapshot = session.backgroundLanes.getTaskRuntimeSnapshot();
+	if (!snapshot || isPlanFromNewerBuild(plan.record)) throw new Error("Missing merge plan");
+	const version = plan.record.version + 1;
+	const wrapped = verifyWrapNodes(plan.record, MERGE, [], version);
+	if (!wrapped) throw new Error("Cannot add a review of the landed merge");
+	const record = { ...plan.record, ...wrapped, version };
+	const verify = record.nodes.find((node) => node.id === record.final)!;
+	const dispatch = buildPlanDispatch(snapshot, plan, record, verify, new Set(), {
+		reportOf: () => undefined,
+		conflictingFindings: [],
+		openFindings: [],
+	});
+	expect(dispatch.verification?.reviewedSubjectTasks?.map((subject) => subject.taskId)).toEqual(
+		MEMBERS.map((member) => plan.nodes[member.id]?.release?.taskId),
+	);
+	expect(workerRequestForDispatch(dispatch, undefined, HARNESS_PROJECT_CWD).authority).toMatchObject({
+		path: HARNESS_PROJECT_CWD,
+		readOnly: true,
+	});
 	trace.mark("root", "j6.plan-merge");
 }
 

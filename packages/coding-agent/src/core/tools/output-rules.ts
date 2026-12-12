@@ -9,8 +9,10 @@
  * (`output-rules.bundled.ts`), the user file (`<agent dir>/output-filters.json`) and the project
  * file (`.pi/output-filters.json` under the working directory).
  */
+
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isNonNullObject } from "../util/value-guards.ts";
 import type { CommandFamilyClassification } from "./command-family.ts";
 import type { OutputReducer, OutputReductionRequest } from "./output-reduction.ts";
 
@@ -78,10 +80,10 @@ function assertStringArray(rule: string, field: string, value: unknown): string[
 }
 
 export function compileOutputRule(definition: unknown, source: string): CompiledOutputRule {
-	if (typeof definition !== "object" || definition === null) {
+	if (!isNonNullObject(definition)) {
 		throw new Error(`${source}: every rule must be an object`);
 	}
-	const rule = definition as Record<string, unknown>;
+	const rule = definition;
 	if (typeof rule.name !== "string" || rule.name.trim().length === 0) {
 		throw new Error(`${source}: every rule needs a non-empty "name"`);
 	}
@@ -95,11 +97,7 @@ export function compileOutputRule(definition: unknown, source: string): Compiled
 		replaceRaw !== undefined &&
 		(!Array.isArray(replaceRaw) ||
 			replaceRaw.some(
-				(entry) =>
-					typeof entry !== "object" ||
-					entry === null ||
-					typeof (entry as Record<string, unknown>).pattern !== "string" ||
-					typeof (entry as Record<string, unknown>).with !== "string",
+				(entry) => !isNonNullObject(entry) || typeof entry.pattern !== "string" || typeof entry.with !== "string",
 			))
 	) {
 		throw new Error(`output rule "${name}": "replace" must be an array of { pattern, with } strings`);
@@ -118,11 +116,7 @@ export function compileOutputRule(definition: unknown, source: string): Compiled
 		tests !== undefined &&
 		(!Array.isArray(tests) ||
 			tests.some(
-				(entry) =>
-					typeof entry !== "object" ||
-					entry === null ||
-					typeof (entry as Record<string, unknown>).input !== "string" ||
-					typeof (entry as Record<string, unknown>).expected !== "string",
+				(entry) => !isNonNullObject(entry) || typeof entry.input !== "string" || typeof entry.expected !== "string",
 			))
 	) {
 		throw new Error(`output rule "${name}": "tests" must be an array of { input, expected } strings`);

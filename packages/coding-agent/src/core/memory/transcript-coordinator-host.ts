@@ -10,12 +10,7 @@
 import type { BatchAccount, CauseSlots } from "./transcript-batch-account.ts";
 import type { TranscriptFrontierGap, TranscriptFrontierSelection } from "./transcript-frontier.ts";
 import type { HoldLedger } from "./transcript-hold-ledger.ts";
-import type {
-	DependencyVerdict,
-	JobOutcome,
-	PublishedRevocation,
-	SourceReadFailure,
-} from "./transcript-job-outcome.ts";
+import type { JobOutcome, PublishedRevocation, SourceReadFailure } from "./transcript-job-outcome.ts";
 import type {
 	TranscriptCoverage,
 	TranscriptIndexObservation,
@@ -30,6 +25,7 @@ import type {
 	TranscriptMemoryRevocationRecord,
 	TranscriptReadmissionWait,
 } from "./transcript-memory-status.ts";
+import type { DeferredStoreWork } from "./transcript-retry-backoff.ts";
 import type { TranscriptRunState } from "./transcript-run-lifecycle.ts";
 import type {
 	CoverageVerdict,
@@ -101,18 +97,7 @@ export interface CoordinatorHost {
 	readonly catalog: TranscriptSummaryCatalog;
 	certifyCursor(sessionId: string, runtime: SessionRuntime, epoch: number): Promise<void>;
 	readonly cursors: Map<string, TranscriptSummarySessionCursor>;
-	deferStoreWork(
-		cause: string,
-		work: {
-			discover?: boolean;
-			retention?: boolean;
-			anchors?: boolean;
-			sessions?: Iterable<string>;
-			frontiers?: Iterable<string>;
-			forgets?: Iterable<string>;
-		},
-		epoch: number,
-	): void;
+	deferStoreWork(cause: string, work: DeferredStoreWork, epoch: number): void;
 	readonly dormant: Map<string, TranscriptSummaryNode>;
 	dormantRetentionTime(node: TranscriptSummaryNode): number | undefined;
 	dropFrontiers(names: readonly string[]): void;
@@ -199,7 +184,6 @@ export interface CoordinatorHost {
 		signal: AbortSignal,
 		stamp: string | undefined,
 	): Promise<{ items: TranscriptCaptureText[] } | { outcome: JobOutcome }>;
-	readLiveDependency(node: TranscriptSummaryNode): Promise<DependencyVerdict>;
 	readmissionCandidates(): TranscriptSummaryNode[];
 	readmissionFailed(node: TranscriptSummaryNode): boolean;
 	readmissionRequest(
@@ -221,20 +205,12 @@ export interface CoordinatorHost {
 	restartDiscovery(sessionId: string, runtime: SessionRuntime, verified: VerifiedLineage | undefined): void;
 	resumeDeferredEnumeration(sessionId: string, epoch: number): void;
 	retentionCutoff(): number | undefined;
-	returnsClaim(job: TranscriptSummaryJob, paidCall: boolean): boolean;
 	reusableDormant(id: string, job: TranscriptSummaryJob): TranscriptSummaryNode | undefined;
 	revokeDeadCoverage(sessionId: string, epoch: number, stamp: string | undefined): Promise<CoverageVerdict>;
 	readonly sessions: SessionRuntimes;
 	readonly run: TranscriptRunState;
 	sessionsOf(nodeIds: readonly string[]): Set<string>;
 	sessionTimestamp(sessionId: string): Promise<string | null | undefined>;
-	settleAborted(token: TranscriptSummaryClaimToken, epoch: number): void;
-	settleFailure(
-		job: TranscriptSummaryJob,
-		outcome: Extract<JobOutcome, { kind: "stale" | "fail" }>,
-		now: number,
-		returnClaim?: boolean,
-	): void;
 	spanTime(span: TranscriptSourceSpan): number | undefined;
 	summarizeChecked(
 		job: TranscriptSummaryJob,

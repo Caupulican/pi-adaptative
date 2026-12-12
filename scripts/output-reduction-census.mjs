@@ -73,16 +73,14 @@ export function replayCorpus(manifestPath) {
 		const from = Buffer.byteLength(text, "utf-8");
 		const to = reduced ? reduced.details.outputBytes : from;
 		rows.push({ name: entry.name, family: entry.family, kind: reduced?.details.kind ?? "-", from, to });
-		bump(byFamily, entry.family, from, { replayFrom: from, replayTo: to, ...(reduced ? { reducedN: 1, reducedFrom: from, reducedTo: to } : {}) });
+		addCounts(byFamily, entry.family, { n: 1, bytes: from, replayFrom: from, replayTo: to, ...(reduced ? { reducedN: 1, reducedFrom: from, reducedTo: to } : {}) });
 	}
 	return { rows, byFamily };
 }
 
-function bump(map, key, bytes, extra = {}) {
+function addCounts(map, key, counts) {
 	const row = map.get(key) ?? { n: 0, bytes: 0, reducedN: 0, reducedFrom: 0, reducedTo: 0, replayFrom: 0, replayTo: 0 };
-	row.n += 1;
-	row.bytes += bytes;
-	for (const [field, value] of Object.entries(extra)) row[field] += value;
+	for (const field of Object.keys(counts)) row[field] += counts[field];
 	map.set(key, row);
 }
 
@@ -111,7 +109,7 @@ export function censusSession(entries, options = {}) {
 		const reducedExtra = reduction
 			? { reducedN: 1, reducedFrom: reduction.inputBytes ?? bytes, reducedTo: reduction.outputBytes ?? bytes }
 			: {};
-		bump(byTool, tool, bytes, reducedExtra);
+		addCounts(byTool, tool, { n: 1, bytes, ...reducedExtra });
 		if (tool !== "bash" && tool !== "python") continue;
 		const call = calls.get(message.toolCallId);
 		const command = typeof call?.args?.command === "string" ? call.args.command : undefined;
@@ -121,30 +119,23 @@ export function censusSession(entries, options = {}) {
 			const reduced = reduceToolOutput({ tool, command, text, exitCode: 0, level: "standard" }, replayOptions);
 			replayExtra = { replayFrom: bytes, replayTo: reduced ? reduced.details.outputBytes : bytes };
 		}
-		bump(byFamily, family, bytes, { ...reducedExtra, ...replayExtra });
+		addCounts(byFamily, family, { n: 1, bytes, ...reducedExtra, ...replayExtra });
 	}
 	return { totalBytes, byTool, byFamily };
-}
-
-function mergeInto(target, source) {
-	for (const [key, row] of source) {
-		const existing = target.get(key) ?? { n: 0, bytes: 0, reducedN: 0, reducedFrom: 0, reducedTo: 0, replayFrom: 0, replayTo: 0 };
-		for (const field of Object.keys(row)) existing[field] += row[field];
-		target.set(key, existing);
-	}
 }
 
 const fmtInt = (value) => String(value).replace(/\B(?=(\d{3})+(?!\d))/gu, ",");
 const pct = (part, total) => (total > 0 ? `${((100 * part) / total).toFixed(1)}%` : "-");
 
-function printTable(title, map, total, top, replay) {
+const largestFirst = (map) => [...map].sort((a, b) => b[1].bytes - a[1].bytes);
+
+function printTable(title, rows, total, top, replay) {
 	console.log(`\n## ${title}`);
 	const header = `${"family".padEnd(30)} ${"n".padStart(6)} ${"bytes".padStart(13)} ${"share".padStart(7)} ${"avg".padStart(8)} ${"reduced".padStart(8)} ${"saved".padStart(7)}${replay ? ` ${"replay saved".padStart(13)}` : ""}`;
 	console.log(header);
-	const rows = [...map.entries()].sort((a, b) => b[1].bytes - a[1].bytes).slice(0, top);
-	for (const [key, row] of rows) {
-		const saved = row.reducedFrom > 0 ? pct(row.reducedFrom - row.reducedTo, row.reducedFrom) : "-";
-		const replaySaved = row.replayFrom > 0 ? pct(row.replayFrom - row.replayTo, row.replayFrom) : "-";
+	for (const [key, row] of rows.slice(0, top)) {
+		const saved = pct(row.reducedFrom - row.reducedTo, row.reducedFrom);
+		const replaySaved = pct(row.replayFrom - row.replayTo, row.replayFrom);
 		console.log(
 			`${key.slice(0, 30).padEnd(30)} ${fmtInt(row.n).padStart(6)} ${fmtInt(row.bytes).padStart(13)} ${pct(row.bytes, total).padStart(7)} ${fmtInt(Math.round(row.bytes / Math.max(1, row.n))).padStart(8)} ${`${row.reducedN}/${row.n}`.padStart(8)} ${saved.padStart(7)}${replay ? ` ${replaySaved.padStart(13)}` : ""}`,
 		);
@@ -184,17 +175,17 @@ function main(argv) {
 			const result = censusSession(parseSessionEntries(file), { replay: options.replay });
 			sessions += 1;
 			totalBytes += result.totalBytes;
-			mergeInto(byTool, result.byTool);
-			mergeInto(byFamily, result.byFamily);
+			for (const [tool, counts] of result.byTool) addCounts(byTool, tool, counts);
+			for (const [family, counts] of result.byFamily) addCounts(byFamily, family, counts);
 		}
 	}
 	console.log(`sessions=${sessions} tool result bytes=${fmtInt(totalBytes)}`);
-	printTable("by tool", byTool, totalBytes, options.top, false);
+	printTable("by tool", largestFirst(byTool), totalBytes, options.top, false);
 	const bashBytes = [...byFamily.values()].reduce((sum, row) => sum + row.bytes, 0);
-	printTable("bash and python by command family", byFamily, bashBytes, options.top, options.replay);
-	const passthrough = [...byFamily.entries()]
+	const families = largestFirst(byFamily);
+	printTable("bash and python by command family", families, bashBytes, options.top, options.replay);
+	const passthrough = families
 		.filter(([, row]) => row.reducedN === 0 && (!options.replay || row.replayTo === row.replayFrom))
-		.sort((a, b) => b[1].bytes - a[1].bytes)
 		.slice(0, options.top);
 	console.log("\n## passthrough families (no reducer touched them; the missed savings, largest first)");
 	for (const [key, row] of passthrough) {

@@ -103,14 +103,18 @@ describe.each([false, true])("durable dispatch lifecycle, text protocol=%s", (te
 						});
 					},
 				});
+				const commitsByScope: string[] = [];
 				const lifecycle = new ForegroundLifecycleAdapter(agent, manager, {
-					commitSessionBuffer: () => new Map(),
-					commitSessionBufferPrefix: () => new Map(),
+					commitSessionBuffer: (scope) => {
+						commitsByScope.push(scope);
+						return new Map();
+					},
 				});
 				lifecycle.install();
 				const snapshot = agent.onProviderRequestSnapshot!;
 				agent.onProviderRequestSnapshot = async (context, signal) => {
 					await snapshot(context, signal);
+					expect(commitsByScope.at(-1)).toBe("prefix");
 					observedRequestId = context.requestId;
 					await Promise.resolve();
 					if (stage === "snapshot") current = false;

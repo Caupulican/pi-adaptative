@@ -9,9 +9,10 @@
 
 import { PROOF_STAKES_LEVEL_RANK, type ProofStakesLevel } from "../proof/stakes-levels.ts";
 import { oneLine, truncateWithEllipsis } from "../provider-tool-text.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 
 export const OWNER_DECISION_WHAT_MAX_CHARS = 160;
-/** The seen state holds at most this many keys; a waiting call past the cap is listed as new on every return. */
+/** The seen state retains at most this many previously shown keys, in queue order. */
 export const OWNER_DECISION_SEEN_MAX_KEYS = 256;
 
 export type OwnerDecisionSource =
@@ -145,10 +146,9 @@ export interface OwnerDecisionSeenState {
 
 /** The state a file holds, or undefined when it is not one this build wrote (another version, or malformed). */
 export function decodeOwnerDecisionSeen(raw: unknown): OwnerDecisionSeenState | undefined {
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-	if (Reflect.get(raw, "v") !== 1) return undefined;
-	const seen: unknown = Reflect.get(raw, "seen");
-	if (typeof seen !== "object" || seen === null || Array.isArray(seen)) return undefined;
+	if (!isRecordObject(raw) || raw.v !== 1) return undefined;
+	const seen = raw.seen;
+	if (!isRecordObject(seen)) return undefined;
 	const entries = Object.entries(seen);
 	if (entries.length > OWNER_DECISION_SEEN_MAX_KEYS) return undefined;
 	const record: Record<string, number> = {};
@@ -159,25 +159,22 @@ export function decodeOwnerDecisionSeen(raw: unknown): OwnerDecisionSeenState | 
 	return { v: 1, seen: record };
 }
 
-/**
- * The seen state after the owner was shown `queue` at `now`: a key already seen keeps its first-seen time, a new key takes
- * `now`, and the state holds only the keys still waiting (at most `OWNER_DECISION_SEEN_MAX_KEYS`, in queue order).
- * `newKeys` are the waiting keys the previous state did not hold. Pure: the caller writes the state only when a brief renders.
- */
+/** Keep still-waiting keys, recording first sight only for the prefix that fit in a committed brief. */
 export function advanceOwnerDecisionSeen(
 	previous: OwnerDecisionSeenState | undefined,
 	queue: readonly OwnerDecisionItem[],
+	shown: number,
 	now: number,
-): { readonly state: OwnerDecisionSeenState; readonly newKeys: ReadonlySet<string> } {
-	const before = new Map(Object.entries(previous?.seen ?? {}));
+): OwnerDecisionSeenState {
 	const seen: Record<string, number> = {};
-	const newKeys = new Set<string>();
-	for (const item of queue.slice(0, OWNER_DECISION_SEEN_MAX_KEYS)) {
-		const firstSeen = before.get(item.key);
-		if (firstSeen === undefined) newKeys.add(item.key);
+	let count = 0;
+	for (const [index, item] of queue.entries()) {
+		const firstSeen = previous?.seen[item.key];
+		if (firstSeen === undefined && index >= shown) continue;
 		seen[item.key] = firstSeen ?? now;
+		if (++count === OWNER_DECISION_SEEN_MAX_KEYS) break;
 	}
-	return { state: { v: 1, seen }, newKeys };
+	return { v: 1, seen };
 }
 
 interface PlannedHold {

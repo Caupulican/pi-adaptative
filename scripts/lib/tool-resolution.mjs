@@ -7,8 +7,8 @@ import { existsSync } from "node:fs";
 import { createRequire, isBuiltin, registerHooks } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { repoRoot } from "./cli-flags.mjs";
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const requireFromScript = createRequire(import.meta.url);
 let cachedMainCheckoutRoot;
 let requireFromMainCheckout;

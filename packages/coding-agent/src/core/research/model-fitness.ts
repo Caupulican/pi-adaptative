@@ -9,7 +9,7 @@ import {
 	TOOL_CALL_PROBE_SYSTEM_PROMPT,
 } from "../provider-prompt-contracts.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNullObject, isPlainRecord, isRecordObject } from "../util/value-guards.ts";
 import { MAX_FITNESS_DIAGNOSTIC_CHARS, MAX_FITNESS_DIAGNOSTICS } from "./fitness-diagnostic-contract.ts";
 import { runResearch } from "./research-runner.ts";
 
@@ -201,9 +201,7 @@ const DIGEST_PROBE_TASKS: readonly { chunk: string; nonce: string }[] = [
 ];
 
 function parseDigest(text: string, nonce: string): boolean {
-	const parsed = parseModelOutputJsonObject(text);
-	if (!parsed) return false;
-	const digest = (parsed as { digest?: unknown }).digest;
+	const digest = parseModelOutputJsonObject(text)?.digest;
 	if (typeof digest !== "string") return false;
 	const trimmed = digest.trim();
 	// Bounded and faithful: short enough to be a stub annotation, still carrying the nonce fact.
@@ -219,26 +217,19 @@ const TOOL_CALL_PROBE_TASKS: readonly string[] = [
 function parseSearchPlan(text: string): boolean {
 	const parsed = parseModelOutputJsonObject(text);
 	if (!parsed) return false;
-	const queries = (parsed as { queries?: unknown }).queries;
+	const queries = parsed.queries;
 	if (!Array.isArray(queries) || queries.length === 0 || queries.length > 8) return false;
 	return queries.every(
-		(query) =>
-			query &&
-			typeof query === "object" &&
-			typeof (query as { pattern?: unknown }).pattern === "string" &&
-			(query as { pattern: string }).pattern.trim().length > 0,
+		(query) => isNonNullObject(query) && typeof query.pattern === "string" && query.pattern.trim().length > 0,
 	);
 }
 
 function parseToolCall(text: string): boolean {
 	const parsed = parseModelOutputJsonObject(text);
-	if (!parsed) return false;
-	const record = parsed as { tool?: unknown; arguments?: unknown };
-	if (record.tool !== "grep") return false;
-	const args = record.arguments;
-	if (!args || typeof args !== "object" || Array.isArray(args)) return false;
-	const pattern = (args as { pattern?: unknown }).pattern;
-	const path = (args as { path?: unknown }).path;
+	if (parsed?.tool !== "grep") return false;
+	const args = parsed.arguments;
+	if (!isRecordObject(args)) return false;
+	const { pattern, path } = args;
 	return (
 		typeof pattern === "string" && pattern.trim().length > 0 && typeof path === "string" && path.trim().length > 0
 	);

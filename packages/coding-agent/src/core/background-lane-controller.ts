@@ -24,7 +24,7 @@ import type {
 	ResearchLaneRunOutcome,
 	WorkerDelegationRunOutcome,
 } from "./agent-session-contracts.ts";
-import { isLaneTerminalStatus, type LaneRecord, LaneTracker } from "./autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, isLaneTerminalStatus, type LaneRecord, LaneTracker } from "./autonomy/lane-tracker.ts";
 import { getLatestLaneRecordSnapshots } from "./autonomy/session-lane-record.ts";
 import {
 	type AutonomyStatusSources,
@@ -118,7 +118,7 @@ import { WorkerNotificationCoordinator } from "./delegation/worker-notification-
 import { workerCeilingOf } from "./delegation/worker-parent-ceiling.ts";
 import { accessExistingWorkerStore, WorkerReceiptDelivery } from "./delegation/worker-receipt-delivery.ts";
 import { captureWorkerReceiptOrigin } from "./delegation/worker-receipt-origin.ts";
-import { WorkerTerminalReport } from "./delegation/worker-terminal-report.ts";
+import { WorkerTerminalReport, type WorkerTerminalReportInput } from "./delegation/worker-terminal-report.ts";
 import { WorkerUsageReceiptDelivery } from "./delegation/worker-usage-receipt-delivery.ts";
 import type { HostEventConnectionView } from "./events/host-event-contract.ts";
 import type {
@@ -139,18 +139,15 @@ import type { GoalState } from "./goals/goal-state.ts";
 import { blockedKnowledgeHandoff, type HandoffKnowledgePort } from "./memory/knowledge-projection.ts";
 import { resolveCliModel } from "./model-resolver.ts";
 import type { StoredFitnessReport } from "./models/fitness-store.ts";
-import { IndependentObserverSet } from "./observer-dispatch.ts";
+import { IndependentObserverSet, notifyActivity } from "./observer-dispatch.ts";
 import { subscribeWorkerRouteStarts } from "./operator-projection/worker-route-starts.ts";
+import { workerIdForAttempt } from "./orchestration/attempt-agent-identity.ts";
 import type { OrchestrationDelegationLimits, WorkerResultContract } from "./orchestration/contracts.ts";
-import { OrchestrationEventStore } from "./orchestration/event-store.ts";
+import type { OrchestrationEventStore } from "./orchestration/event-store.ts";
 import { OrchestrationRetentionController } from "./orchestration/retention-controller.ts";
 import type { RetentionPassDeps } from "./orchestration/retention-pass.ts";
 import { isMeteredSpend } from "./orchestration/risk-budget.ts";
-import type {
-	TaskProfileCreateInput,
-	TaskProfileCreateResult,
-	TaskProfileInspection,
-} from "./orchestration/task-profile-writer.ts";
+import type { TaskProfileCreateInput } from "./orchestration/task-profile-writer.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime.ts";
 import { readTaskRuntimeProjection } from "./orchestration/task-runtime-reader.ts";
 import { isOrchestrationThinkingLevel } from "./orchestration/thinking-level-guard.ts";
@@ -170,7 +167,6 @@ import {
 import { observeReviewGauge } from "./proof/review-gauge.ts";
 import type { PlacedLateCharge, PlacedLateReceipt } from "./remote/abandoned-placements.ts";
 import { RemoteHubController } from "./remote/hub-controller.ts";
-import { finishedPlacedJobReferences } from "./remote/job-store.ts";
 import { PlacedJobTerminalAcks } from "./remote/placed-job-terminal-acks.ts";
 import { RemoteJobs } from "./remote/remote-jobs.ts";
 import { placedRoutineJobScope } from "./remote/routine-job-origin.ts";
@@ -195,17 +191,14 @@ import type { WaitStatusEvent } from "./util/wait.ts";
 import { GithubWatchLink } from "./watches/github-watch-poller.ts";
 import type { WorktreeSyncEngineDeps } from "./worktree-sync/git-engine.ts";
 import { WorktreeLaneLifecycle } from "./worktree-sync/lane-lifecycle.ts";
-import { buildWorktreeSyncEngineDeps } from "./worktree-sync/runtime.ts";
 
 export type { SessionChannelsView } from "./channels/session-channels.ts";
 export { clampLaneMaxUsd } from "./research/lane-model-resolver.ts";
 
 export class BackgroundLaneController implements WorkerAgentControlPort {
-	/** Live lane registry — the real source for AutonomyStatusSnapshot.activeLaneCount. */
-	private readonly _laneTracker = new LaneTracker({ onChange: () => this._laneRecordsChanged() });
 	/** The session's registered channel providers, their admission and reply routing. */
 	readonly channels: SessionChannels;
-	private readonly _laneRecordListeners = new Set<(records: readonly LaneRecord[]) => void>();
+	private readonly _laneRecordListeners = new IndependentObserverSet<(records: readonly LaneRecord[]) => void>();
 	private _laneRecordsNotifyQueued = false;
 	/** The bot roster, projected once and dropped by every input change; and the bots that run as sessions of their own. */
 	private readonly _botRoster: BotRoster;
@@ -248,8 +241,6 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	/** One durable lifecycle shared by every worker execution adapter. */
 	private _workerLifecycle: WorkerLifecycle | undefined;
 	private _workerBackgroundReady = false;
-	/** The lifecycle's durable event store: every attempt transition commits through it. */
-	private _orchestrationStore: OrchestrationEventStore | undefined;
 	/** The store and lifecycle as the session opens them, before (or without) the worker composition. */
 	private readonly _orchestrationCore = new SessionOrchestrationCoreCache(() => ({
 		orchestrationHome: this.deps.getOrchestrationHome(),
@@ -277,6 +268,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	private readonly _routineAssembly: RoutineRuntimeAssembly;
 	private readonly _terminalReports: WorkerTerminalReport;
 
+	private readonly _warn = (message: string) => this._safeWarn(message);
 	/** Emit a warning without ever throwing from disposal persistence or test doubles. */
 	private _safeWarn(message: string, scope?: "root" | "all"): void {
 		try {
@@ -288,11 +280,11 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 
 	constructor(deps: BackgroundLaneControllerDeps) {
 		this.deps = deps;
-		this.channels = createLaneSessionChannels(deps, (message) => this._safeWarn(message), this);
+		this.channels = createLaneSessionChannels(deps, this._warn, this);
 		this._botHost = attachBotSessions(deps, {
 			store: () => this.getBotTeamStore(),
 			warn: (message) => this._safeWarn(message, "all"),
-			workerController: () => this._getWorkerController(),
+			workerController: this._getWorkerController,
 			allowance: () => deps.subscriptionAllowance,
 			botsLetGo: (detaching) => this._daemonKeeper.botsLetGo(detaching),
 		});
@@ -339,13 +331,13 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			listWorkerAgents: () => this.listWorkerAgents(),
 			interruptWorkerAgent: (agentId, scope, options) => this.interruptWorkerAgent(agentId, scope, options),
 			retireWorkerAgent: (agentId, scope, options) => this.retireWorkerAgent(agentId, scope, options),
-			assertBotDispatchIdle: (agentId) => this.assertBotDispatchIdle(agentId),
+			assertBotDispatchIdle: (agentId) => this._botDispatch.assertBotDispatchIdle(agentId),
 			resolveModelSpec: (rawModel) => this.resolveModelSpec(rawModel),
 			getLeaders: () => this.getLeaders(),
 			workerMail: () => this._rootBots.workerMail,
 			leaderDelegations: () => this.leaderDelegations(),
 			workerLifecycle: () => this._getWorkerLifecycle(),
-			workerController: () => this._getWorkerController(),
+			workerController: this._getWorkerController,
 		});
 		this._rootBots = new RootBots(deps, {
 			send: (agentId, message, options) => this.sendOperatorMessageToBot(agentId, message, options),
@@ -361,15 +353,14 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			snapshot: () => this._getWorkerLifecycle().getTaskRuntimeSnapshot(),
 		});
 		this._attemptWaits = new WorkerAttemptWaits(deps, {
-			workerController: () => this._getWorkerController(),
-			loadedWorkerLifecycle: () => this._workerLifecycle,
-			loadedOrchestrationStore: () => this._orchestrationStore,
+			workerController: this._getWorkerController,
+			loadedCore: () => (this._workerLifecycle ? this._orchestrationCore.peek() : undefined),
 			observeWorkerAttemptTerminals: (attemptIds) => this.observeWorkerAttemptTerminals(attemptIds),
 			observeWorkerTerminalRecords: (records) => this.observeWorkerTerminalRecords(records),
-			warn: (message) => this._safeWarn(message),
+			warn: this._warn,
 		});
 		this._routineAssembly = new RoutineRuntimeAssembly(deps, {
-			workerController: () => this._getWorkerController(),
+			workerController: this._getWorkerController,
 			workerLifecycle: () => this._getWorkerLifecycle(),
 			parentWriteHolds: () => this._parentWriteHolds,
 			landRecordedParentWrites: (lifecycle) => this._landRecordedParentWrites(lifecycle),
@@ -382,7 +373,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				this.sendOperatorMessageToBot(agentId, message, options),
 			sendOperatorMessageToTeam: (...send) => this._botDispatch.sendOperatorMessageToTeam(...send),
 			resolveLaneModel: (configuredPattern) => this.resolveLaneModel(configuredPattern),
-			warn: (message) => this._safeWarn(message),
+			warn: this._warn,
 		});
 		this._daemonKeeper = new BotDaemonKeeper({
 			builtStore: () => this._botTeamStore,
@@ -396,7 +387,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			ownsHostDuties: () => deps.standing.ownsHostDuties,
 			awayService: () => this.getAwayService(),
 			botsOwed: (goalsContinue) => this._botHost.host.botsOwed(goalsContinue),
-			warn: (message) => this._safeWarn(message),
+			warn: this._warn,
 		});
 		this._routines = new SessionRoutines({
 			scope: () => deps.routineScope(),
@@ -432,7 +423,8 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			isGoalToolActive: deps.isGoalToolActive,
 			getSettingsManager: deps.getSettingsManager,
 			getGoalRuntimeSnapshot: deps.getGoalRuntimeSnapshot,
-			hasInFlightLaneForGoal: (goalId) => this._hasInFlightLaneForGoal(goalId),
+			hasInFlightLaneForGoal: (goalId) =>
+				this.getLaneRecords().some((record) => record.goalId === goalId && isActiveLaneStatus(record.status)),
 			continueGoalLoop: deps.continueGoalLoop,
 			isForegroundBusy: deps.isForegroundBusy,
 			hasActiveSelfCompaction: deps.hasActiveSelfCompaction,
@@ -490,7 +482,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			getSessionManager: () => this.deps.getSessionManager(),
 			saveWorkerClaimSnapshot: (claim, request, options) =>
 				this.deps.saveWorkerClaimSnapshot(claim, request, options),
-			warn: (message) => this._safeWarn(message),
+			warn: this._warn,
 		};
 		const { notifyParentSession, reportWorkerTerminal } = this.deps;
 		if (notifyParentSession) deps.notifyParentSession = notifyParentSession;
@@ -508,7 +500,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return importRecordedParentWrites(
 			lifecycle.ledger.runtime,
 			this._getTranscriptWrites().importParentWrite,
-			(message) => this._safeWarn(message),
+			this._warn,
 		);
 	}
 
@@ -535,7 +527,9 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._controllableWorkers().getAgentControl();
 	}
 
-	private _getWorkerController(): WorkerDelegationController {
+	private readonly workerFleet = () => this._getWorkerController().getFleet();
+
+	private readonly _getWorkerController = (): WorkerDelegationController => {
 		if (this._workers) return this._workers;
 		this._workers = new WorkerDelegationController(
 			{
@@ -556,7 +550,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		);
 		this._remoteHub?.jobs?.attachFleet(this._workers.getFleet());
 		return this._workers;
-	}
+	};
 
 	/** Worktree lane deps for this session; `gated` applies the sync gate to the engine deps (the managed-lane lifecycle). */
 	private _worktreeLaneHostDeps(gated = false) {
@@ -565,21 +559,14 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			isolateByDefault: () => this.deps.getSettingsManager().getWorktreeSyncSettings().enabled,
 			notifyParent: (text: string, origin?: ParentWriteOrigin) =>
 				this.deps.notifyParentSession?.("worktree-sync-notice", text, origin),
-			warn: (message: string) => this._safeWarn(message),
+			warn: this._warn,
 		};
 	}
 
 	/** Engine deps rooted at `cwd` (the session's directory when omitted); undefined when sync is disabled and `gated`. */
 	private _worktreeEngineDeps(cwd?: string, gated = true): WorktreeSyncEngineDeps | undefined {
 		if (gated && !this.deps.getSettingsManager().getWorktreeSyncSettings().enabled) return undefined;
-		return buildWorktreeSyncEngineDeps({
-			cwd: cwd ?? this.deps.getCwd(),
-			agentDir: this.deps.getAgentDir(),
-			settingsManager: this.deps.getSettingsManager(),
-			sessionId: this.deps.getSessionId(),
-			integrationBranch: () => this.deps.localCommitBranch?.() || undefined,
-			ports: this.deps.getWorktreeSyncEnginePorts(),
-		});
+		return this.deps.getWorktreeSyncEngineDeps(cwd ?? this.deps.getCwd());
 	}
 
 	private _getWorkerLifecycle(): WorkerLifecycle {
@@ -587,9 +574,11 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		const parentSessionId = this.deps.getSessionId();
 		const { store, lifecycle } = this._orchestrationCore.get();
 		this._workerLifecycle = lifecycle;
-		this._orchestrationStore = store;
-		this._unsubscribeLaneRecordStore = subscribeWorkerRouteStarts(store, lifecycle, this.deps, () =>
-			this._laneRecordsChanged(),
+		this._unsubscribeLaneRecordStore = subscribeWorkerRouteStarts(
+			store,
+			lifecycle,
+			this.deps,
+			this._laneRecordsChanged,
 		);
 		// Readiness can change without a ledger commit (an identical re-seal in a new process), so observers follow both.
 		this._unsubscribeHostEventState = lifecycle.ledger.runtime.hostEvents.subscribe(() => {
@@ -602,14 +591,14 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			deliver: (usage, options) =>
 				deliverSpawnedUsageReceipt(this.deps.getSessionManager(), this.deps, usage, options),
 			isDisposed: () => Boolean(this.deps.isDisposed?.()),
-			warn: (message) => this._safeWarn(message),
+			warn: this._warn,
 		});
 		this._workerReceipts = new WorkerReceiptDelivery({
 			runtime: lifecycle.ledger.runtime,
 			getSessionManager: () => this.deps.getSessionManager(),
 			subscribe: (listener) => store.subscribe(listener),
 			isDisposed: () => Boolean(this.deps.isDisposed()),
-			warn: (message) => this._safeWarn(message),
+			warn: this._warn,
 		});
 		this._parentWriteHolds = this._importParentWrites(lifecycle);
 		// A delegation's leader turns are its own input: the claim must stand before the outbox replays, and the controller
@@ -653,6 +642,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		this._workerNotifications = new WorkerNotificationCoordinator({
 			timers: this.deps.getTimers().port("worker-notification"),
 			isReady: () => this._workerBackgroundReady,
+			onActivityChanged: this.deps.onBackgroundActivity,
 			getWorkerRecords: () => this._workerLifecycle?.getAllRecords() ?? [],
 			ensureDurableNotification: (record) => this._ensureDurableNotification(record),
 			emitStatus: (status) => {
@@ -679,7 +669,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				return this._routines.notificationOwner(record);
 			},
 			notify: (records) => this.deps.notifyWorkerTerminalHandoff(records),
-			warn: (message) => this._safeWarn(message),
+			warn: this._warn,
 			markDurableDelivered: (ids) => this._workerLifecycle?.markNotificationsDelivered(ids),
 		});
 		return this._workerNotifications;
@@ -695,8 +685,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 
 	/** Display the exact generation's native agent, or retain the lane label when no native identity exists. */
 	workerAgentIdForRecord(record: Pick<LaneRecord, "laneId" | "attemptId">): string {
-		const attempt = this.nativeWorkerForRecord(record)?.attempt;
-		return attempt?.agentId ?? attempt?.dispatch.logicalLaneId ?? record.laneId;
+		return workerIdForAttempt(this.nativeWorkerForRecord(record)?.attempt) ?? record.laneId;
 	}
 
 	/**
@@ -741,7 +730,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			this.deps,
 			this._getWorkerLifecycle(),
 			(record, notificationId) => this._getWorkerNotificationCoordinator().recordTerminal(record, notificationId),
-			(message) => this._safeWarn(message),
+			this._warn,
 			(attemptId, ownerEpoch) =>
 				this._getWorkerNotificationCoordinator().noteAttemptOwnerEpoch(attemptId, ownerEpoch),
 			new WorktreeLaneLifecycle(this._worktreeLaneHostDeps(true)),
@@ -750,35 +739,31 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	}
 
 	private _hydrateManagedLanes(): void {
-		if (this._managedLanes) {
-			this._managedLanes.ensureHydrated();
-			return;
+		if (!this._managedLanes) {
+			const session = this.deps.getSessionManager();
+			const leafId = session.getLeafId?.();
+			if (leafId !== undefined && this._managedLaneAbsenceLeafId === leafId) return;
+			const persisted = getLatestLaneRecordSnapshots(getActiveSessionBranchEntries(session));
+			if (!persisted.some((record) => record.type === "managed-worker" && isActiveLaneStatus(record.status))) {
+				if (leafId !== undefined) this._managedLaneAbsenceLeafId = leafId;
+				return;
+			}
 		}
-		const session = this.deps.getSessionManager();
-		const leafId = typeof session.getLeafId === "function" ? session.getLeafId() : undefined;
-		if (leafId !== undefined && this._managedLaneAbsenceLeafId === leafId) return;
-		const hasPersistedActiveManagedLane = getLatestLaneRecordSnapshots(getActiveSessionBranchEntries(session)).some(
-			(record) => record.type === "managed-worker" && (record.status === "queued" || record.status === "running"),
-		);
-		if (hasPersistedActiveManagedLane) {
-			this._getManagedLaneController().ensureHydrated();
-			return;
-		}
-		if (leafId !== undefined) this._managedLaneAbsenceLeafId = leafId;
+		this._getManagedLaneController().ensureHydrated();
 	}
 
 	subscribeLaneRecords(listener: (records: readonly LaneRecord[]) => void): () => void {
-		this._laneRecordListeners.add(listener);
-		return () => void this._laneRecordListeners.delete(listener);
+		return this._laneRecordListeners.subscribe(listener);
 	}
 
 	private _cachedLaneRecords?: LaneRecord[];
 
-	private _laneRecordsChanged(): void {
+	private readonly _laneRecordsChanged = (): void => {
 		this._botRoster.invalidate();
 		this._managedLaneViews = undefined;
 		this._cachedLaneRecords = undefined;
 		this._leaderRows = undefined;
+		notifyActivity(this.deps.onBackgroundActivity, this._warn);
 		if (this._laneRecordListeners.size === 0 || this._laneRecordsNotifyQueued) return;
 		this._laneRecordsNotifyQueued = true;
 		queueMicrotask(() => {
@@ -791,34 +776,29 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				this._safeWarn(`Lane records could not be read: ${error instanceof Error ? error.message : String(error)}`);
 				return;
 			}
-			for (const listener of [...this._laneRecordListeners]) {
-				try {
-					listener(records);
-				} catch {
-					this._safeWarn("Lane record observer failed.");
-				}
-			}
+			this._laneRecordListeners.notify(
+				(listener) => listener(records),
+				() => this._safeWarn("Lane record observer failed."),
+			);
 		});
-	}
+	};
+	/** Live lane registry — the real source for AutonomyStatusSnapshot.activeLaneCount. */
+	private readonly _laneTracker = new LaneTracker({ onChange: this._laneRecordsChanged });
 
 	/** Live lane records tracked by this process (running and terminal). */
 	getLaneRecords(live = false): LaneRecord[] {
 		this._hydrateManagedLanes();
-		if (!live && this._cachedLaneRecords !== undefined) {
-			return this._cachedLaneRecords.map((r) => ({ ...r }));
+		if (live || !this._cachedLaneRecords) {
+			const workers =
+				this._workers ??
+				(this.deps.isDelegateToolActive?.() && this._hasWorkerState() ? this._getWorkerController() : undefined);
+			this._cachedLaneRecords = [
+				...this._laneTracker.getRecords(),
+				...(workers?.getRecords() ?? []),
+				...(this._workerLifecycle?.getManagedRecords() ?? []),
+			];
 		}
-		const workerRecords = this._workers
-			? this._workers.getRecords()
-			: this.deps.isDelegateToolActive?.() && this._hasWorkerState()
-				? this._getWorkerController().getRecords()
-				: [];
-		const records = [
-			...this._laneTracker.getRecords(),
-			...workerRecords,
-			...(this._workerLifecycle?.getManagedRecords() ?? []),
-		];
-		this._cachedLaneRecords = records;
-		return records.map((r) => ({ ...r }));
+		return this._cachedLaneRecords.map((r) => ({ ...r }));
 	}
 
 	/** Worker resources of the worker controller this session has already loaded. Never constructs one: undefined means none was loaded. */
@@ -826,8 +806,13 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._workers?.getResourceSnapshot();
 	}
 
+	/** Adaptive execution and worker delivery share a journal and its instance-local listeners. */
+	get taskRuntime() {
+		return this._orchestrationCore.get().lifecycle.ledger.runtime;
+	}
+
 	getTaskRuntimeSnapshot(): TaskRuntimeProjection | undefined {
-		return (this._workerLifecycle ?? this._orchestrationCore.peek()?.lifecycle)?.getTaskRuntimeSnapshot();
+		return this._orchestrationCore.peek()?.lifecycle.getTaskRuntimeSnapshot();
 	}
 
 	getHostEventSubjects() {
@@ -868,15 +853,16 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	openHostEventSession(signal: AbortSignal): HostEventSessionController {
 		const controller = openHostEventSessionBinding(
 			{
+				aggregateDay: this.aggregateDay,
 				deps: this.deps,
 				runtime: () => this._getWorkerLifecycle().ledger.runtime,
-				workerController: () => this._getWorkerController(),
+				workerController: this._getWorkerController,
 				rootDelivered: (delivery) => {
 					this._lastEventDelivery = delivery;
 				},
 				reportedByWatch: (event) => this._routines.current?.sessionWatches.claimCi(event) === true,
 				deliverParent: (input, options) => this.deps.deliverParentInput(input, options),
-				warn: (message) => this._safeWarn(message),
+				warn: this._warn,
 				retired: (retired) => this._hostEventSessions.delete(retired),
 			},
 			signal,
@@ -912,7 +898,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	synchronizeGoalState(goal: GoalState): void {
 		if (this._workers) this._workers.synchronizeGoalState(goal);
 		else {
-			const lifecycle = this._workerLifecycle ?? this._orchestrationCore.existing()?.lifecycle;
+			const lifecycle = this._orchestrationCore.existing()?.lifecycle;
 			const changed = lifecycle?.synchronizeGoalState(goal);
 			if (this._workerLifecycle && changed?.length) this._replayPendingTerminals(this._workerLifecycle, () => true);
 		}
@@ -927,16 +913,17 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._getManagedLaneController().resolve(callerLaneId);
 	}
 
-	/** Live count of active lanes — the real source for AutonomyStatusSnapshot.activeLaneCount. */
-	getActiveLaneCount(): number {
-		return this.getLaneRecords().filter((record) => record.status === "queued" || record.status === "running").length;
+	/** Poll only loaded work. Observing settlement must never start a worker or trigger recovery. */
+	get hasActivity(): boolean {
+		if (this._workerNotifications?.hasActivity) return true;
+		const active = (lane: LaneRecord) => isActiveLaneStatus(lane.status);
+		if (this._cachedLaneRecords && (this._workers || !this._workerLifecycle))
+			return this._cachedLaneRecords.some(active);
+		return this._laneTracker.getRecords().some(active) || !!this._workerLifecycle?.getAllRecords().some(active);
 	}
 
-	/** Belt-and-braces guard: whether ANY queued/running lane is tagged with this goalId. */
-	private _hasInFlightLaneForGoal(goalId: string): boolean {
-		return this.getLaneRecords().some(
-			(record) => record.goalId === goalId && (record.status === "queued" || record.status === "running"),
-		);
+	getActiveLaneCount(): number {
+		return this.getLaneRecords().filter((record) => isActiveLaneStatus(record.status)).length;
 	}
 
 	/** Delegate the out-of-process dispatch/terminal claim to its single lifecycle owner. */
@@ -977,7 +964,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		this._runTeardownStep("stop retention", () => this._retention?.clearTimer());
 		this._runTeardownStep("abort proactive review", () => this._proactivity.abort());
 		this._runTeardownStep("abort model-fitness lanes", () => this._fitness.abort());
-		cancelTrackedLanes(this._laneTracker, this.deps, (message) => this._safeWarn(message));
+		cancelTrackedLanes(this._laneTracker, this.deps, this._warn);
 		this._runTeardownStep("close the remote hub", () => void this._remoteHub?.stop());
 		this._runTeardownStep("release managed lanes", () => this._managedLanes?.release());
 		this._runTeardownStep("settle running-attempt waits", () => this._attemptWaits.settleAll());
@@ -1134,12 +1121,14 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._getWorkerController().getProfileCatalog();
 	}
 
-	inspectTaskProfileOptions(): TaskProfileInspection {
-		return this._getWorkerController().inspectTaskProfileOptions();
+	inspectTaskProfileOptions() {
+		return this._getWorkerController().getTaskProfileWriter().inspectTaskProfileOptions();
 	}
-
-	createTaskProfile(input: TaskProfileCreateInput): TaskProfileCreateResult {
-		return this._getWorkerController().createTaskProfile(input);
+	createTaskProfile(input: TaskProfileCreateInput) {
+		return this._getWorkerController().getTaskProfileWriter().createTaskProfile(input);
+	}
+	previewWorkerContract(request: WorkerDelegationRequest) {
+		return this._getWorkerController().previewWorkerContract(request);
 	}
 
 	/**
@@ -1290,11 +1279,10 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	/** The owner's `stop` (`stopSessionWorkers`): the plans and unended worker lanes it covers ended; what it left, by why. */
 	cancelOwnFleet(stop: Parameters<typeof stopSessionWorkers>[3]): WorkerStopOutcome {
 		if (!this._hasWorkerState()) return { remote: [], managed: [], failed: [], stopped: 0 };
-		const fleet = () => this._getWorkerController().getFleet();
 		return stopSessionWorkers(
 			this._getWorkerLifecycle().ledger.runtime,
 			this._planExecutor,
-			(attempt) => fleet().cancel({ kind: "lane", laneId: attempt.taskId }, stop.reasonCode).length > 0,
+			(attempt) => this.workerFleet().cancel({ kind: "lane", laneId: attempt.taskId }, stop.reasonCode).length > 0,
 			stop,
 		);
 	}
@@ -1399,7 +1387,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				!accessExistingWorkerStore(
 					() => this._orchestrationStoreDir(),
 					() => this._getWorkerLifecycle(),
-					(warning) => this._safeWarn(warning),
+					this._warn,
 				)
 			)
 				return;
@@ -1424,7 +1412,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 
 	getBotTeamStore(): PersistentBotTeamStore {
 		if (!this._botTeamStore) {
-			this._botTeamStore = new PersistentBotTeamStore(this.deps.getAgentDir(), (message) => this._safeWarn(message));
+			this._botTeamStore = new PersistentBotTeamStore(this.deps.getAgentDir(), this._warn);
 			this._botTeamStore.subscribe(() => {
 				this._botRoster.invalidate();
 				// A leader's row names it by its display name: a rename or a retirement changes the rows, not the delegation.
@@ -1501,6 +1489,9 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		};
 	}
 
+	private readonly aggregateDay = () =>
+		this.deps.aggregateUsageWindow(rollingDayWindow(this.deps.getTimers().port("proactivity").now()));
+
 	private _getActAhead(): ActAheadController {
 		this._actAhead ??= new ActAheadController({
 			getSessionManager: () => this.deps.getSessionManager(),
@@ -1530,11 +1521,10 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			engineDeps: (cwd) => this._worktreeEngineDeps(cwd),
 			cwd: () => this.deps.getCwd(),
 			sessionId: () => this.deps.getSessionId(),
-			aggregateDay: () =>
-				this.deps.aggregateUsageWindow(rollingDayWindow(this.deps.getTimers().port("proactivity").now())),
+			aggregateDay: this.aggregateDay,
 			evidence: () => this._ciFailureEvidence,
 			observeNotice: (kind, read) => this.deps.observeHarnessNotice?.(kind, read) ?? false,
-			warn: (message) => this._safeWarn(message),
+			warn: this._warn,
 			now: () => this.deps.getTimers().port("proactivity").now(),
 		});
 		return this._actAhead;
@@ -1569,7 +1559,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			clock: this.deps.getTimers().port("routines"),
 			autostart: () => this.deps.getSettingsManager().getRoutineAwayAutostart(),
 			observeNotice: (read) => this.deps.observeHarnessNotice?.("routine-away-service", read) ?? false,
-			warn: (message) => this._safeWarn(message),
+			warn: this._warn,
 		});
 		return this._awayService;
 	}
@@ -1622,8 +1612,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			holdsRoutines: this.deps.routineScope() !== undefined,
 			sessionManager: this.deps.getSessionManager(),
 			settings: this.deps.getSettingsManager(),
-			usageWindow: () =>
-				this.deps.aggregateUsageWindow(rollingDayWindow(this.deps.getTimers().port("proactivity").now())),
+			usageWindow: this.aggregateDay,
 			spendBilling: this.deps.getModelRegistry(),
 			routineStore: this._botTeamStore,
 			routines: this._routines,
@@ -1643,7 +1632,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			},
 			channelStates: () => this.channels.getStates(),
 			channelJournals: () => this.channels.readJournalSummaries(),
-			awayCharges: (away, nowMs) => readAwayCharges(this.deps.getAgentDir(), away, nowMs, (m) => this._safeWarn(m)),
+			awayCharges: (away, nowMs) => readAwayCharges(this.deps.getAgentDir(), away, nowMs, this._warn),
 			awayRunMetered: (definition) =>
 				awayRunMetered(definition.executionSnapshot?.savedIntent, this.deps.getModelRegistry()),
 			awayRunReserved: (dispatchKey) => awayMeteredRunReserved(this.deps.getAgentDir())(dispatchKey),
@@ -1810,8 +1799,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 					// The billing kind every dollar ceiling reads (`isMeteredSpend`), not the credential's OAuth form alone.
 					usesSubscription: (model) => !isMeteredSpend(model, this.deps.getModelRegistry()),
 					// A job another process ended is settled here too: each session holds its own worker terminals.
-					onJobsChanged: () =>
-						this.acknowledgePlacedJobTerminals(finishedPlacedJobReferences(this.deps.getAgentDir())),
+					onJobsChanged: () => this._placedJobAcks.acknowledge(),
 				},
 			});
 			this._remoteHub.subscribe(() => this._botRoster.invalidate());
@@ -1847,6 +1835,12 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		].filter((definition): definition is ToolDefinition => definition !== undefined);
 	}
 
+	private readonly orchestrationNow = () => this.deps.getTimers().port("orchestration").now();
+	private readonly hasDelivered = (deliveryId: string) =>
+		this.deps.getSessionManager().getParentInput(deliveryId) !== undefined;
+	private readonly closedObjectiveDays = () =>
+		this.deps.getSettingsManager().getOrchestrationRetentionSettings().closedObjectiveDays;
+
 	private _getPlanExecutor(): PlanExecutorPort | undefined {
 		if (!this.deps.standing.directsWorkers || this.deps.isDisposed()) return undefined;
 		this._getWorkerLifecycle();
@@ -1863,7 +1857,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			subscribeStore: (listener) => store.subscribe(listener),
 			fleet: () => {
 				if (RemoteJobs.directorLinked(this.deps, this._remoteHub?.jobs)) this.getRemoteHub().jobs?.start();
-				return this._getWorkerController().getFleet();
+				return this.workerFleet();
 			},
 			workerWrites: () => ({ ceiling: workerCeilingOf(this.deps.standing, this.deps), cwd: this.deps.getCwd() }),
 			engine: () => this.deps.systemOne.semanticDecisionEngine(),
@@ -1881,7 +1875,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 				)?.claim,
 			captureOrigin: () => captureWorkerReceiptOrigin(this.deps.getSessionManager()),
 			deliver: (delivery, signal) => this.deps.deliverParentInput(delivery, { signal }),
-			isDelivered: (deliveryId) => this.deps.getSessionManager().getParentInput(deliveryId) !== undefined,
+			isDelivered: this.hasDelivered,
 			acknowledge: (notificationIds) => lifecycle.markNotificationsDelivered(notificationIds),
 			retireWorker: (agentId) => void this.retireWorkerAgent(agentId),
 			planChanged: () => {
@@ -1926,31 +1920,9 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		if (this._leaders) return this._leaders.snapshot();
 		if (!this.deps.standing.managesBots) return [];
 		const snapshot =
-			this._workerLifecycle?.getTaskRuntimeSnapshot() ??
-			(this._hasWorkerState()
-				? readTaskRuntimeProjection(
-						new OrchestrationEventStore({
-							orchestrationHome: this.deps.getOrchestrationHome(),
-							sessionId: this.deps.getSessionId(),
-						}),
-					)
-				: undefined);
+			this.getTaskRuntimeSnapshot() ??
+			(this._hasWorkerState() ? readTaskRuntimeProjection(this._orchestrationCore.store) : undefined);
 		return snapshot ? readDelegations(snapshot) : [];
-	}
-
-	/**
-	 * A leader's fleet subtree is keyed on its runtime's agent id, the `parentAgentId` its children are admitted under. A
-	 * standing or orchestrator-appointed leader is top-level, so its share sits in the root subtree (`""`); a leader a leader
-	 * handed a goal to sits under that leader's share.
-	 */
-	private openLeaderSubtree(alias: string, parentAlias?: string): void {
-		this._getWorkerController()
-			.getFleet()
-			.openShare({
-				subtreeId: this.botBindings.runtime(alias),
-				parentSubtreeId: parentAlias === undefined ? "" : this.botBindings.runtime(parentAlias),
-				weight: 1,
-			});
 	}
 
 	/**
@@ -2013,17 +1985,23 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			acknowledge: (notificationIds) => this._getWorkerLifecycle().markNotificationsDelivered(notificationIds),
 			deliver: (input) => this.deps.deliverParentInput(input),
 			origin: () => captureWorkerReceiptOrigin(this.deps.getSessionManager()),
-			hasDelivered: (deliveryId) => this.deps.getSessionManager().getParentInput(deliveryId) !== undefined,
+			hasDelivered: this.hasDelivered,
 			hasAcceptedParentNotice: (key) => this._getWorkerController().getAgentControl().hasAcceptedControlReplay(key),
 			maxDepth: () => this.deps.getSettingsManager().getLeaderSettings().maxDepth,
 			isMeteredAttempt: (attempt) => this._workers?.attemptIsMetered(attempt) ?? true,
 			hasPendingDelegatedMessage: (objectiveId) => this.hasPendingDelegatedMessage(objectiveId),
-			openSubtree: (alias, parentAlias) => this.openLeaderSubtree(alias, parentAlias),
+			// Shares follow runtime IDs, the parentAgentId of admitted children. Top-level leaders share the root.
+			openSubtree: (alias, parentAlias) =>
+				this.workerFleet().openShare({
+					subtreeId: this.botBindings.runtime(alias),
+					parentSubtreeId: parentAlias === undefined ? "" : this.botBindings.runtime(parentAlias),
+					weight: 1,
+				}),
 			restartLeaderRuntimeIfLeaf: (alias) => this.restartLeaderRuntimeIfLeaf(alias),
 			closeSubtree: (alias, reasonCode) =>
-				this._getWorkerController().getFleet().closeShare(this.botBindings.runtime(alias), reasonCode),
+				this.workerFleet().closeShare(this.botBindings.runtime(alias), reasonCode),
 			reconcileDelegatedMessages: (objectiveId) => this.reconcileDelegatedMessages(objectiveId),
-			now: () => this.deps.getTimers().port("orchestration").now(),
+			now: this.orchestrationNow,
 			timers: this.deps.getTimers().port("leaders"),
 		});
 		this._leaders.subscribe(() => {
@@ -2040,30 +2018,25 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			directsWorkers: () => this.deps.standing.directsWorkers,
 			isForegroundBusy: () => this.deps.isForegroundBusy(),
 			hasWorkerState: () => this._hasWorkerState(),
-			closedObjectiveDays: () =>
-				this.deps.getSettingsManager().getOrchestrationRetentionSettings().closedObjectiveDays,
-			capacity: () =>
-				this._hasWorkerState()
-					? this._orchestrationCore.get().lifecycle.ledger.runtime.getProjectionCapacity()
-					: undefined,
+			closedObjectiveDays: this.closedObjectiveDays,
+			capacity: () => (this._hasWorkerState() ? this.taskRuntime.getProjectionCapacity() : undefined),
 			pass: () => this._retentionPassDeps(),
 			observeNotice: (read) => this.deps.observeHarnessNotice?.("orchestration-capacity", read),
-			warn: (message) => this._safeWarn(message),
+			warn: this._warn,
 		});
 		return this._retention;
 	}
 
 	private _retentionPassDeps(): Omit<RetentionPassDeps, "warn"> {
 		return {
-			runtime: () => this._orchestrationCore.get().lifecycle.ledger.runtime,
-			store: () => this._orchestrationCore.get().store,
+			runtime: () => this.taskRuntime,
+			store: () => this._orchestrationCore.store,
 			sessionId: this.deps.getSessionId(),
 			agentDir: this.deps.getAgentDir(),
 			orchestrationHome: this.deps.getOrchestrationHome(),
-			closedObjectiveDays: () =>
-				this.deps.getSettingsManager().getOrchestrationRetentionSettings().closedObjectiveDays,
-			now: () => this.deps.getTimers().port("orchestration").now(),
-			hasDelivered: (deliveryId) => this.deps.getSessionManager().getParentInput(deliveryId) !== undefined,
+			closedObjectiveDays: this.closedObjectiveDays,
+			now: this.orchestrationNow,
+			hasDelivered: this.hasDelivered,
 			currentGoalId: () => this.deps.getGoalStateSnapshot()?.goalId,
 		};
 	}
@@ -2097,10 +2070,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	}
 
 	subscribeOrchestrationStore(listener: () => void): () => void {
-		if (this._orchestrationStore) {
-			return this._orchestrationStore.subscribe(listener);
-		}
-		return this.subscribeLaneRecords(() => listener());
+		return this._orchestrationCore.store.subscribe(listener);
 	}
 
 	sendOperatorMessageToBot(
@@ -2111,25 +2081,11 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._botDispatch.sendOperatorMessageToBot(agentId, message, options);
 	}
 
-	private assertBotDispatchIdle(agentId: string): void {
-		this._botDispatch.assertBotDispatchIdle(agentId);
-	}
-
 	sendOperatorMessageToTeam(teamIdRaw: string, message: string): Promise<TeamOperatorMessageDispatchResult> {
 		return this._botDispatch.sendOperatorMessageToTeam(teamIdRaw, message);
 	}
 
-	persistWorkerTerminalReport(
-		name: string,
-		terminal: {
-			laneId: string;
-			attemptId?: string;
-			status: string;
-			completedAt?: string;
-			reasonCode?: string;
-			reasonDetail?: string;
-		},
-	): void {
+	persistWorkerTerminalReport(name: string, terminal: WorkerTerminalReportInput): void {
 		this._terminalReports.persist(name, terminal);
 	}
 }

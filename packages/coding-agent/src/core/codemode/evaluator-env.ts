@@ -2,6 +2,7 @@
  * Lexical scope frames, hoisting, binary operator semantics, and execution budget context for CodeMode VM.
  */
 
+import { hasProperties, isPromiseLike } from "../util/value-guards.ts";
 import type { BinaryOperator, Pattern, Statement } from "./ast.ts";
 import {
 	assertAllowedPropertyKey,
@@ -9,13 +10,13 @@ import {
 	createNullObject,
 	isVMClosure,
 	isVMHostFn,
+	promiseValue,
 	toPropertyKey,
 	VM_CLOSURE_BRAND,
 	VM_CLOSURE_CALL,
 	VM_CTOR_CLASS,
 	type VMClosure,
-} from "./builtins.ts";
-import { promiseValue } from "./builtins-methods.ts";
+} from "./builtins-methods.ts";
 import { CodeModeLimitError, CodeModeRuntimeError, CodeModeSecurityError, CodeModeSyntaxError } from "./limits.ts";
 import { scriptString } from "./native-bounds.ts";
 import { scriptScalar } from "./tool-result-value.ts";
@@ -63,14 +64,6 @@ export interface ExecContext extends BuiltinsBudget {
 	abortPromise: Promise<never>;
 	readonly signal: AbortSignal;
 	rejectAbort: (err: Error) => void;
-}
-
-export function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
-	return (
-		(typeof value === "object" || typeof value === "function") &&
-		value !== null &&
-		typeof (value as { then?: unknown }).then === "function"
-	);
 }
 
 export function chain<A, B>(value: MaybePromise<A>, fn: (a: A) => MaybePromise<B>): MaybePromise<B> {
@@ -169,25 +162,32 @@ export function writeIdentifier(env: Env, name: string, value: unknown): void {
 	b.value = value;
 }
 
-export function collectPatternNames(pattern: Pattern, out: string[]): void {
+/** Hoist each binding before initialization. Only classic for loops need the names for per-iteration copies. */
+export function declarePatternBindings(
+	pattern: Pattern,
+	env: Env,
+	kind: "let" | "const" | "var",
+	loopNames?: string[],
+): void {
 	switch (pattern.type) {
 		case "IdentifierPattern":
-			out.push(pattern.name);
+			declareBinding(env, pattern.name, kind, undefined, kind === "var");
+			loopNames?.push(pattern.name);
 			return;
 		case "AssignmentPattern":
-			collectPatternNames(pattern.left, out);
+			declarePatternBindings(pattern.left, env, kind, loopNames);
 			return;
 		case "RestElement":
-			collectPatternNames(pattern.argument, out);
+			declarePatternBindings(pattern.argument, env, kind, loopNames);
 			return;
 		case "ArrayPattern":
 			for (const el of pattern.elements) {
-				if (el) collectPatternNames(el, out);
+				if (el) declarePatternBindings(el, env, kind, loopNames);
 			}
 			return;
 		case "ObjectPattern":
-			for (const prop of pattern.properties) collectPatternNames(prop.value, out);
-			if (pattern.rest) collectPatternNames(pattern.rest, out);
+			for (const prop of pattern.properties) declarePatternBindings(prop.value, env, kind, loopNames);
+			if (pattern.rest) declarePatternBindings(pattern.rest, env, kind, loopNames);
 			return;
 		case "MemberPattern":
 			return;
@@ -199,11 +199,7 @@ export function hoistVarStatements(stmts: readonly Statement[], fnEnv: Env): voi
 		switch (stmt.type) {
 			case "VariableDeclaration":
 				if (stmt.kind === "var") {
-					for (const decl of stmt.declarations) {
-						const names: string[] = [];
-						collectPatternNames(decl.id, names);
-						for (const name of names) declareBinding(fnEnv, name, "var", undefined, true);
-					}
+					for (const decl of stmt.declarations) declarePatternBindings(decl.id, fnEnv, "var");
 				}
 				break;
 			case "BlockStatement":
@@ -279,14 +275,19 @@ export function appendSpread(iterable: unknown, out: unknown[], budget: Builtins
 	}
 }
 
-export function copyOwnSpread(src: unknown, out: Record<string, unknown>, budget: BuiltinsBudget): void {
+export function copyOwnSpread(
+	src: unknown,
+	out: Record<string, unknown>,
+	budget: BuiltinsBudget,
+	excluded?: ReadonlySet<string>,
+): void {
 	src = scriptScalar(src);
 	if (src === null || src === undefined || typeof src !== "object") return;
 	const keys = Object.keys(src);
-	budget.trackAlloc(keys.length);
+	budget.trackAlloc(keys.length + (excluded ? 1 : 0));
 	for (const key of keys) {
 		assertAllowedPropertyKey(key);
-		out[key] = (src as Record<string, unknown>)[key];
+		if (!excluded?.has(key)) out[key] = (src as Record<string, unknown>)[key];
 	}
 }
 
@@ -370,10 +371,10 @@ export function applyBinaryOp(op: BinaryOperator, left: unknown, right: unknown,
 		case "!==":
 			return left !== right;
 		case "in": {
-			if (right === null || (typeof right !== "object" && typeof right !== "function")) {
+			if (!hasProperties(right)) {
 				throw new CodeModeRuntimeError("Cannot use 'in' operator to search in non-object");
 			}
-			return toPropertyKey(left, ctx) in (right as object);
+			return toPropertyKey(left, ctx) in right;
 		}
 		case "instanceof": {
 			if (isVMHostFn(right)) {
@@ -385,15 +386,4 @@ export function applyBinaryOp(op: BinaryOperator, left: unknown, right: unknown,
 			throw new CodeModeRuntimeError("Right-hand side of 'instanceof' is not an object");
 		}
 	}
-}
-
-export function handleLoopSignal(
-	sig: StmtSignal,
-	activeLabel: string | null,
-	onContinue: () => MaybePromise<StmtSignal>,
-): MaybePromise<StmtSignal> {
-	if (sig.kind === "return") return sig;
-	if (sig.kind === "break") return sig.label === null || sig.label === activeLabel ? NORMAL : sig;
-	if (sig.kind === "continue" && sig.label !== null && sig.label !== activeLabel) return sig;
-	return onContinue();
 }

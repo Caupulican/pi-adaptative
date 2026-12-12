@@ -6,7 +6,7 @@
  * here is a fixed skeleton.
  */
 
-import type { LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
 import type { IdlePreparationView } from "../../../core/compaction-controller.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { ForegroundRouteSnapshot } from "../../../core/model-router-controller.ts";
@@ -412,7 +412,7 @@ export function buildDecisionGraphModel(input: DecisionGraphInput): DecisionGrap
 	};
 	// Active outranks settled; among equals the later timestamp wins.
 	const rankLane = (lane: LaneRecord): number => {
-		const active = lane.status === "running" || lane.status === "queued" ? 1 : 0;
+		const active = isActiveLaneStatus(lane.status) ? 1 : 0;
 		return active * Number.MAX_SAFE_INTEGER + (parseTime(lane.completedAt ?? lane.startedAt) ?? 0);
 	};
 	// One specialist reused by follow_up appears once: its active record, or else its most recent one.

@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { access, lstat, readFile, realpath, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve } from "node:path";
+import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 import { ensureToolWithDiagnostics } from "../../utils/tools-manager.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
 
@@ -40,7 +41,7 @@ export async function exposeHerdrOnPath(
 		try {
 			actual = await realpath(dir);
 			const scope = relative(homeDir, actual);
-			if (!scope || scope.startsWith("..") || isAbsolute(scope)) continue;
+			if (!scope || !isRelativeLabel(scope)) continue;
 			const info = await stat(actual);
 			if (
 				!info.isDirectory() ||

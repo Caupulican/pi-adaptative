@@ -6,7 +6,7 @@ import {
 	TUI_KEYBINDINGS,
 	KeybindingsManager as TuiKeybindingsManager,
 } from "@caupulican/pi-tui";
-import { existsSync, readFileSync } from "fs";
+import { readFileSync } from "fs";
 import { getAgentDir } from "../config.ts";
 import { isWslEnvironment } from "../utils/platform.ts";
 import { stripBom } from "../utils/text.ts";
@@ -426,9 +426,9 @@ function isLegacyKeybindingName(key: string): key is keyof typeof KEYBINDING_NAM
 	return key in KEYBINDING_NAME_MIGRATIONS;
 }
 
-function toKeybindingsConfig(value: unknown): KeybindingsConfig {
-	if (!isRecordObject(value)) return {};
-
+function loadUserBindings(path: string): KeybindingsConfig {
+	const value = readKeybindingsConfig(path)?.config;
+	if (!value) return {};
 	const config: KeybindingsConfig = {};
 	for (const [key, binding] of Object.entries(value)) {
 		if (typeof binding === "string") {
@@ -442,10 +442,14 @@ function toKeybindingsConfig(value: unknown): KeybindingsConfig {
 	return config;
 }
 
-export function migrateKeybindingsConfig(rawConfig: Record<string, unknown>): {
-	config: Record<string, unknown>;
-	migrated: boolean;
-} {
+export function readKeybindingsConfig(path: string) {
+	let rawConfig: unknown;
+	try {
+		rawConfig = JSON.parse(stripBom(readFileSync(path, "utf-8")));
+	} catch {
+		return undefined;
+	}
+	if (!isRecordObject(rawConfig)) return undefined;
 	const config: Record<string, unknown> = {};
 	let migrated = false;
 
@@ -453,10 +457,7 @@ export function migrateKeybindingsConfig(rawConfig: Record<string, unknown>): {
 		const nextKey = isLegacyKeybindingName(key) ? KEYBINDING_NAME_MIGRATIONS[key] : key;
 		if (nextKey !== key) {
 			migrated = true;
-		}
-		if (key !== nextKey && Object.hasOwn(rawConfig, nextKey)) {
-			migrated = true;
-			continue;
+			if (Object.hasOwn(rawConfig, nextKey)) continue;
 		}
 		config[nextKey] = value;
 	}
@@ -482,16 +483,6 @@ function orderKeybindingsConfig(config: Record<string, unknown>): Record<string,
 	return ordered;
 }
 
-function loadRawConfig(path: string): Record<string, unknown> | undefined {
-	if (!existsSync(path)) return undefined;
-	try {
-		const parsed = JSON.parse(stripBom(readFileSync(path, "utf-8"))) as unknown;
-		return isRecordObject(parsed) ? parsed : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 export class KeybindingsManager extends TuiKeybindingsManager {
 	private configPath: string | undefined;
 
@@ -502,23 +493,16 @@ export class KeybindingsManager extends TuiKeybindingsManager {
 
 	static create(agentDir: string = getAgentDir()): KeybindingsManager {
 		const configPath = configFile(agentDir, "keybindings.json");
-		const userBindings = KeybindingsManager.loadFromFile(configPath);
-		return new KeybindingsManager(userBindings, configPath);
+		return new KeybindingsManager(loadUserBindings(configPath), configPath);
 	}
 
 	reload(): void {
 		if (!this.configPath) return;
-		this.setUserBindings(KeybindingsManager.loadFromFile(this.configPath));
+		this.setUserBindings(loadUserBindings(this.configPath));
 	}
 
 	getEffectiveConfig(): KeybindingsConfig {
 		return this.getResolvedBindings();
-	}
-
-	private static loadFromFile(path: string): KeybindingsConfig {
-		const rawConfig = loadRawConfig(path);
-		if (!rawConfig) return {};
-		return toKeybindingsConfig(migrateKeybindingsConfig(rawConfig).config);
 	}
 }
 

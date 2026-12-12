@@ -62,34 +62,34 @@ export interface RuleDoubt {
 	readonly cause: "undecided" | "unavailable";
 }
 
-export interface RuleValidationResult {
+export interface RuleTransitionResult {
 	readonly passed: boolean;
 	/** Evaluator unavailability is diagnostic and cannot manufacture repair work. */
 	readonly advisory?: boolean;
-	/** Rules a mutation stands against unsettled: the change is kept and the receiving agent checks them. */
-	readonly doubts?: readonly RuleDoubt[];
 	/** An answered concern must be verified in the receiving lane before affected work continues. */
 	readonly verificationRequired?: boolean;
+	readonly violations: readonly { consequence: string; explanation: string }[];
+}
+
+export interface RuleValidationResult extends RuleTransitionResult {
+	/** Rules a mutation stands against unsettled: the change is kept and the receiving agent checks them. */
+	readonly doubts?: readonly RuleDoubt[];
 	readonly violations: readonly RuleViolation[];
 	readonly checkedRules: number;
 	readonly repairWork?: RuleRepairWork;
 	readonly summaryEvent?: string;
 }
 
-/** A candidate pauses affected work for verification; established violations require repair. */
-export function blocksRuleTransition(result: {
-	readonly passed: boolean;
-	readonly advisory?: boolean;
-	readonly verificationRequired?: boolean;
-	readonly violations: readonly { consequence: string }[];
-}): boolean {
+export function isBlockingViolation(violation: { consequence: string }): boolean {
+	return violation.consequence === "critical" || violation.consequence === "high";
+}
+
+/** A candidate pauses affected work for verification. Established violations require repair. */
+export function blocksRuleTransition(result: RuleTransitionResult): boolean {
 	return (
 		!result.passed &&
 		!result.advisory &&
-		(result.verificationRequired === true ||
-			result.violations.some(
-				(violation) => violation.consequence === "critical" || violation.consequence === "high",
-			))
+		(result.verificationRequired === true || result.violations.some(isBlockingViolation))
 	);
 }
 

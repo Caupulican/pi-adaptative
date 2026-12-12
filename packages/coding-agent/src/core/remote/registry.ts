@@ -6,13 +6,13 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { withHostFileWrite } from "../../utils/host-write-transition.ts";
 import { hostTransitionsFile } from "../agent-paths.ts";
-import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { restrictWindowsToCurrentUser } from "../util/windows-user-acl.ts";
 import {
@@ -128,11 +128,8 @@ function writeLinkFile(agentDir: string, name: string, value: unknown): void {
 }
 
 function writeSecretFileContent(path: string, content: string): void {
-	mkdirSync(dirname(path), { recursive: true });
 	protectLinkDir(dirname(path));
-	const temp = `${path}.${process.pid}.tmp`;
-	writeFileSync(temp, content, { mode: 0o600 });
-	renameSync(temp, path);
+	writeFileAtomicSync(path, content, { mode: 0o600 });
 	if (!WIN32) {
 		chmodSync(path, 0o600);
 		return;
@@ -146,13 +143,14 @@ function writeSecretFileContent(path: string, content: string): void {
 	}
 }
 
-/** Reads a link record; one that holds a secret narrows the directory on Windows first, one that does not (identity, settings) leaves it alone. */
-function readJson(path: string, holdsSecret = true): unknown {
-	if (!existsSync(path)) return undefined;
-	if (holdsSecret) protectLinkDir(dirname(path));
+/** Missing record lists start empty. Unreadable lists remain unknown. Never regenerate identity on I/O failure. */
+function readJson(path: string, kind: "records" | "identity" | "settings"): unknown {
+	if (kind === "records") protectLinkDir(dirname(path));
 	try {
 		return JSON.parse(readFileSync(path, "utf8"));
-	} catch {
+	} catch (error) {
+		if (isMissingFileError(error)) return kind === "records" ? [] : undefined;
+		if (kind === "identity" && !(error instanceof SyntaxError)) throw error;
 		return undefined;
 	}
 }
@@ -172,7 +170,7 @@ function boundedInteger(value: unknown, min: number, max: number, fallback: numb
 }
 
 export function loadLinkSettings(agentDir: string): LinkSettings {
-	const stored = readJson(join(dirOf(agentDir), "settings.json"), false);
+	const stored = readJson(join(dirOf(agentDir), "settings.json"), "settings");
 	const record = isPlainRecord(stored) ? stored : {};
 	const repos = Array.isArray(record.repos)
 		? record.repos
@@ -208,9 +206,8 @@ export function updateLinkPeerSettings(
 	change: LinkPeerSettings,
 ): LinkPeerSettings {
 	const path = join(dirOf(agentDir), "settings.json");
-	mkdirSync(dirOf(agentDir), { recursive: true });
 	return withFileLockSync(path, () => {
-		const stored = readJson(path, false);
+		const stored = readJson(path, "settings");
 		const record = isPlainRecord(stored) ? { ...stored } : {};
 		const peers = isPlainRecord(record.peers) ? { ...record.peers } : {};
 		const next = { ...(readPeerSettings(peers[machineId]) ?? {}), ...change };
@@ -232,45 +229,53 @@ function sanitizeName(raw: string): string {
 }
 
 function readIdentity(path: string): MachineIdentity | undefined {
-	const stored = readJson(path, false);
+	const stored = readJson(path, "identity");
 	return isPlainRecord(stored) && typeof stored.machineId === "string" && isMachineName(stored.name)
 		? { machineId: stored.machineId, name: stored.name }
 		: undefined;
 }
 
-/**
- * This install's identity: made on first use (a random id, the hostname as the name) and kept. The id is what every
- * link record is keyed by; two machines that share a hostname (a WSL instance and its Windows host) differ by it.
- * The first file is published by an exclusive link, so two sessions starting at once on a fresh agent directory
- * agree on one id instead of each keeping its own.
- */
-export function loadIdentity(agentDir: string): MachineIdentity {
+/** Recheck under the file lock so another launch's first published ID wins even during repair. */
+function resolveIdentity(agentDir: string, name?: string): MachineIdentity {
 	const path = join(dirOf(agentDir), "identity.json");
-	const stored = readIdentity(path);
-	if (stored) return stored;
-	const identity: MachineIdentity = { machineId: randomUUID(), name: sanitizeName(hostname()) };
-	mkdirSync(dirOf(agentDir), { recursive: true });
-	const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-	writeFileSync(temp, `${JSON.stringify(identity, null, 1)}\n`, { mode: 0o600 });
-	try {
-		if (existsSync(path)) renameSync(temp, path);
-		else linkSync(temp, path);
-	} catch (error) {
-		if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-		const winner = readIdentity(path);
-		if (winner) return winner;
-		renameSync(temp, path);
-	} finally {
-		rmSync(temp, { force: true });
+	if (name === undefined) {
+		const existing = readIdentity(path);
+		if (existing) return existing;
 	}
-	return readIdentity(path) ?? identity;
+	return withFileLockSync(path, () => {
+		const stored = readIdentity(path);
+		if (stored && (name === undefined || name === stored.name)) return stored;
+		const identity = { machineId: stored?.machineId ?? randomUUID(), name: name ?? sanitizeName(hostname()) };
+		writeLinkFile(agentDir, "identity.json", identity);
+		return identity;
+	});
+}
+
+export function loadIdentity(agentDir: string): MachineIdentity {
+	return resolveIdentity(agentDir);
 }
 
 export function renameIdentity(agentDir: string, name: string): MachineIdentity {
 	if (!isMachineName(name)) throw new Error("A machine name is lowercase letters, digits and dashes (up to 63).");
-	const identity = { ...loadIdentity(agentDir), name };
-	writeLinkFile(agentDir, "identity.json", identity);
-	return identity;
+	return resolveIdentity(agentDir, name);
+}
+
+/** A malformed row makes the entire registry unavailable to readers and writers. */
+function readLinkRecords<T>(
+	agentDir: string,
+	file: string,
+	parse: (entry: Record<string, unknown>, name: string, secret: string) => T | undefined,
+): T[] | undefined {
+	const stored = readJson(join(dirOf(agentDir), file), "records");
+	if (!Array.isArray(stored)) return undefined;
+	const records: T[] = [];
+	for (const entry of stored) {
+		if (!isPlainRecord(entry) || !isMachineName(entry.name) || typeof entry.secret !== "string") return undefined;
+		const record = parse(entry, entry.name, entry.secret);
+		if (!record) return undefined;
+		records.push(record);
+	}
+	return records;
 }
 
 /**
@@ -278,25 +283,8 @@ export function renameIdentity(agentDir: string, name: string): MachineIdentity 
  * result is undefined: a reader that acts on the records (a connection cut) must skip the change, not read it as empty.
  */
 export function readHubMachines(agentDir: string): HubMachineRecord[] | undefined {
-	const path = join(dirOf(agentDir), "machines.json");
-	if (!existsSync(path)) return [];
-	protectLinkDir(dirname(path));
-	let stored: unknown;
-	try {
-		stored = JSON.parse(readFileSync(path, "utf8"));
-	} catch {
-		return undefined;
-	}
-	if (!Array.isArray(stored)) return undefined;
-	const records: HubMachineRecord[] = [];
-	for (const entry of stored) {
-		if (
-			!isPlainRecord(entry) ||
-			!isMachineName(entry.name) ||
-			typeof entry.secret !== "string" ||
-			typeof entry.createdAt !== "string"
-		)
-			return undefined;
+	return readLinkRecords<HubMachineRecord>(agentDir, "machines.json", (entry, name, secret) => {
+		if (typeof entry.createdAt !== "string") return undefined;
 		let pairing: PendingPairing | undefined;
 		if (entry.pairing !== undefined) {
 			const value = entry.pairing;
@@ -309,17 +297,16 @@ export function readHubMachines(agentDir: string): HubMachineRecord[] | undefine
 				return undefined;
 			pairing = { salt: value.salt, expiresAt: value.expiresAt };
 		}
-		records.push({
-			name: entry.name,
-			secret: entry.secret,
+		return {
+			name,
+			secret,
 			createdAt: entry.createdAt,
 			...(entry.requireSealed === true ? { requireSealed: true } : {}),
 			...(pairing ? { pairing } : {}),
 			...(typeof entry.machineId === "string" ? { machineId: entry.machineId } : {}),
 			...(entry.revoked === true ? { revoked: true } : {}),
-		});
-	}
-	return records;
+		};
+	});
 }
 
 /** The hub's machine records; an unreadable file reads as none (see `readHubMachines` for the case that must be told apart). */
@@ -334,9 +321,7 @@ function changeLinkRecords<T, R>(
 	read: (dir: string) => R[] | undefined,
 	change: (records: R[]) => { records?: R[]; result: T },
 ): T {
-	const dir = dirOf(agentDir);
-	mkdirSync(dir, { recursive: true });
-	return withFileLockSync(join(dir, file), () => {
+	return withFileLockSync(join(dirOf(agentDir), file), () => {
 		const current = read(agentDir);
 		if (!current) throw new Error(`The link registry ${file} could not be read.`);
 		const next = change(current);
@@ -411,7 +396,7 @@ export interface HubConfig {
 }
 
 export function readHubConfig(agentDir: string): HubConfig | undefined {
-	const value = readJson(join(dirOf(agentDir), "hub.json"), false);
+	const value = readJson(join(dirOf(agentDir), "hub.json"), "settings");
 	return isPlainRecord(value) &&
 		typeof value.host === "string" &&
 		value.host.trim().length > 0 &&
@@ -421,27 +406,14 @@ export function readHubConfig(agentDir: string): HubConfig | undefined {
 }
 
 function readJoins(agentDir: string): JoinRecord[] | undefined {
-	const path = join(dirOf(agentDir), "joins.json");
-	if (!existsSync(path)) return [];
-	const stored = readJson(path);
-	if (!Array.isArray(stored)) return undefined;
-	const records: JoinRecord[] = [];
-	for (const entry of stored) {
-		if (
-			!isPlainRecord(entry) ||
-			typeof entry.address !== "string" ||
-			!isMachineName(entry.name) ||
-			!isMachineName(entry.hubName) ||
-			typeof entry.secret !== "string"
-		)
-			return undefined;
-		const common = { address: entry.address, name: entry.name, hubName: entry.hubName, secret: entry.secret };
-		if (entry.pairingKey === undefined && entry.invitationId === undefined) records.push(common);
-		else if (isPairingKey(entry.pairingKey) && typeof entry.invitationId === "string")
-			records.push({ ...common, pairingKey: entry.pairingKey, invitationId: entry.invitationId });
-		else return undefined;
-	}
-	return records;
+	return readLinkRecords<JoinRecord>(agentDir, "joins.json", (entry, name, secret) => {
+		if (typeof entry.address !== "string" || !isMachineName(entry.hubName)) return undefined;
+		const common = { address: entry.address, name, hubName: entry.hubName, secret };
+		if (entry.pairingKey === undefined && entry.invitationId === undefined) return common;
+		return isPairingKey(entry.pairingKey) && typeof entry.invitationId === "string"
+			? { ...common, pairingKey: entry.pairingKey, invitationId: entry.invitationId }
+			: undefined;
+	});
 }
 
 export function listJoins(agentDir: string): JoinRecord[] {

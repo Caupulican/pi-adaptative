@@ -4,10 +4,11 @@
  * answer is the placer lane's business (`job-client.ts`), not the log's.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readFileTailSync } from "../../kernel/storage/bounded-file.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { MAX_MESSAGE_CHARS } from "./protocol.ts";
 
@@ -25,9 +26,7 @@ export interface LoggedMachineMessage {
 /** Stable reply identity for a logged remote chat entry so previews and rendered rows match by record ID. */
 export function machineMessageReplyId(entry: LoggedMachineMessage): string {
 	if (entry.recordId) return `remote:${entry.recordId}`;
-	return `remote:hash:${createHash("sha256")
-		.update(JSON.stringify([entry.at, entry.id ?? "", entry.text]))
-		.digest("hex")}`;
+	return `remote:hash:${sha256Json([entry.at, entry.id ?? "", entry.text])}`;
 }
 
 function parseMessage(line: string): LoggedMachineMessage | undefined {

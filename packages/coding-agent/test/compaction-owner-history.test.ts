@@ -5,7 +5,7 @@ import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import { afterEach, expect, it } from "vitest";
 import { compactionOwnerContext, projectCompactionOwnerHistory } from "../src/core/compaction/owner-context.ts";
 import { captureWorkerReceiptOrigin } from "../src/core/delegation/worker-receipt-origin.ts";
-import { OwnerEvidenceLedger } from "../src/core/learning/owner-evidence-ledger.ts";
+import { nextOwnerEvidenceTime, OwnerEvidenceLedger } from "../src/core/learning/owner-evidence-ledger.ts";
 import type { OwnerInputId } from "../src/core/owner-input-ledger.ts";
 import {
 	type CompactionPreparation,
@@ -104,6 +104,10 @@ function save(manager: SessionManager, prepared: CompactionPreparation) {
 	);
 	return result;
 }
+
+it("orders owner evidence strictly after an existing citation despite clock rollback", () => {
+	expect(nextOwnerEvidenceTime("9999-01-01T00:00:00.999Z")).toBe("9999-01-01T00:00:01.000Z");
+});
 
 it("retains a whole earlier correction through branch reopen and repeated checkpoint without duplicating its current task", () => {
 	const world = fixture();

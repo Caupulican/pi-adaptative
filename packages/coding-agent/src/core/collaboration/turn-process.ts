@@ -6,27 +6,7 @@ import { resolveCollaborationBackend } from "./backend-resolver.ts";
 import { type CollaborationAnswer, stopCollaborationAgent } from "./coordinator.ts";
 import type { CollaborationAgent, CollaborationJob, CollaborationKnowledgeHandoff } from "./job-record.ts";
 import type { CollaborationJobStore } from "./job-store.ts";
-import { answerTurnKnowledge, type KnowledgeChannelPort, turnExpectsKnowledge } from "./knowledge-delivery.ts";
-
-function childKnowledgeChannel(child: ChildProcess): KnowledgeChannelPort {
-	return {
-		send: (message, onSent) => {
-			child.send(message, onSent);
-		},
-		onMessage: (listener) => {
-			child.on("message", listener);
-			return () => child.off("message", listener);
-		},
-		onClose: (listener) => {
-			child.once("disconnect", listener);
-			child.once("exit", listener);
-			return () => {
-				child.off("disconnect", listener);
-				child.off("exit", listener);
-			};
-		},
-	};
-}
+import { answerTurnKnowledge, isTurnMessage, turnExpectsKnowledge } from "./knowledge-delivery.ts";
 
 /** Ends a helper the launch gave up on through the bounded process-tree owner and names whether that is proven. */
 async function abandonedHelperError(child: ChildProcess, summary: string): Promise<Error> {
@@ -76,25 +56,22 @@ export async function launchCollaborationTurnProcess(
 		},
 	);
 	await new Promise<void>((resolve, reject) => {
-		let admitted = false;
 		let settled = false;
-		const fail = (error: Error) => {
-			if (settled) return;
+		const settleStartup = () => {
+			if (settled) return false;
 			settled = true;
 			clearTimeout(timer);
 			signal?.removeEventListener("abort", onStartupAbort);
 			child.off("message", onMessage);
-			reject(error);
+			return true;
+		};
+		const fail = (error: Error) => {
+			if (settleStartup()) reject(error);
 		};
 		const abandonStartup = async (summary: string): Promise<void> => {
-			if (settled) return;
 			// Timeout or cancellation wins admission synchronously. A late ready message must stay fenced while the
 			// bounded process-tree owner reaches its own terminal.
-			settled = true;
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", onStartupAbort);
-			child.off("message", onMessage);
-			reject(await abandonedHelperError(child, summary));
+			if (settleStartup()) reject(await abandonedHelperError(child, summary));
 		};
 		const timer = setTimeout(() => {
 			void abandonStartup("Collaboration controller startup timed out.");
@@ -105,21 +82,7 @@ export async function launchCollaborationTurnProcess(
 		signal?.addEventListener("abort", onStartupAbort, { once: true });
 		child.once("error", fail);
 		const onMessage = (value: unknown) => {
-			if (settled) return;
-			if (
-				!value ||
-				typeof value !== "object" ||
-				!("turnId" in value) ||
-				value.turnId !== agent.turnId ||
-				!("type" in value)
-			)
-				return;
-			if (value.type !== "ready") return;
-			settled = true;
-			admitted = true;
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", onStartupAbort);
-			child.off("message", onMessage);
+			if (!isTurnMessage(value, "ready", agent.turnId) || !settleStartup()) return;
 			void (async () => {
 				// A granted task's helper asks for its block right before it prompts; the launch (and so the tool call
 				// that reports withdrawals) waits for that answer, the helper's end, the turn deadline or the call's
@@ -127,7 +90,7 @@ export async function launchCollaborationTurnProcess(
 				if (turnExpectsKnowledge(agent, answer !== undefined)) {
 					const deadline = AbortSignal.timeout(Math.max(1, (agent.deadlineAt ?? Date.now()) - Date.now()));
 					const outcome = await answerTurnKnowledge(
-						childKnowledgeChannel(child),
+						child,
 						agent.turnId,
 						() => knowledge?.deliver(agent.id),
 						signal ? AbortSignal.any([deadline, signal]) : deadline,
@@ -151,7 +114,6 @@ export async function launchCollaborationTurnProcess(
 		};
 		child.on("message", onMessage);
 		child.once("exit", () => {
-			clearTimeout(timer);
 			// Exit is the terminal signal, not a stdout peek. Exact turn fencing makes late exits inert.
 			void (async () => {
 				const current = store.load(job.id).agents.find((item) => item.id === agent.id);
@@ -171,7 +133,7 @@ export async function launchCollaborationTurnProcess(
 			})().catch(() => {
 				/* An exact-turn watchdog still owns uncertain live work. */
 			});
-			if (!admitted) fail(new Error("Collaboration controller exited before admission."));
+			if (!settled) fail(new Error("Collaboration controller exited before admission."));
 		});
 	});
 }

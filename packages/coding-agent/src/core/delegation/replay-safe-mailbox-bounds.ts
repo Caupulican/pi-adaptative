@@ -5,7 +5,26 @@ import {
 	MAX_WORKER_BRIEF_ATTACHMENT_BYTES,
 	measureWorkerBriefFields,
 } from "../orchestration/worker-brief-attachment.ts";
+import { isCanonicalIsoTimestamp } from "../util/value-guards.ts";
 import { INLINE_WORKER_MESSAGE_CHARS } from "./worker-agent-message-options.ts";
+
+/** Canonical timestamps can use signed extended years. Compare instants, not their spellings. */
+export function mailboxTransitionTime(floor: string): string {
+	return new Date(Math.max(Date.now(), Date.parse(floor))).toISOString();
+}
+
+export function readMailboxTimestamp(value: unknown, label: string): string {
+	if (!isCanonicalIsoTimestamp(value)) throw new Error(`${label} timestamp is invalid.`);
+	return value;
+}
+
+export function readMailboxTransition(value: unknown, label: string, createdAt?: string): string | undefined {
+	if (value === undefined) return undefined;
+	const timestamp = readMailboxTimestamp(value, label);
+	if (createdAt !== undefined && Date.parse(timestamp) < Date.parse(createdAt))
+		throw new Error(`${label} timestamp predates creation.`);
+	return timestamp;
+}
 
 export type MailboxBodyEncoder = typeof encodeWorkerBrief;
 

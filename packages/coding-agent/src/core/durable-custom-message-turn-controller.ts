@@ -1,5 +1,6 @@
 import { type Agent, type AgentMessage, type CustomMessage, createCustomMessage } from "../kernel/index.ts";
 import { ownerInputIdOf } from "../kernel/owner-input-stamp.ts";
+import { runSettlesWithin } from "../kernel/timer-port.ts";
 import type { TurnOriginRecord } from "../kernel/turn-origin-stamp.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import type { GoalSessionController } from "./goals/goal-session-controller.ts";
@@ -13,7 +14,8 @@ import {
 	type ParentInputReceipt,
 } from "./parent-input-delivery.ts";
 import type { SteeredInputAdmission, SteeredMessage } from "./parent-input-steer.ts";
-import { CLOSING_RUN_SETTLE_MS, runSettlesWithin } from "./session-shutdown.ts";
+import { CLOSING_RUN_SETTLE_MS } from "./session-shutdown.ts";
+import { runClaimCorrection } from "./session-unsettled-ladder-controller.ts";
 import { type RunAuthorizationScope, turnOriginOf } from "./turn-origin.ts";
 import { deepFreeze } from "./util/deep-freeze.ts";
 import { runReleaseSteps } from "./util/resource-release.ts";
@@ -153,11 +155,6 @@ export class DurableCustomMessageTurnController {
 			const correction = await this.deps.claimCorrection(opening);
 			if (lease.signal.aborted) return;
 			if (correction) {
-				const postflight = postflightScope();
-				if (postflight?.isAuthorized?.() === false) {
-					await this.deps.flushOwnerItems(lease);
-					return;
-				}
 				const details =
 					openingEntryId !== undefined || wakeId !== undefined
 						? {
@@ -165,14 +162,7 @@ export class DurableCustomMessageTurnController {
 								...(wakeId !== undefined ? { wakeId } : {}),
 							}
 						: undefined;
-				await this.deps.foreground.runAgentPrompt(
-					createCustomMessage("claim_delivery", correction, true, details, new Date().toISOString()),
-					lease,
-					undefined,
-					undefined,
-					postflight?.isAuthorized,
-					postflight?.origin,
-				);
+				await runClaimCorrection(this.deps.foreground, correction, lease, postflightScope(), undefined, details);
 			}
 		}
 		await this.deps.flushOwnerItems(lease);

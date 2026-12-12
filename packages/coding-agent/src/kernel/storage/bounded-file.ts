@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import {
 	type BigIntStats,
 	closeSync,
 	constants,
+	createReadStream,
 	fstatSync,
 	lstatSync,
 	opendirSync,
@@ -10,7 +12,7 @@ import {
 	type Stats,
 } from "node:fs";
 import { type FileHandle, lstat as lstatAsync, open as openAsync } from "node:fs/promises";
-import { isMissingFileError } from "./atomic-file.ts";
+import { ignoreMissing } from "./atomic-file.ts";
 
 const READ_CHUNK_BYTES = 64 * 1024;
 const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
@@ -51,6 +53,58 @@ function validateByteLimit(maxBytes: number): void {
 	}
 }
 
+/** Hash a path through a cancellable stream. An expected size also bounds growth to one overflow byte. */
+export async function sha256File(path: string, signal?: AbortSignal, expectedSize?: number): Promise<string> {
+	if (expectedSize !== undefined) validateByteLimit(expectedSize);
+	const hash = createHash("sha256");
+	let size = 0;
+	for await (const chunk of createReadStream(path, { signal, end: expectedSize })) {
+		signal?.throwIfAborted();
+		size += chunk.length;
+		hash.update(chunk);
+	}
+	signal?.throwIfAborted();
+	if (expectedSize !== undefined && size !== expectedSize)
+		throw new FileSnapshotChangedError("File size changed during hashing.");
+	return hash.digest("hex");
+}
+
+/** Hash from offset zero through EOF without moving or closing the caller's descriptor. */
+export async function sha256FileHandle(
+	file: FileHandle,
+	beforeRead?: () => void,
+	prefix = "",
+	chunkBytes = READ_CHUNK_BYTES,
+): Promise<{ sha256: string; size: number }> {
+	if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0) throw new RangeError("Invalid hash chunk size.");
+	const hash = createHash("sha256").update(prefix);
+	const buffer = Buffer.allocUnsafe(chunkBytes);
+	let size = 0;
+	while (true) {
+		beforeRead?.();
+		const { bytesRead } = await file.read(buffer, 0, buffer.length, size);
+		if (!bytesRead) return { sha256: hash.digest("hex"), size };
+		hash.update(buffer.subarray(0, bytesRead));
+		size += bytesRead;
+	}
+}
+
+/** Hash exactly the admitted range without advancing the descriptor. The caller owns version and size admission. */
+export function sha256FileRangeSync(fd: number, start: number, length: number, incompleteMessage: string): string {
+	validateByteLimit(start);
+	validateByteLimit(length);
+	validateByteLimit(start + length);
+	const hash = createHash("sha256");
+	const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, length));
+	for (let offset = 0; offset < length; ) {
+		const count = readSync(fd, chunk, 0, Math.min(chunk.length, length - offset), start + offset);
+		if (!count) throw new Error(incompleteMessage);
+		hash.update(chunk.subarray(0, count));
+		offset += count;
+	}
+	return hash.digest("hex");
+}
+
 /** Compare the filesystem identity and mutation-sensitive metadata captured around a bounded read. */
 export function sameFileVersion(left: Stats | BigIntStats, right: Stats | BigIntStats): boolean {
 	const sameMutationTimes =
@@ -60,13 +114,17 @@ export function sameFileVersion(left: Stats | BigIntStats, right: Stats | BigInt
 	return left.dev === right.dev && left.ino === right.ino && left.size === right.size && sameMutationTimes;
 }
 
-function assertRegularFile(version: Stats, label: string): void {
+function assertRegularFile(version: Stats | BigIntStats, label: string): void {
 	if (!version.isFile() || version.isSymbolicLink()) {
 		throw new BoundedReadError(`${label} is not a regular file.`, "not_regular");
 	}
 }
 
-function assertOpenedPathVersion(pathVersion: Stats, openedVersion: Stats, label: string): void {
+function assertOpenedPathVersion(
+	pathVersion: Stats | BigIntStats,
+	openedVersion: Stats | BigIntStats,
+	label: string,
+): void {
 	assertRegularFile(openedVersion, label);
 	if (!sameFileVersion(pathVersion, openedVersion)) {
 		throw new FileSnapshotChangedError(`${label} changed while it was being opened.`);
@@ -74,14 +132,40 @@ function assertOpenedPathVersion(pathVersion: Stats, openedVersion: Stats, label
 }
 
 function assertStableReadVersion(
-	pathBefore: Stats,
-	openedBefore: Stats,
-	openedAfter: Stats,
-	pathAfter: Stats,
+	before: Stats | BigIntStats,
+	openedAfter: Stats | BigIntStats,
+	pathAfter: Stats | BigIntStats | undefined,
 	label: string,
 ): void {
-	if (!sameFileVersion(openedBefore, openedAfter) || !sameFileVersion(pathBefore, pathAfter)) {
+	if (!pathAfter || !sameFileVersion(before, openedAfter) || !sameFileVersion(before, pathAfter)) {
 		throw new FileSnapshotChangedError(`${label} changed while it was being read.`);
+	}
+}
+
+/** Return undefined only for a verified file over budget. A stale observation cannot identify current bytes. */
+export function sha256ObservedFileSync(path: string, version: BigIntStats, maxBytes: number): string | undefined {
+	validateByteLimit(maxBytes);
+	assertRegularFile(version, "Observed file");
+	const fd = openSync(path, READ_FLAGS);
+	try {
+		assertOpenedPathVersion(version, fstatSync(fd, { bigint: true }), "Observed file");
+		if (version.size > BigInt(maxBytes)) return undefined;
+		const digest = sha256FileRangeSync(fd, 0, Number(version.size), "Observed file ended during hashing.");
+		// A vanished path after opening is a stale observation, never evidence of initial absence.
+		const after = fstatSync(fd, { bigint: true });
+		assertStableReadVersion(
+			version,
+			after,
+			lstatSync(path, { bigint: true, throwIfNoEntry: false }),
+			"Observed file",
+		);
+		return digest;
+	} finally {
+		try {
+			closeSync(fd);
+		} catch {
+			// Closing a read-only descriptor cannot invalidate an already verified observation.
+		}
 	}
 }
 
@@ -119,7 +203,7 @@ export function withStableFileDescriptorSync<T>(
 		(fileDescriptor, openedBefore) => {
 			const result = read(fileDescriptor, openedBefore);
 			assertBoundedReadActive(options);
-			assertStableReadVersion(openedBefore, openedBefore, fstatSync(fileDescriptor), lstatSync(filePath), label);
+			assertStableReadVersion(openedBefore, fstatSync(fileDescriptor), lstatSync(filePath), label);
 			return result;
 		},
 		options,
@@ -192,8 +276,7 @@ export function readBoundedFileSync(
 		(fileDescriptor, before) => {
 			if (before.size > maxBytes) throw new BoundedReadError(`${label} exceeds its byte limit.`, "limit");
 			const content = readFileDescriptorBoundedSync(fileDescriptor, maxBytes, options);
-			if (!content) throw new BoundedReadError(`${label} exceeds its byte limit.`, "limit");
-			if (content.byteLength !== before.size) {
+			if (!content || content.byteLength !== before.size) {
 				throw new FileSnapshotChangedError(`${label} changed while it was being read.`);
 			}
 			return content;
@@ -217,8 +300,7 @@ export function readOptionalBoundedTextFileSync(filePath: string, maxBytes: numb
 	try {
 		lstatSync(filePath);
 	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
+		return ignoreMissing(error);
 	}
 	return readBoundedTextFileSync(filePath, maxBytes, label);
 }
@@ -332,11 +414,10 @@ async function readFileSnapshot(
 		else assertRegularFile(before, label);
 		if (before.size > maxBytes) throw new BoundedReadError(`${label} exceeds its byte limit.`, "limit");
 		const content = await readFileHandleBounded(fileHandle, maxBytes, options);
-		if (!content) throw new BoundedReadError(`${label} exceeds its byte limit.`, "limit");
 		const after = await fileHandle.stat();
 		const pathAfter = await lstatAsync(filePath);
 		if (consistency === "current-path") {
-			assertStableReadVersion(pathBefore, before, after, pathAfter, label);
+			assertStableReadVersion(before, after, pathAfter, label);
 		} else {
 			assertRegularFile(pathAfter, label);
 			if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
@@ -345,7 +426,7 @@ async function readFileSnapshot(
 			}
 		}
 		assertBoundedReadActive(options);
-		if (content.byteLength !== before.size) {
+		if (!content || content.byteLength !== before.size) {
 			throw new FileSnapshotChangedError(`${label} changed while it was being read.`);
 		}
 		return content;

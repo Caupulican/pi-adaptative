@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { lstatSync, type Stats } from "node:fs";
 import { lstat } from "node:fs/promises";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
 import {
 	readBoundedFile,
@@ -22,9 +22,11 @@ function versionCurrent(path: string, captured: Stats | undefined): boolean {
 function versionEvidence(
 	path: string,
 	captured: Stats | undefined,
-	revision: string,
+	digest?: string,
 	verify?: (context: MemoryReadContext) => Promise<boolean>,
 ): MemoryReadEvidence {
+	const version = [captured?.dev, captured?.ino, captured?.size, captured?.mtimeMs, captured?.ctimeMs];
+	const revision = digest === undefined ? JSON.stringify(version) : sha256Json([...version, digest]);
 	return Object.freeze({
 		sources: Object.freeze([Object.freeze({ kind: "managed" as const, ref: path, revision })]),
 		complete: true,
@@ -55,37 +57,30 @@ export function observeMemoryDirectory(path: string, context?: MemoryReadContext
 	} catch (error) {
 		if (!isMissingFileError(error)) throw error;
 	}
-	const captured = version;
-	const revision = JSON.stringify([
-		captured?.dev,
-		captured?.ino,
-		captured?.size,
-		captured?.mtimeMs,
-		captured?.ctimeMs,
-	]);
-	context?.observe?.(versionEvidence(path, captured, revision));
+	context?.observe?.(versionEvidence(path, version));
 }
 
-function fileEvidence(
+function observedText(
 	path: string,
 	maxBytes: number,
 	label: string,
 	captured: Stats | undefined,
 	content: Buffer | undefined,
-): MemoryReadEvidence {
-	const digest = content === undefined ? "absent" : createHash("sha256").update(content).digest("hex");
-	const revision = createHash("sha256")
-		.update(
-			JSON.stringify([captured?.dev, captured?.ino, captured?.size, captured?.mtimeMs, captured?.ctimeMs, digest]),
-		)
-		.digest("hex");
-	return versionEvidence(path, captured, revision, async (next) => {
-		const reread = await readObservedMemoryFile(path, maxBytes, label, {
-			signal: next.signal,
-			deadlineAt: next.deadlineAt,
-		});
-		return (reread === undefined ? "absent" : createHash("sha256").update(reread).digest("hex")) === digest;
-	});
+	context?: MemoryReadContext,
+): string | undefined {
+	if (context?.observe) {
+		const digest = content === undefined ? "absent" : sha256Hex(content);
+		context.observe(
+			versionEvidence(path, captured, digest, async (next) => {
+				const reread = await readObservedMemoryFile(path, maxBytes, label, {
+					signal: next.signal,
+					deadlineAt: next.deadlineAt,
+				});
+				return (reread === undefined ? "absent" : sha256Hex(reread)) === digest;
+			}),
+		);
+	}
+	return content?.toString("utf8");
 }
 
 export async function readObservedMemoryFile(
@@ -106,8 +101,7 @@ export async function readObservedMemoryFile(
 		if (version !== undefined || !isMissingFileError(error)) throw error;
 	}
 	assertMemoryReadActive(context);
-	context?.observe?.(fileEvidence(path, maxBytes, label, version, content));
-	return content?.toString("utf8");
+	return observedText(path, maxBytes, label, version, content, context);
 }
 
 /** A read and its version are captured through the same open file; absence is an observed state too. */
@@ -137,6 +131,5 @@ export function readObservedMemoryFileSync(
 		assertMemoryReadActive(context);
 		if (version !== undefined || !isMissingFileError(error)) throw error;
 	}
-	context?.observe?.(fileEvidence(path, maxBytes, label, version, content));
-	return content?.toString("utf8");
+	return observedText(path, maxBytes, label, version, content, context);
 }

@@ -13,8 +13,8 @@
  * - a message with no typed words carries no owner request at all (`ownerRequestForJudge`): nothing is judged for it.
  */
 
-import { createHash } from "node:crypto";
 import { carryTextRanges } from "@caupulican/pi-tui";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { normalizeOwnerRanges, type OwnerTextRange, type OwnerWords } from "../learning/owner-evidence-ledger.ts";
 import { UNTRUSTED_BOUNDARY_TAG } from "../provider-prompt-contracts.ts";
 import { wrapUntrustedText } from "./untrusted-boundary.ts";
@@ -50,13 +50,7 @@ interface OwnerPiece {
 
 function ownerPieces(words: OwnerWords): { pieces: OwnerPiece[]; ranges: OwnerTextRange[] } {
 	const ranges = normalizeOwnerRanges(words.pasted, words.text.length);
-	const nonce =
-		ranges.length === 0
-			? ""
-			: createHash("sha256")
-					.update(JSON.stringify([words.text, ranges]))
-					.digest("hex")
-					.slice(0, 32);
+	const nonce = ranges.length === 0 ? "" : sha256Json([words.text, ranges]).slice(0, 32);
 	const pieces: OwnerPiece[] = [];
 	let at = 0;
 	for (const range of ranges) {

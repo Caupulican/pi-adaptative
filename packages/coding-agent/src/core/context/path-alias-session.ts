@@ -1,25 +1,23 @@
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { countHistoryWork, inheritHistoryWork } from "@caupulican/pi-ai/history-work";
+import { countHistoryWork, inheritHistoryWork, sameUnversionedSequence } from "@caupulican/pi-ai/history-work";
 import { isLiteralCommittedToolReceipt } from "../../kernel/committed-tool-receipt.ts";
 import { readTransientRecordPayload } from "../../kernel/index.ts";
 import { hasLiteralPathEvidence, LegacyPathAliasLegendSanitizer } from "../../kernel/legacy-path-alias-legend.ts";
 import {
+	appendProjectedRows,
 	createVersionedMessageHistory,
-	immutableHistoryMessage,
-	isImmutableHistoryMessage,
 	type MessageHistoryVersion,
 	messageContentEpoch,
 	messageHistoryVersion,
+	projectHistoryMessage,
 	unchangedMessagePrefix,
-	withMessageSource,
 } from "../../kernel/message-revision.ts";
 import { createCustomMessage } from "../../kernel/messages.ts";
 import { PrefixFold, PrefixFoldByFirstItem } from "../../kernel/prefix-fold.ts";
 import { transientRecordMessageOf } from "../../kernel/transient-records.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import { resolvePath } from "../../utils/paths.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { COMMS_RECORD_VERSION } from "../comms/comms-records.ts";
 import {
 	PATH_ALIAS_LEGEND_PAUSED_LINE,
@@ -44,6 +42,7 @@ import {
 	type PathAliasTable,
 	rewriteAgentMessagesWith,
 	rewriteText,
+	toStoredAbsolute,
 } from "./path-alias-table.ts";
 import {
 	createSqlitePathAliasStore,
@@ -127,11 +126,6 @@ export interface PathAliasSyncResult {
 	isTableCurrent?: () => boolean;
 }
 
-/** Digest identifying one legend content, for the frame legends and the cost count that a re-sent frame legend must not repeat. */
-function legendDigest(text: string): string {
-	return createHash("sha256").update(text).digest("hex");
-}
-
 /** The text of a legend record: its string content, or the text blocks a carried frame re-sent it as. */
 function legendText(message: Extract<AgentMessage, { role: "custom" }>): string {
 	if (typeof message.content === "string") return message.content;
@@ -183,14 +177,6 @@ function legendStateChars(record: PathAliasLegendRecord | undefined): number {
 	);
 }
 
-interface RenderedHistoryOutput {
-	readonly inputVersion: MessageHistoryVersion;
-	readonly inputLength: number;
-	readonly rows: AgentMessage[];
-	readonly tableCwd: string;
-	readonly epoch: number;
-}
-
 interface SyncProjection {
 	readonly rewritten: AgentMessage[];
 	readonly pauseVisible: boolean;
@@ -228,6 +214,9 @@ interface SyncCacheEntry {
 	readonly scanned: number;
 	readonly borrowHistory: boolean;
 	readonly projection: SyncProjection;
+	readonly outputVersion: MessageHistoryVersion | undefined;
+	readonly renderInput: MessageHistoryVersion | undefined;
+	readonly epoch: number;
 }
 
 interface ConversationAliasState {
@@ -253,7 +242,6 @@ interface ConversationAliasState {
 	lastCommittedVersion: MessageHistoryVersion | undefined;
 	lastCommittedLength: number;
 	lastCommittedProjection: SyncProjection | undefined;
-	renderedOutput: RenderedHistoryOutput | undefined;
 	lastSync: SyncCacheEntry | undefined;
 }
 
@@ -413,10 +401,20 @@ export class PathAliasRuntime {
 		const version = messageHistoryVersion(messages);
 		const sameCwd = cached?.cwd === this.table.cwd;
 		const shared = sameCwd && cached.version && version ? unchangedMessagePrefix(cached.version, version) : 0;
-		if (sameCwd && cached.borrowHistory === borrowHistory && cached.length === messages.length) {
+		// The caller can edit borrowed rows. A stale output cannot serve either replay or append.
+		const reusable =
+			sameCwd &&
+			cached.epoch === messageContentEpoch() &&
+			(cached.outputVersion
+				? messageHistoryVersion(cached.projection.rewritten) === cached.outputVersion
+				: cached.length === messages.length &&
+					convState.lastPinFoldState &&
+					sameUnversionedSequence(convState.lastPinFoldState.rendered, cached.projection.rewritten));
+		if (!reusable) convState.lastSync = undefined;
+		if (reusable && cached.borrowHistory === borrowHistory && cached.length === messages.length) {
 			const exactMatch = version
 				? cached.version && shared === messages.length
-				: cached.snapshot && this.sameUnversionedSequence(cached.snapshot, messages);
+				: cached.snapshot && sameUnversionedSequence(cached.snapshot, messages);
 			if (exactMatch) {
 				inheritHistoryWork(messages, cached.projection.rewritten);
 				return this.buildSyncResult(conversationKey, cached.projection, convState);
@@ -550,9 +548,12 @@ export class PathAliasRuntime {
 			hasAppendContinuity,
 			paused,
 		};
+		const borrow = borrowHistory && version !== undefined;
+		const renderInput = borrow ? messageHistoryVersion(inputMessages) : undefined;
 		const [rewritten, requestNewPins, pinEndCursor, liveSpellings] = this.renderFrozen(
 			inputMessages,
-			borrowHistory && version !== undefined,
+			borrow,
+			renderInput,
 			renderCtx,
 		);
 		const visible = new Set(convState.visibleAliasFold.fold(rewritten));
@@ -583,6 +584,9 @@ export class PathAliasRuntime {
 			scanned: paused ? scannedFrom : messages.length,
 			borrowHistory,
 			projection,
+			outputVersion: messageHistoryVersion(rewritten),
+			renderInput: rewritten === inputMessages ? undefined : renderInput,
+			epoch: messageContentEpoch(),
 		};
 		if (!version) countHistoryWork(messages, "copiedRows", messages.length);
 		return this.buildSyncResult(conversationKey, projection, convState);
@@ -749,7 +753,7 @@ export class PathAliasRuntime {
 		record: PathAliasLegendRecord | undefined,
 	): void {
 		const text = legendText(message);
-		if (this.frameLegendDigests.size > 0 && this.frameLegendDigests.has(legendDigest(text))) {
+		if (this.frameLegendDigests.size > 0 && this.frameLegendDigests.has(sha256Hex(text))) {
 			if (text.length > this.countedFrameLegendChars) {
 				this.emittedLegendChars += text.length - this.countedFrameLegendChars;
 				this.countedFrameLegendChars = text.length;
@@ -796,7 +800,7 @@ export class PathAliasRuntime {
 			new Date(0).toISOString(),
 		);
 		const carried = transientRecordMessageOf(hostTransient);
-		if (isForeground && carried !== undefined) this.frameLegendDigests.add(legendDigest(content));
+		if (isForeground && carried !== undefined) this.frameLegendDigests.add(sha256Hex(content));
 		return carried;
 	}
 
@@ -821,17 +825,6 @@ export class PathAliasRuntime {
 			economics.legendChars > LEGEND_BUDGET_FLOOR_CHARS &&
 			economics.legendChars > LEGEND_BUDGET_MARGIN * economics.savedChars
 		);
-	}
-
-	/**
-	 * Render every text span through its frozen spelling, minting one only for spans not yet sent.
-	 * Called several times per provider request (preview, projection, commit) and must return the
-	 * same bytes each time; it does, because the freeze is resolved before the fresh rewrite.
-	 */
-	private sameUnversionedSequence(left: readonly AgentMessage[], right: readonly AgentMessage[]): boolean {
-		const same = sameMessageSequence(left, right);
-		countHistoryWork(right, "oldRowsRead", right.length);
-		return same;
 	}
 
 	private createConversationState(key: string, isForeground: boolean): ConversationAliasState {
@@ -860,7 +853,6 @@ export class PathAliasRuntime {
 			lastCommittedVersion: undefined,
 			lastCommittedLength: 0,
 			lastCommittedProjection: undefined,
-			renderedOutput: undefined,
 			lastSync: undefined,
 		};
 	}
@@ -934,7 +926,7 @@ export class PathAliasRuntime {
 		const pinnedSpellings = this.pinnedSpellings.get(owner.key);
 		const paused = this.renderContext?.paused === true;
 		const [rewritten] = rewriteAgentMessagesWith([message], (text) => {
-			const key = createHash("sha256").update(text).digest("hex");
+			const key = sha256Hex(text);
 			const frozen = state.live.get(key) ?? owner.frozenSpellings.get(key) ?? pinnedSpellings?.get(key);
 			const spelling = frozen ?? (paused ? text : rewriteText(renderTable, text));
 			state.live.set(key, spelling);
@@ -946,10 +938,7 @@ export class PathAliasRuntime {
 			}
 			return spelling;
 		});
-		const output =
-			rewritten !== message && isImmutableHistoryMessage(message)
-				? (immutableHistoryMessage(withMessageSource(message, rewritten!)) ?? rewritten!)
-				: rewritten!;
+		const output = projectHistoryMessage(message, rewritten!);
 		const supportedIds = this.renderContext?.supportedIds;
 		const aliasIds = [...collectActiveAliasIds(collectMessageTexts([output]))].filter(
 			(id) => !legacyIds.has(id) || supportedIds?.has(id),
@@ -968,6 +957,7 @@ export class PathAliasRuntime {
 	private renderFrozen(
 		messages: readonly AgentMessage[],
 		borrowHistory: boolean,
+		inputVersion: MessageHistoryVersion | undefined,
 		context: RenderContext,
 	): readonly [
 		AgentMessage[],
@@ -992,41 +982,21 @@ export class PathAliasRuntime {
 		const newPins = state.newPins.slice(convState.committedPinCursor);
 		const pinEndCursor = state.newPins.length;
 		if (borrowHistory && !state.rewritten) {
-			convState.renderedOutput = undefined;
 			return [messages as AgentMessage[], newPins, pinEndCursor, liveSpellings];
 		}
-		const inputVersion = borrowHistory ? messageHistoryVersion(messages) : undefined;
 		if (inputVersion === undefined) {
 			// The caller keeps the array it is handed (the sync result), so the fold's own output is never shared out.
-			convState.renderedOutput = undefined;
 			countHistoryWork(messages, "copiedRows", state.rendered.length);
 			return [state.rendered.slice(), newPins, pinEndCursor, liveSpellings];
 		}
-		const prev = convState.renderedOutput;
-		const epoch = messageContentEpoch();
-		const canExtend =
-			prev !== undefined &&
-			prev.tableCwd === this.table.cwd &&
-			prev.epoch === epoch &&
-			prev.rows.length === prev.inputLength &&
-			unchangedMessagePrefix(prev.inputVersion, inputVersion) >= prev.inputLength &&
-			state.rendered.length >= prev.inputLength;
-		const saveOutput = (rows: AgentMessage[]) => {
-			convState.renderedOutput = {
-				inputVersion,
-				inputLength: messages.length,
-				rows,
-				tableCwd: this.table.cwd,
-				epoch,
-			};
-			return rows;
-		};
-		if (canExtend && prev) {
-			const appendedCount = state.rendered.length - prev.inputLength;
-			for (let i = prev.inputLength; i < state.rendered.length; i++) prev.rows.push(state.rendered[i]!);
-			countHistoryWork(messages, "copiedRows", appendedCount);
-			inheritHistoryWork(messages, prev.rows);
-			return [saveOutput(prev.rows), newPins, pinEndCursor, liveSpellings];
+		const prev = convState.lastSync;
+		if (
+			prev?.renderInput &&
+			unchangedMessagePrefix(prev.renderInput, inputVersion) >= prev.length &&
+			state.rendered.length >= prev.length
+		) {
+			const rows = appendProjectedRows(messages, prev.projection.rewritten, (index) => state.rendered[index]!);
+			return [rows, newPins, pinEndCursor, liveSpellings];
 		}
 		let firstChanged = state.rendered.length;
 		let scannedCount = 0;
@@ -1037,11 +1007,11 @@ export class PathAliasRuntime {
 				break;
 			}
 		}
-		if (prev) countHistoryWork(messages, "oldRowsRead", Math.min(scannedCount, prev.inputLength));
+		if (prev?.renderInput) countHistoryWork(messages, "oldRowsRead", Math.min(scannedCount, prev.length));
 		const rows = createVersionedMessageHistory(state.rendered, { version: inputVersion, prefix: firstChanged });
 		countHistoryWork(messages, "copiedRows", rows.length);
 		inheritHistoryWork(messages, rows);
-		return [saveOutput(rows), newPins, pinEndCursor, liveSpellings];
+		return [rows, newPins, pinEndCursor, liveSpellings];
 	}
 
 	private persistScanned(): void {
@@ -1136,9 +1106,7 @@ export class PathAliasRuntime {
 	private scanFingerprint(message: AgentMessage): string {
 		let fingerprint = this.scanFingerprints.get(message);
 		if (fingerprint === undefined) {
-			fingerprint = createHash("sha256")
-				.update(JSON.stringify(collectMessageTexts([message])))
-				.digest("hex");
+			fingerprint = sha256Json(collectMessageTexts([message]));
 			this.scanFingerprints.set(message, fingerprint);
 		}
 		return fingerprint;
@@ -1172,11 +1140,6 @@ export function loadPathAliasTableReadOnly(cwd: string, databasePath: string): P
 	}
 }
 
-function toStoredAbsolute(path: string, cwd: string): string {
-	if (path.startsWith("/") || /^[A-Za-z]:\//.test(path)) return path;
-	return resolvePath(path, cwd).replaceAll("\\", "/");
-}
-
 function readReservedTokens(raw: string | undefined): string[] {
 	if (!raw) return [];
 	try {
@@ -1188,13 +1151,4 @@ function readReservedTokens(raw: string | undefined): string[] {
 	} catch {
 		return [];
 	}
-}
-
-/**
- * Cheap same-input check for {@link PathAliasRuntime.sync}'s memo: a per-element reference scan,
- * never a content comparison — content equality is exactly the expensive question `sync` itself
- * answers, so testing it here would just move the cost rather than cut it.
- */
-function sameMessageSequence(a: readonly AgentMessage[], b: readonly AgentMessage[]): boolean {
-	return a === b || (a.length === b.length && a.every((item, index) => item === b[index]));
 }

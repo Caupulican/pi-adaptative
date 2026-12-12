@@ -10,9 +10,10 @@
  * opens, is released or the host stops. A failing disk or a permission is tried `BOT_OPEN_RETRY_CAPPED` times in a
  * row, then not again until something asks (an owner's send, which fails with the cause, or a change of the bot).
  */
-import { isAbsolute, relative } from "node:path";
+import { relative } from "node:path";
 import { SessionHeldError } from "../../kernel/session/session-bundle-lifecycle.ts";
 import { FileSnapshotChangedError } from "../../kernel/storage/bounded-file.ts";
+import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 import { alarmAt, type TimerPort, type WallAlarm } from "../util/timer-port.ts";
 import { isLockBusy } from "./bot-failure-words.ts";
 import { BotOwnerError } from "./bot-owner-error.ts";
@@ -67,10 +68,7 @@ export function storeFailure(agentId: string, error: unknown, within: string | u
 	const { code, path } = (error ?? {}) as NodeJS.ErrnoException;
 	const failure = typeof code === "string" ? STORE_CODES.get(code) : undefined;
 	if (failure === undefined) return error;
-	if (within !== undefined) {
-		const offset = typeof path === "string" ? relative(within, path) : "..";
-		if (offset.startsWith("..") || isAbsolute(offset)) return error;
-	}
+	if (within !== undefined && (typeof path !== "string" || !isRelativeLabel(relative(within, path)))) return error;
 	return new BotSessionStoreError(agentId, failure, error);
 }
 

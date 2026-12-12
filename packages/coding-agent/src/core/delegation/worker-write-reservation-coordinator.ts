@@ -1,8 +1,9 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { canonicalPathScopeIdentity } from "../autonomy/path-scope.ts";
 import type { AttemptRuntimeState } from "../orchestration/task-runtime.ts";
 import type { AtomicFileLockOptions } from "../util/atomic-file.ts";
-import { RetainedReleases, releaseFailureCause } from "../util/resource-release.ts";
+import { RetainedReleases } from "../util/resource-release.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import type { WorkerExecutionPlan } from "./worker-execution-policy.ts";
 import { resolveWorkerWorkspacePath, workerMachinePathRoots } from "./worker-machine-scope.ts";
@@ -122,7 +123,6 @@ export class WorkerWriteReservationCoordinator {
 	private readonly options: WorkerWriteReservationCoordinatorOptions;
 	private readonly store: WorkerWriteReservationStore;
 	private readonly leases = new Map<string, WorkerWriteReservationLease>();
-	private readonly blockedByLocalLaneIds = new Map<string, Set<string>>();
 	private readonly availabilityListeners = new Set<() => void>();
 	/** Keyed by the workspace identity; the workspace is kept beside its watcher so a teardown failure can name it readably. */
 	private readonly watchDisposes = new Map<
@@ -157,7 +157,7 @@ export class WorkerWriteReservationCoordinator {
 			},
 			reportFailure: (entry, error) =>
 				this.warnBestEffort(
-					`Retained worker write reservation ${entry.key} release failed again: ${releaseFailureCause(error)}`,
+					`Retained worker write reservation ${entry.key} release failed again: ${causeHeadline(error)}`,
 				),
 		});
 	}
@@ -205,14 +205,10 @@ export class WorkerWriteReservationCoordinator {
 		// Only explicit scopes fence other lanes; a plan's bare cwd default reserves nothing.
 		const planCwd = plan.cwd ?? this.options.getCwd();
 		const reservedPaths = reservationScopesForPlan({ ...plan, cwd: planCwd });
-		if (reservedPaths.length === 0) {
-			this.blockedByLocalLaneIds.delete(laneId);
-			return { kind: "granted" };
-		}
+		if (reservedPaths.length === 0) return { kind: "granted" };
 		const fencingToken = (attempt.lease?.fencingToken ?? 0) + 1;
 		const current = this.leases.get(laneId);
 		if (current && current.attemptId === attempt.attemptId && current.fencingToken === fencingToken) {
-			this.blockedByLocalLaneIds.delete(laneId);
 			return { kind: "granted" };
 		}
 		const workspace = this.workspace(planCwd);
@@ -236,10 +232,6 @@ export class WorkerWriteReservationCoordinator {
 	hasFenceMismatch(laneId: string, attemptId: string, fencingToken: number): boolean {
 		const lease = this.leases.get(laneId);
 		return lease !== undefined && (lease.attemptId !== attemptId || lease.fencingToken !== fencingToken);
-	}
-
-	isBlockedBy(targetLaneId: string, blockerLaneId: string): boolean {
-		return this.blockedByLocalLaneIds.get(targetLaneId)?.has(blockerLaneId) === true;
 	}
 
 	/** Event-driven wakeup when a write reservation is released; same signal that drains the queue. */
@@ -347,10 +339,7 @@ export class WorkerWriteReservationCoordinator {
 		mode: "best_effort" | "yield" | "settled",
 	): { held: WorkerWriteReservationLease; failure?: unknown } | undefined {
 		const held = this.leases.get(laneId);
-		if (!held) {
-			this.blockedByLocalLaneIds.delete(laneId);
-			return;
-		}
+		if (!held) return;
 		const strict = mode !== "best_effort";
 		if (
 			this.hasFenceMismatch(laneId, expectedAttemptId ?? held.attemptId, expectedFencingToken ?? held.fencingToken)
@@ -364,9 +353,7 @@ export class WorkerWriteReservationCoordinator {
 			result = this.store.release(held);
 		} catch (error) {
 			if (mode === "yield") throw error;
-			this.warnBestEffort(
-				`Failed to release worker write reservation ${laneId}; retrying: ${releaseFailureCause(error)}`,
-			);
+			this.warnBestEffort(`Failed to release worker write reservation ${laneId}; retrying: ${causeHeadline(error)}`);
 			harnessLog.warn("workers", "a worker's write reservation release failed; it is retained for a retry", () => ({
 				laneId,
 				error: error instanceof Error ? error.name : typeof error,
@@ -402,7 +389,7 @@ export class WorkerWriteReservationCoordinator {
 			});
 		} catch (watchError) {
 			this.warnBestEffort(
-				`Worker write reservation watch for retained release ${lease.reservationId} failed: ${releaseFailureCause(watchError)}`,
+				`Worker write reservation watch for retained release ${lease.reservationId} failed: ${causeHeadline(watchError)}`,
 			);
 		}
 	}
@@ -475,7 +462,7 @@ export class WorkerWriteReservationCoordinator {
 					this.watchDisposes.set(key, watch);
 				}
 				this.warnBestEffort(
-					`Worker write reservation watcher ${workspaceLabel(watch.workspace)} teardown failed: ${error instanceof Error ? error.message : String(error)}`,
+					`Worker write reservation watcher ${workspaceLabel(watch.workspace)} teardown failed: ${causeHeadline(error)}`,
 				);
 			}
 		}
@@ -491,7 +478,6 @@ export class WorkerWriteReservationCoordinator {
 				errors.push(error);
 			}
 		}
-		if (!required || this.leases.size === 0) this.blockedByLocalLaneIds.clear();
 		if (required && (this.leases.size > 0 || this.pendingReleases.size > 0)) {
 			const retained = [...this.leases.values(), ...this.pendingReleases.values()].map(
 				(lease) => `${lease.taskId}:${lease.attemptId}:${lease.fencingToken}`,
@@ -532,9 +518,7 @@ export class WorkerWriteReservationCoordinator {
 		try {
 			persisted = this.store.listWorkspaces();
 		} catch (error) {
-			this.options.warn(
-				`Worker write reservation directory scan failed: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.options.warn(`Worker write reservation directory scan failed: ${causeHeadline(error)}`);
 		}
 		for (const workspace of persisted) {
 			const id = key(workspace);
@@ -574,7 +558,7 @@ export class WorkerWriteReservationCoordinator {
 					released = this.store.release(conflict.lease).kind;
 				} catch (error) {
 					this.options.warn(
-						`Stale worker write reservation ${conflict.lease.reservationId} release failed: ${error instanceof Error ? error.message : String(error)}`,
+						`Stale worker write reservation ${conflict.lease.reservationId} release failed: ${causeHeadline(error)}`,
 					);
 				}
 				if (released === "released" || released === "not_found") {
@@ -628,7 +612,6 @@ export class WorkerWriteReservationCoordinator {
 				}
 			}
 			if (result.kind === "blocked") {
-				this.recordLocalBlockers(laneId, result.conflictingReservationIds);
 				this.ensureWatch(request.workspace);
 				const detail: WorkerWriteReservationBlockDetail = {
 					reasonCode: result.reasonCode,
@@ -646,19 +629,16 @@ export class WorkerWriteReservationCoordinator {
 				return { kind: "blocked", detail };
 			}
 			if (!result.lease) {
-				this.blockedByLocalLaneIds.delete(laneId);
 				this.ensureWatch(request.workspace);
 				return { kind: "blocked" };
 			}
-			this.blockedByLocalLaneIds.delete(laneId);
 			// The store grants a same-attempt, same-fence request the record it already holds. If that record
 			// was waiting for a retained release, the lane owns it again and the retry must not release it.
 			this.pendingReleases.delete(result.lease.reservationId);
 			this.leases.set(laneId, result.lease);
 			return { kind: "granted" };
 		} catch (error) {
-			this.blockedByLocalLaneIds.delete(laneId);
-			const message = error instanceof Error ? error.message : String(error);
+			const message = causeHeadline(error);
 			this.options.warn(`${warningPrefix}: ${message}`);
 			const reasonCode =
 				classifyScopeFailure && error instanceof WorkerWriteReservationScopeError
@@ -679,25 +659,9 @@ export class WorkerWriteReservationCoordinator {
 		}
 	}
 
-	private recordLocalBlockers(laneId: string, conflictingReservationIds: readonly string[] | undefined): void {
-		const conflictingIds = new Set(conflictingReservationIds ?? []);
-		const localBlockers = new Set(
-			[...this.leases]
-				.filter(([, lease]) => conflictingIds.has(lease.reservationId))
-				.map(([blockedLaneId]) => blockedLaneId),
-		);
-		if (localBlockers.size > 0) this.blockedByLocalLaneIds.set(laneId, localBlockers);
-		else this.blockedByLocalLaneIds.delete(laneId);
-	}
-
 	private forgetLease(laneId: string, held: WorkerWriteReservationLease): void {
 		if (this.leases.get(laneId) !== held) return;
 		this.leases.delete(laneId);
-		this.blockedByLocalLaneIds.delete(laneId);
-		for (const [targetLaneId, blockerLaneIds] of this.blockedByLocalLaneIds) {
-			blockerLaneIds.delete(laneId);
-			if (blockerLaneIds.size === 0) this.blockedByLocalLaneIds.delete(targetLaneId);
-		}
 	}
 
 	private emitAvailability(): void {
@@ -722,9 +686,7 @@ export class WorkerWriteReservationCoordinator {
 		try {
 			this.options.drainQueuedWorkers();
 		} catch (error) {
-			this.warnBestEffort(
-				`Worker write reservation queue drain failed: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.warnBestEffort(`Worker write reservation queue drain failed: ${causeHeadline(error)}`);
 		}
 	}
 

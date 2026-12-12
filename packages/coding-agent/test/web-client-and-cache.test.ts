@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { expect, it, vi } from "vitest";
+import { readBoundedResponse } from "../src/core/bounded-response.ts";
 import { MAX_WEB_RESPONSE_BYTES, PI_USER_AGENT, PublicWebClient } from "../src/core/web/public-web-client.ts";
 import type { PublicWebOperations } from "../src/core/web/public-web-http.ts";
 import { WebCache } from "../src/core/web/web-cache.ts";
@@ -212,4 +213,37 @@ it("keeps owned-service reads fresh when a public representation is cached", asy
 	await expect(client.get(url, "text/plain", 2, undefined, owned)).resolves.toMatchObject({ text: "sample 3" });
 	await expect(client.getCached(url, "text/plain")).resolves.toMatchObject({ text: "sample 1" });
 	expect(request).toHaveBeenCalledTimes(3);
+});
+
+it("keeps bounded binary reads exact across growth, overflow and interrupted reads", async () => {
+	const prefix = new Uint8Array(65536).fill(35);
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(prefix);
+			controller.enqueue(Uint8Array.of(42));
+			controller.close();
+		},
+	});
+	const bytes = await readBoundedResponse({ body: stream }, prefix.length + 1);
+	expect(bytes.byteLength).toBe(prefix.length + 1);
+	expect(bytes.at(-1)).toBe(42);
+	expect(bytes[0]).toBe(35);
+	expect(stream.locked).toBe(false);
+	const cancel = vi.fn();
+	const overflowing = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(prefix);
+		},
+		cancel,
+	});
+	await expect(readBoundedResponse({ body: overflowing }, 10)).rejects.toThrow("Response exceeds 10 bytes");
+	expect(cancel).toHaveBeenCalledOnce();
+	expect(overflowing.locked).toBe(false);
+	const interrupted = new ReadableStream<Uint8Array>({ cancel });
+	const controller = new AbortController();
+	const reading = readBoundedResponse({ body: interrupted }, 10, undefined, controller.signal);
+	controller.abort(new Error("stopped"));
+	await expect(reading).rejects.toThrow("stopped");
+	expect(cancel).toHaveBeenCalledTimes(2);
+	expect(interrupted.locked).toBe(false);
 });

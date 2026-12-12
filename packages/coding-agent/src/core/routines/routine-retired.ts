@@ -5,10 +5,9 @@
  * result only, and never moves any routine's revision. The retire request a session hands the store is defined here too.
  */
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { hasOnlyKeys, isEpochMillis, isPlainRecord } from "../util/value-guards.ts";
 import {
 	isRoutineId,
-	MAX_ROUTINE_INSTANT_MS,
 	parseRoutineSchedule,
 	ROUTINE_LAST_STATUSES,
 	type RoutineDefinitionView,
@@ -96,10 +95,6 @@ export function retiredRoutineRecord(
 	};
 }
 
-function validInstant(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_ROUTINE_INSTANT_MS;
-}
-
 function boundedText(value: unknown, maximum: number): string {
 	if (typeof value !== "string" || value.length === 0 || value.length > maximum || value.includes("\0"))
 		throw new TypeError("Retired routine text is invalid.");
@@ -132,8 +127,8 @@ export function parseRetiredRoutines(value: unknown): RetiredRoutineRecord[] {
 			]) ||
 			typeof entry.routineId !== "string" ||
 			!isRoutineId(entry.routineId) ||
-			!validInstant(entry.retiredAt) ||
-			(entry.lastRunAt !== undefined && !validInstant(entry.lastRunAt)) ||
+			!isEpochMillis(entry.retiredAt) ||
+			(entry.lastRunAt !== undefined && !isEpochMillis(entry.lastRunAt)) ||
 			(entry.lastStatus !== undefined &&
 				!(ROUTINE_LAST_STATUSES as readonly unknown[]).includes(entry.lastStatus)) ||
 			typeof entry.reason !== "string"

@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { isFirstTokenEvent } from "@caupulican/pi-ai/event-stream";
-import { type Container, type Loader, type MarkdownTheme, Spacer, Text, type TUI } from "@caupulican/pi-tui";
+import { type Container, type Loader, Spacer, Text, type TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { AgentSessionEvent } from "../../core/agent-session-contracts.ts";
 import { expandArgumentsForDisplay, StreamingPathAliasDisplay } from "../../core/context/path-alias-display.ts";
@@ -25,13 +25,11 @@ import {
 	backgroundToolActivityId,
 	RUNTIME_TURN_ACTIVITY_ID,
 } from "./components/activity-lane.ts";
-import { AssistantMessageComponent } from "./components/assistant-message.ts";
+import type { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { CountdownTimer } from "./components/countdown-timer.ts";
 import type { FooterComponent } from "./components/footer.ts";
-import type { MarkdownTransformFn } from "./components/markdown-transform.ts";
-import { type ReplyBylineTracker, replyByline, replyModelRef } from "./components/reply-byline.ts";
 import type { ToolExecutionState } from "./components/tool-execution.ts";
-import { createRunningWorkbenchToolPreview } from "./components/workbench-tool-preview.ts";
+import { createWorkbenchToolPreview, type PreviewResult } from "./components/workbench-tool-preview.ts";
 import { type MisalignmentBlock, misalignmentBlock } from "./misalignment-continuation.ts";
 import type { RuntimeStatusController } from "./runtime-status-controller.ts";
 import type { WorkbenchController } from "./workbench-controller.ts";
@@ -84,18 +82,14 @@ export interface InteractiveEventControllerSettingsSource {
 
 /** What the event controller needs from the interactive host to render session activity. */
 export interface InteractiveEventPort {
-	readonly hasHumanAudience: boolean;
 	readonly ui: TUI;
 	readonly footer: FooterComponent;
 	readonly footerDataProvider: FooterDataProvider;
-	readonly statusContainer: Container;
 	readonly chatContainer: Container;
 	readonly activityLane: ActivityLaneComponent | undefined;
 	/** Owns the working loader (`loadingAnimation`) and the working-visibility state this controller reads and drives. */
 	readonly runtimeStatus: RuntimeStatusController;
-	readonly replyBylines: ReplyBylineTracker;
-	/** The display name of a `provider/model` ref, as the status line shows it. */
-	findModelName(modelRef: string): string | undefined;
+	createStreamingReply(message: AssistantMessage): AssistantMessageComponent;
 	readonly activeToolCalls: ActiveToolCallRegistry;
 	getSession(): AgentSession;
 	getSessionManager(): SessionManager;
@@ -115,8 +109,6 @@ export interface InteractiveEventPort {
 	removeUserMessageFromChat(message: AgentMessage): void;
 	/** Release echo associations whose exact owner message is now present in the durable session. */
 	reconcileUserMessageEchoes(): void;
-	getMarkdownThemeWithSettings(): MarkdownTheme;
-	transformMarkdownForDisplay: MarkdownTransformFn;
 	trimLiveTuiHistory(): void;
 	rememberAssistantCheckpoint(component: AssistantMessageComponent, message: AssistantMessage): void;
 	attachToolExecutionComponent(
@@ -128,10 +120,6 @@ export interface InteractiveEventPort {
 	toolActivityKind(toolName: string): ActivityLaneKind;
 	toolActivityLabel(toolName: string): string;
 	toolActivityTerminalStatus(isError: boolean, details: unknown): "success" | "failure" | "neutral";
-	isNativeReflectionEnabled(): boolean;
-	maybeRunNativeReflection(messages: AgentMessage[]): void;
-	maybeStartAutoLearn(): boolean;
-	maybeStartAutonomyReview(messages: AgentMessage[]): boolean;
 	/** A Codex misalignment block with an explanation and a steer: the owner may continue past it. */
 	offerMisalignmentContinuation(block: MisalignmentBlock): void;
 	checkShutdownRequested(): Promise<void>;
@@ -149,6 +137,21 @@ const TOOL_PROGRESS_INTERVAL_MS = 16;
 const LANE_REFRESH_TOOLS: ReadonlySet<string> = new Set(["task_steps", "goal", "delegate", "assign", "plan", "peer"]);
 
 type ToolProgress = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
+
+function trackRunningTool(
+	workbench: WorkbenchController,
+	id: string,
+	{ toolName, args }: Pick<ToolProgress, "toolName" | "args">,
+	partial?: PreviewResult,
+): void {
+	workbench.trackRunning(
+		id,
+		createWorkbenchToolPreview("running", toolName, args, partial, {
+			by: workbench.attribution(),
+			entryId: partial ? `tool:${id}` : undefined,
+		}),
+	);
+}
 
 /**
  * Single owner for AgentSessionEvent -> terminal UI state transitions. Owns the streaming reply being
@@ -204,16 +207,7 @@ export class InteractiveEventController {
 				if (this.port.activeToolCalls.getActive(id) !== component) continue;
 				const partialResult = { ...event.partialResult, isError: false };
 				component.updateResult(partialResult, true, event);
-				workbench?.trackRunning(
-					id,
-					createRunningWorkbenchToolPreview(
-						event.toolName,
-						event.args,
-						partialResult,
-						workbench.attribution(),
-						`tool:${id}`,
-					),
-				);
+				if (workbench) trackRunningTool(workbench, id, event, partialResult);
 				changed = true;
 			}
 			if (changed) this.port.ui.requestRender();
@@ -229,10 +223,6 @@ export class InteractiveEventController {
 	/** The working loader belongs to RuntimeStatusController; this is the controller's view of it. */
 	private get loadingAnimation(): Loader | undefined {
 		return this.port.runtimeStatus.loadingAnimation;
-	}
-
-	private set loadingAnimation(value: Loader | undefined) {
-		this.port.runtimeStatus.loadingAnimation = value;
 	}
 
 	private clearRetryCountdown(): void {
@@ -325,8 +315,7 @@ export class InteractiveEventController {
 					this.port.runtimeStatus.isWorkingVisible
 				) {
 					if (this.port.runtimeStatus.indicatorOptions) {
-						this.loadingAnimation = this.port.runtimeStatus.createWorkingLoader();
-						this.port.statusContainer.addChild(this.loadingAnimation);
+						this.port.runtimeStatus.mountWorkingLoader();
 					} else {
 						this.port.activityLane?.start({
 							id: "runtime:routing",
@@ -361,14 +350,7 @@ export class InteractiveEventController {
 				if (this.port.getSettings().getShowTerminalProgress()) this.port.ui.terminal.setProgress(true);
 				this.clearRetryCountdown();
 				this.port.activityLane?.remove("runtime:retry");
-				if (this.port.runtimeStatus.isWorkingVisible) {
-					if (this.port.runtimeStatus.indicatorOptions) {
-						if (!this.loadingAnimation) {
-							this.loadingAnimation = this.port.runtimeStatus.createWorkingLoader();
-							this.port.statusContainer.addChild(this.loadingAnimation);
-						}
-					}
-				}
+				this.port.runtimeStatus.mountWorkingLoader();
 				this.port.ui.requestRender();
 				break;
 			}
@@ -456,31 +438,13 @@ export class InteractiveEventController {
 					this.port.updatePendingMessagesDisplay();
 					this.port.ui.requestRender();
 				} else if (event.message.role === "bashExecution") {
-					// A run the harness made for the owner (an exact toolkit hit) shows like a `!` command.
+					// Show a recorded shell execution like a `!` command.
 					this.port.addMessageToChat(event.message);
 					this.port.ui.requestRender();
 				} else if (event.message.role === "assistant") {
 					this.clearPendingStreamingUiUpdate();
 					this.streamingAliases.clear();
-					const modelRef = replyModelRef(event.message);
-					const byline = this.port.replyBylines.shouldShow(modelRef)
-						? replyByline(
-								modelRef,
-								this.port.getSession().getForegroundRouteSnapshot(),
-								this.port.findModelName(modelRef),
-							)
-						: undefined;
-					this.streamingComponent = new AssistantMessageComponent(
-						undefined,
-						this.port.isThinkingHidden(),
-						this.port.getMarkdownThemeWithSettings(),
-						{
-							isStreaming: true,
-							showCommentary: this.port.hasHumanAudience,
-							transformMarkdown: this.port.transformMarkdownForDisplay,
-							...(byline ? { byline } : {}),
-						},
-					);
+					this.streamingComponent = this.port.createStreamingReply(event.message);
 					this.streamingMessage = event.message;
 					this.port.chatContainer.addChild(this.streamingComponent);
 					this.updateCommentaryActivity(this.streamingMessage);
@@ -560,10 +524,7 @@ export class InteractiveEventController {
 			case "tool_execution_start": {
 				const workbench = this.port.getWorkbench();
 				workbench?.beforeTool(event.toolName, this.port.getSessionManager().getCwd(), event.toolCallId);
-				workbench?.trackRunning(
-					event.toolCallId,
-					createRunningWorkbenchToolPreview(event.toolName, event.args, undefined, workbench.attribution()),
-				);
+				if (workbench) trackRunningTool(workbench, event.toolCallId, event);
 				this.port.runtimeStatus.updateRuntimeStatus();
 				this.port.activityLane?.start({
 					id: `tool:${event.toolCallId}`,
@@ -655,8 +616,6 @@ export class InteractiveEventController {
 				if (!event.willRetry) this.port.getWorkbench()?.complete();
 				// The run's receipts are all in the transcript now; the inspector (plan, team, checks) follows them.
 				this.port.refreshActivityLane();
-				if (this.port.isNativeReflectionEnabled()) this.port.maybeRunNativeReflection(event.messages);
-				else if (!this.port.maybeStartAutoLearn()) this.port.maybeStartAutonomyReview(event.messages);
 				if (this.port.getSettings().getShowTerminalProgress()) this.port.ui.terminal.setProgress(false);
 				if (!event.willRetry) {
 					const finalAssistant = event.messages.findLast(
@@ -672,9 +631,7 @@ export class InteractiveEventController {
 					if (block) this.port.offerMisalignmentContinuation(block);
 				}
 				if (this.loadingAnimation && !this.port.getSession().getSessionWorkState().foregroundBusy) {
-					this.loadingAnimation.stop();
-					this.loadingAnimation = undefined;
-					this.port.statusContainer.clear();
+					this.port.runtimeStatus.clearWorkingLoader();
 				}
 				if (this.streamingComponent) {
 					this.port.chatContainer.removeChild(this.streamingComponent);
@@ -697,14 +654,7 @@ export class InteractiveEventController {
 					event.reason === "manual"
 						? notices.compactingContext(cancelHint)
 						: notices.autoCompacting(event.reason === "overflow", cancelHint);
-				if (
-					!this.loadingAnimation &&
-					this.port.runtimeStatus.isWorkingVisible &&
-					this.port.runtimeStatus.indicatorOptions
-				) {
-					this.loadingAnimation = this.port.runtimeStatus.createWorkingLoader();
-					this.port.statusContainer.addChild(this.loadingAnimation);
-				}
+				this.port.runtimeStatus.mountWorkingLoader();
 				this.port.activityLane?.start({ id: "runtime:compaction", kind: "runtime", label });
 				this.loadingAnimation?.setMessage(label);
 				this.port.ui.requestRender();
@@ -752,7 +702,7 @@ export class InteractiveEventController {
 				void this.port.flushCompactionQueue({ willRetry: event.willRetry });
 				if (this.loadingAnimation) {
 					if (this.port.getSession().getSessionWorkState().foregroundBusy)
-						this.loadingAnimation.setMessage(this.port.runtimeStatus.getWorkingLoaderMessage());
+						this.port.runtimeStatus.restoreWorkingLoaderMessage();
 					else this.port.runtimeStatus.stopWorkingLoader();
 				}
 				this.port.ui.requestRender();
@@ -816,8 +766,7 @@ export class InteractiveEventController {
 				} else {
 					const ended = admissionWaitEnd(event);
 					this.port.activityLane?.finish(id, ended.status, { id, kind: "runtime", label: ended.label });
-					if (event.lane === "foreground")
-						this.loadingAnimation?.setMessage(this.port.runtimeStatus.getWorkingLoaderMessage());
+					if (event.lane === "foreground") this.port.runtimeStatus.restoreWorkingLoaderMessage();
 				}
 				this.port.ui.requestRender();
 				break;
@@ -833,14 +782,14 @@ export class InteractiveEventController {
 					this.loadingAnimation?.setMessage(label);
 				} else {
 					this.port.activityLane?.remove(id);
-					this.loadingAnimation?.setMessage(this.port.runtimeStatus.getWorkingLoaderMessage());
+					this.port.runtimeStatus.restoreWorkingLoaderMessage();
 				}
 				this.port.ui.requestRender();
 				break;
 			}
 			case "auto_retry_end":
 				this.clearRetryCountdown();
-				this.loadingAnimation?.setMessage(this.port.runtimeStatus.getWorkingLoaderMessage());
+				this.port.runtimeStatus.restoreWorkingLoaderMessage();
 				this.port.activityLane?.finish("runtime:retry", event.success ? "success" : "failure", {
 					id: "runtime:retry",
 					kind: "runtime",

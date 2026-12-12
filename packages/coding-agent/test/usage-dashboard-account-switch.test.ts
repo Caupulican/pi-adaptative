@@ -1,12 +1,63 @@
 /** Keeps the open dashboard and its reset action scoped to the currently authenticated accounts. */
+import { stripVTControlCharacters } from "node:util";
 import { expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../src/core/agent-session-contracts.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { effectiveAccountKey } from "../src/core/provider-admission/account-key.ts";
 import { AccountUsageMonitor } from "../src/core/provider-admission/account-usage-monitor.ts";
+import type { AccountOverview } from "../src/core/provider-admission/usage-overview.ts";
 import { UsageDashboardComponent } from "../src/modes/interactive/components/usage-dashboard.ts";
 import { handleUsageMenuCommand, type UsageCommandHost } from "../src/modes/interactive/usage-commands.ts";
+import { initTheme } from "../src/presentation/theme/theme.ts";
+
+it("orders provider cards by active, limited, ordinary and quiet accounts and bounds the shared gauges", () => {
+	initTheme("dark");
+	const account = (displayName: string, data: Partial<AccountOverview> = {}): AccountOverview => ({
+		displayName,
+		provider: "provider",
+		accountKey: displayName,
+		accountLabel: "",
+		auth: "api_key",
+		canRedeemReset: false,
+		fetch: { kind: "unsupported" },
+		inflight: { foreground: 0, worker: 0, background: 0 },
+		...data,
+	});
+	const cost = { costUsd: 0, subagentCostUsd: 0, icmCostUsd: 0 };
+	const accounts = [
+		account("QuietCard"),
+		account("BusyCard", { inflight: { foreground: 0, worker: 1, background: 0 } }),
+		account("HighCard", {
+			fetch: {
+				kind: "pending",
+				last: { observedAt: 0, source: "account_api", windows: [{ label: "Quota", usedPercent: 121 }] },
+			},
+		}),
+		account("ActiveCard", { active: true }),
+	];
+	const dashboard = new UsageDashboardComponent({
+		overview: {
+			at: 0,
+			today: cost,
+			accounts,
+			session: {
+				...cost,
+				subscription: false,
+				tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				context: { window: 100, tokens: 50, percent: 50 },
+			},
+			machine: { inflight: 1, otherAccountsInflight: 0, otherAccountLimits: 0, emergencyStop: { engaged: false } },
+		},
+		canRedeemReset: false,
+		onAction: vi.fn(),
+	});
+	const text = stripVTControlCharacters(dashboard.render(180).join("\n"));
+	expect(text.match(/\w+Card/g)).toEqual(["ActiveCard", "HighCard", "BusyCard", "QuietCard"]);
+	expect(text).toContain("██████░░░░░░");
+	expect(text).toContain("████████████ 121%");
+	expect(accounts[0]?.displayName).toBe("QuietCard");
+});
 
 it("re-enumerates accounts on updates and ignores superseded or disposed dashboard refreshes", async () => {
 	const provider = "openai-codex";

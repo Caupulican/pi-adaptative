@@ -16,7 +16,7 @@
  * fences it, and nothing here can reach the routine's prompt, schedule, authority or tools.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { WorkerReportProgress } from "../autonomy/contracts.ts";
 import {
 	MAX_PROGRESS_DONE_ITEMS,
@@ -26,7 +26,7 @@ import {
 import type { InterfaceText } from "../language/interface-text.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { hasOnlyKeys, isEpochMillis, isPlainRecord } from "../util/value-guards.ts";
 
 /** The whole record, serialized, is at most this many UTF-8 bytes. */
 export const MAX_ROUTINE_PROGRESS_BYTES = 4_096;
@@ -41,8 +41,6 @@ const RECURRING_SNAG_RUNS = 2;
 export const PROMOTED_SNAG_RUNS = 3;
 /** Succeeded runs in a row without a snag that resolve it. */
 const CLEAN_RUNS_TO_RESOLVE = 2;
-/** The Date range bound; the record needs no routine-specific instant bound. */
-const MAX_INSTANT_MS = 8_640_000_000_000_000;
 const SIGNATURE_PATTERN = /^[a-f0-9]{16}$/u;
 const SNAG_REF_CHARS = 8;
 const MAX_OCCURRENCE_ID_CHARS = 256;
@@ -116,10 +114,6 @@ export interface RoutineRunProgressInput {
 	readonly nowMs: number;
 }
 
-function digest16(parts: readonly string[]): string {
-	return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
-}
-
 /** A code as the signature reads it: lower case, the part before a `:` detail, safe characters only, bounded. */
 function normalizedCode(code: string | undefined): string {
 	const head = (code ?? "").toLowerCase().split(":", 1)[0] ?? "";
@@ -128,7 +122,7 @@ function normalizedCode(code: string | undefined): string {
 
 /** The snag signature of a failed or uncertain result: code facts only, so the same stumble keys the same snag. */
 export function routineSnagSignature(reasonCode: string, step?: string): string {
-	return digest16(["routine-snag-v1", normalizedCode(reasonCode), normalizedCode(step)]);
+	return sha256Json(["routine-snag-v1", normalizedCode(reasonCode), normalizedCode(step)]).slice(0, 16);
 }
 
 /** Every text the record keeps: one line, cleaned, redacted and bounded in that order (`cleanRedactBound`). */
@@ -208,7 +202,7 @@ export function applyRoutineRunProgress(
 	input: RoutineRunProgressInput,
 ): RoutineProgress | undefined {
 	if (input.outcome === "uncertain") return previous;
-	const run = digest16(["routine-run-v1", input.occurrenceId]);
+	const run = sha256Json(["routine-run-v1", input.occurrenceId]).slice(0, 16);
 	const report = input.report;
 	const failing = input.outcome === "failed";
 	const derived =
@@ -261,7 +255,7 @@ export function applyRoutineRunProgress(
 	if (workerSnag && refTarget !== undefined && !touched.has(refTarget)) upsert(refTarget, undefined, workerRemedy);
 	// A clean run's snag with no listed reference is its own: later runs recur it through the reference their brief shows.
 	if (workerSnag && !failing && refTarget === undefined)
-		upsert(digest16(["routine-snag-reported-v1", input.occurrenceId]), workerWhat, workerRemedy);
+		upsert(sha256Json(["routine-snag-reported-v1", input.occurrenceId]).slice(0, 16), workerWhat, workerRemedy);
 	if (input.outcome === "succeeded")
 		snags = snags.map((snag) => {
 			if (snag.resolvedAt !== undefined || touched.has(snag.signature)) return snag;
@@ -329,10 +323,6 @@ export function withRoutineOwnerNote(
 	return record;
 }
 
-function validInstant(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_INSTANT_MS;
-}
-
 function boundedField(value: unknown, maxChars: number, label: string): string {
 	if (typeof value !== "string" || !value || value.length > maxChars || value.includes("\0"))
 		throw new TypeError(`Routine progress ${label} is invalid.`);
@@ -367,10 +357,10 @@ function parseSnag(value: unknown): RoutineSnag {
 		!SIGNATURE_PATTERN.test(value.signature) ||
 		typeof value.lastRun !== "string" ||
 		!SIGNATURE_PATTERN.test(value.lastRun) ||
-		!validInstant(value.firstSeenAt) ||
-		!validInstant(value.lastSeenAt) ||
+		!isEpochMillis(value.firstSeenAt) ||
+		!isEpochMillis(value.lastSeenAt) ||
 		value.lastSeenAt < value.firstSeenAt ||
-		(value.resolvedAt !== undefined && (!validInstant(value.resolvedAt) || value.cleanRuns !== undefined))
+		(value.resolvedAt !== undefined && (!isEpochMillis(value.resolvedAt) || value.cleanRuns !== undefined))
 	)
 		throw new TypeError("Routine progress snag is invalid.");
 	const remedy = optionalField(value.remedy, MAX_PROGRESS_ITEM_CHARS, "snag remedy");
@@ -409,7 +399,7 @@ export function parseRoutineProgress(value: unknown): RoutineProgress {
 		value.done.length > MAX_PROGRESS_DONE_ITEMS ||
 		!Array.isArray(value.snags) ||
 		value.snags.length > MAX_OPEN_SNAGS + MAX_RESOLVED_SNAGS ||
-		!validInstant(value.updatedAt) ||
+		!isEpochMillis(value.updatedAt) ||
 		(value.untrusted !== undefined && value.untrusted !== true)
 	)
 		throw new TypeError("Routine progress is invalid.");
@@ -507,10 +497,7 @@ export function renderRoutineProgressBrief(
 		: [BRIEF_CHECK, BRIEF_SNAGS, ...report];
 	const render = (lines: readonly string[]): string => {
 		const data = lines.join("\n");
-		const nonce = createHash("sha256")
-			.update(JSON.stringify(["pi-routine-progress-v1", routineId, data]))
-			.digest("hex")
-			.slice(0, 32);
+		const nonce = sha256Json(["pi-routine-progress-v1", routineId, data]).slice(0, 32);
 		return [BRIEF_TITLE, wrapUntrustedText(data, `routine-progress:${routineId}`, { nonce }), ...instructions].join(
 			"\n",
 		);

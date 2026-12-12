@@ -48,7 +48,7 @@ import { parseStreamingJson, stageToolArguments } from "../utils/json-parse.ts";
 import { createHttpProxyAgentsForTarget } from "../utils/node-http-proxy.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { createToolNameMap, type ToolNameMap } from "../utils/tool-names.ts";
-import { isRecord as isSchemaRecord } from "../utils/value-guards.ts";
+import { isNonNullObject, isRecord } from "../utils/value-guards.ts";
 import { isAnthropicHaiku55 } from "./anthropic-model-family.ts";
 import { getRecoverableBedrockSsoError } from "./bedrock-sso.ts";
 import {
@@ -361,8 +361,8 @@ function isReservedHeader(key: string): boolean {
 function addCustomHeadersMiddleware(client: BedrockRuntimeClient, headers: Record<string, string>): void {
 	const middleware: BuildMiddleware<object, MetadataBearer> = (next) => async (args) => {
 		const request = args.request;
-		if (request && typeof request === "object" && "headers" in request) {
-			const requestHeaders = (request as { headers: Record<string, string> }).headers;
+		if (isNonNullObject(request) && "headers" in request) {
+			const requestHeaders = request.headers as Record<string, string>;
 			for (const [key, value] of Object.entries(headers)) if (!isReservedHeader(key)) requestHeaders[key] = value;
 		}
 		return next(args);
@@ -687,7 +687,7 @@ function sanitizeBedrockDocument(value: DocumentType): DocumentType {
 	if (Array.isArray(value)) {
 		return value.map(sanitizeBedrockDocument);
 	}
-	if (value !== null && typeof value === "object") {
+	if (isNonNullObject(value)) {
 		return Object.fromEntries(
 			Object.entries(value)
 				.filter(([key]) => key.length > 0)
@@ -730,7 +730,7 @@ function cloneBedrockSchemaValue(value: unknown, seen = new WeakMap<object, unkn
 		for (const entry of value) clone.push(cloneBedrockSchemaValue(entry, seen));
 		return clone;
 	}
-	if (!isSchemaRecord(value)) return value;
+	if (!isRecord(value)) return value;
 
 	const existing = seen.get(value);
 	if (existing !== undefined) return existing;
@@ -747,7 +747,7 @@ function resolveBedrockLocalSchemaRef(root: Record<string, unknown>, reference: 
 	if (!match) return undefined;
 	let current: unknown = root[match[1]];
 	for (const rawPart of match[2].split("/")) {
-		if (!isSchemaRecord(current)) return undefined;
+		if (!isRecord(current)) return undefined;
 		const part = rawPart.replace(/~1/g, "/").replace(/~0/g, "~");
 		current = current[part];
 	}
@@ -763,10 +763,10 @@ function bedrockSchemaRequired(schema: Record<string, unknown>): string[] {
 }
 
 function bedrockSchemaProperties(schema: Record<string, unknown>): Record<string, unknown> {
-	if (!isSchemaRecord(schema.properties)) return {};
+	if (!isRecord(schema.properties)) return {};
 	return Object.fromEntries(
 		Object.entries(schema.properties).filter(
-			([key, value]) => BEDROCK_TOOL_PROPERTY_NAME_PATTERN.test(key) && isSchemaRecord(value),
+			([key, value]) => BEDROCK_TOOL_PROPERTY_NAME_PATTERN.test(key) && isRecord(value),
 		),
 	);
 }
@@ -799,7 +799,7 @@ function projectBedrockObjectSchema(
 	if (typeof schema.$ref === "string") {
 		if (visitedRefs.has(schema.$ref)) return undefined;
 		const target = resolveBedrockLocalSchemaRef(root, schema.$ref);
-		if (!isSchemaRecord(target)) return undefined;
+		if (!isRecord(target)) return undefined;
 		const nextVisitedRefs = new Set(visitedRefs);
 		nextVisitedRefs.add(schema.$ref);
 		const targetProjection = projectBedrockObjectSchema(target, root, nextVisitedRefs);
@@ -815,7 +815,7 @@ function projectBedrockObjectSchema(
 		if (!Array.isArray(branches) || branches.length === 0) return undefined;
 		const branchProjections: BedrockObjectSchemaProjection[] = [];
 		for (const branch of branches) {
-			if (!isSchemaRecord(branch)) return undefined;
+			if (!isRecord(branch)) return undefined;
 			const projection = projectBedrockObjectSchema(branch, root, visitedRefs);
 			if (!projection) return undefined;
 			branchProjections.push(projection);
@@ -842,7 +842,7 @@ function projectBedrockObjectSchema(
  */
 function normalizeBedrockToolInputSchema(schema: unknown): NormalizedBedrockToolInputSchema {
 	const detachedSchema = cloneBedrockSchemaValue(schema);
-	if (!isSchemaRecord(detachedSchema)) return { schema: detachedSchema };
+	if (!isRecord(detachedSchema)) return { schema: detachedSchema };
 	// Never let a root combinator override an explicit non-object root type.
 	if (detachedSchema.type !== undefined && detachedSchema.type !== "object") return { schema: detachedSchema };
 
@@ -882,7 +882,7 @@ function normalizeBedrockToolInputSchema(schema: unknown): NormalizedBedrockTool
 
 function isBedrockToolInputSchema(value: unknown): value is Record<string, unknown> {
 	return (
-		isSchemaRecord(value) &&
+		isRecord(value) &&
 		value.type === "object" &&
 		BEDROCK_ROOT_SCHEMA_COMBINATORS.every((combinator) => !(combinator in value))
 	);
@@ -900,7 +900,7 @@ function describeBedrockRootSchemaConstraint(
 	const branches = root[preferred];
 	const groups = Array.isArray(branches)
 		? branches.flatMap((branch) => {
-				if (!isSchemaRecord(branch)) return [];
+				if (!isRecord(branch)) return [];
 				const projection = projectBedrockObjectSchema(branch, root);
 				if (!projection) return [];
 				const names = projection.required.size > 0 ? [...projection.required] : Object.keys(projection.properties);
@@ -910,12 +910,6 @@ function describeBedrockRootSchemaConstraint(
 	const choice = preferred === "oneOf" ? "exactly one" : "at least one";
 	const alternatives = groups.length > 0 ? `: ${groups.join(" or ")}` : "";
 	return `Input constraint: provide parameters for ${choice} of the documented alternatives${alternatives}.`;
-}
-
-function isExplicitBedrockToolChoice(
-	toolChoice: BedrockOptions["toolChoice"],
-): toolChoice is { type: "tool"; name: string } {
-	return typeof toolChoice === "object" && toolChoice !== null && toolChoice.type === "tool";
 }
 
 function convertToolResultContent(content: (TextContent | ImageContent)[]): ToolResultContentBlock[] {
@@ -1162,7 +1156,7 @@ function convertToolConfig(
 			bedrockToolChoice = { any: {} };
 			break;
 		default:
-			if (isExplicitBedrockToolChoice(toolChoice)) {
+			if (isNonNullObject(toolChoice) && toolChoice.type === "tool") {
 				const name = toolNameMap.toProviderName(toolChoice.name);
 				if (!bedrockTools.some((tool) => tool.toolSpec?.name === name)) {
 					throw new Error(`Bedrock tool "${toolChoice.name}" is not available in this request`);
@@ -1348,7 +1342,7 @@ function createImageBlock(mimeType: string, data: string) {
 
 function wrapBedrockWireSendHandler(client: BedrockRuntimeClient, options: StreamOptions | undefined): void {
 	const config = client.config as { requestHandler?: object };
-	if (config.requestHandler && typeof config.requestHandler === "object") {
+	if (isNonNullObject(config.requestHandler)) {
 		config.requestHandler = wrapSmithyWireSendHandler(config.requestHandler, options);
 	}
 }

@@ -8,6 +8,7 @@ import {
 } from "../../kernel/index.ts";
 import type { RequestPreflightContext } from "../../kernel/loop-config.ts";
 import { estimateProviderRequestTokens } from "../../kernel/provider-request-estimator.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { createLaneToolSurface, type LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import { affordableOutputTokenLimit } from "../cost-guard.ts";
 import { LaneMemoryCapacityTracker } from "../delegation/lane-memory-capacity.ts";
@@ -15,17 +16,18 @@ import type { MemoryReadReceipt, WorkerMemoryReadOptions } from "../memory/worke
 import { usageDeltaFromProviderUsage } from "../orchestration/attempt-usage.ts";
 import { costCeilingUsd } from "../orchestration/risk-budget.ts";
 import {
+	clippedEvidencePrefix,
 	createReadOperationFactory,
 	LOCAL_READ_DEADLINE_MS,
 	type ReadOperationFactory,
 	type ReadSourceReceipt,
-	readDigest,
 } from "../tools/read-operation-context.ts";
 import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
 import { type ProactivityInvestigationHost, ProactivityReadAuthority } from "./proactivity-read-authority.ts";
 import { type ProactiveNoteKind, RAISE_NOTE_TOOL_NAME } from "./proactivity-review.ts";
 
 const MAX_READ_ATTEMPTS = 3;
+const READ_CLOSED = "This review's read allowance is closed.";
 const MAX_RESULT_BYTES = 8 * 1024;
 const MAX_TOTAL_RESULT_BYTES = 16 * 1024;
 const NOTE_RESULT_RESERVE_BYTES = 512;
@@ -55,6 +57,14 @@ interface CapturedRead {
 	readonly callId: string;
 	readonly description: InvestigationEvidence;
 	readonly receipt: ReadSourceReceipt | MemoryReadReceipt;
+}
+
+function resultText(content: AgentToolResult<unknown>["content"]): string {
+	return content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+}
+
+function receiptDigest(receipt: CapturedRead["receipt"]): string {
+	return "resultDigest" in receipt ? receipt.resultDigest : receipt.textDigest;
 }
 
 /** One review's read attempts, source receipts, text allowance and adoption checks. */
@@ -142,26 +152,16 @@ export class ProactivityInvestigation {
 					...executor,
 					execute: async (callId, args, signal, onUpdate) => {
 						this.assertHealthy();
-						const attempt = this.attempts.get(callId) ?? this.registerAttempt(callId, tool.name);
-						if (
-							attempt.tool !== tool.name ||
-							attempt.executed ||
-							attempt.ordinal > MAX_READ_ATTEMPTS ||
-							options.isNoteRaised()
-						)
-							throw new AgentToolPolicyDeniedError("This review's read allowance is closed.");
+						const attempt = this.allowedAttempt(callId, tool.name);
+						if (!attempt || attempt.tool !== tool.name || attempt.executed)
+							throw new AgentToolPolicyDeniedError(READ_CLOSED);
 						attempt.executed = true;
 						const result = await executor.execute(callId, args, signal, onUpdate);
 						this.assertHealthy();
 						if (result.content.some((part) => part.type !== "text"))
 							throw new Error("Proactive reads require text-only evidence.");
-						const text = result.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
 						const receipt = this.receipts.get(callId);
-						const sourceDigest = readDigest(text);
-						if (
-							receipt &&
-							sourceDigest !== ("resultDigest" in receipt ? receipt.resultDigest : receipt.textDigest)
-						) {
+						if (receipt && sha256Hex(resultText(result.content)) !== receiptDigest(receipt)) {
 							this.failure = new Error("Proactive source receipt does not match its delivered text.");
 							throw this.failure;
 						}
@@ -182,23 +182,16 @@ export class ProactivityInvestigation {
 		this.beforeToolCall = async (context, signal) => {
 			this.assertHealthy();
 			if (context.toolCall.name === RAISE_NOTE_TOOL_NAME) return undefined;
-			const attempt =
-				this.attempts.get(context.toolCall.id) ?? this.registerAttempt(context.toolCall.id, context.toolCall.name);
-			if (attempt.ordinal > MAX_READ_ATTEMPTS || options.isNoteRaised())
-				return { block: true, reason: "This review's read allowance is closed." };
+			if (!this.allowedAttempt(context.toolCall.id, context.toolCall.name))
+				return { block: true, reason: READ_CLOSED };
 			return this.surface.beforeToolCall(context, signal);
 		};
 	}
 
 	private projectResult(callId: string, toolName: string, result: AgentToolResult<unknown>): AgentToolResult<unknown> {
 		this.assertHealthy();
-		const text = result.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+		const text = resultText(result.content);
 		const receipt = this.receipts.get(callId);
-		const sourceDigest = receipt
-			? "resultDigest" in receipt
-				? receipt.resultDigest
-				: receipt.textDigest
-			: readDigest(text);
 		const usable =
 			receipt &&
 			this.verifiedSources.has(callId) &&
@@ -210,20 +203,16 @@ export class ProactivityInvestigation {
 			? `[Evidence ${id}; source observation; check scope and truncation]\n`
 			: "[No usable source evidence]\n";
 		const limit = Math.min(MAX_RESULT_BYTES, MAX_TOTAL_RESULT_BYTES - NOTE_RESULT_RESERVE_BYTES - this.totalBytes);
-		if (limit <= Buffer.byteLength(prefix) + 80) throw new Error("Proactive result text allowance is exhausted.");
 		const bodyLimit = limit - Buffer.byteLength(prefix);
-		const bytes = Buffer.from(text);
-		const clipped = bytes.length > bodyLimit;
+		if (bodyLimit <= 80) throw new Error("Proactive result text allowance is exhausted.");
+		const clipped = Buffer.byteLength(text) > bodyLimit;
 		const suffix = clipped ? "\n[Partial result: text limit reached]" : "";
-		const body = clipped
-			? new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, bodyLimit - Buffer.byteLength(suffix)), {
-					stream: true,
-				})
-			: text;
+		const body = clipped ? clippedEvidencePrefix(text, bodyLimit - Buffer.byteLength(suffix)) : text;
 		const delivered = prefix + body + suffix;
 		this.totalBytes += Buffer.byteLength(delivered);
 		this.projected.add(callId);
-		if (usable)
+		if (usable) {
+			const sourceDigest = receiptDigest(receipt);
 			this.evidence.push({
 				callId,
 				receipt,
@@ -231,8 +220,8 @@ export class ProactivityInvestigation {
 					id,
 					tool: toolName,
 					sourceDigest,
-					deliveredDigest: readDigest(delivered),
-					complete: complete === true && !clipped && readDigest(text) === sourceDigest,
+					deliveredDigest: sha256Hex(delivered),
+					complete: complete === true && !clipped && sha256Hex(text) === sourceDigest,
 					sources: Object.freeze(
 						"sourceRef" in receipt
 							? [Object.freeze({ ref: receipt.sourceRef, revision: receipt.resultDigest })]
@@ -242,6 +231,7 @@ export class ProactivityInvestigation {
 					workClass: "workClass" in receipt ? receipt.workClass : "native-memory",
 				}),
 			});
+		}
 		return { ...result, content: [{ type: "text", text: delivered }] };
 	}
 
@@ -249,6 +239,11 @@ export class ProactivityInvestigation {
 		const attempt = { tool, ordinal: this.attempts.size + 1, executed: false };
 		this.attempts.set(id, attempt);
 		return attempt;
+	}
+
+	private allowedAttempt(id: string, tool: string) {
+		const attempt = this.attempts.get(id) ?? this.registerAttempt(id, tool);
+		return attempt.ordinal <= MAX_READ_ATTEMPTS && !this.options.isNoteRaised() ? attempt : undefined;
 	}
 
 	private readDeadline(): number {
@@ -275,11 +270,7 @@ export class ProactivityInvestigation {
 			if (this.received.has(message.toolCallId)) throw new Error("A proactive tool result was delivered twice.");
 			this.received.add(message.toolCallId);
 			const captured = this.evidence.find((entry) => entry.callId === message.toolCallId);
-			if (
-				captured &&
-				readDigest(message.content.map((part) => (part.type === "text" ? part.text : "")).join("\n")) !==
-					captured.description.deliveredDigest
-			)
+			if (captured && sha256Hex(resultText(message.content)) !== captured.description.deliveredDigest)
 				throw new Error("Proactive evidence changed after final result projection.");
 			const bytes = message.content.reduce(
 				(sum, part) => sum + (part.type === "text" ? Buffer.byteLength(part.text) : MAX_RESULT_BYTES + 1),
@@ -296,11 +287,7 @@ export class ProactivityInvestigation {
 		for (const message of context.messages) {
 			if (message.role !== "toolResult") continue;
 			const captured = this.evidence.find((entry) => entry.callId === message.toolCallId);
-			if (
-				captured &&
-				readDigest(message.content.map((part) => (part.type === "text" ? part.text : "")).join("\n")) ===
-					captured.description.deliveredDigest
-			)
+			if (captured && sha256Hex(resultText(message.content)) === captured.description.deliveredDigest)
 				this.visibleEvidence.add(captured.description.id);
 		}
 	}

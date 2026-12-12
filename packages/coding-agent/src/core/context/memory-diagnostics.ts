@@ -12,11 +12,10 @@
  */
 
 import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
-import { resolveAutoLearnSettings } from "../learning/auto-learn-settings.ts";
+import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
 import type { KnowledgeCollectionInactiveReason, KnowledgeCollectionStatus } from "../memory/knowledge-collector.ts";
 import { MEMORY_RETRIEVAL_DISABLED_REASON, type TranscriptCoverage } from "../memory/transcript-memory-contracts.ts";
 import type { TranscriptSummaryHeldByKind, TranscriptSummaryHoldKind } from "../memory/transcript-summary-store.ts";
-import type { AutoLearnSettings, AutonomySettings } from "../settings/settings-schema.ts";
 import type { MemoryPolicyRejectionReason } from "./memory-provider-contract.ts";
 import type { MemoryProviderRetrievalStatus, MemoryRetrievalReport } from "./memory-retrieval.ts";
 
@@ -673,10 +672,7 @@ function isKnowledgeNoticeReason(reason: KnowledgeCollectionInactiveReason): rea
  */
 export function knowledgeCollectionNotice(
 	status: KnowledgeCollectionStatus,
-	settings: {
-		getAutonomySettings(): Pick<Required<AutonomySettings>, "mode">;
-		getAutoLearnSettings(): AutoLearnSettings;
-	},
+	settings: AutoLearnSettingsSource,
 ): HarnessNoticeObservation | undefined {
 	if (status.state === "active") return "clear";
 	const reason = status.reason;
@@ -689,10 +685,7 @@ export function knowledgeCollectionNotice(
 			return wordedNotice("budget_exhausted:session", (words) =>
 				words.notices.knowledgeCollection.sessionSpent(KNOWLEDGE_INACTIVE_SENTENCES.budget_exhausted),
 			);
-		if (
-			resolveAutoLearnSettings(settings.getAutonomySettings().mode, settings.getAutoLearnSettings())
-				.knowledgeMaxUsd <= 0
-		)
+		if (readAutoLearnPolicy(settings).autoLearn.knowledgeMaxUsd <= 0)
 			return wordedNotice("budget_exhausted:source", (words) => words.notices.knowledgeCollection.sourceUnpaid);
 		return wordedNotice("budget_exhausted:cap", (words) => words.notices.knowledgeCollection.capReached);
 	}

@@ -24,8 +24,10 @@ import {
 	getOpenAICodexTokenExpiry,
 	OPENAI_CODEX_FEDRAMP_HEADER,
 } from "../../providers/openai-codex-auth.ts";
+import { isNonNullObject, isRecord } from "../value-guards.ts";
 import { awaitAuthorizationInput, parseAuthorizationInput, raceAuthorizationInput } from "./authorization-input.ts";
 import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
+import { getCallbackHost, sendHtml } from "./loopback-callback.ts";
 import { oauthErrorHtml, oauthSuccessHtml } from "./oauth-page.ts";
 import { generatePKCE } from "./pkce.ts";
 import { OAuthRefreshRejectedError, type OAuthRefreshRejection } from "./refresh-rejected-error.ts";
@@ -55,10 +57,6 @@ const SCOPE = "openid profile email offline_access api.connectors.read api.conne
 type OAuthToken = { access: string; refresh: string; expires: number; fedramp?: boolean };
 type TokenOperation = "exchange" | "refresh";
 const TOKEN_EXPIRY_EARLY_REFRESH_MS = 5 * 60 * 1000;
-
-function getCallbackHost(): string {
-	return typeof process !== "undefined" ? process.env.PI_OAUTH_CALLBACK_HOST || "127.0.0.1" : "127.0.0.1";
-}
 
 type DeviceAuthInfo = {
 	deviceAuthId: string;
@@ -121,11 +119,9 @@ function tokenErrorCode(body: string | undefined): string | undefined {
 	} catch {
 		return undefined;
 	}
-	if (!json || typeof json !== "object") return undefined;
-	const record = json as { error?: unknown; code?: unknown };
-	const nested =
-		record.error && typeof record.error === "object" ? (record.error as { code?: unknown }).code : undefined;
-	const code = typeof record.error === "string" ? record.error : typeof nested === "string" ? nested : record.code;
+	if (!isNonNullObject(json)) return undefined;
+	const nested = isNonNullObject(json.error) ? json.error.code : undefined;
+	const code = typeof json.error === "string" ? json.error : typeof nested === "string" ? nested : json.code;
 	return typeof code === "string" && TOKEN_ERROR_CODE.test(code) ? code.toLowerCase() : undefined;
 }
 
@@ -232,7 +228,7 @@ const DEVICE_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 
 async function readDeviceJson(response: Response, what: string): Promise<Record<string, unknown> | null> {
 	const json = await readBoundedJson(response, what);
-	return json && typeof json === "object" && !Array.isArray(json) ? (json as Record<string, unknown>) : null;
+	return isRecord(json) ? json : null;
 }
 
 async function startOpenAICodexDeviceAuth(signal?: AbortSignal): Promise<DeviceAuthInfo> {
@@ -414,40 +410,28 @@ function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
 		try {
 			const url = new URL(req.url || "", "http://localhost");
 			if (url.pathname !== "/auth/callback") {
-				res.statusCode = 404;
-				res.setHeader("Content-Type", "text/html; charset=utf-8");
-				res.end(oauthErrorHtml("Callback route not found."));
+				sendHtml(res, 404, oauthErrorHtml("Callback route not found."));
 				return;
 			}
 			if (callbackState(url.searchParams.get("state") ?? "", state) !== state) {
-				res.statusCode = 400;
-				res.setHeader("Content-Type", "text/html; charset=utf-8");
-				res.end(oauthErrorHtml("State mismatch."));
+				sendHtml(res, 400, oauthErrorHtml("State mismatch."));
 				return;
 			}
 			const providerError = url.searchParams.get("error");
 			if (providerError) {
-				res.statusCode = 400;
-				res.setHeader("Content-Type", "text/html; charset=utf-8");
-				res.end(oauthErrorHtml("OpenAI sign-in did not complete. Return to the terminal."));
+				sendHtml(res, 400, oauthErrorHtml("OpenAI sign-in did not complete. Return to the terminal."));
 				settleWait?.({ error: providerCallbackError(providerError, url.searchParams.get("error_description")) });
 				return;
 			}
 			const code = url.searchParams.get("code");
 			if (!code) {
-				res.statusCode = 400;
-				res.setHeader("Content-Type", "text/html; charset=utf-8");
-				res.end(oauthErrorHtml("Missing authorization code."));
+				sendHtml(res, 400, oauthErrorHtml("Missing authorization code."));
 				return;
 			}
-			res.statusCode = 200;
-			res.setHeader("Content-Type", "text/html; charset=utf-8");
-			res.end(oauthSuccessHtml("OpenAI authentication completed. You can close this window."));
+			sendHtml(res, 200, oauthSuccessHtml("OpenAI authentication completed. You can close this window."));
 			settleWait?.({ code });
 		} catch {
-			res.statusCode = 500;
-			res.setHeader("Content-Type", "text/html; charset=utf-8");
-			res.end(oauthErrorHtml("Internal error while processing OAuth callback."));
+			sendHtml(res, 500, oauthErrorHtml("Internal error while processing OAuth callback."));
 		}
 	});
 

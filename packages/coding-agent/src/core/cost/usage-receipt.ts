@@ -8,7 +8,7 @@ import type { Usage } from "@caupulican/pi-ai";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import { createEmptyUsage } from "../../kernel/usage.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeFinite, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 
 export const USAGE_RECEIPT_CUSTOM_TYPE = "usage_receipt";
 
@@ -24,19 +24,11 @@ export interface UsageReceiptReport extends UsageReceipt {
 	readonly label: string;
 }
 
-function isCost(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
-
-function isTokenCount(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
 /** The receipt itself, its fields checked: a cost that is no finite non-negative number, or a token total that is no count, throws. */
 export function validUsageReceipt(receipt: UsageReceipt): UsageReceipt {
-	if (receipt.costUsd !== undefined && !isCost(receipt.costUsd))
+	if (receipt.costUsd !== undefined && !isNonNegativeFinite(receipt.costUsd))
 		throw new Error("A usage receipt's cost must be a finite non-negative number.");
-	if (receipt.totalTokens !== undefined && !isTokenCount(receipt.totalTokens))
+	if (receipt.totalTokens !== undefined && !isNonNegativeSafeInteger(receipt.totalTokens))
 		throw new Error("A usage receipt's token total must be a non-negative safe integer.");
 	return {
 		...(receipt.costUsd !== undefined ? { costUsd: receipt.costUsd } : {}),
@@ -50,7 +42,10 @@ export function usageReceiptOf(entry: SessionEntry): UsageReceiptReport | undefi
 		return undefined;
 	const { reportId, label, costUsd, totalTokens } = entry.data;
 	if (typeof reportId !== "string" || reportId.length === 0 || typeof label !== "string") return undefined;
-	if ((costUsd !== undefined && !isCost(costUsd)) || (totalTokens !== undefined && !isTokenCount(totalTokens)))
+	if (
+		(costUsd !== undefined && !isNonNegativeFinite(costUsd)) ||
+		(totalTokens !== undefined && !isNonNegativeSafeInteger(totalTokens))
+	)
 		return undefined;
 	return {
 		reportId,

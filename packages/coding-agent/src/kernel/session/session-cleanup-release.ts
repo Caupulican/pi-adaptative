@@ -10,7 +10,6 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomicSync } from "../storage/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../storage/bounded-file.ts";
@@ -45,7 +44,6 @@ export function recordSessionCleanupRelease(
 	parentSessionId: string,
 	by: SessionCleanupCanceller,
 ): void {
-	mkdirSync(orchestrationSessionDir(home, parentSessionId), { recursive: true });
 	const release: SessionCleanupRelease = { releaseId: randomUUID(), by };
 	writeFileAtomicSync(recordFile(home, parentSessionId), `${JSON.stringify(release)}\n`);
 }

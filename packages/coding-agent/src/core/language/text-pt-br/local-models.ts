@@ -57,14 +57,7 @@ export const LOCAL_MODELS = {
 		readinessRunning: "servidor em execução",
 		readinessInstalled: "runtime instalado",
 		readinessMissing: "runtime ausente",
-		probed: (args: {
-			at: string;
-			digestSucceeded: string;
-			digestTotal: string;
-			toolSucceeded: number;
-			toolTotal: number;
-			tokensPerSecond?: number;
-		}) =>
+		probed: (args) =>
 			`sondado em ${args.at}: digest ${args.digestSucceeded}/${args.digestTotal}, chamadas de ferramenta ${args.toolSucceeded}/${args.toolTotal}${args.tokensPerSecond ? `, ~${args.tokensPerSecond} tok/s` : ""}`,
 		unprobed: (ref: string) => `sem sondagem: rode /fitness ${ref}`,
 		transformersRow: (modelId: string, readiness: string, cacheDir: string, probe: string) =>
@@ -75,8 +68,6 @@ export const LOCAL_MODELS = {
 		progress: (stage: string, progress: string) => `  ${stage}: ${progress}`,
 		indented: (progress: string) => `  ${progress}`,
 		installFailed: (stage: string, reason: string) => `A instalação falhou na etapa ${stage}: ${reason}`,
-		installedRegistered: (ref: string, modelRef: string) =>
-			`${ref} instalado e registrado como ${modelRef}. Sondando o fitness…`,
 		installingTransformers: (modelId: string, venvDir: string) =>
 			`Instalando o runtime isolado do Transformers para ${modelId} em ${venvDir}…`,
 		transformersInstallFailed: (error: string) => `A instalação do runtime do Transformers falhou: ${error}`,
@@ -113,6 +104,8 @@ export const LOCAL_MODELS = {
 		prismServerNote: (port: number) =>
 			`O llama-server dele será parado se esta sessão o iniciou; se foi iniciado por outro processo ou sessão do pi, ele continua atendendo em 127.0.0.1:${port} até ser parado à mão.`,
 		removeFailed: (error: string) => `A remoção falhou: ${error}`,
+		weightsRemovedRegistrationFailed: (ref: string, reason: string) =>
+			`Os pesos de ${ref} foram excluídos. A remoção do registro falhou e o relatório de fitness foi mantido. ${reason}`,
 		removed: (ref: string) => `${ref} removido: pesos excluídos, registro e relatório de fitness descartados.`,
 		droppedWeightsRemain: (modelId: string, cacheDir: string) =>
 			`O registro e o relatório de fitness de ${modelId} foram descartados; os pesos em cache continuam em ${cacheDir}.`,
@@ -177,13 +170,7 @@ export const LOCAL_MODELS = {
 				"  3. Rode de novo o seu comando /models: o pi detecta o binário automaticamente.",
 				"Ou instale para o sistema todo a partir de https://ollama.com/download e o pi usa o servidor do sistema.",
 			],
-			transformers: (args: {
-				venvDir: string;
-				cacheDir: string;
-				pythonPath: string;
-				packages: string;
-				torchArgs: string;
-			}) => [
+			transformers: (args) => [
 				"O runtime do Hugging Face Transformers não está instalado para este modelo.",
 				`O pi pode instalá-lo na própria venv em ${args.venvDir} e guardar os pesos em cache em ${args.cacheDir}.`,
 				"Equivalente manual:",

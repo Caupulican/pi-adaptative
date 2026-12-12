@@ -24,8 +24,6 @@ import type { TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
 	type ApiOutcome,
-	type Backoff,
-	backoffDelay,
 	ChannelSendError,
 	ChannelTransport,
 	type ConnectionReport,
@@ -82,10 +80,6 @@ const REFUSED_REASON =
 const DISABLED_REASON =
 	"Slack turned Socket Mode off for the app (link disabled); enable it again in the app's settings. The connection is retried with backoff";
 const UNREACHABLE_REASON = "Slack's Socket Mode connection cannot be opened or kept; it is retried with backoff";
-
-const TRANSIENT_BACKOFF: Backoff = { baseMs: 1000, maxMs: 5 * 60_000 };
-const REFUSED_BACKOFF: Backoff = { baseMs: 5000, maxMs: 5 * 60_000 };
-const TOKEN_BACKOFF: Backoff = { baseMs: 60_000, maxMs: 30 * 60_000 };
 
 interface SlackTokens {
 	readonly app: string;
@@ -316,38 +310,20 @@ export class SlackChannelProvider extends ChannelTransport implements ChannelPro
 		reports: ConnectionReport,
 		signal: AbortSignal,
 	): Promise<void> {
-		let refusals = 0;
-		let rejections = 0;
-		let reloadTokens = false;
 		while (!signal.aborted) {
-			if (reloadTokens) {
-				try {
-					this.readSecrets();
-					reloadTokens = false;
-				} catch (error) {
-					reports.suspend(error instanceof Error ? error.message : TOKEN_REJECTED_REASON);
-					await pause(this.timers, backoffDelay(TOKEN_BACKOFF, ++rejections), signal);
-					continue;
-				}
-			}
 			const opened = await this.call("apps.connections.open", "app", undefined, signal, OPEN_ABORT_MS);
 			if (opened.kind === "stopped") return;
 			const url = opened.kind === "ok" ? opened.payload.url : undefined;
 			if (typeof url === "string" && url.startsWith("wss://")) {
 				const end = await this.connect(url, onInbound, reports, signal);
-				if (end.hello) {
-					refusals = 0;
-					rejections = 0;
-				}
 				if (end.kind === "stopped") return;
 				// Slack announced the end of a connection that worked: the next one opens at once.
 				if (end.kind === "refresh" && end.hello) continue;
 				if (end.kind === "disabled") {
-					reports.suspend(DISABLED_REASON);
-					await pause(this.timers, backoffDelay(REFUSED_BACKOFF, ++refusals), signal);
+					await reports.refused(DISABLED_REASON);
 					continue;
 				}
-				await pause(this.timers, backoffDelay(TRANSIENT_BACKOFF, reports.failed(UNREACHABLE_REASON)), signal);
+				await reports.failed(UNREACHABLE_REASON);
 				continue;
 			}
 			if (opened.kind === "refused" && opened.status === 429) {
@@ -359,23 +335,19 @@ export class SlackChannelProvider extends ChannelTransport implements ChannelPro
 				opened.kind === "refused" &&
 				(opened.status === 401 || opened.status === 403 || (error !== undefined && TOKEN_ERRORS.has(error)))
 			) {
-				reports.suspend(TOKEN_REJECTED_REASON);
-				reloadTokens = true;
-				await pause(this.timers, backoffDelay(TOKEN_BACKOFF, ++rejections), signal);
+				await reports.reloadSecrets(TOKEN_REJECTED_REASON);
 				continue;
 			}
 			// An answer Slack gave on purpose (HTTP 200 without a connection URL): retrying soon changes nothing.
 			if (opened.kind === "ok" || (opened.kind === "refused" && opened.status < 300 && error !== undefined)) {
-				reports.suspend(REFUSED_REASON);
-				await pause(this.timers, backoffDelay(REFUSED_BACKOFF, ++refusals), signal);
+				await reports.refused(REFUSED_REASON);
 				continue;
 			}
-			const failures = reports.failed(
+			await reports.failed(
 				opened.kind === "refused"
 					? `Slack answered apps.connections.open with HTTP ${opened.status}; the connection is retried with backoff`
 					: UNREACHABLE_REASON,
 			);
-			await pause(this.timers, backoffDelay(TRANSIENT_BACKOFF, failures), signal);
 		}
 	}
 

@@ -38,6 +38,7 @@ import {
 } from "./process-identity.ts";
 import { getConfigValueEnvVarNames } from "./resolve-config-value.ts";
 import { PI_SESSION_ROLE_ENV } from "./session-role.ts";
+import { isRecordObject } from "./util/value-guards.ts";
 import { PI_WORKTREE_LANE_ENV } from "./worktree-sync/lane-binding.ts";
 
 /**
@@ -134,8 +135,7 @@ export function daemonGhCredentialPayload(source: NodeJS.ProcessEnv): string {
 export function parseDaemonGhCredentials(text: string): Readonly<Record<string, string>> {
 	if (text.trim() === "") return {};
 	const parsed: unknown = JSON.parse(text);
-	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
-		throw new Error("the gh credential payload is not an object.");
+	if (!isRecordObject(parsed)) throw new Error("the gh credential payload is not an object.");
 	const credentials: Record<string, string> = {};
 	for (const [name, value] of Object.entries(parsed)) {
 		if (!GH_CREDENTIAL_NAMES.includes(name) || typeof value !== "string" || value.length === 0)

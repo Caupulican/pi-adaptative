@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import { createCustomMessage } from "../../kernel/messages.ts";
 import type { AgentMessage, AgentTool } from "../../kernel/types.ts";
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
 
 /** Name of the tool a side trip searches the conversation its brief omits with (see `sideTripHistoryTool`). */
@@ -40,18 +41,10 @@ function firstTermOffset(text: string, terms: readonly string[]): number | undef
 	return low;
 }
 
-function utf8Prefix(text: string, maxBytes: number): string {
-	const bytes = Buffer.from(text);
-	if (bytes.length <= maxBytes) return text;
-	let end = Math.max(0, maxBytes);
-	while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
-	return bytes.subarray(0, end).toString("utf-8");
-}
-
 function boundedLabel(label: string, maxBytes: number): string {
 	if (Buffer.byteLength(label) <= maxBytes) return label;
 	const close = `${ELLIPSIS}] `;
-	return `${utf8Prefix(label.slice(0, -2), maxBytes - Buffer.byteLength(close))}${close}`;
+	return `${utf8PrefixByBytes(label.slice(0, -2), Math.max(0, maxBytes - Buffer.byteLength(close)))}${close}`;
 }
 
 function excerptLine(fullLabel: string, text: string, terms: readonly string[], maxBytes: number): string {

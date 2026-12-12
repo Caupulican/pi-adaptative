@@ -113,12 +113,8 @@ function validateResourceLinks(skillDirectory, content, errors) {
 	}
 }
 
-const argument = process.argv[2];
-if (!argument || process.argv.length !== 3) {
-	console.error("Usage: node validate-skill.mjs <skill-directory>");
-	process.exitCode = 1;
-} else {
-	const skillDirectory = resolve(argument);
+export function validateSkill(skillDirectory) {
+	let name, description;
 	const errors = [];
 	if (!existsSync(skillDirectory) || !lstatSync(skillDirectory).isDirectory()) {
 		errors.push(`skill directory does not exist: ${skillDirectory}`);
@@ -132,6 +128,7 @@ if (!argument || process.argv.length !== 3) {
 			if (lineCount >= 500) errors.push(`SKILL.md must be under 500 lines; found ${lineCount}`);
 
 			const frontmatter = parseFrontmatter(content, errors);
+			name = frontmatter.name;
 			if (!frontmatter.name || !NAME_PATTERN.test(frontmatter.name) || frontmatter.name.length > 64) {
 				errors.push("name must be 1-64 lowercase alphanumeric characters separated by single hyphens");
 			} else if (frontmatter.name !== basename(skillDirectory)) {
@@ -142,7 +139,7 @@ if (!argument || process.argv.length !== 3) {
 				errors.push("description must be a quoted YAML string");
 			} else {
 				try {
-					const description = JSON.parse(frontmatter.description);
+					description = JSON.parse(frontmatter.description);
 					if (typeof description !== "string" || description.length === 0 || description.length > 1000) {
 						errors.push("description must contain 1-1000 characters");
 					}
@@ -169,6 +166,17 @@ if (!argument || process.argv.length !== 3) {
 		}
 	}
 
+	return { errors, name, description };
+}
+
+if (import.meta.main) {
+	const argument = process.argv[2];
+	if (!argument || process.argv.length !== 3) {
+		console.error("Usage: node validate-skill.mjs <skill-directory>");
+		process.exit(1);
+	}
+	const skillDirectory = resolve(argument);
+	const { errors } = validateSkill(skillDirectory);
 	if (errors.length > 0) {
 		for (const error of errors) console.error(`Error: ${error}`);
 		process.exitCode = 1;

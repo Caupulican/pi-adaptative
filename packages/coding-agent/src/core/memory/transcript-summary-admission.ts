@@ -35,7 +35,8 @@
  * Pure apart from the engine call: no filesystem, timers or settings reads.
  */
 
-import { createHash } from "node:crypto";
+import { singleLinePreview } from "@caupulican/pi-ai";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { SemanticDecisionEngine } from "../decision/engine.ts";
 import { decisivelyHolds } from "../decision/evaluation.ts";
 import { isNoulProbability, noulBand } from "../decision/noul.ts";
@@ -47,14 +48,19 @@ import {
 	semanticFailureReceipts,
 	type TypeSafeUsageReceipt,
 } from "../review/system-one-review-port.ts";
-import { isReceiptCount, isReceiptText, parseTypeSafeUsageReceipt } from "../review/typesafe-usage-receipt-codec.ts";
+import { isReceiptText, parseTypeSafeUsageReceipt } from "../review/typesafe-usage-receipt-codec.ts";
 import { JevAdapterFailure, SystemOnePreSendError } from "../system-one/adapter.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import {
+	hasOnlyKeys,
+	isNonNegativeSafeInteger,
+	isPlainRecord,
+	isPositiveSafeInteger,
+	isSha256Hex,
+} from "../util/value-guards.ts";
 import {
 	formatTranscriptNodeHandle,
 	formatTranscriptSourceHandle,
 	type TranscriptCaptureRole,
-	utf8ByteLength,
 } from "./transcript-memory-contracts.ts";
 import type { TranscriptCaptureText } from "./transcript-summary-node.ts";
 
@@ -366,11 +372,6 @@ function admissionState(request: TranscriptSummaryAdmissionRequest): Record<stri
 	};
 }
 
-function boundedReason(text: string): string {
-	const collapsed = text.replace(/\s+/g, " ").trim();
-	return collapsed.length <= MAX_REASON_CHARS ? collapsed : `${collapsed.slice(0, MAX_REASON_CHARS - 1)}…`;
-}
-
 /**
  * The admission port over the session's semantic decision engine. Required: a native-calibrated boolean
  * engine (a self-reported or heuristic confidence is not evidence). Each asked judgment is accepted only
@@ -412,7 +413,7 @@ export function createSemanticSummaryAdmission(deps: SemanticSummaryAdmissionDep
 				contractVersion: TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
 				judged,
 				confidences: {},
-				reason: boundedReason(reason),
+				reason: singleLinePreview(reason, MAX_REASON_CHARS),
 				receipts,
 				requestSent,
 				...(evaluator ? { evaluator } : {}),
@@ -428,7 +429,7 @@ export function createSemanticSummaryAdmission(deps: SemanticSummaryAdmissionDep
 			}
 			const evaluator: TranscriptAdmissionEvaluator = { engineId: engine.id, model: engine.model };
 			const state = admissionState(request);
-			const stateBytes = utf8ByteLength(JSON.stringify(state));
+			const stateBytes = Buffer.byteLength(JSON.stringify(state));
 			if (stateBytes > TRANSCRIPT_SUMMARY_ADMISSION_MAX_STATE_BYTES) {
 				return unavailable(
 					"input_too_large",
@@ -526,11 +527,6 @@ export function createSemanticSummaryAdmission(deps: SemanticSummaryAdmissionDep
 // Node record and approval
 // ---------------------------------------------------------------------------------------------
 
-/** SHA-256 hex of a node's text: binds an admission to the exact text it judged. */
-export function summaryTextDigest(text: string): string {
-	return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
 /**
  * What an accepted model summary records about its admission. A node exists only once admitted, so the
  * disposition is always `accepted`; held, rejected and unavailable outcomes are job records, not nodes.
@@ -541,7 +537,7 @@ export interface TranscriptSummaryAdmissionRecord {
 	judged: TranscriptAdmissionJudgmentId[];
 	confidences: Partial<Record<TranscriptAdmissionJudgmentId, number>>;
 	evaluator: TranscriptAdmissionEvaluator;
-	/** {@link summaryTextDigest} of the admitted text. */
+	/** SHA-256 hex of the admitted text. */
 	textDigest: string;
 	admittedAt: string;
 }
@@ -559,7 +555,7 @@ export function admissionRecordFromResult(
 		judged: [...result.judged],
 		confidences: { ...result.confidences },
 		evaluator: { ...result.evaluator },
-		textDigest: summaryTextDigest(text),
+		textDigest: sha256Hex(text),
 		admittedAt,
 	};
 }
@@ -584,8 +580,7 @@ export function parseSummaryAdmission(value: unknown): TranscriptSummaryAdmissio
 	const fail = (reason: string): TranscriptSummaryAdmissionParse => ({ ok: false, reason: `admission ${reason}` });
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, ADMISSION_RECORD_KEYS)) return fail("is not a known record");
 	const { contractVersion, disposition, judged, confidences, evaluator, textDigest, admittedAt } = value;
-	if (typeof contractVersion !== "number" || !Number.isSafeInteger(contractVersion) || contractVersion < 1)
-		return fail("contractVersion is invalid");
+	if (!isPositiveSafeInteger(contractVersion)) return fail("contractVersion is invalid");
 	if (disposition !== "accepted") return fail("disposition is not accepted");
 	if (!Array.isArray(judged) || judged.length === 0 || judged.length > JUDGMENT_IDS.length)
 		return fail("judged is invalid");
@@ -615,7 +610,7 @@ export function parseSummaryAdmission(value: unknown): TranscriptSummaryAdmissio
 		evaluator.model.length > MAX_EVALUATOR_FIELD_CHARS
 	)
 		return fail("evaluator is invalid");
-	if (typeof textDigest !== "string" || !/^[0-9a-f]{64}$/.test(textDigest)) return fail("textDigest is invalid");
+	if (!isSha256Hex(textDigest)) return fail("textDigest is invalid");
 	if (typeof admittedAt !== "string" || Number.isNaN(Date.parse(admittedAt))) return fail("admittedAt is invalid");
 	return {
 		ok: true,
@@ -642,7 +637,7 @@ export function parseSemanticReceipt(value: unknown): SystemOneReceipt | undefin
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, RECEIPT_KEYS)) return undefined;
 	const { status, reportId, attempt, cause, payload } = value;
 	if (status !== "recorded" && status !== "unrecorded") return undefined;
-	if (!isReceiptText(reportId) || !isReceiptCount(attempt)) return undefined;
+	if (!isReceiptText(reportId) || !isNonNegativeSafeInteger(attempt)) return undefined;
 	if (status === "recorded" && cause !== undefined) return undefined;
 	if (status === "unrecorded" && !isReceiptText(cause)) return undefined;
 	const record = parseTypeSafeUsageReceipt(payload);
@@ -713,7 +708,7 @@ function ownApproval(node: TranscriptSummaryApprovalSubject): TranscriptSummaryA
 	if (node.admission === undefined) return { approved: false, reason: "needs_admission" };
 	if (node.admission.contractVersion !== TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION)
 		return { approved: false, reason: "stale_contract" };
-	if (node.admission.textDigest !== summaryTextDigest(node.text)) return { approved: false, reason: "text_changed" };
+	if (node.admission.textDigest !== sha256Hex(node.text)) return { approved: false, reason: "text_changed" };
 	return { approved: true, basis: "admitted" };
 }
 

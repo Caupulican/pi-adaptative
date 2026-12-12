@@ -12,12 +12,13 @@
  *
  * Exit 0: exported. 2: no credential file or it is not the documented document. 1: Google refused or failed.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { flag, requireOut } from "./live-args.mjs";
+import { join } from "node:path";
+import { exportDirectory, exportJsonReader } from "./lib/export-json.mjs";
+import { flag } from "./live-args.mjs";
 
-const OUT = requireOut("gmail-export");
+const prepareOutput = exportDirectory("gmail-export");
 const credentialsFile = flag("credentials", join(homedir(), ".pi", "agent", "channels", "gmail.credentials"));
 if (!existsSync(credentialsFile)) {
 	console.error("gmail-export: no Gmail credential file (docs/channels.md describes how to create one).");
@@ -67,16 +68,9 @@ try {
 	if (!tokenResponse.ok) throw new Error(`Google refused the credentials (HTTP ${tokenResponse.status}); create a new refresh token with the gmail.readonly scope.`);
 	const accessToken = (await tokenResponse.json()).access_token;
 	if (typeof accessToken !== "string" || !accessToken) throw new Error("Google's answer carried no access token.");
-	const get = async (path, query = {}) => {
-		const url = new URL(`${API}${path}`);
-		for (const [key, value] of Object.entries(query)) url.searchParams.set(key, String(value));
-		const response = await fetch(url, { method: "GET", headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" } });
-		if (!response.ok) throw new Error(`Gmail answered HTTP ${response.status} for GET ${path.replace(/\/[A-Za-z0-9]{8,}$/, "/<id>")}`);
-		return response.json();
-	};
+	const get = exportJsonReader("Gmail", API, `Bearer ${accessToken}`, (path) => path.replace(/\/[A-Za-z0-9]{8,}$/, "/<id>"));
 	const listing = await get("/messages", { maxResults: MAX, q: QUERY });
-	const out = resolve(OUT);
-	mkdirSync(out, { recursive: true });
+	const out = prepareOutput();
 	let written = 0;
 	for (const [index, entry] of (listing.messages ?? []).entries()) {
 		const message = await get(`/messages/${entry.id}`, { format: "full" });

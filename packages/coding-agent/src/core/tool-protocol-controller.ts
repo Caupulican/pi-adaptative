@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { projectTextToolProtocolMessage } from "@caupulican/pi-ai/stream";
 import {
 	formatVariantEnvelope,
 	generateTextToolProtocolPrimer,
-	parseTextToolCalls,
 	TEXT_TOOL_PROTOCOL_VARIANTS,
 	type TextToolProtocolVariant,
 } from "@caupulican/pi-ai/text-tool-protocol";
@@ -12,13 +12,9 @@ import { formatToolRepairStandingRule, type ToolRepairModeName } from "@caupulic
 import type {
 	Api,
 	AssistantMessage,
-	AssistantMessageEventStream,
 	Context,
 	Model,
-	SimpleStreamOptions,
-	TextContent,
 	TextToolProtocolParseEvent,
-	ThinkingContent,
 	Tool,
 	Usage,
 } from "@caupulican/pi-ai/types";
@@ -36,17 +32,18 @@ import {
 import type {
 	ModelAdaptationRule,
 	ModelAdaptationStore,
-	ModelProtocolCalibration,
 	ModelToolProbe,
 	ModelToolProbeVerdict,
 	NativeToolProbeGrade,
 } from "./models/adaptation-store.ts";
+import { formatModelRef } from "./models/model-identity.ts";
 import type { ModelPerfProfile } from "./models/perf-profile.ts";
 import type { RequestAuth } from "./request-auth.ts";
 import type { Settings } from "./settings/settings-schema.ts";
 import type { ToolRecoveryLoggerStats } from "./tool-recovery-logger.ts";
 import { formatToolRepairHealthReport } from "./tool-repair-health.ts";
-import { resolveCurrentToolRepairSettings } from "./tool-repair-settings.ts";
+import { resolveToolRepairSettings } from "./tool-repair-settings.ts";
+import { isRecordObject } from "./util/value-guards.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ToolProtocolControllerSettingsSource {
@@ -94,17 +91,6 @@ const NATIVE_TOOL_PROBE_READ_TOOL = {
 	parameters: Type.Object({ path: Type.String() }),
 } satisfies Tool;
 
-function toolProtocolProbeText(message: AssistantMessage): string {
-	return message.content
-		.filter(
-			(block): block is TextContent | ThinkingContent =>
-				block.type === "text" || (block.type === "thinking" && !block.redacted),
-		)
-		.map((block) => (block.type === "text" ? block.text : block.thinking))
-		.join("\n")
-		.trim();
-}
-
 /** Incomplete trials are reported, never persisted as capability evidence. */
 export type ToolProbeVerdict = ModelToolProbeVerdict | "inconclusive";
 
@@ -135,13 +121,13 @@ export interface ToolProtocolControllerDeps {
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	buildToolFreeSystemPrompt(suffix: string): string;
 	isDisposed(): boolean;
-	probeForAuto(model: Model<Api>): Promise<ToolProbeResult>;
 }
 
 interface ToolProbeRun {
 	readonly model: Model<Api>;
 	readonly modelKey: string;
 	readonly id: string;
+	sample: number;
 }
 
 /** Owns model tool-protocol selection, probing, circuit breaking, and repair teaching. */
@@ -153,7 +139,6 @@ export class ToolProtocolController {
 	private parsedTextProtocolThisTurn = false;
 	private readonly parseFailureKeysThisTurn = new Set<string>();
 	private correctiveSteerCount = 0;
-	private probeUsageReportSeq = 0;
 	private readonly autoProbedModels = new Set<string>();
 	private readonly activeProbes = new Map<string, ToolProbeRun>();
 	/** Restore only the temporary values this no-route run still owns at completion. */
@@ -183,7 +168,7 @@ export class ToolProtocolController {
 
 	getAdaptationRulesForPrompt(): ModelAdaptationRule[] {
 		if (!this.getRepairSettings().teach || this.withheldRouteState) return [];
-		const modelKey = this.modelKey(this.deps.agent.state.model);
+		const modelKey = this.modelKey();
 		return modelKey ? this.deps.adaptationStore.get(modelKey).rules : [];
 	}
 
@@ -191,7 +176,7 @@ export class ToolProtocolController {
 		return resolveModelToolProtocol({
 			model,
 			settingsOverride: this.getRepairSettings().textProtocol,
-			adaptation: this.deps.adaptationStore.get(this.modelRef(model)),
+			adaptation: this.deps.adaptationStore.get(formatModelRef(model)),
 		});
 	}
 
@@ -212,7 +197,7 @@ export class ToolProtocolController {
 		) {
 			return;
 		}
-		const modelKey = this.modelRef(model);
+		const modelKey = formatModelRef(model);
 		this.deps.emitWarning(
 			resolution.reasonCode === "probe_no_working_path"
 				? `No certified tool-call route remains for ${modelKey}; the failed text protocol stays disabled and native support is not proven. This non-routed turn has no automatic escalation. Run /toolprobe ${modelKey} after changing provider conditions or select a model with a working tool route.`
@@ -234,18 +219,14 @@ export class ToolProtocolController {
 		this.withheldRouteState = undefined;
 	}
 
-	getToolProbeVerdict(model: Model<Api>): ModelToolProbeVerdict | undefined {
-		return this.deps.adaptationStore.get(this.modelRef(model)).toolProbe?.status;
-	}
-
 	/** Measured prefill/decode speed for a model on this host, when it has served requests here. */
 	getPerfProfile(model: Model<Api>): ModelPerfProfile | undefined {
-		return this.deps.adaptationStore.get(this.modelRef(model)).perf;
+		return this.deps.adaptationStore.get(formatModelRef(model)).perf;
 	}
 
 	/** The full persisted `/toolprobe` record (status, grade, time), for calibration evidence views. */
 	getToolProbe(model: Model<Api>): ModelToolProbe | undefined {
-		return this.deps.adaptationStore.get(this.modelRef(model)).toolProbe;
+		return this.deps.adaptationStore.get(formatModelRef(model)).toolProbe;
 	}
 
 	async probeToolCalling(target?: string): Promise<ToolProbeReport> {
@@ -257,7 +238,7 @@ export class ToolProtocolController {
 	}
 
 	async probeToolCallingForModel(model: Model<Api>): Promise<ToolProbeResult> {
-		const run: ToolProbeRun = { model, modelKey: this.modelRef(model), id: randomUUID() };
+		const run: ToolProbeRun = { model, modelKey: formatModelRef(model), id: randomUUID(), sample: 0 };
 		this.activeProbes.set(run.modelKey, run);
 		try {
 			return await this.runToolProbe(run);
@@ -272,60 +253,47 @@ export class ToolProtocolController {
 	}
 
 	private async runToolProbe(run: ToolProbeRun): Promise<ToolProbeResult> {
-		const modelKey = run.modelKey;
-		const probedAt = new Date().toISOString();
+		const model = run.modelKey;
+		let probedAt = new Date().toISOString();
 		let nativeGrade: NativeToolProbeGrade = "absent";
-		let diagnostic: string | undefined;
 		try {
 			this.assertCurrentProbe(run);
 			nativeGrade = await this.gradeNativeToolCallingForModel(run, "pi-native-probe");
-			if (nativeGrade === "task") {
-				this.storeToolProbe(run, {
-					version: MODEL_TOOL_PROTOCOL_VERSION,
-					status: "native",
-					probedAt,
-					nativeGrade,
-				});
-				return { model: modelKey, verdict: "native", nativeGrade };
+			let diagnostic: string | undefined;
+			let variant: TextToolProtocolVariant | undefined;
+			if (nativeGrade !== "task") {
+				diagnostic =
+					nativeGrade === "echo-only"
+						? "Native echo probe passed but task-scale read probe failed."
+						: "Native task-scale read and echo probes did not produce provider-native tool calls.";
+				variant = await this.calibrateTextToolProtocolForModel(run);
+				if (variant) probedAt = new Date().toISOString();
+				else diagnostic += ` Text protocol variants failed: ${TEXT_TOOL_PROTOCOL_VARIANTS.join(", ")}`;
 			}
-			diagnostic =
-				nativeGrade === "echo-only"
-					? "Native echo probe passed but task-scale read probe failed."
-					: "Native task-scale read and echo probes did not produce provider-native tool calls.";
-			const calibrated = await this.calibrateTextToolProtocolForModel(run);
-			if (calibrated.status === "calibrated") {
-				this.storeToolProbe(
-					run,
-					{
-						version: MODEL_TOOL_PROTOCOL_VERSION,
-						status: "text-protocol",
-						probedAt: calibrated.calibratedAt,
-						variant: calibrated.variant,
-						nativeGrade,
-						diagnostic,
-					},
-					{ version: MODEL_TOOL_PROTOCOL_VERSION, ...calibrated },
-				);
-				return { model: modelKey, verdict: "text-protocol", variant: calibrated.variant, nativeGrade, diagnostic };
-			}
-			diagnostic = `${diagnostic ? `${diagnostic} ` : ""}Text protocol variants failed: ${calibrated.variantsTried.join(", ")}`;
-			this.storeToolProbe(run, {
-				version: MODEL_TOOL_PROTOCOL_VERSION,
-				status: "none",
+			this.assertCurrentProbe(run);
+			const status = nativeGrade === "task" ? "native" : variant ? "text-protocol" : "none";
+			const version = MODEL_TOOL_PROTOCOL_VERSION;
+			const evidence = { nativeGrade, ...(variant && { variant }), ...(diagnostic && { diagnostic }) };
+			this.deps.adaptationStore.setToolProbe(
+				model,
+				{ version, status, probedAt, ...evidence },
 				probedAt,
-				nativeGrade,
-				diagnostic,
-			});
-			return { model: modelKey, verdict: "none", nativeGrade, diagnostic };
+				variant ? { version, status: "calibrated", variant, calibratedAt: probedAt } : undefined,
+			);
+			return { model, verdict: status, ...evidence };
 		} catch (error) {
-			diagnostic = error instanceof Error ? error.message : String(error);
-			return { model: modelKey, verdict: "inconclusive", nativeGrade, diagnostic };
+			return {
+				model,
+				verdict: "inconclusive",
+				nativeGrade,
+				diagnostic: error instanceof Error ? error.message : String(error),
+			};
 		}
 	}
 
 	handleTextProtocolParse(event: TextToolProtocolParseEvent & { failureClass?: string }): void {
 		this.parseObservedThisTurn = true;
-		const modelKey = `${event.provider}/${event.model}`;
+		const modelKey = formatModelRef({ provider: event.provider, id: event.model });
 		if (event.status === "parsed") {
 			this.parsedTextProtocolThisTurn = true;
 			return;
@@ -393,33 +361,33 @@ export class ToolProtocolController {
 		if (protocol === false || protocol === true || !protocol?.variant) return;
 		const response = this.deps.findLastAssistantMessage();
 		if (!response) return;
-		const responseText = response.content
-			.filter((content): content is TextContent => content.type === "text")
-			.map((content) => content.text)
-			.join("\n");
-		if (!responseText) return;
-
-		const parsed = parseTextToolCalls(responseText, this.deps.agent.state.tools);
-		const attempted = parsed.attempted || this.looksLikeTextProtocolAttempt(responseText);
-		if (!attempted) return;
+		const model = this.deps.agent.state.model;
+		const { callCount, failure, protocolAttempted, textLength } = projectTextToolProtocolMessage(
+			response,
+			model,
+			this.deps.agent.state.tools,
+			"observation",
+		);
+		if (
+			!protocolAttempted &&
+			!response.content.some((block) => block.type === "text" && this.looksLikeTextProtocolAttempt(block.text))
+		)
+			return;
 		this.handleTextProtocolParse({
-			provider: this.deps.agent.state.model.provider,
-			model: this.deps.agent.state.model.id,
+			provider: model.provider,
+			model: model.id,
 			variant: protocol.variant,
-			status: parsed.calls.length > 0 ? "parsed" : "failed",
-			reason: parsed.failure,
-			callCount: parsed.calls.length,
-			textLength: responseText.length,
+			status: callCount > 0 ? "parsed" : "failed",
+			reason: failure,
+			callCount,
+			textLength,
 		});
 		this.completeParseFailureEpisode();
 	}
 
 	tagAdaptationRuleTeaching(event: ToolArgumentValidationTelemetryEvent): ToolArgumentValidationTelemetryEvent {
 		if (!this.getRepairSettings().teach || event.taught !== "none") return event;
-		const modelKey =
-			event.provider && event.model
-				? `${event.provider}/${event.model}`
-				: this.modelKey(this.deps.agent.state.model);
+		const modelKey = this.modelKey(event);
 		if (!modelKey) return event;
 		try {
 			const rules = this.deps.adaptationStore.get(modelKey).rules;
@@ -433,10 +401,7 @@ export class ToolProtocolController {
 
 	handleAdaptationTelemetry(event: ToolArgumentValidationTelemetryEvent): void {
 		if (!this.getRepairSettings().teach || (event.outcome !== "repaired" && event.outcome !== "bounced")) return;
-		const modelKey =
-			event.provider && event.model
-				? `${event.provider}/${event.model}`
-				: this.modelKey(this.deps.agent.state.model);
+		const modelKey = this.modelKey(event);
 		if (!modelKey) return;
 		try {
 			const modes =
@@ -474,11 +439,10 @@ export class ToolProtocolController {
 	}
 
 	maybeAutoProbe(model: Model<Api>): void {
-		const modelKey = this.modelRef(model);
+		const modelKey = formatModelRef(model);
 		if (this.autoProbedModels.has(modelKey) || this.hasFreshToolProbeVerdict(modelKey)) return;
 		this.autoProbedModels.add(modelKey);
-		void this.deps
-			.probeForAuto(model)
+		void this.probeToolCallingForModel(model)
 			.then((result) => {
 				if (this.deps.isDisposed()) return;
 				const detail =
@@ -516,22 +480,34 @@ export class ToolProtocolController {
 	}
 
 	getRepairSettings() {
-		return resolveCurrentToolRepairSettings(this.deps.settingsManager.settings);
+		return resolveToolRepairSettings(this.deps.settingsManager.settings);
 	}
 
-	private modelKey(model: Model<Api> | undefined): string | undefined {
-		return model ? this.modelRef(model) : undefined;
+	private modelKey(event?: ToolArgumentValidationTelemetryEvent): string | undefined {
+		if (event?.provider && event.model) return formatModelRef({ provider: event.provider, id: event.model });
+		const model = this.deps.agent.state.model;
+		return model ? formatModelRef(model) : undefined;
 	}
 
-	private modelRef(model: Model<Api>): string {
-		return `${model.provider}/${model.id}`;
-	}
-
-	private async streamForProbe(run: ToolProbeRun, context: Context, options: SimpleStreamOptions) {
+	/** All samples use the same provider request, usage accounting and completion fence. */
+	private async probeCall(
+		run: ToolProbeRun,
+		tool: Tool,
+		instruction: string,
+		kind: string,
+		variant?: TextToolProtocolVariant,
+	) {
 		this.assertCurrentProbe(run);
+		const base = variant
+			? generateTextToolProtocolPrimer([tool], { variant })
+			: (this.deps.agent.state.systemPrompt ?? "").trim();
+		const context: Context = {
+			systemPrompt: base ? `${base}\n\n${instruction}` : instruction,
+			messages: [{ role: "user", content: [{ type: "text", text: instruction }], timestamp: Date.now() }],
+			...(!variant && { tools: [tool] }),
+		};
 		const auth = await resolveProviderRequestAuthOptions({
 			model: run.model,
-			...options,
 			getApiKey: this.deps.agent.getApiKey,
 			resolveProviderRequestAuth:
 				this.deps.agent.resolveProviderRequestAuth ??
@@ -540,24 +516,19 @@ export class ToolProtocolController {
 					: undefined),
 		});
 		this.assertCurrentProbe(run);
-		auth.requestGuard?.(auth.model, options.signal);
-		return this.deps.agent.streamFn(auth.model, context, { ...options, ...auth });
-	}
-
-	private nextProbeUsageReportId(model: Model<Api>, kind: string): string {
-		return `tool-probe:${this.modelRef(model)}:${kind}:${this.probeUsageReportSeq++}`;
-	}
-
-	private async resolveProbeStreamCountingUsage(
-		run: ToolProbeRun,
-		stream: AssistantMessageEventStream,
-		label: string,
-		reportId: string,
-	): Promise<AssistantMessage> {
+		auth.requestGuard?.(auth.model, undefined);
+		const stream = await this.deps.agent.streamFn(auth.model, context, {
+			textToolCallProtocol: false,
+			maxRetries: 0,
+			temperature: 0,
+			maxTokens: tool === TEXT_TOOL_PROTOCOL_ECHO_TOOL ? 256 : 768,
+			...auth,
+		});
+		const reportId = `tool-probe:${run.modelKey}:${kind}:${run.id}:${run.sample++}`;
 		const message = await stream.result();
 		const usage = message.usage;
 		if (usage && (usage.cost.total > 0 || usage.totalTokens > 0)) {
-			this.deps.addSpawnedUsage(usage, { label, reportId });
+			this.deps.addSpawnedUsage(usage, { label: variant ? "text-protocol-calibration" : "tool-probe", reportId });
 		}
 		this.assertCurrentProbe(run);
 		// A transport failure, cancellation, or truncated response proves neither tool support nor
@@ -567,96 +538,16 @@ export class ToolProtocolController {
 				`Tool probe incomplete (${message.stopReason})${message.errorMessage ? `: ${message.errorMessage}` : ""}`,
 			);
 		}
-		return message;
-	}
-
-	private textProtocolCalibrationContext(variant: TextToolProtocolVariant, token: string): Context {
-		const primer = generateTextToolProtocolPrimer([TEXT_TOOL_PROTOCOL_ECHO_TOOL], { variant });
-		const exactEnvelope = formatVariantEnvelope(variant, "echo", JSON.stringify({ data: token }));
-		const instruction = `Text tool protocol calibration trial. Call echo, data exactly "${token}". Output only:\n${exactEnvelope}`;
-		return {
-			systemPrompt: `${primer}\n\n${instruction}`,
-			messages: [{ role: "user", content: [{ type: "text", text: instruction }], timestamp: Date.now() }],
-		};
-	}
-
-	private textProtocolTaskCalibrationContext(variant: TextToolProtocolVariant): Context {
-		const primer = generateTextToolProtocolPrimer([TEXT_TOOL_PROTOCOL_TASK_EDIT_TOOL], { variant });
-		const argumentsJson = JSON.stringify(TEXT_TOOL_PROTOCOL_TASK_EDIT_ARGUMENTS);
-		const exactEnvelope = formatVariantEnvelope(variant, "edit", argumentsJson);
-		const instruction = `Text tool protocol calibration trial: task-scale nested edit. Call edit with this exact multiline escaped payload. Output only:\n${exactEnvelope}`;
-		return {
-			systemPrompt: `${primer}\n\n${instruction}`,
-			messages: [{ role: "user", content: [{ type: "text", text: instruction }], timestamp: Date.now() }],
-		};
-	}
-
-	private messageHasToolCallWithStringArgument(
-		message: AssistantMessage,
-		toolName: string,
-		argName: string,
-		argValue: string,
-	): boolean {
-		return message.content.some((block) => {
-			if (block.type !== "toolCall" || block.name !== toolName) return false;
-			const args = block.arguments as unknown;
-			return (
-				typeof args === "object" &&
-				args !== null &&
-				!Array.isArray(args) &&
-				(args as Record<string, unknown>)[argName] === argValue
+		const projection = variant ? projectTextToolProtocolMessage(message, run.model, [tool], reportId) : undefined;
+		if (projection && projection.callCount === 0) return [];
+		return (projection?.message ?? message).content
+			.filter((block) => block.type === "toolCall")
+			.filter(
+				(call) =>
+					call.name === tool.name &&
+					isRecordObject(call.arguments) &&
+					(call.source === "text-protocol") === Boolean(variant),
 			);
-		});
-	}
-
-	private nativeToolProbeSystemPrompt(instruction: string): string {
-		const base = (this.deps.agent.state.systemPrompt ?? "").trim();
-		return base ? `${base}\n\n${instruction}` : instruction;
-	}
-
-	private async runNativeToolProbeTrial(
-		run: ToolProbeRun,
-		instruction: string,
-		tool: Tool,
-		maxTokens: number,
-		reportKind: string,
-		argName: string,
-		argValue: string,
-	): Promise<boolean> {
-		const stream = await this.streamForProbe(
-			run,
-			{
-				systemPrompt: this.nativeToolProbeSystemPrompt(instruction),
-				messages: [{ role: "user", content: [{ type: "text", text: instruction }], timestamp: Date.now() }],
-				tools: [tool],
-			},
-			{ textToolCallProtocol: false, maxRetries: 0, temperature: 0, maxTokens },
-		);
-		const message = await this.resolveProbeStreamCountingUsage(
-			run,
-			stream,
-			"tool-probe",
-			this.nextProbeUsageReportId(run.model, reportKind),
-		);
-		return this.messageHasToolCallWithStringArgument(message, tool.name, argName, argValue);
-	}
-
-	private async runNativeReadTaskProbeTrial(run: ToolProbeRun, path: string): Promise<boolean> {
-		const instruction = `Native tool-call capability probe: task-scale read. Provider-native call only: read once, path exactly "${path}".`;
-		return this.runNativeToolProbeTrial(
-			run,
-			instruction,
-			NATIVE_TOOL_PROBE_READ_TOOL,
-			768,
-			"read-task",
-			"path",
-			path,
-		);
-	}
-
-	private async runNativeEchoToolProbeTrial(run: ToolProbeRun, token: string): Promise<boolean> {
-		const instruction = `Native tool-call capability probe: echo-only. Provider-native call only: echo, data exactly "${token}".`;
-		return this.runNativeToolProbeTrial(run, instruction, TEXT_TOOL_PROTOCOL_ECHO_TOOL, 256, "echo", "data", token);
 	}
 
 	private async gradeNativeToolCallingForModel(run: ToolProbeRun, token: string): Promise<NativeToolProbeGrade> {
@@ -666,83 +557,54 @@ export class ToolProtocolController {
 		);
 		writeFileSync(path, token, "utf-8");
 		try {
-			if (await this.runNativeReadTaskProbeTrial(run, path)) return "task";
-			if (await this.runNativeEchoToolProbeTrial(run, token)) return "echo-only";
-			return "absent";
+			const reads = await this.probeCall(
+				run,
+				NATIVE_TOOL_PROBE_READ_TOOL,
+				`Native tool-call capability probe: task-scale read. Provider-native call only: read once, path exactly "${path}".`,
+				"read-task",
+			);
+			if (reads.some((call) => call.arguments.path === path)) return "task";
+			const echoes = await this.probeCall(
+				run,
+				TEXT_TOOL_PROTOCOL_ECHO_TOOL,
+				`Native tool-call capability probe: echo-only. Provider-native call only: echo, data exactly "${token}".`,
+				"echo",
+			);
+			return echoes.some((call) => call.arguments.data === token) ? "echo-only" : "absent";
 		} finally {
 			rmSync(path, { force: true });
 		}
 	}
 
-	private async runTextProtocolTrial(
-		run: ToolProbeRun,
-		variant: TextToolProtocolVariant,
-		token: string,
-	): Promise<boolean> {
-		const stream = await this.streamForProbe(run, this.textProtocolCalibrationContext(variant, token), {
-			textToolCallProtocol: false,
-			maxRetries: 0,
-			temperature: 0,
-			maxTokens: 256,
-		});
-		const message = await this.resolveProbeStreamCountingUsage(
-			run,
-			stream,
-			"text-protocol-calibration",
-			this.nextProbeUsageReportId(run.model, `text-protocol:${variant}`),
-		);
-		const text = toolProtocolProbeText(message);
-		if (!text) return false;
-		const parsed = parseTextToolCalls(text, [TEXT_TOOL_PROTOCOL_ECHO_TOOL]);
-		if (!parsed.calls.some((call) => call.name === "echo" && call.arguments.data === token)) return false;
-
-		const taskStream = await this.streamForProbe(run, this.textProtocolTaskCalibrationContext(variant), {
-			textToolCallProtocol: false,
-			maxRetries: 0,
-			temperature: 0,
-			maxTokens: 768,
-		});
-		const taskMessage = await this.resolveProbeStreamCountingUsage(
-			run,
-			taskStream,
-			"text-protocol-calibration",
-			this.nextProbeUsageReportId(run.model, `text-protocol-task:${variant}`),
-		);
-		const taskText = toolProtocolProbeText(taskMessage);
-		if (!taskText) return false;
-		const taskParsed = parseTextToolCalls(taskText, [TEXT_TOOL_PROTOCOL_TASK_EDIT_TOOL]);
-		return taskParsed.calls.some(
-			(call) =>
-				call.name === "edit" &&
-				JSON.stringify(call.arguments) === JSON.stringify(TEXT_TOOL_PROTOCOL_TASK_EDIT_ARGUMENTS),
-		);
-	}
-
-	private async calibrateTextToolProtocolForModel(
-		run: ToolProbeRun,
-	): Promise<
-		| { status: "calibrated"; variant: TextToolProtocolVariant; calibratedAt: string }
-		| { status: "failed"; attemptedAt: string; variantsTried: string[] }
-	> {
-		const variantsTried: string[] = [];
-		for (const variant of TEXT_TOOL_PROTOCOL_VARIANTS) {
-			variantsTried.push(variant);
-			let passed = true;
+	private async calibrateTextToolProtocolForModel(run: ToolProbeRun): Promise<TextToolProtocolVariant | undefined> {
+		const edit = TEXT_TOOL_PROTOCOL_TASK_EDIT_TOOL;
+		const echo = TEXT_TOOL_PROTOCOL_ECHO_TOOL;
+		const editJson = JSON.stringify(TEXT_TOOL_PROTOCOL_TASK_EDIT_ARGUMENTS);
+		variants: for (const variant of TEXT_TOOL_PROTOCOL_VARIANTS) {
+			const editEnvelope = formatVariantEnvelope(variant, edit.name, editJson);
 			for (let trial = 0; trial < TEXT_TOOL_PROTOCOL_TRIALS_PER_VARIANT; trial++) {
-				if (!(await this.runTextProtocolTrial(run, variant, `pi-calibration-${trial + 1}`))) {
-					passed = false;
-					break;
-				}
+				const token = `pi-calibration-${trial + 1}`;
+				const echoEnvelope = formatVariantEnvelope(variant, echo.name, JSON.stringify({ data: token }));
+				const echoes = await this.probeCall(
+					run,
+					echo,
+					`Text tool protocol calibration trial. Call echo, data exactly "${token}". Output only:\n${echoEnvelope}`,
+					`text-protocol:${variant}`,
+					variant,
+				);
+				if (!echoes.some((call) => call.arguments.data === token)) continue variants;
+				const edits = await this.probeCall(
+					run,
+					edit,
+					`Text tool protocol calibration trial: task-scale nested edit. Call edit with this exact multiline escaped payload. Output only:\n${editEnvelope}`,
+					`text-protocol-task:${variant}`,
+					variant,
+				);
+				if (!edits.some((call) => JSON.stringify(call.arguments) === editJson)) continue variants;
 			}
-			if (passed) {
-				this.assertCurrentProbe(run);
-				const calibratedAt = new Date().toISOString();
-				return { status: "calibrated", variant, calibratedAt };
-			}
+			return variant;
 		}
-
-		const attemptedAt = new Date().toISOString();
-		return { status: "failed", attemptedAt, variantsTried };
+		return undefined;
 	}
 
 	private formatToolProbeReport(results: readonly ToolProbeResult[]): string {
@@ -763,11 +625,6 @@ export class ToolProtocolController {
 			);
 		}
 		return lines.join("\n");
-	}
-
-	private storeToolProbe(run: ToolProbeRun, probe: ModelToolProbe, protocol?: ModelProtocolCalibration): void {
-		this.assertCurrentProbe(run);
-		this.deps.adaptationStore.setToolProbe(run.modelKey, probe, probe.probedAt, protocol);
 	}
 
 	private async resolveToolProbeModels(target?: string): Promise<Model<Api>[]> {
@@ -816,7 +673,7 @@ export class ToolProtocolController {
 		// A fully parsed turn with no bounced calls is the explicit clean boundary for every
 		// in-memory episode. A parsed sibling alongside any bounce deliberately does not reset it.
 		if (!this.parsedTextProtocolThisTurn || this.parseFailureKeysThisTurn.size > 0) return;
-		const modelKey = this.modelKey(this.deps.agent.state.model);
+		const modelKey = this.modelKey();
 		if (modelKey) this.clearParseFailuresForModel(modelKey);
 	}
 

@@ -3,10 +3,10 @@
  * Used by both edit.ts (for execution) and tool-execution.ts (for preview rendering).
  */
 
-import { createHash } from "node:crypto";
 import * as Diff from "diff";
 import { constants } from "fs";
 import { access, readFile } from "fs/promises";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { EditSourceSplice } from "./edit-byte-codec.ts";
 import { decodeEditDocument } from "./edit-byte-codec.ts";
 import { resolveToCwd } from "./path-utils.ts";
@@ -21,10 +21,6 @@ export function detectLineEnding(content: string): "\r\n" | "\n" {
 
 export function normalizeToLF(text: string): string {
 	return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-}
-
-export function digestNormalizedEditSource(content: string): string {
-	return createHash("sha256").update(content, "utf8").digest("hex");
 }
 
 export function restoreLineEndings(text: string, ending: "\r\n" | "\n"): string {
@@ -275,7 +271,7 @@ function formatEditFailureContext(content: string, oldText: string, range?: Edit
 	const start = Math.max(0, anchorLine - 2);
 	const end = Math.min(contentLines.length, start + EDIT_FAILURE_CONTEXT_LINES);
 	const numbered = contentLines.slice(start, end).map((line, index) => `${start + index + 1} | ${line}`);
-	const header = `Current source sha256 ${digestNormalizedEditSource(content).slice(0, 12)}, lines ${start + 1}-${end}:`;
+	const header = `Current source sha256 ${sha256Hex(content).slice(0, 12)}, lines ${start + 1}-${end}:`;
 	const context = `${header}\n${numbered.join("\n")}`;
 	if (context.length <= EDIT_FAILURE_CONTEXT_CHARS) return context;
 	return `${context.slice(0, EDIT_FAILURE_CONTEXT_CHARS - 2)}\n…`;
@@ -640,108 +636,58 @@ export function generateDiffString(
 	let lastWasChange = false;
 	let firstChangedLine: number | undefined;
 
+	const emit = (prefix: string, number: number | "", line: string) => {
+		output.push(`${prefix}${String(number).padStart(lineNumWidth, " ")} ${line}`);
+	};
+	const context = (lines: string[]) => {
+		for (const line of lines) emit(" ", oldLineNum++, line);
+		newLineNum += lines.length;
+	};
+	const omit = (count: number) => {
+		emit(" ", "", "...");
+		oldLineNum += count;
+		newLineNum += count;
+	};
+
 	for (let i = 0; i < parts.length; i++) {
 		const part = parts[i];
 		const raw = part.value.split("\n");
-		if (raw[raw.length - 1] === "") {
-			raw.pop();
-		}
+		if (raw.at(-1) === "") raw.pop();
 
 		if (part.added || part.removed) {
-			// Capture the first changed line (in the new file)
-			if (firstChangedLine === undefined) {
-				firstChangedLine = newLineNum;
-			}
-
-			// Show the change
+			firstChangedLine ??= newLineNum;
 			for (const line of raw) {
-				if (part.added) {
-					const lineNum = String(newLineNum).padStart(lineNumWidth, " ");
-					output.push(`+${lineNum} ${line}`);
-					newLineNum++;
-				} else {
-					// removed
-					const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-					output.push(`-${lineNum} ${line}`);
-					oldLineNum++;
-				}
+				if (part.added) emit("+", newLineNum++, line);
+				else emit("-", oldLineNum++, line);
 			}
 			lastWasChange = true;
-		} else {
-			// Context lines - only show a few before/after changes
-			const nextPartIsChange = i < parts.length - 1 && (parts[i + 1].added || parts[i + 1].removed);
-			const hasLeadingChange = lastWasChange;
-			const hasTrailingChange = nextPartIsChange;
-
-			if (hasLeadingChange && hasTrailingChange) {
-				if (raw.length <= contextLines * 2) {
-					for (const line of raw) {
-						const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-						output.push(` ${lineNum} ${line}`);
-						oldLineNum++;
-						newLineNum++;
-					}
-				} else {
-					const leadingLines = raw.slice(0, contextLines);
-					const trailingLines = raw.slice(raw.length - contextLines);
-					const skippedLines = raw.length - leadingLines.length - trailingLines.length;
-
-					for (const line of leadingLines) {
-						const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-						output.push(` ${lineNum} ${line}`);
-						oldLineNum++;
-						newLineNum++;
-					}
-
-					output.push(` ${"".padStart(lineNumWidth, " ")} ...`);
-					oldLineNum += skippedLines;
-					newLineNum += skippedLines;
-
-					for (const line of trailingLines) {
-						const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-						output.push(` ${lineNum} ${line}`);
-						oldLineNum++;
-						newLineNum++;
-					}
-				}
-			} else if (hasLeadingChange) {
-				const shownLines = raw.slice(0, contextLines);
-				const skippedLines = raw.length - shownLines.length;
-
-				for (const line of shownLines) {
-					const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-					output.push(` ${lineNum} ${line}`);
-					oldLineNum++;
-					newLineNum++;
-				}
-
-				if (skippedLines > 0) {
-					output.push(` ${"".padStart(lineNumWidth, " ")} ...`);
-					oldLineNum += skippedLines;
-					newLineNum += skippedLines;
-				}
-			} else if (hasTrailingChange) {
-				const skippedLines = Math.max(0, raw.length - contextLines);
-				if (skippedLines > 0) {
-					output.push(` ${"".padStart(lineNumWidth, " ")} ...`);
-					oldLineNum += skippedLines;
-					newLineNum += skippedLines;
-				}
-
-				for (const line of raw.slice(skippedLines)) {
-					const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-					output.push(` ${lineNum} ${line}`);
-					oldLineNum++;
-					newLineNum++;
-				}
-			} else {
-				// Skip these context lines entirely
-				oldLineNum += raw.length;
-				newLineNum += raw.length;
-			}
-
-			lastWasChange = false;
+			continue;
 		}
+
+		const next = parts[i + 1];
+		const beforeChange = next?.added || next?.removed;
+		if (lastWasChange && beforeChange) {
+			if (raw.length <= contextLines * 2) context(raw);
+			else {
+				const leading = raw.slice(0, contextLines);
+				const trailing = raw.slice(raw.length - contextLines);
+				context(leading);
+				omit(raw.length - leading.length - trailing.length);
+				context(trailing);
+			}
+		} else if (lastWasChange) {
+			const leading = raw.slice(0, contextLines);
+			context(leading);
+			if (leading.length < raw.length) omit(raw.length - leading.length);
+		} else if (beforeChange) {
+			const skipped = Math.max(0, raw.length - contextLines);
+			if (skipped > 0) omit(skipped);
+			context(raw.slice(skipped));
+		} else {
+			oldLineNum += raw.length;
+			newLineNum += raw.length;
+		}
+		lastWasChange = false;
 	}
 
 	return { diff: output.join("\n"), firstChangedLine };
@@ -806,7 +752,7 @@ export async function computeEditsPlannedDiff(
 		return {
 			...generateDiffString(baseContent, newContent),
 			plan,
-			sourceDigest: digestNormalizedEditSource(normalizedContent),
+			sourceDigest: sha256Hex(normalizedContent),
 		};
 	} catch (err) {
 		return { error: err instanceof Error ? err.message : String(err) };

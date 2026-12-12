@@ -1,6 +1,5 @@
 import type { SessionEntry } from "../kernel/node.ts";
-import { resolveAutoLearnSettings } from "./learning/auto-learn-settings.ts";
-import type { AutoLearnSettings, AutonomyMode } from "./settings/settings-schema.ts";
+import type { readAutoLearnPolicy } from "./learning/auto-learn-settings.ts";
 import { utf8PrefixByBytes } from "./util/bounded-value.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
@@ -148,18 +147,17 @@ export type SkillEvolutionEligibility =
  * `existingSkill`; the create path refuses an existing file on its own.
  */
 export function checkSkillEvolutionEligibility(
-	autonomyMode: AutonomyMode,
-	autoLearnSettings?: AutoLearnSettings,
+	policy: ReturnType<typeof readAutoLearnPolicy> | undefined,
 	existingSkill?: SkillBodyEdit,
 ): SkillEvolutionEligibility {
-	if (autonomyMode === "off") {
+	if (!policy || policy.mode === "off") {
 		return {
 			eligible: false,
 			disposition: "ineligible",
 			reason: "autonomy mode is off; skill evolution requires owner approval",
 		};
 	}
-	const resolved = resolveAutoLearnSettings(autonomyMode, autoLearnSettings);
+	const { mode: autonomyMode, autoLearn: resolved } = policy;
 	if (!resolved.enabled) {
 		return { eligible: false, disposition: "ineligible", reason: "autoLearn is disabled in settings" };
 	}

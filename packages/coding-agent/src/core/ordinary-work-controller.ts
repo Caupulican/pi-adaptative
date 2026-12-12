@@ -45,7 +45,7 @@ import {
 import { isCompatibleOwnerSourceEntry, isOwnerSpokenInputId, type OwnerInputDelivery } from "./owner-input-ledger.ts";
 import { ownerRequestForJudge } from "./security/owner-paste-boundary.ts";
 import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
-import { entryTurnOrigin, isDecisiveOrigin } from "./turn-origin.ts";
+import { entryTurnOrigin, isDecisiveOrigin, matchesOwnerBatch } from "./turn-origin.ts";
 import { alarmAt, SYSTEM_TIMER_PORT, type TimerPort, type TimerSource, type WallAlarm } from "./util/timer-port.ts";
 
 export type { OrdinaryWorkRecord, OrdinaryWorkStatus } from "./ordinary-work-store.ts";
@@ -125,8 +125,13 @@ export class OrdinaryWorkController {
 		return this.deps.isEnabled() && !this.deps.ownershipGoalId?.() && this.deps.mayReview?.() !== false;
 	}
 
+	private inactiveReason(manager?: SessionManager): "disabled" | "ephemeral" | undefined {
+		if (!this.deps.isEnabled()) return "disabled";
+		return (manager ?? this.deps.getSessionManager()).isPersisted() ? undefined : "ephemeral";
+	}
+
 	current(): OrdinaryWorkRecord | undefined {
-		if (!this.deps.isEnabled() || !this.deps.getSessionManager().isPersisted()) return undefined;
+		if (this.inactiveReason()) return undefined;
 		try {
 			const current = this.readCurrent();
 			this.storageReadFailed = false;
@@ -141,8 +146,8 @@ export class OrdinaryWorkController {
 	readStatus(
 		matchesOpening?: (sessionId: string, origin: TurnOriginRecord | undefined) => boolean,
 	): OrdinaryWorkStatusSnapshot {
-		if (!this.deps.isEnabled()) return { state: "disabled" };
-		if (!this.deps.getSessionManager().isPersisted()) return { state: "ephemeral" };
+		const state = this.inactiveReason();
+		if (state) return { state };
 		try {
 			const store = this.cachedStore ?? this.deps.peekStore?.();
 			if (!store)
@@ -177,14 +182,11 @@ export class OrdinaryWorkController {
 		settlePending = false,
 	): OrdinaryLateAnswer | undefined {
 		const manager = this.deps.getSessionManager();
-		if (!this.deps.isEnabled() || !manager.isPersisted()) return undefined;
+		if (this.inactiveReason(manager)) return undefined;
 		const store = this.readStore();
 		if (!store) return undefined;
 		const branch = manager.getBranch();
-		const index = branch.findIndex((entry) => {
-			const origin = entryTurnOrigin(entry);
-			return origin?.k === "owner-channel" && origin.channel === channel && origin.ref === ref;
-		});
+		const index = branch.findIndex((entry) => matchesOwnerBatch(entryTurnOrigin(entry), channel, ref));
 		if (index === -1) return undefined;
 		const matched = branch[index]!;
 		if (
@@ -235,7 +237,7 @@ export class OrdinaryWorkController {
 	settleGoalHandoff(goal: { readonly goalId: string; readonly status: string }): void {
 		if (goal.status !== "completed" && goal.status !== "cancelled") return;
 		const manager = this.deps.getSessionManager();
-		if (!this.deps.isEnabled() || !manager.isPersisted()) return;
+		if (this.inactiveReason(manager)) return;
 		const completed = goal.status === "completed";
 		const reason = goalHandoffReason(goal.goalId);
 		try {
@@ -305,24 +307,20 @@ export class OrdinaryWorkController {
 			located = pending.map((id) => records.get(id)).find((record) => record !== undefined);
 			pending.length = 0;
 		};
-		visitSessionAncestry(
-			manager.getLeafEntry(),
-			{ size: manager.getEntryCount(), get: (id) => manager.getEntry(id) },
-			(entry) => {
-				positions.set(entry.id, positions.size);
-				if (!isCompatibleOwnerSourceEntry(entry)) return;
-				if (known) {
-					if (known.has(entry.id)) located = store.get(sessionId, entry.id);
-				} else if (!checkedNearest) {
-					checkedNearest = true;
-					located = store.get(sessionId, entry.id);
-				} else {
-					pending.push(entry.id);
-					if (pending.length === ORDINARY_WORK_LOOKUP_BATCH) flush();
-				}
-				if (located) return false;
-			},
-		);
+		visitSessionAncestry(manager.getLeafEntry(), manager, (entry) => {
+			positions.set(entry.id, positions.size);
+			if (!isCompatibleOwnerSourceEntry(entry)) return;
+			if (known) {
+				if (known.has(entry.id)) located = store.get(sessionId, entry.id);
+			} else if (!checkedNearest) {
+				checkedNearest = true;
+				located = store.get(sessionId, entry.id);
+			} else {
+				pending.push(entry.id);
+				if (pending.length === ORDINARY_WORK_LOOKUP_BATCH) flush();
+			}
+			if (located) return false;
+		});
 		if (!located && pending.length) flush();
 		if (!located) return undefined;
 		const frontier = positions.get(located.frontierEntryId);
@@ -332,15 +330,14 @@ export class OrdinaryWorkController {
 	}
 
 	noteOwnerInput(delivery: OwnerInputDelivery): OrdinaryWorkRecord | undefined {
-		if (!this.deps.isEnabled() || !this.deps.getSessionManager().isPersisted() || !isOwnerSpokenInputId(delivery.id))
-			return undefined;
+		if (this.inactiveReason() || !isOwnerSpokenInputId(delivery.id)) return undefined;
 		this.pendingOpening = { sessionId: this.deps.getSessionManager().getSessionId(), entryId: delivery.entryId };
 		return this.enrollCurrentOwner();
 	}
 
 	/** Provider admission calls this again so a failure-isolated delivery listener cannot silently lose durability. */
 	enrollCurrentOwner(): OrdinaryWorkRecord | undefined {
-		if (!this.deps.isEnabled() || !this.deps.getSessionManager().isPersisted()) return undefined;
+		if (this.inactiveReason()) return undefined;
 		const current = this.current();
 		if (this.storageReadFailed) return undefined;
 		const pending = this.pendingOpening;
@@ -597,13 +594,9 @@ export class OrdinaryWorkController {
 			if (!earlier) {
 				earlier = new Set();
 				const ids = earlier;
-				visitSessionAncestry(
-					manager.getEntry(opening.id),
-					{ size: manager.getEntryCount(), get: (id) => manager.getEntry(id) },
-					(entry) => {
-						if (entry.id !== opening.id) ids.add(entry.id);
-					},
-				);
+				visitSessionAncestry(manager.getEntry(opening.id), manager, (entry) => {
+					if (entry.id !== opening.id) ids.add(entry.id);
+				});
 			}
 			return earlier.has(entryId);
 		});
@@ -727,32 +720,34 @@ export class OrdinaryWorkController {
 			}
 		}
 		if (!this.mayReview()) return undefined;
-		const current = this.current();
-		if (!current) return undefined;
+		const decision = this.recoveryDecision(this.current());
+		if (!decision) return undefined;
+		const { record, entries } = decision.evidence;
+		return decision.kind === "resume" || this.workerWaitDeadline(record, entries) !== undefined ? record : undefined;
+	}
+
+	private recoveryDecision(
+		current: OrdinaryWorkRecord | undefined,
+	): { kind: "resume" | "wait"; evidence: OrdinaryWorkEvidence } | undefined {
+		if (!current || current.reason === "stop_review_in_progress") return undefined;
+		const waiting = awaitsLaunchedWork(current);
+		const interrupted = current.status === "unverified" && current.reason === "process_interrupted";
+		if (current.status !== "active" && !interrupted && !waiting) return undefined;
+		const evidence = this.evidence(current);
 		if (current.reason === ORDINARY_REPORTING_RESERVATION) {
-			if (current.status !== "active") return undefined;
-			const evidence = this.evidence(current);
 			const snapshot = this.reportingRequirements();
-			return evidence &&
-				findUnansweredOrdinaryContinuation(evidence.entries, current) &&
-				snapshot?.complete &&
-				snapshot.requirements.length > 0
-				? current
-				: undefined;
+			if (
+				!evidence ||
+				!findUnansweredOrdinaryContinuation(evidence.entries, current) ||
+				!snapshot?.complete ||
+				!snapshot.requirements.length
+			)
+				return undefined;
 		}
-		if (current.reason === "stop_review_in_progress") return undefined;
-		if (current.status === "active" || (current.status === "unverified" && current.reason === "process_interrupted"))
-			return this.evidence(current) ? current : undefined;
-		if (awaitsLaunchedWork(current)) {
-			const evidence = this.evidence(current);
-			if (!evidence) return undefined;
-			return ordinaryCompletionReports(evidence).fresh ||
-				this.workerWaitExpired(evidence) ||
-				this.workerWaitDeadline(current, evidence.entries) !== undefined
-				? current
-				: undefined;
-		}
-		return undefined;
+		if (!evidence) return undefined;
+		if (waiting && !ordinaryCompletionReports(evidence).fresh && !this.workerWaitExpired(evidence))
+			return { kind: "wait", evidence };
+		return { kind: "resume", evidence };
 	}
 
 	/** The session manager backing this branch's ordinary work. */
@@ -764,37 +759,15 @@ export class OrdinaryWorkController {
 	recover(): OrdinaryWorkEvidence | undefined {
 		this.anchor = undefined;
 		const current = this.current();
-		if (current?.reason === ORDINARY_REPORTING_RESERVATION) {
-			if (current.status === "active") {
-				const evidence = this.evidence(current);
-				const snapshot = this.reportingRequirements();
-				if (
-					evidence &&
-					findUnansweredOrdinaryContinuation(evidence.entries, current) &&
-					snapshot?.complete &&
-					snapshot.requirements.length > 0
-				) {
-					return evidence;
-				}
-				if (!this.reportingRevision(current))
-					this.checkpoint(current, { status: "unverified", reason: "reporting_unverified" });
-			}
-			return undefined;
-		}
-		if (current?.reason === "stop_review_in_progress") {
-			if (current.status === "active") this.checkpoint(current, { status: "unverified", reason: current.reason });
-			return undefined;
-		}
-		if (
-			current?.status === "active" ||
-			(current?.status === "unverified" && current.reason === "process_interrupted")
-		)
-			return this.evidence(current);
-		if (current && awaitsLaunchedWork(current)) {
-			const evidence = this.evidence(current);
-			if (!evidence) return undefined;
-			if (ordinaryCompletionReports(evidence).fresh || this.workerWaitExpired(evidence)) return evidence;
-			this.armWorkerWait(current, evidence.entries);
+		const decision = this.recoveryDecision(current);
+		if (decision?.kind === "resume") return decision.evidence;
+		if (decision?.kind === "wait") {
+			this.armWorkerWait(decision.evidence.record, decision.evidence.entries);
+		} else if (current?.status === "active") {
+			if (current.reason === ORDINARY_REPORTING_RESERVATION && !this.reportingRevision(current))
+				this.checkpoint(current, { status: "unverified", reason: "reporting_unverified" });
+			else if (current.reason === "stop_review_in_progress")
+				this.checkpoint(current, { status: "unverified", reason: current.reason });
 		}
 		return undefined;
 	}
@@ -821,16 +794,10 @@ export class OrdinaryWorkController {
 		const anchor = this.anchor!;
 		const manager = anchor.manager;
 		if (frontierEntryId === anchor.frontierEntryId || frontierEntryId === manager.getLeafId()) return true;
-		let found = false;
-		visitSessionAncestry(
-			manager.getLeafEntry(),
-			{ size: manager.getEntryCount(), get: (id) => manager.getEntry(id) },
-			(entry) => {
-				if (entry.id === frontierEntryId) found = true;
-				if (found || entry.id === anchor.openingEntryId) return false;
-			},
-		);
-		return found;
+		const stop = visitSessionAncestry(manager.getLeafEntry(), manager, (entry) => {
+			if (entry.id === frontierEntryId || entry.id === anchor.openingEntryId) return false;
+		});
+		return stop?.id === frontierEntryId;
 	}
 
 	private remember(record: OrdinaryWorkRecord, frontierEntryId = record.frontierEntryId): void {

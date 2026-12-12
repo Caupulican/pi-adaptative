@@ -79,6 +79,7 @@ import { OwnerPolicyQueue, type PendingOwnerRequest } from "./system-one/owner-p
 import { SYSTEM_ONE_NO_ENGINE_CAUSE } from "./system-one/semantic-plane-health.ts";
 import {
 	MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS,
+	MAX_PENDING_OPTIONAL_TOOL_REQUESTS,
 	OPTIONAL_TOOL_INTENT_CUSTOM_TYPE,
 	type OptionalToolCandidate,
 	type OptionalToolIntent,
@@ -120,13 +121,40 @@ function cancelledOutcome(contextChanged: boolean): OwnerRequestClassificationOu
 	};
 }
 
-/** What a judgment continuing an intent entry reads from it: the intent it continues, and the owner words still pending in it. */
-function continuedIntent(intent: OptionalToolIntent | undefined): {
-	readonly previous: OptionalToolIntent | undefined;
-	readonly pending: readonly string[];
-} {
-	if (intent === undefined || intent.status === "classified") return { previous: intent, pending: [] };
-	return { previous: intent.resumeIntent, pending: intent.pendingRequests ?? [] };
+function supersededOutcome(): OwnerRequestClassificationOutcome {
+	return {
+		status: "unavailable",
+		superseded: true,
+		reason: "Owner intent classification was superseded by a newer owner request",
+	};
+}
+
+/** A rebuild judges from its earlier base while the current head stays in force during the pause. */
+function continuedIntent(
+	base: OptionalToolIntent | undefined,
+	request: string,
+	older: readonly string[],
+	head: OptionalToolIntent | undefined,
+) {
+	const inForce = (intent: OptionalToolIntent | undefined) =>
+		intent?.status === "classified" ? intent : intent?.resumeIntent;
+	const pending = [...(base?.status !== "classified" ? (base?.pendingRequests ?? []) : []), ...older];
+	const recoverable =
+		request.length <= MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS &&
+		pending.length < MAX_PENDING_OPTIONAL_TOOL_REQUESTS &&
+		older.every((text) => text.length <= MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS);
+	const resumeIntent = inForce(head);
+	const pausedIntent: OptionalToolIntent = {
+		version: 1,
+		status: "paused",
+		taskRequest: request.slice(0, MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS),
+		allowedTools: [],
+		...(recoverable ? { ...(resumeIntent ? { resumeIntent } : {}), pendingRequests: [...pending, request] } : {}),
+	};
+	return {
+		pausedIntent,
+		context: { previous: recoverable ? inForce(base) : undefined, pendingRequests: recoverable ? pending : [] },
+	};
 }
 
 /**
@@ -363,13 +391,13 @@ export class SessionEdgeIntentController {
 			) => {
 				const check = (gate: OperationGate) =>
 					gate.check(tool, args, cwd ?? this.deps.getCwd(), this.rootCaller(purpose), signal);
-				if (!this.runsRemoteOwner()) return check(this.operationGate);
+				if (!this.remoteOwnerOrigin()) return check(this.operationGate);
 				if (typeof args === "object" && args !== null && this.approvedCalls.has(args)) return undefined;
 				return this.remoteOwnerCall.run({ toolName: tool, args }, () => check(this.remoteOwnerOperationGate));
 			},
 			runsOutsideOwnerTerminal: () =>
-				this.deps.getForegroundRun().turnOrigin.authority() !== "owner" && !this.runsFullOwner(),
-			runsGuardedRemoteOwner: () => this.runsRemoteOwner() && !this.runsFullOwner(),
+				this.deps.getForegroundRun().turnOrigin.authority() !== "owner" && this.remoteOwnerAuthority() !== "full",
+			runsGuardedRemoteOwner: () => this.remoteOwnerAuthority() === "guarded",
 			settleApprovedCall: (args: unknown, started: boolean) => this.settleApprovedCall(args, started),
 			checkLocalTestExecution: this.boundaryGates.checkLocalTestExecution,
 		};
@@ -417,7 +445,7 @@ export class SessionEdgeIntentController {
 	prewarmOperations(calls: readonly ToolCallStartContext[], signal: AbortSignal | undefined): void {
 		if (this.deps.isProactiveAngleActive?.()) return;
 		prewarmOperationGate(
-			this.runsRemoteOwner() ? this.remoteOwnerOperationGate : this.operationGate,
+			this.remoteOwnerOrigin() ? this.remoteOwnerOperationGate : this.operationGate,
 			calls,
 			this.deps.getCwd(),
 			this.rootCaller(),
@@ -450,22 +478,20 @@ export class SessionEdgeIntentController {
 		return isThirdPartyOrigin(this.deps.getForegroundRun().turnOrigin.origin());
 	}
 
-	/** Whether the run in progress was opened from an owner channel (`RunTurnOrigin`): the owner, not at the terminal. */
-	private runsRemoteOwner(): boolean {
-		return isRemoteOwnerOrigin(this.deps.getForegroundRun().turnOrigin.origin());
-	}
-
-	/** Whether the run in progress was opened from an owner channel that holds the owner's full authority and is live. */
-	private runsFullOwner(): boolean {
+	private remoteOwnerOrigin() {
 		const origin = this.deps.getForegroundRun().turnOrigin.origin();
-		return (
-			isRemoteOwnerOrigin(origin) && origin !== undefined && this.edgeDeps().isOwnerChannelFull?.(origin) === true
-		);
+		return isRemoteOwnerOrigin(origin) ? origin : undefined;
 	}
 
-	/** The verdict caches' turn: the submission, the run's authority and the owner's request it reads. */
+	private remoteOwnerAuthority() {
+		const origin = this.remoteOwnerOrigin();
+		if (!origin) return undefined;
+		return this.edgeDeps().isOwnerChannelFull?.(origin) === true ? "full" : "guarded";
+	}
+
+	/** The verdict caches' turn: the session, the submission, the run's authority and the owner's request it reads. */
 	private systemOneTurnKey(): string {
-		return `${this.deps.getCurrentSubmissionEpoch() ?? "idle"}\u0000${this.deps.getForegroundRun().turnOrigin.authority()}\u0000${this.deps.getLastUserRequest()}`;
+		return `${this.deps.getSessionManager().getSessionId()}\u0000${this.deps.getCurrentSubmissionEpoch() ?? "idle"}\u0000${this.deps.getForegroundRun().turnOrigin.authority()}\u0000${this.deps.getLastUserRequest()}`;
 	}
 
 	/**
@@ -626,20 +652,16 @@ export class SessionEdgeIntentController {
 	}
 
 	writtenRuleText(): string {
-		const lines: string[] = [];
-		const seen = new Set<string>();
+		const lines = new Set<string>();
 		for (const rule of this.deps.getProjectRules().getRules()) {
 			const source = rule.source.path.includes("AGENTS.md")
 				? "AGENTS.md"
 				: rule.source.path.startsWith("owner:")
 					? "user rule"
 					: rule.source.path;
-			const line = `${source}: ${rule.text.replace(/\s+/g, " ").trim()}`;
-			if (seen.has(line)) continue;
-			seen.add(line);
-			lines.push(line);
+			lines.add(`${source}: ${rule.text.replace(/\s+/g, " ").trim()}`);
 		}
-		return shareTextBudget(lines, USER_REQUEST_RULE_BUDGET).join("\n");
+		return shareTextBudget([...lines], USER_REQUEST_RULE_BUDGET).join("\n");
 	}
 
 	private pushRequestAuthorityNote(note: string): void {
@@ -747,8 +769,7 @@ export class SessionEdgeIntentController {
 		}
 	}
 
-	private chain(): OptionalIntentChain {
-		const sessionId = this.deps.getSessionManager().getSessionId();
+	private chain(sessionId = this.deps.getSessionManager().getSessionId()): OptionalIntentChain {
 		if (this.intentChain?.sessionId !== sessionId) {
 			this.intentChain = { sessionId, links: new Map(), covered: new Set() };
 		}
@@ -834,7 +855,7 @@ export class SessionEdgeIntentController {
 		if (this.committedIntentAbort !== undefined || this.stagedIntents.size === 0) return;
 		const manager = this.deps.getSessionManager();
 		const sessionId = manager.getSessionId();
-		const chain = this.chain();
+		const chain = this.chain(sessionId);
 		for (const staged of [...this.stagedIntents.values()].sort((left, right) => right.order - left.order)) {
 			if (this.stagedIntents.get(staged.order) !== staged) continue;
 			const headId = manager.getLatestCustomEntryOnBranch(OPTIONAL_TOOL_INTENT_CUSTOM_TYPE)?.id;
@@ -900,6 +921,15 @@ export class SessionEdgeIntentController {
 		} finally {
 			stopWatchingAbort();
 		}
+	}
+
+	private ownerIntentCancelled(signal?: AbortSignal, judgment?: AbortSignal): boolean {
+		return (
+			signal?.aborted ||
+			this.deps.getReflectionAbortSignal().aborted ||
+			(judgment?.aborted && judgment.reason !== OWNER_INTENT_SUPERSEDED) ||
+			this.deps.isDisposed()
+		);
 	}
 
 	/** The classified optional-tool intent of a judgment, or the warning that the integrations stay available without one. */
@@ -969,24 +999,14 @@ export class SessionEdgeIntentController {
 			: snapshot !== undefined && snapshot.status !== "classified" && head !== undefined
 				? (this.chain().links.get(head.id)?.words ?? new Map())
 				: new Map();
-		const { previous, pending } = continuedIntent(snapshot);
-		// Older owner words no judgment has read yet (a turn's own words, judged only where its first tool call reads them,
-		// or an older queued input) are read before these, in owner order.
+		// Include earlier registered input that has not been read by any judgment.
 		const carried = this.registeredWords(acceptedOrder, baseWords, false);
-		const priorRequests = [...pending, ...carried.map(([, text]) => text)];
-		const recoverable =
-			request.length <= MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS &&
-			priorRequests.length < 8 &&
-			carried.every(([, text]) => text.length <= MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS);
-		const pausedIntent: OptionalToolIntent = {
-			version: 1,
-			status: "paused",
-			taskRequest: request.slice(0, MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS),
-			allowedTools: [],
-			...(recoverable
-				? { ...(previous ? { resumeIntent: previous } : {}), pendingRequests: [...priorRequests, request] }
-				: {}),
-		};
+		const { pausedIntent, context } = continuedIntent(
+			snapshot,
+			request,
+			carried.map(([, text]) => text),
+			snapshot,
+		);
 		const judging = new AbortController();
 		const staged: StagedOptionalIntent = {
 			order: acceptedOrder,
@@ -1005,22 +1025,13 @@ export class SessionEdgeIntentController {
 			rules,
 			{
 				capabilitiesPending,
-				optionalTools: {
-					candidates,
-					previous: recoverable ? previous : undefined,
-					pendingRequests: recoverable ? priorRequests : [],
-				},
+				optionalTools: { candidates, ...context },
 			},
 			[judging.signal, signal],
 		);
 		staged.judging = undefined;
 		const current = this.stagedIntents.get(acceptedOrder) === staged;
-		if (
-			signal?.aborted ||
-			this.deps.getReflectionAbortSignal().aborted ||
-			(judging.signal.aborted && judging.signal.reason !== OWNER_INTENT_SUPERSEDED) ||
-			this.deps.isDisposed()
-		) {
+		if (this.ownerIntentCancelled(signal, judging.signal)) {
 			if (current) this.stagedIntents.delete(acceptedOrder);
 			return cancelledOutcome(false);
 		}
@@ -1028,11 +1039,7 @@ export class SessionEdgeIntentController {
 		// remains owner input for the caller to admit, and its owner policy is judged at the queue.
 		if (judging.signal.aborted || !current) {
 			if (current) this.stagedIntents.delete(acceptedOrder);
-			return {
-				status: "unavailable",
-				superseded: true,
-				reason: "Owner intent classification was superseded by a newer owner request",
-			};
+			return supersededOutcome();
 		}
 		// The session or branch moved under the judgment: its request belongs to the old context, not the new one.
 		if (
@@ -1191,7 +1198,7 @@ export class SessionEdgeIntentController {
 		}
 		const manager = this.deps.getSessionManager();
 		const sessionId = manager.getSessionId();
-		const chain = this.chain();
+		const chain = this.chain(sessionId);
 		const head = manager.getLatestCustomEntryOnBranch(OPTIONAL_TOOL_INTENT_CUSTOM_TYPE);
 		const headIntent = readOptionalToolIntent(head?.data);
 		const rebuild = acceptedOrder !== undefined ? this.rebuildBase(head?.id, acceptedOrder) : undefined;
@@ -1218,23 +1225,12 @@ export class SessionEdgeIntentController {
 		const words = new Map<number, string>(ordered);
 		const judged = ordered.at(-1)?.[1] ?? request;
 		const older = ordered.slice(0, -1).map(([, text]) => text);
-		const { previous, pending } = continuedIntent(rebuild ? this.intentAt(rebuild.baseId) : headIntent);
-		const priorRequests = [...pending, ...older];
-		const recoverable =
-			judged.length <= MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS &&
-			priorRequests.length < 8 &&
-			older.every((text) => text.length <= MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS);
-		// While the judgment runs, the intent in force at the head stays in force.
-		const inForce = continuedIntent(headIntent).previous;
-		const pausedIntent: OptionalToolIntent = {
-			version: 1,
-			status: "paused",
-			taskRequest: judged.slice(0, MAX_OPTIONAL_TOOL_REQUEST_CHARACTERS),
-			allowedTools: [],
-			...(recoverable
-				? { ...(inForce ? { resumeIntent: inForce } : {}), pendingRequests: [...priorRequests, judged] }
-				: {}),
-		};
+		const { pausedIntent, context } = continuedIntent(
+			rebuild ? this.intentAt(rebuild.baseId) : headIntent,
+			judged,
+			older,
+			headIntent,
+		);
 		this.committedIntentAbort?.abort(OWNER_INTENT_SUPERSEDED);
 		const intentAbort = new AbortController();
 		this.committedIntentAbort = intentAbort;
@@ -1249,11 +1245,7 @@ export class SessionEdgeIntentController {
 				policy?.rules ?? this.writtenRuleText(),
 				{
 					capabilitiesPending: policy?.capabilitiesPending ?? this.capabilitiesPending(),
-					optionalTools: {
-						candidates,
-						previous: recoverable ? previous : undefined,
-						pendingRequests: recoverable ? priorRequests : [],
-					},
+					optionalTools: { candidates, ...context },
 					optionalToolsOnly: policy === undefined || rebuild !== undefined,
 				},
 				[intentAbort.signal, signal],
@@ -1290,26 +1282,13 @@ export class SessionEdgeIntentController {
 			latestIsPaused()
 		)
 			restateHead();
-		if (
-			signal?.aborted ||
-			this.deps.getReflectionAbortSignal().aborted ||
-			(intentAbort.signal.aborted && !superseded) ||
-			this.deps.isDisposed()
-		) {
+		if (this.ownerIntentCancelled(signal, intentAbort.signal)) {
 			// Its own words were withdrawn with it; the older words it read wait for the next judgment again.
 			this.releaseOwnerWords(acceptedOrder);
 			return { outcome: cancelledOutcome(false), ownPolicy: false };
 		}
 		// A newer judgment owns the chain and reads these words from the registry: their owner policy is judged alone.
-		if (superseded)
-			return {
-				outcome: {
-					status: "unavailable",
-					superseded: true,
-					reason: "Owner intent classification was superseded by a newer owner request",
-				},
-				ownPolicy: false,
-			};
+		if (superseded) return { outcome: supersededOutcome(), ownPolicy: false };
 		// No newer judgment replaced this one, yet its paused entry is no longer the branch's latest: the session or branch
 		// moved under it. Its words belong to the old context, not the new one.
 		if (!latestIsPaused()) return { outcome: cancelledOutcome(true), ownPolicy: false };
@@ -1384,8 +1363,7 @@ export class SessionEdgeIntentController {
 			capabilitiesPending,
 			signal: AbortSignal.any([this.deps.getReflectionAbortSignal(), ...(signal ? [signal] : [])]),
 		});
-		if (signal?.aborted || this.deps.getReflectionAbortSignal().aborted || this.deps.isDisposed())
-			return cancelledOutcome(false);
+		if (this.ownerIntentCancelled(signal)) return cancelledOutcome(false);
 		if (this.deps.getSessionManager().getSessionId() !== sessionId) return cancelledOutcome(true);
 		return outcome;
 	}

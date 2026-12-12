@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { RouteChoiceJudge, WorkerTaskFitInput } from "./system-one-choice.ts";
 import { decideWorkerTaskFit, type WorkerTaskFitVerdict } from "./worker-task-fit-exits.ts";
 
@@ -26,10 +26,6 @@ export function formatWorkerTaskFitnessFailure(failure: WorkerTaskFitnessFailure
 	return failure.detail ? `${failure.reasonCode}:${failure.detail}` : failure.reasonCode;
 }
 
-export function workerTaskFitKey(input: WorkerTaskFitInput): string {
-	return createHash("sha256").update(JSON.stringify(input)).digest("hex");
-}
-
 interface WorkerTaskFitnessEvaluation {
 	readonly controller: AbortController;
 	readonly promise: Promise<WorkerTaskFitnessFailure | undefined>;
@@ -50,7 +46,7 @@ export class WorkerTaskFitness {
 			judge !== undefined &&
 			judge === this.judge &&
 			judge.getWorkerTaskFitSessionIdentity?.() === this.sessionIdentity &&
-			this.accepted.has(workerTaskFitKey(input))
+			this.accepted.has(sha256Json(input))
 		);
 	}
 
@@ -74,7 +70,7 @@ export class WorkerTaskFitness {
 		if (!judge?.evaluateWorkerTaskFit) return { reasonCode: "worker_task_fitness_unavailable" };
 		signal?.throwIfAborted();
 		const snapshot = { ...input };
-		const key = workerTaskFitKey(snapshot);
+		const key = sha256Json(snapshot);
 		if (this.accepted.has(key)) return;
 		const pending = bound ? this.pending.get(key) : undefined;
 		if (pending) {

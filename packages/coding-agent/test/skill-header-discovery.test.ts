@@ -15,8 +15,10 @@ import {
 	DISCOVERED_SKILL_RECORD_KIND_PREFIX,
 	ProviderRequestContextController,
 } from "../src/core/provider-request-context-controller.ts";
+import { SkillDiscovery } from "../src/core/skill-header-discovery.ts";
 import { SkillVaultController } from "../src/core/skill-vault.ts";
 import { loadSkills, loadSkillsFromDir, SkillFrontmatterCache } from "../src/core/skills.ts";
+import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
 import { adaptHostTransients, reconcileTransientRecords } from "../src/kernel/transient-records.ts";
 
 function writeSkill(root: string, name: string, description: string, extra = ""): void {
@@ -85,7 +87,12 @@ it("searches the current catalog semantically before reading roots for a paraphr
 		expect(evaluate).toHaveBeenCalledOnce();
 		expect(refreshSkills).not.toHaveBeenCalled();
 
+		const original = vault.previewSkillHeaders()[0]!;
 		skills[0]!.description = "Updated guidance for reviewing charts and graphs.";
+		const refreshed = vault.previewSkillHeaders()[0]!;
+		expect(refreshed.section).toContain(skills[0]!.description);
+		expect(refreshed.discovery?.order).toBe(original.discovery?.order);
+		expect(refreshed.discovery?.sourceId).not.toBe(original.discovery?.sourceId);
 		expect(await vault.search("assess the plot")).toMatchObject({
 			candidates: [{ description: skills[0]!.description }],
 		});
@@ -323,24 +330,12 @@ it("abstains from partial-word and tied keyword matches", async () => {
 	}
 });
 
-it("shares an identical in-flight judgment without letting one caller cancel the other", async () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-shared-skill-search-"));
-	try {
-		writeSkill(root, "chart-review", "Guidance for reviewing charts.");
-		const { skills } = loadSkillsFromDir({ dir: root, source: "user" });
-		const pending = Promise.withResolvers<DecisionEvaluation>();
-		const evaluate = vi.fn<SemanticDecisionEngine["evaluate"]>(() => pending.promise);
-		const engine = fakeEngine(evaluate);
-		const vault = new SkillVaultController({ getSkills: () => skills, getSemanticEngine: () => engine });
-		const abort = new AbortController();
-		const first = vault.search("reviewing charts", { signal: abort.signal });
-		const second = vault.search("reviewing charts");
-		const reason = new Error("Stop this wait");
-		abort.abort(reason);
-		await expect(first).rejects.toBe(reason);
-		expect(evaluate).toHaveBeenCalledOnce();
-		const [program, , options] = evaluate.mock.calls[0]!;
-		expect(options?.signal?.aborted).toBe(false);
+function pendingSkillMatch() {
+	const pending = Promise.withResolvers<DecisionEvaluation>();
+	const evaluate = vi.fn<SemanticDecisionEngine["evaluate"]>(() => pending.promise);
+	const engine = fakeEngine(evaluate);
+	const resolveMatch = () => {
+		const [program] = evaluate.mock.calls[0]!;
 		pending.resolve(
 			createDecisionEvaluation({
 				programId: program.id,
@@ -357,6 +352,86 @@ it("shares an identical in-flight judgment without letting one caller cancel the
 				},
 			}),
 		);
+	};
+	return { engine, evaluate, resolveMatch };
+}
+
+it.each(["current", "description", "location", "provider", "engine", "paths", "reset", "abort"])(
+	"commits a delayed automatic skill match only to its original ranking context (%s)",
+	async (change) => {
+		const filePath = "/skills/chart-review/SKILL.md";
+		const skill = {
+			name: "chart-review",
+			description: "Guidance for reviewing charts.",
+			filePath,
+			baseDir: "/skills/chart-review",
+			sourceInfo: createSyntheticSourceInfo(filePath, { source: "fixture" }),
+			disableModelInvocation: false,
+		};
+		const match = pendingSkillMatch();
+		let engine = match.engine;
+		let provider = "typesafe";
+		let revision = 0;
+		let resetOnRead = false;
+		const refreshSkills = vi.fn();
+		const discovery: SkillDiscovery = new SkillDiscovery({
+			getEligibleSkills: () => {
+				if (resetOnRead) {
+					resetOnRead = false;
+					discovery.clear();
+				}
+				return [skill];
+			},
+			refreshSkills,
+			getSemanticEngine: () => engine,
+			getSemanticProvider: () => provider,
+			matchesWorkPaths: () => false,
+			workPathsRevision: () => revision,
+			now: Date.now,
+		});
+		const caller = new AbortController();
+		const pending = discovery.discoverTopK("assess the plot", { signal: caller.signal });
+		expect(match.evaluate).toHaveBeenCalledOnce();
+		expect(refreshSkills).toHaveBeenCalledOnce();
+		if (change === "description") skill.description = "Guidance for comparing bar charts.";
+		if (change === "location") skill.filePath = "/replacement/chart-review/SKILL.md";
+		if (change === "provider") provider = "openrouter";
+		if (change === "engine") engine = fakeEngine(match.evaluate);
+		if (change === "paths") revision++;
+		if (change === "reset") resetOnRead = true;
+		if (change === "abort") caller.abort(new Error("Cancelled"));
+		match.resolveMatch();
+
+		if (change === "abort") await expect(pending).rejects.toBe(caller.signal.reason);
+		else expect(await pending).toMatchObject(change === "current" ? [{ name: skill.name }] : []);
+		expect(discovery.previewSkillHeaders().map((header) => header.name)).toEqual(
+			change === "current" ? [skill.name] : [],
+		);
+		if (change === "current") {
+			expect(await discovery.discoverTopK("reviewing charts")).toMatchObject([{ name: skill.name }]);
+			expect(refreshSkills).toHaveBeenCalledOnce();
+		}
+		expect(match.evaluate).toHaveBeenCalledOnce();
+	},
+);
+
+it("shares an identical in-flight judgment without letting one caller cancel the other", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-shared-skill-search-"));
+	try {
+		writeSkill(root, "chart-review", "Guidance for reviewing charts.");
+		const { skills } = loadSkillsFromDir({ dir: root, source: "user" });
+		const { engine, evaluate, resolveMatch } = pendingSkillMatch();
+		const vault = new SkillVaultController({ getSkills: () => skills, getSemanticEngine: () => engine });
+		const abort = new AbortController();
+		const first = vault.search("reviewing charts", { signal: abort.signal });
+		const second = vault.search("reviewing charts");
+		const reason = new Error("Stop this wait");
+		abort.abort(reason);
+		await expect(first).rejects.toBe(reason);
+		expect(evaluate).toHaveBeenCalledOnce();
+		const [, , options] = evaluate.mock.calls[0]!;
+		expect(options?.signal?.aborted).toBe(false);
+		resolveMatch();
 		expect(await second).toMatchObject({ ranking: "semantic", candidates: [{ name: "chart-review" }] });
 		expect(vault.previewSkillHeaders()).toMatchObject([{ name: "chart-review" }]);
 	} finally {

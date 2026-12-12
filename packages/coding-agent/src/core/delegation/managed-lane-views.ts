@@ -1,4 +1,4 @@
-import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { isBotId } from "./bot-runtime-bindings.ts";
 import type { PersistentBotLiveState } from "./persistent-bot-team-store.ts";
 
@@ -27,7 +27,7 @@ export function projectManagedLaneViews(records: readonly LaneRecord[]): Managed
 	const byLane = new Map<string, LaneRecord>();
 	for (const record of records) {
 		if (record.type !== "managed-worker") continue;
-		if (record.status !== "queued" && record.status !== "running") continue;
+		if (!isActiveLaneStatus(record.status)) continue;
 		if (isBotId(record.agentId ?? record.laneId)) continue;
 		const existing = byLane.get(record.laneId);
 		if (

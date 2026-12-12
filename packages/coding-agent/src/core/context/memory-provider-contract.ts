@@ -4,7 +4,6 @@ import {
 	type ContextEvidenceRef,
 	type ContextItem,
 	type ContextMemoryRef,
-	estimateByteLength,
 	estimateTokensFromText,
 	type MemoryScope,
 } from "./context-item.ts";
@@ -261,7 +260,7 @@ export function memorySearchResultToContextItem(result: MemorySearchResult, crea
 		primaryRef: { type: "memory", ref: primaryRef },
 		evidenceRefs: contextEvidenceRefs(item.evidenceRefs),
 		tokenEstimate: estimateTokensFromText(summary),
-		byteEstimate: estimateByteLength(summary),
+		byteEstimate: Buffer.byteLength(summary),
 		retrievalScore: result.score,
 		...(item.stale !== undefined ? { stale: item.stale } : {}),
 		...(item.conflict !== undefined ? { conflict: item.conflict } : {}),

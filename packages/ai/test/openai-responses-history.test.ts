@@ -1,6 +1,8 @@
+import { Type } from "typebox";
 import { expect, it } from "vitest";
 import { observeHistoryWork, registerProviderMessagePrefix, responsesInputPrefix } from "../src/history-work.ts";
-import { convertResponsesMessages } from "../src/providers/openai-responses-shared.ts";
+import { buildResponsesInput, convertResponsesMessages } from "../src/providers/openai-responses-shared.ts";
+import { createAssistantMessage } from "../src/providers/provider-runtime.ts";
 import type { Message, Model } from "../src/types.ts";
 import { createEmptyUsage } from "../src/usage.ts";
 
@@ -106,4 +108,28 @@ it("clamps predecessor evidence when a speculative fork rewinds older rows", () 
 	expect(restored[0]).toBe(original[0]);
 	expect(restored).toEqual(render(requested, false));
 	expect(work.oldRowsRead).toBe(1);
+});
+
+it.each(["openai", "xai-cli"] as const)("keeps retired tool aliases out of the %s response decoder", (format) => {
+	const previous = createAssistantMessage(model, { stopReason: "toolUse" });
+	previous.content.push({ type: "toolCall", id: "call_1", name: "lookup/path", arguments: {} });
+	const context = {
+		messages: [previous],
+		systemPrompt: "Use the lookup tool.",
+		tools: [{ name: "lookup.path", description: "Lookup", parameters: Type.Object({}) }],
+	};
+	const { prompt, tools, limits, toolNameMap } = buildResponsesInput(
+		model,
+		context,
+		{ temperature: 0, maxTokens: 42 },
+		providers,
+		format,
+	);
+	expect(prompt.input).toContainEqual(expect.objectContaining({ type: "function_call", name: "lookup_path_2" }));
+	expect(toolNameMap.toOriginalName("lookup_path_2")).toBe("lookup_path_2");
+	expect(toolNameMap.toOriginalName("lookup_path")).toBe("lookup.path");
+	expect(limits).toEqual({ temperature: 0, max_output_tokens: 42 });
+	expect(prompt.instructions).toBe(format === "xai-cli" ? undefined : context.systemPrompt);
+	if (format === "xai-cli") expect(tools?.[0]).not.toHaveProperty("strict");
+	else expect(tools?.[0]).toHaveProperty("strict", false);
 });

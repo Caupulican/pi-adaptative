@@ -1,5 +1,5 @@
 import { validateProviderUsage } from "../orchestration/attempt-usage.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import type {
 	AccountingEvidenceGroup,
 	AccountingOrigin,
@@ -20,15 +20,9 @@ function timestamp(value: unknown): string {
 }
 
 function source(value: unknown): AccountingSourceRevision {
-	if (
-		!isPlainRecord(value) ||
-		!Number.isSafeInteger(value.size) ||
-		(value.size as number) < 0 ||
-		typeof value.sha256 !== "string" ||
-		!/^[a-f0-9]{64}$/.test(value.sha256)
-	)
+	if (!isPlainRecord(value) || !isNonNegativeSafeInteger(value.size) || !isSha256Hex(value.sha256))
 		throw new Error("Invalid accounting source revision.");
-	return { path: text(value.path), size: value.size as number, sha256: value.sha256 };
+	return { path: text(value.path), size: value.size, sha256: value.sha256 };
 }
 
 function origin(value: unknown, sessionId: string, reportIds: readonly string[]): AccountingOrigin {

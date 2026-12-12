@@ -8,6 +8,7 @@
 import { OWNER_DRAFT_RENDERING_MAX_CHARS } from "../channels/owner-channel-types.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { canonicalJson, strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 
 /** The version prefix of a call digest: a later canonical form gets a new prefix, so no old approval matches it. */
 const CALL_DIGEST_VERSION = "v1";
@@ -61,11 +62,10 @@ function renderValue(value: unknown): string {
  */
 export function renderOwnerDraftCall(toolName: string, args: unknown): string | undefined {
 	const lines = [visible(toolName)];
-	if (args && typeof args === "object" && !Array.isArray(args)) {
-		const record = args as Record<string, unknown>;
-		for (const key of Object.keys(record).sort()) {
-			if (record[key] === undefined) continue;
-			lines.push(`${visible(redactKnownSecrets(key))}: ${renderValue(record[key])}`);
+	if (isRecordObject(args)) {
+		for (const key of Object.keys(args).sort()) {
+			if (args[key] === undefined) continue;
+			lines.push(`${visible(redactKnownSecrets(key))}: ${renderValue(args[key])}`);
 		}
 	} else if (args !== undefined) {
 		lines.push(renderValue(args));

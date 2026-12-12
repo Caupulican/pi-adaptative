@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
 	type Api,
 	type CacheRetention,
@@ -11,6 +10,7 @@ import {
 import { estimateCharacterTokens } from "../../kernel/compaction/compaction.ts";
 import { projectToolsForProvider } from "../../kernel/provider-tool-projection.ts";
 import type { AgentTool } from "../../kernel/types.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { composeSubagentSystemPrompt } from "../autonomy/subagent-prompt.ts";
 import { codeModePrompt, isWorkerCodeModeChild } from "../codemode/wiring.ts";
 import { enforceModelCapabilitySystemPromptBudget, type ModelCapabilityProfile } from "../model-capability.ts";
@@ -19,6 +19,7 @@ import {
 	type ModelAdaptationRule,
 	ModelAdaptationStore,
 } from "../models/adaptation-store.ts";
+import { formatModelBinding } from "../models/model-identity.ts";
 import {
 	buildProjectInstructionIsolationPrompt,
 	type ProjectContextFilesMode,
@@ -73,11 +74,6 @@ export interface BuildWorkerSystemPromptOptions {
 	toolSelectionHints?: string;
 }
 
-/** Formats provider and model ID into standard modelRef key. */
-export function formatWorkerModelRef(provider: string, modelId: string): string {
-	return `${provider}/${modelId}`;
-}
-
 /**
  * Dynamically loads model-specific adaptation rules and tool-recovery observations
  * from the session's ModelAdaptationStore based on provider and model ID.
@@ -87,7 +83,7 @@ export function loadWorkerModelGuidance(options: {
 	provider: string;
 	modelId: string;
 }): WorkerModelGuidance {
-	const modelRef = formatWorkerModelRef(options.provider, options.modelId);
+	const modelRef = formatModelBinding(options);
 	const store = ModelAdaptationStore.forAgentDir(options.agentDir, { readOnly: true });
 	const profile: ModelAdaptationProfile = store.get(modelRef);
 
@@ -238,19 +234,7 @@ function workerPromptCacheKey(
 		parameters,
 		neverDefer,
 	}));
-	return createHash("sha256")
-		.update(
-			JSON.stringify([
-				parentSessionId,
-				model.provider,
-				model.api,
-				model.id,
-				model.baseUrl,
-				systemPrompt,
-				declarations,
-			]),
-		)
-		.digest("hex");
+	return sha256Json([parentSessionId, model.provider, model.api, model.id, model.baseUrl, systemPrompt, declarations]);
 }
 
 /** Small harness catalogs can keep the grants stable at the cost of a few additional declarations. */
@@ -321,11 +305,7 @@ export function prepareWorkerAttemptPrompt(
 		cacheOptions(history: readonly Message[], reused: boolean, birth?: UserMessage) {
 			return {
 				promptCacheKey:
-					typeof birth?.content !== "string"
-						? promptCacheKey
-						: createHash("sha256")
-								.update(JSON.stringify([promptCacheKey, birth.content]))
-								.digest("hex"),
+					typeof birth?.content !== "string" ? promptCacheKey : sha256Json([promptCacheKey, birth.content]),
 				cacheRetention: workerCacheRetention(systemPrompt, tools, history, reused),
 			};
 		},

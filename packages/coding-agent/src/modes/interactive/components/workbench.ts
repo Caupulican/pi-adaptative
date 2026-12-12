@@ -4,8 +4,10 @@ import type { ActiveChatTarget } from "../../../core/delegation/persistent-bot-t
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { DecisionStage } from "../../../core/operator-projection/decision-stage-log.ts";
 import type { PullRequestView } from "../../../core/pull-request-view.ts";
+import { clampUpperRows } from "../../../core/settings/session-runtime-settings.ts";
 import {
 	DEFAULT_GRAPH_FRACTION,
+	DEFAULT_WORKBENCH_SETTINGS,
 	MAX_GRAPH_FRACTION,
 	MIN_GRAPH_FRACTION,
 } from "../../../core/settings/settings-rules.ts";
@@ -113,10 +115,9 @@ export const MIN_CONVERSATION_FRACTION = 0.3;
 export const MAX_CONVERSATION_FRACTION = 0.7;
 /** Until the operator resizes, the work area takes this share of the rows and the conversation keeps the rest. */
 export const AUTO_WORK_AREA_SHARE = 0.35;
-export const DEFAULT_UPPER_ROWS: WorkAreaRows = "auto";
+export const DEFAULT_UPPER_ROWS: WorkAreaRows = DEFAULT_WORKBENCH_SETTINGS.rows;
 /** The conversation never drops below this many rows, whatever the operator gives the work area. */
 export const MIN_CONVERSATION_ROWS = 6;
-export const MAX_UPPER_ROWS = 60;
 /** The diagram's node block plus the pane's gutters; below this the drawing would clip, so the graph folds. */
 export const MIN_GRAPH_WIDTH = 48;
 /** The chat keeps a readable measure: the graph folds before the conversation is squeezed under this many columns. */
@@ -146,10 +147,6 @@ export interface WorkbenchGeometry {
 /** The zone width a left-pane mode needs: its own minimum, the rule and a readable chat beside it. */
 function leftPaneZoneMinimum(mode: WorkbenchLeftPaneMode): number {
 	return (mode === "chats" ? MIN_CHAT_ROSTER_WIDTH : MIN_GRAPH_WIDTH) + 2 + MIN_CHAT_WIDTH;
-}
-
-export function clampUpperRows(rows: number): number {
-	return Math.max(2, Math.min(MAX_UPPER_ROWS, Math.floor(rows)));
 }
 
 /** The proportional split for a given budget: the work area's share of what is left after the divider and the header. */

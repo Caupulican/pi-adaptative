@@ -1,4 +1,5 @@
 import { codeModeDefinition } from "../codemode/wiring.ts";
+import type { ToolDefinition } from "../extensions/types.ts";
 import { type ArtifactRetrieveToolOptions, createArtifactRetrieveToolDefinition } from "./artifact-retrieve.ts";
 import { type BashToolOptions, createBashToolDefinition } from "./bash.ts";
 import type { CodeModeExecuteToolOptions } from "./codemode.ts";
@@ -24,28 +25,7 @@ import { createWriteToolDefinition, type WriteToolOptions } from "./write.ts";
 // ToolDefinition callbacks are contravariant in their schema-derived parameter type. A registry
 // intentionally stores heterogeneous schemas, so this boundary must erase those two type axes.
 export type ToolDef = ToolDefinition<any, any>;
-export type ToolName =
-	| "search"
-	| "execute"
-	| "read"
-	| "bash"
-	| "python"
-	| "edit"
-	| "write"
-	| "grep"
-	| "find"
-	| "ls"
-	| "repo_read"
-	| "skill_audit"
-	| "skillify"
-	| "extensionify"
-	| "artifact_retrieve"
-	| "decision_ledger_read"
-	| "tool_search"
-	| "webfetch"
-	| "web_search";
-
-export const allToolNames: ReadonlySet<ToolName> = new Set([
+export const BUILTIN_TOOL_NAMES = [
 	"search",
 	"execute",
 	"read",
@@ -65,7 +45,9 @@ export const allToolNames: ReadonlySet<ToolName> = new Set([
 	"tool_search",
 	"webfetch",
 	"web_search",
-]);
+] as const;
+export type ToolName = (typeof BUILTIN_TOOL_NAMES)[number];
+export const allToolNames: ReadonlySet<ToolName> = new Set(BUILTIN_TOOL_NAMES);
 
 export interface ToolDefinitionOptions {
 	codemode?: CodeModeExecuteToolOptions;
@@ -132,5 +114,3 @@ export function createToolDefinitionWithRuntime(
 			return createWebFetchToolDefinition(cwd, options.webfetch);
 	}
 }
-
-import type { ToolDefinition } from "../extensions/types.ts";

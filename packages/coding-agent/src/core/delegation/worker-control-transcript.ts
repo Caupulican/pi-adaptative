@@ -66,21 +66,23 @@ export function mailboxMessage(message: WorkerAgentMessage): UserMessage {
 
 /** Writes host-written control messages into a worker's transcript; the coordinator supplies the claim and admission. */
 export class WorkerControlTranscript {
-	private readonly options: WorkerControlTranscriptOptions;
-	private readonly conversations: WorkerConversationStore;
-	private readonly activityForAgent: (agent: AgentBindingContract) => WorkerAgentActivity;
+	private readonly port: WorkerControlTranscriptPort;
 
 	constructor(port: WorkerControlTranscriptPort) {
-		this.options = port.options;
-		this.conversations = port.conversations;
-		this.activityForAgent = port.activityForAgent;
+		this.port = port;
+	}
+
+	open(target: AgentBindingContract, access: "inspect" | "write") {
+		const options = agentConversation(this.port.options, target);
+		if (access === "write") options.projectClaim = this.port.options.getConversationClaim?.(target);
+		return this.port.conversations.open(options);
 	}
 
 	deliverMandatoryControlToRetiredTranscript(
 		target: AgentBindingContract,
 		input: MandatoryTranscriptControlInput,
 	): string {
-		if (target.status !== "retired" || this.activityForAgent(target) === "active") {
+		if (target.status !== "retired" || this.port.activityForAgent(target) === "active") {
 			throw new Error("Mandatory transcript fallback requires a terminal logical worker target.");
 		}
 		const delivery = this.reconcileMandatoryControlTranscript(target, input, true);
@@ -92,7 +94,7 @@ export class WorkerControlTranscript {
 		input: MandatoryTranscriptControlInput,
 		appendIfMissing: boolean,
 	): { messageId: string; delivered: boolean } {
-		const messageId = workerAgentMessageId(this.options.parentSessionId, input.idempotencyKey);
+		const messageId = workerAgentMessageId(this.port.options.parentSessionId, input.idempotencyKey);
 		return this.reconcileControlTranscript(
 			target,
 			{
@@ -122,10 +124,7 @@ export class WorkerControlTranscript {
 			return { messageId, delivered: false };
 		}
 		const projected = mailboxMessage(message);
-		const conversation = this.conversations.open({
-			...agentConversation(this.options, target),
-			...(appendIfMissing ? { projectClaim: this.options.getConversationClaim?.(target) } : {}),
-		});
+		const conversation = this.open(target, appendIfMissing ? "write" : "inspect");
 		if (typeof projected.content !== "string") {
 			throw new Error("Worker control transcript projection is not textual.");
 		}

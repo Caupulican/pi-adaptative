@@ -90,7 +90,14 @@ const OMITTED_SCHEMA_ANNOTATIONS = new Set([
 	"title",
 	"writeOnly",
 ]);
-const SCHEMA_MAP_KEYS = new Set(["$defs", "definitions", "dependentSchemas", "patternProperties", "properties"]);
+const SCHEMA_MAP_KEYS = new Set([
+	"$defs",
+	"definitions",
+	"dependentSchemas",
+	"patternProperties",
+	"properties",
+	"dependencies",
+]);
 const SCHEMA_ARRAY_KEYS = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
 const SCHEMA_SINGLE_KEYS = new Set([
 	"additionalProperties",
@@ -129,6 +136,15 @@ function isJsonPrimitive(value: unknown): value is string | number | boolean | n
 	);
 }
 
+function isBareLiteral(value: unknown): value is { const: string | number | boolean | null; type?: unknown } {
+	return (
+		isRecord(value) &&
+		Object.hasOwn(value, "const") &&
+		isJsonPrimitive(value.const) &&
+		Object.keys(value).every((key) => key === "const" || key === "type")
+	);
+}
+
 function compactLiteralUnion(projected: Record<string, unknown>): Record<string, unknown> {
 	const branches = projected.anyOf;
 	if (!Array.isArray(branches) || branches.length < 2) return projected;
@@ -136,9 +152,7 @@ function compactLiteralUnion(projected: Record<string, unknown>): Record<string,
 	const types: string[] = [];
 	const identities = new Set<string>();
 	for (const branch of branches) {
-		if (!isRecord(branch) || !Object.hasOwn(branch, "const") || !isJsonPrimitive(branch.const)) return projected;
-		if (Object.keys(branch).some((key) => key !== "const" && key !== "type")) return projected;
-		if (typeof branch.type !== "string") return projected;
+		if (!isBareLiteral(branch) || typeof branch.type !== "string") return projected;
 		const identity = `${typeof branch.const}:${JSON.stringify(branch.const)}`;
 		if (identities.has(identity)) return projected;
 		identities.add(identity);
@@ -169,13 +183,7 @@ function compactDiscriminatedUnion(projected: Record<string, unknown>): Record<s
 		for (const branch of branches) {
 			const properties = branch.properties;
 			const literal = isRecord(properties) ? properties[discriminator] : undefined;
-			if (
-				!isRecord(properties) ||
-				!isRecord(literal) ||
-				!Object.hasOwn(literal, "const") ||
-				!isJsonPrimitive(literal.const) ||
-				Object.keys(literal).some((key) => key !== "const" && key !== "type")
-			) {
+			if (!isRecord(properties) || !isBareLiteral(literal)) {
 				eligible = false;
 				break;
 			}
@@ -239,15 +247,6 @@ function projectSchemaNode(value: unknown): unknown {
 			projected[key] = Array.isArray(child) ? child.map(projectSchemaNode) : child;
 			continue;
 		}
-		if (key === "dependencies" && isRecord(child)) {
-			const dependencies = createProviderRecord();
-			for (const dependencyKey of Object.keys(child)) {
-				const dependency = child[dependencyKey];
-				dependencies[dependencyKey] = Array.isArray(dependency) ? dependency : projectSchemaNode(dependency);
-			}
-			projected[key] = dependencies;
-			continue;
-		}
 		if (SCHEMA_SINGLE_KEYS.has(key)) {
 			projected[key] = Array.isArray(child) ? child.map(projectSchemaNode) : projectSchemaNode(child);
 			continue;
@@ -274,9 +273,8 @@ interface UnionBranch {
 	required: string[];
 }
 
-function branchDiscriminatorValues(branch: Record<string, unknown>, key: string): string[] | undefined {
-	const properties = branch.properties;
-	const literal = isRecord(properties) ? properties[key] : undefined;
+function branchDiscriminatorValues(properties: Record<string, unknown>, key: string): string[] | undefined {
+	const literal = properties[key];
 	if (!isRecord(literal) || literal.type !== "string") return undefined;
 	if (typeof literal.const === "string") return [literal.const];
 	if (Array.isArray(literal.enum) && literal.enum.every((value) => typeof value === "string")) {
@@ -292,33 +290,20 @@ function branchRequired(branch: Record<string, unknown>): string[] {
 }
 
 /** Every branch an object with properties; a shared string-literal key, when one exists, is the discriminator. */
-function readObjectUnion(
-	branches: readonly Record<string, unknown>[],
-): { discriminator?: string; branches: UnionBranch[] } | undefined {
-	if (!branches.every((branch) => branch.type === "object" && isRecord(branch.properties))) return undefined;
-	const firstProperties = branches[0]?.properties;
-	if (isRecord(firstProperties)) {
-		for (const discriminator of Object.keys(firstProperties)) {
-			const read: UnionBranch[] = [];
-			for (const branch of branches) {
-				const values = branchDiscriminatorValues(branch, discriminator);
-				if (!values) break;
-				read.push({
-					values,
-					properties: branch.properties as Record<string, unknown>,
-					required: branchRequired(branch),
-				});
-			}
-			if (read.length === branches.length) return { discriminator, branches: read };
-		}
+function readObjectUnion(value: unknown): { discriminator?: string; branches: UnionBranch[] } | undefined {
+	if (!Array.isArray(value) || value.length < 2) return undefined;
+	const branches: UnionBranch[] = [];
+	for (const branch of value) {
+		if (!isRecord(branch) || branch.type !== "object" || !isRecord(branch.properties)) return undefined;
+		branches.push({ values: [], properties: branch.properties, required: branchRequired(branch) });
 	}
-	return {
-		branches: branches.map((branch) => ({
-			values: [],
-			properties: branch.properties as Record<string, unknown>,
-			required: branchRequired(branch),
-		})),
-	};
+	for (const discriminator of Object.keys(branches[0]!.properties)) {
+		const values = branches.map((branch) => branchDiscriminatorValues(branch.properties, discriminator));
+		if (!values.every((items) => items !== undefined)) continue;
+		for (const [index, branch] of branches.entries()) branch.values = values[index]!;
+		return { discriminator, branches };
+	}
+	return { branches };
 }
 
 /**
@@ -334,9 +319,7 @@ function flattenRootObjectUnion(projected: Record<string, unknown>): {
 	schema: Record<string, unknown>;
 	guidance?: string;
 } {
-	const branches = projected.anyOf;
-	if (!Array.isArray(branches) || branches.length < 2 || !branches.every(isRecord)) return { schema: projected };
-	const read = readObjectUnion(branches);
+	const read = readObjectUnion(projected.anyOf);
 	if (!read) return { schema: projected };
 	const { discriminator } = read;
 	const parentProperties = isRecord(projected.properties) ? projected.properties : undefined;
@@ -425,15 +408,6 @@ function flattenRootObjectUnion(projected: Record<string, unknown>): {
 	};
 }
 
-export function normalizeProviderToolDescription(description: string): string {
-	return description.replace(/\s+/g, " ").trim();
-}
-
-export function projectToolSchemaForProvider(schema: unknown): unknown {
-	const projected = projectSchemaNode(schema);
-	return isRecord(projected) ? flattenRootObjectUnion(projected).schema : projected;
-}
-
 /**
  * Projections by source tool identity. A tool definition is projected on every provider request,
  * and a tool surface of a few dozen schemas is tens of kilobytes of schema walking per request for
@@ -451,11 +425,13 @@ function projectToolForProvider(tool: Tool): Tool {
 	const root: { schema: unknown; guidance?: string } = isRecord(projectedSchema)
 		? flattenRootObjectUnion(projectedSchema)
 		: { schema: projectedSchema };
-	const description = normalizeProviderToolDescription(
+	const description = (
 		"providerDescription" in tool && typeof tool.providerDescription === "string"
 			? tool.providerDescription
-			: tool.description,
-	);
+			: tool.description
+	)
+		.replace(/\s+/g, " ")
+		.trim();
 	// The argument guidance sits on its own line, so the description's first line stays the tool's own summary (the
 	// line a deferred-schema catalog lists). `neverDefer` is not wire data: the schema-disclosure planner reads it.
 	const projected: Tool = {

@@ -4,20 +4,13 @@ import {
 	antigravityHeaders,
 	antigravityProjectId,
 } from "../utils/antigravity.ts";
+import { createOAuthRequestSignal } from "../utils/oauth/request-signal.ts";
 import { isRecord } from "../utils/value-guards.ts";
-import { requestBoundedAccountJson } from "./account-request.ts";
+import { AccountRequestError, isAccountHeaderValue, requestBoundedAccountJson } from "./account-request.ts";
 import { parseAntigravityCredits } from "./antigravity-credits.ts";
 
-export class AntigravityAccountError extends Error {
-	readonly status?: number;
-	readonly retryAfterMs?: number;
-
-	constructor(message: string, status?: number, retryAfterMs?: number) {
-		super(message);
-		this.name = "AntigravityAccountError";
-		this.status = status;
-		this.retryAfterMs = retryAfterMs;
-	}
+export class AntigravityAccountError extends AccountRequestError {
+	override name = "AntigravityAccountError";
 }
 
 export interface AntigravityQuotaBucket {
@@ -109,7 +102,7 @@ export async function getAntigravityAccountUsage(
 	options: AntigravityAccountRequestOptions,
 ): Promise<AntigravityAccountUsage> {
 	options.signal?.throwIfAborted();
-	if (!options.accessToken || options.accessToken.length > 64 * 1024 || /[^\x21-\x7e]/.test(options.accessToken))
+	if (!isAccountHeaderValue(options.accessToken))
 		throw new AntigravityAccountError("Antigravity access token is not a valid header value");
 	if (
 		!options.projectId ||
@@ -118,9 +111,7 @@ export async function getAntigravityAccountUsage(
 		/[^\x20-\x7e]/.test(options.projectId)
 	)
 		throw new AntigravityAccountError("Antigravity account project is invalid");
-	const signal = options.signal
-		? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)])
-		: AbortSignal.timeout(30_000);
+	const signal = createOAuthRequestSignal(options.signal);
 	const request = (method: string, body: unknown) =>
 		requestBoundedAccountJson({
 			url: `${ANTIGRAVITY_ENDPOINT}/v1internal:${method}`,
@@ -129,7 +120,7 @@ export async function getAntigravityAccountUsage(
 			signal,
 			fetch: options.fetch,
 			label: "Antigravity account",
-			createError: (message, status, retryAfterMs) => new AntigravityAccountError(message, status, retryAfterMs),
+			errorType: AntigravityAccountError,
 		});
 	// Account details remain fresh, but the stored session project is authoritative. A changed
 	// loadCodeAssist result is a session mismatch, not permission to silently retarget this request.
@@ -152,11 +143,8 @@ export async function getAntigravityAccountUsage(
 	if (buckets.length > 0) groups.push({ name: "Quota", description: undefined, buckets });
 	const tier = account.paidTier ?? account.currentTier;
 	if (tier !== undefined && !isRecord(tier)) throw new AntigravityAccountError("Invalid Antigravity plan");
-	const plan = isRecord(tier) ? text(tier.name) || text(tier.id) : undefined;
-	const credits = parseAntigravityCredits(
-		isRecord(tier) ? tier.availableCredits : undefined,
-		(message) => new AntigravityAccountError(message),
-	);
+	const plan = text(tier?.name) || text(tier?.id);
+	const credits = parseAntigravityCredits(tier?.availableCredits, (message) => new AntigravityAccountError(message));
 	if (groups.every((group) => group.buckets.length === 0) && credits.length === 0)
 		throw new AntigravityAccountError("Antigravity account returned no quota or credits");
 	return { plan, description: text(quota.description), groups, credits };

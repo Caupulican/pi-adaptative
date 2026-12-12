@@ -1,8 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { isMissingFileError, writeFileAtomic } from "../../util/atomic-file.ts";
+import { sha256Hex } from "../../../kernel/utils/sha256.ts";
+import { isLearningWriteId } from "../../learning/learning-audit.ts";
+import { ignoreMissing, isMissingFileError, writeFileAtomic } from "../../util/atomic-file.ts";
 import { readBoundedTextFile } from "../../util/bounded-file.ts";
 import { isPlainRecord } from "../../util/value-guards.ts";
 import type { MemoryMutationAdmission } from "../memory-mutation-admission.ts";
@@ -60,7 +62,7 @@ interface TransactionPorts {
 }
 
 function digest(value: string | null): string | null {
-	return value === null ? null : createHash("sha256").update(value).digest("hex");
+	return value === null ? null : sha256Hex(value);
 }
 
 function validFile(value: unknown): value is StoredFile {
@@ -128,7 +130,7 @@ export class UserMemoryTransaction {
 			value.audit !== null &&
 			(!isPlainRecord(value.audit) ||
 				typeof value.audit.id !== "string" ||
-				!/^audit-[a-f0-9-]{36}$/.test(value.audit.id) ||
+				!isLearningWriteId(value.audit.id) ||
 				!isPlainRecord(value.audit.data) ||
 				value.audit.data.id !== value.audit.id ||
 				Buffer.byteLength(JSON.stringify(value.audit)) > 128 * 1024)
@@ -211,8 +213,7 @@ export class UserMemoryTransaction {
 		try {
 			return this.decode(JSON.parse(await readBoundedTextFile(this.path, MAX_RECORD_BYTES, "USER transaction")));
 		} catch (error) {
-			if (isMissingFileError(error)) return undefined;
-			throw error;
+			return ignoreMissing(error);
 		}
 	}
 

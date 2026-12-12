@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat, readlink, stat } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExecutionContext, ExecutionPathAuthority, ExecutionPathFlavor } from "../../kernel/index.ts";
 import { executionPathApi } from "../../kernel/utils/paths.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { getWorkTenantDir } from "../agent-paths.ts";
 import { safeRealpathSync } from "../autonomy/path-scope.ts";
 import { awaitPreflight } from "../preflight.ts";
@@ -14,7 +15,7 @@ import type { TaskDirectoryBackend } from "./task-directory-validation.ts";
 function directoryIdentity(info: BigIntStats): string {
 	// No timestamps: birthtime may be ctime on filesystems without creation time, and may
 	// change on Darwin. Bigints preserve native device/file IDs without precision loss.
-	return createHash("sha256").update(`${info.dev}:${info.ino}`).digest("hex").slice(0, 32);
+	return sha256Hex(`${info.dev}:${info.ino}`).slice(0, 32);
 }
 
 const MAX_LINK_HOPS = 40;
@@ -95,7 +96,7 @@ export interface NativeTaskDirectoryBackend extends TaskDirectoryBackend, Omit<E
 
 /** Native adapter only. Remote/virtual backends must provide their own directory resolver. */
 export function createNativeTaskDirectoryBackend(agentDir?: string): NativeTaskDirectoryBackend {
-	const hostPrefix = `native:${createHash("sha256").update(`${process.platform}\0${hostname()}`).digest("hex").slice(0, 32)}:`;
+	const hostPrefix = `native:${sha256Hex(`${process.platform}\0${hostname()}`).slice(0, 32)}:`;
 	const home = homedir();
 	const resolvedAgentDir = resolve(agentDir ?? join(home, ".pi", "agent"));
 	const flavor: ExecutionPathFlavor = process.platform === "win32" ? "win32" : "posix";

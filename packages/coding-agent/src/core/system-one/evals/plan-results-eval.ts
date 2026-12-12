@@ -11,10 +11,9 @@
 
 import type { NoulReading } from "../../decision/noul.ts";
 import { type FindingPair, findingPairs, type ResultPacket } from "../../plan/plan-evidence.ts";
-import type { PlanNodeSpec } from "../../plan/plan-graph.ts";
 import type { OperationEffectEngine } from "../operation-classifier.ts";
 import { reviewDependents, reviewFindingPairs } from "../plan-result-review.ts";
-import { PLAN_GRAPH_EVAL_THRESHOLDS } from "./plan-graph-eval.ts";
+import { PLAN_GRAPH_EVAL_THRESHOLDS, planEvalStep } from "./plan-graph-eval.ts";
 import {
 	PLAN_RESULTS_EVAL_CASES,
 	type PlanResultsEvalCase,
@@ -61,21 +60,6 @@ function settles(answer: LabelledAnswer): boolean {
 	return answer.reading === "hard_pass" || answer.reading === "hard_fail";
 }
 
-/** A step the labels describe: its id and text only (the review reads nothing else of it). */
-function evalStep(id: string, intent: string): PlanNodeSpec {
-	return {
-		id,
-		kind: "work",
-		intent,
-		inputs: [],
-		after: [],
-		writeScope: [],
-		requirementIds: [],
-		effort: "normal",
-		since: 1,
-	};
-}
-
 /** The packet of one step that reported one finding citing `cite`. */
 function findingPacket(nodeId: string, summary: string, cite: string): ResultPacket {
 	return {
@@ -96,7 +80,7 @@ async function answersOf(engine: OperationEffectEngine, testCase: PlanResultsEva
 	if (testCase.labels) {
 		if (!testCase.result || !testCase.dependent)
 			throw new Error(`case ${testCase.id} labels a dependent it does not state`);
-		const dependent = evalStep(testCase.dependent.id, testCase.dependent.intent);
+		const dependent = planEvalStep(testCase.dependent.id, testCase.dependent.intent);
 		const review = (await reviewDependents(engine, testCase.result, [dependent])).get(dependent.id);
 		answers.push(
 			{

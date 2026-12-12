@@ -104,7 +104,7 @@ export const RELEASE_WIRING_MANIFEST: readonly ReleaseWiringEntry[] = [
 		constructionOwnerFile: "packages/coding-agent/src/core/sdk.ts",
 		triggerFile: "packages/coding-agent/src/core/adaptive/adaptive-capability-controller.ts",
 		triggerSymbol: "this.builder.build",
-		consumerFile: "packages/coding-agent/src/core/adaptive/adaptive-capability-controller.ts",
+		consumerFile: "packages/coding-agent/src/core/adaptive/runtime-adaptation-coordinator.ts",
 		consumerSymbol: "verifyCandidate",
 		failClosed: "missing worker owner, result, artifact, disk bytes or matching digest all raise",
 		provenance: "production-live",
@@ -116,7 +116,7 @@ export const RELEASE_WIRING_MANIFEST: readonly ReleaseWiringEntry[] = [
 		constructionOwnerFile: "packages/coding-agent/src/core/sdk.ts",
 		triggerFile: "packages/coding-agent/src/core/adaptive/execution-ports.ts",
 		triggerSymbol: "this.proofRunner.runProof",
-		consumerFile: "packages/coding-agent/src/core/adaptive/adaptive-capability-controller.ts",
+		consumerFile: "packages/coding-agent/src/core/adaptive/runtime-adaptation-coordinator.ts",
 		consumerSymbol: "runTaskSpecificProof",
 		failClosed: "a failing proof raises and blocks establishment; no proof result is asserted",
 		provenance: "production-live",
@@ -152,11 +152,12 @@ export const RELEASE_WIRING_MANIFEST: readonly ReleaseWiringEntry[] = [
 		symbol: "RuntimeAdaptationCoordinator",
 		implementationFile: "packages/coding-agent/src/core/adaptive/runtime-adaptation-coordinator.ts",
 		constructionOwnerFile: "packages/coding-agent/src/core/adaptive/adaptive-runtime-factory.ts",
-		triggerFile: "packages/coding-agent/src/core/adaptive/adaptive-capability-controller.ts",
+		triggerFile: "packages/coding-agent/src/core/adaptive/runtime-adaptation-coordinator.ts",
 		triggerSymbol: "executeRuntimeModification",
-		consumerFile: "packages/coding-agent/src/core/adaptive/adaptive-capability-controller.ts",
+		consumerFile: "packages/coding-agent/src/core/adaptive/runtime-adaptation-coordinator.ts",
 		consumerSymbol: "runtimeModified",
-		failClosed: "a failed or rolled-back runtime modification raises before establishment",
+		failClosed:
+			"a patch requires a transactional adapter and proof before commit. The SDK excludes it without that adapter",
 		provenance: "production-live",
 	},
 	{
@@ -169,7 +170,7 @@ export const RELEASE_WIRING_MANIFEST: readonly ReleaseWiringEntry[] = [
 		consumerFile: "packages/coding-agent/src/core/adaptive/adaptive-runtime-readiness.ts",
 		consumerSymbol: "capabilityKindSupport",
 		failClosed:
-			"unavailable: excluded from the selection set, and a spec naming it replans or blocks — run_toolkit_script resolves from settings.toolkit.scripts; the adaptive registry is isolated",
+			"unavailable: excluded from the selection set, and a spec naming it replans or blocks — run_toolkit_script resolves from settings.toolkit.scripts",
 		provenance: "production-live",
 	},
 	{

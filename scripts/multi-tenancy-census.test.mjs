@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { censusEntries, DEFAULT_GATE, evaluateGate, rateLimitRediscoveries, summarize } from "./multi-tenancy-census.mjs";
+import { censusEntries, DEFAULT_GATE, evaluateGate, quantile, rateLimitRediscoveries, summarize } from "./multi-tenancy-census.mjs";
 
 const base = 1_700_000_000_000;
 const snapshot = (at) => ({ type: "request_snapshot", timestamp: new Date(at).toISOString(), requestId: `r${at}` });
@@ -31,6 +31,10 @@ test("joins snapshots to first tokens and buckets TTFT by other in-flight reques
 	assert.equal(buckets["0"].n, 1);
 	assert.equal(buckets["1"].n, 1);
 	assert.equal(buckets["1"].p50, 4);
+	const c = censusEntries([snapshot(base + 10_000), assistant(base + 10_000, 6_000)], "c");
+	const isolated = summarize([a, c]).providers.xai.ttftByOtherInflight["0"];
+	assert.deepEqual(isolated, { n: 2, p50: quantile([2, 6], 0.5), p90: 6 });
+	assert.equal(isolated.p50, 6);
 });
 
 test("flags a rate limit two processes discovered within the window and passes when only one did", () => {

@@ -8,8 +8,11 @@ import { randomUUID } from "node:crypto";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
 import { readNoul, settledFromBand } from "../decision/noul.ts";
 import { choiceAct } from "../decision/thresholds.ts";
-import type { ExpertSelectionService } from "../expert-routing/service.ts";
+import { parseWorkerDelegationAuthorityRequest } from "../delegation/worker-delegation-request.ts";
+import type { WorkerCapabilityRequest } from "../expert-routing/contracts.ts";
+import type { ExpertSelectionResult, ExpertSelectionService } from "../expert-routing/service.ts";
 import type { TaskProfileWriterPort } from "../orchestration/task-profile-writer.ts";
+import { isOrchestrationThinkingLevel } from "../orchestration/thinking-level-guard.ts";
 import type { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
 import type { SpecialistCatalog, SpecialistCatalogEntry } from "./specialist-catalog.ts";
 import type { MaterializedSpecialist, SpecialistCognitiveRequirements, SpecialistSpec } from "./types.ts";
@@ -35,18 +38,7 @@ export interface SpecialistNeed {
 }
 
 export interface WorkerExecutionContractFactory {
-	createContract(input: {
-		profileId: string;
-		specialistId: string;
-		expertBinding: {
-			providerId: string;
-			modelId: string;
-			routingBand: string;
-			capabilityTier: string;
-		};
-		authorityRole: string;
-		toolNames: readonly string[];
-	}): unknown;
+	createContract(request: MaterializedSpecialist["workerRequest"]): object;
 }
 
 export interface SpecialistSynthesisControllerDeps {
@@ -64,8 +56,6 @@ export interface SpecialistSynthesisControllerDeps {
 	};
 	readonly taskProfiles?: TaskProfileWriterPort;
 	readonly contractFactory?: WorkerExecutionContractFactory;
-	/** Durable owner development rules, folded into every synthesized specialist mission. */
-	readonly getOwnerRules?: () => string;
 }
 
 export class SpecialistSynthesisController {
@@ -75,7 +65,6 @@ export class SpecialistSynthesisController {
 	private readonly capabilityController?: SpecialistSynthesisControllerDeps["capabilityController"];
 	private readonly taskProfiles?: TaskProfileWriterPort;
 	private readonly contractFactory?: WorkerExecutionContractFactory;
-	private readonly getOwnerRules?: () => string;
 
 	constructor(deps: SpecialistSynthesisControllerDeps) {
 		this.steering = deps.steering;
@@ -84,13 +73,6 @@ export class SpecialistSynthesisController {
 		this.capabilityController = deps.capabilityController;
 		this.taskProfiles = deps.taskProfiles;
 		this.contractFactory = deps.contractFactory;
-		this.getOwnerRules = deps.getOwnerRules;
-	}
-
-	/** A mission a synthesized specialist receives always states the owner's standing rules. */
-	private composeMission(mission: string): string {
-		const ownerRules = this.getOwnerRules?.().trim();
-		return ownerRules ? `${mission}\n\n${ownerRules}` : mission;
 	}
 
 	async resolveOrCreate(input: {
@@ -100,7 +82,7 @@ export class SpecialistSynthesisController {
 		charter?: ExecutionCharter;
 		evidenceRevision?: number;
 		signal?: AbortSignal;
-	}): Promise<MaterializedSpecialist> {
+	}): Promise<MaterializedSpecialist & { request: WorkerCapabilityRequest; selection: ExpertSelectionResult }> {
 		if (input.signal?.aborted) {
 			throw new Error("Specialist synthesis aborted.");
 		}
@@ -111,6 +93,10 @@ export class SpecialistSynthesisController {
 				"ExpertSelectionService (H-MoE) is required for specialist synthesis",
 			);
 		}
+		if (!this.contractFactory)
+			throw new SpecialistMaterializationError(
+				"WorkerExecutionContractFactory is required for specialist synthesis",
+			);
 		if (!this.taskProfiles) {
 			throw new SpecialistMaterializationError("TaskProfileWriter is required for specialist synthesis");
 		}
@@ -190,7 +176,7 @@ export class SpecialistSynthesisController {
 				purpose: existingEntry.purpose,
 				authority_role: existingEntry.authorityRole,
 				specialties: [...existingEntry.specialties],
-				mission: this.composeMission(input.need.mission ?? existingEntry.purpose),
+				mission: input.need.mission ?? existingEntry.purpose,
 				cognitive_requirements: existingEntry.cognitiveRequirements,
 				required_capabilities: [],
 				required_tools: [],
@@ -222,7 +208,7 @@ export class SpecialistSynthesisController {
 				purpose: input.need.purpose,
 				authority_role: authorityRole,
 				specialties: allSpecialties,
-				mission: this.composeMission(input.need.mission ?? input.need.purpose),
+				mission: input.need.mission ?? input.need.purpose,
 				cognitive_requirements: cognitive,
 				required_capabilities: input.need.requiredCapabilities ? [...input.need.requiredCapabilities] : [],
 				required_tools: input.need.requiredTools ? [...input.need.requiredTools] : [],
@@ -299,26 +285,19 @@ export class SpecialistSynthesisController {
 		// 5. Select model via H-MoE (PH-040, PH-044)
 		const routingBand = "expensive";
 		const consequence = spec.cognitive_requirements?.reasoning === "critical" ? "critical" : "high";
-		const plan = await this.experts.select(
-			{
-				schema_version: "1.0",
-				request_id: `req_${Date.now()}_${randomUUID().slice(0, 6)}`,
-				objective_id: input.objectiveId,
-				task_id: input.taskId,
-				work_class: "implement",
-				worker_role: spec.authority_role,
-				consequence,
-				routing_band: routingBand,
-				required_tools: spec.required_tools,
-				required_capabilities: spec.required_capabilities,
-			},
-			{ signal: input.signal },
-		);
-
-		if (!plan?.primary) {
-			throw new SpecialistMaterializationError("H-MoE failed to select primary expert model");
-		}
-
+		const request: WorkerCapabilityRequest = {
+			schema_version: "1.0",
+			request_id: `req_${Date.now()}_${randomUUID().slice(0, 6)}`,
+			objective_id: input.objectiveId,
+			task_id: input.taskId,
+			work_class: "implement",
+			worker_role: spec.authority_role,
+			consequence,
+			routing_band: routingBand,
+			required_tools: spec.required_tools,
+			required_capabilities: spec.required_capabilities,
+		};
+		const plan = await this.experts.plan(request, { signal: input.signal });
 		const expertBinding = {
 			providerId: plan.primary.provider,
 			modelId: plan.primary.model_id,
@@ -326,8 +305,10 @@ export class SpecialistSynthesisController {
 			capabilityTier: spec.cognitive_requirements?.reasoning === "critical" ? "tier_3" : "tier_2",
 		};
 
-		const thinkingLevel =
-			(plan.primary.thinking_level as any) ?? (expertBinding.capabilityTier === "tier_3" ? "high" : "medium");
+		const thinkingLevel = plan.primary.thinking_level;
+		if (!isOrchestrationThinkingLevel(thinkingLevel))
+			throw new SpecialistMaterializationError("Expert selection returned an invalid thinking level");
+		input.signal?.throwIfAborted();
 
 		// 6. Materialize task profile via real TaskProfileWriter API (PH-041, PH-043)
 		const profileResult = this.taskProfiles.createTaskProfile({
@@ -348,34 +329,26 @@ export class SpecialistSynthesisController {
 
 		const profileId = profileResult.profileId;
 
-		// 7. Execution contract (PH-042, PH-047, FC-020, FC-021)
-		let raw: unknown;
-		if (this.contractFactory) {
-			try {
-				raw = this.contractFactory.createContract({
-					profileId,
-					specialistId: spec.specialist_id,
-					expertBinding,
-					authorityRole: spec.authority_role,
-					toolNames: spec.required_tools,
-				});
-			} catch (err) {
-				throw new SpecialistMaterializationError(
-					`ContractFactory failed to create contract: ${err instanceof Error ? err.message : String(err)}`,
-				);
-			}
-		} else {
-			raw = {
-				specialistSpecId: spec.specialist_id,
-				authorityRole: spec.authority_role,
-				profileId,
-				expert: expertBinding,
-				allowedCapabilities: spec.required_capabilities,
-			};
+		// Preview exactly the request native worker admission will revalidate at dispatch.
+		const workerRequest: MaterializedSpecialist["workerRequest"] = {
+			objectiveId: input.objectiveId,
+			profileId,
+			instructions: spec.mission,
+			requireExactModel: true,
+			authority: parseWorkerDelegationAuthorityRequest({
+				role: spec.authority_role,
+				model: { provider: expertBinding.providerId, modelId: expertBinding.modelId },
+				thinkingLevel,
+			}),
+		};
+		let executionContract: object;
+		try {
+			executionContract = this.contractFactory.createContract(workerRequest);
+		} catch (error) {
+			throw new SpecialistMaterializationError(error instanceof Error ? error.message : String(error));
 		}
-		const executionContract: Record<string, unknown> =
-			typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : { contract: raw };
-
+		if (!executionContract || typeof executionContract !== "object")
+			throw new SpecialistMaterializationError("Native worker admission returned no contract");
 		// JEV-035: Materialization fit (PH-047: receives actual spec, expertBinding, profileId, contract)
 		await this.steering.requireCertificate(
 			"JEV-035",
@@ -384,7 +357,7 @@ export class SpecialistSynthesisController {
 				expert: expertBinding,
 				profileId,
 				contract: executionContract,
-				authorityComparison: "within_charter",
+				charter: input.charter,
 			},
 			{
 				objectiveId: input.objectiveId,
@@ -395,10 +368,12 @@ export class SpecialistSynthesisController {
 		);
 
 		return {
+			request,
+			selection: plan,
 			specialistId: spec.specialist_id,
 			spec,
 			expert: expertBinding,
-			profileId,
+			workerRequest,
 			executionContract,
 			isExisting,
 		};

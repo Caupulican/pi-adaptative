@@ -2,11 +2,69 @@ import { expect, it } from "vitest";
 import {
 	keepOutwardDraft,
 	OUTWARD_DRAFT_STATE_CUSTOM_TYPE,
+	OWNER_DRAFT_EXPIRY_MS,
 	outwardDraftStates,
+	remoteOwnerEdgeGrants,
+	standingEdgeGrants,
 } from "../src/core/agent-session-edge.ts";
-import { registerOutwardDraftRelease } from "../src/core/autonomy/owner-draft-decisions.ts";
+import { EDGE_GRANT_CUSTOM_TYPE } from "../src/core/autonomy/edge-policy.ts";
+import { createOwnerDraftDecisions, registerOutwardDraftRelease } from "../src/core/autonomy/owner-draft-decisions.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+
+it("keeps remote prompt answers out of the standing grants used for third-party work", () => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+	manager.appendCustomEntry(EDGE_GRANT_CUSTOM_TYPE, {
+		version: 1,
+		class: "operation.irreversible",
+		source: "operator",
+		prompt: true,
+	});
+	manager.appendCustomEntry(EDGE_GRANT_CUSTOM_TYPE, { version: 1, class: "package.install", source: "instructions" });
+	const deps = { getEdgeRecords: () => manager.getBranch(), getThirdPartySettingsAllow: () => ["agent.delegate"] };
+	expect(remoteOwnerEdgeGrants(deps).map((grant) => grant.class)).toEqual([
+		"agent.delegate",
+		"operation.irreversible",
+	]);
+	expect(standingEdgeGrants(deps).map((grant) => grant.class)).toEqual(["agent.delegate"]);
+});
+
+it.each(["approve", "deny"] as const)("timestamps %s with the exact clock used to check draft expiry", (action) => {
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+	const by = { channel: "inbox", senderDigest: "sender", ref: "answer", eventDigest: "event" };
+	const { added } = keepOutwardDraft(manager, {
+		toolName: "update",
+		origin: { v: 1, k: "owner-channel", verified: true, ref: "request", channel: by.channel },
+		ownerSender: by.senderDigest,
+		operations: [{ class: "operation.irreversible", operation: "apply update", reason: "changes live state" }],
+		call: { toolName: "update", args: { target: "alpha" } },
+	});
+	if (!added) throw new Error("Missing held draft");
+	const expires = Date.parse(added.preparedAt) + OWNER_DRAFT_EXPIRY_MS;
+	let clock = expires - 1;
+	const decisions = createOwnerDraftDecisions({
+		getBranch: () => manager.getBranch(),
+		appendCustomEntry: (type, value) => manager.appendCustomEntry(type, value),
+		isApprovalDeliveryPending: (ref) => ref === by.ref,
+		now: () => clock++,
+	});
+	const actor = { ...by, full: true as const };
+	const approved = action === "approve";
+	const decide = () =>
+		approved ? decisions.approve(added.id, actor, { terminalOnlyClasses: [] }) : decisions.deny(added.id, actor);
+	expect(decide()).toBe(approved ? "approved" : "denied");
+	expect(clock).toBe(expires);
+	expect(decide()).toBe(approved ? "expired" : "denied");
+	expect(manager.getCustomEntriesOnBranch([OUTWARD_DRAFT_STATE_CUSTOM_TYPE]).map((entry) => entry.data)).toEqual([
+		{
+			version: 1,
+			id: added.id,
+			at: new Date(expires - 1).toISOString(),
+			by,
+			...(approved ? { state: "approved", callDigest: added.callDigest } : { state: "denied" }),
+		},
+	]);
+});
 
 it("keeps a watch draft pending until its exact terminal call starts", () => {
 	const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());

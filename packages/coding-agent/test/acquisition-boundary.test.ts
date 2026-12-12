@@ -6,6 +6,7 @@ import {
 	screenAcquisition,
 } from "../src/core/acquisition/acquisition-boundary.ts";
 import {
+	classifyPackageInstall,
 	type DecisionEngine,
 	ExternalCapabilityAcquisitionGate,
 } from "../src/core/acquisition/external-capability-acquisition-gate.ts";
@@ -22,6 +23,20 @@ const APPROVING_ENGINE: DecisionEngine = {
 		},
 	}),
 };
+
+it("applies offline npm exemptions to registry and local sources only, including scoped aliases", () => {
+	const assess = (spec: string) => {
+		const command = `npm install --offline --ignore-scripts ${spec}`;
+		return classifyPackageInstall({ objectiveId: "offline", source: command, command }).kind;
+	};
+	for (const source of ["owner/repo", "github:owner/repo", "https://example.org/archive"]) {
+		expect(assess(source)).toBe("package_install");
+		expect(assess(`@team/pkg@${source}`)).toBe("package_install");
+	}
+	for (const spec of ["@team/pkg", "@team/pkg@1.2.3", "alias@npm:pkg", "alias@./folder"]) {
+		expect(assess(spec)).toBe("none");
+	}
+});
 
 describe("acquisition boundary classification", () => {
 	it("does not parse python syntax as POSIX shell", () => {

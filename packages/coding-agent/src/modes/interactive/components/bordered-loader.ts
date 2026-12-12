@@ -5,33 +5,26 @@ import { DynamicBorder } from "./dynamic-border.ts";
 
 /** Loader wrapped with borders for extension UI */
 export class BorderedLoader extends Container {
-	private loader: CancellableLoader | Loader;
-	private cancellable: boolean;
-	private signalController?: AbortController;
+	private readonly loader: Loader;
+	private readonly cancellation: CancellableLoader | AbortController;
 
 	constructor(tui: TUI, theme: Theme, message: string, options?: { cancellable?: boolean }) {
 		super();
-		this.cancellable = options?.cancellable ?? true;
+		const cancellable = options?.cancellable ?? true;
 		const borderColor = (s: string) => theme.fg("border", s);
 		this.addChild(new DynamicBorder(borderColor));
-		if (this.cancellable) {
-			this.loader = new CancellableLoader(
-				tui,
-				(s) => theme.fg("accent", s),
-				(s) => theme.fg("muted", s),
-				message,
-			);
+		const spinner = (s: string) => theme.fg("accent", s);
+		const label = (s: string) => theme.fg("muted", s);
+		if (cancellable) {
+			const loader = new CancellableLoader(tui, spinner, label, message);
+			this.cancellation = loader;
+			this.loader = loader;
 		} else {
-			this.signalController = new AbortController();
-			this.loader = new Loader(
-				tui,
-				(s) => theme.fg("accent", s),
-				(s) => theme.fg("muted", s),
-				message,
-			);
+			this.cancellation = new AbortController();
+			this.loader = new Loader(tui, spinner, label, message);
 		}
 		this.addChild(this.loader);
-		if (this.cancellable) {
+		if (this.cancellation instanceof CancellableLoader) {
 			this.addChild(new Spacer(1));
 			this.addChild(new Text(keyHint("tui.select.cancel", "cancel"), 1, 0));
 		}
@@ -40,37 +33,23 @@ export class BorderedLoader extends Container {
 	}
 
 	get signal(): AbortSignal {
-		if (this.cancellable) {
-			return (this.loader as CancellableLoader).signal;
-		}
-		return this.signalController?.signal ?? new AbortController().signal;
+		return this.cancellation.signal;
 	}
 
 	set onAbort(fn: (() => void) | undefined) {
-		if (this.cancellable) {
-			(this.loader as CancellableLoader).onAbort = fn;
-		}
+		if (this.cancellation instanceof CancellableLoader) this.cancellation.onAbort = fn;
 	}
 
 	handleInput(data: string): void {
-		if (this.cancellable) {
-			(this.loader as CancellableLoader).handleInput(data);
-		}
+		if (this.cancellation instanceof CancellableLoader) this.cancellation.handleInput(data);
 	}
 
 	cancel(): void {
-		if (this.cancellable) {
-			(this.loader as CancellableLoader).abort();
-		} else {
-			this.signalController?.abort();
-		}
+		this.cancellation.abort();
 	}
 
 	dispose(): void {
-		if ("dispose" in this.loader && typeof this.loader.dispose === "function") {
-			this.loader.dispose();
-		} else if ("stop" in this.loader && typeof this.loader.stop === "function") {
-			this.loader.stop();
-		}
+		if (this.loader instanceof CancellableLoader) this.loader.dispose();
+		else this.loader.stop();
 	}
 }

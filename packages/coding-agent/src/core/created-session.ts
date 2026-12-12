@@ -2,8 +2,10 @@
  * A session file a session replacement created (a fork, a clone, an imported copy, a new session) and what its discard
  * must keep: the paid usage rows only the candidate appended after its copied rows, counted within bounds.
  */
+
 import { existsSync, statSync } from "node:fs";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { causeHeadline } from "../kernel/utils/error-text.ts";
 import { USAGE_RECEIPT_CUSTOM_TYPE } from "./cost/usage-receipt.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE, SPAWNED_USAGE_CUSTOM_TYPE } from "./cost/usage-records.ts";
 
@@ -58,10 +60,6 @@ export const DEFAULT_DISCARD_SCAN_LIMITS: DiscardScanLimits = {
 	scanBytes: 64 * 1024 * 1024,
 };
 
-function causeText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 /**
  * Paid usage rows the created session's file holds that no other session records: the paid rows located at or past the copy
  * baseline, which only the candidate appended. A copied row is located before the baseline, and a buffered row is not in the
@@ -76,7 +74,7 @@ export function countUniquePaidRows(
 	const { copyBaseline, sessionManager } = created;
 	try {
 		if (copyBaseline !== undefined && "unreadable" in copyBaseline)
-			return { unknown: causeText(copyBaseline.unreadable) };
+			return { unknown: causeHeadline(copyBaseline.unreadable) };
 		const paidIds = new Set<string>();
 		// The count is read BEFORE the entries are copied: a session larger than the bound is not copied or walked at all, and its
 		// file is kept. The walk is over the entry index the manager already holds (one pointer array, no file content).
@@ -90,6 +88,6 @@ export function countUniquePaidRows(
 		if (located === undefined) return { unknown: `more than ${limits.scanBytes} bytes appended after the copy` };
 		return { rows: located.size };
 	} catch (error: unknown) {
-		return { unknown: causeText(error) };
+		return { unknown: causeHeadline(error) };
 	}
 }

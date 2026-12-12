@@ -6,15 +6,25 @@ import type { WorkerControlRecord } from "../../kernel/worker-control-stamp.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 
 /** Where a bot's memory block joins its task: the operator's words come first, so chat views cut the text here. */
-export const BOT_MEMORY_BLOCK_SEPARATOR = "\n\n---\n\n";
+const BOT_MEMORY_BLOCK_SEPARATOR = "\n\n---\n\n";
 /** The first line of the memory block the store writes into a bot's task (`PersistentBotTeamStore`). */
 export const BOT_MEMORY_BLOCK_HEADER = "### UNIFIED MEMORY & TEAM BLACKBOARD";
+
+export function withBotMemoryBlock(message: string, block: string): string {
+	return block ? `${message}${BOT_MEMORY_BLOCK_SEPARATOR}${block}` : message;
+}
 
 /** The text a bot's chat shows for a message: without the memory block the host appended to it. */
 export function withoutBotMemoryBlock(text: string): string {
 	// comms-legacy-decoder: the bot chat view cuts the host's memory block from the stored prompt text; the operator text is not stored as a field yet.
 	const at = text.indexOf(`${BOT_MEMORY_BLOCK_SEPARATOR}${BOT_MEMORY_BLOCK_HEADER}`);
 	return at < 0 ? text : text.slice(0, at);
+}
+
+export function botUserText(message: { content: string | readonly { type: string; text?: string }[] }): string {
+	return typeof message.content === "string"
+		? message.content
+		: message.content.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("\n");
 }
 
 /**
@@ -31,11 +41,7 @@ export function botChatOperatorText(
 		const words = message.content.slice(control.body.from, control.body.to);
 		return (control.k === "task" ? withoutBotMemoryBlock(words) : words).trim();
 	}
-	return operatorTextOf(
-		typeof message.content === "string"
-			? message.content
-			: message.content.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("\n"),
-	);
+	return operatorTextOf(botUserText(message));
 }
 
 /** What the operator typed, from a user message without a typed record: without the host's task wrapper, control header and memory block. */

@@ -38,6 +38,22 @@ export class PolicyPackDigestMismatchError extends Error {
 	}
 }
 
+function verifyPolicyPack(pack: ValidationPolicyPack, ref?: PolicyPackRef): void {
+	const validation = validatePolicyPackStructure(pack);
+	if (!validation.valid)
+		throw new PolicyPackValidationError(
+			ref ? `Loaded policy pack '${ref.id}' failed structural validation` : `Invalid policy pack '${pack.id}'`,
+			validation.errors,
+		);
+	if (ref && (ref.id !== pack.id || (ref.version && ref.version !== pack.version)))
+		throw new Error(
+			`Policy pack reference mismatch: requested ${ref.id}@${ref.version}, received ${pack.id}@${pack.version}`,
+		);
+	const computed = computePolicyPackDigest(pack);
+	if (ref?.digest && ref.digest !== computed) throw new PolicyPackDigestMismatchError(pack.id, ref.digest, computed);
+	if (pack.digest !== computed) throw new PolicyPackDigestMismatchError(pack.id, pack.digest, computed);
+}
+
 /**
  * In-memory reference policy pack provider for external or neutral test policy packs.
  */
@@ -51,18 +67,10 @@ export class InMemoryValidationPolicyProvider implements ValidationPolicyProvide
 	}
 
 	registerPack(pack: ValidationPolicyPack): void {
-		const validation = validatePolicyPackStructure(pack);
-		if (!validation.valid) {
-			throw new PolicyPackValidationError(`Invalid policy pack '${pack.id}'`, validation.errors);
-		}
-		const computedDigest = computePolicyPackDigest(pack);
-		if (pack.digest !== computedDigest) {
-			throw new PolicyPackDigestMismatchError(pack.id, pack.digest, computedDigest);
-		}
-		const key = `${pack.id}@${pack.version}`;
-		this.packs.set(key, Object.freeze(structuredClone(pack)));
-		// Also index by ID for latest/default lookup
-		this.packs.set(pack.id, this.packs.get(key)!);
+		verifyPolicyPack(pack);
+		const copy = Object.freeze(structuredClone(pack));
+		this.packs.set(`${copy.id}@${copy.version}`, copy);
+		this.packs.set(copy.id, copy);
 	}
 
 	async getPolicyPack(ref: { id: string; version?: string }): Promise<{
@@ -109,24 +117,6 @@ export async function resolveVerifiedPolicyPack(
 		questions: raw.questions as ValidationPolicyPack["questions"],
 	};
 
-	const validation = validatePolicyPackStructure(packCandidate);
-	if (!validation.valid) {
-		throw new PolicyPackValidationError(
-			`Loaded policy pack '${ref.id}' failed structural validation`,
-			validation.errors,
-		);
-	}
-
-	if (ref.id !== raw.ref.id || (ref.version && ref.version !== raw.ref.version)) {
-		throw new Error(
-			`Policy pack reference mismatch: requested ${ref.id}@${ref.version}, received ${raw.ref.id}@${raw.ref.version}`,
-		);
-	}
-
-	const computedDigest = computePolicyPackDigest(packCandidate);
-	if (ref.digest && ref.digest !== computedDigest) {
-		throw new PolicyPackDigestMismatchError(ref.id, ref.digest, computedDigest);
-	}
-
+	verifyPolicyPack(packCandidate, ref);
 	return Object.freeze(packCandidate);
 }

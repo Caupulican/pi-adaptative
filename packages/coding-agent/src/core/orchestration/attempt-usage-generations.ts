@@ -1,8 +1,11 @@
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	ATTEMPT_USAGE_COST_FIELDS,
 	addAttemptUsage,
 	attemptUsageIncrease,
+	EMPTY_ATTEMPT_USAGE,
+	hasBillableAttemptUsageIncrease,
+	isMeteredDelta,
 	REQUIRED_ATTEMPT_USAGE_FIELDS,
 	reconcileAttemptUsage,
 	validateAttemptUsageSnapshot,
@@ -11,8 +14,10 @@ import {
 	type AppendOrchestrationEventInput,
 	type AttemptLease,
 	type AttemptUsageSnapshot,
+	type OrchestrationEvent,
 	toJsonObject,
 } from "./contracts.ts";
+import type { AttemptUsageReceipt } from "./task-runtime-state.ts";
 
 export type AttemptUsageGenerationIdentity = Pick<AttemptLease, "leaseId" | "fencingToken">;
 
@@ -29,7 +34,7 @@ export interface AttemptUsageAccounting {
 	readonly generations: Readonly<Record<string, AttemptUsageGeneration>>;
 }
 
-function sameUsage(left: AttemptUsageSnapshot, right: AttemptUsageSnapshot): boolean {
+export function sameAttemptUsage(left: AttemptUsageSnapshot, right: AttemptUsageSnapshot): boolean {
 	return (
 		REQUIRED_ATTEMPT_USAGE_FIELDS.every((key) => left[key] === right[key]) &&
 		ATTEMPT_USAGE_COST_FIELDS.every((key) => left[key] === right[key])
@@ -79,7 +84,7 @@ export function beginAttemptUsageGeneration(
 	if (accounting && registered) {
 		if (recoveryBaseline !== undefined) {
 			const replayed = validateAttemptUsageSnapshot(recoveryBaseline, "usage generation baseline");
-			if (!sameUsage(replayed, registered.baseline)) {
+			if (!sameAttemptUsage(replayed, registered.baseline)) {
 				throw new Error("Usage generation registration has a conflicting baseline.");
 			}
 		}
@@ -136,17 +141,30 @@ export function recordAttemptGenerationUsage(
 	return { total: totalAttemptGenerationUsage(generations), generations };
 }
 
-function isMeteredDelta(delta: AttemptUsageSnapshot): boolean {
-	return (
-		delta.toolCalls > 0 ||
-		delta.inputTokens > 0 ||
-		delta.outputTokens > 0 ||
-		delta.cacheReadTokens > 0 ||
-		delta.cacheWriteTokens > 0 ||
-		delta.totalTokens > 0 ||
-		delta.costUsd > 0 ||
-		ATTEMPT_USAGE_COST_FIELDS.some((field) => (delta[field] ?? 0) > 0)
-	);
+/** Replay an admitted usage fact. A report without prior registration has no projection. */
+export function projectAttemptUsageEvent(
+	previous: AttemptUsageAccounting | undefined,
+	identity: AttemptUsageGenerationIdentity,
+	event: OrchestrationEvent,
+	decode: (value: unknown, label: string) => AttemptUsageSnapshot,
+):
+	| { accounting: AttemptUsageAccounting; charge?: Pick<AttemptUsageReceipt, "kind" | "usage" | "recordedAt"> }
+	| undefined {
+	let accounting: AttemptUsageAccounting;
+	if (event.type === "attempt.usage_registered") {
+		const baseline = event.payload.baseline;
+		accounting = beginAttemptUsageGeneration(
+			previous,
+			identity,
+			baseline === undefined ? undefined : decode(baseline, "usage baseline"),
+		);
+	} else {
+		if (event.type !== "attempt.usage_recorded" || !previous) return undefined;
+		accounting = recordAttemptGenerationUsage(previous, identity, decode(event.payload.usage, "usage report"));
+	}
+	const usage = attemptUsageIncrease(accounting.total, previous?.total ?? EMPTY_ATTEMPT_USAGE);
+	if (!hasBillableAttemptUsageIncrease(usage)) return { accounting };
+	return { accounting, charge: { kind: previous ? "increase" : "baseline", usage, recordedAt: event.occurredAt } };
 }
 
 /** Whether any metered field (`toolCalls`, token counts, `costUsd`, component costs) increased beyond `activeWallClockMs`. */
@@ -161,7 +179,7 @@ export function hasMeteredAttemptUsageIncrease(
 /** Deterministic SHA-256 digest over metered fields only, excluding `activeWallClockMs`. */
 export function meteredAttemptUsageDigest(usage: AttemptUsageSnapshot): string {
 	const { activeWallClockMs: _activeWallClockMs, ...metered } = usage;
-	return createHash("sha256").update(JSON.stringify(metered)).digest("hex");
+	return sha256Json(metered);
 }
 
 /** Build the durable `attempt.usage_recorded` event when metered fields advance or a final wall-clock flush advances `activeWallClockMs`. */
@@ -212,7 +230,7 @@ export function reconcileAttemptUsageAccounting(
 	const leasesByFence = new Map<number, string>();
 	for (const accounting of previous ? [previous, incoming] : [incoming]) {
 		const total = validateAttemptUsageSnapshot(accounting.total);
-		if (!sameUsage(total, totalAttemptGenerationUsage(accounting.generations))) {
+		if (!sameAttemptUsage(total, totalAttemptGenerationUsage(accounting.generations))) {
 			throw new Error("Usage publication total does not match its generations.");
 		}
 		for (const [leaseId, generation] of Object.entries(accounting.generations)) {
@@ -228,7 +246,7 @@ export function reconcileAttemptUsageAccounting(
 			const existing = Object.hasOwn(generations, leaseId) ? generations[leaseId] : undefined;
 			if (
 				existing &&
-				(existing.fencingToken !== generation.fencingToken || !sameUsage(existing.baseline, baseline))
+				(existing.fencingToken !== generation.fencingToken || !sameAttemptUsage(existing.baseline, baseline))
 			) {
 				throw new Error("Usage publication has conflicting generation provenance.");
 			}

@@ -4,7 +4,7 @@
  * the groups it is in and the roster's order, and the view type the projection (`projectBotViews`) builds and the roster
  * completes with what a bot's own session holds. Pure: the bot store's view projection reads them.
  */
-import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { GoalProgress } from "../goals/goal-progress.ts";
 import type { PersistentBotRecord, PersistentTeamRecord } from "./persistent-bot-team-store.ts";
 import type { WorkerAgentView } from "./worker-agent-control.ts";
@@ -59,13 +59,9 @@ export function workerLaneByAgentId(laneRecords: readonly LaneRecord[]): Map<str
 		if (lane.type !== "worker" && lane.type !== "managed-worker") continue;
 		const id = lane.agentId ?? lane.laneId;
 		const existing = laneByAgentId.get(id);
-		if (!existing) {
+		if (!existing || lane.status === "running" || (lane.status === "queued" && existing.status !== "running")) {
 			laneByAgentId.set(id, lane);
-		} else if (lane.status === "running") {
-			laneByAgentId.set(id, lane);
-		} else if (lane.status === "queued" && existing.status !== "running") {
-			laneByAgentId.set(id, lane);
-		} else if (existing.status !== "running" && existing.status !== "queued") {
+		} else if (!isActiveLaneStatus(existing.status)) {
 			const existingTs = existing.completedAt ?? existing.startedAt ?? existing.queuedAt ?? "";
 			const laneTs = lane.completedAt ?? lane.startedAt ?? lane.queuedAt ?? "";
 			if (laneTs >= existingTs) {

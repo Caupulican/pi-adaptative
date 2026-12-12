@@ -3,9 +3,11 @@ import { createGoalState } from "../src/core/goals/goal-state.ts";
 import { projectRunnableRequirements } from "../src/core/goals/requirement-dependencies.ts";
 import { assertCurrentGoalObjective } from "../src/core/objective-execution/current-objective-execution.ts";
 import { LedgerRouteCheckpoints } from "../src/core/objective-execution/ledger-route-checkpoints.ts";
+import { ObjectiveExecutionController } from "../src/core/objective-execution/objective-execution-controller.ts";
 import {
 	dispatchObjectiveRoute,
 	executeObjectiveRetrieval,
+	executeObjectiveSpecialist,
 	executeWithRouteAdmission,
 } from "../src/core/objective-execution/objective-route-execution.ts";
 import { composeObjectiveRoute } from "../src/core/objective-execution/objective-route-policy.ts";
@@ -13,8 +15,10 @@ import { repeatedRouteCount } from "../src/core/objective-execution/objective-ro
 import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import { SessionCacheController, type SessionCacheControllerDeps } from "../src/core/session-cache-controller.ts";
+import { DEFAULT_STEERING_POLICY } from "../src/core/steering/policy.ts";
 import { readObjectiveWorkClass } from "../src/core/steering/programs.ts";
 import { SystemOneSteeringPlane } from "../src/core/steering/system-one-steering-plane.ts";
+import { sameLaneVerificationDirective } from "../src/core/system-one/control-directive.ts";
 
 const noul = (probability: number) => ({ type: "noul", noul: probability });
 const grounded = {
@@ -48,6 +52,155 @@ it("targets the runnable requirement and holds the watch's dependent work", () =
 		target_requirement_ids: ["inspect"],
 	});
 	expect(composeObjectiveRoute({ ...input, targetRequirementIds: [] }).route).toBe("replan");
+});
+
+function runningWorker() {
+	const runtime = emptyProjection();
+	const at = "2026-11-26T12:00:00.000Z";
+	runtime.tasks = {
+		t: {
+			task: {
+				schemaVersion: 1,
+				taskId: "t",
+				objectiveId: "o",
+				title: "Work",
+				description: "Work",
+				role: "implementer",
+				status: "running",
+				dependsOn: [],
+				requiredCapabilities: [],
+				acceptanceCriterionIds: [],
+				riskBudget: {},
+				createdAt: at,
+				updatedAt: at,
+			},
+			attemptIds: ["a"],
+		},
+	};
+	runtime.attempts = {
+		a: {
+			taskId: "t",
+			attemptId: "a",
+			status: "running",
+			checkpointIds: [],
+			createdAt: at,
+			updatedAt: at,
+			dispatch: { taskId: "t", profileId: "worker", instructions: "Work", resourcePointerIds: [] },
+		},
+	};
+	return runtime;
+}
+
+it.each([
+	["cancel", "deterministic_cancellation"],
+	["budget", "budget_exhausted"],
+	["worker", "active_worker_in_flight"],
+	["owner", "owner_authorization_required"],
+	["verify", "same_lane_verification_required"],
+	["supervision", "independent_verification_required"],
+] as const)("checkpoints a determined %s route without JEV-004 or acknowledgment", async (kind, reason) => {
+	const steeringPlane = new SystemOneSteeringPlane();
+	const judge = vi.spyOn(steeringPlane, "requireCertificate").mockRejectedValue(new Error("unexpected judgment"));
+	const note = vi.spyOn(steeringPlane, "noteDecision");
+	const recordRoute = vi.fn(async () => {});
+	const consume = vi.fn();
+	const directive = sameLaneVerificationDirective(["inspect"]);
+	const controller = new ObjectiveExecutionController({
+		steeringPlane,
+		runtime: {
+			reconcileObjective: async () => (kind === "worker" ? runningWorker() : emptyProjection()),
+			isCancelled: () => kind === "cancel",
+			isBudgetExhausted: () => kind === "budget" || kind === "cancel",
+		},
+		checkpoints: { recordRoute },
+		ownerRequired: () => kind === "owner",
+		systemOne: {
+			peekControlDirective: () => (kind === "verify" ? directive : undefined),
+			consumeControlDirective: consume,
+		},
+		pendingSupervisionRequests: () =>
+			kind === "supervision" || kind === "verify"
+				? [{ objective_id: "o", signal_id: "s", action: "request_verifier" }]
+				: [],
+		consumePendingSupervisionRequest: consume,
+	});
+	const route = await controller.evaluateRouteOnce("o");
+	expect(route.reason_codes[0]).toBe(reason);
+	expect(recordRoute).toHaveBeenCalledTimes(1);
+	expect(recordRoute).toHaveBeenCalledWith(route, expect.any(Number));
+	expect(judge).not.toHaveBeenCalled();
+	expect(note).not.toHaveBeenCalled();
+	expect(consume).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("judges a cleared wait and rereads cancellation (%s) after that judgment", async (cancel) => {
+	const reconcileObjective = vi.fn().mockResolvedValueOnce(runningWorker()).mockResolvedValue(emptyProjection());
+	const recordRoute = vi.fn(async () => {});
+	let cancelled = false;
+	const evaluateObjectiveRoute = vi.fn(async () => {
+		cancelled = cancel;
+		return { missingWorkClass: "investigate" as const };
+	});
+	const controller = new ObjectiveExecutionController({
+		runtime: { reconcileObjective, isCancelled: () => cancelled },
+		checkpoints: { recordRoute },
+		systemOne: { evaluateObjectiveRoute },
+	});
+	const route = await controller.evaluateRouteOnce("o");
+	expect(route.reason_codes).toEqual([cancel ? "deterministic_cancellation" : "investigation_required"]);
+	expect(evaluateObjectiveRoute).toHaveBeenCalledOnce();
+	expect(reconcileObjective).toHaveBeenCalledTimes(3);
+	expect(recordRoute).toHaveBeenCalledOnce();
+});
+
+it("stops before judging or checkpointing when the confirmation read loses its execution lifetime", async () => {
+	const lifetime = new AbortController();
+	const reason = new Error("goal replaced");
+	const recordRoute = vi.fn(async () => {});
+	const evaluateObjectiveRoute = vi.fn(async () => ({}));
+	const controller = new ObjectiveExecutionController({
+		runtime: {
+			reconcileObjective: vi
+				.fn()
+				.mockResolvedValueOnce(runningWorker())
+				.mockImplementation(async () => {
+					lifetime.abort(reason);
+					return emptyProjection();
+				}),
+		},
+		checkpoints: { recordRoute },
+		systemOne: { evaluateObjectiveRoute },
+	});
+	await expect(controller.evaluateRouteOnce("o", { signal: lifetime.signal })).rejects.toBe(reason);
+	expect(evaluateObjectiveRoute).not.toHaveBeenCalled();
+	expect(recordRoute).not.toHaveBeenCalled();
+});
+
+it("keeps required judgment failures when a verification directive disappears", async () => {
+	const steeringPlane = new SystemOneSteeringPlane({
+		policy: { ...DEFAULT_STEERING_POLICY, mode: "system_one_required" },
+	});
+	const failure = new Error("required route failed");
+	const judge = vi.spyOn(steeringPlane, "requireCertificate").mockRejectedValue(failure);
+	const recordRoute = vi.fn(async () => {});
+	const controller = new ObjectiveExecutionController({
+		steeringPlane,
+		runtime: { reconcileObjective: async () => emptyProjection() },
+		checkpoints: { recordRoute },
+		systemOne: { peekControlDirective: vi.fn().mockReturnValueOnce(sameLaneVerificationDirective(["proof"])) },
+	});
+	await expect(controller.evaluateRouteOnce("o")).rejects.toBe(failure);
+	expect(judge).toHaveBeenCalledOnce();
+	expect(recordRoute).not.toHaveBeenCalled();
+});
+
+it("retains legacy blocker precedence over the owner's pending question", async () => {
+	const controller = new ObjectiveExecutionController({
+		runtime: { reconcileObjective: async () => emptyProjection() },
+		systemOne: { evaluateObjectiveRoute: async () => ({ externalBlockerPresent: true }) },
+		ownerRequired: () => true,
+	});
+	await expect(controller.evaluateRouteOnce("o")).resolves.toMatchObject({ route: "blocked_external" });
 });
 
 it("compares repeated work and accepted evidence independently from diagnostics", () => {
@@ -104,6 +257,57 @@ it.each(["root", "retrieval"] as const)(
 	},
 );
 
+it("records one start when the dispatcher reports both submission and outcome", async () => {
+	const route = composeObjectiveRoute({
+		cycleId: "C",
+		objectiveId: "session:work",
+		semantic: { missingWorkClass: "retrieve" },
+	});
+	const receipts: string[] = [];
+	const note = async (executor: string) => {
+		receipts.push(executor);
+	};
+	await executeObjectiveRetrieval(
+		{
+			reportsAdmission: true,
+			execute: async (_route, _signal, admit) => {
+				admit?.("worker");
+				return "worker";
+			},
+		},
+		route,
+		undefined,
+		note,
+	);
+	await executeObjectiveSpecialist(async (admit) => {
+		admit();
+		return { started: true };
+	}, note);
+	expect(receipts).toEqual(["worker", "worker:escalated"]);
+	const release = vi.fn();
+	let finish!: () => void;
+	const settled = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	let start!: () => void;
+	await executeObjectiveSpecialist(
+		async (admit) => {
+			start = admit;
+			return { started: false, pending: true, reason: "held", settled };
+		},
+		note,
+		release,
+	);
+	expect(release).not.toHaveBeenCalled();
+	start();
+	start();
+	expect(receipts.slice(2)).toEqual(["worker:pending", "worker:escalated"]);
+	expect(release).not.toHaveBeenCalled();
+	finish();
+	await settled;
+	expect(release).toHaveBeenCalledTimes(1);
+});
+
 it.each([false, true])(
 	"readmits a worker refusal only when the route permits root execution (%s)",
 	async (independent) => {
@@ -130,8 +334,8 @@ it.each([false, true])(
 							events.push("admitted worker");
 							return { started: false, reason: "quota" };
 						},
-						continueWorker: async () => {},
-						dispatchEscalated: async () => {},
+						continueWorker: async () => ({ started: true }),
+						dispatchEscalated: async () => ({ started: true }),
 					},
 				},
 				assertCurrent: () => {},

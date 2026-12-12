@@ -39,7 +39,9 @@ import {
 	appendProviderRetryDirective,
 	type ProviderRetryOptions,
 	type ProviderRetryTelemetry,
+	retryProviderRequest,
 } from "../utils/provider-retry.ts";
+import { isNonNullObject, isRecord } from "../utils/value-guards.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
 export class RequestAuthorityRefusedError extends Error {
@@ -49,7 +51,6 @@ export class RequestAuthorityRefusedError extends Error {
 	}
 }
 
-type ProviderRequestOptions = Pick<StreamOptions | ImagesOptions, "signal" | "timeoutMs">;
 type ProviderRetrySource = Pick<StreamOptions | ImagesOptions, "signal" | "maxRetries" | "maxRetryDelayMs"> & {
 	onRetry?: (telemetry: ProviderRetryTelemetry) => void;
 	telemetry?: (telemetry: ProviderRetryTelemetry) => void;
@@ -87,18 +88,24 @@ export function createAssistantMessage<TApi extends Api>(
 	};
 }
 
+export function requireProviderApiKey(provider: string, apiKey: string | undefined): string {
+	if (!apiKey) throw new Error(`No API key for provider: ${provider}`);
+	return apiKey;
+}
+
 export function buildClampedSimpleOptions<TApi extends Api>(
 	model: Model<TApi>,
 	options: SimpleStreamOptions | undefined,
+	defaultReasoning?: SimpleStreamOptions["reasoning"],
 ): {
 	base: StreamOptions;
 	clampedReasoning: ReturnType<typeof clampThinkingLevel> | undefined;
 } {
-	const apiKey = options?.apiKey;
-	if (!apiKey) throw new Error(`No API key for provider: ${model.provider}`);
+	const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
+	const reasoning = options?.reasoning ?? defaultReasoning;
 	return {
 		base: buildBaseOptions(model, options, apiKey),
-		clampedReasoning: options.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined,
+		clampedReasoning: reasoning ? clampThinkingLevel(model, reasoning) : undefined,
 	};
 }
 
@@ -133,16 +140,19 @@ export async function applyProviderPayloadHook<TPayload, TModel extends Pick<Mod
 	return selected;
 }
 
-export function createRetryFreeRequestOptions(
-	options: ProviderRequestOptions | undefined,
-	defaultTimeoutMs?: number,
-): { signal?: AbortSignal; timeout?: number; maxRetries: 0 } {
-	const timeout = options?.timeoutMs ?? defaultTimeoutMs;
-	return {
+/** Pi owns retries. Snapshot the SDK timeout, signal and retry budget together before the first send. */
+export function prepareSdkRequest(
+	options: StreamOptions | ImagesOptions | undefined,
+	defaults?: Pick<StreamOptions, "timeoutMs" | "maxRetries">,
+) {
+	const timeout = options?.timeoutMs ?? defaults?.timeoutMs;
+	const request = {
 		...(options?.signal ? { signal: options.signal } : {}),
 		...(timeout !== undefined ? { timeout } : {}),
-		maxRetries: 0,
+		maxRetries: 0 as const,
 	};
+	const retry = createProviderRetryOptions(options, defaults?.maxRetries);
+	return <T>(send: (options: typeof request) => Promise<T>) => retryProviderRequest(() => send(request), retry);
 }
 
 export function createProviderRetryOptions(
@@ -258,9 +268,9 @@ const HTTP2_SINGLETON_HEADERS = new Set([
 ]);
 
 function assertValidHttpHeaders(headers: unknown, isHttp2: boolean): void {
-	if (!headers || typeof headers !== "object") return;
+	if (!isNonNullObject(headers)) return;
 	const seenSingletons = isHttp2 ? new Set<string>() : undefined;
-	for (const [name, rawValue] of Object.entries(headers as Record<string, unknown>)) {
+	for (const [name, rawValue] of Object.entries(headers)) {
 		if (!HTTP_HEADER_NAME.test(name)) {
 			throw new TypeError(`Header name must be a valid HTTP token [${name}]`);
 		}
@@ -355,8 +365,8 @@ export function wrapSmithyWireSendHandler<THandler extends object>(
 						smithy.config.httpAgent = await smithy.config.httpAgentProvider();
 					}
 					handlerOptions?.abortSignal?.throwIfAborted();
-					if (request && typeof request === "object" && "headers" in request) {
-						assertValidHttpHeaders((request as { headers?: unknown }).headers, Boolean(smithy.connectionManager));
+					if (isNonNullObject(request) && "headers" in request) {
+						assertValidHttpHeaders(request.headers, Boolean(smithy.connectionManager));
 					}
 					prepareProviderWireSend(options);
 					return smithy.handle.call(target, request, handlerOptions);
@@ -394,10 +404,10 @@ export function terminateAssistantStreamWithError(
 	signal: AbortSignal | undefined,
 	error: unknown,
 	options: {
-		formatError: (error: unknown) => string;
+		formatError?: (error: unknown) => string;
 		scratchFields?: readonly StreamingScratchField[];
 		requestOptions?: StreamOptions;
-	},
+	} = {},
 ): void {
 	if (options.scratchFields) {
 		for (const block of output.content) {
@@ -419,7 +429,11 @@ export function terminateAssistantStreamWithError(
 				: undefined;
 	const aborted = signal?.aborted === true || error instanceof RequestAuthorityRefusedError || refusal !== undefined;
 	output.stopReason = aborted ? "aborted" : "error";
-	const formattedError = options.formatError(error);
+	const formattedError = options.formatError
+		? options.formatError(error)
+		: error instanceof Error
+			? error.message
+			: String(error);
 	output.errorMessage = refusal
 		? refusal.message
 		: aborted
@@ -469,12 +483,7 @@ export async function executeWithAuthRecovery<T>(
 		if (status === 401 && options?.onAuthRejection) {
 			if (
 				!behavior?.preserveTransportWireState &&
-				!(
-					error &&
-					typeof error === "object" &&
-					"preInferenceDiscovery" in error &&
-					error.preInferenceDiscovery === true
-				)
+				!(isNonNullObject(error) && "preInferenceDiscovery" in error && error.preInferenceDiscovery === true)
 			) {
 				markProviderTransportWireSent(options);
 			}
@@ -526,11 +535,10 @@ export function recordProviderCachePolicy(
 
 export function providerCachePolicyFromPayload(
 	model: Pick<Model<Api>, "api" | "provider" | "id">,
-	payload: unknown,
+	body: unknown,
 	capture: Pick<ProviderCachePolicyCapture, "cacheControlFormat" | "supportsLongCacheRetention">,
 ): { kind: "fixed" | "automatic" | "disabled" | "unknown"; wirePolicy: string; ttlMs?: number } | undefined {
-	if (payload === null || typeof payload !== "object") return;
-	const body = payload as Record<string, unknown>;
+	if (!isNonNullObject(body)) return;
 	if (body.model !== undefined && body.model !== model.id) return;
 	const controls = new Set<string>();
 	let scanned = 0;
@@ -541,15 +549,15 @@ export function providerCachePolicyFromPayload(
 			overflow = true;
 			return;
 		}
-		if (value === null || typeof value !== "object") return;
-		if ((value as { prompt_cache_breakpoint?: unknown }).prompt_cache_breakpoint !== undefined) hasBreakpoint = true;
-		const control = (value as { cache_control?: unknown }).cache_control;
+		if (!isNonNullObject(value)) return;
+		if (value.prompt_cache_breakpoint !== undefined) hasBreakpoint = true;
+		const control = value.cache_control;
 		if (control === undefined) return;
-		if (control === null || typeof control !== "object") {
+		if (!isNonNullObject(control)) {
 			controls.add("invalid");
 			return;
 		}
-		const { type, ttl } = control as { type?: unknown; ttl?: unknown };
+		const { type, ttl } = control;
 		controls.add(
 			type !== "ephemeral"
 				? "invalid"
@@ -567,7 +575,7 @@ export function providerCachePolicyFromPayload(
 		for (const value of values) {
 			if (overflow) break scan;
 			collect(value);
-			if (value && typeof value === "object" && Array.isArray(value.content))
+			if (isNonNullObject(value) && Array.isArray(value.content))
 				for (const block of value.content) {
 					if (overflow) break scan;
 					collect(block);
@@ -580,23 +588,26 @@ export function providerCachePolicyFromPayload(
 	const options = body.prompt_cache_options;
 	let optionTag = "unset";
 	let optionsKind: "automatic" | "disabled" | "unknown" = "unknown";
-	if (options !== undefined && options !== null && typeof options === "object" && !Array.isArray(options)) {
-		const value = options as Record<string, unknown>;
+	if (isRecord(options)) {
 		const ttl =
-			value.ttl === undefined ? "unset" : value.ttl === "30m" || value.ttl === "12h" ? value.ttl : "unsupported";
+			options.ttl === undefined
+				? "unset"
+				: options.ttl === "30m" || options.ttl === "12h"
+					? options.ttl
+					: "unsupported";
 		const breakpoints =
-			value.breakpoints === undefined || (Array.isArray(value.breakpoints) && value.breakpoints.length === 0)
+			options.breakpoints === undefined || (Array.isArray(options.breakpoints) && options.breakpoints.length === 0)
 				? "empty"
 				: "unsupported";
-		const valid = Object.keys(value).every((key) => ["mode", "ttl", "breakpoints"].includes(key));
+		const valid = Object.keys(options).every((key) => ["mode", "ttl", "breakpoints"].includes(key));
 		optionTag = JSON.stringify([
-			value.mode === "implicit" || value.mode === "explicit" ? value.mode : "unsupported",
+			options.mode === "implicit" || options.mode === "explicit" ? options.mode : "unsupported",
 			ttl,
 			breakpoints,
 			valid,
 		]);
 		if (valid && breakpoints === "empty" && ttl !== "unsupported")
-			optionsKind = value.mode === "explicit" ? "disabled" : value.mode === "implicit" ? "automatic" : "unknown";
+			optionsKind = options.mode === "explicit" ? "disabled" : options.mode === "implicit" ? "automatic" : "unknown";
 	} else if (options !== undefined) optionTag = "invalid";
 	if (overflow) controls.add("overflow");
 	const format = capture.cacheControlFormat;

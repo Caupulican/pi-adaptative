@@ -1,3 +1,4 @@
+import { isNonNullObject } from "../util/value-guards.ts";
 import { MAX_GOAL_OBJECTIVE_LENGTH } from "./goal-state.ts";
 
 export interface ExplicitChatGoal {
@@ -315,8 +316,7 @@ function userMessageText(content: unknown): string {
 	return content
 		.filter(
 			(block): block is { type: "text"; text: string } =>
-				typeof block === "object" &&
-				block !== null &&
+				isNonNullObject(block) &&
 				"type" in block &&
 				block.type === "text" &&
 				"text" in block &&

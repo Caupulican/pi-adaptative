@@ -3,21 +3,10 @@
  * members is described. A state is an identifier in the data, so the word the owner reads for it is written here.
  */
 
-/** The owner's word for a bot, by its state. */
-const BOT_STATE: Readonly<Record<string, string>> = {
-	running: "running",
-	queued: "queued",
-	awaiting_parent: "awaiting_parent",
-	failed: "failed",
-	idle: "idle",
-	retired: "retired",
-	offline: "offline",
-};
-
 export const COMMON = {
 	noMembers: "no members",
 	offline: "offline",
-	botState: (state: string) => BOT_STATE[state] ?? state,
+	botState: (state: string) => state,
 	/** A failure whose text nobody wrote: the owner reads this, the code keeps its own message. */
 	unknownError: "Unknown error",
 	/** Why a model cannot run under a dollar bound: it declares no price. */

@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { StringEnum } from "@caupulican/pi-ai/typebox-helpers";
 import { type Static, Type } from "typebox";
+import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
 import {
 	CI_TERMINAL_CONCLUSIONS,
@@ -25,7 +26,15 @@ import {
 	hostEventListenerRefusal,
 } from "../events/host-event-kinds.ts";
 import { workerReceiptOriginFromValue } from "../orchestration/worker-receipt-origin.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import {
+	hasOnlyKeys,
+	isCanonicalIsoTimestamp,
+	isEpochMillis,
+	isNonNegativeSafeInteger,
+	isPlainRecord,
+	isPositiveSafeInteger,
+	isSha256Hex,
+} from "../util/value-guards.ts";
 import { type RoutineAwayClaimGate, routineAwayCharge, routineAwayCharged } from "./routine-away-spend.ts";
 
 /** Read here by the journeys that bound runs away; the bound itself lives in `routine-away-spend.ts`. */
@@ -85,7 +94,6 @@ export const MAX_ROUTINE_REPLAY_TOMBSTONES = 2_048;
 export const MAX_ROUTINE_EVENT_MISSED_COUNT = 100_000;
 export const MAX_ROUTINE_WORKFLOW_PATH_CHARS = 2_048;
 export const MAX_ROUTINE_SUMMARY_CHARS = 1_000;
-export const MAX_ROUTINE_INSTANT_MS = 8_640_000_000_000_000;
 /** `nextRunAt` of a routine with no slot left to place: an event routine, or a schedule that has run out of slots. It is not an instant. */
 export const ROUTINE_NO_NEXT_RUN_AT = Number.MAX_SAFE_INTEGER;
 export const MAX_ROUTINE_ID_PATTERN = "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$";
@@ -129,7 +137,7 @@ const MAX_ROUTINE_SOURCE_ID_CHARS = 512;
 const expiresAtField = Type.Optional(
 	Type.Integer({
 		minimum: 0,
-		maximum: MAX_ROUTINE_INSTANT_MS,
+		maximum: MAX_DATE_EPOCH_MS,
 		description:
 			"Optional UTC epoch-ms end, in the future. No new slot or CI attempt is taken at or after it; once work already admitted has finished and been delivered, the routine is removed and the owner is told once. Send a later value to extend it.",
 	}),
@@ -155,7 +163,7 @@ const readyFields = {
 const intervalSchema = Type.Object(
 	{
 		kind: Type.Literal("interval"),
-		intervalMs: Type.Integer({ minimum: MIN_ROUTINE_INTERVAL_MS, maximum: MAX_ROUTINE_INSTANT_MS }),
+		intervalMs: Type.Integer({ minimum: MIN_ROUTINE_INTERVAL_MS, maximum: MAX_DATE_EPOCH_MS }),
 		expiresAt: expiresAtField,
 		...readyFields,
 	},
@@ -165,11 +173,11 @@ const onceSchema = Type.Object(
 	{
 		kind: Type.Literal("once"),
 		/** Absolute UTC instant in epoch milliseconds. */
-		at: Type.Integer({ minimum: 0, maximum: MAX_ROUTINE_INSTANT_MS }),
+		at: Type.Integer({ minimum: 0, maximum: MAX_DATE_EPOCH_MS }),
 		notAfter: Type.Optional(
 			Type.Integer({
 				minimum: 0,
-				maximum: MAX_ROUTINE_INSTANT_MS,
+				maximum: MAX_DATE_EPOCH_MS,
 				description:
 					"Optional UTC epoch-ms start deadline, at least one minute after at. If the routine has not started by then it is cancelled and reported instead of run late.",
 			}),
@@ -210,7 +218,7 @@ const calendarSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
-const eventSchema = Type.Object(
+export const ciEventSchema = Type.Object(
 	{
 		kind: Type.Literal("event"),
 		source: Type.Literal("ci", {
@@ -300,12 +308,20 @@ const watchEventSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
+// Persisted schedules admit the authored fields plus their host-owned anchors.
+const intervalFields = Object.keys(intervalSchema.properties);
+const calendarFields = Object.keys(calendarSchema.properties);
+const ciFields = Object.keys(ciEventSchema.properties);
+const githubFields = Object.keys(githubEventSchema.properties);
+const watchFields = Object.keys(watchEventSchema.properties);
+const onceFields = Object.keys(onceSchema.properties);
+
 /** Only schedules the host can execute are accepted; calendar rules are validated by the calendar owner. */
 export const routineScheduleInputSchema = Type.Union([
 	intervalSchema,
 	onceSchema,
 	calendarSchema,
-	eventSchema,
+	ciEventSchema,
 	githubEventSchema,
 	watchEventSchema,
 ]);
@@ -805,6 +821,14 @@ export const ROUTINE_AWAY_SPEND_REFUSAL =
 export const ROUTINE_AWAY_HELD_REASON =
 	"an earlier run away of it has not been delivered to its session yet, so later slots wait for the session to open and its next run's missed count covers them.";
 
+/** Recreating a routine with the same id never transfers its previous runs. */
+export function routineOwnsOccurrence(
+	routine: Pick<PersistentRoutineDefinition, "routineId" | "incarnationId">,
+	occurrence: RoutineOccurrence,
+): boolean {
+	return occurrence.routineId === routine.routineId && occurrence.definition.incarnationId === routine.incarnationId;
+}
+
 /**
  * Whether an away claim holds the routine's next slot: a run away of this incarnation is unfinished, or its result is
  * not yet delivered. One run away per routine waits for its session at a time; later slots stay due for the session.
@@ -817,12 +841,7 @@ export function routineAwayHeld(
 	nowMs: number,
 ): boolean {
 	for (const item of occurrences) {
-		if (
-			item.executor !== "away" ||
-			item.routineId !== routine.routineId ||
-			item.definition.incarnationId !== routine.incarnationId
-		)
-			continue;
+		if (item.executor !== "away" || !routineOwnsOccurrence(routine, item)) continue;
 		if (item.result?.delivery === "pending" || item.priorUncertaintyResult?.delivery === "pending") return true;
 		if (
 			item.phase === "uncertain"
@@ -1010,8 +1029,7 @@ export function routineOccurrencesSettled(
 	routine: Pick<PersistentRoutineDefinition, "routineId" | "incarnationId">,
 ): boolean {
 	for (const occurrence of occurrences) {
-		if (occurrence.routineId !== routine.routineId || occurrence.definition.incarnationId !== routine.incarnationId)
-			continue;
+		if (!routineOwnsOccurrence(routine, occurrence)) continue;
 		if (occurrence.phase !== "terminal" && occurrence.phase !== "uncertain") return false;
 		if (occurrence.result?.delivery === "pending" || occurrence.priorUncertaintyResult?.delivery === "pending")
 			return false;
@@ -1127,20 +1145,39 @@ export interface RoutineEventDecision {
 	 * matching attempts a later observation superseded, `historyGap` a replay gap recorded since the last decision.
 	 */
 	readonly cursor: Extract<RoutineCursor, { kind: "event" }>;
-	/** Current matching attempts, oldest first; the caller drops those already journaled or tombstoned. */
+	/** Current matching attempts, oldest first, excluding replay keys already held by the caller. */
 	readonly candidates: readonly RoutineHostEventFact[];
+}
+
+export function routineJournalKeys(occurrences: Iterable<RoutineOccurrence>): ReadonlySet<string> {
+	const keys = new Set<string>();
+	for (const occurrence of occurrences) for (const key of routineOccurrenceReplayKeys(occurrence)) keys.add(key);
+	return keys;
 }
 
 /**
  * Decides an event routine against the retained host events, with the root note's gate: the event's source has
  * sealed in this live session, the event is its subject's current completed observation, and the subject is a
  * current root subject. The cursor never passes a matching event whose source has not sealed.
+ * Returns undefined when no new run or cursor write is due. The scheduler shares its journal keys across the pass.
  */
 export function decideRoutineEvents(
-	schedule: RoutineEventSchedule,
-	cursor: Extract<RoutineCursor, { kind: "event" }>,
+	routine: RoutineDefinitionView,
 	feed: RoutineHostEventFeed,
-): RoutineEventDecision {
+	journal: {
+		readonly occurrences: readonly RoutineOccurrence[] | ReadonlyMap<string, RoutineOccurrence>;
+		readonly replayTombstones?: ReadonlySet<string>;
+		readonly journalKeys?: ReadonlySet<string>;
+	},
+): RoutineEventDecision | undefined {
+	const { schedule, cursor } = routine;
+	if (schedule.kind !== "event" || schedule.source === "watch" || cursor.kind !== "event") return undefined;
+	for (const occurrence of journal.occurrences.values())
+		if (
+			occurrence.routineId === routine.routineId &&
+			(occurrence.phase === "pending" || occurrence.phase === "claimed")
+		)
+			return undefined;
 	const relevant = feed.events
 		.filter(
 			(fact) =>
@@ -1154,23 +1191,26 @@ export function decideRoutineEvents(
 	const blocked = relevant.find((fact) => !fact.ready);
 	if (blocked) throughOrdinal = Math.max(cursor.throughOrdinal, Math.min(throughOrdinal, blocked.acceptedOrdinal - 1));
 	const candidates: RoutineHostEventFact[] = [];
+	let journalKeys = journal.journalKeys;
 	let superseded = 0;
 	for (const fact of relevant) {
 		if (!fact.ready) continue;
-		if (fact.current) candidates.push(fact);
-		else if (fact.acceptedOrdinal <= throughOrdinal) superseded++;
+		if (fact.current) {
+			journalKeys ??= routineJournalKeys(journal.occurrences.values());
+			const key = routineEventKey(routine, fact.event);
+			if (!journalKeys.has(key) && !journal.replayTombstones?.has(key)) candidates.push(fact);
+		} else if (fact.acceptedOrdinal <= throughOrdinal) superseded++;
 	}
 	const skipped = Math.min(MAX_ROUTINE_EVENT_MISSED_COUNT, (cursor.skipped ?? 0) + superseded);
-	return {
-		cursor: {
-			kind: "event",
-			throughOrdinal,
-			replayGaps: feed.replayGaps,
-			...(skipped > 0 ? { skipped } : {}),
-			...(cursor.historyGap || feed.replayGaps !== cursor.replayGaps ? { historyGap: true as const } : {}),
-		},
-		candidates,
+	const next: RoutineEventDecision["cursor"] = {
+		kind: "event",
+		throughOrdinal,
+		replayGaps: feed.replayGaps,
+		...(skipped > 0 ? { skipped } : {}),
+		...(cursor.historyGap || feed.replayGaps !== cursor.replayGaps ? { historyGap: true as const } : {}),
 	};
+	if (!candidates.length && isDeepStrictEqual(next, cursor)) return undefined;
+	return { cursor: next, candidates };
 }
 
 /** Ledger order; snapshots of one seal share an ordinal and are ordered by source position, then identity. */
@@ -1224,30 +1264,32 @@ function readyWindowOf(value: Record<string, unknown>, intervalMs?: number): Rou
 	return { readyBy: true, readyLeadMs: lead };
 }
 
-export function parseRoutineScheduleInput(value: unknown): RoutineScheduleInput {
+export function parseRoutineScheduleInput(
+	value: unknown,
+): Exclude<RoutineScheduleInput, { source: "watch" }> | RoutineWatchSchedule {
 	if (!isPlainRecord(value)) throw new TypeError("Routine schedule is invalid.");
-	if (value.expiresAt !== undefined && (value.kind === "once" || !validInstant(value.expiresAt)))
+	if (value.expiresAt !== undefined && (value.kind === "once" || !isEpochMillis(value.expiresAt)))
 		throw new TypeError("Routine end time must be a UTC epoch-ms instant on a repeating or event schedule.");
 	const expiry = value.expiresAt === undefined ? {} : { expiresAt: value.expiresAt as number };
 	if (
 		value.kind === "interval" &&
-		hasOnlyKeys(value, ["kind", "intervalMs", "expiresAt", "readyBy", "readyLeadMs"]) &&
-		Number.isSafeInteger(value.intervalMs) &&
-		(value.intervalMs as number) >= MIN_ROUTINE_INTERVAL_MS &&
-		(value.intervalMs as number) <= MAX_ROUTINE_INSTANT_MS
+		hasOnlyKeys(value, intervalFields) &&
+		isNonNegativeSafeInteger(value.intervalMs) &&
+		value.intervalMs >= MIN_ROUTINE_INTERVAL_MS &&
+		value.intervalMs <= MAX_DATE_EPOCH_MS
 	)
 		return {
 			kind: "interval",
-			intervalMs: value.intervalMs as number,
+			intervalMs: value.intervalMs,
 			...expiry,
-			...readyWindowOf(value, value.intervalMs as number),
+			...readyWindowOf(value, value.intervalMs),
 		};
 	if (
 		value.kind === "once" &&
-		hasOnlyKeys(value, ["kind", "at", "notAfter", "readyBy", "readyLeadMs"]) &&
-		validInstant(value.at) &&
+		hasOnlyKeys(value, onceFields) &&
+		isEpochMillis(value.at) &&
 		(value.notAfter === undefined ||
-			(validInstant(value.notAfter) && value.notAfter >= value.at + MIN_ROUTINE_START_WINDOW_MS))
+			(isEpochMillis(value.notAfter) && value.notAfter >= value.at + MIN_ROUTINE_START_WINDOW_MS))
 	)
 		return {
 			kind: "once",
@@ -1255,10 +1297,7 @@ export function parseRoutineScheduleInput(value: unknown): RoutineScheduleInput 
 			...(value.notAfter === undefined ? {} : { notAfter: value.notAfter }),
 			...readyWindowOf(value),
 		};
-	if (
-		value.kind === "calendar" &&
-		hasOnlyKeys(value, ["kind", "cron", "timeZone", "maxLatenessMs", "expiresAt", "readyBy", "readyLeadMs"])
-	) {
+	if (value.kind === "calendar" && hasOnlyKeys(value, calendarFields)) {
 		const cron = canonicalCalendarCron(value.cron);
 		if (
 			value.maxLatenessMs !== undefined &&
@@ -1276,56 +1315,28 @@ export function parseRoutineScheduleInput(value: unknown): RoutineScheduleInput 
 			...readyWindowOf(value),
 		};
 	}
-	if (
-		value.kind === "event" &&
-		value.source === "ci" &&
-		hasOnlyKeys(value, ["kind", "source", "conclusions", "workflowPath", "stopAfterFirstRun", "expiresAt"]) &&
-		(value.stopAfterFirstRun === undefined || value.stopAfterFirstRun === true)
-	)
-		return {
-			kind: "event",
-			source: "ci",
-			conclusions: canonicalRoutineConclusions(value.conclusions),
-			...(value.workflowPath === undefined
-				? {}
-				: { workflowPath: boundedString(value.workflowPath, MAX_ROUTINE_WORKFLOW_PATH_CHARS, "workflow path") }),
-			...(value.stopAfterFirstRun ? { stopAfterFirstRun: true as const } : {}),
-			...expiry,
-		};
-	if (
-		value.kind === "event" &&
-		value.source === "github" &&
-		hasOnlyKeys(value, [
-			"kind",
-			"source",
-			"kinds",
-			"pullRequest",
-			"branch",
-			"ownPullRequests",
-			"authors",
-			"stopAfterFirstRun",
-			"expiresAt",
-		]) &&
-		(value.stopAfterFirstRun === undefined || value.stopAfterFirstRun === true)
-	)
-		return {
-			...githubRoutineFilter(value),
-			...(value.stopAfterFirstRun ? { stopAfterFirstRun: true } : {}),
-			...expiry,
-		};
-	if (
-		value.kind === "event" &&
-		value.source === "watch" &&
-		hasOnlyKeys(value, ["kind", "source", "condition", "stopAfterFirstRun", "expiresAt"]) &&
-		(value.stopAfterFirstRun === undefined || value.stopAfterFirstRun === true)
-	)
-		return {
-			kind: "event",
-			source: "watch",
-			condition: parseWatchCondition(value.condition),
-			...(value.stopAfterFirstRun ? { stopAfterFirstRun: true as const } : {}),
-			...expiry,
-		};
+	if (value.kind === "event" && (value.stopAfterFirstRun === undefined || value.stopAfterFirstRun === true)) {
+		const policy = value.stopAfterFirstRun ? { stopAfterFirstRun: true as const, ...expiry } : expiry;
+		if (value.source === "ci" && hasOnlyKeys(value, ciFields))
+			return {
+				kind: "event",
+				source: "ci",
+				conclusions: canonicalRoutineConclusions(value.conclusions),
+				...(value.workflowPath === undefined
+					? {}
+					: { workflowPath: boundedString(value.workflowPath, MAX_ROUTINE_WORKFLOW_PATH_CHARS, "workflow path") }),
+				...policy,
+			};
+		if (value.source === "github" && hasOnlyKeys(value, githubFields))
+			return { ...githubRoutineFilter(value), ...policy };
+		if (value.source === "watch" && hasOnlyKeys(value, watchFields))
+			return {
+				kind: "event",
+				source: "watch",
+				condition: parseWatchCondition(value.condition),
+				...policy,
+			};
+	}
 	throw new TypeError(
 		"Routine schedule must be an executable interval, one-time UTC instant, calendar rule, CI event filter, GitHub event filter or watch condition.",
 	);
@@ -1588,12 +1599,7 @@ export function routineStartWindow(
 	)
 		return { slot, opensAt: slot };
 	for (const occurrence of occurrences)
-		if (
-			occurrence.routineId === routine.routineId &&
-			occurrence.definition.incarnationId === routine.incarnationId &&
-			occurrence.phase !== "terminal"
-		)
-			return { slot, opensAt: slot };
+		if (routineOwnsOccurrence(routine, occurrence) && occurrence.phase !== "terminal") return { slot, opensAt: slot };
 	const previous = schedule.kind === "once" ? undefined : (routinePreviousSlot(schedule, cursor) ?? schedule.anchorAt);
 	const floor = previous === undefined ? slot - lead : previous + Math.ceil((slot - previous) / 2);
 	return { slot, opensAt: Math.min(slot, Math.max(slot - lead, floor, Date.parse(routine.updatedAt))) };
@@ -1781,7 +1787,7 @@ export function parseRoutineDefinitionView(value: unknown): RoutineDefinitionVie
 		const cursor = parseRoutineCursor(rawCursor);
 		if (definition.schedule.kind === "interval" && cursor.kind === "interval") {
 			const lastIndex = Math.floor(
-				(MAX_ROUTINE_INSTANT_MS - definition.schedule.anchorAt) / definition.schedule.intervalMs,
+				(MAX_DATE_EPOCH_MS - definition.schedule.anchorAt) / definition.schedule.intervalMs,
 			);
 			if (cursor.nextIndex > lastIndex + 1) return undefined;
 		}
@@ -1803,7 +1809,7 @@ export function parseRoutineDefinitionView(value: unknown): RoutineDefinitionVie
 		const nextRunAt = nextRoutineAt(definition.schedule, cursor) ?? ROUTINE_NO_NEXT_RUN_AT;
 		if (
 			rawNextRunAt !== nextRunAt ||
-			(lastRunAt !== undefined && !validInstant(lastRunAt)) ||
+			(lastRunAt !== undefined && !isEpochMillis(lastRunAt)) ||
 			(lastStatus !== undefined &&
 				(typeof lastStatus !== "string" || !(ROUTINE_LAST_STATUSES as readonly string[]).includes(lastStatus))) ||
 			(lastSummary !== undefined &&
@@ -1812,7 +1818,7 @@ export function parseRoutineDefinitionView(value: unknown): RoutineDefinitionVie
 				(!Array.isArray(runDurations) ||
 					runDurations.length === 0 ||
 					runDurations.length > MAX_ROUTINE_RUN_DURATIONS ||
-					!runDurations.every(validInstant)))
+					!runDurations.every(isEpochMillis)))
 		)
 			return undefined;
 		let awayRefusal: RoutineDefinitionView["awayRefusal"];
@@ -1820,7 +1826,7 @@ export function parseRoutineDefinitionView(value: unknown): RoutineDefinitionVie
 			if (
 				!isPlainRecord(rawAwayRefusal) ||
 				!hasOnlyKeys(rawAwayRefusal, ["reason", "at"]) ||
-				!validInstant(rawAwayRefusal.at)
+				!isEpochMillis(rawAwayRefusal.at)
 			)
 				return undefined;
 			awayRefusal = {
@@ -1844,7 +1850,7 @@ export function parseRoutineDefinitionView(value: unknown): RoutineDefinitionVie
 				typeof rawFailurePause.after !== "number" ||
 				!Number.isSafeInteger(rawFailurePause.after) ||
 				rawFailurePause.after < 1 ||
-				!validInstant(rawFailurePause.at) ||
+				!isEpochMillis(rawFailurePause.at) ||
 				definition.enabled
 			)
 				return undefined;
@@ -1860,7 +1866,7 @@ export function parseRoutineDefinitionView(value: unknown): RoutineDefinitionVie
 			if (
 				!isPlainRecord(rawConditionMet) ||
 				!hasOnlyKeys(rawConditionMet, ["at", "occurrenceId"]) ||
-				!validInstant(rawConditionMet.at) ||
+				!isEpochMillis(rawConditionMet.at) ||
 				definition.origin?.endCondition === undefined
 			)
 				return undefined;
@@ -1926,12 +1932,8 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 			typeof value.occurrenceId !== "string" ||
 			!value.occurrenceId ||
 			value.occurrenceId.length > 256 ||
-			typeof value.routineId !== "string" ||
-			!isRoutineId(value.routineId) ||
-			!Number.isSafeInteger(value.routineRevision) ||
-			(value.routineRevision as number) < 1 ||
-			!validInstant(value.createdAt) ||
-			!validInstant(value.updatedAt) ||
+			!isEpochMillis(value.createdAt) ||
+			!isEpochMillis(value.updatedAt) ||
 			value.updatedAt < value.createdAt
 		)
 			return undefined;
@@ -1959,7 +1961,7 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 			isPlainRecord(value.trigger) &&
 			value.trigger.kind === "schedule" &&
 			hasOnlyKeys(value.trigger, ["kind", "scheduledAt", "missedCount"]) &&
-			validInstant(value.trigger.scheduledAt) &&
+			isEpochMillis(value.trigger.scheduledAt) &&
 			// Only a `readyBy` window claims a slot before its time, by at most its schedule's longest lead.
 			value.trigger.scheduledAt - routineLongestReadyLead(definition.schedule) <= value.createdAt &&
 			Number.isSafeInteger(value.trigger.missedCount) &&
@@ -1984,7 +1986,7 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 			isPlainRecord(value.trigger) &&
 			value.trigger.kind === "manual" &&
 			hasOnlyKeys(value.trigger, ["kind", "commandId", "requestedAt"]) &&
-			validInstant(value.trigger.requestedAt) &&
+			isEpochMillis(value.trigger.requestedAt) &&
 			value.trigger.requestedAt === value.createdAt
 		) {
 			trigger = {
@@ -2007,7 +2009,7 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 				"earlier",
 				"bodiesElided",
 			]) &&
-			validInstant(value.trigger.triggeredAt) &&
+			isEpochMillis(value.trigger.triggeredAt) &&
 			value.trigger.triggeredAt === value.createdAt &&
 			Number.isSafeInteger(value.trigger.acceptedOrdinal) &&
 			(value.trigger.acceptedOrdinal as number) > definition.schedule.anchorOrdinal &&
@@ -2062,7 +2064,7 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 			definition.schedule.kind === "event" &&
 			definition.schedule.source === "watch" &&
 			hasOnlyKeys(value.trigger, ["kind", "triggeredAt", "sequence", "event"]) &&
-			validInstant(value.trigger.triggeredAt) &&
+			isEpochMillis(value.trigger.triggeredAt) &&
 			value.trigger.triggeredAt === value.createdAt &&
 			Number.isSafeInteger(value.trigger.sequence) &&
 			(value.trigger.sequence as number) >= 1
@@ -2100,7 +2102,7 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 			value.trigger.kind === "condition" &&
 			hasOnlyKeys(value.trigger, ["kind", "occurrenceId", "metAt"]) &&
 			definition.origin?.endCondition !== undefined &&
-			validInstant(value.trigger.metAt) &&
+			isEpochMillis(value.trigger.metAt) &&
 			value.trigger.metAt <= value.createdAt &&
 			value.phase === "terminal" &&
 			value.dispatchKey === undefined
@@ -2121,7 +2123,7 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 			if (
 				!isPlainRecord(value.claim) ||
 				!hasOnlyKeys(value.claim, ["token", "owner", "leaseUntil"]) ||
-				!validInstant(value.claim.leaseUntil) ||
+				!isEpochMillis(value.claim.leaseUntil) ||
 				value.claim.leaseUntil <= value.createdAt
 			)
 				return undefined;
@@ -2191,7 +2193,7 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 				value.executor !== "away" ||
 				value.phase !== "terminal" ||
 				!dispatchKey ||
-				!validInstant(settlement.at) ||
+				!isEpochMillis(settlement.at) ||
 				settlement.at < value.createdAt ||
 				(settlement.costUsd !== undefined &&
 					(typeof settlement.costUsd !== "number" ||
@@ -2234,8 +2236,8 @@ export function parseRoutineOccurrence(value: unknown): RoutineOccurrence | unde
 			return undefined;
 		return {
 			occurrenceId: value.occurrenceId,
-			routineId: value.routineId,
-			routineRevision: value.routineRevision as number,
+			routineId: definition.routineId,
+			routineRevision: definition.revision,
 			definition,
 			parentOrigin,
 			target,
@@ -2278,8 +2280,7 @@ function parseRoutineResult(value: unknown, parentSessionId: string): RoutineRes
 		typeof value.summary !== "string" ||
 		!value.summary.trim() ||
 		value.summary.length > MAX_ROUTINE_SUMMARY_CHARS ||
-		typeof value.digest !== "string" ||
-		!/^[a-f0-9]{64}$/u.test(value.digest) ||
+		!isSha256Hex(value.digest) ||
 		(value.delivery !== "pending" && value.delivery !== "acknowledged") ||
 		(value.ownerUpdate !== undefined && (value.ownerUpdate !== "none" || value.outcome !== "succeeded")) ||
 		(value.conditionMet !== undefined && (value.conditionMet !== true || value.outcome !== "succeeded"))
@@ -2321,20 +2322,18 @@ export function parseLegacyRoutineDefinition(value: unknown): PersistentRoutineD
 		typeof value.intervalMs !== "number" ||
 		!Number.isSafeInteger(value.intervalMs) ||
 		value.intervalMs < MIN_ROUTINE_INTERVAL_MS ||
-		!validInstant(value.nextRunAt) ||
+		!isEpochMillis(value.nextRunAt) ||
 		!validIsoInstant(value.createdAt) ||
 		!validIsoInstant(value.updatedAt)
 	)
 		return undefined;
 	const anchorAt = value.nextRunAt - value.intervalMs;
-	if (!validInstant(anchorAt)) return undefined;
+	if (!isEpochMillis(anchorAt)) return undefined;
 	const target = value.target;
 	if (!isPlainRecord(target) || (target.kind !== "bot" && target.kind !== "team")) return undefined;
 	return parseRoutineDefinition({
 		routineId: value.routineId,
-		incarnationId: `legacy-${createHash("sha256")
-			.update(JSON.stringify([value.routineId, value.createdAt]))
-			.digest("hex")}`,
+		incarnationId: `legacy-${sha256Json([value.routineId, value.createdAt])}`,
 		revision: 1,
 		target,
 		prompt: typeof value.prompt === "string" ? value.prompt.trim() : value.prompt,
@@ -2345,144 +2344,64 @@ export function parseLegacyRoutineDefinition(value: unknown): PersistentRoutineD
 	});
 }
 
+/** Validate the authored fields once, then require the stored anchors and canonical filters. */
 export function parseRoutineSchedule(value: unknown): RoutineSchedule {
 	if (!isPlainRecord(value)) throw new TypeError("Routine schedule is invalid.");
-	if (value.expiresAt !== undefined && (value.kind === "once" || !validInstant(value.expiresAt)))
-		throw new TypeError("Persisted routine end time is invalid.");
-	const expiry = value.expiresAt === undefined ? {} : { expiresAt: value.expiresAt as number };
 	if (value.kind === "calendar") {
-		// A stored zone is checked for shape only: canonical spellings and supported zones differ across runtimes, and a
-		// zone this runtime cannot use makes that routine unschedulable here (`routineZoneUnsupported`), never the store
-		// unreadable. Saving still refuses an unsupported zone (`parseRoutineScheduleInput`).
+		// A zone missing from this runtime makes a stored rule unschedulable, not unreadable.
+		const { anchorAt, timeZone, ...input } = value;
+		const authored = parseRoutineScheduleInput(input);
 		if (
-			hasOnlyKeys(value, [
-				"kind",
-				"cron",
-				"timeZone",
-				"anchorAt",
-				"maxLatenessMs",
-				"expiresAt",
-				"readyBy",
-				"readyLeadMs",
-			]) &&
-			typeof value.cron === "string" &&
-			canonicalCalendarCron(value.cron) === value.cron &&
-			isCalendarTimeZoneName(value.timeZone) &&
-			validInstant(value.anchorAt) &&
-			(value.maxLatenessMs === undefined ||
-				(Number.isSafeInteger(value.maxLatenessMs) &&
-					(value.maxLatenessMs as number) >= MIN_ROUTINE_START_WINDOW_MS &&
-					(value.maxLatenessMs as number) <= MAX_ROUTINE_LATENESS_MS))
+			authored.kind === "calendar" &&
+			authored.cron === value.cron &&
+			isCalendarTimeZoneName(timeZone) &&
+			isEpochMillis(anchorAt)
 		)
-			return {
-				kind: "calendar",
-				cron: value.cron,
-				timeZone: value.timeZone,
-				anchorAt: value.anchorAt,
-				...(value.maxLatenessMs === undefined ? {} : { maxLatenessMs: value.maxLatenessMs as number }),
-				...expiry,
-				...readyWindowOf(value),
-			};
+			return { ...authored, timeZone, anchorAt };
 		throw new TypeError("Persisted calendar schedule requires a canonical rule, a zone name and an anchor.");
 	}
-	if (value.kind === "event" && value.source === "github") {
-		const { anchorOrdinal, anchorReplayGaps, anchorAt, ...rest } = value;
-		if (
-			Number.isSafeInteger(anchorOrdinal) &&
-			(anchorOrdinal as number) >= 0 &&
-			isRoutineDigest(anchorReplayGaps) &&
-			validInstant(anchorAt)
-		) {
-			const authored = parseRoutineScheduleInput(rest);
-			// Only the canonical form is stored: a filter in another order or case is not this host's record.
-			if (authored.kind === "event" && authored.source === "github" && isDeepStrictEqual(authored, rest))
-				return {
-					...githubFilterOf(authored),
-					...(authored.stopAfterFirstRun ? { stopAfterFirstRun: true as const } : {}),
-					...expiry,
-					anchorOrdinal: anchorOrdinal as number,
-					anchorReplayGaps,
-					anchorAt,
-				};
-		}
-		throw new TypeError(
-			"Persisted GitHub event schedule requires a canonical filter, a ledger anchor and its start.",
-		);
+	if (value.kind === "interval") {
+		const { anchorAt, ...input } = value;
+		const authored = parseRoutineScheduleInput(input);
+		if (authored.kind === "interval" && isEpochMillis(anchorAt) && isEpochMillis(anchorAt + authored.intervalMs))
+			return { ...authored, anchorAt };
+		throw new TypeError("Persisted interval schedule requires a valid anchor and first occurrence.");
 	}
-	if (value.kind === "event" && value.source === "watch") {
-		const authored = parseRoutineScheduleInput(value);
-		if (authored.kind === "event" && authored.source === "watch" && isDeepStrictEqual(authored, value))
-			return {
-				kind: "event",
-				source: "watch",
-				condition: parseWatchCondition(authored.condition),
-				...(authored.stopAfterFirstRun ? { stopAfterFirstRun: true as const } : {}),
-				...expiry,
-			};
-		throw new TypeError("Persisted watch schedule requires a canonical condition.");
-	}
-	if (value.kind === "event") {
-		if (
-			hasOnlyKeys(value, [
-				"kind",
-				"source",
-				"conclusions",
-				"workflowPath",
-				"stopAfterFirstRun",
-				"expiresAt",
-				"anchorOrdinal",
-				"anchorReplayGaps",
-			]) &&
-			Number.isSafeInteger(value.anchorOrdinal) &&
-			(value.anchorOrdinal as number) >= 0 &&
-			isRoutineDigest(value.anchorReplayGaps)
-		) {
-			const authored = parseRoutineScheduleInput({
-				kind: value.kind,
-				source: value.source,
-				conclusions: value.conclusions,
-				...(value.workflowPath === undefined ? {} : { workflowPath: value.workflowPath }),
-				...(value.stopAfterFirstRun === undefined ? {} : { stopAfterFirstRun: value.stopAfterFirstRun }),
-				...expiry,
-			});
+	if (value.kind === "event" && value.source !== "watch") {
+		const { anchorOrdinal, anchorReplayGaps, ...input } = value;
+		if (isNonNegativeSafeInteger(anchorOrdinal) && isSha256Hex(anchorReplayGaps)) {
+			if (input.source === "github") {
+				const { anchorAt, ...filter } = input;
+				const authored = parseRoutineScheduleInput(filter);
+				if (
+					authored.kind === "event" &&
+					authored.source === "github" &&
+					isEpochMillis(anchorAt) &&
+					isDeepStrictEqual(authored, filter)
+				)
+					return { ...authored, anchorOrdinal, anchorReplayGaps, anchorAt };
+				throw new TypeError(
+					"Persisted GitHub event schedule requires a canonical filter, a ledger anchor and its start.",
+				);
+			}
+			const authored = parseRoutineScheduleInput(input);
 			if (
 				authored.kind === "event" &&
 				authored.source === "ci" &&
+				authored.conclusions &&
 				isDeepStrictEqual(authored.conclusions, value.conclusions)
 			)
-				return {
-					kind: "event",
-					source: authored.source,
-					conclusions: canonicalRoutineConclusions(authored.conclusions),
-					...(authored.workflowPath === undefined ? {} : { workflowPath: authored.workflowPath }),
-					...(authored.stopAfterFirstRun ? { stopAfterFirstRun: true as const } : {}),
-					...expiry,
-					anchorOrdinal: value.anchorOrdinal as number,
-					anchorReplayGaps: value.anchorReplayGaps,
-				};
+				return { ...authored, conclusions: authored.conclusions, anchorOrdinal, anchorReplayGaps };
 		}
 		throw new TypeError("Persisted event schedule requires a canonical filter and a ledger anchor.");
 	}
-	const authored = parseRoutineScheduleInput(
-		value.kind === "interval"
-			? {
-					kind: "interval",
-					intervalMs: value.intervalMs,
-					...expiry,
-					...(value.readyBy === undefined ? {} : { readyBy: value.readyBy }),
-					...(value.readyLeadMs === undefined ? {} : { readyLeadMs: value.readyLeadMs }),
-				}
-			: value,
-	);
-	if (authored.kind === "once") return authored;
+	const authored = parseRoutineScheduleInput(value);
 	if (
-		authored.kind === "interval" &&
-		hasOnlyKeys(value, ["kind", "intervalMs", "anchorAt", "expiresAt", "readyBy", "readyLeadMs"]) &&
-		validInstant(value.anchorAt) &&
-		validInstant(value.anchorAt + authored.intervalMs)
+		authored.kind === "once" ||
+		(authored.kind === "event" && authored.source === "watch" && isDeepStrictEqual(authored, value))
 	)
-		return { ...authored, anchorAt: value.anchorAt };
-	throw new TypeError("Persisted interval schedule requires a valid anchor and first occurrence.");
+		return authored;
+	throw new TypeError("Persisted watch schedule requires a canonical condition.");
 }
 
 export function parseRoutineTarget(value: unknown): PersistentRoutineTarget {
@@ -2502,51 +2421,45 @@ export function isRoutineId(value: string): boolean {
 
 export function parseRoutineCursor(value: unknown): RoutineCursor {
 	if (!isPlainRecord(value)) throw new TypeError("Routine cursor is invalid.");
-	if (value.consumedAt !== undefined && !validInstant(value.consumedAt))
+	if (value.consumedAt !== undefined && !isEpochMillis(value.consumedAt))
 		throw new TypeError("Routine cursor claim instant is invalid.");
 	const consumed = value.consumedAt === undefined ? {} : { consumedAt: value.consumedAt };
 	if (
 		value.kind === "interval" &&
 		hasOnlyKeys(value, ["kind", "nextIndex", "consumedAt"]) &&
-		Number.isSafeInteger(value.nextIndex) &&
-		(value.nextIndex as number) >= 1
+		isPositiveSafeInteger(value.nextIndex)
 	)
-		return { kind: "interval", nextIndex: value.nextIndex as number, ...consumed };
+		return { kind: "interval", nextIndex: value.nextIndex, ...consumed };
 	if (value.kind === "once" && hasOnlyKeys(value, ["kind", "consumed"]) && typeof value.consumed === "boolean")
 		return { kind: "once", consumed: value.consumed };
 	if (
 		value.kind === "calendar" &&
 		hasOnlyKeys(value, ["kind", "nextAt", "skipped", "consumedAt"]) &&
-		(value.nextAt === null || validInstant(value.nextAt)) &&
+		(value.nextAt === null || isEpochMillis(value.nextAt)) &&
 		(value.skipped === undefined ||
-			(Number.isSafeInteger(value.skipped) &&
-				(value.skipped as number) >= 1 &&
-				(value.skipped as number) <= MAX_CALENDAR_MISSED_COUNT))
+			(isPositiveSafeInteger(value.skipped) && value.skipped <= MAX_CALENDAR_MISSED_COUNT))
 	)
 		return {
 			kind: "calendar",
 			nextAt: value.nextAt,
-			...(value.skipped === undefined ? {} : { skipped: value.skipped as number }),
+			...(value.skipped === undefined ? {} : { skipped: value.skipped }),
 			...consumed,
 		};
 	if (
 		value.kind === "event" &&
 		hasOnlyKeys(value, ["kind", "throughOrdinal", "replayGaps", "skipped", "historyGap", "spent"]) &&
 		(value.spent === undefined || value.spent === true) &&
-		Number.isSafeInteger(value.throughOrdinal) &&
-		(value.throughOrdinal as number) >= 0 &&
-		isRoutineDigest(value.replayGaps) &&
+		isNonNegativeSafeInteger(value.throughOrdinal) &&
+		isSha256Hex(value.replayGaps) &&
 		(value.skipped === undefined ||
-			(Number.isSafeInteger(value.skipped) &&
-				(value.skipped as number) >= 1 &&
-				(value.skipped as number) <= MAX_ROUTINE_EVENT_MISSED_COUNT)) &&
+			(isPositiveSafeInteger(value.skipped) && value.skipped <= MAX_ROUTINE_EVENT_MISSED_COUNT)) &&
 		(value.historyGap === undefined || value.historyGap === true)
 	)
 		return {
 			kind: "event",
-			throughOrdinal: value.throughOrdinal as number,
+			throughOrdinal: value.throughOrdinal,
 			replayGaps: value.replayGaps,
-			...(value.skipped === undefined ? {} : { skipped: value.skipped as number }),
+			...(value.skipped === undefined ? {} : { skipped: value.skipped }),
 			...(value.historyGap ? { historyGap: true as const } : {}),
 			...(value.spent ? { spent: true as const } : {}),
 		};
@@ -2554,23 +2467,18 @@ export function parseRoutineCursor(value: unknown): RoutineCursor {
 		value.kind === "watch" &&
 		hasOnlyKeys(value, ["kind", "truth", "state", "fires", "spent"]) &&
 		(value.truth === null || typeof value.truth === "boolean") &&
-		(value.state === undefined || isRoutineDigest(value.state)) &&
-		Number.isSafeInteger(value.fires) &&
-		(value.fires as number) >= 0 &&
+		(value.state === undefined || isSha256Hex(value.state)) &&
+		isNonNegativeSafeInteger(value.fires) &&
 		(value.spent === undefined || value.spent === true)
 	)
 		return {
 			kind: "watch",
 			truth: value.truth,
 			...(value.state === undefined ? {} : { state: value.state }),
-			fires: value.fires as number,
+			fires: value.fires,
 			...(value.spent ? { spent: true as const } : {}),
 		};
 	throw new TypeError("Routine cursor is invalid.");
-}
-
-function isRoutineDigest(value: unknown): value is string {
-	return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
 }
 
 function parseRoutineOrigin(value: unknown): RoutineOrigin {
@@ -2609,7 +2517,7 @@ export function parseRoutineIntakeOrigin(value: unknown): RoutineIntakeOrigin {
 	if (
 		!isPlainRecord(value) ||
 		!hasOnlyKeys(value, ["key", "sourceId", "defaults", "endCondition"]) ||
-		!isRoutineDigest(value.key)
+		!isSha256Hex(value.key)
 	)
 		throw new TypeError("Routine intake origin is invalid.");
 	return {
@@ -2629,9 +2537,9 @@ export function parseRoutineIntakeConsumptions(value: unknown): RoutineIntakeCon
 		if (
 			!isPlainRecord(entry) ||
 			!hasOnlyKeys(entry, ["key", "parentSessionId", "at"]) ||
-			!isRoutineDigest(entry.key) ||
+			!isSha256Hex(entry.key) ||
 			keys.has(entry.key) ||
-			!validInstant(entry.at)
+			!isEpochMillis(entry.at)
 		)
 			throw new TypeError("Routine intake journal contains an invalid or repeated entry.");
 		keys.add(entry.key);
@@ -2667,9 +2575,9 @@ export function parseRoutineIntakeSessions(value: unknown): RoutineIntakeSession
 		const parentSessionId = boundedString(entry.parentSessionId, 200, "parent session id");
 		if (
 			sessions.has(parentSessionId) ||
-			!validInstant(entry.updatedAt) ||
-			(entry.toolAuthoredThrough !== undefined && !validInstant(entry.toolAuthoredThrough)) ||
-			(entry.through !== undefined && !validInstant(entry.through)) ||
+			!isEpochMillis(entry.updatedAt) ||
+			(entry.toolAuthoredThrough !== undefined && !isEpochMillis(entry.toolAuthoredThrough)) ||
+			(entry.through !== undefined && !isEpochMillis(entry.through)) ||
 			(entry.answered !== undefined &&
 				(!Array.isArray(entry.answered) ||
 					entry.answered.length === 0 ||
@@ -2705,7 +2613,7 @@ export function parseRoutineIntakeNoticeRecord(value: unknown): RoutineIntakeNot
 	if (
 		!isPlainRecord(value) ||
 		!hasOnlyKeys(value, ["key", "sourceId", "prompt", "defaults", "outcome"]) ||
-		!isRoutineDigest(value.key) ||
+		!isSha256Hex(value.key) ||
 		!isPlainRecord(value.outcome)
 	)
 		throw new TypeError("Routine intake notice is invalid.");
@@ -2760,7 +2668,7 @@ export function parseRoutineIntakeBatch(value: unknown, parentSessionId: string)
 		!Array.isArray(value.sourceIds) ||
 		value.sourceIds.length === 0 ||
 		value.sourceIds.length > MAX_ROUTINE_INTAKE_BATCH_SOURCES ||
-		!validInstant(value.through) ||
+		!isEpochMillis(value.through) ||
 		(value.requests !== undefined &&
 			(!Array.isArray(value.requests) ||
 				value.requests.length > MAX_ROUTINE_INTAKE_BATCH_SOURCES * MAX_ROUTINE_INTAKE_SOURCE_REQUESTS)) ||
@@ -2774,35 +2682,35 @@ export function parseRoutineIntakeBatch(value: unknown, parentSessionId: string)
 	const sourceIds = value.sourceIds.map((sourceId: unknown) =>
 		boundedString(sourceId, MAX_ROUTINE_SOURCE_ID_CHARS, "source id"),
 	);
-	if (
-		sourceIds.some((sourceId) => !sourceId.startsWith(`${parentSessionId}/`)) ||
-		new Set(sourceIds).size !== sourceIds.length
-	)
+	const sources = new Set(sourceIds);
+	if (sources.size !== sourceIds.length || sourceIds.some((id) => !id.startsWith(`${parentSessionId}/`)))
 		throw new TypeError("Routine intake batch belongs to another session or repeats a source.");
 	const keys = new Set<string>();
-	const requests = (value.requests as unknown[] | undefined)?.map((entry): RoutineIntakeRequest => {
-		// `done` is the unreleased marker `outcome` replaced; a decided request it marks is kept decided, with no notice.
+	function admit(
+		entry: unknown,
+		kind: "request" | "drop",
+	): asserts entry is Record<string, unknown> & Pick<RoutineIntakeRequest, "key" | "sourceId"> {
 		if (
 			!isPlainRecord(entry) ||
-			!hasOnlyKeys(entry, [
-				"key",
-				"sourceId",
-				"prompt",
-				"schedule",
-				"cadence",
-				"defaults",
-				"endCondition",
-				"outcome",
-				"done",
-			]) ||
-			!isRoutineDigest(entry.key) ||
+			!hasOnlyKeys(
+				entry,
+				kind === "request"
+					? ["key", "sourceId", "prompt", "schedule", "cadence", "defaults", "endCondition", "outcome", "done"]
+					: ["key", "sourceId", "excerpt", "reason"],
+			) ||
+			!isSha256Hex(entry.key) ||
 			keys.has(entry.key) ||
 			typeof entry.sourceId !== "string" ||
-			!sourceIds.includes(entry.sourceId) ||
-			(entry.done !== undefined && (entry.done !== true || entry.outcome !== undefined))
+			!sources.has(entry.sourceId)
 		)
-			throw new TypeError("Routine intake request is invalid or repeated.");
+			throw new TypeError(`Routine intake ${kind} is invalid or repeated.`);
 		keys.add(entry.key);
+	}
+	const requests = (value.requests as unknown[] | undefined)?.map((entry): RoutineIntakeRequest => {
+		admit(entry, "request");
+		// The retired done marker means passed with no notice.
+		if (entry.done !== undefined && (entry.done !== true || entry.outcome !== undefined))
+			throw new TypeError("Routine intake request is invalid or repeated.");
 		const outcome = entry.done ? { kind: "passed" as const } : entry.outcome;
 		return {
 			key: entry.key,
@@ -2816,16 +2724,7 @@ export function parseRoutineIntakeBatch(value: unknown, parentSessionId: string)
 		};
 	});
 	const dropped = (value.dropped as unknown[] | undefined)?.map((entry): RoutineIntakeDrop => {
-		if (
-			!isPlainRecord(entry) ||
-			!hasOnlyKeys(entry, ["key", "sourceId", "excerpt", "reason"]) ||
-			!isRoutineDigest(entry.key) ||
-			keys.has(entry.key) ||
-			typeof entry.sourceId !== "string" ||
-			!sourceIds.includes(entry.sourceId)
-		)
-			throw new TypeError("Routine intake drop is invalid or repeated.");
-		keys.add(entry.key);
+		admit(entry, "drop");
 		return {
 			key: entry.key,
 			sourceId: entry.sourceId,
@@ -2859,17 +2758,11 @@ export function nextRoutineAt(schedule: RoutineSchedule, cursor: RoutineCursor):
 	}
 	if (cursor.kind !== "interval") throw new TypeError("Routine cursor does not match its schedule.");
 	const nextAt = schedule.anchorAt + schedule.intervalMs * cursor.nextIndex;
-	return Number.isSafeInteger(nextAt) && nextAt <= MAX_ROUTINE_INSTANT_MS ? nextAt : undefined;
-}
-
-function validInstant(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_ROUTINE_INSTANT_MS;
+	return Number.isSafeInteger(nextAt) && nextAt <= MAX_DATE_EPOCH_MS ? nextAt : undefined;
 }
 
 function validIsoInstant(value: unknown): value is string {
-	if (typeof value !== "string") return false;
-	const instant = Date.parse(value);
-	return validInstant(instant) && new Date(instant).toISOString() === value;
+	return isCanonicalIsoTimestamp(value) && Date.parse(value) >= 0;
 }
 
 /**
@@ -2883,11 +2776,9 @@ export function routineResultDigest(
 	quiet = false,
 	conditionMet = false,
 ): string {
-	return createHash("sha256")
-		.update(
-			`${outcome}\0${summary}\0${recipient}${quiet ? "\0owner-update:none" : ""}${conditionMet ? "\0condition-met" : ""}`,
-		)
-		.digest("hex");
+	return sha256Hex(
+		`${outcome}\0${summary}\0${recipient}${quiet ? "\0owner-update:none" : ""}${conditionMet ? "\0condition-met" : ""}`,
+	);
 }
 
 export function routineOccurrenceId(
@@ -2897,15 +2788,11 @@ export function routineOccurrenceId(
 	let suffix: string;
 	if (trigger.kind === "schedule") suffix = String(trigger.scheduledAt);
 	else if (trigger.kind === "expiry") suffix = `expiry:${trigger.expiresAt}`;
-	else if (trigger.kind === "condition")
-		suffix = `condition:${createHash("sha256").update(trigger.occurrenceId).digest("hex")}`;
-	else if (trigger.kind === "manual")
-		suffix = `manual:${createHash("sha256").update(trigger.commandId).digest("hex")}`;
+	else if (trigger.kind === "condition") suffix = `condition:${sha256Hex(trigger.occurrenceId)}`;
+	else if (trigger.kind === "manual") suffix = `manual:${sha256Hex(trigger.commandId)}`;
 	else if (trigger.kind === "watch")
 		// Keyed by the routine's firing count, which the store advances in the write that records the occurrence.
-		suffix = `event:${createHash("sha256")
-			.update(JSON.stringify(["watch", trigger.sequence]))
-			.digest("hex")}`;
+		suffix = `event:${sha256Json(["watch", trigger.sequence])}`;
 	else if (!isCiAttemptEvent(trigger.event))
 		return githubBatchId(
 			definition,
@@ -2915,7 +2802,7 @@ export function routineOccurrenceId(
 		// Keyed by the attempt, not the ledger position: a re-presented attempt is the same occurrence.
 		const identity = trigger.event.identity;
 		const key = [identity.provider, identity.host, identity.repositoryId, identity.runId, identity.runAttempt];
-		suffix = `event:${createHash("sha256").update(JSON.stringify(key)).digest("hex")}`;
+		suffix = `event:${sha256Json(key)}`;
 	}
 	return `${definition.incarnationId}:${definition.revision}:${suffix}`;
 }
@@ -2926,7 +2813,7 @@ function githubBatchId(
 	eventIds: readonly string[],
 ): string {
 	const key = ["github", ...[...eventIds].sort()];
-	return `${definition.incarnationId}:${definition.revision}:event:${createHash("sha256").update(JSON.stringify(key)).digest("hex")}`;
+	return `${definition.incarnationId}:${definition.revision}:event:${sha256Json(key)}`;
 }
 
 /**

@@ -10,12 +10,11 @@ import { interfaceText } from "../../core/language/interface-text.ts";
 import type { AgentMessage } from "../../kernel/index.ts";
 import { messageContentEpoch } from "../../kernel/message-revision.ts";
 import { theme } from "../../presentation/theme-model.ts";
-import { ActionTranscriptComponent } from "./components/action-transcript.ts";
-import { AssistantMessageComponent } from "./components/assistant-message.ts";
+import { targetKey } from "./chat-target-badge.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
-import { isExpandable } from "./components/expandable-text.ts";
 import { ReplyBylineTracker } from "./components/reply-byline.ts";
 import type { ToolExecutionComponent } from "./components/tool-execution.ts";
+import { applyHistoryDisplayState, type HistoryDisplayState } from "./history-render-support.ts";
 
 /** What a bot is doing now, in a few words: its last tool call with the argument that names its target, from its own transcript. */
 export function currentActivity(messages: readonly AgentMessage[]): string | undefined {
@@ -103,12 +102,6 @@ export type TargetMessageRenderer = (
 	bylines: ReplyBylineTracker,
 ) => void;
 
-export function targetKey(target: ActiveChatTarget): string | undefined {
-	if (target.kind === "bot") return `bot:${target.agentId}`;
-	if (target.kind === "team") return `team:${target.teamId}`;
-	return undefined;
-}
-
 function applyTargetFooter(view: TargetChatView, footer: readonly string[]): void {
 	// Replaced in place: a working-status change must not rebuild the transcript it sits under.
 	for (const previous of view.footerComponents) view.container.removeChild(previous);
@@ -149,46 +142,9 @@ export class TargetChatViewRegistry {
 		}
 	}
 
-	setToolsExpanded(expanded: boolean): void {
-		for (const view of this.views.values()) {
-			for (const child of view.container.children) {
-				if (isExpandable(child)) child.setExpanded(expanded);
-			}
-		}
-	}
-
-	setShowImages(show: boolean): void {
-		for (const view of this.views.values()) {
-			for (const child of view.container.children) {
-				if (child instanceof ActionTranscriptComponent) child.setShowImages(show);
-			}
-			for (const component of view.pendingToolCalls.values()) component.setShowImages(show);
-		}
-	}
-
-	setImageWidthCells(width: number): void {
-		for (const view of this.views.values()) {
-			for (const child of view.container.children) {
-				if (child instanceof ActionTranscriptComponent) child.setImageWidthCells(width);
-			}
-			for (const component of view.pendingToolCalls.values()) component.setImageWidthCells(width);
-		}
-	}
-
-	setTranscriptActionsExpanded(expanded: boolean): void {
-		for (const view of this.views.values()) {
-			for (const child of view.container.children) {
-				if (child instanceof ActionTranscriptComponent) child.setTranscriptExpanded(expanded);
-			}
-		}
-	}
-
-	setHideThinkingBlock(hide: boolean): void {
-		for (const view of this.views.values()) {
-			for (const child of view.container.children) {
-				if (child instanceof AssistantMessageComponent) child.setHideThinkingBlock(hide);
-			}
-		}
+	syncTranscriptDisplay(state: Partial<HistoryDisplayState>): void {
+		// Pending calls are already mounted in their action transcript. The map only pairs them with results.
+		for (const view of this.views.values()) applyHistoryDisplayState(view.container.children, state);
 	}
 
 	reset(): void {

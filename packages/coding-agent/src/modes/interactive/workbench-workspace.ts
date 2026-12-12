@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { readBoundedTextFile } from "../../core/util/bounded-file.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { bindChildProcessAbort } from "../../utils/child-process.ts";
 
 /** How many changed paths one observation lists before it says the list is limited. */
@@ -88,7 +88,7 @@ const gitObservation: ObservationPort = {
 				// Reuse the stable bounded-read owner. Large files use metadata, never an unbounded read.
 				if (info.isFile() && info.size <= 64 * 1024) {
 					const content = await readBoundedTextFile(absolute, 64 * 1024, interfaceText().panes.workspace.preview);
-					fingerprint += createHash("sha256").update(content).digest("hex");
+					fingerprint += sha256Hex(content);
 				}
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

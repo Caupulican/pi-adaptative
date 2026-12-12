@@ -55,26 +55,13 @@ const STOP_WORDS = new Set([
 	"using",
 ]);
 
-function isHighSurrogate(code: number): boolean {
-	return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-	return code >= 0xdc00 && code <= 0xdfff;
-}
-
-function safeFloorIndex(text: string, index: number): number {
+function codePointBoundary(text: string, index: number, direction: -1 | 1 = -1): number {
 	if (index <= 0 || index >= text.length) return Math.max(0, Math.min(text.length, index));
-	return isHighSurrogate(text.charCodeAt(index - 1)) && isLowSurrogate(text.charCodeAt(index)) ? index - 1 : index;
-}
-
-function safeCeilIndex(text: string, index: number): number {
-	if (index <= 0 || index >= text.length) return Math.max(0, Math.min(text.length, index));
-	return isHighSurrogate(text.charCodeAt(index - 1)) && isLowSurrogate(text.charCodeAt(index)) ? index + 1 : index;
+	return text.codePointAt(index - 1)! > 0xffff ? index + direction : index;
 }
 
 export function safeSlicePrefix(text: string, maxUnits: number): string {
-	return text.length <= maxUnits ? text : text.slice(0, safeFloorIndex(text, maxUnits));
+	return text.length <= maxUnits ? text : text.slice(0, codePointBoundary(text, maxUnits));
 }
 
 function stripMarkdownLinks(raw: string): string {
@@ -340,7 +327,6 @@ function collectHeadingsAndOptionalPeer(
 			return;
 		}
 		truncatedByCap = true;
-		if (maxHeadings <= 101 && !targetPeerSection) return false;
 		if (targetPeerSection && offset > targetPeerSection.startOffset && parsed.level <= targetPeerSection.level) {
 			resolvedEndAfterCap = offset;
 			return false;
@@ -445,12 +431,10 @@ function pushPassages(
 			const nl = Math.max(window.lastIndexOf("\n"), window.lastIndexOf("\r"));
 			if (para >= 0) cut = minCut + para + (para === paraCrLf ? 4 : 2);
 			else if (nl >= 0) cut = minCut + nl + 1;
-			cut = safeFloorIndex(content, cut);
+			cut = codePointBoundary(content, cut);
 			if (cut < end && cut > pos && content[cut - 1] === "\r" && content[cut] === "\n") {
 				cut = cut + 1 <= end && cut - pos < TARGET_CHUNK_CHARS ? cut + 1 : cut - 1;
 			}
-			if (cut <= pos) cut = Math.min(end, safeFloorIndex(content, pos + TARGET_CHUNK_CHARS));
-			if (cut <= pos) cut = Math.min(end, pos + 2);
 		}
 		let sliceStart = pos;
 		while (sliceStart < cut && /\s/u.test(content[sliceStart]!)) sliceStart++;
@@ -547,13 +531,10 @@ function findMatchesInSource(
 }
 
 function stepBackByUtf8Bytes(text: string, fromIndex: number, targetBytes: number): number {
-	let pos = safeFloorIndex(text, fromIndex);
+	let pos = codePointBoundary(text, fromIndex);
 	let used = 0;
 	while (pos > 0 && used < targetBytes) {
-		let next = pos - 1;
-		if (next > 0 && isLowSurrogate(text.charCodeAt(next)) && isHighSurrogate(text.charCodeAt(next - 1))) {
-			next--;
-		}
+		const next = codePointBoundary(text, pos - 1);
 		const charBytes = Buffer.byteLength(text.slice(next, pos));
 		if (used + charBytes > targetBytes && pos < fromIndex) break;
 		used += charBytes;
@@ -562,20 +543,8 @@ function stepBackByUtf8Bytes(text: string, fromIndex: number, targetBytes: numbe
 	return pos;
 }
 
-function renderChunkBlock(
-	chunk: PageChunk,
-	matchStart: number,
-	matchEnd: number,
-	maxBytes: number,
-	leadingBlankLine: boolean,
-): { block: string; clipped: boolean } {
-	if (maxBytes <= 0) return { block: "", clipped: true };
-	const prefix = leadingBlankLine ? "\n\n" : "";
-	const fullHeader = `${prefix}[Match · offset ${chunk.offset}]\n`;
-	const fullBlock = `${fullHeader}${chunk.text}`;
-	if (Buffer.byteLength(fullBlock) <= maxBytes) return { block: fullBlock, clipped: false };
-
-	const headerOverhead = Buffer.byteLength(`${prefix}[Match · offset ${chunk.offset + chunk.text.length}]\n... `);
+function clipFirstChunk(chunk: PageChunk, matchStart: number, matchEnd: number, maxBytes: number): string {
+	const headerOverhead = Buffer.byteLength(`[Match · offset ${chunk.offset + chunk.text.length}]\n... `);
 	const bodyBudget = Math.max(16, maxBytes - headerOverhead);
 	const safeStart = Math.max(0, Math.min(chunk.text.length, matchStart));
 	const safeEnd = Math.max(safeStart, Math.min(chunk.text.length, matchEnd));
@@ -589,13 +558,13 @@ function renderChunkBlock(
 		if (nextNewline >= 0 && nextNewline < safeStart) candidate = nextNewline + 1;
 		else if (nextSpace >= 0 && nextSpace < safeStart) candidate = nextSpace + 1;
 		while (candidate < safeStart && /\s/u.test(chunk.text[candidate]!)) candidate++;
-		excerptStart = safeCeilIndex(chunk.text, Math.min(candidate, safeStart));
+		excerptStart = codePointBoundary(chunk.text, Math.min(candidate, safeStart), 1);
 		while (excerptStart < safeStart && Buffer.byteLength(chunk.text.slice(excerptStart, safeEnd)) > bodyBudget) {
-			excerptStart = safeCeilIndex(chunk.text, excerptStart + 1);
+			excerptStart = codePointBoundary(chunk.text, excerptStart + 1, 1);
 		}
 	}
 	const marker = excerptStart > 0 ? "... " : "";
-	const blockHeader = `${prefix}[Match · offset ${chunk.offset + excerptStart}]\n${marker}`;
+	const blockHeader = `[Match · offset ${chunk.offset + excerptStart}]\n${marker}`;
 	const rawCandidate = `${blockHeader}${chunk.text.slice(excerptStart)}`;
 	const snapped = snapPrefixToLine(rawCandidate, maxBytes);
 	const expectedMatchText = chunk.text.slice(safeStart, safeEnd);
@@ -604,9 +573,9 @@ function renderChunkBlock(
 		!snapped.includes(expectedMatchText) &&
 		Buffer.byteLength(blockHeader + chunk.text.slice(excerptStart, safeEnd)) <= maxBytes
 	) {
-		return { block: crlfSafePrefix(rawCandidate, maxBytes), clipped: true };
+		return crlfSafePrefix(rawCandidate, maxBytes);
 	}
-	return { block: snapped, clipped: true };
+	return snapped;
 }
 
 function extractByQuery(
@@ -688,14 +657,13 @@ function extractByQuery(
 		const header = "[No direct match for query; showing outline and lead]\n\n";
 		const outlineBlock = outlineLines.length ? `Headings:\n${outlineLines.join("\n")}\n\n` : "";
 		const combined = `${header}${outlineBlock}${content.slice(start, end).trim()}`;
-		const clipped = snapPrefixToLine(combined, maxBytes);
-		const bounded = Buffer.byteLength(clipped) > maxBytes ? utf8PrefixByBytes(clipped, maxBytes) : clipped;
+		const bounded = snapPrefixToLine(combined, maxBytes);
 		return { content: bounded, totalChars: content.length, truncated: bounded.length < combined.length };
 	}
 
 	const reserveFooterBytes = scored.length > 1 ? Math.min(320, Math.floor(maxBytes * 0.15)) : 0;
 	const parts: string[] = [];
-	const includedHeadings = new Set<number>();
+	const seenHeadings = new Set<number>();
 	let usedBytes = 0;
 	let picked = 0;
 	let partiallyClipped = false;
@@ -703,32 +671,26 @@ function extractByQuery(
 		const limit = picked === 0 ? maxBytes : maxBytes - reserveFooterBytes;
 		const remaining = limit - usedBytes;
 		if (picked > 0 && remaining < 48) break;
-		const rendered = renderChunkBlock(chunk, matchStart, matchEnd, remaining, picked > 0);
-		if (!rendered.clipped) {
-			parts.push(rendered.block);
-			usedBytes += Buffer.byteLength(rendered.block);
-			picked++;
-			if (chunk.headingOffset !== undefined) includedHeadings.add(chunk.headingOffset);
-			continue;
-		}
-		if (picked === 0) {
-			const firstLimit = Math.max(1, maxBytes - reserveFooterBytes);
-			const clippedFirst = renderChunkBlock(chunk, matchStart, matchEnd, firstLimit, false);
-			parts.push(clippedFirst.block);
-			usedBytes += Buffer.byteLength(clippedFirst.block);
-			picked++;
+		let block = `${picked ? "\n\n" : ""}[Match · offset ${chunk.offset}]\n${chunk.text}`;
+		let bytes = Buffer.byteLength(block);
+		if (bytes > remaining) {
+			if (picked > 0) break;
+			block = clipFirstChunk(chunk, matchStart, matchEnd, maxBytes - reserveFooterBytes);
+			bytes = Buffer.byteLength(block);
 			partiallyClipped = true;
-			if (chunk.headingOffset !== undefined) includedHeadings.add(chunk.headingOffset);
 		}
-		break;
+		parts.push(block);
+		usedBytes += bytes;
+		picked++;
+		if (chunk.headingOffset !== undefined) seenHeadings.add(chunk.headingOffset);
+		if (partiallyClipped) break;
 	}
 	const skippedHeadings: { title: string; offset: number }[] = [];
-	const seenSkipped = new Set<number>(includedHeadings);
 	for (const { chunk } of scored.slice(picked)) {
 		if (chunk.title === undefined) continue;
 		const key = chunk.headingOffset ?? chunk.offset;
-		if (seenSkipped.has(key)) continue;
-		seenSkipped.add(key);
+		if (seenHeadings.has(key)) continue;
+		seenHeadings.add(key);
 		skippedHeadings.push({ title: chunk.title, offset: key });
 		if (skippedHeadings.length >= 12) break;
 	}
@@ -806,12 +768,7 @@ export function projectWebPage(
 		};
 	}
 	const offset = cursor ?? start;
-	if (
-		!Number.isSafeInteger(offset) ||
-		offset < start ||
-		offset > end ||
-		(offset > 0 && /[\uD800-\uDBFF]/u.test(content[offset - 1]) && /[\uDC00-\uDFFF]/u.test(content[offset] ?? ""))
-	)
+	if (!Number.isSafeInteger(offset) || offset < start || offset > end || codePointBoundary(content, offset) !== offset)
 		throw new Error("Cursor must be a character boundary within the selected page or section");
 	const page = snapPrefixToLine(content.slice(offset, end), maxBytes);
 	const next = offset + page.length;

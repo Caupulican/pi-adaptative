@@ -7,6 +7,7 @@ import type {
 	ResolvedProactivityFeedbackSettings,
 	ResolvedProactivitySettings,
 } from "../settings/settings-schema.ts";
+import { isNonNullObject } from "../util/value-guards.ts";
 
 /** The owner's proactivity settings with some fields changed; every other field stays as it resolves now. */
 export function withProactivityChange(
@@ -46,9 +47,7 @@ export function resolveProactivityFeedbackSettings(
 		}
 		return fallback;
 	};
-	const enabled = layers.find(
-		(layer) => layer !== null && typeof layer === "object" && typeof layer.enabled === "boolean",
-	)?.enabled;
+	const enabled = layers.find((layer) => isNonNullObject(layer) && typeof layer.enabled === "boolean")?.enabled;
 	return {
 		enabled: enabled ?? true,
 		suppressAfter: integer("suppressAfter", 2, 1, 10),

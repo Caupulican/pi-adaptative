@@ -1,4 +1,4 @@
-import { applyExifOrientation } from "./exif-orientation.ts";
+import { withOrientedImage } from "./exif-orientation.ts";
 import { loadPhoton } from "./photon.ts";
 
 export interface ImageResizeOptions {
@@ -65,16 +65,8 @@ export async function resizeImageInProcess(
 	const inputBase64Size = Math.ceil(inputBytes.byteLength / 3) * 4;
 
 	const photon = await loadPhoton();
-	if (!photon) {
-		return null;
-	}
-
-	let image: ReturnType<typeof photon.PhotonImage.new_from_byteslice> | undefined;
-	try {
-		const rawImage = photon.PhotonImage.new_from_byteslice(inputBytes);
-		image = applyExifOrientation(photon, rawImage, inputBytes);
-		if (image !== rawImage) rawImage.free();
-
+	if (!photon) return null;
+	return withOrientedImage(photon, inputBytes, (image) => {
 		const originalWidth = image.get_width();
 		const originalHeight = image.get_height();
 		const format = mimeType.split("/")[1] ?? "png";
@@ -105,8 +97,8 @@ export async function resizeImageInProcess(
 			targetHeight = opts.maxHeight;
 		}
 
-		function tryEncodings(width: number, height: number, jpegQualities: number[]): EncodedCandidate[] {
-			const resized = photon!.resize(image!, width, height, photon!.SamplingFilter.Lanczos3);
+		const tryEncodings = (width: number, height: number, jpegQualities: number[]): EncodedCandidate[] => {
+			const resized = photon.resize(image, width, height, photon.SamplingFilter.Lanczos3);
 
 			try {
 				const candidates: EncodedCandidate[] = [encodeCandidate(resized.get_bytes(), "image/png")];
@@ -117,7 +109,7 @@ export async function resizeImageInProcess(
 			} finally {
 				resized.free();
 			}
-		}
+		};
 
 		const qualitySteps = Array.from(new Set([opts.jpegQuality, 85, 70, 55, 40]));
 		let currentWidth = targetWidth;
@@ -154,11 +146,5 @@ export async function resizeImageInProcess(
 		}
 
 		return null;
-	} catch {
-		return null;
-	} finally {
-		if (image) {
-			image.free();
-		}
-	}
+	});
 }

@@ -7,11 +7,11 @@ import { configFile } from "./agent-paths.ts";
 import { AuthStorage } from "./auth-storage.ts";
 import { bindSavedBedrockScope } from "./bedrock-scope.ts";
 import { isExtensionAllowedAtRuntime } from "./extension-import-authority.ts";
+import { applyPendingProviders } from "./extensions/factory-runtime.ts";
 import type { SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import { describeToolOnlyIgnored } from "./extensions/tool-only-api.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import { DefaultResourceLoader, type DefaultResourceLoaderOptions, type ResourceLoader } from "./resource-loader.ts";
-import { parseResourceProfileInput } from "./resource-profile-blocks.ts";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./sdk.ts";
 import { SettingsManager } from "./settings-manager.ts";
 
@@ -165,33 +165,15 @@ export async function createAgentSessionServices(
 
 		const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
 		const extensionsResult = resourceLoader.getExtensions();
-		const runtimeExtensionPaths = new Set(
-			extensionsResult.extensions
-				.filter((extension) => isExtensionAllowedAtRuntime(settingsManager, extension))
-				.map((extension) => extension.path),
-		);
-		for (const { name, config, extensionPath } of extensionsResult.runtime.pendingProviderRegistrations) {
-			// Initial model resolution needs providers before AgentSession binds its runner, but it must
-			// observe the same UAC-filtered extension generation as RuntimeBuilder. Registrations from
-			// withheld extensions remain inert and are discarded with the pending queue below.
-			if (!runtimeExtensionPaths.has(extensionPath)) continue;
-			try {
-				modelRegistry.registerProvider(name, config);
-				let ownedProviders = extensionsResult.runtime.providersByExtension.get(extensionPath);
-				if (!ownedProviders) {
-					ownedProviders = new Set();
-					extensionsResult.runtime.providersByExtension.set(extensionPath, ownedProviders);
-				}
-				ownedProviders.add(name);
-			} catch (error) {
+		applyPendingProviders(
+			extensionsResult.runtime,
+			extensionsResult.extensions.filter((extension) => isExtensionAllowedAtRuntime(settingsManager, extension)),
+			(name, config) => modelRegistry.registerProvider(name, config),
+			(extensionPath, error) => {
 				const message = error instanceof Error ? error.message : String(error);
-				diagnostics.push({
-					type: "error",
-					message: `Extension "${extensionPath}" error: ${message}`,
-				});
-			}
-		}
-		extensionsResult.runtime.pendingProviderRegistrations = [];
+				diagnostics.push({ type: "error", message: `Extension "${extensionPath}" error: ${message}` });
+			},
+		);
 		diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
 		// A worker's tool-grant extension runs whole but only its granted tools take effect; name what it asked for
 		// beyond that so the narrowing is visible, not silent.
@@ -229,30 +211,6 @@ export async function createAgentSessionServices(
 export async function createAgentSessionFromServices(
 	options: CreateAgentSessionFromServicesOptions,
 ): Promise<CreateAgentSessionResult> {
-	const needsProfileReload =
-		options.resourceProfileDefinitions !== undefined ||
-		options.resourceProfileJson !== undefined ||
-		options.resourceProfiles !== undefined;
-	if (options.resourceProfileDefinitions) {
-		options.services.settingsManager.addInlineResourceProfileDefinitions(options.resourceProfileDefinitions);
-	}
-	if (options.resourceProfileJson) {
-		const inputs = Array.isArray(options.resourceProfileJson)
-			? options.resourceProfileJson
-			: [options.resourceProfileJson];
-		for (const input of inputs) {
-			options.services.settingsManager.addInlineResourceProfileDefinitions(
-				parseResourceProfileInput(input).profiles,
-			);
-		}
-	}
-	if (options.resourceProfiles !== undefined) {
-		options.services.settingsManager.setRuntimeResourceProfiles(options.resourceProfiles);
-	}
-	if (needsProfileReload) {
-		await options.services.resourceLoader.reload();
-	}
-
 	return createAgentSession({
 		cwd: options.services.cwd,
 		agentDir: options.services.agentDir,
@@ -272,15 +230,10 @@ export async function createAgentSessionFromServices(
 		tools: options.tools,
 		excludeTools: options.excludeTools,
 		noTools: options.noTools,
-		// An orchestration profile owns tools and resources, and createAgentSession derives the
-		// profile's own filter. Supplying the settings-derived default here would register as a
-		// caller-supplied conflicting option and reject every profiled session.
-		...(options.orchestrationProfile
-			? { toolProfileFilter: options.toolProfileFilter }
-			: {
-					toolProfileFilter:
-						options.toolProfileFilter ?? options.services.settingsManager.getResourceProfileFilter("tools"),
-				}),
+		toolProfileFilter: options.toolProfileFilter,
+		resourceProfileDefinitions: options.resourceProfileDefinitions,
+		resourceProfileJson: options.resourceProfileJson,
+		resourceProfiles: options.resourceProfiles,
 		customTools: options.customTools,
 		orchestrationProfile: options.orchestrationProfile,
 		sessionStartEvent: options.sessionStartEvent,

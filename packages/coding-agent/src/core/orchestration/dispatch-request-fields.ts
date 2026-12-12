@@ -8,7 +8,8 @@ import {
 	MAX_WORKER_AUTHORITY_PATH_LENGTH,
 } from "../../kernel/session/agent-identity.ts";
 import { readWireRecord } from "../../kernel/wire-record.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { modelIdentityKey } from "../models/model-identity.ts";
+import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import { dispatchIdentifier } from "./codec-primitives.ts";
 import {
 	MAX_ORCHESTRATION_COLLECTION_LENGTH,
@@ -140,7 +141,7 @@ export function reviewScopeDispatchField(value: unknown, label: string): { revie
 			) {
 				throw new TypeError(`${label}.reviewScope.subjectModels contains an invalid model.`);
 			}
-			const key = `${model.provider}\0${model.modelId}`;
+			const key = modelIdentityKey(model.provider, model.modelId);
 			if (seenModels.has(key)) throw new TypeError(`${label}.reviewScope.subjectModels contains a duplicate model.`);
 			seenModels.add(key);
 			parsedModels.push({ provider: model.provider, modelId: model.modelId });
@@ -162,14 +163,14 @@ export function dispatchPlacement(value: unknown, label: string): ManagedLanePla
 	const idempotencyKey = dispatchIdentifier(value.idempotencyKey, `${label}.idempotencyKey`);
 	if (value.plan === undefined) return { idempotencyKey };
 	if (!isPlainRecord(value.plan)) throw new DurableTaskRuntimeError(`${label}.plan must be an object.`);
-	if (!Number.isSafeInteger(value.plan.version) || Number(value.plan.version) < 1)
+	if (!isPositiveSafeInteger(value.plan.version))
 		throw new DurableTaskRuntimeError(`${label}.plan.version is invalid.`);
 	return {
 		idempotencyKey,
 		plan: {
 			planId: dispatchIdentifier(value.plan.planId, `${label}.plan.planId`),
 			nodeId: dispatchIdentifier(value.plan.nodeId, `${label}.plan.nodeId`),
-			version: Number(value.plan.version),
+			version: value.plan.version,
 		},
 	};
 }

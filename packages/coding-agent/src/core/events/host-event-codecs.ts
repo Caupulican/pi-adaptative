@@ -1,10 +1,9 @@
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { workerReceiptOriginFromValue } from "../orchestration/worker-receipt-origin.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import { HOST_EVENT_RECORD_LIMITS, hostEventCapacity } from "./host-event-capacity.ts";
 import {
 	assertHostEventReceiptMatchesBinding,
-	ciEventSubject,
-	ciSubjectKey,
 	HOST_EVENT_SOURCE_END_REASONS,
 	HostEventError,
 	type HostEventReceipt,
@@ -27,7 +26,7 @@ import {
 	parseHostEventSubscriptionInput,
 	parseHostEventTranscriptReceipt,
 } from "./host-event-contract.ts";
-import { hostEventObservationIsHistory } from "./host-event-reducer.ts";
+import { hostEventObservationMatches } from "./host-event-reducer.ts";
 import {
 	type AcceptedHostEvent,
 	HOST_EVENT_RECORD_FIELDS,
@@ -309,8 +308,7 @@ export function parseHostEventProjection(value: unknown): HostEventProjection {
 		parser: (entry: unknown) => T,
 	): Record<string, T> => {
 		const values = record[field];
-		if (!values || typeof values !== "object" || Array.isArray(values))
-			throw new HostEventError("invalid", `${field} must be a record.`);
+		if (!isRecordObject(values)) throw new HostEventError("invalid", `${field} must be a record.`);
 		const entries = Object.entries(values);
 		if (entries.length > HOST_EVENT_RECORD_LIMITS[field])
 			throw new HostEventError("capacity", `${field} exceeds capacity.`);
@@ -332,21 +330,7 @@ export function validateHostEventGraph(state: TaskRuntimeProjection): void {
 		if (id !== source.registration.sourceId)
 			throw new HostEventError("invalid", "Source map key differs from its identity.");
 		for (const observation of source.seal?.observations ?? []) {
-			if (observation.status !== "completed") continue;
-			const envelope = observation.eventId ? state.hostEvents[observation.eventId]?.envelope : undefined;
-			const event = envelope && isCiEnvelope(envelope) ? envelope.event : undefined;
-			// A sealed occurrence this consumer accepted and pruned is retired history, not a missing event.
-			if (!envelope && hostEventObservationIsHistory(state, source, observation)) continue;
-			if (
-				!event ||
-				envelope?.sourceId !== id ||
-				envelope.sourceSequence !== observation.sourceSequence ||
-				ciSubjectKey(ciEventSubject(event)) !== ciSubjectKey(observation.subject) ||
-				event.identity.runId !== observation.runId ||
-				event.identity.runNumber !== observation.runNumber ||
-				event.identity.runAttempt !== observation.runAttempt ||
-				event.conclusion !== observation.conclusion
-			)
+			if (!hostEventObservationMatches(state, source, observation))
 				throw new HostEventError("invalid", "Source seal terminal observation lacks exact canonical event.");
 		}
 	}

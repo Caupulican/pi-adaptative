@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { parentInputOriginalDetails } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import {
@@ -6,6 +5,7 @@ import {
 	parseTurnOriginRecord,
 	type TurnOriginRecord,
 } from "../../kernel/turn-origin-stamp.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { isCiAttemptEvent } from "../events/host-event-contract.ts";
 import { HOST_EVENT_KINDS } from "../events/host-event-kinds.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
@@ -21,18 +21,10 @@ import {
 	type RoutineIntakeNoticeRecord,
 	type RoutineOccurrence,
 	type RoutineResult,
-	type RoutineWatchTrigger,
 	routineTriggerEvents,
 } from "./routine-contract.ts";
 import type { RoutineStorePort } from "./routine-store-port.ts";
-import {
-	isOneShotWatch,
-	routineWatchCondition,
-	routineWatchPlan,
-	watchCauseText,
-	watchFiredWakeText,
-	watchTimedOutWakeText,
-} from "./routine-watch-wake.ts";
+import { isOneShotWatch, routineWakeText, watchCauseText } from "./routine-watch-wake.ts";
 import { watchFiredLine } from "./watch-contract.ts";
 
 export const ROUTINE_COMPLETION_TYPE = "routine-completion";
@@ -141,10 +133,45 @@ function routineResultContent(flags: { readonly quiet: boolean; readonly holds: 
 export function routineParentInput(delivery: RoutineDelivery, held = false): ParentInputDelivery {
 	const { occurrence, result } = delivery;
 	const trigger = occurrence.trigger;
-	if (trigger.kind === "expiry") return routineExpiryNotice(delivery, trigger, held);
-	if (trigger.kind === "condition") return routineConditionNotice(delivery, trigger);
-	if (trigger.kind === "watch" && result.outcome === "succeeded") return routineWatchWake(delivery, trigger, held);
-	const ownerQuiet = result.ownerUpdate === "none";
+	if (trigger.kind === "condition") {
+		const end = occurrence.definition.origin?.endCondition ?? "";
+		return routineCompletionInput(
+			delivery,
+			`Routine ${occurrence.routineId} ended: ${JSON.stringify(end)} was reported met by its run ${trigger.occurrenceId}, so the host removed it; it will not run again. The host did not check the end itself: that run's result holds the evidence. Tell the owner once, briefly, when it bears on what they ask next; they can ask for it again.`,
+			{ conditionMetBy: trigger.occurrenceId },
+			"next-owner-turn",
+		);
+	}
+	const wake = routineWakeText(delivery, held);
+	if (trigger.kind === "expiry") {
+		// Only a one-shot watch's armer waits for expiry. Other end notices ride with the next owner turn.
+		return routineCompletionInput(
+			delivery,
+			wake ??
+				`Routine ${occurrence.routineId} reached the end time it was saved with and was removed; it stopped watching and will not run again. Tell the owner once, briefly, when it bears on what they ask next; they can ask for it again or for a later end.`,
+			{
+				expiresAt: trigger.expiresAt,
+				...(wake !== undefined ? { oneShotWatch: true } : {}),
+				...(wake !== undefined && held ? { deliveryHold: ROUTINE_RESULT_WAKES_HOLD } : {}),
+			},
+			wake === undefined || held ? "next-owner-turn" : "steer",
+		);
+	}
+	if (trigger.kind === "watch" && wake !== undefined) {
+		return routineCompletionInput(
+			delivery,
+			wake,
+			{
+				wake: true,
+				watch: watchFiredLine(trigger.event),
+				...(isOneShotWatch(occurrence.definition.schedule) ? { oneShotWatch: true } : {}),
+				...(held ? { deliveryHold: ROUTINE_RESULT_WAKES_HOLD } : {}),
+				// The excerpt is the watched thing's words: the turn that reads it is a third party's run.
+				...(routineTurnOrigin(occurrence) ? { thirdParty: true } : {}),
+			},
+			held ? "next-owner-turn" : "steer",
+		);
+	}
 	const quiet = routineResultIsQuiet(result);
 	const holds = held && !quiet;
 	const missedCount = trigger.kind === "manual" || trigger.kind === "watch" ? 0 : trigger.missedCount;
@@ -162,18 +189,13 @@ export function routineParentInput(delivery: RoutineDelivery, held = false): Par
 	const evidence = wrapUntrustedText(result.summary, `routine-result:${occurrence.occurrenceId}`, {
 		nonce: result.digest,
 	});
-	const head = `Routine ${occurrence.routineId} ended: ${ownerQuiet ? "succeeded with nothing for the owner" : result.outcome}.`;
-	const message = {
-		customType: ROUTINE_COMPLETION_TYPE,
-		display: true,
-		content: routineResultContent({ quiet, holds }, `${head}${missed}\n${evidence}`),
-		details: {
-			occurrenceId: occurrence.occurrenceId,
-			routineId: occurrence.routineId,
-			routineRevision: occurrence.routineRevision,
-			outcome: result.outcome,
-			resultDigest: result.digest,
-			...(resultPreview(result.summary) ? { resultPreview: resultPreview(result.summary) } : {}),
+	const head = `Routine ${occurrence.routineId} ended: ${quiet ? "succeeded with nothing for the owner" : result.outcome}.`;
+	const preview = resultPreview(result.summary);
+	return routineCompletionInput(
+		delivery,
+		routineResultContent({ quiet, holds }, `${head}${missed}\n${evidence}`),
+		{
+			...(preview ? { resultPreview: preview } : {}),
 			...(missedCount > 0 ? { missedCount } : {}),
 			...(saturated ? { missedCountIsLowerBound: true as const } : {}),
 			...(trigger.kind === "event"
@@ -192,13 +214,13 @@ export function routineParentInput(delivery: RoutineDelivery, held = false): Par
 						watch: watchFiredLine(trigger.event),
 					}
 				: {}),
-			...(ownerQuiet ? { ownerUpdate: "none" as const } : {}),
+			...(quiet ? { ownerUpdate: "none" as const } : {}),
 			...(holds ? { deliveryHold: ROUTINE_RESULT_WAKES_HOLD } : {}),
 			// The run's report can quote the third party's words: the turn that reads it is a third party's run.
 			...(routineTurnOrigin(occurrence) ? { thirdParty: true as const } : {}),
 		},
-	};
-	return routineCompletionInput({ occurrence, result }, message, quiet || holds ? "next-owner-turn" : undefined);
+		quiet || holds ? "next-owner-turn" : undefined,
+	);
 }
 
 /**
@@ -206,7 +228,7 @@ export function routineParentInput(delivery: RoutineDelivery, held = false): Par
  * the worker that armed its watch when that worker cannot take it (`routine-runtime-assembly.ts`).
  */
 export function routineResultInputIds(delivery: RoutineDelivery): readonly [own: string, sessionWake: string] {
-	const own = routineParentInput(delivery).deliveryId;
+	const own = `routine:${sha256Json([delivery.occurrence.occurrenceId, delivery.result.digest])}`;
 	return [own, `${own}:session`];
 }
 
@@ -270,114 +292,33 @@ export function deliverWhilePending(
 
 /** One stored result's parent input: its identity is the occurrence and result digest, so a redelivery is the same. */
 function routineCompletionInput(
-	{ occurrence, result }: RoutineDelivery,
-	message: ParentInputDelivery["message"],
+	delivery: RoutineDelivery,
+	content: string,
+	details: Record<string, unknown>,
 	mode: ParentInputDelivery["mode"],
 ): ParentInputDelivery {
+	const { occurrence, result } = delivery;
+	// Field order is part of the payload digest used on replay.
+	const message = {
+		customType: ROUTINE_COMPLETION_TYPE,
+		display: true,
+		content,
+		details: {
+			occurrenceId: occurrence.occurrenceId,
+			routineId: occurrence.routineId,
+			routineRevision: occurrence.routineRevision,
+			outcome: result.outcome,
+			resultDigest: result.digest,
+			...details,
+		},
+	};
 	return {
-		deliveryId: `routine:${createHash("sha256")
-			.update(JSON.stringify([occurrence.occurrenceId, result.digest]))
-			.digest("hex")}`,
-		payloadDigest: createHash("sha256").update(JSON.stringify(message)).digest("hex"),
+		deliveryId: routineResultInputIds(delivery)[0],
+		payloadDigest: sha256Json(message),
 		message,
 		origin: occurrence.parentOrigin,
 		...(mode ? { mode } : {}),
 	};
-}
-
-/**
- * The wake of a watch firing: the event, the armer's saved plan and the routine id, as the armer's own input. Its identity
- * is the stored occurrence's, so a redelivery after restart is the same input; `held` (the wake bound was reached) makes it
- * ride with the owner's next turn.
- */
-function routineWatchWake(delivery: RoutineDelivery, trigger: RoutineWatchTrigger, held: boolean): ParentInputDelivery {
-	const { occurrence, result } = delivery;
-	const message = {
-		customType: ROUTINE_COMPLETION_TYPE,
-		display: true,
-		content: watchFiredWakeText(routineWatchPlan(occurrence.definition), occurrence.occurrenceId, trigger, held),
-		details: {
-			occurrenceId: occurrence.occurrenceId,
-			routineId: occurrence.routineId,
-			routineRevision: occurrence.routineRevision,
-			outcome: result.outcome,
-			resultDigest: result.digest,
-			wake: true as const,
-			watch: watchFiredLine(trigger.event),
-			...(isOneShotWatch(occurrence.definition.schedule) ? { oneShotWatch: true as const } : {}),
-			...(held ? { deliveryHold: ROUTINE_RESULT_WAKES_HOLD } : {}),
-			// The excerpt is the watched thing's words: the turn that reads it is a third party's run.
-			...(routineTurnOrigin(occurrence) ? { thirdParty: true as const } : {}),
-		},
-	};
-	return routineCompletionInput(delivery, message, held ? "next-owner-turn" : "steer");
-}
-
-/**
- * The host's one notice that a routine reached its end time and was removed. It carries no worker text. A one-shot watch's
- * end is an event its armer waits on, so it wakes the armer with what the watch last saw (`held`: with the owner's next
- * turn); any other routine's notice rides with the owner's next turn. Its identity is the stored occurrence's, so a
- * redelivery after restart is the same input.
- */
-function routineExpiryNotice(
-	delivery: RoutineDelivery,
-	trigger: Extract<RoutineOccurrence["trigger"], { kind: "expiry" }>,
-	held: boolean,
-): ParentInputDelivery {
-	const { occurrence, result } = delivery;
-	const wakesArmer = isOneShotWatch(occurrence.definition.schedule);
-	const message = {
-		customType: ROUTINE_COMPLETION_TYPE,
-		display: true,
-		content: wakesArmer
-			? watchTimedOutWakeText(
-					routineWatchPlan(occurrence.definition),
-					occurrence.occurrenceId,
-					routineWatchCondition(occurrence.definition.schedule),
-					trigger.expiresAt,
-					trigger.lastSeen,
-					held,
-				)
-			: `Routine ${occurrence.routineId} reached the end time it was saved with and was removed; it stopped watching and will not run again. Tell the owner once, briefly, when it bears on what they ask next; they can ask for it again or for a later end.`,
-		details: {
-			occurrenceId: occurrence.occurrenceId,
-			routineId: occurrence.routineId,
-			routineRevision: occurrence.routineRevision,
-			outcome: result.outcome,
-			resultDigest: result.digest,
-			expiresAt: trigger.expiresAt,
-			...(wakesArmer ? { oneShotWatch: true as const } : {}),
-			...(wakesArmer && held ? { deliveryHold: ROUTINE_RESULT_WAKES_HOLD } : {}),
-		},
-	};
-	return routineCompletionInput(delivery, message, !wakesArmer || held ? "next-owner-turn" : "steer");
-}
-
-/**
- * The host's one notice that a run of the routine reported the end the owner stated as met and the routine was
- * removed. It carries no worker text (the reporting run's own result carries its evidence) and rides with the owner's
- * next turn; its identity is the stored occurrence's, so a redelivery after restart is the same input.
- */
-function routineConditionNotice(
-	delivery: RoutineDelivery,
-	trigger: Extract<RoutineDelivery["occurrence"]["trigger"], { kind: "condition" }>,
-): ParentInputDelivery {
-	const { occurrence, result } = delivery;
-	const end = occurrence.definition.origin?.endCondition ?? "";
-	const message = {
-		customType: ROUTINE_COMPLETION_TYPE,
-		display: true,
-		content: `Routine ${occurrence.routineId} ended: ${JSON.stringify(end)} was reported met by its run ${trigger.occurrenceId}, so the host removed it; it will not run again. The host did not check the end itself: that run's result holds the evidence. Tell the owner once, briefly, when it bears on what they ask next; they can ask for it again.`,
-		details: {
-			occurrenceId: occurrence.occurrenceId,
-			routineId: occurrence.routineId,
-			routineRevision: occurrence.routineRevision,
-			outcome: result.outcome,
-			resultDigest: result.digest,
-			conditionMetBy: trigger.occurrenceId,
-		},
-	};
-	return routineCompletionInput(delivery, message, "next-owner-turn");
 }
 
 /**
@@ -413,7 +354,7 @@ export function routineIntakeNotice(
 	};
 	return {
 		deliveryId: routineIntakeNoticeId(record),
-		payloadDigest: createHash("sha256").update(JSON.stringify(message)).digest("hex"),
+		payloadDigest: sha256Json(message),
 		message,
 		origin,
 		mode: "next-owner-turn",
@@ -422,9 +363,7 @@ export function routineIntakeNotice(
 
 /** One notice per request and outcome: a request's record always delivers under the same id. */
 export function routineIntakeNoticeId(record: RoutineIntakeNoticeRecord): string {
-	return `${ROUTINE_INTAKE_NOTICE_TYPE}:${createHash("sha256")
-		.update(JSON.stringify([record.key, record.outcome.kind]))
-		.digest("hex")}`;
+	return `${ROUTINE_INTAKE_NOTICE_TYPE}:${sha256Json([record.key, record.outcome.kind])}`;
 }
 
 /**

@@ -11,12 +11,11 @@
  *   node scripts/check-sealed-directives.mjs            # verifies
  *   node scripts/check-sealed-directives.mjs --update   # rewrites the pinned digest (an owner-approved change)
  */
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const src = join(root, "packages/coding-agent/src");
 const module = readFileSync(join(src, "kernel/sealed-directives.ts"), "utf8");
 const planner = readFileSync(join(src, "kernel/provider-request-planner.ts"), "utf8");
@@ -32,7 +31,7 @@ const canonical = blocks
 		return `${id}\n${paragraphs.join("\n\n")}`;
 	})
 	.join("\n---\n");
-const digest = createHash("sha256").update(canonical).digest("hex");
+const digest = hash("sha256", canonical);
 
 if (process.argv.includes("--update")) {
 	writeFileSync(pinPath, `${digest}\n`);

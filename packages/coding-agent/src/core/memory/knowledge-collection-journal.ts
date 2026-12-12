@@ -1,13 +1,16 @@
 /** Durable collection ownership and content-free replay proofs, on the knowledge store's connection. */
+
 import { randomUUID } from "node:crypto";
 import { Value } from "typebox/value";
 import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
-import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
+import { strictCanonicalDigest } from "../steering/canonical.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
+import { isNonNegativeSafeInteger, isSha256Hex } from "../util/value-guards.ts";
 import {
 	type KnowledgeAdmissionOperation,
 	type KnowledgeChange,
+	knowledgeCandidateDigest,
 	knowledgeChangeSchema,
 	parseKnowledgeChange,
 } from "./knowledge-admission.ts";
@@ -72,7 +75,7 @@ CREATE TABLE collection_candidates (
 CREATE INDEX collection_candidate_source ON collection_candidates(source_id);`;
 
 function requireDigest(value: string): void {
-	if (!/^[a-f0-9]{64}$/.test(value)) throw new TypeError("Invalid collection digest");
+	if (!isSha256Hex(value)) throw new TypeError("Invalid collection digest");
 }
 
 function sourceIdentity(source: KnowledgeCollectionSource): string {
@@ -91,8 +94,7 @@ function sourceIdentity(source: KnowledgeCollectionSource): string {
 }
 
 function timestamp(value: unknown): number {
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
-		throw new Error("Invalid collection timestamp");
+	if (!isNonNegativeSafeInteger(value)) throw new Error("Invalid collection timestamp");
 	return value;
 }
 
@@ -235,15 +237,17 @@ export class KnowledgeCollectionJournal {
 			!Array.isArray(ids) ||
 			ids.length > MAX_COLLECTION_CANDIDATES ||
 			new Set(ids).size !== ids.length ||
-			!ids.every((id): id is string => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)) ||
+			!ids.every(isSha256Hex) ||
 			strictCanonicalDigest(ids) !== row.manifest_digest
 		)
 			throw new Error("Collection manifest integrity failed");
 		const candidates: KnowledgeCollectionCandidate[] = [];
+		const source = knowledgeCollectionSourceIdentity(claim.source);
+		const lookup = this.db.prepare(
+			"SELECT digest,body,outcome FROM collection_candidates WHERE source_id=? AND operation_id=?",
+		);
 		for (const id of ids) {
-			const candidate = this.db
-				.prepare("SELECT digest,body,outcome FROM collection_candidates WHERE source_id=? AND operation_id=?")
-				.get(knowledgeCollectionSourceIdentity(claim.source), id);
+			const candidate = lookup.get(source, id);
 			if (!candidate || typeof candidate.digest !== "string") throw new Error("Missing collection candidate");
 			requireDigest(candidate.digest);
 			const applied = this.hasReceipt(id, candidate.digest);
@@ -258,12 +262,16 @@ export class KnowledgeCollectionJournal {
 				continue;
 			}
 			if (candidate.body === null) return undefined;
-			if (candidate.outcome !== "pending" || typeof candidate.body !== "string" || candidate.body.length > 64_000)
+			if (
+				candidate.outcome !== "pending" ||
+				typeof candidate.body !== "string" ||
+				candidate.body.length > MAX_CANDIDATE_CHARS
+			)
 				throw new Error("Invalid collection candidate state");
 			const change: unknown = JSON.parse(candidate.body);
 			if (
 				!Value.Check(knowledgeChangeSchema, change) ||
-				strictCanonicalDigest({ change, scope: claim.source.scope }) !== candidate.digest
+				knowledgeCandidateDigest(change, claim.source.scope) !== candidate.digest
 			)
 				throw new Error("Collection candidate integrity failed");
 			candidates.push({ operationId: id, expectedDigest: candidate.digest, outcome: "pending", change });
@@ -286,18 +294,16 @@ export class KnowledgeCollectionJournal {
 			const barrier = this.db.prepare("SELECT forget_barrier FROM collection_meta WHERE id=1").get()?.forget_barrier;
 			if (barrier !== null && !isKnowledgeTimestamp(barrier))
 				throw new Error("Invalid collection forgetting barrier");
-			const candidates: KnowledgeCollectionCandidate[] = validated.map((input) => {
-				const change = structuredClone(input);
+			const source = knowledgeCollectionSourceIdentity(claim.source);
+			const candidates: KnowledgeCollectionCandidate[] = validated.map((change) => {
 				// Old evidence introduced through a newer source must not re-persist forgotten values.
 				const retainBody =
 					barrier === null ||
 					(claim.source.createdAt > barrier &&
 						change.evidence.every((citation) => citation.source === claim.source.sourceId));
-				const expectedDigest = strictCanonicalDigest(
-					withoutUndefinedMembers({ change, scope: claim.source.scope }),
-				);
+				const expectedDigest = knowledgeCandidateDigest(change, claim.source.scope);
 				const operationId = strictCanonicalDigest({
-					source: knowledgeCollectionSourceIdentity(claim.source),
+					source,
 					candidate: expectedDigest,
 				});
 				const previous = this.db
@@ -313,7 +319,7 @@ export class KnowledgeCollectionJournal {
 					source_id=excluded.source_id,body=excluded.body,outcome=excluded.outcome`)
 					.run(
 						operationId,
-						knowledgeCollectionSourceIdentity(claim.source),
+						source,
 						expectedDigest,
 						retainBody && outcome === "pending" ? JSON.stringify(change) : null,
 						outcome,
@@ -383,21 +389,6 @@ export class KnowledgeCollectionJournal {
 			},
 			"Knowledge collection acknowledgement",
 		);
-	}
-
-	finish(claim: KnowledgeCollectionClaim): void {
-		this.mutate(claim, () => {
-			const plan = this.read(claim);
-			if (!plan || plan.candidates.some((candidate) => candidate.outcome === "pending"))
-				throw new Error("Collection cannot finish with unreviewed candidates");
-			for (const candidate of plan.candidates)
-				this.db
-					.prepare("UPDATE collection_candidates SET body=NULL,outcome=? WHERE operation_id=?")
-					.run(candidate.outcome, candidate.operationId);
-			this.db
-				.prepare("UPDATE collection_sources SET status='processed',token=NULL,expires=NULL WHERE id=?")
-				.run(claim.id);
-		});
 	}
 
 	hold(claim: KnowledgeCollectionClaim, hold: KnowledgeCollectionHold): void {

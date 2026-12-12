@@ -1,10 +1,11 @@
-import { existsSync, readFileSync, statSync } from "fs";
+import { readFileSync, statSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
 import { CONFIG_DIR_NAME } from "../config.ts";
+import { pathContains } from "../kernel/utils/paths.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { stripResourceProfileBlocks } from "./resource-profile-blocks.ts";
-import { isResourcePathWithin, readResourceDirectory } from "./resource-traversal.ts";
+import { readResourceDirectory } from "./resource-traversal.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 
 /**
@@ -128,36 +129,6 @@ function loadTemplateFromFile(filePath: string, sourceInfo: SourceInfo): PromptT
 	}
 }
 
-/**
- * Scan a directory for .md files (non-recursive) and load them as prompt templates.
- */
-function loadTemplatesFromDir(
-	dir: string,
-	getSourceInfo: (filePath: string) => SourceInfo,
-	isPathAllowed?: (path: string) => boolean,
-): PromptTemplate[] {
-	const templates: PromptTemplate[] = [];
-
-	if (!existsSync(dir)) {
-		return templates;
-	}
-
-	for (const entry of readResourceDirectory(dir, { followSymbolicLinks: true })) {
-		if (entry.isFile && entry.name.endsWith(".md")) {
-			// Profile UAC: a denied template file is never read from disk.
-			if (isPathAllowed && !isPathAllowed(entry.path)) {
-				continue;
-			}
-			const template = loadTemplateFromFile(entry.path, getSourceInfo(entry.path));
-			if (template) {
-				templates.push(template);
-			}
-		}
-	}
-
-	return templates;
-}
-
 export interface LoadPromptTemplatesOptions {
 	/** Working directory for project-local templates. */
 	cwd: string;
@@ -189,14 +160,14 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): Prompt
 	const projectPromptsDir = resolve(resolvedCwd, CONFIG_DIR_NAME, "prompts");
 
 	const getSourceInfo = (resolvedPath: string): SourceInfo => {
-		if (isResourcePathWithin(resolvedPath, globalPromptsDir)) {
+		if (pathContains(globalPromptsDir, resolvedPath)) {
 			return createSyntheticSourceInfo(resolvedPath, {
 				source: "local",
 				scope: "user",
 				baseDir: globalPromptsDir,
 			});
 		}
-		if (isResourcePathWithin(resolvedPath, projectPromptsDir)) {
+		if (pathContains(projectPromptsDir, resolvedPath)) {
 			return createSyntheticSourceInfo(resolvedPath, {
 				source: "local",
 				scope: "project",
@@ -205,38 +176,32 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): Prompt
 		}
 		return createSyntheticSourceInfo(resolvedPath, {
 			source: "local",
-			baseDir: statSync(resolvedPath).isDirectory() ? resolvedPath : dirname(resolvedPath),
+			baseDir: dirname(resolvedPath),
 		});
 	};
 
-	if (includeDefaults) {
-		templates.push(...loadTemplatesFromDir(globalPromptsDir, getSourceInfo, options.isPathAllowed));
-		templates.push(...loadTemplatesFromDir(projectPromptsDir, getSourceInfo, options.isPathAllowed));
-	}
-
-	// 3. Load explicit prompt paths
-	for (const rawPath of promptPaths) {
-		const resolvedPath = resolvePath(rawPath, resolvedCwd, { trim: true });
-		if (!existsSync(resolvedPath)) {
-			continue;
+	const addFile = (path: string) => {
+		if (!path.endsWith(".md") || (options.isPathAllowed && !options.isPathAllowed(path))) return;
+		const template = loadTemplateFromFile(path, getSourceInfo(path));
+		if (template) templates.push(template);
+	};
+	const addDirectory = (dir: string) => {
+		for (const entry of readResourceDirectory(dir, { followSymbolicLinks: true })) {
+			if (entry.isFile) addFile(entry.path);
 		}
-
+	};
+	if (includeDefaults) {
+		addDirectory(globalPromptsDir);
+		addDirectory(projectPromptsDir);
+	}
+	for (const rawPath of promptPaths) {
+		const path = resolvePath(rawPath, resolvedCwd, { trim: true });
 		try {
-			const stats = statSync(resolvedPath);
-			if (stats.isDirectory()) {
-				templates.push(...loadTemplatesFromDir(resolvedPath, getSourceInfo, options.isPathAllowed));
-			} else if (stats.isFile() && resolvedPath.endsWith(".md")) {
-				// Profile UAC: a denied template file is never read from disk.
-				if (options.isPathAllowed && !options.isPathAllowed(resolvedPath)) {
-					continue;
-				}
-				const template = loadTemplateFromFile(resolvedPath, getSourceInfo(resolvedPath));
-				if (template) {
-					templates.push(template);
-				}
-			}
+			const stats = statSync(path);
+			if (stats.isDirectory()) addDirectory(path);
+			else if (stats.isFile()) addFile(path);
 		} catch {
-			// Ignore read failures
+			// Explicit paths can disappear during discovery.
 		}
 	}
 
@@ -247,7 +212,7 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): Prompt
  * Expand a prompt template if it matches a template name.
  * Returns the expanded content or the original text if not a template.
  */
-export function expandPromptTemplate(text: string, templates: PromptTemplate[]): string {
+export function expandPromptTemplate(text: string, templates: readonly PromptTemplate[]): string {
 	if (!text.startsWith("/")) return text;
 
 	const match = text.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);

@@ -3,8 +3,7 @@
  * the plain lines that name them. One owner of the wording; the notice itself is delivered by the session as an
  * owner-facing line that no model request carries.
  */
-import { resolveAutoLearnSettings } from "../learning/auto-learn-settings.ts";
-import type { AutoLearnSettings, AutonomySettings } from "../settings/settings-schema.ts";
+import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
 import type {
 	KnowledgeCollectionHandoff,
 	KnowledgeCollectionOutcome,
@@ -82,14 +81,11 @@ export function emitKnowledgeCollection(
 		handoff?: KnowledgeCollectionHandoff;
 		changes?: KnowledgeChangeDigest;
 	},
-	settings: {
-		getAutonomySettings(): { mode: AutonomySettings["mode"] & string };
-		getAutoLearnSettings(): AutoLearnSettings;
-	},
+	settings: AutoLearnSettingsSource,
 	emit: (event: KnowledgeCollectionEvent | KnowledgeAnnouncementEvent) => void,
 ): void {
 	emit({ type: "knowledge_collection", ...terminal.outcome, handoff: terminal.handoff });
-	if (!resolveAutoLearnSettings(settings.getAutonomySettings().mode, settings.getAutoLearnSettings()).announce) return;
+	if (!readAutoLearnPolicy(settings).autoLearn.announce) return;
 	for (const message of announcementLines(terminal.changes ?? EMPTY_CHANGE_DIGEST))
 		emit({ type: "warning", message, severity: "info" });
 }
@@ -128,8 +124,7 @@ export function knowledgeSessionHooks(
 ): { onTerminal: ReturnType<typeof knowledgeTerminalHook>; onIdlePass: () => void; history: KnowledgeHistoryLook } {
 	const announceTaste = (offered: number): void => {
 		if (offered < 1) return;
-		if (!resolveAutoLearnSettings(settings.getAutonomySettings().mode, settings.getAutoLearnSettings()).announce)
-			return;
+		if (!readAutoLearnPolicy(settings).autoLearn.announce) return;
 		emit({ type: "warning", message: tasteProposalNotice(offered), severity: "info" });
 	};
 	return {

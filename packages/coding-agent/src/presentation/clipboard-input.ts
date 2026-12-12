@@ -13,7 +13,7 @@ import type { ImageContent } from "@caupulican/pi-ai";
 import { carryTextRanges, type EditorComponent, pasteIntoEditor, type TUI } from "@caupulican/pi-tui";
 import { interfaceText } from "../core/language/interface-text.ts";
 import type { OwnerWords } from "../core/learning/owner-evidence-ledger.ts";
-import type { SessionImageStore } from "../core/session-image-store.ts";
+import { type SessionImageStore, sessionImageContent } from "../core/session-image-store.ts";
 import { readClipboardText } from "../utils/clipboard.ts";
 import { readClipboardImage } from "../utils/clipboard-image.ts";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize.ts";
@@ -38,6 +38,8 @@ export interface ClipboardQueueHost extends ClipboardQueueState {
 }
 
 export interface ClipboardInputHost extends ClipboardQueueHost {
+	/** The originating session and input still own this paste. */
+	isCurrent(): boolean;
 	readonly editor: Pick<EditorComponent, "handleInput" | "insertTextAtCursor" | "pasteText">;
 	readonly ui: Pick<TUI, "requestRender" | "pasteText">;
 	readonly autoResizeImages: boolean;
@@ -84,8 +86,10 @@ export function bindClipboardQueue<TControls extends object>(
 export async function handleClipboardImagePaste(host: ClipboardInputHost): Promise<void> {
 	try {
 		const image = await readClipboardImage();
+		if (!host.isCurrent()) return;
 		if (!image) {
 			const text = await readClipboardText();
+			if (!host.isCurrent()) return;
 			if (text) {
 				if (typeof host.ui.pasteText !== "function" || !host.ui.pasteText(text)) {
 					pasteIntoEditor(host.editor, text);
@@ -104,6 +108,7 @@ export async function handleClipboardImagePaste(host: ClipboardInputHost): Promi
 		let dimensionNote: string | undefined;
 		if (host.autoResizeImages) {
 			const resized = await resizeImage(bytes, mimeType);
+			if (!host.isCurrent()) return;
 			if (!resized) {
 				host.showWarning(interfaceText().labels.paste.notResizable);
 				return;
@@ -122,14 +127,7 @@ export async function handleClipboardImagePaste(host: ClipboardInputHost): Promi
 		}
 		const label = storedSequence === undefined ? nextClipboardImageLabel(host) : `[Image #${storedSequence}]`;
 		if (storedSequence !== undefined) host.clipboardImageCounter = storedSequence;
-		host.pendingClipboardImages.push({
-			label,
-			content: {
-				type: "image",
-				data: Buffer.from(bytes).toString("base64"),
-				mimeType,
-			},
-		});
+		host.pendingClipboardImages.push({ label, content: sessionImageContent({ bytes, mimeType }) });
 
 		host.editor.insertTextAtCursor?.(`${label}${dimensionNote ? ` ${dimensionNote}` : ""} `);
 		const sizeKiB = Math.max(1, Math.ceil(bytes.byteLength / 1024));
@@ -138,6 +136,7 @@ export async function handleClipboardImagePaste(host: ClipboardInputHost): Promi
 		);
 		host.ui.requestRender();
 	} catch (error: unknown) {
+		if (!host.isCurrent()) return;
 		const message = error instanceof Error ? error.message : String(error);
 		host.showWarning(interfaceText().labels.paste.failed(message));
 	}

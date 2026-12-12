@@ -3,6 +3,7 @@
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { claimThenEffect } from "../../kernel/outbox.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { channelsDir } from "../agent-paths.ts";
 import type { SendUserMessageOptions } from "../extensions/types.ts";
 import {
@@ -218,22 +219,13 @@ import { sendReplyParts } from "./reply-parts.ts";
 
 /** Pending drafts per channel; past it the channel delivers nothing new until the owner sends or dismisses some. */
 const MAX_PENDING_DRAFTS = 32;
-const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** Sessions of this process serving channels: a channel one of them gives up is offered to the others at once. */
 const startedSessions = new Set<SessionChannels>();
 
 /** What the delivery pass found in the journal for this session. */
-type DeliveryPick =
-	| { readonly kind: "not_holder" | "busy" | "idle" }
-	/** `worded`: the cap in each catalogue's words (a third party's bounds, the owner pool's), `cap` its English. */
-	| { readonly kind: "capped"; readonly cap: string; readonly worded: Worded }
-	| {
-			readonly kind: "deliver";
-			readonly batch: readonly ChannelPendingMessage[];
-			readonly batchId: string;
-			readonly owner: boolean;
-	  };
+type DeliveryPick = ReturnType<typeof pickWaitingChannelBatch> | { readonly kind: "not_holder" };
+
 /** An owner turn this session offered or runs: its `live` closure, its spend observer, whether it was stopped. */
 interface OwnerRun extends OwnerMoveRun {
 	readonly ownerSessionId?: string;
@@ -374,6 +366,7 @@ export class SessionChannels {
 			const state = this.runtimes.get(name)?.state;
 			return state === "armed" || state === "capped" ? checkJournalCustody(name, expected) : "not_held";
 		};
+		const warn = (message: string) => deps.warn(message);
 		this.ownerPush = new OwnerPush({
 			journal: (name) => this.journal(name),
 			provider: (name) => this.registry.getChannel(name),
@@ -383,17 +376,17 @@ export class SessionChannels {
 			checkJournalCustody,
 			serves: (name, expected) => checkCustody(name, expected) === "held",
 			expectedHolder: (name) => (this.runtimes.get(name)?.holding ? this.expectedHolder(name) : undefined),
-			isProducerLive: (sid, pid, gen) => producerLive(sid, pid, gen),
+			isProducerLive: producerLive,
 			onRetryScheduled: () => this.scheduleWork(),
 			now: () => this.now(),
-			warn: (message) => deps.warn(message),
+			warn,
 			onFault: (name) => this.armFaultWake(name, "notice"),
 		});
 		this.waitingNotices = new OwnerWaitingNotices({
 			push: this.ownerPush,
 			waiting: () => deps.ownerControl?.()?.waiting(),
 			timers: deps.wakeTimers ?? SYSTEM_TIMER_PORT,
-			warn: (message) => deps.warn(message),
+			warn,
 		});
 		this.ownerMoves = new OwnerMeteredMoves({
 			runs: this.ownerRuns,
@@ -402,10 +395,10 @@ export class SessionChannels {
 			sessionId: () => this.sessionId(),
 			started: (ref) => this.deps.ownerDelivery?.holdsForeground(ref) === true,
 			now: () => this.now(),
-			warn: (message) => deps.warn(message),
+			warn,
 		});
 		this.registry = new GatewayRegistry({
-			onDiagnostic: (message) => deps.warn(message),
+			onDiagnostic: warn,
 			admitChannel: (name) => this.admit(name),
 			onChannelStarting: (name) => {
 				const rt = this.started ? this.runtime(name) : undefined;
@@ -446,6 +439,10 @@ export class SessionChannels {
 		return this.deps.getSessionManager().getSessionId();
 	}
 
+	private ownerSessionId(servingSessionId?: string): string {
+		return this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? servingSessionId ?? this.sessionId();
+	}
+
 	private journal(name: string): ChannelJournal {
 		let journal = this.journals.get(name);
 		if (!journal) {
@@ -468,6 +465,8 @@ export class SessionChannels {
 		const resolution = this.deps.getChannelPolicies().get(name);
 		return resolution?.kind === "policy" && resolution.policy.mode === "explicit" ? resolution.policy : undefined;
 	}
+
+	private readonly canHold = (name: string) => Boolean(this.policy(name) && this.registry.getChannel(name));
 
 	/** The channel's policy while it carries owner authority in this session: wired, shipped, platform ids, listed. */
 	private ownerPolicy(name: string): ResolvedChannelPolicy | undefined {
@@ -608,7 +607,7 @@ export class SessionChannels {
 			persistedChannels: this.persistedRecoveryChannels,
 			started: this.started,
 			disposed: this.deps.isDisposed(),
-			eligible: Boolean(this.policy(name) && this.registry.getChannel(name)),
+			eligible: this.canHold(name),
 			hasSibling: Boolean(this.custodySibling(name)),
 			readJournal: () => {
 				const j = this.journal(name);
@@ -768,7 +767,7 @@ export class SessionChannels {
 			});
 		} catch (error) {
 			this.deps.warn(
-				`Channel ${name}: the turns this host accepted could not be settled (${error instanceof Error ? error.message : String(error)}); the next session that serves the channel settles them.`,
+				`Channel ${name}: the turns this host accepted could not be settled (${causeHeadline(error)}); the next session that serves the channel settles them.`,
 			);
 		}
 	}
@@ -827,11 +826,7 @@ export class SessionChannels {
 				return false;
 			}
 		} catch (error) {
-			this.setState(
-				name,
-				"suspended",
-				`its journal is unavailable: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.setState(name, "suspended", `its journal is unavailable: ${causeHeadline(error)}`);
 			this.admitRetryNeeded = true;
 			this.noteWorkFault();
 			this.armWake();
@@ -1000,7 +995,7 @@ export class SessionChannels {
 
 	private refreshChannels(): void {
 		void this.registry.refreshChannels().catch((error: unknown) => {
-			harnessLog.warn("channels", "channel ownership could not be refreshed", { reason: errText(error) });
+			harnessLog.warn("channels", "channel ownership could not be refreshed", { reason: causeHeadline(error) });
 		});
 	}
 
@@ -1133,9 +1128,7 @@ export class SessionChannels {
 			this.toolsOfferRelease = offerRelease;
 		} catch (error) {
 			// Refused while another runtime generation replaces the session's resources: the next settings change retries.
-			this.deps.warn(
-				`The channel release tool could not follow the channel policy yet: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.deps.warn(`The channel release tool could not follow the channel policy yet: ${causeHeadline(error)}`);
 		}
 	}
 
@@ -1165,7 +1158,7 @@ export class SessionChannels {
 		const failedChannels = new Set<string>();
 		let passFailed = false;
 		const sid = this.sessionId();
-		const ownerSid = this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? sid;
+		const ownerSid = this.ownerSessionId(sid);
 		const stopping = () => this.deps.away?.isShuttingDown?.() === true;
 		const recoveryFaultChannels = new Set<string>();
 		const failChannel = (ch: string) => {
@@ -1197,11 +1190,12 @@ export class SessionChannels {
 					// Removed policy mid-turn still routes remaining answers as drafts.
 					const policy = this.policy(name);
 					if (runtime.holding) this.ownerNotice(name, policy);
-					const state = this.journal(name).read().result;
+					const journal = this.journal(name);
+					const state = journal.read().result;
 					const waiting = await this.routeReplies(name, policy, state.batches);
 					await routeLateAnswers(
 						this.latePass(name),
-						this.journal(name).read().result.batches,
+						journal.read().result.batches,
 						(batch, text) =>
 							this.sendOwnerAnswer(
 								name,
@@ -1216,7 +1210,7 @@ export class SessionChannels {
 					if (stopping()) break;
 					if (!runtime.holding || !policy) {
 						if (runtime.holding && !(await this.drainNotices(name, holder))) failedChannels.add(name);
-						const current = this.journal(name).read().result;
+						const current = journal.read().result;
 						if (
 							!waiting &&
 							!hasPendingLateOwnerBatch(current, sid, (b) => this.ownsBatch(b)) &&
@@ -1231,7 +1225,7 @@ export class SessionChannels {
 						await drainTaskControls(
 							this.deps.ownerTasks,
 							state.ownerTaskCommands,
-							this.journal(name),
+							journal,
 							this.deps.getAgentDir(),
 							name,
 							this.now(),
@@ -1267,8 +1261,7 @@ export class SessionChannels {
 						await drainChannelPendingControls({
 							isStopping: stopping,
 							isHolding: () => runtime.holding,
-							peekNext: () =>
-								peekNextDeferredOwnerControl(this.journal(name), holder, ownerSid, this.now(), attempted),
+							peekNext: () => peekNextDeferredOwnerControl(journal, holder, ownerSid, this.now(), attempted),
 							eventDigest: (d) => d.eventDigest,
 							attempted,
 							runControl: (d) => this.runOwnerControl(name, d, provider),
@@ -1281,7 +1274,7 @@ export class SessionChannels {
 						superviseRecoverableOwnerBatches({
 							name,
 							policy,
-							journal: this.journal(name),
+							journal,
 							sessionId: sid,
 							ownsBatch: (batch) => this.ownsBatch(batch),
 							expectedHolder: holder,
@@ -1291,7 +1284,7 @@ export class SessionChannels {
 							isHolding: () => !stopping() && this.holdsJournal(name, holder),
 							ownerLive: (senderDigest) => this.ownerLive(name, senderDigest, policy),
 							canAdmit: (at) =>
-								this.ownerTurnRefusal(name, policy, this.journal(name).read().result, at, true) === undefined,
+								this.ownerTurnRefusal(name, policy, journal.read().result, at, true) === undefined,
 							readNow: () => this.now(),
 							hasRoom: (current, now) => this.ownerTurnRefusal(name, policy, current, now) === undefined,
 							readQuota: () => this.ownerQuota(policy),
@@ -1304,13 +1297,13 @@ export class SessionChannels {
 					if (!failedChannels.has(name)) this.channelRetries.delete(name);
 				} catch (error) {
 					failChannel(name);
-					this.deps.warn(`Channel ${name} delivery failed: ${errText(error)}`);
+					this.deps.warn(`Channel ${name} delivery failed: ${causeHeadline(error)}`);
 				}
 			}
 			this.waitingNotices.touch();
 		} catch (error) {
 			passFailed = true;
-			this.deps.warn(`Channel delivery failed: ${error instanceof Error ? error.message : String(error)}`);
+			this.deps.warn(`Channel delivery failed: ${causeHeadline(error)}`);
 		} finally {
 			this.routing = false;
 			let scanFailed = false;
@@ -1318,9 +1311,7 @@ export class SessionChannels {
 				const scan = scanUnattemptedActiveControls({
 					runtimes: this.runtimes,
 					failedChannels,
-					isEligible: (n) =>
-						Boolean(this.policy(n) && this.registry.getChannel(n)) &&
-						!isChannelBackedOff(this.channelRetries, n, this.now()),
+					isEligible: (n) => this.canHold(n) && !isChannelBackedOff(this.channelRetries, n, this.now()),
 					journal: (n) => this.journal(n),
 					attemptedControls,
 					expectedHolder: (n) => this.expectedHolder(n),
@@ -1386,7 +1377,7 @@ export class SessionChannels {
 			onFault: (channel, error) =>
 				harnessLog.warn("channels", "a channel journal could not be read for its expiry wake", {
 					channel,
-					reason: errText(error),
+					reason: causeHeadline(error),
 				}),
 		});
 	}
@@ -1452,7 +1443,7 @@ export class SessionChannels {
 		let taskAdmission: TaskAdmission | undefined;
 		const namedId = nameableSenderId(name, event.senderId, senderIds);
 		const sessionId = this.sessionId();
-		const ownerSessionId = this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? sessionId;
+		const ownerSessionId = this.ownerSessionId(sessionId);
 		let pendingControl: ChannelPendingOwnerControl | undefined;
 		const update = journal.update(now, (state) => {
 			if (!matchesHolder(state.holder, expectedHolder)) return "not_holder" as const;
@@ -1583,7 +1574,7 @@ export class SessionChannels {
 			ownerListed: (entry) => entry.verified === true && senderListed(policy.ownerSenders, entry.senderId, provider),
 			thirdPartyCap: () => this.capReason(name, policy, state, now) ?? this.deps.away?.capReason(now),
 			ownerCap: () => this.ownerTurnRefusal(name, policy, state, now),
-			ownerSessionId: this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? sessionId,
+			ownerSessionId: this.ownerSessionId(sessionId),
 			away: Boolean(this.deps.away),
 			awayUnmetered: awayHostUnmetered(this.deps.away),
 		});
@@ -1677,7 +1668,7 @@ export class SessionChannels {
 			}).result;
 		} catch (error) {
 			this.deps.warn(
-				`Channel ${name}: a delivered batch was not recorded (${error instanceof Error ? error.message : String(error)}); it may be delivered again.`,
+				`Channel ${name}: a delivered batch was not recorded (${causeHeadline(error)}); it may be delivered again.`,
 			);
 			return false;
 		}
@@ -1815,7 +1806,7 @@ export class SessionChannels {
 		try {
 			this.deps.ownerDelivery?.abortRun(ref, stop, name);
 		} catch (error) {
-			this.deps.warn(`Channel ${name}: an owner turn could not be aborted (${errText(error)}).`);
+			this.deps.warn(`Channel ${name}: an owner turn could not be aborted (${causeHeadline(error)}).`);
 		}
 	}
 
@@ -1946,7 +1937,7 @@ export class SessionChannels {
 				classifyFailure: channelSendDisposition,
 				release: onFail("pending"),
 				onReleaseFailed: (error) =>
-					this.deps.warn(`Channel ${name}: failed reply draft could not be saved (${errText(error)}).`),
+					this.deps.warn(`Channel ${name}: failed reply draft could not be saved (${causeHeadline(error)}).`),
 				onUnknownOutcome: onFail("sending"),
 				settle: () =>
 					harnessLog.info("channels", "a reply was sent", {
@@ -2180,7 +2171,7 @@ export class SessionChannels {
 							onError: (channel, error) => {
 								harnessLog.warn("channels", "a held draft could not be presented", {
 									channel,
-									reason: errText(error),
+									reason: causeHeadline(error),
 								});
 								this.noteWorkFault();
 								this.armWake();
@@ -2190,9 +2181,7 @@ export class SessionChannels {
 			});
 			this.draftSubscription = { control, unsubscribe };
 		} catch (error) {
-			this.deps.warn(
-				`Channels: held drafts cannot be shown on the owner's chat (${error instanceof Error ? error.message : String(error)}).`,
-			);
+			this.deps.warn(`Channels: held drafts cannot be shown on the owner's chat (${causeHeadline(error)}).`);
 		}
 	}
 
@@ -2207,7 +2196,7 @@ export class SessionChannels {
 			warn: this.deps.warn,
 			currentSessionId: this.sessionId(),
 			currentHolder: (ch) => this.expectedHolder(ch),
-			canHold: (ch) => this.policy(ch) !== undefined && this.registry.getChannel(ch) !== undefined,
+			canHold: this.canHold,
 			onFailedChannel,
 			onRetryScheduled: () => this.wakeOtherControlSessions(activeWork),
 			onUnauthorizedApplied: () => this.wakeOtherControlSessions(),
@@ -2235,16 +2224,19 @@ export class SessionChannels {
 		if (this.deps.away?.isShuttingDown?.()) return true;
 		if (!this.adoptChannelRecovery(name)) return false;
 		const { event, eventDigest, senderDigest, control } = pending;
-		const currentOwnerSid = this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? this.sessionId();
+		const currentOwnerSid = this.ownerSessionId();
 		const journal = this.journal(name);
 		const expectedHolder = this.expectedHolder(name);
+		const fault = (message: string, error: unknown) => {
+			this.deps.warn(`Channel ${name}: ${message} (${causeHeadline(error)}).`);
+			this.armFaultWake(name);
+			return false;
+		};
 		let current: ChannelPendingOwnerControl | undefined;
 		try {
 			current = readHeldPendingOwnerControl(journal, expectedHolder, currentOwnerSid, eventDigest, this.now());
 		} catch (error) {
-			this.deps.warn(`Channel ${name}: deferred owner control could not be read (${errText(error)}).`);
-			this.armFaultWake(name);
-			return false;
+			return fault("deferred owner control could not be read", error);
 		}
 		if (!current) return true;
 		const policy = this.started ? this.policy(name) : undefined;
@@ -2264,9 +2256,7 @@ export class SessionChannels {
 		try {
 			if (!isOwnerAuthorized(policy)) return true;
 		} catch (error) {
-			this.deps.warn(`Channel ${name}: deferred owner control custody could not be checked (${errText(error)}).`);
-			this.armFaultWake(name);
-			return false;
+			return fault("deferred owner control custody could not be checked", error);
 		}
 		const controlKey = `${name}:${eventDigest}`;
 		if (hasControlRecoveryFor(this.pendingControlRollbacks, this.pendingDecisionReplies, name, eventDigest))
@@ -2397,22 +2387,22 @@ export class SessionChannels {
 				isStillHeld: () =>
 					!this.deps.away?.isShuttingDown?.() &&
 					this.holdsJournal(name, expectedHolder) &&
-					(this.deps.getOwnerSessionManager?.()?.getSessionId?.() ?? this.sessionId()) === currentOwnerSid &&
+					this.ownerSessionId() === currentOwnerSid &&
 					isOwnerAuthorized(),
 				isShuttingDown,
 				recordAndDeliver,
 				onReplyWriteFailed: (reply, error) => {
 					if (error !== undefined)
-						this.deps.warn(`Channel ${name}: deferred control reply could not be saved (${errText(error)}).`);
+						this.deps.warn(
+							`Channel ${name}: deferred control reply could not be saved (${causeHeadline(error)}).`,
+						);
 					this.parkRecovery(undefined, reply);
 				},
 				onReleaseLock: () => this.runningControls.delete(controlKey),
 			}));
 			return deliveryOk;
 		} catch (error) {
-			this.deps.warn(`Channel ${name}: an owner control word was not carried out (${errText(error)}).`);
-			this.armFaultWake(name);
-			return false;
+			return fault("an owner control word was not carried out", error);
 		} finally {
 			if (!keepLocked) this.runningControls.delete(controlKey);
 		}

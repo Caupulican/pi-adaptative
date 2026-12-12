@@ -4,7 +4,11 @@
  */
 export function awaitPreflight<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 	signal?.throwIfAborted();
-	const pending = operation();
+	return awaitWithSignal(operation(), signal);
+}
+
+/** Cancel only this wait. Observe the started work even if the signal is already aborted. */
+export function awaitWithSignal<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return pending;
 	return new Promise<T>((resolve, reject) => {
 		const onAbort = () => {

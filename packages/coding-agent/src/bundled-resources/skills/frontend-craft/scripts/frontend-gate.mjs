@@ -199,14 +199,13 @@ function parseDesignRules(designPath) {
 		const line = rawLine.trim();
 		if (!line || line.startsWith("#")) continue;
 
-		if (line.startsWith("ban:")) {
-			const pattern = line.slice(4).trim();
-			if (pattern) rules.bans.push(pattern);
-		} else if (line.startsWith("ban-text:")) {
-			const phrase = line.slice(9).trim();
-			if (phrase) rules.banTexts.push(phrase);
-		} else if (line.startsWith("verb:")) {
-			const spec = line.slice(5).trim();
+		const separator = line.indexOf(":");
+		if (separator < 0) continue;
+		const directive = line.slice(0, separator);
+		const spec = line.slice(separator + 1).trim();
+		if (directive === "ban" || directive === "ban-text") {
+			if (spec) (directive === "ban" ? rules.bans : rules.banTexts).push(spec);
+		} else if (directive === "verb") {
 			const [canonicalPart, forbiddenPart] = spec.split("!=");
 			const canonical = canonicalPart?.trim();
 			const forbidden = (forbiddenPart ?? "")
@@ -216,13 +215,13 @@ function parseDesignRules(designPath) {
 			if (canonical && forbidden.length > 0) {
 				rules.verbs.push({ canonical, forbidden });
 			}
-		} else if (line.startsWith("freq:")) {
-			const match = /^freq:\s*(.+?)\s*<=\s*(\d+)\s*$/i.exec(line);
+		} else if (directive === "freq") {
+			const match = /^(.+?)\s*<=\s*(\d+)$/.exec(spec);
 			if (match) {
 				rules.freqs.push({ token: match[1].trim(), max: Number(match[2]) });
 			}
-		} else if (line.startsWith("ignore:")) {
-			for (const code of line.slice(7).split(",")) {
+		} else if (directive === "ignore") {
+			for (const code of spec.split(",")) {
 				const trimmed = code.trim().toUpperCase();
 				if (trimmed) rules.ignores.add(trimmed);
 			}
@@ -494,17 +493,13 @@ function evaluateHtml(filePath, options) {
 
 	// D01-D04: DESIGN.md memory enforcement.
 	const combinedAll = `${html}\n${combinedCss}`;
-	const combinedAllLower = combinedAll.toLowerCase();
-	const visibleLower = visibleText.toLowerCase();
-
-	for (const pattern of options.designRules.bans) {
-		if (combinedAllLower.includes(pattern.toLowerCase())) {
-			add("D01", "error", `Matches DESIGN.md ban rule: "${pattern}".`, pattern);
-		}
-	}
-	for (const phrase of options.designRules.banTexts) {
-		if (visibleLower.includes(phrase.toLowerCase())) {
-			add("D02", "error", `Visible copy matches DESIGN.md ban-text: "${phrase}".`, phrase);
+	for (const [patterns, source, code, message] of [
+		[options.designRules.bans, combinedAll, "D01", "Matches DESIGN.md ban rule"],
+		[options.designRules.banTexts, visibleText, "D02", "Visible copy matches DESIGN.md ban-text"],
+	]) {
+		const lower = source.toLowerCase();
+		for (const pattern of patterns) {
+			if (lower.includes(pattern.toLowerCase())) add(code, "error", `${message}: "${pattern}".`, pattern);
 		}
 	}
 	for (const verbRule of options.designRules.verbs) {

@@ -14,7 +14,9 @@
 
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
-export type FaultableFsWriteFileOptions = { encoding?: "utf-8"; flag?: string; mode?: number } | "utf-8";
+export type FaultableFsWriteFileOptions =
+	| { encoding?: "utf-8"; flag?: string; mode?: number; flush?: boolean }
+	| "utf-8";
 
 /** The mutating fs primitives a durable store's write path issues, kept 1:1 with actual call sites. */
 export interface FaultableFs {

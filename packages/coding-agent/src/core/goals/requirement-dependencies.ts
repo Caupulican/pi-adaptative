@@ -7,9 +7,9 @@ import {
 } from "../delegation/requirement-rollup.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
-import { requirementKey } from "./goal-acceptance.ts";
+import { currentExecutorRefusal } from "./goal-executor-refusal.ts";
 import type { GoalEvent, GoalState, Requirement } from "./goal-state.ts";
-import { currentGoalRequirements } from "./requirement-proof.ts";
+import { currentGoalRequirements, requirementKey } from "./requirement-proof.ts";
 
 type DependencyRequirement = Pick<Requirement, "id" | "status" | "dependencies">;
 
@@ -36,16 +36,19 @@ function legacyRequirementStarts(goal: RequirementDefinitions): ReadonlyMap<stri
 }
 
 /** A wait binding is applicable only to the exact retained requirement definition. */
-export function matchesRequirementBinding(
+export function boundRequirement(
 	goal: GoalState | undefined,
 	binding: { goalId: string; requirementId: string; definitionKey?: string },
-): boolean {
-	if (!goal || goal.goalId !== binding.goalId) return false;
-	const requirement = currentGoalRequirements(goal).find((item) => item.id === binding.requirementId);
-	if (requirement?.status !== "open") return false;
-	return binding.definitionKey !== undefined
-		? binding.definitionKey === requirementKey(requirement)
-		: legacyRequirementStarts(goal).has(requirement.id);
+	current = goal && currentGoalRequirements(goal),
+): Requirement | undefined {
+	if (!goal || goal.goalId !== binding.goalId) return undefined;
+	const requirement = current?.find((item) => item.id === binding.requirementId);
+	if (requirement?.status !== "open") return undefined;
+	const matches =
+		binding.definitionKey !== undefined
+			? binding.definitionKey === requirementKey(requirement)
+			: legacyRequirementStarts(goal).has(requirement.id);
+	return matches ? requirement : undefined;
 }
 
 export function projectGoalRequirementRollup(
@@ -118,58 +121,30 @@ export function unmetRequirementDependencies(
 	});
 }
 
-/** Definitive admission refusal waits for its declared retry, independently of attempt churn. */
-export function currentExecutorRefusal(requirement: Requirement, nowMs: number): Requirement["executorRefusal"] {
-	const refusal = requirement.executorRefusal;
-	return refusal &&
-		refusal.definitionKey === requirementKey(requirement) &&
-		(refusal.attempts >= 3 || Date.parse(refusal.retryAt) > nowMs)
-		? refusal
-		: undefined;
-}
-
-/** Propagates a wait only along dependencies whose current coverage is still missing. */
-export function projectRequirementWaits(
-	requirements: readonly Requirement[],
-	seeds: ReadonlySet<string>,
-	isCovered: (requirementId: string) => boolean = () => false,
-): ReadonlySet<string> {
-	const waiting = new Set(seeds);
-	let priorSize: number;
-	do {
-		priorSize = waiting.size;
-		for (const requirement of requirements) {
-			if (
-				requirement.status === "open" &&
-				unmetRequirementDependencies(requirements, requirement, isCovered).some((id) => waiting.has(id))
-			)
-				waiting.add(requirement.id);
-		}
-	} while (waiting.size !== priorSize);
-	return waiting;
-}
-
 /** One readiness projection for continuation and objective routing, using the same dependency rule as dispatch. */
 export function projectRunnableRequirements(
 	requirements: readonly Requirement[],
 	liveWatchIds: ReadonlySet<string>,
 	isCovered: (requirementId: string) => boolean,
 	nowMs = Date.now(),
-): { runnable: string[]; waitingOnWatch: ReadonlySet<string>; waitingOnExecutor: ReadonlySet<string> } {
-	const open = requirements.filter((requirement) => requirement.status === "open");
-	const unmet = new Map(
-		open.map((requirement) => [requirement.id, unmetRequirementDependencies(requirements, requirement, isCovered)]),
+) {
+	const open = requirements.filter((item) => item.status === "open");
+	const unmet = new Map(open.map((item) => [item.id, unmetRequirementDependencies(requirements, item, isCovered)]));
+	// Both kinds of wait propagate through the same snapshot of unmet dependencies.
+	function propagate(seeds: Iterable<string>) {
+		const waiting = new Set(seeds);
+		let size: number;
+		do {
+			size = waiting.size;
+			for (const [id, dependencies] of unmet) if (dependencies.some((dep) => waiting.has(dep))) waiting.add(id);
+		} while (size !== waiting.size);
+		return waiting;
+	}
+	const refusalWaits = requirements.filter(
+		(item) => item.status !== "satisfied" && currentExecutorRefusal(item, nowMs),
 	);
-	const waitingOnWatch = projectRequirementWaits(requirements, liveWatchIds, isCovered);
-	const waitingOnExecutor = projectRequirementWaits(
-		requirements,
-		new Set(
-			requirements
-				.filter((item) => item.status !== "satisfied" && currentExecutorRefusal(item, nowMs))
-				.map((item) => item.id),
-		),
-		isCovered,
-	);
+	const waitingOnWatch = propagate(liveWatchIds);
+	const waitingOnExecutor = propagate(refusalWaits.map((item) => item.id));
 	return {
 		runnable: open
 			.filter(
@@ -181,5 +156,6 @@ export function projectRunnableRequirements(
 			.map(({ id }) => id),
 		waitingOnWatch,
 		waitingOnExecutor,
+		refusalWaits,
 	};
 }

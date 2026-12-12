@@ -462,6 +462,10 @@ export async function runJourney2ContinuousChatPhase(world: HarnessWorld): Promi
 		};
 		const wLiveOwner = readLease("live ICM owner");
 		expect(wLiveOwner.pid, "the live ICM lease names this process").toBe(world.processTable.self);
+		await withDeadline(trace, "reload the live ICM root", wRoot.session.initializeMemory());
+		expect(readLease("reloaded ICM owner").token, "a memory reload keeps the project's live chat lease").toBe(
+			wLiveOwner.token,
+		);
 		expect(await world.disposeSessionInBody(wSecond.session)).toBeUndefined();
 		expect(await world.disposeSessionInBody(wRoot.session)).toBeUndefined();
 		expect(world.io.existsSync(wStore.leaseFile), "disposing the owner releases runtime.lease.json").toBe(false);

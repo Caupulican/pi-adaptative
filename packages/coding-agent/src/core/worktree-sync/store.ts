@@ -16,7 +16,7 @@
  * (same host, and ESRCH or a reissued pid; never a foreign-host owner or an unclassified probe failure).
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { promises as fsPromises, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
@@ -27,9 +27,10 @@ import {
 	type ProcessOwner,
 } from "../../kernel/reliability/owner-identity.ts";
 import { isPositiveSafePid } from "../../kernel/reliability/process-tree.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { type AtomicFileWriteOptions, withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
 import { appendBoundedJsonLine, type BoundedJsonlLimits } from "../util/bounded-jsonl.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isRecordObject } from "../util/value-guards.ts";
 import type {
 	IntegrationLockAcquisition,
 	IntegrationLockOwner,
@@ -94,7 +95,7 @@ export function repoSlug(repoTopLevel: string, gitCommonDir: string): string {
 	} catch {
 		// Unresolvable (already-deleted repo during teardown): hash the raw path deterministically.
 	}
-	const hash = createHash("sha256").update(canonical).digest("hex").slice(0, 8);
+	const hash = sha256Hex(canonical).slice(0, 8);
 	const base = basename(repoTopLevel)
 		.toLowerCase()
 		.replace(/[^a-z0-9-]+/g, "-")
@@ -141,25 +142,24 @@ export async function writeEpoch(
 
 export async function readLandingTransaction(paths: SyncStorePaths): Promise<LandingTransaction | undefined> {
 	const value = await readJsonFile<unknown>(paths.landingTransactionFile);
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-	const record = value as Record<string, unknown>;
+	if (!isRecordObject(value)) return undefined;
 	if (
-		typeof record.laneKey !== "string" ||
-		typeof record.priorMainSha !== "string" ||
-		typeof record.testedTipSha !== "string" ||
-		!Array.isArray(record.changedPaths) ||
-		!record.changedPaths.every((path) => typeof path === "string") ||
-		typeof record.changedPathsTruncated !== "boolean" ||
-		typeof record.lockToken !== "string" ||
-		(record.gate !== "passed" && record.gate !== "off") ||
-		(record.stage !== "ready_to_merge" &&
-			record.stage !== "main_moved" &&
-			record.stage !== "epoch_written" &&
-			record.stage !== "audit_logged")
+		typeof value.laneKey !== "string" ||
+		typeof value.priorMainSha !== "string" ||
+		typeof value.testedTipSha !== "string" ||
+		!Array.isArray(value.changedPaths) ||
+		!value.changedPaths.every((path) => typeof path === "string") ||
+		typeof value.changedPathsTruncated !== "boolean" ||
+		typeof value.lockToken !== "string" ||
+		(value.gate !== "passed" && value.gate !== "off") ||
+		(value.stage !== "ready_to_merge" &&
+			value.stage !== "main_moved" &&
+			value.stage !== "epoch_written" &&
+			value.stage !== "audit_logged")
 	) {
 		return undefined;
 	}
-	return record as unknown as LandingTransaction;
+	return value as unknown as LandingTransaction;
 }
 
 export async function writeLandingTransaction(

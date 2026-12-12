@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
 	type Api,
 	AssistantMessageEventStream,
@@ -10,7 +10,7 @@ import {
 	type Model,
 } from "@caupulican/pi-ai";
 import { observeHistoryWork, providerMessagePrefix } from "@caupulican/pi-ai/history-work";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ContextPipeline } from "../src/core/context-pipeline.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
@@ -44,6 +44,7 @@ function fixturePipeline(
 	sessionManager: SessionManager,
 	settings: SettingsManager,
 	getTurnIndex: () => number,
+	getModel = () => model,
 ) {
 	const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
 	return new ContextPipeline({
@@ -51,7 +52,7 @@ function fixturePipeline(
 		getSessionManager: () => sessionManager,
 		getSettingsManager: () => settings,
 		getModelRegistry: () => registry,
-		getModel: () => model,
+		getModel,
 		getAgentDir: () => directory,
 		getCwd: () => directory,
 		getActiveToolNames: () => [],
@@ -63,6 +64,114 @@ function fixturePipeline(
 		},
 	});
 }
+
+it("keeps storage previews unleased and resolves inherited readers from one lineage snapshot", () => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-context-storage-"));
+	const session = SessionManager.inMemory(ownerSessionStorageRoots(directory), directory);
+	const pipeline = fixturePipeline(directory, session, SettingsManager.inMemory({}), () => 1);
+	try {
+		const previous = pipeline.contextGcStorageDir();
+		session.newSession();
+		const current = pipeline.contextGcStorageDir();
+		expect(current).not.toBe(previous);
+		const lineage = vi
+			.spyOn(session, "getSessionLineageIds")
+			.mockReturnValue([session.getSessionId(), "missing-parent"]);
+		const store = pipeline.getToolArtifactStore();
+		expect(store.has("ab")).toBe(false);
+		expect(store.has("cd")).toBe(false);
+		expect(lineage).toHaveBeenCalledTimes(1);
+		expect(existsSync(dirname(current))).toBe(false);
+		const { ref } = store.write({ kind: "tool_output", content: "local", createdAtTurn: 1, reproducible: false });
+		expect(pipeline.contextGcStorageDir()).toBe(current);
+		expect(existsSync(join(dirname(current), "artifacts", `${ref.id}.payload`))).toBe(true);
+		expect(existsSync(dirname(previous))).toBe(false);
+	} finally {
+		pipeline.releaseContextStorageOnDispose();
+		rmSync(directory, { recursive: true, force: true });
+	}
+	expect(() => pipeline.contextGcStorageDir()).toThrow("storage has been released");
+});
+
+it("clears a missing curator refusal when the owner disables curation before compaction", () => {
+	const session = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+	const settings = SettingsManager.inMemory({ contextPolicy: { curation: { enabled: true } } });
+	const pipeline = fixturePipeline(process.cwd(), session, settings, () => 1);
+	expect(pipeline.resolveCurationModelIfFit()).toBeUndefined();
+	expect(pipeline.getContextCurationStatus().lastSkipReason).toBe("curation_model_unset");
+	settings.setContextCurationSettings({ enabled: false });
+	expect(pipeline.buildCompactionPreDigest(() => {})).toBeUndefined();
+	expect(pipeline.getContextCurationStatus().lastSkipReason).toBeUndefined();
+});
+
+it("skips inactive policy inputs while accepting the raw view over an earlier preview", () => {
+	const session = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+	const settings = SettingsManager.inMemory();
+	const pipeline = fixturePipeline(process.cwd(), session, settings, () => 7);
+	const curation = vi.spyOn(settings, "getContextCurationSettings");
+	const enforcement = vi.spyOn(settings, "getContextPromptEnforcementSettings");
+	const canRetrieve = vi.fn(() => true);
+	const messages = [{ role: "user" as const, content: "Hi", timestamp: 1 }];
+	const request = () =>
+		pipeline.runPromptEnforcement(messages, { turnIndex: 7, items: [] }, undefined, {
+			sourceMessages: messages,
+			frozenBelow: 0,
+			gcReport: pipeline.getContextGcReport(),
+			canRetrieve,
+		});
+	expect(request().messages).toBe(messages);
+	expect(curation).not.toHaveBeenCalled();
+	expect(canRetrieve).not.toHaveBeenCalled();
+	enforcement.mockReturnValueOnce({ enabled: true, preserveRecentMessages: 1, minChars: 1 });
+	const preview = request();
+	const disabled = request();
+	expect(curation).toHaveBeenCalledTimes(1);
+	expect(canRetrieve).toHaveBeenCalledTimes(1);
+	expect(disabled.report).toEqual({ turnIndex: 7, items: [] });
+	expect(pipeline.getPromptEnforcementReport()).toBe(disabled.report);
+	expect(preview.isCurrent()).toBe(true);
+	disabled.acceptProviderHistory!();
+	expect(preview.isCurrent()).toBe(false);
+});
+
+it("passes the worker frame and model to GC and keeps failures out of foreground reports", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "pi-worker-frame-"));
+	const session = SessionManager.inMemory(ownerSessionStorageRoots(directory), directory);
+	const settings = SettingsManager.inMemory({
+		contextGc: { enabled: true },
+		contextPolicy: { enforcement: { enabled: true } },
+	});
+	const foregroundModel = vi.fn(() => model);
+	const pipeline = fixturePipeline(directory, session, settings, () => 1, foregroundModel);
+	try {
+		const foreground = pipeline.applyContextGc([], true, 0).report;
+		const worker = { ...model, id: "worker" };
+		const wire = { messages: [{ role: "user", content: "Carried frame", timestamp: 1 }], frameReused: true } as const;
+		const gc = vi.spyOn(pipeline, "applyContextGc");
+		vi.spyOn(settings, "getContextGcSettings").mockImplementationOnce(() => {
+			throw new Error("worker GC unavailable");
+		});
+		const plan = await pipeline.planWorkerRequest(
+			{
+				agentId: "a",
+				model: worker,
+				compactionTriggerTokens: 1000,
+				messages: [],
+				sentPrefixCount: 0,
+				toolNames: [],
+				wire,
+			},
+			() => [],
+		);
+		plan.commit?.();
+		expect(gc).toHaveBeenCalledWith([], false, 0, expect.objectContaining({ model: worker }), wire);
+		expect(foregroundModel).not.toHaveBeenCalled();
+		expect(pipeline.getContextGcReport()).toBe(foreground);
+	} finally {
+		pipeline.releaseContextStorageOnDispose();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
 
 it("keeps overlapping worker plans scoped and publishes a preview only after a successful response", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "pi-worker-preview-"));

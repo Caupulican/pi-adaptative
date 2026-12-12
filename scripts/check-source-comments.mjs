@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
-import { parse } from "@babel/parser";
+import { join, resolve } from "node:path";
+import { isScriptSource, parseSource } from "./lib/source-parser.mjs";
 import { repoRelative } from "./lib/ratchet-files.mjs";
 
-const root = resolve(import.meta.dirname, "..");
+import { repoRoot as root } from "./lib/cli-flags.mjs";
+
 const baseline = JSON.parse(readFileSync(join(root, "scripts/source-comment-ratchet.json"), "utf8"));
 const [mode = "--check", ...requested] = process.argv.slice(2);
 if (!["--inventory", "--list", "--check"].includes(mode) || (mode === "--check" && requested.length)) {
@@ -18,7 +19,7 @@ function ownedSources() {
 		maxBuffer: 32 * 1024 * 1024,
 	}).split("\0");
 	return paths.filter((file) => {
-		if (!/\.(?:[cm]?[jt]s|[jt]sx)$/.test(file)) return false;
+		if (!isScriptSource(file)) return false;
 		if (/(?:^|\/)(?:vendor|dist|node_modules)\/|\.(?:generated|min)\./.test(file)) return false;
 		const path = join(root, file);
 		return existsSync(path) && lstatSync(path).isFile();
@@ -35,19 +36,6 @@ function selectedFiles(paths, scopes) {
 		for (const file of matches) selected.add(file);
 	}
 	return [...selected].sort();
-}
-
-function parseComments(file, source) {
-	const extension = extname(file);
-	const plugins = [];
-	if ([".ts", ".tsx", ".mts", ".cts"].includes(extension)) plugins.push(["typescript", { dts: /\.d\.[cm]?ts$/.test(file) }]);
-	if (/\.[jt]sx$/.test(extension)) plugins.push("jsx");
-	return parse(source, {
-		sourceFilename: file,
-		sourceType: "unambiguous",
-		attachComment: false,
-		plugins,
-	}).comments;
 }
 
 function countLines(source, comments) {
@@ -81,7 +69,7 @@ if (mode === "--check") {
 for (const file of files) {
 	try {
 		const source = readFileSync(join(root, file), "utf8");
-		const comments = parseComments(file, source);
+		const comments = parseSource(file, source).comments;
 		const retained = [...(baseline.retained[file] ?? [])];
 		for (const comment of comments) {
 			const raw = source.slice(comment.start, comment.end).replace(/\r\n?/g, "\n");

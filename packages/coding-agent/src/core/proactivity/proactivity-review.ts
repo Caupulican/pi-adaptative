@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
 import { Type } from "typebox";
 import type { AgentTool } from "../../kernel/index.ts";
 import { parentInputOf } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { SEMANTIC_USAGE_CUSTOM_TYPE } from "../cost/usage-records.ts";
 import { isOwnerSpokenInputId } from "../owner-input-ledger.ts";
 import { messageContentText } from "../util/message-content-text.ts";
@@ -171,10 +171,7 @@ export function normalizeNoteText(value: string, maxChars: number): string {
 }
 
 export function noteDigest(note: Pick<ProactiveNote, "text">): string {
-	return createHash("sha256")
-		.update(normalizeNoteText(note.text, MAX_NOTE_TEXT_CHARS).toLowerCase())
-		.digest("hex")
-		.slice(0, 16);
+	return sha256Hex(normalizeNoteText(note.text, MAX_NOTE_TEXT_CHARS).toLowerCase()).slice(0, 16);
 }
 
 /** The notes a review may deliver: well-formed, not repeats of an earlier note or of each other, within the limit. */

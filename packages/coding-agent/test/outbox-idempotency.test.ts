@@ -61,8 +61,11 @@ import { OUTWARD_DRAFT_CUSTOM_TYPE, outwardOperationsDigest } from "../src/core/
 import { AgentSessionEvents } from "../src/core/agent-session-events.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import {
+	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
+	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
 	deliveredBackgroundToolCompletionIdentities,
 	deliveredBackgroundWorkerAttemptIds,
+	loadBackgroundToolTaskRecordsNewestFirst,
 } from "../src/core/background-tool-task-idempotency.ts";
 import { AwayChannelHosts } from "../src/core/channels/away-channel-host.ts";
 import { batchTranscriptMatches, readBatchOutcome } from "../src/core/channels/batch-outcome.ts";
@@ -91,6 +94,7 @@ import { resolveChannelPolicies } from "../src/core/channels/channel-policy.ts";
 import {
 	ChannelAuthorizationError,
 	ChannelSendError,
+	ConnectionReport,
 	channelSendDisposition,
 	isChannelSendPermanentUnsent,
 	isChannelSendUnsent,
@@ -177,7 +181,11 @@ import { createOwnerInputPublicationObserver } from "../src/core/owner-input-pub
 import { PendingInputQueueController } from "../src/core/pending-input-queue-controller.ts";
 import { openProviderAdmission, withProviderAdmission } from "../src/core/provider-admission/gate.ts";
 import { createProviderLaneScope, runInProviderLaneScope } from "../src/core/provider-admission/lane-context.ts";
-import { readQueuedInputRecord } from "../src/core/queued-input-record.ts";
+import {
+	queuedRecordHoldsOriginRef,
+	readQueuedInputRecord,
+	readQueuedInputRecordKey,
+} from "../src/core/queued-input-record.ts";
 import { SystemOneUsageRefusal } from "../src/core/review/system-one-review-port.ts";
 import { RuntimeGenerationAdmission } from "../src/core/runtime-generation-admission.ts";
 import { buildSessionStreamFn, markGuardedProviderHandoffStream } from "../src/core/session-stream-chain.ts";
@@ -262,6 +270,36 @@ describe("outbox state machine and capability enforcement", () => {
 		expect(() => assertOutboxClaim({ claim: "forged" } as unknown as OutboxClaim<string>)).toThrow();
 	});
 
+	it("retries a failed credential reload until recovery and cancels pending reads on stop", async () => {
+		vi.useFakeTimers();
+		try {
+			const abort = new AbortController();
+			const report = vi.fn();
+			const readSecrets = vi.fn().mockImplementationOnce(() => {
+				throw new Error("missing file");
+			});
+			const reports = new ConnectionReport({ report, timers: SYSTEM_TIMER_PORT, signal: abort.signal, readSecrets });
+			const resumed = reports.reloadSecrets("rejected");
+			expect(readSecrets).not.toHaveBeenCalled();
+			await vi.runAllTimersAsync();
+			await resumed;
+			expect(readSecrets).toHaveBeenCalledTimes(2);
+			reports.connected();
+			expect(report.mock.calls.map(([status]) => status)).toEqual([
+				{ state: "suspended", reason: "rejected" },
+				{ state: "suspended", reason: "missing file" },
+				{ state: "connected" },
+			]);
+			const stopped = reports.reloadSecrets("rejected");
+			abort.abort();
+			await stopped;
+			expect(vi.getTimerCount()).toBe(0);
+			expect(readSecrets).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("classifies sendPaced 4xx refusals as unsent and unreachable/5xx/unreadable 2xx as unknown", async () => {
 		const pacer = new SendPacer(SYSTEM_TIMER_PORT, 0);
 		const controller = new AbortController();
@@ -327,79 +365,46 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		expect(forkIndex.skippedInputs().has("del-parent-1")).toBe(true);
 	});
 
-	it("ignores inherited queued_input records in forked sessions (including legacy v1 without sessionId)", () => {
-		const restored = readQueuedInputRecord(
+	it("uses the same branch ownership for queued input replay, raw baselines and channel deduplication", () => {
+		const origin = { channel: "chat", sender: "owner", verified: true, ref: "chat/1" };
+		const inputs = [{ id: "in-1", kind: "followUp", text: "parent queued msg", origin }];
+		const legacy = { version: 1, inputs };
+		const stamped = { version: 1, sessionId: "parent", inputs };
+		const reader = (data: unknown) => ({
+			getSessionId: () => "fork",
+			getBranch: () => [],
+			getLatestCustomEntryOnBranch: (type: string): CustomEntry | undefined =>
+				type === QUEUED_INPUT_CUSTOM_TYPE
+					? {
+							type: "custom",
+							id: "qi-1",
+							parentId: null,
+							timestamp: "2026-12-03T00:00:00.000Z",
+							customType: type,
+							data,
+						}
+					: undefined,
+		});
+		for (const manager of [
+			reader(stamped),
+			{ ...reader(legacy), getSessionLineageIds: () => ["fork", "parent"] },
 			{
-				getSessionId: () => "sess-fork",
-				getBranch: () => [],
-				getLatestCustomEntryOnBranch: (customType) =>
-					customType === QUEUED_INPUT_CUSTOM_TYPE
-						? {
-								type: "custom",
-								id: "qi-1",
-								parentId: null,
-								timestamp: "2026-12-03T00:00:00.000Z",
-								customType: QUEUED_INPUT_CUSTOM_TYPE,
-								data: {
-									version: 1,
-									sessionId: "sess-parent",
-									inputs: [{ id: "in-1", kind: "followUp", text: "parent queued msg" }],
-								},
-							}
-						: undefined,
-			},
-			undefined,
-		);
-		expect(restored).toBeUndefined();
-
-		const legacyRestored = readQueuedInputRecord(
-			{
-				getSessionId: () => "sess-fork",
-				getSessionLineageIds: () => ["sess-fork", "sess-parent"],
-				getBranch: () => [],
-				getLatestCustomEntryOnBranch: (customType) =>
-					customType === QUEUED_INPUT_CUSTOM_TYPE
-						? {
-								type: "custom",
-								id: "qi-legacy",
-								parentId: null,
-								timestamp: "2026-12-03T00:00:00.000Z",
-								customType: QUEUED_INPUT_CUSTOM_TYPE,
-								data: {
-									version: 1,
-									inputs: [{ id: "in-legacy", kind: "followUp", text: "legacy parent msg" }],
-								},
-							}
-						: undefined,
-			},
-			undefined,
-		);
-		expect(legacyRestored).toBeUndefined();
-
-		const headerForkRestored = readQueuedInputRecord(
-			{
-				getSessionId: () => "sess-fork",
+				...reader(legacy),
 				getHeader: () => ({ parentSession: "/moved/parent.jsonl" }) as never,
-				getSessionLineageIds: () => ["sess-fork"],
-				getBranch: () => [],
-				getLatestCustomEntryOnBranch: (customType) =>
-					customType === QUEUED_INPUT_CUSTOM_TYPE
-						? {
-								type: "custom",
-								id: "qi-header-fork",
-								parentId: null,
-								timestamp: "2026-12-03T00:00:00.000Z",
-								customType: QUEUED_INPUT_CUSTOM_TYPE,
-								data: {
-									version: 1,
-									inputs: [{ id: "in-legacy-2", kind: "followUp", text: "orphaned parent msg" }],
-								},
-							}
-						: undefined,
+				getSessionLineageIds: () => ["fork"],
 			},
-			undefined,
-		);
-		expect(headerForkRestored).toBeUndefined();
+		]) {
+			expect(readQueuedInputRecord(manager, undefined)).toBeUndefined();
+			expect(readQueuedInputRecordKey(manager)).toBeUndefined();
+			expect(queuedRecordHoldsOriginRef(manager, origin.ref)).toBe(false);
+		}
+		const current = { ...reader(stamped), getSessionId: () => "parent" };
+		expect(readQueuedInputRecord(current, undefined)?.inputs).toMatchObject(inputs);
+		expect(readQueuedInputRecordKey(current)).toBe(JSON.stringify(stamped));
+		expect(queuedRecordHoldsOriginRef(current, origin.ref)).toBe(true);
+		const empty = reader({ version: 1, inputs: [] });
+		expect(readQueuedInputRecord(empty, undefined)).toBeUndefined();
+		expect(readQueuedInputRecordKey(empty)).toBe(JSON.stringify({ version: 1, inputs: [] }));
 	});
 
 	it("preserves owner senderDigest without inheriting child offeredUnmetered in reconcileLandedOfferedBatches", () => {
@@ -1800,7 +1805,36 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		});
 	});
 
-	it("collects committed completion identities and avoids duplicate transient vs durable coordinator queueing", () => {
+	it("replays one branch snapshot newest first and applies strict receipts to only the matching terminal", () => {
+		const old = { sessionId: "s1", taskId: "tool-task-1", completedAt: "2026-12-03T00:00:01.000Z" };
+		const current = { ...old, completedAt: "2026-12-03T00:00:03.000Z" };
+		const branch: CustomEntry[] = [];
+		const append = (customType: string, data: unknown) =>
+			branch.push({
+				type: "custom",
+				customType,
+				id: String(branch.length),
+				parentId: branch.at(-1)?.id ?? null,
+				timestamp: current.completedAt,
+				data,
+			});
+		append(BACKGROUND_TOOL_TASK_CUSTOM_TYPE, { ...old, output: "first" });
+		append(BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE, { ...old, terminalDelivery: "delivered" });
+		append(BACKGROUND_TOOL_TASK_CUSTOM_TYPE, { ...current, output: "second" });
+		append(BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE, {
+			...current,
+			terminalDelivery: "delivered",
+			unexpected: true,
+		});
+		const getBranch = vi.fn(() => branch);
+		expect(loadBackgroundToolTaskRecordsNewestFirst({ getBranch })).toEqual([
+			{ ...current, output: "second" },
+			{ ...old, output: "first", terminalDelivery: "delivered" },
+		]);
+		expect(getBranch).toHaveBeenCalledOnce();
+	});
+
+	it("collects committed completion identities and avoids duplicate transient vs durable coordinator queueing", async () => {
 		const toolEntry: CustomEntry = {
 			type: "custom",
 			id: "e1",
@@ -1840,14 +1874,23 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			]).has("att-1"),
 		).toBe(true);
 
+		let ready = false;
+		const delivered = Promise.withResolvers<void>();
+		const onActivityChanged = vi.fn();
+		const notify = vi.fn(async () => {});
+		const statusSnapshot = vi.fn();
 		const coordinator = new WorkerNotificationCoordinator({
 			timers: SYSTEM_TIMER_PORT,
-			isReady: () => false,
+			onActivityChanged,
+			isReady: () => ready,
 			getWorkerRecords: () => [],
-			emitStatus: vi.fn(),
-			notify: vi.fn(async () => {}),
+			emitStatus: () => {
+				statusSnapshot(coordinator.hasActivity, coordinator.getOutstandingRecords().length);
+				coordinator.recordTerminal(terminal, "notif-1");
+			},
+			notify,
 			warn: vi.fn(),
-			markDurableDelivered: vi.fn(),
+			markDurableDelivered: () => delivered.resolve(),
 		});
 		const terminal = {
 			laneId: "worker-1",
@@ -1859,6 +1902,21 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		coordinator.recordTerminal(terminal);
 		coordinator.recordTerminal(terminal, "notif-1");
 		expect(coordinator.getOutstandingRecords()).toHaveLength(1);
+		expect(coordinator.hasActivity).toBe(false);
+		ready = true;
+		coordinator.resumePendingDelivery();
+		expect(coordinator.hasActivity).toBe(true);
+		await Promise.resolve();
+		expect(coordinator.hasActivity).toBe(true);
+		onActivityChanged.mockClear();
+		onActivityChanged.mockImplementationOnce(() => {
+			throw new Error("activity listener failed");
+		});
+		await delivered.promise;
+		expect(statusSnapshot).toHaveBeenCalledExactlyOnceWith(true, 1);
+		expect(notify).toHaveBeenCalledOnce();
+		expect(coordinator.hasActivity).toBe(false);
+		expect(onActivityChanged).toHaveBeenCalled();
 		coordinator.dispose();
 	});
 
@@ -2977,6 +3035,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			);
 			expect(ocSession.hasRecoverableBatch("tg", "batch-join-1")).toBe(false);
 			expect(ocSession.hasRecoverableBatch("tg", "batch-apr-1")).toBe(false);
+			expect(ocSession.hasRecoverableBatch("slack", "batch-join-2")).toBe(false);
 			expect(ocSession.hasRecoverableBatch("tg", "batch-join-2")).toBe(true);
 
 			const mkBatch = (id: string) => ({
@@ -3731,7 +3790,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const urLifecycle = new ForegroundLifecycleController({
 				agent: urAgent,
 				sessionManager: urMgr,
-				modelRouter: { commitSessionBuffer: () => new Map(), commitSessionBufferPrefix: () => new Map() },
+				modelRouter: { commitSessionBuffer: () => new Map() },
 				emitWarning: () => {},
 			});
 			urLifecycle.install();
@@ -3821,7 +3880,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const abortUrLifecycle = new ForegroundLifecycleController({
 				agent: abortUrAgent,
 				sessionManager: urMgr,
-				modelRouter: { commitSessionBuffer: () => new Map(), commitSessionBufferPrefix: () => new Map() },
+				modelRouter: { commitSessionBuffer: () => new Map() },
 				emitWarning: () => {},
 			});
 			abortUrLifecycle.install();
@@ -3894,7 +3953,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const localLifecycle = new ForegroundLifecycleController({
 				agent: localAgent,
 				sessionManager: localMgr,
-				modelRouter: { commitSessionBuffer: () => new Map(), commitSessionBufferPrefix: () => new Map() },
+				modelRouter: { commitSessionBuffer: () => new Map() },
 				emitWarning: () => {},
 			});
 			localLifecycle.install();
@@ -4040,7 +4099,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const urAprLifecycle = new ForegroundLifecycleController({
 				agent: urAprAgent,
 				sessionManager: urAprMgr,
-				modelRouter: { commitSessionBuffer: () => new Map(), commitSessionBufferPrefix: () => new Map() },
+				modelRouter: { commitSessionBuffer: () => new Map() },
 				emitWarning: () => {},
 			});
 			urAprLifecycle.install();
@@ -4351,7 +4410,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const lifecycle = new ForegroundLifecycleController({
 				agent,
 				sessionManager: mgr,
-				modelRouter: { commitSessionBuffer: () => new Map(), commitSessionBufferPrefix: () => new Map() },
+				modelRouter: { commitSessionBuffer: () => new Map() },
 				emitWarning: () => {},
 			});
 			lifecycle.install();
@@ -4852,7 +4911,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		const lifecycle = new ForegroundLifecycleController({
 			agent,
 			sessionManager: mgr,
-			modelRouter: { commitSessionBuffer: () => new Map(), commitSessionBufferPrefix: () => new Map() },
+			modelRouter: { commitSessionBuffer: () => new Map() },
 			emitWarning: () => {},
 		});
 		lifecycle.install();
@@ -5236,7 +5295,6 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			captureSessionMessage: () => false,
 			getForegroundRouteSnapshot: () => ({ switched: false }),
 			commitSessionBuffer: () => new Map(),
-			commitSessionBufferPrefix: () => new Map(),
 		};
 		const decisionLedger = options.useRealOrdinaryWork
 			? new DecisionLedgerStore({ databasePath: join(caseDir, "decisions.sqlite") })
@@ -13662,7 +13720,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 		};
 		try {
 			const usage = new BoundedCompletionUsage(delivery, "proactivity", new RequestSpendBudget(1.0), 3);
-			const hooks = usage.submissionHooks("h1-concurrent");
+			const hooks = usage.requestHooks();
 			hooks.requestPreflight({ model: meteredModel, context: { messages: [] }, maxTokens: 512 });
 
 			const ticket1 = usage.begin(meteredModel);
@@ -13698,13 +13756,13 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			expect(() => hooks.requestGuard!(meteredModel, undefined)).toThrow();
 
 			const usageReleased = new BoundedCompletionUsage(delivery, "proactivity", new RequestSpendBudget(1.0), 2);
-			const hooksReleased = usageReleased.submissionHooks("h1-released");
+			const hooksReleased = usageReleased.requestHooks();
 			hooksReleased.requestPreflight({ model: meteredModel, context: { messages: [] }, maxTokens: 512 });
 			usageReleased.release();
 			expect(() => hooksReleased.requestGuard!(meteredModel, undefined)).toThrow();
 
 			const usageOverBudget = new BoundedCompletionUsage(delivery, "proactivity", new RequestSpendBudget(0.01), 2);
-			const hooksBudget = usageOverBudget.submissionHooks("h1-budget");
+			const hooksBudget = usageOverBudget.requestHooks();
 			hooksBudget.requestPreflight({ model: meteredModel, context: { messages: [] }, maxTokens: 512 });
 			const ticketOver = usageOverBudget.begin(meteredModel);
 			ticketOver.complete({

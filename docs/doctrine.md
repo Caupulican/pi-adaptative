@@ -2,7 +2,7 @@
 
 The invariants this harness enforces on itself. Each entry names the rule and why it holds. The test
 suite was removed on 2026-10-04 and is rebuilt by area, so no entry is pinned by a test until a rebuilt
-test is registered in `contracts.json`. A contract test listed there may only change in a commit that
+test is registered in `contracts.json`. A contract test or its registration may only change in a commit that
 also changes this file (`npm run check:contract-doctrine` refuses anything else), so a superseded rule
 is superseded here, in words, before its test moves.
 
@@ -652,6 +652,26 @@ and background handoff. A hook cannot turn an executed failure into a passing wi
 a witness for an opaque result; ordinary content and policy overrides remain available.
 Enforced by: .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-2-orchestration.ts (asserts only that an older or other-directory pass does not clear a newer failure)
 
+**Completion includes receipts in transit.** A failed background check owned or cited by the
+goal can hold completion before the conversation receives it. Replay orders checks by known start,
+including after compaction. A retained row already covered by the checkpoint contributes once.
+Loss of individual failure identities requires a separate acknowledgment of that loss.
+Command failures and semantic findings have separate recovery paths, even with identical IDs.
+A configured controller retained after a live disable still permits reasoned waivers. A waiver
+creates no passing receipt.
+Enforced by: packages/coding-agent/test/goal-verification-composition.test.ts; packages/coding-agent/test/verification-obligations.test.ts; packages/coding-agent/test/retained-verification-findings.test.ts; packages/coding-agent/test/verify-commands.test.ts
+
+**Delivery uses the proven candidate.** Commit proof is local. A no-push binding covers branch and
+tag pushes. A dependent action waits for the preceding receipt, and the branch push names the
+reviewed revision or proven commit. A failed remote step preserves the local receipt and cannot
+trigger a retry of the entire sequence. These checks apply in YOLO.
+Enforced by: packages/coding-agent/src/core/objective-execution/delivery-proof.ts; packages/coding-agent/test/delivery-composition.test.ts
+
+**Paste belongs to the input that initiated it.** Submission, follow-up, session replacement,
+editor replacement, question cancellation and disposal invalidate pending clipboard reads and image resizes. A stale callback
+cannot enqueue data, write an image, insert text or clear a successor's pending submission.
+Enforced by: packages/coding-agent/test/clipboard-paste-lifetime.test.ts
+
 **An unresolved obligation marks the run that produced it and blocks completion; it never
 errors a later answer.** The host preserves the answer of the run whose own check failed and
 marks that run unsuccessful; obligations inherited from earlier runs stay listed with their
@@ -731,6 +751,16 @@ provider: xai", which points at the wrong fix.
 Enforced by: prose only
 
 ## Workers
+
+**Verification covers the behavior the evidence actually describes.** The sealed craft rule asks
+each role to trace the shared decision, handoff and observable result. Admission budgets the
+stable prefix once. A successful join or leader may report coverage from its members. Only a
+single selected result retains its own assurance. An accepted independent review can establish
+assurance for the complete group. Ordering a verifier after a writer gives no review coverage.
+A review of a landed merge reads the combined checkout. The completion account carries the
+cited check’s current authoritative observations in receipt order so the judge can assess a
+workflow claim. Missing proof is visible to the director without creating a permission request.
+Enforced by: packages/coding-agent/src/kernel/sealed-directives.ts; packages/coding-agent/src/core/plan/joins.ts; packages/coding-agent/test/composition-contract.test.ts; packages/coding-agent/test/completion-account-composition.test.ts; packages/coding-agent/test/request-only-context.test.ts; packages/coding-agent/test/review-loop.test.ts
 
 **Workers deny by default; the shell is the one host guarantee.** A worker's other tools come from
 the parent's active tool set; root-only launchers and team tools (`delegate`, `assign`, `plan`,
@@ -1035,7 +1065,9 @@ interrupting the running turn and sending it once the foreground is idle; for a 
 interrupts the attempt, queues the directive on its mailbox and resumes it. Both work from inside the
 running turn and every directive is an operator event. The tool gate never pulls the cancel lever.
 System One never judges a single tool call: the call is recorded with an intent built from its own
-arguments, and relevance and scope are judged once per step in postflight. A preflight route is
+arguments, and relevance and scope are judged once per step in postflight. The objective loop may
+consume a sealed root decision to continue once for the same route, branch, evidence, tool outcomes
+and judgment policy. Uncertain or interrupted judgments grant no reuse. A preflight route is
 recorded and does not skip the turn.
 A hard yes that the user authorized the work enables every edge capability that is still off, and
 the authority slot is the only text the model receives for that change. Relevance is judged only
@@ -1139,14 +1171,19 @@ document under a handoff while the run continues around it. `systemone` is autho
 `semantic.judge`, which read-only grants keep.
 Enforced by: .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-2-background-and-stall.ts (asserts only that an unjudged inconclusive worker item stays unsettled and is not posted to the owner)
 
-**System One catches logic that is duplicated but written differently** (`system-one/code-duplicates.ts`). Token
-clone detection finds copies; it cannot see two functions that do the same job with different names
-and structure. A semantic unit index ranks candidates by IDF-weighted shared calls and normalized-token
-fingerprints, with rarity measured from the index, never listed by hand; identical structure ranks a
-candidate but is not the same job. System One judges every (new unit, candidate) pair of an edit in one
-request and a decisive duplicate is reported in the edit's result, naming the function to reuse.
-`npm run scan:semantic-duplicates` runs the same judgment over every production unit.
-Enforced by: prose only
+**One owner implements a decision or workflow across layers.** The ordinary clone check keeps
+its zero textual threshold. It also parses every owned JS/TS source, including short files,
+and reports matching implementations and ordered operations across files. Renaming a local,
+changing diagnostics or wrapping a call in a different guard should still leave review evidence.
+A shared helper, similar syntax or adapter that delegates to one owner is insufficient proof.
+Check the inputs, authority, order of effects, failure and cancellation behavior before merging
+responsibilities. The offline report names locations and keeps source bodies out of the report.
+
+The optional System One scan compares all pairs within those families and the semantic index’s
+ranked candidates. It uses the same production manifest and parsed bodies. An unresolved, missing
+or oversized judgment prevents semantic clearance. A decisive match identifies work to consolidate.
+The runtime edit reviewer shares the judgment criteria and uses its bounded incremental index.
+Enforced by: scripts/check-production-clones.mjs; scripts/implementation-clones.mjs; scripts/check-production-clones.test.mjs; scripts/semantic-duplicate-scan.mjs; packages/coding-agent/src/core/system-one/code-duplicates.ts; packages/coding-agent/test/jev-calibration-and-evolution.test.ts
 
 **A noul answer is a probability with a direction, never a boolean.** Noul is P(the proposition is
 true). The decision is the pair (direction, band): `required_true` needs the high end,

@@ -8,7 +8,7 @@ import type {
 	SpecialistContextOwnership,
 } from "../orchestration/specialist-context-ownership.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { terminalAttemptStatus } from "../orchestration/task-runtime-state.ts";
+import { isLeasedOrRunningAttemptStatus, terminalAttemptStatus } from "../orchestration/task-runtime-state.ts";
 import { isLocalProcessAlive, isLocalWorkerProcessOwnerProvenDead } from "./worker-process-owner.ts";
 
 export function canControlTransferSource(
@@ -19,7 +19,7 @@ export function canControlTransferSource(
 ): boolean {
 	const prior = source.lease?.ownerId;
 	// Only the process that can signal the running executor may ask it to halt.
-	if (source.status === "running" || source.status === "leased") return prior === localOwner;
+	if (isLeasedOrRunningAttemptStatus(source.status)) return prior === localOwner;
 	if (!prior || prior === localOwner) return true;
 	const { ownership, held, retired } = project();
 	if (retired && source.modelTransfer?.successorStarted && terminalAttemptStatus(source.status)) return true;

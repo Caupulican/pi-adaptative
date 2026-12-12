@@ -11,6 +11,7 @@
  * runs, expansion and discovery go through a read-only view of the stored nodes.
  */
 
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import type { TranscriptHierarchyStatus } from "../context/memory-diagnostics.ts";
 import type { SemanticDecisionEngine } from "../decision/engine.ts";
 import type { TypeSafeUsageReceipt } from "../review/system-one-review-port.ts";
@@ -24,8 +25,6 @@ import {
 	TRANSCRIPT_SUMMARY_CHANGED_IN_FLIGHT,
 	type TranscriptLineageReader,
 	type TranscriptReadUnavailable,
-	truncateUtf8,
-	utf8ByteLength,
 } from "./transcript-memory-contracts.ts";
 import type { TranscriptForgetOutcome, TranscriptMemoryTerminalEvent } from "./transcript-memory-ports.ts";
 import type { TranscriptMemoryStatus } from "./transcript-memory-status.ts";
@@ -183,8 +182,12 @@ const INTERNAL_CAUSE_TRUNCATED = " [truncated]";
 
 /** `cause` within {@link MAX_INTERNAL_CAUSE_BYTES} UTF-8 bytes; a cut cause ends with the truncation marker. */
 function boundInternalCause(cause: string): string {
-	if (utf8ByteLength(cause) <= MAX_INTERNAL_CAUSE_BYTES) return cause;
-	const kept = truncateUtf8(cause, MAX_INTERNAL_CAUSE_BYTES - utf8ByteLength(INTERNAL_CAUSE_TRUNCATED));
+	if (Buffer.byteLength(cause) <= MAX_INTERNAL_CAUSE_BYTES) return cause;
+	const kept = utf8PrefixByBytes(
+		cause,
+		MAX_INTERNAL_CAUSE_BYTES - Buffer.byteLength(INTERNAL_CAUSE_TRUNCATED),
+		"source",
+	);
 	return `${kept}${INTERNAL_CAUSE_TRUNCATED}`;
 }
 

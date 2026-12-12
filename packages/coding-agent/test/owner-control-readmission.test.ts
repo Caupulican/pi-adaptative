@@ -121,7 +121,7 @@ function fixture() {
 			senderDigest: ownerSenderDigest("telegram", "42", provider),
 		});
 	});
-	vi.spyOn(channels.ownerPush, "presentedAt").mockReturnValue(1);
+	const presentedAt = vi.spyOn(channels.ownerPush, "presentedAt").mockReturnValue(1);
 	const queued: VoidFunction[] = [];
 	vi.spyOn(globalThis, "queueMicrotask").mockImplementation((callback) => {
 		queued.push(callback);
@@ -134,6 +134,7 @@ function fixture() {
 		waiting,
 		abortRun,
 		control,
+		presentedAt,
 		shipped,
 		emergency: () => {
 			emergency = true;
@@ -239,4 +240,16 @@ it("still refuses approval during emergency hold while allowing control replies"
 	expect(f.control.approve).not.toHaveBeenCalled();
 	expect(f.send).toHaveBeenCalledOnce();
 	expect(f.send.mock.calls[0]![0].text).toContain("Approve refused");
+});
+
+it.each(["immediate", "durable"])("checks presentation time again before a %s approval", async (mode) => {
+	const f = fixture();
+	const commit = vi.fn<NonNullable<OwnerChannelControl["commitDecision"]>>();
+	if (mode === "durable") f.control.commitDecision = commit;
+	await f.enqueue("approve draft-0123456789abcdef");
+	f.presentedAt.mockReturnValue(101000);
+	await f.drain();
+	expect(f.control.approve).not.toHaveBeenCalled();
+	expect(commit).not.toHaveBeenCalled();
+	expect(f.send.mock.calls[0]![0].text).toContain("was not shown to this chat before your approval");
 });

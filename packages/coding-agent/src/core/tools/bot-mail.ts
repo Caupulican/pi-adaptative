@@ -8,6 +8,7 @@ import { type Static, type TSchema, Type } from "typebox";
 import type { BotMailPort } from "../bots/bot-mail.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { BOT_MAIL_TOOL_NAME } from "./bot-mail-tool-name.ts";
+import { operationJsonResult } from "./operation-result.ts";
 
 const schema = Type.Object(
 	{
@@ -35,7 +36,7 @@ export function createBotMailToolDefinition(
 		parameters: schema,
 		async execute(toolCallId, input: BotMailInput, signal) {
 			if (signal?.aborted) throw signal.reason;
-			let result: unknown;
+			let result: object;
 			if (input.action === "list") {
 				if (input.to !== undefined || input.message !== undefined) throw new Error("List accepts only action.");
 				result = { bots: port.peers() };
@@ -46,7 +47,7 @@ export function createBotMailToolDefinition(
 				if (invocation === undefined) throw new Error("Not sent: the sending bot has no active session.");
 				result = await port.send(input.to.trim(), message, invocation);
 			}
-			return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+			return operationJsonResult(result);
 		},
 	};
 }

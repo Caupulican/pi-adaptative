@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { existsSync, type FSWatcher, mkdirSync, readdirSync, unlinkSync, watch } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { canonicalizeWatchDir } from "../../utils/fs-watch.ts";
 import { stateFile } from "../agent-paths.ts";
 import {
@@ -13,6 +14,7 @@ import {
 import { type AtomicFileLockOptions, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { requireBoundedTrimmedText } from "../util/bounded-value.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import { parseLocalWorkerProcessOwnerId } from "./worker-process-owner.ts";
 
 const SCHEMA_VERSION = 1;
@@ -207,11 +209,7 @@ function canonicalWorkspace(workspace: WorkerWriteReservationWorkspace): Canonic
 }
 
 function reservationFile(agentDir: string, repositoryRoot: string): string {
-	const digest = createHash("sha256")
-		.update("pi-worker-write-reservations-v1")
-		.update("\0")
-		.update(repositoryRoot)
-		.digest("hex");
+	const digest = domainSha256("pi-worker-write-reservations-v1", repositoryRoot);
 	return stateFile(agentDir, "orchestration", "worker-write-reservations", `${digest}.json`);
 }
 
@@ -260,39 +258,38 @@ function localOwnerId(value: unknown): string {
 }
 
 function parseReservation(value: unknown, repositoryRoot: string): PersistedReservation {
-	if (!value || typeof value !== "object" || Array.isArray(value))
-		throw new Error("Worker write reservation entry is invalid.");
-	const entry = value as Record<string, unknown>;
-	const fencingToken = entry.fencingToken;
+	if (!isRecordObject(value)) throw new Error("Worker write reservation entry is invalid.");
+	const fencingToken = value.fencingToken;
 	if (typeof fencingToken !== "number") throw new Error("Worker write reservation fencing token is invalid.");
-	const parsedRepositoryRoot = stringField(entry.repositoryRoot, "repository root", MAX_PATH_CHARS);
+	const parsedRepositoryRoot = stringField(value.repositoryRoot, "repository root", MAX_PATH_CHARS);
 	if (parsedRepositoryRoot !== repositoryRoot)
 		throw new Error("Worker write reservation repository root conflicts with its store.");
-	if (!Array.isArray(entry.writeScopes) || entry.writeScopes.length === 0 || entry.writeScopes.length > MAX_SCOPES) {
+	if (!Array.isArray(value.writeScopes) || value.writeScopes.length === 0 || value.writeScopes.length > MAX_SCOPES) {
 		throw new Error("Worker write reservation scopes are invalid.");
 	}
-	const writeScopes = entry.writeScopes.map((scope) => stringField(scope, "write scope", MAX_PATH_CHARS));
+	const writeScopes = value.writeScopes.map((scope) => stringField(scope, "write scope", MAX_PATH_CHARS));
 	const isolatedWorktreeId =
-		entry.isolatedWorktreeId === undefined
+		value.isolatedWorktreeId === undefined
 			? undefined
-			: stringField(entry.isolatedWorktreeId, "isolated worktree id", MAX_IDENTIFIER_CHARS);
+			: stringField(value.isolatedWorktreeId, "isolated worktree id", MAX_IDENTIFIER_CHARS);
 	return {
-		reservationId: stringField(entry.reservationId, "id", MAX_IDENTIFIER_CHARS),
-		parentSessionId: stringField(entry.parentSessionId, "parent session", MAX_IDENTIFIER_CHARS),
-		ownerId: localOwnerId(entry.ownerId),
-		taskId: stringField(entry.taskId, "task", MAX_IDENTIFIER_CHARS),
-		attemptId: stringField(entry.attemptId, "attempt", MAX_IDENTIFIER_CHARS),
+		reservationId: stringField(value.reservationId, "id", MAX_IDENTIFIER_CHARS),
+		parentSessionId: stringField(value.parentSessionId, "parent session", MAX_IDENTIFIER_CHARS),
+		ownerId: localOwnerId(value.ownerId),
+		taskId: stringField(value.taskId, "task", MAX_IDENTIFIER_CHARS),
+		attemptId: stringField(value.attemptId, "attempt", MAX_IDENTIFIER_CHARS),
 		fencingToken: positiveFencingToken(fencingToken),
 		repositoryRoot: parsedRepositoryRoot,
-		executionRoot: stringField(entry.executionRoot, "execution root", MAX_PATH_CHARS),
-		executionIdentity: stringField(entry.executionIdentity, "execution identity", MAX_PATH_CHARS),
+		executionRoot: stringField(value.executionRoot, "execution root", MAX_PATH_CHARS),
+		executionIdentity: stringField(value.executionIdentity, "execution identity", MAX_PATH_CHARS),
 		...(isolatedWorktreeId ? { isolatedWorktreeId } : {}),
 		writeScopes,
-		createdAt: stringField(entry.createdAt, "created time", MAX_IDENTIFIER_CHARS),
+		createdAt: stringField(value.createdAt, "created time", MAX_IDENTIFIER_CHARS),
 	};
 }
 
-function parseStore(raw: string, repositoryRoot: string): PersistedReservationStore {
+function readStore(filePath: string, expectedRoot?: string): PersistedReservationStore {
+	const raw = readBoundedTextFileSync(filePath, MAX_FILE_BYTES, "Worker write reservation store");
 	if (Buffer.byteLength(raw, "utf-8") > MAX_FILE_BYTES)
 		throw new Error("Worker write reservation store exceeds its byte limit.");
 	let value: unknown;
@@ -301,17 +298,16 @@ function parseStore(raw: string, repositoryRoot: string): PersistedReservationSt
 	} catch {
 		throw new Error("Worker write reservation store is unreadable; refusing concurrent write admission.");
 	}
-	if (!value || typeof value !== "object" || Array.isArray(value))
-		throw new Error("Worker write reservation store is invalid.");
-	const store = value as Record<string, unknown>;
-	if (store.schemaVersion !== SCHEMA_VERSION) throw new Error("Worker write reservation store schema is unsupported.");
-	if (stringField(store.repositoryRoot, "store repository root", MAX_PATH_CHARS) !== repositoryRoot) {
+	if (!isRecordObject(value)) throw new Error("Worker write reservation store is invalid.");
+	if (value.schemaVersion !== SCHEMA_VERSION) throw new Error("Worker write reservation store schema is unsupported.");
+	const repositoryRoot = stringField(value.repositoryRoot, "store repository root", MAX_PATH_CHARS);
+	if (repositoryRoot !== (expectedRoot ?? value.repositoryRoot)) {
 		throw new Error("Worker write reservation store root conflicts with the requested workspace.");
 	}
-	if (!Array.isArray(store.reservations) || store.reservations.length > MAX_RESERVATIONS) {
+	if (!Array.isArray(value.reservations) || value.reservations.length > MAX_RESERVATIONS) {
 		throw new Error("Worker write reservation store entries are invalid.");
 	}
-	const reservations = store.reservations.map((entry) => parseReservation(entry, repositoryRoot));
+	const reservations = value.reservations.map((entry) => parseReservation(entry, repositoryRoot));
 	if (new Set(reservations.map((entry) => entry.reservationId)).size !== reservations.length) {
 		throw new Error("Worker write reservation store contains duplicate reservation identities.");
 	}
@@ -602,14 +598,7 @@ export class WorkerWriteReservationStore {
 			if (!fileName.endsWith(".json")) continue;
 			let store: PersistedReservationStore;
 			try {
-				const raw = readBoundedTextFileSync(
-					join(directory, fileName),
-					MAX_FILE_BYTES,
-					"Worker write reservation store",
-				);
-				const parsed = JSON.parse(raw) as { repositoryRoot?: unknown };
-				if (typeof parsed?.repositoryRoot !== "string") continue;
-				store = parseStore(raw, parsed.repositoryRoot);
+				store = readStore(join(directory, fileName));
 			} catch {
 				continue;
 			}
@@ -629,9 +618,6 @@ export class WorkerWriteReservationStore {
 
 	private readLocked(filePath: string, repositoryRoot: string): PersistedReservationStore {
 		if (!existsSync(filePath)) return { schemaVersion: SCHEMA_VERSION, repositoryRoot, reservations: [] };
-		return parseStore(
-			readBoundedTextFileSync(filePath, MAX_FILE_BYTES, "Worker write reservation store"),
-			repositoryRoot,
-		);
+		return readStore(filePath, repositoryRoot);
 	}
 }

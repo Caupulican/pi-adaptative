@@ -57,24 +57,20 @@ interface MergedChat {
 	result: AgentMessage[];
 }
 
+function noticeId(details: unknown): unknown {
+	return details && typeof details === "object" ? (details as { botNoticeId?: unknown }).botNoticeId : undefined;
+}
+
 function sameInbox(left: readonly AgentMessage[], right: readonly AgentMessage[]): boolean {
 	if (left.length !== right.length) return false;
 	return left.every((row, i) => {
 		const next = right[i];
-		const leftId =
-			row.role === "custom" && row.details && typeof row.details === "object"
-				? (row.details as { botNoticeId?: unknown }).botNoticeId
-				: undefined;
-		const rightId =
-			next?.role === "custom" && next.details && typeof next.details === "object"
-				? (next.details as { botNoticeId?: unknown }).botNoticeId
-				: undefined;
 		return (
 			row.role === "custom" &&
 			next?.role === "custom" &&
 			row.timestamp === next.timestamp &&
 			row.content === next.content &&
-			leftId === rightId
+			noticeId(row.details) === noticeId(next.details)
 		);
 	});
 }

@@ -10,15 +10,17 @@ import type { BackgroundToolCallHost } from "../kernel/loop-config.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentSessionEvent } from "./agent-session-contracts.ts";
 import {
-	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
-	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
 	BackgroundToolTaskController,
 	type BackgroundToolTaskControllerDeps,
 	type BackgroundToolTaskRecord,
 	type BackgroundToolTerminalDeliveryResult,
-	loadBackgroundToolTaskRecordsNewestFirst,
 } from "./background-tool-task-controller.ts";
-import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
+import {
+	BACKGROUND_TOOL_TASK_CUSTOM_TYPE,
+	BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE,
+	loadBackgroundToolTaskRecordsNewestFirst,
+} from "./background-tool-task-idempotency.ts";
+import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 
 export interface SessionBackgroundToolTaskDeps {
@@ -42,8 +44,7 @@ export interface SessionBackgroundToolTaskDeps {
 	/** Owner of provider-local tool-call ids within the shared group lock. */
 	getMutationAnnouncer(): string;
 	emit(event: AgentSessionEvent): void;
-	/** The set of running backgrounded tool tasks changed; a system switch waiting on it may now be admissible. */
-	onRunningTasksChanged(): void;
+	onActivityChanged(): void;
 	addSpawnedUsage(usage: Usage, options: { label?: string; sourceSessionId?: string; reportId?: string }): void;
 }
 
@@ -78,23 +79,19 @@ export function createSessionBackgroundToolTasks(deps: SessionBackgroundToolTask
 			const manager = deps.getSessionManager();
 			if (kind === "delivery_receipt") {
 				if (!record.completedAt) throw new Error("Background tool delivery receipt requires completion identity.");
-				runOrQueueSessionMutation(manager, () =>
-					manager.appendCustomEntry(BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE, {
-						sessionId: record.sessionId,
-						taskId: record.taskId,
-						completedAt: record.completedAt,
-						terminalDelivery: "delivered",
-					}),
-				);
+				runOrQueueCustomEntry(manager, BACKGROUND_TOOL_TASK_DELIVERY_CUSTOM_TYPE, {
+					sessionId: record.sessionId,
+					taskId: record.taskId,
+					completedAt: record.completedAt,
+					terminalDelivery: "delivered",
+				});
 				return;
 			}
-			runOrQueueSessionMutation(manager, () => manager.appendCustomEntry(BACKGROUND_TOOL_TASK_CUSTOM_TYPE, record));
+			runOrQueueCustomEntry(manager, BACKGROUND_TOOL_TASK_CUSTOM_TYPE, record);
 		},
 		notifyTerminal: (records, options) => deps.notifyTerminal(records, options.wakeParent),
-		onLiveTasksChanged: (tasks) => {
-			deps.emit({ type: "background_tools", tasks });
-			deps.onRunningTasksChanged();
-		},
+		onActivityChanged: deps.onActivityChanged,
+		onLiveTasksChanged: (tasks) => deps.emit({ type: "background_tools", tasks }),
 		recordUsage: (taskId, usage) => {
 			const sessionId = deps.getSessionManager().getSessionId();
 			deps.addSpawnedUsage(usage, {

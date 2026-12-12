@@ -11,8 +11,7 @@ import { ContinuousChatCorruptError } from "./continuous-chat-index.ts";
 import type { LegacyQueueEntry, LegacyQueueHeader } from "./continuous-chat-queue-import.ts";
 import {
 	continuousChatNodeContextEnd,
-	continuousChatNodeFirstMessage,
-	continuousChatNodeMessageCount,
+	continuousChatNodeEnd,
 	parseContinuousChatNodeCoordinate,
 } from "./continuous-chat-tree.ts";
 import {
@@ -278,11 +277,7 @@ export class ContinuousChatScheduler {
 					"UPDATE work SET status='ready',attempts=1,retry_after=-1,last_action='release',reason=NULL WHERE status='blocked' AND reason LIKE ?",
 				).run(LEGACY_OVERFLOW_REASON_PATTERN),
 			);
-			if (released > 0) {
-				const meta = this.meta();
-				meta.revision++;
-				this.save(meta);
-			}
+			if (released > 0) this.advance(this.meta());
 			this.sql(
 				"INSERT INTO scheduler_rules VALUES(1,?) ON CONFLICT(id) DO UPDATE SET length_rule=excluded.length_rule",
 			).run(LENGTH_RULE_VERSION);
@@ -323,6 +318,14 @@ export class ContinuousChatScheduler {
 	private transaction<T>(run: () => T): T {
 		return withSqliteTransaction(this.db, run, "ICM scheduler");
 	}
+	private revise<T>(change: (meta: SchedulerMeta) => T): T {
+		return this.transaction(() => {
+			const meta = this.meta();
+			const result = change(meta);
+			this.advance(meta);
+			return result;
+		});
+	}
 	private meta(): SchedulerMeta {
 		const body = this.sql("SELECT body FROM meta WHERE id=1").get()?.body;
 		if (typeof body !== "string") throw new ContinuousChatCorruptError(this.path, "ICM scheduler is not initialized");
@@ -352,6 +355,10 @@ export class ContinuousChatScheduler {
 		)
 			throw new ContinuousChatCorruptError(this.path, "Invalid scheduler metadata");
 		return value as unknown as SchedulerMeta;
+	}
+	private advance(meta: SchedulerMeta): void {
+		meta.revision++;
+		this.save(meta);
 	}
 	private save(meta: SchedulerMeta): void {
 		if (![meta.revision, meta.generation, meta.sequence].every(isNonNegativeSafeInteger))
@@ -459,7 +466,7 @@ export class ContinuousChatScheduler {
 			throw new ContinuousChatCorruptError(this.path, "Invalid legacy failure generation");
 		for (const half of [false, true])
 			for (const item of this.importCoordinates(half))
-				if (continuousChatNodeFirstMessage(item) + continuousChatNodeMessageCount(item.level) > header.nextLeaf)
+				if (continuousChatNodeEnd(item) > header.nextLeaf)
 					throw new ContinuousChatCorruptError(this.path, "Legacy work exceeds admitted messages");
 		this.transaction(() => {
 			this.save({ ...header, sequence, leafRetryNext: false, parentRetryNext: false, sourceDigest });
@@ -482,11 +489,8 @@ export class ContinuousChatScheduler {
 		);
 	}
 	enqueue(items: readonly ContinuousChatWorkItem[]): void {
-		this.transaction(() => {
-			const meta = this.meta();
+		this.revise((meta) => {
 			for (const item of items) this.insert(item, ++meta.sequence);
-			meta.revision++;
-			this.save(meta);
 		});
 	}
 
@@ -533,8 +537,7 @@ export class ContinuousChatScheduler {
 			if (totalMessages !== undefined && count === meta.totalMessages) return;
 			meta.generation += totalMessages === undefined ? 1 : count - meta.totalMessages;
 			meta.totalMessages = count;
-			meta.revision++;
-			this.save(meta);
+			this.advance(meta);
 		});
 		if (unparked > 0)
 			harnessLog.info("memory", "parked chat work released for retry", {
@@ -640,7 +643,7 @@ export class ContinuousChatScheduler {
 				if (this.row(selected)) throw new ContinuousChatCorruptError(this.path, "Unadmitted leaf already has work");
 				this.insert(selected, ++meta.sequence);
 			}
-			if (continuousChatNodeFirstMessage(selected) + continuousChatNodeMessageCount(selected.level) > meta.nextLeaf)
+			if (continuousChatNodeEnd(selected) > meta.nextLeaf)
 				throw new ContinuousChatCorruptError(this.path, "Claim exceeds admitted messages");
 			const claimId = ++meta.revision;
 			this.sql(
@@ -672,10 +675,8 @@ export class ContinuousChatScheduler {
 				? Array.from(action.reason).slice(0, CONTINUOUS_CHAT_MAX_FAILURE_REASON_CHARACTERS).join("")
 				: null;
 		if (reason === "") throw new RangeError("Failure needs a reason");
-		const settled = this.transaction(() => {
-			let disposed: { attempts: number; waitsForRecovery: boolean } | undefined;
-			const meta = this.meta(),
-				row = this.row(claim);
+		const settled = this.revise((meta) => {
+			const row = this.row(claim);
 			if (!row || row.claimId !== claim.claimId) throw new Error("ICM work claim was superseded");
 			if (row.status !== "running" && (row.lastAction !== action.kind || row.reason !== reason))
 				throw new Error("ICM work disposition does not match retry");
@@ -707,11 +708,9 @@ export class ContinuousChatScheduler {
 					claim.level,
 					claim.ordinal,
 				);
-				disposed = { attempts, waitsForRecovery: waitForRecovery };
+				return { attempts, waitsForRecovery: waitForRecovery };
 			}
-			meta.revision++;
-			this.save(meta);
-			return disposed;
+			return undefined;
 		});
 		if (settled !== undefined && action.kind === "fail")
 			harnessLog.warn("memory", "chat work parked", () => ({
@@ -729,42 +728,32 @@ export class ContinuousChatScheduler {
 			}));
 	}
 	complete(item: ContinuousChatWorkItem, parent?: ContinuousChatWorkItem): void {
-		this.transaction(() => {
-			const meta = this.meta();
+		this.revise((meta) => {
 			this.sql("DELETE FROM work WHERE level=? AND ordinal=?").run(item.level, item.ordinal);
 			this.sql("DELETE FROM recovery_only WHERE level=? AND ordinal=?").run(item.level, item.ordinal);
 			if (parent) this.insert(parent, ++meta.sequence);
-			meta.revision++;
-			this.save(meta);
 		});
 	}
 	/** Invalidate all work whose source or causal context may include the changed suffix. Claim counters never rewind. */
 	invalidateSuffix(cutoff: number): void {
 		if (!isNonNegativeSafeInteger(cutoff)) throw new RangeError("Invalid projection cutoff.");
-		let removed = 0;
-		this.transaction(() => {
-			const meta = this.meta();
+		const removed = this.revise((meta) => {
 			this.sql("DELETE FROM recovery_only WHERE (ordinal+1)*(1<<level)>?").run(cutoff);
-			removed = changesOf(this.sql("DELETE FROM work WHERE (ordinal+1)*(1<<level)>?").run(cutoff));
+			const count = changesOf(this.sql("DELETE FROM work WHERE (ordinal+1)*(1<<level)>?").run(cutoff));
 			meta.nextLeaf = Math.min(meta.nextLeaf, cutoff);
 			meta.generation++;
-			meta.revision++;
-			this.save(meta);
+			return count;
 		});
 		harnessLog.info("memory", "chat work after a source change was invalidated", { cutoff, removed });
 	}
 	recover(): void {
-		let requeued = 0;
-		this.transaction(() => {
-			const meta = this.meta();
+		const requeued = this.revise(() => {
 			// Interrupted claims never recorded a failure disposition, so release their reserved attempts once.
-			requeued = changesOf(
+			return changesOf(
 				this.sql(
 					"UPDATE work SET status='ready',attempts=attempts-1,retry_after=-1,last_action='release',reason=NULL WHERE status='running'",
 				).run(),
 			);
-			meta.revision++;
-			this.save(meta);
 		});
 		if (requeued > 0) harnessLog.info("memory", "claimed chat work requeued after a restart", { count: requeued });
 	}

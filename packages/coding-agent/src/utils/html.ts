@@ -24,15 +24,9 @@ export function decodeHtmlEntity(entity: string): string | undefined {
 			return "'";
 	}
 
-	if (entity.startsWith("#x") || entity.startsWith("#X")) {
-		return decodeCodePoint(Number.parseInt(entity.slice(2), 16));
-	}
-
-	if (entity.startsWith("#")) {
-		return decodeCodePoint(Number.parseInt(entity.slice(1), 10));
-	}
-
-	return undefined;
+	if (!entity.startsWith("#")) return undefined;
+	const hex = entity[1] === "x" || entity[1] === "X";
+	return decodeCodePoint(Number.parseInt(entity.slice(hex ? 2 : 1), hex ? 16 : 10));
 }
 
 export function decodeHtmlEntityAt(html: string, index: number): DecodedHtmlEntity | undefined {

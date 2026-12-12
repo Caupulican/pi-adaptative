@@ -7,7 +7,7 @@ import {
 	truncateToWidth,
 	wrapTextWithAnsi,
 } from "@caupulican/pi-tui";
-import type { LaneRecord } from "../../core/autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../../core/autonomy/lane-tracker.ts";
 import { backgroundToolInvocationObservations } from "../../core/background-tool-task-controller.ts";
 import type { TaskExecutionMetrics } from "../../core/cost/cost-summary.ts";
 import type { LeaderRow } from "../../core/delegation/leader-view.ts";
@@ -22,7 +22,11 @@ import type { ForegroundRouteSnapshot } from "../../core/model-router-controller
 import type { OperatorProjection } from "../../core/operator-projection/types.ts";
 import { runningRootPlan } from "../../core/plan/plan-view.ts";
 import { formatRouteValue, shortModelName } from "../../core/route-text.ts";
-import { DEFAULT_GRAPH_FRACTION } from "../../core/settings/settings-rules.ts";
+import {
+	DEFAULT_GRAPH_FRACTION,
+	DEFAULT_WORKBENCH_SETTINGS,
+	finiteNumberOrUndefined,
+} from "../../core/settings/settings-rules.ts";
 import {
 	evaluationResultText,
 	type SemanticEvaluationRecord,
@@ -40,7 +44,6 @@ import {
 	type AgentsOverlaySnapshot,
 	buildWorkPanelModel,
 	compactWorkPanel,
-	isActiveWorkerLane,
 	projectSpecialistLanes,
 } from "./components/agents-overlay.ts";
 import { type DecisionGraphModel, workerRouteText } from "./components/decision-graph-model.ts";
@@ -282,8 +285,8 @@ export class WorkbenchController {
 	}
 
 	private previewLimit(): number {
-		const limit = this.ports.previewLimit?.();
-		return limit !== undefined && Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : DEFAULT_PREVIEW_LIMIT;
+		const limit = finiteNumberOrUndefined(this.ports.previewLimit?.());
+		return limit !== undefined && limit >= 1 ? Math.floor(limit) : DEFAULT_WORKBENCH_SETTINGS.previews;
 	}
 
 	/** The first evidence of a cycle replaces the previous cycle's previews and counters. */
@@ -427,7 +430,7 @@ export class WorkbenchController {
 		this.fileEffects += count;
 		// Current workspace evidence, not an agent-only diff: it is attributed to the root plus whoever
 		// else was running in the tree at the time, with no model claimed for it.
-		const workers = (this.snapshot?.laneRecords ?? []).filter(isActiveWorkerLane).length;
+		const workers = (this.snapshot?.laneRecords ?? []).filter((record) => isActiveLaneStatus(record.status)).length;
 		const body = [
 			...shownPaths.map((path) => `${theme.fg("dim", "•")} ${theme.fg("text", path)}`),
 			...(result.paths.length > shownPaths.length
@@ -948,7 +951,6 @@ export class WorkbenchController {
 	}
 }
 
-const DEFAULT_PREVIEW_LIMIT = 24;
 /** The row headings that belong to the Team block rather than the plan's checklist. */
 const TEAM_SECTIONS: ReadonlySet<string> = new Set(["workers", "backgroundTools"]);
 
@@ -1039,7 +1041,7 @@ export function renderRoutingRows(facts: WorkbenchTeamFacts): string[] {
 		rows.push(`    ${formatRouteValue(facts.route)} → ${shortModelName(facts.route.activeModel)} ${text.forRoot}`);
 	}
 	for (const lane of facts.lanes) {
-		if (lane.status !== "queued" && lane.status !== "running") continue;
+		if (!isActiveLaneStatus(lane.status)) continue;
 		const route = workerRouteText(lane);
 		if (!route || !lane.modelRef) continue;
 		rows.push(`    ${route} → ${shortModelName(lane.modelRef)} ${text.forActor(lane.label ?? lane.laneId)}`);
@@ -1096,7 +1098,7 @@ export function buildWorkbenchSections(
 			metrics && metrics.activeMs > 0
 				? text.activeTime(`${metrics.timingEstimated ? "~" : ""}${formatCompactDuration(metrics.activeMs)}`)
 				: undefined,
-			metrics && metrics.rounds > 0 ? text.rounds(metrics.rounds) : undefined,
+			metrics && metrics.rounds > 0 ? interfaceText().frame.operator.rounds(metrics.rounds) : undefined,
 			metrics && metrics.totalCostUsd > 0
 				? `$${interfaceText().reports.formats.amount(metrics.totalCostUsd, 2)}`
 				: undefined,
@@ -1136,7 +1138,7 @@ export function buildWorkbenchSections(
 		if (peerFindings.length > 3) rows.push(`  ${theme.fg("dim", text.more(peerFindings.length - 3))}`);
 		sections.push({
 			id: "peerFindings",
-			meta: text.activeFindings(peerFindings.length),
+			meta: interfaceText().graph.list.active(peerFindings.length),
 			body: [...rows, `  ${theme.fg("dim", text.findingHint)}`],
 		});
 	}
@@ -1148,8 +1150,7 @@ export function buildWorkbenchSections(
 	if (teamRows.length || specialists.length || team) {
 		const panel = compactWorkPanel({ ...model, rows: teamRows }, 4);
 		const shown = panel.rows ?? [];
-		const workers = specialists.flatMap((specialist) => (specialist.current ? [specialist.current] : []));
-		const active = workers.filter(isActiveWorkerLane).length;
+		const active = specialists.filter(({ current }) => isActiveLaneStatus(current?.status)).length;
 		const executors = active ? text.executorsRunning(active) : text.executorsIdle;
 		const idle = [`  ${theme.fg("muted", text.noWorkersRunning)}`];
 		const lanePanel = { ...panel, rows: shown.map((row) => ({ ...row, section: undefined })) };

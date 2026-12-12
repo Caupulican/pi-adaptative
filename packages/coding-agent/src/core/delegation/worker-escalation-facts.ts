@@ -1,8 +1,9 @@
+import { formatModelBinding } from "../models/model-identity.ts";
 import { ORCHESTRATION_THINKING_LEVELS, type OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
-import { reviewRunVerdict } from "../orchestration/review-verdict.ts";
 import { costCeilingUsd } from "../orchestration/risk-budget.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";
+import type { VerifierVerdict } from "../orchestration/verification-verdict.ts";
 import { DEFAULT_WORKER_OUTCOME_SETTINGS } from "../settings/worker-outcome-settings.ts";
 import type { LadderCandidate, LadderFacts } from "./worker-escalation-policy.ts";
 import type { BlockerCode, Outcome, OutcomeStatus, RequirementCoverage } from "./worker-outcome-contract.ts";
@@ -37,10 +38,6 @@ const MOVABLE_ROUTE_SOURCES: ReadonlySet<string> = new Set(["inherited"]);
 
 function isThinkingLevel(value: string | undefined): value is OrchestrationThinkingLevel {
 	return ORCHESTRATION_THINKING_LEVELS.some((level) => level === value);
-}
-
-function modelRefOf(binding: { provider: string; modelId: string }): string {
-	return `${binding.provider}/${binding.modelId}`;
 }
 
 /** The rung an attempt ran as: the escalation record that placed it, else 0 (the first placement). */
@@ -124,6 +121,7 @@ const REVIEW_REASON_CHARS = 240;
 export function outcomeLadderFacts(args: {
 	readonly snapshot: TaskRuntimeProjection;
 	readonly attempt: AttemptRuntimeState;
+	readonly review: VerifierVerdict | undefined;
 	readonly lane: { readonly modelRef?: string; readonly thinkingLevel?: string };
 	readonly status: OutcomeStatus;
 	readonly blocker: BlockerCode;
@@ -134,7 +132,7 @@ export function outcomeLadderFacts(args: {
 	/** A rerun the original authority could not be rebuilt into: the owner decides, the ladder does not retry it. */
 	readonly rungRefusal?: string;
 }): LadderFacts {
-	const { snapshot, attempt, context } = args;
+	const { snapshot, attempt, context, review } = args;
 	const task = snapshot.tasks[attempt.taskId];
 	const escalations = task?.escalations ?? [];
 	const originTaskId = escalations.find((entry) => entry.supersedesTaskId !== undefined)?.supersedesTaskId;
@@ -146,13 +144,13 @@ export function outcomeLadderFacts(args: {
 	const originAttempt = snapshot.attempts[firstAttemptId] ?? attempt;
 	const contract = attempt.dispatch.executionContract?.worker;
 	const originContract = originAttempt.dispatch.executionContract?.worker ?? contract;
-	const modelRef = args.lane.modelRef ?? (contract ? modelRefOf(contract.modelBinding) : "unknown");
+	const modelRef = args.lane.modelRef ?? (contract ? formatModelBinding(contract.modelBinding) : "unknown");
 	const thinking = isThinkingLevel(args.lane.thinkingLevel) ? args.lane.thinkingLevel : undefined;
 	const policy = originContract?.profile.modelPolicy;
 	const candidates: LadderCandidate[] =
 		policy?.mode === "ordered-fallback"
 			? policy.candidates.map((candidate) => ({
-					modelRef: modelRefOf(candidate),
+					modelRef: formatModelBinding(candidate),
 					...(candidate.thinkingLevel ? { thinking: candidate.thinkingLevel } : {}),
 				}))
 			: [];
@@ -162,7 +160,6 @@ export function outcomeLadderFacts(args: {
 		.map((entry) => entry.id);
 	const route = originAttempt.dispatch.modelRouteSource;
 	const remoteMachineId = remoteMachineOf(snapshot, attempt.taskId);
-	const review = reviewRunVerdict(snapshot, attempt);
 	return {
 		scope: "lane",
 		nodeId: attempt.taskId,

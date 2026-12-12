@@ -370,17 +370,6 @@ async function waitForKilledProcessGroupExit(group: OwnedProcessGroup): Promise<
 	}
 }
 
-async function awaitOwnedProcessGroup(child: ChildProcess, cwd: string, signal?: AbortSignal): Promise<void> {
-	const group = ownedProcessGroups.get(child);
-	if (!group) return;
-	try {
-		await waitForProcessGroupExit(group, signal);
-	} catch (error) {
-		if (error instanceof ProcessTreeUntrackedError) noteProcessTreeUntracked(cwd);
-		throw error;
-	}
-}
-
 /**
  * One deadline owner for the leader and every process that remains in its owned group. Callers pass
  * the handle in the same synchronous turn as its detached spawn; this claims the group first.
@@ -391,33 +380,16 @@ export async function waitForOwnedProcessTreeWithTermination(
 	options: ChildProcessTerminationOptions = {},
 ): Promise<ChildProcessTerminationResult> {
 	claimOwnedProcessGroup(child);
-	const lifecycle = new AbortController();
-	let requestedReason: "aborted" | "timeout" | undefined;
-	let timeout: NodeJS.Timeout | undefined;
-	const requestTermination = (reason: "aborted" | "timeout"): void => {
-		if (requestedReason !== undefined) return;
-		requestedReason = reason;
-		lifecycle.abort();
-	};
-	const onAbort = (): void => requestTermination("aborted");
-	if (options.signal?.aborted) onAbort();
-	else options.signal?.addEventListener("abort", onAbort, { once: true });
-	if (options.timeoutMs !== undefined) {
-		timeout = setTimeout(() => requestTermination("timeout"), Math.max(0, options.timeoutMs));
-		timeout.unref();
-	}
-	try {
-		const terminal = await waitForChildProcessWithTermination(child, {
-			signal: lifecycle.signal,
-			killGraceMs: options.killGraceMs,
-			onDiagnostic: options.onDiagnostic,
-		});
-		await awaitOwnedProcessGroup(child, cwd, lifecycle.signal);
-		return { code: terminal.code, reason: requestedReason ?? terminal.reason };
-	} finally {
-		if (timeout) clearTimeout(timeout);
-		options.signal?.removeEventListener("abort", onAbort);
-	}
+	return waitForChildProcessWithTermination(child, options, async (signal) => {
+		const group = ownedProcessGroups.get(child);
+		if (!group) return;
+		try {
+			await waitForProcessGroupExit(group, signal);
+		} catch (error) {
+			if (error instanceof ProcessTreeUntrackedError) noteProcessTreeUntracked(cwd);
+			throw error;
+		}
+	});
 }
 
 export async function awaitOwnedProcessDescendants(

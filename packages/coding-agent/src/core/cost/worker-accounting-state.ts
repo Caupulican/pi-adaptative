@@ -1,15 +1,9 @@
 import { currentStorageRecord } from "../../kernel/session/worker-storage-identity.ts";
-import {
-	attemptUsageIncrease,
-	EMPTY_ATTEMPT_USAGE,
-	hasBillableAttemptUsageIncrease,
-	validateAttemptUsageSnapshot,
-} from "../orchestration/attempt-usage.ts";
+import { validateAttemptUsageSnapshot } from "../orchestration/attempt-usage.ts";
 import {
 	type AttemptUsageAccounting,
-	beginAttemptUsageGeneration,
+	projectAttemptUsageEvent,
 	reconcileAttemptUsageAccounting,
-	recordAttemptGenerationUsage,
 } from "../orchestration/attempt-usage-generations.ts";
 import type { AttemptUsageSnapshot, OrchestrationEvent } from "../orchestration/contracts.ts";
 import type { OrchestrationEventStore } from "../orchestration/event-store.ts";
@@ -18,17 +12,13 @@ import {
 	modelTransferFromValue,
 	modelTransferSuccessorPayload,
 } from "../orchestration/model-transfer.ts";
-import { archiveIsCommitted, readRetentionArchives, retentionArchiveDir } from "../orchestration/retention-archive.ts";
+import { sessionRetentionArchives } from "../orchestration/retention-archive.ts";
 import { retentionArchiveIdsField } from "../orchestration/retention-event.ts";
+import type { AttemptUsageReceipt } from "../orchestration/task-runtime-state.ts";
 import { type WorkerReceiptOrigin, workerReceiptOriginFromValue } from "../orchestration/worker-receipt-origin.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
-export interface HistoricalWorkerReceipt {
-	receiptId: string;
-	kind: "baseline" | "increase";
-	usage: AttemptUsageSnapshot;
-	recordedAt: string;
-}
+export type HistoricalWorkerReceipt = Omit<AttemptUsageReceipt, "leaseId" | "fencingToken">;
 
 export interface HistoricalWorkerAttempt {
 	attemptId: string;
@@ -72,7 +62,7 @@ function identity(value: unknown, label: string): string {
 }
 
 function usage(value: unknown): AttemptUsageSnapshot {
-	return validateAttemptUsageSnapshot(record(value, "worker usage") as unknown as AttemptUsageSnapshot);
+	return validateAttemptUsageSnapshot(record(value, "worker usage"));
 }
 
 function context(value: unknown): HistoricalWorkerContext {
@@ -85,8 +75,7 @@ function context(value: unknown): HistoricalWorkerContext {
 	};
 }
 
-function readAttempt(value: unknown): HistoricalWorkerAttempt {
-	const source = record(value, "attempt");
+function readAttempt(source: Record<string, unknown>): HistoricalWorkerAttempt {
 	const dispatch = record(source.dispatch, "dispatch");
 	const receipts = new Map<string, HistoricalWorkerReceipt>();
 	for (const [key, raw] of Object.entries(
@@ -127,29 +116,41 @@ function readAttempt(value: unknown): HistoricalWorkerAttempt {
 	};
 }
 
+function readTask(state: HistoricalWorkerAccountingState, raw: unknown, key?: string): void {
+	const task = record(raw, "task");
+	if (key !== undefined && task.taskId !== key) throw new Error("Archived task key conflicts with its identity.");
+	state.tasks.set(identity(task.taskId, "task identity"), {
+		objectiveId: identity(task.objectiveId, "objective identity"),
+	});
+}
+
+function readAgent(state: HistoricalWorkerAccountingState, raw: unknown, key?: string): void {
+	const agent = record(raw, "agent");
+	if (key !== undefined && agent.agentId !== key) throw new Error("Archived agent key conflicts with its identity.");
+	state.agents.set(identity(agent.agentId, "agent identity"), { resumeContext: context(agent.resumeContext) });
+}
+
 /**
- * Reads the tasks and attempts of one record set: the snapshot's own, or the released slice of an archive. With
+ * Reads the tasks, attempts and agents of one record set: the snapshot's own, or the released slice of an archive. With
  * `onlyAbsent`, an id the state already holds is skipped, so an archived copy never overwrites a live record.
  */
 function readRecordSet(
 	state: HistoricalWorkerAccountingState,
-	records: { readonly tasks: unknown; readonly attempts: unknown; readonly checkpoints: unknown },
-	readTask: (raw: unknown) => void,
+	records: Readonly<Record<string, unknown>>,
 	onlyAbsent: boolean,
 ): void {
 	for (const [key, value] of Object.entries(record(records.tasks, "tasks"))) {
 		if (onlyAbsent && state.tasks.has(key)) continue;
-		const task = record(record(value, "task state").task, "task");
-		if (task.taskId !== key) throw new Error("Archived task key conflicts with its identity.");
-		readTask(task);
+		readTask(state, record(value, "task state").task, key);
 	}
 	const checkpoints = record(records.checkpoints, "checkpoints");
 	for (const [key, value] of Object.entries(record(records.attempts, "attempts"))) {
 		if (onlyAbsent && state.attempts.has(key)) continue;
-		const attempt = readAttempt(value);
+		const source = record(value, "attempt");
+		const attempt = readAttempt(source);
 		if (attempt.attemptId !== key) throw new Error("Archived attempt key conflicts with its identity.");
 		if (!attempt.usage) {
-			const ids = record(value, "attempt").checkpointIds;
+			const ids = source.checkpointIds;
 			if (!Array.isArray(ids)) throw new Error("Invalid archived checkpoint identities.");
 			for (const id of ids) {
 				const checkpoint = checkpoints[identity(id, "checkpoint identity")];
@@ -158,72 +159,37 @@ function readRecordSet(
 		}
 		state.attempts.set(key, attempt);
 	}
+	// Earlier archives lack agent records. Snapshots always include the agent map.
+	if (onlyAbsent && records.agents === undefined) return;
+	for (const [key, value] of Object.entries(record(records.agents, "agents"))) {
+		if (onlyAbsent && state.agents.has(key)) continue;
+		readAgent(state, value, key);
+	}
 }
 
 /** Read accounting facts only. Retired execution tools/policies are never re-admitted or revalidated. */
 export function readHistoricalWorkerAccountingState(store: OrchestrationEventStore): HistoricalWorkerAccountingState {
 	const snapshot = store.readProjectionSnapshot();
 	const state: HistoricalWorkerAccountingState = { attempts: new Map(), tasks: new Map(), agents: new Map() };
-	const readTask = (raw: unknown) => {
-		const task = record(raw, "task");
-		state.tasks.set(identity(task.taskId, "task identity"), {
-			objectiveId: identity(task.objectiveId, "objective identity"),
-		});
-	};
-	const readAgent = (raw: unknown) => {
-		const agent = record(raw, "agent");
-		state.agents.set(identity(agent.agentId, "agent identity"), { resumeContext: context(agent.resumeContext) });
-	};
 	if (snapshot) {
 		const raw = snapshot.projection;
-		readRecordSet(state, { tasks: raw.tasks, attempts: raw.attempts, checkpoints: raw.checkpoints }, readTask, false);
-		for (const [key, value] of Object.entries(record(raw.agents, "agents"))) {
-			if (record(value, "agent").agentId !== key) throw new Error("Archived agent key conflicts with its identity.");
-			readAgent(value);
-		}
-		// A release removes records from the projection and leaves them in the session's archive. An archive of this session
-		// that the snapshot names as committed is folded in for the records the snapshot does not hold, before the tail events
-		// apply. An archive of another session is never this session's history.
-		const committed = new Set(retentionArchiveIdsField(raw).retentionArchiveIds ?? []);
-		for (const archive of readRetentionArchives(retentionArchiveDir(store.rootDir)).archives) {
-			if (archive.sessionId !== store.sessionId || !archiveIsCommitted(archive, committed)) continue;
+		readRecordSet(state, raw, false);
+		const { retentionArchiveIds } = retentionArchiveIdsField(raw);
+		for (const archive of sessionRetentionArchives(store.rootDir, store.sessionId, retentionArchiveIds)) {
 			// Verified as written; read with the paths the bundle holds now, as the store reads its own records.
 			const archiveRecords = record(currentStorageRecord(store.storage, archive.records), "archive records");
-			readRecordSet(
-				state,
-				{
-					tasks: archiveRecords.tasks,
-					attempts: archiveRecords.attempts,
-					checkpoints: archiveRecords.checkpoints,
-				},
-				readTask,
-				true,
-			);
-			if (archiveRecords.agents !== undefined) {
-				for (const [key, value] of Object.entries(record(archiveRecords.agents, "agents"))) {
-					if (state.agents.has(key)) continue;
-					if (record(value, "agent").agentId !== key) {
-						throw new Error("Archived agent key conflicts with its identity.");
-					}
-					readAgent(value);
-				}
-			}
+			readRecordSet(state, archiveRecords, true);
 		}
 	}
 	const events = snapshot ? store.readAfter(snapshot.throughOrdinal) : store.readAll();
-	for (const event of events) applyAccountingEvent(state, event, readTask, readAgent);
+	for (const event of events) applyAccountingEvent(state, event);
 	return state;
 }
 
-function applyAccountingEvent(
-	state: HistoricalWorkerAccountingState,
-	event: OrchestrationEvent,
-	readTask: (raw: unknown) => void,
-	readAgent: (raw: unknown) => void,
-): void {
+function applyAccountingEvent(state: HistoricalWorkerAccountingState, event: OrchestrationEvent): void {
 	const payload = event.payload;
-	if (event.type === "task.created" || event.type === "task.attempt_prepared") readTask(payload.task);
-	if (event.type === "agent.registered") readAgent(payload.agent);
+	if (event.type === "task.created" || event.type === "task.attempt_prepared") readTask(state, payload.task);
+	if (event.type === "agent.registered") readAgent(state, payload.agent);
 	if (event.type === "attempt.queued" || event.type === "task.attempt_prepared") {
 		const attempt = readAttempt({ ...payload, usageReceipts: {} });
 		state.attempts.set(attempt.attemptId, attempt);
@@ -287,24 +253,9 @@ function applyAccountingEvent(
 		leaseId: identity(payload.leaseId, "usage lease"),
 		fencingToken: payload.fencingToken as number,
 	};
-	const previous = attempt.accounting;
-	if (event.type === "attempt.usage_recorded" && !previous) throw new Error("Archived usage generation is missing.");
-	const accounting =
-		event.type === "attempt.usage_registered"
-			? beginAttemptUsageGeneration(
-					previous,
-					generation,
-					payload.baseline === undefined ? undefined : usage(payload.baseline),
-				)
-			: recordAttemptGenerationUsage(previous!, generation, usage(payload.usage));
-	const increase = attemptUsageIncrease(accounting.total, previous?.total ?? EMPTY_ATTEMPT_USAGE);
-	attempt.accounting = accounting;
-	attempt.usage = accounting.total;
-	if (hasBillableAttemptUsageIncrease(increase))
-		attempt.usageReceipts.set(event.eventId, {
-			receiptId: event.eventId,
-			kind: previous ? "increase" : "baseline",
-			usage: increase,
-			recordedAt: event.occurredAt,
-		});
+	const projected = projectAttemptUsageEvent(attempt.accounting, generation, event, usage);
+	if (!projected) throw new Error("Archived usage generation is missing.");
+	attempt.accounting = projected.accounting;
+	attempt.usage = projected.accounting.total;
+	if (projected.charge) attempt.usageReceipts.set(event.eventId, { receiptId: event.eventId, ...projected.charge });
 }

@@ -3,7 +3,7 @@
  * anything: the one place that decides whether a chat goal starts and with which identity.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { type GoalState, isGoalUnfinishedStatus } from "./goal-state.ts";
 import { applyGoalAction } from "./goal-tool-core.ts";
 import type { ExplicitChatGoal } from "./natural-language-goal.ts";
@@ -27,10 +27,7 @@ export function planExplicitChatGoal(
 	if (current && isGoalUnfinishedStatus(current.status)) {
 		return { status: "unfinished_goal_exists", state: current };
 	}
-	const digest = createHash("sha256")
-		.update(`${admittedAt}\0${current?.goalId ?? "none"}\0${parsed.objective}`)
-		.digest("hex")
-		.slice(0, 20);
+	const digest = sha256Hex(`${admittedAt}\0${current?.goalId ?? "none"}\0${parsed.objective}`).slice(0, 20);
 	const result = applyGoalAction(
 		current,
 		{

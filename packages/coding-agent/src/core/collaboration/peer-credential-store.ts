@@ -5,6 +5,7 @@ import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts"
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
 import { assertWindowsCurrentUserOnly, restrictWindowsToCurrentUser } from "../util/windows-user-acl.ts";
 import { collaborationIdentitySchema, collaborationPeerInvocation } from "./peer-protocol.ts";
+import { ensureCollaborationDirectory } from "./state-directory.ts";
 
 export interface CollaborationPeerCredential {
 	agentId: string;
@@ -61,9 +62,7 @@ export function writePeerCredentialFiles(
 ): void {
 	mkdirSync(join(stateDirectory, CREDENTIAL_ROOT), { recursive: true, mode: 0o700 });
 	const directory = jobDirectory(stateDirectory, jobId);
-	mkdirSync(directory, { recursive: true, mode: 0o700 });
-	if (lstatSync(directory).isSymbolicLink())
-		throw new Error("Collaboration credential directory cannot be a symlink.");
+	ensureCollaborationDirectory(directory, "credential directory");
 	if (POSIX) chmodSync(directory, 0o700);
 	else restrictWindowsToCurrentUser(directory, true);
 	for (const { agentId, token } of credentials) {

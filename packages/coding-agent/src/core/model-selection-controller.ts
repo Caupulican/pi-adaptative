@@ -20,11 +20,13 @@ import type { ExtensionRunner } from "./extensions/index.ts";
 import { interfaceText } from "./language/interface-text.ts";
 import type { ModelCapabilityProfile } from "./model-capability.ts";
 import type { ModelRegistry } from "./model-registry.ts";
+import type { ScopedModel } from "./model-resolver.ts";
 import { antigravityGeminiEffortFamily } from "./models/antigravity-effort.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
 import { OLLAMA_PROVIDER } from "./models/local-registration.ts";
 import type { OllamaRuntime } from "./models/local-runtime.ts";
 import { isLoopbackModelEndpoint } from "./models/model-endpoint.ts";
+import { formatModelRef } from "./models/model-identity.ts";
 import { matchesInstalledLocalModel } from "./models/model-ref.ts";
 import { isProbeAllFailed } from "./research/model-fitness.ts";
 
@@ -53,7 +55,7 @@ export interface ModelSelectionControllerDeps {
 	getExtensionRunner(): ExtensionRunner;
 	getAgentDir(): string;
 	/** Scoped models (--models flag), used by the cycle path. */
-	getScopedModels(): Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }>;
+	getScopedModels(): ScopedModel[];
 	/** The user-requested active tool set, re-applied when the model's capability class changes. */
 	getRequestedActiveToolNames(): string[] | undefined;
 	getActiveToolNames(): string[];
@@ -65,10 +67,8 @@ export interface ModelSelectionControllerDeps {
 	emit(event: AgentSessionEvent): void;
 	/** Context-window-usage warning check (session-owned, compaction-adjacent). */
 	checkContextWindowUsageWarning(): void;
-	/** Resolve the Ollama server URL for a model base URL (local-runtime controller). */
-	deriveOllamaServerUrl(modelBaseUrl: string): string;
-	/** Local Ollama runtime for the given server URL (used for the oversized-model risk check). */
-	getLocalRuntime(serverUrl: string): OllamaRuntime;
+	/** Local Ollama runtime for the model endpoint (used for the oversized-model risk check). */
+	getLocalRuntime(modelBaseUrl: string): OllamaRuntime;
 }
 
 export class ModelSelectionController {
@@ -81,7 +81,7 @@ export class ModelSelectionController {
 	private async _emitModelSelect(
 		nextModel: Model<Api>,
 		previousModel: Model<Api> | undefined,
-		source: "set" | "cycle" | "restore",
+		source: "set" | "cycle",
 	): Promise<void> {
 		if (modelsAreEqual(previousModel, nextModel)) return;
 		this.deps.emit({ type: "model_select" });
@@ -103,36 +103,43 @@ export class ModelSelectionController {
 		options: { persistSettings?: boolean } = {},
 		assertCurrent?: () => void,
 	): Promise<void> {
-		const previousModel = await this.deps.getSessionManager().queueMutation(() => {
+		await this._selectModel("set", () => ({ model }), assertCurrent, options);
+	}
+
+	/** Choose against the model at commit time, then notify observers outside the mutation queue. */
+	private async _selectModel(
+		source: "set" | "cycle",
+		choose: (current: Model<Api> | undefined) => ScopedModel,
+		assertCurrent?: () => void,
+		options: { persistSettings?: boolean } = {},
+	): Promise<Model<Api>> {
+		const { previousModel, model } = await this.deps.getSessionManager().queueMutation(() => {
 			assertCurrent?.();
 			const previousModel = this.deps.getModel();
-			if (this.deps.modelAccess?.().pinned && previousModel && !modelsAreEqual(previousModel, model))
+			const { model, thinkingLevel: explicitLevel } = choose(previousModel);
+			if (this.deps.modelAccess?.().pinned && previousModel && !modelsAreEqual(previousModel, model)) {
 				throw new Error(
-					interfaceText().sessions.model.pinned(
-						`${previousModel.provider}/${previousModel.id}`,
-						`${model.provider}/${model.id}`,
-					),
+					interfaceText().sessions.model.pinned(formatModelRef(previousModel), formatModelRef(model)),
 				);
-			if (!this.deps.getModelRegistry().hasConfiguredAuth(model)) {
-				throw new Error(`No API key for ${model.provider}/${model.id}`);
+			}
+			// Cycling already filtered the scoped list or obtained the registry's authenticated catalog.
+			if (source === "set" && !this.deps.getModelRegistry().hasConfiguredAuth(model)) {
+				throw new Error(`No API key for ${formatModelRef(model)}`);
 			}
 
 			const persistSettings = options.persistSettings ?? true;
-			const thinkingLevel = this._getThinkingLevelForModelSwitch();
+			const thinkingLevel = this._getThinkingLevelForModelSwitch(explicitLevel);
 			this.applyModel(model);
-			if (persistSettings) {
-				this.deps.getSettingsManager().setDefaultModelAndProvider(model.provider, model.id);
-			}
-
-			// Re-clamp thinking level for new model's capabilities
+			if (persistSettings) this.deps.getSettingsManager().setDefaultModelAndProvider(model.provider, model.id);
 			this.setThinkingLevel(thinkingLevel, { persistSettings });
 			this._resyncToolSurfaceForModel(assertCurrent);
-			return previousModel;
+			return { previousModel, model };
 		});
 
-		await this._emitModelSelect(model, previousModel, "set");
+		await this._emitModelSelect(model, previousModel, source);
 		this.deps.checkContextWindowUsageWarning();
 		await this._warnIfManualModelChoiceIsRisky(model);
+		return model;
 	}
 
 	/**
@@ -176,7 +183,7 @@ export class ModelSelectionController {
 	 *    is the exact failure the OOM report reproduced (llama-server needs the whole model resident).
 	 */
 	private async _warnIfManualModelChoiceIsRisky(model: Model<Api>): Promise<void> {
-		const canonicalRef = `${model.provider}/${model.id}`;
+		const canonicalRef = formatModelRef(model);
 		try {
 			const fitness = FitnessStore.forAgentDir(this.deps.getAgentDir())
 				.getForHost()
@@ -193,8 +200,7 @@ export class ModelSelectionController {
 
 		if (model.provider !== OLLAMA_PROVIDER || !isLoopbackModelEndpoint(model.baseUrl)) return;
 		try {
-			const serverUrl = this.deps.deriveOllamaServerUrl(model.baseUrl);
-			const installed = await this.deps.getLocalRuntime(serverUrl).list();
+			const installed = await this.deps.getLocalRuntime(model.baseUrl).list();
 			const entry = installed.find((candidate) => matchesInstalledLocalModel(model.id, candidate.name));
 			if (!entry) return;
 			const memoryBudget = totalmem() * 0.9;
@@ -221,86 +227,26 @@ export class ModelSelectionController {
 		direction: "forward" | "backward" = "forward",
 		assertCurrent?: () => void,
 	): Promise<ModelCycleResult | undefined> {
-		if (this.deps.getScopedModels().length > 0) {
-			return this._cycleScopedModel(direction, assertCurrent);
-		}
-		return this._cycleAvailableModel(direction, assertCurrent);
-	}
+		const scoped = this.deps.getScopedModels();
+		const registry = this.deps.getModelRegistry();
+		const choices = scoped.length ? scoped.filter(({ model }) => registry.hasConfiguredAuth(model)) : undefined;
+		const models = choices ? choices.map((entry) => entry.model) : await registry.getAvailable();
+		if (models.length <= 1) return undefined;
 
-	private async _cycleScopedModel(
-		direction: "forward" | "backward",
-		assertCurrent?: () => void,
-	): Promise<ModelCycleResult | undefined> {
-		const scopedModels = this.deps
-			.getScopedModels()
-			.filter((scoped) => this.deps.getModelRegistry().hasConfiguredAuth(scoped.model));
-		if (scopedModels.length <= 1) return undefined;
-
-		const { currentModel, nextModel } = await this.deps.getSessionManager().queueMutation(() => {
-			assertCurrent?.();
-			const currentModel = this.deps.getModel();
-			let currentIndex = scopedModels.findIndex((sm) => modelsAreEqual(sm.model, currentModel));
-
-			if (currentIndex === -1) currentIndex = 0;
-			const len = scopedModels.length;
-			const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
-			const next = scopedModels[nextIndex];
-			const thinkingLevel = this._getThinkingLevelForModelSwitch(next.thinkingLevel);
-
-			this.applyModel(next.model);
-			this.deps.getSettingsManager().setDefaultModelAndProvider(next.model.provider, next.model.id);
-
-			// Apply thinking level.
-			// - Explicit scoped model thinking level overrides current session level
-			// - Undefined scoped model thinking level inherits the current session preference
-			// setThinkingLevel clamps to model capabilities.
-			this.setThinkingLevel(thinkingLevel);
-			this._resyncToolSurfaceForModel(assertCurrent);
-			return { currentModel, nextModel: next.model };
-		});
-
-		return this.finishCycle(nextModel, currentModel, true);
-	}
-
-	private async _cycleAvailableModel(
-		direction: "forward" | "backward",
-		assertCurrent?: () => void,
-	): Promise<ModelCycleResult | undefined> {
-		const availableModels = await this.deps.getModelRegistry().getAvailable();
-		if (availableModels.length <= 1) return undefined;
-
-		const { currentModel, nextModel } = await this.deps.getSessionManager().queueMutation(() => {
-			assertCurrent?.();
-			const currentModel = this.deps.getModel();
-			let currentIndex = availableModels.findIndex((m) => modelsAreEqual(m, currentModel));
-
-			if (currentIndex === -1) currentIndex = 0;
-			const len = availableModels.length;
-			const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
-			const nextModel = availableModels[nextIndex];
-
-			const thinkingLevel = this._getThinkingLevelForModelSwitch();
-			this.applyModel(nextModel);
-			this.deps.getSettingsManager().setDefaultModelAndProvider(nextModel.provider, nextModel.id);
-
-			// Re-clamp thinking level for new model's capabilities
-			this.setThinkingLevel(thinkingLevel);
-			this._resyncToolSurfaceForModel(assertCurrent);
-			return { currentModel, nextModel };
-		});
-
-		return this.finishCycle(nextModel, currentModel, false);
-	}
-
-	private async finishCycle(
-		nextModel: Model<Api>,
-		currentModel: Model<Api> | undefined,
-		isScoped: boolean,
-	): Promise<ModelCycleResult> {
-		await this._emitModelSelect(nextModel, currentModel, "cycle");
-		this.deps.checkContextWindowUsageWarning();
-		await this._warnIfManualModelChoiceIsRisky(nextModel);
-		return { model: nextModel, thinkingLevel: this.deps.getThinkingLevel(), isScoped };
+		const model = await this._selectModel(
+			"cycle",
+			(current) => {
+				const index = Math.max(
+					0,
+					models.findIndex((candidate) => modelsAreEqual(candidate, current)),
+				);
+				const offset = direction === "forward" ? 1 : -1;
+				const next = (index + offset + models.length) % models.length;
+				return choices?.[next] ?? { model: models[next] };
+			},
+			assertCurrent,
+		);
+		return { model, thinkingLevel: this.deps.getThinkingLevel(), isScoped: choices !== undefined };
 	}
 
 	/**
@@ -309,8 +255,8 @@ export class ModelSelectionController {
 	 * Saves to session and settings only if the level actually changes.
 	 */
 	setThinkingLevel(level: ThinkingLevel, options: { persistSettings?: boolean } = {}): void {
-		const availableLevels = this.getAvailableThinkingLevels();
-		const effectiveLevel = availableLevels.includes(level) ? level : this._clampThinkingLevel(level, availableLevels);
+		const model = this.deps.getModel();
+		const effectiveLevel = model ? clampThinkingLevel(model, level) : THINKING_LEVELS.includes(level) ? level : "off";
 
 		// Only persist if actually changing
 		const previousLevel = this.deps.getAgent().state.thinkingLevel;
@@ -385,10 +331,5 @@ export class ModelSelectionController {
 			return this.deps.getSettingsManager().getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
 		}
 		return this.deps.getThinkingLevel();
-	}
-
-	private _clampThinkingLevel(level: ThinkingLevel, _availableLevels: ThinkingLevel[]): ThinkingLevel {
-		const model = this.deps.getModel();
-		return model ? (clampThinkingLevel(model, level) as ThinkingLevel) : "off";
 	}
 }

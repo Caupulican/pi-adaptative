@@ -60,14 +60,13 @@ export async function reofferAutoLearnProposals(ports: AutoLearnReofferPorts): P
 	const candidates: Array<{ handoffDir: string; runId: string; mtimeMs: number }> = [];
 	for (const { directory, runId } of selected) {
 		try {
-			const item = ports.handoffs.inspect(directory, runId);
-			if (item.kind === "pending") candidates.push({ handoffDir: directory, runId, mtimeMs: item.mtimeMs });
-			else if (item.kind === "recovery" && result.finalized.length < MAX_AUTO_LEARN_REOFFER_RECORDS) {
+			let item = ports.handoffs.inspect(directory, runId);
+			if (item.kind === "recovery" && result.finalized.length < MAX_AUTO_LEARN_REOFFER_RECORDS) {
 				const publication = ports.handoffs.recover(directory, runId, ports.sessionId, now());
-				const ready = publication.status === "persisted" ? ports.handoffs.inspect(directory, runId) : undefined;
-				if (ready?.kind === "pending") candidates.push({ handoffDir: directory, runId, mtimeMs: ready.mtimeMs });
-				else recordPublication(directory, runId, publication);
+				if (publication.status === "persisted") item = ports.handoffs.inspect(directory, runId);
+				if (item.kind !== "pending") recordPublication(directory, runId, publication);
 			}
+			if (item.kind === "pending") candidates.push({ handoffDir: directory, runId, mtimeMs: item.mtimeMs });
 		} catch (error) {
 			if (!isMissingFileError(error)) recordProblem(`${runId}: ${String(error).slice(0, 512)}`);
 		}

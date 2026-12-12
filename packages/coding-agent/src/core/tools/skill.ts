@@ -1,7 +1,7 @@
 import { type Static, Type } from "typebox";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
 import { checkSkillEvolutionEligibility } from "../session-skill-policy.ts";
-import type { AutoLearnSettings, AutonomySettings } from "../settings/settings-schema.ts";
 import type { SkillDiscovery } from "../skill-header-discovery.ts";
 import {
 	MAX_LOADED_SKILLS,
@@ -16,12 +16,6 @@ import {
 	type SkillVaultController,
 	type SkillVaultStatus,
 } from "../skill-vault.ts";
-
-/** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
-export interface SkillSettingsSource {
-	getAutoLearnSettings(): AutoLearnSettings;
-	getAutonomySettings(): Required<AutonomySettings>;
-}
 
 const skillLifecycleActions = [
 	Type.Literal("search"),
@@ -216,7 +210,7 @@ function statusText(result: SkillVaultStatus): string {
 }
 
 export interface SkillVaultToolOptions {
-	getSettingsManager?: () => SkillSettingsSource | undefined;
+	getSettingsManager?: () => AutoLearnSettingsSource | undefined;
 }
 
 /** One compact agent surface over the host-owned skill lifecycle. */
@@ -333,13 +327,8 @@ export function createSkillVaultToolDefinition(
 						};
 					}
 					const result = vault.exclude(input.name.trim(), input.reason.trim());
-					let evolution: { eligible: boolean; reason: string } | undefined;
-					const settingsManager = options?.getSettingsManager?.();
-					if (settingsManager) {
-						const autonomyMode = settingsManager.getAutonomySettings().mode;
-						const autoLearn = settingsManager.getAutoLearnSettings();
-						evolution = checkSkillEvolutionEligibility(autonomyMode, autoLearn);
-					}
+					const settings = options?.getSettingsManager?.();
+					const evolution = settings && checkSkillEvolutionEligibility(readAutoLearnPolicy(settings));
 					if (!result.ok) {
 						return {
 							content: [{ type: "text" as const, text: `skill exclude failed: ${result.message}` }],
@@ -412,10 +401,8 @@ export function createSkillVaultToolDefinition(
 							isError: true,
 						};
 					}
-					const settingsManager = options?.getSettingsManager?.();
-					const autonomyMode = settingsManager?.getAutonomySettings().mode ?? "off";
-					const autoLearn = settingsManager?.getAutoLearnSettings();
-					const evolution = checkSkillEvolutionEligibility(autonomyMode, autoLearn);
+					const settings = options?.getSettingsManager?.();
+					const evolution = checkSkillEvolutionEligibility(settings && readAutoLearnPolicy(settings));
 					if (!evolution.eligible) {
 						return {
 							content: [

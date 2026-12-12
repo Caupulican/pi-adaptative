@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import type { ExecutionAttachment, ExecutionContext } from "../../kernel/utils/paths.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { TaskDirectoryBinding, TaskDirectoryState } from "./task-directory-state.ts";
 
 // A valid 4096-character root plus relative path can expand sixfold in JSON. Keep enough
@@ -16,7 +16,7 @@ interface TaskDirectoryStatus {
 /** Read-only, whole-row pagination. A cursor identifies a snapshot, never an execution grant. */
 export function projectTaskDirectoryStatus(status: TaskDirectoryStatus, cursor?: string) {
 	const { state, ...context } = status;
-	const fingerprint = createHash("sha256").update(JSON.stringify(status)).digest("hex");
+	const fingerprint = sha256Json(status);
 	const total = state.workspaces.length + state.bindings.length;
 	let offset = 0;
 	if (cursor !== undefined) {

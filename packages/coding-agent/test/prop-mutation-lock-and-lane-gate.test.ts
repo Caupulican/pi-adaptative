@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import * as fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import { MutationLockScope } from "../src/core/tools/file-mutation-queue.ts";
@@ -9,6 +9,7 @@ import {
 	isPathOutsideLane,
 	resolveLaneMutationPath,
 } from "../src/core/worktree-sync/lane-gate.ts";
+import { pathContains, relativePathInside } from "../src/kernel/utils/paths.ts";
 
 describe("prop: MutationLockScope mutual exclusion & WorktreeLaneGate containment", () => {
 	const tempDirs: string[] = [];
@@ -73,6 +74,31 @@ describe("prop: MutationLockScope mutual exclusion & WorktreeLaneGate containmen
 			),
 			{ numRuns: 70 },
 		);
+	});
+
+	it("compares whole path segments in the selected dialect", () => {
+		expect(relativePathInside(tmpdir(), tmpdir())).toBe("");
+		expect(relativePathInside(tmpdir(), join(tmpdir(), "..notes"))).toBeUndefined();
+		expect(relativePathInside(tmpdir(), join(tmpdir(), "folder", "file"))).toBe("folder/file");
+		expect(pathContains("/root", "/root", posix)).toBe(true);
+		expect(pathContains("/root", "/root/..notes", posix)).toBe(true);
+		expect(pathContains("/root", "/root/../root2", posix)).toBe(false);
+		expect(pathContains("C:/lane", "c:/LANE/new", win32)).toBe(true);
+		expect(pathContains("C:/lane", "D:/lane/new", win32)).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")("follows dangling lane links and rejects unresolved cycles", () => {
+		const base = mkdtempSync(join(tmpdir(), "pi-lane-link-"));
+		tempDirs.push(base);
+		const lane = join(base, "lane");
+		mkdirSync(lane);
+		symlinkSync("../elsewhere", join(lane, "out"));
+		symlinkSync("future", join(lane, "in"));
+		symlinkSync("loop", join(lane, "loop"));
+		expect(resolveLaneMutationPath(lane, "out")).toBeUndefined();
+		expect(resolveLaneMutationPath(lane, "out/next")).toBeUndefined();
+		expect(resolveLaneMutationPath(lane, "loop")).toBeUndefined();
+		expect(resolveLaneMutationPath(lane, "in/next")).toBe(join(lane, "in", "next"));
 	});
 
 	it("WorktreeLaneGate path helpers reject parent traversal escapes and keep inside paths consistent", () => {

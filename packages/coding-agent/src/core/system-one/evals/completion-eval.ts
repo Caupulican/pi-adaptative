@@ -505,22 +505,25 @@ function git(cwd: string, args: string[]): string {
 	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
 
+function writeFiles(root: string, files?: Readonly<Record<string, string>>): void {
+	for (const [path, content] of Object.entries(files ?? {})) {
+		const file = join(root, path);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, content);
+	}
+}
+
 /** A scratch repository whose base commit predates the goal, then the case's changes on top. */
 async function scratchRepository(
+	root: string,
 	testCase: CompletionEvalCase,
 	goalStartedAt: string,
-): Promise<{ root: string; baseline: WorkBaseline }> {
-	const root = mkdtempSync(join(tmpdir(), "pi-completion-eval-"));
-	const write = (files: Readonly<Record<string, string>> | undefined) => {
-		for (const [path, content] of Object.entries(files ?? {})) {
-			mkdirSync(dirname(join(root, path)), { recursive: true });
-			writeFileSync(join(root, path), content);
-		}
-	};
+): Promise<WorkBaseline> {
+	mkdirSync(root);
 	git(root, ["init", "-q"]);
 	git(root, ["config", "core.autocrlf", "false"]);
 	writeFileSync(join(root, "README.md"), "# fixture\n");
-	write(testCase.repositoryBase);
+	writeFiles(root, testCase.repositoryBase);
 	const baseDate = new Date(Date.parse(goalStartedAt) - 60_000).toISOString();
 	execFileSync("git", ["add", "."], { cwd: root });
 	execFileSync(
@@ -539,8 +542,8 @@ async function scratchRepository(
 		{ cwd: root, env: { ...process.env, GIT_AUTHOR_DATE: baseDate, GIT_COMMITTER_DATE: baseDate } },
 	);
 	const baseline = await captureWorkBaseline(root);
-	write(testCase.repositoryChanges);
-	return { root, baseline };
+	writeFiles(root, testCase.repositoryChanges);
+	return baseline;
 }
 
 /** The goal as a session builds it: requirements, evidence, each requirement satisfied by its evidence. */
@@ -659,13 +662,13 @@ export async function evaluateCompletionOnce(
 	answers?: Record<string, unknown>;
 }> {
 	const now = new Date().toISOString();
-	const machine = mkdtempSync(join(tmpdir(), "pi-completion-eval-machine-"));
-	for (const [path, content] of Object.entries(testCase.machine ?? {})) {
-		mkdirSync(dirname(join(machine, path)), { recursive: true });
-		writeFileSync(join(machine, path), content);
-	}
-	const { root: cwd, baseline } = await scratchRepository(testCase, now);
+	const scratch = mkdtempSync(join(tmpdir(), "pi-completion-eval-"));
 	try {
+		const machine = join(scratch, "machine");
+		mkdirSync(machine);
+		writeFiles(machine, testCase.machine);
+		const cwd = join(scratch, "repository");
+		const baseline = await scratchRepository(cwd, testCase, now);
 		// The goal tool's completion order: rerun every requirement check first; a failed one refuses
 		// completion before System One is asked.
 		const proof = await proveRequirementChecks({
@@ -728,7 +731,7 @@ export async function evaluateCompletionOnce(
 			});
 		controller.setTruthSource(() => projectCanonicalTruth({ goal, currentRevision: revision }));
 		controller.setWorkDiffSource(() => readWorkDiff(cwd, baseline));
-		const verdict = await controller.executeCompletionTransaction(false, { persistTerminal: false });
+		const verdict = await controller.executeCompletionTransaction(false);
 		// System One's raw answers for every question it was asked: what calibration is measured on.
 		const answers = Object.assign({}, ...store.snapshot().decisions.map((decision) => decision.answers));
 		return {
@@ -739,8 +742,7 @@ export async function evaluateCompletionOnce(
 			answers,
 		};
 	} finally {
-		rmSync(cwd, { recursive: true, force: true });
-		rmSync(machine, { recursive: true, force: true });
+		rmSync(scratch, { recursive: true, force: true });
 	}
 }
 

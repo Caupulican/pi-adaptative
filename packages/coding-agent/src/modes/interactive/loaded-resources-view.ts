@@ -124,79 +124,55 @@ export function renderLoadedResources(host: LoadedResourcesViewHost, options: Lo
 			);
 		}
 
+		const addScopedSection = (
+			title: string,
+			items: Parameters<typeof resourceDisplay.formatScopeGroups>[0],
+			labels: () => string[],
+			format?: Parameters<typeof resourceDisplay.formatScopeGroups>[1],
+		) => {
+			if (!items.length) return;
+			const listing = resourceDisplay.formatScopeGroups(items, format);
+			addLoadedSection(title, formatCompactList(labels()), listing);
+		};
 		const skills = resourceLoader.getActiveSkills();
-		if (skills.length > 0) {
-			const groups = resourceDisplay.buildScopeGroups(
-				skills.map((skill) => ({ path: skill.filePath, sourceInfo: skill.sourceInfo })),
-			);
-			const skillList = resourceDisplay.formatScopeGroups(groups, {
-				formatPath: (item) => resourceDisplay.formatDisplayPath(item.path),
-				formatPackagePath: (item) => resourceDisplay.getShortPath(item.path, item.sourceInfo),
-			});
-			addLoadedSection(words.skills, formatCompactList(skills.map((skill) => skill.name)), skillList);
-		}
+		addScopedSection(
+			words.skills,
+			skills.map(({ filePath, sourceInfo }) => ({ path: filePath, sourceInfo })),
+			() => skills.map(({ name }) => name),
+		);
 
 		const templates = host.session.promptTemplates;
 		if (templates.length > 0) {
-			const groups = resourceDisplay.buildScopeGroups(
-				templates.map((template) => ({ path: template.filePath, sourceInfo: template.sourceInfo })),
-			);
-			const templateByPath = new Map(templates.map((template) => [template.filePath, template]));
-			const templateList = resourceDisplay.formatScopeGroups(groups, {
-				formatPath: (item) => {
-					const template = templateByPath.get(item.path);
-					return template ? `/${template.name}` : resourceDisplay.formatDisplayPath(item.path);
-				},
-				formatPackagePath: (item) => {
-					const template = templateByPath.get(item.path);
-					return template ? `/${template.name}` : resourceDisplay.formatDisplayPath(item.path);
-				},
-			});
-			addLoadedSection(
+			const labels = templates.map(({ name }) => `/${name}`);
+			const templateByPath = new Map(templates.map(({ filePath }, index) => [filePath, labels[index]]));
+			addScopedSection(
 				words.prompts,
-				formatCompactList(templates.map((template) => `/${template.name}`)),
-				templateList,
+				templates.map(({ filePath, sourceInfo }) => ({ path: filePath, sourceInfo })),
+				() => labels,
+				(item) => templateByPath.get(item.path) ?? resourceDisplay.formatDisplayPath(item.path),
 			);
 		}
 
-		if (extensions.length > 0) {
-			const groups = resourceDisplay.buildScopeGroups(extensions);
-			const extensionList = resourceDisplay.formatScopeGroups(groups, {
-				formatPath: (item) => resourceDisplay.formatExtensionDisplayPath(item.path),
-				formatPackagePath: (item) =>
-					resourceDisplay.formatExtensionDisplayPath(resourceDisplay.getShortPath(item.path, item.sourceInfo)),
-			});
-			addLoadedSection(
-				words.extensions,
-				formatCompactList(resourceDisplay.getCompactExtensionLabels(extensions)),
-				extensionList,
-			);
-		}
-
-		const customThemes = themesResult.themes.filter((loadedTheme) => loadedTheme.sourcePath);
-		if (customThemes.length > 0) {
-			const groups = resourceDisplay.buildScopeGroups(
-				customThemes.map((loadedTheme) => ({
-					path: loadedTheme.sourcePath!,
-					sourceInfo: loadedTheme.sourceInfo,
-				})),
-			);
-			const themeList = resourceDisplay.formatScopeGroups(groups, {
-				formatPath: (item) => resourceDisplay.formatDisplayPath(item.path),
-				formatPackagePath: (item) => resourceDisplay.getShortPath(item.path, item.sourceInfo),
-			});
-			addLoadedSection(
-				words.themes,
-				formatCompactList(
-					customThemes.map(
-						(loadedTheme) =>
-							loadedTheme.name ??
-							resourceDisplay.getCompactPathLabel(loadedTheme.sourcePath!, loadedTheme.sourceInfo),
-					),
+		addScopedSection(
+			words.extensions,
+			extensions,
+			() => resourceDisplay.getCompactExtensionLabels(extensions),
+			(item, packaged) =>
+				resourceDisplay.formatExtensionDisplayPath(
+					packaged ? resourceDisplay.getShortPath(item.path, item.sourceInfo) : item.path,
 				),
-				themeList,
-			);
-		}
+		);
+
+		const themes = themesResult.themes.filter((loadedTheme) => loadedTheme.sourcePath);
+		addScopedSection(
+			words.themes,
+			themes.map(({ sourcePath, sourceInfo }) => ({ path: sourcePath!, sourceInfo })),
+			() =>
+				themes.map(
+					({ sourcePath, sourceInfo, name }) =>
+						name ?? resourceDisplay.getCompactPathLabel(sourcePath!, sourceInfo),
+				),
+		);
 	}
 
 	if (!showDiagnostics) return;

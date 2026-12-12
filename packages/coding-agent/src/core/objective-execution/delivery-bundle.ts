@@ -27,7 +27,12 @@ export type SideEffectReceipt<T> =
 	| { readonly state: "attempted"; readonly detail: T }
 	| { readonly state: "succeeded"; readonly detail: T }
 	| { readonly state: "proven"; readonly detail: T }
-	| { readonly state: "failed"; readonly error: string; readonly detail?: T };
+	| {
+			readonly state: "failed";
+			readonly error: string;
+			readonly detail?: T;
+			readonly candidateChangedBeforeDispatch?: true;
+	  };
 
 export function sideEffectSucceeded<T>(
 	receipt: SideEffectReceipt<T> | undefined,

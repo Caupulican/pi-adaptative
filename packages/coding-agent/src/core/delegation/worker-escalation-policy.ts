@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { ORCHESTRATION_THINKING_LEVELS, type OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 import type {
 	AbandonReason,
@@ -103,7 +103,7 @@ export function escalationSignature(
 	thinking: string,
 ): string {
 	const material = JSON.stringify([nodeId, [...requirementIds].sort(), modelRef, thinking]);
-	return `sig-${createHash("sha256").update(material).digest("hex").slice(0, 24)}`;
+	return `sig-${sha256Hex(material).slice(0, 24)}`;
 }
 
 /** One thinking step above `level`, bounded by the model's ceiling; undefined when the ceiling is reached. */
@@ -117,7 +117,7 @@ export function nextThinkingLevel(
 }
 
 function askSignature(nodeId: string, blocker: BlockerCode): string {
-	return `ask-${createHash("sha256").update(`${nodeId}\u0000${blocker}`).digest("hex").slice(0, 24)}`;
+	return `ask-${sha256Hex(`${nodeId}\u0000${blocker}`).slice(0, 24)}`;
 }
 
 /**

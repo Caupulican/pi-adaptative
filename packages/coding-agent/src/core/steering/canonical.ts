@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { strictCanonicalJson } from "../../kernel/utils/strict-canonical-json.ts";
 
 export { strictCanonicalJson, withoutUndefinedMembers } from "../../kernel/utils/strict-canonical-json.ts";
@@ -28,12 +28,10 @@ export function canonicalJson(value: unknown): string {
  * inputs across object key order and omitted fields. Decision states and durable identities use strictCanonicalDigest.
  */
 export function canonicalDigest(value: unknown): string {
-	return createHash("sha256")
-		.update(canonicalJson(value ?? null))
-		.digest("hex");
+	return sha256Hex(canonicalJson(value ?? null));
 }
 
 /** SHA-256 of the strict canonical JSON: the digest of an identity value made only of JSON data. */
 export function strictCanonicalDigest(value: unknown): string {
-	return createHash("sha256").update(strictCanonicalJson(value)).digest("hex");
+	return sha256Hex(strictCanonicalJson(value));
 }

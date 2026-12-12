@@ -11,7 +11,7 @@
  * parses; the file-store owns the write transaction and the reflection controller owns admission.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
 export type UserPreferenceBasis = "explicit" | "inferred" | "unverified";
 
@@ -56,7 +56,7 @@ const TRAILER_RE =
 export function newUserPreferenceId(text: string, scope?: UserPreferenceScope): string {
 	const normalized = text.toLowerCase().replace(/\s+/g, " ").trim();
 	const keyed = scope?.kind === "project" ? `project=${scope.projectKey}\n${normalized}` : normalized;
-	return createHash("sha256").update(keyed).digest("hex").slice(0, 8);
+	return sha256Hex(keyed).slice(0, 8);
 }
 
 /** Two scopes name the same applicability set. */

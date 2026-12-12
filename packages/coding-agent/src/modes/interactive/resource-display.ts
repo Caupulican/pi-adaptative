@@ -12,6 +12,7 @@ import * as path from "node:path";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
+import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 
@@ -52,13 +53,7 @@ export function getShortPath(fullPath: string, sourceInfo?: SourceInfo): string 
 		}
 
 		const relativePath = path.relative(path.resolve(baseDir), path.resolve(fullPath));
-		if (
-			relativePath &&
-			relativePath !== "." &&
-			!relativePath.startsWith("..") &&
-			!relativePath.startsWith(`..${path.sep}`) &&
-			!path.isAbsolute(relativePath)
-		) {
+		if (relativePath && relativePath !== "." && isRelativeLabel(relativePath)) {
 			return relativePath.replace(/\\/g, "/");
 		}
 	}
@@ -231,74 +226,42 @@ export function getScopeGroup(sourceInfo?: SourceInfo): "user" | "project" | "pa
 	return "path";
 }
 
-export function buildScopeGroups(items: Array<{ path: string; sourceInfo?: SourceInfo }>): Array<{
-	scope: "user" | "project" | "path";
-	paths: Array<{ path: string; sourceInfo?: SourceInfo }>;
-	packages: Map<string, Array<{ path: string; sourceInfo?: SourceInfo }>>;
-}> {
-	const groups: Record<
-		"user" | "project" | "path",
-		{
-			scope: "user" | "project" | "path";
-			paths: Array<{ path: string; sourceInfo?: SourceInfo }>;
-			packages: Map<string, Array<{ path: string; sourceInfo?: SourceInfo }>>;
-		}
-	> = {
-		user: { scope: "user", paths: [], packages: new Map() },
-		project: { scope: "project", paths: [], packages: new Map() },
-		path: { scope: "path", paths: [], packages: new Map() },
-	};
-
-	for (const item of items) {
-		const groupKey = getScopeGroup(item.sourceInfo);
-		const group = groups[groupKey];
-		const source = item.sourceInfo?.source ?? "local";
-
-		if (isPackageSource(item.sourceInfo)) {
-			const list = group.packages.get(source) ?? [];
-			list.push(item);
-			group.packages.set(source, list);
-		} else {
-			group.paths.push(item);
-		}
-	}
-
-	return [groups.project, groups.user, groups.path].filter(
-		(group) => group.paths.length > 0 || group.packages.size > 0,
-	);
+interface ScopedResource {
+	path: string;
+	sourceInfo?: SourceInfo;
 }
 
 export function formatScopeGroups(
-	groups: Array<{
-		scope: "user" | "project" | "path";
-		paths: Array<{ path: string; sourceInfo?: SourceInfo }>;
-		packages: Map<string, Array<{ path: string; sourceInfo?: SourceInfo }>>;
-	}>,
-	options: {
-		formatPath: (item: { path: string; sourceInfo?: SourceInfo }) => string;
-		formatPackagePath: (item: { path: string; sourceInfo?: SourceInfo }, source: string) => string;
-	},
+	items: readonly ScopedResource[],
+	format: (item: ScopedResource, packaged: boolean) => string = (item, packaged) =>
+		packaged ? getShortPath(item.path, item.sourceInfo) : formatDisplayPath(item.path),
 ): string {
-	const lines: string[] = [];
-
-	for (const group of groups) {
-		lines.push(`  ${theme.fg("accent", interfaceText().resources.scope[group.scope])}`);
-
-		const sortedPaths = [...group.paths].sort((a, b) => a.path.localeCompare(b.path));
-		for (const item of sortedPaths) {
-			lines.push(theme.fg("dim", `    ${options.formatPath(item)}`));
-		}
-
-		const sortedPackages = Array.from(group.packages.entries()).sort(([a], [b]) => a.localeCompare(b));
-		for (const [source, items] of sortedPackages) {
-			lines.push(`    ${theme.fg("mdLink", source)}`);
-			const sortedPackagePaths = [...items].sort((a, b) => a.path.localeCompare(b.path));
-			for (const item of sortedPackagePaths) {
-				lines.push(theme.fg("dim", `      ${options.formatPackagePath(item, source)}`));
-			}
-		}
+	const groups = new Map<ReturnType<typeof getScopeGroup>, Map<string | undefined, ScopedResource[]>>();
+	for (const item of items) {
+		const scope = getScopeGroup(item.sourceInfo);
+		const group = groups.get(scope) ?? new Map<string | undefined, ScopedResource[]>();
+		groups.set(scope, group);
+		const source = isPackageSource(item.sourceInfo) ? item.sourceInfo?.source : undefined;
+		const paths = group.get(source) ?? [];
+		paths.push(item);
+		group.set(source, paths);
 	}
 
+	const lines: string[] = [];
+	for (const scope of ["project", "user", "path"] as const) {
+		const group = groups.get(scope);
+		if (!group) continue;
+		lines.push(`  ${theme.fg("accent", interfaceText().resources.scope[scope])}`);
+		// Local paths precede package headings. Sort only the private grouped arrays.
+		const sources = [...group.entries()].sort(([a], [b]) => (a ?? "").localeCompare(b ?? ""));
+		for (const [source, paths] of sources) {
+			const packaged = source !== undefined;
+			if (packaged) lines.push(`    ${theme.fg("mdLink", source)}`);
+			paths.sort((a, b) => a.path.localeCompare(b.path));
+			for (const item of paths)
+				lines.push(theme.fg("dim", `${packaged ? "      " : "    "}${format(item, packaged)}`));
+		}
+	}
 	return lines.join("\n");
 }
 

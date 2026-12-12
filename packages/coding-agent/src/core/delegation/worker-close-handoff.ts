@@ -10,16 +10,16 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
+import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import type { AgentBindingContract } from "../orchestration/contracts.ts";
 import type { SpecialistContextClaim } from "../orchestration/specialist-context-ownership.ts";
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import {
+	attemptAwaitsDispatch,
+	isLeasedOrRunningAttemptStatus,
+	type TaskRuntimeProjection,
+} from "../orchestration/task-runtime-state.ts";
 
 type CloseProjection = Pick<TaskRuntimeProjection, "agents" | "attempts">;
-
-/** A close leaves an attempt that is not executing as it is: nothing runs for a queued attempt or a suspended one. */
-export function attemptStaysAtClose(attempt: Pick<AttemptRuntimeState, "status"> | undefined): boolean {
-	return attempt?.status === "queued" || attempt?.status === "suspended";
-}
 
 /** What the handoff reads and writes of the closing controller. */
 export interface CloseHandoffPort {
@@ -41,22 +41,20 @@ export interface CloseHandoffPort {
 	step(label: string, run: () => void): void;
 }
 
-/** The agent an attempt runs on: the one it is bound to, or the one its dispatch names before it is bound. */
-function agentOf(attempt: AttemptRuntimeState): string {
-	return attempt.agentId ?? attempt.dispatch.logicalLaneId ?? attempt.taskId;
-}
-
 /** A worker's attempts the close left as they are, each with what identifies it while the handoff is written. */
 function unfinishedAttemptsOf(projection: CloseProjection, agentId: string): readonly unknown[] {
 	return Object.values(projection.attempts)
-		.filter((attempt) => attemptStaysAtClose(attempt) && agentOf(attempt) === agentId)
+		.filter(
+			(attempt) => attemptAwaitsDispatch(attempt) && (workerIdForAttempt(attempt) ?? attempt.taskId) === agentId,
+		)
 		.map((attempt) => [attempt.attemptId, attempt.status, attempt.lease]);
 }
 
 /** An attempt of this worker still holds a live lease: its suspension failed, so its context is not handed off. */
 function executes(projection: CloseProjection, agentId: string): boolean {
 	return Object.values(projection.attempts).some(
-		(attempt) => (attempt.status === "leased" || attempt.status === "running") && agentOf(attempt) === agentId,
+		(attempt) =>
+			isLeasedOrRunningAttemptStatus(attempt.status) && (workerIdForAttempt(attempt) ?? attempt.taskId) === agentId,
 	);
 }
 

@@ -1,5 +1,4 @@
-import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
-import { blockingSleepMs } from "./atomic-file.ts";
+import { blockingSleepMs, SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 
 /** The port is the kernel's (its retry backoff runs on it); every session owner below takes one. */
 export {

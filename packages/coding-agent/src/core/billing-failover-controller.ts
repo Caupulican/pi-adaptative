@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, rmSync } from "node:fs";
 import type { Api, AssistantMessage, Model } from "@caupulican/pi-ai";
 import { modelsAreEqual } from "@caupulican/pi-ai/models";
 import type { Agent } from "../kernel/agent.ts";
@@ -8,7 +7,10 @@ import { decideBillingFailover } from "./billing-failover.ts";
 import { interfaceText } from "./language/interface-text.ts";
 import { defaultModelPerProvider, resolveDefaultModelForProvider } from "./model-resolver.ts";
 import type { ModelRouterFailoverStatus } from "./model-router/status.ts";
+import { providerExhaustionsDir } from "./provider-admission/ledger.ts";
+import { providerRecordPath, providerRecordPaths } from "./provider-admission/record-storage.ts";
 import { writeFileAtomicSync } from "./util/atomic-file.ts";
+import type { TimerSource } from "./util/timer-port.ts";
 
 /** The model registry members this module uses, declared by the module itself; the composition root passes the ModelRegistry. */
 export interface BillingFailoverControllerModelSource {
@@ -23,6 +25,12 @@ export interface BillingFailoverControllerModelSource {
  * model reached through the provider's credential (`provider`, recorded as `<provider>/*`).
  */
 export type ExhaustionScope = "model" | "provider";
+
+/** Share recorded expiries across processes on the admission clock. */
+export function sharedExhaustions(agentDir: string, timers: TimerSource): ExhaustedProviderRegistry {
+	const clock = timers.port("provider-admission");
+	return new ExhaustedProviderRegistry(providerExhaustionsDir(agentDir), () => clock.now());
+}
 
 /**
  * Models and providers known to be exhausted (billing or quota). With a `storeDir` the registry is
@@ -49,9 +57,8 @@ export class ExhaustedProviderRegistry {
 		this.exhausted.set(key, until);
 		if (this.storeDir && until !== undefined) {
 			try {
-				mkdirSync(this.storeDir, { recursive: true });
 				writeFileAtomicSync(
-					this.storePath(key),
+					providerRecordPath(this.storeDir, key, "ref"),
 					`${JSON.stringify({ ref: key, until, pid: process.pid, recordedAt: this.now() })}\n`,
 					{ mode: 0o600 },
 				);
@@ -80,27 +87,36 @@ export class ExhaustedProviderRegistry {
 			if (until === undefined || this.now() < until) return true;
 			this.exhausted.delete(key);
 		}
-		const shared = this.readShared(key);
-		if (shared === undefined) return false;
+		if (!this.storeDir) return false;
+		const path = providerRecordPath(this.storeDir, key, "ref");
+		const record = this.readShared(path);
+		// Escaped file names can collide. A different model's record never proves exhaustion for this one.
+		if (record?.ref !== key) return false;
+		const shared = record.until;
+		if (typeof shared !== "number" || !Number.isFinite(shared)) return false;
 		if (this.now() < shared) {
 			this.exhausted.set(key, shared);
 			return true;
 		}
-		rmSync(this.storePath(key), { force: true });
+		rmSync(path, { force: true });
 		return false;
 	}
 
-	private storePath(key: string): string {
-		return join(this.storeDir ?? "", `${key.replace(/[^A-Za-z0-9_.-]/g, "_")}.json`);
+	private readShared(path: string): { ref: string; until?: unknown } | undefined {
+		try {
+			const record = JSON.parse(readFileSync(path, "utf-8"));
+			if (typeof record?.ref === "string") return record;
+		} catch {
+			// A missing or half-written entry names nothing yet.
+		}
+		return undefined;
 	}
 
-	private readShared(key: string): number | undefined {
-		if (!this.storeDir) return undefined;
-		try {
-			const parsed = JSON.parse(readFileSync(this.storePath(key), "utf-8")) as { until?: unknown };
-			return typeof parsed.until === "number" && Number.isFinite(parsed.until) ? parsed.until : undefined;
-		} catch {
-			return undefined;
+	private *sharedEntries() {
+		if (!this.storeDir) return;
+		for (const path of providerRecordPaths(this.storeDir)) {
+			const record = this.readShared(path);
+			if (record) yield { path, ref: record.ref };
 		}
 	}
 
@@ -111,32 +127,19 @@ export class ExhaustedProviderRegistry {
 	clearProvider(provider: string): void {
 		const matches = (key: string) => key.split("/")[0] === provider;
 		for (const key of [...this.exhausted.keys()]) if (matches(key)) this.exhausted.delete(key);
-		if (!this.storeDir || !existsSync(this.storeDir)) return;
-		for (const name of readdirSync(this.storeDir)) {
-			if (!name.endsWith(".json")) continue;
+		for (const { path, ref } of this.sharedEntries()) {
+			if (!matches(ref)) continue;
 			try {
-				const parsed = JSON.parse(readFileSync(join(this.storeDir, name), "utf-8")) as { ref?: unknown };
-				if (typeof parsed.ref === "string" && matches(parsed.ref))
-					rmSync(join(this.storeDir, name), { force: true });
+				rmSync(path, { force: true });
 			} catch {
-				// A half-written entry names nothing yet.
+				// A reset still clears other models when one file cannot be removed.
 			}
 		}
 	}
 
 	snapshot(): string[] {
 		const keys = new Set(this.exhausted.keys());
-		if (this.storeDir && existsSync(this.storeDir)) {
-			for (const name of readdirSync(this.storeDir)) {
-				if (!name.endsWith(".json")) continue;
-				try {
-					const parsed = JSON.parse(readFileSync(join(this.storeDir, name), "utf-8")) as { ref?: unknown };
-					if (typeof parsed.ref === "string") keys.add(parsed.ref);
-				} catch {
-					// Skip a half-written entry.
-				}
-			}
-		}
+		for (const { ref } of this.sharedEntries()) keys.add(ref);
 		return [...keys].filter((key) => this.isExhaustedKey(key)).sort();
 	}
 }

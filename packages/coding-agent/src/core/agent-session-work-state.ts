@@ -7,7 +7,7 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { isInterruptedAssistantStopReason } from "./agent-session-contracts.ts";
-import type { LaneRecord } from "./autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "./autonomy/lane-tracker.ts";
 import type { BackgroundLaneController } from "./background-lane-controller.ts";
 import type { BackgroundToolTaskController } from "./background-tool-task-controller.ts";
 import type { ForegroundRecoveryController } from "./foreground-recovery-controller.ts";
@@ -16,21 +16,18 @@ import type { GoalSessionController } from "./goals/goal-session-controller.ts";
 import { type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
 import { getResumableHumanInputSnapshot } from "./human-input.ts";
 import { ObjectiveExecutionInterruptedError } from "./objective-execution/current-objective-execution.ts";
+import { IndependentObserverSet } from "./observer-dispatch.ts";
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime.ts";
+import { isLeasedOrRunningAttemptStatus } from "./orchestration/task-runtime-state.ts";
 import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
-import { hasRunningBackgroundedToolCall } from "./session-settlement.ts";
-import {
-	deriveSessionWorkState,
-	type SessionWorkerFacts,
-	type SessionWorkerState,
-	type SessionWorkStateInput,
-} from "./session-work-state.ts";
+import { deriveSessionWorkState, type SessionWorkerFacts, type SessionWorkerState } from "./session-work-state.ts";
 
 export interface AgentSessionWorkStatePorts {
 	getForegroundActivity(): { sessionId: string; epoch?: number; busy: boolean };
 	backgroundLanes(): BackgroundLaneController;
 	backgroundToolTasks(): BackgroundToolTaskController;
 	hasPendingIdleContinuation(): boolean;
+	deliverablePendingMessageCount(): number;
 	getGoalStateSnapshot(): GoalState | undefined;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -41,13 +38,115 @@ export interface AgentSessionWorkStatePorts {
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	goals(): GoalSessionController;
 	isDisposed(): boolean;
+	emitSettled(): Promise<void>;
+	warn(message: string): void;
 }
 
 export class AgentSessionWorkState {
 	private readonly ports: AgentSessionWorkStatePorts;
+	private readonly background = new IndependentObserverSet<() => void>();
+	private queued = false;
+	private cancelPending?: () => void;
 
 	constructor(ports: AgentSessionWorkStatePorts) {
 		this.ports = ports;
+	}
+
+	/** Includes preparation leases, tree rewrites and every armed continuation. Held owner input cannot run itself. */
+	isForegroundSettled(): boolean {
+		return (
+			!this.ports.isDisposed() &&
+			!this.ports.foregroundRecovery().isForegroundOccupied &&
+			!this.ports.isCompacting() &&
+			this.ports.deliverablePendingMessageCount() === 0 &&
+			!this.ports.hasPendingIdleContinuation()
+		);
+	}
+
+	/** Activity observers see the state after a terminal has moved from its lane to its delivery owner. */
+	readonly backgroundChanged = (): void => {
+		if (this.queued || !this.background.size) return;
+		this.queued = true;
+		queueMicrotask(() => {
+			this.queued = false;
+			this.background.notify(
+				(listener) => listener(),
+				() => this.ports.warn("Session activity observer failed."),
+			);
+		});
+	};
+
+	subscribeActivity(listener: () => void): () => void {
+		// Foreground recovery also wakes on continuation and self-compaction changes.
+		const offForeground = this.ports.foregroundRecovery().subscribeActivity(listener);
+		const offBackground = this.background.subscribe(listener);
+		return () => {
+			offForeground();
+			offBackground();
+		};
+	}
+
+	isSettled(): boolean {
+		return (
+			this.isForegroundSettled() &&
+			!this.ports.backgroundToolTasks().hasActivity &&
+			!this.ports.backgroundLanes().hasActivity
+		);
+	}
+
+	cancelSettlement(): void {
+		this.cancelPending?.();
+	}
+
+	/** Called after prompt release. A detached handoff may need the same lease, so never wait inline for it. */
+	async settlePrompt(signal: AbortSignal, assertBranch: () => void): Promise<void> {
+		this.cancelSettlement();
+		if (signal.aborted || this.ports.isDisposed()) return;
+		const cancel = () => {
+			if (this.cancelPending !== cancel) return;
+			this.cancelPending = undefined;
+			off();
+			signal.removeEventListener("abort", cancel);
+		};
+		const ready = () => {
+			if (this.cancelPending !== cancel) return false;
+			try {
+				assertBranch();
+			} catch {
+				cancel();
+				return false;
+			}
+			if (signal.aborted || this.ports.isDisposed()) cancel();
+			return this.cancelPending === cancel && this.isSettled();
+		};
+		const check = async () => {
+			if (!ready()) return;
+			// Recovery can synchronously arm the next turn or change the branch.
+			this.checkOrphanedObjectiveWatchdog();
+			if (!ready()) return;
+			cancel();
+			await this.ports.emitSettled();
+		};
+		let queued = false;
+		const off = this.subscribeActivity(() => {
+			if (queued) return;
+			queued = true;
+			queueMicrotask(() => {
+				queued = false;
+				void check().catch((error) => {
+					cancel();
+					this.ports.warn(`Deferred session settlement failed: ${String(error)}`);
+				});
+			});
+		});
+		this.cancelPending = cancel;
+		signal.addEventListener("abort", cancel, { once: true });
+		try {
+			await check();
+		} catch (error) {
+			cancel();
+			throw error;
+		}
 	}
 
 	getSessionWorkState(): SessionWorkerState {
@@ -55,54 +154,39 @@ export class AgentSessionWorkState {
 		const lanesInFlight = this.ports
 			.backgroundLanes()
 			.getLaneRecords()
-			.filter((lane) => lane.status === "queued" || lane.status === "running");
+			.filter((lane) => isActiveLaneStatus(lane.status));
 		// The phase counts every lane in flight, a worker waiting for its retry included.
 		const hasRunningWorker = lanesInFlight.length > 0;
-		const hasRunningTool = hasRunningBackgroundedToolCall(this.ports.backgroundToolTasks().list());
+		const hasRunningTool = this.ports.backgroundToolTasks().getRunningTaskCount() > 0;
 		const hasPendingContinuation = this.ports.hasPendingIdleContinuation();
 		const goalSnapshot = this.ports.getGoalStateSnapshot();
-		const isBlocked = goalSnapshot?.status === "blocked";
-		const isDone = goalSnapshot?.status === "completed";
-
-		const isAwaitingUser = getResumableHumanInputSnapshot(this.ports.sessionManager())?.status === "pending";
-		const isObjectiveActive = goalSnapshot ? isGoalExecutionActive(goalSnapshot.status) : false;
-		const hasActiveExecutionOrOwner =
-			this.ports.isStreaming() ||
-			this.ports.isCompacting() ||
-			this.ports.isRetrying() ||
-			this.ports.foregroundRecovery().isRunActive ||
-			activity.epoch !== undefined ||
-			(this.ports.semanticPlane().controller?.isEvaluating ?? false) ||
-			this.ports.semanticPlane().health.getHealth(true).state === "evaluating" ||
-			hasRunningWorker ||
-			hasRunningTool ||
-			hasPendingContinuation ||
-			isAwaitingUser;
-
-		const livenessFault = Boolean(isObjectiveActive && !hasActiveExecutionOrOwner);
-
-		const input: SessionWorkStateInput = {
+		const session = this.ports.sessionManager();
+		const isAwaitingUser = getResumableHumanInputSnapshot(session)?.status === "pending";
+		const semantic = this.ports.semanticPlane();
+		const state = deriveSessionWorkState({
 			isStreaming: this.ports.isStreaming(),
 			isCompacting: this.ports.isCompacting(),
 			isRetrying: this.ports.isRetrying(),
 			hasSubmissionLease: activity.epoch !== undefined,
 			isRunActive: this.ports.foregroundRecovery().isRunActive,
-			isSystemOneEvaluating: this.ports.semanticPlane().controller?.isEvaluating ?? false,
-			isSemanticEvaluating: this.ports.semanticPlane().health.getHealth(true).state === "evaluating",
+			isSystemOneEvaluating: semantic.controller?.isEvaluating ?? false,
+			isSemanticEvaluating: semantic.health.getHealth(true).state === "evaluating",
 			hasRunningWorker,
 			hasRunningTool,
 			hasPendingContinuation,
 			isAwaitingUser,
-			isBlocked,
-			isDone,
-			livenessFault,
+			isBlocked: goalSnapshot?.status === "blocked",
+			isDone: goalSnapshot?.status === "completed",
+			isObjectiveActive: goalSnapshot ? isGoalExecutionActive(goalSnapshot.status) : false,
 			epoch: activity.epoch,
-			sessionId: this.ports.sessionManager().getSessionId(),
+			sessionId: session.getSessionId(),
 			objectiveId: goalSnapshot?.goalId,
-		};
+		});
 		return {
-			...deriveSessionWorkState(input),
-			...workerFacts(lanesInFlight, () => this.ports.backgroundLanes().getTaskRuntimeSnapshot(), input),
+			...state,
+			...workerFacts(lanesInFlight, () => this.ports.backgroundLanes().getTaskRuntimeSnapshot()),
+			hasRunningTool,
+			busyBesideWorkers: state.foregroundBusy || hasRunningTool,
 		};
 	}
 
@@ -168,8 +252,7 @@ function hasStartedWorkerLane(lane: LaneRecord): boolean {
 function workerFacts(
 	lanes: readonly LaneRecord[],
 	readSnapshot: () => TaskRuntimeProjection | undefined,
-	input: SessionWorkStateInput,
-): SessionWorkerFacts {
+): Pick<SessionWorkerFacts, "hasRunningWorker" | "workerLanes"> {
 	const snapshot = lanes.some((lane) => lane.attemptId !== undefined) ? readSnapshot() : undefined;
 	let running = false;
 	let other = false;
@@ -179,13 +262,12 @@ function workerFacts(
 		const retryAt =
 			attempt?.status === "suspended" && attempt.retry ? Date.parse(attempt.retry.notBefore) : Number.NaN;
 		if (!hasStartedWorkerLane(lane)) other = true;
-		else if (!attempt || attempt.status === "leased" || attempt.status === "running") running = true;
+		else if (!attempt || isLeasedOrRunningAttemptStatus(attempt.status)) running = true;
 		else if (Number.isFinite(retryAt)) until = Math.min(until ?? retryAt, retryAt);
 		else other = true;
 	}
 	return {
 		hasRunningWorker: running,
-		busyBesideWorkers: deriveSessionWorkState(input).foregroundBusy,
 		workerLanes:
 			lanes.length === 0
 				? { kind: "none" }

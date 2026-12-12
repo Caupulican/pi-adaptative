@@ -7,7 +7,7 @@
 import type { MemoryReadEvidence } from "./memory-read-context.ts";
 import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
 import { selectFrontier, type TranscriptFrontierGap, type TranscriptFrontierSelection } from "./transcript-frontier.ts";
-import { namesForgottenSession } from "./transcript-summary-catalog.ts";
+import { namesTranscriptSession } from "./transcript-memory-contracts.ts";
 import type { TranscriptSummaryNode } from "./transcript-summary-node.ts";
 
 export function frontierSnapshotOf(
@@ -132,7 +132,7 @@ export function isNodeDenied(
 	seen: Set<string> = new Set(),
 ): boolean {
 	if (host.forgottenSessions.size === 0) return false;
-	if (namesForgottenSession(node, host.forgottenSessions)) return true;
+	if (namesTranscriptSession(node, host.forgottenSessions)) return true;
 	for (const childId of node.children ?? []) {
 		if (seen.has(childId)) continue;
 		seen.add(childId);

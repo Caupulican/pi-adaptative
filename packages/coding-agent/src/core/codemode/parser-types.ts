@@ -241,9 +241,9 @@ export function looksLikeArrowTokens(tokens: readonly Token[], startPos: number)
 	return false;
 }
 
+export type NodeFields = { readonly type: string } | Omit<ObjectPatternProperty, keyof SourceLoc>;
 export interface NodeFactory {
-	node<K extends string, T extends { readonly type: K }>(loc: SourceLoc, fields: T): T & SourceLoc;
-	locNode<T extends object>(loc: SourceLoc, fields: T): T & SourceLoc;
+	node<const T extends NodeFields>(loc: SourceLoc, fields: T): T & SourceLoc;
 }
 
 export function convertExprToSimpleTarget(expr: Expression, factory: NodeFactory): Pattern {
@@ -297,7 +297,7 @@ export function convertExprToPattern(expr: Expression, factory: NodeFactory): Pa
 						right: op.coverDefault,
 					})
 				: convertExprToPattern(op.value, factory);
-			properties.push(factory.locNode(op, { key: op.key, computed: op.computed, value: valuePat }));
+			properties.push(factory.node(op, { key: op.key, computed: op.computed, value: valuePat }));
 		}
 		return factory.node(expr, { type: "ObjectPattern", properties, rest });
 	}

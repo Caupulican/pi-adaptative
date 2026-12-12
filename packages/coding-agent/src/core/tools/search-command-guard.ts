@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
-import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, relative, resolve } from "node:path";
 import { minimatch } from "minimatch";
+import { isRelativeContained } from "../../kernel/utils/paths.ts";
 import type { TruncationResult } from "../../kernel/utils/truncate.ts";
 import type { BashToolDetails } from "./schemas/bash.ts";
 import { redirectTakesTarget, stripShellInvocationPrefixes, tokenizeShellCommand } from "./shell-command-parser.ts";
@@ -88,10 +89,7 @@ function targetScope(target: string, cwd: string): TargetScope {
 		normalized === "$HOME" ||
 		normalized === "%USERPROFILE%" ||
 		resolve(normalized) === resolve(homedir()) ||
-		(cwdFromTarget !== "" &&
-			cwdFromTarget !== ".." &&
-			!cwdFromTarget.startsWith(`..${sep}`) &&
-			!isAbsolute(cwdFromTarget))
+		(cwdFromTarget !== "" && isRelativeContained(cwdFromTarget))
 	) {
 		return "global";
 	}

@@ -170,6 +170,10 @@ export function resolveEffectiveEntryCost(
 	};
 }
 
+export function resolveOwnEntryCost({ usage, model, provider }: SessionEntryUsageComponent) {
+	return resolveEffectiveEntryCost(usage, { model, provider, kind: "own" });
+}
+
 /** One shared pricing rule for cumulative receipts and their conserved per-response components. */
 export function resolveSpawnedUsageComponents(
 	report: SpawnedUsageReport,
@@ -214,6 +218,11 @@ export type RecoveredDirectUsageReport = Omit<SemanticUsageReport, "attempt"> & 
 };
 export type SemanticAccountingReport = SemanticUsageReport | RecoveredDirectUsageReport;
 
+/** History summaries retain background attribution even when recorded as semantic responses. */
+export function semanticUsageRole({ route }: SemanticAccountingReport) {
+	return route === "history_summary" ? "icm" : isMaintenanceUsageRoute(route) ? "root" : "system_one";
+}
+
 /** One validated projection for every semantic-cost reader. */
 export function resolveSemanticUsageEntry(entry: SessionEntry):
 	| {
@@ -224,14 +233,18 @@ export function resolveSemanticUsageEntry(entry: SessionEntry):
 	if (entry.type !== "custom" || entry.customType !== SEMANTIC_USAGE_CUSTOM_TYPE) return undefined;
 	const report = entry.data as SemanticAccountingReport | undefined;
 	if (!report?.reportId) return undefined;
-	const cost = resolveEffectiveEntryCost(report.usage, {
+	const cost = resolveSemanticUsageCost(report);
+	return cost ? { report, cost } : undefined;
+}
+
+export function resolveSemanticUsageCost(report: SemanticAccountingReport) {
+	return resolveEffectiveEntryCost(report.usage, {
 		model: report.model,
 		provider: report.provider,
 		kind: "semantic",
 		costStatus: report.costStatus,
 		priceKnown: report.priceKnown,
 	});
-	return cost ? { report, cost } : undefined;
 }
 
 /**

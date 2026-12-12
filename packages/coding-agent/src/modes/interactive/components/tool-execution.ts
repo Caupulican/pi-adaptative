@@ -12,6 +12,7 @@ import {
 } from "@caupulican/pi-tui";
 import type { ToolDefinition, ToolRenderContext } from "../../../core/extensions/types.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
+import { clampImageWidthCells, DEFAULT_IMAGE_WIDTH_CELLS } from "../../../core/settings/settings-rules.ts";
 import { createAllToolDefinitions, type ToolName } from "../../../core/tools/index.ts";
 import {
 	formatCollapsedToolOutputHint,
@@ -322,7 +323,7 @@ export class ToolExecutionState {
 
 	getWorkbenchPreview(by?: PreviewAttribution, cwd?: string): Component | undefined {
 		if (!this.result || this.isPartial || this.history) return undefined;
-		return createWorkbenchToolPreview(this.name, this.args, this.result, by, cwd);
+		return createWorkbenchToolPreview("finished", this.name, this.args, this.result, { by, cwd });
 	}
 }
 
@@ -377,7 +378,7 @@ export class ToolExecutionComponent extends Container {
 		this.toolDefinition = toolDefinition;
 		this.builtInToolDefinition = getBuiltInToolDefinitions(cwd)[toolName as ToolName];
 		this.showImages = options.showImages ?? true;
-		this.imageWidthCells = options.imageWidthCells ?? 60;
+		this.imageWidthCells = options.imageWidthCells ?? DEFAULT_IMAGE_WIDTH_CELLS;
 		this.ui = ui;
 		this.cwd = cwd;
 
@@ -569,15 +570,15 @@ export class ToolExecutionComponent extends Container {
 		this.executionState.updateResult(result, isPartial, call);
 	}
 
-	refreshExecutionView(options: { result?: boolean; repaint?: boolean; immediate?: boolean } = {}): void {
-		if (options.result) {
+	refreshExecutionView(options?: { result?: boolean; repaint?: boolean; immediate?: boolean }): void {
+		if (options?.result) {
 			this.materializedResult = undefined;
 			this.resetImageConversions();
 		}
-		if (!options.immediate && !this.expanded && this.deferResultUntilExpanded) this.deferDisplay();
+		if (!options?.immediate && !this.expanded && this.deferResultUntilExpanded) this.deferDisplay();
 		else this.updateDisplay();
-		if (options.result && this.shouldMaterializeResult()) this.maybeConvertImagesForKitty();
-		if (options.repaint) this.ui.requestRender();
+		if (options?.result && this.shouldMaterializeResult()) this.maybeConvertImagesForKitty();
+		if (options?.repaint) this.ui.requestRender();
 	}
 
 	private shouldMaterializeResult(): boolean {
@@ -650,16 +651,14 @@ export class ToolExecutionComponent extends Container {
 	setShowImages(show: boolean): void {
 		if (this.showImages === show) return;
 		this.showImages = show;
-		if (!this.expanded && this.deferResultUntilExpanded) this.deferDisplay();
-		else this.updateDisplay();
+		this.refreshExecutionView();
 	}
 
 	setImageWidthCells(width: number): void {
-		const next = Math.max(1, Math.floor(width));
+		const next = clampImageWidthCells(width);
 		if (this.imageWidthCells === next) return;
 		this.imageWidthCells = next;
-		if (!this.expanded && this.deferResultUntilExpanded) this.deferDisplay();
-		else this.updateDisplay();
+		this.refreshExecutionView();
 	}
 
 	getBackgroundColor(): ThemeBg {
@@ -739,11 +738,7 @@ export class ToolExecutionComponent extends Container {
 
 	override invalidate(): void {
 		super.invalidate();
-		if (!this.expanded && this.deferResultUntilExpanded) {
-			this.deferDisplay();
-		} else {
-			this.updateDisplay();
-		}
+		this.refreshExecutionView();
 	}
 
 	override render(width: number): string[] {

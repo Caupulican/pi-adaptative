@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { addResourceIgnoreRules, type ResourceIgnoreMatcher, toPosixResourcePath } from "./resource-ignore.ts";
+import { join, relative } from "node:path";
+import { toPosixPath } from "../kernel/utils/paths.ts";
+import { addResourceIgnoreRules, type ResourceIgnoreMatcher } from "./resource-ignore.ts";
 
 export interface ResourceDirectoryRecord {
 	readonly name: string;
@@ -45,15 +46,6 @@ export interface ResourceTraversalOptions {
 	skipNodeModules?: boolean;
 }
 
-/** Lexically classify a path under a resource root without accepting prefix-sharing siblings. */
-export function isResourcePathWithin(target: string, root: string): boolean {
-	const relativePath = relative(resolve(root), resolve(target));
-	return (
-		relativePath === "" ||
-		(relativePath !== ".." && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath))
-	);
-}
-
 /**
  * Read and classify one directory once. Unreadable directories and broken links are omitted,
  * matching resource discovery's best-effort startup contract.
@@ -96,7 +88,7 @@ export function readResourceDirectory(dir: string, options: ResourceTraversalOpt
 		}
 
 		if (options.ignoreMatcher) {
-			const relativePath = toPosixResourcePath(relative(rootDir, path));
+			const relativePath = toPosixPath(relative(rootDir, path));
 			if (options.ignoreMatcher.ignores(isDirectory ? `${relativePath}/` : relativePath)) continue;
 		}
 

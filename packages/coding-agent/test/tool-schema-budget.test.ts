@@ -72,6 +72,13 @@ it("keeps the projected root schema within the delegate, base and aggregate doct
 				return eagerSchemaCharacters + deferredSchemaCharacters;
 			};
 			const tools = projectToolsForProvider(session.agent.state.tools);
+			const report = session.getContextCompositionReport();
+			expect(report.tools).toHaveLength(tools.length);
+			for (const { name, description, parameters } of tools) {
+				expect(report.tools.find((row) => row.name === name)?.schemaTokens).toBe(
+					Math.ceil(JSON.stringify({ name, description, parameters }).length / 4),
+				);
+			}
 			const byName = new Map(tools.map((tool) => [tool.name, tool]));
 			const delegate = structuredClone(byName.get("delegate")!);
 			const { properties } = delegate.parameters as typeof delegate.parameters & {

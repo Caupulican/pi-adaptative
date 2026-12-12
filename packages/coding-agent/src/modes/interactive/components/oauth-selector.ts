@@ -1,15 +1,9 @@
-import { Container, type Focusable, getKeybindings, type Input, Spacer, TruncatedText } from "@caupulican/pi-tui";
+import { getKeybindings, Spacer, TruncatedText } from "@caupulican/pi-tui";
 import type { AuthStatus, AuthStorage } from "../../../core/auth-storage.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import {
-	advanceSelectorIndex,
-	filterSelectorItems,
-	getCenteredVisibleRange,
-	getSelectorScrollText,
-	SearchableListSurface,
-} from "./selector-list.ts";
+import { SearchableListSurface, SelectorListState } from "./selector-list.ts";
 
 export type AuthSelectorProvider = {
 	id: string;
@@ -23,22 +17,9 @@ export type AuthSelectorProvider = {
 /**
  * Component that renders an auth provider selector
  */
-export class OAuthSelectorComponent extends Container implements Focusable {
-	private searchInput: Input;
-	private searchSurface: SearchableListSurface;
-
-	// Focusable implementation - propagate to search input for IME cursor positioning
-	get focused(): boolean {
-		return this.searchSurface.focused;
-	}
-	set focused(value: boolean) {
-		this.searchSurface.focused = value;
-	}
-
-	private listContainer: Container;
+export class OAuthSelectorComponent extends SearchableListSurface {
 	private allProviders: AuthSelectorProvider[];
-	private filteredProviders: AuthSelectorProvider[];
-	private selectedIndex: number = 0;
+	private readonly listState = new SelectorListState<AuthSelectorProvider>(() => this.updateList());
 	private mode: "login" | "logout";
 	private authStorage: AuthStorage;
 	private getAuthStatus: (providerId: string) => AuthStatus;
@@ -59,7 +40,6 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 		this.authStorage = authStorage;
 		this.getAuthStatus = getAuthStatus ?? ((providerId) => this.authStorage.getAuthStatus(providerId));
 		this.allProviders = providers;
-		this.filteredProviders = providers;
 		this.onSelectCallback = onSelect;
 		this.onCancelCallback = onCancel;
 
@@ -71,17 +51,8 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 		const words = interfaceText().dialogs.oauth;
 		const title = mode === "login" ? words.titleLogin : words.titleLogout;
 		this.addChild(new TruncatedText(theme.fg("accent", theme.bold(title)), 1, 0));
-		this.addChild(new Spacer(1));
-
-		this.searchSurface = SearchableListSurface.mount(this);
-		this.searchInput = this.searchSurface.searchInput;
-		this.listContainer = this.searchSurface.listContainer;
-		this.searchInput.onSubmit = () => {
-			const selectedProvider = this.filteredProviders[this.selectedIndex];
-			if (selectedProvider) {
-				this.onSelectCallback(selectedProvider.id);
-			}
-		};
+		this.mountSearch();
+		this.searchInput.onSubmit = () => this.confirmSelected();
 
 		this.addChild(new Spacer(1));
 
@@ -89,52 +60,35 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 		this.addChild(new DynamicBorder());
 
 		// Initial render
-		this.filterProviders("");
+		this.filterProviders();
 	}
 
-	private filterProviders(query: string): void {
-		this.filteredProviders = filterSelectorItems(
-			this.allProviders,
-			query,
-			(provider) => `${provider.name} ${provider.id} ${provider.authType}`,
+	private confirmSelected(): void {
+		const provider = this.listState.selected;
+		if (provider) this.onSelectCallback(provider.id);
+	}
+
+	private filterProviders(): void {
+		this.listState.refresh(
+			this.filterItems(this.allProviders, (provider) => `${provider.name} ${provider.id} ${provider.authType}`),
 		);
-		this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, Math.max(0, this.filteredProviders.length - 1)));
-		this.updateList();
 	}
 
 	private updateList(): void {
-		this.listContainer.clear();
-
-		const maxVisible = 8;
-		const range = getCenteredVisibleRange(this.selectedIndex, this.filteredProviders.length, maxVisible);
-		const { startIndex, endIndex } = range;
-
-		for (let i = startIndex; i < endIndex; i++) {
-			const provider = this.filteredProviders[i];
-			if (!provider) continue;
-
-			const isSelected = i === this.selectedIndex;
-
+		const { listContainer } = this;
+		listContainer.clear();
+		const range = this.listState.visitVisible(8, (provider, _index, isSelected) => {
 			const statusIndicator = this.formatStatusIndicator(provider);
 			const loginLabelSuffix = provider.loginLabel ? theme.fg("muted", ` — ${provider.loginLabel}`) : "";
-			let line = "";
-			if (isSelected) {
-				const prefix = theme.fg("accent", "→ ");
-				const text = theme.fg("accent", provider.name);
-				line = prefix + text + loginLabelSuffix + statusIndicator;
-			} else {
-				const text = `  ${theme.fg("text", provider.name)}`;
-				line = text + loginLabelSuffix + statusIndicator;
-			}
-
-			this.listContainer.addChild(new TruncatedText(line, 1, 0));
-		}
-
-		const scrollText = getSelectorScrollText(this.selectedIndex, this.filteredProviders.length, range);
-		if (scrollText) this.listContainer.addChild(new TruncatedText(theme.fg("muted", scrollText), 1, 0));
+			const prefix = isSelected ? theme.fg("accent", "→ ") : "  ";
+			const name = theme.fg(isSelected ? "accent" : "text", provider.name);
+			listContainer.addChild(new TruncatedText(prefix + name + loginLabelSuffix + statusIndicator, 1, 0));
+		});
+		const scrollText = this.listState.getScrollText(range);
+		if (scrollText) listContainer.addChild(new TruncatedText(scrollText, 1, 0));
 
 		// Show "no providers" if empty
-		if (this.filteredProviders.length === 0) {
+		if (this.listState.items.length === 0) {
 			const words = interfaceText().dialogs.oauth;
 			const message =
 				this.allProviders.length === 0
@@ -142,7 +96,7 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 						? words.noProviders
 						: words.noLoggedIn
 					: words.noMatching;
-			this.listContainer.addChild(new TruncatedText(theme.fg("muted", `  ${message}`), 1, 0));
+			listContainer.addChild(new TruncatedText(theme.fg("muted", `  ${message}`), 1, 0));
 		}
 	}
 
@@ -180,33 +134,12 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
-		// Up arrow
-		if (kb.matches(keyData, "tui.select.up")) {
-			if (this.filteredProviders.length === 0) return;
-			this.selectedIndex = advanceSelectorIndex(this.selectedIndex, this.filteredProviders.length, -1, "clamp");
-			this.updateList();
-		}
-		// Down arrow
-		else if (kb.matches(keyData, "tui.select.down")) {
-			if (this.filteredProviders.length === 0) return;
-			this.selectedIndex = advanceSelectorIndex(this.selectedIndex, this.filteredProviders.length, 1, "clamp");
-			this.updateList();
-		}
-		// Enter
-		else if (kb.matches(keyData, "tui.select.confirm")) {
-			const selectedProvider = this.filteredProviders[this.selectedIndex];
-			if (selectedProvider) {
-				this.onSelectCallback(selectedProvider.id);
-			}
-		}
-		// Escape or Ctrl+C
-		else if (kb.matches(keyData, "tui.select.cancel")) {
-			this.onCancelCallback();
-		}
-		// Pass everything else to search input
+		if (this.listState.handleNavigation(keyData, "clamp", kb)) return;
+		if (kb.matches(keyData, "tui.select.confirm")) this.confirmSelected();
+		else if (kb.matches(keyData, "tui.select.cancel")) this.onCancelCallback();
 		else {
 			this.searchInput.handleInput(keyData);
-			this.filterProviders(this.searchInput.getValue());
+			this.filterProviders();
 		}
 	}
 }

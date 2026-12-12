@@ -8,18 +8,26 @@
  * Conforms to GOVERNANCE_LIVE_PATHS.md and RCG-041..RCG-043, RCG-046.
  */
 
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { RULE_CONFLICT_NOTE } from "../objective-execution/local-commit-delivery.ts";
 import type { OwnerRulePolicy } from "./durable-owner-rules.ts";
 import { OWNER_RULE_JUDGED_PHASES, ownerRuleToSemanticRule } from "./durable-owner-rules.ts";
 import {
 	compileRulesFromText,
-	type DecisionEngine,
+	type ProjectRuleEngine,
 	SemanticProjectRuleController,
 } from "./semantic-project-rule-controller.ts";
-import type { RulePhase, RuleRepairWork, RuleValidationResult, SemanticRule } from "./types.ts";
+import type {
+	CompletionRuleInput,
+	MutationRuleInput,
+	RulePhase,
+	RuleRepairWork,
+	RuleValidationResult,
+	SemanticRule,
+	TaskPostflightRuleInput,
+} from "./types.ts";
 import { blocksRuleTransition } from "./types.ts";
 
 /** A rule source the host trusts: an instruction file the resource loader already admitted. */
@@ -28,16 +36,12 @@ export interface TrustedRuleSource {
 	readonly content: string;
 }
 
-export interface SessionProjectRulesDeps {
+export interface SessionProjectRulesDeps extends ProjectRuleEngine {
 	readonly cwd: string;
 	/** Instruction files the active profile admitted. Untrusted repository text is never a source. */
 	getTrustedRuleSources(): readonly TrustedRuleSource[];
 	/** Durable owner policies: process rules, judged at task postflight and completion (no single edit shows them). */
 	getOwnerRulePolicies(): readonly OwnerRulePolicy[];
-	/** The session's semantic engine in its batched shape (traces included); absent means only deterministic rules run. */
-	getDecisionEngine(): DecisionEngine | undefined;
-	/** System One is configured for the session: without an engine, its rules name the configuration fault. */
-	isSystemOneConfigured(): boolean;
 	/** Durable sink for queued RepairWork. */
 	recordRepairWork(repair: RuleRepairWork): void;
 	/** Bounded operator-visible notice for a violation or semantic advice. */
@@ -69,7 +73,7 @@ export class SessionProjectRules {
 
 	/** Every rule currently in force, compiled from trusted sources and owner policies. */
 	getRules(): readonly SemanticRule[] {
-		return this.getController().getRules();
+		return this.getController().rules;
 	}
 
 	getQueuedRepairWork(): readonly RuleRepairWork[] {
@@ -79,14 +83,10 @@ export class SessionProjectRules {
 	private getController(): SemanticProjectRuleController {
 		const sources = this.deps.getTrustedRuleSources();
 		const policies = this.deps.getOwnerRulePolicies();
-		const signature = createHash("sha256")
-			.update(
-				JSON.stringify({
-					sources: sources.map((source) => [source.path, source.content]),
-					policies: policies.map((policy) => [policy.id, policy.revision]),
-				}),
-			)
-			.digest("hex");
+		const signature = sha256Json({
+			sources: sources.map((source) => [source.path, source.content]),
+			policies: policies.map((policy) => [policy.id, policy.revision]),
+		});
 		if (this.controller && this.compiledSignature === signature) return this.controller;
 
 		const rules: SemanticRule[] = [];
@@ -99,29 +99,26 @@ export class SessionProjectRules {
 			}
 		}
 
-		this.controller = new SemanticProjectRuleController({
-			initialRules: rules,
-			// The session's engine at the moment a rule is judged, not the one bound when the rules compiled.
-			getDecisionEngine: () => this.deps.getDecisionEngine(),
-			isSystemOneConfigured: () => this.deps.isSystemOneConfigured(),
-		});
+		this.controller = new SemanticProjectRuleController(rules, this.deps);
 		this.compiledSignature = signature;
 		return this.controller;
 	}
 
-	/** A blocking violation is critical or high: it stops the transition it was found at. */
-	static blocks(result: RuleValidationResult): boolean {
-		return blocksRuleTransition(result);
-	}
-
-	private consume(result: RuleValidationResult): RuleValidationResult {
+	private async evaluate(
+		phase: RulePhase,
+		input: MutationRuleInput | TaskPostflightRuleInput | CompletionRuleInput,
+		record = true,
+	): Promise<RuleValidationResult> {
+		const result = await this.getController().validate(phase, input);
+		input.signal?.throwIfAborted();
+		if (!record) return result;
 		// A kept mutation still reports an evaluator outage as an operator diagnostic.
 		if (result.passed && !result.advisory) return result;
 		if (result.repairWork) {
 			this.queuedRepairs.push(result.repairWork);
 			this.deps.recordRepairWork(result.repairWork);
 		}
-		if (result.advisory || SessionProjectRules.blocks(result)) this.deps.emitViolation?.(result);
+		if (result.advisory || blocksRuleTransition(result)) this.deps.emitViolation?.(result);
 		return result;
 	}
 
@@ -136,7 +133,7 @@ export class SessionProjectRules {
 	): Promise<{ blocked: boolean; explanation?: string; repairId?: string; note?: string }> {
 		if (authority === "user") return { blocked: false };
 		const result = await this.validateMutation(input, { record: authority !== "ask" });
-		if (!SessionProjectRules.blocks(result)) {
+		if (!blocksRuleTransition(result)) {
 			const doubts = result.doubts ?? [];
 			if (doubts.length === 0) return { blocked: false };
 			return {
@@ -159,52 +156,30 @@ export class SessionProjectRules {
 	 * tool created (it only creates), or else each changed file as it now stands; bounded, with truncation flagged.
 	 */
 	async validateMutation(
-		input: {
-			objectiveId?: string;
-			taskId?: string;
-			toolName?: string;
-			changedFiles: readonly string[];
-			patch?: string;
-			diffContent?: string;
-			signal?: AbortSignal;
-		},
+		input: Omit<MutationRuleInput, "fileContents" | "boundedDiffEvidence"> & { toolName?: string; patch?: string },
 		options?: { record?: boolean },
 	): Promise<RuleValidationResult> {
 		const { toolName, patch, ...ruleInput } = input;
 		const fileContents = this.readChangedFiles(input.changedFiles);
-		const result = await this.getController().validateMutation({
-			...ruleInput,
-			fileContents,
-			boundedDiffEvidence: boundedChange(patch ?? input.diffContent, fileContents, toolName === "write"),
-		});
-		return options?.record === false ? result : this.consume(result);
+		return this.evaluate(
+			"mutation",
+			{
+				...ruleInput,
+				fileContents,
+				boundedDiffEvidence: boundedChange(patch ?? input.diffContent, fileContents, toolName === "write"),
+			},
+			options?.record,
+		);
 	}
 
 	/** RCG-042: task postflight. */
-	async validateTaskPostflight(input: {
-		objectiveId: string;
-		taskId: string;
-		changedFiles: readonly string[];
-		artifacts?: readonly unknown[];
-		boundedDiffEvidence?: string | Record<string, unknown>;
-		signal?: AbortSignal;
-	}): Promise<RuleValidationResult> {
-		return this.consume(await this.getController().validateTaskPostflight(input));
+	validateTaskPostflight(input: TaskPostflightRuleInput): Promise<RuleValidationResult> {
+		return this.evaluate("task_postflight", input);
 	}
 
 	/** RCG-043: completion. */
-	async validateCompletion(
-		input: {
-			objectiveId: string;
-			changedFiles: readonly string[];
-			evidence?: readonly unknown[];
-			boundedDiffEvidence?: string | Record<string, unknown>;
-			signal?: AbortSignal;
-		},
-		options?: { record?: boolean },
-	): Promise<RuleValidationResult> {
-		const result = await this.getController().validateCompletion(input);
-		return options?.record === false ? result : this.consume(result);
+	validateCompletion(input: CompletionRuleInput, options?: { record?: boolean }): Promise<RuleValidationResult> {
+		return this.evaluate("completion", input, options?.record);
 	}
 
 	/** Bounded contents of the changed files, for deterministic pattern rules. */
@@ -244,5 +219,3 @@ function boundedChange(
 	}
 	return { [created ? "createdFiles" : "filesAfterChange"]: files, truncated };
 }
-
-export type { RulePhase, RuleValidationResult };

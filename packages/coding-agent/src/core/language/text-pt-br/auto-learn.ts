@@ -12,15 +12,11 @@ export const AUTO_LEARN = {
 	title: "Estado do Auto Learn",
 	enabled: (on: boolean) => `Ativado: ${on ? "sim" : "não"}`,
 	model: (model: string) => `Modelo: ${model}`,
-	nextDecision: (value: string) => `Próxima decisão: ${value}`,
-	nextReady: "pronta",
-	messages: (count: number, maximum: number) => `Mensagens: ${count}/${maximum}`,
-	context: (percent: string, maximum: number) => `Contexto: ${percent}/${maximum}%`,
-	cooldown: (value: string) => `Espera: ${value}`,
-	cooldownRemaining: (minutes: number) => `${minutes}m restantes`,
+	manualRun: (value: string) => `/auto-learn run — ${value}`,
+	atCapacity: (count: number, maximum: number) => `limite de coletores em execução (${count}/${maximum})`,
 	ready: "pronta",
-	reflection: (status: string, toolCalls: number) =>
-		`Reflexão na sessão atual: ${status} (gatilho de complexidade: ${toolCalls} chamadas de ferramenta; requisições automáticas ao provedor: 0)`,
+	reflection: (enabled: boolean, toolCalls: number) =>
+		`Reflexão automática: ${enabled ? "ativada" : "desativada"} (turno complexo a partir de ${toolCalls} chamadas de ferramenta)`,
 	historyRetention: "Retenção do histórico: 7 dias para prompts, logs e sessões internos do Auto Learn",
 	runningLearners: (count: number, maximum: number) => `Coletores rodando: ${count}/${maximum}`,
 	otherProjects: (count: number) => `Coletores de outros projetos: ${count}`,
@@ -34,12 +30,10 @@ export const AUTO_LEARN = {
 	runLine: (kind: string, model: string, status: string, logPath: string) =>
 		`- coletor ${kind} em ${model}, ${status}; log: ${logPath}`,
 	runKindReflection: "de reflexão",
+	runKindManual: "manual",
 	runKindAutomatic: "automático",
 	runStatusStarting: "iniciando",
 	runStatusRunning: "em execução",
-	unknownContext: "desconhecido",
-	enabledWord: "ativada",
-	disabledWord: "desativada",
 	none: "nenhum",
 	outcome: {
 		reported: "concluído",
@@ -66,8 +60,6 @@ export const AUTO_LEARN = {
 		}`,
 	notStarted: (reason: string) => `Auto Learn não iniciou: ${reason}`,
 	started: (logPath: string) => `Auto Learn iniciou. Log: ${logPath}`,
-	reflectionCurrentOnly:
-		"a reflexão automática roda só na sessão raiz atual; coletores de reflexão em segundo plano estão desativados.",
 	noActiveModel: "não há modelo ativo disponível para model=active.",
 	cliPathMissing: "não foi possível resolver o caminho atual do CLI do pi.",
 	nullByte: (input: string) => `Auto Learn não iniciou: ${input} contém um byte nulo.`,

@@ -1,8 +1,6 @@
-import type { Api, Model } from "@caupulican/pi-ai";
 import type { SessionManager } from "../kernel/node.ts";
 import { unsealSystemPrompt } from "../kernel/sealed-directives.ts";
-import type { CacheCustody } from "./context/cache-custody.ts";
-import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
+import type { SentSystemPrompt } from "./context/cache-custody.ts";
 import {
 	appendSessionSystemPromptOverride,
 	readSessionSystemPromptOverride,
@@ -18,8 +16,6 @@ export interface SessionSystemPromptControllerDeps {
 	>;
 	isStreaming(): boolean;
 	getActiveToolNames(): string[];
-	getModel(): Model<Api> | undefined;
-	getCustody(): Pick<CacheCustody, "sanction">;
 	/** The session's base prompt and the prompt the next request will send. */
 	getPrompts(): { base: string; live: string };
 	/** Makes `prompt` both the base and the live prompt. */
@@ -27,9 +23,6 @@ export interface SessionSystemPromptControllerDeps {
 	/** The decisive origin of the foreground run in progress (`RunTurnOrigin.origin`); undefined outside a run. */
 	getRunOrigin(): TurnOriginRecord | undefined;
 }
-
-/** The variant of the session's prompt a request sent: the owner's, or the one with the owner's memory withheld. */
-export type SystemPromptLineage = "owner" | "memory-withheld";
 
 /**
  * Owner-authored replacement of the session's whole system prompt, scoped to the session branch.
@@ -46,8 +39,8 @@ export class SessionSystemPromptController {
 	private readonly deps: SessionSystemPromptControllerDeps;
 	/** The override the live prompt currently reflects; a branch change matters only when it moves this. */
 	private applied: string | undefined;
-	/** The lineage of the session's last foreground request. */
-	private sentLineage: SystemPromptLineage | undefined;
+	// Identity distinguishes repeated edits with the same reason without retaining any prompt text.
+	private revision?: SentSystemPrompt["revision"];
 
 	constructor(deps: SessionSystemPromptControllerDeps) {
 		this.deps = deps;
@@ -74,6 +67,7 @@ export class SessionSystemPromptController {
 		if (text !== undefined) this.deps.builder.enforceSystemPromptBudget(text);
 		appendSessionSystemPromptOverride(this.deps.getSessionManager(), text);
 		this.apply(
+			text,
 			text === undefined ? "owner reset the session system prompt" : "owner edited the session system prompt",
 		);
 	}
@@ -92,46 +86,28 @@ export class SessionSystemPromptController {
 	}
 
 	/** The lineage of a sent system prompt, read from the text itself. */
-	lineageOf(systemPrompt: string): SystemPromptLineage {
+	lineageOf(systemPrompt: string): SentSystemPrompt["lineage"] {
 		// A request carries the sealed prompt; the builder recognizes the prompt it built, before it was sealed.
 		return this.deps.builder.isMemoryWithheld(unsealSystemPrompt(systemPrompt)) ? "memory-withheld" : "owner";
 	}
 
-	/**
-	 * A foreground request is about to go out with `systemPrompt`: when its lineage differs from the previous
-	 * request's, the switch is a sanctioned break of the cached system prefix, issued before the guard classifies it.
-	 */
-	observeRequest(systemPrompt: string, model: Model<Api>): void {
-		const lineage = this.lineageOf(systemPrompt);
-		const previous = this.sentLineage;
-		this.sentLineage = lineage;
-		if (previous === undefined || previous === lineage) return;
-		this.deps
-			.getCustody()
-			.sanction(
-				"system",
-				lineage === "owner"
-					? "the owner's run sends the owner's memory again"
-					: "a run that carries a third party's words sends no owner memory",
-				{ lane: cacheLaneKey(model.api, model.provider, model.id) },
-			);
+	surface(systemPrompt: string): SentSystemPrompt {
+		return { lineage: this.lineageOf(systemPrompt), revision: this.revision };
 	}
 
 	/** The active branch changed: re-apply only when it carries a different override than the live prompt reflects. */
 	branchChanged(): void {
-		if (this.get() !== this.applied) this.apply("session branch changed");
+		const text = this.get();
+		if (text !== this.applied) this.apply(text, "session branch changed");
 	}
 
 	/** Makes the branch's override (or its absence) the live prompt. A rebuild equal to the live prompt does nothing. */
-	private apply(reason: string): void {
-		this.applied = this.get();
+	private apply(text: string | undefined, reason: string): void {
 		const rebuilt = this.deps.builder.rebuildSystemPrompt(this.deps.getActiveToolNames());
 		const { base, live } = this.deps.getPrompts();
+		this.applied = text;
 		if (rebuilt === base && rebuilt === live) return;
-		const model = this.deps.getModel();
-		this.deps
-			.getCustody()
-			.sanction("system", reason, model ? { lane: cacheLaneKey(model.api, model.provider, model.id) } : {});
 		this.deps.installPrompt(rebuilt);
+		this.revision = { reason };
 	}
 }

@@ -23,6 +23,7 @@ import {
 	CONTINUOUS_CHAT_NOT_SUMMARIZED,
 	type ContinuousChatNodeCoordinate,
 	type ContinuousChatTreeNode,
+	continuousChatNodeEnd,
 	continuousChatNodeFirstMessage,
 	continuousChatNodeKey,
 	continuousChatNodeMessageCount,
@@ -78,7 +79,7 @@ export function continuousChatViewBytes(state: ContinuousChatViewState): number 
 	return bytes;
 }
 
-function entryForNode(node: ContinuousChatTreeNode): ContinuousChatViewEntry {
+export function entryForNode(node: ContinuousChatTreeNode): ContinuousChatViewEntry {
 	return {
 		level: node.level,
 		ordinal: node.ordinal,
@@ -121,8 +122,7 @@ export function refreshContinuousChatViewEntry(state: ContinuousChatViewState, n
 	const covering =
 		current !== undefined && continuousChatNodeFirstMessage(current) === start
 			? current
-			: previous !== undefined &&
-					continuousChatNodeFirstMessage(previous) + continuousChatNodeMessageCount(previous.level) > start
+			: previous !== undefined && continuousChatNodeEnd(previous) > start
 				? previous
 				: undefined;
 	const previousBytes = continuousChatViewBytes(state);
@@ -489,9 +489,7 @@ export function renderContinuousChatView(
 					Object.freeze({
 						level: row.level,
 						ordinal: row.ordinal,
-						projectionRevision: projection.requiredRevision(
-							continuousChatNodeFirstMessage(row) + continuousChatNodeMessageCount(row.level),
-						),
+						projectionRevision: projection.requiredRevision(continuousChatNodeEnd(row)),
 					}),
 				),
 			),

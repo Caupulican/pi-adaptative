@@ -5,15 +5,11 @@ import {
 	createPowerShellHostEnvironment,
 	POWERSHELL_ARGS,
 	POWERSHELL_BOOTSTRAP,
-	POWERSHELL_SESSION_READY_MARKER,
-	POWERSHELL_SESSION_STDERR_READY_MARKER,
 	POWERSHELL_STARTUP_PROBE_TIMEOUT_MS,
+	PowerShellReadiness,
 } from "../../utils/powershell-session-protocol.ts";
 import { trackDetachedChild, untrackDetachedChild } from "../../utils/shell.ts";
 
-const MAX_STARTUP_DIAGNOSTIC_BYTES = 16 * 1024;
-const READY_BYTES = Buffer.from(POWERSHELL_SESSION_READY_MARKER, "latin1");
-const STDERR_READY_BYTES = Buffer.from(POWERSHELL_SESSION_STDERR_READY_MARKER, "latin1");
 const DEFAULT_CANDIDATES = ["pwsh.exe"];
 
 export interface CliPowerShellWarmStartOptions {
@@ -43,16 +39,9 @@ function waitForReady(
 ): Promise<ReadyCliPowerShellSession> {
 	return new Promise((resolve, reject) => {
 		let settled = false;
-		let stdout: Buffer = Buffer.alloc(0);
-		let stderr: Buffer = Buffer.alloc(0);
-		let stdoutReady = false;
-		let stderrReady = false;
+		const readiness = new PowerShellReadiness();
 		let timeoutTimer: NodeJS.Timeout | undefined;
 
-		const diagnostic = (): string => {
-			const text = Buffer.concat([stdout, stderr]).toString("utf8").trim();
-			return text ? `: ${text}` : "";
-		};
 		const releaseStartupListeners = (): void => {
 			child.stdout?.off("data", onStdout);
 			child.stderr?.off("data", onStderr);
@@ -69,34 +58,24 @@ function waitForReady(
 			// signaling here cannot, and a pre-spawn child.kill() may target the caller's group.
 			reject(error);
 		};
-		const resolveWhenReady = (): void => {
-			if (settled || !stdoutReady || !stderrReady) return;
+		const onData = (stream: "stdout" | "stderr", data: Buffer): void => {
+			if (settled || !readiness.accept(stream, data)) return;
 			settled = true;
 			if (timeoutTimer) clearTimeout(timeoutTimer);
 			resolve({ child, cwd, env, releaseStartupListeners });
 		};
-		const onStdout = (data: Buffer): void => {
-			if (settled) return;
-			stdout = stdout.length === 0 ? data : Buffer.concat([stdout, data]).subarray(-MAX_STARTUP_DIAGNOSTIC_BYTES);
-			stdoutReady ||= stdout.indexOf(READY_BYTES) !== -1;
-			resolveWhenReady();
-		};
-		const onStderr = (data: Buffer): void => {
-			if (settled) return;
-			stderr = stderr.length === 0 ? data : Buffer.concat([stderr, data]).subarray(-MAX_STARTUP_DIAGNOSTIC_BYTES);
-			stderrReady ||= stderr.indexOf(STDERR_READY_BYTES) !== -1;
-			resolveWhenReady();
-		};
-		const onError = (error: Error): void => fail(new Error(`${error.message}${diagnostic()}`));
+		const onStdout = (data: Buffer): void => onData("stdout", data);
+		const onStderr = (data: Buffer): void => onData("stderr", data);
+		const onError = (error: Error): void => fail(new Error(`${error.message}${readiness.diagnostic()}`));
 		const onExit = (code: number | null): void =>
-			fail(new Error(`exited with code ${code ?? "null"} before readiness${diagnostic()}`));
+			fail(new Error(`exited with code ${code ?? "null"} before readiness${readiness.diagnostic()}`));
 
 		child.stdout?.on("data", onStdout);
 		child.stderr?.on("data", onStderr);
 		child.on("error", onError);
 		child.on("exit", onExit);
 		timeoutTimer = setTimeout(
-			() => fail(new Error(`startup timed out after ${startupTimeoutMs}ms${diagnostic()}`)),
+			() => fail(new Error(`startup timed out after ${startupTimeoutMs}ms${readiness.diagnostic()}`)),
 			startupTimeoutMs,
 		);
 		timeoutTimer.unref();
@@ -177,10 +156,8 @@ async function releaseWarmStartChild(child: ChildProcess): Promise<void> {
 	// shutdown handoff, so re-arm every handle until the shared termination owner observes or bounds
 	// terminal settlement instead of reporting completion immediately after signal delivery.
 	setChildProcessLoopRef(child, true);
-	const termination = new AbortController();
-	termination.abort();
 	try {
-		await waitForChildProcessWithTermination(child, { signal: termination.signal, killGraceMs: 0 });
+		await waitForChildProcessWithTermination(child, { signal: AbortSignal.abort(), killGraceMs: 0 });
 	} finally {
 		setChildProcessLoopRef(child, false);
 	}

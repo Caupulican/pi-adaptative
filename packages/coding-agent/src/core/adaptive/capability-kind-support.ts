@@ -50,11 +50,11 @@ export const CAPABILITY_KIND_SUPPORT: Readonly<Record<CapabilityKind, Capability
 	},
 	runtime_patch: {
 		kind: "runtime_patch",
-		available: true,
-		owner: "RuntimeAdaptationCoordinator",
-		activationMode: "real_owner",
+		available: false,
+		owner: null,
+		activationMode: "unsupported",
 		reason:
-			"Runtime modification runs through the real snapshot/apply/verify/commit lifecycle and reports whether it was rolled back.",
+			"A generated patch requires a transactional adapter with snapshot, apply, verification, task proof, rollback and commit. The session update tool queues reloads and supervised restarts.",
 	},
 	toolkit_script: {
 		kind: "toolkit_script",
@@ -62,7 +62,7 @@ export const CAPABILITY_KIND_SUPPORT: Readonly<Record<CapabilityKind, Capability
 		owner: null,
 		activationMode: "unsupported",
 		reason:
-			"run_toolkit_script resolves scripts from settings.toolkit.scripts; the adaptive script registry is an isolated in-memory map nothing executes from, so a registration there is not activation.",
+			"run_toolkit_script resolves scripts from settings.toolkit.scripts. A synthesized script has no entry there.",
 	},
 	skill: {
 		kind: "skill",
@@ -176,17 +176,6 @@ export function replanToSupportedKind(
 	return candidates[0];
 }
 
-/** An advertised-available kind whose owner is missing is a broken advertisement, not an absence. */
-export function findBrokenAdvertisedKinds(
-	matrix: Readonly<Record<CapabilityKind, CapabilityKindSupport>> = CAPABILITY_KIND_SUPPORT,
-): readonly CapabilityKindSupport[] {
-	return Object.values(matrix).filter(
-		(support) =>
-			support.available &&
-			(!support.owner || support.owner.length === 0 || support.activationMode === "unsupported"),
-	);
-}
-
 export interface CapabilityKindActivationFinding {
 	readonly kind: CapabilityKind;
 	readonly check: string;
@@ -254,6 +243,7 @@ export function verifyCapabilityKindActivationTruth(
 export interface CapabilityKindSupportContext {
 	/** `settings.projectContextFiles === "on-demand"`. Defaults to false, matching the product default. */
 	readonly projectInstructionsEnabled?: boolean;
+	readonly transactionalPatches?: boolean;
 }
 
 /**
@@ -265,6 +255,18 @@ export function resolveCapabilityKindSupport(
 	context: CapabilityKindSupportContext = {},
 	matrix: Readonly<Record<CapabilityKind, CapabilityKindSupport>> = CAPABILITY_KIND_SUPPORT,
 ): Readonly<Record<CapabilityKind, CapabilityKindSupport>> {
+	if (context.transactionalPatches && matrix.runtime_patch === CAPABILITY_KIND_SUPPORT.runtime_patch) {
+		matrix = {
+			...matrix,
+			runtime_patch: {
+				kind: "runtime_patch",
+				available: true,
+				owner: "RuntimeAdaptationCoordinator",
+				activationMode: "real_owner",
+				reason: "The host supplies a transactional patch adapter and proof against the applied runtime.",
+			},
+		};
+	}
 	if (context.projectInstructionsEnabled === true) return matrix;
 	const extension = matrix.extension;
 	if (!extension?.available) return matrix;

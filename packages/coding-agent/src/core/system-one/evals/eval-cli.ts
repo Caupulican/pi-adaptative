@@ -6,12 +6,10 @@
 import { pathToFileURL } from "node:url";
 import { AuthStorage } from "../../auth-storage.ts";
 import { ModelRegistry } from "../../model-registry.ts";
-import { SystemOneReviewer } from "../../review/typesafe-reviewer.ts";
-import { createCredentialTextRedactor, redactCredentialValues } from "../../secrets/credential-manager.ts";
 import { SettingsManager } from "../../settings-manager.ts";
 import { systemOneAccessFromSession } from "../access.ts";
-import { SystemOneJevAdapter } from "../adapter.ts";
-import { createSystemOneConfig } from "../config.ts";
+import type { SystemOneJevAdapter } from "../adapter.ts";
+import { createSystemOneAdapter } from "../session-source.ts";
 
 export type SystemOneEvalSetup =
 	| { readonly kind: "ready"; readonly adapter: SystemOneJevAdapter }
@@ -21,21 +19,10 @@ export async function resolveSystemOneEvalAdapter(): Promise<SystemOneEvalSetup>
 	const settings = SettingsManager.create(process.cwd());
 	const authStorage = AuthStorage.create();
 	const modelRegistry = ModelRegistry.create(authStorage);
-	const credentialBoundary = {
-		getSensitiveValues: async () => modelRegistry.getKnownCredentialValues(),
-		createSensitiveTextRedactor: (additionalValues: readonly string[] = []) =>
-			createCredentialTextRedactor([...modelRegistry.getKnownCredentialValues(), ...additionalValues]),
-		redactSensitiveText: (text: string, additionalValues: readonly string[] = []) =>
-			redactCredentialValues(text, [...modelRegistry.getKnownCredentialValues(), ...additionalValues]),
-	};
 	const access = systemOneAccessFromSession(settings, authStorage);
 	const outcome = await access.resolve();
 	if (outcome.kind !== "ready") return { kind: "unconfigured", setup: outcome.setup };
-	const adapter = new SystemOneJevAdapter(
-		new SystemOneReviewer({ access, credentialBoundary }),
-		createSystemOneConfig({ enabled: true }),
-		{ access, getUserKeys: () => access.keys() },
-	);
+	const { adapter } = createSystemOneAdapter({ access, registry: modelRegistry });
 	return { kind: "ready", adapter };
 }
 

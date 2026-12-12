@@ -146,7 +146,9 @@ async function forgetWithDeferredRemoval(world: HarnessWorld, context: SummaryRe
 	expect(admitted.models).toHaveLength(1);
 	const node = admitted.models[0]!;
 	const sessionId = node.sessionId;
+	expect(admitted.manifest.sessions[sessionId]?.coveredSpanCount).toBeGreaterThan(0);
 	const judgeRequests = summaryJudgeRequests(world);
+	expect(hierarchyOf(session)?.counts.ready, "the republished leaf has a ready job").toBe(1);
 	expect(world.timers.armedDelays("history"), "an idle hierarchy arms no lifecycle wake").toEqual([]);
 
 	const manifestPath = join(store.root, "manifest.json");
@@ -182,6 +184,7 @@ async function forgetWithDeferredRemoval(world: HarnessWorld, context: SummaryRe
 	expect(faultsSince()).toBe(1);
 	const pending = hierarchyOf(session);
 	expect(pending?.acceptedNodes, "the failed removal revoked nothing").toBe(1);
+	expect(pending?.counts.ready, "the durable forget already dropped the ready job").toBe(0);
 	expect(pending?.lastInternalError?.cause).toContain(
 		`removing the derived summaries of ${sessionId} could not be written`,
 	);
@@ -210,13 +213,16 @@ async function forgetWithDeferredRemoval(world: HarnessWorld, context: SummaryRe
 			return hierarchy?.lastRevocation?.reason === "forgotten" && hierarchy.acceptedNodes === 0;
 		}),
 	);
-	expect(hierarchyOf(session)?.lastRevocation).toMatchObject({ reason: "forgotten", revokedNodes: 1 });
+	expect(hierarchyOf(session)?.lastRevocation).toMatchObject({
+		reason: "forgotten",
+		revokedNodes: 1,
+		droppedReadyJobs: 1,
+	});
 	const removed = await loadSummaries(store, `${label}: after the forget retry`);
 	expect(removed.models).toEqual([]);
 	expect(removed.manifest.acceptedNodes[node.id]).toBeUndefined();
 	expect(removed.manifest.tombstones[node.id]?.reason).toBe("retention");
-	// Revocation rewinds the session's cursor to the earliest revoked leaf; it never deletes the cursor.
-	expect(removed.manifest.sessions[sessionId]).toMatchObject({ coveredSpanCount: 0, nextOrdinal: 0 });
+	expect(removed.manifest.sessions[sessionId]).toBeUndefined();
 	expect(world.timers.armedDelays("history"), "a retry that defers nothing arms no further wake").toEqual([]);
 	expect(context.summaryCalls()).toBe(1);
 	expect(summaryJudgeRequests(world)).toBe(judgeRequests);
@@ -346,6 +352,11 @@ export async function runJourney3SummaryRetentionLeg(
 	expect(expired.models).toEqual([]);
 	expect(expired.manifest.acceptedNodes[node.id]).toBeUndefined();
 	expect(expired.manifest.tombstones[node.id]?.reason).toBe("retention");
+	// Ordinary retention rewinds the surviving session. Forgetting removes its cursor completely.
+	expect(expired.manifest.sessions[node.sessionId]).toMatchObject({
+		coveredSpanCount: node.spanRange.fromIndex,
+		nextOrdinal: node.ordinal,
+	});
 	// An expired leaf is never derived again: no summarizer request and no admission judgment after the deadline.
 	expect(summaryCalls).toBe(1);
 	expect(summaryJudgeRequests(world)).toBe(judgeRequests);

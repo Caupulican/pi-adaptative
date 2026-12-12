@@ -9,10 +9,10 @@
  */
 
 import { px } from "./geometry.mjs";
-import { CHIP_RADIUS, LINE_STEP, roundText, SMALL_TEXT_SIZE, TEXT_SIZE, textWidth } from "./metrics.mjs";
+import { CHIP_RADIUS, LINE_STEP, ringProgress, roundText, SMALL_TEXT_SIZE, TEXT_SIZE, textWidth } from "./metrics.mjs";
 import { isRecord, readNumber, readPeriodMoment, readText } from "./read.mjs";
 import { HOLDING_KINDS, staysAt } from "./stays.mjs";
-import { alphaOf, circleEl, lineEl, pathEl, rectEl, strokeOf, words } from "./svg.mjs";
+import { alphaOf, circleEl, lineEl, pathEl, pointRing, rectEl, strokeOf, words } from "./svg.mjs";
 import { trialKeptAt, trialOutcome } from "./trial.mjs";
 
 /** The text sizes a note may take, in grid units: weight and ink carry the hierarchy, so they stay close. */
@@ -27,8 +27,6 @@ const WASH_OPACITY = 0.14;
 const COLUMN_GAP = 3;
 const MAX_TABLE_COLUMNS = 4;
 const MAX_TABLE_ROWS = 8;
-/** How long the newest point of a series keeps its ring, in seconds. */
-const NEW_POINT_SECONDS = 1.4;
 /** The rows a series keeps over its plot (the measure's name) and under it (the rounds' numbers), in grid units. */
 const SERIES_HEAD = 2.4;
 const SERIES_FOOT = 2.6;
@@ -49,6 +47,7 @@ const LANES_PASSED = 0.16;
  * linked view asks this one question.
  */
 export function busyStrength(state, link) {
+	if (!link || !state) return 0;
 	const node = link.kind ? link : link.node;
 	const phase = link.kind ? undefined : link.phase;
 	const emitter = link.kind ? undefined : link.emitter;
@@ -212,9 +211,11 @@ export function isLinked(node) {
 }
 
 /** The soft wash behind lit words: a rounded rectangle in the work colour, as strong as the station is busy. */
-function wash(scene, x, y, w, h, strength) {
+function wash(scene, left, baseline, width, step, strength) {
 	if (strength <= 0.01) return "";
-	return rectEl({ x, y, w, h }, CHIP_RADIUS * scene.unit, `fill="${scene.theme.work}" opacity="${alphaOf(WASH_OPACITY * strength)}"`);
+	const u = scene.unit;
+	const box = { x: left - 0.5 * u, y: baseline - step * 0.66, w: width + u, h: step - 0.5 * u };
+	return rectEl(box, CHIP_RADIUS * u, `fill="${scene.theme.work}" opacity="${alphaOf(WASH_OPACITY * strength)}"`);
 }
 
 /** The ink of words that can light: the quiet ink at rest, the text ink once the wash is half up. */
@@ -246,11 +247,10 @@ export function noteLines(scene, node, round, state) {
 	}
 	let out = "";
 	for (const [index, text] of node.lines.entries()) {
-		const link = node.links[index];
-		const strength = link && state ? busyStrength(state, link) : 0;
+		const strength = busyStrength(state, node.links[index]);
 		const shown = roundText(text, round, scene.vars);
 		const baseline = box.y + (index + 0.75) * step;
-		if (link) out += wash(scene, box.x - 0.5 * u, baseline - step * 0.66, textWidth(shown, size) + u, step - 0.5 * u, strength);
+		if (strength) out += wash(scene, box.x, baseline, textWidth(shown, size), step, strength);
 		out += words(scene, box.x, baseline, size, [{ text: shown, fill: inkOf(scene, strength, rest), bold: node.size === "title" }]);
 	}
 	return out;
@@ -306,13 +306,14 @@ export function tableRows(scene, node, round, state) {
 	const size = TEXT_SIZE * u;
 	let out = "";
 	for (const [index, row] of node.rows.entries()) {
-		const strength = row.when && state ? busyStrength(state, row.when) : 0;
+		const strength = busyStrength(state, row.when);
+		const ink = inkOf(scene, strength, scene.theme.dim);
 		const baseline = shape.box.y + shape.header + (index + 0.75) * shape.step;
-		out += wash(scene, shape.box.x - 0.5 * u, baseline - shape.step * 0.66, shape.box.w + u, shape.step - 0.5 * u, strength);
-		if (node.numbered) out += words(scene, shape.box.x, baseline, size, [{ text: String(index + 1), fill: inkOf(scene, strength, scene.theme.dim) }]);
+		out += wash(scene, shape.box.x, baseline, shape.box.w, shape.step, strength);
+		if (node.numbered) out += words(scene, shape.box.x, baseline, size, [{ text: String(index + 1), fill: ink }]);
 		for (const [column, cell] of row.cells.entries())
 			out += words(scene, shape.lefts[column], baseline, size, [
-				{ text: roundText(cell, round, scene.vars), fill: column === 0 ? scene.theme.text : inkOf(scene, strength, scene.theme.dim) },
+				{ text: roundText(cell, round, scene.vars), fill: column === 0 ? scene.theme.text : ink },
 			]);
 	}
 	return out;
@@ -450,10 +451,8 @@ export function seriesLive(scene, node, state) {
 		// A ring in the surface colour keeps a point clear where it meets the line or another point.
 		out += circleEl(x, y, 0.5 * u, `fill="${isNewest ? theme.ok : theme.text}" stroke="${theme.bg}" stroke-width="${px(u * 0.2)}"`);
 		if (!isNewest) continue;
-		if (entry.since < NEW_POINT_SECONDS) {
-			const ring = entry.since / NEW_POINT_SECONDS;
-			out += circleEl(x, y, (0.9 + 1.6 * ring) * u, `${strokeOf(theme.ok, u * 0.16)} opacity="${alphaOf((1 - ring) * 0.9)}"`);
-		}
+		const ring = ringProgress(entry.since);
+		if (ring !== undefined) out += pointRing(x, y, u, theme.ok, ring, 0.9);
 		// Only the newest point says its value, in the text ink, placed so it stays inside the plot.
 		const value = node.of ? entry.value.toFixed(2) : String(entry.value);
 		const wide = textWidth(value, SMALL_TEXT_SIZE * u);

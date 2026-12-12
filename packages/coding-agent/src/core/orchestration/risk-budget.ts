@@ -1,5 +1,5 @@
 import type { Api, Model } from "@caupulican/pi-ai";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
 import type { ObjectiveContract, RiskBudget } from "./contracts.ts";
 import { DurableTaskRuntimeError, type TaskRuntimeState } from "./task-runtime-state.ts";
 
@@ -14,57 +14,46 @@ export const RISK_BUDGET_LIMIT_FIELDS = [
 
 export type RiskBudgetLimitField = (typeof RISK_BUDGET_LIMIT_FIELDS)[number];
 
-export const RISK_BUDGET_FIELDS = RISK_BUDGET_LIMIT_FIELDS;
-
 /**
  * The legacy name of `maxMeteredCostUsd`, read from profiles and durable records written before the rename and never
  * written: a budget that sets both names is refused.
  */
 const LEGACY_METERED_COST_FIELD = "requireApprovalAboveCostUsd";
 
-const DISCRETE_BUDGET_FIELDS: ReadonlySet<(typeof RISK_BUDGET_FIELDS)[number]> = new Set([
+const DISCRETE_BUDGET_FIELDS: ReadonlySet<RiskBudgetLimitField> = new Set([
 	"maxTokens",
 	"maxWallClockMs",
 	"maxAttempts",
 	"maxToolCalls",
 ]);
 
-function assertKnownRiskBudgetFields(budget: Record<string, unknown>, label: string): void {
-	const unknownField = Object.keys(budget).find(
-		(field) => !RISK_BUDGET_FIELDS.includes(field as (typeof RISK_BUDGET_FIELDS)[number]),
-	);
-	if (unknownField) throw new TypeError(`${label} contains an unsupported field.`);
-}
-
-/** Parse raw durable budget input without cloning untrusted values; a field under its former name reads under its current one. */
+/** Only durable reads accept the former name. Live grants must use the canonical fields. */
 export function parseRiskBudget(value: unknown, label: string): RiskBudget {
 	if (!isPlainRecord(value)) throw new TypeError(`${label} must be an object.`);
 	const { [LEGACY_METERED_COST_FIELD]: legacyMetered, ...current } = value;
-	if (legacyMetered !== undefined && current.maxMeteredCostUsd !== undefined)
-		throw new TypeError(`${label} sets both maxMeteredCostUsd and its legacy name ${LEGACY_METERED_COST_FIELD}.`);
-	assertKnownRiskBudgetFields(current, label);
-	const budget: RiskBudget = {};
-	for (const field of RISK_BUDGET_FIELDS) {
-		const candidate = field === "maxMeteredCostUsd" ? (current[field] ?? legacyMetered) : current[field];
-		if (candidate === undefined) continue;
-		if (typeof candidate !== "number") throw new TypeError(`${label}.${field} must be a number.`);
-		budget[field] = candidate;
+	if (legacyMetered !== undefined) {
+		if (current.maxMeteredCostUsd !== undefined)
+			throw new TypeError(`${label} sets both maxMeteredCostUsd and its legacy name ${LEGACY_METERED_COST_FIELD}.`);
+		current.maxMeteredCostUsd = legacyMetered;
 	}
-	validateRiskBudget(budget, label);
-	return budget;
+	return validateRiskBudget(current, label);
 }
 
-export function validateRiskBudget(budget: RiskBudget, label: string): void {
+export function validateRiskBudget(budget: unknown, label: string): RiskBudget {
 	if (!isPlainRecord(budget)) throw new TypeError(`${label} must be an object.`);
-	assertKnownRiskBudgetFields(budget, label);
-	for (const field of RISK_BUDGET_FIELDS) {
-		const value = (budget as RiskBudget)[field];
+	if (!hasOnlyKeys(budget, RISK_BUDGET_LIMIT_FIELDS)) throw new TypeError(`${label} contains an unsupported field.`);
+	const result: RiskBudget = {};
+	for (const field of RISK_BUDGET_LIMIT_FIELDS) {
+		const value = budget[field];
 		if (value === undefined) continue;
+		if (typeof value !== "number") throw new TypeError(`${label}.${field} must be a number.`);
 		if (!Number.isFinite(value) || value < 0) throw new TypeError(`${label}.${field} must be non-negative.`);
 		if (DISCRETE_BUDGET_FIELDS.has(field) && !Number.isSafeInteger(value)) {
 			throw new TypeError(`${label}.${field} must be a non-negative safe integer.`);
 		}
+		result[field] = value;
 	}
+	return result;
 }
 
 export function exceededRiskBudgetFields(requested: RiskBudget, authority: RiskBudget): RiskBudgetLimitField[] {
@@ -78,7 +67,7 @@ export function exceededRiskBudgetFields(requested: RiskBudget, authority: RiskB
 /** Intersects independent ceilings. Undefined fields do not constrain the result. */
 export function intersectRiskBudgets(...budgets: readonly RiskBudget[]): RiskBudget {
 	const result: RiskBudget = {};
-	for (const field of RISK_BUDGET_FIELDS) {
+	for (const field of RISK_BUDGET_LIMIT_FIELDS) {
 		const values = budgets.map((budget) => budget[field]).filter((value): value is number => value !== undefined);
 		if (values.length > 0) result[field] = Math.min(...values);
 	}

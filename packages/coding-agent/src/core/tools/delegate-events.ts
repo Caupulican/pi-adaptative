@@ -2,7 +2,7 @@ import { Type } from "typebox";
 import {
 	type HostEventSubscriptionInput,
 	MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-	parseHostEventSubscriptionInput,
+	parseHostEventSubscriptions,
 } from "../events/host-event-contract.ts";
 import {
 	type HostEventControlPort,
@@ -95,7 +95,7 @@ export function executeDelegateEventAction(
 				{
 					taskId: input.taskId!,
 					expectedRevision: input.expectedRevision!,
-					subscriptions: input.subscriptions!.map(parseHostEventSubscriptionInput),
+					subscriptions: parseHostEventSubscriptions(input.subscriptions, "subscriptions"),
 				},
 				scope,
 			)

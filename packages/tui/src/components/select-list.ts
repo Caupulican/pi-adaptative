@@ -3,7 +3,7 @@ import { getKeybindings } from "../keybindings.ts";
 import { libraryText } from "../library-text.ts";
 import { getCenteredVisibleRange } from "../list-window.ts";
 import type { Component } from "../tui.ts";
-import { truncateToWidth, visibleWidth } from "../utils.ts";
+import { padLine, truncateToWidth, visibleWidth } from "../utils.ts";
 
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32;
 const PRIMARY_COLUMN_GAP = 2;
@@ -149,7 +149,8 @@ export class SelectList implements Component {
 
 			const isSelected = i === this.selectedIndex;
 			const descriptionSingleLine = item.description ? normalizeToSingleLine(item.description) : undefined;
-			lines.push(this.renderItem(item, isSelected, width, descriptionSingleLine, primaryColumnWidth));
+			const row = this.renderItem(item, isSelected, width, descriptionSingleLine, primaryColumnWidth);
+			lines.push(isSelected ? this.theme.selectedText(padLine(row, width)) : row);
 		}
 
 		// Add scroll indicators if needed
@@ -209,27 +210,13 @@ export class SelectList implements Component {
 			const remainingWidth = width - descriptionStart - 2; // -2 for safety
 
 			if (remainingWidth > MIN_DESCRIPTION_WIDTH) {
-				const truncatedDesc = truncateToWidth(descriptionSingleLine, remainingWidth, "");
-				if (isSelected) {
-					const row = `${prefix}${truncatedValue}${spacing}${truncatedDesc}`;
-					const pad = " ".repeat(Math.max(0, width - visibleWidth(row)));
-					return this.theme.selectedText(`${row}${pad}`);
-				}
-
-				const descText = this.theme.description(spacing + truncatedDesc);
-				return prefix + truncatedValue + descText;
+				const description = spacing + truncateToWidth(descriptionSingleLine, remainingWidth, "");
+				return prefix + truncatedValue + (isSelected ? description : this.theme.description(description));
 			}
 		}
 
 		const maxWidth = width - prefixWidth - 2;
-		const truncatedValue = this.truncatePrimary(item, isSelected, maxWidth, maxWidth);
-		if (isSelected) {
-			const row = `${prefix}${truncatedValue}`;
-			const pad = " ".repeat(Math.max(0, width - visibleWidth(row)));
-			return this.theme.selectedText(`${row}${pad}`);
-		}
-
-		return prefix + truncatedValue;
+		return prefix + this.truncatePrimary(item, isSelected, maxWidth, maxWidth);
 	}
 
 	private getPrimaryColumnWidth(): number {

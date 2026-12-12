@@ -6,14 +6,12 @@
  */
 
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import type { LaneRecord, LaneTracker } from "../autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord, type LaneTracker } from "../autonomy/lane-tracker.ts";
 import { appendLaneRecordSnapshot } from "../autonomy/session-lane-record.ts";
+import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import type { AttemptRuntimeState, DurableTaskRuntime, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import {
-	isManagedWorkerAttempt,
-	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
-	selectedWorkerAttempt,
-} from "./worker-lane-projection.ts";
+import { NONTERMINAL_WORKER_ATTEMPT_STATUSES } from "../orchestration/task-runtime-state.ts";
+import { isManagedWorkerAttempt } from "./worker-lane-projection.ts";
 
 /** The reason code of every end the owner's stop makes. */
 export const OWNER_STOPPED_REASON = "owner_stopped";
@@ -38,7 +36,7 @@ export function unendedWorkerAttempts(snapshot: TaskRuntimeProjection): AttemptR
 
 function unendedSelectedAttempts(snapshot: TaskRuntimeProjection): AttemptRuntimeState[] {
 	return Object.keys(snapshot.tasks).flatMap((taskId) => {
-		const attempt = selectedWorkerAttempt(snapshot, taskId);
+		const attempt = selectedTaskAttempt(snapshot, taskId);
 		return attempt && NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status) ? [attempt] : [];
 	});
 }
@@ -124,7 +122,7 @@ export function cancelTrackedLanes(
 	warn: (message: string) => void,
 ): void {
 	for (const record of tracker.getRecords()) {
-		if (record.status !== "queued" && record.status !== "running") continue;
+		if (!isActiveLaneStatus(record.status)) continue;
 		if (record.type === "managed-worker") continue;
 		const canceled = tracker.complete(record.laneId, { status: "canceled", reasonCode: "session_disposed" });
 		if (!canceled) continue;

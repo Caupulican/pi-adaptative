@@ -1,13 +1,5 @@
 import type { AssistantMessage, Message } from "@caupulican/pi-ai";
-import type {
-	Agent,
-	AgentEvent,
-	AgentMessage,
-	AgentMessageOrigin,
-	CustomMessage,
-	ProviderRequestSnapshotContext,
-	ToolCallStartContext,
-} from "../kernel/index.ts";
+import type { Agent, AgentEvent, AgentMessage, AgentMessageOrigin, CustomMessage } from "../kernel/index.ts";
 import type { SessionAppendFailure } from "../kernel/session/session-append-order.ts";
 import {
 	receiptMatchesMessageBatch,
@@ -21,10 +13,11 @@ import type { SessionManager, SessionMessageBatchEntry } from "../kernel/session
 import type { SessionMessageBatchCommitArgs } from "../kernel/session/session-message-batch.ts";
 import {
 	ForegroundLifecycleController,
+	type ForegroundLifecycleControllerDeps,
 	type ForegroundLifecycleModelRouterDependency,
 	type ProviderRetryLifecycleEvent,
 } from "./foreground-lifecycle-controller.ts";
-import type { RoutedSessionAppendPort } from "./model-router/session-buffer.ts";
+import type { RoutedCommitScope, RoutedSessionAppendPort } from "./model-router/session-buffer.ts";
 import { type ProviderLimitStore, providerLimitFromFailure } from "./provider-admission/limit-state.ts";
 import { ProviderCompatibilityWarnings } from "./provider-compatibility-warnings.ts";
 import { truncateWithEllipsis } from "./provider-tool-text.ts";
@@ -80,22 +73,16 @@ export class ForegroundLifecycleAdapter {
 		agent: Agent,
 		sessionManager: SessionManager,
 		modelRouter: ForegroundLifecycleModelRouterDependency,
-		getMutationScope?: () => string,
-		getAnnouncer?: () => string,
+		getMutationScope?: ForegroundLifecycleControllerDeps["getMutationScope"],
+		getAnnouncer?: ForegroundLifecycleControllerDeps["getAnnouncer"],
 		providerLimitStore?: ProviderLimitStore,
 		observeMessagePersisted?: (message: Message, entryId: string, publication: SessionAppendIdentity) => void,
 		liveWarningSink?: () => ((message: string) => void) | undefined,
-		observeProviderRequest?: (context: ProviderRequestSnapshotContext, deliveredNoteIds: readonly string[]) => void,
-		prewarmToolCalls?: (calls: readonly ToolCallStartContext[], signal?: AbortSignal) => void,
+		observeProviderRequest?: ForegroundLifecycleControllerDeps["observeProviderRequest"],
+		prewarmToolCalls?: ForegroundLifecycleControllerDeps["prewarmToolCalls"],
 		observeMessageUncertain?: (message: Message, entryId: string, publication: SessionAppendWriteIdentity) => void,
-		isRequestMetered?: (model: ProviderRequestSnapshotContext["model"]) => boolean,
-		getRequestOwnerChannel?: () =>
-			| { readonly channel: string; readonly ref: string }
-			| "none"
-			| {
-					readonly requestOwnerChannel: { readonly channel: string; readonly ref: string } | "none";
-					readonly requestGoverningOrigin?: "owner-typed" | "none";
-			  },
+		isRequestMetered?: ForegroundLifecycleControllerDeps["isRequestMetered"],
+		getRequestOwnerChannel?: ForegroundLifecycleControllerDeps["getRequestOwnerChannel"],
 	) {
 		this.agent = agent;
 		this.sessionManager = sessionManager;
@@ -109,11 +96,11 @@ export class ForegroundLifecycleAdapter {
 			modelRouter,
 			emitWarning: (message) => this.warn(message),
 			observeProviderRequest,
-			...(prewarmToolCalls ? { prewarmToolCalls } : {}),
-			...(getMutationScope ? { getMutationScope } : {}),
-			...(getAnnouncer ? { getAnnouncer } : {}),
-			...(isRequestMetered ? { isRequestMetered } : {}),
-			...(getRequestOwnerChannel ? { getRequestOwnerChannel } : {}),
+			prewarmToolCalls,
+			getMutationScope,
+			getAnnouncer,
+			isRequestMetered,
+			getRequestOwnerChannel,
 		});
 	}
 
@@ -140,12 +127,8 @@ export class ForegroundLifecycleAdapter {
 		this.lifecycle.resetForSessionReload();
 	}
 
-	commitRoutedPromptPrefix(): void {
-		this.lifecycle.commitRoutedPromptPrefix();
-	}
-
-	commitRoutedMessages(): void {
-		this.lifecycle.commitRoutedMessages();
+	commitRoutedMessages(scope: RoutedCommitScope): void {
+		this.lifecycle.commitRoutedMessages(scope);
 	}
 
 	getPersistedMessageEntryId(message: AgentMessage): string | undefined {

@@ -1,7 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { combineAbortSignals } from "@caupulican/pi-ai/abort-signals";
 import { retryProviderRequest } from "@caupulican/pi-ai/provider-retry";
 import { classifyFailure } from "../../kernel/reliability/index.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { readBoundedResponse } from "../bounded-response.ts";
 import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
 import { isRequestSpendRefusal, type RequestSpendBudget, RequestSpendRefusal } from "../cost/request-spend-budget.ts";
 import { choiceProbability } from "../decision/thresholds.ts";
@@ -16,6 +18,7 @@ import {
 	SystemOneObserverError,
 	type SystemOneReceipt,
 	SystemOneReviewError,
+	type SystemOneReviewPort,
 	type SystemOneReviewRecord,
 	type SystemOneReviewResponseObserver,
 	type SystemOneTransportAttempt,
@@ -44,6 +47,33 @@ export type { ReviewInput } from "./typesafe-contract.ts";
 
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 256 * 1024;
+
+function requestDeadline(ms: number, signal?: AbortSignal) {
+	const timeout = new AbortController();
+	const timer = setTimeout(() => timeout.abort(), ms);
+	const combined = combineAbortSignals([signal, timeout.signal]);
+	return {
+		signal: combined.signal,
+		cleanup() {
+			clearTimeout(timer);
+			combined.cleanup();
+		},
+	};
+}
+
+type ReviewerInputs = { review: ReviewInput; evaluation: EvaluationInput };
+
+// Own caller evidence before any await. A review projects its private copy directly to choice questions.
+function snapshotInput<K extends keyof ReviewerInputs>(
+	kind: K,
+	input: ReviewerInputs[K],
+	signal?: AbortSignal,
+): ReviewerInputs[K] {
+	signal?.throwIfAborted();
+	const snapshot = JSON.parse(serializeEvaluation(input));
+	validateTypeSafeInput(kind, snapshot);
+	return snapshot;
+}
 
 function redactReviewText(text: string, key: string | undefined): string {
 	const redacted = key ? text.split(key).join("[REDACTED]") : text;
@@ -156,7 +186,7 @@ export class SystemOneReviewer {
 	readonly requestBudget = true;
 	private readonly deps: SystemOneReviewerDeps;
 	private readonly driver: SystemOneProviderDriver;
-	private verifiedKey?: string;
+	private verified?: { provider: string; key: string };
 
 	constructor(deps: SystemOneReviewerDeps) {
 		this.deps = deps;
@@ -187,31 +217,42 @@ export class SystemOneReviewer {
 		return { driver, model, key: key || undefined, setup };
 	}
 
+	private isVerified(provider: string, key: string): boolean {
+		return this.verified?.provider === provider && this.verified.key === key;
+	}
+
+	private authenticationRejected(status: number, provider: string, key: string): boolean {
+		if (status !== 401 && status !== 403) return false;
+		// An old request can fail after another provider or key was verified.
+		if (this.isVerified(provider, key)) this.verified = undefined;
+		return true;
+	}
+
 	async status(signal?: AbortSignal) {
 		const { driver, model, key, setup, disabled } = await this.connection();
 		const providerName = driver.displayName;
-		const enabled = Boolean(key?.trim());
 		const capabilities = {
 			images: Boolean(driver.visionModel),
 			boxes: Boolean(driver.visionModel),
 			...(driver.visionModel ? { visionModel: driver.visionModel } : {}),
 			experimentalVision: true,
 		};
-		if (!enabled || !key) {
+		const status = {
+			enabled: Boolean(key),
+			capabilities,
+			model,
+			confidence: REVIEW_CONFIDENCE,
+			setup,
+			authenticationVerified: false,
+		};
+		if (!key) {
 			return {
-				enabled: false,
-				capabilities,
-				model,
-				confidence: REVIEW_CONFIDENCE,
-				setup,
-				authenticationVerified: false,
+				...status,
 				message: disabled ? setup : `${providerName} is not configured. Use ${setup}.`,
 			};
 		}
-		if (this.verifiedKey !== key) {
-			const timeout = new AbortController();
-			const timer = setTimeout(() => timeout.abort(), 10_000);
-			const combined = combineAbortSignals([signal, timeout.signal]);
+		if (!this.isVerified(driver.id, key)) {
+			const combined = requestDeadline(10_000, signal);
 			try {
 				const response = await (this.deps.fetch ?? fetch)(this.deps.modelsEndpoint ?? driver.modelsEndpoint, {
 					method: "GET",
@@ -220,41 +261,19 @@ export class SystemOneReviewer {
 					signal: combined.signal,
 				});
 				if (response.ok) {
-					this.verifiedKey = key;
-				} else if (response.status === 401 || response.status === 403) {
-					this.verifiedKey = undefined;
-					return {
-						enabled: true,
-						capabilities,
-						model,
-						confidence: REVIEW_CONFIDENCE,
-						setup,
-						authenticationVerified: false,
-						message: `${providerName} authentication failed. Check ${setup}.`,
-					};
+					this.verified = { provider: driver.id, key };
+				} else if (this.authenticationRejected(response.status, driver.id, key)) {
+					return { ...status, message: `${providerName} authentication failed. Check ${setup}.` };
 				}
 			} catch {
-				return {
-					enabled: true,
-					capabilities,
-					model,
-					confidence: REVIEW_CONFIDENCE,
-					setup,
-					authenticationVerified: false,
-					message: `${providerName} endpoint unreachable.`,
-				};
+				return { ...status, message: `${providerName} endpoint unreachable.` };
 			} finally {
-				clearTimeout(timer);
 				combined.cleanup();
 			}
 		}
-		const authenticationVerified = this.verifiedKey === key;
+		const authenticationVerified = this.isVerified(driver.id, key);
 		return {
-			enabled: true,
-			capabilities,
-			model,
-			confidence: REVIEW_CONFIDENCE,
-			setup,
+			...status,
 			authenticationVerified,
 			message: authenticationVerified
 				? `${providerName} authenticated and verified.`
@@ -273,10 +292,8 @@ export class SystemOneReviewer {
 		origin?: AccountingOrigin,
 		budget?: RequestSpendBudget,
 	): Promise<SystemOneReviewRecord> {
-		signal?.throwIfAborted();
-		const snapshot: ReviewInput = JSON.parse(serializeEvaluation(input));
-		validateTypeSafeInput("review", snapshot);
-		const result = await this.evaluate(
+		const snapshot = snapshotInput("review", input, signal);
+		const result = await this.evaluateSnapshot(
 			{
 				state: snapshot.state,
 				questions: Object.fromEntries(
@@ -314,8 +331,12 @@ export class SystemOneReviewer {
 		return { ...result, threshold, expected, accepted: failures.length === 0, failures };
 	}
 
-	async evaluate(
-		input: EvaluationInput,
+	async evaluate(...[input, signal, ...options]: Parameters<SystemOneReviewPort["evaluate"]>) {
+		return this.evaluateSnapshot(snapshotInput("evaluation", input, signal), signal, ...options);
+	}
+
+	private async evaluateSnapshot(
+		snapshot: EvaluationInput,
 		signal?: AbortSignal,
 		onResponse?: SystemOneReviewResponseObserver,
 		origin?: AccountingOrigin,
@@ -328,9 +349,6 @@ export class SystemOneReviewer {
 			? Object.freeze({ ...initiatingOrigin, operationId: initiatingOrigin.operationId ?? evaluationId })
 			: undefined;
 		signal?.throwIfAborted();
-		// Snapshot before any await. No omitted fields or context truncation are permitted.
-		const snapshot: EvaluationInput = JSON.parse(serializeEvaluation(input));
-		validateTypeSafeInput("evaluation", snapshot);
 		const { driver, model: scalarModel, key, setup, disabled } = await this.connection();
 		if (disabled) throw new SystemOneDisabledError();
 		const vision =
@@ -386,7 +404,7 @@ export class SystemOneReviewer {
 		if (TYPESAFE_API_CREDENTIAL.test(body)) throw new Error(`${providerName} evidence contains an API credential`);
 		const imageRequest = vision ? await encodeSystemOneImageRequest(safeRequest) : undefined;
 		signal?.throwIfAborted();
-		const requestSha256 = createHash("sha256").update(body).digest("hex");
+		const requestSha256 = sha256Hex(body);
 		const receipts: SystemOneReceipt[] = [];
 		// A receipt the sink does not record stays unrecorded for its owner to retry; the answer it priced is still returned.
 		const recordReceipt = (lease: SystemOneUsageLease, payload: TypeSafeUsageReceipt): SystemOneReceipt => {
@@ -407,13 +425,13 @@ export class SystemOneReviewer {
 				payload,
 			};
 		};
-		const timeout = new AbortController();
-		const timer = setTimeout(() => timeout.abort(), 50_000);
-		const combined = combineAbortSignals([signal, timeout.signal]);
+		const combined = requestDeadline(50_000, signal);
 		const started = Date.now();
 		let attempts = 0;
 		const transportAttempts: SystemOneTransportAttempt[] = [];
 		let raw: unknown;
+		const invalidResponse = (message: string) =>
+			new SystemOneInvalidResponseError(message, requestSha256, safeRequest, raw, transportAttempts, receipts);
 		let lease: SystemOneUsageLease | undefined;
 		let unmeasuredAttempt = false;
 		let unresolvedRequestId: string | undefined;
@@ -493,23 +511,12 @@ export class SystemOneReviewer {
 					}
 					attempt.status = response.status;
 					if (!response.body) throw new Error(`Empty ${providerName} response`);
-					const reader = response.body.getReader();
-					const chunks: Uint8Array[] = [];
-					let bytes = 0;
-					try {
-						for (;;) {
-							const { done, value } = await reader.read();
-							if (done) break;
-							bytes += value.byteLength;
-							if (bytes > MAX_RESPONSE_BYTES) throw new Error(`${providerName} response exceeds 256 KiB`);
-							chunks.push(value);
-						}
-					} finally {
-						await reader.cancel().catch(() => {});
-						reader.releaseLock();
-					}
-					const text = Buffer.concat(chunks).toString("utf8");
-					const decoded = decodeReviewResponse(text, key, redact);
+					const responseBytes = await readBoundedResponse(
+						response,
+						MAX_RESPONSE_BYTES,
+						() => new Error(`${providerName} response exceeds 256 KiB`),
+					);
+					const decoded = decodeReviewResponse(responseBytes.toString("utf8"), key, redact);
 					raw = decoded.raw;
 					attempt.response = raw;
 					// Valid usage is priced and recorded even for a rejected body: the provider charged for it.
@@ -543,18 +550,9 @@ export class SystemOneReviewer {
 					// A received answer is kept even if its measured charge failed the budget. The failed budget refuses the
 					// next attempt (`assertAffordable`), so a received response is never thrown away and bought again.
 					if (decoded.duplicateKeys)
-						throw new SystemOneInvalidResponseError(
-							`Invalid ${providerName} response: duplicate JSON member`,
-							requestSha256,
-							safeRequest,
-							raw,
-							transportAttempts,
-							receipts,
-						);
+						throw invalidResponse(`Invalid ${providerName} response: duplicate JSON member`);
 					if (!response.ok) {
-						if (response.status === 401 || response.status === 403) {
-							this.verifiedKey = undefined;
-						}
+						this.authenticationRejected(response.status, driver.id, key);
 						const error = Object.assign(new Error(`${providerName} HTTP ${response.status}`), {
 							status: response.status,
 							headers: response.headers,
@@ -575,16 +573,9 @@ export class SystemOneReviewer {
 				if (vision && !driver.matchesModel(request.model, raw.model))
 					throw new Error("Invalid TypeSafe response: image model drift");
 			} catch (error) {
-				throw new SystemOneInvalidResponseError(
-					error instanceof Error ? error.message : String(error),
-					requestSha256,
-					safeRequest,
-					raw,
-					transportAttempts,
-					receipts,
-				);
+				throw invalidResponse(error instanceof Error ? error.message : String(error));
 			}
-			this.verifiedKey = key;
+			this.verified = { provider: driver.id, key };
 			return {
 				request: safeRequest,
 				requestSha256,
@@ -629,7 +620,6 @@ export class SystemOneReviewer {
 				budget?.endRequest(unresolvedRequestId);
 				this.deps.usage?.reportUnresolvedRequest?.(unresolvedRequestId);
 			}
-			clearTimeout(timer);
 			combined.cleanup();
 			lease?.release();
 		}

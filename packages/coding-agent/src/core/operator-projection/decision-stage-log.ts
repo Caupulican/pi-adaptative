@@ -9,6 +9,7 @@
  * never erased); the log rehydrates from it so timers continue across a restart.
  */
 
+import { singleLinePreview } from "@caupulican/pi-ai";
 import type { OperatorProjection } from "./types.ts";
 
 /** The loop the graph draws. `done` is terminal and outside the walk. */
@@ -157,11 +158,6 @@ export function deriveDecisionStage(projection: OperatorProjection): DecisionSta
 const MAX_STAGE_ENTRIES = 256;
 const NOTE_LIMIT = 120;
 
-function boundedNote(value: string): string {
-	const collapsed = value.replace(/\s+/g, " ").trim();
-	return collapsed.length <= NOTE_LIMIT ? collapsed : `${collapsed.slice(0, NOTE_LIMIT - 1)}…`;
-}
-
 interface LiveEntry extends DecisionStageEntry {
 	readonly rowId?: number;
 }
@@ -235,7 +231,7 @@ export class DecisionStageLog {
 			...(stage === "done" ? { endedAt: now } : {}),
 			loop: this.loop,
 			...(projection.control.reasonCode ? { reasonCode: projection.control.reasonCode } : {}),
-			...(projection.current_action ? { note: boundedNote(projection.current_action) } : {}),
+			...(projection.current_action ? { note: singleLinePreview(projection.current_action, NOTE_LIMIT) } : {}),
 		};
 		const rowId = this.persistOpen({ ...entry, objectiveId: projection.objective_id });
 		this.pushEntry(rowId === undefined ? entry : { ...entry, rowId });

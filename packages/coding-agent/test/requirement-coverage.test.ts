@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { projectRequirementRollup } from "../src/core/delegation/requirement-rollup.ts";
 import {
 	getTrustedRequirementEvidence,
@@ -13,7 +13,7 @@ import { applyGoalAction } from "../src/core/goals/goal-tool-core.ts";
 import { admitGoalWork } from "../src/core/goals/goal-work-admission.ts";
 import { proveRequirementChecks } from "../src/core/goals/prove-requirement-checks.ts";
 import { goalEvidenceObservation, reviewGoalCoverage } from "../src/core/goals/requirement-coverage.ts";
-import { matchesRequirementBinding, projectRunnableRequirements } from "../src/core/goals/requirement-dependencies.ts";
+import { boundRequirement, projectRunnableRequirements } from "../src/core/goals/requirement-dependencies.ts";
 import { GoalExecutionCustody } from "../src/core/objective-execution/current-objective-execution.ts";
 import { goalObjectiveId } from "../src/core/orchestration/work-state-projection.ts";
 import { createGoalToolDefinition } from "../src/core/tools/goal.ts";
@@ -30,7 +30,7 @@ describe("requirement coverage admission", () => {
 				attemptId: "attempt",
 				laneId: "worker",
 				requirementIds: ["artifact", "live"],
-				verificationAccepted: true,
+				verificationVerdict: "accepted",
 				claim: {
 					requestId: "worker",
 					status: "completed",
@@ -366,14 +366,30 @@ it("a watch for the previous check cannot park its replacement", () => {
 		requirementId: "live",
 		definitionKey: requirementKey(state.requirements[0]!),
 	};
-	expect(matchesRequirementBinding(state, binding)).toBe(true);
+	expect(boundRequirement(state, binding)).toEqual(state.requirements[0]);
 	const amended = applyGoalEvent(state, {
 		type: "set_requirement_check",
 		id: "live",
 		check: { command: "read-new-status" },
 		now,
 	});
-	expect(matchesRequirementBinding(amended, binding)).toBe(false);
+	expect(boundRequirement(amended, binding)).toBeUndefined();
+	const dependent = applyGoalEvent(state, {
+		type: "add_requirement",
+		id: "ship",
+		text: "Publish readiness",
+		dependencies: ["live"],
+		now,
+	});
+	const decide = (state: typeof dependent) =>
+		evaluateGoalContinuation({
+			state,
+			settings: { maxStallTurns: 20 },
+			now,
+			boundWatches: [{ ...binding, status: "live", watchId: "watch" }],
+		});
+	expect(decide(dependent)).toMatchObject({ reasonCode: "watch_in_flight", runnableRequirementIds: [] });
+	expect(decide(amended)).toMatchObject({ action: "continue", runnableRequirementIds: ["live"] });
 });
 
 it("a greeting cannot start remembered work and the owner's explicit request can", async () => {
@@ -581,4 +597,35 @@ it("requires a fresh run before an unfinished goal can use a historical check wi
 			coverageProofs: new Set([requirementProofKey(fresh.requirements[0]!, [newReceipt])]),
 		}).ok,
 	).toBe(true);
+});
+
+it("refuses a positive goal judgment delivered after the engine ignored its deadline", async () => {
+	const deadline = new AbortController();
+	const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+	const text = "Investigate whether the service recovered.";
+	try {
+		const refusal = await admitGoalWork(
+			{ objective: "Determine current service status." },
+			() => ({
+				owner: {
+					sourceId: "session/one",
+					entryId: "one",
+					text,
+					chars: text.length,
+					digest: "fixture",
+					createdAt: now,
+				},
+			}),
+			{
+				evaluate: async () => {
+					deadline.abort();
+					return { answers: { scope_requested: { type: "noul", noul: 0.99 } } };
+				},
+			},
+		);
+		expect(deadline.signal.aborted).toBe(true);
+		expect(refusal).toMatch(/unavailable/);
+	} finally {
+		timer.mockRestore();
+	}
 });

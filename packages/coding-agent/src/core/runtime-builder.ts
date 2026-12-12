@@ -118,7 +118,7 @@ import {
 	type ToolInfo,
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
-import { disposeExtensionEventSubscriptions } from "./extensions/lifecycle.ts";
+import { assertNoExtensionReloadErrors, disposeExtensionEventSubscriptions } from "./extensions/lifecycle.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { sessionClarificationWriter } from "./goals/goal-clarification-log.ts";
 import type { GoalCompletionSources } from "./goals/goal-completion-admission.ts";
@@ -140,6 +140,7 @@ import type { MemoryManager } from "./memory/memory-manager.ts";
 import type { MemoryControllerReloadSnapshot } from "./memory-controller.ts";
 import type { LaneWorkerRefusal } from "./model-capability.ts";
 import type { ModelRegistry } from "./model-registry.ts";
+import { requestAuthOrThrow } from "./model-registry-contract.ts";
 import type { AdvisorPoolOptions } from "./model-router/candidate-pool.ts";
 import type { DecisionLedgerStore } from "./operator-projection/decision-ledger-store.ts";
 import type { OrchestrationProfile, WorkerResultContract } from "./orchestration/contracts.ts";
@@ -147,8 +148,8 @@ import type { TaskProfileWriterPort } from "./orchestration/task-profile-writer.
 import type { TaskRuntimeProjection } from "./orchestration/task-runtime.ts";
 import type { WorkerModelPinPolicy } from "./orchestration/worker-model-pins.ts";
 import { resolvePipelineDefinitionForRun } from "./pipelines/discover.ts";
-import { resolveCurrentProjectPipelineRun } from "./pipelines/run-state.ts";
-import { isPipelineRunActive, type PipelineRun } from "./pipelines/types.ts";
+import { resolveActiveProjectPipelineRun } from "./pipelines/run-state.ts";
+import type { PipelineRun } from "./pipelines/types.ts";
 import { PROACTIVITY_TOOL_NAME } from "./proactivity/proactivity-tool.ts";
 import type { ProfileFilterReloadSnapshot } from "./profile-filter-controller.ts";
 import { buildGoalProofSheet } from "./proof/goal-proof-sheet.ts";
@@ -161,7 +162,6 @@ import { TypeSafeEvidenceMaterializer } from "./review/typesafe-evidence-materia
 import { TypeSafeEvidenceStore } from "./review/typesafe-evidence-store.ts";
 import type { RuleHookRefusal } from "./rule-hooks/rule-hook-delivery.ts";
 import {
-	type RuntimeCandidateAttempt,
 	RuntimeGenerationAdmissionError,
 	type RuntimeMutationHandoff,
 	type RuntimeMutationLease,
@@ -192,13 +192,13 @@ import type {
 	MemorySystem,
 	ResolvedEdgeSettings,
 	ResolvedToolOutputSettings,
-	ResolvedWindowsShellSettings,
 	ResolvedWorktreeSyncSettings,
 	ResourceProfileFilterSettings,
 	Settings,
 	SettingsReloadSnapshot,
 	SystemOneSettings,
 } from "./settings/settings-schema.ts";
+import { readShellSettings, type ShellSettingsSource } from "./settings/tool-runtime-settings.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
@@ -221,9 +221,10 @@ import { TaskDirectoryRuntime } from "./tasks/task-directory-runtime.ts";
 import { deriveOpenTaskStepRefs } from "./tasks/task-projection.ts";
 import type { TaskStepsState } from "./tasks/task-state.ts";
 import { getToolCapabilityPolicy } from "./tool-capability-policy.ts";
-import { resolveCurrentToolRepairSettings } from "./tool-repair-settings.ts";
+import { resolveToolRepairSettings } from "./tool-repair-settings.ts";
 import { runReflexInterpreterCompletion } from "./toolkit/reflex-interpreter.ts";
 import type { ToolkitScript } from "./toolkit/script-registry.ts";
+import type { ToolkitScriptAuthorizationRequest } from "./toolkit/script-runner.ts";
 import { type AskQuestionToolOptions, createAskQuestionToolDefinition } from "./tools/ask-question.ts";
 import { createAssignToolDefinition } from "./tools/assign.ts";
 import { buildShellSessionContext } from "./tools/bash.ts";
@@ -234,7 +235,6 @@ import { bindDelegateModelResolver } from "./tools/delegate-model-reference.ts";
 import { delegateStatusPort } from "./tools/delegate-status-wiring.ts";
 import type { FileEncodingRule } from "./tools/file-encoding-metadata.ts";
 import { FileMutationIntentController } from "./tools/file-mutation-intent.ts";
-import { mutationScopeForWorktree } from "./tools/file-mutation-queue.ts";
 import { createFindTool } from "./tools/find.ts";
 import {
 	createGoalLifecycleToolDefinitions,
@@ -277,13 +277,12 @@ import type { TimerPort } from "./util/timer-port.ts";
 import { type WaitStatusEvent, waitFor } from "./util/wait.ts";
 import { readWorkerExtensionToolGrants, registerWorkerExtensionToolPolicies } from "./worker-extension-grants.ts";
 import { isWorkerProcessToolAllowed } from "./worker-tool-ceiling.ts";
-import { createLane, releaseLane } from "./worktree-sync/git-engine.ts";
+import { createLane, releaseLane, type WorktreeSyncEngineDeps } from "./worktree-sync/git-engine.ts";
 import { getBoundWorktreeLaneKey } from "./worktree-sync/lane-binding.ts";
 import { WorktreeLaneGate } from "./worktree-sync/lane-gate.ts";
-import { buildWorktreeSyncEngineDeps, type WorktreeSyncEnginePorts } from "./worktree-sync/runtime.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
-export interface RuntimeBuilderSettingsSource {
+export interface RuntimeBuilderSettingsSource extends ShellSettingsSource {
 	getCodeModeSettings(): Required<NonNullable<Settings["codeMode"]>>;
 	createReloadSnapshot(): SettingsReloadSnapshot;
 	getAdvisorSettings(): { enabled: boolean; model?: string; thinkingLevel?: ThinkingLevel; error?: string };
@@ -297,8 +296,6 @@ export interface RuntimeBuilderSettingsSource {
 	getImageAutoResize(): boolean;
 	getMemorySystem(): MemorySystem;
 	getScoutSettings(): { enabled: boolean; model: string };
-	getShellCommandPrefix(): string | undefined;
-	getShellPath(): string | undefined;
 	getSystemOneSettings(): {
 		enabled: boolean;
 		provider: SystemOneProviderChoice;
@@ -307,7 +304,6 @@ export interface RuntimeBuilderSettingsSource {
 	};
 	getToolOutputSettings(): ResolvedToolOutputSettings;
 	getToolkitScripts(): ToolkitScript[];
-	getWindowsShellSettings(): ResolvedWindowsShellSettings;
 	getWorkerModelPinPolicy(): WorkerModelPinPolicy;
 	getWorktreeSyncSettings(): ResolvedWorktreeSyncSettings;
 	reload(): Promise<void>;
@@ -359,15 +355,16 @@ interface ReloadRuntimeSnapshot {
 	baseSystemPrompt: string;
 }
 
-export interface RuntimeBuilderDeps {
+export interface RuntimeBuilderDeps
+	extends Required<Pick<GoalCompletionSources, "getVerificationTracker" | "getBackgroundToolTasks">> {
 	/** The standing's reads: `zoom`/`date` beside `memory` (ownsHistory), the skill tool's `repair` (curatesOwnerSkills). */
 	readonly standing: Readonly<Record<"ownsHistory" | "curatesOwnerSkills", boolean>>;
 	/** Live agent — the snapshot/doctor read and restore its `state.tools` / `state.systemPrompt`. */
 	getAgent(): Agent;
 	/** Workspace root, passed to the tool-definition factory and the extension runner. */
 	getCwd(): string;
-	/** Per-agent persistent shell session key; stable across reloads so the shell survives them. */
-	getShellSessionKey(): string;
+	/** The announcer is the persistent shell session key. Task shells rebind only their own key, keeping this lock and order. */
+	readonly mutationIdentity: { readonly mutationScope: string; readonly mutationAnnouncer: string };
 	/** The session's capability tier policy, read per call (tool-output reduction level on `auto`). */
 	getCapabilityTierPolicy(): CapabilityTierPolicy;
 	/** Agent state root, including the host-keyed fitness store. */
@@ -391,7 +388,7 @@ export interface RuntimeBuilderDeps {
 	/** Extension/skill/prompt/theme discovery + the reload/commit/rollback generation swap. */
 	getResourceLoader(): ResourceLoader;
 	/** Host-owned transient skill lifecycle shared by tool execution and context projection. */
-	getSkillVault(): SkillVaultController;
+	readonly skillVault: SkillVaultController;
 
 	/** Live extension runner (host-owned; pervasive). */
 	getExtensionRunner(): ExtensionRunner;
@@ -407,8 +404,7 @@ export interface RuntimeBuilderDeps {
 	getBaseToolsOverride(): Record<string, AgentTool> | undefined;
 	/** The shell backend bash runs through for root and worker lanes; undefined keeps the host shell. */
 	getShellOperations(): BashOperations | undefined;
-	/** Host-supplied worktree-sync engine ports, forwarded into every engine-deps build. */
-	getWorktreeSyncEnginePorts(): WorktreeSyncEnginePorts | undefined;
+	getWorktreeSyncEngineDeps(cwd: string): WorktreeSyncEngineDeps;
 	/** Pre-filter tool REQUEST (never the capability/profile-filtered active set) preserved across a rebuild. */
 	getRequestedActiveToolNames(): string[] | undefined;
 	setRequestedActiveToolNames(names: string[] | undefined): void;
@@ -517,8 +513,6 @@ export interface RuntimeBuilderDeps {
 	 * the deadline the runtime snapshot decides from it share one time domain. Absent, the system clock.
 	 */
 	goalClock?: TimerPort;
-	/** Trusted active verification identities reconstructed by the session owner. */
-	getActiveVerificationIds?(): readonly string[];
 	/** The goal tool's completion preflight: the refusal while the noticed-items rule is not in context. */
 	getCompletionRuleRefusal?(toolCallId: string): RuleHookRefusal | undefined;
 	/** Queue items the owner must decide (the session's owner items message). */
@@ -782,13 +776,12 @@ export class RuntimeBuilder {
 			},
 			onEnvironmentChanged: () => {
 				this._taskDirectories.invalidateShells();
-				const sessionKey = deps.getShellSessionKey();
-				disposeShellExecutionSession(sessionKey);
+				disposeShellExecutionSession(deps.mutationIdentity.mutationAnnouncer);
 			},
 		});
 		this._commandEnvironment = createSessionCommandEnvironment(
 			privatePathScope,
-			deps.getShellSessionKey(),
+			deps.mutationIdentity.mutationAnnouncer,
 			(cwd) => this._credentialManager.getEnvironmentForCwd(cwd),
 			() => buildShellSessionContext(deps),
 		);
@@ -815,33 +808,26 @@ export class RuntimeBuilder {
 		};
 		const held = { boundary: this._credentialExposureBoundary, commands: this._commandEnvironment };
 		this.sessionConfinement = buildSessionConfinement(deps.getCwd(), privatePathScope, this._pathEnvelopes, held);
-		// The group lock is the worktree's (shared with every session working in it); emission order is per session.
-		this._fileMutationIntents = new FileMutationIntentController({
-			mutationScope: mutationScopeForWorktree(deps.getCwd()),
-			mutationAnnouncer: deps.getShellSessionKey(),
-		});
+		this._fileMutationIntents = new FileMutationIntentController(deps.mutationIdentity);
 		this._taskAutomationAdapter = new TaskAutomationRuntimeAdapter({
 			getCwd: () => this._taskDirectories.cwd,
 			getSessionManager: () => deps.getSessionManager(),
-			authorize: async (request, signal) => {
-				const executionCwd = this._taskDirectories.cwd;
-				if (!request.script.danger) {
-					return { authorized: true };
-				}
-				const operation = buildToolkitScriptOperation({
-					cwd: executionCwd,
-					script: request.script,
-					args: request.args,
-				});
-				if (deps.enforceEdgeOperation) {
-					return deps.enforceEdgeOperation(operation, signal);
-				}
-				return {
-					authorized: false,
-					reason: `Dangerous script "${request.script.name}" requires host authorization.`,
-				};
-			},
+			authorize: (request, signal) => this._authorizeToolkitScriptAt(this._taskDirectories.cwd, request, signal),
 		});
+	}
+
+	private async _authorizeToolkitScriptAt(
+		cwd: string,
+		{ script, args }: ToolkitScriptAuthorizationRequest,
+		signal?: AbortSignal,
+	) {
+		if (!script.danger) return { authorized: true };
+		const operation = buildToolkitScriptOperation({ cwd, script, args });
+		if (this.deps.enforceEdgeOperation) return this.deps.enforceEdgeOperation(operation, signal);
+		return {
+			authorized: false,
+			reason: `Dangerous script "${script.name}" requires host authorization.`,
+		};
 	}
 
 	/**
@@ -968,43 +954,24 @@ export class RuntimeBuilder {
 						this.deps.getSettingsManager().getScoutSettings().model,
 						this.deps.getAgentDir(),
 						(model) => this.deps.isModelExhausted(model),
-						resolveCurrentToolRepairSettings(this.deps.getSettingsManager().settings).textProtocol,
+						resolveToolRepairSettings(this.deps.getSettingsManager().settings).textProtocol,
 					),
-				resolveProviderRequestAuth: async (model) => {
-					const auth = await this.deps.getModelRegistry().getApiKeyAndHeaders(model);
-					if (!auth.ok) throw new Error(auth.error);
-					return auth;
-				},
+				resolveProviderRequestAuth: async (model) => requestAuthOrThrow(this.deps.getModelRegistry(), model),
 				getCwd: () => cwd,
-				buildReadOnlyTools: (toolCwd) => {
-					const readTool = wrapToolWithCapabilityEnvelopeGate(
+				buildReadOnlyTools: (toolCwd) =>
+					[
 						createReadTool(toolCwd),
-						toolCwd,
-						childEnvelope,
-						scopeCwd,
-					);
-					const grepTool = wrapToolWithCapabilityEnvelopeGate(
 						createGrepTool(toolCwd, { artifactStore }),
-						toolCwd,
-						childEnvelope,
-						scopeCwd,
-					);
-					const findTool = wrapToolWithCapabilityEnvelopeGate(
 						createFindTool(toolCwd, { artifactStore }),
-						toolCwd,
-						childEnvelope,
-						scopeCwd,
-					);
-					const guard = (tool: AgentTool) =>
+					].map((tool: AgentTool) =>
 						wrapToolWithCredentialExposureGuard(
-							tool,
+							wrapToolWithCapabilityEnvelopeGate(tool, toolCwd, childEnvelope, scopeCwd),
 							toolCwd,
 							this._credentialExposureBoundary,
 							exposureMode,
 							true,
-						);
-					return [guard(readTool), guard(grepTool), guard(findTool)];
-				},
+						),
+					),
 				streamFn: this.deps.getAgent().streamFn,
 				signal,
 				readCitedFile: (path) =>
@@ -1155,10 +1122,16 @@ export class RuntimeBuilder {
 			throw new RuntimeGenerationAdmissionError(`Runtime mutation settlement ended ${outcome.end.kind}.`);
 	}
 
-	private _assertMutationAdmissionOpen(): void {
+	private _assertMutationAdmissionOpen() {
 		if (this._mutationAdmissionClosed)
 			throw new RuntimeGenerationAdmissionError("Cannot replace runtime resources after session disposal began.");
+		const admission = runtimeGenerationAdmission(this.deps.getAgentDir());
+		admission.assertExternalMutationRequest();
+		return admission;
 	}
+
+	private readonly _assertResourceMutation = () =>
+		runtimeGenerationAdmission(this.deps.getAgentDir()).assertResourceMutation(this.deps.getExtensionRunner());
 
 	/**
 	 * Offers the root-only lane tools the access policy allows. A lane tool the previous application offered and this one
@@ -1181,16 +1154,10 @@ export class RuntimeBuilder {
 		includeAllExtensionTools?: boolean;
 		assertCurrent?: () => void;
 	}): void {
-		const assertCurrent =
-			options?.assertCurrent ??
-			(() =>
-				runtimeGenerationAdmission(this.deps.getAgentDir()).assertResourceMutation(this.deps.getExtensionRunner()));
+		const assertCurrent = options?.assertCurrent ?? this._assertResourceMutation;
 		assertCurrent();
 		const previousRegistryNames = new Set(this._toolRegistry.keys());
-		// Re-derive from pre-filter REQUEST rather than capability/profile-filtered agent.state.tools.
-		const previousActiveToolNames = mapToolNamesForPlatform(
-			this.deps.getRequestedActiveToolNames() ?? this.deps.getActiveToolNames(),
-		);
+		const previousActiveToolNames = mapToolNamesForPlatform(this.requestedTools);
 		const toolAccess = this._createToolAccessPolicy();
 		const { allowedToolNames, toolProfileFilter } = toolAccess;
 		const isAllowedTool = toolAccess.allows;
@@ -1232,22 +1199,16 @@ export class RuntimeBuilder {
 			});
 		}
 		this._toolDefinitions = definitionRegistry;
-		this._toolPromptSnippets = new Map(
-			Array.from(definitionRegistry.values())
-				.map(({ definition }) => {
-					const snippet = this.deps.normalizePromptSnippet(definition.promptSnippet);
-					return snippet ? ([definition.name, snippet] as const) : undefined;
-				})
-				.filter((entry): entry is readonly [string, string] => entry !== undefined),
-		);
-		this._toolPromptGuidelines = new Map(
-			Array.from(definitionRegistry.values())
-				.map(({ definition }) => {
-					const guidelines = this.deps.normalizePromptGuidelines(definition.promptGuidelines);
-					return guidelines.length > 0 ? ([definition.name, guidelines] as const) : undefined;
-				})
-				.filter((entry): entry is readonly [string, string[]] => entry !== undefined),
-		);
+		const snippets = new Map<string, string>();
+		const guidelines = new Map<string, string[]>();
+		for (const { definition } of definitionRegistry.values()) {
+			const snippet = this.deps.normalizePromptSnippet(definition.promptSnippet);
+			if (snippet) snippets.set(definition.name, snippet);
+			const lines = this.deps.normalizePromptGuidelines(definition.promptGuidelines);
+			if (lines.length) guidelines.set(definition.name, lines);
+		}
+		this._toolPromptSnippets = snippets;
+		this._toolPromptGuidelines = guidelines;
 		const runner = this.deps.getExtensionRunner();
 		const getExecutionContext = () => this._taskDirectories.executionContext;
 		const wrappedExtensionTools = wrapRegisteredTools(allCustomTools, runner, getExecutionContext);
@@ -1317,26 +1278,15 @@ export class RuntimeBuilder {
 		}
 
 		const persistentAutoActivated: string[] = [];
-		if (allowedToolNames) {
-			for (const toolName of this._toolRegistry.keys()) {
-				if (allowedToolNames.has(toolName)) {
-					nextActiveToolNames.push(toolName);
-					persistentAutoActivated.push(toolName);
-				}
-			}
-		} else if (options?.includeAllExtensionTools) {
-			for (const tool of wrappedExtensionTools) {
-				nextActiveToolNames.push(tool.name);
-				persistentAutoActivated.push(tool.name);
-			}
-		} else if (!options?.activeToolNames) {
-			for (const toolName of this._toolRegistry.keys()) {
-				if (!previousRegistryNames.has(toolName)) {
-					nextActiveToolNames.push(toolName);
-					persistentAutoActivated.push(toolName);
-				}
+		if (!allowedToolNames && options?.includeAllExtensionTools) {
+			for (const tool of wrappedExtensionTools) persistentAutoActivated.push(tool.name);
+		} else if (allowedToolNames || !options?.activeToolNames) {
+			for (const name of this._toolRegistry.keys()) {
+				if (allowedToolNames ? allowedToolNames.has(name) : !previousRegistryNames.has(name))
+					persistentAutoActivated.push(name);
 			}
 		}
+		for (const name of persistentAutoActivated) nextActiveToolNames.push(name);
 
 		// Strict UAC: the active profile is the COMPLETE grant, so a tool the profile names
 		// explicitly is itself a request for that tool — it must ACTIVATE from the registry even
@@ -1458,24 +1408,12 @@ export class RuntimeBuilder {
 		agent.state.tools = snapshot.agentTools;
 		agent.state.systemPrompt = snapshot.agentSystemPrompt;
 		this.deps.setBaseSystemPrompt(snapshot.baseSystemPrompt);
-		const sessionManager = this.deps.getSessionManager();
-		if (snapshot.sessionLeafId === null) {
-			sessionManager.resetLeaf();
-		} else {
-			sessionManager.branch(snapshot.sessionLeafId);
-		}
+		this.deps.getSessionManager().branch(snapshot.sessionLeafId);
 		this.deps.applyExtensionBindings(snapshot.extensionRunner);
 	}
 
 	private _doctorReloadRuntime(): void {
-		const extensionErrors = this.deps.getResourceLoader().getExtensions().errors;
-		if (extensionErrors.length > 0) {
-			const summary = extensionErrors
-				.slice(0, 6)
-				.map((error) => `${error.path}: ${error.error}`)
-				.join("; ");
-			throw new Error(`Extension reload failed doctor: ${summary}`);
-		}
+		assertNoExtensionReloadErrors(this.deps.getResourceLoader().getExtensions().errors, "doctor");
 
 		const missingActiveTools = this.deps.getActiveToolNames().filter((name) => !this._toolRegistry.has(name));
 		if (missingActiveTools.length > 0) {
@@ -1515,7 +1453,7 @@ export class RuntimeBuilder {
 		mutationLease?: RuntimeMutationLease;
 	}): (() => void) | undefined {
 		if (options.mutationLease) options.mutationLease.assertCurrent();
-		else runtimeGenerationAdmission(this.deps.getAgentDir()).assertResourceMutation(this.deps.getExtensionRunner());
+		else this._assertResourceMutation();
 		const verificationHost = createSessionVerificationHost(
 			() => this.deps.getSessionManager(),
 			() => this._taskDirectories.cwd,
@@ -1534,9 +1472,7 @@ export class RuntimeBuilder {
 		);
 		const settingsManager = this.deps.getSettingsManager();
 		const autoResizeImages = settingsManager.getImageAutoResize();
-		const shellCommandPrefix = settingsManager.getShellCommandPrefix();
-		const shellPath = settingsManager.getShellPath();
-		const windowsShell = settingsManager.getWindowsShellSettings();
+		const shell = readShellSettings(settingsManager);
 		const fileEncodings = settingsManager.getFileEncodings();
 		const baseToolsOverride = this.deps.getBaseToolsOverride();
 		// A new generation decides its own omissions; names an earlier generation decided do not linger.
@@ -1559,6 +1495,12 @@ export class RuntimeBuilder {
 			agentDir: this.deps.getAgentDir(),
 		};
 		const shellOperations = this.deps.getShellOperations();
+		const bash = {
+			...shell,
+			outputReduction,
+			platform: process.platform,
+			...(shellOperations ? { operations: shellOperations } : {}),
+		};
 		const codeMode = settingsManager.getCodeModeSettings();
 		const toolOptions: ToolDefinitionOptions = {
 			codemode: codeModeOptions(
@@ -1569,27 +1511,13 @@ export class RuntimeBuilder {
 			),
 			read: { autoResizeImages, fileEncodings },
 			bash: {
-				outputReduction,
-				commandPrefix: shellCommandPrefix,
-				...(shellOperations ? { operations: shellOperations } : {}),
-				shellPath,
-				sessionKey: this.deps.getShellSessionKey(),
-				// Not `sessionKey`: a task-directory invocation rebinds that to its own shell lane, while
-				// the lock this run takes must stay the one the session's writes and announcements use.
-				mutationScope: mutationScopeForWorktree(this.deps.getCwd()),
-				mutationAnnouncer: this.deps.getShellSessionKey(),
-				platform: process.platform,
-				windowsShellPythonEngine: windowsShell.pythonEngine,
-				windowsShellEngineOptions: { gnuToolsDir: windowsShell.gnuToolsDir },
+				...bash,
+				sessionKey: this.deps.mutationIdentity.mutationAnnouncer,
+				...this.deps.mutationIdentity,
 				getShellSessionContext: this._commandEnvironment.sessionContext,
 				spawnHook: this._commandEnvironment.spawnHook,
 			},
-			python: {
-				outputReduction,
-				...this._commandEnvironment.python,
-				mutationScope: mutationScopeForWorktree(this.deps.getCwd()),
-				mutationAnnouncer: this.deps.getShellSessionKey(),
-			},
+			python: { outputReduction, ...this._commandEnvironment.python, ...this.deps.mutationIdentity },
 			write: { intentController: this._fileMutationIntents },
 			edit: { intentController: this._fileMutationIntents, fileEncodings },
 			grep: { artifactStore: toolArtifactStore },
@@ -1620,15 +1548,7 @@ export class RuntimeBuilder {
 		this._sharedLaneToolOptions = {
 			codeMode,
 			getVerification: () => this.deps.getSystemOneController?.()?.verification,
-			bash: {
-				outputReduction,
-				...(shellCommandPrefix !== undefined ? { commandPrefix: shellCommandPrefix } : {}),
-				...(shellPath !== undefined ? { shellPath } : {}),
-				...(shellOperations ? { operations: shellOperations } : {}),
-				platform: process.platform,
-				windowsShellPythonEngine: windowsShell.pythonEngine,
-				windowsShellEngineOptions: { gnuToolsDir: windowsShell.gnuToolsDir },
-			},
+			bash,
 			python: { outputReduction, omitEnvironmentVariables: ["BW_SESSION"] },
 			read: { autoResizeImages, fileEncodings },
 			edit: { fileEncodings },
@@ -1659,6 +1579,8 @@ export class RuntimeBuilder {
 			this._baseToolDefinitions.set("tool_task", createToolTaskToolDefinition(toolTaskDependencies));
 		}
 		if (!baseToolsOverride) {
+			const getScripts = () =>
+				this._taskAutomationAdapter.getCombinedScripts(this.deps.getSettingsManager().getToolkitScripts());
 			const source = this.deps.systemOne?.source;
 			const systemOneEvidenceStore =
 				this.isSystemOneEnabled() && this.deps.getSystemOneController?.() && toolAccess.allows(SYSTEM_ONE_TOOL_NAME)
@@ -1822,8 +1744,8 @@ export class RuntimeBuilder {
 				const skillOptions = { getSettingsManager: () => this.deps.getSettingsManager() };
 				// Skill sources are the owner's: only a session that curates them carries `repair` in its schema.
 				const definition = this.deps.standing.curatesOwnerSkills
-					? createSkillVaultToolDefinition(this.deps.getSkillVault(), skillOptions)
-					: createWorkerSkillVaultToolDefinition(this.deps.getSkillVault(), skillOptions);
+					? createSkillVaultToolDefinition(this.deps.skillVault, skillOptions)
+					: createWorkerSkillVaultToolDefinition(this.deps.skillVault, skillOptions);
 				this._baseToolDefinitions.set(definition.name, definition);
 			}
 			if (toolAccess.allows("run_process")) {
@@ -1860,15 +1782,7 @@ export class RuntimeBuilder {
 				toolAccess.allows(LEGACY_GOAL_TOOL_NAME) || toolAccess.allows("worktree_sync")
 					? settingsManager.getWorktreeSyncSettings()
 					: undefined;
-			const worktreeSyncEngineDeps = () =>
-				buildWorktreeSyncEngineDeps({
-					cwd: this._taskDirectories.cwd,
-					agentDir: this.deps.getAgentDir(),
-					settingsManager: this.deps.getSettingsManager(),
-					sessionId: this.deps.getSessionManager().getSessionId(),
-					integrationBranch: () => this.deps.integrationBranch?.() || undefined,
-					ports: this.deps.getWorktreeSyncEnginePorts(),
-				});
+			const worktreeSyncEngineDeps = () => this.deps.getWorktreeSyncEngineDeps(this._taskDirectories.cwd);
 			if (toolAccess.allows(LEGACY_GOAL_TOOL_NAME) || GOAL_LIFECYCLE_TOOL_NAMES.some(toolAccess.allows)) {
 				const goalClock = this.deps.goalClock;
 				const goalToolDefinition = createGoalToolDefinition({
@@ -1907,12 +1821,7 @@ export class RuntimeBuilder {
 						? (grant) => this.deps.grantEdgeFromInstructions?.(grant)
 						: undefined,
 					resolveToolkitScriptScope: (script: string, args: readonly string[]) =>
-						resolveToolkitScriptScope(
-							script,
-							args,
-							this._taskAutomationAdapter.getCombinedScripts(this.deps.getSettingsManager().getToolkitScripts()),
-							this._taskDirectories.cwd,
-						),
+						resolveToolkitScriptScope(script, args, getScripts(), this._taskDirectories.cwd),
 					admitWork: this.deps.getGoalWorkSource
 						? (proposal, signal) =>
 								admitGoalWork(
@@ -2004,11 +1913,11 @@ export class RuntimeBuilder {
 					getTaskStepsState: () => this.deps.getTaskStepsStateSnapshot(),
 					saveTaskStepsState: (state) => this.deps.saveTaskStepsStateSnapshot(state),
 					getActivePipelineScope: () => {
-						const run = resolveCurrentProjectPipelineRun(
+						const run = resolveActiveProjectPipelineRun(
 							this._taskDirectories.cwd,
 							this.deps.getPipelineRunSnapshot(),
 						);
-						if (!run || !isPipelineRunActive(run)) return undefined;
+						if (!run) return undefined;
 						const definition = resolvePipelineDefinitionForRun(
 							{
 								agentPipelinesDir: resourceDir("pipelines", this.deps.getAgentDir()),
@@ -2186,9 +2095,7 @@ export class RuntimeBuilder {
 			if (toolAccess.allows("run_toolkit_script")) {
 				const authorizedScriptCwds = new WeakMap<object, string>();
 				const runToolkitScriptToolDefinition = createRunToolkitScriptToolDefinition({
-					getScripts: () => [
-						...this._taskAutomationAdapter.getCombinedScripts(this.deps.getSettingsManager().getToolkitScripts()),
-					],
+					getScripts,
 					execute: (script, scriptArgs, signal) => {
 						const executionCwd = this._taskDirectories.cwd;
 						const authorizedCwd = authorizedScriptCwds.get(script);
@@ -2210,23 +2117,7 @@ export class RuntimeBuilder {
 						authorizedScriptCwds.set(request.script, executionCwd);
 						return this._taskAutomationAdapter.authorizeToolkitScript(
 							request,
-							async (req, sig) => {
-								if (!req.script.danger) {
-									return { authorized: true };
-								}
-								const operation = buildToolkitScriptOperation({
-									cwd: executionCwd,
-									script: req.script,
-									args: req.args,
-								});
-								if (this.deps.enforceEdgeOperation) {
-									return this.deps.enforceEdgeOperation(operation, sig);
-								}
-								return {
-									authorized: false,
-									reason: `Dangerous script "${req.script.name}" requires host authorization.`,
-								};
-							},
+							(req, sig) => this._authorizeToolkitScriptAt(executionCwd, req, sig),
 							signal,
 						);
 					},
@@ -2310,25 +2201,10 @@ export class RuntimeBuilder {
 			}
 		}
 
-		const extensionsResult = this.deps.getResourceLoader().getExtensions();
-		if (options.flagValues) {
-			for (const [name, value] of options.flagValues) {
-				extensionsResult.runtime.flagValues.set(name, value);
-			}
-		}
-		const extensions = this.deps.filterExtensionsForRuntime(
-			extensionsResult.extensions,
-			this._explicitLiveExtensionPaths,
-		);
-		const runtimeExtensionPaths = new Set(extensions.map((extension) => extension.path));
-		extensionsResult.runtime.pendingProviderRegistrations =
-			extensionsResult.runtime.pendingProviderRegistrations.filter((registration) =>
-				runtimeExtensionPaths.has(registration.extensionPath),
-			);
-
+		const { extensions, runtime } = this._resolveRuntimeExtensions(options.flagValues);
 		const runner = new ExtensionRunner(
 			extensions,
-			extensionsResult.runtime,
+			runtime,
 			this.deps.getCwd(),
 			this.deps.getSessionManager(),
 			this.deps.getModelRegistry(),
@@ -2396,9 +2272,8 @@ export class RuntimeBuilder {
 	}
 
 	reload(options?: RuntimeReloadOptions): Promise<void> {
-		this._assertMutationAdmissionOpen();
-		runtimeGenerationAdmission(this.deps.getAgentDir()).assertExternalMutationRequest();
 		if (this._reloadPromise) {
+			this._assertMutationAdmissionOpen();
 			// State can change while a generation is being validated. Coalesce any number of
 			// overlapping requests into one follow-up generation instead of silently treating a
 			// later profile/settings mutation as part of the already-snapshotted generation.
@@ -2439,9 +2314,7 @@ export class RuntimeBuilder {
 	}
 
 	private _beginMutation(action: string, options?: RuntimeReloadOptions): RuntimeMutationLease {
-		this._assertMutationAdmissionOpen();
-		const admission = runtimeGenerationAdmission(this.deps.getAgentDir());
-		admission.assertExternalMutationRequest();
+		const admission = this._assertMutationAdmissionOpen();
 		this._assertReloadQuiescent(action);
 		const writer = admission.tryBeginMutation({
 			action,
@@ -2482,10 +2355,7 @@ export class RuntimeBuilder {
 		try {
 			const previousRunner = this.deps.getExtensionRunner();
 			const snapshot = this._createReloadRuntimeSnapshot();
-			// Preserve the pre-filter tool REQUEST across the rebuild, not the capability/profile-filtered
-			// active set — otherwise a reload under a small model permanently shrinks the restorable set.
-			const activeToolNames = this.deps.getRequestedActiveToolNames() ?? this.deps.getActiveToolNames();
-			const previousFlagValues = previousRunner.getFlagValues();
+			const rebuild = this._extensionRebuildOptions(previousRunner, writer);
 			const previousExtensionProviderNames = previousRunner.getRegisteredProviderNames();
 			const reloadErrors: string[] = [];
 			let newRunner: ExtensionRunner | undefined;
@@ -2523,10 +2393,7 @@ export class RuntimeBuilder {
 				// bulk refresh also preserves API/OAuth streams for surviving non-extension providers.
 				this.deps.getModelRegistry().unregisterProviders(previousExtensionProviderNames);
 				offReloadErrors = this.buildRuntime({
-					mutationLease: writer,
-					activeToolNames,
-					flagValues: previousFlagValues,
-					includeAllExtensionTools: true,
+					...rebuild,
 					onError: (error) => {
 						reloadErrors.push(`${error.extensionPath} ${error.event}: ${error.error}`);
 					},
@@ -2538,8 +2405,8 @@ export class RuntimeBuilder {
 				await this.deps.reapplyActiveProfileModelSettings(writer.assertCurrent);
 				// Model capability and system-prompt/tool exposure must reflect the newly selected model.
 				this.refreshToolRegistry({
-					activeToolNames,
-					includeAllExtensionTools: true,
+					activeToolNames: rebuild.activeToolNames,
+					includeAllExtensionTools: rebuild.includeAllExtensionTools,
 					assertCurrent: writer.assertCurrent,
 				});
 				try {
@@ -2633,7 +2500,7 @@ export class RuntimeBuilder {
 	async unloadExtensionLive(extensionPath: string, options?: RuntimeReloadOptions): Promise<void> {
 		const writer = this._beginMutation("unload extension", options);
 		return this._settleLiveExtensionMutation(writer, () =>
-			this._unloadExtensionLive(extensionPath, true, true, writer),
+			this._changeExtensionLive(extensionPath, "unload", true, writer),
 		);
 	}
 
@@ -2650,10 +2517,10 @@ export class RuntimeBuilder {
 		const writer = this._beginMutation("roll back extension");
 		return this._settleLiveExtensionMutation(writer, async () => {
 			begin();
-			await this._unloadExtensionLive(path, true, false, writer);
+			await this._changeExtensionLive(path, "unload", false, writer);
 			writer.assertCurrent();
 			if (!restore()) throw new Error("Extension rollback context or target changed");
-			if (reload) await this._loadExtensionLive(path, "explicit", false, writer);
+			if (reload) await this._changeExtensionLive(path, "explicit", false, writer);
 			this.deps.notifyExtensionsChanged();
 		});
 	}
@@ -2673,88 +2540,25 @@ export class RuntimeBuilder {
 		}
 	}
 
-	private _commitLiveExtensionMutation(
-		previousRunner: ExtensionRunner,
-		attempt: RuntimeCandidateAttempt,
-		notify: boolean,
-	): void {
-		previousRunner.retire();
-		attempt.commit();
-		if (notify) this.deps.notifyExtensionsChanged();
+	private _resolveRuntimeExtensions(flags?: ReadonlyMap<string, boolean | string>) {
+		const { extensions: loadedExtensions, runtime } = this.deps.getResourceLoader().getExtensions();
+		if (flags) for (const [name, value] of flags) runtime.flagValues.set(name, value);
+		const extensions = this.deps.filterExtensionsForRuntime(loadedExtensions, this._explicitLiveExtensionPaths);
+		return { loadedExtensions, extensions, runtime };
 	}
 
-	private _rebuildLiveExtensionRuntime(previousRunner: ExtensionRunner, writer: RuntimeMutationLease): void {
-		this.buildRuntime({
+	/** A capability or profile filter can narrow active tools for one generation without changing the request. */
+	private get requestedTools(): string[] {
+		return this.deps.getRequestedActiveToolNames() ?? this.deps.getActiveToolNames();
+	}
+
+	private _extensionRebuildOptions(previousRunner: ExtensionRunner, writer: RuntimeMutationLease) {
+		return {
 			mutationLease: writer,
-			activeToolNames: this.deps.getRequestedActiveToolNames() ?? this.deps.getActiveToolNames(),
+			activeToolNames: this.requestedTools,
 			flagValues: previousRunner.getFlagValues(),
 			includeAllExtensionTools: true,
-		});
-	}
-
-	private async _unloadExtensionLive(
-		extensionPath: string,
-		revokeExplicitGrant: boolean,
-		notify: boolean,
-		writer: RuntimeMutationLease,
-	): Promise<void> {
-		writer.assertCurrent();
-		const ext = this.deps.getResourceLoader().getLoadedExtension(extensionPath);
-		const explicitGrantPath = ext?.path ?? extensionPath;
-		const hadExplicitGrant = this._explicitLiveExtensionPaths.has(explicitGrantPath);
-		if (revokeExplicitGrant) {
-			this._explicitLiveExtensionPaths.delete(explicitGrantPath);
-		}
-		if (!ext) {
-			return;
-		}
-
-		const previousRunner = this.deps.getExtensionRunner();
-		const candidateAttempt = writer.beginCandidateAttempt();
-		try {
-			// Run session_shutdown lifecycle for this extension only
-			await writer.runCandidateCallback(previousRunner, () =>
-				previousRunner.emitToExtension(ext, { type: "session_shutdown", reason: "unload" }),
-			);
-
-			// Unregister its providers (keyed by the extension's own path, as registered)
-			const runtime = this.deps.getResourceLoader().getExtensions().runtime;
-			const ownedMemoryProviders = runtime.memoryProvidersByExtension.get(ext.path) ?? new Set();
-			const ownedContextMemoryProviders = runtime.contextMemoryProvidersByExtension.get(ext.path) ?? new Set();
-			for (const name of runtime.getProvidersForExtension(ext.path)) {
-				writer.runCandidateConstruction(previousRunner, () => runtime.unregisterProvider(name, ext.path));
-			}
-
-			// Dispose its event subscriptions and run disposers
-			await writer.runCandidateCallback(previousRunner, () => disposeExtensionEventSubscriptions([ext]));
-
-			// Remove from loaded extensions
-			this.deps.getResourceLoader().removeLoadedExtension(extensionPath);
-
-			// Rebuild runtime with new extension set
-			this._rebuildLiveExtensionRuntime(previousRunner, writer);
-			const memorySnapshot = this.deps.createMemoryReloadSnapshot();
-			this.deps.restoreMemoryReloadSnapshot({
-				...memorySnapshot,
-				pendingMemoryProviders: memorySnapshot.pendingMemoryProviders.filter(
-					(provider) => !ownedMemoryProviders.has(provider),
-				),
-				pendingContextMemoryProviders: memorySnapshot.pendingContextMemoryProviders.filter(
-					(provider) => !ownedContextMemoryProviders.has(provider),
-				),
-			});
-			runtime.memoryProvidersByExtension.delete(ext.path);
-			runtime.contextMemoryProvidersByExtension.delete(ext.path);
-			await writer.runCandidateCallback(this.deps.getExtensionRunner(), () => this.deps.initializeMemory());
-			this._commitLiveExtensionMutation(previousRunner, candidateAttempt, notify);
-		} catch (error) {
-			if (revokeExplicitGrant && hadExplicitGrant) {
-				this._explicitLiveExtensionPaths.add(explicitGrantPath);
-			}
-			throw error;
-		} finally {
-			candidateAttempt.discard();
-		}
+		};
 	}
 
 	/**
@@ -2772,45 +2576,84 @@ export class RuntimeBuilder {
 			throw error;
 		}
 		return this._settleLiveExtensionMutation(writer, () =>
-			this._loadExtensionLive(extensionPath, "explicit", true, writer),
+			this._changeExtensionLive(extensionPath, "explicit", true, writer),
 		);
 	}
 
-	private async _loadExtensionLive(
+	/** A profile deactivation unloads the extension without revoking an explicit grant. */
+	private async _changeExtensionLive(
 		extensionPath: string,
-		authority: ExtensionImportAuthority,
+		action: ExtensionImportAuthority | "unload" | "deactivate",
 		notify: boolean,
 		writer: RuntimeMutationLease,
 	): Promise<void> {
 		writer.assertCurrent();
+		const unloading = action === "unload" || action === "deactivate";
+		const ext = unloading ? this.deps.getResourceLoader().getLoadedExtension(extensionPath) : undefined;
+		const grantPath = ext?.path ?? extensionPath;
+		const revoked = action === "unload" && this._explicitLiveExtensionPaths.delete(grantPath);
+		if (unloading && !ext) return;
+
 		const previousRunner = this.deps.getExtensionRunner();
 		const candidateAttempt = writer.beginCandidateAttempt();
-		let explicitGrantPath: string | undefined;
-		let hadExplicitGrant = false;
+		let addedGrant: string | undefined;
 		try {
-			// Load the extension with fresh import
-			const extension = await this._importExtension(extensionPath, writer);
-			if (authority === "explicit") {
-				explicitGrantPath = extension.path;
-				hadExplicitGrant = this._explicitLiveExtensionPaths.has(explicitGrantPath);
-				this._explicitLiveExtensionPaths.add(explicitGrantPath);
+			if (ext) {
+				// Run session_shutdown lifecycle for this extension only
+				await writer.runCandidateCallback(previousRunner, () =>
+					previousRunner.emitToExtension(ext, { type: "session_shutdown", reason: "unload" }),
+				);
+
+				// Unregister its providers (keyed by the extension's own path, as registered)
+				const runtime = this.deps.getResourceLoader().getExtensions().runtime;
+				const ownedMemoryProviders = runtime.memoryProvidersByExtension.get(ext.path) ?? new Set();
+				const ownedContextMemoryProviders = runtime.contextMemoryProvidersByExtension.get(ext.path) ?? new Set();
+				for (const name of runtime.getProvidersForExtension(ext.path)) {
+					writer.runCandidateConstruction(previousRunner, () => runtime.unregisterProvider(name, ext.path));
+				}
+
+				// Dispose its event subscriptions and run disposers
+				await writer.runCandidateCallback(previousRunner, () => disposeExtensionEventSubscriptions([ext]));
+
+				// Remove from loaded extensions
+				this.deps.getResourceLoader().removeLoadedExtension(extensionPath);
+
+				// Rebuild runtime with new extension set
+				this.buildRuntime(this._extensionRebuildOptions(previousRunner, writer));
+				const memorySnapshot = this.deps.createMemoryReloadSnapshot();
+				this.deps.restoreMemoryReloadSnapshot({
+					...memorySnapshot,
+					pendingMemoryProviders: memorySnapshot.pendingMemoryProviders.filter(
+						(provider) => !ownedMemoryProviders.has(provider),
+					),
+					pendingContextMemoryProviders: memorySnapshot.pendingContextMemoryProviders.filter(
+						(provider) => !ownedContextMemoryProviders.has(provider),
+					),
+				});
+				runtime.memoryProvidersByExtension.delete(ext.path);
+				runtime.contextMemoryProvidersByExtension.delete(ext.path);
+			} else {
+				const extension = await this._importExtension(extensionPath, writer);
+				if (action === "explicit" && !this._explicitLiveExtensionPaths.has(extension.path)) {
+					addedGrant = extension.path;
+					this._explicitLiveExtensionPaths.add(addedGrant);
+				}
+
+				// Rebuild runtime to aggregate tools/commands/handlers/providers
+				this.buildRuntime(this._extensionRebuildOptions(previousRunner, writer));
+
+				// Run session_start lifecycle for the new extension only
+				await writer.runCandidateCallback(this.deps.getExtensionRunner(), () =>
+					this.deps.getExtensionRunner().emitToExtension(extension, { type: "session_start", reason: "load" }),
+				);
 			}
-
-			// Rebuild runtime to aggregate tools/commands/handlers/providers
-			this._rebuildLiveExtensionRuntime(previousRunner, writer);
-
-			// Run session_start lifecycle for the new extension only
-			await writer.runCandidateCallback(this.deps.getExtensionRunner(), () =>
-				this.deps.getExtensionRunner().emitToExtension(extension, { type: "session_start", reason: "load" }),
-			);
-			// Activate newly registered legacy/context providers immediately. Reinitialization also
-			// refreshes provider tools and preserves all providers owned by existing extensions.
 			await writer.runCandidateCallback(this.deps.getExtensionRunner(), () => this.deps.initializeMemory());
-			this._commitLiveExtensionMutation(previousRunner, candidateAttempt, notify);
+			previousRunner.retire();
+			candidateAttempt.commit();
+			if (notify) this.deps.notifyExtensionsChanged();
 		} catch (error) {
-			if (explicitGrantPath && !hadExplicitGrant) {
-				this._explicitLiveExtensionPaths.delete(explicitGrantPath);
-			}
+			if (revoked) this._explicitLiveExtensionPaths.add(grantPath);
+			if (addedGrant !== undefined) this._explicitLiveExtensionPaths.delete(addedGrant);
 			throw error;
 		} finally {
 			candidateAttempt.discard();
@@ -2854,12 +2697,9 @@ export class RuntimeBuilder {
 				// Get all discoverable extension paths
 				const allDiscoverablePaths = await this.deps.getResourceLoader().getDiscoverableExtensionPaths();
 
-				const loadedExtensions = this.deps.getResourceLoader().getExtensions().extensions;
+				const { loadedExtensions, extensions } = this._resolveRuntimeExtensions();
 				const targetAuthorities = new Map<string, "loaded" | ExtensionImportAuthority>();
-				for (const extension of this.deps.filterExtensionsForRuntime(
-					loadedExtensions,
-					this._explicitLiveExtensionPaths,
-				)) {
+				for (const extension of extensions) {
 					targetAuthorities.set(extension.path, "loaded");
 				}
 				for (const path of this._explicitLiveExtensionPaths) {
@@ -2877,13 +2717,13 @@ export class RuntimeBuilder {
 				// outer recovery reload restores one coherent runtime instead of compounding partial changes.
 				for (const extension of [...loadedExtensions]) {
 					if (targetAuthorities.has(extension.path) || targetAuthorities.has(extension.resolvedPath)) continue;
-					await this._unloadExtensionLive(extension.path, false, false, writer);
+					await this._changeExtensionLive(extension.path, "deactivate", false, writer);
 				}
 
 				for (const [path, authority] of targetAuthorities) {
 					if (authority === "loaded" || this.deps.getResourceLoader().getLoadedExtension(path)) continue;
 					this._assertExtensionLoadAllowed(path, authority);
-					await this._loadExtensionLive(path, authority, false, writer);
+					await this._changeExtensionLive(path, authority, false, writer);
 				}
 
 				// Single notification at the end

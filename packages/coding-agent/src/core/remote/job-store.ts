@@ -30,7 +30,6 @@
  * bytes, and the longest temporary name (`<file>.<pid>.<uuid>.tmp`, a pid of up to seven digits) adds 49, for 249 bytes.
  */
 
-import { createHash } from "node:crypto";
 import {
 	appendFileSync,
 	existsSync,
@@ -42,12 +41,14 @@ import {
 	statSync,
 } from "node:fs";
 import { basename, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { isProcessOwnerRecord, ownProcessOwner, type ProcessOwner } from "../../kernel/reliability/owner-identity.ts";
 import { retryTransientWin32Sync } from "../../kernel/storage/win32-transient-fs.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isMissingPathError } from "../util/filesystem-errors.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger, isSha256Hex } from "../util/value-guards.ts";
 import { liveRunnerAdvert, type ModelFact, type RunnerAdvert } from "./capabilities.ts";
 import {
 	digestOutcome,
@@ -57,10 +58,13 @@ import {
 	type JobFrame,
 	type JobOffer,
 	type JobOutcome,
-	type JobPhase,
+	type JobProgress,
 	type JobRefusal,
 	MAX_JOB_DEADLINE_MS,
 	parseJobFrame,
+	parseJobOffer,
+	parseJobOutcome,
+	parseJobProgress,
 	parsePlacedJobReference,
 	placedJobReference,
 } from "./job-protocol.ts";
@@ -74,7 +78,6 @@ import {
 
 import { placedJobTerminal } from "./outcome-adapter.ts";
 import { createRoutineJob, pruneRoutineJob } from "./routine-job-index.ts";
-import { isRoutineJobScope } from "./routine-job-origin.ts";
 
 /**
  * How a placed job ended on the placer's side without an outcome from the executor. `plan_stopped` is a fleet stop that is
@@ -111,9 +114,17 @@ export interface PlacementKey {
 	readonly plan?: { readonly planId: string; readonly nodeId: string; readonly version: number };
 }
 
-export interface PlacerJobRecord {
+interface StoredJob {
 	readonly v: 1;
 	readonly jobId: string;
+	readonly offer: JobOffer;
+	readonly offerDigest: string;
+	/** Epoch milliseconds on the recording side's clock. */
+	readonly deadlineAt: number;
+	readonly cancel?: JobCancelReason;
+}
+
+export interface PlacerJobRecord extends StoredJob {
 	readonly executorId: string;
 	/** The owner's label for the executor when the job was placed. */
 	readonly executorName: string;
@@ -126,15 +137,11 @@ export interface PlacerJobRecord {
 	readonly attemptId?: string;
 	/** Absent on a record an older build wrote: such a record is found through the machine hash alone. */
 	readonly placement?: PlacementKey;
-	readonly offer: JobOffer;
-	readonly offerDigest: string;
 	readonly state: PlacerJobState;
 	/** Placer clock, epoch milliseconds. */
 	readonly createdAt: number;
-	/** Placer clock: the lane ends here whatever the executor says. */
-	readonly deadlineAt: number;
 	readonly refusal?: JobRefusal;
-	readonly progress?: { readonly seq: number; readonly phase: JobPhase; readonly line?: string };
+	readonly progress?: JobProgress;
 	/** The highest executor frame number this record holds (acknowledged). */
 	readonly lastSeq: number;
 	readonly outcome?: JobOutcome;
@@ -142,7 +149,6 @@ export interface PlacerJobRecord {
 	/** A second outcome with another digest arrived after the first; it was kept out. */
 	readonly conflict?: true;
 	readonly ending?: PlacerEnding;
-	readonly cancel?: JobCancelReason;
 	readonly cancelSent?: true;
 	/** The managed lane holds the end; nothing more is applied. */
 	readonly appliedAt?: number;
@@ -155,17 +161,12 @@ export interface OutboxEntry {
 	readonly frame: Extract<JobFrame, { t: "job.progress" | "job.outcome" }>;
 }
 
-export interface ExecutorJobRecord {
-	readonly v: 1;
+export interface ExecutorJobRecord extends StoredJob {
 	readonly placerId: string;
 	readonly placerName: string;
-	readonly jobId: string;
-	readonly offer: JobOffer;
-	readonly offerDigest: string;
 	readonly state: ExecutorJobState;
 	/** Executor clock. */
 	readonly admittedAt: number;
-	readonly deadlineAt: number;
 	/** The offered checkout the job reads, matched by identity at admission. */
 	readonly checkout?: string;
 	/** The session running the job; a dead runner's job ends as interrupted. */
@@ -177,7 +178,6 @@ export interface ExecutorJobRecord {
 	readonly seq: number;
 	readonly outbox: readonly OutboxEntry[];
 	readonly ackedSeq: number;
-	readonly cancel?: JobCancelReason;
 }
 
 const MAX_OUTBOX = 64;
@@ -192,15 +192,7 @@ const turnsDir = (agentDir: string): string => join(jobsDir(agentDir), "turns");
 
 /** A turn ledger's file: the machine id as lowercase hex, then the placement key's SHA-256 (a key is bounded, its file name is not). */
 function turnFileName(machineId: string, idempotencyKey: string): string {
-	return `${Buffer.from(machineId, "utf8").toString("hex")}.${createHash("sha256").update(idempotencyKey).digest("hex")}.json`;
-}
-
-function isCount(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isPlanVersion(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+	return `${Buffer.from(machineId, "utf8").toString("hex")}.${sha256Hex(idempotencyKey)}.json`;
 }
 
 /** The placement key as a record stores it: a bounded idempotency key and, when present, its plan step. Invalid keys are dropped. */
@@ -214,120 +206,99 @@ function placementOf(value: unknown): PlacementKey | undefined {
 		!isPlainRecord(plan) ||
 		typeof plan.planId !== "string" ||
 		typeof plan.nodeId !== "string" ||
-		!isPlanVersion(plan.version)
+		!isPositiveSafeInteger(plan.version)
 	)
 		return undefined;
 	return { idempotencyKey, plan: { planId: plan.planId, nodeId: plan.nodeId, version: plan.version } };
-}
-
-function offerOf(value: unknown): JobOffer | undefined {
-	const frame = parseJobFrame({ t: "job.offer", offer: value });
-	return frame?.t === "job.offer" ? frame.offer : undefined;
-}
-
-function outcomeOf(value: unknown): JobOutcome | undefined {
-	const frame = parseJobFrame({ t: "job.outcome", jobId: "x", seq: 1, outcome: value });
-	return frame?.t === "job.outcome" ? frame.outcome : undefined;
 }
 
 function pickOne<T extends string>(values: readonly T[], value: unknown): T | undefined {
 	return values.find((entry) => entry === value);
 }
 
-function parsePlacerRecord(value: unknown): PlacerJobRecord | undefined {
-	if (!isPlainRecord(value) || value.v !== 1) return undefined;
-	const offer = offerOf(value.offer);
+function parseStoredJob(value: Record<string, unknown>): StoredJob | undefined {
+	const { jobId, offerDigest, deadlineAt } = value;
+	if (typeof jobId !== "string" || typeof offerDigest !== "string" || !isNonNegativeSafeInteger(deadlineAt))
+		return undefined;
+	const offer = parseJobOffer(value.offer);
+	if (!offer) return undefined;
+	const cancel = pickOne(JOB_CANCEL_REASONS, value.cancel);
+	return { v: 1, jobId, offer, offerDigest, deadlineAt, ...(cancel ? { cancel } : {}) };
+}
+
+function parsePlacerRecord(value: Record<string, unknown>, job: StoredJob): PlacerJobRecord | undefined {
 	const state = pickOne(["pending", "accepted", "refused", "terminal", "ended"] as const, value.state);
-	const strings = [
-		value.jobId,
-		value.executorId,
-		value.executorName,
-		value.ownerSession,
-		value.laneId,
-		value.offerDigest,
-	];
-	if (!offer || !state || !strings.every((entry) => typeof entry === "string")) return undefined;
-	if (!isCount(value.createdAt) || !isCount(value.deadlineAt) || !isCount(value.lastSeq)) return undefined;
-	const progressFrame = isPlainRecord(value.progress)
-		? parseJobFrame({ t: "job.progress", jobId: offer.jobId, ...value.progress })
-		: undefined;
-	const outcome = value.outcome === undefined ? undefined : outcomeOf(value.outcome);
+	const { executorId, executorName, ownerSession, laneId, createdAt, lastSeq } = value;
+	if (
+		!state ||
+		typeof executorId !== "string" ||
+		typeof executorName !== "string" ||
+		typeof ownerSession !== "string" ||
+		typeof laneId !== "string" ||
+		!isNonNegativeSafeInteger(createdAt) ||
+		!isNonNegativeSafeInteger(lastSeq)
+	)
+		return undefined;
+	const progress = parseJobProgress(value.progress, job.jobId);
+	const outcome = parseJobOutcome(value.outcome);
 	const refusal = pickOne(JOB_REFUSALS, value.refusal);
 	const ending = pickOne(PLACER_ENDINGS, value.ending);
-	const cancel = pickOne(JOB_CANCEL_REASONS, value.cancel);
 	const placement = placementOf(value.placement);
 	return {
-		v: 1,
-		jobId: value.jobId as string,
-		executorId: value.executorId as string,
-		executorName: value.executorName as string,
-		ownerSession: value.ownerSession as string,
-		...(isRoutineJobScope(value.routineScope) ? { routineScope: value.routineScope } : {}),
-		laneId: value.laneId as string,
-		offer,
-		offerDigest: value.offerDigest as string,
+		...job,
+		executorId,
+		executorName,
+		ownerSession,
+		...(isSha256Hex(value.routineScope) ? { routineScope: value.routineScope } : {}),
+		laneId,
 		state,
-		createdAt: value.createdAt,
-		deadlineAt: value.deadlineAt,
+		createdAt,
 		...(refusal ? { refusal } : {}),
-		...(progressFrame?.t === "job.progress"
-			? {
-					progress: {
-						seq: progressFrame.seq,
-						phase: progressFrame.phase,
-						...(progressFrame.line ? { line: progressFrame.line } : {}),
-					},
-				}
-			: {}),
-		lastSeq: value.lastSeq,
+		...(progress ? { progress } : {}),
+		lastSeq,
 		...(outcome ? { outcome, outcomeDigest: digestOutcome(outcome) } : {}),
 		...(value.conflict === true ? { conflict: true as const } : {}),
 		...(ending ? { ending } : {}),
-		...(cancel ? { cancel } : {}),
 		...(value.cancelSent === true ? { cancelSent: true as const } : {}),
-		...(isCount(value.appliedAt) ? { appliedAt: value.appliedAt } : {}),
+		...(isNonNegativeSafeInteger(value.appliedAt) ? { appliedAt: value.appliedAt } : {}),
 		...(typeof value.attemptId === "string" && value.attemptId.length > 0 ? { attemptId: value.attemptId } : {}),
 		...(placement ? { placement } : {}),
 	};
 }
 
-function parseOutboxEntry(value: unknown): OutboxEntry | undefined {
-	if (!isPlainRecord(value) || !isCount(value.seq)) return undefined;
-	const frame = parseJobFrame(value.frame);
-	return frame && (frame.t === "job.progress" || frame.t === "job.outcome") && frame.seq === value.seq
-		? { seq: value.seq, frame }
-		: undefined;
-}
-
-function parseExecutorRecord(value: unknown): ExecutorJobRecord | undefined {
-	if (!isPlainRecord(value) || value.v !== 1) return undefined;
-	const offer = offerOf(value.offer);
+function parseExecutorRecord(value: Record<string, unknown>, job: StoredJob): ExecutorJobRecord | undefined {
 	const state = pickOne(["admitted", "running", "terminal"] as const, value.state);
-	const strings = [value.placerId, value.placerName, value.jobId, value.offerDigest];
-	if (!offer || !state || !strings.every((entry) => typeof entry === "string")) return undefined;
-	if (!isCount(value.admittedAt) || !isCount(value.deadlineAt) || !isCount(value.seq) || !isCount(value.ackedSeq))
+	const { placerId, placerName, admittedAt, seq, ackedSeq, outbox: entries = [] } = value;
+	if (
+		!state ||
+		typeof placerId !== "string" ||
+		typeof placerName !== "string" ||
+		!isNonNegativeSafeInteger(admittedAt) ||
+		!isNonNegativeSafeInteger(seq) ||
+		!isNonNegativeSafeInteger(ackedSeq) ||
+		!Array.isArray(entries)
+	)
 		return undefined;
-	const outbox = Array.isArray(value.outbox) ? value.outbox.map(parseOutboxEntry) : [];
-	if (!outbox.every((entry) => entry !== undefined)) return undefined;
-	const cancel = pickOne(JOB_CANCEL_REASONS, value.cancel);
+	const outbox: OutboxEntry[] = [];
+	for (const entry of entries) {
+		if (!isPlainRecord(entry) || !isNonNegativeSafeInteger(entry.seq)) return undefined;
+		const frame = parseJobFrame(entry.frame);
+		if (frame?.t !== "job.progress" && frame?.t !== "job.outcome") return undefined;
+		outbox.push({ seq: entry.seq, frame });
+	}
 	return {
-		v: 1,
-		placerId: value.placerId as string,
-		placerName: value.placerName as string,
-		jobId: value.jobId as string,
-		offer,
-		offerDigest: value.offerDigest as string,
+		...job,
+		placerId,
+		placerName,
 		state,
-		admittedAt: value.admittedAt,
-		deadlineAt: value.deadlineAt,
+		admittedAt,
 		...(typeof value.checkout === "string" ? { checkout: value.checkout } : {}),
 		...(isProcessOwnerRecord(value.runner) ? { runner: value.runner } : {}),
 		...(typeof value.workspace === "string" ? { workspace: value.workspace } : {}),
 		...(typeof value.laneId === "string" ? { laneId: value.laneId } : {}),
-		seq: value.seq,
-		outbox: outbox as OutboxEntry[],
-		ackedSeq: value.ackedSeq,
-		...(cancel ? { cancel } : {}),
+		seq,
+		outbox,
+		ackedSeq,
 	};
 }
 
@@ -385,16 +356,23 @@ const reportedUnreadable = new Set<string>();
  */
 const UNREADABLE_GRACE_MS = 10 * 60_000;
 
-/**
- * Reads a record file's text. A transient Windows error (a rename or a lock of a concurrent writer) is retried as the writers retry it;
- * any other error, and a missing file, throw to the caller.
- */
-function readRecordText(path: string): string {
+/** Only a missing path is absent. Invalid records must still block replay and replacement. */
+function readRecord<T>(path: string, decode: (value: Record<string, unknown>) => T | undefined): RecordRead<T> {
 	let text = "";
-	retryTransientWin32Sync(() => {
-		text = readFileSync(path, "utf8");
-	});
-	return text;
+	try {
+		retryTransientWin32Sync(() => {
+			text = readFileSync(path, "utf8");
+		});
+	} catch (error) {
+		return isMissingPathError(error) ? { kind: "absent" } : { kind: "unreadable" };
+	}
+	try {
+		const value: unknown = JSON.parse(text);
+		const record = isPlainRecord(value) && value.v === 1 ? decode(value) : undefined;
+		return record === undefined ? { kind: "unreadable" } : { kind: "valid", record };
+	} catch {
+		return { kind: "unreadable" };
+	}
 }
 
 /** The last write of a file, epoch milliseconds; 0 when the file is gone (it then holds no room). */
@@ -456,13 +434,15 @@ function reportUnreadableMark(path: string, side: "placer" | "executor"): void {
 	});
 }
 
+type RecordParser<T> = (value: Record<string, unknown>, job: StoredJob) => T | undefined;
+
 /** One directory of JSON records, each changed only under its own file lock, keyed by logical name (`<machineId>.<jobId>`). */
-class RecordDir<T> {
+class RecordDir<T extends PlacerJobRecord | ExecutorJobRecord> {
 	readonly dir: string;
 	private readonly side: "placer" | "executor";
-	private readonly parse: (value: unknown) => T | undefined;
+	private readonly parse: RecordParser<T>;
 
-	constructor(dir: string, side: "placer" | "executor", parse: (value: unknown) => T | undefined) {
+	constructor(dir: string, side: "placer" | "executor", parse: RecordParser<T>) {
 		this.dir = dir;
 		this.side = side;
 		this.parse = parse;
@@ -472,6 +452,21 @@ class RecordDir<T> {
 		return join(this.dir, recordFileName(name));
 	}
 
+	/** One identity for the file, record, offer and replayable frames on both read and write. */
+	private matches(name: string, record: T): boolean {
+		const peer = "placerId" in record ? record.placerId : record.executorId;
+		if (record.jobId !== record.offer.jobId || name !== remoteRecordName(peer, record.jobId)) return false;
+		return (
+			!("outbox" in record) ||
+			record.outbox.every(({ seq, frame }) => frame.jobId === record.jobId && frame.seq === seq)
+		);
+	}
+
+	private write(name: string, record: T): void {
+		if (!this.matches(name, record)) throw new Error("Job record identity changed.");
+		writeFileAtomicSync(this.path(name), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+	}
+
 	private markPath(name: string): string {
 		return join(this.dir, recordFileName(name, CANCEL_EXTENSION));
 	}
@@ -479,7 +474,11 @@ class RecordDir<T> {
 	/** What the record named `name` holds now. A file this build cannot read is reported once, until it reads again. */
 	inspect(name: string): RecordRead<T> {
 		const path = this.path(name);
-		const state = this.parseFile(path);
+		const state = readRecord(path, (value) => {
+			const job = parseStoredJob(value);
+			const record = job && this.parse(value, job);
+			return record && this.matches(name, record) ? record : undefined;
+		});
 		if (state.kind !== "unreadable") {
 			reportedUnreadable.delete(path);
 			return state;
@@ -487,25 +486,6 @@ class RecordDir<T> {
 		const parts = splitRecordName(name);
 		reportUnreadable(path, this.side, { machineId: parts?.machineId, jobId: parts?.jobId });
 		return state;
-	}
-
-	/**
-	 * The record a file holds. A missing file is absent. A file that cannot be read (an I/O error that outlives the transient retry) and a
-	 * file this build does not parse are both unreadable: neither is taken for an absent record.
-	 */
-	private parseFile(path: string): RecordRead<T> {
-		let text: string;
-		try {
-			text = readRecordText(path);
-		} catch (error) {
-			return isMissingPathError(error) ? { kind: "absent" } : { kind: "unreadable" };
-		}
-		try {
-			const record = this.parse(JSON.parse(text));
-			return record ? { kind: "valid", record } : { kind: "unreadable" };
-		} catch {
-			return { kind: "unreadable" };
-		}
 	}
 
 	/** The record named `name` when it is readable; `undefined` for an absent one and for an unreadable one. */
@@ -521,15 +501,12 @@ class RecordDir<T> {
 	 */
 	private readMark(name: string): { readonly reason: JobCancelReason; readonly damaged: boolean } | undefined {
 		const path = this.markPath(name);
-		let text: string;
+		let reason: JobCancelReason | undefined;
 		try {
-			text = readFileSync(path, "utf8");
+			reason = pickOne(JOB_CANCEL_REASONS, readFileSync(path, "utf8").trim());
 		} catch (error) {
 			if (isMissingPathError(error)) return undefined;
-			reportUnreadableMark(path, this.side);
-			return { reason: MARKER_UNREADABLE, damaged: true };
 		}
-		const reason = pickOne(JOB_CANCEL_REASONS, text.trim());
 		if (reason === undefined) {
 			reportUnreadableMark(path, this.side);
 			return { reason: MARKER_UNREADABLE, damaged: true };
@@ -552,7 +529,6 @@ class RecordDir<T> {
 
 	/** Keeps a stop for a record this build cannot read, beside it. The record file itself is never written. */
 	markCancel(name: string, reason: JobCancelReason): void {
-		mkdirSync(this.dir, { recursive: true });
 		withFileLockSync(this.path(name), () => this.writeCancelMark(name, reason));
 	}
 
@@ -573,7 +549,6 @@ class RecordDir<T> {
 		reason: JobCancelReason,
 		change: (current: T) => T | undefined,
 	): "changed" | "marked" | "unchanged" {
-		mkdirSync(this.dir, { recursive: true });
 		const path = this.path(name);
 		return withFileLockSync(path, (): "changed" | "marked" | "unchanged" => {
 			const state = this.inspect(name);
@@ -585,7 +560,7 @@ class RecordDir<T> {
 			const next = change(state.record);
 			// The stop is in the record before its marker goes: a crash or a failed write between the two keeps the marker, which the
 			// next scan applies again (the change then finds the stop already held and writes nothing).
-			if (next !== undefined) writeFileAtomicSync(path, `${JSON.stringify(next)}\n`, { mode: 0o600 });
+			if (next !== undefined) this.write(name, next);
 			this.clearCancelMark(name);
 			return next === undefined ? "unchanged" : "changed";
 		});
@@ -630,14 +605,14 @@ class RecordDir<T> {
 	}
 
 	/** Applies `change` to the current record under its lock; `undefined` from `change` writes nothing. */
-	update(name: string, change: (current: T | undefined) => T | undefined): T | undefined {
-		mkdirSync(this.dir, { recursive: true });
+	update(name: string, change: (current: T) => T | undefined): T | undefined {
 		const path = this.path(name);
 		return withFileLockSync(path, () => {
 			const current = this.read(name);
+			if (!current) return undefined;
 			const next = change(current);
 			if (next === undefined) return current;
-			writeFileAtomicSync(path, `${JSON.stringify(next)}\n`, { mode: 0o600 });
+			this.write(name, next);
 			return next;
 		});
 	}
@@ -648,27 +623,30 @@ class RecordDir<T> {
 	 * record belongs to a record that is gone, so it is removed before the new record is written.
 	 */
 	create(name: string, record: T): RecordCreate<T> {
-		mkdirSync(this.dir, { recursive: true });
 		const path = this.path(name);
 		return withFileLockSync(path, (): RecordCreate<T> => {
 			const current = this.inspect(name);
 			if (current.kind !== "absent") return current;
 			this.clearCancelMark(name);
-			writeFileAtomicSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+			this.write(name, record);
 			return { kind: "valid", record };
 		});
 	}
 
-	/** Removes the record named `name` and the cancel marker beside it. */
-	remove(name: string): void {
-		rmSync(this.path(name), { force: true });
-		this.clearCancelMark(name);
+	/** A concurrent update or readmission invalidates the retention scan's decision. */
+	remove(name: string, expected: T): boolean {
+		const path = this.path(name);
+		return withFileLockSync(path, () => {
+			if (!isDeepStrictEqual(this.read(name), expected)) return false;
+			rmSync(path, { force: true });
+			this.clearCancelMark(name);
+			return true;
+		});
 	}
 }
 
-export const executorRecordName = (placerId: string, jobId: string): string => `${placerId}.${jobId}`;
-/** The placer's record name of a job placed on `executorId`. */
-export const placedRecordName = (executorId: string, jobId: string): string => `${executorId}.${jobId}`;
+/** Filename shared by incoming and outgoing job stores, keyed by the counterpart machine and job. */
+export const remoteRecordName = (machineId: string, jobId: string): string => `${machineId}.${jobId}`;
 
 /**
  * The placed records of each placed-job directory's current synchronous pass. Keyed by directory, not by store, so a write through
@@ -745,28 +723,10 @@ export class JobStore {
 	 * The turn ledger of a placement key on `machineId`: the highest turn ever raised for it. `absent` when no turn was raised yet; `unreadable`
 	 * when the ledger file cannot be read, so no turn can be told spent or fresh and nothing is placed under the key.
 	 */
-	readPlacementTurn(
-		machineId: string,
-		idempotencyKey: string,
-	):
-		| { readonly kind: "absent" }
-		| { readonly kind: "unreadable" }
-		| { readonly kind: "valid"; readonly turn: number } {
-		const path = this.turnPath(machineId, idempotencyKey);
-		let text: string;
-		try {
-			text = readRecordText(path);
-		} catch (error) {
-			return isMissingPathError(error) ? { kind: "absent" } : { kind: "unreadable" };
-		}
-		try {
-			const value: unknown = JSON.parse(text);
-			if (isPlainRecord(value) && value.v === 1 && isCount(value.turn) && value.turn >= 1)
-				return { kind: "valid", turn: value.turn };
-		} catch {
-			// Handled below: a file that does not parse is unreadable.
-		}
-		return { kind: "unreadable" };
+	readPlacementTurn(machineId: string, idempotencyKey: string): RecordRead<number> {
+		return readRecord(this.turnPath(machineId, idempotencyKey), (value) =>
+			isPositiveSafeInteger(value.turn) ? value.turn : undefined,
+		);
 	}
 
 	/**
@@ -775,12 +735,12 @@ export class JobStore {
 	 * on record before anything of it exists.
 	 */
 	raisePlacementTurn(machineId: string, idempotencyKey: string, turn: number): boolean {
-		mkdirSync(turnsDir(this.agentDir), { recursive: true });
+		if (!isPositiveSafeInteger(turn)) return false;
 		const path = this.turnPath(machineId, idempotencyKey);
 		return withFileLockSync(path, () => {
 			const current = this.readPlacementTurn(machineId, idempotencyKey);
 			if (current.kind === "unreadable") return false;
-			if (current.kind === "valid" && current.turn >= turn) return true;
+			if (current.kind === "valid" && current.record >= turn) return true;
 			writeFileAtomicSync(path, `${JSON.stringify({ v: 1, turn })}\n`, { mode: 0o600 });
 			return true;
 		});
@@ -792,7 +752,7 @@ export class JobStore {
 
 	/** What the placer's record of the job `jobId` placed on `machineId` holds now. */
 	placedState(machineId: string, jobId: string): RecordRead<PlacerJobRecord> {
-		return this.out.inspect(placedRecordName(machineId, jobId));
+		return this.out.inspect(remoteRecordName(machineId, jobId));
 	}
 
 	/**
@@ -811,7 +771,7 @@ export class JobStore {
 	 */
 	createPlaced(record: PlacerJobRecord): RecordCreate<PlacerJobRecord> {
 		this.dropPlacedPass();
-		const name = placedRecordName(record.executorId, record.jobId);
+		const name = remoteRecordName(record.executorId, record.jobId);
 		const create = () => this.out.create(name, record);
 		return record.routineScope
 			? createRoutineJob(jobsDir(this.agentDir), record.routineScope, name, create)
@@ -824,19 +784,19 @@ export class JobStore {
 		change: (current: PlacerJobRecord) => PlacerJobRecord | undefined,
 	): PlacerJobRecord | undefined {
 		this.dropPlacedPass();
-		return this.out.update(placedRecordName(machineId, jobId), (current) => (current ? change(current) : undefined));
+		return this.out.update(remoteRecordName(machineId, jobId), change);
 	}
 
 	/** Keeps a stop for a placed record this build cannot read (`cancel` in the placer's `out/`). */
 	markPlacedCancel(machineId: string, jobId: string, reason: JobCancelReason): void {
 		this.dropPlacedPass();
-		this.out.markCancel(placedRecordName(machineId, jobId), reason);
+		this.out.markCancel(remoteRecordName(machineId, jobId), reason);
 	}
 
 	/** Removes the cancel marker of a placed record, once the stop it carried is applied to the record. */
 	clearPlacedCancelMark(machineId: string, jobId: string): void {
 		this.dropPlacedPass();
-		this.out.clearCancelMark(placedRecordName(machineId, jobId));
+		this.out.clearCancelMark(remoteRecordName(machineId, jobId));
 	}
 
 	/** The cancel markers beside the placed records of this directory, in the current pass. */
@@ -849,7 +809,7 @@ export class JobStore {
 	 * build cannot read takes a cancel marker instead (`RecordDir.cancel`).
 	 */
 	cancelExecuted(placerId: string, jobId: string, reason: JobCancelReason): "changed" | "marked" | "unchanged" {
-		return this.in.cancel(executorRecordName(placerId, jobId), reason, (current) =>
+		return this.in.cancel(remoteRecordName(placerId, jobId), reason, (current) =>
 			current.state === "terminal" || current.cancel ? undefined : { ...current, cancel: reason },
 		);
 	}
@@ -875,7 +835,7 @@ export class JobStore {
 		| { readonly kind: "admitted" | "replay"; readonly record: ExecutorJobRecord }
 		| { readonly kind: "conflict" }
 		| { readonly kind: "unreadable" } {
-		const state = this.in.create(executorRecordName(created.placerId, created.jobId), created);
+		const state = this.in.create(remoteRecordName(created.placerId, created.jobId), created);
 		if (state.kind === "unreadable") return { kind: "unreadable" };
 		if (state.record === created) return { kind: "admitted", record: created };
 		return state.record.offerDigest === created.offerDigest
@@ -888,7 +848,7 @@ export class JobStore {
 		jobId: string,
 		change: (current: ExecutorJobRecord) => ExecutorJobRecord | undefined,
 	): ExecutorJobRecord | undefined {
-		return this.in.update(executorRecordName(placerId, jobId), (current) => (current ? change(current) : undefined));
+		return this.in.update(remoteRecordName(placerId, jobId), change);
 	}
 
 	/** Appends one outbox frame with the next number; the outbox never holds more than its bound (oldest progress first). */
@@ -916,20 +876,16 @@ export class JobStore {
 	 * retention, whether or not the executor has been acknowledged its outcome: an outcome that arrives later meets no record, and is
 	 * acknowledged without being kept (`JobTransport`), so the executor's outbox drains.
 	 */
-	prune(now: number): void {
+	prune(now: number, acknowledge: (references: readonly string[]) => void): void {
 		this.dropPlacedPass();
 		for (const [name, record] of this.out.scan().valid) {
 			if (record.appliedAt === undefined || now - record.appliedAt <= FINISHED_RETENTION_MS) continue;
-			const remove = () => this.out.remove(name);
+			const remove = () => this.out.remove(name, record);
 			if (record.routineScope) pruneRoutineJob(jobsDir(this.agentDir), record.routineScope, name, remove);
 			else remove();
 		}
-		for (const record of this.prunable(now)) this.in.remove(executorRecordName(record.placerId, record.jobId));
-	}
-
-	/** The executor records `prune` removes at `now`: finished, outcome acknowledged by the placer, past retention. */
-	prunable(now: number): ExecutorJobRecord[] {
-		return this.in
+		// A second scan or clock read could remove a terminal that was never queued for acknowledgement.
+		const expired = this.in
 			.list()
 			.filter(
 				(record) =>
@@ -937,6 +893,8 @@ export class JobStore {
 					record.outbox.length === 0 &&
 					now - record.admittedAt > FINISHED_RETENTION_MS,
 			);
+		acknowledge(expired.map((record) => placedJobReference(record.placerId, record.jobId)));
+		for (const record of expired) this.in.remove(remoteRecordName(record.placerId, record.jobId), record);
 	}
 }
 
@@ -967,7 +925,6 @@ const runnerPath = (agentDir: string): string => join(jobsDir(agentDir), "runner
 
 /** Publishes the session that runs placed jobs here; a peer's advert reads it while that session is alive. */
 export function publishRunner(agentDir: string, models: readonly ModelFact[], room: number): void {
-	mkdirSync(jobsDir(agentDir), { recursive: true });
 	writeFileAtomicSync(
 		runnerPath(agentDir),
 		`${JSON.stringify({ owner: ownProcessOwner(), models, room, updatedAt: new Date().toISOString() })}\n`,
@@ -997,13 +954,11 @@ export function activeExecutorJobs(store: JobStore, now: number, holdMs: number)
 	return active;
 }
 
-/** The references of every placed job this agent directory's store records as ended (outcome recorded). */
-export function finishedPlacedJobReferences(agentDir: string): string[] {
-	if (!existsSync(inDir(agentDir))) return [];
-	return new JobStore(agentDir).in
-		.list()
-		.filter((record) => record.state === "terminal")
-		.map((record) => placedJobReference(record.placerId, record.jobId));
+/** One executor snapshot supplies both startup cleanup and terminal acknowledgements. */
+export function finishedPlacedJobReferences(records: readonly ExecutorJobRecord[]): string[] {
+	return records.flatMap((record) =>
+		record.state === "terminal" ? [placedJobReference(record.placerId, record.jobId)] : [],
+	);
 }
 
 /**
@@ -1012,8 +967,6 @@ export function finishedPlacedJobReferences(agentDir: string): string[] {
  */
 export function placedJobFinished(agentDir: string, reference: string): boolean {
 	const key = parsePlacedJobReference(reference);
-	if (key === undefined || !existsSync(inDir(agentDir))) return false;
-	return new JobStore(agentDir).in
-		.list()
-		.some((record) => record.placerId === key.placerId && record.jobId === key.jobId && record.state === "terminal");
+	if (!key) return false;
+	return new JobStore(agentDir).in.read(remoteRecordName(key.placerId, key.jobId))?.state === "terminal";
 }

@@ -4,16 +4,17 @@
  * supplies these dependencies; the classification itself is `autonomy/edge-policy.ts`.
  */
 
-import { createHash } from "node:crypto";
 import { harnessLog } from "../kernel/harness-log.ts";
 import { type BeforeToolCallResult, MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS } from "../kernel/index.ts";
 import type { SessionEntry } from "../kernel/node.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { sha256Json } from "../kernel/utils/sha256.ts";
 import {
 	classifyAllEdgeOperations,
 	classifyOutwardEdgeOperations,
 	classifyYoloBoundary,
 	collectEdgeGrants,
+	describedOperation,
 	EDGE_GRANT_CUSTOM_TYPE,
 	EDGE_REVOKE_CUSTOM_TYPE,
 	type EdgeClass,
@@ -24,6 +25,7 @@ import {
 	edgeBlockReason,
 	grantableEdgeClasses,
 	isEdgeOperationGranted,
+	operationClasses,
 	ownerOnlyToolCallReason,
 	type ProtectedWritePaths,
 	parseEdgeScope,
@@ -32,7 +34,7 @@ import {
 	remoteOwnerUnclassifiedAction,
 	thirdPartyReleaseLine,
 } from "./autonomy/edge-policy.ts";
-import { boundedHeldLine, describedOperation, heldPurpose, withPurpose } from "./autonomy/held-action-line.ts";
+import { boundedHeldLine, heldPurpose, withPurpose } from "./autonomy/held-action-line.ts";
 import { ownerCallDigest, renderOwnerDraftCall } from "./autonomy/owner-draft-rendering.ts";
 import { enforceRepoTierBoundary, type RepoTier } from "./autonomy/repo-tier-policy.ts";
 import type { ToolDecision } from "./autonomy-status/tool-manifest.ts";
@@ -55,6 +57,7 @@ import {
 	latestDecisiveEntry,
 	type TurnOriginRecord,
 } from "./turn-origin.ts";
+import { isNonNullObject } from "./util/value-guards.ts";
 
 export interface SessionEdgeDeps {
 	getMode?(): "guarded" | "yolo";
@@ -196,8 +199,7 @@ export function sessionEdgeGrants(
 export function standingEdgeGrants(
 	deps: Pick<SessionEdgeDeps, "getEdgeRecords" | "getThirdPartySettingsAllow">,
 ): EdgeGrantView[] {
-	const written = deps.getThirdPartySettingsAllow?.() ?? [];
-	return collectEdgeGrants(deps.getEdgeRecords(), written, written).filter((grant) => grant.standing === true);
+	return remoteOwnerEdgeGrants(deps).filter((grant) => grant.standing === true);
 }
 
 /** Record a grant on the branch: the operator's decision here, or the model's citation of their words. */
@@ -420,10 +422,7 @@ function decisionBy(data: object): OwnerDecisionByRecord | undefined {
 }
 
 export function outwardOperationsDigest(toolName: string, operations: readonly EdgeOperation[]): string {
-	return createHash("sha256")
-		.update(JSON.stringify([toolName, operations.map((operation) => [operation.class, operation.operation])]))
-		.digest("hex")
-		.slice(0, 16);
+	return sha256Json([toolName, operations.map((operation) => [operation.class, operation.operation])]).slice(0, 16);
 }
 
 /** A stored draft the readers can use without throwing: a malformed one is skipped, never read. */
@@ -440,8 +439,7 @@ function isOutwardDraftRecord(data: unknown): data is OutwardDraftRecord {
 		typeof Reflect.get(origin, "k") === "string" &&
 		Array.isArray(operations) &&
 		operations.every(
-			(operation: unknown) =>
-				typeof operation === "object" && operation !== null && typeof Reflect.get(operation, "class") === "string",
+			(operation: unknown) => isNonNullObject(operation) && typeof Reflect.get(operation, "class") === "string",
 		)
 	);
 }
@@ -586,10 +584,7 @@ export function keepOutwardDraft(
 		remoteOwner && callDigest !== undefined && draft.call && draft.terminalOnly !== true
 			? renderOwnerDraftCall(draft.call.toolName, draft.call.args)
 			: undefined;
-	const id = `draft-${createHash("sha256")
-		.update(JSON.stringify([requestEntryId ?? null, callDigest ?? operationsDigest]))
-		.digest("hex")
-		.slice(0, 16)}`;
+	const id = `draft-${sha256Json([requestEntryId ?? null, callDigest ?? operationsDigest]).slice(0, 16)}`;
 	const purpose = heldPurpose(draft.operations);
 	const states = outwardDraftStates(branch, false);
 	const existing = states.find(({ record }) => record.id === id);
@@ -613,7 +608,7 @@ export function keepOutwardDraft(
 		};
 		manager.appendCustomEntry(OUTWARD_DRAFT_CUSTOM_TYPE, added);
 	}
-	const classes = [...new Set(operations.map((operation) => operation.class))].join(", ");
+	const classes = operationClasses(operations).join(", ");
 	const grants = grantableEdgeClasses(operations)
 		.map((edgeClass) => `/edge allow ${edgeClass}`)
 		.join(", ");
@@ -639,6 +634,16 @@ interface ThirdPartyRefusal {
 	readonly correction: string;
 }
 
+function heldToolReason(head: string, operations: readonly EdgeOperation[], tail: string): string {
+	return boundedHeldLine(
+		head,
+		heldPurpose(operations),
+		operations.map(describedOperation),
+		tail,
+		MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS,
+	);
+}
+
 /**
  * The prepared form of operations a run carrying a third party's words may not run: one durable draft and one owner
  * notice (`prepareOutward`), and a tool result that says what was held and from whom (the bounded diagnostic) and how
@@ -652,14 +657,12 @@ function prepareOutward(
 	call?: EdgeCall,
 ): ThirdPartyRefusal {
 	const prepared = deps.prepareOutward?.({ toolName, operations, origin, call });
-	const classes = [...new Set(operations.map((operation) => operation.class))];
+	const classes = operationClasses(operations);
 	return {
-		reason: boundedHeldLine(
+		reason: heldToolReason(
 			"Prepared, not run: ",
-			heldPurpose(operations),
-			operations.map(describedOperation),
+			operations,
 			`, asked by ${originLabel(origin)}; no standing grant of the owner covers ${classes.join(", ")}.`,
-			MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS,
 		),
 		// What the owner does, and what the model reports: never a gate to work around in this run.
 		correction: [
@@ -713,7 +716,7 @@ async function enforceThirdPartyEdge(
 		protectedWrites: deps.getProtectedWritePaths?.(),
 	});
 	if (classified.length === 0) return undefined;
-	const operations = withPurpose(await resolveEdgeConditions(deps, classified, signal), purpose);
+	const operations = await resolveEdgeConditions(deps, classified, signal, purpose);
 	const grants = effectiveEdgeGrants(deps);
 	const ungranted = operations.filter((operation) => !isEdgeOperationGranted(operation, grants));
 	if (ungranted.length === 0) return undefined;
@@ -721,7 +724,7 @@ async function enforceThirdPartyEdge(
 		tool: toolName,
 		code: "third-party-prepared",
 		owner: "third-party gate",
-		detail: `no standing grant covers ${[...new Set(ungranted.map((operation) => operation.class))].join(", ")}`,
+		detail: `no standing grant covers ${operationClasses(ungranted).join(", ")}`,
 	});
 	return { block: true, ...prepareOutward(deps, origin, toolName, ungranted, { toolName, args }) };
 }
@@ -813,13 +816,16 @@ function approvalInUse(deps: SessionEdgeDeps, toolName: string, held: "in-use" |
  * The hold of a remote-owner run: one durable draft bound to the complete call (when there is one), the session notice
  * and the presentation on the owner's phone (`prepareOutward`), and a tool result that says what waits for approval.
  */
-function holdForOwner(
+function admitOrHoldForOwner(
 	deps: SessionEdgeDeps,
 	origin: TurnOriginRecord,
 	toolName: string,
 	operations: readonly EdgeOperation[],
 	call: EdgeCall | undefined,
-): ThirdPartyRefusal {
+): ThirdPartyRefusal | undefined {
+	const approval = call ? consumeOwnerApproval(deps, origin, call) : undefined;
+	if (approval === "admitted") return undefined;
+	if (approval) return approvalInUse(deps, toolName, approval);
 	// A held call is bound to its complete arguments: one that is not JSON data has no digest an approval could match,
 	// so it is refused here and no draft is kept for it.
 	if (call !== undefined && ownerCallDigest(call.toolName, call.args) === undefined) {
@@ -848,7 +854,7 @@ function holdForOwner(
 		...(ownerSender ? { ownerSender } : {}),
 		...(terminalOnly ? { terminalOnly } : {}),
 	});
-	const classes = [...new Set(operations.map((operation) => operation.class))];
+	const classes = operationClasses(operations);
 	const final =
 		prepared?.id !== undefined && prepared.state !== undefined && OWNER_DRAFT_FINAL_STATES.has(prepared.state);
 	deps.noteToolRefusal?.({
@@ -858,12 +864,10 @@ function holdForOwner(
 		detail: final ? `draft ${prepared?.state}` : `no grant covers ${classes.join(", ")}`,
 	});
 	return {
-		reason: boundedHeldLine(
+		reason: heldToolReason(
 			"Not run: ",
-			heldPurpose(operations),
-			operations.map(describedOperation),
+			operations,
 			`, asked from ${originLabel(origin)}; no grant of the owner covers ${classes.join(", ")}.`,
-			MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS,
 		),
 		correction: final
 			? `Draft ${prepared?.id} is already ${prepared?.state} and cannot be approved. Report it in your answer and continue with the rest; the owner asks for it again in a new message or performs it at the terminal.`
@@ -965,18 +969,15 @@ async function enforceRemoteOwnerEdge(
 			ungrantable: true,
 		});
 	if (classified.length === 0) return undefined;
-	const operations = withPurpose(await resolveEdgeConditions(deps, classified, signal), purpose);
+	const operations = await resolveEdgeConditions(deps, classified, signal, purpose);
 	// The condition read may have waited: the owner channel's authority is read again before anything is admitted.
 	const endedMeanwhile = remoteOwnerEnded(deps, origin, toolName);
 	if (endedMeanwhile) return { block: true, ...endedMeanwhile };
 	const grants = remoteOwnerRunGrants(deps, origin);
 	const ungranted = operations.filter((operation) => !isEdgeOperationGranted(operation, grants));
 	if (ungranted.length === 0) return undefined;
-	const call: EdgeCall = { toolName, args };
-	const approval = consumeOwnerApproval(deps, origin, call);
-	if (approval === "admitted") return undefined;
-	if (approval) return { block: true, ...approvalInUse(deps, toolName, approval) };
-	return { block: true, ...holdForOwner(deps, origin, toolName, ungranted, call) };
+	const refusal = admitOrHoldForOwner(deps, origin, toolName, ungranted, { toolName, args });
+	return refusal ? { block: true, ...refusal } : undefined;
 }
 
 /** Revoke a session or instruction grant; a settings grant is the machine's. Returns whether one was removed. */
@@ -1026,10 +1027,8 @@ export async function enforceSessionEdgeOperation(
 			return { authorized: false, ...remoteOwnerTypedOnly(deps, call?.toolName ?? toolName, operation.reason) };
 		if (full && deps.getMode?.() === "yolo") return { authorized: true };
 		if (isEdgeOperationGranted(operation, remoteOwnerRunGrants(deps, remote))) return { authorized: true };
-		const approval = call ? consumeOwnerApproval(deps, remote, call) : undefined;
-		if (approval === "admitted") return { authorized: true };
-		if (approval) return { authorized: false, ...approvalInUse(deps, call?.toolName ?? toolName, approval) };
-		return { authorized: false, ...holdForOwner(deps, remote, call?.toolName ?? toolName, [operation], call) };
+		const refusal = admitOrHoldForOwner(deps, remote, call?.toolName ?? toolName, [operation], call);
+		return refusal ? { authorized: false, ...refusal } : { authorized: true };
 	}
 	if (deps.getMode?.() === "yolo") return { authorized: true };
 	const grants = sessionEdgeGrants(deps);
@@ -1047,26 +1046,18 @@ export async function enforceSessionEdgeOperation(
  */
 async function resolveEdgeConditions(
 	deps: SessionEdgeDeps,
-	operations: readonly EdgeOperation[],
+	operations: EdgeOperation[],
 	signal: AbortSignal | undefined,
+	purpose?: NestedCallPurpose,
 ): Promise<EdgeOperation[]> {
-	if (operations.every((operation) => operation.condition === undefined)) return [...operations];
-	let unownedChanges: boolean | undefined;
-	const resolved: EdgeOperation[] = [];
-	for (const operation of operations) {
-		if (operation.condition === undefined) {
-			resolved.push(operation);
-			continue;
-		}
-		if (unownedChanges === undefined) {
-			unownedChanges = deps.mayHoldUnownedWorktreeChanges
-				? await deps.mayHoldUnownedWorktreeChanges(signal).catch(() => true)
-				: false;
-			signal?.throwIfAborted();
-		}
-		if (unownedChanges) resolved.push(operation);
+	if (operations.some((operation) => operation.condition !== undefined)) {
+		const unownedChanges = deps.mayHoldUnownedWorktreeChanges
+			? await deps.mayHoldUnownedWorktreeChanges(signal).catch(() => true)
+			: false;
+		signal?.throwIfAborted();
+		if (!unownedChanges) operations = operations.filter((operation) => operation.condition === undefined);
 	}
-	return resolved;
+	return withPurpose(operations, purpose);
 }
 
 /**
@@ -1140,7 +1131,7 @@ async function enforceEdgeRules(
 		{ includeConditional: true },
 	);
 	if (classified.length === 0) return undefined;
-	const operations = withPurpose(await resolveEdgeConditions(deps, classified, signal), purpose);
+	const operations = await resolveEdgeConditions(deps, classified, signal, purpose);
 	if (operations.length === 0) return undefined;
 	const grants = effectiveEdgeGrants(deps);
 	const ungranted = operations.find((operation) => !isEdgeOperationGranted(operation, grants));

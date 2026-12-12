@@ -12,9 +12,9 @@ import type { OrdinaryWorkStatusSnapshot } from "../autonomy-status/ordinary-wor
 import type { ChannelChoice, ChannelProvider } from "../gateways/channel-provider.ts";
 import { type HarnessNoticeKind, type HarnessNoticeObservation, wordedNotice } from "../harness-notice.ts";
 import { englishText, type InterfaceText } from "../language/interface-text.ts";
-import { boundedRedactedDiagnosticText, hasMaskableSecretText } from "../security/secret-text.ts";
+import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import { isShippedChannelProvider } from "./built-in-providers.ts";
+import { shippedChannelDiagnostic } from "./built-in-providers.ts";
 import {
 	type ChannelBatchRecord,
 	type ChannelDraftRecord,
@@ -309,35 +309,53 @@ function stateReply(id: string, state: OwnerDraftView["state"] | "absent" | "ter
 	}
 }
 
-/** Decide one draft by the owner's `approve` or `deny`; writes only through the decisions handle. */
-export function decideOwnerDraft(control: OwnerControl, facts: OwnerDecisionFacts): OwnerDecisionResult {
-	if (control.kind !== "approve" && control.kind !== "deny") return { reply: "" };
+type DraftControl = Extract<OwnerControl, { readonly kind: "approve" | "deny" }>;
+
+/** Both the durable commit and the immediate decision must pass the same checks before writing. */
+function draftForDecision(
+	control: DraftControl,
+	facts: OwnerDecisionFacts,
+): { handle: OwnerChannelControl; view: OwnerDraftView } | string {
 	const id = control.draftId;
 	const handle = facts.control;
-	if (!handle) return { reply: "This session cannot take decisions now; decide it at the terminal." };
+	if (!handle) return "This session cannot take decisions now; decide it at the terminal.";
 	const view = handle.drafts().find((draft) => draft.id === id);
 	if (!view || !draftInScope(view, facts.channel, facts.by.senderDigest, facts.openerOf))
-		return { reply: stateReply(id, "absent") };
-	if (control.kind === "deny") {
-		// An approved draft may still be denied: the decisions side ends its approval.
-		if (view.state !== "pending" && view.state !== "approved") return { reply: stateReply(id, view.state) };
-		const result = handle.deny(id, facts.by);
-		return result === "denied"
-			? { reply: `Denied draft ${id}; it will not run.`, decided: "denied" }
-			: { reply: stateReply(id, result) };
-	}
-	if (view.state !== "pending") return { reply: stateReply(id, view.state) };
-	if (terminalOnly(view, facts.terminalOnlyClasses)) return { reply: stateReply(id, "terminal-only") };
+		return stateReply(id, "absent");
+	// An approved draft may still be denied: the decisions side ends its approval.
+	if (control.kind === "deny")
+		return view.state === "pending" || view.state === "approved" ? { handle, view } : stateReply(id, view.state);
+	if (view.state !== "pending") return stateReply(id, view.state);
+	if (terminalOnly(view, facts.terminalOnlyClasses)) return stateReply(id, "terminal-only");
 	const presentedAt = facts.presentedAt(id);
 	// Platform times are whole seconds: an approval sent in the second the presentation went out is after it.
 	if (presentedAt === undefined || facts.receivedAt < Math.floor(presentedAt / 1000) * 1000)
-		return { reply: `Draft ${id} was not shown to this chat before your approval; send status to see it.` };
-	if (facts.approvalRunning(id)) return { reply: stateReply(id, "approved") };
+		return `Draft ${id} was not shown to this chat before your approval; send status to see it.`;
+	if (facts.approvalRunning(id)) return stateReply(id, "approved");
 	const refusal = facts.turnRefusal();
-	if (refusal) return { reply: `Approve refused: ${refusal}. deny, status and stop still work.` };
+	return refusal ? `Approve refused: ${refusal}. deny, status and stop still work.` : { handle, view };
+}
+
+function decisionReply(id: string, kind: DraftControl["kind"]): string {
+	return kind === "approve" ? `Approved draft ${id}; a turn performs it now.` : `Denied draft ${id}; it will not run.`;
+}
+
+/** Decide one draft by the owner's `approve` or `deny`; writes only through the decisions handle. */
+export function decideOwnerDraft(control: OwnerControl, facts: OwnerDecisionFacts): OwnerDecisionResult {
+	if (control.kind !== "approve" && control.kind !== "deny") return { reply: "" };
+	const admission = draftForDecision(control, facts);
+	if (typeof admission === "string") return { reply: admission };
+	const { handle, view } = admission;
+	const id = control.draftId;
+	if (control.kind === "deny") {
+		const result = handle.deny(id, facts.by);
+		return result === "denied"
+			? { reply: decisionReply(id, control.kind), decided: "denied" }
+			: { reply: stateReply(id, result) };
+	}
 	const result = handle.approve(id, facts.by, { terminalOnlyClasses: facts.terminalOnlyClasses });
 	if (result !== "approved") return { reply: stateReply(id, result) };
-	return { reply: `Approved draft ${id}; a turn performs it now.`, approved: view, decided: "approved" };
+	return { reply: decisionReply(id, control.kind), approved: view, decided: "approved" };
 }
 
 const MAX_CONTROL_REPLY_CHARS = 1500;
@@ -626,9 +644,7 @@ export async function sendOwnerControlReply(
 		if (error instanceof ChannelAuthorizationError)
 			return error.cause !== undefined ? "unauthorized_fault" : "unauthorized";
 		const disposition = channelSendDisposition(error);
-		const said = isShippedChannelProvider(provider)
-			? boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error))
-			: undefined;
+		const said = shippedChannelDiagnostic(provider, error);
 		const statusText = disposition === "unsent" ? "was not sent" : "was not confirmed and may have been delivered";
 		warn(`Channel ${name}: a reply to an owner control word ${statusText}${said ? ` (${said})` : ""}.`);
 		if (isChannelSendPermanentUnsent(error)) return "permanent_unsent";
@@ -871,7 +887,7 @@ export function approvalLapseReply(draftId: string): string {
 /** Decide and execute an `approve` or `deny` owner control with durable decision flushing and reply staging. */
 export async function runDraftOwnerControl(options: {
 	readonly name: string;
-	readonly control: Extract<OwnerControl, { readonly kind: "approve" | "deny" }>;
+	readonly control: DraftControl;
 	readonly event: InboundChannelEvent;
 	readonly eventDigest: string;
 	readonly senderDigest: string;
@@ -934,52 +950,31 @@ export async function runDraftOwnerControl(options: {
 			)
 				return { keepLocked: false };
 		}
-		await options.recordAndDeliver(`Approved draft ${control.draftId}; a turn performs it now.`);
+		await options.recordAndDeliver(decisionReply(control.draftId, control.kind));
 		return { keepLocked: false };
 	}
 	const { presentedAt, turnRefusal, recordAndDeliver } = options;
 	const isActive = (batchId: string) => isOwnerBatchActive(ownerSession, ownerRuns, ownerDelivery, batchId);
 	const batches = journal.read().result.batches;
 	const by: OwnerDecisionBy = { channel: name, senderDigest, ref, eventDigest };
+	const facts: OwnerDecisionFacts = {
+		channel: name,
+		control: handle,
+		by,
+		terminalOnlyClasses: policy.ownerTerminalOnlyClasses,
+		openerOf: (batchRef) => ownerBatchesByRef(batches, batchRef).get(batchRef)?.senderDigest,
+		presentedAt,
+		receivedAt: event.receivedAt,
+		turnRefusal,
+		approvalRunning: (draftId) =>
+			journal.read().result.batches.some((b) => b.approval === draftId && b.state === "accepted" && isActive(b.id)),
+	};
 	let approvedView: OwnerDraftView | undefined;
 	let approvedReply = "";
 	if (handle?.commitDecision) {
-		const view = handle.drafts().find((draft) => draft.id === control.draftId);
-		const openerOf = (batchRef: string) => ownerBatchesByRef(batches, batchRef).get(batchRef)?.senderDigest;
-		if (!view || !draftInScope(view, name, senderDigest, openerOf)) {
-			await recordAndDeliver(stateReply(control.draftId, "absent"));
-			return { keepLocked: false };
-		}
-		if (control.kind === "approve") {
-			if (view.state !== "pending") {
-				await recordAndDeliver(stateReply(control.draftId, view.state));
-				return { keepLocked: false };
-			}
-			if (terminalOnly(view, policy.ownerTerminalOnlyClasses)) {
-				await recordAndDeliver(stateReply(control.draftId, "terminal-only"));
-				return { keepLocked: false };
-			}
-			const presented = presentedAt(control.draftId);
-			if (presented === undefined || event.receivedAt < Math.floor(presented / 1000) * 1000) {
-				await recordAndDeliver(
-					`Draft ${control.draftId} was not shown to this chat before your approval; send status to see it.`,
-				);
-				return { keepLocked: false };
-			}
-			const approvalRunning = journal
-				.read()
-				.result.batches.some((b) => b.approval === control.draftId && b.state === "accepted" && isActive(b.id));
-			if (approvalRunning) {
-				await recordAndDeliver(stateReply(control.draftId, "approved"));
-				return { keepLocked: false };
-			}
-			const refusal = turnRefusal();
-			if (refusal) {
-				await recordAndDeliver(`Approve refused: ${refusal}. deny, status and stop still work.`);
-				return { keepLocked: false };
-			}
-		} else if (view.state !== "pending" && view.state !== "approved") {
-			await recordAndDeliver(stateReply(control.draftId, view.state));
+		const admission = draftForDecision(control, facts);
+		if (typeof admission === "string") {
+			await recordAndDeliver(admission);
 			return { keepLocked: false };
 		}
 		const committed = await handle.commitDecision(
@@ -1005,34 +1000,20 @@ export async function runDraftOwnerControl(options: {
 				await recordAndDeliver(stateReply(control.draftId, currentState ?? "absent"));
 				return { keepLocked: false };
 			}
-			approvedView = view;
-			approvedReply = `Approved draft ${control.draftId}; a turn performs it now.`;
+			approvedView = admission.view;
+			approvedReply = decisionReply(control.draftId, control.kind);
 		} else {
 			const replyText =
 				control.kind === "deny" && committed.decided
-					? `Denied draft ${control.draftId}; it will not run.`
+					? decisionReply(control.draftId, control.kind)
 					: stateReply(control.draftId, committed.result);
 			await recordAndDeliver(replyText);
 			return { keepLocked: false };
 		}
 	} else {
-		const result = decideOwnerDraft(control, {
-			channel: name,
-			control: handle,
-			by,
-			terminalOnlyClasses: policy.ownerTerminalOnlyClasses,
-			openerOf: (batchRef) => ownerBatchesByRef(batches, batchRef).get(batchRef)?.senderDigest,
-			presentedAt,
-			receivedAt: event.receivedAt,
-			turnRefusal,
-			approvalRunning: (draftId) =>
-				journal
-					.read()
-					.result.batches.some((b) => b.approval === draftId && b.state === "accepted" && isActive(b.id)),
-		});
-		const decisionState = result.approved ? "approved" : result.decided === "denied" ? "denied" : undefined;
-		if (decisionState && (await handle?.flushDecision?.(control.draftId, decisionState)) === false) {
-			warn(`Channel ${name}: draft ${control.draftId} ${decisionState} decision could not be saved.`);
+		const result = decideOwnerDraft(control, facts);
+		if (result.decided && (await handle?.flushDecision?.(control.draftId, result.decided)) === false) {
+			warn(`Channel ${name}: draft ${control.draftId} ${result.decided} decision could not be saved.`);
 			return { keepLocked: false };
 		}
 		if (!isStillHeld()) return { keepLocked: false };

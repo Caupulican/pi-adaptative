@@ -247,20 +247,15 @@ describe("transformMessages and MessageTransformCursor properties", () => {
 					const suffix = combined.slice(prefixLen);
 					const targetModel = makeModel(targetSpec);
 
-					const normalizer = createUniqueNormalizer();
-					const normalizeFn = normalizer.create();
 					const cursor = new MessageTransformCursor(true);
 					const stable: Message[] = [];
+					const append = cursor.appender(targetModel, stable, createUniqueNormalizer().create());
 
-					for (const msg of prefix) {
-						cursor.append(msg, targetModel, stable, normalizeFn);
-					}
+					for (const msg of prefix) append(msg);
 					const checkpoint = cursor.checkpoint;
 					const stableLength = stable.length;
 
-					for (const msg of suffix) {
-						cursor.append(msg, targetModel, stable, normalizeFn);
-					}
+					for (const msg of suffix) append(msg);
 					cursor.rewind(checkpoint);
 					stable.length = stableLength;
 

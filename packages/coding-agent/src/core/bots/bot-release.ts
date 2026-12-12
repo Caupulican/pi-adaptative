@@ -54,8 +54,7 @@ export interface BotReleasePorts {
 	closedSessionOf(agentId: string): SavedBotSession | undefined;
 	/** The messages waiting in the bot's inbox, oldest first. */
 	waiting(agentId: string): readonly BotInboxItem[];
-	/** Whether the record answers in a session of its own. */
-	runsAsSession(record: PersistentBotRecord): boolean;
+	sessionBot(agentId: string): PersistentBotRecord | undefined;
 	/** Whether the bot has a home of its own (a session of it ran, or was made, here or in another process). */
 	hasHome(agentId: string): boolean;
 	/** Whether another live process hosts the bot (holds its host lock). */
@@ -113,15 +112,8 @@ export class BotRelease {
 	 */
 	releaseOwed(agentId: string): void {
 		try {
-			const record = this.ports.store().getBot(agentId);
-			if (record && !record.retired && this.ports.runsAsSession(record)) {
-				clearOwedRelease(this.ports.agentDir(), agentId);
-				this.owed.delete(agentId);
-				this.retries.forget(agentId);
-				this.ports.links.done(agentId, "release");
-				return;
-			}
-			this.release(agentId);
+			if (this.ports.sessionBot(agentId)) this.clearRelease(this.ports.agentDir(), agentId);
+			else this.release(agentId);
 		} catch (error) {
 			this.owe(agentId, error);
 		}
@@ -146,9 +138,7 @@ export class BotRelease {
 		}
 		for (const agentId of owed)
 			try {
-				const record = ports.store().getBot(agentId);
-				if ((record && !record.retired && ports.runsAsSession(record)) || !ports.hasHome(agentId))
-					clearOwedRelease(ports.agentDir(), agentId);
+				if (ports.sessionBot(agentId) || !ports.hasHome(agentId)) clearOwedRelease(ports.agentDir(), agentId);
 				else if (ports.heldElsewhere(agentId)) continue;
 				else if (this.leftBehind(agentId)) this.releaseOwed(agentId);
 				else clearOwedRelease(ports.agentDir(), agentId);
@@ -228,10 +218,7 @@ export class BotRelease {
 						ports,
 					),
 				);
-			clearOwedRelease(agentDir, agentId);
-			this.owed.delete(agentId);
-			this.retries.forget(agentId);
-			ports.links.done(agentId, "release");
+			this.clearRelease(agentDir, agentId);
 		} catch (error) {
 			this.owe(agentId, error);
 		}
@@ -241,6 +228,13 @@ export class BotRelease {
 			.catch((error: unknown) =>
 				ports.warn(interfaceText().botTeam.botSessionCloseFailed(agentId, errorText(error))),
 			);
+	}
+
+	private clearRelease(agentDir: string, agentId: string): void {
+		clearOwedRelease(agentDir, agentId);
+		this.owed.delete(agentId);
+		this.retries.forget(agentId);
+		this.ports.links.done(agentId, "release");
 	}
 
 	/** The bot's release failed with `error`: it is run again after a backoff, and the owner is told once. */

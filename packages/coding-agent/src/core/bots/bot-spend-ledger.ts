@@ -18,11 +18,11 @@
  * set aside is held as one that cannot be read. The owner is told once that a record is held, and of each set-aside.
  */
 
-import { readFileSync, renameSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import type { Usage } from "@caupulican/pi-ai";
 import { isUsage } from "../cost/session-usage.ts";
-import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isMissingFileError, setAsideUnreadableSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { isNonNegativeFinite, isPlainRecord } from "../util/value-guards.ts";
 import { errorText } from "./bot-error-text.ts";
 
 /** One window as it is kept (`BotSpendWindows`). */
@@ -118,16 +118,11 @@ interface ReadRecord {
 	readonly problems: readonly string[];
 }
 
-/** A dollar amount as the record keeps one: a finite number, zero or more. */
-function isDollars(usd: unknown): usd is number {
-	return typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
-}
-
 function parseWindow(value: unknown): SpendWindowRecord | undefined {
 	if (!isPlainRecord(value)) return undefined;
 	const { id, input, kind, foregroundUsd, meteredForegroundUsd, attemptIds, updatedAt } = value;
 	if (typeof id !== "string" || typeof input !== "string" || typeof kind !== "string") return undefined;
-	if (!isDollars(foregroundUsd) || !isDollars(meteredForegroundUsd)) return undefined;
+	if (!isNonNegativeFinite(foregroundUsd) || !isNonNegativeFinite(meteredForegroundUsd)) return undefined;
 	if (typeof updatedAt !== "number" || !Array.isArray(attemptIds)) return undefined;
 	if (!attemptIds.every((attemptId) => typeof attemptId === "string")) return undefined;
 	return { id, input, kind, foregroundUsd, meteredForegroundUsd, attemptIds: [...attemptIds], updatedAt };
@@ -138,7 +133,7 @@ function parseCharge(value: unknown): BotCharge | undefined {
 	const { agentId, reportId, sessionId, instance, provider, model, from, through, recordedAt, meteredUsd } =
 		value.report;
 	if (
-		(meteredUsd !== undefined && !isDollars(meteredUsd)) ||
+		(meteredUsd !== undefined && !isNonNegativeFinite(meteredUsd)) ||
 		typeof agentId !== "string" ||
 		typeof reportId !== "string" ||
 		typeof sessionId !== "string" ||
@@ -283,9 +278,9 @@ export class BotSpendLedger {
 		const record = readRecord(text);
 		if (record.problems.length > 0) {
 			const reason = record.problems.join("; ");
-			const aside = `${this.file}.unreadable-${this.ports.now()}`;
+			let aside: string;
 			try {
-				renameSync(this.file, aside);
+				aside = setAsideUnreadableSync(this.file, this.ports.now());
 			} catch (error) {
 				this.hold(reason, errorText(error));
 				return;

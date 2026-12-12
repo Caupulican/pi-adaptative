@@ -7,6 +7,7 @@ import { shortModelName } from "../../../core/route-text.ts";
 import type { SemanticEvaluationRecord } from "../../../core/system-one/semantic-evaluation-ledger.ts";
 import { formatCompactDuration } from "../../../core/util/format-duration.ts";
 import { isRecordObject } from "../../../core/util/value-guards.ts";
+import { isRelativeLabel } from "../../../kernel/utils/paths.ts";
 import { sanitizeBinaryOutput } from "../../../kernel/utils/shell-output.ts";
 import { renderDiff } from "../../../presentation/diff.ts";
 import { getLanguageFromPath, highlightCode, theme } from "../../../presentation/theme-model.ts";
@@ -235,7 +236,7 @@ function outputPaths(cwd: string, command: string): OutputPaths {
 /** A path inside the working folder as `./path`, a path outside it absolute; folders end with `/`. */
 function displayPath(paths: OutputPaths, absolute: string, isFolder: boolean): string {
 	const rel = relative(paths.cwd, absolute);
-	const shown = rel === "" ? "./" : rel.startsWith("..") || isAbsolute(rel) ? absolute : `./${rel}`;
+	const shown = isRelativeLabel(rel) ? `./${rel}` : absolute;
 	return isFolder && !shown.endsWith("/") ? `${shown}/` : shown;
 }
 
@@ -279,10 +280,12 @@ const MAX_PREVIEW_BYTES = 16_384;
 const MAX_PREVIEW_LINES = 40;
 const MAX_SUBJECT_CHARS = 512;
 
-function isDelegateDispatch(name: string, parameters: Record<string, unknown>): boolean {
+/** Among delegation actions, only dispatches produce a receipt for the Execution pane. */
+function isPreviewTool(name: string, parameters: Record<string, unknown>): boolean {
 	return (
-		name === "delegate" &&
-		(parameters.action === undefined || DELEGATE_DISPATCH_ACTIONS.has(String(parameters.action)))
+		PREVIEW_TOOLS.has(name) ||
+		(name === "delegate" &&
+			(parameters.action === undefined || DELEGATE_DISPATCH_ACTIONS.has(String(parameters.action))))
 	);
 }
 
@@ -388,66 +391,29 @@ function boundPreviewBody(body: string): {
 	};
 }
 
-/** Live running preview shown in the Execution pane while a tool is still executing. */
-export function createRunningWorkbenchToolPreview(
-	name: string,
-	args: unknown,
-	partialResult?: PreviewResult,
-	by?: PreviewAttribution,
-	entryId?: string,
-): ExecutionPreview | undefined {
-	const parameters = isRecordObject(args) ? args : {};
-	if (!PREVIEW_TOOLS.has(name) && !isDelegateDispatch(name, parameters)) return undefined;
-	const text = interfaceText().conversation;
-	const details = isRecordObject(partialResult?.details) ? partialResult.details : {};
-	const path = typeof parameters.path === "string" ? parameters.path : "";
-	const command = extractCommandLine(parameters);
-	const subject = previewSubject(name, parameters, details, path, command);
-	const attribution = by ? attributionText(by) : undefined;
-	const { sourceLines, lineCount } = partialResult?.content?.length
-		? boundPreviewBody(collectTextBody(partialResult.content))
-		: { sourceLines: [], lineCount: 0 };
-	const styled = sourceLines.map((line) => theme.fg("text", line));
-	return createExecutionPreview(
-		{
-			state: "running",
-			name,
-			...(subject ? { subject } : {}),
-			...(attribution ? { by: attribution } : {}),
-			...(styled.length
-				? {
-						outputLabel: text.outputLabel(lineCount),
-						body: styled,
-						numbered: true,
-						summary: text.lineCount(lineCount),
-					}
-				: {}),
-		},
-		entryId,
-	);
-}
-
-/** Text-only effect projection; never expands the canonical action or hydrates routine read payloads. */
+/** Running output is plain text. A completed call can expose a bounded diff, paths or a failure notice. */
 export function createWorkbenchToolPreview(
+	phase: "running" | "finished",
 	name: string,
 	args: unknown,
-	result: PreviewResult,
-	by?: PreviewAttribution,
-	cwd?: string,
-	entryId?: string,
+	result: PreviewResult = { content: [] },
+	{ by, cwd, entryId }: { by?: PreviewAttribution; cwd?: string; entryId?: string } = {},
 ): ExecutionPreview | undefined {
+	const running = phase === "running";
 	const text = interfaceText().conversation;
 	const parameters = isRecordObject(args) ? args : {};
-	const failed = Boolean(result.isError);
-	// A delegation dispatch is a receipt for the Execution pane; its reads and waits are not.
-	const delegateDispatch = isDelegateDispatch(name, parameters);
-	if (!failed && !delegateDispatch && !PREVIEW_TOOLS.has(name)) return undefined;
-	const details = isRecordObject(result.details) ? result.details : {};
+	const failed = !running && Boolean(result.isError);
+	if (!isPreviewTool(name, parameters) && !failed) return undefined;
+	const rawDetails = result.details;
+	const details = isRecordObject(rawDetails) ? rawDetails : {};
 	const path = typeof parameters.path === "string" ? parameters.path : "";
 	const command = extractCommandLine(parameters);
 	let body = "";
 	let diff = false;
-	if (!failed && ["edit", "write"].includes(name) && typeof details.diff === "string") {
+	if (running) {
+		const content = result.content;
+		if (content?.length) body = collectTextBody(content);
+	} else if (!failed && ["edit", "write"].includes(name) && typeof details.diff === "string") {
 		body = details.diff;
 		diff = true;
 	} else if (!failed && name === "write" && typeof parameters.content === "string") {
@@ -459,7 +425,7 @@ export function createWorkbenchToolPreview(
 		diff = true;
 	} else {
 		// A bounced call reads as the owner's sentence, never the JSON record written for the model.
-		const bounced = failed ? toolFailureText(result.details) : undefined;
+		const bounced = failed ? toolFailureText(rawDetails) : undefined;
 		body = bounced ? `${bounced}\n` : collectTextBody(result.content, failed ? harnessRecordText : undefined);
 	}
 	const { bounded, sourceLines, lineCount, truncated } = boundPreviewBody(body);
@@ -473,16 +439,16 @@ export function createWorkbenchToolPreview(
 	}
 	// What the receipt is about: the file for an edit, the command for a shell, so the bar says what ran.
 	const subject = previewSubject(name, parameters, details, path, command);
-	const paths = diff || !cwd || name === "execute" ? undefined : outputPaths(cwd, command);
+	const paths = running || diff || !cwd || name === "execute" ? undefined : outputPaths(cwd, command);
 	const styledLines = diff
 		? renderDiff(bounded, {
 				highlightContent: (content) =>
 					highlightCode(content, getLanguageFromPath(path), { plainColor: "text" }).join("\n"),
 			}).split("\n")
-		: sourceLines.map((line) => styleOutputLine(line, paths));
+		: sourceLines.map((line) => (running ? theme.fg("text", line) : styleOutputLine(line, paths)));
 	const styled = [
 		...(sourceLines.length ? styledLines : []),
-		...(truncated ? [theme.fg("dim", text.fullResultInTranscript)] : []),
+		...(!running && truncated ? [theme.fg("dim", text.fullResultInTranscript)] : []),
 	];
 	const attribution = by ? attributionText(by) : undefined;
 	const summary = failed
@@ -493,7 +459,7 @@ export function createWorkbenchToolPreview(
 	const outputLabel = failed ? text.errorLabel : diff ? text.diffLabel(added, removed) : text.outputLabel(lineCount);
 	return createExecutionPreview(
 		{
-			state: failed ? "failed" : "done",
+			state: running ? "running" : failed ? "failed" : "done",
 			name,
 			...(subject ? { subject } : {}),
 			...(attribution ? { by: attribution } : {}),

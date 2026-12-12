@@ -1,6 +1,5 @@
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses.js";
-import { canReuseProviderInput } from "../history-work.ts";
-import { clampThinkingLevel, getModel } from "../models.ts";
+import { getModel } from "../models.ts";
 import type {
 	CacheRetention,
 	Context,
@@ -12,39 +11,32 @@ import type {
 } from "../types.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
-import { retryProviderRequest } from "../utils/provider-retry.ts";
-import { createOpenAIClient } from "./openai-client.ts";
+import { createOpenAIClient, prepareResponsesRequest } from "./openai-client.ts";
 import { resolveOpenAIResponsesBaseUrl } from "./openai-endpoints.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import {
 	applyOpenAIServiceTierPricing,
-	buildResponsesInstructions,
-	convertResponsesMessages,
-	convertResponsesTools,
-	createOpenAIResponsesToolNameMap,
+	buildResponsesInput,
 	processResponsesStream,
 } from "./openai-responses-shared.ts";
 import {
 	applyProviderPayloadHook,
-	assertProviderTransportAuthorized,
 	beginAssistantResponseStream,
+	buildClampedSimpleOptions,
 	completeAssistantStream,
 	createAssistantMessage,
-	createProviderRetryOptions,
-	createRetryFreeRequestOptions,
 	executeWithAuthRecovery,
 	markProviderTransportPreWire,
 	propagateProviderTransportGuard,
+	requireProviderApiKey,
 	resolveCacheRetention,
 	terminateAssistantStreamWithError,
 	wrapProviderWireFetch,
 } from "./provider-runtime.ts";
-import { buildBaseOptions } from "./simple-options.ts";
 import { resolveXaiBuildModelId } from "./xai-responses-policy.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode", "fugu"]);
-const FUGU_DEFAULT_TIMEOUT_MS = 7_200_000;
-const FUGU_DEFAULT_MAX_RETRIES = 4;
+const FUGU_REQUEST_DEFAULTS = { timeoutMs: 7_200_000, maxRetries: 4 };
 
 function detectSessionAffinityFormat(model: Pick<Model<"openai-responses">, "provider" | "baseUrl">) {
 	return model.provider === "openrouter" || model.baseUrl.includes("openrouter.ai") ? "openrouter" : "openai";
@@ -122,10 +114,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 				options = propagateProviderTransportGuard(options, { ...options, headers: requestHeaders });
 			}
 			// Create OpenAI client
-			let apiKey = options?.apiKey;
-			if (!apiKey) {
-				throw new Error(`No API key for provider: ${model.provider}`);
-			}
+			const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 			const cacheRetention = resolveCacheRetention(options?.cacheRetention);
 			const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
 			const compat = getCompat(model);
@@ -139,41 +128,24 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses", OpenAIRes
 						: undefined,
 					fetch: wrapProviderWireFetch(options),
 				});
-			let client = makeClient(apiKey);
-			const toolNameMap = createOpenAIResponsesToolNameMap(context.tools ?? []);
-			const params = await applyProviderPayloadHook(
-				buildParams(model, context, options),
-				model,
-				options?.onPayload,
-				{
-					message: output,
-					accountScope: options?.providerAccountKey,
-					cacheControlFormat: "openai",
-					supportsLongCacheRetention: compat.supportsLongCacheRetention,
-				},
-			);
-			const requestOptions = createRetryFreeRequestOptions(
-				options,
-				model.provider === "fugu" ? FUGU_DEFAULT_TIMEOUT_MS : undefined,
-			);
-			const retryOptions = createProviderRetryOptions(
-				options,
-				model.provider === "fugu" ? FUGU_DEFAULT_MAX_RETRIES : 0,
-			);
-			const executeCreate = () =>
-				retryProviderRequest(() => {
-					assertProviderTransportAuthorized(options);
-					return client.responses.create(params, requestOptions).withResponse();
-				}, retryOptions);
-
-			const responseData = await executeWithAuthRecovery(model.provider, options, (replacementKey) => {
-				if (replacementKey) {
-					apiKey = replacementKey;
-					client = makeClient(apiKey);
-				}
-				return executeCreate();
+			const client = makeClient(apiKey);
+			const { params: payload, toolNameMap } = buildParams(model, context, options, compat, cacheRetention);
+			const params = await applyProviderPayloadHook(payload, model, options?.onPayload, {
+				message: output,
+				accountScope: options?.providerAccountKey,
+				cacheControlFormat: "openai",
+				supportsLongCacheRetention: compat.supportsLongCacheRetention,
 			});
-			const { data: openaiStream, response } = responseData;
+			const send = prepareResponsesRequest(
+				params,
+				options,
+				model.provider === "fugu" ? FUGU_REQUEST_DEFAULTS : { maxRetries: 0 },
+			);
+			const { data: openaiStream, response } = await executeWithAuthRecovery(
+				model.provider,
+				options,
+				(replacementKey) => send(replacementKey ? makeClient(replacementKey) : client),
+			);
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
 
 			await processResponsesStream(openaiStream, output, stream, model, {
@@ -203,14 +175,7 @@ export const streamSimpleOpenAIResponses: StreamFunction<"openai-responses", Sim
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream => {
-	const apiKey = options?.apiKey;
-	if (!apiKey) {
-		throw new Error(`No API key for provider: ${model.provider}`);
-	}
-
-	const base = buildBaseOptions(model, options, apiKey);
-	const requestedReasoning = options?.reasoning ?? model.defaultThinkingLevel;
-	const clampedReasoning = requestedReasoning ? clampThinkingLevel(model, requestedReasoning) : undefined;
+	const { base, clampedReasoning } = buildClampedSimpleOptions(model, options, model.defaultThinkingLevel);
 	const reasoningEffort = clampedReasoning === "off" ? "none" : clampedReasoning;
 
 	return streamOpenAIResponses(
@@ -223,16 +188,20 @@ export const streamSimpleOpenAIResponses: StreamFunction<"openai-responses", Sim
 	);
 };
 
-function buildParams(model: Model<"openai-responses">, context: Context, options?: OpenAIResponsesOptions) {
-	const toolNameMap = createOpenAIResponsesToolNameMap(context.tools ?? []);
-	const cacheRetention = resolveCacheRetention(options?.cacheRetention);
-	const compat = getCompat(model);
-	const useXaiCliFormat = compat.requestFormat === "xai-cli";
-	const reusable = canReuseProviderInput(context.messages, options?.onPayload);
-	const messages = convertResponsesMessages(model, context, OPENAI_TOOL_CALL_PROVIDERS, {
-		requestFormat: compat.requestFormat,
-		...(reusable ? { reuseAcceptedPrefix: true } : { toolNameMap }),
-	});
+function buildParams(
+	model: Model<"openai-responses">,
+	context: Context,
+	options: OpenAIResponsesOptions | undefined,
+	compat: Required<OpenAIResponsesCompat>,
+	cacheRetention: CacheRetention,
+) {
+	const { prompt, limits, tools, toolNameMap } = buildResponsesInput(
+		model,
+		context,
+		options,
+		OPENAI_TOOL_CALL_PROVIDERS,
+		compat.requestFormat,
+	);
 	// GPT-5.6 and later replace `prompt_cache_retention` with `prompt_cache_options` and bill cache
 	// writes (1.25× input). Implicit mode caches through the latest eligible message; explicit
 	// mode with no breakpoints neither reads nor writes the cache, which is what "none" means for
@@ -240,11 +209,10 @@ function buildParams(model: Model<"openai-responses">, context: Context, options
 	// https://developers.openai.com/api/docs/guides/prompt-caching
 	// GPT-6 follows the GPT-5.6 cache contract (explicit cache mode, retention none turns caching off).
 	const isGpt56 = model.provider === "openai" && (model.id.startsWith("gpt-5.6") || model.id.startsWith("gpt-6"));
+	const safetyIdentifier = options?.metadata?.safety_identifier;
 	const params: ResponseCreateParamsStreaming = {
 		model: model.id,
-		instructions: useXaiCliFormat ? undefined : buildResponsesInstructions(context),
-		input: messages,
-		stream: true,
+		...prompt,
 		prompt_cache_key:
 			cacheRetention === "none"
 				? undefined
@@ -258,31 +226,11 @@ function buildParams(model: Model<"openai-responses">, context: Context, options
 				}
 			: { prompt_cache_retention: getPromptCacheRetention(compat, cacheRetention) }),
 		store: false,
+		...(typeof safetyIdentifier === "string" && safetyIdentifier ? { safety_identifier: safetyIdentifier } : {}),
+		...limits,
+		...(options?.serviceTier !== undefined && model.provider !== "fugu" ? { service_tier: options.serviceTier } : {}),
+		...(tools ? { tools } : {}),
 	};
-	const safetyIdentifier = options?.metadata?.safety_identifier;
-	if (typeof safetyIdentifier === "string" && safetyIdentifier.length > 0) {
-		params.safety_identifier = safetyIdentifier;
-	}
-
-	if (options?.maxTokens) {
-		params.max_output_tokens = options?.maxTokens;
-	}
-
-	if (options?.temperature !== undefined) {
-		params.temperature = options?.temperature;
-	}
-
-	if (options?.serviceTier !== undefined && model.provider !== "fugu") {
-		params.service_tier = options.serviceTier;
-	}
-
-	if (context.tools && context.tools.length > 0) {
-		params.tools = convertResponsesTools(context.tools, {
-			omitStrict: useXaiCliFormat,
-			unionWithoutObjectType: useXaiCliFormat,
-			toolNameMap,
-		});
-	}
 	if (options?.toolChoice !== undefined) {
 		params.tool_choice = options.toolChoice;
 	}
@@ -304,7 +252,7 @@ function buildParams(model: Model<"openai-responses">, context: Context, options
 			params.reasoning = {
 				effort: effort as NonNullable<typeof params.reasoning>["effort"],
 				...(supportsReasoningSummary && !reasoningDisabled && options?.reasoningSummary !== null
-					? { summary: options?.reasoningSummary ?? (useXaiCliFormat ? "concise" : "auto") }
+					? { summary: options?.reasoningSummary ?? (compat.requestFormat === "xai-cli" ? "concise" : "auto") }
 					: {}),
 				...(options?.reasoningMode ? { mode: options.reasoningMode } : {}),
 				...(options?.reasoningContext ? { context: options.reasoningContext } : {}),
@@ -330,5 +278,5 @@ function buildParams(model: Model<"openai-responses">, context: Context, options
 		Object.assign(params, model.samplingParams);
 	}
 
-	return params;
+	return { params, toolNameMap };
 }

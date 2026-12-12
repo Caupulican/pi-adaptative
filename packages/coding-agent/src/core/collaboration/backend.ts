@@ -1,6 +1,13 @@
 /** Provider-neutral collaboration handles. The durable coordinator, not an adapter, owns turns. */
 export type CollaborationAgentStatus = "idle" | "working" | "blocked" | "done" | "unknown";
 
+/** Native names can resolve to a pane. All later observations must retain both parts of its identity. */
+export function samePaneOccupant(
+	actual: Pick<CollaborationPane, "paneId" | "terminalId">,
+	expected: { paneId?: string; terminalId?: string },
+): boolean {
+	return actual.paneId === expected.paneId && actual.terminalId === expected.terminalId;
+}
 export interface CollaborationPane {
 	paneId: string;
 	terminalId: string;

@@ -89,14 +89,11 @@ export const KNOWLEDGE_COMMANDS = {
 		ambiguousProposal: (token: string) => `More than one proposal starts with ${token}; give more characters.`,
 		notTasteProposal: (shortId: string) => `Proposal ${shortId} is not a taste proposal; /taste does not decide it.`,
 		alreadyDecided: (shortId: string, status: string) => `Proposal ${shortId} was already ${status}.`,
-		commandTooLong: (max: number) => `Nothing changed: the command is longer than ${max} characters.`,
-		noConfirmation: "Nothing changed: owner confirmation is unavailable.",
 		acceptTitle: "Accept taste",
 		acceptQuestion: (kind: string, scope: string, text: string) =>
 			`State this ${kind} fact as yours, for ${scope}?\n${text}`,
 		scopeProject: "this project",
 		scopeEveryProject: "every project",
-		notConfirmed: "Nothing changed: the owner did not confirm.",
 		unchanged: (reason: string) => `Nothing changed: ${reason}`,
 		held: (reason: string) => `Nothing changed: ${reason}. The proposal stays pending.`,
 		accepted: (proposalId: string, tasteId: string) =>

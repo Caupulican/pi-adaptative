@@ -3,7 +3,7 @@ import { Value } from "typebox/value";
 import { type CollaborationBackend, CollaborationBackendError } from "./backend.ts";
 import type { CollaborationCommandRunner } from "./command-runner.ts";
 import { HerdrBackend } from "./herdr-backend.ts";
-import { connectHerdrChannel, type HerdrEventChannel } from "./herdr-channel.ts";
+import { connectHerdrChannel, type HerdrEventChannel, isHerdrSocketPath } from "./herdr-channel.ts";
 import { herdrHandle } from "./herdr-codec.ts";
 import { herdrPaneOwnership } from "./herdr-pane-ownership.ts";
 import { createHerdrBackend, type HerdrServerTerminal, probeHerdrSocket } from "./herdr-runtime.ts";
@@ -58,11 +58,9 @@ function herdrCallerClaim(env: NodeJS.ProcessEnv): HerdrCallerContext | undefine
 	const workspaceId = env.HERDR_WORKSPACE_ID?.trim();
 	const tabId = env.HERDR_TAB_ID?.trim();
 	const socketPath = env.HERDR_SOCKET_PATH?.trim();
-	if (!paneId || !workspaceId || !tabId || !socketPath) return undefined;
+	if (!paneId || !workspaceId || !tabId || !isHerdrSocketPath(socketPath)) return undefined;
 	if (!Value.Check(herdrHandle, paneId) || !Value.Check(herdrHandle, workspaceId) || !Value.Check(herdrHandle, tabId))
 		return undefined;
-	if (!isAbsolute(socketPath) && !socketPath.startsWith("\\\\.\\pipe\\")) return undefined;
-	if (socketPath.includes("\0")) return undefined;
 	const binPathRaw = env.HERDR_BIN_PATH?.trim();
 	const binPath =
 		binPathRaw && (isAbsolute(binPathRaw) || binPathRaw.startsWith("\\\\")) && !binPathRaw.includes("\0")

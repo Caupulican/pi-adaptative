@@ -388,6 +388,11 @@ describe("Active-work empirical proactivity", () => {
 
 	it("enforces anti-deadlock, anti-uprising, empirical progress, and yield-before-ownership brakes", async () => {
 		const manager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+		let currentManager = manager;
+		const clearTimeout = vi.fn();
+		const setTimeout = vi.fn(() => Symbol("idle"));
+		const unsubscribe = vi.fn();
+		const subscribeForegroundActivity = vi.fn(() => unsubscribe);
 		let foregroundBusy = false;
 		let runsProactiveReview = true;
 		let pendingOwnerInput = false;
@@ -426,7 +431,7 @@ describe("Active-work empirical proactivity", () => {
 			},
 			isForegroundBusy: () => foregroundBusy,
 			getSessionId: () => manager.getSessionId(),
-			getSessionManager: () => manager,
+			getSessionManager: () => currentManager,
 			getSettingsManager: () => ({
 				getProactivitySettings: () =>
 					resolveProactivitySettings({
@@ -437,7 +442,8 @@ describe("Active-work empirical proactivity", () => {
 					}),
 			}),
 			getGoalStateSnapshot: () => undefined,
-			subscribeForegroundActivity: () => () => {},
+			subscribeForegroundActivity,
+			timers: { now: Date.now, setTimeout, clearTimeout },
 			getInFlightWorkSnapshot: () => snapshot,
 			hasPendingOwnerInput: () => pendingOwnerInput,
 			deliverParentInput,
@@ -450,7 +456,13 @@ describe("Active-work empirical proactivity", () => {
 			backgroundTools: [],
 			hasPendingHandoff: false,
 		};
+		controller.scheduleFromIdle();
+		expect(setTimeout).toHaveBeenCalledWith(expect.any(Function), 8_000);
 		foregroundBusy = true;
+		controller.scheduleFromIdle();
+		expect(clearTimeout).toHaveBeenCalledExactlyOnceWith(setTimeout.mock.results[0]?.value);
+		expect(controller.getLastSkipReason()).toBe("foreground_busy");
+		expect(subscribeForegroundActivity).toHaveBeenCalledTimes(1);
 		expect((await controller.runOnce()).skipReason).toBe("foreground_busy");
 		foregroundBusy = false;
 
@@ -579,6 +591,17 @@ describe("Active-work empirical proactivity", () => {
 		const yieldedOnOwnerInput = await controller.runOnce();
 		expect(yieldedOnOwnerInput).toEqual({ started: false, skipReason: "yielded" });
 		pendingOwnerInput = false;
+
+		deliverParentInput.mockImplementationOnce(async (_input, options) => {
+			currentManager = SessionManager.inMemory(ownerSessionStorageRoots(process.cwd()), process.cwd());
+			options?.beforeOwnership?.();
+			return { entryId: "unreachable", sessionId: manager.getSessionId() };
+		});
+		await expect(controller.runOnce()).resolves.toEqual({ started: false, skipReason: "yielded" });
+		controller.abort();
+		controller.scheduleFromIdle();
+		expect(unsubscribe).toHaveBeenCalledTimes(1);
+		expect(setTimeout).toHaveBeenCalledTimes(1);
 	});
 
 	it("supports ideation notes in proactivity-review NOTE_KINDS, createRaiseNoteTool, and renderNoteMessage", async () => {
@@ -761,7 +784,11 @@ describe("Active-work empirical proactivity", () => {
 		);
 		const appended = manager.appendParentInput(msg);
 		const persisted = manager.getPendingParentInputs("turn").find((p) => p.entryId === appended.entries[0]!.id)!;
+		// Replay already counted toward the session cap, but still yields to a new handoff.
 		expect(controller.shouldSkipPendingTurnInput(persisted)).toBe(false);
+		snapshot = { ...snapshot, hasPendingHandoff: true };
+		expect(controller.shouldSkipPendingTurnInput(persisted)).toBe(true);
+		snapshot = { ...snapshot, hasPendingHandoff: false };
 		proactivityEnabled = false;
 		expect(controller.shouldSkipPendingTurnInput(persisted)).toBe(true);
 		proactivityEnabled = true;
@@ -2861,6 +2888,13 @@ describe("Active-work empirical proactivity", () => {
 					expect(turn2RewriteSync.messages).toBe(turn1RewriteSync.messages);
 					expect(directRewriteWork.oldRowsRead).toBe(0);
 					expect(directRewriteWork.copiedRows).toBeLessThanOrEqual(2);
+					const firstRow = turn2RewriteSync.messages[0];
+					turn2RewriteSync.messages[0] = rewriteBash;
+					const refreshed = directRewriteRuntime.sync(directRewriteHistory, true);
+					expect(refreshed.messages[0]).toBe(firstRow);
+					refreshed.messages[0] = rewriteBash;
+					directRewriteHistory.push(cleanUser);
+					expect(directRewriteRuntime.sync(directRewriteHistory, true).messages[0]).toBe(firstRow);
 				} finally {
 					directRewriteRuntime.close();
 				}

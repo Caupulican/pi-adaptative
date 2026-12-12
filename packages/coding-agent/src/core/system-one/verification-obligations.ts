@@ -1,5 +1,7 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { MAX_SESSION_HEADER_BYTES } from "../../kernel/session/session-manager.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
+import { isNonNegativeSafeInteger, isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 
 export const VERIFICATION_OBLIGATIONS_CUSTOM_TYPE = "pi_semantic_verification_obligations";
 
@@ -39,15 +41,18 @@ export type VerificationDisposition = "rejected" | "repaired";
 export type VerificationResolutionKind = VerificationDisposition | "superseded" | "waived";
 const MAX_RESOLUTION_NOTE_LENGTH = 500;
 
-export type SemanticVerificationObligation = {
-	id: string;
-	reportId?: string;
+export type OpenVerificationObligationInput = {
 	source: string;
 	reason: string;
 	receiverId: string;
 	candidateKind: "repository" | "outcome";
 	candidateId: string;
 	scope: string;
+};
+
+export type SemanticVerificationObligation = OpenVerificationObligationInput & {
+	id: string;
+	reportId?: string;
 	sequence: number;
 	status: "active" | "resolved";
 	resolution?: {
@@ -124,24 +129,19 @@ export interface VerificationReceiptInput {
 	output: unknown;
 }
 
-export type OpenVerificationObligationInput = {
-	source: string;
-	reason: string;
-	receiverId: string;
-	candidateKind: "repository" | "outcome";
-	candidateId: string;
-	scope: string;
-};
+function hasOpenFields(input: Record<string, unknown>): input is OpenVerificationObligationInput {
+	return (
+		isBoundedText(input.source, MAX_SOURCE_LENGTH) &&
+		isBoundedReason(input.reason) &&
+		isVerificationIdentity(input.receiverId) &&
+		(input.candidateKind === "repository" || input.candidateKind === "outcome") &&
+		isBoundedText(input.candidateId, MAX_ID_LENGTH) &&
+		isBoundedText(input.scope, MAX_SCOPE_LENGTH)
+	);
+}
 
 function validateOpenInput(input: OpenVerificationObligationInput): void {
-	if (
-		!isBoundedText(input.source, MAX_SOURCE_LENGTH) ||
-		!isBoundedReason(input.reason) ||
-		!isVerificationIdentity(input.receiverId) ||
-		(input.candidateKind !== "repository" && input.candidateKind !== "outcome") ||
-		!isBoundedText(input.candidateId, MAX_ID_LENGTH) ||
-		!isBoundedText(input.scope, MAX_SCOPE_LENGTH)
-	) {
+	if (!hasOpenFields(input)) {
 		throw new Error(
 			"Semantic verification obligations require bounded source, reason, receiver, candidate and scope.",
 		);
@@ -211,10 +211,6 @@ export type ResolveVerificationInput = PrepareVerificationResolutionInput & {
 
 export type ResolveVerificationResult = { resolved: boolean; reason?: string };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function isBoundedText(value: unknown, maxLength: number, allowEmpty = false): value is string {
 	return (
 		typeof value === "string" &&
@@ -248,10 +244,6 @@ function isBoundedReason(value: unknown): value is string {
 	);
 }
 
-function isSequence(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
 export function normalizeSnapshot(candidate: unknown, branchKey: string): SemanticVerificationSnapshot {
 	if (candidate === undefined) {
 		return {
@@ -265,11 +257,11 @@ export function normalizeSnapshot(candidate: unknown, branchKey: string): Semant
 		};
 	}
 	if (
-		!isRecord(candidate) ||
+		!isRecordObject(candidate) ||
 		candidate.version !== SNAPSHOT_VERSION ||
 		candidate.branchKey !== branchKey ||
-		!isSequence(candidate.sequence) ||
-		!isSequence(candidate.evidenceRevision) ||
+		!isNonNegativeSafeInteger(candidate.sequence) ||
+		!isNonNegativeSafeInteger(candidate.evidenceRevision) ||
 		candidate.evidenceRevision > candidate.sequence ||
 		!Array.isArray(candidate.obligations) ||
 		candidate.obligations.length > MAX_OBLIGATIONS ||
@@ -291,11 +283,10 @@ export function normalizeSnapshot(candidate: unknown, branchKey: string): Semant
 		reportRegistrations.length > MAX_REPORT_REGISTRATIONS ||
 		reportRegistrations.some(
 			(item: unknown) =>
-				!isRecord(item) ||
+				!isRecordObject(item) ||
 				!isBoundedText(item.id, MAX_ID_LENGTH) ||
 				!isVerificationIdentity(item.receiverId) ||
-				typeof item.digest !== "string" ||
-				!/^[0-9a-f]{64}$/u.test(item.digest),
+				!isSha256Hex(item.digest),
 		) ||
 		new Set(reportRegistrations.map((item) => JSON.stringify([item.receiverId, item.id]))).size !==
 			reportRegistrations.length
@@ -337,10 +328,10 @@ export function normalizeSnapshot(candidate: unknown, branchKey: string): Semant
 }
 
 function readJudgedProof(candidate: unknown): VerificationJudgedProof | undefined {
-	if (!isRecord(candidate)) return undefined;
+	if (!isRecordObject(candidate)) return undefined;
 	if (!isBoundedText(candidate.obligationId, MAX_ID_LENGTH)) return undefined;
 	if (candidate.candidateId !== undefined && !isBoundedText(candidate.candidateId, MAX_ID_LENGTH)) return undefined;
-	if (typeof candidate.fingerprint !== "string" || !/^[0-9a-f]{64}$/u.test(candidate.fingerprint)) return undefined;
+	if (!isSha256Hex(candidate.fingerprint)) return undefined;
 	return {
 		obligationId: candidate.obligationId,
 		candidateId: candidate.candidateId,
@@ -349,28 +340,23 @@ function readJudgedProof(candidate: unknown): VerificationJudgedProof | undefine
 }
 
 function readObligation(candidate: unknown): SemanticVerificationObligation | undefined {
-	if (!isRecord(candidate)) return undefined;
-	const { id, reportId, source, reason, receiverId, candidateKind, candidateId, scope, sequence, status, resolution } =
-		candidate;
+	if (!isRecordObject(candidate)) return undefined;
+	const { id, reportId, sequence, status, resolution } = candidate;
 	if (
 		!isBoundedText(id, MAX_ID_LENGTH) ||
 		(reportId !== undefined && !isBoundedText(reportId, MAX_ID_LENGTH)) ||
-		!isBoundedText(source, MAX_SOURCE_LENGTH) ||
-		!isBoundedReason(reason) ||
-		!isVerificationIdentity(receiverId) ||
-		(candidateKind !== "repository" && candidateKind !== "outcome") ||
-		!isBoundedText(candidateId, MAX_ID_LENGTH) ||
-		!isBoundedText(scope, MAX_SCOPE_LENGTH) ||
-		!isSequence(sequence) ||
+		!hasOpenFields(candidate) ||
+		!isNonNegativeSafeInteger(sequence) ||
 		(status !== "active" && status !== "resolved")
 	) {
 		return undefined;
 	}
+	const { source, reason, receiverId, candidateKind, candidateId, scope } = candidate;
 	if (status === "active") {
 		if (resolution !== undefined) return undefined;
 		return { id, reportId, source, reason, receiverId, candidateKind, candidateId, scope, sequence, status };
 	}
-	if (!isRecord(resolution)) return undefined;
+	if (!isRecordObject(resolution)) return undefined;
 	const { disposition, candidateId: resolvedCandidateId, evidenceIds, judgmentId, resolvedAt, note } = resolution;
 	if (
 		(disposition !== "rejected" &&
@@ -412,7 +398,7 @@ function readObligation(candidate: unknown): SemanticVerificationObligation | un
 }
 
 function readReceipt(candidate: unknown): SemanticVerificationReceipt | undefined {
-	if (!isRecord(candidate)) return undefined;
+	if (!isRecordObject(candidate)) return undefined;
 	const {
 		id,
 		callId,
@@ -438,7 +424,7 @@ function readReceipt(candidate: unknown): SemanticVerificationReceipt | undefine
 		!isBoundedText(args, MAX_RECEIPT_ARGUMENTS_LENGTH, true) ||
 		!isBoundedText(output, MAX_RECEIPT_OUTPUT_LENGTH, true) ||
 		typeof truncated !== "boolean" ||
-		!isSequence(sequence) ||
+		!isNonNegativeSafeInteger(sequence) ||
 		!isBoundedText(createdAt, 100)
 	) {
 		return undefined;
@@ -471,15 +457,15 @@ function safeBoundedJson(value: unknown, maxLength: number): { text: string; tru
 }
 
 function compactReceiptOutput(output: unknown): unknown {
-	if (!isRecord(output) || !Array.isArray(output.content)) return output;
+	if (!isRecordObject(output) || !Array.isArray(output.content)) return output;
 	const textParts: string[] = [];
 	for (const block of output.content) {
-		if (isRecord(block) && block.type === "text" && typeof block.text === "string" && block.text.length > 0) {
+		if (isRecordObject(block) && block.type === "text" && typeof block.text === "string" && block.text.length > 0) {
 			textParts.push(block.text);
 		}
 	}
 	const text = textParts.join("\n");
-	const details = isRecord(output.details) ? output.details : undefined;
+	const details = isRecordObject(output.details) ? output.details : undefined;
 	const exitCode = details && typeof details.exitCode === "number" ? details.exitCode : undefined;
 	const isError = output.isError === true;
 	const error = details && typeof details.error === "string" ? details.error : undefined;
@@ -498,7 +484,7 @@ function resolutionProofFingerprint(
 	input: PrepareVerificationResolutionInput,
 	receipts: readonly PreparedVerificationReceipt[],
 ): string {
-	const fingerprint = JSON.stringify({
+	return sha256Json({
 		branchKey,
 		obligation: snapshot.obligations.find((item) => item.id === input.id),
 		receiverId: input.receiverId,
@@ -520,15 +506,13 @@ function resolutionProofFingerprint(
 			}),
 		),
 	});
-	return createHash("sha256").update(fingerprint).digest("hex");
 }
 
 function resolutionToken(branchKey: string, snapshot: SemanticVerificationSnapshot, proofFingerprint: string): string {
-	const fence = JSON.stringify({ branchKey, evidenceRevision: snapshot.evidenceRevision, proofFingerprint });
-	return createHash("sha256").update(fence).digest("hex");
+	return sha256Json({ branchKey, evidenceRevision: snapshot.evidenceRevision, proofFingerprint });
 }
 
-function cloneObligation(obligation: SemanticVerificationObligation): SemanticVerificationObligationView {
+function cloneObligation(obligation: SemanticVerificationObligation): SemanticVerificationObligation {
 	return {
 		...obligation,
 		...(obligation.resolution
@@ -658,12 +642,7 @@ export class SemanticVerificationObligationTracker {
 			...snapshot,
 			sequence: snapshot.sequence + 1,
 			evidenceRevision: snapshot.evidenceRevision + (evidenceChanged ? 1 : 0),
-			obligations: snapshot.obligations.map((item) => ({
-				...item,
-				...(item.resolution
-					? { resolution: { ...item.resolution, evidenceIds: [...item.resolution.evidenceIds] } }
-					: {}),
-			})),
+			obligations: snapshot.obligations.map(cloneObligation),
 			receipts: snapshot.receipts.map((item) => ({ ...item })),
 			judgedTokens: snapshot.judgedTokens.map((item) => ({ ...item })),
 			reportRegistrations: snapshot.reportRegistrations?.map((item) => ({ ...item })),
@@ -724,9 +703,7 @@ export class SemanticVerificationObligationTracker {
 			if (input.receiverId !== receiverId) throw new Error("Verification report contains another receiving lane.");
 		}
 		// Candidate identity deliberately is not part of report identity: retries after a repair must not reopen it.
-		const digest = createHash("sha256")
-			.update(JSON.stringify(inputs.map(({ source, reason }) => [source, reason])))
-			.digest("hex");
+		const digest = sha256Json(inputs.map(({ source, reason }) => [source, reason]));
 		const { branchKey, snapshot } = this.load();
 		const registrations = snapshot.reportRegistrations ?? [];
 		const existing = registrations.find((item) => item.id === reportId && item.receiverId === receiverId);
@@ -827,9 +804,13 @@ export class SemanticVerificationObligationTracker {
 	releaseReport(reportId: string, receiverId: string): void {
 		if (!isBoundedText(reportId, MAX_ID_LENGTH) || !isVerificationIdentity(receiverId))
 			throw new Error("Invalid semantic verification report acknowledgement.");
+		this.removeReports(receiverId, (id) => id === reportId);
+	}
+
+	private removeReports(receiverId: string, remove: (id: string) => boolean): void {
 		const { branchKey, snapshot } = this.load();
 		const registrations = snapshot.reportRegistrations ?? [];
-		const retained = registrations.filter((item) => item.id !== reportId || item.receiverId !== receiverId);
+		const retained = registrations.filter((item) => item.receiverId !== receiverId || !remove(item.id));
 		if (retained.length !== registrations.length)
 			this.save(branchKey, { ...snapshot, reportRegistrations: retained }, false);
 	}
@@ -855,15 +836,12 @@ export class SemanticVerificationObligationTracker {
 		const inconsistentIds = new Set(inconsistentReportIds);
 		if (retainedReportIds.some((id) => inconsistentIds.has(id)))
 			throw new Error("Semantic verification report reconciliation inventories overlap.");
-		const { branchKey, snapshot } = this.load();
-		const registrations = snapshot.reportRegistrations ?? [];
-		const belongsToOwner = (item: { id: string; receiverId: string }) =>
-			item.receiverId === receiverId && item.id.startsWith(prefix);
-		if (registrations.some((item) => belongsToOwner(item) && inconsistentIds.has(item.id)))
-			throw new Error("Semantic verification report registration conflicts with its durable owner inventory.");
-		const retained = registrations.filter((item) => !belongsToOwner(item) || retainedIds.has(item.id));
-		if (retained.length !== registrations.length)
-			this.save(branchKey, { ...snapshot, reportRegistrations: retained }, false);
+		this.removeReports(receiverId, (id) => {
+			if (!id.startsWith(prefix)) return false;
+			if (inconsistentIds.has(id))
+				throw new Error("Semantic verification report registration conflicts with its durable owner inventory.");
+			return !retainedIds.has(id);
+		});
 	}
 
 	active(): readonly SemanticVerificationObligationView[] {

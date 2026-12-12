@@ -158,9 +158,10 @@ export function readBotProfileDisplayName(home: BotHome): string | undefined {
 	return version === 1 && typeof displayName === "string" && displayName.trim() !== "" ? displayName : undefined;
 }
 
-/** The text the profile file holds: the same profile always gives the same text, so a rewrite is detectable by comparison. */
-function profileText(profile: BotProfile): string {
-	return `${JSON.stringify(profile, null, 1)}\n`;
+/** A home's profile and history index only change when their serialized content changes. */
+export function writeBotHomeJsonIfChanged(file: string, value: object): void {
+	const text = `${JSON.stringify(value, null, 1)}\n`;
+	if (!existsSync(file) || readFileSync(file, "utf8") !== text) writeFileAtomicSync(file, text, { mode: 0o600 });
 }
 
 /**
@@ -171,8 +172,6 @@ export function ensureBotHome(agentDir: string, record: PersistentBotRecord): { 
 	const home = botHomeOf(agentDir, record.agentId);
 	mkdirSync(home.sessionsDir, { recursive: true });
 	const profile = botProfileOf(record);
-	const text = profileText(profile);
-	if (!existsSync(home.profileFile) || readFileSync(home.profileFile, "utf8") !== text)
-		writeFileAtomicSync(home.profileFile, text, { mode: 0o600 });
+	writeBotHomeJsonIfChanged(home.profileFile, profile);
 	return { home, profile };
 }

@@ -30,6 +30,7 @@ import { PersistentProcessCoordinator } from "./persistent-process-coordinator.t
 import type { BashOperations } from "./schemas/bash.ts";
 import { tokenizeShellCommand } from "./shell-command-parser.ts";
 import { ShellLanePool } from "./shell-lane-pool.ts";
+import { appendShellBytes, emitShellPrefix } from "./shell-output-decoder.ts";
 import {
 	applyEngineFrame,
 	disposeWindowsShellState,
@@ -352,12 +353,6 @@ class PersistentWindowsShellEngineSession {
 					finish();
 				};
 
-				const emitPending = (upTo: number): void => {
-					if (upTo <= 0) return;
-					onData(pendingOutput.subarray(0, upTo));
-					pendingOutput = pendingOutput.subarray(upTo);
-				};
-
 				const capturedControl = (): string =>
 					controlOverflow
 						? `control frame exceeded ${MAX_CONTROL_FRAME_BYTES} bytes`
@@ -368,7 +363,7 @@ class PersistentWindowsShellEngineSession {
 					failing = true;
 					const failures: unknown[] = [error];
 					try {
-						emitPending(pendingOutput.length);
+						pendingOutput = emitShellPrefix(pendingOutput, onData);
 					} catch (outputError) {
 						failures.push(outputError);
 					}
@@ -435,10 +430,10 @@ class PersistentWindowsShellEngineSession {
 							failAndReset(protocolFailure("Windows shell engine emitted output after its terminal barrier."));
 							return;
 						}
-						pendingOutput = pendingOutput.length === 0 ? data : Buffer.concat([pendingOutput, data]);
+						pendingOutput = appendShellBytes(pendingOutput, data);
 						const barrierIndex = pendingOutput.indexOf(outputBarrier);
 						if (barrierIndex !== -1) {
-							emitPending(barrierIndex);
+							pendingOutput = emitShellPrefix(pendingOutput, onData, barrierIndex);
 							pendingOutput = pendingOutput.subarray(outputBarrier.length);
 							if (pendingOutput.length > 0) {
 								failAndReset(protocolFailure("Windows shell engine emitted bytes after its terminal barrier."));
@@ -448,7 +443,11 @@ class PersistentWindowsShellEngineSession {
 							maybeComplete();
 							return;
 						}
-						emitPending(pendingOutput.length - (outputBarrier.length - 1));
+						pendingOutput = emitShellPrefix(
+							pendingOutput,
+							onData,
+							pendingOutput.length - (outputBarrier.length - 1),
+						);
 					},
 					onStderr: (data) => {
 						if (settled || failing || controlOverflow) return;
@@ -457,7 +456,7 @@ class PersistentWindowsShellEngineSession {
 							failAndReset(protocolFailure("Windows shell engine control frame overflowed."));
 							return;
 						}
-						controlBuffer = controlBuffer.length === 0 ? data : Buffer.concat([controlBuffer, data]);
+						controlBuffer = appendShellBytes(controlBuffer, data);
 						const parsed = parseControlFrame(controlBuffer);
 						if (!parsed) return;
 						if (parsed.kind === "invalid") {
@@ -591,7 +590,7 @@ function acquireWindowsShellEngineSession(
 
 /** Materialize a lane resource only while the pool still owns its acquired lane. */
 function acquireLeasedWindowsShellEngineSession(
-	pool: ShellLanePool<string>,
+	pool: ShellLanePool,
 	laneKey: string,
 	options: WindowsShellEngineOptions,
 ): PersistentWindowsShellEngineSession {
@@ -627,7 +626,7 @@ export function disposeWindowsShellEngineSession(key: string): Promise<void> {
  * keeps its own throwaway coordinator and state, which is what makes it detached.
  */
 interface WindowsShellEngineLanes {
-	pool: ShellLanePool<string>;
+	pool: ShellLanePool;
 	laneOptions: WindowsShellEngineOptions;
 }
 
@@ -640,9 +639,8 @@ function acquireEngineLanes(sessionKey: string, options: WindowsShellEngineOptio
 	const laneOptions: WindowsShellEngineOptions = { ...options, getState: () => resolveState(sessionKey) };
 	const lanes: WindowsShellEngineLanes = {
 		laneOptions,
-		pool: new ShellLanePool<string>({
-			createLane: (index) => `${sessionKey}#lane-${index}`,
-			disposeLane: (laneKey) => disposeWindowsShellEngineSession(laneKey),
+		pool: new ShellLanePool(sessionKey, {
+			disposeLane: disposeWindowsShellEngineSession,
 		}),
 	};
 	engineLanePools.set(sessionKey, lanes);

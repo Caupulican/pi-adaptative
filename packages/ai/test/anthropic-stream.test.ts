@@ -116,6 +116,40 @@ describe("Anthropic wire stream", () => {
 		},
 	);
 
+	it("uses each rebuilt payload once and preserves caller protocol headers", async () => {
+		const sent: unknown[] = [];
+		const onPayload = vi.fn((body: unknown) => ({ ...(body as object), max_tokens: 30 + sent.length }));
+		vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+			const request = new Request(input, init);
+			sent.push([request.headers.get("accept"), (await request.json()).max_tokens]);
+			if (sent.length === 1)
+				return Response.json(
+					{ type: "error", error: { type: "authentication_error", message: "retry" } },
+					{ status: 401 },
+				);
+			return new Response(frame(start) + frame({ type: "message_stop" }), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+		const result = await streamAnthropic(
+			model,
+			{ messages: [] },
+			{
+				apiKey: "fixture-first",
+				headers: { accept: "application/x-fixture" },
+				maxRetries: 0,
+				onPayload,
+				onAuthRejection: async () => "fixture-second",
+			},
+		).result();
+		expect(result.stopReason).toBe("stop");
+		expect(onPayload).toHaveBeenCalledTimes(2);
+		expect(sent).toEqual([
+			["application/x-fixture", 30],
+			["application/x-fixture", 31],
+		]);
+	});
+
 	it("keeps followers reserved after headers and hands off when the body fails before message_start", async () => {
 		const headersSeen = Promise.withResolvers<void>();
 		const encoder = new TextEncoder();
@@ -294,6 +328,26 @@ describe("Anthropic wire stream", () => {
 		expect(deltas).toEqual(["seed", "answer"]);
 		expect(output.content[0]).toEqual({ type: "thinking", thinking: "seed", thinkingSignature: "new" });
 		expect(output.usage.totalTokens).toBe(5);
+	});
+
+	it("flushes the final SSE line with no trailing newline after a split UTF-8 character", async () => {
+		const first = { ...start, message: { ...start.message, id: "å" } };
+		const wire = frame(first) + frame({ type: "message_stop" }).trimEnd();
+		const bytes = new TextEncoder().encode(wire);
+		const split = bytes.indexOf(0xc3) + 1;
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(bytes.subarray(0, split));
+				controller.enqueue(bytes.subarray(split));
+				controller.close();
+			},
+		});
+		vi.stubGlobal(
+			"fetch",
+			vi.fn().mockResolvedValue(new Response(body, { headers: { "content-type": "text/event-stream" } })),
+		);
+		const output = await streamAnthropic(model, { messages: [] }, { apiKey: "local-key" }).result();
+		expect(output).toMatchObject({ stopReason: "stop", responseId: "å" });
 	});
 
 	it.each(["", ":keepalive\n\n", frame(start)])("rejects incomplete streams %j", async (wire) => {

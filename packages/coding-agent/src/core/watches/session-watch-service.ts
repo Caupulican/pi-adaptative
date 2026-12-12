@@ -27,7 +27,6 @@
  */
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { readAgentToolPolicyDeniedError } from "../../kernel/index.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
 import type { CiAttemptTerminalEvent } from "../events/host-event-contract.ts";
 import type { GoalBoundWatch } from "../goals/goal-continuation-controller.ts";
@@ -53,8 +52,7 @@ import {
 	type WorkerWake,
 	workerUnreachableLine,
 } from "../routines/routine-worker-wake.ts";
-import { admitWatchCheck, type WatchCheckAdmitter } from "../routines/watch-check-admission.ts";
-import { watchCheckRefusal } from "../routines/worker-watch-scope.ts";
+import { admitWatchCheck, spendWatchApproval, type WatchCheckAdmitter } from "../routines/watch-check-admission.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { type TurnAuthority, turnAuthorityCovers } from "../turn-origin.ts";
 import { OWNER_STOP_CLOCK, type TimerPort } from "../util/timer-port.ts";
@@ -469,35 +467,16 @@ export class SessionWatchService implements WatchObservationStore {
 			admitted.check?.abandon();
 			throw error;
 		}
-		if (admitted.check) this.spendArming(admitted.check, record);
-		this.followEndTimes();
-		return view(record);
-	}
-
-	/**
-	 * Spends what the armed watch's check admission claimed. A spend that cannot be recorded removes the watch again, so no
-	 * approval stays reusable while a watch it armed runs; when the removal fails too, the watch stays armed and the owner
-	 * is warned.
-	 */
-	private spendArming(check: { consume(): void }, record: SessionWatchRecord): void {
-		try {
-			check.consume();
-		} catch (error) {
-			try {
+		if (admitted.check) {
+			const unrecorded = spendWatchApproval(admitted.check, record.watchId, "session", this.deps, () =>
 				this.deps.ledger.commit(
 					this.deps.ledger.list().filter((entry) => entry.incarnationId !== record.incarnationId),
-				);
-			} catch (undoError) {
-				const undo = undoError instanceof Error ? undoError.message : String(undoError);
-				this.deps.warnOwner(interfaceText().notices.watchArmedApprovalUnrecorded(record.watchId, undo));
-				throw new Error(
-					`Watch "${record.watchId}" is armed, but the use of the owner's approval that admitted its check could not be recorded, and removing it failed (${undo}). The owner was warned; report it, and cancel the watch if it should not run.`,
-				);
-			}
-			const denial = readAgentToolPolicyDeniedError(error);
-			if (denial) throw watchCheckRefusal(record.watchId, { reason: denial.message, correction: denial.correction });
-			throw error;
+				),
+			);
+			if (unrecorded) throw new Error(unrecorded);
 		}
+		this.followEndTimes();
+		return view(record);
 	}
 
 	/**
@@ -728,23 +707,36 @@ export class SessionWatchService implements WatchObservationStore {
 			this.replace({ ...record, result });
 			return outcome;
 		}
-		const fired: SessionWatchRecord = {
+		return this.fire(record, nowMs, result);
+	}
+
+	/** Prepare the terminal transition and its wake together. CI claims publish several in one transaction. */
+	private ended(
+		record: SessionWatchRecord,
+		nowMs: number,
+		status: "fired" | "timed-out",
+		result?: GithubWatchResult,
+	): SessionWatchRecord {
+		return {
 			...record,
-			cursor: { ...record.cursor, fires: record.cursor.fires + 1, spent: true },
-			status: "fired",
+			status,
 			endedAt: nowMs,
-			result,
-			...(owesFailedJobRead(record.condition.type, result) ? { awaitingFailedJob: true as const } : {}),
-		};
-		this.replace({
-			...fired,
-			wakes: withWake(fired, {
-				kind: "fired",
-				deliveryId: sessionWatchDeliveryId(this.deps.sessionId, fired, "fired", nowMs),
+			...(status === "fired"
+				? { cursor: { ...record.cursor, fires: record.cursor.fires + 1, spent: true as const } }
+				: { lastSeen: watchLastSeen(record.cursor) }),
+			...(result && { result }),
+			...(result && owesFailedJobRead(record.condition.type, result) && { awaitingFailedJob: true as const }),
+			wakes: withWake(record, {
+				kind: status,
+				deliveryId: sessionWatchDeliveryId(this.deps.sessionId, record, status, nowMs),
 				at: nowMs,
 				delivered: false,
 			}),
-		});
+		};
+	}
+
+	private fire(record: SessionWatchRecord, nowMs: number, result?: GithubWatchResult): "fired" {
+		this.replace(this.ended(record, nowMs, "fired", result));
 		this.followEndTimes();
 		this.drain();
 		return "fired";
@@ -770,12 +762,13 @@ export class SessionWatchService implements WatchObservationStore {
 			record.result.runId === event.identity.runId &&
 			record.result.runAttempt === event.identity.runAttempt;
 		const records = this.deps.ledger.list();
-		const due = records.filter((record) => onCommit(record) && isLiveSessionWatch(record, nowMs));
-		const held = records.filter(
-			(record) => onCommit(record) && this.awaitsDeadlineRead(record, nowMs) && !ofAttempt(record),
-		);
-		if (due.length + held.length > 0) {
-			const result: GithubWatchResult = boundedGithubWatchResult({
+		let next: SessionWatchRecord[] | undefined;
+		let result: GithubWatchResult | undefined;
+		for (const [index, record] of records.entries()) {
+			if (!onCommit(record)) continue;
+			const fire = isLiveSessionWatch(record, nowMs);
+			if (!fire && (!this.awaitsDeadlineRead(record, nowMs) || ofAttempt(record))) continue;
+			result ??= boundedGithubWatchResult({
 				state: "done",
 				status: "completed",
 				conclusion: event.conclusion,
@@ -784,27 +777,11 @@ export class SessionWatchService implements WatchObservationStore {
 				runAttempt: event.identity.runAttempt,
 				observedAt: nowMs,
 			});
-			const next = new Map<string, SessionWatchRecord>(
-				held.map((record) => [record.watchId, { ...record, result }]),
-			);
-			for (const record of due) {
-				const ended: SessionWatchRecord = {
-					...record,
-					cursor: { ...record.cursor, fires: record.cursor.fires + 1, spent: true },
-					status: "fired",
-					endedAt: nowMs,
-					result,
-					...(event.conclusion === "failure" ? { awaitingFailedJob: true as const } : {}),
-				};
-				const wake: SessionWatchWake = {
-					kind: "fired",
-					deliveryId: sessionWatchDeliveryId(this.deps.sessionId, ended, "fired", nowMs),
-					at: nowMs,
-					delivered: false,
-				};
-				next.set(record.watchId, { ...ended, wakes: withWake(ended, wake) });
-			}
-			this.deps.ledger.commit(records.map((record) => next.get(record.watchId) ?? record));
+			next ??= [...records];
+			next[index] = fire ? this.ended(record, nowMs, "fired", result) : { ...record, result };
+		}
+		if (next) {
+			this.deps.ledger.commit(next);
 			this.followEndTimes();
 			this.drain();
 		}
@@ -824,25 +801,14 @@ export class SessionWatchService implements WatchObservationStore {
 		watchId: string;
 		incarnationId: string;
 		sha: string;
-		runId: number;
-		runAttempt: number;
+		runId: number | undefined;
+		runAttempt: number | undefined;
 	}[] {
 		return this.deps.ledger.list().flatMap((record) => {
-			const { condition, result } = record;
-			return record.awaitingFailedJob &&
-				condition.type === "ci" &&
-				result?.runId !== undefined &&
-				result.runAttempt !== undefined
-				? [
-						{
-							watchId: record.watchId,
-							incarnationId: record.incarnationId,
-							sha: condition.sha,
-							runId: result.runId,
-							runAttempt: result.runAttempt,
-						},
-					]
-				: [];
+			const { condition, result, watchId, incarnationId } = record;
+			if (!record.awaitingFailedJob || condition.type !== "ci" || !result) return [];
+			// An incomplete replay identity cannot match a host attempt. The poller settles it as unavailable.
+			return [{ watchId, incarnationId, sha: condition.sha, runId: result.runId, runAttempt: result.runAttempt }];
 		});
 	}
 
@@ -881,25 +847,7 @@ export class SessionWatchService implements WatchObservationStore {
 			this.replace({ ...record, cursor: decision.cursor });
 			return "recorded";
 		}
-		const fired: SessionWatchRecord = {
-			...record,
-			cursor: { ...decision.cursor, fires: record.cursor.fires + 1, spent: true },
-			status: "fired",
-			endedAt: input.nowMs,
-			event: input.event,
-		};
-		this.replace({
-			...fired,
-			wakes: withWake(fired, {
-				kind: "fired",
-				deliveryId: sessionWatchDeliveryId(this.deps.sessionId, fired, "fired", input.nowMs),
-				at: input.nowMs,
-				delivered: false,
-			}),
-		});
-		this.followEndTimes();
-		this.drain();
-		return "fired";
+		return this.fire({ ...record, cursor: decision.cursor, event: input.event }, input.nowMs);
 	}
 
 	/** A failing streak the monitor reported: one more wake for the armer, keyed by when it was reported. */
@@ -983,23 +931,7 @@ export class SessionWatchService implements WatchObservationStore {
 			(record) => record.status === "live" && nowMs >= record.expiresAt && !this.awaitsDeadlineRead(record, nowMs),
 		);
 		if (due.length > 0) {
-			const ended = new Map(
-				due.map((record) => {
-					const timedOut: SessionWatchRecord = {
-						...record,
-						status: "timed-out",
-						endedAt: nowMs,
-						lastSeen: watchLastSeen(record.cursor),
-					};
-					const wake: SessionWatchWake = {
-						kind: "timed-out",
-						deliveryId: sessionWatchDeliveryId(this.deps.sessionId, timedOut, "timed-out", nowMs),
-						at: nowMs,
-						delivered: false,
-					};
-					return [record.watchId, { ...timedOut, wakes: withWake(timedOut, wake) }] as const;
-				}),
-			);
+			const ended = new Map(due.map((record) => [record.watchId, this.ended(record, nowMs, "timed-out")]));
 			try {
 				this.deps.ledger.commit(this.deps.ledger.list().map((record) => ended.get(record.watchId) ?? record));
 			} catch (error) {

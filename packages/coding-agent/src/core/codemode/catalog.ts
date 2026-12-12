@@ -292,17 +292,16 @@ function buildCodeModeToolBindings(tools: readonly CodeModeSourceTool[]): CodeMo
 		}
 	}
 
-	const safeNamespaceCounts = new Map<string, number>();
-	for (const ns of rawNamespaces) {
-		const safeNs = toSafeIdentifier(ns);
-		if (safeNs) safeNamespaceCounts.set(safeNs, (safeNamespaceCounts.get(safeNs) ?? 0) + 1);
-	}
-
-	const safeFlatCounts = new Map<string, number>();
-	for (const tool of uniqueTools) {
-		const safeFlat = toSafeIdentifier(tool.name);
-		if (safeFlat) safeFlatCounts.set(safeFlat, (safeFlatCounts.get(safeFlat) ?? 0) + 1);
-	}
+	const countSafeNames = (names: ReadonlySet<string>) => {
+		const counts = new Map<string, number>();
+		for (const name of names) {
+			const safe = toSafeIdentifier(name);
+			if (safe) counts.set(safe, (counts.get(safe) ?? 0) + 1);
+		}
+		return counts;
+	};
+	const safeNamespaceCounts = countSafeNames(rawNamespaces);
+	const safeFlatCounts = countSafeNames(rawTopLevelNames);
 
 	return uniqueTools.map((tool) => {
 		const { namespace, member } = splitNamespace(tool.name);

@@ -4,7 +4,7 @@
  * armed it under a turn not a third party's), the English sentence its armer reads, the details every reader of a
  * session's transcript already reads as a routine watch's wake, and the id each wake is delivered under.
  */
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { englishText } from "../language/interface-text.ts";
 import {
 	type WatchWakePlan,
@@ -100,7 +100,5 @@ export function sessionWatchDeliveryId(
 	kind: SessionWatchWakeKind,
 	at: number,
 ): string {
-	return `watch:${createHash("sha256")
-		.update(JSON.stringify([sessionId, record.watchId, record.incarnationId, kind, kind === "failing" ? at : 0]))
-		.digest("hex")}`;
+	return `watch:${sha256Json([sessionId, record.watchId, record.incarnationId, kind, kind === "failing" ? at : 0])}`;
 }

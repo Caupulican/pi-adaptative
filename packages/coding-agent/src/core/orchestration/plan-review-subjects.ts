@@ -13,7 +13,6 @@ import {
 	type PlanRuntimeState,
 } from "../plan/plan-graph.ts";
 import { planNodeOfTask } from "../plan/plan-reducer.ts";
-import { selectedTaskAttempt } from "./attempt-ordering.ts";
 import type { TaskRuntimeProjection } from "./task-runtime-state.ts";
 import { currentTaskOf } from "./task-successor.ts";
 
@@ -44,28 +43,48 @@ export function planReviewSubjects(
 	plan: PlanRuntimeState,
 	record: PlanRecord,
 	node: PlanNodeSpec,
-): readonly ReviewSubject[] {
-	const found = new Map<string, ReviewSubject>();
-	const visit = (nodeId: string): void => {
+): { readonly subjects: readonly ReviewSubject[]; readonly directory?: string } {
+	const found: ReviewSubject[] = [];
+	const visited = new Set<string>();
+	let includesMerge = false;
+	const visit = (nodeId: string): boolean => {
+		if (visited.has(nodeId)) return true;
+		visited.add(nodeId);
 		const spec = record.nodes.find((candidate) => candidate.id === nodeId);
 		const runtime = plan.nodes[nodeId];
-		if (!spec || !runtime) return;
+		if (!spec || !runtime || runtime.held) return false;
 		if (!isCodeSettledJoin(spec.kind)) {
-			if (!runtime.release || found.has(nodeId)) return;
+			if (!runtime.release) return false;
 			const taskId = currentTaskOf(projection, runtime.release.taskId);
-			const attempt = selectedTaskAttempt(projection, taskId);
-			if (attempt) found.set(nodeId, { nodeId, taskId, attemptId: attempt.attemptId });
-			return;
+			const task = projection.tasks[taskId];
+			if (!task || (task.outcome && isOutcomeFromNewerBuild(task.outcome))) return false;
+			// The producing attempt owns the files, model and checkout. A record without provenance is
+			// unambiguous only for a single attempt. Never substitute an older retained attempt on replay.
+			const attemptId =
+				task.outcome?.attempts.at(-1)?.attemptId ?? (task.attemptIds.length === 1 ? task.attemptIds[0] : undefined);
+			if (!attemptId || projection.attempts[attemptId]?.taskId !== taskId) return false;
+			found.push({ nodeId, taskId, attemptId });
+			return true;
 		}
 		const counted = new Set(planStepSettledOutcome(projection, runtime)?.children ?? []);
+		if (counted.size === 0) return false;
+		if (spec.kind === "merge") includesMerge = true;
 		for (const member of spec.join?.members ?? []) {
 			const memberOutcome = planStepSettledOutcome(projection, plan.nodes[member]);
-			if (memberOutcome && counted.has(memberOutcome.outcomeId)) visit(member);
+			if (memberOutcome && counted.delete(memberOutcome.outcomeId) && !visit(member)) return false;
 		}
+		return counted.size === 0;
 	};
-	for (const member of node.join?.members ?? []) visit(member);
+	// Missing or replaced history must hold the review, never narrow its brief to just the surviving subjects.
+	if (!node.join?.members.every(visit)) return { subjects: [] };
 	const order = new Map(record.nodes.map((candidate, index) => [candidate.id, index]));
-	return [...found.values()].sort((left, right) => (order.get(left.nodeId) ?? 0) - (order.get(right.nodeId) ?? 0));
+	const subjects = found.sort((left, right) => (order.get(left.nodeId) ?? 0) - (order.get(right.nodeId) ?? 0));
+	// A merge lands into the shared checkout. Its first member's lane can still lack all later changes.
+	const anchor = subjects[0];
+	const directory = includesMerge
+		? "."
+		: anchor && projection.attempts[anchor.attemptId]?.dispatch.executionContract?.worker.authority.cwd;
+	return { subjects, directory };
 }
 
 /**
@@ -82,6 +101,6 @@ export function planReviewAnchorOfTask(
 	if (!plan || isPlanFromNewerBuild(plan.record)) return undefined;
 	const node = plan.record.nodes.find((candidate) => candidate.id === located.nodeId);
 	if (node?.kind !== "verify") return undefined;
-	const [anchor] = planReviewSubjects(projection, plan, plan.record, node);
+	const [anchor] = planReviewSubjects(projection, plan, plan.record, node).subjects;
 	return anchor ? { taskId: anchor.taskId, attemptId: anchor.attemptId } : undefined;
 }

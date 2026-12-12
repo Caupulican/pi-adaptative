@@ -128,11 +128,7 @@ export class RemoteHub {
 		this.recordsWatcher = undefined;
 		for (const socket of this.handshakes) socket.destroy();
 		this.handshakes.clear();
-		for (const [machineId, entry] of this.live) {
-			entry.socket.destroy();
-			this.live.delete(machineId);
-			this.peers?.down(machineId);
-		}
+		for (const machineId of this.live.keys()) this.replacePeer(machineId);
 		const server = this.server;
 		this.server = undefined;
 		if (server) {
@@ -217,13 +213,16 @@ export class RemoteHub {
 
 	private watchRecords(): void {
 		try {
-			this.recordsWatcher = watchPath(join(this.agentDir, "remote"), { persistent: false }, (_event, filename) => {
-				if (filename !== null && filename.toString() !== "machines.json") return;
+			const watcher = watchPath(join(this.agentDir, "remote"), { persistent: false }, (_event, filename) => {
+				if (this.recordsWatcher !== watcher || (filename !== null && filename.toString() !== "machines.json"))
+					return;
 				this.cutUnadmitted();
 			});
-			this.recordsWatcher.on("error", () => {
-				this.recordsWatcher?.close();
+			this.recordsWatcher = watcher;
+			watcher.on("error", () => {
+				if (this.recordsWatcher !== watcher) return;
 				this.recordsWatcher = undefined;
+				watcher.close();
 			});
 		} catch (error) {
 			harnessLog.warn(
@@ -404,16 +403,23 @@ export class RemoteHub {
 		};
 	}
 
+	/** Revoke the old socket before destroying it. Its close must not report a replacement as gone. */
+	private replacePeer(machineId: string, next?: Live): void {
+		const previous = this.live.get(machineId);
+		if (next) this.live.set(machineId, next);
+		else this.live.delete(machineId);
+		if (!previous) return;
+		previous.socket.destroy();
+		this.peers?.down(machineId);
+	}
+
 	private admit(entry: Live): void {
 		harnessLog.info("link", "a machine joined this hub", {
 			machine: entry.name,
 			depth: entry.depth,
 			sealed: entry.framing.isSealed,
 		});
-		const previous = this.live.get(entry.machineId);
-		this.live.set(entry.machineId, entry);
-		previous?.socket.destroy();
-		if (previous) this.peers?.down(entry.machineId);
+		this.replacePeer(entry.machineId, entry);
 		this.report();
 		this.events.presence(entry.name, true);
 		const { machineId, socket } = entry;

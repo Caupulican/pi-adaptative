@@ -13,11 +13,11 @@ export type FanoutKind = (typeof FANOUT_KINDS)[number];
 export const MAX_FANOUT_PARTITION_SLICES = 24;
 export const MAX_FANOUT_RACE_CANDIDATES = 8;
 export const MAX_FANOUT_MEMBER_ID_CHARS = 24;
-export const FANOUT_MEMBER_ID_PATTERN = "^[A-Za-z0-9][A-Za-z0-9_.-]*$";
+export const FANOUT_MEMBER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+export const FANOUT_GROUP_ID_PATTERN = /^fo-[0-9a-f]{8}$/;
 
-const MEMBER_ID = new RegExp(FANOUT_MEMBER_ID_PATTERN);
 const HEADER =
-	/^\[fan-out (fo-[0-9a-f]{8}) \| (partition|race) \| (?:slice|candidate) ([A-Za-z0-9][A-Za-z0-9_.-]*) \| declared: ([A-Za-z0-9_.,-]+)\]\n/;
+	/^\[fan-out ([^ |\n]{11}) \| (partition|race) \| (?:slice|candidate) ([^ |\n]+) \| declared: ([A-Za-z0-9_.,-]+)\]\n/;
 
 export interface FanoutMembership {
 	groupId: string;
@@ -28,7 +28,7 @@ export interface FanoutMembership {
 }
 
 export function isFanoutMemberId(value: string): boolean {
-	return value.length > 0 && value.length <= MAX_FANOUT_MEMBER_ID_CHARS && MEMBER_ID.test(value);
+	return value.length <= MAX_FANOUT_MEMBER_ID_CHARS && FANOUT_MEMBER_ID_PATTERN.test(value);
 }
 
 export function formatFanoutHeader(membership: FanoutMembership): string {
@@ -50,6 +50,7 @@ export function parseFanoutHeader(instructions: string): { membership: FanoutMem
 	];
 	const declared = declaredText.split(",");
 	if (
+		!FANOUT_GROUP_ID_PATTERN.test(groupId) ||
 		declared.length < 2 ||
 		declared.length > MAX_FANOUT_PARTITION_SLICES ||
 		!declared.every(isFanoutMemberId) ||

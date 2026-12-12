@@ -14,6 +14,7 @@
 import * as crypto from "node:crypto";
 import type { Readable } from "node:stream";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import { headlessCommandActions } from "../../core/extension-binding-controller.ts";
 import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -31,8 +32,11 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
+import { strictCanonicalDigest } from "../../core/steering/canonical.ts";
 import { describeCause, neutralizeControls, type TerminalWarnings } from "../../core/terminal-warnings.ts";
-import { strictCanonicalJson } from "../../kernel/utils/strict-canonical-json.ts";
+import { runSettlesWithin } from "../../kernel/timer-port.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { isRecordObject } from "../../kernel/utils/value-guards.ts";
 import { type Theme, theme } from "../../presentation/theme-model.ts";
 import { projectSessionEventForJson } from "../json-event-projection.ts";
 import { registerTerminationSignalHandlers, type TerminationSignalHandler } from "../termination-signals.ts";
@@ -480,29 +484,7 @@ export async function runRpcMode(
 		await session.bindExtensions({
 			uiContext: createExtensionUIContext(),
 			mode: "rpc",
-			commandContextActions: {
-				waitForIdle: () => session.agent.waitForIdle(),
-				newSession: async (options) => runtimeHost.newSession(options),
-				fork: async (entryId, forkOptions) => {
-					const result = await runtimeHost.fork(entryId, forkOptions);
-					return { cancelled: result.cancelled };
-				},
-				navigateTree: async (targetId, options) => {
-					const result = await session.navigateTree(targetId, {
-						summarize: options?.summarize,
-						customInstructions: options?.customInstructions,
-						replaceInstructions: options?.replaceInstructions,
-						label: options?.label,
-					});
-					return { cancelled: result.cancelled };
-				},
-				switchSession: async (sessionPath, options) => {
-					return runtimeHost.switchSession(sessionPath, options);
-				},
-				reload: async () => {
-					await session.reload();
-				},
-			},
+			commandContextActions: headlessCommandActions(runtimeHost, () => session),
 			shutdownHandler: () => {
 				shutdownRequested = true;
 			},
@@ -584,7 +566,7 @@ export async function runRpcMode(
 				void promptRun
 					.then(
 						() => respond(error(id, "prompt", "The prompt was not accepted.")),
-						(e: unknown) => respond(error(id, "prompt", e instanceof Error ? e.message : String(e))),
+						(e: unknown) => respond(error(id, "prompt", causeHeadline(e))),
 					)
 					.finally(() => {
 						activePromptRuns.delete(promptRun);
@@ -920,10 +902,7 @@ export async function runRpcMode(
 	): Promise<RpcResponse | undefined> => {
 		const { id, ...payload } = command;
 		if (id === undefined) return dispatch();
-		const key = crypto
-			.createHash("sha256")
-			.update(strictCanonicalJson([sessionGeneration, id, payload]))
-			.digest("hex");
+		const key = strictCanonicalDigest([sessionGeneration, id, payload]);
 		const existing = commandReceipts.get(key);
 		if (existing) {
 			commandReceipts.delete(key);
@@ -1033,22 +1012,9 @@ export async function runRpcMode(
 			io.stdin.pause();
 			// A client that stopped reading must not hold a SIGTERM exit forever, but the closing warnings the dispose queued still get
 			// a short window to reach it; a normal shutdown waits for the flush to finish.
-			if (outputFailed) {
-				// The output stream is dead: there is nothing to flush to, and the closing warnings go to stderr at the release below.
-			} else if (signal === "SIGTERM") {
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				try {
-					await Promise.race([
-						io.flushStdout(),
-						new Promise<void>((resolve) => {
-							timer = setTimeout(resolve, SIGTERM_FLUSH_MS);
-						}),
-					]);
-				} finally {
-					clearTimeout(timer);
-				}
-			} else {
-				await io.flushStdout();
+			if (!outputFailed) {
+				const flush = io.flushStdout();
+				if (signal !== "SIGTERM" || (await runSettlesWithin(flush, SIGTERM_FLUSH_MS))) await flush;
 			}
 		} catch (flushError: unknown) {
 			failures.push(flushError);
@@ -1074,89 +1040,55 @@ export async function runRpcMode(
 		await shutdown();
 	}
 
+	const outputResponse = (response: RpcResponse) => {
+		output(response);
+		return io.waitForStdoutBackpressure();
+	};
+
+	const outputError = (id: string | undefined, command: string, message: string) =>
+		outputResponse(error(id, command, message));
+
 	const handleInputLine = async (line: string) => {
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(line);
 		} catch (parseError: unknown) {
-			output(
-				error(
-					undefined,
-					"parse",
-					`Failed to parse command: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
-				),
-			);
-			await io.waitForStdoutBackpressure();
-			return;
+			return outputError(undefined, "parse", `Failed to parse command: ${causeHeadline(parseError)}`);
 		}
 
-		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-			output(error(undefined, "invalid_command", "Invalid command: expected an object with a string type."));
-			await io.waitForStdoutBackpressure();
-			return;
+		if (!isRecordObject(parsed) || typeof parsed.type !== "string") {
+			return outputError(undefined, "invalid_command", "Invalid command: expected an object with a string type.");
 		}
-		const parsedRecord = parsed as Record<string, unknown>;
-		if (typeof parsedRecord.type !== "string") {
-			output(error(undefined, "invalid_command", "Invalid command: expected an object with a string type."));
-			await io.waitForStdoutBackpressure();
-			return;
-		}
-		if (parsedRecord.id !== undefined && typeof parsedRecord.id !== "string") {
-			output(error(undefined, "invalid_command", "Invalid command: id must be a string when provided."));
-			await io.waitForStdoutBackpressure();
-			return;
+		if (parsed.id !== undefined && typeof parsed.id !== "string") {
+			return outputError(undefined, "invalid_command", "Invalid command: id must be a string when provided.");
 		}
 
 		// Handle extension UI responses
-		if (parsedRecord.type === "extension_ui_response") {
-			const response = decodeRpcExtensionUIResponse(parsedRecord);
+		if (parsed.type === "extension_ui_response") {
+			const response = decodeRpcExtensionUIResponse(parsed);
 			if (!response) {
-				output(
-					error(
-						typeof parsedRecord.id === "string" ? parsedRecord.id : undefined,
-						"extension_ui_response",
-						"Invalid extension UI response.",
-					),
-				);
-				await io.waitForStdoutBackpressure();
-				return;
+				return outputError(parsed.id, "extension_ui_response", "Invalid extension UI response.");
 			}
 			const pending = pendingExtensionRequests.get(response.id);
 			if (!pending) {
-				output(error(response.id, "extension_ui_response", "Unknown or expired extension UI request id."));
-				await io.waitForStdoutBackpressure();
-				return;
+				return outputError(response.id, "extension_ui_response", "Unknown or expired extension UI request id.");
 			}
 			pending.resolve(response);
 			return;
 		}
 
-		const command = decodeRpcCommand(parsedRecord);
+		const command = decodeRpcCommand(parsed);
 		if (!command) {
-			output(
-				error(
-					typeof parsedRecord.id === "string" ? parsedRecord.id : undefined,
-					parsedRecord.type,
-					`Invalid ${parsedRecord.type} command payload.`,
-				),
-			);
-			await io.waitForStdoutBackpressure();
-			return;
+			return outputError(parsed.id, parsed.type, `Invalid ${parsed.type} command payload.`);
 		}
 		const commandId = command.id;
 		const commandType = command.type;
 		try {
 			const response = await dispatchCommand(command);
-			if (response) {
-				output(response);
-				await io.waitForStdoutBackpressure();
-			}
+			if (response) await outputResponse(response);
 			await checkShutdownRequested();
 		} catch (commandError: unknown) {
-			output(
-				error(commandId, commandType, commandError instanceof Error ? commandError.message : String(commandError)),
-			);
-			await io.waitForStdoutBackpressure();
+			return outputError(commandId, commandType, causeHeadline(commandError));
 		}
 	};
 

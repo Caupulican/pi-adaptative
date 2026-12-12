@@ -1,10 +1,17 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { constants, existsSync, rmSync } from "node:fs";
 import { access, copyFile, lstat, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { sha256FileHandle } from "../../kernel/storage/bounded-file.ts";
 import { assertExecutionAbsolutePath, executionPathApi, type PathInputOptions } from "../../kernel/utils/paths.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { createProcessScratchDirectory } from "../process-scratch.ts";
-import { isMissingPathError } from "../util/filesystem-errors.ts";
+import { isMissingPathError, pathErrorCode } from "../util/filesystem-errors.ts";
+import {
+	type FileFailureRecoveryAuthority,
+	fileMutationRecovery,
+	selectFileFailureRecoveryAuthority,
+} from "./file-failure-recovery.ts";
 import {
 	disposeMutationLockScope,
 	type FileMutationQueueBackend,
@@ -19,7 +26,6 @@ const DEFAULT_CONTENT_REFERENCE_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_MUTATION_PAYLOAD_LIMIT = 8;
 const DEFAULT_MUTATION_PAYLOAD_BYTE_LIMIT = 16 * 1024 * 1024;
 const DEFAULT_MUTATION_PAYLOAD_TTL_MS = 10 * 60 * 1000;
-const HASH_BUFFER_BYTES = 64 * 1024;
 const CONTENT_REFERENCE_PREFIX = "file-content:";
 const MUTATION_PAYLOAD_REFERENCE_PREFIX = "file-mutation:";
 const LOCAL_MUTATION_PAYLOAD_DIRECTORY_PREFIX = "pi-file-mutation-payloads-";
@@ -41,6 +47,29 @@ class MutationPayloadCapacityError extends Error {
 }
 
 export type FileMutationKind = "write" | "edit";
+
+/** Check between awaits. Rejecting from an abort listener could free the queue while a write is in flight. */
+export function assertMutationActive(signal?: AbortSignal): void {
+	if (signal?.aborted) throw new Error("Operation aborted");
+}
+
+export interface FileMutationToolOptions<Operations> {
+	operations?: Operations;
+	/** Shared backend identity for exact cross-tool recovery with custom operations. */
+	failureRecoveryAuthority?: FileFailureRecoveryAuthority;
+	/** Session-owned harness preflight and exact-content-reference authority. */
+	intentController?: FileMutationIntentController;
+}
+
+export function bindFileMutation(kind: FileMutationKind, cwd: string, options?: FileMutationToolOptions<unknown>) {
+	const custom = options?.operations !== undefined;
+	if (custom && !options.intentController)
+		throw new Error(`Custom ${kind} operations require a matching file mutation intent controller.`);
+	const intentController = options?.intentController ?? new FileMutationIntentController();
+	intentController.assertOperationsDialect(custom);
+	const backend = selectFileFailureRecoveryAuthority(custom, options?.failureRecoveryAuthority);
+	return { intentController, failureRecovery: fileMutationRecovery(kind, cwd, intentController, backend) };
+}
 
 /**
  * The file a `path`-shaped tool call will mutate, as the model spelled it.
@@ -169,12 +198,6 @@ export interface FileMutationIntentControllerOptions {
 	mutationAnnouncer?: string;
 }
 
-function errorCode(error: unknown): string | undefined {
-	return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
-		? error.code
-		: undefined;
-}
-
 function positiveBound(value: number | undefined, fallback: number, label: string): number {
 	const resolvedValue = value ?? fallback;
 	if (!Number.isSafeInteger(resolvedValue) || resolvedValue < 1) {
@@ -243,18 +266,8 @@ async function inspectLocalPath(path: string, followSymlinks: boolean): Promise<
 
 async function hashLocalFile(path: string, signal?: AbortSignal): Promise<string> {
 	const handle = await open(path, "r");
-	const hash = createHash("sha256");
-	const buffer = Buffer.allocUnsafe(HASH_BUFFER_BYTES);
 	try {
-		let position = 0;
-		while (true) {
-			if (signal?.aborted) throw new Error("Operation aborted");
-			const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
-			if (bytesRead === 0) break;
-			hash.update(buffer.subarray(0, bytesRead));
-			position += bytesRead;
-		}
-		return hash.digest("hex");
+		return (await sha256FileHandle(handle, () => assertMutationActive(signal))).sha256;
 	} finally {
 		await handle.close();
 	}
@@ -465,19 +478,18 @@ export class FileMutationIntentController {
 		displayPath: string = path,
 	): Promise<FileMutationLease> {
 		this.pruneExpired();
-		if (signal?.aborted) throw new Error("Operation aborted");
+		assertMutationActive(signal);
 		const flavor = this.pathOptions.flavor ?? (process.platform === "win32" ? "win32" : "posix");
 		const absolutePath = this.pathOptions.flavor === undefined ? resolve(path) : path;
 		assertExecutionAbsolutePath(absolutePath, flavor);
 		let identity: FilePathIdentity | undefined;
+		const existing = await this.operations.inspect(absolutePath, kind !== "write");
 		if (kind === "write") {
-			const existing = await this.operations.inspect(absolutePath, false);
 			if (existing) {
 				throw new FileMutationPreflightError("write_collision", `Write collision: ${displayPath} already exists.`);
 			}
 			await this.assertCreatableParent(absolutePath);
 		} else {
-			const existing = await this.operations.inspect(absolutePath, true);
 			if (!existing) {
 				throw new FileMutationPreflightError(
 					"edit_missing",
@@ -493,23 +505,18 @@ export class FileMutationIntentController {
 			try {
 				await this.operations.access(absolutePath, constants.R_OK | constants.W_OK);
 			} catch (error) {
-				const code = errorCode(error);
+				const code = pathErrorCode(error);
 				throw new Error(`Could not edit file: ${displayPath}. ${code ? `Error code: ${code}` : String(error)}.`);
 			}
 			identity = existing.identity;
 		}
-		if (signal?.aborted) throw new Error("Operation aborted");
+		assertMutationActive(signal);
 
-		return {
-			kind,
-			path: absolutePath,
-			displayPath,
-			...(identity ? { identity } : {}),
-		};
+		return { kind, path: absolutePath, displayPath, ...(identity ? { identity } : {}) };
 	}
 
 	async assertCurrent(lease: FileMutationLease, signal?: AbortSignal): Promise<void> {
-		if (signal?.aborted) throw new Error("Operation aborted");
+		assertMutationActive(signal);
 		if (lease.kind === "write") {
 			if (await this.operations.inspect(lease.path, false)) {
 				throw new FileMutationPreflightError(
@@ -530,7 +537,7 @@ export class FileMutationIntentController {
 		try {
 			await this.operations.access(lease.path, constants.R_OK | constants.W_OK);
 		} catch (error) {
-			const code = errorCode(error);
+			const code = pathErrorCode(error);
 			throw new Error(`Could not edit file: ${lease.displayPath}. ${code ? `Error code: ${code}` : String(error)}.`);
 		}
 	}
@@ -563,7 +570,7 @@ export class FileMutationIntentController {
 		opened: OpenEditFileInspection,
 		signal?: AbortSignal,
 	): Promise<void> {
-		if (signal?.aborted) throw new Error("Operation aborted");
+		assertMutationActive(signal);
 		if (lease.kind !== "edit") {
 			throw new Error(`Could not verify open edit resource for ${lease.displayPath}: lease is not an edit.`);
 		}
@@ -583,7 +590,7 @@ export class FileMutationIntentController {
 	 * pathname identity alone is not a mutation lease.
 	 */
 	async refreshIdentity(lease: FileMutationLease, signal?: AbortSignal): Promise<void> {
-		if (signal?.aborted) throw new Error("Operation aborted");
+		assertMutationActive(signal);
 		if (lease.kind !== "edit") {
 			throw new Error(`Could not refresh file identity for ${lease.displayPath}: only edit leases track one.`);
 		}
@@ -595,14 +602,14 @@ export class FileMutationIntentController {
 	}
 
 	rememberContent(sourcePath: string, content: string | Buffer): FileContentReference {
-		const digest = createHash("sha256").update(content).digest("hex");
+		const digest = sha256Hex(content);
 		return this.rememberContentDigest(sourcePath, digest, Buffer.byteLength(content, "utf8"));
 	}
 
 	/** True when this session's own earlier mutation produced exactly this content at this path. */
 	hasProducedContent(sourcePath: string, content: string | Buffer): boolean {
 		this.pruneExpired();
-		const digest = createHash("sha256").update(content).digest("hex");
+		const digest = sha256Hex(content);
 		for (const record of this.contentReferences.values()) {
 			if (record.sourcePath === sourcePath && record.digest === digest) return true;
 		}
@@ -644,7 +651,7 @@ export class FileMutationIntentController {
 				payloadRef,
 				kind,
 				sourcePath,
-				digest: createHash("sha256").update(payload, "utf8").digest("hex"),
+				digest: sha256Hex(payload),
 				byteLength,
 				expiresAt,
 				cleanupPending: false,
@@ -658,7 +665,7 @@ export class FileMutationIntentController {
 		return this.runMutationPayloadOperation(async () => {
 			const record = await this.requireMutationPayload(payloadRef, kind, signal);
 			const payload = await this.operations.readPayload(record.sourcePath);
-			if (createHash("sha256").update(payload, "utf8").digest("hex") !== record.digest) {
+			if (sha256Hex(payload) !== record.digest) {
 				await this.deleteMutationPayload(payloadRef);
 				throw new Error("Retained file mutation payload changed after it was cached.");
 			}
@@ -734,7 +741,7 @@ export class FileMutationIntentController {
 		const record = this.contentReferences.get(contentRef);
 		if (!record) throw new Error("File content reference is invalid, expired, or belongs to another session.");
 		this.touchContentReference(record);
-		if (signal?.aborted) throw new Error("Operation aborted");
+		assertMutationActive(signal);
 		try {
 			await this.verifySource(record, signal, "File content reference source");
 		} catch (error) {
@@ -750,7 +757,7 @@ export class FileMutationIntentController {
 		signal?: AbortSignal,
 	): Promise<MutationPayloadRecord> {
 		await this.pruneExpiredMutationPayloads();
-		if (signal?.aborted) throw new Error("Operation aborted");
+		assertMutationActive(signal);
 		const record = this.mutationPayloads.get(payloadRef);
 		if (!record || record.cleanupPending) {
 			throw new Error("File mutation payload reference is invalid, expired, or belongs to another session.");
@@ -820,7 +827,7 @@ export class FileMutationIntentController {
 				try {
 					await this.operations.access(candidate, constants.W_OK);
 				} catch (error) {
-					const code = errorCode(error);
+					const code = pathErrorCode(error);
 					throw new Error(`Write parent is not writable: ${candidate}${code ? ` (${code})` : ""}.`);
 				}
 				return;

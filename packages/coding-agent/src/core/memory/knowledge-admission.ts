@@ -7,9 +7,13 @@ import type { ConfidenceProvenance } from "../decision/confidence.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
 import type { DecisionEvaluation } from "../decision/evaluation.ts";
 import { createDecisionProgram, type DecisionProgram } from "../decision/program.ts";
-import { choiceProbability, KNOWLEDGE_FLOOR } from "../decision/thresholds.ts";
+import { choiceProbability, knowledgeBoolean, meetsKnowledgeFloor } from "../decision/thresholds.ts";
 import { evaluateLearningDecision } from "../learning/learning-gate.ts";
-import { isCompleteOwnerSource, type OwnerEvidenceLedger } from "../learning/owner-evidence-ledger.ts";
+import {
+	isCompleteOwnerSource,
+	nextOwnerEvidenceTime,
+	type OwnerEvidenceLedger,
+} from "../learning/owner-evidence-ledger.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import type { ResolvedLearningPolicySettings } from "../settings/settings-schema.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
@@ -18,7 +22,7 @@ import {
 	type ReportingRequirementClassification,
 	reportingRequirementClassification,
 } from "../system-one/reporting-requirement-admission.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isPositiveSafeInteger, isSha256Hex, SHA256_HEX } from "../util/value-guards.ts";
 import { type CitedOwnerWords, ownerCitationRefusal } from "./knowledge-citation.ts";
 import { KnowledgeGrounding } from "./knowledge-grounding.ts";
 import type { KnowledgeProposalJournal } from "./knowledge-proposal-journal.ts";
@@ -44,6 +48,7 @@ import {
 	OWNER_COMMAND_SOURCE_PREFIX,
 	parseKnowledgeRecord,
 } from "./knowledge-record.ts";
+import { judgeKnowledgeBatch } from "./knowledge-work-journal.ts";
 
 const evidenceSchema = Type.Array(
 	Type.Object(
@@ -55,7 +60,7 @@ const evidenceSchema = Type.Array(
 	),
 	{ minItems: 1, maxItems: MAX_KNOWLEDGE_CITATIONS },
 );
-const idSchema = Type.String({ pattern: "^[a-f0-9]{64}$" });
+const idSchema = Type.String({ pattern: SHA256_HEX.source });
 
 export const knowledgeChangeSchema = Type.Union([
 	Type.Object(
@@ -85,6 +90,10 @@ export const knowledgeChangeSchema = Type.Union([
 	),
 ]);
 export type KnowledgeChange = Static<typeof knowledgeChangeSchema>;
+
+export function knowledgeCandidateDigest(change: KnowledgeChange, scope: KnowledgeScope): string {
+	return strictCanonicalDigest(withoutUndefinedMembers({ change, scope }));
+}
 
 /** Structural validity has one owner for tool admission and durable collection plans. */
 export function parseKnowledgeChange(input: unknown): KnowledgeChange {
@@ -227,14 +236,20 @@ interface ScreenedChange {
 	readonly forgottenOwn?: { id: string; revision: number };
 }
 
-/** The owner's typed command as its own evidence; `notBefore` orders it after any evidence already retained. */
-function ownerCitation(operationId: string, sessionId: string, command: string, notBefore: number): KnowledgeCitation {
-	return {
+/** The owner's typed command supplies evidence strictly after any retained citation. */
+function ownerCitation(
+	operationId: string,
+	sessionId: string,
+	command: string,
+	after?: string,
+): KnowledgeCitation | KnowledgeHold {
+	const citation = {
 		sourceId: `${OWNER_COMMAND_SOURCE_PREFIX}${operationId}`,
 		sessionId,
 		quote: command,
-		at: new Date(Math.max(Date.now(), notBefore)).toISOString(),
+		at: nextOwnerEvidenceTime(after),
 	};
+	return isKnowledgeCitation(citation) ? citation : held("invalid_change", "never", "Invalid owner knowledge command");
 }
 
 /** Every exact scope whose records apply to `scope`: global and project reach, any role and this role. */
@@ -318,16 +333,11 @@ function retainedJudgment(value: unknown): KnowledgeJudgment {
 	return { calibrated: value.calibrated, answers };
 }
 
-/** A settled boolean answer: probability and confidence both at or above the 0.9 gate. */
-function decisivelyTrue(answer: JudgedAnswer | undefined): boolean {
-	return (
-		answer?.probabilityTrue !== undefined &&
-		Number.isFinite(answer.probabilityTrue) &&
-		answer.probabilityTrue >= KNOWLEDGE_FLOOR &&
-		answer.probabilityTrue <= 1 &&
-		Number.isFinite(answer.confidence) &&
-		answer.confidence >= KNOWLEDGE_FLOOR &&
-		answer.confidence <= 1
+function unkeyedRewriteHold(background: boolean): KnowledgeHold {
+	return held(
+		"identity_ambiguous",
+		background ? "configuration" : "context",
+		"This fact may already be known; read it and change it by its exact id and revision",
 	);
 }
 
@@ -531,22 +541,11 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 		}
 		const { store, engine } = this.deps;
 		const operation = execution
-			? {
-					id: execution.operationId,
-					digest: strictCanonicalDigest(withoutUndefinedMembers({ change: input, scope: this.deps.scope })),
-				}
+			? { id: execution.operationId, digest: knowledgeCandidateDigest(input, this.deps.scope) }
 			: undefined;
 		if (operation && operation.digest !== execution?.expectedDigest)
 			throw new Error("Knowledge candidate does not match its claimed operation");
-		const revision = store.revision();
-		const assertCurrent = () => {
-			signal?.throwIfAborted();
-			this.deps.assertCurrent();
-			execution?.assertClaimCurrent();
-			if (store.revision() !== revision) throw new Error("Knowledge changed during admission; read it again");
-		};
-		assertCurrent();
-		const replay = operation && store.operationReceipt(operation);
+		const { assertCurrent, replay } = this.admissionFence(operation, signal, execution);
 		if (replay) return { status: "applied", ...replay };
 		const screened = this.screen(input, execution !== undefined);
 		if ("status" in screened) return screened;
@@ -562,7 +561,8 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 		const longGrounding = longSource ? await this.grounding().result(input, signal) : undefined;
 		const judged = longGrounding
 			? undefined
-			: await this.judge(
+			: await judgeDecision(
+					this.deps,
 					createDecisionProgram({
 						id: "knowledge.admission",
 						decisions: [
@@ -613,50 +613,35 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 		if (judged && !judged.calibrated) selfReported = true;
 		const grounded = judged?.answers.grounded;
 		// The basis Choice is read on P(selected); whole-original grounding already read each window's relation that way.
-		const basisAnswer: JudgedAnswer | undefined = longGrounding
-			? {
-					selected: longGrounding.basis,
-					probability: longGrounding.confidence,
-					confidence: longGrounding.confidence,
-				}
-			: judged?.answers.basis;
 		const groundedProbability = longGrounding ? (longGrounding.grounded ? 1 : 0) : (grounded?.probabilityTrue ?? 0);
-		const groundedConfidence =
-			longGrounding?.confidence ?? (grounded?.probabilityTrue === undefined ? 0 : grounded.confidence);
-		const basisProbability = basisAnswer?.probability ?? 0;
-		const basisSelected = basisAnswer?.selected;
+		const basisProbability = longGrounding?.confidence ?? judged?.answers.basis?.probability ?? 0;
+		const basis = longGrounding?.basis ?? judged?.answers.basis?.selected;
 		if (
-			!Number.isFinite(groundedProbability) ||
-			groundedProbability < KNOWLEDGE_FLOOR ||
-			groundedProbability > 1 ||
-			!Number.isFinite(groundedConfidence) ||
-			groundedConfidence < KNOWLEDGE_FLOOR ||
-			groundedConfidence > 1 ||
-			!Number.isFinite(basisProbability) ||
-			basisProbability < KNOWLEDGE_FLOOR ||
-			basisProbability > 1 ||
-			(basisSelected !== "explicit" && basisSelected !== "inferred")
+			knowledgeBoolean(groundedProbability, longGrounding?.confidence ?? grounded?.confidence) !== true ||
+			!meetsKnowledgeFloor(basisProbability) ||
+			(basis !== "explicit" && basis !== "inferred")
 		)
 			return held("ungrounded", "evidence", "The proposed knowledge is not sufficiently grounded");
-		const basis = { selected: basisSelected, confidence: basisProbability };
-		const explicitlyRequested = longGrounding?.requested ?? decisivelyTrue(judged?.answers.requested);
+		const requested = judged?.answers.requested;
+		const explicitlyRequested =
+			longGrounding?.requested ?? knowledgeBoolean(requested?.probabilityTrue, requested?.confidence) === true;
 		if (!this.deps.automaticEnabled && !explicitlyRequested)
 			return held("automatic_disabled", "configuration", "Automatic knowledge collection is disabled");
 		if (input.action === "forget") {
-			if (basis.selected !== "explicit" || !explicitlyRequested)
+			if (basis !== "explicit" || !explicitlyRequested)
 				return held("forget_not_requested", "evidence", "Forgetting requires an explicit owner request");
 			return {
 				status: "applied",
 				...store.forget(input.id, input.expectedRevision, citations, assertCurrent, signal, operation),
 			};
 		}
-		if (basis.selected === "inferred" && selfReported)
+		if (basis === "inferred" && selfReported)
 			return held(
 				"uncalibrated_inference",
 				"configuration",
 				"An inferred pattern is admitted only with a calibrated semantic engine",
 			);
-		if (basis.selected === "inferred" && originals.length < 2)
+		if (basis === "inferred" && originals.length < 2)
 			return held(
 				"insufficient_observations",
 				"evidence",
@@ -670,7 +655,7 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 		}
 		// Relearning an identity that was forgotten continues its revision; the store keeps its fences.
 		if (!slot && forgottenOwn) {
-			if (basis.selected !== "explicit")
+			if (basis !== "explicit")
 				return held(
 					"stale_evidence",
 					"never",
@@ -695,12 +680,7 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 		if (previous) {
 			// A rewrite of a live fact found without its exact id: the same rules as a keyed correction.
 			if (!existing) {
-				if (selfReported)
-					return held(
-						"identity_ambiguous",
-						execution ? "configuration" : "context",
-						"This fact may already be known; read it and change it by its exact id and revision",
-					);
+				if (selfReported) return unkeyedRewriteHold(execution !== undefined);
 				if (!execution && !this.citesCurrentTurn(citations))
 					return held(
 						"owner_turn_required",
@@ -726,7 +706,7 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 						"configuration",
 						"Background collection ends a current fact only with a calibrated semantic engine; ask for it directly",
 					);
-				if (basis.selected !== "explicit" || !explicitlyRequested)
+				if (basis !== "explicit" || !explicitlyRequested)
 					return held(
 						"forget_not_requested",
 						"evidence",
@@ -734,7 +714,7 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 					);
 			}
 		}
-		if (basis.selected === "inferred") {
+		if (basis === "inferred") {
 			const decision = evaluateLearningDecision({
 				proposal: {
 					id: slot?.id ?? knowledgeId({ ...input, scope }),
@@ -745,7 +725,7 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 						? `Restore knowledge revision ${previous.revision} of ${previous.id}.`
 						: "Forget the exact newly created knowledge record.",
 				},
-				confidence: Math.min(basis.confidence, groundedProbability) * 100,
+				confidence: Math.min(basisProbability, groundedProbability) * 100,
 				observations: originals.length,
 				contradictions: slot ? 1 : 0,
 				settings: {
@@ -766,7 +746,7 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 			subject: identity.subject,
 			key: identity.key,
 			text: input.text.trim(),
-			basis: basis.selected,
+			basis,
 			firstEvidencedAt: previous?.firstEvidencedAt ?? at[0],
 			lastEvidencedAt: at.at(-1),
 			validFrom: input.validFrom ?? at.at(-1),
@@ -775,7 +755,7 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 		});
 		let reporting: boolean | undefined;
 		if (
-			basis.selected === "explicit" &&
+			basis === "explicit" &&
 			isReportingKnowledgeKind(record.kind) &&
 			judged?.calibrated &&
 			judged.answers.reporting_requirement
@@ -805,14 +785,13 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 		if (input.action === "state") return this.ownerStatement(input, sessionId, signal);
 		const text = input.action === "correct" ? input.text.trim() : undefined;
 		if (
-			!/^[a-f0-9]{64}$/.test(input.id) ||
-			!Number.isSafeInteger(input.expectedRevision) ||
-			input.expectedRevision < 1 ||
+			!isSha256Hex(input.id) ||
+			!isPositiveSafeInteger(input.expectedRevision) ||
 			(text !== undefined && (!text || text.length > MAX_KNOWLEDGE_TEXT_CHARS || text.includes("\0")))
 		)
 			return held("invalid_change", "never", "Invalid owner knowledge command");
 		const { store, scope } = this.deps;
-		const fence = this.ownerFence(
+		const { operation, assertCurrent, replay } = this.ownerFence(
 			{
 				action: input.action,
 				id: input.id,
@@ -822,8 +801,7 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 			},
 			signal,
 		);
-		if (fence.replay) return { status: "applied", ...fence.replay };
-		const { operation, assertCurrent } = fence;
+		if (replay) return { status: "applied", ...replay };
 		const existing = store.get(input.id);
 		if (!existing || !knowledgeAppliesTo(existing.scope, scope) || existing.revision !== input.expectedRevision)
 			return held(
@@ -834,8 +812,8 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 		if (hasMaskableSecretText(input.command) || (text !== undefined && hasMaskableSecretText(text)))
 			return held("secret", "never", "Secret-bearing knowledge is not retained");
 		// Strictly after the confirmed revision's evidence, as the ledger orders owner sources inside one millisecond.
-		const citation = ownerCitation(operation.id, sessionId, input.command, Date.parse(existing.lastEvidencedAt) + 1);
-		if (!isKnowledgeCitation(citation)) return held("invalid_change", "never", "Invalid owner knowledge command");
+		const citation = ownerCitation(operation.id, sessionId, input.command, existing.lastEvidencedAt);
+		if ("status" in citation) return citation;
 		if (input.action === "forget")
 			return {
 				status: "applied",
@@ -853,28 +831,28 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 		return { status: "applied", ...store.put(record, existing.revision, assertCurrent, signal, operation) };
 	}
 
-	/**
-	 * The same operation fence for every owner command: one digest per typed payload and scope, a repeat replays its
-	 * receipt, and every write re-checks that the host and the store are unchanged since this read.
-	 */
-	private ownerFence(
-		payload: Record<string, unknown>,
+	private admissionFence(
+		operation: KnowledgeOperation | undefined,
 		signal?: AbortSignal,
-	):
-		| { readonly replay: KnowledgeMutationReceipt }
-		| { readonly replay?: undefined; readonly operation: KnowledgeOperation; readonly assertCurrent: () => void } {
-		const { store, scope } = this.deps;
-		const digest = strictCanonicalDigest({ ownerCommand: payload, scope });
-		const operation = { id: strictCanonicalDigest(["knowledge-owner-command", digest]), digest };
+		execution?: KnowledgeAdmissionOperation,
+	) {
+		const { store } = this.deps;
 		const revision = store.revision();
 		const assertCurrent = () => {
 			signal?.throwIfAborted();
 			this.deps.assertCurrent();
+			execution?.assertClaimCurrent();
 			if (store.revision() !== revision) throw new Error("Knowledge changed during admission; read it again");
 		};
 		assertCurrent();
-		const replay = store.operationReceipt(operation);
-		return replay ? { replay } : { operation, assertCurrent };
+		const replay = operation && store.operationReceipt(operation);
+		return { assertCurrent, replay };
+	}
+
+	private ownerFence(payload: Record<string, unknown>, signal?: AbortSignal) {
+		const digest = strictCanonicalDigest({ ownerCommand: payload, scope: this.deps.scope });
+		const operation = { id: strictCanonicalDigest(["knowledge-owner-command", digest]), digest };
+		return { operation, ...this.admissionFence(operation, signal) };
 	}
 
 	/** A new fact the owner stated by command. An identity that already holds a fact is never overwritten here. */
@@ -905,12 +883,11 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 		// is read as the statement's own result (its revision minus one): repeating a statement that was applied
 		// replays its receipt, which is what makes the caller's write-then-mark sequence safe to repeat.
 		const previous = live ? live.revision - 1 : (evidenceFence?.revision ?? 0);
-		const fence = this.ownerFence(
+		const { operation, assertCurrent, replay } = this.ownerFence(
 			{ action: input.action, kind: input.kind, scope: input.scope, subject, key, text, previous },
 			signal,
 		);
-		if (fence.replay) return { status: "applied", ...fence.replay };
-		const { operation, assertCurrent } = fence;
+		if (replay) return { status: "applied", ...replay };
 		if (hasMaskableSecretText(input.command) || hasMaskableSecretText(`${subject} ${key} ${text}`))
 			return held("secret", "never", "Secret-bearing knowledge is not retained");
 		if (live)
@@ -920,13 +897,8 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 				"This fact is already known; change its value with /knowledge correct <id> <new value>",
 			);
 		// Evidence at or before a forget cannot teach the identity again; this command is strictly newer.
-		const citation = ownerCitation(
-			operation.id,
-			sessionId,
-			input.command,
-			evidenceFence ? Date.parse(evidenceFence.evidenceAfter) + 1 : 0,
-		);
-		if (!isKnowledgeCitation(citation)) return held("invalid_change", "never", "Invalid owner knowledge command");
+		const citation = ownerCitation(operation.id, sessionId, input.command, evidenceFence?.evidenceAfter);
+		if ("status" in citation) return citation;
 		const record = parseKnowledgeRecord({
 			id,
 			revision: previous + 1,
@@ -942,13 +914,6 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 			citations: [citation],
 		});
 		return { status: "applied", ...store.put(record, previous, assertCurrent, signal, operation) };
-	}
-
-	/**
-	 * One paid judgment per exact program, state and engine: the shared owner is {@link judgeDecision}.
-	 */
-	private async judge(program: DecisionProgram, state: unknown, signal?: AbortSignal): Promise<KnowledgeJudgment> {
-		return judgeDecision(this.deps, program, state, signal);
 	}
 
 	private capacityHold(state: unknown): KnowledgeHold | undefined {
@@ -1001,7 +966,8 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 			const state = { proposed: input, slots: batch };
 			const capacity = this.capacityHold(state);
 			if (capacity) return capacity;
-			const judged = await this.judge(
+			const judged = await judgeDecision(
+				this.deps,
 				createDecisionProgram({
 					id: "knowledge.identity",
 					decisions: batch.map((_slot, index) => ({
@@ -1017,24 +983,14 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 			const unkeyedRewriteHeld = selfReported || !judged.calibrated;
 			for (const [index, candidate] of batch.entries()) {
 				const answer = judged.answers[`same_${index}`];
-				const probability = answer?.probabilityTrue;
-				if (
-					answer === undefined ||
-					probability === undefined ||
-					!Number.isFinite(probability) ||
-					probability < 0 ||
-					probability > 1 ||
-					!Number.isFinite(answer.confidence) ||
-					answer.confidence < 0.9 ||
-					answer.confidence > 1 ||
-					(probability > 0.1 && probability < 0.9)
-				)
+				const same = knowledgeBoolean(answer?.probabilityTrue, answer?.confidence);
+				if (same === undefined)
 					return held(
 						"identity_ambiguous",
 						"context",
 						"Knowledge identity is ambiguous; read the existing facts before proposing a change",
 					);
-				if (probability >= 0.9) {
+				if (same) {
 					if (found)
 						return held(
 							"identity_ambiguous",
@@ -1043,12 +999,7 @@ export class KnowledgeAdmission implements KnowledgeAdmissionPort {
 						);
 					// A self-reported match cannot tell a correction from a distinct fact; a live fact
 					// changes only through its exact id and revision, which background collection cannot supply.
-					if (unkeyedRewriteHeld)
-						return held(
-							"identity_ambiguous",
-							background ? "configuration" : "context",
-							"This fact may already be known; read it and change it by its exact id and revision",
-						);
+					if (unkeyedRewriteHeld) return unkeyedRewriteHold(background);
 					found = candidate;
 				}
 			}
@@ -1077,13 +1028,15 @@ export async function judgeDecision(
 ): Promise<KnowledgeJudgment> {
 	const { engine, store } = deps;
 	if (!engine) throw new Error("Knowledge judgment engine unavailable");
-	const options = {
-		...deps.request,
-		signal,
-		consequence: "high" as const,
-		occupancy: "background" as const,
-	};
-	if (!engine.capabilities().requestLifecycle) return judgmentOf(await engine.evaluate(program, state, options));
+	if (!engine.capabilities().requestLifecycle)
+		return judgmentOf(
+			await engine.evaluate(program, state, {
+				...deps.request,
+				signal,
+				consequence: "high",
+				occupancy: "background",
+			}),
+		);
 	const key = strictCanonicalDigest(
 		withoutUndefinedMembers({
 			program,
@@ -1094,34 +1047,20 @@ export async function judgeDecision(
 	);
 	const retained = store.work.read(key);
 	if (retained !== undefined) return retainedJudgment(retained);
-	let begun = false;
-	let evaluation: DecisionEvaluation;
-	try {
-		evaluation = await engine.evaluate(program, state, {
-			...options,
-			onRequestAdmitted: (requestId) => {
-				if (begun) return;
-				store.work.beginBatch(
-					[
-						{
-							id: key,
-							owner: strictCanonicalDigest(withoutUndefinedMembers(state)),
-							window: strictCanonicalDigest(program),
-							kind: "grounding",
-						},
-					],
-					requestId,
-				);
-				begun = true;
+	const [judgment] = await judgeKnowledgeBatch(
+		{ ...deps, engine },
+		program,
+		state,
+		[
+			{
+				id: key,
+				owner: strictCanonicalDigest(withoutUndefinedMembers(state)),
+				window: strictCanonicalDigest(program),
+				kind: "grounding",
 			},
-		});
-	} catch (error) {
-		// A received, measured failure releases the cell; a request aborted in flight (deadline, shutdown) is never
-		// replayed. A cooperative stop never aborts one: it withholds the next request at the budget's gate.
-		if (begun && !signal?.aborted) store.work.settle(key);
-		throw error;
-	}
-	const judgment = judgmentOf(evaluation);
-	if (begun) store.work.complete(key, judgment);
-	return judgment;
+		],
+		judgmentOf,
+		signal,
+	);
+	return judgment!;
 }

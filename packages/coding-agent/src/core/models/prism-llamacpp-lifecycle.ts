@@ -69,6 +69,10 @@ export type EnsurePrismModelServedResult =
 	| { ok: true; baseUrl: string }
 	| { ok: false; stage: "model-download" | "mmproj-download" | "serve"; error: string };
 
+export function prismModelFiles(descriptor: PrismModelDescriptor): string[] {
+	return descriptor.mmprojFile ? [descriptor.file, descriptor.mmprojFile] : [descriptor.file];
+}
+
 /**
  * The SOLE path allowed to call `runtime.serve()` for a prism llama.cpp model — no caller may spawn
  * llama-server without first passing through here (both `addPrismLlamaCppModel`'s install pipeline
@@ -84,33 +88,31 @@ export type EnsurePrismModelServedResult =
 export async function ensurePrismModelFilesThenServe(
 	runtime: PrismLlamaCppRuntime,
 	descriptor: PrismModelDescriptor,
-	args: { port: number; numCtx: number },
+	args: { port: number; numCtx: number; signal?: AbortSignal },
 	onProgress: (message: string) => void,
 ): Promise<EnsurePrismModelServedResult> {
-	const downloadedModel = await runtime.downloadModel({ repo: descriptor.repo, file: descriptor.file }, (progress) =>
-		onProgress(`  ${descriptor.file}: ${progress}`),
-	);
-	if (!downloadedModel.ok || !downloadedModel.path) {
-		return { ok: false, stage: "model-download", error: downloadedModel.error ?? "unknown error" };
-	}
-
-	let mmprojPath: string | undefined;
-	if (descriptor.mmprojFile) {
-		const downloadedMmproj = await runtime.downloadModel(
-			{ repo: descriptor.repo, file: descriptor.mmprojFile },
-			(progress) => onProgress(`  ${descriptor.mmprojFile}: ${progress}`),
+	const lifetime = runtime.lifetime;
+	const paths: string[] = [];
+	for (const file of prismModelFiles(descriptor)) {
+		if (lifetime.aborted || args.signal?.aborted) return { ok: false, stage: "serve", error: "serve_cancelled" };
+		const downloaded = await runtime.downloadModel({ repo: descriptor.repo, file }, (progress) =>
+			onProgress(`  ${file}: ${progress}`),
 		);
-		if (!downloadedMmproj.ok || !downloadedMmproj.path) {
-			return { ok: false, stage: "mmproj-download", error: downloadedMmproj.error ?? "unknown error" };
+		if (!downloaded.ok || !downloaded.path) {
+			return {
+				ok: false,
+				stage: paths.length ? "mmproj-download" : "model-download",
+				error: downloaded.error ?? "unknown error",
+			};
 		}
-		mmprojPath = downloadedMmproj.path;
+		paths.push(downloaded.path);
 	}
-
 	onProgress(`Starting ${descriptor.displayName} on 127.0.0.1:${args.port} (context ${args.numCtx})…`);
+	if (lifetime.aborted || args.signal?.aborted) return { ok: false, stage: "serve", error: "serve_cancelled" };
 	const served = await runtime.serve({
-		modelPath: downloadedModel.path,
+		modelPath: paths[0],
 		modelAlias: descriptor.repo,
-		mmprojPath,
+		mmprojPath: paths[1],
 		port: args.port,
 		numCtx: args.numCtx,
 	});

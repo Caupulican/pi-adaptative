@@ -7,17 +7,14 @@ import type { BackgroundLaneControllerDeps } from "../background-lane-deps.ts";
 import type { WorkerDelegationController } from "../delegation/worker-delegation-controller.ts";
 import { captureWorkerReceiptOrigin } from "../delegation/worker-receipt-origin.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
-import {
-	MAX_TURN_WAKES_HOLD,
-	type ParentWakeDelivery,
-	parentTurnWakes,
-	rollingDayWindow,
-} from "../proactivity/proactivity-controller.ts";
+import { type ParentWakeDelivery, parentTurnWakes, parentWakeDelivery } from "../proactivity/proactivity-controller.ts";
+import { captureSessionBinding, isSessionBindingCurrent } from "../session-snapshot.ts";
 import type { CiAttemptTerminalEvent } from "./host-event-contract.ts";
 import { HostEventSessionController, type HostEventSessionControllerDeps } from "./host-event-session-controller.ts";
 
 export interface HostEventSessionBindingPorts {
 	readonly deps: BackgroundLaneControllerDeps;
+	aggregateDay(): ReturnType<BackgroundLaneControllerDeps["aggregateUsageWindow"]>;
 	/** The shared task ledger's runtime; read once the binding is known current. */
 	runtime(): DurableTaskRuntime;
 	workerController(): Pick<WorkerDelegationController, "getAgentControl">;
@@ -38,17 +35,11 @@ export function openHostEventSessionBinding(
 	signal: AbortSignal,
 ): HostEventSessionController {
 	const { deps } = ports;
-	const manager = deps.getSessionManager();
-	const sessionId = manager.getSessionId();
-	const sessionFile = manager.getSessionFile();
+	const binding = captureSessionBinding(deps.getSessionManager());
+	const { session: manager, sessionId } = binding;
 	const assertCurrent = () => {
 		signal.throwIfAborted();
-		if (
-			deps.isDisposed() ||
-			deps.getSessionManager() !== manager ||
-			manager.getSessionId() !== sessionId ||
-			manager.getSessionFile() !== sessionFile
-		)
+		if (deps.isDisposed() || !isSessionBindingCurrent(deps.getSessionManager(), binding))
 			throw new Error("Host events belong to a retired session.");
 	};
 	assertCurrent();
@@ -66,11 +57,10 @@ export function openHostEventSessionBinding(
 			// A replay must repeat the saved metadata, so a saved delivery is never measured again.
 			const saved = manager.getParentInput(deliveryId);
 			if (saved) return { mode: saved.metadata.mode };
-			const nowMs = deps.getTimers().port("proactivity").now();
-			const day = await deps.aggregateUsageWindow(rollingDayWindow(nowMs));
-			return parentTurnWakes(day) >= deps.getSettingsManager().getProactivitySettings().maxTurnWakesPerDay
-				? { mode: "next-owner-turn", hold: MAX_TURN_WAKES_HOLD }
-				: { mode: "turn" };
+			return parentWakeDelivery(
+				parentTurnWakes(await ports.aggregateDay()),
+				deps.getSettingsManager().getProactivitySettings().maxTurnWakesPerDay,
+			);
 		},
 		rootDelivered: (delivery) => ports.rootDelivered(delivery),
 		reportedByWatch: (event, deliveryId) =>

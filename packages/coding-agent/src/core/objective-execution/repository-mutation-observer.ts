@@ -272,9 +272,7 @@ export class RepositoryMutationObserver {
 			if (token.observationOpened && token.repositoryRoot && this.workEvidenceJournal) {
 				await this.closeObservationToken(token);
 			}
-			if (token.effect === "typed_owned_write") this.completeTypedObservation(token, undefined);
-			if (this.inflight.get(token.callId) === token) this.inflight.delete(token.callId);
-			this.notify(input.objectiveId);
+			this.retireObservation(token);
 			throw error instanceof RepositoryWorkEvidenceUnavailableError
 				? error
 				: new RepositoryWorkEvidenceUnavailableError("work_evidence_persistence_failed", error);
@@ -366,9 +364,10 @@ export class RepositoryMutationObserver {
 				after = { ok: false, reason: "repository_fingerprint_unavailable" };
 			}
 			const repositoryRoot = token.repositoryRoot ?? (after.ok ? after.repositoryRoot : token.cwd);
-			if (!token.before?.ok) {
-				if (!this.isCurrentBranch(token)) return;
-				const reason = token.before?.reason ?? "repository_fingerprint_unavailable";
+			if (!this.isCurrentBranch(token)) return;
+			if (!token.before?.ok || !after.ok) {
+				const failed = token.before?.ok ? after : token.before;
+				const reason = failed && !failed.ok ? failed.reason : "repository_fingerprint_unavailable";
 				this.mark(token.objectiveId, reason);
 				await this.recordObservedChange(token, repositoryRoot, [], {
 					operationSucceeded: input.operationSucceeded,
@@ -376,16 +375,6 @@ export class RepositoryMutationObserver {
 				});
 				return;
 			}
-			if (!after.ok) {
-				if (!this.isCurrentBranch(token)) return;
-				this.mark(token.objectiveId, after.reason);
-				await this.recordObservedChange(token, repositoryRoot, [], {
-					operationSucceeded: input.operationSucceeded,
-					diagnostic: after.reason,
-				});
-				return;
-			}
-			if (!this.isCurrentBranch(token)) return;
 			if (token.effect === "typed_owned_write") {
 				const declaredPaths = this.normalizeDeclaredPaths(repositoryRoot, input.declaredOwnedPaths);
 				const changed =
@@ -439,11 +428,7 @@ export class RepositoryMutationObserver {
 				return;
 			this.mark(token.objectiveId, "shell_mutation_unattributed");
 		} finally {
-			if (tracked) {
-				if (token.effect === "typed_owned_write") this.completeTypedObservation(token, typedReport);
-				if (this.inflight.get(token.callId) === token) this.inflight.delete(token.callId);
-				this.notify(token.objectiveId);
-			}
+			if (tracked) this.retireObservation(token, typedReport);
 		}
 	}
 
@@ -808,7 +793,11 @@ export class RepositoryMutationObserver {
 	async abort(token: RepositoryObservationToken): Promise<void> {
 		if (this.inflight.get(token.callId) !== token) return;
 		await this.closeObservationToken(token);
-		if (token.effect === "typed_owned_write") this.completeTypedObservation(token, undefined);
+		this.retireObservation(token);
+	}
+
+	private retireObservation(token: RepositoryObservationToken, report?: TypedObservationReport): void {
+		if (token.effect === "typed_owned_write") this.completeTypedObservation(token, report);
 		if (this.inflight.get(token.callId) === token) this.inflight.delete(token.callId);
 		this.notify(token.objectiveId);
 	}

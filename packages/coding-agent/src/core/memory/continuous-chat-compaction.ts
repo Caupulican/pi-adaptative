@@ -2,6 +2,7 @@
 
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { safeErrorMessage } from "../../kernel/types.ts";
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import { providerAdmissionRefusalOf } from "../provider-admission/refusal.ts";
 import type { ContinuousChatViewCache } from "./continuous-chat-cache.ts";
 import type { ContinuousChatRecord } from "./continuous-chat-contracts.ts";
@@ -9,9 +10,8 @@ import {
 	renderContinuousChatLeafTask,
 	renderContinuousChatMergeTask,
 	renderContinuousChatOverlengthCorrection,
-	truncateContinuousChatUtf8,
 } from "./continuous-chat-prompt.ts";
-import { buildContinuousChatToolLeaf, clipUtf8SingleLine } from "./continuous-chat-tool-leaf.ts";
+import { buildContinuousChatLeafWithoutCall, clipUtf8SingleLine } from "./continuous-chat-tool-leaf.ts";
 import {
 	CONTINUOUS_CHAT_NODE_MAX_BYTES,
 	CONTINUOUS_CHAT_NODE_TARGET_BYTES,
@@ -21,7 +21,6 @@ import {
 	createContinuousChatLeaf,
 	createContinuousChatParent,
 	createContinuousChatParentWithoutCall,
-	renderContinuousChatLeaf,
 } from "./continuous-chat-tree.ts";
 
 /** Model replies allowed for one node, including the first. */
@@ -126,7 +125,7 @@ const CUT_MARK = "\u2026";
  * single token longer than the budget is cut inside the token, at a code point.
  */
 export function cutContinuousChatToFit(text: string, maxBytes: number): string {
-	const fitted = truncateContinuousChatUtf8(text, maxBytes - Buffer.byteLength(CUT_MARK, "utf8"));
+	const fitted = utf8PrefixByBytes(text, maxBytes - Buffer.byteLength(CUT_MARK, "utf8"), "source");
 	let head = fitted;
 	const endsAtWord = fitted.length === text.length || /\s/u.test(text.charAt(fitted.length)) || /\s$/u.test(fitted);
 	if (!endsAtWord) {
@@ -298,18 +297,7 @@ export function continuousChatNoCallNode(target: ContinuousChatCompactionTarget)
 		}
 		return undefined;
 	}
-	const toolLeaf = buildContinuousChatToolLeaf(target.record);
-	if (toolLeaf) return toolLeaf;
-	const source = renderContinuousChatLeaf(target.record);
-	if (Buffer.byteLength(source, "utf8") <= CONTINUOUS_CHAT_NODE_MAX_BYTES)
-		return createContinuousChatLeaf(target.record);
-	if (target.record.kind === "note") {
-		const normalized = clipUtf8SingleLine(source, CONTINUOUS_CHAT_NODE_TARGET_BYTES);
-		return normalized === source
-			? createContinuousChatLeaf(target.record)
-			: createContinuousChatLeaf(target.record, normalized);
-	}
-	return undefined;
+	return buildContinuousChatLeafWithoutCall(target.record);
 }
 
 function failure(

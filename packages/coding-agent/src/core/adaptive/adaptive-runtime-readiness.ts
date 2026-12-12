@@ -5,6 +5,7 @@
  * Implements LIVE_RUNTIME_WIRING.md and PH-037, PH-038.
  */
 
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
 import type { SemanticResponsibilityController } from "../dedup/semantic-responsibility-controller.ts";
 import type { ExpertSelectionService } from "../expert-routing/service.ts";
@@ -15,7 +16,7 @@ import type { AdaptiveResolutionController } from "./adaptive-resolution-control
 import {
 	CAPABILITY_KIND_SUPPORT,
 	type CapabilityKindSupport,
-	findBrokenAdvertisedKinds,
+	verifyCapabilityKindActivationTruth,
 } from "./capability-kind-support.ts";
 import type { RuntimeAdaptationCoordinator } from "./runtime-adaptation-coordinator.ts";
 import type { SpecialistSynthesisController } from "./specialist-synthesis-controller.ts";
@@ -35,8 +36,6 @@ export interface AdaptiveRuntimeReadinessDeps {
 	readonly capabilityBuilder?: unknown;
 	readonly runtimeUpdater?: unknown;
 	readonly mechanicalVerifier?: unknown;
-	readonly taskProfileWriter?: unknown;
-	readonly contractFactory?: unknown;
 	readonly isUnbound?: boolean;
 	/** Capability-kind support matrix; defaults to the runtime's own. */
 	readonly kindSupport?: Readonly<Record<CapabilityKind, CapabilityKindSupport>>;
@@ -79,23 +78,16 @@ export class AdaptiveRuntimeReadiness {
 		this.deps = deps;
 	}
 
-	/** The runtime's capability-kind support matrix, as readiness reports it. */
-	getCapabilityKindSupport(): readonly CapabilityKindSupport[] {
-		const matrix = this.deps.kindSupport ?? this.deps.adaptiveCapabilities?.kindSupport ?? CAPABILITY_KIND_SUPPORT;
-		return Object.values(matrix);
-	}
-
 	getStatus(): AdaptiveRuntimeStatus {
 		const issues: string[] = [];
 
-		// ACT-006: an advertised-available kind with no owner is a broken advertisement, which makes
-		// the runtime unready. A kind that is simply unavailable is a stated limit, not a fault.
-		const matrix = this.deps.kindSupport ?? this.deps.adaptiveCapabilities?.kindSupport ?? CAPABILITY_KIND_SUPPORT;
-		for (const broken of findBrokenAdvertisedKinds(matrix)) {
-			issues.push(
-				`capability kind '${broken.kind}' is advertised as available but has no activation owner (ACT-002)`,
-			);
+		const matrix = this.deps.adaptiveCapabilities?.kindSupport ?? this.deps.kindSupport ?? CAPABILITY_KIND_SUPPORT;
+		for (const broken of verifyCapabilityKindActivationTruth(matrix)) {
+			issues.push(`capability kind '${broken.kind}': ${broken.detail} (ACT-002)`);
 		}
+		const patchAdapter = this.deps.runtimeAdaptation?.runtimeUpdater;
+		if (matrix.runtime_patch?.available && !patchAdapter)
+			issues.push("Missing transactional runtime patch adapter (PH-080)");
 
 		if (this.deps.isUnbound === true) {
 			issues.push(
@@ -124,57 +116,44 @@ export class AdaptiveRuntimeReadiness {
 
 		const isProduction = this.deps.mode === "production" || this.deps.provenance === "production-live";
 		if (isProduction) {
-			if (!this.deps.workerDispatcher) {
-				issues.push("workerDispatcher is not wired (ERC-007)");
-			} else if (
-				(this.deps.workerDispatcher as any).provenance === "unbound" ||
-				(this.deps.workerDispatcher as any).provenance === "test-fixture"
-			) {
-				issues.push("workerDispatcher has non-live provenance (ERC-008)");
+			const required = {
+				workerDispatcher: ["ERC-007", "dispatch", "dispatchEscalated", "continueWorker", "dispatchSpecialist"],
+				capabilityBuilder: ["ERC-004, PRC-007, PRC-040", "build"],
+				runtimeUpdater: ["ERC-003", "createTool", "getState", "settle", "cancel"],
+				patchAdapter: [
+					"PH-080",
+					"createSnapshot",
+					"applyUpdate",
+					"verifyRuntime",
+					"runTaskProof",
+					"rollback",
+					"commit",
+				],
+				mechanicalVerifier: ["ERC-005, RCG-022", "verifyCandidate", "verifyActivation", "runTaskSpecificProof"],
+			} as const;
+			for (const name of Object.keys(required) as (keyof typeof required)[]) {
+				const [code, ...methods] = required[name];
+				if (name === "patchAdapter" && !patchAdapter) continue;
+				if (name === "runtimeUpdater" && !this.deps.runtimeUpdater && patchAdapter) continue;
+				const port = (name === "patchAdapter" ? patchAdapter : this.deps[name]) as
+					| Record<string, unknown>
+					| undefined;
+				if (!port) {
+					issues.push(`${name} is not wired (${code})`);
+					continue;
+				}
+				if (port.provenance === "unbound" || port.provenance === "test-fixture") {
+					issues.push(`${name} has non-live provenance (ERC-008)`);
+				}
+				if (port.isSynthetic || port.isDummy || port.isNoOp === true || port.isAlwaysPass === true) {
+					issues.push(`${name} is synthetic, dummy, no-op or always-pass (${code})`);
+				}
+				for (const method of methods) {
+					if (typeof port[method] !== "function") issues.push(`${name} lacks ${method} (${code})`);
+				}
 			}
-
-			if (!this.deps.capabilityBuilder) {
-				issues.push("capabilityBuilder is not wired (ERC-004)");
-			} else if (
-				(this.deps.capabilityBuilder as any).isSynthetic === true ||
-				(this.deps.capabilityBuilder as any).isDummy === true
-			) {
-				issues.push("capabilityBuilder is synthetic or dummy (ERC-004)");
-			} else if (
-				(this.deps.capabilityBuilder as any).provenance === "unbound" ||
-				(this.deps.capabilityBuilder as any).provenance === "test-fixture"
-			) {
-				issues.push("capabilityBuilder has non-live provenance (ERC-008)");
-			}
-
-			if (!this.deps.runtimeUpdater && !this.deps.runtimeAdaptation) {
-				issues.push("runtimeUpdater is not wired (ERC-003)");
-			} else if ((this.deps.runtimeUpdater as any)?.isNoOp === true) {
-				issues.push("runtimeUpdater is a no-op implementation (ERC-003)");
-			} else if (
-				(this.deps.runtimeUpdater as any)?.provenance === "unbound" ||
-				(this.deps.runtimeUpdater as any)?.provenance === "test-fixture"
-			) {
-				issues.push("runtimeUpdater has non-live provenance (ERC-008)");
-			}
-
-			if (!this.deps.mechanicalVerifier) {
-				issues.push("mechanicalVerifier is not wired (ERC-005)");
-			} else if (
-				(this.deps.mechanicalVerifier as any).isSynthetic === true ||
-				(this.deps.mechanicalVerifier as any).isDummy === true ||
-				(this.deps.mechanicalVerifier as any).isAlwaysPass === true
-			) {
-				issues.push("mechanicalVerifier is synthetic or always-pass (ERC-005)");
-			} else if (
-				(this.deps.mechanicalVerifier as any).provenance === "unbound" ||
-				(this.deps.mechanicalVerifier as any).provenance === "test-fixture"
-			) {
-				issues.push("mechanicalVerifier has non-live provenance (ERC-008)");
-			}
-
-			if (this.deps.charter && (this.deps.charter as any).isDummy === true) {
-				issues.push("ExecutionCharter is a dummy charter (ERC-007)");
+			if (!this.deps.charter || ("isDummy" in this.deps.charter && this.deps.charter.isDummy)) {
+				issues.push("ExecutionCharter is missing or a dummy charter (ERC-007)");
 			}
 		}
 
@@ -188,24 +167,12 @@ export class AdaptiveRuntimeReadiness {
 			certHealth = "degraded";
 		}
 
-		let hmoeHealth: "healthy" | "degraded" | "unavailable" = "healthy";
-		if (!this.deps.expertService) {
-			hmoeHealth = "unavailable";
-		}
-
 		const specRev = this.deps.specialistSynthesis?.catalog?.revision?.() ?? 1;
 		const capRev = this.deps.adaptiveCapabilities?.catalog?.revision?.() ?? 1;
 
-		const discoveryMethods = [
-			"responsibility_registry",
-			"syntax_export_analysis",
-			"structural_ast_search",
-			"vector_semantic_search",
-		];
-
 		const ready = issues.length === 0 && certHealth !== "unavailable" && Boolean(steeringModel);
 
-		const charterDigest = this.deps.charter ? "charter_verified" : undefined;
+		const charterDigest = this.deps.charter ? sha256Json(this.deps.charter) : undefined;
 
 		return {
 			ready,
@@ -225,8 +192,8 @@ export class AdaptiveRuntimeReadiness {
 			charterDigest,
 			specialistCatalogRevision: specRev,
 			capabilityCatalogRevision: capRev,
-			responsibilityDiscoveryMethods: discoveryMethods,
-			hmoeHealth,
+			responsibilityDiscoveryMethods: this.deps.responsibilityController?.discoveryMethods ?? [],
+			hmoeHealth: hmoeService ? "healthy" : "unavailable",
 			capabilityKindSupport: Object.values(matrix),
 			issues,
 		};
@@ -241,11 +208,7 @@ export class AdaptiveRuntimeReadiness {
 		const p = input?.profile ?? input;
 		const status = this.getStatus();
 
-		if (
-			p?.systemOneRequired &&
-			(!this.deps.steeringPlane?.certificates?.hasDurableBackend() ||
-				status.certificatePersistenceHealth !== "healthy")
-		) {
+		if (p?.systemOneRequired && status.certificatePersistenceHealth !== "healthy") {
 			throw new Error(
 				"Adaptive runtime is not ready: Durable certificate persistence backend is required in system_one_required mode (FC-004)",
 			);

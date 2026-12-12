@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { isMissingPathError } from "../util/filesystem-errors.ts";
-import { waitInQueue } from "./abortable-queue-wait.ts";
+import { raceAbort, waitInQueue } from "./abortable-queue-wait.ts";
 
 /** Share this object across cooperating controllers on one backend. Keys are backend-canonical identities. */
 export interface FileMutationQueueBackend {
@@ -59,34 +59,6 @@ function groupsShareTheLock(waiting: LockGroup, holding: LockGroup): boolean {
 }
 
 /**
- * Rejects with the signal's reason when it aborts. `dispose` detaches the listener, so a waiter that
- * finished before the abort leaves nothing armed behind it.
- */
-function abortRejection(signal: AbortSignal): { promise: Promise<never>; dispose: () => void } {
-	let onAbort!: () => void;
-	const promise = new Promise<never>((_resolve, reject) => {
-		onAbort = () => reject(signal.reason);
-		signal.addEventListener("abort", onAbort, { once: true });
-	});
-	// Every waiter races this promise and rethrows the reason itself; marking it handled keeps a lost
-	// race (the wait finished first, the run aborts later) from surfacing as an unhandled rejection.
-	promise.catch(() => undefined);
-	return { promise, dispose: () => signal.removeEventListener("abort", onAbort) };
-}
-
-/** Await `promise`, but stop waiting and throw the signal's reason the moment it aborts. */
-async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-	if (!signal) return promise;
-	if (signal.aborted) throw signal.reason;
-	const watch = abortRejection(signal);
-	try {
-		return await Promise.race([promise, watch.promise]);
-	} finally {
-		watch.dispose();
-	}
-}
-
-/**
  * Emission-order bookkeeping for one assistant message's tool-call wave.
  *
  * The group lock's contract - "a command run and a file mutation never overlap" - is only meaningful
@@ -103,7 +75,11 @@ async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined
  */
 export type ToolCallKind = "mutation" | "shell" | "other";
 
+type AnnouncedCall = { readonly id: string };
+
 interface ToolCallAnnouncement {
+	/** The prepared call shared by the start and after hooks. Synthetic child holds have no hook. */
+	readonly call?: AnnouncedCall;
 	/** 0-based position of the call in its assistant message's tool calls. */
 	index: number;
 	/** What this call does to the workspace, as far as the host and the call itself have declared. */
@@ -281,15 +257,15 @@ export class MutationLockScope {
 		}
 	}
 
+	/** Record the wave's emission order before any body starts. Release is fenced to this announcement. */
 	announce(
-		callId: string,
+		call: AnnouncedCall,
 		index: number,
-		kind: boolean | ToolCallKind,
+		kind: ToolCallKind,
 		batchId: string | undefined,
 		announcer: string | undefined,
 	): () => void {
-		const identity = ownedCallId(callId, announcer);
-		const resolvedKind: ToolCallKind = typeof kind === "boolean" ? (kind ? "mutation" : "other") : kind;
+		const identity = ownedCallId(call.id, announcer);
 		if (batchId !== undefined && batchId !== this.announcedBatchIds.get(announcer)) {
 			for (const [announcedCallId, announcement] of this.announcements) {
 				if (announcement.announcer === announcer && announcement.batchId !== batchId) {
@@ -298,17 +274,22 @@ export class MutationLockScope {
 			}
 			this.announcedBatchIds.set(announcer, batchId);
 		}
-		const announcement = { index, kind: resolvedKind, joined: false, batchId, announcer };
+		const announcement = { call, index, kind, joined: false, batchId, announcer };
 		this.announcements.set(identity, announcement);
 		this.releaseClearedWaiters();
-		return () => {
-			// Detached completion may outlive a new wave that reused the provider's call id.
-			if (this.announcements.get(identity) === announcement) this.retire(callId, announcer);
-		};
+		return () => this.removeAnnouncement(identity, announcement);
 	}
 
-	retire(callId: string, announcer?: string): void {
-		if (!this.announcements.delete(ownedCallId(callId, announcer))) return;
+	retire(call: AnnouncedCall, announcer?: string): void {
+		const identity = ownedCallId(call.id, announcer);
+		const announcement = this.announcements.get(identity);
+		if (announcement?.call === call) this.removeAnnouncement(identity, announcement);
+	}
+
+	private removeAnnouncement(identity: string, announcement: ToolCallAnnouncement): void {
+		if (this.announcements.get(identity) !== announcement) return;
+		this.announcements.delete(identity);
+		const { announcer } = announcement;
 		let hasOtherForOwner = false;
 		for (const item of this.announcements.values()) {
 			if (item.announcer === announcer) {
@@ -585,35 +566,9 @@ export function disposeMutationLockScope(key: string): void {
 	if (scope.users === 0) scope.requestDispose();
 }
 
-/**
- * Record a reserved tool call at its emission position, before any body in the wave starts.
- *
- * `kind` says what the call does: `"mutation"` (or the legacy `true`) for a call whose tool declared
- * a file mutation target, `"shell"` for a command run, `"other"` (or the legacy `false`) for
- * anything else. Every reserved call is announced, because that is how a command run learns its own
- * emission index; a run announced as `"other"` declares itself a shell run when it takes the lock.
- * `batchId` names the reservation wave; a wave with a new identity retires whatever the previous one
- * left behind, which can never join any more - its results already produced the assistant message
- * this wave belongs to. `scope` names the shared lock; `announcer` names the session-local id owner.
- * Returns an idempotent release fenced to this exact announcement, safe after call-id reuse.
- */
-export function announceToolCall(
-	callId: string,
-	index: number,
-	kind: boolean | ToolCallKind,
-	batchId?: string,
-	scope?: string,
-	announcer?: string,
-): () => void {
-	return getMutationLockScope(scope).announce(callId, index, kind, batchId, announcer);
-}
-
-/**
- * Drop a call's announcement at its terminal, whether or not it ever joined the lock. An aborted or
- * preflight-rejected write must never park a later command run for the rest of the batch.
- */
-export function retireToolCall(callId: string, scope?: string, announcer?: string): void {
-	getMutationLockScope(scope).retire(callId, announcer);
+/** A detached terminal must neither create a new scope nor retire a newer call with the same id. */
+export function retireToolCall(call: AnnouncedCall, scope = DEFAULT_MUTATION_SCOPE, announcer?: string): void {
+	mutationLockScopes.get(scope)?.retire(call, announcer);
 }
 
 /**

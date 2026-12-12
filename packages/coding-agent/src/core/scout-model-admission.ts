@@ -6,10 +6,11 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { ModelRegistry } from "./model-registry.ts";
 import { resolveCliModel } from "./model-resolver.ts";
-import { evaluateSurfaceFitness } from "./model-router/fitness-gate.ts";
+import { evaluateModelFitness, formatFitnessVerdict } from "./model-router/fitness-gate.ts";
 import { resolveModelToolProtocol } from "./model-tool-protocol.ts";
 import { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
+import { formatModelRef } from "./models/model-identity.ts";
 
 export async function resolveScoutModel(
 	modelRegistry: ModelRegistry,
@@ -25,10 +26,10 @@ export async function resolveScoutModel(
 	if (!model) {
 		return { failure: `no scout model matched ${modelSetting}` };
 	}
+	const modelRef = formatModelRef(model);
 	if (isModelExhausted(model)) {
-		return { failure: `${model.provider}/${model.id} exhausted: quota` };
+		return { failure: `${modelRef} exhausted: quota` };
 	}
-	const modelRef = `${model.provider}/${model.id}`;
 	const adaptation = ModelAdaptationStore.forAgentDir(agentDir).get(modelRef);
 	const protocolResolution = resolveModelToolProtocol({
 		model,
@@ -36,14 +37,12 @@ export async function resolveScoutModel(
 		adaptation,
 	});
 	if (modelSetting === "auto") {
-		const fitness = FitnessStore.forAgentDir(agentDir)
-			.getForHost()
-			.find((entry) => entry.model === modelRef);
-		const verdict = evaluateSurfaceFitness("scout_auto", fitness?.report);
+		const fitness = FitnessStore.forAgentDir(agentDir).createReportLookup();
+		const verdict = evaluateModelFitness("scout_auto", model, fitness);
 		if (!verdict.fit) {
 			return verdict.reason === "unprobed"
 				? { failure: `${modelRef} unprobed — run /fitness before auto-selection` }
-				: { failure: `${modelRef} unfit (${verdict.lane} ${verdict.succeeded}/${verdict.total})` };
+				: { failure: `${modelRef} ${formatFitnessVerdict(verdict)}` };
 		}
 		const toolProbe = adaptation.toolProbe;
 		if (!toolProbe) {
@@ -63,7 +62,7 @@ export async function resolveScoutModel(
 	}
 	const auth = await modelRegistry.getApiKeyAndHeaders(model);
 	if (!auth.ok) {
-		return { failure: auth.error ?? `no usable auth for scout model ${model.provider}/${model.id}` };
+		return { failure: auth.error ?? `no usable auth for scout model ${modelRef}` };
 	}
 	return {
 		model,
@@ -78,7 +77,7 @@ export async function resolveScoutModel(
 
 function findFastContextModel(modelRegistry: ModelRegistry) {
 	return modelRegistry.getAll().find((model) => {
-		const text = `${model.provider}/${model.id} ${model.name}`.toLowerCase();
+		const text = `${formatModelRef(model)} ${model.name}`.toLowerCase();
 		return text.includes("fastcontext");
 	});
 }

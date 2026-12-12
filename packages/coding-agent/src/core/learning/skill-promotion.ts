@@ -24,7 +24,12 @@ export function prepareSkillPromotion(rawName: string, description: string, body
 		expectedDigest: computeSkillDigest(content),
 		instructions: "Archive only the exact promoted SKILL.md definition; retain other files in its directory.",
 	};
-	return { name, content, rollback };
+	return {
+		kind: "promote_skill" as const,
+		content,
+		rollback,
+		promote: (agentDir: string) => promoteReflectionSkill(agentDir, name, content, rollback),
+	};
 }
 
 /**
@@ -32,9 +37,7 @@ export function prepareSkillPromotion(rawName: string, description: string, body
  * user skill. Best-effort; never clobbers an existing (hand-authored) skill of the same name. The
  * overlap audit runs before the write — a draft only reaches here once it has cleared it.
  */
-export function promoteReflectionSkill(agentDir: string, rawName: string, description: string, body: string) {
-	const prepared = prepareSkillPromotion(rawName, description, body);
-	if (!prepared) return { applied: false };
+function promoteReflectionSkill(agentDir: string, name: string, content: string, rollback: LearningRollbackPlan) {
 	try {
 		const skillsDir = resourceDir("skills", agentDir);
 		mkdirSync(skillsDir, { recursive: true });
@@ -42,16 +45,16 @@ export function promoteReflectionSkill(agentDir: string, rawName: string, descri
 			skillsDir,
 			() => {
 				const root = realpathSync(skillsDir);
-				const dir = join(root, prepared.name);
+				const dir = join(root, name);
 				const file = join(dir, "SKILL.md");
 				if (existsSync(file)) return { applied: false };
 				mkdirSync(dir, { recursive: true });
 				if (realpathSync(dir) !== dir || dirname(dir) !== root) return { applied: false };
 				withSkillDefinitionLock(file, root, (canonicalFile) => {
 					if (canonicalFile !== file) throw new Error("Skill promotion target changed");
-					writeFileSync(canonicalFile, prepared.content, { encoding: "utf8", flag: "wx" });
+					writeFileSync(canonicalFile, content, { encoding: "utf8", flag: "wx" });
 				});
-				return { applied: true, rollback: prepared.rollback };
+				return { applied: true, rollback };
 			},
 			{ retries: 0, realpath: true },
 		);

@@ -6,7 +6,12 @@ import { OUTWARD_DRAFT_CUSTOM_TYPE, type OutwardDraftRecord } from "../../../../
 import { piChatExtension } from "../../../../src/core/chat/extension.ts";
 import { sessionMeshId } from "../../../../src/core/chat/identity.ts";
 import type { AgentSendResult } from "../../../../src/core/chat/mesh.ts";
-import { openChatInbox } from "../../../../src/core/chat/state.ts";
+import {
+	createDefaultChatConfig,
+	openChatInbox,
+	readChatConfig,
+	writeChatState,
+} from "../../../../src/core/chat/state.ts";
 import type { ExtensionRunner } from "../../../../src/core/extensions/runner.ts";
 import { emitSessionShutdownEvent } from "../../../../src/core/extensions/runner.ts";
 import type { ExtensionUIContext } from "../../../../src/core/extensions/types.ts";
@@ -55,6 +60,13 @@ async function callTool(session: AgentSession, name: string, params: Record<stri
 export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void> {
 	const { trace } = world;
 	const stateRoot = `${world.agentDir}-pi-chat-state`;
+	const configRoot = `${stateRoot}-setup`;
+	const config = { ...createDefaultChatConfig(new Date(0)), extra: "preserved" };
+	writeChatState(configRoot, "config", config);
+	config.broadcastEnabled = true;
+	writeChatState(configRoot, "config", config);
+	expect(readChatConfig(configRoot)).toEqual(config);
+	expect(Number(world.io.statSync(join(configRoot, "config.json")).mode) & 0o777).toBe(0o600);
 	const agentDirA = `${world.agentDir}-pi-chat-a`;
 	const agentDirB = `${world.agentDir}-pi-chat-b`;
 	const managerA = world.createSessionManager(agentDirA);
@@ -144,6 +156,10 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 	expect(listed.text, "A sees B by B's session id").toContain(meshIdB);
 	expect(listed.text, "A names itself by its own session id").toContain(`self: `);
 	expect(listed.text).toContain(meshIdA);
+	const withSelf = await callTool(sessionA, "list_peers", { includeSelf: true });
+	const selfRows = withSelf.text.split("\n").filter((line) => line.startsWith(`${meshIdA} |`));
+	expect(selfRows).toHaveLength(1);
+	expect(selfRows[0]).not.toContain("offline");
 
 	// Control: with both sessions on the mesh a message is delivered live, not held.
 	const liveTurn = expectTurn("pi-chat-live-turn", "Read the live message.");
@@ -174,6 +190,15 @@ export async function runJourney1PiChatPhase(world: HarnessWorld): Promise<void>
 
 	// B's session ends; the mesh loses its broker and A takes the role on its next send.
 	await dispose(sessionB, "B's first disposal");
+	writeChatState(stateRoot, "config", config);
+	const broadcast = await callTool(sessionA, "agent_send", {
+		to: ["*"],
+		message: "live announcement",
+		messageId: "leg-broadcast-1",
+		timeoutMs: TOOL_TIMEOUT_MS,
+	});
+	expectStatus(broadcast, "offline", "a broadcast to an absent peer is never held");
+	expect(world.io.existsSync(inboxDir) ? world.io.readdirSync(inboxDir) : []).toEqual([]);
 	const held = await callTool(sessionA, "agent_send", {
 		to: meshIdB,
 		message: "held for you",

@@ -6,8 +6,8 @@
  * sequence, so a redelivery after restart is the same input and never a second wake.
  */
 
-import { createHash } from "node:crypto";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { renderCommsStateLine, type TaskBrief } from "../comms/comms-records.ts";
 import type { Outcome } from "../delegation/worker-outcome-contract.ts";
 import { describeOutcomeForHandoff } from "../delegation/worker-outcome-words.ts";
@@ -284,7 +284,7 @@ export function planUpdateDelivery(
 	};
 	return {
 		deliveryId: planUpdateDeliveryId(view.planId, input),
-		payloadDigest: createHash("sha256").update(JSON.stringify(message)).digest("hex"),
+		payloadDigest: sha256Json(message),
 		message,
 		origin,
 		...(view.goalId ? { goalId: view.goalId } : {}),

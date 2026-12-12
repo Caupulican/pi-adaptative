@@ -7,19 +7,30 @@
  * sole visibility boundary. Unreferenced pages left by a failed transaction are safe to sweep later.
  */
 
-import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
-import { isMissingFileError, writeFileAtomic } from "../util/atomic-file.ts";
+import { domainSha256, sha256Hex } from "../../kernel/utils/sha256.ts";
+import { isMissingFileError, readDirectoryNamesIfPresent, writeFileAtomic } from "../util/atomic-file.ts";
 import { assertBoundedReadActive, type BoundedReadOptions, readBoundedTextFile } from "../util/bounded-file.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { hasOnlyKeys, isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 export const TRANSCRIPT_SUMMARY_METADATA_STORAGE_VERSION = 1;
 
+/** Remove an unreferenced summary file at or before the cutoff. A concurrent removal is not ours to report. */
+export async function removeSummaryOrphan(path: string, cutoff: number): Promise<boolean> {
+	try {
+		if ((await fs.stat(path)).mtimeMs > cutoff) return false;
+		await fs.unlink(path);
+		return true;
+	} catch (error) {
+		if (isMissingFileError(error)) return false;
+		throw error;
+	}
+}
+
 const ROOT_KIND = "transcript_summary_metadata_root";
 const PAGE_KIND = "transcript_summary_metadata_page";
-const DIGEST_PATTERN = /^[a-f0-9]{64}$/;
 const MAX_TREE_DEPTH = 512;
 /** In-memory page cache bound in bytes of page text. Pages are immutable and content-addressed, so eviction only costs a re-read. */
 const MAX_CACHED_PAGE_BYTES = 32 * 1024 * 1024;
@@ -102,19 +113,11 @@ export class TranscriptSummaryMetadataPageError extends Error {
 	}
 }
 
-function digest(text: string): string {
-	return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-function isNonNegativeInteger(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
 function isTable(value: unknown): value is TranscriptSummaryMetadataTable {
 	return TRANSCRIPT_SUMMARY_METADATA_TABLES.some((table) => table === value);
 }
 
-function emptyRoots(): TranscriptSummaryMetadataRoots {
+export function emptyTranscriptSummaryMetadataRoots(): TranscriptSummaryMetadataRoots {
 	return {
 		sessions: null,
 		acceptedNodes: null,
@@ -133,7 +136,7 @@ export function createTranscriptSummaryMetadataRoot(input: {
 	writerFence: number;
 	revision: number;
 	forgetRevisionApplied?: number;
-	tables?: TranscriptSummaryMetadataRoots;
+	tables: TranscriptSummaryMetadataRoots;
 }): TranscriptSummaryMetadataRoot {
 	const body: Omit<TranscriptSummaryMetadataRoot, "digest"> = {
 		storageVersion: TRANSCRIPT_SUMMARY_METADATA_STORAGE_VERSION,
@@ -142,9 +145,9 @@ export function createTranscriptSummaryMetadataRoot(input: {
 		writerFence: input.writerFence,
 		revision: input.revision,
 		...(input.forgetRevisionApplied !== undefined ? { forgetRevisionApplied: input.forgetRevisionApplied } : {}),
-		tables: input.tables ?? emptyRoots(),
+		tables: input.tables,
 	};
-	return { ...body, digest: digest(rootBody(body)) };
+	return { ...body, digest: sha256Hex(rootBody(body)) };
 }
 
 export function serializeTranscriptSummaryMetadataRoot(root: TranscriptSummaryMetadataRoot): string {
@@ -174,23 +177,22 @@ export function parseTranscriptSummaryMetadataRoot(raw: string): TranscriptSumma
 		return { status: "corrupt", reason: "metadata root has an unknown field" };
 	if (
 		value.storageVersion !== TRANSCRIPT_SUMMARY_METADATA_STORAGE_VERSION ||
-		!isNonNegativeInteger(value.schemaVersion) ||
-		!isNonNegativeInteger(value.writerFence) ||
-		!isNonNegativeInteger(value.revision) ||
-		(value.forgetRevisionApplied !== undefined && !isNonNegativeInteger(value.forgetRevisionApplied)) ||
+		!isNonNegativeSafeInteger(value.schemaVersion) ||
+		!isNonNegativeSafeInteger(value.writerFence) ||
+		!isNonNegativeSafeInteger(value.revision) ||
+		(value.forgetRevisionApplied !== undefined && !isNonNegativeSafeInteger(value.forgetRevisionApplied)) ||
 		!isPlainRecord(value.tables) ||
-		typeof value.digest !== "string" ||
-		!DIGEST_PATTERN.test(value.digest)
+		!isSha256Hex(value.digest)
 	) {
 		return { status: "corrupt", reason: "metadata root fields are invalid" };
 	}
 	if (Object.keys(value.tables).some((key) => !isTable(key))) {
 		return { status: "corrupt", reason: "metadata root names an unknown table" };
 	}
-	const tables = emptyRoots();
+	const tables = emptyTranscriptSummaryMetadataRoots();
 	for (const table of TRANSCRIPT_SUMMARY_METADATA_TABLES) {
 		const root = value.tables[table];
-		if (root !== null && (typeof root !== "string" || !DIGEST_PATTERN.test(root))) {
+		if (root !== null && !isSha256Hex(root)) {
 			return { status: "corrupt", reason: `metadata table ${table} has an invalid root` };
 		}
 		tables[table] = root;
@@ -206,10 +208,6 @@ export function parseTranscriptSummaryMetadataRoot(raw: string): TranscriptSumma
 	return { status: "ok", root };
 }
 
-function pagePriority(table: TranscriptSummaryMetadataTable, key: string): string {
-	return digest(`${table}\0${key}`);
-}
-
 function comparePriority(left: MetadataPage, right: MetadataPage): number {
 	const byPriority = left.priority.localeCompare(right.priority);
 	return byPriority !== 0 ? byPriority : left.key.localeCompare(right.key);
@@ -217,18 +215,17 @@ function comparePriority(left: MetadataPage, right: MetadataPage): number {
 
 function isPage(value: unknown): value is MetadataPage {
 	if (!isPlainRecord(value)) return false;
-	const allowed = new Set(["storageVersion", "kind", "table", "key", "value", "priority", "left", "right"]);
+
 	return (
-		Object.keys(value).every((key) => allowed.has(key)) &&
+		hasOnlyKeys(value, ["storageVersion", "kind", "table", "key", "value", "priority", "left", "right"]) &&
 		value.storageVersion === TRANSCRIPT_SUMMARY_METADATA_STORAGE_VERSION &&
 		value.kind === PAGE_KIND &&
 		isTable(value.table) &&
 		typeof value.key === "string" &&
-		typeof value.priority === "string" &&
-		DIGEST_PATTERN.test(value.priority) &&
-		(value.left === null || (typeof value.left === "string" && DIGEST_PATTERN.test(value.left))) &&
-		(value.right === null || (typeof value.right === "string" && DIGEST_PATTERN.test(value.right))) &&
-		value.priority === pagePriority(value.table, value.key)
+		isSha256Hex(value.priority) &&
+		(value.left === null || isSha256Hex(value.left)) &&
+		(value.right === null || isSha256Hex(value.right)) &&
+		value.priority === domainSha256(value.table, value.key)
 	);
 }
 
@@ -296,7 +293,7 @@ export class TranscriptSummaryMetadataPages {
 				throw new TranscriptSummaryMetadataPageError(`metadata page ${id} is missing`, path);
 			throw error;
 		}
-		if (digest(raw) !== id) {
+		if (sha256Hex(raw) !== id) {
 			throw new TranscriptSummaryMetadataPageError(`metadata page ${id} content digest does not match`, path, raw);
 		}
 		let value: unknown;
@@ -318,7 +315,7 @@ export class TranscriptSummaryMetadataPages {
 
 	private async writePage(page: MetadataPage): Promise<string> {
 		const raw = `${JSON.stringify(page)}\n`;
-		const id = digest(raw);
+		const id = sha256Hex(raw);
 		await writeFileAtomic(this.pagePath(id), raw, { mode: 0o600 });
 		this.writtenSinceSweep += 1;
 		// The cached page is what a read of the file would parse, never the caller's objects.
@@ -339,7 +336,7 @@ export class TranscriptSummaryMetadataPages {
 			table,
 			key,
 			value,
-			priority: pagePriority(table, key),
+			priority: domainSha256(table, key),
 			left,
 			right,
 		};
@@ -570,42 +567,15 @@ export class TranscriptSummaryMetadataPages {
 		this.livePages = reachable.size;
 		this.writtenSinceSweep = 0;
 		const removed: string[] = [];
-		let prefixes: string[];
-		try {
-			prefixes = await fs.readdir(this.pagesDir);
-		} catch (error) {
-			if (isMissingFileError(error)) return removed;
-			throw error;
-		}
-		for (const prefix of prefixes) {
+		for (const prefix of await readDirectoryNamesIfPresent(this.pagesDir)) {
 			const directory = join(this.pagesDir, prefix);
-			let names: string[];
-			try {
-				names = await fs.readdir(directory);
-			} catch (error) {
-				if (isMissingFileError(error)) continue;
-				throw error;
-			}
-			for (const name of names) {
+			for (const name of await readDirectoryNamesIfPresent(directory)) {
 				if (name.includes(".corrupt.")) continue;
 				const id = name.endsWith(".json") ? name.slice(0, -5) : undefined;
 				if (id !== undefined && reachable.has(id)) continue;
-				const path = join(directory, name);
-				let mtimeMs: number;
-				try {
-					mtimeMs = (await fs.stat(path)).mtimeMs;
-				} catch (error) {
-					if (isMissingFileError(error)) continue;
-					throw error;
-				}
-				if (mtimeMs > cutoff) continue;
-				try {
-					await fs.unlink(path);
-					if (id !== undefined) this.forget(id);
-					removed.push(`metadata-pages/${prefix}/${name}`);
-				} catch (error) {
-					if (!isMissingFileError(error)) throw error;
-				}
+				if (!(await removeSummaryOrphan(join(directory, name), cutoff))) continue;
+				if (id !== undefined) this.forget(id);
+				removed.push(`metadata-pages/${prefix}/${name}`);
 			}
 		}
 		return removed;

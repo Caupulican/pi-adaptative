@@ -8,7 +8,13 @@ import { formatArtifactNotice, packToolOutput } from "../context/tool-output-pac
 import type { ToolDefinition } from "../extensions/types.ts";
 import { acceptReflexPlan, type ReflexPlan } from "../toolkit/reflex-interpreter.ts";
 import { matchToolkitScript, type ToolkitScript } from "../toolkit/script-registry.ts";
-import type { ScriptExecution } from "../toolkit/script-runner.ts";
+import { prepareToolkitScript, type ScriptExecution, type ToolkitScriptAuthorizer } from "../toolkit/script-runner.ts";
+
+export type {
+	ToolkitScriptAuthorizationDecision,
+	ToolkitScriptAuthorizationRequest,
+	ToolkitScriptAuthorizer,
+} from "../toolkit/script-runner.ts";
 
 const INCOMPLETE_EXECUTION_FAILURE_CODE = "toolkit_execution_incomplete";
 
@@ -33,27 +39,6 @@ export interface RunToolkitScriptDetails {
 	shortlist?: string[];
 	artifactId?: string;
 }
-
-export interface ToolkitScriptAuthorizationRequest {
-	/** Exact registered script selected by the resolver. */
-	readonly script: ToolkitScript;
-	/** Exact normalized arguments passed to the script. */
-	readonly args: readonly string[];
-}
-
-export interface ToolkitScriptAuthorizationDecision {
-	/** Whether execution is authorized by an existing host grant or verified intent. */
-	authorized: boolean;
-	/** Actionable explanation if denied or requiring confirmation. */
-	reason?: string;
-	/** The policy's own next action for the model (`BeforeToolCallResult.correction`). */
-	correction?: string;
-}
-
-export type ToolkitScriptAuthorizer = (
-	request: ToolkitScriptAuthorizationRequest,
-	signal?: AbortSignal,
-) => Promise<ToolkitScriptAuthorizationDecision> | ToolkitScriptAuthorizationDecision;
 
 export interface RunToolkitScriptDependencies {
 	getScripts: () => ToolkitScript[];
@@ -155,30 +140,23 @@ export function createRunToolkitScriptToolDefinition(deps: RunToolkitScriptDepen
 			}
 
 			const matchedScript = interpreted?.script ?? (match as { script: ToolkitScript }).script;
-			const finalArgs = input.args ?? interpreted?.args ?? [];
-			// Freeze/copy the selected script and arguments before awaiting authorization; execute that exact snapshot.
-			const immutableScript: ToolkitScript = Object.freeze({ ...matchedScript });
-			const immutableArgs: readonly string[] = Object.freeze([...finalArgs]);
-
-			if (deps.authorize) {
-				const decision = await deps.authorize(
-					{
-						script: immutableScript,
-						args: immutableArgs,
-					},
-					signal,
-				);
-				signal?.throwIfAborted();
-				if (!decision.authorized) {
-					// A host refusal is a policy denial: its correction reaches the failure record's next action.
+			// Explicit args win over interpreter suggestions.
+			const prepared = await prepareToolkitScript(
+				matchedScript,
+				input.args ?? interpreted?.args ?? [],
+				deps.authorize,
+				signal,
+			);
+			const { script: immutableScript, args: immutableArgs } = prepared;
+			if (!prepared.authorized) {
+				if (prepared.refusal) {
 					throw new AgentToolPolicyDeniedError(
-						decision.reason ??
+						prepared.refusal.reason ??
 							`"${immutableScript.name}" execution is not authorized by the host policy. Confirm with the operator before running.`,
 						undefined,
-						decision.correction,
+						prepared.refusal.correction,
 					);
 				}
-			} else if (immutableScript.danger) {
 				return {
 					content: [
 						{
@@ -190,10 +168,7 @@ export function createRunToolkitScriptToolDefinition(deps: RunToolkitScriptDepen
 					isError: true,
 				};
 			}
-
 			signal?.throwIfAborted();
-
-			// Explicit args from the caller win; a brain-extracted arg list fills in for fuzzy requests.
 			const execution = await deps.execute(immutableScript, immutableArgs, signal);
 			const hasExit = Number.isSafeInteger(execution.exitCode);
 			const failed = !hasExit || execution.exitCode !== 0 || execution.timedOut;

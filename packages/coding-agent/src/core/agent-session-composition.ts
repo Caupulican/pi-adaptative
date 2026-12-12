@@ -3,9 +3,8 @@
  * rules, adaptive-runtime attachment, context-composition dashboard report, and toolkit execution.
  */
 
-import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
-import { type Api, type Message, type Model, planToolSchemaDisclosure } from "@caupulican/pi-ai";
+import { type Api, type Model, planToolSchemaDisclosure } from "@caupulican/pi-ai";
 import type { Agent } from "../kernel/agent.ts";
 import { projectToolsForProvider } from "../kernel/provider-tool-projection.ts";
 import { classifyFailure } from "../kernel/reliability/classifier.ts";
@@ -24,7 +23,6 @@ import { formatForegroundEnvelopeObservation } from "./autonomy/foreground-envel
 import type { LaneRecord } from "./autonomy/lane-tracker.ts";
 import type { BackgroundLaneController } from "./background-lane-controller.ts";
 import type { BackgroundLaneControllerDeps } from "./background-lane-deps.ts";
-import type { BashExecutionController } from "./bash-execution-controller.ts";
 import type { createRetentionDecisionEngine } from "./compaction/retention-decision-engine.ts";
 import type { SelfCompactionController } from "./compaction/self-compaction-controller.ts";
 import type { CurationTelemetrySnapshot } from "./context/brain-curator.ts";
@@ -86,7 +84,11 @@ import type { AccountModelCatalog } from "./model-router/account-models.ts";
 import type { ModelRouterController } from "./model-router-controller.ts";
 import { assertCurrentGoalObjective } from "./objective-execution/current-objective-execution.ts";
 import { createRepoGitDelivery } from "./objective-execution/delivery-proof.ts";
-import type { ExecutionLoopMode, ObjectiveExecutionController } from "./objective-execution/index.ts";
+import type {
+	ExecutionLoopMode,
+	ObjectiveExecutionController,
+	ObjectiveExecutionControllerDeps,
+} from "./objective-execution/index.ts";
 import { LedgerRouteCheckpoints } from "./objective-execution/ledger-route-checkpoints.ts";
 import type { ObjectiveRoute, RetrievalDisposition } from "./objective-execution/objective-route.ts";
 import {
@@ -102,7 +104,7 @@ import {
 	SessionOperatorProjection,
 } from "./operator-projection/session-operator-projection.ts";
 import type { AdaptationProjection } from "./operator-projection/types.ts";
-import type { TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
+import { NONTERMINAL_WORKER_ATTEMPT_STATUSES, type TaskRuntimeProjection } from "./orchestration/task-runtime-state.ts";
 import { goalObjectiveId } from "./orchestration/work-state-projection.ts";
 import { ReturnBriefController } from "./owner-decisions/return-brief-controller.ts";
 import type { OwnerInputLedger } from "./owner-input-ledger.ts";
@@ -118,7 +120,7 @@ import type { ReflectionController } from "./reflection-controller.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { RuntimeBuilder } from "./runtime-builder.ts";
 import type { SessionEdgeIntentController } from "./session-edge-intent-controller.ts";
-import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
+import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import type { SessionSemanticPlaneController } from "./session-semantic-plane-controller.ts";
 import type { SessionWorkState } from "./session-work-state.ts";
 import type { ResolvedEdgeSettings, ResolvedLearningPolicySettings } from "./settings/settings-schema.ts";
@@ -127,6 +129,7 @@ import type { SkillVaultController } from "./skill-vault.ts";
 import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
 import { WorkerSemanticSupervisor } from "./supervision/worker-semantic-supervisor.ts";
 import { type WorkerControlPort, WorkerSupervisionCoordinator } from "./supervision/worker-supervision-coordinator.ts";
+import { SystemOneDisabledError } from "./system-one/access.ts";
 import { sameLaneVerificationDirective } from "./system-one/control-directive.ts";
 import type { SystemOneController } from "./system-one/controller.ts";
 import type { SystemOneWorkerControl } from "./system-one/worker-control.ts";
@@ -249,13 +252,7 @@ export function createSessionWorkerSupervision(deps: SessionWorkerSupervisionWir
 		// Stale only when the attempt is known to have ended; an unknown status is not evidence of that.
 		isAttemptLive: (attemptId) => {
 			const status = deps.getTaskRuntimeSnapshot()?.attempts[attemptId]?.status;
-			return (
-				status === undefined ||
-				status === "queued" ||
-				status === "leased" ||
-				status === "running" ||
-				status === "suspended"
-			);
+			return status === undefined || NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(status);
 		},
 	});
 }
@@ -348,9 +345,7 @@ export function createSessionProjectRules(deps: SessionProjectRulesWiringDeps): 
 		getDecisionEngine: () => deps.systemOne.semanticDecisionEngine(),
 		isSystemOneConfigured: () => deps.systemOne.configured,
 		recordRepairWork: (repair) => {
-			runOrQueueSessionMutation(deps.sessionManager, () =>
-				deps.sessionManager.appendCustomEntry(PROJECT_RULE_REPAIR_CUSTOM_TYPE, repair),
-			);
+			runOrQueueCustomEntry(deps.sessionManager, PROJECT_RULE_REPAIR_CUSTOM_TYPE, repair);
 		},
 		emitViolation: (result) => {
 			const violation = result.violations[0];
@@ -361,7 +356,8 @@ export function createSessionProjectRules(deps: SessionProjectRulesWiringDeps): 
 						? (result.summaryEvent ?? "Project rule advice unavailable")
 						: `Project rule violation blocks this transition: ${result.summaryEvent ?? violation?.explanation ?? "unspecified"}`,
 			});
-			if (result.verificationRequired) {
+			// The objective loop issues postflight and completion directives after checking currentness.
+			if (result.verificationRequired && violation?.phase === "mutation") {
 				deps
 					.getSystemOneController()
 					?.noteControlDirective(
@@ -509,6 +505,45 @@ export function attachSessionAdaptiveRuntime(
 				deps.sessionManager.getSessionId(),
 			),
 		});
+		// A directory lease may be admitted after System One was switched off.
+		const controller = () => {
+			const current = deps.getSystemOneController();
+			if (!current) throw new SystemOneDisabledError();
+			return current;
+		};
+		const systemOne: NonNullable<ObjectiveExecutionControllerDeps["systemOne"]> = {
+			get adapter() {
+				return controller().adapter;
+			},
+			snapshot: () => controller().store.snapshot(),
+			completionView: (signal) => controller().completionView(signal),
+			executeCompletionTransaction: (isBugFix, options) =>
+				deps.runtimeBuilder.withTaskDirectoryContext(
+					() => controller().executeCompletionTransaction(isBugFix, options),
+					options?.signal,
+				),
+			commitTerminalCompletion: (input, options) =>
+				deps.runtimeBuilder.withTaskDirectoryContext(
+					() =>
+						controller().commitTerminalCompletion(input, {
+							...options,
+							assertCurrent: () => {
+								controller();
+								options?.assertCurrent?.();
+							},
+						}),
+					options?.signal,
+				),
+			validateObjectivePostflight: (objectiveId, route) =>
+				deps.runtimeBuilder.withTaskDirectoryContext(() => {
+					assertCurrentGoalObjective(objectiveId, deps.getGoalStateSnapshot());
+					return controller().validatePostflight(route.route, "objective", route);
+				}),
+			syncOwnerCorrection: (entryId) => controller().syncCanonicalTruth(entryId),
+			peekControlDirective: () => controller().peekControlDirective(),
+			consumeControlDirective: (directive) => controller().consumeControlDirective(directive),
+			noteControlDirective: (directive) => controller().noteControlDirective(directive),
+		};
 		stack.objectiveController.bindSessionExecutors({
 			rootExecutor: deps.goals.objectiveRootExecutor(),
 			reviewCorrectedOutcome: async (id, signal) => {
@@ -538,7 +573,7 @@ export function attachSessionAdaptiveRuntime(
 					objectiveId === goalObjectiveId(goal.goalId) &&
 					goal.requirements.some((item) => item.status === "open")
 				)
-					return deps.goals.getRuntimeSnapshot({ maxStallTurns: 0 }).runnableRequirementIds;
+					return deps.goals.getRuntimeSnapshot({ maxStallTurns: 0 }).continuation.runnableRequirementIds;
 			},
 			retrieval: {
 				reportsAdmission: true,
@@ -597,39 +632,9 @@ export function attachSessionAdaptiveRuntime(
 				});
 				return releaseExecutor ? { releaseExecutor } : {};
 			})(),
-			...(() => {
-				const systemOneController = deps.getSystemOneController();
-				return systemOneController
-					? {
-							systemOne: {
-								get adapter() {
-									return systemOneController.adapter;
-								},
-								snapshot: () => systemOneController.store.snapshot(),
-								completionView: (signal) => systemOneController.completionView(signal),
-								executeCompletionTransaction: (isBugFix, options) =>
-									deps.runtimeBuilder.withTaskDirectoryContext(() =>
-										deps.getSystemOneController()!.executeCompletionTransaction(isBugFix, options),
-									),
-								commitTerminalCompletion: (input, options) =>
-									deps.runtimeBuilder.withTaskDirectoryContext(() =>
-										deps.getSystemOneController()!.commitTerminalCompletion(input, options),
-									),
-								validateObjectivePostflight: (objectiveId) =>
-									deps.runtimeBuilder.withTaskDirectoryContext(() => {
-										assertCurrentGoalObjective(objectiveId, deps.getGoalStateSnapshot());
-										return deps.getSystemOneController()!.validateObjectivePostflight(objectiveId);
-									}),
-								syncOwnerCorrection: (entryId) => systemOneController.syncCanonicalTruth(entryId),
-								peekControlDirective: () => deps.getSystemOneController()!.peekControlDirective(),
-								consumeControlDirective: (directive) =>
-									deps.getSystemOneController()!.consumeControlDirective(directive),
-								noteControlDirective: (directive) =>
-									deps.getSystemOneController()!.noteControlDirective(directive),
-							},
-						}
-					: {};
-			})(),
+			get systemOne() {
+				return deps.getSystemOneController() && systemOne;
+			},
 			...(deps.getExecutionLoopMode() ? { mode: deps.getExecutionLoopMode() } : {}),
 		});
 	}
@@ -729,19 +734,13 @@ export function buildSessionContextCompositionReport(deps: SessionContextComposi
 				item.enforced && item.projectionPlacement === "tail_overlay" && typeof item.originalChars === "number",
 		)
 		.reduce((sum, item) => sum + projectionTokens(item), 0);
-	const deferredToolNames = deps.model
-		? planToolSchemaDisclosure(deps.model, projectToolsForProvider(deps.agent.state.tools)).deferredToolNames
-		: undefined;
+	const tools = projectToolsForProvider(deps.agent.state.tools);
+	const deferredToolNames = deps.model ? planToolSchemaDisclosure(deps.model, tools).deferredToolNames : undefined;
 	return buildContextCompositionReport({
 		systemPrompt: requestSystemPrompt ?? "",
 		deferredToolNames,
-		tools: deps.agent.state.tools.map((tool) => ({
-			name: tool.name,
-			description: tool.description,
-			providerDescription: tool.providerDescription,
-			parameters: tool.parameters,
-			source: extensionToolNames.has(tool.name) ? ("extension" as const) : ("built-in" as const),
-		})),
+		tools,
+		extensionToolNames,
 		extensions: extensions.map((extension) => ({
 			name: basename(extension.path),
 			path: extension.path,
@@ -788,16 +787,8 @@ export function buildSessionContextCompositionReport(deps: SessionContextComposi
 	});
 }
 
-export interface SessionToolkitHitDeps {
-	readonly agent: Agent;
-	/** The session's message persistence (the foreground lifecycle's): a persisted owner message is delivered there. */
-	persistMessage(message: Message): void;
-	readonly bash: Pick<BashExecutionController, "recordBashResult">;
-	emit(event: AgentSessionEvent): void;
-}
-
 /** Wrap a zero-arg notification callback so repeated invocation across dual commit/dispatch paths fires once. */
-export function onceCallback(callback: (() => void) | undefined): (() => void) | undefined {
+function onceCallback(callback: (() => void) | undefined): (() => void) | undefined {
 	if (!callback) return undefined;
 	let fired = false;
 	return () => {
@@ -828,57 +819,6 @@ export function bindSubmissionInputOptions<TEnded>(
 	return onDispatched;
 }
 
-export async function dispatchToolkitHit(
-	run: (
-		scriptName: string,
-		messages: readonly AgentMessage[],
-		signal?: AbortSignal,
-		onDispatched?: () => void,
-	) => Promise<void>,
-	scriptName: string,
-	messages: readonly AgentMessage[],
-	signal: AbortSignal | undefined,
-	onDispatched: (() => void) | undefined,
-): Promise<void> {
-	await run(scriptName, messages, signal, onceCallback(onDispatched));
-}
-
-export async function runToolkitHit(
-	deps: SessionToolkitHitDeps,
-	scriptName: string,
-	turnMessages: readonly AgentMessage[],
-	signal?: AbortSignal,
-	onDispatched?: () => void,
-): Promise<void> {
-	const tool = deps.agent.state.tools.find((candidate) => candidate.name === "run_toolkit_script");
-	if (!tool) return;
-	for (const message of turnMessages) {
-		if (message.role !== "user") continue;
-		deps.agent.appendMessage(message);
-		deps.persistMessage(message);
-		deps.emit({ type: "message_end", message });
-	}
-	onDispatched?.();
-	const command = `run_toolkit_script ${scriptName}`;
-	let output: string;
-	let exitCode: number | undefined;
-	try {
-		const result = await tool.execute(`toolkit-${randomUUID()}`, { script: scriptName }, signal);
-		output = result.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
-		const details = result.details as { exitCode?: number | null } | undefined;
-		exitCode = typeof details?.exitCode === "number" ? details.exitCode : result.isError ? 1 : 0;
-	} catch (error) {
-		output = error instanceof Error ? error.message : String(error);
-		exitCode = undefined;
-	}
-	deps.bash.recordBashResult(command, { output, exitCode, cancelled: signal?.aborted === true, truncated: false });
-	const recorded = deps.agent.state.messages.at(-1);
-	if (recorded?.role === "bashExecution") {
-		deps.emit({ type: "message_start", message: recorded });
-		deps.emit({ type: "message_end", message: recorded });
-	}
-}
-
 /**
  * The owners the request context is planned from. A member the session assigns after it builds the controller (the
  * model router, the reflection controller, the runtime builder, the extension runner) is passed as a getter, so the
@@ -888,7 +828,7 @@ export interface SessionProviderRequestContextOwners {
 	readonly sessionManager: SessionManager;
 	readonly memory: MemoryController;
 	readonly pipeline: ContextPipeline;
-	readonly selfCompaction: Pick<SelfCompactionController, "guidance" | "guidanceClearedText">;
+	readonly selfCompaction: Pick<SelfCompactionController, "guidance">;
 	readonly skillVault: SkillVaultController;
 	readonly goals: Pick<GoalSessionController, "getRoutedGoalContext" | "autoContinueNote">;
 	readonly edgeIntent: Pick<SessionEdgeIntentController, "getRunEdgeGrants">;
@@ -950,18 +890,13 @@ export function createSessionProviderRequestContext(
 			pipeline.runPromptEnforcement(messages, report, undefined, context),
 		enqueueRelevanceCuration: (messages, report) => pipeline.enqueueRelevanceCuration(messages, report),
 		maybeDrainBrainCuration: () =>
-			pipeline.maybeDrainBrainCuration((type, data) =>
-				runOrQueueSessionMutation(owners.sessionManager, () => owners.sessionManager.appendCustomEntry(type, data)),
-			),
+			pipeline.maybeDrainBrainCuration((type, data) => runOrQueueCustomEntry(owners.sessionManager, type, data)),
 		appendMemoryEvidence: (messages, report, wire) => memory.appendPromptMemory(messages, report, wire),
 		previewReflectionCue: () => owners.reflection().previewCurrentTurnCue(),
 		previewTaskDirectoryContext: () => captureSessionTaskDirectoryContext(owners.sessionManager),
 		previewTaskAutomationContext: () => owners.runtimeBuilder().previewTaskAutomationContext(),
 		previewReturnBrief: () => returnBrief.previewReturnBrief(),
-		previewSelfCompactionGuidance: () => ({
-			content: selfCompaction.guidance(),
-			cleared: selfCompaction.guidanceClearedText(),
-		}),
+		previewSelfCompactionGuidance: () => selfCompaction.guidance(),
 		getGoalState: owners.getGoalState,
 		skillVault,
 		discoverTurnSkillHeaders: (prompt, signal) => skillVault.discoverForTurnPrompt(prompt, { signal }),
@@ -1109,28 +1044,15 @@ export function createGoalProofWrites(deps: {
 			),
 		hostRequirementChecks: {
 			run: (check, cwd, signal) => runSessionRequirementCheck(check, deps.requirementCheckSession(), cwd, signal),
-			recordProof: async (attemptId, goalId, requirementId, definition, result, admission) => {
-				return recordHostRequirementCheckProof(
+			recordProof: (input) =>
+				recordHostRequirementCheckProof(
 					{
 						...deps,
 						hasRecordedEvidence: (goal, evidenceId) =>
 							hasRecordedGoalEvidence(deps.getSessionManager(), goal, evidenceId),
 					},
-					{
-						attemptId,
-						goalId,
-						requirementId,
-						definition,
-						result,
-						...(admission
-							? {
-									expectedLatestCheck: { evidenceId: admission.expectedLatestCheckEvidenceId },
-									isCurrentAttempt: admission.isCurrentAttempt,
-								}
-							: {}),
-					},
-				);
-			},
+					input,
+				),
 		},
 	};
 }

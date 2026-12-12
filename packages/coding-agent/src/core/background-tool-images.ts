@@ -71,39 +71,35 @@ export function captureBackgroundToolImages(
 		for (const id of retained) store.removeReference(id, holder);
 		store.cleanup();
 	};
-	try {
-		const imageIds = images.map((image, index) => {
-			const valid = decodeImage(image);
-			if (!valid) throw new Error(`Invalid background image ${index + 1}`);
-			const content = JSON.stringify({ version: 1, image: valid });
-			if (Buffer.byteLength(content, "utf8") > MAX_SOURCE_BYTES)
-				throw new Error(`Background image ${index + 1} exceeds the storage/retrieval size limit`);
-			const { ref } = store.write({
-				kind: "image",
-				content,
-				toolName: owner.toolName,
-				sessionEntryId: `${owner.taskId}:image:${index + 1}`,
-				createdAtTurn: 0,
-				reproducible: false,
-			});
-			if (!store.addReference(ref.id, holder)) throw new Error("Image artifact could not be retained");
-			retained.push(ref.id);
-			return ref.id;
-		});
-		const content = JSON.stringify({ version: 1, images: imageIds });
-		if (Buffer.byteLength(content, "utf8") > MAX_MANIFEST_BYTES)
-			throw new Error("Background image manifest exceeds the storage/retrieval size limit");
+	const retain = (payload: { image: ImageContent; index: number } | { images: string[] }): string => {
+		const manifest = "images" in payload;
+		const content = JSON.stringify(
+			manifest ? { version: 1, images: payload.images } : { version: 1, image: payload.image },
+		);
+		if (Buffer.byteLength(content, "utf8") > (manifest ? MAX_MANIFEST_BYTES : MAX_SOURCE_BYTES))
+			throw new Error(
+				`Background image ${manifest ? "manifest" : payload.index} exceeds the storage/retrieval size limit`,
+			);
 		const { ref } = store.write({
-			kind: "tool_output",
+			kind: manifest ? "tool_output" : "image",
 			content,
 			toolName: owner.toolName,
-			sessionEntryId: `${owner.taskId}:images`,
+			sessionEntryId: manifest ? `${owner.taskId}:images` : `${owner.taskId}:image:${payload.index}`,
 			createdAtTurn: 0,
 			reproducible: false,
 		});
-		if (!store.addReference(ref.id, holder)) throw new Error("Image manifest could not be retained");
+		if (!store.addReference(ref.id, holder))
+			throw new Error(`Image ${manifest ? "manifest" : "artifact"} could not be retained`);
 		retained.push(ref.id);
-		return { manifest: { artifactId: ref.id, count: imageIds.length }, discard };
+		return ref.id;
+	};
+	try {
+		const ids = images.map((image, index) => {
+			const valid = decodeImage(image);
+			if (!valid) throw new Error(`Invalid background image ${index + 1}`);
+			return retain({ image: valid, index: index + 1 });
+		});
+		return { manifest: { artifactId: retain({ images: ids }), count: ids.length }, discard };
 	} catch (error) {
 		try {
 			discard();

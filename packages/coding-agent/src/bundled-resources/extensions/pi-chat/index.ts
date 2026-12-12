@@ -1,4 +1,5 @@
 import { type ExtensionAPI, piChatExtension, renderTitleBadge } from "@caupulican/pi-adaptative";
+import { isNonNullObject } from "@caupulican/pi-ai";
 import { Text } from "@caupulican/pi-tui";
 
 export const piConfig = { tools: ["list_peers", "agent_send"] };
@@ -15,7 +16,7 @@ type IncomingDetails = {
 };
 
 function isIncoming(value: unknown): value is IncomingDetails {
-	return typeof value === "object" && value !== null && (value as IncomingDetails).kind === "incoming";
+	return isNonNullObject(value) && value.kind === "incoming";
 }
 
 export default function chat(pi: ExtensionAPI): void {

@@ -1,9 +1,7 @@
+import { estimatedToolSchemaTokens, type Tool } from "@caupulican/pi-ai";
 import { estimateTokens } from "../../kernel/compaction/compaction.ts";
-import {
-	normalizeProviderToolDescription,
-	projectToolSchemaForProvider,
-} from "../../kernel/provider-tool-projection.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
+import { isNonNegativeSafeInteger, isRecordObject } from "../util/value-guards.ts";
 import type { CurationTelemetrySnapshot } from "./brain-curator.ts";
 
 /**
@@ -98,13 +96,8 @@ export interface ContextCompositionReport {
 
 export interface BuildContextCompositionInput {
 	systemPrompt: string;
-	tools: Array<{
-		name: string;
-		description?: string;
-		providerDescription?: string;
-		parameters?: unknown;
-		source?: "built-in" | "extension";
-	}>;
+	tools: readonly Tool[];
+	extensionToolNames: ReadonlySet<string>;
 	/** Tools the provider hides behind tool search: listed, but not part of the per-request schema cost. */
 	deferredToolNames?: ReadonlySet<string>;
 	extensions: Array<{
@@ -161,7 +154,7 @@ function classifyMessage(message: AgentMessage): string {
 }
 
 function nonNegativeInteger(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+	return isNonNegativeSafeInteger(value) ? value : undefined;
 }
 
 function latestToolSchemaDisclosure(messages: readonly AgentMessage[]): ToolSchemaDisclosureComposition | null {
@@ -172,11 +165,14 @@ function latestToolSchemaDisclosure(messages: readonly AgentMessage[]): ToolSche
 		if (!Array.isArray(diagnostics)) continue;
 		for (let diagnosticIndex = diagnostics.length - 1; diagnosticIndex >= 0; diagnosticIndex--) {
 			const diagnostic = diagnostics[diagnosticIndex];
-			if (!diagnostic || typeof diagnostic !== "object" || Array.isArray(diagnostic)) continue;
-			const record = diagnostic as Record<string, unknown>;
-			if (record.type !== "tool_schema_disclosure" || !record.details || typeof record.details !== "object")
+			if (!isRecordObject(diagnostic)) continue;
+			if (
+				diagnostic.type !== "tool_schema_disclosure" ||
+				!diagnostic.details ||
+				typeof diagnostic.details !== "object"
+			)
 				continue;
-			const details = record.details as Record<string, unknown>;
+			const details = diagnostic.details as Record<string, unknown>;
 			const totalToolCount = nonNegativeInteger(details.totalToolCount);
 			const eagerToolCount = nonNegativeInteger(details.eagerToolCount);
 			const deferredToolCount = nonNegativeInteger(details.deferredToolCount);
@@ -186,7 +182,7 @@ function latestToolSchemaDisclosure(messages: readonly AgentMessage[]): ToolSche
 			const searchMissCount = nonNegativeInteger(details.searchMissCount);
 			const referencedToolCount = nonNegativeInteger(details.referencedToolCount);
 			const providerResponseMs = nonNegativeInteger(details.providerResponseMs);
-			const observedAt = nonNegativeInteger(record.timestamp);
+			const observedAt = nonNegativeInteger(diagnostic.timestamp);
 			const searchResolutionMs =
 				details.searchResolutionMs === null ? null : nonNegativeInteger(details.searchResolutionMs);
 			if (
@@ -241,14 +237,8 @@ export function buildContextCompositionReport(input: BuildContextCompositionInpu
 	const tools: ToolCompositionRow[] = input.tools
 		.map((tool) => ({
 			name: tool.name,
-			schemaTokens: estimateTextTokens(
-				JSON.stringify({
-					name: tool.name,
-					description: normalizeProviderToolDescription(tool.providerDescription ?? tool.description ?? ""),
-					parameters: projectToolSchemaForProvider(tool.parameters ?? {}),
-				}),
-			),
-			source: tool.source ?? ("built-in" as const),
+			schemaTokens: estimatedToolSchemaTokens(tool),
+			source: input.extensionToolNames.has(tool.name) ? ("extension" as const) : ("built-in" as const),
 			...(input.deferredToolNames?.has(tool.name) ? { deferred: true as const } : {}),
 		}))
 		.sort((a, b) => Number(a.deferred === true) - Number(b.deferred === true) || b.schemaTokens - a.schemaTokens);

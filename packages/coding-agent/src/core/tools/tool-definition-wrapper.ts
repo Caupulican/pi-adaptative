@@ -4,28 +4,37 @@ import { pureWireMetadata } from "../../kernel/provider-tool-projection.ts";
 import { nativeParallelDispatchMetadata } from "../codemode/receipt.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 
+function toolMetadata<T extends TSchema, D>(
+	tool: AgentTool<T, D> | ToolDefinition<T, D>,
+	prompt: () => { providerDescription?: string; promptSnippet?: string },
+) {
+	return {
+		...pureWireMetadata(tool),
+		...nativeParallelDispatchMetadata(tool),
+		name: tool.name,
+		label: tool.label,
+		description: tool.description,
+		...prompt(),
+		parameters: tool.parameters,
+		prepareArguments: tool.prepareArguments,
+		backgroundArguments: tool.backgroundArguments?.bind(tool),
+		sessionIdentity: tool.sessionIdentity,
+		failureRecovery: tool.failureRecovery,
+		bindInvocation: tool.bindInvocation?.bind(tool),
+		executionMode: tool.executionMode,
+		...(tool.readOnly !== undefined ? { readOnly: tool.readOnly } : {}),
+		...(tool.neverDefer === true ? { neverDefer: true } : {}),
+		mutationTarget: tool.mutationTarget?.bind(tool),
+	};
+}
+
 /** Wrap a ToolDefinition into an AgentTool for the core runtime. */
 export function wrapToolDefinition<TParameters extends TSchema, TDetails = unknown>(
 	definition: ToolDefinition<TParameters, TDetails>,
 	ctxFactory?: () => ExtensionContext,
 ): AgentTool<TParameters, TDetails> {
 	return {
-		...pureWireMetadata(definition),
-		...nativeParallelDispatchMetadata(definition),
-		name: definition.name,
-		label: definition.label,
-		description: definition.description,
-		providerDescription: definition.promptSnippet,
-		parameters: definition.parameters,
-		prepareArguments: definition.prepareArguments,
-		backgroundArguments: definition.backgroundArguments?.bind(definition),
-		sessionIdentity: definition.sessionIdentity,
-		failureRecovery: definition.failureRecovery,
-		bindInvocation: definition.bindInvocation?.bind(definition),
-		executionMode: definition.executionMode,
-		...(definition.readOnly !== undefined ? { readOnly: definition.readOnly } : {}),
-		...(definition.neverDefer === true ? { neverDefer: true } : {}),
-		mutationTarget: definition.mutationTarget?.bind(definition),
+		...toolMetadata(definition, () => ({ providerDescription: definition.promptSnippet })),
 		execute: (toolCallId, params, signal, onUpdate) =>
 			definition.execute(toolCallId, params, signal, onUpdate, ctxFactory?.() as ExtensionContext),
 	};
@@ -41,22 +50,7 @@ export function createToolDefinitionFromAgentTool<TParameters extends TSchema, T
 	tool: AgentTool<TParameters, TDetails>,
 ): ToolDefinition<TParameters, TDetails> {
 	return {
-		...pureWireMetadata(tool),
-		...nativeParallelDispatchMetadata(tool),
-		name: tool.name,
-		label: tool.label,
-		description: tool.description,
-		promptSnippet: tool.providerDescription,
-		parameters: tool.parameters,
-		prepareArguments: tool.prepareArguments,
-		backgroundArguments: tool.backgroundArguments?.bind(tool),
-		sessionIdentity: tool.sessionIdentity,
-		failureRecovery: tool.failureRecovery,
-		bindInvocation: tool.bindInvocation?.bind(tool),
-		executionMode: tool.executionMode,
-		...(tool.readOnly !== undefined ? { readOnly: tool.readOnly } : {}),
-		...(tool.neverDefer === true ? { neverDefer: true } : {}),
-		mutationTarget: tool.mutationTarget?.bind(tool),
+		...toolMetadata(tool, () => ({ promptSnippet: tool.providerDescription })),
 		execute: async (toolCallId, params, signal, onUpdate) => tool.execute(toolCallId, params, signal, onUpdate),
 	};
 }

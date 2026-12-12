@@ -10,7 +10,7 @@ import {
 	type RoutineDefinitionView,
 } from "../routines/routine-contract.ts";
 import { cleanRedactBound } from "../security/secret-text.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 export interface OwnerTask {
 	readonly bot: string;
@@ -158,8 +158,7 @@ export const MAX_PHONE_TASK_COMMANDS = 32;
 export function isTaskCommand(v: unknown): v is OwnerTaskCommand {
 	if (!isPlainRecord(v)) return false;
 	return (
-		typeof v.id === "string" &&
-		/^[a-f0-9]{64}$/.test(v.id) &&
+		isSha256Hex(v.id) &&
 		isOwnerTask(v.selection) &&
 		typeof v.sender === "string" &&
 		typeof v.conversation === "string" &&
@@ -167,8 +166,7 @@ export function isTaskCommand(v: unknown): v is OwnerTaskCommand {
 		typeof v.cwd === "string" &&
 		v.cwd.length > 0 &&
 		(v.projectBound === undefined || (v.projectBound === true && v.action === "steer" && isAbsolute(v.cwd))) &&
-		typeof v.policyHash === "string" &&
-		/^[a-f0-9]{64}$/.test(v.policyHash) &&
+		isSha256Hex(v.policyHash) &&
 		Number.isSafeInteger(v.admittedAt) &&
 		Number.isSafeInteger(v.revision) &&
 		(v.action === "stop" || (v.action === "steer" && typeof v.words === "string")) &&

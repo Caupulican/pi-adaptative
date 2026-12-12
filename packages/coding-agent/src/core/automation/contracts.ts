@@ -10,6 +10,7 @@
 
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import type { ToolkitScript } from "../toolkit/script-registry.ts";
 
 export const TASK_AUTOMATION_LIFECYCLE_STATES = [
@@ -50,22 +51,10 @@ const SUFFIX_BYTES = Buffer.byteLength(TRUNCATION_SUFFIX, "utf8");
  */
 export function boundedUtf8Excerpt(text: string, maxBytes = MAX_OUTPUT_EXCERPT_BYTES): string {
 	if (!text || maxBytes <= 0) return "";
-	const buf = Buffer.from(text, "utf8");
-	if (buf.length <= maxBytes) {
-		return text;
-	}
-	if (maxBytes <= SUFFIX_BYTES) {
-		let end = maxBytes;
-		while (end > 0 && (buf[end] & 0xc0) === 0x80) {
-			end--;
-		}
-		return buf.subarray(0, end).toString("utf8");
-	}
-	let sliceEnd = maxBytes - SUFFIX_BYTES;
-	while (sliceEnd > 0 && (buf[sliceEnd] & 0xc0) === 0x80) {
-		sliceEnd--;
-	}
-	return `${buf.subarray(0, sliceEnd).toString("utf8")}${TRUNCATION_SUFFIX}`;
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	const suffix = maxBytes <= SUFFIX_BYTES ? "" : TRUNCATION_SUFFIX;
+	const prefixBytes = Math.max(0, Math.trunc(maxBytes - Buffer.byteLength(suffix, "utf8")) || 0);
+	return `${utf8PrefixByBytes(text, prefixBytes)}${suffix}`;
 }
 
 export const TaskAutomationParameterSchema = Type.Object(

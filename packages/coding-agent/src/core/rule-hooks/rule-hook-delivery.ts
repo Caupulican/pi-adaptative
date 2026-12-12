@@ -114,9 +114,8 @@ export class RuleHookDelivery {
 				(hook.trigger.matches?.({ ...call, packageRoot: this.packageRoot }) ?? true),
 		);
 		if (triggered.length === 0) return [];
-		const messages = this.deps.getMessages();
-		this.forgetEndedBatches(messages);
-		const inContext = deliveredRuleIds(messages);
+		const { delivered } = this.currentBatch();
+		const inContext = delivered();
 		const blocks: RuleHookBlock[] = [];
 		for (const hook of triggered) {
 			if (inContext.has(hook.id) || this.pending.has(hook.id)) continue;
@@ -139,22 +138,16 @@ export class RuleHookDelivery {
 		const hook = this.hooks().find((candidate) => candidate.topic === topic && candidate.trigger.preflight);
 		if (!hook) throw new Error(`Rule hook ${topic} is not a preflight rule.`);
 		if (!this.deliversTo(hook)) return undefined;
-		const messages = this.deps.getMessages();
-		this.forgetEndedBatches(messages);
+		const { delivered, requestedAt } = this.currentBatch();
 		// The model issued this call before it could read the rule an earlier call of the batch carries.
 		if (this.pending.has(hook.id)) {
 			return { text: `Rule ${hook.id} is delivered with an earlier call of this batch.`, ruleIds: [] };
 		}
-		if (deliveredRuleIds(messages).has(hook.id)) return undefined;
+		if (delivered().has(hook.id)) return undefined;
 		// The batch is the last assistant message's. A call it did not request cannot be tracked; the message
 		// scan alone then dedupes, since the refusal result lands before any repeated call can run.
-		const last = messages.findLast((message) => message.role === "assistant");
-		if (
-			last?.role === "assistant" &&
-			last.content.some((block) => block.type === "toolCall" && block.id === toolCallId)
-		) {
-			this.pending.set(hook.id, { toolCallId, assistantTimestamp: last.timestamp });
-		}
+		const assistantTimestamp = requestedAt(toolCallId);
+		if (assistantTimestamp !== undefined) this.pending.set(hook.id, { toolCallId, assistantTimestamp });
 		return { text: formatRuleHook(hook, { packageRoot: this.packageRoot }), ruleIds: [hook.id] };
 	}
 
@@ -170,16 +163,19 @@ export class RuleHookDelivery {
 	}
 
 	/** Drops pending deliveries whose batch is no longer the one the last assistant message requested. */
-	private forgetEndedBatches(messages: readonly AgentMessage[]): void {
-		if (this.pending.size === 0) return;
+	private currentBatch() {
+		const messages = this.deps.getMessages();
 		const last = messages.findLast((message) => message.role === "assistant");
+		const requestedAt = (toolCallId: string) =>
+			last?.role === "assistant" &&
+			last.content.some((block) => block.type === "toolCall" && block.id === toolCallId)
+				? last.timestamp
+				: undefined;
 		for (const [id, delivery] of this.pending) {
-			const running =
-				last?.role === "assistant" &&
-				last.timestamp === delivery.assistantTimestamp &&
-				last.content.some((block) => block.type === "toolCall" && block.id === delivery.toolCallId);
-			if (!running) this.pending.delete(id);
+			if (requestedAt(delivery.toolCallId) !== delivery.assistantTimestamp) this.pending.delete(id);
 		}
+		// A same-batch pointer needs no history scan.
+		return { requestedAt, delivered: () => deliveredRuleIds(messages) };
 	}
 }
 

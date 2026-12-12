@@ -45,9 +45,17 @@
 
 import { promises as fs } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import { stateFile } from "../agent-paths.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
-import { FileLockDeadlineError, isMissingFileError, withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
+import {
+	FileLockDeadlineError,
+	ignoreMissing,
+	isMissingFileError,
+	readDirectoryNamesIfPresent,
+	withFileLock,
+	writeFileAtomic,
+} from "../util/atomic-file.ts";
 import {
 	assertBoundedReadActive,
 	BoundedReadError,
@@ -56,22 +64,26 @@ import {
 	readBoundedTextFile,
 } from "../util/bounded-file.ts";
 
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import type { TranscriptFrontierSelection } from "./transcript-frontier.ts";
 import {
 	formatTranscriptSourceHandle,
 	isTerminalSummaryJobState,
+	namesTranscriptSession,
+	sessionOfHandle,
+	sourceKeyOfHandle,
 	TRANSCRIPT_SUMMARY_SCHEMA_VERSION,
 } from "./transcript-memory-contracts.ts";
 import {
 	needsReadmission,
-	summaryTextDigest,
 	TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
 	type TranscriptSummaryAdmissionRecord,
 } from "./transcript-summary-admission.ts";
 import {
 	createTranscriptSummaryMetadataRoot,
+	emptyTranscriptSummaryMetadataRoots,
 	parseTranscriptSummaryMetadataRoot,
+	removeSummaryOrphan,
 	serializeTranscriptSummaryMetadataRoot,
 	TRANSCRIPT_SUMMARY_METADATA_TABLES,
 	TranscriptSummaryMetadataPageError,
@@ -82,12 +94,7 @@ import {
 	type TranscriptSummaryMetadataTable,
 	type TranscriptSummaryMetadataTablePatch,
 } from "./transcript-summary-metadata.ts";
-import {
-	isNonNegativeInteger,
-	parseSummaryNode,
-	type TranscriptSummaryNode,
-	validateParentChildren,
-} from "./transcript-summary-node.ts";
+import { parseSummaryNode, type TranscriptSummaryNode, validateParentChildren } from "./transcript-summary-node.ts";
 import {
 	parseProofRecord,
 	parseSummaryJob,
@@ -149,9 +156,7 @@ const MANIFEST_READ_ATTEMPTS = 4;
 /** Unreachable metadata pages accumulate to at least this many (and twice the live page count) before a commit sweeps them. */
 const METADATA_PAGE_SWEEP_MIN_WRITES = 4096;
 
-const NODE_ID_PATTERN = /^[a-f0-9]{64}$/;
 const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const DIGEST_PATTERN = /^[a-f0-9]{64}$/;
 const FORGOTTEN_SESSIONS_FILE = "forgotten-sessions.json";
 const FORGOTTEN_SESSIONS_KIND = "forgotten_sessions";
 const MAX_FORGOTTEN_SESSION_ID_CHARS = 256;
@@ -226,6 +231,8 @@ export interface TranscriptAnchorRequest {
 
 /** A published frontier selection for one lineage; its meaning belongs to transcript-frontier.ts, its integrity to the store. */
 export type TranscriptSummaryFrontierRecord = TranscriptFrontierSelection;
+
+type RevocationTarget = string | ((id: string, entry: TranscriptSummaryAcceptedNode) => boolean);
 
 export type TranscriptSummaryRevocationReason = "retention" | "invalidated" | "recovery";
 
@@ -307,8 +314,8 @@ function salvageManifestBytes(raw: string): ManifestSalvage {
 		return { legacyDamaged: [] };
 	}
 	if (!isPlainRecord(value)) return { legacyDamaged: [] };
-	const writerFence = isNonNegativeInteger(value.writerFence) ? value.writerFence : undefined;
-	const forgetRevisionApplied = isNonNegativeInteger(value.forgetRevisionApplied)
+	const writerFence = isNonNegativeSafeInteger(value.writerFence) ? value.writerFence : undefined;
+	const forgetRevisionApplied = isNonNegativeSafeInteger(value.forgetRevisionApplied)
 		? value.forgetRevisionApplied
 		: undefined;
 	if (!isPlainRecord(value.tombstones)) return { writerFence, forgetRevisionApplied, legacyDamaged: [] };
@@ -447,8 +454,8 @@ function parseForgetFile(raw: string): ForgetFileParse {
 	if (!envelope.ok) return envelope;
 	const value = envelope.value;
 	const { revision, digest, lostAt } = value;
-	if (!isNonNegativeInteger(revision)) return fail("revision is invalid");
-	if (typeof digest !== "string" || !DIGEST_PATTERN.test(digest)) return fail("digest is invalid");
+	if (!isNonNegativeSafeInteger(revision)) return fail("revision is invalid");
+	if (!isSha256Hex(digest)) return fail("digest is invalid");
 	const lostAtInstant = isInstant(lostAt) ? lostAt : undefined;
 	if (lostAt !== undefined && lostAtInstant === undefined) return fail("lostAt is not an instant");
 	if (!isPlainRecord(value.sessions)) return fail("sessions is missing or not an object");
@@ -479,19 +486,18 @@ function parseForgetFile(raw: string): ForgetFileParse {
  * invalid id or instant) is reported, never dropped.
  */
 function absorbLegacyMarks(
-	into: Map<string, string>,
 	legacy: ReadonlyMap<string, TranscriptSummaryTombstone>,
-): { added: number } | { reason: string } {
-	let added = 0;
+	existing?: ReadonlyMap<string, string>,
+): { sessions: Map<string, string>; added: number } | { reason: string } {
+	const sessions = new Map(existing);
 	for (const [id, mark] of legacy) {
-		if (into.has(id)) continue;
+		if (sessions.has(id)) continue;
 		if (!isForgetSessionId(id) || !isInstant(mark.revokedAt)) {
 			return { reason: "a legacy forget marker is malformed and cannot be carried into the forgotten-session file" };
 		}
-		into.set(id, mark.revokedAt);
-		added += 1;
+		sessions.set(id, mark.revokedAt);
 	}
-	return { added };
+	return { sessions, added: sessions.size - (existing?.size ?? 0) };
 }
 
 /** One read of the owed-receipts file: absent, verified, or damaged (its bytes are kept by the writer before any replacement). */
@@ -535,15 +541,6 @@ function parseOwedReceipts(raw: string): OwedReceiptsParse {
 	return { ok: true, entries };
 }
 
-/** The forget predicate `invalidateSession` revokes by: the node's own session, or a session it consulted as context. */
-function namesForgottenSession(
-	sessionId: string,
-	contextHandles: readonly string[],
-	forgotten: ReadonlyMap<string, string>,
-): boolean {
-	return forgotten.has(sessionId) || contextHandles.some((handle) => forgotten.has(sessionOfHandle(handle) ?? ""));
-}
-
 /** The damage a strict read reported, as one reason: each issue's detail, joined. */
 function issueDetails(issues: readonly TranscriptSummaryRecoveryIssue[]): string {
 	return issues.map((issue) => ("detail" in issue ? issue.detail : issue.kind)).join("; ");
@@ -553,7 +550,7 @@ function issueDetails(issues: readonly TranscriptSummaryRecoveryIssue[]): string
 function rawForgetRevision(raw: string): number {
 	try {
 		const value: unknown = JSON.parse(raw);
-		return isPlainRecord(value) && isNonNegativeInteger(value.revision) ? value.revision : 0;
+		return isPlainRecord(value) && isNonNegativeSafeInteger(value.revision) ? value.revision : 0;
 	} catch {
 		return 0;
 	}
@@ -596,11 +593,6 @@ function emptyManifest(writerFence: number): TranscriptSummaryManifest {
 	};
 }
 
-/** The marker an accepted entry carries for a node's admission record, so a table follower sees the node change. */
-function admissionMarker(admission: TranscriptSummaryAdmissionRecord): string {
-	return summaryTextDigest(JSON.stringify(admission));
-}
-
 /** Whether a node file disagrees with the table entry that accepted it (identity, range, text or admission). */
 export function nodeDisagreesWithEntry(node: TranscriptSummaryNode, entry: TranscriptSummaryAcceptedNode): boolean {
 	return (
@@ -609,24 +601,23 @@ export function nodeDisagreesWithEntry(node: TranscriptSummaryNode, entry: Trans
 		node.sessionId !== entry.sessionId ||
 		node.spanRange.fromIndex !== entry.fromIndex ||
 		node.spanRange.toIndexExclusive !== entry.toIndexExclusive ||
-		summaryTextDigest(node.text) !== entry.textDigest ||
-		(node.admission === undefined ? undefined : admissionMarker(node.admission)) !== entry.admissionDigest
+		sha256Hex(node.text) !== entry.textDigest ||
+		(node.admission === undefined ? undefined : sha256Json(node.admission)) !== entry.admissionDigest
 	);
 }
 
 /** One accepted-node table entry from an untrusted value: the entry, or why it is invalid. */
 function parseAcceptedEntry(id: string, raw: unknown): TranscriptSummaryAcceptedNode | string {
-	if (!NODE_ID_PATTERN.test(id)) return `accepted node id ${id} is invalid`;
+	if (!isSha256Hex(id)) return `accepted node id ${id} is invalid`;
 	if (
 		!isPlainRecord(raw) ||
-		!isNonNegativeInteger(raw.level) ||
-		!isNonNegativeInteger(raw.ordinal) ||
+		!isNonNegativeSafeInteger(raw.level) ||
+		!isNonNegativeSafeInteger(raw.ordinal) ||
 		typeof raw.sessionId !== "string" ||
-		!isNonNegativeInteger(raw.fromIndex) ||
-		!isNonNegativeInteger(raw.toIndexExclusive) ||
-		(raw.textDigest !== undefined && (typeof raw.textDigest !== "string" || !DIGEST_PATTERN.test(raw.textDigest))) ||
-		(raw.admissionDigest !== undefined &&
-			(typeof raw.admissionDigest !== "string" || !DIGEST_PATTERN.test(raw.admissionDigest))) ||
+		!isNonNegativeSafeInteger(raw.fromIndex) ||
+		!isNonNegativeSafeInteger(raw.toIndexExclusive) ||
+		(raw.textDigest !== undefined && !isSha256Hex(raw.textDigest)) ||
+		(raw.admissionDigest !== undefined && !isSha256Hex(raw.admissionDigest)) ||
 		!Array.isArray(raw.contextRefs) ||
 		raw.contextRefs.some((entry) => typeof entry !== "string")
 	) {
@@ -637,12 +628,12 @@ function parseAcceptedEntry(id: string, raw: unknown): TranscriptSummaryAccepted
 		if (
 			!Array.isArray(raw.children) ||
 			raw.children.length !== 2 ||
-			!NODE_ID_PATTERN.test(String(raw.children[0])) ||
-			!NODE_ID_PATTERN.test(String(raw.children[1]))
+			!isSha256Hex(raw.children[0]) ||
+			!isSha256Hex(raw.children[1])
 		) {
 			return `accepted node ${id} has invalid children`;
 		}
-		children = [String(raw.children[0]), String(raw.children[1])];
+		children = [raw.children[0], raw.children[1]];
 	}
 	return {
 		level: raw.level,
@@ -670,13 +661,13 @@ function parseManifest(raw: string): ManifestParse {
 	}
 	if (!isPlainRecord(value)) return fail("manifest is not an object");
 	if (value.schemaVersion !== TRANSCRIPT_SUMMARY_SCHEMA_VERSION) return fail("unsupported manifest schema version");
-	if (!isNonNegativeInteger(value.writerFence) || !isNonNegativeInteger(value.revision)) {
+	if (!isNonNegativeSafeInteger(value.writerFence) || !isNonNegativeSafeInteger(value.revision)) {
 		return fail("writerFence or revision is invalid");
 	}
 	const manifest = emptyManifest(value.writerFence);
 	manifest.revision = value.revision;
 	if (value.forgetRevisionApplied !== undefined) {
-		if (!isNonNegativeInteger(value.forgetRevisionApplied)) return fail("forgetRevisionApplied is invalid");
+		if (!isNonNegativeSafeInteger(value.forgetRevisionApplied)) return fail("forgetRevisionApplied is invalid");
 		manifest.forgetRevisionApplied = value.forgetRevisionApplied;
 	}
 	if (
@@ -691,8 +682,8 @@ function parseManifest(raw: string): ManifestParse {
 		if (
 			!isPlainRecord(raw) ||
 			typeof raw.lineageDigest !== "string" ||
-			!isNonNegativeInteger(raw.coveredSpanCount) ||
-			!isNonNegativeInteger(raw.nextOrdinal)
+			!isNonNegativeSafeInteger(raw.coveredSpanCount) ||
+			!isNonNegativeSafeInteger(raw.nextOrdinal)
 		) {
 			return fail(`session cursor ${sessionId} is invalid`);
 		}
@@ -710,14 +701,14 @@ function parseManifest(raw: string): ManifestParse {
 	for (const [key, raw] of Object.entries(value.frontiers)) {
 		if (
 			!isPlainRecord(raw) ||
-			!isNonNegativeInteger(raw.coveredThroughIndex) ||
-			!isNonNegativeInteger(raw.omittedBeforeIndex) ||
-			(raw.originIndex !== undefined && !isNonNegativeInteger(raw.originIndex)) ||
-			!isNonNegativeInteger(raw.revision) ||
-			!isNonNegativeInteger(raw.allowanceBytes) ||
-			!isNonNegativeInteger(raw.recipeVersion) ||
+			!isNonNegativeSafeInteger(raw.coveredThroughIndex) ||
+			!isNonNegativeSafeInteger(raw.omittedBeforeIndex) ||
+			(raw.originIndex !== undefined && !isNonNegativeSafeInteger(raw.originIndex)) ||
+			!isNonNegativeSafeInteger(raw.revision) ||
+			!isNonNegativeSafeInteger(raw.allowanceBytes) ||
+			!isNonNegativeSafeInteger(raw.recipeVersion) ||
 			!Array.isArray(raw.nodeIds) ||
-			raw.nodeIds.some((entry) => typeof entry !== "string" || !NODE_ID_PATTERN.test(entry))
+			raw.nodeIds.some((entry) => !isSha256Hex(entry))
 		) {
 			return fail(`frontier ${key} is invalid`);
 		}
@@ -746,11 +737,10 @@ function parseManifest(raw: string): ManifestParse {
 	if (value.dormant !== undefined && !isPlainRecord(value.dormant)) return fail("dormant section is invalid");
 	for (const [id, raw] of Object.entries(value.dormant ?? {})) {
 		if (
-			!NODE_ID_PATTERN.test(id) ||
+			!isSha256Hex(id) ||
 			!isPlainRecord(raw) ||
 			typeof raw.sessionId !== "string" ||
-			(raw.textDigest !== undefined &&
-				(typeof raw.textDigest !== "string" || !DIGEST_PATTERN.test(raw.textDigest))) ||
+			(raw.textDigest !== undefined && !isSha256Hex(raw.textDigest)) ||
 			typeof raw.parkedAt !== "string"
 		) {
 			return fail(`dormant node ${id} is invalid`);
@@ -1202,15 +1192,6 @@ export type ManifestRead =
 			damage?: { path: string; raw: string };
 	  };
 
-function sessionOfHandle(handle: string): string | undefined {
-	return handle.split(":")[1];
-}
-
-/** `<entryId>:<part>:<digest>`: a source's identity inside its session (the handle without `tx:<sessionId>:`). */
-export function sourceKeyOfHandle(handle: string): string {
-	return handle.split(":").slice(2).join(":");
-}
-
 function anchoredCount(anchors: TranscriptRetentionAnchors): number {
 	let count = Object.keys(anchors.sources).length;
 	for (const session of Object.values(anchors.sessions)) count += session.sources.length;
@@ -1273,7 +1254,7 @@ function moveLegacyAnchor(
 		anchors.sources[handle] = { at: first.at };
 		return { handle, at: first.at, basis: "first_capture" };
 	}
-	const session = anchors.sessions[sessionOfHandle(legacyHandle) ?? ""];
+	const session = anchors.sessions[sessionOfHandle(legacyHandle)];
 	const position = session?.sources.indexOf(sourceKeyOfHandle(legacyHandle)) ?? -1;
 	if (!session || position === -1) return undefined;
 	session.sources[position] = sourceKeyOfHandle(handle);
@@ -1284,7 +1265,7 @@ function moveLegacyAnchor(
 function isHeldByKind(value: unknown): value is TranscriptSummaryHeldByKind {
 	if (!isPlainRecord(value)) return false;
 	return Object.entries(value).every(
-		([kind, count]) => HOLD_KINDS.some((known) => known === kind) && isNonNegativeInteger(count),
+		([kind, count]) => HOLD_KINDS.some((known) => known === kind) && isNonNegativeSafeInteger(count),
 	);
 }
 
@@ -1293,13 +1274,13 @@ function isTerminalRecord(value: unknown): value is TranscriptSummaryTerminalRec
 	return (
 		(value.heldKind === undefined || HOLD_KINDS.some((kind) => kind === value.heldKind)) &&
 		(value.heldByKind === undefined || isHeldByKind(value.heldByKind)) &&
-		isNonNegativeInteger(value.batchId) &&
+		isNonNegativeSafeInteger(value.batchId) &&
 		(value.outcome === "completed" || value.outcome === "stopped") &&
-		isNonNegativeInteger(value.succeeded) &&
-		isNonNegativeInteger(value.failed) &&
-		isNonNegativeInteger(value.cancelled) &&
-		isNonNegativeInteger(value.stale) &&
-		isNonNegativeInteger(value.interrupted) &&
+		isNonNegativeSafeInteger(value.succeeded) &&
+		isNonNegativeSafeInteger(value.failed) &&
+		isNonNegativeSafeInteger(value.cancelled) &&
+		isNonNegativeSafeInteger(value.stale) &&
+		isNonNegativeSafeInteger(value.interrupted) &&
 		typeof value.startedAt === "number" &&
 		typeof value.endedAt === "number" &&
 		Array.isArray(value.causes)
@@ -1374,12 +1355,9 @@ export class TranscriptSummaryStore {
 		const issues: TranscriptSummaryRecoveryIssue[] = [];
 		const nodes = new Map<string, TranscriptSummaryNode>();
 		const dormant = new Map<string, TranscriptSummaryNode>();
-		assertBoundedReadActive(options);
-		const read = await this.readManifestFile(options);
-		let manifest: TranscriptSummaryManifest | undefined;
+		const read = await this.snapshotRead(options);
 		if (read.status === "corrupt") issues.push({ kind: "manifest_corrupt", detail: read.detail });
-		// The state handed to callers carries the scalars as of this read; the writer's mirror may move on under them.
-		if (read.status === "ok") manifest = { ...read.manifest };
+		const manifest = read.status === "ok" ? read.manifest : undefined;
 		// Read after the manifest, so its applied revision is never checked against an older file than the one it was written with.
 		assertBoundedReadActive(options);
 		const forgetView = await this.forgetView(read, options);
@@ -1438,8 +1416,7 @@ export class TranscriptSummaryStore {
 					? "file missing"
 					: result.status === "corrupt"
 						? result.reason
-						: result.node.sessionId !== entry.sessionId ||
-								summaryTextDigest(result.node.text) !== entry.textDigest
+						: result.node.sessionId !== entry.sessionId || sha256Hex(result.node.text) !== entry.textDigest
 							? "file disagrees with its manifest entry"
 							: undefined;
 			if (detail !== undefined) issues.push({ kind: "dormant_damaged", nodeId: id, detail });
@@ -1474,7 +1451,7 @@ export class TranscriptSummaryStore {
 
 	/** Read one node file, fully validated. */
 	async readNode(id: string, options?: BoundedReadOptions): Promise<TranscriptSummaryNodeRead> {
-		if (!NODE_ID_PATTERN.test(id)) return { status: "corrupt", reason: "node id is not a SHA-256 hex digest" };
+		if (!isSha256Hex(id)) return { status: "corrupt", reason: "node id is not a SHA-256 hex digest" };
 		let raw: string;
 		try {
 			raw = await readBoundedTextFile(
@@ -1525,9 +1502,9 @@ export class TranscriptSummaryStore {
 			// `fileRevision` is the revision the forget file holds from here on (an absorb below advances it).
 			let fileRevision = view.revision;
 			if (view.legacy.size > 0) {
-				const sessions = new Map(view.fileSessions);
-				const absorbed = absorbLegacyMarks(sessions, view.legacy);
+				const absorbed = absorbLegacyMarks(view.legacy, view.fileSessions);
 				if ("reason" in absorbed) return { status: "forget_unknown" as const, reason: absorbed.reason };
+				const { sessions } = absorbed;
 				if (absorbed.added > 0) {
 					if (sessions.size > TRANSCRIPT_SUMMARY_MAX_FORGOTTEN_SESSIONS) {
 						return {
@@ -1668,8 +1645,7 @@ export class TranscriptSummaryStore {
 	 */
 	async readForgottenSessions(options: BoundedReadOptions = {}): Promise<ForgetStateRead> {
 		return readBoundary("reading the forgotten-session state", async () => {
-			assertBoundedReadActive(options);
-			const read = this.snapshotRead(await this.readManifestFile(options));
+			const read = await this.snapshotRead(options);
 			return publicForgetState(await this.forgetView(read, options));
 		});
 	}
@@ -1688,9 +1664,9 @@ export class TranscriptSummaryStore {
 			const read = await this.readManifestFile();
 			const view = await this.forgetView(read);
 			if (view.status !== "ok") return view;
-			const sessions = new Map(view.fileSessions);
-			const absorbed = absorbLegacyMarks(sessions, view.legacy);
+			const absorbed = absorbLegacyMarks(view.legacy, view.fileSessions);
 			if ("reason" in absorbed) return { status: "unknown", reason: absorbed.reason };
+			const { sessions } = absorbed;
 			const known = view.sessions.has(sessionId);
 			if (known && absorbed.added === 0) return { status: "already", revision: view.revision };
 			if (sessions.size + (known ? 0 : 1) > TRANSCRIPT_SUMMARY_MAX_FORGOTTEN_SESSIONS) {
@@ -1721,9 +1697,9 @@ export class TranscriptSummaryStore {
 				if (view.status === "ok") return { status: "not_damaged" };
 				const knowledge = manifestKnowledge(read);
 				const file = await this.readForgetFile();
-				const sessions = new Map<string, string>();
-				const absorbed = absorbLegacyMarks(sessions, knowledge.legacy);
+				const absorbed = absorbLegacyMarks(knowledge.legacy);
 				if ("reason" in absorbed) return { status: "unknown", reason: absorbed.reason };
+				const { sessions } = absorbed;
 				// A file that is intact (valid digest) but below the manifest's applied revision was rolled back: what it records is
 				// still real and is kept; only the guarantee that nothing newer was lost is given up (`lostAt` says so).
 				if (file.status === "ok") {
@@ -1897,10 +1873,7 @@ export class TranscriptSummaryStore {
 	 * checks cancellation and the physical deadline, and closes its descriptor before it settles.
 	 */
 	async readManifest(options: BoundedReadOptions = {}): Promise<ManifestRead | TranscriptSummaryStoreUnavailable> {
-		return readBoundary("reading the summary manifest", async () => {
-			assertBoundedReadActive(options);
-			return this.snapshotRead(await this.readManifestFile(options));
-		});
+		return readBoundary("reading the summary manifest", () => this.snapshotRead(options));
 	}
 
 	/**
@@ -1924,8 +1897,7 @@ export class TranscriptSummaryStore {
 				options,
 			);
 		} catch (error) {
-			if (isMissingFileError(error)) return undefined;
-			throw error;
+			return ignoreMissing(error);
 		}
 		return { raw, paged: parseTranscriptSummaryMetadataRoot(raw) };
 	}
@@ -2015,11 +1987,13 @@ export class TranscriptSummaryStore {
 	}
 
 	/**
-	 * A reader that does not hold the lock gets the scalars as of its read. The tables are shared with the writer's
+	 * Readers get the scalars as of their read. The tables are shared with the writer's
 	 * materialized mirror, which only a fenced, acknowledged patch changes, so a reader holding this across an await never
 	 * sees a revision or applied-forget number that moved after it read the root.
 	 */
-	private snapshotRead(read: ManifestRead): ManifestRead {
+	private async snapshotRead(options: BoundedReadOptions): Promise<ManifestRead> {
+		assertBoundedReadActive(options);
+		const read = await this.readManifestFile(options);
 		return read.status === "ok" ? { ...read, manifest: { ...read.manifest } } : read;
 	}
 
@@ -2042,32 +2016,32 @@ export class TranscriptSummaryStore {
 	}
 
 	private async buildMetadataRoots(manifest: TranscriptSummaryManifest) {
-		const roots = createTranscriptSummaryMetadataRoot({
-			schemaVersion: manifest.schemaVersion,
-			writerFence: manifest.writerFence,
-			revision: manifest.revision,
-			...(manifest.forgetRevisionApplied !== undefined
-				? { forgetRevisionApplied: manifest.forgetRevisionApplied }
-				: {}),
-		}).tables;
+		const roots = emptyTranscriptSummaryMetadataRoots();
 		for (const table of TRANSCRIPT_SUMMARY_METADATA_TABLES) {
 			roots[table] = await this.metadataPages.build(table, this.manifestTable(manifest, table));
 		}
 		return roots;
 	}
 
-	/** @internal Caller holds the lock. Full replacement is reserved for migration and explicit recovery. */
-	async writeManifest(manifest: TranscriptSummaryManifest): Promise<void> {
+	private async commitMetadataRoot(
+		manifest: TranscriptSummaryManifest,
+		tables: TranscriptSummaryMetadataRoot["tables"],
+		patch?: TranscriptSummaryManifestPatch,
+	) {
 		const root = createTranscriptSummaryMetadataRoot({
 			schemaVersion: manifest.schemaVersion,
-			writerFence: manifest.writerFence,
-			revision: manifest.revision,
-			...(manifest.forgetRevisionApplied !== undefined
-				? { forgetRevisionApplied: manifest.forgetRevisionApplied }
-				: {}),
-			tables: await this.buildMetadataRoots(manifest),
+			writerFence: patch?.writerFence ?? manifest.writerFence,
+			revision: patch?.revision ?? manifest.revision,
+			forgetRevisionApplied: patch?.forgetRevisionApplied ?? manifest.forgetRevisionApplied,
+			tables,
 		});
 		await writeFileAtomic(this.manifestPath, serializeTranscriptSummaryMetadataRoot(root), { mode: 0o600 });
+		return root;
+	}
+
+	/** @internal Caller holds the lock. Full replacement is reserved for migration and explicit recovery. */
+	async writeManifest(manifest: TranscriptSummaryManifest): Promise<void> {
+		const root = await this.commitMetadataRoot(manifest, await this.buildMetadataRoots(manifest));
 		this.metadataCache = { root, manifest };
 	}
 
@@ -2098,16 +2072,7 @@ export class TranscriptSummaryStore {
 				]),
 			});
 		}
-		const root = createTranscriptSummaryMetadataRoot({
-			schemaVersion: manifest.schemaVersion,
-			writerFence: patch.writerFence ?? manifest.writerFence,
-			revision: patch.revision ?? manifest.revision,
-			...((patch.forgetRevisionApplied ?? manifest.forgetRevisionApplied) !== undefined
-				? { forgetRevisionApplied: patch.forgetRevisionApplied ?? manifest.forgetRevisionApplied }
-				: {}),
-			tables: roots,
-		});
-		await writeFileAtomic(this.manifestPath, serializeTranscriptSummaryMetadataRoot(root), { mode: 0o600 });
+		const root = await this.commitMetadataRoot(manifest, roots, patch);
 		// Acknowledged: from here the commit stands whatever happens to the mirror update or to cleanup.
 		for (const entry of applied) {
 			for (const key of entry.delete) delete entry.record[key];
@@ -2292,7 +2257,7 @@ export class TranscriptSummaryStore {
 				} else if (entry.basis === "first_capture") {
 					anchors.sources[handle] = { at: entry.at };
 				} else {
-					foldSession(sessionOfHandle(handle) ?? "", entry.at, [sourceKeyOfHandle(handle)]);
+					foldSession(sessionOfHandle(handle), entry.at, [sourceKeyOfHandle(handle)]);
 				}
 			}
 		}
@@ -2406,34 +2371,32 @@ export class TranscriptSummaryStore {
 	 * the backup just written is what the damage handling needs.
 	 */
 	async writeCorruptBackup(base: string, raw: string): Promise<TranscriptSummaryCorruptBackup> {
-		const newest = (await this.corruptBackupStamps(base)).reduce((max, stamp) => Math.max(max, stamp), 0);
-		const path = `${base}.corrupt.${Math.max(Math.floor(this.now()), newest + 1)}`;
+		const backups = await this.corruptBackups(base);
+		const next = (backups[0]?.stamp ?? 0n) + 1n;
+		const now = BigInt(Math.floor(this.now()));
+		const stamp = now > next ? now : next;
+		const path = `${base}.corrupt.${stamp}`;
 		await writeFileAtomic(path, raw, { mode: 0o600 });
-		const { failures } = await this.pruneCorruptBackups(base);
+		backups.unshift({ name: basename(path), stamp });
+		const { failures } = await this.pruneCorruptBackups(base, backups);
 		return { path, pruneFailures: failures };
 	}
 
-	/** The numeric stamps of the backups of `base` present now (`<base name>.corrupt.<digits>` in the store root). */
-	private async corruptBackupStamps(base: string): Promise<number[]> {
+	/** Newest first. Keep exact integer stamps so a large existing suffix cannot cause a backup overwrite. */
+	private async corruptBackups(base: string) {
 		const prefix = `${basename(base)}.corrupt.`;
-		return (await this.listDirectory(dirname(base)))
+		return (await readDirectoryNamesIfPresent(dirname(base)))
 			.filter((name) => name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length)))
-			.map((name) => Number(name.slice(prefix.length)));
+			.map((name) => ({ name, stamp: BigInt(name.slice(prefix.length)) }))
+			.sort((a, b) => Number(b.stamp - a.stamp));
 	}
 
-	/**
-	 * @internal Caller holds the lock. Deletes every backup of `base` beyond the newest {@link TRANSCRIPT_SUMMARY_MAX_CORRUPT_BACKUPS}.
-	 * A backup already gone is not a failure; any other failure is returned and recorded, and the remaining deletions still run.
-	 */
-	async pruneCorruptBackups(
+	/** Caller holds the lock through listing and deletion. Record failures and continue with the remaining backups. */
+	private async pruneCorruptBackups(
 		base: string,
+		backups: readonly { name: string }[],
 	): Promise<{ removed: string[]; failures: TranscriptSummaryBackupPruneFailure[] }> {
 		const dir = dirname(base);
-		const prefix = `${basename(base)}.corrupt.`;
-		const backups = (await this.listDirectory(dir))
-			.filter((name) => name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length)))
-			.map((name) => ({ name, stamp: Number(name.slice(prefix.length)) }))
-			.sort((a, b) => b.stamp - a.stamp);
 		const removed: string[] = [];
 		const failures: TranscriptSummaryBackupPruneFailure[] = [];
 		for (const { name } of backups.slice(TRANSCRIPT_SUMMARY_MAX_CORRUPT_BACKUPS)) {
@@ -2466,7 +2429,7 @@ export class TranscriptSummaryStore {
 			this.terminalsPath,
 			this.owedPath,
 		]) {
-			removed.push(...(await this.pruneCorruptBackups(base)).removed);
+			removed.push(...(await this.pruneCorruptBackups(base, await this.corruptBackups(base))).removed);
 		}
 		return removed;
 	}
@@ -2519,13 +2482,8 @@ export class TranscriptSummaryStore {
 		);
 	}
 
-	private async readOptional(path: string, options?: BoundedReadOptions): Promise<string | undefined> {
-		try {
-			return await readBoundedTextFile(path, MAX_STORE_READ_BYTES, "Transcript summary state", options);
-		} catch (error) {
-			if (isMissingFileError(error)) return undefined;
-			throw error;
-		}
+	private readOptional(path: string, options?: BoundedReadOptions): Promise<string | undefined> {
+		return readBoundedTextFile(path, MAX_STORE_READ_BYTES, "Transcript summary state", options).catch(ignoreMissing);
 	}
 
 	/**
@@ -2539,13 +2497,8 @@ export class TranscriptSummaryStore {
 		issues: TranscriptSummaryRecoveryIssue[],
 		options?: BoundedReadOptions,
 	): Promise<unknown> {
-		let raw: string;
-		try {
-			raw = await readBoundedTextFile(path, MAX_STORE_READ_BYTES, "Transcript summary state", options);
-		} catch (error) {
-			if (isMissingFileError(error)) return undefined;
-			throw error;
-		}
+		const raw = await this.readOptional(path, options);
+		if (raw === undefined) return undefined;
 		try {
 			return JSON.parse(raw);
 		} catch (error) {
@@ -2602,12 +2555,7 @@ export class TranscriptSummaryStore {
 
 	/** @internal Caller holds the lock. */
 	async readNodeFileRaw(id: string): Promise<string | undefined> {
-		try {
-			return this.readOptional(join(this.nodesDir, `${id}.json`));
-		} catch (error) {
-			if (isMissingFileError(error)) return undefined;
-			throw error;
-		}
+		return this.readOptional(join(this.nodesDir, `${id}.json`));
 	}
 
 	/**
@@ -2621,47 +2569,18 @@ export class TranscriptSummaryStore {
 	async sweep(referenced: ReadonlySet<string>, minAgeMs: number): Promise<string[]> {
 		const removed: string[] = [];
 		const cutoff = this.now() - minAgeMs;
-		for (const name of await this.listDirectory(this.nodesDir)) {
+		for (const name of await readDirectoryNamesIfPresent(this.nodesDir)) {
 			const id = name.endsWith(".json") ? name.slice(0, -".json".length) : undefined;
 			if (id !== undefined && referenced.has(id)) continue;
-			if (await this.removeOlderThan(join(this.nodesDir, name), cutoff)) removed.push(`nodes/${name}`);
+			if (await removeSummaryOrphan(join(this.nodesDir, name), cutoff)) removed.push(`nodes/${name}`);
 		}
 		if (this.metadataCache) {
 			removed.push(...(await this.metadataPages.sweep(this.metadataCache.root.tables, cutoff)));
 		}
-		for (const name of await this.listDirectory(this.root)) {
-			if (name.endsWith(".tmp") && (await this.removeOlderThan(join(this.root, name), cutoff))) removed.push(name);
+		for (const name of await readDirectoryNamesIfPresent(this.root)) {
+			if (name.endsWith(".tmp") && (await removeSummaryOrphan(join(this.root, name), cutoff))) removed.push(name);
 		}
 		return removed;
-	}
-
-	/** The names in a directory; none when it does not exist. */
-	private async listDirectory(path: string): Promise<string[]> {
-		try {
-			return await fs.readdir(path);
-		} catch (error) {
-			if (isMissingFileError(error)) return [];
-			throw error;
-		}
-	}
-
-	/** Unlink `path` when its modification time is at or before `cutoff`; true when this call removed it. */
-	private async removeOlderThan(path: string, cutoff: number): Promise<boolean> {
-		let mtimeMs: number;
-		try {
-			mtimeMs = (await fs.stat(path)).mtimeMs;
-		} catch (error) {
-			if (isMissingFileError(error)) return false;
-			throw error;
-		}
-		if (mtimeMs > cutoff) return false;
-		try {
-			await fs.unlink(path);
-			return true;
-		} catch (error) {
-			if (isMissingFileError(error)) return false;
-			throw error;
-		}
 	}
 
 	/** @internal */
@@ -2759,19 +2678,14 @@ export class TranscriptSummaryWriter {
 			const revoked = incoming
 				.filter(
 					(node) =>
-						manifest.tombstones[node.id]?.reason === "retention" ||
-						namesForgottenSession(
-							node.sessionId,
-							node.contextRefs.map((ref) => formatTranscriptSourceHandle(ref)),
-							forget.sessions,
-						),
+						manifest.tombstones[node.id]?.reason === "retention" || namesTranscriptSession(node, forget.sessions),
 				)
 				.map((node) => node.id);
 			// A frontier names accepted nodes: one of a forgotten session is refused too, not only an incoming node.
 			for (const frontier of Object.values(transaction.frontiers ?? {})) {
 				for (const nodeId of frontier.nodeIds) {
 					const entry = manifest.acceptedNodes[nodeId];
-					if (entry && namesForgottenSession(entry.sessionId, entry.contextRefs, forget.sessions)) {
+					if (entry && namesTranscriptSession(entry, forget.sessions)) {
 						if (!revoked.includes(nodeId)) revoked.push(nodeId);
 					}
 				}
@@ -2852,7 +2766,7 @@ export class TranscriptSummaryWriter {
 					};
 				}
 				const acceptedEntry = manifest.acceptedNodes[id];
-				if (acceptedEntry && summaryTextDigest(result.node.text) !== acceptedEntry.textDigest) {
+				if (acceptedEntry && sha256Hex(result.node.text) !== acceptedEntry.textDigest) {
 					return { status: "invalid" as const, reason: `node ${id} content does not match its manifest digest` };
 				}
 			}
@@ -2865,8 +2779,8 @@ export class TranscriptSummaryWriter {
 					sessionId: node.sessionId,
 					fromIndex: node.spanRange.fromIndex,
 					toIndexExclusive: node.spanRange.toIndexExclusive,
-					textDigest: summaryTextDigest(node.text),
-					...(node.admission ? { admissionDigest: admissionMarker(node.admission) } : {}),
+					textDigest: sha256Hex(node.text),
+					...(node.admission ? { admissionDigest: sha256Json(node.admission) } : {}),
 					...(node.children ? { children: node.children } : {}),
 					contextRefs: node.contextRefs.map(formatTranscriptSourceHandle),
 					...(node.oldestDependencyAt !== undefined ? { oldestDependencyAt: node.oldestDependencyAt } : {}),
@@ -2905,7 +2819,7 @@ export class TranscriptSummaryWriter {
 			if (!entry) return { status: "not_accepted" as const };
 			const forget = await this.forgetInFence(manifest);
 			if (forget.status !== "ok") return forget;
-			if (namesForgottenSession(entry.sessionId, entry.contextRefs, forget.sessions)) {
+			if (namesTranscriptSession(entry, forget.sessions)) {
 				return { status: "revoked" as const, nodeIds: [nodeId] };
 			}
 			const read = await this.store.readNode(nodeId);
@@ -2915,7 +2829,7 @@ export class TranscriptSummaryWriter {
 			if (read.node.quality !== "model_summary") {
 				return { status: "invalid" as const, reason: "only a model summary carries an admission" };
 			}
-			if (admission.textDigest !== summaryTextDigest(read.node.text)) {
+			if (admission.textDigest !== sha256Hex(read.node.text)) {
 				return { status: "invalid" as const, reason: "the admission judged different text than the node holds" };
 			}
 			const annotated: TranscriptSummaryNode = { ...read.node, admission };
@@ -2934,7 +2848,7 @@ export class TranscriptSummaryWriter {
 			await this.store.patchManifest(manifest, {
 				revision,
 				acceptedNodes: {
-					set: { [nodeId]: { ...entry, admissionDigest: admissionMarker(admission) } },
+					set: { [nodeId]: { ...entry, admissionDigest: sha256Json(admission) } },
 				},
 			});
 			return { status: "annotated" as const, node: parsed.node, revision };
@@ -2942,51 +2856,32 @@ export class TranscriptSummaryWriter {
 	}
 
 	/**
-	 * Revoke every accepted node the predicate matches and, transitively, every node that has a revoked
-	 * node as a child. Frontiers naming a revoked node are removed, session cursors are pulled back to the
-	 * earliest revoked position, and the node files are deleted after the manifest no longer references
-	 * them. `retention` additionally tombstones the ids so a late result cannot republish forgotten content.
+	 * A session id drops the cursor and revokes the session's own nodes and those that consulted it.
+	 * A predicate selects individual nodes. Both revoke dependent ancestors and frontiers, rewind
+	 * surviving cursors to the earliest revoked leaf and remove files after the manifest commits.
+	 * Retention also tombstones the ids so late results cannot republish forgotten content.
 	 *
-	 * Dormant nodes: with `park` (an `invalidated` revocation only: coverage that left the live lineage) the
-	 * revoked nodes are parked as dormant and their files kept instead of deleted. Dormant nodes of
-	 * `tombstoneSession` / `dropSessionCursor` (forgetting, a vanished session) and those `purgeDormant` matches
-	 * are purged and their files deleted; a `retention` purge also tombstones them. Past
-	 * {@link TRANSCRIPT_SUMMARY_MAX_DORMANT_NODES} the oldest parked are evicted. All in the same manifest write.
+	 * A lineage switch can park invalidated nodes for reuse. Session removal and purgeDormant
+	 * discard parked nodes. The oldest parked nodes beyond {@link TRANSCRIPT_SUMMARY_MAX_DORMANT_NODES}
+	 * are evicted in the same manifest write.
 	 */
 	async revokeNodes(
-		predicate: (id: string, entry: TranscriptSummaryAcceptedNode) => boolean,
+		target: RevocationTarget,
 		reason: TranscriptSummaryRevocationReason,
 		options: {
-			dropSessionCursor?: string;
-			tombstoneSession?: string;
 			park?: boolean;
 			purgeDormant?: (id: string, entry: TranscriptSummaryDormantEntry) => boolean;
 		} = {},
 	): Promise<TranscriptSummaryRevokeResult> {
-		if (options.park === true && reason !== "invalidated") {
-			throw new RangeError("Only an invalidated revocation parks nodes as dormant.");
+		if (options.park === true && (reason !== "invalidated" || typeof target === "string")) {
+			throw new RangeError("Only invalidated nodes of a surviving session can be parked.");
 		}
 		return this.fenced("revoking summary nodes", async (manifest) => {
-			return this.applyRevocation(manifest, predicate, reason, {
-				...(options.dropSessionCursor !== undefined ? { dropSessionCursor: options.dropSessionCursor } : {}),
-				...(options.tombstoneSession !== undefined ? { tombstoneSession: options.tombstoneSession } : {}),
+			return this.applyRevocation(manifest, target, reason, {
 				park: options.park === true,
 				...(options.purgeDormant ? { purgeDormant: options.purgeDormant } : {}),
 			});
 		});
-	}
-
-	/**
-	 * Drop everything derived from one session: its nodes, the nodes in other sessions that consulted it as
-	 * context, all of their ancestors, and its source cursor, in a single publish.
-	 */
-	async invalidateSession(sessionId: string): Promise<TranscriptSummaryRevokeResult> {
-		return this.revokeNodes(
-			(_id, entry) =>
-				entry.sessionId === sessionId || entry.contextRefs.some((handle) => sessionOfHandle(handle) === sessionId),
-			"invalidated",
-			{ dropSessionCursor: sessionId },
-		);
 	}
 
 	/**
@@ -3191,7 +3086,7 @@ export class TranscriptSummaryWriter {
 			const moved: string[] = [];
 			for (const request of requests) {
 				const { handle, at, basis } = request;
-				const sessionId = sessionOfHandle(handle) ?? "";
+				const sessionId = sessionOfHandle(handle);
 				const key = sourceKeyOfHandle(handle);
 				// Already held: reported with the age the store holds, so `recorded` names every anchor requested.
 				const held = anchors.sources[handle];
@@ -3261,7 +3156,7 @@ export class TranscriptSummaryWriter {
 			}
 			let droppedAnchors = 0;
 			for (const handle of Object.keys(anchors.sources)) {
-				if (sessionIds.has(sessionOfHandle(handle) ?? "")) {
+				if (sessionIds.has(sessionOfHandle(handle))) {
 					delete anchors.sources[handle];
 					droppedAnchors += 1;
 				}
@@ -3312,7 +3207,7 @@ export class TranscriptSummaryWriter {
 	 * `session:` markers are dropped, but only when the file holds every one of them. Writes nothing when nothing changes.
 	 */
 	async markForgetApplied(revision: number): Promise<TranscriptSummaryForgetAppliedResult> {
-		if (!isNonNegativeInteger(revision) || revision < 1) {
+		if (!isNonNegativeSafeInteger(revision) || revision < 1) {
 			throw new RangeError("A forget revision to apply is a positive integer.");
 		}
 		return this.fenced(
@@ -3510,24 +3405,21 @@ export class TranscriptSummaryWriter {
 	/** Caller holds the lock and has verified the fence. See {@link revokeNodes} for the dormant rules. */
 	private async applyRevocation(
 		manifest: TranscriptSummaryManifest,
-		predicate: (id: string, entry: TranscriptSummaryAcceptedNode) => boolean,
+		target: RevocationTarget,
 		reason: TranscriptSummaryRevocationReason,
 		options: {
-			dropSessionCursor?: string;
 			alsoRemoveFrontiers?: readonly string[];
-			tombstoneSession?: string;
 			park: boolean;
 			purgeDormant?: (id: string, entry: TranscriptSummaryDormantEntry) => boolean;
 		},
 	): Promise<TranscriptSummaryRevokeResult> {
-		const { dropSessionCursor, tombstoneSession } = options;
+		const dropSessionCursor = typeof target === "string" ? target : undefined;
+		const selected = typeof target === "string" ? new Set([target]) : target;
 		const revoked = new Set<string>();
-		for (const [id, entry] of Object.entries(manifest.acceptedNodes)) {
-			if (predicate(id, entry)) revoked.add(id);
-		}
-		// Ancestors depend on their children; close over the parent edges.
 		const parentsOf = new Map<string, string[]>();
 		for (const [id, entry] of Object.entries(manifest.acceptedNodes)) {
+			if (typeof selected === "function" ? selected(id, entry) : namesTranscriptSession(entry, selected))
+				revoked.add(id);
 			for (const child of entry.children ?? []) {
 				const parents = parentsOf.get(child);
 				if (parents) parents.push(id);
@@ -3551,22 +3443,20 @@ export class TranscriptSummaryWriter {
 		const tombstoneAfter = new Map(Object.entries(manifest.tombstones));
 		const tombstoneSet: Record<string, TranscriptSummaryTombstone> = {};
 		const tombstoneDelete = new Set<string>();
+		const markRetention = (id: string): void => {
+			const mark: TranscriptSummaryTombstone = { revokedAt: now, reason: "retention" };
+			tombstoneAfter.set(id, mark);
+			tombstoneSet[id] = mark;
+		};
 		// Dormant nodes of a forgotten or vanished session can never be reused; the others go only when asked.
 		const purged: string[] = [];
 		for (const [id, entry] of dormantAfter) {
-			const purge =
-				entry.sessionId === tombstoneSession ||
-				entry.sessionId === dropSessionCursor ||
-				options.purgeDormant?.(id, entry) === true;
+			const purge = entry.sessionId === dropSessionCursor || options.purgeDormant?.(id, entry) === true;
 			if (purge) {
 				dormantAfter.delete(id);
 				dormantDelete.add(id);
 				purged.push(id);
-				if (reason === "retention") {
-					const mark = { revokedAt: now, reason } as const;
-					tombstoneAfter.set(id, mark);
-					tombstoneSet[id] = mark;
-				}
+				if (reason === "retention") markRetention(id);
 			}
 		}
 		// Only a revoked LEAF moves a session cursor back: leaves are what the cursor counts. A revoked parent
@@ -3576,14 +3466,14 @@ export class TranscriptSummaryWriter {
 			const entry = manifest.acceptedNodes[id];
 			if (!entry) continue;
 			const earliest = earliestLeafBySession.get(entry.sessionId);
-			if (entry.level === 0 && (earliest === undefined || entry.fromIndex < earliest.fromIndex)) {
+			if (
+				entry.level === 0 &&
+				entry.sessionId !== dropSessionCursor &&
+				(earliest === undefined || entry.fromIndex < earliest.fromIndex)
+			) {
 				earliestLeafBySession.set(entry.sessionId, { fromIndex: entry.fromIndex, ordinal: entry.ordinal });
 			}
-			if (reason === "retention") {
-				const mark = { revokedAt: now, reason } as const;
-				tombstoneAfter.set(id, mark);
-				tombstoneSet[id] = mark;
-			}
+			if (reason === "retention") markRetention(id);
 			if (options.park) {
 				const parked = {
 					sessionId: entry.sessionId,
@@ -3616,15 +3506,6 @@ export class TranscriptSummaryWriter {
 					nextOrdinal: earliest.ordinal,
 				};
 			}
-		}
-		if (tombstoneSession !== undefined) {
-			const key = `${SESSION_TOMBSTONE_KEY_PREFIX}${tombstoneSession}`;
-			const mark: TranscriptSummaryTombstone = {
-				revokedAt: now,
-				reason: "retention",
-			};
-			tombstoneAfter.set(key, mark);
-			tombstoneSet[key] = mark;
 		}
 		const removedFrontierSet = new Set(options.alsoRemoveFrontiers ?? []);
 		for (const [name, frontier] of Object.entries(manifest.frontiers)) {

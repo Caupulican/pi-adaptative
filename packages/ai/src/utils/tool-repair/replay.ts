@@ -1,6 +1,5 @@
-import { Compile } from "typebox/compile";
 import type { Tool } from "../../types.ts";
-import { analyzeToolArgumentErrors, type ValidationErrorLike } from "./analyzer.ts";
+import { asRecord, isRecord } from "../value-guards.ts";
 import { TOOL_REPAIR_MODE_NAMES, type ToolRepairFailureModeName, type ToolRepairModeName } from "./registry.ts";
 import { repairToolArguments } from "./repairer.ts";
 
@@ -62,50 +61,6 @@ function isNumericSegment(segment: string): boolean {
 	return /^\d+$/.test(segment);
 }
 
-function ensureObjectProperty(schema: ReplayJsonSchemaObject, key: string): ReplayJsonSchemaObject {
-	schema.type = "object";
-	schema.properties ??= {};
-	schema.required ??= [];
-	if (!schema.required.includes(key)) schema.required.push(key);
-	schema.properties[key] ??= { type: "object", properties: {}, required: [] };
-	return schema.properties[key];
-}
-
-function ensureArrayItems(schema: ReplayJsonSchemaObject): ReplayJsonSchemaObject {
-	schema.type = "array";
-	schema.items ??= { type: "object", properties: {}, required: [] };
-	return schema.items;
-}
-
-function setSchemaAtPath(root: ReplayJsonSchemaObject, path: readonly string[], leaf: ReplayJsonSchemaObject): void {
-	if (path.length === 0) {
-		Object.assign(root, leaf);
-		return;
-	}
-
-	let cursor = root;
-	for (let index = 0; index < path.length; index++) {
-		const segment = path[index]!;
-		const isLast = index === path.length - 1;
-		if (isNumericSegment(segment)) {
-			cursor = isLast ? Object.assign(ensureArrayItems(cursor), leaf) : ensureArrayItems(cursor);
-			continue;
-		}
-		if (isLast) {
-			cursor.type = "object";
-			cursor.properties ??= {};
-			cursor.required ??= [];
-			if (!cursor.required.includes(segment)) cursor.required.push(segment);
-			cursor.properties[segment] = leaf;
-			continue;
-		}
-		const next = path[index + 1]!;
-		cursor = isNumericSegment(next)
-			? ensureArrayItems(ensureObjectProperty(cursor, segment))
-			: ensureObjectProperty(cursor, segment);
-	}
-}
-
 function sampleValue(receivedType: string, expectedType: string | undefined): unknown {
 	if (receivedType === "missing") return undefined;
 	if (receivedType === "null") return null;
@@ -122,87 +77,52 @@ function sampleValue(receivedType: string, expectedType: string | undefined): un
 	return {};
 }
 
-function ensureArgsObject(target: Record<string, unknown>, key: string): Record<string, unknown> {
-	const current = target[key];
-	if (typeof current === "object" && current !== null && !Array.isArray(current))
-		return current as Record<string, unknown>;
-	const next: Record<string, unknown> = {};
-	target[key] = next;
-	return next;
-}
-
-function ensureArgsArray(target: Record<string, unknown>, key: string): unknown[] {
-	const current = target[key];
-	if (Array.isArray(current)) return current;
-	const next: unknown[] = [];
-	target[key] = next;
-	return next;
-}
-
-function setArgumentAtPath(root: Record<string, unknown>, path: readonly string[], value: unknown): void {
-	if (value === undefined) return;
-	if (path.length === 0) return;
-	let objectCursor = root;
-	let arrayCursor: unknown[] | undefined;
-	for (let index = 0; index < path.length; index++) {
-		const segment = path[index]!;
-		const isLast = index === path.length - 1;
-		if (arrayCursor) {
-			const arrayIndex = Number(segment);
-			if (!Number.isInteger(arrayIndex)) return;
-			if (isLast) {
-				arrayCursor[arrayIndex] = value;
-				return;
-			}
-			const next = path[index + 1]!;
-			if (isNumericSegment(next)) {
-				const existing = arrayCursor[arrayIndex];
-				const nextArray = Array.isArray(existing) ? existing : [];
-				arrayCursor[arrayIndex] = nextArray;
-				arrayCursor = nextArray;
-				continue;
-			}
-			const existing = arrayCursor[arrayIndex];
-			const nextObject =
-				typeof existing === "object" && existing !== null && !Array.isArray(existing)
-					? (existing as Record<string, unknown>)
-					: {};
-			arrayCursor[arrayIndex] = nextObject;
-			objectCursor = nextObject;
-			arrayCursor = undefined;
-			continue;
-		}
-		if (isLast) {
-			objectCursor[segment] = value;
-			return;
-		}
-		const next = path[index + 1]!;
-		if (isNumericSegment(next)) {
-			arrayCursor = ensureArgsArray(objectCursor, segment);
-		} else {
-			objectCursor = ensureArgsObject(objectCursor, segment);
-		}
-	}
-}
-
 function buildFixture(record: ToolRepairCorpusRecord): ToolRepairReplayFixture {
-	const parameters: ReplayJsonSchemaObject = { type: "object", properties: {}, required: [] };
+	const parameters: ReplayJsonSchemaObject = { type: "object", properties: Object.create(null), required: [] };
 	const args: Record<string, unknown> = {};
 	for (const shape of record.shape) {
 		const path = splitReplayPath(shape.path);
-		setSchemaAtPath(parameters, path, schemaForExpectedType(shape.expectedType));
-		setArgumentAtPath(args, path, sampleValue(shape.receivedType, shape.expectedType));
+		const leaf = schemaForExpectedType(shape.expectedType);
+		const sample = sampleValue(shape.receivedType, shape.expectedType);
+		if (!path.length) {
+			Object.assign(parameters, leaf);
+			continue;
+		}
+		let schema = parameters;
+		let container: Record<string, unknown> | unknown[] = args;
+		// Consume each segment once for both trees. A missing sample contributes only to the schema.
+		for (const [i, key] of path.entries()) {
+			const last = i === path.length - 1;
+			if (isNumericSegment(key)) {
+				schema.type = "array";
+				schema.items ??= {};
+				schema = schema.items;
+				if (last) Object.assign(schema, leaf);
+			} else {
+				schema.type = "object";
+				schema.required ??= [];
+				if (!schema.required.includes(key)) schema.required.push(key);
+				schema.properties ??= Object.create(null) as Record<string, ReplayJsonSchemaObject>;
+				if (last) schema.properties[key] = leaf;
+				schema.properties[key] ??= {};
+				schema = schema.properties[key];
+			}
+			if (sample === undefined) continue;
+			const parent = container;
+			let value: unknown = sample;
+			if (!last) {
+				const existing: unknown = Object.hasOwn(parent, key) ? Reflect.get(parent, key) : undefined;
+				container = isNumericSegment(path[i + 1])
+					? Array.isArray(existing)
+						? existing
+						: []
+					: (asRecord(existing) ?? {});
+				value = container;
+			}
+			Object.defineProperty(parent, key, { value, enumerable: true, writable: true, configurable: true });
+		}
 	}
 	return { tool: record.tool, parameters: parameters as Tool["parameters"], arguments: args };
-}
-
-function validationErrorsForFixture(fixture: ToolRepairReplayFixture): ValidationErrorLike[] {
-	const validator = Compile(fixture.parameters);
-	return [...validator.Errors(fixture.arguments)].map((error) => ({
-		instancePath: error.instancePath,
-		keyword: error.keyword,
-		message: error.message,
-	}));
 }
 
 const KNOWN_FAILURE_MODES = new Set<string>([...TOOL_REPAIR_MODE_NAMES, "other"]);
@@ -215,27 +135,19 @@ function normalizedFailureModes(modes: readonly string[] | undefined): ToolRepai
 }
 
 export function isToolRepairCorpusRecord(value: unknown): value is ToolRepairCorpusRecord {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const record = value as { kind?: unknown; tool?: unknown; shape?: unknown };
-	return record.kind === "tool_validation" && typeof record.tool === "string" && Array.isArray(record.shape);
+	return (
+		isRecord(value) &&
+		value.kind === "tool_validation" &&
+		typeof value.tool === "string" &&
+		Array.isArray(value.shape)
+	);
 }
 
 export function replayToolRepairCorpus(records: readonly ToolRepairCorpusRecord[]): ToolRepairReplayResult[] {
 	return records.map((record, index) => {
 		const fixture = buildFixture(record);
-		const errors = validationErrorsForFixture(fixture);
-		const analyzerModes = analyzeToolArgumentErrors(
-			fixture.tool,
-			fixture.parameters,
-			fixture.arguments,
-			errors,
-		).flatMap((issue) => issue.modes);
-		const classifiedModes =
-			analyzerModes.length > 0 ? normalizedFailureModes(analyzerModes) : normalizedFailureModes(record.failureModes);
-		const validator = Compile(fixture.parameters);
-		const repaired = repairToolArguments(fixture.tool, fixture.parameters, fixture.arguments, errors, (candidate) =>
-			validator.Check(candidate),
-		);
+		const { modes, repaired } = repairToolArguments(fixture.tool, fixture.parameters, fixture.arguments);
+		const classifiedModes = normalizedFailureModes(modes.length ? modes : record.failureModes);
 		return {
 			record: index + 1,
 			provider: record.provider,

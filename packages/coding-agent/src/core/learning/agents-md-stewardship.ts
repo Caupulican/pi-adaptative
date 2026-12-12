@@ -9,9 +9,9 @@
  * preserves symlinks when writing an owner-approved diff.
  */
 
-import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import nodePath from "node:path";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { stateFile } from "../agent-paths.ts";
 import { loadRepoTiersManifest, type RepoTier } from "../autonomy/repo-tier-policy.ts";
 import { isLocalTestOnDemandActive } from "../autonomy/test-execution-guard.ts";
@@ -163,10 +163,6 @@ export function measureAgentsMdText(content: string): AgentsMdTextStats {
 
 function normalizeLineEndings(content: string): string {
 	return content.replace(/\r\n/g, "\n");
-}
-
-function sha256Hex(content: string): string {
-	return createHash("sha256").update(content, "utf8").digest("hex");
 }
 
 export function normalizeStewardshipRuleKey(raw: string): string {

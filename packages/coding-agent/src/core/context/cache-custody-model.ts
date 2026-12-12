@@ -3,7 +3,7 @@
  * (`cache-custody.ts` + `cache-lane-guard.ts` + `live-reload-custody.ts`).
  */
 
-import { defineModel, type ModelAction, replaceModelStep } from "../../kernel/machine-model.ts";
+import { defineModel, type ModelAction, replaceModelStep, withoutModelSteps } from "../../kernel/machine-model.ts";
 
 export type ReasoningLevel = "unset" | "low" | "high";
 export type CustodyTokenKind = "none" | "reasoning" | "cold_flush" | "safety";
@@ -219,10 +219,7 @@ export const cacheCustodyModel = defineModel<CacheCustodyModelState>({
 						? { ...s, deferredAppliedWhileWarm: true, pendingToken: "cold_flush" }
 						: { ...s, deferredWaiting: true },
 			}),
-		starveColdFlush: (spec) => ({
-			...spec,
-			actions: spec.actions.filter((step) => step.name !== coldMomentFlushStep.name),
-		}),
+		starveColdFlush: (spec) => withoutModelSteps(spec, coldMomentFlushStep.name),
 	},
 	machine: {
 		states: (s) =>

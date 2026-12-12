@@ -1,7 +1,6 @@
 /** Reuses converted Anthropic message history up to the stable transformed row boundary. */
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
 import { countHistoryWork, freezeOwnedJson, providerMessagePrefix, recordProviderInput } from "../history-work.ts";
-import { modelImageProjection } from "../image-support.ts";
 import type { Message, Model } from "../types.ts";
 import type { IndexedToolNameMap } from "../utils/tool-names.ts";
 import { MessageTransformCursor } from "./transform-messages.ts";
@@ -66,10 +65,9 @@ export function prepareAnthropicHistory(
 	const checkpointNames = rows.at(-1)?.names;
 	if (prior && checkpointNames !== undefined) frame.names.copyAllocationsTo(names, checkpointNames);
 	frame.names = names;
-	const projectImages = modelImageProjection(model);
+	const append = cursor.appender(model, transformed, normalizeToolCallId);
 	for (let i = from; i < source.length; i++) {
-		const message = source[i]!;
-		cursor.append(projectImages ? projectImages(message) : message, model, transformed, normalizeToolCallId);
+		append(source[i]!);
 		if (proof) frame.checkpoints.push({ length: transformed.length, cursor: cursor.checkpoint });
 	}
 	const stableLength = transformed.length;

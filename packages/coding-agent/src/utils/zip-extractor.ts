@@ -1,6 +1,7 @@
 import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { inflateRaw } from "node:zlib";
+import { pathContains } from "../kernel/utils/paths.ts";
 
 const LOCAL_FILE_SIGNATURE = 0x04034b50;
 const CENTRAL_FILE_SIGNATURE = 0x02014b50;
@@ -235,8 +236,7 @@ async function ensureDirectory(root: string, segments: readonly string[]): Promi
 
 function resolveEntryTarget(destination: string, segments: readonly string[]): string {
 	const target = resolve(destination, ...segments);
-	const fromDestination = relative(destination, target);
-	if (fromDestination === ".." || fromDestination.startsWith(`..${sep}`) || isAbsolute(fromDestination)) {
+	if (!pathContains(destination, target)) {
 		throw new ZipExtractionError("unsafe_entry", "ZIP entry escapes the extraction destination.");
 	}
 	return target;

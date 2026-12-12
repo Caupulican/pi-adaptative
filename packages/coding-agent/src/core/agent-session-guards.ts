@@ -16,12 +16,10 @@ import {
 } from "./agent-session-contracts.ts";
 import type { CapabilityTierDemotion } from "./capability-tier.ts";
 import type { GoalGuardRecovery } from "./goals/goal-session-controller.ts";
-import { type SystemOneController, SystemOneStageInterruptedError } from "./system-one/controller.ts";
+import { formatModelRef } from "./models/model-identity.ts";
 
 export interface SessionGuardDeps {
 	getModel(): Model<Api> | undefined;
-	/** The adaptation-store key for a model. */
-	formatModel(model: Model<Api>): string;
 	appendCustomEntry(customType: string, record: unknown): void;
 	/** Goal recovery after a guard: resumed (continues automatically), blocked (same guard twice; waits for the owner), or no goal. */
 	recoverGoalFromHarnessGuard(info: AgentRunawayStopInfo): GoalGuardRecovery;
@@ -55,7 +53,7 @@ export function handleRunawayStop(deps: SessionGuardDeps, info: AgentRunawayStop
 	// Graded evidence: a runaway on this model demotes it to the strong tier (tighter caps and
 	// guards, aliasing still gated by saving) until thirty days pass without another one.
 	if (model) {
-		deps.setCapabilityTierDemotion(deps.formatModel(model), {
+		deps.setCapabilityTierDemotion(formatModelRef(model), {
 			tier: "strong",
 			reason: `runaway_stop:${info.reason}`,
 			at: record.at,
@@ -114,32 +112,4 @@ export function handleToolValidationEscalation(deps: SessionGuardDeps, event: To
 		return;
 	}
 	deps.requestValidationFailureEscalation();
-}
-
-export async function executeSystemOnePreflight(
-	controller: SystemOneController | undefined,
-	messageCount: number,
-): Promise<{ proceed: boolean }> {
-	if (!controller) return { proceed: true };
-	try {
-		controller.syncCanonicalTruth();
-		if (!controller.hasLiveObjective()) return { proceed: true };
-		// The route is recorded for the objective loop. It does not skip the owner's turn.
-		await controller.validatePreflight(String(messageCount + 1));
-	} catch (error) {
-		if (error instanceof SystemOneStageInterruptedError) throw error;
-		// Classification unavailable does not skip the turn.
-	}
-	return { proceed: true };
-}
-
-export async function executeSystemOnePostflight(
-	controller: SystemOneController | undefined,
-	messageCount: number,
-	aborted?: boolean,
-): Promise<void> {
-	if (!controller || aborted) return;
-	controller.syncCanonicalTruth();
-	if (!controller.hasLiveObjective()) return;
-	await controller.validatePostflight(String(messageCount));
 }

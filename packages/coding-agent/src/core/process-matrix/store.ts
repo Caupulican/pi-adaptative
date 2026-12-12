@@ -43,41 +43,13 @@ export function processMatrixDir(agentDir: string): string {
 }
 
 export function entryPath(agentDir: string, entryId: string): string {
+	if (/[\\/]/u.test(entryId)) throw new TypeError("Process-matrix ids must name a single file.");
 	return join(processMatrixDir(agentDir), `${entryId}.json`);
 }
 
 /** Stable entry identity: one entry per (role, sessionId) pair. */
 export function buildEntryId(role: ProcessRole, sessionId: string): string {
 	return `${role}-${sessionId}`;
-}
-
-async function readJsonFile(filePath: string): Promise<unknown> {
-	let raw: string;
-	try {
-		raw = await fsPromises.readFile(filePath, "utf-8");
-	} catch {
-		return undefined;
-	}
-	return parseJson(raw);
-}
-
-function readJsonFileSync(filePath: string): unknown {
-	let raw: string;
-	try {
-		raw = readFileSync(filePath, "utf-8");
-	} catch {
-		return undefined;
-	}
-	return parseJson(raw);
-}
-
-function parseJson(raw: string): unknown {
-	try {
-		return JSON.parse(raw) as unknown;
-	} catch {
-		// Corrupt entry files are treated as absent -- reconcile/re-registration rebuilds them.
-		return undefined;
-	}
 }
 
 /**
@@ -87,8 +59,10 @@ function parseJson(raw: string): unknown {
  * `startTime` (an entry carrying both keeps `startTime`) and the legacy key is dropped, so the next write of the entry
  * carries only the current shape.
  */
-function parseProcessMatrixEntry(value: unknown): ProcessMatrixEntry | undefined {
-	if (!isPlainRecord(value) || !("processStartTime" in value)) return isProcessMatrixEntry(value) ? value : undefined;
+function parseProcessMatrixEntry(raw: string, entryId: string): ProcessMatrixEntry | undefined {
+	const value: unknown = JSON.parse(raw);
+	if (!isPlainRecord(value) || value.entryId !== entryId) return undefined;
+	if (!("processStartTime" in value)) return isProcessMatrixEntry(value) ? value : undefined;
 	const { processStartTime, ...current } = value;
 	if (!isOwnerStartTimeField(processStartTime)) return undefined;
 	const entry =
@@ -144,11 +118,19 @@ function isProcessMatrixEntry(value: unknown): value is ProcessMatrixEntry {
 }
 
 export async function readEntry(agentDir: string, entryId: string): Promise<ProcessMatrixEntry | undefined> {
-	return parseProcessMatrixEntry(await readJsonFile(entryPath(agentDir, entryId)));
+	try {
+		return parseProcessMatrixEntry(await fsPromises.readFile(entryPath(agentDir, entryId), "utf-8"), entryId);
+	} catch {
+		return undefined;
+	}
 }
 
 export function readEntrySync(agentDir: string, entryId: string): ProcessMatrixEntry | undefined {
-	return parseProcessMatrixEntry(readJsonFileSync(entryPath(agentDir, entryId)));
+	try {
+		return parseProcessMatrixEntry(readFileSync(entryPath(agentDir, entryId), "utf-8"), entryId);
+	} catch {
+		return undefined;
+	}
 }
 
 export async function listEntries(agentDir: string): Promise<ProcessMatrixEntry[]> {
@@ -161,7 +143,7 @@ export async function listEntries(agentDir: string): Promise<ProcessMatrixEntry[
 	const entries: ProcessMatrixEntry[] = [];
 	for (const name of names.sort()) {
 		if (!name.endsWith(".json")) continue;
-		const entry = parseProcessMatrixEntry(await readJsonFile(join(processMatrixDir(agentDir), name)));
+		const entry = await readEntry(agentDir, name.slice(0, -5));
 		if (entry) entries.push(entry);
 	}
 	return entries;
@@ -171,73 +153,61 @@ function serialize(entry: ProcessMatrixEntry): string {
 	return `${JSON.stringify(entry, null, "\t")}\n`;
 }
 
-async function withEntryLock<T>(agentDir: string, entryId: string, operation: () => Promise<T>): Promise<T> {
-	return withFileLock(entryPath(agentDir, entryId), operation);
+function assertReplacement(entryId: string, next: ProcessMatrixEntry): void {
+	if (next.entryId !== entryId) throw new TypeError("Process-matrix replacement must keep its entry id.");
 }
 
-export async function writeEntry(agentDir: string, entry: ProcessMatrixEntry): Promise<void> {
-	await withEntryLock(agentDir, entry.entryId, async () => {
-		await writeFileAtomic(entryPath(agentDir, entry.entryId), serialize(entry));
+/** Only registration omits the expected field. An explicit undefined requires an absent entry. */
+async function changeEntry(
+	agentDir: string,
+	entryId: string,
+	change:
+		| { next: ProcessMatrixEntry; expected?: ProcessMatrixEntry | undefined }
+		| { remove: true; expected: ProcessMatrixEntry },
+): Promise<boolean> {
+	if ("next" in change) assertReplacement(entryId, change.next);
+	const path = entryPath(agentDir, entryId);
+	return withFileLock(path, async () => {
+		if ("expected" in change && !isDeepStrictEqual(await readEntry(agentDir, entryId), change.expected)) return false;
+		if ("remove" in change) await fsPromises.rm(path, { force: true });
+		else await writeFileAtomic(path, serialize(change.next));
+		return true;
 	});
 }
 
-/** Atomically replace one entry only when its full persisted value still equals `expected`. */
-export async function writeEntryIfUnchanged(
+export async function writeEntry(agentDir: string, entry: ProcessMatrixEntry): Promise<void> {
+	await changeEntry(agentDir, entry.entryId, { next: entry });
+}
+
+export function writeEntryIfUnchanged(
 	agentDir: string,
 	entryId: string,
 	expected: ProcessMatrixEntry | undefined,
 	next: ProcessMatrixEntry,
 ): Promise<boolean> {
-	if (next.entryId !== entryId) {
-		throw new TypeError(`Process-matrix replacement entry '${next.entryId}' does not match '${entryId}'.`);
-	}
-	return withEntryLock(agentDir, entryId, async () => {
-		const value = await readJsonFile(entryPath(agentDir, entryId));
-		const current = parseProcessMatrixEntry(value);
-		if (!isDeepStrictEqual(current, expected)) return false;
-		await writeFileAtomic(entryPath(agentDir, entryId), serialize(next));
-		return true;
-	});
+	return changeEntry(agentDir, entryId, { expected, next });
 }
 
-/** Sync conditional replacement for best-effort `process.on("exit")` terminal writes. */
+export function removeEntryIfUnchanged(agentDir: string, expected: ProcessMatrixEntry): Promise<boolean> {
+	return changeEntry(agentDir, expected.entryId, { expected, remove: true });
+}
+
+/** The process exit hook cannot await the normal lock and rename retries. */
 export function writeEntryIfUnchangedSync(
 	agentDir: string,
 	expected: ProcessMatrixEntry,
 	next: ProcessMatrixEntry,
 ): boolean {
-	if (next.entryId !== expected.entryId) {
-		throw new TypeError(`Process-matrix replacement entry '${next.entryId}' does not match '${expected.entryId}'.`);
-	}
+	const { entryId } = expected;
+	assertReplacement(entryId, next);
+	const path = entryPath(agentDir, entryId);
 	return withFileLockSync(
-		entryPath(agentDir, expected.entryId),
+		path,
 		() => {
-			const value = readJsonFileSync(entryPath(agentDir, expected.entryId));
-			const current = parseProcessMatrixEntry(value);
-			if (!isDeepStrictEqual(current, expected)) return false;
-			writeFileAtomicSync(entryPath(agentDir, expected.entryId), serialize(next));
+			if (!isDeepStrictEqual(readEntrySync(agentDir, entryId), expected)) return false;
+			writeFileAtomicSync(path, serialize(next));
 			return true;
 		},
 		{ retries: 0 },
 	);
-}
-
-export async function removeEntry(agentDir: string, entryId: string): Promise<void> {
-	await withEntryLock(agentDir, entryId, async () => {
-		try {
-			await fsPromises.rm(entryPath(agentDir, entryId), { force: true });
-		} catch {
-			// Best-effort; a missing file is already the desired end state.
-		}
-	});
-}
-
-export async function removeEntryIfUnchanged(agentDir: string, expected: ProcessMatrixEntry): Promise<boolean> {
-	return withEntryLock(agentDir, expected.entryId, async () => {
-		const value = await readJsonFile(entryPath(agentDir, expected.entryId));
-		const current = parseProcessMatrixEntry(value);
-		if (!isDeepStrictEqual(current, expected)) return false;
-		await fsPromises.rm(entryPath(agentDir, expected.entryId), { force: true });
-		return true;
-	});
 }

@@ -67,18 +67,12 @@ export class PersistentProcessCoordinator {
 	}
 
 	attach(child: ChildProcess, handlers: PersistentChildHandlers): void {
-		if (this.disposed) {
+		if (this.disposed || this.currentChild) {
+			// Even a rejected transfer must join the terminal barrier before termination.
+			const reason = this.disposed ? "is disposed" : "already owns a child";
 			this.trackTerminal(child);
 			this.terminateChild(child);
-			throw new Error("Persistent process coordinator is disposed");
-		}
-		if (this.currentChild) {
-			// `attach` transfers lifecycle ownership. A rejected second transfer still has to end
-			// inside this coordinator's terminal barrier; otherwise the just-spawned process becomes
-			// an untracked orphan as the admission error propagates to its caller.
-			this.trackTerminal(child);
-			this.terminateChild(child);
-			throw new Error("Persistent process coordinator already owns a child");
+			throw new Error(`Persistent process coordinator ${reason}`);
 		}
 		this.currentChild = child;
 		if (child.pid === undefined) {

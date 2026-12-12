@@ -9,6 +9,7 @@
  * new event type does not compile until someone decides where it belongs in the flow.
  */
 
+import { singleLinePreview } from "@caupulican/pi-ai";
 import type { AgentMessage } from "../../kernel/index.ts";
 import type { AgentSessionEvent } from "../agent-session-contracts.ts";
 import type { LaneRecord, LaneStatus } from "../autonomy/lane-tracker.ts";
@@ -73,26 +74,17 @@ export interface FlowEvent {
 export const MAX_FLOW_EVENTS = 400;
 const LABEL_LIMIT = 80;
 
-function short(text: string): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length <= LABEL_LIMIT ? flat : `${flat.slice(0, LABEL_LIMIT - 1)}…`;
-}
-
 function messageText(message: AgentMessage): string {
 	const content = (message as { content?: unknown }).content;
 	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
+	if (!Array.isArray(content) || (message.role === "assistant" && content.some((block) => block?.type === "toolCall")))
+		return "";
 	return content
 		.filter(
 			(block): block is { type: "text"; text: string } => block?.type === "text" && typeof block.text === "string",
 		)
 		.map((block) => block.text)
 		.join(" ");
-}
-
-function hasToolCall(message: AgentMessage): boolean {
-	const content = (message as { content?: unknown }).content;
-	return Array.isArray(content) && content.some((block) => block?.type === "toolCall");
 }
 
 function stopOutcome(message: AgentMessage | undefined): FlowOutcome {
@@ -175,17 +167,20 @@ export class FlowTrace {
 		this.since = this.now();
 	}
 
+	private recordMessage(message: AgentMessage, role: "user" | "assistant"): void {
+		if (message.role !== role) return;
+		const label = messageText(message);
+		if (!label) return;
+		this.instant(
+			role === "user"
+				? { actor: "owner", kind: "prompt", label, to: "root" }
+				: { actor: "root", kind: "reply", label, to: "owner" },
+		);
+	}
+
 	private readonly handlers: EventHandlers = {
-		message_start: (event) => {
-			if (event.message.role !== "user") return;
-			const text = messageText(event.message);
-			if (text) this.instant({ actor: "owner", kind: "prompt", label: short(text), to: "root" });
-		},
-		message_end: (event) => {
-			if (event.message.role !== "assistant" || hasToolCall(event.message)) return;
-			const text = messageText(event.message);
-			if (text) this.instant({ actor: "root", kind: "reply", label: short(text), to: "owner" });
-		},
+		message_start: ({ message }) => this.recordMessage(message, "user"),
+		message_end: ({ message }) => this.recordMessage(message, "assistant"),
 		// The agent run is the turn; its provider rounds are not separate actions in the flow.
 		agent_start: () => this.begin("turn", { actor: "root", kind: "turn", label: "turn" }),
 		agent_end: (event) => this.finish("turn", stopOutcome(event.messages.at(-1))),
@@ -216,7 +211,7 @@ export class FlowTrace {
 		},
 		routing_start: () => this.begin("route", { actor: "root", kind: "route", label: "route the turn" }),
 		routing_end: () => this.finish("route", "ok"),
-		warning: (event) => this.instant({ actor: "root", kind: "notice", label: short(event.message), to: "owner" }),
+		warning: (event) => this.instant({ actor: "root", kind: "notice", label: event.message, to: "owner" }),
 		compaction_start: (event) =>
 			this.begin("compaction", { actor: "root", kind: "compaction", label: `compact (${event.reason})` }),
 		compaction_end: (event) =>
@@ -226,7 +221,7 @@ export class FlowTrace {
 			this.begin("retry", {
 				actor: "root",
 				kind: "retry",
-				label: `retry ${event.attempt}/${event.maxAttempts}: ${short(event.errorMessage)}`,
+				label: `retry ${event.attempt}/${event.maxAttempts}: ${singleLinePreview(event.errorMessage, LABEL_LIMIT)}`,
 			}),
 		auto_retry_end: (event) => this.finish("retry", event.success ? "ok" : "failed"),
 		provider_admission_wait: (event) => {
@@ -245,12 +240,12 @@ export class FlowTrace {
 			const key = `wait:${event.id}#${event.seq}`;
 			if (event.phase === "overdue") {
 				const overdueS = Math.round(event.elapsedMs / 1000);
-				const label = short(`wait ${event.id} overdue after ${overdueS}s: ${event.holder ?? ""}`);
+				const label = `wait ${event.id} overdue after ${overdueS}s: ${event.holder ?? ""}`;
 				this.instant({ actor: "root", kind: "notice", label, to: "owner" });
 			} else if (event.bound.kind === "watchdog") {
 				return;
 			} else if (event.phase === "start") {
-				this.begin(key, { actor: "root", kind: "wait", label: short(`wait ${event.id}`) });
+				this.begin(key, { actor: "root", kind: "wait", label: singleLinePreview(`wait ${event.id}`, LABEL_LIMIT) });
 			} else if (event.phase === "end") {
 				this.finish(key, WAIT_END_OUTCOME[event.end?.kind ?? "satisfied"]);
 			}
@@ -287,8 +282,8 @@ export class FlowTrace {
 		const judgment: Omit<FlowEvent, "id"> = {
 			actor: "system_one",
 			kind: "judgment",
-			label: short(record.label),
-			...(result ? { result: short(result) } : {}),
+			label: singleLinePreview(record.label, LABEL_LIMIT),
+			...(result ? { result: singleLinePreview(result, LABEL_LIMIT) } : {}),
 			to: "root",
 			startedAt: record.startedAt,
 			endedAt: record.endedAt,
@@ -312,7 +307,7 @@ export class FlowTrace {
 		if (activity.phase === "waiting") {
 			if (this.open.has(key)) return;
 			const text = activity.request.questions[0]?.question ?? "question";
-			this.begin(key, { actor: "root", kind: "question", label: short(text), to: "owner" });
+			this.begin(key, { actor: "root", kind: "question", label: singleLinePreview(text, LABEL_LIMIT), to: "owner" });
 			return;
 		}
 		if (!this.open.has(key)) return;
@@ -329,7 +324,7 @@ export class FlowTrace {
 			const lane = record.label ?? record.laneId;
 			// A reused specialist (agentId) keeps one lifeline across its lanes; a one-shot lane keys on its own id.
 			const laneKey = record.agentId ?? record.laneId;
-			const laneFields = { lane: short(lane), laneKey };
+			const laneFields = { lane: singleLinePreview(lane, LABEL_LIMIT), laneKey };
 			const key = `worker:${record.laneId}`;
 			const queueKey = `queue:${record.laneId}`;
 			const outcome = LANE_OUTCOME[record.status];
@@ -338,7 +333,7 @@ export class FlowTrace {
 				this.push({
 					actor: "root",
 					kind: "delegate",
-					label: short(lane),
+					label: laneFields.lane,
 					...laneFields,
 					to: "worker",
 					startedAt: delegatedAt,
@@ -348,7 +343,7 @@ export class FlowTrace {
 				this.push({
 					actor: "worker",
 					kind: "report",
-					label: short(`${lane}: ${record.status}`),
+					label: singleLinePreview(`${lane}: ${record.status}`, LABEL_LIMIT),
 					result: record.status,
 					to: "root",
 					...laneFields,
@@ -371,7 +366,7 @@ export class FlowTrace {
 					const older = this.events.find((event) => event.id === `${eventId}`);
 					if (older?.kind === "worker" && older.laneKey === laneKey) this.finish(openKey, "ok", startedAt);
 				}
-				this.begin(key, { actor: "worker", kind: "worker", label: short(lane), ...laneFields }, startedAt);
+				this.begin(key, { actor: "worker", kind: "worker", label: laneFields.lane, ...laneFields }, startedAt);
 			}
 			if (outcome !== "open" && previous !== undefined && LANE_OUTCOME[previous] === "open") {
 				const endedAt = timeOf(record.completedAt);
@@ -390,7 +385,7 @@ export class FlowTrace {
 
 	private instant(event: Omit<FlowEvent, "id" | "startedAt" | "endedAt">): void {
 		const at = this.now();
-		this.push({ ...event, startedAt: at, endedAt: at });
+		this.push({ ...event, label: singleLinePreview(event.label, LABEL_LIMIT), startedAt: at, endedAt: at });
 	}
 
 	private begin(key: string, event: Omit<FlowEvent, "id" | "startedAt">, startedAt = this.now()): void {

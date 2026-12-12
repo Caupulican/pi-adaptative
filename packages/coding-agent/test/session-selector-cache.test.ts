@@ -66,6 +66,46 @@ function flushMicrotasks(): Promise<void> {
 }
 
 describe("SessionSelectorComponent cache isolation, revalidation, and load races (M8)", () => {
+	it("invalidates the pending current list when an empty all-scope result cancels the picker", async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-picker-cancel-"));
+		tempDirs.push(agentDir);
+		const cancel = vi.fn();
+		let complete!: (sessions: SessionInfo[]) => void;
+		const selector = new SessionSelectorComponent(
+			() =>
+				new Promise((resolve) => {
+					complete = resolve;
+				}),
+			async () => [],
+			vi.fn(),
+			cancel,
+			vi.fn(),
+			vi.fn(),
+			{
+				agentDir,
+				cwd: agentDir,
+				sessionDir: agentDir,
+				allSessionDir: agentDir,
+				allScopeMode: "flat",
+				keybindings: KeybindingsManager.create(agentDir),
+			},
+		);
+		selector.handleInput("\t");
+		await flushMicrotasks();
+		expect(cancel).toHaveBeenCalledTimes(1);
+		complete([makeSession(join(agentDir, "late.jsonl"), "late", agentDir)]);
+		await flushMicrotasks();
+		const key = sessionCacheKey({
+			agentDir,
+			scope: "current",
+			cwdRoot: agentDir,
+			sessionDirRoot: agentDir,
+			allSessionDirRoot: agentDir,
+			allScopeMode: "flat",
+		});
+		expect(getCachedSessionList(key)).toBeUndefined();
+	});
+
 	it("isolates SWR cache entries by cwd and sessionDir roots when sharing an agentDir", async () => {
 		const agentDir = mkdtempSync(join(tmpdir(), "pi-sess-agent-"));
 		tempDirs.push(agentDir);
@@ -106,6 +146,9 @@ describe("SessionSelectorComponent cache isolation, revalidation, and load races
 			sB.path,
 		);
 		expect(selectorB.getSessionList().getSelectedSessionPath()).toBeUndefined();
+		// Navigating while the list is empty must not strand the first result at index -1.
+		selectorB.handleInput("\x1b[B");
+		selectorB.handleInput("\x1b[6~");
 		resolveCurrentB([sB]);
 		await flushMicrotasks();
 		expect(selectorB.getSessionList().getSelectedSessionPath()).toBe(sB.path);

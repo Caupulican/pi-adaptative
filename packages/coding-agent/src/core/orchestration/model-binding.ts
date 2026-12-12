@@ -89,15 +89,6 @@ export function resolvePinnedOrchestrationModelResolution(
 	};
 }
 
-export function resolvePinnedOrchestrationModel(
-	binding: OrchestrationModelBinding,
-	modelRegistry: ModelBindingModelSource,
-	unusableCause: (model: Model<Api>) => OrchestrationModelUnusableCause | undefined = () => undefined,
-): ResolvedOrchestrationModel | undefined {
-	const outcome = resolvePinnedOrchestrationModelResolution(binding, modelRegistry, unusableCause);
-	return outcome.ok ? outcome.resolved : undefined;
-}
-
 /**
  * Resolve an owner-authored model policy without weakening it. Fixed policies never fall through;
  * ordered policies use only their declared order, and every candidate must have configured auth

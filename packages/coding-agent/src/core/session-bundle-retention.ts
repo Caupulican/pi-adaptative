@@ -1,9 +1,10 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { readdir, rm } from "node:fs/promises";
-import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
+import { lstatSync, readdirSync, rmSync, statSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { basename, join, relative, resolve } from "node:path";
 import { harnessLog } from "../kernel/harness-log.ts";
 import { isValidSessionId } from "../kernel/session/session-identity.ts";
 import { sweepSessionLeaseRegistries } from "../kernel/session/session-lease-sweep.ts";
+import { toPosixPath } from "../kernel/utils/paths.ts";
 import { pruneExpiredAgentWork } from "./agent-disk-retention.ts";
 import {
 	BOTS_DIR_NAME,
@@ -25,10 +26,9 @@ import {
 } from "./bots/bot-session-holds.ts";
 import { obligationLedgerFile, recordDiscardedObligations } from "./delegation/obligation-ledger.ts";
 import { PersistentBotTeamStore } from "./delegation/persistent-bot-team-store.ts";
-import { SessionRootMailbox, sessionRootMailboxHasMandatoryReply } from "./delegation/session-root-mailbox.ts";
+import { SessionRootMailbox } from "./delegation/session-root-mailbox.ts";
 import { WorkerAgentMailbox } from "./delegation/worker-agent-control.ts";
 import { reserveWorkerBundleDeletion } from "./delegation/worker-bundle-deletion.ts";
-import { workerMailboxHasOpenObligation } from "./delegation/worker-mailbox-obligations.ts";
 import { readWorkerMailboxRecord, workerMailboxPath } from "./delegation/worker-mailbox-record.ts";
 import {
 	earlierAwayFleetQueueMetadataFile,
@@ -54,6 +54,8 @@ import { listEntries } from "./process-matrix/store.ts";
 import { removeDeadProcessLock } from "./remote/host-lock.ts";
 import { type GoneSessionSettlement, settleGoneSessionRoutines } from "./routines/routine-origin-settlement.ts";
 import { holderPlace } from "./session-switch-failures.ts";
+import { readDirectoryEntriesIfPresent } from "./util/atomic-file.ts";
+import { readBoundedDirectoryNamesSync } from "./util/bounded-file.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
 /**
@@ -237,7 +239,7 @@ function walkBundle(root: string): BundleWalk {
 
 /**
  * Sessions that a live, winding-down, or resumable process-matrix entry still refers to (`processHeld`), and with them
- * (`ids`) the sessions the bot homes hold (`botHeldSessionIds`): a bot's session runs inside its host's process, which
+ * (`ids`) the sessions the bot homes hold (`indexSessionFiles`): a bot's session runs inside its host's process, which
  * the matrix names by its own session only, so each bot's current session and each live host's session are counted
  * beside the matrix's. `tracked`: this process's own session has a live entry, so processes register here and a session
  * neither names is held by no process and runs no worker (process tracking off, or this process's registration failed,
@@ -267,31 +269,16 @@ async function protectedSessionIds(
 	};
 }
 
-/**
- * The sessions the bot homes hold (`readBotSessionHolds`), and in a home whose holds cannot be told, every session that
- * home has a file of: its current session, or a live host's, is one of them (or one it is creating, which has no
- * routine work yet and no bundle the sweep would reserve).
- */
-function botHeldSessionIds(
-	bots: BotSessionHolds,
-	transcripts: ReadonlyMap<string, readonly string[]>,
-): ReadonlySet<string> {
-	const held = new Set(bots.heldSessionIds);
-	const unknownDirs = bots.homes.flatMap((hold) =>
-		hold.kind === "undetermined" ? [resolve(hold.home.sessionsDir)] : [],
-	);
-	if (unknownDirs.length === 0) return held;
-	for (const [sessionId, paths] of transcripts)
-		if (paths.some((path) => unknownDirs.includes(dirname(resolve(path))))) held.add(sessionId);
-	return held;
-}
-
 /** The session files of every home, listed once per run, each home on its own. */
 interface SessionFileIndex {
 	/** Session id -> transcript paths, across the homes whose files were listed. */
 	readonly files: ReadonlyMap<string, readonly string[]>;
 	/** Whether the owner's session files were listed. */
 	readonly ownerListed: boolean;
+	/** Current and live bot sessions plus all files in a home whose holds are unknown. */
+	readonly botHeld: ReadonlySet<string>;
+	/** No new retention or routine settlement may start in these directories. */
+	readonly heldSessionDirs: ReadonlySet<string>;
 	/** The bot homes whose session files were not listed (unreadable, or over the bound): their sessions are unknown. */
 	readonly unlistedBots: ReadonlySet<BotHomeHold>;
 	/** Whether any bot home's files were not listed, an unresolved one's included: a session's file may be among them. */
@@ -302,12 +289,16 @@ interface SessionFileIndex {
  * Adds the session files in `directories` to `files`, from file names alone (`<timestamp>_<session-id>.jsonl`), at most
  * {@link MAX_SESSION_FILE_NAMES} names; why they could not all be listed, when they could not (nothing is added then).
  */
-function listSessionFiles(directories: () => readonly string[], files: Map<string, string[]>): string | undefined {
+function listSessionFiles(
+	directories: () => readonly string[],
+	files: Map<string, string[]>,
+	holdIds?: Set<string>,
+): string | undefined {
 	const found: [string, string][] = [];
 	let names = 0;
 	try {
 		for (const directory of directories()) {
-			if (!existsSync(directory)) continue;
+			if (!lstatSync(directory, { throwIfNoEntry: false })) continue;
 			for (const name of readdirSync(directory)) {
 				if (++names > MAX_SESSION_FILE_NAMES) return `more than ${MAX_SESSION_FILE_NAMES} file names`;
 				const separator = name.indexOf("_");
@@ -319,6 +310,7 @@ function listSessionFiles(directories: () => readonly string[], files: Map<strin
 		return describe(error);
 	}
 	for (const [id, path] of found) {
+		holdIds?.add(id);
 		const paths = files.get(id);
 		if (paths) paths.push(path);
 		else files.set(id, [path]);
@@ -339,7 +331,7 @@ function indexSessionFiles(
 	const ownerRoot = sessionsDir(agentDir);
 	const ownerFailure = listSessionFiles(
 		() =>
-			existsSync(ownerRoot)
+			lstatSync(ownerRoot, { throwIfNoEntry: false })
 				? readdirSync(ownerRoot, { withFileTypes: true }).flatMap((entry) => {
 						const dir = join(ownerRoot, entry.name);
 						if (entry.isDirectory()) return [dir];
@@ -355,12 +347,15 @@ function indexSessionFiles(
 		reportHome(interfaceText().sessions.retention.ownerFilesUnlisted);
 	}
 	const unlistedBots = new Set<BotHomeHold>();
+	const botHeld = new Set(bots.heldSessionIds);
+	const heldSessionDirs = new Set(bots.unresolvedHomes.map(({ home }) => resolve(home.sessionsDir)));
 	for (const hold of bots.homes) {
-		const failure = listSessionFiles(() => [hold.home.sessionsDir], files);
+		const unknown = hold.kind === "undetermined";
+		const failure = listSessionFiles(() => [hold.home.sessionsDir], files, unknown ? botHeld : undefined);
+		if (unknown || failure !== undefined) heldSessionDirs.add(resolve(hold.home.sessionsDir));
 		if (failure === undefined) continue;
 		unlistedBots.add(hold);
 		harnessLog.warn("bots", "a bot home's session files do not list", { home: hold.home.dir, detail: failure });
-		reportHome(interfaceText().botTeam.botHomeRetentionFailed(boundedName(hold.displayName)));
 	}
 	// What such a home holds is unknown, its history included, so the run's cleanup past what is in flight waits for it.
 	for (const { name } of bots.unresolvedHomes)
@@ -368,6 +363,8 @@ function indexSessionFiles(
 	return {
 		files,
 		ownerListed: ownerFailure === undefined,
+		botHeld,
+		heldSessionDirs,
 		unlistedBots,
 		someBotUnlisted: unlistedBots.size > 0 || bots.unresolvedHomes.length > 0,
 	};
@@ -418,112 +415,61 @@ function recoverParentSessionId(home: OrchestrationHome, bundleName: string): st
 	return basename(orchestrationSessionDir(home, candidate)) === bundleName ? candidate : undefined;
 }
 
-function readBoundedJson(file: string): unknown {
-	if (statSync(file).size > MAX_MAILBOX_BYTES) throw new Error("mailbox exceeds the inspection bound");
-	return JSON.parse(readFileSync(file, "utf8")) as unknown;
-}
-
-/** Fail-closed: anything unreadable, oversized, or unrecognized counts as owing work. */
-function bundleOwesMailboxWork(home: OrchestrationHome, parentSessionId: string, bundleDir: string): boolean {
-	try {
-		const rootMailbox = sessionRootMailboxFile(home, parentSessionId);
-		if (existsSync(rootMailbox)) {
-			const state = readBoundedJson(rootMailbox);
-			if (!isPlainRecord(state) || !Array.isArray(state.replies)) return true;
-			if (sessionRootMailboxHasMandatoryReply({ replies: state.replies })) return true;
-		}
-		const mailboxDir = join(bundleDir, "worker-mailboxes");
-		if (!existsSync(mailboxDir)) return false;
-		const names = readdirSync(mailboxDir);
-		if (names.length > MAX_MAILBOX_FILES) return true;
-		for (const name of names) {
-			const file = join(mailboxDir, name);
-			// A lock directory or temporary file means a writer is active: unknown state.
-			if (!name.endsWith(".json") || statSync(file).size > MAX_MAILBOX_BYTES) return true;
-			const { mailbox } = readWorkerMailboxRecord(file);
-			if (
-				!isPlainRecord(mailbox) ||
-				!Array.isArray(mailbox.messages) ||
-				!Array.isArray(mailbox.replyAcknowledgements)
-			)
-				return true;
-			if (
-				workerMailboxHasOpenObligation({
-					messages: mailbox.messages,
-					replyAcknowledgements: mailbox.replyAcknowledgements,
-				})
-			)
-				return true;
-		}
-		return false;
-	} catch {
-		return true;
-	}
+interface ExpiringObligations {
+	readonly cutoffMs: number;
+	readonly root?: SessionRootMailbox;
+	readonly workers: { name: string; agentId: string; mailbox: WorkerAgentMailbox }[];
 }
 
 /**
- * What the bundle's open obligations ask of its expiry, read-only: `expires` when settling at the retention age would
- * leave it owing nothing (every open obligation expired and settleable by the mailbox's own rule); `younger` or
- * `project-bound` when one is the session's to answer (younger than the age, or in a mailbox only its specialist
- * context's claim may change); `unreadable` when one could not be read, which wins over the others. Fail-closed like
- * {@link bundleOwesMailboxWork}.
+ * Decide for the entire bundle before writing. A younger or project-bound obligation holds it, but
+ * continue inspecting because unreadable evidence must also keep a resumed tombstone. Carry only
+ * mailbox handles forward. Each mutation reads again under its lock and the sweep rechecks afterward.
  */
-type ObligationVerdict = "expires" | "younger" | "project-bound" | "unreadable";
-
-function openObligationsVerdict(
+function inspectObligations(
 	agentDir: string,
 	home: OrchestrationHome,
 	parentSessionId: string,
 	bundleDir: string,
 	now: number,
-): ObligationVerdict {
+): "clear" | "held" | "unreadable" | ExpiringObligations {
 	const cutoffMs = now - SESSION_BUNDLE_MAX_AGE_MS;
-	let verdict: ObligationVerdict = "expires";
+	const options = { orchestrationHome: home, parentSessionId };
+	let held = false;
+	let root: SessionRootMailbox | undefined;
+	const workers: ExpiringObligations["workers"] = [];
 	try {
-		if (
-			existsSync(sessionRootMailboxFile(home, parentSessionId)) &&
-			!new SessionRootMailbox({ orchestrationHome: home, parentSessionId }).expiresEveryMandatoryReply(cutoffMs)
-		)
-			verdict = "younger";
-		const mailboxDir = join(bundleDir, "worker-mailboxes");
-		if (!existsSync(mailboxDir)) return verdict;
-		const names = readdirSync(mailboxDir);
-		if (names.length > MAX_MAILBOX_FILES) return "unreadable";
+		const rootFile = lstatSync(sessionRootMailboxFile(home, parentSessionId), { throwIfNoEntry: false });
+		if (rootFile) {
+			if (!rootFile.isFile() || rootFile.size > MAX_MAILBOX_BYTES) return "unreadable";
+			const mailbox = new SessionRootMailbox(options);
+			const verdict = mailbox.mandatoryReplyExpiry(cutoffMs);
+			if (verdict === "expires") root = mailbox;
+			else held = verdict === "held";
+		}
+		const dir = join(bundleDir, "worker-mailboxes");
+		const directory = lstatSync(dir, { throwIfNoEntry: false });
+		if (directory && !directory.isDirectory()) return "unreadable";
+		const names = directory ? readBoundedDirectoryNamesSync(dir, MAX_MAILBOX_FILES, "Worker mailboxes") : [];
 		for (const name of names) {
-			const file = join(mailboxDir, name);
-			if (!name.endsWith(".json") || statSync(file).size > MAX_MAILBOX_BYTES) return "unreadable";
-			const { reference, mailbox } = readWorkerMailboxRecord(file);
-			if (
-				!isPlainRecord(mailbox) ||
-				!Array.isArray(mailbox.messages) ||
-				!Array.isArray(mailbox.replyAcknowledgements)
-			)
-				return "unreadable";
-			if (
-				!workerMailboxHasOpenObligation({
-					messages: mailbox.messages,
-					replyAcknowledgements: mailbox.replyAcknowledgements,
-				})
-			)
-				continue;
-			if (reference) {
-				verdict = "project-bound";
-				continue;
-			}
-			const agentId = mailbox.agentId;
+			// Lock directories and temporary files are evidence of an active writer.
+			const file = join(dir, name);
+			const stats = lstatSync(file);
+			if (!name.endsWith(".json") || !stats.isFile() || stats.size > MAX_MAILBOX_BYTES) return "unreadable";
+			const record = readWorkerMailboxRecord(file);
+			// Ordinary readers accept missing legacy acknowledgements. Deletion needs explicit evidence.
+			const state = record.mailbox;
+			if (!isPlainRecord(state) || !Array.isArray(state.replyAcknowledgements)) return "unreadable";
+			const agentId = state.agentId;
 			if (typeof agentId !== "string" || workerMailboxPath(home, parentSessionId, agentId) !== file)
 				return "unreadable";
-			if (
-				!new WorkerAgentMailbox({
-					agentDir,
-					orchestrationHome: home,
-					parentSessionId,
-					agentId,
-				}).settlesEveryOpenObligation(cutoffMs, SESSION_BUNDLE_OBLIGATION_EXPIRED_REASON)
-			)
-				verdict = "younger";
+			const mailbox = new WorkerAgentMailbox({ ...options, agentDir, agentId });
+			const verdict = mailbox.openObligationExpiry(record, cutoffMs, SESSION_BUNDLE_OBLIGATION_EXPIRED_REASON);
+			if (verdict === "expires") workers.push({ name, agentId, mailbox });
+			else if (verdict === "held") held = true;
 		}
-		return verdict;
+		if (held) return "held";
+		return root || workers.length ? { cutoffMs, root, workers } : "clear";
 	} catch {
 		return "unreadable";
 	}
@@ -535,16 +481,14 @@ function openObligationsVerdict(
  * reported and leave the obligation in place; the caller re-checks and stays fail-closed.
  */
 function settleExpiredObligations(
-	agentDir: string,
+	{ cutoffMs, root, workers }: ExpiringObligations,
 	home: OrchestrationHome,
 	parentSessionId: string,
 	bundleName: string,
-	bundleDir: string,
 	now: number,
 	report: (message: string) => void,
 	reservation: SessionBundleDeletionReservation,
 ): number {
-	const cutoffMs = now - SESSION_BUNDLE_MAX_AGE_MS;
 	const at = new Date(now).toISOString();
 	const record = (kind: string, agentId: string | undefined, settled: readonly object[]): void =>
 		recordDiscardedObligations({
@@ -559,8 +503,8 @@ function settleExpiredObligations(
 		});
 	let settledCount = 0;
 	try {
-		if (existsSync(sessionRootMailboxFile(home, parentSessionId))) {
-			settledCount += new SessionRootMailbox({ orchestrationHome: home, parentSessionId }).expireMandatoryReplies(
+		if (root) {
+			settledCount += root.expireMandatoryReplies(
 				cutoffMs,
 				SESSION_BUNDLE_OBLIGATION_EXPIRED_REASON,
 				(settled) => record("session_root_mailbox", undefined, settled),
@@ -570,38 +514,17 @@ function settleExpiredObligations(
 	} catch (error) {
 		report(`session bundle ${bundleName} root mailbox obligations not settled: ${describe(error)}`);
 	}
-	try {
-		const mailboxDir = join(bundleDir, "worker-mailboxes");
-		if (!existsSync(mailboxDir)) return settledCount;
-		const names = readdirSync(mailboxDir);
-		if (names.length > MAX_MAILBOX_FILES) return settledCount;
-		for (const name of names) {
-			if (!name.endsWith(".json")) continue;
-			try {
-				const file = join(mailboxDir, name);
-				if (statSync(file).size > MAX_MAILBOX_BYTES) continue;
-				const { reference, mailbox } = readWorkerMailboxRecord(file);
-				// A project-bound mailbox is mutable only under its specialist context's claim, which retention never holds.
-				if (reference || !isPlainRecord(mailbox) || typeof mailbox.agentId !== "string") continue;
-				const agentId = mailbox.agentId;
-				if (workerMailboxPath(home, parentSessionId, agentId) !== file) continue;
-				settledCount += new WorkerAgentMailbox({
-					agentDir,
-					orchestrationHome: home,
-					parentSessionId,
-					agentId,
-				}).expireOpenObligations(
-					cutoffMs,
-					SESSION_BUNDLE_OBLIGATION_EXPIRED_REASON,
-					(settled) => record("worker_mailbox", agentId, settled),
-					reservation,
-				).length;
-			} catch (error) {
-				report(`session bundle ${bundleName} mailbox ${name} obligations not settled: ${describe(error)}`);
-			}
+	for (const { name, agentId, mailbox } of workers) {
+		try {
+			settledCount += mailbox.expireOpenObligations(
+				cutoffMs,
+				SESSION_BUNDLE_OBLIGATION_EXPIRED_REASON,
+				(settled) => record("worker_mailbox", agentId, settled),
+				reservation,
+			).length;
+		} catch (error) {
+			report(`session bundle ${bundleName} mailbox ${name} obligations not settled: ${describe(error)}`);
 		}
-	} catch (error) {
-		report(`session bundle ${bundleName} worker mailboxes not settled: ${describe(error)}`);
 	}
 	return settledCount;
 }
@@ -755,7 +678,10 @@ async function sweepBundle(
 			return;
 		const bundleDir = join(root, name);
 		// A resumed retention whose bundle is already gone settles under its reservation below.
-		const walk = resumingDeletion && !existsSync(bundleDir) ? GONE_BUNDLE_WALK : walkBundle(bundleDir);
+		const walk =
+			resumingDeletion && !lstatSync(bundleDir, { throwIfNoEntry: false })
+				? GONE_BUNDLE_WALK
+				: walkBundle(bundleDir);
 		// A removal that began finishes whatever is left of its bundle; the walk only measures it then.
 		if (!walk.complete && pending !== "removing") return;
 		const quietMs = now - walk.newestMtimeMs;
@@ -780,7 +706,8 @@ async function sweepBundle(
 			return true;
 		};
 		try {
-			if (!existsSync(bundleDir)) {
+			const bundle = lstatSync(bundleDir, { throwIfNoEntry: false });
+			if (!bundle) {
 				// Gone before this reservation: a removal that may have begun finishes with the side files; a bundle gone
 				// any other way (moved to another home, or deleted), or a held session's, is released and nothing else is
 				// touched.
@@ -791,58 +718,42 @@ async function sweepBundle(
 				}
 				return;
 			}
+			if (!bundle.isDirectory()) return;
 			overRemains = reservation.phase === "unrecorded";
-			if (held) {
-				// The session is the open one's: its tombstone goes, unless its removal began meanwhile (the session's next
-				// open releases that one) or its bundle does not read (evidence that does not read throws: a deferral, which
-				// keeps an `unrecorded` tombstone).
-				if (reservation.phase === "removing") return;
-				receiptsAwaitDelivery(home, parentSessionId, reservation);
-				if (
-					bundleOwesMailboxWork(home, parentSessionId, bundleDir) &&
-					openObligationsVerdict(agentDir, home, parentSessionId, bundleDir, now) === "unreadable"
-				)
-					return;
-				outcome = "released";
-				return;
-			}
-			// A removal this build marked begun passed every gate before it began, and what is left of its bundle proves
-			// nothing; a tombstone an earlier build left (`unrecorded`) goes through the gates again.
-			if (reservation.phase !== "removing") {
-				// Evidence that does not read throws: a deferral.
-				if (receiptsAwaitDelivery(home, parentSessionId, reservation)) {
-					// Only the open session delivers them: the tombstone goes, whatever its phase, so the session opens.
+			// A removal marked begun already passed every gate. A held session may only release
+			// an earlier unrecorded reservation, and only when the evidence still reads.
+			if (reservation.phase === "removing") {
+				if (held) return;
+			} else {
+				if (receiptsAwaitDelivery(home, parentSessionId, reservation) && !held) {
 					outcome = "released";
 					report(`session bundle ${label} retained: worker receipts await parent delivery`);
 					return;
 				}
-				if (bundleOwesMailboxWork(home, parentSessionId, bundleDir)) {
-					// Obligations older than the retention age can never be answered: settle them, then re-check.
-					// Only when every one of them expires: a bundle that keeps a younger or project-bound obligation is
-					// the open session's to answer, so it is refused untouched and its tombstone goes (settling part of
-					// it would only postpone its removal); one that does not read keeps the tombstone's barrier.
-					const verdict = openObligationsVerdict(agentDir, home, parentSessionId, bundleDir, now);
-					if (verdict !== "expires") {
-						if (verdict !== "unreadable") outcome = "released";
-						return;
-					}
+				const obligations = inspectObligations(agentDir, home, parentSessionId, bundleDir, now);
+				if (obligations === "unreadable") return;
+				if (held || obligations === "held") {
+					outcome = "released";
+					return;
+				}
+				if (obligations !== "clear") {
 					if (awaitsHistory()) return;
 					// Settling writes the mailboxes: from here a refusal keeps the tombstone, so the next run resumes
 					// the expiry past the age those writes refreshed.
 					outcome = "retained";
 					const settled = settleExpiredObligations(
-						agentDir,
+						obligations,
 						home,
 						parentSessionId,
 						label,
-						bundleDir,
 						now,
 						report,
 						reservation,
 					);
 					result.expiredObligations += settled;
 					if (settled > 0) run.obligationLedgers.add(obligationLedgerFile(home));
-					if (settled === 0 || bundleOwesMailboxWork(home, parentSessionId, bundleDir)) return;
+					if (settled === 0 || inspectObligations(agentDir, home, parentSessionId, bundleDir, now) !== "clear")
+						return;
 				}
 			}
 			if (awaitsHistory()) return;
@@ -853,7 +764,7 @@ async function sweepBundle(
 			// The side files name only what the bundle held: they go first, so a removal left partial strands none.
 			removeSessionSideFiles(sideFiles);
 			await rm(bundleDir, { recursive: true, force: true });
-			if (existsSync(bundleDir)) {
+			if (lstatSync(bundleDir, { throwIfNoEntry: false })) {
 				report(`session bundle ${label} was only partly removed; it stays reserved for the next startup`);
 				return;
 			}
@@ -929,19 +840,13 @@ function receiptsAwaitDelivery(
 
 /** The bundle directory names of a home's `sessions/`, sorted; none when it has no `sessions/`. */
 async function bundleNames(home: OrchestrationHome): Promise<string[]> {
-	const root = orchestrationSessionsDir(home);
-	if (!existsSync(root)) return [];
-	return (await readdir(root, { withFileTypes: true }))
+	return (await readDirectoryEntriesIfPresent(orchestrationSessionsDir(home)))
 		.filter((entry) => entry.isDirectory())
 		.map((entry) => entry.name)
 		.sort();
 }
-/** Lists one home's bundles and retentions in flight; why it could not, told to the owner, when it could not. */
-async function homeSweep(
-	base: Omit<HomeSweep, "names" | "inFlight" | "unreadable">,
-	failureText: string,
-	reportHome: (message: string) => void,
-): Promise<HomeSweep | undefined> {
+/** List a home's bundles and retentions in flight. Its caller reports each failed home once. */
+async function homeSweep(base: Omit<HomeSweep, "names" | "inFlight" | "unreadable">): Promise<HomeSweep | undefined> {
 	try {
 		const names = await bundleNames(base.home);
 		const inFlight = await sessionBundleRetentionsInFlight(base.home);
@@ -951,7 +856,6 @@ async function homeSweep(
 			home: base.logName,
 			detail: describe(error),
 		});
-		reportHome(failureText);
 		return undefined;
 	}
 }
@@ -1001,7 +905,7 @@ function bundleKey(sweep: HomeSweep, name: string): string {
 /** The evidence line of a run that settled expired obligations, its ledgers counted rather than cut. */
 function expiredObligationsLine(agentDir: string, settled: number, ledgers: ReadonlySet<string>): string {
 	const head = `settled ${settled} expired mailbox obligation(s) in old session bundles as ${SESSION_BUNDLE_OBLIGATION_EXPIRED_REASON}; evidence: `;
-	const paths = [...ledgers].map((ledger) => `<agentDir>/${relative(agentDir, ledger).split(sep).join(posix.sep)}`);
+	const paths = [...ledgers].map((ledger) => `<agentDir>/${toPosixPath(relative(agentDir, ledger))}`);
 	const more = (count: number): string => (count > 0 ? ` (+${count} more)` : "");
 	let shown = 0;
 	while (
@@ -1061,15 +965,8 @@ export async function sweepSessionBundles(
 			sweepBotHostLock(hold.home.dir);
 		}
 		const index = indexSessionFiles(agentDir, bots, reportHome);
-		const transcripts = index.files;
-		const matrix = await protectedSessionIds(agentDir, currentSessionId, botHeldSessionIds(bots, transcripts));
-		// A home whose holds cannot be told may hold any session of its home, file or none; so may a home not listed.
-		const heldSessionDirs = new Set([
-			...bots.homes.flatMap((hold) =>
-				hold.kind === "undetermined" || index.unlistedBots.has(hold) ? [resolve(hold.home.sessionsDir)] : [],
-			),
-			...bots.unresolvedHomes.map(({ home }) => resolve(home.sessionsDir)),
-		]);
+		const { files: transcripts, heldSessionDirs } = index;
+		const matrix = await protectedSessionIds(agentDir, currentSessionId, index.botHeld);
 		if (index.ownerListed) {
 			const settled = settleRoutinesOfGoneSessions(agentDir, matrix, transcripts, heldSessionDirs, now);
 			result.uncertainRoutineRuns = settled.uncertainRuns;
@@ -1078,35 +975,29 @@ export async function sweepSessionBundles(
 		}
 		const text = interfaceText();
 		const homes: HomeSweep[] = [];
-		const ownerSweep = await homeSweep(
-			{
-				home: owner,
-				rootSessions: true,
-				labelOf: (name) => name,
-				resumeOnly: !index.ownerListed,
-				unfiledHeld: index.someBotUnlisted,
-				unreadableText: (count) => text.sessions.retention.ownerDeletionRecordsUnreadable(count),
-				logName: owner.root,
-			},
-			text.sessions.retention.ownerStateUnreadable,
-			reportHome,
-		);
+		const ownerSweep = await homeSweep({
+			home: owner,
+			rootSessions: true,
+			labelOf: (name) => name,
+			resumeOnly: !index.ownerListed,
+			unfiledHeld: index.someBotUnlisted,
+			unreadableText: (count) => text.sessions.retention.ownerDeletionRecordsUnreadable(count),
+			logName: owner.root,
+		});
 		if (ownerSweep) homes.push(ownerSweep);
+		else reportHome(text.sessions.retention.ownerStateUnreadable);
 		for (const hold of bots.homes) {
 			const botName = boundedName(hold.displayName);
-			const sweep = await homeSweep(
-				{
-					home: hold.home.orchestrationHome,
-					rootSessions: false,
-					labelOf: (name) => `${BOTS_DIR_NAME}/${hold.name}/${name}`,
-					resumeOnly: hold.kind === "undetermined" || index.unlistedBots.has(hold),
-					unfiledHeld: false,
-					unreadableText: (count) => text.botTeam.botDeletionRecordsUnreadable(botName, count),
-					logName: hold.home.dir,
-				},
-				text.botTeam.botHomeRetentionFailed(botName),
-				reportHome,
-			);
+			const sweep = await homeSweep({
+				home: hold.home.orchestrationHome,
+				rootSessions: false,
+				labelOf: (name) => `${BOTS_DIR_NAME}/${hold.name}/${name}`,
+				resumeOnly: heldSessionDirs.has(resolve(hold.home.sessionsDir)),
+				unfiledHeld: false,
+				unreadableText: (count) => text.botTeam.botDeletionRecordsUnreadable(botName, count),
+				logName: hold.home.dir,
+			});
+			if (!sweep || index.unlistedBots.has(hold)) reportHome(text.botTeam.botHomeRetentionFailed(botName));
 			if (!sweep || (sweep.names.length === 0 && sweep.inFlight.length === 0 && sweep.unreadable === 0)) continue;
 			if (hold.kind === "undetermined") reportHome(botHomeUnknownText(botName, hold.unknown));
 			homes.push(sweep);

@@ -43,3 +43,9 @@ export function appendAssistantMessageDiagnostic<T extends { diagnostics?: Assis
 ): void {
 	message.diagnostics = [...(message.diagnostics ?? []), diagnostic];
 }
+
+/** Collapse whitespace and keep the ellipsis inside the diagnostic's character budget. */
+export function singleLinePreview(text: string, maxChars: number): string {
+	const flat = text.replace(/\s+/g, " ").trim();
+	return flat.length <= maxChars ? flat : `${flat.slice(0, maxChars - 1)}…`;
+}

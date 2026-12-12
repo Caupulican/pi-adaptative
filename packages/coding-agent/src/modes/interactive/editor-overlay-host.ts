@@ -112,21 +112,14 @@ export class EditorOverlayHost {
 		this.swap(mounted.component, {
 			focus: mounted.focus,
 			onUnmount: () => {
-				if (settled) {
-					try {
-						(mounted.component as Component & { dispose?: () => void }).dispose?.();
-					} catch {
-						// Disposal is best effort after normal completion.
-					}
-					return;
-				}
+				const superseded = !settled;
 				settled = true;
 				try {
 					(mounted.component as Component & { dispose?: () => void }).dispose?.();
 				} catch {
-					// Supersession still has to settle when component cleanup fails.
+					// A cleanup failure cannot prevent settlement.
 				}
-				mounted.onSuperseded?.();
+				if (superseded) mounted.onSuperseded?.();
 			},
 		});
 	}

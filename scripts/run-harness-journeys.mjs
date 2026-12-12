@@ -1,18 +1,23 @@
-/** Run the four composed harness shards in forks sized for the host. */
+/** Run the composed harness journeys and their focused contracts in forks sized for the host. */
 import { spawnSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { availableParallelism, totalmem } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const codingAgentDir = join(root, "packages", "coding-agent");
 const vitestBin = join(root, "node_modules", "vitest", "vitest.mjs");
+const { composition } = JSON.parse(readFileSync(join(root, "contracts.json"), "utf8"));
+if (!Array.isArray(composition) || !composition.length) throw new Error("Missing composition contracts");
 const JOURNEY_FILES = [
 	"test/harness-interactions.test.ts",
 	"test/harness-interactions-standalone-off.test.ts",
 	"test/harness-interactions-orchestration.test.ts",
 	"test/harness-interactions-plans-fleet.test.ts",
+	...composition.map((file) => {
+		if (!/^packages\/coding-agent\/test\/[a-z0-9-]+\.test\.ts$/.test(file)) throw new Error(`Invalid composition contract: ${file}`);
+		return file.slice("packages/coding-agent/".length);
+	}),
 ];
 
 const args = process.argv.slice(2);
@@ -37,7 +42,7 @@ if (missing.length > 0) {
 const cpus = availableParallelism();
 const totalMemGiB = totalmem() / 1024 ** 3;
 const ramCap = Math.max(1, Math.floor(totalMemGiB / 3));
-let maxWorkers = Math.min(JOURNEY_FILES.length, cpus <= 1 ? 1 : cpus, ramCap);
+let maxWorkers = Math.min(4, JOURNEY_FILES.length, cpus <= 1 ? 1 : cpus, ramCap);
 const override = process.env.PI_JOURNEY_WORKERS;
 if (override !== undefined) {
 	if (!/^0*[1-9]\d*$/.test(override)) {

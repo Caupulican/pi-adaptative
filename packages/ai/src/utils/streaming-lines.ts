@@ -44,6 +44,15 @@ export class StreamingLineDecoder {
 		}
 	}
 
+	/** Flush both the UTF-8 decoder and an unterminated final line at EOF. */
+	pushBytes(decoder: InstanceType<typeof TextDecoder>, chunk: { done: boolean; value?: Uint8Array }): string[] {
+		if (!chunk.done) return this.push(decoder.decode(chunk.value, { stream: true }));
+		const lines = this.push(decoder.decode());
+		const last = this.finish();
+		if (last !== undefined) lines.push(last);
+		return lines;
+	}
+
 	push(text: string): string[] {
 		return this.pushRecords(text).map((line) => line.text);
 	}

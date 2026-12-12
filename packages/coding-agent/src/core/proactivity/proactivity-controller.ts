@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { ParentInputMode, PersistedParentInput } from "../../kernel/session/parent-input-ledger.ts";
-import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentSessionEvent, IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session.ts";
 import { BoundedCompletionUsage } from "../cost/bounded-completion-usage.ts";
@@ -9,7 +8,6 @@ import type { DailyUsageTotals, DailyUsageWindow, ProactivitySpend } from "../co
 import { RequestSpendBudget, type SpendBilling } from "../cost/request-spend-budget.ts";
 import { sessionSemanticUsageOf } from "../cost/semantic-usage-delivery.ts";
 import type { SemanticDecisionEngine } from "../decision/engine.ts";
-import { captureWorkerReceiptOrigin } from "../delegation/worker-receipt-origin.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import {
 	type HarnessNotice,
@@ -18,24 +16,22 @@ import {
 	wordedNotice,
 } from "../harness-notice.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
-import type { ParentInputDelivery, ParentInputDeliveryOptions, ParentInputReceipt } from "../parent-input-delivery.ts";
 import { truncateWithEllipsis } from "../provider-tool-text.ts";
 import { registerInFlightWork } from "../reload-blockers.ts";
 import { clampLaneMaxUsd, type LaneModelResolver } from "../research/lane-model-resolver.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
-import { runOrQueueSessionMutation } from "../session-mutation-queue.ts";
+import { runOrQueueCustomEntry } from "../session-mutation-queue.ts";
 import { getActiveSessionBranchEntries } from "../session-snapshot.ts";
-import type { SessionCapabilities } from "../session-standing.ts";
 import type { ResolvedProactivityFeedbackSettings, ResolvedProactivitySettings } from "../settings/settings-schema.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
-import type { TimerPort } from "../util/timer-port.ts";
 import {
-	type ActiveInFlightWorkSnapshot,
 	ActiveWorkProactivityController,
+	type ActiveWorkProactivityDeps,
 	ForegroundIdleScheduler,
 } from "./active-work-proactivity.ts";
 import {
 	decideNoteFeedback,
+	type FeedbackState,
 	foldFeedback,
 	isSubjectTopicKey,
 	isTopicSuppressed,
@@ -101,8 +97,10 @@ export function meteredReviewSpendUsd(spend: readonly ProactivitySpend[], billin
 	}, 0);
 }
 
-/** The hold `proactivity.maxTurnWakesPerDay` names when it carries a delivery with the owner's next turn. */
-export const MAX_TURN_WAKES_HOLD = "max_turn_wakes_per_day_reached";
+/** New proactive notes and host events draw on the same daily wake limit. */
+export function parentWakeDelivery(turnWakes: number, limit: number): ParentWakeDelivery {
+	return turnWakes >= limit ? { mode: "next-owner-turn", hold: "max_turn_wakes_per_day_reached" } : { mode: "turn" };
+}
 
 /** Measured wakes that count toward `proactivity.maxTurnWakesPerDay`: proactive notes and host events alike. */
 export function parentTurnWakes(day: Pick<DailyUsageTotals, "proactiveTurnWakes" | "hostEventTurnWakes">): number {
@@ -160,18 +158,10 @@ export interface ProactivityFeedbackView {
 	readonly suppressed: readonly { readonly topic: string; readonly label: string; readonly until: number }[];
 }
 
-export interface ProactivityControllerDeps extends ProactivityInvestigationHost {
-	isDisposed(): boolean;
-	readonly standing: Pick<SessionCapabilities, "runsProactiveReview">;
-	/** True while the owner's turn (or its retry or follow-up) holds the session. */
-	isForegroundBusy(): boolean;
-	getSessionId(): string;
-	getSessionManager(): SessionManager;
+export interface ProactivityControllerDeps extends ProactivityInvestigationHost, ActiveWorkProactivityDeps {
 	getSettingsManager(): ProactivityControllerSettingsSource;
-	getGoalStateSnapshot(): GoalState | undefined;
 	/** The session's bound System One engine, if any: it judges what the owner did with a delivered note. */
 	getSystemOneEngine(): SemanticDecisionEngine | undefined;
-	subscribeForegroundActivity(listener: () => void): () => void;
 	/** Whole current owner records, bounded for this review; separate from worker handoff authority. */
 	captureReviewContext(maxChars: number): { readonly text: string; isCurrent(): boolean };
 	/** The billing kind of each model's credential: which review spend is metered (`meteredReviewSpendUsd`). */
@@ -193,17 +183,8 @@ export interface ProactivityControllerDeps extends ProactivityInvestigationHost 
 	>;
 	emit(event: AgentSessionEvent): void;
 	runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
-	/** Resolves after canonical acceptance; consumption is owned by the mode-aware parent ledger. */
-	deliverParentInput(input: ParentInputDelivery, options?: ParentInputDeliveryOptions): Promise<ParentInputReceipt>;
-	/** The `proactivity` port; defaults to the system timers. */
-	timers?: TimerPort;
 	/** The session's harness notices: a gate the owner can act on is told once, a started review clears it. */
 	observeHarnessNotice?(kind: HarnessNoticeKind, read: () => HarnessNoticeObservation | undefined): void;
-	/** Snapshot of active background workers/tools and pending handoffs for empirical active-work nudges. */
-	getInFlightWorkSnapshot?(): ActiveInFlightWorkSnapshot;
-	hasPendingOwnerInput?(): boolean;
-	isToolReadOnly?(toolName: string): boolean | undefined;
-	isToolBuiltin?(toolName: string): boolean;
 }
 
 /** The active goal and what is still open on it, bounded: the host's own record of work the owner asked for. */
@@ -240,11 +221,7 @@ function reviewSubject(
  * the host admits reads and validates their evidence before any note reaches the owner.
  */
 export class ProactivityController {
-	private _isRunning = false;
-	private _aborted = false;
-	private _lastSkipReason: string | undefined;
 	private _daily: ProactivityDailyState = {};
-	private readonly abortController = new AbortController();
 	private readonly deps: ProactivityControllerDeps;
 	private readonly models: LaneModelResolver;
 	private readonly _idleScheduler: ForegroundIdleScheduler;
@@ -258,7 +235,7 @@ export class ProactivityController {
 	}
 
 	getLastSkipReason(): string | undefined {
-		return this._lastSkipReason;
+		return this._idleScheduler.lastSkipReason;
 	}
 
 	getActiveWorkSkipReason(): string | undefined {
@@ -275,10 +252,7 @@ export class ProactivityController {
 
 	abort(): void {
 		this._activeWork.abort();
-		if (this._aborted) return;
-		this._aborted = true;
-		this._idleScheduler.dispose();
-		this.abortController.abort();
+		this._idleScheduler.abort();
 	}
 
 	clearTimer(): void {
@@ -289,23 +263,23 @@ export class ProactivityController {
 	/** Arms the review when every gate holds; otherwise records the first gate that did not and arms nothing. */
 	scheduleFromIdle(): void {
 		this._activeWork.scheduleFromIdle();
-		if (this._isRunning || this._aborted || this.deps.isDisposed() || !this.deps.standing.runsProactiveReview) return;
-		this._idleScheduler.subscribe(() => this.scheduleFromIdle());
-		const reason = this.gate();
-		this._lastSkipReason = reason;
-		if (reason !== undefined) {
-			this._idleScheduler.clear();
-			this.noticeSkip(reason, this.deps.getSettingsManager().getProactivitySettings());
-			return;
-		}
-		const settings = this.deps.getSettingsManager().getProactivitySettings();
-		this._idleScheduler.arm(settings.idleDelayMs, () => this.runScheduled());
+		const reason = this._idleScheduler.schedule(
+			() => this.scheduleFromIdle(),
+			() => {
+				const gate = this.gate();
+				return typeof gate === "string" ? gate : undefined;
+			},
+			(settings) => settings.idleDelayMs,
+			() => this.runScheduled(),
+		);
+		if (reason !== undefined) this.noticeSkip(reason, this.deps.getSettingsManager().getProactivitySettings());
 	}
 
-	private gate(): string | undefined {
+	private gate() {
 		if (!this.deps.standing.runsProactiveReview) return "child_session";
 		if (this.deps.isForegroundBusy()) return "foreground_busy";
-		const settings = this.deps.getSettingsManager().getProactivitySettings();
+		const settingsSource = this.deps.getSettingsManager();
+		const settings = settingsSource.getProactivitySettings();
 		if (!settings.enabled) return "proactivity_disabled";
 		const manager = this.deps.getSessionManager();
 		if (this.hasReachedRunCap(manager, settings)) return "max_runs_reached";
@@ -317,9 +291,14 @@ export class ProactivityController {
 		}
 		const shipment = this.models.resolveShipment(settings, "no_proactivity_model");
 		if (!shipment.ok) return shipment.skipReason;
-		if (!this.models.capabilityProfile(shipment.model).backgroundLanesEnabled) return "model_proactivity_unsupported";
-		if (this.isSubjectSuppressed(entries, settings)) return "topic_suppressed";
-		return undefined;
+		const capability = this.models.capabilityProfile(shipment.model);
+		if (!capability.backgroundLanesEnabled) return "model_proactivity_unsupported";
+		const feedback = settingsSource.getProactivityFeedbackSettings();
+		if (feedback.enabled) {
+			const now = Date.now();
+			if (this.suppressedSubject(foldFeedback(entries, feedback, now), settings, now)) return "topic_suppressed";
+		}
+		return { settingsSource, settings, model: shipment.model, capability };
 	}
 
 	private hasReachedRunCap(manager: SessionManager, settings: ResolvedProactivitySettings): boolean {
@@ -329,39 +308,31 @@ export class ProactivityController {
 		);
 	}
 
-	/**
-	 * True while the owner's replies set the review's own subject aside and the inputs it stands on are unchanged: such a
-	 * review starts nothing for itself, silently. Changed inputs (preferences, owner knowledge, the goal) lift it.
-	 */
-	private isSubjectSuppressed(entries: readonly SessionEntry[], settings: ResolvedProactivitySettings): boolean {
-		const feedback = this.deps.getSettingsManager().getProactivityFeedbackSettings();
-		if (!feedback.enabled) return false;
-		const now = Date.now();
-		const state = foldFeedback(entries, feedback, now);
+	/** Status and admission must agree on the current subject, including changes to the owner's inputs. */
+	private suppressedSubject(
+		state: FeedbackState,
+		settings: ResolvedProactivitySettings,
+		now: number,
+	): string | undefined {
 		const goal = this.deps.getGoalStateSnapshot();
-		// The owner knowledge read is only paid for a subject that is set aside at all.
-		if (state.topics.get(subjectTopicKey(goal?.goalId))?.suppressed === undefined) return false;
-		const profile = this.deps.captureReviewContext(MAX_REVIEW_PROFILE_CHARS).text;
-		return isTopicSuppressed(state, reviewSubject(settings, goal, profile), now);
+		const suppressed = state.topics.get(subjectTopicKey(goal?.goalId))?.suppressed;
+		if (!suppressed || suppressed.until <= now) return undefined;
+		const subject = reviewSubject(settings, goal, this.deps.captureReviewContext(MAX_REVIEW_PROFILE_CHARS).text);
+		return isTopicSuppressed(state, subject, now) ? subject.topic : undefined;
 	}
 
 	/** The topics the owner's replies set aside now, with when each ends; read-only. */
 	getFeedbackState(): ProactivityFeedbackView {
-		const feedback = this.deps.getSettingsManager().getProactivityFeedbackSettings();
+		const source = this.deps.getSettingsManager();
+		const feedback = source.getProactivityFeedbackSettings();
 		if (!feedback.enabled) return { suppressed: [] };
 		const entries = getActiveSessionBranchEntries(this.deps.getSessionManager());
 		const now = Date.now();
 		const state = foldFeedback(entries, feedback, now);
-		const settings = this.deps.getSettingsManager().getProactivitySettings();
-		const goal = this.deps.getGoalStateSnapshot();
-		let subject: NoteTopic | undefined;
+		const subject = this.suppressedSubject(state, source.getProactivitySettings(), now);
 		const suppressed = [...state.topics.values()].flatMap(({ topic, label, suppressed }) => {
 			if (suppressed === undefined || suppressed.until <= now) return [];
-			if (isSubjectTopicKey(topic)) {
-				// A subject topic holds only for the current subject with unchanged inputs; a finished goal's no longer applies.
-				subject ??= reviewSubject(settings, goal, this.deps.captureReviewContext(MAX_REVIEW_PROFILE_CHARS).text);
-				if (topic !== subject.topic || suppressed.fingerprint !== subject.fingerprint) return [];
-			}
+			if (isSubjectTopicKey(topic) && topic !== subject) return [];
 			return [{ topic, label, until: suppressed.until }];
 		});
 		return { suppressed };
@@ -373,10 +344,10 @@ export class ProactivityController {
 
 	private async runScheduled(): Promise<void> {
 		try {
-			if (this._isRunning || this._aborted || this.deps.isDisposed()) return;
+			if (this._idleScheduler.running || this._idleScheduler.stopped) return;
 			// A turn began while the delay ran: that turn's idle arms the next review, on the conversation it ends with.
 			if (this.deps.isForegroundBusy()) {
-				this._lastSkipReason = "foreground_busy";
+				this._idleScheduler.lastSkipReason = "foreground_busy";
 				return;
 			}
 			await this.runOnce();
@@ -388,29 +359,24 @@ export class ProactivityController {
 
 	/** One review. Every gate is checked again at the moment it starts, because time has passed since it was armed. */
 	async runOnce(): Promise<ProactivityRunOutcome> {
-		if (this._isRunning) return { started: false, skipReason: "proactivity_already_running", delivered: [] };
-		if (this._aborted || this.deps.isDisposed())
-			return { started: false, skipReason: "session_disposed", delivered: [] };
-		const skipped = this.gate();
-		this._lastSkipReason = skipped;
-		const settingsSource = this.deps.getSettingsManager();
-		const settings = structuredClone(settingsSource.getProactivitySettings());
-		if (skipped !== undefined) {
-			this.noticeSkip(skipped, settings);
-			return { started: false, skipReason: skipped, delivered: [] };
-		}
-		const shipment = this.models.resolveShipment(settings, "no_proactivity_model");
-		if (!shipment.ok) {
-			this.noticeSkip(shipment.skipReason, settings);
-			return { started: false, skipReason: shipment.skipReason, delivered: [] };
-		}
-		const { model } = shipment;
+		if (this._idleScheduler.running)
+			return { started: false, skipReason: "proactivity_already_running", delivered: [] };
+		if (this._idleScheduler.stopped) return { started: false, skipReason: "session_disposed", delivered: [] };
+		const gate = this.gate();
+		const settings = structuredClone(
+			typeof gate === "string" ? this.deps.getSettingsManager().getProactivitySettings() : gate.settings,
+		);
+		const skip = (skipReason: string): ProactivityRunOutcome => {
+			this._idleScheduler.lastSkipReason = skipReason;
+			this.noticeSkip(skipReason, settings);
+			return { started: false, skipReason, delivered: [] };
+		};
+		if (typeof gate === "string") return skip(gate);
+		this._idleScheduler.lastSkipReason = undefined;
+		const { settingsSource, model, capability } = gate;
 		const metered = this.models.isMeteredSpend(model);
 		const billing = this.deps.getModelRegistry();
-		const capability = this.models.capabilityProfile(model);
-		const manager = this.deps.getSessionManager();
-		const branchGuard = manager.captureBranchContext();
-		const origin = captureWorkerReceiptOrigin(manager);
+		const { manager, origin, isCurrent } = this._idleScheduler.captureSession();
 		const entries = getActiveSessionBranchEntries(manager);
 		const goal = structuredClone(this.deps.getGoalStateSnapshot());
 		const envelope = structuredClone(this.deps.getCapabilityEnvelope());
@@ -418,7 +384,7 @@ export class ProactivityController {
 		const maxUsd = clampLaneMaxUsd(settings.maxUsd, this.models.envelopeCeilingUsd(envelope, model));
 		const usageOwner = sessionSemanticUsageOf(manager);
 		const runAbort = new AbortController();
-		const signal = AbortSignal.any([this.abortController.signal, runAbort.signal]);
+		const signal = AbortSignal.any([this._idleScheduler.signal, runAbort.signal]);
 		const prompt = buildReviewPrompt({
 			entries,
 			preferences: settings.preferences,
@@ -426,12 +392,8 @@ export class ProactivityController {
 			...(goal ? { goalSummary: goalSummary(goal) } : {}),
 		});
 		const assertCurrent = () => {
-			signal.throwIfAborted();
-			branchGuard();
 			if (
-				this.deps.isDisposed() ||
-				this.deps.getSessionManager() !== manager ||
-				this.deps.isForegroundBusy() ||
+				!isCurrent(signal) ||
 				!isDeepStrictEqual(settings, settingsSource.getProactivitySettings()) ||
 				!isDeepStrictEqual(envelope, this.deps.getCapabilityEnvelope()) ||
 				!isDeepStrictEqual(goal, this.deps.getGoalStateSnapshot()) ||
@@ -459,15 +421,15 @@ export class ProactivityController {
 		const stopObserving = () => {
 			for (const off of unsubscribe.splice(0)) off();
 		};
-		this._isRunning = true;
+		this._idleScheduler.running = true;
 		let runtimeLease: RuntimeWorkLease | undefined;
 		let usage: BoundedCompletionUsage | undefined;
 		let investigation: ProactivityInvestigation | undefined;
 		let deregisterInFlight: (() => void) | undefined;
 		let started = false;
-		const subject = reviewSubject(settings, goal, memory.text);
-		const feedback = settingsSource.getProactivityFeedbackSettings();
 		try {
+			const subject = reviewSubject(settings, goal, memory.text);
+			const feedback = settingsSource.getProactivityFeedbackSettings();
 			assertCurrent();
 			// What the owner did with earlier notes is judged only when a review would otherwise run, before it spends.
 			const engine = this.deps.getSystemOneEngine();
@@ -481,16 +443,11 @@ export class ProactivityController {
 				});
 				assertCurrent();
 				for (const record of records) {
-					runOrQueueSessionMutation(manager, () =>
-						manager.appendCustomEntry(PROACTIVITY_FEEDBACK_CUSTOM_TYPE, record),
-					);
+					runOrQueueCustomEntry(manager, PROACTIVITY_FEEDBACK_CUSTOM_TYPE, record);
 				}
 				const now = Date.now();
-				if (isTopicSuppressed(foldFeedback(getActiveSessionBranchEntries(manager), feedback, now), subject, now)) {
-					this._lastSkipReason = "topic_suppressed";
-					this.noticeSkip("topic_suppressed", settings);
-					return { started: false, skipReason: "topic_suppressed", delivered: [] };
-				}
+				if (isTopicSuppressed(foldFeedback(getActiveSessionBranchEntries(manager), feedback, now), subject, now))
+					return skip("topic_suppressed");
 			}
 			// The daily bounds count every session of this owner over the last rolling day, measured once at admission: a
 			// session runs one review at a time, so only another session admitting concurrently can pass the same measurement.
@@ -506,14 +463,12 @@ export class ProactivityController {
 			// The dollar bounds count metered (API) spend alone: a review on a subscription model is held by its plan's usage
 			// windows, so the day's bound does not hold it, and its run budget charges none of its requests (`billing`).
 			const remainingDayUsd = metered ? settings.maxUsdPerDay - reviewUsd : Number.POSITIVE_INFINITY;
-			if (remainingDayUsd <= 0) {
-				this._lastSkipReason = "max_usd_per_day_reached";
-				this.noticeSkip("max_usd_per_day_reached", settings);
-				return { started: false, skipReason: "max_usd_per_day_reached", delivered: [] };
-			}
+			if (remainingDayUsd <= 0) return skip("max_usd_per_day_reached");
 			// Past the wake bound the review still runs; its accepted notes wait for the owner's next turn.
-			const deliveryHold =
-				settings.delivery === "turn" && turnWakes >= settings.maxTurnWakesPerDay ? MAX_TURN_WAKES_HOLD : undefined;
+			const delivery: ParentWakeDelivery =
+				settings.delivery === "turn"
+					? parentWakeDelivery(turnWakes, settings.maxTurnWakesPerDay)
+					: { mode: "next-owner-turn" };
 			const usageOrigin = usageOwner.captureOrigin();
 			const runUsage = new BoundedCompletionUsage(
 				usageOwner,
@@ -530,11 +485,7 @@ export class ProactivityController {
 			});
 			runtimeLease.assertCurrent();
 			assertCurrent();
-			if (this.hasReachedRunCap(manager, settings)) {
-				this._lastSkipReason = "max_runs_reached";
-				this.noticeSkip("max_runs_reached", settings);
-				return { started: false, skipReason: "max_runs_reached", delivered: [] };
-			}
+			if (this.hasReachedRunCap(manager, settings)) return skip("max_runs_reached");
 			const reviewEntryId = manager.appendCustomEntry(PROACTIVITY_REVIEW_START_CUSTOM_TYPE, {
 				version: 1,
 				sessionId: usageOrigin.sessionId,
@@ -572,11 +523,10 @@ export class ProactivityController {
 				],
 				maxTurns: 2,
 				signal,
-				beforeToolCall: (context, toolSignal) => reviewInvestigation.beforeToolCall(context, toolSignal),
+				beforeToolCall: reviewInvestigation.beforeToolCall,
 				onMessage: (message) => reviewInvestigation.onMessage(message),
 				onProviderRequestSnapshot: (request) => reviewInvestigation.noteRequest(request.context),
 				requestPreflight: (request) => {
-					assertCurrent();
 					const sourceAllowance = reviewInvestigation.preflight(request);
 					const spendingAllowance = runUsage.preflight(request);
 					return { maxTokens: Math.min(sourceAllowance.maxTokens, spendingAllowance.maxTokens) };
@@ -611,18 +561,20 @@ export class ProactivityController {
 				this.deps.emit({ type: "proactive_review", outcome: "quiet", noteCount: 0 });
 				return { started: true, delivered: [] };
 			}
+			const assertDeliveryCurrent = () => {
+				assertCurrent();
+				runUsage.assertHealthy();
+				reviewInvestigation.assertHealthy();
+			};
 			await reviewInvestigation.revalidate();
-			assertCurrent();
-			runUsage.assertHealthy();
-			reviewInvestigation.assertHealthy();
+			assertDeliveryCurrent();
 			const message = {
 				customType: PROACTIVE_NOTE_CUSTOM_TYPE,
 				content: renderNoteMessage(notes),
 				display: true,
 				details: { notes, evidence, topics: noteTopics(notes, evidence, subject) },
 			};
-			const mode: ParentInputMode =
-				settings.delivery === "turn" && deliveryHold === undefined ? "turn" : "next-owner-turn";
+			const { mode, hold: deliveryHold } = delivery;
 			const payloadDigest = strictCanonicalDigest({ message, mode });
 			await this.deps.deliverParentInput(
 				{
@@ -636,14 +588,12 @@ export class ProactivityController {
 					runtimeLease,
 					signal,
 					beforeOwnership: () => {
-						assertCurrent();
-						runUsage.assertHealthy();
-						reviewInvestigation.assertHealthy();
+						assertDeliveryCurrent();
 						stopObserving();
 					},
 				},
 			);
-			this._daily = { ...this._daily, lastDelivery: { mode, ...(deliveryHold ? { hold: deliveryHold } : {}) } };
+			this._daily = { ...this._daily, lastDelivery: delivery };
 			this.deps.emit({ type: "proactive_review", outcome: "raised", noteCount: notes.length });
 			return { started: true, delivered: notes, ...(deliveryHold ? { deliveryHold } : {}) };
 		} catch (error) {
@@ -656,11 +606,11 @@ export class ProactivityController {
 			try {
 				await investigation?.dispose();
 			} finally {
-				this._isRunning = false;
+				this._idleScheduler.running = false;
 				usage?.release();
 				deregisterInFlight?.();
 				runtimeLease?.release();
-				if (signal.aborted && !this._aborted && !this.deps.isDisposed()) this.scheduleFromIdle();
+				if (signal.aborted && !this._idleScheduler.stopped) this.scheduleFromIdle();
 			}
 		}
 	}

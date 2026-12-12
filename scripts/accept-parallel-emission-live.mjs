@@ -12,7 +12,7 @@
  * concurrently regardless of how many arrive per assistant message; whether a given model
  * actually chooses to emit more than one call per message depends on the model, not just the
  * teaching in the system prompt/tool descriptions. A small local model (the default here is
- * registered at pi's "minimal" tool-capability tier — see hydrateOllamaAgentDir) may never batch
+ * registered at pi's "minimal" tool-capability tier — see writeSingleOllamaConfig) may never batch
  * no matter how good that teaching is. This script therefore reports the harness+model pair's
  * observed behavior; it does not, and must not, assert that batching happened. Exit code stays 0
  * by default — see PI_ACCEPT_MIN_BATCH below for an opt-in threshold gate.
@@ -21,27 +21,26 @@
  * or the requested model was never pulled): prints "skipped: ..." and exits 0 rather than
  * failing or hanging. Every wait in this script is bounded.
  */
-import { mkdir, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { repoRoot as root, runMain } from "./lib/cli-flags.mjs";
 import {
 	parseModelRef,
 	parseSingleModelFlag,
-	readJsonIfExists,
-	startPiAcceptanceRpc,
+	prepareAcceptanceDirs,
+	runPiAcceptanceTurn,
 } from "./lib/live-acceptance-rpc.mjs";
 import { successfulToolResults } from "./lib/live-tool-results.mjs";
 import { acquireScriptWorkRun, removeScriptWorkRun } from "./lib/work-directory.mjs";
 import {
-	buildSingleOllamaModelsConfig,
+	DEFAULT_ACCEPTANCE_MODEL,
+	waitForOllamaModel,
+	writeSingleOllamaConfig,
 	startLowImpactAcceptanceOllama,
 	writeScratchAgentConfig,
 } from "./lib/ollama-acceptance-runtime.mjs";
 
-const DEFAULT_MODEL = "ollama/qwen3:1.7b";
 const TIMEOUT_MS = Number(process.env.PI_ACCEPT_PARALLEL_TIMEOUT_MS ?? 300_000);
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function usage() {
 	console.log(`Usage: node scripts/accept-parallel-emission-live.mjs [--model <provider/model>]
@@ -50,7 +49,7 @@ Runs one real pi RPC turn asking the model to read 3 tiny independent fixture fi
 one question about them, then reports how many tool calls the assistant emitted per message.
 Informational only (always exits 0) unless PI_ACCEPT_MIN_BATCH is set.
 
-Default model: ${DEFAULT_MODEL} (bare names are treated as ollama/<model>)
+Default model: ${DEFAULT_ACCEPTANCE_MODEL} (bare names are treated as ollama/<model>)
 A non-ollama model is only prepared by copying this machine's already-configured
 ~/.pi/agent/models.json + auth.json into an isolated scratch agent dir — no new provider
 plumbing is added here; the model must already work with plain pi usage.
@@ -63,24 +62,6 @@ Skips cleanly (prints "skipped: ..." and exits 0) when no local Ollama binary/mo
 store/pulled model is available for the default/ollama path.`);
 }
 
-function parseArgs(argv) {
-	const modelRef = parseSingleModelFlag(argv, usage, DEFAULT_MODEL);
-	return { modelRef };
-}
-
-async function waitForOllamaModel(baseUrl, model, { attempts = 20, intervalMs = 500 } = {}) {
-	for (let attempt = 0; attempt < attempts; attempt++) {
-		const response = await fetch(`${baseUrl}/api/tags`, { signal: AbortSignal.timeout(2_000) }).catch(() => undefined);
-		if (response?.ok) {
-			const data = await response.json().catch(() => ({}));
-			const names = (data.models ?? []).map((entry) => entry.name).filter(Boolean);
-			if (names.includes(model)) return;
-		}
-		await new Promise((resolve) => setTimeout(resolve, intervalMs));
-	}
-	throw new Error(`${model} is not present at ${baseUrl}`);
-}
-
 async function prepareOllamaTarget(model) {
 	const managed = await startLowImpactAcceptanceOllama({ model });
 	try {
@@ -90,25 +71,6 @@ async function prepareOllamaTarget(model) {
 		throw error;
 	}
 	return managed;
-}
-
-// contextWindow is pi's OWN capability-classification metadata, not Ollama's real serving context
-// — neither this script nor Ollama's default serve is asked to actually handle 8192 tokens. It
-// must stay >= MODEL_CAPABILITY_MINIMAL_MIN_CONTEXT (8192, core/model-capability.ts) or the
-// harness classifies the model as "chat" class and restricts it to goal-lifecycle tools only (no
-// read/write/edit/bash at all) — a registered 4096 (below the threshold) was verified to
-// reproduce exactly that, including against the pre-existing accept-local-cold-start-live.mjs.
-const PARALLEL_PROBE_CONTEXT_WINDOW = 8_192;
-
-async function hydrateOllamaAgentDir(agentDir, baseUrl, model) {
-	const modelsConfig = await buildSingleOllamaModelsConfig(baseUrl, model, PARALLEL_PROBE_CONTEXT_WINDOW);
-	await writeScratchAgentConfig(agentDir, modelsConfig, { ensureOllamaAuth: true });
-}
-
-/** Non-ollama models: reuse whatever this machine already has configured; add no new plumbing. */
-async function hydratePassthroughAgentDir(agentDir) {
-	const modelsConfig = await readJsonIfExists(path.join(homedir(), ".pi", "agent", "models.json"));
-	await writeScratchAgentConfig(agentDir, modelsConfig, { ensureOllamaAuth: false });
 }
 
 async function writeFixtures(scratch) {
@@ -138,37 +100,28 @@ function summarizeAssistantMessages(events) {
 }
 
 async function runProbeTurn({ agentDir, sessionDir, provider, model, fixtures }) {
-	const rpc = startPiAcceptanceRpc({ root, provider, model, agentDir, sessionDir, timeoutMs: TIMEOUT_MS });
-	try {
-		const startIndex = rpc.checkpoint();
-		const prompt = `Read these 3 files, then reply with each file's exact contents on its own line:\n${fixtures.join("\n")}`;
-		rpc.send({ id: "parallel-emission-turn", type: "prompt", message: prompt });
-		const promptResponse = await rpc.waitForEvent(
-			(event) => event.id === "parallel-emission-turn" && event.type === "response" && event.command === "prompt",
-			"prompt preflight response",
-			60_000,
-			startIndex,
-		);
-		if (!promptResponse.success) throw new Error(promptResponse.error || "prompt preflight failed");
-		await rpc.waitForEvent((event) => event.type === "agent_end", "parallel-emission turn", TIMEOUT_MS, startIndex);
-		const turnEvents = rpc.events.slice(startIndex);
-		const readFailure = turnEvents.find(
-			(event) => event.type === "tool_execution_end" && event.toolName === "read" && event.isError,
-		);
-		if (readFailure) {
-			// A read against our own controlled fixture failing is a probe bug, not a model-behavior
-			// measurement — surface it as a real error rather than folding it into a benign-looking count.
-			throw new Error(`read tool failed against a fixture file: ${JSON.stringify(readFailure.result)}`);
-		}
-		const readSuccessCount = successfulToolResults(turnEvents, "read").length;
-		return { metrics: summarizeAssistantMessages(turnEvents), readSuccessCount };
-	} finally {
-		await rpc.close();
+	const turnEvents = await runPiAcceptanceTurn(
+		{ root, provider, model, agentDir, sessionDir, timeoutMs: TIMEOUT_MS },
+		{
+			id: "parallel-emission-turn",
+			message: `Read these 3 files, then reply with each file's exact contents on its own line:\n${fixtures.join("\n")}`,
+			description: "parallel-emission turn",
+		},
+	);
+	const readFailure = turnEvents.find(
+		(event) => event.type === "tool_execution_end" && event.toolName === "read" && event.isError,
+	);
+	if (readFailure) {
+		// A read against our own controlled fixture failing is a probe bug, not a model-behavior
+		// measurement — surface it as a real error rather than folding it into a benign-looking count.
+		throw new Error(`read tool failed against a fixture file: ${JSON.stringify(readFailure.result)}`);
 	}
+	const readSuccessCount = successfulToolResults(turnEvents, "read").length;
+	return { metrics: summarizeAssistantMessages(turnEvents), readSuccessCount };
 }
 
 async function main() {
-	const { modelRef } = parseArgs(process.argv.slice(2));
+	const modelRef = parseSingleModelFlag(process.argv.slice(2), usage, DEFAULT_ACCEPTANCE_MODEL);
 	const parsed = parseModelRef(modelRef);
 
 	let managed;
@@ -184,13 +137,10 @@ async function main() {
 
 	const workRun = acquireScriptWorkRun("acceptance", "parallel-emission");
 	const scratch = workRun.path;
-	const agentDir = path.join(scratch, "agent");
-	const sessionDir = path.join(scratch, "sessions");
 	try {
-		await mkdir(agentDir, { recursive: true });
-		await mkdir(sessionDir, { recursive: true });
-		if (managed) await hydrateOllamaAgentDir(agentDir, managed.baseUrl, parsed.model);
-		else await hydratePassthroughAgentDir(agentDir);
+		const { agentDir, sessionDir } = await prepareAcceptanceDirs(scratch);
+		if (managed) await writeSingleOllamaConfig(agentDir, managed.baseUrl, parsed.model);
+		else await writeScratchAgentConfig(agentDir);
 
 		const fixtures = await writeFixtures(scratch);
 		const { metrics, readSuccessCount } = await runProbeTurn({
@@ -222,7 +172,4 @@ async function main() {
 	}
 }
 
-main().catch((error) => {
-	console.error(error instanceof Error ? error.message : String(error));
-	process.exit(1);
-});
+runMain(main);

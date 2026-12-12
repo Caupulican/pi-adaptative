@@ -52,8 +52,6 @@ function classifyInput(line: string): PipelineInputRef | undefined {
 	if (working) return { kind: "working", path: working[1].trim() };
 	const reference = line.match(/^(?:Reference(?:\s+\(every run\))?|3|Layer\s*3)\s*:\s*(.+)$/i);
 	if (reference) return { kind: "reference", path: reference[1].trim() };
-	const numbered = line.match(/^([34])\s*:\s*(.+)$/);
-	if (numbered) return { kind: numbered[1] === "3" ? "reference" : "working", path: numbered[2].trim() };
 	return undefined;
 }
 

@@ -5,7 +5,12 @@ import { judgeOwner } from "../../kernel/reliability/owner-identity.ts";
 import { WorkerDirectoryAdmission } from "../delegation/worker-directory-admission.ts";
 import type { ManagedLaneEvent } from "../extensions/managed-lane-records.ts";
 import { WORKER_CAPABILITY_INSUFFICIENT_SKIP_REASON } from "../model-capability.ts";
-import { type CollaborationBackend, CollaborationBackendError, type CollaborationPane } from "./backend.ts";
+import {
+	type CollaborationBackend,
+	CollaborationBackendError,
+	type CollaborationPane,
+	samePaneOccupant,
+} from "./backend.ts";
 import {
 	type CollaborationAgent,
 	type CollaborationJob,
@@ -312,11 +317,7 @@ export class CollaborationCoordinator {
 		if (this.disposed) return;
 		const current = this.deps.store.load(job.id).agents.find((member) => member.id === agent.id);
 		if (!current || current.turnId !== agent.turnId || (current.notifiedDispatchTurn ?? 0) >= agent.turn) return;
-		if (current.notifiedDispatchTurn === undefined)
-			this.deps.store.update(job.id, (latest) => {
-				const member = latest.agents.find((item) => item.id === agent.id);
-				if (member?.turnId === agent.turnId) member.notifiedDispatchTurn = 0;
-			});
+		if (current.notifiedDispatchTurn === undefined) this.deps.store.recordTurnNotification(job.id, agent, "pending");
 		this.deps.report({
 			laneId: collaborationLaneId(job.id, agent.id),
 			phase: "dispatch",
@@ -341,10 +342,7 @@ export class CollaborationCoordinator {
 				...(agent.knowledgeReferences?.length ? { knowledgeReferences: agent.knowledgeReferences } : {}),
 			},
 		});
-		this.deps.store.update(job.id, (latest) => {
-			const member = latest.agents.find((item) => item.id === agent.id);
-			if (member?.turnId === agent.turnId) member.notifiedDispatchTurn = agent.turn;
-		});
+		this.deps.store.recordTurnNotification(job.id, agent, "dispatch");
 	}
 	async launch(
 		input: NewCollaborationJob,
@@ -461,12 +459,7 @@ export class CollaborationCoordinator {
 			args: agent.args,
 			executable: agent.executable,
 		});
-		if (
-			!started.interactiveReady ||
-			started.launchPending ||
-			started.paneId !== pane.paneId ||
-			started.terminalId !== pane.terminalId
-		)
+		if (!started.interactiveReady || started.launchPending || !samePaneOccupant(started, pane))
 			throw new Error(`Agent ${agent.name} is not interactively ready on the expected pane.`);
 		const updated = store.update(job.id, (current) => {
 			const member = current.agents[index];
@@ -801,8 +794,7 @@ export class CollaborationCoordinator {
 		if (target.provider === "agy") {
 			const backend = await this.deps.backend(job, false);
 			const live = await backend.getAgent(target.backendName);
-			if (live.paneId !== target.paneId || live.terminalId !== target.terminalId)
-				throw new Error("Collaboration pane occupant changed before follow-up.");
+			if (!samePaneOccupant(live, target)) throw new Error("Collaboration pane occupant changed before follow-up.");
 
 			const isRunning = isStoreActive || live.status === "working";
 			if (isRunning) {
@@ -926,7 +918,6 @@ export class CollaborationCoordinator {
 	}
 	/** One durable turn terminal, published at most once per turn. */
 	private publishTurnTerminal(job: CollaborationJob, agent: CollaborationAgent): void {
-		const store = this.deps.store;
 		if (
 			agent.stopping ||
 			agent.turn === 0 ||
@@ -951,10 +942,7 @@ export class CollaborationCoordinator {
 					: "collaboration_terminal",
 		});
 		// The host persisted its terminal/outbox before returning. This is only duplicate suppression.
-		store.update(job.id, (current) => {
-			const member = current.agents.find((item) => item.id === agent.id);
-			if (member?.turnId === agent.turnId) member.notifiedTurn = agent.turn;
-		});
+		this.deps.store.recordTurnNotification(job.id, agent, "terminal");
 	}
 	/**
 	 * The persistent CLI's own closure. A turn reaching terminal does not close the agent behind it,

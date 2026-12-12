@@ -1,6 +1,6 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
-import { cancelPersistedGoal, replaceGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
+import { persistGoalAction, replaceGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
 import { createGoalState } from "../../../../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../../../../src/core/goals/goal-tool-core.ts";
 import { appendGoalStateSnapshot } from "../../../../src/core/goals/session-goal-state.ts";
@@ -167,7 +167,7 @@ async function verifyReplacementVariant(
 		const started = directReplacement
 			? replaceGoal(replacement, now)
 			: (() => {
-					const cancelled = cancelPersistedGoal(session, now);
+					const cancelled = persistGoalAction(session, "cancel", now);
 					if (!cancelled.ok) throw new Error(cancelled.error);
 					return applyGoalAction(cancelled.state, { action: "start", ...replacement }, now);
 				})();

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { assertMemoryReadActive, type MemoryReadContext } from "./memory-read-context.ts";
 
 /** Range-specific projection authority, independent of tail arrivals and unrelated node publication. */
@@ -27,7 +27,7 @@ export async function observeContinuousChatRead<T>(
 		if (authority.key !== after.key || !authority.isCurrent())
 			throw new Error("Continuous-chat source changed during read.");
 		const bytes = Buffer.isBuffer(value) ? value : (JSON.stringify(value) ?? "undefined");
-		return { value, authority, digest: createHash("sha256").update(bytes).digest("hex") };
+		return { value, authority, digest: sha256Hex(bytes) };
 	};
 	const captured = await capture(context);
 	context.observe(

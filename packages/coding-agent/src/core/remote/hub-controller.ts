@@ -6,8 +6,7 @@
  * work placement (`remote-jobs.ts`): the hosting session's hub carries the job frames of its joined machines.
  */
 
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { AssistantMessage, UserMessage } from "@caupulican/pi-ai";
 import { createEmptyUsage } from "@caupulican/pi-ai/usage";
@@ -17,6 +16,7 @@ import { stampSessionMessageEntryId } from "../../kernel/message-revision.ts";
 import { warmHostIdentity } from "../../kernel/reliability/host-identity.ts";
 import { readFilePrefixSync } from "../../kernel/storage/bounded-file.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { withHostFileWrite } from "../../utils/host-write-transition.ts";
 import { hostTransitionsFile } from "../agent-paths.ts";
 import type { ManagedLaneView } from "../delegation/managed-lane-views.ts";
@@ -32,7 +32,7 @@ import {
 	withFileLockSync,
 	writeFileAtomicSync,
 } from "../util/atomic-file.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import { type HostLock, type LinkHostOwner, linkHostOwner, takeHostLock, watchHostLockRelease } from "./host-lock.ts";
 import { RemoteHub, RemotePreWriteError } from "./hub.ts";
 import { JobTransport } from "./job-transport.ts";
@@ -57,7 +57,6 @@ const DEFAULT_HOST = "127.0.0.1";
 
 const MAX_OUTGOING_RECEIPTS = 200;
 const MAX_OUTGOING_RECEIPT_BYTES = MAX_OUTGOING_RECEIPTS * 256;
-const DIGEST = /^[a-f0-9]{64}$/;
 
 interface OutgoingChatClaim {
 	readonly key: string;
@@ -79,10 +78,8 @@ function readOutgoingReceipts(path: string): OutgoingChatReceipt[] {
 			!value.every(
 				(entry): entry is OutgoingChatReceipt =>
 					isPlainRecord(entry) &&
-					typeof entry.key === "string" &&
-					DIGEST.test(entry.key) &&
-					typeof entry.digest === "string" &&
-					DIGEST.test(entry.digest) &&
+					isSha256Hex(entry.key) &&
+					isSha256Hex(entry.digest) &&
 					(entry.id === undefined || (typeof entry.id === "string" && WIRE_ID.test(entry.id))),
 			) ||
 			new Set(value.map((entry) => entry.key)).size !== value.length
@@ -139,7 +136,6 @@ class OutgoingChatReceipts {
 		update: (receipts: OutgoingChatReceipt[], index: number) => { readonly changed?: true; readonly id?: string },
 	): string | undefined {
 		if (!isMachineName(machine)) throw new Error("Invalid remote machine name.");
-		mkdirSync(this.dir, { recursive: true });
 		const path = join(this.dir, `${machine}.json`);
 		return withFileLockSync(path, () => {
 			const receipts = readOutgoingReceipts(path);
@@ -712,9 +708,7 @@ export class RemoteHubController {
 		machineId: string,
 		transport: JobTransport,
 	): void {
-		const recordId = `reply:${createHash("sha256")
-			.update(JSON.stringify([id, final !== false, text]))
-			.digest("hex")}`;
+		const recordId = `reply:${sha256Json([id, final !== false, text])}`;
 		// shortcut: replay dedupe covers the bounded recent suffix; use a receipt index for older frames.
 		const recorded = this.chats
 			.readRecent(machine)

@@ -1,9 +1,11 @@
 /** Assesses bounded autonomous evolution proposals without granting mutation authority. */
+
 import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import type { SemanticDecisionEngine } from "../decision/engine.ts";
 import { booleanAnswer } from "../decision/evaluation.ts";
 import { createDecisionProgram } from "../decision/program.ts";
 import { redactSecrets } from "../system-one/projector.ts";
+import { isSha256Hex } from "../util/value-guards.ts";
 import type { LearningRollbackKind, LearningRollbackPlan } from "./learning-audit.ts";
 
 export type EvolutionKind = "skill_update" | "promote_skill" | "reusable_script" | "automation" | "extension";
@@ -75,8 +77,7 @@ export class EvolutionGate {
 				rollback.kind === INVERSE[proposal.kind] &&
 				target &&
 				target === rollback.target &&
-				expectedDigest &&
-				/^[a-f0-9]{64}$/u.test(expectedDigest) &&
+				isSha256Hex(expectedDigest) &&
 				expectedDigest === rollback.expectedDigest &&
 				(proposal.kind !== "skill_update" || rollback.previous !== undefined),
 		);

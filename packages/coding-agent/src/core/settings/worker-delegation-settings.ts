@@ -14,12 +14,7 @@ import {
 	DEFAULT_WORKER_DELEGATION_REPORT_HANDSHAKE,
 	DEFAULT_WORKER_DELEGATION_THINKING,
 	DEFAULT_WORKER_DELEGATION_WRITE_ENABLED,
-	MAX_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS,
-	MAX_WORKER_DELEGATION_MAX_USD,
-	MAX_WORKER_DELEGATION_MAX_WALL_CLOCK_MS,
 	normalizeWorkerDelegationLayer,
-	sanitizeIntegerSetting,
-	sanitizeNumberSetting,
 } from "./settings-rules.ts";
 import type {
 	ResolvedWorkerDelegationSettings,
@@ -30,48 +25,21 @@ import type {
 	WorkerThinkingPolicy,
 } from "./settings-schema.ts";
 
-/**
- * The worker delegation budget, switches and handshake, each clamped or defaulted, with the optional orchestration
- * profile.
- */
+/** Fill defaults only after invalid overrides have been dropped from their own layer. */
 export function resolveWorkerDelegationSettings(
 	settings: Pick<Settings, "workerDelegation">,
 ): ResolvedWorkerDelegationSettings {
 	const configured = normalizeWorkerDelegationLayer(settings.workerDelegation) ?? {};
 
-	const resolved: ResolvedWorkerDelegationSettings = {
-		enabled: typeof configured.enabled === "boolean" ? configured.enabled : DEFAULT_WORKER_DELEGATION_ENABLED,
-		maxUsd: sanitizeNumberSetting(
-			configured.maxUsd,
-			DEFAULT_WORKER_DELEGATION_MAX_USD,
-			0,
-			MAX_WORKER_DELEGATION_MAX_USD,
-		),
-		maxWallClockMs: sanitizeIntegerSetting(
-			configured.maxWallClockMs,
-			DEFAULT_WORKER_DELEGATION_MAX_WALL_CLOCK_MS,
-			0,
-			MAX_WORKER_DELEGATION_MAX_WALL_CLOCK_MS,
-		),
-		writeEnabled:
-			typeof configured.writeEnabled === "boolean"
-				? configured.writeEnabled
-				: DEFAULT_WORKER_DELEGATION_WRITE_ENABLED,
-		reportHandshake:
-			typeof configured.reportHandshake === "boolean"
-				? configured.reportHandshake
-				: DEFAULT_WORKER_DELEGATION_REPORT_HANDSHAKE,
-		haltReportDeadlineMs: sanitizeIntegerSetting(
-			configured.haltReportDeadlineMs,
-			DEFAULT_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS,
-			1,
-			MAX_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS,
-		),
+	return {
+		enabled: configured.enabled ?? DEFAULT_WORKER_DELEGATION_ENABLED,
+		maxUsd: configured.maxUsd ?? DEFAULT_WORKER_DELEGATION_MAX_USD,
+		maxWallClockMs: configured.maxWallClockMs ?? DEFAULT_WORKER_DELEGATION_MAX_WALL_CLOCK_MS,
+		writeEnabled: configured.writeEnabled ?? DEFAULT_WORKER_DELEGATION_WRITE_ENABLED,
+		reportHandshake: configured.reportHandshake ?? DEFAULT_WORKER_DELEGATION_REPORT_HANDSHAKE,
+		haltReportDeadlineMs: configured.haltReportDeadlineMs ?? DEFAULT_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS,
+		...(configured.orchestrationProfile ? { orchestrationProfile: configured.orchestrationProfile } : {}),
 	};
-	if (typeof configured.orchestrationProfile === "string" && configured.orchestrationProfile.trim().length > 0) {
-		resolved.orchestrationProfile = configured.orchestrationProfile.trim();
-	}
-	return resolved;
 }
 
 /** Worker thinking relative to the foreground when neither authority nor profile pins it. */

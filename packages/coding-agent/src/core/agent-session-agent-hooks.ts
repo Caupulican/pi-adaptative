@@ -8,7 +8,6 @@ import type { Agent } from "../kernel/agent.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
 import type { CostGuardController } from "./cost-guard-controller.ts";
 import type { HostTurnReasoningController } from "./host-turn-reasoning.ts";
-import type { SessionAnalytics } from "./session-analytics.ts";
 import type { SessionCacheController } from "./session-cache-controller.ts";
 import type { ToolProtocolController } from "./tool-protocol-controller.ts";
 import type { ToolRecoveryLogger } from "./tool-recovery-logger.ts";
@@ -22,7 +21,6 @@ export interface AgentSessionAgentHookPorts {
 	toolProtocol(): ToolProtocolController;
 	toolSelection(): ToolSelectionController;
 	toolRecoveryLogger(): ToolRecoveryLogger;
-	analytics(): SessionAnalytics;
 }
 
 /** Isolated reviews use the requested effort without touching the lead conversation. */
@@ -81,8 +79,6 @@ export function installSessionToolArgumentHook(agent: Agent, ports: AgentSession
 		// logging. Keep them outside the analytics logger's enabled/disabled result.
 		ports.toolProtocol().handleValidationOutcome(taggedEvent);
 		ports.toolProtocol().handleAdaptationTelemetry(taggedEvent);
-		const logRecord = ports.toolRecoveryLogger().recordToolArgumentValidation(taggedEvent);
-		if (!logRecord) return;
-		ports.analytics().recordToolArgumentValidation(logRecord);
+		ports.toolRecoveryLogger().recordToolArgumentValidation(taggedEvent);
 	};
 }

@@ -1,19 +1,16 @@
 import type { Finding, WorkerClaim } from "../autonomy/contracts.ts";
 import { normalizeEvidenceFinding } from "../autonomy/evidence-finding-projection.ts";
-import { isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import { type CommsErrRecord, commsErr, renderCommsErrView, renderCommsStateLine } from "../comms/comms-records.ts";
 import type { WorkerClaimSnapshotPayload } from "../delegation/session-worker-claim.ts";
 import type { WorkerAgentControlPort } from "../delegation/worker-agent-control.ts";
 import { workerClaimSettlementLines } from "../delegation/worker-claim.ts";
 import {
 	deriveWorkerDispositionForClaim,
-	describeWorkerDisposition,
-	describeWorkerHostVerdict,
-	WORKER_DISPOSITION_ADVICE_NOTE,
 	type WorkerDispositionAdvice,
 	type WorkerDispositionFacts,
 	type WorkerHostVerdictView,
-	workerDispositionGuidance,
+	workerDispositionLines,
 	workerHostVerdictView,
 	workerLaneStateCodes,
 } from "../delegation/worker-disposition.ts";
@@ -156,7 +153,7 @@ function laneDisposition(
 	claim: WorkerClaim | undefined,
 	deps: Pick<DelegateStatusDependencies, "getWorkerDispositionFacts">,
 ): WorkerDispositionAdvice | undefined {
-	if (!claim || record.status === "queued" || record.status === "running") return undefined;
+	if (!claim || isActiveLaneStatus(record.status)) return undefined;
 	return deriveWorkerDispositionForClaim({
 		claim,
 		facts:
@@ -346,13 +343,7 @@ function formatRecord(
 		`worker-claim:${boundedLaneId}`,
 	))
 		headerLines.push(line);
-	if (claim.hostVerdict) headerLines.push(describeWorkerHostVerdict(claim.hostVerdict));
-	if (disposition) {
-		headerLines.push(
-			describeWorkerDisposition(disposition),
-			`${WORKER_DISPOSITION_ADVICE_NOTE} Next step: ${workerDispositionGuidance(disposition, claim.hostVerdict)}.`,
-		);
-	}
+	headerLines.push(...workerDispositionLines(claim.hostVerdict, disposition));
 	if (isUnreviewed(claim)) {
 		headerLines.push(
 			`UNREVIEWED CLAIM - this worker's claim requires explicit parent review. Acknowledge with delegate { action: "review", laneId: "${boundedLaneId}" }.`,
@@ -807,12 +798,10 @@ export function executeDelegateStatusAction(
 			claim,
 			workerResult,
 			MAX_DELEGATE_STATUS_OUTPUT_BYTES,
-			!claim && record.status !== "queued" && record.status !== "running"
-				? deps.getLastWorkerText?.(record)
-				: undefined,
+			!claim && !isActiveLaneStatus(record.status) ? deps.getLastWorkerText?.(record) : undefined,
 			laneDisposition(record, claim, deps),
 		);
-		if (record.status !== "queued" && record.status !== "running" && formatted.complete) {
+		if (!isActiveLaneStatus(record.status) && formatted.complete) {
 			deps.observeExposedTerminalRecords?.([record]);
 		}
 
@@ -901,9 +890,7 @@ export function executeDelegateStatusAction(
 		}
 	}
 
-	deps.observeExposedTerminalRecords?.(
-		deliveredRecords.filter((record) => record.status !== "queued" && record.status !== "running"),
-	);
+	deps.observeExposedTerminalRecords?.(deliveredRecords.filter((record) => !isActiveLaneStatus(record.status)));
 
 	const olderUnreviewedText =
 		olderDelivered.length > 0

@@ -1,7 +1,10 @@
 /** Durable proof of owner admission, separate from editable USER.md metadata and prompt guidance. */
-import { createHash, randomUUID } from "node:crypto";
+
+import { randomUUID } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { SqliteDatabase } from "../context/sqlite-database.ts";
 import type { LearningAuditRecord } from "../learning/learning-audit.ts";
+import { isPositiveSafeInteger, isSha256Hex } from "../util/value-guards.ts";
 import {
 	isValidOwnerSourceId,
 	MAX_USER_PREFERENCE_SOURCES,
@@ -34,19 +37,15 @@ export function ownerPreferenceAttestation(
 		scope,
 		evidenceAt: metadata.evidenceAt,
 		removed,
-		digest: createHash("sha256")
-			.update(
-				JSON.stringify([
-					text,
-					metadata.id,
-					metadata.revision,
-					scope,
-					metadata.evidenceAt,
-					metadata.sources.filter(isValidOwnerSourceId).slice(0, MAX_USER_PREFERENCE_SOURCES),
-					removed,
-				]),
-			)
-			.digest("hex"),
+		digest: sha256Json([
+			text,
+			metadata.id,
+			metadata.revision,
+			scope,
+			metadata.evidenceAt,
+			metadata.sources.filter(isValidOwnerSourceId).slice(0, MAX_USER_PREFERENCE_SOURCES),
+			removed,
+		]),
 	};
 }
 
@@ -56,12 +55,10 @@ export function isOwnerPreferenceAttestation(value: unknown): value is OwnerPref
 	return (
 		typeof record.id === "string" &&
 		/^[a-f0-9]{8}$/.test(record.id) &&
-		Number.isSafeInteger(record.revision) &&
-		(record.revision as number) > 0 &&
+		isPositiveSafeInteger(record.revision) &&
 		typeof record.scope === "string" &&
 		/^(global|project=[a-f0-9]{8,64})$/.test(record.scope) &&
-		typeof record.digest === "string" &&
-		/^[a-f0-9]{64}$/.test(record.digest) &&
+		isSha256Hex(record.digest) &&
 		typeof record.evidenceAt === "string" &&
 		Number.isFinite(Date.parse(record.evidenceAt)) &&
 		typeof record.removed === "boolean" &&
@@ -111,7 +108,7 @@ export class OwnerPreferenceAttestationStore {
 	}
 
 	reserveClassification(digest: string): string | undefined {
-		if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid owner reporting identity");
+		if (!isSha256Hex(digest)) throw new Error("Invalid owner reporting identity");
 		const lease = randomUUID();
 		this.database
 			.prepare(`INSERT INTO owner_reporting_classifications (digest,reporting,policy_version,lease_id)
@@ -125,7 +122,7 @@ export class OwnerPreferenceAttestationStore {
 	}
 
 	classify(digest: string, reporting: boolean | undefined, lease?: string): void {
-		if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid owner reporting identity");
+		if (!isSha256Hex(digest)) throw new Error("Invalid owner reporting identity");
 		if (lease)
 			this.database
 				.prepare(

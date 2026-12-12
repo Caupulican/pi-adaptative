@@ -6,10 +6,12 @@ import { type SessionSemanticUsageDelivery, sessionSemanticUsageOf } from "../sr
 import {
 	acknowledgeSummarySpend,
 	cancelUndispatchedSummarySpend,
+	classifyJournalFailure,
 	type JournalDocument,
 	journalSlotOf,
 	readJournal,
 	readSummarySpendReceipt,
+	recordRetiredSummaryIdLocked,
 	requestSummarySpendRecovery,
 	retainRecordChange,
 	updateJournal,
@@ -90,6 +92,43 @@ function recordReceipt(delivery: SessionSemanticUsageDelivery, receipt: TypeSafe
 }
 
 describe("semantic summary receipt outbox", () => {
+	it("keeps unavailable usage paths in place and distinguishes malformed data from absence", () => {
+		const state = fixture();
+		try {
+			const slot = journalSlotOf(state.identity)!;
+			expect(readJournal(slot)).toBeUndefined();
+			const change = vi.fn(() => undefined);
+			const proof = `${slot.path}.retired`;
+			for (const [path, read] of [
+				[slot.path, () => updateJournal(slot, change)],
+				[proof, () => recordRetiredSummaryIdLocked(slot, "held")],
+			] as const) {
+				mkdirSync(path);
+				try {
+					read();
+					throw new Error("expected unavailable path");
+				} catch (error) {
+					expect(classifyJournalFailure(error)).toMatchObject({
+						reason: "storage_refused",
+						cause: expect.stringContaining("read failed"),
+					});
+				}
+				rmSync(path, { recursive: true });
+			}
+			expect(change).not.toHaveBeenCalled();
+			writeFileSync(slot.path, "null");
+			expect(() => readJournal(slot)).toThrow("does not match its schema");
+			const oversized = "x".repeat(512 * 1024 + 1);
+			writeFileSync(proof, oversized);
+			recordRetiredSummaryIdLocked(slot, "held");
+			expect(readFileSync(`${proof}.corrupt.1`, "utf8")).toBe(oversized);
+			expect(JSON.parse(readFileSync(proof, "utf8")).ids).toEqual(["held"]);
+		} finally {
+			state.delivery.dispose();
+			rmSync(state.directory, { recursive: true, force: true });
+		}
+	});
+
 	it("preserves an exact observation time only for history-summary receipts", () => {
 		const valid = parseTypeSafeUsageReceipt({ ...fixtureReceipt(), summaryAccounting: { observedAtMs: 0 } });
 		expect(valid?.summaryAccounting).toEqual({ observedAtMs: 0 });

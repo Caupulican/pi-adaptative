@@ -1,15 +1,7 @@
-/**
- * One isolated completion that has to end in one structured submission, under one spending budget: the shape every
- * background reading of a model shares. It owns the bounded usage and its release, the freshness check before each
- * request, the one terminating tool and its repeat refusal, the rule that a submission already received is the result
- * even when its measured charge failed the allowance, and the error of a completion that stopped with error or aborted.
- * A caller owns what its reading is about: its system prompt, its messages, its tool schema and validation, its turn
- * limit, its lane and the texts of its refusals.
- */
+/** One bounded model reading owns its submission, response accounting and physical request guards. */
 import type { Api, Message, Model } from "@caupulican/pi-ai";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { Static, TSchema } from "typebox";
-import type { AgentLoopConfig } from "../../kernel/loop-config.ts";
 import type { AgentTool } from "../../kernel/types.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
@@ -34,6 +26,11 @@ export interface SubmissionToolSpec<Parameters extends TSchema, Submission> {
 	readonly label: string;
 	readonly description: string;
 	readonly parameters: Parameters;
+	/** Required when the submission must be the only tool call in its message. */
+	readonly onlyCallReason?: string;
+	repeatError?(): Error;
+	/** A failed durable write must never be retried as a model correction. */
+	retain?(submission: Submission): void;
 	/** Keeps one validated submission; throws to refuse it at the tool, so the model can correct it. */
 	accept(params: Static<Parameters>): SubmissionAnswer<Submission>;
 }
@@ -51,15 +48,15 @@ export interface BoundedSubmissionCompletionInput<Parameters extends TSchema, Su
 	readonly maxTurns: number;
 	/** The reading's one lane: its accounting route and its cache affinity. */
 	readonly lane: MaintenanceUsageRoute;
-	readonly signal: AbortSignal;
+	readonly signal?: AbortSignal;
 	/** Whether another request may start: source, policy and memory freshness, and the caller's cooperative stop. */
-	assertCurrent(): void;
+	assertCurrent?(): void;
 	runIsolatedCompletion(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
-	/** The caller's own tools, offered before the submission tool. */
-	readonly tools?: readonly AgentTool[];
+	/** Extra read tools share the submission lifetime. */
+	tools?(assertOpen: () => void): readonly AgentTool[];
 	readonly submission: SubmissionToolSpec<Parameters, Submission>;
-	/** An extra gate before any tool runs, such as a rule about the message a tool call arrives in. */
-	readonly beforeToolCall?: AgentLoopConfig["beforeToolCall"];
+	/** A paid reading can be retained after an overrun. Automation requests require healthy settlement. */
+	readonly settlement: "received" | "healthy";
 	/** How this reading names itself in the error of a completion that stopped with error or aborted. */
 	readonly stoppedLabel: string;
 }
@@ -77,20 +74,27 @@ export async function runBoundedSubmissionCompletion<Parameters extends TSchema,
 	input: BoundedSubmissionCompletionInput<Parameters, Submission>,
 ): Promise<BoundedSubmissionOutcome<Submission>> {
 	const { signal } = input;
-	signal.throwIfAborted();
-	input.assertCurrent();
+	signal?.throwIfAborted();
+	input.assertCurrent?.();
 	if (!Number.isSafeInteger(input.maxTokens) || input.maxTokens < 1 || input.maxTokens > input.model.maxTokens)
 		throw new RangeError(`${input.stoppedLabel} requires a valid model output limit.`);
 	const usage = new BoundedCompletionUsage(input.usageOwner, input.lane, input.budget, input.maxTurns, input.origin);
-	const capture: { answer?: SubmissionAnswer<Submission> } = {};
+	const capture: { answer?: SubmissionAnswer<Submission>; retentionError?: unknown } = {};
 	let closed = false;
 	const assertOpen = (): void => {
-		signal.throwIfAborted();
+		// The tool loop can catch a host write failure and return a normal stop. Preserve that first cause.
+		if ("retentionError" in capture) throw capture.retentionError;
+		signal?.throwIfAborted();
 		if (closed) throw new Error(`${input.stoppedLabel} already ended.`);
 	};
-	const assertMayRequest = (): void => {
+	const assertAccepting = (): void => {
 		assertOpen();
-		input.assertCurrent();
+		if (capture.answer !== undefined)
+			throw input.submission.repeatError?.() ?? new Error(`${input.stoppedLabel} already received its submission.`);
+	};
+	const assertMayRequest = (): void => {
+		assertAccepting();
+		input.assertCurrent?.();
 	};
 	const submit: AgentTool<Parameters> = {
 		name: input.submission.name,
@@ -99,9 +103,14 @@ export async function runBoundedSubmissionCompletion<Parameters extends TSchema,
 		parameters: input.submission.parameters,
 		executionMode: "sequential",
 		execute: async (_id, params) => {
-			assertOpen();
-			if (capture.answer !== undefined) throw new Error(`${input.stoppedLabel} already received its submission.`);
+			assertAccepting();
 			const answer = input.submission.accept(params);
+			try {
+				input.submission.retain?.(answer.submission);
+			} catch (error) {
+				capture.retentionError = error;
+				throw error;
+			}
 			capture.answer = answer;
 			return { content: [{ type: "text", text: answer.text }], details: answer.details ?? {}, terminate: true };
 		},
@@ -118,27 +127,28 @@ export async function runBoundedSubmissionCompletion<Parameters extends TSchema,
 			signal,
 			cacheRetention: "short",
 			laneKind: input.lane,
-			tools: [...(input.tools ?? []), submit],
-			beforeToolCall: input.beforeToolCall,
-			requestPreflight: (request) => {
-				assertMayRequest();
-				return usage.preflight(request);
+			tools: [...(input.tools?.(assertAccepting) ?? []), submit],
+			...usage.requestHooks(assertMayRequest),
+			beforeToolCall: async (context) => {
+				assertAccepting();
+				const reason = input.submission.onlyCallReason;
+				if (
+					reason &&
+					context.toolCall.name === submit.name &&
+					context.assistantMessage.content.filter((part) => part.type === "toolCall").length !== 1
+				)
+					return { block: true, reason };
+				return undefined;
 			},
-			requestGuard: () => {
-				assertMayRequest();
-				usage.assertDispatchHealthy();
-			},
-			providerResponseObserver: usage,
 		});
 		assertOpen();
-		// A received submission is the result even when its measured charge failed the allowance; the caller's next
-		// request is refused instead.
 		const answer = capture.answer;
-		if (answer !== undefined) return { status: "submitted", submission: answer.submission };
-		usage.assertHealthy();
-		if (result.stopReason === "error" || result.stopReason === "aborted")
-			throw isolatedCompletionError(result, `${input.stoppedLabel} ${result.stopReason}.`);
-		return { status: "no_submission" };
+		if (!answer || input.settlement === "healthy") {
+			usage.assertHealthy();
+			if (result.stopReason === "error" || result.stopReason === "aborted")
+				throw isolatedCompletionError(result, `${input.stoppedLabel} ${result.stopReason}.`);
+		}
+		return answer ? { status: "submitted", submission: answer.submission } : { status: "no_submission" };
 	} finally {
 		closed = true;
 		usage.release();

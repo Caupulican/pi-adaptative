@@ -1,7 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import { MAX_DATE_EPOCH_MS } from "../../kernel/utils/bounded-value.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { JsonObject } from "../autonomy/contracts.ts";
 import { taskOutcomeId } from "../delegation/worker-outcome-codec.ts";
 import type { Outcome, StoredOutcome } from "../delegation/worker-outcome-contract.ts";
@@ -15,17 +17,13 @@ import type {
 	PlanNodeReleasedPayload,
 	PlanNodeSettledPayload,
 } from "../plan/plan-codec.ts";
-import type { PlanRecord } from "../plan/plan-graph.ts";
-import { type PlanEventType, planStepEventKey } from "../plan/plan-reducer.ts";
+import { nextPlanJoinNumber, type PlanRecord, planReleaseKey } from "../plan/plan-graph.ts";
+import type { PlanEventType } from "../plan/plan-reducer.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { AtomicFileLockOptions } from "../util/atomic-file.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import { createAgentIdentity } from "./agent-resume.ts";
-import {
-	assertApprovalRequestTransition,
-	assertApprovalResolutionTransition,
-	pendingApprovalForTask,
-} from "./approval-transitions.ts";
+import { approvalTargetId, pendingApprovalForTask } from "./approval-transitions.ts";
 import { nextRetryStateFromValue } from "./attempt-retry-state.ts";
 import { attemptUsageRecordedEvent, beginAttemptUsageGeneration } from "./attempt-usage-generations.ts";
 import {
@@ -42,12 +40,8 @@ import {
 	type EvidenceContract,
 	type ExecutionGrant,
 	MAX_ORCHESTRATION_AGENT_BINDINGS,
-	MAX_ORCHESTRATION_APPROVALS,
-	MAX_ORCHESTRATION_ATTEMPTS,
-	MAX_ORCHESTRATION_CHECKPOINTS,
 	MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE,
 	MAX_ORCHESTRATION_OBJECTIVES,
-	MAX_ORCHESTRATION_TASKS,
 	type ManagedLaneLifetime,
 	type ObjectiveContract,
 	type ObjectiveStatus,
@@ -60,56 +54,56 @@ import {
 	type WorkerResultContract,
 } from "./contracts.ts";
 import { assertObjectiveRouteOwner } from "./dispatch-request-fields.ts";
-import { dispatchForStorage } from "./dispatch-storage.ts";
 import type { OrchestrationEventStore } from "./event-store.ts";
 import { OrchestrationConcurrencyError } from "./event-store-errors.ts";
 import { type GoalObjectiveSource, goalObjectiveReconciliationEvent } from "./goal-objective-reconciliation.ts";
 import { ModelTransferRuntime } from "./model-transfer-runtime.ts";
-import { assertNotificationCapacity } from "./notification-eviction.ts";
+import { approvalNotificationId } from "./notification-eviction.ts";
 import { assertEvidenceCriteriaRetained } from "./objective-criteria.ts";
 import { objectiveEvidenceRecordEvent } from "./objective-evidence.ts";
 import { objectiveEvidenceCounts } from "./objective-evidence-capacity.ts";
-import { assertLifetimeHeadroom, describeAttemptLimit, describeObjectiveLimit } from "./retention.ts";
+import { assertLifetimeHeadroom, describeObjectiveLimit } from "./retention.ts";
 import { assertRetentionPruneAllowed } from "./retention-eligibility.ts";
 import { RetentionPlanStaleError, type RetentionPrunedPayload, retentionPruneEventInput } from "./retention-event.ts";
-import { assertTaskAttemptBudgetForState, parseInputRiskBudget } from "./risk-budget.ts";
+import { parseInputRiskBudget } from "./risk-budget.ts";
 import {
 	approvalFromPayload,
 	assertAcceptanceCriteria,
+	assertApprovalOutcome,
+	assertNotificationTarget,
 	assertReferencedAcceptanceCriteriaRetained,
 	checkpointSummary,
-	dispatchFromValue,
 	dispatchIdentifier,
 	dispatchIdentifierArray,
 	executionGrantFromValue,
-	MAX_DATE_EPOCH_MS,
+	prepareDispatch,
 	taskFromValue,
 	usageFromPayload,
 	usageGenerationIdentityFromValue,
 	validateTaskContractForState,
-	validateTaskDependencyIds,
 } from "./task-runtime-codecs.ts";
 import {
 	assertBoundedIdentifierList,
-	assertIdentifierListHasCapacity,
 	assertRecordHasCapacity,
 	projectionCapacity,
 	requestedProjectionSlots,
 } from "./task-runtime-projection.ts";
 import { readTaskRuntimeProjection } from "./task-runtime-reader.ts";
 import {
-	activeTaskAttempt,
-	assertAgentNotRetired,
+	agentForResumeRequest,
+	applyOrchestrationEvent,
 	assertAgentRetirementEligible,
-	assertAttemptCheckpointTransition,
 	assertAttemptFinishTransition,
 	assertAttemptGrantTransition,
+	assertAttemptHeadroom,
+	assertAttemptLeaseMatches,
 	assertAttemptLeaseRenewalTransition,
 	assertAttemptLeaseTransition,
 	assertAttemptStartTransition,
+	assertDispatchableTaskStatus,
 	assertManagedLifetimeTransition,
-	assertNotificationTarget,
 	assertObjectiveStatusTransition,
+	assertResumeEligibility,
 	assertRetryBackoffElapsedAt,
 	assertRunningAttemptLease,
 	assertTaskFailureTransition,
@@ -117,7 +111,8 @@ import {
 	attemptDispatchReadiness,
 	type ObjectiveCompletionPolicy,
 	reduceOrchestrationEvent,
-	requireActiveObjectiveForAttemptInProjection,
+	requireAttemptFence,
+	resumingAttempt,
 	type VerificationTransitionInput,
 } from "./task-runtime-reducer.ts";
 import {
@@ -130,29 +125,30 @@ import {
 	type CreateObjectiveInput,
 	type CreateTaskInput,
 	DurableTaskRuntimeError,
+	isLeasedOrRunningAttemptStatus,
 	type NotificationRuntimeState,
-	type ObjectiveRuntimeState,
 	type OrchestrationProjectionCapacity,
 	type OrchestrationProjectionHeadroomRequest,
 	type PreparedTaskAttempt,
 	type RegisterAgentInput,
+	requireAttempt,
+	requireObjective,
+	requireTask,
 	type TaskEscalationRecord,
 	type TaskRuntimeProjection,
 	type TaskRuntimeState,
 	terminalAttemptStatus,
+	terminalTaskStatus,
 } from "./task-runtime-state.ts";
 import { assertVerificationDependenciesReady, taskAwaitsVerification } from "./verification-identity.ts";
 import { assertWorkerReceiptAdmission } from "./worker-receipt-origin.ts";
-import {
-	assertWorkerReceiptAcknowledgement,
-	decodeWorkerReceiptAcknowledgement,
-	type WorkerReceiptAcknowledgement,
-} from "./worker-receipt-publication.ts";
+import { type WorkerReceiptAcknowledgement, workerReceiptAcknowledgementFor } from "./worker-receipt-publication.ts";
 
 export { validateTaskDependencyIds } from "./task-runtime-codecs.ts";
 export {
 	projectOrchestrationEvents,
 	reduceOrchestrationEvent,
+	resumingAttempt,
 } from "./task-runtime-reducer.ts";
 export {
 	type ApprovalRuntimeState,
@@ -178,6 +174,17 @@ export interface DurableTaskRuntimeOptions {
 	store: OrchestrationEventStore;
 	now?: () => number;
 	createId?: () => string;
+}
+
+type AttemptUsageHandle = Pick<AttemptLease, "attemptId" | "leaseId" | "fencingToken">;
+
+function usageGenerationIdentity({ leaseId, fencingToken }: AttemptUsageHandle) {
+	return usageGenerationIdentityFromValue({ leaseId, fencingToken }, "usage generation");
+}
+
+function leaseDeadline(now: number, ttlMs: number): number {
+	if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new DurableTaskRuntimeError("Lease TTL must be positive.");
+	return now + Math.min(ttlMs, MAX_DATE_EPOCH_MS - now);
 }
 
 export class DurableTaskRuntime {
@@ -432,9 +439,7 @@ export class DurableTaskRuntime {
 
 	createTask(input: CreateTaskInput): TaskContract {
 		this.refresh();
-		const { task, objectiveState } = this.buildTask(input);
-		assertRecordHasCapacity(this.state.tasks, MAX_ORCHESTRATION_TASKS, "task");
-		assertIdentifierListHasCapacity(objectiveState.taskIds, MAX_ORCHESTRATION_TASKS, "objective task list");
+		const task = this.buildTask(input);
 		this.commit({
 			type: "task.created",
 			aggregateId: task.objectiveId,
@@ -452,36 +457,8 @@ export class DurableTaskRuntime {
 		grantId?: string,
 		expectedLastOrdinal?: number,
 	): PreparedTaskAttempt {
-		this.refresh(undefined, expectedLastOrdinal);
-		const { task, objectiveState } = this.buildTask(input);
-		const taskState: TaskRuntimeState = { task, attemptIds: [] };
-		const normalizedDispatch = this.storedDispatchForTask(taskState, dispatch);
-		this.assertTaskAttemptBudget(taskState, objectiveState.objective);
-		assertRecordHasCapacity(this.state.tasks, MAX_ORCHESTRATION_TASKS, "task");
-		assertIdentifierListHasCapacity(objectiveState.taskIds, MAX_ORCHESTRATION_TASKS, "objective task list");
-		assertRecordHasCapacity(this.state.attempts, MAX_ORCHESTRATION_ATTEMPTS, "attempt", () =>
-			describeAttemptLimit(this.state),
-		);
-		const attemptId = `attempt-${this.createId()}`;
-		this.commit(
-			{
-				type: "task.attempt_prepared",
-				aggregateId: task.taskId,
-				actor: "runtime",
-				idempotencyKey: `task-attempt-prepared:${task.taskId}:${attemptId}`,
-				payload: toJsonObject({
-					task,
-					attemptId,
-					taskId: task.taskId,
-					dispatch: normalizedDispatch,
-					...(input.subscriptions ? { subscriptions: input.subscriptions } : {}),
-					...(grantId ? { grantId } : {}),
-				}),
-			},
-			undefined,
-			() => assertWorkerReceiptAdmission(dispatch.receiptOrigin),
-		);
-		return structuredClone({ task: this.state.tasks[task.taskId]!.task, attempt: this.state.attempts[attemptId]! });
+		const attempt = this.enqueueAttempt(input, dispatch, grantId, expectedLastOrdinal);
+		return { task: structuredClone(this.state.tasks[attempt.taskId]!.task), attempt };
 	}
 
 	queueAttempt(
@@ -490,53 +467,65 @@ export class DurableTaskRuntime {
 		grantId?: string,
 		expectedLastOrdinal?: number,
 	): AttemptRuntimeState {
+		const attempt = this.enqueueAttempt(taskId, dispatch, grantId, expectedLastOrdinal);
+		harnessLog.info("workers", "a worker attempt was queued", { taskId, attemptId: attempt.attemptId });
+		return attempt;
+	}
+
+	private enqueueAttempt(
+		target: string | CreateTaskInput,
+		dispatch: OrchestrationDispatchRequest,
+		grantId?: string,
+		expectedLastOrdinal?: number,
+	): AttemptRuntimeState {
 		this.refresh(undefined, expectedLastOrdinal);
-		const task = this.requireDispatchableTask(taskId);
-		const pendingApproval = pendingApprovalForTask(this.state, taskId);
-		if (pendingApproval) {
-			throw new DurableTaskRuntimeError(
-				`Task '${taskId}' is awaiting approval '${pendingApproval.request.approvalId}'.`,
-			);
-		}
-		const normalizedDispatch = this.storedDispatchForTask(task, dispatch);
-		this.assertTaskAttemptBudget(task, this.state.objectives[task.task.objectiveId]!.objective);
-		assertRecordHasCapacity(this.state.attempts, MAX_ORCHESTRATION_ATTEMPTS, "attempt", () =>
-			describeAttemptLimit(this.state),
-		);
-		assertIdentifierListHasCapacity(task.attemptIds, MAX_ORCHESTRATION_ATTEMPTS, "task attempt list");
+		const current =
+			typeof target === "string"
+				? requireTask(this.state, target)
+				: { task: this.buildTask(target), attemptIds: [] };
+		const { task } = current;
+		const { taskId } = task;
+		assertDispatchableTaskStatus(task);
+		const pending = pendingApprovalForTask(this.state, task);
+		if (pending)
+			throw new DurableTaskRuntimeError(`Task '${taskId}' is awaiting approval '${pending.request.approvalId}'.`);
+		const { normalized, payload } = prepareDispatch(dispatch, "dispatch");
+		assertObjectiveRouteOwner(normalized.objectiveRouteOrigin, this.store.sessionId, task.objectiveId);
+		assertAttemptHeadroom(this.state, current);
 		const attemptId = `attempt-${this.createId()}`;
+		const create = typeof target !== "string";
 		this.commit(
 			{
-				type: "attempt.queued",
+				type: create ? "task.attempt_prepared" : "attempt.queued",
 				aggregateId: taskId,
 				actor: "runtime",
-				idempotencyKey: `attempt-queued:${attemptId}`,
-				payload: toJsonObject({ attemptId, taskId, dispatch: normalizedDispatch, ...(grantId ? { grantId } : {}) }),
+				idempotencyKey: create ? `task-attempt-prepared:${taskId}:${attemptId}` : `attempt-queued:${attemptId}`,
+				payload: toJsonObject({
+					...(create ? { task } : {}),
+					attemptId,
+					taskId,
+					dispatch: payload,
+					...(create && target.subscriptions ? { subscriptions: target.subscriptions } : {}),
+					...(grantId ? { grantId } : {}),
+				}),
 			},
 			undefined,
 			() => assertWorkerReceiptAdmission(dispatch.receiptOrigin),
 		);
-		harnessLog.info("workers", "a worker attempt was queued", { taskId, attemptId });
 		return structuredClone(this.state.attempts[attemptId]!);
 	}
 
 	/** Read-only controller seam for deciding whether one durable queued or suspended attempt may run. */
 	getAttemptDispatchReadiness(attemptId: string): AttemptDispatchReadiness {
-		this.refresh();
-		return structuredClone(attemptDispatchReadiness(this.state, this.requireAttempt(attemptId)));
+		const attempt = this.refreshAttempt(attemptId);
+		return structuredClone(attemptDispatchReadiness(this.state, attempt));
 	}
 
 	bindAttemptGrant(attemptId: string, grant: ExecutionGrant): AttemptRuntimeState {
 		this.refresh();
 		const normalizedGrant = executionGrantFromValue(grant, "grant");
 		const attempt = assertAttemptGrantTransition(this.state, attemptId, attemptId, normalizedGrant);
-		if (attempt.grantId === normalizedGrant.grantId) {
-			if (attempt.grant && !isDeepStrictEqual(attempt.grant, normalizedGrant)) {
-				throw new DurableTaskRuntimeError(`Attempt '${attemptId}' grant has conflicting content.`);
-			}
-			return structuredClone(attempt);
-		}
-		if (attempt.grantId) throw new DurableTaskRuntimeError(`Attempt '${attemptId}' already has a different grant.`);
+		if (attempt.grantId === normalizedGrant.grantId) return structuredClone(attempt);
 		this.commit({
 			type: "attempt.grant_bound",
 			aggregateId: attemptId,
@@ -548,8 +537,7 @@ export class DurableTaskRuntime {
 	}
 
 	leaseAttempt(attemptId: string, ownerId: string, ttlMs: number, agentId?: string): AttemptLease {
-		this.refresh();
-		const attempt = this.requireAttempt(attemptId);
+		const attempt = this.refreshAttempt(attemptId);
 		assertVerificationDependenciesReady(this.state, attempt);
 		const lease = this.issueLease(attempt, ownerId, ttlMs);
 		assertAttemptLeaseTransition(this.state, attemptId, lease, agentId, this.nowIso());
@@ -564,8 +552,8 @@ export class DurableTaskRuntime {
 	}
 
 	startAttempt(attemptId: string, leaseId: string, fencingToken: number): AttemptRuntimeState {
-		this.refresh();
-		assertVerificationDependenciesReady(this.state, this.requireAttempt(attemptId));
+		const attempt = this.refreshAttempt(attemptId);
+		assertVerificationDependenciesReady(this.state, attempt);
 		assertAttemptStartTransition(this.state, attemptId, attemptId, leaseId, fencingToken, this.nowIso());
 		this.commit({
 			type: "attempt.started",
@@ -578,14 +566,8 @@ export class DurableTaskRuntime {
 	}
 
 	renewAttemptLease(attemptId: string, leaseId: string, fencingToken: number, ttlMs: number): AttemptLease {
-		this.refresh();
-		const attempt = this.requireLiveLease(attemptId, leaseId, fencingToken);
-		if (attempt.status !== "leased" && attempt.status !== "running") {
-			throw new DurableTaskRuntimeError(`Attempt '${attemptId}' cannot renew from '${attempt.status}'.`);
-		}
-		if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new DurableTaskRuntimeError("Lease TTL must be positive.");
-		const renewedAtMs = this.now();
-		const expiresAtMs = renewedAtMs + Math.min(ttlMs, MAX_DATE_EPOCH_MS - renewedAtMs);
+		const attempt = this.refreshLiveLease(attemptId, leaseId, fencingToken);
+		const expiresAtMs = leaseDeadline(this.now(), ttlMs);
 		if (expiresAtMs <= Date.parse(attempt.lease!.expiresAt)) return structuredClone(attempt.lease!);
 		const expiresAt = new Date(expiresAtMs).toISOString();
 		assertAttemptLeaseRenewalTransition(
@@ -617,15 +599,7 @@ export class DurableTaskRuntime {
 		fencingToken: number,
 		model: OrchestrationModelBinding,
 	): void {
-		this.refresh();
-		this.requireLiveLease(attemptId, leaseId, fencingToken);
-		this.commit({
-			type: "attempt.model_moved",
-			aggregateId: attemptId,
-			actor: "runtime",
-			idempotencyKey: `attempt-model-moved:${leaseId}:${model.provider}/${model.modelId}`,
-			payload: toJsonObject({ attemptId, leaseId, fencingToken, model }),
-		});
+		this.recordLeaseUpdate(attemptId, leaseId, fencingToken, { model });
 	}
 
 	/**
@@ -639,16 +613,32 @@ export class DurableTaskRuntime {
 		turnOrigin: TurnOriginRecord,
 	): void {
 		if (!turnOrigin.thirdParty) throw new DurableTaskRuntimeError("Only third-party words taint an attempt.");
-		this.refresh();
-		const attempt = this.requireLiveLease(attemptId, leaseId, fencingToken);
-		if (attempt.admittedTurnOrigin || attempt.dispatch.turnOrigin?.thirdParty) return;
-		this.commit({
-			type: "attempt.third_party_admitted",
-			aggregateId: attemptId,
-			actor: "runtime",
-			idempotencyKey: `attempt-third-party-admitted:${leaseId}`,
-			payload: toJsonObject({ attemptId, leaseId, fencingToken, turnOrigin }),
-		});
+		this.recordLeaseUpdate(attemptId, leaseId, fencingToken, { turnOrigin });
+	}
+
+	private recordLeaseUpdate(
+		attemptId: string,
+		leaseId: string,
+		fencingToken: number,
+		update: { model: OrchestrationModelBinding } | { turnOrigin: TurnOriginRecord },
+	): void {
+		const attempt = this.refreshLiveLease(attemptId, leaseId, fencingToken);
+		if ("turnOrigin" in update && (attempt.admittedTurnOrigin || attempt.dispatch.turnOrigin?.thirdParty)) return;
+		// The original replay format only recorded the fence. Recheck the live deadline at append under the lock.
+		this.commit(
+			{
+				type: "model" in update ? "attempt.model_moved" : "attempt.third_party_admitted",
+				aggregateId: attemptId,
+				actor: "runtime",
+				idempotencyKey:
+					"model" in update
+						? `attempt-model-moved:${leaseId}:${update.model.provider}/${update.model.modelId}`
+						: `attempt-third-party-admitted:${leaseId}`,
+				payload: toJsonObject({ attemptId, leaseId, fencingToken, ...update }),
+			},
+			undefined,
+			(at) => assertAttemptLeaseMatches(attempt, leaseId, fencingToken, at),
+		);
 	}
 
 	checkpointAttempt(args: {
@@ -661,14 +651,10 @@ export class DurableTaskRuntime {
 		usage?: AttemptCheckpoint["usage"];
 	}): AttemptCheckpoint {
 		this.refresh();
-		const attempt = this.requireLiveLease(args.attemptId, args.leaseId, args.fencingToken);
-		if (attempt.status !== "running")
-			throw new DurableTaskRuntimeError(`Attempt '${args.attemptId}' is not running.`);
+		assertRunningAttemptLease(this.state, args.attemptId, args.leaseId, args.fencingToken, this.nowIso());
 		const summary = checkpointSummary(args.summary, "checkpoint.summary");
 		const artifactIds = dispatchIdentifierArray(args.artifactIds ?? [], "checkpoint.artifactIds");
 		const evidenceIds = dispatchIdentifierArray(args.evidenceIds ?? [], "checkpoint.evidenceIds");
-		assertIdentifierListHasCapacity(attempt.checkpointIds, MAX_ORCHESTRATION_CHECKPOINTS, "attempt checkpoint list");
-		assertRecordHasCapacity(this.state.checkpoints, MAX_ORCHESTRATION_CHECKPOINTS, "checkpoint");
 		const checkpoint: AttemptCheckpoint = {
 			checkpointId: `checkpoint-${this.createId()}`,
 			attemptId: args.attemptId,
@@ -679,7 +665,6 @@ export class DurableTaskRuntime {
 			...(args.usage ? { usage: usageFromPayload(args.usage, "checkpoint.usage") } : {}),
 			createdAt: this.nowIso(),
 		};
-		assertAttemptCheckpointTransition(this.state, args.attemptId, checkpoint, args.leaseId, this.nowIso());
 		this.commit({
 			type: "attempt.checkpointed",
 			aggregateId: args.attemptId,
@@ -691,15 +676,9 @@ export class DurableTaskRuntime {
 	}
 
 	/** Admit a usage generation before starting I/O; returns its immutable local-counter baseline. */
-	beginAttemptUsage(
-		handle: Pick<AttemptLease, "attemptId" | "leaseId" | "fencingToken">,
-		recoveryBaseline?: AttemptUsageSnapshot,
-	): AttemptUsageSnapshot {
+	beginAttemptUsage(handle: AttemptUsageHandle, recoveryBaseline?: AttemptUsageSnapshot): AttemptUsageSnapshot {
 		this.refresh();
-		const identity = usageGenerationIdentityFromValue(
-			{ leaseId: handle.leaseId, fencingToken: handle.fencingToken },
-			"usage generation",
-		);
+		const identity = usageGenerationIdentity(handle);
 		const attempt = assertRunningAttemptLease(
 			this.state,
 			handle.attemptId,
@@ -730,18 +709,14 @@ export class DurableTaskRuntime {
 	 * retry passes a single attempt, so contention fails fast instead of blocking the calling thread.
 	 */
 	recordAttemptUsage(
-		handle: Pick<AttemptLease, "attemptId" | "leaseId" | "fencingToken">,
+		handle: AttemptUsageHandle,
 		usage: AttemptUsageSnapshot,
 		lockOptions?: Readonly<AtomicFileLockOptions>,
 		options?: { final?: boolean },
 	): AttemptUsageSnapshot {
-		this.refresh(lockOptions);
-		const attempt = this.requireAttempt(handle.attemptId);
+		const attempt = this.refreshAttempt(handle.attemptId, lockOptions);
 		if (!attempt.usageAccounting) throw new DurableTaskRuntimeError("Usage generation is not registered.");
-		const identity = usageGenerationIdentityFromValue(
-			{ leaseId: handle.leaseId, fencingToken: handle.fencingToken },
-			"usage generation",
-		);
+		const identity = usageGenerationIdentity(handle);
 		const reported = usageFromPayload(usage, "usage report");
 		const event = attemptUsageRecordedEvent(attempt.usageAccounting, handle.attemptId, identity, reported, options);
 		if (event) this.commit(event, lockOptions);
@@ -750,8 +725,7 @@ export class DurableTaskRuntime {
 
 	/** Parent delivery only; this never changes execution authority or completion notifications. */
 	acknowledgeUsageReceipt(attemptId: string, receiptId: string): void {
-		this.refresh();
-		const attempt = this.requireAttempt(attemptId);
+		const attempt = this.refreshAttempt(attemptId);
 		const receipt = dispatchIdentifier(receiptId, "usage receipt identity");
 		if (!attempt.usageReceipts || !Object.hasOwn(attempt.usageReceipts, receipt)) return;
 		this.commit({
@@ -764,11 +738,8 @@ export class DurableTaskRuntime {
 	}
 
 	acknowledgeWorkerReceipts(attemptId: string, input: WorkerReceiptAcknowledgement): void {
-		this.refresh();
-		const attempt = this.requireAttempt(attemptId);
-		const acknowledgement = decodeWorkerReceiptAcknowledgement(input);
-		if (!acknowledgement) throw new DurableTaskRuntimeError("Invalid worker receipt acknowledgement.");
-		assertWorkerReceiptAcknowledgement(this.state, attempt, acknowledgement);
+		const attempt = this.refreshAttempt(attemptId);
+		const acknowledgement = workerReceiptAcknowledgementFor(this.state, attempt, input);
 		if (attempt.receiptAcknowledgement) return;
 		this.commit({
 			type: "attempt.receipts_delivered",
@@ -781,8 +752,7 @@ export class DurableTaskRuntime {
 
 	/** A host that does not own the parent transcript records the write; the parent imports it on open. */
 	recordParentWrite(attemptId: string, writeId: string, body: AttemptParentWriteBody): void {
-		this.refresh();
-		this.requireAttempt(attemptId);
+		this.refreshAttempt(attemptId);
 		this.commit({
 			type: "attempt.parent_write_recorded",
 			aggregateId: attemptId,
@@ -794,8 +764,7 @@ export class DurableTaskRuntime {
 
 	/** Parent import only, after the imported entry is physically persisted in the parent transcript. */
 	acknowledgeParentWrite(attemptId: string, writeId: string): void {
-		this.refresh();
-		const attempt = this.requireAttempt(attemptId);
+		const attempt = this.refreshAttempt(attemptId);
 		if (!attempt.parentWrites || !Object.hasOwn(attempt.parentWrites, writeId)) return;
 		this.commit({
 			type: "attempt.parent_write_imported",
@@ -821,14 +790,14 @@ export class DurableTaskRuntime {
 
 	finishVerification(args: VerificationTransitionInput): TaskRuntimeState {
 		this.refresh();
-		const { subjectAttempt } = assertVerificationTransition(this.state, args.taskId, args);
-		if (subjectAttempt.verification) return structuredClone(this.state.tasks[args.taskId]!);
+		const { subject, settled, reasonCode } = assertVerificationTransition(this.state, args.taskId, args);
+		if (settled) return structuredClone(subject);
 		this.commit({
 			type: "task.verification_finished",
 			aggregateId: args.taskId,
 			actor: "runtime",
 			idempotencyKey: `task-verification-finished:${args.taskId}:${args.verifierAttemptId}`,
-			payload: toJsonObject({ ...args, reasonCode: dispatchIdentifier(args.reasonCode.trim(), "reasonCode") }),
+			payload: toJsonObject({ ...args, reasonCode }),
 		});
 		return structuredClone(this.state.tasks[args.taskId]!);
 	}
@@ -847,8 +816,7 @@ export class DurableTaskRuntime {
 		}) => Outcome | undefined,
 	): Outcome | undefined {
 		this.refresh();
-		const task = this.state.tasks[taskId];
-		if (!task) throw new DurableTaskRuntimeError(`Unknown task '${taskId}'.`);
+		const task = requireTask(this.state, taskId);
 		const generation = (task.outcome?.generation ?? 0) + 1;
 		const outcome = build({
 			snapshot: this.state,
@@ -861,7 +829,7 @@ export class DurableTaskRuntime {
 			type: "task.outcome_recorded",
 			aggregateId: taskId,
 			actor: "runtime",
-			idempotencyKey: `task-outcome-recorded:${generation}:${createHash("sha256").update(taskId).digest("hex")}`,
+			idempotencyKey: `task-outcome-recorded:${generation}:${sha256Hex(taskId)}`,
 			payload: toJsonObject({ outcome }),
 		});
 		return outcome;
@@ -873,7 +841,7 @@ export class DurableTaskRuntime {
 	 */
 	recordEscalationScheduled(sourceTaskId: string, record: TaskEscalationRecord): TaskRuntimeState {
 		this.refresh();
-		if (!this.state.tasks[sourceTaskId]) throw new DurableTaskRuntimeError(`Unknown task '${sourceTaskId}'.`);
+		requireTask(this.state, sourceTaskId);
 		this.commit({
 			type: "task.escalation_scheduled",
 			aggregateId: sourceTaskId,
@@ -891,7 +859,7 @@ export class DurableTaskRuntime {
 
 	/** Binds a step's spec version to the task that runs it; one release per spec version. */
 	releasePlanNode(payload: PlanNodeReleasedPayload): void {
-		const key = `plan:${payload.planId}:${payload.nodeId}:v${payload.version}`;
+		const key = planReleaseKey(payload.planId, payload.nodeId, payload.version);
 		this.commitPlanEvent("plan.node_released", payload.planId, key, payload);
 	}
 
@@ -905,15 +873,22 @@ export class DurableTaskRuntime {
 
 	/** Settles a join; its sequence number is the join's next settlement under the step's spec version. */
 	settlePlanJoin(payload: PlanJoinSettledPayload): void {
-		this.refresh();
-		const n = (this.state.plans[payload.planId]?.nodes[payload.nodeId]?.join?.n ?? 0) + 1;
-		this.commitStepEvent("plan.join_settled", payload, `join:${n}`);
+		this.commitStepEvent("plan.join_settled", payload, "join");
 	}
 
-	/** Commits a step's settlement, hold or join under its spec version (`planStepEventKey`). */
+	/** Bind the step version and join number to the same projection whose ordinal fences the append. */
 	private commitStepEvent(type: PlanEventType, payload: { planId: string; nodeId: string }, event: string): void {
-		this.refresh();
-		this.commitPlanEvent(type, payload.planId, planStepEventKey(this.state.plans, payload, event), payload);
+		const { planId, nodeId } = payload;
+		this.commitPlanEvent(
+			type,
+			planId,
+			() => {
+				const node = this.state.plans[planId]?.nodes[nodeId];
+				const suffix = event === "join" ? `join:${nextPlanJoinNumber(node)}` : event;
+				return `${planReleaseKey(planId, nodeId, node?.since ?? 0)}:${suffix}`;
+			},
+			payload,
+		);
 	}
 
 	closePlan(payload: PlanClosedPayload): void {
@@ -926,9 +901,8 @@ export class DurableTaskRuntime {
 	 */
 	cancelTask(taskId: string, reasonCode: string): boolean {
 		this.refresh();
-		const task = this.state.tasks[taskId];
-		if (!task) throw new DurableTaskRuntimeError(`Unknown task '${taskId}'.`);
-		if (["completed", "failed", "cancelled"].includes(task.task.status)) return false;
+		const task = requireTask(this.state, taskId);
+		if (terminalTaskStatus(task.task.status)) return false;
 		this.commit({
 			type: "task.cancelled",
 			aggregateId: taskId,
@@ -939,8 +913,9 @@ export class DurableTaskRuntime {
 		return true;
 	}
 
-	private commitPlanEvent(type: PlanEventType, planId: string, idempotencyKey: string, payload: object): void {
+	private commitPlanEvent(type: PlanEventType, planId: string, key: string | (() => string), payload: object): void {
 		this.refresh();
+		const idempotencyKey = typeof key === "string" ? key : key();
 		this.commit({ type, aggregateId: planId, actor: "runtime", idempotencyKey, payload: toJsonObject(payload) });
 	}
 
@@ -978,11 +953,10 @@ export class DurableTaskRuntime {
 		guard?: AttemptCancellationGuard,
 		reasonDetail?: string,
 	): AttemptRuntimeState {
-		this.refresh();
-		const attempt = this.requireAttempt(attemptId);
+		const attempt = this.refreshAttempt(attemptId);
 		assertCancellationGuard(attempt, this.state.lastOrdinal, guard);
 		if (terminalAttemptStatus(attempt.status)) return structuredClone(attempt);
-		if (!reasonCode.trim()) throw new DurableTaskRuntimeError("Cancellation reason is required.");
+		const reason = dispatchIdentifier(reasonCode.trim(), "Cancellation reason");
 		const detail = reasonDetail ? boundedRedactedDiagnosticText(reasonDetail) : undefined;
 		this.commit({
 			type: "attempt.cancelled",
@@ -991,14 +965,14 @@ export class DurableTaskRuntime {
 			idempotencyKey: `attempt-cancelled:${attemptId}`,
 			payload: toJsonObject({
 				attemptId,
-				reasonCode: dispatchIdentifier(reasonCode.trim(), "reasonCode"),
+				reasonCode: reason,
 				...(detail ? { reasonDetail: detail } : {}),
 			}),
 		});
 		harnessLog.info("workers", "a worker attempt was cancelled", {
 			taskId: attempt.taskId,
 			attemptId,
-			reasonCode: reasonCode.trim(),
+			reasonCode: reason,
 		});
 		return structuredClone(this.state.attempts[attemptId]!);
 	}
@@ -1015,18 +989,14 @@ export class DurableTaskRuntime {
 		reasonCode: string;
 		retry?: AttemptRetryState;
 	}): AttemptRuntimeState {
-		this.refresh();
-		const attempt = this.requireAttempt(args.attemptId);
-		if (!attempt.agentId || !attempt.lease || !["leased", "running"].includes(attempt.status)) {
+		const attempt = this.refreshAttempt(args.attemptId);
+		if (!attempt.agentId || !attempt.lease || !isLeasedOrRunningAttemptStatus(attempt.status))
 			throw new DurableTaskRuntimeError(`Attempt '${args.attemptId}' is not a live agent-bound attempt.`);
-		}
 		if (attempt.lease.ownerId !== args.ownerId) {
 			throw new DurableTaskRuntimeError(`Attempt '${args.attemptId}' is not owned by '${args.ownerId}'.`);
 		}
-		if (attempt.lease.leaseId !== args.leaseId || attempt.lease.fencingToken !== args.fencingToken) {
-			throw new DurableTaskRuntimeError(`Attempt '${args.attemptId}' lease or fencing token is stale.`);
-		}
-		if (!args.reasonCode.trim()) throw new DurableTaskRuntimeError("Suspension reason is required.");
+		requireAttemptFence(attempt, args.leaseId, args.fencingToken);
+		const reason = dispatchIdentifier(args.reasonCode.trim(), "Suspension reason");
 		const retry = args.retry ? nextRetryStateFromValue(args.retry, attempt.retry, args.attemptId) : undefined;
 		if (retry && Date.parse(retry.notBefore) <= this.now()) {
 			throw new DurableTaskRuntimeError("Retry not-before deadline must be in the future.");
@@ -1040,27 +1010,26 @@ export class DurableTaskRuntime {
 				attemptId: args.attemptId,
 				leaseId: args.leaseId,
 				fencingToken: args.fencingToken,
-				reasonCode: dispatchIdentifier(args.reasonCode.trim(), "reasonCode"),
+				reasonCode: reason,
 				...(retry ? { retry } : {}),
 			}),
 		});
 		return structuredClone(this.state.attempts[args.attemptId]!);
 	}
 
-	failTask(taskId: string, reasonCode: string): TaskContract {
+	failTask(taskId: string, reason: string): TaskContract {
 		this.refresh();
-		const task = this.state.tasks[taskId];
-		if (!task) throw new DurableTaskRuntimeError(`Unknown task '${taskId}'.`);
-		if (["completed", "failed", "cancelled"].includes(task.task.status)) return structuredClone(task.task);
-		assertTaskFailureTransition(this.state, taskId, taskId, reasonCode);
+		const task = requireTask(this.state, taskId);
+		if (terminalTaskStatus(task.task.status)) return structuredClone(task.task);
+		const { reasonCode } = assertTaskFailureTransition(this.state, taskId, taskId, reason);
 		this.commit({
 			type: "task.failed",
 			aggregateId: taskId,
 			actor: "runtime",
-			idempotencyKey: `task-failed:${taskId}:${reasonCode.trim()}`,
-			payload: toJsonObject({ taskId, reasonCode: dispatchIdentifier(reasonCode.trim(), "reasonCode") }),
+			idempotencyKey: `task-failed:${taskId}:${reasonCode}`,
+			payload: toJsonObject({ taskId, reasonCode }),
 		});
-		harnessLog.warn("workers", "an orchestration task failed", { taskId, reasonCode: reasonCode.trim() });
+		harnessLog.warn("workers", "an orchestration task failed", { taskId, reasonCode });
 		return structuredClone(this.state.tasks[taskId]!.task);
 	}
 
@@ -1080,7 +1049,7 @@ export class DurableTaskRuntime {
 		const recovered: string[] = [];
 		for (const attempt of Object.values(this.state.attempts)) {
 			if (
-				(attempt.status !== "leased" && attempt.status !== "running") ||
+				!isLeasedOrRunningAttemptStatus(attempt.status) ||
 				attempt.agentId ||
 				!shouldRecover(attempt) ||
 				(attempt.lease && Date.parse(attempt.lease.expiresAt) > now && !isOwnerGone(attempt.lease.ownerId))
@@ -1109,17 +1078,8 @@ export class DurableTaskRuntime {
 
 	requestAgentResume(agentId: string, attemptId: string): AgentBindingContract {
 		this.refresh();
-		const agent = this.state.agents[agentId];
-		if (!agent) throw new DurableTaskRuntimeError(`Unknown agent '${agentId}'.`);
-		assertAgentNotRetired(agent, "request resume");
-		const attempt = this.requireAttempt(attemptId);
-		if (attempt.status !== "suspended" || attempt.agentId !== agentId || agent.activeAttemptId !== attemptId) {
-			throw new DurableTaskRuntimeError(`Agent '${agentId}' cannot resume suspended attempt '${attemptId}'.`);
-		}
-		this.assertRetryBackoffElapsed(attempt);
-		this.requireActiveObjectiveForAttempt(attempt);
+		const agent = agentForResumeRequest(this.state, agentId, attemptId, this.now);
 		if (agent.status === "resuming") return structuredClone(agent);
-		if (agent.status !== "suspended") throw new DurableTaskRuntimeError(`Agent '${agentId}' is not suspended.`);
 		this.commit({
 			type: "agent.resume_requested",
 			aggregateId: agentId,
@@ -1132,22 +1092,15 @@ export class DurableTaskRuntime {
 
 	/** Read-only guard used before changing agent state; resumeAttempt repeats it authoritatively. */
 	assertAttemptReadyForResume(attemptId: string): void {
-		this.refresh();
-		const attempt = this.requireAttempt(attemptId);
+		const attempt = this.refreshAttempt(attemptId);
 		assertVerificationDependenciesReady(this.state, attempt);
-		this.assertRetryBackoffElapsed(attempt);
+		assertRetryBackoffElapsedAt(attempt, this.now());
 	}
 
 	resumeAttempt(attemptId: string, agentId: string, ttlMs: number, ownerId = agentId): AttemptLease {
 		this.refresh();
-		const attempt = this.requireAttempt(attemptId);
-		const agent = this.state.agents[agentId];
-		if (attempt.status !== "suspended" || attempt.agentId !== agentId) {
-			throw new DurableTaskRuntimeError(`Attempt '${attemptId}' is not suspended for agent '${agentId}'.`);
-		}
-		if (agent?.status !== "resuming") throw new DurableTaskRuntimeError(`Agent '${agentId}' is not resuming.`);
-		this.assertRetryBackoffElapsed(attempt);
-		this.requireActiveObjectiveForAttempt(attempt);
+		const { attempt } = resumingAttempt(this.state, attemptId, agentId);
+		assertResumeEligibility(this.state, attempt, this.now());
 		assertVerificationDependenciesReady(this.state, attempt);
 		const lease = this.issueLease(attempt, ownerId, ttlMs);
 		this.commit({
@@ -1179,12 +1132,6 @@ export class DurableTaskRuntime {
 	}
 
 	completeObjectiveFromOwner(objectiveId: string, acceptanceOverride: boolean): void {
-		this.refresh();
-		const objective = this.requireObjective(objectiveId);
-		if (objective.objective.status === "completed") return;
-		if (objective.objective.status === "cancelled") {
-			throw new DurableTaskRuntimeError(`Objective '${objectiveId}' is terminal.`);
-		}
 		this.transitionObjective(objectiveId, "objective.completed", "completed", {
 			completionPolicy: acceptanceOverride ? "owner_override" : "owner_evidence",
 		});
@@ -1200,18 +1147,11 @@ export class DurableTaskRuntime {
 			}
 			return structuredClone(existing);
 		}
-		assertApprovalRequestTransition(
-			this.state,
-			normalized.attemptId ?? normalized.taskId ?? normalized.objectiveId,
-			normalized,
-		);
-		assertRecordHasCapacity(this.state.approvals, MAX_ORCHESTRATION_APPROVALS, "approval");
-		assertNotificationCapacity(this.state);
 		this.commit({
 			type: "approval.requested",
-			aggregateId: normalized.attemptId ?? normalized.taskId ?? normalized.objectiveId,
+			aggregateId: approvalTargetId(normalized),
 			actor: "policy",
-			idempotencyKey: `approval-requested:${normalized.approvalId}`,
+			idempotencyKey: approvalNotificationId(normalized.approvalId),
 			payload: toJsonObject({ approval: normalized }),
 		});
 		return structuredClone(this.state.approvals[normalized.approvalId]!);
@@ -1225,25 +1165,19 @@ export class DurableTaskRuntime {
 			if (approval.status === outcome) return structuredClone(approval);
 			throw new DurableTaskRuntimeError(`Approval '${approvalId}' was already ${approval.status}.`);
 		}
-		if (outcome !== "approved" && outcome !== "rejected") {
-			throw new DurableTaskRuntimeError(`Unknown approval outcome '${String(outcome)}'.`);
-		}
-		if (!reasonCode.trim()) throw new DurableTaskRuntimeError("Approval resolution reason is required.");
+		assertApprovalOutcome(outcome);
+		const reason = reasonCode.trim();
+		if (!reason) throw new DurableTaskRuntimeError("Approval resolution reason is required.");
 		const resolution: ApprovalResolutionContract = {
 			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
 			approvalId,
 			outcome,
-			reasonCode: reasonCode.trim(),
+			reasonCode: reason,
 			resolvedAt: this.nowIso(),
 		};
-		assertApprovalResolutionTransition(
-			this.state,
-			approval.request.attemptId ?? approval.request.taskId ?? approval.request.objectiveId,
-			resolution,
-		);
 		this.commit({
 			type: "approval.resolved",
-			aggregateId: approval.request.attemptId ?? approval.request.taskId ?? approval.request.objectiveId,
+			aggregateId: approvalTargetId(approval.request),
 			actor: "human",
 			idempotencyKey: `approval-resolved:${approvalId}`,
 			payload: toJsonObject({ resolution }),
@@ -1271,7 +1205,6 @@ export class DurableTaskRuntime {
 			}
 			return structuredClone(existing);
 		}
-		assertNotificationCapacity(this.state);
 		this.commit({
 			type: "notification.enqueued",
 			aggregateId: args.objectiveId,
@@ -1297,17 +1230,16 @@ export class DurableTaskRuntime {
 		return structuredClone(this.state.notifications[notificationId]!);
 	}
 
-	private buildTask(input: CreateTaskInput): { task: TaskContract; objectiveState: ObjectiveRuntimeState } {
+	private buildTask(input: CreateTaskInput): TaskContract {
 		if (input.verificationOfTaskId && !input.verificationOfAttemptId) {
 			throw new DurableTaskRuntimeError("A new verifier requires an exact subject attempt.");
 		}
 		const riskBudget = parseInputRiskBudget(input.riskBudget, "task.riskBudget");
-		const objectiveState = this.state.objectives[input.objectiveId];
-		if (!objectiveState) throw new DurableTaskRuntimeError(`Unknown objective '${input.objectiveId}'.`);
+		const objectiveState = requireObjective(this.state, input.objectiveId);
 		if (objectiveState.objective.status !== "active") {
 			throw new DurableTaskRuntimeError(`Objective '${input.objectiveId}' is not active.`);
 		}
-		const dependsOn = validateTaskDependencyIds(this.state.tasks, input.objectiveId, input.dependsOn);
+		const dependsOn = input.dependsOn ?? [];
 		const acceptanceCriterionIds = [...new Set(input.acceptanceCriterionIds ?? [])];
 		const now = this.nowIso();
 		const task = taskFromValue(
@@ -1330,30 +1262,8 @@ export class DurableTaskRuntime {
 			},
 			"task",
 		);
-		if (this.state.tasks[task.taskId]) throw new DurableTaskRuntimeError(`Task '${task.taskId}' already exists.`);
-		validateTaskContractForState(this.state, task, `Task '${task.taskId}'`);
-		return { task, objectiveState };
-	}
-
-	private storedDispatchForTask(task: TaskRuntimeState, dispatch: OrchestrationDispatchRequest) {
-		const stored = dispatchForStorage(dispatch);
-		const normalizedDispatch = dispatchFromValue(stored, "dispatch");
-		assertObjectiveRouteOwner(normalizedDispatch.objectiveRouteOrigin, this.store.sessionId, task.task.objectiveId);
-		if (normalizedDispatch.taskId !== task.task.taskId) {
-			throw new DurableTaskRuntimeError("Dispatch taskId does not match the queued task.");
-		}
-		if (
-			normalizedDispatch.executionContract &&
-			(normalizedDispatch.executionContract.worker.profile.profileId !== normalizedDispatch.profileId ||
-				normalizedDispatch.executionContract.worker.profile.role !== task.task.role)
-		) {
-			throw new DurableTaskRuntimeError("Execution contract does not match the dispatch profile and task role.");
-		}
-		return { ...normalizedDispatch, instructions: stored.instructions };
-	}
-
-	private assertTaskAttemptBudget(task: TaskRuntimeState, objective: ObjectiveContract): void {
-		assertTaskAttemptBudgetForState(task, objective);
+		validateTaskContractForState(this.state, task);
+		return task;
 	}
 
 	private transitionObjective(
@@ -1364,7 +1274,7 @@ export class DurableTaskRuntime {
 		actor: OrchestrationActorKind = "human",
 	): void {
 		this.refresh();
-		const objective = this.requireObjective(objectiveId);
+		const objective = requireObjective(this.state, objectiveId);
 		if (target === "completed" && payload.completionPolicy === "task_evidence") {
 			const pending = objective.taskIds.filter((taskId) => taskAwaitsVerification(this.state, taskId));
 			if (pending.length > 0) {
@@ -1391,39 +1301,14 @@ export class DurableTaskRuntime {
 		});
 	}
 
-	private requireObjective(objectiveId: string): ObjectiveRuntimeState {
-		const objective = this.state.objectives[objectiveId];
-		if (!objective) throw new DurableTaskRuntimeError(`Unknown objective '${objectiveId}'.`);
-		return objective;
-	}
-
-	private requireDispatchableTask(taskId: string): TaskRuntimeState {
-		const task = this.state.tasks[taskId];
-		if (!task) throw new DurableTaskRuntimeError(`Unknown task '${taskId}'.`);
-		const objective = this.requireObjective(task.task.objectiveId);
-		if (objective.objective.status !== "active") {
-			throw new DurableTaskRuntimeError(`Objective '${objective.objective.objectiveId}' is not active.`);
-		}
-		if (!["pending", "ready", "blocked", "failed"].includes(task.task.status)) {
-			throw new DurableTaskRuntimeError(`Task '${taskId}' is not dispatchable from '${task.task.status}'.`);
-		}
-		const active = activeTaskAttempt(this.state, task);
-		if (active) {
-			throw new DurableTaskRuntimeError(`Task '${taskId}' already owns active attempt '${active.attemptId}'.`);
-		}
-		return task;
-	}
-
-	private requireAttempt(attemptId: string): AttemptRuntimeState {
-		const attempt = this.state.attempts[attemptId];
-		if (!attempt) throw new DurableTaskRuntimeError(`Unknown attempt '${attemptId}'.`);
-		return attempt;
+	private refreshAttempt(attemptId: string, lockOptions?: Readonly<AtomicFileLockOptions>): AttemptRuntimeState {
+		this.refresh(lockOptions);
+		return requireAttempt(this.state, attemptId);
 	}
 
 	private issueLease(attempt: AttemptRuntimeState, ownerId: string, ttlMs: number): AttemptLease {
-		if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new DurableTaskRuntimeError("Lease TTL must be positive.");
 		const issuedAtMs = this.now();
-		const expiresAtMs = issuedAtMs + Math.min(ttlMs, MAX_DATE_EPOCH_MS - issuedAtMs);
+		const expiresAtMs = leaseDeadline(issuedAtMs, ttlMs);
 		return {
 			leaseId: `lease-${this.createId()}`,
 			attemptId: attempt.attemptId,
@@ -1434,22 +1319,11 @@ export class DurableTaskRuntime {
 		};
 	}
 
-	private requireActiveObjectiveForAttempt(attempt: AttemptRuntimeState): void {
-		requireActiveObjectiveForAttemptInProjection(this.state, attempt);
-	}
-
-	private assertRetryBackoffElapsed(attempt: AttemptRuntimeState): void {
-		assertRetryBackoffElapsedAt(attempt, this.now());
-	}
-
-	private requireLiveLease(attemptId: string, leaseId: string, fencingToken: number): AttemptRuntimeState {
-		const attempt = this.requireAttempt(attemptId);
-		if (!attempt.lease || attempt.lease.leaseId !== leaseId || attempt.lease.fencingToken !== fencingToken) {
-			throw new DurableTaskRuntimeError(`Attempt '${attemptId}' lease or fencing token is stale.`);
-		}
-		if (Date.parse(attempt.lease.expiresAt) <= this.now()) {
-			throw new DurableTaskRuntimeError(`Attempt '${attemptId}' lease expired.`);
-		}
+	private refreshLiveLease(attemptId: string, leaseId: string, fencingToken: number): AttemptRuntimeState {
+		const attempt = this.refreshAttempt(attemptId);
+		assertAttemptLeaseMatches(attempt, leaseId, fencingToken, this.now());
+		if (!isLeasedOrRunningAttemptStatus(attempt.status))
+			throw new DurableTaskRuntimeError(`Attempt '${attemptId}' has no live lease in '${attempt.status}'.`);
 		return attempt;
 	}
 
@@ -1478,7 +1352,7 @@ export class DurableTaskRuntime {
 	private commit(
 		input: AppendOrchestrationEventInput,
 		lockOptions?: Readonly<AtomicFileLockOptions>,
-		assertAdmission?: () => void,
+		assertAdmission?: (occurredAt: string) => void,
 	): void {
 		this.compactCurrentProjection(lockOptions);
 		let admittedProjection: TaskRuntimeProjection | undefined;
@@ -1486,8 +1360,8 @@ export class DurableTaskRuntime {
 			expectedLastOrdinal: this.state.lastOrdinal,
 			validateBeforeCommit: (candidate) => {
 				if (candidate.ordinal > this.state.lastOrdinal) {
-					assertAdmission?.();
-					admittedProjection = reduceOrchestrationEvent(this.state, candidate);
+					assertAdmission?.(candidate.occurredAt);
+					admittedProjection = applyOrchestrationEvent(this.state, candidate, "admission");
 				}
 			},
 			...(lockOptions ? { lockOptions } : {}),
@@ -1524,7 +1398,7 @@ export class DurableTaskRuntime {
 						transaction.append(input, {
 							expectedLastOrdinal: this.state.lastOrdinal,
 							validateBeforeCommit: (candidate) => {
-								next = reduceOrchestrationEvent(this.state, candidate);
+								next = applyOrchestrationEvent(this.state, candidate, "admission");
 							},
 						});
 						if (next) this.state = deepFreeze(next);

@@ -72,16 +72,14 @@ export function observeSessionTurns(
 			else end();
 		}
 	});
-	const { foreground, subscribePendingContinuation } = session.nativeActivity;
+	const { foreground, subscribeActivity } = session.nativeActivity;
 	const settle = () => {
 		if (held && !foreground.isBusy && !handoff.state().scheduled) end();
 	};
-	const unsubscribeHandoff = subscribePendingContinuation(settle);
-	const unsubscribeForeground = foreground.subscribeActivity(settle);
+	const unsubscribeActivity = subscribeActivity(settle);
 	return () => {
 		unsubscribeEvents();
-		unsubscribeHandoff();
-		unsubscribeForeground();
+		unsubscribeActivity();
 	};
 }
 

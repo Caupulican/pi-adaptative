@@ -1,11 +1,14 @@
-import { createHash } from "crypto";
 import { readFileSync, statSync } from "fs";
-import { basename, dirname, join, relative, resolve, sep } from "path";
+import { Minimatch } from "minimatch";
+import { basename, dirname, join, relative, resolve } from "path";
 import { getAgentDir } from "../../config.ts";
+import { toPosixPath } from "../../kernel/utils/paths.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import { stripBom } from "../../utils/text.ts";
 import { directoryProfilesDir } from "../agent-paths.ts";
+import { readCommonGitDir } from "../autonomy/path-scope.ts";
 import type {
 	HmoeIndependence,
 	HmoePreference,
@@ -23,9 +26,8 @@ import {
 import { parseHttpIdleTimeoutMs } from "../http-dispatcher.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../orchestration/contracts.ts";
 import { normalizeResourceProfileFilter } from "../resource-profile-blocks.ts";
-import { isValidThinkingLevel as isThinkingLevel } from "../thinking-level.ts";
-import { matchesCompiledPattern } from "../util/minimatch-cache.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isValidThinkingLevel as isThinkingLevel, normalizeProfileThinking } from "../thinking-level.ts";
+import { isNonNullObject, isPlainRecord, isRecordObject } from "../util/value-guards.ts";
 import type {
 	BedrockScopeSettings,
 	DirectoryResourceProfileInfo,
@@ -48,7 +50,7 @@ import type {
 	WorkerThinkingPolicy,
 	WorktreeSyncPolicySetting,
 } from "./settings-schema.ts";
-import { WORKBENCH_GRAPH_VIEWS } from "./settings-schema.ts";
+import { RESOURCE_PROFILE_KINDS, WORKBENCH_GRAPH_VIEWS } from "./settings-schema.ts";
 import { mergeWorkerOutcomeSettings, normalizeWorkerOutcomeSettings } from "./worker-outcome-settings.ts";
 
 /** Single owner of the non-finite check: NaN, ±Infinity, and non-number input are "no usable number". Callers choose the fallback. */
@@ -56,71 +58,10 @@ export function finiteNumberOrUndefined(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-export const MEMORY_RETRIEVAL_MAX_RESULTS_MIN = 1;
-
-export const MEMORY_RETRIEVAL_MAX_RESULTS_MAX = 20;
-
-export const MEMORY_RETRIEVAL_MAX_RESULTS_DEFAULT = 5;
-
-/** Policy: non-finite -> default; finite out-of-range -> clamped to [min, max]; fractions truncated. */
-export function clampMemoryRetrievalMaxResults(value: unknown): number {
+/** Missing or non-finite values stay unset. Each setting supplies its own default. */
+export function clampIntegerSetting(value: unknown, min: number, max: number): number | undefined {
 	const finite = finiteNumberOrUndefined(value);
-	if (finite === undefined) return MEMORY_RETRIEVAL_MAX_RESULTS_DEFAULT;
-	return Math.min(MEMORY_RETRIEVAL_MAX_RESULTS_MAX, Math.max(MEMORY_RETRIEVAL_MAX_RESULTS_MIN, Math.trunc(finite)));
-}
-
-export const MEMORY_HISTORY_MAX_CONCURRENT_SUMMARIES_MIN = 1;
-
-export const MEMORY_HISTORY_MAX_CONCURRENT_SUMMARIES_MAX = 4;
-
-export const MEMORY_HISTORY_MAX_CONCURRENT_SUMMARIES_DEFAULT = 2;
-
-/** Policy: non-finite -> default; finite out-of-range -> clamped to [min, max]; fractions truncated. */
-export function clampMemoryHistoryMaxConcurrentSummaries(value: unknown): number {
-	const finite = finiteNumberOrUndefined(value);
-	if (finite === undefined) return MEMORY_HISTORY_MAX_CONCURRENT_SUMMARIES_DEFAULT;
-	return Math.min(
-		MEMORY_HISTORY_MAX_CONCURRENT_SUMMARIES_MAX,
-		Math.max(MEMORY_HISTORY_MAX_CONCURRENT_SUMMARIES_MIN, Math.trunc(finite)),
-	);
-}
-
-export const MEMORY_HISTORY_FRONTIER_MAX_BYTES_MIN = 1024;
-
-export const MEMORY_HISTORY_FRONTIER_MAX_BYTES_MAX = 16384;
-
-export const MEMORY_HISTORY_FRONTIER_MAX_BYTES_DEFAULT = 4096;
-
-/** Policy: non-finite -> default; finite out-of-range -> clamped to [min, max]; fractions truncated. */
-export function clampMemoryHistoryFrontierMaxBytes(value: unknown): number {
-	const finite = finiteNumberOrUndefined(value);
-	if (finite === undefined) return MEMORY_HISTORY_FRONTIER_MAX_BYTES_DEFAULT;
-	return Math.min(
-		MEMORY_HISTORY_FRONTIER_MAX_BYTES_MAX,
-		Math.max(MEMORY_HISTORY_FRONTIER_MAX_BYTES_MIN, Math.trunc(finite)),
-	);
-}
-
-export const MEMORY_HISTORY_RETENTION_DAYS_MIN = 1;
-
-export const MEMORY_HISTORY_RETENTION_DAYS_MAX = 3650;
-
-/** Unset (undefined) means no time-based revocation; a non-finite or non-number value is treated as unset. Policy: finite out-of-range -> clamped to [min, max]. */
-export function clampMemoryHistoryRetentionDays(value: unknown): number | undefined {
-	const finite = finiteNumberOrUndefined(value);
-	if (finite === undefined) return undefined;
-	return Math.min(MEMORY_HISTORY_RETENTION_DAYS_MAX, Math.max(MEMORY_HISTORY_RETENTION_DAYS_MIN, Math.trunc(finite)));
-}
-
-export const ORCHESTRATION_RETENTION_DAYS_DEFAULT = 14;
-
-export const ORCHESTRATION_RETENTION_DAYS_MAX = 3650;
-
-/** Unset or a non-finite, non-number value reads as the default; a finite value is truncated, then clamped to [0, max]. */
-export function clampOrchestrationRetentionDays(value: unknown): number {
-	const finite = finiteNumberOrUndefined(value);
-	if (finite === undefined) return ORCHESTRATION_RETENTION_DAYS_DEFAULT;
-	return Math.min(ORCHESTRATION_RETENTION_DAYS_MAX, Math.max(0, Math.trunc(finite)));
+	return finite === undefined ? undefined : Math.min(max, Math.max(min, Math.trunc(finite)));
 }
 
 export const DEFAULT_AUTONOMY_MAX_STALL_TURNS = DEFAULT_GOAL_CONTINUE_MAX_STALL_TURNS;
@@ -194,8 +135,7 @@ export function isHmoePreference(value: unknown): value is HmoePreference {
 }
 
 export function normalizeHmoeWeights(value: unknown): HmoeWeights | undefined {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-	const input = value as Record<string, unknown>;
+	if (!isRecordObject(value)) return undefined;
 	const result: HmoeWeights = {};
 	const keys: (keyof HmoeWeights)[] = [
 		"ability",
@@ -214,7 +154,7 @@ export function normalizeHmoeWeights(value: unknown): HmoeWeights | undefined {
 		"privacy",
 	];
 	for (const key of keys) {
-		const val = input[key];
+		const val = value[key];
 		if (typeof val === "number" && !Number.isNaN(val)) {
 			result[key] = Math.max(0, Math.min(1, val));
 		}
@@ -434,7 +374,7 @@ export const MAX_BEDROCK_MODEL_ID_CHARS = 512;
 export function normalizeBedrockScopeSettings(
 	value: BedrockScopeSettings | undefined,
 ): BedrockScopeSettings | undefined {
-	if (!value || typeof value !== "object") return undefined;
+	if (!isNonNullObject(value)) return undefined;
 	const region = typeof value.region === "string" ? value.region.trim().toLowerCase() : "";
 	if (!/^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/.test(region)) return undefined;
 
@@ -472,6 +412,12 @@ export function normalizeBedrockScopeSettings(
 		verifiedAt,
 		verification: value.verification,
 	};
+}
+
+export const DEFAULT_IMAGE_WIDTH_CELLS = 60;
+
+export function clampImageWidthCells(width: number): number {
+	return Math.max(1, Math.floor(width));
 }
 
 /** The Decision graph's share of the conversation zone: the default and the bounds every writer clamps to. */
@@ -516,27 +462,13 @@ export function deepMergeSettings(base: Settings, overrides: Settings): Settings
 			continue;
 		}
 
-		// For nested objects, merge recursively
-		if (
-			typeof overrideValue === "object" &&
-			overrideValue !== null &&
-			!Array.isArray(overrideValue) &&
-			typeof baseValue === "object" &&
-			baseValue !== null &&
-			!Array.isArray(baseValue)
-		) {
-			(result as Record<string, unknown>)[key] = deepMergeSettings(baseValue as Settings, overrideValue as Settings);
-		} else {
-			// For primitives and arrays, override value wins
-			(result as Record<string, unknown>)[key] = overrideValue;
-		}
+		(result as Record<string, unknown>)[key] =
+			isRecordObject(overrideValue) && isRecordObject(baseValue)
+				? deepMergeSettings(baseValue as Settings, overrideValue as Settings)
+				: overrideValue;
 	}
 
 	return result;
-}
-
-export function toPosixPath(p: string): string {
-	return p.split(sep).join("/");
 }
 
 /**
@@ -550,8 +482,8 @@ function mainCheckoutOfLinkedWorktree(root: string): string | undefined {
 		const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(join(root, ".git"), "utf8"))?.[1];
 		if (!pointer) return undefined;
 		const gitDir = resolve(root, pointer);
-		const common = resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim());
-		return basename(common) === ".git" ? dirname(common) : undefined;
+		const common = readCommonGitDir(gitDir);
+		return common && basename(common) === ".git" ? dirname(common) : undefined;
 	} catch {
 		return undefined;
 	}
@@ -577,7 +509,7 @@ export function getDirectoryResourceProfileInfo(
 	agentDir: string = getAgentDir(),
 ): DirectoryResourceProfileInfo {
 	const root = findDirectoryProfileRoot(cwd);
-	const hash = createHash("sha256").update(root).digest("hex").slice(0, 16);
+	const hash = sha256Hex(root).slice(0, 16);
 	return {
 		root,
 		hash,
@@ -585,28 +517,47 @@ export function getDirectoryResourceProfileInfo(
 	};
 }
 
-export function getResourceProfileMatchCandidates(resourcePath: string, baseDir: string): readonly string[] {
+function getResourceProfileMatchCandidates(resourcePath: string, baseDir: string): readonly string[] {
 	const resolvedBase = baseDir ? resolvePath(baseDir) : "";
-	const rel = resolvedBase ? toPosixPath(relative(resolvedBase, resourcePath)) : toPosixPath(resourcePath);
-	const name = basename(resourcePath);
-	const filePathPosix = toPosixPath(resourcePath);
 	const parentDir = dirname(resourcePath);
-	const parentRel = resolvedBase ? toPosixPath(relative(resolvedBase, parentDir)) : toPosixPath(parentDir);
-	const parentName = basename(parentDir);
-	const parentDirPosix = toPosixPath(parentDir);
-	return [rel, name, filePathPosix, parentRel, parentName, parentDirPosix];
+	const file = toPosixPath(resourcePath);
+	const parent = toPosixPath(parentDir);
+	const rel = resolvedBase ? toPosixPath(relative(resolvedBase, resourcePath)) : file;
+	const parentRel = resolvedBase ? toPosixPath(relative(resolvedBase, parentDir)) : parent;
+	return [rel, basename(resourcePath), file, parentRel, basename(parentDir), parent];
 }
+
+// Cache default-option globs across files and reloads, never one entry per candidate.
+const resourceGlobs = new Map<string, Minimatch>();
 
 export function matchesResourceProfilePattern(resourcePath: string, patterns: string[], baseDir = ""): boolean {
 	if (patterns.length === 0) return false;
 	const candidates = getResourceProfileMatchCandidates(resourcePath, baseDir);
 	return patterns.some((pattern) => {
 		const normalizedPattern = toPosixPath(pattern);
-		return candidates.some((candidate) => matchesCompiledPattern(candidate, normalizedPattern));
+		let glob = resourceGlobs.get(normalizedPattern);
+		if (!glob) {
+			glob = new Minimatch(normalizedPattern);
+			if (resourceGlobs.size >= 1024) resourceGlobs.delete(resourceGlobs.keys().next().value!);
+			resourceGlobs.set(normalizedPattern, glob);
+		}
+		return candidates.some((candidate) => glob.match(candidate));
 	});
 }
 
-export function matchesExactResourceProfilePattern(resourcePath: string, patterns: string[], baseDir: string): boolean {
+/** An explicit block overrides a matching allow. An empty allow list imposes no restriction. */
+export function resourceProfileAllowsPath(
+	filter: Required<ResourceProfileFilterSettings>,
+	resourcePath: string,
+	baseDir: string,
+): boolean {
+	return (
+		(filter.allow.length === 0 || matchesResourceProfilePattern(resourcePath, filter.allow, baseDir)) &&
+		!matchesResourceProfilePattern(resourcePath, filter.block, baseDir)
+	);
+}
+
+function matchesExactResourceProfilePattern(resourcePath: string, patterns: string[], baseDir: string): boolean {
 	if (patterns.length === 0) return false;
 	const candidates = getResourceProfileMatchCandidates(resourcePath, baseDir);
 	return patterns.some((pattern) => {
@@ -615,23 +566,51 @@ export function matchesExactResourceProfilePattern(resourcePath: string, pattern
 	});
 }
 
-/** Canonical `!`/`+`/`-` precedence for top-level resource selector overrides. */
-export function isResourceEnabledByTopLevelOverrides(resourcePath: string, entries: string[], baseDir = ""): boolean {
-	const overrides = entries.filter(
-		(pattern) => pattern.startsWith("!") || pattern.startsWith("+") || pattern.startsWith("-"),
-	);
-	const excludes = overrides.filter((pattern) => pattern.startsWith("!")).map((pattern) => pattern.slice(1));
-	const forceIncludes = overrides.filter((pattern) => pattern.startsWith("+")).map((pattern) => pattern.slice(1));
-	const forceExcludes = overrides.filter((pattern) => pattern.startsWith("-")).map((pattern) => pattern.slice(1));
+/** Whether a resource entry overrides inclusion instead of naming a source. */
+export function isResourceOverridePattern(pattern: string): boolean {
+	return pattern.startsWith("!") || pattern.startsWith("+") || pattern.startsWith("-");
+}
 
-	let enabled = !matchesResourceProfilePattern(resourcePath, excludes, baseDir);
-	if (matchesExactResourceProfilePattern(resourcePath, forceIncludes, baseDir)) enabled = true;
-	if (matchesExactResourceProfilePattern(resourcePath, forceExcludes, baseDir)) enabled = false;
-	return enabled;
+/** Select ordinary matches first and append reinstated resources in source order. A literal minus wins last. */
+export function selectResourcePaths(
+	paths: readonly string[],
+	patterns: readonly string[],
+	baseDir: string,
+): Set<string> {
+	if (!patterns.length) return new Set(paths);
+	const allow: string[] = [],
+		block: string[] = [],
+		force: string[] = [],
+		disable: string[] = [];
+	for (const pattern of patterns) {
+		switch (pattern[0]) {
+			case "+":
+				force.push(pattern.slice(1));
+				break;
+			case "-":
+				disable.push(pattern.slice(1));
+				break;
+			case "!":
+				block.push(pattern.slice(1));
+				break;
+			default:
+				allow.push(pattern);
+		}
+	}
+	const filter = { allow, block };
+	const selected = new Set<string>();
+	const restored: string[] = [];
+	for (const path of paths) {
+		if (matchesExactResourceProfilePattern(path, disable, baseDir)) continue;
+		if (resourceProfileAllowsPath(filter, path, baseDir)) selected.add(path);
+		else if (matchesExactResourceProfilePattern(path, force, baseDir)) restored.push(path);
+	}
+	for (const path of restored) selected.add(path);
+	return selected;
 }
 
 export function normalizeResourceProfileNames(value: unknown): string[] {
-	const values: string[] = [];
+	const values = new Set<string>();
 	const add = (candidate: unknown) => {
 		if (Array.isArray(candidate)) {
 			for (const item of candidate) add(item);
@@ -640,12 +619,12 @@ export function normalizeResourceProfileNames(value: unknown): string[] {
 		if (typeof candidate === "string") {
 			for (const part of candidate.split(",")) {
 				const trimmed = part.trim();
-				if (trimmed) values.push(trimmed);
+				if (trimmed) values.add(trimmed);
 			}
 		}
 	};
 	add(value);
-	return [...new Set(values)];
+	return [...values];
 }
 
 export function hasExplicitActiveResourceProfileSelection(settings: Settings): boolean {
@@ -673,13 +652,7 @@ export function normalizeActiveResourceProfiles(settings: Settings): string[] {
 	) {
 		values.push("default");
 	}
-	return [...new Set(values)];
-}
-
-export function appendFilter(target: ResourceProfileFilterSettings, source?: ResourceProfileFilterSettings): void {
-	if (!source) return;
-	if (Array.isArray(source.allow)) target.allow = [...(target.allow ?? []), ...source.allow];
-	if (Array.isArray(source.block)) target.block = [...(target.block ?? []), ...source.block];
+	return values;
 }
 
 /**
@@ -702,15 +675,19 @@ export function isResourceDisabledByTopLevelOverrides(
 	if (kind === "agents" || kind === "tools") return false;
 	const entries = settings[kind];
 	if (!Array.isArray(entries)) return false;
-	return !isResourceEnabledByTopLevelOverrides(resourcePath, entries, baseDir);
+	return !selectResourcePaths([resourcePath], entries.filter(isResourceOverridePattern), baseDir).has(resourcePath);
 }
 
 export function mergeResourceProfileFilters(
-	...filters: ResourceProfileFilterSettings[]
-): ResourceProfileFilterSettings {
-	const result: ResourceProfileFilterSettings = {};
-	for (const filter of filters) appendFilter(result, filter);
-	return result;
+	filters: readonly (ResourceProfileFilterSettings | undefined)[],
+): Required<ResourceProfileFilterSettings> {
+	const allow = new Set<string>();
+	const block = new Set<string>();
+	for (const filter of filters) {
+		if (Array.isArray(filter?.allow)) for (const pattern of filter.allow) allow.add(pattern);
+		if (Array.isArray(filter?.block)) for (const pattern of filter.block) block.add(pattern);
+	}
+	return { allow: [...allow], block: [...block] };
 }
 
 export function parseTimeoutSetting(value: unknown, settingName: string): number | undefined {
@@ -745,26 +722,40 @@ export function parseStallBoundMs(value: unknown, settingName: string): number |
 export const DEFAULT_MAX_OUTPUT_TOKENS = 32_768;
 
 /** Policy: non-integer (including non-finite) or out-of-range -> fallback; never clamped. */
-export function sanitizeIntegerSetting(value: unknown, fallback: number, min: number, max: number): number {
+export function sanitizeIntegerSetting<T extends number | undefined>(
+	value: unknown,
+	fallback: T,
+	min: number,
+	max: number,
+): number | T {
 	if (typeof value !== "number" || !Number.isInteger(value)) return fallback;
 	if (value < min || value > max) return fallback;
 	return value;
 }
 
 /** Policy: non-finite -> fallback; out-of-range -> fallback; never clamped. */
-export function sanitizeNumberSetting(value: unknown, fallback: number, min: number, max: number): number {
+export function sanitizeNumberSetting<T extends number | undefined>(
+	value: unknown,
+	fallback: T,
+	min: number,
+	max: number,
+): number | T {
 	const finite = finiteNumberOrUndefined(value);
 	if (finite === undefined) return fallback;
 	if (finite < min || finite > max) return fallback;
 	return finite;
 }
 
-export function reportInvalidWorkerDelegationField(
-	reportDiagnostic: WorkerDelegationDiagnosticReporter | undefined,
-	field: keyof WorkerDelegationSettings,
-	expectation: string,
-): void {
-	reportDiagnostic?.(`workerDelegation.${field} must be ${expectation}; the configured value was ignored`);
+function workerRoutes(value: unknown): string[] | undefined {
+	if (!Array.isArray(value) || value.length > MAX_WORKER_ROUTE_PROVIDERS) return undefined;
+	const routes: string[] = [];
+	for (const entry of value) {
+		if (typeof entry !== "string" || entry.length > 200) return undefined;
+		const route = entry.trim();
+		if (!route) return undefined;
+		routes.push(route);
+	}
+	return routes;
 }
 
 /** Normalize one precedence layer before merging so malformed overrides cannot widen lower-scope authority. */
@@ -778,153 +769,72 @@ export function normalizeWorkerDelegationLayer(
 		return undefined;
 	}
 	const normalized: WorkerDelegationSettings = {};
-	if (Object.hasOwn(value, "enabled")) {
-		if (typeof value.enabled === "boolean") normalized.enabled = value.enabled;
-		else reportInvalidWorkerDelegationField(reportDiagnostic, "enabled", "a boolean");
-	}
+	const invalid = (field: keyof WorkerDelegationSettings, expectation: string) =>
+		reportDiagnostic?.(`workerDelegation.${field} must be ${expectation}; the configured value was ignored`);
+	const flag = (field: "enabled" | "writeEnabled" | "reportHandshake") => {
+		if (!Object.hasOwn(value, field)) return;
+		const candidate = value[field];
+		if (typeof candidate === "boolean") normalized[field] = candidate;
+		else invalid(field, "a boolean");
+	};
+	const limit = (field: "maxUsd" | "maxWallClockMs" | "haltReportDeadlineMs", min: number, max: number) => {
+		if (!Object.hasOwn(value, field)) return;
+		const sanitize = field === "maxUsd" ? sanitizeNumberSetting : sanitizeIntegerSetting;
+		const candidate = sanitize(value[field], undefined, min, max);
+		if (candidate !== undefined) normalized[field] = candidate;
+		else invalid(field, `${field === "maxUsd" ? "a finite number" : "a safe integer"} between ${min} and ${max}`);
+	};
+	flag("enabled");
 	if (Object.hasOwn(value, "orchestrationProfile")) {
-		if (typeof value.orchestrationProfile === "string") {
-			const profileId = value.orchestrationProfile.trim();
-			if (profileId && profileId.length <= MAX_ORCHESTRATION_IDENTIFIER_LENGTH) {
-				normalized.orchestrationProfile = profileId;
-			} else {
-				reportInvalidWorkerDelegationField(
-					reportDiagnostic,
-					"orchestrationProfile",
-					`a nonempty string of at most ${MAX_ORCHESTRATION_IDENTIFIER_LENGTH} characters`,
-				);
-			}
-		} else {
-			reportInvalidWorkerDelegationField(
-				reportDiagnostic,
+		const profile = value.orchestrationProfile;
+		const id = typeof profile === "string" ? profile.trim() : "";
+		if (id && id.length <= MAX_ORCHESTRATION_IDENTIFIER_LENGTH) normalized.orchestrationProfile = id;
+		else
+			invalid(
 				"orchestrationProfile",
 				`a nonempty string of at most ${MAX_ORCHESTRATION_IDENTIFIER_LENGTH} characters`,
 			);
-		}
 	}
-	if (Object.hasOwn(value, "maxUsd")) {
-		if (
-			typeof value.maxUsd === "number" &&
-			Number.isFinite(value.maxUsd) &&
-			value.maxUsd >= 0 &&
-			value.maxUsd <= MAX_WORKER_DELEGATION_MAX_USD
-		) {
-			normalized.maxUsd = value.maxUsd;
-		} else {
-			reportInvalidWorkerDelegationField(
-				reportDiagnostic,
-				"maxUsd",
-				`a finite number between 0 and ${MAX_WORKER_DELEGATION_MAX_USD}`,
-			);
-		}
-	}
-	if (Object.hasOwn(value, "maxWallClockMs")) {
-		if (
-			typeof value.maxWallClockMs === "number" &&
-			Number.isSafeInteger(value.maxWallClockMs) &&
-			value.maxWallClockMs >= 0 &&
-			value.maxWallClockMs <= MAX_WORKER_DELEGATION_MAX_WALL_CLOCK_MS
-		) {
-			normalized.maxWallClockMs = value.maxWallClockMs;
-		} else {
-			reportInvalidWorkerDelegationField(
-				reportDiagnostic,
-				"maxWallClockMs",
-				`a safe integer between 0 and ${MAX_WORKER_DELEGATION_MAX_WALL_CLOCK_MS}`,
-			);
-		}
-	}
-	if (Object.hasOwn(value, "writeEnabled")) {
-		if (typeof value.writeEnabled === "boolean") normalized.writeEnabled = value.writeEnabled;
-		else reportInvalidWorkerDelegationField(reportDiagnostic, "writeEnabled", "a boolean");
-	}
-	if (Object.hasOwn(value, "reportHandshake")) {
-		if (typeof value.reportHandshake === "boolean") normalized.reportHandshake = value.reportHandshake;
-		else reportInvalidWorkerDelegationField(reportDiagnostic, "reportHandshake", "a boolean");
-	}
-	if (Object.hasOwn(value, "haltReportDeadlineMs")) {
-		if (
-			typeof value.haltReportDeadlineMs === "number" &&
-			Number.isSafeInteger(value.haltReportDeadlineMs) &&
-			value.haltReportDeadlineMs > 0 &&
-			value.haltReportDeadlineMs <= MAX_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS
-		) {
-			normalized.haltReportDeadlineMs = value.haltReportDeadlineMs;
-		} else {
-			reportInvalidWorkerDelegationField(
-				reportDiagnostic,
-				"haltReportDeadlineMs",
-				`a safe integer between 1 and ${MAX_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS}`,
-			);
-		}
-	}
+	limit("maxUsd", 0, MAX_WORKER_DELEGATION_MAX_USD);
+	limit("maxWallClockMs", 0, MAX_WORKER_DELEGATION_MAX_WALL_CLOCK_MS);
+	flag("writeEnabled");
+	flag("reportHandshake");
+	limit("haltReportDeadlineMs", 1, MAX_WORKER_DELEGATION_HALT_REPORT_DEADLINE_MS);
 	if (Object.hasOwn(value, "account")) {
-		if (typeof value.account === "string" && WORKER_ACCOUNT_POLICIES.includes(value.account as WorkerAccountPolicy)) {
-			normalized.account = value.account as WorkerAccountPolicy;
-		} else {
-			reportInvalidWorkerDelegationField(
-				reportDiagnostic,
-				"account",
-				`one of ${WORKER_ACCOUNT_POLICIES.join(", ")}`,
-			);
-		}
+		const account = value.account as WorkerAccountPolicy;
+		if (WORKER_ACCOUNT_POLICIES.includes(account)) normalized.account = account;
+		else invalid("account", `one of ${WORKER_ACCOUNT_POLICIES.join(", ")}`);
 	}
 	if (Object.hasOwn(value, "routeProviders")) {
-		if (
-			Array.isArray(value.routeProviders) &&
-			value.routeProviders.length <= MAX_WORKER_ROUTE_PROVIDERS &&
-			value.routeProviders.every(
-				(entry) => typeof entry === "string" && entry.trim().length > 0 && entry.length <= 200,
-			)
-		) {
-			normalized.routeProviders = (value.routeProviders as string[]).map((entry) => entry.trim());
-		} else {
-			reportInvalidWorkerDelegationField(
-				reportDiagnostic,
+		const routes = workerRoutes(value.routeProviders);
+		if (routes) normalized.routeProviders = routes;
+		else
+			invalid(
 				"routeProviders",
 				`an array of at most ${MAX_WORKER_ROUTE_PROVIDERS} nonempty strings (provider or provider/modelId)`,
 			);
-		}
 	}
 	if (Object.hasOwn(value, "routeProvidersByRole")) {
-		const byRole: Record<string, string[]> = {};
-		let valid = isPlainRecord(value.routeProvidersByRole);
-		if (valid) {
-			for (const [role, entries] of Object.entries(value.routeProvidersByRole as Record<string, unknown>)) {
-				if (
-					!role.trim() ||
-					!Array.isArray(entries) ||
-					entries.length > MAX_WORKER_ROUTE_PROVIDERS ||
-					!entries.every((entry) => typeof entry === "string" && entry.trim().length > 0 && entry.length <= 200)
-				) {
-					valid = false;
+		const roles = value.routeProvidersByRole;
+		let byRole: Record<string, string[]> | undefined = isPlainRecord(roles) ? Object.create(null) : undefined;
+		if (byRole) {
+			for (const [role, entries] of Object.entries(roles as Record<string, unknown>)) {
+				const routes = workerRoutes(entries);
+				const key = role.trim();
+				if (!key || !routes) {
+					byRole = undefined;
 					break;
 				}
-				byRole[role.trim()] = (entries as string[]).map((entry) => entry.trim());
+				byRole[key] = routes;
 			}
 		}
-		if (valid) normalized.routeProvidersByRole = byRole;
-		else {
-			reportInvalidWorkerDelegationField(
-				reportDiagnostic,
-				"routeProvidersByRole",
-				"an object of role -> array of provider or provider/modelId strings",
-			);
-		}
+		if (byRole) normalized.routeProvidersByRole = byRole;
+		else invalid("routeProvidersByRole", "an object of role -> array of provider or provider/modelId strings");
 	}
 	if (Object.hasOwn(value, "thinking")) {
-		if (
-			typeof value.thinking === "string" &&
-			WORKER_THINKING_POLICIES.includes(value.thinking as WorkerThinkingPolicy)
-		) {
-			normalized.thinking = value.thinking as WorkerThinkingPolicy;
-		} else {
-			reportInvalidWorkerDelegationField(
-				reportDiagnostic,
-				"thinking",
-				`one of ${WORKER_THINKING_POLICIES.join(", ")}`,
-			);
-		}
+		const thinking = value.thinking as WorkerThinkingPolicy;
+		if (WORKER_THINKING_POLICIES.includes(thinking)) normalized.thinking = thinking;
+		else invalid("thinking", `one of ${WORKER_THINKING_POLICIES.join(", ")}`);
 	}
 	const outcomes = normalizeWorkerOutcomeSettings(value.outcomes, reportDiagnostic);
 	if (outcomes) normalized.outcomes = outcomes;
@@ -955,73 +865,96 @@ export function resolveMemorySystem(value: unknown): MemorySystem {
 export { VALID_THINKING_LEVELS } from "../thinking-level.ts";
 export { isThinkingLevel };
 
-export function normalizeProfileFilterResource(value: unknown): ResourceProfileFilterSettings {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
-		throw new Error("resource profile filter must be an object");
-	}
-	return normalizeResourceProfileFilter(value as Record<string, unknown>);
+export function isRelativeProfilePath(value: string): boolean {
+	return value.startsWith("./") || value.startsWith("../");
 }
 
-export function normalizeProfileResources(value: unknown): ResourceProfileSettings {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
-		throw new Error("resources must be an object");
-	}
-	const input = value as Record<string, unknown>;
+function normalizeProfileResources(value: unknown, runtime: boolean, baseDir?: string): ResourceProfileSettings {
+	if (!isRecordObject(value)) throw new Error("resources must be an object");
 	const result: ResourceProfileSettings = {};
-	for (const kind of ["extensions", "skills", "prompts", "themes", "agents", "tools"] as const) {
-		if (input[kind] === undefined) continue;
-		result[kind] = normalizeProfileFilterResource(input[kind]);
+	for (const kind of RESOURCE_PROFILE_KINDS) {
+		const filter = value[kind];
+		if (filter === undefined) continue;
+		if (!isRecordObject(filter)) throw new Error(`${runtime ? kind : "resource profile"} filter must be an object`);
+		const normalized = normalizeResourceProfileFilter(filter);
+		if (runtime) {
+			for (const key of ["allow", "block"] as const) {
+				normalized[key] = normalized[key]?.map((pattern) => {
+					const trimmed = pattern.trim();
+					return baseDir && isRelativeProfilePath(trimmed)
+						? resolvePath(trimmed, baseDir, { trim: true })
+						: trimmed;
+				});
+			}
+		}
+		result[kind] = normalized;
 	}
 	return result;
 }
 
-export function normalizeModelRouterSettings(value: unknown): ModelRouterSettings | undefined {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-	const input = value as Record<string, unknown>;
+export function normalizeModelRouterSettings(
+	value: unknown,
+	source: "settings" | "resourceProfile" = "settings",
+): ModelRouterSettings | undefined {
+	if (!isRecordObject(value)) return undefined;
 	const settings: ModelRouterSettings = {};
 	for (const key of ["enabled", "fitnessGate"] as const) {
-		if (typeof input[key] === "boolean") settings[key] = input[key];
+		if (typeof value[key] === "boolean") settings[key] = value[key];
 	}
-	if (isModelRouterSelectionMode(input.selectionMode)) settings.selectionMode = input.selectionMode;
-	if (isModelRouterPoolPreference(input.poolPreference)) settings.poolPreference = input.poolPreference;
 	for (const key of ["cheapModel", "mediumModel", "expensiveModel", "learningModel", "executorModel"] as const) {
-		const candidate = input[key];
+		const candidate = value[key];
 		if (typeof candidate !== "string") continue;
 		const trimmed = candidate.trim();
 		if (trimmed) settings[key] = trimmed;
 	}
 	for (const key of ["cheapThinking", "mediumThinking", "expensiveThinking", "executorThinking"] as const) {
-		const candidate = input[key];
+		const candidate = source === "resourceProfile" ? normalizeProfileThinking(value[key], key) : value[key];
 		if (isThinkingLevel(candidate)) settings[key] = candidate;
 	}
-	if (isHmoePreset(input.hmoePreset)) settings.hmoePreset = input.hmoePreset;
-	if (isHmoeTeamStrategy(input.hmoeTeamStrategy)) settings.hmoeTeamStrategy = input.hmoeTeamStrategy;
-	if (isHmoeIndependence(input.hmoeIndependence)) settings.hmoeIndependence = input.hmoeIndependence;
-	if (isHmoePreference(input.hmoePreference)) settings.hmoePreference = input.hmoePreference;
-	const weights = normalizeHmoeWeights(input.hmoeWeights);
-	if (weights) settings.hmoeWeights = weights;
+	// Resource profiles control tier pins and switches only. Selection and team policy belong to settings.
+	if (source === "settings") {
+		if (isModelRouterSelectionMode(value.selectionMode)) settings.selectionMode = value.selectionMode;
+		if (isModelRouterPoolPreference(value.poolPreference)) settings.poolPreference = value.poolPreference;
+		if (isHmoePreset(value.hmoePreset)) settings.hmoePreset = value.hmoePreset;
+		if (isHmoeTeamStrategy(value.hmoeTeamStrategy)) settings.hmoeTeamStrategy = value.hmoeTeamStrategy;
+		if (isHmoeIndependence(value.hmoeIndependence)) settings.hmoeIndependence = value.hmoeIndependence;
+		if (isHmoePreference(value.hmoePreference)) settings.hmoePreference = value.hmoePreference;
+		const weights = normalizeHmoeWeights(value.hmoeWeights);
+		if (weights) settings.hmoeWeights = weights;
+	}
 	return Object.keys(settings).length > 0 ? settings : undefined;
 }
 
-export function parseProfileFileDefinition(content: string, fallbackName?: string): ProfileDefinitionInput {
-	const parsed = JSON.parse(stripBom(content)) as Record<string, unknown>;
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-		throw new Error("profile file must contain a JSON object");
-	}
-	const name = (typeof parsed.name === "string" ? parsed.name.trim() : undefined) || fallbackName;
-	if (!name) {
-		throw new Error("profile name is required");
-	}
-	const resourceSection = parsed.resources ?? {};
+/** File edits keep relative patterns and stored router fields. Activation resolves paths and admits only profile pins. */
+export function normalizeProfileDefinition(
+	parsed: unknown,
+	fallbackName: string | undefined,
+	source: "settings" | "resourceProfile",
+	baseDir?: string,
+): ProfileDefinitionInput & { name: string } {
+	const runtime = source === "resourceProfile";
+	if (!isRecordObject(parsed))
+		throw new Error(runtime ? "profile JSON must be an object" : "profile file must contain a JSON object");
+	const text = (value: unknown) => (typeof value === "string" ? value.trim() || undefined : undefined);
+	const name = text(parsed.name) ?? fallbackName;
+	if (!name) throw new Error("profile name is required");
 	return {
 		name,
-		description: typeof parsed.description === "string" ? parsed.description.trim() || undefined : undefined,
-		model: typeof parsed.model === "string" ? parsed.model.trim() || undefined : undefined,
-		thinking: isThinkingLevel(parsed.thinking) ? parsed.thinking : undefined,
-		modelRouter: normalizeModelRouterSettings(parsed.modelRouter),
-		soul: typeof parsed.soul === "string" ? parsed.soul.trim() || undefined : undefined,
-		resources: normalizeProfileResources(resourceSection),
+		description: text(parsed.description),
+		model: text(parsed.model),
+		thinking: runtime
+			? normalizeProfileThinking(parsed.thinking, "thinking")
+			: isThinkingLevel(parsed.thinking)
+				? parsed.thinking
+				: undefined,
+		modelRouter: normalizeModelRouterSettings(parsed.modelRouter, source),
+		soul: text(parsed.soul),
+		resources: normalizeProfileResources(parsed.resources ?? {}, runtime, baseDir),
 	};
+}
+
+export function parseProfileFileDefinition(content: string, fallbackName?: string): ProfileDefinitionInput {
+	return normalizeProfileDefinition(JSON.parse(stripBom(content)), fallbackName, "settings");
 }
 
 export type WorkerDelegationDiagnosticReporter = (message: string) => void;

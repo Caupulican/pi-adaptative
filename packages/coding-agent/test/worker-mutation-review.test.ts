@@ -21,7 +21,11 @@ import {
 	getLatestWorkerClaimSnapshot,
 } from "../src/core/delegation/session-worker-claim.ts";
 import { readWorkerActionMutationProgress, WorkerActionJournal } from "../src/core/delegation/worker-action-journal.ts";
-import { WorkerConversation, WorkerConversationStore } from "../src/core/delegation/worker-conversation-store.ts";
+import {
+	WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE,
+	WorkerConversation,
+	WorkerConversationStore,
+} from "../src/core/delegation/worker-conversation-store.ts";
 import {
 	retainCancelledWorkerMutationClaim,
 	WorkerMutationEvidence,
@@ -574,11 +578,32 @@ describe("worker mutation review", () => {
 			expect(resumed.finding()?.code).toBe("mutation_uncertain");
 		},
 	);
+	it("closes indexed attempts on append and refuses ambiguous recovery without losing the first mutation window", () => {
+		const session = sessionManager();
+		const conversation = workerConversation(session);
+		conversation.beginAttemptUsage("a");
+		expect(conversation.getMutationProgress("a").matched).toBe(true);
+		conversation.appendMessage({ role: "user", content: "first", timestamp: 1 });
+		conversation.recordChangedFile("a", "first.txt");
+		conversation.beginAttemptUsage("b");
+		conversation.appendMessage({ role: "user", content: "second", timestamp: 2 });
+		conversation.recordChangedFile("b", "second.txt");
+		expect(conversation.getAttemptTranscript("a")?.messages.map(({ message }) => message.content)).toEqual(["first"]);
+		expect(conversation.getLastAttemptMessage("b")?.content).toBe("second");
+		session.appendCustomEntry(WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE, { attemptId: "a" });
+		conversation.recordChangedFile("a", "later.txt");
+		expect(conversation.getAttemptTranscript("a")).toBeUndefined();
+		expect(conversation.getMutationProgress("a").changedFiles).toEqual(["first.txt"]);
+	});
+
 	it("reconstructs a reviewable cancellation claim from durable write starts without inventing a result", () => {
 		const session = sessionManager();
 		const conversation = workerConversation(session);
 		const writeId = "a6db8338-8672-4b20-95e8-747ed946277d";
 		const unfinishedId = "0a15ce61-7b30-42c6-815b-302005855672";
+		expect(() => conversation.recordChangedFile("attempt", "")).toThrow(/progress path is invalid/);
+		expect(() => conversation.recordNativeWriteProgress("attempt", writeId, "")).toThrow(/progress path is invalid/);
+		expect(conversation.getMutationProgress("attempt").matched).toBe(false);
 		conversation.recordNativeWriteProgress("attempt", writeId);
 		conversation.recordNativeWriteProgress("attempt", writeId, "confirmed.txt");
 		conversation.recordNativeWriteProgress("attempt", unfinishedId);

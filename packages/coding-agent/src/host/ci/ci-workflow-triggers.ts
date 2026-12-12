@@ -10,11 +10,13 @@
  * another workflow's run, a branch's creation, a deployment), a merge GitHub has not computed yet, and a file or listing
  * it cannot read are `unknown`: the host arms its watch as it would for a run.
  */
+
 import { setTimeout as delay } from "node:timers/promises";
 import { parse } from "yaml";
 import type { CiPushTriggers, CiPushVerdict } from "../../core/watches/github-watch-source.ts";
-import type { CiCommandPort } from "./ci-provider.ts";
-import { CI_WORKFLOW } from "./ci-status-record.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { isPositiveSafeInteger, isRecordObject, isStringArray } from "../../kernel/utils/value-guards.ts";
+import { CI_WORKFLOW, type CiCommandPort } from "./ci-provider.ts";
 
 const WORKFLOW_PATH = `.github/workflows/${CI_WORKFLOW}`;
 /** The activity a push to an open pull request's head branch emits, and the activities run when a trigger names none. */
@@ -86,10 +88,6 @@ type Admits = boolean | { readonly unknown: string };
 
 class UnjudgedFilter extends Error {}
 
-function plainObject(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 /** A filter's patterns: one string or a list of strings. */
 function patterns(value: unknown, key: string): readonly string[] {
 	if (typeof value === "string") return [value];
@@ -131,7 +129,7 @@ function filterPattern(glob: string): RegExp {
 	try {
 		return new RegExp(`^(?:${source})$`, "u");
 	} catch (error) {
-		throw new UnjudgedFilter(`its pattern ${glob} does not read as a pattern: ${errorText(error)}`);
+		throw new UnjudgedFilter(`its pattern ${glob} does not read as a pattern: ${causeHeadline(error)}`);
 	}
 }
 
@@ -151,7 +149,7 @@ function matches(name: string, list: readonly string[]): boolean {
  */
 function admitsBranch(config: unknown, branch: string, event: string): Admits {
 	if (config === null || config === undefined) return true;
-	if (!plainObject(config)) return { unknown: `its ${event} trigger is not a mapping` };
+	if (!isRecordObject(config)) return { unknown: `its ${event} trigger is not a mapping` };
 	if (config.paths !== undefined || config["paths-ignore"] !== undefined)
 		return { unknown: `its ${event} trigger filters the changed paths, which the host does not judge` };
 	const [included, ignored] = [config.branches, config["branches-ignore"]];
@@ -168,11 +166,13 @@ function admitsBranch(config: unknown, branch: string, event: string): Admits {
 }
 
 /** The workflow's `on` as its events and each one's configuration; undefined when it names none this reader can read. */
-function events(on: unknown): ReadonlyMap<string, unknown> | undefined {
+function workflowEvents(file: string): ReadonlyMap<string, unknown> | undefined {
+	const document: unknown = parse(file);
+	if (!isRecordObject(document)) return undefined;
+	const on = document.on;
 	if (typeof on === "string") return new Map([[on, null]]);
-	if (Array.isArray(on) && on.every((item): item is string => typeof item === "string"))
-		return new Map(on.map((event) => [event, null]));
-	if (plainObject(on)) return new Map(Object.entries(on));
+	if (isStringArray(on)) return new Map(on.map((event) => [event, null]));
+	if (isRecordObject(on)) return new Map(Object.entries(on));
 	return undefined;
 }
 
@@ -205,7 +205,7 @@ export class CiWorkflowTriggers implements CiPushTriggers {
 			message = await this.port.run("git", ["log", "-1", "--format=%B", push.sha], signal);
 		} catch (error) {
 			signal.throwIfAborted();
-			return unknown(`the commit's ${WORKFLOW_PATH} could not be read: ${errorText(error)}`);
+			return unknown(`the commit's ${WORKFLOW_PATH} could not be read: ${causeHeadline(error)}`);
 		}
 		const skipped = SKIP_INSTRUCTION.test(message) || SKIP_CHECKS_TRAILER.test(message);
 		// A pull request's run reads the workflow of its merge with the base, not the pushed commit's file.
@@ -215,10 +215,9 @@ export class CiWorkflowTriggers implements CiPushTriggers {
 				: this.withoutPushRun(push.sha, branch, [], `the commit holds no ${WORKFLOW_PATH}`, signal);
 		let triggers: ReadonlyMap<string, unknown> | undefined;
 		try {
-			const document: unknown = parse(workflow);
-			triggers = plainObject(document) ? events(document.on) : undefined;
+			triggers = workflowEvents(workflow);
 		} catch (error) {
-			return unknown(`its ${WORKFLOW_PATH} does not parse: ${errorText(error)}`);
+			return unknown(`its ${WORKFLOW_PATH} does not parse: ${causeHeadline(error)}`);
 		}
 		if (!triggers) return unknown(`its ${WORKFLOW_PATH} names no triggers this reader can read`);
 		const unjudged = [...triggers.keys()].find(
@@ -259,7 +258,7 @@ export class CiWorkflowTriggers implements CiPushTriggers {
 			pulls = await this.openPullRequests(branch, signal);
 		} catch (error) {
 			signal.throwIfAborted();
-			return unknown(`the open pull requests from ${branch} could not be read: ${errorText(error)}`);
+			return unknown(`the open pull requests from ${branch} could not be read: ${causeHeadline(error)}`);
 		}
 		const reasons = [...unsettled];
 		for (const pull of pulls) {
@@ -333,22 +332,24 @@ export class CiWorkflowTriggers implements CiPushTriggers {
 						signal,
 					),
 				);
-				const data = plainObject(response) ? response.data : undefined;
-				const found = plainObject(data) ? data.repository : undefined;
-				if (!plainObject(found)) throw new Error("GitHub returned no repository");
+				const data = isRecordObject(response) ? response.data : undefined;
+				const found = isRecordObject(data) ? data.repository : undefined;
+				if (!isRecordObject(found)) throw new Error("GitHub returned no repository");
 				repository = found;
 			} catch (error) {
 				signal.throwIfAborted();
-				return { unknown: `the workflows of pull request #${pull.number} could not be read: ${errorText(error)}` };
+				return {
+					unknown: `the workflows of pull request #${pull.number} could not be read: ${causeHeadline(error)}`,
+				};
 			}
-			const parents = plainObject(repository.merge) ? repository.merge.parents : undefined;
-			const nodes = plainObject(parents) && Array.isArray(parents.nodes) ? parents.nodes : [];
+			const parents = isRecordObject(repository.merge) ? repository.merge.parents : undefined;
+			const nodes = isRecordObject(parents) && Array.isArray(parents.nodes) ? parents.nodes : [];
 			// GitHub's merge of a pull request holds its base and its head as parents, the head second.
-			const head = nodes.map((node: unknown) => (plainObject(node) ? node.oid : undefined))[1];
+			const head = nodes.map((node: unknown) => (isRecordObject(node) ? node.oid : undefined))[1];
 			if (head === sha)
 				return { merge: workflowFile(repository.mergeWorkflow), base: workflowFile(repository.baseWorkflow) };
 			// GitHub's mergeable state is its head's: a conflict settles the pushed commit only while that is its head.
-			const state = plainObject(repository.pullRequest) ? repository.pullRequest : undefined;
+			const state = isRecordObject(repository.pullRequest) ? repository.pullRequest : undefined;
 			const isHead = state?.headRefOid === sha;
 			if (isHead && state?.mergeable === CONFLICTING)
 				return { merge: CONFLICTING, base: workflowFile(repository.baseWorkflow) };
@@ -386,11 +387,9 @@ export class CiWorkflowTriggers implements CiPushTriggers {
 		if (!Array.isArray(listed) || listed.length >= MAX_OPEN_PULL_REQUESTS)
 			throw new Error("the listing is not complete");
 		return listed.map((entry: unknown) => {
-			const base = plainObject(entry) ? entry.baseRefName : undefined;
-			const number = plainObject(entry) ? entry.number : undefined;
+			const { baseRefName: base, number } = isRecordObject(entry) ? entry : {};
 			if (typeof base !== "string" || base.length === 0) throw new Error("a pull request names no base branch");
-			if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1)
-				throw new Error("a pull request has no number");
+			if (!isPositiveSafeInteger(number)) throw new Error("a pull request has no number");
 			return { number, base };
 		});
 	}
@@ -399,7 +398,7 @@ export class CiWorkflowTriggers implements CiPushTriggers {
 /** A workflow file GitHub's GraphQL API returned (`object(expression:)` as a blob): its text, none there, or unread. */
 function workflowFile(object: unknown): WorkflowFile {
 	if (object === null || object === undefined) return undefined;
-	if (plainObject(object) && typeof object.text === "string") return object.text;
+	if (isRecordObject(object) && typeof object.text === "string") return object.text;
 	return { unknown: `its ${WORKFLOW_PATH} is not a text file GitHub returns` };
 }
 
@@ -412,21 +411,16 @@ function runsFor(file: WorkflowFile, event: string, base: string): Admits {
 	if (typeof file === "object") return file;
 	let triggers: ReadonlyMap<string, unknown> | undefined;
 	try {
-		const document: unknown = parse(file);
-		triggers = plainObject(document) ? events(document.on) : undefined;
+		triggers = workflowEvents(file);
 	} catch (error) {
-		return { unknown: `the ${WORKFLOW_PATH} its ${event} run follows does not parse: ${errorText(error)}` };
+		return { unknown: `the ${WORKFLOW_PATH} its ${event} run follows does not parse: ${causeHeadline(error)}` };
 	}
 	if (!triggers)
 		return { unknown: `the ${WORKFLOW_PATH} its ${event} run follows names no triggers this reader can read` };
 	if (!triggers.has(event)) return false;
 	const config = triggers.get(event);
-	const types = plainObject(config) && config.types !== undefined ? config.types : PULL_REQUEST_DEFAULT_TYPES;
+	const types = isRecordObject(config) && config.types !== undefined ? config.types : PULL_REQUEST_DEFAULT_TYPES;
 	const synchronizes =
 		typeof types === "string" ? types === SYNCHRONIZE : Array.isArray(types) && types.includes(SYNCHRONIZE);
 	return synchronizes ? admitsBranch(config, base, event) : false;
-}
-
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }

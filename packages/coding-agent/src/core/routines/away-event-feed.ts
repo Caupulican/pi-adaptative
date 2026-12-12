@@ -21,9 +21,10 @@
 
 import { ownerOrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import { type ReadonlySessionManager, SessionManager } from "../../kernel/session/session-manager.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { openSessionTaskStore } from "../delegation/session-orchestration-core.ts";
 import { type CiSubject, HostEventError, type HostEventSource } from "../events/host-event-contract.ts";
 import { DeliveryLane, HostEventSessionController } from "../events/host-event-session-controller.ts";
-import { OrchestrationEventStore } from "../orchestration/event-store.ts";
 import { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import { type WorkerReceiptOrigin, workerReceiptOriginFromValue } from "../orchestration/worker-receipt-origin.ts";
 import { followedOrchestrationHome, sessionHomes } from "../orchestration-homes.ts";
@@ -77,10 +78,6 @@ export class AwayEventFeedUnavailable extends Error {
 /** How every away refusal of a source not followed begins; a source followed again clears each one. */
 const AWAY_CI_UNFOLLOWED = "the away host reported:";
 
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 export class AwayEventFeed {
 	private readonly input: AwayEventFeedInput;
 	private readonly runtime: DurableTaskRuntime;
@@ -98,7 +95,8 @@ export class AwayEventFeed {
 	private readonly lane = new DeliveryLane(
 		async () => this.decideOnce(),
 		() => this.closing === undefined,
-		(error) => this.input.report(`Event routines of session ${this.input.parentSessionId} away: ${errorText(error)}`),
+		(error) =>
+			this.input.report(`Event routines of session ${this.input.parentSessionId} away: ${causeHeadline(error)}`),
 	);
 
 	private constructor(input: AwayEventFeedInput, runtime: DurableTaskRuntime, origin: WorkerReceiptOrigin) {
@@ -168,23 +166,16 @@ export class AwayEventFeed {
 		try {
 			reader = SessionManager.openReadOnly(sessionFile, { agentDir, orchestrationHome });
 		} catch (error) {
-			throw new AwayEventFeedUnavailable(`its session file cannot be read (${errorText(error)}).`);
+			throw new AwayEventFeedUnavailable(`its session file cannot be read (${causeHeadline(error)}).`);
 		}
 		const leafId = reader.getLeafId();
 		if (reader.getSessionId() !== parentSessionId || !leafId)
 			throw new AwayEventFeedUnavailable("its pinned session file holds no transcript of this session.");
 		// Accepted events anchor at the closed transcript's leaf; nothing appends to it while the session is closed.
 		const origin = Object.freeze(workerReceiptOriginFromValue({ sessionId: parentSessionId, sessionFile, leafId }));
-		const clock = input.timers.port("orchestration");
-		const runtime = new DurableTaskRuntime({
-			store: new OrchestrationEventStore({
-				orchestrationHome,
-				sessionId: input.parentSessionId,
-				now: () => new Date(clock.now()).toISOString(),
-				sleepSync: (delayMs) => input.timers.sleepSync(delayMs),
-			}),
-			now: () => clock.now(),
-		});
+		const runtime = new DurableTaskRuntime(
+			openSessionTaskStore({ orchestrationHome, sessionId: parentSessionId, timers: input.timers }),
+		);
 		const feed = new AwayEventFeed(input, runtime, origin);
 		const { signal } = feed.abort;
 		try {
@@ -279,7 +270,9 @@ export class AwayEventFeed {
 		} catch (error) {
 			// Another writer holds the store: its save notifies this feed again.
 			if ((error as NodeJS.ErrnoException | undefined)?.code === "ELOCKED") return;
-			input.report(`Event routines of session ${input.parentSessionId} were not decided away: ${errorText(error)}`);
+			input.report(
+				`Event routines of session ${input.parentSessionId} were not decided away: ${causeHeadline(error)}`,
+			);
 		}
 	}
 

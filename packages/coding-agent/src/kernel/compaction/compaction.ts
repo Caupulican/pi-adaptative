@@ -17,12 +17,7 @@ import type {
 import { uuidv7 } from "@caupulican/pi-ai/uuid";
 import { harnessLog } from "../harness-log.ts";
 import type { StreamFn } from "../loop-config.ts";
-import {
-	convertToLlm,
-	createBranchSummaryMessage,
-	createCompactionSummaryMessage,
-	createCustomMessage,
-} from "../messages.ts";
+import { convertToLlm } from "../messages.ts";
 import { PrefixFold } from "../prefix-fold.ts";
 import { ESTIMATED_IMAGE_CHARS, estimateProviderRequestTokens } from "../provider-request-estimator.ts";
 import { parentCompactionInputs } from "../session/parent-input-ledger.ts";
@@ -35,10 +30,12 @@ import type { CompactionEntry, CompactionRetention, SessionEntry } from "../sess
 import type { AgentMessage, ThinkingLevel } from "../types.ts";
 import { addUsage, combineUsage, createEmptyUsage } from "../usage.ts";
 import { captureUsageComponent, type UsageComponent } from "../usage-components.ts";
+import { isPlainRecord } from "../utils/value-guards.ts";
 import {
 	ACTIVE_TASK_SOURCE_MAX_CHARS,
 	type CompactionFacts,
 	extractCheckpointFacts,
+	getMessageFromEntryForCompaction,
 	readPersistedCompactionUserFacts,
 	renderFactsBlock,
 } from "./extraction.ts";
@@ -56,7 +53,6 @@ import {
 	createFileOps,
 	extractFileOpsFromMessage,
 	type FileOperations,
-	isPlainRecord,
 	SUMMARIZATION_PROMPT,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversation,
@@ -122,37 +118,6 @@ function extractFileOperations(
 	}
 
 	return fileOps;
-}
-
-// ============================================================================
-// Message Extraction
-// ============================================================================
-
-/**
- * Extract AgentMessage from an entry if it produces one.
- * Returns undefined for entries that don't contribute to LLM context.
- */
-function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
-	if (entry.type === "message") {
-		return entry.message;
-	}
-	if (entry.type === "custom_message") {
-		return createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp);
-	}
-	if (entry.type === "branch_summary") {
-		return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
-	}
-	if (entry.type === "compaction") {
-		return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, entry.details);
-	}
-	return undefined;
-}
-
-function getMessageFromEntryForCompaction(entry: SessionEntry): AgentMessage | undefined {
-	if (entry.type === "compaction") {
-		return undefined;
-	}
-	return getMessageFromEntry(entry);
 }
 
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
@@ -468,6 +433,10 @@ export function hardCompactionTriggerTokens(
 	return triggerTokens === undefined ? reserveTrigger : Math.min(reserveTrigger, triggerTokens);
 }
 
+export function earlyCompactionTriggerTokens(contextWindow: number, { triggerPercent: pct = 0 }: CompactionSettings) {
+	return pct > 0 && pct < 1 ? Math.floor(contextWindow * pct) : undefined;
+}
+
 /** Classify why compaction is needed so callers never confuse a cost optimization with capacity. */
 export function assessCompactionNeed(
 	contextTokens: number,
@@ -480,17 +449,11 @@ export function assessCompactionNeed(
 	// Hard trigger: near-full, or a caller-supplied lower override. Always compacts (avoid overflow).
 	if (contextTokens > hardCompactionTriggerTokens(contextWindow, settings, triggerTokens)) return "hard";
 
-	// Early fractional trigger: bounds per-turn input cost on large-window models, gated by anti-thrashing.
-	const pct = settings.triggerPercent ?? 0;
-	if (pct > 0 && pct < 1) {
-		const fractionalTrigger = Math.floor(contextWindow * pct);
-		if (contextTokens > fractionalTrigger) {
-			// Projected saving ≈ the non-protected fraction (everything but the recent tail we keep).
-			const projectedSavings = contextTokens > 0 ? 1 - settings.keepRecentTokens / contextTokens : 0;
-			return projectedSavings >= MIN_COMPACTION_SAVINGS ? "early" : "none";
-		}
-	}
-	return "none";
+	const early = earlyCompactionTriggerTokens(contextWindow, settings);
+	if (early === undefined || !(contextTokens > early)) return "none";
+	// The protected recent tail cannot contribute savings.
+	const savings = contextTokens > 0 ? 1 - settings.keepRecentTokens / contextTokens : 0;
+	return savings >= MIN_COMPACTION_SAVINGS ? "early" : "none";
 }
 
 export function shouldCompact(
@@ -750,7 +713,7 @@ export function findCutPoint(
 		if (prevEntry.type === "compaction") {
 			break;
 		}
-		if (getMessageFromEntry(prevEntry)) {
+		if (getMessageFromEntryForCompaction(prevEntry)) {
 			// Context-bearing host records are messages too; pulling them across the cut defeats
 			// the recent-token bound and can split an exchange protected by findValidCutPoints.
 			break;
@@ -822,7 +785,7 @@ function buildStructuredSummarizationContext(promptText: string, context: Contex
 	};
 }
 
-async function completeSummarization(
+export async function completeSummarization(
 	model: Model<any>,
 	context: Context,
 	options: SimpleStreamOptions,
@@ -837,71 +800,36 @@ async function completeSummarization(
 	return stream.result();
 }
 
-function accountAndValidateSummarization(
-	response: AssistantMessage,
-	usage: Usage | undefined,
-	failureLabel: string,
-): AssistantMessage {
+async function completeSummarizationPrompt(
+	prompt: string | { context: Context; request: StructuredCompactionRequest },
+	model: Model<any>,
+	maxTokens: number,
+	apiKey: string | undefined,
+	headers: Record<string, string> | undefined,
+	signal: AbortSignal | undefined,
+	thinkingLevel: ThinkingLevel | undefined,
+	streamFn: StreamFn | undefined,
+	completion: CompactionCompletion | undefined,
+	usage?: Usage,
+): Promise<AssistantMessage> {
+	const structured = typeof prompt !== "string" ? prompt : undefined;
+	const response = await completeSummarization(
+		model,
+		typeof prompt === "string"
+			? {
+					systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
+					messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
+				}
+			: prompt.context,
+		createSummarizationOptions(model, maxTokens, apiKey, headers, signal, thinkingLevel, structured?.request),
+		streamFn,
+		completion,
+	);
 	if (usage) addUsage(usage, response.usage);
 	if (response.stopReason === "error") {
-		throw new Error(`${failureLabel} failed: ${response.errorMessage || "Unknown error"}`);
+		throw new Error(`Summarization failed: ${response.errorMessage || "Unknown error"}`);
 	}
 	return response;
-}
-
-async function completeSummarizationPrompt(
-	promptText: string,
-	model: Model<any>,
-	maxTokens: number,
-	apiKey: string | undefined,
-	headers: Record<string, string> | undefined,
-	signal: AbortSignal | undefined,
-	thinkingLevel: ThinkingLevel | undefined,
-	streamFn: StreamFn | undefined,
-	completion: CompactionCompletion | undefined,
-	usage?: Usage,
-	failureLabel = "Summarization",
-): Promise<AssistantMessage> {
-	const response = await completeSummarization(
-		model,
-		{
-			systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
-			messages: [
-				{
-					role: "user",
-					content: [{ type: "text", text: promptText }],
-					timestamp: Date.now(),
-				},
-			],
-		},
-		createSummarizationOptions(model, maxTokens, apiKey, headers, signal, thinkingLevel),
-		streamFn,
-		completion,
-	);
-	return accountAndValidateSummarization(response, usage, failureLabel);
-}
-
-async function completeStructuredSummarizationPrompt(
-	context: Context,
-	request: StructuredCompactionRequest,
-	model: Model<any>,
-	maxTokens: number,
-	apiKey: string | undefined,
-	headers: Record<string, string> | undefined,
-	signal: AbortSignal | undefined,
-	thinkingLevel: ThinkingLevel | undefined,
-	streamFn: StreamFn | undefined,
-	completion: CompactionCompletion | undefined,
-	usage?: Usage,
-): Promise<AssistantMessage> {
-	const response = await completeSummarization(
-		model,
-		context,
-		createSummarizationOptions(model, maxTokens, apiKey, headers, signal, thinkingLevel, request),
-		streamFn,
-		completion,
-	);
-	return accountAndValidateSummarization(response, usage, "Summarization");
 }
 
 function finalizeSummaryResponse(
@@ -1043,9 +971,8 @@ export async function generateSummaryWithUsage(
 			.map((candidate) => buildStructuredSummarizationContext(promptSuffix, candidate))
 			.find((candidate) => estimateProviderRequestTokens(candidate, model) <= inputBound);
 		if (structuredContext) {
-			const response = await completeStructuredSummarizationPrompt(
-				structuredContext,
-				structuredRequest,
+			const response = await completeSummarizationPrompt(
+				{ context: structuredContext, request: structuredRequest },
 				model,
 				maxTokens,
 				apiKey,
@@ -1159,10 +1086,11 @@ function getSummaryBudget(
 	return Math.max(1, Math.min(demandBudget, ceiling, modelMaxTokens));
 }
 
-function getEffectiveContextWindow(model: Model<any>): number {
+export function getEffectiveContextWindow(model: Model<any>, measured?: number): number {
 	const registered = model.contextWindow > 0 ? model.contextWindow : Number.POSITIVE_INFINITY;
 	const served = (model as { servedContextWindow?: unknown }).servedContextWindow;
-	return typeof served === "number" && served > 0 ? Math.min(registered, served) : registered;
+	const limit = typeof served === "number" && served > 0 ? Math.min(registered, served) : registered;
+	return measured && measured > 0 ? Math.min(limit, measured) : limit;
 }
 
 function getSummarizerInputBound(model: Model<any>, maxTokens: number): number {
@@ -1173,14 +1101,11 @@ function getSummarizerInputBound(model: Model<any>, maxTokens: number): number {
 }
 
 /**
- * Whether a candidate summarizer can ingest a summarization input of the given size in ONE
- * request (unchunked), using the same window arithmetic as {@link getSummarizerInputBound} with
- * the worst-case (facts-scaled) summary budget. Hosts use this at SELECTION time: a model that
- * fails this must not be handed the job — chunking cannot rescue recall-gated summarization, and
- * local servers silently truncate over-window prompts instead of erroring.
+ * Check single-request capacity against the worst-case summary budget. Local servers can
+ * silently truncate oversized prompts, so automatic selection must reject an undersized model.
  */
-export function summarizerCanIngest(model: Model<any>, estimatedInputTokens: number): boolean {
-	const contextWindow = getEffectiveContextWindow(model);
+export function summarizerCanIngest(model: Model<any>, estimatedInputTokens: number, measured?: number): boolean {
+	const contextWindow = getEffectiveContextWindow(model, measured);
 	if (contextWindow === Number.POSITIVE_INFINITY) return true;
 	return estimatedInputTokens <= contextWindow - SUMMARY_BUDGET_MAX_TOKENS - SUMMARIZER_PROMPT_MARGIN_TOKENS;
 }

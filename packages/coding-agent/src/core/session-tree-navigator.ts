@@ -327,11 +327,7 @@ export class SessionTreeNavigator {
 					summaryUsageCommitted = true;
 					summaryEntry = sessionManager.getEntry(summaryId) as BranchSummaryEntry;
 					labelTargetId = summaryId;
-				} else if (newLeafId === null) {
-					// No summary, navigating to root - reset leaf
-					sessionManager.resetLeaf();
 				} else {
-					// No summary, navigating to non-root
 					sessionManager.branch(newLeafId);
 				}
 

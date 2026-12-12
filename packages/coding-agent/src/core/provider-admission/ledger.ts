@@ -10,7 +10,7 @@ import { isPlainRecord } from "../util/value-guards.ts";
 import { splitProviderAccountKey } from "./account-key.ts";
 import { retainDirectoryWatch } from "./admission-watch.ts";
 import type { ProviderRequestLane } from "./lane-context.ts";
-import { readProviderAdmissionRecord } from "./record-storage.ts";
+import { readProviderAdmissionRecord, safeSegment } from "./record-storage.ts";
 
 /**
  * Machine-wide record of the provider requests currently in flight from every pi process on this
@@ -76,13 +76,13 @@ export function providerAdmissionDir(agentDir: string): string {
 	return stateFile(agentDir, "provider-admission");
 }
 
+export function providerExhaustionsDir(agentDir: string): string {
+	return join(providerAdmissionDir(agentDir), "exhausted");
+}
+
 /** The account key an entry was registered under. */
 export function entryKey(entry: Pick<ProviderAdmissionEntry, "provider" | "account">): string {
 	return entry.account ? `${entry.provider}#${entry.account}` : entry.provider;
-}
-
-export function safeSegment(value: string): string {
-	return value.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) || "provider";
 }
 
 function isEntry(value: unknown): value is ProviderAdmissionEntry {

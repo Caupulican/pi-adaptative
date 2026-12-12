@@ -5,15 +5,9 @@
  * a summary of the branch being left so context isn't lost.
  */
 
-import { completeSimple } from "@caupulican/pi-ai/stream";
-import type { AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@caupulican/pi-ai/types";
+import type { AssistantMessage, Model, Usage } from "@caupulican/pi-ai/types";
 import type { StreamFn } from "../loop-config.ts";
-import {
-	convertToLlm,
-	createBranchSummaryMessage,
-	createCompactionSummaryMessage,
-	createCustomMessage,
-} from "../messages.ts";
+import { convertToLlm, createCompactionSummaryMessage } from "../messages.ts";
 import {
 	classifyFailure,
 	computeRetryDelayMs,
@@ -27,7 +21,8 @@ import type { TimerPort } from "../timer-port.ts";
 import type { AgentMessage } from "../types.ts";
 import { addUsage, combineUsage, createEmptyUsage } from "../usage.ts";
 import { captureUsageComponent, type UsageComponent } from "../usage-components.ts";
-import { estimateTokens } from "./compaction.ts";
+import { completeSummarization, estimateTokens } from "./compaction.ts";
+import { getMessageFromEntryForCompaction } from "./extraction.ts";
 import {
 	addPersistedFileOperations,
 	computeFileLists,
@@ -163,40 +158,6 @@ export function collectEntriesForBranchSummary(
 	return { entries, commonAncestorId };
 }
 
-// ============================================================================
-// Entry to Message Conversion
-// ============================================================================
-
-/**
- * Extract AgentMessage from a session entry.
- * Similar to getMessageFromEntry in compaction.ts but also handles compaction entries.
- */
-function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
-	switch (entry.type) {
-		case "message":
-			// Skip tool results - context is in assistant's tool call
-			if (entry.message.role === "toolResult") return undefined;
-			return entry.message;
-
-		case "custom_message":
-			return createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp);
-
-		case "branch_summary":
-			return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
-
-		case "compaction":
-			return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, entry.details);
-
-		// These don't contribute to conversation content
-		case "thinking_level_change":
-		case "model_change":
-		case "custom":
-		case "label":
-		case "session_info":
-			return undefined;
-	}
-}
-
 /**
  * Prepare entries for summarization with token budget.
  *
@@ -228,8 +189,12 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 	// Append in reverse chronology and reverse once so large branches stay linear.
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		const message = getMessageFromEntry(entry);
-		if (!message) continue;
+		// Branches include prior compactions and keep the tool call without its result.
+		const message =
+			entry.type === "compaction"
+				? createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, entry.details)
+				: getMessageFromEntryForCompaction(entry);
+		if (!message || message.role === "toolResult") continue;
 
 		// Extract file ops from assistant messages (tool calls)
 		extractFileOpsFromMessage(message, fileOps);
@@ -297,17 +262,6 @@ Concise. Preserve exact paths/function names/errors.`;
  * @param entries - Session entries to summarize (chronological order)
  * @param options - Generation options
  */
-async function completeBranchSummary(
-	model: Model<any>,
-	context: Context,
-	options: SimpleStreamOptions,
-	streamFn?: StreamFn,
-): Promise<AssistantMessage> {
-	if (!streamFn) return completeSimple(model, context, options);
-	const stream = await streamFn(model, context, options);
-	return stream.result();
-}
-
 export async function generateBranchSummary(
 	entries: SessionEntry[],
 	options: GenerateBranchSummaryOptions,
@@ -367,7 +321,7 @@ export async function generateBranchSummary(
 	const usage = createEmptyUsage();
 	const usageComponents: UsageComponent[] = [];
 	for (let attempt = 1; attempt <= DEFAULT_RETRY_POLICY.maxAttempts; attempt++) {
-		response = await completeBranchSummary(
+		response = await completeSummarization(
 			model,
 			{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
 			{ apiKey, headers, signal, maxTokens: 2048 },
@@ -382,9 +336,7 @@ export async function generateBranchSummary(
 		const classified = classifyFailure({ message: response.errorMessage ?? "", provider: response.provider });
 		if (!classified.retryable || signal.aborted || attempt >= DEFAULT_RETRY_POLICY.maxAttempts) break;
 		try {
-			const delayMs = computeRetryDelayMs(DEFAULT_RETRY_POLICY, attempt, {
-				retryAfterMs: classified.retryAfterMs,
-			});
+			const delayMs = computeRetryDelayMs(DEFAULT_RETRY_POLICY, attempt, classified);
 			await sleepAbortable(delayMs, signal, timers);
 		} catch (error) {
 			if (signal.aborted) return { aborted: true, usage, usageComponents };

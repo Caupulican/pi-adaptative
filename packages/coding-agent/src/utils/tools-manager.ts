@@ -1,10 +1,8 @@
-import { createHash } from "node:crypto";
 import chalk from "chalk";
 import { type SpawnSyncReturns, spawnSync } from "child_process";
 import {
 	accessSync,
 	chmodSync,
-	createReadStream,
 	createWriteStream,
 	existsSync,
 	constants as fsConstants,
@@ -21,6 +19,8 @@ import { Readable } from "stream";
 import { pipeline } from "stream/promises";
 import { getAgentDir, getBinDir } from "../config.ts";
 import { cacheDir as agentCacheDir, cacheFile, hostTransitionsFile } from "../core/agent-paths.ts";
+import { KeyedSingleFlight } from "../core/models/runtime-operation-coordinator.ts";
+import { sha256File } from "../kernel/storage/bounded-file.ts";
 import { ensureManagedJscpd, JSCPD_VERSION } from "./bundled-jscpd.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "./child-process.ts";
 import { publishHostFile, publishHostTree } from "./host-tree-publication.ts";
@@ -31,10 +31,6 @@ import {
 import { getProcessWorkRun } from "./work-directory.ts";
 import { extractZipFile } from "./zip-extractor.ts";
 
-/** Read per call: the agent directory can differ between callers in one process (tests, SDK hosts). */
-function managedToolsDir(): string {
-	return getBinDir();
-}
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 const COMMAND_PROBE_TIMEOUT_MS = 5_000;
 export const BITWARDEN_CLI_VERSION = "2026.10.1";
@@ -270,7 +266,7 @@ export function getToolDownloadKind(tool: ManagedToolName, targetPlatform: strin
 export function getManagedToolBinaryPath(
 	tool: ManagedToolName,
 	targetPlatform: string = platform(),
-	toolsDir: string = managedToolsDir(),
+	toolsDir: string = getBinDir(),
 ): string {
 	const config = TOOLS[tool];
 	const root =
@@ -585,14 +581,7 @@ async function downloadFile(url: string, dest: string): Promise<void> {
 }
 
 export async function verifyFileSha256(filePath: string, expectedSha256: string): Promise<boolean> {
-	const hash = createHash("sha256");
-	await new Promise<void>((resolve, reject) => {
-		const stream = createReadStream(filePath);
-		stream.on("data", (chunk) => hash.update(chunk));
-		stream.once("error", reject);
-		stream.once("end", resolve);
-	});
-	return hash.digest("hex") === expectedSha256.toLowerCase();
+	return (await sha256File(filePath)) === expectedSha256.toLowerCase();
 }
 
 function findBinaryRecursively(rootDir: string, binaryFileName: string): string | null {
@@ -656,13 +645,13 @@ async function extractZipArchive(archivePath: string, extractDir: string, assetN
 }
 
 /** Move a verified upstream standalone executable into Pi's managed bin directory. */
-export function installStandaloneBinaryAsset(
+function installStandaloneBinaryAsset(
 	downloadedPath: string,
 	binaryPath: string,
-	targetPlatform: string = platform(),
+	targetPlatform: string,
+	agentDir: string,
 ): void {
 	if (targetPlatform !== "win32") chmodSync(downloadedPath, 0o755);
-	const agentDir = getAgentDir();
 	const publication = publishHostFile(
 		downloadedPath,
 		binaryPath,
@@ -676,9 +665,8 @@ export function installStandaloneBinaryAsset(
 }
 
 /** Publish the verified archive's application directory together, without overwriting a live generation. */
-export function installToolArchiveDirectory(extractedBinary: string, binaryPath: string): void {
+function installToolArchiveDirectory(extractedBinary: string, binaryPath: string, agentDir: string): void {
 	if (!statSync(extractedBinary).isFile()) throw new Error("Managed archive executable is not a regular file.");
-	const agentDir = getAgentDir();
 	const publication = publishHostTree(
 		dirname(extractedBinary),
 		dirname(binaryPath),
@@ -689,25 +677,11 @@ export function installToolArchiveDirectory(extractedBinary: string, binaryPath:
 	if (!publication.attributed) throw new Error("Managed archive publication could not be attributed.");
 }
 
-// Download and install a tool
-const toolDownloadPromises = new Map<ManagedToolName, Promise<string | undefined>>();
+// SDK sessions can install the same tool into different managed roots in one process.
+const toolInstalls = new KeyedSingleFlight<string | undefined>();
 
-export function runExclusiveToolDownload(
-	tool: ManagedToolName,
-	installer: () => Promise<string | undefined>,
-): Promise<string | undefined> {
-	const existing = toolDownloadPromises.get(tool);
-	if (existing) return existing;
-	const promise = installer().finally(() => {
-		if (toolDownloadPromises.get(tool) === promise) {
-			toolDownloadPromises.delete(tool);
-		}
-	});
-	toolDownloadPromises.set(tool, promise);
-	return promise;
-}
-
-async function downloadTool(tool: ManagedToolName): Promise<string> {
+async function downloadTool(tool: ManagedToolName, binaryPath: string): Promise<string> {
+	const agentDir = getAgentDir();
 	const config: ToolConfig = TOOLS[tool];
 	if (!config) throw new Error(`Unknown tool: ${tool}`);
 
@@ -724,10 +698,9 @@ async function downloadTool(tool: ManagedToolName): Promise<string> {
 	}
 
 	const downloadUrl = `https://github.com/${config.repo}/releases/download/${config.tagPrefix}${version}/${assetName}`;
-	const downloadWorkDir = getProcessWorkRun(getAgentDir(), "downloads", "tools").path;
+	const downloadWorkDir = getProcessWorkRun(agentDir, "downloads", "tools").path;
 	const archivePath = join(downloadWorkDir, assetName);
 	const binaryExt = plat === "win32" ? ".exe" : "";
-	const binaryPath = getManagedToolBinaryPath(tool, plat);
 
 	// Download and verify pinned artifacts before extraction.
 	await downloadFile(downloadUrl, archivePath);
@@ -741,7 +714,7 @@ async function downloadTool(tool: ManagedToolName): Promise<string> {
 
 	if (getToolDownloadKind(tool, plat) === "binary") {
 		try {
-			installStandaloneBinaryAsset(archivePath, binaryPath, plat);
+			installStandaloneBinaryAsset(archivePath, binaryPath, plat, agentDir);
 		} finally {
 			rmSync(archivePath, { force: true });
 		}
@@ -770,30 +743,14 @@ async function downloadTool(tool: ManagedToolName): Promise<string> {
 		const binaryFileName = config.binaryName + binaryExt;
 		const extractedDir = join(extractDir, assetName.replace(/\.(tar\.gz|zip)$/, ""));
 		const extractedBinaryCandidates = [join(extractedDir, binaryFileName), join(extractDir, binaryFileName)];
-		let extractedBinary = extractedBinaryCandidates.find((candidate) => existsSync(candidate));
-
-		if (!extractedBinary) {
-			extractedBinary = findBinaryRecursively(extractDir, binaryFileName) ?? undefined;
-		}
-
-		if (extractedBinary) {
-			if (plat !== "win32") chmodSync(extractedBinary, 0o755);
-			if (config.installLayout?.(plat) === "directory") installToolArchiveDirectory(extractedBinary, binaryPath);
-			else {
-				const agentDir = getAgentDir();
-				const publication = publishHostFile(
-					extractedBinary,
-					binaryPath,
-					join(agentDir, "npm"),
-					hostTransitionsFile(agentDir),
-					{ replaceExisting: true },
-				);
-				if (publication.status === "failed")
-					throw new Error(`Failed to publish managed binary: ${publication.reason}`);
-			}
-		} else {
+		const extractedBinary =
+			extractedBinaryCandidates.find(existsSync) ?? findBinaryRecursively(extractDir, binaryFileName);
+		if (!extractedBinary)
 			throw new Error(`Binary not found in archive: expected ${binaryFileName} under ${extractDir}`);
-		}
+		if (config.installLayout?.(plat) === "directory") {
+			if (plat !== "win32") chmodSync(extractedBinary, 0o755);
+			installToolArchiveDirectory(extractedBinary, binaryPath, agentDir);
+		} else installStandaloneBinaryAsset(extractedBinary, binaryPath, plat, agentDir);
 	} finally {
 		// Cleanup
 		rmSync(archivePath, { force: true });
@@ -829,26 +786,25 @@ async function installTermuxManagedTool(tool: ManagedToolName, silent: boolean):
 	return getToolPath(tool) ?? undefined;
 }
 
-function reportManagedDownloadFailure(name: string, error: unknown, silent: boolean): string {
-	const message = `Failed to download ${name}: ${error instanceof Error ? error.message : String(error)}`;
-	if (!silent) console.log(chalk.yellow(message));
-	return message;
-}
-
 /** Ensure a tool is available while retaining the exact bounded provisioning outcome for callers. */
 export async function ensureToolWithDiagnostics(
 	tool: ManagedToolName,
 	silent: boolean = false,
 ): Promise<ManagedToolResolution> {
+	const failed = (
+		message: string,
+		failureCode: ManagedToolProvisionFailureCode,
+		fallback?: string | null,
+	): ManagedToolResolution => {
+		if (!silent) console.log(chalk.yellow(message));
+		return fallback ? { status: "available", path: fallback } : { status: "unavailable", failureCode, message };
+	};
 	if (tool === "jscpd") {
 		try {
 			return { status: "available", path: ensureManagedJscpd() };
 		} catch (error) {
 			const message = `Failed to provision jscpd: ${error instanceof Error ? error.message : String(error)}`;
-			if (!silent) {
-				console.log(chalk.yellow(message));
-			}
-			return { status: "unavailable", failureCode: "installation_failed", message };
+			return failed(message, "installation_failed");
 		}
 	}
 	const config = TOOLS[tool];
@@ -857,116 +813,57 @@ export async function ensureToolWithDiagnostics(
 	}
 
 	const existingPath = getToolPath(tool);
+	const managedPath = getManagedToolBinaryPath(tool);
+	const android = platform() === "android";
+	let notice = `${config.name} not found. Downloading...`;
 	if (existingPath) {
-		const probedVersion = probeVersion(existingPath);
-		const comparison = compareReportedToolVersion(probedVersion, config.pinnedVersion);
-		if (comparison === "current" || comparison === "newer") {
+		const comparison = compareReportedToolVersion(probeVersion(existingPath), config.pinnedVersion);
+		if (
+			comparison === "current" ||
+			comparison === "newer" ||
+			(comparison === "unknown" && resolve(existingPath) !== resolve(managedPath))
+		)
 			return { status: "available", path: existingPath };
-		}
-
-		const managedPath = getManagedToolBinaryPath(tool);
-		const isManaged = existingPath === managedPath || resolve(existingPath) === resolve(managedPath);
-		if (comparison === "unknown" && !isManaged) {
-			return { status: "available", path: existingPath };
-		}
-
-		// Refresh existing path
 		if (isOfflineModeEnabled()) {
-			if (!silent && comparison === "older") {
+			if (!silent && comparison === "older")
 				console.log(chalk.yellow(`${config.name} is behind the pin and offline mode is keeping it.`));
-			}
 			return { status: "available", path: existingPath };
 		}
-
-		if (platform() === "android") {
-			return { status: "available", path: existingPath };
-		}
-
-		if (!silent) {
-			if (comparison === "older") {
-				console.log(chalk.dim(`${config.name} reported version is behind the pin. Downloading...`));
-			} else {
-				console.log(chalk.dim(`Downloading ${config.name}...`));
-			}
-		}
-
-		try {
-			const path = await runExclusiveToolDownload(tool, () => downloadTool(tool));
-			if (path) {
-				if (!silent) {
-					console.log(chalk.dim(`${config.name} installed to ${path}`));
-				}
-				return { status: "available", path };
-			}
-			if (!silent) {
-				console.log(chalk.yellow(`Failed to download ${config.name}: binary was not found.`));
-			}
-			return { status: "available", path: existingPath };
-		} catch (e) {
-			reportManagedDownloadFailure(config.name, e, silent);
-			return { status: "available", path: existingPath };
-		}
-	}
-
-	if (isOfflineModeEnabled()) {
+		if (android) return { status: "available", path: existingPath };
+		notice =
+			comparison === "older"
+				? `${config.name} reported version is behind the pin. Downloading...`
+				: `Downloading ${config.name}...`;
+	} else if (isOfflineModeEnabled()) {
 		const message = `${config.name} not found. Offline mode enabled, skipping download.`;
-		if (!silent) {
-			console.log(chalk.yellow(message));
-		}
-		return { status: "unavailable", failureCode: "offline", message };
+		return failed(message, "offline");
 	}
 
-	// On Android/Termux, upstream Linux archives target glibc/musl rather than Bionic.
-	// uv is a required managed runtime and the user explicitly authorized provisioning it;
-	// preserve guide-only behavior for optional search tools.
-	if (platform() === "android") {
-		if (tool !== "uv") {
-			const packageName = TERMUX_PACKAGES[tool];
-			const message = packageName
-				? `${config.name} not found. Install with: pkg install ${packageName}`
-				: `${config.name} is not available as a supported managed tool on Android.`;
-			if (!silent) console.log(chalk.yellow(message));
-			return { status: "unavailable", failureCode: "unsupported_platform", message };
-		}
-		try {
-			const installedPath = await runExclusiveToolDownload(tool, () => installTermuxManagedTool(tool, silent));
-			return installedPath
-				? { status: "available", path: installedPath }
-				: {
-						status: "unavailable",
-						failureCode: "not_found_after_install",
-						message: `${config.name} installation completed but the binary was not found.`,
-					};
-		} catch (error) {
-			const message = `Failed to install ${config.name}: ${error instanceof Error ? error.message : String(error)}`;
-			if (!silent) {
-				console.log(chalk.yellow(message));
-			}
-			return { status: "unavailable", failureCode: "installation_failed", message };
-		}
+	// Termux uses its own packages. Only the required uv runtime is installed automatically.
+	if (android && tool !== "uv") {
+		const packageName = TERMUX_PACKAGES[tool];
+		const message = packageName
+			? `${config.name} not found. Install with: pkg install ${packageName}`
+			: `${config.name} is not available as a supported managed tool on Android.`;
+		return failed(message, "unsupported_platform");
 	}
-
-	// Tool not found - download it
-	if (!silent) {
-		console.log(chalk.dim(`${config.name} not found. Downloading...`));
-	}
-
+	if (!silent && !android) console.log(chalk.dim(notice));
 	try {
-		const path = await runExclusiveToolDownload(tool, () => downloadTool(tool));
-		if (!silent) {
-			console.log(chalk.dim(`${config.name} installed to ${path}`));
+		const path = await toolInstalls.run(android ? tool : resolve(managedPath), () =>
+			android ? installTermuxManagedTool(tool, silent) : downloadTool(tool, managedPath),
+		);
+		if (path) {
+			if (!silent && !android) console.log(chalk.dim(`${config.name} installed to ${path}`));
+			return { status: "available", path };
 		}
-		return path
-			? { status: "available", path }
-			: {
-					status: "unavailable",
-					failureCode: "not_found_after_install",
-					message: `${config.name} installation completed but the binary was not found.`,
-				};
-	} catch (e) {
-		const message = reportManagedDownloadFailure(config.name, e, silent);
-		return { status: "unavailable", failureCode: "installation_failed", message };
+		const message = `${config.name} installation completed but the binary was not found.`;
+		if (!silent && existingPath) console.log(chalk.yellow(message));
+		if (!existingPath) return { status: "unavailable", failureCode: "not_found_after_install", message };
+	} catch (error) {
+		const message = `Failed to ${android ? "install" : "download"} ${config.name}: ${error instanceof Error ? error.message : String(error)}`;
+		return failed(message, "installation_failed", existingPath);
 	}
+	return { status: "available", path: existingPath };
 }
 
 /**

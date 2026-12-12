@@ -1,21 +1,17 @@
 import { mkdir as fsMkdir, writeFile as fsWriteFile } from "node:fs/promises";
 import { Container, Text } from "@caupulican/pi-tui";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { type AgentTool, createAgentToolFailureRecoveryAuthority } from "../../kernel/types.ts";
+import type { AgentTool } from "../../kernel/types.ts";
 import { keyHint } from "../../presentation/keybinding-hints.ts";
 import { getLanguageFromPath, highlightCode, type Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
 import {
-	FILE_MISSING_CREATE_RECOVERY_TARGET_KIND,
-	type FileFailureRecoveryAuthority,
-	selectFileFailureRecoveryAuthority,
-	WORKSPACE_MUTATED_RECOVERY_TARGET_KIND,
-	WRITE_RETARGET_RECOVERY_TARGET_KIND,
-} from "./file-failure-recovery.ts";
-import {
+	assertMutationActive,
+	bindFileMutation,
 	type FileContentReference,
-	FileMutationIntentController,
+	type FileMutationIntentController,
 	FileMutationPreflightError,
+	type FileMutationToolOptions,
 	resolveMutationPathTarget,
 } from "./file-mutation-intent.ts";
 import { traceToolCalls, trimTrailingEmptyLines } from "./read.ts";
@@ -29,14 +25,7 @@ const defaultWriteOperations: WriteOperations = {
 	mkdir: (dir) => fsMkdir(dir, { recursive: true }).then(() => {}),
 };
 
-export interface WriteToolOptions {
-	/** Custom operations for file writing. Default: local filesystem */
-	operations?: WriteOperations;
-	/** Shared backend identity for exact cross-tool recovery with custom operations. */
-	failureRecoveryAuthority?: FileFailureRecoveryAuthority;
-	/** Session-owned harness preflight and exact-content-reference authority. */
-	intentController?: FileMutationIntentController;
-}
+export type WriteToolOptions = FileMutationToolOptions<WriteOperations>;
 
 type WriteHighlightCache = {
 	argsRef: unknown;
@@ -263,16 +252,7 @@ function buildWriteToolDefinition(
 	options?: WriteToolOptions,
 ): ToolDefinition<typeof writeSchema, WriteToolDetails> {
 	const ops = options?.operations ?? defaultWriteOperations;
-	const failureRecoveryAuthority = selectFileFailureRecoveryAuthority(
-		options?.operations !== undefined,
-		options?.failureRecoveryAuthority,
-	);
-	if (options?.operations && !options.intentController) {
-		throw new Error("Custom write operations require a matching file mutation intent controller.");
-	}
-	const intentController = options?.intentController ?? new FileMutationIntentController();
-	intentController.assertOperationsDialect(options?.operations !== undefined);
-	const retargetRecoveryAuthority = createAgentToolFailureRecoveryAuthority();
+	const { intentController, failureRecovery } = bindFileMutation("write", cwd, options);
 	return {
 		name: "write",
 		label: "write",
@@ -282,45 +262,7 @@ function buildWriteToolDefinition(
 		neverDefer: true,
 		parameters: writeSchema,
 		mutationTarget: resolveMutationPathTarget,
-		failureRecovery: {
-			getFailureTargets: (params, failure) =>
-				failure.failureCode === "mutation_retarget_required"
-					? [
-							{
-								authority: retargetRecoveryAuthority,
-								kind: WRITE_RETARGET_RECOVERY_TARGET_KIND,
-								scope: intentController.resolvePath(params.path, cwd),
-							},
-						]
-					: [],
-			actions: [
-				{
-					kind: "correct",
-					authority: retargetRecoveryAuthority,
-					targetKind: WRITE_RETARGET_RECOVERY_TARGET_KIND,
-					instruction:
-						"Use write with the retained payloadRef and a corrected new path; write cannot overwrite an existing entry.",
-				},
-				...(failureRecoveryAuthority
-					? [
-							{
-								kind: "repair" as const,
-								authority: failureRecoveryAuthority.contractAuthority,
-								targetKind: FILE_MISSING_CREATE_RECOVERY_TARGET_KIND,
-								instruction:
-									"If the failed tool invited creation of this exact missing file and its content is known, create it with write.",
-							},
-							{
-								kind: "repair" as const,
-								authority: failureRecoveryAuthority.contractAuthority,
-								targetKind: WORKSPACE_MUTATED_RECOVERY_TARGET_KIND,
-								instruction:
-									"When a command failed because workspace contents need repair, create the required file and rerun that exact command.",
-							},
-						]
-					: []),
-			],
-		},
+		failureRecovery,
 		async execute(toolCallId, input: WriteToolInput, signal?: AbortSignal, _onUpdate?, _ctx?) {
 			const { path } = input;
 			const absolutePath = intentController.resolvePath(path, cwd);
@@ -341,18 +283,10 @@ function buildWriteToolDefinition(
 				return await intentController.withMutationQueue(
 					absolutePath,
 					async () => {
-						// Do not reject from an abort event listener here: that would release the
-						// mutation queue while an in-flight filesystem operation may still finish.
-						// Checking signal.aborted after each await observes the same aborts while
-						// keeping the queue locked until the current operation has settled.
-						const throwIfAborted = (): void => {
-							if (signal?.aborted) throw new Error("Operation aborted");
-						};
-
-						throwIfAborted();
+						assertMutationActive(signal);
 						await intentController.assertCurrent(lease, signal);
 						await ops.mkdir(intentController.parentPath(absolutePath));
-						throwIfAborted();
+						assertMutationActive(signal);
 
 						let contentReference: FileContentReference;
 						try {
@@ -378,7 +312,7 @@ function buildWriteToolDefinition(
 							}
 							throw error;
 						}
-						throwIfAborted();
+						assertMutationActive(signal);
 
 						const byteCount = contentReference.byteLength;
 						return {

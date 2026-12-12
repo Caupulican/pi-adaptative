@@ -9,11 +9,12 @@ import type {
 	WorkerReportRequirementStatus,
 } from "../autonomy/contracts.ts";
 import { WORKER_UNCERTAIN_MUTATION_OBSERVATION } from "../autonomy/host-findings.ts";
+import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import { recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
 import type { ArtifactContract } from "../orchestration/contracts.ts";
-import { reviewRunVerdict } from "../orchestration/review-verdict.ts";
+import { attemptReviewVerdict } from "../orchestration/review-verdict.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
-import { attemptVerification } from "../orchestration/verification-identity.ts";
+import { NONTERMINAL_WORKER_ATTEMPT_STATUSES } from "../orchestration/task-runtime-state.ts";
 import { type VerifierVerdict, verdictOfReasonCode, verdictReasonCode } from "../orchestration/verification-verdict.ts";
 import { boundedText } from "../util/bounded-line.ts";
 import {
@@ -26,7 +27,6 @@ import { decideNextAction } from "./worker-escalation-policy.ts";
 import {
 	attemptAwaitsVerification,
 	isWorkerTimeoutReasonCode,
-	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
 	projectWorkerAttemptLaneRecord,
 	WORKER_TIMEOUT_BLOCKERS,
 } from "./worker-lane-projection.ts";
@@ -332,7 +332,7 @@ export function projectOutcome(input: ProjectOutcomeInput): Outcome | undefined 
 	const lane = projectWorkerAttemptLaneRecord(snapshot, attempt.attemptId);
 	if (!lane) return undefined;
 	const awaitingVerification = attemptAwaitsVerification(snapshot, attempt);
-	if (!awaitingVerification && (lane.status === "queued" || lane.status === "running")) return undefined;
+	if (!awaitingVerification && isActiveLaneStatus(lane.status)) return undefined;
 	const laneStatus = lane.status as ProjectionLaneStatus | "running";
 	const previous = input.previous && !isOutcomeFromNewerBuild(input.previous) ? input.previous : undefined;
 	const sameAttemptPrevious = previous?.attempts.at(-1)?.attemptId === attempt.attemptId ? previous : undefined;
@@ -341,14 +341,12 @@ export function projectOutcome(input: ProjectOutcomeInput): Outcome | undefined 
 		: sameAttemptPrevious
 			? carriedClaimFacts(sameAttemptPrevious)
 			: undefined;
-	const verification = attemptVerification(snapshot, attempt);
-	// A review run's verdict enters the ledger where a subject's verification does: one verdict for coverage, blocker, status and assurance.
-	const review = verification ? undefined : reviewRunVerdict(snapshot, attempt);
-	const verdict = verification?.verdict ?? review?.kind;
+	const decision = attemptReviewVerdict(snapshot, attempt);
+	const verdict = decision?.verdict;
 	const required = (attempt.dispatch.requirementIds ?? []).slice(0, OUTCOME_LIMITS.maxRequirementIds);
 	const checks = settledChecks(input, sameAttemptPrevious);
 	const coverage = projectCoverage(required, facts, checks, verdict, awaitingVerification, laneStatus);
-	const sourceCodes = collectSourceCodes(attempt, lane.reasonCode, facts, review);
+	const sourceCodes = collectSourceCodes(attempt, lane.reasonCode, facts, decision?.review);
 	const choice = selectBlocker({
 		laneStatus,
 		awaitingVerification,
@@ -382,6 +380,7 @@ export function projectOutcome(input: ProjectOutcomeInput): Outcome | undefined 
 			blocker,
 			coverage,
 			previous,
+			review: decision?.review,
 			checkedIds: new Set(checks.keys()),
 			context: input.ladder,
 			...(input.rungRefusal !== undefined ? { rungRefusal: input.rungRefusal } : {}),
@@ -753,7 +752,6 @@ export function aggregateOutcomes(
 	const uncovered = new Map(
 		children.flatMap((child) => child.coverage.uncovered.map((entry) => [entry.id, entry] as const)),
 	);
-	const assurances = succeeded.map((child) => child.assurance);
 	return withinSerializedBound({
 		v: OUTCOME_VERSION,
 		...identity,
@@ -769,10 +767,8 @@ export function aggregateOutcomes(
 				.filter((id) => !covered.has(id))
 				.map((id) => uncovered.get(id) ?? { id, reason: "not_attempted" }),
 		},
-		assurance:
-			status === "succeeded" && assurances.length > 0 && assurances.every((value) => value === assurances[0])
-				? assurances[0]!
-				: "unverified",
+		// One selected result keeps its evidence. Agreement between labels proves nothing about a combination.
+		assurance: status === "succeeded" && children.length === 1 ? children[0]!.assurance : "unverified",
 		artifacts: children.flatMap((child) => child.artifacts).slice(0, OUTCOME_LIMITS.maxArtifacts),
 		changedFiles: [...new Set(children.flatMap((child) => child.changedFiles))].slice(
 			0,

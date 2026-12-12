@@ -6,7 +6,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import { knowledgeDatabaseFile } from "../agent-paths.ts";
 import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 import type { TimerPort } from "../util/timer-port.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import { KNOWLEDGE_COLLECTION_SCHEMA, KnowledgeCollectionJournal } from "./knowledge-collection-journal.ts";
 import { KnowledgeOriginLookJournal, KnowledgeProposalJournal } from "./knowledge-proposal-journal.ts";
 import {
@@ -26,6 +26,7 @@ import {
 	type KnowledgeSlot,
 	type KnowledgeStorePort,
 	knowledgeAppliesTo,
+	knowledgePrefixEnd,
 	MAX_KNOWLEDGE_CITATIONS,
 	MAX_KNOWLEDGE_PAGE_SIZE,
 	parseKnowledgeRecord,
@@ -61,11 +62,11 @@ function terms(text: string): string[] {
 }
 
 function requireId(id: string): void {
-	if (!/^[a-f0-9]{64}$/.test(id)) throw new TypeError("Invalid knowledge identity");
+	if (!isSha256Hex(id)) throw new TypeError("Invalid knowledge identity");
 }
 
 function requireVersion(value: unknown): number {
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+	if (!isNonNegativeSafeInteger(value)) {
 		throw new TypeError("Invalid knowledge revision");
 	}
 	return value;
@@ -124,43 +125,24 @@ export class KnowledgeStore implements KnowledgeStorePort {
 				db.exec(
 					"PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;",
 				);
-				const version = db.prepare("PRAGMA user_version").get()?.user_version;
-				if (
-					version !== 0 &&
-					version !== 1 &&
-					version !== 2 &&
-					version !== 3 &&
-					version !== 4 &&
-					version !== 5 &&
-					version !== SCHEMA_VERSION
-				)
-					throw new Error("Unsupported ICM knowledge schema");
+				const schemaVersion = (failure: string) => {
+					const version = db.prepare("PRAGMA user_version").get()?.user_version;
+					if (!isNonNegativeSafeInteger(version) || version > SCHEMA_VERSION) throw new Error(failure);
+					return version;
+				};
+				const version = schemaVersion("Unsupported ICM knowledge schema");
 				const store = new KnowledgeStore(db, collectionTime, hasUsageReceipt);
 				let migratedFrom: unknown;
 				if (version !== SCHEMA_VERSION)
 					store.transaction(() => {
-						const lockedVersion = db.prepare("PRAGMA user_version").get()?.user_version;
+						const lockedVersion = schemaVersion("ICM knowledge schema changed during initialization");
 						if (lockedVersion === SCHEMA_VERSION) return;
 						migratedFrom = lockedVersion;
-						if (lockedVersion === 5) {
-							db.exec(SCHEMA_V6);
-							return;
-						}
-						if (lockedVersion === 4) {
-							db.exec(`${SCHEMA_V5} ${SCHEMA_V6}`);
-							return;
-						}
-						if (lockedVersion === 3) {
-							db.exec(`${KNOWLEDGE_WORK_SCHEMA} ${KNOWLEDGE_WINDOW_SCHEMA} ${SCHEMA_V5} ${SCHEMA_V6}`);
-							return;
-						}
 						if (lockedVersion === 1) {
 							db.exec(`ALTER TABLE entries ADD COLUMN identity TEXT;
 						UPDATE entries SET identity=json_array(json_extract(body,'$.subject'),json_extract(body,'$.key')) WHERE body IS NOT NULL;
 						`);
 						}
-						if (lockedVersion !== 0 && lockedVersion !== 1 && lockedVersion !== 2)
-							throw new Error("ICM knowledge schema changed during initialization");
 						if (lockedVersion === 0)
 							db.exec(`
 					CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL CHECK(revision>=0)) STRICT;
@@ -183,10 +165,14 @@ export class KnowledgeStore implements KnowledgeStorePort {
 					) STRICT, WITHOUT ROWID;
 					CREATE TABLE forgotten_sources (id TEXT NOT NULL REFERENCES entries(id), session TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(id,session,source)) STRICT, WITHOUT ROWID;
 				`);
-						db.exec(`CREATE TABLE operation_receipts (
+						if (lockedVersion < 3)
+							db.exec(`CREATE TABLE operation_receipts (
 					 operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, action TEXT NOT NULL CHECK(action IN ('remember','forget')),
 					 entry_id TEXT NOT NULL REFERENCES entries(id), revision INTEGER NOT NULL CHECK(revision>0)
-						) STRICT; ${KNOWLEDGE_COLLECTION_SCHEMA} ${KNOWLEDGE_WORK_SCHEMA} ${KNOWLEDGE_WINDOW_SCHEMA} ${SCHEMA_V5} ${SCHEMA_V6}`);
+						) STRICT; ${KNOWLEDGE_COLLECTION_SCHEMA}`);
+						if (lockedVersion < 4) db.exec(`${KNOWLEDGE_WORK_SCHEMA} ${KNOWLEDGE_WINDOW_SCHEMA}`);
+						if (lockedVersion < 5) db.exec(SCHEMA_V5);
+						db.exec(SCHEMA_V6);
 					});
 				if (migratedFrom !== undefined)
 					harnessLog.info("memory", "knowledge store schema migrated", { from: migratedFrom, to: SCHEMA_VERSION });
@@ -230,10 +216,8 @@ export class KnowledgeStore implements KnowledgeStorePort {
 		return { action: row.action, id: row.entry_id, revision };
 	}
 
-	private recordOperation(
-		receipt: KnowledgeMutationReceipt,
-		operation?: KnowledgeOperation,
-	): KnowledgeMutationReceipt {
+	private commitRevision(receipt: KnowledgeMutationReceipt, operation?: KnowledgeOperation): KnowledgeMutationReceipt {
+		this.db.prepare("UPDATE meta SET revision=revision+1 WHERE id=1").run();
 		if (operation)
 			this.db
 				.prepare("INSERT INTO operation_receipts VALUES(?,?,?,?,?)")
@@ -435,12 +419,11 @@ export class KnowledgeStore implements KnowledgeStorePort {
 
 	resolve(scope: KnowledgeScope, prefix: string): KnowledgeRecord[] {
 		if (!isKnowledgeScope(scope)) throw new TypeError("Invalid knowledge scope");
-		if (!/^[a-f0-9]{8,64}$/.test(prefix)) throw new TypeError("Invalid knowledge identity prefix");
-		// Hex identities sort below "g", so this range is exactly the identities that start with the prefix.
+		const end = knowledgePrefixEnd(prefix, "knowledge");
 		const records = this.db
 			.prepare(`SELECT id,revision,body FROM entries WHERE id>=? AND id<? AND body IS NOT NULL
 			AND audience=? AND project IN('',?) AND role IN('',?) ORDER BY id LIMIT 2`)
-			.all(prefix, `${prefix}g`, scope.audience, scope.project, scope.role)
+			.all(prefix, end, scope.audience, scope.project, scope.role)
 			.map(decode);
 		if (records.some((record) => !record.id.startsWith(prefix) || !knowledgeAppliesTo(record.scope, scope)))
 			throw new Error("Knowledge identity index does not match its records");
@@ -476,11 +459,10 @@ export class KnowledgeStore implements KnowledgeStorePort {
 		requireVersion(expectedRevision);
 		if (record.revision !== expectedRevision + 1) throw new Error("Knowledge revision must advance exactly once");
 		return this.mutate(assertCurrent, signal, operation, (admission) => {
-			if (this.version(record.id) !== expectedRevision) throw new Error("Knowledge changed before commit");
-			const previous = this.get(record.id);
-			const fence = this.db.prepare("SELECT evidence_after FROM entries WHERE id=?").get(record.id)?.evidence_after;
-			if (fence !== undefined && !isKnowledgeTimestamp(fence)) throw new Error("Invalid knowledge evidence barrier");
-			if (fence !== undefined && record.citations.some((citation) => citation.at <= fence))
+			const fence = this.evidenceFence(record.id);
+			if ((fence?.revision ?? 0) !== expectedRevision) throw new Error("Knowledge changed before commit");
+			const previous = fence && !fence.forgotten ? this.get(record.id) : undefined;
+			if (fence && record.citations.some((citation) => citation.at <= fence.evidenceAfter))
 				throw new Error("Knowledge evidence is not newer than the accepted value");
 			if (expectedRevision > 0 && previous === undefined && record.basis !== "explicit")
 				throw new Error("Relearning forgotten knowledge requires new explicit owner evidence");
@@ -517,9 +499,8 @@ export class KnowledgeStore implements KnowledgeStorePort {
 			for (const term of terms(`${record.subject} ${record.key} ${record.text}`)) addTerm.run(term, record.id);
 			const addSource = this.db.prepare("INSERT OR IGNORE INTO sources VALUES(?,?,?)");
 			for (const citation of record.citations) addSource.run(record.id, citation.sessionId, citation.sourceId);
-			this.db.prepare("UPDATE meta SET revision=revision+1 WHERE id=1").run();
 			const receipt = { action: "remember", id: record.id, revision: record.revision } as const;
-			this.recordOperation(receipt, operation);
+			this.commitRevision(receipt, operation);
 			return { ...receipt, committed: { kind: record.kind, text: record.text, existed: previous !== undefined } };
 		});
 	}
@@ -537,11 +518,10 @@ export class KnowledgeStore implements KnowledgeStorePort {
 		if (citations.length < 1 || citations.length > MAX_KNOWLEDGE_CITATIONS || !citations.every(isKnowledgeCitation))
 			throw new TypeError("Forgetting requires bounded original owner evidence");
 		const forgotten = this.mutate(assertCurrent, signal, operation, (admission) => {
-			if (expectedRevision === 0 || this.version(id) !== expectedRevision || !this.get(id))
-				throw new Error("Knowledge changed before forgetting");
+			const current = expectedRevision > 0 ? this.get(id) : undefined;
+			if (current?.revision !== expectedRevision) throw new Error("Knowledge changed before forgetting");
 			requireVersion(expectedRevision + 1);
 			requireVersion(this.revision() + 1);
-			const current = this.get(id)!;
 			if (citations.some((citation) => citation.at <= current.lastEvidencedAt))
 				throw new Error("The request to forget is older than the current knowledge");
 			const now = new Date().toISOString();
@@ -563,8 +543,7 @@ export class KnowledgeStore implements KnowledgeStorePort {
 			this.db.prepare("DELETE FROM versions WHERE id=?").run(id);
 			this.db.prepare("DELETE FROM terms WHERE id=?").run(id);
 			this.db.prepare("DELETE FROM sources WHERE id=?").run(id);
-			this.db.prepare("UPDATE meta SET revision=revision+1 WHERE id=1").run();
-			const receipt = this.recordOperation({ action: "forget", id, revision: expectedRevision + 1 }, operation);
+			const receipt = this.commitRevision({ action: "forget", id, revision: expectedRevision + 1 }, operation);
 			this.collection.discardPendingValues(barrier);
 			return receipt;
 		});

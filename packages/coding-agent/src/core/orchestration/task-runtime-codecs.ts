@@ -1,3 +1,8 @@
+import {
+	isNonNegativeFinite,
+	isNonNegativeSafeInteger,
+	isPositiveSafeInteger,
+} from "../../kernel/utils/value-guards.ts";
 import { isGoalObjectiveCursor } from "../goals/goal-correction-contract.ts";
 import {
 	assertAcceptanceCriteria,
@@ -14,17 +19,13 @@ import { parseTaskBrief } from "../comms/comms-records.ts";
 import { storedOutcomeFromValue, taskEscalationsFromValue } from "../delegation/worker-outcome-codec.ts";
 import { parseWorkerReportProgress } from "../delegation/worker-report-progress.ts";
 import { parseHostEventProjection, validateHostEventGraph } from "../events/host-event-codecs.ts";
-import {
-	hostEventArray,
-	MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-	parseHostEventSubscriptionInput,
-} from "../events/host-event-contract.ts";
+import { parseHostEventSubscriptions } from "../events/host-event-contract.ts";
 import { emptyHostEventProjection, HOST_EVENT_RECORD_FIELDS } from "../events/host-event-state.ts";
 import { parseKnowledgeGrantReferences } from "../memory/knowledge-grant.ts";
 import { planRuntimeStateFromValue } from "../plan/plan-codec.ts";
-import { PLAN_LIMITS } from "../plan/plan-graph.ts";
 import { contextOriginFromValue, optionalPrunedTurns } from "./agent-binding-carry-codec.ts";
 import { createAgentIdentity } from "./agent-resume.ts";
+import { assertApprovalTarget } from "./approval-transitions.ts";
 import { assertAttemptAgentBinding } from "./attempt-agent-identity.ts";
 import { retryStateFromValue } from "./attempt-retry-state.ts";
 import {
@@ -38,15 +39,18 @@ import {
 	type AttemptUsageAccounting,
 	type AttemptUsageGeneration,
 	type AttemptUsageGenerationIdentity,
+	sameAttemptUsage,
 	totalAttemptGenerationUsage,
 } from "./attempt-usage-generations.ts";
+import { parseBoundedStringArray } from "./bounded-string-array.ts";
 import {
 	boolean,
 	cancellationDetail,
 	dispatchIdentifier,
 	dispatchIdentifierArray,
 	isoDate,
-	number,
+	oneOf,
+	positiveSafeInteger,
 	string,
 	stringArray,
 } from "./codec-primitives.ts";
@@ -55,21 +59,20 @@ import {
 	AGENT_BINDING_STATUSES,
 	type AgentBindingContract,
 	type AgentResumeContext,
+	APPROVAL_OUTCOMES,
+	type ApprovalOutcome,
 	type ApprovalRequestContract,
 	type ApprovalResolutionContract,
 	ATTEMPT_STATUSES,
 	type AttemptCheckpoint,
 	type AttemptLease,
-	type AttemptStatus,
 	type AttemptUsageSnapshot,
 	dispatchTextStatesBrief,
 	type EvidenceContract,
 	type ExecutionGrant,
+	HARNESS_CAPABILITIES,
 	isHarnessCapability,
-	isResourcePointerKind,
 	MANAGED_LANE_LIFETIMES,
-	MAX_ORCHESTRATION_AGENT_BINDINGS,
-	MAX_ORCHESTRATION_APPROVALS,
 	MAX_ORCHESTRATION_ATTEMPT_PARENT_WRITES,
 	MAX_ORCHESTRATION_ATTEMPTS,
 	MAX_ORCHESTRATION_CHECKPOINT_SUMMARY_LENGTH,
@@ -77,11 +80,8 @@ import {
 	MAX_ORCHESTRATION_COLLECTION_LENGTH,
 	MAX_ORCHESTRATION_DESCRIPTION_LENGTH,
 	MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH,
-	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
 	MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH,
-	MAX_ORCHESTRATION_NOTIFICATIONS,
 	MAX_ORCHESTRATION_OBJECTIVE_EVIDENCE_ROWS,
-	MAX_ORCHESTRATION_OBJECTIVES,
 	MAX_ORCHESTRATION_TASKS,
 	MAX_ORCHESTRATION_WORKER_RESULT_SUMMARY_BYTES,
 	MAX_WORKER_RESOURCE_PATH_LENGTH,
@@ -89,11 +89,10 @@ import {
 	type ManagedLaneLifetime,
 	OBJECTIVE_STATUSES,
 	type ObjectiveContract,
-	type ObjectiveStatus,
 	ORCHESTRATION_SCHEMA_VERSION,
 	type OrchestrationDispatchRequest,
 	type OrchestrationModelBinding,
-	type OrchestrationTaskStatus,
+	RESOURCE_POINTER_KINDS,
 	type ResourcePointer,
 	TASK_STATUSES,
 	type TaskContract,
@@ -101,7 +100,6 @@ import {
 	WORKER_MODEL_ROUTE_SOURCES,
 	WORKER_RESULT_STATUSES,
 	WORKER_ROLES,
-	type WorkerModelRouteSource,
 	type WorkerResultContract,
 } from "./contracts.ts";
 import {
@@ -111,14 +109,18 @@ import {
 	ownerDirectDispatchField,
 	reviewScopeDispatchField,
 } from "./dispatch-request-fields.ts";
+import { dispatchForStorage } from "./dispatch-storage.ts";
 import { assertModelTransferSnapshotBinding, modelTransferAttemptFieldsFromValue } from "./model-transfer.ts";
+import { approvalNotificationId } from "./notification-eviction.ts";
 import { orchestrationModelBindingFromValue } from "./profile-registry.ts";
 import { retentionArchiveIdsField } from "./retention-event.ts";
 import { riskBudgetFromValue } from "./risk-budget.ts";
 import {
-	assertRecordWithinLimit,
-	assertRetainedProjectionNestedCollections,
+	assertIdentifierListHasCapacity,
+	assertProjectionCollections,
+	assertRecordHasCapacity,
 	exactRecord,
+	PROJECTION_FIELDS,
 	PROJECTION_RECORD_FIELDS,
 	type ProjectionRecordField,
 	projectionSerializedBytes,
@@ -133,13 +135,15 @@ import {
 	type AttemptUsageReceipt,
 	type AttemptVerification,
 	DurableTaskRuntimeError,
+	isInFlightAttemptStatus,
+	isLeasedOrRunningAttemptStatus,
 	missingTrustedCriteria,
 	type NotificationRuntimeState,
 	type ObjectiveRuntimeState,
+	requireObjective,
 	type TaskRuntimeProjection,
 	type TaskRuntimeState,
 	terminalAttemptStatus,
-	type VerificationRecord,
 } from "./task-runtime-state.ts";
 import { assertVerificationRecord, verificationSubjectAttempt } from "./verification-identity.ts";
 import { decodeWorkerBrief } from "./worker-brief-attachment.ts";
@@ -157,14 +161,13 @@ export {
 	cancellationDetail,
 	dispatchIdentifier,
 	dispatchIdentifierArray,
-	MAX_DATE_EPOCH_MS,
 	number,
 	string,
 } from "./codec-primitives.ts";
 
 export function projectionFromSnapshot(projection: JsonObject, throughOrdinal: number): TaskRuntimeProjection {
 	const label = "orchestration projection snapshot";
-	const raw = exactRecord(projection, label, ["lastOrdinal", "retentionArchiveIds", ...PROJECTION_RECORD_FIELDS]);
+	const raw = exactRecord(projection, label, PROJECTION_FIELDS);
 	// Explicit migration of the complete pre-event snapshot shape. Partially missing new maps
 	// are corruption, never a reason to silently discard event custody during recovery.
 	const eventFieldsPresent = HOST_EVENT_RECORD_FIELDS.filter((field) => Object.hasOwn(raw, field)).length;
@@ -173,30 +176,12 @@ export function projectionFromSnapshot(projection: JsonObject, throughOrdinal: n
 	const migrated = eventFieldsPresent === 0 ? { ...raw, ...emptyHostEventProjection() } : raw;
 	// A snapshot written before plans existed carries no plan map; it migrates to an empty one.
 	const candidate = Object.hasOwn(migrated, "plans") ? migrated : { ...migrated, plans: {} };
-	if (
-		!Number.isSafeInteger(candidate.lastOrdinal) ||
-		Number(candidate.lastOrdinal) < 0 ||
-		candidate.lastOrdinal !== throughOrdinal
-	) {
+	if (!isNonNegativeSafeInteger(candidate.lastOrdinal) || candidate.lastOrdinal !== throughOrdinal) {
 		throw new DurableTaskRuntimeError("Orchestration projection snapshot ordinal does not match its baseline.");
 	}
 	const snapshotRecords = {} as Record<ProjectionRecordField, Record<string, unknown>>;
 	for (const field of PROJECTION_RECORD_FIELDS) snapshotRecords[field] = record(candidate[field], `${label}.${field}`);
-	assertRecordWithinLimit(snapshotRecords.agents, MAX_ORCHESTRATION_AGENT_BINDINGS, "agent binding");
-	assertRecordWithinLimit(snapshotRecords.objectives, MAX_ORCHESTRATION_OBJECTIVES, "objective");
-	assertRecordWithinLimit(snapshotRecords.tasks, MAX_ORCHESTRATION_TASKS, "task");
-	assertRecordWithinLimit(snapshotRecords.attempts, MAX_ORCHESTRATION_ATTEMPTS, "attempt");
-	assertRecordWithinLimit(snapshotRecords.checkpoints, MAX_ORCHESTRATION_CHECKPOINTS, "checkpoint");
-	assertRecordWithinLimit(snapshotRecords.approvals, MAX_ORCHESTRATION_APPROVALS, "approval");
-	assertRecordWithinLimit(snapshotRecords.notifications, MAX_ORCHESTRATION_NOTIFICATIONS, "notification");
-	assertRecordWithinLimit(snapshotRecords.plans, PLAN_LIMITS.retainedPlans, "plan");
-	assertRetainedProjectionNestedCollections(
-		snapshotRecords.objectives,
-		snapshotRecords.tasks,
-		snapshotRecords.attempts,
-		snapshotRecords.checkpoints,
-		label,
-	);
+	assertProjectionCollections(snapshotRecords, label);
 	const normalized: TaskRuntimeProjection = {
 		...parseHostEventProjection(
 			Object.fromEntries(HOST_EVENT_RECORD_FIELDS.map((field) => [field, candidate[field]])),
@@ -274,15 +259,8 @@ export function admittedTurnOriginFromValue(value: unknown, label: string): Turn
 /** A filesystem path in a dispatch record (a worktree lane's directory); longer than an identifier. */
 const MAX_DISPATCH_PATH_LENGTH = 4_096;
 
-function optionalDispatchIdentifier(
-	value: unknown,
-	label: string,
-	maxLength = MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
-): string | undefined {
-	if (value === undefined) return undefined;
-	const identifier = string(value, label);
-	if (identifier.length > maxLength) throw new DurableTaskRuntimeError(`${label} exceeds its durable size bound.`);
-	return identifier;
+function optionalDispatchIdentifier(value: unknown, label: string, maxLength?: number): string | undefined {
+	return value === undefined ? undefined : dispatchIdentifier(value, label, maxLength);
 }
 
 function dispatchInstructions(value: unknown, label: string): string {
@@ -293,10 +271,10 @@ function dispatchInstructions(value: unknown, label: string): string {
 	}
 }
 
-function retainedDescription(value: unknown, label: string): string {
+function retainedDescription(value: unknown, label: string, maximum = MAX_ORCHESTRATION_DESCRIPTION_LENGTH): string {
 	const description = string(value, label).trim();
 	if (!description) throw new DurableTaskRuntimeError(`${label} is required.`);
-	if (description.length > MAX_ORCHESTRATION_DESCRIPTION_LENGTH) {
+	if (description.length > maximum) {
 		throw new DurableTaskRuntimeError(`${label} exceeds its durable size bound.`);
 	}
 	return description;
@@ -312,12 +290,7 @@ function retainedWorkerResultSummary(value: unknown, label: string): string {
 }
 
 export function checkpointSummary(value: unknown, label: string): string {
-	const summary = string(value, label).trim();
-	if (!summary) throw new DurableTaskRuntimeError(`${label} is required.`);
-	if (summary.length > MAX_ORCHESTRATION_CHECKPOINT_SUMMARY_LENGTH) {
-		throw new DurableTaskRuntimeError(`${label} exceeds its durable size bound.`);
-	}
-	return summary;
+	return retainedDescription(value, label, MAX_ORCHESTRATION_CHECKPOINT_SUMMARY_LENGTH);
 }
 
 /** Validate dependency identity and ownership before any durable task event is appended. */
@@ -327,19 +300,70 @@ export function validateTaskDependencyIds(
 	value: readonly string[] | undefined,
 ): string[] {
 	const dependencyIds = dispatchIdentifierArray(value ?? [], "task.dependsOn");
+	assertTaskDependencies(tasks, objectiveId, dependencyIds);
+	return dependencyIds;
+}
+
+function assertTaskDependencies(
+	tasks: TaskRuntimeProjection["tasks"],
+	objectiveId: string,
+	dependencyIds: readonly string[],
+	taskId?: string,
+): void {
 	for (const dependencyId of dependencyIds) {
+		if (dependencyId === taskId) throw new DurableTaskRuntimeError(`Task '${taskId}' cannot depend on itself.`);
 		const dependency = tasks[dependencyId];
 		if (!dependency || dependency.task.objectiveId !== objectiveId) {
 			throw new DurableTaskRuntimeError(`Task dependency '${dependencyId}' is not in objective '${objectiveId}'.`);
 		}
+		if (taskId !== undefined && taskDependencyReaches(tasks, dependencyId, taskId)) {
+			throw new DurableTaskRuntimeError(`Task '${taskId}' introduces a dependency cycle.`);
+		}
 	}
-	return dependencyIds;
+}
+
+function dispatchAttachments(dispatch: Record<string, unknown>, label: string) {
+	try {
+		const subscriptions =
+			dispatch.subscriptions === undefined
+				? undefined
+				: parseHostEventSubscriptions(dispatch.subscriptions, "dispatch subscriptions");
+		const knowledgeReferences =
+			dispatch.knowledgeReferences === undefined
+				? undefined
+				: parseKnowledgeGrantReferences(dispatch.knowledgeReferences);
+		const brief = dispatch.brief === undefined ? undefined : parseTaskBrief(dispatch.brief);
+		const executionContract =
+			dispatch.executionContract === undefined
+				? undefined
+				: parseWorkerExecutionContract(dispatch.executionContract);
+		const birthContextForkReference =
+			dispatch.birthContextForkReference === undefined
+				? undefined
+				: normalizeWorkerContextForkReference(dispatch.birthContextForkReference);
+		return {
+			...(knowledgeReferences !== undefined ? { knowledgeReferences } : {}),
+			...(subscriptions !== undefined ? { subscriptions } : {}),
+			...(brief ? { brief } : {}),
+			...(executionContract ? { executionContract } : {}),
+			...(birthContextForkReference ? { birthContextForkReference } : {}),
+			...reviewScopeDispatchField(dispatch.reviewScope, label),
+		};
+	} catch (error) {
+		throw new DurableTaskRuntimeError(
+			`${label} is invalid: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+}
+
+export function prepareDispatch(dispatch: OrchestrationDispatchRequest, label: string) {
+	const stored = dispatchForStorage(dispatch);
+	const normalized = dispatchFromValue(stored, label);
+	return { normalized, payload: { ...normalized, instructions: stored.instructions } };
 }
 
 export function dispatchFromValue(value: unknown, label: string): OrchestrationDispatchRequest {
-	const dispatch = record(value, label);
-	const unsupportedField = Object.keys(dispatch).find((field) => !DISPATCH_FIELDS.has(field));
-	if (unsupportedField) throw new DurableTaskRuntimeError(`${label}.${unsupportedField} is unsupported.`);
+	const dispatch = exactRecord(value, label, DISPATCH_FIELDS);
 	const executionKind = dispatch.executionKind;
 	if (executionKind !== undefined && executionKind !== "in-process" && executionKind !== "managed-process") {
 		throw new DurableTaskRuntimeError(`${label}.executionKind is invalid.`);
@@ -360,66 +384,15 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 		`${label}.worktreeLanePath`,
 		MAX_DISPATCH_PATH_LENGTH,
 	);
-	const modelRouteSource = optionalDispatchIdentifier(dispatch.modelRouteSource, `${label}.modelRouteSource`);
-	if (
-		modelRouteSource !== undefined &&
-		!WORKER_MODEL_ROUTE_SOURCES.includes(modelRouteSource as WorkerModelRouteSource)
-	) {
-		throw new DurableTaskRuntimeError(`${label}.modelRouteSource is invalid.`);
-	}
+	const routeLabel = `${label}.modelRouteSource`;
+	const route = optionalDispatchIdentifier(dispatch.modelRouteSource, routeLabel);
+	const modelRouteSource = route && oneOf(route, WORKER_MODEL_ROUTE_SOURCES, routeLabel);
 	const modelPinSource = optionalDispatchIdentifier(dispatch.modelPinSource, `${label}.modelPinSource`);
 	const senderAgentId = optionalDispatchIdentifier(dispatch.senderAgentId, `${label}.senderAgentId`);
-	if (
-		dispatch.dispatchSequence !== undefined &&
-		(!Number.isSafeInteger(dispatch.dispatchSequence) || Number(dispatch.dispatchSequence) < 1)
-	) {
+	if (dispatch.dispatchSequence !== undefined && !isPositiveSafeInteger(dispatch.dispatchSequence)) {
 		throw new DurableTaskRuntimeError(`${label}.dispatchSequence is invalid.`);
 	}
-	let attachments: Pick<
-		OrchestrationDispatchRequest,
-		| "executionContract"
-		| "birthContextForkReference"
-		| "brief"
-		| "knowledgeReferences"
-		| "subscriptions"
-		| "reviewScope"
-	>;
-	try {
-		const subscriptions =
-			dispatch.subscriptions === undefined
-				? undefined
-				: hostEventArray(
-						dispatch.subscriptions,
-						MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-						parseHostEventSubscriptionInput,
-						"dispatch subscriptions",
-					);
-		const knowledgeReferences =
-			dispatch.knowledgeReferences === undefined
-				? undefined
-				: parseKnowledgeGrantReferences(dispatch.knowledgeReferences);
-		const brief = dispatch.brief === undefined ? undefined : parseTaskBrief(dispatch.brief);
-		const executionContract =
-			dispatch.executionContract === undefined
-				? undefined
-				: parseWorkerExecutionContract(dispatch.executionContract);
-		const birthContextForkReference =
-			dispatch.birthContextForkReference === undefined
-				? undefined
-				: normalizeWorkerContextForkReference(dispatch.birthContextForkReference);
-		attachments = {
-			...(knowledgeReferences !== undefined ? { knowledgeReferences } : {}),
-			...(subscriptions !== undefined ? { subscriptions } : {}),
-			...(brief ? { brief } : {}),
-			...(executionContract ? { executionContract } : {}),
-			...(birthContextForkReference ? { birthContextForkReference } : {}),
-			...reviewScopeDispatchField(dispatch.reviewScope, label),
-		};
-	} catch (error) {
-		throw new DurableTaskRuntimeError(
-			`${label} is invalid: ${error instanceof Error ? error.message : String(error)}`,
-		);
-	}
+	const attachments = dispatchAttachments(dispatch, label);
 	if (attachments.executionContract && executionKind === "managed-process") {
 		throw new DurableTaskRuntimeError(`${label} cannot combine a worker execution contract with managed execution.`);
 	}
@@ -462,7 +435,7 @@ export function dispatchFromValue(value: unknown, label: string): OrchestrationD
 			? {}
 			: { placement: dispatchPlacement(dispatch.placement, `${label}.placement`) }),
 		...attachments,
-		...(modelRouteSource ? { modelRouteSource: modelRouteSource as WorkerModelRouteSource } : {}),
+		...(modelRouteSource ? { modelRouteSource } : {}),
 		...(modelPinSource ? { modelPinSource } : {}),
 		...(senderAgentId ? { senderAgentId } : {}),
 	};
@@ -474,6 +447,11 @@ export function objectiveFromPayload(payload: JsonObject): ObjectiveContract {
 
 export function evidenceFromPayload(payload: JsonObject): EvidenceContract {
 	return evidenceFromValue(payload.evidence, "evidence");
+}
+
+function readSchemaVersion(value: unknown, label: string): typeof ORCHESTRATION_SCHEMA_VERSION {
+	if (value !== ORCHESTRATION_SCHEMA_VERSION) throw new DurableTaskRuntimeError(`${label}.schemaVersion is invalid.`);
+	return value;
 }
 
 function objectiveFromValue(value: unknown, label: string): ObjectiveContract {
@@ -489,13 +467,8 @@ function objectiveFromValue(value: unknown, label: string): ObjectiveContract {
 		"createdAt",
 		"updatedAt",
 	]);
-	if (objective.schemaVersion !== ORCHESTRATION_SCHEMA_VERSION) {
-		throw new DurableTaskRuntimeError(`${label}.schemaVersion is invalid.`);
-	}
-	const status = string(objective.status, `${label}.status`);
-	if (!OBJECTIVE_STATUSES.some((candidate) => candidate === status)) {
-		throw new DurableTaskRuntimeError(`${label}.status is invalid.`);
-	}
+	const schemaVersion = readSchemaVersion(objective.schemaVersion, label);
+	const status = oneOf(objective.status, OBJECTIVE_STATUSES, `${label}.status`);
 	const constraints = stringArray(objective.constraints, `${label}.constraints`);
 	if (
 		constraints.length > MAX_ORCHESTRATION_COLLECTION_LENGTH ||
@@ -528,17 +501,21 @@ function objectiveFromValue(value: unknown, label: string): ObjectiveContract {
 	assertAcceptanceCriteria(acceptanceCriteria);
 	const riskBudget = riskBudgetFromValue(objective.riskBudget, `${label}.riskBudget`);
 	return {
-		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		schemaVersion,
 		objectiveId: dispatchIdentifier(objective.objectiveId, `${label}.objectiveId`),
 		title: retainedDescription(objective.title, `${label}.title`),
 		description: retainedDescription(objective.description, `${label}.description`),
-		status: status as ObjectiveStatus,
+		status,
 		constraints,
 		acceptanceCriteria,
 		riskBudget,
 		createdAt: isoDate(objective.createdAt, `${label}.createdAt`),
 		updatedAt: isoDate(objective.updatedAt, `${label}.updatedAt`),
 	};
+}
+
+function metadataField(value: unknown, label: string): { metadata?: JsonObject } {
+	return value === undefined ? {} : { metadata: structuredClone(record(value, `${label}.metadata`)) as JsonObject };
 }
 
 function evidenceFromValue(value: unknown, label: string): EvidenceContract {
@@ -552,23 +529,18 @@ function evidenceFromValue(value: unknown, label: string): EvidenceContract {
 		"createdAt",
 		"metadata",
 	]);
-	const kind = string(evidence.kind, `${label}.kind`);
-	if (!["observation", "command", "test", "review", "external"].includes(kind)) {
-		throw new DurableTaskRuntimeError(`${label}.kind is invalid.`);
-	}
-	const metadata =
-		evidence.metadata === undefined ? undefined : structuredClone(record(evidence.metadata, `${label}.metadata`));
+	const kind = oneOf(evidence.kind, ["observation", "command", "test", "review", "external"], `${label}.kind`);
 	return {
 		evidenceId: dispatchIdentifier(evidence.evidenceId, `${label}.evidenceId`),
 		...(evidence.criterionId === undefined
 			? {}
 			: { criterionId: dispatchIdentifier(evidence.criterionId, `${label}.criterionId`) }),
-		kind: kind as EvidenceContract["kind"],
+		kind,
 		summary: retainedDescription(evidence.summary, `${label}.summary`),
 		artifactIds: dispatchIdentifierArray(evidence.artifactIds, `${label}.artifactIds`),
 		trusted: boolean(evidence.trusted, `${label}.trusted`),
 		createdAt: isoDate(evidence.createdAt, `${label}.createdAt`),
-		...(metadata ? { metadata: metadata as JsonObject } : {}),
+		...metadataField(evidence.metadata, label),
 	};
 }
 
@@ -602,6 +574,13 @@ function objectiveRuntimeStateFromValue(value: unknown, label: string): Objectiv
 	};
 }
 
+function capabilityArray(value: unknown, label: string) {
+	const capabilities = dispatchIdentifierArray(value, label);
+	if (!capabilities.every(isHarnessCapability))
+		throw new DurableTaskRuntimeError(`${label} contains an unknown capability.`);
+	return capabilities;
+}
+
 export function taskFromValue(value: unknown, label: string): TaskContract {
 	const task = exactRecord(value, label, [
 		"schemaVersion",
@@ -620,36 +599,21 @@ export function taskFromValue(value: unknown, label: string): TaskContract {
 		"createdAt",
 		"updatedAt",
 	]);
-	if (task.schemaVersion !== ORCHESTRATION_SCHEMA_VERSION) {
-		throw new DurableTaskRuntimeError(`${label}.schemaVersion is invalid.`);
-	}
-	const role = string(task.role, `${label}.role`);
-	if (!WORKER_ROLES.some((candidate) => candidate === role)) {
-		throw new DurableTaskRuntimeError(`${label}.role is invalid.`);
-	}
-	const status = string(task.status, `${label}.status`);
-	if (!TASK_STATUSES.some((candidate) => candidate === status)) {
-		throw new DurableTaskRuntimeError(`${label}.status is invalid.`);
-	}
-	const requiredCapabilities = stringArray(task.requiredCapabilities, `${label}.requiredCapabilities`);
-	if (
-		requiredCapabilities.length > MAX_ORCHESTRATION_COLLECTION_LENGTH ||
-		new Set(requiredCapabilities).size !== requiredCapabilities.length ||
-		!requiredCapabilities.every(isHarnessCapability)
-	) {
-		throw new DurableTaskRuntimeError(`${label}.requiredCapabilities must be a bounded capability array.`);
-	}
+	const schemaVersion = readSchemaVersion(task.schemaVersion, label);
+	const role = oneOf(task.role, WORKER_ROLES, `${label}.role`);
+	const status = oneOf(task.status, TASK_STATUSES, `${label}.status`);
+	const requiredCapabilities = capabilityArray(task.requiredCapabilities, `${label}.requiredCapabilities`);
 	const riskBudget = riskBudgetFromValue(task.riskBudget, `${label}.riskBudget`);
 	return {
-		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		schemaVersion,
 		taskId: dispatchIdentifier(task.taskId, `${label}.taskId`),
 		objectiveId: dispatchIdentifier(task.objectiveId, `${label}.objectiveId`),
 		title: retainedDescription(task.title, `${label}.title`),
 		description: retainedDescription(task.description, `${label}.description`),
-		role: role as TaskContract["role"],
-		status: status as OrchestrationTaskStatus,
+		role,
+		status,
 		dependsOn: dispatchIdentifierArray(task.dependsOn, `${label}.dependsOn`),
-		requiredCapabilities: requiredCapabilities as TaskContract["requiredCapabilities"],
+		requiredCapabilities,
 		acceptanceCriterionIds: dispatchIdentifierArray(task.acceptanceCriterionIds, `${label}.acceptanceCriterionIds`),
 		...(task.verificationOfAttemptId === undefined
 			? {}
@@ -674,7 +638,7 @@ export function taskFromPayload(payload: JsonObject): TaskContract {
 	return taskFromValue(payload.task, "task");
 }
 
-function verificationFromValue(value: unknown, label: string): VerificationRecord & { subjectAttemptId?: string } {
+export function verificationFromValue(value: unknown, label: string) {
 	const entry = exactRecord(value, label, [
 		"verifierTaskId",
 		"verifierAttemptId",
@@ -683,10 +647,7 @@ function verificationFromValue(value: unknown, label: string): VerificationRecor
 		"reasonCode",
 		"completedAt",
 	]);
-	const verdict = string(entry.verdict, `${label}.verdict`);
-	if (verdict !== "accepted" && verdict !== "rejected" && verdict !== "inconclusive") {
-		throw new DurableTaskRuntimeError(`${label}.verdict is invalid.`);
-	}
+	const verdict = oneOf(entry.verdict, ["accepted", "rejected", "inconclusive"], `${label}.verdict`);
 	return {
 		verifierTaskId: dispatchIdentifier(entry.verifierTaskId, `${label}.verifierTaskId`),
 		verifierAttemptId: dispatchIdentifier(entry.verifierAttemptId, `${label}.verifierAttemptId`),
@@ -714,25 +675,23 @@ function taskRuntimeStateFromValue(value: unknown, label: string): TaskRuntimeSt
 	};
 }
 
+function resourcePath(value: unknown, label: string): string {
+	const path = dispatchIdentifier(value, label, MAX_WORKER_RESOURCE_PATH_LENGTH);
+	if (!path.trim()) throw new DurableTaskRuntimeError(`${label} exceeds its durable size bound.`);
+	return path;
+}
+
 function resourcePointerFromValue(value: unknown, label: string): ResourcePointer {
 	const pointer = exactRecord(value, label, ["id", "kind", "uri", "readOnly", "digest", "metadata"]);
-	const kind = string(pointer.kind, `${label}.kind`);
-	if (!isResourcePointerKind(kind)) throw new DurableTaskRuntimeError(`${label}.kind is invalid.`);
-	const uri = string(pointer.uri, `${label}.uri`);
-	if (!uri.trim() || uri.length > MAX_WORKER_RESOURCE_PATH_LENGTH) {
-		throw new DurableTaskRuntimeError(`${label}.uri exceeds its durable size bound.`);
-	}
-	const metadata =
-		pointer.metadata === undefined
-			? undefined
-			: (structuredClone(record(pointer.metadata, `${label}.metadata`)) as JsonObject);
+	const kind = oneOf(pointer.kind, RESOURCE_POINTER_KINDS, `${label}.kind`);
+	const uri = resourcePath(pointer.uri, `${label}.uri`);
 	return {
 		id: dispatchIdentifier(pointer.id, `${label}.id`),
 		kind,
 		uri,
 		readOnly: boolean(pointer.readOnly, `${label}.readOnly`),
 		...(pointer.digest === undefined ? {} : { digest: dispatchIdentifier(pointer.digest, `${label}.digest`) }),
-		...(metadata ? { metadata } : {}),
+		...metadataField(pointer.metadata, label),
 	};
 }
 
@@ -745,6 +704,29 @@ function resourcePointersFromValue(value: unknown, label: string): ResourcePoint
 		throw new DurableTaskRuntimeError(`${label} contains duplicate ids.`);
 	}
 	return pointers;
+}
+
+export function assertDispatchMatchesTask(
+	dispatch: OrchestrationDispatchRequest,
+	task: TaskContract,
+	attemptId: string,
+): void {
+	if (dispatch.objectiveRouteOrigin && dispatch.objectiveRouteOrigin.objectiveId !== task.objectiveId)
+		throw new DurableTaskRuntimeError("Worker route origin differs from the owning objective.");
+	if (dispatch.taskId !== task.taskId)
+		throw new DurableTaskRuntimeError(`Attempt '${attemptId}' dispatch task does not match its task.`);
+	const profile = dispatch.executionContract?.worker.profile;
+	if (profile && (profile.profileId !== dispatch.profileId || profile.role !== task.role))
+		throw new DurableTaskRuntimeError(`Attempt '${attemptId}' execution contract does not match its dispatch.`);
+}
+
+export function grantTargetsAttempt(grant: ExecutionGrant, task: TaskContract, attemptId: string): boolean {
+	return (
+		grant.attemptId === attemptId &&
+		grant.taskId === task.taskId &&
+		grant.objectiveId === task.objectiveId &&
+		grant.role === task.role
+	);
 }
 
 export function executionGrantFromValue(value: unknown, label: string): ExecutionGrant {
@@ -768,31 +750,17 @@ export function executionGrantFromValue(value: unknown, label: string): Executio
 		"issuedAt",
 		"expiresAt",
 	]);
-	if (grant.schemaVersion !== ORCHESTRATION_SCHEMA_VERSION) {
-		throw new DurableTaskRuntimeError(`${label}.schemaVersion is invalid.`);
-	}
-	const role = string(grant.role, `${label}.role`);
-	if (!WORKER_ROLES.some((candidate) => candidate === role)) {
-		throw new DurableTaskRuntimeError(`${label}.role is invalid.`);
-	}
-	const capabilities = stringArray(grant.capabilities, `${label}.capabilities`);
-	if (
-		capabilities.length > MAX_ORCHESTRATION_COLLECTION_LENGTH ||
-		new Set(capabilities).size !== capabilities.length ||
-		!capabilities.every(isHarnessCapability)
-	) {
-		throw new DurableTaskRuntimeError(`${label}.capabilities is invalid.`);
-	}
+	const schemaVersion = readSchemaVersion(grant.schemaVersion, label);
+	const role = oneOf(grant.role, WORKER_ROLES, `${label}.role`);
+	const capabilities = capabilityArray(grant.capabilities, `${label}.capabilities`);
 	const boundedStrings = (field: "allowedTools" | "readPaths" | "writePaths" | "deniedPaths"): string[] => {
-		const values = stringArray(grant[field], `${label}.${field}`);
-		if (
-			values.length > MAX_ORCHESTRATION_COLLECTION_LENGTH ||
-			new Set(values).size !== values.length ||
-			values.some((item) => !item || item.length > MAX_ORCHESTRATION_DESCRIPTION_LENGTH)
-		) {
-			throw new DurableTaskRuntimeError(`${label}.${field} is invalid.`);
-		}
-		return values;
+		const message = `${label}.${field} is invalid.`;
+		return parseBoundedStringArray(grant[field], {
+			maxLength: MAX_ORCHESTRATION_DESCRIPTION_LENGTH,
+			invalidMessage: message,
+			duplicateMessage: message,
+			createError: (reason) => new DurableTaskRuntimeError(reason),
+		});
 	};
 	if (!Array.isArray(grant.decisionTrace) || grant.decisionTrace.length > MAX_ORCHESTRATION_COLLECTION_LENGTH) {
 		throw new DurableTaskRuntimeError(`${label}.decisionTrace is invalid.`);
@@ -805,14 +773,12 @@ export function executionGrantFromValue(value: unknown, label: string): Executio
 			"reasonCode",
 			"source",
 		]);
-		const capability = string(decision.capability, `${label}.decisionTrace[${index}].capability`);
-		if (!isHarnessCapability(capability)) {
-			throw new DurableTaskRuntimeError(`${label}.decisionTrace[${index}].capability is invalid.`);
-		}
-		const outcome = string(decision.outcome, `${label}.decisionTrace[${index}].outcome`);
-		if (outcome !== "allow" && outcome !== "deny") {
-			throw new DurableTaskRuntimeError(`${label}.decisionTrace[${index}].outcome is invalid.`);
-		}
+		const capability = oneOf(
+			decision.capability,
+			HARNESS_CAPABILITIES,
+			`${label}.decisionTrace[${index}].capability`,
+		);
+		const outcome = oneOf(decision.outcome, ["allow", "deny"], `${label}.decisionTrace[${index}].outcome`);
 		return {
 			capability,
 			outcome,
@@ -822,19 +788,16 @@ export function executionGrantFromValue(value: unknown, label: string): Executio
 	});
 	const budget = riskBudgetFromValue(grant.budget, `${label}.budget`);
 	const issuedAt = isoDate(grant.issuedAt, `${label}.issuedAt`);
-	const expiresAt = grant.expiresAt === undefined ? undefined : isoDate(grant.expiresAt, `${label}.expiresAt`);
-	if (expiresAt && Date.parse(expiresAt) <= Date.parse(issuedAt)) {
-		throw new DurableTaskRuntimeError(`${label}.expiresAt must be after issuedAt.`);
-	}
+	const expiresAt = grant.expiresAt === undefined ? undefined : expiryAfter(grant.expiresAt, issuedAt, label);
 	return {
-		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		schemaVersion,
 		grantId: dispatchIdentifier(grant.grantId, `${label}.grantId`),
 		objectiveId: dispatchIdentifier(grant.objectiveId, `${label}.objectiveId`),
 		taskId: dispatchIdentifier(grant.taskId, `${label}.taskId`),
 		attemptId: dispatchIdentifier(grant.attemptId, `${label}.attemptId`),
 		subjectId: dispatchIdentifier(grant.subjectId, `${label}.subjectId`),
-		role: role as ExecutionGrant["role"],
-		capabilities: capabilities as ExecutionGrant["capabilities"],
+		role,
+		capabilities,
 		allowedTools: boundedStrings("allowedTools"),
 		resources,
 		readPaths: boundedStrings("readPaths"),
@@ -850,11 +813,7 @@ export function executionGrantFromValue(value: unknown, label: string): Executio
 
 export function managedLaneLifetimeFromValue(value: unknown, label: string): ManagedLaneLifetime | undefined {
 	if (value === undefined) return undefined;
-	const lifetime = string(value, label);
-	if (!MANAGED_LANE_LIFETIMES.some((candidate) => candidate === lifetime)) {
-		throw new DurableTaskRuntimeError(`${label} is invalid.`);
-	}
-	return lifetime as ManagedLaneLifetime;
+	return oneOf(value, MANAGED_LANE_LIFETIMES, label);
 }
 
 function attemptRuntimeStateFromValue(value: unknown, label: string): AttemptRuntimeState {
@@ -888,16 +847,11 @@ function attemptRuntimeStateFromValue(value: unknown, label: string): AttemptRun
 		"createdAt",
 		"updatedAt",
 	]);
-	const status = string(attempt.status, `${label}.status`);
-	if (!ATTEMPT_STATUSES.some((candidate) => candidate === status)) {
-		throw new DurableTaskRuntimeError(`${label}.status is invalid.`);
-	}
+	const status = oneOf(attempt.status, ATTEMPT_STATUSES, `${label}.status`);
 	const grant = attempt.grant === undefined ? undefined : executionGrantFromValue(attempt.grant, `${label}.grant`);
 	const managedLifetime = managedLaneLifetimeFromValue(attempt.managedLifetime, `${label}.managedLifetime`);
-	if (
-		managedLifetime &&
-		dispatchFromValue(attempt.dispatch, `${label}.dispatch`).executionKind !== "managed-process"
-	) {
+	const dispatch = dispatchFromValue(attempt.dispatch, `${label}.dispatch`);
+	if (managedLifetime && dispatch.executionKind !== "managed-process") {
 		throw new DurableTaskRuntimeError(`${label}.managedLifetime is only defined for managed-process work.`);
 	}
 	const verification =
@@ -911,9 +865,10 @@ function attemptRuntimeStateFromValue(value: unknown, label: string): AttemptRun
 	const receiptAcknowledgement =
 		attempt.receiptAcknowledgement === undefined
 			? undefined
-			: decodeWorkerReceiptAcknowledgement(attempt.receiptAcknowledgement);
-	if (attempt.receiptAcknowledgement !== undefined && !receiptAcknowledgement)
-		throw new DurableTaskRuntimeError(`${label}.receiptAcknowledgement is invalid.`);
+			: decodeWorkerReceiptAcknowledgement(
+					attempt.receiptAcknowledgement,
+					`${label}.receiptAcknowledgement is invalid.`,
+				);
 	const updatedAt = isoDate(attempt.updatedAt, `${label}.updatedAt`);
 	if (Date.parse(updatedAt) < Date.parse(createdAt)) {
 		throw new DurableTaskRuntimeError(`${label}.updatedAt is before createdAt.`);
@@ -925,8 +880,8 @@ function attemptRuntimeStateFromValue(value: unknown, label: string): AttemptRun
 			: { firstStartedAt: isoDate(attempt.firstStartedAt, `${label}.firstStartedAt`) }),
 		attemptId: dispatchIdentifier(attempt.attemptId, `${label}.attemptId`),
 		taskId: dispatchIdentifier(attempt.taskId, `${label}.taskId`),
-		dispatch: dispatchFromValue(attempt.dispatch, `${label}.dispatch`),
-		status: status as AttemptStatus,
+		dispatch,
+		status,
 		...(attempt.reasonCode === undefined
 			? {}
 			: { reasonCode: dispatchIdentifier(attempt.reasonCode, `${label}.reasonCode`) }),
@@ -979,6 +934,13 @@ export function leaseFromPayload(payload: JsonObject): AttemptLease {
 	return leaseFromValue(payload.lease, "lease");
 }
 
+function expiryAfter(value: unknown, issuedAt: string, label: string): string {
+	const expiresAt = isoDate(value, `${label}.expiresAt`);
+	if (Date.parse(expiresAt) <= Date.parse(issuedAt))
+		throw new DurableTaskRuntimeError(`${label}.expiresAt must be after issuedAt.`);
+	return expiresAt;
+}
+
 function leaseFromValue(value: unknown, label: string): AttemptLease {
 	const lease = exactRecord(value, label, [
 		"leaseId",
@@ -988,15 +950,9 @@ function leaseFromValue(value: unknown, label: string): AttemptLease {
 		"issuedAt",
 		"expiresAt",
 	]);
-	const fencingToken = number(lease.fencingToken, `${label}.fencingToken`);
-	if (!Number.isSafeInteger(fencingToken) || fencingToken < 1) {
-		throw new DurableTaskRuntimeError(`${label}.fencingToken must be a positive safe integer.`);
-	}
+	const fencingToken = positiveSafeInteger(lease.fencingToken, `${label}.fencingToken`);
 	const issuedAt = isoDate(lease.issuedAt, `${label}.issuedAt`);
-	const expiresAt = isoDate(lease.expiresAt, `${label}.expiresAt`);
-	if (Date.parse(expiresAt) <= Date.parse(issuedAt)) {
-		throw new DurableTaskRuntimeError(`${label}.expiresAt must be after issuedAt.`);
-	}
+	const expiresAt = expiryAfter(lease.expiresAt, issuedAt, label);
 	return {
 		leaseId: dispatchIdentifier(lease.leaseId, `${label}.leaseId`),
 		attemptId: dispatchIdentifier(lease.attemptId, `${label}.attemptId`),
@@ -1032,10 +988,7 @@ function checkpointFromValue(value: unknown, label: string): AttemptCheckpoint {
 		"createdAt",
 	]);
 	const usage = checkpoint.usage === undefined ? undefined : usageFromPayload(checkpoint.usage, `${label}.usage`);
-	const fencingToken = number(checkpoint.fencingToken, `${label}.fencingToken`);
-	if (!Number.isSafeInteger(fencingToken) || fencingToken < 1) {
-		throw new DurableTaskRuntimeError(`${label}.fencingToken must be a positive safe integer.`);
-	}
+	const fencingToken = positiveSafeInteger(checkpoint.fencingToken, `${label}.fencingToken`);
 	return {
 		checkpointId: dispatchIdentifier(checkpoint.checkpointId, `${label}.checkpointId`),
 		attemptId: dispatchIdentifier(checkpoint.attemptId, `${label}.attemptId`),
@@ -1048,18 +1001,12 @@ function checkpointFromValue(value: unknown, label: string): AttemptCheckpoint {
 	};
 }
 
+const ATTEMPT_USAGE_FIELDS = [...REQUIRED_ATTEMPT_USAGE_FIELDS, ...ATTEMPT_USAGE_COST_FIELDS];
+
 export function usageFromPayload(value: unknown, label: string): AttemptUsageSnapshot {
-	const usage = record(value, label);
-	const expectedFields: readonly string[] = [...REQUIRED_ATTEMPT_USAGE_FIELDS, ...ATTEMPT_USAGE_COST_FIELDS];
-	const unexpected = Object.keys(usage).find((field) => !expectedFields.includes(field));
-	if (unexpected) throw new DurableTaskRuntimeError(`${label}.${unexpected} is unsupported.`);
+	const usage = exactRecord(value, label, ATTEMPT_USAGE_FIELDS);
 	try {
-		const snapshot = {} as AttemptUsageSnapshot;
-		for (const field of REQUIRED_ATTEMPT_USAGE_FIELDS) snapshot[field] = number(usage[field], `${label}.${field}`);
-		for (const field of ATTEMPT_USAGE_COST_FIELDS) {
-			if (usage[field] !== undefined) snapshot[field] = number(usage[field], `${label}.${field}`);
-		}
-		return validateAttemptUsageSnapshot(snapshot, label);
+		return validateAttemptUsageSnapshot(usage, label);
 	} catch (error) {
 		throw new DurableTaskRuntimeError(error instanceof Error ? error.message : String(error));
 	}
@@ -1067,10 +1014,7 @@ export function usageFromPayload(value: unknown, label: string): AttemptUsageSna
 
 export function usageGenerationIdentityFromValue(value: unknown, label: string): AttemptUsageGenerationIdentity {
 	const identity = exactRecord(value, label, ["leaseId", "fencingToken"]);
-	const fencingToken = number(identity.fencingToken, `${label}.fencingToken`);
-	if (!Number.isSafeInteger(fencingToken) || fencingToken < 1) {
-		throw new DurableTaskRuntimeError(`${label}.fencingToken must be a positive safe integer.`);
-	}
+	const fencingToken = positiveSafeInteger(identity.fencingToken, `${label}.fencingToken`);
 	return { leaseId: dispatchIdentifier(identity.leaseId, `${label}.leaseId`), fencingToken };
 }
 
@@ -1087,9 +1031,7 @@ export function attemptParentWriteBodyFromValue(value: unknown, label: string): 
 	const kind = record(value, label).kind;
 	if (kind === "worker_claim") {
 		const body = exactRecord(value, label, ["kind", "claim", "request", "cwd"]);
-		const cwd = body.cwd === undefined ? undefined : string(body.cwd, `${label}.cwd`);
-		if (cwd !== undefined && cwd.length > MAX_DISPATCH_PATH_LENGTH)
-			throw new DurableTaskRuntimeError(`${label}.cwd exceeds its durable size bound.`);
+		const cwd = optionalDispatchIdentifier(body.cwd, `${label}.cwd`, MAX_DISPATCH_PATH_LENGTH);
 		return {
 			kind,
 			claim: parentWriteJson(body.claim, `${label}.claim`),
@@ -1099,9 +1041,7 @@ export function attemptParentWriteBodyFromValue(value: unknown, label: string): 
 	}
 	if (kind === "notice") {
 		const body = exactRecord(value, label, ["kind", "customType", "text"]);
-		const text = string(body.text, `${label}.text`);
-		if (text.length > MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH)
-			throw new DurableTaskRuntimeError(`${label}.text exceeds its durable size bound.`);
+		const text = dispatchIdentifier(body.text, `${label}.text`, MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH);
 		return { kind, customType: dispatchIdentifier(body.customType, `${label}.customType`), text };
 	}
 	if (kind === "terminal_report") {
@@ -1120,9 +1060,7 @@ function attemptParentWritesFromValue(value: unknown, label: string): Readonly<R
 		const write = exactRecord(entry, `${label}.${key}`, ["writeId", "sequence", "body", "recordedAt"]);
 		const writeId = dispatchIdentifier(write.writeId, `${label}.writeId`);
 		if (writeId !== key) throw new DurableTaskRuntimeError(`${label} has a mismatched write identity.`);
-		const sequence = number(write.sequence, `${label}.sequence`);
-		if (!Number.isSafeInteger(sequence) || sequence < 1)
-			throw new DurableTaskRuntimeError(`${label}.sequence must be a positive safe integer.`);
+		const sequence = positiveSafeInteger(write.sequence, `${label}.sequence`);
 		writes[key] = {
 			writeId,
 			sequence,
@@ -1187,11 +1125,8 @@ function usageAccountingFromValue(value: unknown, label: string): AttemptUsageAc
 		};
 	}
 	const total = usageFromPayload(accounting.total, `${label}.total`);
-	const derived = totalAttemptGenerationUsage(generations);
-	for (const key of new Set([...Object.keys(total), ...Object.keys(derived)]) as Set<keyof AttemptUsageSnapshot>) {
-		if (total[key] !== derived[key])
-			throw new DurableTaskRuntimeError(`${label} accounting total does not match its generations.`);
-	}
+	if (!sameAttemptUsage(total, totalAttemptGenerationUsage(generations)))
+		throw new DurableTaskRuntimeError(`${label} accounting total does not match its generations.`);
 	return { total, generations };
 }
 
@@ -1223,13 +1158,8 @@ function resultFromValue(value: unknown, label: string): WorkerResultContract {
 		"progress",
 		"createdAt",
 	]);
-	if (result.schemaVersion !== ORCHESTRATION_SCHEMA_VERSION) {
-		throw new DurableTaskRuntimeError(`${label}.schemaVersion is invalid.`);
-	}
-	const status = string(result.status, `${label}.status`);
-	if (!WORKER_RESULT_STATUSES.some((candidate) => candidate === status)) {
-		throw new DurableTaskRuntimeError(`${label}.status is invalid.`);
-	}
+	const schemaVersion = readSchemaVersion(result.schemaVersion, label);
+	const status = oneOf(result.status, WORKER_RESULT_STATUSES, `${label}.status`);
 	if (!Array.isArray(result.artifacts) || !Array.isArray(result.evidence) || !Array.isArray(result.errors)) {
 		throw new DurableTaskRuntimeError(`${label} collections are invalid.`);
 	}
@@ -1250,14 +1180,12 @@ function resultFromValue(value: unknown, label: string): WorkerResultContract {
 			"createdAt",
 			"metadata",
 		]);
-		const kind = string(artifact.kind, `${label}.artifacts[${index}].kind`);
-		if (!["diff", "file", "report", "test-result", "log", "structured-data"].includes(kind)) {
-			throw new DurableTaskRuntimeError(`${label}.artifacts[${index}].kind is invalid.`);
-		}
-		if (
-			artifact.sizeBytes !== undefined &&
-			(!Number.isSafeInteger(artifact.sizeBytes) || Number(artifact.sizeBytes) < 0)
-		) {
+		const kind = oneOf(
+			artifact.kind,
+			["diff", "file", "report", "test-result", "log", "structured-data"],
+			`${label}.artifacts[${index}].kind`,
+		);
+		if (artifact.sizeBytes !== undefined && !isNonNegativeSafeInteger(artifact.sizeBytes)) {
 			throw new DurableTaskRuntimeError(`${label}.artifacts[${index}].sizeBytes is invalid.`);
 		}
 		return {
@@ -1269,9 +1197,7 @@ function resultFromValue(value: unknown, label: string): WorkerResultContract {
 				: { digest: dispatchIdentifier(artifact.digest, `${label}.artifacts[${index}].digest`) }),
 			...(typeof artifact.sizeBytes === "number" ? { sizeBytes: artifact.sizeBytes } : {}),
 			createdAt: dispatchIdentifier(artifact.createdAt, `${label}.artifacts[${index}].createdAt`),
-			...(artifact.metadata === undefined
-				? {}
-				: { metadata: structuredClone(record(artifact.metadata, `${label}.artifacts[${index}].metadata`)) }),
+			...metadataField(artifact.metadata, `${label}.artifacts[${index}]`),
 		};
 	});
 	const errors = result.errors.map((value, index) => {
@@ -1294,26 +1220,23 @@ function resultFromValue(value: unknown, label: string): WorkerResultContract {
 		"toolCalls",
 	]);
 	for (const field of ["inputTokens", "outputTokens", "totalTokens"] as const) {
-		if (usage[field] !== undefined && (!Number.isSafeInteger(usage[field]) || Number(usage[field]) < 0)) {
+		if (usage[field] !== undefined && !isNonNegativeSafeInteger(usage[field])) {
 			throw new DurableTaskRuntimeError(`${label}.usage.${field} is invalid.`);
 		}
 	}
-	if (!Number.isSafeInteger(usage.toolCalls) || Number(usage.toolCalls) < 0) {
+	if (!isNonNegativeSafeInteger(usage.toolCalls)) {
 		throw new DurableTaskRuntimeError(`${label}.usage.toolCalls is invalid.`);
 	}
-	if (
-		usage.costUsd !== undefined &&
-		(typeof usage.costUsd !== "number" || !Number.isFinite(usage.costUsd) || usage.costUsd < 0)
-	) {
+	if (usage.costUsd !== undefined && !isNonNegativeFinite(usage.costUsd)) {
 		throw new DurableTaskRuntimeError(`${label}.usage.costUsd is invalid.`);
 	}
-	if (typeof usage.wallClockMs !== "number" || !Number.isFinite(usage.wallClockMs) || usage.wallClockMs < 0) {
+	if (!isNonNegativeFinite(usage.wallClockMs)) {
 		throw new DurableTaskRuntimeError(`${label}.usage.wallClockMs is invalid.`);
 	}
-	const fencingToken = number(result.fencingToken, `${label}.fencingToken`);
+	const fencingToken = result.fencingToken;
 	const receipts = result.receipts === undefined ? undefined : decodeWorkerResultReceipts(result.receipts);
 	if (result.receipts !== undefined && !receipts) throw new DurableTaskRuntimeError(`${label}.receipts is invalid.`);
-	if (!Number.isSafeInteger(fencingToken) || fencingToken < 1) {
+	if (!isPositiveSafeInteger(fencingToken)) {
 		throw new DurableTaskRuntimeError(`${label}.fencingToken is invalid.`);
 	}
 	if (result.ownerUpdate !== undefined && (result.ownerUpdate !== "none" || status !== "completed")) {
@@ -1331,17 +1254,17 @@ function resultFromValue(value: unknown, label: string): WorkerResultContract {
 		}
 	}
 	return {
-		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		schemaVersion,
 		resultId: dispatchIdentifier(result.resultId, `${label}.resultId`),
 		objectiveId: dispatchIdentifier(result.objectiveId, `${label}.objectiveId`),
 		taskId: dispatchIdentifier(result.taskId, `${label}.taskId`),
 		attemptId: dispatchIdentifier(result.attemptId, `${label}.attemptId`),
 		leaseId: dispatchIdentifier(result.leaseId, `${label}.leaseId`),
 		fencingToken,
-		status: status as WorkerResultContract["status"],
+		status,
 		reasonCode: dispatchIdentifier(result.reasonCode, `${label}.reasonCode`),
 		summary: retainedWorkerResultSummary(result.summary, `${label}.summary`),
-		artifacts: artifacts as WorkerResultContract["artifacts"],
+		artifacts,
 		evidence: result.evidence.map((item, index) => evidenceFromValue(item, `${label}.evidence[${index}]`)),
 		errors: errors as WorkerResultContract["errors"],
 		...(result.nextAction === undefined
@@ -1352,8 +1275,8 @@ function resultFromValue(value: unknown, label: string): WorkerResultContract {
 			...(typeof usage.outputTokens === "number" ? { outputTokens: usage.outputTokens } : {}),
 			...(typeof usage.totalTokens === "number" ? { totalTokens: usage.totalTokens } : {}),
 			...(typeof usage.costUsd === "number" ? { costUsd: usage.costUsd } : {}),
-			wallClockMs: usage.wallClockMs as number,
-			toolCalls: usage.toolCalls as number,
+			wallClockMs: usage.wallClockMs,
+			toolCalls: usage.toolCalls,
 		},
 		createdAt: isoDate(result.createdAt, `${label}.createdAt`),
 		...(receipts ? { receipts } : {}),
@@ -1367,7 +1290,6 @@ function resultFromValue(value: unknown, label: string): WorkerResultContract {
 }
 
 const CARRY_READERS = {
-	identifier: dispatchIdentifier,
 	dispatch: dispatchFromValue,
 	conversationTurnOrigin: admittedTurnOriginFromValue,
 };
@@ -1388,26 +1310,18 @@ function normalizeAgentBinding(value: unknown, label: string, carriesTurns: bool
 		"updatedAt",
 		...(carriesTurns ? ["prunedTurns"] : []),
 	]);
-	if (agent.schemaVersion !== ORCHESTRATION_SCHEMA_VERSION) {
-		throw new DurableTaskRuntimeError(`${label}.schemaVersion is invalid.`);
-	}
+	const schemaVersion = readSchemaVersion(agent.schemaVersion, label);
 	const agentId = dispatchIdentifier(agent.agentId, `${label}.agentId`);
-	const contextOrigin = contextOriginFromValue(agent.contextOrigin, `${label}.contextOrigin`, dispatchIdentifier);
+	const contextOrigin = contextOriginFromValue(agent.contextOrigin, `${label}.contextOrigin`);
 	const parentAgentId = optionalDispatchIdentifier(agent.parentAgentId, `${label}.parentAgentId`);
 	const rootAgentId = dispatchIdentifier(agent.rootAgentId, `${label}.rootAgentId`);
-	const depth = number(agent.depth, `${label}.depth`);
-	if (!Number.isSafeInteger(depth) || depth < 0) {
+	const depth = agent.depth;
+	if (!isNonNegativeSafeInteger(depth)) {
 		throw new DurableTaskRuntimeError(`${label} lineage is invalid.`);
 	}
 	if (parentAgentId && depth === 0) throw new DurableTaskRuntimeError(`${label} child lineage depth is invalid.`);
-	const role = string(agent.role, `${label}.role`);
-	if (!WORKER_ROLES.some((candidate) => candidate === role)) {
-		throw new DurableTaskRuntimeError(`${label}.role is invalid.`);
-	}
-	const status = string(agent.status, `${label}.status`);
-	if (!AGENT_BINDING_STATUSES.some((candidate) => candidate === status)) {
-		throw new DurableTaskRuntimeError(`${label}.status is invalid.`);
-	}
+	const role = oneOf(agent.role, WORKER_ROLES, `${label}.role`);
+	const status = oneOf(agent.status, AGENT_BINDING_STATUSES, `${label}.status`);
 	const context = exactRecord(agent.resumeContext, `${label}.resumeContext`, [
 		"provider",
 		"sessionId",
@@ -1421,25 +1335,16 @@ function normalizeAgentBinding(value: unknown, label: string, carriesTurns: bool
 		"contextPointers",
 		"latestCheckpointId",
 	]);
-	const provider = string(context.provider, `${label}.resumeContext.provider`);
-	if (provider !== "pi" && provider !== "external") {
-		throw new DurableTaskRuntimeError(`${label}.resumeContext.provider is invalid.`);
-	}
-	const optionalPath = (field: "sessionDir" | "sessionFile"): string | undefined => {
-		const candidate = context[field];
-		if (candidate === undefined) return undefined;
-		const path = string(candidate, `${label}.resumeContext.${field}`);
-		if (!path.trim() || path.length > MAX_WORKER_RESOURCE_PATH_LENGTH) {
-			throw new DurableTaskRuntimeError(`${label}.resumeContext.${field} exceeds its durable size bound.`);
-		}
-		return path;
-	};
-	const cwd = string(context.cwd, `${label}.resumeContext.cwd`);
-	if (!cwd.trim() || cwd.length > MAX_WORKER_RESOURCE_PATH_LENGTH) {
-		throw new DurableTaskRuntimeError(`${label}.resumeContext.cwd exceeds its durable size bound.`);
-	}
-	const sessionDir = optionalPath("sessionDir");
-	const sessionFile = optionalPath("sessionFile");
+	const provider = oneOf(context.provider, ["pi", "external"], `${label}.resumeContext.provider`);
+	const cwd = resourcePath(context.cwd, `${label}.resumeContext.cwd`);
+	const sessionDir =
+		context.sessionDir === undefined
+			? undefined
+			: resourcePath(context.sessionDir, `${label}.resumeContext.sessionDir`);
+	const sessionFile =
+		context.sessionFile === undefined
+			? undefined
+			: resourcePath(context.sessionFile, `${label}.resumeContext.sessionFile`);
 	const resumeContext: AgentResumeContext = {
 		provider,
 		sessionId: dispatchIdentifier(context.sessionId, `${label}.resumeContext.sessionId`),
@@ -1487,15 +1392,15 @@ function normalizeAgentBinding(value: unknown, label: string, carriesTurns: bool
 		throw new DurableTaskRuntimeError(`${label}.updatedAt is before createdAt.`);
 	}
 	return {
-		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		schemaVersion,
 		agentId,
 		resumeContext,
 		...(contextOrigin ? { contextOrigin } : {}),
 		...(parentAgentId ? { parentAgentId } : {}),
 		rootAgentId,
 		depth,
-		role: role as AgentBindingContract["role"],
-		status: status as AgentBindingContract["status"],
+		role,
+		status,
 		...(agent.activeAttemptId === undefined
 			? {}
 			: { activeAttemptId: dispatchIdentifier(agent.activeAttemptId, `${label}.activeAttemptId`) }),
@@ -1527,14 +1432,7 @@ function approvalFromValue(value: unknown, label: string): ApprovalRequestContra
 		"reversible",
 		"createdAt",
 	]);
-	const capabilities = stringArray(approval.requestedCapabilities, `${label}.requestedCapabilities`);
-	if (
-		capabilities.length > MAX_ORCHESTRATION_COLLECTION_LENGTH ||
-		new Set(capabilities).size !== capabilities.length ||
-		!capabilities.every(isHarnessCapability)
-	) {
-		throw new DurableTaskRuntimeError(`${label} contains invalid capabilities.`);
-	}
+	const capabilities = capabilityArray(approval.requestedCapabilities, `${label}.requestedCapabilities`);
 	const requestedBudget =
 		approval.requestedBudget !== undefined
 			? riskBudgetFromValue(approval.requestedBudget, `${label}.requestedBudget`)
@@ -1542,11 +1440,9 @@ function approvalFromValue(value: unknown, label: string): ApprovalRequestContra
 	if (capabilities.length === 0 && !requestedBudget) {
 		throw new DurableTaskRuntimeError(`${label} must request capabilities or budget.`);
 	}
-	if (approval.schemaVersion !== ORCHESTRATION_SCHEMA_VERSION) {
-		throw new DurableTaskRuntimeError(`${label}.schemaVersion is invalid.`);
-	}
+	const schemaVersion = readSchemaVersion(approval.schemaVersion, label);
 	return {
-		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		schemaVersion,
 		approvalId: dispatchIdentifier(approval.approvalId, `${label}.approvalId`),
 		objectiveId: dispatchIdentifier(approval.objectiveId, `${label}.objectiveId`),
 		...(approval.taskId !== undefined ? { taskId: dispatchIdentifier(approval.taskId, `${label}.taskId`) } : {}),
@@ -1562,21 +1458,23 @@ function approvalFromValue(value: unknown, label: string): ApprovalRequestContra
 	};
 }
 
+export function assertApprovalOutcome(outcome: unknown): asserts outcome is ApprovalOutcome {
+	if (!APPROVAL_OUTCOMES.some((allowed) => allowed === outcome)) {
+		throw new DurableTaskRuntimeError(`Unknown approval outcome '${String(outcome)}'.`);
+	}
+}
+
 export function approvalResolutionFromPayload(payload: JsonObject): ApprovalResolutionContract {
 	return approvalResolutionFromValue(payload.resolution, "resolution");
 }
 
 function approvalResolutionFromValue(value: unknown, label: string): ApprovalResolutionContract {
 	const resolution = exactRecord(value, label, ["schemaVersion", "approvalId", "outcome", "reasonCode", "resolvedAt"]);
-	if (resolution.schemaVersion !== ORCHESTRATION_SCHEMA_VERSION) {
-		throw new DurableTaskRuntimeError(`${label}.schemaVersion is invalid.`);
-	}
+	const schemaVersion = readSchemaVersion(resolution.schemaVersion, label);
 	const outcome = string(resolution.outcome, `${label}.outcome`);
-	if (outcome !== "approved" && outcome !== "rejected") {
-		throw new DurableTaskRuntimeError(`Unknown approval outcome '${outcome}'.`);
-	}
+	assertApprovalOutcome(outcome);
 	return {
-		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		schemaVersion,
 		approvalId: dispatchIdentifier(resolution.approvalId, `${label}.approvalId`),
 		outcome,
 		reasonCode: dispatchIdentifier(resolution.reasonCode, `${label}.reasonCode`),
@@ -1587,10 +1485,7 @@ function approvalResolutionFromValue(value: unknown, label: string): ApprovalRes
 function approvalRuntimeStateFromValue(value: unknown, label: string): ApprovalRuntimeState {
 	const state = exactRecord(value, label, ["request", "status", "resolution"]);
 	const request = approvalFromValue(state.request, `${label}.request`);
-	const status = string(state.status, `${label}.status`);
-	if (status !== "pending" && status !== "approved" && status !== "rejected") {
-		throw new DurableTaskRuntimeError(`${label}.status is invalid.`);
-	}
+	const status = oneOf(state.status, ["pending", ...APPROVAL_OUTCOMES], `${label}.status`);
 	const resolution =
 		state.resolution === undefined ? undefined : approvalResolutionFromValue(state.resolution, `${label}.resolution`);
 	if (status === "pending" && resolution) {
@@ -1608,6 +1503,20 @@ function approvalRuntimeStateFromValue(value: unknown, label: string): ApprovalR
 	return { request, status, ...(resolution ? { resolution } : {}) };
 }
 
+export function assertNotificationTarget(
+	state: TaskRuntimeProjection,
+	objectiveId: string,
+	attemptId: string | undefined,
+): void {
+	requireObjective(state, objectiveId);
+	if (!attemptId) return;
+	const attempt = state.attempts[attemptId];
+	const task = attempt ? state.tasks[attempt.taskId] : undefined;
+	if (!attempt || !task || task.task.objectiveId !== objectiveId) {
+		throw new DurableTaskRuntimeError(`Notification attempt '${attemptId}' does not belong to its objective.`);
+	}
+}
+
 function notificationRuntimeStateFromValue(value: unknown, label: string): NotificationRuntimeState {
 	const notification = exactRecord(value, label, [
 		"notificationId",
@@ -1618,10 +1527,7 @@ function notificationRuntimeStateFromValue(value: unknown, label: string): Notif
 		"createdAt",
 		"deliveredAt",
 	]);
-	const status = string(notification.status, `${label}.status`);
-	if (status !== "pending" && status !== "delivered") {
-		throw new DurableTaskRuntimeError(`${label}.status is invalid.`);
-	}
+	const status = oneOf(notification.status, ["pending", "delivered"], `${label}.status`);
 	const createdAt = isoDate(notification.createdAt, `${label}.createdAt`);
 	const deliveredAt =
 		notification.deliveredAt === undefined ? undefined : isoDate(notification.deliveredAt, `${label}.deliveredAt`);
@@ -1658,25 +1564,28 @@ function taskDependencyReaches(
 	);
 }
 
-export function validateTaskContractForState(state: TaskRuntimeProjection, task: TaskContract, label: string): void {
-	const objective = state.objectives[task.objectiveId]?.objective;
+export function validateTaskContractForState(state: TaskRuntimeProjection, task: TaskContract): ObjectiveRuntimeState {
+	const label = `Task '${task.taskId}'`;
+	const objective = state.objectives[task.objectiveId];
 	if (!objective) throw new DurableTaskRuntimeError(`${label} references an unknown objective.`);
 	if (task.status !== (task.dependsOn.length === 0 ? "ready" : "pending")) {
 		throw new DurableTaskRuntimeError(`${label} initial status does not match its dependencies.`);
 	}
-	for (const dependencyId of task.dependsOn) {
-		if (dependencyId === task.taskId) {
-			throw new DurableTaskRuntimeError(`${label} cannot depend on itself.`);
-		}
-		const dependency = state.tasks[dependencyId];
-		if (!dependency || dependency.task.objectiveId !== task.objectiveId) {
-			throw new DurableTaskRuntimeError(`${label} dependency '${dependencyId}' is not in its objective.`);
-		}
-		if (taskDependencyReaches(state.tasks, dependencyId, task.taskId)) {
-			throw new DurableTaskRuntimeError(`${label} introduces a dependency cycle.`);
-		}
-	}
-	const criterionIds = new Set(objective.acceptanceCriteria.map((criterion) => criterion.id));
+	if (state.tasks[task.taskId]) throw new DurableTaskRuntimeError(`${label} already exists.`);
+	assertRecordHasCapacity(state.tasks, MAX_ORCHESTRATION_TASKS, "task");
+	assertIdentifierListHasCapacity(objective.taskIds, MAX_ORCHESTRATION_TASKS, "objective task list");
+	assertTaskReferences(state, task, objective, label);
+	return objective;
+}
+
+function assertTaskReferences(
+	state: TaskRuntimeProjection,
+	task: TaskContract,
+	objective: ObjectiveRuntimeState,
+	label: string,
+): void {
+	assertTaskDependencies(state.tasks, task.objectiveId, task.dependsOn, task.taskId);
+	const criterionIds = new Set(objective.objective.acceptanceCriteria.map((criterion) => criterion.id));
 	const unknownCriteria = task.acceptanceCriterionIds.filter((criterionId) => !criterionIds.has(criterionId));
 	if (unknownCriteria.length > 0) {
 		throw new DurableTaskRuntimeError(
@@ -1702,7 +1611,33 @@ export function validateTaskContractForState(state: TaskRuntimeProjection, task:
 
 function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 	const label = "Orchestration projection snapshot";
-	const taskObjectiveOwners = new Map<string, string>();
+	const owners = {
+		task: new Map<string, string>(),
+		attempt: new Map<string, string>(),
+		checkpoint: new Map<string, string>(),
+	};
+	const indexChildren = (child: keyof typeof owners, parentId: string, ids: readonly string[]) => {
+		const parent = child === "task" ? "objective" : child === "attempt" ? "task" : "attempt";
+		for (const id of ids) {
+			if (owners[child].has(id)) {
+				throw new DurableTaskRuntimeError(`${label} ${child} '${id}' is listed by multiple ${parent}s.`);
+			}
+			const declared =
+				child === "task"
+					? state.tasks[id]?.task.objectiveId
+					: child === "attempt"
+						? state.attempts[id]?.taskId
+						: state.checkpoints[id]?.attemptId;
+			if (declared !== parentId) {
+				throw new DurableTaskRuntimeError(
+					child === "checkpoint"
+						? `${label} attempt '${parentId}' lists a cross-attempt checkpoint.`
+						: `${label} ${parent} '${parentId}' lists an unknown or cross-${parent} ${child} '${id}'.`,
+				);
+			}
+			owners[child].set(id, parentId);
+		}
+	};
 	for (const [objectiveId, objectiveState] of Object.entries(state.objectives)) {
 		if (objectiveState.objective.objectiveId !== objectiveId) {
 			throw new DurableTaskRuntimeError(`${label} objective '${objectiveId}' has a mismatched id.`);
@@ -1710,19 +1645,7 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 		if (Date.parse(objectiveState.objective.updatedAt) < Date.parse(objectiveState.objective.createdAt)) {
 			throw new DurableTaskRuntimeError(`${label} objective '${objectiveId}' has invalid lifecycle dates.`);
 		}
-		for (const taskId of objectiveState.taskIds) {
-			const existingOwner = taskObjectiveOwners.get(taskId);
-			if (existingOwner) {
-				throw new DurableTaskRuntimeError(`${label} task '${taskId}' is listed by multiple objectives.`);
-			}
-			const task = state.tasks[taskId];
-			if (!task || task.task.objectiveId !== objectiveId) {
-				throw new DurableTaskRuntimeError(
-					`${label} objective '${objectiveId}' lists an unknown or cross-objective task '${taskId}'.`,
-				);
-			}
-			taskObjectiveOwners.set(taskId, objectiveId);
-		}
+		indexChildren("task", objectiveId, objectiveState.taskIds);
 	}
 
 	for (const [taskId, taskState] of Object.entries(state.tasks)) {
@@ -1733,70 +1656,17 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 		if (!objectiveState) {
 			throw new DurableTaskRuntimeError(`${label} task '${taskId}' has no objective.`);
 		}
-		if (taskObjectiveOwners.get(taskId) !== taskState.task.objectiveId) {
+		if (owners.task.get(taskId) !== taskState.task.objectiveId) {
 			throw new DurableTaskRuntimeError(`${label} task '${taskId}' is missing from its objective task list.`);
 		}
 		if (Date.parse(taskState.task.updatedAt) < Date.parse(taskState.task.createdAt)) {
 			throw new DurableTaskRuntimeError(`${label} task '${taskId}' has invalid lifecycle dates.`);
 		}
-		const criterionIds = new Set(objectiveState.objective.acceptanceCriteria.map((criterion) => criterion.id));
-		const unknownCriteria = taskState.task.acceptanceCriterionIds.filter(
-			(criterionId) => !criterionIds.has(criterionId),
-		);
-		if (unknownCriteria.length > 0) {
-			throw new DurableTaskRuntimeError(
-				`${label} task '${taskId}' references unknown acceptance criteria: ${unknownCriteria.join(", ")}.`,
-			);
-		}
-		for (const dependencyId of taskState.task.dependsOn) {
-			if (dependencyId === taskId) {
-				throw new DurableTaskRuntimeError(`${label} task graph contains a self-cycle.`);
-			}
-			const dependency = state.tasks[dependencyId];
-			if (!dependency || dependency.task.objectiveId !== taskState.task.objectiveId) {
-				throw new DurableTaskRuntimeError(`${label} task '${taskId}' dependency is not in its objective.`);
-			}
-			if (taskDependencyReaches(state.tasks, dependencyId, taskId)) {
-				throw new DurableTaskRuntimeError(`${label} task graph contains a cycle.`);
-			}
-		}
-		if (
-			taskState.task.verificationOfAttemptId &&
-			(!taskState.task.verificationOfTaskId || !verificationSubjectAttempt(state, taskState.task))
-		) {
-			throw new DurableTaskRuntimeError(`${label} task '${taskId}' has an invalid verification attempt binding.`);
-		}
-		if (taskState.task.verificationOfTaskId) {
-			const subject = state.tasks[taskState.task.verificationOfTaskId];
-			if (
-				!subject ||
-				subject.task.objectiveId !== taskState.task.objectiveId ||
-				taskState.task.role !== "verifier" ||
-				subject.task.role === "verifier"
-			) {
-				throw new DurableTaskRuntimeError(`${label} task '${taskId}' has an invalid verification relationship.`);
-			}
-		}
+		assertTaskReferences(state, taskState.task, objectiveState, `${label} task '${taskId}'`);
 	}
 
-	const attemptTaskOwners = new Map<string, string>();
-	for (const [taskId, taskState] of Object.entries(state.tasks)) {
-		for (const attemptId of taskState.attemptIds) {
-			const existingOwner = attemptTaskOwners.get(attemptId);
-			if (existingOwner) {
-				throw new DurableTaskRuntimeError(
-					`Orchestration projection snapshot attempt '${attemptId}' is listed by multiple tasks.`,
-				);
-			}
-			const attempt = state.attempts[attemptId];
-			if (!attempt || attempt.taskId !== taskId || attempt.dispatch.taskId !== taskId) {
-				throw new DurableTaskRuntimeError(
-					`${label} task '${taskId}' lists an unknown or cross-task attempt '${attemptId}'.`,
-				);
-			}
-			attemptTaskOwners.set(attemptId, taskId);
-		}
-	}
+	for (const [taskId, taskState] of Object.entries(state.tasks))
+		indexChildren("attempt", taskId, taskState.attemptIds);
 	for (const [attemptId, attempt] of Object.entries(state.attempts)) {
 		if (attempt.receiptAcknowledgement)
 			assertWorkerReceiptAcknowledgement(state, attempt, attempt.receiptAcknowledgement);
@@ -1805,29 +1675,13 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 		if (attempt.attemptId !== attemptId) {
 			throw new DurableTaskRuntimeError(`${label} attempt '${attemptId}' has a mismatched id.`);
 		}
-		if (attempt.dispatch.taskId !== attempt.taskId) {
-			throw new DurableTaskRuntimeError(`${label} attempt '${attemptId}' dispatch references a different task.`);
-		}
 		const task = state.tasks[attempt.taskId];
-		if (!task || attemptTaskOwners.get(attemptId) !== attempt.taskId) {
+		if (!task || owners.attempt.get(attemptId) !== attempt.taskId) {
 			throw new DurableTaskRuntimeError(
 				`${label} attempt '${attemptId}' is missing from its owning task attempt list.`,
 			);
 		}
-		if (attempt.dispatch.executionContract?.worker.profile.role !== undefined) {
-			const contract = attempt.dispatch.executionContract;
-			if (
-				contract.worker.profile.profileId !== attempt.dispatch.profileId ||
-				contract.worker.profile.role !== task.task.role
-			) {
-				throw new DurableTaskRuntimeError(`${label} attempt '${attemptId}' execution contract is inconsistent.`);
-			}
-		}
-		if (
-			attempt.dispatch.objectiveRouteOrigin &&
-			attempt.dispatch.objectiveRouteOrigin.objectiveId !== task.task.objectiveId
-		)
-			throw new DurableTaskRuntimeError(`${label} attempt '${attemptId}' belongs to another routed objective.`);
+		assertDispatchMatchesTask(attempt.dispatch, task.task, attemptId);
 		if (
 			attempt.firstStartedAt !== undefined &&
 			(!attempt.lease ||
@@ -1876,18 +1730,14 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 				}
 			}
 		}
-		if (attempt.grant) {
-			if (
-				attempt.grantId !== attempt.grant.grantId ||
-				attempt.grant.attemptId !== attemptId ||
-				attempt.grant.taskId !== attempt.taskId ||
-				attempt.grant.objectiveId !== task.task.objectiveId ||
-				attempt.grant.role !== task.task.role
-			) {
-				throw new DurableTaskRuntimeError(`${label} attempt '${attemptId}' has an inconsistent grant.`);
-			}
+		if (
+			attempt.grant &&
+			(attempt.grantId !== attempt.grant.grantId || !grantTargetsAttempt(attempt.grant, task.task, attemptId))
+		) {
+			throw new DurableTaskRuntimeError(`${label} attempt '${attemptId}' has an inconsistent grant.`);
 		}
-		if (["leased", "running", "suspended"].includes(attempt.status) && (!attempt.grantId || !attempt.lease)) {
+		const inFlight = isInFlightAttemptStatus(attempt.status);
+		if (inFlight && (!attempt.grantId || !attempt.lease)) {
 			throw new DurableTaskRuntimeError(`${label} live attempt '${attemptId}' lacks a grant or lease.`);
 		}
 		if (
@@ -1896,10 +1746,7 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 		) {
 			throw new DurableTaskRuntimeError(`${label} queued attempt '${attemptId}' contains live execution state.`);
 		}
-		if (
-			attempt.retry &&
-			(!["suspended", "leased", "running"].includes(attempt.status) || !attempt.agentId || !attempt.lease)
-		) {
+		if (attempt.retry && (!inFlight || !attempt.agentId)) {
 			throw new DurableTaskRuntimeError(
 				`${label} attempt '${attemptId}' retains retry state outside the resumable agent lifecycle.`,
 			);
@@ -1939,7 +1786,7 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 			throw new DurableTaskRuntimeError(`${label} task '${taskId}' owns multiple live attempts.`);
 		}
 		const liveAttempt = liveAttempts[0];
-		if (liveAttempt && ["leased", "running", "suspended"].includes(liveAttempt.status)) {
+		if (liveAttempt && isInFlightAttemptStatus(liveAttempt.status)) {
 			if (task.task.status !== "running") {
 				throw new DurableTaskRuntimeError(`${label} task '${taskId}' does not reflect its live attempt.`);
 			}
@@ -1950,25 +1797,15 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 		}
 	}
 
-	const checkpointAttemptOwners = new Map<string, string>();
 	for (const [attemptId, attempt] of Object.entries(state.attempts)) {
-		for (const checkpointId of attempt.checkpointIds) {
-			if (checkpointAttemptOwners.has(checkpointId)) {
-				throw new DurableTaskRuntimeError(`${label} checkpoint '${checkpointId}' is listed by multiple attempts.`);
-			}
-			const checkpoint = state.checkpoints[checkpointId];
-			if (!checkpoint || checkpoint.attemptId !== attemptId) {
-				throw new DurableTaskRuntimeError(`${label} attempt '${attemptId}' lists a cross-attempt checkpoint.`);
-			}
-			checkpointAttemptOwners.set(checkpointId, attemptId);
-		}
+		indexChildren("checkpoint", attemptId, attempt.checkpointIds);
 	}
 	for (const [checkpointId, checkpoint] of Object.entries(state.checkpoints)) {
 		const attempt = state.attempts[checkpoint.attemptId];
 		if (
 			checkpoint.checkpointId !== checkpointId ||
 			!attempt ||
-			checkpointAttemptOwners.get(checkpointId) !== checkpoint.attemptId ||
+			owners.checkpoint.get(checkpointId) !== checkpoint.attemptId ||
 			!attempt.lease ||
 			checkpoint.fencingToken > attempt.lease.fencingToken ||
 			Date.parse(checkpoint.createdAt) < Date.parse(attempt.createdAt)
@@ -2002,7 +1839,7 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 		} else if (!activeAttempt || activeAttempt.agentId !== agentId) {
 			throw new DurableTaskRuntimeError(`${label} active agent '${agentId}' lacks its attempt.`);
 		} else if (
-			(agent.status === "active" && !["leased", "running"].includes(activeAttempt.status)) ||
+			(agent.status === "active" && !isLeasedOrRunningAttemptStatus(activeAttempt.status)) ||
 			((agent.status === "suspended" || agent.status === "resuming") && activeAttempt.status !== "suspended")
 		) {
 			throw new DurableTaskRuntimeError(`${label} agent '${agentId}' status conflicts with its attempt.`);
@@ -2021,7 +1858,7 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 		if (
 			!agent ||
 			agent.activeAttemptId !== attempt.attemptId ||
-			(["leased", "running"].includes(attempt.status) && agent.status !== "active") ||
+			(isLeasedOrRunningAttemptStatus(attempt.status) && agent.status !== "active") ||
 			(attempt.status === "suspended" && agent.status !== "suspended" && agent.status !== "resuming")
 		) {
 			throw new DurableTaskRuntimeError(
@@ -2035,21 +1872,8 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 		if (request.approvalId !== approvalId || !state.objectives[request.objectiveId]) {
 			throw new DurableTaskRuntimeError(`${label} approval '${approvalId}' has invalid ownership.`);
 		}
-		const task = request.taskId ? state.tasks[request.taskId] : undefined;
-		if (
-			(request.taskId && task?.task.objectiveId !== request.objectiveId) ||
-			(request.attemptId && !request.taskId)
-		) {
-			throw new DurableTaskRuntimeError(`${label} approval '${approvalId}' has a cross-objective task.`);
-		}
-		const attempt = request.attemptId ? state.attempts[request.attemptId] : undefined;
-		if (request.attemptId && attempt?.taskId !== request.taskId) {
-			throw new DurableTaskRuntimeError(`${label} approval '${approvalId}' has a cross-task attempt.`);
-		}
-		if (approval.status === "pending" && attempt && (attempt.status !== "queued" || attempt.grantId)) {
-			throw new DurableTaskRuntimeError(`${label} pending approval '${approvalId}' no longer awaits policy.`);
-		}
-		const notification = state.notifications[`approval-requested:${approvalId}`];
+		assertApprovalTarget(state, request, approval.status === "pending");
+		const notification = state.notifications[approvalNotificationId(approvalId)];
 		if (
 			!notification ||
 			notification.objectiveId !== request.objectiveId ||
@@ -2061,18 +1885,10 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 	}
 
 	for (const [notificationId, notification] of Object.entries(state.notifications)) {
-		if (notification.notificationId !== notificationId || !state.objectives[notification.objectiveId]) {
+		if (notification.notificationId !== notificationId) {
 			throw new DurableTaskRuntimeError(`${label} notification '${notificationId}' has invalid ownership.`);
 		}
-		if (notification.attemptId) {
-			const attempt = state.attempts[notification.attemptId];
-			const task = attempt ? state.tasks[attempt.taskId] : undefined;
-			if (!attempt || task?.task.objectiveId !== notification.objectiveId) {
-				throw new DurableTaskRuntimeError(
-					`${label} notification '${notificationId}' has a cross-objective attempt.`,
-				);
-			}
-		}
+		assertNotificationTarget(state, notification.objectiveId, notification.attemptId);
 	}
 
 	for (const [taskId, subject] of Object.entries(state.tasks)) {

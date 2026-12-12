@@ -4,7 +4,7 @@
  * evidence, and that evidence's identity. Each has its bounded copy and its guard for a persisted record.
  */
 
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 const MAX_GATE_SET_IDS = 16;
 const MAX_GATE_ID_CHARS = 200;
@@ -82,9 +82,7 @@ export function hasCompletionEvidence(value: Record<string, unknown>): boolean {
 		isPlainRecord(value.evidence) &&
 		typeof value.evidence.id === "string" &&
 		/^[a-f0-9]{24}$/.test(value.evidence.id) &&
-		typeof value.evidence.sha256 === "string" &&
-		/^[a-f0-9]{64}$/.test(value.evidence.sha256) &&
-		Number.isSafeInteger(value.evidence.bytes) &&
-		Number(value.evidence.bytes) >= 0
+		isSha256Hex(value.evidence.sha256) &&
+		isNonNegativeSafeInteger(value.evidence.bytes)
 	);
 }

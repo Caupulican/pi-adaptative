@@ -3,7 +3,7 @@
  * (`session-bundle-lifecycle.ts` + `session-bundle-retention.ts`).
  */
 
-import { defineModel, type ModelAction, replaceModelStep } from "../machine-model.ts";
+import { defineModel, type ModelAction, replaceModelStep, withoutModelSteps } from "../machine-model.ts";
 
 export type BundleDeletionPhase = "none" | "reserved" | "removing" | "deleted";
 export type BundleDeletionPolicy = "none" | "retention" | "permanent";
@@ -71,21 +71,20 @@ const releaseLeaseStep: Step = {
 const reserveRetentionStep: Step = {
 	name: "reserve-retention",
 	actor: "sweeper",
-	guard: (s) => !s.liveLease && !s.liveRemover && s.bundleExists && s.phase === "none",
+	guard: openSessionStep.guard,
 	apply: (s) => ({ ...s, phase: "reserved", policy: "retention", liveRemover: true }),
 };
 
 const reclaimRetentionStep: Step = {
 	name: "reclaim-interrupted-retention",
 	actor: "sweeper",
-	guard: (s) => !s.liveLease && !s.liveRemover && s.phase === "removing" && s.policy === "retention",
+	guard: openInterruptedRetentionStep.guard,
 	apply: (s) => ({ ...s, liveRemover: true }),
 };
 
 const reservePermanentStep: Step = {
+	...reserveRetentionStep,
 	name: "reserve-permanent",
-	actor: "sweeper",
-	guard: (s) => !s.liveLease && !s.liveRemover && s.bundleExists && s.phase === "none",
 	apply: (s) => ({ ...s, phase: "reserved", policy: "permanent", liveRemover: true }),
 };
 
@@ -262,12 +261,8 @@ export const sessionBundleLifecycleModel = defineModel<BundleLifecycleState>({
 					permanentTombstoneReopened: s.permanentTombstoneReopened || s.policy === "permanent",
 				}),
 			}),
-		stallRemovingAfterCrash: (spec) => ({
-			...spec,
-			actions: spec.actions.filter(
-				(step) => step.name !== reclaimRetentionStep.name && step.name !== openInterruptedRetentionStep.name,
-			),
-		}),
+		stallRemovingAfterCrash: (spec) =>
+			withoutModelSteps(spec, reclaimRetentionStep.name, openInterruptedRetentionStep.name),
 	},
 	machine: {
 		states: (s) =>

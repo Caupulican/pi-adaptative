@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
 	buildPathAliasLegendDelta,
 	collectActiveAliasIds,
+	collectUnknownAliasTokensInPathParams,
 	emptyPathAliasTable,
 	expandParams,
 	expandText,
@@ -95,6 +96,21 @@ describe("prop: path-alias-table idempotence, round-trip, and namespace safety",
 			),
 			{ numRuns: 120 },
 		);
+	});
+
+	it("uses numbered aliases only after every own suffix clashes and scans nested path fields once in order", () => {
+		const path = "long-directory/module-folder/example.ts";
+		const { table } = extendPathAliasTable(emptyPathAliasTable("/workspace"), [path], {
+			isIdTaken: (id) => ["p/example.ts", "p/module-folder/example.ts", `p/${path}`, `p/2/${path}`].includes(id),
+		});
+		expect(table.entries).toEqual([{ path, id: `p/3/${path}` }]);
+		expect(
+			collectUnknownAliasTokensInPathParams(table, {
+				path: "p/first.ts",
+				nested: { source: [`p/3/${path}`, "p/second.ts", "p/first.ts"], code: "p/ignored.ts" },
+				destination: "p/second.ts",
+			}),
+		).toEqual(["p/first.ts", "p/second.ts"]);
 	});
 
 	it("expandParams recursively expands alias tokens in objects and arrays and leaves non-alias strings untouched", () => {

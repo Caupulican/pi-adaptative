@@ -236,12 +236,14 @@ export function refuseLocalPush(
 
 /** Delivery under this policy commits locally and does not push. */
 export function applyLocalCommitCharter(charter: ExecutionCharter): ExecutionCharter {
+	const { tag } = charter.delivery.git;
 	return {
 		...charter,
 		git: { ...charter.git, commit: true, push: false, force_push: false },
 		delivery: {
 			...charter.delivery,
-			git: { ...charter.delivery.git, push: false },
+			git: { ...charter.delivery.git, push: false, tag: tag && { exact: true, name: tag.name, push: false } },
+			unresolved: charter.delivery.unresolved.filter(({ action }) => action !== "push" && action !== "tag_push"),
 		},
 	};
 }

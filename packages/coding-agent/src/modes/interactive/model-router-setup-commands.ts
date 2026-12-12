@@ -16,7 +16,7 @@ import {
 	formatRouterCalibrationRow,
 	type RouterCalibrationRow,
 } from "../../core/model-router/calibration.ts";
-import { formatLiveRoutePreview, formatRoutePreview } from "../../core/model-router/route-preview.ts";
+import { formatRoutePreview } from "../../core/model-router/route-preview.ts";
 import type { SettingsManager } from "../../core/settings-manager.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { plainLabel } from "../../presentation/plain-text.ts";
@@ -62,18 +62,19 @@ const PREVIEW_PREFIX = "preview:";
 const LIVE_PREVIEW_PREFIX = "preview-live:";
 const CALIBRATE_ONE_PREFIX = "calibrate:";
 
-function calibrationRows(host: ModelRouterSetupHost): RouterCalibrationRow[] {
+export function routerCalibration(host: Pick<ModelRouterSetupHost, "session" | "modelRegistry">) {
 	const pool = host.session.getRouterCandidatePool();
-	return describeRouterCalibration(pool.models, {
+	const rows = describeRouterCalibration(pool.models, {
 		fitnessReports: host.session.getStoredFitnessReports(),
 		toolProbe: (model) => host.session.getToolProbeRecord(model),
 		isSubscription: (model) => host.modelRegistry.isUsingSubscription(model),
 	});
+	return { pool, rows };
 }
 
 function pickPoolModel(host: ModelRouterSetupHost, onPick: (ref: string) => void): void {
 	const words = interfaceText().localModels.routerSetup;
-	const rows = calibrationRows(host);
+	const { rows } = routerCalibration(host);
 	if (rows.length === 0) {
 		host.showStatus(words.calibrationEmpty);
 		return;
@@ -100,21 +101,14 @@ function pickPoolModel(host: ModelRouterSetupHost, onPick: (ref: string) => void
 }
 
 /** Confirmation before any batch run: models, surfaces, whether provider calls happen, known cost. */
-function confirmBatchCalibration(
-	host: ModelRouterSetupHost,
-	title: string,
-	rows: RouterCalibrationRow[],
-	onConfirm: () => void,
-): void {
+function confirmBatchCalibration(host: ModelRouterSetupHost, title: string, rows: RouterCalibrationRow[]): void {
 	const words = interfaceText().localModels.routerSetup;
 	if (rows.length === 0) {
 		host.showStatus(words.batchNothing(title));
 		return;
 	}
 	const knownCost = rows
-		.map(
-			(row) => host.session.getStoredFitnessReports().find((entry) => entry.model === row.ref)?.report.totalCostUsd,
-		)
+		.map((row) => row.totalCostUsd)
 		.filter((cost): cost is number => typeof cost === "number" && cost > 0);
 	const costNote =
 		knownCost.length > 0
@@ -147,7 +141,7 @@ function confirmBatchCalibration(
 			"run",
 			(value) => {
 				done();
-				if (value === "run") onConfirm();
+				if (value === "run") void runBatchCalibration(host, rows);
 				else if (value !== "cancel")
 					host.showStatus(formatRouterCalibrationRow(rows.find((row) => `row:${row.ref}` === value)!));
 			},
@@ -189,7 +183,7 @@ async function runBatchCalibration(host: ModelRouterSetupHost, rows: RouterCalib
 			host.showError(words.failed(row.ref, error instanceof Error ? error.message : String(error)));
 		}
 	}
-	const after = calibrationRows(host).filter((row) => rows.some((target) => target.ref === row.ref));
+	const after = routerCalibration(host).rows.filter((row) => rows.some((target) => target.ref === row.ref));
 	host.showStatus([words.complete, ...after.map((row) => `- ${formatRouterCalibrationRow(row)}`)].join("\n"));
 }
 
@@ -219,7 +213,7 @@ export async function handleModelRouterAction(host: ModelRouterSetupHost, action
 		if (!task) return;
 		host.showStatus(words.livePreviewRunning);
 		try {
-			host.showStatus(formatLiveRoutePreview(await host.session.previewRouteLive(task)));
+			host.showStatus(formatRoutePreview(await host.session.previewRouteLive(task)));
 		} catch (error) {
 			host.showError(words.livePreviewFailed(error instanceof Error ? error.message : String(error)));
 		}
@@ -234,14 +228,14 @@ export async function handleModelRouterAction(host: ModelRouterSetupHost, action
 		pickPoolModel(host, (ref) => void host.runFitnessAndAssign(ref));
 		return;
 	}
-	if (action === "calibrate-unprobed") {
-		const rows = calibrationRows(host).filter((row) => row.needsCalibration);
-		confirmBatchCalibration(host, words.calibrateUnprobedTitle, rows, () => void runBatchCalibration(host, rows));
-		return;
-	}
-	if (action === "calibrate-all") {
-		const rows = calibrationRows(host);
-		confirmBatchCalibration(host, words.calibrateAllTitle, rows, () => void runBatchCalibration(host, rows));
+	if (action === "calibrate-unprobed" || action === "calibrate-all") {
+		const { rows } = routerCalibration(host);
+		const all = action === "calibrate-all";
+		confirmBatchCalibration(
+			host,
+			all ? words.calibrateAllTitle : words.calibrateUnprobedTitle,
+			all ? rows : rows.filter((row) => row.needsCalibration),
+		);
 		return;
 	}
 	host.showWarning(words.unknownAction(action));

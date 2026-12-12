@@ -37,6 +37,7 @@ import {
 	type PlanRuntimeState,
 	planNodeEdges,
 	planNodeOrigin,
+	planReleaseKey,
 } from "./plan-graph.ts";
 import { needsOwnWorktree } from "./plan-merge.ts";
 import { planTaskChain } from "./plan-reducer.ts";
@@ -67,11 +68,6 @@ export interface PlanDispatchEvidence {
 /** The host header every plan step's task starts with, so lanes and ledgers name plan members without the plan. */
 export function planDispatchHeader(planId: string, version: number, nodeId: string): string {
 	return `[plan ${planId} v${version} | node ${nodeId} | attempt 1]`;
-}
-
-/** The fleet idempotency key of one step's spec version: one release per version. */
-export function planReleaseKey(planId: string, nodeId: string, version: number): string {
-	return `plan:${planId}:${nodeId}:v${version}`;
 }
 
 /**
@@ -134,8 +130,8 @@ function joinTaskWords(node: PlanNodeSpec, evidence: PlanDispatchEvidence): stri
 			findingsSentence("Possibly conflicting, not settled", evidence.openFindings);
 		// The question keeps its own closing mark, so a question mark is not followed by a full stop.
 		const criterion = node.join?.criterion;
-		const question = criterion ? ` It answers: ${/[.?!]$/.test(criterion) ? criterion : `${criterion}.`}` : "";
-		return `Combine the results of steps ${members} into one answer.${question} Name every place the results disagree and resolve it or say why it stays open.${told}`;
+		const question = criterion ? ` Answer: ${/[.?!]$/.test(criterion) ? criterion : `${criterion}.`}` : "";
+		return `Combine the results of steps ${members}.${question} Check combined behavior where steps interact. Resolve each conflict or explain the gap.${told}`;
 	}
 	return undefined;
 }
@@ -360,12 +356,9 @@ export function buildPlanDispatch(
 	criticalPath: ReadonlySet<string>,
 	evidence: PlanDispatchEvidence,
 ): FleetDispatch {
-	const subjects = node.kind === "verify" ? planReviewSubjects(projection, plan, record, node) : [];
+	const review = node.kind === "verify" ? planReviewSubjects(projection, plan, record, node) : undefined;
+	const subjects = review?.subjects ?? [];
 	const anchor = subjects[0];
-	// Where the anchor's worker worked: the execution directory its contract pins (a worktree lane, or the shared checkout).
-	const subjectDirectory = anchor
-		? projection.attempts[anchor.attemptId]?.dispatch.executionContract?.worker.authority.cwd
-		: undefined;
 	const words = joinTaskWords(node, evidence);
 	const isolation = needsOwnWorktree(record, node.id) ? "worktree" : "shared";
 	// Every released step carries the same head in the same order. The tail is the review's brief (every subject, its report
@@ -483,7 +476,7 @@ export function buildPlanDispatch(
 					verification: {
 						subjectTaskId: anchor.taskId,
 						subjectAttemptId: anchor.attemptId,
-						...(subjectDirectory ? { directory: subjectDirectory } : {}),
+						...(review?.directory ? { directory: review.directory } : {}),
 						reviewedSubjectTasks: subjects.map((subject) => ({
 							taskId: subject.taskId,
 							attemptId: subject.attemptId,

@@ -19,17 +19,18 @@
  *   as an earlier build keeps it, and the next load decides again.
  */
 import { existsSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { type OrchestrationHome, orchestrationSessionDir } from "../../kernel/session/session-bundle-paths.ts";
+import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 import { isPendingTaskBearingMessage } from "../delegation/worker-mailbox-obligations.ts";
 import { readWorkerMailboxRecord } from "../delegation/worker-mailbox-record.ts";
 import { projectSpecialistsNameSession } from "../delegation/worker-project-directory.ts";
 import { OrchestrationEventStore } from "../orchestration/event-store.ts";
-import { readRetentionArchives, retentionArchiveDir } from "../orchestration/retention-archive.ts";
+import { sessionRetentionArchives } from "../orchestration/retention-archive.ts";
 import { readTaskRuntimeProjection } from "../orchestration/task-runtime-reader.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
-import { workerTerminalNotificationId } from "../orchestration/worker-terminal-notification.ts";
+import { owesParentItsResult } from "../orchestration/worker-terminal-notification.ts";
 import { readBoundedDirectoryNamesSync } from "../util/bounded-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 
@@ -43,8 +44,7 @@ const MAX_MAILBOX_FILES = 4096;
 /** The worker transcripts the agent bindings of the session's retention archives name. */
 function archivedWorkerTranscripts(store: OrchestrationEventStore, sessionId: string): string[] {
 	const files: string[] = [];
-	for (const archive of readRetentionArchives(retentionArchiveDir(store.rootDir)).archives) {
-		if (archive.sessionId !== sessionId) continue;
+	for (const archive of sessionRetentionArchives(store.rootDir, sessionId, "all")) {
 		for (const agent of Object.values(archive.records.agents ?? {})) {
 			if (!isPlainRecord(agent) || !isPlainRecord(agent.resumeContext))
 				throw new Error("Archived agent binding is malformed.");
@@ -70,21 +70,6 @@ function boundWorkerTranscripts(
 	return [...files, ...archivedWorkerTranscripts(store, sessionId)];
 }
 
-/**
- * Whether a worker started for another worker of the session has a terminal handoff not yet delivered: the handoff is
- * delivered into the parent worker's transcript (`deliverWorkerTerminalHandoff`).
- */
-function workerHandoffPending(projection: TaskRuntimeProjection): boolean {
-	return Object.values(projection.attempts).some((attempt) => {
-		const child = attempt.agentId ?? attempt.dispatch.logicalLaneId ?? attempt.taskId;
-		const parent = projection.agents[child]?.parentAgentId ?? attempt.dispatch.parentAgentId;
-		return (
-			parent !== undefined &&
-			projection.notifications[workerTerminalNotificationId(attempt.attemptId)]?.status !== "delivered"
-		);
-	});
-}
-
 /** Whether a worker mailbox of the bundle holds an undelivered task-bearing message. */
 function workerMailPending(bundle: string): boolean {
 	const dir = join(bundle, "worker-mailboxes");
@@ -106,7 +91,7 @@ function decide(home: OrchestrationHome, sessionId: string): BundleWorkersStay |
 	const bundle = resolve(orchestrationSessionDir(home, sessionId));
 	const outside = (file: string) => {
 		const offset = relative(bundle, resolve(file));
-		return offset === "" || offset.startsWith("..") || isAbsolute(offset);
+		return offset === "" || !isRelativeLabel(offset);
 	};
 	const store = new OrchestrationEventStore({ orchestrationHome: home, sessionId });
 	const projection = existsSync(store.rootDir) ? readTaskRuntimeProjection(store) : undefined;
@@ -122,7 +107,11 @@ function decide(home: OrchestrationHome, sessionId: string): BundleWorkersStay |
 			agent.resumeContext.sessionFile !== undefined &&
 			!outside(agent.resumeContext.sessionFile),
 	);
-	if (openBinding || (projection && workerHandoffPending(projection)) || workerMailPending(bundle))
+	if (
+		openBinding ||
+		(projection && Object.values(projection.attempts).some((attempt) => owesParentItsResult(projection, attempt))) ||
+		workerMailPending(bundle)
+	)
 		return { reason: "workers-open" };
 	return undefined;
 }

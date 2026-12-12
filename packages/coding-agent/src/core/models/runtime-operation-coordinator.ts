@@ -10,19 +10,20 @@ interface KeyedOperationRecord<TResult> {
 export class KeyedSingleFlight<TResult> {
 	private readonly inFlight = new Map<string, KeyedOperationRecord<TResult>>();
 
-	run(key: string, operation: () => Promise<TResult>): Promise<TResult> {
+	run(key: string, operation: (isCurrent: () => boolean) => Promise<TResult>): Promise<TResult> {
 		const active = this.inFlight.get(key);
 		if (active) return active.promise;
 
 		const deferred = Promise.withResolvers<TResult>();
 		const record = { promise: deferred.promise };
 		this.inFlight.set(key, record);
+		const isCurrent = () => this.inFlight.get(key) === record;
 		const clear = (): void => {
-			if (this.inFlight.get(key) === record) this.inFlight.delete(key);
+			if (isCurrent()) this.inFlight.delete(key);
 		};
 		void deferred.promise.then(clear, clear);
 		try {
-			void operation().then(deferred.resolve, deferred.reject);
+			void operation(isCurrent).then(deferred.resolve, deferred.reject);
 		} catch (error) {
 			deferred.reject(error);
 		}
@@ -36,7 +37,7 @@ export class KeyedSingleFlight<TResult> {
 
 interface SerializedOperationRecord<TResult> {
 	readonly key: string;
-	readonly generation: number;
+	readonly signal: AbortSignal;
 	readonly promise: Promise<TResult>;
 }
 
@@ -46,12 +47,16 @@ interface SerializedOperationRecord<TResult> {
  * without allowing a later generation to join stale work.
  */
 export class SerializedOperationCoordinator<TResult> {
-	private generation = 0;
+	private lifetime = new AbortController();
+
+	get signal(): AbortSignal {
+		return this.lifetime.signal;
+	}
 	private inFlight: SerializedOperationRecord<TResult> | undefined;
 
 	run(key: string, operation: (isCurrent: () => boolean) => Promise<TResult>): Promise<TResult> {
 		const active = this.inFlight;
-		if (active && active.key === key && active.generation === this.generation) return active.promise;
+		if (active && active.key === key && !active.signal.aborted) return active.promise;
 		if (active) {
 			return active.promise.then(
 				() => this.run(key, operation),
@@ -59,9 +64,9 @@ export class SerializedOperationCoordinator<TResult> {
 			);
 		}
 
-		const generation = this.generation;
-		const promise = Promise.resolve().then(() => operation(() => this.generation === generation));
-		const record = { key, generation, promise };
+		const signal = this.signal;
+		const promise = Promise.resolve().then(() => operation(() => !signal.aborted));
+		const record = { key, signal, promise };
 		this.inFlight = record;
 		const clear = (): void => {
 			if (this.inFlight === record) this.inFlight = undefined;
@@ -71,6 +76,8 @@ export class SerializedOperationCoordinator<TResult> {
 	}
 
 	retire(): void {
-		this.generation++;
+		const previous = this.lifetime;
+		this.lifetime = new AbortController();
+		previous.abort();
 	}
 }

@@ -1,7 +1,4 @@
-import { createRequire } from "module";
-import { dirname, join } from "path";
-import { pathToFileURL } from "url";
-
+import { type ModuleRequire, nativeModuleRoots } from "./native-module-roots.ts";
 export type ClipboardModule = {
 	setText: (text: string) => Promise<void>;
 	getText: () => Promise<string>;
@@ -9,15 +6,10 @@ export type ClipboardModule = {
 	getImageBinary: () => Promise<Array<number>>;
 };
 
-type ClipboardRequire = (id: string) => unknown;
-
-const moduleRequire = createRequire(import.meta.url);
-const executableDirRequire = createRequire(pathToFileURL(join(dirname(process.execPath), "package.json")).href);
+const moduleRoots = nativeModuleRoots(import.meta.url);
 const hasDisplay = process.platform !== "linux" || Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
 
-export function loadClipboardNative(
-	requires: readonly ClipboardRequire[] = [moduleRequire, executableDirRequire],
-): ClipboardModule | null {
+export function loadClipboardNative(requires: readonly ModuleRequire[] = moduleRoots): ClipboardModule | null {
 	for (const requireClipboard of requires) {
 		try {
 			return requireClipboard("@mariozechner/clipboard") as ClipboardModule;

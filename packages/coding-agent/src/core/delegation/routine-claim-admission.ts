@@ -3,8 +3,6 @@
  * slots that were not run, and the away refusals a host records for routines it cannot run. The functions change the routine state
  * they are given; `persist` is the store's save, called where the write is made.
  */
-import { randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import { isCiAttemptEvent } from "../events/host-event-contract.ts";
 import { HOST_EVENT_LISTENER_LIMITS } from "../events/host-event-kinds.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
@@ -40,9 +38,7 @@ import {
 	routineAwayHeld,
 	routineCursorAfter,
 	routineEnded,
-	routineEventKey,
 	routineOccurrenceId,
-	routineOccurrenceReplayKeys,
 	routineOpensAt,
 	routinePreviousSlot,
 	routineStartDeadline,
@@ -51,11 +47,14 @@ import {
 } from "../routines/routine-contract.ts";
 import { routineReceiptOrigin } from "../routines/routine-save-origin.ts";
 import {
-	createClaimedOccurrence,
-	createPendingOccurrence,
+	admitRoutineFiring,
+	createRoutineOccurrence,
 	type RoutineStoreState,
+	recordRoutineFiring,
+	routineClaim,
 	routineHasJournalShare,
 	routineJournalHasRoom,
+	validRoutineLease,
 } from "./routine-occurrence-journal.ts";
 import { withResult } from "./routine-result-writes.ts";
 import { admittedProgressFields, withRoutineRunState } from "./routine-run-state.ts";
@@ -232,16 +231,7 @@ export function admitClockRoutine(
 	if (input.away && routineAwayHeld(state.occurrences.values(), routine, input.nowMs))
 		return { changed, journalFull: false, held: true };
 	if (!admitRun(stored)) return { changed, journalFull: false, refused: true };
-	const created = createClaimedOccurrence(
-		state,
-		routine,
-		occurrenceId,
-		trigger,
-		input.owner,
-		input.leaseMs,
-		input.nowMs,
-		parentOrigin,
-	);
+	const created = createRoutineOccurrence(state, routine, occurrenceId, trigger, input.nowMs, parentOrigin, input);
 	const claimed: RoutineOccurrence = input.away ? { ...created, executor: "away" } : created;
 	state.occurrences.set(occurrenceId, claimed);
 	output.push(claimed);
@@ -261,16 +251,7 @@ export function recordRoutineNotice(
 	parentOrigin: WorkerReceiptOrigin,
 	summary: string,
 ): void {
-	const claimed = createClaimedOccurrence(
-		state,
-		routine,
-		occurrenceId,
-		trigger,
-		input.owner,
-		input.leaseMs,
-		input.nowMs,
-		parentOrigin,
-	);
+	const claimed = createRoutineOccurrence(state, routine, occurrenceId, trigger, input.nowMs, parentOrigin, input);
 	state.routines.set(routine.routineId, withRoutineRunState(routine, claimed));
 	state.occurrences.set(
 		occurrenceId,
@@ -292,15 +273,8 @@ export function decideEventRoutine(
 	output: RoutineOccurrence[],
 	claim: { readonly owner: string; readonly leaseMs: number } | undefined,
 ): "changed" | "unchanged" | "journal-full" | "share-full" {
-	if (routine.schedule.kind !== "event" || routine.schedule.source === "watch" || routine.cursor.kind !== "event")
-		return "unchanged";
-	for (const occurrence of state.occurrences.values())
-		if (
-			occurrence.routineId === routine.routineId &&
-			(occurrence.phase === "pending" || occurrence.phase === "claimed")
-		)
-			return "unchanged";
-	const decision = decideRoutineEvents(routine.schedule, routine.cursor, feed);
+	const decision = decideRoutineEvents(routine, feed, state);
+	if (!decision) return "unchanged";
 	// A run carries its deciding event last; a GitHub run also carries the earlier fresh occurrences, oldest first.
 	const eventTrigger = (
 		carried: readonly RoutineHostEventFact[],
@@ -318,21 +292,16 @@ export function decideEventRoutine(
 		const earlier = carried.slice(0, -1).flatMap((fact) => (isCiAttemptEvent(fact.event) ? [] : [fact.event]));
 		return { ...base, event: latest.event, ...(earlier.length ? { earlier } : {}) };
 	};
-	// The same event is the same work: an event a journaled run carries or a tombstone records never runs again.
-	const known = new Set([...state.occurrences.values()].flatMap(routineOccurrenceReplayKeys));
-	const fresh = decision.candidates.filter((fact) => {
-		const key = routineEventKey(routine, fact.event);
-		return !known.has(key) && !state.replayTombstones.has(key);
-	});
-	const carried = fresh.slice(routine.schedule.source === "github" ? -HOST_EVENT_LISTENER_LIMITS.maxBatch : -1);
-	const latest = carried.at(-1);
-	if (latest) {
-		const parentOrigin = routineReceiptOrigin(routine);
-		if (!parentOrigin || (input.parentSessionId && parentOrigin.sessionId !== input.parentSessionId))
-			return "unchanged";
-		// Without journal room, or with the routine's share held, the attempt stays undecided until results settle.
-		if (!routineJournalHasRoom(state, input.nowMs)) return "journal-full";
-		if (!routineHasJournalShare(state, routine.routineId, input.nowMs)) return "share-full";
+	const fresh = decision.candidates;
+	const carried = fresh.slice(
+		routine.schedule.kind === "event" && routine.schedule.source === "github"
+			? -HOST_EVENT_LISTENER_LIMITS.maxBatch
+			: -1,
+	);
+	if (carried.length) {
+		const parentOrigin = admitRoutineFiring(state, routine, input.parentSessionId || undefined, input.nowMs);
+		if (!parentOrigin) return "unchanged";
+		if (typeof parentOrigin === "string") return parentOrigin;
 		const coalesced = fresh
 			.slice(0, fresh.length - carried.length)
 			.filter((fact) => fact.acceptedOrdinal <= decision.cursor.throughOrdinal).length;
@@ -341,31 +310,23 @@ export function decideEventRoutine(
 			Math.min(MAX_ROUTINE_EVENT_MISSED_COUNT, (decision.cursor.skipped ?? 0) + coalesced),
 		);
 		const occurrenceId = routineOccurrenceId(routine, trigger);
-		const occurrence = claim
-			? createClaimedOccurrence(
-					state,
-					routine,
-					occurrenceId,
-					trigger,
-					claim.owner,
-					claim.leaseMs,
-					input.nowMs,
-					parentOrigin,
-				)
-			: createPendingOccurrence(state, routine, occurrenceId, trigger, input.nowMs, parentOrigin);
-		state.occurrences.set(occurrenceId, occurrence);
-		const cursor: RoutineCursor = {
+		const occurrence = createRoutineOccurrence(
+			state,
+			routine,
+			occurrenceId,
+			trigger,
+			input.nowMs,
+			parentOrigin,
+			claim,
+		);
+		recordRoutineFiring(state, routine, occurrence, {
 			kind: "event",
 			throughOrdinal: decision.cursor.throughOrdinal,
 			replayGaps: decision.cursor.replayGaps,
-			// A one-run routine is spent in the write that records its run, so no second attempt can start it.
-			...(routine.schedule.stopAfterFirstRun ? { spent: true as const } : {}),
-		};
-		state.routines.set(routine.routineId, { ...withRoutineRunState(routine, occurrence), cursor });
+		});
 		output.push(occurrence);
 		return "changed";
 	}
-	if (isDeepStrictEqual(decision.cursor, routine.cursor)) return "unchanged";
 	state.routines.set(routine.routineId, { ...routine, cursor: decision.cursor });
 	return "changed";
 }
@@ -438,20 +399,7 @@ export function claimDueRoutineOccurrences(
 	input: RoutineOccurrenceClaimInput,
 	persist: () => void,
 ): RoutineClaimResult {
-	if (
-		!Number.isSafeInteger(input.nowMs) ||
-		input.nowMs < 0 ||
-		!Number.isSafeInteger(input.leaseMs) ||
-		input.leaseMs <= 0 ||
-		!Number.isSafeInteger(input.nowMs + input.leaseMs) ||
-		!Number.isFinite(new Date(input.nowMs + input.leaseMs).getTime()) ||
-		!Number.isSafeInteger(input.limit) ||
-		input.limit < 1 ||
-		!input.owner ||
-		input.owner.trim() !== input.owner ||
-		input.owner.length > 256 ||
-		input.owner.includes("\0")
-	)
+	if (!validRoutineLease(input) || !Number.isSafeInteger(input.limit) || input.limit < 1)
 		throw new Error("Routine claim requires a valid owner, bounded count and positive lease.");
 	const output: RoutineOccurrence[] = [];
 	let changed = false;
@@ -532,7 +480,7 @@ export function claimDueRoutineOccurrences(
 			...(away ? { executor: "away" as const } : {}),
 			phase: "claimed",
 			updatedAt: input.nowMs,
-			claim: { token: randomUUID(), owner: input.owner, leaseUntil: input.nowMs + input.leaseMs },
+			claim: routineClaim(input, input.nowMs),
 		};
 		state.occurrences.set(occurrenceId, reclaimed);
 		output.push(reclaimed);
@@ -560,10 +508,7 @@ export function claimDueRoutineOccurrences(
 		if (stored.schedule.kind === "event" && stored.schedule.source === "watch") continue;
 		if (stored.schedule.kind === "event") {
 			const decided = input.hostEvents
-				? decideEventRoutine(state, stored, input, input.hostEvents, output, {
-						owner: input.owner,
-						leaseMs: input.leaseMs,
-					})
+				? decideEventRoutine(state, stored, input, input.hostEvents, output, input)
 				: "unchanged";
 			if (decided === "changed") changed = true;
 			else if (decided === "journal-full") journalFull = true;

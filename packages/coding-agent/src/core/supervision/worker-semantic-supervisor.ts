@@ -157,9 +157,25 @@ export class WorkerSemanticSupervisor {
 		return this.steeringInterventions.get(attemptId) ?? 0;
 	}
 
-	clearSteeringEpisode(attemptId: string): void {
-		this.steeringInterventions.delete(attemptId);
-		this.steeredAtToolCalls.delete(attemptId);
+	clearRecoveredSteering(
+		attempt: LiveWorkerAttempt,
+		priorCount = this.getPriorSteeringCount(attempt.attemptId),
+	): void {
+		if (!priorCount || attempt.isStalled || attempt.isRepeating) return;
+		if (!this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls)) return;
+		this.steeringInterventions.delete(attempt.attemptId);
+		this.steeredAtToolCalls.delete(attempt.attemptId);
+	}
+
+	signalIdentity(attempt: LiveWorkerAttempt, signalId = `sig-${randomUUID().slice(0, 8)}`) {
+		return {
+			schema_version: "1.0" as const,
+			signal_id: signalId,
+			objective_id: attempt.objectiveId,
+			task_id: attempt.taskId,
+			attempt_id: attempt.attemptId,
+			created_at: new Date().toISOString(),
+		};
 	}
 
 	/**
@@ -191,64 +207,9 @@ export class WorkerSemanticSupervisor {
 	}
 
 	/**
-	 * The evidence an assessment is about. An unchanged key is not assessed again. Whether the steer's
-	 * grace window has elapsed is part of it: a stalled worker's evidence never changes, and the
-	 * assessment after the window is the one that can reroute it.
-	 */
-	private assessmentKey(attempt: LiveWorkerAttempt): string {
-		const tail = attempt.outputTail ? attempt.outputTail.slice(-2000) : "";
-		return [
-			attempt.evidenceRevision ?? 1,
-			tail,
-			Boolean(attempt.isStalled),
-			Boolean(attempt.isRepeating),
-			this.getPriorSteeringCount(attempt.attemptId),
-			this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls),
-			Math.floor(attempt.toolCalls / ASSESSMENT_TOOL_CALL_STEP),
-			attempt.recentFailures?.length ?? 0,
-			attempt.changedFiles?.length ?? 0,
-		].join(":");
-	}
-
-	/**
-	 * FR-061, FR-062: Checks whether observation is eligible under debounce/threshold rules.
-	 */
-	shouldAssess(attempt: LiveWorkerAttempt): boolean {
-		// FR-062: No assessment for very short workers
-		// The semantic judgment is only as good as the evidence it reads, and it was measured on workers with at
-		// least five tool calls: a worker that has made one or two has shown nothing to judge, however slow its
-		// first turn was. Early churn is still caught by the deterministic check.
-		if (attempt.toolCalls < this.minToolCalls || attempt.elapsedMs < this.minElapsedMs) {
-			return false;
-		}
-
-		if (this.inFlightAssessments.has(attempt.attemptId)) {
-			return false;
-		}
-
-		const now = Date.now();
-		const lastAt = this.lastAssessmentAt.get(attempt.attemptId) ?? 0;
-		if (now - lastAt < this.debounceMs) {
-			return false;
-		}
-
-		const hashStr = this.assessmentKey(attempt);
-		const lastHash = this.lastAssessmentHash.get(attempt.attemptId);
-		if (lastHash === hashStr) {
-			return false; // No material state change
-		}
-
-		return true;
-	}
-
-	/**
 	 * Observes a live worker attempt and produces a supervision signal if intervention or check is needed.
 	 * Implements FR-060..FR-069.
 	 */
-	async assessWorker(attempt: LiveWorkerAttempt, signal?: AbortSignal): Promise<WorkerSupervisionSignal | undefined> {
-		return this.observe(attempt, signal);
-	}
-
 	async observe(attempt: LiveWorkerAttempt, signal?: AbortSignal): Promise<WorkerSupervisionSignal | undefined> {
 		signal?.throwIfAborted();
 		const steeredAt = this.steeredAtToolCalls.get(attempt.attemptId);
@@ -257,32 +218,40 @@ export class WorkerSemanticSupervisor {
 			Math.min(attempt.toolCalls - steeredAt, attempt.callsSinceLastChangeOrSteer ?? 0) > STEER_GRACE_TOOL_CALLS * 2
 		) {
 			return {
-				schema_version: "1.0",
-				signal_id: `sig-${randomUUID().slice(0, 8)}`,
-				objective_id: attempt.objectiveId,
-				task_id: attempt.taskId,
-				attempt_id: attempt.attemptId,
+				...this.signalIdentity(attempt),
 				action: "stop_and_reroute",
 				certificate_id: "deterministic:post_steer_spin",
 				reason_codes: ["post_steer_no_new_progress"],
-				created_at: new Date().toISOString(),
 				explanation: "Worker repeated known targets or commands without progress after steering.",
 			};
 		}
 
-		if (this.openBreakers.has(attempt.attemptId)) {
+		// FR-062: Early churn is deterministic. Semantic assessment needs a full observation window.
+		if (
+			this.openBreakers.has(attempt.attemptId) ||
+			attempt.toolCalls < this.minToolCalls ||
+			attempt.elapsedMs < this.minElapsedMs ||
+			this.inFlightAssessments.has(attempt.attemptId) ||
+			Date.now() - (this.lastAssessmentAt.get(attempt.attemptId) ?? 0) < this.debounceMs
+		)
 			return undefined;
-		}
 
-		if (!this.shouldAssess(attempt)) {
-			return undefined;
-		}
-
-		const assessmentHash = this.assessmentKey(attempt);
-		const priorSteeringCount = this.getPriorSteeringCount(attempt.attemptId);
-
-		// FR-061: Bounded observation projection
+		// FR-061: A stalled worker's evidence may be unchanged when the grace window expires.
 		const tail = attempt.outputTail ? attempt.outputTail.slice(-2000) : "";
+		const priorSteeringCount = this.getPriorSteeringCount(attempt.attemptId);
+		const assessmentHash = [
+			attempt.evidenceRevision ?? 1,
+			tail,
+			Boolean(attempt.isStalled),
+			Boolean(attempt.isRepeating),
+			priorSteeringCount,
+			this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls),
+			Math.floor(attempt.toolCalls / ASSESSMENT_TOOL_CALL_STEP),
+			attempt.recentFailures?.length ?? 0,
+			attempt.changedFiles?.length ?? 0,
+		].join(":");
+		if (this.lastAssessmentHash.get(attempt.attemptId) === assessmentHash) return undefined;
+
 		const state: SupervisionObservationState = {
 			objectiveId: attempt.objectiveId,
 			taskId: attempt.taskId,
@@ -369,6 +338,7 @@ export class WorkerSemanticSupervisor {
 			}
 
 			// FR-064: Deterministic Intervention Policy
+			// FR-068: Continuing is silent unless a branch supplies an intervention.
 			let action: WorkerSupervisionAction = "continue";
 			let summaryEvent: string | undefined;
 			const reasonCodes: string[] = [];
@@ -418,14 +388,10 @@ export class WorkerSemanticSupervisor {
 					if (!adverse("meaningful_progress")) reasonCodes.push("worker_stuck_steer_once");
 				} else if (!this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls)) {
 					// The worker has not yet had a window to act on the steer it was sent.
-					action = "continue";
-					summaryEvent = undefined;
 					reasonCodes.push("steer_grace_pending");
 				} else if (!adverse("work_off_track") && !attempt.isStalled && !attempt.isRepeating) {
 					// A semantic low-progress score alone cannot cancel a worker that is still making
 					// distinct calls. The observation window owns the consecutive-failure stall signal.
-					action = "continue";
-					summaryEvent = undefined;
 					reasonCodes.push("reroute_without_observed_stall");
 				} else {
 					action = "stop_and_reroute";
@@ -433,34 +399,19 @@ export class WorkerSemanticSupervisor {
 					reasonCodes.push("worker_stalled_repeated_reroute");
 				}
 			} else {
-				action = "continue";
-				// FR-068: CONTINUE is silent in UI
-				summaryEvent = undefined;
 				reasonCodes.push("worker_progressing_normally");
 				// A steer applies to the episode that prompted it. Distinct successful work and a
 				// favorable progress assessment after its grace window close that episode.
-				if (
-					priorSteeringCount > 0 &&
-					this.steerGraceElapsed(attempt.attemptId, attempt.toolCalls) &&
-					!attempt.isStalled &&
-					!attempt.isRepeating &&
-					!(attempt.callsSinceLastChangeOrSteer ?? 0) &&
-					answers.meaningful_progress.band !== "ambiguous"
-				) {
-					this.clearSteeringEpisode(attempt.attemptId);
+				if (!(attempt.callsSinceLastChangeOrSteer ?? 0) && answers.meaningful_progress.band !== "ambiguous") {
+					this.clearRecoveredSteering(attempt, priorSteeringCount);
 				}
 			}
 
 			const signalRecord: WorkerSupervisionSignal = {
-				schema_version: "1.0",
-				signal_id: `sig-${randomUUID().slice(0, 8)}`,
-				objective_id: attempt.objectiveId,
-				task_id: attempt.taskId,
-				attempt_id: attempt.attemptId,
+				...this.signalIdentity(attempt),
 				action,
 				certificate_id: certId,
 				reason_codes: reasonCodes,
-				created_at: new Date().toISOString(),
 				explanation: summaryEvent ?? `Supervisor observed worker state: action=${action}`,
 				summaryEvent,
 			};

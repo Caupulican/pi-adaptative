@@ -9,9 +9,14 @@
  * `retired`: a content-free identity whose value is no longer retained (its owner finished with it, or forgetting
  * erased it). Work that is needed again is new paid work, bounded by the caller's existing spending owner.
  */
+
 import { type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
+import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
+import type { DecisionEvaluation } from "../decision/evaluation.ts";
+import type { DecisionProgram } from "../decision/program.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
+import { isSha256Hex } from "../util/value-guards.ts";
 
 export const KNOWLEDGE_WORK_SCHEMA = `CREATE TABLE knowledge_work (
  id TEXT PRIMARY KEY, request_id TEXT NOT NULL, owner TEXT NOT NULL, window TEXT NOT NULL,
@@ -52,13 +57,15 @@ export class KnowledgeWorkUnresolved extends Error {}
 
 export interface KnowledgeWorkCache {
 	read(id: string): unknown;
-	beginBatch(work: readonly KnowledgeWorkIdentity[], requestId: string): void;
+	attempt(
+		work: readonly KnowledgeWorkIdentity[],
+		signal?: AbortSignal,
+	): {
+		readonly admitted: boolean;
+		admit(requestId: string): void;
+		settle(): void;
+	};
 	complete(id: string, result: unknown, outcome?: "complete" | "subdivide" | "judged"): void;
-	/**
-	 * The caller's own request ended, not aborted, without a retained result: the cell is released only when that
-	 * response was received and measured. Never call it for an aborted request.
-	 */
-	settle(id: string): void;
 	/** Resolves a started request whose result must not be retained; it can be requested again later. */
 	discard(id: string, outcome?: "forgotten" | null): void;
 	barrier(): string | null;
@@ -87,13 +94,32 @@ export class KnowledgeWorkJournal implements KnowledgeWorkCache {
 			throw new Error("Knowledge work result integrity failed");
 		return result;
 	}
+	/** Retries and multi-turn extraction share a cell. Only its own fully measured failure permits replay. */
+	attempt(work: readonly KnowledgeWorkIdentity[], signal?: AbortSignal) {
+		const requests = new Set<string>();
+		return {
+			get admitted() {
+				return requests.size > 0;
+			},
+			admit: (id: string) => {
+				if (!requests.size) this.beginBatch(work, id);
+				requests.add(id);
+			},
+			settle: () => {
+				if (signal?.aborted || !requests.size) return;
+				for (const id of requests) if (!this.hasUsageReceipt(id)) return;
+				const first = requests.values().next().value!;
+				for (const item of work) this.discard(item.id, null, first);
+			},
+		};
+	}
 	/** All identities begin together or none does; only retired identities may begin again. */
-	beginBatch(work: readonly KnowledgeWorkIdentity[], requestId: string): void {
+	private beginBatch(work: readonly KnowledgeWorkIdentity[], requestId: string): void {
 		if (!work.length || work.length > 32 || new Set(work.map((item) => item.id)).size !== work.length)
 			throw new Error("Invalid knowledge work batch");
 		for (const item of work) {
 			if (
-				![item.id, item.owner, item.window].every((value) => /^[a-f0-9]{64}$/.test(value)) ||
+				![item.id, item.owner, item.window].every(isSha256Hex) ||
 				(item.kind !== "extraction" && item.kind !== "grounding")
 			)
 				throw new Error("Invalid knowledge work identity");
@@ -144,18 +170,13 @@ export class KnowledgeWorkJournal implements KnowledgeWorkCache {
 			"Knowledge work result",
 		);
 	}
-	settle(id: string): void {
-		const row = this.db.prepare("SELECT state,request_id FROM knowledge_work WHERE id=?").get(id);
-		if (row?.state === "started" && typeof row.request_id === "string" && this.hasUsageReceipt(row.request_id))
-			this.discard(id);
-	}
 	/** Retires a started cell: `forgotten` when a forget fenced its result, no outcome when its request ended without one. */
-	discard(id: string, outcome: "forgotten" | null = null): void {
+	discard(id: string, outcome: "forgotten" | null = null, request?: string): void {
 		this.db
 			.prepare(
-				"UPDATE knowledge_work SET state='retired',result=NULL,result_digest=NULL,outcome=? WHERE id=? AND state='started'",
+				"UPDATE knowledge_work SET state='retired',result=NULL,result_digest=NULL,outcome=? WHERE id=? AND state='started' AND (? IS NULL OR request_id=?)",
 			)
-			.run(outcome, id);
+			.run(outcome, id, request ?? null, request ?? null);
 	}
 	retainedCount(): number {
 		return this.retained;
@@ -165,4 +186,40 @@ export class KnowledgeWorkJournal implements KnowledgeWorkCache {
 		if (value !== null && typeof value !== "string") throw new Error("Invalid knowledge work barrier");
 		return value;
 	}
+}
+
+export async function judgeKnowledgeBatch<T>(
+	deps: {
+		engine: SemanticDecisionEngine;
+		store: { work: KnowledgeWorkCache };
+		request?: Pick<DecisionOptions, "budget" | "origin">;
+	},
+	program: DecisionProgram,
+	state: unknown,
+	cells: readonly KnowledgeWorkIdentity[],
+	project: (evaluation: DecisionEvaluation, index: number) => T,
+	signal?: AbortSignal,
+): Promise<T[]> {
+	const { work } = deps.store;
+	const attempt = work.attempt(cells, signal);
+	let evaluation: DecisionEvaluation;
+	try {
+		evaluation = await deps.engine.evaluate(program, state, {
+			...deps.request,
+			signal,
+			consequence: "high",
+			occupancy: "background",
+			onRequestAdmitted: attempt.admit,
+		});
+	} catch (error) {
+		attempt.settle();
+		throw error;
+	}
+	if (!attempt.admitted) throw new Error("Semantic engine omitted request admission checkpoint");
+	// Retain a received result before a caller's freshness check can interrupt delivery.
+	return cells.map(({ id }, index) => {
+		const result = project(evaluation, index);
+		work.complete(id, result);
+		return result;
+	});
 }

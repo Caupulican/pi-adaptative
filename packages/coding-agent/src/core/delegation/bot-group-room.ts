@@ -4,12 +4,10 @@
  * message to a member that answers in a session of its own carries it in the group's mail (`bot-operator-dispatch.ts`),
  * so a member reads the same room whichever runtime answers. Model-facing: English only.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { readMemoryExcerpt } from "./bot-memory-files.ts";
 import type { PersistentTeamMessage, PersistentTeamRecord } from "./persistent-bot-team-store.ts";
 import { teamIncarnation } from "./persistent-bot-team-store.ts";
 
-/** The newest characters of the group's blackboard a member reads. */
-const BLACKBOARD_EXCERPT_CHARS = 1200;
 /** The group's latest messages a member reads. */
 const RECENT_MESSAGES = 5;
 
@@ -21,6 +19,7 @@ export interface GroupRoomStore {
 
 /** A group's room as its member reads it, already worded. */
 export interface GroupRoom {
+	readonly path: string;
 	/** The end of the group's blackboard, headed by the group's id; absent when it has none or it does not read. */
 	readonly blackboard?: string;
 	/** The group's latest messages in this incarnation, oldest first, one line each; empty when there are none. */
@@ -30,16 +29,7 @@ export interface GroupRoom {
 /** The room of `team` in its current incarnation; `exceptMessageId` leaves out the message the member is being given. */
 export function readGroupRoom(store: GroupRoomStore, team: PersistentTeamRecord, exceptMessageId?: string): GroupRoom {
 	const path = store.getTeamMemoryFilePath(team.teamId);
-	let blackboard: string | undefined;
-	if (existsSync(path)) {
-		try {
-			const content = readFileSync(path, "utf8").trim();
-			const excerpt = content.length > BLACKBOARD_EXCERPT_CHARS ? content.slice(-BLACKBOARD_EXCERPT_CHARS) : content;
-			blackboard = `### Team Blackboard [${team.teamId}]:\n${excerpt}`;
-		} catch {
-			// An unreadable blackboard leaves the room without it; the member still reads the activity.
-		}
-	}
+	const excerpt = readMemoryExcerpt(path);
 	const incarnation = teamIncarnation(team);
 	const activity = store
 		.listTeamMessages(team.teamId)
@@ -50,7 +40,11 @@ export function readGroupRoom(store: GroupRoomStore, team: PersistentTeamRecord,
 			const sender = message.sender.kind === "bot" ? message.sender.agentId : message.sender.kind;
 			return `- [${new Date(message.timestamp).toISOString()}] **${sender}**: ${message.text}`;
 		});
-	return { ...(blackboard !== undefined ? { blackboard } : {}), activity };
+	return {
+		path,
+		...(excerpt !== undefined ? { blackboard: `### Team Blackboard [${team.teamId}]:\n${excerpt}` } : {}),
+		activity,
+	};
 }
 
 /** The room's sections as a member's block lists them: the blackboard, then the recent activity, each only when present. */

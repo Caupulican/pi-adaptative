@@ -1,8 +1,7 @@
 import {
-	Box,
 	borrowComponentRows,
 	type Component,
-	Container,
+	type Container,
 	isImageLine,
 	type TerminalRows,
 } from "@caupulican/pi-tui";
@@ -10,20 +9,12 @@ import { interfaceText } from "../../../core/language/interface-text.ts";
 import { getActionTranscriptEpoch } from "../action-transcript-epoch.ts";
 import { ActionTranscriptComponent } from "./action-transcript.ts";
 import { BashExecutionComponent } from "./bash-execution.ts";
-
+import { transcriptRowRevision } from "./transcript-pager.ts";
 import { ViewportSelection, type ViewportSelectionFrame, type ViewportSelectionPoint } from "./viewport-selection.ts";
 
 /** OSC 133 prompt-zone marks emitted by the inline transcript components. */
 const PROMPT_ZONE_MARK = /\x1b\]133;[^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const MAX_CACHED_ROWS = 2048;
-
-function rowRevision(component: Component): number | undefined {
-	const prototype = Object.getPrototypeOf(component);
-	return (component instanceof Container || component instanceof Box) &&
-		(prototype === Container.prototype || prototype === Box.prototype || !Object.hasOwn(prototype, "renderRevision"))
-		? undefined
-		: component.renderRevision;
-}
 
 function conversationRow(line: string): string {
 	const row = line.includes("\x1b]133;") ? line.replace(PROMPT_ZONE_MARK, "") : line;
@@ -273,12 +264,12 @@ export class ConversationWindow {
 
 	private rows(component: Component): TerminalRows {
 		const rows = this.componentRows(component);
-		this.frameRevisions?.set(component, rowRevision(component));
+		this.frameRevisions?.set(component, transcriptRowRevision(component, "explicit"));
 		return rows;
 	}
 
 	private componentRows(component: Component): TerminalRows {
-		const revision = rowRevision(component);
+		const revision = transcriptRowRevision(component, "explicit");
 		const cached = this.cache.get(component);
 		if (cached && revision !== undefined && cached.revision === revision && cached.width === this.width) {
 			return cached.lines;
@@ -376,7 +367,8 @@ export class ConversationWindow {
 			previous.width === this.width &&
 			previous.height === this.height &&
 			[...previous.revisions].every(
-				([component, revision]) => revision !== undefined && rowRevision(component) === revision,
+				([component, revision]) =>
+					revision !== undefined && transcriptRowRevision(component, "explicit") === revision,
 			)
 		) {
 			return this.visible.slice();

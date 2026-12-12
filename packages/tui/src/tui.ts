@@ -6,7 +6,7 @@ import { performance } from "node:perf_hooks";
 import { ContainerRenderCache } from "./container-cache.ts";
 import { createFrameCapture, createRedrawCapture, frameRowSample } from "./debug-capture.ts";
 import { isKeyRelease, matchesKey } from "./keys.ts";
-import type { Terminal } from "./terminal.ts";
+import { type Terminal, verticalCursorMove } from "./terminal.ts";
 import {
 	compositeOverlayLayers,
 	copyTrustedImageRows,
@@ -75,7 +75,7 @@ export interface Component {
 
 type InputListenerResult = { consume?: boolean; data?: string } | undefined;
 type InputListener = (data: string) => InputListenerResult;
-type TerminalProtocolInput = { data: string; consumed: boolean };
+type TerminalQuery = "cellSizeQueryTimer" | "ambiguousWidthProbeTimer";
 type TerminalProtocolMatch = { data: string; match: RegExpExecArray | undefined };
 type FullRedrawClearMode = "saved-lines" | "viewport";
 
@@ -159,16 +159,16 @@ export interface OverlayMargin {
 /** Value that can be absolute (number) or percentage (string like "50%") */
 export type SizeValue = number | `${number}%`;
 
+function parsePercentage(value: string): number | undefined {
+	const match = value.match(/^(\d+(?:\.\d+)?)%$/);
+	return match ? parseFloat(match[1]) : undefined;
+}
+
 /** Parse a SizeValue into absolute value given a reference size */
 function parseSizeValue(value: SizeValue | undefined, referenceSize: number): number | undefined {
-	if (value === undefined) return undefined;
-	if (typeof value === "number") return value;
-	// Parse percentage string like "50%"
-	const match = value.match(/^(\d+(?:\.\d+)?)%$/);
-	if (match) {
-		return Math.floor((referenceSize * parseFloat(match[1])) / 100);
-	}
-	return undefined;
+	if (value === undefined || typeof value === "number") return value;
+	const percent = parsePercentage(value);
+	return percent === undefined ? undefined : Math.floor((referenceSize * percent) / 100);
 }
 
 function isTermuxSession(): boolean {
@@ -332,8 +332,6 @@ export class TUI extends Container {
 	private static readonly MIN_RENDER_INTERVAL_MS = 16;
 	private static readonly TERMINAL_QUERY_RESPONSE_TIMEOUT_MS = 2000;
 	private cellSizeQueryTimer: NodeJS.Timeout | undefined;
-	private cellSizeQueryPending = false;
-	private ambiguousWidthProbePending = false;
 	private ambiguousWidthProbeTimer: NodeJS.Timeout | undefined;
 	private pendingFullRedrawClearMode: FullRedrawClearMode | undefined;
 	private hasStarted = false;
@@ -523,10 +521,7 @@ export class TUI extends Container {
 		this.retargetOverlayPreFocus(entry);
 		this.overlayStack.splice(index, 1);
 		this.syncMouseSuspension();
-		if (this.focusedComponent === entry.component) {
-			const topVisible = this.getTopmostVisibleOverlay();
-			this.setFocus(topVisible?.component ?? entry.preFocus);
-		}
+		if (this.focusedComponent === entry.component) this.restoreFocus(entry.preFocus);
 		if (this.overlayStack.length === 0) this.terminal.hideCursor();
 		this.requestRender();
 		entry.options?.onRemove?.();
@@ -545,6 +540,11 @@ export class TUI extends Container {
 	restoreFocus(component: Component | null): void {
 		const topVisible = this.getTopmostVisibleOverlay();
 		this.setFocus(topVisible?.component ?? component);
+	}
+
+	private raiseOverlay(entry: OverlayStackEntry): void {
+		entry.focusOrder = ++this.focusOrderCounter;
+		this.setFocus(entry.component);
 	}
 
 	/**
@@ -578,25 +578,16 @@ export class TUI extends Container {
 				// Update focus when hiding/showing
 				if (hidden) {
 					this.clearOverlayFocusRestoreFor(entry);
-					// If this overlay had focus, move focus to next visible or preFocus
-					if (this.focusedComponent === component) {
-						const topVisible = this.getTopmostVisibleOverlay();
-						this.setFocus(topVisible?.component ?? entry.preFocus);
-					}
-				} else {
-					// Restore focus to this overlay when showing (if it's actually visible)
-					if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
-						entry.focusOrder = ++this.focusOrderCounter;
-						this.setFocus(component);
-					}
+					if (this.focusedComponent === component) this.restoreFocus(entry.preFocus);
+				} else if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
+					this.raiseOverlay(entry);
 				}
 				this.requestRender();
 			},
 			isHidden: () => entry.hidden,
 			focus: () => {
 				if (!this.overlayStack.includes(entry) || !this.isOverlayVisible(entry)) return;
-				entry.focusOrder = ++this.focusOrderCounter;
-				this.setFocus(component);
+				this.raiseOverlay(entry);
 				this.requestRender();
 			},
 			unfocus: (unfocusOptions) => {
@@ -709,29 +700,31 @@ export class TUI extends Container {
 		this.inputListeners.delete(listener);
 	}
 
+	private sendTerminalQuery(query: TerminalQuery, sequence: string): void {
+		// Arm before writing, since a terminal can answer synchronously.
+		this[query] = setTimeout(() => {
+			this[query] = undefined;
+		}, TUI.TERMINAL_QUERY_RESPONSE_TIMEOUT_MS);
+		this[query].unref?.();
+		this.terminal.write(sequence);
+	}
+
+	private clearTerminalQuery(query: TerminalQuery): void {
+		const timer = this[query];
+		if (timer === undefined) return;
+		clearTimeout(timer);
+		this[query] = undefined;
+	}
+
 	private queryCellSize(): void {
-		this.clearCellSizeQuery();
+		this.clearTerminalQuery("cellSizeQueryTimer");
 		// Only query if terminal supports images (cell size is only used for image rendering)
 		if (!getCapabilities().images) {
 			return;
 		}
 		// Query terminal for cell size in pixels: CSI 16 t
 		// Response format: CSI 6 ; height ; width t
-		this.cellSizeQueryPending = true;
-		this.cellSizeQueryTimer = setTimeout(() => {
-			this.cellSizeQueryTimer = undefined;
-			this.cellSizeQueryPending = false;
-		}, TUI.TERMINAL_QUERY_RESPONSE_TIMEOUT_MS);
-		this.cellSizeQueryTimer.unref?.();
-		this.terminal.write("\x1b[16t");
-	}
-
-	private clearCellSizeQuery(): void {
-		if (this.cellSizeQueryTimer) {
-			clearTimeout(this.cellSizeQueryTimer);
-			this.cellSizeQueryTimer = undefined;
-		}
-		this.cellSizeQueryPending = false;
+		this.sendTerminalQuery("cellSizeQueryTimer", "\x1b[16t");
 	}
 
 	/**
@@ -743,7 +736,7 @@ export class TUI extends Container {
 	 * stays active and a positive answer triggers a full re-render with corrected widths.
 	 */
 	private queryAmbiguousWidth(): void {
-		this.clearAmbiguousWidthProbe();
+		this.clearTerminalQuery("ambiguousWidthProbeTimer");
 		const override = process.env.PI_AMBIGUOUS_WIDTH;
 		if (override === "wide" || override === "narrow") {
 			this.applyAmbiguousWidthMode(override === "wide");
@@ -751,22 +744,8 @@ export class TUI extends Container {
 		}
 		// CPR is byte-identical to modified-F3 input in some terminals, so this
 		// consumer must remain bounded to the startup query window.
-		this.ambiguousWidthProbePending = true;
-		this.ambiguousWidthProbeTimer = setTimeout(() => {
-			this.ambiguousWidthProbeTimer = undefined;
-			this.ambiguousWidthProbePending = false;
-		}, TUI.TERMINAL_QUERY_RESPONSE_TIMEOUT_MS);
-		this.ambiguousWidthProbeTimer.unref?.();
 		// CPR reports the column after the probe glyph: 2 = narrow, 3 = wide.
-		this.terminal.write("\r·\x1b[6n\r\x1b[2K");
-	}
-
-	private clearAmbiguousWidthProbe(): void {
-		if (this.ambiguousWidthProbeTimer) {
-			clearTimeout(this.ambiguousWidthProbeTimer);
-			this.ambiguousWidthProbeTimer = undefined;
-		}
-		this.ambiguousWidthProbePending = false;
+		this.sendTerminalQuery("ambiguousWidthProbeTimer", "\r·\x1b[6n\r\x1b[2K");
 	}
 
 	private applyAmbiguousWidthMode(wide: boolean): void {
@@ -781,16 +760,26 @@ export class TUI extends Container {
 		}
 	}
 
-	private consumeAmbiguousWidthResponse(data: string): TerminalProtocolInput {
-		if (!this.ambiguousWidthProbePending) return { data, consumed: false };
-		// Response format: ESC [ row ; col R (CPR)
-		const protocol = stripTerminalProtocolRange(data, /\x1b\[(\d+);(\d+)R/);
-		const { match } = protocol;
-		if (!match) return { data, consumed: false };
-		this.clearAmbiguousWidthProbe();
-		const probeWidth = parseInt(match[2], 10) - 1;
-		this.applyAmbiguousWidthMode(probeWidth >= 2);
-		return { data: protocol.data, consumed: true };
+	private consumeTerminalResponse(data: string, query: TerminalQuery): string {
+		if (this[query] === undefined) return data;
+		const cellSize = query === "cellSizeQueryTimer";
+		const response = stripTerminalProtocolRange(data, cellSize ? /\x1b\[6;(\d+);(\d+)t/ : /\x1b\[(\d+);(\d+)R/);
+		if (!response.match) return data;
+		this.clearTerminalQuery(query);
+
+		const column = parseInt(response.match[2], 10);
+		if (cellSize) {
+			const heightPx = parseInt(response.match[1], 10);
+			if (heightPx > 0 && column > 0) {
+				setCellDimensions({ widthPx: column, heightPx });
+				this.invalidate();
+				this.requestRender();
+			}
+		} else {
+			// The cursor starts in column one before the probe character.
+			this.applyAmbiguousWidthMode(column - 1 >= 2);
+		}
+		return response.data;
 	}
 
 	stop(): void {
@@ -799,8 +788,8 @@ export class TUI extends Container {
 			this.terminal.stop();
 			return;
 		}
-		this.clearCellSizeQuery();
-		this.clearAmbiguousWidthProbe();
+		this.clearTerminalQuery("cellSizeQueryTimer");
+		this.clearTerminalQuery("ambiguousWidthProbeTimer");
 		this.renderRequested = false;
 		this.pendingFullRedrawClearMode = undefined;
 		if (this.renderTimer) {
@@ -812,12 +801,8 @@ export class TUI extends Container {
 			// Replace the software-inverted cursor cell before restoring the hardware cursor.
 			this.terminal.write(" ");
 			const targetRow = this.previousLines.length; // Line after the last content
-			const lineDiff = targetRow - this.hardwareCursorRow;
-			if (lineDiff > 0) {
-				this.terminal.write(`\x1b[${lineDiff}B`);
-			} else if (lineDiff < 0) {
-				this.terminal.write(`\x1b[${-lineDiff}A`);
-			}
+			const move = verticalCursorMove(targetRow - this.hardwareCursorRow);
+			if (move) this.terminal.write(move);
 			this.terminal.write("\r\n");
 		}
 
@@ -911,11 +896,10 @@ export class TUI extends Container {
 	private handleInput(data: string): void {
 		// Terminal query responses are private protocol traffic. Remove them before
 		// public listeners while preserving any unrelated bytes batched alongside them.
-		const cellSizeInput = this.consumeCellSizeResponse(data);
-		const ambiguousWidthInput = this.consumeAmbiguousWidthResponse(cellSizeInput.data);
-		data = ambiguousWidthInput.data;
-		if ((cellSizeInput.consumed || ambiguousWidthInput.consumed) && data.length === 0) {
-			return;
+		if (data.length > 0) {
+			data = this.consumeTerminalResponse(data, "cellSizeQueryTimer");
+			data = this.consumeTerminalResponse(data, "ambiguousWidthProbeTimer");
+			if (!data) return;
 		}
 
 		if (this.inputListeners.size > 0) {
@@ -981,28 +965,6 @@ export class TUI extends Container {
 		}
 	}
 
-	private consumeCellSizeResponse(data: string): TerminalProtocolInput {
-		if (!this.cellSizeQueryPending) return { data, consumed: false };
-		// Response format: ESC [ 6 ; height ; width t
-		const protocol = stripTerminalProtocolRange(data, /\x1b\[6;(\d+);(\d+)t/);
-		const { match } = protocol;
-		if (!match) {
-			return { data, consumed: false };
-		}
-		this.clearCellSizeQuery();
-
-		const heightPx = parseInt(match[1], 10);
-		const widthPx = parseInt(match[2], 10);
-		if (heightPx > 0 && widthPx > 0) {
-			setCellDimensions({ widthPx, heightPx });
-			// Invalidate all components so images re-render with correct dimensions.
-			this.invalidate();
-			this.requestRender();
-		}
-
-		return { data: protocol.data, consumed: true };
-	}
-
 	/**
 	 * Resolve overlay layout from options.
 	 * Returns { width, row, col, maxHeight } for rendering.
@@ -1048,53 +1010,8 @@ export class TUI extends Container {
 		// Effective overlay height (may be clamped by maxHeight)
 		const effectiveHeight = maxHeight !== undefined ? Math.min(overlayHeight, maxHeight) : overlayHeight;
 
-		// === Resolve position ===
-		let row: number;
-		let col: number;
-
-		if (opt.row !== undefined) {
-			if (typeof opt.row === "string") {
-				// Percentage: 0% = top, 100% = bottom (overlay stays within bounds)
-				const match = opt.row.match(/^(\d+(?:\.\d+)?)%$/);
-				if (match) {
-					const maxRow = Math.max(0, availHeight - effectiveHeight);
-					const percent = parseFloat(match[1]) / 100;
-					row = marginTop + Math.floor(maxRow * percent);
-				} else {
-					// Invalid format, fall back to center
-					row = this.resolveAnchorRow("center", effectiveHeight, availHeight, marginTop);
-				}
-			} else {
-				// Absolute row position
-				row = opt.row;
-			}
-		} else {
-			// Anchor-based (default: center)
-			const anchor = opt.anchor ?? "center";
-			row = this.resolveAnchorRow(anchor, effectiveHeight, availHeight, marginTop);
-		}
-
-		if (opt.col !== undefined) {
-			if (typeof opt.col === "string") {
-				// Percentage: 0% = left, 100% = right (overlay stays within bounds)
-				const match = opt.col.match(/^(\d+(?:\.\d+)?)%$/);
-				if (match) {
-					const maxCol = Math.max(0, availWidth - width);
-					const percent = parseFloat(match[1]) / 100;
-					col = marginLeft + Math.floor(maxCol * percent);
-				} else {
-					// Invalid format, fall back to center
-					col = this.resolveAnchorCol("center", width, availWidth, marginLeft);
-				}
-			} else {
-				// Absolute column position
-				col = opt.col;
-			}
-		} else {
-			// Anchor-based (default: center)
-			const anchor = opt.anchor ?? "center";
-			col = this.resolveAnchorCol(anchor, width, availWidth, marginLeft);
-		}
+		let row = this.resolveOverlayPosition(opt, "row", effectiveHeight, availHeight, marginTop);
+		let col = this.resolveOverlayPosition(opt, "col", width, availWidth, marginLeft);
 
 		// Apply offsets
 		if (opt.offsetY !== undefined) row += opt.offsetY;
@@ -1105,6 +1022,26 @@ export class TUI extends Container {
 		col = Math.max(marginLeft, Math.min(col, termWidth - marginRight - width));
 
 		return { width, row, col, maxHeight, marginBottom };
+	}
+
+	private resolveOverlayPosition(
+		options: OverlayOptions,
+		axis: "row" | "col",
+		size: number,
+		available: number,
+		margin: number,
+	): number {
+		const value = options[axis];
+		if (value !== undefined) {
+			if (typeof value !== "string") return value;
+			const percent = parsePercentage(value);
+			if (percent !== undefined) return margin + Math.floor(Math.max(0, available - size) * (percent / 100));
+		}
+		// A malformed percentage falls back to center even with an explicit anchor.
+		const anchor = value === undefined ? (options.anchor ?? "center") : "center";
+		return axis === "row"
+			? this.resolveAnchorRow(anchor, size, available, margin)
+			: this.resolveAnchorCol(anchor, size, available, margin);
 	}
 
 	private resolveAnchorRow(anchor: OverlayAnchor, height: number, availHeight: number, marginTop: number): number {
@@ -1311,6 +1248,26 @@ export class TUI extends Container {
 			hasOverlay,
 		);
 
+		const lastRow = Math.max(0, newLines.length - 1);
+		const commitRows = (startRow: number): void => {
+			this.positionHardwareCursor(cursorPos, newLines.length);
+			this.previousLines = newLines;
+			if (this.lineCache.rowWidths.length > newLines.length) this.lineCache.rowWidths.length = newLines.length;
+			this.previousKittyImageIds = this.lineCache.commitKittyImageIds(newLines, startRow);
+			this.previousWidth = width;
+			this.previousHeight = height;
+		};
+
+		const writeFrame = (buffer: string, startRow: number, finalRow: number, top: number, clear = false): void => {
+			this.terminal.write(buffer);
+			// Track the end of the content separately from the actual terminal cursor.
+			this.cursorRow = lastRow;
+			this.hardwareCursorRow = finalRow;
+			this.maxLinesRendered = clear ? newLines.length : Math.max(this.maxLinesRendered, newLines.length);
+			this.previousViewportTop = top;
+			commitRows(startRow);
+		};
+
 		// Helper to clear the viewport (and optionally saved lines) and render all new lines
 		const fullRender = (clear: boolean): void => {
 			this.fullRedrawCount += 1;
@@ -1334,22 +1291,7 @@ export class TUI extends Container {
 				}
 			}
 			buffer += "\x1b[?2026l"; // End synchronized output
-			this.terminal.write(buffer);
-			this.cursorRow = Math.max(0, newLines.length - 1);
-			this.hardwareCursorRow = this.cursorRow;
-			// Reset max lines when clearing, otherwise track growth
-			if (clear) {
-				this.maxLinesRendered = newLines.length;
-			} else {
-				this.maxLinesRendered = Math.max(this.maxLinesRendered, newLines.length);
-			}
-			const bufferLength = Math.max(height, newLines.length);
-			this.previousViewportTop = Math.max(0, bufferLength - height);
-			this.positionHardwareCursor(cursorPos, newLines.length);
-			this.previousLines = newLines;
-			this.previousKittyImageIds = this.lineCache.commitKittyImageIds(newLines, 0);
-			this.previousWidth = width;
-			this.previousHeight = height;
+			writeFrame(buffer, 0, lastRow, Math.max(0, newLines.length - height), clear);
 		};
 
 		const logRedraw = (reason: string): void => {
@@ -1416,15 +1358,13 @@ export class TUI extends Container {
 					this.lineCache.collectChangedKittyImageIds(firstChanged, lastChanged, this.previousLines.length),
 				);
 				// Move to end of new content (clamp to 0 for empty content)
-				const targetRow = Math.max(0, newLines.length - 1);
+				const targetRow = lastRow;
 				if (targetRow < prevViewportTop) {
 					logRedraw(`deleted lines moved viewport up (${targetRow} < ${prevViewportTop})`);
 					fullRender(true);
 					return;
 				}
-				const lineDiff = computeLineDiff(targetRow);
-				if (lineDiff > 0) buffer += `\x1b[${lineDiff}B`;
-				else if (lineDiff < 0) buffer += `\x1b[${-lineDiff}A`;
+				buffer += verticalCursorMove(computeLineDiff(targetRow));
 				buffer += "\r";
 				// Clear extra lines without scrolling
 				const extraLines = this.previousLines.length - newLines.length;
@@ -1448,12 +1388,7 @@ export class TUI extends Container {
 				this.cursorRow = targetRow;
 				this.hardwareCursorRow = targetRow;
 			}
-			this.positionHardwareCursor(cursorPos, newLines.length);
-			this.previousLines = newLines;
-			this.lineCache.rowWidths.length = newLines.length;
-			this.previousKittyImageIds = this.lineCache.commitKittyImageIds(newLines, newLines.length);
-			this.previousWidth = width;
-			this.previousHeight = height;
+			commitRows(newLines.length);
 			this.previousViewportTop = prevViewportTop;
 			return;
 		}
@@ -1489,11 +1424,7 @@ export class TUI extends Container {
 
 		// Move cursor to first changed line (use hardwareCursorRow for actual position)
 		const lineDiff = computeLineDiff(moveTargetRow);
-		if (lineDiff > 0) {
-			buffer += `\x1b[${lineDiff}B`; // Move down
-		} else if (lineDiff < 0) {
-			buffer += `\x1b[${-lineDiff}A`; // Move up
-		}
+		buffer += verticalCursorMove(lineDiff);
 
 		buffer += appendStart ? "\r\n" : "\r"; // Move to column 0
 
@@ -1551,25 +1482,7 @@ export class TUI extends Container {
 			);
 		}
 
-		// Write entire buffer at once
-		this.terminal.write(buffer);
-
-		// Track cursor position for next render
-		// cursorRow tracks end of content (for viewport calculation)
-		// hardwareCursorRow tracks actual terminal cursor position (for movement)
-		this.cursorRow = Math.max(0, newLines.length - 1);
-		this.hardwareCursorRow = finalCursorRow;
-		// Track terminal's working area (grows but doesn't shrink unless cleared)
-		this.maxLinesRendered = Math.max(this.maxLinesRendered, newLines.length);
-		this.previousViewportTop = Math.max(prevViewportTop, finalCursorRow - height + 1);
-
-		// Position hardware cursor for IME
-		this.positionHardwareCursor(cursorPos, newLines.length);
-
-		this.previousLines = newLines;
-		this.previousKittyImageIds = this.lineCache.commitKittyImageIds(newLines, firstChanged);
-		this.previousWidth = width;
-		this.previousHeight = height;
+		writeFrame(buffer, firstChanged, finalCursorRow, Math.max(prevViewportTop, finalCursorRow - height + 1));
 	}
 
 	/**
@@ -1588,20 +1501,8 @@ export class TUI extends Container {
 		const targetCol = Math.max(0, cursorPos.col);
 
 		// Move cursor from current position to target
-		const rowDelta = targetRow - this.hardwareCursorRow;
-		let buffer = "";
-		if (rowDelta > 0) {
-			buffer += `\x1b[${rowDelta}B`; // Move down
-		} else if (rowDelta < 0) {
-			buffer += `\x1b[${-rowDelta}A`; // Move up
-		}
-		// Move to absolute column (1-indexed)
-		buffer += `\x1b[${targetCol + 1}G`;
-
-		if (buffer) {
-			this.terminal.write(buffer);
-		}
-
+		const move = verticalCursorMove(targetRow - this.hardwareCursorRow);
+		this.terminal.write(`${move}\x1b[${targetCol + 1}G`);
 		this.hardwareCursorRow = targetRow;
 		if (this.showHardwareCursor) {
 			this.terminal.showCursor();

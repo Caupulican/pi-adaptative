@@ -1,4 +1,5 @@
 /** Grounds model-proposed goal work in the original owner input admitted to the current run. */
+
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { textContentPrefix } from "../context/message-text.ts";
 import type { OwnerEvidenceLedger, OwnerEvidenceRecord, OwnerWords } from "../learning/owner-evidence-ledger.ts";
@@ -6,7 +7,8 @@ import { ownerRequestForJudge, ownerTypedText, programOverOwnerWords } from "../
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { ACCEPT_AT, noulProbability } from "../system-one/answer-acceptance.ts";
 import type { ClarificationDecisionEngine } from "../system-one/clarification.ts";
-import { ownerOriginKind, stampedHistoryStart } from "../turn-origin.ts";
+import { ownerMessagesNewestFirst } from "../turn-origin.ts";
+import { evaluateGoalJudgment } from "./goal-judgment.ts";
 import { parseExplicitChatGoal } from "./natural-language-goal.ts";
 
 const MAX_PRIOR_OWNER_TURNS = 6;
@@ -40,25 +42,6 @@ export function currentGoalOwner(
 	return sourceId ? ledger.findSource(sourceId) : undefined;
 }
 
-function collectPrecedingOwnerTurns(branch: readonly SessionEntry[], beforeIndex: number): string[] {
-	const stampedStart = stampedHistoryStart(branch);
-	const collected: string[] = [];
-	let totalChars = 0;
-	for (let at = Math.min(beforeIndex, branch.length) - 1; at >= 0 && collected.length < MAX_PRIOR_OWNER_TURNS; at--) {
-		const entry = branch[at]!;
-		if (entry.type !== "message" || entry.message.role !== "user") continue;
-		if (ownerOriginKind(entry, at, stampedStart) === undefined) continue;
-		const text = textContentPrefix(entry.message.content).trim();
-		if (!text) continue;
-		const remaining = MAX_PRIOR_OWNER_CHARS - totalChars;
-		if (remaining <= 0) break;
-		const bounded = text.length > remaining ? text.slice(0, remaining) : text;
-		collected.push(bounded);
-		totalChars += bounded.length;
-	}
-	return collected.reverse();
-}
-
 /** Resolve the host-selected owner source, preceding verified owner turns, and the answer a follow-up could refer to. */
 export function currentGoalWorkSource(
 	ledger: Pick<OwnerEvidenceLedger, "currentTurnSources" | "findSource" | "sourceOfEntry">,
@@ -82,21 +65,23 @@ export function currentGoalWorkSource(
 			}
 		}
 	}
-	const stampedStart = stampedHistoryStart(branch);
+	const priorOwnerTurns: string[] = [];
+	let remaining = MAX_PRIOR_OWNER_CHARS;
 	let latestOwnerEntryId: string | undefined;
-	for (let at = branch.length - 1; at >= 0; at--) {
-		const entry = branch[at]!;
-		if (entry.type !== "message" || entry.message.role !== "user") continue;
-		if (ownerOriginKind(entry, at, stampedStart) === undefined) continue;
-		latestOwnerEntryId = entry.id;
-		break;
+	for (const turn of ownerMessagesNewestFirst(branch)) {
+		latestOwnerEntryId ??= turn.id;
+		if (turn.index >= index) continue;
+		const text = textContentPrefix(turn.content).trim().slice(0, remaining);
+		if (!text) continue;
+		priorOwnerTurns.push(text);
+		remaining -= text.length;
+		if (priorOwnerTurns.length === MAX_PRIOR_OWNER_TURNS || remaining === 0) break;
 	}
-	const priorOwnerTurns = collectPrecedingOwnerTurns(branch, index);
-	if (!owner && priorOwnerTurns.length === 0 && latestOwnerEntryId === undefined) return undefined;
+	if (!owner && latestOwnerEntryId === undefined) return undefined;
 	return {
 		...(owner ? { owner } : {}),
 		...(previousAnswer ? { previousAnswer } : {}),
-		...(priorOwnerTurns.length > 0 ? { priorOwnerTurns } : {}),
+		...(priorOwnerTurns.length > 0 ? { priorOwnerTurns: priorOwnerTurns.reverse() } : {}),
 		...(latestOwnerEntryId !== undefined ? { latestOwnerEntryId } : {}),
 		resolveOwnerEntry: (entryId) => {
 			const sourceId = ledger.sourceOfEntry(entryId);
@@ -210,7 +195,8 @@ export async function admitGoalWork(
 			: []),
 	].slice(-MAX_PRIOR_OWNER_TURNS);
 	try {
-		const result = await engine.evaluate(
+		const result = await evaluateGoalJudgment(
+			engine,
 			programOverOwnerWords(
 				{
 					schema_version: "2.0" as const,
@@ -244,16 +230,15 @@ export async function admitGoalWork(
 			},
 			{
 				consequence: "high",
-				signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+				signal,
 			},
 		);
 		signal?.throwIfAborted();
 		const latestSource = readSource();
-		if (!source?.owner && latestSource?.owner)
-			return "The owner request changed while goal scope was being reviewed. Retry against the current request.";
-		if (source?.owner && latestSource?.owner?.sourceId !== source.owner.sourceId)
-			return "The owner request changed while goal scope was being reviewed. Retry against the current request.";
-		if (source && latestSource?.latestOwnerEntryId !== source.latestOwnerEntryId)
+		if (
+			source?.owner?.sourceId !== latestSource?.owner?.sourceId ||
+			source?.latestOwnerEntryId !== latestSource?.latestOwnerEntryId
+		)
 			return "The owner request changed while goal scope was being reviewed. Retry against the current request.";
 		if (
 			authoritativeOwner &&

@@ -20,7 +20,6 @@
  * scope, and a runtime that carries a third party's words acts only under the owner's standing grants.
  */
 
-import { type Stats, statSync } from "node:fs";
 import { isIP } from "node:net";
 import { dirname, isAbsolute, resolve } from "node:path";
 import type { CapabilityEnvelope } from "../autonomy/contracts.ts";
@@ -59,6 +58,7 @@ import {
 	credentialToolBlockReason,
 	isProtectedCredentialPath,
 } from "../secrets/credential-exposure-guard.ts";
+import { statIfPresentSync } from "../util/atomic-file.ts";
 import { watchCommandEnvironment } from "../watches/watch-command-base.ts";
 import { assertReachableAddress, type PublicWebPolicy } from "../web/public-web-client.ts";
 import { isWatchGlob, splitWatchPattern, type WatchCondition } from "./watch-contract.ts";
@@ -94,15 +94,6 @@ export interface WatchAdmissionHost {
 	 * session reads its directory's record (`watch-command-base.ts`). Absent, the process's own (`watchCommandEnvironment`).
 	 */
 	commandBase?(): NodeJS.ProcessEnv;
-}
-
-function statOrUndefined(path: string): Stats | undefined {
-	try {
-		return statSync(path);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw error;
-	}
 }
 
 /** Whether an operating-system process is running: signal 0 only probes. A process the probe may not signal still exists. */
@@ -203,7 +194,7 @@ export class WatchAdmission {
 				};
 			case "command": {
 				// A command that cannot start says nothing at every check, so a worker's vanished directory is a refusal.
-				if (worker && !statOrUndefined(worker.scope.cwd)?.isDirectory())
+				if (worker && !statIfPresentSync(worker.scope.cwd)?.isDirectory())
 					throw new Error("The directory of the worker that armed this watched command no longer exists.");
 				const refusal = this.commandRefusal(condition.command, worker, scratch);
 				if (refusal) throw new Error(`A watched command was refused. ${refusal}`);
@@ -245,7 +236,7 @@ export class WatchAdmission {
 				const { base } = splitWatchPattern(authorized.path);
 				if (dirname(base) === base)
 					throw new Error("A glob pattern needs a fixed folder before its first wildcard, not a filesystem root.");
-			} else if (!statOrUndefined(authorized.path) && !statOrUndefined(dirname(authorized.path))?.isDirectory())
+			} else if (!statIfPresentSync(authorized.path) && !statIfPresentSync(dirname(authorized.path))?.isDirectory())
 				throw new Error("The folder of a watched path must exist.");
 		} else if (authorized.type === "process") {
 			const entry = readEntrySync(this.host.getAgentDir(), authorized.processId);

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { Api, CacheRetention, Context, ImageContent, Message, Model, StopReason, Usage } from "@caupulican/pi-ai";
 import type {
 	Agent,
@@ -13,12 +12,13 @@ import type {
 	ThinkingLevel,
 } from "../kernel/index.ts";
 import type { CompactionResult, SessionManager } from "../kernel/node.ts";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import type { AgentIdentity } from "./agent-identity.ts";
 import type { CapabilityEnvelope } from "./autonomy/contracts.ts";
 import type { LaneRecord, LaneTerminalStatus } from "./autonomy/lane-tracker.ts";
 import type { SessionPrivatePathScope } from "./autonomy/worker-session-private-scope.ts";
-import type { BackgroundToolTaskLiveView } from "./background-tool-task-controller.ts";
+import type { BackgroundToolTaskLiveView } from "./background-tool-task-views.ts";
 import type { OwnerChannelOrigin } from "./channels/owner-channel-types.ts";
 import type { AutoCompactionReason } from "./compaction-controller.ts";
 import type { ParentExecutionPolicy } from "./delegation/parent-execution-context.ts";
@@ -392,7 +392,7 @@ export interface PromptOptions {
 	 * with the reason); a hidden internal turn carries no input and reports none.
 	 */
 	preflightResult?: (success: boolean, ended?: OwnerInputEnd) => void;
-	/** Called once the submission is handed off for delivery (agent.prompt(), an admitted live-consumer queue, a toolkit hit, or a handling extension). */
+	/** Called once the submission is handed off for delivery (agent.prompt(), an admitted live-consumer queue, or a handling extension). */
 	onDispatched?: () => void;
 	/** Called if this submission ends with an uncertain commit outcome (must not be re-drafted as unsent). */
 	onUncertain?: () => void;
@@ -572,10 +572,7 @@ export const DEFAULT_ISOLATED_LANE_KIND = "isolated";
 
 export function computeLaneAffinityKey(laneKind: string, model: Model<Api> | undefined, systemPrompt: string): string {
 	const modelKey = model ? `${model.provider}/${model.id}` : "unknown-model";
-	const digest = createHash("sha256")
-		.update(["pi-lane-affinity-v1", laneKind, modelKey, systemPrompt].join("\u0000"))
-		.digest("hex")
-		.slice(0, 32);
+	const digest = sha256Hex(["pi-lane-affinity-v1", laneKind, modelKey, systemPrompt].join("\u0000")).slice(0, 32);
 	return `lane:${laneKind}:${digest}`;
 }
 
@@ -601,6 +598,8 @@ export interface ResearchLaneRunOutcome {
 }
 
 export interface WorkerDelegationRunOutcome {
+	/** Local scheduler settlement when a submitted lane outlives its caller. */
+	readonly settled?: Promise<unknown>;
 	started: boolean;
 	skipReason?: string;
 	record?: LaneRecord;

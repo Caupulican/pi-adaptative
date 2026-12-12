@@ -21,7 +21,7 @@ import { currentTaskOf } from "../orchestration/task-successor.ts";
 import { UNTRUSTED_BOUNDARY_TAG } from "../provider-prompt-contracts.ts";
 import { boundedLine } from "../util/bounded-line.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import type { PlanRuntimeState } from "./plan-graph.ts";
+import type { PlanNodeRuntime, PlanRuntimeState } from "./plan-graph.ts";
 import { type PlanProjection, planNodeOutcome } from "./plan-view.ts";
 
 /** Each predecessor's result enters a step's task as at most this many bytes. */
@@ -165,18 +165,24 @@ export function findingPlaces(summary: string): string[] {
 	return [...places];
 }
 
-/**
- * The result packet of plan step `nodeId` from its settled outcome and its claim report (the report's open items, when one was
- * submitted). The packet names the step, never the outcome's own node: a worker's outcome names its lane, which no reader of
- * the plan knows.
- */
-export function resultPacket(
+/** Escalation can replace the task a released step originally named. */
+export function planStepTaskId(projection: PlanProjection, step: PlanNodeRuntime | undefined): string | undefined {
+	return step?.release && currentTaskOf(projection, step.release.taskId);
+}
+
+/** Use the selected outcome's attempt even when the current task has moved on since the vote was prepared. */
+export function planStepEvidence(
+	projection: PlanProjection,
+	plan: PlanRuntimeState,
 	nodeId: string,
 	outcome: Outcome,
-	report: WorkerSubmittedReport | undefined,
-): ResultPacket {
+	reportOf: PacketReport,
+) {
+	const taskId = planStepTaskId(projection, plan.nodes[nodeId]);
+	const report = taskId === undefined ? undefined : reportOf(taskId, outcome.attempts.at(-1)?.attemptId);
 	const digest = readOutcomeDigest(outcome);
-	return {
+	// The packet names the plan step. The outcome itself can name a worker lane.
+	const packet: ResultPacket = {
 		nodeId,
 		status: outcome.status,
 		changedFiles: outcome.changedFiles.slice(0, PACKET_FILES),
@@ -193,6 +199,7 @@ export function resultPacket(
 		assurance: outcome.assurance,
 		excerpt: digest ? clipBytes(unfenced(digest.summary).trim(), PLAN_EXCERPT_BYTES) : "",
 	};
+	return { memberId: nodeId, packet, changes: report?.changes ?? [] } as const;
 }
 
 /** The packet of a settled step of an open plan; undefined while the step has no outcome (held or unsettled). */
@@ -203,11 +210,7 @@ export function planNodePacket(
 	reportOf: PacketReport,
 ): ResultPacket | undefined {
 	const outcome = planNodeOutcome(projection, plan, nodeId);
-	if (!outcome) return undefined;
-	const release = plan.nodes[nodeId]?.release;
-	const taskId = release ? currentTaskOf(projection, release.taskId) : undefined;
-	const report = taskId !== undefined ? reportOf(taskId, outcome.attempts.at(-1)?.attemptId) : undefined;
-	return resultPacket(nodeId, outcome, report);
+	return outcome && planStepEvidence(projection, plan, nodeId, outcome, reportOf).packet;
 }
 
 /**

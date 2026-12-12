@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { cancelPersistedGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
+import { persistGoalAction } from "../../../../src/core/goals/goal-lifecycle.ts";
 import { createGoalState } from "../../../../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../../../../src/core/goals/goal-tool-core.ts";
 import { text } from "../scripted-provider.ts";
@@ -81,7 +81,7 @@ export async function verifyGoalCancellation(
 		await withDeadline(world.trace, `${label}: active recovery releases foreground`, session.waitForForegroundIdle());
 		const activeAfter = session.getGoalStateSnapshot();
 		const activeProviderCount = world.provider.requests.length - activeRequests;
-		const cancelled = cancelPersistedGoal(session, now);
+		const cancelled = persistGoalAction(session, "cancel", now);
 		if (!cancelled.ok) throw new Error(cancelled.error);
 		const cancelledBefore = session.getGoalStateSnapshot();
 		const cancelledSnapshot = session.getGoalRuntimeSnapshot({ maxStallTurns: 3 });

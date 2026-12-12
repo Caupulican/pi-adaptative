@@ -26,14 +26,6 @@ export interface CredentialCliCommandResult {
 	outputLimitExceeded?: boolean;
 }
 
-function appendBounded(current: string, chunk: Buffer | string): { value: string; exceeded: boolean } {
-	const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-	if (Buffer.byteLength(current, "utf8") + Buffer.byteLength(text, "utf8") <= MAX_COMMAND_OUTPUT_BYTES) {
-		return { value: current + text, exceeded: false };
-	}
-	return { value: current, exceeded: true };
-}
-
 function combineAbortSignal(source: AbortSignal | undefined, controller: AbortController): () => void {
 	if (!source) return () => {};
 	const abort = () => controller.abort();
@@ -48,8 +40,7 @@ export async function runCredentialCliCommand(
 ): Promise<CredentialCliCommandResult> {
 	const controller = new AbortController();
 	const detachAbort = combineAbortSignal(request.signal, controller);
-	let stdout = "";
-	let stderr = "";
+	const output = { stdout: "", stderr: "" };
 	let outputLimitExceeded = false;
 	let child: ChildProcess;
 	try {
@@ -63,22 +54,20 @@ export async function runCredentialCliCommand(
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
 		});
-		child.stdout?.on("data", (chunk: Buffer | string) => {
-			const appended = appendBounded(stdout, chunk);
-			stdout = appended.value;
-			if (appended.exceeded) {
-				outputLimitExceeded = true;
-				controller.abort();
-			}
-		});
-		child.stderr?.on("data", (chunk: Buffer | string) => {
-			const appended = appendBounded(stderr, chunk);
-			stderr = appended.value;
-			if (appended.exceeded) {
-				outputLimitExceeded = true;
-				controller.abort();
-			}
-		});
+		for (const stream of ["stdout", "stderr"] as const) {
+			child[stream]?.on("data", (chunk: Buffer | string) => {
+				const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+				if (
+					Buffer.byteLength(output[stream], "utf8") + Buffer.byteLength(text, "utf8") <=
+					MAX_COMMAND_OUTPUT_BYTES
+				) {
+					output[stream] += text;
+				} else {
+					outputLimitExceeded = true;
+					controller.abort();
+				}
+			});
+		}
 		child.stdin?.end(request.input);
 		const terminal = await waitForChildProcessWithTermination(child, {
 			signal: controller.signal,
@@ -87,8 +76,7 @@ export async function runCredentialCliCommand(
 		});
 		return {
 			exitCode: terminal.code ?? 1,
-			stdout,
-			stderr,
+			...output,
 			...(terminal.reason === "aborted" ? { aborted: true } : {}),
 			...(terminal.reason === "timeout" ? { timedOut: true } : {}),
 			...(outputLimitExceeded ? { outputLimitExceeded: true } : {}),
@@ -97,7 +85,7 @@ export async function runCredentialCliCommand(
 		return { exitCode: 1, stdout: "", stderr: "" };
 	} finally {
 		detachAbort();
-		stdout = "";
-		stderr = "";
+		output.stdout = "";
+		output.stderr = "";
 	}
 }

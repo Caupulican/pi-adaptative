@@ -3,10 +3,12 @@
  * with no model in between. Changes pass through the shared knowledge admission after the owner confirms on their own
  * screen; the typed command is their evidence, so no judge runs and nothing is spent.
  */
+
 import type { AgentSession } from "../../core/agent-session.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { KnowledgeOwnerControls } from "../../core/memory/knowledge-admission.ts";
 import {
+	isKnowledgePrefix,
 	KNOWLEDGE_KINDS,
 	type KnowledgeCitation,
 	type KnowledgeKind,
@@ -15,6 +17,7 @@ import {
 	OWNER_COMMAND_SOURCE_PREFIX,
 } from "../../core/memory/knowledge-record.ts";
 import { redactKnownSecrets } from "../../core/security/secret-text.ts";
+import { isSha256Hex } from "../../core/util/value-guards.ts";
 
 export interface KnowledgeCommandHost {
 	readonly session: Pick<AgentSession, "memoryOperator" | "ownerConfirm">;
@@ -72,7 +75,7 @@ function parseCount(token: string | undefined, minimum: number): number | undefi
 function resolveRecord(controls: KnowledgeOwnerControls, token: string | undefined): KnowledgeRecord | string {
 	const words = interfaceText().knowledgeCommands.knowledge;
 	const prefix = token?.toLowerCase();
-	if (!prefix || !/^[a-f0-9]{8,64}$/.test(prefix)) return words.needId;
+	if (!prefix || !isKnowledgePrefix(prefix)) return words.needId;
 	const matches = controls.store.resolve(controls.scope, prefix);
 	if (matches.length === 0) return words.unknownRecord(prefix);
 	if (matches.length > 1) return words.ambiguousRecord(prefix);
@@ -87,7 +90,7 @@ function listText(controls: KnowledgeOwnerControls, args: readonly string[]): st
 		const named = KNOWLEDGE_KINDS.find((candidate) => candidate === token);
 		if (named && kind === undefined) kind = named;
 		else if ((token === "global" || token === "project") && range === undefined) range = token;
-		else if (/^[a-f0-9]{64}$/.test(token) && after === undefined) after = token;
+		else if (isSha256Hex(token) && after === undefined) after = token;
 		else return undefined;
 	}
 	const revision = controls.store.revision();
@@ -153,6 +156,28 @@ function historyText(controls: KnowledgeOwnerControls, record: KnowledgeRecord, 
 	].join("\n");
 }
 
+export async function confirmKnowledgeChange(
+	host: KnowledgeCommandHost,
+	text: string,
+	title: string,
+	question: () => string,
+): Promise<boolean> {
+	const words = interfaceText().knowledgeCommands.knowledge;
+	// The typed command is retained as the change's evidence quote, under the same bound as any citation.
+	if (text.length > MAX_KNOWLEDGE_TEXT_CHARS) {
+		host.showError(words.commandTooLong(MAX_KNOWLEDGE_TEXT_CHARS));
+		return false;
+	}
+	const confirm = host.session.ownerConfirm;
+	if (!confirm) {
+		host.showError(words.noConfirmation);
+		return false;
+	}
+	const confirmed = await confirm(title, question());
+	if (!confirmed) host.showStatus(words.notConfirmed);
+	return confirmed;
+}
+
 async function change(
 	host: KnowledgeCommandHost,
 	controls: KnowledgeOwnerControls,
@@ -167,37 +192,19 @@ async function change(
 		host.showError(record);
 		return;
 	}
-	// The typed command is retained as the change's evidence quote, under the same bound as any citation.
-	if (text.length > MAX_KNOWLEDGE_TEXT_CHARS) {
-		host.showError(words.commandTooLong(MAX_KNOWLEDGE_TEXT_CHARS));
-		return;
-	}
-	const confirm = host.session.ownerConfirm;
-	if (!confirm) {
-		host.showError(words.noConfirmation);
-		return;
-	}
-	const fact = `${bounded(record.subject, 80)} / ${bounded(record.key, 80)}`;
-	const confirmed =
-		action === "forget"
-			? await confirm(
-					words.forgetTitle,
-					words.forgetQuestion(record.kind, record.revision, fact, bounded(record.text, 240)),
-				)
-			: await confirm(
-					words.correctTitle,
-					words.correctQuestion(
-						record.kind,
-						record.revision,
-						fact,
-						bounded(record.text, 240),
-						bounded(value ?? "", 240),
-					),
-				);
-	if (!confirmed) {
-		host.showStatus(words.notConfirmed);
-		return;
-	}
+	const confirmed = await confirmKnowledgeChange(
+		host,
+		text,
+		action === "forget" ? words.forgetTitle : words.correctTitle,
+		() => {
+			const fact = `${bounded(record.subject, 80)} / ${bounded(record.key, 80)}`;
+			const current = bounded(record.text, 240);
+			return action === "forget"
+				? words.forgetQuestion(record.kind, record.revision, fact, current)
+				: words.correctQuestion(record.kind, record.revision, fact, current, bounded(value ?? "", 240));
+		},
+	);
+	if (!confirmed) return;
 	const outcome = controls.command(
 		action === "forget"
 			? { action, id: record.id, expectedRevision: record.revision, command: text }

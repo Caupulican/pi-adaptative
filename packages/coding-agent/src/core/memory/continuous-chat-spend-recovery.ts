@@ -10,12 +10,19 @@ import { isSessionIdentity } from "../../kernel/session/session-identity.ts";
 import { readOptionalBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
 import type { SemanticUsageLedgerIdentity } from "../cost/session-ledger-port.ts";
 import { isMissingFileError } from "../util/atomic-file.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import {
+	hasOnlyKeys,
+	isCanonicalIsoTimestamp,
+	isEpochMillis,
+	isNonNegativeFinite,
+	isNonNegativeSafeInteger,
+	isPlainRecord,
+	isSha256Hex,
+} from "../util/value-guards.ts";
 
 export const MAX_CIRCUITS = 256;
 export const MAX_STATE_BYTES = 256 * 1024;
-export const KEY_PATTERN = /^[a-f0-9]{64}$/;
-export const TOKEN_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const TOKEN_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
 export interface PendingAck {
 	identity: SemanticUsageLedgerIdentity;
@@ -54,17 +61,7 @@ export interface SpendState {
 
 export function isUtcDay(value: unknown): value is string {
 	if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-	const time = Date.parse(`${value}T00:00:00.000Z`);
-	return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
-}
-
-export function isObservationTime(value: unknown): value is number {
-	return (
-		typeof value === "number" &&
-		Number.isSafeInteger(value) &&
-		value >= 0 &&
-		Number.isFinite(new Date(value).getTime())
-	);
+	return isCanonicalIsoTimestamp(`${value}T00:00:00.000Z`);
 }
 
 export function recoveryIdentity(value: unknown): SemanticUsageLedgerIdentity | undefined {
@@ -91,16 +88,36 @@ export function recoveryIdentity(value: unknown): SemanticUsageLedgerIdentity | 
 	};
 }
 
+/** Validate even repeated tokens, keeping the first identity in durable order. */
+export function parsePendingCancels(value: unknown, error: string, limit = Number.POSITIVE_INFINITY): PendingCancel[] {
+	if (!Array.isArray(value) || value.length > limit) throw new Error(error);
+	const entries: PendingCancel[] = [];
+	const seen = new Set<string>();
+	for (const item of value) {
+		if (
+			!isPlainRecord(item) ||
+			!hasOnlyKeys(item, ["token", "identity"]) ||
+			typeof item.token !== "string" ||
+			!TOKEN_PATTERN.test(item.token)
+		)
+			throw new Error(error);
+		const identity = recoveryIdentity(item.identity);
+		if (!identity) throw new Error(error);
+		if (seen.has(item.token)) continue;
+		seen.add(item.token);
+		entries.push({ token: item.token, identity });
+	}
+	return entries;
+}
+
 function pendingAckOf(value: unknown): PendingAck | undefined {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, ["identity", "costUsd", "observedAtMs", "ackStarted"]))
 		return undefined;
 	const identity = recoveryIdentity(value.identity);
 	if (
 		!identity ||
-		typeof value.costUsd !== "number" ||
-		!Number.isFinite(value.costUsd) ||
-		value.costUsd < 0 ||
-		!isObservationTime(value.observedAtMs) ||
+		!isNonNegativeFinite(value.costUsd) ||
+		!isEpochMillis(value.observedAtMs) ||
 		typeof value.ackStarted !== "boolean"
 	)
 		return undefined;
@@ -164,48 +181,22 @@ export function readContinuousChatSpendState(file: string, getToday: () => strin
 		expectedKeys !== undefined &&
 		hasOnlyKeys(value, expectedKeys) &&
 		(v === undefined ? value.circuits === undefined : isPlainRecord(value.circuits)) &&
-		(v === undefined ||
-			v === 1 ||
-			(typeof value.archivedMeasuredUsd === "number" &&
-				Number.isFinite(value.archivedMeasuredUsd) &&
-				value.archivedMeasuredUsd >= 0));
-	if (
-		!validSchema ||
-		!isUtcDay(value.day) ||
-		typeof value.usd !== "number" ||
-		!Number.isFinite(value.usd) ||
-		value.usd < 0
-	)
+		(v === undefined || v === 1 || isNonNegativeFinite(value.archivedMeasuredUsd));
+	if (!validSchema || !isUtcDay(value.day) || !isNonNegativeFinite(value.usd))
 		throw new Error("Continuous-chat spend state is invalid.");
 	const failState = (): never => {
 		throw new Error("Continuous-chat accounting state is invalid.");
 	};
 	const circuits: Record<string, Circuit> = {};
-	const pendingCancels: PendingCancel[] = [];
-	const seenCancelTokens = new Set<string>();
-	if (value.pendingCancels !== undefined) {
-		if (!Array.isArray(value.pendingCancels)) failState();
-		for (const entry of value.pendingCancels as unknown[]) {
-			const cancelToken =
-				isPlainRecord(entry) &&
-				hasOnlyKeys(entry, ["token", "identity"]) &&
-				typeof entry.token === "string" &&
-				TOKEN_PATTERN.test(entry.token)
-					? entry.token
-					: undefined;
-			const cancelIdentity = cancelToken && isPlainRecord(entry) ? recoveryIdentity(entry.identity) : undefined;
-			if (!cancelToken || !cancelIdentity) throw new Error("Continuous-chat accounting state is invalid.");
-			if (!seenCancelTokens.has(cancelToken)) {
-				seenCancelTokens.add(cancelToken);
-				pendingCancels.push({ token: cancelToken, identity: cancelIdentity });
-			}
-		}
-	}
+	const pendingCancels =
+		value.pendingCancels === undefined
+			? []
+			: parsePendingCancels(value.pendingCancels, "Continuous-chat accounting state is invalid.");
 	const entries = Object.entries(value.circuits ?? {});
 	if (entries.length > MAX_CIRCUITS) throw new Error("Continuous-chat accounting state exceeds its bound.");
 	for (const [key, item] of entries) {
 		if (
-			!KEY_PATTERN.test(key) ||
+			!isSha256Hex(key) ||
 			!isPlainRecord(item) ||
 			typeof item.token !== "string" ||
 			!TOKEN_PATTERN.test(item.token)
@@ -224,9 +215,7 @@ export function readContinuousChatSpendState(file: string, getToday: () => strin
 		if (
 			item.status === "held" &&
 			hasOnlyKeys(item, ["status", "token", "until", "pendingAck", "pendingCancel"]) &&
-			typeof item.until === "number" &&
-			Number.isSafeInteger(item.until) &&
-			item.until >= 0
+			isNonNegativeSafeInteger(item.until)
 		) {
 			circuits[key] = {
 				status: "held",

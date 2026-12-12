@@ -1,14 +1,13 @@
 /** Model-facing session context: compaction-aware selection of retained entries, the context messages and their delivered metadata, and the branch views built from them. */
 import { ACTIVE_TASK_SOURCE_MAX_CHARS, clampText } from "../compaction/extraction.ts";
 import { projectCurrentActiveTask } from "../compaction/verification.ts";
-import { stampSessionMessageEntryId } from "../message-revision.ts";
+import { markCheckpointHistory, stampSessionMessageEntryId, withMessageSource } from "../message-revision.ts";
 import { createBranchSummaryMessage, createCompactionSummaryMessage, createCustomMessage } from "../messages.ts";
 import { type OwnerInputId, ownerInputIdOf, stampOwnerInput } from "../owner-input-stamp.ts";
 import { classifyTransientRecord } from "../transient-records.ts";
 import {
 	parseTurnOriginRecord,
 	stampTurnOrigin,
-	type TurnOriginRecord,
 	turnOriginStampOf,
 	UNREADABLE_TURN_ORIGIN,
 } from "../turn-origin-stamp.ts";
@@ -62,7 +61,9 @@ export function cloneSessionContext(context: SessionContext): SessionContext {
 	return {
 		messages: context.messages.map((message) => {
 			const entry = sessionContextMessageEntries.get(message);
-			return entry ? retainSynthesizedSessionContextMessage({ ...message }, entry) : message;
+			return entry
+				? retainSynthesizedSessionContextMessage(withMessageSource(message, { ...message }), entry)
+				: message;
 		}),
 		thinkingLevel: context.thinkingLevel,
 		model: context.model ? { ...context.model } : null,
@@ -571,24 +572,6 @@ function sessionCompactionMessage(entry: CompactionEntry, summary: string): Agen
 	);
 }
 
-/** The typed worker-message identity a persisted user message carries, to be written before it on its entry. */
-export function deliveredWorkerControl(message: AgentMessage): { workerControl?: ReturnType<typeof workerControlOf> } {
-	const record = message.role === "user" ? workerControlOf(message) : undefined;
-	return record === undefined ? {} : { workerControl: record };
-}
-
-/** The owner input a persisted user message delivers, as its entry names it; nothing for any other message. */
-export function deliveredOwnerInput(message: AgentMessage): { ownerInputId?: string } {
-	const id = message.role === "user" ? ownerInputIdOf(message) : undefined;
-	return id === undefined ? {} : { ownerInputId: id };
-}
-
-/** The origin stamp a persisted user message carries, to be written on its entry. */
-export function deliveredTurnOrigin(message: AgentMessage): { turnOrigin?: TurnOriginRecord } {
-	const record = message.role === "user" ? turnOriginStampOf(message) : undefined;
-	return record === undefined ? {} : { turnOrigin: record };
-}
-
 /**
  * The messages {@link buildSessionContext} rebuilds for a branch path (root to leaf), in order, each with its source
  * entry. The one owner of what a rebuilt context holds: anything that reports on the active context reads this.
@@ -599,9 +582,12 @@ export function sessionContextItems(
 	sessionId?: string,
 ): SessionContextItem[] {
 	const items: SessionContextItem[] = [];
-	const appendMessage = (entry: SessionEntry) => {
+	const appendMessage = (entry: SessionEntry, checkpoint?: AgentMessage) => {
 		const message = sessionContextMessage(entry);
-		if (message) items.push({ entry, message });
+		if (!message) return;
+		if (checkpoint && (message.role === "toolResult" || message.role === "custom"))
+			markCheckpointHistory(checkpoint, message);
+		items.push({ entry, message });
 	};
 
 	const resolvedPreservedIds =
@@ -623,13 +609,10 @@ export function sessionContextItems(
 			: compaction.summary;
 
 		if (originalUserEntry) appendMessage(originalUserEntry);
-		items.push({
-			entry: compaction,
-			message: sessionCompactionMessage(compaction, providerSummary),
-		});
-
-		for (const entry of selection.carried) appendMessage(entry);
-		for (const entry of selection.retained) appendMessage(entry);
+		const checkpoint = sessionCompactionMessage(compaction, providerSummary);
+		items.push({ entry: compaction, message: checkpoint });
+		for (const entry of selection.carried) appendMessage(entry, checkpoint);
+		for (const entry of selection.retained) appendMessage(entry, checkpoint);
 
 		// Emit messages after compaction, up to the section's end
 		for (let i = compactionIdx + 1; i < selection.end; i++) {

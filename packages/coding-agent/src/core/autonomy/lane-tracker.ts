@@ -14,19 +14,24 @@ import {
 	type OrchestrationThinkingLevel,
 	type WorkerModelRouteSource,
 } from "../orchestration/contracts.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 
 export type LaneType = "research" | "worker" | "learning" | "managed-worker";
 
-export type LaneTerminalStatus =
-	| "succeeded"
-	| "partial"
-	| "blocked"
-	| "failed"
-	| "canceled"
-	| "timeout"
-	| "budget_exhausted";
+const ACTIVE_LANE_STATUSES = ["queued", "running"] as const;
+const TERMINAL_STATUSES = [
+	"succeeded",
+	"partial",
+	"blocked",
+	"failed",
+	"canceled",
+	"timeout",
+	"budget_exhausted",
+] as const;
 
-export type LaneStatus = "queued" | "running" | LaneTerminalStatus;
+type ActiveLaneStatus = (typeof ACTIVE_LANE_STATUSES)[number];
+export type LaneTerminalStatus = (typeof TERMINAL_STATUSES)[number];
+export type LaneStatus = ActiveLaneStatus | LaneTerminalStatus;
 
 export interface LaneRecord {
 	laneId: string;
@@ -94,20 +99,14 @@ export interface LaneRecord {
 }
 
 const LANE_TYPES: readonly string[] = ["research", "worker", "learning", "managed-worker"];
-const TERMINAL_STATUSES: readonly string[] = [
-	"succeeded",
-	"partial",
-	"blocked",
-	"failed",
-	"canceled",
-	"timeout",
-	"budget_exhausted",
-];
-const LANE_STATUSES: readonly string[] = ["queued", "running", ...TERMINAL_STATUSES];
 const ORCHESTRATION_THINKING_LEVEL_SET: ReadonlySet<string> = new Set(ORCHESTRATION_THINKING_LEVELS);
 
+export function isActiveLaneStatus(value: unknown): value is ActiveLaneStatus {
+	return (ACTIVE_LANE_STATUSES as readonly unknown[]).includes(value);
+}
+
 export function isLaneTerminalStatus(value: unknown): value is LaneTerminalStatus {
-	return typeof value === "string" && TERMINAL_STATUSES.includes(value);
+	return (TERMINAL_STATUSES as readonly unknown[]).includes(value);
 }
 
 function isOptionalString(value: unknown): boolean {
@@ -115,44 +114,44 @@ function isOptionalString(value: unknown): boolean {
 }
 
 export function isLaneRecord(value: unknown): value is LaneRecord {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const record = value as Record<string, unknown>;
-	if (typeof record.laneId !== "string" || record.laneId.length === 0) return false;
-	if (typeof record.type !== "string" || !LANE_TYPES.includes(record.type)) return false;
-	if (typeof record.status !== "string" || !LANE_STATUSES.includes(record.status)) return false;
-	if (!isOptionalString(record.label)) return false;
-	if (!isOptionalString(record.profileId)) return false;
-	if (!isOptionalString(record.modelRef)) return false;
+	if (!isRecordObject(value)) return false;
+	if (typeof value.laneId !== "string" || value.laneId.length === 0) return false;
+	if (typeof value.type !== "string" || !LANE_TYPES.includes(value.type)) return false;
+	const status = value.status;
+	if (!isActiveLaneStatus(status) && !isLaneTerminalStatus(status)) return false;
+	if (!isOptionalString(value.label)) return false;
+	if (!isOptionalString(value.profileId)) return false;
+	if (!isOptionalString(value.modelRef)) return false;
 	if (
-		record.thinkingLevel !== undefined &&
-		(typeof record.thinkingLevel !== "string" || !ORCHESTRATION_THINKING_LEVEL_SET.has(record.thinkingLevel))
+		value.thinkingLevel !== undefined &&
+		(typeof value.thinkingLevel !== "string" || !ORCHESTRATION_THINKING_LEVEL_SET.has(value.thinkingLevel))
 	) {
 		return false;
 	}
-	if (!isOptionalString(record.reasonCode)) return false;
-	if (!isOptionalString(record.reasonDetail)) return false;
-	if (!isOptionalString(record.queuedAt)) return false;
-	if (!isOptionalString(record.firstStartedAt) || !isOptionalString(record.startedAt)) return false;
-	if (!isOptionalString(record.completedAt)) return false;
-	if (record.costUsd !== undefined && (typeof record.costUsd !== "number" || !Number.isFinite(record.costUsd))) {
+	if (!isOptionalString(value.reasonCode)) return false;
+	if (!isOptionalString(value.reasonDetail)) return false;
+	if (!isOptionalString(value.queuedAt)) return false;
+	if (!isOptionalString(value.firstStartedAt) || !isOptionalString(value.startedAt)) return false;
+	if (!isOptionalString(value.completedAt)) return false;
+	if (value.costUsd !== undefined && (typeof value.costUsd !== "number" || !Number.isFinite(value.costUsd))) {
 		return false;
 	}
-	if (!isOptionalString(record.goalId)) return false;
-	if (!isOptionalString(record.evidenceEntryId)) return false;
-	if (!isOptionalString(record.worktreeLaneKey)) return false;
+	if (!isOptionalString(value.goalId)) return false;
+	if (!isOptionalString(value.evidenceEntryId)) return false;
+	if (!isOptionalString(value.worktreeLaneKey)) return false;
 	if (
-		record.agentStatus !== undefined &&
-		!AGENT_BINDING_STATUSES.some((candidate) => candidate === record.agentStatus)
+		value.agentStatus !== undefined &&
+		!AGENT_BINDING_STATUSES.some((candidate) => candidate === value.agentStatus)
 	) {
 		return false;
 	}
-	if (!isOptionalString(record.agentId)) return false;
-	if (record.attemptId !== undefined && (typeof record.attemptId !== "string" || record.attemptId.length === 0)) {
+	if (!isOptionalString(value.agentId)) return false;
+	if (value.attemptId !== undefined && (typeof value.attemptId !== "string" || value.attemptId.length === 0)) {
 		return false;
 	}
-	if (!isOptionalString(record.waitReason)) return false;
-	if (!isOptionalString(record.outcomeText)) return false;
-	if (record.ownerDirect !== undefined && record.ownerDirect !== true) return false;
+	if (!isOptionalString(value.waitReason)) return false;
+	if (!isOptionalString(value.outcomeText)) return false;
+	if (value.ownerDirect !== undefined && value.ownerDirect !== true) return false;
 	return true;
 }
 
@@ -197,77 +196,20 @@ export class LaneTracker {
 		}
 	}
 
-	/**
-	 * The tracker's one mint point: every new record is built and registered here, so the label is
-	 * bounded once and no entry point can persist a record shaped differently from the others.
-	 */
-	private _mint(args: {
-		laneId: string;
-		type: LaneType;
-		status: LaneStatus;
-		startedAt?: string;
-		label?: string;
-		goalId?: string;
-		worktreeLaneKey?: string;
-	}): LaneRecord {
-		const record: LaneRecord = { laneId: args.laneId, type: args.type, status: args.status };
-		if (args.status === "queued") record.queuedAt = this._now();
-		if (args.startedAt !== undefined) record.startedAt = args.startedAt;
+	start(args: { type: LaneType; label?: string; goalId?: string; worktreeLaneKey?: string }): LaneRecord {
+		const record: LaneRecord = {
+			laneId: `${args.type}-${this._nextLaneNumber++}`,
+			type: args.type,
+			status: "running",
+			startedAt: this._now(),
+		};
 		const label = args.label === undefined ? undefined : deriveWorkerTaskLabel(args.label, "");
 		if (label) record.label = label;
 		if (args.goalId !== undefined) record.goalId = args.goalId;
 		if (args.worktreeLaneKey !== undefined) record.worktreeLaneKey = args.worktreeLaneKey;
 		this._lanes.set(record.laneId, record);
 		this._onChange?.();
-		return { ...record };
-	}
-
-	enqueue(args: { type: LaneType; label?: string; goalId?: string; worktreeLaneKey?: string }): LaneRecord {
-		return this._mint({ ...args, laneId: `${args.type}-${this._nextLaneNumber++}`, status: "queued" });
-	}
-
-	/** Restore an exact durable projection without minting a replacement logical id or timestamp. */
-	restore(record: LaneRecord): LaneRecord {
-		const restored = { ...record };
-		this._lanes.set(restored.laneId, restored);
-		const suffix = /-(\d+)$/.exec(restored.laneId)?.[1];
-		if (suffix) this.ensureCounterAtLeast(Number(suffix) + 1);
-		this._evictOldTerminal();
-		this._onChange?.();
-		return { ...restored };
-	}
-
-	/** Start or restart a caller-named lane. The supplied id is its durable logical identity. */
-	startNamed(args: {
-		laneId: string;
-		type: LaneType;
-		label?: string;
-		goalId?: string;
-		worktreeLaneKey?: string;
-	}): LaneRecord {
-		if (!args.laneId) throw new TypeError("A named lane requires a non-empty laneId.");
-		const record = this._mint({ ...args, status: "running", startedAt: this._now() });
-		const suffix = /-(\d+)$/.exec(record.laneId)?.[1];
-		if (suffix) this.ensureCounterAtLeast(Number(suffix) + 1);
-		return record;
-	}
-
-	markRunning(laneId: string): LaneRecord | undefined {
-		const record = this._lanes.get(laneId);
-		if (record?.status !== "queued") return undefined;
-		const next = { ...record, status: "running" as const, startedAt: this._now() };
-		this._lanes.set(laneId, next);
-		this._onChange?.();
-		return { ...next };
-	}
-
-	start(args: { type: LaneType; label?: string; goalId?: string; worktreeLaneKey?: string }): LaneRecord {
-		return this._mint({
-			...args,
-			laneId: `${args.type}-${this._nextLaneNumber++}`,
-			status: "running",
-			startedAt: this._now(),
-		});
+		return cloneLaneRecordForStorage(record);
 	}
 
 	complete(
@@ -287,35 +229,10 @@ export class LaneTracker {
 		this._lanes.set(laneId, next);
 		this._evictOldTerminal();
 		this._onChange?.();
-		return { ...next };
-	}
-
-	getActiveCount(type?: LaneType): number {
-		let count = 0;
-		for (const record of this._lanes.values()) {
-			if (isLaneTerminalStatus(record.status)) continue;
-			if (type !== undefined && record.type !== type) continue;
-			count++;
-		}
-		return count;
-	}
-
-	getRunningCount(type?: LaneType): number {
-		let count = 0;
-		for (const record of this._lanes.values()) {
-			if (record.status !== "running") continue;
-			if (type !== undefined && record.type !== type) continue;
-			count++;
-		}
-		return count;
+		return cloneLaneRecordForStorage(next);
 	}
 
 	getRecords(): LaneRecord[] {
-		return [...this._lanes.values()].map((record) => ({ ...record }));
-	}
-
-	getRecord(laneId: string): LaneRecord | undefined {
-		const record = this._lanes.get(laneId);
-		return record ? { ...record } : undefined;
+		return Array.from(this._lanes.values(), cloneLaneRecordForStorage);
 	}
 }

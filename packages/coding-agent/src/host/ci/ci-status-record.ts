@@ -6,9 +6,9 @@ import type { CiAttemptTerminalEvent, CiCurrentObservation } from "../../core/ev
 import { boundedRedactedDiagnosticText } from "../../core/security/secret-text.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../../core/util/atomic-file.ts";
 import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
-import type { CiProvider } from "./ci-provider.ts";
+import { isPositiveSafeInteger, isRecordObject } from "../../kernel/utils/value-guards.ts";
+import { CI_COMMIT_SHA, CI_WORKFLOW, type CiProvider } from "./ci-provider.ts";
 
-export const CI_WORKFLOW = "ci.yml";
 export interface CiGitPaths {
 	readonly root: string;
 	readonly gitDir: string;
@@ -94,7 +94,20 @@ export function resolveCiGitPathsAsync(cwd: string, signal: AbortSignal): Promis
 }
 
 /** How long a pushed revision may wait for its workflow run before it is recorded as `no_run`. */
-export const CI_REGISTRATION_GRACE_MS = 5 * 60_000;
+const CI_REGISTRATION_GRACE_MS = 5 * 60_000;
+
+/** A revision without a run after the grace period has no CI outcome. */
+export function missingCiRun(sha: string, branch: string, since: number, now: number): CiStatusRecord | undefined {
+	if (!Number.isFinite(since) || now - since <= CI_REGISTRATION_GRACE_MS) return undefined;
+	return {
+		sha,
+		branch,
+		workflow: CI_WORKFLOW,
+		state: "no_run",
+		error: `no ${CI_WORKFLOW} run appeared for this revision`,
+		completedAt: new Date(now).toISOString(),
+	};
+}
 
 /** `undefined` when the record names no watcher process. */
 export function ciWatcherAlive(record: CiStatusRecord): boolean | undefined {
@@ -112,7 +125,7 @@ export function readCiStatusView(paths: CiGitPaths, now = Date.now()): CiStatusV
 	try {
 		const head = readCiHead(paths);
 		if (!head.branch) return undefined;
-		const record = readCiStatusFile(ciStatusPath(paths.statusDir, head.branch));
+		const record = readCiStatus(head.branch, paths);
 		const watcherAlive = record?.state === "pending" ? ciWatcherAlive(record) : undefined;
 		return ciStatusViewFromRecord(record, head.branch, now, watcherAlive);
 	} catch {
@@ -124,8 +137,8 @@ export function statusDirectory(root = process.cwd()): string {
 	return resolveCiGitPaths(root).statusDir;
 }
 
-export function statusFile(branch: string, root = process.cwd()): string {
-	return ciStatusPath(resolveCiGitPaths(root).statusDir, branch);
+export function statusFile(branch: string, root: string | CiGitPaths = process.cwd()): string {
+	return ciStatusPath(typeof root === "string" ? statusDirectory(root) : root.statusDir, branch);
 }
 
 export function ciStatusPath(directory: string, branch: string): string {
@@ -137,15 +150,7 @@ export function readCiStatusFile(path: string): CiStatusRecord | undefined {
 	if (!existsSync(path)) return undefined;
 	try {
 		const record: unknown = JSON.parse(readBoundedTextFileSync(path, 64 * 1024, "CI record"));
-		if (
-			!record ||
-			typeof record !== "object" ||
-			Array.isArray(record) ||
-			!("state" in record) ||
-			typeof record.state !== "string"
-		)
-			throw new Error("Invalid CI status record.");
-		const fields = record as Record<string, unknown>;
+		if (!isRecordObject(record) || typeof record.state !== "string") throw new Error("Invalid CI status record.");
 		for (const key of [
 			"state",
 			"sha",
@@ -159,32 +164,27 @@ export function readCiStatusFile(path: string): CiStatusRecord | undefined {
 			"pushedBy",
 			"reconciledBy",
 		]) {
-			if (fields[key] !== undefined && (typeof fields[key] !== "string" || (fields[key] as string).length > 4096))
+			if (record[key] !== undefined && (typeof record[key] !== "string" || record[key].length > 4096))
 				throw new Error("Invalid CI status text.");
 		}
 		for (const key of ["runId", "runAttempt", "runNumber", "pid"]) {
-			if (
-				fields[key] !== undefined &&
-				(typeof fields[key] !== "number" || !Number.isSafeInteger(fields[key]) || (fields[key] as number) < 1)
-			)
+			if (record[key] !== undefined && !isPositiveSafeInteger(record[key]))
 				throw new Error("Invalid CI status identity.");
 		}
 		if (
-			fields.failedJobs !== undefined &&
-			(!Array.isArray(fields.failedJobs) ||
-				fields.failedJobs.length > 100 ||
-				fields.failedJobs.some((job) => typeof job !== "string" || job.length > 512))
+			record.failedJobs !== undefined &&
+			(!Array.isArray(record.failedJobs) ||
+				record.failedJobs.length > 100 ||
+				record.failedJobs.some((job) => typeof job !== "string" || job.length > 512))
 		)
 			throw new Error("Invalid CI job summary.");
-		return (CI_STATUS_STATES as readonly string[]).includes(fields.state as string)
-			? (record as CiStatusRecord)
-			: ({ ...record, state: "unknown" } as CiStatusRecord);
+		return { ...record, state: CI_STATUS_STATES.find((state) => state === record.state) ?? "unknown" };
 	} catch {
 		return { state: "unreadable" };
 	}
 }
 
-export function readCiStatus(branch: string, root = process.cwd()): CiStatusRecord | undefined {
+export function readCiStatus(branch: string, root: string | CiGitPaths = process.cwd()): CiStatusRecord | undefined {
 	return readCiStatusFile(statusFile(branch, root));
 }
 
@@ -218,18 +218,25 @@ export function readCiStatusRecords(directory: string): CiStatusRecord[] {
 
 /**
  * `expectedSha` makes the write a compare-and-set: a reconciliation never replaces a record
- * another writer moved to a different revision after it was read.
+ * another writer moved to a different revision after it was read. A detached watcher
+ * can only attach its PID to the pending push that launched it.
  */
 export function writeCiStatus(
 	paths: CiGitPaths,
 	branch: string,
-	requested: CiStatusRecord,
+	update: CiStatusRecord | { state: "attach"; sha: string; pid: number },
 	expectedSha?: string,
 ): void {
-	const path = ciStatusPath(paths.statusDir, branch);
+	const path = statusFile(branch, paths);
 	withFileLockSync(path, () => {
 		const current = readCiStatusFile(path);
-		if (expectedSha !== undefined && current?.sha !== expectedSha) return;
+		const expected = update.state === "attach" ? update.sha : expectedSha;
+		if (expected !== undefined && current?.sha !== expected) return;
+		let requested = update;
+		if (requested.state === "attach") {
+			if (current?.state !== "pending" || current.pid !== undefined) return;
+			requested = { ...current, pid: requested.pid };
+		}
 		if (current?.sha && requested.sha && current.sha !== requested.sha) {
 			try {
 				execFileSync("git", ["merge-base", "--is-ancestor", requested.sha, current.sha], {
@@ -263,6 +270,10 @@ export function commitObligation(
 	return { kind: "red", status, failedJobs: status.failedJobs ?? [] };
 }
 
+export function ciDiagnostic(error: unknown, fallback = "unavailable"): string {
+	return boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error)) ?? fallback;
+}
+
 /** The display record for one terminal attempt, rebuilt from that attempt only (no prior fields). */
 export async function completedCiStatus(
 	provider: CiProvider,
@@ -278,7 +289,7 @@ export async function completedCiStatus(
 			failedJobs = await provider.failedJobs(event.identity, signal);
 		} catch (failure) {
 			signal.throwIfAborted();
-			error = `CI outcome retained; job detail unavailable: ${boundedRedactedDiagnosticText(failure instanceof Error ? failure.message : String(failure)) ?? "unavailable"}`;
+			error = `CI outcome retained; job detail unavailable: ${ciDiagnostic(failure)}`;
 		}
 	}
 	return {
@@ -312,7 +323,7 @@ export function describeStatus(status: CiStatusRecord | undefined): string {
 
 export function readCiHead(paths: CiGitPaths): { sha?: string; branch?: string; refDirectory: string } {
 	const head = readBoundedTextFileSync(join(paths.gitDir, "HEAD"), 8192, "CI HEAD").trim();
-	if (/^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(head)) return { sha: head, refDirectory: paths.gitDir };
+	if (CI_COMMIT_SHA.test(head)) return { sha: head, refDirectory: paths.gitDir };
 	if (!head.startsWith("ref: refs/heads/")) return { refDirectory: paths.gitDir };
 	const ref = head.slice(5);
 	if (ref.includes("..") || ref.includes("\\") || ref.includes("\0")) throw new Error("Invalid CI HEAD reference.");
@@ -329,7 +340,7 @@ export function readCiHead(paths: CiGitPaths): { sha?: string; branch?: string; 
 		}
 	}
 	return {
-		...(/^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(sha ?? "") ? { sha } : {}),
+		...(CI_COMMIT_SHA.test(sha ?? "") ? { sha } : {}),
 		branch: ref.slice("refs/heads/".length),
 		refDirectory: existsSync(dirname(refPath)) ? dirname(refPath) : paths.commonDir,
 	};

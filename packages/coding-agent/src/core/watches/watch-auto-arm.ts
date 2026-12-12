@@ -27,8 +27,10 @@
  * when its task reaches its terminal, from the task's output; a worker's lane hands no call off, and reads each call when
  * its body ends, from its own result.
  */
+
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { englishText } from "../language/interface-text.ts";
 import { lexShellCommand } from "../objective-execution/git-shell-lexer.ts";
 import { toolCallPushesGitAtCwd } from "../objective-execution/local-commit-delivery.ts";
@@ -73,7 +75,7 @@ const PUSHED_REF =
 	/^ ?([ +*]) +(\[new (?:branch|tag|reference)\]|[0-9a-f]{4,40}\.{2,3}([0-9a-f]{4,40})) +(\S+) -> (\S+)/gmu;
 const RUN_URL = /https:\/\/[A-Za-z0-9.-]+\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d{1,19})/gu;
 /** A revision a push names that may be handed to `git rev-parse`: a ref name or an abbreviated sha, never an option. */
-const REVISION = /^[A-Za-z0-9_][A-Za-z0-9_./+-]{0,254}$/u;
+const REVISION = /^(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_./+-]{0,254}$/u;
 /** A repository `gh -R` names: owner/name, optionally behind a host. */
 const REPO_ARGUMENT = /^(?:[A-Za-z0-9.-]+\/)?([A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100})$/u;
 /** `gh workflow run` options that take a value, besides the ones read here (`--ref`, `--repo`). */
@@ -267,7 +269,7 @@ function dispatchedWorkflow(tokens: readonly string[]): DispatchedWorkflow | und
 	if (workflow === undefined || workflow.length === 0) return undefined;
 	return {
 		workflow,
-		...(ref !== undefined && REVISION.test(ref) && !ref.includes("..") ? { ref } : {}),
+		...(ref !== undefined && REVISION.test(ref) ? { ref } : {}),
 		...(repo === undefined ? {} : { repo }),
 	};
 }
@@ -319,7 +321,7 @@ export function pushedRefs(output: string): PushedRef[] {
 			continue;
 		}
 		const revision = newSha ?? source.split(":")[0] ?? "";
-		if (REVISION.test(revision) && !revision.includes("..")) refs.push({ kind: "commit", revision, destination });
+		if (REVISION.test(revision)) refs.push({ kind: "commit", revision, destination });
 	}
 	return refs;
 }
@@ -385,13 +387,13 @@ async function ciRunsFor(
 	} catch (error) {
 		return {
 			verdict: "unknown",
-			why: `whether its workflow runs for the push could not be read: ${errorText(error)}`,
+			why: `whether its workflow runs for the push could not be read: ${causeHeadline(error)}`,
 		};
 	}
 }
 
 function shortHash(text: string): string {
-	return createHash("sha256").update(text).digest("hex").slice(0, 12);
+	return sha256Hex(text).slice(0, 12);
 }
 
 function watchIdOf(source: GithubWatchSource, armer: AutoArmContext["armer"]): string {
@@ -412,10 +414,6 @@ function subjectOf(source: GithubWatchSource): string {
 
 const ON_FIRE =
 	"Read the result. On a failure, inspect the failed job and repair its cause; once it succeeded, continue the work that waited on it. When the deadline passes first, find out why it has not finished.";
-
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
 
 function dispatchText(dispatch: DispatchedWorkflow): string {
 	return `workflow ${dispatch.workflow}${dispatch.ref === undefined ? "" : ` on ${dispatch.ref}`}${dispatch.repo === undefined ? "" : ` of ${dispatch.repo}`}`;
@@ -554,7 +552,7 @@ export class WatchAutoArm {
 			} catch (error) {
 				// The owner's stop ended the call's work: what it armed before ends with it, and nothing of it is told.
 				if (error instanceof OwnerStopArmingRefusal) return { armed: [], missed: [], stopped: true };
-				missed.push(`${subjectOf(source)}: ${errorText(error)}`);
+				missed.push(`${subjectOf(source)}: ${causeHeadline(error)}`);
 			}
 		}
 		return { armed, missed };
@@ -597,7 +595,14 @@ export class WatchAutoArm {
 		const port = this.deps.port();
 		const reader = port?.github();
 		if (!port || this.closed(port)) return;
-		const last = attempt + 1 >= DISPATCH_LISTING_DELAYS_MS.length;
+		const retryOrReport = (detail: unknown): void => {
+			if (attempt + 1 < DISPATCH_LISTING_DELAYS_MS.length) this.followDispatch(call, dispatch, attempt + 1);
+			else
+				this.tell(call, {
+					informational: [],
+					action: this.missedLines([`the run of ${dispatchText(dispatch)}: ${causeHeadline(detail)}`]),
+				});
+		};
 		let runs: readonly GithubCreatedRun[];
 		try {
 			if (!reader) throw new Error(NO_READER);
@@ -613,13 +618,7 @@ export class WatchAutoArm {
 			);
 		} catch (error) {
 			if (this.closed(port)) return;
-			if (!last) this.followDispatch(call, dispatch, attempt + 1);
-			else
-				this.tell(call, {
-					informational: [],
-					action: this.missedLines([`the run of ${dispatchText(dispatch)}: ${errorText(error)}`]),
-				});
-			return;
+			return retryOrReport(error);
 		}
 		this.enqueue(call, async () => {
 			const { context } = call;
@@ -628,17 +627,7 @@ export class WatchAutoArm {
 				.sort((a, b) => a.createdAt - b.createdAt || a.runId - b.runId)
 				.map((entry): GithubWatchSource => ({ type: "github_run", repo: entry.repo, runId: entry.runId }))
 				.find((source) => !port.armedOn(source, context.armer));
-			if (!run) {
-				if (!last) this.followDispatch(call, dispatch, attempt + 1);
-				else
-					this.tell(call, {
-						informational: [],
-						action: this.missedLines([
-							`the run of ${dispatchText(dispatch)}: GitHub listed none created since your ${call.toolName} call began`,
-						]),
-					});
-				return;
-			}
+			if (!run) return retryOrReport(`GitHub listed none created since your ${call.toolName} call began`);
 			const { armed, missed, stopped } = await this.armPlanned(
 				[{ source: run, deadlineMs: DISPATCHED_RUN_DEADLINE_MS }],
 				call,
@@ -692,7 +681,7 @@ export class WatchAutoArm {
 							leave(source, "it was published before your call began");
 						else add(source, RELEASE_DEADLINE_MS);
 					} catch (error) {
-						leave(source, `whether it existed before your call could not be read: ${errorText(error)}`);
+						leave(source, `whether it existed before your call could not be read: ${causeHeadline(error)}`);
 					}
 					continue;
 				}
@@ -724,7 +713,10 @@ export class WatchAutoArm {
 				);
 			} catch (error) {
 				for (const source of runs)
-					leave(source, `whether GitHub created it after your call began could not be read: ${errorText(error)}`);
+					leave(
+						source,
+						`whether GitHub created it after your call began could not be read: ${causeHeadline(error)}`,
+					);
 				continue;
 			}
 			for (const source of runs)

@@ -1,9 +1,13 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { parseDocument } from "htmlparser2";
 import { describe, expect, it, vi } from "vitest";
+import { exportFromFile, exportSessionToHtml } from "../src/core/export-html/index.ts";
+import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const exportDir = join(here, "..", "src", "core", "export-html");
@@ -219,6 +223,40 @@ function extractBetween(source: string, startMarker: string, endMarker: string):
 	if (end === -1) throw new Error(`Missing end marker: ${endMarker}`);
 	return source.slice(start, end);
 }
+
+it("exports the same saved entries but invokes custom renderers only for the live session", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-export-html-"));
+	try {
+		const sm = SessionManager.create(dir, ownerSessionStorageRoots(dir));
+		const file = sm.getSessionFile()!;
+		await expect(exportFromFile(file)).rejects.toThrow(`File not found: ${file}`);
+		await expect(exportSessionToHtml(sm)).rejects.toThrow("Nothing to export yet");
+		sm.appendMessage({
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "custom",
+			isError: false,
+			timestamp: 1,
+			content: [],
+		});
+		sm.flushBufferedEntries();
+		const toolRenderer = { renderCall: vi.fn(), renderResult: vi.fn(() => ({ collapsed: "custom result" })) };
+		const opts = { agentDir: dir, themeName: "dark", toolRenderer };
+		const read = (path: string) => {
+			const html = readFileSync(path, "utf8");
+			const encoded = html.match(/<script id="session-data"[^>]*>([^<]+)<\/script>/)![1];
+			return JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+		};
+		const saved = read(await exportFromFile(file, { ...opts, outputPath: join(dir, "saved.html") }));
+		expect(toolRenderer.renderResult).not.toHaveBeenCalled();
+		expect(saved).not.toHaveProperty("renderedTools");
+		const live = read(await exportSessionToHtml(sm, undefined, { ...opts, outputPath: join(dir, "live.html") }));
+		expect(toolRenderer.renderResult).toHaveBeenCalledOnce();
+		expect(live).toEqual({ ...saved, renderedTools: { call: { resultHtmlCollapsed: "custom result" } } });
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 describe("Export HTML accessible image modal (L9) and re-entrant copyToClipboard (L10)", () => {
 	it("places #image-modal outside #app and wraps rendered images in preview buttons", () => {

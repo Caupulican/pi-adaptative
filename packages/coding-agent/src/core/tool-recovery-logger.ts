@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import type { ToolArgumentValidationTelemetryEvent } from "@caupulican/pi-ai";
 import type { ToolFailurePhase } from "@caupulican/pi-ai/tool-repair-registry";
+import type { SessionManager } from "../kernel/session/session-manager.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../kernel/timer-port.ts";
 import { readToolFailureTelemetry } from "../kernel/tool-failure-memory.ts";
 import { isWorkerSession } from "./session-role.ts";
@@ -11,6 +13,13 @@ import {
 	type ToolRecoveryLogWorkerRecord,
 } from "./tool-recovery-log-records.ts";
 import type { ToolArgumentValidationLogRecord, ToolExecutionFailureLogRecord } from "./tool-recovery-records.ts";
+
+import {
+	consumeToolArgumentValidationRecord,
+	isRecordSequence,
+	recoverToolValidationStats,
+	type ToolArgumentValidationStats,
+} from "./tool-recovery-stats.ts";
 
 export interface ToolRecoveryLoggerStats {
 	enabled: boolean;
@@ -27,7 +36,7 @@ export interface ToolRecoveryLoggerStats {
 
 export interface ToolRecoveryLoggerOptions {
 	enabled: boolean;
-	sessionId: string;
+	session: Pick<SessionManager, "getEntries" | "getSessionId">;
 	eventLogPath: string;
 	failureCorpusPath: string;
 	/**
@@ -73,7 +82,7 @@ function createDefaultWorkerSpecifier(): string | URL {
 
 export class ToolRecoveryLogger {
 	private readonly enabled: boolean;
-	private readonly sessionId: string;
+	private readonly session: ToolRecoveryLoggerOptions["session"];
 	private readonly eventLogPath: string;
 	private readonly failureCorpusPath: string;
 	private readonly readOnly: boolean;
@@ -90,7 +99,8 @@ export class ToolRecoveryLogger {
 	private inFlightBatchId: number | undefined;
 	private inFlightWorker: Worker | undefined;
 	private batchId = 0;
-	private recordSequence = 0;
+	// A session can be revisited before its worker flushes or with logging in read-only mode.
+	private readonly validation = new Map<string, ReturnType<typeof recoverToolValidationStats>>();
 	private dropped = 0;
 	private failures = 0;
 	private workerStarts = 0;
@@ -104,7 +114,7 @@ export class ToolRecoveryLogger {
 
 	constructor(options: ToolRecoveryLoggerOptions) {
 		this.enabled = options.enabled;
-		this.sessionId = options.sessionId;
+		this.session = options.session;
 		this.eventLogPath = options.eventLogPath;
 		this.failureCorpusPath = options.failureCorpusPath;
 		this.readOnly = options.readOnly ?? isWorkerSession();
@@ -116,16 +126,38 @@ export class ToolRecoveryLogger {
 		this.timers = options.timers ?? SYSTEM_TIMER_PORT;
 	}
 
+	private validationSummary() {
+		const sessionId = this.session.getSessionId();
+		let summary = this.validation.get(sessionId);
+		if (!summary) {
+			summary = recoverToolValidationStats(this.eventLogPath, sessionId, this.session.getEntries());
+			this.validation.set(sessionId, summary);
+		}
+		return summary;
+	}
+
+	validationStats(): ToolArgumentValidationStats {
+		return structuredClone(this.validationSummary().stats);
+	}
+
 	recordToolArgumentValidation(
 		event: ToolArgumentValidationTelemetryEvent,
 	): ToolArgumentValidationLogRecord | undefined {
 		if (!this.enabled || event.outcome === "clean") return undefined;
+		const summary = this.validationSummary();
+		const sequence = summary.lastRecordSequence + 1;
+		if (!isRecordSequence(sequence)) {
+			this.dropped++;
+			return undefined;
+		}
 		const record = createToolArgumentValidationLogRecord({
 			event,
-			recordId: `${this.sessionId}:${this.recordSequence++}`,
-			sessionId: this.sessionId,
+			sessionId: summary.sessionId,
+			recordId: `${summary.sessionId}:${sequence}`,
 			ts: this.now().toISOString(),
 		});
+		consumeToolArgumentValidationRecord(summary.stats, record);
+		summary.lastRecordSequence = sequence;
 		this.enqueue({ eventLogPath: this.eventLogPath, failureCorpusPath: this.failureCorpusPath, record });
 		return record;
 	}
@@ -142,8 +174,9 @@ export class ToolRecoveryLogger {
 		const record = createToolExecutionFailureLogRecord({
 			...args,
 			...failure,
-			recordId: `${this.sessionId}:${this.recordSequence++}`,
-			sessionId: this.sessionId,
+			// Execution failures are independent of the validation sequence and never need a stats read.
+			sessionId: this.session.getSessionId(),
+			recordId: randomUUID(),
 			ts: this.now().toISOString(),
 		});
 		this.executionFailures++;

@@ -16,7 +16,11 @@ import {
 import { verifierBrief } from "../src/core/delegation/verifier-brief.ts";
 import { verifierSameModelWarning, WorkerProfileResolver } from "../src/core/delegation/worker-profile-resolver.ts";
 import { WorkerRecoveryCoordinator } from "../src/core/delegation/worker-recovery-coordinator.ts";
+import { ExpertAdmissionPolicy } from "../src/core/expert-routing/admission.ts";
+import { EXPERT_ROUTING_SCHEMA_VERSION, type ExpertBinding } from "../src/core/expert-routing/contracts.ts";
+import { TeamIndependenceValidator } from "../src/core/expert-routing/independence.ts";
 import { PeerReviewJournal, type PeerReviewReceipt } from "../src/core/expert-routing/peer-review-journal.ts";
+import { buildWorkerCapabilityRequest } from "../src/core/expert-routing/request-builder.ts";
 import {
 	MAX_ORCHESTRATION_COLLECTION_LENGTH,
 	MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH,
@@ -78,6 +82,48 @@ describe("Host-tracked two-model iterative review loop", () => {
 		expect(sameOnly.mode).toBe("isolated_same_model");
 		expect("warning" in sameOnly && sameOnly.warning).toContain("No second distinct model");
 		expect(selectReviewerSubagentModel(lead, []).mode).toBe("unavailable");
+	});
+
+	it("applies distinct model identity across provider changes, including prior attempts and verifier fallback", () => {
+		const lead = { provider: "first", id: "shared" };
+		const mirror = { provider: "second", id: "shared" };
+		const independent = { provider: "second", id: "different" };
+		expect(selectReviewerSubagentModel(lead, [mirror, independent], "second/shared")).toMatchObject({
+			mode: "distinct_subagent",
+			modelRef: "second/different",
+		});
+		expect(selectReviewerSubagentModel(lead, [mirror]).mode).toBe("isolated_same_model");
+		const binding: ExpertBinding = {
+			schema_version: EXPERT_ROUTING_SCHEMA_VERSION,
+			selection_id: "chosen",
+			request_id: "request",
+			expert_id: "expert",
+			provider: lead.provider,
+			model_id: lead.id,
+			thinking_level: "low",
+			selection_trace_id: "trace",
+		};
+		const alias = { ...binding, provider: mirror.provider };
+		const priorBindings = [binding];
+		expect(TeamIndependenceValidator.validate([binding, alias], "distinct_model").valid).toBe(false);
+		expect(TeamIndependenceValidator.validate([alias], "distinct_model", { priorBindings }).valid).toBe(false);
+		expect(TeamIndependenceValidator.validate([alias], "distinct_provider", { priorBindings }).valid).toBe(true);
+		expect(TeamIndependenceValidator.validate([alias], "distinct_family", { priorBindings }).valid).toBe(false);
+		const policy = new ExpertAdmissionPolicy();
+		const check = (priorId: string, id: string) =>
+			policy.evaluate(
+				buildWorkerCapabilityRequest({
+					workClass: "verify",
+					priorAttempts: [{ attemptId: "a", status: "completed", provider: lead.provider, modelId: priorId }],
+				}),
+				{
+					descriptor: { ...alias, model_id: id, role: "verifier", runtime_kind: "local" },
+					state: { authenticated: true, quotaExhausted: false, providerHealthy: true },
+				},
+			).reasonCodes;
+		expect(check(lead.id, mirror.id)).toEqual(expect.arrayContaining(["model_excluded", "independence_violation"]));
+		expect(check("second/shared", "shared")).not.toContain("model_excluded");
+		expect(check("second/shared", "second/shared")).toContain("independence_violation");
 	});
 
 	it("scopes follow-up review rounds to newly modified files and forces reconsideration after 3 failed rounds", () => {
@@ -178,6 +224,10 @@ describe("Host-tracked two-model iterative review loop", () => {
 		expect(finalizedPass.reconsiderApproach).toBe(false);
 
 		const prompt = buildPeerReviewSystemPrompt("{}", summary);
+		for (const text of [prompt, brief]) {
+			expect(text).toContain("failing order, broken invariant and a passing control");
+			expect(text).toContain("from supplied evidence or name the missing proof");
+		}
 		expect(prompt).toContain("Focus subsequent reviews on newly modified code");
 		expect(prompt).not.toContain("src/changed.ts");
 		expect(prompt).toContain("APPROACH RECONSIDERATION REQUIRED");
@@ -253,6 +303,7 @@ describe("Host-tracked two-model iterative review loop", () => {
 			MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH,
 		);
 		expect(fallbackBrief).toContain("Verify fallback brief");
+		expect(fallbackBrief).toContain("a passing control");
 		expect(fallbackBrief).toContain("Completed with criteria");
 		expect(fallbackBrief).not.toContain(longPaths[0]!.slice(0, 80));
 
@@ -872,6 +923,47 @@ describe("Host-tracked two-model iterative review loop", () => {
 		);
 		expect(nestedDispatch.instructions).toContain("Subject 1 of 37.");
 		expect(nestedDispatch.instructions).toContain("Subject 37 of 37.");
+		// Missing the producing attempt must neither drop a subject nor substitute its older attempt.
+		const original = nestedTasks["worker-1"]!;
+		const producer = original.attemptIds[0]!;
+		const old = baseDispatchAttempt("old-attempt", "worker-1");
+		const replay = (attempts: typeof nestedAttempts) =>
+			buildPlanDispatch(
+				{
+					plans: { "pl-1": nestedPlan },
+					tasks: {
+						...nestedTasks,
+						"worker-1": {
+							...original,
+							attemptIds: [old.attemptId, producer],
+							outcome: {
+								...original.outcome!,
+								attempts: [
+									{
+										attemptId: producer,
+										modelRef: "fixture",
+										thinking: "default",
+										rung: 1,
+										laneStatus: "completed",
+										startedAt: old.createdAt,
+									},
+								],
+							},
+						},
+					},
+					attempts: { ...attempts, [old.attemptId]: old },
+					agents: {},
+				},
+				nestedPlan,
+				nestedRecord,
+				nestedVerifyNode,
+				new Set(["check"]),
+				{ reportOf: () => undefined, conflictingFindings: [], openFindings: [] },
+			).verification;
+		expect(replay(nestedAttempts)?.subjectAttemptId).toBe(producer);
+		const retainedAttempts = { ...nestedAttempts };
+		delete retainedAttempts[producer];
+		expect(replay(retainedAttempts)).toBeUndefined();
 
 		// Medium 3 (multi-byte criterion <= 1000 chars testing F3 byte budget): 400 BMP chars (1,200 UTF-8 bytes < 1000 chars)
 		// combined with tightVerifyNode.brief triggers checkVerifyDispatchBudget F3 refusal ("exceeds 16384 UTF-8 bytes"), not criterionChars.
@@ -1304,6 +1396,9 @@ describe("Host-tracked two-model iterative review loop", () => {
 			getResourceLoader: () => ({}) as never,
 			getModelRegistry: () =>
 				({
+					find: (provider: string, id: string) =>
+						[leadModel, flashModel, codexModel].find((model) => model.provider === provider && model.id === id),
+					hasConfiguredAuth: () => true,
 					getAvailable: () => [leadModel, flashModel, codexModel],
 					isModelInProviderScope: () => true,
 				}) as never,
@@ -1363,6 +1458,39 @@ describe("Host-tracked two-model iterative review loop", () => {
 				},
 			},
 		};
+		const fallbackBinding = { ...fixedContract.modelBinding, modelId: flashModel.id };
+		const routed = {
+			...orderedContract,
+			botSoul: "parent bot",
+			profile: {
+				...orderedContract.profile,
+				modelPolicy: {
+					mode: "ordered-fallback" as const,
+					candidates: [fixedContract.modelBinding, fallbackBinding],
+				},
+			},
+		};
+		const skipped = new Set([`${leadModel.provider}/${leadModel.id}`]);
+		const resumed = resolver.resolveContract(routed, skipped);
+		expect(resumed).toMatchObject({
+			ok: true,
+			resolved: {
+				modelBinding: fallbackBinding,
+				profile: { modelPolicy: routed.profile.modelPolicy },
+				botSoul: "parent bot",
+			},
+		});
+		const pinned = resolver.bindPreset(routed, fallbackBinding);
+		expect(pinned).toMatchObject({
+			ok: true,
+			resolved: { profile: { modelPolicy: { mode: "fixed", candidates: [fallbackBinding] } } },
+		});
+		if (pinned.ok) expect(pinned.resolved.botSoul).toBeUndefined();
+		expect(resolver.resolveContract(fixedContract, skipped, () => "model_account_refused")).toEqual({
+			ok: false,
+			reason: "orchestration_model_unavailable:model_account_refused",
+		});
+
 		const chosenPreset = resolver.resolvePlanVerifierPreset(orderedContract, undefined);
 		expect(chosenPreset.ok).toBe(true);
 		if (chosenPreset.ok) {
@@ -1560,6 +1688,7 @@ describe("Host-tracked two-model iterative review loop", () => {
 			plan: true,
 			configDir: ".pi",
 		});
+		expect(directorPrompt).toContain("Work directly by default");
 		expect(directorPrompt).toContain("two-model review loop");
 		expect(directorPrompt).toContain("reconsider the approach after 3 failed rounds");
 	});

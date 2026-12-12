@@ -13,22 +13,12 @@ export const AUTONOMY_COMMANDS = {
 		goalLoopRounds: (rounds: number) => `Goal loop rounds: ${rounds}`,
 		autoLearn: (enabled: boolean, model: string, applyHighConfidence: boolean) =>
 			`Auto Learn: ${enabled ? "enabled" : "disabled"}; model=${model}; applyHighConfidence=${applyHighConfidence}`,
-		longSession: (messages: number, percent: number, cooldown: number) =>
-			`Long-session trigger: ${messages} messages or ${percent}% context; cooldown=${cooldown}m`,
-		reflectionRoot: (enabled: boolean, cooldown: number) =>
-			`Reflection cue: ${enabled ? "enabled" : "disabled"}; root-only durable cue for the next ordinary turn; cooldown=${cooldown}m`,
-		reflectionTool: (enabled: boolean, toolCalls: number, cooldown: number) =>
-			`Reflection cue: ${enabled ? "enabled" : "disabled"}; tool trigger=${toolCalls}; next ordinary turn; cooldown=${cooldown}m`,
-		runningLearners: (running: number, maximum: number) => `Running learners: ${running}/${maximum}`,
-		otherProjectLearners: (count: number) => `Learners of other projects: ${count}`,
-		historyRetention: "History retention: 7 days for internal Auto Learn prompts/logs/sessions",
 		learningAuthority: (authority: string) => `Learning authority: ${authority}`,
 		authorityFull:
 			"read-only learners return proposals; this session applies eligible memory, skill and autoLearn tuning entries and records extension, source and ineligible entries as findings",
 		authorityGated: "proposal-gated outside configured high-confidence memory policy",
 		executionAuthority: "Execution authority: /edge list (independent of learning preset)",
 		auditDir: (dir: string) => `Audit/log dir: ${dir}`,
-		artifactFolder: (dir: string) => `Artifact folder: ${dir}`,
 		presets:
 			"Use /autonomy off|safe|balanced|full to switch presets. Advanced overrides remain in /settings → Auto Learn Advanced.",
 		modeSet: (mode: string, standing: boolean) =>
@@ -141,7 +131,7 @@ export const AUTONOMY_COMMANDS = {
 		title: "Verification",
 		none: "Verification — no open findings.",
 		open: (count: number) =>
-			`Verification — ${count} open finding${count === 1 ? "" : "s"}; each holds the work until it is answered with evidence or waived`,
+			`Verification — ${count} open finding${count === 1 ? "" : "s"}. Review the evidence for each finding. A waiver records your decision without proving the check passed.`,
 		finding: (id: string, source: string, reason: string) => `${id}  [${source}]\n    ${reason}`,
 		unknownAction: (action: string, usage: string) => `Unknown /verification action "${action}". ${usage}`,
 		nameOne: (usage: string) => `Name an open finding id or "all". ${usage}`,
@@ -154,15 +144,17 @@ export const AUTONOMY_COMMANDS = {
 	verify: {
 		where: (cwd: string) => ` (in ${cwd})`,
 		commandMissing: "(command not recorded)",
+		overflow: (id: string) =>
+			`Pi lost some failed check IDs when the history filled up. Reruns and /verify dismiss all leave this warning open. To acknowledge the missing IDs, use /verify dismiss ${id} [note]. This records no passing result.`,
 		setupFailure: " · empty-test setup failure",
 		idLine: (id: string) => `\n   id ${id}`,
 		none: "No verification obligations are active.",
 		active: (count: number) =>
-			`${count} verification obligation${count > 1 ? "s" : ""} active — rerun the same check, or /verify dismiss <id|all> [note]`,
+			`${count} verification obligation${count > 1 ? "s" : ""} active. For checks with known IDs, rerun the check or use /verify dismiss <id|all> [note].`,
 		unknown: (id: string) => `No active obligation ${id}.`,
 		nothingDismissed: "Nothing was dismissed.",
 		dismissed: (count: number) =>
-			`Dismissed ${count} verification obligation${count > 1 ? "s" : ""} by operator authority; goal completion no longer waits on ${count > 1 ? "them" : "it"}.`,
+			`Submitted a dismissal for ${count} verification obligation${count > 1 ? "s" : ""}. Use /verify to see what remains active.`,
 	},
 	quiz: {
 		usage: "/quiz asks a few questions about the newest finished result",

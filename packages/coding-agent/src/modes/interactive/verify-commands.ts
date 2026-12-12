@@ -7,7 +7,7 @@
  * passing test.
  */
 import { interfaceText } from "../../core/language/interface-text.ts";
-import type { VerificationObligationView } from "../../kernel/verification-obligations.ts";
+import { VERIFICATION_OVERFLOW_ID, type VerificationObligationView } from "../../kernel/verification-obligations.ts";
 
 export interface VerifyHost {
 	getVerificationObligations(): VerificationObligationView[];
@@ -22,6 +22,7 @@ export const VERIFY_USAGE = "/verify [list] · /verify show <id> · /verify dism
 
 function describe(obligation: VerificationObligationView, index: number): string {
 	const words = interfaceText().autonomyCommands.verify;
+	if (obligation.id === VERIFICATION_OVERFLOW_ID) return `${index + 1}. ${words.overflow(obligation.id)}`;
 	const where = obligation.cwd ? words.where(obligation.cwd) : "";
 	const what = obligation.command ? `${obligation.command}${where}` : words.commandMissing;
 	const setup = obligation.setupRepairGroup ? words.setupFailure : "";
@@ -58,17 +59,18 @@ export async function handleVerifyCommand(host: VerifyHost, text: string): Promi
 			host.showError(VERIFY_USAGE);
 			return;
 		}
-		const ids = target === "all" ? obligations.map((obligation) => obligation.id) : [target];
-		const note = rest.slice(1).join(" ").trim() || undefined;
-		if (ids.length === 0 || (target !== "all" && !obligations.some((obligation) => obligation.id === target))) {
-			host.showError(
-				target === "all"
-					? interfaceText().autonomyCommands.verify.none
-					: interfaceText().autonomyCommands.verify.unknown(target),
-			);
+		const words = interfaceText().autonomyCommands.verify;
+		const ids = obligations.map((obligation) => obligation.id);
+		const targets = ids.filter((id) => (target === "all" ? id !== VERIFICATION_OVERFLOW_ID : id === target));
+		if (target === "all" && targets.length < ids.length) {
+			host.showText(words.overflow(VERIFICATION_OVERFLOW_ID));
+			if (targets.length === 0) return;
+		} else if (targets.length === 0) {
+			host.showError(target === "all" ? words.none : words.unknown(target));
 			return;
 		}
-		const dismissed = await host.dismissVerificationObligations(ids, note);
+		const note = rest.slice(1).join(" ").trim() || undefined;
+		const dismissed = await host.dismissVerificationObligations(targets, note);
 		if (dismissed.length === 0) {
 			host.showError(interfaceText().autonomyCommands.verify.nothingDismissed);
 			return;

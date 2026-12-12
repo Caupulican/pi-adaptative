@@ -7,10 +7,8 @@ import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
 import { orchestrationEventStoreDir, ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
-import {
-	type BackgroundToolTaskRecord,
-	loadBackgroundToolTaskRecordsNewestFirst,
-} from "../../../../src/core/background-tool-task-controller.ts";
+import type { BackgroundToolTaskRecord } from "../../../../src/core/background-tool-task-controller.ts";
+import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
 import { ExhaustedProviderRegistry } from "../../../../src/core/billing-failover-controller.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { readWorkerMailboxRecord, workerMailboxPath } from "../../../../src/core/delegation/worker-mailbox-record.ts";
@@ -27,6 +25,7 @@ import { providerAdmissionDir } from "../../../../src/core/provider-admission/le
 import { SERIAL_CALL_HINT_PREFIX } from "../../../../src/core/serial-call-hint.ts";
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import type { WaitEndReport } from "../../../../src/core/util/wait.ts";
+import { VerificationObligationTracker } from "../../../../src/kernel/verification-obligations.ts";
 import type { ScriptedRequest } from "../scripted-provider.ts";
 import { calls, createBarrier, fail, text } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
@@ -1478,6 +1477,9 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	} as const;
 	// The exact trusted obligation identity before the checkpoint: every later check compares against these ids.
 	const obligationsBefore = session.getVerificationObligations();
+	const expectedOrder = new VerificationObligationTracker(session.messages).createSnapshotDetails()
+		?.piVerificationObligations.order;
+	expect(expectedOrder?.starts.map(([taskId]) => taskId)).toContain(backgroundVerifyTaskId);
 	expect(
 		obligationsBefore.map((obligation) => obligation.command),
 		"the failed run is the one open verification obligation",
@@ -1520,6 +1522,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		version: 1,
 		activeIds: obligationsBefore.map((obligation) => obligation.id),
 		descriptions: trustedDescriptions,
+		order: expectedOrder,
 	});
 	// Production rewrites the Active Task to the session's own task, so the applied summary is compared with the persisted entry.
 	expect(checkpoint.summary, "the checkpoint summary keeps its open problem").toContain("## Open Problems");
@@ -1606,9 +1609,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 				// checkpoint, and the reopened root's own view reports those same ids and no others.
 				const trustedIds = obligationsBefore.map((obligation) => obligation.id);
 				const refusal = latestBatchResults(request).find((result) => result.toolName === "goal");
-				if (!trustedIds.every((id) => refusal?.text.includes(id))) {
-					throw new Error(`the refusal does not name ${JSON.stringify(trustedIds)}: ${refusal?.text ?? ""}`);
-				}
+				expect(refusal?.text).toContain(`/verify (${trustedIds.join(", ")})`);
 				const reopenedIds = session.getVerificationObligations().map((obligation) => obligation.id);
 				if (JSON.stringify(reopenedIds) !== JSON.stringify(trustedIds)) {
 					throw new Error(
@@ -1786,7 +1787,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			e0: expect.stringContaining("src/limits.ts"),
 			s1: "This change helps achieve: MAX_RETRIES equals 5.",
 			e1: expect.stringContaining(`${currentEvidence?.id}: [verified]`),
-			s2: 'The behavior "MAX_RETRIES equals 5" is exercised by passing checks',
+			s2: 'The evidence shows "MAX_RETRIES equals 5" in the actual workflow, including the combined outcome and relevant ordering when components interact.',
 			e2: expect.stringContaining(`${currentEvidence?.id}: [verified]`),
 		});
 	}
@@ -2034,6 +2035,68 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	expect(eRecord?.piVerification?.status, "the canonical record carries the passing verification receipt").toBe(
 		"passed",
 	);
+	{
+		// Reverse the main root's race. A failure started first must not reopen the check after a newer pass.
+		const releaseFailure = createBarrier();
+		const failureHandedOff = createBarrier();
+		let olderTaskId: string | undefined;
+		world.shell.enqueue(
+			{
+				name: "e-older-failure",
+				command: VITEST_COMMAND,
+				output: vitestFailed,
+				exitCode: 1,
+				gate: releaseFailure.promise,
+			},
+			{ name: "e-newer-pass", command: VITEST_COMMAND, output: vitestPassed, exitCode: 0 },
+		);
+		world.provider.enqueue(
+			"root",
+			calls("e-start-older", [
+				{ id: "e-older", name: "bash", arguments: { command: VITEST_COMMAND, background: true } },
+			]),
+			dynamicCalls("e-run-newer", (request) => {
+				olderTaskId = backgroundTaskIdOf(request);
+				return [{ id: "e-newer", name: "bash", arguments: { command: VITEST_COMMAND } }];
+			}),
+			text("e-newer-reported", "The foreground run finished."),
+			{
+				...text("e-older-reported", "The earlier background run failed."),
+				check: (request) => {
+					if (!olderTaskId || !handoffFor(request, olderTaskId)) throw new Error("missing older failure handoff");
+					failureHandedOff.release();
+				},
+			},
+		);
+		await withDeadline(
+			trace,
+			"E newer foreground pass",
+			eSession.prompt("Run the check in the background, then again in the foreground."),
+		);
+		expect(lastToolResultDetails(eSession, "bash")).toMatchObject({
+			piVerification: { id: eFailIds[0], status: "passed" },
+		});
+		releaseFailure.release();
+		await withDeadline(trace, "E older failure handed off", failureHandedOff.promise, 120_000);
+		await withDeadline(trace, "E older failure settled", eSession.waitForForegroundIdle(), 120_000);
+		expect(eSession.getVerificationObligations()).toEqual([]);
+		expect(eSession.messages.findLast((message) => message.role === "assistant")?.stopReason).toBe("stop");
+
+		const file = eAux.sessionManager.getSessionFile();
+		if (!file) throw new Error("missing auxiliary transcript");
+		const replay = world.openSessionManager(file).buildSessionContext().messages;
+		expect(replay).toContainEqual(
+			expect.objectContaining({
+				role: "custom",
+				details: expect.objectContaining({
+					piVerificationEvents: [
+						expect.objectContaining({ id: eFailIds[0], status: "failed", originTaskId: olderTaskId }),
+					],
+				}),
+			}),
+		);
+		expect(new VerificationObligationTracker(replay).getActiveIds()).toEqual([]);
+	}
 	{
 		// E11 runs on an auxiliary root with no goal, so it proves the large-output artifact, the native status pointer and the chunked
 		// read on that root alone, with no live goal competing for it. The main root's default goal continuation stays enabled and independent.

@@ -6,14 +6,16 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { SystemOneReviewer } from "../packages/coding-agent/src/core/review/typesafe-reviewer.ts";
 import { SystemOneJevAdapter } from "../packages/coding-agent/src/core/system-one/adapter.ts";
 import { createSystemOneConfig } from "../packages/coding-agent/src/core/system-one/config.ts";
 import { SystemOneController } from "../packages/coding-agent/src/core/system-one/controller.ts";
 import { ExecutionStore } from "../packages/coding-agent/src/core/system-one/execution-state.ts";
 
-export const repositoryRoot = resolve(import.meta.dirname, "..");
+import { repoRoot as repositoryRoot } from "./lib/cli-flags.mjs";
+
+export { repositoryRoot };
 /** The System One model live scripts evaluate with. */
 export const SYSTEM_ONE_LIVE_MODEL = "jev-1.13.0";
 

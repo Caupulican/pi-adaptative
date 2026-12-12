@@ -291,22 +291,6 @@ export function priceExecutor(input: {
 }
 
 /**
- * What moving work onto a model costs in cache: the destination has none of it cached, so every token
- * it must read (the prefix, or the smaller brief it is given instead) is paid at its cold price. Zero for
- * a price-free model; undefined when its prices are unknown.
- */
-export function switchCostUsd(
-	destination: { cost?: { input?: number; cacheWrite?: number } },
-	prefixTokens: number,
-	briefTokens?: number,
-): number | undefined {
-	const input = destination.cost?.input;
-	if (input === undefined) return undefined;
-	const write = destination.cost?.cacheWrite ?? 0;
-	return usd(Math.max(0, briefTokens ?? prefixTokens), write > 0 ? write : input);
-}
-
-/**
  * Root and worker lanes price compaction using the catalog prices and learned after/output ratios.
  * Both ratios apply to compactable tokens. The retained messages are added to the fixed request floor.
  */

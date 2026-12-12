@@ -1,3 +1,4 @@
+import { isRecordObject } from "../util/value-guards.ts";
 import type { Finding } from "./contracts.ts";
 
 /** Provider-neutral finding shape after model-output validation and before evidence projection. */
@@ -8,8 +9,8 @@ export interface EvidenceFindingDraft {
 
 /** Normalizes one untrusted model finding without retaining its source object. */
 export function normalizeEvidenceFinding(value: unknown, maxSummaryChars?: number): EvidenceFindingDraft | undefined {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-	const summaryValue = (value as { summary?: unknown }).summary;
+	if (!isRecordObject(value)) return undefined;
+	const summaryValue = value.summary;
 	if (typeof summaryValue !== "string") return undefined;
 	const trimmedSummary = summaryValue.trim();
 	if (trimmedSummary.length === 0) return undefined;
@@ -17,7 +18,7 @@ export function normalizeEvidenceFinding(value: unknown, maxSummaryChars?: numbe
 		maxSummaryChars !== undefined && trimmedSummary.length > maxSummaryChars
 			? trimmedSummary.slice(0, maxSummaryChars)
 			: trimmedSummary;
-	const confidenceValue = (value as { confidence?: unknown }).confidence;
+	const confidenceValue = value.confidence;
 	const confidence =
 		typeof confidenceValue === "number" && Number.isFinite(confidenceValue)
 			? Math.min(Math.max(confidenceValue, 0), 1)

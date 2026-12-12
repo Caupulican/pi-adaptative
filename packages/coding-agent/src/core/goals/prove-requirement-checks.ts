@@ -8,7 +8,7 @@
  * withdraws earlier coverage. Worker checks use this same admission and persistence path.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
 import type { ClarificationDecisionEngine } from "../system-one/clarification.ts";
 import {
@@ -133,7 +133,7 @@ export async function proveRequirementChecks(input: {
 
 /** The evidence id a check's result is recorded under, from what identifies that run. */
 function checkEvidenceId(material: Record<string, string>): string {
-	return `ev-${createHash("sha256").update(JSON.stringify(material)).digest("hex").slice(0, 16)}`;
+	return `ev-${sha256Json(material).slice(0, 16)}`;
 }
 
 /** The one-line record of what a check observed: its reason, then the redacted tail of its output. */
@@ -232,28 +232,25 @@ export interface GoalProofWriter {
 	isCheckCoverageEstablished?(requirement: GoalRequirement): boolean;
 }
 
-/**
- * Record the host's own check of one requirement, run for one worker attempt, on the goal: the same verified `check` evidence
- * a completion proof writes, and the requirement satisfied by it. It writes exactly once per attempt and requirement, because
- * the entry's id names both. Returns whether the goal changed.
- */
-export async function recordHostRequirementCheckProof(
-	writer: GoalProofWriter,
-	input: {
-		attemptId: string;
-		goalId: string;
-		requirementId: string;
-		definition: string;
-		result: RequirementCheckResult;
-		expectedLatestCheck?: { readonly evidenceId: string | undefined };
-		isCurrentAttempt?: () => boolean;
-		now?: () => string;
-	},
-): Promise<boolean> {
-	const state = writer.getGoalState();
-	const requirement = state?.requirements.find((entry) => entry.id === input.requirementId);
+export interface HostRequirementCheckProof {
+	attemptId: string;
+	goalId: string;
+	requirementId: string;
+	definition: string;
+	result: RequirementCheckResult;
+	expectedLatestCheck?: { readonly evidenceId: string | undefined };
+	isCurrentAttempt?: () => boolean;
+	now?: () => string;
+}
+
+/** Check the same admission after measurement and again at the durable write boundary. */
+export function currentHostCheckRequirement(
+	state: GoalState,
+	input: HostRequirementCheckProof,
+): GoalRequirement | undefined {
+	const requirement = state.requirements.find((entry) => entry.id === input.requirementId);
 	if (
-		state?.goalId !== input.goalId ||
+		state.goalId !== input.goalId ||
 		!requirement ||
 		requirementKey(requirement) !== input.definition ||
 		!requirement.check ||
@@ -261,7 +258,23 @@ export async function recordHostRequirementCheckProof(
 		(input.expectedLatestCheck !== undefined &&
 			currentRequirementCheckEvidence(state, requirement)?.id !== input.expectedLatestCheck.evidenceId)
 	)
-		return false;
+		return undefined;
+	return requirement;
+}
+
+/**
+ * Record the host's own check of one requirement, run for one worker attempt, on the goal: the same verified `check` evidence
+ * a completion proof writes, and the requirement satisfied by it. It writes exactly once per attempt and requirement, because
+ * the entry's id names both. Returns whether the goal changed.
+ */
+export async function recordHostRequirementCheckProof(
+	writer: GoalProofWriter,
+	input: HostRequirementCheckProof,
+): Promise<boolean> {
+	const state = writer.getGoalState();
+	if (!state) return false;
+	const requirement = currentHostCheckRequirement(state, input);
+	if (!requirement) return false;
 	const evidenceId = checkEvidenceId({ check: requirement.id, attempt: input.attemptId });
 	try {
 		if (state.evidence.some((entry) => entry.id === evidenceId) || writer.hasRecordedEvidence?.(state, evidenceId))

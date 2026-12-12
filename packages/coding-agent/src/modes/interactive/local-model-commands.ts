@@ -11,7 +11,7 @@
  * wrappers unchanged.
  */
 
-import { existsSync, rmSync, statSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { totalmem } from "node:os";
 import { join } from "node:path";
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai";
@@ -30,23 +30,22 @@ import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { resolveCliModel } from "../../core/model-resolver.ts";
 import { evaluateSurfaceFitness } from "../../core/model-router/fitness-gate.ts";
-import { DEFAULT_MODEL_SUGGESTIONS } from "../../core/models/default-model-suggestions.ts";
+import { DEFAULT_MODEL_SUGGESTIONS, type ModelSuggestion } from "../../core/models/default-model-suggestions.ts";
 import type { FitnessRole } from "../../core/models/fitness-role.ts";
 import { FitnessStore } from "../../core/models/fitness-store.ts";
 import { toolExecutionFailure } from "../../core/models/fitness-tool-gate.ts";
-import { PrismLlamaCppRuntime, type PrismModelDescriptor } from "../../core/models/llamacpp-runtime.ts";
+import type { PrismModelDescriptor } from "../../core/models/llamacpp-runtime.ts";
 import {
 	HF_TRANSFORMERS_PROVIDER,
+	type LocalProviderId,
+	OLLAMA_PROVIDER,
 	PRISM_LLAMACPP_PROVIDER,
 	registerPrismLlamaCppModel,
 	registerTransformersModel,
 	unregisterLocalModel,
-	unregisterPrismLlamaCppModel,
-	unregisterTransformersModel,
 } from "../../core/models/local-registration.ts";
-import type { OllamaRuntime, TransformersRuntime } from "../../core/models/local-runtime.ts";
 import { matchesInstalledLocalModel, normalizeModelSource } from "../../core/models/model-ref.ts";
-import { NeedleRuntime } from "../../core/models/needle-runtime.ts";
+import { NEEDLE_SMOKE_TOOLS, NeedleRuntime } from "../../core/models/needle-runtime.ts";
 import { installOllamaModel } from "../../core/models/ollama-model-installation.ts";
 import {
 	derivePrismLlamaCppNumCtx,
@@ -54,7 +53,9 @@ import {
 	isPiManagedPrismLlamaCppModel,
 	PRISM_LLAMACPP_DESCRIPTORS,
 	PRISM_LLAMACPP_SERVE_PORT,
+	prismModelFiles,
 } from "../../core/models/prism-llamacpp-lifecycle.ts";
+import { tryFileSizeBytes } from "../../core/models/runtime-process.ts";
 import { isProbeAllFailed } from "../../core/research/model-fitness.ts";
 import type {
 	ContextCurationSettings,
@@ -156,59 +157,19 @@ export interface RunFitnessHost {
 
 /** Full seam for the `/models` server/selector flows. */
 export interface LocalModelHost {
-	readonly localRuntime: OllamaRuntime;
 	readonly session: AgentSession;
 	readonly modelRegistry: ModelRegistry;
 	readonly settingsManager: LocalModelCommandsSettingsSource;
 	readonly ui: TUI;
 	readonly chatContainer: Container;
-	getTransformersRuntime(modelId: string, baseUrl?: string): TransformersRuntime;
-	/**
-	 * Seam for the pi-managed prism llama.cpp runtime (Bonsai-27B and future curated prism-ml
-	 * models). Production (interactive-mode.ts's `localModelHost()`) always supplies this, wired
-	 * through `AgentSession.getPrismLlamaCppRuntime()` -> `LocalRuntimeController`'s cached instance
-	 * — the SAME instance the readiness gate uses, mirroring `getTransformersRuntime` above (cached
-	 * for the session's lifetime, so `stop()`/`removePrismLlamaCppModel` reattach to the SAME
-	 * instance that holds the running child process instead of each tracking an untracked one).
-	 * Optional only so tests can inject a fake without needing the full session stack; the fallback
-	 * below (a fresh, uncached instance) is a test convenience, never the production path.
-	 */
-	getPrismLlamaCppRuntime?(): PrismLlamaCppRuntime;
-	/**
-	 * Seam for the pi-managed needle runtime (see needle-runtime.ts) — optional so tests can inject a
-	 * fake, falling back to a fresh instance otherwise. Unlike `getPrismLlamaCppRuntime` above, needle
-	 * has no session-caching need: every invocation is a one-shot `runCommand` call with no persistent
-	 * child process to reattach to (needle-runtime.ts's `dispose()` is a documented no-op), so a fresh
-	 * instance per call is functionally identical to a cached one — `runtimeDir()`/`modelsDir()`/
-	 * `checkpointPath()` are pure path derivations from `agentDir`, not in-memory state.
-	 */
-	getNeedleRuntime?(): NeedleRuntime;
 	showStatus(message: string): void;
 	showError(message: string): void;
 	showSelector(create: SelectorFactory): void;
 }
 
-function getPrismLlamaCppRuntime(host: LocalModelHost): PrismLlamaCppRuntime {
-	return host.getPrismLlamaCppRuntime?.() ?? new PrismLlamaCppRuntime({ agentDir: getAgentDir() });
+function getNeedleRuntime(): NeedleRuntime {
+	return new NeedleRuntime({ agentDir: getAgentDir() });
 }
-
-function getNeedleRuntime(host: LocalModelHost): NeedleRuntime {
-	return host.getNeedleRuntime?.() ?? new NeedleRuntime({ agentDir: getAgentDir() });
-}
-
-/**
- * Mirrors needle-runtime.ts's own (module-private, not exported) NEEDLE_SMOKE_TOOLS — the default
- * tool set for `/models needle <query>` when no tools-json is supplied, so an ad-hoc probe has the
- * same sensible starting point the install pipeline's own smoke test already exercises. Kept in
- * sync manually since the source constant isn't exported from the frozen runtime module.
- */
-const NEEDLE_DEFAULT_TOOLS = [
-	{
-		name: "get_weather",
-		description: "Get current weather for a city.",
-		parameters: { location: { type: "string", description: "City name.", required: true } },
-	},
-];
 
 /**
  * /models — USER-invoked local model lifecycle (never a model-invokable tool):
@@ -224,13 +185,12 @@ export async function handleModelsCommand(host: LocalModelHost, argsText: string
 			return;
 		}
 		if (action === "stop") {
-			const stopped = host.localRuntime.stop();
+			const stopped = host.session.getLocalRuntime().stop();
 			let stoppedTransformers = 0;
 			for (const model of host.modelRegistry
 				.getAll()
 				.filter((entry) => entry.provider === HF_TRANSFORMERS_PROVIDER)) {
-				const serverUrl = model.baseUrl.replace(/\/v1\/?$/, "");
-				if (host.getTransformersRuntime(model.id, serverUrl).stop().stopped) stoppedTransformers++;
+				if (host.session.getTransformersRuntime(model.id, model.baseUrl).stop().stopped) stoppedTransformers++;
 			}
 			// Only touch the prism runtime when a pi-managed prism model is actually registered —
 			// never construct/stop it on a session that never used one. isPiManagedPrismLlamaCppModel
@@ -239,14 +199,14 @@ export async function handleModelsCommand(host: LocalModelHost, argsText: string
 			const hasPiManagedPrismModel = host.modelRegistry
 				.getAll()
 				.some((entry) => isPiManagedPrismLlamaCppModel(entry));
-			const stoppedPrism = hasPiManagedPrismModel && getPrismLlamaCppRuntime(host).stop().stopped;
+			const stoppedPrism = hasPiManagedPrismModel && host.session.getPrismLlamaCppRuntime().stop().stopped;
 			const stoppedAny = stopped.stopped || stoppedTransformers > 0 || stoppedPrism;
 			host.showStatus(stoppedAny ? words.stopStopped(stoppedTransformers, stoppedPrism) : words.stopNone);
 			return;
 		}
 
 		if (action === "import") {
-			const imported = host.localRuntime.importUserModels();
+			const imported = host.session.getLocalRuntime().importUserModels();
 			host.showStatus(
 				words.imported({
 					sourceDir: imported.sourceDir,
@@ -277,97 +237,26 @@ export async function handleModelsCommand(host: LocalModelHost, argsText: string
 				host.showStatus(words.addSuggestHint);
 				return;
 			}
-			const source = normalizeModelSource(rawRef);
-			if (source.type === "rejected") {
-				host.showStatus(words.notAdded(source.reason));
-				return;
-			}
-			if (source.type === "api") {
-				host.showStatus(words.apiModel(source.ref));
-				return;
-			}
-			if (source.type === "transformers") {
-				await addTransformersModel(host, source.modelId);
-				return;
-			}
-			if (source.type === "prism-llamacpp") {
-				const descriptor = PRISM_LLAMACPP_DESCRIPTORS[source.modelId];
-				if (!descriptor) {
-					host.showStatus(words.descriptorMissing(source.modelId));
-					return;
-				}
-				await addPrismLlamaCppModel(host, descriptor);
-				return;
-			}
-			if (source.type === "needle") {
-				await addNeedleModel(host);
-				return;
-			}
-			await addLocalModel(host, source.pullRef);
+			await addModel(host, rawRef);
 			return;
 		}
 
-		async function handleRemovalAction(
-			actionName: string,
-			restArgs: string[],
-			h: LocalModelHost,
-			transformersOp: (host: LocalModelHost, id: string, confirmed: boolean) => Promise<void>,
-			prismOp: (host: LocalModelHost, id: string, confirmed: boolean) => Promise<void>,
-			needleOp: (host: LocalModelHost, confirmed: boolean) => Promise<void>,
-			localOp: (host: LocalModelHost, ref: string, confirmed: boolean) => Promise<void>,
-		) {
-			const ref = restArgs[0];
-			const confirmed = restArgs[1] === "confirm";
-			if (!ref) {
-				h.showStatus(words.removalUsage(actionName));
-				return;
-			}
-			const source = normalizeModelSource(ref);
-			if (source.type === "transformers") {
-				await transformersOp(h, source.modelId, confirmed);
-			} else if (source.type === "prism-llamacpp") {
-				await prismOp(h, source.modelId, confirmed);
-			} else if (source.type === "needle") {
-				await needleOp(h, confirmed);
-			} else {
-				await localOp(h, ref, confirmed);
-			}
-		}
-
-		if (action === "remove" || action === "unregister") {
-			await handleRemovalAction(
-				action,
-				rest,
-				host,
-				removeTransformersModel,
-				removePrismLlamaCppModel,
-				removeNeedleModel,
-				removeLocalModel,
-			);
-			return;
-		}
-
-		if (action === "uninstall" || action === "purge") {
+		if (action === "remove" || action === "unregister" || action === "uninstall" || action === "purge") {
 			const ref = rest[0];
 			const confirmed = rest[1] === "confirm";
 			if (!ref) {
 				host.showStatus(words.removalUsage(action));
 				return;
 			}
+			const uninstall = action === "uninstall" || action === "purge";
 			const source = normalizeModelSource(ref);
-			if (source.type === "transformers") {
-				await uninstallTransformersModel(host, source.modelId, confirmed);
-				return;
-			}
-			if (source.type === "prism-llamacpp") {
-				await uninstallPrismLlamaCppModel(host, source.modelId, confirmed);
-				return;
-			}
-			if (source.type === "needle") {
+			if (source.type === "transformers" || source.type === "prism-llamacpp") {
+				removeManagedModel(host, source.modelId, source.type, uninstall, confirmed);
+			} else if (source.type === "needle") {
 				await removeNeedleModel(host, confirmed);
-				return;
+			} else {
+				await removeLocalModel(host, ref, confirmed);
 			}
-			await removeLocalModel(host, ref, confirmed);
 			return;
 		}
 
@@ -399,20 +288,21 @@ export async function handleModelsCommand(host: LocalModelHost, argsText: string
 	}
 }
 
-export async function ensureLocalServer(host: LocalModelHost): Promise<boolean> {
+async function ensureLocalServer(host: LocalModelHost): Promise<boolean> {
 	const words = interfaceText().localModels.models;
-	const status = await host.localRuntime.detect();
+	const runtime = host.session.getLocalRuntime();
+	const status = await runtime.detect();
 	if (status.serverUp) {
 		if (status.managedByPi && status.activeStore?.kind === "pi-owned") return true;
 		host.showStatus(words.serverAlreadyRunning(status.serverUrl));
 		return false;
 	}
 	if (!status.binaryPath) {
-		for (const line of host.localRuntime.installGuide()) host.showStatus(line);
+		for (const line of runtime.installGuide()) host.showStatus(line);
 		return false;
 	}
 	host.showStatus(words.startingServer(String(status.binarySource), String(status.ownedModelsDir)));
-	const started = await host.localRuntime.start();
+	const started = await runtime.start();
 	if (!started.started) {
 		harnessLog.debug("ui", "the local server did not start", { reason: started.reason });
 		host.showStatus(words.startFailed(plainLabel(String(started.reason))));
@@ -421,10 +311,12 @@ export async function ensureLocalServer(host: LocalModelHost): Promise<boolean> 
 	return true;
 }
 
-export async function listLocalModels(host: LocalModelHost): Promise<void> {
+async function listLocalModels(host: LocalModelHost): Promise<void> {
 	const words = interfaceText().localModels.models;
-	const status = await host.localRuntime.detect();
-	const models = status.serverUp ? await host.localRuntime.list() : [];
+	const runtime = host.session.getLocalRuntime();
+	const status = await runtime.detect();
+	if (status.serverModelsError) throw new Error(status.serverModelsError);
+	const models = status.serverModels;
 	const ollamaLines = status.serverUp
 		? [
 				words.listHeader(
@@ -438,7 +330,7 @@ export async function listLocalModels(host: LocalModelHost): Promise<void> {
 				words.listHeaderDown,
 				...(status.binaryPath
 					? [words.listServerDown(String(status.binarySource))]
-					: host.localRuntime.installGuide().map((line) => `  ${line}`)),
+					: runtime.installGuide().map((line) => `  ${line}`)),
 			];
 	const fitness = FitnessStore.forAgentDir(getAgentDir()).getForHost();
 	const transformersModels = host.modelRegistry
@@ -446,8 +338,7 @@ export async function listLocalModels(host: LocalModelHost): Promise<void> {
 		.filter((model) => model.provider === HF_TRANSFORMERS_PROVIDER);
 	const transformersLines = await Promise.all(
 		transformersModels.map(async (model) => {
-			const serverUrl = model.baseUrl.replace(/\/v1\/?$/, "");
-			const runtime = host.getTransformersRuntime(model.id, serverUrl);
+			const runtime = host.session.getTransformersRuntime(model.id, model.baseUrl);
 			const runtimeStatus = await runtime.detect();
 			const report = fitness.find((entry) => entry.model === `${HF_TRANSFORMERS_PROVIDER}/${model.id}`);
 			const readiness = runtimeStatus.serverUp
@@ -475,13 +366,13 @@ export async function listLocalModels(host: LocalModelHost): Promise<void> {
 	for (const line of lines) host.showStatus(line);
 }
 
-export async function addLocalModel(host: LocalModelHost, pullRef: string, preselectRole?: FitnessRole): Promise<void> {
+async function addLocalModel(host: LocalModelHost, pullRef: string, preselectRole?: FitnessRole): Promise<void> {
 	const words = interfaceText().localModels.models;
 	if (!(await ensureLocalServer(host))) return;
 	host.showStatus(words.pulling(pullRef));
 	let lastShown = 0;
 	const result = await installOllamaModel({
-		runtime: host.localRuntime,
+		runtime: host.session.getLocalRuntime(),
 		agentDir: getAgentDir(),
 		sourceRef: pullRef,
 		onProgress: (progress) => {
@@ -498,17 +389,13 @@ export async function addLocalModel(host: LocalModelHost, pullRef: string, prese
 		return;
 	}
 	host.modelRegistry.refresh();
-	host.showStatus(words.installedRegistered(pullRef, result.modelRef));
+	host.showStatus(words.registeredAs(pullRef, result.modelRef));
 	await runFitnessAndAssign(host, result.modelRef, preselectRole);
 }
 
-export async function addTransformersModel(
-	host: LocalModelHost,
-	modelId: string,
-	preselectRole?: FitnessRole,
-): Promise<void> {
+async function addTransformersModel(host: LocalModelHost, modelId: string, preselectRole?: FitnessRole): Promise<void> {
 	const words = interfaceText().localModels.models;
-	const runtime = host.getTransformersRuntime(modelId);
+	const runtime = host.session.getTransformersRuntime(modelId);
 	let status = await runtime.detect();
 	if (!status.runtimeInstalled) {
 		host.showStatus(words.installingTransformers(modelId, String(status.venvDir)));
@@ -563,13 +450,13 @@ export async function addTransformersModel(
  * `{ runtimeInstalled }` result and stops with an honest status message on failure; nothing
  * continues past a failed stage.
  */
-export async function addPrismLlamaCppModel(
+async function addPrismLlamaCppModel(
 	host: LocalModelHost,
 	descriptor: PrismModelDescriptor,
 	preselectRole?: FitnessRole,
 ): Promise<void> {
 	const words = interfaceText().localModels.models;
-	const runtime = getPrismLlamaCppRuntime(host);
+	const runtime = host.session.getPrismLlamaCppRuntime();
 	const modelId = descriptor.repo;
 
 	let status = await runtime.detect();
@@ -625,12 +512,13 @@ export async function addPrismLlamaCppModel(
 
 export async function removeLocalModel(host: LocalModelHost, ref: string, confirmed: boolean): Promise<void> {
 	const words = interfaceText().localModels.models;
-	const status = await host.localRuntime.detect();
+	const runtime = host.session.getLocalRuntime();
+	const status = await runtime.detect();
 	if (!status.serverUp) {
 		host.showStatus(words.localServerDown);
 		return;
 	}
-	const models = await host.localRuntime.list();
+	const models = await runtime.list();
 	const target = models.find((model) => matchesInstalledLocalModel(ref, model.name));
 	if (!target) {
 		host.showStatus(words.notInstalled(ref, models.map((model) => model.name).join(", ") || words.noneInstalled));
@@ -652,205 +540,110 @@ export async function removeLocalModel(host: LocalModelHost, ref: string, confir
 		);
 		return;
 	}
-	const removed = await host.localRuntime.remove(ref);
+	const removed = await runtime.remove(ref);
 	if (!removed.ok) {
 		host.showStatus(words.removeFailed(String(removed.error)));
 		return;
 	}
-	unregisterLocalModel({ agentDir: getAgentDir(), ref });
-	FitnessStore.forAgentDir(getAgentDir()).remove(`ollama/${ref}`);
-	host.modelRegistry.refresh();
-	host.showStatus(words.removed(ref));
+	performRegistrationDrop(host, ref, OLLAMA_PROVIDER, words.removed(ref));
 }
 
-async function performRegistrationDrop(
+function performRegistrationDrop(
 	host: LocalModelHost,
 	modelId: string,
-	provider: string,
-	unregister: (args: { agentDir: string; modelId: string }) => { ok: boolean; reason?: string },
+	provider: LocalProviderId,
 	successMessage: string,
 ) {
 	const words = interfaceText().localModels.models;
-	const registration = unregister({ agentDir: getAgentDir(), modelId });
+	const agentDir = getAgentDir();
+	const registration = unregisterLocalModel({ agentDir, providerId: provider, modelId });
 	if (!registration.ok) {
-		host.showStatus(words.removeFailed(String(registration.reason)));
+		host.showStatus(
+			provider === OLLAMA_PROVIDER
+				? words.weightsRemovedRegistrationFailed(modelId, String(registration.reason))
+				: words.removeFailed(String(registration.reason)),
+		);
 		return;
 	}
-	FitnessStore.forAgentDir(getAgentDir()).remove(`${provider}/${modelId}`);
+	FitnessStore.forAgentDir(agentDir).remove(`${provider}/${modelId}`);
 	host.modelRegistry.refresh();
 	host.showStatus(successMessage);
 }
 
-async function removeTransformersModel(host: LocalModelHost, modelId: string, confirmed: boolean): Promise<void> {
+/** Removing a registration keeps weights. Only a confirmed uninstall may delete the disclosed files. */
+function removeManagedModel(
+	host: LocalModelHost,
+	modelId: string,
+	kind: "transformers" | "prism-llamacpp",
+	uninstall: boolean,
+	confirmed: boolean,
+): void {
 	const words = interfaceText().localModels.models;
-	const runtime = host.getTransformersRuntime(modelId);
-	const status = await runtime.detect();
-	if (!confirmed) {
-		host.showStatus(
-			removalDisclosure(
-				[
-					words.removalTitle(modelId),
-					words.removalRegistration(`${HF_TRANSFORMERS_PROVIDER}/${modelId}`),
-					words.removalFitness,
-					`${words.stoppedSidecarNote} ${words.weightsRemain(status.cacheDir)}`,
-				],
-				`/models remove hf.co/${modelId} confirm`,
-			),
-		);
-		return;
-	}
-	runtime.stop();
-	await performRegistrationDrop(
-		host,
-		modelId,
-		HF_TRANSFORMERS_PROVIDER,
-		unregisterTransformersModel,
-		words.droppedWeightsRemain(modelId, status.cacheDir),
-	);
-}
-
-/**
- * Drop a pi-managed prism llama.cpp model's registration and fitness report. Production supplies a
- * session-cached runtime (see `LocalModelHost.getPrismLlamaCppRuntime`'s doc comment), the SAME
- * instance the readiness gate uses, so `stop()` here reliably reaches the tracked child whenever
- * THIS session is the one that started it — including a server started earlier in the session by
- * the readiness gate itself, not just by a prior `/models add`. Only a server started by a
- * DIFFERENT process/session (pi restarted, a different terminal) is out of reach; the status text
- * only carries that caveat, not a blanket "may not stop" disclaimer.
- */
-async function removePrismLlamaCppModel(host: LocalModelHost, modelId: string, confirmed: boolean): Promise<void> {
-	const words = interfaceText().localModels.models;
-	const runtime = getPrismLlamaCppRuntime(host);
-	if (!confirmed) {
-		host.showStatus(
-			removalDisclosure(
-				[
-					words.removalTitle(modelId),
-					words.removalRegistration(`${PRISM_LLAMACPP_PROVIDER}/${modelId}`),
-					words.removalFitness,
-					`${words.ggufRemain(runtime.modelsDir())} ${words.prismServerNote(PRISM_LLAMACPP_SERVE_PORT)}`,
-				],
-				`/models remove hf.co/${modelId} confirm`,
-			),
-		);
-		return;
-	}
-	const stopped = runtime.stop();
-	await performRegistrationDrop(
-		host,
-		modelId,
-		PRISM_LLAMACPP_PROVIDER,
-		unregisterPrismLlamaCppModel,
-		words.prismDropped(modelId, runtime.modelsDir(), stopped.stopped, PRISM_LLAMACPP_SERVE_PORT),
-	);
-}
-
-async function uninstallTransformersModel(host: LocalModelHost, modelId: string, confirmed: boolean): Promise<void> {
-	const words = interfaceText().localModels.models;
-	const runtime = host.getTransformersRuntime(modelId);
-	const status = await runtime.detect();
-	const sanitized = modelId.replace(/\//g, "--");
-	const candidates = [
-		join(status.cacheDir, "hub", `models--${sanitized}`),
-		join(status.cacheDir, `models--${sanitized}`),
-	];
-	const artifactDir = candidates.find((p) => existsSync(p));
-	let sizeBytes = 0;
-	if (artifactDir) {
-		try {
-			sizeBytes = statSync(artifactDir).size;
-		} catch {}
-	}
-	const gb = (sizeBytes / 1e9).toFixed(2);
-	if (!confirmed) {
-		host.showStatus(
-			removalDisclosure(
-				[
-					words.uninstallTitle(modelId),
-					words.removalRegistration(`${HF_TRANSFORMERS_PROVIDER}/${modelId}`),
-					words.removalFitness,
-					artifactDir ? words.weightsAt(gb, artifactDir) : words.noWeights(status.cacheDir),
-					words.stoppedSidecarNote,
-				],
-				`/models uninstall hf.co/${modelId} confirm`,
-			),
-		);
-		return;
-	}
-	runtime.stop();
-	if (artifactDir && existsSync(artifactDir)) {
-		try {
-			rmSync(artifactDir, { recursive: true, force: true });
-		} catch (e) {
-			host.showStatus(words.deleteWeightsFailed(e instanceof Error ? e.message : String(e)));
+	const prism = kind === "prism-llamacpp";
+	const provider = prism ? PRISM_LLAMACPP_PROVIDER : HF_TRANSFORMERS_PROVIDER;
+	const runtime = prism
+		? host.session.getPrismLlamaCppRuntime()
+		: host.session.getTransformersRuntime(modelId, host.modelRegistry.find(provider, modelId)?.baseUrl);
+	const dir = "cacheDir" in runtime ? runtime.cacheDir : runtime.modelsDir();
+	const paths: string[] = [];
+	if (uninstall) {
+		if ("modelPath" in runtime) {
+			const descriptor = PRISM_LLAMACPP_DESCRIPTORS[modelId];
+			if (!descriptor) {
+				host.showStatus(words.descriptorMissing(modelId));
+				return;
+			}
+			for (const file of prismModelFiles(descriptor)) paths.push(runtime.modelPath(descriptor.repo, file));
+		} else {
+			const name = `models--${modelId.replace(/\//g, "--")}`;
+			const cached = [join(dir, "hub", name), join(dir, name)].find((path) => existsSync(path));
+			if (cached) paths.push(cached);
 		}
 	}
-	await performRegistrationDrop(
-		host,
-		modelId,
-		HF_TRANSFORMERS_PROVIDER,
-		unregisterTransformersModel,
-		words.uninstalled(modelId, gb),
-	);
-}
-
-async function uninstallPrismLlamaCppModel(host: LocalModelHost, modelId: string, confirmed: boolean): Promise<void> {
-	const words = interfaceText().localModels.models;
-	const runtime = getPrismLlamaCppRuntime(host);
-	const descriptor = PRISM_LLAMACPP_DESCRIPTORS[modelId];
-	const modelFile = descriptor ? join(runtime.modelsDir(), descriptor.file) : undefined;
-	const mmprojFile = descriptor?.mmprojFile ? join(runtime.modelsDir(), descriptor.mmprojFile) : undefined;
-	let totalSize = 0;
-	if (modelFile && existsSync(modelFile)) {
-		try {
-			totalSize += statSync(modelFile).size;
-		} catch {}
-	}
-	if (mmprojFile && existsSync(mmprojFile)) {
-		try {
-			totalSize += statSync(mmprojFile).size;
-		} catch {}
-	}
-	const gb = (totalSize / 1e9).toFixed(2);
+	const gb = (paths.reduce((total, path) => total + (tryFileSizeBytes(path) ?? 0), 0) / 1e9).toFixed(2);
 	if (!confirmed) {
+		const lines = [
+			uninstall ? words.uninstallTitle(modelId) : words.removalTitle(modelId),
+			words.removalRegistration(`${provider}/${modelId}`),
+			words.removalFitness,
+		];
+		if (uninstall) {
+			if (prism) lines.push(words.ggufAt(gb, dir), words.prismUninstallServerNote);
+			else lines.push(paths[0] ? words.weightsAt(gb, paths[0]) : words.noWeights(dir), words.stoppedSidecarNote);
+		} else {
+			lines.push(
+				prism
+					? `${words.ggufRemain(dir)} ${words.prismServerNote(PRISM_LLAMACPP_SERVE_PORT)}`
+					: `${words.stoppedSidecarNote} ${words.weightsRemain(dir)}`,
+			);
+		}
 		host.showStatus(
-			removalDisclosure(
-				[
-					words.uninstallTitle(modelId),
-					words.removalRegistration(`${PRISM_LLAMACPP_PROVIDER}/${modelId}`),
-					words.removalFitness,
-					words.ggufAt(gb, runtime.modelsDir()),
-					words.prismUninstallServerNote,
-				],
-				`/models uninstall hf.co/${modelId} confirm`,
-			),
+			removalDisclosure(lines, `/models ${uninstall ? "uninstall" : "remove"} hf.co/${modelId} confirm`),
 		);
 		return;
 	}
-	const stopped = runtime.stop();
-	if (modelFile && existsSync(modelFile)) {
-		try {
-			rmSync(modelFile, { force: true });
-		} catch {}
+	const { stopped } = runtime.stop();
+	try {
+		if ("retireDownloads" in runtime) runtime.retireDownloads(paths);
+		for (const path of paths) rmSync(path, { recursive: !prism, force: true });
+	} catch (error) {
+		host.showStatus(words.deleteWeightsFailed(error instanceof Error ? error.message : String(error)));
+		return;
 	}
-	if (mmprojFile && existsSync(mmprojFile)) {
-		try {
-			rmSync(mmprojFile, { force: true });
-		} catch {}
-	}
-	await performRegistrationDrop(
-		host,
-		modelId,
-		PRISM_LLAMACPP_PROVIDER,
-		unregisterPrismLlamaCppModel,
-		words.prismUninstalled(modelId, gb, stopped.stopped),
-	);
+	const message = uninstall
+		? prism
+			? words.prismUninstalled(modelId, gb, stopped)
+			: words.uninstalled(modelId, gb)
+		: prism
+			? words.prismDropped(modelId, dir, stopped, PRISM_LLAMACPP_SERVE_PORT)
+			: words.droppedWeightsRemain(modelId, dir);
+	performRegistrationDrop(host, modelId, provider, message);
 }
 
 async function uninstallRuntime(host: LocalModelHost, runtimeName: string, confirmed: boolean): Promise<void> {
 	const words = interfaceText().localModels.models;
 	if (runtimeName === "prism" || runtimeName === "llamacpp" || runtimeName === "prism-llamacpp") {
-		const runtime = getPrismLlamaCppRuntime(host);
+		const runtime = host.session.getPrismLlamaCppRuntime();
 		const runtimeDir = runtime.runtimeDir();
 		if (!existsSync(runtimeDir)) {
 			host.showStatus(words.runtimeNotInstalled(runtimeDir));
@@ -888,9 +681,9 @@ async function uninstallRuntime(host: LocalModelHost, runtimeName: string, confi
  * post-install verification. Each stage checks its own `{ ok }` result and stops with a stage-tagged
  * status on failure; nothing continues past a failed stage.
  */
-export async function addNeedleModel(host: LocalModelHost): Promise<void> {
+async function addNeedleModel(host: LocalModelHost): Promise<void> {
 	const words = interfaceText().localModels.models;
-	const runtime = getNeedleRuntime(host);
+	const runtime = getNeedleRuntime();
 
 	let status = await runtime.detect();
 	if (!status.installed) {
@@ -941,7 +734,7 @@ export async function addNeedleModel(host: LocalModelHost): Promise<void> {
  */
 async function removeNeedleModel(host: LocalModelHost, confirmed: boolean): Promise<void> {
 	const words = interfaceText().localModels.models;
-	const runtime = getNeedleRuntime(host);
+	const runtime = getNeedleRuntime();
 	const runtimeDir = runtime.runtimeDir();
 	const modelsDir = runtime.modelsDir();
 	if (!confirmed) {
@@ -979,7 +772,7 @@ async function runNeedleQuery(host: LocalModelHost, args: string[]): Promise<voi
 		return;
 	}
 
-	const runtime = getNeedleRuntime(host);
+	const runtime = getNeedleRuntime();
 	const status = await runtime.detect();
 	if (!status.installed) {
 		host.showStatus(words.needleNotInstalled);
@@ -990,7 +783,7 @@ async function runNeedleQuery(host: LocalModelHost, args: string[]): Promise<voi
 		return;
 	}
 
-	let tools: unknown = NEEDLE_DEFAULT_TOOLS;
+	let tools: unknown = NEEDLE_SMOKE_TOOLS;
 	let toolsJsonParsed = false;
 	const last = args[args.length - 1];
 	if (last && (last.startsWith("[") || last.startsWith("{"))) {
@@ -1018,42 +811,48 @@ async function runNeedleQuery(host: LocalModelHost, args: string[]): Promise<voi
 	host.showStatus(words.needleCall(latencyMs, result.call.name, JSON.stringify(result.call.arguments)));
 }
 
-/** /fitness with no args: pick a model from the configured registry, probe it, assign a role. */
+async function addModel(host: LocalModelHost, ref: string, suggestion?: ModelSuggestion): Promise<void> {
+	const words = interfaceText().localModels.models;
+	const source = normalizeModelSource(ref);
+	const role = suggestion?.assignRole;
+	switch (source.type) {
+		case "local":
+			return addLocalModel(host, source.pullRef, role);
+		case "needle":
+			return addNeedleModel(host);
+		case "transformers":
+			return addTransformersModel(host, source.modelId, role);
+		case "prism-llamacpp": {
+			const descriptor = PRISM_LLAMACPP_DESCRIPTORS[source.modelId];
+			if (descriptor) return addPrismLlamaCppModel(host, descriptor, role);
+			return host.showStatus(
+				suggestion
+					? words.suggestionUnknownPrism(suggestion.name, source.modelId)
+					: words.descriptorMissing(source.modelId),
+			);
+		}
+		case "rejected":
+		case "api": {
+			const detail = source.type === "rejected" ? source.reason : source.ref;
+			host.showStatus(
+				suggestion
+					? words.suggestionNotInstallable(suggestion.name, detail)
+					: source.type === "rejected"
+						? words.notAdded(detail)
+						: words.apiModel(detail),
+			);
+		}
+	}
+}
+
 /** Pick a validated suggestion → install it → probe on this host → land its shaped role. */
 export function showModelSuggestionSelector(host: LocalModelHost): void {
-	const words = interfaceText().localModels.models;
 	host.showSelector((done) => {
 		const selector = new ModelSuggestionSelectorComponent(
 			DEFAULT_MODEL_SUGGESTIONS,
 			async (suggestion) => {
 				done();
-				// The shaped role rides along so the post-probe selector lands on it pre-selected;
-				// non-tool-callers carry curator/judge/none, never executor, so this can't footgun.
-				const source = normalizeModelSource(suggestion.pullRef);
-				if (source.type === "transformers") {
-					await addTransformersModel(host, source.modelId, suggestion.assignRole);
-					return;
-				}
-				if (source.type === "prism-llamacpp") {
-					const descriptor = PRISM_LLAMACPP_DESCRIPTORS[source.modelId];
-					if (!descriptor) {
-						host.showStatus(words.suggestionUnknownPrism(suggestion.name, source.modelId));
-						return;
-					}
-					await addPrismLlamaCppModel(host, descriptor, suggestion.assignRole);
-					return;
-				}
-				if (source.type === "needle") {
-					await addNeedleModel(host);
-					return;
-				}
-				if (source.type === "local") {
-					await addLocalModel(host, source.pullRef, suggestion.assignRole);
-					return;
-				}
-				host.showStatus(
-					words.suggestionNotInstallable(suggestion.name, source.type === "rejected" ? source.reason : source.ref),
-				);
+				await addModel(host, suggestion.pullRef, suggestion);
 			},
 			() => {
 				done();

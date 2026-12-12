@@ -1,3 +1,4 @@
+import { isOfflineModeEnabled } from "./managed-tool-policy.ts";
 import { getPiUserAgent } from "./pi-user-agent.ts";
 
 const LATEST_VERSION_URL = "https://api.github.com/repos/Caupulican/pi-adaptative/releases/latest";
@@ -89,7 +90,7 @@ export async function getLatestPiRelease(
 	currentVersion: string,
 	options: { timeoutMs?: number } = {},
 ): Promise<LatestPiRelease | undefined> {
-	if (process.env.PI_OFFLINE) return undefined;
+	if (isOfflineModeEnabled()) return undefined;
 
 	const response = await fetch(LATEST_VERSION_URL, {
 		headers: {

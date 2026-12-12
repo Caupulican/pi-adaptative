@@ -25,9 +25,10 @@
  * process writes its live workers there (`workers`), and a worker of a process that no longer runs stops counting at once.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { harnessLog } from "../../../kernel/harness-log.ts";
+import { sha256Prefix } from "../../../kernel/utils/sha256.ts";
 import { describeProviderAccountKey } from "../../provider-admission/account-key.ts";
 import type { ProviderRequestOutcome } from "../../provider-admission/request-outcome.ts";
 import { isPlainRecord } from "../../util/value-guards.ts";
@@ -120,6 +121,10 @@ function parseAccountsFile(value: unknown): AccountsFile | undefined {
 	return { v: 1, accounts, workers };
 }
 
+function halfWindow(width: number): number {
+	return Math.max(1, Math.floor(width / 2));
+}
+
 /** The later decrease wins; between equal decreases, the later update. */
 function newer(a: WindowRecord, b: WindowRecord): WindowRecord {
 	if (a.lastDecreaseAt !== b.lastDecreaseAt) return a.lastDecreaseAt > b.lastDecreaseAt ? a : b;
@@ -145,8 +150,7 @@ function mergeRecord(a: WindowRecord | undefined, b: WindowRecord | undefined, n
 
 /** A uniform fraction in [0, 1) seeded by this process, the account and the episode: no two processes reopen in step. */
 function seededFraction(accountKey: string, episode: number): number {
-	const digest = createHash("sha256").update(`${process.pid}:${accountKey}:${episode}`).digest();
-	return digest.readUInt32BE(0) / 2 ** 32;
+	return sha256Prefix(`${process.pid}:${accountKey}:${episode}`, 4) / 2 ** 32;
 }
 
 export class AccountWindows {
@@ -282,8 +286,7 @@ export class AccountWindows {
 
 	/** After a resume or a restart every window releases half of itself until its first success (thundering herd). */
 	rampAll(): void {
-		for (const [accountKey, record] of this.records)
-			this.ramps.set(accountKey, Math.max(1, Math.floor(record.w / 2)));
+		for (const [accountKey, record] of this.records) this.ramps.set(accountKey, halfWindow(record.w));
 	}
 
 	/** The fleet workers running on the account machine-wide: this process's own, and the live claims of the other processes. */
@@ -323,7 +326,7 @@ export class AccountWindows {
 	private reopen(accountKey: string, record: WindowRecord): void {
 		const { blockedUntil: _blockedUntil, blockedAt: _blockedAt, ...open } = record;
 		this.records.set(accountKey, open);
-		this.ramps.set(accountKey, Math.max(1, Math.floor(record.w / 2)));
+		this.ramps.set(accountKey, halfWindow(record.w));
 		harnessLog.info("fleet", "an account's window reopened", () => ({
 			account: describeProviderAccountKey(accountKey),
 			window: Math.floor(record.w),
@@ -363,7 +366,7 @@ export class AccountWindows {
 				return;
 			case "congestion": {
 				if (startedAt <= record.lastDecreaseAt) return;
-				const halved = Math.max(1, Math.floor(record.w / 2));
+				const halved = halfWindow(record.w);
 				const blocked =
 					outcome.resetAt !== undefined && outcome.resetAt > now
 						? { blockedUntil: Math.max(record.blockedUntil ?? 0, outcome.resetAt), blockedAt: now }
@@ -378,27 +381,20 @@ export class AccountWindows {
 			}
 			case "success": {
 				const reopened = this.ramps.delete(accountKey);
-				if (!inUse) {
-					if (reopened) this.notify(accountKey);
-					return;
-				}
-				const ceiling = Math.max(1, caller.ceiling());
-				const w = Math.min(ceiling, record.w < record.ssthresh ? record.w + 1 : record.w + 1 / record.w);
-				if (w === record.w) {
-					if (reopened) this.notify(accountKey);
-					return;
-				}
-				this.update(accountKey, { ...record, w }, now);
 				const before = Math.floor(record.w);
-				const after = Math.floor(w);
-				if (after > before) {
-					if ((after & (after - 1)) === 0)
+				let after = before;
+				if (inUse) {
+					const ceiling = Math.max(1, caller.ceiling());
+					const w = Math.min(ceiling, record.w < record.ssthresh ? record.w + 1 : record.w + 1 / record.w);
+					if (w !== record.w) this.update(accountKey, { ...record, w }, now);
+					after = Math.floor(w);
+					if (after > before && (after & (after - 1)) === 0)
 						harnessLog.info("fleet", "an account's window grew", () => ({
 							account: describeProviderAccountKey(accountKey),
 							window: after,
 						}));
-					this.notify(accountKey);
-				} else if (reopened) this.notify(accountKey);
+				}
+				if (reopened || after > before) this.notify(accountKey);
 				return;
 			}
 		}

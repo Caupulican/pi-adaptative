@@ -46,55 +46,32 @@ interface WorkerReplyRoutingPort {
 
 /** Routes worker replies and reconciles their source-side acknowledgements; the coordinator owns the maps and admission it passes in. */
 export class WorkerReplyRouting {
-	private readonly options: WorkerReplyRoutingOptions;
-	private readonly sessionRootAddress: string;
-	private readonly sessionRootMailbox: SessionRootMailbox;
-	private readonly sessionRootReconciliationFailures: Map<string, string>;
-	private readonly workerReplyReconciliationFailures: Map<string, string>;
-	private readonly transcript: WorkerControlTranscript;
-	private readonly getMailbox: (agentId: string) => WorkerAgentMailbox;
-	private readonly requireKnownAgent: (agentId: string) => AgentBindingContract;
-	private readonly activityForAgent: (agent: AgentBindingContract) => WorkerAgentActivity;
-	private readonly senderTurnOrigin: (
-		senderAgentId: string | undefined,
-		attemptId?: string,
-	) => TurnOriginRecord | undefined;
-	private readonly assertIdempotencyTarget: (targetAgentId: string, idempotencyKey: string) => void;
-	private readonly notifyStateChangedBestEffort: () => void;
-	private readonly reconcileTaskBearingMailbox: (
-		agentId: string,
-		expectedMessageId?: string,
-	) => TaskBearingReconciliation;
-	private readonly replyReconciliationAgents: () => AgentBindingContract[];
+	private readonly port: WorkerReplyRoutingPort;
 
 	constructor(port: WorkerReplyRoutingPort) {
-		this.options = port.options;
-		this.sessionRootAddress = port.sessionRootAddress;
-		this.sessionRootMailbox = port.sessionRootMailbox;
-		this.sessionRootReconciliationFailures = port.sessionRootReconciliationFailures;
-		this.workerReplyReconciliationFailures = port.workerReplyReconciliationFailures;
-		this.transcript = port.transcript;
-		this.getMailbox = port.getMailbox;
-		this.requireKnownAgent = port.requireKnownAgent;
-		this.activityForAgent = port.activityForAgent;
-		this.senderTurnOrigin = port.senderTurnOrigin;
-		this.assertIdempotencyTarget = port.assertIdempotencyTarget;
-		this.notifyStateChangedBestEffort = port.notifyStateChangedBestEffort;
-		this.reconcileTaskBearingMailbox = port.reconcileTaskBearingMailbox;
-		this.replyReconciliationAgents = port.replyReconciliationAgents;
+		this.port = port;
 	}
 
-	routeWorkerReplyToAgent(
-		target: AgentBindingContract,
-		sourceAgentId: string,
+	routeWorkerReply(
+		source: AgentBindingContract,
+		sourceMailbox: WorkerAgentMailbox,
 		request: WorkerAgentMessage,
 		message: string,
+		activeAcknowledgementId: string | undefined,
 	): WorkerAgentReplyResult {
-		const activity = this.activityForAgent(target);
+		if (!request.senderAgentId) throw new Error("Worker reply request has no routable requester.");
+		if (request.senderAgentId === this.port.sessionRootAddress) {
+			return this.routeWorkerReplyToSessionRoot(source, sourceMailbox, request, message);
+		}
+		const target = this.port.requireKnownAgent(request.senderAgentId);
+		if (target.status === "retired" && activeAcknowledgementId === undefined) {
+			throw new Error(`Logical worker agent '${target.agentId}' is retired.`);
+		}
+		const sourceAgentId = source.agentId;
+		const activity = this.port.activityForAgent(target);
 		const idempotencyKey = `peer-reply:${sourceAgentId}:${request.messageId}`;
-		this.assertIdempotencyTarget(target.agentId, idempotencyKey);
-		const replyMessageId = workerAgentMessageId(this.options.parentSessionId, idempotencyKey);
-		const sourceMailbox = this.getMailbox(sourceAgentId);
+		this.port.assertIdempotencyTarget(target.agentId, idempotencyKey);
+		const replyMessageId = workerAgentMessageId(this.port.options.parentSessionId, idempotencyKey);
 		const reservationAlreadyActive = sourceMailbox.getReplyAcknowledgementId(request.messageId) === replyMessageId;
 		if (!sourceMailbox.beginReplyAcknowledgement(request.messageId, replyMessageId, message)) {
 			throw new Error("Worker reply source acknowledgement could not be acquired.");
@@ -107,7 +84,7 @@ export class WorkerReplyRouting {
 			...(request.threadId ? { threadId: request.threadId } : {}),
 			task: { kind: "agent_turn" },
 		};
-		const transcriptReplay = this.transcript.reconcileMandatoryControlTranscript(target, transcriptInput, false);
+		const transcriptReplay = this.port.transcript.reconcileMandatoryControlTranscript(target, transcriptInput, false);
 		if (transcriptReplay.delivered) {
 			if (
 				!sourceMailbox.commitReplyAcknowledgement(request.messageId, replyMessageId) &&
@@ -115,7 +92,7 @@ export class WorkerReplyRouting {
 			) {
 				throw new Error("Worker reply source acknowledgement did not commit after transcript replay.");
 			}
-			this.notifyStateChangedBestEffort();
+			this.port.notifyStateChangedBestEffort();
 			return {
 				destination: "worker",
 				messageId: replyMessageId,
@@ -125,14 +102,14 @@ export class WorkerReplyRouting {
 			};
 		}
 		if (target.status === "retired") {
-			this.transcript.deliverMandatoryControlToRetiredTranscript(target, transcriptInput);
+			this.port.transcript.deliverMandatoryControlToRetiredTranscript(target, transcriptInput);
 			if (
 				!sourceMailbox.commitReplyAcknowledgement(request.messageId, replyMessageId) &&
 				sourceMailbox.getReplyAcknowledgementId(request.messageId) !== undefined
 			) {
 				throw new Error("Worker reply source acknowledgement did not commit after retired-target delivery.");
 			}
-			this.notifyStateChangedBestEffort();
+			this.port.notifyStateChangedBestEffort();
 			return {
 				destination: "worker",
 				messageId: replyMessageId,
@@ -141,8 +118,8 @@ export class WorkerReplyRouting {
 				skipReason: "worker_reply_retired_target_transcript_delivery",
 			};
 		}
-		const targetMailbox = this.getMailbox(target.agentId);
-		const turnOrigin = this.senderTurnOrigin(sourceAgentId);
+		const targetMailbox = this.port.getMailbox(target.agentId);
+		const turnOrigin = this.port.senderTurnOrigin(sourceAgentId);
 		let queued: QueuedPeerMessage;
 		try {
 			queued = targetMailbox.enqueueWithReceipt({
@@ -188,7 +165,7 @@ export class WorkerReplyRouting {
 			) {
 				throw new Error("Worker reply source acknowledgement did not commit after target replay.");
 			}
-			this.notifyStateChangedBestEffort();
+			this.port.notifyStateChangedBestEffort();
 			return {
 				destination: "worker",
 				messageId: queued.messageId,
@@ -210,7 +187,7 @@ export class WorkerReplyRouting {
 			) {
 				throw new Error("Worker reply source acknowledgement did not commit after target delivery.");
 			}
-			this.notifyStateChangedBestEffort();
+			this.port.notifyStateChangedBestEffort();
 			return {
 				destination: "worker",
 				messageId: queued.messageId,
@@ -220,7 +197,7 @@ export class WorkerReplyRouting {
 			};
 		}
 		if (activity === "active") {
-			this.notifyStateChangedBestEffort();
+			this.port.notifyStateChangedBestEffort();
 			if (!queued.created) {
 				return {
 					destination: "worker",
@@ -237,8 +214,8 @@ export class WorkerReplyRouting {
 				steering: true,
 			};
 		}
-		const reconciliation = this.reconcileTaskBearingMailbox(target.agentId, queued.messageId);
-		this.notifyStateChangedBestEffort();
+		const reconciliation = this.port.reconcileTaskBearingMailbox(target.agentId, queued.messageId);
+		this.port.notifyStateChangedBestEffort();
 		return {
 			destination: "worker",
 			messageId: queued.messageId,
@@ -249,13 +226,17 @@ export class WorkerReplyRouting {
 		};
 	}
 
-	routeWorkerReplyToSessionRoot(
+	private routeWorkerReplyToSessionRoot(
 		source: AgentBindingContract,
 		sourceMailbox: WorkerAgentMailbox,
 		request: WorkerAgentMessage,
 		message: string,
 	): WorkerAgentReplyResult {
-		const replyMessageId = sessionRootReplyMessageId(this.options.parentSessionId, source.agentId, request.messageId);
+		const replyMessageId = sessionRootReplyMessageId(
+			this.port.options.parentSessionId,
+			source.agentId,
+			request.messageId,
+		);
 		const reservationAlreadyActive = sourceMailbox.getReplyAcknowledgementId(request.messageId) === replyMessageId;
 		const replyInput = {
 			sourceAgentId: source.agentId,
@@ -264,7 +245,7 @@ export class WorkerReplyRouting {
 			content: message,
 		};
 		try {
-			this.sessionRootMailbox.assertReplyInput(replyInput);
+			this.port.sessionRootMailbox.assertReplyInput(replyInput);
 		} catch (error) {
 			if (reservationAlreadyActive) {
 				this.rollbackReplyReservationAfterTargetRejection(sourceMailbox, request.messageId, replyMessageId, error);
@@ -276,7 +257,7 @@ export class WorkerReplyRouting {
 		}
 		let accepted: ReturnType<SessionRootMailbox["enqueueReply"]>;
 		try {
-			accepted = this.sessionRootMailbox.enqueueSourceOwnedReply(replyInput);
+			accepted = this.port.sessionRootMailbox.enqueueSourceOwnedReply(replyInput);
 		} catch (error) {
 			if (!reservationAlreadyActive) {
 				this.rollbackReplyReservationAfterTargetRejection(sourceMailbox, request.messageId, replyMessageId, error);
@@ -297,7 +278,7 @@ export class WorkerReplyRouting {
 		} else {
 			this.reconcileSessionRootReply(accepted.reply);
 		}
-		this.notifyStateChangedBestEffort();
+		this.port.notifyStateChangedBestEffort();
 		return { destination: "session_root", messageId: accepted.messageId };
 	}
 
@@ -326,8 +307,8 @@ export class WorkerReplyRouting {
 	reconcileSessionRootReplies(): void {
 		let replies: SessionRootReply[];
 		try {
-			replies = this.sessionRootMailbox.retainedReplies();
-			this.sessionRootReconciliationFailures.delete("session-root-mailbox");
+			replies = this.port.sessionRootMailbox.retainedReplies();
+			this.port.sessionRootReconciliationFailures.delete("session-root-mailbox");
 		} catch (error) {
 			this.recordSessionRootReconciliationFailure(
 				"session-root-mailbox",
@@ -336,27 +317,27 @@ export class WorkerReplyRouting {
 			return;
 		}
 		for (const reply of replies) {
-			if (this.options.runsControlMessage?.(reply.requestMessageId) === false) continue;
+			if (this.port.options.runsControlMessage?.(reply.requestMessageId) === false) continue;
 			this.reconcileSessionRootReply(reply);
 		}
 	}
 
 	private reconcileSessionRootReply(reply: SessionRootReply): void {
 		try {
-			const source = this.options.getLifecycle().getAgent(reply.sourceAgentId);
+			const source = this.port.options.getLifecycle().getAgent(reply.sourceAgentId);
 			if (!source) {
 				if (reply.sourceReconciledAt) {
-					this.sessionRootReconciliationFailures.delete(reply.messageId);
+					this.port.sessionRootReconciliationFailures.delete(reply.messageId);
 					return;
 				}
 				throw new Error(`Unknown logical worker agent '${reply.sourceAgentId}'.`);
 			}
-			const sourceMailbox = this.getMailbox(source.agentId);
+			const sourceMailbox = this.port.getMailbox(source.agentId);
 			const request = sourceMailbox.getMessage(reply.requestMessageId);
 			if (!request) {
 				if (reply.sourceReconciledAt) {
 					this.releaseSessionRootSourceReceiptBestEffort(reply.messageId);
-					this.sessionRootReconciliationFailures.delete(reply.messageId);
+					this.port.sessionRootReconciliationFailures.delete(reply.messageId);
 					return;
 				}
 				throw new Error("Session root reply source request is missing before reconciliation.");
@@ -364,7 +345,7 @@ export class WorkerReplyRouting {
 			if (
 				request.deliveredAt === undefined ||
 				request.expectReply !== true ||
-				request.senderAgentId !== this.sessionRootAddress ||
+				request.senderAgentId !== this.port.sessionRootAddress ||
 				request.threadId !== reply.threadId
 			) {
 				throw new Error("Session root reply source request conflicts with its durable target.");
@@ -380,7 +361,7 @@ export class WorkerReplyRouting {
 					);
 				}
 				this.releaseSessionRootSourceReceiptBestEffort(reply.messageId);
-				this.sessionRootReconciliationFailures.delete(reply.messageId);
+				this.port.sessionRootReconciliationFailures.delete(reply.messageId);
 				return;
 			}
 			if (request.repliedAt === undefined) {
@@ -389,7 +370,7 @@ export class WorkerReplyRouting {
 				}
 				acknowledgementId = reply.messageId;
 			}
-			if (!this.sessionRootMailbox.markSourceReconciled(reply.messageId)) {
+			if (!this.port.sessionRootMailbox.markSourceReconciled(reply.messageId)) {
 				throw new Error("Session root reply disappeared during source reconciliation.");
 			}
 			if (acknowledgementId === reply.messageId) {
@@ -401,7 +382,7 @@ export class WorkerReplyRouting {
 				}
 			}
 			this.releaseSessionRootSourceReceiptBestEffort(reply.messageId);
-			this.sessionRootReconciliationFailures.delete(reply.messageId);
+			this.port.sessionRootReconciliationFailures.delete(reply.messageId);
 		} catch (error) {
 			this.recordSessionRootReconciliationFailure(
 				reply.messageId,
@@ -411,17 +392,17 @@ export class WorkerReplyRouting {
 	}
 
 	private recordSessionRootReconciliationFailure(messageId: string, reason: string): void {
-		if (this.sessionRootReconciliationFailures.get(messageId) === reason) return;
+		if (this.port.sessionRootReconciliationFailures.get(messageId) === reason) return;
 		if (
-			!this.sessionRootReconciliationFailures.has(messageId) &&
-			this.sessionRootReconciliationFailures.size >= 128
+			!this.port.sessionRootReconciliationFailures.has(messageId) &&
+			this.port.sessionRootReconciliationFailures.size >= 128
 		) {
-			const oldest = this.sessionRootReconciliationFailures.keys().next().value;
-			if (oldest) this.sessionRootReconciliationFailures.delete(oldest);
+			const oldest = this.port.sessionRootReconciliationFailures.keys().next().value;
+			if (oldest) this.port.sessionRootReconciliationFailures.delete(oldest);
 		}
-		this.sessionRootReconciliationFailures.set(messageId, reason);
+		this.port.sessionRootReconciliationFailures.set(messageId, reason);
 		try {
-			this.options.warn?.(`Session root reply reconciliation failed for ${messageId}: ${reason}`);
+			this.port.options.warn?.(`Session root reply reconciliation failed for ${messageId}: ${reason}`);
 		} catch {
 			// Diagnostics are bounded observers; durable mailboxes remain authoritative.
 		}
@@ -429,8 +410,8 @@ export class WorkerReplyRouting {
 
 	private releaseSessionRootSourceReceiptBestEffort(messageId: string): void {
 		try {
-			this.sessionRootMailbox.releaseSourceReplayReceipt(messageId);
-			this.sessionRootReconciliationFailures.delete(`receipt:${messageId}`);
+			this.port.sessionRootMailbox.releaseSourceReplayReceipt(messageId);
+			this.port.sessionRootReconciliationFailures.delete(`receipt:${messageId}`);
 		} catch (error) {
 			this.recordSessionRootReconciliationFailure(
 				`receipt:${messageId}`,
@@ -445,8 +426,8 @@ export class WorkerReplyRouting {
 
 	reconcileWorkerReplyOutboxesBestEffort(): void {
 		try {
-			this.reconcileWorkerReplyOutboxes(this.replyReconciliationAgents());
-			this.workerReplyReconciliationFailures.delete("worker-reply-outbox-snapshot");
+			this.reconcileWorkerReplyOutboxes(this.port.replyReconciliationAgents());
+			this.port.workerReplyReconciliationFailures.delete("worker-reply-outbox-snapshot");
 		} catch (error) {
 			this.recordWorkerReplyReconciliationFailure(
 				"worker-reply-outbox-snapshot",
@@ -456,11 +437,11 @@ export class WorkerReplyRouting {
 	}
 
 	private reconcileWorkerReplyAcknowledgements(source: AgentBindingContract): void {
-		const sourceMailbox = this.getMailbox(source.agentId);
+		const sourceMailbox = this.port.getMailbox(source.agentId);
 		let acknowledgements: ReturnType<WorkerAgentMailbox["listReplyAcknowledgements"]>;
 		try {
 			acknowledgements = sourceMailbox.listReplyAcknowledgements();
-			this.workerReplyReconciliationFailures.delete(`source:${source.agentId}`);
+			this.port.workerReplyReconciliationFailures.delete(`source:${source.agentId}`);
 		} catch (error) {
 			this.recordWorkerReplyReconciliationFailure(
 				`source:${source.agentId}`,
@@ -469,25 +450,25 @@ export class WorkerReplyRouting {
 			return;
 		}
 		for (const acknowledgement of acknowledgements) {
-			if (this.options.runsControlMessage?.(acknowledgement.messageId) === false) continue;
+			if (this.port.options.runsControlMessage?.(acknowledgement.messageId) === false) continue;
 			const failureKey = `reply:${source.agentId}:${acknowledgement.messageId}`;
 			try {
 				const request = sourceMailbox.getMessage(acknowledgement.messageId);
 				if (!request?.senderAgentId) {
 					throw new Error("Worker reply acknowledgement source request is missing routing metadata.");
 				}
-				if (request.senderAgentId === this.sessionRootAddress) {
-					this.routeWorkerReplyToSessionRoot(source, sourceMailbox, request, acknowledgement.replyContent);
-					this.workerReplyReconciliationFailures.delete(failureKey);
-					continue;
-				}
-				const target = this.requireKnownAgent(request.senderAgentId);
-				this.routeWorkerReplyToAgent(target, source.agentId, request, acknowledgement.replyContent);
-				this.workerReplyReconciliationFailures.delete(failureKey);
+				this.routeWorkerReply(
+					source,
+					sourceMailbox,
+					request,
+					acknowledgement.replyContent,
+					acknowledgement.acknowledgementId,
+				);
+				this.port.workerReplyReconciliationFailures.delete(failureKey);
 			} catch (error) {
 				if (error instanceof WorkerControlDeadLetteredError) {
 					// Already settled at the routing step; the obligation is closed, not a recurring failure.
-					this.workerReplyReconciliationFailures.delete(failureKey);
+					this.port.workerReplyReconciliationFailures.delete(failureKey);
 					continue;
 				}
 				this.recordWorkerReplyReconciliationFailure(
@@ -514,35 +495,35 @@ export class WorkerReplyRouting {
 		sourceMailbox.abandonReplyAcknowledgement(request.messageId, replyMessageId, "reply_dead_lettered", (settled) => {
 			try {
 				recordDiscardedObligations({
-					orchestrationHome: this.options.orchestrationHome,
-					parentSessionId: this.options.parentSessionId,
+					orchestrationHome: this.port.options.orchestrationHome,
+					parentSessionId: this.port.options.parentSessionId,
 					kind: "reply_dead_lettered",
 					agentId: sourceAgentId,
 					reason: "reply_dead_lettered",
 					settled: [settled],
 				});
 			} catch (error) {
-				this.options.warn?.(
+				this.port.options.warn?.(
 					`Reply ${replyMessageId} from ${sourceAgentId} was dead-lettered at its target; the obligation ledger could not be written: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			}
 		});
-		this.notifyStateChangedBestEffort();
+		this.port.notifyStateChangedBestEffort();
 		throw cause;
 	}
 
 	private recordWorkerReplyReconciliationFailure(failureKey: string, reason: string): void {
-		if (this.workerReplyReconciliationFailures.get(failureKey) === reason) return;
+		if (this.port.workerReplyReconciliationFailures.get(failureKey) === reason) return;
 		if (
-			!this.workerReplyReconciliationFailures.has(failureKey) &&
-			this.workerReplyReconciliationFailures.size >= 128
+			!this.port.workerReplyReconciliationFailures.has(failureKey) &&
+			this.port.workerReplyReconciliationFailures.size >= 128
 		) {
-			const oldest = this.workerReplyReconciliationFailures.keys().next().value;
-			if (oldest) this.workerReplyReconciliationFailures.delete(oldest);
+			const oldest = this.port.workerReplyReconciliationFailures.keys().next().value;
+			if (oldest) this.port.workerReplyReconciliationFailures.delete(oldest);
 		}
-		this.workerReplyReconciliationFailures.set(failureKey, reason);
+		this.port.workerReplyReconciliationFailures.set(failureKey, reason);
 		try {
-			this.options.warn?.(`Worker reply acknowledgement recovery failed for ${failureKey}: ${reason}`);
+			this.port.options.warn?.(`Worker reply acknowledgement recovery failed for ${failureKey}: ${reason}`);
 		} catch {
 			// Diagnostics are bounded observers; durable acknowledgement evidence remains authoritative.
 		}
@@ -555,7 +536,7 @@ export class WorkerReplyRouting {
 		replyMessageId: string,
 	): boolean {
 		if (sourceMailbox.getReplyAcknowledgementId(requestMessageId) !== replyMessageId) return false;
-		if (!this.getMailbox(targetAgentId).hasDeliveredControlReceipt(replyMessageId)) return false;
+		if (!this.port.getMailbox(targetAgentId).hasDeliveredControlReceipt(replyMessageId)) return false;
 		return sourceMailbox.commitReplyAcknowledgement(requestMessageId, replyMessageId);
 	}
 
@@ -566,8 +547,8 @@ export class WorkerReplyRouting {
 	): WorkerAgentMailbox | undefined {
 		if (reply.replyToMessageId === undefined) return undefined;
 		if (!reply.senderAgentId) throw new Error("Worker reply routing metadata is incomplete.");
-		const source = this.requireKnownAgent(reply.senderAgentId);
-		const sourceMailbox = this.getMailbox(source.agentId);
+		const source = this.port.requireKnownAgent(reply.senderAgentId);
+		const sourceMailbox = this.port.getMailbox(source.agentId);
 		const request = sourceMailbox.getMessage(reply.replyToMessageId);
 		if (request?.expectReply !== true || request.deliveredAt === undefined) {
 			throw new Error("Worker reply does not reference a delivered reply-expected message.");

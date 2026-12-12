@@ -105,8 +105,25 @@ export interface OperationGateDeps {
 	now?(): number;
 }
 
-interface Decided {
-	readonly verdict: OperationVerdict;
+/** Pending work and completed verdicts belong to one session turn, even if an old promise settles after rollover. */
+export class GateVerdicts<T> {
+	private turn?: { key: string; verdicts: Map<string, T>; assertCurrent(signal?: AbortSignal): void };
+
+	current(deps: { getTurnKey(): string }) {
+		const key = deps.getTurnKey();
+		if (this.turn?.key === key) return this.turn;
+		const turn = {
+			key,
+			verdicts: new Map<string, T>(),
+			assertCurrent: (signal?: AbortSignal) => {
+				signal?.throwIfAborted();
+				if (turn !== this.turn || key !== deps.getTurnKey())
+					throw new DOMException("The session turn changed during judgment.", "AbortError");
+			},
+		};
+		this.turn = turn;
+		return turn;
+	}
 }
 
 /** The kind of a failure for a log line. Its message is not logged: it can carry the request or the command. */
@@ -122,13 +139,11 @@ export interface PrewarmCall {
 
 export class OperationGate {
 	private readonly deps: OperationGateDeps;
-	private readonly verdicts = new Map<string, OperationVerdict>();
-	private readonly pending = new Map<string, Promise<Decided | undefined>>();
+	private readonly turns = new GateVerdicts<OperationVerdict | Promise<OperationVerdict | undefined>>();
 	private readonly cache: OperationEffectCache;
-	private turnKey: string | undefined;
 	private storeFailureReported = false;
-	/** The model that last answered. Readings are kept and read under it, so a model change never serves an older one. */
-	private answeringModel: string | undefined;
+	/** A fallback model can answer for this configured engine. A different engine must start with its own model. */
+	private lastAnswer?: { configured: string | undefined; model: string };
 
 	constructor(deps: OperationGateDeps) {
 		this.deps = deps;
@@ -137,6 +152,10 @@ export class OperationGate {
 			...(deps.now ? { now: deps.now } : {}),
 			onDurableFailure: (error) => this.reportStoreFailure(error),
 		});
+	}
+
+	private engineFor(thirdParty: boolean): OperationEffectEngine | undefined {
+		return this.deps.isGranted(thirdParty) ? undefined : this.deps.getEngine();
 	}
 
 	async check(
@@ -148,29 +167,33 @@ export class OperationGate {
 	): Promise<{ block: true; reason: string; correction?: string } | undefined> {
 		const { actor, thirdParty } = caller;
 		signal?.throwIfAborted();
+		const { verdicts, assertCurrent } = this.turns.current(this.deps);
 		await this.deps.settleOwnerPolicy?.(signal);
-		signal?.throwIfAborted();
-		if (this.deps.isGranted(thirdParty)) return undefined;
+		assertCurrent(signal);
 		// No semantic engine means deterministic gates own the call. Avoid filesystem identity work
 		// on this hot path; System One is an optional quality plane, never an execution dependency.
-		const engine = this.deps.getEngine();
+		const engine = this.engineFor(thirdParty);
 		if (!engine) return undefined;
 		const scopeCwd = this.deps.getScopeCwd();
 		const triage = triageOperation({ toolName, args, cwd, scopeCwd, tempDir: tmpdir() });
 		if (triage.kind === "decided") return undefined;
-		this.rollTurn();
 		const key = this.verdictKey(caller, toolName, args, triage);
-		let verdict = this.verdicts.get(key);
+		const saved = verdicts.get(key);
+		let verdict = saved instanceof Promise ? await saved : saved;
+		assertCurrent(signal);
 		if (!verdict) {
-			const warmed = this.pending.get(key);
-			this.pending.delete(key);
-			const decided = warmed ? await warmed : undefined;
-			signal?.throwIfAborted();
-			verdict =
-				decided?.verdict ??
-				(await this.decide(engine, toolName, triage, actor, this.requestFor(thirdParty), signal)).verdict;
-			this.verdicts.set(key, verdict);
+			verdict = await this.decide(
+				engine,
+				toolName,
+				triage,
+				actor,
+				this.requestFor(thirdParty),
+				assertCurrent,
+				signal,
+			);
+			assertCurrent(signal);
 		}
+		verdicts.set(key, verdict);
 		const shown = triage.operation.replace(/\s+/g, " ").trim();
 		// One sentence in the operator's language for the notice, in English for the model; a watch's check names the watch.
 		const told = (text: InterfaceText) =>
@@ -229,6 +252,7 @@ export class OperationGate {
 			},
 			signal,
 		);
+		assertCurrent(signal);
 		if (answer.authorized) {
 			harnessLog.info("edge", "the operator allowed a held operation", () => ({
 				tool: toolName,
@@ -249,11 +273,11 @@ export class OperationGate {
 	 * cancelled pre-warm leaves `check` to judge the call itself.
 	 */
 	prewarm(calls: readonly PrewarmCall[], caller: OperationCaller, signal?: AbortSignal): void {
-		if (signal?.aborted || this.deps.isGranted(caller.thirdParty)) return;
-		const engine = this.deps.getEngine();
+		if (signal?.aborted) return;
+		const engine = this.engineFor(caller.thirdParty);
 		if (!engine) return;
 		const scopeCwd = this.deps.getScopeCwd();
-		this.rollTurn();
+		const { verdicts: pending, assertCurrent } = this.turns.current(this.deps);
 		const todo: { key: string; toolName: string; triage: JudgedTriage }[] = [];
 		for (const call of calls) {
 			let triage: ReturnType<typeof triageOperation>;
@@ -272,9 +296,8 @@ export class OperationGate {
 			}
 			if (triage.kind === "decided") continue;
 			const key = this.verdictKey(caller, call.toolName, call.args, triage);
-			if (this.verdicts.has(key) || this.pending.has(key)) continue;
-			const effectKey = this.effectKey(engine, call.toolName, triage);
-			if (effectKey && this.cache.get(effectKey)) continue;
+			if (pending.has(key)) continue;
+			if (this.rememberedEffects(engine, call.toolName, triage)) continue;
 			todo.push({ key, toolName: call.toolName, triage });
 		}
 		if (todo.length === 0) return;
@@ -288,9 +311,11 @@ export class OperationGate {
 		// The batch asks every call against the owner's request; with none to read, each call is judged on its effects.
 		if (todo.length === 1 || request === undefined) {
 			for (const entry of todo)
-				this.pending.set(
+				pending.set(
 					entry.key,
-					this.decide(engine, entry.toolName, entry.triage, caller.actor, request, signal).catch(never),
+					this.decide(engine, entry.toolName, entry.triage, caller.actor, request, assertCurrent, signal).catch(
+						never,
+					),
 				);
 			return;
 		}
@@ -298,47 +323,42 @@ export class OperationGate {
 		let evaluation: OperationEvaluation | undefined;
 		// Every entry is decided from the one batched evaluation, which then gets one trace naming each verdict.
 		const decided = askOperationBatch(engine, {
-			entries: todo.map((entry) => ({ triage: entry.triage, toolName: entry.toolName })),
+			entries: todo,
 			request,
 			signal,
-			onModel: (model) => {
-				this.answeringModel = model;
-			},
 			onEvaluation: (returned) => {
 				evaluation = returned;
 			},
 			timeoutMs: OPERATION_JUDGMENT_TIMEOUT_MS,
 		}).then((all) => {
 			const drove: string[] = [];
-			const verdicts = todo.map((entry, index): Decided => {
-				const answers = all[index] ?? {};
-				const effects = readOperationEffects(answers);
-				this.remember(engine, entry.toolName, entry.triage, effects);
-				const verdict = verdictFromReadings(effects, readOperationRequest(answers), caller.actor);
-				this.record(entry.toolName, entry.triage, "jev", verdict, started);
+			const verdicts = todo.map((entry, index) => {
+				assertCurrent(signal);
+				const { verdict, effects } = this.decideFresh(
+					entry.toolName,
+					entry.triage,
+					caller.actor,
+					all[index] ?? {},
+					true,
+					started,
+					engine.model,
+					evaluation?.model,
+				);
 				drove.push(...operationDroveIds(effects, true, `c${index}_`));
-				return { verdict };
+				return verdict;
 			});
 			if (evaluation)
 				noteDecisionTrace(engine, evaluation, {
-					decision: verdicts.map((entry, index) => `c${index}: ${entry.verdict.action}`).join(", "),
+					decision: verdicts.map((entry, index) => `c${index}: ${entry.action}`).join(", "),
 					drove,
-					exit: verdicts.map((entry) => entry.verdict.action).join(","),
+					exit: verdicts.map((entry) => entry.action).join(","),
 					read: operationJudgmentReading,
 				});
 			return verdicts;
 		});
 		todo.forEach((entry, index) => {
-			this.pending.set(entry.key, decided.then((verdicts): Decided => verdicts[index]!).catch(never));
+			pending.set(entry.key, decided.then((verdicts) => verdicts[index]!).catch(never));
 		});
-	}
-
-	private rollTurn(): void {
-		const turnKey = this.deps.getTurnKey();
-		if (turnKey === this.turnKey) return;
-		this.verdicts.clear();
-		this.pending.clear();
-		this.turnKey = turnKey;
 	}
 
 	/** The owner's request a call is asked against; none for a call carrying a third party's words. */
@@ -352,8 +372,14 @@ export class OperationGate {
 		return `${caller.actor}\u0000${authority}\u0000${getToolExecutionKey(toolName, args)}\u0000${JSON.stringify(triage.identity)}`;
 	}
 
-	private effectKey(engine: OperationEffectEngine, toolName: string, triage: JudgedTriage): string | undefined {
-		const model = this.answeringModel ?? engine.model;
+	private rememberedEffects(engine: OperationEffectEngine, toolName: string, triage: JudgedTriage) {
+		const model =
+			this.lastAnswer && this.lastAnswer.configured === engine.model ? this.lastAnswer.model : engine.model;
+		const key = this.effectKey(model, toolName, triage);
+		return key ? this.cache.get(key) : undefined;
+	}
+
+	private effectKey(model: string | undefined, toolName: string, triage: JudgedTriage): string | undefined {
 		return model
 			? operationEffectKey({
 					model,
@@ -368,15 +394,24 @@ export class OperationGate {
 		return (this.deps.now ?? Date.now)();
 	}
 
-	private remember(
-		engine: OperationEffectEngine,
+	private decideFresh(
 		toolName: string,
 		triage: JudgedTriage,
-		effects: OperationEffectReading,
-	): void {
-		const key = this.effectKey(engine, toolName, triage);
-		const model = this.answeringModel ?? engine.model;
+		actor: OperationCaller["actor"],
+		answers: Record<string, unknown>,
+		askedRequest: boolean,
+		started: number,
+		configured: string | undefined,
+		answered: string | undefined,
+	) {
+		const model = answered || configured;
+		this.lastAnswer = model ? { configured, model } : undefined;
+		const effects = readOperationEffects(answers);
+		const key = this.effectKey(model, toolName, triage);
 		if (key && model) this.cache.set(key, model, effects);
+		const verdict = verdictFromReadings(effects, askedRequest ? readOperationRequest(answers) : undefined, actor);
+		this.record(toolName, triage, "jev", verdict, started);
+		return { verdict, effects };
 	}
 
 	private record(
@@ -428,11 +463,11 @@ export class OperationGate {
 		triage: JudgedTriage,
 		actor: "root" | "worker",
 		request: string | undefined,
+		assertCurrent: (signal?: AbortSignal) => void,
 		signal?: AbortSignal,
-	): Promise<Decided> {
+	): Promise<OperationVerdict> {
 		const started = this.now();
-		const effectKey = this.effectKey(engine, toolName, triage);
-		const remembered = effectKey ? this.cache.get(effectKey) : undefined;
+		const remembered = this.rememberedEffects(engine, toolName, triage);
 		let evaluation: OperationEvaluation | undefined;
 		const ask = (questions: readonly (typeof OPERATION_REQUEST_ID | (typeof OPERATION_EFFECT_IDS)[number])[]) =>
 			askOperation(engine, {
@@ -442,9 +477,6 @@ export class OperationGate {
 				questions,
 				signal,
 				timeoutMs: OPERATION_JUDGMENT_TIMEOUT_MS,
-				onModel: (model) => {
-					this.answeringModel = model;
-				},
 				onEvaluation: (returned) => {
 					evaluation = returned;
 				},
@@ -463,7 +495,7 @@ export class OperationGate {
 		if (remembered && operationHasNoEffect(remembered)) {
 			const verdict = verdictFromReadings(remembered, undefined, actor);
 			this.record(toolName, triage, "cache", verdict, started);
-			return { verdict };
+			return verdict;
 		}
 		try {
 			if (remembered) {
@@ -474,7 +506,7 @@ export class OperationGate {
 					try {
 						asked = readOperationRequest(await ask([OPERATION_REQUEST_ID]));
 					} catch (error) {
-						signal?.throwIfAborted();
+						assertCurrent(signal);
 						harnessLog.warn(
 							"edge",
 							"system one could not read the owner's request; the call is judged on its effects",
@@ -486,26 +518,30 @@ export class OperationGate {
 						);
 					}
 				}
+				assertCurrent(signal);
 				const verdict = verdictFromReadings(remembered, asked, actor);
 				this.record(toolName, triage, "cache", verdict, started);
 				trace(verdict, remembered, true);
-				return { verdict };
+				return verdict;
 			}
 			const answers = await ask(
 				request === undefined ? OPERATION_EFFECT_IDS : [...OPERATION_EFFECT_IDS, OPERATION_REQUEST_ID],
 			);
-			const effects = readOperationEffects(answers);
-			this.remember(engine, toolName, triage, effects);
-			const verdict = verdictFromReadings(
-				effects,
-				request === undefined ? undefined : readOperationRequest(answers),
+			assertCurrent(signal);
+			const { verdict, effects } = this.decideFresh(
+				toolName,
+				triage,
 				actor,
+				answers,
+				request !== undefined,
+				started,
+				engine.model,
+				evaluation?.model,
 			);
-			this.record(toolName, triage, "jev", verdict, started);
 			trace(verdict, effects, false);
-			return { verdict };
+			return verdict;
 		} catch (error) {
-			signal?.throwIfAborted();
+			assertCurrent(signal);
 			harnessLog.warn("edge", "system one could not judge an operation", () => ({
 				tool: toolName,
 				actor,
@@ -515,7 +551,7 @@ export class OperationGate {
 			}));
 			const verdict = unavailableOperationVerdict(error, actor);
 			this.record(toolName, triage, "outage", verdict, started);
-			return { verdict };
+			return verdict;
 		}
 	}
 }

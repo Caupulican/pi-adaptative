@@ -1,13 +1,5 @@
 import type { Transport } from "@caupulican/pi-ai";
-import {
-	Container,
-	getCapabilities,
-	type SelectItem,
-	type SettingItem,
-	SettingsList,
-	Spacer,
-	Text,
-} from "@caupulican/pi-tui";
+import { Container, getCapabilities, type SelectItem, type SettingItem, SettingsList } from "@caupulican/pi-tui";
 import { type CostGuardSettings, DEFAULT_ENABLED_COST_GUARD_MAX_TURN_USD } from "../../../core/cost-guard.ts";
 import type {
 	HmoeIndependence,
@@ -62,17 +54,18 @@ import type {
 	WarningSettings,
 	WorkerDelegationSettings,
 } from "../../../core/settings/settings-schema.ts";
+import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../core/settings/settings-schema.ts";
 import type { WorkerDelegationSettingsPatch } from "../../../core/settings/worker-delegation-settings.ts";
 import { SYSTEM_ONE_PROVIDER_CHOICES, type SystemOneProviderChoice } from "../../../core/system-one/access.ts";
 import type { ThinkingLevel } from "../../../kernel/index.ts";
 import { keyDisplayText } from "../../../presentation/keybinding-hints.ts";
-import { getSettingsListTheme, theme } from "../../../presentation/theme-model.ts";
-import { THINKING_LEVEL_DESCRIPTIONS } from "../thinking-level-descriptions.ts";
+import { getSettingsListTheme } from "../../../presentation/theme-model.ts";
+import { THINKING_LEVEL_DESCRIPTIONS, thinkingLevelOption } from "../thinking-level-descriptions.ts";
 import { AdvisorSettingsSubmenu, formatAdvisorSummary } from "./advisor-settings-submenu.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { languageSettingsItem } from "./language-settings-item.ts";
+import { SelectorHeading } from "./selector-list.ts";
 import {
-	AUTO_LEARN_CUSTOM_MODEL_VALUE,
 	ModelSelectionSubmenu,
 	SelectSubmenu,
 	SettingsListSubmenu,
@@ -304,120 +297,33 @@ function modelRouterSummary(settings: ModelRouterSettings, pool?: ModelRouterPoo
 	});
 }
 
-function buildAutoLearnModelOptions(
-	settings: AutoLearnSettings,
-	configuredModelOptions: SelectItem[] | undefined,
-	currentModelPattern: string | undefined,
-): SelectItem[] {
-	const currentValue = autoLearnModelValue(settings);
-	const options: SelectItem[] = [
-		{
-			value: DEFAULT_AUTO_LEARN_SETTINGS.model,
-			label: screenText().values.active,
-			description: currentModelPattern
-				? screenText().modelPicker.activeOptionWithModel(currentModelPattern)
-				: screenText().modelPicker.activeOption,
-		},
-	];
-	const seen = new Set(options.map((option) => option.value));
-
-	for (const option of configuredModelOptions ?? []) {
-		if (seen.has(option.value)) continue;
-		options.push(option);
-		seen.add(option.value);
-	}
-
-	if (currentValue !== DEFAULT_AUTO_LEARN_SETTINGS.model && !seen.has(currentValue)) {
-		options.push({
-			value: currentValue,
-			label: currentValue,
-			description: screenText().modelPicker.customSetting,
-		});
-		seen.add(currentValue);
-	}
-
-	options.push({
-		value: AUTO_LEARN_CUSTOM_MODEL_VALUE,
-		label: screenText().modelPicker.manualOption,
-		description: screenText().modelPicker.manualOptionDescription,
-	});
-
-	return options;
+function activeModelOption(currentModelPattern: string | undefined): SelectItem {
+	return {
+		value: DEFAULT_AUTO_LEARN_SETTINGS.model,
+		label: screenText().values.active,
+		description: currentModelPattern
+			? screenText().modelPicker.activeOptionWithModel(currentModelPattern)
+			: screenText().modelPicker.activeOption,
+	};
 }
 
-function buildModelRouterRoleModelOptions(options: {
-	currentValue: string | undefined;
-	configuredModelOptions: SelectItem[] | undefined;
-	currentModelPattern: string | undefined;
-	includeActive: boolean;
-	unsetDescription?: string;
-	/** "(AUTO)" for an auto-selected tier, "(unset)" otherwise. */
-	unsetLabel?: string;
-	/** The router's candidate pool; entries outside it are still selectable but marked. */
-	pool?: ModelRouterPoolView;
-}): SelectItem[] {
-	const modelOptions: SelectItem[] = [];
-	const seen = new Set<string>();
-
-	if (options.includeActive) {
-		modelOptions.push({
-			value: DEFAULT_AUTO_LEARN_SETTINGS.model,
-			label: screenText().values.active,
-			description: options.currentModelPattern
-				? screenText().modelPicker.activeOptionWithModel(options.currentModelPattern)
-				: screenText().modelPicker.activeOption,
-		});
-		seen.add(DEFAULT_AUTO_LEARN_SETTINGS.model);
-	} else {
-		modelOptions.push({
-			value: MODEL_ROUTER_UNSET_MODEL_VALUE,
-			label: options.unsetLabel ?? screenText().values.unset,
-			description: options.unsetDescription ?? screenText().modelPicker.clearModel,
-		});
-		seen.add(MODEL_ROUTER_UNSET_MODEL_VALUE);
-	}
-
-	// Show favorites and eligible models first; an excluded setting cannot authorize a route.
-	const configured = options.configuredModelOptions ?? [];
-	const pool = options.pool;
-	const favorites = new Set(pool?.favoriteRefs ?? []);
-	const inPool = new Set(pool?.refs ?? []);
-	const ordered = pool
-		? [
-				...configured.filter((option) => favorites.has(option.value)),
-				...configured.filter((option) => !favorites.has(option.value) && inPool.has(option.value)),
-				...configured.filter((option) => !favorites.has(option.value) && !inPool.has(option.value)),
-			]
-		: configured;
-	for (const option of ordered) {
-		if (seen.has(option.value)) continue;
+function routerModelOptions(configured: SelectItem[], pool?: ModelRouterPoolView): SelectItem[] {
+	if (!pool) return configured;
+	const favorites = new Set(pool.favoriteRefs);
+	const inPool = new Set(pool.refs);
+	// Favorites come first. Models outside the eligible pool stay selectable and marked.
+	const ordered = [
+		...configured.filter((option) => favorites.has(option.value)),
+		...configured.filter((option) => !favorites.has(option.value) && inPool.has(option.value)),
+		...configured.filter((option) => !favorites.has(option.value) && !inPool.has(option.value)),
+	];
+	return ordered.map((option) => {
 		const marks = [
 			...(favorites.has(option.value) ? [screenText().modelPicker.favoriteMark] : []),
-			...(pool && !inPool.has(option.value) ? [screenText().modelPicker.outsidePoolMark] : []),
+			...(!inPool.has(option.value) ? [screenText().modelPicker.outsidePoolMark] : []),
 		];
-		modelOptions.push(
-			marks.length > 0 ? { ...option, description: `${option.description} · ${marks.join(" · ")}` } : option,
-		);
-		seen.add(option.value);
-	}
-
-	const currentValue = options.currentValue?.trim();
-	if (currentValue && !seen.has(currentValue)) {
-		modelOptions.push({
-			value: currentValue,
-			label: currentValue,
-			description: screenText().modelPicker.customSetting,
-		});
-		seen.add(currentValue);
-	}
-
-	modelOptions.push({
-		value: AUTO_LEARN_CUSTOM_MODEL_VALUE,
-		label: screenText().modelPicker.manualOption,
-		description: screenText().modelPicker.manualOptionDescription,
+		return marks.length ? { ...option, description: `${option.description} · ${marks.join(" · ")}` } : option;
 	});
-
-	return modelOptions;
 }
 
 function buildModelRouterThinkingOptions(
@@ -430,11 +336,7 @@ function buildModelRouterThinkingOptions(
 			label: screenText().values.inherit,
 			description: inheritDescription,
 		},
-		...availableLevels.map((level) => ({
-			value: level,
-			label: level,
-			description: THINKING_LEVEL_DESCRIPTIONS[level],
-		})),
+		...availableLevels.map(thinkingLevelOption),
 	];
 }
 
@@ -461,7 +363,7 @@ export interface SettingsConfig {
 	projectContextFilesScope?: SettingsScope;
 	collapseChangelog: boolean;
 	doubleEscapeAction: "fork" | "tree" | "none";
-	treeFilterMode: "default" | "no-tools" | "user-only" | "labeled-only" | "all";
+	treeFilterMode: TreeFilterMode;
 	showHardwareCursor: boolean;
 	editorPaddingX: number;
 	autocompleteMaxVisible: number;
@@ -543,7 +445,7 @@ export interface SettingsCallbacks {
 	onProjectContextFilesChange: (mode: "off" | "on-demand", scope: SettingsScope) => void;
 	onCollapseChangelogChange: (collapsed: boolean) => void;
 	onDoubleEscapeActionChange: (action: "fork" | "tree" | "none") => void;
-	onTreeFilterModeChange: (mode: "default" | "no-tools" | "user-only" | "labeled-only" | "all") => void;
+	onTreeFilterModeChange: (mode: TreeFilterMode) => void;
 	onShowHardwareCursorChange: (enabled: boolean) => void;
 	onEditorPaddingXChange: (padding: number) => void;
 	onAutocompleteMaxVisibleChange: (maxVisible: number) => void;
@@ -1258,7 +1160,7 @@ class AutoLearnSettingsSubmenu extends SettingsListSubmenu {
 		this.scope = scope;
 		const defaults = resolveAutoLearnSettings(autonomyMode, settings);
 		const modelDescription = screenText().autoLearn.model.description(currentModelPattern);
-		const selectableModelOptions = buildAutoLearnModelOptions(this.state, modelOptions, currentModelPattern);
+		const selectableModelOptions = [activeModelOption(currentModelPattern), ...(modelOptions ?? [])];
 
 		const items: SettingItem[] = [
 			{
@@ -1285,7 +1187,7 @@ class AutoLearnSettingsSubmenu extends SettingsListSubmenu {
 				submenu: (_currentValue, done) =>
 					new ModelSelectionSubmenu(
 						selectableModelOptions,
-						autoLearnModelValue(this.state),
+						optionalStringValue(this.state.model, DEFAULT_AUTO_LEARN_SETTINGS.model),
 						(value) => {
 							this.state = { ...this.state, model: value };
 							onChange({ ...this.state }, this.scope);
@@ -1293,27 +1195,6 @@ class AutoLearnSettingsSubmenu extends SettingsListSubmenu {
 						},
 						() => done(),
 					),
-			},
-			{
-				id: "auto-learn-long-session-messages",
-				label: screenText().autoLearn.messageTrigger.label,
-				description: screenText().autoLearn.messageTrigger.description,
-				currentValue: numberSettingValue(this.state.longSessionMessages, defaults.longSessionMessages),
-				values: ["16", "32", "64", "128", "256"],
-			},
-			{
-				id: "auto-learn-context-percent",
-				label: screenText().autoLearn.contextTrigger.label,
-				description: screenText().autoLearn.contextTrigger.description,
-				currentValue: numberSettingValue(this.state.longSessionContextPercent, defaults.longSessionContextPercent),
-				values: ["50", "60", "70", "80", "85", "90"],
-			},
-			{
-				id: "auto-learn-cooldown-minutes",
-				label: screenText().autoLearn.cooldown.label,
-				description: screenText().autoLearn.cooldown.description,
-				currentValue: numberSettingValue(this.state.cooldownMinutes, defaults.cooldownMinutes),
-				values: ["15", "30", "60", "120", "240", "1440"],
 			},
 			{
 				id: "auto-learn-lease-minutes",
@@ -1346,18 +1227,11 @@ class AutoLearnSettingsSubmenu extends SettingsListSubmenu {
 				valueLabels: screenText().valueLabels.onOff,
 			},
 			{
-				id: "auto-learn-reflection-tool-calls",
-				label: screenText().autoLearn.reflectionToolTrigger.label,
-				description: screenText().autoLearn.reflectionToolTrigger.description,
-				currentValue: numberSettingValue(this.state.reflectionMinToolCalls, defaults.reflectionMinToolCalls),
+				id: "auto-learn-complex-task-tool-calls",
+				label: screenText().autoLearn.complexTaskToolCalls.label,
+				description: screenText().autoLearn.complexTaskToolCalls.description,
+				currentValue: numberSettingValue(this.state.complexTaskToolCalls, defaults.complexTaskToolCalls),
 				values: ["3", "5", "8", "12"],
-			},
-			{
-				id: "auto-learn-reflection-cooldown",
-				label: screenText().autoLearn.reflectionCooldown.label,
-				description: screenText().autoLearn.reflectionCooldown.description,
-				currentValue: numberSettingValue(this.state.reflectionCooldownMinutes, defaults.reflectionCooldownMinutes),
-				values: ["15", "30", "60", "120", "1440"],
 			},
 		];
 
@@ -1371,15 +1245,6 @@ class AutoLearnSettingsSubmenu extends SettingsListSubmenu {
 					case "auto-learn-enabled":
 						this.state = { ...this.state, enabled: newValue === "true" };
 						break;
-					case "auto-learn-long-session-messages":
-						this.state = { ...this.state, longSessionMessages: parseInt(newValue, 10) };
-						break;
-					case "auto-learn-context-percent":
-						this.state = { ...this.state, longSessionContextPercent: parseInt(newValue, 10) };
-						break;
-					case "auto-learn-cooldown-minutes":
-						this.state = { ...this.state, cooldownMinutes: parseInt(newValue, 10) };
-						break;
 					case "auto-learn-lease-minutes":
 						this.state = { ...this.state, leaseMinutes: parseInt(newValue, 10) };
 						break;
@@ -1392,12 +1257,10 @@ class AutoLearnSettingsSubmenu extends SettingsListSubmenu {
 					case "auto-learn-reflection-review":
 						this.state = { ...this.state, reflectionReview: newValue === "true" };
 						break;
-					case "auto-learn-reflection-tool-calls":
-						this.state = { ...this.state, reflectionMinToolCalls: parseInt(newValue, 10) };
+					case "auto-learn-complex-task-tool-calls":
+						this.state = { ...this.state, complexTaskToolCalls: parseInt(newValue, 10) };
 						break;
-					case "auto-learn-reflection-cooldown":
-						this.state = { ...this.state, reflectionCooldownMinutes: parseInt(newValue, 10) };
-						break;
+
 					default:
 						return;
 				}
@@ -1605,10 +1468,9 @@ class ModelRouterSettingsSubmenu extends SettingsListSubmenu {
 			poolPreference: settings.poolPreference ?? "subscription-first",
 			learningModel: settings.learningModel ?? "active",
 		};
-		const manualTiers = this.state.selectionMode === "manual";
-		const tierUnsetLabel = manualTiers ? screenText().values.unset : screenText().values.autoTier;
+		const manualTiers = () => this.state.selectionMode === "manual";
 		const tierValue = (model: string | undefined, thinking: ThinkingLevel | undefined): string =>
-			routerTierValue(model, thinking, manualTiers ? screenText().values.notSet : screenText().values.auto);
+			routerTierValue(model, thinking, manualTiers() ? screenText().values.notSet : screenText().values.auto);
 		const levelsForModel = (modelPattern: string | undefined): ThinkingLevel[] | undefined =>
 			resolveModelThinkingLevels?.(modelPattern ?? currentModelPattern);
 		const keepSupportedThinking = (
@@ -1623,54 +1485,32 @@ class ModelRouterSettingsSubmenu extends SettingsListSubmenu {
 		this.state.expensiveThinking = keepSupportedThinking(this.state.expensiveThinking, this.state.expensiveModel);
 		this.state.executorThinking = keepSupportedThinking(this.state.executorThinking, this.state.executorModel);
 		this.scope = scope;
-		const cheapModelOptions = buildModelRouterRoleModelOptions({
-			currentValue: this.state.cheapModel,
-			configuredModelOptions: modelOptions,
-			currentModelPattern,
-			includeActive: false,
-			unsetDescription: manualTiers ? screenText().modelRouter.clearCheap : screenText().modelRouter.autoSelectTier,
-			unsetLabel: tierUnsetLabel,
-			pool,
-		});
-		const mediumModelOptions = buildModelRouterRoleModelOptions({
-			currentValue: this.state.mediumModel,
-			configuredModelOptions: modelOptions,
-			currentModelPattern,
-			includeActive: false,
-			unsetDescription: manualTiers ? screenText().modelRouter.clearMedium : screenText().modelRouter.autoSelectTier,
-			unsetLabel: tierUnsetLabel,
-			pool,
-		});
-		const expensiveModelOptions = buildModelRouterRoleModelOptions({
-			currentValue: this.state.expensiveModel,
-			configuredModelOptions: modelOptions,
-			currentModelPattern,
-			includeActive: false,
-			unsetDescription: manualTiers
-				? screenText().modelRouter.clearExpensive
-				: screenText().modelRouter.autoSelectTier,
-			unsetLabel: tierUnsetLabel,
-			pool,
-		});
-		const executorModelOptions = buildModelRouterRoleModelOptions({
-			currentValue: this.state.executorModel,
-			configuredModelOptions: modelOptions,
-			currentModelPattern,
-			includeActive: false,
-			unsetDescription: screenText().modelRouter.clearExecutor,
-			pool,
-		});
-		const learningModelOptions = buildModelRouterRoleModelOptions({
-			currentValue: this.state.learningModel,
-			configuredModelOptions: modelOptions,
-			currentModelPattern,
-			includeActive: true,
-			pool,
-		});
+		const candidates = routerModelOptions(modelOptions ?? [], pool);
+		const tierOptions = (clear: string): SelectItem[] => [
+			{
+				value: MODEL_ROUTER_UNSET_MODEL_VALUE,
+				label: manualTiers() ? screenText().values.unset : screenText().values.autoTier,
+				description: manualTiers() ? clear : screenText().modelRouter.autoSelectTier,
+			},
+			...candidates,
+		];
+		const tierClearLabels = {
+			cheap: screenText().modelRouter.clearCheap,
+			medium: screenText().modelRouter.clearMedium,
+			expensive: screenText().modelRouter.clearExpensive,
+		};
+		const executorModelOptions = [
+			{
+				value: MODEL_ROUTER_UNSET_MODEL_VALUE,
+				label: screenText().values.unset,
+				description: screenText().modelRouter.clearExecutor,
+			},
+			...candidates,
+		];
+		const learningModelOptions = [activeModelOption(currentModelPattern), ...candidates];
 		const routedTierThinkingOptions = (modelPattern: string | undefined) =>
 			buildModelRouterThinkingOptions(screenText().modelRouter.inheritThinking, levelsForModel(modelPattern));
-		this.addChild(new Text(theme.bold(theme.fg("accent", screenText().rows.modelRouter.label)), 0, 0));
-		this.addChild(new Spacer(1));
+		this.addChild(new SelectorHeading(screenText().rows.modelRouter.label, ""));
 
 		const items: SettingItem[] = [
 			{
@@ -1741,96 +1581,40 @@ class ModelRouterSettingsSubmenu extends SettingsListSubmenu {
 				values: ["subscription-first", "balanced"],
 				valueLabels: screenText().valueLabels.routerPoolPreference,
 			},
-			{
-				id: "model-router-cheap",
-				label: screenText().modelRouter.cheapModel.label,
-				description: screenText().modelRouter.cheapModel.description,
-				currentValue: tierValue(this.state.cheapModel, this.state.cheapThinking),
-				submenu: (_currentValue, done) =>
-					new ModelSelectionSubmenu(
-						cheapModelOptions,
-						this.state.cheapModel ?? MODEL_ROUTER_UNSET_MODEL_VALUE,
-						(value) => {
-							const cheapModel = value === MODEL_ROUTER_UNSET_MODEL_VALUE ? undefined : value;
-							this.state = {
-								...this.state,
-								cheapModel,
-								cheapThinking: keepSupportedThinking(this.state.cheapThinking, cheapModel),
-							};
-							onChange({ ...this.state }, this.scope);
-							done(tierValue(this.state.cheapModel, this.state.cheapThinking));
-						},
-						() => done(),
-						{
-							title: screenText().modelPicker.cheap.title,
-							description: screenText().modelPicker.description,
-							customTitle: screenText().modelPicker.cheap.customTitle,
-							customDescription: screenText().modelPicker.customDescription,
-							customEmptyHint: screenText().modelPicker.emptyClears,
-							customEmptyValue: MODEL_ROUTER_UNSET_MODEL_VALUE,
-						},
-					),
-			},
-			{
-				id: "model-router-medium",
-				label: screenText().modelRouter.mediumModel.label,
-				description: screenText().modelRouter.mediumModel.description,
-				currentValue: tierValue(this.state.mediumModel, this.state.mediumThinking),
-				submenu: (_currentValue, done) =>
-					new ModelSelectionSubmenu(
-						mediumModelOptions,
-						this.state.mediumModel ?? MODEL_ROUTER_UNSET_MODEL_VALUE,
-						(value) => {
-							const mediumModel = value === MODEL_ROUTER_UNSET_MODEL_VALUE ? undefined : value;
-							this.state = {
-								...this.state,
-								mediumModel,
-								mediumThinking: keepSupportedThinking(this.state.mediumThinking, mediumModel),
-							};
-							onChange({ ...this.state }, this.scope);
-							done(tierValue(this.state.mediumModel, this.state.mediumThinking));
-						},
-						() => done(),
-						{
-							title: screenText().modelPicker.medium.title,
-							description: screenText().modelPicker.description,
-							customTitle: screenText().modelPicker.medium.customTitle,
-							customDescription: screenText().modelPicker.customDescription,
-							customEmptyHint: screenText().modelPicker.emptyClears,
-							customEmptyValue: MODEL_ROUTER_UNSET_MODEL_VALUE,
-						},
-					),
-			},
-			{
-				id: "model-router-expensive",
-				label: screenText().modelRouter.expensiveModel.label,
-				description: screenText().modelRouter.expensiveModel.description,
-				currentValue: tierValue(this.state.expensiveModel, this.state.expensiveThinking),
-				submenu: (_currentValue, done) =>
-					new ModelSelectionSubmenu(
-						expensiveModelOptions,
-						this.state.expensiveModel ?? MODEL_ROUTER_UNSET_MODEL_VALUE,
-						(value) => {
-							const expensiveModel = value === MODEL_ROUTER_UNSET_MODEL_VALUE ? undefined : value;
-							this.state = {
-								...this.state,
-								expensiveModel,
-								expensiveThinking: keepSupportedThinking(this.state.expensiveThinking, expensiveModel),
-							};
-							onChange({ ...this.state }, this.scope);
-							done(tierValue(this.state.expensiveModel, this.state.expensiveThinking));
-						},
-						() => done(),
-						{
-							title: screenText().modelPicker.expensive.title,
-							description: screenText().modelPicker.description,
-							customTitle: screenText().modelPicker.expensive.customTitle,
-							customDescription: screenText().modelPicker.customDescription,
-							customEmptyHint: screenText().modelPicker.emptyClears,
-							customEmptyValue: MODEL_ROUTER_UNSET_MODEL_VALUE,
-						},
-					),
-			},
+			...(["cheap", "medium", "expensive"] as const).map((tier): SettingItem => {
+				const modelKey = `${tier}Model` as const;
+				const thinkingKey = `${tier}Thinking` as const;
+				return {
+					id: `model-router-${tier}`,
+					label: screenText().modelRouter[modelKey].label,
+					description: screenText().modelRouter[modelKey].description,
+					currentValue: tierValue(this.state[modelKey], this.state[thinkingKey]),
+					submenu: (_currentValue, done) =>
+						new ModelSelectionSubmenu(
+							tierOptions(tierClearLabels[tier]),
+							this.state[modelKey] ?? MODEL_ROUTER_UNSET_MODEL_VALUE,
+							(value) => {
+								const model = value === MODEL_ROUTER_UNSET_MODEL_VALUE ? undefined : value;
+								this.state = {
+									...this.state,
+									[modelKey]: model,
+									[thinkingKey]: keepSupportedThinking(this.state[thinkingKey], model),
+								};
+								publishChange();
+								done(tierValue(this.state[modelKey], this.state[thinkingKey]));
+							},
+							() => done(),
+							{
+								title: screenText().modelPicker[tier].title,
+								description: screenText().modelPicker.description,
+								customTitle: screenText().modelPicker[tier].customTitle,
+								customDescription: screenText().modelPicker.customDescription,
+								customEmptyHint: screenText().modelPicker.emptyClears,
+								customEmptyValue: MODEL_ROUTER_UNSET_MODEL_VALUE,
+							},
+						),
+				};
+			}),
 			{
 				id: "model-router-executor",
 				label: screenText().modelRouter.executorModel.label,
@@ -1847,7 +1631,7 @@ class ModelRouterSettingsSubmenu extends SettingsListSubmenu {
 								executorModel,
 								executorThinking: keepSupportedThinking(this.state.executorThinking, executorModel),
 							};
-							onChange({ ...this.state }, this.scope);
+							publishChange();
 							done(routerTierValue(this.state.executorModel, this.state.executorThinking));
 						},
 						() => done(),
@@ -1872,7 +1656,7 @@ class ModelRouterSettingsSubmenu extends SettingsListSubmenu {
 						this.state.learningModel ?? DEFAULT_AUTO_LEARN_SETTINGS.model,
 						(value) => {
 							this.state = { ...this.state, learningModel: value };
-							onChange({ ...this.state }, this.scope);
+							publishChange();
 							done(optionalStringValue(this.state.learningModel, "active"));
 						},
 						() => done(),
@@ -1886,98 +1670,33 @@ class ModelRouterSettingsSubmenu extends SettingsListSubmenu {
 						},
 					),
 			},
-			{
-				id: "model-router-cheap-thinking",
-				label: screenText().modelRouter.cheapThinking.label,
-				description: screenText().modelRouter.cheapThinking.description,
-				currentValue: this.state.cheapThinking ?? screenText().values.inherit,
-				submenu: (_currentValue, done) =>
-					new SelectSubmenu(
-						screenText().modelRouter.cheapThinkingTitle,
-						screenText().modelRouter.cheapThinkingDescription,
-						routedTierThinkingOptions(this.state.cheapModel),
-						this.state.cheapThinking ?? MODEL_ROUTER_INHERIT_THINKING_VALUE,
-						(value) => {
-							this.state = {
-								...this.state,
-								cheapThinking:
-									value === MODEL_ROUTER_INHERIT_THINKING_VALUE ? undefined : (value as ThinkingLevel),
-							};
-							onChange({ ...this.state }, this.scope);
-							done(this.state.cheapThinking ?? screenText().values.inherit);
-						},
-						() => done(),
-					),
-			},
-			{
-				id: "model-router-medium-thinking",
-				label: screenText().modelRouter.mediumThinking.label,
-				description: screenText().modelRouter.mediumThinking.description,
-				currentValue: this.state.mediumThinking ?? screenText().values.inherit,
-				submenu: (_currentValue, done) =>
-					new SelectSubmenu(
-						screenText().modelRouter.mediumThinkingTitle,
-						screenText().modelRouter.mediumThinkingDescription,
-						routedTierThinkingOptions(this.state.mediumModel),
-						this.state.mediumThinking ?? MODEL_ROUTER_INHERIT_THINKING_VALUE,
-						(value) => {
-							this.state = {
-								...this.state,
-								mediumThinking:
-									value === MODEL_ROUTER_INHERIT_THINKING_VALUE ? undefined : (value as ThinkingLevel),
-							};
-							onChange({ ...this.state }, this.scope);
-							done(this.state.mediumThinking ?? screenText().values.inherit);
-						},
-						() => done(),
-					),
-			},
-			{
-				id: "model-router-expensive-thinking",
-				label: screenText().modelRouter.expensiveThinking.label,
-				description: screenText().modelRouter.expensiveThinking.description,
-				currentValue: this.state.expensiveThinking ?? screenText().values.inherit,
-				submenu: (_currentValue, done) =>
-					new SelectSubmenu(
-						screenText().modelRouter.expensiveThinkingTitle,
-						screenText().modelRouter.expensiveThinkingDescription,
-						routedTierThinkingOptions(this.state.expensiveModel),
-						this.state.expensiveThinking ?? MODEL_ROUTER_INHERIT_THINKING_VALUE,
-						(value) => {
-							this.state = {
-								...this.state,
-								expensiveThinking:
-									value === MODEL_ROUTER_INHERIT_THINKING_VALUE ? undefined : (value as ThinkingLevel),
-							};
-							onChange({ ...this.state }, this.scope);
-							done(this.state.expensiveThinking ?? screenText().values.inherit);
-						},
-						() => done(),
-					),
-			},
-			{
-				id: "model-router-executor-thinking",
-				label: screenText().modelRouter.executorThinking.label,
-				description: screenText().modelRouter.executorThinking.description,
-				currentValue: this.state.executorThinking ?? screenText().values.inherit,
-				submenu: (_currentValue, done) =>
-					new SelectSubmenu(
-						screenText().modelRouter.executorThinkingTitle,
-						screenText().modelRouter.executorThinkingDescription,
-						routedTierThinkingOptions(this.state.executorModel),
-						this.state.executorThinking ?? MODEL_ROUTER_INHERIT_THINKING_VALUE,
-						(value) => {
-							this.state = {
-								...this.state,
-								executorThinking:
-									value === MODEL_ROUTER_INHERIT_THINKING_VALUE ? undefined : (value as ThinkingLevel),
-							};
-							onChange({ ...this.state }, this.scope);
-							done(this.state.executorThinking ?? screenText().values.inherit);
-						},
-						() => done(),
-					),
-			},
+			...(["cheap", "medium", "expensive", "executor"] as const).map((tier): SettingItem => {
+				const modelKey = `${tier}Model` as const;
+				const thinkingKey = `${tier}Thinking` as const;
+				return {
+					id: `model-router-${tier}-thinking`,
+					label: screenText().modelRouter[thinkingKey].label,
+					description: screenText().modelRouter[thinkingKey].description,
+					currentValue: this.state[thinkingKey] ?? screenText().values.inherit,
+					submenu: (_currentValue, done) =>
+						new SelectSubmenu(
+							screenText().modelRouter[`${tier}ThinkingTitle`],
+							screenText().modelRouter[`${tier}ThinkingDescription`],
+							routedTierThinkingOptions(this.state[modelKey]),
+							this.state[thinkingKey] ?? MODEL_ROUTER_INHERIT_THINKING_VALUE,
+							(value) => {
+								this.state = {
+									...this.state,
+									[thinkingKey]:
+										value === MODEL_ROUTER_INHERIT_THINKING_VALUE ? undefined : (value as ThinkingLevel),
+								};
+								publishChange();
+								done(this.state[thinkingKey] ?? screenText().values.inherit);
+							},
+							() => done(),
+						),
+				};
+			}),
 			{
 				id: "model-router-fitness-gate",
 				label: screenText().modelRouter.fitnessGate.label,
@@ -2108,6 +1827,20 @@ class ModelRouterSettingsSubmenu extends SettingsListSubmenu {
 			},
 		];
 
+		const publishChange = () => {
+			for (const tier of ["cheap", "medium", "expensive", "executor"] as const) {
+				const model = this.state[`${tier}Model`];
+				const thinking = this.state[`${tier}Thinking`];
+				const modelRow = items.find((item) => item.id === `model-router-${tier}`);
+				if (modelRow)
+					modelRow.currentValue =
+						tier === "executor" ? routerTierValue(model, thinking) : tierValue(model, thinking);
+				const thinkingRow = items.find((item) => item.id === `model-router-${tier}-thinking`);
+				if (thinkingRow) thinkingRow.currentValue = thinking ?? screenText().values.inherit;
+			}
+			onChange({ ...this.state }, this.scope);
+		};
+
 		this.mountSettingsList(
 			items,
 			(id, newValue) => {
@@ -2142,7 +1875,7 @@ class ModelRouterSettingsSubmenu extends SettingsListSubmenu {
 					default:
 						return;
 				}
-				onChange({ ...this.state }, this.scope);
+				publishChange();
 			},
 			onCancel,
 		);
@@ -2327,7 +2060,7 @@ export class SettingsSelectorComponent extends Container {
 				label: screenText().rows.treeFilterMode.label,
 				description: screenText().rows.treeFilterMode.description,
 				currentValue: config.treeFilterMode,
-				values: ["default", "no-tools", "user-only", "labeled-only", "all"],
+				values: [...TREE_FILTER_MODES],
 				valueLabels: screenText().valueLabels.treeFilter,
 			},
 			{
@@ -2623,11 +2356,7 @@ export class SettingsSelectorComponent extends Container {
 					new SelectSubmenu(
 						screenText().dialogs.thinkingTitle,
 						screenText().dialogs.thinkingDescription,
-						config.availableThinkingLevels.map((level) => ({
-							value: level,
-							label: level,
-							description: THINKING_LEVEL_DESCRIPTIONS[level],
-						})),
+						config.availableThinkingLevels.map(thinkingLevelOption),
 						currentValue,
 						(value) => {
 							callbacks.onThinkingLevelChange(value as ThinkingLevel);
@@ -2900,9 +2629,7 @@ export class SettingsSelectorComponent extends Container {
 						callbacks.onDoubleEscapeActionChange(newValue as "fork" | "tree");
 						break;
 					case "tree-filter-mode":
-						callbacks.onTreeFilterModeChange(
-							newValue as "default" | "no-tools" | "user-only" | "labeled-only" | "all",
-						);
+						callbacks.onTreeFilterModeChange(newValue as TreeFilterMode);
 						break;
 					case "show-hardware-cursor":
 						callbacks.onShowHardwareCursorChange(newValue === "true");

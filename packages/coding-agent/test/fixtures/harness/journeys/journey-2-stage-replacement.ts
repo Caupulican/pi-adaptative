@@ -171,6 +171,13 @@ export async function verifyStageReplacement(world: HarnessWorld, judgments: Sta
 						.submitted,
 				).toBe(true);
 				await withDeadline(world.trace, `${label}: baseline released`, session.waitForForegroundIdle());
+				const decisions = session.systemOneController!.store.snapshot().decisions;
+				expect(
+					decisions
+						.filter((decision) => decision.stage === "postflight")
+						.map((decision) => decision.policy_result),
+					"The unchanged root result was judged once across both postflight boundaries",
+				).toEqual(["continue"]);
 				const changeGoal = (): void => {
 					const result = sameIdEdit
 						? editPersistedGoal(session, { userGoal: bWords })

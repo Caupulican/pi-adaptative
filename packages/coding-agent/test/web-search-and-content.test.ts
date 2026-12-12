@@ -15,7 +15,7 @@ import { createWebFetchTool } from "../src/core/tools/webfetch.ts";
 import { PublicWebClient } from "../src/core/web/public-web-client.ts";
 import type { PublicWebOperations } from "../src/core/web/public-web-http.ts";
 import { convertWebContentDegrading } from "../src/core/web/web-content.ts";
-import { projectWebPage, SectionNotFoundError } from "../src/core/web/web-page.ts";
+import { projectWebPage, SectionNotFoundError, safeSlicePrefix } from "../src/core/web/web-page.ts";
 import { extractWebPdf } from "../src/core/web/web-pdf.ts";
 import { configuredWebSearchProviders } from "../src/core/web/web-search-providers.ts";
 import { compactRetainedDetails } from "../src/kernel/session/message-retention.ts";
@@ -60,6 +60,28 @@ it("falls back through providers, filters and deduplicates across queries, and f
 	expect(search).toHaveBeenCalledTimes(2);
 	await expect(tool.execute("bad", { query: "", queries: ["other"] })).rejects.toThrow(/Supply query or queries/u);
 	expect(classifyCallPolicy("web_search", tool).kind).toBe("parallel_dispatch");
+});
+
+it("ranks cached evidence using the returned URL and date without exposing ranking fields", async () => {
+	const recent = new Date().toISOString();
+	const first = { title: "First", url: "https://docs.example/target", snippet: "" };
+	const second = { title: "Second", url: "https://elsewhere.example/target", snippet: "", publishedDate: recent };
+	const tool = createWebSearchTool({
+		providers: [
+			{
+				name: "Fixture",
+				search: async () => [first, { ...second, url: "https://docs.example/other", publishedDate: "2000-01-01" }],
+				redactResult: (hit) => (hit.title === "Second" ? second : hit),
+			},
+		],
+	});
+	for (const cached of [false, true]) {
+		const result = await tool.execute(`rank-${cached}`, { query: "target" });
+		expect(result.details).toHaveProperty(
+			"results",
+			[second, first].map((hit) => ({ ...hit, provider: "Fixture", cached })),
+		);
+	}
 });
 
 it("maps configured credentials to fixed HTTPS APIs with a key-free Wikipedia fallback", async () => {
@@ -148,6 +170,9 @@ it("degrades deeply nested markup to bounded plain-text conversion", () => {
 
 it("paginates from absolute heading offsets without splitting Unicode characters", () => {
 	const text = "# First\nsome preface\n## Target\n😀 next\n## Other\nignored";
+	const split = text.indexOf("😀") + 1;
+	expect(safeSlicePrefix(text, split)).toBe(text.slice(0, split - 1));
+	expect(() => projectWebPage(text, { cursor: split }, 1024)).toThrow(/character boundary/u);
 	const outline = projectWebPage(text, { outline: true }, 1024);
 	expect(outline.content).toContain(`## Target (offset ${text.indexOf("## Target")})`);
 	const first = projectWebPage(text, { section: "target" }, 13);

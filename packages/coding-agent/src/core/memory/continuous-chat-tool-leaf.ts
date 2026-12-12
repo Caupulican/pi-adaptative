@@ -1,9 +1,11 @@
 /**
- * The leaf of a tool call or tool result, built from code facts alone. A call's name and chief arguments and a result's
+ * Message leaves built without a model call. A call's name and chief arguments and a result's
  * size, head and tail are known without reading for meaning, so such a message needs no model call to reach the tree;
  * the model's summaries stay for words (the user's, the agent's, a work report).
  */
 
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
+import { tailUtf8String } from "../../kernel/utils/truncate.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { type ContinuousChatRecord, continuousChatToolOutputLabel } from "./continuous-chat-contracts.ts";
 import { continuousChatSummaryText } from "./continuous-chat-tool-output.ts";
@@ -54,10 +56,6 @@ const TOOL_ARGUMENTS: Readonly<Record<string, ToolArgumentMap>> = {
 /** Why a reader meets this line instead of the message, and how to reach the message. */
 const CALL_NOTE = "auto-summary: zoom for the exact call";
 
-function byteLength(text: string): number {
-	return Buffer.byteLength(text, "utf8");
-}
-
 function collapse(text: string): string {
 	return text.replaceAll(/\s+/g, " ").trim();
 }
@@ -65,54 +63,24 @@ function collapse(text: string): string {
 /** Longest prefix within maxBytes, with " ..." marking a cut. Never splits a code point; the result is one line. */
 export function clipUtf8SingleLine(text: string, maxBytes: number): string {
 	const singleLine = text.replaceAll(/\r?\n/g, " ");
-	if (byteLength(singleLine) <= maxBytes) return singleLine;
+	if (Buffer.byteLength(singleLine) <= maxBytes) return singleLine;
 	const suffix = " ...";
-	const budget = Math.max(0, maxBytes - byteLength(suffix));
-	let used = 0;
-	let out = "";
-	for (const char of singleLine) {
-		const charBytes = byteLength(char);
-		if (used + charBytes > budget) break;
-		out += char;
-		used += charBytes;
-	}
-	return `${out}${suffix}`;
-}
-
-function prefixUtf8(text: string, maxBytes: number): string {
-	let used = 0;
-	let out = "";
-	for (const char of text) {
-		const charBytes = byteLength(char);
-		if (used + charBytes > maxBytes) break;
-		out += char;
-		used += charBytes;
-	}
-	return out;
-}
-
-function suffixUtf8(text: string, maxBytes: number): string {
-	const characters = Array.from(text);
-	let used = 0;
-	let start = characters.length;
-	while (start > 0) {
-		const charBytes = byteLength(characters[start - 1]!);
-		if (used + charBytes > maxBytes) break;
-		used += charBytes;
-		start--;
-	}
-	return characters.slice(start).join("");
+	const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix));
+	return utf8PrefixByBytes(singleLine, budget, "source") + suffix;
 }
 
 /** Whole text when it fits the budget; otherwise its head and its tail, so neither the opening nor the ending is lost. */
 function excerpt(text: string, budget: number): string {
 	const collapsed = collapse(text);
 	if (collapsed.length === 0) return "no visible text";
-	if (byteLength(EXCERPT_TEXT_LABEL) + byteLength(collapsed) <= budget) return `${EXCERPT_TEXT_LABEL}${collapsed}`;
-	const room = Math.max(0, budget - byteLength(EXCERPT_HEAD_LABEL) - byteLength(EXCERPT_TAIL_JOINT));
+	if (Buffer.byteLength(EXCERPT_TEXT_LABEL) + Buffer.byteLength(collapsed) <= budget)
+		return `${EXCERPT_TEXT_LABEL}${collapsed}`;
+	const room = Math.max(0, budget - Buffer.byteLength(EXCERPT_HEAD_LABEL) - Buffer.byteLength(EXCERPT_TAIL_JOINT));
 	const headBytes = Math.ceil(room * HEAD_SHARE);
-	const head = prefixUtf8(collapsed, headBytes).trimEnd();
-	const tail = suffixUtf8(collapsed, room - headBytes).trimStart();
+	const head = utf8PrefixByBytes(collapsed, headBytes, "source").trimEnd();
+	// Preserve the source units even when decoding a lone surrogate would replace it.
+	const tailLength = tailUtf8String(collapsed, room - headBytes).text.length;
+	const tail = collapsed.slice(collapsed.length - tailLength).trimStart();
 	return `${EXCERPT_HEAD_LABEL}${head}${EXCERPT_TAIL_JOINT}${tail}`;
 }
 
@@ -139,7 +107,7 @@ function valueText(value: unknown, maxBytes: number): string {
 }
 
 function sizeText(value: unknown): string {
-	if (typeof value === "string") return `${byteLength(value)} bytes`;
+	if (typeof value === "string") return `${Buffer.byteLength(value)} bytes`;
 	if (Array.isArray(value)) return `${value.length} items`;
 	return valueText(value, DEFAULT_VALUE_BYTES);
 }
@@ -186,15 +154,15 @@ function toolCallLine(record: ContinuousChatRecord): string {
 	const call = splitToolCall(record);
 	if (call === undefined) {
 		const lead = `tool: continuation, ${record.textBytes} bytes, ${CALL_NOTE}. `;
-		return `${lead}${excerpt(record.text, CONTINUOUS_CHAT_NODE_TARGET_BYTES - byteLength(lead))}`;
+		return `${lead}${excerpt(record.text, CONTINUOUS_CHAT_NODE_TARGET_BYTES - Buffer.byteLength(lead))}`;
 	}
 	const args = parseArguments(call.rest);
 	if (args === undefined) {
-		const lead = `tool: ${call.name} ${byteLength(call.rest)} bytes of arguments, ${CALL_NOTE}. `;
-		return `${lead}${excerpt(call.rest, CONTINUOUS_CHAT_NODE_TARGET_BYTES - byteLength(lead))}`;
+		const lead = `tool: ${call.name} ${Buffer.byteLength(call.rest)} bytes of arguments, ${CALL_NOTE}. `;
+		return `${lead}${excerpt(call.rest, CONTINUOUS_CHAT_NODE_TARGET_BYTES - Buffer.byteLength(lead))}`;
 	}
 	const lead = `tool: ${call.name}`;
-	const room = CONTINUOUS_CHAT_NODE_TARGET_BYTES - byteLength(lead) - byteLength(` (${CALL_NOTE})`) - 1;
+	const room = CONTINUOUS_CHAT_NODE_TARGET_BYTES - Buffer.byteLength(lead) - Buffer.byteLength(` (${CALL_NOTE})`) - 1;
 	const body = clipUtf8SingleLine(argumentsText(call.name, args), Math.max(0, room));
 	return `${lead}${body.length > 0 ? ` ${body}` : ""} (${CALL_NOTE})`;
 }
@@ -203,16 +171,17 @@ function toolResultLine(record: ContinuousChatRecord): string {
 	const clipped =
 		record.toolClipping === undefined ? "" : ` (clipped from ${record.toolClipping.originalCharacters} characters)`;
 	const summaryText = continuousChatSummaryText(record);
-	const lead = `echo: ${byteLength(summaryText)} bytes${clipped}, auto-summary: zoom for ${continuousChatToolOutputLabel(record)}. `;
-	return `${lead}${excerpt(summaryText, CONTINUOUS_CHAT_NODE_TARGET_BYTES - byteLength(lead))}`;
+	const lead = `echo: ${Buffer.byteLength(summaryText)} bytes${clipped}, auto-summary: zoom for ${continuousChatToolOutputLabel(record)}. `;
+	return `${lead}${excerpt(summaryText, CONTINUOUS_CHAT_NODE_TARGET_BYTES - Buffer.byteLength(lead))}`;
 }
 
-/** Project pending and published tool leaves from the same retained record. */
-export function buildContinuousChatToolLeaf(record: ContinuousChatRecord): ContinuousChatTreeNode | undefined {
-	if (record.kind !== "tool" && record.kind !== "echo") return undefined;
-	const fits = Buffer.byteLength(renderContinuousChatLeaf(record), "utf8") <= CONTINUOUS_CHAT_NODE_MAX_BYTES;
-	return createContinuousChatLeaf(
-		record,
-		fits ? undefined : record.kind === "tool" ? toolCallLine(record) : toolResultLine(record),
-	);
+/** Pending tool previews and published leaves use the same exact-fit decision. */
+export function buildContinuousChatLeafWithoutCall(record: ContinuousChatRecord): ContinuousChatTreeNode | undefined {
+	const source = renderContinuousChatLeaf(record);
+	if (Buffer.byteLength(source) <= CONTINUOUS_CHAT_NODE_MAX_BYTES) return createContinuousChatLeaf(record, source);
+	if (record.kind === "tool") return createContinuousChatLeaf(record, toolCallLine(record));
+	if (record.kind === "echo") return createContinuousChatLeaf(record, toolResultLine(record));
+	if (record.kind === "note")
+		return createContinuousChatLeaf(record, clipUtf8SingleLine(source, CONTINUOUS_CHAT_NODE_TARGET_BYTES));
+	return undefined;
 }

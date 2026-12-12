@@ -84,20 +84,6 @@ function normalizeSearchOptions(raw: unknown): CodeModeSearchInput {
 	};
 }
 
-function linkParentAbort(parent?: AbortSignal): { controller: AbortController; unlink: () => void } {
-	const controller = new AbortController();
-	const onAbort = (): void => controller.abort(parent?.reason);
-	if (parent?.aborted) {
-		onAbort();
-		return { controller, unlink: () => {} };
-	}
-	parent?.addEventListener("abort", onAbort, { once: true });
-	return {
-		controller,
-		unlink: () => parent?.removeEventListener("abort", onAbort),
-	};
-}
-
 function createToolsObject(
 	bindings: ReturnType<typeof resolveCodeModeToolBindings>,
 	grantedMap: ReadonlyMap<string, CodeModeSourceTool>,
@@ -155,7 +141,8 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 	const grantedMap = new Map<string, CodeModeSourceTool>(
 		bindings.map((binding) => [binding.entry.name, binding.tool]),
 	);
-	const { controller: runAbort, unlink: unlinkParentAbort } = linkParentAbort(options.signal);
+	const runAbort = new AbortController();
+	const runSignal = options.signal ? AbortSignal.any([options.signal, runAbort.signal]) : runAbort.signal;
 	const ledger = new CodeModeLedger(options.onProgress);
 	const scheduler = new CodeModeScheduler();
 	const bindAssignBatch = createAssignBatchBinder();
@@ -199,7 +186,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			ledger.recordSettlement(n, toolName, "ok", startedCallMs, undefined, outcome.producer);
 			return toolResultValue(boundResultText(outcome.text), outcome.data);
 		}
-		if (runAbort.signal.aborted) {
+		if (runSignal.aborted) {
 			return failWith(
 				n,
 				toolName,
@@ -228,7 +215,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			if (!available || toolName === CODEMODE_EXECUTE_TOOL_NAME || toolName === "tool_search") {
 				ledger.markNonReadOnly();
 			}
-			if (ledger.isClosed() || runAbort.signal.aborted) {
+			if (ledger.isClosed() || runSignal.aborted) {
 				return failWith(n, toolName, "cancelled", startedCallMs, "the codemode run is ending");
 			}
 			if (toolName === CODEMODE_EXECUTE_TOOL_NAME || toolName === "tool_search") {
@@ -281,7 +268,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 			}, MAX_CODEMODE_TIMEOUT_SECONDS * 1000);
 			callTimer.unref?.();
 			callTimers.add(callTimer);
-			const callSignal = AbortSignal.any([runAbort.signal, callTimeout.signal]);
+			const callSignal = AbortSignal.any([runSignal, callTimeout.signal]);
 			const id = `${options.parentToolCallId}#${n}`;
 			const policy = classifyCallPolicy(toolName, initialTool, rawRecord);
 			const executionSignal =
@@ -322,7 +309,7 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 				) {
 					throw error;
 				}
-				if (runAbort.signal.aborted) {
+				if (runSignal.aborted) {
 					return failWith(n, toolName, "cancelled", startedCallMs, "the codemode run is ending");
 				}
 				if (callTimeout.signal.aborted) {
@@ -358,7 +345,6 @@ export function createCodeModeBridge(options: CodeModeBridgeOptions): CodeModeBr
 		for (const timer of callTimers) clearTimeout(timer);
 		callTimers.clear();
 		runAbort.abort(new Error("the codemode run ended"));
-		unlinkParentAbort();
 	};
 
 	const drain = async (signal?: AbortSignal, graceMs = 250): Promise<void> => {

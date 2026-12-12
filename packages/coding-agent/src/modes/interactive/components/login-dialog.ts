@@ -156,15 +156,7 @@ export class LoginDialogComponent extends Container implements Focusable {
 	 * Called by onDeviceCode callback - show URL and user code.
 	 */
 	showDeviceCode(info: OAuthDeviceCodeInfo): void {
-		this.resetContent();
-		this.showAddress(info.verificationUri);
-		this.contentContainer.addChild(new Spacer(1));
-		this.contentContainer.addChild(
-			new Text(theme.fg("warning", interfaceText().dialogs.login.enterCode(info.userCode)), 1, 0),
-		);
-
-		openBrowser(info.verificationUri);
-		this.tui.requestRender();
+		this.showAuth(info.verificationUri, interfaceText().dialogs.login.enterCode(info.userCode));
 	}
 
 	private clickHint(url: string): string {
@@ -237,10 +229,7 @@ export class LoginDialogComponent extends Container implements Focusable {
 			this.contentContainer.addChild(new Text(line, 1, 0));
 		}
 		this.contentContainer.addChild(new Spacer(1));
-		this.contentContainer.addChild(
-			new Text(`(${keyHint("tui.select.cancel", interfaceText().dialogs.login.toClose)})`, 1, 0),
-		);
-		this.tui.requestRender();
+		this.showCancelHint(interfaceText().dialogs.login.toClose);
 	}
 
 	/**
@@ -249,9 +238,11 @@ export class LoginDialogComponent extends Container implements Focusable {
 	showWaiting(message: string): void {
 		this.contentContainer.addChild(new Spacer(1));
 		this.contentContainer.addChild(new Text(theme.fg("dim", message), 1, 0));
-		this.contentContainer.addChild(
-			new Text(`(${keyHint("tui.select.cancel", interfaceText().dialogs.login.toCancel)})`, 1, 0),
-		);
+		this.showCancelHint(interfaceText().dialogs.login.toCancel);
+	}
+
+	private showCancelHint(label: string): void {
+		this.contentContainer.addChild(new Text(`(${keyHint("tui.select.cancel", label)})`, 1, 0));
 		this.tui.requestRender();
 	}
 

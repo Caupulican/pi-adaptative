@@ -1,9 +1,24 @@
+import { getModel } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { ANTIGRAVITY_CLIENT_CONFIG } from "../../ai/src/providers/antigravity-client-config.generated.ts";
 import { ANTIGRAVITY_CATALOG_VERSION } from "../../ai/src/utils/antigravity.ts";
 import { checkProviderAuth, refreshStaleModelCatalogs } from "../src/cli/auth-check.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
+import { requestAuthOrThrow } from "../src/core/model-registry-contract.ts";
+
+it("returns the selected registry result intact and propagates a later refusal", async () => {
+	const model = getModel("openai", "gpt-4o");
+	if (!model) throw new Error("Expected the bundled model fixture");
+	const first = { ok: true as const, model, providerAccountKey: "fixture", requestGuard: vi.fn() };
+	const getApiKeyAndHeaders = vi
+		.fn()
+		.mockResolvedValueOnce(first)
+		.mockResolvedValueOnce({ ok: false, error: "unavailable" });
+	await expect(requestAuthOrThrow({ getApiKeyAndHeaders }, model)).resolves.toBe(first);
+	await expect(requestAuthOrThrow({ getApiKeyAndHeaders }, model)).rejects.toThrow("unavailable");
+	expect(getApiKeyAndHeaders.mock.calls).toEqual([[model], [model]]);
+});
 
 it("refreshes stale catalog metadata on explicit auth check even while the token is valid", async () => {
 	const id = "google-antigravity";

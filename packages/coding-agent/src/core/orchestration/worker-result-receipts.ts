@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { readWireRecord } from "../../kernel/wire-record.ts";
 import { type ClaimReceipts, decodeClaimReceipts } from "./claim-receipts.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "./contracts.ts";
@@ -34,7 +34,7 @@ export function captureWorkerReceiptFacts(value: unknown): WorkerReceiptFacts {
 	const encoded = JSON.stringify(facts);
 	if (Buffer.byteLength(encoded, "utf8") > MAX_WORKER_RECEIPT_FACT_BYTES)
 		return { status: "unavailable", reasonCode: "receipt_facts_too_large" };
-	return { status: "captured", facts, factsDigest: createHash("sha256").update(encoded).digest("hex") };
+	return { status: "captured", facts, factsDigest: sha256Hex(encoded) };
 }
 
 /** Strict result decoding preserves absence in legacy results; no transcript-based reconstruction. */

@@ -7,6 +7,7 @@ import { CONFIG_DIR_NAME } from "../src/config.ts";
 import { CacheCustody } from "../src/core/context/cache-custody.ts";
 import { openSqliteDatabase } from "../src/core/context/sqlite-database.ts";
 import type { SemanticDecisionEngine } from "../src/core/decision/engine.ts";
+import { isDecisivelyFalse, isDecisivelyTrue, readNoul, settledAnswer } from "../src/core/decision/noul.ts";
 import { EvolutionGate } from "../src/core/learning/evolution-gate.ts";
 import { appendLearningAuditSnapshot } from "../src/core/learning/learning-audit.ts";
 import {
@@ -22,7 +23,14 @@ import {
 } from "../src/core/operator-projection/verification-calibration-store.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { computeSkillDigest } from "../src/core/skill-repair.ts";
-import { newCodeUnits, planCodeDuplicateBatches, SemanticUnitIndex } from "../src/core/system-one/code-duplicates.ts";
+import {
+	duplicateQuestionId,
+	newCodeUnits,
+	planCodeDuplicateBatches,
+	SemanticUnitIndex,
+	scanSemanticDuplicates,
+} from "../src/core/system-one/code-duplicates.ts";
+import { readOperationEffects, readOperationRequest } from "../src/core/system-one/operation-classifier.ts";
 import { MAX_PROJECTION_BYTES, StateProjector } from "../src/core/system-one/projector.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../src/core/system-one/tool-names.ts";
 import type { ExecutionState } from "../src/core/system-one/types.ts";
@@ -249,9 +257,97 @@ it("skips escaping duplicate candidates and plans complete byte-bounded pairs", 
 		const batches = planCodeDuplicateBatches(pairs, "fixture-model", (value) => value);
 		expect(batches.length).toBeGreaterThan(1);
 		expect(batches.flatMap(({ indexes }) => indexes)).toHaveLength(pairs.length);
+		expect(batches[0]!.questions[duplicateQuestionId(0, 0)]).toMatchObject({
+			instructions: expect.stringContaining("decision or workflow"),
+			criteria: {
+				true: expect.stringContaining("effect order, failure and cancellation"),
+				false: expect.stringContaining("adapter delegates"),
+			},
+		});
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
+});
+
+it("keeps recorded direction and provisional decisions distinct from decisive evidence", () => {
+	const stored = { band: "hard_fail", direction: "required_false", noul: 0 };
+	expect(isDecisivelyTrue(stored)).toBe(true);
+	expect(isDecisivelyFalse(stored)).toBe(false);
+	expect(isDecisivelyTrue({ band: "unknown", noul: 1 })).toBe(false);
+	expect(settledAnswer({ band: "soft_pass" })).toBe(true);
+	expect(isDecisivelyTrue({ band: "soft_pass" })).toBe(false);
+	expect(settledAnswer({ noul: 0.19 })).toBe(false);
+	expect(isDecisivelyFalse({ noul: 0.19 })).toBe(false);
+	expect(isDecisivelyFalse({ noul: 0.07 })).toBe(true);
+});
+
+it("requires an explicit finite model probability for operation requests and effects", () => {
+	const mechanical = { value: true };
+	expect(readNoul(mechanical, "required_true")).toBe("hard_pass");
+	for (const answer of [
+		true,
+		1,
+		mechanical,
+		{ probabilityTrue: 1 },
+		{ noul: -1, value: true },
+		{ noul: NaN },
+		{ noul: Infinity },
+		{ noul: 1.01 },
+	]) {
+		expect(readOperationRequest({ request_authorizes: answer })).toBeUndefined();
+		expect(readOperationEffects({ leaves_machine: answer }).leaves_machine).toBeUndefined();
+	}
+	expect(readOperationRequest({ request_authorizes: { noul: 1 } })).toBe(1);
+	expect(readOperationEffects({ leaves_machine: { noul: 0 } }).leaves_machine).toBe(0);
+});
+
+it("judges each cross-layer pair once and surfaces incomplete judgments", async () => {
+	const index = new SemanticUnitIndex(".", "**/*.ts", async () => []);
+	const unit = { path: "core/save.ts", name: "save", line: 1, code: "function save() { persist(); publish(); }" };
+	const candidate = {
+		path: "ui/save.ts",
+		name: "submit",
+		line: 1,
+		code: "function submit() { persist(); publish(); }",
+	};
+	const additionalPairs = [
+		{ unit, candidate },
+		{ unit: { ...candidate }, candidate: { ...unit } },
+		{ unit, candidate: unit },
+		{ unit, candidate: { ...candidate, line: 7 } },
+		{ unit, candidate: { ...candidate, name: "other" } },
+	];
+	const scan = await scanSemanticDuplicates({
+		index,
+		additionalPairs,
+		controller: {
+			evaluateCodeDuplicates: async () => ({
+				[duplicateQuestionId(0, 0)]: { noul: 1 },
+				[duplicateQuestionId(1, 0)]: { noul: 1.5 },
+			}),
+		},
+	});
+	expect(scan).toMatchObject({ units: 4, pairs: 3, requests: 1, failedRequests: 1 });
+	expect(scan.verdicts.map(({ band }) => band)).toEqual(["hard_pass", "missing", "missing"]);
+	const limited = await scanSemanticDuplicates({
+		index,
+		additionalPairs: [
+			{ unit, candidate: { ...candidate, code: "x".repeat(30_000) } },
+			{ unit, candidate: { ...candidate, line: 7 } },
+		],
+		controller: { evaluateCodeDuplicates: async () => ({ [duplicateQuestionId(0, 0)]: { noul: 0.99 } }) },
+	});
+	expect(limited.verdicts.map((item) => item.band)).toEqual(["hard_pass", "oversized"]);
+	const failed = await scanSemanticDuplicates({
+		index,
+		additionalPairs: [{ unit, candidate }],
+		controller: {
+			evaluateCodeDuplicates: async () => {
+				throw new Error("unavailable");
+			},
+		},
+	});
+	expect(failed).toMatchObject({ failedRequests: 1, verdicts: [{ unit, candidate, band: "missing" }] });
 });
 
 it("steers uncertain evolution and requires exact rollback before admission", async () => {

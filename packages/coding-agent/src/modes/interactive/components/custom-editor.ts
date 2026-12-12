@@ -1,5 +1,15 @@
-import { Editor, type EditorOptions, type EditorTheme, type TUI } from "@caupulican/pi-tui";
+import { Editor, type EditorComponent, type EditorOptions, type EditorTheme, type TUI } from "@caupulican/pi-tui";
 import type { AppKeybinding, KeybindingsManager } from "../../../core/keybindings.ts";
+import type { OwnerWords } from "../../../core/learning/owner-evidence-ledger.ts";
+
+export function expandedEditorText(editor: EditorComponent): string {
+	return editor.getExpandedText?.() ?? editor.getText();
+}
+
+/** A collapsed paste must travel with its expanded text and original pasted ranges. */
+export function editorWords(editor: EditorComponent): OwnerWords {
+	return { text: expandedEditorText(editor), pasted: editor.getPastedRanges?.() };
+}
 
 /**
  * Custom editor that handles app-level keybindings for coding-agent.

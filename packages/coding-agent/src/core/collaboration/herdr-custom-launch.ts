@@ -1,6 +1,11 @@
-import { type CollaborationAgent, CollaborationBackendError, type CollaborationStart } from "./backend.ts";
-import type { HerdrEventChannel } from "./herdr-channel.ts";
-import { herdrRecord, parseHerdrAgent, parseHerdrPane } from "./herdr-codec.ts";
+import {
+	type CollaborationAgent,
+	CollaborationBackendError,
+	type CollaborationStart,
+	samePaneOccupant,
+} from "./backend.ts";
+import { type HerdrEventChannel, subscribeHerdrPaneEvents } from "./herdr-channel.ts";
+import { herdrRecord, isHerdrStopped, parseHerdrAgentReply, parseHerdrPane } from "./herdr-codec.ts";
 
 /** Explicit trusted wrapper commands retain the same pane/occupant event fence as native launches. */
 export async function launchHerdrCommand(
@@ -15,23 +20,18 @@ export async function launchHerdrCommand(
 		!agent.launchPending &&
 		(input.kind !== "pi" || agent.interactiveReady) &&
 		agent.stateChangeSequence > initialSequence &&
-		(agent.status === "blocked" || agent.status === "idle" || agent.status === "done");
-	if (rawPane.agent)
+		isHerdrStopped(agent.status);
+	if (before.paneId !== input.paneId || rawPane.agent)
 		throw new CollaborationBackendError(
 			"pane_busy",
-			"Custom collaboration launch requires an unoccupied shell pane.",
+			"Custom collaboration launch requires the requested unoccupied shell pane.",
 			"not-submitted",
 		);
 	let submitted = false;
 	let checking = false;
 	let pendingEvent = false;
 	let terminal = false;
-	let resolveReady: ((agent: CollaborationAgent) => void) | undefined;
-	let rejectReady: ((error: Error) => void) | undefined;
-	const ready = new Promise<CollaborationAgent>((resolve, reject) => {
-		resolveReady = resolve;
-		rejectReady = reject;
-	});
+	const { promise: ready, resolve: resolveReady, reject: rejectReady } = Promise.withResolvers<CollaborationAgent>();
 	void ready.catch(() => {});
 	const check = () => {
 		if (terminal || !submitted) return;
@@ -44,8 +44,8 @@ export async function launchHerdrCommand(
 			.request("agent.get", { target: before.paneId })
 			.then(
 				async (reply) => {
-					const current = parseHerdrAgent(herdrRecord(reply).agent);
-					if (current.terminalId !== before.terminalId || (current.kind && current.kind !== input.kind))
+					const current = parseHerdrAgentReply(reply);
+					if (!samePaneOccupant(current, before) || (current.kind && current.kind !== input.kind))
 						throw new CollaborationBackendError(
 							"occupant_changed",
 							"The custom command launched an unexpected agent.",
@@ -55,11 +55,10 @@ export async function launchHerdrCommand(
 					// already settled, so renaming now would mutate an agent whose admission was
 					// abandoned, on a connection the caller's finally is closing.
 					if (terminal) return;
-					const named = parseHerdrAgent(
-						herdrRecord(await connection.request("agent.rename", { target: before.paneId, name: input.name }))
-							.agent,
+					const named = parseHerdrAgentReply(
+						await connection.request("agent.rename", { target: before.paneId, name: input.name }),
 					);
-					if (named.terminalId !== before.terminalId || named.kind !== input.kind || named.name !== input.name)
+					if (!samePaneOccupant(named, before) || named.kind !== input.kind || named.name !== input.name)
 						throw new CollaborationBackendError(
 							"occupant_changed",
 							"Custom agent identity changed during admission.",
@@ -67,13 +66,13 @@ export async function launchHerdrCommand(
 					if (!isStoppedCandidate(named)) return;
 					terminal = true;
 					if (named.status === "blocked")
-						rejectReady?.(
+						rejectReady(
 							new CollaborationBackendError(
 								"agent_not_ready",
 								"Custom agent started but needs a question answered before dispatch.",
 							),
 						);
-					else resolveReady?.(named);
+					else resolveReady(named);
 				},
 				(error) => {
 					// A status event with no matching agent is not readiness evidence. Connection termination is terminal.
@@ -82,7 +81,7 @@ export async function launchHerdrCommand(
 			)
 			.catch((error) => {
 				terminal = true;
-				rejectReady?.(error instanceof Error ? error : new Error("Custom collaboration launch failed."));
+				rejectReady(error instanceof Error ? error : new Error("Custom collaboration launch failed."));
 			})
 			.finally(() => {
 				checking = false;
@@ -97,7 +96,7 @@ export async function launchHerdrCommand(
 			const event = herdrRecord(value);
 			if (event.error) {
 				terminal = true;
-				rejectReady?.(
+				rejectReady(
 					new CollaborationBackendError(
 						"connection_closed",
 						"Custom launch connection ended; the command is not replayed.",
@@ -109,7 +108,7 @@ export async function launchHerdrCommand(
 			if (data.pane_id !== before.paneId) return;
 			if (event.event === "pane_exited" || event.event === "pane_closed") {
 				terminal = true;
-				rejectReady?.(
+				rejectReady(
 					new CollaborationBackendError("occupant_changed", "Custom collaboration pane closed during startup."),
 				);
 				return;
@@ -117,18 +116,11 @@ export async function launchHerdrCommand(
 			check();
 		} catch (error) {
 			terminal = true;
-			rejectReady?.(error instanceof Error ? error : new Error("Malformed launch event."));
+			rejectReady(error instanceof Error ? error : new Error("Malformed launch event."));
 		}
 	});
 	try {
-		await connection.request("events.subscribe", {
-			subscriptions: [
-				{ type: "pane.agent_status_changed", pane_id: before.paneId },
-				{ type: "pane.agent_detected" },
-				{ type: "pane.exited" },
-				{ type: "pane.closed" },
-			],
-		});
+		await subscribeHerdrPaneEvents(connection, before.paneId);
 		const currentPane = herdrRecord(
 			herdrRecord(await connection.request("pane.get", { pane_id: before.paneId })).pane,
 		);
@@ -141,7 +133,7 @@ export async function launchHerdrCommand(
 				"The shell pane terminated before the custom launch command was sent.",
 				"not-submitted",
 			);
-		if (parseHerdrPane(currentPane).terminalId !== before.terminalId || currentPane.agent)
+		if (!samePaneOccupant(parseHerdrPane(currentPane), before) || currentPane.agent)
 			throw new CollaborationBackendError(
 				"pane_busy",
 				"The shell pane changed before custom launch.",

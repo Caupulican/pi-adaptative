@@ -77,28 +77,15 @@ export class BoundedCompletionUsage implements ProviderResponseObserver {
 		this.responses.assertNoFailure();
 	}
 
-	/**
-	 * The loop hooks of a completion that ends in one structured submission:
-	 * - every request is priced and admitted here;
-	 * - every dispatch re-checks the allowance and `assertCurrent`;
-	 * - a tool call re-checks only `assertCurrent`: it runs on a response already received, so that response's own
-	 *   measured charge never blocks it (a failed allowance refuses the next dispatch instead);
-	 * - the submission must be the only tool call of its message (`reason` tells the model so).
-	 */
-	submissionHooks(
-		reason: string,
+	/** Recheck freshness on preflight and dispatch. An outstanding response can still settle after release. */
+	requestHooks(
 		assertCurrent?: () => void,
-	): Required<
-		Pick<AgentLoopConfig, "beforeToolCall" | "requestPreflight" | "requestGuard" | "providerResponseObserver">
-	> {
+	): Required<Pick<AgentLoopConfig, "requestPreflight" | "requestGuard" | "providerResponseObserver">> {
 		return {
-			beforeToolCall: async (context) => {
+			requestPreflight: (request) => {
 				assertCurrent?.();
-				return context.assistantMessage.content.filter((part) => part.type === "toolCall").length === 1
-					? undefined
-					: { block: true, reason };
+				return this.preflight(request);
 			},
-			requestPreflight: (request) => this.preflight(request),
 			requestGuard: () => {
 				assertCurrent?.();
 				this.assertDispatchHealthy();

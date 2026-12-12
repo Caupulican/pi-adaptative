@@ -3,6 +3,7 @@
  * how outcomes teach model choice (the outcome ledger). Every field is optional; the defaults run hands-off.
  */
 
+import { isRecordObject } from "../util/value-guards.ts";
 export interface WorkerOutcomeEscalationSettings {
 	/** default: true; false keeps every outcome's next step at the owner or the parent, never an automatic rerun */
 	enabled?: boolean;
@@ -50,6 +51,12 @@ interface NumberField {
 	readonly integer: boolean;
 }
 
+function outcomeSection(value: unknown, path: string, report: Reporter): Record<string, unknown> | undefined {
+	if (value === undefined || isRecordObject(value)) return value;
+	report?.(`${path} must be an object; the configured value was ignored`);
+	return undefined;
+}
+
 function normalizeSection<T extends object>(
 	value: unknown,
 	path: string,
@@ -57,12 +64,8 @@ function normalizeSection<T extends object>(
 	numbers: readonly NumberField[],
 	report: Reporter,
 ): T | undefined {
-	if (value === undefined) return undefined;
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
-		report?.(`${path} must be an object; the configured value was ignored`);
-		return undefined;
-	}
-	const record = value as Record<string, unknown>;
+	const record = outcomeSection(value, path, report);
+	if (!record) return undefined;
 	const normalized: Record<string, boolean | number> = {};
 	for (const key of booleans) {
 		if (!Object.hasOwn(record, key)) continue;
@@ -89,12 +92,8 @@ function normalizeSection<T extends object>(
 
 /** Validate one precedence layer's `workerDelegation.outcomes`; malformed fields are dropped and reported. */
 export function normalizeWorkerOutcomeSettings(value: unknown, report?: Reporter): WorkerOutcomeSettings | undefined {
-	if (value === undefined) return undefined;
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
-		report?.("workerDelegation.outcomes must be an object; the configured value was ignored");
-		return undefined;
-	}
-	const record = value as Record<string, unknown>;
+	const record = outcomeSection(value, "workerDelegation.outcomes", report);
+	if (!record) return undefined;
 	const escalation = normalizeSection<WorkerOutcomeEscalationSettings>(
 		record.escalation,
 		"workerDelegation.outcomes.escalation",

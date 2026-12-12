@@ -1,18 +1,19 @@
+import type { TLocalizedValidationError } from "typebox/error";
 import type { Tool } from "../../types.ts";
 import { escapeRegExp } from "../regexp.ts";
 import { getValidator } from "../validator-cache.ts";
-import { isRecord } from "../value-guards.ts";
+import { asRecord, isRecord } from "../value-guards.ts";
 import {
 	analyzeToolArgumentErrors,
+	arrayIndex,
+	findNormalizedEnumValue,
 	formatRepairPath,
-	getEnumValues,
 	getSchemaTypes,
 	getValueAtPath,
-	isJsonSchemaObject,
+	isEmptyObject,
+	isScalarValue,
 	type JsonSchemaObject,
-	normalizeEnumValue,
 	type ToolRepairIssue,
-	type ValidationErrorLike,
 } from "./analyzer.ts";
 import type { ToolRepairModeName } from "./registry.ts";
 
@@ -39,74 +40,17 @@ export interface ToolRepairResult {
 }
 
 export interface RepairToolArgumentsOptions {
+	/** A selected union branch supplies diagnostics. Only the whole tool schema can accept a repair. */
+	wholeValidator?: ReturnType<typeof getValidator>;
+	repairEnabled?: boolean;
 	/** Test-only instrumentation: called once per attempted pass with its zero-based index. */
 	onPass?: (pass: number) => void;
-}
-
-type RepairPathTarget = { container: unknown[]; key: number } | { container: Record<string, unknown>; key: string };
-
-function resolveRepairPathTarget(
-	target: Record<string, unknown>,
-	path: readonly string[],
-): RepairPathTarget | undefined {
-	if (path.length === 0) return undefined;
-	let cursor: unknown = target;
-	for (let index = 0; index < path.length - 1; index++) {
-		const segment = path[index];
-		if (Array.isArray(cursor)) {
-			const arrayIndex = Number(segment);
-			if (!Number.isInteger(arrayIndex)) return undefined;
-			cursor = cursor[arrayIndex];
-		} else if (isRecord(cursor)) {
-			cursor = cursor[segment];
-		} else {
-			return undefined;
-		}
-	}
-
-	const finalSegment = path[path.length - 1];
-	if (Array.isArray(cursor)) {
-		const arrayIndex = Number(finalSegment);
-		return Number.isInteger(arrayIndex) ? { container: cursor, key: arrayIndex } : undefined;
-	}
-	if (isRecord(cursor)) {
-		return { container: cursor, key: finalSegment };
-	}
-	return undefined;
-}
-
-function setValueAtPath(target: Record<string, unknown>, path: readonly string[], value: unknown): boolean {
-	const resolved = resolveRepairPathTarget(target, path);
-	if (!resolved) return false;
-	if (Array.isArray(resolved.container)) {
-		resolved.container[resolved.key as number] = value;
-	} else {
-		resolved.container[resolved.key as string] = value;
-	}
-	return true;
-}
-
-function deleteValueAtPath(target: Record<string, unknown>, path: readonly string[]): boolean {
-	const resolved = resolveRepairPathTarget(target, path);
-	if (!resolved) return false;
-	if (Array.isArray(resolved.container)) {
-		resolved.container.splice(resolved.key as number, 1);
-	} else {
-		delete resolved.container[resolved.key as string];
-	}
-	return true;
-}
-
-function findNormalizedEnumValue(schema: JsonSchemaObject, value: string): string | undefined {
-	const normalized = normalizeEnumValue(value);
-	const matches = getEnumValues(schema).filter((candidate) => normalizeEnumValue(candidate) === normalized);
-	return matches.length === 1 ? matches[0] : undefined;
 }
 
 function parsedContainerMatchesSchemaType(parsed: unknown, schema: JsonSchemaObject): boolean {
 	const expectedTypes = getSchemaTypes(schema);
 	if (expectedTypes.includes("array") && !Array.isArray(parsed)) return false;
-	if (expectedTypes.includes("object") && (!isRecord(parsed) || Array.isArray(parsed))) return false;
+	if (expectedTypes.includes("object") && !isRecord(parsed)) return false;
 	return true;
 }
 
@@ -196,7 +140,7 @@ function parseNumber(value: string, schema: JsonSchemaObject): number | undefine
 }
 
 function coerceStringifiedNumberArray(value: unknown, schema: JsonSchemaObject): unknown[] | undefined {
-	if (!Array.isArray(value) || !isJsonSchemaObject(schema.items)) return undefined;
+	if (!Array.isArray(value) || !isRecord(schema.items)) return undefined;
 	const itemTypes = getSchemaTypes(schema.items);
 	if (!itemTypes.some((type) => type === "number" || type === "integer")) return undefined;
 	const numbers: number[] = [];
@@ -234,13 +178,9 @@ function transformValue(
 		case "singleObjectWrap":
 			return isRecord(issue.value) ? { type: "set", value: [issue.value] } : undefined;
 		case "bareScalarWrap":
-			return ["string", "number", "boolean"].includes(typeof issue.value)
-				? { type: "set", value: [issue.value] }
-				: undefined;
+			return isScalarValue(issue.value) ? { type: "set", value: [issue.value] } : undefined;
 		case "emptyObjectPlaceholder":
-			return !issue.required && isRecord(issue.value) && Object.keys(issue.value).length === 0
-				? { type: "delete" }
-				: undefined;
+			return !issue.required && isEmptyObject(issue.value) ? { type: "delete" } : undefined;
 		case "numberFromString": {
 			const parsed = typeof issue.value === "string" ? parseNumber(issue.value, issue.schema) : undefined;
 			return parsed === undefined ? undefined : { type: "set", value: parsed };
@@ -285,19 +225,21 @@ function applyTransform(
 	mode: ToolRepairModeName,
 ): Record<string, unknown> | undefined {
 	const transform = transformValue(issue, mode);
-	if (!transform) return undefined;
-	if (transform.type === "delete") {
-		return deleteValueAtPath(candidate, issue.path) ? candidate : undefined;
-	}
-	if (transform.value === undefined) return undefined;
-	if (issue.path.length === 0) {
-		return isRecord(transform.value) ? transform.value : undefined;
-	}
-	return setValueAtPath(candidate, issue.path, transform.value) ? candidate : undefined;
-}
-
-function refreshIssueValue(candidate: Record<string, unknown>, issue: ToolRepairIssue): ToolRepairIssue {
-	return { ...issue, value: getValueAtPath(candidate, issue.path) };
+	if (!transform || (transform.type === "set" && transform.value === undefined)) return undefined;
+	const path = issue.path;
+	if (!path.length) return transform.type === "set" ? asRecord(transform.value) : undefined;
+	const parent = getValueAtPath(candidate, path.slice(0, -1));
+	const key = path[path.length - 1];
+	if (Array.isArray(parent)) {
+		const index = arrayIndex(key);
+		if (index === undefined) return undefined;
+		if (transform.type === "delete") parent.splice(index, 1);
+		else parent[index] = transform.value;
+	} else if (isRecord(parent)) {
+		if (transform.type === "delete") delete parent[key];
+		else parent[key] = transform.value;
+	} else return undefined;
+	return candidate;
 }
 
 const PROPERTY_ALIAS_GROUPS: readonly (readonly string[])[] = [
@@ -313,13 +255,13 @@ function collectSchemaProperties(schema: JsonSchemaObject): Record<string, JsonS
 	const properties: Record<string, JsonSchemaObject> = {};
 	if (schema.properties) {
 		for (const [key, prop] of Object.entries(schema.properties)) {
-			if (isJsonSchemaObject(prop)) properties[key] = prop;
+			if (isRecord(prop)) properties[key] = prop;
 		}
 	}
 	for (const sub of [schema.allOf, schema.anyOf, schema.oneOf]) {
 		if (Array.isArray(sub)) {
 			for (const item of sub) {
-				if (isJsonSchemaObject(item)) {
+				if (isRecord(item)) {
 					Object.assign(properties, collectSchemaProperties(item));
 				}
 			}
@@ -348,7 +290,7 @@ function normalizePropertyCaseAtPath(
 	repairs: AppliedToolRepair[],
 ): void {
 	if (Array.isArray(value)) {
-		if (!isJsonSchemaObject(schema.items)) return;
+		if (!isRecord(schema.items)) return;
 		for (let index = 0; index < value.length; index++) {
 			normalizePropertyCaseAtPath(value[index], schema.items, [...path, String(index)], repairs);
 		}
@@ -395,74 +337,99 @@ function normalizePropertyCaseAtPath(
 }
 
 function normalizePropertyCase(args: Record<string, unknown>, schema: Tool["parameters"]): AppliedToolRepair[] {
-	if (!isRecord(args) || !isJsonSchemaObject(schema)) return [];
+	if (!isRecord(args) || !isRecord(schema)) return [];
 	const repairs: AppliedToolRepair[] = [];
 	normalizePropertyCaseAtPath(args, schema, [], repairs);
 	return repairs;
 }
 
-function validationErrorsForCandidate(
-	schema: Tool["parameters"],
-	candidate: Record<string, unknown>,
-): ValidationErrorLike[] | undefined {
-	try {
-		const validator = getValidator(schema);
-		return [...validator.Errors(candidate)].map((error) => ({
-			instancePath: error.instancePath,
-			keyword: error.keyword,
-			message: error.message,
-		}));
-	} catch {
-		return undefined;
+function normalizeValidationErrors(errors: TLocalizedValidationError[]): TLocalizedValidationError[] {
+	// TypeBox reports a false-schema child and an additionalProperties parent for
+	// the same rejection. Keep the actionable parent, without hiding independent
+	// false schemas or errors from another schema branch at the same instance path.
+	const coveredFalseSchemas = new Set<string>();
+	for (const error of errors) {
+		if (error.keyword !== "additionalProperties") continue;
+		for (const property of error.params.additionalProperties) {
+			coveredFalseSchemas.add(
+				JSON.stringify([`${error.schemaPath}/additionalProperties`, `${error.instancePath}/${property}`]),
+			);
+		}
 	}
+	return errors.filter(
+		(error) =>
+			error.keyword !== "boolean" ||
+			!coveredFalseSchemas.has(JSON.stringify([error.schemaPath, error.instancePath])),
+	);
 }
 
+/** Analyze the original arguments once, even when the caller has disabled repairs. */
 export function repairToolArguments(
 	toolName: string,
 	schema: Tool["parameters"],
 	args: Record<string, unknown>,
-	errors: readonly ValidationErrorLike[],
-	checkWholeArgs: (candidate: Record<string, unknown>) => boolean,
 	options?: RepairToolArgumentsOptions,
-): ToolRepairResult | undefined {
+) {
+	const validator = getValidator(schema);
+	const whole = options?.wholeValidator ?? validator;
+	function inspect(value: Record<string, unknown>) {
+		const errors = normalizeValidationErrors([...validator.Errors(value)]);
+		return { errors, issues: analyzeToolArgumentErrors(toolName, schema, value, errors) };
+	}
+	const initial = inspect(args);
+	const failure = {
+		validationErrors: initial.errors,
+		modes: initial.issues.flatMap((issue) => issue.modes),
+		repaired: undefined,
+	};
+	if (options?.repairEnabled === false) return failure;
 	let candidate = structuredClone(args);
-	const repairsApplied: ToolRepairModeName[] = [];
 	const repairs: AppliedToolRepair[] = [];
-	let currentErrors: readonly ValidationErrorLike[] = errors;
-
+	let issues = initial.issues;
+	function success() {
+		const repaired: ToolRepairResult = {
+			args: candidate,
+			repairs,
+			repairsApplied: repairs.map((repair) => repair.name),
+		};
+		return { ...failure, repaired };
+	}
+	function reanalyze(): boolean {
+		try {
+			const current = inspect(candidate);
+			issues = current.issues;
+			return current.errors.length > 0;
+		} catch {
+			return false;
+		}
+	}
 	for (let pass = 0; pass < MAX_REPAIR_PASSES; pass++) {
 		options?.onPass?.(pass);
 		const caseRepairs = normalizePropertyCase(candidate, schema);
 		if (caseRepairs.length > 0) {
-			repairsApplied.push(...caseRepairs.map((repair) => repair.name));
 			repairs.push(...caseRepairs);
-			if (checkWholeArgs(candidate)) return { args: candidate, repairsApplied, repairs };
-			currentErrors = validationErrorsForCandidate(schema, candidate) ?? currentErrors;
+			if (whole.Check(candidate)) return success();
+			if (!reanalyze()) return failure;
 		}
 
-		const issues = analyzeToolArgumentErrors(toolName, schema, candidate, currentErrors);
 		let transformed = false;
 		for (const issue of issues) {
 			if (issue.modes.includes("nullRequiredBounce")) continue;
-			const currentIssue = refreshIssueValue(candidate, issue);
+			// An earlier repair may have replaced a parent. Always read from the working clone.
+			const currentIssue = { ...issue, value: getValueAtPath(candidate, issue.path) };
 			for (const mode of currentIssue.modes) {
-				if (mode === "nullRequiredBounce") continue;
 				const nextCandidate = applyTransform(candidate, currentIssue, mode);
 				if (!nextCandidate) continue;
 				candidate = nextCandidate;
-				repairsApplied.push(mode);
-				repairs.push({ name: mode, path: formatRepairPath(currentIssue.path) });
+				repairs.push({ name: mode, path: currentIssue.pathText });
 				transformed = true;
 				break;
 			}
 		}
 
-		if (checkWholeArgs(candidate)) return { args: candidate, repairsApplied, repairs };
-		if (!transformed) return undefined;
-		const nextErrors = validationErrorsForCandidate(schema, candidate);
-		if (!nextErrors || nextErrors.length === 0) return undefined;
-		currentErrors = nextErrors;
+		if (whole.Check(candidate)) return success();
+		if (!transformed || pass + 1 === MAX_REPAIR_PASSES || !reanalyze()) return failure;
 	}
 
-	return undefined;
+	return failure;
 }

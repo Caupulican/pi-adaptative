@@ -1,4 +1,4 @@
-import { type Component, Container, truncateToWidth } from "@caupulican/pi-tui";
+import { Box, type Component, Container, truncateToWidth } from "@caupulican/pi-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { formatKeyText } from "../../../presentation/keybinding-hints.ts";
@@ -11,11 +11,17 @@ export interface TranscriptPagerOptions {
 	onClose: () => void;
 }
 
-/** A container's own aggregate revision moves during render, so only an explicit override can key a cache. */
-function revisionOf(component: Component): number | undefined {
-	if (!(component instanceof Container)) return component.renderRevision;
-	const prototype = Object.getPrototypeOf(component);
-	if (prototype === Container.prototype || !Object.hasOwn(prototype, "renderRevision")) return undefined;
+/** Aggregate revisions move during render. The conversation frame also skips aggregate Box revisions. */
+export function transcriptRowRevision(component: Component, boxes: "aggregate" | "explicit"): number | undefined {
+	if (component instanceof Container || (boxes === "explicit" && component instanceof Box)) {
+		const prototype = Object.getPrototypeOf(component);
+		if (
+			prototype === Container.prototype ||
+			prototype === Box.prototype ||
+			!Object.hasOwn(prototype, "renderRevision")
+		)
+			return undefined;
+	}
 	return component.renderRevision;
 }
 
@@ -126,7 +132,7 @@ export class TranscriptPager implements Component {
 			const children = this.source.children;
 			const lines: string[] = [];
 			for (const child of children) {
-				const rev = revisionOf(child);
+				const rev = transcriptRowRevision(child, "aggregate");
 				const cached = this.childCache.get(child);
 				let childLines: string[];
 				if (cached && rev !== undefined && cached.width === width && cached.revision === rev) {

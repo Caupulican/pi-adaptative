@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { readHistoricalWorkerAccountingState } from "../src/core/cost/worker-accounting-state.ts";
 import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts";
 import {
@@ -14,6 +14,10 @@ import {
 	toJsonObject,
 } from "../src/core/orchestration/contracts.ts";
 import type { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
+
+import { ModelTransferRuntime } from "../src/core/orchestration/model-transfer-runtime.ts";
+import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
+import { reduceOrchestrationEvent } from "../src/core/orchestration/task-runtime-reducer.ts";
 
 const task = { taskId: "task", objectiveId: "objective" };
 const dispatch = { instructions: "Read src/limits.ts.", resourcePointerIds: [] };
@@ -146,6 +150,84 @@ it.each([0, 4, 5, 7])(
 	},
 );
 
+it("keeps historical and live charges identical for late reports, tool time and replay", () => {
+	const journal = events().slice(0, 3);
+	const registered = { ...journal[2]!, aggregateId: "source" };
+	const initial = emptyProjection();
+	initial.lastOrdinal = 2;
+	initial.attempts = {
+		source: {
+			attemptId: "source",
+			taskId: "task",
+			status: "running",
+			checkpointIds: [],
+			dispatch: { ...dispatch, taskId: "task", profileId: "worker" },
+			createdAt: recordedAt,
+			updatedAt: recordedAt,
+			lease: {
+				...sourceGeneration,
+				attemptId: "source",
+				ownerId: "owner",
+				issuedAt: recordedAt,
+				expiresAt: "2026-11-20T00:01:00.000Z",
+			},
+		},
+	};
+	expect(() => reduceOrchestrationEvent(initial, { ...registered, aggregateId: "other" })).toThrow(
+		"does not match aggregate",
+	);
+	expect(() =>
+		reduceOrchestrationEvent(
+			{ ...initial, attempts: { source: { ...initial.attempts.source!, attemptId: "other" } } },
+			registered,
+		),
+	).toThrow("Unknown attempt");
+	const live = reduceOrchestrationEvent(initial, registered);
+	const suspended: typeof live = {
+		...live,
+		attempts: { source: { ...live.attempts.source!, status: "suspended" } },
+	};
+	const tools = { ...sourceUsage, toolCalls: 1, activeWallClockMs: 32 };
+	const billed = { ...tools, inputCostUsd: 0.01 };
+	const reports = [tools, billed, billed].map(
+		(usage, index): OrchestrationEvent => ({
+			...registered,
+			ordinal: 4 + index,
+			eventId: `event-${4 + index}`,
+			type: "attempt.usage_recorded",
+			payload: toJsonObject({ attemptId: "source", ...sourceGeneration, usage }),
+		}),
+	);
+	const replay = reports.reduce(reduceOrchestrationEvent, suspended).attempts.source!;
+	const archive = readHistoricalWorkerAccountingState({
+		readProjectionSnapshot: () => undefined,
+		readAll: () => [...journal.slice(0, 2), registered, ...reports],
+	} as unknown as OrchestrationEventStore).attempts.get("source")!;
+	expect(archive.usage).toEqual(billed);
+	expect(replay.usageAccounting).toEqual(archive.accounting);
+	expect(replay.status).toBe("suspended");
+	expect([...archive.usageReceipts.keys()]).toEqual(["event-3", "event-5"]);
+	expect(archive.usageReceipts.get("event-5")).toEqual(
+		receipt(5, "increase", { ...EMPTY_ATTEMPT_USAGE, inputCostUsd: 0.01 }),
+	);
+	expect(Object.values(replay.usageReceipts!)).toEqual(
+		[...archive.usageReceipts.values()].map((value) => ({ ...value, ...sourceGeneration })),
+	);
+	expect(() =>
+		reduceOrchestrationEvent(suspended, { ...reports[1]!, ordinal: 4, eventId: registered.eventId }),
+	).toThrow("Usage receipt identity was reused");
+});
+
+it("rejects a snapshot agent whose key does not name the stored agent", () => {
+	const store = {
+		readProjectionSnapshot: () => ({
+			throughOrdinal: 1,
+			projection: { tasks: {}, attempts: {}, checkpoints: {}, agents: { first: { agentId: "other" } } },
+		}),
+	} as unknown as OrchestrationEventStore;
+	expect(() => readHistoricalWorkerAccountingState(store)).toThrow("Archived agent key conflicts with its identity.");
+});
+
 it("rejects successor usage without its admitted attempt", () => {
 	const journal = events().filter((event) => event.type !== "model_transfer.successor_admitted");
 	const store = {
@@ -168,4 +250,37 @@ it("rejects successor admission for a different transfer command", () => {
 	expect(() => readHistoricalWorkerAccountingState(store)).toThrow(
 		"Archived model transfer successor was not requested.",
 	);
+});
+
+it("guards model transfer readback against a missing or mismatched source command", () => {
+	const state = emptyProjection();
+	const request = { ...dispatch, taskId: "task", profileId: "worker" };
+	const source = {
+		attemptId: "source",
+		taskId: "task",
+		status: "running" as const,
+		dispatch: request,
+		checkpointIds: [],
+		createdAt: recordedAt,
+		updatedAt: recordedAt,
+	};
+	state.attempts = { source };
+	const commit = vi.fn();
+	const runtime = new ModelTransferRuntime({
+		effectLockDirectory: "unused",
+		read: () => state,
+		subscribe: () => () => {},
+		findIdempotentEvent: () => undefined,
+		commit,
+	});
+	expect(() => runtime.request(transfer)).toThrow("Model transfer command is unavailable");
+	expect(commit).toHaveBeenCalledTimes(1);
+	state.attempts = {
+		source: { ...source, modelTransfer: { ...transfer, sourceAttemptId: "another", status: "requested" } },
+	};
+	expect(() => runtime.admit("task", "source", "transfer", request)).toThrow("Model transfer command is unavailable");
+	expect(() => runtime.settle("task", "source", "transfer", "refused")).toThrow(
+		"Model transfer command is unavailable",
+	);
+	expect(commit).toHaveBeenCalledTimes(1);
 });

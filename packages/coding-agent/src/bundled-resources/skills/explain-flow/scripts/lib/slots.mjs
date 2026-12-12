@@ -141,8 +141,20 @@ export function slotsAt(scene, node, round, now) {
 	return { round, periodNow, cards, swap };
 }
 
+function slotCaption(scene, cell, text, round, fill = scene.theme.dim, alpha) {
+	const u = scene.unit;
+	return words(scene, cell.x + cell.w / 2, cell.y + cell.h + 2.4 * u, SMALL_TEXT_SIZE * u, [{ text: roundText(text, round, scene.vars), fill }], "middle", alpha);
+}
+
+function slotCaptions(scene, node, round) {
+	let out = "";
+	for (const [index, text] of node.captions.entries())
+		if (text) out += slotCaption(scene, node.shape.cells[index], text, round);
+	return out;
+}
+
 /** Still layer of a `slots` station: connecting hairlines, persistent housings when `framed`, and fixed cell captions. */
-export function slotsBody(scene, node, stroke) {
+export function slotsBody(scene, node, stroke, round) {
 	const u = scene.unit;
 	const { theme } = scene;
 	const { cells } = node.shape;
@@ -163,12 +175,7 @@ export function slotsBody(scene, node, stroke) {
 				`${dashed} opacity="0.55"`,
 			);
 	}
-	if (scene.rounds === 1) {
-		for (const [index, text] of node.captions.entries())
-			if (text)
-				out += words(scene, cells[index].x + cells[index].w / 2, cells[index].y + cells[index].h + 2.4 * u, SMALL_TEXT_SIZE * u, [{ text, fill: theme.dim }], "middle");
-	}
-	return out;
+	return round === undefined ? out : out + slotCaptions(scene, node, round);
 }
 
 function slotToneColour(scene, tone) {
@@ -228,19 +235,7 @@ export function slotsLive(scene, node, view, state) {
 	const u = scene.unit;
 	const { theme } = scene;
 	const { cells } = node.shape;
-	let out = "";
-	if (scene.rounds > 1) {
-		for (const [index, text] of node.captions.entries())
-			if (text)
-				out += words(
-					scene,
-					cells[index].x + cells[index].w / 2,
-					cells[index].y + cells[index].h + 2.4 * u,
-					SMALL_TEXT_SIZE * u,
-					[{ text: roundText(text, view.round, scene.vars), fill: theme.dim }],
-					"middle",
-				);
-	}
+	let out = scene.rounds > 1 ? slotCaptions(scene, node, view.round) : "";
 	const dashedEmpty = strokeOf(theme.line, u * 0.13, `stroke-dasharray="${px(0.5 * u)} ${px(0.45 * u)}"`);
 	for (const [index, cell] of cells.entries()) {
 		const pulse = state?.pulses.get(`${node.id}:${index}`);
@@ -256,16 +251,10 @@ export function slotsLive(scene, node, view, state) {
 		}
 		if (card && !swapping) {
 			out += drawSlotCardAt(scene, cell, card, view.round, view.periodNow);
-			if (card.status && !node.captions[index])
-				out += words(
-					scene,
-					cell.x + cell.w / 2,
-					cell.y + cell.h + 2.4 * u,
-					SMALL_TEXT_SIZE * u,
-					[{ text: roundText(card.status, view.round, scene.vars), fill: card.tone === "dim" ? theme.dim : theme.text }],
-					"middle",
-					card.tone === "dim" ? 0.72 : 0.92,
-				);
+			if (card.status && !node.captions[index]) {
+				const quiet = card.tone === "dim";
+				out += slotCaption(scene, cell, card.status, view.round, quiet ? theme.dim : theme.text, quiet ? 0.72 : 0.92);
+			}
 		}
 	}
 	if (view.swap) {

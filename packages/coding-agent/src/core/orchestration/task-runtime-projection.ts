@@ -1,3 +1,4 @@
+import { firstUnknownKey, isRecordObject } from "../../kernel/utils/value-guards.ts";
 import { HOST_EVENT_RECORD_LIMITS, hostEventCapacity } from "../events/host-event-capacity.ts";
 import { emptyHostEventProjection, HOST_EVENT_RECORD_FIELDS } from "../events/host-event-state.ts";
 import { PLAN_LIMITS } from "../plan/plan-graph.ts";
@@ -54,6 +55,7 @@ export const PROJECTION_RECORD_FIELDS = [
 	"plans",
 ] as const;
 
+export const PROJECTION_FIELDS = ["lastOrdinal", "retentionArchiveIds", ...PROJECTION_RECORD_FIELDS];
 export type ProjectionRecordField = (typeof PROJECTION_RECORD_FIELDS)[number];
 
 const projectionSerializedByteCache = new WeakMap<TaskRuntimeProjection, number>();
@@ -113,32 +115,52 @@ export function retentionArchiveIdsSerializedBytes(
 	return serializedJsonBytes({ retentionArchiveIds: projection.retentionArchiveIds }, "Orchestration projection") - 1;
 }
 
+function checkProjectionBytes(bytes: number): number {
+	if (bytes > MAX_ORCHESTRATION_PROJECTION_BYTES)
+		throw new DurableTaskRuntimeError(
+			`Orchestration projection exceeds its ${MAX_ORCHESTRATION_PROJECTION_BYTES}-byte limit.`,
+		);
+	return bytes;
+}
+
+/** A new field includes a colon and a comma only when another entry already exists. */
+function fieldOverhead(key: string, label: string, otherEntries: number): number {
+	return retainedRecordKeyBytes(key, label) + 1 + Number(otherEntries > 0);
+}
+
 /** Compute once for snapshots/external projections; reducer-produced projections carry a delta cache. */
 export function projectionSerializedBytes(projection: TaskRuntimeProjection): number {
 	const cached = projectionSerializedByteCache.get(projection);
 	if (cached !== undefined) return cached;
-	const expectedFields = new Set<string>(["lastOrdinal", "retentionArchiveIds", ...PROJECTION_RECORD_FIELDS]);
-	const unsupported = Object.keys(projection).find((field) => !expectedFields.has(field));
-	if (unsupported) throw new DurableTaskRuntimeError(`Orchestration projection.${unsupported} is unsupported.`);
+	exactRecord(projection, "Orchestration projection", PROJECTION_FIELDS);
 	let bytes = emptyProjectionSerializedBytes(projection.lastOrdinal) + retentionArchiveIdsSerializedBytes(projection);
 	for (const field of PROJECTION_RECORD_FIELDS) {
 		let entryCount = 0;
 		for (const [key, value] of Object.entries(projection[field])) {
-			bytes +=
-				(entryCount > 0 ? 1 : 0) +
-				retainedRecordKeyBytes(key, `Orchestration projection.${field}.${key}`) +
-				1 +
-				retainedRecordSerializedBytes(field, value, `Orchestration projection.${field}.${key}`);
-			entryCount += 1;
-			if (bytes > MAX_ORCHESTRATION_PROJECTION_BYTES) {
-				throw new DurableTaskRuntimeError(
-					`Orchestration projection exceeds its ${MAX_ORCHESTRATION_PROJECTION_BYTES}-byte limit.`,
-				);
-			}
+			const label = `Orchestration projection.${field}.${key}`;
+			bytes = checkProjectionBytes(
+				bytes + fieldOverhead(key, label, entryCount++) + retainedRecordSerializedBytes(field, value, label),
+			);
 		}
 	}
 	projectionSerializedByteCache.set(projection, bytes);
 	return bytes;
+}
+
+function bytesAfterSet(
+	bytes: number,
+	field: ProjectionRecordField,
+	key: string,
+	value: unknown,
+	records: Readonly<Record<string, unknown>>,
+	count?: number,
+): number {
+	const label = `Orchestration projection.${field}.${key}`;
+	const size = retainedRecordSerializedBytes(field, value, label);
+	const change = Object.hasOwn(records, key)
+		? -retainedRecordSerializedBytes(field, records[key], label)
+		: fieldOverhead(key, label, count ?? countRecordEntries(records, 1));
+	return checkProjectionBytes(bytes + size + change);
 }
 
 export function assertProjectionRecordReplacementWithinLimits(
@@ -147,111 +169,95 @@ export function assertProjectionRecordReplacementWithinLimits(
 	key: string,
 	value: object,
 ): void {
-	const label = `Orchestration projection.${field}.${key}`;
-	const current = projection[field][key];
-	const nextRecordBytes = retainedRecordSerializedBytes(field, value, label);
-	const currentRecordBytes = current ? retainedRecordSerializedBytes(field, current, label) : 0;
-	const insertionBytes = current
-		? 0
-		: retainedRecordKeyBytes(key, label) + 1 + (countRecordEntries(projection[field]) > 0 ? 1 : 0);
-	if (
-		projectionSerializedBytes(projection) + insertionBytes + nextRecordBytes - currentRecordBytes >
-		MAX_ORCHESTRATION_PROJECTION_BYTES
-	) {
-		throw new DurableTaskRuntimeError(
-			`Orchestration projection exceeds its ${MAX_ORCHESTRATION_PROJECTION_BYTES}-byte limit.`,
-		);
-	}
+	bytesAfterSet(projectionSerializedBytes(projection), field, key, value, projection[field]);
 }
 
+type ProjectionDraft = Omit<TaskRuntimeProjection, ProjectionRecordField> & {
+	[K in ProjectionRecordField]: Record<string, TaskRuntimeProjection[K][string]>;
+};
+
+/** Copy just the maps. Records are replaced, so unchanged values remain shared with the frozen source. */
 export class ProjectionByteTracker {
 	private bytes: number;
-	private readonly entryCounts = new Map<ProjectionRecordField, number>();
+	private readonly records = {} as Pick<TaskRuntimeProjection, ProjectionRecordField>;
+	readonly state: ProjectionDraft;
+
 	private readonly source: TaskRuntimeProjection;
 
 	constructor(source: TaskRuntimeProjection) {
 		this.source = source;
 		this.bytes = projectionSerializedBytes(source);
+		this.state = { ...source };
+		const raw: Record<ProjectionRecordField, Record<string, unknown>> = this.records;
+		const draft: typeof raw = this.state;
+		for (const field of PROJECTION_RECORD_FIELDS) {
+			raw[field] = { ...source[field] };
+			draft[field] = this.track(field, raw[field]);
+		}
 	}
 
-	track<Value>(field: ProjectionRecordField, target: Record<string, Value>): Record<string, Value> {
-		this.entryCounts.set(field, countRecordEntries(target));
+	private track(field: ProjectionRecordField, target: Record<string, unknown>) {
+		let count = countRecordEntries(target);
 		return new Proxy(target, {
 			deleteProperty: (record, property) => {
 				if (typeof property !== "string" || !Object.hasOwn(record, property))
 					return Reflect.deleteProperty(record, property);
-				const count = this.entryCounts.get(field) ?? 0;
-				this.bytes -=
-					retainedRecordKeyBytes(property, field) +
-					1 +
-					retainedRecordSerializedBytes(field, record[property], field) +
-					(count > 1 ? 1 : 0);
-				this.entryCounts.set(field, count - 1);
-				return Reflect.deleteProperty(record, property);
+				const removed =
+					fieldOverhead(property, field, count - 1) +
+					retainedRecordSerializedBytes(field, record[property], field);
+				if (!Reflect.deleteProperty(record, property)) return false;
+				count--;
+				this.bytes -= removed;
+				return true;
 			},
 			set: (record, property, value) => {
 				if (typeof property !== "string") {
 					throw new DurableTaskRuntimeError(`Orchestration projection.${field} record key is invalid.`);
 				}
-				const label = `Orchestration projection.${field}.${property}`;
 				const exists = Object.hasOwn(record, property);
-				const nextRecordBytes = retainedRecordSerializedBytes(field, value, label);
-				const previousRecordBytes = exists ? retainedRecordSerializedBytes(field, record[property], label) : 0;
-				const keyAndSeparatorBytes = exists
-					? 0
-					: retainedRecordKeyBytes(property, label) + 1 + ((this.entryCounts.get(field) ?? 0) > 0 ? 1 : 0);
-				const nextBytes = this.bytes + keyAndSeparatorBytes + nextRecordBytes - previousRecordBytes;
-				if (nextBytes > MAX_ORCHESTRATION_PROJECTION_BYTES) {
-					throw new DurableTaskRuntimeError(
-						`Orchestration projection exceeds its ${MAX_ORCHESTRATION_PROJECTION_BYTES}-byte limit.`,
-					);
-				}
-				Reflect.set(record, property, value);
+				const nextBytes = bytesAfterSet(this.bytes, field, property, value, record, count);
+				if (!Reflect.set(record, property, value)) return false;
 				this.bytes = nextBytes;
-				if (!exists) this.entryCounts.set(field, (this.entryCounts.get(field) ?? 0) + 1);
+				if (!exists) count++;
 				return true;
 			},
 		});
 	}
 
-	/** `next` is the projection the event produced: its committed-archive list is not tracked per record, so it is measured here. */
-	finish(nextOrdinal: number, next: TaskRuntimeProjection): number {
-		this.bytes +=
+	/** Keep event metadata changes, including committed archive ids, and publish only raw maps. */
+	finish(nextOrdinal: number): TaskRuntimeProjection {
+		const result = { ...this.state, ...this.records, lastOrdinal: nextOrdinal };
+		const delta =
 			serializedJsonBytes(nextOrdinal, "Orchestration projection ordinal") -
 			serializedJsonBytes(this.source.lastOrdinal, "Orchestration projection ordinal") +
-			retentionArchiveIdsSerializedBytes(next) -
+			retentionArchiveIdsSerializedBytes(result) -
 			retentionArchiveIdsSerializedBytes(this.source);
-		if (this.bytes > MAX_ORCHESTRATION_PROJECTION_BYTES) {
-			throw new DurableTaskRuntimeError(
-				`Orchestration projection exceeds its ${MAX_ORCHESTRATION_PROJECTION_BYTES}-byte limit.`,
-			);
-		}
-		return this.bytes;
+		projectionSerializedByteCache.set(result, checkProjectionBytes(this.bytes + delta));
+		return result;
 	}
 }
 
 export function record(value: unknown, label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
+	if (!isRecordObject(value)) {
 		throw new DurableTaskRuntimeError(`${label} is not an object.`);
 	}
-	return value as Record<string, unknown>;
+	return value;
 }
 
-export function exactRecord(value: unknown, label: string, allowedFields: readonly string[]): Record<string, unknown> {
+export function exactRecord(
+	value: unknown,
+	label: string,
+	allowedFields: readonly string[] | ReadonlySet<string>,
+): Record<string, unknown> {
 	const parsed = record(value, label);
-	const unsupported = Object.keys(parsed).find((field) => !allowedFields.includes(field));
-	if (unsupported) throw new DurableTaskRuntimeError(`${label}.${unsupported} is unsupported.`);
+	const unsupported = firstUnknownKey(parsed, allowedFields);
+	if (unsupported !== undefined) throw new DurableTaskRuntimeError(`${label}.${unsupported} is unsupported.`);
 	return parsed;
 }
 
-export function assertRecordWithinLimit(values: Readonly<Record<string, unknown>>, limit: number, label: string): void {
-	let count = 0;
-	for (const key in values) {
-		if (!Object.hasOwn(values, key)) continue;
-		count += 1;
-		if (count > limit) {
-			throw new DurableTaskRuntimeError(`Orchestration ${label} limit (${limit}) exceeded.`);
-		}
+function assertRecordWithinLimit(values: Readonly<Record<string, unknown>>, limit: number, label: string): void {
+	if (countRecordEntries(values, limit + 1) > limit) {
+		throw new DurableTaskRuntimeError(`Orchestration ${label} limit (${limit}) exceeded.`);
 	}
 }
 
@@ -265,15 +271,10 @@ export function assertRecordHasCapacity(
 	label: string,
 	explain?: () => string,
 ): void {
-	let count = 0;
-	for (const key in values) {
-		if (!Object.hasOwn(values, key)) continue;
-		count += 1;
-		if (count >= limit) {
-			throw new DurableTaskRuntimeError(
-				`Orchestration ${label} limit (${limit}) reached. ${explain ? explain() : ""}`.trimEnd(),
-			);
-		}
+	if (countRecordEntries(values, limit) >= limit) {
+		throw new DurableTaskRuntimeError(
+			`Orchestration ${label} limit (${limit}) reached. ${explain ? explain() : ""}`.trimEnd(),
+		);
 	}
 }
 
@@ -318,13 +319,16 @@ export function retainedIdentifierArray(value: unknown, limit: number, label: st
 	return [...value];
 }
 
-export function assertRetainedProjectionNestedCollections(
-	objectives: Readonly<Record<string, unknown>>,
-	tasks: Readonly<Record<string, unknown>>,
-	attempts: Readonly<Record<string, unknown>>,
-	checkpoints: Readonly<Record<string, unknown>>,
+const RETAINED_CHILD_LISTS = [
+	["tasks", "attemptIds", MAX_ORCHESTRATION_ATTEMPTS],
+	["attempts", "checkpointIds", MAX_ORCHESTRATION_CHECKPOINTS],
+] as const;
+
+function assertRetainedProjectionNestedCollections(
+	projection: Record<ProjectionRecordField, Readonly<Record<string, unknown>>>,
 	label: string,
 ): number {
+	const { objectives, checkpoints } = projection;
 	let evidenceCount = 0;
 	for (const objectiveId in objectives) {
 		if (!Object.hasOwn(objectives, objectiveId)) continue;
@@ -343,19 +347,13 @@ export function assertRetainedProjectionNestedCollections(
 				`Orchestration independent evidence limit (${MAX_ORCHESTRATION_EVIDENCE}) exceeded.`,
 			);
 	}
-	for (const taskId in tasks) {
-		if (!Object.hasOwn(tasks, taskId)) continue;
-		const task = record(tasks[taskId], `${label}.tasks.${taskId}`);
-		assertBoundedIdentifierList(task.attemptIds, MAX_ORCHESTRATION_ATTEMPTS, `${label}.tasks.${taskId}.attemptIds`);
-	}
-	for (const attemptId in attempts) {
-		if (!Object.hasOwn(attempts, attemptId)) continue;
-		const attempt = record(attempts[attemptId], `${label}.attempts.${attemptId}`);
-		assertBoundedIdentifierList(
-			attempt.checkpointIds,
-			MAX_ORCHESTRATION_CHECKPOINTS,
-			`${label}.attempts.${attemptId}.checkpointIds`,
-		);
+	for (const [field, childList, limit] of RETAINED_CHILD_LISTS) {
+		const rows = projection[field];
+		for (const id in rows) {
+			if (!Object.hasOwn(rows, id)) continue;
+			const path = `${label}.${field}.${id}`;
+			assertBoundedIdentifierList(record(rows[id], path)[childList], limit, `${path}.${childList}`);
+		}
 	}
 	for (const checkpointId in checkpoints) {
 		if (!Object.hasOwn(checkpoints, checkpointId)) continue;
@@ -383,8 +381,10 @@ export function assertRetainedProjectionNestedCollections(
 	return evidenceCount;
 }
 
-export function assertProjectionWithinLimits(projection: TaskRuntimeProjection): void {
-	const eventCapacity = hostEventCapacity(projection);
+export function assertProjectionCollections(
+	projection: Record<ProjectionRecordField, Readonly<Record<string, unknown>>>,
+	label: string,
+): void {
 	assertRecordWithinLimit(projection.agents, MAX_ORCHESTRATION_AGENT_BINDINGS, "agent binding");
 	assertRecordWithinLimit(projection.objectives, MAX_ORCHESTRATION_OBJECTIVES, "objective");
 	assertRecordWithinLimit(projection.tasks, MAX_ORCHESTRATION_TASKS, "task");
@@ -393,47 +393,26 @@ export function assertProjectionWithinLimits(projection: TaskRuntimeProjection):
 	assertRecordWithinLimit(projection.approvals, MAX_ORCHESTRATION_APPROVALS, "approval");
 	assertRecordWithinLimit(projection.notifications, MAX_ORCHESTRATION_NOTIFICATIONS, "notification");
 	assertRecordWithinLimit(projection.plans, PLAN_LIMITS.retainedPlans, "plan");
-	assertRetainedProjectionNestedCollections(
-		projection.objectives,
-		projection.tasks,
-		projection.attempts,
-		projection.checkpoints,
-		"orchestration projection",
-	);
+	assertRetainedProjectionNestedCollections(projection, label);
+}
+
+export function assertProjectionWithinLimits(projection: TaskRuntimeProjection): void {
+	const eventCapacity = hostEventCapacity(projection);
+	assertProjectionCollections(projection, "orchestration projection");
 	if (projectionSerializedBytes(projection) + eventCapacity.reservedBytes > MAX_ORCHESTRATION_PROJECTION_BYTES)
 		throw new DurableTaskRuntimeError("Orchestration projection lacks reserved host event settlement bytes.");
 }
 
-function countRecordEntries(values: Readonly<Record<string, unknown>>): number {
+function countRecordEntries(values: Readonly<Record<string, unknown>>, stopAt = Infinity): number {
 	let count = 0;
 	for (const key in values) {
-		if (Object.hasOwn(values, key)) count += 1;
+		if (Object.hasOwn(values, key) && ++count >= stopAt) break;
 	}
 	return count;
 }
 
 export function projectionCapacity(projection: TaskRuntimeProjection): OrchestrationProjectionCapacity {
-	const evidence = assertRetainedProjectionNestedCollections(
-		projection.objectives,
-		projection.tasks,
-		projection.attempts,
-		projection.checkpoints,
-		"orchestration projection",
-	);
-	const counts = {
-		eventSources: countRecordEntries(projection.eventSources),
-		hostEvents: countRecordEntries(projection.hostEvents),
-		threadSubscriptions: countRecordEntries(projection.threadSubscriptions),
-		eventDeliveries: countRecordEntries(projection.eventDeliveries),
-		agents: countRecordEntries(projection.agents),
-		objectives: countRecordEntries(projection.objectives),
-		tasks: countRecordEntries(projection.tasks),
-		attempts: countRecordEntries(projection.attempts),
-		checkpoints: countRecordEntries(projection.checkpoints),
-		approvals: countRecordEntries(projection.approvals),
-		notifications: countRecordEntries(projection.notifications),
-		evidence,
-	};
+	const evidence = assertRetainedProjectionNestedCollections(projection, "orchestration projection");
 	const limits = {
 		...HOST_EVENT_RECORD_LIMITS,
 		agents: MAX_ORCHESTRATION_AGENT_BINDINGS,
@@ -445,24 +424,13 @@ export function projectionCapacity(projection: TaskRuntimeProjection): Orchestra
 		notifications: MAX_ORCHESTRATION_NOTIFICATIONS,
 		evidence: MAX_ORCHESTRATION_EVIDENCE,
 	};
-	return {
-		counts,
-		limits,
-		headroom: {
-			eventSources: limits.eventSources - counts.eventSources,
-			hostEvents: limits.hostEvents - counts.hostEvents,
-			threadSubscriptions: limits.threadSubscriptions - counts.threadSubscriptions,
-			eventDeliveries: limits.eventDeliveries - counts.eventDeliveries,
-			agents: limits.agents - counts.agents,
-			objectives: limits.objectives - counts.objectives,
-			tasks: limits.tasks - counts.tasks,
-			attempts: limits.attempts - counts.attempts,
-			checkpoints: limits.checkpoints - counts.checkpoints,
-			approvals: limits.approvals - counts.approvals,
-			notifications: limits.notifications - counts.notifications,
-			evidence: limits.evidence - counts.evidence,
-		},
-	};
+	const counts = {} as OrchestrationProjectionCapacity["counts"];
+	const headroom = {} as OrchestrationProjectionCapacity["headroom"];
+	for (const key of Object.keys(limits) as (keyof typeof limits)[]) {
+		counts[key] = key === "evidence" ? evidence : countRecordEntries(projection[key]);
+		headroom[key] = limits[key] - counts[key];
+	}
+	return { counts, limits, headroom };
 }
 
 export function requestedProjectionSlots(value: number | undefined, label: string): number {
@@ -471,8 +439,4 @@ export function requestedProjectionSlots(value: number | undefined, label: strin
 		throw new DurableTaskRuntimeError(`${label} projection slots must be a non-negative safe integer.`);
 	}
 	return slots;
-}
-
-export function cacheProjectionSerializedBytes(projection: TaskRuntimeProjection, bytes: number): void {
-	projectionSerializedByteCache.set(projection, bytes);
 }

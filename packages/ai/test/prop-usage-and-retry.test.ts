@@ -1,13 +1,16 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	ANTIGRAVITY_USAGE_ACCOUNTING,
 	GEMINI_API_USAGE_ACCOUNTING,
 	mergeGoogleUsage,
 	projectGoogleUsage,
 } from "../src/providers/google-usage.ts";
+import { prepareSdkRequest } from "../src/providers/provider-runtime.ts";
 import type { Api, Model } from "../src/types.ts";
 import { calculateCost, createEmptyUsage, parseProviderReportedCost, resolveModelCost } from "../src/usage.ts";
+import { abortableSleep } from "../src/utils/abort-signals.ts";
+import { getHeaderRetryDelayMs, normalizeProviderError } from "../src/utils/error-body.ts";
 import {
 	appendProviderRetryDirective,
 	getProviderRetryDirective,
@@ -173,6 +176,51 @@ describe("usage accounting and provider retry properties", () => {
 		);
 	});
 
+	it("displays and schedules the longest applicable provider delay", () => {
+		const error = Object.assign(makeProviderError("busy", 429, { "Retry-After": "1" }), {
+			error: { error: { availability: { retry_after: 10 } } },
+		});
+		expect(normalizeProviderError(error).retryAfterMs).toBe(10_000);
+		expect(getProviderRetryDirective(error)?.retryAfterMs).toBe(10_000);
+		const wrapped = Object.assign(new Error("wrapped"), { statusCode: 429, headers: { "Retry-After": ["3"] } });
+		expect(normalizeProviderError(wrapped).retryAfterMs).toBe(3000);
+		expect(getProviderRetryDirective(wrapped)).toBeUndefined();
+	});
+
+	it("keeps uncapped retries pending and cancellable beyond a native timer interval", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		try {
+			const controller = new AbortController();
+			const delay = validateServerRetryDelayMs(3_000_000_000, 0);
+			const sleep = abortableSleep(delay, controller.signal);
+			await vi.advanceTimersByTimeAsync(2_147_483_647);
+			expect(vi.getTimerCount()).toBe(1);
+			controller.abort();
+			await expect(sleep).rejects.toMatchObject({ name: "AbortError" });
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps whole-value HTTP parsing and refuses overflowing retry intervals", () => {
+		const headers = new Headers({ "retry-after-ms": "50ms", "retry-after": "2" });
+		expect(getHeaderRetryDelayMs(headers)).toBe(50);
+		expect(getHeaderRetryDelayMs(headers, Number)).toBe(2000);
+		const delay = getHeaderRetryDelayMs(new Headers({ "retry-after": "1e308" }), Number);
+		expect(delay).toBe(Infinity);
+		expect(() => validateServerRetryDelayMs(delay!, undefined)).toThrow("Server requested");
+		expect(() => validateServerRetryDelayMs(delay!, 0)).toThrow("Server requested");
+	});
+
+	it.each([true, false])("lets a retry refusal win when header preference is %s", (header) => {
+		const error = Object.assign(makeProviderError("conflict", 503, { "x-should-retry": String(header) }), {
+			error: { availability: { retryable: !header } },
+		});
+		expect(getProviderRetryDirective(error)?.shouldRetry).toBe(false);
+		expect(isRetryableProviderError(error)).toBe(false);
+	});
+
 	it("preserves retry directives idempotently and rejects delays above maxRetryDelayMs", () => {
 		fc.assert(
 			fc.property(
@@ -218,6 +266,26 @@ describe("usage accounting and provider retry properties", () => {
 			),
 			{ numRuns: NUM_RUNS },
 		);
+	});
+
+	it("keeps retries in Pi and reuses the original SDK timeout and signal on every attempt", async () => {
+		const signal = new AbortController().signal;
+		const options = { signal, maxRetries: 1 };
+		const send = prepareSdkRequest(options, { timeoutMs: 321, maxRetries: 0 });
+		options.maxRetries = 0;
+		const seen: unknown[] = [];
+		await expect(
+			send(async (request) => {
+				seen.push(request);
+				if (seen.length === 1) throw makeProviderError("rate limited", 429, { "retry-after-ms": "0" });
+				return "ok";
+			}),
+		).resolves.toBe("ok");
+		expect(seen).toEqual([
+			{ signal, timeout: 321, maxRetries: 0 },
+			{ signal, timeout: 321, maxRetries: 0 },
+		]);
+		expect(seen[0]).toBe(seen[1]);
 	});
 
 	it("bounds retryProviderRequest attempts to maxRetries + 1 and stops immediately on abort", async () => {

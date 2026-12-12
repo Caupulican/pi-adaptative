@@ -27,6 +27,7 @@ import type { Agent, ThinkingLevel } from "../kernel/index.ts";
 import type { CustomMessage } from "../kernel/messages.ts";
 import type { SessionManager } from "../kernel/node.ts";
 import type { ExtensionBindings } from "./agent-session-contracts.ts";
+import type { AgentSessionRuntime } from "./agent-session-runtime.ts";
 import type { MemoryProvider as ContextMemoryProvider } from "./context/memory-provider-contract.ts";
 import { BOT_SESSION_USAGE_LABEL } from "./cost/usage-records.ts";
 import type {
@@ -53,12 +54,13 @@ import type { ModelRegistry } from "./model-registry.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "./runtime-generation-admission.ts";
-import { runOrQueueSessionMutation } from "./session-mutation-queue.ts";
+import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import type {
 	ResourceProfileFilterSettings,
 	ResourceProfileKind,
 	ResourceProfileSettings,
 } from "./settings/settings-schema.ts";
+import { RESOURCE_PROFILE_KINDS } from "./settings/settings-schema.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { spawnedUsageReportIdPrefix } from "./spawned-usage.ts";
 import { assertExtensionCustomType } from "./turn-origin.ts";
@@ -140,7 +142,7 @@ export function compileEffectiveResourceProfileSnapshot(
 	settingsManager: Pick<ExtensionBindingControllerSettingsSource, "getResourceProfileFilter">,
 ): ResourceProfileSettings {
 	const snapshot: ResourceProfileSettings = {};
-	for (const kind of ["extensions", "skills", "prompts", "themes", "agents", "tools"] as const) {
+	for (const kind of RESOURCE_PROFILE_KINDS) {
 		const filter = settingsManager.getResourceProfileFilter(kind);
 		snapshot[kind] = {
 			allow: filter.allow.length > 0 ? [...filter.allow] : ["*"],
@@ -374,7 +376,7 @@ export class ExtensionBindingController {
 					assertResourceMutation();
 					assertExtensionCustomType(customType);
 					const manager = this.deps.getSessionManager();
-					runOrQueueSessionMutation(manager, () => manager.appendCustomEntry(customType, data));
+					runOrQueueCustomEntry(manager, customType, data);
 				},
 				queueSessionMutation: (commit) => {
 					assertResourceMutation();
@@ -497,4 +499,32 @@ export class ExtensionBindingController {
 			},
 		);
 	}
+}
+
+/** Print and RPC follow the session bound by the host, including after a fork or switch. */
+export function headlessCommandActions(
+	host: Pick<AgentSessionRuntime, "newSession" | "fork" | "switchSession">,
+	session: () => AgentSessionRuntime["session"],
+): ExtensionCommandContextActions {
+	return {
+		waitForIdle: () => session().agent.waitForIdle(),
+		newSession: async (options) => host.newSession(options),
+		fork: async (entryId, options) => {
+			const { cancelled } = await host.fork(entryId, options);
+			return { cancelled };
+		},
+		navigateTree: async (targetId, options) => {
+			const { cancelled } = await session().navigateTree(targetId, {
+				summarize: options?.summarize,
+				customInstructions: options?.customInstructions,
+				replaceInstructions: options?.replaceInstructions,
+				label: options?.label,
+			});
+			return { cancelled };
+		},
+		switchSession: async (sessionPath, options) => host.switchSession(sessionPath, options),
+		reload: async () => {
+			await session().reload();
+		},
+	};
 }

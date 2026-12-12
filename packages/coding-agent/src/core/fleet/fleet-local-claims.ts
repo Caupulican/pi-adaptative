@@ -7,6 +7,7 @@
  */
 
 import type { Api, Model } from "@caupulican/pi-ai";
+import { formatModelRef } from "../models/model-identity.ts";
 import type { ResolvedFleetSettings } from "../settings/settings-schema.ts";
 import { type AccountWindowCaller, type AccountWindows, accountWindowsFor } from "./capacity/account-window.ts";
 import { allowanceWaitKey } from "./capacity/allowance-room.ts";
@@ -30,8 +31,7 @@ export interface FleetLocalClaimsDeps {
 
 interface Claim {
 	readonly releaseWorker?: () => void;
-	/** The worker's work is paid per request: its cost is charged at release, whatever model it finished on. */
-	readonly metered: boolean;
+	/** Present for metered starts, even when the provider has no estimate yet. */
 	readonly modelRef?: string;
 	readonly objectiveId?: string;
 }
@@ -75,7 +75,7 @@ export class FleetLocalClaims {
 		if (this.windows && accountKey !== undefined)
 			terms.push(this.windows.term(accountKey, this.deps.providerLimit?.(model.provider), this.caller));
 		const estimateUsd = this.meteredEstimate(model, estimatedTokens);
-		if (estimateUsd !== undefined) {
+		if (estimateUsd) {
 			terms.push(...this.spend.terms({ estimateUsd, ...(objectiveId ? { objectiveId } : {}) }));
 		}
 		return terms;
@@ -86,9 +86,8 @@ export class FleetLocalClaims {
 		if (this.claims.has(attemptId)) return;
 		const accountKey = this.deps.accountKey?.(model.provider);
 		const estimateUsd = this.meteredEstimate(model, undefined);
-		const metered = this.deps.isMetered?.(model) === true;
-		const modelRef = `${model.provider}/${model.id}`;
-		if (estimateUsd !== undefined)
+		const modelRef = formatModelRef(model);
+		if (estimateUsd)
 			this.spend.reserve(attemptId, {
 				modelRef,
 				usd: estimateUsd,
@@ -96,8 +95,7 @@ export class FleetLocalClaims {
 			});
 		this.claims.set(attemptId, {
 			...(this.windows && accountKey !== undefined ? { releaseWorker: this.windows.acquireWorker(accountKey) } : {}),
-			metered,
-			...(metered ? { modelRef } : {}),
+			...(estimateUsd !== undefined ? { modelRef } : {}),
 			...(objectiveId ? { objectiveId } : {}),
 		});
 	}
@@ -112,10 +110,8 @@ export class FleetLocalClaims {
 		if (!claim) return;
 		this.claims.delete(attemptId);
 		claim.releaseWorker?.();
-		const finalMetered = finalModel !== undefined && this.deps.isMetered?.(finalModel) === true;
-		const metered = claim.metered || finalMetered;
-		const finalModelRef = finalMetered ? `${finalModel.provider}/${finalModel.id}` : claim.modelRef;
-		if (metered) this.spend.charge(attemptId, measuredUsd(), claim.objectiveId, terminal, finalModelRef);
+		const modelRef = finalModel && this.deps.isMetered?.(finalModel) ? formatModelRef(finalModel) : claim.modelRef;
+		if (modelRef !== undefined) this.spend.charge(attemptId, measuredUsd(), claim.objectiveId, terminal, modelRef);
 	}
 
 	/** Settles every claim whose attempt is no longer live: such an attempt has ended. */
@@ -163,6 +159,6 @@ export class FleetLocalClaims {
 	private meteredEstimate(model: Model<Api>, estimatedTokens: number | undefined): number | undefined {
 		if (!this.deps.isMetered?.(model)) return undefined;
 		const estimate = this.spend.estimate(model, estimatedTokens);
-		return estimate > 0 ? estimate : undefined;
+		return estimate > 0 ? estimate : 0;
 	}
 }

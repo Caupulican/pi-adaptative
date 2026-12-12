@@ -1,3 +1,19 @@
+export function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
+	let pending: Promise<T> | undefined;
+	return () => (pending ??= load());
+}
+
+/** Check the registered API before dispatch through a registry that accepts any model. */
+export function guardProviderApi<M extends { api: string }, C, O, R>(
+	api: M["api"],
+	run: (model: M, context: C, options?: O) => R,
+) {
+	return (model: M, context: C, options?: O): R => {
+		if (model.api !== api) throw new Error(`Mismatched api: ${model.api} expected ${api}`);
+		return run(model, context, options);
+	};
+}
+
 /** Custom registration layers above explicit base values; retiring an owner removes even its hidden generations. */
 export class SourceRegistry<T> {
 	private readonly bases = new Map<string, T>();

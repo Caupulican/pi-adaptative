@@ -1,5 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { type OrchestrationHome, sessionRootMailboxFile } from "../agent-paths.ts";
 import {
 	type SessionBundleDeletionReservation,
@@ -14,17 +15,22 @@ import {
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { KeyedSignal } from "../util/keyed-signal.ts";
+import { isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 import { type SteerDecision, type WaitStatusEvent, type WaitSteer, type WakeSource, waitFor } from "../util/wait.ts";
 import {
 	attachedReplyDigest,
 	createReplaySafeMailboxBounder,
 	type MailboxBodyEncoder,
 	mailboxStorageCharge,
+	mailboxTransitionTime,
+	readMailboxTimestamp,
+	readMailboxTransition,
 } from "./replay-safe-mailbox-bounds.ts";
 
 import {
 	INLINE_WORKER_MESSAGE_CHARS,
 	MAX_WORKER_MESSAGE_CHARS,
+	normalizeReplyContent,
 	normalizeWorkerMessageContent,
 } from "./worker-agent-message-options.ts";
 
@@ -35,7 +41,6 @@ const MAX_REPLY_ENCODED_BYTES = 15 * 1024;
 const MAX_IDENTITY_CHARS = 512;
 const MAX_MESSAGE_ID_CHARS = 512;
 const MAX_ACK_TOKEN_CHARS = 128;
-const MAX_TIMESTAMP_CHARS = 128;
 const MAX_DEFAULT_REPLAY_RECEIPTS = MAX_REPLAY_RECEIPTS - MAX_MANDATORY_REPLIES;
 const MAX_DEFAULT_MAILBOX_BYTES = 128 * 1024;
 const MAX_TRANSITION_TIMESTAMP = "9999-12-31T23:59:59.999Z";
@@ -168,35 +173,11 @@ function optionalIdentity(value: unknown, label: string): string | undefined {
 	return requiredIdentity(value, label);
 }
 
-function requiredContent(value: unknown): string {
-	if (typeof value !== "string") throw new TypeError("Session root reply content is invalid.");
-	const normalized = normalizeWorkerMessageContent(value);
-	if (!normalized.trim() || normalized.length > MAX_WORKER_MESSAGE_CHARS) {
-		throw new TypeError(
-			`Session root reply content must contain from 1 through ${MAX_WORKER_MESSAGE_CHARS.toLocaleString("en-US")} characters.`,
-		);
-	}
-	return normalized;
-}
-
 function requiredBoundedString(value: unknown, maxChars: number, label: string): string {
 	if (typeof value !== "string" || value.length === 0 || value.length > maxChars) {
 		throw new Error(`Session root mailbox contains an invalid reply ${label}.`);
 	}
 	return value;
-}
-
-function requiredTimestamp(value: unknown, label: string): string {
-	const timestamp = requiredBoundedString(value, MAX_TIMESTAMP_CHARS, label);
-	const parsed = new Date(timestamp);
-	if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== timestamp) {
-		throw new Error(`Session root mailbox contains an invalid reply ${label}.`);
-	}
-	return timestamp;
-}
-
-function optionalTimestamp(value: unknown, label: string): string | undefined {
-	return value === undefined ? undefined : requiredTimestamp(value, label);
 }
 
 function requiredAckToken(value: unknown): string {
@@ -214,11 +195,6 @@ function inputAckToken(value: unknown): string {
 	return value;
 }
 
-function transitionTimestamp(createdAt: string): string {
-	const current = new Date().toISOString();
-	return current < createdAt ? createdAt : current;
-}
-
 /**
  * Every read of the mailbox re-derives a digest for each receipt (its message id), each reply (its
  * message id) and each receipted reply (its content) to re-check durable integrity at parse time, and
@@ -233,9 +209,7 @@ function identityDigest(domain: string, identities: readonly string[]): string {
 	const memoKey = `${domain}\0${identities.join("\0")}`;
 	const memoized = identityDigestMemo.get(memoKey);
 	if (memoized !== undefined) return memoized;
-	const hash = createHash("sha256").update(domain);
-	for (const identity of identities) hash.update("\0").update(identity);
-	const digest = hash.digest("hex");
+	const digest = domainSha256(domain, ...identities);
 	if (identityDigestMemo.size >= MAX_IDENTITY_DIGEST_MEMO_ENTRIES) {
 		const oldest = identityDigestMemo.keys().next().value;
 		if (oldest !== undefined) identityDigestMemo.delete(oldest);
@@ -294,13 +268,9 @@ function isMandatory(reply: SessionRootReply): boolean {
 }
 
 /** A mandatory reply created before the cutoff can never be answered: expiry settles it. */
-function isExpirableReply(reply: SessionRootReply, cutoffMs: number): boolean {
-	return isMandatory(reply) && Date.parse(reply.createdAt) < cutoffMs;
-}
-
-/** A root inbox still owes the session work while any reply is unreconciled or unacknowledged. */
-export function sessionRootMailboxHasMandatoryReply(state: { replies: readonly SessionRootReply[] }): boolean {
-	return state.replies.some(isMandatory);
+function replyExpiry(reply: SessionRootReply, cutoffMs: number): "clear" | "held" | "expires" {
+	if (!isMandatory(reply)) return "clear";
+	return Date.parse(reply.createdAt) < cutoffMs ? "expires" : "held";
 }
 
 function pruneRetainedReplies(replies: readonly SessionRootReply[]): SessionRootReply[] {
@@ -363,7 +333,7 @@ function createSessionRootReply(parentSessionId: string, input: SessionRootReply
 	const sourceAgentId = requiredIdentity(input.sourceAgentId, "source agent id");
 	const requestMessageId = requiredIdentity(input.requestMessageId, "request message id");
 	const threadId = optionalIdentity(input.threadId, "thread id");
-	const content = requiredContent(input.content);
+	const content = normalizeReplyContent(input.content, "Session root reply content");
 	const reply: SessionRootReply = {
 		messageId: sessionRootReplyMessageId(parentSessionId, sourceAgentId, requestMessageId),
 		sourceAgentId,
@@ -378,7 +348,7 @@ function createSessionRootReply(parentSessionId: string, input: SessionRootReply
 }
 
 function parseReply(value: unknown, parentSessionId: string): SessionRootReply {
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
+	if (!isRecordObject(value)) {
 		throw new Error("Session root mailbox contains an invalid reply.");
 	}
 	const candidate = value as Partial<SessionRootReply>;
@@ -398,26 +368,25 @@ function parseReply(value: unknown, parentSessionId: string): SessionRootReply {
 		MAX_WORKER_MESSAGE_CHARS,
 		"content",
 	);
-	const createdAt = requiredTimestamp(candidate.createdAt, "creation timestamp");
+	const createdAt = readMailboxTimestamp(candidate.createdAt, "Session root mailbox reply creation");
 	const ackToken = requiredAckToken(candidate.ackToken);
-	const sourceReconciledAt = optionalTimestamp(candidate.sourceReconciledAt, "source reconciliation timestamp");
-	const acknowledgedAt = optionalTimestamp(candidate.acknowledgedAt, "acknowledgement timestamp");
-	const expiredAt = optionalTimestamp(candidate.expiredAt, "expiry timestamp");
+	const sourceReconciledAt = readMailboxTransition(
+		candidate.sourceReconciledAt,
+		"Session root mailbox reply source reconciliation",
+		createdAt,
+	);
+	const acknowledgedAt = readMailboxTransition(
+		candidate.acknowledgedAt,
+		"Session root mailbox reply acknowledgement",
+		createdAt,
+	);
+	const expiredAt = readMailboxTransition(candidate.expiredAt, "Session root mailbox reply expiry", createdAt);
 	const expiredReason =
 		candidate.expiredReason === undefined
 			? undefined
 			: requiredBoundedString(candidate.expiredReason, MAX_IDENTITY_CHARS, "expiry reason");
 	if ((expiredAt === undefined) !== (expiredReason === undefined)) {
 		throw new Error("Session root mailbox reply expiry state is incomplete.");
-	}
-	if (expiredAt !== undefined && expiredAt < createdAt) {
-		throw new Error("Session root mailbox reply expiry timestamp predates creation.");
-	}
-	if (sourceReconciledAt !== undefined && sourceReconciledAt < createdAt) {
-		throw new Error("Session root mailbox reply source reconciliation timestamp predates creation.");
-	}
-	if (acknowledgedAt !== undefined && acknowledgedAt < createdAt) {
-		throw new Error("Session root mailbox reply acknowledgement timestamp predates creation.");
 	}
 	if (
 		sourceAgentId.trim() !== sourceAgentId ||
@@ -452,7 +421,7 @@ function parseState(raw: string, parentSessionId: string): SessionRootMailboxSta
 	} catch {
 		throw new Error("Session root mailbox is invalid JSON.");
 	}
-	if (!value || typeof value !== "object" || Array.isArray(value)) {
+	if (!isRecordObject(value)) {
 		throw new Error("Session root mailbox is invalid.");
 	}
 	const candidate = value as Partial<SessionRootMailboxState>;
@@ -477,7 +446,7 @@ function parseState(raw: string, parentSessionId: string): SessionRootMailboxSta
 	}
 	const receiptIds = new Set<string>();
 	const replayReceipts = (candidate.replayReceipts ?? []).map((value): SessionRootReplyReplayReceipt => {
-		if (!value || typeof value !== "object" || Array.isArray(value)) {
+		if (!isRecordObject(value)) {
 			throw new Error("Session root mailbox contains invalid replay receipt state.");
 		}
 		const receipt = value as Partial<SessionRootReplyReplayReceipt>;
@@ -494,8 +463,7 @@ function parseState(raw: string, parentSessionId: string): SessionRootMailboxSta
 				: requiredBoundedString(receipt.threadId, MAX_IDENTITY_CHARS, "replay thread id");
 		if (
 			messageId !== sessionRootReplyMessageId(parentSessionId, sourceAgentId, requestMessageId) ||
-			typeof receipt.contentDigest !== "string" ||
-			!/^[a-f0-9]{64}$/.test(receipt.contentDigest) ||
+			!isSha256Hex(receipt.contentDigest) ||
 			(receipt.sourceOwned !== undefined && receipt.sourceOwned !== true) ||
 			receiptIds.has(messageId)
 		) {
@@ -682,34 +650,52 @@ export class SessionRootMailbox {
 	}
 
 	markSourceReconciled(messageId: string): boolean {
+		return this.markReply(messageId, "sourceReconciledAt");
+	}
+
+	acknowledge(messageId: string, ackToken: string): boolean {
+		return this.markReply(messageId, "acknowledgedAt", ackToken);
+	}
+
+	private markReply(messageId: string, field: "sourceReconciledAt" | "acknowledgedAt", ackToken?: string): boolean {
 		const normalized = requiredIdentity(messageId, "message id");
+		const token = field === "acknowledgedAt" ? inputAckToken(ackToken) : undefined;
 		let accepted = false;
 		let changed = false;
 		this.update((state) => {
-			const existing = state.replies.find((reply) => reply.messageId === normalized);
+			const index = state.replies.findIndex((reply) => reply.messageId === normalized);
+			const existing = state.replies[index];
 			if (!existing) return state;
+			// Expiry closes the source obligation without granting an acknowledgement.
+			if (existing.expiredAt !== undefined) {
+				accepted = field === "sourceReconciledAt";
+				return state;
+			}
+			if (token !== undefined && existing.ackToken !== token) {
+				throw new Error("Session root reply acknowledgement token does not match.");
+			}
 			accepted = true;
-			if (existing.sourceReconciledAt !== undefined || existing.expiredAt !== undefined) return state;
+			if (existing[field] !== undefined) return state;
+			const replies = state.replies.slice();
+			replies[index] = { ...existing, [field]: mailboxTransitionTime(existing.createdAt) };
 			changed = true;
-			return {
-				...state,
-				replies: state.replies.map((reply) =>
-					reply.messageId === normalized
-						? { ...reply, sourceReconciledAt: transitionTimestamp(reply.createdAt) }
-						: reply,
-				),
-			};
+			return { ...state, replies };
 		});
 		if (changed) replyChanges.notify(this.file);
 		return accepted;
 	}
 
-	/**
-	 * Whether {@link expireMandatoryReplies} at `cutoffMs` would leave no mandatory reply: every one is
-	 * expired. Read-only, so a caller can decide before any mailbox is written.
-	 */
-	expiresEveryMandatoryReply(cutoffMs: number): boolean {
-		return !this.read().replies.some((reply) => isMandatory(reply) && !isExpirableReply(reply, cutoffMs));
+	/** Read-only prediction for the mailbox found during bundle inspection. */
+	mandatoryReplyExpiry(cutoffMs: number): "clear" | "held" | "expires" {
+		const { replies } = this.read();
+		if (!this.parsed) throw new Error("Session root mailbox disappeared during inspection.");
+		let expires = false;
+		for (const reply of replies) {
+			const verdict = replyExpiry(reply, cutoffMs);
+			if (verdict === "held") return "held";
+			if (verdict === "expires") expires = true;
+		}
+		return expires ? "expires" : "clear";
 	}
 
 	/**
@@ -729,7 +715,7 @@ export class SessionRootMailbox {
 			(state) => {
 				expired = [];
 				const replies = state.replies.map((reply) => {
-					if (!isExpirableReply(reply, cutoffMs)) return reply;
+					if (replyExpiry(reply, cutoffMs) !== "expires") return reply;
 					expired.push({
 						messageId: reply.messageId,
 						sourceAgentId: reply.sourceAgentId,
@@ -738,7 +724,7 @@ export class SessionRootMailbox {
 						createdAt: reply.createdAt,
 						contentHead: reply.content.slice(0, EXPIRED_REPLY_CONTENT_HEAD_CHARS),
 					});
-					return { ...reply, expiredAt: transitionTimestamp(reply.createdAt), expiredReason };
+					return { ...reply, expiredAt: mailboxTransitionTime(reply.createdAt), expiredReason };
 				});
 				return expired.length === 0 ? state : { ...state, replies };
 			},
@@ -763,33 +749,6 @@ export class SessionRootMailbox {
 		}));
 		if (released) replyChanges.notify(this.file);
 		return released;
-	}
-
-	acknowledge(messageId: string, ackToken: string): boolean {
-		const normalizedMessageId = requiredIdentity(messageId, "message id");
-		const normalizedToken = inputAckToken(ackToken);
-		let accepted = false;
-		let changed = false;
-		this.update((state) => {
-			const existing = state.replies.find((reply) => reply.messageId === normalizedMessageId);
-			if (!existing || existing.expiredAt !== undefined) return state;
-			if (existing.ackToken !== normalizedToken) {
-				throw new Error("Session root reply acknowledgement token does not match.");
-			}
-			accepted = true;
-			if (existing.acknowledgedAt !== undefined) return state;
-			changed = true;
-			return {
-				...state,
-				replies: state.replies.map((reply) =>
-					reply.messageId === normalizedMessageId
-						? { ...reply, acknowledgedAt: transitionTimestamp(reply.createdAt) }
-						: reply,
-				),
-			};
-		});
-		if (changed) replyChanges.notify(this.file);
-		return accepted;
 	}
 
 	async waitForReplies(options: SessionRootReplyWaitOptions = {}): Promise<SessionRootReplyWaitResult> {

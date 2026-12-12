@@ -1,11 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import { ENV_AGENT_DIR } from "../../config.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { getStableSelfLaunchTarget } from "../process-matrix/self-launch-target.ts";
 import { herdrCommand } from "./herdr-command.ts";
 import type { NewCollaborationJob } from "./job-record.ts";
 import type { CollaborationPeerCredential } from "./peer-credential-store.ts";
-import { collaborationPeerTokenHash } from "./peer-protocol.ts";
 import { collaborationAgentDirOverride, collaborationStateDirectory } from "./state-directory.ts";
 
 /** In-process Pi members read the identifiers of their address from the environment their pane starts with. */
@@ -48,7 +48,7 @@ export function bootstrapCollaborationPeers(
 				: {}),
 		});
 		credentials.push({ agentId: agent.id, token });
-		return { ...agent, peerTokenHash: collaborationPeerTokenHash(token) };
+		return { ...agent, peerTokenHash: sha256Hex(token) };
 	});
 	return {
 		job: {

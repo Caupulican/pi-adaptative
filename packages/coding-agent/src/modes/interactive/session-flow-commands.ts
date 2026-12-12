@@ -25,20 +25,19 @@ import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type { ExtensionCommandContext, ExtensionRunner } from "../../core/extensions/index.ts";
 import { describeGoalAutoContinue } from "../../core/goals/goal-auto-continue-state.ts";
 import {
-	cancelPersistedGoal,
 	clearPersistedGoal,
 	editPersistedGoal,
 	getGoalStateRevision,
 	isSystemBlockedGoal,
+	matchesGoalStateRevision,
 	type PersistedGoalStateHost,
-	pausePersistedGoal,
+	persistGoalAction,
 	replaceGoal,
 	resumeGoal,
-	resumePersistedGoal,
 } from "../../core/goals/goal-lifecycle.ts";
-import { type GoalActionRefusal, refusedGoalActionText } from "../../core/goals/goal-refusal.ts";
-import { type GoalState, isGoalExecutionActive } from "../../core/goals/goal-state.ts";
-import { applyGoalAction, completeGoalManually } from "../../core/goals/goal-tool-core.ts";
+import { refusedGoalActionText } from "../../core/goals/goal-refusal.ts";
+import { isGoalExecutionActive, isGoalResumableStatus } from "../../core/goals/goal-state.ts";
+import { applyGoalAction } from "../../core/goals/goal-tool-core.ts";
 import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
@@ -48,11 +47,12 @@ import {
 	resolveModelScopeWithDiagnostics,
 } from "../../core/model-resolver.ts";
 import { routerPoolModelRefs } from "../../core/model-router/candidate-pool.ts";
+import { formatModelRef } from "../../core/models/model-identity.ts";
 import { refuseHostedSession, SessionHostedError } from "../../core/orchestration/session-bundle-lifecycle.ts";
 import { sessionStorageRootsOfFile } from "../../core/orchestration-homes.ts";
-import { MissingSessionCwdError } from "../../core/session-cwd.ts";
 import { hostedSessionRefusal } from "../../core/session-switch-failures.ts";
-import type { ModelFavorite } from "../../core/settings/settings-schema.ts";
+import type { TreeNavigationResult } from "../../core/session-tree-navigator.ts";
+import type { ModelFavorite, TreeFilterMode } from "../../core/settings/settings-schema.ts";
 import { parseTaskCommand } from "../../core/tasks/task-command.ts";
 import {
 	addTaskStep,
@@ -80,7 +80,7 @@ import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
 import type { ExtensionUiHost } from "./extension-ui-host.ts";
-import { handleNonFatalSessionReplacementError } from "./session-replacement-errors.ts";
+import { replaceSession, type SessionReplacementHost } from "./session-replacement-errors.ts";
 
 export { handleSessionCommand, type SessionInfoCommandHost } from "./session-info-view.ts";
 
@@ -89,7 +89,7 @@ export interface SessionFlowCommandsSettingsSource {
 	getBranchSummarySkipPrompt(): boolean;
 	getEnabledModels(): string[] | undefined;
 	getModelFavorites(): ModelFavorite[];
-	getTreeFilterMode(): "default" | "no-tools" | "user-only" | "labeled-only" | "all";
+	getTreeFilterMode(): TreeFilterMode;
 	isProjectTrusted(): boolean;
 	setProjectTrusted(trusted: boolean): void;
 	setDefaultModelAndProvider(provider: string, modelId: string): void;
@@ -99,7 +99,7 @@ export interface SessionFlowCommandsSettingsSource {
 }
 
 /** Shared seam for the interdependent selector/navigation flows. */
-export interface SessionFlowHost {
+export interface SessionFlowHost extends SessionReplacementHost {
 	readonly session: AgentSession;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SessionFlowCommandsSettingsSource;
@@ -115,14 +115,9 @@ export interface SessionFlowHost {
 	readonly keybindings: KeybindingsManager;
 	loadingAnimation: Loader | undefined;
 	showSelector(create: (done: () => void) => { component: Component; focus: Component }): void;
-	showStatus(message: string): void;
-	showError(message: string): void;
 	refreshAutonomyFooterStatus(): void;
-	renderCurrentSessionState(): void;
 	renderInitialMessages(options?: { forceHistoryLoad?: boolean }): Promise<void>;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
-	handleFatalRuntimeError(prefix: string, error: unknown): Promise<never>;
-	promptForMissingSessionCwd(error: MissingSessionCwdError): Promise<string | undefined>;
 	updateEditorBorderColor(): void;
 	updateAvailableProviderCount(): Promise<void>;
 	maybeWarnAboutAnthropicSubscriptionAuth(model?: Model<Api>): Promise<void>;
@@ -138,9 +133,34 @@ function finishSelectorCancellation(host: Pick<SessionFlowHost, "ui">, done: () 
 	host.ui.requestRender();
 }
 
-function finishSelectorError(host: Pick<SessionFlowHost, "showError">, done: () => void, error: unknown): void {
-	done();
+function finishSelectorError(
+	host: Pick<SessionFlowHost, "showError">,
+	done: (() => void) | undefined,
+	error: unknown,
+): void {
+	done?.();
 	host.showError(error instanceof Error ? error.message : String(error));
+}
+
+async function applyModel(
+	host: SessionFlowHost,
+	model: Model<Api>,
+	done?: () => void,
+	setDefault = false,
+): Promise<void> {
+	try {
+		if (setDefault) host.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
+		await host.session.setModel(model);
+		host.footer.invalidate();
+		host.updateEditorBorderColor();
+		done?.();
+		const words = interfaceText().sessions.model;
+		host.showStatus(setDefault ? words.defaultChosen(model.id) : words.chosen(model.id));
+		void host.maybeWarnAboutAnthropicSubscriptionAuth(model);
+		host.checkDaxnutsEasterEgg(model);
+	} catch (error) {
+		finishSelectorError(host, done, error);
+	}
 }
 
 export async function showModelSelector(host: SessionFlowHost, initialSearchInput?: string): Promise<void> {
@@ -163,37 +183,10 @@ export async function showModelSelector(host: SessionFlowHost, initialSearchInpu
 			host.settingsManager,
 			host.modelRegistry,
 			host.session.scopedModels,
-			async (model) => {
-				try {
-					await host.session.setModel(model);
-					host.footer.invalidate();
-					host.updateEditorBorderColor();
-					done();
-					host.showStatus(interfaceText().sessions.model.chosen(model.id));
-					void host.maybeWarnAboutAnthropicSubscriptionAuth(model);
-					host.checkDaxnutsEasterEgg(model);
-				} catch (error) {
-					finishSelectorError(host, done, error);
-				}
-			},
-			() => {
-				finishSelectorCancellation(host, done);
-			},
+			(model) => applyModel(host, model, done),
+			() => finishSelectorCancellation(host, done),
 			initialSearchInput,
-			async (model) => {
-				try {
-					host.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
-					await host.session.setModel(model);
-					host.footer.invalidate();
-					host.updateEditorBorderColor();
-					done();
-					host.showStatus(interfaceText().sessions.model.defaultChosen(model.id));
-					void host.maybeWarnAboutAnthropicSubscriptionAuth(model);
-					host.checkDaxnutsEasterEgg(model);
-				} catch (error) {
-					finishSelectorError(host, done, error);
-				}
-			},
+			(model) => applyModel(host, model, done, true),
 		);
 		return { component: selector, focus: selector };
 	});
@@ -203,11 +196,12 @@ export async function showModelsSelector(host: SessionFlowHost): Promise<void> {
 	// Get all available models
 	host.modelRegistry.refresh();
 	const allModels = host.modelRegistry.getAvailable();
-	const allModelIds = new Set(allModels.map((model) => `${model.provider}/${model.id}`));
+	const allModelIds = new Set(allModels.map(formatModelRef));
 	const configuredPatterns = host.settingsManager.getEnabledModels();
 	// The selector edits the router's candidate pool, not the cycling list: an orchestration
 	// profile pins cycling to its root model and must not show up here as a one-model selection.
-	const routerPool = host.session.getRouterCandidatePool();
+	const session = host.session;
+	const routerPool = session.getRouterCandidatePool();
 
 	if (allModels.length === 0 && !configuredPatterns?.length && !routerPool.customized) {
 		host.showStatus(interfaceText().sessions.model.noneAvailable);
@@ -216,6 +210,7 @@ export async function showModelsSelector(host: SessionFlowHost): Promise<void> {
 	const configuredScope = configuredPatterns?.length
 		? await resolveModelScopeWithDiagnostics(configuredPatterns, host.modelRegistry)
 		: undefined;
+	if (host.session !== session) return;
 
 	// Build enabled model IDs from the live router pool (session-only edits or CLI --models) or settings
 	let currentEnabledIds: string[] | null = null;
@@ -223,7 +218,7 @@ export async function showModelsSelector(host: SessionFlowHost): Promise<void> {
 	if (routerPool.customized) {
 		currentEnabledIds = routerPoolModelRefs(routerPool);
 	} else if (configuredScope) {
-		currentEnabledIds = configuredScope.scopedModels.map((scoped) => `${scoped.model.provider}/${scoped.model.id}`);
+		currentEnabledIds = configuredScope.scopedModels.map((scoped) => formatModelRef(scoped.model));
 	}
 
 	for (const diagnostic of configuredScope?.diagnostics ?? []) {
@@ -232,30 +227,20 @@ export async function showModelsSelector(host: SessionFlowHost): Promise<void> {
 		if (!currentEnabledIds.includes(diagnostic.pattern)) currentEnabledIds.push(diagnostic.pattern);
 	}
 
-	// Helper to update session's scoped models (session-only, no persist)
+	// Each edit supplies its own snapshot. A later clear can finish before a subset resolves.
 	const updateSessionModels = async (enabledIds: string[] | null) => {
-		currentEnabledIds = enabledIds === null ? null : [...enabledIds];
+		currentEnabledIds = enabledIds;
 		const hasEnabledAvailableModel = enabledIds?.some((id) => allModelIds.has(id)) ?? false;
 		const allAvailableModelsEnabled = enabledIds !== null && [...allModelIds].every((id) => enabledIds.includes(id));
-		if (enabledIds && hasEnabledAvailableModel && !allAvailableModelsEnabled) {
-			const newScopedModels = await resolveModelScope(enabledIds, host.modelRegistry);
-			host.session.setScopedModels(
-				newScopedModels.map((sm) => ({
-					model: sm.model,
-					thinkingLevel: sm.thinkingLevel,
-				})),
-			);
-			host.session.setRouterPool({
-				source: "models_selector",
-				models: newScopedModels.map((sm) => sm.model),
-			});
-		} else {
-			// All enabled or none enabled = no filter
-			host.session.setScopedModels([]);
-			host.session.setRouterPool(undefined);
-		}
+		const scoped =
+			enabledIds && hasEnabledAvailableModel && !allAvailableModelsEnabled
+				? await resolveModelScope(enabledIds, host.modelRegistry)
+				: undefined;
+		if (currentEnabledIds !== enabledIds || host.session !== session) return;
+		session.setScopedModels(scoped ?? []);
+		session.setRouterPool(scoped ? { source: "models_selector", models: scoped.map((sm) => sm.model) } : undefined);
 		await host.updateAvailableProviderCount();
-		host.ui.requestRender();
+		if (host.session === session && currentEnabledIds === enabledIds) host.ui.requestRender();
 	};
 
 	host.showSelector((done) => {
@@ -265,9 +250,7 @@ export async function showModelsSelector(host: SessionFlowHost): Promise<void> {
 				enabledModelIds: currentEnabledIds,
 			},
 			{
-				onChange: async (enabledIds) => {
-					await updateSessionModels(enabledIds);
-				},
+				onChange: updateSessionModels,
 				onPersist: (enabledIds) => {
 					// Persist to settings
 					const allEnabled =
@@ -327,6 +310,17 @@ export function showUserMessageSelector(host: SessionFlowHost, newSessionName?: 
 		);
 		return { component: selector, focus: selector.getMessageList() };
 	});
+}
+
+export async function finishTreeNavigation(
+	host: SessionFlowHost,
+	result: TreeNavigationResult,
+	status: string,
+): Promise<void> {
+	await host.renderInitialMessages();
+	if (result.editorText && !host.editor.getText().trim()) host.editor.setText(result.editorText, result.pasted);
+	host.showStatus(status);
+	void host.flushCompactionQueue({ willRetry: false });
 }
 
 export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: string): void {
@@ -427,13 +421,7 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 						return;
 					}
 
-					// Update UI
-					await host.renderInitialMessages();
-					if (result.editorText && !host.editor.getText().trim()) {
-						host.editor.setText(result.editorText, result.pasted);
-					}
-					host.showStatus(words.navigated);
-					void host.flushCompactionQueue({ willRetry: false });
+					await finishTreeNavigation(host, result, words.navigated);
 				} catch (error) {
 					host.showError(error instanceof Error ? error.message : String(error));
 				} finally {
@@ -556,7 +544,7 @@ async function offerRestoredGoalResume(host: SessionFlowHost): Promise<boolean> 
 		// A goal waiting for its subscription's usage reset resumes on its own at the reset: nothing is asked.
 		if (restored.usageWait?.goal) return false;
 	}
-	if (!state || (state.status !== "paused" && state.status !== "blocked" && state.status !== "usage_limited")) {
+	if (!state || !isGoalResumableStatus(state.status)) {
 		host.session.restoreGoalRuntimeAfterResume();
 		host.session.restoreOrdinaryWorkAfterResume();
 		return false;
@@ -567,18 +555,26 @@ async function offerRestoredGoalResume(host: SessionFlowHost): Promise<boolean> 
 		{ id: "resume", label: words.resumeGoal },
 		{ id: "leave", label: words.leaveStopped },
 	] as const;
+	const session = host.session;
+	const expected = getGoalStateRevision(state);
+	const entryId = session.goalSourcePosition(state)?.goalEntryId;
 	const answer = await host.extensionUiHost?.showExtensionSelector(
 		words.resumeGoalTitle,
 		resumeChoices.map((choice) => choice.label),
 	);
 	const choice = resumeChoices.find((candidate) => candidate.label === answer)?.id;
 	if (choice !== "resume") return false;
-	const resumed = resumePersistedGoal(host.session);
+	// A selector answer belongs only to the session and goal revision that opened it.
+	if (
+		host.session !== session ||
+		!matchesGoalStateRevision(session.getGoalStateSnapshot(), expected) ||
+		session.goalSourcePosition(state)?.goalEntryId !== entryId
+	)
+		return false;
+	const resumed = resumeCurrentGoal(host);
 	if (!resumed.ok) {
 		throw new Error(words.goalResumeFailed(refusedGoalActionText(resumed, interfaceText().sessions.goal)));
 	}
-	host.session.restoreGoalRuntimeAfterResume();
-	host.refreshAutonomyFooterStatus();
 	return true;
 }
 
@@ -588,89 +584,60 @@ export async function handleResumeSession(
 	options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 ): Promise<{ cancelled: boolean }> {
 	const words = interfaceText().sessions.resume;
-	if (host.loadingAnimation) {
-		host.loadingAnimation.stop();
-		host.loadingAnimation = undefined;
-	}
-	host.statusContainer.clear();
-	try {
-		const result = await host.runtimeHost.switchSession(sessionPath, { withSession: options?.withSession });
-		if (result.cancelled) {
-			return result;
-		}
-		host.renderCurrentSessionState();
-		const goalResumed = await offerRestoredGoalResume(host);
-		host.showStatus(goalResumed ? words.resumedWithGoal : words.resumedGoalPreserved);
-		return result;
-	} catch (error: unknown) {
-		const disposition = handleNonFatalSessionReplacementError(host, error);
-		if (disposition) return { cancelled: disposition === "previous_restored" };
-		if (error instanceof MissingSessionCwdError) {
-			const selectedCwd = await host.promptForMissingSessionCwd(error);
-			if (!selectedCwd) {
-				host.showStatus(words.cancelled);
-				return { cancelled: true };
-			}
-			try {
-				const result = await host.runtimeHost.switchSession(sessionPath, {
-					cwdOverride: selectedCwd,
-					withSession: options?.withSession,
-				});
-				if (result.cancelled) {
-					return result;
-				}
-				host.renderCurrentSessionState();
-				const goalResumed = await offerRestoredGoalResume(host);
-				host.showStatus(goalResumed ? words.resumedWithGoalHere : words.resumedGoalPreservedHere);
-				return result;
-			} catch (retryError: unknown) {
-				const retryDisposition = handleNonFatalSessionReplacementError(host, retryError);
-				if (retryDisposition) return { cancelled: retryDisposition === "previous_restored" };
-				return host.handleFatalRuntimeError(words.failed, retryError);
-			}
-		}
-		return host.handleFatalRuntimeError(words.failed, error);
-	}
+	return replaceSession(host, {
+		replace: (cwdOverride) =>
+			host.runtimeHost.switchSession(sessionPath, {
+				...(cwdOverride ? { cwdOverride } : {}),
+				withSession: options?.withSession,
+			}),
+		committed: async (cwdOverride) => {
+			const goalResumed = await offerRestoredGoalResume(host);
+			host.showStatus(
+				cwdOverride
+					? goalResumed
+						? words.resumedWithGoalHere
+						: words.resumedGoalPreservedHere
+					: goalResumed
+						? words.resumedWithGoal
+						: words.resumedGoalPreserved,
+			);
+		},
+		failed: words.failed,
+		cwdCancelled: words.cancelled,
+	});
 }
 
 export async function handleModelCommand(host: SessionFlowHost, searchTerm?: string): Promise<void> {
-	if (!searchTerm) {
-		await showModelSelector(host);
-		return;
-	}
-
-	const model = await findExactModelMatch(host, searchTerm);
-	if (model) {
-		try {
-			await host.session.setModel(model);
-			host.footer.invalidate();
-			host.updateEditorBorderColor();
-			host.showStatus(interfaceText().sessions.model.chosen(model.id));
-			void host.maybeWarnAboutAnthropicSubscriptionAuth(model);
-			host.checkDaxnutsEasterEgg(model);
-		} catch (error) {
-			host.showError(error instanceof Error ? error.message : String(error));
-		}
-		return;
-	}
-
-	await showModelSelector(host, searchTerm);
+	if (!searchTerm) return showModelSelector(host);
+	const model = findExactModelReferenceMatch(searchTerm, await host.getModelCandidates());
+	return model ? applyModel(host, model) : showModelSelector(host, searchTerm);
 }
 
-export async function findExactModelMatch(host: SessionFlowHost, searchTerm: string): Promise<Model<Api> | undefined> {
-	const models = await host.getModelCandidates();
-	return findExactModelReferenceMatch(searchTerm, models);
-}
-
-export async function showThinkingSelector(host: SessionFlowHost): Promise<void> {
+export async function handleThinkingCommand(host: SessionFlowHost, arg?: string): Promise<void> {
 	const words = interfaceText().sessions.thinking;
-	const currentLevel = host.session.thinkingLevel;
 	const availableLevels = host.session.getAvailableThinkingLevels();
 	if (availableLevels.length === 0) {
 		host.showStatus(words.unsupported);
 		return;
 	}
 
+	const report = (level: ThinkingLevel, setDefault = false) => {
+		host.footer.invalidate();
+		host.updateEditorBorderColor();
+		host.showStatus(setDefault ? words.defaultLevelSet(level) : words.levelSet(level));
+	};
+	if (arg) {
+		const level = arg.trim().toLowerCase() as ThinkingLevel;
+		if (!availableLevels.includes(level)) {
+			host.showError(words.invalid(arg, availableLevels.join(", ")));
+			return;
+		}
+		await host.session.setThinkingLevelAsync(level);
+		report(level);
+		return;
+	}
+
+	const currentLevel = host.session.thinkingLevel;
 	host.showSelector((done) => {
 		const apply = (level: ThinkingLevel, setDefault: boolean): void => {
 			const session = host.session;
@@ -680,9 +647,7 @@ export async function showThinkingSelector(host: SessionFlowHost): Promise<void>
 					if (host.session !== session) return;
 					session.setThinkingLevel(level);
 					if (setDefault) host.settingsManager.setDefaultThinkingLevel(session.thinkingLevel);
-					host.footer.invalidate();
-					host.updateEditorBorderColor();
-					host.showStatus(setDefault ? words.defaultLevelSet(level) : words.levelSet(level));
+					report(level, setDefault);
 				})
 				.catch((error: unknown) => host.showError(error instanceof Error ? error.message : String(error)));
 		};
@@ -695,30 +660,6 @@ export async function showThinkingSelector(host: SessionFlowHost): Promise<void>
 		);
 		return { component: selector, focus: selector };
 	});
-}
-
-export async function handleThinkingCommand(host: SessionFlowHost, arg?: string): Promise<void> {
-	const words = interfaceText().sessions.thinking;
-	if (!arg) {
-		await showThinkingSelector(host);
-		return;
-	}
-
-	const normalized = arg.trim().toLowerCase();
-	const availableLevels = host.session.getAvailableThinkingLevels();
-	if (availableLevels.length === 0) {
-		host.showStatus(words.unsupported);
-		return;
-	}
-
-	if (availableLevels.includes(normalized as ThinkingLevel)) {
-		await host.session.setThinkingLevelAsync(normalized as ThinkingLevel);
-		host.footer.invalidate();
-		host.updateEditorBorderColor();
-		host.showStatus(words.levelSet(normalized));
-	} else {
-		host.showError(words.invalid(arg, availableLevels.join(", ")));
-	}
 }
 
 // ===========================================================================
@@ -795,17 +736,14 @@ export interface GoalCommandHost extends GoalResumeHost {
 	showError(message: string): void;
 }
 
-export type GoalResumeResult =
-	| { ok: true; resumed: true; state: GoalState }
-	| { ok: false; error: string; refusal?: GoalActionRefusal };
-
-/** Canonical persisted transition used by both `/goal resume` and session `/resume`. */
-export function resumeCurrentGoal(host: GoalResumeHost, now = new Date().toISOString()): GoalResumeResult {
-	const resumed = resumePersistedGoal(host.session, now);
-	if (!resumed.ok) return resumed;
-	host.session.restoreGoalRuntimeAfterResume();
-	host.refreshAutonomyFooterStatus();
-	return { ok: true, resumed: true, state: resumed.state };
+/** Both the restored session prompt and an explicit command resume the same persisted goal and runtime. */
+function resumeCurrentGoal(host: GoalResumeHost) {
+	const result = persistGoalAction(host.session, "resume");
+	if (result.ok) {
+		host.session.restoreGoalRuntimeAfterResume();
+		host.refreshAutonomyFooterStatus();
+	}
+	return result;
 }
 
 /** A stop reason the host recorded as `machine_code: detail`, with the code in the owner's words. */
@@ -894,29 +832,26 @@ export async function handleGoalCommand(host: GoalCommandHost, text: string): Pr
 		return;
 	}
 
-	const now = new Date().toISOString();
-	const current = host.session.getGoalStateSnapshot();
 	if (input === "resume") {
-		const resumed = resumeCurrentGoal(host, now);
-		if (!resumed.ok) {
-			host.showError(refusedGoalActionText(resumed, words));
-			return;
-		}
-		host.showStatus(words.resumed);
+		const resumed = resumeCurrentGoal(host);
+		if (!resumed.ok) host.showError(refusedGoalActionText(resumed, words));
+		else host.showStatus(words.resumed);
 		return;
 	}
 
-	if (input === "pause") {
-		const paused = pausePersistedGoal(host.session, now);
-		if (!paused.ok) {
-			host.showError(refusedGoalActionText(paused, words));
+	const now = new Date().toISOString();
+	if (input === "pause" || input === "close" || input === "cancel" || input === "complete") {
+		const result = persistGoalAction(host.session, input === "close" ? "cancel" : input, now);
+		if (!result.ok) {
+			host.showError(refusedGoalActionText(result, words));
 			return;
 		}
-		host.showStatus(words.paused);
+		host.showStatus(input === "pause" ? words.paused : input === "complete" ? words.completed : words.closed);
 		host.refreshAutonomyFooterStatus();
 		return;
 	}
 
+	const current = host.session.getGoalStateSnapshot();
 	if (input === "edit" || input.startsWith("edit ")) {
 		const expectedEntryId = current ? host.session.goalSourcePosition?.(current)?.goalEntryId : undefined;
 		const inlineObjective = input.slice("edit".length).trim();
@@ -949,18 +884,6 @@ export async function handleGoalCommand(host: GoalCommandHost, text: string): Pr
 		return;
 	}
 
-	if (input === "complete") {
-		const completed = completeGoalManually(current, now);
-		if (!completed.ok) {
-			host.showError(refusedGoalActionText(completed, words));
-			return;
-		}
-		host.session.saveGoalStateSnapshot(completed.state, current ? getGoalStateRevision(current) : undefined);
-		host.showStatus(words.completed);
-		host.refreshAutonomyFooterStatus();
-		return;
-	}
-
 	if (input === "clear") {
 		const cleared = clearPersistedGoal(host.session, now);
 		if (!cleared.ok) {
@@ -968,17 +891,6 @@ export async function handleGoalCommand(host: GoalCommandHost, text: string): Pr
 			return;
 		}
 		host.showStatus(cleared.cleared ? words.cleared : words.nothingToClear);
-		host.refreshAutonomyFooterStatus();
-		return;
-	}
-
-	if (input === "close" || input === "cancel") {
-		const cancelled = cancelPersistedGoal(host.session, now);
-		if (!cancelled.ok) {
-			host.showError(refusedGoalActionText(cancelled, words));
-			return;
-		}
-		host.showStatus(words.closed);
 		host.refreshAutonomyFooterStatus();
 		return;
 	}

@@ -19,6 +19,17 @@ export function normalizeWorkerMessageContent(text: string): string {
 	return !trimmed || text.length <= INLINE_WORKER_MESSAGE_CHARS ? trimmed : text;
 }
 
+export function normalizeReplyContent(value: unknown, label = "Worker reply content"): string {
+	if (typeof value !== "string") throw new TypeError(`${label} is invalid.`);
+	const normalized = normalizeWorkerMessageContent(value);
+	if (!normalized || normalized.length > MAX_WORKER_MESSAGE_CHARS) {
+		throw new TypeError(
+			`${label} must contain from 1 through ${MAX_WORKER_MESSAGE_CHARS.toLocaleString("en-US")} characters.`,
+		);
+	}
+	return normalized;
+}
+
 /**
  * Host-only: the words are another agent's (a bot's reply to the worker's mail), written by the session but not its own,
  * so the taint of the session's run does not travel with them; theirs does (`turnOrigin`, a third party's), or none.

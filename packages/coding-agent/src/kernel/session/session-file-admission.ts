@@ -1,5 +1,5 @@
-import { linkSync, lstatSync, realpathSync, type Stats, statSync, unlinkSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { linkSync, lstatSync, type Stats, statSync, unlinkSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import {
 	currentSynchronousFileLockScope,
 	isMissingFileError,
@@ -8,6 +8,8 @@ import {
 	writeFileAtomicSync,
 } from "../storage/atomic-file.ts";
 import { readOptionalBoundedTextFileSync, sameFileVersion } from "../storage/bounded-file.ts";
+import { safeRealpathSync } from "../storage/realpath.ts";
+import { isRelativeContained } from "../utils/paths.ts";
 import { isPlainRecord } from "../utils/value-guards.ts";
 import { hasCurrentSessionBundleAdmission, withSessionBundleAdmission } from "./session-bundle-lifecycle.ts";
 import {
@@ -127,22 +129,9 @@ function reconcilePublicationCleanup(file: string): void {
 
 /** Resolve existing ancestors too: a missing leaf must not hide a symlink into another bundle. */
 function assertCanonicalWritePath(file: string): void {
-	let ancestor = file;
-	const suffix: string[] = [];
-	while (true) {
-		try {
-			const physical = join(realpathSync(ancestor), ...suffix);
-			const same = process.platform === "win32" ? physical.toLowerCase() === file.toLowerCase() : physical === file;
-			if (!same) throw new Error("Session writes require the canonical physical path, not a filesystem alias.");
-			break;
-		} catch (error) {
-			if (!isMissingFileError(error)) throw error;
-			const parent = dirname(ancestor);
-			if (parent === ancestor) throw error;
-			suffix.unshift(basename(ancestor));
-			ancestor = parent;
-		}
-	}
+	const physical = safeRealpathSync(file);
+	const same = process.platform === "win32" ? physical.toLowerCase() === file.toLowerCase() : physical === file;
+	if (!same) throw new Error("Session writes require the canonical physical path, not a filesystem alias.");
 	try {
 		const stat = lstatSync(file);
 		const pending = stat.isFile() && stat.nlink > 1 ? readPublicationCleanup(file) : undefined;
@@ -185,12 +174,7 @@ function fileOwner(roots: SessionStorageRoots, file: string, sessionId: string):
 	const home = roots.orchestrationHome;
 	const sessionsDir = resolve(orchestrationSessionsDir(home));
 	const inside = relative(sessionsDir, file);
-	const isWorker =
-		inside !== "" &&
-		inside !== ".." &&
-		!inside.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) &&
-		!isAbsolute(inside);
-	if (!isWorker) {
+	if (!inside || !isRelativeContained(inside)) {
 		const foreign = workerTranscriptRoot(file);
 		if (foreign !== undefined && foreign !== dirname(sessionsDir))
 			throw new Error("A worker transcript of another orchestration home is not written from this session's home.");

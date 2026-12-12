@@ -7,6 +7,7 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import type { OperationEffectEngine } from "../system-one/operation-classifier.ts";
 import {
@@ -31,7 +32,7 @@ import {
 	type PlanRuntimeState,
 	planNodeEdges,
 } from "./plan-graph.ts";
-import { planNodeOutcome, planNodeReleasable } from "./plan-view.ts";
+import { planInputOutcome, planNodeReleasable } from "./plan-view.ts";
 
 /** The most dependents of one settled step that are reviewed; the rest release without review (`review_cap`). */
 export const PLAN_RESULT_REVIEW_CAP = 8;
@@ -89,10 +90,6 @@ function plansMap<T>(all: Map<string, Map<string, T>>, planId: string): Map<stri
 /** Drops every gate whose key the current facts do not name. */
 function pruneTo<T>(gates: Map<string, T>, live: ReadonlySet<string>): void {
 	for (const key of [...gates.keys()]) if (!live.has(key)) gates.delete(key);
-}
-
-function failureText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 export class PlanResultGates {
@@ -166,7 +163,7 @@ export class PlanResultGates {
 	private refreshDependents(engine: OperationEffectEngine | undefined, scope: PlanScope, predecessorId: string): void {
 		const { snapshot, plan, record, planId, live } = scope;
 		const runtime = plan.nodes[predecessorId];
-		if (!runtime?.settled || runtime.held) return;
+		if (!runtime?.settled) return;
 		const dependents = record.nodes.filter(
 			(node) =>
 				node.kind === "work" &&
@@ -175,7 +172,7 @@ export class PlanResultGates {
 				!plan.nodes[node.id]?.held,
 		);
 		if (dependents.length === 0) return;
-		const outcome = planNodeOutcome(snapshot, plan, predecessorId);
+		const outcome = planInputOutcome(snapshot, plan, predecessorId);
 		if (!outcome) return;
 		const packet = this.packetOf(scope, predecessorId, outcome.outcomeId);
 		if (!packet) return;
@@ -214,12 +211,12 @@ export class PlanResultGates {
 				harnessLog.warn("plan", "a step's result review failed; its dependents release unjudged", {
 					planId,
 					predecessorId,
-					error: failureText(error),
+					error: causeHeadline(error),
 				});
-				settle(new Map(issued.map((gate) => [gate.dependentId, unaskedDependentReview(failureText(error))])));
+				settle(new Map(issued.map((gate) => [gate.dependentId, unaskedDependentReview(causeHeadline(error))])));
 			})
 			.catch((error: unknown) =>
-				harnessLog.warn("plan", "a step's result review could not settle", { planId, error: failureText(error) }),
+				harnessLog.warn("plan", "a step's result review could not settle", { planId, error: causeHeadline(error) }),
 			);
 	}
 
@@ -253,7 +250,7 @@ export class PlanResultGates {
 		if (!planNodeReleasable(snapshot, plan, record, node)) return;
 		const memberIds: string[] = [];
 		for (const member of node.join?.members ?? []) {
-			const outcome = plan.nodes[member]?.held ? undefined : planNodeOutcome(snapshot, plan, member);
+			const outcome = planInputOutcome(snapshot, plan, member);
 			if (!outcome) return;
 			memberIds.push(outcome.outcomeId);
 		}
@@ -282,14 +279,14 @@ export class PlanResultGates {
 				harnessLog.warn("plan", "a reduce step's finding review failed; its findings stay open", {
 					planId,
 					nodeId: node.id,
-					error: failureText(error),
+					error: causeHeadline(error),
 				});
 				settle(new Map(pairs.map((pair) => [pair.key, unaskedPairReview()] as const)));
 			})
 			.catch((error: unknown) =>
 				harnessLog.warn("plan", "a reduce step's finding review could not settle", {
 					planId,
-					error: failureText(error),
+					error: causeHeadline(error),
 				}),
 			);
 	}

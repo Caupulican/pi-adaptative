@@ -5,7 +5,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { EditorComponent, Keybinding, MarkdownTheme } from "@caupulican/pi-tui";
+import type { EditorComponent, MarkdownTheme } from "@caupulican/pi-tui";
 import { type Component, Container, type Loader, type OverlayHandle, Spacer, Text, type TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
@@ -18,16 +18,14 @@ import {
 	MAX_GOAL_CONTINUE_MAX_TURNS,
 	MAX_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES,
 } from "../../core/goals/goal-continuation-defaults.ts";
-import { configureHttpDispatcher } from "../../core/http-dispatcher.ts";
-import type { AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
+import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ManagedMemoryTarget } from "../../core/memory/providers/file-store.ts";
 import { recordLessonCandidate } from "../../core/proof/lesson-candidates.ts";
 import { getSharedAccountUsageMonitor } from "../../core/provider-admission/account-usage-monitor.ts";
-import type { MissingSessionCwdError } from "../../core/session-cwd.ts";
-import type { AutoLearnSettings, MemorySystem } from "../../core/settings/settings-schema.ts";
+import type { MemorySystem } from "../../core/settings/settings-schema.ts";
 import type { SessionManager } from "../../kernel/node.ts";
-import { keyDisplayText, keyText } from "../../presentation/keybinding-hints.ts";
+import { keyText } from "../../presentation/keybinding-hints.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import type { ActivityLaneComponent } from "./components/activity-lane.ts";
 import type { BashExecutionComponent } from "./components/bash-execution.ts";
@@ -47,11 +45,12 @@ import * as resourceShellCommands from "./resource-shell-commands.ts";
 import { SecretMenuController } from "./secret-menu-controller.ts";
 import * as sessionFlows from "./session-flow-commands.ts";
 import * as sessionIoCommands from "./session-io-commands.ts";
+import { replaceSession, type SessionReplacementHost } from "./session-replacement-errors.ts";
 import { handleSoulCommand } from "./soul-command.ts";
 import { handleSystemPromptCommand } from "./system-prompt-command.ts";
 import * as usageCommands from "./usage-commands.ts";
 
-export interface SlashCommandHost {
+export interface SlashCommandHost extends SessionReplacementHost {
 	readonly runtimeHost: AgentSessionRuntime;
 	readonly session: AgentSession;
 	readonly sessionManager: SessionManager;
@@ -73,28 +72,18 @@ export interface SlashCommandHost {
 	readonly activityLane: ActivityLaneComponent | undefined;
 	readonly hasHumanAudience: boolean;
 	loadingAnimation: Loader | undefined;
-	bashComponent: BashExecutionComponent | undefined;
 	pendingBashComponents: BashExecutionComponent[];
-	showStatus(message: string): void;
 	showWarning(message: string): void;
-	showError(message: string): void;
 	showSelector(
 		create: (done: () => void) => { component: Component; focus: Component; onSuperseded?: () => void },
 	): void;
 	refreshActivityLane(options?: { replace?: boolean }): void;
 	refreshAutonomyFooterStatus(): void;
-	renderCurrentSessionState(): void;
-	handleNonFatalSessionReplacementError(error: unknown): "previous_restored" | "replacement_committed" | undefined;
-	handleFatalRuntimeError(prefix: string, error: unknown): Promise<never>;
-	promptForMissingSessionCwd(error: MissingSessionCwdError): Promise<string | undefined>;
 	rebuildChatFromMessages(options?: { checkpointWhenDeferred?: boolean }): Promise<boolean>;
-	refreshExtensionPresentation(): void;
-	setupAutocompleteProvider(): void;
+	refreshExtensionPresentation(source: "reload" | "live"): Promise<boolean>;
 	showLoadedResources(options?: LoadedResourcesViewOptions): void;
 	sessionFlowHost(): sessionFlows.SessionFlowHost;
-	getCurrentAutoLearnSettings(): Required<AutoLearnSettings>;
 	getMarkdownThemeWithSettings(): MarkdownTheme;
-	getAppKeyDisplay(action: AppKeybinding): string;
 }
 
 export class SlashCommandController {
@@ -144,9 +133,7 @@ export class SlashCommandController {
 			showStatus: (message: string) => this.host.showStatus(message),
 			showError: (message: string) => this.host.showError(message),
 			showText: (body: string) => {
-				this.host.chatContainer.addChild(new Spacer(1));
-				this.host.chatContainer.addChild(new Text(body, 1, 0));
-				this.host.ui.requestRender();
+				reportCommands.appendReport(this.host, body);
 			},
 		};
 	}
@@ -235,20 +222,8 @@ export class SlashCommandController {
 		return mounted ? await left : "closed";
 	}
 
-	async handleCloneCommand(newSessionName?: string): Promise<void> {
-		await sessionFlows.handleCloneCommand(
-			{
-				sessionManager: this.host.sessionManager,
-				runtimeHost: this.host.runtimeHost,
-				renderCurrentSessionState: () => this.host.renderCurrentSessionState(),
-				editor: this.host.editor,
-				session: this.host.session,
-				showStatus: (message) => this.host.showStatus(message),
-				showError: (message) => this.host.showError(message),
-				ui: this.host.ui,
-			},
-			newSessionName,
-		);
+	handleCloneCommand(newSessionName?: string): Promise<void> {
+		return sessionFlows.handleCloneCommand(this.host, newSessionName);
 	}
 
 	async handleReloadCommand(): Promise<void> {
@@ -297,15 +272,7 @@ export class SlashCommandController {
 
 		try {
 			await this.host.session.reload();
-			configureHttpDispatcher(this.host.settingsManager.getHttpIdleTimeoutMs());
-			this.host.keybindings.reload();
-			this.host.refreshExtensionPresentation();
-			this.host.ui.setShowHardwareCursor(this.host.settingsManager.getShowHardwareCursor());
-			this.host.ui.setClearOnShrink(this.host.settingsManager.getClearOnShrink());
-			this.host.setupAutocompleteProvider();
-			const runner = this.host.extensionRunner;
-			this.host.extensionUiHost.setupExtensionShortcuts(runner);
-			await this.host.rebuildChatFromMessages();
+			await this.host.refreshExtensionPresentation("reload");
 			dismissReloadBox(this.host.editor as Component);
 			this.host.showLoadedResources({
 				force: false,
@@ -334,18 +301,7 @@ export class SlashCommandController {
 	 */
 	async refreshUIAfterExtensionsChanged(): Promise<void> {
 		try {
-			// Refresh keybindings and autocomplete
-			this.host.keybindings.reload();
-			this.host.setupAutocompleteProvider();
-
-			this.host.refreshExtensionPresentation();
-
-			// Refresh extension shortcuts
-			const runner = this.host.extensionRunner;
-			this.host.extensionUiHost.setupExtensionShortcuts(runner);
-
-			// Refresh chat and UI
-			await this.host.rebuildChatFromMessages();
+			await this.host.refreshExtensionPresentation("live");
 			this.host.footer.invalidate();
 			this.host.ui.requestRender();
 		} catch (error) {
@@ -358,68 +314,11 @@ export class SlashCommandController {
 	}
 
 	handleExportCommand(text: string): Promise<void> {
-		return sessionIoCommands.handleExportCommand(
-			{
-				session: this.host.session,
-				getPathCommandArgument: (t, command) => this.getPathCommandArgument(t, command),
-				showStatus: (message) => this.host.showStatus(message),
-				showError: (message) => this.host.showError(message),
-			},
-			text,
-		);
-	}
-
-	getPathCommandArgument(text: string, command: "/export" | "/import"): string | undefined {
-		if (text === command) {
-			return undefined;
-		}
-		if (!text.startsWith(`${command} `)) {
-			return undefined;
-		}
-
-		const argsString = text.slice(command.length + 1).trimStart();
-		if (!argsString) {
-			return undefined;
-		}
-
-		const firstChar = argsString[0];
-		if (firstChar === '"' || firstChar === "'") {
-			const closingQuoteIndex = argsString.indexOf(firstChar, 1);
-			if (closingQuoteIndex < 0) {
-				return undefined;
-			}
-			return argsString.slice(1, closingQuoteIndex);
-		}
-
-		const firstWhitespaceIndex = argsString.search(/\s/);
-		if (firstWhitespaceIndex < 0) {
-			return argsString;
-		}
-		return argsString.slice(0, firstWhitespaceIndex);
+		return sessionIoCommands.handleExportCommand(this.host, text);
 	}
 
 	handleImportCommand(text: string): Promise<void> {
-		const host = this.host;
-		return sessionIoCommands.handleImportCommand(
-			{
-				getPathCommandArgument: (t, command) => this.getPathCommandArgument(t, command),
-				showError: (message) => this.host.showError(message),
-				showStatus: (message) => this.host.showStatus(message),
-				extensionUiHost: this.host.extensionUiHost,
-				get loadingAnimation() {
-					return host.loadingAnimation;
-				},
-				set loadingAnimation(value) {
-					host.loadingAnimation = value;
-				},
-				statusContainer: this.host.statusContainer,
-				runtimeHost: this.host.runtimeHost,
-				renderCurrentSessionState: () => this.host.renderCurrentSessionState(),
-				promptForMissingSessionCwd: (error) => this.host.promptForMissingSessionCwd(error),
-				handleFatalRuntimeError: (prefix, error) => this.host.handleFatalRuntimeError(prefix, error),
-			},
-			text,
-		);
+		return sessionIoCommands.handleImportCommand(this.host, text);
 	}
 
 	handleShareCommand(): Promise<void> {
@@ -450,16 +349,7 @@ export class SlashCommandController {
 	}
 
 	handleNameCommand(text: string): Promise<void> {
-		return sessionIoCommands.handleNameCommand(
-			{
-				sessionManager: this.host.sessionManager,
-				chatContainer: this.host.chatContainer,
-				showWarning: (message) => this.host.showWarning(message),
-				session: this.host.session,
-				ui: this.host.ui,
-			},
-			text,
-		);
+		return sessionIoCommands.handleNameCommand(this.host, text);
 	}
 
 	parseGoalContinueCommand(
@@ -619,14 +509,7 @@ export class SlashCommandController {
 	}
 
 	handleUsageCommand(): void {
-		reportCommands.handleUsageCommand({
-			session: this.host.session,
-			settingsManager: this.host.settingsManager,
-			modelRegistry: this.host.modelRegistry,
-			chatContainer: this.host.chatContainer,
-			ui: this.host.ui,
-			getCurrentAutoLearnSettings: () => this.host.getCurrentAutoLearnSettings(),
-		});
+		reportCommands.handleUsageCommand(this.host);
 	}
 
 	handleUsageMenuCommand(text: string): void {
@@ -648,29 +531,14 @@ export class SlashCommandController {
 	}
 
 	handleChangelogCommand(): void {
-		reportCommands.handleChangelogCommand({
-			chatContainer: this.host.chatContainer,
-			ui: this.host.ui,
-			getMarkdownThemeWithSettings: () => this.host.getMarkdownThemeWithSettings(),
-		});
-	}
-
-	/**
-	 * Get capitalized display string for an editor keybinding action.
-	 */
-	getEditorKeyDisplay(action: Keybinding): string {
-		return keyDisplayText(action);
+		reportCommands.handleChangelogCommand(this.host);
 	}
 
 	handleHotkeysCommand(): void {
 		reportCommands.handleHotkeysCommand({
 			extensionRunner: this.host.extensionRunner,
 			keybindings: this.host.keybindings,
-			chatContainer: this.host.chatContainer,
-			ui: this.host.ui,
 			showShortcuts: (sections) => this.showShortcutsWindow(sections),
-			getAppKeyDisplay: (action) => this.host.getAppKeyDisplay(action),
-			getEditorKeyDisplay: (action) => this.getEditorKeyDisplay(action),
 		});
 	}
 
@@ -697,30 +565,16 @@ export class SlashCommandController {
 	}
 
 	async handleClearCommand(newSessionName?: string): Promise<void> {
-		if (this.host.loadingAnimation) {
-			this.host.loadingAnimation.stop();
-			this.host.loadingAnimation = undefined;
-		}
-		this.host.statusContainer.clear();
-		try {
-			const result = await this.host.runtimeHost.newSession();
-			if (result.cancelled) {
-				return;
-			}
-			this.host.renderCurrentSessionState();
-			if (newSessionName) {
-				await this.host.session.setSessionNameAsync(newSessionName);
-			}
-			this.host.chatContainer.addChild(new Spacer(1));
-			const label = newSessionName
-				? interfaceText().commandController.commands.newSessionNamed(newSessionName)
-				: interfaceText().commandController.commands.newSession;
-			this.host.chatContainer.addChild(new Text(`${theme.fg("accent", label)}`, 1, 1));
-			this.host.ui.requestRender();
-		} catch (error: unknown) {
-			if (this.host.handleNonFatalSessionReplacementError(error)) return;
-			await this.host.handleFatalRuntimeError(interfaceText().commandController.commands.createSessionFailed, error);
-		}
+		await replaceSession(this.host, {
+			replace: () => this.host.runtimeHost.newSession(),
+			committed: async () => {
+				if (newSessionName) await this.host.session.setSessionNameAsync(newSessionName);
+				const words = interfaceText().commandController.commands;
+				const label = newSessionName ? words.newSessionNamed(newSessionName) : words.newSession;
+				reportCommands.appendReport(this.host, new Text(theme.fg("accent", label), 1, 1));
+			},
+			failed: interfaceText().commandController.commands.createSessionFailed,
+		});
 	}
 
 	copyResourcesRecursively(
@@ -773,24 +627,11 @@ export class SlashCommandController {
 	 * hand-authored skills; archival is restorable.
 	 */
 	handleCurateCommand(args: string): void {
-		resourceShellCommands.handleCurateCommand(
-			{
-				session: this.host.session,
-				showStatus: (message) => this.host.showStatus(message),
-			},
-			args,
-		);
+		resourceShellCommands.handleCurateCommand(this.host, args);
 	}
 
-	async handleConfigBackupCommand(fileArg?: string): Promise<void> {
-		await configBackup.handleConfigBackupCommand(
-			{
-				settingsManager: this.host.settingsManager,
-				showStatus: (message) => this.host.showStatus(message),
-				showError: (message) => this.host.showError(message),
-			},
-			fileArg,
-		);
+	handleConfigBackupCommand(fileArg?: string): Promise<void> {
+		return configBackup.handleConfigBackupCommand(this.host, fileArg);
 	}
 
 	async handleConfigRestoreCommand(fileArg: string): Promise<void> {
@@ -807,53 +648,22 @@ export class SlashCommandController {
 	}
 
 	handleDebugCommand(): void {
-		reportCommands.handleDebugCommand({
-			session: this.host.session,
-			chatContainer: this.host.chatContainer,
-			ui: this.host.ui,
-		});
+		reportCommands.handleDebugCommand(this.host);
 	}
 
 	handleArminSaysHi(): void {
-		reportCommands.handleArminSaysHi({ chatContainer: this.host.chatContainer, ui: this.host.ui });
+		reportCommands.handleArminSaysHi(this.host);
 	}
 
 	handleDementedDelves(): void {
-		reportCommands.handleDementedDelves({ chatContainer: this.host.chatContainer, ui: this.host.ui });
+		reportCommands.handleDementedDelves(this.host);
 	}
 
 	handleBashCommand(command: string, excludeFromContext = false): Promise<void> {
-		const host = this.host;
-		return resourceShellCommands.handleBashCommand(
-			{
-				session: this.host.session,
-				extensionRunner: this.host.extensionRunner,
-				sessionManager: this.host.sessionManager,
-				ui: this.host.ui,
-				chatContainer: this.host.chatContainer,
-				pendingMessagesContainer: this.host.pendingMessagesContainer,
-				pendingBashComponents: this.host.pendingBashComponents,
-				get bashComponent() {
-					return host.bashComponent;
-				},
-				set bashComponent(value) {
-					host.bashComponent = value;
-				},
-				showError: (message) => this.host.showError(message),
-			},
-			command,
-			excludeFromContext,
-		);
+		return resourceShellCommands.handleBashCommand(this.host, command, excludeFromContext);
 	}
 
 	handleCompactCommand(customInstructions?: string): Promise<void> {
-		return resourceShellCommands.handleCompactCommand(
-			{
-				sessionManager: this.host.sessionManager,
-				showWarning: (message) => this.host.showWarning(message),
-				session: this.host.session,
-			},
-			customInstructions,
-		);
+		return resourceShellCommands.handleCompactCommand(this.host, customInstructions);
 	}
 }

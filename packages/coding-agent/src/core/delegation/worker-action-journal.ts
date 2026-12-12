@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { type OrchestrationHome, workerActionJournalFile } from "../agent-paths.ts";
 import { usesWindowsPath } from "../autonomy/path-scope.ts";
 import {
@@ -9,6 +10,7 @@ import {
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
 import { requireBoundedTrimmedText } from "../util/bounded-value.ts";
+import { isNonNegativeSafeInteger, isPositiveSafeInteger, isRecordObject } from "../util/value-guards.ts";
 
 const JOURNAL_SCHEMA_VERSION = 1;
 const MAX_IDENTIFIER_CHARS = 256;
@@ -103,7 +105,7 @@ interface WorkerActionJournalIdentity {
 }
 
 function safeFencingToken(value: unknown): number {
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)
+	if (!isPositiveSafeInteger(value))
 		throw new TypeError("Worker action journal fencing token must be a positive safe integer.");
 	return value;
 }
@@ -121,15 +123,9 @@ function journalIdentity(scope: WorkerActionJournalIdentity): WorkerActionJourna
 	return { parentSessionId: scope.parentSessionId, taskId: scope.taskId };
 }
 
-function scopeDigest(scope: WorkerActionJournalIdentity): string {
-	return createHash("sha256")
-		.update("pi-worker-action-journal-scope-v1")
-		.update("\0")
-		.update(scope.parentSessionId)
-		.update("\0")
-		.update(scope.taskId)
-		.update("\0")
-		.digest("hex");
+function journalFile(home: OrchestrationHome, { parentSessionId, taskId }: WorkerActionJournalIdentity): string {
+	const digest = domainSha256("pi-worker-action-journal-scope-v1", parentSessionId, taskId, "");
+	return workerActionJournalFile(home, parentSessionId, digest);
 }
 
 /** Canonical lexical identity for an already-authorized real target, including native Windows paths. */
@@ -158,18 +154,13 @@ function actionDigest(input: BeginWorkerActionInput, normalizedTarget: string): 
 }
 
 function actionId(scope: JournalScopeFields, index: number, digest: string): string {
-	return createHash("sha256")
-		.update("pi-worker-action-id-v1")
-		.update("\0")
-		.update(scope.attemptId)
-		.update("\0")
-		.update(String(scope.fencingToken))
-		.update("\0")
-		.update(String(index))
-		.update("\0")
-		.update(digest)
-		.digest("hex")
-		.slice(0, 40);
+	return domainSha256(
+		"pi-worker-action-id-v1",
+		scope.attemptId,
+		String(scope.fencingToken),
+		String(index),
+		digest,
+	).slice(0, 40);
 }
 
 function stringValue(value: unknown, label: string, maximum: number): string {
@@ -180,16 +171,14 @@ function stringValue(value: unknown, label: string, maximum: number): string {
 }
 
 function objectValue(value: unknown, label: string): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value))
-		throw new Error(`Worker action journal ${label} is invalid.`);
-	return value as Record<string, unknown>;
+	if (!isRecordObject(value)) throw new Error(`Worker action journal ${label} is invalid.`);
+	return value;
 }
 
 function parseEntry(value: unknown): PersistedJournalEntry {
 	const entry = objectValue(value, "entry");
 	const index = entry.index;
-	if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0)
-		throw new Error("Worker action journal entry index is invalid.");
+	if (!isNonNegativeSafeInteger(index)) throw new Error("Worker action journal entry index is invalid.");
 	const parsedIndex = index;
 	const operation = entry.operation;
 	const status = entry.status;
@@ -271,7 +260,7 @@ export function readWorkerActionMutationProgress(options: {
 	cwd: string;
 }): { changedFiles: string[]; uncertain: boolean } {
 	const identity = journalIdentity(options);
-	const filePath = workerActionJournalFile(options.orchestrationHome, options.parentSessionId, scopeDigest(identity));
+	const filePath = journalFile(options.orchestrationHome, identity);
 	return withSessionBundleFileInspection(options.orchestrationHome, options.parentSessionId, filePath, () => {
 		const entries = readWorkerActionJournal(filePath, identity).entries.filter(
 			(entry) => entry.attemptId === options.attemptId,
@@ -306,11 +295,7 @@ export class WorkerActionJournal {
 		this.orchestrationHome = scope.orchestrationHome;
 		this.scope = validateScope(scope);
 		this.identity = journalIdentity(this.scope);
-		this.filePath = workerActionJournalFile(
-			this.orchestrationHome,
-			this.scope.parentSessionId,
-			scopeDigest(this.identity),
-		);
+		this.filePath = journalFile(this.orchestrationHome, this.identity);
 	}
 
 	inspect(actionIdentity: string): WorkerActionJournalInspection {

@@ -1,4 +1,4 @@
-import { TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
+import { asRecord, TOOL_SCHEMA_SEARCH_NAME } from "@caupulican/pi-ai";
 import type { HarnessCapability } from "./capability-contract.ts";
 import { CHANNEL_REPLY_TOOL_NAME } from "./channels/channel-tool-names.ts";
 import { BOT_TOOL_NAME } from "./delegation/bot-creation.ts";
@@ -21,6 +21,7 @@ import { ASSIGN_TOOL_NAME } from "./tools/assign-tool-name.ts";
 import { BOT_MAIL_TOOL_NAME } from "./tools/bot-mail-tool-name.ts";
 import { LOOKUP_TOOL_NAME } from "./tools/lookup-tool-name.ts";
 import { PLAN_TOOL_NAME } from "./tools/plan-tool-name.ts";
+import { isNonNullObject, isRecordObject } from "./util/value-guards.ts";
 
 export interface ToolCapabilityPolicy {
 	/** AND across clauses; OR across the capability alternatives inside one clause. */
@@ -244,11 +245,9 @@ export function toolUsesPathScope(toolName: string): boolean {
 
 /** Whether a routine tool call's schedule is a watch (an event routine on the watch source). */
 function argsSaveWatchSchedule(args: unknown): boolean {
-	const schedule =
-		args && typeof args === "object" && "schedule" in args ? (args as { schedule: unknown }).schedule : undefined;
+	const schedule = isNonNullObject(args) && "schedule" in args ? args.schedule : undefined;
 	return (
-		typeof schedule === "object" &&
-		schedule !== null &&
+		isNonNullObject(schedule) &&
 		"kind" in schedule &&
 		schedule.kind === "event" &&
 		"source" in schedule &&
@@ -273,6 +272,10 @@ export interface RoutineCallFacts {
  */
 export type ToolCallFacts = RoutineCallFacts;
 
+function toolAction(args: unknown, accepts: typeof isNonNullObject): unknown {
+	return accepts(args) && "action" in args ? args.action : undefined;
+}
+
 export function toolCapabilityRequirementClauses(
 	toolName: string,
 	args?: unknown,
@@ -280,8 +283,7 @@ export function toolCapabilityRequirementClauses(
 ): readonly (readonly HarnessCapability[])[] {
 	const name = toolName.toLowerCase();
 	if (name === ROUTINE_TOOL_NAME && args !== undefined) {
-		const action =
-			args && typeof args === "object" && "action" in args ? (args as { action: unknown }).action : undefined;
+		const action = toolAction(args, isNonNullObject);
 		// A watch runs no worker: its firing wakes the agent that armed it, so saving or resuming one is planning, not
 		// delegation. Only the store knows what a resumed routine is, so resume relaxes on its owner's facts alone.
 		const savesWatch = (action === "create" || action === "update") && argsSaveWatchSchedule(args);
@@ -296,25 +298,21 @@ export function toolCapabilityRequirementClauses(
 			: [["workflow.plan"], ["workflow.delegate"]];
 	}
 	if (name === PROACTIVITY_TOOL_NAME && args !== undefined) {
-		const action =
-			args && typeof args === "object" && "action" in args ? (args as { action: unknown }).action : undefined;
+		const action = toolAction(args, isNonNullObject);
 		return action === "view" ? [["settings.read"]] : [["settings.write"]];
 	}
 	if (name === KNOWLEDGE_TOOL_NAME && args !== undefined) {
-		const action =
-			args && typeof args === "object" && "action" in args ? (args as { action: unknown }).action : undefined;
+		const action = toolAction(args, isNonNullObject);
 		return action === "search" || action === "read" || action === "history" || action === "evidence"
 			? [["memory.query"]]
 			: [["memory.mutate"]];
 	}
-	if (name === "peer" && args && typeof args === "object" && !Array.isArray(args)) {
-		const record = args as Record<string, unknown>;
-		const review = record.review;
+	if (name === "peer" && isRecordObject(args)) {
+		const review = args.review;
 		if (
-			record.action === "resolve" ||
-			(record.action === "review" &&
-				review &&
-				typeof review === "object" &&
+			args.action === "resolve" ||
+			(args.action === "review" &&
+				isNonNullObject(review) &&
 				"selection" in review &&
 				review.selection === "stronger")
 		) {
@@ -322,8 +320,7 @@ export function toolCapabilityRequirementClauses(
 		}
 	}
 	if (name === ROOT_MEMORY_TOOL_NAME && args !== undefined) {
-		const record =
-			args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : undefined;
+		const record = asRecord(args);
 		const isUnambiguousQuery =
 			record !== undefined &&
 			typeof record.query === "string" &&
@@ -335,27 +332,19 @@ export function toolCapabilityRequirementClauses(
 		return isUnambiguousQuery || isRead ? [["memory.query"]] : [["memory.mutate"]];
 	}
 	if (name === "goal" && args !== undefined) {
-		const action =
-			args && typeof args === "object" && !Array.isArray(args) && "action" in args
-				? (args as { action: unknown }).action
-				: undefined;
+		const action = toolAction(args, isRecordObject);
 		return action === "get" ? [["memory.query"]] : [["memory.mutate"]];
 	}
 	if (name === "skill" && args !== undefined) {
-		const action =
-			args && typeof args === "object" && !Array.isArray(args) && "action" in args
-				? (args as { action: unknown }).action
-				: undefined;
+		const action = toolAction(args, isRecordObject);
 		return action === "repair" ? [["skill.write"]] : [["skill.read"]];
 	}
-	if (name === SYSTEM_ONE_TOOL_NAME && args && typeof args === "object" && !Array.isArray(args)) {
+	if (name === SYSTEM_ONE_TOOL_NAME && isRecordObject(args)) {
 		// Locate reads repository excerpts before judging them, so it needs read authority as well.
-		if ((args as { action?: unknown }).action === "locate")
-			return [["semantic.judge"], ["filesystem.read", "worktree.read"]];
+		if (args.action === "locate") return [["semantic.judge"], ["filesystem.read", "worktree.read"]];
 	}
 	if (name === "pipeline") {
-		const action =
-			args && typeof args === "object" && "action" in args ? (args as { action: unknown }).action : undefined;
+		const action = toolAction(args, isNonNullObject);
 		if (action === "list" || action === "status") {
 			return [["workflow.plan", "filesystem.read"]];
 		}
@@ -435,10 +424,7 @@ export function resolveToolCallPathAccess(
 	if (name === "artifact_retrieve" || name === "context_scout") return "none";
 	if (name === "pipeline" && selected.includes("workflow.plan") && selected.length === 1) return "none";
 	if (name === "secret_store") {
-		const action =
-			args && typeof args === "object" && !Array.isArray(args) && "action" in args
-				? (args as { action: unknown }).action
-				: undefined;
+		const action = toolAction(args, isRecordObject);
 		return action === "migrate" || action === "discover" ? "read" : "none";
 	}
 	return resolveCapabilityPathAccess(selected) ?? "none";

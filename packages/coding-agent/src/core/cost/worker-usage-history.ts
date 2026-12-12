@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Usage } from "@caupulican/pi-ai";
@@ -7,7 +6,7 @@ import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { isValidSessionId } from "../../kernel/session/session-identity.ts";
 import { visitSessionEntriesAsync } from "../../kernel/session/session-manager.ts";
 import { assertWorkerConversationFile } from "../../kernel/session/worker-storage-identity.ts";
-import { FileSnapshotChangedError } from "../../kernel/storage/bounded-file.ts";
+import { FileSnapshotChangedError, sameFileVersion, sha256FileHandle } from "../../kernel/storage/bounded-file.ts";
 import { addUsage, createEmptyUsage, getSessionEntryUsageComponents } from "../../kernel/usage.ts";
 import { scanWorkerSessionFile } from "../delegation/worker-conversation-revision.ts";
 import { providerUsageFromAttemptUsage, validateProviderUsage } from "../orchestration/attempt-usage.ts";
@@ -41,29 +40,18 @@ async function captureSource(path: string): Promise<Source> {
 	const file = await open(path, "r");
 	try {
 		const before = await file.stat({ bigint: true });
-		const same = (after: typeof before) =>
-			before.dev === after.dev &&
-			before.ino === after.ino &&
-			before.size === after.size &&
-			before.mtimeNs === after.mtimeNs &&
-			before.ctimeNs === after.ctimeNs;
 		if (!before.isFile()) throw new Error(`Accounting source is not a file: ${path}`);
-		const hash = createHash("sha256");
-		const buffer = Buffer.allocUnsafe(64 * 1024);
-		let offset = 0;
-		while (true) {
-			const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
-			if (!bytesRead) break;
-			hash.update(buffer.subarray(0, bytesRead));
-			offset += bytesRead;
-		}
-		if (!same(await file.stat({ bigint: true })) || !same(await stat(path, { bigint: true })))
+		const digest = await sha256FileHandle(file);
+		if (
+			!sameFileVersion(before, await file.stat({ bigint: true })) ||
+			!sameFileVersion(before, await stat(path, { bigint: true }))
+		)
 			throw new FileSnapshotChangedError(`Accounting source changed while reading: ${path}`);
 		return {
-			evidence: { path, sha256: hash.digest("hex"), size: offset },
+			evidence: { path, ...digest },
 			unchanged: async () => {
 				try {
-					return same(await stat(path, { bigint: true }));
+					return sameFileVersion(before, await stat(path, { bigint: true }));
 				} catch (error) {
 					if (isMissingFileError(error)) return false;
 					throw error;
@@ -81,7 +69,7 @@ async function eventSourcePaths(store: OrchestrationEventStore): Promise<string[
 		try {
 			for (const name of await readdir(directory)) if (/^\d+\.json$/.test(name)) files.push(join(directory, name));
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			if (!isMissingFileError(error)) throw error;
 		}
 	}
 	for (const path of [store.baselinePath, store.cursorPath]) {
@@ -89,7 +77,7 @@ async function eventSourcePaths(store: OrchestrationEventStore): Promise<string[
 			await stat(path);
 			files.push(path);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			if (!isMissingFileError(error)) throw error;
 		}
 	}
 	return files.sort();
@@ -277,14 +265,6 @@ export async function collectWorkerAccountingEvidenceWithSources(
 	};
 }
 
-export async function collectWorkerAccountingEvidence(
-	homeOf: (sessionId: string) => OrchestrationHome,
-	sessionId: string,
-	entries: readonly SessionEntry[],
-): Promise<AccountingEvidenceGroup[]> {
-	return (await collectWorkerAccountingEvidenceWithSources(homeOf, sessionId, entries)).groups;
-}
-
 async function collectSessionWorkerEvidence(
 	home: OrchestrationHome,
 	sessionId: string,
@@ -372,7 +352,7 @@ async function collectSessionWorkerEvidence(
 					transcript = await readTranscript(file, context.sessionId, context.cwd);
 					transcripts.set(file, transcript);
 				} catch (error: unknown) {
-					if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+					if (isMissingFileError(error)) {
 						missingTranscripts.add(file);
 					} else {
 						throw error;

@@ -1,10 +1,22 @@
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import { isRecordObject } from "../util/value-guards.ts";
 import { type CollaborationAgent, CollaborationBackendError, type CollaborationPane } from "./backend.ts";
 import { NATIVE_PI_SOURCE_PATTERN } from "./native-pi-protocol.ts";
 
+export const HERDR_SESSION_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 export const herdrHandle = Type.String({ minLength: 1, maxLength: 256, pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]*$" });
 export const herdrSequence = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+export const HERDR_STOPPED_STATES: readonly string[] = Object.freeze(["idle", "done", "blocked"]);
+
+export function isHerdrOccupantChange(event: unknown): event is "pane_exited" | "pane_closed" | "pane_agent_detected" {
+	return event === "pane_exited" || event === "pane_closed" || event === "pane_agent_detected";
+}
+
+export function isHerdrStopped(status: unknown): boolean {
+	return typeof status === "string" && HERDR_STOPPED_STATES.includes(status);
+}
+
 const paneSchema = Type.Object({
 	pane_id: herdrHandle,
 	terminal_id: herdrHandle,
@@ -41,8 +53,8 @@ export function malformedHerdrResponse(): never {
 }
 
 export function herdrRecord(value: unknown): Record<string, unknown> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return malformedHerdrResponse();
-	return value as Record<string, unknown>;
+	if (!isRecordObject(value)) return malformedHerdrResponse();
+	return value;
 }
 
 /**
@@ -79,6 +91,7 @@ export function parseHerdrPane(value: unknown): CollaborationPane {
 
 export function parseHerdrAgent(value: unknown): CollaborationAgent {
 	if (!Value.Check(agentSchema, value)) return malformedHerdrResponse();
+	const fresh = !value.launch_pending && (value.state_change_seq ?? 0) > 0 && value.agent_status !== "unknown";
 	return {
 		...parseHerdrPane(value),
 		name: value.name ?? undefined,
@@ -88,18 +101,8 @@ export function parseHerdrAgent(value: unknown): CollaborationAgent {
 		// after a fresh expected-kind stopped report; the native prompt API also checks foreground identity.
 		interactiveReady:
 			value.agent === "pi"
-				? !value.launch_pending &&
-					(value.state_change_seq ?? 0) > 0 &&
-					value.agent_status !== "unknown" &&
-					NATIVE_PI_SOURCE_PATTERN.test(value.state_labels?.idle ?? "")
-				: value.interactive_ready === true ||
-					Boolean(
-						value.name &&
-							value.agent &&
-							!value.launch_pending &&
-							(value.state_change_seq ?? 0) > 0 &&
-							value.agent_status !== "unknown",
-					),
+				? fresh && NATIVE_PI_SOURCE_PATTERN.test(value.state_labels?.idle ?? "")
+				: value.interactive_ready === true || Boolean(value.name && value.agent && fresh),
 		launchPending: value.launch_pending ?? false,
 		stateChangeSequence: value.state_change_seq ?? 0,
 		revision: value.revision,
@@ -107,6 +110,10 @@ export function parseHerdrAgent(value: unknown): CollaborationAgent {
 			? { question: value.state_labels.blocked }
 			: {}),
 	};
+}
+
+export function parseHerdrAgentReply(reply: unknown): CollaborationAgent {
+	return parseHerdrAgent(herdrRecord(reply).agent);
 }
 
 export function herdrTarget(value: string): string {

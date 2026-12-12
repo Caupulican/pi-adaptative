@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, renameSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { renameSync } from "node:fs";
+import { join } from "node:path";
 import {
+	type CiAttemptIdentity,
 	type CiAttemptTerminalEvent,
 	type CiCurrentObservation,
 	type CiHostEventEnvelope,
 	type CiSubject,
-	ciEventSubject,
 	ciSubjectKey,
+	compareCiAttempts,
 	type GithubThreadEvent,
 	type HostEventCatchUp,
 	type HostEventConsumerCheckpoint,
@@ -30,6 +31,7 @@ import {
 	parseHostEventCatchUp,
 	parseHostEventEnvelope,
 	parseHostEventSourceRegistration,
+	sameCiSubjects,
 } from "../../core/events/host-event-contract.ts";
 import {
 	type GithubThreadInterest,
@@ -46,7 +48,8 @@ import {
 	type ProcessOwner,
 } from "../../kernel/reliability/owner-identity.ts";
 import { BoundedReadError, readBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
-import type { CiRetiredRunRange } from "./ci-provider.ts";
+import { isRecordObject } from "../../kernel/utils/value-guards.ts";
+import { type CiRepository, type CiRetiredRunRange, sameCiWorkflow } from "./ci-provider.ts";
 import type { GithubCommentCursor, GithubIdCursor } from "./github-thread-provider.ts";
 
 export const CI_SOURCE_MAX_EVENTS = 2_048;
@@ -185,6 +188,10 @@ export interface CiSourceSnapshot {
 
 function workflowKey(subject: Pick<CiSubject, "host" | "repositoryId" | "workflowId">): string {
 	return `${subject.host}/${subject.repositoryId}/${subject.workflowId}`;
+}
+
+function runKey(identity: CiAttemptIdentity): string {
+	return `${workflowKey(identity)}/${identity.runId}`;
 }
 
 function parseConsumer(value: unknown): Consumer {
@@ -425,6 +432,7 @@ function parseState(value: unknown): SourceState {
 				run.latest.sourceId !== state.sourceId ||
 				run.latest.sourceEpoch !== state.sourceEpoch ||
 				run.latest.sourceSequence >= state.nextSequence ||
+				runKey(run.latest.event.identity) !== run.key ||
 				run.latest.event.headSha !== run.headSha ||
 				run.latest.event.identity.runNumber !== run.runNumber ||
 				run.latest.event.identity.runAttempt !== run.throughAttempt,
@@ -451,10 +459,6 @@ function parseState(value: unknown): SourceState {
 	)
 		throw new Error("CI source registry is inconsistent.");
 	return state;
-}
-
-function sameSubjects(left: readonly CiSubject[], right: readonly CiSubject[]): boolean {
-	return JSON.stringify(left.map(ciSubjectKey).sort()) === JSON.stringify(right.map(ciSubjectKey).sort());
 }
 
 function activeConsumer(state: SourceState, consumerId: string, activationId: string): Consumer {
@@ -554,10 +558,7 @@ export class CiSourceStore {
 		} catch (error) {
 			return { state: this.quarantine(error) };
 		}
-		const version =
-			value && typeof value === "object" && !Array.isArray(value)
-				? (value as { version?: unknown }).version
-				: undefined;
+		const version = isRecordObject(value) ? value.version : undefined;
 		if (typeof version === "number" && Number.isSafeInteger(version) && version > CI_SOURCE_VERSION)
 			throw new CiSourceVersionError("CI source journal belongs to a newer release; CI events stay inactive here.");
 		try {
@@ -576,7 +577,6 @@ export class CiSourceStore {
 	}
 
 	private change<T>(operation: (state: SourceState) => T): T {
-		mkdirSync(dirname(this.path), { recursive: true });
 		return withFileLockSync(this.path, () => {
 			const { state, text } = this.read();
 			const result = operation(state);
@@ -699,7 +699,7 @@ export class CiSourceStore {
 			const allowed = new Set(scope.map(ciSubjectKey));
 			if (roots.some((subject) => !allowed.has(ciSubjectKey(subject))))
 				throw new Error("CI root subject is outside its registered scope.");
-			if (!sameSubjects(consumer.subjects, scope) || !sameSubjects(consumer.rootSubjects, roots)) {
+			if (!sameCiSubjects(consumer.subjects, scope) || !sameCiSubjects(consumer.rootSubjects, roots)) {
 				consumer.scopeVersion++;
 				consumer.subjects = scope;
 				consumer.rootSubjects = roots;
@@ -830,9 +830,7 @@ export class CiSourceStore {
 		if (!events.length) return;
 		this.change((state) => {
 			this.compact(state);
-			for (const event of [...events].sort(
-				(a, b) => a.identity.runNumber - b.identity.runNumber || a.identity.runAttempt - b.identity.runAttempt,
-			)) {
+			for (const event of [...events].sort((a, b) => compareCiAttempts(a.identity, b.identity))) {
 				const known =
 					state.events.filter(isCiEnvelope).find((entry) => entry.event.eventId === event.eventId)?.event ??
 					state.runs.find((run) => run.latest.event.eventId === event.eventId)?.latest.event;
@@ -853,7 +851,7 @@ export class CiSourceStore {
 					throw new Error(
 						"CI run is outside the retained replay horizon; historical custody cannot be recreated.",
 					);
-				const key = `${identity.host}/${identity.repositoryId}/${identity.workflowId}/${identity.runId}`;
+				const key = runKey(identity);
 				let run = state.runs.find((entry) => entry.key === key);
 				if (run && (run.headSha !== event.headSha || run.runNumber !== identity.runNumber))
 					throw new Error("CI run identity changed.");
@@ -915,13 +913,12 @@ export class CiSourceStore {
 				consumer.observations.map((observation) => `${ciSubjectKey(observation.subject)}#${observation.runId}`),
 			),
 		);
+		const retained = new Set(state.events.filter(isCiEnvelope).map((entry) => runKey(entry.event.identity)));
 		const candidate = state.runs
 			.filter(
 				(run) =>
-					!state.events.some(
-						(entry) => isCiEnvelope(entry) && entry.event.identity.runId === run.latest.event.identity.runId,
-					) &&
-					!observed.has(`${ciSubjectKey(ciEventSubject(run.latest.event))}#${run.latest.event.identity.runId}`),
+					!retained.has(run.key) &&
+					!observed.has(`${ciSubjectKey(run.latest.event)}#${run.latest.event.identity.runId}`),
 			)
 			.sort((a, b) => a.latest.sourceSequence - b.latest.sourceSequence)[0];
 		if (!candidate) return false;
@@ -999,13 +996,13 @@ export class CiSourceStore {
 	}
 }
 
-export function ciSourceRetiredRuns(
-	snapshot: CiSourceSnapshot,
-	subject: Pick<CiSubject, "host" | "repositoryId" | "workflowId">,
-): readonly CiRetiredRunRange[] {
-	return snapshot.retiredRuns.find((frontier) => frontier.key === workflowKey(subject))?.ranges ?? [];
-}
-
-export function ciSourceRetainedAttempts(snapshot: CiSourceSnapshot): ReadonlyMap<number, number> {
-	return new Map(snapshot.runs.map((run) => [run.latest.event.identity.runId, run.throughAttempt]));
+/** Run IDs are local to a workflow's host. Reused numbers elsewhere carry no attempt history here. */
+export function ciSourceRunHistory(snapshot: CiSourceSnapshot, repository: CiRepository) {
+	const attempts = new Map<number, number>();
+	for (const run of snapshot.runs) {
+		const { identity } = run.latest.event;
+		if (sameCiWorkflow(repository, identity)) attempts.set(identity.runId, run.throughAttempt);
+	}
+	const key = workflowKey(repository);
+	return [attempts, snapshot.retiredRuns.find((frontier) => frontier.key === key)?.ranges ?? []] as const;
 }

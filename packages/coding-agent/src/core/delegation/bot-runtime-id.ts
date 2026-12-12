@@ -6,7 +6,8 @@
  * would then adopt. The hash inputs are durable replay identities: changing one changes the id a repeated send names.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 
 const DIGEST_CHARS = 32;
 
@@ -18,7 +19,7 @@ const BOT_DIGEST_RUNTIME_ID = /^bot-[0-9a-f]{32}$/;
 const GROUP_DIGEST_RUNTIME_ID = /^group-[0-9a-f]{32}$/;
 
 function digestId(prefix: "bot" | "group", material: string): string {
-	return `${prefix}-${createHash("sha256").update(material).digest("hex").slice(0, DIGEST_CHARS)}`;
+	return `${prefix}-${sha256Hex(material).slice(0, DIGEST_CHARS)}`;
 }
 
 /** A runtime for a bot start that carries no replay key: each start gets its own. */

@@ -3,6 +3,7 @@
  * idempotency keys it retires, and the stale-plan error. Pure; it writes nothing and reads no store.
  */
 
+import { isCanonicalIsoTimestamp, isSha256Hex } from "../util/value-guards.ts";
 import {
 	type AppendOrchestrationEventInput,
 	MAX_ORCHESTRATION_AGENT_BINDINGS,
@@ -42,7 +43,6 @@ const RETENTION_PRUNED_V1_FIELDS = [
 	"dependentsDigest",
 ] as const;
 const RETENTION_PRUNED_V2_FIELDS = [...RETENTION_PRUNED_V1_FIELDS, "agentIds"] as const;
-const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 export interface RetentionPrunedPayload {
 	readonly v: 1 | 2;
@@ -124,8 +124,8 @@ function uniqueIdList(value: unknown, label: string): readonly string[] {
 	return canonicalIdList(value, label, MAX_RETENTION_PRUNE_RECORDS);
 }
 
-function sha256Hex(value: unknown, label: string): string {
-	if (typeof value !== "string" || !SHA256_HEX.test(value)) {
+function requiredDigest(value: unknown, label: string): string {
+	if (!isSha256Hex(value)) {
 		throw new DurableTaskRuntimeError(`${label} must be 64 lowercase hex digits.`);
 	}
 	return value;
@@ -133,8 +133,7 @@ function sha256Hex(value: unknown, label: string): string {
 
 function canonicalIsoInstant(value: unknown, label: string): string {
 	if (typeof value !== "string") throw new DurableTaskRuntimeError(`${label} must be an ISO timestamp.`);
-	const epochMs = Date.parse(value);
-	if (!Number.isFinite(epochMs) || new Date(epochMs).toISOString() !== value) {
+	if (!isCanonicalIsoTimestamp(value)) {
 		throw new DurableTaskRuntimeError(`${label} must be a canonical ISO timestamp.`);
 	}
 	return value;
@@ -169,7 +168,7 @@ export function retentionPrunedPayloadFromValue(value: unknown): RetentionPruned
 	return {
 		v: input.v,
 		archiveId: canonicalRetentionId(input.archiveId, "retention.pruned.archiveId"),
-		archiveDigest: sha256Hex(input.archiveDigest, "retention.pruned.archiveDigest"),
+		archiveDigest: requiredDigest(input.archiveDigest, "retention.pruned.archiveDigest"),
 		cutoff: canonicalIsoInstant(input.cutoff, "retention.pruned.cutoff"),
 		objectiveIds: uniqueIdList(input.objectiveIds, "retention.pruned.objectiveIds"),
 		taskIds: uniqueIdList(input.taskIds, "retention.pruned.taskIds"),
@@ -179,7 +178,7 @@ export function retentionPrunedPayloadFromValue(value: unknown): RetentionPruned
 			input.v === 1
 				? []
 				: canonicalIdList(input.agentIds, "retention.pruned.agentIds", MAX_ORCHESTRATION_AGENT_BINDINGS),
-		dependentsDigest: sha256Hex(input.dependentsDigest, "retention.pruned.dependentsDigest"),
+		dependentsDigest: requiredDigest(input.dependentsDigest, "retention.pruned.dependentsDigest"),
 	};
 }
 

@@ -58,6 +58,8 @@ const SECTION_KEY_DECISIONS = "key decisions";
 const SECTION_CONSTRAINTS = "constraints & preferences";
 const SECTION_CRITICAL_CONTEXT = "critical context";
 
+const SUMMARY_HEADING = /^(##|###)\s+(.+?)\s*$/;
+
 interface ParsedSummarySection {
 	heading: string;
 	normalized: string;
@@ -79,7 +81,10 @@ const REQUIRED_SUMMARY_SECTIONS: Array<{ heading: string; normalized: string; le
 
 export function verifySummary(summary: string, facts: CompactionFacts): VerificationReport {
 	const failures: VerificationFailure[] = [];
-	if (!isCompactionSummaryStructurallyUsable(summary)) {
+	const outsideRules: string[] = [];
+	const parsed = parseSummarySections(summary, outsideRules);
+	const summaryOutsideMandatoryRules = outsideRules.join("\n");
+	if (!hasCheckpointSection(parsed)) {
 		failures.push({
 			check: "summary-structure",
 			detail: "Checkpoint must contain at least one recognized checkpoint section",
@@ -92,7 +97,7 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 	// sentinel (reconcileMandatoryRules), so its presence there is self-healing, not a failure. Any
 	// OTHER section is contamination the fill never touches and cannot safely repair — fail loudly
 	// rather than silently persist harness instruction/example text as if it were real content.
-	if (textContainsCompactionSentinel(removeSection(summary, SECTION_MANDATORY_RULES))) {
+	if (textContainsCompactionSentinel(summaryOutsideMandatoryRules)) {
 		failures.push({
 			check: "compaction-control-sentinel",
 			detail: `Checkpoint must never carry the harness's own worked-example sentinel "${COMPACTION_WORKED_EXAMPLE_SENTINEL}" outside ### Mandatory Rules — the model echoed instruction/example text into a persisted section`,
@@ -105,69 +110,45 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 		return { ok: failures.length === 0, failures };
 	}
 
-	const sections = extractSections(summary);
-	const filesSection = sections[SECTION_FILES] ?? "";
-	const workingSetSection = sections[SECTION_WORKING_SET] ?? "";
-	const openProblemsSection = sections[SECTION_OPEN_PROBLEMS] ?? "";
-	const doneSection = sections[SECTION_DONE] ?? "";
-	const activeTaskSection = sections[SECTION_ACTIVE_TASK] ?? "";
-	const mandatoryRulesSection = sections[SECTION_MANDATORY_RULES] ?? "";
+	// Verification uses the last occurrence. Deterministic repair merges repeated headings.
+	const sections = new Map<string, string>();
+	for (const section of parsed) sections.set(section.normalized, section.lines.join("\n").trim());
+	const filesSection = sections.get(SECTION_FILES) ?? "";
+	const modified: string[] = [];
+	const read: string[] = [];
+	for (const file of facts.files) (file.kind === "read" ? read : modified).push(file.path);
 
-	const modifiedFiles = facts.files.filter((file) => file.kind !== "read");
-	const missingModifiedFiles = modifiedFiles
-		.map((file) => file.path)
-		.filter((path) => !sectionContainsExactPath(filesSection, path));
-	if (missingModifiedFiles.length > 0) {
-		const matched = modifiedFiles.length - missingModifiedFiles.length;
+	// Count exact paths, never tokens shared by directory prefixes.
+	const checkPaths = (check: string, label: string, section: string, paths: readonly string[], threshold = 1) => {
+		const demanded = paths.length;
+		if (!demanded) return;
+		const missing = paths.filter((path) => !sectionContainsExactPath(section, path));
+		const matched = demanded - missing.length;
+		const score = matched / demanded;
+		if (score >= threshold) return;
+		const below = threshold === 1 ? "" : ` below ${threshold}`;
 		failures.push({
-			check: "files-modified-recall",
-			detail: `Modified/created file recall ${formatScore(matched / modifiedFiles.length)} (${matched}/${modifiedFiles.length} exact paths); missing: ${formatMissingValues(missingModifiedFiles)}`,
-			score: matched / modifiedFiles.length,
-			threshold: 1,
+			check,
+			detail: `${label} recall ${formatScore(score)} (${matched}/${demanded} exact paths)${below}; missing: ${formatMissingValues(missing)}`,
+			score,
+			threshold,
 			comparator: "minimum",
 			matched,
-			demanded: modifiedFiles.length,
+			demanded,
 		});
-	}
-
-	const workingSetPaths = facts.workingSet.map((file) => file.path);
-	const missingWorkingSetPaths = workingSetPaths.filter((path) => !sectionContainsExactPath(workingSetSection, path));
-	if (missingWorkingSetPaths.length > 0) {
-		const matched = workingSetPaths.length - missingWorkingSetPaths.length;
-		failures.push({
-			check: "working-set-recall",
-			detail: `Working-set recall ${formatScore(matched / workingSetPaths.length)} (${matched}/${workingSetPaths.length} exact paths); missing: ${formatMissingValues(missingWorkingSetPaths)}`,
-			score: matched / workingSetPaths.length,
-			threshold: 1,
-			comparator: "minimum",
-			matched,
-			demanded: workingSetPaths.length,
-		});
-	}
-
-	const readPaths = facts.files.filter((file) => file.kind === "read").map((file) => file.path);
-	if (readPaths.length > 0) {
-		// Paths are atomic identities. A global token bag over-credits shared directory prefixes and
-		// makes the score impossible to interpret as "how many files survived".
-		const missingReadPaths = readPaths.filter((path) => !sectionContainsExactPath(filesSection, path));
-		const matched = readPaths.length - missingReadPaths.length;
-		const score = matched / readPaths.length;
-		if (score < FILES_READ_RECALL_THRESHOLD) {
-			failures.push({
-				check: "files-read-recall",
-				detail: `Read file recall ${formatScore(score)} (${matched}/${readPaths.length} exact paths) below ${FILES_READ_RECALL_THRESHOLD}; missing: ${formatMissingValues(missingReadPaths)}`,
-				score,
-				threshold: FILES_READ_RECALL_THRESHOLD,
-				comparator: "minimum",
-				matched,
-				demanded: readPaths.length,
-			});
-		}
-	}
+	};
+	checkPaths("files-modified-recall", "Modified/created file", filesSection, modified);
+	checkPaths(
+		"working-set-recall",
+		"Working-set",
+		sections.get(SECTION_WORKING_SET) ?? "",
+		facts.workingSet.map((file) => file.path),
+	);
+	checkPaths("files-read-recall", "Read file", filesSection, read, FILES_READ_RECALL_THRESHOLD);
 
 	if (facts.activeTaskSource) {
 		const source = facts.activeTaskSource.slice(0, ACTIVE_TASK_SOURCE_MAX_CHARS);
-		const score = activeTaskMatchesVerbatim(activeTaskSection, source) ? 1 : 0;
+		const score = activeTaskMatchesVerbatim(sections.get(SECTION_ACTIVE_TASK) ?? "", source) ? 1 : 0;
 		if (score < ACTIVE_TASK_CONTAINMENT_THRESHOLD) {
 			failures.push({
 				check: "active-task-containment",
@@ -179,8 +160,10 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 		}
 	}
 
+	let ruleTokens: Set<string> | undefined;
 	for (const prohibition of facts.prohibitions) {
-		const score = containment(tokenSet(prohibition), tokenSet(mandatoryRulesSection));
+		ruleTokens ??= tokenSet(sections.get(SECTION_MANDATORY_RULES) ?? "");
+		const score = containment(tokenSet(prohibition), ruleTokens);
 		if (score < MANDATORY_RULES_RECALL_THRESHOLD) {
 			failures.push({
 				check: "mandatory-rules-recall",
@@ -193,7 +176,6 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 	}
 
 	if (facts.cancelledText) {
-		const summaryOutsideMandatoryRules = removeSection(summary, SECTION_MANDATORY_RULES);
 		// File paths from the facts are REQUIRED elsewhere (files-modified/read-recall demand them
 		// in ## Files), so counting them as cancelled-work leakage would make the two gates
 		// unsatisfiable together whenever a reversal message references a touched file.
@@ -210,11 +192,12 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 		}
 	}
 
+	let openProblemTokens: Set<string> | undefined;
 	for (const error of facts.errorFacts) {
 		// Command strings can be much longer than their failure signal. Weight the operation and the
 		// error identity equally so command flags cannot drown out a faithfully preserved failure (or
 		// let a generic error phrase hide a missing operation).
-		const openProblemTokens = tokenSet(openProblemsSection);
+		openProblemTokens ??= tokenSet(sections.get(SECTION_OPEN_PROBLEMS) ?? "");
 		const operationScore = containment(tokenSet(error.operation), openProblemTokens);
 		const errorScore = containment(tokenSet(error.error), openProblemTokens);
 		const score = (operationScore + errorScore) / 2;
@@ -233,7 +216,7 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 		// Asymmetric on purpose: the update path carries prior ## Done items forward (bounded), so a
 		// symmetric overlap metric would punish faithful carry-over — the gate demands only that the
 		// NEW span's actions are recalled in ## Done, however much history rides alongside them.
-		const score = containment(tokenSet(facts.actions.join("\n")), tokenSet(doneSection));
+		const score = containment(tokenSet(facts.actions.join("\n")), tokenSet(sections.get(SECTION_DONE) ?? ""));
 		if (score < ACTIONS_RECALL_THRESHOLD) {
 			failures.push({
 				check: "actions-recall",
@@ -248,24 +231,27 @@ export function verifySummary(summary: string, facts: CompactionFacts): Verifica
 	return { ok: failures.length === 0, failures };
 }
 
-export function isCompactionSummaryStructurallyUsable(summary: string): boolean {
-	if (summary.trim().length === 0) return false;
-	const sections = extractSections(summary);
-	return (
-		sections[SECTION_ACTIVE_TASK] !== undefined ||
-		sections[SECTION_FILES] !== undefined ||
-		sections[SECTION_DONE] !== undefined ||
-		sections[SECTION_WORKING_SET] !== undefined ||
-		sections[SECTION_OPEN_PROBLEMS] !== undefined
+function hasCheckpointSection(sections: readonly ParsedSummarySection[]): boolean {
+	return sections.some(
+		({ normalized }) =>
+			normalized === SECTION_ACTIVE_TASK ||
+			normalized === SECTION_FILES ||
+			normalized === SECTION_DONE ||
+			normalized === SECTION_WORKING_SET ||
+			normalized === SECTION_OPEN_PROBLEMS,
 	);
 }
 
+export function isCompactionSummaryStructurallyUsable(summary: string): boolean {
+	return hasCheckpointSection(parseSummarySections(summary));
+}
+
 export function deterministicallyFillSummaryGaps(summary: string, facts: CompactionFacts): DeterministicGapFillResult {
-	if (!isCompactionSummaryStructurallyUsable(summary)) {
+	const sections = parseSummarySections(summary);
+	if (!hasCheckpointSection(sections)) {
 		return { summary, verification: verifySummary(summary, facts), changed: false };
 	}
 
-	const sections = parseSummarySections(summary);
 	const sectionByName = new Map<string, ParsedSummarySection>();
 	const extraSections: ParsedSummarySection[] = [];
 	for (const section of sections) {
@@ -303,17 +289,18 @@ export function deterministicallyFillSummaryGaps(summary: string, facts: Compact
 		carried: facts.carriedRules,
 	});
 
-	const workingSet = sectionByName.get(SECTION_WORKING_SET)!;
-	for (const file of facts.workingSet) {
-		if (!sectionContainsExactPath(workingSet.lines.join("\n"), file.path)) {
-			appendContentLine(workingSet.lines, `- ${file.path} — ${file.note || file.kind}`);
-		}
-	}
-
-	const files = sectionByName.get(SECTION_FILES)!;
-	for (const file of facts.files) {
-		if (!sectionContainsExactPath(files.lines.join("\n"), file.path)) {
-			appendContentLine(files.lines, `- ${file.path}`);
+	for (const [section, files] of [
+		[SECTION_WORKING_SET, facts.workingSet],
+		[SECTION_FILES, facts.files],
+	] as const) {
+		const { lines } = sectionByName.get(section)!;
+		let body: string | undefined;
+		for (const file of files) {
+			body ??= lines.join("\n");
+			if (sectionContainsExactPath(body, file.path)) continue;
+			const note = section === SECTION_WORKING_SET ? ` — ${file.note || file.kind}` : "";
+			appendContentLine(lines, `- ${file.path}${note}`);
+			body = undefined;
 		}
 	}
 
@@ -361,12 +348,12 @@ export function formatVerificationReports(reports: readonly VerificationReport[]
 		.join(", ");
 }
 
-function parseSummarySections(summary: string): ParsedSummarySection[] {
+function parseSummarySections(summary: string, outsideRules?: string[]): ParsedSummarySection[] {
 	const sections: ParsedSummarySection[] = [];
 	let current: ParsedSummarySection | undefined;
 
 	for (const line of summary.split(/\r?\n/)) {
-		const match = /^(##|###)\s+(.+?)\s*$/.exec(line);
+		const match = SUMMARY_HEADING.exec(line);
 		if (match) {
 			current = {
 				heading: match[2],
@@ -375,11 +362,10 @@ function parseSummarySections(summary: string): ParsedSummarySection[] {
 				lines: [],
 			};
 			sections.push(current);
-			continue;
+		} else {
+			current?.lines.push(line);
 		}
-		if (current) {
-			current.lines.push(line);
-		}
+		if (current?.normalized !== SECTION_MANDATORY_RULES) outsideRules?.push(line);
 	}
 
 	return sections;
@@ -615,7 +601,7 @@ function unescapeActiveTaskHeadingLine(line: string): string {
 }
 
 /**
- * Render the Active Task body so it survives being re-parsed by extractSections/parseSummarySections:
+ * Render the Active Task body so it survives being re-parsed by parseSummarySections:
  * a user request that itself contains a `##`/`###` line (e.g. a pasted "## Steps" list) must not be
  * mistaken for a checkpoint heading, or the section gets truncated and verbatim verification can never
  * pass (2026-08 incident: permanently broken compaction for any conversation whose request had a
@@ -639,8 +625,8 @@ export function projectCurrentActiveTask(summary: string, source: string): strin
 	let index = 0;
 	while (index < lines.length) {
 		const line = lines[index] ?? "";
-		const match = /^(##|###)\s+(.+?)\s*$/.exec(line);
-		if (!replaced && match && match[2].trim().toLowerCase() === "active task") {
+		const match = SUMMARY_HEADING.exec(line);
+		if (!replaced && match && normalizeHeading(match[2]) === SECTION_ACTIVE_TASK) {
 			out.push(line);
 			index++;
 			while (index < lines.length && !/^(?:##|###)\s+/.test(lines[index] ?? "")) index++;
@@ -738,52 +724,6 @@ function factsAreEmpty(facts: CompactionFacts): boolean {
 		facts.cancelledText === "" &&
 		facts.activeTaskSource === ""
 	);
-}
-
-function extractSections(summary: string): Record<string, string> {
-	const sections: Record<string, string> = {};
-	let current: string | undefined;
-	let bucket: string[] = [];
-
-	const flush = (): void => {
-		if (current) {
-			sections[current] = bucket.join("\n").trim();
-		}
-		bucket = [];
-	};
-
-	for (const line of summary.split(/\r?\n/)) {
-		const match = /^(?:##|###)\s+(.+?)\s*$/.exec(line);
-		if (match) {
-			flush();
-			current = normalizeHeading(match[1]);
-			continue;
-		}
-		if (current) {
-			bucket.push(line);
-		}
-	}
-	flush();
-	return sections;
-}
-
-function removeSection(summary: string, heading: string): string {
-	const normalizedHeading = normalizeHeading(heading);
-	const kept: string[] = [];
-	let skipping = false;
-	for (const line of summary.split(/\r?\n/)) {
-		const match = /^(?:##|###)\s+(.+?)\s*$/.exec(line);
-		if (match) {
-			skipping = normalizeHeading(match[1]) === normalizedHeading;
-			if (skipping) {
-				continue;
-			}
-		}
-		if (!skipping) {
-			kept.push(line);
-		}
-	}
-	return kept.join("\n");
 }
 
 function normalizeHeading(heading: string): string {

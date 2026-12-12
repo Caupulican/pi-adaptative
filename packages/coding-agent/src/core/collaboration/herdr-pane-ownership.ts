@@ -1,4 +1,5 @@
 import { readProcessTerminationProtection } from "../../kernel/reliability/process-termination-protection.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { HerdrEventChannel } from "./herdr-channel.ts";
 import { herdrRecord } from "./herdr-codec.ts";
 
@@ -9,10 +10,6 @@ export type HerdrPaneOwnership =
 
 function pidOf(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-}
-
-function describe(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -35,7 +32,7 @@ export async function herdrPaneOwnership(channel: HerdrEventChannel, paneId: str
 			(pid): pid is number => pid !== undefined,
 		);
 	} catch (error) {
-		return { status: "unverifiable", reason: `pane process query failed (${describe(error)})` };
+		return { status: "unverifiable", reason: `pane process query failed (${causeHeadline(error)})` };
 	}
 	if (candidates.length === 0) return { status: "unverifiable", reason: "the pane names no process" };
 	const chain = readProcessTerminationProtection();

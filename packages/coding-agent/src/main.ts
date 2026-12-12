@@ -4,19 +4,25 @@
  * Parses CLI arguments into createAgentSession() options.
  */
 
-import { modelsAreEqual } from "@caupulican/pi-ai";
-import type { Api, Model } from "@caupulican/pi-ai/types";
 import chalk from "chalk";
-import { type AppMode, type Args, type Mode, parseArgs, printHelp, resolveAppMode } from "./cli/args.ts";
+import {
+	type AppMode,
+	type Args,
+	type Mode,
+	parseArgs,
+	printHelp,
+	refuseInvocation,
+	resolveAppMode,
+} from "./cli/args.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
 import { buildInitialMessage } from "./cli/initial-message.ts";
-import { applyLaunchEnvironment, isSupervisedInteractiveLaunch, isTruthyEnvFlag } from "./cli/launch.ts";
+import { applyLaunchEnvironment, isSupervisedInteractiveLaunch } from "./cli/launch.ts";
 import { readPipedInput } from "./cli/piped-stdin.ts";
 import { promptConfirm } from "./cli/prompt-confirm.ts";
 import { initializeRuntimeChildChannel } from "./cli/runtime-channel.ts";
 import { applyRuntimeRestartArgs, bindInteractiveRuntimeRestart } from "./cli/runtime-restart.ts";
 import { superviseInteractiveRuntime } from "./cli/runtime-supervision.ts";
-import { ENV_SESSION_DIR, expandTildePath, getAgentDir, getSessionsDir, VERSION } from "./config.ts";
+import { ENV_SESSION_DIR, expandTildePath, getAgentDir, VERSION } from "./config.ts";
 import type { AgentSessionRuntime, CreateAgentSessionRuntimeFactory } from "./core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "./core/agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
@@ -34,8 +40,9 @@ import { configureTuiDiagnosticWorkDir } from "./core/log/debug-work-run.ts";
 import { formatLaneWorkerRefusal } from "./core/model-capability.ts";
 import type { ModelRegistry } from "./core/model-registry.ts";
 import {
+	findInitialModel,
+	type ModelResolverModelSource,
 	resolveCliModel,
-	resolveCliProviderDefault,
 	resolveModelScope,
 	resolveProfileModelSettings,
 	type ScopedModel,
@@ -54,7 +61,7 @@ import type { ResumablePayload } from "./core/process-matrix/codes.ts";
 import { launchResumablePiAgent } from "./core/process-matrix/resume-launcher.ts";
 import type { ResumeWorkerLaunchOutcome } from "./core/process-matrix/runtime.ts";
 import { getSelfLaunchTarget } from "./core/process-matrix/self-launch-target.ts";
-import { parseResourceProfileInput } from "./core/resource-profile-blocks.ts";
+import { applyResourceProfileOptions } from "./core/resource-profile-blocks.ts";
 import type { CreateAgentSessionOptions } from "./core/sdk.ts";
 import { sweepSessionBundles } from "./core/session-bundle-retention.ts";
 import {
@@ -83,18 +90,13 @@ import { ProjectTrustStore, resolveProjectTrust } from "./core/trust-manager.ts"
 import { getBoundWorktreeLaneKey } from "./core/worktree-sync/lane-binding.ts";
 import { CiSessionResource } from "./host/ci/ci-session-resource.ts";
 import { probeProcessLiveness } from "./kernel/reliability/process-tree.ts";
-import { assertValidSessionId, type SessionManager } from "./kernel/session/session-manager.ts";
+import { assertValidSessionId, type SessionInfo, type SessionManager } from "./kernel/session/session-manager.ts";
+import { isTruthyEnvFlag } from "./kernel/utils/environment-flags.ts";
+import { causeHeadline } from "./kernel/utils/error-text.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
+import { isOfflineModeEnabled } from "./utils/managed-tool-policy.ts";
 import { normalizePath, resolveCliPaths, resolvePath } from "./utils/paths.ts";
 import { getWorkRoot, PI_WORK_ROOT_ENV } from "./utils/work-directory.ts";
-
-/** The model registry members this module uses, declared by the module itself; the composition root passes the ModelRegistry. */
-export interface MainModelSource {
-	find(provider: string, modelId: string): Model<Api> | undefined;
-	getAll(): Model<Api>[];
-	getAvailable(): Model<Api>[];
-	hasConfiguredAuth(model: Model<Api>): boolean;
-}
 
 async function launchResumableWorker(
 	payload: ResumablePayload,
@@ -164,12 +166,6 @@ export async function disposeRuntimeAndExit(
 	);
 }
 
-/** Refuses this invocation: the reason is printed and recorded, and the process ends with status 1. */
-function refuseInvocation(message: string): never {
-	console.error(chalk.red(message));
-	return exitProcess(1, "refused", message);
-}
-
 function toPrintOutputMode(appMode: AppMode): Exclude<Mode, "rpc"> {
 	return appMode === "json" ? "json" : "text";
 }
@@ -180,69 +176,51 @@ async function prepareInitialMessage(parsed: Args, autoResizeImages: boolean, st
 	return buildInitialMessage({ parsed, fileText: text, fileImages: images, stdinContent });
 }
 
-/** Result from resolving a session argument */
-type ResolvedSession =
-	| { type: "path"; path: string } // Direct file path
-	| { type: "local"; path: string } // Found in current project
-	| { type: "global"; path: string; cwd: string } // Found in different project
-	| { type: "not_found"; arg: string }; // Not found anywhere
-
-/**
- * Resolve a session argument to a file path.
- * If it looks like a path, use as-is. Otherwise try to match as session ID prefix.
- */
-async function findLocalSessionByExactId(sessionId: string, cwd: string, sessionDir?: string) {
-	const localMatch = (await listSessions(cwd, sessionDir)).find((s) => s.id === sessionId);
-	return localMatch ? { type: "local" as const, path: localMatch.path } : undefined;
-}
-
-async function resolveSessionPath(sessionArg: string, cwd: string, sessionDir?: string): Promise<ResolvedSession> {
+/** A global ID match requires confirmation before an implicit fork. An explicit path or fork does not. */
+async function resolveSessionPath(
+	sessionArg: string,
+	cwd: string,
+	sessionDir: string | undefined,
+	localSessions: readonly SessionInfo[] | undefined,
+): Promise<{ path: string; otherProject?: string }> {
 	// If it looks like a file path, resolve it before handing it to the session manager.
 	if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
-		return { type: "path", path: resolvePath(sessionArg, cwd) };
+		return { path: resolvePath(sessionArg, cwd) };
 	}
 
 	// Try to match as session ID in current project first, then globally across all projects
-	const matchById = (sessions: Awaited<ReturnType<typeof listSessions>>) =>
+	const matchById = (sessions: readonly SessionInfo[]) =>
 		sessions.find((s) => s.id === sessionArg) ?? sessions.find((s) => s.id.startsWith(sessionArg));
-	const localMatch = matchById(await listSessions(cwd, sessionDir));
-	if (localMatch) return { type: "local", path: localMatch.path };
+	const localMatch = matchById(localSessions ?? (await listSessions(cwd, sessionDir)));
+	if (localMatch) return { path: localMatch.path };
 	const globalMatch = matchById(await listAllSessions(sessionDir));
-	if (globalMatch) return { type: "global", path: globalMatch.path, cwd: globalMatch.cwd };
-	return { type: "not_found", arg: sessionArg };
+	if (!globalMatch) refuseInvocation(`No session found matching '${sessionArg}'`);
+	return { path: globalMatch.path, otherProject: globalMatch.cwd };
 }
 
-function collectSessionModeConflicts(parsed: Args): string[] {
-	return [
+function validateSessionFlags(parsed: Args): void {
+	if (!parsed.fork && parsed.sessionId === undefined) return;
+	const conflicts = [
 		parsed.session ? "--session" : undefined,
 		parsed.continue ? "--continue" : undefined,
 		parsed.resume ? "--resume" : undefined,
 		parsed.noSession ? "--no-session" : undefined,
 	].filter((flag): flag is string => flag !== undefined);
-}
-
-function validateForkFlags(parsed: Args): void {
-	const conflicts = parsed.fork ? collectSessionModeConflicts(parsed) : [];
-	if (conflicts.length > 0) refuseInvocation(`Error: --fork cannot be combined with ${conflicts.join(", ")}`);
-}
-
-function validateSessionIdFlags(parsed: Args): void {
+	if (conflicts.length > 0)
+		refuseInvocation(
+			`Error: ${parsed.fork ? "--fork" : "--session-id"} cannot be combined with ${conflicts.join(", ")}`,
+		);
 	if (parsed.sessionId === undefined) return;
-	const conflicts = collectSessionModeConflicts(parsed);
-	if (conflicts.length > 0) refuseInvocation(`Error: --session-id cannot be combined with ${conflicts.join(", ")}`);
 	try {
 		assertValidSessionId(parsed.sessionId);
 	} catch (error: unknown) {
-		refuseInvocation(`Error: ${error instanceof Error ? error.message : String(error)}`);
+		refuseInvocation(`Error: ${causeHeadline(error)}`);
 	}
 }
 
-function forkSessionOrExit(sourcePath: string, cwd: string, sessionDir?: string, sessionId?: string): SessionManager {
-	try {
-		return forkSession(sourcePath, cwd, sessionDir, { id: sessionId });
-	} catch (error: unknown) {
-		refuseInvocation(`Error: ${error instanceof Error ? error.message : String(error)}`);
-	}
+function cancelSessionSelection(message: string): never {
+	console.log(chalk.dim(message));
+	return exitProcess(0, "completed");
 }
 
 async function createSessionManager(
@@ -254,50 +232,26 @@ async function createSessionManager(
 ): Promise<SessionManager> {
 	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) return inMemorySession(cwd);
 
-	if (parsed.fork) {
-		if (parsed.sessionId) {
-			const existingTarget = await findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir);
-			if (existingTarget) {
-				refuseInvocation(`Session already exists with id '${parsed.sessionId}'`);
-			}
-		}
-
-		const resolved = await resolveSessionPath(parsed.fork, cwd, sessionDir);
-
-		switch (resolved.type) {
-			case "path":
-			case "local":
-			case "global":
-				return forkSessionOrExit(resolved.path, cwd, sessionDir, parsed.sessionId);
-
-			case "not_found":
-				refuseInvocation(`No session found matching '${resolved.arg}'`);
-		}
+	const localSessions = parsed.sessionId ? await listSessions(cwd, sessionDir) : undefined;
+	const target = localSessions?.find((session) => session.id === parsed.sessionId);
+	if (target) {
+		if (parsed.fork) refuseInvocation(`Session already exists with id '${parsed.sessionId}'`);
+		return openSession(target.path, sessionDir);
 	}
 
-	if (parsed.session) {
-		const resolved = await resolveSessionPath(parsed.session, cwd, sessionDir);
-
-		switch (resolved.type) {
-			case "path":
-			case "local":
-				return openSession(resolved.path, sessionDir);
-
-			case "global": {
-				if (!hasHumanUI) {
-					refuseInvocation("Cannot open a cross-project session without a user approval UI.");
-				}
-				console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
-				const shouldFork = await promptConfirm("Fork this session into current directory?");
-				if (!shouldFork) {
-					console.log(chalk.dim("Aborted."));
-					exitProcess(0, "completed");
-				}
-				return forkSessionOrExit(resolved.path, cwd, sessionDir);
-			}
-
-			case "not_found":
-				refuseInvocation(`No session found matching '${resolved.arg}'`);
+	const source = parsed.fork || parsed.session;
+	if (source) {
+		const resolved = await resolveSessionPath(source, cwd, sessionDir, localSessions);
+		if (!parsed.fork) {
+			if (!("otherProject" in resolved)) return openSession(resolved.path, sessionDir);
+			if (!hasHumanUI) refuseInvocation("Cannot open a cross-project session without a user approval UI.");
+			console.log(chalk.yellow(`Session found in different project: ${resolved.otherProject}`));
+			if (!(await promptConfirm("Fork this session into current directory?"))) cancelSessionSelection("Aborted.");
+		}
+		try {
+			return forkSession(resolved.path, cwd, sessionDir, { id: parsed.sessionId });
+		} catch (error: unknown) {
+			refuseInvocation(`Error: ${causeHeadline(error)}`);
 		}
 	}
 
@@ -305,39 +259,13 @@ async function createSessionManager(
 		if (!hasHumanUI) {
 			refuseInvocation("Error: --resume requires --session-mode user; use --session <id> for workers.");
 		}
-		const [{ selectSession }, { prepareStandaloneScreen }] = await Promise.all([
-			import("./cli/session-picker.ts"),
-			import("./cli/standalone-screen.ts"),
-		]);
-		const stopThemeWatcher = await prepareStandaloneScreen(settingsManager, true);
-		try {
-			const selectedPath = await selectSession(
-				(onProgress) => listSessions(cwd, sessionDir, onProgress),
-				(onProgress) => listAllSessions(sessionDir, onProgress),
-				{
-					agentDir: getAgentDir(),
-					cwd,
-					sessionDir,
-					allSessionDir: sessionDir ?? getSessionsDir(),
-					allScopeMode: sessionDir ? "flat" : "recursive",
-				},
-			);
-			if (!selectedPath) {
-				console.log(chalk.dim("No session selected"));
-				exitProcess(0, "completed");
-			}
-			return openSession(selectedPath, sessionDir);
-		} finally {
-			stopThemeWatcher();
-		}
+		const { selectSession } = await import("./cli/session-picker.ts");
+		const selectedPath = await selectSession(settingsManager, cwd, sessionDir);
+		if (!selectedPath) cancelSessionSelection("No session selected");
+		return openSession(selectedPath, sessionDir);
 	}
 
 	if (parsed.continue) return continueRecentSession(cwd, sessionDir);
-	const existingSession = parsed.sessionId
-		? await findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir)
-		: undefined;
-	if (existingSession) return openSession(existingSession.path, sessionDir);
-
 	return createSession(cwd, sessionDir, { id: parsed.sessionId });
 }
 
@@ -387,33 +315,23 @@ export function buildSessionOptions(
 	parsed: Args,
 	scopedModels: ScopedModel[],
 	hasExistingSession: boolean,
-	modelRegistry: MainModelSource,
+	modelRegistry: ModelResolverModelSource,
 	settingsManager: SettingsManager,
 	cwd: string,
 ): {
 	options: CreateAgentSessionOptions;
-	cliThinkingFromModel: boolean;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
 } {
 	const options: CreateAgentSessionOptions = {};
 	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
-	let cliThinkingFromModel = false;
+	options.thinkingLevel = parsed.thinking;
 
 	// Model from CLI
 	// - supports --provider <name> --model <pattern>
 	// - supports --provider <name> to select that provider's default model
 	// - supports --model <provider>/<pattern>
 	if (parsed.model || parsed.provider) {
-		const resolved = parsed.model
-			? resolveCliModel({
-					cliProvider: parsed.provider,
-					cliModel: parsed.model,
-					modelRegistry,
-				})
-			: resolveCliProviderDefault({
-					cliProvider: parsed.provider,
-					modelRegistry,
-				});
+		const resolved = resolveCliModel({ cliProvider: parsed.provider, cliModel: parsed.model, modelRegistry });
 		if (resolved.warning) {
 			diagnostics.push({ type: "warning", message: resolved.warning });
 		}
@@ -422,72 +340,22 @@ export function buildSessionOptions(
 		}
 		if (resolved.model) {
 			options.model = resolved.model;
-			// Allow "--model <pattern>:<thinking>" as a shorthand.
-			// Explicit --thinking still takes precedence (applied later).
-			if (parsed.model && !parsed.thinking && resolved.thinkingLevel) {
-				options.thinkingLevel = resolved.thinkingLevel;
-				cliThinkingFromModel = true;
-			}
+			options.thinkingLevel ??= resolved.thinkingLevel;
 		}
 	}
-
-	// Record whether model/thinking came from an explicit CLI flag (before the profile fills them
-	// in below), so AgentSession can re-apply profile model/thinking on reload without clobbering
-	// an explicit --model/--thinking.
 	options.isExplicitModel = !!parsed.model;
-	options.isExplicitThinking = !!parsed.thinking || cliThinkingFromModel;
-
-	// Model/Thinking from active profiles if not explicitly set via CLI flags
-	const activeProfileNames = settingsManager.getActiveResourceProfileNames();
-	if (activeProfileNames.length > 0) {
-		const profileSettings = resolveProfileModelSettings({
-			activeProfileNames,
-			registry: settingsManager.getProfileRegistry(),
-			modelRegistry,
-			cwd,
-		});
-		if (profileSettings.warning) {
-			diagnostics.push({ type: "warning", message: profileSettings.warning });
-		}
-		if (profileSettings.error) {
-			diagnostics.push({
-				type: "warning",
-				message: `Active profile model resolution error: ${profileSettings.error}`,
-			});
-		}
-		if (!options.model && profileSettings.model) {
-			options.model = profileSettings.model;
-		}
-		if (!parsed.thinking && profileSettings.thinkingLevel) {
-			options.thinkingLevel = profileSettings.thinkingLevel;
-		}
-	}
+	options.isExplicitThinking = options.thinkingLevel !== undefined;
+	const profile = resolveProfileModelSettings(settingsManager, modelRegistry, cwd, options);
+	if (profile.warning) diagnostics.push({ type: "warning", message: profile.warning });
+	if (profile.error)
+		diagnostics.push({ type: "warning", message: `Active profile model resolution error: ${profile.error}` });
+	options.model = profile.model;
+	options.thinkingLevel = profile.thinkingLevel;
 
 	if (!options.model && scopedModels.length > 0 && !hasExistingSession) {
-		// Check if saved default is in scoped models - use it if so, otherwise first scoped model
-		const savedProvider = settingsManager.getDefaultProvider();
-		const savedModelId = settingsManager.getDefaultModel();
-		const savedModel = savedProvider && savedModelId ? modelRegistry.find(savedProvider, savedModelId) : undefined;
-		const savedInScope = savedModel ? scopedModels.find((sm) => modelsAreEqual(sm.model, savedModel)) : undefined;
-
-		if (savedInScope) {
-			options.model = savedInScope.model;
-			// Use thinking level from scoped model config if explicitly set
-			if (!parsed.thinking && savedInScope.thinkingLevel) {
-				options.thinkingLevel = savedInScope.thinkingLevel;
-			}
-		} else {
-			options.model = scopedModels[0].model;
-			// Use thinking level from first scoped model if explicitly set
-			if (!parsed.thinking && scopedModels[0].thinkingLevel) {
-				options.thinkingLevel = scopedModels[0].thinkingLevel;
-			}
-		}
-	}
-
-	// Thinking level from CLI (takes precedence over scoped model thinking levels set above)
-	if (parsed.thinking) {
-		options.thinkingLevel = parsed.thinking;
+		const selected = findInitialModel(settingsManager, modelRegistry, scopedModels);
+		options.model = selected.model;
+		if (!options.isExplicitThinking && selected.thinkingLevel) options.thinkingLevel = selected.thinkingLevel;
 	}
 	options.serviceTier = parsed.serviceTier;
 
@@ -495,16 +363,13 @@ export function buildSessionOptions(
 	// Keep thinking level undefined when not explicitly set in the model pattern.
 	// Undefined means "inherit current session thinking level" during cycling.
 	if (scopedModels.length > 0 || (parsed.models ?? settingsManager.getEnabledModels()) !== undefined) {
-		options.scopedModels = scopedModels.map((sm) => ({
-			model: sm.model,
-			thinkingLevel: sm.thinkingLevel,
-		}));
+		options.scopedModels = scopedModels;
 		// The same configured scope is the router's candidate pool, recorded with its provenance so a
 		// later orchestration override can pin the cycling list without narrowing the pool. Preserve
 		// explicit empty and unmatched scopes: losing them would expand eligibility to all favorites.
 		options.routerPool = {
 			source: parsed.models !== undefined ? "cli_models" : "enabled_models",
-			models: options.scopedModels.map((sm) => ({ model: sm.model, thinkingLevel: sm.thinkingLevel })),
+			models: scopedModels,
 		};
 	}
 
@@ -524,66 +389,27 @@ export function buildSessionOptions(
 		options.excludeTools = [...parsed.excludeTools];
 	}
 
-	return { options, cliThinkingFromModel, diagnostics };
-}
-
-async function showStartupSelector<T>(
-	settingsManager: SettingsManager,
-	title: string,
-	options: Array<{ label: string; value: T }>,
-): Promise<T | undefined> {
-	const [
-		{ applyTerminalSettings, ProcessTerminal, setKeybindings, TUI },
-		{ KeybindingsManager },
-		{ terminalCapabilityOverridesFromSettings },
-		{ ExtensionSelectorComponent },
-		{ prepareStandaloneScreen },
-	] = await Promise.all([
-		import("@caupulican/pi-tui"),
-		import("./core/keybindings.ts"),
-		import("./modes/interactive/terminal-capability-settings.ts"),
-		import("./modes/interactive/components/extension-selector.ts"),
-		import("./cli/standalone-screen.ts"),
-	]);
-	await prepareStandaloneScreen(settingsManager);
-	setKeybindings(KeybindingsManager.create());
-
-	return new Promise((resolve) => {
-		// Must run before TUI/ProcessTerminal construction can call getCapabilities() and cache a
-		// settings-less result (P1g), same as interactive-mode.ts's main TUI startup.
-		applyTerminalSettings(terminalCapabilityOverridesFromSettings(settingsManager));
-		const ui = new TUI(new ProcessTerminal(), settingsManager.getShowHardwareCursor());
-		ui.setClearOnShrink(settingsManager.getClearOnShrink());
-
-		let settled = false;
-		const finish = (result: T | undefined) => {
-			if (settled) return;
-			settled = true;
-			ui.stop();
-			resolve(result);
-		};
-
-		const selector = new ExtensionSelectorComponent(
-			title,
-			options.map((option) => option.label),
-			(option) => finish(options.find((entry) => entry.label === option)?.value),
-			() => finish(undefined),
-			{ tui: ui },
-		);
-		ui.addChild(selector);
-		ui.setFocus(selector);
-		ui.start();
-	});
+	return { options, diagnostics };
 }
 
 async function promptForMissingSessionCwd(
 	issue: SessionCwdIssue,
 	settingsManager: SettingsManager,
 ): Promise<string | undefined> {
-	return showStartupSelector(settingsManager, formatMissingSessionCwdPrompt(issue), [
-		{ label: "Continue", value: issue.fallbackCwd },
-		{ label: "Cancel", value: undefined },
+	const [{ ExtensionSelectorComponent }, { runStandaloneScreen }] = await Promise.all([
+		import("./modes/interactive/components/extension-selector.ts"),
+		import("./cli/standalone-screen.ts"),
 	]);
+	return runStandaloneScreen<string | undefined>(settingsManager, (ui, finish) => {
+		const component = new ExtensionSelectorComponent(
+			formatMissingSessionCwdPrompt(issue),
+			["Continue", "Cancel"],
+			(option) => finish(option === "Continue" ? issue.fallbackCwd : undefined),
+			() => finish(undefined),
+			{ tui: ui },
+		);
+		return { component, focus: component };
+	});
 }
 
 function resolveProjectTrusted(options: {
@@ -629,11 +455,8 @@ export async function main(args: string[], options?: MainOptions) {
 	const workAgentDir = getAgentDir();
 	process.env[PI_WORK_ROOT_ENV] = getWorkRoot(workAgentDir);
 	configureTuiDiagnosticWorkDir(workAgentDir);
-	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);
-	if (offlineMode) {
-		process.env.PI_OFFLINE = "1";
-		process.env.PI_SKIP_VERSION_CHECK = "1";
-	}
+	const offlineMode = args.includes("--offline") || isOfflineModeEnabled();
+	if (offlineMode) Object.assign(process.env, { PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" });
 
 	if (args[0] === "doctor") {
 		const { formatDoctorReport, runDoctor } = await import("./core/doctor.ts");
@@ -657,10 +480,7 @@ export async function main(args: string[], options?: MainOptions) {
 	const runtimeRestart = runtimeChannel?.handoff;
 	if (runtimeRestart) applyRuntimeRestartArgs(parsed, runtimeRestart);
 	if (parsed.diagnostics.length > 0) {
-		for (const d of parsed.diagnostics) {
-			const color = d.type === "error" ? chalk.red : chalk.yellow;
-			console.error(color(`${d.type === "error" ? "Error" : "Warning"}: ${d.message}`));
-		}
+		reportDiagnostics(parsed.diagnostics);
 		const errors = parsed.diagnostics.filter((d) => d.type === "error");
 		if (errors.length > 0) {
 			exitProcess(1, "refused", errors.map((d) => d.message).join("\n"));
@@ -708,8 +528,7 @@ export async function main(args: string[], options?: MainOptions) {
 		refuseInvocation("Error: @file arguments are not supported in RPC mode");
 	}
 
-	validateForkFlags(parsed);
-	validateSessionIdFlags(parsed);
+	validateSessionFlags(parsed);
 
 	// Run migrations (pass cwd for project-local migrations)
 	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = runMigrations(process.cwd());
@@ -817,7 +636,6 @@ export async function main(args: string[], options?: MainOptions) {
 					message: `Orchestration profile '${orchestrationProfileId}' was not found.`,
 				});
 			} else {
-				runtimeSettingsManager.setRuntimeResourceProfiles([...orchestrationProfile.resourceProfileNames]);
 				const conflictingFlags = [
 					...(parsed.model || parsed.provider ? ["--model/--provider"] : []),
 					...(parsed.models ? ["--models"] : []),
@@ -835,23 +653,16 @@ export async function main(args: string[], options?: MainOptions) {
 				}
 			}
 		}
-		if (parsed.resourceProfileJson) {
-			for (const profileInput of parsed.resourceProfileJson) {
-				const { profiles, errors } = parseResourceProfileInput(profileInput);
-				if (errors.length > 0) {
-					reportDiagnostics(
-						errors.map((message) => ({
-							type: "warning" as const,
-							message: `--resource-profile-json ignored entry: ${message}`,
-						})),
-					);
-				}
-				runtimeSettingsManager.addInlineResourceProfileDefinitions(profiles);
-			}
-		}
-		if (!orchestrationProfile && parsed.resourceProfiles && parsed.resourceProfiles.length > 0) {
-			runtimeSettingsManager.setRuntimeResourceProfiles(parsed.resourceProfiles);
-		}
+		applyResourceProfileOptions(
+			runtimeSettingsManager,
+			{
+				resourceProfileJson: parsed.resourceProfileJson,
+				resourceProfiles: parsed.resourceProfiles?.length ? parsed.resourceProfiles : undefined,
+			},
+			orchestrationProfile?.resourceProfileNames,
+			(message) =>
+				reportDiagnostics([{ type: "warning", message: `--resource-profile-json ignored entry: ${message}` }]),
+		);
 		const services = await createAgentSessionServices({
 			cwd,
 			agentDir,
@@ -890,11 +701,7 @@ export async function main(args: string[], options?: MainOptions) {
 				modelPatterns && modelPatterns.length > 0 ? await resolveModelScope(modelPatterns, modelRegistry) : [];
 			return prepareAgentSessionRuntime({
 				activate: async (freshManager, activationSignal) => {
-					const {
-						options: sessionOptions,
-						cliThinkingFromModel,
-						diagnostics: sessionOptionDiagnostics,
-					} = buildSessionOptions(
+					const { options: sessionOptions, diagnostics: sessionOptionDiagnostics } = buildSessionOptions(
 						parsed,
 						scopedModels,
 						freshManager.buildSessionContext().messages.length > 0,
@@ -954,7 +761,6 @@ export async function main(args: string[], options?: MainOptions) {
 									tools: sessionOptions.tools,
 									excludeTools: sessionOptions.excludeTools,
 									noTools: sessionOptions.noTools,
-									toolProfileFilter: settingsManager.getResourceProfileFilter("tools"),
 								}),
 					});
 					try {
@@ -969,8 +775,7 @@ export async function main(args: string[], options?: MainOptions) {
 								message,
 							})),
 						);
-						const cliThinkingOverride = parsed.thinking !== undefined || cliThinkingFromModel;
-						if (created.session.model && cliThinkingOverride) {
+						if (created.session.model && sessionOptions.isExplicitThinking) {
 							created.session.setThinkingLevel(created.session.thinkingLevel);
 						}
 						if (orchestrationProfile && orchestrationModel) {
@@ -1066,25 +871,21 @@ export async function main(args: string[], options?: MainOptions) {
 			getBoundWorktreeLaneKey() !== undefined ||
 			getOrchestrationAgentId() !== undefined ||
 			process.env.PI_COLLABORATION_JOB_ID !== undefined;
-		const laneWorkerRefusal = isLaneWorker ? session.getLaneWorkerRefusal() : undefined;
-		if (laneWorkerRefusal) {
-			const message = formatLaneWorkerRefusal(laneWorkerRefusal, getBoundWorktreeLaneKey());
+		const reportPeerFailure = (message: string, error: unknown) =>
+			console.error(chalk.red(`${message}: ${causeHeadline(error)}`));
+		const refusal = isLaneWorker ? session.getLaneWorkerRefusal() : undefined;
+		if (refusal) {
+			const message = formatLaneWorkerRefusal(refusal, getBoundWorktreeLaneKey());
 			console.error(chalk.red(message));
 			try {
 				createCollaborationPeerContext()?.refuse({
-					reason: laneWorkerRefusal.reason,
-					capabilityClass: laneWorkerRefusal.capabilityClass,
-					...(laneWorkerRefusal.contextWindow !== undefined
-						? { contextWindow: laneWorkerRefusal.contextWindow }
-						: {}),
+					reason: refusal.reason,
+					capabilityClass: refusal.capabilityClass,
+					...(refusal.contextWindow !== undefined ? { contextWindow: refusal.contextWindow } : {}),
 					message,
 				});
 			} catch (error) {
-				console.error(
-					chalk.red(
-						`Could not record the lane-worker refusal: ${error instanceof Error ? error.message : String(error)}`,
-					),
-				);
+				reportPeerFailure("Could not record the lane-worker refusal", error);
 			}
 			await disposeRuntimeAndExit(runtime, 1, "refused", message);
 			return;
@@ -1102,20 +903,12 @@ export async function main(args: string[], options?: MainOptions) {
 					} catch (error) {
 						if (reportedFailure) return;
 						reportedFailure = true;
-						console.error(
-							chalk.red(
-								`Could not record an ignored-by-grant notice: ${error instanceof Error ? error.message : String(error)}`,
-							),
-						);
+						reportPeerFailure("Could not record an ignored-by-grant notice", error);
 					}
 				});
 			}
 		} catch (error) {
-			console.error(
-				chalk.red(
-					`Ignored-by-grant notices will not reach the parent: ${error instanceof Error ? error.message : String(error)}`,
-				),
-			);
+			reportPeerFailure("Ignored-by-grant notices will not reach the parent", error);
 		}
 	}
 
@@ -1160,12 +953,7 @@ export async function main(args: string[], options?: MainOptions) {
 					for (const diagnostic of retention.diagnostics) report(diagnostic);
 				},
 				(error: unknown) => {
-					report(
-						`session bundle retention failed: ${error instanceof Error ? error.message : String(error)}`.slice(
-							0,
-							240,
-						),
-					);
+					report(`session bundle retention failed: ${causeHeadline(error)}`.slice(0, 240));
 				},
 			);
 			if (!interactiveStart) await retentionSweep;

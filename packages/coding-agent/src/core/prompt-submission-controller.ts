@@ -1,28 +1,25 @@
 /**
  * Foreground prompt submission, slash-command and template expansion, queued-submission
- * serialization, routed-turn preflight/postflight, and post-turn recall scoring.
+ * serialization, foreground preflight/postflight, and post-turn recall scoring.
  */
 
 import type { Api, AssistantMessage, ImageContent, Model, TextContent } from "@caupulican/pi-ai";
 import { type Agent, AgentBusyError } from "../kernel/agent.ts";
 import { type CustomMessage, createCustomMessage } from "../kernel/messages.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
-import { stampTurnOrigin } from "../kernel/turn-origin-stamp.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import type { AdaptiveRuntimeReadiness } from "./adaptive/adaptive-runtime-readiness.ts";
 import { resourceDir } from "./agent-paths.ts";
-import { bindSubmissionInputOptions, dispatchToolkitHit } from "./agent-session-composition.ts";
+import { bindSubmissionInputOptions } from "./agent-session-composition.ts";
 import type { AgentSessionEvent, PromptOptions } from "./agent-session-contracts.ts";
-import { executeSystemOnePostflight, executeSystemOnePreflight } from "./agent-session-guards.ts";
 import { stageNextTurnMessages } from "./agent-session-message-delivery.ts";
+import type { AgentSessionWorkState } from "./agent-session-work-state.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
-import type { RouteDecision } from "./autonomy/contracts.ts";
 import type { BackgroundLaneController } from "./background-lane-controller.ts";
 import type { CompactionController } from "./compaction-controller.ts";
 import type { CacheCustody } from "./context/cache-custody.ts";
-import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
 import type { CostGuardController } from "./cost-guard-controller.ts";
-import type { ContextUsage, ExtensionRunner } from "./extensions/index.ts";
+import type { ExtensionRunner } from "./extensions/index.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import {
 	GOAL_CONTINUATION_TRIGGER_CUSTOM_TYPE,
@@ -37,8 +34,8 @@ import type { LocalRuntimeController } from "./local-runtime-controller.ts";
 import type { MemoryController } from "./memory-controller.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import type { AccountModelCatalog } from "./model-router/account-models.ts";
-import type { ModelRouterController } from "./model-router-controller.ts";
 import { ObjectiveExecutionInterruptedError } from "./objective-execution/current-objective-execution.ts";
+import type { OwnerChannelSession } from "./owner-channel-session.ts";
 import {
 	type OwnerInputEnd,
 	type OwnerInputId,
@@ -50,24 +47,22 @@ import {
 import type { PendingInputHandle, PendingInputQueueController } from "./pending-input-queue-controller.ts";
 import { createActivePipelineContextMessage, type PipelineRun } from "./pipelines/index.ts";
 import type { DurableOwnerRuleStore } from "./project-rules/durable-owner-rules.ts";
-import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { ReflectionController } from "./reflection-controller.ts";
 import type { ReflectionTurnLifecycle } from "./reflection-turn-lifecycle.ts";
-import { CONVERSATION_TALKER_CUSTOM_TYPE } from "./reply-route.ts";
 import type { RuntimeBuilder } from "./runtime-builder.ts";
 import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import { carryOwnerWords, fenceOwnerPaste, ownerTypedText } from "./security/owner-paste-boundary.ts";
 import type { OwnerRequestClassificationOutcome } from "./session-edge-intent-controller.ts";
-import { isSessionSettled, type SessionSettlementState } from "./session-settlement.ts";
+import { runClaimCorrection } from "./session-unsettled-ladder-controller.ts";
 import type { SessionWorkState } from "./session-work-state.ts";
 import type { MemorySystem } from "./settings/settings-schema.ts";
 import { assistantAnswerText } from "./system-one/claim-delivery.ts";
-import type { SystemOneController } from "./system-one/controller.ts";
+import { type SystemOneController, SystemOneStageInterruptedError } from "./system-one/controller.ts";
 import type { OwnerPolicyQueue } from "./system-one/owner-policy-queue.ts";
 import type { SystemPromptBuilder } from "./system-prompt-builder.ts";
 import { formatTaskStepsContext, type TaskStepsState } from "./tasks/task-state.ts";
 import type { ToolProtocolController } from "./tool-protocol-controller.ts";
-import { channelTurnOrigin, ownerChannelTurnOrigin, sendUserMessageOriginError } from "./turn-origin.ts";
+import { sendUserMessageOriginError, stampChannelInput } from "./turn-origin.ts";
 import { boundedLine } from "./util/bounded-line.ts";
 import { runReleaseSteps } from "./util/resource-release.ts";
 
@@ -104,7 +99,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	readonly agent: Agent;
 	readonly sessionManager: Pick<
 		SessionManager,
-		"getLatestCustomEntryOnBranch" | "getMessageEntryId" | "authorizeParentNoteOwner"
+		"getMessageEntryId" | "authorizeParentNoteOwner" | "captureBranchContext"
 	>;
 	readonly pendingQueue: PendingInputQueueController;
 	/** Mints each accepted submission's owner-input identity, owns its state, and runs its effects at their commit point. */
@@ -113,7 +108,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 		"accept" | "move" | "end" | "stateOf" | "whenDelivered" | "whenUndelivered"
 	>;
 	readonly compaction: Pick<CompactionController, "cancelIdlePreparation">;
-	resolvePostflightAuthorization?(opening: AgentMessage, fallback?: () => boolean): (() => boolean) | undefined;
+	readonly ownerChannel: Pick<OwnerChannelSession, "resolvePostflightScope">;
 	readonly ownerRules: Pick<DurableOwnerRuleStore, "record">;
 	readonly backgroundLanes: Pick<BackgroundLaneController, "clearGoalAutoContinueTimer">;
 	readonly reflectionTurnLifecycle: Pick<ReflectionTurnLifecycle, "preemptFor" | "startDueTurn">;
@@ -126,6 +121,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 		| "acquireSubmissionOrJoinLiveConsumer"
 		| "bindSubmissionSignal"
 		| "beginTurnPreparation"
+		| "runAgentPrompt"
 	>;
 	readonly toolProtocol: Pick<
 		ToolProtocolController,
@@ -140,6 +136,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 		| "setStartAuthority"
 		| "getCompletionPresentationSignal"
 		| "assertExecutionGoalCurrent"
+		| "getExecutionGoalId"
 		| "getState"
 		| "startJudgedOwnerGoal"
 	>;
@@ -159,7 +156,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	/** Accepted owner words that never became owner input are carried by no judgment (`SessionEdgeIntentController.releaseOwnerWords`). */
 	releaseOwnerWords(acceptedOrder: number | undefined): void;
 	readonly accountModels: Pick<AccountModelCatalog, "ready">;
-	readonly custody: Pick<CacheCustody, "sanction" | "withdraw" | "request">;
+	readonly custody: Pick<CacheCustody, "withdraw" | "request">;
 	readonly localRuntimeController: Pick<LocalRuntimeController, "ensureForegroundModelReady">;
 	readonly modelRegistry: Pick<ModelRegistry, "hasConfiguredAuth" | "isUsingOAuth">;
 	readonly memory: Pick<
@@ -169,12 +166,8 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	readonly pendingNextTurnMessages: CustomMessage[];
 	readonly systemPromptBuilder: Pick<SystemPromptBuilder, "getBaseSystemPromptOptions">;
 	readonly runtimeBuilder: Pick<RuntimeBuilder, "withTaskDirectoryContext">;
-	readonly modelRouter: Pick<ModelRouterController, "routeOwnerMessage" | "runRoutedTurn">;
-	readonly sessionSettlementState: SessionSettlementState;
-	getExtensionRunner(): Pick<
-		ExtensionRunner,
-		"getCommand" | "hasHandlers" | "emitInput" | "emitBeforeAgentStart" | "emit"
-	>;
+
+	getExtensionRunner(): Pick<ExtensionRunner, "hasHandlers" | "emitInput" | "emitBeforeAgentStart">;
 	getBaseSystemPrompt(): string;
 
 	getSessionWorkState(): SessionWorkState;
@@ -193,18 +186,11 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	/** Input admitted to the agent's queue that no live consumer is left to drain returns to the pending queue, held. */
 	holdUndeliveredQueue(): void;
 	isStreaming(): boolean;
-	getPromptTemplates(): readonly PromptTemplate[];
 	isDisposed(): boolean;
 	getAdaptiveReadiness(): AdaptiveRuntimeReadiness | undefined;
 	flushPendingBashMessages(): void;
 	emit(event: AgentSessionEvent): void;
 	leaveUnavailableSessionModel(): Promise<unknown>;
-	getContextUsage(): ContextUsage | undefined;
-	sideTripApproves(model: Model<Api>, text: string): boolean;
-	ensureRouteModelReady(
-		routeInfo: { decision: RouteDecision; model: Model<Api> } | undefined,
-	): Promise<{ decision: RouteDecision; model: Model<Api> } | undefined>;
-	adoptTalker(model: Model<Api>, decision: RouteDecision): Promise<void>;
 	getModel(): Model<Api> | undefined;
 	checkContextWindowUsageWarning(): void;
 	findLastAssistantMessage(): AssistantMessage | undefined;
@@ -214,24 +200,16 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	getAgentDir(): string;
 	getCwd(): string;
 	getPipelineRunSnapshot(): PipelineRun | undefined;
-	isSystemPromptCold(routedTurnModel: Model<Api> | undefined): boolean;
+	isSystemPromptCold(): boolean;
 	atColdMoment(reason: string): void;
 	noteSystemOneTaskDirectoryUnavailable(error: unknown): void;
 	getSystemOneController(): SystemOneController | undefined;
 	announceOwnerFollowUpsWhenPresent(): void;
-	runToolkitHit(
-		scriptName: string,
-		messages: readonly AgentMessage[],
-		signal?: AbortSignal,
-		onDispatched?: () => void,
-	): Promise<void>;
 	/** The turn is found from its opening message: the first message its run sends. */
 	claimCorrection(turnOpening: AgentMessage): Promise<string | undefined> | undefined;
 	flushOwnerItems(lease?: ForegroundSubmissionLease): Promise<void>;
 	scheduleIdleWork(options: PromptOptions | undefined, afterPrompt: boolean): void;
-	hasPendingIdleContinuation(): boolean;
-	isSessionSettled?(): boolean;
-	checkOrphanedObjectiveWatchdog(): unknown;
+	readonly workState: Pick<AgentSessionWorkState, "settlePrompt" | "cancelSettlement">;
 }
 
 export class PromptSubmissionController {
@@ -374,6 +352,7 @@ export class PromptSubmissionController {
 	}
 
 	abortSubmission(reason?: unknown): void {
+		this.deps.workState.cancelSettlement();
 		this.submissionAbort?.abort(reason);
 	}
 
@@ -611,6 +590,7 @@ export class PromptSubmissionController {
 		// only once it owns the foreground itself; until then the pending queue cancels it.
 		const submissionAbort = new AbortController();
 		const ownsForeground = (): void => {
+			this.deps.workState.cancelSettlement();
 			this.submissionAbort = submissionAbort;
 		};
 		if (submission.lease) ownsForeground();
@@ -635,8 +615,9 @@ export class PromptSubmissionController {
 			options?.preflightResult?.(accepted, ended);
 		};
 		let failure: { readonly error: unknown } | undefined;
+		let assertBranch: (() => void) | undefined;
 		try {
-			await this.promptUnserialized(
+			assertBranch = await this.promptUnserialized(
 				text,
 				{
 					...options,
@@ -688,10 +669,15 @@ export class PromptSubmissionController {
 				failure,
 			);
 		}
-		// Started after the lease is released, never before: the reflection turn is an ordinary
-		// submission and would deadlock against the lease this one still holds inside the try above.
-		// NOT awaited — the caller's answer must not wait on reflection — but tracked by the lifecycle.
+		if (assertBranch && !this.submissionAbort) await this.deps.workState.settlePrompt(signal, assertBranch);
+		// Reflection takes its own lease after release and must not delay the caller.
 		this.deps.reflectionTurnLifecycle.startDueTurn(options);
+	}
+
+	// A bound execution must still detect replacement even after the branch loses its goal.
+	private needsTurnValidation(): boolean {
+		const controller = this.deps.getSystemOneController();
+		return !!controller && (controller.needsTurnValidation() || this.deps.goals.getExecutionGoalId() !== undefined);
 	}
 
 	private async promptUnserialized(
@@ -701,7 +687,7 @@ export class PromptSubmissionController {
 		queuedOwnerClassification: Promise<OwnerRequestClassificationOutcome> | undefined,
 		lifecycle: SubmissionLifecycle,
 		runtimeLease: RuntimeWorkLease | undefined,
-	): Promise<void> {
+	): Promise<(() => void) | undefined> {
 		const submissionSignal = options?.signal;
 		// The input queued at submission, if any; one queued here later is `lifecycle.queued` only.
 		const queuedOwnerInput = lifecycle.queued;
@@ -721,10 +707,6 @@ export class PromptSubmissionController {
 		const processSlashCommands = ownerChannel ? false : (options?.processSlashCommands ?? expandPromptTemplates);
 		const preflightResult = options?.preflightResult;
 		let messages: AgentMessage[] | undefined;
-		let routedTurnModel: Model<Api> | undefined;
-		let routedTurnRouteDecision: RouteDecision | undefined;
-		// An exact toolkit hit the harness runs itself, with no model (see `runToolkitHit`).
-		let toolkitHit: string | undefined;
 		// Built and painted early (see below) so a later throw in this try block (no model selected or authenticated) can
 		// un-register it from earlyDisplayedUserMessages instead of leaking the reference forever.
 		let userMessage: AgentMessage | undefined;
@@ -760,24 +742,18 @@ export class PromptSubmissionController {
 			}
 			// Handle extension commands first. Programmatic extension messages may opt into command handling; while the
 			// agent streams, the command is queued for the end of the run instead of being sent to the model.
-			if (processSlashCommands && text.startsWith("/")) {
+			const command = processSlashCommands && this.deps.pendingQueue.resolveExtensionCommand(text);
+			if (command) {
 				if (this.deps.isStreaming() && options?.source === "extension" && options?.streamingBehavior) {
-					const commandName = this.deps.pendingQueue.parseCommandName(text);
-					if (this.deps.getExtensionRunner().getCommand(commandName)) {
-						this.deps.pendingQueue.queueExtensionCommand(text);
-						this.deps.emitQueueUpdate();
-						lifecycle.handled = "queued as an extension command";
-						preflightResult?.(true);
-						return;
-					}
-				}
-				const handled = await this.deps.pendingQueue.tryExecuteExtensionCommand(text, runtimeLease);
-				if (handled) {
-					// Extension command executed, no prompt to send
+					this.deps.pendingQueue.queueExtensionCommand(text);
+					this.deps.emitQueueUpdate();
+					lifecycle.handled = "queued as an extension command";
+				} else {
+					await this.deps.pendingQueue.executeExtensionCommand(command, runtimeLease);
 					lifecycle.handled = "handled as an extension command";
-					preflightResult?.(true);
-					return;
 				}
+				preflightResult?.(true);
+				return;
 			}
 
 			// Emit input event for extension interception (before skill/template expansion)
@@ -805,11 +781,7 @@ export class PromptSubmissionController {
 			}
 
 			// Expand skill commands (/skill:name args) and prompt templates (/template args)
-			let expandedText = currentText;
-			if (expandPromptTemplates) {
-				expandedText = this.deps.pendingQueue.expandSkillCommand(expandedText);
-				expandedText = expandPromptTemplate(expandedText, [...this.deps.getPromptTemplates()]);
-			}
+			const expandedText = expandPromptTemplates ? this.deps.pendingQueue.expandPrompt(currentText) : currentText;
 
 			userRequest = channelWords ? submittedWords : carryOwnerWords(submittedWords, expandedText);
 			// The owner's own text, as a goal reads its objective from it: the whole expanded text, or the owner-channel words.
@@ -1019,16 +991,12 @@ export class PromptSubmissionController {
 				// The message carries the input it is: its persistence delivers that input (a queued input its own turn took
 				// included), matched by this identity, never by the turn's end or the message's text.
 				if (lifecycle.input) stampOwnerInput(userMessage, lifecycle.input.inputId);
-				if (options?.origin) stampTurnOrigin(userMessage, channelTurnOrigin(options.origin));
-				if (ownerChannel) stampTurnOrigin(userMessage, ownerChannelTurnOrigin(ownerChannel.origin));
+				stampChannelInput(userMessage, options?.origin, ownerChannel?.origin);
 				this.deps.earlyDisplayedUserMessages.add(userMessage);
 				this.deps.emit({ type: "message_start", message: userMessage });
 			}
 
-			// Bracket the routing/prep phase (judge, model/auth checks, compaction, ...) so the UI can show general
-			// "working" feedback for it — otherwise the user stares at their own echoed prompt with nothing happening for
-			// however long the judge takes. routing_end is emitted exactly once below: either in the catch block (this
-			// phase failed) or right after the try block (this phase succeeded, whether or not it produced a turn to run).
+			// Keep the UI busy through model readiness, authentication and compaction.
 			routingStarted = true;
 			this.deps.emit({ type: "routing_start" });
 
@@ -1047,47 +1015,9 @@ export class PromptSubmissionController {
 			}
 			if (submissionSignal?.aborted) throw new SubmissionPreflightAborted();
 			await this.deps.leaveUnavailableSessionModel();
-			// Facts a route cannot be chosen without: an image needs a model that reads images, and the
-			// context this turn sends must fit the window.
-			const routeFacts = {
-				hasImages: (currentImages?.length ?? 0) > 0,
-				contextTokens: this.deps.getContextUsage()?.tokens ?? 0,
-			};
-			let resolvedRouteInfo: { decision: RouteDecision; model: Model<Api> } | undefined;
-			// Internally generated turns (goal continuation, a route brief, lane follow-ups, reflection) run on
-			// the root lane: the talker, on its warm cache, with no tier swap. Work meant for another model
-			// goes to a worker through the objective route, never to a swapped root turn.
-			if (options?.autoContinueGoal !== false) {
-				// Ordinary owner messages stay on the session model. The task-routing preview is advisory.
-				const route = await this.deps.modelRouter.routeOwnerMessage(ownerTypedText(userRequest), {
-					talkerChosen:
-						this.deps.sessionManager.getLatestCustomEntryOnBranch(CONVERSATION_TALKER_CUSTOM_TYPE) !== undefined,
-					...routeFacts,
-					sideTripApproves: (model) => this.deps.sideTripApproves(model, expandedText),
-				});
-				if (route.kind === "opening") {
-					const ready = await this.deps.ensureRouteModelReady(route);
-					if (ready) await this.deps.adoptTalker(ready.model, ready.decision);
-				} else if (route.kind === "side_trip") {
-					resolvedRouteInfo = route;
-					// A side trip sends its own small brief, never the lane's earlier one: its first request is a
-					// deliberate new prefix on that lane.
-					this.deps.custody.sanction("side_trip_brief", "a side trip sends its own small brief", {
-						lane: cacheLaneKey(route.model.api, route.model.provider, route.model.id),
-					});
-				} else if (
-					route.kind === "toolkit" &&
-					this.deps.agent.state.tools.some((tool) => tool.name === "run_toolkit_script")
-				) {
-					toolkitHit = route.scriptName;
-				}
-			}
-			// #27: a route landing on a local (ollama) model must not hard-fail the turn just because
-			// the server isn't up yet — boot/reuse it here, or escalate to a non-local tier.
-			const readyRouteInfo = await this.deps.ensureRouteModelReady(resolvedRouteInfo);
-			routedTurnModel = readyRouteInfo?.model;
-			routedTurnRouteDecision = readyRouteInfo?.decision;
-			const requestModel = routedTurnModel ?? this.deps.getModel();
+			// Root prompts stay on the selected session model. Objective routing dispatches
+			// work for a different model to its own worker.
+			const requestModel = this.deps.getModel();
 
 			// Validate model
 			if (!requestModel) {
@@ -1098,11 +1028,7 @@ export class PromptSubmissionController {
 					`Model "${requestModel.provider}/${requestModel.id}" does not accept image input. Select an image-capable model or route the inspection to a vision worker.`,
 				);
 			}
-			// A manual/default local model has no RouteDecision, so the router readiness gate above is
-			// intentionally a no-op. It still needs the same managed-runtime boot/residency guarantee.
-			if (!resolvedRouteInfo) {
-				await this.deps.localRuntimeController.ensureForegroundModelReady(requestModel);
-			}
+			await this.deps.localRuntimeController.ensureForegroundModelReady(requestModel);
 
 			if (!this.deps.modelRegistry.hasConfiguredAuth(requestModel)) {
 				const isOAuth = this.deps.modelRegistry.isUsingOAuth(requestModel);
@@ -1215,7 +1141,7 @@ export class PromptSubmissionController {
 			// The extension-modified system prompt, or the base (in case an earlier turn had modifications),
 			// through the cache custody gate: a change waits for a cold moment unless the extension asked for
 			// it now. A cold turn start is itself that moment.
-			const systemPromptCold = this.deps.isSystemPromptCold(routedTurnModel);
+			const systemPromptCold = this.deps.isSystemPromptCold();
 			if (systemPromptCold) this.deps.atColdMoment("no warm cache at turn start");
 			const nextSystemPrompt = result?.systemPrompt || this.deps.getBaseSystemPrompt();
 			if (this.deps.agent.state.systemPrompt === nextSystemPrompt)
@@ -1310,130 +1236,102 @@ export class PromptSubmissionController {
 				}
 				this.deps.announceOwnerFollowUpsWhenPresent();
 			}
-			if (toolkitHit !== undefined) {
-				try {
-					await dispatchToolkitHit(
-						this.deps.runToolkitHit,
-						toolkitHit,
-						messages,
-						submissionSignal,
-						options?.onDispatched,
-					);
-				} finally {
-					// Answered without a run, so close the owner turn here before another run counts these words.
-					this.deps.reflection.ownerEvidence.endOwnerTurn();
-				}
-				return;
-			}
-			const preflight = this.deps.getSystemOneController()
-				? await this.deps.runtimeBuilder.withTaskDirectoryContext(
-						() =>
-							executeSystemOnePreflight(
-								this.deps.getSystemOneController(),
-								this.deps.agent.state.messages.length,
-							),
-						submissionSignal,
-						(error) => {
-							noteTaskDirectoryUnavailable(error);
-							return executeSystemOnePreflight(undefined, this.deps.agent.state.messages.length);
-						},
-					)
-				: await executeSystemOnePreflight(undefined, this.deps.agent.state.messages.length);
-			if (preflight.proceed) {
-				// Parent notes ride the owner's typed words only (`isParentNoteOwnerId`), never an owner channel's.
-				if (lifecycle.input?.acceptedOrder !== undefined && !channelWords && submission.lease)
-					this.deps.sessionManager.authorizeParentNoteOwner(lifecycle.input.inputId, submission.lease.epoch);
-				const turnOpening = messages[0];
-				const isAuthorized = options?.ownerChannel?.isLive;
-				await this.deps.modelRouter.runRoutedTurn(
-					messages,
-					routedTurnModel,
-					routedTurnRouteDecision,
-					true,
-					false,
+			if (this.needsTurnValidation()) {
+				await this.deps.runtimeBuilder.withTaskDirectoryContext(
+					async () => {
+						try {
+							await this.deps
+								.getSystemOneController()
+								?.validatePreflight(String(this.deps.agent.state.messages.length + 1));
+						} catch (error) {
+							if (error instanceof SystemOneStageInterruptedError) throw error;
+							// An unavailable classifier never suppresses the owner's turn.
+						}
+					},
 					submissionSignal,
-					options?.onDispatched,
-					isAuthorized,
+					noteTaskDirectoryUnavailable,
 				);
-				const presentation = this.deps.goals.getCompletionPresentationSignal();
-				const postflightSignal =
-					submissionSignal && presentation
-						? AbortSignal.any([submissionSignal, presentation])
-						: (submissionSignal ?? presentation);
-				if (postflightSignal?.aborted) return;
-				// Claim check and objective postflight read disjoint state, so await them together.
-				const claimCheck = this.deps.claimCorrection(turnOpening);
-				// Observe immediately and join before releasing the submission even if postflight is interrupted.
-				const claimSettlement = Promise.allSettled([claimCheck]);
-				let postflightFailure: { readonly error: unknown } | undefined;
-				try {
-					if (this.deps.getSystemOneController() && !postflightSignal?.aborted) {
-						await this.deps.runtimeBuilder.withTaskDirectoryContext(
-							() => {
-								if (postflightSignal?.aborted) return;
-								this.deps.goals.assertExecutionGoalCurrent();
-								return executeSystemOnePostflight(
-									this.deps.getSystemOneController(),
-									this.deps.agent.state.messages.length,
-									postflightSignal?.aborted,
-								);
-							},
-							postflightSignal,
-							(error) => {
-								noteTaskDirectoryUnavailable(error);
-							},
+			}
+			// Parent notes ride the owner's typed words only (`isParentNoteOwnerId`), never an owner channel's.
+			if (lifecycle.input?.acceptedOrder !== undefined && !channelWords && submission.lease)
+				this.deps.sessionManager.authorizeParentNoteOwner(lifecycle.input.inputId, submission.lease.epoch);
+			const turnOpening = messages[0];
+			const isAuthorized = options?.ownerChannel?.isLive;
+			await this.deps.foregroundRecovery.runAgentPrompt(
+				messages,
+				submission.lease,
+				submissionSignal,
+				options?.onDispatched,
+				isAuthorized,
+			);
+			const presentation = this.deps.goals.getCompletionPresentationSignal();
+			const postflightSignal =
+				submissionSignal && presentation
+					? AbortSignal.any([submissionSignal, presentation])
+					: (submissionSignal ?? presentation);
+			if (postflightSignal?.aborted) return;
+			// Claim check and objective postflight read disjoint state, so await them together.
+			const claimCheck = this.deps.claimCorrection(turnOpening);
+			// Observe immediately and join before releasing the submission even if postflight is interrupted.
+			const claimSettlement = Promise.allSettled([claimCheck]);
+			let postflightFailure: { readonly error: unknown } | undefined;
+			try {
+				if (!postflightSignal?.aborted && this.needsTurnValidation()) {
+					await this.deps.runtimeBuilder.withTaskDirectoryContext(
+						() => {
+							if (postflightSignal?.aborted) return;
+							const route = this.deps.goals.assertExecutionGoalCurrent();
+							const step = route?.route ?? String(this.deps.agent.state.messages.length);
+							return this.deps.getSystemOneController()?.validatePostflight(step, "turn", route);
+						},
+						postflightSignal,
+						noteTaskDirectoryUnavailable,
+					);
+				}
+			} catch (error) {
+				postflightFailure = { error };
+			}
+			const [claimResult] = await claimSettlement;
+			if (presentation?.aborted) return;
+			if (postflightFailure) {
+				const error = postflightFailure.error;
+				if (claimResult.status === "rejected") {
+					if (error instanceof ObjectiveExecutionInterruptedError) {
+						const failures: unknown[] = [claimResult.reason];
+						try {
+							this.deps.emit({
+								type: "warning",
+								message: boundedLine(
+									`Claim verification failed while postflight was interrupted: ${claimResult.reason instanceof Error ? claimResult.reason.message : String(claimResult.reason)}`,
+									1_000,
+								),
+							});
+						} catch (warningError) {
+							failures.push(warningError);
+						}
+						error.cause = new AggregateError(
+							[...(error.cause === undefined ? [] : [error.cause]), ...failures],
+							"Claim verification failed while postflight was interrupted.",
 						);
-					}
-				} catch (error) {
-					postflightFailure = { error };
+					} else throw new AggregateError([error, claimResult.reason], "Post-turn verification failed.");
 				}
-				const [claimResult] = await claimSettlement;
-				if (presentation?.aborted) return;
-				if (postflightFailure) {
-					const error = postflightFailure.error;
-					if (claimResult.status === "rejected") {
-						if (error instanceof ObjectiveExecutionInterruptedError) {
-							const failures: unknown[] = [claimResult.reason];
-							try {
-								this.deps.emit({
-									type: "warning",
-									message: boundedLine(
-										`Claim verification failed while postflight was interrupted: ${claimResult.reason instanceof Error ? claimResult.reason.message : String(claimResult.reason)}`,
-										1_000,
-									),
-								});
-							} catch (warningError) {
-								failures.push(warningError);
-							}
-							error.cause = new AggregateError(
-								[...(error.cause === undefined ? [] : [error.cause]), ...failures],
-								"Claim verification failed while postflight was interrupted.",
-							);
-						} else throw new AggregateError([error, claimResult.reason], "Post-turn verification failed.");
-					}
-					throw error;
+				throw error;
+			}
+			if (claimResult.status === "rejected" && !postflightSignal?.aborted) throw claimResult.reason;
+			// Claims against deliveries: a contradicted claim buys one correction turn, never a loop.
+			if (claimCheck && claimResult.status === "fulfilled" && !postflightSignal?.aborted && !presentation) {
+				const correction = claimResult.value;
+				if (correction) {
+					const scope = this.deps.ownerChannel.resolvePostflightScope(turnOpening, { isAuthorized });
+					await runClaimCorrection(
+						this.deps.foregroundRecovery,
+						correction,
+						submission.lease,
+						scope,
+						postflightSignal,
+					);
 				}
-				if (claimResult.status === "rejected" && !postflightSignal?.aborted) throw claimResult.reason;
-				// Claims against deliveries: a contradicted claim buys one correction turn, never a loop.
-				if (claimCheck && claimResult.status === "fulfilled" && !postflightSignal?.aborted && !presentation) {
-					const correction = claimResult.value;
-					const claimAuthorized = this.deps.resolvePostflightAuthorization
-						? this.deps.resolvePostflightAuthorization(turnOpening, isAuthorized)
-						: isAuthorized;
-					if (correction && !postflightSignal?.aborted && claimAuthorized?.() !== false) {
-						await this.deps.modelRouter.runRoutedTurn(
-							[createCustomMessage("claim_delivery", correction, true, undefined, new Date().toISOString())],
-							routedTurnModel,
-							routedTurnRouteDecision,
-							false,
-							false,
-							postflightSignal,
-							undefined,
-							claimAuthorized,
-						);
-					}
-					if (!postflightSignal?.aborted) await this.deps.flushOwnerItems(submission.lease);
-				}
+				if (!postflightSignal?.aborted) await this.deps.flushOwnerItems(submission.lease);
 			}
 			// Do not score cancelled submissions (previous or partial assistant fragments).
 			if (!submissionSignal?.aborted) this.deps.toolProtocol.recordParseOutcomeFromLastAssistant();
@@ -1471,14 +1369,6 @@ export class PromptSubmissionController {
 		}
 
 		this.deps.scheduleIdleWork(options, true);
-
-		// Extension-only, and read after the lanes are scheduled so an armed continuation is visible.
-		const settled = this.deps.isSessionSettled
-			? this.deps.isSessionSettled()
-			: isSessionSettled(this.deps.sessionSettlementState, this.deps.hasPendingIdleContinuation());
-		if (settled) {
-			this.deps.checkOrphanedObjectiveWatchdog();
-			await this.deps.getExtensionRunner().emit({ type: "agent_settled" });
-		}
+		return this.deps.sessionManager.captureBranchContext();
 	}
 }

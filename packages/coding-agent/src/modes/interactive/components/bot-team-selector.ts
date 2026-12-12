@@ -1,14 +1,14 @@
-import { Container, type SelectItem, SelectList, type SelectListLayoutOptions, Text } from "@caupulican/pi-tui";
+import type { SelectItem, SelectListLayoutOptions } from "@caupulican/pi-tui";
 import type {
 	ActiveChatTarget,
 	PersistentBotView,
 	PersistentTeamRecord,
 } from "../../../core/delegation/persistent-bot-team-store.ts";
-import { goalProgressMark } from "../../../core/goals/goal-progress.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import { getSelectListTheme, theme } from "../../../presentation/theme-model.ts";
-import { botDisplayText, botStateMark, botWatchCount } from "./bot-state-mark.ts";
-import { DynamicBorder } from "./dynamic-border.ts";
+import { theme } from "../../../presentation/theme-model.ts";
+import { targetKey } from "../chat-target-badge.ts";
+import { botActivityMarks, botDisplayText, botStateMark } from "./bot-state-mark.ts";
+import { BorderedSelectListComponent } from "./selector-list.ts";
 
 const BOT_TEAM_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	minPrimaryColumnWidth: 16,
@@ -41,21 +41,6 @@ function formatActiveTargetLabel(target: ActiveChatTarget): string {
 	}
 }
 
-function formatActiveTargetValue(target: ActiveChatTarget): string {
-	switch (target.kind) {
-		case "root":
-			return "root";
-		case "bot":
-			return `bot:${target.agentId}`;
-		case "team":
-			return `team:${target.teamId}`;
-		default: {
-			const _exhaustive: never = target;
-			return _exhaustive;
-		}
-	}
-}
-
 function parseTargetValue(value: string): ActiveChatTarget | undefined {
 	if (value === "root") {
 		return { kind: "root" };
@@ -71,19 +56,11 @@ function parseTargetValue(value: string): ActiveChatTarget | undefined {
 	return undefined;
 }
 
-export class BotTeamSelectorComponent extends Container {
-	private readonly selectList: SelectList;
-
+export class BotTeamSelectorComponent extends BorderedSelectListComponent {
 	constructor(options: BotTeamSelectorOptions) {
-		super();
-
-		const activeValue = formatActiveTargetValue(options.activeTarget);
+		const activeValue = targetKey(options.activeTarget) ?? "root";
 		const text = interfaceText().selectors.botTeam;
 		const subtitleText = text.subtitle(formatActiveTargetLabel(options.activeTarget));
-
-		this.addChild(new DynamicBorder());
-		this.addChild(new Text(theme.fg("accent", theme.bold(text.title)), 1, 0));
-		this.addChild(new Text(theme.fg("muted", subtitleText), 1, 0));
 
 		const isRootCurrent = options.activeTarget.kind === "root";
 		const items: SelectItem[] = [
@@ -109,40 +86,28 @@ export class BotTeamSelectorComponent extends Container {
 				// Plain: the list colours a selected row whole, and a toned glyph would cut that colour.
 				const glyph = botStateMark(bot.state).glyph;
 				const unread = (bot.unreadCount ?? 0) > 0 ? text.unread(bot.unreadCount ?? 0) : "";
-				const schedules = (bot.routineCount ?? 0) > 0 ? ` · ⏱${bot.routineCount}` : "";
-				const watches = (bot.watchCount ?? 0) > 0 ? ` · ${botWatchCount(bot.watchCount ?? 0)}` : "";
-				const goal = bot.goal ? ` · ${goalProgressMark(bot.goal)}` : "";
 				const summaryOrDescText = botDisplayText(bot.currentSummary) || botDisplayText(bot.description);
 				const summaryOrDesc = summaryOrDescText ? text.descriptionSuffix(summaryOrDescText) : "";
 				return {
 					value: `bot:${bot.agentId}`,
 					label: text.botItem(isCurrent ? "✓ " : `${glyph} `, bot.agentId),
-					description: `${bot.modelRef}${bot.thinkingLevel ? ` (${bot.thinkingLevel})` : ""} · ${text.state(bot.state)}${unread}${schedules}${watches}${goal}${bot.teamIds.length ? text.botTeams(bot.teamIds.join(",")) : ""}${summaryOrDesc}`,
+					description: `${bot.modelRef}${bot.thinkingLevel ? ` (${bot.thinkingLevel})` : ""} · ${text.state(bot.state)}${unread}${botActivityMarks(bot)}${bot.teamIds.length ? text.botTeams(bot.teamIds.join(",")) : ""}${summaryOrDesc}`,
 				};
 			}),
 		];
 
-		this.selectList = new SelectList(items, 12, getSelectListTheme(), BOT_TEAM_SELECT_LIST_LAYOUT);
-		const selectedIndex = items.findIndex((item) => item.value === activeValue);
-		if (selectedIndex >= 0) {
-			this.selectList.setSelectedIndex(selectedIndex);
-		} else if (items.length > 0) {
-			this.selectList.setSelectedIndex(0);
-		}
-
-		this.selectList.onSelect = (item) => {
-			if (!item.value) return;
-			const target = parseTargetValue(item.value);
-			if (!target) return;
-			options.onSelectTarget(target);
-		};
-		this.selectList.onCancel = options.onCancel;
-
-		this.addChild(this.selectList);
-		this.addChild(new DynamicBorder());
-	}
-
-	getSelectList(): SelectList {
-		return this.selectList;
+		super({
+			items,
+			maxVisible: 12,
+			layout: BOT_TEAM_SELECT_LIST_LAYOUT,
+			heading: [theme.fg("accent", theme.bold(text.title)), theme.fg("muted", subtitleText)],
+			currentValue: activeValue,
+			onSelect: (value) => {
+				if (!value) return;
+				const target = parseTargetValue(value);
+				if (target) options.onSelectTarget(target);
+			},
+			onCancel: options.onCancel,
+		});
 	}
 }

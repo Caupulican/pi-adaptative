@@ -17,6 +17,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { discreteQuantiles, sessionEntriesFromText } from "./session-stats-common.mjs";
 
 export const DEFAULT_GATE = {
 	/** Two processes discovering the same account's rate limit within this window is a rediscovery. */
@@ -38,9 +39,7 @@ function accountKey(record) {
 }
 
 export function quantile(values, q) {
-	if (values.length === 0) return Number.NaN;
-	const sorted = [...values].sort((a, b) => a - b);
-	return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+	return discreteQuantiles(values, q)[0];
 }
 
 /** Fold one session's entries (in order) into request rows, retry records and wait records. */
@@ -87,14 +86,8 @@ export function summarize(folded) {
 	const requests = folded.flatMap((f) => f.requests);
 	const retries = folded.flatMap((f) => f.retries);
 	const waits = folded.flatMap((f) => f.waits);
-	const byProvider = new Map();
-	for (const request of requests) {
-		const list = byProvider.get(request.provider) ?? [];
-		list.push(request);
-		byProvider.set(request.provider, list);
-	}
 	const providers = {};
-	for (const [provider, list] of byProvider) {
+	for (const [provider, list] of Map.groupBy(requests, (request) => request.provider)) {
 		const byInflight = {};
 		for (const request of list) {
 			const others = list.filter((r) => r !== request && r.start <= request.start && request.start < r.end).length;
@@ -107,10 +100,10 @@ export function summarize(folded) {
 		providers[provider] = {
 			requests: list.length,
 			ttftByOtherInflight: Object.fromEntries(
-				Object.entries(byInflight).map(([key, values]) => [
-					key,
-					{ n: values.length, p50: quantile(values, 0.5), p90: quantile(values, 0.9) },
-				]),
+				Object.entries(byInflight).map(([key, values]) => {
+					const [p50, p90] = discreteQuantiles(values, 0.5, 0.9);
+					return [key, { n: values.length, p50, p90 }];
+				}),
 			),
 		};
 	}
@@ -196,16 +189,7 @@ export async function runCensus(dirs, { sinceMs } = {}) {
 				if (info.mtimeMs < sinceMs) continue;
 			}
 			const text = await readFile(file, "utf8");
-			const entries = [];
-			for (const line of text.split("\n")) {
-				if (!line.trim()) continue;
-				try {
-					entries.push(JSON.parse(line));
-				} catch {
-					// A torn line is not a request.
-				}
-			}
-			folded.push(censusEntries(entries, path.basename(file, ".jsonl")));
+			folded.push(censusEntries(sessionEntriesFromText(text), path.basename(file, ".jsonl")));
 		}
 	}
 	return summarize(folded);

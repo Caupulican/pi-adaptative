@@ -1,14 +1,10 @@
 import { randomUUID } from "node:crypto";
 import {
-	closeSync,
 	type Dir,
 	existsSync,
-	fstatSync,
 	lstatSync,
 	mkdirSync,
 	opendirSync,
-	openSync,
-	readSync,
 	rmdirSync,
 	rmSync,
 	unlinkSync,
@@ -18,6 +14,7 @@ import {
 import { basename, dirname, join } from "node:path";
 import { writeFileAtomicSync } from "../core/util/atomic-file.ts";
 import { judgeOwner, ownProcessOwner, type ProcessOwner } from "../kernel/reliability/owner-identity.ts";
+import { BoundedReadError, readBoundedTextFileSync } from "../kernel/storage/bounded-file.ts";
 
 export const PI_WORK_ROOT_ENV = "PI_WORK_ROOT";
 export const WORK_RUN_MANIFEST_FILE = ".pi-work-run.json";
@@ -136,6 +133,20 @@ export interface WorkRunHold {
 	token: string;
 }
 
+/** After publishing either marker, recheck the cleanup fence, exact owner and marker itself.
+ * A cleaner can restore a refused run's manifest after removing the newly published marker. */
+function assertPublishedMarker(
+	run: Pick<WorkRunLease, "path" | "category" | "tenant" | "runId">,
+	file: string,
+	text: string,
+): void {
+	if (cleanupMarkerBlocksAcquisition(run.path))
+		throw new Error(`Work run entered cleanup while it was being acquired: ${run.path}`);
+	if (!isManifest(readSmallJson(join(run.path, WORK_RUN_MANIFEST_FILE)), run.category, run.tenant, run.runId))
+		throw new Error(`Work run ownership changed while it was being acquired: ${run.path}`);
+	if (readSmallMetadata(file) !== text) throw new Error(`Work run marker changed during admission: ${file}`);
+}
+
 /** A durable obligation keeps its work evidence beyond the creating process's lifetime. */
 export function holdWorkRun(lease: WorkRunLease, hold: WorkRunHold): void {
 	const file = workHoldFile(lease, hold);
@@ -151,12 +162,7 @@ export function holdWorkRun(lease: WorkRunLease, hold: WorkRunHold): void {
 		if (readHoldCount(directory) >= MAX_LEASE_MARKERS) throw new Error("Work hold capacity reached");
 		writeFileAtomicSync(file, text, { mode: 0o600 });
 	}
-	if (
-		cleanupMarkerBlocksAcquisition(lease.path) ||
-		!isManifest(readSmallJson(join(lease.path, WORK_RUN_MANIFEST_FILE)), lease.category, lease.tenant, lease.runId) ||
-		readSmallMetadata(file) !== text
-	)
-		throw new Error("Work hold changed during admission");
+	assertPublishedMarker(lease, file, text);
 }
 
 export function releaseWorkRunHold(lease: WorkRunLease, hold: WorkRunHold): void {
@@ -221,71 +227,40 @@ function nonNegativeLimit(value: number | undefined, fallback: number): number {
 	return value !== undefined && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
 }
 
-/** Whether `value` is a lowercase portable path segment (1-64 characters) that no platform reserves. */
+function portableSegmentIssue(value: string): string | undefined {
+	if (!SEGMENT_PATTERN.test(value) || value.endsWith("."))
+		return "must be a lowercase portable path segment (1-64 characters)";
+	if (WINDOWS_RESERVED_NAMES.has(value.split(".", 1)[0]!)) return `uses a Windows-reserved path name: ${value}`;
+}
+
 export function isPortablePathSegment(value: string): boolean {
-	if (!SEGMENT_PATTERN.test(value) || value.endsWith(".")) return false;
-	const stem = value.split(".", 1)[0];
-	return !(stem && WINDOWS_RESERVED_NAMES.has(stem));
+	return portableSegmentIssue(value) === undefined;
 }
 
 export function assertPortablePathSegment(label: string, value: string): void {
-	if (isPortablePathSegment(value)) return;
-	if (!SEGMENT_PATTERN.test(value) || value.endsWith(".")) {
-		throw new Error(`${label} must be a lowercase portable path segment (1-64 characters)`);
-	}
-	throw new Error(`${label} uses a Windows-reserved path name: ${value}`);
+	const issue = portableSegmentIssue(value);
+	if (issue) throw new Error(`${label} ${issue}`);
 }
 
-function ensureDirectory(path: string): void {
+function ensureDirectory(path: string): boolean {
+	let created = true;
 	try {
 		mkdirSync(path);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		created = false;
 	}
 	const stats = lstatSync(path);
-	if (!stats.isDirectory() || stats.isSymbolicLink()) {
-		throw new Error(`Work path is not a real directory: ${path}`);
-	}
-}
-
-function ensureTenantDirectory(agentDir: string, category: string, tenant: string): string {
-	mkdirSync(agentDir, { recursive: true });
-	const workRoot = getWorkRoot(agentDir);
-	ensureDirectory(workRoot);
-	const categoryDir = join(workRoot, category);
-	ensureDirectory(categoryDir);
-	const tenantDir = join(categoryDir, tenant);
-	ensureDirectory(tenantDir);
-	return tenantDir;
+	if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error(`Work path is not a real directory: ${path}`);
+	return created;
 }
 
 function readSmallMetadata(path: string): string {
-	const stats = lstatSync(path);
-	if (!stats.isFile() || stats.isSymbolicLink() || stats.size > MAX_METADATA_BYTES) {
-		throw new Error(`Invalid work metadata file: ${path}`);
-	}
-	const descriptor = openSync(path, "r");
 	try {
-		const opened = fstatSync(descriptor);
-		if (
-			!opened.isFile() ||
-			opened.size > MAX_METADATA_BYTES ||
-			opened.dev !== stats.dev ||
-			opened.ino !== stats.ino
-		) {
-			throw new Error(`Invalid work metadata file: ${path}`);
-		}
-		const buffer = Buffer.alloc(MAX_METADATA_BYTES + 1);
-		let length = 0;
-		while (length < buffer.length) {
-			const read = readSync(descriptor, buffer, length, buffer.length - length, length);
-			if (read === 0) break;
-			length += read;
-		}
-		if (length > MAX_METADATA_BYTES) throw new Error(`Invalid work metadata file: ${path}`);
-		return buffer.subarray(0, length).toString("utf8");
-	} finally {
-		closeSync(descriptor);
+		return readBoundedTextFileSync(path, MAX_METADATA_BYTES, "Work metadata");
+	} catch (error) {
+		if (error instanceof BoundedReadError) throw new Error(`Invalid work metadata file: ${path}`, { cause: error });
+		throw error;
 	}
 }
 
@@ -621,10 +596,9 @@ export function getWorkTenantDir(agentDir: string, category: string, tenant: str
 }
 
 export function getWorkRunDir(agentDir: string, category: string, tenant: string, runId: string): string {
-	assertPortablePathSegment("Work category", category);
-	assertPortablePathSegment("Work tenant", tenant);
+	const tenantDir = getWorkTenantDir(agentDir, category, tenant);
 	assertPortablePathSegment("Work run id", runId);
-	return join(getWorkRoot(agentDir), category, tenant, runId);
+	return join(tenantDir, runId);
 }
 
 export function createWorkRunId(now = Date.now()): string {
@@ -716,10 +690,15 @@ export function getProcessWorkRun(
 	runId?: string,
 	retention?: WorkRetentionOptions,
 ): WorkRunLease {
-	const key = `${agentDir}\0${category}\0${tenant}\0${runId ?? ""}`;
+	const key = JSON.stringify([agentDir, category, tenant, runId]);
 	const existing = processWorkRuns.get(key);
 	if (existing && existsSync(existing.path)) return existing;
 	const acquired = acquireWorkRun({ agentDir, category, tenant, runId, retention });
+	const release = acquired.release;
+	acquired.release = () => {
+		if (processWorkRuns.get(key) === acquired) processWorkRuns.delete(key);
+		release();
+	};
 	processWorkRuns.set(key, acquired);
 	return acquired;
 }
@@ -742,13 +721,8 @@ export function acquireExistingWorkRun(options: AcquireWorkRunOptions & { runId:
 function leaseWorkRun(options: AcquireWorkRunOptions, existingOnly: boolean): WorkRunLease | undefined {
 	const now = options.now ?? Date.now();
 	const runId = options.runId ?? createWorkRunId(now);
-	assertPortablePathSegment("Work category", options.category);
-	assertPortablePathSegment("Work tenant", options.tenant);
-	assertPortablePathSegment("Work run id", runId);
-	const tenantDir = existingOnly
-		? getWorkTenantDir(options.agentDir, options.category, options.tenant)
-		: ensureTenantDirectory(options.agentDir, options.category, options.tenant);
-	const runDir = join(tenantDir, runId);
+	const runDir = getWorkRunDir(options.agentDir, options.category, options.tenant, runId);
+	const run = { path: runDir, category: options.category, tenant: options.tenant, runId };
 	let created = false;
 	if (existingOnly) {
 		const stats = lstatSync(runDir, { throwIfNoEntry: false });
@@ -759,16 +733,12 @@ function leaseWorkRun(options: AcquireWorkRunOptions, existingOnly: boolean): Wo
 		// A run under cleanup may already have lost its manifest; it is going away, not unowned.
 		if (cleanupMarkerBlocksAcquisition(runDir)) return undefined;
 	} else {
-		try {
-			mkdirSync(runDir);
-			created = true;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			const stats = lstatSync(runDir);
-			if (!stats.isDirectory() || stats.isSymbolicLink()) {
-				throw new Error(`Work run path is not a real directory: ${runDir}`);
-			}
-		}
+		mkdirSync(options.agentDir, { recursive: true });
+		const tenant = dirname(runDir);
+		ensureDirectory(getWorkRoot(options.agentDir));
+		ensureDirectory(dirname(tenant));
+		ensureDirectory(tenant);
+		created = ensureDirectory(runDir);
 	}
 
 	const manifestPath = join(runDir, WORK_RUN_MANIFEST_FILE);
@@ -808,19 +778,7 @@ function leaseWorkRun(options: AcquireWorkRunOptions, existingOnly: boolean): Wo
 	const markerText = JSON.stringify(ownMarker(now));
 	writeFileSync(markerPath, markerText, { encoding: "utf8", flag: "wx" });
 	try {
-		if (cleanupMarkerBlocksAcquisition(runDir)) {
-			throw new Error(`Work run entered cleanup while it was being acquired: ${runDir}`);
-		}
-		// The initial manifest read can precede cleanup. Ownership must still match after the lease is on disk, including the
-		// interval after cleanup removed its manifest and fence but before the root directory was removed.
-		if (!isManifest(readSmallJson(manifestPath), options.category, options.tenant, runId)) {
-			throw new Error(`Work run ownership changed while it was being acquired: ${runDir}`);
-		}
-		// A cleaner that inspected leases before this marker arrived can remove it, then restore the matching manifest after
-		// a refused root removal. Matching ownership alone therefore cannot prove this particular lease survived cleanup.
-		if (readSmallMetadata(markerPath) !== markerText) {
-			throw new Error(`Work run lease changed while it was being acquired: ${runDir}`);
-		}
+		assertPublishedMarker(run, markerPath, markerText);
 		reclaimDeadLeaseMarkers(leasesDir, basename(markerPath));
 		try {
 			utimesSync(runDir, new Date(now), new Date(now));
@@ -844,10 +802,7 @@ function leaseWorkRun(options: AcquireWorkRunOptions, existingOnly: boolean): Wo
 
 	let released = false;
 	return {
-		path: runDir,
-		category: options.category,
-		tenant: options.tenant,
-		runId,
+		...run,
 		touch(): void {
 			if (released) return;
 			const touchedAt = new Date();

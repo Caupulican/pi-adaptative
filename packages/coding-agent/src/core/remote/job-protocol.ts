@@ -9,8 +9,8 @@
  * never steers this machine as the owner's words. Codes are closed sets, so a peer cannot invent a classification.
  */
 
-import { createHash } from "node:crypto";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import {
 	BLOCKER_CODES,
 	type BlockerCode,
@@ -18,15 +18,14 @@ import {
 	type OutcomeStatus,
 } from "../delegation/worker-outcome-contract.ts";
 import { boundedUtf8Text } from "../util/bounded-line.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
 import {
-	type CapabilityFacts,
-	COMMIT_SHA,
-	isOneOf,
-	parseCapabilityFacts,
-	REPO_KEY,
-	WIRE_WORD,
-} from "./capabilities.ts";
+	isNonNegativeFinite,
+	isNonNegativeSafeInteger,
+	isPlainRecord,
+	isPositiveSafeInteger,
+	isSha256Hex,
+} from "../util/value-guards.ts";
+import { type CapabilityFacts, COMMIT_SHA, isOneOf, parseCapabilityFacts, WIRE_WORD } from "./capabilities.ts";
 import { WIRE_ID } from "./protocol.ts";
 
 export const CAP_FEATURE = "cap/1";
@@ -50,10 +49,8 @@ export function placedJobReference(placerId: string, jobId: string): string {
 
 /** The placer id and job id a reference names; undefined for a string that is not one. */
 export function parsePlacedJobReference(reference: string): { placerId: string; jobId: string } | undefined {
-	const separator = reference.lastIndexOf("/");
-	return separator <= 0 || separator === reference.length - 1
-		? undefined
-		: { placerId: reference.slice(0, separator), jobId: reference.slice(separator + 1) };
+	const [placerId, jobId, extra] = reference.split("/", 3);
+	return extra === undefined && isId(placerId) && isId(jobId) ? { placerId, jobId } : undefined;
 }
 
 /**
@@ -175,6 +172,12 @@ export interface JobResumeEntry {
 	readonly lastAckedSeq: number;
 }
 
+export interface JobProgress {
+	readonly seq: number;
+	readonly phase: JobPhase;
+	readonly line?: string;
+}
+
 export type JobFrame =
 	| { readonly t: "cap"; readonly facts: CapabilityFacts }
 	| { readonly t: "job.offer"; readonly offer: JobOffer }
@@ -186,13 +189,7 @@ export type JobFrame =
 			/** The stop the sender holds for a job it refuses to answer for (its record's cancel reason); absent when it holds none. */
 			readonly cancel?: JobCancelReason;
 	  }
-	| {
-			readonly t: "job.progress";
-			readonly jobId: string;
-			readonly seq: number;
-			readonly phase: JobPhase;
-			readonly line?: string;
-	  }
+	| ({ readonly t: "job.progress"; readonly jobId: string } & JobProgress)
 	| { readonly t: "job.outcome"; readonly jobId: string; readonly seq: number; readonly outcome: JobOutcome }
 	| { readonly t: "job.ack"; readonly jobId: string; readonly seq: number }
 	| { readonly t: "job.cancel"; readonly jobId: string; readonly reason: JobCancelReason }
@@ -232,22 +229,25 @@ function utf8Within(value: unknown, maxBytes: number, allowEmpty = false): value
 }
 
 function isSeq(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= MAX_SEQ;
+	return isPositiveSafeInteger(value) && value <= MAX_SEQ;
 }
 
 function isId(value: unknown): value is string {
 	return typeof value === "string" && WIRE_ID.test(value);
 }
 
-function parseOffer(value: unknown): JobOffer | undefined {
+function validJobLine(value: unknown, maxChars: number): value is string {
+	return utf8Within(value, maxChars * 4) && value.length <= maxChars;
+}
+
+export function parseJobOffer(value: unknown): JobOffer | undefined {
 	if (!isPlainRecord(value) || value.v !== 1 || !isId(value.jobId)) return undefined;
 	if (!isOneOf(["task", "leader", "ask"] as const, value.kind)) return undefined;
-	if (!utf8Within(value.label, MAX_JOB_LABEL_CHARS * 4) || value.label.length > MAX_JOB_LABEL_CHARS) return undefined;
+	if (!validJobLine(value.label, MAX_JOB_LABEL_CHARS)) return undefined;
 	if (!utf8Within(value.instructions, MAX_JOB_INSTRUCTIONS_BYTES)) return undefined;
 	if (!isPlainRecord(value.envelope) || typeof value.envelope.writes !== "boolean") return undefined;
 	if (
-		typeof value.deadlineMs !== "number" ||
-		!Number.isSafeInteger(value.deadlineMs) ||
+		!isPositiveSafeInteger(value.deadlineMs) ||
 		value.deadlineMs < MIN_JOB_DEADLINE_MS ||
 		value.deadlineMs > MAX_JOB_DEADLINE_MS
 	)
@@ -257,8 +257,7 @@ function parseOffer(value: unknown): JobOffer | undefined {
 	if (!value.hops.every(isId)) return undefined;
 	let repo: JobOffer["repo"];
 	if (value.repo !== undefined) {
-		if (!isPlainRecord(value.repo) || typeof value.repo.repoKey !== "string" || !REPO_KEY.test(value.repo.repoKey))
-			return undefined;
+		if (!isPlainRecord(value.repo) || !isSha256Hex(value.repo.repoKey)) return undefined;
 		if (
 			value.repo.baseSha !== undefined &&
 			(typeof value.repo.baseSha !== "string" || !COMMIT_SHA.test(value.repo.baseSha))
@@ -294,7 +293,7 @@ function parseOffer(value: unknown): JobOffer | undefined {
 	};
 }
 
-function parseOutcome(value: unknown): JobOutcome | undefined {
+export function parseJobOutcome(value: unknown): JobOutcome | undefined {
 	if (!isPlainRecord(value) || !isOneOf(OUTCOME_STATUSES, value.status)) return undefined;
 	if (!utf8Within(value.summary, MAX_JOB_SUMMARY_BYTES, true)) return undefined;
 	if (value.blockerCode !== undefined && !isOneOf(BLOCKER_CODES, value.blockerCode)) return undefined;
@@ -302,13 +301,8 @@ function parseOutcome(value: unknown): JobOutcome | undefined {
 	if (value.usage !== undefined) {
 		if (!isPlainRecord(value.usage)) return undefined;
 		const { costUsd, totalTokens } = value.usage;
-		if (costUsd !== undefined && (typeof costUsd !== "number" || !Number.isFinite(costUsd) || costUsd < 0))
-			return undefined;
-		if (
-			totalTokens !== undefined &&
-			(typeof totalTokens !== "number" || !Number.isSafeInteger(totalTokens) || totalTokens < 0)
-		)
-			return undefined;
+		if (costUsd !== undefined && !isNonNegativeFinite(costUsd)) return undefined;
+		if (totalTokens !== undefined && !isNonNegativeSafeInteger(totalTokens)) return undefined;
 		usage = {
 			...(typeof costUsd === "number" ? { costUsd } : {}),
 			...(typeof totalTokens === "number" ? { totalTokens } : {}),
@@ -322,13 +316,20 @@ function parseOutcome(value: unknown): JobOutcome | undefined {
 	};
 }
 
+/** A stored progress payload cannot override the frame type or the job it belongs to. */
+export function parseJobProgress(value: unknown, jobId: string): JobProgress | undefined {
+	if (!isPlainRecord(value) || !isSeq(value.seq) || !isOneOf(JOB_PHASES, value.phase)) return undefined;
+	if (value.t !== undefined && value.t !== "job.progress") return undefined;
+	if (value.jobId !== undefined && value.jobId !== jobId) return undefined;
+	if (value.line !== undefined && !validJobLine(value.line, MAX_PROGRESS_LINE_CHARS)) return undefined;
+	return { seq: value.seq, phase: value.phase, ...(value.line !== undefined ? { line: value.line } : {}) };
+}
+
 function parseResumeEntry(value: unknown): JobResumeEntry | undefined {
 	return isPlainRecord(value) &&
 		isId(value.jobId) &&
 		isOneOf(["placer", "executor"] as const, value.role) &&
-		typeof value.lastAckedSeq === "number" &&
-		Number.isSafeInteger(value.lastAckedSeq) &&
-		value.lastAckedSeq >= 0 &&
+		isNonNegativeSafeInteger(value.lastAckedSeq) &&
 		value.lastAckedSeq <= MAX_SEQ
 		? { jobId: value.jobId, role: value.role, lastAckedSeq: value.lastAckedSeq }
 		: undefined;
@@ -336,61 +337,44 @@ function parseResumeEntry(value: unknown): JobResumeEntry | undefined {
 
 /** A job or capability frame from a decoded record, or undefined for anything malformed or not one of them. */
 export function parseJobFrame(value: unknown): JobFrame | undefined {
-	if (!isPlainRecord(value) || typeof value.t !== "string") return undefined;
-	switch (value.t) {
-		case "cap": {
-			const facts = parseCapabilityFacts(value.facts);
-			return facts ? { t: "cap", facts } : undefined;
-		}
-		case "job.offer": {
-			const offer = parseOffer(value.offer);
-			return offer ? { t: "job.offer", offer } : undefined;
-		}
+	if (!isPlainRecord(value)) return undefined;
+	const { t } = value;
+	if (t === "cap") {
+		const facts = parseCapabilityFacts(value.facts);
+		return facts ? { t, facts } : undefined;
+	}
+	if (t === "job.offer") {
+		const offer = parseJobOffer(value.offer);
+		return offer ? { t, offer } : undefined;
+	}
+	if (t === "job.resume") {
+		if (!Array.isArray(value.active) || value.active.length > MAX_RESUME_ENTRIES) return undefined;
+		const active = value.active.map(parseResumeEntry);
+		return active.every((entry) => entry !== undefined) ? { t, active } : undefined;
+	}
+	const { jobId, seq, reason } = value;
+	if (!isId(jobId)) return undefined;
+	switch (t) {
 		case "job.accept":
-			return isId(value.jobId) ? { t: "job.accept", jobId: value.jobId } : undefined;
+			return { t, jobId };
 		case "job.refuse": {
-			if (!isId(value.jobId) || !isOneOf(JOB_REFUSALS, value.reason)) return undefined;
-			// The stop is optional, and a reason outside the closed set is no reason: the refusal itself still parses.
+			if (!isOneOf(JOB_REFUSALS, reason)) return undefined;
+			// An unknown optional stop reason does not invalidate the refusal.
 			const cancel = isOneOf(JOB_CANCEL_REASONS, value.cancel) ? value.cancel : undefined;
-			return {
-				t: "job.refuse",
-				jobId: value.jobId,
-				reason: value.reason,
-				...(cancel ? { cancel } : {}),
-			};
+			return { t, jobId, reason, ...(cancel ? { cancel } : {}) };
 		}
-		case "job.progress":
-			if (!isId(value.jobId) || !isSeq(value.seq) || !isOneOf(JOB_PHASES, value.phase)) return undefined;
-			if (value.line !== undefined && !utf8Within(value.line, MAX_PROGRESS_LINE_CHARS * 4)) return undefined;
-			if (typeof value.line === "string" && value.line.length > MAX_PROGRESS_LINE_CHARS) return undefined;
-			return {
-				t: "job.progress",
-				jobId: value.jobId,
-				seq: value.seq,
-				phase: value.phase,
-				...(typeof value.line === "string" ? { line: value.line } : {}),
-			};
+		case "job.progress": {
+			const progress = parseJobProgress(value, jobId);
+			return progress ? { t, jobId, ...progress } : undefined;
+		}
 		case "job.outcome": {
-			const outcome = parseOutcome(value.outcome);
-			return isId(value.jobId) && isSeq(value.seq) && outcome
-				? { t: "job.outcome", jobId: value.jobId, seq: value.seq, outcome }
-				: undefined;
+			const outcome = parseJobOutcome(value.outcome);
+			return isSeq(seq) && outcome ? { t, jobId, seq, outcome } : undefined;
 		}
 		case "job.ack":
-			return isId(value.jobId) && isSeq(value.seq)
-				? { t: "job.ack", jobId: value.jobId, seq: value.seq }
-				: undefined;
+			return isSeq(seq) ? { t, jobId, seq } : undefined;
 		case "job.cancel":
-			return isId(value.jobId) && isOneOf(JOB_CANCEL_REASONS, value.reason)
-				? { t: "job.cancel", jobId: value.jobId, reason: value.reason }
-				: undefined;
-		case "job.resume": {
-			if (!Array.isArray(value.active) || value.active.length > MAX_RESUME_ENTRIES) return undefined;
-			const active = value.active.map(parseResumeEntry);
-			return active.every((entry) => entry !== undefined)
-				? { t: "job.resume", active: active as JobResumeEntry[] }
-				: undefined;
-		}
+			return isOneOf(JOB_CANCEL_REASONS, reason) ? { t, jobId, reason } : undefined;
 		default:
 			return undefined;
 	}
@@ -401,14 +385,10 @@ export function parseJobFrame(value: unknown): JobFrame | undefined {
  * twice (a resend after a lost link) digests the same, and a different offer under a reused job id does not.
  */
 export function digestOffer(offer: JobOffer): string {
-	return createHash("sha256")
-		.update(`job-offer/1|${JSON.stringify(parseOffer(offer) ?? offer)}`)
-		.digest("hex");
+	return sha256Hex(`job-offer/1|${JSON.stringify(parseJobOffer(offer) ?? offer)}`);
 }
 
 /** The digest an outcome is applied under: a second, different outcome for one job is a conflict, never a replacement. */
 export function digestOutcome(outcome: JobOutcome): string {
-	return createHash("sha256")
-		.update(`job-outcome/1|${JSON.stringify(parseOutcome(outcome) ?? outcome)}`)
-		.digest("hex");
+	return sha256Hex(`job-outcome/1|${JSON.stringify(parseJobOutcome(outcome) ?? outcome)}`);
 }

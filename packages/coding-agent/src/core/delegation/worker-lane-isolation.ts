@@ -23,8 +23,9 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { relative, resolve } from "node:path";
 import type { ExecutionContext } from "../../kernel/index.ts";
+import { pathContains } from "../../kernel/utils/paths.ts";
 import type { WorkerHostFinding } from "../autonomy/contracts.ts";
 import { hostFinding } from "../autonomy/host-findings.ts";
 import type {
@@ -98,17 +99,11 @@ const RETRYABLE_LANE_RELEASE_CODES: ReadonlySet<string> = new Set([
 	"repository_checkout_unavailable",
 ]);
 
-/** Whether `target` is `base` or inside it, by path text (no filesystem access). */
-function isWithin(base: string, target: string): boolean {
-	const offset = relative(base, target);
-	return offset === "" || (offset !== ".." && !offset.startsWith(`..${sep}`) && !isAbsolute(offset));
-}
-
 /** Whether `target` is `base` or inside it by path text, or else by real path when both are resolvable. */
 function placedWithin(base: string, target: string): boolean {
-	if (isWithin(base, target)) return true;
+	if (pathContains(base, target)) return true;
 	const [realBase, realTarget] = [nativeRealPath(base), nativeRealPath(target)];
-	return realBase !== undefined && realTarget !== undefined && isWithin(realBase, realTarget);
+	return realBase !== undefined && realTarget !== undefined && pathContains(realBase, realTarget);
 }
 
 /**
@@ -121,11 +116,11 @@ function placedWithin(base: string, target: string): boolean {
  */
 export function relocatedInto(root: string, laneRoot: string, entry: string, base = root): string {
 	const resolved = resolve(base, entry);
-	if (isWithin(laneRoot, resolved)) return resolved;
-	if (isWithin(root, resolved)) return resolve(laneRoot, relative(root, resolved));
+	if (pathContains(laneRoot, resolved)) return resolved;
+	if (pathContains(root, resolved)) return resolve(laneRoot, relative(root, resolved));
 	if (placedWithin(laneRoot, resolved)) return resolved;
 	const [top, real] = [nativeRealPath(root), nativeRealPath(resolved)];
-	return top !== undefined && real !== undefined && isWithin(top, real)
+	return top !== undefined && real !== undefined && pathContains(top, real)
 		? resolve(laneRoot, relative(top, real))
 		: entry;
 }
@@ -204,16 +199,16 @@ export class WorkerLaneIsolation {
 	 * start was refused), so a failed start leaves no lane behind. A lane bound to a worker is never removed here.
 	 */
 	async discard(worktreePath: string): Promise<void> {
-		const engine = this.deps.engineDeps(worktreePath);
-		if (!engine || !isUnderLaneRoot(engine, worktreePath)) return;
+		const engine = this.laneEngine(worktreePath);
+		if (!engine) return;
 		try {
 			const key = this.sourceKey(engine, worktreePath);
-			const root = await this.laneRootAt(worktreePath);
+			const root = (await this.laneAt(worktreePath, engine))?.worktreePath;
 			if (!root) return;
 			const discarded = await discardUnusedWorkerLane(engine, root);
-			if (key && (discarded.code === "released" || discarded.code === "lane_not_found"))
-				this.laneSources.delete(key);
-			if (discarded.code !== "released" && discarded.code !== "lane_not_found" && discarded.code !== "lane_in_use") {
+			if (discarded.code === "released" || discarded.code === "lane_not_found") {
+				if (key) this.laneSources.delete(key);
+			} else if (discarded.code !== "lane_in_use") {
 				this.deps.warn(
 					`Unused worker lane '${discarded.laneKey ?? worktreePath}' was not removed: [${discarded.code}] ${discarded.message ?? ""}`,
 				);
@@ -278,7 +273,7 @@ export class WorkerLaneIsolation {
 
 	/** Whether `directory` is the lane's worktree or inside it. */
 	isInsideLane(worktreePath: string, directory: string): boolean {
-		return isWithin(worktreePath, directory);
+		return pathContains(worktreePath, directory);
 	}
 
 	/**
@@ -294,10 +289,14 @@ export class WorkerLaneIsolation {
 		return (await this.laneAt(cwd))?.laneKey;
 	}
 
-	/** The engine deps and key of the lane at `cwd`; undefined when `cwd` is not a lane. */
-	private async laneAt(cwd: string): Promise<LaneAt | undefined> {
+	private laneEngine(cwd: string): WorktreeSyncEngineDeps | undefined {
 		const engine = this.deps.engineDeps(cwd);
-		if (!engine || !isUnderLaneRoot(engine, cwd)) return undefined;
+		return engine && isUnderLaneRoot(engine, cwd) ? engine : undefined;
+	}
+
+	/** The engine deps and key of the lane at `cwd`; undefined when `cwd` is not a lane. */
+	private async laneAt(cwd: string, engine = this.laneEngine(cwd)): Promise<LaneAt | undefined> {
+		if (!engine) return undefined;
 		const lane = await findLaneByDirectory(engine, cwd);
 		return lane ? { engine, laneKey: lane.laneKey, worktreePath: lane.worktreePath } : undefined;
 	}
@@ -315,7 +314,7 @@ export class WorkerLaneIsolation {
 	 */
 	async placementAt(directory: string, sessionCwd: string): Promise<WorkerLanePlacementAt | undefined> {
 		const engine = this.deps.engineDeps(directory);
-		const key = engine && isUnderLaneRoot(engine, directory) ? this.sourceKey(engine, directory) : undefined;
+		const key = engine && this.sourceKey(engine, directory);
 		if (!engine || !key) return undefined;
 		const found = await findLaneCheckout(engine, directory, sessionCwd);
 		if (!found?.checkout) {
@@ -368,18 +367,17 @@ export class WorkerLaneIsolation {
 		const laneRoot = engine && laneWorktreeOf(engine, directory);
 		if (!engine || !laneRoot) return undefined;
 		if (placedWithin(laneRoot, sessionCwd)) return (entry) => entry;
-		const key = this.sourceKey(engine, directory);
-		const cached = key ? this.laneSources.get(key) : undefined;
+		const key = canonical(laneRoot);
+		const cached = this.laneSources.get(key);
 		const source = cached ?? readLaneSource(laneRoot, sessionCwd);
 		// The registration read stands for the lane as a placement's would, until the lane's next placement, failure or release.
-		if (!cached && key && !("unplaced" in source)) this.laneSources.set(key, source);
+		if (!cached && !("unplaced" in source)) this.laneSources.set(key, source);
 		return "unplaced" in source ? source : (entry) => relocatedInto(source.checkout, source.laneRoot, entry);
 	}
 
 	/** Whether `directory` lies in the area lane worktrees are created in (a cheap check, no git). */
 	isLaneDirectory(directory: string): boolean {
-		const engine = this.deps.engineDeps(directory);
-		return engine !== undefined && isUnderLaneRoot(engine, directory);
+		return this.laneEngine(directory) !== undefined;
 	}
 
 	/**
@@ -491,10 +489,10 @@ export class WorkerLaneIsolation {
 	 * `agentId`; undefined for any other lane, so matching can never cross lanes between workers.
 	 */
 	async boundLaneRepositoryKey(directory: string, agentId: string): Promise<string | undefined> {
-		const engine = this.deps.engineDeps(directory);
-		if (!engine || !isUnderLaneRoot(engine, directory)) return undefined;
+		const engine = this.laneEngine(directory);
+		if (!engine) return undefined;
 		try {
-			const laneRoot = await this.laneRootAt(directory);
+			const laneRoot = (await this.laneAt(directory, engine))?.worktreePath;
 			return laneRoot ? await boundLaneRepositoryKey(engine, laneRoot, agentId) : undefined;
 		} catch {
 			return undefined;
@@ -506,8 +504,8 @@ export class WorkerLaneIsolation {
 	 * worker stays that worker's: the one arriving reviews the work in it and takes nothing over.
 	 */
 	async bind(cwd: string, agentId: string): Promise<void> {
-		const engine = this.deps.engineDeps(cwd);
-		if (!engine || !isUnderLaneRoot(engine, cwd)) return;
+		const engine = this.laneEngine(cwd);
+		if (!engine) return;
 		try {
 			const bound = await bindWorkerLaneByPath(engine, cwd, agentId);
 			if (bound && !LANE_KEPT_BY_BIND.has(bound.code)) {
@@ -558,10 +556,10 @@ export class WorkerLaneIsolation {
 	 * claim names them). Bounded to fit a claim blocker.
 	 */
 	async claimFinding(cwd: string, agentId: string): Promise<WorkerHostFinding | undefined> {
-		const engine = this.deps.engineDeps(cwd);
-		if (!engine || !isUnderLaneRoot(engine, cwd)) return undefined;
+		const engine = this.laneEngine(cwd);
+		if (!engine) return undefined;
 		try {
-			const laneRoot = await this.laneRootAt(cwd);
+			const laneRoot = (await this.laneAt(cwd, engine))?.worktreePath;
 			if (!laneRoot) return undefined;
 			const state = await describeWorkerLane(engine, laneRoot);
 			if (!state || (state.boundLaneId !== undefined && state.boundLaneId !== agentId)) return undefined;
@@ -589,10 +587,10 @@ export class WorkerLaneIsolation {
 	 * retains and retries the release.
 	 */
 	async release(cwd: string, agentId: string, attemptId: string): Promise<ReleaseOutcome> {
-		const engine = this.deps.engineDeps(cwd);
-		if (!engine || !isUnderLaneRoot(engine, cwd)) return { kind: "released" };
+		const engine = this.laneEngine(cwd);
+		if (!engine) return { kind: "released" };
 		const key = this.sourceKey(engine, cwd);
-		const laneRoot = await this.laneRootAt(cwd);
+		const laneRoot = (await this.laneAt(cwd, engine))?.worktreePath;
 		const released = laneRoot ? await releaseWorkerLane(engine, laneRoot, agentId) : undefined;
 		if (!released || released.code === "released" || released.code === "lane_not_found") {
 			if (key) this.laneSources.delete(key);

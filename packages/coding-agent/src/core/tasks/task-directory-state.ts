@@ -54,18 +54,20 @@ function workspace(state: TaskDirectoryState, workspaceId: string): ExecutionAtt
 }
 
 function directoryContext(
-	attachment: ExecutionAttachment,
-	path: string,
+	state: TaskDirectoryState,
 	sessionId: string,
-	generation: number,
+	binding?: TaskDirectoryBinding,
+	taskId = binding?.taskId,
 ): ExecutionContext {
+	const attachment = workspace(state, binding?.workspaceId ?? state.selectedWorkspaceId);
+	const path = binding?.path ?? ".";
 	if (path.length > MAX_DIRECTORY_PATH_LENGTH) throw new Error("Task directory exceeds path bound");
-	const base = createExecutionContext({ attachment, cwd: attachment.root, sessionId, generation });
+	const base = createExecutionContext({ attachment, cwd: attachment.root, sessionId, generation: state.revision });
 	const resolved = resolveExecutionResource(base, {
 		base: "workspace",
 		path: workspaceRelativePath(attachment, path),
 	});
-	return createExecutionContext({ ...base, cwd: resolved.path });
+	return createExecutionContext({ ...base, cwd: resolved.path, taskId });
 }
 
 /**
@@ -87,13 +89,20 @@ function workspaceRelativePath(attachment: ExecutionAttachment, path: string): s
 }
 
 function freezeState(state: TaskDirectoryState): TaskDirectoryState {
-	return Object.freeze({
+	const frozen = Object.freeze({
 		version: 1,
 		revision: state.revision,
 		selectedWorkspaceId: state.selectedWorkspaceId,
 		workspaces: Object.freeze(state.workspaces.map(validatedAttachment)),
 		bindings: Object.freeze(state.bindings.map((binding) => Object.freeze({ ...binding }))),
 	});
+	workspace(frozen, frozen.selectedWorkspaceId);
+	// Selection and reattachment can change the path dialect of existing bindings.
+	for (const binding of frozen.bindings) {
+		requireTaskIdentity(binding.taskId);
+		directoryContext(frozen, "validation", binding);
+	}
+	return frozen;
 }
 
 export function createTaskDirectoryState(attachment: ExecutionAttachment): TaskDirectoryState {
@@ -116,13 +125,7 @@ export function resolveTaskDirectoryContext(
 	const binding = state.bindings.find((candidate) => candidate.taskId === taskId);
 	if (taskId !== undefined && !binding && !inheritUnbound)
 		throw new Error(`Task has no directory binding: ${JSON.stringify(taskId)}`);
-	const context = directoryContext(
-		workspace(state, binding?.workspaceId ?? state.selectedWorkspaceId),
-		binding?.path ?? ".",
-		sessionId,
-		state.revision,
-	);
-	return createExecutionContext({ ...context, ...(taskId === undefined ? {} : { taskId }) });
+	return directoryContext(state, sessionId, binding, taskId);
 }
 
 /** Pure transition; no process-global cwd, filesystem, shell session, or persistence side effects. */
@@ -152,7 +155,6 @@ export function transitionTaskDirectoryState(
 			break;
 		}
 		case "select":
-			workspace(state, command.workspaceId);
 			if (selectedWorkspaceId === command.workspaceId) return state;
 			selectedWorkspaceId = command.workspaceId;
 			break;
@@ -163,11 +165,10 @@ export function transitionTaskDirectoryState(
 				throw new Error("Unpinned tasks inherit the selected workspace");
 			const path = command.path ?? ".";
 			const workspaceId = command.pinned ? (command.workspaceId ?? selectedWorkspaceId) : undefined;
-			directoryContext(workspace(state, workspaceId ?? selectedWorkspaceId), path, "validation", state.revision);
 			const binding: TaskDirectoryBinding = {
 				taskId: command.taskId,
 				pinned: command.pinned,
-				...(workspaceId ? { workspaceId } : {}),
+				...(workspaceId !== undefined ? { workspaceId } : {}),
 				path,
 			};
 			const existing = bindings.find((candidate) => candidate.taskId === command.taskId);
@@ -192,10 +193,7 @@ export function transitionTaskDirectoryState(
 			break;
 	}
 	if (state.revision >= Number.MAX_SAFE_INTEGER) throw new Error("Task directory revision exhausted");
-	const next = freezeState({ ...state, revision: state.revision + 1, selectedWorkspaceId, workspaces, bindings });
-	// Reattachment or selection may change dialect. Validate every affected portable reference before publication.
-	for (const binding of next.bindings) resolveTaskDirectoryContext(next, binding.taskId, "validation");
-	return next;
+	return freezeState({ ...state, revision: state.revision + 1, selectedWorkspaceId, workspaces, bindings });
 }
 
 /** Corrupt latest state must block restoration; never silently resurrect an older directory binding. */
@@ -243,7 +241,6 @@ export function restoreTaskDirectoryState(value: unknown): TaskDirectoryState {
 		) {
 			throw new Error("Invalid task directory binding snapshot");
 		}
-		requireTaskIdentity(binding.taskId);
 		return {
 			taskId: binding.taskId,
 			pinned: binding.pinned,
@@ -257,14 +254,11 @@ export function restoreTaskDirectoryState(value: unknown): TaskDirectoryState {
 		new Set(bindings.map((item) => item.taskId)).size !== bindings.length
 	)
 		throw new Error("Duplicate directory snapshot identities");
-	const state = freezeState({
+	return freezeState({
 		version: 1,
 		revision: Number(value.revision),
 		selectedWorkspaceId: value.selectedWorkspaceId,
 		workspaces,
 		bindings,
 	});
-	workspace(state, state.selectedWorkspaceId);
-	for (const binding of bindings) resolveTaskDirectoryContext(state, binding.taskId, "validation");
-	return state;
 }

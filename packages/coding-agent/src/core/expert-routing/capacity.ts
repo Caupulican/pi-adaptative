@@ -5,10 +5,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
-import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { ExpertBinding, ExpertCapacityLease, WorkerCapabilityRequest } from "./contracts.ts";
+import { loadJsonArraySync, persistJsonArraySync } from "./outcome-store.ts";
 
 export interface CapacityLimits {
 	maxSlotsPerExpert?: number;
@@ -50,40 +48,24 @@ export class ExpertCapacityService {
 		this.defaultTtlMs = limits?.defaultTtlMs ?? 300_000; // 5 minutes
 		this.filePath = filePath;
 
-		if (filePath && existsSync(filePath)) {
-			try {
-				const content = readFileSync(filePath, "utf8");
-				const parsed = JSON.parse(content);
-				if (Array.isArray(parsed)) {
-					for (const lease of parsed) {
-						if (lease && typeof lease.lease_id === "string") {
-							this.activeLeases.set(lease.lease_id, lease);
-							if (lease.fencing_token && lease.fencing_token > this.fencingCounter) {
-								this.fencingCounter = lease.fencing_token;
-							}
-						}
-					}
-				}
-			} catch {
-				// Corrupted file, start clean
-			}
+		for (const lease of loadJsonArraySync<ExpertCapacityLease>(filePath)) {
+			if (
+				!lease ||
+				typeof lease.lease_id !== "string" ||
+				!lease.lease_id ||
+				!Number.isSafeInteger(lease.fencing_token) ||
+				lease.fencing_token < 1 ||
+				!Number.isFinite(Date.parse(lease.expires_at))
+			)
+				continue;
+			this.activeLeases.set(lease.lease_id, lease);
+			this.fencingCounter = Math.max(this.fencingCounter, lease.fencing_token);
 		}
-
 		this.reconcileStaleLeases();
 	}
 
 	private _persist(): void {
-		if (!this.filePath) return;
-		try {
-			const dir = dirname(this.filePath);
-			if (!existsSync(dir)) {
-				mkdirSync(dir, { recursive: true });
-			}
-			const data = Array.from(this.activeLeases.values());
-			writeFileAtomicSync(this.filePath, JSON.stringify(data, null, 2));
-		} catch {
-			// Best-effort persistence
-		}
+		if (this.filePath) persistJsonArraySync(this.filePath, [...this.activeLeases.values()]);
 	}
 
 	/**
@@ -110,7 +92,7 @@ export class ExpertCapacityService {
 	 */
 	async reserve(
 		bindings: readonly ExpertBinding[],
-		request: WorkerCapabilityRequest,
+		request: Pick<WorkerCapabilityRequest, "task_id">,
 		options?: { attemptId?: string; ttlMs?: number; runtimeKey?: string | null },
 	): Promise<readonly ExpertCapacityLease[]> {
 		this.reconcileStaleLeases();
@@ -119,175 +101,62 @@ export class ExpertCapacityService {
 		const ttlMs = options?.ttlMs ?? this.defaultTtlMs;
 		const expiresAt = new Date(Date.now() + ttlMs).toISOString();
 
-		// Calculate current usage across dimensions
-		const expertCounts = new Map<string, number>();
-		const modelCounts = new Map<string, number>();
-		const providerCounts = new Map<string, number>();
-		const runtimeCounts = new Map<string, number>();
-
+		// Count into temporary maps. A failed team reservation publishes no leases.
+		const expert = new Map<string, number>();
+		const model = new Map<string, number>();
+		const provider = new Map<string, number>();
+		const runtime = new Map<string, number>();
+		const count = (counts: Map<string, number>, id: string, dimension: string, limit?: number) => {
+			const next = (counts.get(id) ?? 0) + 1;
+			if (limit !== undefined && next > limit) throw new CapacityExhaustedError(dimension, id, limit);
+			counts.set(id, next);
+		};
 		for (const lease of this.activeLeases.values()) {
-			expertCounts.set(lease.expert_id, (expertCounts.get(lease.expert_id) ?? 0) + 1);
-			modelCounts.set(lease.model_ref, (modelCounts.get(lease.model_ref) ?? 0) + 1);
-			providerCounts.set(lease.provider, (providerCounts.get(lease.provider) ?? 0) + 1);
-			if (lease.runtime_key) {
-				runtimeCounts.set(lease.runtime_key, (runtimeCounts.get(lease.runtime_key) ?? 0) + 1);
-			}
+			count(expert, lease.expert_id, "expert");
+			count(model, lease.model_ref, "model");
+			count(provider, lease.provider, "provider");
+			if (lease.runtime_key) count(runtime, lease.runtime_key, "local_runtime");
 		}
-
-		// 1. Validation pass (all-or-none atomicity)
-		const candidateExpertCounts = new Map(expertCounts);
-		const candidateModelCounts = new Map(modelCounts);
-		const candidateProviderCounts = new Map(providerCounts);
-		const candidateRuntimeCounts = new Map(runtimeCounts);
-
-		for (const binding of bindings) {
-			const modelRef = `${binding.provider}/${binding.model_id}`;
-			const runtimeKey = options?.runtimeKey ?? null;
-
-			// Check expert
-			const nextExp = (candidateExpertCounts.get(binding.expert_id) ?? 0) + 1;
-			if (nextExp > this.maxSlotsPerExpert) {
-				throw new CapacityExhaustedError("expert", binding.expert_id, this.maxSlotsPerExpert);
-			}
-			candidateExpertCounts.set(binding.expert_id, nextExp);
-
-			// Check model
-			const nextModel = (candidateModelCounts.get(modelRef) ?? 0) + 1;
-			if (nextModel > this.maxSlotsPerModel) {
-				throw new CapacityExhaustedError("model", modelRef, this.maxSlotsPerModel);
-			}
-			candidateModelCounts.set(modelRef, nextModel);
-
-			// Check provider
-			const nextProv = (candidateProviderCounts.get(binding.provider) ?? 0) + 1;
-			if (nextProv > this.maxSlotsPerProvider) {
-				throw new CapacityExhaustedError("provider", binding.provider, this.maxSlotsPerProvider);
-			}
-			candidateProviderCounts.set(binding.provider, nextProv);
-
-			// Check local runtime if specified
-			if (runtimeKey) {
-				const nextRt = (candidateRuntimeCounts.get(runtimeKey) ?? 0) + 1;
-				if (nextRt > this.maxSlotsPerLocalRuntime) {
-					throw new CapacityExhaustedError("local_runtime", runtimeKey, this.maxSlotsPerLocalRuntime);
-				}
-				candidateRuntimeCounts.set(runtimeKey, nextRt);
-			}
-		}
-
-		// 2. Issuance pass
+		const runtimeKey = options?.runtimeKey ?? null;
 		const leases: ExpertCapacityLease[] = [];
 		for (const binding of bindings) {
+			const modelRef = `${binding.provider}/${binding.model_id}`;
+			count(expert, binding.expert_id, "expert", this.maxSlotsPerExpert);
+			count(model, modelRef, "model", this.maxSlotsPerModel);
+			count(provider, binding.provider, "provider", this.maxSlotsPerProvider);
+			if (runtimeKey) count(runtime, runtimeKey, "local_runtime", this.maxSlotsPerLocalRuntime);
 			const lease: ExpertCapacityLease = {
 				schema_version: "1.0",
 				lease_id: `lease_${randomUUID().slice(0, 12)}`,
 				selection_id: binding.selection_id,
 				attempt_id: attemptId,
 				expert_id: binding.expert_id,
-				model_ref: `${binding.provider}/${binding.model_id}`,
+				model_ref: modelRef,
 				provider: binding.provider,
-				runtime_key: options?.runtimeKey ?? null,
-				fencing_token: ++this.fencingCounter,
+				runtime_key: runtimeKey,
+				fencing_token: this.fencingCounter + leases.length + 1,
 				expires_at: expiresAt,
 			};
-			this.activeLeases.set(lease.lease_id, lease);
 			leases.push(lease);
 		}
 
+		this.fencingCounter += leases.length;
+		for (const lease of leases) this.activeLeases.set(lease.lease_id, lease);
 		this._persist();
 		return leases;
 	}
 
-	/**
-	 * Convenience method to reserve all team bindings atomically.
-	 */
-	async reserveTeam(input: {
-		selectionId: string;
-		attemptId: string;
-		bindings: readonly ExpertBinding[];
-		ttlMs?: number;
-		runtimeKey?: string | null;
-	}): Promise<readonly ExpertCapacityLease[]> {
-		const dummyReq = { task_id: input.attemptId } as WorkerCapabilityRequest;
-		return this.reserve(input.bindings, dummyReq, {
-			attemptId: input.attemptId,
-			ttlMs: input.ttlMs,
-			runtimeKey: input.runtimeKey,
-		});
-	}
-
-	/**
-	 * Convenience method to release all team leases.
-	 */
-	async releaseTeam(leases: readonly (ExpertBinding | ExpertCapacityLease)[]): Promise<void> {
-		this.release(leases);
-	}
-
-	/**
-	 * Releases active leases by lease or binding reference.
-	 */
-	release(bindingsOrLeases: readonly (ExpertBinding | ExpertCapacityLease)[]): void {
+	/** An expired or repeated release cannot retire a different attempt on the same expert. */
+	release(leases: readonly ExpertCapacityLease[]): void {
 		let changed = false;
-		for (const item of bindingsOrLeases) {
-			if ("lease_id" in item) {
-				if (this.activeLeases.delete(item.lease_id)) {
-					changed = true;
-				}
-			} else {
-				// Find first matching lease for this binding's expert_id or selection_id
-				for (const [id, lease] of this.activeLeases.entries()) {
-					if (lease.selection_id === item.selection_id || lease.expert_id === item.expert_id) {
-						this.activeLeases.delete(id);
-						changed = true;
-						break;
-					}
-				}
+		for (const lease of leases) {
+			const active = this.activeLeases.get(lease.lease_id);
+			if (active && active.fencing_token === lease.fencing_token) {
+				this.activeLeases.delete(lease.lease_id);
+				changed = true;
 			}
 		}
-		if (changed) {
-			this._persist();
-		}
-	}
-
-	getActiveCount(expertId: string): number {
-		this.reconcileStaleLeases();
-		let count = 0;
-		for (const lease of this.activeLeases.values()) {
-			if (lease.expert_id === expertId) {
-				count++;
-			}
-		}
-		return count;
-	}
-
-	getInFlightCount(expertId: string): number {
-		return this.getActiveCount(expertId);
-	}
-
-	getAvailableSlots(expertId: string): number {
-		return Math.max(0, this.maxSlotsPerExpert - this.getActiveCount(expertId));
-	}
-
-	getModelActiveCount(modelRef: string): number {
-		this.reconcileStaleLeases();
-		let count = 0;
-		for (const lease of this.activeLeases.values()) {
-			if (lease.model_ref === modelRef) {
-				count++;
-			}
-		}
-		return count;
-	}
-
-	getProviderActiveCount(provider: string): number {
-		this.reconcileStaleLeases();
-		let count = 0;
-		for (const lease of this.activeLeases.values()) {
-			if (lease.provider === provider) {
-				count++;
-			}
-		}
-		return count;
+		if (changed) this._persist();
 	}
 
 	getAllActiveLeases(): readonly ExpertCapacityLease[] {

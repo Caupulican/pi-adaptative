@@ -13,9 +13,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { repoRoot as REPO } from "./lib/cli-flags.mjs";
 
-const REPO = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const git = (...gitArgs) => execFileSync("git", gitArgs, { cwd: REPO, encoding: "utf8" }).trim();
 const fail = (message) => {
 	console.error(`live-gate-staleness: ${message}`);

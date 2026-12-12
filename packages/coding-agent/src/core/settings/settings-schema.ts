@@ -1,6 +1,7 @@
 import type { Transport } from "@caupulican/pi-ai";
 import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import type { EdgeClass } from "../autonomy/edge-policy.ts";
+import type { ContextGcSettings } from "../context-gc.ts";
 import type { CostGuardSettings } from "../cost-guard.ts";
 import type {
 	HmoeIndependence,
@@ -65,23 +66,7 @@ export interface SystemOneSettings {
 	completionProfile?: "mechanical" | "mechanical_plus_reviewer" | "semantic_enhanced" | "system_one_required";
 }
 
-export interface SemanticMemoryGcSettings {
-	enabled?: boolean; // default: true
-	preserveRecentPages?: number; // default: 1 -- see context-gc.ts DEFAULT_CONTEXT_GC_SETTINGS (canonical)
-	minChars?: number; // default: 900 -- see context-gc.ts DEFAULT_CONTEXT_GC_SETTINGS (canonical)
-	markers?: string[]; // default: memory/automata recall and pipeline page markers; the task_steps page is matched by type
-}
-
-export interface ContextGcSettings {
-	enabled?: boolean; // default: true
-	preserveRecentMessages?: number; // default: 24 -- see context-gc.ts DEFAULT_CONTEXT_GC_SETTINGS (canonical)
-	// Grid the preserve-recent boundary advances on, so packing batches instead of rewriting history
-	// every turn and busting the provider prefix cache -- see context/prefix-stability.ts.
-	packStrideMessages?: number; // default: half preserveRecentMessages; 1 restores continuous packing
-	minToolResultChars?: number; // default: 1200
-	tools?: string[]; // default: the packed-output tools, ls, skill/automata/delegation records, artifact_retrieve
-	semanticMemory?: SemanticMemoryGcSettings;
-}
+export type { ContextGcSettings, SemanticMemoryGcSettings } from "../context-gc.ts";
 
 /**
  * Conservative, opt-in first enforcement pilot for the context-policy layer (observe-only
@@ -228,19 +213,14 @@ export interface AutoLearnSettings {
 	announce?: boolean; // default: true; tell the owner on screen when automatic collection learns or updates a fact
 	knowledgeIdleDelayMs?: number; // default: 2000 before collecting original owner knowledge while idle
 	knowledgeMaxSourcesPerPass?: number; // default: 4 sources before yielding back to the session
-	enabled?: boolean; // effective default: true in every autonomy preset; explicit false is the kill switch
+	enabled?: boolean; // default: true for automatic learning; manual runs have their own admission checks
 	model?: string; // "active" or omitted uses the current session model; otherwise a pi --model pattern
 	thinkingLevel?: AutoLearnThinkingLevel; // default: low for background learner subprocesses
-	longSessionMessages?: number; // preset default: 32 in off, 64 otherwise
-	longSessionContextPercent?: number; // preset default: 70 in off, 85 otherwise
-	cooldownMinutes?: number; // default: 1440 per session tenant (manual /auto-learn run bypasses)
 	leaseMinutes?: number; // default: 90 for background learner state leases
 	maxConcurrentLearners?: number; // preset default: 1 per session tenant
 	applyHighConfidence?: boolean; // default: false unless the learning extension config opts in
 	reflectionReview?: boolean; // default: true when Auto Learn is enabled - include one root-session cue on eligible external turns; completed-turn signals coalesce
-	reflectionMinToolCalls?: number; // default: 12 tool calls in a turn before a root-session reflection cue is queued
-	reflectionCooldownMinutes?: number; // default: 1440 per session tenant between root-session reflection cues
-	complexTaskToolCalls?: number; // default: 12 tool calls before bypassing reflection cooldown as a complex task
+	complexTaskToolCalls?: number; // default: 12 tool calls classify a completed turn as complex
 }
 
 export type AutonomyMode = "off" | "safe" | "balanced" | "full";
@@ -732,7 +712,15 @@ export type PackageSource =
 			themes?: string[];
 	  };
 
-export type ResourceProfileKind = "extensions" | "skills" | "prompts" | "themes" | "agents" | "tools";
+export const RESOURCE_PROFILE_KINDS = Object.freeze([
+	"extensions",
+	"skills",
+	"prompts",
+	"themes",
+	"agents",
+	"tools",
+] as const);
+export type ResourceProfileKind = (typeof RESOURCE_PROFILE_KINDS)[number];
 
 export interface ResourceProfileFilterSettings {
 	/** Allowlist patterns. When non-empty, only matching resources stay available. */
@@ -743,20 +731,17 @@ export interface ResourceProfileFilterSettings {
 
 export type ResourceProfileSettings = Partial<Record<ResourceProfileKind, ResourceProfileFilterSettings>>;
 
-export interface DisabledResourcesSettings {
-	extensions?: string[];
-	skills?: string[];
-	prompts?: string[];
-	themes?: string[];
-	agents?: string[];
-	tools?: string[];
-}
+export type DisabledResourcesSettings = Partial<Record<ResourceProfileKind, string[]>>;
 
 export interface ToolRepairSettings {
 	teach?: boolean;
 	textProtocol?: boolean;
 	logging?: boolean;
 }
+
+/** Display and keyboard cycle order for the session tree. */
+export const TREE_FILTER_MODES = ["default", "no-tools", "user-only", "labeled-only", "all"] as const;
+export type TreeFilterMode = (typeof TREE_FILTER_MODES)[number];
 
 /** The Decision graph's views, in the order the view control steps through them. */
 export const WORKBENCH_GRAPH_VIEWS = ["list", "diagram", "lanes"] as const;
@@ -900,7 +885,7 @@ export interface Settings {
 	projectTrust?: "trusted" | "untrusted";
 	doubleEscapeAction?: "fork" | "tree" | "none"; // Action for double-escape with empty editor (default: "tree")
 	workbench?: WorkbenchSettings;
-	treeFilterMode?: "default" | "no-tools" | "user-only" | "labeled-only" | "all"; // Default filter when opening /tree
+	treeFilterMode?: TreeFilterMode; // Default filter when opening /tree
 	thinkingBudgets?: ThinkingBudgetsSettings; // Custom token budgets for thinking levels
 	showCacheMissNotices?: boolean; // Show notices for cache misses from idle gaps or model switches (default: false)
 	editorPaddingX?: number; // Horizontal padding for input editor (default: 0)
@@ -992,7 +977,6 @@ export interface SettingsReloadSnapshot {
 	modifiedFields: Set<keyof Settings>;
 	modifiedNestedFields: Map<keyof Settings, Set<string>>;
 	modifiedProjectFields: Set<keyof Settings>;
-	modifiedProjectNestedFields: Map<keyof Settings, Set<string>>;
 	globalSettingsLoadError: Error | null;
 	projectSettingsLoadError: Error | null;
 	directoryProfileSettingsLoadError: Error | null;

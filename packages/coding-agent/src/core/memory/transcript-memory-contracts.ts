@@ -8,8 +8,8 @@
  * provider clients; adapters own those.
  */
 
-import { createHash } from "node:crypto";
 import { RECALLED_HISTORY_DETAIL_KEY } from "../../kernel/session/message-retention.ts";
+import { domainSha256, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { MemoryReadLifetime } from "./memory-read-context.ts";
 
 // ---------------------------------------------------------------------------------------------
@@ -56,7 +56,7 @@ export interface TranscriptSourceSpan {
 	/** UTF-8 byte length of the captured part text. */
 	bytes: number;
 	/**
-	 * {@link transcriptDigest} of the part text alone (the version-1 handle digest). Never an identity: it serves
+	 * First 16 hex digits of the part text’s SHA-256 (the version-1 handle digest). Never an identity: it serves
 	 * only the validated carry of evidence recorded under version 1 (spent attempts, first-capture ages).
 	 */
 	textDigest: string;
@@ -66,11 +66,6 @@ export const TRANSCRIPT_HANDLE_PREFIX = "tx";
 const SOURCE_ID_PATTERN = /^[A-Za-z0-9._-]{1,256}$/;
 const DIGEST_PATTERN = /^[a-f0-9]{16}$/;
 export const TRANSCRIPT_MAX_PARTS_PER_ENTRY = 4_096;
-
-/** First 16 hex chars of the SHA-256 of `text` alone. Not a source identity; see {@link transcriptCaptureIdentity}. */
-export function transcriptDigest(text: string): string {
-	return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
-}
 
 /**
  * Version of the capture identity. Version 1 handles hashed the part text alone; version 2 binds the text and the
@@ -99,7 +94,7 @@ export interface TranscriptCaptureInputs {
  * Collision model: accidental only, about 2^-64 per changed part; not resistant to crafted input.
  */
 export function transcriptCaptureIdentity(inputs: TranscriptCaptureInputs): string {
-	const encoded = JSON.stringify([
+	return sha256Json([
 		CAPTURE_IDENTITY_TAG,
 		inputs.text,
 		inputs.role,
@@ -108,8 +103,7 @@ export function transcriptCaptureIdentity(inputs: TranscriptCaptureInputs): stri
 		inputs.toolCallId ?? null,
 		inputs.isError ?? null,
 		inputs.origin ?? null,
-	]);
-	return createHash("sha256").update(encoded, "utf8").digest("hex").slice(0, 16);
+	]).slice(0, 16);
 }
 
 /** The capture inputs of a span whose part text is `text`. */
@@ -131,6 +125,27 @@ export function isCurrentCaptureIdentity(ref: TranscriptSourceRef, span: Transcr
 /** Opaque handle the model passes back to open a source: `tx:<sessionId>:<entryId>:<part>:<digest>`. */
 export function formatTranscriptSourceHandle(ref: TranscriptSourceRef): string {
 	return [TRANSCRIPT_HANDLE_PREFIX, ref.sessionId, ref.entryId, String(ref.part), ref.digest].join(":");
+}
+
+/** Session key inside a persisted handle. External input must pass parseTranscriptSourceHandle first. */
+export function sessionOfHandle(handle: string): string {
+	return handle.split(":", 2)[1] ?? "";
+}
+
+/** `<entryId>:<part>:<digest>`: a source's identity inside its session (the handle without `tx:<sessionId>:`). */
+export function sourceKeyOfHandle(handle: string): string {
+	return handle.split(":").slice(2).join(":");
+}
+
+/** Both the stored handles and the in-memory references carry the context sessions a summary consulted. */
+export function namesTranscriptSession(
+	node: { readonly sessionId: string; readonly contextRefs: readonly (string | TranscriptSourceRef)[] },
+	sessions: Pick<ReadonlySet<string>, "has">,
+): boolean {
+	return (
+		sessions.has(node.sessionId) ||
+		node.contextRefs.some((ref) => sessions.has(typeof ref === "string" ? sessionOfHandle(ref) : ref.sessionId))
+	);
 }
 
 /**
@@ -220,11 +235,6 @@ export const TRANSCRIPT_PART_MAX_BYTES = 4_096;
 // UTF-8 accounting
 // ---------------------------------------------------------------------------------------------
 
-/** UTF-8 byte length. Never use `text.length` or a token estimate as a byte count. */
-export function utf8ByteLength(text: string): number {
-	return Buffer.byteLength(text, "utf8");
-}
-
 /**
  * Split `text` into consecutive chunks of at most `maxBytes` UTF-8 bytes each, never splitting a code
  * point. Concatenating the chunks reconstructs `text` exactly.
@@ -250,13 +260,6 @@ export function splitUtf8(text: string, maxBytes: number, checkpoint?: () => voi
 	}
 	if (start < text.length) chunks.push(text.slice(start));
 	return chunks;
-}
-
-/** Longest prefix of `text` within `maxBytes` UTF-8 bytes, never splitting a code point. */
-export function truncateUtf8(text: string, maxBytes: number): string {
-	if (maxBytes <= 0) return "";
-	if (utf8ByteLength(text) <= maxBytes) return text;
-	return splitUtf8(text, Math.max(4, maxBytes))[0] ?? "";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -424,10 +427,7 @@ export const TRANSCRIPT_LINEAGE_DIGEST_MODULUS = 1n << 128n;
  * position and the part's handle, truncated to 128 bits. Binding the position makes order and shifts count.
  */
 export function transcriptLineageTerm(position: number, ref: TranscriptSourceRef): bigint {
-	const hex = createHash("sha256")
-		.update(`${LINEAGE_TERM_TAG}\u0000${position}\u0000${formatTranscriptSourceHandle(ref)}`, "utf8")
-		.digest("hex")
-		.slice(0, 32);
+	const hex = domainSha256(LINEAGE_TERM_TAG, String(position), formatTranscriptSourceHandle(ref)).slice(0, 32);
 	return BigInt(`0x${hex}`);
 }
 

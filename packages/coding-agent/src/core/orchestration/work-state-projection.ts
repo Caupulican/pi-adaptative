@@ -2,7 +2,8 @@ import { goalObjectiveId } from "./goal-objective-id.ts";
 
 export { goalObjectiveId, isGoalObjectiveId } from "./goal-objective-id.ts";
 
-import { type BackgroundToolTaskRef, collectCitedRunningToolTaskIds } from "../background-tool-task-controller.ts";
+import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
+import { collectCitedToolTasks } from "../background-tool-task-views.ts";
 import { getTrustedRequirementEvidence } from "../goals/goal-acceptance.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import {
@@ -100,10 +101,9 @@ export function projectSessionWorkState(args: {
 		...(args.goalState?.evidence.map((evidence) => evidence.uri).filter((uri): uri is string => Boolean(uri)) ?? []),
 		...openTaskSteps.flatMap((step) => step.evidence ?? []),
 	];
-	const runningToolTaskIds = collectCitedRunningToolTaskIds({
-		records: args.backgroundToolTasks ?? [],
-		uris: citedUris,
-	});
+	const runningToolTaskIds = [...collectCitedToolTasks(args.backgroundToolTasks ?? [], citedUris)]
+		.filter((task) => task.status === "running")
+		.map((task) => task.taskId);
 	const goal = args.goalState;
 	if (!goal) {
 		return {

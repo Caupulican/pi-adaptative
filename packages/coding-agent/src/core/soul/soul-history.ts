@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { soulHistoryFile, soulVersionsDir } from "../agent-paths.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
+import { isRecordObject, isSha256Hex } from "../util/value-guards.ts";
 
 /** Entries kept; an older entry and any version text no kept entry names are removed. */
 export const SOUL_HISTORY_LIMIT = 20;
@@ -45,17 +46,12 @@ export function entryKeepsText(entry: SoulHistoryEntry): boolean {
 	return entry.reviewer !== "block" || entry.event !== undefined;
 }
 
-export function soulSha256(text: string): string {
-	return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
 function isEntry(value: unknown): value is SoulHistoryEntry {
-	if (typeof value !== "object" || value === null) return false;
-	const entry = value as Record<string, unknown>;
+	if (!isRecordObject(value)) return false;
+	const entry = value;
 	return (
 		typeof entry.at === "string" &&
-		typeof entry.sha256 === "string" &&
-		/^[0-9a-f]{64}$/.test(entry.sha256) &&
+		isSha256Hex(entry.sha256) &&
 		(entry.author === "owner" || entry.author === "agent") &&
 		(entry.reviewer === "allow" || entry.reviewer === "block" || entry.reviewer === "unreviewed") &&
 		typeof entry.bytes === "number" &&
@@ -104,7 +100,7 @@ export class SoulHistory {
 
 	/** Stores a text whole under its hash (idempotent) and returns the hash; a revert keeps what it restores before it restores. */
 	keep(text: string): string {
-		const sha256 = soulSha256(text);
+		const sha256 = sha256Hex(text);
 		const file = join(this.versionsDir, `${sha256}.md`);
 		if (!existsSync(file)) writeFileAtomicSync(file, text);
 		return sha256;
@@ -127,7 +123,7 @@ export class SoulHistory {
 	}): void {
 		const now = input.now ?? new Date();
 		const entries = this.list();
-		if (input.standing !== undefined && !this.holdsVersion(entries, soulSha256(input.standing))) {
+		if (input.standing !== undefined && !this.holdsVersion(entries, sha256Hex(input.standing))) {
 			entries.push(this.entry(input.standing, "owner", "unreviewed", now, true));
 		}
 		const entry = this.entry(input.text, input.author, input.reviewer, now, input.keepText, input.event);
@@ -149,14 +145,9 @@ export class SoulHistory {
 		keepText: boolean,
 		event?: SoulHistoryEvent,
 	): SoulHistoryEntry {
-		const sha256 = soulSha256(text);
-		if (keepText) {
-			const file = join(this.versionsDir, `${sha256}.md`);
-			if (!existsSync(file)) writeFileAtomicSync(file, text);
-		}
 		return {
 			at: at.toISOString(),
-			sha256,
+			sha256: keepText ? this.keep(text) : sha256Hex(text),
 			author,
 			reviewer,
 			bytes: Buffer.byteLength(text, "utf8"),

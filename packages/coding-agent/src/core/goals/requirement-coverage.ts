@@ -10,12 +10,12 @@ import {
 	getTrustedRequirementEvidence,
 	requirementProofKey,
 } from "./goal-acceptance.ts";
+import { evaluateGoalJudgment } from "./goal-judgment.ts";
 import type { GoalEvidenceRef, GoalState } from "./goal-state.ts";
 import { applyGoalAction, type GoalAction, nextRequirementToSatisfy, unusedGoalEvidenceIds } from "./goal-tool-core.ts";
 
 const MAX_CITATIONS = 12;
 const MAX_REVIEW_REQUIREMENTS = 16;
-const REVIEW_TIMEOUT_MS = 10_000;
 
 export interface RequirementCoveragePort {
 	engine(): ClarificationDecisionEngine | undefined;
@@ -73,9 +73,9 @@ export async function reviewGoalCoverage(
 		)
 		.slice(0, MAX_REVIEW_REQUIREMENTS);
 	if (proposed.length === 0) return undefined;
-	signal?.throwIfAborted();
 	try {
-		const result = await engine.evaluate(
+		const result = await evaluateGoalJudgment(
+			engine,
 			{
 				schema_version: "2.0",
 				program_id: "S1-GOAL-REQUIREMENT-COVERAGE",
@@ -94,9 +94,7 @@ export async function reviewGoalCoverage(
 			},
 			{
 				consequence: "high",
-				signal: signal
-					? AbortSignal.any([signal, AbortSignal.timeout(REVIEW_TIMEOUT_MS)])
-					: AbortSignal.timeout(REVIEW_TIMEOUT_MS),
+				signal,
 			},
 		);
 		signal?.throwIfAborted();

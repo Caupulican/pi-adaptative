@@ -1,21 +1,18 @@
-import { createHash } from "node:crypto";
-import {
-	closeSync,
-	fstatSync,
-	lstatSync,
-	mkdirSync,
-	opendirSync,
-	openSync,
-	readFileSync,
-	readSync,
-	unlinkSync,
-	writeFileSync,
-} from "node:fs";
+import { lstatSync, mkdirSync, opendirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, resolve } from "node:path";
 import type { ImageContent } from "@caupulican/pi-ai";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
+import { IMAGE_FORMATS, imageExtension } from "../utils/mime.ts";
 import { attachmentsDir } from "./agent-paths.ts";
-import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "./util/atomic-file.ts";
+import { ignoreMissing, isMissingFileError, withFileLockSync, writeFileAtomicSync } from "./util/atomic-file.ts";
+import {
+	BoundedReadError,
+	FileSnapshotChangedError,
+	readBoundedFileSync,
+	readBoundedTextFileSync,
+	sameFileVersion,
+} from "./util/bounded-file.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
 const FILE_PREFIX = "pi-clip";
@@ -31,7 +28,9 @@ const MAX_PIN_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 /** Pins hold images outside the retention budget, so the held bytes are bounded on their own. */
 const MAX_PINNED_BYTES = 256 * 1024 * 1024;
 const MAX_SEQUENCE = 999_999;
-const FILE_PATTERN = /^pi-clip-([0-9a-f]{16})-(\d{6})-([0-9a-f]{12})\.(png|jpg|webp|gif)$/;
+const FILE_PATTERN = new RegExp(
+	String.raw`^${FILE_PREFIX}-([0-9a-f]{16})-(\d{6})-([0-9a-f]{12})\.(${Object.keys(IMAGE_FORMATS).join("|")})$`,
+);
 const CLAIM_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const CLAIM_FILE_PATTERN = /^pi-pin-([0-9a-f]{16})-([0-9a-f-]{36})\.json$/;
 const MAX_CLAIM_BYTES = 128 * 1024;
@@ -46,6 +45,14 @@ export interface StoredSessionImage {
 	readonly path: string;
 	readonly mimeType: string;
 	readonly bytes: Uint8Array;
+}
+
+export function sessionImageContent({ bytes, mimeType }: Pick<StoredSessionImage, "bytes" | "mimeType">): ImageContent {
+	return {
+		type: "image",
+		data: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64"),
+		mimeType,
+	};
 }
 
 export interface SessionImageStoreOptions {
@@ -89,30 +96,14 @@ interface StoredImageClaim {
 	mtimeMs: number;
 }
 
-function extensionForMimeType(mimeType: string): "png" | "jpg" | "webp" | "gif" {
-	switch (mimeType.split(";", 1)[0]?.trim().toLowerCase()) {
-		case "image/jpeg":
-			return "jpg";
-		case "image/webp":
-			return "webp";
-		case "image/gif":
-			return "gif";
-		default:
-			return "png";
-	}
-}
-
-function mimeTypeForExtension(extension: string): string {
-	switch (extension) {
-		case "jpg":
-			return "image/jpeg";
-		case "webp":
-			return "image/webp";
-		case "gif":
-			return "image/gif";
-		default:
-			return "image/png";
-	}
+function imageIdentity(path: string, match: RegExpExecArray) {
+	return {
+		sessionKey: match[1]!,
+		sequence: Number(match[2]),
+		path,
+		digest: match[3]!,
+		mimeType: IMAGE_FORMATS[match[4] as keyof typeof IMAGE_FORMATS],
+	};
 }
 
 function resolveConfiguredDirectory(directory: string, cwd: string): string {
@@ -127,6 +118,12 @@ export function resolveSessionImageDirectory(options: SessionImageStoreOptions):
 		: attachmentsDir(options.agentDir);
 }
 
+function requiredImageExtension(mimeType: string): keyof typeof IMAGE_FORMATS {
+	const extension = imageExtension(mimeType);
+	if (!extension) throw new Error(`Unsupported image MIME type: ${mimeType}`);
+	return extension;
+}
+
 export class SessionImageStore {
 	readonly directory: string;
 	private readonly sessionKey: string;
@@ -134,7 +131,7 @@ export class SessionImageStore {
 
 	constructor(options: SessionImageStoreOptions) {
 		this.directory = resolveSessionImageDirectory(options);
-		this.sessionKey = createHash("sha256").update(options.sessionId).digest("hex").slice(0, 16);
+		this.sessionKey = sha256Hex(options.sessionId).slice(0, 16);
 		this.now = options.now ?? Date.now;
 	}
 
@@ -154,9 +151,7 @@ export class SessionImageStore {
 
 	private retainContentLocked(content: ImageContent, preferredSequence?: number): StoredSessionImage {
 		const compactBase64 = content.data.trim();
-		if (!/^image\/(?:png|jpeg|webp|gif)(?:;|$)/iu.test(content.mimeType.trim())) {
-			throw new Error(`Unsupported image MIME type: ${content.mimeType}`);
-		}
+		const extension = requiredImageExtension(content.mimeType);
 		if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compactBase64) || compactBase64.length % 4 === 1) {
 			throw new Error("Image content is not valid base64");
 		}
@@ -164,21 +159,22 @@ export class SessionImageStore {
 		if (bytes.toString("base64").replace(/=+$/u, "") !== compactBase64.replace(/=+$/u, "")) {
 			throw new Error("Image content is not canonical base64");
 		}
-		const normalizedMimeType = mimeTypeForExtension(extensionForMimeType(content.mimeType));
+		const normalizedMimeType = IMAGE_FORMATS[extension];
 		if (preferredSequence !== undefined) {
-			const existing = this.readStored(preferredSequence);
+			const existing = this.read(preferredSequence);
 			if (existing && existing.mimeType === normalizedMimeType && Buffer.from(existing.bytes).equals(bytes)) {
 				return existing;
 			}
 		}
-		return this.writeLocked(bytes, normalizedMimeType);
+		return this.writeLocked(bytes, extension);
 	}
 
 	write(bytes: Uint8Array, mimeType: string): StoredSessionImage {
-		return this.withStoreLock(() => this.writeLocked(bytes, mimeType));
+		const extension = requiredImageExtension(mimeType);
+		return this.withStoreLock(() => this.writeLocked(bytes, extension));
 	}
 
-	private writeLocked(bytes: Uint8Array, mimeType: string): StoredSessionImage {
+	private writeLocked(bytes: Uint8Array, extension: keyof typeof IMAGE_FORMATS): StoredSessionImage {
 		if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
 			throw new Error(`Clipboard image must be between 1 byte and ${MAX_IMAGE_BYTES} bytes`);
 		}
@@ -190,8 +186,7 @@ export class SessionImageStore {
 			0,
 			...before.entries.filter((entry) => entry.sessionKey === this.sessionKey).map((entry) => entry.sequence),
 		);
-		const digest = createHash("sha256").update(bytes).digest("hex").slice(0, 12);
-		const extension = extensionForMimeType(mimeType);
+		const digest = sha256Hex(bytes).slice(0, 12);
 		let path = "";
 		let written = false;
 		while (sequence < MAX_SEQUENCE) {
@@ -220,7 +215,7 @@ export class SessionImageStore {
 			} catch {}
 			throw error;
 		}
-		return { sequence, path, mimeType: mimeTypeForExtension(extension), bytes: new Uint8Array(bytes) };
+		return { sequence, path, mimeType: IMAGE_FORMATS[extension], bytes: new Uint8Array(bytes) };
 	}
 
 	/**
@@ -250,13 +245,13 @@ export class SessionImageStore {
 			if (pinnedBytes + addedBytes > MAX_PINNED_BYTES) return [...new Set(sequences)];
 			this.writeClaim(claimPath, existingClaim.images, true);
 			return [...new Set(sequences)].filter(
-				(sequence) => this.findEntry(scan, sequence, existingClaim) === undefined,
+				(sequence) => this.findEntry(scan.entries, sequence, existingClaim) === undefined,
 			);
 		}
 		for (const sequence of new Set(sequences)) {
 			const entry =
 				exactName === undefined
-					? this.findEntry(scan, sequence)
+					? this.findEntry(scan.entries, sequence)
 					: scan.entries.find(
 							(candidate) => basename(candidate.path) === exactName && candidate.sequence === sequence,
 						);
@@ -328,7 +323,7 @@ export class SessionImageStore {
 	}
 
 	private claimPath(claimId: string): string {
-		if (!CLAIM_ID_PATTERN.test(claimId)) throw new Error("Invalid image pin claim identity.");
+		if (!isImagePinClaimId(claimId)) throw new Error("Invalid image pin claim identity.");
 		return resolve(this.directory, `pi-pin-${this.sessionKey}-${claimId}.json`);
 	}
 
@@ -338,33 +333,11 @@ export class SessionImageStore {
 	}
 
 	private readClaim(path: string, sessionKey: string): StoredImageClaim | undefined {
-		let stats: ReturnType<typeof lstatSync>;
-		try {
-			stats = lstatSync(path);
-		} catch (error) {
-			if (isMissingFileError(error)) return undefined;
-			throw error;
-		}
-		if (!stats.isFile() || stats.isSymbolicLink() || stats.size > MAX_CLAIM_BYTES)
-			throw new Error("Invalid image pin claim file or byte bound.");
-		const descriptor = openSync(path, "r");
-		let value: unknown;
-		try {
-			const opened = fstatSync(descriptor);
-			if (!opened.isFile() || opened.size > MAX_CLAIM_BYTES || opened.ino !== stats.ino || opened.dev !== stats.dev)
-				throw new Error("Image pin claim changed while opening it.");
-			const bytes = Buffer.alloc(MAX_CLAIM_BYTES + 1);
-			let size = 0;
-			while (size < bytes.length) {
-				const count = readSync(descriptor, bytes, size, bytes.length - size, size);
-				if (count === 0) break;
-				size += count;
-			}
-			if (size > MAX_CLAIM_BYTES) throw new Error("Image pin claim exceeds its byte bound.");
-			value = JSON.parse(bytes.toString("utf8", 0, size));
-		} finally {
-			closeSync(descriptor);
-		}
+		const stats = lstatSync(path, { throwIfNoEntry: false });
+		if (!stats) return undefined;
+		const value: unknown = JSON.parse(readBoundedTextFileSync(path, MAX_CLAIM_BYTES, "Image pin claim"));
+		// Retention must use the timestamp of the claim whose images we just admitted.
+		if (!sameFileVersion(stats, lstatSync(path))) throw new Error("Image pin claim changed during inspection.");
 		if (
 			!isPlainRecord(value) ||
 			value.version !== 1 ||
@@ -379,8 +352,12 @@ export class SessionImageStore {
 		return { path, images: value.images, sealed: value.sealed, mtimeMs: stats.mtimeMs };
 	}
 
-	private findEntry(scan: StoreScan, sequence: number, claim?: StoredImageClaim): StoredImageEntry | undefined {
-		const matches = scan.entries.filter(
+	private findEntry(
+		entries: StoredImageEntry[],
+		sequence: number,
+		claim?: StoredImageClaim,
+	): StoredImageEntry | undefined {
+		const matches = entries.filter(
 			(entry) =>
 				entry.sessionKey === this.sessionKey &&
 				entry.sequence === sequence &&
@@ -406,7 +383,7 @@ export class SessionImageStore {
 					sourceClaimId === undefined ? undefined : scan.claims.get(this.claimPath(sourceClaimId));
 				if (sourceClaimId !== undefined && !sourceClaim)
 					throw new Error("Restored image pin claim is unavailable.");
-				const source = this.findEntry(scan, sequence, sourceClaim);
+				const source = this.findEntry(scan.entries, sequence, sourceClaim);
 				if (source) name = basename(source.path);
 			}
 			if (name === undefined) throw new Error("Restored image identity is unavailable.");
@@ -428,12 +405,7 @@ export class SessionImageStore {
 		const match = FILE_PATTERN.exec(name);
 		if (!match || match[1] !== this.sessionKey || Number(match[2]) !== sequence || sequence < 1)
 			throw new Error("Invalid exact attachment identity.");
-		return {
-			path: resolve(this.directory, name),
-			sequence,
-			mimeType: mimeTypeForExtension(match[4]!),
-			digest: match[3]!,
-		};
+		return imageIdentity(resolve(this.directory, name), match);
 	}
 
 	/** Release legacy sidecars except the given sequences. Publication claims have independent ownership. */
@@ -454,60 +426,56 @@ export class SessionImageStore {
 		}
 	}
 
-	read(sequence: number, claimId?: string, name?: string): StoredSessionImage | undefined {
-		return this.readStored(sequence, claimId, name);
-	}
-
-	private readStored(sequence: number, claimId?: string, exactName?: string): StoredSessionImage | undefined {
+	read(sequence: number, claimId?: string, exactName?: string): StoredSessionImage | undefined {
 		if (!Number.isSafeInteger(sequence) || sequence < 1 || sequence > MAX_SEQUENCE) return undefined;
-		if (exactName !== undefined) return this.readEntry(this.exactReference(exactName, sequence));
-		if (claimId !== undefined) {
+		if (exactName === undefined && claimId !== undefined) {
 			const claim = this.readClaim(this.claimPath(claimId), this.sessionKey);
-			const name = claim?.images.find((name) => Number(FILE_PATTERN.exec(name)![2]) === sequence);
-			if (!name) return undefined;
-			return this.readEntry(this.exactReference(name, sequence));
+			exactName = claim?.images.find((name) => Number(FILE_PATTERN.exec(name)![2]) === sequence);
+			if (!exactName) return undefined;
 		}
-		const scan = this.scan(false);
-		if (!scan.complete) throw new Error("Attachment directory exceeds its inspection bound.");
-		const entry = this.findEntry(scan, sequence);
-		return entry ? this.readEntry(entry) : undefined;
+		return exactName === undefined
+			? this.readUnclaimed([sequence], false)[0]
+			: this.readEntry(this.exactReference(exactName, sequence));
 	}
 
 	readLatest(): StoredSessionImage | undefined {
+		return this.readUnclaimed([], true)[0];
+	}
+
+	// One bounded directory snapshot per request. Check ambiguity only for the sequences consulted.
+	private readUnclaimed(requested: Iterable<number>, allowLatest: boolean): StoredSessionImage[] {
 		const scan = this.scan(false);
 		if (!scan.complete) throw new Error("Attachment directory exceeds its inspection bound.");
-		const entries = scan.entries
-			.filter((entry) => entry.sessionKey === this.sessionKey)
-			.sort((left, right) => right.sequence - left.sequence);
-		for (const entry of entries) {
-			const exact = this.findEntry(scan, entry.sequence);
-			const image = exact ? this.readEntry(exact) : undefined;
-			if (image) return image;
-		}
-		return undefined;
+		const groups = Map.groupBy(
+			scan.entries.filter((entry) => entry.sessionKey === this.sessionKey),
+			(entry) => entry.sequence,
+		);
+		const resolved: StoredSessionImage[] = [];
+		const read = (sequence: number) => {
+			const entry = this.findEntry(groups.get(sequence) ?? [], sequence);
+			const image = entry && this.readEntry(entry);
+			if (image) resolved.push(image);
+		};
+		for (const sequence of requested) read(sequence);
+		if (allowLatest && !resolved.length)
+			for (const sequence of [...groups.keys()].sort((a, b) => b - a)) {
+				read(sequence);
+				if (resolved.length) break;
+			}
+		return resolved;
 	}
 
 	resolveReferences(text: string, options: { allowLatest?: boolean } = {}): ImageContent[] {
 		try {
-			const explicitSequences: number[] = [];
-			const explicitPattern = /(?:\[\s*)?(?:image|screenshot|picture|photo)\s*#?\s*(\d{1,6})(?:\s*\])?/gi;
-			for (const match of text.matchAll(explicitPattern)) {
+			const requested = new Set<number>();
+			const pattern = /(?:\[\s*)?(?:image|screenshot|picture|photo)\s*#?\s*(\d{1,6})(?:\s*\])?/gi;
+			for (const match of text.matchAll(pattern)) {
 				const sequence = Number(match[1]);
-				if (!explicitSequences.includes(sequence)) explicitSequences.push(sequence);
+				if (sequence > 0) requested.add(sequence);
 			}
-
-			const resolved = explicitSequences
-				.map((sequence) => this.read(sequence))
-				.filter((image): image is StoredSessionImage => image !== undefined);
-			if (resolved.length === 0 && options.allowLatest !== false && this.referencesLatestImage(text)) {
-				const latest = this.readLatest();
-				if (latest) resolved.push(latest);
-			}
-			return resolved.map((image) => ({
-				type: "image",
-				data: Buffer.from(image.bytes).toString("base64"),
-				mimeType: image.mimeType,
-			}));
+			const latest = options.allowLatest !== false && this.referencesLatestImage(text);
+			if (!requested.size && !latest) return [];
+			return this.readUnclaimed(requested, latest).map(sessionImageContent);
 		} catch {
 			return [];
 		}
@@ -528,11 +496,9 @@ export class SessionImageStore {
 		entry: Pick<StoredImageEntry, "path" | "sequence" | "mimeType" | "digest">,
 	): StoredSessionImage | undefined {
 		try {
-			const stats = lstatSync(entry.path);
-			if (!stats.isFile() || stats.isSymbolicLink() || stats.size < 1 || stats.size > MAX_IMAGE_BYTES)
-				return undefined;
-			const bytes = readFileSync(entry.path);
-			const digest = createHash("sha256").update(bytes).digest("hex").slice(0, 12);
+			const bytes = readBoundedFileSync(entry.path, MAX_IMAGE_BYTES, "Session image");
+			if (!bytes.length) return undefined;
+			const digest = sha256Hex(bytes).slice(0, 12);
 			if (digest !== entry.digest) return undefined;
 			return {
 				sequence: entry.sequence,
@@ -541,8 +507,8 @@ export class SessionImageStore {
 				bytes: new Uint8Array(bytes),
 			};
 		} catch (error) {
-			if (isMissingFileError(error)) return undefined;
-			throw error;
+			if (error instanceof BoundedReadError || error instanceof FileSnapshotChangedError) return undefined;
+			return ignoreMissing(error);
 		}
 	}
 
@@ -573,44 +539,28 @@ export class SessionImageStore {
 				const claimMatch = CLAIM_FILE_PATTERN.exec(directoryEntry.name);
 				if (claimMatch) {
 					if (!readClaims) continue;
-					if (!CLAIM_ID_PATTERN.test(claimMatch[2]!)) throw new Error("Malformed image pin claim filename.");
+					if (!isImagePinClaimId(claimMatch[2])) throw new Error("Malformed image pin claim filename.");
 					const path = resolve(this.directory, directoryEntry.name);
 					const claim = this.readClaim(path, claimMatch[1]!);
 					if (claim) claims.set(path, claim);
 					continue;
 				}
-				if (directoryEntry.name.endsWith(PIN_SUFFIX)) {
-					const imageName = directoryEntry.name.slice(0, -PIN_SUFFIX.length);
-					if (!FILE_PATTERN.test(imageName)) continue;
-					const pinPath = resolve(this.directory, directoryEntry.name);
-					try {
-						const stats = lstatSync(pinPath);
-						if (stats.isFile() && !stats.isSymbolicLink())
-							pins.set(imageName, { path: pinPath, mtimeMs: stats.mtimeMs });
-					} catch (error) {
-						if (!isMissingFileError(error)) throw error;
-					}
-					continue;
-				}
-				const match = FILE_PATTERN.exec(directoryEntry.name);
+				const name = directoryEntry.name;
+				const pin = name.endsWith(PIN_SUFFIX);
+				const imageName = pin ? name.slice(0, -PIN_SUFFIX.length) : name;
+				const match = FILE_PATTERN.exec(imageName);
 				if (!match) continue;
-				const path = resolve(this.directory, directoryEntry.name);
-				try {
-					const stats = lstatSync(path);
-					if (!stats.isFile() || stats.isSymbolicLink()) continue;
+				const path = resolve(this.directory, name);
+				const stats = lstatSync(path, { throwIfNoEntry: false });
+				if (!stats?.isFile()) continue;
+				if (pin) pins.set(imageName, { path, mtimeMs: stats.mtimeMs });
+				else
 					entries.push({
-						path,
-						sessionKey: match[1]!,
-						sequence: Number(match[2]),
-						digest: match[3]!,
-						mimeType: mimeTypeForExtension(match[4]!),
+						...imageIdentity(path, match),
 						bytes: stats.size,
 						mtimeMs: stats.mtimeMs,
 						pinned: false,
 					});
-				} catch (error) {
-					if (!isMissingFileError(error)) throw error;
-				}
 			}
 		} finally {
 			handle.closeSync();

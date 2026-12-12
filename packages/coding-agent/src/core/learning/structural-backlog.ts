@@ -11,7 +11,7 @@ import { stateFile } from "../agent-paths.ts";
 import { isWorkerSession } from "../session-role.ts";
 import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { isNonNegativeSafeInteger, isPlainRecord, isStringArray } from "../util/value-guards.ts";
-import { proposalFromReflectionWrite } from "./learning-audit.ts";
+import { describeReflectionWrite } from "./learning-audit.ts";
 import { observationKey } from "./observation-store.ts";
 import { parseReflectionWrites, type ReflectionWrite } from "./reflection-engine.ts";
 
@@ -264,16 +264,14 @@ function quotesOf(write: ReflectionWrite): readonly string[] {
 
 /**
  * The lesson a learner's memory or skill write carries, under the same layer and summary the reflection controller
- * counts it by (`proposalFromReflectionWrite`). Undefined when the shared parser rejects the entry (applyWrites
+ * counts it by (`describeReflectionWrite`). Undefined when the shared parser rejects the entry (applyWrites
  * reports it) or when the kind needs the current memory to validate (`okf_organize`), which this path does not have.
  */
 export function lessonCandidateOfWrite(raw: unknown): LessonCandidate | undefined {
 	const [write] = parseReflectionWrites([raw], "");
 	if (!write) return undefined;
-	const proposal = proposalFromReflectionWrite(write, "lesson");
 	return {
-		layer: proposal.layer,
-		summary: proposal.summary,
+		...describeReflectionWrite(write),
 		evidenceIds: evidenceRefsOf(write),
 		quotes: quotesOf(write),
 	};

@@ -2,7 +2,7 @@
  * Prototype-safe property access, callable primitives, RegExp safety checks, and built-in method dispatch for CodeMode VM.
  */
 
-import { utf8ByteLength } from "./lexer.ts";
+import { isNonNullObject } from "../util/value-guards.ts";
 import { CodeModeLimitError, CodeModeRuntimeError, CodeModeSecurityError } from "./limits.ts";
 import {
 	BoundedText,
@@ -81,11 +81,19 @@ export function promiseValue(value: unknown): unknown {
 }
 
 export function isVMClosure(value: unknown): value is VMClosure {
-	return typeof value === "object" && value !== null && VM_CLOSURE_BRAND in value;
+	return isNonNullObject(value) && VM_CLOSURE_BRAND in value;
 }
 
 export function isVMHostFn(value: unknown): value is VMHostFn {
-	return typeof value === "object" && value !== null && VM_HOST_FN_BRAND in value;
+	return isNonNullObject(value) && VM_HOST_FN_BRAND in value;
+}
+
+export function isVMFunction(value: unknown) {
+	return isVMClosure(value) || isVMHostFn(value);
+}
+
+export function isCallable(value: unknown) {
+	return isVMFunction(value) || typeof value === "function";
 }
 
 export function assertAllowedPropertyKey(key: string): string {
@@ -449,7 +457,7 @@ function resolveStringMethod(str: string, method: string, args: readonly unknown
 		case "repeat": {
 			const count = scriptNumber(args[0] ?? 0, budget);
 			if (!Number.isFinite(count) || count < 0) throw new CodeModeRuntimeError("Invalid count value");
-			if (utf8ByteLength(str) * count > budget.maxStringBytes)
+			if (Buffer.byteLength(str) * count > budget.maxStringBytes)
 				throw new CodeModeLimitError("String size limit exceeded");
 			return budget.trackString(str.repeat(count));
 		}
@@ -466,10 +474,9 @@ function resolveStringMethod(str: string, method: string, args: readonly unknown
 		case "replace":
 		case "replaceAll": {
 			const replacer = args[1];
-			const invokeReplacer =
-				isVMClosure(replacer) || isVMHostFn(replacer) || typeof replacer === "function"
-					? (cbArgs: readonly unknown[]) => callCallableSync(replacer, undefined, cbArgs)
-					: undefined;
+			const invokeReplacer = isCallable(replacer)
+				? (cbArgs: readonly unknown[]) => callCallableSync(replacer, undefined, cbArgs)
+				: undefined;
 			return replaceSafeString(str, args[0], replacer, method === "replaceAll", budget, invokeReplacer);
 		}
 		case "toString":
@@ -565,9 +572,7 @@ export function invokeBuiltinMethod(
 			const fn = (target as Record<string, unknown>)[prop];
 			if (typeof fn === "function") {
 				const wrapped = args.map((a) =>
-					isVMClosure(a) || isVMHostFn(a)
-						? (...cbArgs: unknown[]) => promiseValue(callCallableSync(a, undefined, cbArgs))
-						: a,
+					isVMFunction(a) ? (...cbArgs: unknown[]) => promiseValue(callCallableSync(a, undefined, cbArgs)) : a,
 				);
 				return { handled: true, value: Reflect.apply(fn, target, wrapped) };
 			}
@@ -664,7 +669,7 @@ export function writeMemberProperty(target: unknown, key: string, value: unknown
 	if (typeof target !== "object") {
 		throw new TypeError(`Cannot create property '${key}' on primitive`);
 	}
-	if (isVMClosure(target) || isVMHostFn(target)) {
+	if (isVMFunction(target)) {
 		throw new CodeModeSecurityError("Cannot mutate properties on VM function objects");
 	}
 	if (target instanceof RegExp) {

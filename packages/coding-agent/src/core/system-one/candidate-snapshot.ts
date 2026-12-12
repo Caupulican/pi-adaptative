@@ -4,10 +4,21 @@
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { waitForChildProcessWithTermination } from "../../utils/child-process.ts";
+
+/** A linked worktree has a marker file. An ordinary checkout must have a HEAD. */
+export function findCandidateRepository(root: string): string | undefined {
+	while (true) {
+		const git = join(root, ".git");
+		if (existsSync(git) && (statSync(git).isFile() || existsSync(join(git, "HEAD")))) return root;
+		const parent = dirname(root);
+		if (parent === root) return undefined;
+		root = parent;
+	}
+}
 
 export interface UntrackedFileBytes {
 	readonly path: string;
@@ -38,6 +49,15 @@ function gitText(repoRoot: string, args: readonly string[]): string {
 		stdio: ["ignore", "pipe", "pipe"],
 		maxBuffer: GIT_TEXT_LIMIT,
 	}).trim();
+}
+
+/** A delivery outside a repository can still carry evidence without claiming a specific revision. */
+export function readGitHead(repoRoot: string): string | undefined {
+	try {
+		return gitText(repoRoot, ["rev-parse", "HEAD"]);
+	} catch {
+		return undefined;
+	}
 }
 
 async function gitBytesAsync(repoRoot: string, args: readonly string[]): Promise<Buffer> {

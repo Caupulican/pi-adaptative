@@ -1,6 +1,15 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { createWriteStream, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import {
+	createWriteStream,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { Readable, Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -9,6 +18,7 @@ import { sleep } from "../../utils/sleep.ts";
 import { extractZipFile } from "../../utils/zip-extractor.ts";
 import { createRollingOutputBuffer } from "../exec.ts";
 import { interfaceText } from "../language/interface-text.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 
 export interface RuntimeCommandResult {
 	ok: boolean;
@@ -109,8 +119,27 @@ export function runtimeCommandAvailable(command: string, probe: RuntimeCommandPr
 	return probe(command, ["--version"], { encoding: "utf8", timeout: 5_000 }).error == null;
 }
 
-export function runtimeSleep(ms: number): Promise<void> {
-	return sleep(ms);
+export function runtimeCommandErrorTail(value: string | undefined): string {
+	return value?.trim().split("\n").slice(-3).join("\n") || "unknown error";
+}
+
+export function venvExecutable(dir: string, platform: string, name: string): string {
+	return platform === "win32" ? join(dir, "Scripts", `${name}.exe`) : join(dir, "bin", name);
+}
+
+const INSTALL_MANIFEST = "install.json";
+
+export function readRuntimeManifest(dir: string): Record<string, unknown> | undefined {
+	try {
+		const value: unknown = JSON.parse(readFileSync(join(dir, INSTALL_MANIFEST), "utf8"));
+		return isRecordObject(value) ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function writeRuntimeManifest(dir: string, manifest: Record<string, string>): void {
+	writeFileSync(join(dir, INSTALL_MANIFEST), JSON.stringify(manifest, null, "\t"));
 }
 
 /** Terminal-state fields ride along so the owned handle can authorize its own tree kill. */
@@ -160,7 +189,7 @@ export function resolveRuntimeLifecycleDependencies(
 		overrides?.fetchFn ?? fetch,
 		overrides?.spawnFn ?? spawnManagedRuntime,
 		overrides?.existsFn ?? existsSync,
-		overrides?.sleepFn ?? runtimeSleep,
+		overrides?.sleepFn ?? sleep,
 	];
 }
 
@@ -232,7 +261,7 @@ export function waitForWritableClosed(stream: Writable & { closed?: boolean }): 
 export interface RuntimeDownloadWriteOptions {
 	transform?: Transform;
 	/** Validate the closed staged file before it becomes visible at the destination. */
-	validateStaged?: (stagedPath: string) => { ok: true } | { ok: false; error: string };
+	validateStaged: (bytes: number | undefined) => string | undefined;
 }
 
 /**
@@ -241,22 +270,24 @@ export interface RuntimeDownloadWriteOptions {
  * cannot interleave bytes in the final path.
  */
 export async function writeRuntimeDownload(
-	input: Readable,
+	body: ReadableStream<Uint8Array>,
 	destPath: string,
-	options: RuntimeDownloadWriteOptions = {},
-): Promise<{ ok: true } | { ok: false; error: string }> {
+	options: RuntimeDownloadWriteOptions,
+): Promise<{ ok: true; bytes: number | undefined } | { ok: false; error: string }> {
+	const input = body as unknown as Readable;
 	const stagedPath = `${destPath}.partial-${process.pid}-${randomUUID()}`;
 	const writeStream = createWriteStream(stagedPath);
 	try {
 		if (options.transform) await pipeline(input, options.transform, writeStream);
 		else await pipeline(input, writeStream);
-		const validation = options.validateStaged?.(stagedPath);
-		if (validation && !validation.ok) {
+		const bytes = tryFileSizeBytes(stagedPath);
+		const error = options.validateStaged(bytes);
+		if (error !== undefined) {
 			removePartialDownload(stagedPath);
-			return validation;
+			return { ok: false, error };
 		}
 		renameSync(stagedPath, destPath);
-		return { ok: true };
+		return { ok: true, bytes };
 	} catch (error) {
 		await waitForWritableClosed(writeStream);
 		removePartialDownload(stagedPath);
@@ -269,22 +300,16 @@ export function requireRuntimeStdin(proc: ChildProcess, label: string): Writable
 	return proc.stdin;
 }
 
-export interface ExtractZipArchiveOptions {
-	input: Readable;
-	destDir: string;
-	tempPrefix: string;
-	platform: () => string;
-	hasCommand: (command: string) => boolean;
-	timeoutMs: number;
-	killGraceMs: number;
-}
-
 /** Shared seekable-file extraction path for managed runtime zip archives. */
-export async function extractZipArchive(options: ExtractZipArchiveOptions): Promise<{ ok: boolean; error?: string }> {
-	const zipPath = join(options.destDir, "..", `${options.tempPrefix}-${process.pid}-${Date.now()}.zip`);
+export async function extractZipArchive(
+	input: NodeJS.ReadableStream,
+	destDir: string,
+	tempPrefix: string,
+): Promise<{ ok: boolean; error?: string }> {
+	const zipPath = join(destDir, "..", `${tempPrefix}-${process.pid}-${Date.now()}.zip`);
 	try {
-		await pipeline(options.input, createWriteStream(zipPath));
-		await extractZipFile(zipPath, options.destDir);
+		await pipeline(input, createWriteStream(zipPath));
+		await extractZipFile(zipPath, destDir);
 		return { ok: true };
 	} catch (error) {
 		return { ok: false, error: `extract-fail: ${error instanceof Error ? error.message : String(error)}` };

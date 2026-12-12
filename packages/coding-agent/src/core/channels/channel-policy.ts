@@ -6,7 +6,7 @@
 
 import { isAbsolute } from "node:path";
 import { type EdgeClass, isEdgeClass } from "../autonomy/edge-policy.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 
 /** The usage percent at which a subscription counts as out of allowance unless a setting says otherwise; the cost guard applies the same rule. */
 export const DEFAULT_OWNER_QUOTA_MAX_USED_PERCENT = 95;
@@ -148,7 +148,7 @@ function parsePolicy(name: string, value: unknown): ResolvedChannelPolicy {
 	const listed = value.allowedSenders ?? [];
 	// A numeric id (a Telegram user id) may be written unquoted; it is compared as the provider's string id.
 	const senders = Array.isArray(listed)
-		? listed.map((id: unknown) => (typeof id === "number" && Number.isSafeInteger(id) && id >= 0 ? String(id) : id))
+		? listed.map((id: unknown) => (isNonNegativeSafeInteger(id) ? String(id) : id))
 		: listed;
 	if (
 		!Array.isArray(senders) ||

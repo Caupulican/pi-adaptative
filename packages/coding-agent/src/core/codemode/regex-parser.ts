@@ -302,31 +302,21 @@ export function parseRegExp(pattern: string, flags: string): ParsedRegExp {
 					pos++;
 					return { kind: "group", captureIndex: null, child };
 				}
-				if (mod === "=" || mod === "!") {
+				if (mod === "<") pos++;
+				const marker = pattern[pos];
+				if (marker === "=" || marker === "!") {
+					const direction = mod === "<" ? "behind" : "ahead";
 					pos++;
 					const child = parseAlternation();
-					if (pattern[pos] !== ")") throw new CodeModeSyntaxError("Unterminated lookahead");
+					if (pattern[pos] !== ")") throw new CodeModeSyntaxError(`Unterminated look${direction}`);
 					pos++;
 					if (containsRepeat(child)) {
 						throw new CodeModeSecurityError("Quantified lookarounds are not supported in Code Mode RegExp");
 					}
 					hasLookaround = true;
-					return { kind: "lookaround", direction: "ahead", positive: mod === "=", child };
+					return { kind: "lookaround", direction, positive: marker === "=", child };
 				}
 				if (mod === "<") {
-					pos++;
-					const next = pattern[pos];
-					if (next === "=" || next === "!") {
-						pos++;
-						const child = parseAlternation();
-						if (pattern[pos] !== ")") throw new CodeModeSyntaxError("Unterminated lookbehind");
-						pos++;
-						if (containsRepeat(child)) {
-							throw new CodeModeSecurityError("Quantified lookarounds are not supported in Code Mode RegExp");
-						}
-						hasLookaround = true;
-						return { kind: "lookaround", direction: "behind", positive: next === "=", child };
-					}
 					const name = parseGroupName();
 					if (captureCount >= MAX_REGEX_GROUPS) {
 						throw new CodeModeLimitError("RegExp group limit exceeded");

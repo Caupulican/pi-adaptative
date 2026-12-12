@@ -3,7 +3,7 @@
  * (`continuous-chat-spend.ts` + `semantic-usage-journal.ts`).
  */
 
-import { defineModel, type ModelAction, replaceModelStep } from "../../kernel/machine-model.ts";
+import { defineModel, type ModelAction, replaceModelStep, withoutModelSteps } from "../../kernel/machine-model.ts";
 
 export type SpendCircuitPhase = "none" | "reserved" | "flight" | "unknown" | "held" | "settled";
 export type SpendAckPhase = "none" | "awaiting_confirm" | "started";
@@ -260,12 +260,7 @@ export const continuousChatSpendModel = defineModel<SpendModelState>({
 			replaceModelStep(spec, drainPendingCancelStep.name, {
 				apply: (s) => ({ ...s, pendingCancel: false, lostPendingCancel: true }),
 			}),
-		stallPendingAck: (spec) => ({
-			...spec,
-			actions: spec.actions.filter(
-				(step) => step.name !== ackConfirmStep.name && step.name !== manualRepairUnresolvedStep.name,
-			),
-		}),
+		stallPendingAck: (spec) => withoutModelSteps(spec, ackConfirmStep.name, manualRepairUnresolvedStep.name),
 	},
 	machine: {
 		states: (s) => `${s.circuit}:${s.pendingAck}:${s.pendingCancel ? "cancel" : "clean"}:${s.journal}`,

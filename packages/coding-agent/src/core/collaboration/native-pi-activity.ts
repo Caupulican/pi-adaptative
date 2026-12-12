@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import type { AgentSessionEventListener } from "../agent-session-contracts.ts";
 import type { ForegroundRecoveryController } from "../foreground-recovery-controller.ts";
 import { subscribeHumanInputActivity } from "../human-input-activity.ts";
 import type { HumanInputRequest } from "../human-input-request.ts";
-import { connectHerdrChannel, type HerdrEventChannel } from "./herdr-channel.ts";
+import { connectHerdrChannel, type HerdrEventChannel, isHerdrSocketPath } from "./herdr-channel.ts";
 import { herdrTarget } from "./herdr-codec.ts";
 import { herdrPaneOwnership } from "./herdr-pane-ownership.ts";
 import { NATIVE_PI_SOURCE_PREFIX } from "./native-pi-protocol.ts";
@@ -15,11 +14,11 @@ import { createNativePiQuestionReporter, type NativePiQuestionReporter } from ".
 export interface NativePiActivityPort {
 	foreground: Pick<
 		ForegroundRecoveryController,
-		"isBusy" | "waitForIdle" | "subscribeActivity" | "getCurrentSubmissionEpoch" | "turnOrigin"
+		"isBusy" | "waitForIdle" | "getCurrentSubmissionEpoch" | "turnOrigin"
 	>;
 	/** Delegates to the session settlement owner, including scheduled goal/research continuations. */
 	isSettled(): boolean;
-	subscribePendingContinuation(listener: () => void): () => void;
+	subscribeActivity(listener: () => void): () => void;
 }
 export interface NativePiActivityHost extends NativePiActivityPort {
 	sessionManager: Pick<SessionManager, "getSessionId" | "getSessionFile">;
@@ -46,8 +45,7 @@ export async function attachNativePiActivity(
 	const questionReporter = options.questionReporter ?? createNativePiQuestionReporter(env, options.onError);
 	const paneId = herdrTarget(env.HERDR_PANE_ID ?? "");
 	const socketPath = env.HERDR_SOCKET_PATH;
-	if (!socketPath || socketPath.includes("\0") || (!isAbsolute(socketPath) && !socketPath.startsWith("\\\\.\\pipe\\")))
-		throw new Error("Native Pi requires its injected Herdr socket.");
+	if (!isHerdrSocketPath(socketPath)) throw new Error("Native Pi requires its injected Herdr socket.");
 	const lifetime = new AbortController();
 	const connectTimeout = setTimeout(() => lifetime.abort(), 5000);
 	let channel: HerdrEventChannel;
@@ -132,8 +130,7 @@ export async function attachNativePiActivity(
 		queued++;
 		tail = tail
 			.then(async () => {
-				if (failed || (state === "idle" && (host.foreground.isBusy || !host.isSettled() || questions.size > 0)))
-					return;
+				if (failed || (state === "idle" && (!host.isSettled() || questions.size > 0))) return;
 				if (state === "blocked" || questionMetadata || (state === "idle" && !readyMetadata)) {
 					// Initial idle follows runtime activation, after the TUI has bound input. Herdr
 					// filters these labels by applies_to_source; a guessed screen idle has no proof.
@@ -188,33 +185,16 @@ export async function attachNativePiActivity(
 			return;
 		}
 		selectedQuestionId = undefined;
-		if (host.foreground.isBusy || !host.isSettled()) publish("working");
-		const epoch = host.foreground.getCurrentSubmissionEpoch();
+		if (!host.isSettled()) publish("working");
 		void host.foreground
 			.waitForIdle()
 			.then(() => {
-				if (
-					disposed ||
-					failed ||
-					generation !== revision ||
-					questions.size > 0 ||
-					host.foreground.isBusy ||
-					!host.isSettled()
-				)
-					return;
-				// An acquire/release pair between scheduling and resolution invalidates this observation,
-				// including when both final epoch reads are undefined.
-				if (
-					host.foreground.getCurrentSubmissionEpoch() !== undefined &&
-					host.foreground.getCurrentSubmissionEpoch() !== epoch
-				)
-					return;
+				if (disposed || failed || generation !== revision || questions.size > 0 || !host.isSettled()) return;
 				publish("idle");
 			})
 			.catch(fail);
 	};
-	const offForeground = host.foreground.subscribeActivity(refresh);
-	const offContinuation = host.subscribePendingContinuation(refresh);
+	const offActivity = host.subscribeActivity(refresh);
 	const offQuestions = subscribeHumanInputActivity(host.sessionManager, (activity) => {
 		if (activity.phase === "waiting") {
 			questions.set(activity.request.requestId, activity.request);
@@ -226,16 +206,9 @@ export async function attachNativePiActivity(
 	});
 	const offEvents = host.subscribe((event) => {
 		if (
-			[
-				"agent_start",
-				"agent_end",
-				"queue_update",
-				"compaction_start",
-				"compaction_end",
-				"auto_retry_end",
-				"background_tools",
-				"delegate_workers",
-			].includes(event.type)
+			["agent_start", "agent_end", "queue_update", "compaction_start", "compaction_end", "auto_retry_end"].includes(
+				event.type,
+			)
 		)
 			refresh();
 	});
@@ -256,8 +229,7 @@ export async function attachNativePiActivity(
 			if (disposed) return;
 			disposed = true;
 			generation++;
-			offForeground();
-			offContinuation();
+			offActivity();
 			offQuestions();
 			offEvents();
 			offConnection();

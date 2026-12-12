@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import nodePath from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { SessionEntry } from "../../kernel/node.ts";
 import { MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS } from "../../kernel/tool-failure-memory.ts";
+import { pathContains } from "../../kernel/utils/paths.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { argvExecutions, type ShellExecutions, shellExecutions } from "../model-router/read-only-shell-policy.ts";
 import { matchToolkitScript, type ToolkitScript } from "../toolkit/script-registry.ts";
@@ -125,6 +126,14 @@ function lower(token: string | undefined): string {
 	return (token ?? "").toLowerCase();
 }
 
+/** Owner rules recognize script launchers and both path separators on every host. */
+export function commandBasename(token: string): string {
+	return nodePath.win32
+		.basename(token)
+		.replace(/\.(?:exe|cmd|bat|ps1)$/i, "")
+		.toLowerCase();
+}
+
 function commandTool(token: string | undefined): string {
 	const raw = lower(token);
 	const base = nodePath.basename(raw).replace(/\.exe$/i, "");
@@ -160,12 +169,6 @@ function resolveTarget(target: string, cwd: string): { resolved: string; api: no
 	const expanded = expandPath(target);
 	if (WINDOWS_ABSOLUTE_RE.test(expanded)) return { resolved: nodePath.win32.resolve(expanded), api: nodePath.win32 };
 	return { resolved: nodePath.resolve(cwd, expanded), api: nodePath };
-}
-
-/** True when `child` is `parent` or a path inside it. */
-function pathContains(parent: string, child: string, api: nodePath.PlatformPath): boolean {
-	const relative = api.relative(parent, child);
-	return relative === "" || (!relative.startsWith(`..${api.sep}`) && relative !== ".." && !api.isAbsolute(relative));
 }
 
 /**
@@ -936,7 +939,7 @@ export function deriveToolkitScriptScopeKey(input: ToolkitScriptScopeInput): str
 	const scriptName = input.scriptName.trim();
 	const normalizedArgv = [...input.argv];
 	const payload = JSON.stringify([resolvedCwd, resolvedPath, runner, scriptName, normalizedArgv]);
-	const digest = createHash("sha256").update(payload).digest("hex");
+	const digest = sha256Hex(payload);
 	return `toolkit:${scriptName}:${digest}`;
 }
 
@@ -1140,15 +1143,24 @@ export function collectEdgeGrants(
 
 export const EDGE_CONFIRMATION_REQUIRED = "edge_confirmation_required";
 
+/** A held operation as the model reads it: the action, its class and the reason it was held. */
+export function describedOperation(operation: EdgeOperation): string {
+	return `${operation.operation} (${operation.class}: ${operation.reason})`;
+}
+
 /** One line of at most `bound` characters: the action is shortened, never the head or the tail. */
 export function boundedActionLine(head: string, action: string, tail: string, bound: number): string {
 	const room = Math.max(16, bound - head.length - tail.length);
 	return `${head}${action.length <= room ? action : `${action.slice(0, room - 1)}…`}${tail}`;
 }
 
+export function operationClasses(operations: readonly Pick<EdgeOperation, "class">[]): EdgeClass[] {
+	return [...new Set(operations.map((operation) => operation.class))];
+}
+
 /** The classes of `operations` a grant can cover (a write into the session store never is). */
 export function grantableEdgeClasses(operations: readonly EdgeOperation[]): EdgeClass[] {
-	return [...new Set(operations.filter((operation) => !operation.ungrantable).map((operation) => operation.class))];
+	return operationClasses(operations.filter((operation) => !operation.ungrantable));
 }
 
 /** How the owner lets a run carrying a third party's words do `operations`: their own turn, or a standing grant. */
@@ -1163,8 +1175,8 @@ export function thirdPartyReleaseLine(operations: readonly EdgeOperation[]): str
  * record's bounded diagnostic (`MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS`); the release goes in the correction, its next action.
  */
 export function thirdPartyEdgeRefusal(operations: readonly EdgeOperation[]): { reason: string; correction: string } {
-	const actions = operations.map((operation) => `${operation.operation} (${operation.class}: ${operation.reason})`);
-	const classes = [...new Set(operations.map((operation) => operation.class))];
+	const actions = operations.map(describedOperation);
+	const classes = operationClasses(operations);
 	harnessLog.debug("edge", "a third party's run was refused an edge operation", () => ({
 		classes,
 		count: operations.length,

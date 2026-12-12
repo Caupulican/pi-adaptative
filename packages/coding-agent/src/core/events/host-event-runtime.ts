@@ -22,8 +22,8 @@ import {
 	type HostEventTranscriptReceipt,
 	type HostEventWorkerScope,
 	hostEventDigest,
-	hostEventHash,
 	hostEventInteger,
+	hostEventMessageId,
 	hostEventSealedFrontier,
 	hostEventSourceReplaces,
 	hostEventString,
@@ -41,7 +41,7 @@ import {
 	assertHostEventExecution,
 	hostEventCanPrune,
 	hostEventDeliveryEligible,
-	hostEventObservationIsHistory,
+	hostEventHoldsSnapshot,
 	hostEventRetentionPressure,
 	hostEventSealDigest,
 	hostEventTaskDisposition,
@@ -51,6 +51,15 @@ import type { AcceptedHostEvent, HostEventDelivery } from "./host-event-state.ts
 export interface HostEventRuntimeTransaction {
 	readonly snapshot: TaskRuntimeProjection;
 	commit(input: AppendOrchestrationEventInput): void;
+}
+
+function commitHostEvent(
+	tx: HostEventRuntimeTransaction,
+	type: Extract<AppendOrchestrationEventInput["type"], `host_${string}`>,
+	aggregateId: string,
+	payload: Record<string, unknown>,
+): void {
+	tx.commit({ type, aggregateId, actor: "runtime", payload: toJsonObject(payload) });
 }
 
 export interface HostEventRuntimePort {
@@ -149,27 +158,30 @@ export class HostEventRuntime {
 		return order;
 	}
 
-	private sourceReady(sourceId: string, state: TaskRuntimeProjection): boolean {
+	private readySourceDigest(sourceId: string, state: TaskRuntimeProjection): string | undefined {
 		const owner = this.sourceOwners.get(sourceId);
 		const source = state.eventSources[sourceId];
 		const digest = this.readySources.get(sourceId);
-		return Boolean(
-			owner?.active &&
-				this.lifetimes.has(owner.lifetime) &&
-				source &&
-				digest &&
-				digest === hostEventSealDigest(source),
-		);
+		return owner?.active &&
+			this.lifetimes.has(owner.lifetime) &&
+			source &&
+			digest &&
+			digest === hostEventSealDigest(source)
+			? digest
+			: undefined;
 	}
 
 	isSourceReady(sourceId: string): boolean {
-		return this.sourceReady(sourceId, this.port.read());
+		return this.readySourceDigest(sourceId, this.port.read()) !== undefined;
 	}
 
-	private assertDeliveryReady(state: TaskRuntimeProjection, delivery: HostEventDelivery): void {
+	private assertDeliveryReady(state: TaskRuntimeProjection, delivery: HostEventDelivery): string | undefined {
+		if (delivery.purpose === "handback") return undefined;
 		const event = state.hostEvents[delivery.eventId];
-		if (delivery.purpose !== "handback" && (!event || !this.sourceReady(event.envelope.sourceId, state)))
+		const digest = event && this.readySourceDigest(event.envelope.sourceId, state);
+		if (!digest)
 			throw new HostEventError("source_catching_up", "Host source has not reconciled in this live session.");
+		return digest;
 	}
 
 	private notifyReadiness(): void {
@@ -218,7 +230,7 @@ export class HostEventRuntime {
 			delivery &&
 				hostEventDeliveryEligible(state, delivery) &&
 				(delivery.purpose === "handback" ||
-					this.sourceReady(state.hostEvents[delivery.eventId].envelope.sourceId, state)),
+					this.readySourceDigest(state.hostEvents[delivery.eventId].envelope.sourceId, state)),
 		);
 	}
 	/** The event's source was replaced: none of its deliveries can become current again. */
@@ -247,34 +259,37 @@ export class HostEventRuntime {
 				const owner = this.sourceOwners.get(ended);
 				if (owner) owner.active = false;
 				this.invalidateSource(ended);
-				tx.commit({
-					type: "host_source.ended",
-					aggregateId: ended,
-					actor: "runtime",
-					payload: toJsonObject({
-						end: { sourceId: ended, sourceEpoch: prior.registration.sourceEpoch, reason: "journal_replaced" },
-					}),
+				commitHostEvent(tx, "host_source.ended", ended, {
+					end: { sourceId: ended, sourceEpoch: prior.registration.sourceEpoch, reason: "journal_replaced" },
 				});
 			}
 			if (isDeepStrictEqual(tx.snapshot.eventSources[registration.sourceId]?.registration, registration)) return;
-			tx.commit({
-				type: "host_source.registered",
-				aggregateId: registration.sourceId,
-				actor: "runtime",
-				payload: toJsonObject({ registration }),
-			});
+			commitHostEvent(tx, "host_source.registered", registration.sourceId, { registration });
 		});
 		const order = this.assertSourceClaim(registration.sourceId, lifetime);
 		this.sourceOwners.set(registration.sourceId, { lifetime, order, active: true });
 	}
 
 	beginCatchUp(value: HostEventCatchUp, lifetime: HostEventSourceLifetime): void {
-		const catchUp = parseHostEventCatchUp(value);
-		this.assertSourceOwner(catchUp.sourceId, lifetime);
-		this.invalidateSource(catchUp.sourceId);
+		this.advanceReplay(parseHostEventCatchUp(value), lifetime);
+	}
+
+	resumeGap(value: HostEventReplayGap, lifetime: HostEventSourceLifetime): void {
+		this.advanceReplay(parseHostEventReplayGap(value), lifetime);
+	}
+
+	private advanceReplay(catchUp: HostEventCatchUp | HostEventReplayGap, lifetime: HostEventSourceLifetime): void {
+		const { sourceId } = catchUp;
+		this.assertSourceOwner(sourceId, lifetime);
+		this.invalidateSource(sourceId);
 		this.port.transact((tx) => {
-			this.assertSourceOwner(catchUp.sourceId, lifetime);
-			const source = tx.snapshot.eventSources[catchUp.sourceId];
+			this.assertSourceOwner(sourceId, lifetime);
+			const source = tx.snapshot.eventSources[sourceId];
+			if (Object.hasOwn(catchUp, "afterSequence")) {
+				if (!isDeepStrictEqual(source?.lastReplayGap, catchUp))
+					commitHostEvent(tx, "host_source.replay_gap", sourceId, { gap: catchUp });
+				return;
+			}
 			if (
 				source?.catchUpGeneration === catchUp.generation &&
 				source.registration.sourceEpoch === catchUp.sourceEpoch &&
@@ -282,12 +297,7 @@ export class HostEventRuntime {
 			)
 				return;
 			this.pruneWithin(tx);
-			tx.commit({
-				type: "host_source.catchup_started",
-				aggregateId: catchUp.sourceId,
-				actor: "runtime",
-				payload: toJsonObject({ catchUp }),
-			});
+			commitHostEvent(tx, "host_source.catchup_started", sourceId, { catchUp });
 		});
 	}
 
@@ -309,11 +319,10 @@ export class HostEventRuntime {
 				throw new HostEventError("outside_replay_horizon", "Host event is outside the retained replay horizon.");
 			assertWorkerReceiptAdmission(context.origin);
 			this.pruneWithin(tx);
-			tx.commit({
-				type: "host_event.accepted",
-				aggregateId: envelope.event.eventId,
-				actor: "runtime",
-				payload: toJsonObject({ envelope, consumerId: context.consumerId, origin: context.origin }),
+			commitHostEvent(tx, "host_event.accepted", envelope.event.eventId, {
+				envelope,
+				consumerId: context.consumerId,
+				origin: context.origin,
 			});
 			return tx.snapshot.hostEvents[envelope.event.eventId].receipt;
 		});
@@ -330,28 +339,16 @@ export class HostEventRuntime {
 			if (isDeepStrictEqual(source?.seal, hostEventSealedFrontier(seal))) {
 				// The first seal accepted each snapshot; a replay finds it retained or released as history.
 				for (const snapshot of seal.snapshots ?? []) {
-					const observation = seal.observations.find((entry) => entry.eventId === snapshot.event.eventId);
-					if (
-						!isDeepStrictEqual(tx.snapshot.hostEvents[snapshot.event.eventId]?.envelope, snapshot) &&
-						!(
-							observation?.sourceSequence === snapshot.sourceSequence &&
-							hostEventObservationIsHistory(tx.snapshot, source, observation)
-						)
-					)
+					if (!hostEventHoldsSnapshot(tx.snapshot, source, seal, snapshot))
 						throw new HostEventError("identity_conflict", "Replayed snapshot differs from canonical custody.");
 				}
 				return;
 			}
 			assertWorkerReceiptAdmission(context.origin);
-			tx.commit({
-				type: "host_source.sealed",
-				aggregateId: seal.sourceId,
-				actor: "runtime",
-				payload: toJsonObject({
-					seal,
-					consumerId: context.consumerId,
-					origin: context.origin,
-				}),
+			commitHostEvent(tx, "host_source.sealed", seal.sourceId, {
+				seal,
+				consumerId: context.consumerId,
+				origin: context.origin,
 			});
 		});
 		this.assertSourceOwner(seal.sourceId, context.lifetime);
@@ -364,33 +361,12 @@ export class HostEventRuntime {
 		}
 	}
 
-	resumeGap(value: HostEventReplayGap, lifetime: HostEventSourceLifetime): void {
-		const gap = parseHostEventReplayGap(value);
-		this.assertSourceOwner(gap.sourceId, lifetime);
-		this.invalidateSource(gap.sourceId);
-		this.port.transact((tx) => {
-			this.assertSourceOwner(gap.sourceId, lifetime);
-			if (isDeepStrictEqual(tx.snapshot.eventSources[gap.sourceId]?.lastReplayGap, gap)) return;
-			tx.commit({
-				type: "host_source.replay_gap",
-				aggregateId: gap.sourceId,
-				actor: "runtime",
-				payload: toJsonObject({ gap }),
-			});
-		});
-	}
-
 	retireThrough(value: HostEventReplayHorizon, lifetime: HostEventSourceLifetime): void {
 		const horizon = parseHostEventReplayHorizon(value);
 		this.assertSourceOwner(horizon.sourceId, lifetime);
 		this.port.transact((tx) => {
 			if (tx.snapshot.eventSources[horizon.sourceId]?.retiredThrough === horizon.throughSequence) return;
-			tx.commit({
-				type: "host_source.retired",
-				aggregateId: horizon.sourceId,
-				actor: "runtime",
-				payload: toJsonObject({ horizon }),
-			});
+			commitHostEvent(tx, "host_source.retired", horizon.sourceId, { horizon });
 		});
 	}
 
@@ -423,10 +399,10 @@ export class HostEventRuntime {
 		return this.port.transact((tx) => {
 			const delivery = tx.snapshot.eventDeliveries[deliveryId];
 			if (delivery?.target.kind !== "task") throw new HostEventError("invalid", "Host event has no task target.");
-			this.assertDeliveryReady(tx.snapshot, delivery);
+			const readyDigest = this.assertDeliveryReady(tx.snapshot, delivery);
 			const event = tx.snapshot.hostEvents[delivery.eventId];
 			const source = tx.snapshot.eventSources[event.envelope.sourceId];
-			const sourceSealDigest = hostEventSealDigest(source);
+			const sourceSealDigest = readyDigest ?? hostEventSealDigest(source);
 			if (!sourceSealDigest)
 				throw new HostEventError("source_catching_up", "Host source has not sealed its current observations.");
 			if (
@@ -450,16 +426,11 @@ export class HostEventRuntime {
 				sourceGeneration: source.catchUpGeneration,
 				scopeVersion: source.registration.scopeVersion,
 				sourceSealDigest,
-				messageId: `host-event-${hostEventHash("pi-host-event-message-v1", [deliveryId, generation])}`,
+				messageId: hostEventMessageId(deliveryId, generation),
 				contentDigest,
 				execution,
 			});
-			tx.commit({
-				type: "host_event.delivery_bound",
-				aggregateId: deliveryId,
-				actor: "runtime",
-				payload: toJsonObject({ binding }),
-			});
+			commitHostEvent(tx, "host_event.delivery_bound", deliveryId, { binding });
 			return binding;
 		});
 	}
@@ -496,12 +467,7 @@ export class HostEventRuntime {
 						if (phase !== "enqueue")
 							throw new HostEventError("invalid", "Mailbox receipt is only valid at enqueue.");
 						if (tx.snapshot.eventDeliveries[binding.deliveryId].mailboxAccepted) return;
-						tx.commit({
-							type: "host_event.mailbox_accepted",
-							aggregateId: binding.deliveryId,
-							actor: "runtime",
-							payload: toJsonObject({ binding }),
-						});
+						commitHostEvent(tx, "host_event.mailbox_accepted", binding.deliveryId, { binding });
 					},
 					consume: (value) => {
 						ensureActive();
@@ -513,23 +479,13 @@ export class HostEventRuntime {
 								throw new HostEventError("identity_conflict", "Host event consumption changed.");
 							return;
 						}
-						tx.commit({
-							type: "host_event.consumed",
-							aggregateId: binding.deliveryId,
-							actor: "runtime",
-							payload: toJsonObject({ binding, receipt }),
-						});
+						commitHostEvent(tx, "host_event.consumed", binding.deliveryId, { binding, receipt });
 					},
 					acknowledgeMailboxSettlement: () => {
 						ensureActive();
 						if (phase === "enqueue") throw new HostEventError("invalid", "Cannot settle while enqueueing.");
 						if (tx.snapshot.eventDeliveries[binding.deliveryId].mailboxSettled) return;
-						tx.commit({
-							type: "host_event.mailbox_settled",
-							aggregateId: binding.deliveryId,
-							actor: "runtime",
-							payload: toJsonObject({ binding }),
-						});
+						commitHostEvent(tx, "host_event.mailbox_settled", binding.deliveryId, { binding });
 					},
 					retireUnconsumedBinding: () => {
 						ensureActive();
@@ -539,12 +495,7 @@ export class HostEventRuntime {
 								"Binding retirement requires physical transcript reconciliation.",
 							);
 						if (tx.snapshot.eventDeliveries[binding.deliveryId].bindingRetired) return;
-						tx.commit({
-							type: "host_event.binding_retired",
-							aggregateId: binding.deliveryId,
-							actor: "runtime",
-							payload: toJsonObject({ binding }),
-						});
+						commitHostEvent(tx, "host_event.binding_retired", binding.deliveryId, { binding });
 					},
 				});
 			} finally {
@@ -580,11 +531,10 @@ export class HostEventRuntime {
 								throw new HostEventError("identity_conflict", "Root event receipt changed.");
 							return;
 						}
-						tx.commit({
-							type: "host_event.root_consumed",
-							aggregateId: deliveryId,
-							actor: "runtime",
-							payload: toJsonObject({ deliveryId, parentReceiptId, historical: phase === "reconcile" }),
+						commitHostEvent(tx, "host_event.root_consumed", deliveryId, {
+							deliveryId,
+							parentReceiptId,
+							historical: phase === "reconcile",
 						});
 					},
 				});
@@ -603,12 +553,7 @@ export class HostEventRuntime {
 		this.port.transact((tx) => {
 			const prior = tx.snapshot.eventDeliveries[deliveryId];
 			if (prior?.status === "settled" && prior.reason === reason) return;
-			tx.commit({
-				type: "host_event.settled",
-				aggregateId: deliveryId,
-				actor: "runtime",
-				payload: toJsonObject({ deliveryId, reason }),
-			});
+			commitHostEvent(tx, "host_event.settled", deliveryId, { deliveryId, reason });
 		});
 	}
 
@@ -625,28 +570,22 @@ export class HostEventRuntime {
 		const settled = Object.values(tx.snapshot.hostEvents).sort(
 			(left, right) => left.acceptedOrdinal - right.acceptedOrdinal,
 		);
-		let pressure = false;
-		let eventIds = settled
-			.filter((event) => hostEventCanPrune(tx.snapshot, event, now))
-			.slice(0, 64)
-			.map((event) => event.envelope.event.eventId);
-		if (eventIds.length === 0 && hostEventRetentionPressure(tx.snapshot)) {
-			pressure = true;
-			eventIds = settled
-				.filter((event) => hostEventCanPrune(tx.snapshot, event, now, true))
+		const candidates = (pressure: boolean) =>
+			settled
+				.filter((event) => hostEventCanPrune(tx.snapshot, event, now, pressure))
 				.slice(0, 64)
 				.map((event) => event.envelope.event.eventId);
-		}
+		let eventIds = candidates(false);
+		const pressure = eventIds.length === 0 && hostEventRetentionPressure(tx.snapshot);
+		if (pressure) eventIds = candidates(true);
 		// An ended source with no event left is removed by the same record.
 		const emptyEnded = Object.values(tx.snapshot.eventSources).some(
 			(source) => source.ended && !settled.some((event) => event.envelope.sourceId === source.registration.sourceId),
 		);
 		if (eventIds.length || emptyEnded)
-			tx.commit({
-				type: "host_event.pruned",
-				aggregateId: "host-events",
-				actor: "runtime",
-				payload: toJsonObject({ eventIds, ...(pressure && eventIds.length ? { pressure: true } : {}) }),
+			commitHostEvent(tx, "host_event.pruned", "host-events", {
+				eventIds,
+				...(pressure && eventIds.length ? { pressure: true } : {}),
 			});
 		return eventIds.length;
 	}

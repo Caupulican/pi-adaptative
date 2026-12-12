@@ -7,15 +7,17 @@
  * confirmation prompts.
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import nodePath from "node:path";
 import type { BeforeToolCallResult } from "../../kernel/index.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { normalizeSlashes } from "../../kernel/utils/paths.ts";
 import type { OwnerRulePolicy } from "../project-rules/durable-owner-rules.ts";
 import { collectMutatedPaths } from "../tool-gate-controller.ts";
 import { expandPath } from "../tools/path-utils.ts";
 import {
+	commandBasename,
 	type EdgeGrantView,
 	type EdgeOperation,
 	extractToolShellArgvs,
@@ -24,6 +26,7 @@ import {
 	type ProtectedWritePaths,
 } from "./edge-policy.ts";
 import { thirdPartyProtectedWritePaths } from "./lane-private-paths.ts";
+import { findRepositoryGitDirectory, readCommonGitDir } from "./path-scope.ts";
 import { createLocalTestExecutionChecker } from "./test-execution-guard.ts";
 
 export type RepoTier = "personal" | "shared" | "client";
@@ -61,10 +64,6 @@ interface CachedManifest {
 }
 
 let cachedManifest: CachedManifest | undefined;
-
-function normalizeSlashes(value: string): string {
-	return value.replaceAll("\\", "/");
-}
 
 function expandRepoPatternPath(pattern: string): string {
 	const trimmed = pattern.trim();
@@ -159,29 +158,6 @@ export function loadRepoTiersManifest(agentDir: string): RepoTiersManifest | und
 	}
 }
 
-function findGitDirectory(startDir: string): string | undefined {
-	let current = nodePath.resolve(startDir);
-	while (true) {
-		const candidate = nodePath.join(current, ".git");
-		try {
-			const stat = statSync(candidate);
-			if (stat.isDirectory()) return candidate;
-			if (stat.isFile()) {
-				const content = readFileSync(candidate, "utf8");
-				const match = /^gitdir:\s*(.+)$/im.exec(content);
-				if (match?.[1]) {
-					return nodePath.resolve(current, match[1].trim());
-				}
-			}
-		} catch {
-			// Walk parent directories.
-		}
-		const parent = nodePath.dirname(current);
-		if (parent === current) return undefined;
-		current = parent;
-	}
-}
-
 function parseRemoteUrlsFromGitConfig(configText: string): string[] {
 	const urls: string[] = [];
 	let inRemote = false;
@@ -201,22 +177,19 @@ function parseRemoteUrlsFromGitConfig(configText: string): string[] {
 
 /** Read git remote URLs via pure filesystem walk (supports standard repos and git worktrees). */
 export function readGitRemoteUrls(cwd: string): string[] {
-	const gitDir = findGitDirectory(cwd);
+	const gitDir = findRepositoryGitDirectory(cwd, "readable")?.gitDir;
 	if (!gitDir) return [];
-	const candidates = [nodePath.join(gitDir, "config")];
-	const commonDirFile = nodePath.join(gitDir, "commondir");
-	if (existsSync(commonDirFile)) {
-		try {
-			const rel = readFileSync(commonDirFile, "utf8").trim();
-			if (rel) candidates.push(nodePath.resolve(gitDir, rel, "config"));
-		} catch {
-			// Ignore unreadable commondir.
-		}
+	const candidates = [gitDir];
+	try {
+		const common = readCommonGitDir(gitDir);
+		if (common && common !== gitDir) candidates.push(common);
+	} catch {
+		// The worktree's own config remains readable independently.
 	}
 	const urls = new Set<string>();
-	for (const configPath of candidates) {
+	for (const dir of candidates) {
 		try {
-			for (const url of parseRemoteUrlsFromGitConfig(readFileSync(configPath, "utf8"))) {
+			for (const url of parseRemoteUrlsFromGitConfig(readFileSync(nodePath.join(dir, "config"), "utf8"))) {
 				urls.add(url);
 			}
 		} catch {
@@ -322,13 +295,6 @@ const GIT_TAG_READ_ONLY_FLAGS = new Set([
 ]);
 const DELETE_TOOLS = new Set(["rm", "unlink", "shred", "remove-item", "ri", "del", "erase", "rd", "rmdir"]);
 
-function commandBase(token: string): string {
-	return nodePath.win32
-		.basename(token)
-		.replace(/\.(?:exe|cmd|bat|ps1)$/i, "")
-		.toLowerCase();
-}
-
 function positionalArgs(argv: readonly string[]): string[] {
 	return argv.filter((token) => !token.startsWith("-"));
 }
@@ -390,7 +356,7 @@ function classifyShellArgv(
 	repoTier: RepoTier,
 ): EdgeOperation[] {
 	if (argv.length === 0) return [];
-	const tool = commandBase(argv[0]!);
+	const tool = commandBasename(argv[0]!);
 	const joined = argv.join(" ");
 	const rest = argv.slice(1);
 	const ops: EdgeOperation[] = [];
@@ -501,11 +467,11 @@ function classifyShellArgv(
 		for (const target of positionalArgs(rest)) {
 			if (target.startsWith("/tmp/") || target === "/tmp") continue;
 			const resolved = nodePath.resolve(cwd, expandPath(target));
-			if (nodePath.basename(resolved) === ".git" || !findGitDirectory(resolved)) {
+			if (nodePath.basename(resolved) === ".git" || !findRepositoryGitDirectory(resolved, "readable")) {
 				if (
 					!resolved.startsWith(nodePath.resolve(scopeCwd)) ||
 					nodePath.basename(resolved) === ".git" ||
-					!findGitDirectory(scopeCwd)
+					!findRepositoryGitDirectory(scopeCwd, "readable")
 				) {
 					ops.push({
 						class: "destructive.fs",

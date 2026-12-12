@@ -4,6 +4,7 @@
  */
 import { sanitizeTerminalLine } from "@caupulican/pi-tui";
 import type { PersistentBotView } from "../../../core/delegation/persistent-bot-team-store.ts";
+import { goalProgressMark } from "../../../core/goals/goal-progress.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { type ThemeColor, theme } from "../../../presentation/theme-model.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
@@ -20,6 +21,13 @@ export { REMOTE_MARK } from "../../../core/remote/remote-jobs.ts";
 /** A bot's live watch count as the operator bar draws its own: its label word, then the count ("watching 2"). */
 export function botWatchCount(count: number): string {
 	return `${interfaceText().frame.operator.watching.toLowerCase()} ${count}`;
+}
+
+export function botActivityMarks(bot: PersistentBotView): string {
+	const scheduled = (bot.routineCount ?? 0) > 0 ? ` · ⏱${bot.routineCount}` : "";
+	const watching = (bot.watchCount ?? 0) > 0 ? ` · ${botWatchCount(bot.watchCount ?? 0)}` : "";
+	const goal = bot.goal ? ` · ${goalProgressMark(bot.goal)}` : "";
+	return scheduled + watching + goal;
 }
 
 export interface BotStateMark {

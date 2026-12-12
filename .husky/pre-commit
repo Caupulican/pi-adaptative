@@ -2,4 +2,4 @@
 
 # Staged-scoped non-test gates only (guards, staged formatting, contract doctrine, browser-impact
 # reporting and one project type check). Tests are run separately under the owner's three-journey limit.
-node scripts/precommit-staged.mjs
+node --conditions=pi-source scripts/precommit-staged.mjs

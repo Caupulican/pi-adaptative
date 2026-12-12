@@ -648,6 +648,7 @@ const CURL_EFFECT_LETTERS = "oODcKTdFXn";
 const CURL_VALUE_LETTERS = "AbcCDdEeFHhKmoPQrTtuUwXxYyz";
 const CURL_EFFECT_LONG_OPTION_RE =
 	/^--(?:output|output-dir|create-dirs|remote-name[a-z-]*|dump-header|cookie-jar|trace|trace-ascii|stderr|libcurl|etag-save|hsts|alt-svc|config|upload-file|data[a-z-]*|form[a-z-]*|json|request|post[a-z0-9-]*|netrc[a-z-]*)(?:=|$)/u;
+const CURL_FILE_VALUE_RE = /^@|%output\{/u;
 const FIND_EFFECT_PREDICATE_RE = /^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/u;
 const JOURNALCTL_EFFECT_OPTION_RE =
 	/^--(?:vacuum-[a-z]+|rotate|flush|sync|relinquish-var|smart-relinquish-var|setup-keys|update-catalog|cursor-file)(?:=|$)/u;
@@ -666,8 +667,7 @@ function curlEffect(rest: readonly string[]): string | undefined {
 				: [arg, undefined];
 			if (option === "--write-out" || option === "--header") {
 				const value = attached ?? rest[++index] ?? "";
-				if (value.startsWith("@") || value.includes("%output{"))
-					return `curl ${option} ${value} reads or writes a file`;
+				if (CURL_FILE_VALUE_RE.test(value)) return `curl ${option} ${value} reads or writes a file`;
 			}
 			continue;
 		}
@@ -678,7 +678,7 @@ function curlEffect(rest: readonly string[]): string | undefined {
 				return `curl -${letter} writes a file, reads a configuration or sends data`;
 			if (!CURL_VALUE_LETTERS.includes(letter)) continue;
 			const value = arg.slice(letterIndex + 1) || rest[++index] || "";
-			if ((letter === "w" || letter === "H") && (value.startsWith("@") || value.includes("%output{")))
+			if ((letter === "w" || letter === "H") && CURL_FILE_VALUE_RE.test(value))
 				return `curl -${letter} ${value} reads or writes a file`;
 			break;
 		}

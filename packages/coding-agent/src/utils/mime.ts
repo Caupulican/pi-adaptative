@@ -1,5 +1,19 @@
 import { open } from "node:fs/promises";
 
+/** Clipboard preference order and the corresponding on-disk extensions. */
+export const IMAGE_FORMATS = { png: "image/png", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif" } as const;
+export const IMAGE_MIME_TYPES = Object.values(IMAGE_FORMATS);
+const extensions = Object.keys(IMAGE_FORMATS) as (keyof typeof IMAGE_FORMATS)[];
+
+export function baseMimeType(value: string): string {
+	return value.split(";", 1)[0]!.trim().toLowerCase();
+}
+
+export function imageExtension(mimeType: string): keyof typeof IMAGE_FORMATS | undefined {
+	const base = baseMimeType(mimeType);
+	return extensions.find((extension) => IMAGE_FORMATS[extension] === base);
+}
+
 export const IMAGE_TYPE_SNIFF_BYTES = 4100;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 

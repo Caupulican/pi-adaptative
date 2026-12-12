@@ -5,10 +5,10 @@
  * process left owed when it ended by reading this journal alone (`BotRelease.recoverOwed`), so an empty or missing journal
  * costs one directory read, and only a bot with an entry is read.
  */
-import { readdirSync, readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { botHomeName, botOwedReleasesDir } from "../agent-paths.ts";
-import { writeFileAtomicSync } from "../util/atomic-file.ts";
+import { readDirectoryNamesIfPresentSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 
 /** The journal entry of bot `agentId`, named as its home is (`botHomeName`) and holding the exact id. */
 function entryFile(agentDir: string, agentId: string): string {
@@ -28,13 +28,7 @@ export function clearOwedRelease(agentDir: string, agentId: string): void {
 /** The bots whose release the journal holds owed, by exact id; a journal never written holds none. A failed read throws. */
 export function owedReleases(agentDir: string): string[] {
 	const dir = botOwedReleasesDir(agentDir);
-	let names: string[];
-	try {
-		names = readdirSync(dir);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		throw error;
-	}
+	const names = readDirectoryNamesIfPresentSync(dir);
 	// An entry's name has no dot (`botHomeName`); a write's temporary file left by a crash has one and is no entry.
 	return names.filter((name) => !name.includes(".")).map((name) => readFileSync(join(dir, name), "utf8"));
 }

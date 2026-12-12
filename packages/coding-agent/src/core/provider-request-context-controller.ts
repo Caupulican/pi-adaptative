@@ -1,14 +1,13 @@
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { countHistoryWork, inheritHistoryWork } from "@caupulican/pi-ai/history-work";
 import type { AgentContextPlan, AgentContextWire } from "../kernel/index.ts";
 import { HOST_TRANSIENT_CLEARED_DETAILS } from "../kernel/index.ts";
-import { createCustomMessage } from "../kernel/messages.ts";
 import { PrefixFirstMatchByFirstItem } from "../kernel/prefix-fold.ts";
 import { isContextPlanDispatchCurrent } from "../kernel/provider-request-planner.ts";
 import { transientRecordDigest } from "../kernel/transient-record-decision.ts";
 import { recordedTransientKinds, transientRecordMessageOf } from "../kernel/transient-records.ts";
 import type { AgentMessage } from "../kernel/types.ts";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
 import {
 	TASK_AUTOMATION_CONTEXT_CLEARED,
 	TASK_AUTOMATION_CONTEXT_CUSTOM_TYPE,
@@ -18,7 +17,6 @@ import type { EdgeGrantView } from "./autonomy/edge-policy.ts";
 import {
 	type AuthorityContextRecord,
 	buildAuthorityContextRecord,
-	type PathAliasLegendRecord,
 	renderAuthorityContext,
 	renderPathAliasLegend,
 } from "./comms/host-injection-records.ts";
@@ -27,6 +25,7 @@ import type { ContextAuditReport } from "./context/context-audit.ts";
 import type { ContextProjection } from "./context/context-projection.ts";
 import type { EnforcePromptPolicyResult, PromptEnforcementContext } from "./context/context-prompt-enforcement.ts";
 import type { PromptPolicyShadowReport } from "./context/context-prompt-policy.ts";
+import { providerTransient } from "./context/host-transient.ts";
 import type { MemoryPromptPlan } from "./context/memory-prompt-plan.ts";
 import type { MemoryRetrievalReport } from "./context/memory-retrieval.ts";
 import type { PathAliasSyncResult } from "./context/path-alias-session.ts";
@@ -132,32 +131,6 @@ export interface ProviderRequestContextControllerDeps {
 export { PATH_ALIAS_LEGEND_CUSTOM_TYPE };
 
 /**
- * Carry the path-alias legend as the last transient message rather than in the system prompt.
- *
- * The legend names every alias the model can currently hit, so it necessarily changes as new
- * aliases mint. In the system prompt that change is maximally expensive: the system prompt is the
- * FIRST thing on the wire (`input[0]` for the Responses transports the xAI subscription path uses),
- * so a single new alias on turn 40 makes the whole conversation a cache miss and re-prefills every
- * token of it. Appended at the tail instead, the same change costs only the few hundred tokens
- * after it. The legend is a lookup table, not an instruction, so the tail is also where it reads
- * most naturally — right next to the ids it explains.
- */
-/**
- * Deterministic stand-in for a build timestamp: this message is rebuilt from scratch on every
- * provider request (see {@link appendPathAliasLegend}'s doc comment), and its content is stable
- * whenever the alias table hasn't grown. A `Date.now()` read there made an otherwise
- * byte-identical message differ on every single request, defeating the provider's prefix cache for
- * the whole conversation behind it. The legend is a transient (see `provider-request-planner.ts`'s
- * `transientMessages` handling) that never enters durable history, so this value carries no
- * scheduling meaning of its own — it only has to be a valid, content-derived instant so identical
- * content always serializes to identical bytes.
- */
-function deterministicTransientTimestamp(content: string): string {
-	const digest = createHash("sha256").update(content).digest();
-	return new Date(digest.readUIntBE(0, 6)).toISOString();
-}
-
-/**
  * Durable record kind prefix of one active skill: `active_skill_context:<name>`, one kind per skill name. The name is the
  * skill's identity and its kind never changes for a loaded skill, so a change re-sends only that skill's record.
  */
@@ -197,21 +170,15 @@ const skillSectionMessages = new WeakMap<SkillPromptSection, Extract<AgentMessag
 function skillSectionMessage(entry: SkillPromptSection, customType: string, kind: string): AgentMessage {
 	const cached = skillSectionMessages.get(entry);
 	if (cached?.customType === customType) return cached;
-	const message = createCustomMessage(
-		customType,
-		entry.section,
-		false,
-		{
-			record: {
-				v: ACTIVE_SKILL_RECORD_VERSION,
-				k: kind,
-				name: entry.name,
-				...(entry.discovery ? { sourceId: entry.discovery.sourceId, order: entry.discovery.order } : {}),
-			},
-			digest: entry.discovery?.digest ?? transientRecordDigest(entry.section),
+	const message = providerTransient(customType, entry.section, {
+		record: {
+			v: ACTIVE_SKILL_RECORD_VERSION,
+			k: kind,
+			name: entry.name,
+			...(entry.discovery ? { sourceId: entry.discovery.sourceId, order: entry.discovery.order } : {}),
 		},
-		deterministicTransientTimestamp(entry.section),
-	);
+		digest: entry.discovery?.digest ?? transientRecordDigest(entry.section),
+	});
 	skillSectionMessages.set(entry, message);
 	return message;
 }
@@ -231,15 +198,7 @@ function skillSectionRecords(
 		if (active.has(name)) continue;
 		const cleared = clearedText(name);
 		if (!clearedRecordNeeded(recorded, type, cleared)) continue;
-		messages.push(
-			createCustomMessage(
-				type,
-				cleared,
-				false,
-				HOST_TRANSIENT_CLEARED_DETAILS,
-				deterministicTransientTimestamp(cleared),
-			),
-		);
+		messages.push(providerTransient(type, cleared, HOST_TRANSIENT_CLEARED_DETAILS));
 	}
 	return messages;
 }
@@ -259,35 +218,23 @@ function skillTransientMessages(
 
 	if (clearedRecordNeeded(recorded, ACTIVE_SKILL_CONTEXT_CUSTOM_TYPE, ACTIVE_SKILL_LEGACY_CLEARED_TEXT)) {
 		messages.push(
-			createCustomMessage(
+			providerTransient(
 				ACTIVE_SKILL_CONTEXT_CUSTOM_TYPE,
 				ACTIVE_SKILL_LEGACY_CLEARED_TEXT,
-				false,
 				HOST_TRANSIENT_CLEARED_DETAILS,
-				deterministicTransientTimestamp(ACTIVE_SKILL_LEGACY_CLEARED_TEXT),
 			),
 		);
 	}
 	if (exclusionReminder !== undefined) {
-		messages.push(
-			createCustomMessage(
-				ACTIVE_SKILL_EXCLUSIONS_CUSTOM_TYPE,
-				exclusionReminder,
-				false,
-				undefined,
-				deterministicTransientTimestamp(exclusionReminder),
-			),
-		);
+		messages.push(providerTransient(ACTIVE_SKILL_EXCLUSIONS_CUSTOM_TYPE, exclusionReminder));
 	} else if (
 		clearedRecordNeeded(recorded, ACTIVE_SKILL_EXCLUSIONS_CUSTOM_TYPE, ACTIVE_SKILL_EXCLUSIONS_CLEARED_TEXT)
 	) {
 		messages.push(
-			createCustomMessage(
+			providerTransient(
 				ACTIVE_SKILL_EXCLUSIONS_CUSTOM_TYPE,
 				ACTIVE_SKILL_EXCLUSIONS_CLEARED_TEXT,
-				false,
 				HOST_TRANSIENT_CLEARED_DETAILS,
-				deterministicTransientTimestamp(ACTIVE_SKILL_EXCLUSIONS_CLEARED_TEXT),
 			),
 		);
 	}
@@ -296,44 +243,6 @@ function skillTransientMessages(
 
 /** Durable record kind carrying the session authority and active edge grants projection. */
 export const AUTHORITY_CONTEXT_CUSTOM_TYPE = "authority_context";
-
-function appendAuthorityContext(
-	transientMessages: AgentMessage[],
-	record: AuthorityContextRecord | undefined,
-): AgentMessage[] {
-	if (record === undefined) return transientMessages;
-	const context = renderAuthorityContext(record);
-	return [
-		...transientMessages,
-		createCustomMessage(
-			AUTHORITY_CONTEXT_CUSTOM_TYPE,
-			context,
-			false,
-			{ record },
-			deterministicTransientTimestamp(context),
-		),
-	];
-}
-
-function appendPathAliasLegend(
-	transientMessages: AgentMessage[],
-	record: PathAliasLegendRecord | undefined,
-): AgentMessage[] {
-	if (!record) return transientMessages;
-	const legend = renderPathAliasLegend(record);
-	return [
-		...transientMessages,
-		createCustomMessage(
-			PATH_ALIAS_LEGEND_CUSTOM_TYPE,
-			legend,
-			false,
-			// A legend record is a cumulative delta: every earlier record of the kind stays current,
-			// so the planner must not stamp it as superseding and the GC must not pack the earlier ones.
-			{ cumulative: true, record },
-			deterministicTransientTimestamp(legend),
-		),
-	];
-}
 
 /**
  * A conversation summary, by role. This is the one fact the authority decision reads that is not a record kind, so the record
@@ -560,56 +469,36 @@ export class ProviderRequestContextController {
 		const selfCompactionText =
 			selfCompaction?.content ??
 			(selfCompaction && recorded.has(SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE) ? selfCompaction.cleared : undefined);
-		const providerTransients = [
-			...extensionPlan.transientMessages,
-			...(reflectionCuePlan ? [reflectionCuePlan.message] : []),
-			...(selfCompaction && selfCompactionText
-				? [
-						createCustomMessage(
-							SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE,
-							selfCompactionText,
-							false,
-							selfCompaction.content === undefined ? HOST_TRANSIENT_CLEARED_DETAILS : undefined,
-							deterministicTransientTimestamp(selfCompactionText),
-						),
-					]
-				: []),
-			...(directoryContent
-				? [
-						createCustomMessage(
-							TASK_DIRECTORY_CONTEXT_CUSTOM_TYPE,
-							directoryContent,
-							false,
-							directoryPlan?.content !== undefined && directoryPlan.record
-								? { record: directoryPlan.record }
-								: undefined,
-							deterministicTransientTimestamp(directoryContent),
-						),
-					]
-				: []),
-			...(automationContent
-				? [
-						createCustomMessage(
-							TASK_AUTOMATION_CONTEXT_CUSTOM_TYPE,
-							automationContent,
-							false,
-							undefined,
-							deterministicTransientTimestamp(automationContent),
-						),
-					]
-				: []),
-			...(returnBriefContent
-				? [
-						createCustomMessage(
-							OWNER_RETURN_BRIEF_CUSTOM_TYPE,
-							returnBriefContent,
-							false,
-							rawReturnBrief === undefined ? HOST_TRANSIENT_CLEARED_DETAILS : undefined,
-							deterministicTransientTimestamp(returnBriefContent),
-						),
-					]
-				: []),
-		];
+		const providerTransients = [...extensionPlan.transientMessages];
+		if (reflectionCuePlan) providerTransients.push(reflectionCuePlan.message);
+		if (selfCompaction && selfCompactionText)
+			providerTransients.push(
+				providerTransient(
+					SELF_COMPACTION_GUIDANCE_CUSTOM_TYPE,
+					selfCompactionText,
+					selfCompaction.content === undefined ? HOST_TRANSIENT_CLEARED_DETAILS : undefined,
+				),
+			);
+		if (directoryContent)
+			providerTransients.push(
+				providerTransient(
+					TASK_DIRECTORY_CONTEXT_CUSTOM_TYPE,
+					directoryContent,
+					directoryPlan?.content !== undefined && directoryPlan.record
+						? { record: directoryPlan.record }
+						: undefined,
+				),
+			);
+		if (automationContent)
+			providerTransients.push(providerTransient(TASK_AUTOMATION_CONTEXT_CUSTOM_TYPE, automationContent));
+		if (returnBriefContent)
+			providerTransients.push(
+				providerTransient(
+					OWNER_RETURN_BRIEF_CUSTOM_TYPE,
+					returnBriefContent,
+					rawReturnBrief === undefined ? HOST_TRANSIENT_CLEARED_DETAILS : undefined,
+				),
+			);
 		const durableMessages = stripHistoricalGoalContinuationPayloads(
 			extensionPlan.messages,
 			this.deps.getGoalState?.(),
@@ -689,7 +578,7 @@ export class ProviderRequestContextController {
 			if (lastUserIndex >= 0 && lastUserIndex > lastAssistantIndex) {
 				const userMessage = messages[lastUserIndex]!;
 				const text = collectWireTexts(userMessage).join("\n").trim();
-				const digest = createHash("sha256").update(text).digest("hex").slice(0, 16);
+				const digest = sha256Hex(text).slice(0, 16);
 				const turnKey = `${lastUserIndex}:${String((userMessage as { timestamp?: unknown }).timestamp ?? "")}:${digest}`;
 				if (text && turnKey !== this.lastDiscoveredUserTurnKey) {
 					this.lastDiscoveredUserTurnKey = turnKey;
@@ -740,8 +629,15 @@ export class ProviderRequestContextController {
 				(messages !== extensionPlan.messages && historySummaryScans.find(messages) >= 0),
 		);
 
-		const withAuthority = appendAuthorityContext(beforeSkill.slice(compactableMessages.length), authorityContext);
-		const beforeLegend = [...withAuthority, ...headerRecords, ...skillRecords];
+		const transientMessages = beforeSkill.slice(compactableMessages.length);
+		if (authorityContext)
+			transientMessages.push(
+				providerTransient(AUTHORITY_CONTEXT_CUSTOM_TYPE, renderAuthorityContext(authorityContext), {
+					record: authorityContext,
+				}),
+			);
+		for (const message of headerRecords) transientMessages.push(message);
+		for (const message of skillRecords) transientMessages.push(message);
 		// A carried frame's legend is made on the turn's first request, while its wire carries none yet; later requests read the
 		// one the head carries. `carry` marks a projection that places the records of a carried head ahead of its frame.
 		const frameLegend =
@@ -751,10 +647,17 @@ export class ProviderRequestContextController {
 		// The legend names every alias the model can see on this request's wire: the planned messages, the transients
 		// before it, and what the kernel and a host projection carry around them. Committed lines are never retracted.
 		const legend = pathAliasPlan.legendFor?.(
-			[...(wire.messages ?? []), ...beforeLegend, ...(frameLegend === undefined ? [] : [frameLegend])],
+			[...(wire.messages ?? []), ...transientMessages, ...(frameLegend === undefined ? [] : [frameLegend])],
 			wire.texts ?? [],
 		);
-		const transientMessages = appendPathAliasLegend(beforeLegend, legend);
+		// Keep cumulative aliases at the tail so minting one never invalidates the cached prompt prefix.
+		if (legend)
+			transientMessages.push(
+				providerTransient(PATH_ALIAS_LEGEND_CUSTOM_TYPE, renderPathAliasLegend(legend), {
+					cumulative: true,
+					record: legend,
+				}),
+			);
 		const carriedRecords = wire.carry === true ? this.carriedHeadRecords(transientMessages, frameLegend) : undefined;
 		const contextProjection = this.deps.previewContextProjection?.(
 			appendPlanningMessages(compactableMessages, transientMessages),

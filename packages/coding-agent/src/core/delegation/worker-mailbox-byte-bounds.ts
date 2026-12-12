@@ -48,6 +48,10 @@ export function workerMailboxStorageCharge(
 }
 
 export const MAX_MAILBOX_TRANSITION_TIMESTAMP = "9999-12-31T23:59:59.999Z";
+const MAX_TASK_REFERENCE_IDS = Array.from(
+	{ length: MAX_ORCHESTRATION_COLLECTION_LENGTH },
+	(_, index) => `${index}${"\0".repeat(MAX_MAILBOX_IDENTITY_CHARS - 1)}`,
+);
 const MAX_ENCODED_MANDATORY_MESSAGE_BYTES =
 	Buffer.byteLength(
 		JSON.stringify({
@@ -74,18 +78,9 @@ const MAX_ENCODED_MANDATORY_MESSAGE_BYTES =
 						executor: "worker:escalated",
 					},
 					goalId: `g${"\0".repeat(MAX_MAILBOX_IDENTITY_CHARS - 1)}`,
-					requirementIds: Array.from(
-						{ length: MAX_ORCHESTRATION_COLLECTION_LENGTH },
-						(_, index) => `${index}${"\0".repeat(MAX_MAILBOX_IDENTITY_CHARS - 1)}`,
-					),
-					acceptanceCriterionIds: Array.from(
-						{ length: MAX_ORCHESTRATION_COLLECTION_LENGTH },
-						(_, index) => `${index}${"\0".repeat(MAX_MAILBOX_IDENTITY_CHARS - 1)}`,
-					),
-					resourcePointerIds: Array.from(
-						{ length: MAX_ORCHESTRATION_COLLECTION_LENGTH },
-						(_, index) => `${index}${"\0".repeat(MAX_MAILBOX_IDENTITY_CHARS - 1)}`,
-					),
+					requirementIds: MAX_TASK_REFERENCE_IDS,
+					acceptanceCriterionIds: MAX_TASK_REFERENCE_IDS,
+					resourcePointerIds: MAX_TASK_REFERENCE_IDS,
 				},
 			},
 			receiptOrigin: {

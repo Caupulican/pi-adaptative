@@ -1,8 +1,7 @@
 /** The knowledge view a delegated lane receives, one projection per surface. Reads the store; never stores. */
 import type { MemoryPromptBudget } from "../context/memory-prompt-budget.ts";
 import type { KnowledgeGrantReference } from "./knowledge-grant.ts";
-import type { KnowledgeProjection, KnowledgeProjectionReader } from "./knowledge-projection.ts";
-import type { KnowledgeScope } from "./knowledge-record.ts";
+import { type KnowledgeProjection, type KnowledgeReadContext, memoryInPrompt } from "./knowledge-projection.ts";
 
 /**
  * The lane surface a view is built for. A worker's prompt view adds the owner's taste to the selected records;
@@ -16,28 +15,19 @@ export type LaneKnowledgeSurface = "worker_prompt" | "managed_handoff" | "memory
  */
 export type LaneKnowledgeSelection = readonly KnowledgeGrantReference[] | undefined;
 
-/** One lifecycle and scope fence over the owner's knowledge, captured by the caller for the request. */
-export interface LaneKnowledgeContext {
-	readonly reader: KnowledgeProjectionReader | undefined;
-	readonly scope: KnowledgeScope;
-	readonly settings: { readonly enabled: boolean; readonly includeInPrompt: boolean };
-	isCurrent(): boolean;
-}
-
 /**
  * An absent or disabled reader projects nothing: every selected record counts as omitted. A lane that reads no
  * owner facts now gets no view on any surface.
  */
 export function projectLaneKnowledge(
-	context: LaneKnowledgeContext,
+	context: KnowledgeReadContext,
 	selection: LaneKnowledgeSelection,
 	budget: MemoryPromptBudget,
 	surface: LaneKnowledgeSurface,
 ): KnowledgeProjection {
 	const { reader, scope, settings } = context;
 	const references = selection ?? [];
-	const enabled =
-		selection !== undefined && settings.enabled && (surface === "memory_read" || settings.includeInPrompt);
+	const enabled = selection !== undefined && (surface === "memory_read" ? settings.enabled : memoryInPrompt(settings));
 	const projection = !enabled
 		? undefined
 		: surface === "worker_prompt"

@@ -4,8 +4,9 @@
  * instructs reviewers to flag similar bugs together in one round.
  */
 
-import { defaultModelFamilyResolver } from "../expert-routing/independence.ts";
+import { defaultModelFamilyResolver, sameReviewModel } from "../expert-routing/independence.ts";
 import type { PeerReviewReceipt, PeerReviewScope } from "../expert-routing/peer-review-journal.ts";
+import { formatModelRef } from "../models/model-identity.ts";
 
 /** Maximum consecutive failed review rounds before the lead must reconsider its approach. */
 export const MAX_FAILED_REVIEW_ROUNDS = 3;
@@ -78,15 +79,8 @@ function normalizeFiles(files: readonly string[] | undefined): string[] {
 	return [...new Set(files.map((item) => item.trim()).filter((item) => item.length > 0))].sort();
 }
 
-function modelRefOf(candidate: Pick<ReviewLoopModelCandidate, "provider" | "id">): string {
-	return `${candidate.provider}/${candidate.id}`;
-}
-
-function sameModel(
-	a: Pick<ReviewLoopModelCandidate, "provider" | "id">,
-	b: Pick<ReviewLoopModelCandidate, "provider" | "id">,
-): boolean {
-	return a.provider === b.provider && a.id === b.id;
+export function isolatedReviewerWarning(ref: string): string {
+	return `No second distinct model is available; falling back to an isolated subagent on ${ref}.`;
 }
 
 /**
@@ -99,15 +93,15 @@ export function selectReviewerSubagentModel(
 	configuredPeerRef?: string,
 	excludedModels?: ReadonlyArray<{ readonly provider: string; readonly id: string }>,
 ): ReviewLoopModelChoice {
-	const excluded = excludedModels?.length ? excludedModels : [lead];
-	const isExcluded = (candidate: Pick<ReviewLoopModelCandidate, "provider" | "id">): boolean =>
-		sameModel(candidate, lead) || excluded.some((item) => sameModel(candidate, item));
+	const excluded = excludedModels?.includes(lead) ? excludedModels : [lead, ...(excludedModels ?? [])];
+	const isExcluded = (candidate: ReviewLoopModelCandidate) =>
+		excluded.some((item) => sameReviewModel(candidate.id, item.id));
 	const available = candidates.filter((candidate) => candidate.available !== false);
 	const normalizedPeer = configuredPeerRef?.trim();
 	if (normalizedPeer) {
-		const configured = available.find((candidate) => modelRefOf(candidate) === normalizedPeer);
+		const configured = available.find((candidate) => formatModelRef(candidate) === normalizedPeer);
 		if (configured && !isExcluded(configured)) {
-			return { mode: "distinct_subagent", modelRef: modelRefOf(configured), selection: "configured_peer" };
+			return { mode: "distinct_subagent", modelRef: formatModelRef(configured), selection: "configured_peer" };
 		}
 	}
 
@@ -129,29 +123,29 @@ export function selectReviewerSubagentModel(
 		if (crossProviderDistinctFamily) {
 			return {
 				mode: "distinct_subagent",
-				modelRef: modelRefOf(crossProviderDistinctFamily),
+				modelRef: formatModelRef(crossProviderDistinctFamily),
 				selection: "distinct_family",
 			};
 		}
 		const distinctFamily = distinctModels.find(hasDistinctFamily);
 		if (distinctFamily) {
-			return { mode: "distinct_subagent", modelRef: modelRefOf(distinctFamily), selection: "distinct_family" };
+			return { mode: "distinct_subagent", modelRef: formatModelRef(distinctFamily), selection: "distinct_family" };
 		}
 	}
 
 	const distinctModel =
 		distinctModels.find((candidate) => !excludedProviders.has(candidate.provider)) ?? distinctModels[0];
 	if (distinctModel) {
-		return { mode: "distinct_subagent", modelRef: modelRefOf(distinctModel), selection: "distinct_model" };
+		return { mode: "distinct_subagent", modelRef: formatModelRef(distinctModel), selection: "distinct_model" };
 	}
 
 	const leadAvailable = available.find((candidate) => isExcluded(candidate));
 	if (leadAvailable) {
-		const ref = modelRefOf(leadAvailable);
+		const ref = formatModelRef(leadAvailable);
 		return {
 			mode: "isolated_same_model",
 			modelRef: ref,
-			warning: `No second distinct model is available; falling back to an isolated subagent on ${ref}.`,
+			warning: isolatedReviewerWarning(ref),
 		};
 	}
 
@@ -196,7 +190,7 @@ export function renderReviewLoopDirectives(
 	const failedRounds = Math.max(0, context.failedRounds);
 	const lines = [
 		`Review loop (round ${round}, consecutive failed rounds: ${failedRounds}):`,
-		"- Flag similar bugs together: when you find a defect pattern, inspect the reviewed scope for sibling instances of the same bug class and group them in one round rather than surfacing them one round at a time.",
+		"- Flag similar bugs together. Check siblings in scope. For interacting actions, show the failing order, broken invariant and a passing control from supplied evidence or name the missing proof.",
 	];
 
 	if (round > 1) {

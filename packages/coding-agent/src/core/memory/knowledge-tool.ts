@@ -1,8 +1,10 @@
 /** On-demand libraries of accepted knowledge. Scope comes from the host, never from model arguments. */
+
 import { Type } from "typebox";
 import type { AgentToolErrorKind } from "../../kernel/types.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { OwnerEvidenceCursor, OwnerEvidencePage } from "../learning/owner-evidence-ledger.ts";
+import { SHA256_HEX } from "../util/value-guards.ts";
 import { memoryFailure } from "./history-tool.ts";
 import { type KnowledgeAdmissionPort, knowledgeChangeSchema } from "./knowledge-admission.ts";
 import {
@@ -44,11 +46,11 @@ const parameters = Type.Object(
 		kind: Type.Optional(Type.Enum(KNOWLEDGE_KINDS)),
 		id: Type.Optional(
 			Type.String({
-				pattern: "^[a-f0-9]{64}$",
+				pattern: SHA256_HEX.source,
 				description: "Exact identity returned by search or current knowledge.",
 			}),
 		),
-		after: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$", description: "Search page cursor." })),
+		after: Type.Optional(Type.String({ pattern: SHA256_HEX.source, description: "Search page cursor." })),
 		beforeRevision: Type.Optional(Type.Integer({ minimum: 1 })),
 		citationOffset: Type.Optional(Type.Integer({ minimum: 0, maximum: 15 })),
 	},

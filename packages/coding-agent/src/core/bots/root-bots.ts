@@ -26,6 +26,7 @@ import {
 	workerAgentMessageId,
 } from "../delegation/worker-agent-control.ts";
 import { WorkerMailLedger } from "../delegation/worker-mail-ledger.ts";
+import { isPendingMessage } from "../delegation/worker-mailbox-obligations.ts";
 import { captureWorkerReceiptOrigin } from "../delegation/worker-receipt-origin.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { interfaceText } from "../language/interface-text.ts";
@@ -192,7 +193,7 @@ export class RootBots {
 				agentId: worker,
 			}).getMessage(messageId);
 			this.unreadMailboxes.delete(worker);
-			return message !== undefined && message.deliveredAt === undefined && message.failedAt === undefined;
+			return message !== undefined && isPendingMessage(message);
 		} catch (error) {
 			const cause = errorText(error);
 			if (this.unreadMailboxes.get(worker) !== cause) {

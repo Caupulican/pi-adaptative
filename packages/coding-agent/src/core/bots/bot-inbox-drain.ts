@@ -147,12 +147,12 @@ export class BotInboxDrain {
 	private async passesOf(agentId: string, pass: { again: boolean }): Promise<void> {
 		do {
 			pass.again = false;
-			if (!(await this.pass(agentId))) return;
+			if (!(await this.pass(agentId, pass))) return;
 		} while (pass.again && !this.stopped);
 	}
 
 	/** One read of the inbox, every message given in order; false when the bot's session is no longer loaded here. */
-	private async pass(agentId: string): Promise<boolean> {
+	private async pass(agentId: string, pass: { again: boolean }): Promise<boolean> {
 		const agentDir = this.ports.agentDir();
 		const words = interfaceText().botTeam;
 		if (botInboxStopWaiting(agentDir, agentId) && !this.ports.takeStops(agentId)) return false;
@@ -174,8 +174,7 @@ export class BotInboxDrain {
 		for (const item of items) {
 			if (this.stopped) return false;
 			if (stopIntervened() || !existsSync(item.file)) {
-				const active = this.passes.get(agentId);
-				if (active) active.again = true;
+				pass.again = true;
 				break;
 			}
 			let given: BotInboxGiven;
@@ -184,8 +183,7 @@ export class BotInboxDrain {
 			} catch (error) {
 				const intervened = stopIntervened();
 				if (intervened) {
-					const active = this.passes.get(agentId);
-					if (active) active.again = true;
+					pass.again = true;
 					if (!existsSync(item.file) || botInboxStopWaiting(agentDir, agentId)) break;
 				}
 				const reason = errorText(error);
@@ -200,8 +198,7 @@ export class BotInboxDrain {
 			if (given === "gone") return false;
 			if (given === "keep") {
 				if (stopIntervened()) {
-					const active = this.passes.get(agentId);
-					if (active) active.again = true;
+					pass.again = true;
 					break;
 				}
 				continue;
@@ -210,7 +207,7 @@ export class BotInboxDrain {
 			else takeBotInboxMessage(item);
 			this.ports.changed(agentId);
 			if (item.message.phone?.action === "stop" || stopIntervened()) {
-				this.passes.get(agentId)!.again = true;
+				pass.again = true;
 				break; // The stop may have removed or superseded waiting records from this snapshot.
 			}
 		}

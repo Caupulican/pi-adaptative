@@ -10,7 +10,9 @@
 import { createHash, type Hash } from "node:crypto";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { collectSessionBranch } from "../../kernel/session/session-tree.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { hasSecretLikeText } from "../security/secret-text.ts";
+import { isNonNullObject } from "../util/value-guards.ts";
 import {
 	formatTranscriptLineageDigest,
 	formatTranscriptSourceHandle,
@@ -28,9 +30,7 @@ import {
 	type TranscriptUncapturedReason,
 	transcriptCaptureIdentity,
 	transcriptCaptureInputs,
-	transcriptDigest,
 	transcriptLineageTerm,
-	utf8ByteLength,
 } from "./transcript-memory-contracts.ts";
 
 /** One captured source part: its bounded metadata plus the exact captured text. */
@@ -86,10 +86,6 @@ function startsWith(ids: readonly string[], prefix: readonly string[]): boolean 
 
 const NOT_A_DIGEST = "0".repeat(16);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object";
-}
-
 function bump(counts: Record<string, number>, reason: string, amount = 1): void {
 	counts[reason] = (counts[reason] ?? 0) + amount;
 }
@@ -114,7 +110,7 @@ function collectText(content: unknown, uncaptured: Record<string, number>): stri
 	if (!Array.isArray(content)) return undefined;
 	const texts: string[] = [];
 	for (const block of content as unknown[]) {
-		if (!isRecord(block)) continue;
+		if (!isNonNullObject(block)) continue;
 		if (block.type === "text" && typeof block.text === "string") texts.push(block.text);
 		else if (block.type === "image") bump(uncaptured, "binary_or_image");
 	}
@@ -123,7 +119,7 @@ function collectText(content: unknown, uncaptured: Record<string, number>): stri
 
 /** Units of a message entry, or undefined when the message role is not conversation content. */
 function messageUnits(message: unknown, uncaptured: Record<string, number>): CaptureUnit[] | undefined {
-	if (!isRecord(message)) return undefined;
+	if (!isNonNullObject(message)) return undefined;
 	if (message.role === "user") {
 		const text = collectText(message.content, uncaptured);
 		return text === undefined ? [] : [{ role: "user", text }];
@@ -141,7 +137,7 @@ function messageUnits(message: unknown, uncaptured: Record<string, number>): Cap
 		const texts: string[] = [];
 		const calls: CaptureUnit[] = [];
 		for (const block of message.content as unknown[]) {
-			if (!isRecord(block)) continue;
+			if (!isNonNullObject(block)) continue;
 			if (block.type === "text" && typeof block.text === "string") {
 				texts.push(block.text);
 			} else if (block.type === "toolCall" && typeof block.name === "string") {
@@ -201,9 +197,9 @@ export function captureEntry(
 	// summarize its own recall. The canonical entry stays as it is; only its derived capture is left out.
 	const message: unknown = entry.message;
 	if (
-		isRecord(message) &&
+		isNonNullObject(message) &&
 		message.role === "toolResult" &&
-		isRecord(message.details) &&
+		isNonNullObject(message.details) &&
 		message.details[TRANSCRIPT_RECALL_RESULT_MARKER] === true
 	) {
 		note("recalled_history");
@@ -248,8 +244,8 @@ export function captureEntry(
 				ref: { projectId, sessionId, entryId: entry.id, part: parts.length, digest: "" },
 				role: unit.role,
 				lineage: "selected",
-				bytes: utf8ByteLength(chunk),
-				textDigest: transcriptDigest(chunk),
+				bytes: Buffer.byteLength(chunk),
+				textDigest: sha256Hex(chunk).slice(0, 16),
 			};
 			if (typeof entry.timestamp === "string") span.timestamp = entry.timestamp;
 			if (entry.origin === "local") span.origin = "host";
@@ -286,7 +282,7 @@ export class SessionCaptureState {
 	 */
 	private termPrefix: bigint[] = [0n];
 	private lineageHash: Hash | undefined;
-	private digestValue = transcriptDigest("");
+	private digestValue = sha256Hex("").slice(0, 16);
 
 	constructor(projectId: string, sessionId: string) {
 		this.projectId = projectId;
@@ -372,7 +368,7 @@ export class SessionCaptureState {
 			if (!capture) continue;
 			for (const part of capture.parts) {
 				checkpoint?.();
-				// Identical bytes to `transcriptDigest(handles.join("\n"))`, hashed as the lineage grows.
+				// Identical bytes to `sha256Hex(handles.join("\n")).slice(0, 16)`, hashed as the lineage grows.
 				if (this.selectedList.length > 0) hash.update("\n");
 				hash.update(formatTranscriptSourceHandle(part.span.ref));
 				this.selectedList.push(part);

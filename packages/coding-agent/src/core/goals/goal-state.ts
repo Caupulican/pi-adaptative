@@ -27,7 +27,7 @@ export {
 } from "./goal-status.ts";
 
 import { isDeepStrictEqual } from "node:util";
-import { isNonNegativeSafeInteger, isPlainRecord, isStringArray } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord, isPositiveSafeInteger, isStringArray } from "../util/value-guards.ts";
 import {
 	copyCompletionFindings,
 	type GoalCompletionEvidence,
@@ -70,6 +70,7 @@ export type GoalEvidenceKind = "file" | "test" | "tool" | "user" | "finding" | "
 export type GoalEvidenceOutcome = "succeeded" | "failed" | "canceled";
 export type GoalBlockOrigin = "system" | "agent";
 
+export const MAX_GOAL_ID_LENGTH = 128;
 export const MAX_GOAL_OBJECTIVE_LENGTH = 4_000;
 export const MAX_GOAL_EVENT_HISTORY = 128;
 /** Durable bound on the objective's owner-clarification ledger. */
@@ -465,10 +466,7 @@ function isRequirement(value: unknown): value is Requirement {
 		hasOptionalString(value, "boundLaneId") &&
 		hasOptionalString(value, "proofKey") &&
 		hasOptionalString(value, "definitionAt") &&
-		(value.definitionRevision === undefined ||
-			(typeof value.definitionRevision === "number" &&
-				Number.isSafeInteger(value.definitionRevision) &&
-				value.definitionRevision > 0)) &&
+		(value.definitionRevision === undefined || isPositiveSafeInteger(value.definitionRevision)) &&
 		hasOptionalString(value, "boundAt") &&
 		(value.executorRefusal === undefined || isRequirementExecutorRefusal(value.executorRefusal))
 	);
@@ -637,8 +635,7 @@ function hasCompletionRejectionFields(value: Record<string, unknown>): boolean {
 		hasCompletionEvidence(value) &&
 		(value.evidenceUnavailable === undefined ||
 			(typeof value.evidenceUnavailable === "string" && value.evidenceUnavailable.length <= 500)) &&
-		(value.findingsOmitted === undefined ||
-			(Number.isSafeInteger(value.findingsOmitted) && Number(value.findingsOmitted) >= 0)) &&
+		(value.findingsOmitted === undefined || isNonNegativeSafeInteger(value.findingsOmitted)) &&
 		(value.gateSet === undefined || isGateSet(value.gateSet))
 	);
 }
@@ -1048,9 +1045,7 @@ export function applyGoalEvent(
 			if (
 				isGoalExecutionActive(state.status) &&
 				event.outcome === "completed" &&
-				typeof event.completionTurn === "number" &&
-				Number.isSafeInteger(event.completionTurn) &&
-				event.completionTurn > 0 &&
+				isPositiveSafeInteger(event.completionTurn) &&
 				event.completionTurn === expectedTurn
 			) {
 				newState.systemFailureStreak = 0;

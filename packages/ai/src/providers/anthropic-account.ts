@@ -1,6 +1,7 @@
 import { awaitAuthorizationInput } from "../utils/oauth/authorization-input.ts";
+import { createOAuthRequestSignal } from "../utils/oauth/request-signal.ts";
 import { isRecord } from "../utils/value-guards.ts";
-import { requestBoundedAccountJson } from "./account-request.ts";
+import { AccountRequestError, isAccountHeaderValue, requestBoundedAccountJson } from "./account-request.ts";
 import {
 	ANTHROPIC_USAGE_USER_AGENT,
 	type AnthropicCompatibilitySnapshot,
@@ -18,16 +19,8 @@ const ANTHROPIC_USAGE_WINDOWS = [
 	"seven_day_oauth_apps",
 ];
 
-export class AnthropicAccountError extends Error {
-	readonly status?: number;
-	readonly retryAfterMs?: number;
-
-	constructor(message: string, status?: number, retryAfterMs?: number) {
-		super(message);
-		this.name = "AnthropicAccountError";
-		this.status = status;
-		this.retryAfterMs = retryAfterMs;
-	}
+export class AnthropicAccountError extends AccountRequestError {
+	override name = "AnthropicAccountError";
 }
 
 export interface AnthropicAccountRequestOptions {
@@ -115,12 +108,10 @@ function parseWindow(name: string, value: unknown): AnthropicUsageWindow | undef
 
 export async function getAnthropicOAuthUsage(options: AnthropicAccountRequestOptions): Promise<AnthropicOAuthUsage> {
 	const token = options.accessToken;
-	if (!token || token.length > 64 * 1024 || /[^\x21-\x7e]/.test(token)) {
+	if (!isAccountHeaderValue(token)) {
 		throw new AnthropicAccountError("Anthropic OAuth access token is not a valid header value.");
 	}
-	const signal = options.signal
-		? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)])
-		: AbortSignal.timeout(30_000);
+	const signal = createOAuthRequestSignal(options.signal);
 	const compatibility = await awaitAuthorizationInput(resolveAnthropicCompatibility, signal);
 	const json = await requestBoundedAccountJson({
 		url: ANTHROPIC_OAUTH_USAGE_URL,
@@ -134,7 +125,7 @@ export async function getAnthropicOAuthUsage(options: AnthropicAccountRequestOpt
 		signal,
 		fetch: options.fetch,
 		label: "Anthropic account",
-		createError: (message, status, retryAfterMs) => new AnthropicAccountError(message, status, retryAfterMs),
+		errorType: AnthropicAccountError,
 	});
 	signal.throwIfAborted();
 	if (!isRecord(json)) throw new AnthropicAccountError("Anthropic usage response is not an object");

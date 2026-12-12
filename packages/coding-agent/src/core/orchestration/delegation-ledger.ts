@@ -1,15 +1,10 @@
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
+import { domainSha256, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { TaskBrief } from "../comms/comms-records.ts";
 import type { WorkerDelegationTaskContext } from "../delegation/worker-delegation-request.ts";
 import { deriveWorkerTaskLabel } from "../delegation/worker-task-label.ts";
-import {
-	type HostEventSubscriptionInput,
-	hostEventArray,
-	MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-	parseHostEventSubscriptionInput,
-} from "../events/host-event-contract.ts";
+import { type HostEventSubscriptionInput, parseHostEventSubscriptions } from "../events/host-event-contract.ts";
 import { getGoalCompletionRefusal, hasGoalAcceptanceOverride, requirementKey } from "../goals/goal-acceptance.ts";
 import type { GoalSourcePosition } from "../goals/goal-correction-contract.ts";
 import { hasCurrentCorrectedOutcomeProof } from "../goals/goal-correction-proof.ts";
@@ -41,13 +36,15 @@ import { sourceGoalId } from "./goal-objective-id.ts";
 import type { GoalObjectiveSource } from "./goal-objective-reconciliation.ts";
 import { assertModelTransferAllowsNewAgentTurn, type ModelTransferDispatch } from "./model-transfer.ts";
 import { assertTaskAttemptBudgetForState } from "./risk-budget.ts";
+import { DurableTaskRuntime, validateTaskDependencyIds } from "./task-runtime.ts";
 import {
+	ACTIVE_WORKER_ATTEMPT_STATUSES,
 	type AttemptRuntimeState,
-	DurableTaskRuntime,
 	DurableTaskRuntimeError,
+	requireAttempt,
+	requireTask,
 	type TaskRuntimeProjection,
-	validateTaskDependencyIds,
-} from "./task-runtime.ts";
+} from "./task-runtime-state.ts";
 import { goalObjectiveId, projectGoalAcceptanceEvidence, projectGoalObjective } from "./work-state-projection.ts";
 import {
 	normalizeWorkerContextForkReference,
@@ -260,10 +257,6 @@ export function isLeaderDelegationObjectiveId(objectiveId: string): boolean {
 	return objectiveId.startsWith(LEADER_DELEGATION_OBJECTIVE_PREFIX);
 }
 
-function activeAttempt(attempt: AttemptRuntimeState): boolean {
-	return attempt.status === "queued" || attempt.status === "leased" || attempt.status === "running";
-}
-
 function attemptForControlMessage(snapshot: TaskRuntimeProjection, controlMessageId: string | undefined) {
 	return controlMessageId?.trim()
 		? Object.values(snapshot.attempts).find((attempt) => attempt.dispatch.controlMessageId === controlMessageId)
@@ -285,13 +278,7 @@ export function projectTaskDescription(instructions: string): string {
 
 function workerTurnTaskId(agentId: string, identity: { controlMessageId: string } | { sequence: number }): string {
 	const correlated = "controlMessageId" in identity;
-	return `${correlated ? "mailbox-turn" : "native-turn"}-${createHash("sha256")
-		.update(correlated ? "pi-worker-agent-mailbox-turn-v1" : "pi-worker-agent-turn-v1")
-		.update("\0")
-		.update(agentId)
-		.update("\0")
-		.update(correlated ? identity.controlMessageId : String(identity.sequence))
-		.digest("hex")}`;
+	return `${correlated ? "mailbox-turn" : "native-turn"}-${domainSha256(correlated ? "pi-worker-agent-mailbox-turn-v1" : "pi-worker-agent-turn-v1", agentId, correlated ? identity.controlMessageId : String(identity.sequence))}`;
 }
 
 /**
@@ -316,12 +303,7 @@ function dispatchEvidence(
 	"knowledgeReferences" | "subscriptions" | "receiptOrigin" | "turnOrigin" | "ownerDirect" | "objectiveRouteOrigin"
 > {
 	const knowledgeReferences = parseKnowledgeGrantReferences(input.knowledgeReferences ?? []);
-	const subscriptions = hostEventArray(
-		input.subscriptions ?? [],
-		MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-		parseHostEventSubscriptionInput,
-		"task subscriptions",
-	);
+	const subscriptions = parseHostEventSubscriptions(input.subscriptions ?? [], "task subscriptions");
 	return {
 		...objectiveRouteOriginFields(input.objectiveRouteOrigin),
 		...(knowledgeReferences.length ? { knowledgeReferences } : {}),
@@ -744,7 +726,10 @@ export class DelegationOrchestrationLedger {
 			replayedAttempt ??
 			taskStateBeforeWrites?.attemptIds
 				.map((attemptId) => snapshot.attempts[attemptId])
-				.find((attempt): attempt is AttemptRuntimeState => attempt !== undefined && activeAttempt(attempt));
+				.find(
+					(attempt): attempt is AttemptRuntimeState =>
+						attempt !== undefined && ACTIVE_WORKER_ATTEMPT_STATUSES.has(attempt.status),
+				);
 		for (const attemptId of taskStateBeforeWrites?.attemptIds ?? []) {
 			const durableReference = snapshot.attempts[attemptId]?.dispatch.birthContextForkReference;
 			if (!isDeepStrictEqual(durableReference, birthContextForkReference)) {
@@ -914,9 +899,7 @@ export class DelegationOrchestrationLedger {
 						cursor: {
 							createdAt: goal.createdAt,
 							revision: goal.revision ?? 0,
-							definitionKey: createHash("sha256")
-								.update(JSON.stringify([goal.userGoal, goal.requirements.map(requirementKey)]))
-								.digest("hex"),
+							definitionKey: sha256Json([goal.userGoal, goal.requirements.map(requirementKey)]),
 							goalEntryId: position.goalEntryId,
 							...(goal.ownerCorrection ? { lastCorrection: goal.ownerCorrection } : {}),
 							...(goal.ownerCorrectionProof && hasCurrentCorrectedOutcomeProof(goal)
@@ -940,10 +923,8 @@ export class DelegationOrchestrationLedger {
 		agentId?: string,
 	): StartedDelegationAttempt {
 		const snapshot = this.runtime.getSnapshot();
-		const attempt = snapshot.attempts[attemptId];
-		if (!attempt) throw new DurableTaskRuntimeError(`Unknown attempt '${attemptId}'.`);
-		const task = snapshot.tasks[attempt.taskId];
-		if (!task) throw new DurableTaskRuntimeError(`Unknown task '${attempt.taskId}'.`);
+		const attempt = requireAttempt(snapshot, attemptId);
+		const task = requireTask(snapshot, attempt.taskId);
 		const lease = this.runtime.leaseAttempt(attemptId, ownerId, leaseTtlMs, agentId);
 		this.runtime.startAttempt(attemptId, lease.leaseId, lease.fencingToken);
 		return {
@@ -968,9 +949,7 @@ export class DelegationOrchestrationLedger {
 	/** Durable accounting total, or the latest checkpoint for an attempt predating accounting. */
 	getAttemptUsage(attemptId: string): AttemptUsageSnapshot | undefined {
 		const snapshot = this.runtime.getSnapshot();
-		const attempt = snapshot.attempts[attemptId];
-		if (!attempt) throw new DurableTaskRuntimeError(`Unknown attempt '${attemptId}'.`);
-		return projectAttemptUsage(attempt, snapshot.checkpoints);
+		return projectAttemptUsage(requireAttempt(snapshot, attemptId), snapshot.checkpoints);
 	}
 
 	/**
@@ -985,7 +964,7 @@ export class DelegationOrchestrationLedger {
 		let snapshot = this.runtime.getSnapshot();
 		for (const task of Object.values(snapshot.tasks)) {
 			const attempts = task.attemptIds.map((attemptId) => snapshot.attempts[attemptId]).filter(Boolean);
-			if (attempts.some((attempt) => attempt && activeAttempt(attempt))) continue;
+			if (attempts.some((attempt) => attempt && ACTIVE_WORKER_ATTEMPT_STATUSES.has(attempt.status))) continue;
 			const interrupted = [...attempts].reverse().find((attempt) => attempt?.status === "expired");
 			if (!interrupted || task.task.status !== "ready") continue;
 			const maxAttempts = task.task.riskBudget.maxAttempts;

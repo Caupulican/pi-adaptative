@@ -8,10 +8,11 @@
  * session like any other worker. Everything is driven by store and fleet events and wall alarms; nothing polls.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { alarmAt, SYSTEM_TIMER_PORT, type TimerPort, type WallAlarm } from "../../kernel/timer-port.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import { sha256Base64Url } from "../../kernel/utils/sha256.ts";
 import type { ManagedLaneBinding } from "../delegation/worker-lifecycle.ts";
 import { ManagedLaneRuntimeAdmissionError, NO_MANAGED_LANE_HOST_FACTS } from "../extensions/managed-lane-records.ts";
 import { dispatchReceiptOrigin, dispatchTurnOrigin, type FleetDispatch } from "../fleet/fleet-types.ts";
@@ -155,10 +156,7 @@ export interface AskOptions {
  * and executor admission. The turn is in the id, so no executor record of an earlier turn is ever the one a later turn meets.
  */
 const placedJobId = (selfId: string, machineId: string, idempotencyKey: string, turn: number): string =>
-	createHash("sha256")
-		.update(JSON.stringify([selfId, machineId, idempotencyKey, turn]))
-		.digest("base64url")
-		.slice(0, 22);
+	sha256Base64Url(JSON.stringify([selfId, machineId, idempotencyKey, turn])).slice(0, 22);
 
 /** A placement's turn: its number, the job id that turn runs under, and the placed record that id holds now. */
 interface PlacementTurn {
@@ -182,13 +180,14 @@ function placementTurn(
 ): PlacementTurn | undefined {
 	const ledger = store.readPlacementTurn(machineId, idempotencyKey);
 	if (ledger.kind === "unreadable") return undefined;
-	const raised = ledger.kind === "valid" ? ledger.turn : 0;
+	const raised = ledger.kind === "valid" ? ledger.record : 0;
 	const turn = Math.max(1, raised);
 	const jobId = placedJobId(selfId, machineId, idempotencyKey, turn);
 	const record = store.placedState(machineId, jobId);
 	const lane = bindings.get(remoteJobLaneId(jobId));
 	const spent = raised > 0 && record.kind === "absent" && (lane === undefined || lane.ended === true);
 	if (!spent) return { turn, jobId, record };
+	if (turn === Number.MAX_SAFE_INTEGER) return undefined;
 	const next = turn + 1;
 	const nextJobId = placedJobId(selfId, machineId, idempotencyKey, next);
 	return { turn: next, jobId: nextJobId, record: store.placedState(machineId, nextJobId) };
@@ -758,7 +757,7 @@ export class RemoteJobClient {
 				continue;
 			}
 			if (ledger.kind === "absent") continue;
-			const jobId = placedJobId(selfId, machine.machineId, idempotencyKey, ledger.turn);
+			const jobId = placedJobId(selfId, machine.machineId, idempotencyKey, ledger.record);
 			if (this.store.placedState(machine.machineId, jobId).kind === "unreadable") unreadable ??= machine.machineId;
 		}
 		let bound: PlacerJobRecord | undefined;

@@ -1,7 +1,9 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
-import { deriveModelCapabilityProfile, filterToolNamesForCapability } from "../model-capability.ts";
+import { sameReviewModel } from "../expert-routing/independence.ts";
+import { configuredModelCapabilityProfile, filterToolNamesForCapability } from "../model-capability.ts";
 import type { ModelRegistry } from "../model-registry.ts";
+import { formatModelBinding, formatModelRef } from "../models/model-identity.ts";
 import { conversationTurnOrigin } from "../orchestration/attempt-agent-identity.ts";
 import {
 	MAX_ORCHESTRATION_COLLECTION_LENGTH,
@@ -17,13 +19,13 @@ import {
 	resolveConfiguredOrchestrationModelResolution,
 	resolvePinnedOrchestrationModelResolution,
 } from "../orchestration/model-binding.ts";
-import { OrchestrationProfileStore } from "../orchestration/profile-store.ts";
+import { loadOwnerProfiles } from "../orchestration/profile-store.ts";
 import type { SessionTaskProfileStore } from "../orchestration/session-task-profile-store.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { type AttemptRuntimeState, attemptModelBinding } from "../orchestration/task-runtime-state.ts";
 import type { ProfileRegistry } from "../profile-registry.ts";
 import type { ModelCapabilitySettings } from "../settings/settings-schema.ts";
-import { selectReviewerSubagentModel } from "./review-loop.ts";
+import { isolatedReviewerWarning, selectReviewerSubagentModel } from "./review-loop.ts";
 import { verifierBrief } from "./verifier-brief.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import { catalogWorkerResourcePointers, type WorkerResourceCatalogResourceLoader } from "./worker-resource-catalog.ts";
@@ -54,39 +56,43 @@ export interface ResolvedWorkerProfilePreset {
 	modelSelectionWarning?: string;
 }
 
+type SubjectModel = Pick<OrchestrationModelBinding, "provider" | "modelId">;
+
+function verifierSubjectModels(
+	attempts: readonly (AttemptRuntimeState | undefined)[],
+	extra: readonly SubjectModel[] = [],
+) {
+	const seen = new Map<string, SubjectModel>();
+	const add = (binding: SubjectModel | undefined) => {
+		if (binding) seen.set(formatModelBinding(binding), { provider: binding.provider, modelId: binding.modelId });
+	};
+	for (const attempt of attempts) if (attempt) add(attemptModelBinding(attempt));
+	for (const binding of extra) add(binding);
+	return [...seen.values()];
+}
+
 export function verifierExcludeLeadModels(
 	attempts: Readonly<Record<string, AttemptRuntimeState>>,
 	request: Pick<WorkerDelegationRequest, "verificationOfAttemptId" | "reviewOf">,
 	admittedAttempt?: AttemptRuntimeState,
-): ReadonlyArray<{ readonly provider: string; readonly modelId: string }> {
-	const seen = new Map<string, { readonly provider: string; readonly modelId: string }>();
-	const add = (binding: { readonly provider: string; readonly modelId: string } | undefined) => {
-		if (!binding) return;
-		seen.set(`${binding.provider}/${binding.modelId}`, { provider: binding.provider, modelId: binding.modelId });
-	};
-	for (const attemptId of [request.verificationOfAttemptId, request.reviewOf?.attemptId]) {
-		const attempt = attemptId ? attempts[attemptId] : undefined;
-		if (attempt) add(attemptModelBinding(attempt));
-	}
-	for (const model of request.reviewOf?.subjectModels ?? []) add(model);
-	for (const model of admittedAttempt?.dispatch.reviewScope?.subjectModels ?? []) add(model);
-	return [...seen.values()];
+): readonly SubjectModel[] {
+	return verifierSubjectModels(
+		[request.verificationOfAttemptId, request.reviewOf?.attemptId].map((id) => (id ? attempts[id] : undefined)),
+		[...(request.reviewOf?.subjectModels ?? []), ...(admittedAttempt?.dispatch.reviewScope?.subjectModels ?? [])],
+	);
 }
 
 export function verifierSameModelWarning(
 	attempts: Readonly<Record<string, AttemptRuntimeState>>,
 	request: Pick<WorkerDelegationRequest, "verificationOfTaskId" | "verificationOfAttemptId" | "reviewOf">,
-	admittedBinding: Pick<OrchestrationModelBinding, "provider" | "modelId">,
+	admittedBinding: SubjectModel,
 	admittedAttempt?: AttemptRuntimeState,
 ): string | undefined {
 	if (request.verificationOfTaskId === undefined && request.reviewOf === undefined) return undefined;
 	const excluded = verifierExcludeLeadModels(attempts, request, admittedAttempt);
-	if (
-		!excluded.some((item) => item.provider === admittedBinding.provider && item.modelId === admittedBinding.modelId)
-	) {
-		return undefined;
-	}
-	return `No second distinct model is available; falling back to an isolated subagent on ${admittedBinding.provider}/${admittedBinding.modelId}.`;
+	return excluded.some((item) => sameReviewModel(item.modelId, admittedBinding.modelId))
+		? isolatedReviewerWarning(formatModelBinding(admittedBinding))
+		: undefined;
 }
 
 export function reviewScopeFromRequest(reviewOf: WorkerDelegationRequest["reviewOf"]): ReviewScopeSnapshot | undefined {
@@ -156,9 +162,10 @@ export interface WorkerProfileResolverOptions {
 	onDiagnostic(message: string): void;
 }
 
-interface LoadedWorkerProfiles {
-	profiles: OrchestrationProfile[];
-	registry: ReadonlyMap<string, OrchestrationProfile>;
+/** Check both the requested preset and the final profile, which can inherit a different role. */
+export function workerProfileRoleRefusal(profile: OrchestrationProfile, verifierSubject: boolean): string | undefined {
+	if (verifierSubject === (profile.role === "verifier")) return undefined;
+	return verifierSubject ? "verification_profile_role_mismatch" : "verifier_profile_requires_runtime_dispatch";
 }
 
 export class WorkerProfileResolver {
@@ -170,8 +177,7 @@ export class WorkerProfileResolver {
 	}
 
 	catalog(): Array<{ profileId: string; role: string; description: string }> {
-		const loaded = this.loadProfiles();
-		return loaded.profiles.map((profile) => ({
+		return Array.from(this.loadProfiles().values(), (profile) => ({
 			profileId: profile.profileId,
 			role: profile.role,
 			description: profile.description,
@@ -212,14 +218,8 @@ export class WorkerProfileResolver {
 		if (!profileId) return { ok: false, reason: "orchestration_profile_required" };
 		const selected = derived ? { ok: true as const, resolved: derived } : this.resolveProfilePresetId(profileId);
 		if (!selected.ok) return selected;
-		const role = selected.resolved.profile.role;
-		if (verifierSubject && role !== "verifier") {
-			return { ok: false, reason: "verification_profile_role_mismatch" };
-		}
-		if (!verifierSubject && role === "verifier") {
-			return { ok: false, reason: "verifier_profile_requires_runtime_dispatch" };
-		}
-		return selected;
+		const reason = workerProfileRoleRefusal(selected.resolved.profile, verifierSubject);
+		return reason ? { ok: false, reason } : selected;
 	}
 
 	resolveVerifier(
@@ -235,12 +235,7 @@ export class WorkerProfileResolver {
 		if (!workerProfile.requireIndependentVerification || !workerProfile.verificationProfileId) {
 			return { ok: false, reason: "independent_verifier_not_configured" };
 		}
-		const selected = this.resolveProfilePresetId(workerProfile.verificationProfileId);
-		if (!selected.ok) return selected;
-		if (selected.resolved.profile.role !== "verifier") {
-			return { ok: false, reason: "verification_profile_role_mismatch" };
-		}
-		return selected;
+		return this.presetWithRoles(workerProfile.verificationProfileId, true);
 	}
 
 	/**
@@ -254,18 +249,8 @@ export class WorkerProfileResolver {
 		subjectAttempts?: readonly (AttemptRuntimeState | undefined)[],
 	): { ok: true; resolved: ResolvedWorkerProfilePreset } | { ok: false; reason: string } {
 		const contract = attempt?.dispatch.executionContract?.worker;
-		const leadBinding = attempt ? attemptModelBinding(attempt) : contract?.modelBinding;
-		const subjectModels = [
-			...new Map(
-				[attempt, ...(subjectAttempts ?? [])]
-					.map((entry) => (entry ? attemptModelBinding(entry) : undefined))
-					.filter((binding): binding is OrchestrationModelBinding => binding !== undefined)
-					.map((binding) => [
-						`${binding.provider}/${binding.modelId}`,
-						{ provider: binding.provider, modelId: binding.modelId },
-					]),
-			).values(),
-		];
+		const leadBinding = attempt && attemptModelBinding(attempt);
+		const subjectModels = verifierSubjectModels([attempt, ...(subjectAttempts ?? [])]);
 		return this.resolvePlanVerifierPreset(
 			contract && leadBinding ? { ...contract, modelBinding: leadBinding } : contract,
 			defaultProfileId,
@@ -276,7 +261,7 @@ export class WorkerProfileResolver {
 	resolvePlanVerifierPreset(
 		subject: WorkerProfileExecutionContract | undefined,
 		defaultProfileId: string | undefined,
-		subjectModels?: ReadonlyArray<{ readonly provider: string; readonly modelId: string }>,
+		subjectModels?: readonly SubjectModel[],
 	): { ok: true; resolved: ResolvedWorkerProfilePreset } | { ok: false; reason: string } {
 		if (subject) {
 			const basePreset = readOnlyVerifierPreset({
@@ -295,85 +280,55 @@ export class WorkerProfileResolver {
 							? registry.isModelInProviderScope(model)
 							: true) && this.options.modelUnusableCause(model) === undefined,
 				);
-			const availableByRef = new Map(availableModels.map((model) => [`${model.provider}/${model.id}`, model]));
+			const availableByRef = new Map(availableModels.map((model) => [formatModelRef(model), model]));
 			const lead = { provider: subjectBinding.provider, id: subjectBinding.modelId };
 			const excluded = [
 				lead,
 				...(subjectModels ?? []).map((item) => ({ provider: item.provider, id: item.modelId })),
 			];
-			const toCandidate = (model: Model<Api>) => ({ provider: model.provider, id: model.id, available: true });
 			const policy = basePreset.profile.modelPolicy;
-			const configuredAvailable = policy.candidates.flatMap((candidate) => {
-				const model = availableByRef.get(`${candidate.provider}/${candidate.modelId}`);
-				return model ? [{ candidate, model }] : [];
-			});
-			const configuredChoice = selectReviewerSubagentModel(
-				lead,
-				configuredAvailable.map(({ model }) => toCandidate(model)),
-				undefined,
-				excluded,
+			const configured = policy.candidates.flatMap(
+				(candidate) => availableByRef.get(formatModelBinding(candidate)) ?? [],
 			);
+			const preferred = selectReviewerSubagentModel(lead, configured, undefined, excluded);
 			const choice =
-				configuredChoice.mode === "distinct_subagent" || policy.mode === "fixed"
-					? configuredChoice
-					: selectReviewerSubagentModel(lead, availableModels.map(toCandidate), undefined, excluded);
-			const partitionModelCandidates = (candidates: readonly OrchestrationModelBinding[]) => {
-				const isSubjectModel = (candidate: Pick<OrchestrationModelBinding, "provider" | "modelId">) =>
-					excluded.some((item) => item.provider === candidate.provider && item.id === candidate.modelId);
-				return [
-					...candidates.filter((candidate) => !isSubjectModel(candidate)),
-					...candidates.filter(isSubjectModel),
-				];
-			};
-			if (choice.mode !== "distinct_subagent") {
-				const reordered = policy.mode === "fixed" ? policy.candidates : partitionModelCandidates(policy.candidates);
-				return {
-					ok: true,
-					resolved: {
-						...basePreset,
-						profile: {
-							...basePreset.profile,
-							modelPolicy: {
-								...policy,
-								candidates: reordered.slice(0, MAX_ORCHESTRATION_COLLECTION_LENGTH),
-							},
-						},
-						modelSelectionWarning: choice.warning,
-					},
-				};
+				preferred.mode === "distinct_subagent" || policy.mode === "fixed"
+					? preferred
+					: selectReviewerSubagentModel(lead, availableModels, undefined, excluded);
+			const ordered: OrchestrationModelBinding[] = [];
+			const fallback: OrchestrationModelBinding[] = [];
+			const preserveOrder = policy.mode === "fixed" && choice.mode !== "distinct_subagent";
+			const subjectIds = new Set(excluded.map((item) => item.id));
+			let selected: OrchestrationModelBinding | undefined;
+			for (const candidate of policy.candidates) {
+				if (choice.mode === "distinct_subagent" && formatModelBinding(candidate) === choice.modelRef)
+					selected ??= candidate;
+				else if (!preserveOrder && subjectIds.has(candidate.modelId)) fallback.push(candidate);
+				else ordered.push(candidate);
 			}
-			const configuredMatch = configuredAvailable.find(
-				({ model }) => `${model.provider}/${model.id}` === choice.modelRef,
-			);
-			const chosen = configuredMatch?.model ?? availableByRef.get(choice.modelRef);
-			if (!chosen) return { ok: true, resolved: basePreset };
-			const distinctBinding: OrchestrationModelBinding = {
-				provider: chosen.provider,
-				modelId: chosen.id,
-				thinkingLevel: resolveModelThinkingLevel(
-					chosen,
-					configuredMatch?.candidate.thinkingLevel ?? subjectBinding.thinkingLevel,
-				),
-			};
-			const fallbackCandidates = policy.candidates.filter(
-				(candidate) =>
-					!(candidate.provider === distinctBinding.provider && candidate.modelId === distinctBinding.modelId),
-			);
-			const orderedFallbacks = partitionModelCandidates(fallbackCandidates);
+			ordered.push(...fallback);
+			if (choice.mode === "distinct_subagent") {
+				const chosen = availableByRef.get(choice.modelRef);
+				if (!chosen) return { ok: true, resolved: basePreset };
+				if (!ordered.length) ordered.push(subjectBinding);
+				ordered.unshift({
+					provider: chosen.provider,
+					modelId: chosen.id,
+					thinkingLevel: resolveModelThinkingLevel(
+						chosen,
+						selected?.thinkingLevel ?? subjectBinding.thinkingLevel,
+					),
+				});
+			}
 			return {
 				ok: true,
 				resolved: {
 					...basePreset,
 					profile: {
 						...basePreset.profile,
-						modelPolicy: {
-							mode: policy.mode,
-							candidates: [
-								distinctBinding,
-								...(orderedFallbacks.length > 0 ? orderedFallbacks : [subjectBinding]),
-							].slice(0, MAX_ORCHESTRATION_COLLECTION_LENGTH),
-						},
+						modelPolicy: { ...policy, candidates: ordered.slice(0, MAX_ORCHESTRATION_COLLECTION_LENGTH) },
 					},
+					...(choice.mode === "distinct_subagent" ? {} : { modelSelectionWarning: choice.warning }),
 				},
 			};
 		}
@@ -386,29 +341,45 @@ export class WorkerProfileResolver {
 		preset: ResolvedWorkerProfilePreset,
 		modelPin?: OrchestrationModelBinding,
 	): { ok: true; resolved: ResolvedWorkerProfile } | { ok: false; reason: string } {
-		const outcome = modelPin
-			? resolvePinnedOrchestrationModelResolution(modelPin, this.options.getModelRegistry(), (model) =>
-					this.options.modelUnusableCause(model),
-				)
-			: resolveConfiguredOrchestrationModelResolution(preset.profile, this.options.getModelRegistry(), (model) =>
-					this.options.modelUnusableCause(model),
-				);
+		const result = this.bindModel(preset, modelPin);
+		if (result.ok && modelPin)
+			result.resolved.profile.modelPolicy = { mode: "fixed", candidates: [result.resolved.modelBinding] };
+		return result;
+	}
+
+	private bindModel(
+		preset: ResolvedWorkerProfilePreset,
+		pin?: OrchestrationModelBinding,
+		skipModelRefs?: ReadonlySet<string>,
+		runHold?: (model: Model<Api>) => OrchestrationModelUnusableCause | undefined,
+	): { ok: true; resolved: ResolvedWorkerProfile } | { ok: false; reason: string } {
+		const unusable = (model: Model<Api>) => runHold?.(model) ?? this.options.modelUnusableCause(model);
+		// Only selection sees a shortened queue. The admitted profile keeps its full policy for later attempts.
+		let selection = preset.profile;
+		if (!pin && skipModelRefs?.size && selection.modelPolicy.mode === "ordered-fallback") {
+			const { candidates } = selection.modelPolicy;
+			const remaining = candidates.filter((binding) => !skipModelRefs.has(formatModelBinding(binding)));
+			if (!remaining.length && candidates.length)
+				return {
+					ok: false,
+					reason: "orchestration_profile_model_unavailable:every candidate was judged unfit for this task",
+				};
+			selection = { ...selection, modelPolicy: { ...selection.modelPolicy, candidates: remaining } };
+		}
+		const registry = this.options.getModelRegistry();
+		const outcome = pin
+			? resolvePinnedOrchestrationModelResolution(pin, registry, unusable)
+			: resolveConfiguredOrchestrationModelResolution(selection, registry, unusable);
 		if (!outcome.ok) {
-			const family = modelPin ? "orchestration_model_unavailable" : "orchestration_profile_model_unavailable";
+			const family = pin ? "orchestration_model_unavailable" : "orchestration_profile_model_unavailable";
 			return { ok: false, reason: `${family}:${formatOrchestrationModelRefusals(outcome.refusals)}` };
 		}
-		const resolvedModel = outcome.resolved;
 		return {
 			ok: true,
 			resolved: {
-				model: resolvedModel.model,
-				modelBinding: resolvedModel.binding,
-				profile: modelPin
-					? {
-							...structuredClone(preset.profile),
-							modelPolicy: { mode: "fixed", candidates: [resolvedModel.binding] },
-						}
-					: structuredClone(preset.profile),
+				model: outcome.resolved.model,
+				modelBinding: outcome.resolved.binding,
+				profile: structuredClone(preset.profile),
 				resourcePointers: structuredClone(preset.resourcePointers),
 				...(preset.soul ? { soul: preset.soul } : {}),
 			},
@@ -423,67 +394,23 @@ export class WorkerProfileResolver {
 	): { ok: true; resolved: ResolvedWorkerProfile } | { ok: false; reason: string } {
 		// Admission already fixed this contract. Live host controls may revoke execution, but mutable
 		// profile files cannot retroactively redefine the model, resources, or authority snapshot.
-		// A routed worker's contract carries its routing order as an ordered-fallback policy: the first
-		// candidate not exhausted is where it runs, so a quota failure moves it on retry. A fixed policy
-		// runs on the admitted binding or not at all.
-		const unusableCause = (model: Model<Api>) => runHold?.(model) ?? this.options.modelUnusableCause(model);
-		// A queued route judged unfit on some candidates resolves past them (`skipModelRefs`); the resolved profile keeps
-		// the contract's full candidate list, so only the resolution sees the remaining order.
-		const candidates = contract.profile.modelPolicy.candidates;
-		const remaining = candidates.filter((binding) => !skipModelRefs?.has(`${binding.provider}/${binding.modelId}`));
-		if (contract.profile.modelPolicy.mode === "ordered-fallback" && remaining.length === 0 && candidates.length > 0)
-			return {
-				ok: false,
-				reason: "orchestration_profile_model_unavailable:every candidate was judged unfit for this task",
-			};
-		const outcome =
-			contract.profile.modelPolicy.mode === "ordered-fallback"
-				? resolveConfiguredOrchestrationModelResolution(
-						{ ...contract.profile, modelPolicy: { ...contract.profile.modelPolicy, candidates: remaining } },
-						this.options.getModelRegistry(),
-						unusableCause,
-					)
-				: resolvePinnedOrchestrationModelResolution(
-						contract.modelBinding,
-						this.options.getModelRegistry(),
-						unusableCause,
-					);
-		if (!outcome.ok) {
-			// A fixed contract runs on its admitted binding, so it reports the model family the start path reports.
-			const family =
-				contract.profile.modelPolicy.mode === "ordered-fallback"
-					? "orchestration_profile_model_unavailable"
-					: "orchestration_model_unavailable";
-			return { ok: false, reason: `${family}:${formatOrchestrationModelRefusals(outcome.refusals)}` };
-		}
-		const resolvedModel = outcome.resolved;
-		const profile = structuredClone(contract.profile);
+		const pin = contract.profile.modelPolicy.mode === "ordered-fallback" ? undefined : contract.modelBinding;
+		const result = this.bindModel(contract, pin, skipModelRefs, runHold);
+		if (!result.ok) return result;
+		const { profile, model } = result.resolved;
 		profile.toolNames = filterToolNamesForCapability(
 			profile.toolNames,
-			deriveModelCapabilityProfile({
-				contextWindow: resolvedModel.model.contextWindow,
-				mode: this.options.getSettingsManager().getModelCapabilitySettings().mode,
-			}),
-			resolvedModel.model,
+			configuredModelCapabilityProfile(model, this.options.getSettingsManager()),
+			model,
 		);
-		return {
-			ok: true,
-			resolved: {
-				model: resolvedModel.model,
-				modelBinding: resolvedModel.binding,
-				profile,
-				resourcePointers: structuredClone(contract.resourcePointers),
-				...(contract.soul ? { soul: contract.soul } : {}),
-				...(contract.botSoul ? { botSoul: contract.botSoul } : {}),
-			},
-		};
+		if (contract.botSoul) result.resolved.botSoul = contract.botSoul;
+		return result;
 	}
 
 	private resolveProfilePresetId(
 		profileId: string,
-		loaded: LoadedWorkerProfiles = this.loadProfiles(),
 	): { ok: true; resolved: ResolvedWorkerProfilePreset } | { ok: false; reason: string } {
-		const profile = loaded.registry.get(profileId);
+		const profile = this.loadProfiles().get(profileId);
 		if (!profile) return { ok: false, reason: "orchestration_profile_not_found" };
 		const linkedProfiles = profile.resourceProfileNames.map((name) =>
 			this.options.getSettingsManager().getProfileRegistry().getProfile(name),
@@ -512,33 +439,25 @@ export class WorkerProfileResolver {
 		};
 	}
 
-	private loadProfiles(): LoadedWorkerProfiles {
-		const loaded = new OrchestrationProfileStore({
-			agentDir: this.options.agentDir,
-			cwd: this.options.cwd,
-			projectTrusted: this.options.getSettingsManager().isProjectTrusted(),
-		}).load();
-		for (const diagnostic of loaded.diagnostics) {
-			const key = `${diagnostic.path}\0${diagnostic.message}`;
-			if (this.warnedDiagnostics.has(key)) continue;
-			this.warnedDiagnostics.add(key);
-			this.options.onDiagnostic(`Orchestration profile ignored (${diagnostic.path}): ${diagnostic.message}`);
-		}
+	private reportOnce(diagnostic: string, path?: string): void {
+		const key = `${path ?? "session"}\0${diagnostic}`;
+		if (this.warnedDiagnostics.has(key)) return;
+		this.warnedDiagnostics.add(key);
+		const label = path === undefined ? "Session task profile ignored" : `Orchestration profile ignored (${path})`;
+		this.options.onDiagnostic(`${label}: ${diagnostic}`);
+	}
+
+	private loadProfiles(): ReadonlyMap<string, OrchestrationProfile> {
+		const loaded = loadOwnerProfiles(this.options);
+		for (const { path, message } of loaded.diagnostics) this.reportOnce(message, path);
 		const taskProfiles = this.options.getTaskProfileStore().load();
-		for (const diagnostic of taskProfiles.diagnostics) {
-			const key = `session\0${diagnostic}`;
-			if (this.warnedDiagnostics.has(key)) continue;
-			this.warnedDiagnostics.add(key);
-			this.options.onDiagnostic(`Session task profile ignored: ${diagnostic}`);
-		}
-		const profiles = [...loaded.profiles];
+		for (const diagnostic of taskProfiles.diagnostics) this.reportOnce(diagnostic);
 		const registry = new Map(loaded.profiles.map((profile) => [profile.profileId, profile]));
 		for (const record of taskProfiles.records) {
 			if (registry.has(record.profile.profileId)) continue;
-			profiles.push(record.profile);
 			registry.set(record.profile.profileId, record.profile);
 		}
-		return { profiles, registry };
+		return registry;
 	}
 }
 

@@ -3,11 +3,13 @@
  * Later repo state may validate this intent. It cannot expand or retarget it.
  * Coding verbs (fix, implement, repair, refactor, build) grant nothing here.
  */
+
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnProcessSync } from "../../utils/child-process.ts";
 import { withoutInheritedGitLocation } from "../exec.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import { npmExec } from "./npm-exec.ts";
 
 export interface GitCommitIntent {
@@ -260,17 +262,16 @@ function gitText(repoRoot: string, args: readonly string[]): string {
 	}).trim();
 }
 
-function readPackageIdentity(
+export function readPackageIdentity(
 	repoRoot: string,
 ): { name?: string; version?: string; privatePackage: boolean } | undefined {
 	try {
 		const parsed = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as unknown;
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-		const record = parsed as { name?: unknown; version?: unknown; private?: unknown };
+		if (!isRecordObject(parsed)) return undefined;
 		return {
-			name: typeof record.name === "string" && record.name.length > 0 ? record.name : undefined,
-			version: typeof record.version === "string" && record.version.length > 0 ? record.version : undefined,
-			privatePackage: record.private === true,
+			name: typeof parsed.name === "string" && parsed.name.length > 0 ? parsed.name : undefined,
+			version: typeof parsed.version === "string" && parsed.version.length > 0 ? parsed.version : undefined,
+			privatePackage: parsed.private === true,
 		};
 	} catch {
 		return undefined;

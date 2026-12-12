@@ -2,20 +2,26 @@ import { expect, it, vi } from "vitest";
 import { Box } from "../src/components/box.ts";
 import { Image } from "../src/components/image.ts";
 import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
+import { SelectList } from "../src/components/select-list.ts";
 import { Text } from "../src/components/text.ts";
 import type { Terminal } from "../src/terminal.ts";
 import {
+	compositeOverlayLayers,
 	deleteKittyImage,
 	encodeITerm2,
 	encodeKitty,
 	isImageLine,
 	isTrustedImageRow,
+	markTrustedImageRow,
 	normalizeRenderedRows,
+	overlayImageFallbackText,
 	resetCapabilitiesCache,
 	setCapabilities,
+	sliceOverlayRowsPreservingImageMeta,
 } from "../src/terminal-image.ts";
 import { componentTerminalRows, joinTerminalRows, type TerminalRows } from "../src/terminal-rows.ts";
 import { Container, CURSOR_MARKER, TUI } from "../src/tui.ts";
+import { TuiFrameLineCache } from "../src/tui-line-cache.ts";
 import {
 	extractSegments,
 	fitToWidth,
@@ -27,6 +33,13 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "../src/utils.ts";
+
+it("keeps a contiguous styled prefix and discards escapes belonging to a clipped wide grapheme", () => {
+	const prefix = "\x1b[32me\u0301";
+	const input = `${prefix}\x1b[31m界x`;
+	expect(truncateToWidth(input, 2, "")).toBe(`${prefix}\x1b[0m`);
+	expect(truncateToWidth(input, 4, "")).toBe(input);
+});
 
 it("reads one requested row from a joined layout", () => {
 	const read: number[] = [];
@@ -197,6 +210,15 @@ it("distinguishes trusted Image provenance from identical-byte plain strings acr
 			{ widthPx: 90, heightPx: 90 },
 		);
 		const trusted = image.render(40);
+		const cache = new TuiFrameLineCache();
+		const row = trusted.findIndex((line, i) => isTrustedImageRow(trusted, i, line));
+		expect(row).toBeGreaterThanOrEqual(0);
+		expect(cache.normalizeRows(trusted, false)[row]).toBe(trusted[row]);
+		const copy = [...trusted];
+		expect(cache.normalizeRows(copy, false)[row]).not.toBe(trusted[row]);
+		copy[row] = "replacement";
+		expect(cache.normalizeRows(copy, false)[row]).toBe("replacement");
+		expect(cache.normalizeRows(trusted, true)[row]).toBe(trusted[row]);
 		const forged = trusted.map((line) => `${line}`);
 		let current: string[] = trusted;
 		const box = new Box(1, 0);
@@ -565,6 +587,46 @@ function createCaptureTerminal(writes: string[], rows = 10): Terminal {
 	};
 }
 
+it("pads selected commands once with or without a description column", () => {
+	const selectedText = vi.fn((text: string) => text);
+	const list = new SelectList([{ value: "x", label: "界", description: "details" }], 1, {
+		selectedPrefix: String,
+		selectedText,
+		description: () => "unselected",
+		scrollInfo: String,
+		noMatch: String,
+	});
+	const narrow = list.render(16)[0]!;
+	const wide = list.render(64)[0]!;
+	expect(narrow.trimEnd()).toBe("→ 界");
+	expect(wide.trimEnd()).toMatch(/^→ 界 +details$/);
+	expect([visibleWidth(narrow), visibleWidth(wide)]).toEqual([16, 64]);
+	expect(selectedText.mock.calls).toEqual([[narrow], [wide]]);
+});
+
+it("positions overlays in the remaining space and centers invalid percentages regardless of anchor", async () => {
+	const writes: string[] = [];
+	const ui = new TUI(createCaptureTerminal(writes));
+	try {
+		const options = {
+			width: "25%",
+			margin: { top: 1, bottom: 1, left: 2, right: 2 },
+			anchor: "bottom-right",
+		} as const;
+		ui.showOverlay(new Text("valid", 0, 0), { ...options, row: "100%", col: "12.5%" });
+		ui.showOverlay(new Text("fallback", 0, 0), { ...options, row: "-1%", col: "-1%" });
+		ui.requestRender(true);
+		await new Promise<void>((resolve) => process.nextTick(resolve));
+		const rows = writes[0]!.split("\r\n");
+		expect(rows[8]).toContain("valid");
+		expect(visibleWidth(rows[8]!.split("valid")[0]!)).toBe(5);
+		expect(rows[4]).toContain("fallback");
+		expect(visibleWidth(rows[4]!.split("fallback")[0]!)).toBe(15);
+	} finally {
+		ui.stop();
+	}
+});
+
 it("prevents components returning embedded newlines from splitting logical TUI rows", async () => {
 	const writes: string[] = [];
 	const ui = new TUI(createCaptureTerminal(writes));
@@ -654,4 +716,26 @@ it("measures blockquote prefix width under ambiguous-wide mode so content wraps 
 	} finally {
 		setAmbiguousWidthMode(previousWide);
 	}
+});
+
+it("moves a twice-clipped image fallback past an opaque layer without restoring image trust", () => {
+	const image = `\x1b[3A${encodeKitty("QUJDREVGRw==", { columns: 10, rows: 4, imageId: 7, moveCursor: false })}`;
+	const source = ["", "", "", image];
+	markTrustedImageRow(source, 3, image);
+	const first = sliceOverlayRowsPreservingImageMeta(source, 3);
+	const cropped = sliceOverlayRowsPreservingImageMeta(first, 2, 1);
+	expect(cropped).toEqual([overlayImageFallbackText(), ""]);
+	const result = ["", ""];
+	compositeOverlayLayers(
+		result,
+		[
+			{ overlayLines: cropped, row: 0, col: 0, w: 20 },
+			{ overlayLines: ["top layer"], row: 0, col: 0, w: 20 },
+		],
+		0,
+		20,
+		(_, row) => row,
+	);
+	expect(result).toEqual(["top layer", overlayImageFallbackText()]);
+	expect(isTrustedImageRow(result, 1)).toBe(false);
 });

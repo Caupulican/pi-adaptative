@@ -1,19 +1,14 @@
 import type { Stats } from "node:fs";
-import { type FileHandle, lstat, open, readdir } from "node:fs/promises";
+import { type FileHandle, lstat, open } from "node:fs/promises";
 import { sameFileVersion } from "../../kernel/storage/bounded-file.ts";
 import { readFileRangeInto } from "../../kernel/storage/positioned-file.ts";
-import { isMissingFileError } from "../util/atomic-file.ts";
+import { isMissingFileError, readDirectoryNamesIfPresent } from "../util/atomic-file.ts";
 import { checkpointContinuousChatRecovery } from "./continuous-chat-recovery.ts";
 
 export const CONTINUOUS_CHAT_SEGMENT_PATTERN = /^\d{4}-\d{2}-\d{2}\.jsonl$/u;
 
 export async function listContinuousChatSegments(dir: string): Promise<string[]> {
-	try {
-		return (await readdir(dir)).filter((file) => CONTINUOUS_CHAT_SEGMENT_PATTERN.test(file)).sort();
-	} catch (error) {
-		if (isMissingFileError(error)) return [];
-		throw error;
-	}
+	return (await readDirectoryNamesIfPresent(dir)).filter((file) => CONTINUOUS_CHAT_SEGMENT_PATTERN.test(file)).sort();
 }
 
 const READ_BYTES = 64 * 1024;

@@ -12,14 +12,12 @@ import { SessionAppendCommittedError } from "../kernel/session/session-append-re
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import type { AgentSessionEvent, PromptOptions } from "./agent-session-contracts.ts";
-import type { BackgroundToolTaskController } from "./background-tool-task-controller.ts";
 import type { SendUserMessageOptions } from "./extensions/index.ts";
 import type { ForegroundLifecycleAdapter } from "./foreground-lifecycle-adapter.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import type { RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import type { SessionRuntimeAdmissionController } from "./session-runtime-admission-controller.ts";
-import { hasRunningBackgroundedToolCall } from "./session-settlement.ts";
-import type { SessionWorkState } from "./session-work-state.ts";
+import type { SessionWorkerState } from "./session-work-state.ts";
 
 /** Stages queued `nextTurn` messages for a submission and returns a rollback callback for unpersisted messages. */
 export function stageNextTurnMessages(
@@ -56,10 +54,9 @@ export interface AgentSessionMessageDeliveryPorts {
 	foregroundRecovery(): ForegroundRecoveryController;
 	foregroundLifecycle(): ForegroundLifecycleAdapter;
 	queueSessionMutation(commit: () => void): Promise<void>;
-	backgroundToolTasks(): BackgroundToolTaskController;
 	agent(): Agent;
 	pendingNextTurnMessages(): CustomMessage[];
-	getSessionWorkState(): SessionWorkState;
+	getSessionWorkState(): Pick<SessionWorkerState, "phase" | "foregroundBusy" | "hasRunningTool">;
 	sendCustomMessage(
 		message: Pick<CustomMessage, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
@@ -145,26 +142,21 @@ export class AgentSessionMessageDelivery {
 				// Commit, project and release its short lease in one step before another prompt can claim it.
 				const acquired = runtimeLease && foreground.tryAcquireSubmission(runtimeLease);
 				try {
-					if (
-						this.shouldQueueForForeground(submissionLease ?? acquired) ||
-						hasRunningBackgroundedToolCall(this.ports.backgroundToolTasks().list())
-					) {
+					if (this.shouldQueueForForeground(submissionLease ?? acquired)) {
 						this.queueCustomMessage(appMessage, deliverAs);
 						return;
 					}
+					let committedError: SessionAppendCommittedError | undefined;
 					try {
 						this.ports.foregroundLifecycle().appendCustomMessage(appMessage);
 					} catch (error) {
-						if (error instanceof SessionAppendCommittedError) {
-							this.ports.agent().appendMessage(appMessage);
-							this.ports.emit({ type: "message_start", message: appMessage });
-							this.ports.emit({ type: "message_end", message: appMessage });
-						}
-						throw error;
+						if (!(error instanceof SessionAppendCommittedError)) throw error;
+						committedError = error;
 					}
 					this.ports.agent().appendMessage(appMessage);
 					this.ports.emit({ type: "message_start", message: appMessage });
 					this.ports.emit({ type: "message_end", message: appMessage });
+					if (committedError) throw committedError;
 				} finally {
 					if (acquired) foreground.releaseSubmission(acquired);
 				}
@@ -179,6 +171,8 @@ export class AgentSessionMessageDelivery {
 
 	private shouldQueueForForeground(submissionLease?: ForegroundSubmissionLease): boolean {
 		const state = this.ports.getSessionWorkState();
+		// Even a fresh submission lease cannot insert a message between a detached tool call and its result.
+		if (state.hasRunningTool) return true;
 		return (
 			state.phase !== "continuation_armed" &&
 			state.foregroundBusy &&

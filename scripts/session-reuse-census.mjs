@@ -26,9 +26,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE } from "../packages/coding-agent/src/core/proof/proof-sheet.ts";
-import { cacheLaneKey } from "../packages/coding-agent/src/core/context/cache-observation-recorder.ts";
+import { addIdleHolderRole, cacheLaneKey, cacheRetention } from "../packages/coding-agent/src/core/context/cache-observation-recorder.ts";
 import { priceCompaction } from "../packages/coding-agent/src/core/compaction/early-compaction-economics.ts";
 import {
+	cachePromptCounts,
 	laneParts,
 	lineageEpisodes,
 	medianRemainingRequests,
@@ -36,7 +37,7 @@ import {
 	predictRetainedWithError,
 	survivalCurve,
 } from "../packages/coding-agent/src/core/context/cache-survival.ts";
-import { listSessionFiles, messageText, parseSessionEntries } from "./session-stats-common.mjs";
+import { censusMedian as median, discreteQuantiles, listSessionFiles, messageText, parseSessionEntries } from "./session-stats-common.mjs";
 
 export const HOST_RECORD_KINDS = [
 	"path_alias_legend",
@@ -60,26 +61,8 @@ const WIPE_RATIO = 0.3;
 const WIPE_MIN_PREVIOUS_PROMPT = 10_000;
 const MISS_MAX_CACHE_READ = 1_000;
 
-function median(values) {
-	if (values.length === 0) return Number.NaN;
-	const sorted = [...values].sort((a, b) => a - b);
-	const mid = Math.floor(sorted.length / 2);
-	return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-function quantile(values, q) {
-	if (values.length === 0) return Number.NaN;
-	const sorted = [...values].sort((a, b) => a - b);
-	return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
-}
-
 function recordKind(entry) {
-	if (entry.type === "message") {
-		const role = entry.message?.role;
-		if (role === "user") return "user";
-		if (role === "toolResult") return "toolResult";
-		return role ?? "message";
-	}
+	if (entry.type === "message") return entry.message?.role ?? "message";
 	if (entry.type === "custom_message" || entry.type === "custom") return `${entry.type}:${entry.customType ?? "?"}`;
 	return entry.type ?? "?";
 }
@@ -139,36 +122,23 @@ export function censusEntries(entries) {
 			record.distinct.add(text);
 			records.set(kind, record);
 		}
-		if (entry.type !== "message") {
+		if (entry.type !== "message" || entry.message?.role !== "assistant") {
+			if (entry.type === "message" && entry.message?.role === "toolResult") toolResultChars += messageText(entry.message.content).length;
 			between.push(recordKind(entry));
 			return;
 		}
-		const message = entry.message ?? {};
-		if (message.role === "toolResult") {
-			toolResultChars += messageText(message.content).length;
-			between.push("toolResult");
-			return;
-		}
-		if (message.role === "user") {
-			between.push("user");
-			return;
-		}
-		if (message.role !== "assistant") {
-			between.push(recordKind(entry));
-			return;
-		}
+		const message = entry.message;
 		for (const part of Array.isArray(message.content) ? message.content : []) {
 			if (part?.type === "text") assistantChars += String(part.text ?? "").length;
 			else if (part?.type === "toolCall") assistantChars += JSON.stringify(part.arguments ?? {}).length;
 		}
 		const usage = message.usage ?? {};
-		const prompt = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+		const { prompt, cacheRead } = cachePromptCounts(usage);
 		if (prompt <= 0) {
 			between = [];
 			return;
 		}
 		const model = `${message.provider ?? "?"}/${message.model ?? "?"}`;
-		const cacheRead = usage.cacheRead ?? 0;
 		const wipe =
 			previous !== undefined &&
 			previous.model === model &&
@@ -238,15 +208,15 @@ export function censusEntries(entries) {
 }
 
 export function summarize(requests) {
-	const ttfts = requests.map((r) => r.ttft).filter((v) => typeof v === "number");
+	const [ttftP50, ttftP90] = discreteQuantiles(requests.map((r) => r.ttft).filter((v) => typeof v === "number"), 0.5, 0.9);
 	return {
 		n: requests.length,
 		p50Reuse: median(requests.map((r) => r.reuse)),
 		shareHigh: requests.length ? requests.filter((r) => r.reuse >= 0.9).length / requests.length : Number.NaN,
 		wipes: requests.filter((r) => r.wipe).length,
 		misses: requests.filter((r) => r.miss).length,
-		ttftP50: quantile(ttfts, 0.5),
-		ttftP90: quantile(ttfts, 0.9),
+		ttftP50,
+		ttftP90,
 		cost: requests.reduce((sum, r) => sum + r.cost, 0),
 		maxPrompt: requests.reduce((max, r) => Math.max(max, r.prompt), 0),
 		p50PromptRatio: median(requests.map((r) => r.promptRatio)),
@@ -254,19 +224,14 @@ export function summarize(requests) {
 }
 
 export function groupSummaries(requests) {
-	const groups = new Map();
-	for (const request of requests) {
-		const list = groups.get(request.group) ?? [];
-		list.push(request);
-		groups.set(request.group, list);
-	}
+	const groups = Map.groupBy(requests, (request) => request.group);
 	return [...groups].map(([group, list]) => ({ group, ...summarize(list) }));
 }
 
 /** Evaluate gate thresholds against one census. Returns the failing checks (empty = pass). */
-export function evaluateGate(census, thresholds) {
+export function evaluateGate(census, thresholds, summaries = groupSummaries(census.requests)) {
 	const failures = [];
-	const groups = new Map(groupSummaries(census.requests).map((g) => [g.group, g]));
+	const groups = new Map(summaries.map((g) => [g.group, g]));
 	const toolLoop = groups.get("tool_loop");
 	if (thresholds.toolLoopP50Reuse !== undefined && toolLoop && toolLoop.p50Reuse < thresholds.toolLoopP50Reuse) {
 		failures.push(`tool_loop p50 reuse ${toolLoop.p50Reuse.toFixed(2)} < ${thresholds.toolLoopP50Reuse}`);
@@ -311,7 +276,7 @@ export function survivalEntries(entries) {
 	const lanes = new Map();
 	let snapshot;
 	let lineage = "root";
-	let between = [];
+	let holder = "host";
 	let lastPrompt;
 	let pendingCompaction;
 	const compactionRatios = [];
@@ -323,41 +288,28 @@ export function survivalEntries(entries) {
 		if (entry.type === "compaction") {
 			lineage = entry.id ?? `compaction@${entry.timestamp}`;
 			pendingCompaction = lastPrompt !== undefined ? { output: entry.usage?.output } : undefined;
-			between.push("compaction");
 			continue;
 		}
-		if (entry.type !== "message") {
-			between.push(recordKind(entry));
+		if (entry.type !== "message" || entry.message?.role !== "assistant") {
+			holder = addIdleHolderRole(holder, recordKind(entry));
 			continue;
 		}
-		const message = entry.message ?? {};
-		if (message.role !== "assistant") {
-			between.push(message.role === "user" ? "user" : message.role === "toolResult" ? "toolResult" : recordKind(entry));
-			continue;
-		}
+		const message = entry.message;
 		const usage = message.usage ?? {};
-		const cacheRead = usage.cacheRead ?? 0;
-		const prompt = (usage.input ?? 0) + cacheRead + (usage.cacheWrite ?? 0);
+		const { prompt, cacheRead } = cachePromptCounts(usage);
 		if (prompt <= 0 || typeof message.timestamp !== "number") {
-			between = [];
+			holder = "host";
 			continue;
 		}
 		const lane = cacheLaneKey(message.api ?? "?", message.provider ?? "?", message.model ?? "?");
 		const previous = lanes.get(lane);
 		const matched =
 			snapshot && cacheLaneKey(snapshot.api, snapshot.provider, snapshot.modelId) === lane ? snapshot : undefined;
-		const prefixIntact =
-			matched?.prefixIntact === true ? "true" : matched?.prefixIntact === false ? "false" : "unknown";
-		const gapMs = previous ? Math.max(0, message.timestamp - previous.endedAt) : undefined;
-		const retained = previous && previous.prompt > 0 ? Math.min(1, Math.max(0, cacheRead / previous.prompt)) : undefined;
 		const observation = {
 			lane,
 			observedAt: message.timestamp,
 			promptTokens: prompt,
-			cacheReadTokens: cacheRead,
-			prefixIntact,
-			...(gapMs !== undefined ? { gapMs } : {}),
-			...(retained !== undefined ? { retained } : {}),
+			...cacheRetention(previous, message.timestamp, cacheRead, typeof matched?.prefixIntact === "boolean" ? matched.prefixIntact : undefined),
 		};
 		observations.push(observation);
 		if (pendingCompaction && lastPrompt > 0) {
@@ -371,15 +323,15 @@ export function survivalEntries(entries) {
 		requests.push({
 			observation,
 			lineage,
-			holder: between.includes("user") ? "owner" : between.includes("toolResult") ? "tool" : "host",
-			previousPrompt: previous?.prompt,
+			holder,
+			previousPrompt: previous?.promptTokens,
 			cost: usage.cost ?? {},
 			usage,
 		});
-		lanes.set(lane, { prompt, endedAt: message.streamEndAt ?? message.timestamp });
+		lanes.set(lane, { promptTokens: prompt, respondedAt: message.streamEndAt ?? message.timestamp });
 		lastPrompt = prompt;
 		snapshot = undefined;
-		between = [];
+		holder = "host";
 	}
 	return { observations, requests, compactionRatios };
 }
@@ -482,12 +434,7 @@ export function coldResumeCounterfactual(census, curves, settings, outcome) {
 	let compacted = 0;
 	let policyNetUsd = 0;
 	const compactedLineages = new Set();
-	const byLineage = new Map();
-	census.requests.forEach((request, index) => {
-		const list = byLineage.get(request.lineage) ?? [];
-		list.push(index);
-		byLineage.set(request.lineage, list);
-	});
+	const byLineage = Map.groupBy(census.requests.keys(), (index) => census.requests[index].lineage);
 	census.requests.forEach((request, index) => {
 		const o = request.observation;
 		if (o.gapMs === undefined || request.previousPrompt === undefined || request.holder !== "owner") return;
@@ -560,14 +507,15 @@ function runSurvival(targets, writeCalibration) {
 	const outputRatio = median(census.compactionRatios.map((r) => r.outputRatio).filter((v) => typeof v === "number"));
 	const ended = census.episodes.filter((e) => e.ended).map((e) => e.requests);
 	console.log(
-		`lineages: ${census.episodes.length} (median ${fmt(median(ended), 0)} requests, p90 ${fmt(quantile(ended, 0.9), 0)}); prompt after compaction over before: median ${fmt(summaryRatio)} over ${ratios.length}`,
+		`lineages: ${census.episodes.length} (median ${fmt(median(ended), 0)} requests, p90 ${fmt(discreteQuantiles(ended, 0.9)[0], 0)}); prompt after compaction over before: median ${fmt(summaryRatio)} over ${ratios.length}`,
 	);
 	console.log(
 		`  median remaining requests given elapsed: ${[1, 5, 20, 50, 100, 200].map((e) => `${e}:${medianRemainingRequests(census.episodes, e) ?? "-"}`).join(" ")}`,
 	);
 	for (const holder of ["owner", "tool", "host"]) {
 		const gaps = census.requests.filter((r) => r.holder === holder && r.observation.gapMs !== undefined).map((r) => r.observation.gapMs);
-		console.log(`  return gap held by ${holder.padEnd(5)} n=${String(gaps.length).padStart(5)} p50=${formatGap(quantile(gaps, 0.5))} p90=${formatGap(quantile(gaps, 0.9))}`);
+		const [p50, p90] = discreteQuantiles(gaps, 0.5, 0.9);
+		console.log(`  return gap held by ${holder.padEnd(5)} n=${String(gaps.length).padStart(5)} p50=${formatGap(p50)} p90=${formatGap(p90)}`);
 	}
 	if (Number.isFinite(summaryRatio) && Number.isFinite(outputRatio)) {
 		const counterfactual = coldResumeCounterfactual(census, curves, settings, { afterRatio: summaryRatio, outputRatio });
@@ -639,15 +587,11 @@ function main(argv) {
 		const name = `${path.basename(file).slice(0, 16)} ${census.runtimeVersion ?? "?"}`;
 		printSummaryRow(name, summarize(census.requests));
 		if (options.byModel) {
-			const byModel = new Map();
-			for (const request of census.requests) {
-				const list = byModel.get(request.model) ?? [];
-				list.push(request);
-				byModel.set(request.model, list);
-			}
+			const byModel = Map.groupBy(census.requests, (request) => request.model);
 			for (const [model, list] of byModel) printSummaryRow(`  ${model}`, summarize(list));
 		}
-		for (const group of groupSummaries(census.requests)) {
+		const groups = groupSummaries(census.requests);
+		for (const group of groups) {
 			printSummaryRow(`  ${group.group} (ratio ${fmt(group.p50PromptRatio)})`, group);
 		}
 		if (options.wipes) {
@@ -668,7 +612,7 @@ function main(argv) {
 			}
 		}
 		if (options.gate) {
-			const failures = evaluateGate(census, options.gate);
+			const failures = evaluateGate(census, options.gate, groups);
 			for (const failure of failures) console.log(`    GATE FAIL ${failure}`);
 			if (failures.length > 0) gateFailed = true;
 		}

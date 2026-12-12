@@ -1,6 +1,7 @@
-import path from "node:path";
+import { formatModelBinding } from "../models/model-identity.ts";
 import { describeToolCapabilityAuthority, resolveProfileToolCapabilities } from "../tool-capability-policy.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { duplicateStrings, hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { isWorkerAuthorityPath } from "./bounded-string-array.ts";
 import type {
 	ExecutionGrant,
 	OrchestrationDispatchRequest,
@@ -23,6 +24,7 @@ import {
 	MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH,
 	MAX_ORCHESTRATION_PROCESS_OUTPUT_BYTES,
 	MAX_WORKER_AUTHORITY_PATH_LENGTH,
+	MAX_WORKER_AUTHORITY_PATHS,
 	ORCHESTRATION_SCHEMA_VERSION,
 	ORCHESTRATION_THINKING_LEVELS,
 	toJsonObject,
@@ -59,16 +61,6 @@ export class OrchestrationProfileError extends Error {
 		super(message);
 		this.name = "OrchestrationProfileError";
 	}
-}
-
-function duplicateStrings(values: readonly string[]): string[] {
-	const seen = new Set<string>();
-	const duplicates = new Set<string>();
-	for (const value of values) {
-		if (seen.has(value)) duplicates.add(value);
-		seen.add(value);
-	}
-	return [...duplicates];
 }
 
 export function parseOrchestrationDispatchRequest(value: unknown): OrchestrationDispatchRequest {
@@ -181,26 +173,14 @@ export function validateOrchestrationProfile(profile: OrchestrationProfile): voi
 	) {
 		throw new OrchestrationProfileError(`Profile '${profile.profileId}' timestamps are invalid.`);
 	}
-	if (
-		profile.workspacePath !== undefined &&
-		(!profile.workspacePath.trim() ||
-			profile.workspacePath.length > MAX_WORKER_AUTHORITY_PATH_LENGTH ||
-			(!path.isAbsolute(profile.workspacePath) && !path.win32.isAbsolute(profile.workspacePath)))
-	) {
+	if (profile.workspacePath !== undefined && !isWorkerAuthorityPath(profile.workspacePath)) {
 		throw new OrchestrationProfileError(`Profile '${profile.profileId}' workspacePath must be an absolute path.`);
 	}
 	for (const [label, roots] of [
 		["writePaths", profile.writePaths],
 		["readPaths", profile.readPaths],
 	] as const) {
-		if (
-			roots?.some(
-				(entry) =>
-					!entry.trim() ||
-					entry.length > MAX_WORKER_AUTHORITY_PATH_LENGTH ||
-					(!path.isAbsolute(entry) && !path.win32.isAbsolute(entry)),
-			)
-		)
+		if (roots !== undefined && (roots.length > MAX_WORKER_AUTHORITY_PATHS || !roots.every(isWorkerAuthorityPath)))
 			throw new OrchestrationProfileError(`Profile '${profile.profileId}' ${label} must be absolute paths.`);
 	}
 	for (const [label, values] of [
@@ -250,9 +230,7 @@ export function validateOrchestrationProfile(profile: OrchestrationProfile): voi
 			throw new OrchestrationProfileError(`Profile '${profile.profileId}' contains an invalid model binding.`);
 		}
 	}
-	const duplicateModels = duplicateStrings(
-		profile.modelPolicy.candidates.map((candidate) => `${candidate.provider}/${candidate.modelId}`),
-	);
+	const duplicateModels = duplicateStrings(profile.modelPolicy.candidates.map(formatModelBinding));
 	if (duplicateModels.length > 0) {
 		throw new OrchestrationProfileError(
 			`Profile '${profile.profileId}' contains duplicate model candidates: ${duplicateModels.join(", ")}.`,
@@ -452,29 +430,9 @@ export function parseOrchestrationProfile(value: unknown, sourcePath?: string): 
 		(value.readOnly !== undefined && typeof value.readOnly !== "boolean") ||
 		(value.reportsProgress !== undefined && typeof value.reportsProgress !== "boolean") ||
 		(value.shellReadOnly !== undefined && typeof value.shellReadOnly !== "boolean") ||
-		(value.workspacePath !== undefined &&
-			(typeof value.workspacePath !== "string" ||
-				!value.workspacePath.trim() ||
-				value.workspacePath.length > MAX_WORKER_AUTHORITY_PATH_LENGTH ||
-				(!path.isAbsolute(value.workspacePath) && !path.win32.isAbsolute(value.workspacePath)))) ||
-		(value.writePaths !== undefined &&
-			(!isStringArray(value.writePaths) ||
-				value.writePaths.length > MAX_ORCHESTRATION_COLLECTION_LENGTH ||
-				!value.writePaths.every(
-					(entry) =>
-						entry.trim().length > 0 &&
-						entry.length <= MAX_WORKER_AUTHORITY_PATH_LENGTH &&
-						(path.isAbsolute(entry) || path.win32.isAbsolute(entry)),
-				))) ||
-		(value.readPaths !== undefined &&
-			(!isStringArray(value.readPaths) ||
-				value.readPaths.length > MAX_ORCHESTRATION_COLLECTION_LENGTH ||
-				!value.readPaths.every(
-					(entry) =>
-						entry.trim().length > 0 &&
-						entry.length <= MAX_WORKER_AUTHORITY_PATH_LENGTH &&
-						(path.isAbsolute(entry) || path.win32.isAbsolute(entry)),
-				))) ||
+		(value.workspacePath !== undefined && typeof value.workspacePath !== "string") ||
+		(value.writePaths !== undefined && !isStringArray(value.writePaths, MAX_WORKER_AUTHORITY_PATH_LENGTH)) ||
+		(value.readPaths !== undefined && !isStringArray(value.readPaths, MAX_WORKER_AUTHORITY_PATH_LENGTH)) ||
 		!isStringArray(value.resourceProfileNames) ||
 		!isStringArray(value.dispatchProfileIds) ||
 		!Number.isSafeInteger(value.maxConcurrent) ||
@@ -567,51 +525,58 @@ function freezeProfile(profile: OrchestrationProfile): OrchestrationProfile {
 export class OrchestrationProfileRegistry {
 	private readonly profiles = new Map<string, OrchestrationProfile>();
 
-	constructor(profiles: readonly OrchestrationProfile[] = []) {
-		for (const profile of profiles) this.register(profile);
-		for (const profile of this.profiles.values()) {
-			for (const dispatchedProfileId of profile.dispatchProfileIds) {
-				const target = this.profiles.get(dispatchedProfileId);
-				if (!target) {
-					throw new OrchestrationProfileError(
-						`Profile '${profile.profileId}' dispatches missing profile '${dispatchedProfileId}'.`,
-					);
-				}
+	constructor(
+		profiles: readonly OrchestrationProfile[] = [],
+		onInvalidLink?: (profile: OrchestrationProfile, message: string) => void,
+	) {
+		// Resolve forward references only after indexing the whole batch. Removing a target can orphan its callers.
+		for (const profile of profiles) this.insert(profile, false);
+		let removed: boolean;
+		do {
+			removed = false;
+			for (const profile of this.profiles.values()) {
+				const message = this.invalidLink(profile);
+				if (!message) continue;
+				if (!onInvalidLink) throw new OrchestrationProfileError(message);
+				onInvalidLink(profile, message);
+				this.profiles.delete(profile.profileId);
+				removed = true;
 			}
-			if (profile.verificationProfileId) {
-				const verifier = this.profiles.get(profile.verificationProfileId);
-				if (!verifier) {
-					throw new OrchestrationProfileError(
-						`Profile '${profile.profileId}' requires missing verifier profile '${profile.verificationProfileId}'.`,
-					);
-				}
-				if (verifier.role !== "verifier") {
-					throw new OrchestrationProfileError(
-						`Profile '${profile.profileId}' verificationProfileId '${profile.verificationProfileId}' is not a verifier.`,
-					);
-				}
-			}
-			if (profile.role === "orchestrator") {
-				for (const dispatchedProfileId of profile.dispatchProfileIds) {
-					const worker = this.profiles.get(dispatchedProfileId);
-					if (
-						worker?.verificationProfileId &&
-						!profile.dispatchProfileIds.includes(worker.verificationProfileId)
-					) {
-						throw new OrchestrationProfileError(
-							`Orchestrator '${profile.profileId}' dispatches '${worker.profileId}' but not its verifier '${worker.verificationProfileId}'.`,
-						);
-					}
-				}
-			}
-		}
+		} while (removed);
 	}
 
+	private invalidLink(profile: OrchestrationProfile): string | undefined {
+		const { profileId, dispatchProfileIds, verificationProfileId } = profile;
+		for (const id of dispatchProfileIds) {
+			const target = this.profiles.get(id);
+			if (!target) return `Profile '${profileId}' dispatches missing profile '${id}'.`;
+			if (target.role === "orchestrator")
+				return `Profile '${profileId}' cannot dispatch another orchestrator '${id}'.`;
+			if (target.verificationProfileId && !dispatchProfileIds.includes(target.verificationProfileId)) {
+				return `Orchestrator '${profileId}' dispatches '${id}' but not its verifier '${target.verificationProfileId}'.`;
+			}
+		}
+		if (verificationProfileId) {
+			const verifier = this.profiles.get(verificationProfileId);
+			if (!verifier) return `Profile '${profileId}' requires missing verifier profile '${verificationProfileId}'.`;
+			if (verifier.role !== "verifier")
+				return `Profile '${profileId}' verificationProfileId '${verificationProfileId}' is not a verifier.`;
+		}
+		return undefined;
+	}
+
+	/** Register one profile whose dependencies already exist. Use the constructor for forward references. */
 	register(profile: OrchestrationProfile): void {
+		this.insert(profile, true);
+	}
+
+	private insert(profile: OrchestrationProfile, checkLinks: boolean): void {
 		validateOrchestrationProfile(profile);
 		if (this.profiles.has(profile.profileId)) {
 			throw new OrchestrationProfileError(`Duplicate orchestration profile '${profile.profileId}'.`);
 		}
+		const message = checkLinks && this.invalidLink(profile);
+		if (message) throw new OrchestrationProfileError(message);
 		this.profiles.set(profile.profileId, freezeProfile(profile));
 	}
 

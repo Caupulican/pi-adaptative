@@ -1,13 +1,9 @@
 import { registerImagesApiProvider } from "../../images-api-registry.ts";
 import type { AssistantImages, ImagesContext, ImagesFunction, ImagesModel, ImagesOptions } from "../../types.ts";
+import { lazyModule } from "../../utils/source-registry.ts";
 import { generateImagesOpenAICodex } from "./openai-codex.ts";
-import type { generateImagesOpenRouter as generateImagesOpenRouterFunction } from "./openrouter.ts";
 
-interface OpenRouterImagesProviderModule {
-	generateImagesOpenRouter: typeof generateImagesOpenRouterFunction;
-}
-
-let openRouterImagesProviderModulePromise: Promise<OpenRouterImagesProviderModule> | undefined;
+const loadOpenRouter = lazyModule(() => import("./openrouter.ts"));
 
 function createLazyLoadErrorImages(model: ImagesModel<"openrouter-images">, error: unknown): AssistantImages {
 	return {
@@ -21,20 +17,13 @@ function createLazyLoadErrorImages(model: ImagesModel<"openrouter-images">, erro
 	};
 }
 
-function loadOpenRouterImagesProviderModule(): Promise<OpenRouterImagesProviderModule> {
-	openRouterImagesProviderModulePromise ||= import("./openrouter.ts").then(
-		(module) => module as OpenRouterImagesProviderModule,
-	);
-	return openRouterImagesProviderModulePromise;
-}
-
 export const generateImagesOpenRouter: ImagesFunction<"openrouter-images", ImagesOptions> = async (
 	model: ImagesModel<"openrouter-images">,
 	context: ImagesContext,
 	options?: ImagesOptions,
 ) => {
 	try {
-		const module = await loadOpenRouterImagesProviderModule();
+		const module = await loadOpenRouter();
 		return await module.generateImagesOpenRouter(model, context, options);
 	} catch (error) {
 		return createLazyLoadErrorImages(model, error);

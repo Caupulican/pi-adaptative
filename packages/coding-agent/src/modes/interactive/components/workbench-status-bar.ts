@@ -5,7 +5,7 @@ import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { PullRequestView } from "../../../core/pull-request-view.ts";
 import { type ThemeColor, theme } from "../../../presentation/theme-model.ts";
 import { isOfflineModeEnabled } from "../../../utils/managed-tool-policy.ts";
-import { formatTokens } from "./footer.ts";
+import { footerCacheStatus, formatTokens, styleFastBadge } from "./footer.ts";
 import { paintGauge, selfCompactionGauge } from "./self-compaction-gauge.ts";
 import { type ActiveQuotaWindows, formatQuotaStatus, formatResetCountdown } from "./usage-window-status.ts";
 
@@ -112,17 +112,17 @@ function formatCacheSegment(
 	mode: CacheDetailMode,
 ): string {
 	if (mode === "none") return "";
+	const cache = footerCacheStatus(cacheHitPercent, cacheRemainingMs);
 	const parts: string[] = [];
-	if (cacheHitPercent !== undefined && Number.isFinite(cacheHitPercent)) {
-		const pct = Math.max(0, Math.min(100, Math.round(cacheHitPercent)));
-		parts.push(theme.fg("muted", interfaceText().frame.footer.cacheHitRate(pct)));
-	}
-	if (mode === "full" && cacheRemainingMs !== undefined && Number.isFinite(cacheRemainingMs) && cacheRemainingMs > 0) {
-		const seconds = Math.ceil(cacheRemainingMs / 1000);
-		const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-		parts.push(theme.fg(cacheRemainingMs < 60_000 ? "warning" : "muted", `◷ ${clock}`));
+	if (cache.hitText) parts.push(theme.fg("muted", cache.hitText));
+	if (mode === "full" && cache.live) {
+		parts.push(theme.fg(cache.expiring ? "warning" : "muted", `◷ ${cache.clock}`));
 	}
 	return parts.join(" ");
+}
+
+function statusLabel(tone: ThemeColor, label: string) {
+	return { text: theme.fg(tone, label), width: visibleWidth(label) };
 }
 
 function formatRightSide(input: Omit<WorkbenchStatusLineInput, "columns">): {
@@ -131,18 +131,12 @@ function formatRightSide(input: Omit<WorkbenchStatusLineInput, "columns">): {
 	width: number;
 } {
 	const parts: Array<{ text: string; width: number }> = [];
-	if (input.offline ?? isOfflineModeEnabled()) {
-		const offlineLabel = interfaceText().common.offline;
-		parts.push({ text: theme.fg("warning", offlineLabel), width: visibleWidth(offlineLabel) });
-	}
-	if (!input.mouseMode) {
-		const label = interfaceText().panes.terminalMouse;
-		parts.push({ text: theme.fg("muted", label), width: visibleWidth(label) });
-	}
+	if (input.offline ?? isOfflineModeEnabled()) parts.push(statusLabel("warning", interfaceText().common.offline));
+	if (!input.mouseMode) parts.push(statusLabel("muted", interfaceText().panes.terminalMouse));
 	if (input.model) {
 		const badge = input.model.fast ? interfaceText().frame.footer.fastBadge : "";
 		const modelStyled = theme.fg("text", input.model.name);
-		const badgeStyled = badge ? ` ${theme.bg("selectedBg", theme.bold(theme.fg("accent", badge)))}` : "";
+		const badgeStyled = badge ? ` ${styleFastBadge(badge)}` : "";
 		parts.push({
 			text: `${modelStyled}${badgeStyled}`,
 			width: visibleWidth(input.model.name) + (badge ? 1 + visibleWidth(badge) : 0),
@@ -273,14 +267,7 @@ function buildStatusCacheKey(
 	const model = input.model;
 	const cv = input.contextView;
 	const quota = input.quota;
-	const cacheHitPercent =
-		input.cacheHitPercent !== undefined && Number.isFinite(input.cacheHitPercent)
-			? Math.max(0, Math.min(100, Math.round(input.cacheHitPercent)))
-			: undefined;
-	const hasRemaining =
-		input.cacheRemainingMs !== undefined && Number.isFinite(input.cacheRemainingMs) && input.cacheRemainingMs > 0;
-	const cacheRemainingSec = hasRemaining ? Math.ceil(input.cacheRemainingMs! / 1000) : 0;
-	const cacheWarning = hasRemaining && input.cacheRemainingMs! < 60_000;
+	const cache = footerCacheStatus(input.cacheHitPercent, input.cacheRemainingMs);
 	const fiveHourCountdown =
 		quota?.fiveHour?.resetsAt !== undefined ? formatResetCountdown(quota.fiveHour.resetsAt, now) : "";
 	const weeklyCountdown =
@@ -298,9 +285,9 @@ function buildStatusCacheKey(
 		model?.name,
 		model?.thinking,
 		Boolean(model?.fast),
-		cacheHitPercent,
-		cacheRemainingSec,
-		cacheWarning,
+		cache.percent,
+		cache.live ? cache.clock : undefined,
+		cache.expiring,
 		Boolean(cv),
 		cv?.contextWindow,
 		cv?.usedTokens,

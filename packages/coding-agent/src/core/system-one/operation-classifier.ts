@@ -15,6 +15,7 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import nodePath from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 import { commandFromToolArgs } from "../acquisition/acquisition-boundary.ts";
 import { computeScriptFileHash } from "../automation/task-automation-hash.ts";
 import { classifyAllEdgeOperations, shellInvocations } from "../autonomy/edge-policy.ts";
@@ -22,6 +23,7 @@ import { safeRealpathSync } from "../autonomy/path-scope.ts";
 import type { SemanticEvaluationOccupancy } from "../decision/engine.ts";
 import { type NoulReading, noulBand } from "../decision/noul.ts";
 import { programOverOwnerWords } from "../security/owner-paste-boundary.ts";
+import { noulProbability } from "./answer-acceptance.ts";
 import { decideByAuthority, type JudgmentReading } from "./authority-line.ts";
 import type {
 	SemanticDecisionTrace,
@@ -55,14 +57,15 @@ export interface OperationJudgmentIdentity {
 	readonly invocations: readonly OperationInvocationIdentity[];
 }
 
-/** Tools that run arbitrary commands or code: what they do is only known by reading them. */
-const OPERATION_TOOLS: Readonly<Record<string, JudgedOperationKind>> = {
-	bash: "shell",
-	run_process: "shell",
-	powershell: "shell",
-	python: "code",
-};
-const WRITE_TOOLS = new Set(["write", "edit"]);
+/** The judgment a tool can require. Typed writes qualify only when their path falls outside the caller's roots. */
+export const OPERATION_TOOLS: ReadonlyMap<string, JudgedOperationKind> = new Map([
+	["bash", "shell"],
+	["run_process", "shell"],
+	["powershell", "shell"],
+	["python", "code"],
+	["write", "write_outside_task"],
+	["edit", "write_outside_task"],
+]);
 
 const SCRIPT_INTERPRETERS = new Set([
 	"bash",
@@ -158,7 +161,7 @@ function invocationIdentity(argv: readonly string[], cwd: string, scopeCwd: stri
 	};
 }
 
-function processArgv(args: unknown): string[] | undefined {
+export function processArgv(args: unknown): string[] | undefined {
 	const record = args as { executable?: unknown; args?: unknown } | undefined;
 	if (typeof record?.executable !== "string" || !record.executable.trim()) return undefined;
 	return [
@@ -196,6 +199,19 @@ function describedOperation(toolName: string, args: unknown): string | undefined
 	return argv?.map((argument) => JSON.stringify(argument)).join(" ");
 }
 
+export function outsideWriteOperation(
+	toolName: string,
+	args: unknown,
+	cwd: string,
+	roots: readonly string[],
+): string | undefined {
+	const path = (args as { path?: unknown } | undefined)?.path;
+	if (typeof path !== "string" || !path.trim()) return undefined;
+	const resolved = nodePath.resolve(cwd, path);
+	if (roots.some((root) => isRelativeLabel(nodePath.relative(nodePath.resolve(root), resolved)))) return undefined;
+	return `${toolName} ${resolved}`;
+}
+
 /**
  * Which calls System One must judge. `decided` covers what the edge already owns, tools that cannot
  * have effects, and writes inside the task (or the temp directory); everything else is judged.
@@ -214,41 +230,19 @@ export function triageOperation(input: {
 		scopeCwd: input.scopeCwd,
 	});
 	if (edge.length > 0) return { kind: "decided" };
-	const operationKind = OPERATION_TOOLS[input.toolName];
-	if (operationKind) {
-		const operation = describedOperation(input.toolName, input.args);
-		return operation
-			? {
-					kind: "judged",
-					operationKind,
-					operation,
-					identity: operationIdentity(input.toolName, input.args, operation, input.cwd, input.scopeCwd),
-				}
-			: { kind: "decided" };
-	}
-	if (WRITE_TOOLS.has(input.toolName)) {
-		const path = (input.args as { path?: unknown } | undefined)?.path;
-		if (typeof path !== "string" || !path.trim()) return { kind: "decided" };
-		const resolved = nodePath.resolve(input.cwd, path);
-		const inside = (root: string) => {
-			const relative = nodePath.relative(nodePath.resolve(root), resolved);
-			return relative === "" || (!relative.startsWith("..") && !nodePath.isAbsolute(relative));
-		};
-		if (inside(input.scopeCwd) || inside(input.tempDir)) return { kind: "decided" };
-		return {
-			kind: "judged",
-			operationKind: "write_outside_task",
-			operation: `${input.toolName} ${resolved}`,
-			identity: operationIdentity(
-				input.toolName,
-				input.args,
-				`${input.toolName} ${resolved}`,
-				input.cwd,
-				input.scopeCwd,
-			),
-		};
-	}
-	return { kind: "decided" };
+	const operationKind = OPERATION_TOOLS.get(input.toolName);
+	if (!operationKind) return { kind: "decided" };
+	const operation =
+		operationKind === "write_outside_task"
+			? outsideWriteOperation(input.toolName, input.args, input.cwd, [input.scopeCwd, input.tempDir])
+			: describedOperation(input.toolName, input.args);
+	if (!operation) return { kind: "decided" };
+	return {
+		kind: "judged",
+		operationKind,
+		operation,
+		identity: operationIdentity(input.toolName, input.args, operation, input.cwd, input.scopeCwd),
+	};
 }
 
 /** The questions, one condition each, high meaning yes (TypeSafe's Noul rules). */
@@ -374,11 +368,6 @@ export function operationJudgmentReading(judgmentId: string): SemanticTraceReadi
 	return (OPERATION_EFFECT_IDS as readonly string[]).includes(id) ? EFFECT_READING : undefined;
 }
 
-function probability(answer: unknown): number | undefined {
-	const noul = (answer as { noul?: unknown } | undefined)?.noul;
-	return typeof noul === "number" && Number.isFinite(noul) && noul >= 0 && noul <= 1 ? noul : undefined;
-}
-
 /** The four effect questions: what the operation does, whatever the owner asked for. */
 export const OPERATION_EFFECT_IDS = [
 	"leaves_machine",
@@ -398,34 +387,30 @@ export type OperationEffectReading = Readonly<Record<OperationEffectId, number |
  * The state every operation question sees. The four effect questions read only `operation.*`; only
  * `request_authorizes` reads `request`, which is what lets an effect reading be reused across turns.
  */
-function operationState(triage: Extract<OperationTriage, { kind: "judged" }>, toolName: string, request: string) {
-	return {
-		operation: {
-			tool: toolName,
-			command: triage.operation,
-			kind: triage.operationKind,
-			...triage.identity,
-		},
-		request: request || "(no request recorded)",
-	};
+function operationState({ triage, toolName }: OperationEntry) {
+	return { tool: toolName, command: triage.operation, kind: triage.operationKind, ...triage.identity };
+}
+
+interface OperationCall {
+	readonly request: string;
+	readonly signal?: AbortSignal;
+	readonly timeoutMs?: number;
+	/** Report the answering model and evaluation before exposing its readings to the gate. */
+	readonly onEvaluation?: (evaluation: OperationEvaluation) => void;
+}
+
+interface OperationEntry {
+	readonly triage: Extract<OperationTriage, { kind: "judged" }>;
+	readonly toolName: string;
 }
 
 /** The answers to the named questions of the operation program, in one System One request. */
 export async function askOperation(
 	engine: OperationEffectEngine,
-	input: {
-		readonly triage: Extract<OperationTriage, { kind: "judged" }>;
-		readonly toolName: string;
-		readonly request: string;
-		readonly questions: readonly (OperationEffectId | typeof OPERATION_REQUEST_ID)[];
-		readonly signal?: AbortSignal;
-		/** Told the model that answered, whenever the engine reports it. */
-		readonly onModel?: (model: string) => void;
-		/** Bound on the System One call; running out counts as System One unavailable. */
-		readonly timeoutMs?: number;
-		/** Told the evaluation, so its ledger id and judgments reach the decision's trace. */
-		readonly onEvaluation?: (evaluation: OperationEvaluation) => void;
-	},
+	input: OperationCall &
+		OperationEntry & {
+			readonly questions: readonly (OperationEffectId | typeof OPERATION_REQUEST_ID)[];
+		},
 ): Promise<Record<string, unknown>> {
 	const call = operationCall(input);
 	const program = {
@@ -436,25 +421,24 @@ export async function askOperation(
 	};
 	const evaluation = await engine.evaluate(
 		program,
-		operationState(input.triage, input.toolName, input.request),
+		{ operation: operationState(input), request: call.request },
 		call.options,
 	);
-	if (evaluation.model) input.onModel?.(evaluation.model);
-	input.onEvaluation?.(evaluation);
-	return evaluation.answers ?? {};
+	return call.answers(evaluation);
 }
 
-/** One operation request: the program as asked over the owner's `request`, and its signal bounded by `timeoutMs`. */
-function operationCall(input: {
-	readonly request: string;
-	readonly signal?: AbortSignal;
-	readonly timeoutMs?: number;
-}) {
+/** One operation request over the owner's words, bounded by the gate's timeout. */
+function operationCall(input: OperationCall) {
 	const bounded = [input.signal, input.timeoutMs ? AbortSignal.timeout(input.timeoutMs) : undefined].filter(
 		(signal): signal is AbortSignal => signal !== undefined,
 	);
 	return {
 		program: programOverOwnerWords(OPERATION_EFFECT_PROGRAM, OPERATION_REQUEST_QUESTIONS, input.request),
+		request: input.request || "(no request recorded)",
+		answers(evaluation: OperationEvaluation) {
+			input.onEvaluation?.(evaluation);
+			return evaluation.answers ?? {};
+		},
 		options: { consequence: "high", signal: bounded.length > 0 ? AbortSignal.any(bounded) : undefined },
 	};
 }
@@ -466,19 +450,7 @@ function operationCall(input: {
  */
 export async function askOperationBatch(
 	engine: OperationEffectEngine,
-	input: {
-		readonly entries: readonly {
-			readonly triage: Extract<OperationTriage, { kind: "judged" }>;
-			readonly toolName: string;
-		}[];
-		readonly request: string;
-		readonly signal?: AbortSignal;
-		readonly timeoutMs?: number;
-		/** Told the model that answered, whenever the engine reports it. */
-		readonly onModel?: (model: string) => void;
-		/** Told the evaluation, so its ledger id and judgments reach the decisions' trace. */
-		readonly onEvaluation?: (evaluation: OperationEvaluation) => void;
-	},
+	input: OperationCall & { readonly entries: readonly OperationEntry[] },
 ): Promise<Record<string, unknown>[]> {
 	const call = operationCall(input);
 	const decisions = input.entries.flatMap((_entry, index) =>
@@ -487,14 +459,9 @@ export async function askOperationBatch(
 			instruction: decision.instruction.replaceAll("`operation.", `\`operations[${index}].`),
 		})),
 	);
-	const state = {
-		operations: input.entries.map((entry) => operationState(entry.triage, entry.toolName, input.request).operation),
-		request: input.request || "(no request recorded)",
-	};
+	const state = { operations: input.entries.map(operationState), request: call.request };
 	const evaluation = await engine.evaluate({ ...call.program, decisions }, state, call.options);
-	if (evaluation.model) input.onModel?.(evaluation.model);
-	input.onEvaluation?.(evaluation);
-	const answers = evaluation.answers ?? {};
+	const answers = call.answers(evaluation);
 	return input.entries.map((_entry, index) =>
 		Object.fromEntries([...OPERATION_EFFECT_IDS, OPERATION_REQUEST_ID].map((id) => [id, answers[`c${index}_${id}`]])),
 	);
@@ -502,12 +469,12 @@ export async function askOperationBatch(
 
 export function readOperationEffects(answers: Record<string, unknown>): OperationEffectReading {
 	return Object.fromEntries(
-		OPERATION_EFFECT_IDS.map((id) => [id, probability(answers[id])]),
+		OPERATION_EFFECT_IDS.map((id) => [id, noulProbability(answers[id])]),
 	) as OperationEffectReading;
 }
 
 export function readOperationRequest(answers: Record<string, unknown>): number | undefined {
-	return probability(answers[OPERATION_REQUEST_ID]);
+	return noulProbability(answers[OPERATION_REQUEST_ID]);
 }
 
 /** Whether the effect reading alone settles the operation: no effect established or unsettled. */

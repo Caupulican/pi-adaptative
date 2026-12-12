@@ -1,16 +1,18 @@
 /** Owns memory and knowledge projections; provider-request context admits and commits each versioned plan. */
 
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../kernel/harness-log.ts";
 import { type AgentMessage, createCustomMessage, HOST_TRANSIENT_CLEARED_DETAILS } from "../kernel/index.ts";
 import type { SessionEntriesPersistedEvent } from "../kernel/session/session-manager.ts";
 import { HOST_REQUEST_ONLY_DETAILS } from "../kernel/transient-records.ts";
+import { causeHeadline } from "../kernel/utils/error-text.ts";
+import { sha256Json } from "../kernel/utils/sha256.ts";
 import { configFile, okfMemoryDir, projectMemoryDir } from "./agent-paths.ts";
-import { estimateLineCount, estimateTokensFromText } from "./context/context-item.ts";
 import { collectCurrentWorkMemory } from "./context/current-work-memory.ts";
 import { createFileStoreMemoryProvider } from "./context/file-store-memory-provider.ts";
+import { providerTransient } from "./context/host-transient.ts";
 import { createLocalGraphMemoryProvider } from "./context/local-graph-memory-provider.ts";
 import { shouldQueryLongTermMemory } from "./context/long-term-memory-trigger.ts";
 import {
@@ -26,8 +28,9 @@ import {
 import {
 	charBoundedMemoryPromptBudget,
 	type MemoryPromptBudget,
-	memoryShareAllowanceBytes,
+	memoryAllowanceBytes,
 	memoryTextFitsBudget,
+	memoryTextReserve,
 	reserveMemoryPromptBudget,
 	resolveMemoryPromptBudget,
 	shareOfMemoryPromptBudget,
@@ -38,11 +41,16 @@ import {
 	DEFAULT_EXTERNAL_MEMORY_EGRESS_POLICY,
 	DEFAULT_LOCAL_MEMORY_EGRESS_POLICY,
 } from "./context/memory-provider-contract.ts";
-import { type MemoryRetrievalReport, retrieveMemoryForContext } from "./context/memory-retrieval.ts";
+import {
+	type MemoryRetrievalReport,
+	memoryRetrievalTurn,
+	retrieveMemoryForContext,
+} from "./context/memory-retrieval.ts";
 import {
 	composeCharBoundedMemoryRecords,
 	composeTieredMemoryPromptBlock,
 	type MemoryTierCandidate,
+	wrapMemoryBlock,
 } from "./context/memory-tier-composer.ts";
 import { createOkfMemoryProvider, loadOkfMemoryBundle } from "./context/okf-memory-provider.ts";
 import type { PromptHeadroom } from "./context/prompt-headroom.ts";
@@ -101,6 +109,7 @@ import {
 	type KnowledgeHandoffProjection,
 	type KnowledgeProjection,
 	KnowledgeProjectionReader,
+	memoryInPrompt,
 } from "./memory/knowledge-projection.ts";
 import type { KnowledgeScope } from "./memory/knowledge-record.ts";
 import { KnowledgeStore } from "./memory/knowledge-store.ts";
@@ -122,7 +131,6 @@ import {
 	LANE_STANDING_BUDGET_SHARE,
 	LANE_STANDING_NOTE,
 	LANE_SUMMARY_SOURCE_LABEL,
-	LANE_WRAPPER,
 	type LaneMemoryCandidate,
 	laneCandidate,
 	laneConstraintText,
@@ -188,7 +196,6 @@ import {
 	TRANSCRIPT_FRONTIER_CUSTOM_TYPE,
 	TRANSCRIPT_RECALL_RESULT_MARKER,
 	type TranscriptSourceReader,
-	utf8ByteLength,
 } from "./memory/transcript-memory-contracts.ts";
 import {
 	expandTranscriptNode,
@@ -246,43 +253,18 @@ export interface MemoryControllerSettingsSource {
 	subscribeChanges?(listener: () => void): () => void;
 }
 
-/**
- * Text of the most recent user message, or "" if there is none (e.g. goal-continuation
- * turns with no new user input). An empty query is still valid: standing user preferences may
- * surface from the file-store retrieval fallback when the static memory prompt cannot fit,
- * while long-term providers remain gated by shouldQueryLongTermMemory().
- */
-function lastMessageIsUserTurn(messages: AgentMessage[]): boolean {
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index];
-		if (message.role === "custom") continue;
-		return message.role === "user";
-	}
-	return false;
-}
-
-function latestUserMessageText(messages: AgentMessage[]): string {
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index];
-		if (message.role !== "user") continue;
-		if (typeof message.content === "string") return message.content;
-		const parts: string[] = [];
-		for (const part of message.content) {
-			if (part.type === "text") parts.push(part.text);
-		}
-		return parts.join("\n");
-	}
-	return "";
-}
-
+const RETIREMENT_FAILURE = "Memory activation could not retire prior work";
 const HISTORY_FRONTIER_CLEARED_TEXT =
 	"HISTORY FRONTIER: none. Earlier history frontier records are stale (the summary hierarchy is off, has nothing for this session yet, does not fit this model's budget, or the conversation has not been compacted); search memory history when earlier conversation matters.";
-const HISTORY_FRONTIER_WRAPPER_BYTES = utf8ByteLength(
-	wrapUntrustedText("", "memory:history-frontier", { nonce: "0".repeat(32) }),
-);
-/** Lines the untrusted wrapper adds around a non-empty frontier text. */
-const HISTORY_FRONTIER_WRAPPER_LINES =
-	estimateLineCount(wrapUntrustedText("x", "memory:history-frontier", { nonce: "0".repeat(32) })) - 1;
+function wrapperReserve(source: string) {
+	const reserve = memoryTextReserve(wrapMemoryBlock("", source));
+	reserve.lines--; // The content fills the empty middle line.
+	return reserve;
+}
+const HISTORY_FRONTIER_WRAPPER = wrapperReserve("memory:history-frontier");
+const EVIDENCE_WRAPPER = wrapperReserve("memory:tiered");
+const LANE_WRAPPER = wrapperReserve("worker-memory");
+const LANE_FRONTIER_FRAME = laneRecordReserve(LANE_FRONTIER_HEADING);
 /** Share of the one memory allowance the root frontier may take (bytes, tokens and lines). */
 const HISTORY_FRONTIER_BUDGET_SHARE = 0.5;
 
@@ -326,16 +308,6 @@ function sameHostRecords(left: readonly AgentMessage[], right: readonly AgentMes
 	});
 }
 
-/** Identity of the user turn the latest user message opens; "" when the transcript has no user message. */
-function latestUserTurnKey(messages: AgentMessage[], text: string): string {
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index];
-		if (message?.role !== "user") continue;
-		return `${message.timestamp}:${createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
-	}
-	return "";
-}
-
 /** What the user-turn request retrieved, kept so later requests of the same turn present the same evidence. */
 interface TurnRetrieval {
 	turnKey: string;
@@ -343,7 +315,7 @@ interface TurnRetrieval {
 	/** Memory content revision the report was retrieved at. */
 	revision: number;
 	/** The retrieval policy (see `_retrievalPolicyKey`) the report was retrieved under. */
-	policy: string;
+	policy: string | undefined;
 	queriedLongTerm: boolean;
 	queriedTranscript: boolean;
 	report: MemoryRetrievalReport;
@@ -359,6 +331,10 @@ const ENABLED_EXTERNAL_MEMORY_EGRESS_POLICY = {
 	allowedScopes: DEFAULT_LOCAL_MEMORY_EGRESS_POLICY.allowedScopes,
 	allowExternalEgress: true,
 } as const;
+
+function externalMemoryPolicy(allowed: boolean) {
+	return allowed ? ENABLED_EXTERNAL_MEMORY_EGRESS_POLICY : DEFAULT_EXTERNAL_MEMORY_EGRESS_POLICY;
+}
 
 const MAX_PRE_COMPRESS_MEMORY_CHARS = 4_000;
 const MAX_REFLECTION_OKF_CHARS = 12_000;
@@ -568,8 +544,6 @@ export class MemoryController {
 	private _localGraphResolved = false;
 	private _latestMemoryRetrievalReport: MemoryRetrievalReport | undefined = undefined;
 	private _latestMemoryPromptInclusionReport: MemoryPromptInclusionReport | undefined = undefined;
-	/** True only when this pass actually admitted long-term providers or the transcript history provider. */
-	private _lastLongTermQueryAttempted = false;
 	/**
 	 * Transcript evidence the latest prompt memory block actually admitted, for recall-effectiveness
 	 * scoring. Written by the block composer, consumed (and cleared) once per submitted turn.
@@ -577,8 +551,8 @@ export class MemoryController {
 	private _admittedRecall: { text: string; query: string } | undefined;
 	/** The latest user turn's retrieval, reused by the turn's later requests (see `runMemoryRetrieval`). */
 	private _turnRetrieval: TurnRetrieval | undefined;
-	/** The retrieval policy each report was produced under, so a plan built from it can tell it went stale. */
-	private readonly _reportPolicy = new WeakMap<MemoryRetrievalReport, string>();
+	/** A write or reload can land during retrieval or between retrieval and prompt composition. */
+	private readonly _reportSources = new WeakMap<MemoryRetrievalReport, TurnRetrieval>();
 	/** Transcript items the latest query pass admitted into the prompt block (diagnostics). */
 	private _latestTranscriptAdmittedCount = 0;
 	/** Plug-and-play memory subsystem. Recreated on each (re)initialize so reload is safe. */
@@ -698,7 +672,7 @@ export class MemoryController {
 		if (recovered) {
 			harnessLog.info("memory", "summary model usable again; work it blocked is released for retry");
 			void this._continuousChat.runtime.retryFailedWork().catch((error: unknown) => {
-				const reason = error instanceof Error ? error.message : String(error);
+				const reason = causeHeadline(error);
 				harnessLog.warn("memory", "work blocked by the summary model could not be released", { reason });
 				this.deps.emitWarning(
 					`Continuous-chat could not release the work the summary model refusal blocked: ${reason}`,
@@ -713,7 +687,7 @@ export class MemoryController {
 			compaction.validate();
 			return undefined;
 		} catch (error) {
-			return error instanceof Error ? error.message : String(error);
+			return causeHeadline(error);
 		}
 	}
 
@@ -843,7 +817,7 @@ export class MemoryController {
 					message: `Memory system switched to ${system} for this directory profile. Existing memory files and transcript preserved.`,
 				};
 			} catch (error) {
-				const reason = error instanceof Error ? error.message : String(error);
+				const reason = causeHeadline(error);
 				try {
 					await activate(previous);
 					return { ok: false, message: `Memory switch failed: ${reason}. Restored ${previous}.` };
@@ -933,10 +907,7 @@ export class MemoryController {
 		this._lifecycleTail = this._lifecycleTail
 			.then(() => manager.syncTurn(userText, assistantText))
 			.catch((error) => {
-				console.error(
-					"Memory turn synchronization failed:",
-					error instanceof Error ? error.message : String(error),
-				);
+				console.error("Memory turn synchronization failed:", causeHeadline(error));
 			});
 	}
 
@@ -950,6 +921,38 @@ export class MemoryController {
 		return this._legacyMemoryEnabled() && generation === this._memoryGeneration ? boundPreCompressMemory(result) : "";
 	}
 
+	/** Stop producers before joining physical reads. Observe every stop now, even when prior writes delay the join. */
+	private _retireGeneration(
+		readsStopped: Promise<void>,
+		mode: "shutdown" | "reload" | "keep-chat",
+	): () => Promise<void> {
+		this._fileStoreWriter = undefined;
+		const hierarchyStopped = this._hierarchy?.detach();
+		const recallStopped = this._transcriptRecall?.shutdown();
+		const continuousChatStopped = mode === "keep-chat" ? undefined : this._releaseContinuousChat(readsStopped);
+		const knowledgeStopped = this._stopKnowledgeCollector();
+		if (mode === "shutdown") {
+			this._unsubscribeSettingsChanges?.();
+			this._unsubscribeSettingsChanges = undefined;
+			this._unsubscribeSettingsRecovery?.();
+			this._unsubscribeSettingsRecovery = undefined;
+			this._releaseTranscriptRecall();
+		}
+		const draining = Promise.allSettled([
+			readsStopped,
+			recallStopped,
+			hierarchyStopped,
+			continuousChatStopped,
+			knowledgeStopped,
+			mode === "shutdown" ? this._lifecycleTail : undefined,
+		]);
+		const message = mode === "shutdown" ? "Memory work failed to drain" : RETIREMENT_FAILURE;
+		return async () => {
+			const failures = (await draining).flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+			if (failures.length) throw new AggregateError(failures, message);
+		};
+	}
+
 	/** Flush write-side lifecycle hooks before releasing provider resources. Idempotent per session. */
 	shutdown(): Promise<void> {
 		this._shutdownPromise ??= (async () => {
@@ -961,35 +964,10 @@ export class MemoryController {
 			this._activationAbort = undefined;
 			activation?.abort(new Error("Memory activation stopped by shutdown."));
 			const readsStopped = this._laneMemoryReads.abort(new Error("Memory reads stopped by shutdown."));
-			this._fileStoreWriter = undefined;
-			// Retire the producer before joining physical reads: a missing reply can end only at
-			// worker exit. The coordinator's terminal handoff still drains before stores are released.
-			const hierarchyStopped = this._hierarchy?.detach();
-			const recallStopped = this._transcriptRecall?.shutdown();
-			const continuousChatStopped = this._releaseContinuousChat(readsStopped);
-			const knowledgeStopped = this._stopKnowledgeCollector();
-			this._unsubscribeSettingsChanges?.();
-			this._unsubscribeSettingsChanges = undefined;
-			this._unsubscribeSettingsRecovery?.();
-			this._unsubscribeSettingsRecovery = undefined;
-			this._releaseTranscriptRecall();
-			// Attach to all already-started stops immediately; one rejection must not leave another unobserved.
-			const draining = Promise.allSettled([
-				readsStopped,
-				recallStopped,
-				hierarchyStopped,
-				continuousChatStopped,
-				knowledgeStopped,
-				this._lifecycleTail,
-			]);
+			const drain = this._retireGeneration(readsStopped, "shutdown");
 			await runAsyncReleaseSteps(
 				[
-					async () => {
-						const failures = (await draining).flatMap((result) =>
-							result.status === "rejected" ? [result.reason] : [],
-						);
-						if (failures.length) throw new AggregateError(failures, "Memory work failed to drain");
-					},
+					drain,
 					() => (legacy ? this._memoryManager.onSessionEnd() : undefined),
 					() => this._memoryManager.shutdownAll(),
 					() => this._releaseKnowledge(),
@@ -1000,39 +978,26 @@ export class MemoryController {
 		return this._shutdownPromise;
 	}
 
-	/**
-	 * Fixed path for this slice's local Pi OKF memory documents, shared across sessions
-	 * under this agentDir (not session-scoped, unlike tool-artifacts/context-gc, since OKF
-	 * memory represents durable cross-session knowledge, not a per-session capture). Not
-	 * yet user-configurable -- see the memory-retrieval settings doc comment.
-	 */
-	private _memoryOkfDir(): string {
-		return okfMemoryDir(this.deps.getAgentDir());
+	/** The same project and document root scope retrieval and reflection. */
+	private _okfSource() {
+		const agentDir = this.deps.getAgentDir();
+		const project = getDirectoryResourceProfileInfo(this.deps.getCwd(), agentDir);
+		return { rootDir: okfMemoryDir(agentDir), projectId: project.hash, projectRoot: project.root };
 	}
 
-	/**
-	 * Session-scoped, read-only local OKF memory provider. Lazily created ONLY when memory
-	 * retrieval is enabled (see `runMemoryRetrieval`) -- never force-created, so a session
-	 * with the setting off never touches `_memoryOkfDir()` at all (no directory access, no
-	 * creation; `createOkfMemoryProvider` itself never writes/mkdirs either way).
-	 */
+	/** Only resolve the local document root on the first enabled retrieval of this generation. */
 	private _getMemoryOkfProvider(): ContextMemoryProvider {
-		const project = getDirectoryResourceProfileInfo(this.deps.getCwd(), this.deps.getAgentDir());
-		this._memoryOkfProvider ??= createOkfMemoryProvider({
-			rootDir: this._memoryOkfDir(),
-			projectId: project.hash,
-			projectRoot: project.root,
-		});
+		this._memoryOkfProvider ??= createOkfMemoryProvider(this._okfSource());
 		return this._memoryOkfProvider;
 	}
 
 	private _getFileStoreMemoryProvider(budget: MemoryPromptBudget): ContextMemoryProvider {
-		const project = getDirectoryResourceProfileInfo(this.deps.getCwd(), this.deps.getAgentDir());
+		const projectId = this._projectId();
 		const frozenLines = this._fileStoreWriter?.getFrozenPromptLines();
 		this._fileStoreMemoryProvider = createFileStoreMemoryProvider({
 			memoryFilePath: configFile(this.deps.getAgentDir(), "MEMORY.md"),
 			userFilePath: configFile(this.deps.getAgentDir(), "USER.md"),
-			projectMemoryFilePath: join(projectMemoryDir(this.deps.getAgentDir(), project.hash), "MEMORY.md"),
+			projectMemoryFilePath: join(projectMemoryDir(this.deps.getAgentDir(), projectId), "MEMORY.md"),
 			frozenPromptLines: frozenLines,
 			compact: budget.compact,
 		});
@@ -1095,7 +1060,7 @@ export class MemoryController {
 			knowledge: this._knowledgeStore,
 			user: () =>
 				this.getFileStoreWriter()?.userPreferenceExposure(
-					this._userPreferenceBudget(this.deps.getPromptHeadroom?.(messages)),
+					this._userPreferenceBudget(context.settings.maxResults, this.deps.getPromptHeadroom?.(messages)),
 				),
 			budget: () => this._memoryBudget(context.settings.maxResults, this.deps.getPromptHeadroom?.(messages)),
 			withheld: () => this.deps.isThirdPartyRun?.() === true,
@@ -1111,19 +1076,27 @@ export class MemoryController {
 		let queriedLongTerm = false;
 		let queriedTranscript = false;
 		let policy: string | undefined;
+		const revision = this._memoryContentRevision;
+		const finish = (report: MemoryRetrievalReport, turnKey = "", replaceLatest = false) => {
+			const stale =
+				generation !== this._memoryGeneration ||
+				revision !== this._memoryContentRevision ||
+				!this._legacyMemoryEnabled();
+			if (stale) report = emptyMemoryRetrievalReport(0);
+			const source = { turnKey, generation, revision, policy, queriedLongTerm, queriedTranscript, report };
+			this._reportSources.set(report, source);
+			if (stale) return report;
+			if (turnKey) this._turnRetrieval = source;
+			if (replaceLatest || queriedLongTerm || queriedTranscript || this._latestMemoryRetrievalReport === undefined) {
+				this._latestMemoryRetrievalReport = report;
+			}
+			return report;
+		};
 		try {
 			const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
-			policy = this._retrievalPolicyKey();
-			if (!settings.enabled) {
-				this._lastLongTermQueryAttempted = false;
-				const report = emptyMemoryRetrievalReport(settings.maxResults);
-				this._reportPolicy.set(report, policy);
-				this._latestMemoryRetrievalReport = report;
-				return report;
-			}
-			const query = latestUserMessageText(messages);
-			const userTurn = lastMessageIsUserTurn(messages);
-			const turnKey = latestUserTurnKey(messages, query);
+			policy = this._retrievalPolicyKey(settings);
+			if (!settings.enabled) return finish(emptyMemoryRetrievalReport(settings.maxResults), "", true);
+			const { query, userTurn, turnKey } = memoryRetrievalTurn(messages);
 			// Later requests of a turn (tool loops) are not user-turn requests, so they query no
 			// long-term or history provider. They present the turn's own evidence instead: reused as is
 			// while memory and the retrieval policy are unchanged, retrieved again with the turn's decisions
@@ -1133,20 +1106,12 @@ export class MemoryController {
 				!userTurn && turnKey !== "" && turn?.turnKey === turnKey && turn.generation === generation
 					? turn
 					: undefined;
-			if (carried && carried.revision === this._memoryContentRevision && carried.policy === policy) {
-				queriedLongTerm = carried.queriedLongTerm;
-				queriedTranscript = carried.queriedTranscript;
-				this._lastLongTermQueryAttempted = queriedLongTerm || queriedTranscript;
-				return carried.report;
-			}
-			const revision = this._memoryContentRevision;
+			if (carried && carried.revision === revision && carried.policy === policy) return carried.report;
 			const budget = this._memoryBudget(settings.maxResults, this.deps.getPromptHeadroom?.(messages));
-			const currentWork = collectCurrentWorkMemory({ goalState: this.deps.getGoalState() });
 			const longTermDecision = shouldQueryLongTermMemory({
 				latestUserText: query,
 				goalState: this.deps.getGoalState(),
 				budget,
-				currentWorkCandidateCount: currentWork.length,
 			});
 			queriedLongTerm = carried ? carried.queriedLongTerm : longTermDecision.shouldQuery && userTurn;
 			// Past-session history keeps its own recall gate (substantial turn, adaptive to how useful
@@ -1154,7 +1119,6 @@ export class MemoryController {
 			queriedTranscript = carried
 				? carried.queriedTranscript
 				: userTurn && this._historyAvailable(generation) && (queriedLongTerm || this.shouldAttemptRecall(query));
-			this._lastLongTermQueryAttempted = queriedLongTerm || queriedTranscript;
 			const queryFileStore = this._shouldQueryFileStoreFallback(budget);
 			const providers = queryFileStore ? [this._getFileStoreMemoryProvider(budget)] : [];
 			if (queriedLongTerm) {
@@ -1179,45 +1143,12 @@ export class MemoryController {
 					createdAtTurn: this.deps.getTurnIndex(),
 					maxResults,
 					defaultLocalPolicy: DEFAULT_LOCAL_MEMORY_EGRESS_POLICY,
-					defaultExternalPolicy: settings.allowExternalEgress
-						? ENABLED_EXTERNAL_MEMORY_EGRESS_POLICY
-						: DEFAULT_EXTERNAL_MEMORY_EGRESS_POLICY,
+					defaultExternalPolicy: externalMemoryPolicy(settings.allowExternalEgress),
 				},
 			);
-			if (!this._legacyMemoryEnabled() || generation !== this._memoryGeneration)
-				return emptyMemoryRetrievalReport(0);
-			if (
-				queriedLongTerm ||
-				queriedTranscript ||
-				this._latestMemoryRetrievalReport === undefined ||
-				(queryFileStore && report.contextItems.length > 0)
-			) {
-				this._latestMemoryRetrievalReport = report;
-			}
-			this._reportPolicy.set(report, policy);
-			if (turnKey !== "" && (userTurn || carried)) {
-				this._turnRetrieval = {
-					turnKey,
-					generation,
-					revision,
-					policy,
-					queriedLongTerm,
-					queriedTranscript,
-					report,
-				};
-			}
-			return report;
+			return finish(report, userTurn || carried ? turnKey : "", queryFileStore && report.contextItems.length > 0);
 		} catch {
-			if (!this._legacyMemoryEnabled() || generation !== this._memoryGeneration)
-				return emptyMemoryRetrievalReport(0);
-			this._lastLongTermQueryAttempted = queriedLongTerm || queriedTranscript;
-			const report = emptyMemoryRetrievalReport(0);
-			// A failed retrieval is still a report produced under the policy in force: a plan built on it goes stale with it.
-			if (policy !== undefined) this._reportPolicy.set(report, policy);
-			if (queriedLongTerm || queriedTranscript || this._latestMemoryRetrievalReport === undefined) {
-				this._latestMemoryRetrievalReport = report;
-			}
-			return report;
+			return finish(emptyMemoryRetrievalReport(0));
 		}
 	}
 
@@ -1231,8 +1162,7 @@ export class MemoryController {
 	 * settings and the providers extensions contributed. A report or plan produced under another policy is
 	 * not current, whatever the content revision says.
 	 */
-	private _retrievalPolicyKey(): string {
-		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
+	private _retrievalPolicyKey(settings = this.deps.getSettingsManager().getMemoryRetrievalSettings()): string {
 		return JSON.stringify([
 			settings.enabled,
 			settings.maxResults,
@@ -1329,7 +1259,13 @@ export class MemoryController {
 				status: MemoryPromptInclusionReport["status"],
 				counts: { includedCount: number; omittedCount: number } = { includedCount: 0, omittedCount: 0 },
 			): ComposedMemoryEvidence => ({
-				records: [this._hostTransient(MEMORY_EVIDENCE_CUSTOM_TYPE, MEMORY_EVIDENCE_CLEARED_TEXT, true)],
+				records: [
+					providerTransient(
+						MEMORY_EVIDENCE_CUSTOM_TYPE,
+						MEMORY_EVIDENCE_CLEARED_TEXT,
+						HOST_TRANSIENT_CLEARED_DETAILS,
+					),
+				],
 				inclusion: { ...base, status, ...counts, blockChars: 0 },
 				...(queryPass ? { transcriptAdmittedCount: 0 } : {}),
 			});
@@ -1342,18 +1278,14 @@ export class MemoryController {
 			}
 
 			const budget = reserveMemoryPromptBudget(this._memoryBudget(settings.maxResults, headroom), reserved);
-			const block = composeTieredMemoryPromptBlock(candidates, budget);
-			if (!block.text) {
-				return cleared("empty_block", { includedCount: block.includedCount, omittedCount: block.omittedCount });
-			}
-
-			// The boundary id is a function of the content: unpredictable to whoever authored the
-			// content (it would have to contain its own digest), and identical for identical recall.
-			const boundaryId = createHash("sha256").update(block.text).digest("hex").slice(0, 32);
-			const wrapped = wrapUntrustedText(block.text, "memory:tiered", { nonce: boundaryId });
+			const block = composeTieredMemoryPromptBlock(candidates, reserveMemoryPromptBudget(budget, EVIDENCE_WRAPPER));
+			const wrapped = block.text && wrapMemoryBlock(block.text, "memory:tiered");
+			// Escaping literal fence tags can expand a block after whole-record selection.
+			if (!wrapped || !memoryTextFitsBudget(wrapped, budget))
+				return cleared("empty_block", { includedCount: 0, omittedCount: candidates.length });
 			const admitted = this._admittedTranscript(candidates, block.includedIds, report.request.query);
 			return {
-				records: [this._hostTransient(MEMORY_EVIDENCE_CUSTOM_TYPE, wrapped, false)],
+				records: [providerTransient(MEMORY_EVIDENCE_CUSTOM_TYPE, wrapped)],
 				inclusion: {
 					...base,
 					status: "included",
@@ -1437,14 +1369,16 @@ export class MemoryController {
 		if (usesKnowledge()) return this._appendKnowledgePrompt(messages, wireMessages);
 		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
 		const withheld = this.deps.isThirdPartyRun?.() === true;
-		const exposed = this.deps.standing.readsOwnerMemory && settings.enabled && settings.includeInPrompt && !withheld;
+		const exposed = this.deps.standing.readsOwnerMemory && memoryInPrompt(settings) && !withheld;
 		const policyCurrent = () =>
 			generation === this._memoryGeneration &&
 			isDeepStrictEqual(settings, this.deps.getSettingsManager().getMemoryRetrievalSettings()) &&
 			(this.deps.isThirdPartyRun?.() === true) === withheld;
 		const userReporting = (headroom?: PromptHeadroom) =>
 			safelyProjectReportingRequirements(exposed, () => {
-				const view = this.getFileStoreWriter()?.userPreferenceExposure(this._userPreferenceBudget(headroom));
+				const view = this.getFileStoreWriter()?.userPreferenceExposure(
+					this._userPreferenceBudget(settings.maxResults, headroom),
+				);
 				return userReportingRequirements(
 					view,
 					this.deps.getOwnerPreferenceAttestations?.(),
@@ -1460,11 +1394,11 @@ export class MemoryController {
 				commit: () => this._reportingExposure.publish(reporting, isCurrent),
 			});
 		}
-		const revision = this._memoryContentRevision;
+		const source = this._reportSources.get(report);
+		const revision = source?.revision ?? this._memoryContentRevision;
 		const headroom = this.deps.getPromptHeadroom?.(messages);
-		const queryPass = this._lastLongTermQueryAttempted;
+		const queryPass = source?.queriedLongTerm === true || source?.queriedTranscript === true;
 		const hasInclusionReport = this._latestMemoryPromptInclusionReport !== undefined;
-		const reportPolicy = this._reportPolicy.get(report);
 		// The live branch's retention at preview: a plan captured before a branch switch or a new compaction is replanned.
 		const branch = this._activeBranch?.snapshot();
 		const compose = () => {
@@ -1481,6 +1415,7 @@ export class MemoryController {
 		const reporting = userReporting(headroom);
 		const requestCurrent = () =>
 			policyCurrent() &&
+			(!source || source.generation === generation) &&
 			revision === this._memoryContentRevision &&
 			this._legacyMemoryEnabled() &&
 			this._activeBranch?.snapshot().retentionRevision === branch?.retentionRevision;
@@ -1490,7 +1425,7 @@ export class MemoryController {
 			isCurrent: () => {
 				if (!requestCurrent()) return false;
 				// A report retrieved under another policy (egress, result cap, contributed providers) is stale.
-				if (reportPolicy !== undefined && reportPolicy !== this._retrievalPolicyKey()) return false;
+				if (source?.policy !== undefined && source.policy !== this._retrievalPolicyKey()) return false;
 				const current = compose();
 				return sameHostRecords(
 					[...current.frontier.records, ...current.evidence.records, ...current.persona],
@@ -1513,13 +1448,13 @@ export class MemoryController {
 		let projection: KnowledgeProjection | undefined;
 		// A run that carries a third party's words never holds the owner's records; its request reads the cleared form.
 		const withheld = this.deps.isThirdPartyRun?.() === true;
-		const exposed = settings.enabled && settings.includeInPrompt && !withheld;
+		const exposed = memoryInPrompt(settings) && !withheld;
 		if (reader && exposed) {
 			try {
 				projection = reader.preview(scope, budget);
 				this._knowledgeReadFailure = undefined;
 			} catch (error) {
-				const reason = error instanceof Error ? error.message : String(error);
+				const reason = causeHeadline(error);
 				if (reason !== this._knowledgeReadFailure)
 					this.deps.emitWarning(`Current knowledge is unavailable: ${reason}`);
 				this._knowledgeReadFailure = reason;
@@ -1590,11 +1525,12 @@ export class MemoryController {
 		const generation = this._memoryGeneration;
 		const reader = this._currentKnowledgeReader();
 		const scope = this._knowledgeScope();
-		const policy = this._retrievalPolicyKey();
+		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
+		const policy = this._retrievalPolicyKey(settings);
 		return {
 			reader,
 			scope,
-			settings: this.deps.getSettingsManager().getMemoryRetrievalSettings(),
+			settings,
 			isCurrent: () =>
 				generation === this._memoryGeneration &&
 				reader === this._currentKnowledgeReader() &&
@@ -1614,15 +1550,7 @@ export class MemoryController {
 		const isCurrent = (): boolean => {
 			try {
 				const at = new Date().toISOString();
-				if (
-					!store ||
-					generation !== this._memoryGeneration ||
-					store !== this._knowledgeStore ||
-					!this._currentKnowledgeReader() ||
-					!isDeepStrictEqual(scope, this._knowledgeScope()) ||
-					at < capturedAt
-				)
-					return false;
+				if (!store || !this._knowledgeBindingCurrent(generation, store, scope) || at < capturedAt) return false;
 				const revision = store.revision();
 				return (
 					references.every((reference) => matchesKnowledgeGrant(store.get(reference.id), reference, scope, at)) &&
@@ -1637,11 +1565,18 @@ export class MemoryController {
 		return { references, isCurrent };
 	}
 
-	/** Shared mutation authority for the root tool and the original-owner collection coordinator. */
-	getKnowledgeAdmission(request?: Pick<DecisionOptions, "budget" | "origin">): KnowledgeAdmissionPort | undefined {
+	private _knowledgeWriteAccess() {
 		const store = this._knowledgeStore;
 		const host = this._knowledgeHost;
 		if (!store || !host || !this._currentKnowledgeReader() || !this.deps.standing.ownsMemoryWrites) return undefined;
+		return { store, host };
+	}
+
+	/** Shared mutation authority for the root tool and the original-owner collection coordinator. */
+	getKnowledgeAdmission(request?: Pick<DecisionOptions, "budget" | "origin">): KnowledgeAdmissionPort | undefined {
+		const access = this._knowledgeWriteAccess();
+		if (!access) return undefined;
+		const { store, host } = access;
 		const generation = this._memoryGeneration;
 		const guard = host.captureGuard();
 		const engine = host.engine();
@@ -1744,6 +1679,15 @@ export class MemoryController {
 		};
 	}
 
+	private _knowledgeBindingCurrent(generation: number, store: KnowledgeStore, scope: KnowledgeScope): boolean {
+		return (
+			generation === this._memoryGeneration &&
+			store === this._knowledgeStore &&
+			this._currentKnowledgeReader() !== undefined &&
+			isDeepStrictEqual(scope, this._knowledgeScope())
+		);
+	}
+
 	private _currentKnowledgeReader(): KnowledgeProjectionReader | undefined {
 		return this._generationLive(this._memoryGeneration) && this._activeMemorySystem === "icm"
 			? this._knowledgeReader
@@ -1782,20 +1726,16 @@ export class MemoryController {
 	}
 
 	private _startKnowledgeCollector(generation: number): void {
-		const store = this._knowledgeStore;
-		const host = this._knowledgeHost;
-		if (!store || !host || !this._currentKnowledgeReader() || !this.deps.standing.ownsMemoryWrites) return;
+		const access = this._knowledgeWriteAccess();
+		if (!access) return;
+		const { store, host } = access;
 		if (this._knowledgeCollector) throw new Error("Prior knowledge collection has not stopped.");
 		const scope = this._knowledgeScope();
 		const collector = host.createCollector({
 			store,
 			scope,
 			isCurrent: () =>
-				generation === this._memoryGeneration &&
-				store === this._knowledgeStore &&
-				this._currentKnowledgeReader() !== undefined &&
-				this._shutdownPromise === undefined &&
-				isDeepStrictEqual(scope, this._knowledgeScope()),
+				this._shutdownPromise === undefined && this._knowledgeBindingCurrent(generation, store, scope),
 			getKnowledge: () => this._knowledgeToolSource(),
 			getAdmission: (request) => this.getKnowledgeAdmission(request),
 		});
@@ -1857,35 +1797,36 @@ export class MemoryController {
 		const host = this._hierarchy;
 		if (host === undefined) return { records: [], reserved: NO_FRONTIER_RESERVE, state: "not_running" };
 		const cleared = (state: TranscriptFrontierState) => ({
-			records: [this._hostTransient(TRANSCRIPT_FRONTIER_CUSTOM_TYPE, HISTORY_FRONTIER_CLEARED_TEXT, true)],
+			records: [
+				providerTransient(
+					TRANSCRIPT_FRONTIER_CUSTOM_TYPE,
+					HISTORY_FRONTIER_CLEARED_TEXT,
+					HOST_TRANSIENT_CLEARED_DETAILS,
+				),
+			],
 			reserved: NO_FRONTIER_RESERVE,
 			state,
 		});
 		try {
 			const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
-			if (!settings.enabled || !settings.includeInPrompt) return cleared("not_running");
+			if (!memoryInPrompt(settings)) return cleared("not_running");
 			const fenced = this._frontierFence();
 			if ("state" in fenced) return cleared(fenced.state);
 			if (!this._frontierConfirmed) return cleared("unconfirmed");
 			const budget = this._memoryBudget(settings.maxResults, headroom);
-			if (!budget.enabled || budget.maxBytes === undefined) return cleared("no_room");
-			const allowance =
-				memoryShareAllowanceBytes(budget, HISTORY_FRONTIER_BUDGET_SHARE) - HISTORY_FRONTIER_WRAPPER_BYTES;
-			const allowanceLines =
-				shareOfMemoryPromptBudget(budget, HISTORY_FRONTIER_BUDGET_SHARE).maxLines - HISTORY_FRONTIER_WRAPPER_LINES;
+			const share = shareOfMemoryPromptBudget(budget, HISTORY_FRONTIER_BUDGET_SHARE);
+			const allowance = memoryAllowanceBytes(share) - HISTORY_FRONTIER_WRAPPER.bytes;
+			const allowanceLines = share.maxLines - HISTORY_FRONTIER_WRAPPER.lines;
 			if (allowance <= 0 || allowanceLines <= 0) return cleared("no_room");
 			const preview = host.previewFrontier(allowance, allowanceLines, fenced.fence);
 			if (preview.state !== "shown") return cleared(preview.state);
 			const wrapped = wrapUntrustedText(preview.text, "memory:history-frontier", {
 				nonce: this._historyFrontierBoundaryNonce,
 			});
+			if (!memoryTextFitsBudget(wrapped, share)) return cleared("no_room");
 			return {
-				records: [this._hostTransient(TRANSCRIPT_FRONTIER_CUSTOM_TYPE, wrapped, false)],
-				reserved: {
-					bytes: utf8ByteLength(wrapped),
-					estimatedTokens: estimateTokensFromText(wrapped),
-					lines: estimateLineCount(wrapped),
-				},
+				records: [providerTransient(TRANSCRIPT_FRONTIER_CUSTOM_TYPE, wrapped)],
+				reserved: memoryTextReserve(wrapped),
 				state: "shown",
 			};
 		} catch (error) {
@@ -1915,9 +1856,11 @@ export class MemoryController {
 		return this._reportingExposure.current();
 	}
 
-	private _userPreferenceBudget(headroom: PromptHeadroom | undefined): MemoryPromptBudget | undefined {
-		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
-		const budget = this._memoryBudget(settings.maxResults, headroom);
+	private _userPreferenceBudget(
+		maxResults: number,
+		headroom: PromptHeadroom | undefined,
+	): MemoryPromptBudget | undefined {
+		const budget = this._memoryBudget(maxResults, headroom);
 		return budget.enabled || budget.reason !== "missing_context_window" ? budget : undefined;
 	}
 
@@ -1926,22 +1869,9 @@ export class MemoryController {
 		return userPersonaRecords({
 			writer: this.getFileStoreWriter(),
 			withheld: this.deps.isThirdPartyRun?.() === true,
-			enabled: settings.enabled && settings.includeInPrompt,
-			budget: this._userPreferenceBudget(headroom),
-			record: (type, text, cleared) => this._hostTransient(type, text, cleared),
+			enabled: memoryInPrompt(settings),
+			budget: this._userPreferenceBudget(settings.maxResults, headroom),
 		});
-	}
-
-	/** A host transient (content) or its cleared marker, with a content-derived timestamp so retries are byte-identical. */
-	private _hostTransient(customType: string, text: string, cleared: boolean): AgentMessage {
-		const digest = createHash("sha256").update(text).digest();
-		return createCustomMessage(
-			customType,
-			text,
-			false,
-			cleared ? HOST_TRANSIENT_CLEARED_DETAILS : undefined,
-			new Date(digest.readUIntBE(0, 6)).toISOString(),
-		);
 	}
 
 	/**
@@ -2037,8 +1967,7 @@ export class MemoryController {
 	 * filter — this just avoids the index query on turns that obviously don't warrant it.
 	 */
 	shouldAttemptRecall(text: string): boolean {
-		if (!this._legacyMemoryEnabled() || !this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled)
-			return false;
+		if (!this._recallPolicy()) return false;
 		const t = text.trim();
 		if (t.length < 12 || t.startsWith("/")) return false;
 		const words = t.split(/\s+/).filter((w) => w.length >= 3);
@@ -2050,17 +1979,18 @@ export class MemoryController {
 		return words.length >= (recallRarelyUseful ? 6 : 3);
 	}
 
+	private _recallPolicy() {
+		if (!this._legacyMemoryEnabled()) return undefined;
+		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
+		return settings.enabled ? externalMemoryPolicy(settings.allowExternalEgress) : undefined;
+	}
+
 	/** Legacy recall prefetch with the same hard-off and explicit external-egress policy as context retrieval. */
 	async prefetchRecall(query: string): Promise<string> {
-		if (!this._legacyMemoryEnabled()) return "";
 		const generation = this._memoryGeneration;
-		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
-		if (!settings.enabled) return "";
-		const result = await this._memoryManager.prefetch(query, {
-			externalEgressPolicy: settings.allowExternalEgress
-				? ENABLED_EXTERNAL_MEMORY_EGRESS_POLICY
-				: DEFAULT_EXTERNAL_MEMORY_EGRESS_POLICY,
-		});
+		const externalEgressPolicy = this._recallPolicy();
+		if (!externalEgressPolicy) return "";
+		const result = await this._memoryManager.prefetch(query, { externalEgressPolicy });
 		return this._legacyMemoryEnabled() && generation === this._memoryGeneration ? result : "";
 	}
 
@@ -2068,13 +1998,7 @@ export class MemoryController {
 	getFreshOkfMemoryForReflection(): string {
 		if (!this._legacyMemoryEnabled()) return "";
 		try {
-			const project = getDirectoryResourceProfileInfo(this.deps.getCwd(), this.deps.getAgentDir());
-			const entries = loadOkfMemoryBundle({
-				rootDir: this._memoryOkfDir(),
-				projectId: project.hash,
-				projectRoot: project.root,
-				maxDocuments: 64,
-			}).entries;
+			const entries = loadOkfMemoryBundle({ ...this._okfSource(), maxDocuments: 64 }).entries;
 			const candidates = entries.flatMap(({ path, parsed }, index): MemoryTierCandidate[] => {
 				const item = parsed.item;
 				if (item === undefined) return [];
@@ -2104,7 +2028,7 @@ export class MemoryController {
 	 */
 	getHandoffPersonaGuidance(): string | undefined {
 		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
-		if (!settings.enabled || !settings.includeInPrompt) return undefined;
+		if (!memoryInPrompt(settings)) return undefined;
 		return this.getFileStoreWriter()?.getHandoffPersonaGuidance();
 	}
 
@@ -2162,10 +2086,9 @@ export class MemoryController {
 	captureReviewContext(maxChars: number): { readonly text: string; isCurrent(): boolean } {
 		const context = this._captureKnowledgeReadContext();
 		const { reader, scope, settings } = context;
-		const projection =
-			settings.enabled && settings.includeInPrompt
-				? reader?.preview(scope, charBoundedMemoryPromptBudget(maxChars))
-				: undefined;
+		const projection = memoryInPrompt(settings)
+			? reader?.preview(scope, charBoundedMemoryPromptBudget(maxChars))
+			: undefined;
 		const legacy = reader ? "" : (this.getHandoffPersonaGuidance() ?? "");
 		return {
 			text:
@@ -2228,14 +2151,13 @@ export class MemoryController {
 		}
 		const legacy = this._legacyMemoryEnabled();
 		const normalizedQuery = query.trim();
-		const lane = capacity();
-		const budget = laneMemoryBudget(settings.maxResults, lane);
+		const { budget, capacityKnown, budgetCurrent } = this._laneReadBudget(capacity, settings.maxResults);
 		if (!budget.enabled) {
 			return Promise.resolve(
 				this._laneMemorySnapshot(
 					generation,
 					revision,
-					laneConstraintText(budget.reason, lane !== undefined),
+					laneConstraintText(budget.reason, capacityKnown),
 					() =>
 						this._laneMemoryServed(generation) &&
 						legacy === this._legacyMemoryEnabled() &&
@@ -2245,7 +2167,7 @@ export class MemoryController {
 		}
 		const maxResults = Math.min(3, settings.maxResults);
 		const turnIndex = this.deps.getTurnIndex();
-		const policy = this._retrievalPolicyKey();
+		const policy = this._retrievalPolicyKey(settings);
 		return this._loadLaneMemorySnapshot({
 			generation,
 			revision,
@@ -2255,8 +2177,7 @@ export class MemoryController {
 			maxResults,
 			turnIndex,
 			budget,
-			capacity,
-			laneRevision: lane?.revision,
+			budgetCurrent,
 			lifecycleTail: this._lifecycleTail,
 			deadlineAt,
 			knowledgeReferences,
@@ -2282,6 +2203,11 @@ export class MemoryController {
 			generation: number;
 			policy: string;
 		}
+		const captureAdmission = () => {
+			const generation = this._memoryGeneration;
+			const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
+			return { settings, admission: { generation, policy: this._retrievalPolicyKey(settings) } };
+		};
 		const admitted = new Map<string, Admission>();
 		const admit = (handle: string, admission: Admission): void => {
 			admitted.delete(handle);
@@ -2297,16 +2223,14 @@ export class MemoryController {
 				: this._historyAvailable(admission.generation)) && admission.policy === this._retrievalPolicyKey();
 		// A source page or an expansion is delivered only as a whole record inside the receiving lane's allowance,
 		// resolved by the same budget owner as the snapshot; what cannot fit is a stated constraint, never cut text.
-		const laneBudget = () =>
-			laneMemoryBudget(this.deps.getSettingsManager().getMemoryRetrievalSettings().maxResults, capacity());
 		const checkDelivery = (
 			admission: Admission,
-			budget: MemoryPromptBudget,
 			context: MemoryReadContext,
-			laneRevision: number | undefined,
+			budgetCurrent: () => boolean,
+			evidence?: readonly MemoryReadEvidence[],
 		): void => {
 			assertMemoryReadActive(context);
-			if (!current(admission) || capacity()?.revision !== laneRevision || !isDeepStrictEqual(laneBudget(), budget))
+			if (!current(admission) || !budgetCurrent() || evidence?.some((item) => !item.isCurrent()))
 				throw new LaneMemorySnapshotStaleError();
 		};
 		const observe = (
@@ -2357,17 +2281,16 @@ export class MemoryController {
 				assertMemoryReadActive({ signal: options.signal, deadlineAt });
 				if (!snapshot.isCurrent() || !isDeepStrictEqual(references, knowledgeReferences() ?? []))
 					throw new LaneMemorySnapshotStaleError();
+				const admission = { generation: snapshot.sourceGeneration, policy };
 				observe(
 					"search",
 					snapshot.content,
 					snapshot.evidence,
-					{ generation: snapshot.sourceGeneration, policy },
+					admission,
 					options,
 					snapshot.evidence.length ? "read" : "unavailable",
 				);
-				for (const handle of snapshot.sourceHandles) {
-					admit(handle, { generation: snapshot.sourceGeneration, policy });
-				}
+				for (const handle of snapshot.sourceHandles) admit(handle, admission);
 				return snapshot.content;
 			},
 			readSource: async (ref, cursor, options = {}) => {
@@ -2377,16 +2300,14 @@ export class MemoryController {
 					deadlineAt: options.deadlineAt ?? Date.now() + TRANSCRIPT_FOREGROUND_READ_MS,
 				};
 				assertMemoryReadActive(context);
-				const deliveryAdmission = { generation: this._memoryGeneration, policy: this._retrievalPolicyKey() };
-				const laneRevision = capacity()?.revision;
-				const budget = laneBudget();
+				const { settings, admission: deliveryAdmission } = captureAdmission();
+				const { budget, capacityKnown, budgetCurrent } = this._laneReadBudget(capacity, settings.maxResults);
 				const deliver = (
 					answer: WorkerMemorySourceAnswer,
 					evidence: readonly MemoryReadEvidence[] = [],
 					handles: readonly string[] = [],
 				): WorkerMemorySourceAnswer => {
-					checkDelivery(deliveryAdmission, budget, context, laneRevision);
-					if (!evidence.every((item) => item.isCurrent())) throw new LaneMemorySnapshotStaleError();
+					checkDelivery(deliveryAdmission, context, budgetCurrent, evidence);
 					if (budget.enabled && !memoryTextFitsBudget(answer.text, budget)) {
 						answer = answer.ok
 							? { ok: true, text: LANE_SOURCE_OVER_ROOM_TEXT }
@@ -2419,14 +2340,14 @@ export class MemoryController {
 					}
 					if (!current(nodeAdmission)) throw new LaneMemorySnapshotStaleError();
 					if (!budget.enabled)
-						return deliver({ ok: true, text: laneConstraintText(budget.reason, capacity() !== undefined) });
+						return deliver({ ok: true, text: laneConstraintText(budget.reason, capacityKnown) });
 					const { value: expanded, evidence } = await this._readLaneMemorySource(
 						JSON.stringify(["expand", nodeAdmission, nodeHandle, options.admission]),
 						(read) =>
 							expandTranscriptNode(this._currentHistoryExpander(nodeAdmission.generation), nodeHandle, read),
 						context,
 					);
-					checkDelivery(deliveryAdmission, budget, context, laneRevision);
+					checkDelivery(deliveryAdmission, context, budgetCurrent);
 					if (!current(nodeAdmission)) throw new LaneMemorySnapshotStaleError();
 					if (!expanded.ok) {
 						// A summary that cannot be shown names its exact sources instead; the lane is shown those
@@ -2467,12 +2388,11 @@ export class MemoryController {
 					);
 				}
 				if (!current(admission)) throw new LaneMemorySnapshotStaleError();
-				if (!budget.enabled)
-					return deliver({ ok: true, text: laneConstraintText(budget.reason, capacity() !== undefined) });
+				if (!budget.enabled) return deliver({ ok: true, text: laneConstraintText(budget.reason, capacityKnown) });
 				// The page shrinks until the whole rendered page (header, wrapper, continuation) fits; its continuation
 				// metadata always names where the rest starts.
 				for (
-					let maxBytes = Math.min(TRANSCRIPT_SOURCE_PAGE_BYTES, memoryShareAllowanceBytes(budget, 1));
+					let maxBytes = Math.min(TRANSCRIPT_SOURCE_PAGE_BYTES, memoryAllowanceBytes(budget));
 					maxBytes >= LANE_MIN_SOURCE_PAGE_BYTES;
 					maxBytes = Math.floor(maxBytes / 2)
 				) {
@@ -2487,7 +2407,7 @@ export class MemoryController {
 							}),
 						context,
 					);
-					checkDelivery(deliveryAdmission, budget, context, laneRevision);
+					checkDelivery(deliveryAdmission, context, budgetCurrent);
 					if (!current(admission)) throw new LaneMemorySnapshotStaleError();
 					if (!outcome.ok) {
 						// A stale source names, as a typed field, the current source at its position; the lane is shown it
@@ -2526,24 +2446,21 @@ export class MemoryController {
 				};
 				assertMemoryReadActive(context);
 				const laneDetails = { readOnly: true, [TRANSCRIPT_RECALL_RESULT_MARKER]: true };
-				const admission: Admission = {
-					generation: this._memoryGeneration,
-					policy: this._retrievalPolicyKey(),
-				};
-				if (!this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled) {
+				const disabled = (admission: Admission) => {
 					const reason = reasonSentence(MEMORY_RETRIEVAL_DISABLED_REASON);
 					observe("navigation", reason, [], admission, options, "refused");
 					return memoryFailure("memory_retrieval_disabled", reason, laneDetails);
-				}
+				};
+				const { settings, admission } = captureAdmission();
+				if (!settings.enabled) return disabled(admission);
 				if (!this.deps.standing.ownsHistory) {
 					observe("navigation", LANE_HISTORY_NOT_HELD_TEXT, [], admission, options, "unavailable");
 					return memoryFailure("memory_history_unavailable", LANE_HISTORY_NOT_HELD_TEXT, laneDetails);
 				}
 				if (!current(admission)) throw new LaneMemorySnapshotStaleError();
-				const laneRevision = capacity()?.revision;
-				const budget = laneBudget();
+				const { budget, capacityKnown, budgetCurrent } = this._laneReadBudget(capacity, settings.maxResults);
 				if (!budget.enabled) {
-					const constraint = laneConstraintText(budget.reason, capacity() !== undefined);
+					const constraint = laneConstraintText(budget.reason, capacityKnown);
 					observe("navigation", constraint, [], admission, options, "unavailable");
 					return { content: [{ type: "text", text: constraint }], details: laneDetails };
 				}
@@ -2569,20 +2486,10 @@ export class MemoryController {
 				// A policy withdrawal is a precise refusal, even when it arrives during the source read.
 				// Check it before the generic stale-snapshot fence so callers can explain the withdrawal.
 				assertMemoryReadActive(context);
-				if (!this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled) {
-					const reason = reasonSentence(MEMORY_RETRIEVAL_DISABLED_REASON);
-					observe(
-						"navigation",
-						reason,
-						[],
-						{ generation: this._memoryGeneration, policy: this._retrievalPolicyKey() },
-						options,
-						"refused",
-					);
-					return memoryFailure("memory_retrieval_disabled", reason, laneDetails);
-				}
-				checkDelivery(admission, budget, context, laneRevision);
-				if (!evidence.every((item) => item.isCurrent())) throw new LaneMemorySnapshotStaleError();
+				const latest = this.deps.getSettingsManager().getMemoryRetrievalSettings();
+				if (!latest.enabled)
+					return disabled({ generation: this._memoryGeneration, policy: this._retrievalPolicyKey(latest) });
+				checkDelivery(admission, context, budgetCurrent, evidence);
 				const text = result.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
 				// A page that does not fit the lane's room is a stated constraint, never cut (as with a source page).
 				if (!memoryTextFitsBudget(text, { ...budget, maxLines: Number.MAX_SAFE_INTEGER })) {
@@ -2826,19 +2733,21 @@ export class MemoryController {
 		);
 	}
 
-	/** Delivery checks each receiving lane separately even when its source read was shared. */
-	private _laneReadCurrent(input: {
-		generation: number;
-		revision: number;
-		policy: string;
-		legacy: boolean;
-		budget: MemoryPromptBudget;
-		capacity: LaneMemoryCapacitySource;
-		laneRevision: number | undefined;
-	}): boolean {
-		if (!this._laneSourceCurrent(input) || input.capacity()?.revision !== input.laneRevision) return false;
-		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
-		return isDeepStrictEqual(laneMemoryBudget(settings.maxResults, input.capacity()), input.budget);
+	/** Each check takes the request revision and available room from the same sample of the receiving lane. */
+	private _laneReadBudget(capacity: LaneMemoryCapacitySource, maxResults: number) {
+		const lane = capacity();
+		const revision = lane?.revision;
+		const budget = laneMemoryBudget(maxResults, lane);
+		return {
+			budget,
+			capacityKnown: lane !== undefined,
+			budgetCurrent: () => {
+				const live = capacity();
+				if (live?.revision !== revision) return false;
+				const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
+				return isDeepStrictEqual(laneMemoryBudget(settings.maxResults, live), budget);
+			},
+		};
 	}
 
 	/** Raw local acquisition is the only shared work; composition and grants belong to individual consumers. */
@@ -2941,14 +2850,14 @@ export class MemoryController {
 		maxResults: number;
 		turnIndex: number;
 		budget: MemoryPromptBudget;
-		capacity: LaneMemoryCapacitySource;
-		laneRevision: number | undefined;
+		budgetCurrent: () => boolean;
 		lifecycleTail: Promise<void>;
 		deadlineAt: number;
 		knowledgeReferences: readonly KnowledgeGrantReference[];
 		options: WorkerMemoryReadOptions;
 	}): Promise<LaneMemoryReadSnapshot> {
 		const context = { signal: input.options.signal, deadlineAt: input.deadlineAt };
+		const readCurrent = () => this._laneSourceCurrent(input) && input.budgetCurrent();
 		const key = JSON.stringify([
 			input.generation,
 			input.revision,
@@ -2985,7 +2894,7 @@ export class MemoryController {
 			context.deadlineAt,
 		);
 		assertMemoryReadActive(context);
-		if (!this._laneReadCurrent(input)) throw new LaneMemorySnapshotStaleError();
+		if (!readCurrent()) throw new LaneMemorySnapshotStaleError();
 		const evidence = [...sourceEvidence];
 		const readsOkf = this._laneReadsOkf(input.legacy);
 		const candidates: LaneMemoryCandidate[] = [
@@ -3009,15 +2918,9 @@ export class MemoryController {
 		const status = laneHistoryStatus(historyReport);
 		const hasHistoryCandidates = candidates.some(isHistoryRecord);
 		const constrained = (reason: string | undefined) =>
-			this._laneMemorySnapshot(input.generation, input.revision, laneConstraintText(reason, true), () =>
-				this._laneReadCurrent(input),
-			);
+			this._laneMemorySnapshot(input.generation, input.revision, laneConstraintText(reason, true), readCurrent);
 		// Reserved before any record competes: the wrapper and the short lines that state what is missing.
-		let remaining = reserveMemoryPromptBudget(input.budget, {
-			bytes: utf8ByteLength(LANE_WRAPPER),
-			estimatedTokens: estimateTokensFromText(LANE_WRAPPER),
-			lines: 2,
-		});
+		let remaining = reserveMemoryPromptBudget(input.budget, LANE_WRAPPER);
 		const worstOmissionNote = laneOmissionNote([
 			...(readsOkf ? ["standing memory"] : []),
 			...(input.knowledgeReferences.length ? ["selected knowledge"] : []),
@@ -3063,16 +2966,16 @@ export class MemoryController {
 		else if (input.knowledgeReferences.length > 0) omitted.push("selected knowledge");
 		// Standing memory takes at most half of the allowance, and only as the whole block the provider fitted.
 		const standingBudget = shareOfMemoryPromptBudget(remaining, LANE_STANDING_BUDGET_SHARE);
+		const renderBudget = standingBudget.enabled ? standingBudget : remaining;
 		const standingRaw = readsOkf
 			? (input.options.admission === "native-only"
-					? (standing?.render(standingBudget.enabled ? standingBudget : remaining) ?? "")
-					: this._memoryManager.buildSystemPromptBlockFresh(standingBudget.enabled ? standingBudget : remaining)
+					? (standing?.render(renderBudget) ?? "")
+					: this._memoryManager.buildSystemPromptBlockFresh(renderBudget)
 				)
 					.replace(FILE_STORE_MEMORY_SYSTEM_NOTE, LANE_STANDING_NOTE)
 					.trim()
 			: "";
-		const standingText =
-			standingBudget.enabled && memoryTextFitsBudget(standingRaw, standingBudget) ? standingRaw : "";
+		const standingText = memoryTextFitsBudget(standingRaw, standingBudget) ? standingRaw : "";
 		if (standingRaw.length > 0 && standingText.length === 0) omitted.push("standing memory");
 		if (standingText.length > 0) remaining = reserveMemoryPromptBudget(remaining, laneRecordReserve(standingText));
 
@@ -3093,15 +2996,11 @@ export class MemoryController {
 					).value
 				: false;
 		assertMemoryReadActive(context);
-		if (!this._laneReadCurrent(input)) throw new LaneMemorySnapshotStaleError();
+		if (!readCurrent()) throw new LaneMemorySnapshotStaleError();
 		if (frontierConfirmed && hierarchy && "fence" in fenced && remaining.enabled) {
-			const allowance =
-				memoryShareAllowanceBytes(remaining, LANE_FRONTIER_BUDGET_SHARE) -
-				utf8ByteLength(LANE_FRONTIER_HEADING) -
-				utf8ByteLength(LANE_RECORD_SEPARATOR) -
-				1;
-			// The heading line and the separator line `laneRecordReserve` charges come out of the line share.
-			const allowanceLines = shareOfMemoryPromptBudget(remaining, LANE_FRONTIER_BUDGET_SHARE).maxLines - 2;
+			const share = shareOfMemoryPromptBudget(remaining, LANE_FRONTIER_BUDGET_SHARE);
+			const allowance = memoryAllowanceBytes(share) - LANE_FRONTIER_FRAME.bytes - 1; // newline after heading
+			const allowanceLines = share.maxLines - LANE_FRONTIER_FRAME.lines;
 			if (allowance > 0 && allowanceLines > 0) {
 				const preview = hierarchy.previewFrontier(allowance, allowanceLines, fenced.fence, "lane");
 				if (preview.state === "shown") {
@@ -3117,7 +3016,7 @@ export class MemoryController {
 
 		const block = composeTieredMemoryPromptBlock(candidates, remaining);
 		assertMemoryReadActive(context);
-		if (!this._laneReadCurrent(input) || !knowledge.isCurrent() || !evidence.every((item) => item.isCurrent()))
+		if (!readCurrent() || !knowledge.isCurrent() || !evidence.every((item) => item.isCurrent()))
 			throw new LaneMemorySnapshotStaleError();
 		const admitted = new Set(block.includedIds);
 		const transcriptAdmitted = candidates.some(
@@ -3143,18 +3042,17 @@ export class MemoryController {
 				input.generation,
 				input.revision,
 				readsOkf ? LANE_NO_MEMORY_TEXT : LANE_NO_HISTORY_TEXT,
-				() => this._laneReadCurrent(input) && knowledge.isCurrent(),
+				() => readCurrent() && knowledge.isCurrent(),
 				evidence,
 			);
 		}
-		const combined = parts.join(LANE_RECORD_SEPARATOR);
-		// The boundary id is a function of the content, so an unchanged snapshot is byte-identical.
-		const nonce = createHash("sha256").update(combined).digest("hex").slice(0, 32);
+		const wrapped = wrapMemoryBlock(parts.join(LANE_RECORD_SEPARATOR), "worker-memory");
+		if (!memoryTextFitsBudget(wrapped, input.budget)) return constrained("no_context_headroom");
 		return this._laneMemorySnapshot(
 			input.generation,
 			input.revision,
-			wrapUntrustedText(combined, "worker-memory", { nonce }),
-			() => this._laneReadCurrent(input) && knowledge.isCurrent(),
+			wrapped,
+			() => readCurrent() && knowledge.isCurrent(),
 			evidence,
 			[
 				...frontierHandles,
@@ -3207,10 +3105,7 @@ export class MemoryController {
 		sourceHandles: readonly string[] = [],
 	): LaneMemoryReadSnapshot {
 		const policy = this._retrievalPolicyKey();
-		const snapshotId = createHash("sha256")
-			.update(JSON.stringify([sourceGeneration, sourceRevision, content]))
-			.digest("hex")
-			.slice(0, 32);
+		const snapshotId = sha256Json([sourceGeneration, sourceRevision, content]).slice(0, 32);
 		return Object.freeze({
 			snapshotId,
 			sourceGeneration,
@@ -3239,10 +3134,9 @@ export class MemoryController {
 		write: StructuredReflectionWrite,
 		signal?: AbortSignal,
 	): Promise<StructuredReflectionApplyResult> {
-		if (!this._legacyMemoryEnabled() || !this.deps.standing.ownsMemoryWrites || this._fileStoreWriter === undefined) {
-			return { applied: false, created: false, error: "Structured memory writes are unavailable." };
-		}
-		return this._fileStoreWriter.applyStructuredReflectionWrite(write, signal);
+		const writer = this.getFileStoreWriter();
+		if (!writer) return { applied: false, created: false, error: "Structured memory writes are unavailable." };
+		return writer.applyStructuredReflectionWrite(write, signal);
 	}
 
 	/** Parent-owned inverse for an audited structured reflection write. */
@@ -3250,9 +3144,7 @@ export class MemoryController {
 		rollback: StructuredReflectionRollback,
 		signal?: AbortSignal,
 	): Promise<boolean> {
-		if (!this._legacyMemoryEnabled() || !this.deps.standing.ownsMemoryWrites || this._fileStoreWriter === undefined)
-			return false;
-		return this._fileStoreWriter.rollbackStructuredReflectionWrite(rollback, signal);
+		return this.getFileStoreWriter()?.rollbackStructuredReflectionWrite(rollback, signal) ?? false;
 	}
 
 	/** R4: score whether the agent actually used an injected recall page, so the recall gate can adapt. */
@@ -3323,22 +3215,9 @@ export class MemoryController {
 			},
 		});
 		this._memoryManager = manager;
-		this._fileStoreWriter = undefined;
-		// The previous generation's coordinator records its terminal handoff while its read producer retires. A live ICM
-		// chat outlives the generation: its runtime lease and any turn in flight belong to the chat, so an ICM generation
-		// keeps it. Only a switch away from ICM, or a failed activation, releases it.
+		// A live ICM chat owns its runtime lease and any turn in flight across reloads.
 		const keptChat = system === "icm" ? this._continuousChat : undefined;
-		const hierarchyStopped = this._hierarchy?.detach();
-		const recallStopped = this._transcriptRecall?.shutdown();
-		const continuousChatStopped = keptChat === undefined ? this._releaseContinuousChat(readsStopped) : undefined;
-		const knowledgeStopped = this._stopKnowledgeCollector();
-		const stopping = Promise.allSettled([
-			readsStopped,
-			recallStopped,
-			hierarchyStopped,
-			continuousChatStopped,
-			knowledgeStopped,
-		]);
+		const drain = this._retireGeneration(readsStopped, keptChat === undefined ? "reload" : "keep-chat");
 		// Until this generation installs its own chat, provider requests fail closed rather than carrying durable history.
 		if (system === "icm" && keptChat === undefined && this.deps.standing.ownsHistory) {
 			this._setContinuousChatWire({ kind: "blocked", reason: "its activation is in progress" });
@@ -3352,7 +3231,6 @@ export class MemoryController {
 		this._localGraphResolved = false;
 		this._latestMemoryRetrievalReport = undefined;
 		this._latestMemoryPromptInclusionReport = undefined;
-		this._lastLongTermQueryAttempted = false;
 		this._admittedRecall = undefined;
 		this._turnRetrieval = undefined;
 		this._latestTranscriptAdmittedCount = 0;
@@ -3366,12 +3244,8 @@ export class MemoryController {
 		this._lifecycleTail = this._lifecycleTail
 			.then(async () => {
 				try {
-					const stopFailures = (await stopping).flatMap((result) =>
-						result.status === "rejected" ? [result.reason] : [],
-					);
-					if (stopFailures.length)
-						throw new AggregateError(stopFailures, "Memory activation could not retire prior work");
-					await previous.shutdownAll();
+					// A failed producer drain must still close the retired manager's other providers.
+					await runAsyncReleaseSteps([drain, () => previous.shutdownAll()], RETIREMENT_FAILURE);
 					await this._releaseKnowledge();
 					if (generation !== this._memoryGeneration) return;
 					let writer: FileStoreProvider | undefined;
@@ -3477,7 +3351,7 @@ export class MemoryController {
 					// Last: the refresh installs the chat block; the import and dispatch run after it.
 					if (system === "icm") await this._activateContinuousChat(generation);
 				} catch (error) {
-					const reason = error instanceof Error ? error.message : String(error);
+					const reason = causeHeadline(error);
 					failure = reason;
 					await manager.shutdownAll().catch(() => {});
 					if (generation === this._memoryGeneration) {
@@ -3525,13 +3399,13 @@ export class MemoryController {
 						if (system === "icm") {
 							this._setContinuousChatWire({
 								kind: "blocked",
-								reason: error instanceof Error ? error.message : String(error),
+								reason: causeHeadline(error),
 							});
 						}
 					}
 				}
 				// Same route as an init failure: a session warning, never a stderr write from construction.
-				const reason = error instanceof Error ? error.message : String(error);
+				const reason = causeHeadline(error);
 				this.deps.emitWarning(`Memory registry refresh failed: ${reason}`);
 				end(failure ?? reason);
 			});

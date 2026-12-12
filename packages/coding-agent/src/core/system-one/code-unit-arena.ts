@@ -215,6 +215,11 @@ export class ScoringScratch {
 	}
 }
 
+/** Above this frequency a feature offers too little identity for candidate discovery. */
+export function informativePostingLimit(unitCount: number): number {
+	return Math.max(8, Math.sqrt(unitCount) * 2);
+}
+
 /**
  * The indexed units most similar to a probe, by IDF cosine of calls or structural window overlap.
  * `self` is the probe's own arena index when it is an indexed unit (-1 otherwise). Postings longer than
@@ -227,7 +232,7 @@ export function scoreProbe(
 	parameters: ScoringParameters,
 	scratch: ScoringScratch,
 ): ScoredCandidate[] {
-	const informativeLimit = Math.max(8, Math.sqrt(arena.unitCount) * 2);
+	const informativeLimit = informativePostingLimit(arena.unitCount);
 	let touchedCount = 0;
 	const touch = (unit: number) => {
 		if (scratch.seen[unit] === 0) {

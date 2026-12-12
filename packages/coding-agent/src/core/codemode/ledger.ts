@@ -3,6 +3,7 @@
  */
 
 import type { ImageContent } from "@caupulican/pi-ai";
+import { singleLinePreview } from "@caupulican/pi-ai";
 import type { ToolOutputFidelity } from "../tools/tool-output-fidelity.ts";
 import {
 	MAX_CODEMODE_IMAGE_BYTES,
@@ -11,11 +12,6 @@ import {
 	MAX_CODEMODE_TRACE_REASON_CHARS,
 } from "./limits.ts";
 import type { CodeModeOutcome, CodeModeReport, CodeModeTraceEntry } from "./receipt.ts";
-
-function clipOneLine(text: string, maxChars: number): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length <= maxChars ? flat : `${flat.slice(0, maxChars - 1)}…`;
-}
 
 /**
  * Owns mutable CodeMode execution accounting and enforces report immutability once frozen.
@@ -103,7 +99,7 @@ export class CodeModeLedger {
 				tool: toolName,
 				outcome,
 				ms: Date.now() - startedCallMs,
-				...(reason ? { reason: clipOneLine(reason, MAX_CODEMODE_TRACE_REASON_CHARS) } : {}),
+				...(reason ? { reason: singleLinePreview(reason, MAX_CODEMODE_TRACE_REASON_CHARS) } : {}),
 				...(producer?.artifactId ? { producer } : {}),
 			});
 		}

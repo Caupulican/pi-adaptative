@@ -72,9 +72,16 @@ export const CHAIN_MODES = ["step", "fill", "together"];
 export const TONES = ["work", "ok", "fail", "info", "text"];
 const ROUTES = ["curve", "elbow", "loop"];
 const RESULTS = ["ok", "fail"];
-const ID = /^[a-z][a-z0-9-]{0,31}$/;
+const ID_PATTERN = "[a-z][a-z0-9-]{0,31}";
+const ID = new RegExp(`^${ID_PATTERN}$`);
 const VAR_ID = /^[a-z][a-z0-9_]{0,23}$/;
-const ENDPOINT = /^([a-z][a-z0-9-]{0,31})(?::(\d+))?(?:\.(in|out|left|right|top|bottom))?$/;
+const ENDPOINT = new RegExp(String.raw`^(${ID_PATTERN})(?::(\d+))?(?:\.(in|out|left|right|top|bottom))?$`);
+
+function readSceneId(value, path, problems) {
+	if (typeof value === "string" && ID.test(value)) return value;
+	problems?.push(`${path}.id: must be lowercase letters, digits and hyphens, starting with a letter`);
+	return undefined;
+}
 
 /** Rows under a station kept for what it says about the item it holds (a worker: its lane, then its phase). */
 const CAPTION_ROWS = {
@@ -151,7 +158,8 @@ function shapeNode(node, x, y, u, rounds, vars) {
 		}
 		case "worker": {
 			const box = { x, y, w: 11 * u, h: 7 * u };
-			return { box, bench: { x: x + box.w / 2, y: y + box.h / 2 }, ports: boxPorts(box, u) };
+			const rail = { left: x + 2 * u, right: x + box.w - 2 * u, top: y + 1.5 * u, base: y + box.h - 1.5 * u };
+			return { box, rail, bench: { x: x + box.w / 2, y: y + box.h / 2 }, ports: boxPorts(box, u) };
 		}
 		case "trial":
 			return shapeTrial(node, x, y, u);
@@ -257,12 +265,7 @@ function readScores(raw, path, problems, rounds, count) {
 }
 
 function readNode(raw, path, bands, problems, rounds, loop, marked) {
-	if (!isRecord(raw)) {
-		problems.push(`${path}: must be an object`);
-		return undefined;
-	}
-	const id = typeof raw.id === "string" && ID.test(raw.id) ? raw.id : undefined;
-	if (!id) problems.push(`${path}.id: must be lowercase letters, digits and hyphens, starting with a letter`);
+	const id = readSceneId(raw.id, path, problems);
 	const kind = readOneOf(raw.kind, NODE_KINDS, `${path}.kind`, problems);
 	const band = bands.find((entry) => entry.id === raw.band) ?? (raw.band === undefined ? bands[0] : undefined);
 	if (!band) problems.push(`${path}.band: names no band`);
@@ -425,11 +428,8 @@ function elbowCorners(a, b, rawBend, path, problems) {
 	return [{ x: a.x, y: a.y }, { x: middle, y: a.y }, { x: middle, y: b.y }, { x: b.x, y: b.y }];
 }
 
-function readWire(raw, path, nodes, scene, problems) {
-	if (!isRecord(raw)) {
-		problems.push(`${path}: must be an object`);
-		return undefined;
-	}
+function readWire(raw, path, scene, problems) {
+	const { nodes } = scene;
 	const from = readEndpoint(raw.from, `${path}.from`, nodes, problems);
 	const to = readEndpoint(raw.to, `${path}.to`, nodes, problems);
 	if (!from || !to) return undefined;
@@ -464,7 +464,7 @@ function readWire(raw, path, nodes, scene, problems) {
 		shape = cornerPath([{ x: a.x, y: a.y }, { x: b.x, y: b.y }], 0);
 	else shape = curvePath(a, b);
 	return {
-		id: typeof raw.id === "string" && ID.test(raw.id) ? raw.id : undefined,
+		id: readSceneId(raw.id),
 		from,
 		to,
 		toPort: b,
@@ -509,10 +509,6 @@ function readRunRounds(raw, path, rounds, problems) {
 
 /** One token's journey as timed segments, counted from the journey's start. */
 function readRun(raw, path, scene, problems) {
-	if (!isRecord(raw)) {
-		problems.push(`${path}: must be an object`);
-		return undefined;
-	}
 	const { nodes, wires } = scene;
 	const from = readEndpoint(raw.from, `${path}.from`, nodes, problems);
 	const steps = Array.isArray(raw.steps) ? raw.steps : [];
@@ -831,6 +827,16 @@ function markedRails(spec) {
 	return ids;
 }
 
+function* sceneEntries(spec, name, problems) {
+	const entries = spec[name];
+	if (!Array.isArray(entries)) return;
+	for (const [index, raw] of entries.entries()) {
+		const path = `${name}[${index}]`;
+		if (isRecord(raw)) yield [raw, path];
+		else problems.push(`${path}: must be an object`);
+	}
+}
+
 /**
  * Compiles a spec into its scene and lists every rule it breaks. The scene is complete enough to read (paths, journeys,
  * durations) even when problems are listed; only a spec with no readable bands or no object at all throws a `SpecError`.
@@ -869,13 +875,11 @@ export function compileScene(spec) {
 	let top = 0;
 	for (const [index, raw] of (Array.isArray(spec.bands) ? spec.bands : []).entries()) {
 		const path = `bands[${index}]`;
-		if (!isRecord(raw) || typeof raw.id !== "string" || !ID.test(raw.id)) {
-			problems.push(`${path}.id: must be lowercase letters, digits and hyphens, starting with a letter`);
-			continue;
-		}
+		const id = readSceneId(isRecord(raw) ? raw.id : undefined, path, problems);
+		if (!id) continue;
 		const height = readNumber(raw.height, `${path}.height`, problems, { min: 8, max: 400 }) * u;
 		scene.bands.push({
-			id: raw.id,
+			id,
 			tier: readOneOf(raw.tier, TIERS, `${path}.tier`, problems, "live"),
 			title: readText(raw.title, `${path}.title`, problems),
 			note: readText(raw.note, `${path}.note`, problems),
@@ -891,10 +895,9 @@ export function compileScene(spec) {
 
 	const marked = markedRails(spec);
 	const seen = new Set();
-	for (const [index, raw] of (Array.isArray(spec.nodes) ? spec.nodes : []).entries()) {
-		const node = readNode(raw, `nodes[${index}]`, scene.bands, problems, scene.rounds, scene.loop, marked);
-		if (!node) continue;
-		if (seen.has(node.id)) problems.push(`nodes[${index}].id: "${node.id}" is used twice`);
+	for (const [raw, path] of sceneEntries(spec, "nodes", problems)) {
+		const node = readNode(raw, path, scene.bands, problems, scene.rounds, scene.loop, marked);
+		if (seen.has(node.id)) problems.push(`${path}.id: "${node.id}" is used twice`);
 		seen.add(node.id);
 		node.tier = node.band.tier;
 		node.usedPorts = new Set();
@@ -909,8 +912,8 @@ export function compileScene(spec) {
 		node.shape = shapeNode(node, (MARGIN + node.column) * u, node.band.top + (BAND_HEADER + node.row) * u, u, scene.rounds, scene.vars);
 		node.bottom = node.shape.box.y + node.shape.box.h + rowsBelow(node) * u;
 	}
-	for (const [index, raw] of (Array.isArray(spec.wires) ? spec.wires : []).entries()) {
-		const wire = readWire(raw, `wires[${index}]`, scene.nodes, scene, problems);
+	for (const [raw, path] of sceneEntries(spec, "wires", problems)) {
+		const wire = readWire(raw, path, scene, problems);
 		if (!wire) continue;
 		if (wire.run === "turn" && wire.label) {
 			wire.turnRank = scene.wires.filter(
@@ -922,12 +925,9 @@ export function compileScene(spec) {
 		wire.to.node.usedPorts.add(normalizePort(wire.to.port) ?? "in");
 		for (const end of [wire.from, wire.to])
 			if (end.node.marked && end.port === "bottom")
-				problems.push(`wires[${index}]: it meets "${end.node.id}" from below, where that rail's marks stand; use another port, or land its items without a mark`);
+				problems.push(`${path}: it meets "${end.node.id}" from below, where that rail's marks stand; use another port, or land its items without a mark`);
 	}
-	for (const [index, raw] of (Array.isArray(spec.runs) ? spec.runs : []).entries()) {
-		const run = readRun(raw, `runs[${index}]`, scene, problems);
-		if (run) scene.runs.push(run);
-	}
+	for (const [raw, path] of sceneEntries(spec, "runs", problems)) scene.runs.push(readRun(raw, path, scene, problems));
 	resolveLinks(scene, problems);
 	resolveCardLinks(scene, problems);
 	assignPlaces(scene, problems);

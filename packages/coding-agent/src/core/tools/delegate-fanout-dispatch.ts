@@ -1,6 +1,7 @@
 /** Preflights one fanout declaration and dispatches ready members through ordinary worker admission. */
-import { createHash } from "node:crypto";
+
 import type { ExecutionContext } from "../../kernel/index.ts";
+import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import { renderCommsStateLine } from "../comms/comms-records.ts";
 import { preflightWorkerBatch } from "../delegation/worker-batch-conflict-guard.ts";
@@ -69,13 +70,10 @@ async function dispatchFanout(
 ): Promise<Result> {
 	const { deps, input, signal, refuse } = args;
 	const replayScope = deps.resolveMessageReplayScope?.();
-	const groupId = `fo-${createHash("sha256")
-		.update("pi-delegate-fanout-v1\0")
-		.update(replayScope?.sessionId ?? "")
-		.update("\0")
-		.update(args.toolCallId)
-		.digest("hex")
-		.slice(0, 8)}`;
+	const groupId = `fo-${domainSha256("pi-delegate-fanout-v1", replayScope?.sessionId ?? "", args.toolCallId).slice(
+		0,
+		8,
+	)}`;
 	try {
 		const plan = planFanout({ groupId, instructions: args.instructions, declaration: input });
 		const prepared = plan.members.map((member) => {

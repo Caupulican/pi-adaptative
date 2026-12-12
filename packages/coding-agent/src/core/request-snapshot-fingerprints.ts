@@ -4,8 +4,9 @@ import { countHistoryWork, historyWorkFallback, providerMessagePrefix } from "@c
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { ProviderRequestSnapshotContext } from "../kernel/index.ts";
 import { isImmutableHistoryMessage } from "../kernel/message-revision.ts";
-import type { RequestSnapshotEntry } from "../kernel/session/session-entries.ts";
+import type { RequestPrefixEvidence, RequestSnapshotEntry } from "../kernel/session/session-entries.ts";
 import type { SessionManager, SessionRequestSnapshotInput } from "../kernel/session/session-manager.ts";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
 import { cacheLaneKey } from "./context/cache-observation-recorder.ts";
 
 /**
@@ -93,7 +94,7 @@ function canonicalizeBounded(value: unknown, budget: FingerprintBudget, depth = 
 
 export function fingerprint(value: unknown, maxChars = MAX_EXACT_FINGERPRINT_CHARS): string {
 	const serialized = JSON.stringify(canonicalizeBounded(value, { remaining: maxChars, seen: new WeakSet() }));
-	return createHash("sha256").update(serialized.slice(0, maxChars)).digest("hex");
+	return sha256Hex(serialized.slice(0, maxChars));
 }
 
 /**
@@ -104,14 +105,15 @@ export function fingerprint(value: unknown, maxChars = MAX_EXACT_FINGERPRINT_CHA
  * The tools fingerprint covers every tool through its own bounded fingerprint, where the single
  * bounded pass over the whole array stopped at the character budget.
  */
-let lastSystemPromptFingerprint: { readonly prompt: unknown; readonly value: string } | undefined;
-export function systemPromptFingerprint(prompt: unknown): string {
-	if (lastSystemPromptFingerprint && lastSystemPromptFingerprint.prompt === prompt)
-		return lastSystemPromptFingerprint.value;
-	const value = fingerprint(prompt);
-	lastSystemPromptFingerprint = { prompt, value };
-	return value;
+function memoizePrompt<T>(compute: (prompt: unknown) => T): (prompt: unknown) => T {
+	let last: { prompt: unknown; value: T } | undefined;
+	return (prompt) => {
+		if (!last || last.prompt !== prompt) last = { prompt, value: compute(prompt) };
+		return last.value;
+	};
 }
+
+export const systemPromptFingerprint = memoizePrompt(fingerprint);
 
 const toolFingerprints = new WeakMap<object, string>();
 export function toolsFingerprint(tools: readonly unknown[]): string {
@@ -277,15 +279,7 @@ export function exactProviderFingerprint(value: unknown): string | undefined {
 	}
 }
 
-let lastExactSystemPromptFingerprint: { readonly prompt: unknown; readonly value: string | undefined } | undefined;
-
-function exactSystemPromptFingerprint(prompt: unknown): string | undefined {
-	if (lastExactSystemPromptFingerprint && lastExactSystemPromptFingerprint.prompt === prompt)
-		return lastExactSystemPromptFingerprint.value;
-	const value = exactProviderFingerprint(prompt);
-	lastExactSystemPromptFingerprint = { prompt, value };
-	return value;
-}
+const exactSystemPromptFingerprint = memoizePrompt(exactProviderFingerprint);
 
 const exactToolFingerprints = new WeakMap<object, string | undefined>();
 
@@ -368,12 +362,8 @@ interface LaneRequestFingerprints {
 
 const lanePrefixes = new WeakMap<SessionManager, Map<string, LaneRequestFingerprints>>();
 
-export interface RequestPrefixDivergence {
+export interface RequestPrefixDivergence extends Readonly<RequestPrefixEvidence> {
 	readonly prefixIntact: boolean | "unknown";
-	readonly firstDivergentIndex?: number;
-	readonly firstDivergentKind?: string;
-	readonly requestOnlyProjectionReplacement?: true;
-	readonly toolSchemaDisclosureExpansion?: true;
 }
 
 function messageKind(message: unknown): string {
@@ -393,7 +383,6 @@ function compareRequestPrefixStrict(
 	previous: LaneRequestPrefix | undefined,
 	current: LaneRequestPrefix,
 	messages: readonly unknown[],
-	unchanged = 0,
 ): RequestPrefixDivergence {
 	if (!previous) return { prefixIntact: "unknown" };
 	if (
@@ -408,7 +397,10 @@ function compareRequestPrefixStrict(
 			: previous.tools !== current.tools
 	)
 		return { prefixIntact: false, firstDivergentIndex: -1, firstDivergentKind: "tools" };
-	for (let index = unchanged; index < previous.messages.length; index++) {
+	// A proven append extends both fingerprint arrays in place. The envelope still needs comparison.
+	if (previous.messages === current.messages && previous.exactMessages === current.exactMessages)
+		return { prefixIntact: true };
+	for (let index = 0; index < previous.messages.length; index++) {
 		if (index >= current.messages.length)
 			return { prefixIntact: false, firstDivergentIndex: index, firstDivergentKind: "removed" };
 		const previousExact = previous.exactMessages[index];
@@ -444,13 +436,6 @@ function requestOnlyProjectionIsOnlyChange(previous: LaneRequestPrefix, current:
 	const previousRange = previous.requestOnlyMessageRange;
 	const currentRange = current.requestOnlyMessageRange;
 	if (
-		previous.exactSystem === undefined ||
-		current.exactSystem === undefined ||
-		previous.exactSystem !== current.exactSystem ||
-		previous.exactTools === undefined ||
-		current.exactTools === undefined ||
-		previous.exactTools !== current.exactTools ||
-		previous.reasoning !== current.reasoning ||
 		!rangeIsValid(previousRange, previous.exactMessages.length) ||
 		!rangeIsValid(currentRange, current.exactMessages.length) ||
 		previousRange.start !== currentRange.start
@@ -467,26 +452,16 @@ function requestOnlyProjectionIsOnlyChange(previous: LaneRequestPrefix, current:
 		previousProjection.every((value, index) => value === currentProjection[index])
 	)
 		return false;
-	const previousHistory = [
-		...previous.exactMessages.slice(0, previousRange.start),
-		...previous.exactMessages.slice(previousRange.start + previousRange.count),
-	];
-	const currentHistory = [
-		...current.exactMessages.slice(0, currentRange.start),
-		...current.exactMessages.slice(currentRange.start + currentRange.count),
-	];
-	return previousHistory.every((value, index) => value !== undefined && currentHistory[index] === value);
+	const end = previousRange.start + previousRange.count;
+	const offset = currentRange.count - previousRange.count;
+	return previous.exactMessages.every((value, index) => {
+		if (index >= previousRange.start && index < end) return true;
+		return value !== undefined && current.exactMessages[index < end ? index : index + offset] === value;
+	});
 }
 
-function toolSchemaDisclosureIsOnlyChange(previous: LaneRequestPrefix, current: LaneRequestPrefix): boolean {
+function toolSchemaExpanded(previous: LaneRequestPrefix, current: LaneRequestPrefix): boolean {
 	if (
-		previous.exactSystem === undefined ||
-		current.exactSystem === undefined ||
-		previous.exactSystem !== current.exactSystem ||
-		previous.exactTools === undefined ||
-		current.exactTools === undefined ||
-		previous.exactTools === current.exactTools ||
-		previous.reasoning !== current.reasoning ||
 		previous.toolDisclosure?.mode !== "harness" ||
 		current.toolDisclosure?.mode !== "harness" ||
 		previous.toolDisclosure.baseExactTools !== current.toolDisclosure.baseExactTools
@@ -499,8 +474,7 @@ function toolSchemaDisclosureIsOnlyChange(previous: LaneRequestPrefix, current: 
 	for (const name of prevActivated) {
 		if (!nextActivated.has(name)) return false;
 	}
-	if (previous.exactMessages.length > current.exactMessages.length) return false;
-	return previous.exactMessages.every((value, index) => value !== undefined && current.exactMessages[index] === value);
+	return true;
 }
 
 export function compareRequestPrefix(
@@ -509,14 +483,33 @@ export function compareRequestPrefix(
 	messages: readonly unknown[],
 ): RequestPrefixDivergence {
 	const divergence = compareRequestPrefixStrict(previous, current, messages);
-	if (divergence.prefixIntact !== false || previous === undefined) return divergence;
-	if (requestOnlyProjectionIsOnlyChange(previous, current)) {
-		return { ...divergence, requestOnlyProjectionReplacement: true };
+	if (
+		divergence.prefixIntact !== false ||
+		!previous ||
+		previous.exactSystem === undefined ||
+		current.exactSystem === undefined ||
+		previous.exactTools === undefined ||
+		current.exactTools === undefined ||
+		previous.reasoning !== current.reasoning
+	)
+		return divergence;
+	const toolsChanged = previous.exactTools !== current.exactTools;
+	const systemChanged = previous.exactSystem !== current.exactSystem;
+	if (systemChanged || toolsChanged) {
+		if (systemChanged && toolsChanged) return divergence;
+		if (toolsChanged && !toolSchemaExpanded(previous, current)) return divergence;
+		if (current.messages.length < previous.messages.length) return divergence;
+		for (let index = 0; index < previous.messages.length; index++) {
+			const exact = previous.exactMessages[index];
+			if (exact === undefined || current.exactMessages[index] !== exact) return divergence;
+		}
+		return systemChanged
+			? { ...divergence, systemPromptOnly: true }
+			: { ...divergence, toolSchemaDisclosureExpansion: true };
 	}
-	if (divergence.firstDivergentKind === "tools" && toolSchemaDisclosureIsOnlyChange(previous, current)) {
-		return { ...divergence, toolSchemaDisclosureExpansion: true };
-	}
-	return divergence;
+	return requestOnlyProjectionIsOnlyChange(previous, current)
+		? { ...divergence, requestOnlyProjectionReplacement: true }
+		: divergence;
 }
 
 function recordRequestPrefix(
@@ -546,18 +539,7 @@ function recordRequestPrefix(
 		exactMessages.push(exactMessageFingerprint(message));
 	}
 	const current = { ...envelope, messages, exactMessages };
-	let divergence = append
-		? compareRequestPrefixStrict(previous.prefix, current, wire, wire.length)
-		: compareRequestPrefix(previous?.prefix, current, wire);
-	if (
-		append &&
-		divergence.prefixIntact === false &&
-		divergence.firstDivergentKind === "tools" &&
-		previous &&
-		toolSchemaDisclosureIsOnlyChange(previous.prefix, current)
-	) {
-		divergence = { ...divergence, toolSchemaDisclosureExpansion: true };
-	}
+	const divergence = compareRequestPrefix(previous?.prefix, current, wire);
 	const index = divergence.firstDivergentIndex;
 	if (
 		previous &&

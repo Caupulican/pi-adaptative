@@ -68,16 +68,11 @@ export async function runLfm3MediaCli(command: MediaCommand, args: string[]): Pr
 			? await readBoundedFile(resolve(audioPath), MAX_MEDIA_BYTES - (image?.length ?? 0), "Audio")
 			: undefined;
 		controller.signal.throwIfAborted();
-		const status = await runtime.detect();
-		if (status.serverUp)
-			throw new Error(
+		await runtime.startExclusiveOwned(controller.signal, {
+			running:
 				"An Ollama server is already running and its ownership cannot be established; stop it before using this command.",
-			);
-		if (status.binarySource !== "pi-owned")
-			throw new Error("Pi-managed Ollama is not installed; run pi lfm3 setup first.");
-		const started = await runtime.start({ retainForOperation: true });
-		controller.signal.throwIfAborted();
-		if (!started.started) throw new Error(`Ollama start: ${started.reason}`);
+			binary: "Pi-managed Ollama is not installed; run pi lfm3 setup first.",
+		});
 		const installed = await runtime.list();
 		controller.signal.throwIfAborted();
 		const auth = AuthStorage.create(join(agentDir, "auth.json"));

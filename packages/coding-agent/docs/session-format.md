@@ -451,7 +451,7 @@ Key methods for working with sessions programmatically.
 - `getTree()` - Get full tree structure
 - `getChildren(parentId)` - Get direct children
 - `getLabel(id)` - Get label for entry
-- `branch(entryId)` - Move leaf to earlier entry
+- `branch(entryId)` - Move the leaf to an earlier entry, or pass `null` to select the root
 - `resetLeaf()` - Reset leaf to null (before any entries)
 - `branchWithSummary(entryId, summary, details?, fromHook?)` - Branch with context summary
 

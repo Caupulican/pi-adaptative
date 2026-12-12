@@ -106,15 +106,13 @@ export class Theme {
 	}
 
 	fg(color: ThemeColor, text: string): string {
-		const ansi = this.fgColors.get(color);
-		if (ansi === undefined) throw new Error(`Unknown theme color: ${color}`);
+		const ansi = this.getFgAnsi(color);
 		if (this.mode === "none") return text;
 		return `${ansi}${text}\x1b[39m`; // Reset only foreground color
 	}
 
 	bg(color: ThemeBg, text: string): string {
-		const ansi = this.bgColors.get(color);
-		if (ansi === undefined) throw new Error(`Unknown theme background color: ${color}`);
+		const ansi = this.getBgAnsi(color);
 		if (this.mode === "none") return text;
 		return `${ansi}${text}\x1b[49m`; // Reset only background color
 	}
@@ -306,6 +304,19 @@ const ALERT_TONES: Record<MarkdownAlertKind, ThemeColor> = {
 	caution: "error",
 };
 
+// Resolve tones at render time, even for components constructed before a theme change.
+const muted = (text: string) => theme.fg("muted", text);
+const dim = (text: string) => theme.fg("dim", text);
+const accent = (text: string) => theme.fg("accent", text);
+const selectedRow = (text: string) => (theme.hasBg("selectedBg") ? theme.bg("selectedBg", text) : text);
+const codeTheme = {
+	highlight: (code: string, lang?: string) => highlightCodeLines(code, lang, "themed"),
+	plain: (text: string) => theme.fg("mdCodeBlock", text),
+	fence: (text: string) => theme.fg("mdCodeBlockBorder", text),
+	label: muted,
+	surface: codeSurface,
+};
+
 export function getMarkdownTheme(): MarkdownTheme {
 	return {
 		// H1 takes the accent, H2 the heading tone, deeper levels the link tone: the outline reads at a glance.
@@ -318,8 +329,8 @@ export function getMarkdownTheme(): MarkdownTheme {
 			theme.hasBg("inlineCodeBg")
 				? theme.bg("inlineCodeBg", theme.fg("mdCode", ` ${text} `))
 				: theme.fg("mdCode", text),
-		codeBlock: (text: string) => theme.fg("mdCodeBlock", text),
-		codeBlockBorder: (text: string) => theme.fg("mdCodeBlockBorder", text),
+		codeBlock: codeTheme.plain,
+		codeBlockBorder: codeTheme.fence,
 		quote: (text: string) => theme.fg("mdQuote", text),
 		quoteBorder: (text: string) => theme.fg("mdQuoteBorder", text),
 		hr: (text: string) => theme.fg("mdHr", text),
@@ -327,7 +338,7 @@ export function getMarkdownTheme(): MarkdownTheme {
 		bold: (text: string) => theme.bold(text),
 		italic: (text: string) => theme.italic(text),
 		underline: (text: string) => theme.underline(text),
-		strikethrough: (text: string) => chalk.strikethrough(text),
+		strikethrough: (text: string) => theme.strikethrough(text),
 		// Inline strong, emphasis and references take their own tone when the theme defines one; bold and italic always stay.
 		strong: (text: string) => (theme.hasFg("mdBold") ? theme.fg("mdBold", theme.bold(text)) : theme.bold(text)),
 		emphasis: (text: string) =>
@@ -348,8 +359,8 @@ export function getMarkdownTheme(): MarkdownTheme {
 			? { reference: (text: string) => theme.fg("mdReference", theme.underline(text)) }
 			: {}),
 		highlightCode: (code: string, lang?: string): string[] => highlightCodeLines(code, lang, "themed"),
-		codeBlockSurface: codeSurface,
-		codeBlockLabel: (text: string) => theme.fg("muted", text),
+		codeBlockSurface: codeTheme.surface,
+		codeBlockLabel: codeTheme.label,
 	};
 }
 
@@ -368,12 +379,11 @@ export function getSelectionStyle(): string {
 
 export function getSelectListTheme(): SelectListTheme {
 	return {
-		selectedPrefix: (text: string) => theme.fg("accent", text),
-		selectedText: (text: string) =>
-			theme.hasBg("selectedBg") ? theme.bg("selectedBg", theme.fg("accent", text)) : theme.fg("accent", text),
-		description: (text: string) => theme.fg("muted", text),
-		scrollInfo: (text: string) => theme.fg("muted", text),
-		noMatch: (text: string) => theme.fg("muted", text),
+		selectedPrefix: accent,
+		selectedText: (text: string) => selectedRow(accent(text)),
+		description: muted,
+		scrollInfo: muted,
+		noMatch: muted,
 	};
 }
 
@@ -381,27 +391,19 @@ export function getEditorTheme(): EditorTheme {
 	return {
 		borderColor: (text: string) => theme.fg("borderMuted", text),
 		selectList: getSelectListTheme(),
-		placeholderColor: (text: string) => theme.fg("dim", text),
-		// The same highlighter, tokens and surface the transcript's code blocks use.
-		code: {
-			highlight: (code: string, lang?: string) => highlightCodeLines(code, lang, "themed"),
-			plain: (text: string) => theme.fg("mdCodeBlock", text),
-			fence: (text: string) => theme.fg("mdCodeBlockBorder", text),
-			label: (text: string) => theme.fg("muted", text),
-			surface: codeSurface,
-			activeSurface: activeCodeSurface,
-		},
+		placeholderColor: dim,
+		code: { ...codeTheme, activeSurface: activeCodeSurface },
 	};
 }
 
 export function getSettingsListTheme(): SettingsListTheme {
 	return {
-		label: (text: string, selected: boolean) => (selected ? theme.fg("accent", text) : text),
-		value: (text: string, selected: boolean) => (selected ? theme.fg("accent", text) : theme.fg("muted", text)),
-		description: (text: string) => theme.fg("dim", text),
-		cursor: theme.fg("accent", "→ "),
-		hint: (text: string) => theme.fg("dim", text),
-		selectedRow: (text: string) => (theme.hasBg("selectedBg") ? theme.bg("selectedBg", text) : text),
+		label: (text: string, selected: boolean) => (selected ? accent(text) : text),
+		value: (text: string, selected: boolean) => (selected ? accent(text) : muted(text)),
+		description: dim,
+		cursor: accent("→ "),
+		hint: dim,
+		selectedRow,
 	};
 }
 
@@ -433,24 +435,11 @@ export function hexToRgb(hex: string): { r: number; g: number; b: number } {
 	return { r, g, b };
 }
 
-export function findClosestCubeIndex(value: number): number {
+function closestLevelIndex(value: number, levels: readonly number[]): number {
 	let minDist = Infinity;
 	let minIdx = 0;
-	for (let i = 0; i < CUBE_VALUES.length; i++) {
-		const dist = Math.abs(value - CUBE_VALUES[i]);
-		if (dist < minDist) {
-			minDist = dist;
-			minIdx = i;
-		}
-	}
-	return minIdx;
-}
-
-export function findClosestGrayIndex(gray: number): number {
-	let minDist = Infinity;
-	let minIdx = 0;
-	for (let i = 0; i < GRAY_VALUES.length; i++) {
-		const dist = Math.abs(gray - GRAY_VALUES[i]);
+	for (let i = 0; i < levels.length; i++) {
+		const dist = Math.abs(value - levels[i]);
 		if (dist < minDist) {
 			minDist = dist;
 			minIdx = i;
@@ -469,9 +458,9 @@ export function colorDistance(r1: number, g1: number, b1: number, r2: number, g2
 
 export function rgbTo256(r: number, g: number, b: number): number {
 	// Find closest color in the 6x6x6 cube
-	const rIdx = findClosestCubeIndex(r);
-	const gIdx = findClosestCubeIndex(g);
-	const bIdx = findClosestCubeIndex(b);
+	const rIdx = closestLevelIndex(r, CUBE_VALUES);
+	const gIdx = closestLevelIndex(g, CUBE_VALUES);
+	const bIdx = closestLevelIndex(b, CUBE_VALUES);
 	const cubeR = CUBE_VALUES[rIdx];
 	const cubeG = CUBE_VALUES[gIdx];
 	const cubeB = CUBE_VALUES[bIdx];
@@ -480,7 +469,7 @@ export function rgbTo256(r: number, g: number, b: number): number {
 
 	// Find closest grayscale
 	const gray = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
-	const grayIdx = findClosestGrayIndex(gray);
+	const grayIdx = closestLevelIndex(gray, GRAY_VALUES);
 	const grayValue = GRAY_VALUES[grayIdx];
 	const grayIndex = 232 + grayIdx;
 	const grayDist = colorDistance(r, g, b, grayValue, grayValue, grayValue);

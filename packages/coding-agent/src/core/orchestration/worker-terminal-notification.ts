@@ -4,11 +4,14 @@
  * its parent. Between the two, the result exists and its recipient has not been told.
  */
 
+import { workerIdForAttempt } from "./attempt-agent-identity.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "./task-runtime.ts";
+
+export const WORKER_TERMINAL_NOTIFICATION_PREFIX = "worker-terminal:";
 
 /** The id of the notification that carries one attempt's end. */
 export function workerTerminalNotificationId(attemptId: string): string {
-	return `worker-terminal:${attemptId}`;
+	return WORKER_TERMINAL_NOTIFICATION_PREFIX + attemptId;
 }
 
 /**
@@ -19,7 +22,7 @@ export function owesParentItsResult(
 	snapshot: Pick<TaskRuntimeProjection, "agents" | "notifications">,
 	attempt: AttemptRuntimeState,
 ): boolean {
-	const agentId = attempt.agentId ?? attempt.dispatch.logicalLaneId ?? attempt.taskId;
+	const agentId = workerIdForAttempt(attempt) ?? attempt.taskId;
 	const parentAgentId = snapshot.agents[agentId]?.parentAgentId ?? attempt.dispatch.parentAgentId;
 	if (parentAgentId === undefined) return false;
 	return snapshot.notifications[workerTerminalNotificationId(attempt.attemptId)]?.status !== "delivered";

@@ -6,23 +6,20 @@
  */
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundLaneControllerDeps, RunningAttemptWaitOutcome } from "../background-lane-deps.ts";
-import type { OrchestrationEventStore } from "../orchestration/event-store.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { createSteerAwareWait } from "../pending-input-queue-controller.ts";
 import { type SteerDecision, type WaitStatusEvent, type WakeSource, waitFor } from "../util/wait.ts";
+import type { SessionOrchestrationCore } from "./session-orchestration-core.ts";
 import type { WorkerAgentControlPort, WorkerAgentControlScope } from "./worker-agent-control.ts";
 import { boundWorkerWaitTimeoutMs } from "./worker-agent-control-coordinator.ts";
 import type { WorkerDelegationController } from "./worker-delegation-controller.ts";
 import { projectWorkerAttemptLaneRecord } from "./worker-lane-projection.ts";
-import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 
 /** What the waits read from the coordinator: the worker runtime, the observed terminals and the warning sink. */
 export interface WorkerAttemptWaitsHost {
 	workerController(): Pick<WorkerDelegationController, "getAgentControl">;
-	/** The durable lifecycle once the session has loaded it; undefined before, and never built here. */
-	loadedWorkerLifecycle(): WorkerLifecycle | undefined;
-	/** The orchestration store once the session has loaded it; undefined before, and never built here. */
-	loadedOrchestrationStore(): OrchestrationEventStore | undefined;
+	/** Waiting must never start a worker runtime. */
+	loadedCore(): SessionOrchestrationCore | undefined;
 	observeWorkerAttemptTerminals(attemptIds: readonly string[]): void;
 	observeWorkerTerminalRecords(records: readonly LaneRecord[]): void;
 	warn(message: string): void;
@@ -103,9 +100,8 @@ export class WorkerAttemptWaits {
 		const captured = [...new Set(attemptIds)];
 		if (captured.length === 0) throw new Error("A running-attempt wait needs at least one attempt.");
 		if (this.deps.isDisposed()) return { kind: "disposed" };
-		const lifecycle = this.host.loadedWorkerLifecycle();
-		const store = this.host.loadedOrchestrationStore();
-		if (!lifecycle || !store) {
+		const core = this.host.loadedCore();
+		if (!core) {
 			throw new Error(`Running attempts ${captured.join(", ")} are unknown: this session has no worker runtime.`);
 		}
 		const terminal: WakeSource<{ readonly snapshot: TaskRuntimeProjection; readonly changed: string[] }> = {
@@ -113,7 +109,7 @@ export class WorkerAttemptWaits {
 			// A commit notifies before the runtime adopts it: read the projection after the commit returns.
 			subscribe: (onWake) => {
 				let queued = false;
-				return store.subscribe(() => {
+				return core.store.subscribe(() => {
 					if (queued) return;
 					queued = true;
 					queueMicrotask(() => {
@@ -123,7 +119,7 @@ export class WorkerAttemptWaits {
 				});
 			},
 			check: () => {
-				const snapshot = lifecycle.getTaskRuntimeSnapshot();
+				const snapshot = core.lifecycle.getTaskRuntimeSnapshot();
 				const missing = captured.filter((attemptId) => !snapshot.attempts[attemptId]);
 				if (missing.length > 0) {
 					throw new Error(`Running attempts ${missing.join(", ")} are not in the task runtime.`);

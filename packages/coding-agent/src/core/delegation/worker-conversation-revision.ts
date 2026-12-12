@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { CURRENT_SESSION_VERSION } from "../../kernel/session/session-manager.ts";
+import { domainSha256, sha256Hex } from "../../kernel/utils/sha256.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 
 const MAX_WORKER_SESSION_HEADER_BYTES = 64 * 1024;
-const WORKER_SESSION_ENTRY_DIGEST_SEED = createHash("sha256").update("pi-worker-session-entry-chain-v1").digest("hex");
+const WORKER_SESSION_ENTRY_DIGEST_SEED = sha256Hex("pi-worker-session-entry-chain-v1");
 
 export interface WorkerConversationFileRevision {
 	readonly dev: bigint;
@@ -63,19 +65,11 @@ export function sameWorkerConversationFileRevision(
 }
 
 function lineDigest(content: string | Buffer): string {
-	return createHash("sha256").update("pi-worker-session-line-v1").update("\0").update(content).digest("hex");
+	return domainSha256("pi-worker-session-line-v1", content);
 }
 
 function nextEntryDigest(previous: string, byteLength: number, digest: string): string {
-	return createHash("sha256")
-		.update("pi-worker-session-entry-chain-v1")
-		.update("\0")
-		.update(previous)
-		.update("\0")
-		.update(String(byteLength))
-		.update("\0")
-		.update(digest)
-		.digest("hex");
+	return domainSha256("pi-worker-session-entry-chain-v1", previous, String(byteLength), digest);
 }
 
 function verifyOwnedAppend(
@@ -234,14 +228,12 @@ function scanOpenWorkerSessionFile(
 		throw new WorkerConversationOwnershipError("Worker conversation session header is invalid.");
 	}
 	if (
-		!header ||
-		typeof header !== "object" ||
-		Array.isArray(header) ||
-		(header as { type?: unknown }).type !== "session" ||
-		(header as { version?: unknown }).version !== CURRENT_SESSION_VERSION ||
-		(header as { id?: unknown }).id !== expectedSessionId ||
-		typeof (header as { cwd?: unknown }).cwd !== "string" ||
-		resolve((header as { cwd: string }).cwd) !== resolve(expectedCwd)
+		!isRecordObject(header) ||
+		header.type !== "session" ||
+		header.version !== CURRENT_SESSION_VERSION ||
+		header.id !== expectedSessionId ||
+		typeof header.cwd !== "string" ||
+		resolve(header.cwd) !== resolve(expectedCwd)
 	) {
 		throw new WorkerConversationOwnershipError("Worker conversation session header changed identity.");
 	}

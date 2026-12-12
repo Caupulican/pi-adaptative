@@ -1,16 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isAbsolute, resolve } from "node:path";
-import {
-	Container,
-	type Focusable,
-	getKeybindings,
-	type Input,
-	Key,
-	matchesKey,
-	Spacer,
-	Text,
-} from "@caupulican/pi-tui";
+import { getKeybindings, Key, matchesKey, Spacer, Text } from "@caupulican/pi-tui";
+import { resolveExtensionIndexEntry } from "../../../core/extensions/entry-resolution.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import {
 	decodeResourceSelection,
@@ -25,15 +17,15 @@ import type {
 	ResourceProfileKind,
 	ResourceProfileSettings,
 } from "../../../core/settings/settings-schema.ts";
+import { resolveSkillEntryPath } from "../../../core/skill-discovery.ts";
 import { keyText } from "../../../presentation/keybinding-hints.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import {
-	clearSelectorSearchOrCancel,
 	formatDirtySelectorFooter,
+	mountSelectorStatusFooter,
 	SearchableListSurface,
 	SelectorListState,
-	SelectorStatusFooter,
 } from "./selector-list.ts";
 
 export interface ProfileResourceItem {
@@ -93,58 +85,27 @@ export function resolveResourceEditPath(
 	filePath: string | undefined,
 	kind: ResourceProfileKind,
 ): string | undefined {
-	if (kind === "tools") {
-		return undefined;
-	}
-
-	if (!filePath) {
-		return undefined;
-	}
-
-	if (kind === "extensions") {
-		try {
-			const stats = fs.statSync(filePath);
-			if (stats.isDirectory()) {
-				const indexTs = path.join(filePath, "index.ts");
-				if (fs.existsSync(indexTs)) {
-					return indexTs;
+	if (kind === "tools" || !filePath) return undefined;
+	if (kind !== "extensions" && kind !== "skills") return filePath;
+	try {
+		if (kind === "skills") return resolveSkillEntryPath(filePath);
+		if (!fs.statSync(filePath).isDirectory()) return filePath;
+		const index = resolveExtensionIndexEntry(filePath);
+		if (index) return index;
+		const pkgJsonPath = path.join(filePath, "package.json");
+		if (fs.existsSync(pkgJsonPath)) {
+			try {
+				const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf-8"));
+				if (typeof pkg.main === "string") {
+					const main = path.resolve(filePath, pkg.main);
+					if (fs.existsSync(main)) return main;
 				}
-				const indexJs = path.join(filePath, "index.js");
-				if (fs.existsSync(indexJs)) {
-					return indexJs;
-				}
-				const pkgJsonPath = path.join(filePath, "package.json");
-				if (fs.existsSync(pkgJsonPath)) {
-					try {
-						const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf-8"));
-						if (typeof pkg.main === "string") {
-							const resolvedMain = path.resolve(filePath, pkg.main);
-							if (fs.existsSync(resolvedMain)) {
-								return resolvedMain;
-							}
-						}
-					} catch {}
-				}
-				return indexTs;
-			}
-		} catch {}
+			} catch {}
+		}
+		return path.join(filePath, "index.ts");
+	} catch {
 		return filePath;
 	}
-
-	if (kind === "skills") {
-		try {
-			const stats = fs.statSync(filePath);
-			if (stats.isDirectory()) {
-				const skillMd = path.join(filePath, "SKILL.md");
-				if (fs.existsSync(skillMd)) {
-					return skillMd;
-				}
-			}
-		} catch {}
-		return filePath;
-	}
-
-	return filePath;
 }
 
 export function classifyResourceSource(
@@ -177,14 +138,10 @@ export function classifyResourceSource(
 		return "project";
 	}
 
-	if (normPath.includes("node_modules")) {
-		return "bundled";
-	}
-
 	return "bundled";
 }
 
-export class ProfileResourceEditorComponent extends Container implements Focusable {
+export class ProfileResourceEditorComponent extends SearchableListSurface {
 	private profileName: string;
 	private profileScope: string;
 	private kinds: ProfileResourceEditorKind[];
@@ -201,21 +158,11 @@ export class ProfileResourceEditorComponent extends Container implements Focusab
 	private externalResourceRoots: string[];
 
 	private readonly listState = new SelectorListState<ResourceItem>(() => this.updateList());
-	private searchInput: Input;
 	private kindHeaderText: Text;
-	private listContainer: Container;
 	private descriptionText: Text;
 	private footerText: Text;
-	private searchSurface: SearchableListSurface;
 	private isDirty = false;
 	private maxVisible = 8;
-
-	get focused(): boolean {
-		return this.searchSurface.focused;
-	}
-	set focused(value: boolean) {
-		this.searchSurface.focused = value;
-	}
 
 	private onSave: (resources: ResourceProfileSettings) => void;
 	private onCancel: () => void;
@@ -282,18 +229,12 @@ export class ProfileResourceEditorComponent extends Container implements Focusab
 		this.addChild(new Spacer(1));
 
 		// Kind selector header
-		this.kindHeaderText = new Text(this.getKindHeaderText(), 0, 0);
+		this.kindHeaderText = new Text("", 0, 0);
 		this.addChild(this.kindHeaderText);
-		this.addChild(new Spacer(1));
-
-		this.searchSurface = SearchableListSurface.mount(this);
-		this.searchInput = this.searchSurface.searchInput;
-		this.listContainer = this.searchSurface.listContainer;
+		this.mountSearch();
 
 		this.descriptionText = new Text("", 0, 0);
-		const statusFooter = new SelectorStatusFooter(this.getFooterText(), this.descriptionText);
-		this.footerText = statusFooter.footerText;
-		this.addChild(statusFooter);
+		this.footerText = mountSelectorStatusFooter(this, this.descriptionText);
 		this.refresh();
 	}
 
@@ -394,37 +335,30 @@ export class ProfileResourceEditorComponent extends Container implements Focusab
 	}
 
 	private refresh(): void {
+		this.kindHeaderText.setText(this.getKindHeaderText());
 		this.listState.refresh(
-			this.buildItems(),
-			this.searchInput.getValue(),
-			(item) => `${item.label} ${item.id} ${item.description ?? ""}`,
+			this.filterItems(this.buildItems(), (item) => `${item.label} ${item.id} ${item.description ?? ""}`),
 		);
-		this.updateList();
 		this.footerText.setText(this.getFooterText());
 	}
 
 	private updateList(): void {
-		this.listContainer.clear();
+		const { listContainer } = this;
+		listContainer.clear();
 
 		const kind = this.getCurrentKind();
 		const text = interfaceText().profilesScreen.editor;
 		const missingSet = this.missingIdsByKind.get(kind.kind) || new Set<string>();
 		const totalAvailableCount = kind.items.length + missingSet.size;
 
-		if (totalAvailableCount === 0) {
-			this.listContainer.addChild(new Text(theme.fg("muted", text.emptyNone), 0, 0));
-			this.descriptionText.setText(theme.fg("muted", text.noDescription));
-			return;
-		}
-
 		if (this.listState.items.length === 0) {
-			this.listContainer.addChild(new Text(theme.fg("muted", text.emptyMatching), 0, 0));
+			const message = totalAvailableCount === 0 ? text.emptyNone : text.emptyMatching;
+			listContainer.addChild(new Text(theme.fg("muted", message), 0, 0));
 			this.descriptionText.setText(theme.fg("muted", text.noDescription));
 			return;
 		}
 
 		const range = this.listState.visitVisible(this.maxVisible, (item, _index, isSelected) => {
-			const prefix = isSelected ? theme.fg("accent", "→ ") : "  ";
 			let resourceText = isSelected ? theme.fg("accent", item.label) : item.label;
 
 			if (item.isMissing) {
@@ -442,14 +376,13 @@ export class ProfileResourceEditorComponent extends Container implements Focusab
 				resourceText = `${resourceText}${labelText}`;
 			}
 
-			const status = item.enabled ? theme.fg("success", " ✓") : theme.fg("dim", " ✗");
-			this.listContainer.addChild(new Text(`${prefix}${resourceText}${status}`, 0, 0));
+			this.appendToggleRow(isSelected, resourceText, item.enabled);
 		});
 
-		this.listState.appendScrollInfo(this.listContainer, range);
+		this.listState.appendScrollInfo(listContainer, range);
 
 		// Update description area for current selection
-		const selectedItem = this.listState.items[this.listState.selectedIndex];
+		const selectedItem = this.listState.selected;
 		if (selectedItem?.description) {
 			this.descriptionText.setText(theme.fg("muted", text.description(selectedItem.description)));
 		} else if (selectedItem && selectedItem.label !== selectedItem.id) {
@@ -468,52 +401,35 @@ export class ProfileResourceEditorComponent extends Container implements Focusab
 			this.currentKindIndex = (this.currentKindIndex + 1) % this.kinds.length;
 			this.listState.selectedIndex = 0;
 			this.searchInput.setValue("");
-			this.kindHeaderText.setText(this.getKindHeaderText());
 			this.refresh();
 			return;
 		}
 
-		// Switch framing: Allow-list
-		if (matchesKey(data, Key.ctrl("a")) || (this.searchInput.getValue() === "" && data === "a")) {
-			this.framingByKind.set(this.getCurrentKind().kind, "allow");
+		const empty = !this.searchInput.getValue();
+		const allow = matchesKey(data, Key.ctrl("a")) || (empty && data === "a");
+		if (allow || matchesKey(data, Key.ctrl("b")) || (empty && data === "b")) {
+			this.framingByKind.set(this.getCurrentKind().kind, allow ? "allow" : "block");
 			this.isDirty = true;
-			this.kindHeaderText.setText(this.getKindHeaderText());
-			this.refresh();
-			return;
-		}
-
-		// Switch framing: Block-list
-		if (matchesKey(data, Key.ctrl("b")) || (this.searchInput.getValue() === "" && data === "b")) {
-			this.framingByKind.set(this.getCurrentKind().kind, "block");
-			this.isDirty = true;
-			this.kindHeaderText.setText(this.getKindHeaderText());
 			this.refresh();
 			return;
 		}
 
 		// Edit highlighted resource
-		if (data === "e" && this.searchInput.getValue() === "") {
-			const item = this.listState.items[this.listState.selectedIndex];
-			if (item && !item.isMissing && item.path) {
-				const kind = this.getCurrentKind().kind;
-				if (this.onEdit) {
-					this.onEdit(item.id, item.path, kind);
-				}
-			}
+		if (data === "e" && empty) {
+			const item = this.listState.selected;
+			if (item && !item.isMissing && item.path) this.onEdit?.(item.id, item.path, this.getCurrentKind().kind);
 			return;
 		}
 
 		// Switch scope: Scope selector
-		if (matchesKey(data, Key.ctrl("o")) || (this.searchInput.getValue() === "" && data === "s")) {
-			if (this.onScopeChange) {
-				this.onScopeChange();
-			}
+		if (matchesKey(data, Key.ctrl("o")) || (empty && data === "s")) {
+			this.onScopeChange?.();
 			return;
 		}
 
 		// Toggle on space/enter
 		if (kb.matches(data, "tui.select.confirm")) {
-			const item = this.listState.items[this.listState.selectedIndex];
+			const item = this.listState.selected;
 			if (item) {
 				const enabledSet = this.getCurrentEnabledSet();
 				if (enabledSet.has(item.id)) {
@@ -533,11 +449,7 @@ export class ProfileResourceEditorComponent extends Container implements Focusab
 			return;
 		}
 
-		// Ctrl+C - clear search or cancel if empty
-		if (matchesKey(data, Key.ctrl("c"))) {
-			clearSelectorSearchOrCancel(this.searchInput, () => this.refresh(), this.onCancel);
-			return;
-		}
+		if (this.handleClear(data, () => this.refresh(), this.onCancel)) return;
 
 		// Escape / Ctrl+Q - cancel (unconditional)
 		if (
@@ -552,23 +464,14 @@ export class ProfileResourceEditorComponent extends Container implements Focusab
 
 		// Bulk actions: enable/clear every currently-listed item (the filtered subset when a search
 		// query is active, otherwise the whole kind including missing entries).
-		if (kb.matches(data, "app.profiles.enableAll")) {
+		const enable = kb.matches(data, "app.profiles.enableAll");
+		if (enable || kb.matches(data, "app.profiles.clearAll")) {
 			const enabledSet = this.getCurrentEnabledSet();
 			for (const item of this.listState.items) {
-				enabledSet.add(item.id);
+				if (enable) enabledSet.add(item.id);
+				else enabledSet.delete(item.id);
 			}
 			this.isDirty = true;
-			this.kindHeaderText.setText(this.getKindHeaderText());
-			this.refresh();
-			return;
-		}
-		if (kb.matches(data, "app.profiles.clearAll")) {
-			const enabledSet = this.getCurrentEnabledSet();
-			for (const item of this.listState.items) {
-				enabledSet.delete(item.id);
-			}
-			this.isDirty = true;
-			this.kindHeaderText.setText(this.getKindHeaderText());
 			this.refresh();
 			return;
 		}
@@ -599,9 +502,5 @@ export class ProfileResourceEditorComponent extends Container implements Focusab
 		this.onSave(resources);
 		this.isDirty = false;
 		this.footerText.setText(this.getFooterText());
-	}
-
-	getSearchInput(): Input {
-		return this.searchInput;
 	}
 }

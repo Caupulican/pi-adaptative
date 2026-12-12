@@ -17,10 +17,9 @@
  */
 import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
 import { countLines, readText, repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const ratchetPath = join(root, "scripts/file-size-ratchet.json");
 const ratchet = JSON.parse(readText(ratchetPath));
 const limit = ratchet.limit;

@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { getEnvApiKey } from "@caupulican/pi-ai/env-api-keys";
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { AuthCredential } from "../auth-storage.ts";
 import {
 	getCachedCommandResult,
@@ -98,7 +98,7 @@ function jwtSubject(token: string | undefined): string | undefined {
 
 function digest(material: string | undefined): string | undefined {
 	if (!material) return undefined;
-	return createHash("sha256").update(material).digest("hex").slice(0, 12);
+	return sha256Hex(material).slice(0, 12);
 }
 
 export function providerAccountKey(provider: string, credential: AuthCredential | undefined): string {

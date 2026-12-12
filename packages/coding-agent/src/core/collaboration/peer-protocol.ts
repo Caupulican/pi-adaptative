@@ -1,6 +1,7 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 
 export const collaborationIdentitySchema = Type.String({ pattern: "^[a-z][a-z0-9_-]{0,63}$" });
 const digest = Type.String({ pattern: "^[a-f0-9]{64}$" });
@@ -42,12 +43,8 @@ export const collaborationPeerTokenHashSchema = digest;
 /** Tokens are bootstrap capabilities, never a sandbox against host-unrestricted native CLIs. */
 export function verifyCollaborationPeerToken(expected: string | undefined, token: string): void {
 	if (!expected || !/^[a-f0-9]{64}$/.test(token)) throw new Error("Invalid collaboration peer credential.");
-	if (!timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(collaborationPeerTokenHash(token), "hex")))
+	if (!timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(sha256Hex(token), "hex")))
 		throw new Error("Invalid collaboration peer credential.");
-}
-
-export function collaborationPeerTokenHash(token: string): string {
-	return createHash("sha256").update(token).digest("hex");
 }
 
 /** The member's invocation: the job's address prefix plus its identity. Identifiers only, never a credential. */
@@ -60,9 +57,7 @@ export function validateCollaborationPeerMessage(input: CollaborationPeerMessage
 	if (!Value.Check(peerMessageSchema, input) || !input.text.trim() || input.text.includes("\0"))
 		throw new Error("Invalid collaboration peer message.");
 	if (Buffer.byteLength(input.text) > 4096) throw new Error("Collaboration peer message exceeds 4096 UTF-8 bytes.");
-	return createHash("sha256")
-		.update(JSON.stringify([input.senderId, input.recipientId, input.messageId, input.text]))
-		.digest("hex");
+	return sha256Json([input.senderId, input.recipientId, input.messageId, input.text]);
 }
 
 /** Shape validation alone cannot prove that the durable receipt and queued payload agree. */

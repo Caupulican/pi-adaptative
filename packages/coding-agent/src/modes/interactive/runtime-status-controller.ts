@@ -1,7 +1,6 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { type Container, Loader, type LoaderIndicatorOptions, type TUI } from "@caupulican/pi-tui";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { keyText } from "../../presentation/keybinding-hints.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import type { ActivityLaneComponent } from "./components/activity-lane.ts";
 import { applyRuntimeStatusLabel, resolveHiddenThinkingStatus } from "./runtime-status.ts";
@@ -73,24 +72,36 @@ export class RuntimeStatusController {
 		return this.workingMessage ?? this.defaultWorkingMessage;
 	}
 
-	createWorkingLoader(): Loader {
-		return new Loader(
+	restoreWorkingLoaderMessage(): void {
+		this.activeLoader?.setMessage(this.getWorkingLoaderMessage());
+	}
+
+	mountWorkingLoader(): void {
+		if (this.activeLoader || !this.workingVisible || !this.workingIndicatorOptions) return;
+		this.activeLoader = new Loader(
 			this.host.ui,
 			(spinner) => theme.fg("accent", spinner),
 			(text) => theme.fg("muted", text),
 			this.runtimeStatusLabel ?? this.getWorkingLoaderMessage(),
 			this.workingIndicatorOptions,
 		);
+		this.host.statusContainer.addChild(this.activeLoader);
+	}
+
+	clearWorkingLoader(): void {
+		this.activeLoader?.stop();
+		this.activeLoader = undefined;
+		this.host.statusContainer.clear();
 	}
 
 	stopWorkingLoader(): void {
-		if (this.activeLoader) {
-			this.activeLoader.stop();
-			this.activeLoader = undefined;
-		}
-		this.host.statusContainer.clear();
+		this.clearWorkingLoader();
 		this.runtimeStatusLabel = undefined;
 		this.host.activityLane?.remove("runtime:routing");
+	}
+
+	private showTurnInLane(): void {
+		this.host.activityLane?.update("runtime:turn", this.runtimeStatusLabel ?? this.getWorkingLoaderMessage());
 	}
 
 	setWorkingVisible(visible: boolean): void {
@@ -111,11 +122,8 @@ export class RuntimeStatusController {
 		if (this.host.isStreaming() && !this.activeLoader) {
 			if (this.workingIndicatorOptions) {
 				this.host.statusContainer.clear();
-				this.activeLoader = this.createWorkingLoader();
-				this.host.statusContainer.addChild(this.activeLoader);
-			} else {
-				this.host.activityLane?.update("runtime:turn", this.runtimeStatusLabel ?? this.getWorkingLoaderMessage());
-			}
+				this.mountWorkingLoader();
+			} else this.showTurnInLane();
 		}
 		this.host.ui.requestRender();
 	}
@@ -132,16 +140,11 @@ export class RuntimeStatusController {
 				const currentRuntimeStatus = this.runtimeStatusLabel;
 				this.stopWorkingLoader();
 				this.runtimeStatusLabel = currentRuntimeStatus;
-				this.activeLoader = this.createWorkingLoader();
-				this.host.statusContainer.addChild(this.activeLoader);
+				this.mountWorkingLoader();
 			}
 		} else {
-			this.activeLoader?.stop();
-			this.activeLoader = undefined;
-			this.host.statusContainer.clear();
-			if (this.host.isStreaming() && this.workingVisible) {
-				this.host.activityLane?.update("runtime:turn", this.runtimeStatusLabel ?? this.getWorkingLoaderMessage());
-			}
+			this.clearWorkingLoader();
+			if (this.host.isStreaming() && this.workingVisible) this.showTurnInLane();
 		}
 		this.host.ui.requestRender();
 	}
@@ -178,20 +181,14 @@ export class RuntimeStatusController {
 			this.updateRuntimeStatus(messageInFlight);
 			return;
 		}
-		if (this.activeLoader) {
-			this.activeLoader.setMessage(message ?? this.defaultWorkingMessage);
-		}
-		this.host.activityLane?.update("runtime:turn", message ?? this.defaultWorkingMessage);
+		this.restoreWorkingLoaderMessage();
+		this.host.activityLane?.update("runtime:turn", this.getWorkingLoaderMessage());
 	}
 
 	resetWorkingIndicators(): void {
 		this.workingMessage = undefined;
 		this.workingVisible = this.host.hasHumanAudience;
 		this.setWorkingIndicator();
-		if (this.activeLoader) {
-			const text = interfaceText().frame.working;
-			this.activeLoader.setMessage(`${text.workingMessage} (${text.toInterrupt(keyText("app.interrupt"))})`);
-		}
 		this.setHiddenThinkingLabel();
 	}
 }

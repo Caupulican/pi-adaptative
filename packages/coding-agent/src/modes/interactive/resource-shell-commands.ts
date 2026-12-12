@@ -12,15 +12,15 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Component, Container, TUI } from "@caupulican/pi-tui";
+import type { Container, TUI } from "@caupulican/pi-tui";
 import { getAgentDir } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { ExtensionRunner } from "../../core/extensions/index.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { SettingsScope } from "../../core/settings/settings-schema.ts";
-import type { SessionManager, TruncationResult } from "../../kernel/node.ts";
+import type { SessionManager } from "../../kernel/node.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
-import { confirmExternalResourceTrust } from "./interactive-selection-prompts.ts";
+import { confirmResourceChange, type InteractiveSelectionHost } from "./interactive-selection-prompts.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ResourceShellCommandsSettingsSource {
@@ -29,20 +29,10 @@ export interface ResourceShellCommandsSettingsSource {
 	getTrustedResourceRoots(): string[];
 }
 
-export interface InstallResourcesHost {
-	readonly settingsManager: Pick<
-		ResourceShellCommandsSettingsSource,
-		"canonicalizePath" | "getTrustedResourceRoots" | "addTrustedResourceRoot"
-	>;
+export interface InstallResourcesHost extends InteractiveSelectionHost {
+	readonly settingsManager: ResourceShellCommandsSettingsSource;
 	showError(message: string): void;
 	showStatus(message: string): void;
-	showSelector(
-		create: (done: () => void) => {
-			component: Component;
-			focus: Component;
-			onSuperseded?: () => void;
-		},
-	): void;
 	handleReloadCommand(): Promise<void>;
 	copyResourcesRecursively(
 		src: string,
@@ -65,7 +55,6 @@ export interface BashCommandHost {
 	readonly chatContainer: Container;
 	readonly pendingMessagesContainer: Container;
 	readonly pendingBashComponents: BashExecutionComponent[];
-	bashComponent: BashExecutionComponent | undefined;
 	showError(message: string): void;
 }
 
@@ -104,7 +93,7 @@ export async function handleInstallResourcesCommand(host: InstallResourcesHost, 
 		const trusted = trustedRoots.includes(canonical);
 
 		if (!trusted) {
-			const trust = await confirmExternalResourceTrust(host, {
+			const trust = await confirmResourceChange(host, {
 				title: words.install.trustTitle,
 				description: words.install.trustDescription(canonical),
 				acceptDescription: words.install.trustAccept,
@@ -178,9 +167,8 @@ export async function handleBashCommand(
 	command: string,
 	excludeFromContext = false,
 ): Promise<void> {
-	const extensionRunner = host.extensionRunner;
-
-	// Emit user_bash event to let extensions intercept
+	// Keep each command attached to its originating session and its own output, even if another starts.
+	const { extensionRunner, session, chatContainer, pendingBashComponents } = host;
 	const eventResult = await extensionRunner.emitUserBash({
 		type: "user_bash",
 		command,
@@ -188,83 +176,38 @@ export async function handleBashCommand(
 		cwd: host.sessionManager.getCwd(),
 	});
 
-	// If extension returned a full result, use it directly
-	if (eventResult?.result) {
-		const result = eventResult.result;
-
-		// Create UI component for display
-		host.bashComponent = new BashExecutionComponent(command, host.ui, excludeFromContext);
-		if (host.session.isStreaming) {
-			host.pendingMessagesContainer.addChild(host.bashComponent);
-			host.pendingBashComponents.push(host.bashComponent);
-		} else {
-			host.chatContainer.addChild(host.bashComponent);
-		}
-
-		// Show output and complete
-		if (result.output) {
-			host.bashComponent.appendOutput(result.output);
-		}
-		host.bashComponent.setComplete(
-			result.exitCode,
-			result.cancelled,
-			result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
-			result.fullOutputPath,
-		);
-
-		// Record the result in session
-		host.session.recordBashResult(command, result, { excludeFromContext });
-		host.bashComponent = undefined;
-		host.ui.requestRender();
-		return;
-	}
-
-	// Normal execution path (possibly with custom operations)
-	const isDeferred = host.session.isStreaming;
-	host.bashComponent = new BashExecutionComponent(command, host.ui, excludeFromContext);
-
-	if (isDeferred) {
-		// Show in pending area when agent is streaming
-		host.pendingMessagesContainer.addChild(host.bashComponent);
-		host.pendingBashComponents.push(host.bashComponent);
+	const component = new BashExecutionComponent(command, host.ui, excludeFromContext);
+	if (session.isStreaming) {
+		host.pendingMessagesContainer.addChild(component);
+		pendingBashComponents.push(component);
 	} else {
-		// Show in chat immediately when agent is idle
-		host.chatContainer.addChild(host.bashComponent);
+		chatContainer.addChild(component);
 	}
-	host.ui.requestRender();
 
+	if (!eventResult?.result) host.ui.requestRender();
 	try {
-		const result = await host.session.executeBash(
-			command,
-			(chunk) => {
-				if (host.bashComponent) {
-					host.bashComponent.appendOutput(chunk);
+		const result =
+			eventResult?.result ??
+			(await session.executeBash(
+				command,
+				(chunk) => {
+					component.appendOutput(chunk);
 					host.ui.requestRender();
-				}
-			},
-			{ excludeFromContext, operations: eventResult?.operations },
-		);
-
-		if (host.bashComponent) {
-			host.bashComponent.setComplete(
-				result.exitCode,
-				result.cancelled,
-				result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
-				result.fullOutputPath,
-			);
-		}
+				},
+				{ excludeFromContext, operations: eventResult?.operations },
+			));
+		if (eventResult?.result && result.output) component.appendOutput(result.output);
+		component.setComplete(result.exitCode, result.cancelled, result, result.fullOutputPath);
+		if (eventResult?.result) session.recordBashResult(command, result, { excludeFromContext });
 	} catch (error) {
-		if (host.bashComponent) {
-			host.bashComponent.setComplete(undefined, false);
-		}
+		if (eventResult?.result) throw error;
+		component.setComplete(undefined, false);
 		host.showError(
 			interfaceText().resources.bash.failed(
 				error instanceof Error ? error.message : interfaceText().common.unknownError,
 			),
 		);
 	}
-
-	host.bashComponent = undefined;
 	host.ui.requestRender();
 }
 

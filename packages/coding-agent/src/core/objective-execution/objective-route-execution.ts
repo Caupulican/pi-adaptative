@@ -3,7 +3,7 @@ import { harnessLog } from "../../kernel/harness-log.ts";
 import type { ResponsibilityStatement } from "../dedup/index.ts";
 import { type ExpertBinding, NoEligibleExpertError } from "../expert-routing/contracts.ts";
 import { buildWorkerCapabilityRequest } from "../expert-routing/request-builder.ts";
-import type { ExpertSelectionResult } from "../expert-routing/service.ts";
+import type { ExpertReservation } from "../expert-routing/service.ts";
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import type { ObjectiveExecutionControllerDeps } from "./objective-execution-controller.ts";
@@ -60,14 +60,23 @@ export async function observeRouteSubmission<T>(
 	}
 }
 
-export function executeObjectiveWorker(
-	run: (admit: () => void) => Promise<WorkerRouteAdmission> | Promise<void>,
+export function executeObjectiveWorker<T extends WorkerRouteAdmission | WorkerResultContract>(
+	run: (admit: () => void) => Promise<T>,
 	note: () => Promise<void>,
-): Promise<WorkerRouteAdmission | undefined> {
+	release?: () => void,
+): Promise<T> {
 	return observeRouteSubmission(async (admit) => {
-		const result = await run(admit);
-		if (result?.started !== false) admit();
-		return result || undefined;
+		let settled: Promise<unknown> | undefined;
+		try {
+			const result = await run(admit);
+			if ("started" in result) settled = result.settled;
+			if (!("started" in result) || result.started) admit();
+			return result;
+		} finally {
+			// A queued turn must release on scheduler settlement without blocking its foreground caller.
+			if (settled && release) void settled.then(release, release);
+			else release?.();
+		}
 	}, note);
 }
 
@@ -82,15 +91,14 @@ export function runAdmittedRoute<T>(run: () => Promise<T>, note: () => Promise<v
 export async function executeObjectiveSpecialist(
 	run: (submitted: () => void) => Promise<WorkerResultContract | WorkerRouteAdmission>,
 	note: (executor: string) => Promise<void>,
+	release?: () => void,
 ): Promise<WorkerResultContract | undefined> {
-	const result = await observeRouteSubmission(run, () => note("worker:escalated"));
-	if (!("started" in result)) {
-		await note("worker:escalated");
-		return result;
+	const result = await executeObjectiveWorker(run, () => note("worker:escalated"), release);
+	if (!("started" in result)) return result;
+	if (!result.started) {
+		if (!result.pending) throw new Error(`Specialist did not start: ${result.reason}`);
+		await note(PENDING_WORKER_EXECUTOR);
 	}
-	if (result.started) await note("worker:escalated");
-	else if (result.pending) await note(PENDING_WORKER_EXECUTOR);
-	else throw new Error(`Specialist did not start: ${result.reason}`);
 	return undefined;
 }
 
@@ -101,6 +109,7 @@ export async function executeObjectiveRetrieval(
 	note: (executor: string) => Promise<void>,
 ): Promise<void> {
 	let executor: string = route.route;
+	let recorded: string | undefined;
 	const result = await observeRouteSubmission(
 		(admit) => {
 			if (!retrieval.reportsAdmission) admit();
@@ -109,9 +118,12 @@ export async function executeObjectiveRetrieval(
 				admit();
 			});
 		},
-		() => note(executor),
+		() => {
+			recorded = executor;
+			return note(executor);
+		},
 	);
-	if (result) await note(result);
+	if (result && result !== recorded) await note(result);
 }
 
 export function executeWithRouteAdmission(
@@ -139,10 +151,20 @@ export async function dispatchObjectiveRoute(
 	const independent =
 		escalated || route.route === "review" || route.reason_codes.includes(INDEPENDENT_VERIFICATION_REASON_CODE);
 	const root = independent ? undefined : ports.deps.rootExecutor;
-	const runRoot = async (executor: NonNullable<typeof root>): Promise<undefined> => {
+	const runRoot = async (executor: NonNullable<typeof root>, replan?: readonly string[]): Promise<undefined> => {
 		signal?.throwIfAborted();
 		ports.assertCurrent();
-		await executeWithRouteAdmission(executor, route, signal, () => ports.noteExecutor("root"));
+		const admitted: ObjectiveRoute = replan
+			? {
+					...route,
+					route: "replan",
+					target_requirement_ids: [],
+					reason_codes: ["executor_scope_replan_required", ...replan],
+				}
+			: route;
+		await executeWithRouteAdmission(executor, admitted, signal, () =>
+			ports.noteExecutor(replan ? SCOPE_REPLAN_EXECUTOR : "root"),
+		);
 		return undefined;
 	};
 	const dispatcher = escalated
@@ -166,21 +188,8 @@ export async function dispatchObjectiveRoute(
 		const refused =
 			ports.deps.runtime.recordExecutorRefusal?.(objectiveId, route, reasonCodes) ??
 			(await ports.refuse(reasonCodes));
-		if (refused.reasonCodes.includes("executor_scope_replan_required") && ports.deps.rootExecutor) {
-			signal?.throwIfAborted();
-			ports.assertCurrent();
-			await executeWithRouteAdmission(
-				ports.deps.rootExecutor,
-				{
-					...route,
-					route: "replan",
-					target_requirement_ids: [],
-					reason_codes: ["executor_scope_replan_required", ...reasonCodes],
-				},
-				signal,
-				() => ports.noteExecutor(SCOPE_REPLAN_EXECUTOR),
-			);
-		}
+		if (refused.reasonCodes.includes("executor_scope_replan_required") && ports.deps.rootExecutor)
+			await runRoot(ports.deps.rootExecutor, reasonCodes);
 		return refused;
 	};
 	if (!dispatcher)
@@ -188,12 +197,10 @@ export async function dispatchObjectiveRoute(
 			`missing_required_executor:workerDispatcher.${escalated ? "dispatchEscalated" : "dispatch"}`,
 		]);
 
-	let binding: ExpertBinding | undefined;
-	let selectionResult: ExpertSelectionResult | undefined;
-	let plannedRequest: ReturnType<typeof buildWorkerCapabilityRequest> | undefined;
-	let plannedSelection: ExpertSelectionResult | undefined;
+	const selector = ports.deps.expertSelector;
+	let reservation: ExpertReservation | undefined;
 	const taskId = `${objectiveId}-${escalated ? "escalate" : route.route}-${ports.cycle}`;
-	if (ports.deps.expertSelector) {
+	if (selector) {
 		const priorAttempts = Object.values(runtime.attempts).filter(
 			(attempt) => runtime.tasks[attempt.taskId]?.task.objectiveId === objectiveId,
 		);
@@ -202,7 +209,7 @@ export async function dispatchObjectiveRoute(
 			: route.route === "verify" || route.route === "review"
 				? "high"
 				: "medium";
-		plannedRequest = buildWorkerCapabilityRequest({
+		const request = buildWorkerCapabilityRequest({
 			objectiveId,
 			taskId,
 			route,
@@ -217,109 +224,85 @@ export async function dispatchObjectiveRoute(
 		try {
 			// System One judges the category from the objective's own words; the ranking only falls back.
 			const objectiveRecord = runtime.objectives[objectiveId]?.objective;
-			const selectOptions = {
+			const plan = await selector.plan(request, {
 				signal,
 				requestText: [objectiveRecord?.title, objectiveRecord?.description, route.route].filter(Boolean).join("\n"),
-			};
-			if (typeof ports.deps.expertSelector.plan === "function") {
-				plannedSelection = await ports.deps.expertSelector.plan(plannedRequest, selectOptions);
-				binding = plannedSelection.primary;
-			} else {
-				selectionResult = await ports.deps.expertSelector.select(plannedRequest, selectOptions);
-				binding = selectionResult.primary;
-			}
+			});
+			ports.assertCurrent();
+			signal?.throwIfAborted();
+			const { provider, model_id: modelId } = plan.primary;
+			if (root && (ports.deps.chooseExecutor?.(route, { provider, modelId }) ?? "root") === "root")
+				return runRoot(root);
+			reservation = await selector.reserve(request, plan, signal);
 		} catch (error) {
-			if (error instanceof NoEligibleExpertError) {
-				const rejected = new Set(error.rejectedCandidates.flatMap((candidate) => candidate.reasonCodes));
-				return unavailable(["no_eligible_expert", ...rejected]);
-			}
-			throw error;
+			if (!(error instanceof NoEligibleExpertError)) throw error;
+			const rejected = new Set(error.rejectedCandidates.flatMap((candidate) => candidate.reasonCodes));
+			return unavailable(["no_eligible_expert", ...rejected]);
 		}
 	}
+	const binding = reservation?.primary;
+	let responsibilityStatement: ResponsibilityStatement | undefined;
+	const admission = await executeObjectiveWorker(
+		async (admit) => {
+			ports.assertCurrent();
+			signal?.throwIfAborted();
+			// FC-040: Pre-implementation responsibility guard before material write
 
-	const candidate = binding ? { provider: binding.provider, modelId: binding.model_id } : undefined;
-	try {
-		if (root && ports.deps.expertSelector && (ports.deps.chooseExecutor?.(route, candidate) ?? "root") === "root") {
-			return await runRoot(root);
-		}
-		if (
-			plannedSelection &&
-			plannedRequest &&
-			ports.deps.expertSelector &&
-			typeof ports.deps.expertSelector.reserve === "function"
-		) {
-			try {
-				selectionResult = await ports.deps.expertSelector.reserve(plannedRequest, plannedSelection, signal);
-			} catch (error) {
-				if (error instanceof NoEligibleExpertError) {
-					const rejected = new Set(error.rejectedCandidates.flatMap((c) => c.reasonCodes));
-					return unavailable(["no_eligible_expert", ...rejected]);
-				}
-				throw error;
-			}
-		}
-		// FC-040: Pre-implementation responsibility guard before material write
-		let responsibilityStatement: ResponsibilityStatement | undefined;
-		if (route.route === "implement" && ports.deps.responsibilityController) {
-			responsibilityStatement = {
-				statement: `Implementation for ${objectiveId} (${route.route})`,
-				targetLocation: `packages/coding-agent/src/core/${objectiveId}`,
-			};
-			await ports.deps.responsibilityController.preImplementation({
-				objectiveId,
-				taskId,
-				proposed: responsibilityStatement,
-				signal,
-			});
-		}
-
-		ports.assertCurrent();
-		signal?.throwIfAborted();
-		const workerExecutor = escalated ? "worker:escalated" : "worker";
-		const admission = await executeObjectiveWorker(
-			(admit) => dispatcher(route, signal, binding, admit),
-			() => ports.noteExecutor(workerExecutor),
-		);
-		ports.assertCurrent();
-		if (admission?.started === false) {
-			if (admission.pending) {
-				await ports.noteExecutor(PENDING_WORKER_EXECUTOR);
-				return;
-			}
-			if (selectionResult) ports.deps.expertSelector?.release(selectionResult);
-			selectionResult = undefined;
-			return unavailable(["worker_admission_refused", admission.reason]);
-		}
-		if (binding) ports.noteBinding(taskId, binding);
-
-		// FC-041: Post-mutation responsibility guard before task acceptance
-		if (route.route === "implement" && ports.deps.responsibilityController && responsibilityStatement) {
-			const artifacts = (await ports.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
-			const changedFiles =
-				artifacts.length > 0 ? artifacts.map((a) => a.path) : [responsibilityStatement.targetLocation];
-			for (const mutatedFile of changedFiles) {
-				const postVerdict = await ports.deps.responsibilityController.postMutation({
+			if (route.route === "implement" && ports.deps.responsibilityController) {
+				responsibilityStatement = {
+					statement: `Implementation for ${objectiveId} (${route.route})`,
+					targetLocation: `packages/coding-agent/src/core/${objectiveId}`,
+				};
+				await ports.deps.responsibilityController.preImplementation({
 					objectiveId,
 					taskId,
-					responsibility: responsibilityStatement,
-					mutatedFile,
+					proposed: responsibilityStatement,
 					signal,
 				});
-				if (postVerdict.unintentionalDuplicate) {
-					if (ports.deps.runtime.ensureRepairTasks) {
-						const repairs = completionFailuresToRepairWork(
-							[{ gate_id: "duplicate_responsibility_detected" }],
-							objectiveId,
-						);
-						await ports.deps.runtime.ensureRepairTasks(objectiveId, repairs);
-					}
-					throw new Error(`Semantic duplicate responsibility detected in ${mutatedFile} (FC-041)`);
-				}
 			}
+
+			ports.assertCurrent();
+			signal?.throwIfAborted();
+			return dispatcher(route, signal, binding, admit);
+		},
+		() => ports.noteExecutor(escalated ? "worker:escalated" : "worker"),
+		() => {
+			if (reservation) selector!.release(reservation);
+		},
+	);
+	ports.assertCurrent();
+	if (!admission.started) {
+		if (admission.pending) {
+			await ports.noteExecutor(PENDING_WORKER_EXECUTOR);
+			return;
 		}
-	} finally {
-		if (selectionResult && ports.deps.expertSelector) {
-			ports.deps.expertSelector.release(selectionResult);
+		return unavailable(["worker_admission_refused", admission.reason]);
+	}
+	if (binding) ports.noteBinding(taskId, binding);
+
+	// FC-041: Post-mutation responsibility guard before task acceptance
+	if (route.route === "implement" && ports.deps.responsibilityController && responsibilityStatement) {
+		const artifacts = (await ports.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
+		const changedFiles =
+			artifacts.length > 0 ? artifacts.map((a) => a.path) : [responsibilityStatement.targetLocation];
+		for (const mutatedFile of changedFiles) {
+			const postVerdict = await ports.deps.responsibilityController.postMutation({
+				objectiveId,
+				taskId,
+				responsibility: responsibilityStatement,
+				mutatedFile,
+				signal,
+			});
+			if (postVerdict.unintentionalDuplicate) {
+				if (ports.deps.runtime.ensureRepairTasks) {
+					const repairs = completionFailuresToRepairWork(
+						[{ gate_id: "duplicate_responsibility_detected" }],
+						objectiveId,
+					);
+					await ports.deps.runtime.ensureRepairTasks(objectiveId, repairs);
+				}
+				throw new Error(`Semantic duplicate responsibility detected in ${mutatedFile} (FC-041)`);
+			}
 		}
 	}
 	return undefined;

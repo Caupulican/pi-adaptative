@@ -717,7 +717,7 @@ export class ToolGateController {
 				if (this.admittedInvocations.get(toolCall) !== invocation) return;
 				this.admittedInvocations.delete(toolCall);
 				invocation.selection?.discard(invocation.id);
-				invocation.systemOne?.recordToolTerminal({ call_id: invocation.id, succeeded: false, aborted: true });
+				invocation.systemOne?.store.recordToolTerminal({ call_id: invocation.id, succeeded: false, aborted: true });
 				// Cancellation after awaited admission has no execution terminal hook. The observer
 				// retains activity until its async journal close ends; no child has run at this point.
 				void Promise.allSettled(
@@ -729,7 +729,7 @@ export class ToolGateController {
 			// Recorded, not judged: the call's relevance and scope are judged once per step in postflight,
 			// where the step and its evidence are known. Edge operations are recorded too.
 			if (systemOne && !isControlPlaneTool) {
-				systemOne.recordToolCall({ tool: toolCall.name, args, impact, call_id: invocation.id });
+				systemOne.store.recordToolCall({ tool: toolCall.name, args, impact, call_id: invocation.id });
 			}
 			// Admitted: a call that may change the world opens the work boundary when no work is declared.
 			if (!isControlPlaneTool && isMutatingToolCall(toolCall.name, args, this.deps.isToolReadOnly?.(toolCall.name)))
@@ -933,7 +933,7 @@ export class ToolGateController {
 		// longer start a file mutation, so a sibling exclusive run emitted after it must stop waiting.
 		// Retired first and synchronously, before any hook here can throw -- a write rejected by its own
 		// preflight would otherwise park a later bash in the same batch for the rest of the turn.
-		retireToolCall(toolCall.id, this.deps.getMutationScope?.(), this.deps.getMutationAnnouncer?.());
+		retireToolCall(toolCall, this.deps.getMutationScope?.(), this.deps.getMutationAnnouncer?.());
 		const invocation = this.admittedInvocations.get(toolCall);
 		this.admittedInvocations.delete(toolCall);
 		const selection = invocation?.selection;
@@ -979,7 +979,7 @@ export class ToolGateController {
 			if (invocation) selection?.complete(invocation.id, !resolvedIsError, fencedContent);
 
 			const systemOne = this.deps.getSystemOneController?.();
-			invocation?.systemOne?.recordToolTerminal({
+			invocation?.systemOne?.store.recordToolTerminal({
 				call_id: invocation.id,
 				succeeded: !resolvedIsError,
 				output: fencedContent,

@@ -92,9 +92,9 @@ export const PROFILES_SCREEN = {
 		profileGone: (profile: string) => `Profile "${profile}" is no longer available.`,
 		profileReadOnly: (profile: string, source: string) => `Profile "${profile}" is read-only (${source}).`,
 		modelUnchanged: (profile: string) => `Profile "${profile}" model unchanged.`,
-		activeMissing: (profile: string) => `Active profile/situation "${profile}" not found in registry.`,
+		activeConflict: (profile: string) =>
+			`Another active profile uses the name "${profile}". Select just the profile you want to edit.`,
 		nameEmpty: "Profile/situation name cannot be empty.",
-		nameEmptyError: "Profile/situation name cannot be empty",
 		noExisting: "No existing profiles/situations to select. Please create one.",
 		invalidName: (errors: string) => `Invalid profile/situation name: ${errors}`,
 		alreadyExists: (profile: string) => `Profile/situation "${profile}" already exists`,

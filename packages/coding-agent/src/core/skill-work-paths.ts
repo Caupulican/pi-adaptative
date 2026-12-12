@@ -1,4 +1,4 @@
-import { sep } from "node:path";
+import { toPosixPath } from "../kernel/utils/paths.ts";
 import { getCwdRelativePath } from "../utils/paths.ts";
 import { extractPathArguments } from "./autonomy/envelope-enforcement.ts";
 import { expandParams, type PathAliasTable } from "./context/path-alias-table.ts";
@@ -16,7 +16,7 @@ export function skillWorkPathsFromToolCall(
 	for (const raw of extractPathArguments(expanded)) {
 		const relative = getCwdRelativePath(raw, cwd);
 		if (relative === undefined || relative === ".") continue;
-		paths.push(sep === "/" ? relative : relative.split(sep).join("/"));
+		paths.push(toPosixPath(relative));
 	}
 	return paths;
 }

@@ -15,6 +15,7 @@ import { isForbiddenRequiredProvenance } from "../decision/policy.ts";
 import type { Consequence } from "../decision/primitives.ts";
 import { createDecisionProgram, type DecisionProgram } from "../decision/program.ts";
 import { CONSEQUENCE_MIN_CONFIDENCE, choiceProbability, STEERING_CUTS } from "../decision/thresholds.ts";
+import { readDisposition } from "../dedup/types.ts";
 import type { JevAdapter } from "../system-one/adapter.ts";
 import { authorityForCheckpoint, decideByAuthority } from "../system-one/authority-line.ts";
 import type { SystemOneThresholds } from "../system-one/config.ts";
@@ -205,11 +206,9 @@ export class SystemOneSteeringPlane {
 		}
 
 		if (checkpointId === "JEV-010") {
-			const adaptationAns = answers.adaptation_class as { choice?: string } | undefined;
-			if (!adaptationAns?.choice) {
-				throw new SteeringProtocolError("Checkpoint JEV-010 missing adaptation_class answer", checkpointId);
-			}
-			const adaptationClass = adaptationAns.choice;
+			const adaptationClass = (answers.adaptation_class as { choice?: string } | undefined)?.choice;
+			if (!adaptationClass) throw new SteeringProtocolError("Missing adaptation_class answer", checkpointId);
+			if (adaptationClass === "none") return { action: "replan", reasonCodes: ["no_adequate_adaptation"] };
 			return {
 				action: "synthesize_capability",
 				reasonCodes: [`adaptation_level_${adaptationClass}`],
@@ -279,12 +278,10 @@ export class SystemOneSteeringPlane {
 			};
 		}
 
-		if (checkpointId === "JEV-041" || checkpointId === "JEV-042") {
-			const dispositionAns = answers.recommended_disposition as { choice?: string } | undefined;
-			if (checkpointId === "JEV-042" && !dispositionAns?.choice) {
-				throw new SteeringProtocolError("Checkpoint JEV-042 missing recommended_disposition answer", checkpointId);
-			}
-			const disposition = dispositionAns?.choice ?? "unique";
+		if (checkpointId === "JEV-042") {
+			const disposition = readDisposition(answers.recommended_disposition);
+			if (!disposition)
+				throw new SteeringProtocolError("Checkpoint JEV-042 invalid recommended_disposition answer", checkpointId);
 			if (disposition === "insufficient_evidence") {
 				return { action: "retrieve_more", reasonCodes: ["insufficient_evidence"] };
 			}
@@ -367,16 +364,6 @@ export class SystemOneSteeringPlane {
 		}
 		const value = typeof obj.value === "number" ? obj.value : typeof obj.score === "number" ? obj.score : undefined;
 		return value === undefined ? undefined : inLevels(value) ? 1 : 0;
-	}
-
-	private getChoiceValue(ans: unknown): string | undefined {
-		if (ans == null) return undefined;
-		if (typeof ans === "object") {
-			const obj = ans as Record<string, unknown>;
-			if (typeof obj.choice === "string") return obj.choice;
-			if (typeof obj.selected === "string") return obj.selected;
-		}
-		return typeof ans === "string" ? ans : undefined;
 	}
 
 	/**
@@ -474,10 +461,9 @@ export class SystemOneSteeringPlane {
 			}
 
 			case "JEV-010": {
-				if (!this.isTruthy(answers.risk_acceptable, undefined, "risk_acceptable")) {
-					failed.push("risk_acceptable");
-					outcome = "block";
-				}
+				if (directive.action !== "synthesize_capability") failed.push("adaptation_class");
+				if (!this.isTruthy(answers.risk_acceptable, undefined, "risk_acceptable")) failed.push("risk_acceptable");
+				if (failed.length) outcome = "block";
 				break;
 			}
 
@@ -568,17 +554,10 @@ export class SystemOneSteeringPlane {
 				break;
 			}
 
-			case "JEV-025": {
-				// The same questions and bounds the goal tool's completion judges with.
-				failed.push(...completionPackFailures("completion", answers).map((gate) => completionPredicate(gate.id)));
-				if (failed.length > 0) outcome = "repair";
-				break;
-			}
-
+			case "JEV-025":
 			case "JEV-026": {
-				failed.push(
-					...completionPackFailures("completion_challenge", answers).map((gate) => completionPredicate(gate.id)),
-				);
+				const stage = checkpointId === "JEV-025" ? "completion" : "completion_challenge";
+				failed.push(...completionPackFailures(stage, answers).map((gate) => completionPredicate(gate.id)));
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
@@ -658,7 +637,7 @@ export class SystemOneSteeringPlane {
 			}
 
 			case "JEV-042": {
-				const disp = this.getChoiceValue(answers.recommended_disposition);
+				const disp = readDisposition(answers.recommended_disposition);
 				if (!disp || disp === "insufficient_evidence") {
 					failed.push("valid_disposition");
 					outcome = "gather_more";

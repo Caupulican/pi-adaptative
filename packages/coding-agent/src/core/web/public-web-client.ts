@@ -4,9 +4,11 @@ import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import * as Effect from "effect/Effect";
 import ipaddr from "ipaddr.js";
+import { readBoundedResponse } from "../bounded-response.ts";
+import { awaitWithSignal } from "../preflight.ts";
 import type { PublicWebOperations, WebResponse } from "./public-web-http.ts";
 import { requestPublicWeb } from "./public-web-http.ts";
-import { sharedWebCache, WebCache, waitForWebOperation } from "./web-cache.ts";
+import { sharedWebCache, WebCache } from "./web-cache.ts";
 import { MAX_WEBFETCH_TIMEOUT_SECONDS } from "./webfetch-limits.ts";
 
 export const MAX_WEB_RESPONSE_BYTES = 5 * 1024 * 1024;
@@ -122,28 +124,7 @@ async function collectResponse(
 	const tooLarge = () => new Error(`Response too large (${maxBytes / 1024 / 1024} MiB maximum)`);
 	const declared = response.headers.get("content-length");
 	if (declared && /^\d+$/.test(declared) && Number(declared) > maxBytes) throw tooLarge();
-	if (!response.body) return new Uint8Array();
-	const reader = response.body.getReader();
-	let body = Buffer.allocUnsafe(64 * 1024);
-	let length = 0;
-	try {
-		while (true) {
-			const chunk = await waitForWebOperation(reader.read(), signal);
-			if (chunk.done) return Uint8Array.from(body.subarray(0, length));
-			const next = length + chunk.value.byteLength;
-			if (next > maxBytes) throw tooLarge();
-			if (next > body.byteLength) {
-				const grown = Buffer.allocUnsafe(Math.min(maxBytes, Math.max(next, body.byteLength * 2)));
-				body.copy(grown, 0, 0, length);
-				body = grown;
-			}
-			body.set(chunk.value, length);
-			length = next;
-		}
-	} finally {
-		await reader.cancel().catch(() => {});
-		reader.releaseLock();
-	}
+	return Uint8Array.from(await readBoundedResponse(response, maxBytes, tooLarge, signal));
 }
 
 interface ConditionalHeaders {
@@ -364,7 +345,7 @@ export class PublicWebClient {
 			const family = isIP(hostname);
 			const addresses = family
 				? [{ address: hostname, family }]
-				: await waitForWebOperation(this.operations.lookup(hostname), signal);
+				: await awaitWithSignal(this.operations.lookup(hostname), signal);
 			if (addresses.length === 0) throw new Error("DNS returned no addresses");
 			for (const { address, family } of addresses) {
 				assertReachableAddress(address, options.policy);

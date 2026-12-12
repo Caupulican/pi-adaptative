@@ -2,6 +2,7 @@ import { getApiProvider } from "./api-registry.ts";
 import { getEnvApiKey, getEnvAuthHeaders } from "./env-api-keys.ts";
 import { freezeOwnedJson } from "./history-work.ts";
 import { dispatchGuardedProviderRequest } from "./provider-request-guard.ts";
+import { createAssistantMessage } from "./providers/provider-runtime.ts";
 import {
 	type AcceptedToolDisclosure,
 	type ClosingToolDisclosure,
@@ -22,9 +23,8 @@ import type {
 	TextToolProtocolParseEvent,
 	UserMessage,
 } from "./types.ts";
-import { createEmptyUsage } from "./usage.ts";
-import { combineAbortSignals } from "./utils/abort-signals.ts";
 import { AssistantMessageEventStream, STREAM_ENDED_WITHOUT_TERMINAL } from "./utils/event-stream.ts";
+import { hasAuthorizationHeader } from "./utils/headers.ts";
 import {
 	generateTextToolProtocolPrimer,
 	normalizeTextToolProtocolOptions,
@@ -70,12 +70,6 @@ function nextTextToolProtocolCallIdPrefix(): string {
 
 function hasExplicitApiKey(apiKey: string | undefined): apiKey is string {
 	return typeof apiKey === "string" && apiKey.trim().length > 0;
-}
-
-function hasAuthorizationHeader(headers: Record<string, string> | undefined): boolean {
-	return Object.entries(headers ?? {}).some(
-		([name, value]) => name.toLowerCase() === "authorization" && value.trim().length > 0,
-	);
 }
 
 function withEnvAuth<TOptions extends StreamOptions>(
@@ -307,7 +301,7 @@ interface TextToolProtocolMessageProjection {
 	protocolAttempted: boolean;
 }
 
-function projectTextToolProtocolMessage(
+export function projectTextToolProtocolMessage(
 	message: AssistantMessage,
 	model: Model<Api>,
 	tools: readonly NonNullable<Context["tools"]>[number][],
@@ -376,9 +370,10 @@ function projectTextToolProtocolMessage(
 	};
 }
 
-interface TextToolProtocolStreamControl {
-	abortController: AbortController;
-	cleanup(): void;
+function textToolProtocolOptions<TOptions extends StreamOptions>(options: TOptions | undefined) {
+	const abortController = new AbortController();
+	const signal = options?.signal ? AbortSignal.any([options.signal, abortController.signal]) : abortController.signal;
+	return { abortController, providerOptions: { ...options, signal } as TOptions };
 }
 
 function withTextToolProtocolResult(
@@ -386,7 +381,7 @@ function withTextToolProtocolResult(
 	model: Model<Api>,
 	context: Context,
 	options: StreamOptions | undefined,
-	control?: TextToolProtocolStreamControl,
+	abortController: AbortController,
 ): AssistantMessageEventStream {
 	const protocolOptions = normalizeTextToolProtocolOptions(options?.textToolCallProtocol);
 	const tools = context.tools ?? [];
@@ -431,10 +426,9 @@ function withTextToolProtocolResult(
 					if (
 						completedProjection &&
 						trailingProseLength > TEXT_TOOL_PROTOCOL_TRAILING_PROSE_LIMIT &&
-						!holdingPotentialEnvelope &&
-						control
+						!holdingPotentialEnvelope
 					) {
-						control.abortController.abort("text-tool-protocol-call-complete");
+						abortController.abort("text-tool-protocol-call-complete");
 						await notifyTextToolProtocolParse(options, {
 							provider: model.provider,
 							model: model.id,
@@ -474,53 +468,48 @@ function withTextToolProtocolResult(
 				});
 				wrapped.push({ type: "done", reason: "toolUse", message: projection.message });
 			}
-			if (!sawTerminal) {
-				const source = lastPartial;
-				wrapped.push({
-					type: "error",
-					reason: "error",
-					error: {
-						role: "assistant",
-						content: source?.content ?? [],
-						api: model.api,
-						provider: model.provider,
-						model: model.id,
-						usage: source?.usage ?? createEmptyUsage(),
-						stopReason: "error",
-						errorMessage: source?.errorMessage ?? STREAM_ENDED_WITHOUT_TERMINAL,
-						timestamp: source?.timestamp ?? Date.now(),
-					},
-				});
-			}
+			if (!sawTerminal) throw new Error(lastPartial?.errorMessage ?? STREAM_ENDED_WITHOUT_TERMINAL);
+		} catch (error) {
+			const message = lastPartial ?? createAssistantMessage(model);
+			wrapped.push({
+				type: "error",
+				reason: "error",
+				error: {
+					...redactHeldProtocolContent(message, revealedContent),
+					stopReason: "error",
+					errorMessage: error instanceof Error ? error.message : String(error),
+				},
+			});
 		} finally {
-			control?.cleanup();
+			wrapped.end();
 		}
 	})();
 	return wrapped;
 }
 
-function startTextToolProtocolStream<TOptions extends StreamOptions>(
+function startRegisteredStream(
 	model: Model<Api>,
 	context: Context,
-	options: TOptions | undefined,
-	startProviderStream: (
-		providerContext: Context,
-		providerOptions: TOptions | undefined,
-	) => AssistantMessageEventStream,
+	options: StreamOptions | undefined,
+	method: "stream" | "streamSimple",
 ): AssistantMessageEventStream {
-	const request = materializeProviderRequest(context, options, model);
-	const dispatch = (providerOptions: TOptions | undefined) =>
-		dispatchGuardedProviderRequest(model, providerOptions, (guardedOptions) =>
-			startProviderStream(request.context, guardedOptions),
+	const provider = getApiProvider(model.api);
+	if (!provider) throw new Error(`No API provider registered for api: ${model.api}`);
+	const resolved = withEnvAuth(model, options);
+	const request = materializeProviderRequest(context, resolved, model);
+	const dispatch = (providerOptions: StreamOptions | undefined) =>
+		dispatchGuardedProviderRequest(model, providerOptions, (guarded) =>
+			provider[method](model, request.context, guarded),
 		);
-	if (!request.usesTextToolProtocol) return dispatch(options);
-	const abortController = new AbortController();
-	const combined = combineAbortSignals([options?.signal, abortController.signal]);
-	const providerOptions = { ...options, signal: combined.signal } as TOptions;
-	return withTextToolProtocolResult(dispatch(providerOptions), model, request.sourceContext, providerOptions, {
+	if (!request.usesTextToolProtocol) return dispatch(resolved);
+	const { abortController, providerOptions } = textToolProtocolOptions(resolved);
+	return withTextToolProtocolResult(
+		dispatch(providerOptions),
+		model,
+		request.sourceContext,
+		providerOptions,
 		abortController,
-		cleanup: combined.cleanup,
-	});
+	);
 }
 
 /**
@@ -539,27 +528,9 @@ export async function startMaterializedProviderStream<TOptions extends StreamOpt
 ): Promise<AssistantMessageEventStream> {
 	if (!request.usesTextToolProtocol) return await startProviderStream(request.context, options);
 
-	const abortController = new AbortController();
-	const combined = combineAbortSignals([options?.signal, abortController.signal]);
-	const providerOptions = { ...options, signal: combined.signal } as TOptions;
-	try {
-		const stream = await startProviderStream(request.context, providerOptions);
-		return withTextToolProtocolResult(stream, model, request.sourceContext, options, {
-			abortController,
-			cleanup: combined.cleanup,
-		});
-	} catch (error) {
-		combined.cleanup();
-		throw error;
-	}
-}
-
-function resolveApiProvider(api: Api) {
-	const provider = getApiProvider(api);
-	if (!provider) {
-		throw new Error(`No API provider registered for api: ${api}`);
-	}
-	return provider;
+	const { abortController, providerOptions } = textToolProtocolOptions(options);
+	const stream = await startProviderStream(request.context, providerOptions);
+	return withTextToolProtocolResult(stream, model, request.sourceContext, options, abortController);
 }
 
 export function stream<TApi extends Api>(
@@ -567,11 +538,7 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: ProviderStreamOptions,
 ): AssistantMessageEventStream {
-	const provider = resolveApiProvider(model.api);
-	const resolvedOptions = withEnvAuth(model, options);
-	return startTextToolProtocolStream(model, context, resolvedOptions, (providerContext, providerOptions) =>
-		provider.stream(model, providerContext, providerOptions),
-	);
+	return startRegisteredStream(model, context, options, "stream");
 }
 
 export async function complete<TApi extends Api>(
@@ -579,8 +546,7 @@ export async function complete<TApi extends Api>(
 	context: Context,
 	options?: ProviderStreamOptions,
 ): Promise<AssistantMessage> {
-	const s = stream(model, context, options);
-	return s.result();
+	return stream(model, context, options).result();
 }
 
 export function streamSimple<TApi extends Api>(
@@ -588,11 +554,7 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	const provider = resolveApiProvider(model.api);
-	const resolvedOptions = withEnvAuth(model, options);
-	return startTextToolProtocolStream(model, context, resolvedOptions, (providerContext, providerOptions) =>
-		provider.streamSimple(model, providerContext, providerOptions),
-	);
+	return startRegisteredStream(model, context, options, "streamSimple");
 }
 
 export async function completeSimple<TApi extends Api>(
@@ -600,6 +562,5 @@ export async function completeSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): Promise<AssistantMessage> {
-	const s = streamSimple(model, context, options);
-	return s.result();
+	return streamSimple(model, context, options).result();
 }

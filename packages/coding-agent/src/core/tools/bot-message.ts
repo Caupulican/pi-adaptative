@@ -3,6 +3,7 @@ import { BOT_MESSAGE_TOOL_NAME, type BotMessageBroker } from "../delegation/bot-
 import { leadRequestFrom, refuseLeadFieldsOutsideLead } from "../delegation/leader-delegation.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { LEAD_PROPERTIES } from "./bot.ts";
+import { operationJsonResult } from "./operation-result.ts";
 
 const ACTIONS = [Type.Literal("list"), Type.Literal("send"), Type.Literal("reply"), Type.Literal("ask_root")];
 
@@ -91,7 +92,7 @@ export function createBotMessageToolDefinition(broker: BotMessageBroker): ToolDe
 		parameters: broker.sessionRootOnly ? replySchema : broker.lead ? leadSchema : schema,
 		async execute(toolCallId, input: BotMessageInput, signal) {
 			if (signal?.aborted) throw signal.reason;
-			let result: unknown;
+			let result: object;
 			refuseLeadFieldsOutsideLead(input);
 			if (input.action === "lead") {
 				if (!broker.lead) throw new Error("Only a leader whose goal may hand a part on can lead.");
@@ -151,7 +152,7 @@ export function createBotMessageToolDefinition(broker: BotMessageBroker): ToolDe
 					}
 				}
 			}
-			return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+			return operationJsonResult(result);
 		},
 	};
 }

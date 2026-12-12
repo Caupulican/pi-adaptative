@@ -25,7 +25,11 @@ import type { LearningDecision } from "./autonomy/contracts.ts";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "./autonomy/telemetry-events.ts";
 import { sessionSemanticUsageOf } from "./cost/semantic-usage-delivery.ts";
 import type { SemanticDecisionEngine } from "./decision/engine.ts";
-import { isCurrentSessionReflectionEnabled, resolveAutoLearnSettings } from "./learning/auto-learn-settings.ts";
+import {
+	type AutoLearnSettingsSource,
+	isCurrentSessionReflectionEnabled,
+	readAutoLearnPolicy,
+} from "./learning/auto-learn-settings.ts";
 import {
 	type DurableLearningClaimToken,
 	type DurableLearningCueAttachOutcome,
@@ -33,6 +37,7 @@ import {
 	type DurableLearningState,
 	isDurableLearningClaimToken,
 	isDurableLearningReviewMetadata,
+	sameDurableLearningClaim,
 } from "./learning/durable-learning-state.ts";
 import { applyAuditedSkillEvolution } from "./learning/evolution-application.ts";
 import { EvolutionGate } from "./learning/evolution-gate.ts";
@@ -40,13 +45,13 @@ import {
 	APPLY_WRITE_REFUSED_REASON_CODE,
 	contradictionsForReflectionWrite,
 	createLearningAuditId,
+	describeReflectionWrite,
 	getLearningAuditSnapshots,
 	type LearningAuditAction,
 	type LearningAuditRecord,
-	proposalFromReflectionWrite,
 	rollbackPlanForReflectionWrite,
 } from "./learning/learning-audit.ts";
-import { type DurableChangeLayer, evaluateLearningDecision } from "./learning/learning-gate.ts";
+import { type DurableChangeLayer, evaluateLearningDecision, learningDecision } from "./learning/learning-gate.ts";
 import { LearningRollbackController } from "./learning/learning-rollback-controller.ts";
 import { executeLearningInverse, type LearningExtensionInverse } from "./learning/learning-rollback-executor.ts";
 import { type LearningApplicationGuard, LearningWriteJournal } from "./learning/learning-write-journal.ts";
@@ -66,7 +71,7 @@ import {
 	EXPLICIT_DURABLE_SIGNAL,
 	type ReflectionTurnAnalysis,
 } from "./learning/reflection-turn-analysis.ts";
-import { prepareSkillPromotion, promoteReflectionSkill } from "./learning/skill-promotion.ts";
+import { prepareSkillPromotion } from "./learning/skill-promotion.ts";
 import {
 	type KnowledgeCollectionHost,
 	type KnowledgeCollectionOutcome,
@@ -94,6 +99,7 @@ import {
 	type UserPreferenceMetadata,
 } from "./memory/user-preference-metadata.ts";
 import type { ModelRegistry } from "./model-registry.ts";
+import { requestAuthOrThrow } from "./model-registry-contract.ts";
 import {
 	createProviderLaneScope,
 	providerLaneForIsolatedLaneKind,
@@ -104,13 +110,9 @@ import { runtimeGenerationAdmission } from "./runtime-generation-admission.ts";
 import { redactKnownSecrets } from "./security/secret-text.ts";
 import { classifyCustomEntryPersisted } from "./session-entry-persistence.ts";
 import { checkSkillEvolutionEligibility } from "./session-skill-policy.ts";
+import { persistedSessionFile } from "./session-snapshot.ts";
 import type { SessionCapabilities } from "./session-standing.ts";
-import type {
-	AutoLearnSettings,
-	AutonomySettings,
-	MemorySystem,
-	ResolvedLearningPolicySettings,
-} from "./settings/settings-schema.ts";
+import type { MemorySystem, ResolvedLearningPolicySettings } from "./settings/settings-schema.ts";
 import type { Skill } from "./skills.ts";
 import type { ReportingRequirementClassifier } from "./system-one/reporting-requirement-admission.ts";
 import { boundedTextPreview } from "./text-preview.ts";
@@ -118,9 +120,7 @@ import { DEFAULT_BOUNDED_SKILL_AUDIT_LIMITS, runSkillAudit } from "./tools/skill
 import { isPlainRecord } from "./util/value-guards.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
-export interface ReflectionControllerSettingsSource {
-	getAutoLearnSettings(): AutoLearnSettings;
-	getAutonomySettings(): Required<AutonomySettings>;
+export interface ReflectionControllerSettingsSource extends AutoLearnSettingsSource {
 	getLearningPolicySettings(): ResolvedLearningPolicySettings;
 	getMemorySystem(): MemorySystem;
 	subscribeChanges(listener: () => void): () => void;
@@ -244,9 +244,7 @@ export interface CurrentTurnReflectionCueState {
 	 * - `pending` — evidence is accumulating for work that is still in flight. NEVER previewed: a cue
 	 *   offered here would ride every provider request of the run that is still producing the very
 	 *   work it asks the model to reflect on.
-	 * - `due` — the work this cue belongs to has ENDED (`finishCurrentTurnCue` observed the run's
-	 *   terminal boundary, or the cue was attached at one). Deliverable on the next ordinary provider
-	 *   request, and only that one.
+	 * - `due` — work has ended. A dedicated turn may now deliver the cue if its evidence qualifies.
 	 * - `consumed` — delivered on an accepted provider request; `activeRunToken` names that run.
 	 * - `dismissed` — reflection was disabled or the session disposed before delivery.
 	 */
@@ -364,16 +362,6 @@ function parseCurrentTurnReflectionCueState(value: unknown): CurrentTurnReflecti
 	};
 }
 
-function versionClaimTokensMatch(left: DurableLearningClaimToken, right: DurableLearningClaimToken): boolean {
-	return (
-		left.transitionId === right.transitionId &&
-		left.claimId === right.claimId &&
-		left.ownerId === right.ownerId &&
-		left.runtimeVersion === right.runtimeVersion &&
-		left.memoryPolicyVersion === right.memoryPolicyVersion
-	);
-}
-
 function hasStrictSuccessfulAssistantTerminal(messages: AgentMessage[]): boolean {
 	for (let index = messages.length - 1; index >= 0; index -= 1) {
 		const message = messages[index];
@@ -383,6 +371,10 @@ function hasStrictSuccessfulAssistantTerminal(messages: AgentMessage[]): boolean
 	}
 	return false;
 }
+
+type PreparedWrite =
+	| Exclude<ReflectionWrite, { kind: "promote_skill" }>
+	| NonNullable<ReturnType<typeof prepareSkillPromotion>>;
 
 interface ReflectionApplyResult {
 	applied: boolean;
@@ -497,15 +489,14 @@ export class ReflectionController {
 		this.unsubscribeSettingsChanges();
 	}
 
-	private isAutomaticReflectionEnabled(): boolean {
+	isAutomaticReflectionEnabled(): boolean {
 		// ICM mode disables all legacy automatic reflection jobs and OKF/legacy memory I/O.
 		if (this.isIcmMode()) return false;
-		const settingsManager = this.deps.getSettingsManager();
-		const settings = resolveAutoLearnSettings(
-			settingsManager.getAutonomySettings().mode,
-			settingsManager.getAutoLearnSettings(),
+		return (
+			isCurrentSessionReflectionEnabled(readAutoLearnPolicy(this.deps.getSettingsManager()).autoLearn) &&
+			this.deps.standing.ownsLearning &&
+			!this.deps.isDisposed()
 		);
-		return isCurrentSessionReflectionEnabled(settings) && this.deps.standing.ownsLearning && !this.deps.isDisposed();
 	}
 
 	/** Latest durable cue snapshot on the active session branch; custom state never enters model context. */
@@ -571,27 +562,19 @@ export class ReflectionController {
 
 	/** The original-input and isolated-completion adapter shared by each root ICM generation. */
 	createKnowledgeHost(runtime: KnowledgeCollectionRuntime): KnowledgeCollectionHost {
-		const autoLearn = () => {
-			const settings = this.deps.getSettingsManager();
-			return resolveAutoLearnSettings(settings.getAutonomySettings().mode, settings.getAutoLearnSettings());
-		};
 		const judge = new SessionKnowledgeJudge({
 			model: () => {
-				const configured = autoLearn().model;
+				const configured = readAutoLearnPolicy(this.deps.getSettingsManager()).autoLearn.model;
 				return runtime.models.resolveModel(configured === "active" ? undefined : configured);
 			},
 			usageOwner: () => sessionSemanticUsageOf(this.deps.getSessionManager()),
-			autoLearn,
+			autoLearn: () => readAutoLearnPolicy(this.deps.getSettingsManager()).autoLearn,
 			maxEstimatedUsd: (model) => runtime.maxEstimatedUsd(model),
 			billing: this.deps.getModelRegistry(),
 			runIsolatedCompletion: (options) => this.runIsolatedCompletion(options),
 		});
 		// One selection, re-read on every call: a bound System One always wins and never falls back.
 		const engine = () => runtime.engine() ?? judge.engine();
-		const ephemeral = () => {
-			const manager = this.deps.getSessionManager();
-			return !manager.isPersisted() || !manager.getSessionFile();
-		};
 		return {
 			time: runtime.time,
 			evidence: () => this.ownerEvidence,
@@ -600,11 +583,11 @@ export class ReflectionController {
 			captureGuard: () => this.captureLearningContext(),
 			hasUsageReceipt: (requestId) =>
 				sessionSemanticUsageOf(this.deps.getSessionManager()).hasUsageReceipt(requestId),
-			ephemeral,
+			ephemeral: () => !persistedSessionFile(this.deps.getSessionManager()),
 			createCollector: (binding) => {
 				const manager = this.deps.getSessionManager();
-				if (ephemeral()) {
-					if (autoLearn().enabled)
+				if (!persistedSessionFile(manager)) {
+					if (readAutoLearnPolicy(this.deps.getSettingsManager()).autoLearn.enabled)
 						this.warnOnce(
 							"knowledge-ephemeral-session",
 							"Automatic knowledge collection requires a persisted session; no collection requests will start.",
@@ -751,9 +734,10 @@ export class ReflectionController {
 		}
 	}
 
-	private synchronizeCurrentTurnCueWithSettings(): void {
-		if (this.isAutomaticReflectionEnabled()) return;
+	private synchronizeCurrentTurnCueWithSettings(): boolean {
+		if (this.isAutomaticReflectionEnabled()) return true;
 		this.dismissCurrentTurnCue();
+		return false;
 	}
 
 	/**
@@ -776,10 +760,7 @@ export class ReflectionController {
 		},
 	): DurableLearningCueAttachOutcome {
 		const { readyForDelivery, versionChange, clearVersionChange = false } = options;
-		if (!this.isAutomaticReflectionEnabled()) {
-			this.synchronizeCurrentTurnCueWithSettings();
-			return "disabled";
-		}
+		if (!this.synchronizeCurrentTurnCueWithSettings()) return "disabled";
 		try {
 			const current = this.getCurrentTurnCueState();
 			const updatedAt = new Date().toISOString();
@@ -804,7 +785,7 @@ export class ReflectionController {
 				const alreadyHasVersionTrigger = !versionChange || current.triggers.includes("version-change");
 				const sameVersionClaim =
 					!versionChange ||
-					(!!current.versionChange && versionClaimTokensMatch(current.versionChange.token, versionChange.token));
+					(!!current.versionChange && sameDurableLearningClaim(current.versionChange.token, versionChange.token));
 				if (alreadyHasTrigger && alreadyHasVersionTrigger && sameVersionClaim && status === current.status) {
 					return "coalesced";
 				}
@@ -870,10 +851,7 @@ export class ReflectionController {
 	 */
 	beginDueReflectionTurn(): string | undefined {
 		if (this.reflectionTurnInFlight) return undefined;
-		if (!this.isAutomaticReflectionEnabled()) {
-			this.synchronizeCurrentTurnCueWithSettings();
-			return undefined;
-		}
+		if (!this.synchronizeCurrentTurnCueWithSettings()) return undefined;
 		const current = this.getCurrentTurnCueState();
 		if (current?.status !== "due") return undefined;
 		if (!current.triggers.some((trigger) => REFLECTION_TURN_WORTHY_TRIGGERS.has(trigger))) return undefined;
@@ -895,10 +873,7 @@ export class ReflectionController {
 	 * promotes it the moment that work ends.
 	 */
 	queueExternalRootTurnCue(): DurableLearningCueAttachOutcome {
-		if (!this.isAutomaticReflectionEnabled()) {
-			this.synchronizeCurrentTurnCueWithSettings();
-			return "disabled";
-		}
+		if (!this.synchronizeCurrentTurnCueWithSettings()) return "disabled";
 		const state = this.deps.getDurableLearningState?.();
 		const runtimeVersion = this.deps.getRuntimeVersion?.();
 		const memoryPolicyVersion = this.deps.getMemoryPolicyVersion?.();
@@ -1059,24 +1034,13 @@ export class ReflectionController {
 	/**
 	 * The authoritative end-of-work boundary, called by AgentSession at every `agent_end`.
 	 *
-	 * Two jobs, one boundary. It settles an accepted cue-bearing run (durable claim completed on a
-	 * strict terminal success, released otherwise), AND it promotes a still-`pending` cue to `due` —
-	 * the transition that makes the cue deliverable at all. Promotion is what implements the owner's
-	 * semantics directly: a cue queued at the start of a root turn becomes deliverable only once that
-	 * turn's work has actually ended, and is then carried by the next ordinary provider request rather
-	 * than by a request bought for it.
-	 *
-	 * `willRetry` means the run is not over — the same work is about to be attempted again — so neither
-	 * job runs to completion: a pending cue stays pending, and a consumed one returns to `due` (its work
-	 * DID end; only its delivery request failed) to be re-offered on the retry.
+	 * Settle an accepted claim and promote pending work to due after the terminal attempt.
+	 * A retry keeps pending evidence in place and releases a consumed claim for redelivery.
 	 */
 	finishCurrentTurnCue(messages: AgentMessage[], options: { willRetry: boolean }): void {
 		// The run answered its owner turn; a later run cannot treat these statements as its own request.
 		if (!options.willRetry) this.ownerEvidence.endOwnerTurn();
-		if (!this.isAutomaticReflectionEnabled()) {
-			this.synchronizeCurrentTurnCueWithSettings();
-			return;
-		}
+		if (!this.synchronizeCurrentTurnCueWithSettings()) return;
 		const current = this.getCurrentTurnCueState();
 		if (current?.status === "pending") {
 			if (options.willRetry) return;
@@ -1152,20 +1116,53 @@ export class ReflectionController {
 		}
 	}
 
-	/** Pure completed-turn projection used only by deterministic memory synchronization. */
-	/** G3: learning-gate outcome telemetry. Codes/numbers only, never the proposal summary or memory text. */
-	private emitLearningDecisionTelemetry(decision: LearningDecision, layer: DurableChangeLayer): void {
-		this.deps.emitAutonomyTelemetry({
-			type: AUTONOMY_TELEMETRY_EVENT_TYPES.learningDecision,
-			timestamp: new Date().toISOString(),
-			payload: {
-				kind: decision.kind,
-				reasonCode: decision.reasonCode,
-				layer,
-				confidence: decision.confidence,
-				requiresApproval: decision.requiresApproval,
-			},
-		});
+	/** Observers run only after settlement. Recheck the session between synchronous callbacks. */
+	private observeLearningDecision(
+		decision: LearningDecision,
+		layer: DurableChangeLayer,
+		guard: LearningApplicationGuard,
+	): void {
+		if (guard()) return;
+		try {
+			this.deps.saveLearningDecisionSnapshot(decision);
+			if (guard()) return;
+			this.deps.emitAutonomyTelemetry({
+				type: AUTONOMY_TELEMETRY_EVENT_TYPES.learningDecision,
+				timestamp: new Date().toISOString(),
+				payload: {
+					kind: decision.kind,
+					reasonCode: decision.reasonCode,
+					layer,
+					confidence: decision.confidence,
+					requiresApproval: decision.requiresApproval,
+				},
+			});
+		} catch {
+			this.warnOnce(
+				"learning-observer-failed",
+				"A learning decision observer failed. The audit retains the write outcome.",
+			);
+		}
+		// G8: a proposal that needs human sign-off is an approval REQUEST. Codes/layer only —
+		// never the proposal summary/memory text (those live only in the audit snapshot).
+		if (decision.requiresApproval && !guard()) {
+			try {
+				this.deps.emitAutonomyTelemetry({
+					type: AUTONOMY_TELEMETRY_EVENT_TYPES.approvalRequest,
+					timestamp: new Date().toISOString(),
+					payload: {
+						kind: decision.kind,
+						reasonCode: decision.reasonCode,
+						layer,
+					},
+				});
+			} catch {
+				this.warnOnce(
+					"learning-approval-observer-failed",
+					"A learning approval observer failed; the proposal audit was retained.",
+				);
+			}
+		}
 	}
 
 	/** Original owner text is retained before transforms and admitted only after message persistence. */
@@ -1214,10 +1211,7 @@ export class ReflectionController {
 			};
 		const settingsManager = this.deps.getSettingsManager();
 		const policy = settingsManager.getLearningPolicySettings();
-		const autoLearn = resolveAutoLearnSettings(
-			settingsManager.getAutonomySettings().mode,
-			settingsManager.getAutoLearnSettings(),
-		);
+		const autoLearn = readAutoLearnPolicy(settingsManager).autoLearn;
 		const store = ObservationStore.forAgentDir(this.deps.getAgentDir());
 		const existingMeta = request.existing?.metadata;
 		const id = existingMeta?.id ?? newUserPreferenceId(request.text || request.existing?.text || "", request.scope);
@@ -1328,15 +1322,10 @@ export class ReflectionController {
 				observations,
 				contradictions: request.existing ? 1 : 0,
 				settings: {
-					enabled: true,
-					autoApplyEnabled: policy.autoApplyEnabled,
-					confidenceThreshold: policy.confidenceThreshold,
+					...policy,
 					// An inferred pattern needs two independent owner observations, whatever the generic floor.
 					minObservations: Math.max(2, policy.minObservations),
-					allowedAutoApplyLayers: policy.allowedAutoApplyLayers,
-					requireRollbackPlan: policy.requireRollbackPlan,
 					requireEvidence: true,
-					autoApplySupersessions: policy.autoApplySupersessions,
 				},
 			});
 			// The generic gate asks the operator; here an ineligible inferred write stays a durable candidate.
@@ -1410,22 +1399,11 @@ export class ReflectionController {
 				: undefined,
 			createdAt: new Date().toISOString(),
 		});
-		const observeDecision = (): void => {
-			try {
-				if (!guard()) this.deps.saveLearningDecisionSnapshot(decision);
-				if (!guard()) this.emitLearningDecisionTelemetry(decision, "memory");
-			} catch {
-				this.warnOnce(
-					"user-preference-observer-failed",
-					"A preference decision observer failed; its actual audit outcome was retained.",
-				);
-			}
-		};
 		if (!applied) {
 			const record = audit("propose", decision.reasonCode, false);
 			const ticket = this.writes.begin(guard, record);
 			if (ticket) this.writes.settle(ticket, record);
-			observeDecision();
+			this.observeLearningDecision(decision, "memory", guard);
 			return {
 				outcome: "candidate",
 				reasonCode: decision.reasonCode,
@@ -1452,7 +1430,7 @@ export class ReflectionController {
 			this.settleUserPreference(reference, frozenReport);
 			if (!observed) {
 				observed = true;
-				observeDecision();
+				this.observeLearningDecision(decision, "memory", guard);
 			}
 		};
 		return { outcome: "apply", metadata, reasonCode: decision.reasonCode, reference, commit };
@@ -1487,12 +1465,10 @@ export class ReflectionController {
 	}
 
 	analyzeCompletedTurn(messages: AgentMessage[]): ReflectionTurnAnalysis {
-		const settingsManager = this.deps.getSettingsManager();
-		const settings = resolveAutoLearnSettings(
-			settingsManager.getAutonomySettings().mode,
-			settingsManager.getAutoLearnSettings(),
+		return analyzeReflectionTurn(
+			messages,
+			readAutoLearnPolicy(this.deps.getSettingsManager()).autoLearn.complexTaskToolCalls,
 		);
-		return analyzeReflectionTurn(messages, settings.complexTaskToolCalls);
 	}
 
 	/**
@@ -1599,11 +1575,7 @@ export class ReflectionController {
 				resolveProviderRequestAuth:
 					agent.resolveProviderRequestAuth ??
 					(this.deps.isRawStreamSimple()
-						? async (requestModel) => {
-								const auth = await this.deps.getModelRegistry().getApiKeyAndHeaders(requestModel);
-								if (!auth.ok) throw new Error(auth.error);
-								return auth;
-							}
+						? async (requestModel) => requestAuthOrThrow(this.deps.getModelRegistry(), requestModel)
 						: undefined),
 				prepareProviderRequest: async (requestModel) => {
 					await this.deps.ensureModelReady(requestModel);
@@ -1816,6 +1788,13 @@ export class ReflectionController {
 		}
 	}
 
+	/** Include earlier writes and bounded OKF records, even when the prompt prefix is frozen. */
+	private freshReflectionMemory(): string {
+		return [this.deps.getMemoryManager().buildSystemPromptBlockFresh(), this.deps.getFreshOkfMemoryForReflection()]
+			.filter((block) => block.trim().length > 0)
+			.join("\n\n");
+	}
+
 	/**
 	 * Explicit compatibility/application seam for an owner-invoked structured reflection pass. This
 	 * method can make an isolated provider request, so automatic current-turn reflection never calls
@@ -1870,14 +1849,7 @@ export class ReflectionController {
 
 			const result = await new ReflectionEngine().reflect({
 				recentTurnText: input.recentTurnText,
-				// Read memory FRESH (not the prefix-cache-frozen system-prompt block) so confront-before-write
-				// sees writes made earlier this session, including bounded structured OKF records.
-				existingMemory: [
-					this.deps.getMemoryManager().buildSystemPromptBlockFresh(),
-					this.deps.getFreshOkfMemoryForReflection(),
-				]
-					.filter((block) => block.trim().length > 0)
-					.join("\n\n"),
+				existingMemory: this.freshReflectionMemory(),
 				plan,
 				complete,
 			});
@@ -1933,7 +1905,7 @@ export class ReflectionController {
 		for (const write of writes) {
 			writeIndex += 1;
 			const proposalId = `${context.reportId ?? "reflection"}-w${writeIndex}`;
-			const proposal = proposalFromReflectionWrite(write, proposalId);
+			const proposal = describeReflectionWrite(write);
 			const contextFailure = context.guard();
 			if (contextFailure || context.signal?.aborted) {
 				outcomes.push({
@@ -1952,17 +1924,17 @@ export class ReflectionController {
 			const policy = settingsManager.getLearningPolicySettings();
 			let learnerBlock: string | undefined;
 			if (context.fromLearner) {
-				const mode = settingsManager.getAutonomySettings().mode;
-				const autoLearn = settingsManager.getAutoLearnSettings();
-				if (!resolveAutoLearnSettings(mode, autoLearn).enabled) learnerBlock = "auto_learn_disabled";
-				else if (write.kind === "promote_skill" && !checkSkillEvolutionEligibility(mode, autoLearn).eligible)
+				const learning = readAutoLearnPolicy(settingsManager);
+				if (!learning.autoLearn.enabled) learnerBlock = "auto_learn_disabled";
+				else if (write.kind === "promote_skill" && !checkSkillEvolutionEligibility(learning).eligible)
 					learnerBlock = "skill_evolution_ineligible";
 			}
-			const skill =
-				write.kind === "promote_skill"
-					? prepareSkillPromotion(write.name, write.description, write.body)
-					: undefined;
-			const plannedRollback = skill?.rollback ?? rollbackPlanForReflectionWrite(write);
+			const prepared =
+				write.kind === "promote_skill" ? prepareSkillPromotion(write.name, write.description, write.body) : write;
+			const plannedRollback =
+				prepared?.kind === "promote_skill"
+					? prepared.rollback
+					: prepared && rollbackPlanForReflectionWrite(prepared);
 			let observations = 1;
 			if (policy.enabled && !learnerBlock) {
 				try {
@@ -2009,22 +1981,14 @@ export class ReflectionController {
 				};
 			} else if (policy.enabled) {
 				decision = evaluateLearningDecision({
-					proposal,
+					proposal: { id: proposalId, ...proposal, rollbackPlan: plannedRollback?.instructions },
 					confidence: policy.reflectionSourceConfidence,
 					observations,
 					// A replace/remove supersedes an existing durable fact — the reflection engine's
 					// confront-before-write conflict signal — so it routes through approval instead of
 					// silently overwriting prior memory. Additive writes contradict nothing.
 					contradictions: contradictionsForReflectionWrite(write),
-					settings: {
-						enabled: true,
-						autoApplyEnabled: policy.autoApplyEnabled,
-						confidenceThreshold: policy.confidenceThreshold,
-						minObservations: policy.minObservations,
-						allowedAutoApplyLayers: policy.allowedAutoApplyLayers,
-						requireRollbackPlan: policy.requireRollbackPlan,
-						autoApplySupersessions: policy.autoApplySupersessions,
-					},
+					settings: policy,
 				});
 			} else {
 				decision = {
@@ -2044,15 +2008,20 @@ export class ReflectionController {
 				write.kind === "promote_skill" && decision.kind === "apply"
 					? this._checkSkillPromotionOverlap(write)
 					: undefined;
-			if (skill && !skillPromotionBlock && decision.kind === "apply" && this.deps.getEvolutionEngine) {
+			if (
+				prepared?.kind === "promote_skill" &&
+				!skillPromotionBlock &&
+				decision.kind === "apply" &&
+				this.deps.getEvolutionEngine
+			) {
 				const review = await this.assessEvolution(
 					{
 						kind: "promote_skill",
 						summary: proposal.summary,
-						evidence: skill.content,
-						target: plannedRollback.target,
-						expectedDigest: plannedRollback.expectedDigest,
-						rollback: plannedRollback,
+						evidence: prepared.content,
+						target: prepared.rollback.target,
+						expectedDigest: prepared.rollback.expectedDigest,
+						rollback: prepared.rollback,
 					},
 					context.signal,
 				);
@@ -2065,33 +2034,33 @@ export class ReflectionController {
 					};
 				else if (
 					context.fromLearner &&
-					!checkSkillEvolutionEligibility(
-						settingsManager.getAutonomySettings().mode,
-						settingsManager.getAutoLearnSettings(),
-					).eligible
+					!checkSkillEvolutionEligibility(readAutoLearnPolicy(settingsManager)).eligible
 				)
 					skillPromotionBlock = {
 						reasonCode: "skill_evolution_ineligible",
 						note: "Skill authority changed during review.",
 					};
 			}
+			// Finalize authorization once. A held promotion is a proposal for every observer.
+			if (skillPromotionBlock) {
+				decision = learningDecision({
+					...decision,
+					kind: "proposal",
+					reasonCode: skillPromotionBlock.reasonCode,
+					summary: `${decision.summary} — ${skillPromotionBlock.note}`,
+					requiresApproval: true,
+				});
+			}
+			const apply = decision.kind === "apply";
 			const audit: LearningAuditRecord = {
 				id: createLearningAuditId(),
 				proposalId,
 				layer: proposal.layer,
-				action: skillPromotionBlock ? "propose" : decision.kind === "apply" ? "apply" : "propose",
+				action: apply ? "apply" : "propose",
 				summary: skillPromotionBlock ? `${proposal.summary} — ${skillPromotionBlock.note}` : proposal.summary,
-				reasonCode: skillPromotionBlock?.reasonCode ?? decision.reasonCode,
-				decision: skillPromotionBlock
-					? {
-							...decision,
-							kind: "proposal",
-							reasonCode: skillPromotionBlock.reasonCode,
-							summary: `${decision.summary} — ${skillPromotionBlock.note}`,
-							requiresApproval: true,
-						}
-					: decision,
-				rollback: decision.kind === "apply" && !skillPromotionBlock ? plannedRollback : undefined,
+				reasonCode: decision.reasonCode,
+				decision,
+				rollback: apply ? plannedRollback : undefined,
 				createdAt: new Date().toISOString(),
 			};
 			const ticket = decision.kind === "no-op" ? undefined : this.writes.begin(context.guard, audit);
@@ -2113,31 +2082,23 @@ export class ReflectionController {
 			// — otherwise a refused write leaves a phantom "apply" audit whose rollback later fails
 			// not-found (or, worse, misfires against whatever now occupies that text).
 			const applyResult =
-				decision.kind === "apply" && !skillPromotionBlock
+				apply && prepared
 					? await this._applyReflectionWrite(
-							write,
+							prepared,
 							context.signal,
 							context.explicitUserMemoryInstruction,
 							context.guard,
 						)
 					: { applied: false };
-			const writeFailed = decision.kind === "apply" && !skillPromotionBlock && !applyResult.applied;
-			const storedAction: LearningAuditAction = skillPromotionBlock
-				? "propose"
-				: writeFailed
-					? "apply_failed"
-					: decision.kind === "apply"
-						? "apply"
-						: "propose";
-			const storedReasonCode = skillPromotionBlock
-				? skillPromotionBlock.reasonCode
-				: applyResult.outcomeUnknown
-					? "outcome_unknown"
-					: applyResult.partial
-						? "partial_apply"
-						: writeFailed
-							? APPLY_WRITE_REFUSED_REASON_CODE
-							: decision.reasonCode;
+			const writeFailed = apply && !applyResult.applied;
+			const storedAction: LearningAuditAction = writeFailed ? "apply_failed" : audit.action;
+			const storedReasonCode = applyResult.outcomeUnknown
+				? "outcome_unknown"
+				: applyResult.partial
+					? "partial_apply"
+					: writeFailed
+						? APPLY_WRITE_REFUSED_REASON_CODE
+						: decision.reasonCode;
 			if (ticket) {
 				this.writes.settle(ticket, {
 					...audit,
@@ -2149,7 +2110,7 @@ export class ReflectionController {
 					// A rollback needs a confirmed applied result. Failed multi-step writes can still
 					// require inspection; a refusal is not authority to invent a successful inverse.
 					rollback:
-						decision.kind === "apply" && !skillPromotionBlock && !writeFailed && applyResult.rollback !== null
+						applyResult.applied && applyResult.rollback !== null
 							? applyResult.rollback === undefined
 								? plannedRollback
 								: applyResult.rollback
@@ -2167,38 +2128,7 @@ export class ReflectionController {
 				...(applyResult.partial ? { partial: true, detail: applyResult.detail } : {}),
 				...(skillPromotionBlock ? { detail: skillPromotionBlock.note } : {}),
 			});
-			// Observers may synchronously change policy. Publish only after this admitted effect
-			// and its audit; the next proposal reads their updated policy before making its decision.
-			if (context.guard()) continue;
-			try {
-				this.deps.saveLearningDecisionSnapshot(decision);
-				if (!context.guard()) this.emitLearningDecisionTelemetry(decision, proposal.layer);
-			} catch {
-				this.warnOnce(
-					"learning-observer-failed",
-					"A learning decision observer failed; actual write outcomes were retained.",
-				);
-			}
-			// G8: a proposal that needs human sign-off is an approval REQUEST. Codes/layer only —
-			// never the proposal summary/memory text (those live only in the audit snapshot).
-			if (decision.requiresApproval && !context.guard()) {
-				try {
-					this.deps.emitAutonomyTelemetry({
-						type: AUTONOMY_TELEMETRY_EVENT_TYPES.approvalRequest,
-						timestamp: new Date().toISOString(),
-						payload: {
-							kind: decision.kind,
-							reasonCode: decision.reasonCode,
-							layer: proposal.layer,
-						},
-					});
-				} catch {
-					this.warnOnce(
-						"learning-approval-observer-failed",
-						"A learning approval observer failed; the proposal audit was retained.",
-					);
-				}
-			}
+			this.observeLearningDecision(decision, proposal.layer, context.guard);
 		}
 		return outcomes;
 	}
@@ -2221,11 +2151,7 @@ export class ReflectionController {
 		if (!this.deps.standing.ownsLearning) return { applied: false, reason: "child_session" };
 		if (this.deps.isDisposed()) return { applied: false, reason: "session_disposed" };
 		const guard = options.guard ?? this.captureLearningContext();
-		const existingMemory = icmMode
-			? ""
-			: [this.deps.getMemoryManager().buildSystemPromptBlockFresh(), this.deps.getFreshOkfMemoryForReflection()]
-					.filter((block) => block.trim().length > 0)
-					.join("\n\n");
+		const existingMemory = icmMode ? "" : this.freshReflectionMemory();
 		const accepted: Array<{ index: number; write: ReflectionWrite }> = [];
 		const entries: Array<{ index: number; outcome?: GatedWriteOutcome }> = [];
 		rawWrites.forEach((raw, index) => {
@@ -2279,7 +2205,7 @@ export class ReflectionController {
 	 * of recording a success that never happened.
 	 */
 	private _applyReflectionWrite(
-		write: ReflectionWrite,
+		write: PreparedWrite,
 		signal?: AbortSignal,
 		explicit?: boolean,
 		guard?: LearningApplicationGuard,
@@ -2290,29 +2216,17 @@ export class ReflectionController {
 	}
 
 	private async _executeReflectionWrite(
-		write: ReflectionWrite,
+		write: PreparedWrite,
 		signal?: AbortSignal,
 		explicit?: boolean,
 		guard?: LearningApplicationGuard,
 	): Promise<ReflectionApplyResult> {
 		if (this.deps.isDisposed() || !this.deps.standing.ownsLearning || signal?.aborted || guard?.())
 			return { applied: false };
-		// ICM mode: zero legacy MEMORY.md/USER.md/OKF reads/writes. Promote_skill still lands
-		// under the skills dir (ICM reference), never OKF bookkeeping.
-		if (
-			this.isIcmMode() &&
-			(write.kind === "okf_add" ||
-				write.kind === "okf_organize" ||
-				write.kind === "memory_add" ||
-				write.kind === "memory_replace" ||
-				write.kind === "memory_remove")
-		) {
-			return { applied: false };
-		}
-		// R7 memory-to-behavior: a recurring procedure is compiled into an executable skill file rather
-		// than stored as a flat fact. Written under the agent skills dir so it loads like any user skill.
+		// ICM excludes legacy memory and OKF. Promotions use the exact bytes reviewed and journalled.
+		if (write.kind !== "promote_skill" && this.isIcmMode()) return { applied: false };
 		if (write.kind === "promote_skill") {
-			const promoted = promoteReflectionSkill(this.deps.getAgentDir(), write.name, write.description, write.body);
+			const promoted = write.promote(this.deps.getAgentDir());
 			if (promoted.applied) {
 				try {
 					this.deps.refreshLiveSkills?.();

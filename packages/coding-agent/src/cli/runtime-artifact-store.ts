@@ -1,11 +1,14 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { type BigIntStats, constants, lstatSync, mkdirSync, realpathSync, symlinkSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { PiSelfLaunchTarget } from "../core/process-matrix/resume-launcher.ts";
 import { normalizeSelfLaunchTarget } from "../core/process-matrix/self-launch-target.ts";
 import { readBoundedDirectoryNamesSync } from "../core/util/bounded-file.ts";
+import { pathErrorCode } from "../core/util/filesystem-errors.ts";
+import { isRelativeContained, pathContains } from "../kernel/utils/paths.ts";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
 
 export interface RuntimeOrigin {
 	root: string;
@@ -23,17 +26,11 @@ const POOL_PRUNE_GRACE_MS = 10 * 60_000;
 
 /** The version of a source file a pool entry was copied from: same inode, size, times and mode. */
 function versionKey(stat: BigIntStats): string {
-	return createHash("sha256")
-		.update(`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`)
-		.digest("hex");
+	return sha256Hex(`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`);
 }
 
 function sameVersion(left: BigIntStats, right: BigIntStats): boolean {
 	return versionKey(left) === versionKey(right);
-}
-
-function errorCode(error: unknown): string | undefined {
-	return (error as NodeJS.ErrnoException | undefined)?.code;
 }
 
 /**
@@ -91,22 +88,18 @@ export class RuntimeArtifactStore {
 	private async captureGeneration(): Promise<string> {
 		const origin = typeof this.origin === "function" ? await this.origin() : this.origin;
 		const root = await realpath(origin.root);
-		const isWithinOrigin = (path: string): boolean => {
-			const child = relative(origin.root, path);
-			return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
-		};
 		const args = normalizeSelfLaunchTarget(origin.target, origin.root).argsPrefix;
 		const artifact = await mkdtemp(join(this.directory, "generation-"));
 		const remap = (argument: string): string => {
 			if (argument.startsWith("file:")) return pathToFileURL(remap(fileURLToPath(argument))).href;
 			const inline = /^(--(?:import|require|loader|experimental-loader))=(.*)$/.exec(argument);
 			if (inline) return `${inline[1]}=${remap(inline[2])}`;
-			return isAbsolute(argument) && isWithinOrigin(argument)
+			return isAbsolute(argument) && pathContains(origin.root, argument)
 				? join(artifact, relative(origin.root, argument))
 				: argument;
 		};
 		this.owned.set(artifact, {
-			executable: isWithinOrigin(origin.target.executable)
+			executable: pathContains(origin.root, origin.target.executable)
 				? remap(origin.target.executable)
 				: join(artifact, ".host", basename(origin.target.executable)),
 			argsPrefix: args.map(remap),
@@ -117,7 +110,7 @@ export class RuntimeArtifactStore {
 		const links: string[] = [];
 		const inside = (path: string): string => {
 			const child = relative(root, path);
-			if (child === ".." || child.startsWith(`..${sep}`) || isAbsolute(child))
+			if (!isRelativeContained(child))
 				throw new Error(`Runtime dependency points outside the captured root: ${path}`);
 			return child;
 		};
@@ -161,7 +154,7 @@ export class RuntimeArtifactStore {
 				await mkdir(dirname(join(artifact, child)), { recursive: true });
 				visit(source, join(artifact, child), 0);
 			}
-			if (!isWithinOrigin(origin.target.executable)) {
+			if (!pathContains(origin.root, origin.target.executable)) {
 				await mkdir(join(artifact, ".host"));
 				visit(
 					await realpath(origin.target.executable),
@@ -253,7 +246,7 @@ export class RuntimeArtifactStore {
 			await link(pooled, target);
 			return true;
 		} catch (error) {
-			if (errorCode(error) === "ENOENT") return false;
+			if (pathErrorCode(error) === "ENOENT") return false;
 			throw error;
 		}
 	}

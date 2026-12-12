@@ -70,7 +70,7 @@ const TOOL_FAILURE_EXECUTION_KEY = Symbol("ToolFailureExecutionKey");
  * Identity over the arguments exactly as the model wrote them, resource-envelope fields included.
  *
  * Execution identity deliberately ignores those fields — a bound is not the work (see
- * `OPERATION_ENVELOPE_KEYS`). A schema rejection judges the literal argument object, so for a
+ * `isOperationEnvelopeField`). A schema rejection judges the literal argument object, so for a
  * validation failure the omitted field can be the whole of what the harness asked to change.
  * Process-internal and never serialized, like its execution-key sibling.
  */
@@ -489,41 +489,29 @@ function boundedJsonPreview(value: unknown, maxChars: number): string {
 	return truncateMiddle(output || "null", maxChars);
 }
 
-/**
- * Fingerprint a tool operation without materializing or retaining its serialized payload.
- * Volatile identifiers normalize before hashing; short numbers and ordinary paths remain significant.
- */
-/**
- * Resource-envelope fields are not the operation. Changing `timeout` (or a sibling wait bound)
- * must not mint a new execution identity — that is how a failed command is replayed forever.
- */
 const OPERATION_ENVELOPE_KEYS = new Set([
 	"timeout",
 	"timeoutms",
-	"timeout_ms",
 	"timeoutsec",
-	"timeout_sec",
 	"timeoutseconds",
-	"timeout_seconds",
 	"maxwait",
-	"max_wait",
 	"maxwaitms",
-	"max_wait_ms",
 	"waitms",
-	"wait_ms",
 	"waitsec",
-	"wait_sec",
 	"waitseconds",
-	"wait_seconds",
 ]);
 
+/** A wait bound cannot mint a fresh operation. Retry comparisons still use the exact original field and units. */
+export function isOperationEnvelopeField(key: string): boolean {
+	return OPERATION_ENVELOPE_KEYS.has(key.toLowerCase().replaceAll(/[_-]/g, ""));
+}
+
 function omitOperationEnvelopeFields(value: unknown): unknown {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-	const record = value as Record<string, unknown>;
+	if (!isRecord(value)) return value;
 	let changed = false;
 	const next: Record<string, unknown> = {};
-	for (const [key, entry] of Object.entries(record)) {
-		if (OPERATION_ENVELOPE_KEYS.has(key.toLowerCase())) {
+	for (const [key, entry] of Object.entries(value)) {
+		if (isOperationEnvelopeField(key)) {
 			changed = true;
 			continue;
 		}
@@ -532,6 +520,7 @@ function omitOperationEnvelopeFields(value: unknown): unknown {
 	return changed ? next : value;
 }
 
+/** Fingerprint an operation without retaining its payload. Volatile identifiers normalize before hashing. */
 export function normalizeToolSignature(pairs: Array<[string, unknown]>): string {
 	return structuredHash(
 		pairs.map(([name, args]) => [name, omitOperationEnvelopeFields(args)]),
@@ -562,14 +551,20 @@ function toolOperationKey(
 	return `${boundedTool}:${signature}`;
 }
 
-function operationIdentity(tool: string, args: unknown, executionScope?: string): ToolOperationIdentity {
+function operationIdentity(
+	tool: string,
+	args: unknown,
+	executionScope?: string,
+	discardCode?: string,
+): ToolOperationIdentity {
 	return {
 		executionScope,
-		failureKey: toolOperationKey(tool, args, true, false, executionScope),
-		executionKey: toolOperationKey(tool, args, false, false, executionScope),
+		failureKey:
+			discardCode === undefined ? getToolFailureKey(tool, args, executionScope) : `directive:${discardCode}`,
+		executionKey: getToolExecutionKey(tool, args, executionScope),
 		rawKey: getToolRawOperationKey(tool, args, executionScope),
 		tool: truncate(tool, MAX_TOOL_NAME_CHARS),
-		operation: boundedJsonPreview(args, MAX_OPERATION_CHARS),
+		operation: discardCode === undefined ? boundedJsonPreview(args, MAX_OPERATION_CHARS) : "[discarded]",
 	};
 }
 
@@ -658,6 +653,17 @@ export function isPromptScopedFailureCode(code: string | undefined): boolean {
 	return code === "owner_authorization_required";
 }
 
+function recordIdentity(identity: ToolOperationIdentity) {
+	return {
+		version: TOOL_FAILURE_MEMORY_VERSION,
+		failureKey: identity.failureKey,
+		[TOOL_FAILURE_EXECUTION_KEY]: identity.executionKey,
+		...(identity.executionScope ? { [TOOL_FAILURE_EXECUTION_SCOPE]: identity.executionScope } : {}),
+		tool: identity.tool,
+		operation: identity.operation,
+	} as const;
+}
+
 export function restoreToolFailureRecord(
 	result: ToolResultMessage,
 	tool: string,
@@ -665,8 +671,6 @@ export function restoreToolFailureRecord(
 ): ToolFailureMemoryRecord | undefined {
 	const invocation = retainedToolInvocation(result.details);
 	const executionScope = invocation?.executionScope;
-	const executionKey = getToolExecutionKey(tool, args, executionScope);
-	const rawKey = getToolRawOperationKey(tool, args, executionScope);
 	const operationOutcome = result.errorKind === "operation_outcome";
 	// Native outcomes retain command output and projected details, not harness failure memory.
 	// Neither channel can supersede the executor receipt or masquerade as a policy/cancellation.
@@ -679,14 +683,16 @@ export function restoreToolFailureRecord(
 	)
 		return undefined;
 	if (persisted && isSelfCompactionRefusal(persisted)) return undefined;
-	const outcomeCode =
-		invocation?.failureCode ?? (operationOutcome ? classifyToolFailure(firstText(result)) : undefined);
-	if (isCancelledToolFailure(persisted, firstText(result), outcomeCode)) return undefined;
+	const text = firstText(result);
+	const outcomeCode = invocation?.failureCode ?? (operationOutcome ? classifyToolFailure(text) : undefined);
+	if (isCancelledToolFailure(persisted, text, outcomeCode)) return undefined;
 	if (persisted) {
 		return {
 			...persisted,
-			[TOOL_FAILURE_EXECUTION_KEY]: getToolFailureRecordExecutionKey(persisted) ?? executionKey,
-			[TOOL_FAILURE_RAW_KEY]: getToolFailureRecordRawKey(persisted) ?? rawKey,
+			[TOOL_FAILURE_EXECUTION_KEY]:
+				getToolFailureRecordExecutionKey(persisted) ?? getToolExecutionKey(tool, args, executionScope),
+			[TOOL_FAILURE_RAW_KEY]:
+				getToolFailureRecordRawKey(persisted) ?? getToolRawOperationKey(tool, args, executionScope),
 		};
 	}
 	const identity = operationIdentity(tool, args, executionScope);
@@ -695,17 +701,12 @@ export function restoreToolFailureRecord(
 	// Old transcripts without this evidence retain the existing best-effort text fallback.
 	const visibleCode = operationOutcome ? undefined : readVisibleToolFailureCode(result);
 	return {
-		version: TOOL_FAILURE_MEMORY_VERSION,
-		failureKey: identity.failureKey,
-		[TOOL_FAILURE_EXECUTION_KEY]: executionKey,
-		[TOOL_FAILURE_RAW_KEY]: rawKey,
-		...(executionScope ? { [TOOL_FAILURE_EXECUTION_SCOPE]: executionScope } : {}),
-		tool: identity.tool,
-		operation: identity.operation,
+		...recordIdentity(identity),
+		[TOOL_FAILURE_RAW_KEY]: identity.rawKey,
 		occurrence: 1,
 		state: "failed",
 		phase: "execution",
-		failureCode: outcomeCode ?? boundedFailureCode(visibleCode ?? classifyToolFailure(firstText(result))),
+		failureCode: outcomeCode ?? boundedFailureCode(visibleCode ?? classifyToolFailure(text)),
 		correction: fallbackFailureGuidance("failed", false, "execution"),
 	};
 }
@@ -1381,37 +1382,17 @@ function foldToolFailureContext(
 			}
 			const state = retained?.state ?? "failed";
 			const assessment = retained ? undefined : assessToolFailure(textPayload, state);
-			let failureKey: string;
-			let executionKey: string | undefined;
-			let rawKey: string | undefined;
-			let tool: string;
-			let operation: string;
-			if (retained) {
-				failureKey = retained.failureKey;
-				executionKey = call
-					? memoizedOperationIdentity(call, executionScope).executionKey
-					: getToolFailureRecordExecutionKey(retained);
-				rawKey = call
-					? memoizedOperationIdentity(call, executionScope).rawKey
-					: getToolFailureRecordRawKey(retained);
-				// A record written before invented names were classified still carries the invented text.
-				tool = retained.failureCode === UNKNOWN_TOOL_KIND ? UNKNOWN_TOOL_KIND : retained.tool;
-				operation = retained.operation;
-			} else {
-				// Equivalent to `operationIdentity(call?.name ?? message.toolName, call?.arguments ?? {...})`:
-				// when `call` exists this IS `operationIdentity(call.name, call.arguments)`, so it can go
-				// through the memo; the synthetic fallback (a call the harness no longer has, keyed only by
-				// the toolCallId it once had) has no call object to memoize against and stays uncached - it
-				// is not the repeated-rescan path this memo exists for.
-				const identity = call
-					? memoizedOperationIdentity(call, executionScope)
+			// Only synthesize an identity when neither the original call nor its failure record survives.
+			const identity = call
+				? memoizedOperationIdentity(call, executionScope)
+				: retained
+					? undefined
 					: operationIdentity(message.toolName, { toolCallId: message.toolCallId }, executionScope);
-				failureKey = identity.failureKey;
-				executionKey = identity.executionKey;
-				rawKey = identity.rawKey;
-				tool = identity.tool;
-				operation = identity.operation;
-			}
+			const { failureKey, operation, tool: originalTool } = retained ?? identity!;
+			const executionKey = identity ? identity.executionKey : getToolFailureRecordExecutionKey(retained!);
+			const rawKey = identity ? identity.rawKey : getToolFailureRecordRawKey(retained!);
+			// Older records can carry the invented name itself.
+			const tool = retained?.failureCode === UNKNOWN_TOOL_KIND ? UNKNOWN_TOOL_KIND : originalTool;
 			const previous = active.get(failureKey)?.record;
 			const occurrence = Math.max(
 				retained?.occurrence ?? 0,
@@ -1444,13 +1425,7 @@ function foldToolFailureContext(
 					assessment?.guidance ??
 					fallbackFailureGuidance(state, false, inferToolFailurePhase(state, "tool_error")),
 			};
-			active.delete(failureKey);
-			active.set(failureKey, { record, sequence: fold.sequence++, laterCalls: 0 });
-			while (active.size > MAX_TRACKED_FAILURES) {
-				const oldest = active.keys().next().value;
-				if (oldest === undefined) break;
-				active.delete(oldest);
-			}
+			retainToolFailure(active, failureKey, { record, sequence: fold.sequence++, laterCalls: 0 });
 			// A failure result written before this harness bounded its own output — a legacy transcript,
 			// or a host that set isError directly — can carry unbounded raw text. Bounding it in place
 			// is the same treatment createToolFailureResult gives a fresh failure, applied late; the
@@ -1475,7 +1450,6 @@ function foldToolFailureContext(
 			}
 			latestSuccessfulByOpKey.set(opKey, { callId: call.id, index: callIndex });
 
-			const textPayload = firstText(message);
 			if (textPayload.length >= 64) {
 				// The whole result, exactly: a head/tail sample or the first text block alone would erase a
 				// result whose remaining content differs. The fold is incremental, so each result hashes once.
@@ -1530,13 +1504,7 @@ function resolveToolFailures(fold: FailureFoldState, identity?: ToolOperationIde
 			continue;
 		}
 		fold.active.delete(failureKey);
-		fold.resolvedOccurrences.delete(failureKey);
-		fold.resolvedOccurrences.set(failureKey, failure.record.occurrence);
-	}
-	while (fold.resolvedOccurrences.size > MAX_RESOLVED_OCCURRENCES) {
-		const oldest = fold.resolvedOccurrences.keys().next().value;
-		if (oldest === undefined) break;
-		fold.resolvedOccurrences.delete(oldest);
+		retainToolFailure(fold.resolvedOccurrences, failureKey, failure.record.occurrence, MAX_RESOLVED_OCCURRENCES);
 	}
 }
 
@@ -1666,6 +1634,22 @@ function analyzeToolFailureContext(
 	return buildFailureContextAnalysis(messages, state, omittedCallIds, memory);
 }
 
+/** Refresh recency before evicting. A repeated failure must not age out under its original insertion time. */
+export function retainToolFailure<T>(
+	tracker: Map<string, T>,
+	key: string,
+	value: T,
+	limit = MAX_TRACKED_FAILURES,
+): void {
+	tracker.delete(key);
+	tracker.set(key, value);
+	while (tracker.size > limit) {
+		const oldest = tracker.keys().next();
+		if (oldest.done) break;
+		tracker.delete(oldest.value);
+	}
+}
+
 /** Build a tracker directly from the accepted request’s analysis without folding its transcript again. */
 export function trackerFromFailureRecords(records: readonly ToolFailureMemoryRecord[]): ToolFailureMemoryTracker {
 	return new Map(records.map((record) => [record.failureKey, record]));
@@ -1709,35 +1693,26 @@ export function rememberToolFailure(
 	const tool = unknownTool ? UNKNOWN_TOOL_KIND : attemptedTool;
 	const args = unknownTool ? { attemptedName: attemptedTool, arguments: attemptedArgs } : attemptedArgs;
 	if (unknownTool && diagnostic === undefined) diagnostic = unknownToolDiagnostic(attemptedTool);
-	let kindCount = 1;
-	for (const previous of tracker.values()) {
-		if (previous.tool === tool) {
-			kindCount = Math.max(kindCount, (previous.kindMistakes ?? previous.occurrence) + 1);
-		}
-	}
 	const isDiscard = getToolExecutionAttemptMemory(failureCode) === "discard";
-	if (isDiscard) {
-		for (const [failureKey, previous] of tracker) {
-			if (previous.tool === tool && previous.failureCode === failureCode) tracker.delete(failureKey);
-		}
+	let kindCount = 1;
+	for (const [failureKey, previous] of tracker) {
+		if (previous.tool !== tool) continue;
+		kindCount = Math.max(kindCount, (previous.kindMistakes ?? previous.occurrence) + 1);
+		if (isDiscard && previous.failureCode === failureCode) tracker.delete(failureKey);
 	}
-	const identity = isDiscard ? undefined : operationIdentity(tool, args, executionScope);
-	const previous = identity ? tracker.get(identity.failureKey) : undefined;
-	const countedInBatch = identity !== undefined && noteToolFailureInBatch(tracker, identity.failureKey);
+	const code = boundedFailureCode(failureCode);
+	const identity = operationIdentity(tool, args, executionScope, isDiscard ? code : undefined);
+	const previous = isDiscard ? undefined : tracker.get(identity.failureKey);
+	const countedInBatch = !isDiscard && noteToolFailureInBatch(tracker, identity.failureKey);
 	const record: ToolFailureMemoryRecord = {
-		version: TOOL_FAILURE_MEMORY_VERSION,
-		failureKey: identity ? identity.failureKey : `directive:${boundedFailureCode(failureCode)}`,
-		[TOOL_FAILURE_EXECUTION_KEY]: identity ? identity.executionKey : getToolExecutionKey(tool, args, executionScope),
-		[TOOL_FAILURE_RAW_KEY]: identity ? identity.rawKey : getToolRawOperationKey(tool, args, executionScope),
-		...(executionScope ? { [TOOL_FAILURE_EXECUTION_SCOPE]: executionScope } : {}),
-		tool: identity ? identity.tool : truncate(tool, MAX_TOOL_NAME_CHARS),
-		operation: identity ? identity.operation : "[discarded]",
+		...recordIdentity(identity),
+		[TOOL_FAILURE_RAW_KEY]: identity.rawKey,
 		occurrence: isDiscard ? 1 : nextOccurrence(previous?.occurrence, countedInBatch),
 		kindMistakes: kindCount,
-		mistakeKind: truncate(tool, MAX_TOOL_NAME_CHARS),
+		mistakeKind: identity.tool,
 		state,
 		phase,
-		failureCode: boundedFailureCode(failureCode),
+		failureCode: code,
 		outputSignature: isOutputSignature(outputIdentity?.outputSignature)
 			? outputIdentity.outputSignature
 			: structuredOutputSignature(outputIdentity?.output ?? ""),
@@ -1746,16 +1721,7 @@ export function rememberToolFailure(
 		correction: truncate(correction, MAX_CORRECTION_CHARS),
 		...(isDiscard ? { attemptMemory: "discard" as const } : {}),
 	};
-	if (isDiscard) return record;
-	if (identity) {
-		tracker.delete(identity.failureKey);
-		tracker.set(identity.failureKey, record);
-		while (tracker.size > MAX_TRACKED_FAILURES) {
-			const oldest = tracker.keys().next().value;
-			if (oldest === undefined) break;
-			tracker.delete(oldest);
-		}
-	}
+	if (!isDiscard) retainToolFailure(tracker, identity.failureKey, record);
 	return record;
 }
 
@@ -1775,12 +1741,7 @@ export function describeOperationOutcome(
 ): ToolFailureMemoryRecord {
 	const identity = operationIdentity(tool, args, executionScope);
 	return {
-		version: TOOL_FAILURE_MEMORY_VERSION,
-		failureKey: identity.failureKey,
-		[TOOL_FAILURE_EXECUTION_KEY]: identity.executionKey,
-		...(executionScope ? { [TOOL_FAILURE_EXECUTION_SCOPE]: executionScope } : {}),
-		tool: identity.tool,
-		operation: identity.operation,
+		...recordIdentity(identity),
 		occurrence: 1,
 		state: "failed",
 		phase: "execution",

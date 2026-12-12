@@ -1,5 +1,5 @@
 import type { Usage } from "@caupulican/pi-ai";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeFinite, isNonNegativeSafeInteger, isPlainRecord, isRecordObject } from "../util/value-guards.ts";
 import type { AttemptUsageSnapshot } from "./contracts.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "./task-runtime-state.ts";
 
@@ -10,16 +10,18 @@ export const ATTEMPT_USAGE_COST_FIELDS = [
 	"cacheWriteCostUsd",
 ] as const;
 
-export const REQUIRED_ATTEMPT_USAGE_FIELDS = [
-	"toolCalls",
+const ATTEMPT_TOKEN_FIELDS = [
 	"inputTokens",
 	"outputTokens",
 	"cacheReadTokens",
 	"cacheWriteTokens",
 	"totalTokens",
-	"costUsd",
-	"activeWallClockMs",
 ] as const;
+const COUNT_FIELDS = ["toolCalls", ...ATTEMPT_TOKEN_FIELDS] as const;
+export const REQUIRED_ATTEMPT_USAGE_FIELDS = [...COUNT_FIELDS, "costUsd", "activeWallClockMs"] as const;
+
+export type GatewayUsageSnapshot = Omit<AttemptUsageSnapshot, "activeWallClockMs"> & { wallClockMs: number };
+export type BilledUsage = Omit<AttemptUsageSnapshot, "toolCalls" | "activeWallClockMs">;
 
 export const EMPTY_ATTEMPT_USAGE: AttemptUsageSnapshot = {
 	toolCalls: 0,
@@ -76,9 +78,11 @@ export function recordedAttemptCostUsd(
  * Validate an untrusted provider-neutral usage report before it reaches durable accounting.
  * Provider totals are authoritative and therefore need not equal the detail field sum.
  */
-const PROVIDER_USAGE_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"] as const;
+const PROVIDER_COMPONENTS = ["input", "output", "cacheRead", "cacheWrite"] as const;
+const PROVIDER_TOKEN_FIELDS = [...PROVIDER_COMPONENTS, "totalTokens"] as const;
+const PROVIDER_USAGE_FIELDS = [...PROVIDER_TOKEN_FIELDS, "cost"] as const;
 const PROVIDER_USAGE_OPTIONAL_FIELDS = ["details"] as const;
-const PROVIDER_USAGE_COST_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "total"] as const;
+const PROVIDER_USAGE_COST_FIELDS = [...PROVIDER_COMPONENTS, "total"] as const;
 const PROVIDER_USAGE_COST_OPTIONAL_FIELDS = ["estimate"] as const;
 
 function parseExactDataRecord(
@@ -122,29 +126,12 @@ export function validateProviderUsage(value: unknown, label = "provider usage"):
 	if (cost.estimate !== undefined && cost.estimate !== "base-rates") {
 		throw new Error(`${label}.cost.estimate must be 'base-rates' when present.`);
 	}
-	const tokenFields: Array<[string, number]> = [
-		["input", usage.input as number],
-		["output", usage.output as number],
-		["cacheRead", usage.cacheRead as number],
-		["cacheWrite", usage.cacheWrite as number],
-		["totalTokens", usage.totalTokens as number],
-	];
-	for (const [field, value] of tokenFields) {
-		if (!Number.isSafeInteger(value) || value < 0) {
+	for (const field of PROVIDER_TOKEN_FIELDS) {
+		if (!isNonNegativeSafeInteger(usage[field]))
 			throw new Error(`${label}.${field} must be a non-negative safe integer.`);
-		}
 	}
-	const costFields: Array<[string, number]> = [
-		["input", cost.input as number],
-		["output", cost.output as number],
-		["cacheRead", cost.cacheRead as number],
-		["cacheWrite", cost.cacheWrite as number],
-		["total", cost.total as number],
-	];
-	for (const [field, value] of costFields) {
-		if (!Number.isFinite(value) || value < 0) {
-			throw new Error(`${label}.cost.${field} must be finite and non-negative.`);
-		}
+	for (const field of PROVIDER_USAGE_COST_FIELDS) {
+		if (!isNonNegativeFinite(cost[field])) throw new Error(`${label}.cost.${field} must be finite and non-negative.`);
 	}
 	return {
 		input: usage.input as number,
@@ -164,9 +151,7 @@ export function validateProviderUsage(value: unknown, label = "provider usage"):
 }
 
 /** Shared projection for billed assistant and tool usage into live worker accounting. */
-export function usageDeltaFromProviderUsage(
-	value: Usage,
-): Omit<AttemptUsageSnapshot, "toolCalls" | "activeWallClockMs"> {
+export function usageDeltaFromProviderUsage(value: Usage): BilledUsage {
 	const usage = validateProviderUsage(value);
 	return {
 		inputTokens: usage.input,
@@ -182,87 +167,71 @@ export function usageDeltaFromProviderUsage(
 	};
 }
 
-export function hasBillableAttemptUsageIncrease(increase: AttemptUsageSnapshot): boolean {
+export function hasBillableAttemptUsageIncrease(increase: BilledUsage): boolean {
 	return (
-		increase.inputTokens > 0 ||
-		increase.outputTokens > 0 ||
-		increase.cacheReadTokens > 0 ||
-		increase.cacheWriteTokens > 0 ||
-		increase.totalTokens > 0 ||
 		increase.costUsd > 0 ||
+		ATTEMPT_TOKEN_FIELDS.some((field) => increase[field] > 0) ||
 		ATTEMPT_USAGE_COST_FIELDS.some((field) => (increase[field] ?? 0) > 0)
 	);
 }
 
-/** Validate the one durable cumulative usage shape shared by checkpoints, recovery, and results. */
-export function validateAttemptUsageSnapshot(
-	usage: AttemptUsageSnapshot,
-	label = "attempt usage",
-): AttemptUsageSnapshot {
-	if (!Number.isSafeInteger(usage.toolCalls) || usage.toolCalls < 0) {
-		throw new Error(`${label}.toolCalls must be a non-negative safe integer.`);
-	}
-	if (!Number.isSafeInteger(usage.inputTokens) || usage.inputTokens < 0) {
-		throw new Error(`${label}.inputTokens must be a non-negative safe integer.`);
-	}
-	if (!Number.isSafeInteger(usage.outputTokens) || usage.outputTokens < 0) {
-		throw new Error(`${label}.outputTokens must be a non-negative safe integer.`);
-	}
-	if (!Number.isSafeInteger(usage.cacheReadTokens) || usage.cacheReadTokens < 0) {
-		throw new Error(`${label}.cacheReadTokens must be a non-negative safe integer.`);
-	}
-	if (!Number.isSafeInteger(usage.cacheWriteTokens) || usage.cacheWriteTokens < 0) {
-		throw new Error(`${label}.cacheWriteTokens must be a non-negative safe integer.`);
-	}
-	if (!Number.isSafeInteger(usage.totalTokens) || usage.totalTokens < 0) {
-		throw new Error(`${label}.totalTokens must be a non-negative safe integer.`);
-	}
-	if (!Number.isFinite(usage.costUsd) || usage.costUsd < 0) {
-		throw new Error(`${label}.costUsd must be finite and non-negative.`);
-	}
-	if (!Number.isFinite(usage.activeWallClockMs) || usage.activeWallClockMs < 0) {
-		throw new Error(`${label}.activeWallClockMs must be finite and non-negative.`);
-	}
-	for (const field of ATTEMPT_USAGE_COST_FIELDS) {
-		const value = usage[field];
-		if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
-			throw new Error(`${label}.${field} must be finite and non-negative.`);
-		}
-	}
-	return structuredClone(usage);
+export function isMeteredDelta(delta: AttemptUsageSnapshot): boolean {
+	return delta.toolCalls > 0 || hasBillableAttemptUsageIncrease(delta);
 }
 
-export function attemptUsageFromGatewayUsage(usage: {
-	toolCalls: number;
-	inputTokens: number;
-	outputTokens: number;
-	cacheReadTokens: number;
-	cacheWriteTokens: number;
-	totalTokens: number;
-	costUsd: number;
-	inputCostUsd?: number;
-	outputCostUsd?: number;
-	cacheReadCostUsd?: number;
-	cacheWriteCostUsd?: number;
-	wallClockMs: number;
-}): AttemptUsageSnapshot {
-	return validateAttemptUsageSnapshot(
-		{
-			toolCalls: usage.toolCalls,
-			inputTokens: usage.inputTokens,
-			outputTokens: usage.outputTokens,
-			cacheReadTokens: usage.cacheReadTokens,
-			cacheWriteTokens: usage.cacheWriteTokens,
-			totalTokens: usage.totalTokens,
-			costUsd: usage.costUsd,
-			...(usage.inputCostUsd !== undefined ? { inputCostUsd: usage.inputCostUsd } : {}),
-			...(usage.outputCostUsd !== undefined ? { outputCostUsd: usage.outputCostUsd } : {}),
-			...(usage.cacheReadCostUsd !== undefined ? { cacheReadCostUsd: usage.cacheReadCostUsd } : {}),
-			...(usage.cacheWriteCostUsd !== undefined ? { cacheWriteCostUsd: usage.cacheWriteCostUsd } : {}),
-			activeWallClockMs: usage.wallClockMs,
-		},
-		"gateway usage",
-	);
+/** Read only accounting fields. Omitted cost components stay absent, even across a clock-name conversion. */
+function readUsageSnapshot(
+	usage: unknown,
+	clock: "activeWallClockMs" | "wallClockMs",
+	label: string,
+): AttemptUsageSnapshot {
+	if (!isRecordObject(usage)) throw new TypeError(`${label} must be an object.`);
+	const snapshot = { ...EMPTY_ATTEMPT_USAGE };
+	for (const field of COUNT_FIELDS) {
+		const value = usage[field];
+		if (!isNonNegativeSafeInteger(value)) throw new Error(`${label}.${field} must be a non-negative safe integer.`);
+		snapshot[field] = value;
+	}
+	const costUsd = usage.costUsd;
+	if (!isNonNegativeFinite(costUsd)) throw new Error(`${label}.costUsd must be finite and non-negative.`);
+	const activeWallClockMs = usage[clock];
+	if (!isNonNegativeFinite(activeWallClockMs))
+		throw new Error(`${label}.activeWallClockMs must be finite and non-negative.`);
+	snapshot.costUsd = costUsd;
+	snapshot.activeWallClockMs = activeWallClockMs;
+	for (const field of ATTEMPT_USAGE_COST_FIELDS) {
+		const value = usage[field];
+		if (value === undefined) continue;
+		if (!isNonNegativeFinite(value)) throw new Error(`${label}.${field} must be finite and non-negative.`);
+		snapshot[field] = value;
+	}
+	return snapshot;
+}
+
+/** Validate the one durable cumulative usage shape shared by checkpoints, recovery, and results. */
+export function validateAttemptUsageSnapshot(usage: unknown, label = "attempt usage"): AttemptUsageSnapshot {
+	return readUsageSnapshot(usage, "activeWallClockMs", label);
+}
+
+export function attemptUsageFromGatewayUsage(usage: GatewayUsageSnapshot): AttemptUsageSnapshot {
+	return readUsageSnapshot(usage, "wallClockMs", "gateway usage");
+}
+
+/** Counts and active time are required. A component cost exists only if at least one input supplied it. */
+function combineAttemptUsage(
+	left: AttemptUsageSnapshot,
+	right: AttemptUsageSnapshot,
+	combine: (a: number, b: number) => number,
+	label?: string,
+): AttemptUsageSnapshot {
+	const result = { ...EMPTY_ATTEMPT_USAGE };
+	for (const field of REQUIRED_ATTEMPT_USAGE_FIELDS) result[field] = combine(left[field], right[field]);
+	for (const field of ATTEMPT_USAGE_COST_FIELDS) {
+		if (left[field] !== undefined || right[field] !== undefined) {
+			result[field] = combine(left[field] ?? 0, right[field] ?? 0);
+		}
+	}
+	return validateAttemptUsageSnapshot(result, label);
 }
 
 export function addAttemptUsage(
@@ -270,24 +239,12 @@ export function addAttemptUsage(
 	delta: AttemptUsageSnapshot,
 	label = "attempt usage",
 ): AttemptUsageSnapshot {
-	validateAttemptUsageSnapshot(base, `${label} base`);
-	validateAttemptUsageSnapshot(delta, `${label} delta`);
-	const sum: AttemptUsageSnapshot = {
-		toolCalls: base.toolCalls + delta.toolCalls,
-		inputTokens: base.inputTokens + delta.inputTokens,
-		outputTokens: base.outputTokens + delta.outputTokens,
-		cacheReadTokens: base.cacheReadTokens + delta.cacheReadTokens,
-		cacheWriteTokens: base.cacheWriteTokens + delta.cacheWriteTokens,
-		totalTokens: base.totalTokens + delta.totalTokens,
-		costUsd: base.costUsd + delta.costUsd,
-		activeWallClockMs: base.activeWallClockMs + delta.activeWallClockMs,
-	};
-	for (const field of ATTEMPT_USAGE_COST_FIELDS) {
-		if (base[field] !== undefined || delta[field] !== undefined) {
-			sum[field] = (base[field] ?? 0) + (delta[field] ?? 0);
-		}
-	}
-	return validateAttemptUsageSnapshot(sum, label);
+	return combineAttemptUsage(
+		validateAttemptUsageSnapshot(base, `${label} base`),
+		validateAttemptUsageSnapshot(delta, `${label} delta`),
+		(a, b) => a + b,
+		label,
+	);
 }
 
 /** Difference between cumulative reports; rejecting decreases preserves receipt conservation. */
@@ -295,50 +252,26 @@ export function attemptUsageIncrease(
 	reported: AttemptUsageSnapshot,
 	previous: AttemptUsageSnapshot,
 ): AttemptUsageSnapshot {
-	validateAttemptUsageSnapshot(reported);
-	validateAttemptUsageSnapshot(previous);
-	const delta: AttemptUsageSnapshot = { ...EMPTY_ATTEMPT_USAGE };
-	for (const key of REQUIRED_ATTEMPT_USAGE_FIELDS) {
-		delta[key] = reported[key] - previous[key];
-		if (delta[key] < 0) throw new Error("Attempt usage cannot decrease.");
-	}
-	for (const field of ATTEMPT_USAGE_COST_FIELDS) {
-		if (reported[field] !== undefined || previous[field] !== undefined) {
-			const diff = (reported[field] ?? 0) - (previous[field] ?? 0);
-			if (diff < 0) throw new Error("Attempt usage cannot decrease.");
-			delta[field] = diff;
-		}
-	}
-	return validateAttemptUsageSnapshot(delta);
+	return combineAttemptUsage(
+		validateAttemptUsageSnapshot(reported),
+		validateAttemptUsageSnapshot(previous),
+		(next, prior) => {
+			if (next < prior) throw new Error("Attempt usage cannot decrease.");
+			return next - prior;
+		},
+	);
 }
 
-/**
- * Recover the strongest cumulative evidence across an atomic checkpoint and its durable transcript.
- * Both inputs are cumulative views of the same attempt, so summing would double-count; component
- * maxima close append-before-checkpoint crash windows conservatively.
- */
+/** Checkpoint and transcript overlap. Component maxima retain late evidence without double counting it. */
 export function reconcileAttemptUsage(
 	checkpoint: AttemptUsageSnapshot,
 	transcript: AttemptUsageSnapshot,
 ): AttemptUsageSnapshot {
-	validateAttemptUsageSnapshot(checkpoint, "attempt checkpoint usage");
-	validateAttemptUsageSnapshot(transcript, "attempt transcript usage");
-	const reconciled: AttemptUsageSnapshot = {
-		toolCalls: Math.max(checkpoint.toolCalls, transcript.toolCalls),
-		inputTokens: Math.max(checkpoint.inputTokens, transcript.inputTokens),
-		outputTokens: Math.max(checkpoint.outputTokens, transcript.outputTokens),
-		cacheReadTokens: Math.max(checkpoint.cacheReadTokens, transcript.cacheReadTokens),
-		cacheWriteTokens: Math.max(checkpoint.cacheWriteTokens, transcript.cacheWriteTokens),
-		totalTokens: Math.max(checkpoint.totalTokens, transcript.totalTokens),
-		costUsd: Math.max(checkpoint.costUsd, transcript.costUsd),
-		activeWallClockMs: Math.max(checkpoint.activeWallClockMs, transcript.activeWallClockMs),
-	};
-	for (const field of ATTEMPT_USAGE_COST_FIELDS) {
-		if (checkpoint[field] !== undefined || transcript[field] !== undefined) {
-			reconciled[field] = Math.max(checkpoint[field] ?? 0, transcript[field] ?? 0);
-		}
-	}
-	return validateAttemptUsageSnapshot(reconciled);
+	return combineAttemptUsage(
+		validateAttemptUsageSnapshot(checkpoint, "attempt checkpoint usage"),
+		validateAttemptUsageSnapshot(transcript, "attempt transcript usage"),
+		Math.max,
+	);
 }
 
 export function remainingTokenBudget(maxTokens: number | undefined, usage: AttemptUsageSnapshot): number | undefined {

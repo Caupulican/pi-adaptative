@@ -53,7 +53,6 @@ import { bindRegistryRequestHeaders, hasAuthenticationHeaders, hasUsableRequestA
 import { applyOAuthModelModifier, RequestModelSnapshots } from "./request-model-snapshots.ts";
 import {
 	clearConfigValueCache,
-	getCachedCommandResult,
 	getConfigValueEnvVarNames,
 	isCommandConfigValue,
 	isConfigValueConfigured,
@@ -750,9 +749,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		const values = new Set(this.authStorage.getKnownCredentialValues(providers));
 		const addConfigValue = (configured: string | undefined): string | undefined => {
 			if (!configured) return undefined;
-			const resolved = isCommandConfigValue(configured)
-				? getCachedCommandResult(configured)?.value
-				: resolveConfigValue(configured);
+			const resolved = resolveConfigValue(configured, "cached-only");
 			if (resolved) values.add(resolved);
 			return resolved;
 		};

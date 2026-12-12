@@ -11,7 +11,7 @@
  * entry leaves the window when it expires or is displaced.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { strictCanonicalDigest, withoutUndefinedMembers } from "../steering/canonical.ts";
 
 export const REJECTION_WINDOW_MS = 10 * 60_000;
@@ -30,10 +30,7 @@ export interface RejectionSignatureInput {
 export function rejectionSignature(rejection: RejectionSignatureInput): string {
 	// The arguments are the call's JSON data; key order never changes the digest.
 	const digest = strictCanonicalDigest(withoutUndefinedMembers(rejection.input));
-	return createHash("sha256")
-		.update(JSON.stringify([rejection.action, rejection.skipReason, rejection.field ?? "", digest]))
-		.digest("hex")
-		.slice(0, 16);
+	return sha256Json([rejection.action, rejection.skipReason, rejection.field ?? "", digest]).slice(0, 16);
 }
 
 /** How many times a signature was refused inside the window, this occurrence included. */

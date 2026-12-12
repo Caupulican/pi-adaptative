@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createBashTool } from "../src/core/tools/bash.ts";
+import { classifyCommandFamily } from "../src/core/tools/command-family.ts";
+import { reduceDiagnosticsOutput } from "../src/core/tools/diagnostics-output-reducer.ts";
 import { toolOutputFidelityFromResult } from "../src/core/tools/tool-output-fidelity.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "../src/kernel/utils/truncate.ts";
 
@@ -20,6 +22,33 @@ function shellWithOutput(directory: string, content: string, outputDirectory = d
 		},
 	});
 }
+
+it.each([
+	["cargo check", "error: broken\n  --> file.rs:1:2"],
+	["tsc", "file.ts(1,2): error TS1000: broken"],
+	["eslint", "file.js\n  1:2  error  broken  rule"],
+	["biome check", "file.ts:1:2 lint/rule ━━━\n  × broken"],
+	["make", "file.c:1:2: error: broken\n".repeat(3)],
+])("drops progress but preserves unknown lines in %s output", (command, report) => {
+	const raw = ["first notice", "Compiling package", "second notice", report].join("\n");
+	const result = reduceDiagnosticsOutput(classifyCommandFamily(command), raw);
+	expect(result?.text).toContain("broken");
+	expect(result?.text).not.toContain("Compiling package");
+	expect(result?.text).toContain("first notice\nsecond notice\n");
+});
+
+it("preserves discovery order and the shared frame budget across both diagnostic layouts", () => {
+	const command = classifyCommandFamily("tsc");
+	const first = "z.ts(3,2): error TS1000: broken\n  first";
+	const next = "z.ts(4,1): error TS1000: broken\n  next";
+	const other = "a.ts(2,5): error TS1000: broken\n  other";
+	expect(reduceDiagnosticsOutput(command, [first, next].join("\n"), "compact")?.text).toBe(
+		"z.ts\n  error[TS1000]: broken  at 3:2, 4:1\n      first\n",
+	);
+	expect(reduceDiagnosticsOutput(command, [first, other, next].join("\n"))?.text).toBe(
+		"error[TS1000]: broken  (3 places)\n  z.ts 3:2, 4:1\n  a.ts 2:5\n      first\n      other\n",
+	);
+});
 
 describe("Bash tool output display", () => {
 	let directory: string;

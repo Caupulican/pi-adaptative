@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
-import { relative, resolve, sep } from "node:path";
+import { relative, resolve } from "node:path";
 import { type Static, Type } from "typebox";
+import { toPosixPath } from "../../kernel/utils/paths.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import { isMissingArtifactMarker } from "../context/context-artifacts.ts";
 import { type CredentialExposureBoundary, isProtectedCredentialPath } from "../secrets/credential-exposure-guard.ts";
+import { readBoundedFileSync } from "../util/bounded-file.ts";
 import { TYPESAFE_API_CREDENTIAL } from "./typesafe-contract.ts";
 
 export const MAX_TYPESAFE_EVIDENCE_SOURCE_BYTES = 512 * 1024;
@@ -66,31 +67,6 @@ interface RawSource {
 	canonicalPath?: string;
 	canonicalPaths?: readonly string[];
 	artifactId?: string;
-}
-
-function digest(content: string): string {
-	return createHash("sha256").update(content).digest("hex");
-}
-
-function readBoundedFile(path: string, limit: number): Buffer {
-	let descriptor: number | undefined;
-	try {
-		descriptor = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-		const stat = fstatSync(descriptor);
-		if (!stat.isFile()) throw new Error("System One evidence source is not a regular file");
-		if (stat.size > limit) throw new Error("System One evidence source exceeds its byte limit");
-		const buffer = Buffer.allocUnsafe(limit + 1);
-		let offset = 0;
-		while (offset < buffer.length) {
-			const count = readSync(descriptor, buffer, offset, buffer.length - offset, null);
-			if (count === 0) break;
-			offset += count;
-		}
-		if (offset > limit) throw new Error("System One evidence source exceeds its byte limit");
-		return buffer.subarray(0, offset);
-	} finally {
-		if (descriptor !== undefined) closeSync(descriptor);
-	}
 }
 
 function runGitDiff(cwd: string, paths: readonly string[], staged: boolean, signal?: AbortSignal): Promise<string> {
@@ -154,9 +130,9 @@ export class TypeSafeEvidenceMaterializer {
 			const cwd = safeRealpathSync(this.deps.getCwd());
 			const { canonicalPath, scope } = this.canonicalFileWithScope(path, cwd);
 			return {
-				bytes: readBoundedFile(canonicalPath, maximumBytes),
+				bytes: readBoundedFileSync(canonicalPath, maximumBytes, "System One evidence source", { signal }),
 				canonicalPath,
-				label: relative(scope, canonicalPath).split(sep).join("/"),
+				label: toPosixPath(relative(scope, canonicalPath)),
 			};
 		} catch {
 			// OS diagnostics can echo private path segments; provenance is projected separately.
@@ -193,7 +169,12 @@ export class TypeSafeEvidenceMaterializer {
 		signal?.throwIfAborted();
 		if (reference.kind === "file") {
 			const canonicalPath = this.canonicalFile(reference.path, cwd);
-			const snapshot = readBoundedFile(canonicalPath, MAX_TYPESAFE_EVIDENCE_SOURCE_BYTES);
+			const snapshot = readBoundedFileSync(
+				canonicalPath,
+				MAX_TYPESAFE_EVIDENCE_SOURCE_BYTES,
+				"System One evidence source",
+				{ signal },
+			);
 			let content: string;
 			try {
 				content = new TextDecoder("utf-8", { fatal: true }).decode(snapshot);
@@ -202,9 +183,9 @@ export class TypeSafeEvidenceMaterializer {
 			}
 			return {
 				kind: reference.kind,
-				label: relative(cwd, canonicalPath).split(sep).join("/") || ".",
+				label: toPosixPath(relative(cwd, canonicalPath)) || ".",
 				content,
-				sha256: createHash("sha256").update(snapshot).digest("hex"),
+				sha256: sha256Hex(snapshot),
 				bytes: snapshot.byteLength,
 				canonicalPath,
 			};
@@ -225,7 +206,7 @@ export class TypeSafeEvidenceMaterializer {
 				kind: reference.kind,
 				label: `${stored.ref.toolName ?? stored.ref.kind}:${artifactId}`,
 				content: stored.content,
-				sha256: digest(stored.content),
+				sha256: sha256Hex(stored.content),
 				bytes: Buffer.byteLength(stored.content),
 				artifactId,
 			};
@@ -236,13 +217,13 @@ export class TypeSafeEvidenceMaterializer {
 		const gitCwd = resolved[0]!.scope;
 		if (resolved.some((entry) => entry.scope !== gitCwd))
 			throw new Error("TypeSafe git diff evidence paths must belong to a single repository scope");
-		const relativePaths = canonicalPaths.map((path) => relative(gitCwd, path).split(sep).join("/"));
+		const relativePaths = canonicalPaths.map((path) => toPosixPath(relative(gitCwd, path)));
 		const content = await runGitDiff(gitCwd, relativePaths, reference.staged === true, signal);
 		return {
 			kind: reference.kind,
-			label: `${reference.staged ? "staged" : "working-tree"} diff: ${relativePaths.map((p, i) => (gitCwd === cwd ? p : relative(cwd, canonicalPaths[i]!).split(sep).join("/"))).join(", ")}`,
+			label: `${reference.staged ? "staged" : "working-tree"} diff: ${relativePaths.map((p, i) => (gitCwd === cwd ? p : toPosixPath(relative(cwd, canonicalPaths[i]!)))).join(", ")}`,
 			content,
-			sha256: digest(content),
+			sha256: sha256Hex(content),
 			bytes: Buffer.byteLength(content),
 			canonicalPaths,
 		};
@@ -278,7 +259,7 @@ export class TypeSafeEvidenceMaterializer {
 				label: raw.label,
 				redacted: content !== raw.content,
 			};
-			sources.push({ ...common, sha256: digest(content), bytes: submittedBytes, content });
+			sources.push({ ...common, sha256: sha256Hex(content), bytes: submittedBytes, content });
 			manifest.push({
 				...common,
 				sha256: raw.sha256,

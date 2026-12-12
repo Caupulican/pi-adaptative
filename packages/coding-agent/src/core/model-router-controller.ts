@@ -1,35 +1,8 @@
 /**
- * Model-router turn routing: the session's model-selection subsystem — the owner-message route (every
- * owner message is answered by the session model: `talker` once one is chosen, else `direct`; the
- * `opening`, `side_trip` and `toolkit` kinds are no longer produced by {@link routeOwnerMessage}, see
- * its note), the regex route resolver, the optional System One routing judge, the per-tier
- * thinking/tool-surface swap around a routed turn, the cheap-turn session buffer with mutating-tool
- * escalation back to the talker, and the router status/diagnostics report.
- *
- * Extracted verbatim from agent-session.ts (god-file decomposition). Owns the transient per-turn
- * route state — the active intent/route, the cheap-turn session buffer, the escalation-requested and
- * retry-in-flight flags — and the sticky last-decision/last-skip-reason/last-intent used by the
- * status report. Everything else it needs — the live agent + its state, the current model, the
- * session/settings managers, the model registry, the agent dir, the session-disposal abort signal for
- * the routing judge and isolated completions, the base system prompt, the isolated-completion primitive, spawned-usage
- * accounting, the event/telemetry
- * emitters, and the recently-extracted BackgroundLaneController (resolveLaneModel) collaborator — is
- * reached through narrow deps accessors rather than the whole AgentSession.
- *
- * Drive-path boundary (deliberate): the actual agent.prompt()/continue() loop belongs to the
- * session-owned ForegroundRecoveryController; this controller's parallel routed drive path
- * ({@link runRoutedTurn}) owns only route decision/escalation/tier bookkeeping and delegates every
- * agent turn through {@link ModelRouterControllerDeps.runAgentPrompt}, so the drive loop is never duplicated. The
- * host keeps a one-line delegation at each call-in: the routing prep + routed-turn entry in
- * _promptUnserialized, the beforeToolCall MUTATION escalation branch ({@link
- * maybeEscalateToolCall}), the tool-name-agnostic VALIDATION-FAILURE escalation branch for cloud
- * models ({@link requestValidationFailureEscalation} — de-conflated from the mutation gate; see the
- * capability-gate spine doctrine, which routes local/managed models to an evidence-gated
- * native→phone auto-probe on AgentSession instead), the message_end cheap-turn buffering ({@link
- * captureSessionMessage}), the retry-event suppression ({@link isRetryInFlight}), the public
- * getModelRouterStatus / autonomy-telemetry reads, and the tier resolution's consultation of the
- * persisted `/toolprobe` verdict for local/managed tier models ({@link
- * ModelRouterControllerDeps.getToolProbeVerdict}).
+ * Selects models for configured tiers, quota fallback and task previews. Owner chat stays on the session model.
+ * A routed turn temporarily installs its model, thinking level and tool surface, buffers cheap turns through
+ * escalation, and delegates execution to the foreground recovery owner. Only completed routing publishes a
+ * decision and telemetry. Every preview keeps its baseline, fitness snapshot and refusal local to the request.
  */
 
 import type { Api, Message, Model, Usage } from "@caupulican/pi-ai";
@@ -65,7 +38,7 @@ import type {
 	HmoeWeights,
 } from "./expert-routing/vocabulary.ts";
 import { interfaceText } from "./language/interface-text.ts";
-import { deriveModelCapabilityProfile, partitionToolNamesForCapability } from "./model-capability.ts";
+import { configuredModelCapabilityProfile, partitionToolNamesForCapability } from "./model-capability.ts";
 import { resolveCliModel } from "./model-resolver.ts";
 import { type AccountModelCatalog, describeAccessProblem } from "./model-router/account-models.ts";
 import {
@@ -98,8 +71,8 @@ import {
 	createModelRouterSessionBuffer,
 	flushModelRouterSessionBuffer,
 	flushModelRouterSessionBufferAwaitable,
-	flushModelRouterSessionBufferPrefix,
 	type ModelRouterSessionBuffer,
+	type RoutedCommitScope,
 	type RoutedSessionAppendPort,
 } from "./model-router/session-buffer.ts";
 import { sideTripBrief, sideTripHistoryTool } from "./model-router/side-trip-brief.ts";
@@ -113,6 +86,7 @@ import {
 import { hasKnownNoToolPath, shouldEscalateModelRouterTool } from "./model-router/tool-escalation.ts";
 import type { ModelToolProbeVerdict } from "./models/adaptation-store.ts";
 import { type FitnessReportLookup, FitnessStore } from "./models/fitness-store.ts";
+import { formatModelRef } from "./models/model-identity.ts";
 import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import type {
 	ModelCapabilitySettings,
@@ -155,11 +129,6 @@ export interface ModelRouterControllerModelSource {
 	isUsingSubscription(model: Model<Api>): boolean;
 }
 
-/** Canonical `provider/id` label for a routed/resolved model, as it appears in decisions and status. */
-export function formatModelRouterModel(model: Model<Api>): string {
-	return `${model.provider}/${model.id}`;
-}
-
 export type { ForegroundRouteSnapshot, ForegroundRouteSource } from "./model-router/foreground-route.ts";
 
 /** Facts no routing choice may override: an image needs image input, the context must fit the window. */
@@ -167,11 +136,28 @@ function fitsTurnFacts(model: Model<Api>, facts: { hasImages: boolean; contextTo
 	return (!facts.hasImages || model.input.includes("image")) && facts.contextTokens <= model.contextWindow;
 }
 
-function persistModelRouterDecision(
-	sessionManager: Pick<SessionManager, "appendCustomEntry">,
-	decision: ModelRouterDecisionStatus,
-): void {
-	runOrQueueCustomEntry(sessionManager, MODEL_ROUTER_DECISION_CUSTOM_TYPE, decision);
+type RouteResolution = { decision: RouteDecision; model: Model<Api> } | { skip: string };
+interface TierPin {
+	tier: AutoSelectionTier;
+	pattern?: string;
+	model?: Model<Api>;
+	automatic: boolean;
+	outsidePool: boolean;
+	disallowed: boolean;
+}
+const EXPENSIVE_UNAVAILABLE = "expensive model not configured or not available";
+const NO_TOOL_PATH = "has no working tool-call path (native and text-protocol probe both failed)";
+type TierChoice = (
+	| { model: Model<Api>; ref: string; selection: "auto" | "manual" }
+	| { skip: string; failure: "unavailable" | "exhausted" | "no_tool_path" | "unfit"; fitnessFailure?: string }
+) & { auto?: AutoSelectionResult };
+
+function intentForTier(tier: RouteDecision["tier"]): ModelRouterIntent {
+	return tier === "cheap" ? "research" : "modify";
+}
+
+function routedDecision(route: RouteDecision, model: Model<Api>): ModelRouterDecisionStatus {
+	return { route, routedModel: formatModelRef(model), outcome: "routed", intent: intentForTier(route.tier) };
 }
 
 export interface ModelRouterControllerDeps extends RoutedSessionAppendPort {
@@ -258,41 +244,19 @@ function boundedExpertFailureReason(error: unknown): string {
 	return bounded || "unknown error";
 }
 
-/**
- * Owns the model-router turn routing extracted from {@link AgentSession}. See the module header for the
- * drive-path boundary that keeps the agent.prompt()/continue() loop in its foreground lifecycle owner.
- */
-/** Route reason of a small owner message's cheap-tier side trip (see `routeOwnerMessage`). */
 export const SIDE_TRIP_REASON_CODE = "side_trip";
 
-/**
- * How an owner message is routed (see `ModelRouterController.routeOwnerMessage`). Only `direct` and `talker` are produced today; the other
- * kinds keep their downstream handling in `AgentSession` but have no producer.
- */
-export type OwnerMessageRoute =
-	| { kind: "direct" }
-	| { kind: "talker" }
-	| { kind: "opening"; decision: RouteDecision; model: Model<Api> }
-	| { kind: "side_trip"; decision: RouteDecision; model: Model<Api> }
-	| { kind: "toolkit"; scriptName: string };
-
 export class ModelRouterController {
-	/** Active model-router intent for the current transient routed turn, if any. */
-	private _activeModelRouterIntent?: ModelRouterIntent;
-	private _activeModelRouterRoute?: RouteDecision;
 	private _modelRouterSessionBuffer?: ModelRouterSessionBuffer;
 	private _modelRouterEscalationRequested = false;
 	private _modelRouterEscalationAuthorized?: () => boolean;
 	private _modelRouterEscalationAuthCaptured = false;
 	private _isModelRouterRetry = false;
 	private _lastModelRouterDecision?: ModelRouterDecisionStatus;
-	private _lastModelRouterSkipReason?: string;
 	/** Pins already checked this session for a later version among the owner's models (asked once each). */
 	private readonly _pinVersionChecked = new Set<string>();
 	/** Why the last expert selection failed, if it did. Not a skip: the baseline route still ran. */
 	private _lastExpertSelectionFailure?: string;
-	/** Per-invocation sequence so two judge calls on identical text are two ledger entries. */
-	private _lastModelRouterIntent?: ModelRouterIntent;
 	/** The session's admission of a move to another model (`admitMoves`); none: every swap is admitted. */
 	private _admitsMove?: (model: Model<Api>) => boolean;
 	/** The routed turn currently executing, with the root model it swapped away from. */
@@ -315,36 +279,24 @@ export class ModelRouterController {
 		this.deps.expertSelector = service;
 	}
 
-	private _tierPattern(tier: AutoSelectionTier): string | undefined {
+	private _resolvePattern(pattern: string | undefined): Model<Api> | undefined {
+		return pattern
+			? resolveCliModel({ cliModel: pattern, modelRegistry: this.deps.getModelRegistry() }).model
+			: undefined;
+	}
+
+	private _tierPin(tier: AutoSelectionTier): TierPin {
 		const settings = this.deps.getSettingsManager().getModelRouterSettings();
-		return tier === "cheap"
-			? settings.cheapModel
-			: tier === "medium"
-				? settings.mediumModel
-				: settings.expensiveModel;
-	}
-
-	/**
-	 * Whether a tier's exact model is selected automatically: always in AUTO, only for unpinned
-	 * tiers in HYBRID, never in MANUAL (the legacy default — an unset tier there stays unset).
-	 */
-	isTierAutoSelected(tier: AutoSelectionTier): boolean {
-		const mode = this.deps.getSettingsManager().getModelRouterSettings().selectionMode ?? "manual";
-		if (mode === "auto") return true;
-		const pattern = this._tierPattern(tier);
-		if (pattern && this._pinDisallowed(pattern)) return true;
-		if (mode === "hybrid") return !pattern;
-		return false;
-	}
-
-	/** A pin outside live router eligibility is reallocated from the pool. */
-	private _pinDisallowed(pattern: string): boolean {
-		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: this.deps.getModelRegistry() });
-		return (
-			resolved.model !== undefined &&
-			(!isModelInRouterPool(this.deps.getCandidatePool(), resolved.model) ||
-				this.deps.isModelAllowed?.(resolved.model) === false)
-		);
+		const pattern = settings[`${tier}Model`];
+		const model = this._resolvePattern(pattern);
+		const outsidePool = !!model && !isModelInRouterPool(this.deps.getCandidatePool(), model);
+		const disallowed = !!model && !outsidePool && this.deps.isModelAllowed?.(model) === false;
+		const automatic =
+			settings.selectionMode === "auto" ||
+			(settings.selectionMode === "hybrid" && !pattern) ||
+			outsidePool ||
+			disallowed;
+		return { tier, pattern, model, automatic, outsidePool, disallowed };
 	}
 
 	/** Tier pins excluded by live eligibility, reported with their automatic reallocation. */
@@ -352,14 +304,12 @@ export class ModelRouterController {
 		const pool = this.deps.getCandidatePool();
 		const notices: string[] = [];
 		for (const tier of ["cheap", "medium", "expensive"] as const) {
-			const pattern = this._tierPattern(tier);
-			if (!pattern) continue;
-			const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: this.deps.getModelRegistry() });
-			if (!resolved.model || isModelInRouterPool(pool, resolved.model)) continue;
+			const { model, outsidePool } = this._tierPin(tier);
+			if (!model || !outsidePool) continue;
 			notices.push(
 				interfaceText().localModels.routerStatus.poolException(
 					tier,
-					formatModelRouterModel(resolved.model),
+					formatModelRef(model),
 					formatRouterPoolSummary(pool),
 				),
 			);
@@ -404,7 +354,7 @@ export class ModelRouterController {
 		const active = this._activeRoutedTurn;
 		if (!active) {
 			const current = this.deps.getModel();
-			const label = current ? formatModelRouterModel(current) : null;
+			const label = current ? formatModelRef(current) : null;
 			return {
 				rootModel: label,
 				activeModel: label,
@@ -417,8 +367,8 @@ export class ModelRouterController {
 		}
 		const tier = active.decision.tier;
 		return {
-			rootModel: active.rootModel ? formatModelRouterModel(active.rootModel) : null,
-			activeModel: formatModelRouterModel(active.routedModel),
+			rootModel: active.rootModel ? formatModelRef(active.rootModel) : null,
+			activeModel: formatModelRef(active.routedModel),
 			source: foregroundRouteSourceFor(active.decision, this._isModelRouterRetry),
 			tier: tier === "cheap" || tier === "medium" || tier === "expensive" ? tier : null,
 			risk: active.decision.risk,
@@ -433,7 +383,7 @@ export class ModelRouterController {
 	 * or undefined when no escalation is required.
 	 */
 	maybeEscalateToolCall(toolName: string, args: unknown): { block: true; reason: string } | undefined {
-		const route = this._activeModelRouterRoute;
+		const route = this._activeRoutedTurn?.decision;
 		const readOnly = this.deps.getAgent().state.tools.find((tool) => tool.name === toolName)?.readOnly;
 		if (route && shouldEscalateModelRouterTool({ tier: route.tier, toolName, args, readOnly })) {
 			this.requestEscalation("model router escalation");
@@ -448,7 +398,7 @@ export class ModelRouterController {
 
 	/** Validation-failure escalation gate for cloud cheap routed turns (capability-gate-spine doctrine). */
 	requestValidationFailureEscalation(): void {
-		if (this._activeModelRouterRoute?.tier !== "cheap") return;
+		if (this._activeRoutedTurn?.decision.tier !== "cheap") return;
 		this.requestEscalation("model router validation escalation");
 	}
 
@@ -488,20 +438,9 @@ export class ModelRouterController {
 	 * path and an escalation may continue from canonical history instead of splicing it away.
 	 * A failed append rejects the reservation before the tool body runs.
 	 */
-	commitSessionBuffer(): Map<AgentMessage, string> {
-		const modelRouterBuffer = this._modelRouterSessionBuffer;
-		if (!modelRouterBuffer) return new Map();
-		return flushModelRouterSessionBuffer(modelRouterBuffer, (batch, attempt) =>
-			this.deps.appendSessionMessageBatch(batch, attempt),
-		);
-	}
-
-	commitSessionBufferPrefix(): Map<AgentMessage, string> {
-		const modelRouterBuffer = this._modelRouterSessionBuffer;
-		if (!modelRouterBuffer) return new Map();
-		return flushModelRouterSessionBufferPrefix(modelRouterBuffer, (batch, attempt) =>
-			this.deps.appendSessionMessageBatch(batch, attempt),
-		);
+	commitSessionBuffer(scope: RoutedCommitScope): Map<AgentMessage, string> {
+		const buffer = this._modelRouterSessionBuffer;
+		return buffer ? flushModelRouterSessionBuffer(buffer, this.deps, scope) : new Map();
 	}
 
 	/**
@@ -537,12 +476,6 @@ export class ModelRouterController {
 		return this._modelRouterSessionBuffer?.committed === true;
 	}
 
-	private _isModelAvailableAndAuthed(pattern: string): boolean {
-		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: this.deps.getModelRegistry() });
-		if (!resolved.model) return false;
-		return this._hasAccess(resolved.model);
-	}
-
 	private _accessProblem(model: Model<Api>): string | undefined {
 		return describeAccessProblem(model, this.deps.getModelRegistry(), this.deps.getAccountModels?.());
 	}
@@ -559,232 +492,138 @@ export class ModelRouterController {
 		return FitnessStore.forAgentDir(this.deps.getAgentDir()).createReportLookup();
 	}
 
-	/**
-	 * The expensive tier's model as the router would pick it now (auto-selected, or the configured
-	 * pattern when available, authed, not exhausted and fit), or why there is none.
-	 */
+	private _modelProblem(model: Model<Api>, disallowed = false) {
+		const access = this._accessProblem(model);
+		if (access || disallowed)
+			return { failure: "unavailable", reason: access ?? "is outside the owner's model policy" } as const;
+		if (this.deps.isModelExhausted(model)) return { failure: "exhausted", reason: "quota exhausted" } as const;
+		if (this._hasKnownNoToolPath(model))
+			return { failure: "no_tool_path", reason: "has no working tool-call path" } as const;
+		return undefined;
+	}
+
+	/** Configured manual lookups omit the optional fitness gate. Every use honors a failed tool-path probe. */
+	private _chooseTier(pin: TierPin, fitness?: FitnessReportLookup, forceAuto = false): TierChoice {
+		const { tier, pattern, model, automatic } = pin;
+		if (forceAuto || automatic) {
+			const auto = this.selectAutoTierModel(tier, fitness);
+			return auto.chosen
+				? { model: auto.chosen.model, ref: auto.chosen.ref, selection: "auto", auto }
+				: { skip: `${tier} tier auto-selection: ${auto.reason}`, failure: "unavailable", auto };
+		}
+
+		const label = `${tier} model`;
+		if (!pattern) return { skip: `${label} unset`, failure: "unavailable" };
+		if (!model) return { skip: `${label} unresolved: ${pattern}`, failure: "unavailable" };
+		const ref = formatModelRef(model);
+		const problem = this._modelProblem(model);
+		if (problem) {
+			const { failure, reason } = problem;
+			if (failure === "exhausted") return { skip: `${label} exhausted: quota`, failure };
+			if (failure === "no_tool_path") return { skip: `${label} ${NO_TOOL_PATH}`, failure };
+			return {
+				skip: reason === "has no auth" ? `${label} missing auth: ${ref}` : `${label} ${ref} ${reason}`,
+				failure,
+			};
+		}
+		if (fitness && this.deps.getSettingsManager().getModelRouterSettings().fitnessGate) {
+			const verdict = evaluateModelFitness(routerSurfaceForTier(tier), model, fitness);
+			if (!verdict.fit) {
+				const fitnessFailure = formatFitnessFailure(verdict);
+				return { skip: `${label} unfit: ${fitnessFailure} (fitness gate)`, failure: "unfit", fitnessFailure };
+			}
+		}
+		return { model, ref, selection: "manual" };
+	}
+
+	resolveConfiguredTierModel(tier: AutoSelectionTier): Model<Api> | undefined {
+		const choice = this._chooseTier(this._tierPin(tier));
+		return "model" in choice ? choice.model : undefined;
+	}
+
+	/** The expensive lane and a medium-tier fallback report the same compact refusal. */
 	resolveExpensiveModel(
 		fitness = this._createFitnessLookup(),
 	): { model: Model<Api>; ref: string; selection: "auto" | "manual"; autoReason?: string } | { skip: string } {
-		if (this.isTierAutoSelected("expensive")) {
-			const auto = this.selectAutoTierModel("expensive", fitness);
-			if (!auto.chosen) return { skip: `expensive tier auto-selection: ${auto.reason}` };
-			return { model: auto.chosen.model, ref: auto.chosen.ref, selection: "auto", autoReason: auto.reason };
+		const choice = this._chooseTier(this._tierPin("expensive"), fitness);
+		if ("skip" in choice) {
+			if (choice.failure === "unavailable" && !choice.auto) return { skip: EXPENSIVE_UNAVAILABLE };
+			if (choice.failure === "no_tool_path") return { skip: "expensive model has no working tool-call path" };
+			return { skip: choice.skip };
 		}
-		const settings = this.deps.getSettingsManager().getModelRouterSettings();
-		const expensivePattern = settings.expensiveModel;
-		if (!expensivePattern) return { skip: "expensive model not configured or not available" };
-		const resolvedExpensive = resolveCliModel({
-			cliModel: expensivePattern,
-			modelRegistry: this.deps.getModelRegistry(),
-		});
-		if (!resolvedExpensive.model || !this._hasAccess(resolvedExpensive.model))
-			return { skip: "expensive model not configured or not available" };
-		if (this.deps.isModelExhausted(resolvedExpensive.model)) return { skip: "expensive model exhausted: quota" };
-		if (this._hasKnownNoToolPath(resolvedExpensive.model))
-			return { skip: "expensive model has no working tool-call path" };
-		if (settings.fitnessGate) {
-			const verdict = evaluateModelFitness("router_expensive", resolvedExpensive.model, fitness);
-			if (!verdict.fit) return { skip: `expensive model unfit: ${formatFitnessFailure(verdict)} (fitness gate)` };
-		}
-		return {
-			model: resolvedExpensive.model,
-			ref: formatModelRouterModel(resolvedExpensive.model),
-			selection: "manual",
-		};
+		const { auto, ...picked } = choice;
+		return auto ? { ...picked, autoReason: auto.reason } : picked;
 	}
 
-	private _resolveExpensiveFallbackRoute(
-		decision: RouteDecision,
-		reasonCode: string,
-		reason: string,
+	private _baselineRoute(
+		classified: RouteDecision,
 		fitness: FitnessReportLookup,
-	): { decision: RouteDecision; model: Model<Api> } | undefined {
-		const expensive = this.resolveExpensiveModel(fitness);
-		if ("skip" in expensive) {
-			// A missing configuration is not a skip worth reporting; every other refusal is.
-			this._lastModelRouterSkipReason =
-				expensive.skip === "expensive model not configured or not available"
-					? this._lastModelRouterSkipReason
-					: expensive.skip;
-			return undefined;
-		}
-		decision.fallbackFrom = "medium";
-		decision.tier = "expensive";
-		decision.reasonCode = reasonCode;
-		decision.reasons = expensive.autoReason
-			? [...decision.reasons, reason, `Auto-selected ${expensive.ref}: ${expensive.autoReason}`]
-			: [...decision.reasons, reason];
-		decision.model = expensive.ref;
-		decision.selection = expensive.selection;
-		this._lastModelRouterSkipReason = undefined;
-		harnessLog.info("router", "a medium route fell back to the expensive tier", () => ({
-			reasonCode,
-			model: expensive.ref,
-		}));
-		return { decision, model: expensive.model };
-	}
-
-	private _resolveModelRouterTurnRoute(
-		prompt: string,
-		fitness = this._createFitnessLookup(),
-	): { decision: RouteDecision; model: Model<Api> } | undefined {
+		previewPin?: TierPin,
+	): { result: RouteResolution; auto?: AutoSelectionResult } {
+		const { tier } = classified;
 		const settings = this.deps.getSettingsManager().getModelRouterSettings();
-		// Off means "keep the session model"; a session model the owner's policy now disallows is
-		// reallocated anyway, since keeping it is exactly what the owner ruled out.
 		const isModelAllowed = this.deps.isModelAllowed;
 		const current = isModelAllowed ? this.deps.getModel() : undefined;
 		const reallocate = current !== undefined && isModelAllowed?.(current) === false;
-		if (!settings.enabled && !reallocate) {
-			this._lastModelRouterSkipReason = "disabled";
-			return undefined;
-		}
+		const disabled = !settings.enabled && !reallocate;
+		if (tier === "learning")
+			return { result: { skip: disabled ? "disabled" : "learning tier not supported for user prompts" } };
+		if (disabled && !previewPin?.automatic) return { result: { skip: "disabled" } };
 
-		const decision = classifyModelRouterRoute(prompt);
-		this._lastModelRouterIntent = decision.tier === "cheap" ? "research" : "modify";
-
-		// Learning tier must not be selected for normal user prompts
-		if (decision.tier === "learning") {
-			this._lastModelRouterSkipReason = "learning tier not supported for user prompts";
-			return undefined;
-		}
-
-		const modelPattern =
-			settings[
-				decision.tier === "cheap" ? "cheapModel" : decision.tier === "medium" ? "mediumModel" : "expensiveModel"
-			];
-		const label =
-			decision.tier === "cheap" ? "cheap model" : decision.tier === "medium" ? "medium model" : "expensive model";
-
-		// AUTO / unpinned-HYBRID tier: the tier is decided above; the exact model is selected from the
-		// candidate pool, subscription-first by default, never outside the pool. A reallocation away
-		// from a disallowed session model selects from the pool whatever the tier's mode.
+		const choice = this._chooseTier(previewPin ?? this._tierPin(tier), fitness, reallocate);
+		const { auto } = choice;
+		if (disabled) return { result: { skip: "disabled" }, auto };
+		const decision = { ...classified };
 		if (reallocate)
 			decision.reasons = [...decision.reasons, "Session model is outside the owner's model policy; reallocated"];
-		if (reallocate || this.isTierAutoSelected(decision.tier)) {
-			const auto = this.selectAutoTierModel(decision.tier, fitness);
-			if (!auto.chosen) {
-				if (decision.tier === "medium") {
-					const fallback = this._resolveExpensiveFallbackRoute(
-						decision,
-						"medium_unavailable_fallback_expensive",
-						`Medium tier has no eligible candidate (${auto.reason}); falling back to expensive tier`,
-						fitness,
-					);
-					if (fallback) return fallback;
-				}
-				this._lastModelRouterSkipReason = `${decision.tier} tier auto-selection: ${auto.reason}`;
-				return undefined;
-			}
-			this._lastModelRouterSkipReason = undefined;
-			decision.model = auto.chosen.ref;
-			decision.selection = "auto";
-			decision.reasons = [...decision.reasons, `Auto-selected ${auto.chosen.ref}: ${auto.reason}`];
-			return { decision, model: auto.chosen.model };
+		if ("model" in choice) {
+			decision.model = choice.ref;
+			decision.selection = choice.selection;
+			if (auto) decision.reasons = [...decision.reasons, `Auto-selected ${choice.ref}: ${auto.reason}`];
+			return { result: { decision, model: choice.model }, auto };
 		}
 
-		if (decision.tier === "medium" && (!modelPattern || !this._isModelAvailableAndAuthed(modelPattern))) {
-			const fallback = this._resolveExpensiveFallbackRoute(
-				decision,
-				"medium_unavailable_fallback_expensive",
-				"Medium model is unavailable, falling back to expensive model",
-				fitness,
-			);
-			if (fallback) return fallback;
-			this._lastModelRouterSkipReason ??= "medium model and expensive fallback are unavailable";
-			return undefined;
+		if (tier !== "medium") return { result: { skip: choice.skip }, auto };
+		const expensive = this.resolveExpensiveModel(fitness);
+		if ("skip" in expensive) {
+			const unavailablePin = choice.failure === "unavailable" && !auto;
+			const skip = unavailablePin
+				? expensive.skip === EXPENSIVE_UNAVAILABLE
+					? "medium model and expensive fallback are unavailable"
+					: expensive.skip
+				: choice.skip;
+			return { result: { skip }, auto };
 		}
 
-		if (!modelPattern) {
-			this._lastModelRouterSkipReason = `${label} unset`;
-			return undefined;
+		let reason: string;
+		switch (choice.failure) {
+			case "unavailable":
+				reason = auto
+					? `Medium tier has no eligible candidate (${auto.reason}); falling back to expensive tier`
+					: "Medium model is unavailable, falling back to expensive model";
+				break;
+			case "exhausted":
+				reason = "Medium model exhausted: quota; falling back to expensive model";
+				break;
+			case "no_tool_path":
+				reason = `Medium model ${NO_TOOL_PATH}; falling back to expensive model`;
+				break;
+			case "unfit":
+				reason = `Medium model is unfit (${choice.fitnessFailure}); falling back to expensive model`;
 		}
-
-		const resolved = resolveCliModel({ cliModel: modelPattern, modelRegistry: this.deps.getModelRegistry() });
-		if (!resolved.model) {
-			this._lastModelRouterSkipReason = `${label} unresolved: ${modelPattern}`;
-			return undefined;
-		}
-
-		const resolvedName = formatModelRouterModel(resolved.model);
-		const accessProblem = this._accessProblem(resolved.model);
-		if (accessProblem) {
-			this._lastModelRouterSkipReason =
-				accessProblem === "has no auth"
-					? `${label} missing auth: ${resolvedName}`
-					: `${label} ${resolvedName} ${accessProblem}`;
-			return undefined;
-		}
-
-		if (this.deps.isModelExhausted(resolved.model)) {
-			if (decision.tier === "medium") {
-				const fallback = this._resolveExpensiveFallbackRoute(
-					decision,
-					"medium_exhausted_fallback_expensive",
-					"Medium model exhausted: quota; falling back to expensive model",
-					fitness,
-				);
-				if (fallback) return fallback;
-			}
-			this._lastModelRouterSkipReason = `${decision.tier} model exhausted: quota`;
-			return undefined;
-		}
-
-		// For a LOCAL/MANAGED tier model, honor a
-		// persisted "no working tool-call path" probe verdict. This is an ALWAYS-ON doctrine gate,
-		// deliberately not behind the opt-in `fitnessGate` setting below (cloud fitness gating stays
-		// opt-in; this local/managed check is unconditional, matching the auto-probe that writes
-		// the verdict). "native"/"text-protocol"/unprobed all fall through unchanged: native wins
-		// when it works, the shared model-tool-protocol resolver engages the calibrated text dialect,
-		// and an unprobed model routes native-first (the evidence loop, not a speculative pre-block).
-		if (this._hasKnownNoToolPath(resolved.model)) {
-			if (decision.tier === "medium") {
-				const fallback = this._resolveExpensiveFallbackRoute(
-					decision,
-					"medium_no_tool_path_fallback_expensive",
-					"Medium model has no working tool-call path (native and text-protocol probe both failed); falling back to expensive model",
-					fitness,
-				);
-				if (fallback) return fallback;
-			}
-			this._lastModelRouterSkipReason = `${decision.tier} model has no working tool-call path (native and text-protocol probe both failed)`;
-			return undefined;
-		}
-
-		if (settings.fitnessGate) {
-			const verdict = evaluateModelFitness(routerSurfaceForTier(decision.tier), resolved.model, fitness);
-			if (!verdict.fit) {
-				if (decision.tier === "medium") {
-					const failure = formatFitnessFailure(verdict);
-					const fallback = this._resolveExpensiveFallbackRoute(
-						decision,
-						"medium_unfit_fallback_expensive",
-						`Medium model is unfit (${failure}); falling back to expensive model`,
-						fitness,
-					);
-					if (fallback) return fallback;
-				}
-				this._lastModelRouterSkipReason = `${decision.tier} model unfit: ${formatFitnessFailure(verdict)} (fitness gate)`;
-				return undefined;
-			}
-		}
-
-		this._lastModelRouterSkipReason = undefined;
-		decision.model = resolvedName;
-		decision.selection = "manual";
-		return { decision, model: resolved.model };
-	}
-
-	private _resolveModelRouterModelForIntent(intent: ModelRouterIntent): Model<Api> | undefined {
-		const tier: AutoSelectionTier = intent === "research" ? "cheap" : "expensive";
-		if (this.isTierAutoSelected(tier)) return this.selectAutoTierModel(tier).chosen?.model;
-		const settings = this.deps.getSettingsManager().getModelRouterSettings();
-		const modelPattern = intent === "research" ? settings.cheapModel : settings.expensiveModel;
-		if (!modelPattern) return undefined;
-		const resolved = resolveCliModel({ cliModel: modelPattern, modelRegistry: this.deps.getModelRegistry() });
-		if (!resolved.model) return undefined;
-		if (!this._hasAccess(resolved.model)) return undefined;
-		return this.deps.isModelExhausted(resolved.model) ? undefined : resolved.model;
+		decision.fallbackFrom = "medium";
+		decision.tier = "expensive";
+		decision.reasonCode = `medium_${choice.failure}_fallback_expensive`;
+		decision.reasons = [...decision.reasons, reason];
+		if (expensive.autoReason)
+			decision.reasons = [...decision.reasons, `Auto-selected ${expensive.ref}: ${expensive.autoReason}`];
+		decision.model = expensive.ref;
+		decision.selection = expensive.selection;
+		harnessLog.info("router", "a medium route fell back to the expensive tier", () => ({
+			reasonCode: decision.reasonCode,
+			model: expensive.ref,
+		}));
+		return { result: { decision, model: expensive.model }, auto };
 	}
 
 	/**
@@ -805,16 +644,17 @@ export class ModelRouterController {
 			facts.admits?.(candidate) !== false;
 		for (const tier of ["expensive", "medium", "cheap"] as const) {
 			// Same order as a routed turn: the owner's pin in any selection mode, then the tier's automatic pick.
-			const pinned = this._usablePin(tier, facts).model;
+			const pin = this._tierPin(tier);
+			const pinned = this._usablePin(pin, facts).model;
 			if (usable(pinned)) return this._quotaFallbackChosen(failed, pinned, tier, "pin");
-			if (!this.isTierAutoSelected(tier)) continue;
+			if (!pin.automatic) continue;
 			const auto = this.selectAutoTierModel(tier, fitness).candidates.find(
 				(entry) => entry.admitted && fitsTurnFacts(entry.model, facts) && usable(entry.model),
 			)?.model;
 			if (auto) return this._quotaFallbackChosen(failed, auto, tier, "pool");
 		}
 		harnessLog.warn("router", "no usable model can take over from an exhausted model", () => ({
-			failed: formatModelRouterModel(failed),
+			failed: formatModelRef(failed),
 		}));
 		return undefined;
 	}
@@ -826,30 +666,12 @@ export class ModelRouterController {
 		why: "pin" | "pool",
 	): Model<Api> {
 		harnessLog.info("router", "a quota fallback model was chosen", () => ({
-			failed: formatModelRouterModel(failed),
-			model: formatModelRouterModel(model),
+			failed: formatModelRef(failed),
+			model: formatModelRef(model),
 			tier,
 			why,
 		}));
 		return model;
-	}
-
-	resolveConfiguredTierModel(tier: "cheap" | "medium" | "expensive"): Model<Api> | undefined {
-		if (this.isTierAutoSelected(tier)) return this.selectAutoTierModel(tier).chosen?.model;
-		const settings = this.deps.getSettingsManager().getModelRouterSettings();
-		const pattern =
-			tier === "cheap" ? settings.cheapModel : tier === "medium" ? settings.mediumModel : settings.expensiveModel;
-		if (!pattern) return undefined;
-		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: this.deps.getModelRegistry() });
-		if (!resolved.model) return undefined;
-		if (!this._hasAccess(resolved.model)) return undefined;
-		if (this.deps.isModelExhausted(resolved.model)) return undefined;
-		// (Same doctrine as _resolveModelRouterTurnRoute above): never resolve a local/managed
-		// model the probe has already graded as having no working tool-call path.
-		if (this._hasKnownNoToolPath(resolved.model)) {
-			return undefined;
-		}
-		return resolved.model;
 	}
 
 	/**
@@ -898,75 +720,32 @@ export class ModelRouterController {
 				hmoeTeamStrategy: settings.hmoeTeamStrategy,
 				hmoeIndependence: settings.hmoeIndependence,
 			});
-			const selection = await selector.select(request, {
+			const selection = await selector.plan(request, {
 				signal,
 				requestText: prompt,
 				fitness,
 				...(category ? { category } : {}),
 			});
 			this._lastExpertSelectionFailure = undefined;
-			try {
-				const chosen = selection.primary;
-				const model = this.deps.getModelRegistry().find(chosen.provider, chosen.model_id);
-				if (
-					model &&
-					isModelInRouterPool(this.deps.getCandidatePool(), model) &&
-					this._hasAccess(model) &&
-					!this._hasKnownNoToolPath(model) &&
-					!this.deps.isModelExhausted(model)
-				) {
-					return {
-						model,
-						thinkingLevel: chosen.thinking_level,
-						...(selection.decidedBy ? { decidedBy: selection.decidedBy } : {}),
-					};
-				}
-			} finally {
-				// A foreground turn consumes a ranking, not a worker slot. The capacity lease exists
-				// for work that runs on the expert; here the binding is read and done, so it is
-				// released immediately. Holding it would exhaust the per-expert slots after a
-				// handful of routed turns or previews and silently end H-MoE refinement.
-				selector.release(selection);
+			const chosen = selection.primary;
+			const model = this.deps.getModelRegistry().find(chosen.provider, chosen.model_id);
+			if (model && isModelInRouterPool(this.deps.getCandidatePool(), model) && !this._modelProblem(model)) {
+				return {
+					model,
+					thinkingLevel: chosen.thinking_level,
+					...(selection.decidedBy ? { decidedBy: selection.decidedBy } : {}),
+				};
 			}
 		} catch (error) {
-			// The route still falls back to the baseline model, but a real failure must be visible
-			// rather than swallowed: an exhausted capacity pool and an unreachable selector look
-			// identical from the outside otherwise.
+			// Keep selection failures visible when falling back to the baseline model.
 			this._lastExpertSelectionFailure = boundedExpertFailureReason(error);
 		}
 		return undefined;
 	}
 
-	/**
-	 * The session model answers ordinary owner messages. Only the durable talker selection distinguishes
-	 * `talker` from `direct`; task tier classification belongs to the preview and executor paths.
-	 */
-	async routeOwnerMessage(
-		_typedWords: string,
-		input: {
-			talkerChosen: boolean;
-			hasImages?: boolean;
-			contextTokens?: number;
-			sideTripApproves(model: Model<Api>): boolean;
-		},
-	): Promise<OwnerMessageRoute> {
-		return { kind: input.talkerChosen ? "talker" : "direct" };
-	}
-
-	/**
-	 * Record the opening's judged route as the session's route decision: the conversation's talker was
-	 * chosen by it (it runs as the session model, not as a routed turn), so the decision record and its
-	 * telemetry are written here once, as a routed turn writes them.
-	 */
-	recordOpeningRoute(decision: RouteDecision, model: Model<Api>): void {
-		const completed: ModelRouterDecisionStatus = {
-			route: decision,
-			routedModel: formatModelRouterModel(model),
-			outcome: "routed",
-			intent: decision.tier === "cheap" ? "research" : "modify",
-		};
-		this._lastModelRouterDecision = completed;
-		persistModelRouterDecision(this.deps.getSessionManager(), completed);
+	private _publishDecision(completed: ModelRouterDecisionStatus): void {
+		const decision = completed.route;
+		runOrQueueCustomEntry(this.deps.getSessionManager(), MODEL_ROUTER_DECISION_CUSTOM_TYPE, completed);
 		this.deps.emitAutonomyTelemetry({
 			type: AUTONOMY_TELEMETRY_EVENT_TYPES.routeDecision,
 			timestamp: new Date().toISOString(),
@@ -1008,17 +787,15 @@ export class ModelRouterController {
 		return index;
 	}
 
-	async resolveTurnRouteJudged(
+	private async _judgeRoute(
 		prompt: string,
+		baseline: RouteResolution,
+		fitness: FitnessReportLookup,
 		options?: { skipJudge?: boolean; hasImages?: boolean; contextTokens?: number },
-		fitness = this._createFitnessLookup(),
-	): Promise<{ decision: RouteDecision; model: Model<Api> } | undefined> {
-		const baseline = this._resolveModelRouterTurnRoute(prompt, fitness);
-		if (!baseline) return undefined;
+	): Promise<RouteResolution> {
+		if ("skip" in baseline) return baseline;
 		const baselineTier = baseline.decision.tier;
-		// Internally generated turns (goal continuation, lane follow-ups) keep the deterministic route: a
-		// 20-turn loop must not buy 20 allocation judgments. Deterministic executor routes are decided.
-		if (baselineTier !== "cheap" && baselineTier !== "medium" && baselineTier !== "expensive") return baseline;
+		if (baselineTier === "learning") return baseline;
 		const signal = this.deps.getReflectionSignal();
 		const facts = { hasImages: options?.hasImages === true, contextTokens: options?.contextTokens ?? 0 };
 
@@ -1044,7 +821,7 @@ export class ModelRouterController {
 				decision: {
 					...baseline.decision,
 					tier,
-					model: formatModelRouterModel(model),
+					model: formatModelRef(model),
 					selection,
 					...(category
 						? {
@@ -1061,7 +838,7 @@ export class ModelRouterController {
 				baselineTier,
 				why,
 				selection,
-				model: formatModelRouterModel(model),
+				model: formatModelRef(model),
 				reasonCode: baseline.decision.reasonCode,
 				judged: category?.category,
 				subscription: this.deps.isUsingSubscription(model),
@@ -1071,21 +848,22 @@ export class ModelRouterController {
 
 		// The owner's pin for that tier runs it, in any selection mode, when it can: authenticated,
 		// allowed by the owner's model policy, not exhausted, and able to take this turn's facts.
-		const pinned = this._usablePin(tier, facts);
+		const pin = this._tierPin(tier);
+		const pinned = this._usablePin(pin, facts);
 		if (pinned.model) {
 			this._noticeSupersededPin(tier, pinned.model, signal);
 			return route(pinned.model, category ? "system_one" : "manual", `owner pin for ${tier}`, "pin");
 		}
 		const pinNote = pinned.reason ? [`${tier} pin not used: ${pinned.reason}`] : [];
 
-		if (this.deps.expertSelector && this.isTierAutoSelected(tier)) {
+		if (this.deps.expertSelector && pin.automatic) {
 			const expert = await this.resolveExpertTurnModel(tier, prompt, signal, facts, category, fitness);
 			if (expert) {
 				const bySystemOne = expert.decidedBy?.kind === "system_one";
 				const picked = route(
 					expert.model,
 					bySystemOne ? "system_one" : "hmoe",
-					`${bySystemOne ? "System One" : "H-MoE ranking"} selected ${formatModelRouterModel(expert.model)}${
+					`${bySystemOne ? "System One" : "H-MoE ranking"} selected ${formatModelRef(expert.model)}${
 						expert.decidedBy ? ` (${expert.decidedBy.reasons.join("; ")})` : ""
 					}`,
 					bySystemOne ? "judge" : "pool",
@@ -1099,7 +877,7 @@ export class ModelRouterController {
 		// when the tier changed or when it cannot take this turn (a text-only model for an image).
 		const baselineFits =
 			fitsTurnFacts(baseline.model, facts) && isModelInRouterPool(this.deps.getCandidatePool(), baseline.model);
-		if ((tier !== baselineTier || !baselineFits) && (this.isTierAutoSelected(tier) || !baselineFits)) {
+		if (!baselineFits || (tier !== baselineTier && this._tierPin(tier).automatic)) {
 			const auto = this.selectAutoTierModel(tier, fitness).candidates.find(
 				(candidate) => candidate.admitted && fitsTurnFacts(candidate.model, facts),
 			);
@@ -1110,7 +888,7 @@ export class ModelRouterController {
 			}
 		}
 		if (!baselineFits) {
-			this._lastModelRouterSkipReason =
+			const skip =
 				facts.hasImages && !baseline.model.input.includes("image")
 					? `${tier} tier has no candidate that can read images`
 					: `${tier} tier has no candidate with a context window large enough for this turn`;
@@ -1119,7 +897,7 @@ export class ModelRouterController {
 				hasImages: facts.hasImages,
 				contextTokens: facts.contextTokens,
 			}));
-			return undefined;
+			return { skip };
 		}
 		baseline.decision.reasons = [...baseline.decision.reasons, ...judgedReasons, ...pinNote];
 		harnessLog.debug("router", "a turn's route was decided", () => ({
@@ -1142,12 +920,12 @@ export class ModelRouterController {
 	 * same from here, and re-asking on every routed turn would spend System One on a settled question.
 	 */
 	private _noticeSupersededPin(tier: AutoSelectionTier, pin: Model<Api>, signal: AbortSignal): void {
-		const ref = formatModelRouterModel(pin);
+		const ref = formatModelRef(pin);
 		const judge = this.deps.getRouteJudge?.();
 		if (!judge || this._pinVersionChecked.has(ref)) return;
 		this._pinVersionChecked.add(ref);
 		const models = this.deps.getCandidatePool().models.map((model) => ({
-			id: formatModelRouterModel(model),
+			id: formatModelRef(model),
 			description: model.name,
 		}));
 		void classifySupersededModels(judge, models, signal).then((superseded) => {
@@ -1166,22 +944,16 @@ export class ModelRouterController {
 	 * policy, favorite candidate pool, quota, no working tool path, a text-only model for an image, a window too small.
 	 */
 	private _usablePin(
-		tier: AutoSelectionTier,
+		pin: TierPin,
 		facts: { hasImages: boolean; contextTokens: number },
 	): { model?: Model<Api>; reason?: string } {
-		const pattern = this._tierPattern(tier);
+		const { pattern, model: resolved } = pin;
 		if (!pattern) return {};
-		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: this.deps.getModelRegistry() }).model;
 		if (!resolved) return { reason: `${pattern} does not resolve` };
-		const ref = formatModelRouterModel(resolved);
-		if (!isModelInRouterPool(this.deps.getCandidatePool(), resolved))
-			return { reason: `${ref} is outside the favorite candidate pool` };
-		const accessProblem = this._accessProblem(resolved);
-		if (accessProblem) return { reason: `${ref} ${accessProblem}` };
-		if (this.deps.isModelAllowed?.(resolved) === false)
-			return { reason: `${ref} is outside the owner's model policy` };
-		if (this.deps.isModelExhausted(resolved)) return { reason: `${ref} quota exhausted` };
-		if (this._hasKnownNoToolPath(resolved)) return { reason: `${ref} has no working tool-call path` };
+		const ref = formatModelRef(resolved);
+		if (pin.outsidePool) return { reason: `${ref} is outside the favorite candidate pool` };
+		const problem = this._modelProblem(resolved, pin.disallowed);
+		if (problem) return { reason: `${ref} ${problem.reason}` };
 		if (!fitsTurnFacts(resolved, facts))
 			return {
 				reason:
@@ -1199,62 +971,30 @@ export class ModelRouterController {
 	previewRoute(prompt: string): RoutePreview {
 		const settings = this.deps.getSettingsManager().getModelRouterSettings();
 		const pool = this.deps.getCandidatePool();
-		const registry = this.deps.getModelRegistry();
 		const classified = classifyModelRouterRoute(prompt);
 		const tier = classified.tier;
-		const routable = tier === "cheap" || tier === "medium" || tier === "expensive";
 		const fitness = this._createFitnessLookup();
-		const auto = routable && this.isTierAutoSelected(tier) ? this.selectAutoTierModel(tier, fitness) : undefined;
-		const manualPin = routable && !auto ? this._tierPattern(tier) : undefined;
-		const manualPinModel = manualPin
-			? resolveCliModel({ cliModel: manualPin, modelRegistry: registry }).model
-			: undefined;
-		const manualPinOutsidePool = Boolean(manualPinModel && !isModelInRouterPool(pool, manualPinModel));
+		const pin = tier === "learning" ? undefined : this._tierPin(tier);
+		const { result, auto } = this._baselineRoute(classified, fitness, pin);
+		const manualPin = auto ? undefined : pin?.pattern;
 		const subscriptionCandidates = pool.models.filter(
 			(model) => this._hasAccess(model) && this.deps.isUsingSubscription(model),
 		).length;
 
-		const previousSkip = this._lastModelRouterSkipReason;
-		const previousIntent = this._lastModelRouterIntent;
-		let resolved: { decision: RouteDecision; model: Model<Api> } | undefined;
-		let skipReason: string | undefined;
-		try {
-			resolved = this._resolveModelRouterTurnRoute(prompt, fitness);
-			skipReason = resolved ? undefined : this._lastModelRouterSkipReason;
-		} finally {
-			this._lastModelRouterSkipReason = previousSkip;
-			this._lastModelRouterIntent = previousIntent;
-		}
-
-		const chosenFitness = resolved
-			? evaluateModelFitness(
-					routerSurfaceForTier(
-						resolved.decision.tier === "cheap" || resolved.decision.tier === "medium"
-							? resolved.decision.tier
-							: "expensive",
-					),
-					resolved.model,
-					fitness,
-				)
-			: undefined;
 		return {
 			ownerChatModel: this.getForegroundRouteSnapshot().rootModel,
-			intent: tier === "cheap" ? "research" : "modify",
+			intent: intentForTier(tier),
 			baselineTier: tier,
 			risk: classified.risk,
 			reasonCode: classified.reasonCode,
 			selectionMode: settings.selectionMode ?? "manual",
 			poolPreference: settings.poolPreference ?? "subscription-first",
 			...(manualPin ? { manualPin } : {}),
-			...(manualPinOutsidePool ? { manualPinOutsidePool } : {}),
+			...(pin?.outsidePool ? { manualPinOutsidePool: true } : {}),
 			pool: { customized: pool.customized, count: pool.models.length, source: pool.source },
 			subscriptionCandidates,
-			eligibleCandidates: auto ? auto.eligible : manualPin && resolved ? 1 : 0,
-			...(resolved
-				? { chosenModel: formatModelRouterModel(resolved.model), selection: resolved.decision.selection }
-				: {}),
-			...(chosenFitness ? { fitness: formatFitnessVerdict(chosenFitness) } : {}),
-			...(skipReason ? { skipReason } : {}),
+			eligibleCandidates: auto ? auto.eligible : manualPin && "model" in result ? 1 : 0,
+			...this._previewChoice(result, fitness),
 			candidates: auto
 				? auto.candidates.slice(0, ROUTE_PREVIEW_MAX_CANDIDATES).map(formatAutoSelectionCandidate)
 				: [],
@@ -1268,53 +1008,30 @@ export class ModelRouterController {
 	async previewRouteLive(prompt: string): Promise<LiveRoutePreview> {
 		const fitness = this._createFitnessLookup();
 		const settings = this.deps.getSettingsManager().getModelRouterSettings();
-		const previousSkip = this._lastModelRouterSkipReason;
-		const previousIntent = this._lastModelRouterIntent;
-		let resolved: { decision: RouteDecision; model: Model<Api> } | undefined;
-		let skipReason: string | undefined;
-		try {
-			resolved = await this.resolveTurnRouteJudged(prompt, undefined, fitness);
-			skipReason = resolved ? undefined : this._lastModelRouterSkipReason;
-		} finally {
-			this._lastModelRouterSkipReason = previousSkip;
-			this._lastModelRouterIntent = previousIntent;
-		}
-		const ownerChatModel = this.getForegroundRouteSnapshot().rootModel;
-		if (!resolved) {
-			const classified = classifyModelRouterRoute(prompt);
-			return {
-				ownerChatModel,
-				tier: classified.tier,
-				risk: classified.risk,
-				reasonCode: classified.reasonCode,
-				poolPreference: settings.poolPreference ?? "subscription-first",
-				reasons: classified.reasons,
-				...(skipReason ? { skipReason } : {}),
-			};
-		}
-		const surfaceTier =
-			resolved.decision.tier === "cheap" || resolved.decision.tier === "medium"
-				? resolved.decision.tier
-				: "expensive";
+		const classified = classifyModelRouterRoute(prompt);
+		const { result } = this._baselineRoute(classified, fitness);
+		const choice = await this._judgeRoute(prompt, result, fitness);
+		const decision = "decision" in choice ? choice.decision : classified;
 		return {
-			ownerChatModel,
-			tier: resolved.decision.tier,
-			risk: resolved.decision.risk,
-			reasonCode: resolved.decision.reasonCode,
-			chosenModel: formatModelRouterModel(resolved.model),
-			selection: resolved.decision.selection,
+			ownerChatModel: this.getForegroundRouteSnapshot().rootModel,
+			tier: decision.tier,
+			risk: decision.risk,
+			reasonCode: decision.reasonCode,
 			poolPreference: settings.poolPreference ?? "subscription-first",
-			fitness: formatFitnessVerdict(
-				evaluateModelFitness(routerSurfaceForTier(surfaceTier), resolved.model, fitness),
-			),
-			reasons: resolved.decision.reasons,
+			reasons: decision.reasons,
+			...this._previewChoice(choice, fitness),
 		};
 	}
 
-	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: test seam
-	private _resolveModelRouterTurnModel(prompt: string): Model<Api> | undefined {
-		const resolved = this._resolveModelRouterTurnRoute(prompt);
-		return resolved?.model;
+	private _previewChoice(result: RouteResolution, fitness: FitnessReportLookup) {
+		if ("skip" in result) return { skipReason: result.skip };
+		const { decision, model } = result;
+		const tier = decision.tier === "learning" ? "expensive" : decision.tier;
+		return {
+			chosenModel: formatModelRef(model),
+			selection: decision.selection,
+			fitness: formatFitnessVerdict(evaluateModelFitness(routerSurfaceForTier(tier), model, fitness)),
+		};
 	}
 
 	getStatus(formatLabel?: (label: string) => string): string {
@@ -1330,14 +1047,11 @@ export class ModelRouterController {
 				lastDecision,
 				formatLabel,
 				historicalDecisions,
-				this._lastModelRouterSkipReason,
-				this._lastModelRouterIntent ?? lastDecision?.intent,
+				undefined,
+				lastDecision?.intent,
 				settings.fitnessGate
 					? collectRouterTierFitnessStatuses(settings, this._createFitnessLookup(), (pattern) => {
-							const { model } = resolveCliModel({
-								cliModel: pattern,
-								modelRegistry: this.deps.getModelRegistry(),
-							});
+							const model = this._resolvePattern(pattern);
 							return model && this._hasAccess(model) ? model : undefined;
 						})
 					: undefined,
@@ -1417,8 +1131,8 @@ export class ModelRouterController {
 				: "a refused routed model has no usable replacement",
 			() => ({
 				tier,
-				refused: formatModelRouterModel(refused),
-				replacement: replacement ? formatModelRouterModel(replacement) : undefined,
+				refused: formatModelRef(refused),
+				replacement: replacement ? formatModelRef(replacement) : undefined,
 			}),
 		);
 		if (!replacement) return undefined;
@@ -1429,7 +1143,7 @@ export class ModelRouterController {
 		if (this._lastModelRouterDecision) {
 			this._lastModelRouterDecision = {
 				...this._lastModelRouterDecision,
-				routedModel: formatModelRouterModel(replacement),
+				routedModel: formatModelRef(replacement),
 			};
 		}
 		return replacement;
@@ -1451,14 +1165,12 @@ export class ModelRouterController {
 			return;
 		}
 		if (!isModelInRouterPool(this.deps.getCandidatePool(), routedModel)) {
-			throw new Error(
-				`Routed model ${formatModelRouterModel(routedModel)} is outside the current favorite candidate pool.`,
-			);
+			throw new Error(`Routed model ${formatModelRef(routedModel)} is outside the current favorite candidate pool.`);
 		}
 		// A swap to a metered model is admitted first (`admitMoves`); one a hold refuses runs on the session model.
 		if (this._admitsMove?.(routedModel) === false) {
 			harnessLog.warn("router", "a routed turn stays on the session model: its metered move is held", () => ({
-				model: formatModelRouterModel(routedModel),
+				model: formatModelRef(routedModel),
 			}));
 			return this.runRoutedTurn(
 				messages,
@@ -1477,7 +1189,7 @@ export class ModelRouterController {
 			reasonCode: routeDecision?.reasonCode,
 			selection: routeDecision?.selection,
 			fallbackFrom: routeDecision?.fallbackFrom,
-			model: formatModelRouterModel(routedModel),
+			model: formatModelRef(routedModel),
 			subscription: this.deps.isUsingSubscription(routedModel),
 		}));
 
@@ -1491,8 +1203,6 @@ export class ModelRouterController {
 		let swappedTools: typeof previousTurnTools | undefined;
 		let swappedSystemPrompt: typeof previousSystemPrompt | undefined;
 		let routedOmissionsNoted = false;
-		const previousActiveModelRouterIntent = this._activeModelRouterIntent;
-		const previousActiveModelRouterRoute = this._activeModelRouterRoute;
 		const previousModelRouterSessionBuffer = this._modelRouterSessionBuffer;
 		const previousModelRouterEscalationRequested = this._modelRouterEscalationRequested;
 		const previousModelRouterEscalationAuthorized = this._modelRouterEscalationAuthorized;
@@ -1507,14 +1217,7 @@ export class ModelRouterController {
 		let retryModel: Model<Api> | undefined;
 		let escalationAuthorized = isAuthorized;
 		let retryFromCanonicalHistory = false;
-		let completedDecision: ModelRouterDecisionStatus | undefined = routeDecision
-			? {
-					route: routeDecision,
-					routedModel: formatModelRouterModel(routedModel),
-					outcome: "routed",
-					intent: routeDecision.tier === "cheap" ? "research" : "modify",
-				}
-			: undefined;
+		let completedDecision = routeDecision ? routedDecision(routeDecision, routedModel) : undefined;
 		let failure: { error: unknown } | undefined;
 		// All swap state lives inside this try so finally restores cleanly on setup throws.
 		try {
@@ -1527,13 +1230,7 @@ export class ModelRouterController {
 					exchangeOpening,
 				};
 				this._lastModelRouterDecision = completedDecision;
-			}
-			this._activeModelRouterIntent = routeDecision
-				? routeDecision.tier === "cheap"
-					? "research"
-					: "modify"
-				: undefined;
-			this._activeModelRouterRoute = routeDecision;
+			} else this._activeRoutedTurn = undefined;
 			if (bufferRoutedTurn) {
 				this._modelRouterSessionBuffer = createModelRouterSessionBuffer();
 				this._modelRouterEscalationRequested = false;
@@ -1569,10 +1266,7 @@ export class ModelRouterController {
 				// cheap/local routed model inherits the session model's full tool surface — schemas it
 				// pays for on every request and may not be able to drive at all.
 				if (modelChanged) {
-					const routedProfile = deriveModelCapabilityProfile({
-						contextWindow: routedModel.contextWindow,
-						mode: this.deps.getSettingsManager().getModelCapabilitySettings().mode,
-					});
+					const routedProfile = configuredModelCapabilityProfile(routedModel, this.deps.getSettingsManager());
 					const capability = partitionToolNamesForCapability(
 						previousTurnTools.map((tool) => tool.name),
 						routedProfile,
@@ -1623,29 +1317,27 @@ export class ModelRouterController {
 				// A side trip that reaches for a mutating tool reruns on the talker it stepped away from, whose
 				// cache holds the conversation; any other cheap turn escalates to the modify tier.
 				const sideTrip = routeDecision?.reasonCode === SIDE_TRIP_REASON_CODE;
-				const modifyModel = sideTrip ? undefined : this._resolveModelRouterModelForIntent("modify");
+				const modifyModel = sideTrip ? undefined : this.resolveConfiguredTierModel("expensive");
 				retryModel = sideTrip ? previousModel : (modifyModel ?? previousModel);
 				if (!sideTrip && !modifyModel) {
 					harnessLog.warn(
 						"router",
 						"no modify-tier model is usable; the escalation retries on the session model",
 						() => ({
-							from: formatModelRouterModel(routedModel),
+							from: formatModelRef(routedModel),
 						}),
 					);
 				}
 				completedDecision = {
-					route: routeDecision!,
-					routedModel: formatModelRouterModel(routedModel),
+					...completedDecision!,
 					outcome: "escalated",
-					retryModel: formatModelRouterModel(retryModel),
-					intent: routeDecision!.tier === "cheap" ? "research" : "modify",
+					retryModel: formatModelRef(retryModel),
 				};
 				this._lastModelRouterDecision = completedDecision;
 				const escalatedTo = retryModel;
 				harnessLog.info("router", "a cheap routed turn escalated to the modify tier", () => ({
-					from: formatModelRouterModel(routedModel),
-					to: formatModelRouterModel(escalatedTo),
+					from: formatModelRef(routedModel),
+					to: formatModelRef(escalatedTo),
 				}));
 			} else if (bufferRoutedTurn && this._modelRouterSessionBuffer) {
 				await flushModelRouterSessionBufferAwaitable(this._modelRouterSessionBuffer, this.deps);
@@ -1674,8 +1366,7 @@ export class ModelRouterController {
 		} finally {
 			if (routedOmissionsNoted) this.deps.noteRoutedToolOmissions([]);
 			// Restore pre-route model/tools/prompt only if unchanged by mid-turn overrides.
-			const installedModel =
-				routeDecision && this._activeRoutedTurn ? this._activeRoutedTurn.routedModel : routedModel;
+			const installedModel = this._activeRoutedTurn?.routedModel ?? routedModel;
 			if (modelsAreEqual(agent.state.model, installedModel)) {
 				agent.state.model = previousModel;
 				agent.state.thinkingLevel = previousThinkingLevel;
@@ -1696,8 +1387,6 @@ export class ModelRouterController {
 					};
 				}
 			}
-			this._activeModelRouterIntent = previousActiveModelRouterIntent;
-			this._activeModelRouterRoute = previousActiveModelRouterRoute;
 			this._modelRouterSessionBuffer = previousModelRouterSessionBuffer;
 			this._modelRouterEscalationRequested = previousModelRouterEscalationRequested;
 			this._modelRouterEscalationAuthorized = previousModelRouterEscalationAuthorized;
@@ -1717,7 +1406,7 @@ export class ModelRouterController {
 					reasonCode: "cheap_mutating_tool_escalation",
 					reasons: ["Cheap research turn attempted a mutating tool and escalated"],
 					fallbackFrom: "cheap",
-					model: formatModelRouterModel(retryModel),
+					model: formatModelRef(retryModel),
 				};
 				await this.runRoutedTurn(
 					messages,
@@ -1743,20 +1432,7 @@ export class ModelRouterController {
 
 		if (persistDecision && completedDecision) {
 			try {
-				persistModelRouterDecision(this.deps.getSessionManager(), completedDecision);
-				// One route event per user-facing routed turn (the escalation retry runs with
-				// persistDecision=false, so it does not double-emit). Codes/numbers only — no prompt text.
-				this.deps.emitAutonomyTelemetry({
-					type: AUTONOMY_TELEMETRY_EVENT_TYPES.routeDecision,
-					timestamp: new Date().toISOString(),
-					payload: {
-						tier: completedDecision.route.tier,
-						risk: completedDecision.route.risk,
-						reasonCode: completedDecision.route.reasonCode,
-						confidence: completedDecision.route.confidence,
-						outcome: completedDecision.outcome,
-					},
-				});
+				this._publishDecision(completedDecision);
 			} catch (error) {
 				if (!failure) throw error;
 				throw new AggregateError([failure.error, error], "Routed turn and decision publication failed.");

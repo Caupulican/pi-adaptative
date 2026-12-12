@@ -2,11 +2,7 @@ import { getUnprovenGoalRequirementIds } from "./goal-acceptance.ts";
 import { currentGoalExecutorRefusal, executorAdmissionExhausted } from "./goal-executor-refusal.ts";
 import { isSystemBlockedGoal } from "./goal-lifecycle.ts";
 import type { GoalState, Requirement } from "./goal-state.ts";
-import {
-	currentExecutorRefusal,
-	matchesRequirementBinding,
-	projectRequirementWaits,
-} from "./requirement-dependencies.ts";
+import { boundRequirement, projectRunnableRequirements } from "./requirement-dependencies.ts";
 import { currentGoalRequirements } from "./requirement-proof.ts";
 
 /** Repeated failure under one premise is evidence about the premise: both stall steers carry this request. */
@@ -92,15 +88,9 @@ export interface GoalBoundWatch {
 export function boundWatchesOf(
 	state: GoalState,
 	watches: readonly GoalBoundWatch[] | undefined,
+	current = currentGoalRequirements(state),
 ): { live: GoalBoundWatch[]; ended: GoalBoundWatch[] } {
-	const open = new Set(
-		currentGoalRequirements(state)
-			.filter((r) => r.status === "open")
-			.map((r) => r.id),
-	);
-	const bound = (watches ?? []).filter(
-		(watch) => open.has(watch.requirementId) && matchesRequirementBinding(state, { goalId: state.goalId, ...watch }),
-	);
+	const bound = watches?.filter((watch) => boundRequirement(state, { goalId: state.goalId, ...watch }, current)) ?? [];
 	return {
 		live: bound.filter((watch) => watch.status === "live"),
 		ended: bound.filter((watch) => watch.status !== "live"),
@@ -177,6 +167,7 @@ export interface GoalContinuationDecision {
 	openRequirementIds: readonly string[];
 	blockedRequirementIds: readonly string[];
 	satisfiedRequirementIds: readonly string[];
+	runnableRequirementIds?: readonly string[];
 }
 
 type GoalContinuationBaseDecision = Pick<
@@ -187,6 +178,7 @@ type GoalContinuationBaseDecision = Pick<
 	| "openRequirementIds"
 	| "blockedRequirementIds"
 	| "satisfiedRequirementIds"
+	| "runnableRequirementIds"
 >;
 
 function boundWorkerContinuation(args: {
@@ -343,8 +335,7 @@ export function evaluateGoalContinuation(args: {
 	 * after its watch ended is work to act on.
 	 */
 	boundWatches?: readonly GoalBoundWatch[];
-	waitingRequirementIds?: ReadonlySet<string>;
-	waitingExecutorRequirementIds?: ReadonlySet<string>;
+	isCovered?: (requirementId: string) => boolean;
 	/** Whether a watch the session armed for itself still waits. */
 	sessionWatchLive?: boolean;
 	/** Open requirements System One judged, at p >= 0.90, to wait on state outside the session (`goal-outside-wait.ts`). */
@@ -372,7 +363,16 @@ export function evaluateGoalContinuation(args: {
 		else if (req.status === "satisfied") satisfiedRequirementIds.push(req.id);
 	}
 
+	const admissionTime = args.now === undefined ? Date.now() : Date.parse(args.now);
+	const watched = boundWatchesOf(state, args.boundWatches, state.requirements);
+	const { runnable, waitingOnWatch, waitingOnExecutor, refusalWaits } = projectRunnableRequirements(
+		state.requirements,
+		new Set(watched.live.map((item) => item.requirementId)),
+		args.isCovered ?? (() => false),
+		admissionTime,
+	);
 	const baseDecision = {
+		runnableRequirementIds: runnable,
 		goalId: state.goalId,
 		stallTurns: state.stallTurns,
 		maxStallTurns: args.settings.maxStallTurns,
@@ -440,7 +440,7 @@ export function evaluateGoalContinuation(args: {
 				message: `A system interruption occurred, but background tool_task(s) ${[...args.inFlightToolTaskIds].join(", ")} are still running; waiting before continuing.`,
 			};
 		}
-		const blockedWatches = boundWatchesOf(state, args.boundWatches).live;
+		const blockedWatches = watched.live;
 		if (blockedWatches.length > 0) {
 			return watchWait(
 				blockedWatches,
@@ -486,7 +486,8 @@ export function evaluateGoalContinuation(args: {
 			message: "The goal has been cancelled.",
 		};
 	}
-	const objectiveRefusal = currentGoalExecutorRefusal(state, Date.parse(args.now ?? new Date().toISOString()));
+
+	const objectiveRefusal = currentGoalExecutorRefusal(state, admissionTime);
 	if (objectiveRefusal)
 		return {
 			...baseDecision,
@@ -674,27 +675,17 @@ export function evaluateGoalContinuation(args: {
 		};
 	}
 
-	const refusalWaits = state.requirements.filter(
-		(requirement) =>
-			requirement.status !== "satisfied" &&
-			currentExecutorRefusal(requirement, Date.parse(args.now ?? new Date().toISOString())),
-	);
-	const watchedForRefusals = boundWatchesOf(state, args.boundWatches);
-	const heldIds = new Set([
-		...(args.waitingExecutorRequirementIds ??
-			projectRequirementWaits(state.requirements, new Set(refusalWaits.map((item) => item.id)))),
-		...(args.waitingRequirementIds ?? watchedForRefusals.live.map((item) => item.requirementId)),
-	]);
+	const heldIds = new Set([...waitingOnExecutor, ...waitingOnWatch]);
 	if (
 		refusalWaits.length > 0 &&
 		openRequirementIds.every((id) => heldIds.has(id)) &&
 		blockedRequirementIds.every((id) => heldIds.has(id))
 	) {
 		const retryAt = refusalWaits
-			.filter((item) => item.executorRefusal!.attempts < 3)
+			.filter((item) => !exhaustedIds.has(item.id))
 			.map((item) => item.executorRefusal!.retryAt)
 			.sort()[0];
-		if (!retryAt && watchedForRefusals.live.length === 0)
+		if (!retryAt && watched.live.length === 0)
 			return {
 				...baseDecision,
 				action: "ask-user",
@@ -713,8 +704,6 @@ export function evaluateGoalContinuation(args: {
 	}
 
 	// Every open requirement waits on outside work a live watch follows: a pass now has nothing to advance.
-	const watched = boundWatchesOf(state, args.boundWatches);
-	const waitingOnWatch = args.waitingRequirementIds ?? new Set(watched.live.map((watch) => watch.requirementId));
 	if (waitingOnWatch.size > 0 && openRequirementIds.every((id) => waitingOnWatch.has(id))) {
 		return watchWait(
 			watched.live,

@@ -1,12 +1,12 @@
 import { type Component, getKeybindings, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-import type {
-	AccountOverview,
-	AccountUsageSnapshot,
-	UsageOverview,
+import {
+	type AccountOverview,
+	latestUsageSnapshot,
+	type UsageOverview,
 } from "../../../core/provider-admission/usage-overview.ts";
 import { theme } from "../../../presentation/theme-model.ts";
-import { cardPalette, scrollDelta, scrolledOffset } from "./card-frame.ts";
+import { CardFrame } from "./card-frame.ts";
 
 export const USAGE_STALE_AFTER_MS = 15 * 60_000;
 
@@ -59,47 +59,33 @@ function percentTone(percent: number): (text: string) => string {
 	return (text) => theme.fg("accent", text);
 }
 
-function filledBar(usedPercent: number, cells = 12): string {
+function filledBar(usedPercent: number): string {
+	const cells = 12;
 	const clamped = Math.max(0, Math.min(100, usedPercent));
-	const filled = Math.max(0, Math.min(cells, Math.round((clamped / 100) * cells)));
-	const free = cells - filled;
-	return "█".repeat(filled) + "░".repeat(free);
+	const filled = Math.round((clamped / 100) * cells);
+	return "█".repeat(filled) + "░".repeat(cells - filled);
 }
 
-function quotaBar(usedPercent: number, cells = 12): string {
-	return percentTone(usedPercent)(filledBar(usedPercent, cells));
+function dashboardAccount(account: AccountOverview) {
+	const snapshot = latestUsageSnapshot(account.fetch) ?? account.passive;
+	const totalInflight = account.inflight.foreground + account.inflight.worker + account.inflight.background;
+	const nearLimit = snapshot?.windows.length ? Math.max(...snapshot.windows.map((w) => w.usedPercent)) >= 80 : false;
+	let rank = 3;
+	if (account.active) rank = 1;
+	else if (account.limit !== undefined || snapshot?.limitReached !== undefined || nearLimit) rank = 2;
+	else if (account.fetch.kind === "unsupported" && !account.passive && totalInflight === 0) rank = 4;
+	return { account, snapshot, totalInflight, nearLimit, rank };
 }
 
-function accountSnapshot(account: AccountOverview): AccountUsageSnapshot | undefined {
-	switch (account.fetch.kind) {
-		case "fetched":
-			return account.fetch.snapshot;
-		case "pending":
-		case "failed":
-			return account.fetch.last ?? account.passive;
-		case "idle":
-		case "unsupported":
-			return account.passive;
-	}
-}
-
-function accountSortRank(account: AccountOverview): number {
-	if (account.active) return 1;
-	const snapshot = accountSnapshot(account);
-	const maxUsed = snapshot?.windows.length ? Math.max(...snapshot.windows.map((w) => w.usedPercent)) : 0;
-	if (account.limit !== undefined || snapshot?.limitReached !== undefined || maxUsed >= 80) return 2;
-	const inflight = account.inflight.foreground + account.inflight.worker + account.inflight.background;
-	if (account.fetch.kind === "unsupported" && !account.passive && !account.limit && inflight === 0) return 4;
-	return 3;
+function sessionRootCost(session: UsageOverview["session"]): number {
+	return session.rootCostUsd ?? Math.max(0, session.costUsd - session.subagentCostUsd - session.icmCostUsd);
 }
 
 function formatKpiRows(overview: UsageOverview, width: number): [string, string] {
 	const text = interfaceText().reports.dashboard;
 	const session = overview.session;
-	const rootCostUsd =
-		session.rootCostUsd ?? Math.max(0, session.costUsd - session.subagentCostUsd - session.icmCostUsd);
 	const breakdownParts = [
-		text.rootPart(dollars(rootCostUsd)),
+		text.rootPart(dollars(sessionRootCost(session))),
 		text.subPart(dollars(session.subagentCostUsd)),
 		...(session.icmCostUsd > 0 ? [text.icmPart(dollars(session.icmCostUsd))] : []),
 	];
@@ -129,12 +115,8 @@ function formatKpiRows(overview: UsageOverview, width: number): [string, string]
 				session.context.percent ??
 				(session.context.tokens !== null && win > 0 ? (session.context.tokens / win) * 100 : 0);
 			const used = session.context.tokens ?? 0;
-			const clamped = Math.max(0, Math.min(100, pct));
-			const filled = Math.max(0, Math.min(12, Math.round((clamped / 100) * 12)));
-			const free = 12 - filled;
-			const bar = "█".repeat(filled) + "░".repeat(free);
 			const tone = pct >= 95 ? "error" : pct >= 75 ? "warning" : "accent";
-			contextGauge = `${theme.fg(tone, bar)} ${text.contextGauge(Math.round(pct), tokens(used), tokens(win), cachedSuffix)}`;
+			contextGauge = `${theme.fg(tone, filledBar(pct))} ${text.contextGauge(Math.round(pct), tokens(used), tokens(win), cachedSuffix)}`;
 		}
 	}
 	const left2 = `${theme.fg("dim", text.context)}${contextGauge}`;
@@ -155,9 +137,10 @@ function formatKpiRows(overview: UsageOverview, width: number): [string, string]
 		const maxLeft = Math.max(visibleWidth(left1), visibleWidth(left2));
 		const rightW = Math.max(visibleWidth(right1), visibleWidth(right2));
 		const colWidth = Math.max(maxLeft + 2, Math.min(width - rightW - 1, Math.floor(width * 0.52)));
-		const r1 = `${left1}${" ".repeat(Math.max(1, colWidth - visibleWidth(left1)))}${right1}`;
-		const r2 = `${left2}${" ".repeat(Math.max(1, colWidth - visibleWidth(left2)))}${right2}`;
-		return [truncateToWidth(r1, width, "…"), truncateToWidth(r2, width, "…")];
+		return [
+			truncateToWidth(padLabel(left1, colWidth) + right1, width, "…"),
+			truncateToWidth(padLabel(left2, colWidth) + right2, width, "…"),
+		];
 	}
 	const r1 = `${left1}${theme.fg("dim", " · ")}${right1}`;
 	const r2 = `${left2}${theme.fg("dim", " · ")}${right2}`;
@@ -171,19 +154,18 @@ function formatProviderCardLines(overview: UsageOverview, width: number, now: nu
 		return [theme.fg("dim", text.noCredentials)];
 	}
 
-	const sorted = [...overview.accounts].sort((a, b) => accountSortRank(a) - accountSortRank(b));
-	const cards = sorted.filter((a) => accountSortRank(a) < 4);
-	const quiet = sorted.filter((a) => accountSortRank(a) === 4);
-
-	const cardBlocks: string[][] = [];
-
-	for (const account of cards) {
-		const lines: string[] = [];
-		const snapshot = accountSnapshot(account);
-		const maxUsed = snapshot?.windows.length ? Math.max(...snapshot.windows.map((w) => w.usedPercent)) : 0;
+	const sorted = overview.accounts.map(dashboardAccount).sort((a, b) => a.rank - b.rank);
+	const result: string[] = [];
+	const quiet: string[] = [];
+	for (const { account, snapshot, totalInflight, nearLimit, rank } of sorted) {
+		if (rank === 4) {
+			quiet.push(`${account.displayName} (${authWords[account.auth] ?? account.auth})`);
+			continue;
+		}
+		if (result.length > 0) result.push("");
 		const bullet = account.active
 			? theme.fg("accent", "●")
-			: account.limit || snapshot?.limitReached || maxUsed >= 80
+			: account.limit || snapshot?.limitReached || nearLimit
 				? theme.fg("warning", "▲")
 				: theme.fg("dim", "○");
 		const authLabel = authWords[account.auth] ?? account.auth;
@@ -192,7 +174,6 @@ function formatProviderCardLines(overview: UsageOverview, width: number, now: nu
 		const leftHeader = `  ${bullet} ${theme.bold(account.displayName)} ${planOrAuth}`;
 
 		const badges: string[] = [];
-		const totalInflight = account.inflight.foreground + account.inflight.worker + account.inflight.background;
 		if (totalInflight > 0) {
 			badges.push(text.inFlight(totalInflight));
 		}
@@ -217,55 +198,48 @@ function formatProviderCardLines(overview: UsageOverview, width: number, now: nu
 		const rightW = visibleWidth(rightHeader);
 		if (rightW > 0 && leftW + rightW + 2 <= width) {
 			const gap = " ".repeat(width - leftW - rightW);
-			lines.push(`${leftHeader}${gap}${rightHeader}`);
+			result.push(`${leftHeader}${gap}${rightHeader}`);
 		} else if (rightW > 0) {
-			lines.push(truncateToWidth(`${leftHeader}  ${rightHeader}`, width, "…"));
+			result.push(truncateToWidth(`${leftHeader}  ${rightHeader}`, width, "…"));
 		} else {
-			lines.push(truncateToWidth(leftHeader, width, "…"));
+			result.push(truncateToWidth(leftHeader, width, "…"));
 		}
 
 		if (snapshot && snapshot.windows.length > 0) {
 			const labelWidth = Math.min(24, Math.max(0, ...snapshot.windows.map((w) => visibleWidth(w.label))));
 			for (const w of snapshot.windows) {
 				const label = theme.fg("text", padLabel(w.label, labelWidth));
-				const bar = quotaBar(w.usedPercent, 12);
-				const percentStr = percentTone(w.usedPercent)(`${Math.round(w.usedPercent)}%`.padStart(4));
+				const tone = percentTone(w.usedPercent);
+				const bar = tone(filledBar(w.usedPercent));
+				const percentStr = tone(`${Math.round(w.usedPercent)}%`.padStart(4));
 				const resetStr = w.resetsAt !== undefined ? theme.fg("dim", `  ↻ ${span(w.resetsAt - now)}`) : "";
 				const detailStr = w.detail ? theme.fg("dim", `  ${w.detail}`) : "";
-				lines.push(`    ${label}  ${bar} ${percentStr}${resetStr}${detailStr}`);
+				result.push(`    ${label}  ${bar} ${percentStr}${resetStr}${detailStr}`);
 			}
 		}
 
 		if (account.limit) {
-			lines.push(
+			result.push(
 				`    ${theme.fg("warning", text.limitedUntil(clock(account.limit.until), account.limit.reason.replace(/_/g, " "), span(account.limit.until - now)))}`,
 			);
 		}
 		if (snapshot?.limitReached) {
-			lines.push(`    ${theme.fg("warning", text.limitReached(snapshot.limitReached))}`);
+			result.push(`    ${theme.fg("warning", text.limitReached(snapshot.limitReached))}`);
 		}
 		if (snapshot?.balance) {
-			lines.push(`    ${theme.fg("text", snapshot.balance)}`);
+			result.push(`    ${theme.fg("text", snapshot.balance)}`);
 		}
 		for (const detail of snapshot?.details ?? []) {
-			lines.push(`    ${theme.fg("dim", detail)}`);
+			result.push(`    ${theme.fg("dim", detail)}`);
 		}
 		if (account.fetch.kind === "failed" && !snapshot) {
-			lines.push(`    ${theme.fg("warning", text.usageUnavailable(account.fetch.error))}`);
+			result.push(`    ${theme.fg("warning", text.usageUnavailable(account.fetch.error))}`);
 		}
-
-		cardBlocks.push(lines);
-	}
-
-	const result: string[] = [];
-	for (let i = 0; i < cardBlocks.length; i++) {
-		if (i > 0) result.push("");
-		result.push(...cardBlocks[i]);
 	}
 
 	if (quiet.length > 0) {
 		if (result.length > 0) result.push("");
-		const list = quiet.map((a) => `${a.displayName} (${authWords[a.auth] ?? a.auth})`).join(" · ");
+		const list = quiet.join(" · ");
 		result.push(`  ${theme.fg("dim", text.otherCredentials)}   ${theme.fg("dim", list)}`);
 	}
 
@@ -276,9 +250,8 @@ export function formatCostBreakdownLines(overview: UsageOverview, width: number)
 	const text = interfaceText().reports.dashboard;
 	const session = overview.session;
 	const total = Math.max(0, session.costUsd);
-	const rootCost = session.rootCostUsd ?? Math.max(0, session.costUsd - session.subagentCostUsd - session.icmCostUsd);
 	const s1Cost = overview.taskMetrics?.systemOneCostUsd ?? 0;
-	const brainDirectCost = Math.max(0, rootCost - s1Cost);
+	const brainDirectCost = Math.max(0, sessionRootCost(session) - s1Cost);
 	const sharePct = (val: number) => (total > 0 ? Math.round((val / total) * 100) : 0);
 	const sums = text.costBreakdownSums(
 		dollars(total),
@@ -329,7 +302,7 @@ export function formatCostBreakdownLines(overview: UsageOverview, width: number)
 	const costW = Math.max(0, ...buckets.map((b) => visibleWidth(dollars(b.cost))));
 	for (const bucket of buckets) {
 		const pct = sharePct(bucket.cost);
-		const bar = theme.fg("muted", filledBar(pct, 12));
+		const bar = theme.fg("muted", filledBar(pct));
 		const pctStr = `${pct}%`.padStart(4);
 		const costStr = dollars(bucket.cost).padStart(costW);
 		const detail = bucket.detail ? theme.fg("dim", `  (${bucket.detail})`) : "";
@@ -414,9 +387,7 @@ export class UsageDashboardComponent implements Component {
 	private readonly options: UsageDashboardOptions;
 	private readonly now: () => number;
 	private readonly maxRows: () => number;
-	private offset = 0;
-	private bodyRows = 1;
-	private totalRows = 0;
+	private readonly frame = new CardFrame();
 
 	constructor(options: UsageDashboardOptions) {
 		this.options = options;
@@ -441,9 +412,7 @@ export class UsageDashboardComponent implements Component {
 
 	handleInput(data: string): void {
 		const keys = getKeybindings();
-		const delta = scrollDelta(data, this.bodyRows, true);
-		if (delta !== undefined) {
-			this.offset = scrolledOffset(this.offset, delta, this.totalRows, this.bodyRows);
+		if (this.frame.scroll(data, true)) {
 			this.options.requestRender?.();
 		} else if (data === "r" || data === "R") this.options.onAction("refresh");
 		else if ((data === "x" || data === "X") && this.canRedeemReset) this.options.onAction("reset");
@@ -457,7 +426,6 @@ export class UsageDashboardComponent implements Component {
 	}
 
 	render(width: number): string[] {
-		const { surface, border } = cardPalette();
 		const inner = Math.max(1, width - 4);
 		const now = this.now();
 
@@ -465,65 +433,23 @@ export class UsageDashboardComponent implements Component {
 		const budget = Math.max(6, Math.min(26, Math.floor(total * 0.68), total - 8));
 
 		const text = interfaceText().reports.dashboard;
-		const titleText = text.title;
-		const title = surface(theme.bold(theme.fg("text", titleText)));
-		const titleWidth = visibleWidth(titleText);
-		const timeText = text.updated(clock(now));
-		const timeStr = surface(theme.fg("dim", timeText));
-		const timeWidth = visibleWidth(timeText);
-		let top: string;
-		if (width >= 2 + titleWidth + timeWidth + 2) {
-			const dashes = width - 2 - titleWidth - timeWidth - 2;
-			top = `${border("╭─")}${title}${border("─".repeat(dashes))}${timeStr}${border("─╮")}`;
-		} else {
-			const available = Math.max(0, width - 2 - titleWidth - 1);
-			top = `${border("╭─")}${title}${border(`${"─".repeat(available)}╮`)}`;
-			top = truncateToWidth(top, width, "…");
-		}
-
-		const padRow = (row: string) => {
-			const truncated = truncateToWidth(row, inner, "…");
-			const pad = " ".repeat(Math.max(0, inner - visibleWidth(truncated)));
-			return `${border("│")}${surface(` ${truncated}${pad} `)}${border("│")}`;
-		};
-
-		const [kpi1, kpi2] = formatKpiRows(this.overview, inner);
-		const kpiRow1 = padRow(kpi1);
-		const kpiRow2 = padRow(kpi2);
-		const divider = `${border(`├${"─".repeat(Math.max(0, width - 2))}┤`)}`;
-
 		const costLines = formatCostBreakdownLines(this.overview, inner);
 		const taskLines = formatTaskMetricsLines(this.overview, inner);
 		const providerLines = formatProviderCardLines(this.overview, inner, now);
 		const content = [...costLines, ...(taskLines.length > 0 ? ["", ...taskLines] : []), "", ...providerLines];
-		this.totalRows = content.length;
-		const bodyBudget = Math.max(1, budget - 5);
-		this.bodyRows = Math.max(1, Math.min(content.length, bodyBudget));
-		const maxOffset = Math.max(0, content.length - this.bodyRows);
-		this.offset = Math.min(this.offset, maxOffset);
-		const shown = content.slice(this.offset, this.offset + this.bodyRows);
-		const body = shown.map((row) => padRow(row));
-
-		const more = content.length > this.bodyRows;
-		const position = more ? `${this.offset + 1}-${this.offset + shown.length}/${content.length} · ` : "";
 		const hints = [
 			text.scrollHint,
 			text.refreshHint,
 			...(this.canRedeemReset ? [text.redeemHint] : []),
 			text.closeHint,
 		].join(" · ");
-		const footer = ` ${position}${hints} `;
-		const footerWidth = visibleWidth(footer);
-		let bottom: string;
-		if (width >= footerWidth + 3) {
-			const dashes = width - 3 - footerWidth;
-			bottom = `${border(`╰${"─".repeat(dashes)}`)}${surface(theme.fg("dim", footer))}${border("─╯")}`;
-		} else {
-			const truncatedFooter = truncateToWidth(footer, Math.max(0, width - 4), "…");
-			const dashes = Math.max(0, width - 3 - visibleWidth(truncatedFooter));
-			bottom = `${border(`╰${"─".repeat(dashes)}`)}${surface(theme.fg("dim", truncatedFooter))}${border("─╯")}`;
-		}
-
-		return [top, kpiRow1, kpiRow2, divider, ...body, bottom];
+		return this.frame.render(width, {
+			title: theme.bold(theme.fg("text", text.title)),
+			updated: text.updated(clock(now)),
+			pinned: formatKpiRows(this.overview, inner),
+			rows: content,
+			bodyRows: Math.max(1, Math.min(content.length, budget - 5)),
+			hints,
+		});
 	}
 }

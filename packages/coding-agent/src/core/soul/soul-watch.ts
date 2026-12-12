@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { SoulHold } from "./soul-hold.ts";
 
 /** `ctime` moves on any content write, whatever a writer does to `mtime`; `ino` moves when the file is replaced. */
@@ -41,17 +41,13 @@ function sameStamp(left: SoulStamp | undefined, right: SoulStamp | undefined): b
 /** A stamp no file has: a baseline carrying it is never taken for unchanged, so the next `reconcile` reads the file. */
 const UNMATCHED_STAMP: SoulStamp = { mtimeMs: -1, ctimeMs: -1, size: -1, ino: -1 };
 
-function sha256Of(text: string): string {
-	return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
 function revisionOf(path: string): SoulRevision {
 	let stamp = stampOf(path);
 	let revision: SoulRevision = { text: undefined, digest: undefined, stamp };
 	for (let attempt = 0; attempt < MAX_READ_ATTEMPTS && stamp; attempt++) {
 		const text = readFileSync(path, "utf8");
 		const after = stampOf(path);
-		revision = { text, digest: sha256Of(text), stamp: after };
+		revision = { text, digest: sha256Hex(text), stamp: after };
 		if (sameStamp(stamp, after)) break;
 		stamp = after;
 	}
@@ -80,7 +76,7 @@ export class SoulWatch {
 		if (hold && hold.observedDigest === disk.digest) {
 			this.accounted = {
 				text: hold.standing,
-				digest: hold.standing === undefined ? undefined : sha256Of(hold.standing),
+				digest: hold.standing === undefined ? undefined : sha256Hex(hold.standing),
 				stamp: UNMATCHED_STAMP,
 			};
 			this.resumed = { observed: disk, hold };

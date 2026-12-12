@@ -181,11 +181,12 @@ function registerModel(args: {
 	return { ok: true, modelsJsonPath };
 }
 
-function unregisterModel(args: {
+export type LocalProviderId = typeof OLLAMA_PROVIDER | typeof HF_TRANSFORMERS_PROVIDER | typeof PRISM_LLAMACPP_PROVIDER;
+
+export function unregisterLocalModel(args: {
 	agentDir: string;
-	providerId: string;
+	providerId: LocalProviderId;
 	modelId: string;
-	deleteProviderWhenEmpty: boolean;
 }): LocalRegistrationResult {
 	const modelsJsonPath = configFile(args.agentDir, "models.json");
 	const { json, reason } = loadStrict(modelsJsonPath);
@@ -195,7 +196,12 @@ function unregisterModel(args: {
 	const before = provider.models.length;
 	provider.models = provider.models.filter((model) => model.id !== args.modelId);
 	if (provider.models.length === before) return { ok: true, modelsJsonPath };
-	if (args.deleteProviderWhenEmpty && provider.models.length === 0) delete json.providers[args.providerId];
+	// The shared llama-cpp namespace can have user settings even after its last model is removed.
+	if (
+		provider.models.length === 0 &&
+		(args.providerId === OLLAMA_PROVIDER || args.providerId === HF_TRANSFORMERS_PROVIDER)
+	)
+		delete json.providers[args.providerId];
 	writeModelsJson(modelsJsonPath, json);
 	return { ok: true, modelsJsonPath };
 }
@@ -279,42 +285,5 @@ export function registerPrismLlamaCppModel(args: {
 		providerId: PRISM_LLAMACPP_PROVIDER,
 		modelId: args.modelId,
 		entry,
-	});
-}
-
-export function unregisterLocalModel(args: { agentDir: string; ref: string }): LocalRegistrationResult {
-	// Drop the whole provider entry when its last pi-registered model goes (leave user fields alone
-	// if they added any models themselves — only an all-pi-managed empty list is removed).
-	return unregisterModel({
-		agentDir: args.agentDir,
-		providerId: OLLAMA_PROVIDER,
-		modelId: args.ref,
-		deleteProviderWhenEmpty: true,
-	});
-}
-
-export function unregisterTransformersModel(args: { agentDir: string; modelId: string }): LocalRegistrationResult {
-	return unregisterModel({
-		agentDir: args.agentDir,
-		providerId: HF_TRANSFORMERS_PROVIDER,
-		modelId: args.modelId,
-		deleteProviderWhenEmpty: true,
-	});
-}
-
-/**
- * Drop a pi-registered model entry from the shared "llama-cpp" provider. Deliberately never
- * deletes the whole provider object even when its `models` array empties out — see
- * {@link PRISM_LLAMACPP_PROVIDER}'s doc comment: unlike OLLAMA_PROVIDER/HF_TRANSFORMERS_PROVIDER
- * (pi-invented namespaces pi fully owns), "llama-cpp" is a built-in provider a user may have
- * independently configured (e.g. a baseUrl override for their own server); this must not remove
- * fields it didn't write.
- */
-export function unregisterPrismLlamaCppModel(args: { agentDir: string; modelId: string }): LocalRegistrationResult {
-	return unregisterModel({
-		agentDir: args.agentDir,
-		providerId: PRISM_LLAMACPP_PROVIDER,
-		modelId: args.modelId,
-		deleteProviderWhenEmpty: false,
 	});
 }

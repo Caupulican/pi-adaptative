@@ -1,5 +1,5 @@
 /** Deterministic source-bound views. Windows never create new owner observations. */
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { strictCanonicalDigest } from "../steering/canonical.ts";
 import type { OwnerEvidenceRecord } from "./owner-evidence-ledger.ts";
 
@@ -47,7 +47,7 @@ export function ownerEvidenceWindow(source: OwnerEvidenceRecord, start: number, 
 	const shownEnd = boundary(source.text, Math.min(source.chars, end + CONTEXT_CHARS));
 	let cached = sourceDigests.get(source);
 	if (!cached || cached.text !== source.text) {
-		cached = { text: source.text, digest: createHash("sha256").update(source.text, "utf8").digest("hex") };
+		cached = { text: source.text, digest: sha256Hex(source.text) };
 		sourceDigests.set(source, cached);
 	}
 	const sourceDigest = cached.digest;

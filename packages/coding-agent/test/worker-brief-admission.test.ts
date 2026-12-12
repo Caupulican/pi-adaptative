@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { validateToolArguments } from "@caupulican/pi-ai";
@@ -6,17 +6,29 @@ import { expect, it, vi } from "vitest";
 import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
 import type { WorkerAgentControlPort } from "../src/core/delegation/worker-agent-control.ts";
 import { buildWorkerExecutionPlan } from "../src/core/delegation/worker-execution-policy.ts";
+import { formatFanoutHeader, parseFanoutHeader } from "../src/core/delegation/worker-fanout-header.ts";
 import { refusalForSkip } from "../src/core/fleet/local-admit.ts";
-import { ORCHESTRATION_SCHEMA_VERSION, type OrchestrationProfile } from "../src/core/orchestration/contracts.ts";
-import { dispatchForStorage, projectionRecordForStorage } from "../src/core/orchestration/dispatch-storage.ts";
+import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts";
+import {
+	ORCHESTRATION_SCHEMA_VERSION,
+	type OrchestrationEvent,
+	type OrchestrationProfile,
+} from "../src/core/orchestration/contracts.ts";
+import {
+	dispatchForStorage,
+	projectionForStorage,
+	projectionRecordForStorage,
+} from "../src/core/orchestration/dispatch-storage.ts";
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import { dispatchFromValue, projectionFromSnapshot } from "../src/core/orchestration/task-runtime-codecs.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../src/core/orchestration/worker-brief-attachment.ts";
 import { carriedPlansFold } from "../src/core/plan/plan-carry.ts";
-import { planRecordFromValue } from "../src/core/plan/plan-codec.ts";
+import { planRecordFromValue, planRuntimeStateFromValue } from "../src/core/plan/plan-codec.ts";
 import { PLAN_RECORD_VERSION } from "../src/core/plan/plan-graph.ts";
+import { reducePlanEvent } from "../src/core/plan/plan-reducer.ts";
 import { MAX_JOB_INSTRUCTIONS_BYTES, MIN_JOB_DEADLINE_MS, parseJobFrame } from "../src/core/remote/job-protocol.ts";
+import { parseRoutineToolInput } from "../src/core/routines/routine-tool.ts";
 import { resolveWorkerDelegationSettings } from "../src/core/settings/worker-delegation-settings.ts";
 import { createDelegateToolDefinition } from "../src/core/tools/delegate.ts";
 import { inboxReplyPageJson } from "../src/core/tools/delegate-inbox-page.ts";
@@ -34,6 +46,84 @@ it("delivers a long task alias as the original content at the dispatch limit", a
 	expect(validateToolArguments(tool, { type: "toolCall", id: "brief", name: "delegate", arguments: args })).toBe(args);
 	await tool.execute("brief", args);
 	expect(runWorkerDelegation).toHaveBeenCalledWith(expect.objectContaining({ instructions: task }));
+});
+
+it("screens caller scope and normalized recipient identity before dispatch", async () => {
+	const runWorkerDelegation = vi.fn(async () => ({ started: false }));
+	const rootOnly = vi.fn((): never => {
+		throw new Error("worker reached a root-only operation");
+	});
+	const worker = wrapToolDefinition(
+		createDelegateToolDefinition({
+			caller: { kind: "worker", agentId: "w" },
+			runWorkerDelegation,
+			status: { getLaneRecords: rootOnly, getWorkerClaimSnapshot: rootOnly, acknowledgeWorkerReview: rootOnly },
+			profileWriter: { inspectTaskProfileOptions: rootOnly, createTaskProfile: rootOnly },
+			workerAgentControl: {
+				listSessionRootReplies: rootOnly,
+				waitForSessionRootReplies: rootOnly,
+				acknowledgeSessionRootReply: rootOnly,
+			} as unknown as WorkerAgentControlPort,
+		}),
+	);
+	for (const action of [
+		"status",
+		"review",
+		"profile_create",
+		"profile_inspect",
+		"inbox",
+		"inbox_wait",
+		"inbox_ack",
+	] as const) {
+		expect((await worker.execute("scope", { action })).details).toMatchObject({ skipReason: "action_unavailable" });
+	}
+	const root = wrapToolDefinition(
+		createDelegateToolDefinition({ caller: { kind: "session_root" }, runWorkerDelegation }),
+	);
+	const args = {
+		action: "start" as const,
+		instructions: "Read",
+		agentId: " w ",
+		parallelWork: { independentOf: ["w"], justification: " Separate work " },
+	};
+	expect((await root.execute("same", args)).details).toMatchObject({ skipReason: "worker_parallel_intent_invalid" });
+	expect(args.agentId).toBe(" w ");
+	expect(rootOnly).not.toHaveBeenCalled();
+	expect(runWorkerDelegation).not.toHaveBeenCalled();
+});
+
+it("keeps the named replay key off the compatible retry and retains the original task", async () => {
+	const runWorkerDelegation = vi
+		.fn()
+		.mockResolvedValueOnce({ started: false, skipReason: "worker_reuse_overrides_incompatible" })
+		.mockResolvedValueOnce({ started: true, record: { agentId: "other", laneId: "new" } });
+	const tool = wrapToolDefinition(
+		createDelegateToolDefinition({
+			caller: { kind: "session_root" },
+			runWorkerDelegation,
+			workerAgentControl: {} as WorkerAgentControlPort,
+			resolveMessageReplayScope: () => ({ sessionId: "s", branchId: "b" }),
+		}),
+	);
+	const result = await tool.execute("retry", {
+		action: "start",
+		agentId: " w ",
+		instructions: " Read ",
+		readOnly: true,
+		requirementId: " a ",
+		requirementIds: [" b "],
+	});
+	expect(result.details).toMatchObject({ started: true, agentId: "other" });
+	expect(runWorkerDelegation).toHaveBeenCalledTimes(2);
+	const [[named], [retry]] = runWorkerDelegation.mock.calls;
+	expect(named).toMatchObject({
+		reuseAgentId: "w",
+		messageReplayKey: expect.any(String),
+		instructions: " Read ",
+		taskContext: { requirementIds: ["a", "b"] },
+	});
+	const { reuseAgentId, messageReplayKey, ...task } = named;
+	expect(retry).toEqual(task);
 });
 
 it.each([
@@ -54,7 +144,7 @@ it("distinguishes permanent write-scope refusals from a temporary reservation co
 	expect(refusalForSkip("write_reservation_unavailable")).toMatchObject({ reason: "ceiling" });
 });
 
-it("round-trips a long step intention with the plan that owns it and preserves historical decoding limits", () => {
+function longStepPlan() {
 	const intent = "w".repeat(2_865);
 	const node = {
 		id: "work",
@@ -67,7 +157,7 @@ it("round-trips a long step intention with the plan that owns it and preserves h
 		effort: "normal",
 		since: 1,
 	};
-	const record = {
+	return {
 		v: PLAN_RECORD_VERSION,
 		planId: "pl-12345678",
 		version: 1,
@@ -82,11 +172,109 @@ it("round-trips a long step intention with the plan that owns it and preserves h
 		createdAt: "2026-11-19T00:00:00Z",
 		revisedAt: "2026-11-19T00:00:00Z",
 	};
+}
+
+it("round-trips a long step intention with the plan that owns it and preserves historical decoding limits", () => {
+	const record = longStepPlan();
+	const [node] = record.nodes;
 	expect(planRecordFromValue(record, "plan")).toEqual(record);
 	expect(() => planRecordFromValue({ ...record, v: 3 }, "plan")).toThrow("2000 characters");
 	expect(() => planRecordFromValue({ ...record, nodes: [{ ...node, intent: "x".repeat(4_097) }] }, "plan")).toThrow(
 		"4096 characters",
 	);
+});
+
+it("agrees on fan-out identity across the durable header and plan record", () => {
+	const record = longStepPlan();
+	const replay = (groupId: string, memberId: string) =>
+		planRecordFromValue(
+			{
+				...record,
+				nodes: [{ ...record.nodes[0], id: memberId }],
+				final: memberId,
+				fanout: { groupId, kind: "race", toolCallId: "call" },
+			},
+			"plan",
+		);
+	const header = (groupId: string, memberId: string) =>
+		parseFanoutHeader(
+			formatFanoutHeader({
+				groupId,
+				kind: "race",
+				memberId,
+				declared: [memberId, "other"],
+			}),
+		);
+	const group = "fo-12345678";
+	const member = "w_01.".padEnd(24, "a");
+	expect(header(group, member)?.membership.memberId).toBe(member);
+	expect(replay(group, member)).toMatchObject({ final: member, fanout: { groupId: group } });
+	for (const [id, step] of [
+		["fo-1234567X", member],
+		[group, ".bad"],
+		[group, `${member}a`],
+	] as const) {
+		expect(header(id, step)).toBeUndefined();
+		expect(() => replay(id, step)).toThrow();
+	}
+});
+
+it("shares reference validation while preserving plan replay and stricter grant admission", () => {
+	const record = longStepPlan();
+	const replay = (knowledge: unknown[]) =>
+		planRecordFromValue({ ...record, nodes: [{ ...record.nodes[0], authority: { knowledge } }] }, "plan");
+	const admit = (knowledge: unknown[]) =>
+		parseRoutineToolInput({ routineId: "review", prompt: "Review", schedule: { kind: "once", at: 1 }, knowledge });
+	const ref = { id: "a".repeat(64), revision: Number.MAX_SAFE_INTEGER };
+	expect(admit([ref]).knowledge).toEqual([ref]);
+	for (const historical of [[ref, ref], [Object.create(ref)]]) {
+		expect(replay(historical)).toMatchObject({ nodes: [{ authority: { knowledge: historical.map(() => ref) } }] });
+		expect(() => admit(historical)).toThrow("invalid or duplicate record reference");
+	}
+	for (const [invalid, diagnostic] of [
+		[{ ...ref, id: ref.id.toUpperCase() }, "id is not a knowledge id"],
+		[{ ...ref, revision: ref.revision + 1 }, "revision must be a whole number"],
+		[{ ...ref, body: "unwanted" }, "body is unsupported"],
+	] as const) {
+		expect(() => replay([invalid])).toThrow(`plan.nodes[0].authority.knowledge[0].${diagnostic}`);
+		expect(() => admit([invalid])).toThrow("invalid or duplicate record reference");
+	}
+});
+
+it("takes a hold timestamp only from the journal and requires it on restore", () => {
+	const record = longStepPlan();
+	const plans = {
+		[record.planId]: planRuntimeStateFromValue({ record, nodes: { work: { since: 1 } }, retired: [] }, "plan"),
+	};
+	const held = { planId: record.planId, nodeId: "work", reason: "replan", detail: "revisit", generation: 1 };
+	const event: OrchestrationEvent = {
+		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		ordinal: 1,
+		eventId: "hold",
+		type: "plan.node_held",
+		aggregateId: record.planId,
+		actor: "runtime",
+		occurredAt: record.createdAt,
+		payload: held,
+	};
+	reducePlanEvent(plans, {}, event);
+	const saved = plans[record.planId]!;
+	expect(saved.nodes.work?.held).toEqual({
+		reason: "replan",
+		detail: "revisit",
+		generation: 1,
+		heldAt: record.createdAt,
+	});
+	expect(planRuntimeStateFromValue(saved, "snapshot")).toEqual(saved);
+	expect(() => reducePlanEvent(plans, {}, { ...event, payload: { ...held, heldAt: "forged" } })).toThrow(
+		"unsupported",
+	);
+	expect(() => reducePlanEvent(plans, {}, { ...event, occurredAt: "" })).toThrow("occurredAt");
+	expect(plans[record.planId]).toBe(saved);
+	const { heldAt: _time, ...missingTime } = saved.nodes.work!.held!;
+	expect(() =>
+		planRuntimeStateFromValue({ ...saved, nodes: { work: { since: 1, held: missingTime } } }, "snapshot"),
+	).toThrow("heldAt");
 });
 
 it("advertises the proof requirement on writable work steps before intake", () => {
@@ -108,6 +296,165 @@ it("advertises the proof requirement on writable work steps before intake", () =
 	expect(validate({ id: "read", do: "Read a file." })).toHaveProperty("steps");
 });
 
+it("applies pending approvals to atomic and separate queues and rechecks live leases at append", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-queue-admission-"));
+	try {
+		const now = Date.UTC(2026, 0, 1);
+		let journalTime = now;
+		const store = new OrchestrationEventStore({
+			orchestrationHome: ownerOrchestrationHome(dir),
+			sessionId: "parent",
+			now: () => new Date(journalTime).toISOString(),
+		});
+		const badInput = { type: "plan.recorded", aggregateId: "plan", actor: "runtime", payload: {}, "": true } as const;
+		expect(() => store.append(badInput)).toThrow("unsupported");
+		expect(store.readAll()).toEqual([]);
+		const runtime = new DurableTaskRuntime({ store, now: () => now });
+		const { objectiveId } = runtime.createObjective({ title: "Work", description: "Queue one attempt" });
+		const task = {
+			taskId: "existing",
+			objectiveId,
+			role: "implementer" as const,
+			title: "Read",
+			description: "Read",
+		};
+		const dispatch = { taskId: task.taskId, instructions: "Read", profileId: "reader", resourcePointerIds: [] };
+		runtime.createTask(task);
+		const request = {
+			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+			objectiveId,
+			reasonCode: "requested",
+			summary: "Review",
+			requestedCapabilities: ["filesystem.read" as const],
+			reversible: true,
+			createdAt: new Date(now).toISOString(),
+		};
+		expect(() =>
+			runtime.requestApproval({
+				...request,
+				approvalId: "duplicate",
+				requestedCapabilities: ["filesystem.read", "filesystem.read"],
+			}),
+		).toThrow("contains duplicates");
+		runtime.requestApproval({ ...request, approvalId: "objective-hold" });
+		const before = store.lastCommittedOrdinal();
+		expect(() => runtime.queueAttempt(task.taskId, dispatch)).toThrow("awaiting approval 'objective-hold'");
+		expect(() => runtime.prepareTaskAttempt({ ...task, taskId: "new" }, { ...dispatch, taskId: "new" })).toThrow(
+			"awaiting approval 'objective-hold'",
+		);
+		expect(runtime.getSnapshot().tasks.new).toBeUndefined();
+		expect(store.lastCommittedOrdinal()).toBe(before);
+		runtime.resolveApproval("objective-hold", "approved", "reviewed");
+		const { attemptId } = runtime.queueAttempt(task.taskId, dispatch);
+		const scoped = { ...request, taskId: task.taskId, attemptId };
+		runtime.requestApproval({ ...scoped, approvalId: "first" });
+		runtime.resolveApproval("first", "approved", "reviewed");
+		runtime.requestApproval({ ...scoped, approvalId: "second" });
+		const bind = () =>
+			runtime.bindAttemptGrant(attemptId, {
+				schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+				objectiveId,
+				attemptId,
+				taskId: task.taskId,
+				subjectId: "worker",
+				role: task.role,
+				grantId: "grant",
+				capabilities: request.requestedCapabilities,
+				allowedTools: ["read"],
+				resources: [],
+				readPaths: [],
+				writePaths: [],
+				deniedPaths: [],
+				budget: {},
+				policyVersion: "fixture",
+				decisionTrace: [],
+				issuedAt: request.createdAt,
+			});
+		expect(bind).toThrow("awaiting approval 'second'");
+		runtime.resolveApproval("second", "approved", "reviewed");
+		bind();
+		const lease = runtime.leaseAttempt(attemptId, "worker", 100);
+		// Rebuild a schema-v1 journal that admitted the grant and lease while request two was pending.
+		const legacy = new OrchestrationEventStore({
+			orchestrationHome: ownerOrchestrationHome(dir),
+			sessionId: "legacy",
+			now: () => request.createdAt,
+		});
+		const reopen = () => new DurableTaskRuntime({ store: legacy, now: () => now });
+		for (const { type, aggregateId, actor, payload, idempotencyKey } of store.readAll()) {
+			if (idempotencyKey === "approval-resolved:second") continue;
+			if (type === "attempt.leased") {
+				expect(() => reopen().leaseAttempt(attemptId, "worker", 100)).toThrow("awaiting approval 'second'");
+			}
+			legacy.append({ type, aggregateId, actor, payload });
+		}
+		expect(reopen().getSnapshot().attempts[attemptId]?.status).toBe("leased");
+		runtime.startAttempt(attemptId, lease.leaseId, lease.fencingToken);
+		const move = (token: number) =>
+			runtime.recordAttemptRunningModel(attemptId, lease.leaseId, token, {
+				provider: "test",
+				modelId: "fallback",
+				thinkingLevel: "off",
+			});
+		const notice = runtime.enqueueNotification({
+			objectiveId,
+			attemptId,
+			message: "Started",
+			notificationId: "start",
+		});
+		const snapshot = runtime.getSnapshot();
+		const stored = projectionForStorage(snapshot);
+		const restored = projectionFromSnapshot(stored, snapshot.lastOrdinal);
+		expect(restored.notifications[notice.notificationId]?.status).toBe("pending");
+		expect(restored.notifications["approval-requested:second"]?.status).toBe("delivered");
+		const entries = stored.attempts as Record<string, { grant: { taskId: string } }>;
+		entries[attemptId]!.grant.taskId = "other";
+		expect(() => projectionFromSnapshot(stored, snapshot.lastOrdinal)).toThrow("inconsistent grant");
+		const observer = new DurableTaskRuntime({ store, now: () => journalTime });
+		const report = { ...EMPTY_ATTEMPT_USAGE, toolCalls: 1 };
+		expect(() => observer.recordAttemptUsage(lease, report)).toThrow("Usage generation is not registered");
+		runtime.beginAttemptUsage(lease, EMPTY_ATTEMPT_USAGE);
+		const ordinal = store.lastCommittedOrdinal();
+		expect(() => move(lease.fencingToken + 1)).toThrow("fencing token is stale");
+		journalTime += 100;
+		expect(() => move(lease.fencingToken)).toThrow("lease expired");
+		expect(store.lastCommittedOrdinal()).toBe(ordinal);
+		expect(runtime.getSnapshot().attempts[attemptId]!.runningModel).toBeUndefined();
+		// A different runtime must pick up the registration even after execution authority expires.
+		expect(observer.recordAttemptUsage(lease, report)).toEqual(report);
+		expect(() => observer.suspendBoundAttempt({ ...lease, reasonCode: "paused" })).toThrow(
+			"not a live agent-bound attempt",
+		);
+		expect(store.lastCommittedOrdinal()).toBe(ordinal + 1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("rejects misnumbered events on reads and compaction even when the append index is warm", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-ordinal-"));
+	try {
+		const store = new OrchestrationEventStore({
+			orchestrationHome: ownerOrchestrationHome(dir),
+			sessionId: "parent",
+		});
+		const runtime = new DurableTaskRuntime({ store });
+		runtime.createObjective({ title: "Work", description: "Preserve order" });
+		const state = runtime.getSnapshot();
+		const [first] = store.readAll();
+		const name = readdirSync(store.eventsDir).find((entry) => entry.endsWith(".json"))!;
+		writeFileSync(join(store.eventsDir, name), JSON.stringify({ ...first, ordinal: 2 }));
+		expect(() => store.readAll()).toThrow("ordinal does not match file name");
+		expect(() => store.readAfter(0)).toThrow("ordinal does not match file name");
+		expect(() => store.compactIfNeeded(state.lastOrdinal, carriedPlansFold(state), undefined, true)).toThrow(
+			"ordinal does not match file name",
+		);
+		expect(store.readProjectionSnapshot()).toBeUndefined();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("retains a long dispatch across journal replay, compaction and restart without needing a worker file grant", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-worker-brief-"));
 	try {
@@ -125,6 +472,7 @@ it("retains a long dispatch across journal replay, compaction and restart withou
 		const read = () =>
 			new DurableTaskRuntime({ store: open() }).getSnapshot().attempts[attempt.attemptId]?.dispatch.instructions;
 		expect(read()).toBe(instructions);
+		expect(store.readAll()).toEqual(store.readAfter(0));
 		const queued = store.readAfter(0).find((event) => event.type === "task.attempt_prepared");
 		expect(queued?.payload.dispatch).toMatchObject({ instructions: { v: 1, encoding: "utf16le-base64" } });
 		const state = runtime.getSnapshot();
@@ -134,6 +482,18 @@ it("retains a long dispatch across journal replay, compaction and restart withou
 		});
 		expect(read()).toBe(instructions);
 		const snapshot = store.readProjectionSnapshot()!;
+		expect(store.readAll()).toEqual(store.readAfter(snapshot.throughOrdinal));
+		expect(() => store.readAfter(0)).toThrow(/snapshot/i);
+		for (const [field, id, childList, error] of [
+			["objectives", objectiveId, "taskIds", "unknown or cross-objective task"],
+			["tasks", taskId, "attemptIds", "unknown or cross-task attempt"],
+			["attempts", attempt.attemptId, "checkpointIds", "cross-attempt checkpoint"],
+		] as const) {
+			const broken = structuredClone(snapshot.projection);
+			const rows = broken[field] as Record<string, Record<string, string[]>>;
+			rows[id]![childList]!.push("missing-child");
+			expect(() => projectionFromSnapshot(broken, snapshot.throughOrdinal)).toThrow(error);
+		}
 		const corrupted = structuredClone(snapshot.projection);
 		const attempts = corrupted.attempts as Record<string, { dispatch: { instructions: { sha256: string } } }>;
 		attempts[attempt.attemptId]!.dispatch.instructions.sha256 = "0".repeat(64);

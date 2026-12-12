@@ -1,5 +1,6 @@
 import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
 import { goalObjectiveId, isGoalObjectiveId } from "../orchestration/work-state-projection.ts";
+import type { ObjectiveRoute } from "./objective-route.ts";
 
 /** Host lifetime changes interrupt obsolete work independently of ordinary accounting revisions. */
 export class ObjectiveExecutionInterruptedError extends Error {
@@ -33,6 +34,7 @@ export interface GoalCompletionPresentation {
 }
 
 export interface GoalForegroundTurn {
+	readonly route?: ObjectiveRoute;
 	readonly completedGoal?: GoalState;
 	readonly signal: AbortSignal;
 	release(): void;
@@ -70,13 +72,14 @@ export class GoalExecutionCustody {
 		}
 	>();
 
-	openForeground(goal: GoalState, signal?: AbortSignal): GoalForegroundTurn {
+	openForeground(goal: GoalState, signal?: AbortSignal, route?: ObjectiveRoute): GoalForegroundTurn {
 		const work = this.signalFor(goalObjectiveId(goal.goalId), goal, true)!;
 		signal?.throwIfAborted();
 		const caller = outsideGoalWork(signal, work);
 		const controller = new AbortController();
 		const state: ForegroundState = { goal, controller };
 		const turn: GoalForegroundTurn = {
+			route,
 			get completedGoal() {
 				return state.completedGoal;
 			},

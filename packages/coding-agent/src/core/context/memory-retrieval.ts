@@ -1,3 +1,5 @@
+import type { AgentMessage } from "../../kernel/types.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { assertMemoryReadActive, type MemoryReadContext } from "../memory/memory-read-context.ts";
 import type { ContextItem, ContextMemoryRef } from "./context-item.ts";
 import type { MemoryIndexRecord, MemoryIndexStore } from "./memory-index-store.ts";
@@ -13,6 +15,7 @@ import {
 	memorySearchResultToContextItem,
 	validateMemorySearchRequest,
 } from "./memory-provider-contract.ts";
+import { textBlockParts } from "./message-text.ts";
 
 export type MemoryProviderRetrievalStatus = "queried" | "blocked" | "failed";
 
@@ -39,6 +42,23 @@ export interface MemoryRetrievalReport {
 	providerReports: MemoryProviderRetrievalReport[];
 	results: MemorySearchResult[];
 	contextItems: ContextItem[];
+}
+
+/** Even an empty user message starts its own turn. Only custom records after it leave this a user request. */
+export function memoryRetrievalTurn(messages: readonly AgentMessage[]) {
+	let userTurn = true;
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message.role === "custom") continue;
+		if (message.role !== "user") {
+			userTurn = false;
+			continue;
+		}
+		const content = message.content;
+		const query = typeof content === "string" ? content : textBlockParts(content).join("\n");
+		return { query, userTurn, turnKey: `${message.timestamp}:${sha256Hex(query).slice(0, 16)}` };
+	}
+	return { query: "", userTurn: false, turnKey: "" };
 }
 
 function defaultPolicyForProvider(provider: MemoryProvider, options: MemoryRetrievalOptions): MemoryEgressPolicy {
@@ -71,12 +91,6 @@ function memoryIndexRecordForResult(result: MemorySearchResult, indexedAtTurn: n
 	};
 }
 
-function sortResults(results: MemorySearchResult[]): MemorySearchResult[] {
-	return results
-		.slice()
-		.sort((left, right) => right.score - left.score || resultKey(left).localeCompare(resultKey(right)));
-}
-
 function dedupeResults(results: MemorySearchResult[]): MemorySearchResult[] {
 	const bestByKey = new Map<string, MemorySearchResult>();
 	for (const result of results) {
@@ -84,7 +98,9 @@ function dedupeResults(results: MemorySearchResult[]): MemorySearchResult[] {
 		const existing = bestByKey.get(key);
 		if (existing === undefined || result.score > existing.score) bestByKey.set(key, result);
 	}
-	return sortResults(Array.from(bestByKey.values()));
+	return Array.from(bestByKey.values()).sort(
+		(left, right) => right.score - left.score || resultKey(left).localeCompare(resultKey(right)),
+	);
 }
 
 export async function retrieveMemoryForContext(

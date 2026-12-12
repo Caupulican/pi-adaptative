@@ -8,7 +8,6 @@
 
 import type { Api, Model } from "@caupulican/pi-ai";
 import type { OrchestrationProfile, WorkerExecutionContract } from "../orchestration/contracts.ts";
-import { createWorkerExecutionContract } from "../orchestration/worker-execution-contract.ts";
 import {
 	pinnedModelSkipReason,
 	type ResolvedWorkerModelPin,
@@ -17,17 +16,16 @@ import {
 } from "../orchestration/worker-model-pins.ts";
 import type { ResolvedWorkerDelegationSettings } from "../settings/settings-schema.ts";
 import {
-	bindBotSoul,
 	bindCompiledToolSurface,
-	bindCompiledVerifierIdentity,
+	bindCompiledWorker,
 	type WorkerAuthorityResolution,
 } from "./worker-authority-resolver.ts";
 import {
-	parseWorkerDelegationAuthorityRequest,
+	admitWorkerAuthority,
 	type WorkerDelegationAuthorityRequest,
 	type WorkerDelegationRequest,
 } from "./worker-delegation-request.ts";
-import { type WorkerExecutionPlan, workerExecutionAuthorityFromPlan } from "./worker-execution-policy.ts";
+import { type WorkerExecutionPlan, workerExecutionContractFromPlans } from "./worker-execution-policy.ts";
 import type { ResolvedWorkerProfile, WorkerProfileResolver } from "./worker-profile-resolver.ts";
 import { selectWorkerResourcePointers } from "./worker-resource-catalog.ts";
 import { materializeWorkerResourceBundle } from "./worker-resource-materializer.ts";
@@ -88,36 +86,21 @@ function bindProfile(
 	request: WorkerDelegationRequest & { readonly profileId: string },
 	policy: WorkerModelPinPolicy,
 ): Bound {
-	let authority: WorkerDelegationAuthorityRequest | undefined;
-	try {
-		authority = request.authority && parseWorkerDelegationAuthorityRequest(request.authority);
-	} catch (error) {
-		return {
-			ok: false,
-			skipReason: `orchestration_authority_invalid:${error instanceof Error ? error.message : String(error)}`,
-		};
-	}
+	const parsed = admitWorkerAuthority(request.authority);
+	if (!parsed.ok) return parsed;
+	const { authority } = parsed;
 	const preset = ports.resolver().resolvePreset(request, undefined);
 	if (!preset.ok) return { ok: false, skipReason: preset.reason };
 	const role = authority?.role ?? preset.resolved.profile.role;
 	const pin = resolveWorkerModelPin(policy, role, request);
-	// A refusal names the pin that refused, as a worker's admission names it.
-	const pinLabel = pin?.tier === "leader" ? "leader" : role;
 	const bound = ports.resolver().bindPreset(preset.resolved, pin?.binding);
-	if (!bound.ok) return { ok: false, skipReason: pin ? pinnedModelSkipReason(pinLabel, bound.reason) : bound.reason };
+	if (!bound.ok) return { ok: false, skipReason: pinnedModelSkipReason(pin, role, bound.reason) };
 	const held = ports.resolveAuthority({
 		...(authority ? { authority } : {}),
 		base: bound.resolved,
 		...(pin ? { modelPin: pin.binding } : {}),
 	});
-	if (!held.ok)
-		return {
-			ok: false,
-			skipReason:
-				pin && held.reason.startsWith("orchestration_model_unavailable:")
-					? pinnedModelSkipReason(pinLabel, held.reason)
-					: held.reason,
-		};
+	if (!held.ok) return { ok: false, skipReason: pinnedModelSkipReason(pin, role, held.reason) };
 	if (!ports.isModelAllowed(held.shipment.model)) return { ok: false, skipReason: "worker_model_disallowed" };
 	return { ok: true, written: preset.resolved.profile, shipment: held.shipment };
 }
@@ -136,37 +119,24 @@ export function compileBotSessionContract(
 	if (verifier.shipment && !ports.isModelAllowed(verifier.shipment.model))
 		return { ok: false, skipReason: "independent_verifier_unavailable:worker_model_disallowed" };
 	const plan = ports.plan(bound.shipment.profile, settings);
-	let shipment = bindCompiledToolSurface(
-		bound.shipment,
-		plan.toolManifests.map((manifest) => manifest.toolName),
-	);
 	const verifierPlan = verifier.shipment && ports.plan(verifier.shipment.profile, settings);
-	const verifierShipment =
-		verifier.shipment &&
-		verifierPlan &&
-		bindCompiledToolSurface(
-			verifier.shipment,
-			verifierPlan.toolManifests.map((manifest) => manifest.toolName),
-		);
-	if (verifierShipment) shipment = bindCompiledVerifierIdentity(shipment, verifierShipment.profile.profileId);
-	if (request.botSoul !== undefined) {
-		const withSoul = bindBotSoul(shipment, request.botSoul, ports.systemPromptMaxChars(shipment.model));
-		if (!withSoul.ok) return withSoul;
-		shipment = withSoul.shipment;
-	}
-	const resources = selectWorkerResourcePointers(
-		shipment.resourcePointers,
-		shipment.resourcePointers.map((pointer) => pointer.id),
+	const compiledVerifier =
+		verifier.shipment && verifierPlan
+			? { shipment: bindCompiledToolSurface(verifier.shipment, verifierPlan), plan: verifierPlan }
+			: undefined;
+	const compiled = bindCompiledWorker(
+		bindCompiledToolSurface(bound.shipment, plan),
+		compiledVerifier?.shipment,
+		request.botSoul,
+		request.botSoul === undefined ? undefined : ports.systemPromptMaxChars(bound.shipment.model),
 	);
+	if (!compiled.ok) return compiled;
+	const { shipment } = compiled;
+	const resources = selectWorkerResourcePointers(shipment.resourcePointers);
 	if (!resources.ok) return { ok: false, skipReason: resources.reason };
 	const materialized = materializeWorkerResourceBundle(resources.pointers);
 	if (!materialized.ok) return { ok: false, skipReason: `worker_resource_materialization_${materialized.code}` };
-	const contract = createWorkerExecutionContract({
-		worker: { ...shipment, authority: workerExecutionAuthorityFromPlan(plan) },
-		...(verifierShipment && verifierPlan
-			? { verifier: { ...verifierShipment, authority: workerExecutionAuthorityFromPlan(verifierPlan) } }
-			: {}),
-	});
+	const contract = workerExecutionContractFromPlans(shipment, plan, compiledVerifier);
 	return {
 		ok: true,
 		profile: bound.written,

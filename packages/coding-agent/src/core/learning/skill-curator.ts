@@ -16,7 +16,7 @@ import { MAX_ACTIVE_SKILL_BODY_BYTES, MAX_SKILL_FRONTMATTER_BYTES } from "../ski
 import { jaccard, tokenize } from "../tools/skill-audit.ts";
 import { withFileLock, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 /** Per-promoted-skill signal the proposal logic reasons over. Pure data — no I/O. */
 export interface PromotedSkillInfo {
@@ -132,13 +132,7 @@ function definitionArchiveDigest(directory: string, name: string): string | unde
 	const marker = join(directory, DEFINITION_ARCHIVE_MARKER);
 	if (!existsSync(marker)) return undefined;
 	const value: unknown = JSON.parse(readBoundedTextFileSync(marker, 1024, "Skill archive marker"));
-	if (
-		!isPlainRecord(value) ||
-		value.version !== 1 ||
-		value.name !== name ||
-		typeof value.digest !== "string" ||
-		!/^[a-f0-9]{64}$/.test(value.digest)
-	) {
+	if (!isPlainRecord(value) || value.version !== 1 || value.name !== name || !isSha256Hex(value.digest)) {
 		throw new Error("Invalid skill definition archive marker");
 	}
 	return value.digest;

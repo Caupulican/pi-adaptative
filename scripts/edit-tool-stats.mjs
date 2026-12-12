@@ -3,71 +3,20 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import {
+	assistantMessageKey,
 	assistantRecordIdentity,
 	assistantToolCalls,
-	DEFAULT_SESSIONS_DIR,
+	DEFAULT_TOP,
 	formatInt,
 	formatPartPercent as formatPercent,
-	groupBy,
-	runMain,
+	messageText,
+	quantiles,
 	runToolStatsCli,
 	scanSessionJsonl,
 	sessionScanHeaderLines,
 } from "./session-stats-common.mjs";
 
 const DEFAULT_ACTIVE_EDIT_EXTENSION_PATH = path.join(homedir(), ".pi/agent/extensions/edit.ts");
-const DEFAULT_TOP = 20;
-
-function parseArgs(argv) {
-	const options = {
-		sessionsDir: DEFAULT_SESSIONS_DIR,
-		json: false,
-		includeRecords: false,
-		failedOnly: false,
-		modelFilter: undefined,
-		extFilter: undefined,
-		top: DEFAULT_TOP,
-		help: false,
-		allSessions: false,
-		since: undefined,
-		autoSincePath: DEFAULT_ACTIVE_EDIT_EXTENSION_PATH,
-	};
-
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i];
-		if (arg === "--help" || arg === "-h") {
-			options.help = true;
-		} else if (arg === "--json") {
-			options.json = true;
-		} else if (arg === "--include-records") {
-			options.includeRecords = true;
-		} else if (arg === "--failed-only") {
-			options.failedOnly = true;
-		} else if (arg === "--model") {
-			options.modelFilter = argv[++i];
-		} else if (arg === "--ext") {
-			options.extFilter = argv[++i]?.toLowerCase();
-		} else if (arg === "--top") {
-			const value = Number.parseInt(argv[++i] ?? "", 10);
-			if (!Number.isFinite(value) || value <= 0) {
-				throw new Error("--top must be a positive integer");
-			}
-			options.top = value;
-		} else if (arg === "--sessions-dir") {
-			options.sessionsDir = argv[++i];
-		} else if (arg === "--all-sessions") {
-			options.allSessions = true;
-		} else if (arg === "--since") {
-			options.since = argv[++i];
-		} else if (arg === "--auto-since-path") {
-			options.autoSincePath = argv[++i];
-		} else {
-			throw new Error(`Unknown argument: ${arg}`);
-		}
-	}
-
-	return options;
-}
 
 function printHelp() {
 	console.log(`Usage: node scripts/edit-tool-stats.mjs [options]
@@ -85,10 +34,6 @@ Options:
   --include-records      Include raw records in JSON output
   -h, --help             Show this help
 `);
-}
-
-function formatIso(ms) {
-	return new Date(ms).toISOString();
 }
 
 function getPathExtension(filePath) {
@@ -156,22 +101,6 @@ function analyzeReplacement(oldText, newText) {
 	};
 }
 
-function median(numbers) {
-	return quantile(numbers, 0.5);
-}
-
-function quantile(numbers, q) {
-	const finite = numbers.filter((value) => Number.isFinite(value)).sort((a, b) => a - b);
-	if (finite.length === 0) return null;
-	if (finite.length === 1) return finite[0];
-	const position = (finite.length - 1) * q;
-	const lower = Math.floor(position);
-	const upper = Math.ceil(position);
-	if (lower === upper) return finite[lower];
-	const weight = position - lower;
-	return finite[lower] * (1 - weight) + finite[upper] * weight;
-}
-
 function formatRatio(value) {
 	if (value === null) return "no-core-change";
 	if (!Number.isFinite(value)) return "∞";
@@ -184,15 +113,6 @@ function formatBytes(value) {
 	if (value < 1024) return `${value}B`;
 	if (value < 1024 * 1024) return `${(value / 1024).toFixed(value >= 10 * 1024 ? 0 : 1)}KB`;
 	return `${(value / (1024 * 1024)).toFixed(1)}MB`;
-}
-
-function extractTextContent(content) {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.filter((block) => block?.type === "text" && typeof block.text === "string")
-		.map((block) => block.text)
-		.join("\n");
 }
 
 function classifyErrorKind(text, isError, matchedResult) {
@@ -232,7 +152,7 @@ function analyzeToolArguments(args) {
 		const perEdit = normalizedArgs.edits.map((edit) =>
 			analyzeReplacement(typeof edit?.oldText === "string" ? edit.oldText : "", typeof edit?.newText === "string" ? edit.newText : "")
 		);
-		const inflations = perEdit.map((edit) => edit.inflationRatio).filter((value) => value !== null);
+		const [medianEditInflationRatio, maxEditInflationRatio] = inflationQuantiles(perEdit, 0.5, 1);
 		const totals = perEdit.reduce(
 			(acc, edit) => ({
 				oldBytes: acc.oldBytes + edit.oldBytes,
@@ -269,8 +189,8 @@ function analyzeToolArguments(args) {
 			editsCount: normalizedArgs.edits.length,
 			...totals,
 			inflationRatio: totals.coreBytes === 0 ? null : totals.totalEditBytes / totals.coreBytes,
-			medianEditInflationRatio: median(inflations),
-			maxEditInflationRatio: inflations.length > 0 ? Math.max(...inflations) : null,
+			medianEditInflationRatio,
+			maxEditInflationRatio,
 			perEdit,
 		};
 	}
@@ -291,58 +211,67 @@ function analyzeToolArguments(args) {
 	};
 }
 
-function groupCounts(records, keyFn) {
+function groupCounts(records, field, keyFn) {
 	const counts = new Map();
 	for (const record of records) {
 		const key = keyFn(record);
 		counts.set(key, (counts.get(key) ?? 0) + 1);
 	}
-	return counts;
+	return [...counts]
+		.sort(([a, x], [b, y]) => y - x || a.localeCompare(b))
+		.map(([key, count]) => ({ [field]: key, count }));
 }
 
-function collectInflations(records) {
-	return records.map((record) => record.inflationRatio).filter((value) => value !== null);
+function inflationQuantiles(records, ...ranks) {
+	return quantiles(records.map((record) => record.inflationRatio), ...ranks);
+}
+
+function editOutcomes(records) {
+	let success = 0;
+	let failed = 0;
+	for (const record of records) {
+		if (record.success === true) success++;
+		else if (record.success === false) failed++;
+	}
+	const resolved = success + failed;
+	return {
+		calls: records.length, resolved, success, failed, unresolved: records.length - resolved,
+		successRate: resolved === 0 ? null : success / resolved,
+		failureRate: resolved === 0 ? null : failed / resolved,
+	};
 }
 
 function summarizeGroups(records, keyFn) {
-	return [...groupBy(records, keyFn).entries()]
+	return [...Map.groupBy(records, keyFn).entries()]
 		.map(([key, group]) => {
-			const resolved = group.filter((record) => record.success !== null);
-			const success = resolved.filter((record) => record.success).length;
-			const failed = resolved.filter((record) => record.success === false).length;
+			const { resolved, success, failed, unresolved, successRate } = editOutcomes(group);
 			const multi = group.filter((record) => record.mode === "multi").length;
-			const inflations = collectInflations(group);
+			const [medianInflation, p95Inflation] = inflationQuantiles(group, 0.5, 0.95);
 			return {
 				key,
 				calls: group.length,
-				resolved: resolved.length,
+				resolved,
 				success,
 				failed,
-				unresolved: group.length - resolved.length,
+				unresolved,
 				multi,
 				multiRate: group.length === 0 ? null : multi / group.length,
-				successRate: resolved.length === 0 ? null : success / resolved.length,
-				medianInflation: quantile(inflations, 0.5),
-				p95Inflation: quantile(inflations, 0.95),
+				successRate,
+				medianInflation,
+				p95Inflation,
 			};
 		})
 		.sort((a, b) => b.calls - a.calls || a.key.localeCompare(b.key));
 }
 
 function buildSameFileClusterStats(records) {
-	const groups = new Map();
-	for (const record of records) {
-		const key = `${record.sessionFile}::${record.assistantEntryId}::${record.path}`;
-		if (!groups.has(key)) groups.set(key, []);
-		groups.get(key).push(record);
-	}
-
+	const groups = Map.groupBy(records, (record) => `${assistantMessageKey(record)}::${record.path}`);
 	const clusters = [...groups.values()].filter((group) => group.length >= 2);
-	const assistantMessagesWithCluster = new Set(clusters.map((group) => `${group[0].sessionFile}::${group[0].assistantEntryId}`));
+	const assistantMessagesWithCluster = new Set(clusters.map((group) => assistantMessageKey(group[0])));
 	const assistantMessagesWithMultiEdit = new Set(
 		records
 			.filter((record) => record.mode === "multi" && record.editsCount > 1)
-			.map((record) => `${record.sessionFile}::${record.assistantEntryId}`)
+			.map(assistantMessageKey)
 	);
 	const callsInsideClusters = clusters.reduce((sum, group) => sum + group.length, 0);
 
@@ -367,17 +296,8 @@ function buildInflationBuckets(records) {
 	];
 
 	return buckets.map((bucket) => {
-		const bucketRecords = records.filter(bucket.test);
-		const resolved = bucketRecords.filter((record) => record.success !== null);
-		const failed = resolved.filter((record) => record.success === false).length;
-		return {
-			key: bucket.key,
-			label: bucket.label,
-			count: bucketRecords.length,
-			resolved: resolved.length,
-			failed,
-			failureRate: resolved.length === 0 ? null : failed / resolved.length,
-		};
+		const { calls, resolved, failed, failureRate } = editOutcomes(records.filter(bucket.test));
+		return { key: bucket.key, label: bucket.label, count: calls, resolved, failed, failureRate };
 	});
 }
 
@@ -414,64 +334,27 @@ function buildWorstExamples(records, top) {
 }
 
 function buildSummary(records, meta, options) {
-	const uniqueAssistantMessages = new Set(records.map((record) => `${record.sessionFile}::${record.assistantEntryId}`)).size;
-	const resolved = records.filter((record) => record.success !== null);
-	const success = resolved.filter((record) => record.success).length;
-	const failed = resolved.filter((record) => record.success === false).length;
-	const unresolved = records.length - resolved.length;
-	const single = records.filter((record) => record.mode === "single").length;
-	const multi = records.filter((record) => record.mode === "multi").length;
-	const modeStats = ["single", "multi"].map((mode) => {
-		const modeRecords = records.filter((record) => record.mode === mode);
-		const modeResolved = modeRecords.filter((record) => record.success !== null);
-		const modeSuccess = modeResolved.filter((record) => record.success).length;
-		const modeFailed = modeResolved.filter((record) => record.success === false).length;
-		return {
-			mode,
-			calls: modeRecords.length,
-			resolved: modeResolved.length,
-			success: modeSuccess,
-			failed: modeFailed,
-			unresolved: modeRecords.length - modeResolved.length,
-			successRate: modeResolved.length === 0 ? null : modeSuccess / modeResolved.length,
-			failureRate: modeResolved.length === 0 ? null : modeFailed / modeResolved.length,
-		};
-	});
+	const uniqueAssistantMessages = new Set(records.map(assistantMessageKey)).size;
+	const { resolved, success, failed, unresolved } = editOutcomes(records);
+	const modeStats = ["single", "multi"].map((mode) => ({
+		mode,
+		...editOutcomes(records.filter((record) => record.mode === mode)),
+	}));
 	const multiEditLengthBuckets = [
 		{ key: "1", label: "edits.length === 1", test: (record) => record.mode === "multi" && record.editsCount === 1 },
 		{ key: "2", label: "edits.length === 2", test: (record) => record.mode === "multi" && record.editsCount === 2 },
 		{ key: "3plus", label: "edits.length >= 3", test: (record) => record.mode === "multi" && record.editsCount >= 3 },
-	].map((bucket) => {
-		const bucketRecords = records.filter(bucket.test);
-		const bucketResolved = bucketRecords.filter((record) => record.success !== null);
-		const bucketSuccess = bucketResolved.filter((record) => record.success).length;
-		const bucketFailed = bucketResolved.filter((record) => record.success === false).length;
-		return {
-			key: bucket.key,
-			label: bucket.label,
-			calls: bucketRecords.length,
-			resolved: bucketResolved.length,
-			success: bucketSuccess,
-			failed: bucketFailed,
-			unresolved: bucketRecords.length - bucketResolved.length,
-			successRate: bucketResolved.length === 0 ? null : bucketSuccess / bucketResolved.length,
-			failureRate: bucketResolved.length === 0 ? null : bucketFailed / bucketResolved.length,
-		};
-	});
-	const argStyles = [...groupCounts(records, (record) => record.argStyle).entries()]
-		.map(([style, count]) => ({ style, count }))
-		.sort((a, b) => b.count - a.count || a.style.localeCompare(b.style));
+	].map(({ key, label, test }) => ({ key, label, ...editOutcomes(records.filter(test)) }));
+	const argStyles = groupCounts(records, "style", (record) => record.argStyle);
 	const providerStats = summarizeGroups(records, (record) => record.providerModel);
 	const extensionStats = summarizeGroups(records, (record) => record.extension);
-	const inflations = collectInflations(records);
+	const [median, p90, p95, p99] = inflationQuantiles(records, 0.5, 0.9, 0.95, 0.99);
 	const noCoreChange = records.filter((record) => record.inflationRatio === null).length;
 	const pathologicalThresholds = [10, 25, 100].map((threshold) => ({
 		threshold,
 		count: records.filter((record) => record.inflationRatio !== null && record.inflationRatio >= threshold).length,
 	}));
-	const failureKinds = [...groupCounts(records.filter((record) => record.success === false), (record) => record.errorKind ?? "other").entries()]
-		.map(([kind, count]) => ({ kind, count }))
-		.sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind));
+	const failureKinds = groupCounts(records.filter((record) => record.success === false), "kind", (record) => record.errorKind ?? "other");
 
 	return {
 		filters: {
@@ -479,25 +362,15 @@ function buildSummary(records, meta, options) {
 			extension: options.extFilter ?? null,
 			failedOnly: options.failedOnly,
 		},
-		scan: {
-			sessionsDir: meta.sessionsDir,
-			sessionFilesScanned: meta.sessionFilesScanned,
-			sessionFilesIncluded: meta.sessionFilesIncluded,
-			sessionFilesSkippedOlderThanSince: meta.sessionFilesSkippedOlderThanSince,
-			sessionFilesWithEditCalls: meta.sessionFilesWithEditCalls,
-			since: meta.since ? { ms: meta.since.ms, iso: formatIso(meta.since.ms), source: meta.since.source } : null,
-			malformedLines: meta.malformedLines,
-			unmatchedToolResults: meta.unmatchedToolResults,
-		},
+		scan: meta,
 		counts: {
 			assistantMessagesWithEditCalls: uniqueAssistantMessages,
 			totalEditCalls: records.length,
-			resolvedEditCalls: resolved.length,
+			resolvedEditCalls: resolved,
 			success,
 			failed,
 			unresolved,
-			single,
-			multi,
+			...Object.fromEntries(modeStats.map(({ mode, calls }) => [mode, calls])),
 			noCoreChange,
 		},
 		modeStats,
@@ -506,10 +379,7 @@ function buildSummary(records, meta, options) {
 		providerStats,
 		extensionStats,
 		inflation: {
-			median: quantile(inflations, 0.5),
-			p90: quantile(inflations, 0.9),
-			p95: quantile(inflations, 0.95),
-			p99: quantile(inflations, 0.99),
+			median, p90, p95, p99,
 			pathologicalThresholds,
 			hugeReplacements: buildHugeReplacementStats(records),
 			failureByBucket: buildInflationBuckets(records),
@@ -549,17 +419,19 @@ function printHumanReport(summary) {
 	console.log(`  single replacement: ${formatInt(counts.single)}  ${formatPercent(counts.single, counts.totalEditCalls)}`);
 	console.log(`  multi-edit (edits): ${formatInt(counts.multi)}  ${formatPercent(counts.multi, counts.totalEditCalls)}`);
 
+	const outcomeRate = (count, resolved) => formatPercent(count, resolved).padStart(resolved === 0 ? 0 : 6);
+	const outcomes = ({ success, failed, resolved }) => `success=${outcomeRate(success, resolved)} failed=${outcomeRate(failed, resolved)}`;
 	console.log("\nFailures by edit type");
 	for (const mode of modeStats) {
 		console.log(
-			`  ${mode.mode.padEnd(6)} calls=${formatInt(mode.calls).padStart(4)} success=${mode.successRate === null ? "n/a" : formatPercent(mode.success, mode.resolved).padStart(6)} failed=${mode.failureRate === null ? "n/a" : formatPercent(mode.failed, mode.resolved).padStart(6)} unresolved=${formatInt(mode.unresolved)}`
+			`  ${mode.mode.padEnd(6)} calls=${formatInt(mode.calls).padStart(4)} ${outcomes(mode)} unresolved=${formatInt(mode.unresolved)}`
 		);
 	}
 
 	console.log("\nMulti-edit bucket split");
 	for (const bucket of multiEditLengthBuckets) {
 		console.log(
-			`  ${bucket.label.padEnd(20)} ${formatInt(bucket.calls).padStart(4)} calls  success=${bucket.successRate === null ? "n/a" : formatPercent(bucket.success, bucket.resolved).padStart(6)} failed=${bucket.failureRate === null ? "n/a" : formatPercent(bucket.failed, bucket.resolved).padStart(6)}`
+			`  ${bucket.label.padEnd(20)} ${formatInt(bucket.calls).padStart(4)} calls  ${outcomes(bucket)}`
 		);
 	}
 
@@ -572,15 +444,15 @@ function printHumanReport(summary) {
 		return [
 			`  ${group.key}`,
 			`    calls: ${formatInt(group.calls)}`,
-			`    success: ${group.successRate === null ? "n/a" : formatPercent(group.success, group.resolved)}`,
-			`    multi-edit: ${group.multiRate === null ? "n/a" : formatPercent(group.multi, group.calls)}`,
+			`    success: ${formatPercent(group.success, group.resolved)}`,
+			`    multi-edit: ${formatPercent(group.multi, group.calls)}`,
 			`    median inflation: ${formatRatio(group.medianInflation)}`,
 			`    p95 inflation: ${formatRatio(group.p95Inflation)}`,
 		].join("\n");
 	});
 
 	printGroupTable("By file extension", extensionStats, (group) => {
-		return `  ${group.key.padEnd(10)} calls=${formatInt(group.calls).padStart(6)}  success=${group.successRate === null ? "n/a" : formatPercent(group.success, group.resolved).padStart(6)}  medianInflation=${formatRatio(group.medianInflation)}`;
+		return `  ${group.key.padEnd(10)} calls=${formatInt(group.calls).padStart(6)}  success=${outcomeRate(group.success, group.resolved)}  medianInflation=${formatRatio(group.medianInflation)}`;
 	});
 
 	console.log("\nContext inflation");
@@ -619,7 +491,7 @@ function printHumanReport(summary) {
 
 	console.log("\nFailure rate by inflation bucket");
 	for (const bucket of inflation.failureByBucket) {
-		console.log(`  ${bucket.label.padEnd(14)} ${bucket.failureRate === null ? "n/a" : formatPercent(bucket.failed, bucket.resolved).padStart(6)}  (${formatInt(bucket.count)} calls)`);
+		console.log(`  ${bucket.label.padEnd(14)} ${outcomeRate(bucket.failed, bucket.resolved)}  (${formatInt(bucket.count)} calls)`);
 	}
 
 	console.log(`\nWorst ${formatInt(worstExamples.length)} examples`);
@@ -677,7 +549,7 @@ async function scanSessions(sessionsDir, since) {
 					unmatchedToolResults++;
 					return;
 				}
-				const text = extractTextContent(message.content);
+				const text = messageText(message.content, "\n");
 				record.matchedResult = true;
 				record.success = message.isError === true ? false : true;
 				record.resultSummary = text;
@@ -696,32 +568,20 @@ async function scanSessions(sessionsDir, since) {
 		},
 	});
 
-	return { records, meta: { ...meta, sessionFilesWithEditCalls, since, unmatchedToolResults } };
+	const { malformedLines, ...scan } = meta;
+	return { records, meta: { ...scan, sessionFilesWithEditCalls, since, malformedLines, unmatchedToolResults } };
 }
 
-function applyFilters(records, options) {
-	return records.filter((record) => {
-		if (options.modelFilter && !record.providerModel.toLowerCase().includes(options.modelFilter.toLowerCase())) {
-			return false;
-		}
-		if (options.extFilter && record.extension !== options.extFilter) {
-			return false;
-		}
-		if (options.failedOnly && record.success !== false) {
-			return false;
-		}
-		return true;
-	});
-}
-
-function printRun({ options, records, summary }) {
-	if (options.json) {
-		const output = options.includeRecords ? { summary, records } : { summary };
-		console.log(JSON.stringify(output, null, 2));
-		return;
-	}
-
-	printHumanReport(summary);
-}
-
-runMain(() => runToolStatsCli(process.argv.slice(2), { parseArgs, printHelp, scanSessions, applyFilters, buildSummary }, printRun));
+runToolStatsCli({
+	defaults: { autoSincePath: DEFAULT_ACTIVE_EDIT_EXTENSION_PATH, failedOnly: false },
+	parseSpecific(arg, index, argv, options) {
+		if (arg === "--failed-only") options.failedOnly = true;
+		else if (arg === "--ext") options.extFilter = argv[++index]?.toLowerCase();
+		else return null;
+		return index;
+	},
+	includeRecord(record, options) {
+		return (!options.extFilter || record.extension === options.extFilter) && (!options.failedOnly || record.success === false);
+	},
+	printHelp, scanSessions, buildSummary, printHumanReport,
+});

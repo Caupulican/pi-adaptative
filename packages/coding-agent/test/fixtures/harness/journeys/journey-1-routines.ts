@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { expect } from "vitest";
-import { configFile, ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
+import { botTeamStoreFile, configFile, ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
 import { GH_CREDENTIAL_NAMES, parseDaemonGhCredentials } from "../../../../src/core/daemon-environment.ts";
 import { BOT_DAEMON_COMMAND } from "../../../../src/core/delegation/bot-daemon-command.ts";
@@ -32,7 +32,6 @@ import { OrchestrationEventStore } from "../../../../src/core/orchestration/even
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import type { AwayEventSourceFactory } from "../../../../src/core/routines/away-event-feed.ts";
 import {
-	MAX_ROUTINE_INSTANT_MS,
 	ROUTINE_AWAY_SPEND_REFUSAL,
 	type RoutineIntakeBatch,
 	type RoutineOccurrence,
@@ -52,6 +51,7 @@ import {
 	parentInputOf,
 	parentInputOriginalDetails,
 } from "../../../../src/kernel/session/parent-input-ledger.ts";
+import { MAX_DATE_EPOCH_MS } from "../../../../src/kernel/utils/bounded-value.ts";
 import { calls, createBarrier, HARNESS_PROVIDER, type ScriptedRequest, text } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, SCRIPTED_TRACKS, withDeadline } from "../session-fixture.ts";
 import { runJourney1AwayService } from "./journey-1-away-service.ts";
@@ -249,7 +249,7 @@ export async function runJourney1RoutinesPhase(world: HarnessWorld): Promise<voi
 				action: "create",
 				routineId: "out-of-range-interval",
 				prompt: original,
-				schedule: { kind: "interval", intervalMs: MAX_ROUTINE_INSTANT_MS },
+				schedule: { kind: "interval", intervalMs: MAX_DATE_EPOCH_MS },
 				profileId: profile.profileId,
 			},
 			true,
@@ -367,6 +367,35 @@ export async function runJourney1RoutinesPhase(world: HarnessWorld): Promise<voi
 		await root.session.backgroundLanes.tickPersistentRoutines();
 		expect(occurrences()[0]?.phase).toBe("uncertain");
 		expect(occurrences()[0]?.result?.delivery).toBe("acknowledged");
+		// Resolve once while this is still the latest run. The main journey resolves after a newer claim.
+		const resolutionDir = `${agentDir}-resolved`;
+		world.io.seed(botTeamStoreFile(resolutionDir), world.io.peekFile(botTeamStoreFile(agentDir))!);
+		const resolvedStore = new PersistentBotTeamStore(resolutionDir);
+		try {
+			const resolution = {
+				occurrenceId: admitted.occurrenceId,
+				claimToken: admitted.claim!.token,
+				dispatchKey: admitted.dispatchKey!,
+				executionRef: admitted.executionRef!,
+				outcome: "failed" as const,
+				recipient: admitted.parentOrigin.sessionId,
+				nowMs: world.timers.port("routines").now(),
+				summary: "The admitted run failed.",
+			};
+			resolvedStore.resolveUncertainRoutineOccurrence(resolution);
+			resolvedStore.resolveUncertainRoutineOccurrence(resolution);
+			expect(resolvedStore.getRoutine(routineId)).toMatchObject({
+				lastStatus: "failed",
+				lastSummary: resolution.summary,
+				failureStreak: 1,
+			});
+			expect(resolvedStore.listRoutineOccurrences({ routineId })[0]).toMatchObject({
+				priorUncertaintyResult: { delivery: "acknowledged" },
+				result: { delivery: "pending" },
+			});
+		} finally {
+			resolvedStore.dispose();
+		}
 		world.provider.enqueue("worker-a", workerReply("scheduled-routine", replacement, scheduledRelease.promise));
 		const deferred = createBarrier();
 		const stopObservingDeferral = store().subscribe(() => {

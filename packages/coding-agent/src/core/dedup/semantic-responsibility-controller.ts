@@ -7,18 +7,19 @@
 import { randomUUID } from "node:crypto";
 import { noulProbability, readNoul } from "../decision/noul.ts";
 import { DUPLICATE_INTRODUCED_CUT } from "../decision/thresholds.ts";
+import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import type { SystemOneSteeringPlane } from "../steering/system-one-steering-plane.ts";
 import { SteeringProtocolError } from "../steering/types.ts";
 import { noulHolds } from "../system-one/policy.ts";
 import type { CandidateDiscoveryService } from "./candidate-discovery.ts";
 import type { ResponsibilityRegistry } from "./responsibility-registry.ts";
 import type {
-	DispositionOutcome,
 	PostMutationDedupVerdict,
 	ResponsibilityDisposition,
 	ResponsibilityRecord,
 	ResponsibilityStatement,
 } from "./types.ts";
+import { readDisposition } from "./types.ts";
 import type { WaiverStore } from "./waiver-store.ts";
 
 export class SemanticDuplicateResponsibilityError extends Error {
@@ -60,7 +61,6 @@ export class SemanticResponsibilityController {
 	private readonly discovery: CandidateDiscoveryService;
 	readonly waivers: WaiverStore;
 	private readonly mechanicalCloneGate?: SemanticResponsibilityControllerDeps["mechanicalCloneGate"];
-	private readonly dispositions = new Map<string, ResponsibilityDisposition>();
 
 	constructor(deps: SemanticResponsibilityControllerDeps) {
 		this.steering = deps.steering;
@@ -68,6 +68,34 @@ export class SemanticResponsibilityController {
 		this.discovery = deps.discovery;
 		this.waivers = deps.waivers;
 		this.mechanicalCloneGate = deps.mechanicalCloneGate;
+	}
+
+	get discoveryMethods(): readonly string[] {
+		return this.discovery.discoveryMethods;
+	}
+
+	private async discover(proposed: ResponsibilityStatement, checkpoint: "JEV-041" | "JEV-043") {
+		const candidates = await this.discovery.findCandidates(proposed);
+		const { coverage } = candidates;
+		if (!coverage?.succeededMethods.length || coverage.coverageClass === "failed") {
+			throw new SteeringProtocolError(
+				"Candidate discovery failed completely; cannot prove semantic uniqueness (PH-139)",
+				checkpoint,
+			);
+		}
+		return {
+			candidates,
+			evidence: {
+				candidates: candidates.map((candidate) => candidate.compact),
+				coverage: {
+					...coverage,
+					failures: coverage.failures.map(({ method, error }) => ({
+						method,
+						error: boundedRedactedDiagnosticText(error) ?? "Discovery failed",
+					})),
+				},
+			},
+		};
 	}
 
 	/**
@@ -86,34 +114,20 @@ export class SemanticResponsibilityController {
 			throw new Error("Pre-implementation responsibility check aborted.");
 		}
 
-		const evidenceRevision = input.evidenceRevision ?? 1;
-
-		// 1. Deterministic candidate discovery (bounded to 12)
-		const candidates = await this.discovery.findCandidates(input.proposed);
-
-		// PH-139: Discovery failure cannot prove unique
-		if (candidates.coverage?.coverageClass === "failed") {
-			throw new SteeringProtocolError(
-				"Candidate discovery failed completely; cannot prove semantic uniqueness (PH-139)",
-				"JEV-041",
-			);
-		}
+		const scope = {
+			objectiveId: input.objectiveId,
+			taskId: input.taskId,
+			evidenceRevision: input.evidenceRevision ?? 1,
+			signal: input.signal,
+		};
+		const { candidates, evidence } = await this.discover(input.proposed, "JEV-041");
+		const sourceRevision = input.sourceRevision ?? this.registry.getRevision();
 
 		// 2. JEV-041: Pre-implementation semantic uniqueness
 		const preCert = await this.steering.requireCertificate(
 			"JEV-041",
-			{
-				proposed: input.proposed,
-				candidates: candidates.map((c) => c.compact),
-				sourceRevision: input.sourceRevision ?? this.registry.getRevision(),
-			},
-			{
-				objectiveId: input.objectiveId,
-				taskId: input.taskId,
-				evidenceRevision,
-				signal: input.signal,
-				requirePass: false,
-			},
+			{ proposed: input.proposed, ...evidence, sourceRevision },
+			{ ...scope, requirePass: false },
 		);
 
 		if (preCert.directive === "retrieve_more") {
@@ -123,40 +137,15 @@ export class SemanticResponsibilityController {
 		// 3. JEV-042: Responsibility disposition
 		const dispCert = await this.steering.requireCertificate(
 			"JEV-042",
-			{
-				proposed: input.proposed,
-				candidates: candidates.map((c) => c.compact),
-				preflightResult: preCert.answers,
-			},
-			{
-				objectiveId: input.objectiveId,
-				taskId: input.taskId,
-				evidenceRevision,
-				signal: input.signal,
-			},
+			{ proposed: input.proposed, ...evidence, preflightResult: preCert.answers },
+			scope,
 		);
 
 		// PH-140: Missing disposition fails (never default to unique)
-		const dispositionChoice = (dispCert.answers.recommended_disposition as { choice?: string })?.choice;
-		if (!dispositionChoice) {
-			throw new SteeringProtocolError("Missing recommended_disposition in JEV-042 certificate (PH-140)", "JEV-042");
-		}
-
-		let outcome: DispositionOutcome = "unique";
-		if (
-			dispositionChoice === "reuse_existing" ||
-			dispositionChoice === "extend_existing" ||
-			dispositionChoice === "extract_shared" ||
-			dispositionChoice === "separate_required" ||
-			dispositionChoice === "insufficient_evidence"
-		) {
-			outcome = dispositionChoice;
-		}
-
-		let targetResponsibilityId: string | null = null;
-		if (candidates.length > 0 && outcome !== "unique") {
-			targetResponsibilityId = candidates[0].id;
-		}
+		const outcome = readDisposition(dispCert.answers.recommended_disposition);
+		if (!outcome)
+			throw new SteeringProtocolError("Invalid recommended_disposition in JEV-042 certificate (PH-140)", "JEV-042");
+		if (outcome === "insufficient_evidence") throw new ResponsibilityEvidenceInsufficientError();
 
 		// Check waiver if separate_required or duplicate
 		let waiverId: string | null = null;
@@ -169,12 +158,7 @@ export class SemanticResponsibilityController {
 					waiver,
 					proposed: input.proposed,
 				},
-				{
-					objectiveId: input.objectiveId,
-					taskId: input.taskId,
-					evidenceRevision,
-					signal: input.signal,
-				},
+				scope,
 			);
 
 			// PH-141: JEV-045 must include a positive waiver_valid judgment
@@ -208,12 +192,10 @@ export class SemanticResponsibilityController {
 			proposed_responsibility: input.proposed.statement,
 			candidate_ids: candidates.map((c) => c.id),
 			outcome,
-			target_responsibility_id: targetResponsibilityId,
+			target_responsibility_id: outcome === "unique" ? null : (candidates[0]?.id ?? null),
 			certificate_refs: [preCert.certificate_id, dispCert.certificate_id],
 			waiver_id: waiverId,
 		};
-
-		this.dispositions.set(disposition.disposition_id, disposition);
 
 		if (outcome === "unique") {
 			const newRec: ResponsibilityRecord = {
@@ -226,7 +208,7 @@ export class SemanticResponsibilityController {
 				outputs: input.proposed.outputs ? [...input.proposed.outputs] : undefined,
 				side_effects: input.proposed.sideEffects ? [...input.proposed.sideEffects] : undefined,
 				invariants: input.proposed.invariants ? [...input.proposed.invariants] : undefined,
-				source_revision: input.sourceRevision ?? this.registry.getRevision(),
+				source_revision: sourceRevision,
 				evidence_refs: [dispCert.certificate_id],
 				uniqueness_certificate_id: dispCert.certificate_id,
 				status: "active",
@@ -254,14 +236,17 @@ export class SemanticResponsibilityController {
 		}
 
 		const evidenceRevision = input.evidenceRevision ?? 1;
-		const candidates = await this.discovery.findCandidates(input.responsibility);
+		const { candidates, evidence } = await this.discover(
+			{ ...input.responsibility, targetLocation: input.mutatedFile },
+			"JEV-043",
+		);
 
 		const cert = await this.steering.requireCertificate(
 			"JEV-043",
 			{
 				responsibility: input.responsibility,
 				mutatedFile: input.mutatedFile,
-				candidates: candidates.map((c) => c.compact),
+				...evidence,
 			},
 			{
 				objectiveId: input.objectiveId,
@@ -287,17 +272,17 @@ export class SemanticResponsibilityController {
 		const waiverApplies = waiver !== undefined && noulHolds(cert.answers.intentional_waiver_applies, "required_true");
 		const isUnintentionalDuplicate = duplicateIntroduced >= DUPLICATE_INTRODUCED_CUT && !waiverApplies;
 
-		const verdict: PostMutationDedupVerdict = {
+		return {
 			unintentionalDuplicate: isUnintentionalDuplicate,
 			duplicateResponsibilityId: candidates[0]?.id,
 			existingOwnerLocation: candidates[0]?.locations[0],
 			certificateId: cert.certificate_id,
 			reason: isUnintentionalDuplicate
 				? `Mutation introduced unintentional duplicate responsibility overlapping with ${candidates[0]?.id ?? "existing owner"}`
-				: "Responsibility uniqueness verified",
+				: evidence.coverage.coverageClass === "degraded"
+					? "No unauthorized duplicate found with limited discovery coverage"
+					: "Responsibility uniqueness verified",
 		};
-
-		return verdict;
 	}
 
 	/**

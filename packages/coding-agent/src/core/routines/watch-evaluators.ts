@@ -5,12 +5,12 @@
  * or a busy disk never produces an edge.
  */
 
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { access, lstat, readdir, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { globIterate } from "glob";
+import { sha256File } from "../../kernel/storage/bounded-file.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { runRequirementCheck } from "../goals/requirement-checks.ts";
 import { entryPath, readEntry } from "../process-matrix/store.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
@@ -64,10 +64,6 @@ export interface WatchSamplerDeps {
 	readonly agentDir: () => string;
 	readonly now: () => number;
 	readonly web?: PublicWebClient;
-}
-
-function digest(value: unknown): string {
-	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
 /**
@@ -190,7 +186,7 @@ export class WatchSampler {
 				: {
 						exists: matches.length > 0,
 						entries: matches.length,
-						state: wantState ? digest(["pattern", matches]) : undefined,
+						state: wantState ? sha256Json(["pattern", matches]) : undefined,
 					};
 		}
 		let stats: Awaited<ReturnType<typeof stat>>;
@@ -204,17 +200,17 @@ export class WatchSampler {
 			const listed = await this.listFolder(path, signal);
 			return listed === undefined
 				? undefined
-				: { exists: true, entries: listed.length, state: digest(["folder", listed]) };
+				: { exists: true, entries: listed.length, state: sha256Json(["folder", listed]) };
 		}
 		if (!stats.isFile()) return undefined;
 		if (!wantState) return { exists: true, size: stats.size };
 		const hashable = stats.size <= MAX_HASHED_FILE_BYTES && this.deps.admission.readsContent(path, worker);
-		const content = hashable ? await this.contentDigest(path, signal) : undefined;
+		const content = hashable ? await sha256File(path, signal, stats.size).catch(() => undefined) : undefined;
 		if (hashable && content === undefined) return undefined;
 		return {
 			exists: true,
 			size: stats.size,
-			state: digest(["file", stats.size, content ?? Math.floor(stats.mtimeMs)]),
+			state: sha256Json(["file", stats.size, content ?? Math.floor(stats.mtimeMs)]),
 		};
 	}
 
@@ -264,16 +260,6 @@ export class WatchSampler {
 			}
 		}
 		return entries.sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
-	}
-
-	private async contentDigest(path: string, signal: AbortSignal): Promise<string | undefined> {
-		try {
-			const hash = createHash("sha256");
-			for await (const chunk of createReadStream(path, { signal })) hash.update(chunk as Buffer);
-			return hash.digest("hex");
-		} catch {
-			return undefined;
-		}
 	}
 
 	private async process(condition: Extract<WatchCondition, { type: "process" }>): Promise<WatchSample | undefined> {

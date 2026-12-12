@@ -29,17 +29,20 @@ export function collectChangedPaths(statusOutput) {
 		.filter(Boolean);
 }
 
+function packageSubdirectories(repoRoot, parent) {
+	const path = join(repoRoot, parent);
+	if (!existsSync(path)) return [];
+	return readdirSync(path, { withFileTypes: true })
+		.filter((entry) => entry.isDirectory())
+		.map((entry) => posixJoin(parent, entry.name));
+}
+
 function workspacePackageRelDirs(repoRoot) {
 	const rootPkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf-8"));
 	const dirs = [];
 	for (const pattern of rootPkg.workspaces ?? []) {
 		if (pattern.endsWith("/*")) {
-			const parentRel = pattern.slice(0, -2);
-			const parentAbs = join(repoRoot, parentRel);
-			if (!existsSync(parentAbs)) continue;
-			for (const entry of readdirSync(parentAbs, { withFileTypes: true })) {
-				if (entry.isDirectory()) dirs.push(posixJoin(parentRel, entry.name));
-			}
+			dirs.push(...packageSubdirectories(repoRoot, pattern.slice(0, -2)));
 			continue;
 		}
 		if (existsSync(join(repoRoot, pattern))) dirs.push(pattern);
@@ -56,13 +59,9 @@ export function computeReleaseAllowlist(repoRoot = ".") {
 		if (existsSync(join(repoRoot, dir, "package-lock.json"))) allowlist.add(posixJoin(dir, "package-lock.json"));
 	}
 
-	const packagesDir = join(repoRoot, "packages");
-	if (existsSync(packagesDir)) {
-		for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
-			if (!entry.isDirectory()) continue;
-			const changelogRel = posixJoin("packages", entry.name, "CHANGELOG.md");
-			if (existsSync(join(repoRoot, changelogRel))) allowlist.add(changelogRel);
-		}
+	for (const dir of packageSubdirectories(repoRoot, "packages")) {
+		const changelogRel = posixJoin(dir, "CHANGELOG.md");
+		if (existsSync(join(repoRoot, changelogRel))) allowlist.add(changelogRel);
 	}
 
 	const aiSrcDir = join(repoRoot, "packages", "ai", "src");

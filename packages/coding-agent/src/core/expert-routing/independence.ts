@@ -7,6 +7,11 @@
 import type { ExpertBinding } from "./contracts.ts";
 import type { ExpertIndependenceLevel } from "./vocabulary.ts";
 
+/** Switching providers cannot make the same model an independent reviewer. */
+export function sameReviewModel(id: string, otherId: string | undefined): boolean {
+	return id === otherId;
+}
+
 export interface IndependenceValidationResult {
 	readonly valid: boolean;
 	readonly reason?: string;
@@ -115,116 +120,47 @@ export class TeamIndependenceValidator {
 			return { valid: true };
 		}
 
-		// 2. distinct_model: team cannot share same model ID
-		if (level === "distinct_model") {
-			const models = new Set<string>();
-			for (const b of bindings) {
-				const modelRef = `${b.provider}/${b.model_id}`;
-				if (models.has(modelRef) || models.has(b.model_id)) {
-					return {
-						valid: false,
-						reason: `Team contains duplicate model '${modelRef}' violating distinct_model`,
-					};
-				}
-				models.add(modelRef);
-				models.add(b.model_id);
-			}
-
-			// If prior bindings provided (e.g. verifier verifying implementer)
-			if (options?.priorBindings && options.priorBindings.length > 0) {
-				for (const b of bindings) {
-					for (const prior of options.priorBindings) {
-						if (b.model_id === prior.model_id && b.provider === prior.provider) {
-							return {
-								valid: false,
-								reason: `Binding model '${b.provider}/${b.model_id}' matches prior attempt model violating distinct_model`,
-							};
-						}
-					}
-				}
-			}
-
-			return { valid: true };
+		const resolver = options?.modelFamilyResolver ?? this.familyResolver;
+		if (level === "distinct_family" && !resolver) {
+			return {
+				valid: false,
+				reason: "Model family resolution is unsupported in current configuration; cannot enforce distinct_family",
+			};
 		}
-
-		// 3. distinct_provider: team cannot share provider
-		if (level === "distinct_provider") {
-			const providers = new Set<string>();
-			for (const b of bindings) {
-				if (providers.has(b.provider)) {
-					return {
-						valid: false,
-						reason: `Team contains duplicate provider '${b.provider}' violating distinct_provider`,
-					};
-				}
-				providers.add(b.provider);
-			}
-
-			if (options?.priorBindings && options.priorBindings.length > 0) {
-				for (const b of bindings) {
-					for (const prior of options.priorBindings) {
-						if (b.provider === prior.provider) {
-							return {
-								valid: false,
-								reason: `Binding provider '${b.provider}' matches prior attempt provider violating distinct_provider`,
-							};
-						}
-					}
-				}
-			}
-
-			return { valid: true };
-		}
-
-		// 4. distinct_family: model family must be distinct and resolved
-		if (level === "distinct_family") {
-			const resolver = options?.modelFamilyResolver ?? this.familyResolver;
-			if (!resolver) {
-				// HM11-043: If family resolution is unsupported, return invalid; no silent downgrade!
+		const dimension = level === "distinct_model" ? "model" : level === "distinct_provider" ? "provider" : "family";
+		const identity = (binding: ExpertBinding) => {
+			if (level === "distinct_model") return binding.model_id;
+			if (level === "distinct_provider") return binding.provider;
+			return resolver?.(binding.model_id, binding.provider);
+		};
+		const team = new Map<string, string>();
+		for (const binding of bindings) {
+			const key = identity(binding);
+			const ref = `${binding.provider}/${binding.model_id}`;
+			if (!key) {
 				return {
 					valid: false,
-					reason:
-						"Model family resolution is unsupported in current configuration; cannot enforce distinct_family",
+					reason: `Could not resolve model family for '${ref}'; distinct_family cannot be validated`,
 				};
 			}
-
-			const families = new Set<string>();
-			for (const b of bindings) {
-				const family = resolver(b.model_id, b.provider);
-				if (!family) {
-					return {
-						valid: false,
-						reason: `Could not resolve model family for '${b.provider}/${b.model_id}'; distinct_family cannot be validated`,
-					};
-				}
-				if (families.has(family)) {
-					return {
-						valid: false,
-						reason: `Team contains duplicate model family '${family}' violating distinct_family`,
-					};
-				}
-				families.add(family);
+			const label = level === "distinct_model" ? ref : key;
+			if (team.has(key)) {
+				const kind = level === "distinct_family" ? "model family" : dimension;
+				return { valid: false, reason: `Team contains duplicate ${kind} '${label}' violating ${level}` };
 			}
-
-			if (options?.priorBindings && options.priorBindings.length > 0) {
-				for (const b of bindings) {
-					const fam = resolver(b.model_id, b.provider);
-					if (!fam) continue;
-					for (const prior of options.priorBindings) {
-						const priorFam = resolver(prior.model_id, prior.provider);
-						if (fam === priorFam) {
-							return {
-								valid: false,
-								reason: `Binding family '${fam}' matches prior attempt family violating distinct_family`,
-							};
-						}
-					}
-				}
-			}
-
-			return { valid: true };
+			team.set(key, label);
 		}
-
+		if (team.size && options?.priorBindings?.length) {
+			const prior = new Set(options.priorBindings.map(identity));
+			for (const [key, label] of team) {
+				if (prior.has(key)) {
+					return {
+						valid: false,
+						reason: `Binding ${dimension} '${label}' matches prior attempt ${dimension} violating ${level}`,
+					};
+				}
+			}
+		}
 		return { valid: true };
 	}
 }

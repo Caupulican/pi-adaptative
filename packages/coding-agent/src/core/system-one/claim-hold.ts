@@ -5,16 +5,15 @@
  * question is asked once) and judged again against the receipts when none of their workers is in flight.
  */
 
+import { asRecord } from "@caupulican/pi-ai";
 import type { AgentMessage } from "../../kernel/index.ts";
 import type { AnswerClaimScope, ClaimKind, ClaimReceiptEvent } from "./claim-delivery.ts";
 
 export interface HeldClaim {
-	readonly sessionId: string;
-	readonly request: string;
 	readonly finalAnswer: string;
 	/** System One's settled readings of the answer; only the receipts are read again. */
 	readonly answers: Record<string, unknown>;
-	readonly scope: AnswerClaimScope;
+	readonly scope: AnswerClaimScope & { readonly sessionId: string };
 	/** The claim kinds no receipt backed when the answer ended. */
 	readonly kinds: readonly ClaimKind[];
 	/** The delegated lanes the work started that had not ended when the answer did. */
@@ -26,23 +25,19 @@ const MAX_HELD_CLAIMS = 32;
 
 const LANE_STARTING_TOOLS: ReadonlySet<string> = new Set(["assign", "delegate"]);
 
-function record(value: unknown): Record<string, unknown> | undefined {
-	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
 /** The lanes the window's own `assign` and `delegate` calls started, as their results report them. */
 export function delegatedLaneIds(events: readonly ClaimReceiptEvent[]): Set<string> {
 	const lanes = new Set<string>();
 	for (const event of events) {
 		if (event.kind !== "message" || event.message.role !== "toolResult") continue;
 		if (!LANE_STARTING_TOOLS.has(event.message.toolName)) continue;
-		const details = record(event.message.details);
+		const details = asRecord(event.message.details);
 		if (details?.started !== true) continue;
 		if (typeof details.laneId === "string") lanes.add(details.laneId);
-		const members = record(details.fanout)?.members;
+		const members = asRecord(details.fanout)?.members;
 		if (!Array.isArray(members)) continue;
 		for (const member of members) {
-			const laneId = record(member)?.laneId;
+			const laneId = asRecord(member)?.laneId;
 			if (typeof laneId === "string") lanes.add(laneId);
 		}
 	}

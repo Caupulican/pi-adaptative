@@ -1,15 +1,15 @@
+import { isRecord } from "../value-guards.ts";
 import type { OAuthCredentials } from "./types.ts";
 
 /** Accept expiring OAuth tokens before they can enter persistent credential storage. */
 export function parseOAuthTokenCredentials(
-	value: unknown,
+	token: unknown,
 	provider: string,
 	earlyRefreshSeconds: number,
 	previousRefresh?: string,
 ): OAuthCredentials {
 	const invalid = () => new Error(`${provider} returned invalid OAuth credentials`);
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid();
-	const token = value as Record<string, unknown>;
+	if (!isRecord(token)) throw invalid();
 	const refresh = token.refresh_token === undefined ? previousRefresh : token.refresh_token;
 	if (
 		typeof token.access_token !== "string" ||

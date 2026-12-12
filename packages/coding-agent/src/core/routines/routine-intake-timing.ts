@@ -23,10 +23,15 @@ import {
 	hostEventListenerRefusal,
 } from "../events/host-event-kinds.ts";
 import { type OwnerWords, ownerShownRegions } from "../learning/owner-evidence-ledger.ts";
-import { canonicalCalendarTimeZone, MAX_CALENDAR_TIME_ZONE_CHARS, nextCalendarSlotAfter } from "./calendar-schedule.ts";
 import {
+	canonicalCalendarTimeZone,
+	MAX_CALENDAR_TIME_ZONE_CHARS,
+	nextCalendarSlotAfter,
+	zoneFormat,
+} from "./calendar-schedule.ts";
+import {
+	ciEventSchema,
 	MAX_ROUTINE_INTAKE_TEXT_CHARS,
-	MAX_ROUTINE_WORKFLOW_PATH_CHARS,
 	parseRoutineScheduleInput,
 	type RoutineScheduleInput,
 } from "./routine-contract.ts";
@@ -137,23 +142,16 @@ export const intakeTimingSchema = Type.Union([
 	Type.Object(
 		{
 			kind: Type.Literal("event"),
-			conclusions: Type.Optional(
-				Type.Array(StringEnum(CI_TERMINAL_CONCLUSIONS), {
-					minItems: 1,
-					maxItems: CI_TERMINAL_CONCLUSIONS.length,
-					uniqueItems: true,
-					description:
-						"Every outcome the owner named; finishing or ending names all of them. Leave it out when the owner named only failure.",
-				}),
-			),
-			workflowPath: Type.Optional(
-				Type.String({
-					minLength: 1,
-					maxLength: MAX_ROUTINE_WORKFLOW_PATH_CHARS,
-					description:
-						"Only when the owner named a workflow file (such as ci.yml): .github/workflows/ followed by that file name. Leave it out otherwise.",
-				}),
-			),
+			conclusions: {
+				...ciEventSchema.properties.conclusions,
+				description:
+					"Every outcome the owner named; finishing or ending names all of them. Leave it out when the owner named only failure.",
+			},
+			workflowPath: {
+				...ciEventSchema.properties.workflowPath,
+				description:
+					"Only when the owner named a workflow file (such as ci.yml): .github/workflows/ followed by that file name. Leave it out otherwise.",
+			},
 		},
 		{ additionalProperties: false },
 	),
@@ -2389,28 +2387,14 @@ function isoDate(date: CalendarDate): string {
 
 /** `YYYY-MM-DD HH:MM` on a 24-hour clock in the zone. */
 function localStamp(instant: number, zone: string): string {
-	const parts = new Intl.DateTimeFormat("en-US", {
-		timeZone: zone,
-		year: "numeric",
-		month: "2-digit",
-		day: "2-digit",
-		hour: "2-digit",
-		minute: "2-digit",
-		hourCycle: "h23",
-	}).formatToParts(instant);
-	const part = (type: string) => parts.find((entry) => entry.type === type)?.value ?? "";
-	return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}`;
+	const { year, month, day, hour, minute } = localDate(instant, zone);
+	return `${year}-${pad(month)}-${pad(day)} ${pad(hour)}:${pad(minute)}`;
 }
 
-function localDate(instant: number, zone: string): CalendarDate {
-	const parts = new Intl.DateTimeFormat("en-US", {
-		timeZone: zone,
-		year: "numeric",
-		month: "numeric",
-		day: "numeric",
-	}).formatToParts(instant);
+function localDate(instant: number, zone: string): CalendarDate & { hour: number; minute: number } {
+	const parts = zoneFormat(zone).formatToParts(instant);
 	const part = (type: string) => Number(parts.find((entry) => entry.type === type)?.value);
-	return { year: part("year"), month: part("month"), day: part("day") };
+	return { year: part("year"), month: part("month"), day: part("day"), hour: part("hour"), minute: part("minute") };
 }
 
 function sameDate(left: CalendarDate, right: CalendarDate): boolean {

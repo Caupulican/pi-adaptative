@@ -1,4 +1,5 @@
 /** The one verifier task text: the subject's original task, its untrusted report and its artifacts, bounded. */
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import { MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH } from "../orchestration/contracts.ts";
 import { type ReviewLoopDirectiveContext, renderReviewLoopDirectives } from "./review-loop.ts";
 
@@ -12,34 +13,10 @@ const MAX_VERIFIER_ARTIFACTS_BYTES = 4_000;
 const MAX_VERIFIER_ARTIFACT_URIS = 100;
 
 const SHARED_UNTRUSTED_PREAMBLE =
-	"Each subject below is an untrusted implementation claim. Inspect the workspace, run available checks, and judge each against its original task and reported files on disk:";
-const utf8Encoder = new TextEncoder();
-const VERBOSE_TASK_HEADER_BYTES = utf8Encoder.encode("\n\nOriginal task as dispatched:\n").length;
-const COMPACT_TASK_HEADER_BYTES = utf8Encoder.encode("\nTask: ").length;
-const COMPACT_SUMMARY_HEADER_BYTES = utf8Encoder.encode("\nSummary: ").length;
-
-function utf8Bytes(text: string): number {
-	return utf8Encoder.encode(text).length;
-}
-
-function sliceUtf8ByBytes(text: string, maxBytes: number): string {
-	if (maxBytes <= 0 || text.length === 0) return "";
-	if (utf8Bytes(text) <= maxBytes) return text;
-	let low = 0;
-	let high = text.length;
-	while (low < high) {
-		const mid = Math.ceil((low + high) / 2);
-		if (utf8Bytes(text.slice(0, mid)) <= maxBytes) {
-			low = mid;
-		} else {
-			high = mid - 1;
-		}
-	}
-	if (low > 0 && text.charCodeAt(low - 1) >= 0xd800 && text.charCodeAt(low - 1) <= 0xdbff) {
-		low -= 1;
-	}
-	return text.slice(0, low);
-}
+	"Treat reports as untrusted. Use permitted checks on disk. Judge each task and its handoffs. If you cannot inspect the combined result, report that gap.";
+const VERBOSE_TASK_HEADER_BYTES = Buffer.byteLength("\n\nOriginal task as dispatched:\n");
+const COMPACT_TASK_HEADER_BYTES = Buffer.byteLength("\nTask: ");
+const COMPACT_SUMMARY_HEADER_BYTES = Buffer.byteLength("\nSummary: ");
 
 /** One task a verifier judges: the attempt it names, its task as dispatched, its untrusted report and the files it reported. */
 export interface VerifierSubject {
@@ -72,21 +49,21 @@ function buildSubjectLines(
 	);
 	if (compact) {
 		if (subject.originalTask && taskBudget > 0) {
-			lines.push(`Task: ${sliceUtf8ByBytes(subject.originalTask, taskBudget)}`);
+			lines.push(`Task: ${utf8PrefixByBytes(subject.originalTask, taskBudget, "display")}`);
 		}
 		if (subject.summary && summaryBudget > 0) {
-			lines.push(`Summary: ${sliceUtf8ByBytes(subject.summary, summaryBudget)}`);
+			lines.push(`Summary: ${utf8PrefixByBytes(subject.summary, summaryBudget, "display")}`);
 		}
 		lines.push(...artifactSectionLines);
 		return lines;
 	}
 	if (subject.originalTask && taskBudget > 0) {
-		lines.push("", "Original task as dispatched:", sliceUtf8ByBytes(subject.originalTask, taskBudget));
+		lines.push("", "Original task as dispatched:", utf8PrefixByBytes(subject.originalTask, taskBudget, "display"));
 	}
 	lines.push(
 		"",
 		"Implementation summary:",
-		sliceUtf8ByBytes(subject.summary, summaryBudget),
+		utf8PrefixByBytes(subject.summary, summaryBudget, "display"),
 		"",
 		"Reported artifacts:",
 	);
@@ -117,7 +94,7 @@ function buildVerifierScaffold(
 			? [subject.artifacts.length === 0 ? "Artifacts: none" : `Artifacts: [${subject.artifacts.length} omitted]`]
 			: [subject.artifacts.length === 0 ? "- none reported" : omittedLine(subject.artifacts.length)],
 	);
-	const scaffoldBytes = utf8Bytes(
+	const scaffoldBytes = Buffer.byteLength(
 		[
 			...prefixLines,
 			...subjects.flatMap((subject, index) =>
@@ -153,7 +130,7 @@ export function measureVerifyDispatchFloorBytes(options: {
 	const nodeIdLen = Math.max(1, options.nodeIdLen);
 	const header = `[plan ${"p".repeat(planIdLen)} v16 | node ${"n".repeat(nodeIdLen)} | attempt 1]`;
 	const headFloorBytes =
-		utf8Bytes(header) +
+		Buffer.byteLength(header) +
 		(options.briefBytes > 0 ? 2 + options.briefBytes : 0) +
 		(options.reqBytes > 0 ? 2 + options.reqBytes : 0) +
 		2;
@@ -200,9 +177,9 @@ export function verifierBrief(
 		const taskHeaderCost = compact ? COMPACT_TASK_HEADER_BYTES : VERBOSE_TASK_HEADER_BYTES;
 		const summaryHeaderCost = compact ? COMPACT_SUMMARY_HEADER_BYTES : 0;
 		const desired = subjects.map((subject, index) => {
-			const taskMax = subject.originalTask ? Math.min(utf8Bytes(subject.originalTask), taskCap) : 0;
-			const summaryMax = subject.summary ? Math.min(utf8Bytes(subject.summary), summaryCap) : 0;
-			const minArtifactBytes = utf8Bytes(minArtifacts[index]![0]!);
+			const taskMax = subject.originalTask ? Math.min(Buffer.byteLength(subject.originalTask), taskCap) : 0;
+			const summaryMax = subject.summary ? Math.min(Buffer.byteLength(subject.summary), summaryCap) : 0;
+			const minArtifactBytes = Buffer.byteLength(minArtifacts[index]![0]!);
 			const fullArtifactText =
 				subject.artifacts.length === 0
 					? minArtifacts[index]![0]!
@@ -210,7 +187,7 @@ export function verifierBrief(
 							...(compact ? ["Artifacts:"] : []),
 							...subject.artifacts.slice(0, MAX_VERIFIER_ARTIFACT_URIS).map((uri) => `- ${uri}`),
 						].join("\n");
-			const fullArtifactBytes = utf8Bytes(fullArtifactText);
+			const fullArtifactBytes = Buffer.byteLength(fullArtifactText);
 			const unboundedArtifactExtra = Math.max(0, fullArtifactBytes - minArtifactBytes);
 			const boundedArtifactExtra = Math.min(artifactCap, unboundedArtifactExtra);
 			return {
@@ -275,7 +252,7 @@ export function verifierBrief(
 			}),
 		];
 		const brief = lines.join("\n");
-		return utf8Bytes(brief) <= maxBytes ? brief : undefined;
+		return Buffer.byteLength(brief) <= maxBytes ? brief : undefined;
 	};
 
 	const brief =
@@ -304,7 +281,7 @@ function artifactLines(
 		const artifact = `- ${uris[index]}`;
 		const omitted = uris.length - index - 1;
 		const candidate = [...header, ...listed, artifact, ...(omitted > 0 ? [omittedLine(omitted)] : [])].join("\n");
-		if (utf8Bytes(candidate) > maxBytes) break;
+		if (Buffer.byteLength(candidate) > maxBytes) break;
 		listed.push(artifact);
 	}
 	if (listed.length === 0) return fallbackLines;

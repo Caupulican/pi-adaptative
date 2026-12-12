@@ -11,7 +11,14 @@
  */
 
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { type TruncationOptions, type TruncationResult, truncateMiddle } from "../../kernel/utils/truncate.ts";
+import {
+	DEFAULT_MAX_BYTES,
+	formatSize,
+	GREP_MAX_LINE_LENGTH,
+	type TruncationOptions,
+	type TruncationResult,
+	truncateMiddle,
+} from "../../kernel/utils/truncate.ts";
 import type { ArtifactStore } from "./context-artifacts.ts";
 
 /** Built-ins whose pack-time holder is the tool call id; shared activation and GC lifecycle. */
@@ -132,31 +139,78 @@ export interface BroadQueryTracker {
 	recordBroadQuery(key: string): number;
 }
 
-/** Normalize a search-tool call into a stable repetition key: same query, same broadness. */
-export function normalizeBroadQueryKey(input: {
-	toolName: string;
-	pattern?: string;
-	path?: string;
-	glob?: string;
-}): string {
-	return [input.toolName, input.pattern ?? "", input.path ?? "", input.glob ?? ""].join("␟");
+export interface SearchPackingOptions {
+	toolCallId: string;
+	artifactStore?: ArtifactStore;
+	broadQueryTracker?: BroadQueryTracker;
+	pattern: string;
+	rawPath?: string;
+}
+
+export interface SearchOutputDetails {
+	truncation?: TruncationResult;
+	/** Set only if the artifact is protected from cleanup. */
+	artifactId?: string;
+	invalidationCandidate?: boolean;
 }
 
 const REPEATED_BROAD_QUERY_THRESHOLD = 2;
 
-/**
- * When a broad-query condition (match/result limit hit, or byte truncation) repeats for
- * the same normalized query, produce a compact "do not repeat" style note. This is only
- * the Phase 3 signal; the durable invalidation ledger (supersession/expiry rules) is
- * Phase 6 per implementation-phases.md.
- */
-export function broadQueryInvalidationNote(
-	tracker: BroadQueryTracker | undefined,
-	key: string,
-	humanQueryDescription: string,
-): string | undefined {
-	if (!tracker) return undefined;
-	const count = tracker.recordBroadQuery(key);
-	if (count < REPEATED_BROAD_QUERY_THRESHOLD) return undefined;
-	return `MANDATORY: Do not repeat unchanged. ${humanQueryDescription} returned broad/truncated results ${count} times. Narrow path/glob/pattern.`;
+/** Both searches already cap rows. Pack the raw results by byte size before adding summaries or notices. */
+export function packSearchOutput(
+	options: SearchPackingOptions & {
+		rawOutput: string;
+		limit: number | false;
+	} & ({ toolName: "find"; summary?: string } | { toolName: "grep"; glob?: string; linesTruncated: boolean }),
+) {
+	const { toolName, rawPath, pattern } = options;
+	const limit = toolName === "grep" ? options.limit || false : options.limit;
+	const packed = packToolOutput(
+		{ toolName, path: rawPath, rawContent: options.rawOutput, truncation: { maxLines: Number.MAX_SAFE_INTEGER } },
+		options.artifactStore,
+		options.toolCallId,
+	);
+	const details: SearchOutputDetails & {
+		resultLimitReached?: number;
+		matchLimitReached?: number;
+		linesTruncated?: boolean;
+	} = {};
+	const notices: string[] = [];
+	if (packed.artifactId) {
+		notices.push(formatArtifactNotice(packed.artifactId));
+		details.artifactId = packed.artifactId;
+	}
+	if (limit !== false) {
+		const find = toolName === "find";
+		const unit = find ? "results" : "matches";
+		const advice = find ? "narrow path/pattern" : "refine pattern";
+		notices.push(`${limit} ${unit} limit reached. Use limit=${limit * 2} for more, or ${advice}`);
+		if (find) details.resultLimitReached = limit;
+		else details.matchLimitReached = limit;
+		harnessLog.warn("tools", `${toolName} ${unit} were limited`, { limit });
+	}
+	if (packed.truncation.truncated) {
+		notices.push(`${formatSize(DEFAULT_MAX_BYTES)} limit reached`);
+		// A second preview can exceed the retained details budget and lose the artifact id needed at eviction.
+		details.truncation = { ...packed.truncation, content: "" };
+	}
+	if (options.toolName === "grep" && options.linesTruncated) {
+		notices.push(`Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines`);
+		details.linesTruncated = true;
+	}
+	if ((limit !== false || packed.truncation.truncated) && options.broadQueryTracker) {
+		const glob = options.toolName === "grep" ? options.glob : undefined;
+		const key = [toolName, pattern, rawPath, glob].join("␟");
+		const count = options.broadQueryTracker.recordBroadQuery(key);
+		if (count >= REPEATED_BROAD_QUERY_THRESHOLD) {
+			notices.push(
+				`MANDATORY: Do not repeat unchanged. ${toolName} "${pattern}" in ${rawPath ?? "."} returned broad/truncated results ${count} times. Narrow path/glob/pattern.`,
+			);
+			details.invalidationCandidate = true;
+		}
+	}
+	let text = packed.content;
+	if (options.toolName === "find" && options.summary) text += `\n\n[Summary - ${options.summary}]`;
+	if (notices.length) text += `\n\n[${notices.join(". ")}]`;
+	return { text, details };
 }

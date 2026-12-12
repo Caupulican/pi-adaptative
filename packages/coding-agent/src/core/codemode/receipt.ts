@@ -4,7 +4,7 @@
 
 import { type AgentToolFailureReceipt, readAgentToolFailureReceipt } from "../../kernel/tool-failure-receipt.ts";
 import type { ToolOutputFidelity } from "../tools/tool-output-fidelity.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import { MAX_CODEMODE_CALLS, type ToolErrorKind } from "./limits.ts";
 
 export const CODEMODE_SEARCH_TOOL_NAME = "search";
@@ -178,7 +178,7 @@ export function readCodeModeChangedPaths(details: unknown): readonly string[] {
 	if (candidate.readOnly === true) return [];
 	const { tools, outcomes, changedPaths } = candidate;
 	if (!isPlainRecord(outcomes)) return [];
-	if (typeof outcomes.ok !== "number" || !Number.isSafeInteger(outcomes.ok) || outcomes.ok < 0) return [];
+	if (!isNonNegativeSafeInteger(outcomes.ok)) return [];
 	const hasExplicitSettled = Object.hasOwn(candidate, "settledMutations") && candidate.settledMutations !== undefined;
 	let okCount: number;
 	if (hasExplicitSettled) {

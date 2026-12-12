@@ -12,26 +12,29 @@ import {
 	assertNoCaseCollisions,
 	atomicWriteFile,
 	cellSidecarMatches,
+	codeGradeFiles,
 	computeDispatchId,
-	computeRubricDigest,
-	computeRunnerDigest,
+	rubricPath,
+	textFileDigest,
 	hashDirectory,
 	isFullManifest,
 	isSafeIdentifier,
 	loadVerifiedDispatchRecord,
 	orderPair,
 	parseJudgeFilename,
+	parseArmNames,
 	parseJudgesFile,
-	parseNonCommentLines,
 	parsePositiveIntArg,
 	parseTasksFile,
+	readCodeGrade,
+	readCompletedGeneration,
 	readJsonIfValid,
 	readJsonWithDigest,
+	readRunnerSnapshot,
 	runEvalCli,
-	sha256Text,
-	validateGradeData,
 	validateJudgmentProvenance,
 	verifyPairedDispatchFields,
+	isRecord,
 } from "./eval-common.mjs";
 
 // Two-tailed 95% Student's t critical values (alpha = 0.05) for df = 1..30, plus normal fallback >30.
@@ -113,7 +116,7 @@ function handleScoreFlag(arg, nextArg, state) {
 }
 
 function parseRubric(evalDir) {
-	const filePath = join(evalDir, "rubric.md");
+	const filePath = rubricPath(evalDir);
 	if (!existsSync(filePath)) {
 		throw new Error(`Missing rubric file: ${filePath}`);
 	}
@@ -241,41 +244,24 @@ function sortArmsByRole(armSet) {
 	return [...armSet].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
 }
 
-function listPairedJudgeEntries(judgePairsDir) {
-	if (!existsSync(judgePairsDir)) return { entries: [], unrecognized: [] };
+// Both formats end in judge__arm. Only paired records have a leading dispatch ID.
+function listJudgeEntries(dir, expectedParts, unrecognized) {
+	if (!existsSync(dir)) return [];
 	const entries = [];
-	const unrecognized = [];
-	for (const entry of readdirSync(judgePairsDir)) {
-		if (!entry.endsWith(".json") || entry.endsWith(".meta.json")) continue;
-		const parsed = parseJudgeFilename(entry, 3);
+	for (const entry of readdirSync(dir)) {
+		const parsed = parseJudgeFilename(entry, expectedParts);
 		if (!parsed) {
-			unrecognized.push(join(judgePairsDir, entry));
+			if (unrecognized && entry.endsWith(".json") && !entry.endsWith(".meta.json")) {
+				unrecognized.push(join(dir, entry));
+			}
 			continue;
 		}
 		entries.push({
-			entry,
-			full: join(judgePairsDir, entry),
+			full: join(dir, entry),
 			stem: parsed.stem,
-			dispatchId: parsed.parts[0],
-			judge: parsed.parts[1],
-			arm: parsed.parts[2],
-			taskNum: parsed.taskNum,
-			repNum: parsed.repNum,
-		});
-	}
-	return { entries, unrecognized };
-}
-
-function listIndependentJudgeEntries(judgeDir) {
-	if (!existsSync(judgeDir)) return [];
-	const entries = [];
-	for (const entry of readdirSync(judgeDir)) {
-		const parsed = parseJudgeFilename(entry, 2);
-		if (!parsed) continue;
-		entries.push({
-			full: join(judgeDir, entry),
-			judge: parsed.parts[0],
-			arm: parsed.parts[1],
+			dispatchId: parsed.parts.at(-3),
+			judge: parsed.parts.at(-2),
+			arm: parsed.parts.at(-1),
 			taskNum: parsed.taskNum,
 			repNum: parsed.repNum,
 		});
@@ -371,8 +357,8 @@ function resolveCohortAndSchedule(evalDir, set, explicitJudges, explicitReps, li
 
 	const judgePairsDir = join(setRoot, "judge-pairs");
 	const allJudgeEntries = [
-		...listIndependentJudgeEntries(judgeDir),
-		...listPairedJudgeEntries(judgePairsDir).entries,
+		...listJudgeEntries(judgeDir, 2),
+		...listJudgeEntries(judgePairsDir, 3),
 	];
 	for (const item of allJudgeEntries) {
 		if (!recordIfOutOfSchedule(item.full, item.arm, item.taskNum, item.repNum, item.judge)) {
@@ -398,9 +384,7 @@ function resolveCohortAndSchedule(evalDir, set, explicitJudges, explicitReps, li
 	}
 
 	if (!hasManifestArms) {
-		for (const arm of parseNonCommentLines(join(evalDir, "arms.txt"))) {
-			if (isSafeIdentifier(arm)) arms.add(arm);
-		}
+		for (const arm of parseArmNames(evalDir)) arms.add(arm);
 	}
 
 	const resolvedArms = sortArmsByRole(arms);
@@ -425,7 +409,7 @@ function resolveCohortAndSchedule(evalDir, set, explicitJudges, explicitReps, li
 }
 
 function validateFullJudgment(parsed, rubric) {
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+	if (!isRecord(parsed)) {
 		return "Judgment must be a JSON object";
 	}
 	for (const criterion of rubric.weights) {
@@ -492,6 +476,9 @@ function readAdmittedGeneration(
 		return { present: false, stale: true, pending: false, recordedFailure: false, text: null, genDigest: null, path: genPath };
 	};
 
+	if (!fullManifest && meta && !cellSidecarMatches(meta, { set, arm, taskIndex: task.index, taskDigest: task.digest, rep }, false)) {
+		return returnStale();
+	}
 	if (!existsSync(genPath)) {
 		if (fullManifest) {
 			if (matchesCurrentCell && meta.status === "failed") {
@@ -501,9 +488,6 @@ function readAdmittedGeneration(
 			if (isStaleMeta) return returnStale();
 			return { present: false, stale: false, pending: true, recordedFailure: false, text: null, genDigest: null, path: genPath };
 		}
-		if (meta && !cellSidecarMatches(meta, { set, arm, taskIndex: task.index, taskDigest: task.digest, rep }, false)) {
-			return returnStale();
-		}
 		if (meta?.status === "pending") {
 			return { present: false, stale: false, pending: true, recordedFailure: false, text: null, genDigest: null, path: genPath };
 		}
@@ -512,20 +496,9 @@ function readAdmittedGeneration(
 
 	if (drifted) return returnStale();
 
-	const text = readFileSync(genPath, "utf8");
-	const genDigest = sha256Text(text);
-
-	if (fullManifest) {
-		if (!matchesCurrentCell || (meta.status && meta.status !== "completed") || meta.genDigest !== genDigest) {
-			return returnStale();
-		}
-	} else if (meta) {
-		const legacyValid =
-			(!meta.status || meta.status === "completed") &&
-			cellSidecarMatches(meta, { set, arm, taskIndex: task.index, taskDigest: task.digest, rep }, false);
-		if (!legacyValid) return returnStale();
-	}
-	return { present: true, stale: false, pending: false, recordedFailure: false, text, genDigest, path: genPath };
+	const output = readCompletedGeneration(genPath, meta, fullManifest);
+	if (!output || (fullManifest && !matchesCurrentCell)) return returnStale();
+	return { present: true, stale: false, pending: false, recordedFailure: false, ...output, path: genPath };
 }
 
 function readAdmittedCodeGrade(
@@ -548,10 +521,10 @@ function readAdmittedCodeGrade(
 		return { required: false, valid: true, data: null };
 	}
 	const taskIndex = task.index;
-	const codeGradePath = join(codeGradeDir, `${arm}.t${taskIndex}.r${rep}.json`);
-	const codeGradeMetaPath = join(codeGradeDir, `${arm}.t${taskIndex}.r${rep}.meta.json`);
+	const files = codeGradeFiles(codeGradeDir, { arm, taskIndex, rep });
+	const codeGradePath = files.gradeFile;
 	const graderPath = join(evalDir, "grader.mjs");
-	const currentGraderDigest = existsSync(graderPath) ? sha256Text(readFileSync(graderPath, "utf8")) : null;
+	const currentGraderDigest = textFileDigest(graderPath);
 	const requireCodeGrade = manifest?.hasCodeGrader === true;
 
 	if (requireCodeGrade && fullManifest && (!currentGraderDigest || currentGraderDigest !== manifest.graderDigest)) {
@@ -566,7 +539,7 @@ function readAdmittedCodeGrade(
 		return { required: true, valid: false, data: null };
 	}
 
-	const codeGradeData = readJsonWithDigest(codeGradePath);
+	const codeGradeData = readCodeGrade(files);
 	if (!codeGradeData.exists) {
 		if (requireCodeGrade) {
 			missingCodeGrades.push({ arm, task: taskIndex, rep, expectedFile: codeGradePath });
@@ -574,15 +547,14 @@ function readAdmittedCodeGrade(
 		return { required: requireCodeGrade, valid: !requireCodeGrade, data: null };
 	}
 
-	const parsed = codeGradeData.parsed;
-	const validationError = parsed ? validateGradeData(parsed) : "Malformed JSON";
+	const { parsed, validationError, sidecar } = codeGradeData;
 	if (validationError) {
 		invalidCodeGrades.push({ arm, task: taskIndex, rep, file: codeGradePath, reason: validationError });
 		return { required: requireCodeGrade, valid: false, data: null };
 	}
 
-	if (fullManifest || manifest?.graderDigest || existsSync(codeGradeMetaPath)) {
-		const meta = readJsonIfValid(codeGradeMetaPath);
+	if (fullManifest || manifest?.graderDigest || sidecar.exists) {
+		const meta = sidecar.parsed;
 		const expectedGraderDigest = manifest?.graderDigest ?? currentGraderDigest;
 		const expectedRubricDigest = manifest?.rubricDigest ?? currentRubricDigest;
 		const matches = Boolean(
@@ -760,10 +732,6 @@ function validateJudgmentArtifact({
 	return { status: "valid", file: judgePath, parsed, judgeMeta, judgeDigest, opponentArm: pairedOpponentArm };
 }
 
-function resolveTaskGateOutcome(hadKnownGateFailure, allRepsPassedAndComplete) {
-	return hadKnownGateFailure ? "fail" : allRepsPassedAndComplete ? "pass" : "unknown";
-}
-
 function countComparableGateRegressions(tasks, baseOutcomes, otherOutcomes) {
 	if (!baseOutcomes || !otherOutcomes) return 0;
 	let regressions = 0;
@@ -779,7 +747,8 @@ function createArmAccumulator(judges, rubric) {
 	return {
 		trialWeightedScores: [],
 		cellGatePasses: [],
-		taskAllRepsPassed: [],
+		taskScores: [],
+		taskOutcome: "pass",
 		taskGateOutcomes: new Map(),
 		wordCounts: [],
 		tokenCounts: [],
@@ -799,17 +768,31 @@ function createArmAccumulator(judges, rubric) {
 	};
 }
 
-function recordCellMissingGen(acc, expectedJudgeUnits, judges, rubric, { stale = false, pending = false } = {}) {
-	acc.wordCounts.push(0);
-	acc.cellGatePasses.push(0);
-	if (stale) {
-		acc.staleGenerationsCount++;
-	} else if (pending) {
-		acc.pendingGenerationsCount++;
-	} else {
+function recordCellGates(acc, complete, failed) {
+	acc.cellGatePasses.push(complete && !failed ? 1 : 0);
+	if (failed) {
 		acc.observedGateFailures++;
+		acc.taskOutcome = "fail";
+	} else if (!complete && acc.taskOutcome === "pass") {
+		acc.taskOutcome = "unknown";
 	}
-	for (let unit = 0; unit < expectedJudgeUnits; unit++) {
+}
+
+function recordGeneration(acc, gen, codeGrade, judges, rubric) {
+	if (gen.present) {
+		acc.observedGenerations++;
+		acc.wordCounts.push(gen.words);
+		if (gen.tokens !== null) acc.tokenCounts.push(gen.tokens);
+		if (!codeGrade?.valid) acc.missingOrInvalidCodeGrades++;
+		return;
+	}
+
+	acc.wordCounts.push(0);
+	recordCellGates(acc, false, gen.recordedFailure);
+	if (gen.stale) acc.staleGenerationsCount++;
+	else if (gen.pending) acc.pendingGenerationsCount++;
+	for (let unit = 0; unit < Math.max(1, judges.length); unit++) {
+		acc.taskScores.push(0);
 		acc.trialWeightedScores.push(0);
 		for (const criterion of rubric.weights) acc.criterionValues.get(criterion.key).push(0);
 		for (const gate of rubric.gates) acc.gateValues.get(gate.key).push(0);
@@ -817,7 +800,21 @@ function recordCellMissingGen(acc, expectedJudgeUnits, judges, rubric, { stale =
 	for (const judge of judges) acc.judgeScores.get(judge).push(0);
 }
 
+function finishArmTask(acc, taskIndex, calibrate = false) {
+	const taskMean = acc.taskScores.length ? mean(acc.taskScores) : undefined;
+	if (taskMean !== undefined) {
+		acc.taskMeans.set(taskIndex, taskMean);
+		if (calibrate) acc.taskCalibration.set(taskIndex, taskMean);
+	}
+	if (acc.taskOutcome === "pass") acc.passedTasksCount++;
+	acc.taskGateOutcomes.set(taskIndex, acc.taskOutcome);
+	acc.taskScores.length = 0;
+	acc.taskOutcome = "pass";
+	return taskMean;
+}
+
 function recordEvalIntoAcc(acc, evalRes, judge, rubric) {
+	acc.taskScores.push(evalRes.weighted);
 	acc.trialWeightedScores.push(evalRes.weighted);
 	acc.judgeScores.get(judge)?.push(evalRes.weighted);
 	for (const criterion of rubric.weights) {
@@ -832,6 +829,7 @@ function recordEvalIntoAcc(acc, evalRes, judge, rubric) {
 }
 
 function finalizeArmAccumulator(acc, tasks, reps, judges, rubric) {
+	const roundedMean = (values, digits) => values?.length ? round(mean(values), digits) : null;
 	const perJudgeMean = {};
 	const populatedJudgeMeans = [];
 	for (const judge of judges) {
@@ -845,14 +843,10 @@ function finalizeArmAccumulator(acc, tasks, reps, judges, rubric) {
 		}
 	}
 	const byCriterion = {};
-	for (const criterion of rubric.weights) {
-		const vals = acc.criterionValues.get(criterion.key) ?? [];
-		byCriterion[criterion.key] = { weight: criterion.weight, mean: vals.length > 0 ? round(mean(vals)) : null };
-	}
-	for (const gate of rubric.gates) {
-		const vals = acc.gateValues.get(gate.key) ?? [];
-		byCriterion[gate.key] = { gate: true, passRate: vals.length > 0 ? round(mean(vals)) : null };
-	}
+	for (const {key, weight} of rubric.weights)
+		byCriterion[key] = { weight, mean: roundedMean(acc.criterionValues.get(key)) };
+	for (const {key} of rubric.gates)
+		byCriterion[key] = { gate: true, passRate: roundedMean(acc.gateValues.get(key)) };
 	const rawPassAllK = tasks.length > 0 ? acc.passedTasksCount / tasks.length : 0;
 	const unknownGateTasksCount = [...acc.taskGateOutcomes.values()].filter((outcome) => outcome === "unknown").length;
 	const coverage = {
@@ -870,14 +864,14 @@ function finalizeArmAccumulator(acc, tasks, reps, judges, rubric) {
 		rawPassAllK,
 	};
 	const summary = {
-		meanScore: acc.trialWeightedScores.length > 0 ? round(mean(acc.trialWeightedScores)) : null,
-		passAt1: acc.cellGatePasses.length > 0 ? round(mean(acc.cellGatePasses)) : null,
-		passAllK: acc.taskAllRepsPassed.length > 0 ? round(rawPassAllK) : null,
-		rawPassAllK: acc.taskAllRepsPassed.length > 0 ? rawPassAllK : null,
+		meanScore: roundedMean(acc.trialWeightedScores),
+		passAt1: roundedMean(acc.cellGatePasses),
+		passAllK: tasks.length > 0 ? round(rawPassAllK) : null,
+		rawPassAllK: tasks.length > 0 ? rawPassAllK : null,
 		passedTasksCount: acc.passedTasksCount,
 		totalTasksCount: tasks.length,
-		meanWords: acc.wordCounts.length > 0 ? round(mean(acc.wordCounts), 1) : null,
-		meanTokens: acc.tokenCounts.length > 0 ? round(mean(acc.tokenCounts), 1) : null,
+		meanWords: roundedMean(acc.wordCounts, 1),
+		meanTokens: roundedMean(acc.tokenCounts, 1),
 		perJudgeMean,
 		interJudgeGap:
 			populatedJudgeMeans.length >= 2
@@ -890,7 +884,6 @@ function finalizeArmAccumulator(acc, tasks, reps, judges, rubric) {
 
 function loadPairedBlindComparisons({
 	setRoot,
-	genDir,
 	set,
 	rubric,
 	rubricDrifted,
@@ -911,7 +904,8 @@ function loadPairedBlindComparisons({
 }) {
 	const judgePairsDir = join(setRoot, "judge-pairs");
 	const byOtherArm = new Map();
-	if (!existsSync(judgePairsDir)) {
+	const pairedEntries = listJudgeEntries(judgePairsDir, 3, ignoredExtraArtifacts);
+	if (pairedEntries.length === 0) {
 		return { hasAnyPairedFiles: false, byOtherArm };
 	}
 
@@ -933,13 +927,8 @@ function loadPairedBlindComparisons({
 		return dispatchCache.get(dispatchId);
 	};
 
-	const expectedJudgeUnits = Math.max(1, judges.length);
 	// compArm -> cellJudgeKey -> dispatchId -> { baselineEntry?, otherEntry?, files: [] }
 	const entriesByCompAndCell = new Map();
-	const { entries: pairedEntries, unrecognized } = listPairedJudgeEntries(judgePairsDir);
-	for (const extraPath of unrecognized) {
-		ignoredExtraArtifacts.push(extraPath);
-	}
 	let hasAnyPairedFiles = false;
 
 	for (const item of pairedEntries) {
@@ -1040,14 +1029,7 @@ function loadPairedBlindComparisons({
 		let uncomparableTasks = 0;
 
 		for (const task of tasks) {
-			const baseTaskScores = [];
-			const otherTaskScores = [];
 			const taskPairDeltas = [];
-			let baseAllRepsPassed = true;
-			let otherAllRepsPassed = true;
-			let baseHadKnownGateFailure = false;
-			let otherHadKnownGateFailure = false;
-			let allRepsBothMissing = true;
 			let allRepsBothValid = judges.length > 0;
 			let allObservedCellsValid = true;
 
@@ -1059,62 +1041,23 @@ function loadPairedBlindComparisons({
 				const baseCodeFailedGates = getCodeFailedGates(baseCodeGradeRes?.data, rubric);
 				const otherCodeFailedGates = getCodeFailedGates(otherCodeGradeRes?.data, rubric);
 
-				if (baseGen?.present) {
-					baselineAcc.observedGenerations++;
-					baselineAcc.wordCounts.push(countWords(baseGen.text));
-					const tok = readTokenCount(join(genDir, `${baselineArm}.t${task.index}.r${rep}.tok`));
-					if (tok !== null) baselineAcc.tokenCounts.push(tok);
-				} else {
-					recordCellMissingGen(baselineAcc, expectedJudgeUnits, judges, rubric, {
-						stale: Boolean(baseGen?.stale),
-						pending: Boolean(baseGen?.pending),
-					});
-					for (let unit = 0; unit < expectedJudgeUnits; unit++) baseTaskScores.push(0);
-					baseAllRepsPassed = false;
-					if (baseGen?.recordedFailure) baseHadKnownGateFailure = true;
-					allRepsBothValid = false;
-				}
-				if (otherGen?.present) {
-					otherAcc.observedGenerations++;
-					otherAcc.wordCounts.push(countWords(otherGen.text));
-					const tok = readTokenCount(join(genDir, `${otherArm}.t${task.index}.r${rep}.tok`));
-					if (tok !== null) otherAcc.tokenCounts.push(tok);
-				} else {
-					recordCellMissingGen(otherAcc, expectedJudgeUnits, judges, rubric, {
-						stale: Boolean(otherGen?.stale),
-						pending: Boolean(otherGen?.pending),
-					});
-					for (let unit = 0; unit < expectedJudgeUnits; unit++) otherTaskScores.push(0);
-					otherAllRepsPassed = false;
-					if (otherGen?.recordedFailure) otherHadKnownGateFailure = true;
-					allRepsBothValid = false;
-				}
+				recordGeneration(baselineAcc, baseGen, baseCodeGradeRes, judges, rubric);
+				recordGeneration(otherAcc, otherGen, otherCodeGradeRes, judges, rubric);
 
-				if (baseGen?.present && !baseCodeGradeRes?.valid) {
-					baselineAcc.missingOrInvalidCodeGrades++;
-					allRepsBothValid = false;
-				}
-				if (otherGen?.present && !otherCodeGradeRes?.valid) {
-					otherAcc.missingOrInvalidCodeGrades++;
-					allRepsBothValid = false;
-				}
-
-				const baseCellJudgeWeighted = [];
 				const otherCellJudgeWeighted = [];
 				const otherCellJudgeMap = {};
 				let baseCellPassed = baseCodeFailedGates.size === 0;
 				let otherCellPassed = otherCodeFailedGates.size === 0;
-				let cellJudgmentsComplete = judges.length > 0 && Boolean(baseGen?.present) && Boolean(otherGen?.present);
+				let cellJudgmentsComplete = judges.length > 0 && baseGen.present && otherGen.present;
 
 				for (const judge of judges) {
 					const byDispatch = compCells.get(`${task.index}:${rep}:${judge}`);
 					if (!byDispatch || byDispatch.size === 0) {
 						cellJudgmentsComplete = false;
-						allRepsBothValid = false;
-						if (baseGen?.present && !armsWithIndependentFiles.has(baselineArm)) {
+						if (baseGen.present && !armsWithIndependentFiles.has(baselineArm)) {
 							baselineAcc.missingJudgmentUnits++;
 						}
-						if (otherGen?.present && !armsWithIndependentFiles.has(otherArm)) {
+						if (otherGen.present && !armsWithIndependentFiles.has(otherArm)) {
 							otherAcc.missingJudgmentUnits++;
 							missingJudgments.push({
 								judge,
@@ -1128,7 +1071,6 @@ function loadPairedBlindComparisons({
 					}
 					if (byDispatch.size > 1) {
 						cellJudgmentsComplete = false;
-						allRepsBothValid = false;
 						for (const [dId, bucket] of byDispatch.entries()) {
 							for (const f of bucket.files) {
 								staleArtifacts.push({
@@ -1157,12 +1099,11 @@ function loadPairedBlindComparisons({
 					const [, bucket] = [...byDispatch.entries()][0];
 					const bValid = bucket.baselineEntry?.status === "valid";
 					const oValid = bucket.otherEntry?.status === "valid";
-					if (!bValid || !oValid || !baseGen?.present || !otherGen?.present) {
+					if (!bValid || !oValid || !baseGen.present || !otherGen.present) {
 						cellJudgmentsComplete = false;
-						allRepsBothValid = false;
-						if (!bValid && baseGen?.present) baselineAcc.missingJudgmentUnits++;
-						if (!oValid && otherGen?.present) otherAcc.missingJudgmentUnits++;
-						if (baseGen?.present && otherGen?.present) {
+						if (!bValid && baseGen.present) baselineAcc.missingJudgmentUnits++;
+						if (!oValid && otherGen.present) otherAcc.missingJudgmentUnits++;
+						if (baseGen.present && otherGen.present) {
 							missingJudgments.push({
 								judge,
 								arm: !oValid ? otherArm : baselineArm,
@@ -1194,9 +1135,6 @@ function loadPairedBlindComparisons({
 					});
 					recordEvalIntoAcc(baselineAcc, baseEval, judge, rubric);
 					recordEvalIntoAcc(otherAcc, otherEval, judge, rubric);
-					baseTaskScores.push(baseEval.weighted);
-					otherTaskScores.push(otherEval.weighted);
-					baseCellJudgeWeighted.push(baseEval.weighted);
 					otherCellJudgeWeighted.push(otherEval.weighted);
 					otherCellJudgeMap[judge] = round(otherEval.weighted);
 					taskPairDeltas.push(otherEval.weighted - baseEval.weighted);
@@ -1204,14 +1142,14 @@ function loadPairedBlindComparisons({
 					if (!otherEval.cellPassedAllGates) otherCellPassed = false;
 				}
 
-				if (baseGen?.stale || baseGen?.pending || otherGen?.stale || otherGen?.pending) {
-					allRepsBothMissing = false;
-					allObservedCellsValid = false;
-				} else if (baseGen?.present || otherGen?.present) {
-					allRepsBothMissing = false;
-					if (!baseGen?.present || !otherGen?.present || !cellJudgmentsComplete || !baseCodeGradeRes?.valid || !otherCodeGradeRes?.valid) {
-						allObservedCellsValid = false;
-					}
+				const baseComplete = cellJudgmentsComplete && baseCodeGradeRes?.valid;
+				const otherComplete = cellJudgmentsComplete && otherCodeGradeRes?.valid;
+				if (baseGen.present) recordCellGates(baselineAcc, baseComplete, !baseCellPassed);
+				if (otherGen.present) recordCellGates(otherAcc, otherComplete, !otherCellPassed);
+				if (!baseComplete || !otherComplete) {
+					allRepsBothValid = false;
+					// Only two recorded failures supply comparable ITT zeros without a complete pair.
+					if (!baseGen.recordedFailure || !otherGen.recordedFailure) allObservedCellsValid = false;
 				}
 
 				if (otherCellJudgeWeighted.length >= 2 && !armsWithIndependentFiles.has(otherArm)) {
@@ -1226,61 +1164,17 @@ function loadPairedBlindComparisons({
 						});
 					}
 				}
-
-				if (baseGen?.present) {
-					if (cellJudgmentsComplete && baseCodeGradeRes?.valid) {
-						baselineAcc.cellGatePasses.push(baseCellPassed ? 1 : 0);
-						if (!baseCellPassed) {
-							baseAllRepsPassed = false;
-							baseHadKnownGateFailure = true;
-							baselineAcc.observedGateFailures++;
-						}
-					} else {
-						baselineAcc.cellGatePasses.push(0);
-						baseAllRepsPassed = false;
-						if (!baseCellPassed) {
-							baseHadKnownGateFailure = true;
-							baselineAcc.observedGateFailures++;
-						}
-					}
-				}
-				if (otherGen?.present) {
-					if (cellJudgmentsComplete && otherCodeGradeRes?.valid) {
-						otherAcc.cellGatePasses.push(otherCellPassed ? 1 : 0);
-						if (!otherCellPassed) {
-							otherAllRepsPassed = false;
-							otherHadKnownGateFailure = true;
-							otherAcc.observedGateFailures++;
-						}
-					} else {
-						otherAcc.cellGatePasses.push(0);
-						otherAllRepsPassed = false;
-						if (!otherCellPassed) {
-							otherHadKnownGateFailure = true;
-							otherAcc.observedGateFailures++;
-						}
-					}
-				}
 			}
 
-			if (baseTaskScores.length > 0) baselineAcc.taskMeans.set(task.index, mean(baseTaskScores));
-			if (otherTaskScores.length > 0) otherAcc.taskMeans.set(task.index, mean(otherTaskScores));
-			if (baseAllRepsPassed) baselineAcc.passedTasksCount++;
-			if (otherAllRepsPassed) otherAcc.passedTasksCount++;
-			baselineAcc.taskAllRepsPassed.push(baseAllRepsPassed ? 1 : 0);
-			otherAcc.taskAllRepsPassed.push(otherAllRepsPassed ? 1 : 0);
-			baselineAcc.taskGateOutcomes.set(task.index, resolveTaskGateOutcome(baseHadKnownGateFailure, baseAllRepsPassed));
-			otherAcc.taskGateOutcomes.set(task.index, resolveTaskGateOutcome(otherHadKnownGateFailure, otherAllRepsPassed));
-
+			const baseMean = finishArmTask(baselineAcc, task.index);
+			const otherMean = finishArmTask(otherAcc, task.index);
 			if (allRepsBothValid) {
 				observedCompletePairsCount++;
 				const taskDelta = mean(taskPairDeltas);
 				pairedDeltas.push(taskDelta);
 				ittDeltas.push(taskDelta);
-			} else if (allRepsBothMissing) {
-				ittDeltas.push(0);
-			} else if (baseTaskScores.length > 0 && otherTaskScores.length > 0 && allObservedCellsValid) {
-				ittDeltas.push(mean(otherTaskScores) - mean(baseTaskScores));
+			} else if (baseMean !== undefined && otherMean !== undefined && allObservedCellsValid) {
+				ittDeltas.push(otherMean - baseMean);
 			} else {
 				uncomparableTasks++;
 			}
@@ -1315,7 +1209,7 @@ function scoreEval(options) {
 	const evalDir = resolve(options.evalDir);
 	const liveTasks = parseTasksFile(evalDir, options.set);
 	const rubric = parseRubric(evalDir);
-	const currentRubricDigest = computeRubricDigest(evalDir);
+	const currentRubricDigest = textFileDigest(rubricPath(evalDir));
 	const explicitJudges = parseJudgesFile(evalDir);
 
 	const resolved = resolveCohortAndSchedule(evalDir, options.set, explicitJudges, options.reps, liveTasks);
@@ -1334,16 +1228,15 @@ function scoreEval(options) {
 		ignoredExtraArtifacts,
 	} = resolved;
 	const fullManifest = isFullManifest(manifest);
-	const expectedJudgeUnits = Math.max(1, judges.length);
 
 	const staleArtifacts = [];
 	const rubricDrifted = Boolean(fullManifest && manifest.rubricDigest !== currentRubricDigest);
 	if (rubricDrifted) {
-		staleArtifacts.push({ kind: "rubric", file: join(evalDir, "rubric.md") });
+		staleArtifacts.push({ kind: "rubric", file: rubricPath(evalDir) });
 	}
 	const liveRunnerDigest =
 		fullManifest && manifest.runner
-			? computeRunnerDigest(evalDir, manifest.runner, Boolean(manifest.allowSlashCommands))
+			? readRunnerSnapshot(evalDir, manifest.runner, Boolean(manifest.allowSlashCommands)).digest
 			: null;
 	const runnerDrifted = Boolean(fullManifest && liveRunnerDigest !== manifest.runnerDigest);
 	if (runnerDrifted) {
@@ -1399,6 +1292,9 @@ function scoreEval(options) {
 						pending: Boolean(gen.pending),
 					});
 				} else {
+					// Count each admitted generation once, even when it participates in multiple comparisons.
+					gen.words = countWords(gen.text);
+					gen.tokens = readTokenCount(join(genDir, `${arm}.t${task.index}.r${rep}.tok`));
 					admittedCodeGrades.set(
 						cellKey,
 						readAdmittedCodeGrade(
@@ -1424,7 +1320,7 @@ function scoreEval(options) {
 	}
 
 	const armsWithIndependentFiles = new Set();
-	for (const item of listIndependentJudgeEntries(judgeDir)) {
+	for (const item of listJudgeEntries(judgeDir, 2)) {
 		if (
 			arms.includes(item.arm) &&
 			judges.includes(item.judge) &&
@@ -1440,7 +1336,6 @@ function scoreEval(options) {
 	const baselineArm = arms.includes("control") ? "control" : arms[0];
 	const pairedResults = loadPairedBlindComparisons({
 		setRoot,
-		genDir,
 		set: options.set,
 		rubric,
 		rubricDrifted,
@@ -1486,37 +1381,18 @@ function scoreEval(options) {
 		const acc = createArmAccumulator(judges, rubric);
 
 		for (const task of tasks) {
-			const taskScores = [];
-			let allRepsPassedForTask = true;
-			let hadKnownGateFailure = false;
 			let allRepsObservedAndValidForTask = judges.length > 0;
 
 			for (let rep = 1; rep <= reps; rep++) {
-				const gen = admittedGens.get(`${arm}:${task.index}:${rep}`);
-				const tokPath = join(genDir, `${arm}.t${task.index}.r${rep}.tok`);
-
+				const cellKey = `${arm}:${task.index}:${rep}`;
+				const gen = admittedGens.get(cellKey);
+				const codeGradeResult = admittedCodeGrades.get(cellKey);
+				recordGeneration(acc, gen, codeGradeResult, judges, rubric);
 				if (!gen.present) {
-					recordCellMissingGen(acc, expectedJudgeUnits, judges, rubric, {
-						stale: Boolean(gen.stale),
-						pending: Boolean(gen.pending),
-					});
-					for (let unit = 0; unit < expectedJudgeUnits; unit++) taskScores.push(0);
-					allRepsPassedForTask = false;
-					if (gen.recordedFailure) hadKnownGateFailure = true;
 					allRepsObservedAndValidForTask = false;
 					continue;
 				}
 
-				acc.observedGenerations++;
-				acc.wordCounts.push(countWords(gen.text));
-				const tokens = readTokenCount(tokPath);
-				if (tokens !== null) acc.tokenCounts.push(tokens);
-
-				const codeGradeResult = admittedCodeGrades.get(`${arm}:${task.index}:${rep}`);
-				if (!codeGradeResult.valid) {
-					acc.missingOrInvalidCodeGrades++;
-					allRepsObservedAndValidForTask = false;
-				}
 				const codeGrade = codeGradeResult.data;
 				const codeFailedGates = getCodeFailedGates(codeGrade, rubric);
 				if (typeof codeGrade?.notes === "string" && codeGrade.notes.trim()) {
@@ -1560,7 +1436,6 @@ function scoreEval(options) {
 						missingJudgments.push({ judge, arm, task: task.index, rep, expectedFile: judgePath });
 						acc.missingJudgmentUnits++;
 						cellJudgmentsValid = false;
-						allRepsObservedAndValidForTask = false;
 						continue;
 					}
 					if (validation.status === "stale") {
@@ -1568,7 +1443,6 @@ function scoreEval(options) {
 						missingJudgments.push({ judge, arm, task: task.index, rep, expectedFile: judgePath, reason: validation.reason });
 						acc.missingJudgmentUnits++;
 						cellJudgmentsValid = false;
-						allRepsObservedAndValidForTask = false;
 						continue;
 					}
 					if (validation.status === "invalid") {
@@ -1576,7 +1450,6 @@ function scoreEval(options) {
 						missingJudgments.push({ judge, arm, task: task.index, rep, expectedFile: judgePath, reason: validation.reason });
 						acc.missingJudgmentUnits++;
 						cellJudgmentsValid = false;
-						allRepsObservedAndValidForTask = false;
 						continue;
 					}
 
@@ -1591,7 +1464,6 @@ function scoreEval(options) {
 					recordEvalIntoAcc(acc, evalRes, judge, rubric);
 					cellJudgeWeighted.push(evalRes.weighted);
 					cellJudgeMap[judge] = round(evalRes.weighted);
-					taskScores.push(evalRes.weighted);
 					if (!evalRes.cellPassedAllGates) cellPassedAllGates = false;
 				}
 
@@ -1608,38 +1480,13 @@ function scoreEval(options) {
 					}
 				}
 
-				if (judges.length === 0) {
-					acc.missingJudgmentUnits++;
-					acc.cellGatePasses.push(0);
-					allRepsPassedForTask = false;
-					allRepsObservedAndValidForTask = false;
-				} else if (cellJudgmentsValid && codeGradeResult.valid) {
-					acc.cellGatePasses.push(cellPassedAllGates ? 1 : 0);
-					if (!cellPassedAllGates) {
-						allRepsPassedForTask = false;
-						hadKnownGateFailure = true;
-						acc.observedGateFailures++;
-					}
-				} else {
-					acc.cellGatePasses.push(0);
-					allRepsPassedForTask = false;
-					if (!cellPassedAllGates) {
-						hadKnownGateFailure = true;
-						acc.observedGateFailures++;
-					}
-				}
+				if (judges.length === 0) acc.missingJudgmentUnits++;
+				const complete = cellJudgmentsValid && codeGradeResult.valid;
+				if (!complete) allRepsObservedAndValidForTask = false;
+				recordCellGates(acc, complete, judges.length > 0 && !cellPassedAllGates);
 			}
 
-			if (taskScores.length > 0) {
-				const taskMean = mean(taskScores);
-				acc.taskMeans.set(task.index, taskMean);
-				if (allRepsObservedAndValidForTask) {
-					acc.taskCalibration.set(task.index, taskMean);
-				}
-			}
-			if (allRepsPassedForTask) acc.passedTasksCount++;
-			acc.taskAllRepsPassed.push(allRepsPassedForTask ? 1 : 0);
-			acc.taskGateOutcomes.set(task.index, resolveTaskGateOutcome(hadKnownGateFailure, allRepsPassedForTask));
+			finishArmTask(acc, task.index, allRepsObservedAndValidForTask);
 		}
 
 		const { summary, coverage } = finalizeArmAccumulator(acc, tasks, reps, judges, rubric);
@@ -2061,7 +1908,7 @@ function writeBlindPairsFiles(
 	const keyRows = [];
 	const items = [];
 	const ignoredPairStale = [];
-	const rubricDigest = manifest?.rubricDigest ?? computeRubricDigest(evalDir) ?? null;
+	const rubricDigest = manifest?.rubricDigest ?? textFileDigest(rubricPath(evalDir));
 	const resolveAdmittedGen = (targetArm, task, rep) =>
 		admittedGens?.get(`${targetArm}:${task.index}:${rep}`) ??
 		readAdmittedGeneration(

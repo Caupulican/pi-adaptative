@@ -2,15 +2,15 @@
  * Model resolution, scoping, and initial selection
  */
 
-import { getModels, getProviders, modelsAreEqual, resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
+import { getModels, getProviders, modelsAreEqual } from "@caupulican/pi-ai/models";
 import type { Api, KnownProvider, Model } from "@caupulican/pi-ai/types";
 import chalk from "chalk";
 import { minimatch } from "minimatch";
 import type { ThinkingLevel } from "../kernel/index.ts";
-import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import { findRenamedFreeTierModel } from "./model-registry.ts";
 import { selectLatestProviderModel } from "./models/latest-model-selector.ts";
-import type { ProfileRegistry } from "./profile-registry.ts";
+import { formatModelRef } from "./models/model-identity.ts";
+import type { SettingsManager } from "./settings-manager.ts";
 import { isValidThinkingLevel } from "./thinking-level.ts";
 
 /** The model registry members this module uses, declared by the module itself; the composition root passes the ModelRegistry. */
@@ -149,53 +149,30 @@ function isAlias(id: string): boolean {
 	return !datePattern.test(id);
 }
 
-/**
- * Find an exact model reference match.
- * Supports either a bare model id or a canonical provider/modelId reference.
- * When matching by bare id, ambiguous matches across providers are rejected.
- */
-export function findExactModelReferenceMatch(
-	modelReference: string,
-	availableModels: Model<Api>[],
-): Model<Api> | undefined {
-	const trimmedReference = modelReference.trim();
-	if (!trimmedReference) {
-		return undefined;
-	}
-
-	const normalizedReference = trimmedReference.toLowerCase();
-
-	const canonicalMatches = availableModels.filter(
-		(model) => `${model.provider}/${model.id}`.toLowerCase() === normalizedReference,
-	);
-	if (canonicalMatches.length === 1) {
-		return canonicalMatches[0];
-	}
-	if (canonicalMatches.length > 1) {
-		return undefined;
-	}
-
-	const slashIndex = trimmedReference.indexOf("/");
-	if (slashIndex !== -1) {
-		const provider = trimmedReference.substring(0, slashIndex).trim();
-		const modelId = trimmedReference.substring(slashIndex + 1).trim();
-		if (provider && modelId) {
-			const providerMatches = availableModels.filter(
-				(model) =>
-					model.provider.toLowerCase() === provider.toLowerCase() &&
-					model.id.toLowerCase() === modelId.toLowerCase(),
+/** A qualified reference takes precedence over a literal ID that itself contains a slash. */
+export function exactModelReferenceMatches(reference: string, models: readonly Model<Api>[]): Model<Api>[] {
+	const lower = reference.trim().toLowerCase();
+	if (!lower) return [];
+	const slash = lower.indexOf("/");
+	if (slash !== -1) {
+		const canonical = models.filter((model) => formatModelRef(model).toLowerCase() === lower);
+		if (canonical.length) return canonical;
+		const provider = lower.slice(0, slash).trim();
+		const id = lower.slice(slash + 1).trim();
+		if (provider && id && provider.length + id.length + 1 !== lower.length) {
+			const qualified = models.filter(
+				(model) => model.provider.toLowerCase() === provider && model.id.toLowerCase() === id,
 			);
-			if (providerMatches.length === 1) {
-				return providerMatches[0];
-			}
-			if (providerMatches.length > 1) {
-				return undefined;
-			}
+			if (qualified.length) return qualified;
 		}
 	}
+	return models.filter((model) => model.id.toLowerCase() === lower);
+}
 
-	const idMatches = availableModels.filter((model) => model.id.toLowerCase() === normalizedReference);
-	return idMatches.length === 1 ? idMatches[0] : undefined;
+/** Strict selectors must reject ambiguous IDs even when only one provider is available. */
+export function findExactModelReferenceMatch(reference: string, models: readonly Model<Api>[]): Model<Api> | undefined {
+	const matches = exactModelReferenceMatches(reference, models);
+	return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**
@@ -415,7 +392,7 @@ export async function resolveModelScopeWithDiagnostics(
 			// Match against "provider/modelId" format OR just model ID
 			// This allows "*sonnet*" to match without requiring "anthropic/*sonnet*"
 			const matchingModels = availableModels.filter((m) => {
-				const fullId = `${m.provider}/${m.id}`;
+				const fullId = formatModelRef(m);
 				return minimatch(fullId, globPattern, { nocase: true }) || minimatch(m.id, globPattern, { nocase: true });
 			});
 
@@ -484,8 +461,21 @@ export interface ResolveCliModelResult {
 	error: string | undefined;
 }
 
+/** Resolve a configured pattern once. A known but unavailable model may still guide lane recovery. */
+export function resolveConfiguredModel(
+	pattern: string,
+	modelRegistry: ModelResolverModelSource,
+):
+	| { model: Model<Api>; cause?: undefined }
+	| { model?: undefined; cause: "unresolved" }
+	| { model?: undefined; cause: "unauthed"; candidate: Model<Api> } {
+	const { model } = resolveCliModel({ cliModel: pattern, modelRegistry });
+	if (!model) return { cause: "unresolved" };
+	return modelRegistry.hasConfiguredAuth(model) ? { model } : { cause: "unauthed", candidate: model };
+}
+
 function formatAmbiguousModelReferenceError(modelReference: string, matches: Model<Api>[]): string {
-	const candidates = matches.map((model) => `${model.provider}/${model.id}`).sort();
+	const candidates = matches.map(formatModelRef).sort();
 	return `Model "${modelReference}" is ambiguous. Use one of: ${candidates.join(", ")}.`;
 }
 
@@ -493,7 +483,7 @@ function formatAmbiguousModelReferenceError(modelReference: string, matches: Mod
  * Resolve a single model from CLI flags.
  *
  * Supports:
- * - --provider <provider> --model <pattern>
+ * - --provider <provider> [--model <pattern>]
  * - --model <provider>/<pattern>
  * - Fuzzy matching (same rules as model scoping: exact id, then partial id/name)
  *
@@ -505,9 +495,10 @@ export function resolveCliModel(options: {
 	cliModel?: string;
 	modelRegistry: ModelResolverModelSource;
 }): ResolveCliModelResult {
-	const { cliProvider, cliModel, modelRegistry } = options;
+	const { cliProvider, modelRegistry } = options;
+	const cliModel = options.cliModel?.trim() ?? "";
 
-	if (!cliModel) {
+	if (!cliModel && (!cliProvider || (options.cliModel !== undefined && options.cliModel.length > 0))) {
 		return { model: undefined, warning: undefined, error: undefined };
 	}
 
@@ -558,36 +549,23 @@ export function resolveCliModel(options: {
 	// If no provider was inferred from the slash, try exact matches without provider inference.
 	// This handles models whose IDs naturally contain slashes (e.g. OpenRouter-style IDs).
 	if (!provider) {
-		const lower = cliModel.toLowerCase();
-		const exactReferenceMatches = availableModels.filter((m) => `${m.provider}/${m.id}`.toLowerCase() === lower);
-		if (exactReferenceMatches.length === 1) {
-			return { model: exactReferenceMatches[0], warning: undefined, thinkingLevel: undefined, error: undefined };
-		}
-		if (exactReferenceMatches.length > 1) {
-			return {
-				model: undefined,
-				warning: undefined,
-				thinkingLevel: undefined,
-				error: formatAmbiguousModelReferenceError(cliModel, exactReferenceMatches),
-			};
-		}
-
-		const idMatches = availableModels.filter((m) => m.id.toLowerCase() === lower);
-		if (idMatches.length === 1) {
-			return { model: idMatches[0], warning: undefined, thinkingLevel: undefined, error: undefined };
-		}
-		if (idMatches.length > 1) {
-			const authenticatedMatches = modelRegistry
-				.getAvailable()
-				.filter((available) => idMatches.some((match) => modelsAreEqual(available, match)));
-			if (authenticatedMatches.length === 1) {
-				return { model: authenticatedMatches[0], warning: undefined, thinkingLevel: undefined, error: undefined };
+		const matches = exactModelReferenceMatches(cliModel, availableModels);
+		if (matches.length === 1)
+			return { model: matches[0], warning: undefined, thinkingLevel: undefined, error: undefined };
+		if (matches.length > 1) {
+			// Only the CLI resolves an ambiguous bare ID through the authenticated subset.
+			if (matches[0]!.id.toLowerCase() === cliModel.toLowerCase()) {
+				const available = modelRegistry
+					.getAvailable()
+					.filter((model) => matches.some((match) => modelsAreEqual(model, match)));
+				if (available.length === 1)
+					return { model: available[0], warning: undefined, thinkingLevel: undefined, error: undefined };
 			}
 			return {
 				model: undefined,
 				warning: undefined,
 				thinkingLevel: undefined,
-				error: formatAmbiguousModelReferenceError(cliModel, idMatches),
+				error: formatAmbiguousModelReferenceError(cliModel, matches),
 			};
 		}
 	}
@@ -606,6 +584,12 @@ export function resolveCliModel(options: {
 	}
 
 	const candidates = provider ? availableModels.filter((m) => m.provider === provider) : availableModels;
+	if (!cliModel && provider)
+		return {
+			model: resolveDefaultModelForProvider(provider, candidates) ?? candidates[0],
+			warning: undefined,
+			error: undefined,
+		};
 	const { model, thinkingLevel, warning } = parseModelPattern(pattern, candidates, {
 		allowInvalidThinkingLevelFallback: false,
 	});
@@ -621,7 +605,7 @@ export function resolveCliModel(options: {
 	if (inferredProvider) {
 		const lower = cliModel.toLowerCase();
 		const exact = availableModels.find(
-			(m) => m.id.toLowerCase() === lower || `${m.provider}/${m.id}`.toLowerCase() === lower,
+			(m) => m.id.toLowerCase() === lower || formatModelRef(m).toLowerCase() === lower,
 		);
 		if (exact) {
 			return { model: exact, warning: undefined, thinkingLevel: undefined, error: undefined };
@@ -660,158 +644,17 @@ export function resolveCliModel(options: {
 	};
 }
 
-export function resolveCliProviderDefault(options: {
-	cliProvider?: string;
-	modelRegistry: ModelResolverModelSource;
-}): ResolveCliModelResult {
-	const { cliProvider, modelRegistry } = options;
-	if (!cliProvider) {
-		return { model: undefined, warning: undefined, thinkingLevel: undefined, error: undefined };
-	}
-
-	// Important: use *all* models here, not just models with pre-configured auth.
-	// This allows "--provider <name> --api-key <key>" to work for first-time setup.
-	const availableModels = modelRegistry.getAll();
-	if (availableModels.length === 0) {
-		return {
-			model: undefined,
-			warning: undefined,
-			thinkingLevel: undefined,
-			error: "No models available. Check your installation or add models to models.json.",
-		};
-	}
-
-	const providerMap = buildProviderLookup(availableModels);
-	const provider = providerMap.get(cliProvider.toLowerCase());
-	if (!provider) {
-		return {
-			model: undefined,
-			warning: undefined,
-			thinkingLevel: undefined,
-			error: `Unknown provider "${cliProvider}". Use --list-models to see available providers/models.`,
-		};
-	}
-
-	const providerModels = availableModels.filter((model) => model.provider === provider);
-	if (providerModels.length === 0) {
-		return {
-			model: undefined,
-			warning: undefined,
-			thinkingLevel: undefined,
-			error: `No models found for provider "${provider}". Use --list-models to see available providers/models.`,
-		};
-	}
-
-	const model = resolveDefaultModelForProvider(provider, providerModels) ?? providerModels[0];
-	return { model, warning: undefined, thinkingLevel: undefined, error: undefined };
-}
-
-export interface InitialModelResult {
-	model: Model<Api> | undefined;
-	thinkingLevel: ThinkingLevel;
-	fallbackMessage: string | undefined;
-}
-
-/**
- * Find the initial model to use based on priority:
- * 1. CLI args (provider + optional model)
- * 2. First model from scoped models (if not continuing/resuming)
- * 3. Restored from session (if continuing/resuming)
- * 4. Saved default from settings
- * 5. First available model with valid API key
- */
-export async function findInitialModel(options: {
-	cliProvider?: string;
-	cliModel?: string;
-	scopedModels: ScopedModel[];
-	isContinuing: boolean;
-	defaultProvider?: string;
-	defaultModelId?: string;
-	defaultThinkingLevel?: ThinkingLevel;
-	modelRegistry: ModelResolverModelSource;
-}): Promise<InitialModelResult> {
-	const {
-		cliProvider,
-		cliModel,
-		scopedModels,
-		isContinuing,
-		defaultProvider,
-		defaultModelId,
-		defaultThinkingLevel,
-		modelRegistry,
-	} = options;
-
-	let model: Model<Api> | undefined;
-
-	// 1. CLI args take priority
-	if (cliProvider || cliModel) {
-		const resolved = cliModel
-			? resolveCliModel({
-					cliProvider,
-					cliModel,
-					modelRegistry,
-				})
-			: resolveCliProviderDefault({ cliProvider, modelRegistry });
-		if (resolved.error) {
-			console.error(chalk.red(resolved.error));
-			process.exit(1);
-		}
-		if (resolved.model) {
-			return {
-				model: resolved.model,
-				thinkingLevel: resolveModelThinkingLevel(
-					resolved.model,
-					resolved.thinkingLevel ?? defaultThinkingLevel,
-					DEFAULT_THINKING_LEVEL,
-				),
-				fallbackMessage: undefined,
-			};
-		}
-	}
-
-	// 2. Use first model from scoped models (skip if continuing/resuming)
-	if (scopedModels.length > 0 && !isContinuing) {
-		return {
-			model: scopedModels[0].model,
-			thinkingLevel: resolveModelThinkingLevel(
-				scopedModels[0].model,
-				scopedModels[0].thinkingLevel ?? defaultThinkingLevel,
-				DEFAULT_THINKING_LEVEL,
-			),
-			fallbackMessage: undefined,
-		};
-	}
-
-	// 3. Try saved default from settings
-	if (defaultProvider && defaultModelId) {
-		const found = modelRegistry.find(defaultProvider, defaultModelId);
-		if (found) {
-			model = found;
-			return {
-				model,
-				thinkingLevel: resolveModelThinkingLevel(model, defaultThinkingLevel, DEFAULT_THINKING_LEVEL),
-				fallbackMessage: undefined,
-			};
-		}
-	}
-
-	// 4. Try first available model with valid API key
-	const availableModels = await modelRegistry.getAvailable();
-	const picked = pickDefaultAvailableModel(availableModels);
-	if (picked) {
-		return {
-			model: picked,
-			thinkingLevel: resolveModelThinkingLevel(picked, defaultThinkingLevel, DEFAULT_THINKING_LEVEL),
-			fallbackMessage: undefined,
-		};
-	}
-
-	// 5. No model found
-	return {
-		model: undefined,
-		thinkingLevel: defaultThinkingLevel ?? DEFAULT_THINKING_LEVEL,
-		fallbackMessage: undefined,
-	};
+/** A launch scope admits only its own models. Session restoration and profile pins precede the unscoped fallback. */
+export function findInitialModel(
+	settings: Pick<SettingsManager, "getDefaultProvider" | "getDefaultModel">,
+	modelRegistry: ModelResolverModelSource,
+	scope?: readonly ScopedModel[],
+): { model: Model<Api> | undefined; thinkingLevel?: ThinkingLevel } {
+	const provider = settings.getDefaultProvider();
+	const id = settings.getDefaultModel();
+	const saved = provider && id ? modelRegistry.find(provider, id) : undefined;
+	if (scope?.length) return (saved && scope.find((item) => modelsAreEqual(item.model, saved))) ?? scope[0];
+	return { model: saved ?? pickDefaultAvailableModel(modelRegistry.getAvailable()) };
 }
 
 /**
@@ -824,31 +667,17 @@ export async function findInitialModel(options: {
 export async function resolveLaunchedChildModel(options: {
 	cliProvider?: string;
 	cliModel?: string;
-	enabledModels?: string[];
-	defaultProvider?: string;
-	defaultModelId?: string;
+	settings: Pick<SettingsManager, "getEnabledModels" | "getDefaultProvider" | "getDefaultModel">;
 	modelRegistry: ModelResolverModelSource;
 }): Promise<Model<Api> | undefined> {
-	const { cliProvider, cliModel, enabledModels, defaultProvider, defaultModelId, modelRegistry } = options;
-	if (cliProvider || cliModel) {
-		return (
-			cliModel
-				? resolveCliModel({ cliProvider, cliModel, modelRegistry })
-				: resolveCliProviderDefault({ cliProvider, modelRegistry })
-		).model;
-	}
+	const { cliProvider, cliModel, settings, modelRegistry } = options;
+	if (cliProvider || cliModel) return resolveCliModel(options).model;
+	const enabledModels = settings.getEnabledModels();
 	const scopedModels =
 		enabledModels && enabledModels.length > 0
 			? (await resolveModelScopeWithDiagnostics(enabledModels, modelRegistry)).scopedModels
 			: [];
-	if (scopedModels.length > 0) {
-		const saved = defaultProvider && defaultModelId ? modelRegistry.find(defaultProvider, defaultModelId) : undefined;
-		const savedInScope = saved ? scopedModels.find((scoped) => modelsAreEqual(scoped.model, saved)) : undefined;
-		return (savedInScope ?? scopedModels[0]).model;
-	}
-	return (
-		await findInitialModel({ scopedModels: [], isContinuing: false, defaultProvider, defaultModelId, modelRegistry })
-	).model;
+	return findInitialModel(settings, modelRegistry, scopedModels).model;
 }
 
 export interface ResolvedProfileModelSettings {
@@ -858,58 +687,29 @@ export interface ResolvedProfileModelSettings {
 	error?: string;
 }
 
-export function resolveProfileModelSettings(options: {
-	activeProfileNames: string[];
-	registry: ProfileRegistry;
-	modelRegistry: ModelResolverModelSource;
-	cwd: string;
-}): ResolvedProfileModelSettings {
-	const { activeProfileNames, registry, modelRegistry, cwd } = options;
+export function resolveProfileModelSettings(
+	settings: Pick<SettingsManager, "resolveActiveResourceProfiles">,
+	modelRegistry: ModelResolverModelSource,
+	cwd: string,
+	initial?: Pick<ResolvedProfileModelSettings, "model" | "thinkingLevel">,
+): ResolvedProfileModelSettings {
+	const result: ResolvedProfileModelSettings = { model: initial?.model, thinkingLevel: initial?.thinkingLevel };
 	let modelString: string | undefined;
 	let thinking: ThinkingLevel | undefined;
 
-	for (const profileName of activeProfileNames) {
-		const profile =
-			profileName.startsWith("./") || profileName.startsWith("../")
-				? registry.resolveProfileRef(profileName, cwd)
-				: registry.getProfile(profileName);
-		if (profile) {
-			if (!modelString && profile.model) {
-				modelString = profile.model;
-			}
-			if (!thinking && profile.thinking) {
-				thinking = profile.thinking;
-			}
-			if (modelString && thinking) {
-				break;
-			}
-		}
+	for (const profile of settings.resolveActiveResourceProfiles(cwd)) {
+		if (!modelString) modelString = profile?.model;
+		if (!thinking) thinking = profile?.thinking;
+		if (modelString && thinking) break;
 	}
 
-	if (!modelString && !thinking) {
-		return {};
-	}
-
-	const result: ResolvedProfileModelSettings = {};
 	if (modelString) {
 		const resolved = resolveCliModel({ cliModel: modelString, modelRegistry });
-		if (resolved.error) {
-			result.error = resolved.error;
-		}
-		if (resolved.warning) {
-			result.warning = resolved.warning;
-		}
-		if (resolved.model) {
-			result.model = resolved.model;
-		}
-		if (resolved.thinkingLevel && !thinking) {
-			thinking = resolved.thinkingLevel;
-		}
+		result.error = resolved.error;
+		result.warning = resolved.warning;
+		result.model ??= resolved.model;
+		thinking ??= resolved.thinkingLevel;
 	}
-
-	if (thinking) {
-		result.thinkingLevel = thinking;
-	}
-
+	result.thinkingLevel ??= thinking;
 	return result;
 }

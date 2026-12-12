@@ -1,18 +1,14 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { dirname, join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
 import { StreamingLineDecoder } from "../packages/ai/src/utils/streaming-lines.ts";
-import { parseIntegerFlag, tryConsumeHelpFlag } from "./lib/cli-flags.mjs";
+import { defaultNodeProfileDir, parseIntegerFlag, parseProfileArgs, repoRoot, runMain, toDisplayPath } from "./lib/cli-flags.mjs";
 import { acquireScriptWorkRun, removeScriptWorkRun } from "./lib/work-directory.mjs";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(__dirname, "..");
 const packageDir = join(repoRoot, "packages", "coding-agent");
 const distCliPath = join(packageDir, "dist", "cli.js");
 const srcCliPath = join(packageDir, "src", "cli.ts");
-const defaultNodeProfileDir = join(repoRoot, "profiles-node");
 const defaultBunProfileDir = join(repoRoot, "profiles-bun");
 const packageManifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
 const appName = typeof packageManifest.piConfig?.name === "string" ? packageManifest.piConfig.name : "pi";
@@ -67,98 +63,17 @@ function parseMode(value) {
 	throw new Error(`Invalid --mode: ${value}`);
 }
 
-function parseArgs(argv) {
-	const options = {
-		mode: "tui",
-		runs: 1,
-		warmup: 0,
-		profileDir: undefined,
-		label: undefined,
-		offline: true,
-		build: true,
-		runtime: "auto",
-		agentDir: undefined,
-		isolatedAgentDir: false,
-		cpuProfile: false,
-	};
-
-	for (let index = 0; index < argv.length; index++) {
-		const arg = argv[index];
-
-		if (tryConsumeHelpFlag(arg, options)) continue;
-
-		if (arg === "--no-offline") {
-			options.offline = false;
-			continue;
-		}
-
-		if (arg === "--isolated-agent-dir") {
-			options.isolatedAgentDir = true;
-			continue;
-		}
-
-		if (arg === "--skip-build") {
-			options.build = false;
-			continue;
-		}
-
-		if (arg === "--cpu-profile") {
-			options.cpuProfile = true;
-			continue;
-		}
-
-		if (
-			(arg === "--mode" ||
-				arg === "--runs" ||
-				arg === "--warmup" ||
-				arg === "--profile-dir" ||
-				arg === "--label" ||
-				arg === "--runtime" ||
-				arg === "--agent-dir") &&
-			index + 1 >= argv.length
-		) {
-			throw new Error(`Missing value for ${arg}`);
-		}
-
-		if (arg === "--mode") {
-			options.mode = parseMode(argv[++index]);
-			continue;
-		}
-
-		if (arg === "--runs") {
-			options.runs = parseIntegerFlag(argv[++index], "--runs");
-			continue;
-		}
-
-		if (arg === "--warmup") {
-			options.warmup = parseIntegerFlag(argv[++index], "--warmup");
-			continue;
-		}
-
-		if (arg === "--profile-dir") {
-			options.profileDir = resolve(argv[++index]);
-			continue;
-		}
-
-		if (arg === "--label") {
-			options.label = argv[++index];
-			continue;
-		}
-
-		if (arg === "--runtime") {
-			options.runtime = parseRuntime(argv[++index]);
-			continue;
-		}
-
-		if (arg === "--agent-dir") {
-			options.agentDir = resolve(argv[++index]);
-			continue;
-		}
-
-		throw new Error(`Unknown option: ${arg}`);
-	}
-
-	return options;
+function parseStartupFlag(arg, takeValue, options) {
+	if (arg === "--no-offline") options.offline = false;
+	else if (arg === "--isolated-agent-dir") options.isolatedAgentDir = true;
+	else if (arg === "--skip-build") options.build = false;
+	else if (arg === "--cpu-profile") options.cpuProfile = true;
+	else if (arg === "--mode") options.mode = parseMode(takeValue());
+	else if (arg === "--runs") options.runs = parseIntegerFlag(takeValue(), arg);
+	else if (arg === "--warmup") options.warmup = parseIntegerFlag(takeValue(), arg);
+	else if (arg === "--runtime") options.runtime = parseRuntime(takeValue());
+	else if (arg === "--agent-dir") options.agentDir = resolve(takeValue());
+	else throw new Error(`Unknown option: ${arg}`);
 }
 
 function detectRuntimeFromPackageManager() {
@@ -186,14 +101,6 @@ function resolveLabel(mode, requestedLabel) {
 
 function formatMs(value) {
 	return `${value.toFixed(1)}ms`;
-}
-
-function toDisplayPath(path) {
-	const relativePath = relative(repoRoot, path);
-	if (relativePath !== "" && !relativePath.startsWith("..")) {
-		return relativePath.replaceAll("\\", "/");
-	}
-	return path;
 }
 
 function summarize(values) {
@@ -272,6 +179,13 @@ async function waitForExit(child, errorPrefix) {
 	});
 }
 
+function collectText(stream) {
+	const chunks = [];
+	stream.setEncoding("utf8");
+	stream.on("data", (chunk) => chunks.push(chunk));
+	return chunks;
+}
+
 async function runBuild() {
 	process.stdout.write("Building packages/tui, packages/ai, and packages/coding-agent...\n");
 	const startedAt = performance.now();
@@ -295,16 +209,8 @@ async function runBuild() {
 		},
 	);
 
-	const stdoutChunks = [];
-	const stderrChunks = [];
-	child.stdout.setEncoding("utf8");
-	child.stdout.on("data", (chunk) => {
-		stdoutChunks.push(chunk);
-	});
-	child.stderr.setEncoding("utf8");
-	child.stderr.on("data", (chunk) => {
-		stderrChunks.push(chunk);
-	});
+	const stdoutChunks = collectText(child.stdout);
+	const stderrChunks = collectText(child.stderr);
 
 	const exitCode = await waitForExit(child, "Build");
 	if (exitCode !== 0) {
@@ -323,32 +229,12 @@ async function runBuild() {
 }
 
 function getRuntimeCommand(runtime, mode, profileDir, profileName, cpuProfile) {
-	const benchmarkArgs = ["--no-session"];
-	if (mode === "rpc") {
-		benchmarkArgs.push("--mode", "rpc");
-	}
-
-	if (runtime === "bun") {
-		const args = [];
-		if (cpuProfile) {
-			args.push("--cpu-prof", `--cpu-prof-dir=${profileDir}`, `--cpu-prof-name=${profileName}`);
-		}
-		args.push(srcCliPath, ...benchmarkArgs);
-		return {
-			executable: "bun",
-			args,
-		};
-	}
-
+	const bun = runtime === "bun";
 	const args = [];
-	if (cpuProfile) {
-		args.push("--cpu-prof", `--cpu-prof-dir=${profileDir}`, `--cpu-prof-name=${profileName}`);
-	}
-	args.push(distCliPath, ...benchmarkArgs);
-	return {
-		executable: process.execPath,
-		args,
-	};
+	if (cpuProfile) args.push("--cpu-prof", `--cpu-prof-dir=${profileDir}`, `--cpu-prof-name=${profileName}`);
+	args.push(bun ? srcCliPath : distCliPath, "--no-session");
+	if (mode === "rpc") args.push("--mode", "rpc");
+	return { executable: bun ? "bun" : process.execPath, args };
 }
 
 function createBenchmarkEnv(options, isolatedAgentDir) {
@@ -374,9 +260,6 @@ function createBenchmarkRunContext(runIndex, options) {
 	const profileName = `${options.label}-${suffix}.cpuprofile`;
 	const workRun = options.isolatedAgentDir ? acquireScriptWorkRun("benchmarks", "startup") : undefined;
 	const isolatedAgentDir = workRun ? join(workRun.path, "agent") : undefined;
-	if (isolatedAgentDir) {
-		mkdirSync(isolatedAgentDir, { recursive: true });
-	}
 	return { runNumber, profileName, workRun, isolatedAgentDir };
 }
 
@@ -389,54 +272,8 @@ function resolveWrittenProfilePath(options, profileDir, profileName) {
 	return profilePath;
 }
 
-async function runTuiBenchmarkRun({ runtime, runIndex, measuredIndex, options, profileDir }) {
-	const { runNumber, profileName, workRun, isolatedAgentDir } = createBenchmarkRunContext(runIndex, options);
-
-	const command = getRuntimeCommand(runtime, "tui", profileDir, profileName, options.cpuProfile);
-	const child = spawn(command.executable, command.args, {
-		cwd: packageDir,
-		env: createBenchmarkEnv(options, isolatedAgentDir),
-		stdio: ["inherit", "ignore", "pipe"],
-		shell: process.platform === "win32" && runtime === "bun",
-	});
-
-	const stderrChunks = [];
-	child.stderr.setEncoding("utf8");
-	child.stderr.on("data", (chunk) => {
-		stderrChunks.push(chunk);
-	});
-
-	const startedAt = performance.now();
-	const exitCode = await waitForExit(child, `Benchmark ${measuredIndex === undefined ? `warmup ${runNumber}` : `run ${measuredIndex}`}`);
-	const elapsedMs = performance.now() - startedAt;
-
-	try {
-		const stderr = stderrChunks.join("");
-		if (exitCode !== 0) {
-			throw new Error(stderr.trim() || `Benchmark child exited with code ${exitCode}`);
-		}
-
-		const profilePath = resolveWrittenProfilePath(options, profileDir, profileName);
-
-		return { elapsedMs, profilePath, timings: parseStartupTimings(stderr) };
-	} finally {
-		if (workRun) removeScriptWorkRun(workRun);
-	}
-}
-
-async function runRpcBenchmarkRun({ runtime, runIndex, measuredIndex, options, profileDir }) {
-	const { runNumber, profileName, workRun, isolatedAgentDir } = createBenchmarkRunContext(runIndex, options);
-
-	const command = getRuntimeCommand(runtime, "rpc", profileDir, profileName, options.cpuProfile);
-	const child = spawn(command.executable, command.args, {
-		cwd: packageDir,
-		env: createBenchmarkEnv(options, isolatedAgentDir),
-		stdio: ["pipe", "pipe", "pipe"],
-		shell: process.platform === "win32" && runtime === "bun",
-	});
-
+function watchRpcStartup(child, runNumber) {
 	const stdoutDecoder = new StreamingLineDecoder(1024 * 1024, { lineEndings: "lf" });
-	const stderrChunks = [];
 	let readyElapsedMs;
 	let responseError;
 	const requestId = `startup-benchmark-${runNumber}`;
@@ -477,43 +314,44 @@ async function runRpcBenchmarkRun({ runtime, runIndex, measuredIndex, options, p
 		}
 	});
 
-	child.stderr.setEncoding("utf8");
-	child.stderr.on("data", (chunk) => {
-		stderrChunks.push(chunk);
-	});
-
 	child.stdin.setDefaultEncoding("utf8");
 	child.stdin.write(`${JSON.stringify({ id: requestId, type: "get_state" })}\n`);
 
-	const exitCode = await waitForExit(child, `Benchmark ${measuredIndex === undefined ? `warmup ${runNumber}` : `run ${measuredIndex}`}`);
-
-	try {
+	return (stderr) => {
 		const finalLine = stdoutDecoder.finish();
 		if (finalLine !== undefined) consumeResponseLine(finalLine);
+		if (responseError) throw new Error(responseError);
+		if (readyElapsedMs === undefined) throw new Error(stderr.trim() || "RPC benchmark did not receive get_state response");
+		return readyElapsedMs;
+	};
+}
+
+async function runBenchmarkRun({ runtime, runIndex, measuredIndex, options, profileDir }) {
+	const { runNumber, profileName, workRun, isolatedAgentDir } = createBenchmarkRunContext(runIndex, options);
+	try {
+		if (isolatedAgentDir) mkdirSync(isolatedAgentDir, { recursive: true });
+		const rpc = options.mode === "rpc";
+		const command = getRuntimeCommand(runtime, options.mode, profileDir, profileName, options.cpuProfile);
+		const child = spawn(command.executable, command.args, {
+			cwd: packageDir,
+			env: createBenchmarkEnv(options, isolatedAgentDir),
+			stdio: rpc ? ["pipe", "pipe", "pipe"] : ["inherit", "ignore", "pipe"],
+			shell: process.platform === "win32" && runtime === "bun",
+		});
+		const stderrChunks = collectText(child.stderr);
+		const finishRpc = rpc ? watchRpcStartup(child, runNumber) : undefined;
+		const startedAt = performance.now();
+		const label = measuredIndex === undefined ? `warmup ${runNumber}` : `run ${measuredIndex}`;
+		const exitCode = await waitForExit(child, `Benchmark ${label}`);
+		const elapsedToExit = performance.now() - startedAt;
 		const stderr = stderrChunks.join("");
-		if (responseError) {
-			throw new Error(responseError);
-		}
-		if (readyElapsedMs === undefined) {
-			throw new Error(stderr.trim() || "RPC benchmark did not receive get_state response");
-		}
-		if (exitCode !== 0) {
-			throw new Error(stderr.trim() || `Benchmark child exited with code ${exitCode}`);
-		}
-
+		const elapsedMs = finishRpc ? finishRpc(stderr) : elapsedToExit;
+		if (exitCode !== 0) throw new Error(stderr.trim() || `Benchmark child exited with code ${exitCode}`);
 		const profilePath = resolveWrittenProfilePath(options, profileDir, profileName);
-
-		return { elapsedMs: readyElapsedMs, profilePath, timings: parseStartupTimings(stderr) };
+		return { elapsedMs, profilePath, timings: parseStartupTimings(stderr) };
 	} finally {
 		if (workRun) removeScriptWorkRun(workRun);
 	}
-}
-
-async function runBenchmarkRun(params) {
-	if (params.options.mode === "rpc") {
-		return await runRpcBenchmarkRun(params);
-	}
-	return await runTuiBenchmarkRun(params);
 }
 
 function writeSelectedProfile(options, maxElapsedRun, profileDir) {
@@ -529,11 +367,21 @@ function writeTimingMetrics(timingSummaries) {
 }
 
 async function main() {
-	const options = parseArgs(process.argv.slice(2));
-	if (options.help) {
-		printHelp();
-		return;
-	}
+	const options = parseProfileArgs(
+		{
+			mode: "tui",
+			runs: 1,
+			warmup: 0,
+			offline: true,
+			build: true,
+			runtime: "auto",
+			isolatedAgentDir: false,
+			cpuProfile: false,
+		},
+		printHelp,
+		parseStartupFlag,
+	);
+	if (!options) return;
 
 	if (options.agentDir && options.isolatedAgentDir) {
 		throw new Error("--agent-dir and --isolated-agent-dir cannot be combined");
@@ -621,8 +469,4 @@ async function main() {
 	writeTimingMetrics(timingSummaries);
 }
 
-main().catch((error) => {
-	const message = error instanceof Error ? error.message : String(error);
-	console.error(message);
-	process.exit(1);
-});
+runMain(main);

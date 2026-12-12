@@ -10,6 +10,7 @@
  * release's `published_at`, told as its age on GitHub's clock (the response's `Date` less that time), never compared
  * with a clock of this machine.
  */
+
 import type { CiAttemptIdentity, CiSubject } from "../../core/events/host-event-contract.ts";
 import { monotonicNow } from "../../core/util/timer-port.ts";
 import {
@@ -23,8 +24,9 @@ import {
 	type GithubWatchSeen,
 	RELEASE_STATUS,
 } from "../../core/watches/github-watch-source.ts";
-import type { CiCommandPort, CiRepository } from "./ci-provider.ts";
-import { GithubActionsCiProvider } from "./github-actions-ci-provider.ts";
+import { isRecordObject } from "../../kernel/utils/value-guards.ts";
+import { type CiCommandPort, type CiRepository, ciSubjectFor } from "./ci-provider.ts";
+import { GithubActionsCiProvider, readGithubJson } from "./github-actions-ci-provider.ts";
 
 const MAX_LISTED = 100;
 /** The status a `ci` watch's commit is read as while GitHub lists no run of the CI workflow on it. */
@@ -49,8 +51,8 @@ interface Checkout {
 }
 
 function record(value: unknown): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid GitHub object.");
-	return value as Record<string, unknown>;
+	if (!isRecordObject(value)) throw new Error("Invalid GitHub object.");
+	return value;
 }
 
 function listed(value: unknown, key: string): Record<string, unknown>[] {
@@ -96,12 +98,6 @@ export class GithubWatchHostReader implements GithubWatchReader {
 	constructor(port: CiCommandPort) {
 		this.port = port;
 		this.ci = new GithubActionsCiProvider(port);
-	}
-
-	private async api(host: string | undefined, path: string, signal: AbortSignal): Promise<unknown> {
-		return JSON.parse(
-			await this.port.run("gh", ["api", ...(host === undefined ? [] : ["--hostname", host]), path], signal),
-		);
 	}
 
 	/** One read of `path` with GitHub's time its response states. */
@@ -198,7 +194,7 @@ export class GithubWatchHostReader implements GithubWatchReader {
 			workflowId === undefined
 				? `repos/${name}/actions/runs?${query}`
 				: `repos/${name}/actions/workflows/${workflowId}/runs?${query}`;
-		return listed(await this.api(host, path, signal), "workflow_runs").flatMap((run) => {
+		return listed(await readGithubJson(this.port, host, path, signal), "workflow_runs").flatMap((run) => {
 			const createdAt = Date.parse(String(run.created_at));
 			return typeof run.id === "number" && Number.isFinite(createdAt)
 				? [{ repo: name, runId: run.id, createdAt }]
@@ -215,7 +211,7 @@ export class GithubWatchHostReader implements GithubWatchReader {
 	): Promise<number> {
 		const wanted = workflow.toLowerCase();
 		const match = listed(
-			await this.api(host, `repos/${name}/actions/workflows?per_page=${MAX_LISTED}`, signal),
+			await readGithubJson(this.port, host, `repos/${name}/actions/workflows?per_page=${MAX_LISTED}`, signal),
 			"workflows",
 		).find(
 			(entry) =>
@@ -232,7 +228,7 @@ export class GithubWatchHostReader implements GithubWatchReader {
 		const { host, name } = await this.repository(repo, signal);
 		const githubSince = await this.githubInstant(host, name, since, signal);
 		const release = listed(
-			await this.api(host, `repos/${name}/releases?per_page=${MAX_LISTED}`, signal),
+			await readGithubJson(this.port, host, `repos/${name}/releases?per_page=${MAX_LISTED}`, signal),
 			"releases",
 		).find((entry) => entry.tag_name === tag);
 		if (!release) return false;
@@ -260,21 +256,12 @@ export class GithubWatchHostReader implements GithubWatchReader {
 		const found: Found[] = [];
 		for (const source of sources) {
 			signal.throwIfAborted();
-			try {
-				if (source.type === "release") {
-					found.push(releaseFound(releases, releaseList, source.tag));
-					continue;
-				}
-				const listedRun = listing ? runs.get(source.runId) : undefined;
-				const response =
-					listing && listedRun
-						? listing
-						: await this.dated(host, `repos/${name}/actions/runs/${source.runId}`, signal);
-				found.push(await this.runFound(host, name, listedRun ?? record(response.body), response, signal));
-			} catch (error) {
-				signal.throwIfAborted();
-				found.push({ reading: { ok: false, reason: error instanceof Error ? error.message : String(error) } });
+			if (source.type === "release") {
+				found.push(releaseFound(releases, releaseList, source.tag));
+				continue;
 			}
+			const run = runs.get(source.runId);
+			found.push(await this.runFound(host, name, listing && run ? { run, response: listing } : source, signal));
 		}
 		return aged(found);
 	}
@@ -297,15 +284,14 @@ export class GithubWatchHostReader implements GithubWatchReader {
 				undefined,
 			);
 			const current: Found = newest
-				? await this.runFound(host, name, newest, response, signal)
+				? await this.runFound(host, name, { run: newest, response }, signal)
 				: { reading: { ok: true, result: { state: "pending", status: NO_RUN } } };
+			if (!current.reading.ok) return current.reading;
+			const { result } = current.reading;
 			const again =
-				carried === undefined ||
-				(current.reading.ok &&
-					current.reading.result.runId === carried.runId &&
-					current.reading.result.runAttempt === carried.runAttempt)
+				carried === undefined || (result.runId === carried.runId && result.runAttempt === carried.runAttempt)
 					? undefined
-					: await this.attemptFound(host, name, carried, signal);
+					: await this.runFound(host, name, carried, signal);
 			const [reading, carriedReading] = aged(again === undefined ? [current] : [current, again]);
 			if (!reading?.ok) throw new Error("No reading of the commit's CI.");
 			return carriedReading?.ok
@@ -317,36 +303,37 @@ export class GithubWatchHostReader implements GithubWatchReader {
 		}
 	}
 
-	/**
-	 * One attempt of a run, read on its own with when it completed on the monotonic clock; a read that fails is told as a
-	 * failed reading, which leaves the attempt untimed.
-	 */
-	private async attemptFound(
+	/** A listing, individual run and carried attempt all use the date of the response that supplied the run. */
+	private async runFound(
 		host: string | undefined,
 		name: string,
-		{ runId, runAttempt }: GithubRunAttempt,
+		source: { run: Record<string, unknown>; response: Dated } | { runId: number; runAttempt?: number },
 		signal: AbortSignal,
 	): Promise<Found> {
 		try {
-			const response = await this.dated(host, `repos/${name}/actions/runs/${runId}/attempts/${runAttempt}`, signal);
-			return await this.runFound(host, name, record(response.body), response, signal);
+			let response: Dated;
+			let run: Record<string, unknown>;
+			if ("run" in source) {
+				({ response, run } = source);
+			} else {
+				const { runId, runAttempt } = source;
+				const path = `repos/${name}/actions/runs/${runId}`;
+				response = await this.dated(
+					host,
+					runAttempt === undefined ? path : `${path}/attempts/${runAttempt}`,
+					signal,
+				);
+				run = record(response.body);
+				if (run.id !== runId || (runAttempt !== undefined && run.run_attempt !== runAttempt))
+					throw new Error("GitHub returned a different run or attempt than requested.");
+			}
+			const result = await this.runResult(host, name, run, signal);
+			const doneAt = result.state === "done" ? doneAtOf(response, run.updated_at) : undefined;
+			return { reading: { ok: true, result }, ...(doneAt === undefined ? {} : { doneAt }) };
 		} catch (error) {
 			signal.throwIfAborted();
 			return { reading: { ok: false, reason: error instanceof Error ? error.message : String(error) } };
 		}
-	}
-
-	/** A run as a watch reads it, with when it completed (its last change) on the monotonic clock. */
-	private async runFound(
-		host: string | undefined,
-		name: string,
-		run: Record<string, unknown>,
-		response: Dated,
-		signal: AbortSignal,
-	): Promise<Found> {
-		const result = await this.runResult(host, name, run, signal);
-		const doneAt = result.state === "done" ? doneAtOf(response, run.updated_at) : undefined;
-		return { reading: { ok: true, result }, ...(doneAt === undefined ? {} : { doneAt }) };
 	}
 
 	private async runResult(
@@ -388,7 +375,8 @@ export class GithubWatchHostReader implements GithubWatchReader {
 		let jobs: Record<string, unknown>[];
 		try {
 			jobs = listed(
-				await this.api(
+				await readGithubJson(
+					this.port,
 					host,
 					`repos/${name}/actions/runs/${runId}/attempts/${runAttempt}/jobs?per_page=${MAX_LISTED}`,
 					signal,
@@ -419,12 +407,7 @@ export class GithubWatchHostReader implements GithubWatchReader {
 			if (shas.length > 0) this.readCiRepository();
 			return [];
 		}
-		return shas.map((headSha) => ({
-			host: repository.host,
-			repositoryId: repository.repositoryId,
-			workflowId: repository.workflowId,
-			headSha,
-		}));
+		return shas.map((headSha) => ciSubjectFor(repository, headSha));
 	}
 
 	private readCiRepository(): void {

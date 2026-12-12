@@ -21,9 +21,10 @@ import { disposeHttpDispatcher, HTTP_DISPOSAL_GRACE_MS } from "../../core/http-d
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { declareExit, exitProcess, type ProcessEndReason } from "../../core/process-end-recorder.ts";
 import { runBoundedShutdownStep } from "../../core/session-shutdown.ts";
-import { causeHeadline, describeCause, errorDetail, neutralizeControls } from "../../core/terminal-warnings.ts";
+import { describeCause, errorDetail, neutralizeControls } from "../../core/terminal-warnings.ts";
 import { disposeUnclaimedCliPowerShellWarmStart } from "../../core/tools/early-powershell-session.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 
 const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN"]);
@@ -160,6 +161,10 @@ export class SignalLifecycle {
 		this.finishTerminal(code, reason, []);
 	}
 
+	private report(...lines: string[]): void {
+		this.io.stderr(`${lines.map(neutralizeControls).join("\n")}\n`);
+	}
+
 	private finishTerminal(code: number, reason: ProcessEndReason, effects: readonly (() => void)[]): void {
 		if (this.terminalOutcome) return;
 		this.terminalOutcome = true;
@@ -192,7 +197,7 @@ export class SignalLifecycle {
 			}
 			for (const failure of failures) {
 				try {
-					this.io.stderr(`${neutralizeControls(`Terminal cleanup failed: ${describeCause(failure)}`)}\n`);
+					this.report(`Terminal cleanup failed: ${describeCause(failure)}`);
 				} catch {}
 			}
 		} finally {
@@ -229,7 +234,7 @@ export class SignalLifecycle {
 				},
 				() => killTrackedDetachedChildren(),
 				() => this.stopOnce(),
-				() => this.io.stderr(`${neutralizeControls(`Shutdown failed: ${describeCause(error)}`)}\n`),
+				() => this.report(`Shutdown failed: ${describeCause(error)}`),
 			]);
 		}
 	}
@@ -387,7 +392,7 @@ export class SignalLifecycle {
 			},
 			() => killTrackedDetachedChildren(),
 			() => this.stopOnce(),
-			() => this.io.stderr(`${neutralizeControls(detail)}\n`),
+			() => this.report(detail),
 		]);
 	}
 
@@ -421,7 +426,7 @@ export class SignalLifecycle {
 			() => killTrackedDetachedChildren(),
 			releaseHost,
 			() => this.stopOnce(),
-			() => this.io.stderr(`${neutralizeControls(message)}\n(record: ${recordPath})\n`),
+			() => this.report(message, `(record: ${recordPath})`),
 		]);
 	}
 
@@ -447,7 +452,7 @@ export class SignalLifecycle {
 		this.io.recordRejection(this.shuttingDown ? `during shutdown\n\n${detail}` : detail);
 		if (this.shuttingDown) {
 			// The UI is going away: the rejection is reported on stderr, escaped, and the shutdown keeps running.
-			this.io.stderr(`${neutralizeControls(`Unhandled promise rejection during shutdown. ${detail}`)}\n`);
+			this.report(`Unhandled promise rejection during shutdown. ${detail}`);
 			return;
 		}
 		this.port.showError(interfaceText().notices.unhandledRejection(causeHeadline(error)));
@@ -484,14 +489,14 @@ export class SignalLifecycle {
 						reason === "crash-during-shutdown"
 							? "Stop failed during shutdown"
 							: "Stop failed during fatal shutdown";
-					this.io.stderr(`${neutralizeControls(`${label}: ${describeCause(error)}`)}\n`);
+					this.report(`${label}: ${describeCause(error)}`);
 				}
 			},
 			() =>
-				this.io.stderr(
+				this.report(
 					reason === "crash-during-shutdown"
-						? `${neutralizeControls(`pi exiting due to uncaughtException during shutdown: ${detail}`)}\n`
-						: `${neutralizeControls(`pi exiting due to uncaughtException: ${detail}\n(record: ${recordPath})`)}\n`,
+						? `pi exiting due to uncaughtException during shutdown: ${detail}`
+						: `pi exiting due to uncaughtException: ${detail}\n(record: ${recordPath})`,
 				),
 		]);
 	}

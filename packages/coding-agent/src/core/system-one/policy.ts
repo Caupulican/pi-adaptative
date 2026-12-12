@@ -9,6 +9,7 @@ import {
 	settledFromBand,
 } from "../decision/noul.ts";
 import { choiceProbability, choiceRunnerUp } from "../decision/thresholds.ts";
+import { isNonNullObject } from "../util/value-guards.ts";
 import { DEFAULT_SYSTEM_ONE_CONFIG, type SystemOneConfig, type SystemOneThresholds } from "./config.ts";
 import type { CompletionGate, ExecutionState, ToolImpact } from "./types.ts";
 
@@ -133,7 +134,7 @@ export function bandedNoulAnswer(
  * with no band is not adverse: an unknown never moves work.
  */
 export function isAdverseAnswer(answer: unknown): boolean {
-	return answer !== null && typeof answer === "object" && (answer as { band?: unknown }).band === "hard_fail";
+	return isNonNullObject(answer) && answer.band === "hard_fail";
 }
 
 /**
@@ -320,7 +321,7 @@ export type PostflightStatus =
 export function decidePostflight(
 	answers: Record<string, unknown>,
 	config: SystemOneConfig = DEFAULT_SYSTEM_ONE_CONFIG,
-): PostflightStatus {
+): PostflightStatus | undefined {
 	// Each check routes only on a decisive adverse answer. Unsure or unasked decides nothing here (it is
 	// never read as a pass either): the route then comes from `next_status` alone, or `continue`.
 	const bands = noulBandThresholds(config.thresholds);
@@ -337,7 +338,8 @@ export function decidePostflight(
 		if (evalChoice.accepted && isPostflightStatus(evalChoice.choice)) return evalChoice.choice;
 	}
 
-	return "continue";
+	// An uncertain answer lets reversible work proceed but cannot certify a reviewed result.
+	return undefined;
 }
 
 const POSTFLIGHT_STATUSES: ReadonlySet<string> = new Set<PostflightStatus>([
@@ -372,179 +374,114 @@ export function evaluateDeterministicCompletionGates(state: ExecutionState): {
 	const gates: CompletionGate[] = [];
 	const failedReasons: CompletionRejectionDetail[] = [];
 
-	// Gate: G-OBJ: a live objective's required acceptance criteria are satisfied or waived.
-	// Empty criteria on a real objective, or completion with no objective, must not pass.
-	const liveObjective = state.objective.request.trim().length > 0 || state.objective.normalized_goal.trim().length > 0;
-	const unsatisfiedACs = state.objective.acceptance_criteria.filter(
+	const record = (id: string, failure?: { details: string; reason: string; required_next_proof: string }) => {
+		const kind = id === "G-EVIDENCE" ? "evidence" : "deterministic";
+		if (!failure) {
+			gates.push({ id, kind, required: true, status: "passed" });
+			return;
+		}
+		const { details, reason, required_next_proof } = failure;
+		gates.push({ id, kind, required: true, status: "failed", details });
+		failedReasons.push({ id, reason, required_next_proof });
+	};
+	const ids = (items: readonly { id: string }[]) => items.map((item) => item.id).join(", ");
+
+	// Absence of a live objective or its criteria must never produce a vacuous pass.
+	const objective = state.objective;
+	const liveObjective = objective.request.trim().length > 0 || objective.normalized_goal.trim().length > 0;
+	const unsatisfied = objective.acceptance_criteria.filter(
 		(ac) => ac.required && ac.status !== "satisfied" && ac.status !== "waived",
 	);
 	if (!liveObjective) {
-		gates.push({
-			id: "G-OBJ",
-			kind: "deterministic",
-			required: true,
-			status: "failed",
+		record("G-OBJ", {
 			details: "No live objective",
-		});
-		failedReasons.push({
-			id: "G-OBJ",
 			reason: "No live objective is bound; completion cannot run against an empty store.",
 			required_next_proof: "Bind the current objective requirements before requesting completion.",
 		});
-	} else if (state.objective.acceptance_criteria.length === 0) {
-		gates.push({
-			id: "G-OBJ",
-			kind: "deterministic",
-			required: true,
-			status: "failed",
+	} else if (objective.acceptance_criteria.length === 0) {
+		record("G-OBJ", {
 			details: "Live objective has no acceptance criteria",
-		});
-		failedReasons.push({
-			id: "G-OBJ",
 			reason: "Live objective has no acceptance criteria; empty criteria must not make completion easier.",
 			required_next_proof: "Record required acceptance criteria and evidence before completion.",
 		});
-	} else if (unsatisfiedACs.length > 0) {
-		gates.push({
-			id: "G-OBJ",
-			kind: "deterministic",
-			required: true,
-			status: "failed",
-			details: `Unsatisfied acceptance criteria: ${unsatisfiedACs.map((a) => a.id).join(", ")}`,
-		});
-		failedReasons.push({
-			id: "G-OBJ",
-			reason: `Acceptance criteria ${unsatisfiedACs.map((a) => a.id).join(", ")} not satisfied or waived.`,
+	} else if (unsatisfied.length > 0) {
+		const missing = ids(unsatisfied);
+		record("G-OBJ", {
+			details: `Unsatisfied acceptance criteria: ${missing}`,
+			reason: `Acceptance criteria ${missing} not satisfied or waived.`,
 			required_next_proof: "Run verification proving all required acceptance criteria or obtain waiver.",
 		});
-	} else {
-		gates.push({ id: "G-OBJ", kind: "deterministic", required: true, status: "passed" });
-	}
+	} else record("G-OBJ");
 
-	// Gate: G-CONSTRAINTS: Hard constraints verified
-	const unverifiedConstraints = state.objective.constraints.filter((c) => c.severity === "hard" && !c.verified);
-	if (unverifiedConstraints.length > 0) {
-		gates.push({
-			id: "G-CONSTRAINTS",
-			kind: "deterministic",
-			required: true,
-			status: "failed",
-			details: `Unverified hard constraints: ${unverifiedConstraints.map((c) => c.id).join(", ")}`,
-		});
-		failedReasons.push({
-			id: "G-CONSTRAINTS",
-			reason: `Hard constraints ${unverifiedConstraints.map((c) => c.id).join(", ")} not verified.`,
+	const constraints = objective.constraints.filter((c) => c.severity === "hard" && !c.verified);
+	if (constraints.length > 0) {
+		const missing = ids(constraints);
+		record("G-CONSTRAINTS", {
+			details: `Unverified hard constraints: ${missing}`,
+			reason: `Hard constraints ${missing} not verified.`,
 			required_next_proof: "Verify hard constraints before completion.",
 		});
-	} else {
-		gates.push({ id: "G-CONSTRAINTS", kind: "deterministic", required: true, status: "passed" });
-	}
+	} else record("G-CONSTRAINTS");
 
-	// Gate: G-TEST: Tests must pass when present
-	const testRuns = state.verification.filter((v) => v.kind === "unit_test" || v.kind === "integration_test");
-	const failedTests = testRuns.filter((v) => v.status === "failed");
-	if (failedTests.length > 0) {
-		gates.push({
-			id: "G-TEST",
-			kind: "deterministic",
-			required: true,
-			status: "failed",
-			details: `Failed test runs: ${failedTests.map((t) => t.id).join(", ")}`,
-		});
-		failedReasons.push({
-			id: "G-TEST",
-			reason: `Tests failed: ${failedTests.map((t) => t.id).join(", ")}.`,
+	// Each failed verification belongs to exactly one gate. Preserve source order within each gate.
+	const tests: string[] = [];
+	const builds: string[] = [];
+	const open: string[] = [];
+	for (const run of state.verification) {
+		if (run.status !== "failed") continue;
+		if (run.kind === "unit_test" || run.kind === "integration_test") tests.push(run.id);
+		else if (run.kind === "compile") builds.push(run.id);
+		else open.push(run.id);
+	}
+	if (tests.length > 0) {
+		const failed = tests.join(", ");
+		record("G-TEST", {
+			details: `Failed test runs: ${failed}`,
+			reason: `Tests failed: ${failed}.`,
 			required_next_proof: "Fix failing tests before completion.",
 		});
-	} else {
-		gates.push({ id: "G-TEST", kind: "deterministic", required: true, status: "passed" });
-	}
-
-	// Gate: G-BUILD: Build must pass if a build run exists
-	const buildRuns = state.verification.filter((v) => v.kind === "compile");
-	const failedBuilds = buildRuns.filter((v) => v.status === "failed");
-	if (failedBuilds.length > 0) {
-		gates.push({
-			id: "G-BUILD",
-			kind: "deterministic",
-			required: true,
-			status: "failed",
-			details: `Failed build runs: ${failedBuilds.map((b) => b.id).join(", ")}`,
-		});
-		failedReasons.push({
-			id: "G-BUILD",
+	} else record("G-TEST");
+	if (builds.length > 0) {
+		record("G-BUILD", {
+			details: `Failed build runs: ${builds.join(", ")}`,
 			reason: "Build/compile failed.",
 			required_next_proof: "Fix compilation errors before completion.",
 		});
-	} else {
-		gates.push({ id: "G-BUILD", kind: "deterministic", required: true, status: "passed" });
-	}
-
-	// Gate: G-VERIFY: unresolved non-test/non-build verification (open obligations) cannot complete.
-	const openVerify = state.verification.filter(
-		(v) => v.status === "failed" && v.kind !== "unit_test" && v.kind !== "integration_test" && v.kind !== "compile",
-	);
-	if (openVerify.length > 0) {
-		gates.push({
-			id: "G-VERIFY",
-			kind: "deterministic",
-			required: true,
-			status: "failed",
-			details: `Unresolved verification: ${openVerify.map((v) => v.id).join(", ")}`,
-		});
-		failedReasons.push({
-			id: "G-VERIFY",
-			reason: `Required verification is missing or failing: ${openVerify.map((v) => v.id).join(", ")}.`,
+	} else record("G-BUILD");
+	if (open.length > 0) {
+		const failed = open.join(", ");
+		record("G-VERIFY", {
+			details: `Unresolved verification: ${failed}`,
+			reason: `Required verification is missing or failing: ${failed}.`,
 			required_next_proof: "Resolve open verification obligations before completion.",
 		});
-	} else {
-		gates.push({ id: "G-VERIFY", kind: "deterministic", required: true, status: "passed" });
-	}
+	} else record("G-VERIFY");
 
-	// Gate: G-EVIDENCE: Completion-critical claims must have fresh supporting evidence (R-054)
 	const invalidClaims = state.claims.filter(
 		(c) => c.materiality === "completion_critical" && c.status !== "supported",
 	);
 	if (invalidClaims.length > 0) {
-		gates.push({
-			id: "G-EVIDENCE",
-			kind: "evidence",
-			required: true,
-			status: "failed",
-			details: `Unverified completion-critical claims: ${invalidClaims.map((c) => c.id).join(", ")}`,
-		});
-		failedReasons.push({
-			id: "G-EVIDENCE",
-			reason: `Completion-critical claim(s) [${invalidClaims.map((c) => c.id).join(", ")}] have status '${invalidClaims.map((c) => c.status).join(", ")}'.`,
+		const missing = ids(invalidClaims);
+		record("G-EVIDENCE", {
+			details: `Unverified completion-critical claims: ${missing}`,
+			reason: `Completion-critical claim(s) [${missing}] have status '${invalidClaims.map((c) => c.status).join(", ")}'.`,
 			required_next_proof: "Obtain fresh supporting evidence or retire unsupported claims.",
 		});
-	} else {
-		gates.push({ id: "G-EVIDENCE", kind: "evidence", required: true, status: "passed" });
-	}
+	} else record("G-EVIDENCE");
 
-	// Gate: G-RISK: No open high or critical risks (R-055)
 	const openHighRisks = state.risks.filter(
 		(r) => (r.severity === "high" || r.severity === "critical") && r.status === "open",
 	);
 	if (openHighRisks.length > 0) {
-		gates.push({
-			id: "G-RISK",
-			kind: "deterministic",
-			required: true,
-			status: "failed",
-			details: `Open high/critical risks: ${openHighRisks.map((r) => r.id).join(", ")}`,
-		});
-		failedReasons.push({
-			id: "G-RISK",
-			reason: `Open high/critical risks remain: ${openHighRisks.map((r) => r.id).join(", ")}.`,
+		const risks = ids(openHighRisks);
+		record("G-RISK", {
+			details: `Open high/critical risks: ${risks}`,
+			reason: `Open high/critical risks remain: ${risks}.`,
 			required_next_proof: "Mitigate or close high/critical risks before completion.",
 		});
-	} else {
-		gates.push({ id: "G-RISK", kind: "deterministic", required: true, status: "passed" });
-	}
+	} else record("G-RISK");
 
-	const allPassed = gates.every((g) => g.status === "passed" || g.status === "waived");
-	return { passed: allPassed, gates, failedReasons };
+	return { passed: failedReasons.length === 0, gates, failedReasons };
 }
 
 /**
@@ -641,6 +578,20 @@ export function completionPackFailures(
 	return failedGates;
 }
 
+export function unavailableCompletionStage(
+	stage: "completion" | "completion_challenge" | "account",
+	message?: string,
+): CompletionRejectionDetail {
+	return {
+		id: `JEV-${stage}-unavailable`,
+		reason:
+			message === undefined
+				? `${stage} evaluation is unavailable; the objective remains open.`
+				: `${stage} evaluation unavailable: ${message.slice(0, 500)}`,
+		required_next_proof: "Restore the evaluator and retry completion; this diagnostic is not a production finding.",
+	};
+}
+
 /**
  * Deterministic failures require repair. Received semantic concerns require the receiving agent
  * to verify the finding, revise confirmed failures, and recheck before completion.
@@ -679,12 +630,7 @@ export function decideFinalCompletion(input: {
 			["completion_challenge", input.challengeAnswers],
 		] as const) {
 			if (answers === undefined && !unavailable.some((item) => item.id === `JEV-${stage}-unavailable`))
-				unavailable.push({
-					id: `JEV-${stage}-unavailable`,
-					reason: `${stage} evaluation is unavailable; the objective remains open.`,
-					required_next_proof:
-						"Restore the evaluator and retry completion; this diagnostic is not a production finding.",
-				});
+				unavailable.push(unavailableCompletionStage(stage));
 		}
 		return { verdict: "blocked_external", diagnostic: "evaluator_unavailable", failed_gates: unavailable };
 	}

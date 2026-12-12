@@ -53,14 +53,21 @@ export interface SessionRuntime {
 	backpressured: boolean;
 }
 
+type LineagePage = Extract<TranscriptLineageSpansResult, { status: "ok" }>;
+
 /**
  * What a lineage read observed of its session: the index generation and the session's lineage revision, which the
  * index bumps whenever positions of the selected lineage may have changed and never on a pure append. Reads with the
  * same stamp saw one lineage (a later one possibly longer); undefined when the read does not name the session.
  */
-export function lineageStamp(read: Extract<TranscriptLineageSpansResult, { status: "ok" }>): string | undefined {
+export function lineageStamp(read: LineagePage): string | undefined {
 	const session = read.observation.sessions.find((entry) => entry.sessionId === read.sessionId);
 	return session === undefined ? undefined : `${read.observation.generation}:${session.lineageRevision}`;
+}
+
+/** Two missing observations cannot establish that a page belongs to the requested lineage. */
+export function hasLineageStamp(read: LineagePage, expected: string | undefined): boolean {
+	return expected !== undefined && lineageStamp(read) === expected;
 }
 
 /**
@@ -68,14 +75,8 @@ export function lineageStamp(read: Extract<TranscriptLineageSpansResult, { statu
  * {@link lineageStamp} saw the verified one (the same positions, only appended to since). Two unknown stamps never
  * match.
  */
-export function vouchesFor(
-	runtime: SessionRuntime,
-	read: Extract<TranscriptLineageSpansResult, { status: "ok" }>,
-): boolean {
-	return (
-		runtime.verifiedDigest === read.lineageDigest ||
-		(runtime.verifiedStamp !== undefined && runtime.verifiedStamp === lineageStamp(read))
-	);
+export function vouchesFor(runtime: SessionRuntime, read: LineagePage): boolean {
+	return runtime.verifiedDigest === read.lineageDigest || hasLineageStamp(read, runtime.verifiedStamp);
 }
 
 /**

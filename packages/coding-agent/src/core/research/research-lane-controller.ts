@@ -17,7 +17,6 @@ import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "../
 import { type WorkerCeilingSource, workerCeilingOf } from "../delegation/worker-parent-ceiling.ts";
 import { type GoalState, isGoalExecutionActive } from "../goals/goal-state.ts";
 import type { NormalizedProfile } from "../profile-registry.ts";
-import { registerInFlightWork } from "../reload-blockers.ts";
 import { runtimeGenerationAdmission } from "../runtime-generation-admission.ts";
 import type { SessionCapabilities } from "../session-standing.ts";
 import type {
@@ -125,40 +124,40 @@ export class ResearchLaneController {
 		return this._timer !== undefined || this._isRunning;
 	}
 
+	private scheduleBlock(
+		settings: ResolvedResearchLaneSettings,
+		mode: ResearchLaneScheduleSettings["autonomyMode"],
+	): string | undefined {
+		if (!settings.enabled) return "research_lane_disabled";
+		if (mode === "off") return "autonomy_mode_off";
+		this.seedHistory();
+		return this._persistedRunCount >= settings.maxRunsPerSession ? "max_runs_reached" : undefined;
+	}
+
+	private resolveShipment(settings: ResolvedResearchLaneSettings) {
+		const shipment = this.models.resolveShipment(settings, "no_research_model");
+		if (!shipment.ok) return shipment;
+		const capability = this.models.capabilityProfile(shipment.model);
+		return capability.backgroundLanesEnabled
+			? { ...shipment, maxTokens: capability.laneMaxOutputTokens }
+			: { ok: false as const, skipReason: "model_research_unsupported" };
+	}
+
 	scheduleFromIdle(): void {
 		if (this._isRunning || this._aborted || this.deps.isDisposed() || !this.deps.standing.runsResearchLane) return;
 		const settingsManager = this.deps.getSettingsManager();
 		const research = settingsManager.getResearchLaneSettings();
 		const { mode } = settingsManager.getAutonomySettings();
 		this.ensureSettingsSubscription(settingsManager, research, mode);
-		if (!research.enabled) {
-			this._lastSkipReason = "research_lane_disabled";
+		const blocked = this.scheduleBlock(research, mode);
+		if (blocked || !this.buildDemand()) {
+			if (blocked) this._lastSkipReason = blocked;
 			this.clearTimer();
 			return;
 		}
-		if (mode === "off") {
-			this._lastSkipReason = "autonomy_mode_off";
-			this.clearTimer();
-			return;
-		}
-		this.seedHistory();
-		if (this._persistedRunCount >= research.maxRunsPerSession) {
-			this._lastSkipReason = "max_runs_reached";
-			this.clearTimer();
-			return;
-		}
-		if (!this.buildDemand()) {
-			this.clearTimer();
-			return;
-		}
-		const shipment = this.models.resolveShipment(research, "no_research_model");
+		const shipment = this.resolveShipment(research);
 		if (!shipment.ok) {
 			this._lastSkipReason = shipment.skipReason;
-			this.clearTimer();
-			return;
-		}
-		if (!this.models.capabilityProfile(shipment.model).backgroundLanesEnabled) {
-			this._lastSkipReason = "model_research_unsupported";
 			this.clearTimer();
 			return;
 		}
@@ -179,10 +178,15 @@ export class ResearchLaneController {
 		}
 	}
 
-	async runOnce(request?: { query?: string; context?: string; goalId?: string }): Promise<ResearchLaneRunOutcome> {
+	async runOnce(
+		request?: { query?: string; context?: string; goalId?: string },
+		origin: "manual" | "idle" = "manual",
+	): Promise<ResearchLaneRunOutcome> {
 		if (this._isRunning) return { started: false, skipReason: "research_lane_already_running" };
 		if (this._aborted || this.deps.isDisposed()) return { started: false, skipReason: "session_disposed" };
-		const runtimeLease = await runtimeGenerationAdmission(this.deps.getAgentDir()).admitWork({
+		const agentDir = this.deps.getAgentDir();
+		const runtime = runtimeGenerationAdmission(agentDir);
+		const runtimeLease = await runtime.admitWork({
 			kind: "lane",
 			label: "research lane",
 			signal: this.abortController.signal,
@@ -193,34 +197,32 @@ export class ResearchLaneController {
 			if (this._isRunning) return { started: false, skipReason: "research_lane_already_running" };
 			if (this._aborted || this.deps.isDisposed()) return { started: false, skipReason: "session_disposed" };
 
-			const settings = this.deps.getSettingsManager().getResearchLaneSettings();
+			const manager = this.deps.getSettingsManager();
+			const settings = manager.getResearchLaneSettings();
+			if (origin === "idle") {
+				const blocked = this.scheduleBlock(settings, manager.getAutonomySettings().mode);
+				if (blocked) {
+					this._lastSkipReason = blocked;
+					return { started: false, skipReason: blocked };
+				}
+			}
 			const demand = request?.query
 				? { query: request.query, context: request.context ?? "", goalId: request.goalId }
 				: this.buildDemand();
 			if (!demand) return { started: false, skipReason: this._lastSkipReason ?? "no_research_demand" };
 
-			const shipment = this.models.resolveShipment(settings, "no_research_model");
+			const shipment = this.resolveShipment(settings);
 			if (!shipment.ok) {
 				this._lastSkipReason = shipment.skipReason;
 				return { started: false, skipReason: shipment.skipReason };
 			}
 			const { model, laneProfile } = shipment;
-			const laneCapability = this.models.capabilityProfile(model);
-			if (!laneCapability.backgroundLanesEnabled) {
-				this._lastSkipReason = "model_research_unsupported";
-				return { started: false, skipReason: "model_research_unsupported" };
-			}
-
 			this._isRunning = true;
 			this.deps.onContinuationActivity?.();
 			this.seedHistory();
 			const startedRecord = this.lanes.start({ type: "research", label: demand.query, goalId: demand.goalId });
 			this._persistedRunCount++;
-			const deregisterInFlight = registerInFlightWork(
-				this.deps.getAgentDir(),
-				"lane",
-				`research:${startedRecord.laneId}`,
-			);
+			const deregisterInFlight = runtime.registerRecoveredWork("lane", `research:${startedRecord.laneId}`);
 			let toolSurface: LaneToolSurface | undefined;
 			try {
 				let spentUsage: Usage | undefined;
@@ -241,19 +243,18 @@ export class ResearchLaneController {
 				// holds its research lane there too, as a worker's lane (`yoloGrantBound`, its read roots and denied paths).
 				const ceiling = workerCeilingOf(this.deps.standing, this.deps);
 				const bounded = ceiling === "unbounded" ? undefined : ceiling;
+				const edge = this.deps.getSettingsManager().getEdgeSettings();
+				const cwd = this.deps.getCwd();
 				const activeToolSurface = createLaneToolSurface({
-					yolo: this.deps.getSettingsManager().getEdgeSettings().mode === "yolo",
-					denyCommands: this.deps.getSettingsManager().getEdgeSettings().deny,
-					cwd: this.deps.getCwd(),
+					yolo: edge.mode === "yolo",
+					denyCommands: edge.deny,
+					cwd,
 					profile: laneProfile,
 					...(bounded
 						? { yoloGrantBound: true, readOnly: bounded.readOnly, shellReadOnly: bounded.shellReadOnly }
 						: {}),
 					...(bounded?.readRoots ? { readScopeRoots: bounded.readRoots } : {}),
-					deniedPaths: [
-						...getPrivateLaneDeniedPaths(this.deps.getCwd(), this.deps.getAgentDir()),
-						...(bounded?.deniedPaths ?? []),
-					],
+					deniedPaths: [...getPrivateLaneDeniedPaths(cwd, agentDir), ...(bounded?.deniedPaths ?? [])],
 				});
 				toolSurface = activeToolSurface;
 				this.warnUnboundToolGrants(laneProfile, activeToolSurface);
@@ -277,7 +278,7 @@ export class ResearchLaneController {
 							messages: [{ role: "user", content: [{ type: "text", text: userPrompt }], timestamp: Date.now() }],
 							model,
 							thinkingLevel: resolveModelThinkingLevel(model, laneProfile?.thinking),
-							maxTokens: laneCapability.laneMaxOutputTokens,
+							maxTokens: shipment.maxTokens,
 							tools: activeToolSurface.tools,
 							maxTurns: 6,
 							beforeToolCall: activeToolSurface.beforeToolCall,
@@ -326,20 +327,14 @@ export class ResearchLaneController {
 					costUsd: result.costUsd,
 					evidenceEntryId,
 				});
-				if (record) {
-					appendLaneRecordSnapshot(this.deps.getSessionManager(), record);
-					this.emitTerminalTelemetry(record);
-				}
+				if (record) this.publishTerminal(record);
 				return { started: true, record, result };
 			} catch (error) {
 				const record = this.lanes.complete(startedRecord.laneId, {
 					status: "failed",
 					reasonCode: "research_lane_error",
 				});
-				if (record && !this.deps.isDisposed()) {
-					appendLaneRecordSnapshot(this.deps.getSessionManager(), record);
-					this.emitTerminalTelemetry(record);
-				}
+				if (record && !this.deps.isDisposed()) this.publishTerminal(record);
 				const message = error instanceof Error ? error.message : String(error);
 				this.deps.emit({ type: "warning", message: `Research lane failed: ${message}` });
 				return { started: true, record };
@@ -389,10 +384,9 @@ export class ResearchLaneController {
 	private async runScheduled(): Promise<void> {
 		try {
 			if (this._isRunning || this._aborted || this.deps.isDisposed()) return;
-			const research = this.deps.getSettingsManager().getResearchLaneSettings();
-			const { mode } = this.deps.getSettingsManager().getAutonomySettings();
-			if (!research.enabled || mode === "off") return;
-			await this.runOnce();
+			const manager = this.deps.getSettingsManager();
+			if (this.scheduleBlock(manager.getResearchLaneSettings(), manager.getAutonomySettings().mode)) return;
+			await this.runOnce(undefined, "idle");
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			this.deps.emit({ type: "warning", message: `Research lane failed: ${message}` });
@@ -473,8 +467,8 @@ export class ResearchLaneController {
 			capabilities: ["research.execute", "filesystem.read", "memory.query"],
 			allowedTools: [...surface.allowedTools],
 			deniedTools: [...surface.deniedTools],
-			allowedPaths: [this.deps.getCwd()],
-			deniedPaths: getPrivateLaneDeniedPaths(this.deps.getCwd(), this.deps.getAgentDir()),
+			allowedPaths: [surface.shellFacts.cwd],
+			deniedPaths: surface.shellFacts.deniedPaths,
 			// Already clamped to the session envelope's ceiling on this pass's spend (`envelopeCeilingUsd`).
 			...(maxUsd !== undefined ? { maxEstimatedUsd: maxUsd } : {}),
 			createdAt: new Date().toISOString(),
@@ -492,7 +486,8 @@ export class ResearchLaneController {
 		});
 	}
 
-	private emitTerminalTelemetry(record: ReturnType<LaneTracker["complete"]> & {}): void {
+	private publishTerminal(record: ReturnType<LaneTracker["complete"]> & {}): void {
+		appendLaneRecordSnapshot(this.deps.getSessionManager(), record);
 		this.deps.emitAutonomyTelemetry({
 			type: AUTONOMY_TELEMETRY_EVENT_TYPES.evidenceBundle,
 			timestamp: new Date().toISOString(),

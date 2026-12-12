@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
+import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 import {
 	MAX_DOTENV_VARIABLES,
 	parseDotenvDocument,
@@ -216,21 +217,21 @@ export function validateCredentialProfileRecord(record: CredentialProfileRecord)
 	return record;
 }
 
+/** Optional discovery skips invalid candidates. Explicit setup reports the same validation failure. */
+export function validSessionKey(value: string | undefined): string | undefined {
+	return value !== undefined &&
+		value.trim().length > 0 &&
+		!/[\0\r\n]/u.test(value) &&
+		Buffer.byteLength(value, "utf8") <= MAX_SESSION_KEY_BYTES
+		? value
+		: undefined;
+}
+
 function validateSessionKey(sessionKey: string): string {
-	if (
-		sessionKey.trim().length === 0 ||
-		sessionKey.includes("\0") ||
-		/[\r\n]/.test(sessionKey) ||
-		Buffer.byteLength(sessionKey, "utf8") > MAX_SESSION_KEY_BYTES
-	) {
+	if (!validSessionKey(sessionKey)) {
 		throw new CredentialManagerError("invalid_session_key", "The Bitwarden session key is invalid.");
 	}
 	return sessionKey;
-}
-
-function isPathInside(root: string, target: string): boolean {
-	const pathFromRoot = relative(root, target);
-	return pathFromRoot === "" || (!pathFromRoot.startsWith("..") && !isAbsolute(pathFromRoot));
 }
 
 function canonicalizeExistingPath(path: string): string {
@@ -262,19 +263,22 @@ export function redactCredentialValues(text: string, values: Iterable<string>): 
 	return createCredentialTextRedactor(values)(text);
 }
 
-function findReplaceableProfile(
+function requireProfile(
 	summaries: readonly StoredCredentialProfileSummary[],
 	profile: string,
-	replaceExisting: boolean | undefined,
-): StoredCredentialProfileSummary | undefined {
-	const existing = summaries.find((summary) => summary.profile === profile);
-	if (existing && replaceExisting !== true) {
+): StoredCredentialProfileSummary {
+	const summary = summaries.find((item) => item.profile === profile);
+	if (!summary) throw new CredentialManagerError("profile_not_found", "Credential profile was not found.");
+	return summary;
+}
+
+function assertProjectBinding(profile: { projectKeys: string[] }, identity: CredentialProjectIdentity): void {
+	if (!profile.projectKeys.includes(identity.key)) {
 		throw new CredentialManagerError(
-			"profile_exists",
-			"Credential profile already exists; replacement must be explicitly allowed.",
+			"project_not_bound",
+			"Credential profile is not authorized for the current project.",
 		);
 	}
-	return existing;
 }
 
 export class CredentialManager {
@@ -342,7 +346,8 @@ export class CredentialManager {
 	}
 
 	async listForProject(cwd: string, signal?: AbortSignal): Promise<CredentialProfileSummary[]> {
-		const { identity, summaries } = await this.refreshProjectProfiles(cwd, signal);
+		const { generation, identity, summaries } = await this.projectProfiles(cwd, signal);
+		this.assertAccessGeneration(generation);
 		return summaries.map((summary) => ({
 			profile: validateCredentialProfileName(summary.profile),
 			...(summary.description ? { description: validateCredentialDescription(summary.description) } : {}),
@@ -352,21 +357,15 @@ export class CredentialManager {
 	}
 
 	async activateForProject(cwd: string, profile?: string, signal?: AbortSignal): Promise<CredentialActivationResult> {
-		const { generation, identity, summaries } = await this.refreshProjectProfiles(cwd, signal);
-		let selected: StoredCredentialProfileSummary | undefined;
+		const { generation, identity, summaries } = await this.projectProfiles(cwd, signal);
+		this.assertAccessGeneration(generation);
+		let selected: StoredCredentialProfileSummary;
 		if (profile !== undefined) {
-			validateCredentialProfileName(profile);
-			selected = summaries.find((summary) => summary.profile === profile);
-			if (!selected) throw new CredentialManagerError("profile_not_found", "Credential profile was not found.");
-			if (!selected.projectKeys.includes(identity.key)) {
-				throw new CredentialManagerError(
-					"project_not_bound",
-					"Credential profile is not authorized for the current project.",
-				);
-			}
+			selected = requireProfile(summaries, validateCredentialProfileName(profile));
+			assertProjectBinding(selected, identity);
 		} else {
 			const candidates = summaries.filter((summary) => summary.projectKeys.includes(identity.key));
-			if (candidates.length === 0) {
+			if (!candidates[0]) {
 				throw new CredentialManagerError(
 					"profile_not_found",
 					"No credential profile is bound to the current project. The owner can configure one with /secrets.",
@@ -378,18 +377,12 @@ export class CredentialManager {
 					"Multiple credential profiles are bound to the current project; select a profile by name.",
 				);
 			}
-			[selected] = candidates;
+			selected = candidates[0];
 		}
 
-		if (!selected) throw new CredentialManagerError("profile_not_found", "Credential profile was not found.");
-		const record = validateCredentialProfileRecord(await this.storage.readProfile(selected.profile, signal));
+		const record = await this.readProfile(selected.profile, signal);
 		this.assertAccessGeneration(generation);
-		if (!record.projectKeys.includes(identity.key)) {
-			throw new CredentialManagerError(
-				"project_not_bound",
-				"Credential profile is not authorized for the current project.",
-			);
-		}
+		assertProjectBinding(record, identity);
 		this.activate(identity.root, record);
 		return {
 			status: "activated",
@@ -417,15 +410,29 @@ export class CredentialManager {
 		input: { profile: string; replaceExisting?: boolean },
 		signal?: AbortSignal,
 	): Promise<void> {
+		const { generation } = await this.prepareStore(cwd, input, "preflight", signal);
+		this.assertAccessGeneration(generation);
+	}
+
+	private async prepareStore(
+		cwd: string,
+		input: { profile: string; replaceExisting?: boolean; description?: string },
+		phase: "preflight" | "store",
+		signal?: AbortSignal,
+	) {
 		await this.ensureConnected(signal);
-		const generation = this.connectionGeneration;
+		const { generation, profile } = this.beginMutation(input);
+		const description = phase === "store" ? validateCredentialDescription(input.description) : undefined;
+		const { identity, summaries } = await this.projectProfiles(cwd, signal, generation);
 		this.assertAccessGeneration(generation);
-		const profile = validateCredentialProfileName(input.profile);
-		validateProjectIdentity(await this.resolveProject(cwd));
-		this.assertAccessGeneration(generation);
-		const summaries = await this.storage.listProfiles(signal);
-		this.assertAccessGeneration(generation);
-		findReplaceableProfile(summaries, profile, input.replaceExisting);
+		const existing = summaries.find((summary) => summary.profile === profile);
+		if (existing && input.replaceExisting !== true) {
+			throw new CredentialManagerError(
+				"profile_exists",
+				"Credential profile already exists; replacement must be explicitly allowed.",
+			);
+		}
+		return { generation, profile, description, identity, existing };
 	}
 
 	async storeVariablesForProject(
@@ -433,62 +440,52 @@ export class CredentialManager {
 		input: { profile: string; description?: string; variables: CredentialVariable[]; replaceExisting?: boolean },
 		signal?: AbortSignal,
 	): Promise<CredentialMutationResult> {
-		await this.ensureConnected(signal);
-		const generation = this.connectionGeneration;
+		const change = await this.prepareStore(cwd, input, "store", signal);
+		const { generation, profile, identity, existing } = change;
 		this.assertAccessGeneration(generation);
-		const profile = validateCredentialProfileName(input.profile);
-		const description = validateCredentialDescription(input.description);
-		const identity = validateProjectIdentity(await this.resolveProject(cwd));
+		const previous = existing ? await this.readProfile(profile, signal) : undefined;
 		this.assertAccessGeneration(generation);
-		const summaries = await this.storage.listProfiles(signal);
-		this.assertAccessGeneration(generation);
-		const existing = findReplaceableProfile(summaries, profile, input.replaceExisting);
-		const existingRecord = existing
-			? validateCredentialProfileRecord(await this.storage.readProfile(profile, signal))
-			: undefined;
-		this.assertAccessGeneration(generation);
-		const projectKeys = existingRecord ? [...new Set([...existingRecord.projectKeys, identity.key])] : [identity.key];
-		const record: CredentialProfileRecord = {
+		const description = change.description ?? previous?.description;
+		const record = {
 			profile,
-			...((description ?? existingRecord?.description)
-				? { description: description ?? existingRecord?.description }
-				: {}),
-			variables: input.variables.map((variable) => ({ name: variable.name, value: variable.value })),
-			projectKeys,
+			...(description ? { description } : {}),
+			variables: input.variables.map(({ name, value }) => ({ name, value })),
+			projectKeys: [...(previous?.projectKeys ?? [])],
 		};
-		validateCredentialProfileRecord(record);
-		await this.storage.writeProfile(record, signal);
-		this.assertAccessGeneration(generation);
-		this.activate(identity.root, record);
-		return {
-			status: "stored",
-			profile,
-			variableNames: record.variables.map((variable) => variable.name),
-			project: identity.label,
-			portable: identity.portable,
-		};
+		return this.writeProjectProfile("stored", generation, identity, profile, record, signal);
 	}
 
 	async bindProfileToProject(cwd: string, profile: string, signal?: AbortSignal): Promise<CredentialMutationResult> {
 		await this.ensureConnected(signal);
-		const generation = this.connectionGeneration;
+		const { generation } = this.beginMutation({ profile });
+		const { identity, summaries } = await this.projectProfiles(cwd, signal, generation);
 		this.assertAccessGeneration(generation);
-		validateCredentialProfileName(profile);
-		const identity = validateProjectIdentity(await this.resolveProject(cwd));
+		requireProfile(summaries, profile);
+		const record = await this.readProfile(profile, signal);
 		this.assertAccessGeneration(generation);
-		const summaries = await this.storage.listProfiles(signal);
-		this.assertAccessGeneration(generation);
-		if (!summaries.some((summary) => summary.profile === profile)) {
-			throw new CredentialManagerError("profile_not_found", "Credential profile was not found.");
-		}
-		const record = validateCredentialProfileRecord(await this.storage.readProfile(profile, signal));
-		this.assertAccessGeneration(generation);
+		return this.writeProjectProfile("bound", generation, identity, profile, record, signal);
+	}
+
+	private async readProfile(profile: string, signal?: AbortSignal): Promise<CredentialProfileRecord> {
+		return validateCredentialProfileRecord(await this.storage.readProfile(profile, signal));
+	}
+
+	private async writeProjectProfile(
+		status: "stored" | "bound",
+		generation: number,
+		identity: CredentialProjectIdentity,
+		profile: string,
+		record: CredentialProfileRecord,
+		signal?: AbortSignal,
+	): Promise<CredentialMutationResult> {
 		if (!record.projectKeys.includes(identity.key)) record.projectKeys.push(identity.key);
 		validateCredentialProfileRecord(record);
+		this.assertAccessGeneration(generation);
 		await this.storage.writeProfile(record, signal);
 		this.assertAccessGeneration(generation);
+		if (status === "stored") this.activate(identity.root, record);
 		return {
-			status: "bound",
+			status,
 			profile,
 			variableNames: record.variables.map((variable) => variable.name),
 			project: identity.label,
@@ -498,13 +495,10 @@ export class CredentialManager {
 
 	async removeProfile(profile: string, signal?: AbortSignal): Promise<CredentialMutationResult> {
 		await this.ensureConnected(signal);
-		const generation = this.connectionGeneration;
-		this.assertAccessGeneration(generation);
-		validateCredentialProfileName(profile);
+		const { generation } = this.beginMutation({ profile });
 		const summaries = await this.storage.listProfiles(signal);
 		this.assertAccessGeneration(generation);
-		const summary = summaries.find((candidate) => candidate.profile === profile);
-		if (!summary) throw new CredentialManagerError("profile_not_found", "Credential profile was not found.");
+		const summary = requireProfile(summaries, profile);
 		await this.storage.deleteProfile(profile, signal);
 		this.assertAccessGeneration(generation);
 		let removedActiveEnvironment = false;
@@ -529,7 +523,7 @@ export class CredentialManager {
 	private findActiveEnvironment(target: string): ActiveCredentialEnvironment | undefined {
 		let selected: ActiveCredentialEnvironment | undefined;
 		for (const active of this.activeEnvironments.values()) {
-			if (!isPathInside(active.root, target)) continue;
+			if (!isRelativeLabel(relative(active.root, target))) continue;
 			if (!selected || active.root.length > selected.root.length) selected = active;
 		}
 		return selected;
@@ -642,19 +636,21 @@ export class CredentialManager {
 		);
 	}
 
-	private async refreshProjectProfiles(
-		cwd: string,
-		signal?: AbortSignal,
-	): Promise<{
-		generation: number;
-		identity: CredentialProjectIdentity;
-		summaries: StoredCredentialProfileSummary[];
-	}> {
-		await this.ensureConnected(signal);
+	private beginMutation(input: { profile: string }) {
 		const generation = this.connectionGeneration;
 		this.assertAccessGeneration(generation);
-		await this.storage.refresh?.(signal);
-		this.assertAccessGeneration(generation);
+		return { generation, profile: validateCredentialProfileName(input.profile) };
+	}
+
+	private async projectProfiles(cwd: string, signal?: AbortSignal, generation?: number) {
+		// Reads refresh before selection. A mutation arrives with its already validated connection.
+		if (generation === undefined) {
+			await this.ensureConnected(signal);
+			generation = this.connectionGeneration;
+			this.assertAccessGeneration(generation);
+			await this.storage.refresh?.(signal);
+			this.assertAccessGeneration(generation);
+		}
 		const identity = validateProjectIdentity(await this.resolveProject(cwd));
 		this.assertAccessGeneration(generation);
 		const summaries = await this.storage.listProfiles(signal);

@@ -5,7 +5,8 @@ import type {
 	Tool,
 	ToolCall,
 } from "../../types.ts";
-import { isRecord } from "../value-guards.ts";
+import { asRecord, isRecord } from "../value-guards.ts";
+import { schemaAlternatives } from "./analyzer.ts";
 
 export type { TextToolProtocolOptions, TextToolProtocolParseFailure, TextToolProtocolVariant };
 
@@ -333,7 +334,7 @@ function parseJsonValue(
 
 function parseJsonObject(raw: string): Record<string, unknown> | undefined {
 	const parsed = parseJsonValue(raw);
-	return parsed.ok && isRecord(parsed.value) ? parsed.value : undefined;
+	return parsed.ok ? asRecord(parsed.value) : undefined;
 }
 
 function textToolErrorMessage(name: string, names: readonly string[]): string | undefined {
@@ -370,36 +371,9 @@ function extractNameFromMalformedJson(raw: string): string | undefined {
 	return match?.[1];
 }
 
-function textToolCallId(prefix: string, index: number): string {
-	return `${prefix}-${index}`;
-}
+type EnvelopeBody = Pick<ToolCall, "name" | "arguments" | "rawArguments">;
 
-function parsePiCallEnvelope(
-	match: EnvelopeMatch,
-	names: readonly string[],
-	index: number,
-	idPrefix: string,
-): ToolCall | undefined {
-	if (!match.name) return undefined;
-	const parsed = parseJsonValue(match.body);
-	const args = parsed.ok ? coerceArguments(parsed.value) : coerceArguments(match.body.trim());
-	return {
-		type: "toolCall",
-		id: textToolCallId(idPrefix, index),
-		name: match.name,
-		arguments: args.arguments,
-		rawArguments: parsed.ok ? args.rawArguments : { text: match.body.trim(), parseDiagnostic: parsed.diagnostic },
-		source: "text-protocol",
-		errorMessage: textToolErrorMessage(match.name, names),
-	};
-}
-
-function parseFunctionXmlEnvelope(
-	match: EnvelopeMatch,
-	names: readonly string[],
-	index: number,
-	idPrefix: string,
-): ToolCall | undefined {
+function parseFunctionXmlEnvelope(match: EnvelopeMatch): EnvelopeBody | undefined {
 	if (!match.name) return undefined;
 	if (new RegExp(`<\\/?${FUNCTION_TAG}\\b`, "i").test(match.body)) return undefined;
 	const params: Record<string, string> = {};
@@ -416,69 +390,45 @@ function parseFunctionXmlEnvelope(
 	}
 	if (match.body.slice(cursor).trim()) return undefined;
 	if (!sawParam) return undefined;
-	return {
-		type: "toolCall",
-		id: textToolCallId(idPrefix, index),
-		name: match.name,
-		arguments: params,
-		source: "text-protocol",
-		errorMessage: textToolErrorMessage(match.name, names),
-	};
+	return { name: match.name, arguments: params };
 }
 
-function parseEnvelope(
-	match: EnvelopeMatch,
-	names: readonly string[],
-	index: number,
-	idPrefix: string,
-): ToolCall | undefined {
-	if (match.kind === "pi_call") return parsePiCallEnvelope(match, names, index, idPrefix);
-	if (match.kind === "function_xml") return parseFunctionXmlEnvelope(match, names, index, idPrefix);
-
+function parseEnvelope(match: EnvelopeMatch): EnvelopeBody | undefined {
+	if (match.kind === "function_xml") return parseFunctionXmlEnvelope(match);
+	if (match.kind === "pi_call" && !match.name) return undefined;
 	const parsedValue = parseJsonValue(match.body);
+	if (match.kind === "pi_call") {
+		const args = coerceArguments(parsedValue.ok ? parsedValue.value : match.body.trim());
+		return {
+			name: match.name!,
+			arguments: args.arguments,
+			rawArguments: parsedValue.ok
+				? args.rawArguments
+				: { text: match.body.trim(), parseDiagnostic: parsedValue.diagnostic },
+		};
+	}
 	if (!parsedValue.ok || !isRecord(parsedValue.value)) {
 		const keyed = match.kind === "tool_call" ? parseArgKeyValueBody(match.body) : undefined;
-		if (keyed) {
-			return {
-				type: "toolCall",
-				id: textToolCallId(idPrefix, index),
-				name: keyed.name,
-				arguments: keyed.arguments,
-				source: "text-protocol",
-				errorMessage: textToolErrorMessage(keyed.name, names),
-			};
-		}
+		if (keyed) return keyed;
 		const name = extractNameFromMalformedJson(match.body);
 		if (!name) return undefined;
 		return {
-			type: "toolCall",
-			id: textToolCallId(idPrefix, index),
 			name,
 			arguments: match.body.trim() as unknown as Record<string, unknown>,
 			rawArguments: {
 				text: match.body.trim(),
 				...(!parsedValue.ok ? { parseDiagnostic: parsedValue.diagnostic } : {}),
 			},
-			source: "text-protocol",
-			errorMessage: textToolErrorMessage(name, names),
 		};
 	}
 	const parsed = parsedValue.value;
 
-	const wrappedTool = isRecord(parsed.tool) ? parsed.tool : undefined;
+	const wrappedTool = asRecord(parsed.tool);
 	const nameValue = parsed.name ?? (typeof parsed.tool === "string" ? parsed.tool : undefined) ?? wrappedTool?.name;
 	if (typeof nameValue !== "string") return undefined;
 	const argsValue = parsed.arguments ?? parsed.args ?? wrappedTool?.arguments ?? wrappedTool?.args ?? {};
 	const args = coerceArguments(argsValue);
-	return {
-		type: "toolCall",
-		id: textToolCallId(idPrefix, index),
-		name: nameValue,
-		arguments: args.arguments,
-		rawArguments: args.rawArguments,
-		source: "text-protocol",
-		errorMessage: textToolErrorMessage(nameValue, names),
-	};
+	return { name: nameValue, arguments: args.arguments, rawArguments: args.rawArguments };
 }
 
 export function normalizeTextToolProtocolOptions(
@@ -522,10 +472,6 @@ export function formatVariantEnvelope(variant: TextToolProtocolVariant, toolName
 	return `<${PI_CALL_TAG} name="${escapeAttribute(toolName)}">${argsJson}</${PI_CALL_TAG}>`;
 }
 
-function schemaRecord(value: unknown): Record<string, unknown> | undefined {
-	return isRecord(value) ? value : undefined;
-}
-
 function firstString(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
@@ -546,21 +492,15 @@ function stringExampleForProperty(propertyName: string | undefined): string {
 	return "value";
 }
 
-function schemaAlternatives(schemaValue: unknown): Record<string, unknown>[] {
-	const schema = schemaRecord(schemaValue);
+function exampleSchemas(schemaValue: unknown): Record<string, unknown>[] {
+	const schema = asRecord(schemaValue);
 	if (!schema) return [];
-	const alternatives = Array.isArray(schema.anyOf)
-		? schema.anyOf
-		: Array.isArray(schema.oneOf)
-			? schema.oneOf
-			: undefined;
-	if (!alternatives) return [schema];
-	const records = alternatives.map(schemaRecord).filter((entry) => entry !== undefined);
+	const records = schemaAlternatives(schema).filter(isRecord);
 	return records.length > 0 ? records : [schema];
 }
 
 function exampleValueForSchema(schemaValue: unknown, propertyName?: string): unknown {
-	const schema = schemaRecord(schemaValue);
+	const schema = asRecord(schemaValue);
 	if (!schema) return stringExampleForProperty(propertyName);
 	const constValue = schema.const;
 	if (constValue !== undefined) return constValue;
@@ -581,8 +521,8 @@ function requiredPropertyNames(parameters: Record<string, unknown> | undefined):
 }
 
 function exampleArgumentsForParameters(parametersValue: unknown): Record<string, unknown> {
-	const parameters = schemaAlternatives(parametersValue)[0];
-	const properties = schemaRecord(parameters?.properties);
+	const parameters = exampleSchemas(parametersValue)[0];
+	const properties = asRecord(parameters?.properties);
 	if (!properties) return {};
 	const args: Record<string, unknown> = {};
 	for (const name of requiredPropertyNames(parameters)) {
@@ -592,7 +532,7 @@ function exampleArgumentsForParameters(parametersValue: unknown): Record<string,
 }
 
 function typeLabel(schemaValue: unknown): string {
-	const schema = schemaRecord(schemaValue);
+	const schema = asRecord(schemaValue);
 	if (!schema) return "string";
 	const enumValues = Array.isArray(schema.enum) ? schema.enum : [];
 	if (enumValues.length > 0 && enumValues.every((entry) => ["string", "number", "boolean"].includes(typeof entry))) {
@@ -603,7 +543,7 @@ function typeLabel(schemaValue: unknown): string {
 	if (type === "boolean") return "bool";
 	if (type === "array") return `${typeLabel(schema.items)}[]`;
 	if (type === "object") {
-		const properties = schemaRecord(schema.properties);
+		const properties = asRecord(schema.properties);
 		if (!properties) return "{}";
 		const entries = Object.entries(properties)
 			.slice(0, 4)
@@ -628,14 +568,14 @@ function formatDefault(value: unknown): string {
 }
 
 function formatToolProjection(tool: Tool): string {
-	const signatures = schemaAlternatives(tool.parameters).map((parameters) => {
-		const properties = schemaRecord(parameters.properties);
+	const signatures = exampleSchemas(tool.parameters).map((parameters) => {
+		const properties = asRecord(parameters.properties);
 		const required = requiredPropertyNames(parameters);
 		const requiredSet = new Set(required);
 		const args = properties
 			? orderedPropertyNames(properties, required)
 					.map((name) => {
-						const schema = schemaRecord(properties[name]);
+						const schema = asRecord(properties[name]);
 						const optional = requiredSet.has(name) ? "" : "?";
 						const defaultText = schema && "default" in schema ? formatDefault(schema.default) : "";
 						return `${name}:${typeLabel(schema)}${optional}${defaultText}`;
@@ -649,10 +589,10 @@ function formatToolProjection(tool: Tool): string {
 }
 
 function toolHasArrayParameter(tool: Tool): boolean {
-	const parameters = schemaRecord(tool.parameters);
-	const properties = schemaRecord(parameters?.properties);
+	const parameters = asRecord(tool.parameters);
+	const properties = asRecord(parameters?.properties);
 	if (!properties) return false;
-	return Object.values(properties).some((schemaValue) => schemaType(schemaRecord(schemaValue) ?? {}) === "array");
+	return Object.values(properties).some((schemaValue) => schemaType(asRecord(schemaValue) ?? {}) === "array");
 }
 
 function exampleTools(tools: readonly Tool[]): Tool[] {
@@ -707,8 +647,18 @@ export function parseTextToolCalls(
 	const idPrefix = options?.callIdPrefix?.trim() || "text-tool";
 	const indexOffset = options?.callIndexOffset ?? 0;
 	for (const [index, match] of matches.entries()) {
-		const call = parseEnvelope(match, names, indexOffset + index + 1, idPrefix);
-		if (call) parsed.push({ match, call });
+		const body = parseEnvelope(match);
+		if (!body) continue;
+		parsed.push({
+			match,
+			call: {
+				type: "toolCall",
+				id: `${idPrefix}-${indexOffset + index + 1}`,
+				...body,
+				source: "text-protocol",
+				errorMessage: textToolErrorMessage(body.name, names),
+			},
+		});
 	}
 	const selected = selectNonOverlappingParsedMatches(parsed);
 	if (selected.length === 0) {

@@ -9,15 +9,11 @@ export const AUTO_LEARN = {
 	title: "Auto Learn status",
 	enabled: (on: boolean) => `Enabled: ${on}`,
 	model: (model: string) => `Model: ${model}`,
-	nextDecision: (value: string) => `Next decision: ${value}`,
-	nextReady: "ready",
-	messages: (count: number, maximum: number) => `Messages: ${count}/${maximum}`,
-	context: (percent: string, maximum: number) => `Context: ${percent}/${maximum}%`,
-	cooldown: (value: string) => `Cooldown: ${value}`,
-	cooldownRemaining: (minutes: number) => `${minutes}m remaining`,
+	manualRun: (value: string) => `/auto-learn run — ${value}`,
+	atCapacity: (count: number, maximum: number) => `maximum learners already running (${count}/${maximum})`,
 	ready: "ready",
-	reflection: (status: string, toolCalls: number) =>
-		`Current-session reflection: ${status} (complex trigger ${toolCalls} tool calls; automatic provider requests 0)`,
+	reflection: (enabled: boolean, toolCalls: number) =>
+		`Automatic reflection: ${enabled ? "enabled" : "disabled"} (complex turn at ${toolCalls} tool calls)`,
 	historyRetention: "History retention: 7 days for internal Auto Learn prompts/logs/sessions",
 	runningLearners: (count: number, maximum: number) => `Running learners: ${count}/${maximum}`,
 	otherProjects: (count: number) => `Learners of other projects: ${count}`,
@@ -31,12 +27,10 @@ export const AUTO_LEARN = {
 	runLine: (kind: string, model: string, status: string, logPath: string) =>
 		`- ${kind} learner on ${model}, ${status}; log: ${logPath}`,
 	runKindReflection: "reflection",
+	runKindManual: "manual",
 	runKindAutomatic: "automatic",
 	runStatusStarting: "starting",
 	runStatusRunning: "running",
-	unknownContext: "unknown",
-	enabledWord: "enabled",
-	disabledWord: "disabled",
 	none: "none",
 	outcome: {
 		reported: "finished",
@@ -63,8 +57,6 @@ export const AUTO_LEARN = {
 		}`,
 	notStarted: (reason: string) => `Auto Learn not started: ${reason}`,
 	started: (logPath: string) => `Auto Learn started. Log: ${logPath}`,
-	reflectionCurrentOnly:
-		"automatic reflection runs only in the current root session; background reflection learners are disabled.",
 	noActiveModel: "no active model is available for model=active.",
 	cliPathMissing: "could not resolve current pi CLI path.",
 	nullByte: (input: string) => `Auto Learn not started: ${input} contains a null byte.`,

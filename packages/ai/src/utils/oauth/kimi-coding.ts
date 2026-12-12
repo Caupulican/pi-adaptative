@@ -1,14 +1,14 @@
 /** Kimi Code subscription OAuth device flow. */
 
 import { retryProviderRequest } from "../provider-retry.ts";
-import { pollOAuthDeviceCodeFlow } from "./device-code.ts";
+import { isRecord } from "../value-guards.ts";
+import { DEFAULT_POLL_INTERVAL_SECONDS, DEVICE_CODE_GRANT, pollOAuthDeviceCodeFlow } from "./device-code.ts";
+import { oauthFormRequest } from "./request-signal.ts";
 import type { OAuthCredentials, OAuthLoginCallbacks, OAuthProviderInterface } from "./types.ts";
 
 const CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098";
 const DEFAULT_OAUTH_HOST = "https://auth.kimi.com";
 const DEVICE_CODE_TIMEOUT_SECONDS = 15 * 60;
-const DEFAULT_POLL_INTERVAL_SECONDS = 5;
-const REQUEST_TIMEOUT_MS = 30_000;
 
 type DeviceAuthorization = {
 	deviceCode: string;
@@ -26,14 +26,14 @@ function getOAuthHost(): string {
 	return (override || DEFAULT_OAUTH_HOST).replace(/\/+$/, "");
 }
 
-function requestSignal(signal?: AbortSignal): AbortSignal {
-	return AbortSignal.any([AbortSignal.timeout(REQUEST_TIMEOUT_MS), ...(signal ? [signal] : [])]);
+function postForm(path: "device_authorization" | "token", fields: Record<string, string>, signal?: AbortSignal) {
+	return fetch(`${getOAuthHost()}/api/oauth/${path}`, oauthFormRequest({ client_id: CLIENT_ID, ...fields }, signal));
 }
 
 async function readJson(response: Response): Promise<JsonObject | null> {
 	try {
 		const value = (await response.json()) as unknown;
-		return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : null;
+		return isRecord(value) ? value : null;
 	} catch {
 		return null;
 	}
@@ -51,12 +51,7 @@ function trustedHttpUrl(value: unknown): string | null {
 }
 
 async function startDeviceAuthorization(signal?: AbortSignal): Promise<DeviceAuthorization> {
-	const response = await fetch(`${getOAuthHost()}/api/oauth/device_authorization`, {
-		method: "POST",
-		headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-		body: new URLSearchParams({ client_id: CLIENT_ID }),
-		signal: requestSignal(signal),
-	});
+	const response = await postForm("device_authorization", {}, signal);
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
 		throw new Error(`Kimi Code device authorization failed with status ${response.status}${text ? `: ${text}` : ""}`);
@@ -113,16 +108,14 @@ async function pollForToken(device: DeviceAuthorization, signal?: AbortSignal): 
 		expiresInSeconds: device.expiresInSeconds,
 		signal,
 		poll: async () => {
-			const response = await fetch(`${getOAuthHost()}/api/oauth/token`, {
-				method: "POST",
-				headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-				body: new URLSearchParams({
-					client_id: CLIENT_ID,
+			const response = await postForm(
+				"token",
+				{
 					device_code: device.deviceCode,
-					grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-				}),
-				signal: requestSignal(signal),
-			});
+					grant_type: DEVICE_CODE_GRANT,
+				},
+				signal,
+			);
 			const json = await readJson(response);
 			if (response.ok) {
 				try {
@@ -155,16 +148,7 @@ function providerHttpError(message: string, response: Response): Error {
 async function refreshKimiToken(refreshToken: string): Promise<OAuthCredentials> {
 	return retryProviderRequest(
 		async () => {
-			const response = await fetch(`${getOAuthHost()}/api/oauth/token`, {
-				method: "POST",
-				headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-				body: new URLSearchParams({
-					client_id: CLIENT_ID,
-					grant_type: "refresh_token",
-					refresh_token: refreshToken,
-				}),
-				signal: requestSignal(),
-			});
+			const response = await postForm("token", { grant_type: "refresh_token", refresh_token: refreshToken });
 			const json = await readJson(response);
 			if (response.ok) return parseTokenResponse(json, "refresh");
 

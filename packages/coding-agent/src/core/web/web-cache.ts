@@ -1,4 +1,6 @@
 /** Owns the bounded process-local web cache and shared request lifetimes. */
+import { awaitWithSignal } from "../preflight.ts";
+
 interface Loaded<T> {
 	value: T;
 	bytes: number;
@@ -81,7 +83,7 @@ export class WebCache {
 		const joined = flight;
 		joined.waiters++;
 		try {
-			const result = await waitForWebOperation(joined.result, signal);
+			const result = await awaitWithSignal(joined.result, signal);
 			return { value: structuredClone(result.value) as T, cached: result.cached };
 		} finally {
 			if (--joined.waiters === 0 && this.flights.get(key) === joined) {
@@ -98,17 +100,6 @@ export class WebCache {
 			this.entries.delete(key);
 		}
 	}
-}
-
-/** DNS cannot be canceled on every platform. Detach promptly, consuming late settlement safely. */
-export function waitForWebOperation<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-	if (!signal) return promise;
-	return new Promise((resolve, reject) => {
-		const abort = () => reject(signal.reason);
-		signal.addEventListener("abort", abort, { once: true });
-		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-		if (signal.aborted) abort();
-	});
 }
 
 export const sharedWebCache = new WebCache();

@@ -30,6 +30,7 @@ export const CRAFT_LAW: SealedDirective = {
 	text: [
 		"Do every piece of work cleanly: modular, with sound structure and a clear separation of concerns. Never bolt something on just because it was requested.",
 		"Before you start, check that the work fits the existing structure naturally. If it does not, and restructuring would make the whole cleaner, stop before building: name the restructuring, say why it is needed, and wait for a decision from whoever assigned the work (in an unattended run, report it as the blocker to whoever can decide).",
+		"Trace inputs, state changes and observable results across layers. Find repeated decisions and workflows under different names. Reuse one owner and delete proven duplicates. Preserve authority, order, failure and cancellation rules. Check a permitted contrasting case, including retry or replay where relevant. Isolated successes cannot prove the combined outcome. Cite evidence and name what remains unverified.",
 	].join("\n\n"),
 };
 

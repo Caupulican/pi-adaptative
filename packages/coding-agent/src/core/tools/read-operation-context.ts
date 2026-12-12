@@ -1,5 +1,7 @@
-import { createHash } from "node:crypto";
 import { AgentToolExecutionError } from "../../kernel/types.ts";
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { countNewlines, stripBom } from "../../utils/text.ts";
 
 export type ReadToolName = "read" | "grep" | "find" | "ls" | "repo_read";
 export type ReadWorkKind = "sourceBytes" | "entries" | "files" | "metadata" | "processes" | "outputBytes";
@@ -32,14 +34,6 @@ export interface BoundReadResult {
 
 const READ_CONTINUATION_HINT_RESERVE_BYTES = 96;
 
-function countNewlines(text: string): number {
-	let count = 0;
-	for (let index = 0; index < text.length; index++) {
-		if (text.charCodeAt(index) === 10) count++;
-	}
-	return count;
-}
-
 function buildPartialReadNotice(
 	firstLine: number | undefined,
 	completeNewlines: number,
@@ -65,25 +59,23 @@ function buildPartialReadNotice(
 	};
 }
 
+/** A clipped evidence window strips the leading BOM after it has consumed its byte budget. */
+export function clippedEvidencePrefix(text: string, bytes: number): string {
+	return stripBom(utf8PrefixByBytes(text, Math.max(0, bytes)));
+}
+
 /** Bound the exact model-visible evidence before its receipt is issued. */
 export function boundReadResult(text: string, options?: BoundReadResultOptions): BoundReadResult {
-	const bytes = Buffer.from(text, "utf8");
-	if (bytes.length <= LOCAL_READ_RESULT_BYTES) return { text, truncated: false };
-	const decoder = () => new TextDecoder("utf-8", { fatal: true });
+	if (Buffer.byteLength(text) <= LOCAL_READ_RESULT_BYTES) return { text, truncated: false };
+	const prefixFor = (reserved: number) => clippedEvidencePrefix(text, LOCAL_READ_RESULT_BYTES - reserved);
 	const firstLine =
 		options?.firstLine !== undefined && Number.isSafeInteger(options.firstLine) && options.firstLine > 0
 			? options.firstLine
 			: undefined;
 
-	const initialSample = decoder().decode(
-		bytes.subarray(0, Math.max(0, LOCAL_READ_RESULT_BYTES - READ_CONTINUATION_HINT_RESERVE_BYTES)),
-		{ stream: true },
-	);
-	let current = buildPartialReadNotice(firstLine, firstLine !== undefined ? countNewlines(initialSample) : 0);
-	let prefix = decoder().decode(
-		bytes.subarray(0, Math.max(0, LOCAL_READ_RESULT_BYTES - Buffer.byteLength(current.notice))),
-		{ stream: true },
-	);
+	const lines = firstLine === undefined ? 0 : countNewlines(prefixFor(READ_CONTINUATION_HINT_RESERVE_BYTES));
+	let current = buildPartialReadNotice(firstLine, lines);
+	let prefix = prefixFor(Buffer.byteLength(current.notice));
 
 	if (firstLine !== undefined) {
 		const exact = buildPartialReadNotice(firstLine, countNewlines(prefix));
@@ -91,10 +83,7 @@ export function boundReadResult(text: string, options?: BoundReadResultOptions):
 			if (Buffer.byteLength(prefix) + Buffer.byteLength(exact.notice) <= LOCAL_READ_RESULT_BYTES) {
 				current = exact;
 			} else {
-				const shrunkPrefix = decoder().decode(
-					bytes.subarray(0, Math.max(0, LOCAL_READ_RESULT_BYTES - Buffer.byteLength(exact.notice))),
-					{ stream: true },
-				);
+				const shrunkPrefix = prefixFor(Buffer.byteLength(exact.notice));
 				const shrunk = buildPartialReadNotice(firstLine, countNewlines(shrunkPrefix));
 				prefix = shrunkPrefix;
 				current =
@@ -165,10 +154,6 @@ export interface ReadOperation {
 
 export type ReadOperationFactory = (tool: ReadToolName, toolCallId: string, signal?: AbortSignal) => ReadOperation;
 
-export function readDigest(value: string | Uint8Array): string {
-	return createHash("sha256").update(value).digest("hex");
-}
-
 /** One review owns one factory. Each admitted call reserves a matching validation allowance. */
 export function createReadOperationFactory(options: {
 	signal: AbortSignal;
@@ -237,8 +222,8 @@ export function createReadOperationFactory(options: {
 							toolCallId,
 							sourceRef: input.sourceRef,
 							observedAt,
-							queryDigest: readDigest(input.query),
-							resultDigest: readDigest(input.result),
+							queryDigest: sha256Hex(input.query),
+							resultDigest: sha256Hex(input.result),
 							coverage: input.coverage ?? "complete",
 							workClass: input.workClass ?? "metered-source-io",
 							work: operation.work,

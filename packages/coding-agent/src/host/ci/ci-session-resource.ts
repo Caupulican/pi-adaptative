@@ -2,10 +2,9 @@ import type { AgentSession } from "../../core/agent-session.ts";
 import type { ActiveSessionContext, AgentSessionRuntimeResource } from "../../core/agent-session-runtime.ts";
 import type { CiStatusSource, CiStatusView } from "../../core/ci-status-view.ts";
 import { IndependentObserverSet } from "../../core/observer-dispatch.ts";
-import { boundedRedactedDiagnosticText } from "../../core/security/secret-text.ts";
 import { HostEventSessionResource } from "../host-event-session-resource.ts";
 import { createCiHostRuntime } from "./ci-host-event-source.ts";
-import { type CiGitPaths, readCiStatusView, resolveCiGitPathsAsync } from "./ci-status-record.ts";
+import { type CiGitPaths, ciDiagnostic, readCiStatusView, resolveCiGitPathsAsync } from "./ci-status-record.ts";
 import { CiWorkflowTriggers } from "./ci-workflow-triggers.ts";
 import { createCiCommandPort } from "./github-actions-ci-provider.ts";
 import { GithubWatchHostReader } from "./github-watch-reader.ts";
@@ -91,9 +90,7 @@ export class CiSessionResource implements AgentSessionRuntimeResource, CiStatusS
 	/** Session activation never waits for git, the provider or the network, and never fails on them. */
 	start(session: AgentSession, active: ActiveSessionContext): Promise<void> {
 		void this.events.start(session, active).catch((error: unknown) => {
-			this.onDiagnostic(
-				`CI event source inactive: ${boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error)) ?? "unavailable"}`,
-			);
+			this.onDiagnostic(`CI event source inactive: ${ciDiagnostic(error)}`);
 		});
 		return Promise.resolve();
 	}

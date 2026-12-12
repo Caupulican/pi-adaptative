@@ -42,9 +42,16 @@ function cleanText(text) {
 
 function graphOf(kind) {
 	const nodes = new Map();
+	const open = [];
 	const graph = { kind, nodes: [], edges: [], groups: [], ignored: [] };
 	return {
 		graph,
+		open,
+		group(title) {
+			const group = { title, ids: [] };
+			graph.groups.push(group);
+			open.push(group);
+		},
 		node(id, text, role) {
 			let node = nodes.get(id);
 			if (!node) {
@@ -52,12 +59,15 @@ function graphOf(kind) {
 				nodes.set(id, node);
 				graph.nodes.push(node);
 			}
-			if (text !== undefined && text !== "") node.text = text;
+			if (text) node.text = cleanText(text) || node.text;
 			if (role !== undefined) node.role = role;
+			for (const scope of open) if (!scope.ids.includes(id)) scope.ids.push(id);
 			return node;
 		},
-		edge(from, to, text) {
-			graph.edges.push({ from, to, text: text ? cleanText(text) : "" });
+		edge(from, to, text, back) {
+			const edge = { from, to, text: text ? cleanText(text) : "" };
+			if (back !== undefined) edge.back = back;
+			graph.edges.push(edge);
 		},
 		ignore(what) {
 			if (!graph.ignored.includes(what)) graph.ignored.push(what);
@@ -67,33 +77,32 @@ function graphOf(kind) {
 
 /** One node reference at the start of `rest`: its id, an optional shape with words, and what follows. */
 function readMermaidNode(rest, build) {
-	const id = ID.exec(rest.trimStart());
+	const start = rest.trimStart();
+	const id = ID.exec(start)?.[0];
 	if (!id) return undefined;
-	let after = rest.trimStart().slice(id[0].length);
+	let after = start.slice(id.length);
+	let text, role;
 	for (const shape of MERMAID_SHAPES) {
 		if (!after.startsWith(shape.open)) continue;
 		const end = after.indexOf(shape.close, shape.open.length);
 		if (end < 0) continue;
-		build.node(id[0], cleanText(after.slice(shape.open.length, end)), shape.role);
+		text = after.slice(shape.open.length, end);
+		role = shape.role;
 		after = after.slice(end + shape.close.length);
-		return { id: id[0], rest: after.replace(/^:::[A-Za-z0-9_-]+/, "") };
+		break;
 	}
-	build.node(id[0]);
-	return { id: id[0], rest: after.replace(/^:::[A-Za-z0-9_-]+/, "") };
+	build.node(id, text, role);
+	return { id, rest: after.replace(/^:::[A-Za-z0-9_-]+/, "") };
 }
 
 function readMermaidFlow(lines, build) {
-	const open = [];
 	for (const line of lines) {
 		const head = /^(subgraph|end|classDef|class|style|linkStyle|click|direction)\b\s*(.*)$/.exec(line);
 		if (head) {
 			if (head[1] === "subgraph") {
 				const named = /^([A-Za-z0-9_.-]+)?\s*(?:\[(.*)\])?$/.exec(head[2].trim());
-				const title = cleanText(named?.[2] ?? named?.[1] ?? head[2]);
-				const group = { title, ids: [] };
-				build.graph.groups.push(group);
-				open.push(group);
-			} else if (head[1] === "end") open.pop();
+				build.group(cleanText(named?.[2] ?? named?.[1] ?? head[2]));
+			} else if (head[1] === "end") build.open.pop();
 			else if (head[1] !== "direction") build.ignore(`${head[1]} (styling and links are not carried)`);
 			continue;
 		}
@@ -105,7 +114,6 @@ function readMermaidFlow(lines, build) {
 				const node = readMermaidNode(rest, build);
 				if (!node) break;
 				group.push(node.id);
-				for (const scope of open) if (!scope.ids.includes(node.id)) scope.ids.push(node.id);
 				rest = node.rest;
 				const more = /^\s*&\s*/.exec(rest);
 				if (!more) break;
@@ -126,14 +134,14 @@ function readMermaidSequence(lines, build) {
 	for (const line of lines) {
 		const who = /^(?:participant|actor)\s+(\S+)(?:\s+as\s+(.+))?$/.exec(line);
 		if (who) {
-			build.node(who[1], cleanText(who[2] ?? who[1]), "step");
+			build.node(who[1], who[2] ?? who[1], "step");
 			continue;
 		}
 		const message = /^([A-Za-z0-9_.]+(?:-[A-Za-z0-9_.]+)*)\s*(-->>|->>|-->|->|--x|-x|--\)|-\))\s*[+-]?\s*([A-Za-z0-9_.]+(?:-[A-Za-z0-9_.]+)*)\s*:\s*(.*)$/.exec(line);
 		if (message) {
 			build.node(message[1]);
 			build.node(message[3]);
-			build.graph.edges.push({ from: message[1], to: message[3], text: cleanText(message[4]), back: message[2].startsWith("--") });
+			build.edge(message[1], message[3], message[4], message[2].startsWith("--"));
 			continue;
 		}
 		const block = /^(loop|alt|else|opt|par|and|critical|break|rect|end|activate|deactivate|autonumber|note|title)\b/i.exec(line);
@@ -148,7 +156,7 @@ function readMermaidState(lines, build) {
 	for (const line of lines) {
 		const named = /^state\s+"([^"]+)"\s+as\s+(\S+)$/.exec(line);
 		if (named) {
-			build.node(named[2], cleanText(named[1]));
+			build.node(named[2], named[1]);
 			continue;
 		}
 		const move = /^(\[\*\]|[A-Za-z0-9_.-]+)\s*-->\s*(\[\*\]|[A-Za-z0-9_.-]+)(?:\s*:\s*(.*))?$/.exec(line);
@@ -159,11 +167,11 @@ function readMermaidState(lines, build) {
 			else build.node(from);
 			if (move[2] === "[*]") build.node(to, "end", "end");
 			else build.node(to);
-			build.edge(from, to, move[3] ?? "");
+			build.edge(from, to, move[3]);
 			continue;
 		}
 		const described = /^([A-Za-z0-9_.-]+)\s*:\s*(.+)$/.exec(line);
-		if (described) build.node(described[1], cleanText(described[2]));
+		if (described) build.node(described[1], described[2]);
 		else if (/^(state\b.*\{|\}|note\b|end note|direction\b|--)/.test(line)) build.ignore("composite states, notes and regions (their states are shown flat)");
 		else build.ignore(`a line the reader could not follow: ${line.slice(0, 60)}`);
 	}
@@ -177,22 +185,14 @@ export function readMermaid(source) {
 		.map((line) => line.replace(/%%.*$/, "").trim())
 		.filter((line) => line !== "" && !/^---$/.test(line));
 	const header = lines.shift() ?? "";
-	if (/^(flowchart|graph)\b/i.test(header)) {
-		const build = graphOf("flow");
+	const sequence = /^sequenceDiagram\b/i.test(header);
+	const build = graphOf(sequence ? "sequence" : "flow");
+	if (/^(flowchart|graph)\b/i.test(header))
 		readMermaidFlow(lines.flatMap((line) => line.split(";").map((part) => part.trim()).filter(Boolean)), build);
-		return build.graph;
-	}
-	if (/^sequenceDiagram\b/i.test(header)) {
-		const build = graphOf("sequence");
-		readMermaidSequence(lines, build);
-		return build.graph;
-	}
-	if (/^stateDiagram(-v2)?\b/i.test(header)) {
-		const build = graphOf("flow");
-		readMermaidState(lines, build);
-		return build.graph;
-	}
-	throw new Error(`this Mermaid diagram type is not read yet: "${header.split(/\s/)[0]}" (read: flowchart, graph, sequenceDiagram, stateDiagram)`);
+	else if (sequence) readMermaidSequence(lines, build);
+	else if (/^stateDiagram(-v2)?\b/i.test(header)) readMermaidState(lines, build);
+	else throw new Error(`this Mermaid diagram type is not read yet: "${header.split(/\s/)[0]}" (read: flowchart, graph, sequenceDiagram, stateDiagram)`);
+	return build.graph;
 }
 
 const DOT_ROLES = { diamond: "choice", Mdiamond: "start", Msquare: "end", cylinder: "store", doublecircle: "end", point: "start" };
@@ -211,7 +211,7 @@ export function readDot(source) {
 	const body = source
 		.replace(/\/\*[\s\S]*?\*\//g, "")
 		.replace(/(^|\s)(\/\/|#).*$/gm, "$1");
-	const open = [];
+	const { open } = build;
 	const statements = body.split(/;|\n|(?=\{)|(?<=\{)|(?=\})|(?<=\})/).map((part) => part.trim()).filter(Boolean);
 	const name = '("(?:[^"\\\\]|\\\\.)*"|[A-Za-z0-9_.]+)';
 	const chain = new RegExp(`^${name}((?:\\s*-[->]\\s*${name})+)\\s*(\\[[^\\]]*\\])?$`);
@@ -220,8 +220,7 @@ export function readDot(source) {
 	for (const statement of statements) {
 		if (/^(strict\s+)?(di)?graph\b/i.test(statement) || statement === "{") continue;
 		if (/^subgraph\b/i.test(statement)) {
-			open.push({ title: "", ids: [] });
-			build.graph.groups.push(open[open.length - 1]);
+			build.group("");
 			continue;
 		}
 		if (statement === "}") {
@@ -242,19 +241,15 @@ export function readDot(source) {
 		if (linked) {
 			const ids = statement.replace(/\[[^\]]*\]\s*$/, "").split(/\s*-[->]\s*/).map((id) => unquote(id.trim()));
 			const attributes = dotAttributes(linked[linked.length - 1]);
-			for (const id of ids) {
-				build.node(id);
-				for (const scope of open) if (!scope.ids.includes(id)) scope.ids.push(id);
-			}
-			for (let index = 1; index < ids.length; index++) build.edge(ids[index - 1], ids[index], attributes.label ?? "");
+			for (const id of ids) build.node(id);
+			for (let index = 1; index < ids.length; index++) build.edge(ids[index - 1], ids[index], attributes.label);
 			continue;
 		}
 		const alone = single.exec(statement);
 		if (alone) {
 			const attributes = dotAttributes(alone[2]);
 			const id = unquote(alone[1]);
-			build.node(id, attributes.label === undefined ? undefined : cleanText(attributes.label), DOT_ROLES[attributes.shape]);
-			for (const scope of open) if (!scope.ids.includes(id)) scope.ids.push(id);
+			build.node(id, attributes.label, DOT_ROLES[attributes.shape]);
 			continue;
 		}
 		build.ignore(`a statement the reader could not follow: ${statement.slice(0, 60)}`);
@@ -267,7 +262,7 @@ export function readPlan(plan) {
 	const build = graphOf("flow");
 	const steps = Array.isArray(plan.steps) ? plan.steps.filter((step) => typeof step?.id === "string") : [];
 	for (const step of steps) {
-		const node = build.node(step.id, step.id, step.join === "verify" ? "choice" : step.join ? "join" : "step");
+		const node = build.node(step.id, undefined, step.join === "verify" ? "choice" : step.join ? "join" : "step");
 		node.detail = typeof step.do === "string" ? cleanText(step.do) : undefined;
 		if (step.join) node.lane = step.join;
 	}
@@ -275,11 +270,11 @@ export function readPlan(plan) {
 	for (const step of steps)
 		for (const dependency of Array.isArray(step.uses) ? step.uses : []) {
 			if (!steps.some((other) => other.id === dependency)) continue;
-			build.edge(dependency, step.id, "");
+			build.edge(dependency, step.id);
 			used.add(dependency);
 		}
 	build.node("goal", "goal", "end");
-	for (const step of steps) if (!used.has(step.id)) build.edge(step.id, "goal", "");
+	for (const step of steps) if (!used.has(step.id)) build.edge(step.id, "goal");
 	return build.graph;
 }
 

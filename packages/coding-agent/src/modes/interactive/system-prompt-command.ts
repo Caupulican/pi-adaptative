@@ -19,15 +19,12 @@ export async function handleSystemPromptCommand(host: SystemPromptCommandHost, t
 	const { prompt } = host;
 	const words = interfaceText().smallCommands.systemPrompt;
 	const arg = text.slice("/sysprompt".length).trim();
-	if (arg === "reset") {
-		if (prompt.get() === undefined) {
-			host.showStatus(words.noOverride);
-			return;
-		}
-		prompt.set(undefined);
-		host.showStatus(words.reset);
-		return;
-	}
+	const reset = (absent: string, cleared: string) => {
+		const active = prompt.get() !== undefined;
+		if (active) prompt.set(undefined);
+		host.showStatus(active ? cleared : absent);
+	};
+	if (arg === "reset") return reset(words.noOverride, words.reset);
 	if (arg !== "" && arg !== "default") {
 		host.showError(words.usage);
 		return;
@@ -44,15 +41,7 @@ export async function handleSystemPromptCommand(host: SystemPromptCommandHost, t
 		host.showError(words.emptyRejected);
 		return;
 	}
-	if (edited === prompt.renderGenerated()) {
-		if (prompt.get() === undefined) {
-			host.showStatus(words.unchanged);
-			return;
-		}
-		prompt.set(undefined);
-		host.showStatus(words.matchesGenerated);
-		return;
-	}
+	if (edited === prompt.renderGenerated()) return reset(words.unchanged, words.matchesGenerated);
 	if (edited === prompt.get()) {
 		host.showStatus(words.unchanged);
 		return;

@@ -1,5 +1,6 @@
-import { isAbsolute, relative, resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { isRelativeLabel } from "../../kernel/utils/paths.ts";
 
 export type InteractionPolicy = "edge_only" | "interactive" | "fully_silent_until_terminal";
 
@@ -67,11 +68,6 @@ export interface AuthorityValidationResult {
 	readonly impact?: string;
 }
 
-function isPathInside(childPath: string, parentRoot: string): boolean {
-	const rel = relative(parentRoot, childPath);
-	return !rel.startsWith("..") && !isAbsolute(rel);
-}
-
 export function validateProposedAction(action: ProposedAction, envelope: AuthorityEnvelope): AuthorityValidationResult {
 	const result = checkProposedAction(action, envelope);
 	if (!result.allowed) {
@@ -89,10 +85,11 @@ function checkProposedAction(action: ProposedAction, envelope: AuthorityEnvelope
 	// 1. Filesystem write verification
 	if (action.targetPath) {
 		const target = resolve(action.targetPath);
+		const inside = (root: string) => isRelativeLabel(relative(resolve(root), target));
 
 		// Check denied roots first
 		for (const denied of envelope.filesystem.denied_roots) {
-			if (isPathInside(target, resolve(denied))) {
+			if (inside(denied)) {
 				return {
 					allowed: false,
 					edgeType: "authority",
@@ -105,8 +102,7 @@ function checkProposedAction(action: ProposedAction, envelope: AuthorityEnvelope
 		}
 
 		// Check write roots
-		const inWriteRoot = envelope.filesystem.write_roots.some((root) => isPathInside(target, resolve(root)));
-		if (!inWriteRoot) {
+		if (!envelope.filesystem.write_roots.some(inside)) {
 			return {
 				allowed: false,
 				edgeType: "authority",

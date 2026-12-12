@@ -15,8 +15,14 @@ import { PersistentBotTeamStore } from "../src/core/delegation/persistent-bot-te
 import { remoteJobLaneId } from "../src/core/remote/abandoned-placements.ts";
 import { linkHostOwner } from "../src/core/remote/host-lock.ts";
 import { RemoteHubController } from "../src/core/remote/hub-controller.ts";
-import { digestOffer, digestOutcome, type JobOffer, type JobOutcome } from "../src/core/remote/job-protocol.ts";
-import { JobStore, publishRunner } from "../src/core/remote/job-store.ts";
+import {
+	digestOffer,
+	digestOutcome,
+	type JobOffer,
+	type JobOutcome,
+	placedJobReference,
+} from "../src/core/remote/job-protocol.ts";
+import { JobStore, placedJobFinished, publishRunner } from "../src/core/remote/job-store.ts";
 import { JobTransport } from "../src/core/remote/job-transport.ts";
 import { LinkClient } from "../src/core/remote/link-client.ts";
 import { enrollJoin, renameIdentity } from "../src/core/remote/registry.ts";
@@ -63,6 +69,69 @@ function launchCoordinator(agentDir: string, token: string) {
 		},
 	};
 }
+
+function crashOffer(placerId: string, jobId: string): JobOffer {
+	return {
+		v: 1,
+		jobId,
+		kind: "task",
+		label: "Crash recovery",
+		instructions: "Return the fixture result.",
+		envelope: { writes: false },
+		hops: [placerId],
+		deadlineMs: 180_000,
+	};
+}
+
+it("prunes only the unchanged terminals it queued for acknowledgement", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pi-job-retention-"));
+	try {
+		const store = new JobStore(dir);
+		const placerId = randomUUID();
+		const jobId = randomUUID();
+		const offer = crashOffer(placerId, jobId);
+		store.admit({
+			v: 1,
+			placerId,
+			placerName: "peer",
+			jobId,
+			offer,
+			offerDigest: digestOffer(offer),
+			state: "terminal",
+			admittedAt: 1,
+			deadlineAt: 1 + offer.deadlineMs,
+			seq: 1,
+			ackedSeq: 1,
+			outbox: [],
+		});
+		const ref = placedJobReference(placerId, jobId);
+		const now = 8 * 24 * 60 * 60_000;
+		expect(placedJobFinished(dir, placedJobReference(randomUUID(), jobId))).toBe(false);
+		expect(placedJobFinished(dir, `extra/${ref}`)).toBe(false);
+		expect(() =>
+			store.prune(now, () => {
+				throw new Error("queue failed");
+			}),
+		).toThrow("queue failed");
+		expect(placedJobFinished(dir, ref)).toBe(true);
+		store.prune(now, (refs) => {
+			expect(refs).toEqual([ref]);
+			store.updateExecuted(placerId, jobId, (current) => ({
+				...current,
+				admittedAt: now,
+				deadlineAt: now + offer.deadlineMs,
+			}));
+		});
+		expect(placedJobFinished(dir, ref)).toBe(true);
+		store.prune(now * 2, (refs) => {
+			expect(refs).toEqual([ref]);
+			expect(placedJobFinished(dir, ref)).toBe(true);
+		});
+		expect(placedJobFinished(dir, ref)).toBe(false);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
 
 it(
 	"a killed coordinator recovers an executor's unacknowledged outcome over the saved link",
@@ -155,16 +224,7 @@ it(
 			const placed = new JobStore(hubDir);
 			const executed = new JobStore(peerDir);
 			const jobId = randomUUID();
-			const offer: JobOffer = {
-				v: 1,
-				jobId,
-				kind: "task",
-				label: "Crash recovery",
-				instructions: "Return the fixture result.",
-				envelope: { writes: false },
-				hops: [hub.machineId],
-				deadlineMs: 180_000,
-			};
+			const offer = crashOffer(hub.machineId, jobId);
 			const now = Date.now();
 			placed.createPlaced({
 				v: 1,

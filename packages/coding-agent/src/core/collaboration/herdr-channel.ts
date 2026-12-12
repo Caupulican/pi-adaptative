@@ -1,6 +1,22 @@
 import { connect, type Socket } from "node:net";
+import { isAbsolute } from "node:path";
+import { isRecordObject } from "../util/value-guards.ts";
 import { CollaborationBackendError } from "./backend.ts";
 import { herdrServerError } from "./herdr-codec.ts";
+
+export function subscribeHerdrPaneEvents(connection: HerdrEventChannel, paneId: string): Promise<unknown> {
+	return connection.request("events.subscribe", {
+		subscriptions: [
+			{ type: "pane.agent_status_changed", pane_id: paneId },
+			{ type: "pane.exited" },
+			{ type: "pane.closed" },
+			{ type: "pane.agent_detected" },
+		],
+	});
+}
+export function isHerdrSocketPath(path: string | undefined): path is string {
+	return !!path && !path.includes("\0") && (isAbsolute(path) || path.startsWith("\\\\.\\pipe\\"));
+}
 
 export interface HerdrEventChannel {
 	request(method: string, params: Record<string, unknown>): Promise<unknown>;
@@ -132,22 +148,21 @@ export async function connectHerdrChannel(path: string, signal: AbortSignal): Pr
 						} catch {
 							return fail();
 						}
-						if (typeof value !== "object" || value === null || Array.isArray(value)) return fail();
-						const envelope = value as Record<string, unknown>;
+						if (!isRecordObject(value)) return fail();
 						if (!acknowledged) {
-							if (envelope.id !== id) return fail();
-							if (envelope.error) {
-								reject(herdrServerError(envelope.error, "event-channel request"));
+							if (value.id !== id) return fail();
+							if (value.error) {
+								reject(herdrServerError(value.error, "event-channel request"));
 								finish();
 								return;
 							}
 							acknowledged = true;
-							resolve(envelope.result);
+							resolve(value.result);
 							if (!streaming) {
 								finish();
 								return;
 							}
-						} else if (streaming && envelope.event) {
+						} else if (streaming && value.event) {
 							dispatchHerdrChannelEvent(listeners, value);
 						} else return fail();
 						newline = buffer.indexOf("\n");

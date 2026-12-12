@@ -2,13 +2,13 @@ import { constants } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { sameFileVersion } from "../../kernel/storage/bounded-file.ts";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	LOCAL_READ_CHUNK_BYTES,
 	type ReadOperation,
 	type ReadWorkKind,
 	ReadWorkLimitError,
 	type ReadWorkTotals,
-	readDigest,
 } from "./read-operation-context.ts";
 
 export interface LocalReadEntry {
@@ -114,7 +114,7 @@ export class LocalReadSession {
 				pathAfter.mode !== before.mode
 			)
 				throw new Error("File changed during read");
-			this.witness(`file:${absolute}:${maximumBytes ?? "all"}`, readDigest(result));
+			this.witness(`file:${absolute}:${maximumBytes ?? "all"}`, sha256Hex(result));
 			return result;
 		} finally {
 			await handle.close();
@@ -165,7 +165,7 @@ export class LocalReadSession {
 		const after = await this.inspect(absolute);
 		if (!after || !sameFileVersion(before, after) || before.mode !== after.mode)
 			throw new Error("Directory changed during enumeration");
-		this.witness(`directory:${absolute}`, readDigest(JSON.stringify(observed.sort())));
+		this.witness(`directory:${absolute}`, sha256Json(observed.sort()));
 		return entries;
 	}
 

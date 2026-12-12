@@ -3,7 +3,7 @@
  * Host-derived progress and stall detection independent of worker rhetoric.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Json, sha256Prefix } from "../../kernel/utils/sha256.ts";
 
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { type CandidateSnapshot, captureCandidateSnapshotAsync } from "../system-one/candidate-snapshot.ts";
@@ -48,9 +48,8 @@ export function evidenceMarkerOf(
 		evidence,
 		...(hasProgress ? [progress!.progressRevision, verifiedIds, progress!.workspaceDigest] : []),
 	];
-	const digest = createHash("sha256").update(JSON.stringify(subject)).digest();
 	// Use a separate numeric range from the legacy count, within SQLite's exact JavaScript integer range.
-	return 2 ** 48 + digest.readUIntBE(0, 6);
+	return 2 ** 48 + sha256Prefix(JSON.stringify(subject), 6);
 }
 
 /** Tracks per-objective verified progress markers so stale route-history counts do not trigger false stalls. */
@@ -119,7 +118,7 @@ export class ObjectiveStallDetector {
 			hyps: action.targetHypothesisIds && [...new Set(action.targetHypothesisIds)].sort(),
 			acts: [...(action.plannedActions ?? [])].sort(),
 		};
-		return createHash("sha256").update(JSON.stringify(norm)).digest("hex").slice(0, 16);
+		return sha256Json(norm).slice(0, 16);
 	}
 
 	/**

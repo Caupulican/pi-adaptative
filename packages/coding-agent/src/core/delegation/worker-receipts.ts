@@ -4,12 +4,13 @@
  * report says about a command against what the receipt holds (exit code, error state).
  */
 
-import { createHash } from "node:crypto";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { WorkerCommandReceipt } from "../autonomy/contracts.ts";
 import { isCheckCommand, proofCommandEdge, pythonCodeFacts, scriptStakesFromDetail } from "../proof/proof-stakes.ts";
 import { containsCredential } from "../system-one/projector.ts";
 import { shellWord } from "../tools/shell-command-parser.ts";
 import { boundedText } from "../util/bounded-line.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 import {
 	MAX_WORKER_CLAIM_COMMAND_CHARS,
 	MAX_WORKER_CLAIM_COMMAND_RECEIPTS,
@@ -22,18 +23,17 @@ const COMMAND_TOOLS: ReadonlySet<string> = new Set(["bash", "run_process", "pyth
 const REDACTED_COMMAND = "[command withheld: it contained a credential]";
 
 function commandOf(toolName: string, args: unknown): string | undefined {
-	if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
-	const record = args as Record<string, unknown>;
-	if (toolName === "bash") return typeof record.command === "string" ? record.command : undefined;
+	if (!isRecordObject(args)) return undefined;
+	if (toolName === "bash") return typeof args.command === "string" ? args.command : undefined;
 	// A script run by path is recorded by its path; the stakes of the script come from what the host read when the call ran.
 	if (toolName === "python") {
-		if (typeof record.code === "string") return record.code;
-		return typeof record.scriptPath === "string" && record.scriptPath.length > 0 ? record.scriptPath : undefined;
+		if (typeof args.code === "string") return args.code;
+		return typeof args.scriptPath === "string" && args.scriptPath.length > 0 ? args.scriptPath : undefined;
 	}
-	if (typeof record.executable !== "string") return undefined;
-	if (record.args !== undefined && (!Array.isArray(record.args) || record.args.some((arg) => typeof arg !== "string")))
+	if (typeof args.executable !== "string") return undefined;
+	if (args.args !== undefined && (!Array.isArray(args.args) || args.args.some((arg) => typeof arg !== "string")))
 		return undefined;
-	return JSON.stringify({ executable: record.executable, args: record.args ?? [] });
+	return JSON.stringify({ executable: args.executable, args: args.args ?? [] });
 }
 
 /** Preserve command semantics in proof; only its presentation collapses whitespace and truncates. */
@@ -47,20 +47,19 @@ export function workerCommandEvidence(command: string): Pick<WorkerCommandReceip
 		} catch {
 			// Shell commands and Python code are not required to be JSON.
 		}
-		if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
-			const processCommand = decoded as Record<string, unknown>;
+		if (isRecordObject(decoded)) {
 			if (
-				typeof processCommand.executable === "string" &&
-				Array.isArray(processCommand.args) &&
-				processCommand.args.every((arg): arg is string => typeof arg === "string")
+				typeof decoded.executable === "string" &&
+				Array.isArray(decoded.args) &&
+				decoded.args.every((arg): arg is string => typeof arg === "string")
 			)
-				containsSecret = containsCredential([processCommand.executable, ...processCommand.args].join(" "));
+				containsSecret = containsCredential([decoded.executable, ...decoded.args].join(" "));
 		}
 	}
 	if (containsSecret) return { command: REDACTED_COMMAND };
 	return {
 		command: boundedText(command.replace(/\s+/g, " ").trim(), MAX_WORKER_CLAIM_COMMAND_CHARS),
-		commandDigest: createHash("sha256").update(command).digest("hex"),
+		commandDigest: sha256Hex(command),
 	};
 }
 
@@ -92,14 +91,12 @@ function detailNumber(details: unknown, key: string): number | undefined {
 
 /** Exact host identity shared by persisted command evidence and transcript readers. */
 export function workerCommandReceiptId(requestId: string, toolCallId: string): string {
-	return `command-${createHash("sha256")
-		.update(JSON.stringify([requestId, toolCallId]))
-		.digest("hex")}`;
+	return `command-${sha256Json([requestId, toolCallId])}`;
 }
 
 /** A short, stable receipt name that does not change when bounded history evicts older commands. */
 export function receiptAlias(receipt: WorkerCommandReceipt): string {
-	return `c-${createHash("sha256").update(receipt.id).digest("hex").slice(0, 12)}`;
+	return `c-${sha256Hex(receipt.id).slice(0, 12)}`;
 }
 
 /** A report check the model can copy directly when the host has exact command and outcome evidence. */
@@ -174,7 +171,7 @@ export function commandReceiptFor(input: {
 	isError: boolean;
 	result: { content?: readonly { type: string; text?: string }[]; details?: unknown };
 }): WorkerCommandReceipt | undefined {
-	if (!COMMAND_TOOLS.has(input.toolName)) return undefined;
+	if (!isReceiptTool(input.toolName)) return undefined;
 	const command = commandOf(input.toolName, input.args);
 	if (!command) return undefined;
 	const exitCode = exitCodeOf(input.result);
@@ -195,4 +192,17 @@ export function appendCommandReceipt(receipts: WorkerCommandReceipt[], receipt: 
 	receipts.push(receipt);
 	if (receipts.length > MAX_WORKER_CLAIM_COMMAND_RECEIPTS)
 		receipts.splice(0, receipts.length - MAX_WORKER_CLAIM_COMMAND_RECEIPTS);
+}
+
+/** A command stays evidence even when this attempt cannot submit a report or is being replayed. */
+export function recordCommandReceipt(
+	receipts: WorkerCommandReceipt[],
+	input: Parameters<typeof commandReceiptFor>[0],
+	reportHandshake: boolean,
+): string | undefined {
+	const receipt = commandReceiptFor(input);
+	if (!receipt) return;
+	appendCommandReceipt(receipts, receipt);
+	const citation = reportHandshake && workerCommandCheckCitation(receipt);
+	return citation ? `Host command receipt. For submit_report.checks, use ${citation}` : undefined;
 }

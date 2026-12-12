@@ -1,22 +1,21 @@
-import type { LaneRecord, LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord, type LaneTerminalStatus } from "../autonomy/lane-tracker.ts";
+import { workerIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import { recordedAttemptCostUsd } from "../orchestration/attempt-usage.ts";
 
 export { attemptAwaitsParent, attemptVerification } from "../orchestration/verification-identity.ts";
 
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import {
+	type AttemptRuntimeState,
+	isInFlightAttemptStatus,
+	type TaskRuntimeProjection,
+} from "../orchestration/task-runtime-state.ts";
 import { attemptVerification, currentTaskTerminalOverride } from "../orchestration/verification-identity.ts";
 import { BUDGET_EXHAUSTED_REASON_CODES, UNPRICED_BUDGET_REASON_CODES } from "./budget-reason-codes.ts";
 import type { WorkerAgentLaneResolution } from "./worker-agent-control.ts";
 import type { BlockerCode } from "./worker-outcome-contract.ts";
 import { describeNextAction, sameOutcomeAttempt } from "./worker-outcome-words.ts";
 import { deriveWorkerTaskLabel } from "./worker-task-label.ts";
-
-export const ACTIVE_WORKER_ATTEMPT_STATUSES: ReadonlySet<string> = new Set(["queued", "leased", "running"]);
-export const NONTERMINAL_WORKER_ATTEMPT_STATUSES: ReadonlySet<string> = new Set([
-	...ACTIVE_WORKER_ATTEMPT_STATUSES,
-	"suspended",
-]);
 
 /** The inspected worker's latest task and any transfer command attached to that exact attempt. */
 export function workerAgentLane(attempt: AttemptRuntimeState | undefined): WorkerAgentLaneResolution | undefined {
@@ -67,13 +66,6 @@ function terminalStatus(attempt: AttemptRuntimeState): LaneTerminalStatus {
 	return "failed";
 }
 
-export function selectedWorkerAttempt(
-	snapshot: TaskRuntimeProjection,
-	taskId: string,
-): AttemptRuntimeState | undefined {
-	return selectedTaskAttempt(snapshot, taskId);
-}
-
 /** An attempt that asked for independent verification and has none reconciled yet is still in flight. */
 export function attemptAwaitsVerification(snapshot: TaskRuntimeProjection, attempt: AttemptRuntimeState): boolean {
 	return (
@@ -88,7 +80,7 @@ export function attemptAwaitsVerification(snapshot: TaskRuntimeProjection, attem
  * back to decide lifecycle, retry, verification, or notification transitions.
  */
 export function projectWorkerLaneRecord(snapshot: TaskRuntimeProjection, taskId: string): LaneRecord | undefined {
-	const attempt = selectedWorkerAttempt(snapshot, taskId);
+	const attempt = selectedTaskAttempt(snapshot, taskId);
 	return attempt ? projectWorkerAttemptLaneRecord(snapshot, attempt.attemptId) : undefined;
 }
 
@@ -108,7 +100,7 @@ export function projectWorkerAttemptLaneRecord(
 	const taskId = attempt.taskId;
 	const managed = isManagedWorkerAttempt(attempt);
 	// Queued turns already carry their logical agent identity before acquiring a lease.
-	const agentId = attempt.agentId ?? attempt.dispatch.logicalLaneId;
+	const agentId = workerIdForAttempt(attempt);
 	// Retire keeps the binding, the transcript, and this record. The binding status lets the Team
 	// blocks tell a retained session from a retired one without dropping the lane for status, review,
 	// worker evidence, or recovery, which all resolve lanes through this projection.
@@ -134,7 +126,7 @@ export function projectWorkerAttemptLaneRecord(
 							: "failed"
 						: attempt.status === "queued"
 							? "queued"
-							: attempt.status === "leased" || attempt.status === "running" || attempt.status === "suspended"
+							: isInFlightAttemptStatus(attempt.status)
 								? "running"
 								: terminalStatus(attempt);
 	const reasonCode = verification?.reasonCode ?? attempt.result?.reasonCode ?? attempt.reasonCode;
@@ -171,9 +163,7 @@ export function projectWorkerAttemptLaneRecord(
 		queuedAt: attempt.createdAt,
 		...(attempt.firstStartedAt ? { firstStartedAt: attempt.firstStartedAt } : {}),
 		...(attempt.status !== "queued" && attempt.executionStartedAt ? { startedAt: attempt.executionStartedAt } : {}),
-		...(status === "queued" || status === "running"
-			? {}
-			: { completedAt: verification?.completedAt ?? attempt.updatedAt }),
+		...(isActiveLaneStatus(status) ? {} : { completedAt: verification?.completedAt ?? attempt.updatedAt }),
 		...(costUsd !== undefined ? { costUsd } : {}),
 		...(goalId ? { goalId } : {}),
 		...(agentStatus ? { agentStatus } : {}),
@@ -185,35 +175,28 @@ export function projectWorkerAttemptLaneRecord(
 	};
 }
 
-/** Every in-process worker lane: one record per task whose selected attempt is not managed. */
-export function projectUnmanagedWorkerLaneRecords(snapshot: TaskRuntimeProjection): LaneRecord[] {
-	return Object.keys(snapshot.tasks).flatMap((taskId) => {
-		const attempt = selectedWorkerAttempt(snapshot, taskId);
-		if (!attempt || isManagedWorkerAttempt(attempt)) return [];
-		const record = projectWorkerLaneRecord(snapshot, taskId);
-		return record ? [record] : [];
-	});
-}
-
-/** Latest durable turn for each externally managed logical lane. */
-export function projectManagedWorkerLaneRecords(snapshot: TaskRuntimeProjection): LaneRecord[] {
-	const latest = new Map<string, { sequence: number; createdAt: string; record: LaneRecord }>();
+/** Keep task order for local workers, then the newest selected turn per managed lane in lane order. */
+export function projectWorkerLaneRecords(
+	snapshot: TaskRuntimeProjection,
+	scope: "worker" | "managed-worker" | "all",
+): LaneRecord[] {
+	const records: LaneRecord[] = [];
+	const latest = new Map<string, { attempt: AttemptRuntimeState; record: LaneRecord }>();
 	for (const taskId of Object.keys(snapshot.tasks)) {
-		const attempt = selectedWorkerAttempt(snapshot, taskId);
-		if (!attempt || !isManagedWorkerAttempt(attempt)) continue;
-		const record = projectWorkerLaneRecord(snapshot, taskId);
+		const attempt = selectedTaskAttempt(snapshot, taskId);
+		if (!attempt || (scope !== "all" && isManagedWorkerAttempt(attempt) !== (scope === "managed-worker"))) continue;
+		const record = projectWorkerAttemptLaneRecord(snapshot, attempt.attemptId);
 		if (!record) continue;
-		const sequence = attempt.dispatch.dispatchSequence ?? 1;
-		const current = latest.get(record.laneId);
-		if (
-			!current ||
-			sequence > current.sequence ||
-			(sequence === current.sequence && attempt.createdAt.localeCompare(current.createdAt) > 0)
-		) {
-			latest.set(record.laneId, { sequence, createdAt: attempt.createdAt, record });
+		if (record.type === "worker") records.push(record);
+		else {
+			const current = latest.get(record.laneId);
+			// Unlike the all-attempt index below, selected task records keep the first exact tie.
+			if (!current || compareManagedAttemptOrder(attempt, current.attempt) > 0)
+				latest.set(record.laneId, { attempt, record });
 		}
 	}
-	return [...latest.values()].map((entry) => entry.record);
+	for (const { record } of latest.values()) records.push(record);
+	return records;
 }
 
 /**

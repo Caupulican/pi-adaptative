@@ -130,12 +130,12 @@ it("gives session shutdown cleanup a 20s deadline and bounds stalling non-critic
 	}
 });
 
-it("defers an overdue memory writer and releases its consumer after the physical settlement", async () => {
+it.each([false, true])("releases consumers once in order after memory settles (overdue %s)", async (overdue) => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 	try {
 		const memory = Promise.withResolvers<void>();
 		const late: Promise<void>[] = [];
-		const disposeSemanticUsage = vi.fn();
+		const released: string[] = [];
 		const settle = async () => {};
 		const closing = settleClosingSessionMemory({
 			waitForAgentIdle: settle,
@@ -145,17 +145,34 @@ it("defers an overdue memory writer and releases its consumer after the physical
 			settleRoutineIntake: settle,
 			releaseAgentConsumer() {},
 			shutdownMemory: () => memory.promise,
-			disposeSemanticUsage,
+			disposeSemanticUsage() {
+				released.push("usage");
+			},
+			async settleBackgroundLanes() {
+				released.push("lanes");
+			},
+			async disposeAnalytics() {
+				released.push("analytics");
+			},
 			holdWarning() {},
 			holdLateWork: (work) => late.push(work),
 		});
-		await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS + 1);
-		await closing;
-		expect(late).toHaveLength(1);
-		expect(disposeSemanticUsage).not.toHaveBeenCalled();
-		memory.resolve();
-		await Promise.all(late);
-		expect(disposeSemanticUsage).toHaveBeenCalledOnce();
+		if (overdue) {
+			await vi.advanceTimersByTimeAsync(CLOSING_RUN_SETTLE_MS + 1);
+			await closing;
+			expect(late).toHaveLength(1);
+			expect(released).toEqual([]);
+			memory.resolve();
+			await Promise.all(late);
+		} else {
+			const failure = new Error("memory shutdown failed");
+			const rejection = expect(closing).rejects.toBe(failure);
+			await vi.advanceTimersByTimeAsync(0);
+			memory.reject(failure);
+			await rejection;
+			expect(late).toHaveLength(0);
+		}
+		expect(released).toEqual(["usage", "lanes", "analytics"]);
 	} finally {
 		vi.useRealTimers();
 	}
@@ -191,6 +208,32 @@ it("closes an initializing session on signal until the activation hands it back"
 	expect(session.dispose).not.toHaveBeenCalled();
 	activation.abort();
 	expect(session.dispose).toHaveBeenCalledOnce();
+});
+
+it("holds a synchronous resource reader through failure and honors accepted candidate authority during close", () => {
+	const admission = new RuntimeGenerationAdmission();
+	const session = new SessionRuntimeAdmissionController(admission, () => {});
+	const replace = () => admission.tryBeginMutation({ action: "replace" });
+	const write = vi.fn(() => "changed");
+	expect(() =>
+		session.mutateResources("fixture", () => {
+			expect(replace).toThrow("resource:fixture");
+			throw new Error("write failed");
+		}),
+	).toThrow("write failed");
+	const writer = replace();
+	try {
+		expect(() => session.mutateResources("fixture", write)).toThrow(
+			"Cannot change fixture during runtime generation replacement.",
+		);
+		expect(write).not.toHaveBeenCalled();
+		session.close();
+		expect(() => session.mutateResources("fixture", write)).toThrow("Session disposed");
+		expect(session.mutateResources("fixture", write, () => writer.assertCurrent())).toBe("changed");
+		expect(write).toHaveBeenCalledOnce();
+	} finally {
+		writer.release();
+	}
 });
 
 it("awaits required cleanup past the producer deadline when inputs settle in time", async () => {
@@ -266,6 +309,24 @@ it("reports a late cleanup failure and still releases the bundle after physical 
 		expect(release).toHaveBeenCalledOnce();
 	} finally {
 		warning.mockRestore();
+		vi.useRealTimers();
+	}
+});
+
+it("preserves an early rejection and observes late failure after the shutdown deadline", async () => {
+	const failure = new Error("hook failed");
+	await expect(runBoundedShutdownStep("early", () => Promise.reject(failure))).rejects.toBe(failure);
+	vi.useFakeTimers();
+	try {
+		const late = Promise.withResolvers<void>();
+		const shutdown = runBoundedShutdownStep("late", () => late.promise, 10);
+		const expired = expect(shutdown).rejects.toThrow("late exceeded 10ms during runtime shutdown");
+		await vi.advanceTimersByTimeAsync(10);
+		await expired;
+		late.reject(failure);
+		await Promise.resolve();
+		expect(vi.getTimerCount()).toBe(0);
+	} finally {
 		vi.useRealTimers();
 	}
 });

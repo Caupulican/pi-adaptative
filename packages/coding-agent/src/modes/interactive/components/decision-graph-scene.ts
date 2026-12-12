@@ -309,18 +309,13 @@ export function renderDecisionScene(
 	};
 	const placed = layout(tree, W);
 	const canvas = new CellCanvas(W, Math.max(1, placed.height));
-	const rectOf = (id: string) => {
-		const rect = placed.rects.get(id);
-		if (!rect) throw new Error(`decision graph scene: no rect for ${id}`);
-		return rect;
-	};
 
 	// Edges first: borders drawn after merge with them into tees through the canvas's line masks.
 	for (let at = 1; at < levels.length; at++) {
 		const above = levels[at - 1]!;
 		const below = levels[at]!;
-		const sources = above.cards.map((card) => rectOf(card.id));
-		const targets = below.cards.map((card) => rectOf(card.id));
+		const sources = above.cards.map((card) => placed.rectOf(card.id));
+		const targets = below.cards.map((card) => placed.rectOf(card.id));
 		const sourceBottom = Math.max(...sources.map((rect) => rect.y + rect.h - 1));
 		const busY = sourceBottom + 1;
 		const centerOf = (rect: { readonly x: number; readonly w: number }) => rect.x + Math.floor((rect.w - 1) / 2);
@@ -364,7 +359,7 @@ export function renderDecisionScene(
 	let focus: { readonly top: number; readonly bottom: number } | undefined;
 	for (const level of levels) {
 		for (const card of level.cards) {
-			const rect = rectOf(card.id);
+			const rect = placed.rectOf(card.id);
 			const hit = card.stage ? `stage:${card.stage}` : undefined;
 			canvas.box(rect, {
 				border: card.border,
@@ -375,7 +370,7 @@ export function renderDecisionScene(
 			if (card.current && !card.lines.some((line) => line.current))
 				focus = { top: rect.y, bottom: rect.y + rect.h - 1 };
 			card.lines.forEach((line, at) => {
-				const textRect = rectOf(`${card.id}#${at}`);
+				const textRect = placed.rectOf(`${card.id}#${at}`);
 				const wrapped = placed.lines.get(`${card.id}#${at}`) ?? [];
 				const lineHit = line.stage ? `stage:${line.stage}` : hit;
 				if (line.current) focus = { top: textRect.y, bottom: textRect.y };

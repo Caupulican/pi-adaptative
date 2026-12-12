@@ -10,6 +10,7 @@ import {
 } from "../src/core/memory/continuous-chat-spend.ts";
 import type { OwnerStanding } from "../src/kernel/reliability/owner-identity.ts";
 import { type FaultableFs, nodeFs } from "../src/kernel/storage/faultable-fs.ts";
+import { MAX_DATE_EPOCH_MS } from "../src/kernel/utils/bounded-value.ts";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -372,6 +373,23 @@ describe("durable continuous-chat accounting", () => {
 		}
 	});
 
+	it("validates repeated cancellation tokens before deduplication in both durable locations", () => {
+		const h = setup();
+		const meter = h.meter();
+		const valid = { token: "aaaaaaaa-0000-4000-8000-000000000001", identity: h.identity };
+		const entries = [valid, { ...valid, identity: null }];
+		const state = { schemaVersion: 3, day: "2026-01-01", usd: 0, archivedMeasuredUsd: 0, circuits: {} };
+		writeFileSync(h.file, JSON.stringify({ ...state, pendingCancels: entries }));
+		expect(() => meter.claim(key, h.identity)).toThrow("Continuous-chat accounting state is invalid.");
+		writeFileSync(h.file, JSON.stringify(state));
+		mkdirSync(`${h.file}.cancels`);
+		const path = join(`${h.file}.cancels`, `${key}.json`);
+		const content = JSON.stringify({ version: 1, entries });
+		writeFileSync(path, content);
+		expect(() => meter.claim(key, h.identity)).toThrow("Continuous-chat scope cancellations are invalid.");
+		expect(readFileSync(path, "utf8")).toBe(content);
+	});
+
 	it("refuses backward clock movement without erasing or re-dating recorded spend", () => {
 		const h = setup();
 		const meter = h.meter();
@@ -393,6 +411,10 @@ describe("durable continuous-chat accounting", () => {
 		const meter = h.meter();
 		const token = meter.claim(key, h.identity);
 		const before = readFileSync(h.file, "utf8");
+		for (const invalid of [undefined, -1, 0.5, MAX_DATE_EPOCH_MS + 1]) {
+			expect(() => meter.settle(key, token, true, 1, invalid)).toThrow("valid observation time");
+		}
+		expect(readFileSync(h.file, "utf8")).toBe(before);
 		const observedAt = h.now() + 1000;
 		expect(() => meter.settle(key, token, true, 1, observedAt)).toThrow(
 			"clock moved before the response observation",

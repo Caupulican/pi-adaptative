@@ -1,6 +1,7 @@
 import { GoogleGenAI } from "@google/genai";
 import type { Context, Model, SimpleStreamOptions, StreamFunction } from "../types.ts";
 import { buildGoogleSimpleOptions, type GoogleGenAiOptions, streamGoogleGenAi } from "./google-streaming.ts";
+import { requireProviderApiKey } from "./provider-runtime.ts";
 
 export type GoogleOptions = GoogleGenAiOptions;
 
@@ -10,10 +11,7 @@ export const streamGoogle: StreamFunction<"google-generative-ai", GoogleOptions>
 	options?: GoogleOptions,
 ) =>
 	streamGoogleGenAi(model, context, options, () => {
-		const apiKey = options?.apiKey;
-		if (!apiKey) {
-			throw new Error(`No API key for provider: ${model.provider}`);
-		}
+		const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 		return createClient(model, apiKey, options?.headers);
 	});
 
@@ -22,10 +20,7 @@ export const streamSimpleGoogle: StreamFunction<"google-generative-ai", SimpleSt
 	context: Context,
 	options?: SimpleStreamOptions,
 ) => {
-	const apiKey = options?.apiKey;
-	if (!apiKey) {
-		throw new Error(`No API key for provider: ${model.provider}`);
-	}
+	const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 
 	return streamGoogle(model, context, buildGoogleSimpleOptions(model, options, apiKey));
 };

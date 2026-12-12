@@ -46,9 +46,17 @@ import { writeRecoveredWorkerRouteStarts } from "./worker-route-starts.ts";
 
 export type { RouteDecisionRow } from "./types.ts";
 
-import { asInteger, asText, semanticEvaluationRows } from "./semantic-evaluation-row.ts";
+import { asInteger, asText, semanticEvaluationRows, storedReasons } from "./semantic-evaluation-row.ts";
 
 export const DECISION_LEDGER_SCHEMA_VERSION = 1;
+
+function ledgerRowLimit(limit: number): number {
+	return Math.max(1, Math.floor(limit));
+}
+
+function ledgerSince(sinceMs: number): number {
+	return Number.isFinite(sinceMs) ? sinceMs : Number.MIN_SAFE_INTEGER;
+}
 
 /** A finished or in-flight semantic evaluation as the ledger stores it. */
 export interface SemanticEvaluationLedgerRow {
@@ -492,17 +500,19 @@ export class DecisionLedgerStore {
 	 * all: a worker session's rows stay in the ledger (it is an analysis asset) but are separable
 	 * from the main session's by role, lane and parent. First write wins; nothing is rewritten.
 	 */
-	private attributeSession(sessionId: string): void {
-		if (this.attributedSessions.has(sessionId)) return;
-		const isWorker = sessionId.startsWith("worker:") || sessionId.includes("/worker:");
-		const role = isWorker ? "worker" : this.attribution.role;
-		const parentPid = isWorker ? (this.attribution.parentPid ?? process.pid) : (this.attribution.parentPid ?? null);
-		this.database
-			.prepare(
-				"INSERT OR IGNORE INTO session_attribution (session_id, role, lane_key, parent_pid, first_seen_at) VALUES (?, ?, ?, ?, ?)",
-			)
-			.run(sessionId, role, this.attribution.laneKey ?? null, parentPid, Date.now());
-		this.attributedSessions.add(sessionId);
+	private prepareSessionWrite(sessionId: string | undefined, sql: string) {
+		if (sessionId !== undefined && !this.attributedSessions.has(sessionId)) {
+			const isWorker = sessionId.startsWith("worker:") || sessionId.includes("/worker:");
+			const role = isWorker ? "worker" : this.attribution.role;
+			const parentPid = this.attribution.parentPid ?? (isWorker ? process.pid : null);
+			this.database
+				.prepare(
+					"INSERT OR IGNORE INTO session_attribution (session_id, role, lane_key, parent_pid, first_seen_at) VALUES (?, ?, ?, ?, ?)",
+				)
+				.run(sessionId, role, this.attribution.laneKey ?? null, parentPid, Date.now());
+			this.attributedSessions.add(sessionId);
+		}
+		return this.database.prepare(sql);
 	}
 
 	/** Who wrote a session's rows, or undefined for a session recorded before attribution existed. */
@@ -533,22 +543,20 @@ export class DecisionLedgerStore {
 	}
 
 	openStage(sessionId: string, cwd: string, entry: DecisionStageSinkEntry): number {
-		this.attributeSession(sessionId);
-		const result = this.database
-			.prepare(
-				`INSERT INTO stage_entries (session_id, cwd, objective_id, stage, entered_at, loop, reason_code, note)
+		const result = this.prepareSessionWrite(
+			sessionId,
+			`INSERT INTO stage_entries (session_id, cwd, objective_id, stage, entered_at, loop, reason_code, note)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				sessionId,
-				cwd,
-				entry.objectiveId,
-				entry.stage,
-				entry.enteredAt,
-				entry.loop,
-				entry.reasonCode ?? null,
-				entry.note ?? null,
-			);
+		).run(
+			sessionId,
+			cwd,
+			entry.objectiveId,
+			entry.stage,
+			entry.enteredAt,
+			entry.loop,
+			entry.reasonCode ?? null,
+			entry.note ?? null,
+		);
 		const rowId = asInteger((result as { lastInsertRowid?: unknown } | undefined)?.lastInsertRowid);
 		if (rowId !== undefined) return rowId;
 		// bun:sqlite reports the rowid the same way; a driver that does not is answered by a query.
@@ -625,26 +633,24 @@ export class DecisionLedgerStore {
 			| "certificateId"
 		>,
 	): void {
-		this.attributeSession(row.sessionId);
-		this.database
-			.prepare(
-				`INSERT OR IGNORE INTO semantic_evaluations
+		this.prepareSessionWrite(
+			row.sessionId,
+			`INSERT OR IGNORE INTO semantic_evaluations
 				 (evaluation_id, session_id, cwd, program_id, label, consequence, started_at, model, scope_kind, scope_id, question_namespace)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				row.evaluationId,
-				row.sessionId,
-				row.cwd,
-				row.programId,
-				row.label,
-				row.consequence ?? null,
-				row.startedAt,
-				row.model ?? null,
-				row.evaluationScope?.kind ?? null,
-				row.evaluationScope?.id ?? null,
-				row.questionNamespace ?? null,
-			);
+		).run(
+			row.evaluationId,
+			row.sessionId,
+			row.cwd,
+			row.programId,
+			row.label,
+			row.consequence ?? null,
+			row.startedAt,
+			row.model ?? null,
+			row.evaluationScope?.kind ?? null,
+			row.evaluationScope?.id ?? null,
+			row.questionNamespace ?? null,
+		);
 	}
 
 	settleSemanticEvaluation(
@@ -721,7 +727,7 @@ export class DecisionLedgerStore {
 						FROM semantic_evaluations WHERE cwd = ? GROUP BY session_id
 				) GROUP BY session_id ORDER BY last_at DESC LIMIT ?`,
 			)
-			.all(cwd, cwd, Math.max(1, Math.floor(limit)));
+			.all(cwd, cwd, ledgerRowLimit(limit));
 		const out: DecisionLedgerSessionRow[] = [];
 		for (const row of rows) {
 			const sessionId = asText(row.session_id);
@@ -741,59 +747,55 @@ export class DecisionLedgerStore {
 
 	/** Records one provider response's cache outcome (see {@link CacheObservationRow}). */
 	recordCacheObservation(row: CacheObservationRow): void {
-		this.attributeSession(row.sessionId);
-		this.database
-			.prepare(
-				`INSERT INTO cache_observations
+		this.prepareSessionWrite(
+			row.sessionId,
+			`INSERT INTO cache_observations
 				 (session_id, cwd, lane, observed_at, gap_ms, prompt_tokens, cache_read_tokens, retained, prefix_intact, divergence_kind, lineage, holder, cache_policy, measured_cache_policy)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				row.sessionId,
-				row.cwd,
-				row.lane,
-				row.observedAt,
-				row.gapMs ?? null,
-				row.promptTokens,
-				row.cacheReadTokens,
-				row.retained ?? null,
-				row.prefixIntact,
-				row.divergenceKind ?? null,
-				row.lineage ?? null,
-				row.holder ?? null,
-				row.cachePolicy ? JSON.stringify(row.cachePolicy) : null,
-				row.measuredCachePolicy ? JSON.stringify(row.measuredCachePolicy) : null,
-			);
+		).run(
+			row.sessionId,
+			row.cwd,
+			row.lane,
+			row.observedAt,
+			row.gapMs ?? null,
+			row.promptTokens,
+			row.cacheReadTokens,
+			row.retained ?? null,
+			row.prefixIntact,
+			row.divergenceKind ?? null,
+			row.lineage ?? null,
+			row.holder ?? null,
+			row.cachePolicy ? JSON.stringify(row.cachePolicy) : null,
+			row.measuredCachePolicy ? JSON.stringify(row.measuredCachePolicy) : null,
+		);
 	}
 
 	/** Every recorded idle gap that ended with `holder` waking the lane, since `sinceMs`. */
 	returnGaps(holder: "owner" | "tool" | "host", sinceMs: number): number[] {
 		return this.database
 			.prepare("SELECT gap_ms FROM cache_observations WHERE holder = ? AND gap_ms IS NOT NULL AND observed_at >= ?")
-			.all(holder, Number.isFinite(sinceMs) ? sinceMs : Number.MIN_SAFE_INTEGER)
+			.all(holder, ledgerSince(sinceMs))
 			.map((row) => asInteger(row.gap_ms))
 			.filter((gap): gap is number => gap !== undefined);
 	}
 
 	/** Records one priced cache decision (see {@link CacheDecisionRow}). */
 	recordCacheDecision(row: CacheDecisionRow): void {
-		this.attributeSession(row.sessionId);
-		this.database
-			.prepare(
-				`INSERT INTO cache_decisions (session_id, cwd, kind, decided_at, admit, reason, saving_usd, cost_usd, detail)
+		this.prepareSessionWrite(
+			row.sessionId,
+			`INSERT INTO cache_decisions (session_id, cwd, kind, decided_at, admit, reason, saving_usd, cost_usd, detail)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				row.sessionId,
-				row.cwd,
-				row.kind,
-				row.decidedAt,
-				row.admit ? 1 : 0,
-				row.reason,
-				row.savingUsd ?? null,
-				row.costUsd ?? null,
-				row.detail ? JSON.stringify(row.detail) : null,
-			);
+		).run(
+			row.sessionId,
+			row.cwd,
+			row.kind,
+			row.decidedAt,
+			row.admit ? 1 : 0,
+			row.reason,
+			row.savingUsd ?? null,
+			row.costUsd ?? null,
+			row.detail ? JSON.stringify(row.detail) : null,
+		);
 	}
 
 	/** A session's cache decisions, oldest first. */
@@ -850,13 +852,11 @@ export class DecisionLedgerStore {
 		now: number,
 		sessionId?: string,
 	): void {
-		if (sessionId !== undefined) this.attributeSession(sessionId);
-		this.database
-			.prepare(
-				`INSERT INTO operation_effects (cache_key, model, readings, updated_at, session_id) VALUES (?, ?, ?, ?, ?)
+		this.prepareSessionWrite(
+			sessionId,
+			`INSERT INTO operation_effects (cache_key, model, readings, updated_at, session_id) VALUES (?, ?, ?, ?, ?)
 				 ON CONFLICT(cache_key) DO UPDATE SET model = excluded.model, readings = excluded.readings, updated_at = excluded.updated_at, session_id = excluded.session_id`,
-			)
-			.run(cacheKey, model, JSON.stringify(readings), now, sessionId ?? null);
+		).run(cacheKey, model, JSON.stringify(readings), now, sessionId ?? null);
 	}
 
 	/** How many times each completion-account claim was left unsettled in a session, by claim fingerprint. */
@@ -874,60 +874,54 @@ export class DecisionLedgerStore {
 	}
 
 	writeAccountClaimPasses(sessionId: string, fingerprint: string, passes: number, now: number): void {
-		this.attributeSession(sessionId);
-		this.database
-			.prepare(
-				`INSERT INTO account_claim_passes (session_id, fingerprint, passes, updated_at) VALUES (?, ?, ?, ?)
+		this.prepareSessionWrite(
+			sessionId,
+			`INSERT INTO account_claim_passes (session_id, fingerprint, passes, updated_at) VALUES (?, ?, ?, ?)
 				 ON CONFLICT(session_id, fingerprint) DO UPDATE SET passes = excluded.passes, updated_at = excluded.updated_at`,
-			)
-			.run(sessionId, fingerprint, passes, now);
+		).run(sessionId, fingerprint, passes, now);
 	}
 
 	/** Records one shell-gate decision (see {@link OperationGateDecisionRow}). */
 	recordOperationGateDecision(row: OperationGateDecisionRow): void {
-		this.attributeSession(row.sessionId);
-		this.database
-			.prepare(
-				`INSERT INTO operation_gate_decisions
+		this.prepareSessionWrite(
+			row.sessionId,
+			`INSERT INTO operation_gate_decisions
 				 (session_id, cwd, decided_at, tool, identity_hash, source, action, notable, finding, duration_ms)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				row.sessionId,
-				row.cwd,
-				row.decidedAt,
-				row.tool,
-				row.identityHash,
-				row.source,
-				row.action,
-				row.notable ? 1 : 0,
-				row.finding.slice(0, 240),
-				Math.round(row.durationMs),
-			);
+		).run(
+			row.sessionId,
+			row.cwd,
+			row.decidedAt,
+			row.tool,
+			row.identityHash,
+			row.source,
+			row.action,
+			row.notable ? 1 : 0,
+			row.finding.slice(0, 240),
+			Math.round(row.durationMs),
+		);
 	}
 
 	/** Records one worker-supervision verdict and its outcome (see {@link SupervisionActionRow}). */
 	recordSupervisionAction(row: SupervisionActionRow): void {
-		this.attributeSession(row.sessionId);
-		this.database
-			.prepare(
-				`INSERT INTO supervision_actions
+		this.prepareSessionWrite(
+			row.sessionId,
+			`INSERT INTO supervision_actions
 				 (session_id, cwd, decided_at, attempt_id, role, action, outcome, reason_codes, certificate_id, tool_calls, elapsed_ms)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				row.sessionId,
-				row.cwd,
-				row.decidedAt,
-				row.attemptId,
-				row.role,
-				row.action,
-				row.outcome,
-				JSON.stringify(row.reasonCodes),
-				row.certificateId,
-				row.toolCalls,
-				Math.round(row.elapsedMs),
-			);
+		).run(
+			row.sessionId,
+			row.cwd,
+			row.decidedAt,
+			row.attemptId,
+			row.role,
+			row.action,
+			row.outcome,
+			JSON.stringify(row.reasonCodes),
+			row.certificateId,
+			row.toolCalls,
+			Math.round(row.elapsedMs),
+		);
 	}
 
 	/** Reject incompatible envelope/message counts and legacy micro-compactions that generated more than their input. */
@@ -944,13 +938,11 @@ export class DecisionLedgerStore {
 	recordCompactionOutcome(row: CompactionOutcomeRow): void {
 		if (this.isCorruptedCompactionOutcome(row)) return;
 		const { sessionId, lane, observedAt, tokensBefore, tokensAfter, outputTokens, basis = "compactable" } = row;
-		this.attributeSession(sessionId);
-		this.database
-			.prepare(
-				`INSERT INTO compaction_outcomes (session_id, lane, observed_at, tokens_before, tokens_after, output_tokens, basis)
+		this.prepareSessionWrite(
+			sessionId,
+			`INSERT INTO compaction_outcomes (session_id, lane, observed_at, tokens_before, tokens_after, output_tokens, basis)
 				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(sessionId, lane, observedAt, tokensBefore, tokensAfter, outputTokens, basis);
+		).run(sessionId, lane, observedAt, tokensBefore, tokensAfter, outputTokens, basis);
 	}
 
 	/**
@@ -958,17 +950,17 @@ export class DecisionLedgerStore {
 	 * worker pays before its brief, learned from what workers actually sent.
 	 */
 	recordWorkerPrefix(row: { sessionId: string; lane: string; observedAt: number; prefixTokens: number }): void {
-		this.attributeSession(row.sessionId);
-		this.database
-			.prepare("INSERT INTO worker_prefixes (session_id, lane, observed_at, prefix_tokens) VALUES (?, ?, ?, ?)")
-			.run(row.sessionId, row.lane, row.observedAt, row.prefixTokens);
+		this.prepareSessionWrite(
+			row.sessionId,
+			"INSERT INTO worker_prefixes (session_id, lane, observed_at, prefix_tokens) VALUES (?, ?, ?, ?)",
+		).run(row.sessionId, row.lane, row.observedAt, row.prefixTokens);
 	}
 
 	/** The median fixed worker prefix recorded since `sinceMs`; undefined before any. */
 	medianWorkerPrefixTokens(sinceMs: number): number | undefined {
 		const rows = this.database
 			.prepare("SELECT prefix_tokens FROM worker_prefixes WHERE observed_at >= ? ORDER BY prefix_tokens")
-			.all(Number.isFinite(sinceMs) ? sinceMs : Number.MIN_SAFE_INTEGER);
+			.all(ledgerSince(sinceMs));
 		const values = rows
 			.map((row) => asInteger(row.prefix_tokens))
 			.filter((value): value is number => value !== undefined);
@@ -981,7 +973,7 @@ export class DecisionLedgerStore {
 	compactionOutcomesSince(sinceMs: number): CompactionOutcomeRow[] {
 		const rows = this.database
 			.prepare("SELECT * FROM compaction_outcomes WHERE observed_at >= ? ORDER BY observed_at, id")
-			.all(Number.isFinite(sinceMs) ? sinceMs : Number.MIN_SAFE_INTEGER);
+			.all(ledgerSince(sinceMs));
 		const out: CompactionOutcomeRow[] = [];
 		for (const row of rows) {
 			const basis = row.basis;
@@ -1015,7 +1007,7 @@ export class DecisionLedgerStore {
 				 AND substr(CAST(lane AS BLOB), instr(CAST(lane AS BLOB), x'00'), ?) = ?
 				 ORDER BY observed_at, id`,
 			)
-			.all(Number.isFinite(sinceMs) ? sinceMs : Number.MIN_SAFE_INTEGER, providerField.length, providerField);
+			.all(ledgerSince(sinceMs), providerField.length, providerField);
 		return cacheObservationRows(rows).filter((row) => row.measuredCachePolicy !== undefined);
 	}
 
@@ -1094,29 +1086,27 @@ export class DecisionLedgerStore {
 	recentCacheObservations(lane: string, limit: number): CacheObservationRow[] {
 		const rows = this.database
 			.prepare("SELECT * FROM cache_observations WHERE lane = ? ORDER BY observed_at DESC LIMIT ?")
-			.all(lane, Math.max(1, Math.floor(limit)));
+			.all(lane, ledgerRowLimit(limit));
 		return cacheObservationRows(rows);
 	}
 
 	/** Records a route System One decided; the executor is noted once the route ran. */
 	recordRoute(row: Omit<RouteDecisionRow, "executor">): void {
-		this.attributeSession(row.sessionId);
-		this.database
-			.prepare(
-				`INSERT INTO route_decisions (session_id, cwd, objective_id, cycle_id, route, reason_codes, decided_at, evidence_marker, work_key)
+		this.prepareSessionWrite(
+			row.sessionId,
+			`INSERT INTO route_decisions (session_id, cwd, objective_id, cycle_id, route, reason_codes, decided_at, evidence_marker, work_key)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			)
-			.run(
-				row.sessionId,
-				row.cwd,
-				row.objectiveId,
-				row.cycleId,
-				row.route,
-				JSON.stringify(row.reasonCodes),
-				row.decidedAt,
-				row.evidenceMarker,
-				row.workKey ?? null,
-			);
+		).run(
+			row.sessionId,
+			row.cwd,
+			row.objectiveId,
+			row.cycleId,
+			row.route,
+			JSON.stringify(row.reasonCodes),
+			row.decidedAt,
+			row.evidenceMarker,
+			row.workKey ?? null,
+		);
 	}
 
 	noteRouteExecutor(sessionId: string, cycleId: string, executor: string, objectiveId?: string): void {
@@ -1138,7 +1128,7 @@ export class DecisionLedgerStore {
 			.prepare(
 				"SELECT * FROM route_decisions WHERE session_id = ? AND objective_id = ? AND (? = 0 OR (executor IS NOT NULL AND route NOT IN (?, ?))) ORDER BY id DESC LIMIT ?",
 			)
-			.all(sessionId, objectiveId, Number(strategyOnly), ...OBJECTIVE_WAIT_ROUTES, Math.max(1, Math.floor(limit)));
+			.all(sessionId, objectiveId, Number(strategyOnly), ...OBJECTIVE_WAIT_ROUTES, ledgerRowLimit(limit));
 		const out: RouteDecisionRow[] = [];
 		for (const row of rows) {
 			const cwd = asText(row.cwd);
@@ -1154,13 +1144,6 @@ export class DecisionLedgerStore {
 				evidenceMarker === undefined
 			)
 				continue;
-			let reasonCodes: string[] = [];
-			try {
-				const parsed: unknown = JSON.parse(asText(row.reason_codes) ?? "[]");
-				if (Array.isArray(parsed)) reasonCodes = parsed.filter((item): item is string => typeof item === "string");
-			} catch {
-				reasonCodes = [];
-			}
 			const executor = asText(row.executor);
 			out.push({
 				sessionId,
@@ -1168,7 +1151,7 @@ export class DecisionLedgerStore {
 				objectiveId,
 				cycleId,
 				route,
-				reasonCodes,
+				reasonCodes: storedReasons(row.reason_codes) ?? [],
 				decidedAt,
 				evidenceMarker,
 				workKey: asText(row.work_key),
@@ -1188,7 +1171,7 @@ export class DecisionLedgerStore {
 			.prepare(
 				"SELECT * FROM semantic_evaluations WHERE session_id = ? AND (? IS NULL OR outcome = ?) ORDER BY started_at DESC, rowid DESC LIMIT ?",
 			)
-			.all(sessionId, outcome ?? null, outcome ?? null, Math.max(1, Math.floor(limit)));
+			.all(sessionId, outcome ?? null, outcome ?? null, ledgerRowLimit(limit));
 		return semanticEvaluationRows(rows, sessionId);
 	}
 
@@ -1202,24 +1185,22 @@ export class DecisionLedgerStore {
 
 	/** Appends one immutable advisory choice for a live doubt; exact retries are idempotent. */
 	recordSemanticDoubtDecision(sessionId: string, decision: SemanticDoubtDecision): void {
-		this.attributeSession(sessionId);
-		this.database
-			.prepare(
-				`INSERT INTO semantic_doubt_decisions
+		this.prepareSessionWrite(
+			sessionId,
+			`INSERT INTO semantic_doubt_decisions
 				 (session_id, evaluation_id, question, disposition, reason, evidence, decided_at, worker_task_fit)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT (session_id, evaluation_id, question) DO NOTHING`,
-			)
-			.run(
-				sessionId,
-				decision.evaluationId,
-				decision.question,
-				decision.disposition,
-				decision.reason,
-				decision.evidence,
-				decision.decidedAt,
-				decision.workerTaskFit ?? null,
-			);
+		).run(
+			sessionId,
+			decision.evaluationId,
+			decision.question,
+			decision.disposition,
+			decision.reason,
+			decision.evidence,
+			decision.decidedAt,
+			decision.workerTaskFit ?? null,
+		);
 		const stored = this.database
 			.prepare(
 				`SELECT disposition, reason, evidence, decided_at, worker_task_fit FROM semantic_doubt_decisions

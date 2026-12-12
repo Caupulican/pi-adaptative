@@ -82,13 +82,11 @@ export class CacheKnowledge {
 		return this.curve(lane, now, previous)?.bins.map((bin) => bin.fromMs) ?? [];
 	}
 
-	/** When `lane` last answered in this session, per the ledger. */
-	lastResponseAt(sessionId: string, lane: string): number | undefined {
-		return this.lastResponse(sessionId, lane)?.observedAt;
-	}
-
-	lastResponse(sessionId: string, lane: string) {
-		return this.getLedger()?.latestCacheObservation(sessionId, lane);
+	/** Price the current idle gap with the policy on that same response. */
+	currentRetention(sessionId: string, lane: string, now: number) {
+		const previous = this.getLedger()?.latestCacheObservation(sessionId, lane);
+		const retained = previous && this.retainedAfter(lane, Math.max(0, now - previous.observedAt), now, previous);
+		return { previous, retained };
 	}
 
 	medianWorkerPrefixTokens(now: number): number | undefined {

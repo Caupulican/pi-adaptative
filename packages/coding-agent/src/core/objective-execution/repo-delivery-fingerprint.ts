@@ -2,10 +2,15 @@
  * Size-independent checkout fingerprint. Git output and file bytes are hashed as
  * streams. A moving checkout is retried once, then reported unstable.
  */
+
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, open, readlink } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { join, relative } from "node:path";
+import { isMissingFileError } from "../../kernel/storage/atomic-file.ts";
+import { sha256FileHandle } from "../../kernel/storage/bounded-file.ts";
+import { isRelativeLabel } from "../../kernel/utils/paths.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { bindChildProcessAbort, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { withoutInheritedGitLocation } from "../exec.ts";
 import type { WorkEvidenceOperationOptions } from "../system-one/work-diff.ts";
@@ -111,49 +116,34 @@ async function streamHashFile(absolute: string, options: WorkEvidenceOperationOp
 	try {
 		stat = await lstat(absolute);
 	} catch (error) {
-		const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
-		if (code === "ENOENT") return "deleted";
-		return undefined;
+		return isMissingFileError(error) ? "deleted" : undefined;
 	}
 	if (stat.isSymbolicLink()) {
 		try {
-			return createHash("sha256")
-				.update(`symlink ${await readlink(absolute)}`)
-				.digest("hex");
+			return sha256Hex(`symlink ${await readlink(absolute)}`);
 		} catch {
 			return undefined;
 		}
 	}
 	if (stat.isDirectory()) return `directory ${stat.mode & 0o777}`;
 	if (!stat.isFile()) return `other ${stat.mode}`;
-	const hash = createHash("sha256");
-	hash.update(String(stat.mode & 0o777));
-	hash.update("\0");
+	const prefix = `${stat.mode & 0o777}\0`;
 	let handle: Awaited<ReturnType<typeof open>> | undefined;
 	try {
 		handle = await open(absolute, "r");
-		const chunk = Buffer.alloc(READ_CHUNK);
-		while (true) {
-			remainingTimeout(options);
-			const result = await handle.read(chunk, 0, chunk.length, null);
-			if (result.bytesRead === 0) break;
-			hash.update(chunk.subarray(0, result.bytesRead));
-		}
+		return (await sha256FileHandle(handle, () => remainingTimeout(options), prefix, READ_CHUNK)).sha256;
 	} catch (error) {
-		const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
-		if (code === "ENOENT") return "deleted";
-		return undefined;
+		return isMissingFileError(error) ? "deleted" : undefined;
 	} finally {
 		await handle?.close();
 	}
-	return hash.digest("hex");
 }
 
 function safePath(repoRoot: string, rel: string): string | undefined {
 	if (!rel || rel.startsWith("/") || rel.split("/").includes("..")) return undefined;
 	const absolute = join(repoRoot, rel);
 	const back = relative(repoRoot, absolute);
-	if (!back || back.startsWith("..") || isAbsolute(back)) return undefined;
+	if (!back || !isRelativeLabel(back)) return undefined;
 	return absolute;
 }
 
@@ -176,7 +166,7 @@ function parseStatusRecord(text: string, origPath?: string): StatusRecord {
 	return { text, path: path || undefined, submodule, ...(origPath ? { origPath } : {}) };
 }
 
-function takeStatusRecords(buffer: Buffer): {
+export function takeStatusRecords(buffer: Buffer): {
 	readonly records: StatusRecord[];
 	readonly headRecords: string[];
 	readonly rest: Buffer;
@@ -188,20 +178,15 @@ function takeStatusRecords(buffer: Buffer): {
 		const nul = buffer.indexOf(0, start);
 		if (nul < 0) break;
 		const text = buffer.toString("utf8", start, nul);
-		start = nul + 1;
+		// Keep the complete rename in the buffer until both byte-delimited paths have arrived.
+		const end = text.startsWith("2 ") ? buffer.indexOf(0, nul + 1) : nul;
+		if (end < 0) break;
 		if (text.startsWith("# ")) {
 			if (text.startsWith("# branch.oid ")) headRecords.push(text);
-			continue;
+		} else if (text) {
+			records.push(parseStatusRecord(text, end === nul ? undefined : buffer.toString("utf8", nul + 1, end)));
 		}
-		if (text.startsWith("2 ")) {
-			const origNul = buffer.indexOf(0, start);
-			if (origNul < 0) return { records, headRecords, rest: buffer.subarray(start - text.length - 1) };
-			const orig = buffer.toString("utf8", start, origNul);
-			start = origNul + 1;
-			records.push(parseStatusRecord(text, orig));
-			continue;
-		}
-		if (text.length > 0) records.push(parseStatusRecord(text));
+		start = end + 1;
 	}
 	return { records, headRecords, rest: buffer.subarray(start) };
 }

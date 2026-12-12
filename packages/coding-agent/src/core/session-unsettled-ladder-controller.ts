@@ -4,14 +4,16 @@
  * stronger-model ladder) are the session's `SettlementJudges`.
  */
 
+import { createCustomMessage } from "../kernel/messages.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
-import type { LaneRecord } from "./autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "./autonomy/lane-tracker.ts";
 import type { ArtifactStore } from "./context/context-artifacts.ts";
 import { isDecisivelyTrue } from "./decision/noul.ts";
+import { isWorkerReceiptAnchorCurrent } from "./delegation/worker-receipt-origin.ts";
 import type { ExtensionUIContext } from "./extensions/index.ts";
-import type { ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
+import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import {
 	type GoalCompletionOwnerDecisionInput,
 	resolveGoalCompletionOwnerDecision,
@@ -21,10 +23,8 @@ import type { ModelRouterController } from "./model-router-controller.ts";
 import { decodeWorkerReceiptPublication } from "./orchestration/worker-receipt-publication.ts";
 import { recordLessonCandidate } from "./proof/lesson-candidates.ts";
 import type { SessionImageStore } from "./session-image-store.ts";
-import { isSessionAppendAnchorCurrent } from "./session-snapshot.ts";
 import {
 	type AnswerClaimChecker,
-	type AnswerClaimScope,
 	assistantAnswerText,
 	type ClaimFinding,
 	type ClaimReceiptEvent,
@@ -39,7 +39,6 @@ import {
 import type { CodeDuplicateReviewer, FileLister } from "./system-one/code-duplicates.ts";
 import type { SystemOneController } from "./system-one/controller.ts";
 import {
-	appendOwnerFollowUp,
 	appendUnsettledWorkerFollowUps,
 	consultMessage,
 	groundConsultAnswer,
@@ -48,17 +47,13 @@ import {
 	ownerFollowUpBytes,
 	ownerFollowUpPath,
 	parseConsultReply,
+	sessionOwnerFollowUpWriter,
 } from "./system-one/owner-question-routing.ts";
 import { SettlementJudges } from "./system-one/settlement-judges.ts";
 import { RESERVED_DECISION_KINDS } from "./system-one/unsettled-ladder.ts";
+import type { RunAuthorizationScope } from "./turn-origin.ts";
 import { resolveTurnMessages } from "./turn-window.ts";
-import {
-	turnWorkWindow,
-	WORKER_RECEIPTS_CUSTOM_TYPE,
-	type WorkWindowEntry,
-	workUnitWindow,
-	workWindowFrom,
-} from "./work-units.ts";
+import { WORKER_RECEIPTS_CUSTOM_TYPE, type WorkWindowEntry, workUnitWindow } from "./work-units.ts";
 
 export interface SessionUnsettledLadderControllerDeps {
 	getSessionManager(): SessionManager;
@@ -86,6 +81,26 @@ export interface SessionUnsettledLadderControllerDeps {
 	codeDuplicateFileLister?: FileLister;
 }
 
+type RequestScope = Pick<HeldClaim["scope"], "sessionId" | "request">;
+
+function sameRequest(a: RequestScope, b: RequestScope): boolean {
+	return a.sessionId === b.sessionId && a.request === b.request;
+}
+
+/** Dispatch a fresh correction under the deciding channel. Committed corrections replay from history. */
+export function runClaimCorrection(
+	foreground: Pick<ForegroundRecoveryController, "runAgentPrompt">,
+	correction: string,
+	lease: ForegroundSubmissionLease | undefined,
+	scope?: RunAuthorizationScope,
+	signal?: AbortSignal,
+	details?: { openingEntryId?: string; wakeId?: string },
+): Promise<void> | undefined {
+	if (signal?.aborted || scope?.isAuthorized?.() === false) return;
+	const message = createCustomMessage("claim_delivery", correction, true, details, new Date().toISOString());
+	return foreground.runAgentPrompt(message, lease, signal, undefined, scope?.isAuthorized, scope?.origin);
+}
+
 export class SessionUnsettledLadderController {
 	private readonly deps: SessionUnsettledLadderControllerDeps;
 	/** The session's settlement judges: the same instances judge the root's answers and its workers' reports. */
@@ -94,7 +109,7 @@ export class SessionUnsettledLadderController {
 	readonly answerClaims: AnswerClaimChecker;
 	private readonly heldClaims = new HeldClaims();
 	private pendingOwnerItems: string[] = [];
-	private pendingWorkerItems: { item: string; request: string; sessionId: string }[] = [];
+	private pendingWorkerItems: (RequestScope & { item: string })[] = [];
 	private ownerItemsFlush = Promise.resolve();
 	/** Set while a paused goal holds items the owner was told about; its end posts them. */
 	private heldForPausedGoal = false;
@@ -114,6 +129,10 @@ export class SessionUnsettledLadderController {
 		this.answerClaims = this.judges.answerClaims;
 	}
 
+	private requestScope(): RequestScope {
+		return { sessionId: this.deps.getSessionManager().getSessionId(), request: this.deps.getLastUserRequest() };
+	}
+
 	/**
 	 * The correction the turn's answer's delivery claims call for, checked over the turn's claim window. The turn is
 	 * found from its opening message ({@link resolveTurnMessages}), so a compaction inside the turn neither hands the
@@ -128,7 +147,14 @@ export class SessionUnsettledLadderController {
 		const turnMessages = resolveTurnMessages(this.deps.getSessionManager(), turnOpening, this.deps.getMessages());
 		if (turnMessages === undefined) return undefined;
 		const window = this.claimWindow(turnOpening, turnMessages);
-		const corrections = await this.rejudgeReleasedClaims();
+		const corrections: string[] = [];
+		if (this.heldClaims.size) {
+			const ready = this.heldClaims.release(this.inFlightLaneIds(), (claim) =>
+				sameRequest(claim.scope, window.scope),
+			);
+			await this.rejudgeClaims(ready, corrections);
+			if (!sameRequest(window.scope, this.requestScope())) return undefined;
+		}
 		const reply = turnMessages.findLast(
 			(message) => message.role === "assistant" || message.role === "user" || message.role === "toolResult",
 		);
@@ -136,17 +162,19 @@ export class SessionUnsettledLadderController {
 			const current = await this.checkAnswerClaims(assistantAnswerText(reply), window, corrections);
 			if (current) corrections.push(current);
 		}
-		return corrections.length > 0 ? corrections.join("\n\n") : undefined;
+		return corrections.length > 0 && sameRequest(window.scope, this.requestScope())
+			? corrections.join("\n\n")
+			: undefined;
 	}
 
 	/** The current answer's claims: judged now, except the unbacked ones a running worker may still back. */
 	private async checkAnswerClaims(
 		finalAnswer: string,
-		window: { messages: readonly AgentMessage[]; events: readonly ClaimReceiptEvent[]; scope: AnswerClaimScope },
+		window: ReturnType<SessionUnsettledLadderController["claimWindow"]>,
 		corrections: string[],
 	): Promise<string | undefined> {
 		const answers = await this.answerClaims.answers(finalAnswer, window.scope);
-		if (!answers) return undefined;
+		if (!answers || !sameRequest(window.scope, this.requestScope())) return undefined;
 		let findings = this.answerClaims.judge(answers, window.messages, window.events);
 		const unbacked = findings.filter((finding) => finding.verdict === "unsupported");
 		// A turn boundary with no persisted opening has no window a later check could rebuild.
@@ -154,18 +182,14 @@ export class SessionUnsettledLadderController {
 		const lanes = unbacked.length > 0 && rebuildable ? this.pendingDelegatedLanes(window.events) : new Set<string>();
 		if (lanes.size > 0) {
 			const overflow = this.heldClaims.hold({
-				sessionId: this.deps.getSessionManager().getSessionId(),
-				request: this.deps.getLastUserRequest(),
 				finalAnswer,
 				answers,
 				scope: window.scope,
 				kinds: unbacked.map((finding) => finding.kind),
 				lanes,
 			});
-			for (const claim of overflow) {
-				const correction = await this.rejudgeHeldClaim(claim);
-				if (correction) corrections.push(correction);
-			}
+			await this.rejudgeClaims(overflow, corrections);
+			if (!sameRequest(window.scope, this.requestScope())) return undefined;
 			findings = findings.filter((finding) => finding.verdict === "contradicted");
 		}
 		return this.answerClaims.resolve(findings, finalAnswer, window.messages, window.scope);
@@ -175,7 +199,7 @@ export class SessionUnsettledLadderController {
 		return new Set(
 			this.deps
 				.getLaneRecords()
-				.filter((record) => record.status === "queued" || record.status === "running")
+				.filter((record) => isActiveLaneStatus(record.status))
 				.map((record) => record.laneId),
 		);
 	}
@@ -186,30 +210,20 @@ export class SessionUnsettledLadderController {
 		return started.size === 0 ? started : lanesInFlight(started, this.inFlightLaneIds());
 	}
 
-	/** Judges the held claims none of whose workers is in flight; the claims of an earlier session or request are dropped. */
-	private async rejudgeReleasedClaims(): Promise<string[]> {
-		if (this.heldClaims.size === 0) return [];
-		const sessionId = this.deps.getSessionManager().getSessionId();
-		const request = this.deps.getLastUserRequest();
-		const ready = this.heldClaims.release(
-			this.inFlightLaneIds(),
-			(claim) => claim.sessionId === sessionId && claim.request === request,
-		);
-		const corrections: string[] = [];
-		for (const claim of ready) {
+	private async rejudgeClaims(claims: readonly HeldClaim[], corrections: string[]): Promise<void> {
+		for (const claim of claims) {
+			if (!sameRequest(claim.scope, this.requestScope())) return;
 			const correction = await this.rejudgeHeldClaim(claim);
 			if (correction) corrections.push(correction);
 		}
-		return corrections;
 	}
 
 	/** A held claim against the receipts now: System One's reading is kept, only the code comparison runs again. */
 	private async rejudgeHeldClaim(claim: HeldClaim): Promise<string | undefined> {
 		const manager = this.deps.getSessionManager();
-		const boundary = claim.scope.openingEntryId;
-		// A boundary that left the active branch is another conversation's work: nothing to judge here.
-		if (boundary !== null && !manager.getBranch().some((entry) => entry.id === boundary)) return undefined;
-		const events = this.receiptEvents(workWindowFrom(manager, WORKER_RECEIPTS_CUSTOM_TYPE, boundary));
+		const work = workUnitWindow(manager, WORKER_RECEIPTS_CUSTOM_TYPE, { from: claim.scope.openingEntryId });
+		if (!work) return undefined;
+		const events = this.receiptEvents(work.entries);
 		const messages = claimEventMessages(events);
 		const findings: ClaimFinding[] = this.answerClaims
 			.judge(claim.answers, messages, events)
@@ -221,34 +235,34 @@ export class SessionUnsettledLadderController {
 	 * What an answer's claims are checked against: the current or most recent work unit, boundary to now,
 	 * with the receipts of workers accepted during it; the turn alone when no work unit was ever opened.
 	 */
-	claimWindow(
+	private claimWindow(
 		turnOpening: AgentMessage,
 		turnMessages: readonly AgentMessage[],
 	): {
 		messages: readonly AgentMessage[];
 		events: readonly ClaimReceiptEvent[];
-		scope: AnswerClaimScope;
+		scope: HeldClaim["scope"];
 	} {
 		const manager = this.deps.getSessionManager();
-		const work = workUnitWindow(manager, WORKER_RECEIPTS_CUSTOM_TYPE);
-		const scope: AnswerClaimScope = {
-			request: this.deps.getLastUserRequest(),
-			boundary: work ? "work_unit" : "turn",
-			openingEntryId: work ? work.startEntryId : (manager.getMessageEntryId(turnOpening) ?? null),
+		const opening = manager.getMessageEntryId(turnOpening);
+		const work = workUnitWindow(
+			manager,
+			WORKER_RECEIPTS_CUSTOM_TYPE,
+			opening === undefined ? undefined : { turn: opening },
+		);
+		const scope: HeldClaim["scope"] = {
+			...this.requestScope(),
+			boundary: work?.workUnit ? "work_unit" : "turn",
+			openingEntryId: work?.startEntryId ?? null,
 			...(work?.workUnit ? { workUnit: work.workUnit } : {}),
 		};
-		let window = work?.entries;
-		if (window === undefined) {
-			const openingEntryId = manager.getMessageEntryId(turnOpening);
-			if (openingEntryId === undefined)
-				return {
-					messages: turnMessages,
-					events: turnMessages.map((message) => ({ kind: "message", message })),
-					scope,
-				};
-			window = turnWorkWindow(manager, WORKER_RECEIPTS_CUSTOM_TYPE, openingEntryId);
-		}
-		const events = this.receiptEvents(window);
+		if (!work)
+			return {
+				messages: turnMessages,
+				events: turnMessages.map((message) => ({ kind: "message", message })),
+				scope,
+			};
+		const events = this.receiptEvents(work.entries);
 		const tail: AgentMessage[] = [];
 		let unpersistedToolEvidence = false;
 		for (const message of turnMessages) {
@@ -274,18 +288,7 @@ export class SessionUnsettledLadderController {
 			if (entry.kind === "message") events.push(entry);
 			else {
 				const publication = decodeWorkerReceiptPublication(entry.data);
-				if (
-					publication &&
-					publication.origin.sessionFile === manager.getSessionFile() &&
-					isSessionAppendAnchorCurrent(
-						{
-							getSessionId: () => manager.getSessionId(),
-							getLeafId: () => entry.entryId,
-							getEntry: (id) => manager.getEntry(id),
-						},
-						publication.origin,
-					)
-				)
+				if (publication && isWorkerReceiptAnchorCurrent(manager, publication.origin, entry.entryId))
 					events.push({
 						kind: "worker",
 						entryId: entry.entryId,
@@ -333,15 +336,10 @@ export class SessionUnsettledLadderController {
 
 	/** Both in-process and managed worker reports retain their unknowns for parent review. */
 	queueWorkerUnsettled(items: readonly string[]): undefined {
-		const request = this.deps.getLastUserRequest();
-		const sessionId = this.deps.getSessionManager().getSessionId();
+		const owner = this.requestScope();
 		for (const item of items) {
-			if (
-				!this.pendingWorkerItems.some(
-					(entry) => entry.item === item && entry.sessionId === sessionId && entry.request === request,
-				)
-			)
-				this.pendingWorkerItems.push({ item, request, sessionId });
+			if (!this.pendingWorkerItems.some((entry) => entry.item === item && sameRequest(entry, owner)))
+				this.pendingWorkerItems.push({ item, ...owner });
 		}
 		return undefined;
 	}
@@ -380,11 +378,9 @@ export class SessionUnsettledLadderController {
 				ui: this.deps.getExtensionUIContext(),
 				isHandoff: this.deps.isHandoff(),
 				requestText: this.deps.getLastUserRequest(),
-				recordOwnerFollowUp: (entry) =>
-					appendOwnerFollowUp(ownerFollowUpPath(this.deps.getAgentDir(), sessionManager.getSessionId()), {
-						...entry,
-						at: new Date().toISOString(),
-					}),
+				recordOwnerFollowUp: sessionOwnerFollowUpWriter(this.deps.getAgentDir(), () =>
+					sessionManager.getSessionId(),
+				),
 				recordLessonCandidate: (entry) =>
 					recordLessonCandidate(
 						this.deps.getAgentDir(),
@@ -422,16 +418,9 @@ export class SessionUnsettledLadderController {
 
 	private async flushOwnerItemsNow(lease: ForegroundSubmissionLease | undefined): Promise<void> {
 		if (lease?.signal.aborted) return;
-		const sessionId = this.deps.getSessionManager().getSessionId();
-		const request = this.deps.getLastUserRequest();
-		const isCurrent = () =>
-			!lease?.signal.aborted &&
-			sessionId === this.deps.getSessionManager().getSessionId() &&
-			request === this.deps.getLastUserRequest();
+		const owner = this.requestScope();
 		const judge = this.deps.getSystemOneController();
-		const workerItems = this.pendingWorkerItems
-			.splice(0)
-			.filter((entry) => entry.sessionId === sessionId && entry.request === request);
+		const workerItems = this.pendingWorkerItems.splice(0).filter((entry) => sameRequest(entry, owner));
 		let reservedWorkerItems: string[] = [];
 		if (judge) {
 			const decisions = await Promise.all(
@@ -458,7 +447,7 @@ export class SessionUnsettledLadderController {
 		// Whether the owner handed decisions off decides where these items go.
 		await this.deps.settleLatestOwnerPolicy(lease?.signal);
 		// Classified worker decisions stay local until both waits finish and their publication scope is current.
-		if (!isCurrent()) return;
+		if (lease?.signal.aborted || !sameRequest(owner, this.requestScope())) return;
 		this.deliverToOwner(reservedWorkerItems);
 		const items = this.pendingOwnerItems;
 		// A flush that ran during the wait already took them: there is nothing left to post.

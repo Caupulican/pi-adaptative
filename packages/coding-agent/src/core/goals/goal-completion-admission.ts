@@ -1,6 +1,7 @@
 /** Live admission shared by the goal tools, objective delivery and final goal settlement. */
-import { createHash } from "node:crypto";
-import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
+import type { VerificationObligationTracker } from "../../kernel/verification-obligations.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { BackgroundToolTaskRef } from "../background-tool-task-controller.ts";
 import { ObjectiveExecutionInterruptedError } from "../objective-execution/current-objective-execution.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
@@ -17,35 +18,24 @@ export interface GoalCompletionSources {
 	getLaneRecords?(): readonly LaneRecord[];
 	getBackgroundToolTasks?(): readonly BackgroundToolTaskRef[];
 	getActivePipeline?(): ApplyGoalActionOptions["activePipeline"];
-	getActiveVerificationIds?(): readonly string[];
+	/** Kernel checks and semantic findings can share an ID but have distinct recovery paths. */
+	getVerificationTracker?(): Pick<VerificationObligationTracker, "getActiveIds" | "isBackgroundResultSuperseded">;
+	getSemanticFindingIds?(): readonly string[];
 	requireVerifiedEvidenceForCompletion?(): boolean;
 }
 
 /** Accounting and clarification bookkeeping can advance the snapshot without replacing a reviewed claim. */
 export function goalCompletionKey(goal: GoalState): string {
-	return createHash("sha256")
-		.update(
-			JSON.stringify([
-				goal.goalId,
-				goal.createdAt,
-				goal.executionEpoch ?? 0,
-				goal.userGoal,
-				goal.ownerCorrection?.ownerEntryId,
-				goal.ownerCorrectionProof,
-				goal.requirements.map((r) => [r.id, r.status, r.proofKey, r.evidenceIds]),
-				goal.evidence.map((e) => [
-					e.id,
-					e.kind,
-					e.uri,
-					e.summary,
-					e.verified,
-					e.outcome,
-					e.requirementKey,
-					e.createdAt,
-				]),
-			]),
-		)
-		.digest("hex");
+	return sha256Json([
+		goal.goalId,
+		goal.createdAt,
+		goal.executionEpoch ?? 0,
+		goal.userGoal,
+		goal.ownerCorrection?.ownerEntryId,
+		goal.ownerCorrectionProof,
+		goal.requirements.map((r) => [r.id, r.status, r.proofKey, r.evidenceIds]),
+		goal.evidence.map((e) => [e.id, e.kind, e.uri, e.summary, e.verified, e.outcome, e.requirementKey, e.createdAt]),
+	]);
 }
 
 export function decideGoalCompletion(
@@ -59,20 +49,26 @@ export function decideGoalCompletion(
 			.getLaneRecords?.()
 			.filter(
 				(record) =>
-					(record.status === "queued" || record.status === "running") &&
-					(record.goalId === goal?.goalId || bound.has(record.laneId)),
+					isActiveLaneStatus(record.status) && (record.goalId === goal?.goalId || bound.has(record.laneId)),
 			)
 			.map((record) => record.laneId);
+		const tracker = sources.getVerificationTracker?.();
 		const result = applyGoalAction(goal, { action: "complete" }, now, {
 			activeGoalLaneIds,
+			verificationTracker: tracker,
 			openTaskSteps: sources.getOpenTaskSteps?.(),
 			backgroundToolTasks: sources.getBackgroundToolTasks?.(),
 			activePipeline: sources.getActivePipeline?.(),
 			requireVerifiedEvidenceForCompletion: sources.requireVerifiedEvidenceForCompletion?.() ?? true,
 		});
-		const ids = sources.getActiveVerificationIds?.() ?? [];
-		if (!ids.length) return result;
-		const verification = `Cannot transition goal to completed: active verification obligation(s) remain (${ids.join(", ")}). The same verification id must report status passed first.`;
+		const checks = tracker?.getActiveIds() ?? [];
+		const findings = sources.getSemanticFindingIds?.() ?? [];
+		if (!checks.length && !findings.length) return result;
+		const reasons = ["Cannot transition goal to completed: active verification obligation(s) remain."];
+		if (checks.length) reasons.push(`The operator can inspect checks with /verify (${checks.join(", ")}).`);
+		if (findings.length)
+			reasons.push(`The operator can inspect semantic findings with /verification (${findings.join(", ")}).`);
+		const verification = reasons.join("\n");
 		return { ok: false, error: result.ok ? verification : `${result.error}\n${verification}` };
 	} catch (error) {
 		return {

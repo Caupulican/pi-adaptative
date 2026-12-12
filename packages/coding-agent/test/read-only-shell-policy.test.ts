@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { readOnlyShellPrograms, readOnlyShellViolation } from "../src/core/model-router/read-only-shell-policy.ts";
-import { isProvablyObservationalToolCall } from "../src/core/model-router/tool-escalation.ts";
+import { isMutatingToolCall, isProvablyObservationalToolCall } from "../src/core/model-router/tool-escalation.ts";
 
 it.each(["-e", "-u", "-eu", "-o errexit -o nounset", "-euo pipefail"])(
 	"recognizes error-handling set options in a reproduction (%s)",
@@ -59,4 +59,12 @@ it("treats read-only git ls-remote queries as observational while keeping networ
 			},
 		}),
 	).toContain("reaches the network");
+});
+
+it("keeps a read-like name distinct from a declared observation and an explicit mutation", () => {
+	expect(isMutatingToolCall("read_custom")).toBe(false);
+	expect(isProvablyObservationalToolCall("read_custom")).toBe(false);
+	expect(isMutatingToolCall("read_and_write")).toBe(true);
+	expect(isProvablyObservationalToolCall("read_and_write", {}, true)).toBe(true);
+	expect(isMutatingToolCall("read_and_write", {}, true)).toBe(false);
 });

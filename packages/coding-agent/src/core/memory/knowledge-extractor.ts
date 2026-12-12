@@ -107,115 +107,91 @@ export async function extractKnowledgeCandidates(input: KnowledgeExtractionInput
 		);
 	if (hasMaskableSecretText(source.text))
 		throw new KnowledgeExtractionRefusal("unsafe_source", "Secret-bearing owner evidence cannot enter extraction.");
-	const capture: { submission?: KnowledgeExtractionSubmission } = {};
-	let open = true;
-	const assertOpen = (): void => {
-		input.signal.throwIfAborted();
-		if (!open) throw new Error("Knowledge extraction already ended.");
-	};
-	const knowledge: AgentTool<ReturnType<typeof createKnowledgeTool>["parameters"]> = createKnowledgeTool(
-		() => {
-			assertOpen();
-			return input.getKnowledge();
-		},
-		{ readOnly: true },
-	);
-	try {
-		const outcome = await runBoundedSubmissionCompletion({
-			systemPrompt: SYSTEM_PROMPT,
-			messages: [
-				{
-					role: "user",
-					content: [
-						{
-							type: "text",
-							text: JSON.stringify({
-								sourceId: source.sourceId,
-								evidencedAt: source.createdAt,
-								...(input.window ? { window: input.window } : { completeOriginal: source.text }),
-							}),
-						},
-					],
-					timestamp: Date.now(),
+	const outcome = await runBoundedSubmissionCompletion({
+		systemPrompt: SYSTEM_PROMPT,
+		messages: [
+			{
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify({
+							sourceId: source.sourceId,
+							evidencedAt: source.createdAt,
+							...(input.window ? { window: input.window } : { completeOriginal: source.text }),
+						}),
+					},
+				],
+				timestamp: Date.now(),
+			},
+		],
+		model: input.model,
+		maxTokens: input.maxTokens,
+		budget: input.budget,
+		usageOwner: input.usageOwner,
+		origin: input.origin,
+		maxTurns: MAX_KNOWLEDGE_EXTRACTION_TURNS,
+		lane: "knowledge_collection",
+		signal: input.signal,
+		assertCurrent: () => input.assertCurrent(),
+		runIsolatedCompletion: (options) => input.runIsolatedCompletion(options),
+		tools: (assertOpen) => {
+			const knowledge: AgentTool<ReturnType<typeof createKnowledgeTool>["parameters"]> = createKnowledgeTool(
+				() => {
+					assertOpen();
+					return input.getKnowledge();
 				},
-			],
-			model: input.model,
-			maxTokens: input.maxTokens,
-			budget: input.budget,
-			usageOwner: input.usageOwner,
-			origin: input.origin,
-			maxTurns: MAX_KNOWLEDGE_EXTRACTION_TURNS,
-			lane: "knowledge_collection",
-			signal: input.signal,
-			assertCurrent: () => input.assertCurrent(),
-			runIsolatedCompletion: (options) => input.runIsolatedCompletion(options),
-			tools: [knowledge],
-			// A tool runs on a response already received: its own measured charge never blocks it, and the next
-			// request's preflight refuses a failed allowance.
-			beforeToolCall: async (context) => {
-				assertOpen();
-				if (capture.submission !== undefined)
+				{ readOnly: true },
+			);
+			return [knowledge];
+		},
+		settlement: "received",
+		stoppedLabel: "Knowledge extraction",
+		submission: {
+			name: KNOWLEDGE_SUBMISSION_TOOL_NAME,
+			retain: (submission: KnowledgeExtractionSubmission) => input.onSubmission?.(submission),
+			onlyCallReason: "Submit the complete candidate list as the only tool call in its message.",
+			repeatError: () =>
+				new KnowledgeExtractionRefusal("invalid_submission", "Knowledge candidates were already submitted."),
+			label: "Submit knowledge candidates",
+			description: "Submit one complete, evidence-backed proposal list. This ends extraction and stores nothing.",
+			parameters: submissionParameters,
+			accept: (params) => {
+				if (
+					params.candidates.length > MAX_COLLECTION_CANDIDATES ||
+					(!params.complete && params.candidates.length > 0)
+				)
 					throw new KnowledgeExtractionRefusal(
 						"invalid_submission",
-						"Knowledge candidates were already submitted.",
+						"Only a complete bounded candidate list is accepted.",
 					);
-				if (
-					context.toolCall.name === KNOWLEDGE_SUBMISSION_TOOL_NAME &&
-					context.assistantMessage.content.filter((part) => part.type === "toolCall").length !== 1
-				)
-					return {
-						block: true,
-						reason: "Submit the complete candidate list as the only tool call in its message.",
-					};
-				return undefined;
+				let candidates: KnowledgeChange[];
+				try {
+					candidates = validateCollectionCandidates(source.sourceId, params.candidates);
+				} catch (error) {
+					// Refused at the tool boundary, so the model can correct it and no uninstallable answer is retained.
+					throw new KnowledgeExtractionRefusal(
+						"invalid_submission",
+						error instanceof Error ? error.message : "Invalid knowledge candidates.",
+					);
+				}
+				const submission: KnowledgeExtractionSubmission = { complete: params.complete, candidates };
+				return {
+					submission,
+					text: "Proposal received for independent admission. No knowledge was stored.",
+					details: { complete: params.complete, candidates: candidates.length },
+				};
 			},
-			stoppedLabel: "Knowledge extraction",
-			submission: {
-				name: KNOWLEDGE_SUBMISSION_TOOL_NAME,
-				label: "Submit knowledge candidates",
-				description: "Submit one complete, evidence-backed proposal list. This ends extraction and stores nothing.",
-				parameters: submissionParameters,
-				accept: (params) => {
-					if (
-						params.candidates.length > MAX_COLLECTION_CANDIDATES ||
-						(!params.complete && params.candidates.length > 0)
-					)
-						throw new KnowledgeExtractionRefusal(
-							"invalid_submission",
-							"Only a complete bounded candidate list is accepted.",
-						);
-					let candidates: KnowledgeChange[];
-					try {
-						candidates = validateCollectionCandidates(source.sourceId, params.candidates);
-					} catch (error) {
-						// Refused at the tool boundary, so the model can correct it and no uninstallable answer is retained.
-						throw new KnowledgeExtractionRefusal(
-							"invalid_submission",
-							error instanceof Error ? error.message : "Invalid knowledge candidates.",
-						);
-					}
-					const submission: KnowledgeExtractionSubmission = { complete: params.complete, candidates };
-					capture.submission = submission;
-					input.onSubmission?.(submission);
-					return {
-						submission,
-						text: "Proposal received for independent admission. No knowledge was stored.",
-						details: { complete: params.complete, candidates: candidates.length },
-					};
-				},
-			},
-		});
-		// A received submission was retained by `onSubmission` and is the result even if its measured charge failed
-		// the allowance; the caller's next request is refused instead.
-		if (outcome.status === "no_submission")
-			throw new KnowledgeExtractionRefusal(
-				"missing_submission",
-				"Extraction ended without a complete candidate submission.",
-			);
-		if (!outcome.submission.complete)
-			throw new KnowledgeExtractionRefusal("source_capacity", "Source core requires subdivision");
-		return outcome.submission.candidates;
-	} finally {
-		open = false;
-	}
+		},
+	});
+	// A received submission was retained by `onSubmission` and is the result even if its measured charge failed
+	// the allowance; the caller's next request is refused instead.
+	if (outcome.status === "no_submission")
+		throw new KnowledgeExtractionRefusal(
+			"missing_submission",
+			"Extraction ended without a complete candidate submission.",
+		);
+	if (!outcome.submission.complete)
+		throw new KnowledgeExtractionRefusal("source_capacity", "Source core requires subdivision");
+	return outcome.submission.candidates;
 }

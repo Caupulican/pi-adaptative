@@ -11,6 +11,8 @@ import { runAgentLoop } from "../src/kernel/agent-loop.ts";
 import type { ExecutionContext } from "../src/kernel/execution-context.ts";
 import type { AgentContext, AgentLoopConfig } from "../src/kernel/loop-config.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
+import { rememberToolFailure } from "../src/kernel/tool-failure-memory.ts";
+import { ToolFailureRecoveryGate } from "../src/kernel/tool-failure-recovery-gate.ts";
 import type { AgentTool } from "../src/kernel/types.ts";
 
 const model: Model<Api> = {
@@ -152,6 +154,42 @@ const edit = (oldText: string, newText: string, path = "/workspace/file.txt"): C
 	args: { path, oldText, newText },
 });
 const write = (content: string): Call => ({ name: "write", args: { path: "/workspace/file.txt", content } });
+
+describe("timeout recovery identity", () => {
+	it("shares retry budget across aliases but requires a single doubled bound on the exact field", () => {
+		const gate = new ToolFailureRecoveryGate();
+		const editTool = tool("edit", []);
+		const args = { path: "file", "timeout-ms": 10 };
+		const record = rememberToolFailure(new Map(), "edit", args, "failed", "timeout", "Retry", undefined, "timeout");
+		gate.apply({ kind: "unproductive", args, record });
+		const admit = (bounds: Record<string, number>) => {
+			const next = { path: "file", ...bounds };
+			return gate.admit(editTool, next, next, undefined);
+		};
+		expect(admit({ "timeout-ms": 10 }).kind).toBe("allowed");
+		for (const key of ["timeout_ms", "timeout-Ms", "timeoutSeconds", "max-wait-ms", "waitSec"]) {
+			expect(admit({ [key]: 20 })).toMatchObject({ kind: "blocked", envelopeOnlyChange: true });
+		}
+		expect(admit({ "timeout-ms": 20, wait_ms: 30 }).kind).toBe("blocked");
+		expect(admit({ "timeout-ms": 19 }).kind).toBe("blocked");
+		expect(admit({ "timeout-ms": 20 }).kind).toBe("allowed");
+		expect(admit({ "timeout-ms": 40 }).kind).toBe("allowed");
+		expect(admit({ "timeout-ms": 80 }).kind).toBe("blocked");
+	});
+
+	it("compares the executor timeout without falling back to alias values", () => {
+		const gate = new ToolFailureRecoveryGate();
+		const editTool = tool("edit", []);
+		editTool.failureRecovery = { getTimeoutMs: ({ timeout }) => timeout };
+		const args = { path: "file", "timeout-ms": 10 };
+		const record = rememberToolFailure(new Map(), "edit", args, "failed", "timeout", "Retry", undefined, "timeout");
+		gate.apply({ kind: "unproductive", args, record, timeoutMs: 10 });
+		const next = { ...args, "timeout-ms": 100 };
+		expect(gate.admit(editTool, args, { timeout: 10 }, undefined).kind).toBe("allowed");
+		expect(gate.admit(editTool, next, next, undefined).kind).toBe("blocked");
+		expect(gate.admit(editTool, next, { timeout: 20 }, undefined).kind).toBe("allowed");
+	});
+});
 
 describe("text-protocol successful-operation replay", () => {
 	it("refuses the exact successful operation without executing it twice", async () => {

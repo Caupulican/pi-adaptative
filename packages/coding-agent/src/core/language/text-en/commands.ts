@@ -1,9 +1,4 @@
-/**
- * The English descriptions of the built-in slash commands, keyed by command name. A command's own definition keeps its
- * description because it identifies the command to every reader; this catalogue is what the owner's screen shows, in the
- * active language. Completeness against the command names is a type fact, so a built-in command without an entry here,
- * or an entry for a command that no longer exists, does not compile.
- */
+/** English command descriptions, checked against the built-in names and shared by command surfaces. */
 
 import { APP_NAME } from "../../../config.ts";
 import type { BuiltinCommandName } from "../../slash-commands.ts";

@@ -12,11 +12,11 @@
  *   node scripts/architecture-map.mjs            # writes docs/architecture.md
  *   node scripts/architecture-map.mjs --check    # exits 1 when the file is stale
  */
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, relative, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { leadingDocHeader, readText, repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
+import { join } from "node:path";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
 const codingAgentSrc = join(root, "packages/coding-agent/src");
 const core = join(codingAgentSrc, "core");
 const kernel = join(codingAgentSrc, "kernel");
@@ -52,26 +52,16 @@ const DIRECTORIES = [
 ];
 
 function headerSentence(path) {
-	const text = readFileSync(path, "utf8");
-	// The same opening rule as the header ratchet (scripts/lib/ratchet-files.mjs): a leading /** block, one line or many.
-	const match = text.match(/^﻿?\s*\/\*\*([\s\S]*?)\*\//);
-	if (!match) return "(no header comment)";
-	const body = match[1]
+	const text = readText(path);
+	const header = leadingDocHeader(text);
+	if (header === undefined) return "(no header comment)";
+	const body = header
 		.split("\n")
 		.map((line) => line.replace(/^\s*\*\s?/, "").trim())
 		.filter((line) => line && !line.startsWith("@"))
 		.join(" ");
 	const sentence = body.match(/^(.*?[.!?])(\s|$)/);
 	return (sentence ? sentence[1] : body).slice(0, 320);
-}
-
-function walkTypeScript(directory, out = []) {
-	for (const entry of readdirSync(directory, { withFileTypes: true })) {
-		const path = join(directory, entry.name);
-		if (entry.isDirectory()) walkTypeScript(path, out);
-		else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".d.ts")) out.push(path);
-	}
-	return out.sort();
 }
 
 function escapeCell(text) {
@@ -111,8 +101,8 @@ if (missing.length > 0) {
 	process.exit(1);
 }
 
-const kernelRows = walkTypeScript(kernel).map((path) => ({
-	name: relative(kernel, path).split(sep).join("/"),
+const kernelRows = walkTypeScriptFiles(kernel).map((path) => ({
+	name: repoRelative(kernel, path),
 	sentence: headerSentence(path),
 }));
 
@@ -167,7 +157,7 @@ const lines = [
 ];
 const rendered = `${lines.join("\n")}\n`;
 if (process.argv.includes("--check")) {
-	const current = existsSync(out) ? readFileSync(out, "utf8") : "";
+	const current = existsSync(out) ? readText(out) : "";
 	if (current !== rendered) {
 		console.error("architecture-map: docs/architecture.md is stale; run node scripts/architecture-map.mjs");
 		process.exit(1);

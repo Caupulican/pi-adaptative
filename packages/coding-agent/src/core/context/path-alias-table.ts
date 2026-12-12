@@ -2,9 +2,11 @@ import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import { escapeRegExp } from "@caupulican/pi-ai";
 import type { AgentMessage } from "../../kernel/types.ts";
+import { DRIVE_LETTER_DISPLAY_RE, isAbsoluteAliasPath } from "../../kernel/utils/paths.ts";
 import { formatPathRelativeToCwdOrAbsolute, resolvePath } from "../../utils/paths.ts";
 import { COMMS_RECORD_VERSION } from "../comms/comms-records.ts";
 import type { PathAliasLegendEntry, PathAliasLegendRecord } from "../comms/host-injection-records.ts";
+import { isRecordObject } from "../util/value-guards.ts";
 
 const MIN_ALIAS_CHARS = 20;
 const MIN_SEPARATORS = 2;
@@ -189,7 +191,9 @@ const posixPathSemantics: PathSemantics = {
 	identityKey: (display) => display,
 };
 
-const DRIVE_LETTER_DISPLAY_RE = /^[A-Za-z]:\//;
+export function toStoredAbsolute(path: string, cwd: string): string {
+	return isAbsoluteAliasPath(path) ? path : toPosix(resolvePath(path, cwd));
+}
 
 /**
  * Chosen per path, not once per process: a drive-letter display names a Windows filesystem even
@@ -341,33 +345,19 @@ function shortestUniqueSuffixes(
 		(isIdTaken?.(aliasId) ?? false);
 	for (const path of paths) {
 		const suffixes = tails.get(path) ?? [];
-		for (const suffix of suffixes) {
-			const aliasId = `p/${suffix}`;
-			// This path's own suffix always contributes 1 to the count.
-			if (!clashes(aliasId, suffix, 1)) {
-				ids.set(path, aliasId);
-				assigned.add(aliasId);
-				break;
-			}
-		}
-		if (!ids.has(path)) {
-			// The longest suffix IS the whole aliasable tail.
-			const tailJoined = suffixes[suffixes.length - 1] ?? "";
+		// An ordinary suffix counts this path once. A counter prefix cannot be part
+		// of this path's maximal aliasable tail, so any such match belongs to another path.
+		let suffix = suffixes.find((candidate) => !clashes(`p/${candidate}`, candidate, 1));
+		if (suffix === undefined) {
+			const tail = suffixes.at(-1) ?? "";
 			let counter = 2;
-			while (true) {
-				const counterSuffix = `${counter}/${tailJoined}`;
-				const aliasId = `p/${counterSuffix}`;
-				// A counter-prefixed suffix is never one of this path's own suffixes (the
-				// aliasable tail is maximal, so the segment before it can't be a bare number
-				// in the tail's alphabet), so any count at all is another path's.
-				if (!clashes(aliasId, counterSuffix, 0)) {
-					ids.set(path, aliasId);
-					assigned.add(aliasId);
-					break;
-				}
-				counter += 1;
-			}
+			do {
+				suffix = `${counter++}/${tail}`;
+			} while (clashes(`p/${suffix}`, suffix, 0));
 		}
+		const aliasId = `p/${suffix}`;
+		ids.set(path, aliasId);
+		assigned.add(aliasId);
 	}
 	return ids;
 }
@@ -568,10 +558,8 @@ function rewriteForms(entry: PathAliasEntry, cwd: string, home: string): string[
 	// display picker chose the absolute spelling because it was shorter than the
 	// cwd-relative one) — that must not skip computing its `~/` form when it happens to
 	// live under home, so absoluteness and tilde-eligibility are checked independently.
-	const isAbsoluteDisplay = /^[A-Za-z]:\//.test(entry.path) || entry.path.startsWith("/");
-	if (!isAbsoluteDisplay) forms.push(`./${entry.path}`);
-	const absolute = isAbsoluteDisplay ? entry.path : toPosix(resolvePath(entry.path, cwd));
-	if (absolute !== entry.path) forms.push(absolute);
+	const absolute = toStoredAbsolute(entry.path, cwd);
+	if (absolute !== entry.path) forms.push(`./${entry.path}`, absolute);
 	if (home && absolute.startsWith(`${home}/`)) forms.push(`~${absolute.slice(home.length)}`);
 	for (const form of [...forms]) {
 		const windows = form.replaceAll("/", "\\");
@@ -731,43 +719,27 @@ export const PATH_PARAMETER_KEYS: ReadonlySet<string> = new Set([
  * prose is not a path the tool will open (measured live: `f = p/name` refused a whole call).
  */
 export function collectUnknownAliasTokensInPathParams(table: PathAliasTable, params: unknown): string[] {
-	if (!params || typeof params !== "object" || Array.isArray(params)) return [];
-	const unknown: string[] = [];
-	const seen = new Set<string>();
-	for (const [key, value] of Object.entries(params)) {
-		if (!PATH_PARAMETER_KEYS.has(key)) {
-			if (value && typeof value === "object" && !Array.isArray(value)) {
-				for (const token of collectUnknownAliasTokensInPathParams(table, value)) {
-					if (!seen.has(token)) {
-						seen.add(token);
-						unknown.push(token);
-					}
-				}
-			}
-			continue;
+	const paths: unknown[] = [];
+	const collect = (value: unknown): void => {
+		if (!isRecordObject(value)) return;
+		for (const [key, entry] of Object.entries(value)) {
+			if (PATH_PARAMETER_KEYS.has(key)) paths.push(entry);
+			else collect(entry);
 		}
-		for (const token of collectUnknownAliasTokens(table, value)) {
-			if (!seen.has(token)) {
-				seen.add(token);
-				unknown.push(token);
-			}
-		}
-	}
-	return unknown;
+	};
+	collect(params);
+	return paths.length ? collectUnknownAliasTokens(table, paths) : [];
 }
 
 export function collectUnknownAliasTokens(table: PathAliasTable, params: unknown): string[] {
 	const known = new Set<string>(table.entries.map((entry) => entry.id));
 	for (const reserved of table.reservedIds ?? []) known.add(reserved);
-	const unknown: string[] = [];
-	const seen = new Set<string>();
+	const unknown = new Set<string>();
 	const walk = (value: unknown): void => {
 		if (typeof value === "string") {
 			for (const match of value.matchAll(STANDALONE_TOKEN_RE)) {
 				const token = match[0];
-				if (known.has(token) || seen.has(token)) continue;
-				seen.add(token);
-				unknown.push(token);
+				if (!known.has(token)) unknown.add(token);
 			}
 			return;
 		}
@@ -780,7 +752,7 @@ export function collectUnknownAliasTokens(table: PathAliasTable, params: unknown
 		}
 	};
 	walk(params);
-	return unknown;
+	return [...unknown];
 }
 
 /** `absolute` selects the executor-facing spelling (legend-root absolute); see {@link expandText}. */

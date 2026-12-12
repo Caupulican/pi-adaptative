@@ -20,14 +20,18 @@
  * keeps its record in memory); one that does not read is set aside under a name of its own, and the owner is told.
  */
 
-import { readFileSync, renameSync } from "node:fs";
 import { interfaceText } from "../language/interface-text.ts";
-import { atomicFileFamily, isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { readSessionLedger, sessionLedgerPath } from "../session-ledger.ts";
+import { setAsideUnreadableSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import {
+	hasOnlyKeys,
+	isNonNegativeFinite,
+	isNonNegativeSafeInteger,
+	isPlainRecord,
+	isPositiveSafeInteger,
+} from "../util/value-guards.ts";
 
 export const WORKER_MAIL_LEDGER_VERSION = 1;
-/** The ledger's suffix beside a session's transcript; no reader of a session directory lists it. */
-export const WORKER_MAIL_LEDGER_SUFFIX = ".worker-mail.json";
 /** Most ended goal mails a session keeps for display and replay detection; the latest sent are kept. */
 export const MAX_ENDED_GOAL_MAILS = 32;
 
@@ -101,40 +105,15 @@ interface WorkerMailState {
 const EMPTY: WorkerMailState = { mails: [], goalSpentUsd: {}, replies: [] };
 const MAX_ID_CHARS = 512;
 
-/** The ledger's path beside a session's transcript (`<stem>.jsonl` gives `<stem>.worker-mail.json`). */
-export function workerMailLedgerPath(sessionFile: string): string {
-	return `${sessionFile.endsWith(".jsonl") ? sessionFile.slice(0, -".jsonl".length) : sessionFile}${WORKER_MAIL_LEDGER_SUFFIX}`;
-}
-
-/**
- * The ledger files beside a session's transcript: the ledger, the unreadable ones set aside under its name and the
- * temporaries of its crashed atomic writes. They hold only the session's own mail, so they go with its transcript.
- */
-export function workerMailLedgerFiles(sessionFile: string): string[] {
-	return atomicFileFamily(workerMailLedgerPath(sessionFile));
-}
-
 function isId(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && value.length <= MAX_ID_CHARS;
-}
-
-function isHop(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
-}
-
-function isUsd(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
-
-function isTime(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function parseEnd(value: unknown): GoalMailEnd | undefined {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, ["how", "replyHop", "meteredUsd"])) return undefined;
 	const { how, replyHop, meteredUsd } = value;
-	if (!(GOAL_MAIL_ENDS as readonly unknown[]).includes(how) || !isUsd(meteredUsd)) return undefined;
-	if (replyHop !== undefined && !isHop(replyHop)) return undefined;
+	if (!(GOAL_MAIL_ENDS as readonly unknown[]).includes(how) || !isNonNegativeFinite(meteredUsd)) return undefined;
+	if (replyHop !== undefined && !isPositiveSafeInteger(replyHop)) return undefined;
 	return { how: how as GoalMailEndHow, meteredUsd, ...(replyHop !== undefined ? { replyHop } : {}) };
 }
 
@@ -142,9 +121,16 @@ function parseMail(value: unknown): GoalMail | undefined {
 	const keys = ["mailId", "objectiveId", "agentId", "worker", "hop", "sentAt", "awaitedAt", "end"];
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, keys)) return undefined;
 	const { mailId, objectiveId, agentId, worker, hop, sentAt, awaitedAt } = value;
-	if (!isId(mailId) || !isId(objectiveId) || !isId(agentId) || !isId(worker) || !isHop(hop) || !isTime(sentAt))
+	if (
+		!isId(mailId) ||
+		!isId(objectiveId) ||
+		!isId(agentId) ||
+		!isId(worker) ||
+		!isPositiveSafeInteger(hop) ||
+		!isNonNegativeSafeInteger(sentAt)
+	)
 		return undefined;
-	if (awaitedAt !== undefined && !isTime(awaitedAt)) return undefined;
+	if (awaitedAt !== undefined && !isNonNegativeSafeInteger(awaitedAt)) return undefined;
 	const end = value.end === undefined ? undefined : parseEnd(value.end);
 	if (value.end !== undefined && !end) return undefined;
 	return {
@@ -162,7 +148,7 @@ function parseMail(value: unknown): GoalMail | undefined {
 function parseReply(value: unknown): ReplyTurn | undefined {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, ["messageId", "worker", "hop", "attemptId"])) return undefined;
 	const { messageId, worker, hop, attemptId } = value;
-	if (!isId(messageId) || !isId(worker) || !isHop(hop)) return undefined;
+	if (!isId(messageId) || !isId(worker) || !isPositiveSafeInteger(hop)) return undefined;
 	if (attemptId !== undefined && !isId(attemptId)) return undefined;
 	return { messageId, worker, hop, ...(attemptId !== undefined ? { attemptId } : {}) };
 }
@@ -171,14 +157,14 @@ function parseReply(value: unknown): ReplyTurn | undefined {
 function parseState(value: unknown, sessionId: string): WorkerMailState | undefined {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, ["version", "sessionId", "mails", "goalSpentUsd", "replies"]))
 		return undefined;
-	if (value.version !== WORKER_MAIL_LEDGER_VERSION || value.sessionId !== sessionId) return undefined;
+	if (value.sessionId !== sessionId) return undefined;
 	const { mails, goalSpentUsd, replies } = value;
 	if (!Array.isArray(mails) || !Array.isArray(replies) || !isPlainRecord(goalSpentUsd)) return undefined;
 	const parsedMails = mails.map(parseMail);
 	const parsedReplies = replies.map(parseReply);
 	const spent = Object.entries(goalSpentUsd);
 	if (parsedMails.some((mail) => !mail) || parsedReplies.some((reply) => !reply)) return undefined;
-	if (spent.some(([objectiveId, usd]) => !isId(objectiveId) || !isUsd(usd))) return undefined;
+	if (spent.some(([objectiveId, usd]) => !isId(objectiveId) || !isNonNegativeFinite(usd))) return undefined;
 	return {
 		mails: parsedMails as GoalMail[],
 		goalSpentUsd: Object.fromEntries(spent) as Record<string, number>,
@@ -193,19 +179,7 @@ function parseState(value: unknown, sessionId: string): WorkerMailState | undefi
  * otherwise throws.
  */
 export function readGoalMailSpentUsd(sessionFile: string, sessionId: string, objectiveId: string): number {
-	let text: string;
-	try {
-		text = readFileSync(workerMailLedgerPath(sessionFile), "utf8");
-	} catch (error) {
-		if (isMissingFileError(error)) return 0;
-		throw error;
-	}
-	let value: unknown;
-	try {
-		value = JSON.parse(text);
-	} catch {
-		return 0;
-	}
+	const value = readSessionLedger(sessionLedgerPath(sessionFile, "mail"), WORKER_MAIL_LEDGER_VERSION);
 	return parseState(value, sessionId)?.goalSpentUsd[objectiveId] ?? 0;
 }
 
@@ -383,39 +357,31 @@ export class WorkerMailLedger implements WorkerMailPort {
 
 	private load(sessionId: string): { readonly sessionId: string; writable: boolean; state: WorkerMailState } {
 		const sessionFile = this.deps.sessionFile();
-		const path = sessionFile === undefined ? undefined : workerMailLedgerPath(sessionFile);
-		let text: string | undefined;
-		try {
-			text = path === undefined ? undefined : readFileSync(path, "utf8");
-		} catch (error) {
-			// A file that is there but does not read (its permissions, a directory at its path) is left as it is and never
-			// overwritten, as one that cannot be set aside: this build's record is kept in memory, told once, and no worker
-			// turn that admits a message fails on it.
-			if (path !== undefined && !isMissingFileError(error)) {
-				this.deps.warn(interfaceText().botTeam.workerMailLedgerUnreadable(path, undefined, String(error)));
-				return { sessionId, writable: false, state: EMPTY };
-			}
-		}
-		if (path === undefined || text === undefined) return { sessionId, writable: true, state: EMPTY };
+		if (sessionFile === undefined) return { sessionId, writable: true, state: EMPTY };
+		const path = sessionLedgerPath(sessionFile, "mail");
+		// Failed reads and failed quarantine both leave the original file untouched.
+		const unreadable = (error: unknown) => {
+			this.deps.warn(interfaceText().botTeam.workerMailLedgerUnreadable(path, undefined, String(error)));
+			return { sessionId, writable: false, state: EMPTY };
+		};
 		let value: unknown;
 		try {
-			value = JSON.parse(text);
-		} catch {
-			value = undefined;
+			value = readSessionLedger(path, WORKER_MAIL_LEDGER_VERSION);
+		} catch (error) {
+			return unreadable(error);
 		}
-		if (isPlainRecord(value) && typeof value.version === "number" && value.version > WORKER_MAIL_LEDGER_VERSION) {
+		if (value === undefined) return { sessionId, writable: true, state: EMPTY };
+		if (value === "newer") {
 			this.deps.warn(interfaceText().botTeam.workerMailLedgerNewer(path));
 			return { sessionId, writable: false, state: EMPTY };
 		}
 		const state = parseState(value, sessionId);
 		if (state) return { sessionId, writable: true, state };
-		const aside = `${path}.unreadable-${this.deps.now()}`;
+		let aside: string;
 		try {
-			renameSync(path, aside);
+			aside = setAsideUnreadableSync(path, this.deps.now());
 		} catch (error) {
-			// The unreadable file stays where it is, never overwritten; this build's record is kept in memory.
-			this.deps.warn(interfaceText().botTeam.workerMailLedgerUnreadable(path, undefined, String(error)));
-			return { sessionId, writable: false, state: EMPTY };
+			return unreadable(error);
 		}
 		this.deps.warn(interfaceText().botTeam.workerMailLedgerUnreadable(path, aside));
 		return { sessionId, writable: true, state: EMPTY };
@@ -439,7 +405,7 @@ export class WorkerMailLedger implements WorkerMailPort {
 		const sessionFile = loaded?.writable ? this.deps.sessionFile() : undefined;
 		if (sessionFile !== undefined)
 			writeFileAtomicSync(
-				workerMailLedgerPath(sessionFile),
+				sessionLedgerPath(sessionFile, "mail"),
 				`${JSON.stringify({ version: WORKER_MAIL_LEDGER_VERSION, sessionId: this.deps.sessionId(), ...state })}\n`,
 			);
 		if (loaded) loaded.state = state;

@@ -1,6 +1,6 @@
 # Harness interaction register and investigation ledger
 
-[Current scorecard](#working-tree-rating) · [Product rating](#product-rating-2026-11-20)
+[Current scorecard](#working-tree-rating) · [Product rating](#product-rating-2026-11-20) · [Verification across checkpoints and goal completion](#verification-across-checkpoints-and-goal-completion)
 
 ## Scope and evidence: 2026-11-11
 
@@ -2374,3 +2374,118 @@ session content inspected) recorded eight open system-interaction issues (tracke
    (`58/95` rules, `"contracts": []` in [contracts.json](../contracts.json)), `16/19` outward call
    sites are outbox exceptions, and `78` modules exceed the 1,200-line ceiling in
    [file-size-ratchet.json](../scripts/file-size-ratchet.json).
+
+## Verification across checkpoints and goal completion
+
+December 11, 2026. **Guarded, unproven at runtime.** Source review and static checks cover this change.
+The scenarios below are regression guards awaiting execution.
+
+For the same ordered starts and outcomes, goal admission and the operator's view must agree after
+a checkpoint, reopening the session, or receiving a duplicate result through another channel.
+YOLO leaves this evidence requirement intact.
+
+| Actions sharing state | Owner and rule | Failure witness | Negative control |
+| --- | --- | --- | --- |
+| Start a check, then receive two results out of order | `VerificationObligationTracker` compares known start order across both delivery paths | A delayed failure could reopen a newer pass after compaction discarded the start | A delayed pass must also leave a newer failure in place. A fresh pass can clear it. |
+| Save the full snapshot, then retain part of its input | `sessionContextItems` identifies the rows already covered. `cloneSessionContext` preserves their source identity. The tracker skips them only with a valid snapshot. | Replaying the seventeenth failure or an oversized terminal handoff advances the overflow generation twice and invalidates an owner's acknowledgment | A post-checkpoint failure is applied. An unusable snapshot leaves retained receipts eligible for replay. |
+| Prepare completion, then add a finding or fail a command | `decideGoalCompletion` reads each source again and identifies the corresponding operator command | With one ID in both systems, merging the lists sent the owner to the wrong command | Waiving the finding leaves the command failure active. Completion's own review remains with its transaction. |
+| Disable System One, then manage retained findings | `SessionSemanticPlaneController` uses the same retained coordinator for list and waiver | An item could remain listed while the waiver path had lost its controller | A waiver requires a reason and creates no passing receipt or evaluation. Disabled evaluation stays off. |
+
+The earlier checks could inspect a snapshot without rebuilding its visible tail, or inspect a
+goal refusal without checking which command could resolve it. The guards now cross those boundaries.
+[Verification schedules](../packages/coding-agent/test/verification-obligations.test.ts) cover 3 event
+orders × 4 outcome pairs × 4 checkpoint positions × 2 retention choices × 2 delivery paths. Each of the
+192 cases also repeats the older result through the other path. [Journey 2](../packages/coding-agent/test/fixtures/harness/journeys/journey-2-orchestration.ts)
+adds file-backed reopening and checks the refusal's command and IDs.
+[Goal admission](../packages/coding-agent/test/goal-verification-composition.test.ts) and
+[retained findings](../packages/coding-agent/test/retained-verification-findings.test.ts) cover the separate authorities.
+
+Ordering evidence is bounded to 16 starts and 16 recent resolutions. An older failure can reopen
+a check after eviction. A missing or malformed order cannot authorize a background pass. The waiver
+scenario covers disabling an existing controller during a session, outside the cold-start case.
+
+## Session handoffs and delivery
+
+December 11, 2026. The [objective execution ownership map](objective-execution-current-ownership.md)
+defines the authority boundaries. These pairs exercise changes between admission and use.
+
+| Shared state and competing actions | Owner, precedence and change signal | Witness and control |
+| --- | --- | --- |
+| Check finishes while the foreground model requests completion | The background controller retains the receipt until delivery. Goal admission consults pending failures as well as transcript evidence. | A known failure must hold completion before the next provider turn. A waiter reading the result does not count as publication. A newer pass can supersede it. |
+| An editor awaits paste while a draft, session or question changes | The editor host invalidates its pending input on replacement or disposal. After an await the clipboard adapter checks that host before mutating the editor, queue or store. | A delayed paste must leave the successor untouched. A current paste still inserts once. |
+| A local-only policy overrides an earlier branch or tag push | The charter compiler and local delivery policy remove push intent. The Git adapter proves a local receipt without consulting a remote. | A local commit with no upstream needs only local evidence. Explicitly authorized push still requires remote proof. |
+| A commit fails, or HEAD changes before a push | The delivery coordinator requires the proven commit or reviewed clean revision. The adapter checks the live checkout and sends the exact object. | No push of the preceding or replacement HEAD. A matching remote receipt proves only its named revision. |
+| A candidate changes during delivery | Only a typed refusal before the first write permits a new candidate. Post-write proof cannot authorize a retry. | A hook or concurrent writer can change the tree after commit. Keep the branch intact, report the mismatch and stop dependent actions. A dirty checkout detected before push can be reconsidered. |
+
+The earlier checks treated completion of a background process as delivery of its receipt,
+reused an editor as the identity of a draft, and classified retries by error text. The
+[goal](../packages/coding-agent/test/goal-verification-composition.test.ts),
+[paste](../packages/coding-agent/test/clipboard-paste-lifetime.test.ts) and
+[delivery](../packages/coding-agent/test/delivery-composition.test.ts) contracts exercise those boundaries.
+The delivery fixture uses a temporary repository without an upstream for the commit path.
+Remote outcomes use controlled adapters. **Guarded, unproven at runtime.** The contracts are
+registered with the normal journey runner. No live service or crash-recovery claims follow from registration.
+
+### Evidence for combined behavior
+
+A successful task and the evidence for its result answer different questions. The director
+owns the observable result across a handoff. A worker reports the scope of its check. A
+reviewer identifies the order that breaks the shared decision and a contrasting case, or
+states what it could not observe. The same sealed rule reaches custom prompts and compaction.
+
+| Interacting actions | Owner and invariant | Failure and control |
+| --- | --- | --- |
+| Override a prompt, then measure and send it | The kernel restores the canonical seal. Prompt admission counts it once. | A stale or duplicate block cannot displace the rule. A body at the limit fits with one seal and one more character is refused. |
+| Order a review after a write, then expand its subjects | Plan admission follows review membership through joins. Dispatch follows the outcomes those joins actually counted. | Waiting on a writer gives no evidence. Naming its merge includes its contribution. A reducer is itself the subject. |
+| Review lanes, land changes and review the merge | The plan keeps the anchor for attribution and chooses the checkout containing the reviewed result. | The first lane can lack a later change. A direct lane review still inspects that lane. |
+| Combine successful outcomes, then publish the proof sheet | Aggregation preserves individual coverage. A multi-writer merge or collection carries a gap. | Matching labels cannot certify the combination. A selected winner keeps its own assurance. An accepted independent review needs the complete set. |
+| Cite a check and ask the completion judge to assess a regression | The completion account includes only current authoritative observations linked to that check, in receipt order. | A stale or unrelated trace cannot supply the missing sequence. A changed observation changes the claim fingerprint. |
+
+Earlier checks could miss these failures because they evaluated the worker, checkout, prompt
+body or command status in isolation. The focused contracts and plan journeys cover the
+handoffs. **Guarded, unproven at runtime.** A model can omit a regression, and the optional
+completion judge cannot assess one when disabled. No new authority or test grant follows
+from this rule.
+
+### Finding workflows repeated across layers
+
+Run `npm run check:clones` for offline coverage. To retain both JSON reports at a specific
+location use `npm run check:clones -- --report-dir <directory>`. The ordinary static gate
+uses this same entry point. The text pass keeps its five-line, 50-token zero threshold.
+The implementation pass parses every owned JS and TS file under the three package source
+roots and `scripts/`, including short files. It records the other formats in `textualOnly`.
+The gate refuses unreadable or unparseable enrolled sources.
+
+Start with the cross-file groups in `implementation-clones.json`. An implementation match
+uses normalized executable syntax from 24 nodes, or a shorter chain with at least three
+calls in the same order. A workflow match uses ordered triples of distinct calls after
+filtering out one-off and ubiquitous calls. Consecutive matches across the same sites share
+one entry. Source order can include mutually exclusive branches. A tool factory that builds
+a set and a switch that builds just one tool can share the same names. Inspect both before
+calling them duplicate execution. Indirect dispatch and workflows spread across multiple
+functions can also escape this comparison.
+
+| Interaction | Decision after source review |
+| --- | --- |
+| A lane passes review and is later landed or settled | Both consumers use the same acceptance decision in `plan/joins.ts`. Missing or held inputs cannot supply proof. |
+| A worker submits a claim containing evidence | Both readers use `autonomy/report-reader.ts` for bounded data fields. Domain limits and error labels stay with the caller. |
+| Different roles decode model answers | The strict reader in `system-one/answer-acceptance.ts` requires an explicit probability. Mechanical decisions admit other representations and keep their own decoder. |
+| A session changes models or reuses a cached prefix | The live capability mapping and cache identity comparison each have a single owner. Snapshot identity stays independent of the current settings. |
+| An atomic write or a Windows file operation waits before retrying | The kernel timer owns the synchronous wait. Each caller still owns its own retry schedule. |
+
+The static output is a review queue. The separate `npm run scan:semantic-duplicates`
+command uses a paid network service and requires authorization. It compares all pairs
+within a family alongside ranked neighbors. It refuses more than 100,000 supplemental
+pair entries before requesting judgments. Oversized evidence stays unjudged and visible.
+Only a decisive finding of different responsibilities for every proposed pair clears that
+scan. Neither scan proves the absence of duplication outside its candidate set.
+
+## Direct turns and objective review
+
+| Handoff | Failure sequence | Control and regression coverage |
+| --- | --- | --- |
+| Owner input to foreground execution | A session write commits before an observer fails. Restoring the draft could send it twice. | The input ledger uses the append receipt. A known pre-commit failure restores the draft. An uncertain write remains held. [Send Now](../packages/coding-agent/test/queued-message-send-now.test.ts) |
+| Objective route to root turn and back | The root reviews a result. Evidence can change before the objective loop receives it, even if the most recent tool call is unchanged. | The goal lease carries the route. System One may consume one decisive continuation for the same route and evidence after refreshing canonical state and checking the branch. [Postflight](../packages/coding-agent/test/retained-verification-findings.test.ts) |
+| Worker wait to route choice | A worker settles between a local routing decision and dispatch. | Reconciliation checks the wait again and requests judgment if the new facts leave the route open. [Route priority](../packages/coding-agent/test/objective-work-class.test.ts) |
+| Memory retrieval to prompt admission | Content changes during retrieval or before the prompt is built. Reading the revision only at composition would admit stale results. | The report carries its original generation, revision and policy through admission. [Retrieval](../packages/coding-agent/test/memory-retrieval-turn.test.ts) |
+| Context preview to provider request | A disabled policy leaves an old preview active or an audit measures different text than the provider receives. | Accepting the raw view supersedes the old preview. Audit sizing includes separators and Unicode bytes. [Preview](../packages/coding-agent/test/foreground-history-work.test.ts) · [Audit](../packages/coding-agent/test/context-audit-history.test.ts) |

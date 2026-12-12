@@ -2620,3 +2620,11 @@ it("explains write create-only collision clearly while preserving PI_FILE_MUTATI
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+it("uses the same numeric parsers for globals and Number through both destructuring paths", async () => {
+	await expect(
+		runConfinedScript(
+			'const {parseInt: integer} = Number; let fraction; ({parseFloat: fraction} = Number); return [integer === parseInt, fraction === parseFloat, integer("11", 2), fraction("2.5")];',
+		),
+	).resolves.toMatchObject({ value: [true, true, 3, 2.5] });
+});

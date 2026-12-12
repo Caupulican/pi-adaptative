@@ -4,12 +4,7 @@ import type { SqliteDatabase } from "../context/sqlite-database.ts";
 import { isoDate } from "../orchestration/codec-primitives.ts";
 import { type ObjectiveRouteOrigin, objectiveRouteOriginFields } from "../orchestration/dispatch-request-fields.ts";
 import type { OrchestrationEventStore } from "../orchestration/event-store.ts";
-import {
-	archiveIsCommitted,
-	type RetentionArchiveFile,
-	readRetentionArchives,
-	retentionArchiveDir,
-} from "../orchestration/retention-archive.ts";
+import { type RetentionArchiveFile, sessionRetentionArchives } from "../orchestration/retention-archive.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import type { DecisionLedgerStore } from "./decision-ledger-store.ts";
@@ -110,9 +105,7 @@ export function reconcileArchivedWorkerRouteStarts(
 	getLedger: () => DecisionLedgerStore | undefined,
 ): void {
 	if (!committedIds?.length) return;
-	const committed = new Set(committedIds);
-	for (const archive of readRetentionArchives(retentionArchiveDir(eventStoreRoot)).archives) {
-		if (archive.sessionId !== sessionId || !archiveIsCommitted(archive, committed)) continue;
+	for (const archive of sessionRetentionArchives(eventStoreRoot, sessionId, committedIds)) {
 		const starts = archivedRouteStarts(archive);
 		if (!starts.length) continue;
 		const ledger = getLedger();

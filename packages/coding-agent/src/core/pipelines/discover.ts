@@ -1,8 +1,9 @@
 import { lstatSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { canonicalPathScopeIdentity, isPathWithinScope, safeRealpathSync } from "../autonomy/path-scope.ts";
 import { isRealDirectory as isDir } from "../context/context-store-retention.ts";
-import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
+import { ignoreMissing } from "../util/atomic-file.ts";
+import { readBoundedDirectoryNamesSync, readBoundedFileSync } from "../util/bounded-file.ts";
 import { parseStageContract, parseWorkspaceFrontmatter } from "./parse-contract.ts";
 import {
 	MAX_PIPELINE_NAME_LENGTH,
@@ -14,8 +15,7 @@ import {
 } from "./types.ts";
 
 const ENTRY_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
-const ROUTING_FILE = "CONTEXT.md";
-const CONTRACT_FILE = "CONTEXT.md";
+const CONTEXT_FILE = "CONTEXT.md";
 const FACTORY_DIRS = ["_shared", "references"] as const;
 const MAX_PIPELINE_DEFINITION_FILE_BYTES = 64 * 1024;
 const MAX_PIPELINE_DIRECTORY_ENTRIES = 1_024;
@@ -41,8 +41,8 @@ export function assertProjectPipelineDirectory(cwd: string, name: "pipelines" | 
 		try {
 			stats = lstatSync(path);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-			throw error;
+			ignoreMissing(error);
+			continue;
 		}
 		if (!stats.isDirectory() || stats.isSymbolicLink()) {
 			throw new Error(`${label} is not a real directory: ${path}`);
@@ -59,14 +59,12 @@ export interface DiscoverPipelineOptions {
 	cwd: string;
 }
 
-function readText(path: string, rootDir: string): string | undefined {
+function readDefinitionFile(path: string, rootDir: string): Buffer | undefined {
 	try {
-		const stats = lstatSync(path);
-		if (!stats.isFile() || stats.isSymbolicLink() || stats.size > MAX_PIPELINE_DEFINITION_FILE_BYTES) {
-			return undefined;
-		}
-		if (!isPathWithinScope(safeRealpathSync(path), safeRealpathSync(rootDir))) return undefined;
-		return readBoundedTextFileSync(path, MAX_PIPELINE_DEFINITION_FILE_BYTES, "Pipeline definition file");
+		// Resolve the parent only. The bounded reader rejects linked leaves before opening them.
+		const candidate = join(safeRealpathSync(dirname(path)), basename(path));
+		if (!isPathWithinScope(candidate, safeRealpathSync(rootDir))) return undefined;
+		return readBoundedFileSync(path, MAX_PIPELINE_DEFINITION_FILE_BYTES, "Pipeline definition file");
 	} catch {
 		return undefined;
 	}
@@ -86,7 +84,7 @@ function listDirs(path: string): string[] {
 function pickEntryFile(rootDir: string): string | undefined {
 	for (const name of ENTRY_FILES) {
 		const path = join(rootDir, name);
-		if (readText(path, rootDir) !== undefined) return path;
+		if (readDefinitionFile(path, rootDir) !== undefined) return path;
 	}
 	return undefined;
 }
@@ -99,36 +97,29 @@ function pickFactoryDir(rootDir: string): string {
 	return join(rootDir, "_shared");
 }
 
-function parseStageFolder(name: string): { ordinal: number; slug: string } | undefined {
-	const match = name.match(PIPELINE_STAGE_FOLDER_RE);
-	if (!match) return undefined;
-	return { ordinal: Number(match[1]), slug: match[2] };
-}
-
 function loadStage(rootDir: string, stagesDir: string, folderName: string): PipelineStage | undefined {
-	const parsed = parseStageFolder(folderName);
-	if (!parsed) return undefined;
-	const contractPath = join(stagesDir, folderName, CONTRACT_FILE);
-	const content = readText(contractPath, rootDir);
+	const match = folderName.match(PIPELINE_STAGE_FOLDER_RE);
+	if (!match) return undefined;
+	const contractPath = join(stagesDir, folderName, CONTEXT_FILE);
+	const content = readDefinitionFile(contractPath, rootDir);
 	if (content === undefined) return undefined;
-	const contract = parseStageContract(content);
 	return {
-		id: `${String(parsed.ordinal).padStart(2, "0")}_${parsed.slug}`,
-		ordinal: parsed.ordinal,
-		slug: parsed.slug,
+		id: folderName,
+		ordinal: Number(match[1]),
+		slug: match[2],
 		folderName,
 		contractPath,
 		outputDir: join(stagesDir, folderName, "output"),
-		contract,
+		contract: parseStageContract(content.toString("utf8")),
 	};
 }
 
 function collectStages(rootDir: string): { stagesDir: string; stages: PipelineStage[] } {
 	const nested = join(rootDir, "stages");
-	const stagesDir =
-		isDir(nested) && listDirs(nested).some((name) => PIPELINE_STAGE_FOLDER_RE.test(name)) ? nested : rootDir;
+	const nestedNames = listDirs(nested);
+	const stagesDir = nestedNames.some((name) => PIPELINE_STAGE_FOLDER_RE.test(name)) ? nested : rootDir;
 	const stages: PipelineStage[] = [];
-	for (const name of listDirs(stagesDir)) {
+	for (const name of stagesDir === nested ? nestedNames : listDirs(rootDir)) {
 		const stage = loadStage(rootDir, stagesDir, name);
 		if (stage) stages.push(stage);
 		if (stages.length >= MAX_PIPELINE_STAGES) break;
@@ -142,11 +133,10 @@ export function loadPipelineDefinition(rootDir: string): PipelineDefinition | un
 		if (!isDir(rootDir)) return undefined;
 		const { stagesDir, stages } = collectStages(rootDir);
 		if (stages.length === 0) return undefined;
-		const routingPath = join(rootDir, ROUTING_FILE);
-		const routing = readText(routingPath, rootDir);
+		const routingPath = join(rootDir, CONTEXT_FILE);
+		const routing = readDefinitionFile(routingPath, rootDir)?.toString("utf8");
 		const parsed = routing !== undefined ? parseWorkspaceFrontmatter(routing) : undefined;
-		const folderName = basename(rootDir).slice(0, MAX_PIPELINE_NAME_LENGTH);
-		const name = (parsed?.name || folderName).slice(0, MAX_PIPELINE_NAME_LENGTH);
+		const name = parsed?.name || basename(rootDir).slice(0, MAX_PIPELINE_NAME_LENGTH);
 		const entryFile = pickEntryFile(rootDir) ?? routingPath;
 		return {
 			name,

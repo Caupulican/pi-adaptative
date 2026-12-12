@@ -4,11 +4,13 @@
  * Conforms to ROUTING_PROGRAM.md, COMPLETION_COORDINATOR.md, HUMAN_EDGE.md, and FINAL_PATCH_SPEC v2.1.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type {
 	AdaptiveCapabilityController,
 	AdaptiveResolutionController,
 	MaterializedSpecialist,
+	SpecialistNeed,
 	SpecialistSynthesisController,
 } from "../adaptive/index.ts";
 import type { AuthorityEnvelope, ProposedAction } from "../autonomy/authority-envelope.ts";
@@ -29,7 +31,12 @@ import { describeRequirementCheckRefusal, type RequirementCheckProof } from "../
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
 import { objectiveNeedsCorrectedOutcome } from "../orchestration/objective-criteria.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { blocksRuleTransition } from "../project-rules/types.ts";
+import {
+	blocksRuleTransition,
+	type CompletionRuleInput,
+	type RuleTransitionResult,
+	type TaskPostflightRuleInput,
+} from "../project-rules/types.ts";
 import {
 	SteeringJudgmentUnavailableError,
 	SteeringSemanticFailedError,
@@ -58,17 +65,16 @@ import {
 	buildDeliveryBundle,
 	type DeliveryArtifact,
 	type DeliveryBundle,
+	type DeliverySideEffects,
 	type DeliveryTerminalStatus,
 	sideEffectSucceeded,
 } from "./delivery-bundle.ts";
 import {
-	type DeliveryGitExecutor,
 	type DeliveryReleaseExecutor,
 	deliveryCandidateIdentityLost,
-	deliveryReceiptFailed,
 	executeDelivery,
 } from "./delivery-coordinator.ts";
-import { type ApprovedCandidateTree, candidateTreeDigest } from "./delivery-proof.ts";
+import type { ApprovedCandidateTree, DeliveryGitExecutor } from "./delivery-proof.ts";
 import { finalizeDelivery } from "./finalization-coordinator.ts";
 import { evaluateRouteHistory, LocalRouteHistory } from "./ledger-route-checkpoints.ts";
 import { applyLocalCommitCharter } from "./local-commit-delivery.ts";
@@ -95,7 +101,9 @@ import {
 } from "./objective-route-execution.ts";
 import {
 	composeObjectiveRoute,
-	INDEPENDENT_VERIFICATION_REASON_CODE,
+	isSupervisionRouteAction,
+	matchesSupervisionRoute,
+	objectiveRoutePriority,
 	SAME_LANE_VERIFICATION_RECOVERY_REASON_CODE,
 } from "./objective-route-policy.ts";
 import {
@@ -126,12 +134,27 @@ type RouteAcknowledgment =
 	| { readonly kind: "supervision"; readonly signalId: string }
 	| { readonly kind: "system_one"; readonly directive: SystemOneControlDirective };
 
+function unsuccessfulDeliveryStatus(
+	status: ObjectiveTerminalResult["status"],
+): Exclude<DeliveryTerminalStatus, "complete"> {
+	switch (status) {
+		case "blocked":
+			return "blocked_external";
+		case "cancelled":
+		case "budget_exhausted":
+		case "semantic_gate_unavailable":
+			return status;
+		default:
+			return "unrecoverable";
+	}
+}
+
 type ObjectiveWorkerDispatch = (
 	route: ObjectiveRoute,
 	signal?: AbortSignal,
 	binding?: ExpertBinding,
 	onStarted?: () => void,
-) => Promise<WorkerRouteAdmission> | Promise<void>;
+) => Promise<WorkerRouteAdmission>;
 
 export interface ObjectiveExecutionControllerDeps {
 	executionSignal?(objectiveId: string, activeOnly?: boolean): AbortSignal | undefined;
@@ -163,10 +186,10 @@ export interface ObjectiveExecutionControllerDeps {
 		evaluateObjectiveRoute?(objectiveId: string, options?: { signal?: AbortSignal }): Promise<SemanticRouteJudgments>;
 		executeCompletionTransaction?(
 			isBugFix: boolean,
-			options?: { signal?: AbortSignal; persistTerminal?: boolean },
+			options?: { signal?: AbortSignal },
 		): Promise<FinalCompletionVerdict>;
 		commitTerminalCompletion?(input: TerminalCompletionProof, options?: TerminalCompletionOptions): Promise<void>;
-		validateObjectivePostflight?(objectiveId: string): Promise<void>;
+		validateObjectivePostflight?(objectiveId: string, route: ObjectiveRoute): Promise<void>;
 		recordHostEvidence?(evidence: unknown): Promise<void>;
 		syncOwnerCorrection?(entryId: string): void;
 		peekControlDirective?(): SystemOneControlDirective | undefined;
@@ -217,17 +240,12 @@ export interface ObjectiveExecutionControllerDeps {
 		dispatch: ObjectiveWorkerDispatch;
 		continueWorker: ObjectiveWorkerDispatch;
 		dispatchEscalated: ObjectiveWorkerDispatch;
-		readonly ownsSpecialistAttempts?: boolean;
+
 		dispatchSpecialist?(input: {
 			objectiveId: string;
 			route: ObjectiveRoute;
 			onStarted?: () => void;
 			specialist: MaterializedSpecialist;
-			taskId: string;
-			attemptId?: string;
-			leaseId?: string;
-			fencingToken?: number;
-			expiresAt?: string;
 			signal?: AbortSignal;
 		}): Promise<WorkerResultContract | WorkerRouteAdmission>;
 	};
@@ -296,32 +314,8 @@ export interface ObjectiveExecutionControllerDeps {
 	 * transition it was found at: postflight does not advance, completion does not finalize.
 	 */
 	projectRules?: {
-		validateTaskPostflight(input: {
-			objectiveId: string;
-			taskId: string;
-			changedFiles: readonly string[];
-			boundedDiffEvidence?: Record<string, unknown>;
-			signal?: AbortSignal;
-		}): Promise<{
-			passed: boolean;
-			advisory?: boolean;
-			verificationRequired?: boolean;
-			violations: readonly { consequence: string; explanation: string }[];
-		}>;
-		validateCompletion(
-			input: {
-				objectiveId: string;
-				changedFiles: readonly string[];
-				boundedDiffEvidence?: Record<string, unknown>;
-				signal?: AbortSignal;
-			},
-			options?: { record?: boolean },
-		): Promise<{
-			passed: boolean;
-			advisory?: boolean;
-			verificationRequired?: boolean;
-			violations: readonly { consequence: string; explanation: string }[];
-		}>;
+		validateTaskPostflight(input: TaskPostflightRuleInput): Promise<RuleTransitionResult>;
+		validateCompletion(input: CompletionRuleInput, options?: { record?: boolean }): Promise<RuleTransitionResult>;
 	};
 }
 
@@ -351,6 +345,13 @@ export class ObjectiveExecutionController {
 	private assertExecutionCurrent(objectiveId: string, signal?: AbortSignal): void {
 		signal?.throwIfAborted();
 		this.deps.runtime.assertExecutionCurrent?.(objectiveId);
+	}
+
+	private isCancelled(objectiveId: string, runtime: TaskRuntimeProjection): boolean {
+		return (
+			this.deps.runtime.isCancelled?.(objectiveId) ||
+			runtime.objectives[objectiveId]?.objective.status === "cancelled"
+		);
 	}
 
 	private nextCycleId(): string {
@@ -393,39 +394,35 @@ export class ObjectiveExecutionController {
 	private verificationRecoveryFingerprint(objectiveId: string, runtime: TaskRuntimeProjection): string {
 		const state = this.deps.systemOne?.snapshot?.();
 		const objective = runtime.objectives[objectiveId];
-		return createHash("sha256")
-			.update(
-				JSON.stringify({
-					objective: objective?.objective.description,
-					ownerCorrection: objective?.goalSource?.lastCorrection?.ownerEntryId,
-					evidence: objective?.evidence,
-					findings: this.deps.systemOne?.peekControlDirective?.()?.reasonCodes,
-					// Canonical hydration stamps observations with the projection revision and open
-					// obligations with "now". Neither is an executed diagnostic/check receipt.
-					observations: state?.observations.map((observation) => ({
-						...observation,
-						source: {
-							kind: observation.source.kind,
-							locator: observation.source.locator,
-							content_hash: observation.source.content_hash,
-							line_start: observation.source.line_start,
-							line_end: observation.source.line_end,
-							trust: observation.source.trust,
-						},
-					})),
-					verification: state?.verification.map((verification) => ({
-						id: verification.id,
-						kind: verification.kind,
-						status: verification.status,
-						command: verification.command,
-						artifact_ref: verification.artifact_ref,
-						covers_acceptance_ids: verification.covers_acceptance_ids,
-						observation_ids: verification.observation_ids,
-					})),
-					changes: state?.changes,
-				}),
-			)
-			.digest("hex");
+		return sha256Json({
+			objective: objective?.objective.description,
+			ownerCorrection: objective?.goalSource?.lastCorrection?.ownerEntryId,
+			evidence: objective?.evidence,
+			findings: this.deps.systemOne?.peekControlDirective?.()?.reasonCodes,
+			// Canonical hydration stamps observations with the projection revision and open
+			// obligations with "now". Neither is an executed diagnostic/check receipt.
+			observations: state?.observations.map((observation) => ({
+				...observation,
+				source: {
+					kind: observation.source.kind,
+					locator: observation.source.locator,
+					content_hash: observation.source.content_hash,
+					line_start: observation.source.line_start,
+					line_end: observation.source.line_end,
+					trust: observation.source.trust,
+				},
+			})),
+			verification: state?.verification.map((verification) => ({
+				id: verification.id,
+				kind: verification.kind,
+				status: verification.status,
+				command: verification.command,
+				artifact_ref: verification.artifact_ref,
+				covers_acceptance_ids: verification.covers_acceptance_ids,
+				observation_ids: verification.observation_ids,
+			})),
+			changes: state?.changes,
+		});
 	}
 
 	/**
@@ -467,7 +464,12 @@ export class ObjectiveExecutionController {
 			>
 		>,
 	): void {
-		Object.assign(this.deps, executors);
+		// Keep live session getters live across settings changes.
+		for (const key of Object.keys(executors)) {
+			const source = Object.getOwnPropertyDescriptor(executors, key)!;
+			const property = source.get ? { get: source.get.bind(executors) } : { value: source.value, writable: true };
+			Object.defineProperty(this.deps, key, { ...property, enumerable: true, configurable: true });
+		}
 	}
 
 	/** Late-bound: the session that owns the operator projection binds it after the stack is built. */
@@ -509,8 +511,7 @@ export class ObjectiveExecutionController {
 	}): Promise<{ action: string; executed: boolean; result?: unknown }> {
 		const { objectiveId, action = "escalate_capability", input } = options;
 		const signal = objectiveExecutionSignal(this.deps, objectiveId, options.signal, true);
-		signal?.throwIfAborted();
-		this.assertExecutionCurrent(objectiveId);
+		this.assertExecutionCurrent(objectiveId, signal);
 
 		if (action === "escalate_capability") {
 			const route: ObjectiveRoute = {
@@ -526,22 +527,15 @@ export class ObjectiveExecutionController {
 					objectiveId,
 					prompt: (input?.description as string) ?? `Escalate capability for ${objectiveId}`,
 				});
-			const rawRuntime = this.deps.runtime as any;
-			const runtime: TaskRuntimeProjection =
-				rawRuntime?.objectives && rawRuntime?.tasks
-					? (rawRuntime as TaskRuntimeProjection)
-					: typeof rawRuntime?.reconcileObjective === "function"
-						? await rawRuntime.reconcileObjective(objectiveId)
-						: typeof rawRuntime?.getSnapshot === "function"
-							? rawRuntime.getSnapshot()
-							: rawRuntime;
-
 			if (this.deps.specialistSynthesis) {
 				const needInput = (input?.need as Record<string, unknown>) ?? {};
-				const specialist = await this.deps.specialistSynthesis.resolveOrCreate({
-					objectiveId,
-					taskId: `${objectiveId}-spec-${this.cycleCounter}`,
-					need: {
+				const runtime = await this.deps.runtime.reconcileObjective(objectiveId);
+				this.assertExecutionCurrent(objectiveId, signal);
+				await this.deps.checkpoints?.recordRoute?.(route);
+				const workerResult = await this.runSpecialistWorkerExecution(
+					runtime,
+					route,
+					{
 						specialty: (needInput.domain as string) ?? "ui_ux",
 						purpose: (input?.description as string) ?? (needInput.mission as string) ?? "Specialist mission",
 						authorityRole: (input?.role as string) ?? "implementer",
@@ -549,29 +543,7 @@ export class ObjectiveExecutionController {
 					},
 					charter,
 					signal,
-				});
-
-				this.assertExecutionCurrent(objectiveId, signal);
-				await this.deps.checkpoints?.recordRoute?.(route);
-				const taskRunner = (rawRuntime?.createTask ? rawRuntime : runtime) as any;
-				const snapshot = taskRunner?.getSnapshot?.();
-				if (snapshot && !snapshot.objectives?.[objectiveId]) {
-					taskRunner?.createObjective?.({
-						objectiveId,
-						title: (input?.title as string) ?? `Objective ${objectiveId}`,
-						description: (input?.description as string) ?? `Objective ${objectiveId}`,
-					});
-				}
-				const specTaskId = `${objectiveId}-spec-${++this.cycleCounter}`;
-				const workerResult = await this.runSpecialistWorkerExecution(
-					taskRunner,
-					specialist,
-					specTaskId,
-					objectiveId,
-					route,
-					signal,
 				);
-
 				return {
 					action,
 					executed: this.executors.get(route) !== PENDING_WORKER_EXECUTOR,
@@ -594,7 +566,6 @@ export class ObjectiveExecutionController {
 		const signal = objectiveExecutionSignal(this.deps, objectiveId, options?.signal);
 		const routeSnapshot = await captureOptionalSnapshot(this.deps.repoRoot);
 		const initialDigest = routeSnapshot?.digest ?? "unknown";
-		signal?.throwIfAborted();
 		this.assertExecutionCurrent(objectiveId, signal);
 		const cycleId = this.nextCycleId();
 
@@ -604,8 +575,12 @@ export class ObjectiveExecutionController {
 		await this.deps.evidence?.reconcile?.(objectiveId);
 
 		const history = await this.recentRouteHistory(objectiveId);
-		const progress = { ...this.deps.getGoalProgress?.(), workspaceDigest: routeSnapshot?.digest };
-		const judgedMarker = evidenceMarkerOf(runtime, objectiveId, progress);
+		const markerOf = (snapshot: TaskRuntimeProjection) =>
+			evidenceMarkerOf(snapshot, objectiveId, {
+				...this.deps.getGoalProgress?.(),
+				workspaceDigest: routeSnapshot?.digest,
+			});
+		const judgedMarker = markerOf(runtime);
 		const rawStall =
 			(await this.deps.stalls?.evaluate(objectiveId, judgedMarker)) ?? evaluateRouteHistory(history, judgedMarker);
 		const stall = this.progressMarkers.apply(objectiveId, judgedMarker, rawStall);
@@ -615,11 +590,55 @@ export class ObjectiveExecutionController {
 		let routeCertificateId: string | undefined;
 		const correction = runtime.objectives[objectiveId]?.goalSource?.lastCorrection;
 		if (correction) this.deps.systemOne?.syncOwnerCorrection?.(correction.ownerEntryId);
-		const verificationPending = isSameLaneVerificationDirective(this.deps.systemOne?.peekControlDirective?.());
-
-		if (!verificationPending && this.deps.steeringPlane) {
+		const readiness = (current: TaskRuntimeProjection, initialMarker?: number) => {
+			this.assertExecutionCurrent(objectiveId, signal);
+			const cancelled = this.isCancelled(objectiveId, current);
+			const budgetExhausted = this.deps.runtime.isBudgetExhausted?.(objectiveId);
+			const activeAttempts = objectiveJoinAttempts(current, objectiveId, this.deps.repoRoot);
+			const control = this.deps.systemOne;
+			const systemOneDirective = control?.peekControlDirective?.();
+			const request = activeAttempts.length
+				? undefined
+				: this.deps.pendingSupervisionRequests?.().find((item) => item.objective_id === objectiveId);
+			const supervisionRequest =
+				request && isSupervisionRouteAction(request.action)
+					? { action: request.action, reasonCodes: request.reason_codes ?? [], signalId: request.signal_id }
+					: undefined;
+			const marker = initialMarker ?? markerOf(current);
+			const facts = {
+				cycleId,
+				objectiveId,
+				cancelled,
+				budgetExhausted,
+				requiredWorkerInFlight: activeAttempts.length > 0,
+				ownerRequired: this.deps.ownerRequired?.(objectiveId) ?? false,
+				strategyRepetition: marker === judgedMarker && stall.repeatedWithoutNewEvidence,
+				systemOneDirective,
+				supervisionRequest,
+			};
+			return { facts, activeAttempts, marker, control };
+		};
+		const needsJudgment = (state: ReturnType<typeof readiness>) => {
+			const pending = this.deps.steeringPlane
+				? "JEV-004"
+				: state.control?.evaluateObjectiveRoute
+					? "legacy"
+					: undefined;
+			return !!pending && !objectiveRoutePriority(state.facts, pending);
+		};
+		// An apparent skip must survive reconciliation. If the wait or directive cleared, judge the fresh state.
+		let current = runtime;
+		const canJudge = this.deps.steeringPlane || this.deps.systemOne?.evaluateObjectiveRoute;
+		let state = canJudge ? readiness(current, judgedMarker) : undefined;
+		let judge = state && needsJudgment(state);
+		if (!state || !judge) {
+			current = await this.deps.runtime.reconcileObjective(objectiveId);
+			state = readiness(current);
+			judge = needsJudgment(state);
+		}
+		if (judge && this.deps.steeringPlane) {
 			try {
-				const stateProjection = projectBoundedCombinedState(objectiveId, runtime, {
+				const stateProjection = projectBoundedCombinedState(objectiveId, current, {
 					stallTurns: stall.stallTurns,
 					strategyFingerprint: stall.fingerprint,
 					history,
@@ -628,7 +647,7 @@ export class ObjectiveExecutionController {
 					systemOneState: this.deps.systemOne?.snapshot?.(),
 					candidateDigest: routeSnapshot?.digest,
 					integrityState: this.deps.systemOne?.snapshot ? "available" : "unavailable",
-					evidenceMarker: judgedMarker,
+					evidenceMarker: state.marker,
 				});
 				const cert = await this.deps.steeringPlane.requireCertificate("JEV-004", stateProjection, {
 					objectiveId,
@@ -656,94 +675,43 @@ export class ObjectiveExecutionController {
 				// on deterministic facts alone. Anything else keeps its required-mode failure.
 				if (err instanceof SteeringSemanticFailedError && err.outcome === "gather_more") {
 					semantic = { missingWorkClass: "insufficient_evidence" };
-				} else if (
-					!isReversibleDoubtOrOutage(err) &&
-					this.deps.steeringPlane.policy.mode === "system_one_required"
-				) {
-					throw err;
-				}
+				} else if (!isReversibleDoubtOrOutage(err)) this.throwIfRequiredSemantic(err);
 			}
-		} else if (!verificationPending && this.deps.systemOne?.evaluateObjectiveRoute) {
+		} else if (judge && state.control?.evaluateObjectiveRoute) {
 			try {
-				semantic = await this.deps.systemOne.evaluateObjectiveRoute(objectiveId, { signal });
+				semantic = await state.control.evaluateObjectiveRoute(objectiveId, { signal });
 			} catch (err) {
 				this.throwIfRequiredSemantic(err);
 			}
 		}
 
-		// Readiness is read after the asynchronous judgment above, so cancellation, budget and work
-		// admitted while System One was answering all reach this route.
-		const current = await this.deps.runtime.reconcileObjective(objectiveId);
-		this.assertExecutionCurrent(objectiveId, signal);
-		const cancelled =
-			this.deps.runtime.isCancelled?.(objectiveId) ??
-			current.objectives[objectiveId]?.objective.status === "cancelled";
-		const budgetExhausted = this.deps.runtime.isBudgetExhausted?.(objectiveId);
-		const activeAttempts = objectiveJoinAttempts(current, objectiveId, this.deps.repoRoot);
-		const requiredWorkerInFlight = activeAttempts.length > 0;
-
-		let pendingDirective = this.deps.systemOne?.peekControlDirective?.();
-		if (
-			pendingDirective === undefined &&
-			this.deps.systemOne?.peekControlDirective === undefined &&
-			this.deps.systemOne?.consumeControlDirective &&
-			this.deps.systemOne.noteControlDirective
-		) {
-			// Legacy consume-only adapters borrow and immediately restore the directive. Execution later
-			// acknowledges the exact identity; composition itself never transfers ownership.
-			pendingDirective = this.deps.systemOne.consumeControlDirective();
-			if (pendingDirective) this.deps.systemOne.noteControlDirective(pendingDirective);
+		const semanticMarker = state.marker;
+		if (judge) {
+			current = await this.deps.runtime.reconcileObjective(objectiveId);
+			state = readiness(current);
 		}
-		const pendingSupervision = requiredWorkerInFlight
-			? undefined
-			: this.deps.pendingSupervisionRequests?.().find((request) => request.objective_id === objectiveId);
-		const verificationDirective = isSameLaneVerificationDirective(pendingDirective) ? pendingDirective : undefined;
-		const currentEvidenceMarker = evidenceMarkerOf(current, objectiveId, {
-			...this.deps.getGoalProgress?.(),
-			workspaceDigest: routeSnapshot?.digest,
-		});
-		const sameEvidence = currentEvidenceMarker === judgedMarker;
+		const { facts, activeAttempts, marker: currentEvidenceMarker, control } = state;
+		const { supervisionRequest } = facts;
+		let pendingDirective = facts.systemOneDirective;
+		if (!control?.peekControlDirective && control?.consumeControlDirective && control.noteControlDirective) {
+			// Borrow once at composition. Only execution can acknowledge the exact directive.
+			pendingDirective = control.consumeControlDirective();
+			if (pendingDirective) control.noteControlDirective(pendingDirective);
+		}
 		const repeatedSameLaneVerification =
-			verificationDirective !== undefined &&
+			pendingDirective !== undefined &&
+			isSameLaneVerificationDirective(pendingDirective) &&
 			history.filter(
 				(entry) =>
 					entry.evidenceMarker === currentEvidenceMarker &&
-					verificationDirective.reasonCodes.every((reasonCode) => entry.reasonCodes.includes(reasonCode)),
+					pendingDirective.reasonCodes.every((reason) => entry.reasonCodes.includes(reason)),
 			).length >= 2;
-		const supervisionAction =
-			pendingSupervision?.action === "request_specialist" ||
-			pendingSupervision?.action === "request_capability" ||
-			pendingSupervision?.action === "request_verifier" ||
-			pendingSupervision?.action === "mark_external_block"
-				? pendingSupervision.action
-				: undefined;
 		const composed = composeObjectiveRoute({
-			cycleId,
-			objectiveId,
-			cancelled,
-			budgetExhausted,
-			requiredWorkerInFlight,
-			ownerRequired: this.deps.ownerRequired?.(objectiveId) ?? false,
+			...facts,
+			systemOneDirective: pendingDirective,
 			targetRequirementIds: this.deps.runnableRequirements?.(objectiveId)?.slice(0, 1),
-			strategyRepetition: sameEvidence && stall.repeatedWithoutNewEvidence,
 			repeatedSameLaneVerification,
-			semantic: sameEvidence ? semantic : { ...semantic, strategyRepetition: undefined },
-			...(supervisionAction && pendingSupervision
-				? {
-						supervisionRequest: {
-							action: supervisionAction,
-							reasonCodes: pendingSupervision.reason_codes ?? [],
-						},
-					}
-				: {}),
-			...(pendingDirective
-				? {
-						systemOneDirective: {
-							objectiveRoute: pendingDirective.objectiveRoute,
-							reasonCodes: pendingDirective.reasonCodes,
-						},
-					}
-				: {}),
+			semantic: currentEvidenceMarker === semanticMarker ? semantic : { ...semantic, strategyRepetition: undefined },
 		});
 		// Completion is fenced by running work anywhere in the runtime, not only this objective's:
 		// repository quiescence and delivery ownership are objective-scoped, so unrelated running work
@@ -777,23 +745,10 @@ export class ObjectiveExecutionController {
 				],
 				route.reason_codes,
 			);
-		let adoptedSupervisionSignalId: string | undefined;
-		if (supervisionAction && pendingSupervision) {
-			const adopted =
-				(supervisionAction === "request_specialist" &&
-					route.route === "escalate_capability" &&
-					route.reason_codes.includes("specialist_gap_detected")) ||
-				(supervisionAction === "request_capability" &&
-					route.route === "escalate_capability" &&
-					route.reason_codes.includes("capability_gap_detected")) ||
-				(supervisionAction === "request_verifier" &&
-					route.route === "verify" &&
-					route.reason_codes.includes(INDEPENDENT_VERIFICATION_REASON_CODE)) ||
-				(supervisionAction === "mark_external_block" &&
-					route.route === "blocked_external" &&
-					route.reason_codes.includes("external_dependency_unavailable"));
-			if (adopted) adoptedSupervisionSignalId = pendingSupervision.signal_id;
-		}
+		const adoptedSupervisionSignalId =
+			supervisionRequest && matchesSupervisionRoute(supervisionRequest.action, route)
+				? supervisionRequest.signalId
+				: undefined;
 		const adoptedDirective =
 			adoptedSupervisionSignalId === undefined &&
 			pendingDirective !== undefined &&
@@ -827,9 +782,9 @@ export class ObjectiveExecutionController {
 
 	private async buildBundle(
 		objectiveId: string,
-		terminalStatus: DeliveryTerminalStatus,
+		terminalStatus: Exclude<DeliveryTerminalStatus, "complete">,
 		runtime: TaskRuntimeProjection,
-		extra?: { decisionRefs?: readonly string[]; reasonCodes?: readonly string[] },
+		extra?: { sideEffects?: DeliverySideEffects; reasonCodes?: readonly string[] },
 	): Promise<DeliveryBundle> {
 		const sourceRevision = (await this.deps.runtime.getSourceRevision?.(objectiveId)) ?? "HEAD";
 		const artifacts = (await this.deps.runtime.getArtifacts?.(objectiveId)) ?? [];
@@ -844,7 +799,7 @@ export class ObjectiveExecutionController {
 			verification: [],
 			artifacts,
 			limitations,
-			decisionRefs: extra?.decisionRefs,
+			sideEffects: extra?.sideEffects,
 			failedGates: extra?.reasonCodes,
 		});
 	}
@@ -855,24 +810,23 @@ export class ObjectiveExecutionController {
 		error: string,
 		effect: "commit" | "publish" = "commit",
 	): Promise<ObjectiveTerminalResult> {
-		const base = await this.buildBundle(objectiveId, "unrecoverable", runtime, { reasonCodes: [error] });
 		const failed = { state: "failed" as const, error };
-		return {
-			status: "unrecoverable",
-			reasonCodes: [error],
-			cycleCount: this.cycleCounter,
-			deliveryBundle: buildDeliveryBundle({
+		const reasonCodes = [error];
+		const deliveryBundle = await this.buildBundle(objectiveId, "unrecoverable", runtime, {
+			reasonCodes,
+			sideEffects: effect === "publish" ? { publish: failed } : { commit: failed },
+		});
+		return { status: "unrecoverable", reasonCodes, cycleCount: this.cycleCounter, deliveryBundle };
+	}
+
+	private async ensureRuleRepairs(objectiveId: string, result: RuleTransitionResult): Promise<void> {
+		await this.deps.runtime.ensureRepairTasks?.(
+			objectiveId,
+			completionFailuresToRepairWork(
+				result.violations.map(({ explanation }) => ({ gate_id: `project_rule:${explanation}` })),
 				objectiveId,
-				terminalStatus: "unrecoverable",
-				sourceRevision: base.source_revision,
-				acceptance: base.acceptance,
-				verification: base.verification,
-				artifacts: base.artifacts,
-				limitations: base.limitations,
-				failedGates: [error],
-				sideEffects: effect === "publish" ? { publish: failed } : { commit: failed },
-			}),
-		};
+			),
+		);
 	}
 
 	private async rejectedCompletion(
@@ -948,10 +902,7 @@ export class ObjectiveExecutionController {
 			this.assertExecutionCurrent(objectiveId, signal);
 
 			// 1. Check deterministic terminals
-			if (
-				this.deps.runtime.isCancelled?.(objectiveId) ||
-				runtime.objectives[objectiveId]?.objective.status === "cancelled"
-			) {
+			if (this.isCancelled(objectiveId, runtime)) {
 				const bundle = await this.buildBundle(objectiveId, "cancelled", runtime);
 				return {
 					status: "cancelled",
@@ -1173,50 +1124,31 @@ export class ObjectiveExecutionController {
 			this.assertExecutionCurrent(objectiveId, signal);
 			switch (route.route) {
 				case "retrieve":
-					if (!this.deps.retrieval?.execute && this.deps.rootExecutor) {
-						// No dedicated retrieval executor: the root reads, with the route's brief.
-						await executeWithRouteAdmission(this.deps.rootExecutor, route, signal, () =>
-							this._noteExecutor(route, runtime, "root"),
+				case "deterministic_test": {
+					if (route.route === "retrieve" && this.deps.retrieval?.execute) {
+						await executeObjectiveRetrieval(this.deps.retrieval, route, signal, (executor) =>
+							this._noteExecutor(route, runtime, executor),
 						);
 						break;
 					}
-					if (!this.deps.retrieval?.execute) {
-						const bundle = await this.buildBundle(objectiveId, "unrecoverable", runtime);
+					const sameLane =
+						route.route === "deterministic_test" &&
+						isSameLaneVerificationDirective({ objectiveRoute: route.route, reasonCodes: route.reason_codes });
+					if (route.route === "retrieve" || sameLane || !this.deps.verifier?.execute) {
+						if (this.deps.rootExecutor) {
+							await executeWithRouteAdmission(this.deps.rootExecutor, route, signal, () =>
+								this._noteExecutor(route, runtime, "root"),
+							);
+							break;
+						}
+						if (sameLane) throw new Error("Same-lane verification requires the receiving root executor.");
 						return {
 							status: "unrecoverable",
-							reasonCodes: ["missing_required_executor:retrieval"],
+							reasonCodes: [
+								`missing_required_executor:${route.route === "retrieve" ? "retrieval" : "verifier"}`,
+							],
 							cycleCount: this.cycleCounter,
-							deliveryBundle: bundle,
-						};
-					}
-					await executeObjectiveRetrieval(this.deps.retrieval, route, signal, (executor) =>
-						this._noteExecutor(route, runtime, executor),
-					);
-					break;
-
-				case "deterministic_test":
-					if (isSameLaneVerificationDirective({ objectiveRoute: route.route, reasonCodes: route.reason_codes })) {
-						if (!this.deps.rootExecutor)
-							throw new Error("Same-lane verification requires the receiving root executor.");
-						await executeWithRouteAdmission(this.deps.rootExecutor, route, signal, () =>
-							this._noteExecutor(route, runtime, "root"),
-						);
-						break;
-					}
-					if (!this.deps.verifier?.execute && this.deps.rootExecutor) {
-						// No dedicated verifier: the root runs the checks, with the route's brief.
-						await executeWithRouteAdmission(this.deps.rootExecutor, route, signal, () =>
-							this._noteExecutor(route, runtime, "root"),
-						);
-						break;
-					}
-					if (!this.deps.verifier?.execute) {
-						const bundle = await this.buildBundle(objectiveId, "unrecoverable", runtime);
-						return {
-							status: "unrecoverable",
-							reasonCodes: ["missing_required_executor:verifier"],
-							cycleCount: this.cycleCounter,
-							deliveryBundle: bundle,
+							deliveryBundle: await this.buildBundle(objectiveId, "unrecoverable", runtime),
 						};
 					}
 					try {
@@ -1241,6 +1173,7 @@ export class ObjectiveExecutionController {
 						throw err;
 					}
 					break;
+				}
 
 				case "investigate":
 				case "implement":
@@ -1250,7 +1183,6 @@ export class ObjectiveExecutionController {
 					const failure = await this._dispatchWithExpertSelection(objectiveId, route, runtime, false, signal);
 					if (failure) return failure;
 
-					this.acknowledgeRouteRequests(route);
 					break;
 				}
 
@@ -1270,7 +1202,7 @@ export class ObjectiveExecutionController {
 							(admit) => dispatcher.continueWorker(route, signal, this._lastBinding, admit),
 							() => this._noteExecutor(route, runtime, "worker"),
 						);
-						if (admission?.started === false) {
+						if (!admission.started) {
 							if (!admission.pending) {
 								const reasons = ["worker_admission_refused", admission.reason];
 								return (
@@ -1287,8 +1219,6 @@ export class ObjectiveExecutionController {
 							await this._noteExecutor(route, runtime, PENDING_WORKER_EXECUTOR);
 						}
 					}
-					this.assertExecutionCurrent(objectiveId, signal);
-					this.acknowledgeRouteRequests(route);
 					break;
 
 				case "escalate_capability": {
@@ -1306,26 +1236,7 @@ export class ObjectiveExecutionController {
 								specialty: "code_architecture_specialist",
 								purpose: `Fulfill specialist need for ${objectiveId} (${resolution.action || "targeted expert synthesis"})`,
 							};
-							const specialist = await this.deps.specialistSynthesis.resolveOrCreate({
-								objectiveId,
-								taskId: `${objectiveId}-spec-${this.cycleCounter}`,
-								need,
-								charter,
-								signal,
-							});
-							this.assertExecutionCurrent(objectiveId, signal);
-
-							const specTaskId = `${objectiveId}-spec-${this.cycleCounter}`;
-							await this.runSpecialistWorkerExecution(
-								runtime,
-								specialist,
-								specTaskId,
-								objectiveId,
-								route,
-								signal,
-								this.cycleCounter,
-							);
-
+							await this.runSpecialistWorkerExecution(runtime, route, need, charter, signal, this.cycleCounter);
 							break;
 						}
 
@@ -1346,7 +1257,6 @@ export class ObjectiveExecutionController {
 					}
 					const failure = await this._dispatchWithExpertSelection(objectiveId, route, runtime, true, signal);
 					if (failure) return failure;
-					this.acknowledgeRouteRequests(route);
 					break;
 				}
 
@@ -1385,7 +1295,6 @@ export class ObjectiveExecutionController {
 					// Check reruns can replace the previous proof. Review the synchronized receipts that just ran.
 					const runtime = await this.deps.runtime.reconcileObjective(objectiveId);
 					this.assertExecutionCurrent(objectiveId, signal);
-					// FIN-060: Single completion owner via CompletionCoordinator
 					const profile = resolveEffectiveCompletionProfile({
 						requestedProfile: this.deps.completionProfile,
 						steeringMode: this.deps.steeringPlane?.policy.mode,
@@ -1400,62 +1309,63 @@ export class ObjectiveExecutionController {
 
 					// FC-070, FC-071, FC-072: Canonical proof state on real projection without asserted verificationPassed:true
 					const objRecord = runtime.objectives[objectiveId];
-					const bugFix = requestsBugFix(objectiveId, objRecord?.objective?.description);
+					if (objRecord?.objective.objectiveId !== objectiveId) {
+						return this.rejectedCompletion(signal, objectiveId, runtime, ["objective_missing"]);
+					}
+					const bugFix = requestsBugFix(objectiveId, objRecord.objective.description);
 					const { evidenceRevision, artifacts, verificationMatrix } = await this._resolveCanonicalEvidenceState(
 						objectiveId,
 						runtime,
 					);
-					const sourceRevision =
-						(await this.deps.runtime.getSourceRevision?.(objectiveId)) ?? String(evidenceRevision);
 					const limitations = (await this.deps.runtime.getLimitations?.(objectiveId)) ?? [];
-					const acceptanceEvidence = objRecord?.evidence ?? [];
-					const candidateSnapshot = await captureOptionalSnapshot(this.deps.repoRoot);
+					const acceptanceEvidence = objRecord.evidence;
+					const readCandidate = async () => {
+						const candidateSnapshot = await captureOptionalSnapshot(this.deps.repoRoot);
+						const sourceRevision =
+							candidateSnapshot?.candidateRevision ??
+							(await this.deps.runtime.getSourceRevision?.(objectiveId)) ??
+							"unresolved";
+						return { candidateSnapshot, sourceRevision };
+					};
+					const { candidateSnapshot, sourceRevision } = await readCandidate();
 					const diffDigest = candidateSnapshot?.digest ?? "unknown";
 					const snapshotIdentity = candidateSnapshot ? candidateSnapshotIdentity(candidateSnapshot) : undefined;
-					const charterForFreeze = this.deps.executionCharter;
+					const localBranch = this.deps.localCommitBranch?.();
+					const charter = this.deps.executionCharter;
+					const activeCharter = charter && localBranch !== undefined ? applyLocalCommitCharter(charter) : charter;
 					let frozenGit: ApprovedCandidateTree | undefined;
 					const frozenPaths = this.deps.attributedMutationPaths?.() ?? [];
 					const frozenDigests = this.deps.ownedPathDigests?.() ?? [];
-					if (charterForFreeze?.git.commit) {
+					if (activeCharter?.git.commit) {
 						const ownershipBlock = this.deps.deliveryBlockReason?.();
 						if (ownershipBlock) return this.refuseDelivery(objectiveId, runtime, ownershipBlock);
 						const git = this.deps.gitExecutor;
-						if (git?.certifyOwnedCandidate) {
-							try {
-								frozenGit = await git.certifyOwnedCandidate(frozenPaths, signal);
-							} catch (error) {
-								const message = error instanceof Error ? error.message : String(error);
-								return this.refuseDelivery(objectiveId, runtime, message);
-							}
-							if (candidateSnapshot && frozenGit.parent !== candidateSnapshot.candidateRevision) {
-								// The snapshot and the certified parent are not one candidate yet.
-								continue;
-							}
-						} else if (git?.inspectCandidate) {
-							try {
-								frozenGit = await git.inspectCandidate();
-							} catch (error) {
-								const message = error instanceof Error ? error.message : String(error);
-								return this.refuseDelivery(objectiveId, runtime, message);
-							}
+						if (!git?.certifyOwnedCandidate)
+							return this.refuseDelivery(objectiveId, runtime, "candidate_tree_unavailable");
+						try {
+							frozenGit = await git.certifyOwnedCandidate(frozenPaths, signal);
+						} catch (error) {
+							const message = error instanceof Error ? error.message : String(error);
+							return this.refuseDelivery(objectiveId, runtime, message);
 						}
+						if (candidateSnapshot && frozenGit.parent !== candidateSnapshot.candidateRevision) continue;
 					}
 					const worktreeClean = candidateSnapshot
 						? candidateSnapshot.trackedDiffBytes.length === 0 && candidateSnapshot.untracked.length === 0
 						: undefined;
 
-					const correction = objRecord?.goalSource?.lastCorrection;
+					const correction = objRecord.goalSource?.lastCorrection;
 					const correctionScope = correction ? { ownerCorrection: correction } : {};
 					const canonicalProofState = {
 						...correctionScope,
 						objectiveId,
 						cycleCount: this.cycleCounter,
 						evidenceRevision,
-						sourceRevision: candidateSnapshot?.candidateRevision ?? sourceRevision,
+						sourceRevision,
 						verificationMatrix,
 						acceptanceEvidence,
-						acceptanceCriteria: objRecord?.objective?.acceptanceCriteria ?? [],
-						evidenceRefs: objRecord?.evidence?.map((e) => e.evidenceId) ?? [],
+						acceptanceCriteria: objRecord.objective.acceptanceCriteria,
+						evidenceRefs: acceptanceEvidence.map((e) => e.evidenceId),
 						diffDigest,
 						artifacts,
 						limitations,
@@ -1467,7 +1377,7 @@ export class ObjectiveExecutionController {
 									deliveryCandidate: {
 										approvedParent: frozenGit.parent,
 										approvedTreeOid: frozenGit.tree,
-										treeDigest: candidateTreeDigest(frozenGit.tree),
+										treeDigest: frozenGit.digest,
 										ownedPaths: frozenPaths,
 										ownedDigests: frozenDigests,
 									},
@@ -1522,40 +1432,35 @@ export class ObjectiveExecutionController {
 									completionRules.violations.map((finding) => finding.explanation),
 								);
 							}
-							if (ruleAuthority !== "ask" && this.deps.runtime.ensureRepairTasks) {
-								await this.deps.runtime.ensureRepairTasks(
-									objectiveId,
-									completionFailuresToRepairWork(
-										completionRules.violations.map((violation) => ({
-											gate_id: `project_rule:${violation.explanation}`,
-										})),
-										objectiveId,
-									),
-								);
-							}
+							if (ruleAuthority !== "ask") await this.ensureRuleRepairs(objectiveId, completionRules);
 							break;
 						}
 					}
 
 					// 2. PH-151: CompletionCoordinator mechanical/common gates
 					let completionFinding: FinalCompletionVerdict | undefined;
+					const evaluator = this.deps.systemOne;
 					const completionContext: CompletionEvaluationContext = {
-						runtime,
-						getExecutionState: this.deps.systemOne?.snapshot ? () => this.deps.systemOne!.snapshot!() : undefined,
-						getSourceRevision: this.deps.runtime.getSourceRevision?.bind(this.deps.runtime),
-						getArtifacts: this.deps.runtime.getArtifacts?.bind(this.deps.runtime),
-						getLimitations: this.deps.runtime.getLimitations?.bind(this.deps.runtime),
+						objective: objRecord,
+						isCandidateCurrent: async () => {
+							const current = await readCandidate();
+							return (
+								current.candidateSnapshot?.digest === candidateSnapshot?.digest &&
+								current.sourceRevision === sourceRevision
+							);
+						},
+						executionState: evaluator?.snapshot?.(),
+						sourceRevision,
+						artifacts,
+						limitations,
 						repoRoot: this.deps.repoRoot,
 						candidateSnapshot,
 						reviewer: this.deps.reviewer,
-						semanticEvaluator: this.deps.systemOne?.executeCompletionTransaction
+						semanticEvaluator: evaluator?.executeCompletionTransaction
 							? {
 									evaluateCompletion: async (_objId, opts) => {
 										this.assertExecutionCurrent(objectiveId, signal);
-										const verdict = await this.deps.systemOne!.executeCompletionTransaction!(bugFix, {
-											...opts,
-											persistTerminal: false,
-										});
+										const verdict = await evaluator.executeCompletionTransaction!(bugFix, opts);
 										this.assertExecutionCurrent(objectiveId, signal);
 										completionAdvice.push(...(verdict.advisories ?? []).map((advice) => advice.reason));
 										completionFinding = verdict;
@@ -1567,12 +1472,12 @@ export class ObjectiveExecutionController {
 									},
 								}
 							: undefined,
-						hasCalibratedEngine: () =>
-							Boolean(this.deps.systemOne?.executeCompletionTransaction) &&
-							this.deps.systemOne?.adapter?.provenance === "native_calibrated",
+						hasCalibratedEngine:
+							Boolean(evaluator?.executeCompletionTransaction) &&
+							evaluator?.adapter?.provenance === "native_calibrated",
 					};
 
-					const evalResult = await CompletionCoordinator.evaluate(objectiveId, profile, completionContext, {
+					const evalResult = await CompletionCoordinator.evaluate(profile, completionContext, {
 						signal,
 					});
 					this.assertExecutionCurrent(objectiveId, signal);
@@ -1686,13 +1591,6 @@ export class ObjectiveExecutionController {
 							}
 						}
 
-						// 6. Release artifact/mechanical gates
-
-						// 7. PH-155, FC-065: JEV-027 delivery-claim truth
-						// 7. JEV-027 moved to after side effects
-
-						// 8. PH-156, PH-157, FC-066: JEV-028 gates publish AND/OR deploy
-						const activeCharter = this.deps.executionCharter;
 						let packageArtifact:
 							| { packageName: string; version: string; registry?: string; integrity: string }
 							| undefined;
@@ -1747,106 +1645,73 @@ export class ObjectiveExecutionController {
 							}
 						}
 
-						const deliveryCharter =
-							activeCharter && this.deps.localCommitBranch?.() !== undefined
-								? applyLocalCommitCharter(activeCharter)
-								: activeCharter;
 						const sideEffects = await executeDelivery({
 							beforeEffect: () => {
+								if (this.deps.localCommitBranch?.() !== localBranch) throw new Error("delivery_policy_changed");
 								admission?.assertCurrent();
 								this.assertExecutionCurrent(objectiveId, signal);
 								assertVerificationResolved(this.deps.systemOne?.peekControlDirective?.());
 							},
-							charter: deliveryCharter,
+							charter: activeCharter,
 							git: this.deps.gitExecutor,
 							release: this.deps.releaseExecutor,
 							signal,
 							candidateUntrackedPaths: candidateSnapshot?.untracked.map((file) => file.path) ?? [],
 							attributedPaths: frozenPaths,
 							candidateRevision: candidateSnapshot?.candidateRevision,
-							approvedTreeOid: frozenGit?.tree,
-							approvedParent: frozenGit?.parent,
+							approvedCandidate: frozenGit,
 							worktreeClean,
 							expectedArtifactDigest: packageArtifact?.integrity,
 						});
 						this.assertExecutionCurrent(objectiveId, signal);
-						if (isSameLaneVerificationDirective(this.deps.systemOne?.peekControlDirective?.())) {
-							const reasons = this.deps.systemOne?.peekControlDirective?.()?.reasonCodes ?? [];
-							return {
-								status: "incomplete",
-								reasonCodes: [...reasons],
-								cycleCount: this.cycleCounter,
-								deliveryBundle: await this.buildBundle(objectiveId, "incomplete", runtime, {
-									reasonCodes: reasons,
-								}),
-							};
-						}
-						const requiredReceiptFailed = deliveryReceiptFailed(sideEffects);
+						const directive = this.deps.systemOne?.peekControlDirective?.();
+						const pendingVerification = isSameLaneVerificationDirective(directive)
+							? directive?.reasonCodes
+							: undefined;
+						if (!pendingVerification && deliveryCandidateIdentityLost(sideEffects)) continue;
 
-						const bundleBase =
-							evalResult.deliveryBundle ?? (await this.buildBundle(objectiveId, "complete", runtime));
+						const bundleBase = evalResult.deliveryBundle;
 						const commitDetail = sideEffectSucceeded(sideEffects.commit) ? sideEffects.commit.detail : undefined;
 						const pushDetail = sideEffectSucceeded(sideEffects.push) ? sideEffects.push.detail : undefined;
-						const terminalStatus: DeliveryTerminalStatus = requiredReceiptFailed ? "unrecoverable" : "complete";
-						const enrichedBundle = buildDeliveryBundle({
-							objectiveId,
-							terminalStatus,
-							sourceRevision: candidateSnapshot?.candidateRevision ?? bundleBase.source_revision,
-							diffDigest: candidateSnapshot?.digest ?? bundleBase.diff_digest,
-							acceptance: bundleBase.acceptance,
-							verification: bundleBase.verification,
-							limitations: [...(bundleBase.limitations ?? []), ...completionAdvice],
-							artifacts: [
-								...(bundleBase.artifacts ?? []),
-								...(commitDetail
-									? [
+						const enrichedBundle: DeliveryBundle = {
+							...bundleBase,
+							limitations: [...bundleBase.limitations, ...completionAdvice],
+							...(commitDetail
+								? {
+										final_commit: commitDetail.sha,
+										artifacts: [
+											...bundleBase.artifacts,
 											{
 												path: "git:commit",
 												description: `Commit ${commitDetail.sha}`,
 												hash: commitDetail.sha,
 											},
-										]
-									: []),
-							],
-							finalCommit: commitDetail?.sha,
-							pushRefs: pushDetail ? [pushDetail.ref] : undefined,
-							sideEffects,
-							candidateSnapshot: snapshotIdentity,
-							steeringCertificateRefs: steeringCertRefs.length > 0 ? steeringCertRefs : undefined,
-							assuranceProfileRequested: bundleBase.assurance_profile_requested,
-							assuranceProfileUsed: bundleBase.assurance_profile_used,
-							decisionRefs: bundleBase.decision_refs,
-							reviewerRefs: bundleBase.reviewer_refs,
-						});
+										],
+									}
+								: {}),
+							...(pushDetail ? { push_refs: [pushDetail.ref] } : {}),
+							side_effects: sideEffects,
+							...(snapshotIdentity
+								? { candidate_snapshot: snapshotIdentity, diff_digest: snapshotIdentity.digest }
+								: {}),
+							...(steeringCertRefs.length ? { steering_certificate_refs: steeringCertRefs } : {}),
+						};
 
-						if (requiredReceiptFailed) {
-							if (deliveryCandidateIdentityLost(sideEffects)) continue;
-							return {
-								status: "unrecoverable",
-								reasonCodes: ["delivery_side_effect_failed"],
-								cycleCount: this.cycleCounter,
-								deliveryBundle: enrichedBundle,
-							};
-						}
-
+						const terminal = this.deps.systemOne;
 						const finished = await finalizeDelivery({
 							...correctionScope,
 							bundle: enrichedBundle,
-							sideEffects,
-							objectiveId,
+							pendingVerification,
 							evidenceRevision,
-							candidateDigest: candidateSnapshot?.digest ?? diffDigest,
-							snapshotIdentity,
-							steeringCertRefs,
 							holdOnUnsettled,
 							signal,
 							steeringPlane: this.deps.steeringPlane,
-							systemOne: this.deps.systemOne?.commitTerminalCompletion
+							systemOne: terminal?.commitTerminalCompletion
 								? {
 										commitTerminalCompletion: (proof, options) => {
 											admission?.assertCurrent();
 											this.assertExecutionCurrent(objectiveId, signal);
-											return this.deps.systemOne!.commitTerminalCompletion!(proof, {
+											return terminal.commitTerminalCompletion!(proof, {
 												...options,
 												assertCurrent: admission?.assertCurrent,
 											});
@@ -1855,26 +1720,15 @@ export class ObjectiveExecutionController {
 								: undefined,
 						});
 						this.assertExecutionCurrent(objectiveId, signal);
-						if (finished.status !== "complete") {
-							if (finished.status === "incomplete")
-								this.deps.systemOne?.noteControlDirective?.(
-									sameLaneVerificationDirective(finished.reasonCodes),
-								);
-							return {
-								status: finished.status,
-								goalCompletionKey: admission?.key,
-								reasonCodes: [...finished.reasonCodes],
-								cycleCount: this.cycleCounter,
-								deliveryBundle: finished.bundle,
-							};
-						}
-
-						await this._recordCompletionOutcomes(objectiveId, route, { verificationPassed: true });
+						if (finished.status === "incomplete" && !pendingVerification)
+							this.deps.systemOne?.noteControlDirective?.(sameLaneVerificationDirective(finished.reasonCodes));
+						if (finished.status === "complete")
+							await this._recordCompletionOutcomes(objectiveId, route, { verificationPassed: true });
 						return {
-							status: "complete",
+							status: finished.status,
 							goalCompletionKey: admission?.key,
 							reasonCodes: [...finished.reasonCodes],
-							completionDecisionId: evalResult.semanticRefs?.[0],
+							...(finished.status === "complete" ? { completionDecisionId: evalResult.semanticRefs?.[0] } : {}),
 							cycleCount: this.cycleCounter,
 							deliveryBundle: finished.bundle,
 						};
@@ -1887,20 +1741,8 @@ export class ObjectiveExecutionController {
 						});
 					}
 
-					if (evalResult.verdict === "semantic_gate_unavailable") {
-						const bundle = await this.buildBundle(objectiveId, "semantic_gate_unavailable", runtime, {
-							reasonCodes: evalResult.failedGates,
-						});
-						return {
-							status: "semantic_gate_unavailable",
-							reasonCodes:
-								evalResult.failedGates.length > 0
-									? evalResult.failedGates
-									: ["system_one_required_but_unavailable"],
-							cycleCount: this.cycleCounter,
-							deliveryBundle: bundle,
-						};
-					}
+					if (evalResult.verdict === "semantic_gate_unavailable")
+						return this.heldCompletion(admission?.key, objectiveId, runtime, evalResult.failedGates);
 
 					// Not complete: schedule repair tasks if runtime supports it
 					if (evalResult.failedGates.length > 0 && this.deps.runtime.ensureRepairTasks) {
@@ -1918,15 +1760,7 @@ export class ObjectiveExecutionController {
 				case "cancel":
 				case "unrecoverable": {
 					const terminal = routeToTerminal(route);
-					const statusMap: Record<string, DeliveryTerminalStatus> = {
-						cancelled: "cancelled",
-						blocked: "blocked_external",
-						unrecoverable: "unrecoverable",
-						budget_exhausted: "budget_exhausted",
-						complete: "complete",
-					};
-					const deliveryStatus = statusMap[terminal.status] ?? "unrecoverable";
-					const bundle = await this.buildBundle(objectiveId, deliveryStatus, runtime);
+					const bundle = await this.buildBundle(objectiveId, unsuccessfulDeliveryStatus(terminal.status), runtime);
 					this.acknowledgeRouteRequests(route);
 					return {
 						...terminal,
@@ -1958,12 +1792,12 @@ export class ObjectiveExecutionController {
 
 			this.assertExecutionCurrent(objectiveId, signal);
 			this.acknowledgeRouteRequests(route);
-			await this._noteExecutor(route, runtime, this.executors.get(route) ?? route.route);
+			if (!this.executors.has(route)) await this._noteExecutor(route, runtime, route.route);
 
 			// 6. Ingest evidence & validate postflight
 			await this.deps.evidence?.ingestLatest?.(objectiveId);
 			this.assertExecutionCurrent(objectiveId, signal);
-			await this.deps.systemOne?.validateObjectivePostflight?.(objectiveId);
+			await this.deps.systemOne?.validateObjectivePostflight?.(objectiveId, route);
 			// A returned root recovery, unlike a decided route or interrupted executor, spent this
 			// evidence's recovery allowance. New diagnostic/check evidence changes the fingerprint.
 			if (recoveryFingerprint) this.completedVerificationRecoveries.set(objectiveId, recoveryFingerprint);
@@ -1988,15 +1822,7 @@ export class ObjectiveExecutionController {
 						this.deps.systemOne?.noteControlDirective?.(
 							sameLaneVerificationDirective(postflight.violations.map((finding) => finding.explanation)),
 						);
-					} else if (this.deps.runtime.ensureRepairTasks) {
-						await this.deps.runtime.ensureRepairTasks(
-							objectiveId,
-							completionFailuresToRepairWork(
-								postflight.violations.map((v) => ({ gate_id: `project_rule:${v.explanation}` })),
-								objectiveId,
-							),
-						);
-					}
+					} else await this.ensureRuleRepairs(objectiveId, postflight);
 				}
 			}
 
@@ -2116,120 +1942,62 @@ export class ObjectiveExecutionController {
 		}
 
 		const runtime = await this.deps.runtime.reconcileObjective(objectiveId);
-		const statusMap: Record<string, DeliveryTerminalStatus> = {
-			cancelled: "cancelled",
-			blocked: "blocked_external",
-			unrecoverable: "unrecoverable",
-			budget_exhausted: "budget_exhausted",
-			semantic_gate_unavailable: "semantic_gate_unavailable",
-		};
-		return this.buildBundle(objectiveId, statusMap[result.status] ?? "unrecoverable", runtime);
+		return this.buildBundle(objectiveId, unsuccessfulDeliveryStatus(result.status), runtime);
 	}
 
 	private async runSpecialistWorkerExecution(
-		runtime: any,
-		specialist: MaterializedSpecialist,
-		specTaskId: string,
-		objectiveId: string,
+		runtime: TaskRuntimeProjection,
 		route: ObjectiveRoute,
+		need: SpecialistNeed,
+		charter: ExecutionCharter | undefined,
 		signal?: AbortSignal,
 		evidenceRevision?: number,
 	): Promise<WorkerResultContract | undefined> {
+		const objectiveId = route.objective_id;
 		this.assertExecutionCurrent(objectiveId, signal);
-		const dispatchRuntime = this.deps.workerDispatcher?.ownsSpecialistAttempts ? undefined : runtime;
-		const specTask = dispatchRuntime?.createTask?.({
+		const { workerDispatcher, expertSelector, specialistSynthesis } = this.deps;
+		if (!workerDispatcher?.dispatchSpecialist || !expertSelector || !specialistSynthesis)
+			throw new Error("Specialist execution requires synthesis, expert admission and a specialist dispatcher.");
+		const { request, selection, ...specialist } = await specialistSynthesis.resolveOrCreate({
 			objectiveId,
-			title: specialist.spec.mission,
-			description: specialist.spec.purpose,
-			role: specialist.spec.authority_role,
-		}) ?? { taskId: specTaskId };
-		const specAttempt = dispatchRuntime?.queueAttempt?.(
-			specTask.taskId,
-			{
-				taskId: specTask.taskId,
-				profileId: specialist.profileId,
-				instructions: specialist.spec.mission,
-				resourcePointerIds: [],
+			taskId: `${objectiveId}-spec-${this.cycleCounter}`,
+			need,
+			charter,
+			signal,
+		});
+		this.assertExecutionCurrent(objectiveId, signal);
+		const reservation = await expertSelector.reserve(request, selection, signal);
+		const workerResult = await executeObjectiveSpecialist(
+			(admit) => {
+				this.assertExecutionCurrent(objectiveId, signal);
+				return workerDispatcher.dispatchSpecialist!({ route, onStarted: admit, objectiveId, specialist, signal });
 			},
-			`grant-${specTaskId}`,
-		) ?? { attemptId: `att-${specTaskId}` };
-		(specAttempt as any).profileId = specialist.profileId;
-		const specLease = dispatchRuntime?.leaseAttempt?.(
-			specAttempt.attemptId,
-			`owner-spec-${specialist.specialistId}`,
-			60000,
+			(executor) => this._noteExecutor(route, runtime, executor),
+			() => expertSelector.release(reservation),
 		);
-		if (specLease) {
-			dispatchRuntime?.startAttempt?.(specAttempt.attemptId, specLease.leaseId, specLease.fencingToken);
-		}
-
-		let workerResult: WorkerResultContract | undefined;
-		if (this.deps.workerDispatcher?.dispatchSpecialist) {
-			const dispatcher = this.deps.workerDispatcher;
-			const snapshot: TaskRuntimeProjection =
-				runtime?.getSnapshot?.() ??
-				(runtime?.objectives ? runtime : await this.deps.runtime.reconcileObjective(objectiveId));
-			workerResult = await executeObjectiveSpecialist(
-				(admit) =>
-					dispatcher.dispatchSpecialist!({
-						route,
-						onStarted: admit,
-						objectiveId,
-						specialist,
-						taskId: specTask.taskId,
-						attemptId: specAttempt.attemptId,
-						leaseId: specLease?.leaseId,
-						fencingToken: specLease?.fencingToken,
-						expiresAt: specLease?.expiresAt,
-						signal,
-					}),
-				(executor) => this._noteExecutor(route, snapshot, executor),
-			);
-		} else if (this.deps.workerDispatcher?.dispatch) {
-			await this.deps.workerDispatcher.dispatch(route, signal, {
-				model_id: specialist.expert.modelId,
-				provider: specialist.expert.providerId,
-				routing_band: specialist.expert.routingBand as any,
-				capability_tier: specialist.expert.capabilityTier as any,
-				thinking_level: "high",
-				work_class: "implement",
-				worker_role: specialist.spec.authority_role,
-			} as any);
-		}
-
+		this.assertExecutionCurrent(objectiveId, signal);
 		if (workerResult) {
-			dispatchRuntime?.finishAttempt?.({
-				...workerResult,
-				objectiveId,
-				taskId: specTask.taskId,
-				attemptId: specAttempt.attemptId,
-				leaseId: specLease?.leaseId ?? workerResult.leaseId,
-				fencingToken: specLease?.fencingToken ?? workerResult.fencingToken,
-			});
-			this.assertExecutionCurrent(objectiveId, signal);
-
+			if (workerResult.objectiveId !== objectiveId)
+				throw new Error("Specialist returned evidence for a different objective.");
 			const normalizedEvidence = {
 				resultId: workerResult.resultId,
 				status: workerResult.status,
 				summary: workerResult.summary,
-				artifacts: workerResult.artifacts ?? [],
-				changedFiles:
-					(workerResult as any).claim?.changedFiles ?? (workerResult.artifacts ?? []).map((a: any) => a.uri) ?? [],
-				toolCalls: workerResult.usage?.toolCalls ?? 0,
+				artifacts: workerResult.artifacts,
+				changedFiles: workerResult.artifacts.map((a) => a.uri),
+				toolCalls: workerResult.usage.toolCalls,
 				usage: workerResult.usage,
 				modelBinding: specialist.expert,
 			};
 			await this.deps.systemOne?.recordHostEvidence?.(normalizedEvidence);
 
-			if (this.deps.specialistSynthesis?.evaluateEffectiveness) {
-				await this.deps.specialistSynthesis.evaluateEffectiveness(specialist, normalizedEvidence, {
-					objectiveId,
-					taskId: specTask.taskId,
-					evidenceRevision,
-				});
-			}
+			this.assertExecutionCurrent(objectiveId, signal);
+			await specialistSynthesis.evaluateEffectiveness(specialist, normalizedEvidence, {
+				objectiveId,
+				taskId: workerResult.taskId,
+				evidenceRevision,
+			});
 		}
-
 		return workerResult;
 	}
 }

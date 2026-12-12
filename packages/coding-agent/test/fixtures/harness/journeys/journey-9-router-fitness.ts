@@ -1,6 +1,7 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
 import { stateFile } from "../../../../src/core/agent-paths.ts";
+import { collectModelRouterConfigDiagnostics } from "../../../../src/core/model-router/config-diagnostics.ts";
 import { ModelAdaptationStore } from "../../../../src/core/models/adaptation-store.ts";
 import { FitnessStore } from "../../../../src/core/models/fitness-store.ts";
 import type { ModelFitnessReport } from "../../../../src/core/research/model-fitness.ts";
@@ -41,6 +42,29 @@ export async function runJourney9RouterFitnessPhase(world: HarnessWorld): Promis
 			.filter((operation) => operation.kind === "read" && operation.path === evidenceFile);
 		expect(reads, "all route preview candidates and its summary use the same host snapshot").toHaveLength(1);
 	};
+	const authChecks: string[] = [];
+	const beforeDiagnostics = world.io.operations.length;
+	const diagnostics = collectModelRouterConfigDiagnostics(
+		{ enabled: true, selectionMode: "manual", fitnessGate: true, cheapModel: a, mediumModel: b },
+		{
+			getAll: () => [world.provider.model("worker-a"), world.provider.model("worker-b")],
+			getAvailable: () => [],
+			find: () => undefined,
+			hasConfiguredAuth: (model) => {
+				authChecks.push(model.id);
+				return model.id === "worker-a";
+			},
+		},
+		agentDir,
+	);
+	expect(authChecks).toEqual(["worker-a", "worker-b"]);
+	expect(diagnostics).toEqual([
+		`Model router medium model is missing auth: ${b}.`,
+		"Model router expensive model is unset; configure modelRouter.expensiveModel or disable modelRouter.enabled.",
+		`Model router cheap model is unfit for the fitness gate: ${a} (research 0/1).`,
+	]);
+	expectSingleEvidenceRead(beforeDiagnostics);
+
 	const prompt = "What is the retry limit?";
 	const preview = () => {
 		const before = world.io.operations.length;
@@ -148,12 +172,23 @@ async function verifyExpensiveFallbackHonorsToolProbe(world: HarnessWorld): Prom
 				modelRouter: { enabled: true, selectionMode: "manual", expensiveModel, fitnessGate: false },
 			},
 		});
-		const preview = session.previewRoute("Add a unit test for the retry limit.");
+		const medium = "Add a unit test for the retry limit.";
+		const preview = session.previewRoute(medium);
 		expect(preview).toMatchObject({
 			baselineTier: "medium",
 			skipReason: "expensive model has no working tool-call path",
 		});
 		expect(preview.chosenModel).toBeUndefined();
+
+		// Both refusals settle before judging. Neither preview may read the other's skip or leave one in status.
+		const status = session.getModelRouterStatus();
+		const [fallback, cheap] = await Promise.all([
+			session.previewRouteLive(medium),
+			session.previewRouteLive("What is the retry limit?"),
+		]);
+		expect(fallback).toMatchObject({ tier: "medium", skipReason: preview.skipReason });
+		expect(cheap).toMatchObject({ tier: "cheap", skipReason: "cheap model unset" });
+		expect(session.getModelRouterStatus()).toBe(status);
 	} finally {
 		world.modelRegistry.unregisterProvider(provider);
 	}

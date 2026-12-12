@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { Value } from "typebox/value";
+import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
 import {
 	COLLABORATION_PANE_NOT_FOUND,
 	type CollaborationAgent,
@@ -14,21 +15,42 @@ import {
 	type CollaborationRead,
 	type CollaborationStart,
 	type CollaborationWorkspace,
+	samePaneOccupant,
 } from "./backend.ts";
 import { type CollaborationCommandRunner, runCollaborationCommand } from "./command-runner.ts";
-import { connectHerdrChannel, type HerdrEventChannel } from "./herdr-channel.ts";
 import {
-	parseHerdrAgent as agent,
+	connectHerdrChannel,
+	type HerdrEventChannel,
+	isHerdrSocketPath,
+	subscribeHerdrPaneEvents,
+} from "./herdr-channel.ts";
+import {
+	parseHerdrAgentReply as agentReply,
+	HERDR_SESSION_PATTERN,
+	HERDR_STOPPED_STATES,
 	herdrHandle as handle,
 	herdrServerError,
+	isHerdrOccupantChange,
+	isHerdrStopped,
 	malformedHerdrResponse as malformed,
 	parseHerdrPane as pane,
+	parseHerdrAgent,
 	herdrRecord as record,
 	herdrSequence as sequence,
 	herdrTarget as target,
 } from "./herdr-codec.ts";
 import { herdrCommand } from "./herdr-command.ts";
 import { launchHerdrCommand } from "./herdr-custom-launch.ts";
+
+const HERDR_KEY = /^[a-zA-Z0-9+_-]{1,32}$/;
+
+function matchesAgentTarget(agent: CollaborationAgent, value: string): boolean {
+	return agent.paneId === value || agent.name === value;
+}
+
+function validTurnTimeout(ms: number): boolean {
+	return Number.isSafeInteger(ms) && ms >= 1 && ms <= 86400000;
+}
 
 function locationArgs(input: CollaborationLocation): string[] {
 	if (!isAbsolute(input.cwd) || input.cwd.includes("\0"))
@@ -69,19 +91,24 @@ export class HerdrBackend implements CollaborationBackend {
 	constructor(options: HerdrBackendOptions) {
 		this.shared = Boolean(options.shared);
 		if (this.shared) {
-			if (
-				!options.socketPath ||
-				(!isAbsolute(options.socketPath) && !options.socketPath.startsWith("\\\\.\\pipe\\"))
-			)
+			if (!isHerdrSocketPath(options.socketPath))
 				throw new Error("A valid socket path is required for a shared Herdr backend.");
 			this.session = options.session ?? "";
 		} else {
-			if (!options.session || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(options.session))
+			if (!options.session || !HERDR_SESSION_PATTERN.test(options.session))
 				throw new Error("An explicit named Herdr session is required for an isolated backend.");
 			this.session = options.session;
 		}
 		this.options = options;
 		this.run = options.run ?? runCollaborationCommand;
+	}
+
+	private connect(path: string, timeoutMs: number, signal?: AbortSignal): Promise<HerdrEventChannel> {
+		const deadline = AbortSignal.timeout(timeoutMs);
+		return (this.options.connect ?? connectHerdrChannel)(
+			path,
+			signal ? AbortSignal.any([deadline, signal]) : deadline,
+		);
 	}
 
 	private async request(
@@ -203,10 +230,7 @@ export class HerdrBackend implements CollaborationBackend {
 					"Custom launch requires a bounded complete command and event-capable session.",
 					"not-submitted",
 				);
-			const connection = await (this.options.connect ?? connectHerdrChannel)(
-				this.options.socketPath,
-				AbortSignal.timeout(timeoutMs),
-			);
+			const connection = await this.connect(this.options.socketPath, timeoutMs);
 			try {
 				return await launchHerdrCommand(connection, {
 					...input,
@@ -217,26 +241,24 @@ export class HerdrBackend implements CollaborationBackend {
 				connection.close();
 			}
 		}
-		const result = agent(
-			(
-				await this.request(
-					[
-						"agent",
-						"start",
-						input.name,
-						"--kind",
-						input.kind,
-						"--pane",
-						target(input.paneId),
-						"--timeout",
-						String(timeoutMs),
-						"--",
-						...(input.args ?? []),
-					],
-					"agent_started",
-					timeoutMs + 5000,
-				)
-			).agent,
+		const result = agentReply(
+			await this.request(
+				[
+					"agent",
+					"start",
+					input.name,
+					"--kind",
+					input.kind,
+					"--pane",
+					target(input.paneId),
+					"--timeout",
+					String(timeoutMs),
+					"--",
+					...(input.args ?? []),
+				],
+				"agent_started",
+				timeoutMs + 5000,
+			),
 		);
 		if (result.name !== input.name || result.paneId !== input.paneId || result.kind !== input.kind)
 			return malformed();
@@ -244,15 +266,15 @@ export class HerdrBackend implements CollaborationBackend {
 	}
 
 	async getAgent(value: string): Promise<CollaborationAgent> {
-		const result = agent((await this.request(["agent", "get", target(value)], "agent_info")).agent);
-		if (result.paneId !== value && result.name !== value) return malformed();
+		const result = agentReply(await this.request(["agent", "get", target(value)], "agent_info"));
+		if (!matchesAgentTarget(result, value)) return malformed();
 		return result;
 	}
 
 	async listAgents(): Promise<CollaborationAgent[]> {
 		const result = await this.request(["agent", "list"], "agent_list");
 		if (!Array.isArray(result.agents) || result.agents.length > 256) return malformed();
-		return result.agents.map(agent);
+		return result.agents.map(parseHerdrAgent);
 	}
 
 	async prompt(input: CollaborationPrompt, signal?: AbortSignal): Promise<CollaborationAgent> {
@@ -260,9 +282,7 @@ export class HerdrBackend implements CollaborationBackend {
 			!input.text.trim() ||
 			Buffer.byteLength(input.text) > 65536 ||
 			input.text.includes("\0") ||
-			!Number.isSafeInteger(input.timeoutMs) ||
-			input.timeoutMs < 1 ||
-			input.timeoutMs > 86400000
+			!validTurnTimeout(input.timeoutMs)
 		)
 			throw new CollaborationBackendError(
 				"invalid_prompt",
@@ -290,31 +310,27 @@ export class HerdrBackend implements CollaborationBackend {
 		// The prompt travels on the socket, never as a process argument other local users can list. The request is
 		// the CLI's `--wait --timeout` with its documented default states named, so the wait never rests on a
 		// server-side default for an omitted `until`.
-		const deadline = AbortSignal.timeout(input.timeoutMs + 5000);
-		const connection = await (this.options.connect ?? connectHerdrChannel)(
-			this.options.socketPath,
-			signal ? AbortSignal.any([deadline, signal]) : deadline,
-		);
+		const connection = await this.connect(this.options.socketPath, input.timeoutMs + 5000, signal);
 		let prompted: Record<string, unknown>;
 		try {
 			prompted = record(
 				await connection.request("agent.prompt", {
 					target: before.paneId,
 					text: input.text,
-					wait: { timeout_ms: input.timeoutMs, until: ["idle", "done", "blocked"] },
+					wait: { timeout_ms: input.timeoutMs, until: HERDR_STOPPED_STATES },
 				}),
 			);
 		} finally {
 			connection.close();
 		}
 		if (prompted.type !== "agent_prompted") return malformed();
-		const result = agent(prompted.agent);
-		if (result.terminalId !== before.terminalId || result.paneId !== before.paneId)
+		const result = agentReply(prompted);
+		if (!samePaneOccupant(result, before))
 			throw new CollaborationBackendError(
 				"occupant_changed",
 				"The collaboration pane occupant changed during the turn.",
 			);
-		if (result.status !== "idle" && result.status !== "done" && result.status !== "blocked")
+		if (!isHerdrStopped(result.status))
 			throw new CollaborationBackendError(
 				"not_settled",
 				"Herdr returned a nonterminal agent state; the turn remains unresolved.",
@@ -335,24 +351,23 @@ export class HerdrBackend implements CollaborationBackend {
 			(input.text?.length ?? 0) > 16384 ||
 			input.text?.includes("\0") ||
 			(input.keys?.length ?? 0) > 32 ||
-			input.keys?.some((key) => !/^[a-zA-Z0-9+_-]{1,32}$/.test(key)) ||
-			!Number.isSafeInteger(input.timeoutMs) ||
-			input.timeoutMs < 1 ||
-			input.timeoutMs > 86400000
+			input.keys?.some((key) => !HERDR_KEY.test(key)) ||
+			!validTurnTimeout(input.timeoutMs)
 		)
 			throw new CollaborationBackendError(
 				"invalid_answer",
 				"Invalid collaboration question answer.",
 				"not-submitted",
 			);
-		const deadline = AbortSignal.timeout(input.timeoutMs);
-		const connection = await (this.options.connect ?? connectHerdrChannel)(
-			this.options.socketPath,
-			signal ? AbortSignal.any([deadline, signal]) : deadline,
-		);
+		const connection = await this.connect(this.options.socketPath, input.timeoutMs, signal);
 		try {
-			const before = agent(record(await connection.request("agent.get", { target: target(input.target) })).agent);
-			if (before.terminalId !== input.terminalId || before.status !== "blocked")
+			const requested = target(input.target);
+			const before = agentReply(await connection.request("agent.get", { target: requested }));
+			if (
+				!matchesAgentTarget(before, requested) ||
+				before.terminalId !== input.terminalId ||
+				before.status !== "blocked"
+			)
 				throw new CollaborationBackendError(
 					"question_changed",
 					"The expected blocked agent is no longer present.",
@@ -361,12 +376,7 @@ export class HerdrBackend implements CollaborationBackend {
 			let submitted = false;
 			let terminal = false;
 			let observedChange = false;
-			let resolveSettled: (() => void) | undefined;
-			let rejectSettled: ((error: Error) => void) | undefined;
-			const settled = new Promise<void>((resolve, reject) => {
-				resolveSettled = resolve;
-				rejectSettled = reject;
-			});
+			const { promise: settled, resolve: resolveSettled, reject: rejectSettled } = Promise.withResolvers<void>();
 			// Install the listener before subscription acknowledgement and before the one input write.
 			const unsubscribe = connection.onEvent((value) => {
 				// The channel validates only that an envelope has a truthy `event`; `data` is unvalidated,
@@ -377,7 +387,7 @@ export class HerdrBackend implements CollaborationBackend {
 					const event = record(value);
 					if (event.error) {
 						terminal = true;
-						return rejectSettled?.(
+						return rejectSettled(
 							new CollaborationBackendError(
 								"connection_closed",
 								"Question answer wait ended without terminal evidence.",
@@ -388,43 +398,28 @@ export class HerdrBackend implements CollaborationBackend {
 					if (data.pane_id !== before.paneId) return;
 					// Occupant termination is evidence whether or not the answer has been written yet: an
 					// answer must never be typed into a pane that is already gone.
-					if (
-						event.event === "pane_exited" ||
-						event.event === "pane_closed" ||
-						event.event === "pane_agent_detected"
-					) {
+					if (isHerdrOccupantChange(event.event)) {
 						terminal = true;
-						return rejectSettled?.(
+						return rejectSettled(
 							new CollaborationBackendError("occupant_changed", "Question answer agent exited or changed."),
 						);
 					}
 					if (!submitted) return;
 					if (event.event !== "pane.agent_status_changed") return;
 					observedChange ||= data.agent_status !== "blocked";
-					if (
-						observedChange &&
-						(data.agent_status === "idle" || data.agent_status === "done" || data.agent_status === "blocked")
-					)
-						resolveSettled?.();
+					if (observedChange && isHerdrStopped(data.agent_status)) resolveSettled();
 				} catch (error) {
 					terminal = true;
-					rejectSettled?.(error instanceof Error ? error : new Error("Malformed question answer event."));
+					rejectSettled(error instanceof Error ? error : new Error("Malformed question answer event."));
 				}
 			});
 			// Rejections before we await the settlement must still be consumed.
 			void settled.catch(() => {});
 			try {
-				await connection.request("events.subscribe", {
-					subscriptions: [
-						{ type: "pane.agent_status_changed", pane_id: before.paneId },
-						{ type: "pane.exited" },
-						{ type: "pane.closed" },
-						{ type: "pane.agent_detected" },
-					],
-				});
-				const current = agent(record(await connection.request("agent.get", { target: before.paneId })).agent);
+				await subscribeHerdrPaneEvents(connection, before.paneId);
+				const current = agentReply(await connection.request("agent.get", { target: before.paneId }));
 				if (
-					current.terminalId !== before.terminalId ||
+					!samePaneOccupant(current, before) ||
 					current.status !== "blocked" ||
 					current.stateChangeSequence !== before.stateChangeSequence
 				)
@@ -448,11 +443,9 @@ export class HerdrBackend implements CollaborationBackend {
 					keys: input.keys ? [...input.keys] : ["enter"],
 				});
 				await settled;
-				const after = agent(record(await connection.request("agent.get", { target: before.paneId })).agent);
-				if (
-					after.terminalId !== before.terminalId ||
-					(after.status !== "idle" && after.status !== "done" && after.status !== "blocked")
-				)
+				const after = agentReply(await connection.request("agent.get", { target: before.paneId }));
+				// An exit during the final read invalidates a previously settled status.
+				if (terminal || !samePaneOccupant(after, before) || !isHerdrStopped(after.status))
 					throw new CollaborationBackendError(
 						"occupant_changed",
 						"Question answer did not settle on the expected agent.",
@@ -469,7 +462,7 @@ export class HerdrBackend implements CollaborationBackend {
 	async sendKeys(targetValue: string, keys: readonly string[]): Promise<void> {
 		if (keys.length === 0) return;
 		for (const key of keys) {
-			if (!/^[a-zA-Z0-9+_-]{1,32}$/.test(key)) throw new Error("Invalid key for send-keys.");
+			if (!HERDR_KEY.test(key)) throw new Error("Invalid key for send-keys.");
 		}
 		await this.request(["agent", "send-keys", target(targetValue), ...keys], undefined);
 	}
@@ -483,10 +476,7 @@ export class HerdrBackend implements CollaborationBackend {
 				"Structured snapshot reads require a Herdr socket.",
 				"not-submitted",
 			);
-		const connection = await (this.options.connect ?? connectHerdrChannel)(
-			this.options.socketPath,
-			AbortSignal.timeout(10000),
-		);
+		const connection = await this.connect(this.options.socketPath, 10000);
 		let result: Record<string, unknown>;
 		try {
 			const response = record(
@@ -510,18 +500,19 @@ export class HerdrBackend implements CollaborationBackend {
 			typeof result.truncated !== "boolean"
 		)
 			return malformed();
-		const text = Buffer.from(result.text);
+		const text = utf8PrefixByBytes(result.text, 65536);
 		return {
 			paneId: result.pane_id,
-			text: text.subarray(0, 65536).toString("utf8"),
-			truncated: result.truncated || text.length > 65536,
+			text,
+			truncated: result.truncated || text.length < result.text.length,
 			revision: result.revision,
 		};
 	}
 
 	async getPane(paneId: string): Promise<CollaborationPane> {
 		try {
-			return pane((await this.request(["pane", "get", target(paneId)], "pane_info")).pane);
+			const result = pane((await this.request(["pane", "get", target(paneId)], "pane_info")).pane);
+			return result.paneId === paneId ? result : malformed();
 		} catch (error) {
 			// Herdr's `pane get` exits nonzero with `{"error":{"code":"pane_not_found"}}` only when its server
 			// answered; an unreachable server reports `server_not_running` and stays an ordinary failure.
@@ -587,25 +578,13 @@ export class HerdrBackend implements CollaborationBackend {
 					}
 					const data = record(event.data);
 					if (data.pane_id && data.pane_id !== paneId) return;
-					if (event.event === "pane_exited") {
-						listener({
-							type: "pane_exited",
-							paneId: typeof data.pane_id === "string" ? data.pane_id : undefined,
-						});
-					} else if (event.event === "pane_closed") {
-						listener({
-							type: "pane_closed",
-							paneId: typeof data.pane_id === "string" ? data.pane_id : undefined,
-						});
-					} else if (event.event === "pane_agent_detected") {
-						listener({
-							type: "pane_agent_detected",
-							paneId: typeof data.pane_id === "string" ? data.pane_id : undefined,
-						});
+					const eventPane = typeof data.pane_id === "string" ? data.pane_id : undefined;
+					if (isHerdrOccupantChange(event.event)) {
+						listener({ type: event.event, paneId: eventPane });
 					} else if (event.event === "pane.agent_status_changed") {
 						listener({
 							type: "agent_status_changed",
-							paneId: typeof data.pane_id === "string" ? data.pane_id : undefined,
+							paneId: eventPane,
 							status:
 								typeof data.agent_status === "string"
 									? (data.agent_status as CollaborationAgentStatus)
@@ -617,14 +596,7 @@ export class HerdrBackend implements CollaborationBackend {
 					listener({ type: "connection_closed" });
 				}
 			});
-			await connection.request("events.subscribe", {
-				subscriptions: [
-					{ type: "pane.agent_status_changed", pane_id: paneId },
-					{ type: "pane.exited" },
-					{ type: "pane.closed" },
-					{ type: "pane.agent_detected" },
-				],
-			});
+			await subscribeHerdrPaneEvents(connection, paneId);
 			return release;
 		} catch (error) {
 			release();

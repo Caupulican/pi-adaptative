@@ -6,18 +6,20 @@ import {
 	type CommandCodeUser,
 	validateCommandCodeApiKey,
 } from "../../providers/command-code-account.ts";
+import { sleepWithAbortError } from "../abort-signals.ts";
 import { isRecord } from "../value-guards.ts";
 import { awaitAuthorizationInput } from "./authorization-input.ts";
 import {
+	CALLBACK_PATH,
 	CommandCodeAccessDeniedError,
 	type CommandCodeCallback,
 	type CommandCodeHandoff,
+	LOOPBACK_HOST,
 	startCommandCodeCallback,
 } from "./command-code-callback.ts";
 import type { OAuthCredentials, OAuthLoginCallbacks, OAuthProviderInterface } from "./types.ts";
 
 const SIGN_IN_URL = "https://commandcode.ai/studio/auth/cli";
-const CALLBACK_PATH = "/callback";
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 const INVALID_KEY_RESET_MS = 2_000;
 
@@ -102,24 +104,6 @@ function retryMessage(validation: Extract<CommandCodeApiKeyValidation, { valid: 
 	}
 }
 
-function waitForRetry(signal: AbortSignal): Promise<void> {
-	return new Promise((resolve, reject) => {
-		if (signal.aborted) {
-			reject(signal.reason);
-			return;
-		}
-		const onAbort = () => {
-			clearTimeout(timer);
-			reject(signal.reason);
-		};
-		const timer = setTimeout(() => {
-			signal.removeEventListener("abort", onAbort);
-			resolve();
-		}, INVALID_KEY_RESET_MS);
-		signal.addEventListener("abort", onAbort, { once: true });
-	});
-}
-
 async function waitForManualConfig(
 	callbacks: OAuthLoginCallbacks,
 	signal: AbortSignal,
@@ -140,14 +124,14 @@ async function waitForManualConfig(
 		signal.throwIfAborted();
 		if (validation.valid) return manualConfig(apiKey, validation);
 		callbacks.onProgress?.(retryMessage(validation));
-		await waitForRetry(signal);
+		await sleepWithAbortError(INVALID_KEY_RESET_MS, signal, () => signal.reason);
 	}
 }
 
 function signInUrl(port: number, state: string): string {
 	const url = new URL(SIGN_IN_URL);
 	url.search = new URLSearchParams({
-		callback: `http://127.0.0.1:${port}${CALLBACK_PATH}`,
+		callback: `http://${LOOPBACK_HOST}:${port}${CALLBACK_PATH}`,
 		state,
 		mode: "redirect",
 	}).toString();
@@ -204,7 +188,7 @@ export async function loginCommandCode(callbacks: OAuthLoginCallbacks): Promise<
 
 			signal.throwIfAborted();
 			const url = signInUrl(callback.port, state);
-			callbacks.onProgress?.(`Listening for the Command Code sign-in on 127.0.0.1:${callback.port}`);
+			callbacks.onProgress?.(`Listening for the Command Code sign-in on ${LOOPBACK_HOST}:${callback.port}`);
 			try {
 				callbacks.onAuth({
 					url,

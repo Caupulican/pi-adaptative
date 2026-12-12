@@ -1,10 +1,12 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { type AgentMessage, decodeExecutionContext, type ExecutionContext } from "../../kernel/index.ts";
 import type { TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import type { WorkerDelegationRunOutcome } from "../agent-session-contracts.ts";
 import { BoundedCompletionFailureError } from "../autonomy/bounded-completion.ts";
 import type { WorkerClaim, WorkerHostFinding, WorkerRequest } from "../autonomy/contracts.ts";
@@ -19,12 +21,8 @@ import {
 import { laneCapabilityEnvelope } from "../autonomy/lane-envelope.ts";
 import { getHarnessWriteProtectedPaths, thirdPartyProtectedWritePaths } from "../autonomy/lane-private-paths.ts";
 import { createLaneToolSurface } from "../autonomy/lane-tool-surface.ts";
-import { isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
-import {
-	getTamperWatchedPaths,
-	ProtectedPathWatch,
-	protectedPathHostOptions,
-} from "../autonomy/protected-path-watch.ts";
+import { isActiveLaneStatus, isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
+import { ProtectedPathWatch } from "../autonomy/protected-path-watch.ts";
 import {
 	AUTONOMY_TELEMETRY_EVENT_TYPES,
 	emitWorkerInfraDegradedTelemetry,
@@ -39,12 +37,7 @@ import {
 import type { ToolDecision } from "../autonomy-status/tool-manifest.ts";
 import { sameTaskBrief } from "../comms/comms-records.ts";
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../default-tool-surface.ts";
-import {
-	type HostEventSubscriptionInput,
-	hostEventArray,
-	MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-	parseHostEventSubscriptionInput,
-} from "../events/host-event-contract.ts";
+import { type HostEventSubscriptionInput, parseHostEventSubscriptions } from "../events/host-event-contract.ts";
 import { chooseHostRouteProfile, MAX_ROUTE_CHOICE_REQUEST_CHARACTERS } from "../expert-routing/system-one-choice.ts";
 import { exhaustedTaskFitReason, type WorkerTaskFitVerdict } from "../expert-routing/worker-task-fit-exits.ts";
 import { formatWorkerTaskFitnessFailure } from "../expert-routing/worker-task-fitness.ts";
@@ -66,11 +59,7 @@ import {
 	parseKnowledgeGrantReferences,
 } from "../memory/knowledge-grant.ts";
 import { WORKER_MEMORY_BROKER_TOOL_NAME_SET, WORKER_MEMORY_READ_TOOL_NAME } from "../memory/worker-memory-tools.ts";
-import {
-	deriveModelCapabilityProfile,
-	type ModelCapabilityProfile,
-	resolveWorkerOutputTokenCeiling,
-} from "../model-capability.ts";
+import { configuredModelCapabilityProfile, resolveWorkerOutputTokenCeiling } from "../model-capability.ts";
 import { isLocalExecutionModel } from "../models/model-endpoint.ts";
 import {
 	assertCurrentGoalObjective,
@@ -78,7 +67,11 @@ import {
 } from "../objective-execution/current-objective-execution.ts";
 import { refuseLocalPush } from "../objective-execution/local-commit-delivery.ts";
 import { sharesRepository } from "../objective-execution/repo-delivery-fingerprint.ts";
-import { conversationTurnOrigin, nativeAgentIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
+import {
+	conversationTurnOrigin,
+	nativeAgentIdForAttempt,
+	workerIdForAttempt,
+} from "../orchestration/attempt-agent-identity.ts";
 import { providerUsageFromAttemptUsage } from "../orchestration/attempt-usage.ts";
 import type {
 	AgentBindingContract,
@@ -100,24 +93,19 @@ import {
 	assertSpecialistContextClaim,
 	type SpecialistContextClaim,
 } from "../orchestration/specialist-context-ownership.ts";
-import {
-	type TaskProfileCreateInput,
-	type TaskProfileCreateResult,
-	type TaskProfileInspection,
-	TaskProfileWriter,
-} from "../orchestration/task-profile-writer.ts";
+import { TaskProfileWriter } from "../orchestration/task-profile-writer.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { attemptAwaitingLease, attemptAwaitsDispatch } from "../orchestration/task-runtime-state.ts";
+import {
+	attemptAwaitingLease,
+	attemptAwaitsDispatch,
+	isLeasedOrRunningAttemptStatus,
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+} from "../orchestration/task-runtime-state.ts";
 import { successorOf } from "../orchestration/task-successor.ts";
-import { isCurrentVerificationSubject } from "../orchestration/verification-identity.ts";
 import { type VerifierVerdict, verdictOfReasonCode, verdictReasonCode } from "../orchestration/verification-verdict.ts";
 import { goalObjectiveId } from "../orchestration/work-state-projection.ts";
 import type { WorkerContextForkReference } from "../orchestration/worker-context-fork-reference.ts";
-import {
-	createWorkerExecutionContract,
-	verifierWorkerExecutionContract,
-	workerPromptSoul,
-} from "../orchestration/worker-execution-contract.ts";
+import { verifierWorkerExecutionContract, workerPromptSoul } from "../orchestration/worker-execution-contract.ts";
 import {
 	isPinBypass,
 	pinnedModelSkipReason,
@@ -149,12 +137,7 @@ import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 import { executeToolkitScript } from "../toolkit/script-runner.ts";
 import { disposeShellExecutionSessionAndWait } from "../tools/shell-execution-session.ts";
 import { boundedLine } from "../util/bounded-line.ts";
-import {
-	AsyncRetainedReleases,
-	type ReleaseAttemptResult,
-	RetainedReleases,
-	releaseFailureCause,
-} from "../util/resource-release.ts";
+import { AsyncRetainedReleases, type ReleaseAttemptResult, RetainedReleases } from "../util/resource-release.ts";
 import { BOT_MESSAGE_TOOL_NAME, type BotMessageDirectory } from "./bot-message-contract.ts";
 import { createBotMessageBroker } from "./bot-message-directory.ts";
 import { type BotSessionCompilation, compileBotSessionContract } from "./bot-session-compile.ts";
@@ -178,9 +161,8 @@ import { type WorkerAgentControlPort, type WorkerGrantSummary, workerAgentMessag
 import { WorkerAgentControlCoordinator } from "./worker-agent-control-coordinator.ts";
 import { createWorkerAttemptExecutor } from "./worker-attempt-executor.ts";
 import {
-	bindBotSoul,
 	bindCompiledToolSurface,
-	bindCompiledVerifierIdentity,
+	bindCompiledWorker,
 	defaultWorkerRole,
 	previewWorkerModel,
 	resolveWorkerAuthority,
@@ -194,13 +176,13 @@ import {
 	isReadOnlySurveyClaim,
 	isVerificationPending,
 	MAX_WORKER_CLAIM_BLOCKER_CHARS,
-	normalizeWorkerClaimForHost,
-	validateWorkerClaim,
+	reviewWorkerClaim,
 	withoutVerificationPending,
 	withVerificationPending,
 } from "./worker-claim.ts";
-import { attemptStaysAtClose, handoffUnfinishedContexts } from "./worker-close-handoff.ts";
+import { handoffUnfinishedContexts } from "./worker-close-handoff.ts";
 import {
+	openWorkerBirthContext,
 	type WorkerContextForkSnapshot,
 	WorkerContextForkStore,
 	workerContextModelIdentity,
@@ -218,15 +200,15 @@ import {
 } from "./worker-conversation-store.ts";
 import { WorkerCredentialHealth, type WorkerModelMove, WorkerStartSettlement } from "./worker-credential-health.ts";
 import {
+	admitWorkerAuthority,
 	carriesOwnOrigin,
-	parseWorkerDelegationAuthorityRequest,
 	parseWorkerParallelWorkIntent,
 	startsOwnWorker,
 	type WorkerDelegationRequest,
 	type WorkerFanoutAdmissionMember,
 } from "./worker-delegation-request.ts";
 import type { WorkerDelegationResourceSnapshot } from "./worker-delegation-resource-snapshot.ts";
-import { WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS, WorkerDirectoryAdmission } from "./worker-directory-admission.ts";
+import { WorkerDirectoryAdmission, workerPreflightSignal } from "./worker-directory-admission.ts";
 import { WorkerDispatchScheduler } from "./worker-dispatch-scheduler.ts";
 import { admittedRerunPlacement, lanePlacementAt } from "./worker-escalation.ts";
 import {
@@ -236,7 +218,7 @@ import {
 	narrowWorkerExecutionPlan,
 	type WorkerExecutionPlan,
 	withoutOwnerMemory,
-	workerExecutionAuthorityFromPlan,
+	workerExecutionContractFromPlans,
 	workerMemoryScopeRefusal,
 	workerPlanReadsKnowledge,
 } from "./worker-execution-policy.ts";
@@ -256,16 +238,11 @@ import {
 import {
 	evaluateNewWorkerAdmission,
 	evaluateReusableWorkerTaskAdmission,
-	pendingVerifierSubjectTaskIds,
+	pendingVerifierSlots,
 	resolveWorkerFleetLimits,
 } from "./worker-fleet-limits.ts";
 import type { WorkerLaneIsolation } from "./worker-lane-isolation.ts";
-import {
-	attemptVerification,
-	latestTaskAttempt,
-	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
-	projectWorkerAttemptLaneRecord,
-} from "./worker-lane-projection.ts";
+import { attemptVerification, latestTaskAttempt, projectWorkerAttemptLaneRecord } from "./worker-lane-projection.ts";
 import { WorkerLeaseHeartbeat } from "./worker-lease-heartbeat.ts";
 import { type PendingVerificationRecovery, WorkerLifecycle } from "./worker-lifecycle.ts";
 import { WorkerModelFailover } from "./worker-model-failover.ts";
@@ -302,9 +279,10 @@ import {
 	verifierExcludeLeadModels,
 	verifierSameModelWarning,
 	WorkerProfileResolver,
+	workerProfileRoleRefusal,
 } from "./worker-profile-resolver.ts";
 import { type WorkerProjectAdmission, WorkerProjectDirectory } from "./worker-project-directory.ts";
-import { withLiveWorkerQueue } from "./worker-queue-view.ts";
+import { withWorkerQueueState } from "./worker-queue-view.ts";
 import { startWorkerQueueWakes } from "./worker-queue-wakes.ts";
 import { assertQueuedWorkerContextRecoverable } from "./worker-queued-context-recovery.ts";
 import { recordWorkerReceiptAcceptance } from "./worker-receipt-acceptance.ts";
@@ -367,13 +345,12 @@ export interface WorkerDelegationControllerDeps extends ParentExecutionContext {
 }
 
 interface PreparedWorkerAttempt {
-	executionPlan: WorkerExecutionPlan;
-	lifecycle: WorkerLifecycle;
 	record: LaneRecord;
 	attempt?: AttemptRuntimeState;
 }
 
 type FreshWorkerAdmission = Extract<WorkerAdmission, { ok: true }>;
+type WorkerRunSource = { record: LaneRecord; admission?: never } | { record?: never; admission: FreshWorkerAdmission };
 
 interface PreparedWorkerAgent {
 	conversation: WorkerConversation;
@@ -424,6 +401,8 @@ type RetainedWorkerRelease =
 			readonly releaseExecutionResources: () => void;
 	  }
 	| { readonly kind: "project"; readonly agentId: string };
+
+const WORKER_ADMISSION = { kind: "lane", label: "worker admission" } as const;
 
 /** The longest release cause a refused start quotes. */
 const MAX_RETAINED_RELEASE_CAUSE_CHARS = 240;
@@ -605,7 +584,7 @@ export class WorkerDelegationController {
 			queue: this.fleet.createQueue<WorkerDelegationRequest>(),
 			queueHasCapacity: (queued, priority) => this.fleet.readyWindowFree(queued, priority) > 0,
 			flowOf: (record) => {
-				const flow = this.getWorkerLifecycle().getLaneFlow(record.laneId);
+				const flow = this.lifecycle.getLaneFlow(record.laneId);
 				return {
 					objectiveId: flow?.objectiveId ?? "",
 					subtreeId: flow?.subtreeId ?? "",
@@ -620,9 +599,9 @@ export class WorkerDelegationController {
 				return failure ? { action: "cancel", ...failure } : { action: "start" };
 			},
 			isPreflightCurrent: (request, record) => this.fitRoute.hasCurrent(request, record),
-			getRecord: (laneId) => this.getWorkerLifecycle().getRecord(laneId),
+			getRecord: (laneId) => this.lifecycle.getRecord(laneId),
 			getDispatchToken: (laneId) => {
-				const attempt = this.getWorkerLifecycle().getActiveAttempt(laneId);
+				const attempt = this.lifecycle.getActiveAttempt(laneId);
 				return attemptAwaitsDispatch(attempt) ? attempt.attemptId : undefined;
 			},
 			run: (request, record) => this.runOnce(request, undefined, record, this.schedulerPreflight),
@@ -633,9 +612,9 @@ export class WorkerDelegationController {
 		this.fleet.bindLocal({
 			runningCount: () => this.runningSlotCount(),
 			drain: () => this.scheduler.drain(),
-			runningLanes: () => this.getWorkerLifecycle().getRunningLaneFlows(),
+			runningLanes: () => this.lifecycle.getRunningLaneFlows(),
 			laneIdsOfPlan: (planId) => {
-				const snapshot = this.getWorkerLifecycle().getTaskRuntimeSnapshot();
+				const snapshot = this.lifecycle.getTaskRuntimeSnapshot();
 				const plan = snapshot.plans[planId];
 				if (!plan) return [];
 				const released = [
@@ -645,34 +624,33 @@ export class WorkerDelegationController {
 				return [...new Set(released.flatMap((taskId) => taskAndSuccessors(snapshot, taskId)))];
 			},
 			cancelLanes: (laneIds, reasonCode) => {
-				const lifecycle = this.getWorkerLifecycle();
 				for (const laneId of laneIds) {
 					try {
-						const attempt = lifecycle.getActiveAttempt(laneId);
+						const attempt = this.lifecycle.getActiveAttempt(laneId);
 						if (!attempt) continue;
-						const agent = attempt.agentId ? lifecycle.getAgent(attempt.agentId) : undefined;
+						const agent = attempt.agentId ? this.lifecycle.getAgent(attempt.agentId) : undefined;
 						if (attemptAwaitingLease(attempt)) this.cancelScheduledWorker(laneId, reasonCode, attempt.attemptId);
 						else if (agent?.activeAttemptId === attempt.attemptId)
 							this.agentControl.cancelAgentAttempt(agent, attempt, reasonCode);
-						else this.cancelAndPublish(lifecycle, laneId, reasonCode);
+						else this.cancelAndPublish(laneId, reasonCode);
 					} catch (error) {
 						harnessLog.warn("fleet", "a lane could not be cancelled; the other lanes are cancelled", {
 							laneId,
 							reasonCode,
-							error: boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error)),
+							error: boundedRedactedDiagnosticText(causeHeadline(error)),
 						});
 					}
 				}
 			},
 			isLaneLive: (laneId) =>
-				NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(this.getWorkerLifecycle().getActiveAttempt(laneId)?.status ?? ""),
+				NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(this.lifecycle.getActiveAttempt(laneId)?.status ?? ""),
 			isAttemptLive: (attemptId) =>
 				NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(
-					this.getWorkerLifecycle().getTaskRuntimeSnapshot().attempts[attemptId]?.status ?? "",
+					this.lifecycle.getTaskRuntimeSnapshot().attempts[attemptId]?.status ?? "",
 				),
 			attemptCostUsd: (attemptId) => this.lifecycle.ledger.getAttemptUsage(attemptId)?.costUsd,
 			attemptModel: (attemptId) => {
-				const attempt = this.getWorkerLifecycle().getTaskRuntimeSnapshot().attempts[attemptId];
+				const attempt = this.lifecycle.getTaskRuntimeSnapshot().attempts[attemptId];
 				const binding = attempt?.runningModel ?? attempt?.dispatch.executionContract?.worker.modelBinding;
 				return binding ? this.deps.getModelRegistry().find(binding.provider, binding.modelId) : undefined;
 			},
@@ -681,19 +659,8 @@ export class WorkerDelegationController {
 			closed: this.workerAbort.signal,
 			capture: (request) => this.captureWorkerRequest(request),
 			admitted: (run, aborted, signal) => this.runAdmittedWorker(run, aborted, signal),
-			admittedNow: (run) => {
-				const lease = runtimeGenerationAdmission(this.deps.getAgentDir()).tryAdmitWork({
-					kind: "lane",
-					label: "worker admission",
-				});
-				// Acquired in this synchronous step, the lease is current: no generation change can intervene before `run`.
-				if (!lease) return undefined;
-				try {
-					return run();
-				} finally {
-					lease.release();
-				}
-			},
+			admittedNow: (run) =>
+				runtimeGenerationAdmission(this.deps.getAgentDir()).runNow(WORKER_ADMISSION, run, () => undefined),
 			prepare: (request, signal) => this.admitWorkerStart(request, signal),
 			planVerifierPreset: (subject) => {
 				const attempts = this.lifecycle.getTaskRuntimeSnapshot().attempts;
@@ -719,8 +686,8 @@ export class WorkerDelegationController {
 						),
 			currentRecord: (laneId) => this.lifecycle.getRecord(laneId),
 			withWaitReason: (record) => this.withWaitReasons([record])[0] ?? record,
-			activeAttempt: (laneId) => this.getWorkerLifecycle().getActiveAttempt(laneId),
-			lastAttempt: (taskId) => latestTaskAttempt(this.getWorkerLifecycle().getTaskRuntimeSnapshot(), taskId),
+			activeAttempt: (laneId) => this.lifecycle.getActiveAttempt(laneId),
+			lastAttempt: (taskId) => latestTaskAttempt(this.lifecycle.getTaskRuntimeSnapshot(), taskId),
 			waitState: (laneId) => this.scheduler.getWaitState(laneId),
 			warn: (message) => this.safeWarn(message),
 		});
@@ -749,7 +716,7 @@ export class WorkerDelegationController {
 			recoverModelTransfers: () => this.modelHandoffs.recover(),
 			endUnresumable: (attempt) => {
 				if (placedJobRef(attempt.dispatch.turnOrigin) === undefined) return false;
-				this.cancelAndPublish(this.lifecycle, attempt.taskId, "placed_job_not_resumed");
+				this.cancelAndPublish(attempt.taskId, "placed_job_not_resumed");
 				return true;
 			},
 			publishTerminalRecord: (record) => this.publishTerminalRecord(record),
@@ -784,8 +751,7 @@ export class WorkerDelegationController {
 			warn: (message) => this.safeWarn(message),
 		});
 		this.agentControl = new WorkerAgentControlCoordinator({
-			agentDir: this.deps.getAgentDir(),
-			orchestrationHome: this.deps.getOrchestrationHome(),
+			...this.conversationRoots(),
 			parentSessionId: this.deps.getSessionId(),
 			processOwnerId: createLocalWorkerProcessOwnerId(process.pid, randomUUID()),
 			conversationStore: this.conversations,
@@ -806,7 +772,7 @@ export class WorkerDelegationController {
 						runsControlMessage: (messageId: string) => this.deps.runsControlMessage?.(messageId) === true,
 					}
 				: {}),
-			getLifecycle: () => this.getWorkerLifecycle(),
+			getLifecycle: () => this.lifecycle,
 			recoveredRequest: (attempt) => this.recovery.recoveredRequest(attempt),
 			run: (request, record) => this.runOnce(request, undefined, record),
 			scheduler: this.scheduler,
@@ -815,7 +781,7 @@ export class WorkerDelegationController {
 				this.notifications.statusChanged();
 			},
 			getWorkerClaimSnapshot: (taskId, attemptId) => this.workerClaimSnapshot(taskId, attemptId),
-			getWorkerResult: (attemptId) => this.getWorkerLifecycle().getTaskRuntimeSnapshot().attempts[attemptId]?.result,
+			getWorkerResult: (attemptId) => this.lifecycle.getTaskRuntimeSnapshot().attempts[attemptId]?.result,
 			getGoalState: () => this.deps.getGoalStateSnapshot(),
 			abortLane: (laneId, reasonCode) => this.laneAbortControllers.get(laneId)?.abort(reasonCode),
 			haltReportDeadlineMs: () => this.deps.getSettingsManager().getWorkerDelegationSettings().haltReportDeadlineMs,
@@ -824,19 +790,17 @@ export class WorkerDelegationController {
 			cancelLane: (laneId, reasonCode, transfer) => {
 				// A worker that was running reports what it changed even though it never got to speak.
 				const inFlight = this.inFlightLedgers.get(laneId);
-				const attemptStatus = inFlight ? this.getWorkerLifecycle().getActiveAttempt(laneId)?.status : undefined;
+				const attemptStatus = inFlight ? this.lifecycle.getActiveAttempt(laneId)?.status : undefined;
 				let terminal: LaneRecord | undefined;
 				// The durable cancellation commits before the scheduler gives up the lane's queue entry: a
 				// failed write must not leave a lane durably queued that no scheduler entry owns any more.
 				try {
-					if (inFlight && (attemptStatus === "running" || attemptStatus === "leased")) {
-						try {
-							inFlight.sealChangedFiles();
-						} catch (error) {
-							this.safeWarn(
-								`Failed to seal worker mutation state ${laneId} on cancel: ${error instanceof Error ? error.message : String(error)}`,
-							);
-						}
+					if (inFlight && isLeasedOrRunningAttemptStatus(attemptStatus)) {
+						this.runTeardownStep(
+							`seal worker mutation state ${laneId} on cancel`,
+							inFlight.sealChangedFiles,
+							"warn",
+						);
 						terminal = this.persistCancelledClaim(
 							laneId,
 							inFlight,
@@ -846,14 +810,14 @@ export class WorkerDelegationController {
 						// Only a persisted claim retires the ledger; a failed persist keeps it for a retry or shutdown.
 						this.inFlightLedgers.delete(laneId);
 					} else {
-						terminal = this.getWorkerLifecycle().cancel(laneId, reasonCode, undefined, transfer);
+						terminal = this.lifecycle.cancel(laneId, reasonCode, undefined, transfer);
 					}
 				} catch (error) {
 					// The lane is still owned and still durably live. A queued entry stays queued but can no
 					// longer dispatch; the scheduler retries this cancellation on its next signal.
 					if (this.scheduler.retainQueuedCancellation(laneId, reasonCode)) {
 						this.safeWarn(
-							`Worker ${laneId} cancellation failed; it stays queued and the cancellation is retried: ${error instanceof Error ? error.message : String(error)}`,
+							`Worker ${laneId} cancellation failed; it stays queued and the cancellation is retried: ${causeHeadline(error)}`,
 						);
 					}
 					throw error;
@@ -877,8 +841,6 @@ export class WorkerDelegationController {
 					? this.workerProjectionHeadroomSkipReason(contract)
 					: "orchestration_execution_contract_missing";
 			},
-			waitBlockedByCaller: (callerAgentId, targetAgentIds) =>
-				this.waitTargetsBlockedByCaller(callerAgentId, targetAgentIds),
 			yieldCallerForWait: (callerAgentId) => this.yieldWorkerForWait(callerAgentId),
 			subscribeReservationAvailability: (listener) => this.writeReservations.subscribeAvailability(listener),
 			timers: this.deps.getTimers().port("worker-wait"),
@@ -932,9 +894,7 @@ export class WorkerDelegationController {
 		this.terminalHandoffs = new WorkerTerminalHandoffCoordinator({
 			deliver: (handoff) => this.deliverTerminalHandoff(handoff),
 			onDeliveryError: (handoff, error) => {
-				this.safeWarn(
-					`Worker terminal handoff for ${handoff.record.laneId} failed: ${error instanceof Error ? error.message : String(error)}`,
-				);
+				this.safeWarn(`Worker terminal handoff for ${handoff.record.laneId} failed: ${causeHeadline(error)}`);
 			},
 		});
 		this.agentControl.reconcileSessionRootReplies();
@@ -957,10 +917,10 @@ export class WorkerDelegationController {
 			release: (release) => this.retryRetainedRelease(release),
 			reportFailure: (entry, error) =>
 				this.safeWarn(
-					`Retained worker ${entry.value.agentId} resource release failed again: ${releaseFailureCause(error)}`,
+					`Retained worker ${entry.value.agentId} resource release failed again: ${causeHeadline(error)}`,
 				),
 			reportListenerFailure: (error) =>
-				this.safeWarn(`Worker resource release wake failed: ${releaseFailureCause(error)}`),
+				this.safeWarn(`Worker resource release wake failed: ${causeHeadline(error)}`),
 		});
 		this.laneReleases = new AsyncRetainedReleases({
 			retryOwner: "worker delegation controller lane release",
@@ -973,7 +933,7 @@ export class WorkerDelegationController {
 			},
 			reportFailure: (entry, error) =>
 				this.safeWarn(
-					`Retired worker ${entry.value.agentId}'s worktree lane release failed again: ${releaseFailureCause(error)}`,
+					`Retired worker ${entry.value.agentId}'s worktree lane release failed again: ${causeHeadline(error)}`,
 				),
 		});
 		// A released hold or claim is what a refused start, a queued mailbox turn and a worker wait were waiting for.
@@ -1031,9 +991,7 @@ export class WorkerDelegationController {
 	}
 
 	private hasExecutingWorkerResources(laneId: string): boolean {
-		const attempt = this.lifecycle.getActiveAttempt(laneId);
-		const agentId = attempt?.agentId ?? attempt?.dispatch.logicalLaneId ?? laneId;
-		return !this.isSpecialistSettled(agentId);
+		return !this.isSpecialistSettled(workerIdForAttempt(this.lifecycle.getActiveAttempt(laneId)) ?? laneId);
 	}
 
 	private beginSpecialistExecution(agentId: string | undefined): () => void {
@@ -1061,23 +1019,20 @@ export class WorkerDelegationController {
 	}
 
 	private cancelUnleasedAndPublish(
-		lifecycle: WorkerLifecycle,
 		laneId: string,
 		reasonCode: string,
 		expectedAttemptId?: string,
 		detail?: string,
 	): { cancelled: boolean; record: LaneRecord | undefined } {
-		if (!this.ownsProjectLane(laneId)) return { cancelled: false, record: lifecycle.getRecord(laneId) };
-		const outcome = lifecycle.cancelUnleased(laneId, reasonCode, expectedAttemptId, detail);
+		if (!this.ownsProjectLane(laneId)) return { cancelled: false, record: this.lifecycle.getRecord(laneId) };
+		const outcome = this.lifecycle.cancelUnleased(laneId, reasonCode, expectedAttemptId, detail);
 		if (outcome.cancelled && outcome.record) {
 			try {
 				this.publishTerminalRecord(outcome.record);
 			} catch (error) {
 				// The durable cancellation is authoritative. Publication remains recoverable from its
 				// pending notification and must not make the scheduler requeue a terminal attempt.
-				this.safeWarn(
-					`Failed to publish canceled worker ${laneId}: ${error instanceof Error ? error.message : String(error)}`,
-				);
+				this.safeWarn(`Failed to publish canceled worker ${laneId}: ${causeHeadline(error)}`);
 			}
 			if (!this.deps.isDisposed()) this.scheduler.drain();
 		}
@@ -1098,18 +1053,13 @@ export class WorkerDelegationController {
 			if (!this.workerAbort.signal.aborted && !this.hasExecutingWorkerResources(laneId))
 				this.writeReservations.release(laneId);
 		} catch (error) {
-			this.safeWarn(
-				`Failed to release worker ${laneId} before cancellation: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.safeWarn(`Failed to release worker ${laneId} before cancellation: ${causeHeadline(error)}`);
 			throw error;
 		}
 		try {
-			return this.cancelUnleasedAndPublish(this.getWorkerLifecycle(), laneId, reasonCode, expectedAttemptId, detail)
-				.cancelled;
+			return this.cancelUnleasedAndPublish(laneId, reasonCode, expectedAttemptId, detail).cancelled;
 		} catch (error) {
-			this.safeWarn(
-				`Failed to cancel durable worker ${laneId}: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.safeWarn(`Failed to cancel durable worker ${laneId}: ${causeHeadline(error)}`);
 			throw error;
 		}
 	}
@@ -1165,7 +1115,7 @@ export class WorkerDelegationController {
 	}
 
 	recordTerminal(record: LaneRecord): void {
-		if (record.status === "queued" || record.status === "running") return;
+		if (isActiveLaneStatus(record.status)) return;
 		if (record.type === "worker") {
 			const terminal = this.resolveTerminalRecord(record);
 			const notification = this.lifecycle.getAttemptTerminalNotification(terminal.attempt.attemptId);
@@ -1215,7 +1165,7 @@ export class WorkerDelegationController {
 			usageReportId: `worker:${this.deps.getSessionId()}:${laneId}`,
 			createdAt: new Date().toISOString(),
 		};
-		const canceled = finalizeWorkerClaim(this.getWorkerLifecycle(), {
+		const canceled = finalizeWorkerClaim(this.lifecycle, {
 			handle: ledger.handle,
 			claim,
 			accepted: false,
@@ -1254,43 +1204,25 @@ export class WorkerDelegationController {
 		this.runTeardownStep("abort worker execution", () => this.workerAbort.abort());
 		// Abort makes further tool admission impossible. Seal every already-admitted mutation before
 		// restart suspension snapshots the conversation; the bounded executor may not resume in time.
-		for (const [laneId, ledger] of this.inFlightLedgers) {
-			try {
-				ledger.sealChangedFiles();
-			} catch (error) {
-				this.shutdownErrors.add(error);
-				this.safeWarn(
-					`Failed to seal worker mutation state ${laneId} during teardown: ${error instanceof Error ? error.message : String(error)}`,
-				);
-			}
-		}
+		for (const [laneId, ledger] of this.inFlightLedgers)
+			this.runTeardownStep(`seal worker mutation state ${laneId} during teardown`, ledger.sealChangedFiles);
 		// Bound attempts have an authoritative transcript and agent identity. A normal owner-session
 		// shutdown is an execution interruption, not an explicit worker cancellation: fence it into
 		// suspended state before the abort continuation can observe the signal.
-		try {
-			this.lifecycle.suspendBoundInProcessAttemptsForRestart(this.agentControl.getProcessOwnerId());
-		} catch (error) {
-			this.shutdownErrors.add(error);
-			this.safeWarn(
-				`Failed to persist worker restart suspension during teardown: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
+		this.runTeardownStep("persist worker restart suspension during teardown", () =>
+			this.lifecycle.suspendBoundInProcessAttemptsForRestart(this.agentControl.getProcessOwnerId()),
+		);
 		let records: LaneRecord[] = [];
-		try {
+		this.runTeardownStep("inspect durable worker records during teardown", () => {
 			records = this.lifecycle.getRecords();
-		} catch (error) {
-			this.shutdownErrors.add(error);
-			this.safeWarn(
-				`Failed to inspect durable worker records during teardown: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
+		});
 		for (const record of records) {
-			if (record.status !== "queued" && record.status !== "running") continue;
+			if (!isActiveLaneStatus(record.status)) continue;
 			let ownsLane = false;
 			let stays = false;
 			this.runTeardownStep(`inspect worker ${record.laneId} teardown ownership`, () => {
 				ownsLane = this.ownsProjectLane(record.laneId);
-				stays = attemptStaysAtClose(this.lifecycle.getActiveAttempt(record.laneId));
+				stays = attemptAwaitsDispatch(this.lifecycle.getActiveAttempt(record.laneId));
 			});
 			if (!ownsLane) continue;
 			const ledger = this.inFlightLedgers.get(record.laneId);
@@ -1302,28 +1234,18 @@ export class WorkerDelegationController {
 				continue;
 			}
 			if (!ledger) {
-				try {
+				this.runTeardownStep(`cancel durable worker ${record.laneId}`, () => {
 					const canceled = this.lifecycle.cancel(record.laneId, "session_disposed");
 					if (canceled) this.publishTerminalRecord(canceled);
-				} catch (error) {
-					this.shutdownErrors.add(error);
-					this.safeWarn(
-						`Failed to cancel durable worker ${record.laneId}: ${error instanceof Error ? error.message : String(error)}`,
-					);
-				}
+				});
 				continue;
 			}
 			this.inFlightLedgers.delete(record.laneId);
-			try {
+			this.runTeardownStep(`persist canceled worker claim ${record.laneId}`, () => {
 				this.publishTerminalRecord(
 					this.persistCancelledClaim(record.laneId, ledger, "canceled on session dispose", "session_disposed"),
 				);
-			} catch (error) {
-				this.shutdownErrors.add(error);
-				this.safeWarn(
-					`Failed to persist canceled worker claim ${record.laneId}: ${error instanceof Error ? error.message : String(error)}`,
-				);
-			}
+			});
 		}
 		this.inFlightLedgers.clear();
 
@@ -1418,8 +1340,7 @@ export class WorkerDelegationController {
 				);
 			}
 			this.runTeardownStep("clear worker conversation cache", () => this.conversations.clearCache());
-			for (const error of this.shutdownErrors)
-				this.safeWarn(`Worker shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+			for (const error of this.shutdownErrors) this.safeWarn(`Worker shutdown failed: ${causeHeadline(error)}`);
 			if (this.shutdownErrors.size > 0)
 				throw new AggregateError([...this.shutdownErrors], "Worker shutdown failed.");
 		});
@@ -1427,12 +1348,12 @@ export class WorkerDelegationController {
 		return shutdown.promise;
 	}
 
-	private runTeardownStep(label: string, step: () => void, errors = this.shutdownErrors): void {
+	private runTeardownStep(label: string, step: () => void, errors: Set<unknown> | "warn" = this.shutdownErrors): void {
 		try {
 			step();
 		} catch (error) {
-			errors.add(error);
-			this.safeWarn(`Failed to ${label}: ${error instanceof Error ? error.message : String(error)}`);
+			if (errors !== "warn") errors.add(error);
+			this.safeWarn(`Failed to ${label}: ${causeHeadline(error)}`);
 		}
 	}
 
@@ -1471,9 +1392,7 @@ export class WorkerDelegationController {
 			},
 			(error: unknown) => {
 				this.shutdownErrors.add(error);
-				this.safeWarn(
-					`Worker ${identity.attemptId} physical cleanup evidence failed: ${releaseFailureCause(error)}`,
-				);
+				this.safeWarn(`Worker ${identity.attemptId} physical cleanup evidence failed: ${causeHeadline(error)}`);
 			},
 		);
 	}
@@ -1488,17 +1407,13 @@ export class WorkerDelegationController {
 			const admissionSignal = signal ? AbortSignal.any([this.workerAbort.signal, signal]) : this.workerAbort.signal;
 			// The scheduler observes durable start/refusal as soon as runOnce returns. Preserve
 			// that prefix when admitted; only an actual replacement may defer preparation.
-			const immediate = admissionSignal.aborted
-				? undefined
-				: runtime.tryAdmitWork({ kind: "lane", label: "worker admission" });
+			const immediate = admissionSignal.aborted ? undefined : runtime.tryAdmitWork(WORKER_ADMISSION);
 			const runtimeLease =
 				immediate ??
-				(await runtime
-					.admitWork({ kind: "lane", label: "worker admission", signal: admissionSignal })
-					.catch((error: unknown) => {
-						if (admissionSignal.aborted) return undefined;
-						throw error;
-					}));
+				(await runtime.admitWork({ ...WORKER_ADMISSION, signal: admissionSignal }).catch((error: unknown) => {
+					if (admissionSignal.aborted) return undefined;
+					throw error;
+				}));
 			if (!runtimeLease) return aborted();
 			try {
 				runtimeLease.assertCurrent();
@@ -1521,10 +1436,6 @@ export class WorkerDelegationController {
 			for (const result of results) if (result.status === "rejected") this.shutdownErrors.add(result.reason);
 		}
 		if (finalizePhysicalCleanup) this.physicalCleanupClosed = true;
-	}
-
-	private getWorkerLifecycle(): WorkerLifecycle {
-		return this.lifecycle;
 	}
 
 	private getWorkerProfileResolver(): WorkerProfileResolver {
@@ -1553,7 +1464,7 @@ export class WorkerDelegationController {
 		return this.taskProfileStore;
 	}
 
-	private getTaskProfileWriter(): TaskProfileWriter {
+	getTaskProfileWriter(): TaskProfileWriter {
 		this.taskProfileWriter ??= new TaskProfileWriter({
 			agentDir: this.deps.getAgentDir(),
 			cwd: this.deps.getCwd(),
@@ -1571,10 +1482,7 @@ export class WorkerDelegationController {
 					inherited.shipment.profile,
 					this.deps.getSettingsManager().getWorkerDelegationSettings(),
 				);
-				return bindCompiledToolSurface(
-					inherited.shipment,
-					plan.toolManifests.map((manifest) => manifest.toolName),
-				).profile;
+				return bindCompiledToolSurface(inherited.shipment, plan).profile;
 			},
 		});
 		return this.taskProfileWriter;
@@ -1629,7 +1537,7 @@ export class WorkerDelegationController {
 		const modelPinPolicy = this.deps.getSettingsManager().getWorkerModelPinPolicy();
 		return previewWorkerModel({
 			foregroundModel,
-			pin: modelPinPolicy.status === "active" ? resolveWorkerModelPin(modelPinPolicy, role)?.binding : undefined,
+			pin: resolveWorkerModelPin(modelPinPolicy, role)?.binding,
 			routing: this.deps.getSettingsManager().getWorkerAccountRouting(),
 			role,
 			modelRegistry: this.deps.getModelRegistry(),
@@ -1649,9 +1557,7 @@ export class WorkerDelegationController {
 		const settings = this.deps.getSettingsManager().getWorkerDelegationSettings();
 		let base: ResolvedWorkerProfile | undefined;
 		if (settings.orchestrationProfile) {
-			const configured = this.resolveWorkerPreset({ instructions: "" }, settings);
-			if (!configured.ok) return false;
-			const bound = this.getWorkerProfileResolver().bindPreset(configured.preset);
+			const bound = this.getWorkerProfileResolver().resolve({ instructions: "" }, settings.orchestrationProfile);
 			if (!bound.ok) return false;
 			base = bound.resolved;
 		}
@@ -1714,74 +1620,55 @@ export class WorkerDelegationController {
 		recovery: Extract<PendingVerificationRecovery, { action: "dispatch" }>,
 	): WorkerRecoveryDispatchResult {
 		const runtime = runtimeGenerationAdmission(this.deps.getAgentDir());
-		const runtimeLease = runtime.tryAdmitWork({ kind: "lane", label: "recovered verifier admission" });
-		if (!runtimeLease) {
-			this.unsubscribeRuntimeRecovery ??= runtime.subscribeAvailability(() => {
-				if (runtime.isReplacing) return;
-				this.unsubscribeRuntimeRecovery?.();
-				this.unsubscribeRuntimeRecovery = undefined;
-				try {
-					this.drain();
-				} catch (error) {
-					this.safeWarn(
-						`Worker runtime recovery failed: ${error instanceof Error ? error.message : String(error)}`,
-					);
-				}
-			});
-			return { started: false, skipReason: "runtime_generation_replacing" };
-		}
-		try {
-			const legacyImplementation = recovery.verifierExecutionContract
-				? undefined
-				: this.resolveWorkerAdmission({
-						instructions: recovery.summary,
-						profileId: recovery.implementationProfileId,
-					});
-			const verifierProfileId =
-				recovery.verifierExecutionContract?.worker.profile.profileId ??
-				(legacyImplementation?.ok ? legacyImplementation.verifierShipment?.profile.profileId : undefined);
-			return verifierProfileId
-				? this.startInternal(
-						this.buildVerifierRequest({
-							subjectTaskId: recovery.subjectTaskId,
-							subjectAttemptId: recovery.subjectAttemptId,
-							verifierProfileId,
-							summary: recovery.summary,
-							artifactUris: recovery.artifactUris,
-						}),
-						recovery.verifierExecutionContract,
-					)
-				: { started: false, skipReason: "independent_verifier_unavailable" };
-		} finally {
-			runtimeLease.release();
-		}
-	}
-
-	private laneCapabilityProfile(model: Model<Api>): ModelCapabilityProfile {
-		return deriveModelCapabilityProfile({
-			contextWindow: model.contextWindow,
-			mode: this.deps.getSettingsManager().getModelCapabilitySettings().mode,
-		});
+		return runtime.runNow<WorkerRecoveryDispatchResult>(
+			{ kind: "lane", label: "recovered verifier admission" },
+			() => {
+				const legacyImplementation = recovery.verifierExecutionContract
+					? undefined
+					: this.resolveWorkerAdmission({
+							instructions: recovery.summary,
+							profileId: recovery.implementationProfileId,
+						});
+				const verifierProfileId =
+					recovery.verifierExecutionContract?.worker.profile.profileId ??
+					(legacyImplementation?.ok ? legacyImplementation.verifierShipment?.profile.profileId : undefined);
+				return verifierProfileId
+					? this.startInternal(
+							this.buildVerifierRequest({
+								subjectTaskId: recovery.subjectTaskId,
+								subjectAttemptId: recovery.subjectAttemptId,
+								verifierProfileId,
+								summary: recovery.summary,
+								artifactUris: recovery.artifactUris,
+							}),
+							recovery.verifierExecutionContract,
+						)
+					: { started: false, skipReason: "independent_verifier_unavailable" };
+			},
+			() => {
+				this.unsubscribeRuntimeRecovery ??= runtime.subscribeAvailability(() => {
+					if (runtime.isReplacing) return;
+					this.unsubscribeRuntimeRecovery?.();
+					this.unsubscribeRuntimeRecovery = undefined;
+					try {
+						this.drain();
+					} catch (error) {
+						this.safeWarn(`Worker runtime recovery failed: ${causeHeadline(error)}`);
+					}
+				});
+				return { started: false, skipReason: "runtime_generation_replacing" };
+			},
+		);
 	}
 
 	getProfileCatalog(): Array<{ profileId: string; role: string; description: string }> {
 		return this.getWorkerProfileResolver().catalog();
 	}
 
-	inspectTaskProfileOptions(): TaskProfileInspection {
-		return this.getTaskProfileWriter().inspectTaskProfileOptions();
-	}
-
-	createTaskProfile(input: TaskProfileCreateInput): TaskProfileCreateResult {
-		return this.getTaskProfileWriter().createTaskProfile(input);
-	}
-
-	private resolveWorkerPreset(
-		request: WorkerDelegationRequest,
-		settings: ResolvedWorkerDelegationSettings,
-	): { ok: true; preset: ResolvedWorkerProfilePreset } | { ok: false; skipReason: string } {
-		const resolved = this.getWorkerProfileResolver().resolvePreset(request, settings.orchestrationProfile);
-		return resolved.ok ? { ok: true, preset: resolved.resolved } : { ok: false, skipReason: resolved.reason };
+	previewWorkerContract(request: WorkerDelegationRequest): WorkerExecutionContract {
+		const admission = this.resolveWorkerAdmission(this.captureWorkerRequest(request));
+		if (!admission.ok) throw new Error(admission.skipReason);
+		return admission.executionContract;
 	}
 
 	private resolveRequiredVerifier(
@@ -1794,7 +1681,7 @@ export class WorkerDelegationController {
 		const modelPin = resolveWorkerModelPin(modelPinPolicy, "verifier");
 		const resolved = this.getWorkerProfileResolver().bindPreset(preset.resolved, modelPin?.binding);
 		if (!resolved.ok) {
-			const reason = modelPin ? pinnedModelSkipReason("verifier", resolved.reason) : resolved.reason;
+			const reason = pinnedModelSkipReason(modelPin, "verifier", resolved.reason);
 			return { ok: false, skipReason: `independent_verifier_unavailable:${reason}` };
 		}
 		// Fresh verifier profiles pass through the same shipment admission owner as fresh workers.
@@ -1841,20 +1728,9 @@ export class WorkerDelegationController {
 		return decision.ok ? undefined : decision.reasonCode;
 	}
 
-	private requiredAgentSlotsForAdmission(
-		request: WorkerDelegationRequest,
-		admission: Extract<WorkerAdmission, { ok: true }>,
-	): number {
-		const pendingVerifierSubjects = pendingVerifierSubjectTaskIds(this.lifecycle.getTaskRuntimeSnapshot());
-		if (
-			isCurrentVerificationSubject(
-				this.lifecycle.getTaskRuntimeSnapshot(),
-				request.verificationOfTaskId,
-				request.verificationOfAttemptId,
-			)
-		)
-			pendingVerifierSubjects.delete(request.verificationOfTaskId!);
-		return (request.attemptOf ? 0 : 1) + pendingVerifierSubjects.size + (admission.verifierShipment ? 1 : 0);
+	private requiredAgentSlotsForAdmission(request: WorkerDelegationRequest, admission: FreshWorkerAdmission): number {
+		const pending = pendingVerifierSlots(this.lifecycle.getTaskRuntimeSnapshot(), [request]);
+		return (request.attemptOf ? 0 : 1) + pending + (admission.verifierShipment ? 1 : 0);
 	}
 
 	/** Single admission contract shared by enqueue, scheduler revalidation, and execution. */
@@ -1880,7 +1756,8 @@ export class WorkerDelegationController {
 				isMetered: (model) => isMeteredSpend(model, this.deps.getModelRegistry()),
 				requiredVerifier: (profile, policy) => this.resolveRequiredVerifier(profile, policy),
 				plan: (profile, settings) => this.buildWorkerExecutionPlan(profile, settings),
-				systemPromptMaxChars: (model) => this.laneCapabilityProfile(model).systemPromptMaxChars,
+				systemPromptMaxChars: (model) =>
+					configuredModelCapabilityProfile(model, this.deps.getSettingsManager()).systemPromptMaxChars,
 			},
 			request,
 		);
@@ -1923,12 +1800,7 @@ export class WorkerDelegationController {
 		if (!instructions.trim()) return { ok: false, skipReason: "missing_instructions" };
 		let subscriptions: readonly HostEventSubscriptionInput[];
 		try {
-			subscriptions = hostEventArray(
-				request.subscriptions ?? [],
-				MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-				parseHostEventSubscriptionInput,
-				"worker subscriptions",
-			);
+			subscriptions = parseHostEventSubscriptions(request.subscriptions ?? [], "worker subscriptions");
 		} catch {
 			return { ok: false, skipReason: "worker_subscriptions_invalid" };
 		}
@@ -1975,15 +1847,10 @@ export class WorkerDelegationController {
 			return { ok: false, skipReason: "orchestration_execution_contract_mismatch" };
 		}
 		let authority = request.authority;
-		if (!pinnedContract && authority) {
-			try {
-				authority = parseWorkerDelegationAuthorityRequest(authority);
-			} catch (error) {
-				return {
-					ok: false,
-					skipReason: `orchestration_authority_invalid:${error instanceof Error ? error.message : String(error)}`,
-				};
-			}
+		if (!pinnedContract) {
+			const parsed = admitWorkerAuthority(authority);
+			if (!parsed.ok) return parsed;
+			authority = parsed.authority;
 		}
 		let baseShipment: ResolvedWorkerProfile | undefined;
 		let basePreset: ResolvedWorkerProfilePreset | undefined;
@@ -1991,23 +1858,21 @@ export class WorkerDelegationController {
 			const pinned = this.modelFailover.resolveContract(pinnedContract.worker, admittedAttempt);
 			if (!pinned.ok) return { ok: false, skipReason: pinned.reason };
 			baseShipment = pinned.resolved;
-		} else if (reuseContract) {
-			const reused = this.getWorkerProfileResolver().resolveContract(reuseContract.worker);
-			if (!reused.ok) return { ok: false, skipReason: reused.reason };
-			baseShipment = reused.resolved;
-		} else if (!request.profileId && parentContract) {
-			const inherited = this.getWorkerProfileResolver().resolveContract(parentContract.worker);
-			if (!inherited.ok) return { ok: false, skipReason: inherited.reason };
-			baseShipment = inherited.resolved;
-		} else if (request.profileId || settings.orchestrationProfile) {
-			const configured = this.resolveWorkerPreset(request, settings);
-			if (!configured.ok) return configured;
-			basePreset = configured.preset;
+		} else {
+			const inherited = reuseContract ?? (!request.profileId ? parentContract : undefined);
+			if (inherited) {
+				const resolved = this.getWorkerProfileResolver().resolveContract(inherited.worker);
+				if (!resolved.ok) return { ok: false, skipReason: resolved.reason };
+				baseShipment = resolved.resolved;
+			} else if (request.profileId || settings.orchestrationProfile) {
+				const configured = this.getWorkerProfileResolver().resolvePreset(request, settings.orchestrationProfile);
+				if (!configured.ok) return { ok: false, skipReason: configured.reason };
+				basePreset = configured.resolved;
+			}
 		}
 		const effectiveRole: WorkerRole =
 			authority?.role ?? baseShipment?.profile.role ?? basePreset?.profile.role ?? defaultWorkerRole(authority);
 		const modelPin = resolveWorkerModelPin(modelPinPolicy, effectiveRole, request);
-		const pinLabel = modelPin?.tier === "leader" ? "leader" : effectiveRole; // refusals name the pin that refused
 		// Not blocked: a roles-only policy can leave an unlisted role unpinned; its explicit model is recorded.
 		const modelPinBypass: WorkerRole | undefined = isPinBypass(modelPinPolicy, effectiveRole, request)
 			? effectiveRole
@@ -2017,7 +1882,7 @@ export class WorkerDelegationController {
 			if (!bound.ok) {
 				return {
 					ok: false,
-					skipReason: modelPin ? pinnedModelSkipReason(pinLabel, bound.reason) : bound.reason,
+					skipReason: pinnedModelSkipReason(modelPin, effectiveRole, bound.reason),
 				};
 			}
 			baseShipment = bound.resolved;
@@ -2039,15 +1904,8 @@ export class WorkerDelegationController {
 					...(request.delegationLimits ? { delegationLimits: request.delegationLimits } : {}),
 					...(request.reportsProgress ? { reportsProgress: true } : {}),
 				});
-		if (!adaptive.ok) {
-			return {
-				ok: false,
-				skipReason:
-					modelPin && adaptive.reason.startsWith("orchestration_model_unavailable:")
-						? pinnedModelSkipReason(pinLabel, adaptive.reason)
-						: adaptive.reason,
-			};
-		}
+		if (!adaptive.ok)
+			return { ok: false, skipReason: pinnedModelSkipReason(modelPin, effectiveRole, adaptive.reason) };
 		let shipment = adaptive.shipment;
 		if (
 			request.requireExactModel &&
@@ -2069,12 +1927,8 @@ export class WorkerDelegationController {
 			return { ok: false, skipReason: "recursive_delegation_cycle" };
 		}
 		const verifierSubject = request.verificationOfTaskId !== undefined || request.reviewOf !== undefined;
-		if (verifierSubject && shipment.profile.role !== "verifier") {
-			return { ok: false, skipReason: "verification_profile_role_mismatch" };
-		}
-		if (!verifierSubject && shipment.profile.role === "verifier") {
-			return { ok: false, skipReason: "verifier_profile_requires_runtime_dispatch" };
-		}
+		const roleRefusal = workerProfileRoleRefusal(shipment.profile, verifierSubject);
+		if (roleRefusal) return { ok: false, skipReason: roleRefusal };
 		let verifierShipment: ResolvedWorkerProfile | undefined;
 		const verifierContract = pinnedContract?.verifier ?? reuseContract?.verifier;
 		if (verifierContract) {
@@ -2088,6 +1942,8 @@ export class WorkerDelegationController {
 			if (!verifier.ok) return verifier;
 			verifierShipment = verifier.shipment;
 		}
+		if (verifierShipment && request.turnScopedWorkspace)
+			return { ok: false, skipReason: "independent_verifier_requires_durable_workspace" };
 		if (verifierShipment && parentContract) {
 			const verifierBoundary = parentContract.verifier ?? parentContract.worker;
 			const narrowed = narrowWorkerShipmentContext(verifierShipment, verifierBoundary);
@@ -2097,7 +1953,8 @@ export class WorkerDelegationController {
 		if (verifierShipment && this.deps.isModelAllowed?.(verifierShipment.model) === false) {
 			return { ok: false, skipReason: "independent_verifier_unavailable:worker_model_disallowed" };
 		}
-		if (!this.laneCapabilityProfile(shipment.model).backgroundLanesEnabled) {
+		const capability = configuredModelCapabilityProfile(shipment.model, this.deps.getSettingsManager());
+		if (!capability.backgroundLanesEnabled) {
 			return { ok: false, skipReason: "model_delegation_unsupported" };
 		}
 		// The model-facing delegate surface cannot name profile resources. An absent or empty
@@ -2107,9 +1964,7 @@ export class WorkerDelegationController {
 		const requestedResourcePointerIds = request.taskContext?.resourcePointerIds ?? [];
 		const selectedResources = selectWorkerResourcePointers(
 			shipment.resourcePointers,
-			requestedResourcePointerIds.length > 0
-				? requestedResourcePointerIds
-				: shipment.resourcePointers.map((pointer) => pointer.id),
+			requestedResourcePointerIds.length ? requestedResourcePointerIds : undefined,
 		);
 		if (!selectedResources.ok) return { ok: false, skipReason: selectedResources.reason };
 		const currentExecutionPlan = this.buildWorkerExecutionPlan(shipment.profile, settings, executionCwd);
@@ -2139,10 +1994,7 @@ export class WorkerDelegationController {
 			}
 		}
 		if (!pinnedContract) {
-			shipment = bindCompiledToolSurface(
-				shipment,
-				currentExecutionPlan.toolManifests.map((manifest) => manifest.toolName),
-			);
+			shipment = bindCompiledToolSurface(shipment, currentExecutionPlan);
 		}
 		const inheritedAuthority = pinnedContract?.worker.authority ?? parentContract?.worker.authority;
 		const executionPlan =
@@ -2189,24 +2041,17 @@ export class WorkerDelegationController {
 			? this.buildWorkerExecutionPlan(verifierShipment.profile, settings, executionCwd)
 			: undefined;
 		if (!pinnedContract && verifierShipment && verifierExecutionPlan) {
-			verifierShipment = bindCompiledToolSurface(
-				verifierShipment,
-				verifierExecutionPlan.toolManifests.map((manifest) => manifest.toolName),
-			);
+			verifierShipment = bindCompiledToolSurface(verifierShipment, verifierExecutionPlan);
 		}
-		if (verifierShipment) {
-			shipment = bindCompiledVerifierIdentity(shipment, verifierShipment.profile.profileId);
-		}
-		// A pinned contract already carries the soul its worker was admitted with; only a new worker takes the bot's.
-		if (!pinnedContract && request.botSoul !== undefined) {
-			const withSoul = bindBotSoul(
-				shipment,
-				request.botSoul,
-				this.laneCapabilityProfile(shipment.model).systemPromptMaxChars,
-			);
-			if (!withSoul.ok) return withSoul;
-			shipment = withSoul.shipment;
-		}
+		// A pinned worker retains its admitted soul.
+		const compiled = bindCompiledWorker(
+			shipment,
+			verifierShipment,
+			pinnedContract ? undefined : request.botSoul,
+			capability.systemPromptMaxChars,
+		);
+		if (!compiled.ok) return compiled;
+		shipment = compiled.shipment;
 		const inheritedVerifierAuthority =
 			pinnedContract?.verifier?.authority ?? parentContract?.verifier?.authority ?? parentContract?.worker.authority;
 		const boundedVerifierExecutionPlan =
@@ -2222,20 +2067,11 @@ export class WorkerDelegationController {
 		}
 		const executionContract =
 			pinnedContract ??
-			createWorkerExecutionContract({
-				worker: {
-					...shipment,
-					authority: workerExecutionAuthorityFromPlan(executionPlan),
-				},
-				...(verifierShipment
-					? {
-							verifier: {
-								...verifierShipment,
-								authority: workerExecutionAuthorityFromPlan(boundedVerifierExecutionPlan!),
-							},
-						}
-					: {}),
-			});
+			workerExecutionContractFromPlans(
+				shipment,
+				executionPlan,
+				verifierShipment ? { shipment: verifierShipment, plan: boundedVerifierExecutionPlan! } : undefined,
+			);
 		return this.writeReservations.validateAdmission({
 			ok: true,
 			instructions,
@@ -2279,9 +2115,7 @@ export class WorkerDelegationController {
 		try {
 			this.deps.appendLaneRecordSnapshot(record);
 		} catch (error) {
-			this.safeWarn(
-				`Worker terminal snapshot projection failed for ${record.laneId}: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.safeWarn(`Worker terminal snapshot projection failed for ${record.laneId}: ${causeHeadline(error)}`);
 		}
 		emitWorkerTerminalTelemetry(this.deps.emitAutonomyTelemetry, (m) => this.safeWarn(m), record);
 	}
@@ -2308,16 +2142,12 @@ export class WorkerDelegationController {
 		try {
 			this.notifications.statusChanged();
 		} catch (error) {
-			this.safeWarn(
-				`Worker terminal status observer failed for ${handoff.record.laneId}: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.safeWarn(`Worker terminal status observer failed for ${handoff.record.laneId}: ${causeHeadline(error)}`);
 		}
 		try {
 			this.agentControl.signalStateChanged();
 		} catch (error) {
-			this.safeWarn(
-				`Worker terminal state observer failed for ${handoff.record.laneId}: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.safeWarn(`Worker terminal state observer failed for ${handoff.record.laneId}: ${causeHeadline(error)}`);
 		}
 		return "delivered";
 	}
@@ -2338,7 +2168,7 @@ export class WorkerDelegationController {
 		const current = projectWorkerAttemptLaneRecord(snapshot, attempt.attemptId);
 		if (!current || !isLaneTerminalStatus(current.status))
 			throw new Error(`Worker attempt ${attempt.attemptId} has no terminal projection.`);
-		const childAgentId = attempt.agentId ?? attempt.dispatch.logicalLaneId ?? record.laneId;
+		const childAgentId = workerIdForAttempt(attempt) ?? record.laneId;
 		return {
 			record: current,
 			attempt,
@@ -2381,9 +2211,7 @@ export class WorkerDelegationController {
 			try {
 				terminal = this.resolveTerminalRecord(input);
 			} catch (error) {
-				this.safeWarn(
-					`Worker terminal recovery retained invalid identity: ${error instanceof Error ? error.message : String(error)}`,
-				);
+				this.safeWarn(`Worker terminal recovery retained invalid identity: ${causeHeadline(error)}`);
 				continue;
 			}
 			const { record, attempt, childAgentId, parentAgentId } = terminal;
@@ -2412,7 +2240,7 @@ export class WorkerDelegationController {
 				}
 			} catch (error) {
 				this.safeWarn(
-					`Worker terminal handoff recovery was retained durably but not adopted: ${error instanceof Error ? error.message : String(error)}`,
+					`Worker terminal handoff recovery was retained durably but not adopted: ${causeHeadline(error)}`,
 				);
 			}
 		}
@@ -2471,15 +2299,13 @@ export class WorkerDelegationController {
 				attemptId: record.attemptId,
 			});
 		} catch (error) {
-			this.safeWarn(
-				`Failed to settle verified worker claim ${record.laneId}: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.safeWarn(`Failed to settle verified worker claim ${record.laneId}: ${causeHeadline(error)}`);
 		}
 	}
 
 	/** Every fan-out group in the durable ledger, derived on demand; there is no second record of a group. */
 	getFanoutGroups(): FanoutGroupReport[] {
-		return deriveFanoutGroups(this.getWorkerLifecycle().getTaskRuntimeSnapshot()).map((group) => {
+		return deriveFanoutGroups(this.lifecycle.getTaskRuntimeSnapshot()).map((group) => {
 			const failures = [...this.raceCancelFailures.values()].filter((failure) => failure.groupId === group.groupId);
 			return failures.length === 0
 				? group
@@ -2510,7 +2336,7 @@ export class WorkerDelegationController {
 			this.agentControl.cancelWorkerAgent(loser.agentId, reasonCode);
 			this.raceCancelFailures.delete(loser.laneId);
 		} catch (error) {
-			const reason = error instanceof Error ? error.message : String(error);
+			const reason = causeHeadline(error);
 			this.raceCancelFailures.set(loser.laneId, { ...loser, attempts, reason });
 			this.safeWarn(
 				`Fan-out ${loser.groupId} candidate ${loser.memberId} could not be cancelled after the race was won (attempt ${attempts}); it keeps running: ${reason}`,
@@ -2525,7 +2351,7 @@ export class WorkerDelegationController {
 	 */
 	private retryRaceCancels(): void {
 		if (this.raceCancelFailures.size === 0) return;
-		const groups = deriveFanoutGroups(this.getWorkerLifecycle().getTaskRuntimeSnapshot());
+		const groups = deriveFanoutGroups(this.lifecycle.getTaskRuntimeSnapshot());
 		for (const failure of [...this.raceCancelFailures.values()]) {
 			const group = groups.find((candidate) => candidate.groupId === failure.groupId);
 			const member = group?.members.find((candidate) => candidate.laneId === failure.laneId);
@@ -2591,9 +2417,7 @@ export class WorkerDelegationController {
 				});
 				this.terminalHandoffs.signal();
 			} catch (error) {
-				this.safeWarn(
-					`Worker terminal handoff retention for ${record.laneId} failed: ${error instanceof Error ? error.message : String(error)}`,
-				);
+				this.safeWarn(`Worker terminal handoff retention for ${record.laneId} failed: ${causeHeadline(error)}`);
 			}
 			return;
 		}
@@ -2609,14 +2433,9 @@ export class WorkerDelegationController {
 	 * future recovery read to receive the handoff. Repeated late cancellation paths are inert via
 	 * the attempt-id publication fence above.
 	 */
-	private cancelAndPublish(
-		lifecycle: WorkerLifecycle,
-		laneId: string,
-		reasonCode: string,
-		detail?: string,
-	): LaneRecord | undefined {
+	private cancelAndPublish(laneId: string, reasonCode: string, detail?: string): LaneRecord | undefined {
 		if (!this.ownsProjectLane(laneId)) return undefined;
-		const record = lifecycle.cancel(laneId, reasonCode, detail);
+		const record = this.lifecycle.cancel(laneId, reasonCode, detail);
 		if (record) this.publishTerminalRecord(record);
 		if (record && !this.deps.isDisposed()) this.scheduler.drain();
 		return record;
@@ -2624,13 +2443,12 @@ export class WorkerDelegationController {
 
 	/** Running workers holding a slot: a worker yielded while it waits on another gives its slot back meanwhile. */
 	private runningSlotCount(): number {
-		const snapshot = this.getWorkerLifecycle().getTaskRuntimeSnapshot();
-		const { held, pruned } = this.fleet.heldYields((attemptId) => {
-			const status = snapshot.attempts[attemptId]?.status;
-			return status === "leased" || status === "running";
-		});
+		const snapshot = this.lifecycle.getTaskRuntimeSnapshot();
+		const { held, pruned } = this.fleet.heldYields((attemptId) =>
+			isLeasedOrRunningAttemptStatus(snapshot.attempts[attemptId]?.status),
+		);
 		for (const attemptId of pruned) this.yieldedWriteReservations.delete(attemptId);
-		return Math.max(0, this.getWorkerLifecycle().getRunningCount() - held);
+		return Math.max(0, this.lifecycle.getRunningCount() - held);
 	}
 
 	/** How many more workers on this admission's model the fleet has room for, now. */
@@ -2651,29 +2469,11 @@ export class WorkerDelegationController {
 		return this.fleet;
 	}
 
-	private waitTargetsBlockedByCaller(callerAgentId: string, targetAgentIds: readonly string[]): string[] {
-		const caller = this.lifecycle.getAgent(callerAgentId);
-		const callerAttempt = caller ? this.lifecycle.getLatestAgentAttempt(caller.agentId) : undefined;
-		if (!callerAttempt || (callerAttempt.status !== "leased" && callerAttempt.status !== "running")) return [];
-		const blockedAgentIds: string[] = [];
-		for (const targetAgentId of targetAgentIds) {
-			const target = this.lifecycle.getAgent(targetAgentId);
-			const targetAttempt = target ? this.lifecycle.getLatestAgentAttempt(target.agentId) : undefined;
-			if (
-				targetAttempt?.status === "queued" &&
-				this.writeReservations.isBlockedBy(targetAttempt.taskId, callerAttempt.taskId)
-			) {
-				blockedAgentIds.push(targetAgentId);
-			}
-		}
-		return blockedAgentIds;
-	}
-
 	private yieldWorkerForWait(callerAgentId: string): () => boolean {
 		const caller = this.lifecycle.getAgent(callerAgentId);
 		if (!caller) return () => true;
 		const attempt = this.lifecycle.getLatestAgentAttempt(caller.agentId);
-		if (!attempt || (attempt.status !== "leased" && attempt.status !== "running")) return () => true;
+		if (!attempt || !isLeasedOrRunningAttemptStatus(attempt.status)) return () => true;
 		const existingYields = this.fleet.yieldedCount(attempt.attemptId) ?? 0;
 		if (existingYields === 0 && attempt.lease) {
 			const yieldedReservation = this.writeReservations.yieldForWait(
@@ -2714,7 +2514,7 @@ export class WorkerDelegationController {
 				if (
 					!this.deps.isDisposed() &&
 					current?.attemptId === attempt.attemptId &&
-					(current.status === "leased" || current.status === "running")
+					isLeasedOrRunningAttemptStatus(current.status)
 				) {
 					const yieldedReservation = this.yieldedWriteReservations.get(attempt.attemptId);
 					if (yieldedReservation) {
@@ -2757,12 +2557,12 @@ export class WorkerDelegationController {
 	}
 
 	/** The facts the fleet's admission bridge decides a queued lane's dispatch on (`fleet/admission-bridge.ts`). */
-	private dispatchAdmissionPort(): WorkerDispatchAdmissionPort<Extract<WorkerAdmission, { ok: true }>> {
+	private dispatchAdmissionPort(): WorkerDispatchAdmissionPort<FreshWorkerAdmission> {
 		return {
 			getAgentDir: () => this.deps.getAgentDir(),
 			deferRetryIfNeeded: (record, request) => this.recovery.deferRetryIfNeeded(record, request),
-			getActiveAttempt: (laneId) => this.getWorkerLifecycle().getActiveAttempt(laneId),
-			getAttemptDispatchReadiness: (attemptId) => this.getWorkerLifecycle().getAttemptDispatchReadiness(attemptId),
+			getActiveAttempt: (laneId) => this.lifecycle.getActiveAttempt(laneId),
+			getAttemptDispatchReadiness: (attemptId) => this.lifecycle.getAttemptDispatchReadiness(attemptId),
 			resolveAdmission: (request, attempt) =>
 				this.resolveWorkerAdmission(request, attempt.dispatch.executionContract, undefined, attempt),
 			modelOf: (admission) => admission.shipment.model,
@@ -2780,20 +2580,26 @@ export class WorkerDelegationController {
 	}
 
 	private withWaitReasons(records: LaneRecord[]): LaneRecord[] {
-		return withLiveWorkerQueue(records, this.scheduler, this.lifecycle.getTaskRuntimeSnapshot().tasks, (laneId) => {
-			const running = this.inFlightLedgers.get(laneId);
-			return (
-				running && {
+		const view = {
+			tasks: this.lifecycle.getTaskRuntimeSnapshot().tasks,
+			ranks: this.scheduler.queueRanks(),
+			usageOf: (laneId: string) => {
+				const running = this.inFlightLedgers.get(laneId);
+				if (!running) return undefined;
+				return {
 					...running.getUsage(),
-					isolation: this.laneIsolation?.isLaneDirectory(running.cwd) ? "worktree" : "shared",
-				}
-			);
-		});
+					isolation: this.laneIsolation?.isLaneDirectory(running.cwd)
+						? ("worktree" as const)
+						: ("shared" as const),
+				};
+			},
+		};
+		return records.map((record) => withWorkerQueueState(record, this.scheduler, view));
 	}
 
 	/** Effective tool and capability grant of a lane's selected attempt, for the parent's start/status views. */
 	getWorkerGrant(laneId: string): WorkerGrantSummary | undefined {
-		const attempt = this.getWorkerLifecycle().getActiveAttempt(laneId);
+		const attempt = this.lifecycle.getActiveAttempt(laneId);
 		const authority = attempt?.dispatch.executionContract?.worker.authority;
 		if (!attempt || !authority) return undefined;
 		const maxCostUsd = costCeilingUsd(authority.budget, this.costBounds.isMeteredAttempt(attempt));
@@ -2809,19 +2615,10 @@ export class WorkerDelegationController {
 
 	private workerProjectionHeadroomSkipReason(
 		contract: WorkerExecutionContract,
-		verificationOfTaskId?: string,
-		verificationOfAttemptId?: string,
+		request?: WorkerDelegationRequest,
 	): string | undefined {
-		const pendingVerifierSubjects = pendingVerifierSubjectTaskIds(this.lifecycle.getTaskRuntimeSnapshot());
-		if (
-			isCurrentVerificationSubject(
-				this.lifecycle.getTaskRuntimeSnapshot(),
-				verificationOfTaskId,
-				verificationOfAttemptId,
-			)
-		)
-			pendingVerifierSubjects.delete(verificationOfTaskId!);
-		const slots = 1 + pendingVerifierSubjects.size + (contract.verifier ? 1 : 0);
+		const pending = pendingVerifierSlots(this.lifecycle.getTaskRuntimeSnapshot(), request ? [request] : undefined);
+		const slots = 1 + pending + (contract.verifier ? 1 : 0);
 		try {
 			this.lifecycle.ledger.runtime.assertProjectionHeadroom({ tasks: slots, attempts: slots });
 			return undefined;
@@ -2835,17 +2632,14 @@ export class WorkerDelegationController {
 		requestQueueSlots: 0 | 1,
 		unpersistedVerifierSlots: 0 | 1,
 	): string | undefined {
-		const pendingVerifierSubjects = pendingVerifierSubjectTaskIds(this.lifecycle.getTaskRuntimeSnapshot());
-		if (
-			isCurrentVerificationSubject(
-				this.lifecycle.getTaskRuntimeSnapshot(),
-				request.verificationOfTaskId,
-				request.verificationOfAttemptId,
-			)
-		)
-			pendingVerifierSubjects.delete(request.verificationOfTaskId!);
+		if (requestQueueSlots) {
+			if (request.turnScopedWorkspace) return "worker_requires_immediate_start";
+			if (!this.scheduler.hasQueueCapacity(request.verificationOfTaskId !== undefined))
+				return "worker_dispatch_queue_full";
+		}
+		const pending = pendingVerifierSlots(this.lifecycle.getTaskRuntimeSnapshot(), [request]);
 		const remainingQueueSlots = this.fleet.readyWindow() - this.scheduler.queuedCount;
-		return requestQueueSlots + pendingVerifierSubjects.size + unpersistedVerifierSlots > remainingQueueSlots
+		return requestQueueSlots + pending + unpersistedVerifierSlots > remainingQueueSlots
 			? "worker_dispatch_queue_full"
 			: undefined;
 	}
@@ -3017,8 +2811,7 @@ export class WorkerDelegationController {
 		if (headroomSkipReason) return { ok: false, skipReason: headroomSkipReason };
 		const projectionHeadroomSkipReason = this.workerProjectionHeadroomSkipReason(
 			admission.executionContract,
-			request.verificationOfTaskId,
-			request.verificationOfAttemptId,
+			request,
 		);
 		if (projectionHeadroomSkipReason) return { ok: false, skipReason: projectionHeadroomSkipReason };
 		const queueReservationSkipReason = this.workerQueueReservationSkipReason(
@@ -3121,8 +2914,7 @@ export class WorkerDelegationController {
 			return false;
 		}
 		// A named target must be the specialist that actually owns the admitted task.
-		const admittedAgentId = admitted.agentId ?? admitted.dispatch.logicalLaneId;
-		if (request.reuseAgentId && request.reuseAgentId !== admittedAgentId) return false;
+		if (request.reuseAgentId && request.reuseAgentId !== workerIdForAttempt(admitted)) return false;
 		// Replay compares the admitted command's declaration, not a newly captured parent snapshot.
 		// Missing historical evidence cannot prove equality to a current command.
 		if (admitted.dispatch.controlForkMode !== JSON.stringify(this.workerContextForkMode(request, admittedContract))) {
@@ -3172,7 +2964,7 @@ export class WorkerDelegationController {
 	 * specialist, so a lane is never matched through another worker. Resolved before the decision because it reads git.
 	 */
 	private async laneSpecialistRepositories(
-		admission: Extract<WorkerAdmission, { ok: true }>,
+		admission: FreshWorkerAdmission,
 		memo: Map<string, Promise<string | undefined>>,
 	): Promise<{ candidate: string | undefined; specialists: Map<string, string> }> {
 		// Each lane path (and the candidate's directory) is resolved through git at most once per start.
@@ -3207,14 +2999,12 @@ export class WorkerDelegationController {
 
 	private prepareWorkerAttempt(
 		request: WorkerDelegationRequest,
-		admission: Extract<WorkerAdmission, { ok: true }>,
+		admission: FreshWorkerAdmission,
 		existingRecord?: LaneRecord,
 	): PreparedWorkerAttempt {
-		const lifecycle = this.getWorkerLifecycle();
+		const lifecycle = this.lifecycle;
 		if (existingRecord) {
 			return {
-				executionPlan: admission.executionPlan,
-				lifecycle,
 				record: existingRecord,
 				attempt: lifecycle.getActiveAttempt(existingRecord.laneId),
 			};
@@ -3226,11 +3016,11 @@ export class WorkerDelegationController {
 			admission.executionPlan.toolManifests.some((manifest) => manifest.toolName === "zoom");
 		const birth = request.modelTransfer ? { view: false, messages: [] } : this.workerBirth(request, mode, canZoom);
 		const project = this.projectSelections.get(request);
+		const allocation = project?.admission.kind === "allocated" ? project.admission.allocation : undefined;
 		const prepare = (birthContextForkReference: WorkerContextForkReference, laneId: string) => {
 			assertWorkerReceiptAdmission(request.receiptOrigin);
 			if (admission.knowledgeGrant && !admission.knowledgeGrant.isCurrent())
 				throw new Error("worker_knowledge_stale");
-			const allocation = project?.admission.kind === "allocated" ? project.admission.allocation : undefined;
 			const controlMessageId =
 				this.controlMessageIdFor(request.messageReplayKey) ??
 				(allocation ? `project-setup:${allocation.allocationId}` : undefined);
@@ -3275,7 +3065,7 @@ export class WorkerDelegationController {
 				laneId,
 			);
 			if (project) project.consumed = true;
-			if (project?.admission.kind === "allocated") this.projectAgents.set(laneId, project);
+			if (project && allocation) this.projectAgents.set(laneId, project);
 			const ownerEpoch = this.deps.getCurrentSubmissionEpoch?.();
 			if (ownerEpoch !== undefined) this.notifications.noteAttemptOwnerEpoch(value.attempt.attemptId, ownerEpoch);
 			return value;
@@ -3287,11 +3077,7 @@ export class WorkerDelegationController {
 			const source = snapshot.tasks[request.attemptOf.taskId];
 			const birthOfSource = snapshot.attempts[source?.attemptIds.at(-1) ?? ""]?.dispatch.birthContextForkReference;
 			if (!birthOfSource) throw new RungRefusedError("source_state_changed", "worker_rung_source_unavailable");
-			return {
-				executionPlan: admission.executionPlan,
-				lifecycle,
-				...prepare(birthOfSource, request.attemptOf.taskId),
-			};
+			return prepare(birthOfSource, request.attemptOf.taskId);
 		}
 		if (project?.admission.kind === "claimed") {
 			const imported = project.admission;
@@ -3314,10 +3100,9 @@ export class WorkerDelegationController {
 					logicalAgentId: imported.reference.logicalAgentId,
 				},
 			});
-			return { executionPlan: admission.executionPlan, lifecycle, ...value };
+			return value;
 		}
-		const allocation = project?.admission.kind === "allocated" ? project.admission.allocation : undefined;
-		const captured = allocateWorkerBirth(
+		return allocateWorkerBirth(
 			lifecycle,
 			this.contextForks,
 			request,
@@ -3327,33 +3112,18 @@ export class WorkerDelegationController {
 			prepare,
 			(capture) => (allocation ? this.projectDirectory.withPreparationScope(allocation, capture) : capture()),
 		);
-		return { executionPlan: admission.executionPlan, lifecycle, ...captured };
 	}
 
-	private enqueuePreparedWorkerAttempt(
-		record: LaneRecord,
-		request: WorkerDelegationRequest,
-		profileId: string,
-		priority: boolean,
-	): string | undefined {
-		try {
-			this.scheduler.enqueue(record, { ...request, profileId }, false, priority);
-			return undefined;
-		} catch (error) {
-			const reasonCode =
-				error instanceof Error && error.message === "worker_dispatch_queue_full"
-					? "worker_dispatch_queue_full"
-					: "worker_dispatch_enqueue_error";
-			this.cancelAndPublish(this.lifecycle, record.laneId, reasonCode);
-			this.safeWarn(`Worker dispatch enqueue failed: ${error instanceof Error ? error.message : String(error)}`);
-			return reasonCode;
-		}
+	private rejectPrepared(prepared: PreparedWorkerAttempt, skipReason: string, warning?: string) {
+		this.cancelAndPublish(prepared.record.laneId, skipReason);
+		if (warning) this.safeWarn(warning);
+		return { started: false, skipReason } as const;
 	}
 
 	private queuePreparedWorkerAttempt(
 		prepared: PreparedWorkerAttempt,
 		request: WorkerDelegationRequest,
-		admission: Extract<WorkerAdmission, { ok: true }>,
+		admission: FreshWorkerAdmission,
 		options: {
 			ensureAgent?: boolean;
 			drain?: boolean;
@@ -3362,32 +3132,27 @@ export class WorkerDelegationController {
 			onStarted?: (record: LaneRecord) => void;
 		} = {},
 	): QueuedWorkerAttemptOutcome {
-		if (
-			this.workerQueueReservationSkipReason(request, 1, 0) ||
-			!this.scheduler.hasQueueCapacity(request.verificationOfTaskId !== undefined)
-		) {
-			this.cancelAndPublish(prepared.lifecycle, prepared.record.laneId, "worker_dispatch_queue_full");
-			return { started: false, skipReason: "worker_dispatch_queue_full" };
-		}
+		const skipReason = this.workerQueueReservationSkipReason(request, 1, 0);
+		if (skipReason) return this.rejectPrepared(prepared, skipReason);
 		if (options.ensureAgent !== false) {
-			try {
-				this.ensurePreparedAgent(prepared, admission);
-			} catch (error) {
-				this.cancelAndPublish(prepared.lifecycle, prepared.record.laneId, "worker_conversation_unavailable");
-				this.safeWarn(
-					`Worker conversation setup failed: ${error instanceof Error ? error.message : String(error)}`,
-				);
-				return { started: false, skipReason: "worker_conversation_unavailable" };
-			}
+			const agent = this.ensurePreparedAgent(prepared, admission);
+			if ("skipReason" in agent) return agent;
 		}
 		const priority = request.verificationOfTaskId !== undefined;
-		const enqueueSkipReason = this.enqueuePreparedWorkerAttempt(
-			prepared.record,
-			request,
-			admission.shipment.profile.profileId,
-			priority,
-		);
-		if (enqueueSkipReason) return { started: false, skipReason: enqueueSkipReason };
+		try {
+			this.scheduler.enqueue(
+				prepared.record,
+				{ ...request, profileId: admission.shipment.profile.profileId },
+				false,
+				priority,
+			);
+		} catch (error) {
+			const reasonCode =
+				error instanceof Error && error.message === "worker_dispatch_queue_full"
+					? "worker_dispatch_queue_full"
+					: "worker_dispatch_enqueue_error";
+			return this.rejectPrepared(prepared, reasonCode, `Worker dispatch enqueue failed: ${causeHeadline(error)}`);
+		}
 		if (options.wait) this.scheduler.noteWait(prepared.record.laneId, options.wait);
 		this.notifications.statusChanged();
 		options.onStarted?.(prepared.record);
@@ -3401,79 +3166,87 @@ export class WorkerDelegationController {
 
 	private ensurePreparedAgent(
 		prepared: PreparedWorkerAttempt,
-		admission: Extract<WorkerAdmission, { ok: true }>,
-	): PreparedWorkerAgent {
-		if (!prepared.attempt) throw new Error("Prepared worker attempt is missing.");
-		const immutableWorker = prepared.attempt.dispatch.executionContract?.worker;
-		if (!immutableWorker) throw new Error("Prepared worker execution contract is missing.");
-		const agentId = prepared.attempt.agentId ?? prepared.attempt.dispatch.logicalLaneId ?? prepared.record.laneId;
-		const birthContextForkReference = prepared.attempt.dispatch.birthContextForkReference;
-		const existing = prepared.lifecycle.getAgent(agentId);
-		if (existing) {
-			const conversation = this.conversations.open({
-				...agentConversation(this.conversationRoots(), existing),
-				projectClaim: this.claimAgentProjectContext(existing),
-			});
-			if (!isDeepStrictEqual(conversation.getBirthContextForkReference(), birthContextForkReference)) {
-				throw new Error("Worker conversation birth context conflicts with its durable attempt.");
+		admission: FreshWorkerAdmission,
+	): PreparedWorkerAgent | Extract<QueuedWorkerAttemptOutcome, { started: false }> {
+		try {
+			if (!prepared.attempt) throw new Error("Prepared worker attempt is missing.");
+			const immutableWorker = prepared.attempt.dispatch.executionContract?.worker;
+			if (!immutableWorker) throw new Error("Prepared worker execution contract is missing.");
+			const agentId = workerIdForAttempt(prepared.attempt) ?? prepared.record.laneId;
+			const birthContextForkReference = prepared.attempt.dispatch.birthContextForkReference;
+			const existing = this.lifecycle.getAgent(agentId);
+			if (existing) {
+				const conversation = this.conversations.open({
+					...agentConversation(this.conversationRoots(), existing),
+					projectClaim: this.claimAgentProjectContext(existing),
+				});
+				if (!isDeepStrictEqual(conversation.getBirthContextForkReference(), birthContextForkReference)) {
+					throw new Error("Worker conversation birth context conflicts with its durable attempt.");
+				}
+				const materialized = materializeWorkerResourceBundle(existing.resumeContext.contextPointers);
+				if (!materialized.ok) throw new Error(`worker_resource_materialization_${materialized.code}`);
+				this.projectAgents.delete(agentId);
+				return {
+					conversation,
+					resources: materialized.pointers,
+					resourceSystemPrompt: materialized.systemPrompt,
+				};
 			}
-			const materialized = materializeWorkerResourceBundle(existing.resumeContext.contextPointers);
+			const selected = selectWorkerResourcePointers(immutableWorker.resourcePointers, admission.resourcePointerIds);
+			if (!selected.ok) throw new Error(selected.reason);
+			const materialized = materializeWorkerResourceBundle(selected.pointers);
 			if (!materialized.ok) throw new Error(`worker_resource_materialization_${materialized.code}`);
+			const conversationOptions = {
+				...this.conversationRoots(),
+				parentSessionId: this.deps.getSessionId(),
+				logicalAgentId: agentId,
+				cwd: admission.executionPlan.cwd,
+				orchestrationProfileId: immutableWorker.profile.profileId,
+				modelRef: `${immutableWorker.modelBinding.provider}/${immutableWorker.modelBinding.modelId}`,
+				resourceProfileNames: immutableWorker.profile.resourceProfileNames,
+				contextPointers: materialized.pointers,
+				...(birthContextForkReference ? { birthContextForkReference } : {}),
+			};
+			const selection = this.projectAgents.get(agentId)?.admission;
+			if (selection?.kind === "allocated")
+				this.projectDirectory.bindAllocation(selection.allocation, {
+					parentSessionId: this.deps.getSessionId(),
+					logicalAgentId: agentId,
+					resumeContext: WorkerConversationStore.describe(conversationOptions),
+				});
+			let conversation = this.conversations.ensure(conversationOptions);
+			if (selection?.kind === "allocated") {
+				conversation = this.conversations.claimProjectContext({
+					...this.conversationRoots(),
+					resumeContext: conversation.getResumeContext(),
+					expectedLogicalAgentId: agentId,
+					owner: selection.allocation.owner,
+					specializationKey: selection.allocation.specializationKey,
+				});
+				this.projectClaims.set(conversation.getResumeContext().sessionId, conversation.getProjectClaim()!);
+				this.projectDirectory.publish(selection.allocation);
+			}
+			this.lifecycle.ensureAgent({
+				agentId,
+				...(prepared.attempt.dispatch.parentAgentId
+					? { parentAgentId: prepared.attempt.dispatch.parentAgentId }
+					: {}),
+				role: immutableWorker.profile.role,
+				resumeContext: conversation.getResumeContext(),
+			});
 			this.projectAgents.delete(agentId);
 			return {
 				conversation,
 				resources: materialized.pointers,
 				resourceSystemPrompt: materialized.systemPrompt,
 			};
+		} catch (error) {
+			return this.rejectPrepared(
+				prepared,
+				"worker_conversation_unavailable",
+				`Worker conversation setup failed: ${causeHeadline(error)}`,
+			);
 		}
-		const selected = selectWorkerResourcePointers(immutableWorker.resourcePointers, admission.resourcePointerIds);
-		if (!selected.ok) throw new Error(selected.reason);
-		const materialized = materializeWorkerResourceBundle(selected.pointers);
-		if (!materialized.ok) throw new Error(`worker_resource_materialization_${materialized.code}`);
-		const conversationOptions = {
-			agentDir: this.deps.getAgentDir(),
-			orchestrationHome: this.deps.getOrchestrationHome(),
-			parentSessionId: this.deps.getSessionId(),
-			logicalAgentId: agentId,
-			cwd: prepared.executionPlan.cwd,
-			orchestrationProfileId: immutableWorker.profile.profileId,
-			modelRef: `${immutableWorker.modelBinding.provider}/${immutableWorker.modelBinding.modelId}`,
-			resourceProfileNames: immutableWorker.profile.resourceProfileNames,
-			contextPointers: materialized.pointers,
-			...(birthContextForkReference ? { birthContextForkReference } : {}),
-		};
-		const selection = this.projectAgents.get(agentId)?.admission;
-		if (selection?.kind === "allocated")
-			this.projectDirectory.bindAllocation(selection.allocation, {
-				parentSessionId: this.deps.getSessionId(),
-				logicalAgentId: agentId,
-				resumeContext: WorkerConversationStore.describe(conversationOptions),
-			});
-		let conversation = this.conversations.ensure(conversationOptions);
-		if (selection?.kind === "allocated") {
-			conversation = this.conversations.claimProjectContext({
-				agentDir: this.deps.getAgentDir(),
-				orchestrationHome: this.deps.getOrchestrationHome(),
-				resumeContext: conversation.getResumeContext(),
-				expectedLogicalAgentId: agentId,
-				owner: selection.allocation.owner,
-				specializationKey: selection.allocation.specializationKey,
-			});
-			this.projectClaims.set(conversation.getResumeContext().sessionId, conversation.getProjectClaim()!);
-			this.projectDirectory.publish(selection.allocation);
-		}
-		prepared.lifecycle.ensureAgent({
-			agentId,
-			...(prepared.attempt.dispatch.parentAgentId ? { parentAgentId: prepared.attempt.dispatch.parentAgentId } : {}),
-			role: immutableWorker.profile.role,
-			resumeContext: conversation.getResumeContext(),
-		});
-		this.projectAgents.delete(agentId);
-		return {
-			conversation,
-			resources: materialized.pointers,
-			resourceSystemPrompt: materialized.systemPrompt,
-		};
 	}
 
 	/** A command only retains a newly acquired claim if it leaves executable work or resources. */
@@ -3503,11 +3276,11 @@ export class WorkerDelegationController {
 			if (completedExecution) throw error;
 			// Nothing retries after shutdown: the claim stays durable under this process's identity, as before.
 			if (this.retainedReleases.closed) {
-				this.safeWarn(`Worker project release failed: ${releaseFailureCause(error)}`);
+				this.safeWarn(`Worker project release failed: ${causeHeadline(error)}`);
 				return;
 			}
 			this.retainedReleases.retain(`project:${agentId}`, { kind: "project", agentId }, error);
-			this.safeWarn(`Worker ${agentId} project release failed; retrying: ${releaseFailureCause(error)}`);
+			this.safeWarn(`Worker ${agentId} project release failed; retrying: ${causeHeadline(error)}`);
 		}
 	}
 
@@ -3617,7 +3390,7 @@ export class WorkerDelegationController {
 	/** Observing another controller's durable queue never grants cancellation authority over it. */
 	private ownsProjectLane(laneId: string): boolean {
 		const attempt = this.lifecycle.getActiveAttempt(laneId);
-		const agent = this.lifecycle.getAgent(attempt?.agentId ?? attempt?.dispatch.logicalLaneId ?? laneId);
+		const agent = this.lifecycle.getAgent(workerIdForAttempt(attempt) ?? laneId);
 		if (!agent) return true;
 		try {
 			const binding = this.conversations.getProjectContextBinding(
@@ -3650,9 +3423,7 @@ export class WorkerDelegationController {
 			this.conversations.open(agentConversation(this.conversationRoots(), agent));
 			return true;
 		} catch (error) {
-			this.safeWarn(
-				`Worker specialist ${agent.agentId} context is unreadable: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.safeWarn(`Worker specialist ${agent.agentId} context is unreadable: ${causeHeadline(error)}`);
 			return false;
 		}
 	}
@@ -3665,21 +3436,13 @@ export class WorkerDelegationController {
 	 */
 	private resolveReplayedCommand(
 		request: WorkerDelegationRequest,
-		admission: Extract<WorkerAdmission, { ok: true }>,
+		admission: FreshWorkerAdmission,
 	): { kind: "none" } | { kind: "replay"; record: LaneRecord } | { kind: "conflict"; skipReason: string } {
 		const admitted = this.replayedWorkerAttempt(request.messageReplayKey);
 		if (!admitted) return { kind: "none" };
 		// Replay returns an existing receipt without executing work. Compare the recorded path intent;
 		// fresh execution separately requires physical directory identity through resolveSpecialistReuse.
-		const namespaceKeys = new Map<string, string>();
-		const namespaceKeyOf = (root: string | undefined): string => {
-			if (root === undefined) return "";
-			const existing = namespaceKeys.get(root);
-			if (existing) return existing;
-			const key = `root:${root}`;
-			namespaceKeys.set(root, key);
-			return key;
-		};
+		const namespaceKeyOf = (root: string | undefined) => (root === undefined ? "" : `root:${root}`);
 		const candidate = describeWorkerSpecialization(
 			admission.executionContract,
 			admission.resourcePointerIds,
@@ -3706,7 +3469,7 @@ export class WorkerDelegationController {
 	 */
 	private async resolveSpecialistReuse(
 		request: WorkerDelegationRequest,
-		admission: Extract<WorkerAdmission, { ok: true }>,
+		admission: FreshWorkerAdmission,
 		signal?: AbortSignal,
 	): Promise<WorkerSpecialistReuseDecision> {
 		// A verifier, a review run, a child, a third party's turn, a rung and a plan step never join a specialist's conversation.
@@ -3740,9 +3503,7 @@ export class WorkerDelegationController {
 			} catch (error) {
 				// An identity that cannot be resolved is not evidence of difference. Refuse in bounded
 				// terms rather than treat an unproven workspace as a new one and duplicate its context.
-				this.safeWarn(
-					`Worker workspace identity is unavailable for ${root}: ${error instanceof Error ? error.message : String(error)}`,
-				);
+				this.safeWarn(`Worker workspace identity is unavailable for ${root}: ${causeHeadline(error)}`);
 				return { outcome: "unavailable", skipReason: "worker_specialist_namespace_unavailable" };
 			}
 		}
@@ -3754,7 +3515,7 @@ export class WorkerDelegationController {
 		const laneRepositories = await this.laneSpecialistRepositories(admission, laneMemo);
 		// Every await above could have outlived this request: recheck the owner's live state before the
 		// decision is allowed to bind anything.
-		if (this.deps.isDisposed() || sessionId !== this.deps.getSessionId()) {
+		if (this.workerSessionChanged(sessionId)) {
 			return { outcome: "unavailable", skipReason: "worker_directory_session_changed" };
 		}
 		if (signal?.aborted || this.workerAbort.signal.aborted) {
@@ -3799,17 +3560,18 @@ export class WorkerDelegationController {
 							if (!reference) return false;
 							let birth: WorkerContextForkSnapshot;
 							try {
-								const forks = agent?.contextOrigin
-									? new WorkerContextForkStore({
-											orchestrationHome: this.deps.getOrchestrationHome(),
-											parentSessionId: agent.contextOrigin.parentSessionId,
-										})
-									: this.contextForks;
-								birth = forks.open({
-									logicalAgentId:
-										agent?.contextOrigin?.logicalAgentId ?? agent?.agentId ?? dispatch.logicalLaneId!,
-									reference,
-								});
+								const origin = agent?.contextOrigin;
+								birth = origin
+									? openWorkerBirthContext(
+											this.deps.getOrchestrationHome(),
+											origin.parentSessionId,
+											origin.logicalAgentId,
+											reference,
+										)
+									: this.contextForks.open({
+											logicalAgentId: agent?.agentId ?? dispatch.logicalLaneId!,
+											reference,
+										});
 							} catch {
 								// Preserve the unreadable-context refusal instead of allocating a duplicate.
 								return true;
@@ -3846,16 +3608,14 @@ export class WorkerDelegationController {
 					};
 		}
 		if (decision.outcome === "fresh") {
-			const specializationKey = createHash("sha256")
-				.update(JSON.stringify([candidate, materialized.pointers]))
-				.digest("hex");
+			const specializationKey = sha256Json([candidate, materialized.pointers]);
 			let project: WorkerProjectAdmission;
 			try {
 				project = this.projectDirectory.admit({
 					specializationKey,
 					owner: { parentSessionId: sessionId, incarnation: this.agentControl.getProcessOwnerId() },
 					independent: independentParallelIntent || Boolean(request.preferredAgentId),
-					isCompatible: (reference, ownership) => {
+					isCompatible: ({ reference, ownership, birthContextForkReference: birthReference }) => {
 						const ownerLifecycle =
 							ownership.claim.parentSessionId === sessionId
 								? this.lifecycle
@@ -3880,38 +3640,23 @@ export class WorkerDelegationController {
 								ownership.claim.parentSessionId !== reference.parentSessionId ||
 								birthAttempt?.status !== "cancelled" ||
 								birthAttempt.lease ||
-								!isDeepStrictEqual(
-									birthAttempt.dispatch.birthContextForkReference,
-									this.conversations
-										.open({
-											agentDir: this.deps.getAgentDir(),
-											orchestrationHome: this.deps.getOrchestrationHome(),
-											resumeContext: reference.resumeContext,
-											expectedLogicalAgentId: reference.logicalAgentId,
-										})
-										.getBirthContextForkReference(),
-								)
+								!isDeepStrictEqual(birthAttempt.dispatch.birthContextForkReference, birthReference)
 							)
 								throw new Error("Worker project owner binding is unavailable.");
 						}
 						if (forkMode.kind === "none") return true;
-						const conversation = this.conversations.open({
-							agentDir: this.deps.getAgentDir(),
-							orchestrationHome: this.deps.getOrchestrationHome(),
-							resumeContext: reference.resumeContext,
-							expectedLogicalAgentId: reference.logicalAgentId,
-						});
-						const birthReference = conversation.getBirthContextForkReference();
 						if (!birthReference) return false;
-						const birth = new WorkerContextForkStore({
-							orchestrationHome: this.deps.getOrchestrationHome(),
-							parentSessionId: reference.parentSessionId,
-						}).open({ logicalAgentId: reference.logicalAgentId, reference: birthReference });
+						const birth = openWorkerBirthContext(
+							this.deps.getOrchestrationHome(),
+							reference.parentSessionId,
+							reference.logicalAgentId,
+							birthReference,
+						);
 						return this.matchesWorkerBirth(birth, forkRequest, request, forkMode, admission.executionPlan);
 					},
 				});
 			} catch (error) {
-				this.safeWarn(`Worker project admission failed: ${error instanceof Error ? error.message : String(error)}`);
+				this.safeWarn(`Worker project admission failed: ${causeHeadline(error)}`);
 				return { outcome: "unavailable", skipReason: "worker_project_directory_unavailable" };
 			}
 			if (project.kind === "unavailable") return { outcome: "unavailable", skipReason: project.reason };
@@ -4044,7 +3789,7 @@ export class WorkerDelegationController {
 
 	private async selectFreshWorkerRoute(
 		request: WorkerDelegationRequest,
-		admission: Extract<WorkerAdmission, { ok: true }>,
+		admission: FreshWorkerAdmission,
 		signal?: AbortSignal,
 	): Promise<WorkerAdmission> {
 		const judge = this.deps.getRouteChoiceJudge?.();
@@ -4126,7 +3871,7 @@ export class WorkerDelegationController {
 			if (boundedSignal.aborted) return { ok: false, skipReason: "worker_start_aborted" };
 			throw error;
 		}
-		if (this.deps.isDisposed() || snapshot.sessionId !== this.deps.getSessionId())
+		if (this.workerSessionChanged(snapshot.sessionId))
 			return { ok: false, skipReason: "worker_directory_session_changed" };
 		if (boundedSignal.aborted) return { ok: false, skipReason: "worker_start_aborted" };
 		// Model, permission or account changes invalidate the judgment, never authorize its stale profile.
@@ -4209,7 +3954,7 @@ export class WorkerDelegationController {
 	 */
 	private async isolateFreshWriter(
 		request: WorkerDelegationRequest,
-		shared: Extract<WorkerAdmission, { ok: true }>,
+		shared: FreshWorkerAdmission,
 		signal?: AbortSignal,
 	): Promise<WorkerAdmission> {
 		const requested = request.isolation === "worktree";
@@ -4260,7 +4005,7 @@ export class WorkerDelegationController {
 				return preserveWorkerAdmissionRoute(admitted, shared);
 			}
 		} catch (error) {
-			failure = error instanceof Error ? error.message : String(error);
+			failure = causeHeadline(error);
 		}
 		if (!requested)
 			this.safeWarn(
@@ -4431,10 +4176,8 @@ export class WorkerDelegationController {
 		const { assertReceiptAdmission, ...cloneable } = request;
 		const capturedRequest = structuredClone(cloneable);
 		if (capturedRequest.subscriptions !== undefined)
-			capturedRequest.subscriptions = hostEventArray(
+			capturedRequest.subscriptions = parseHostEventSubscriptions(
 				capturedRequest.subscriptions,
-				MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK,
-				parseHostEventSubscriptionInput,
 				"worker subscriptions",
 			);
 		if (capturedRequest.knowledge !== undefined) {
@@ -4476,16 +4219,16 @@ export class WorkerDelegationController {
 		return capturedRequest;
 	}
 
+	private workerSessionChanged(sessionId: string): boolean {
+		return this.deps.isDisposed() || sessionId !== this.deps.getSessionId();
+	}
+
 	/** Save authority now; the eventual occurrence still passes normal live execution admission. */
 	async captureSavedIntent(request: WorkerDelegationRequest, signal?: AbortSignal): Promise<WorkerSavedIntent> {
 		const captured = this.captureWorkerRequest(request);
 		if (!captured.receiptOrigin) throw new Error("Saved intent requires an owning session.");
 		const sessionId = this.deps.getSessionId();
-		const bounded = AbortSignal.any([
-			this.workerAbort.signal,
-			AbortSignal.timeout(WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS),
-			...(signal ? [signal] : []),
-		]);
+		const bounded = workerPreflightSignal(this.workerAbort.signal, signal);
 		return captureWorkerSavedIntent({
 			resolve: () => {
 				const admission = this.resolveWorkerAdmission(captured);
@@ -4500,8 +4243,7 @@ export class WorkerDelegationController {
 			receiptOrigin: captured.receiptOrigin,
 			assertCurrent: () => {
 				bounded.throwIfAborted();
-				if (this.deps.isDisposed() || sessionId !== this.deps.getSessionId())
-					throw new Error("Saved intent session changed.");
+				if (this.workerSessionChanged(sessionId)) throw new Error("Saved intent session changed.");
 			},
 		});
 	}
@@ -4539,11 +4281,7 @@ export class WorkerDelegationController {
 		return this.directories.contextForDirectory(
 			cwd,
 			this.deps.getSessionId(),
-			AbortSignal.any([
-				this.workerAbort.signal,
-				AbortSignal.timeout(WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS),
-				...(signal ? [signal] : []),
-			]),
+			workerPreflightSignal(this.workerAbort.signal, signal),
 		);
 	}
 
@@ -4597,11 +4335,7 @@ export class WorkerDelegationController {
 		const sessionId = this.deps.getSessionId();
 		const admission = this.admitNewWorkerRequest(request, undefined, options);
 		if (!admission.ok) return admission;
-		const boundedSignal = AbortSignal.any([
-			this.workerAbort.signal,
-			AbortSignal.timeout(WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS),
-			...(signal ? [signal] : []),
-		]);
+		const boundedSignal = workerPreflightSignal(this.workerAbort.signal, signal);
 		try {
 			if (request.executionContext) await this.directories.validateContext(request.executionContext, boundedSignal);
 			const executionContract = await this.directories.capture(
@@ -4610,8 +4344,7 @@ export class WorkerDelegationController {
 				boundedSignal,
 			);
 			boundedSignal.throwIfAborted();
-			if (this.deps.isDisposed() || sessionId !== this.deps.getSessionId())
-				return { ok: false, skipReason: "worker_directory_session_changed" };
+			if (this.workerSessionChanged(sessionId)) return { ok: false, skipReason: "worker_directory_session_changed" };
 			// Recheck live capacity and authority after asynchronous filesystem admission. The
 			// captured contract pins execution identity; current policy may only narrow its grant.
 			const current = this.admitNewWorkerRequest(
@@ -4627,7 +4360,7 @@ export class WorkerDelegationController {
 			}));
 			return {
 				ok: false,
-				skipReason: `worker_directory_unavailable:${error instanceof Error ? error.message : String(error)}`,
+				skipReason: `worker_directory_unavailable:${causeHeadline(error)}`,
 			};
 		}
 	}
@@ -4653,7 +4386,7 @@ export class WorkerDelegationController {
 
 	/** Would admission park this lane's current attempt on the foreground hold? Resolves the model as admission does. */
 	private laneHeldForLocalForeground(laneId: string): boolean {
-		const attempt = this.getWorkerLifecycle().getActiveAttempt(laneId);
+		const attempt = this.lifecycle.getActiveAttempt(laneId);
 		if (!attemptAwaitsDispatch(attempt)) return false;
 		const admission = this.resolveWorkerAdmission(
 			this.recovery.recoveredRequest(attempt),
@@ -4692,7 +4425,7 @@ export class WorkerDelegationController {
 	private startInternal(
 		request: WorkerDelegationRequest,
 		pinnedContract?: WorkerExecutionContract,
-		preparedAdmission?: Extract<WorkerAdmission, { ok: true }>,
+		preparedAdmission?: FreshWorkerAdmission,
 	): WorkerStartMaterialized {
 		if (this.workerAbort.signal.aborted || this.deps.isDisposed())
 			return { started: false, skipReason: "session_disposed" };
@@ -4716,13 +4449,8 @@ export class WorkerDelegationController {
 			this.directStartRoom(admission, request) < 1
 		) {
 			// Reserve verifier admission so an ordinary-work burst cannot strand its admitted subject.
-			const priority = request.verificationOfTaskId !== undefined;
-			if (
-				this.workerQueueReservationSkipReason(request, 1, admission.verifierShipment ? 1 : 0) ||
-				!this.scheduler.hasQueueCapacity(priority)
-			) {
-				return { started: false, skipReason: "worker_dispatch_queue_full" };
-			}
+			const skipReason = this.workerQueueReservationSkipReason(request, 1, admission.verifierShipment ? 1 : 0);
+			if (skipReason) return { started: false, skipReason };
 			let prepared: PreparedWorkerAttempt;
 			try {
 				const replay = this.resolveReplayedCommand(request, admission);
@@ -4731,9 +4459,7 @@ export class WorkerDelegationController {
 				prepared = this.prepareWorkerAttempt(request, admission);
 			} catch (error) {
 				if (error instanceof ObjectiveExecutionInterruptedError) throw error;
-				this.safeWarn(
-					`Worker dispatch was not persisted: ${error instanceof Error ? error.message : String(error)}`,
-				);
+				this.safeWarn(`Worker dispatch was not persisted: ${causeHeadline(error)}`);
 				return { started: false, skipReason: ledgerSkip(error) };
 			}
 			// Foreground completion drains contention holds; without a foreground turn, the next turn releases them.
@@ -4743,7 +4469,7 @@ export class WorkerDelegationController {
 				...(drain ? {} : { wait: FOREGROUND_HOLD_WAIT }),
 			});
 		}
-		const { completion, ...outcome } = this.runOnceWithAdmission(request, undefined, undefined, admission, true);
+		const { completion, ...outcome } = this.runOnceWithAdmission(request, { admission });
 		if (outcome.started && completion) this.scheduler.track(outcome.record.laneId, completion);
 		return outcome;
 	}
@@ -4756,7 +4482,7 @@ export class WorkerDelegationController {
 		// Awaiting a local-model hold inside its foreground turn deadlocks. Use the hold predicate: a lane
 		// waiting on another dependency may acquire that hold next. Accept it queued until the turn releases.
 		if (this.laneHeldForLocalForeground(record.laneId)) {
-			return { started: true, record: this.getWorkerLifecycle().getRecord(record.laneId) ?? record };
+			return { started: true, record: this.lifecycle.getRecord(record.laneId) ?? record };
 		}
 		const observed = this.scheduler.observeLane(record.laneId, {
 			...(onStarted ? { onStarted } : {}),
@@ -4773,7 +4499,7 @@ export class WorkerDelegationController {
 			default: {
 				// The scheduler never owned this lane (already settled, or dispatched elsewhere). Report
 				// its current durable projection; that is an acceptance, never a completion claim.
-				const current = this.getWorkerLifecycle().getRecord(record.laneId) ?? record;
+				const current = this.lifecycle.getRecord(record.laneId) ?? record;
 				return { started: true, record: current };
 			}
 		}
@@ -4791,8 +4517,13 @@ export class WorkerDelegationController {
 			() => this.runWorkerOnce(capturedRequest, onStarted, existingRecord, preflight),
 			() => ({ started: false, skipReason: "session_disposed" }),
 		);
-		if (!existingRecord && onStarted && result.record?.status === "queued")
-			void this.scheduler.observeLane(result.record.laneId, { onStarted });
+		if (!existingRecord && onStarted && result.record && isActiveLaneStatus(result.record.status)) {
+			const settled = this.scheduler.observeLane(
+				result.record.laneId,
+				result.record.status === "queued" ? { onStarted } : {},
+			);
+			return { ...result, settled };
+		}
 		return result;
 	}
 
@@ -4802,9 +4533,10 @@ export class WorkerDelegationController {
 		existingRecord?: LaneRecord,
 		preflight?: symbol,
 	): Promise<WorkerDelegationRunOutcome> {
-		let admission: Extract<WorkerAdmission, { ok: true }> | undefined;
+		let source: WorkerRunSource;
 		let releaseAllocation: (() => void) | undefined;
 		if (existingRecord) {
+			source = { record: existingRecord };
 			const startingAttempt = this.lifecycle.getActiveAttempt(existingRecord.laneId);
 			if (startingAttempt) this.foregroundHoldCleared.delete(startingAttempt.attemptId);
 			if (preflight !== this.schedulerPreflight) {
@@ -4820,8 +4552,15 @@ export class WorkerDelegationController {
 					deregister();
 				}
 				if (reasonCode) {
-					if (!this.deps.isDisposed()) this.cancelAndPublish(this.lifecycle, existingRecord.laneId, reasonCode);
+					if (!this.deps.isDisposed()) this.cancelAndPublish(existingRecord.laneId, reasonCode);
 					return { started: false, skipReason: reasonCode };
+				}
+				const attempt = this.lifecycle.getActiveAttempt(existingRecord.laneId);
+				const failure = await this.fitRoute.checkExisting(request, existingRecord);
+				if (failure) {
+					if (attempt && this.lifecycle.getActiveAttempt(existingRecord.laneId)?.attemptId === attempt.attemptId)
+						this.cancelAndPublish(existingRecord.laneId, failure.reasonCode, failure.detail);
+					return { started: false, skipReason: formatWorkerTaskFitnessFailure(failure) };
 				}
 			}
 		} else {
@@ -4832,25 +4571,17 @@ export class WorkerDelegationController {
 					? { started: true, record: selected.record }
 					: this.completeReusedSpecialistTask(selected.record, onStarted);
 			releaseAllocation = selected.releaseAllocation;
-			admission = selected.admission;
-		}
-		if (existingRecord && preflight !== this.schedulerPreflight) {
-			const attempt = this.lifecycle.getActiveAttempt(existingRecord.laneId);
-			const failure = await this.fitRoute.checkExisting(request, existingRecord);
-			if (failure) {
-				if (attempt && this.lifecycle.getActiveAttempt(existingRecord.laneId)?.attemptId === attempt.attemptId)
-					this.cancelAndPublish(this.lifecycle, existingRecord.laneId, failure.reasonCode, failure.detail);
-				return { started: false, skipReason: formatWorkerTaskFitnessFailure(failure) };
-			}
+			source = selected;
 		}
 		let outcome: PreparedWorkerRun;
 		try {
-			outcome = this.runOnceWithAdmission(request, onStarted, existingRecord, admission, !existingRecord);
+			outcome = this.runOnceWithAdmission(request, source, onStarted);
 		} finally {
 			releaseAllocation?.();
 		}
 		const { completion, replayed, ...settled } = outcome;
-		if ((!settled.started || replayed) && admission) await this.laneIsolation?.discard(admission.executionPlan.cwd);
+		if ((!settled.started || replayed) && source.admission)
+			await this.laneIsolation?.discard(source.admission.executionPlan.cwd);
 		return completion ?? settled;
 	}
 
@@ -4860,7 +4591,7 @@ export class WorkerDelegationController {
 			// Reconcile while the scheduler still owns the queued entry. Reconciling after its
 			// removal can rediscover this mailbox turn and enqueue a second start of the same attempt.
 			this.recovery.recover();
-			const attempt = this.getWorkerLifecycle().getActiveAttempt(record.laneId);
+			const attempt = this.lifecycle.getActiveAttempt(record.laneId);
 			const contract = attempt?.dispatch.executionContract;
 			let legacyCwd: string | undefined;
 			if (attempt && contract && !contract.worker.executionContext) {
@@ -4876,29 +4607,20 @@ export class WorkerDelegationController {
 					"Recovering a legacy worker with path-only directory validation: its original physical identity was not recorded. Fresh dispatches capture directory identity.",
 				);
 			}
-			await this.directories.validateWorker(
-				contract,
-				AbortSignal.any([this.workerAbort.signal, AbortSignal.timeout(WORKER_DIRECTORY_PREFLIGHT_TIMEOUT_MS)]),
-				legacyCwd,
-			);
-			return this.deps.isDisposed() || sessionId !== this.deps.getSessionId()
-				? "worker_directory_session_changed"
-				: undefined;
+			await this.directories.validateWorker(contract, workerPreflightSignal(this.workerAbort.signal), legacyCwd);
+			return this.workerSessionChanged(sessionId) ? "worker_directory_session_changed" : undefined;
 		} catch (error) {
-			if (this.deps.isDisposed() || sessionId !== this.deps.getSessionId())
-				return "worker_directory_session_changed";
+			if (this.workerSessionChanged(sessionId)) return "worker_directory_session_changed";
 			if (this.workerAbort.signal.aborted) return "worker_start_aborted";
-			this.safeWarn(`Worker directory unavailable: ${error instanceof Error ? error.message : String(error)}`);
+			this.safeWarn(`Worker directory unavailable: ${causeHeadline(error)}`);
 			return "worker_directory_unavailable";
 		}
 	}
 
 	private runOnceWithAdmission(
 		request: WorkerDelegationRequest,
+		source: WorkerRunSource,
 		onStarted?: (record: LaneRecord) => void,
-		existingRecord?: LaneRecord,
-		preparedAdmission?: Extract<WorkerAdmission, { ok: true }>,
-		newWorkerAdmissionChecked = false,
 	): PreparedWorkerRun {
 		// Transfer execution to its own reader before setup persists a task, invokes callbacks or returns acceptance.
 		const runtimeLease = runtimeGenerationAdmission(this.deps.getAgentDir()).tryAdmitWork({
@@ -4907,31 +4629,26 @@ export class WorkerDelegationController {
 		});
 		if (!runtimeLease) throw new RuntimeGenerationAdmissionError("Worker setup requires runtime admission.");
 		let executionOwnsLease = false;
-		let preparedRecord = existingRecord;
+		let preparedRecord = source.record;
 		try {
 			const outcome = this.prepareAndRunWorker(
 				request,
+				source,
 				(record) => {
 					preparedRecord = record;
 				},
 				() => runtimeLease.release(),
 				onStarted,
-				existingRecord,
-				preparedAdmission,
-				newWorkerAdmissionChecked,
 			);
-			if (outcome.started && outcome.completion) {
-				executionOwnsLease = true;
-				return outcome;
-			}
+			executionOwnsLease = outcome.started && Boolean(outcome.completion);
 			return outcome;
 		} catch (error) {
 			if (error instanceof ObjectiveExecutionInterruptedError) throw error;
-			const message = error instanceof Error ? error.message : String(error);
+			const message = causeHeadline(error);
 			this.safeWarn(`Worker setup failed: ${message}`);
 			if (preparedRecord) {
 				this.writeReservations.release(preparedRecord.laneId);
-				this.cancelAndPublish(this.lifecycle, preparedRecord.laneId, "worker_start_error");
+				this.cancelAndPublish(preparedRecord.laneId, "worker_start_error");
 			}
 			return { started: false, skipReason: `worker_start_error:${message}` };
 		} finally {
@@ -4942,25 +4659,18 @@ export class WorkerDelegationController {
 	/** Admission and setup return their actual outcome before execution creates an async continuation. */
 	private prepareAndRunWorker(
 		request: WorkerDelegationRequest,
+		{ record: existingRecord, admission: preparedAdmission }: WorkerRunSource,
 		onPrepared: (record: LaneRecord) => void,
 		releaseExecution: () => void,
 		onStarted?: (record: LaneRecord) => void,
-		existingRecord?: LaneRecord,
-		preparedAdmission?: Extract<WorkerAdmission, { ok: true }>,
-		newWorkerAdmissionChecked = false,
 	): PreparedWorkerRun {
 		if (this.workerAbort.signal.aborted || this.deps.isDisposed())
 			return { started: false, skipReason: "session_disposed" };
-		const existingAttempt = existingRecord
-			? this.getWorkerLifecycle().getActiveAttempt(existingRecord.laneId)
-			: undefined;
+		const existingAttempt = existingRecord ? this.lifecycle.getActiveAttempt(existingRecord.laneId) : undefined;
 		if (existingRecord && !existingAttempt) return { started: false, skipReason: "orchestration_attempt_missing" };
-		const pinnedContract = existingAttempt?.dispatch.executionContract;
-		const admission = existingRecord
-			? this.resolveWorkerAdmission(request, pinnedContract, undefined, existingAttempt)
-			: preparedAdmission && newWorkerAdmissionChecked
-				? preparedAdmission
-				: this.admitNewWorkerRequest(request, pinnedContract);
+		const admission =
+			preparedAdmission ??
+			this.resolveWorkerAdmission(request, existingAttempt?.dispatch.executionContract, undefined, existingAttempt);
 		if (!admission.ok) return { started: false, skipReason: admission.skipReason };
 		const { instructions, verifierShipment } = admission;
 		const { model, modelBinding } = admission.shipment;
@@ -4970,7 +4680,7 @@ export class WorkerDelegationController {
 			: this.workerGoalBudgetOf(request);
 		if (this.fleetRoom(admission, budgetObjectiveId) < 1)
 			return { started: false, skipReason: "worker_delegation_already_running" };
-		const laneCapability = this.laneCapabilityProfile(model);
+		const laneCapability = configuredModelCapabilityProfile(model, this.deps.getSettingsManager());
 		const retentionPolicy = workerConversationRetentionPolicy(
 			model,
 			this.deps.getSettingsManager(),
@@ -4987,7 +4697,7 @@ export class WorkerDelegationController {
 		}
 		const prepared = this.prepareWorkerAttempt(request, admission, existingRecord);
 		onPrepared(prepared.record);
-		const { lifecycle } = prepared;
+		const { lifecycle } = this;
 		if (!prepared.attempt) return { started: false, skipReason: "orchestration_attempt_missing" };
 		// A worker serving a third party's words reads none of the owner's memory, as a third-party run of the parent
 		// reads none: an attempt that starts tainted is planned, granted and offered no memory tool. One granted the
@@ -4998,13 +4708,12 @@ export class WorkerDelegationController {
 			true;
 		const executionPlan =
 			this.carriesThirdPartyWords(prepared.attempt.attemptId) && !grantedMemory
-				? withoutOwnerMemory(prepared.executionPlan)
-				: prepared.executionPlan;
+				? withoutOwnerMemory(admission.executionPlan)
+				: admission.executionPlan;
 		if (prepared.attempt.status === "queued") {
 			const readiness = lifecycle.getAttemptDispatchReadiness(prepared.attempt.attemptId);
 			if (readiness.state === "blocked") {
-				this.cancelAndPublish(lifecycle, prepared.record.laneId, readiness.reasonCode);
-				return { started: false, skipReason: readiness.reasonCode };
+				return this.rejectPrepared(prepared, readiness.reasonCode);
 			}
 			if (readiness.state === "waiting") {
 				return this.queuePreparedWorkerAttempt(prepared, request, admission, {
@@ -5013,14 +4722,8 @@ export class WorkerDelegationController {
 				});
 			}
 		}
-		let preparedAgent: PreparedWorkerAgent;
-		try {
-			preparedAgent = this.ensurePreparedAgent(prepared, admission);
-		} catch (error) {
-			this.cancelAndPublish(lifecycle, prepared.record.laneId, "worker_conversation_unavailable");
-			this.safeWarn(`Worker conversation setup failed: ${error instanceof Error ? error.message : String(error)}`);
-			return { started: false, skipReason: "worker_conversation_unavailable" };
-		}
+		const preparedAgent = this.ensurePreparedAgent(prepared, admission);
+		if ("skipReason" in preparedAgent) return preparedAgent;
 		const durableTask = lifecycle.getTask(prepared.record.laneId);
 		if (!durableTask) return { started: false, skipReason: "orchestration_task_missing" };
 		const immutableWorker = prepared.attempt.dispatch.executionContract?.worker;
@@ -5036,8 +4739,7 @@ export class WorkerDelegationController {
 			if (
 				!this.recovery.durableGrantIsStillPermitted(prepared.attempt.grant, executionPlan, preparedAgent.resources)
 			) {
-				this.cancelAndPublish(lifecycle, prepared.record.laneId, "recovered_grant_revoked");
-				return { started: false, skipReason: "recovered_grant_revoked" };
+				return this.rejectPrepared(prepared, "recovered_grant_revoked");
 			}
 			grant = prepared.attempt.grant;
 		} else {
@@ -5054,7 +4756,7 @@ export class WorkerDelegationController {
 				resources: preparedAgent.resources,
 			});
 			if (!compiled.ok) {
-				this.cancelAndPublish(lifecycle, prepared.record.laneId, compiled.reasonCodes.join(","));
+				this.cancelAndPublish(prepared.record.laneId, compiled.reasonCodes.join(","));
 				return { started: false, skipReason: `execution_policy_denied:${compiled.reasonCodes.join(",")}` };
 			}
 			lifecycle.bindGrant(prepared.attempt.attemptId, compiled.grant);
@@ -5063,28 +4765,27 @@ export class WorkerDelegationController {
 		const immutableProfile = immutableWorker.profile;
 		// Follow-up tasks deliberately receive unique task ids while retaining the original logical
 		// agent id in dispatch metadata. Never derive a new agent identity from a follow-up task id.
-		const agentId = prepared.attempt.agentId ?? prepared.attempt.dispatch.logicalLaneId ?? prepared.record.laneId;
+		const agentId = workerIdForAttempt(prepared.attempt) ?? prepared.record.laneId;
 		const registeredAgent = lifecycle.getAgent(agentId);
 		if (prepared.attempt.agentId && !registeredAgent) {
-			this.cancelAndPublish(lifecycle, prepared.record.laneId, "orchestration_agent_missing");
-			return { started: false, skipReason: "orchestration_agent_missing" };
+			return this.rejectPrepared(prepared, "orchestration_agent_missing");
 		}
 		const conversation = preparedAgent.conversation;
 		if (prepared.attempt.status === "queued" || conversation.usesAttemptUsageBoundaries()) {
 			try {
 				conversation.beginAttemptUsage(prepared.attempt.attemptId, this.deps.getSessionId());
 			} catch (error) {
-				this.cancelAndPublish(lifecycle, prepared.record.laneId, "worker_conversation_unavailable");
-				this.safeWarn(
-					`Worker usage boundary setup failed: ${error instanceof Error ? error.message : String(error)}`,
+				return this.rejectPrepared(
+					prepared,
+					"worker_conversation_unavailable",
+					`Worker usage boundary setup failed: ${causeHeadline(error)}`,
 				);
-				return { started: false, skipReason: "worker_conversation_unavailable" };
 			}
 		}
 		if (prepared.attempt.status === "suspended") this.recovery.repairInterruptedToolResults(conversation);
 		const reservation = this.writeReservations.acquire(prepared.record.laneId, prepared.attempt, executionPlan);
 		if (reservation.kind === "denied") {
-			this.cancelAndPublish(lifecycle, prepared.record.laneId, reservation.reasonCode, reservation.detail);
+			this.cancelAndPublish(prepared.record.laneId, reservation.reasonCode, reservation.detail);
 			return { started: false, skipReason: reservation.skipReason ?? reservation.reasonCode };
 		}
 		if (reservation.kind === "blocked") {
@@ -5115,24 +4816,19 @@ export class WorkerDelegationController {
 			if (prepared.attempt.status !== "suspended") {
 				try {
 					const cancellation = this.cancelUnleasedAndPublish(
-						lifecycle,
 						prepared.record.laneId,
 						"worker_start_unavailable",
 						prepared.attempt.attemptId,
 					);
 					if (!cancellation.cancelled && cancellation.record) {
-						this.safeWarn(
-							`Worker start lost durable ownership: ${error instanceof Error ? error.message : String(error)}`,
-						);
+						this.safeWarn(`Worker start lost durable ownership: ${causeHeadline(error)}`);
 						return { started: true, record: cancellation.record };
 					}
 				} catch (cancelError) {
-					this.safeWarn(
-						`Worker start cancellation could not be fenced: ${cancelError instanceof Error ? cancelError.message : String(cancelError)}`,
-					);
+					this.safeWarn(`Worker start cancellation could not be fenced: ${causeHeadline(cancelError)}`);
 				}
 			}
-			this.safeWarn(`Worker start failed: ${error instanceof Error ? error.message : String(error)}`);
+			this.safeWarn(`Worker start failed: ${causeHeadline(error)}`);
 			return { started: false, skipReason: "worker_start_unavailable" };
 		}
 		// The account window and metered reservation are taken when the attempt is leased, never while it only queues:
@@ -5166,7 +4862,7 @@ export class WorkerDelegationController {
 			)
 		) {
 			this.writeReservations.release(startedRecord.laneId);
-			const record = this.cancelAndPublish(lifecycle, startedRecord.laneId, "write_reservation_fence_mismatch");
+			const record = this.cancelAndPublish(startedRecord.laneId, "write_reservation_fence_mismatch");
 			this.safeWarn("Worker write reservation fence did not match the durable attempt lease.");
 			return { started: false, skipReason: record?.reasonCode ?? "write_reservation_fence_mismatch" };
 		}
@@ -5184,8 +4880,7 @@ export class WorkerDelegationController {
 		const executionPolicy = orchestrationProfile.executionPolicy;
 		const agentBinding = lifecycle.getAgent(agentId);
 		if (!agentBinding) {
-			this.cancelAndPublish(lifecycle, prepared.record.laneId, "orchestration_agent_missing");
-			return { started: false, skipReason: "orchestration_agent_missing" };
+			return this.rejectPrepared(prepared, "orchestration_agent_missing");
 		}
 		const sharedBudget = this.costBounds.compose({
 			attemptId: durableHandle.attemptId,
@@ -5287,14 +4982,8 @@ export class WorkerDelegationController {
 		// not cover: its changes to the harness write-protected set are attributed to this worker and reach the
 		// parent through the claim, never refused (see autonomy/protected-path-watch.ts).
 		const protectedPathWatch = executionPlan.processEnabled
-			? new ProtectedPathWatch({
-					workerId: startedRecord.laneId,
-					paths: getTamperWatchedPaths(executionPlan.cwd, this.deps.getAgentDir()),
-					...protectedPathHostOptions(executionPlan.cwd, this.deps.getAgentDir()),
-				})
+			? new ProtectedPathWatch(startedRecord.laneId, executionPlan.cwd, this.deps.getAgentDir())
 			: undefined;
-		// The run-wide baseline is the state at the worker's start, not at its first command.
-		protectedPathWatch?.start();
 		const compactionSettings = this.deps.getSettingsManager().getCompactionSettings();
 		const compactionReserveFor = (activeModel: Model<Api>) =>
 			compactionSettings.enabled
@@ -5313,7 +5002,7 @@ export class WorkerDelegationController {
 					() => {
 						const current = lifecycle.getTaskRuntimeSnapshot().attempts[durableHandle.attemptId];
 						return current &&
-							(current.status === "running" || current.status === "leased") &&
+							isLeasedOrRunningAttemptStatus(current.status) &&
 							current.lease?.leaseId === durableHandle.leaseId &&
 							current.lease?.fencingToken === durableHandle.fencingToken &&
 							!this.carriesThirdPartyWords(durableHandle.attemptId)
@@ -5322,11 +5011,12 @@ export class WorkerDelegationController {
 					},
 				)
 			: undefined;
+		const edge = this.deps.getSettingsManager().getEdgeSettings();
 		const toolSurface = createLaneToolSurface({
 			workerLabel: agentId,
 			...(protectedPathWatch ? { protectedPathWatch } : {}),
-			yolo: this.deps.getSettingsManager().getEdgeSettings().mode === "yolo",
-			denyCommands: this.deps.getSettingsManager().getEdgeSettings().deny,
+			yolo: edge.mode === "yolo",
+			denyCommands: edge.deny,
 			yoloGrantBound: executionPlan.parentBound,
 			readOnly: executionPlan.readOnly,
 			shellReadOnly: executionPlan.shellReadOnly,
@@ -5467,7 +5157,7 @@ export class WorkerDelegationController {
 			thirdParty: attemptOrigin?.thirdParty === true,
 			offered: toolSurface.tools.map((tool) => tool.name),
 			omitted: [
-				...prepared.executionPlan.toolManifests
+				...admission.executionPlan.toolManifests
 					.filter((manifest) => !plannedTools.has(manifest.toolName))
 					.map(
 						(manifest): ToolDecision => ({
@@ -5595,8 +5285,7 @@ export class WorkerDelegationController {
 			agentId,
 			durableHandle,
 			parentSessionId: this.deps.getSessionId(),
-			agentDir: this.deps.getAgentDir(),
-			orchestrationHome: this.deps.getOrchestrationHome(),
+			...this.conversationRoots(),
 			cwd: executionPlan.cwd,
 			model,
 			thinkingLevel: modelBinding.thinkingLevel,
@@ -5727,9 +5416,7 @@ export class WorkerDelegationController {
 					toolsReleased = true;
 				} catch (error) {
 					cleanupErrors.add(error);
-					this.safeWarn(
-						`Worker mutation payload cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
-					);
+					this.safeWarn(`Worker mutation payload cleanup failed: ${causeHeadline(error)}`);
 				}
 				const shuttingDown = this.deps.isDisposed() || this.workerAbort.signal.aborted;
 				// A child may still write while tool disposal waits for its physical close. Keep its
@@ -5770,13 +5457,12 @@ export class WorkerDelegationController {
 						cleanupErrors.add(error);
 						retryable.add(error);
 						// A live owner reports the retained release below; shutdown reports the failure itself.
-						if (shuttingDown)
-							this.safeWarn(`Failed to release worker project context: ${releaseFailureCause(error)}`);
+						if (shuttingDown) this.safeWarn(`Failed to release worker project context: ${causeHeadline(error)}`);
 					}
 				}
 				if (cleanupErrors.size > 0 && !shuttingDown) {
 					const failures = [...cleanupErrors];
-					const cause = failures.map(releaseFailureCause).join("; ");
+					const cause = failures.map(causeHeadline).join("; ");
 					if (failures.every((error) => retryable.has(error)) && !this.retainedReleases.closed) {
 						// Live and repeatable: the hold and the claim are retained, not stranded. The retry owner
 						// resumes from the failed steps and wakes everything waiting on this specialist when it succeeds.
@@ -5844,7 +5530,7 @@ export class WorkerDelegationController {
 						return [
 							...(mutationFinding ? [mutationFinding] : []),
 							...this.writeOverlaps.findingsFor(durableHandle.attemptId),
-							...(protectedPathWatch?.finishFindings() ?? []),
+							...(protectedPathWatch?.finishFindings((message) => this.safeWarn(message)) ?? []),
 						];
 					},
 					sealChangedFiles: () => executor.ledger.sealChangedFiles(),
@@ -5907,8 +5593,6 @@ export class WorkerDelegationController {
 							)
 						: undefined;
 				let executionResult: Awaited<ReturnType<typeof executor.run>>;
-				// This attempt's own transcript begins here: its report is checked against these results only.
-				const transcriptStart = conversation.getRawTranscript().length;
 				try {
 					executionResult = await executor.run();
 				} finally {
@@ -5922,7 +5606,7 @@ export class WorkerDelegationController {
 				}
 				const rawOutcome = executionResult.rawOutcome;
 				const reviewMessages =
-					recoveredTerminal?.messages ?? conversation.getRawTranscript().slice(transcriptStart);
+					recoveredTerminal?.messages ?? conversation.getRawTranscript(executionResult.transcriptStartEntry);
 				const receiptFacts = captureWorkerReceiptFacts(
 					collectWorkerReportClaimReceipts({
 						messages: reviewMessages,
@@ -5974,9 +5658,7 @@ export class WorkerDelegationController {
 								})
 								.catch((err: unknown) => ({
 									settled: [] as string[],
-									unsettled: freeInconclusive.map(
-										(item) => `${item} (ladder failed: ${err instanceof Error ? err.message : String(err)})`,
-									),
+									unsettled: freeInconclusive.map((item) => `${item} (ladder failed: ${causeHeadline(err)})`),
 								}))
 						: Promise.resolve(undefined),
 				]);
@@ -6006,7 +5688,7 @@ export class WorkerDelegationController {
 								})
 								.catch((error: unknown) => [
 									boundedLine(
-										`Worker report review unavailable: ${error instanceof Error ? error.message : String(error)}`,
+										`Worker report review unavailable: ${causeHeadline(error)}`,
 										MAX_WORKER_CLAIM_BLOCKER_CHARS,
 									),
 								])) ?? [])
@@ -6109,9 +5791,7 @@ export class WorkerDelegationController {
 						attemptId: durableHandle.attemptId,
 					});
 				} catch (error) {
-					this.safeWarn(
-						`Failed to persist worker claim ${startedRecord.laneId}: ${error instanceof Error ? error.message : String(error)}`,
-					);
+					this.safeWarn(`Failed to persist worker claim ${startedRecord.laneId}: ${causeHeadline(error)}`);
 				}
 
 				const terminalRecords: LaneRecord[] = [record];
@@ -6178,19 +5858,17 @@ export class WorkerDelegationController {
 				) {
 					return { started: true, record: lifecycle.getRecord(startedRecord.laneId) };
 				}
-				if (durableState?.status === "running" || durableState?.status === "leased") {
-					try {
-						executor.ledger.sealChangedFiles();
-					} catch (sealError) {
-						this.safeWarn(
-							`Failed to seal worker mutation state ${startedRecord.laneId}: ${sealError instanceof Error ? sealError.message : String(sealError)}`,
-						);
-					}
+				if (isLeasedOrRunningAttemptStatus(durableState?.status)) {
+					this.runTeardownStep(
+						`seal worker mutation state ${startedRecord.laneId}`,
+						() => executor.ledger.sealChangedFiles(),
+						"warn",
+					);
 					const failureClaim: WorkerClaim = {
 						requestId: startedRecord.laneId,
 						terminalAttemptId: durableHandle.attemptId,
 						status: "failed",
-						summary: `Worker delegation failed: ${error instanceof Error ? error.message : String(error)}`,
+						summary: `Worker delegation failed: ${causeHeadline(error)}`,
 						...interruptedWorkerMutationFields(
 							executor.ledger.changedFiles,
 							this.inFlightLedgers.get(startedRecord.laneId)?.getHostFindings() ?? [],
@@ -6220,7 +5898,7 @@ export class WorkerDelegationController {
 						finalized = true;
 					} catch (persistError) {
 						this.safeWarn(
-							`Failed to persist durable worker failure ${startedRecord.laneId}: ${persistError instanceof Error ? persistError.message : String(persistError)}`,
+							`Failed to persist durable worker failure ${startedRecord.laneId}: ${causeHeadline(persistError)}`,
 						);
 					}
 					// Saved only once the fenced failure is durable: a snapshot must never claim a terminal
@@ -6233,17 +5911,17 @@ export class WorkerDelegationController {
 							});
 						} catch (saveError) {
 							this.safeWarn(
-								`Failed to persist worker claim ${startedRecord.laneId}: ${saveError instanceof Error ? saveError.message : String(saveError)}`,
+								`Failed to persist worker claim ${startedRecord.laneId}: ${causeHeadline(saveError)}`,
 							);
 						}
 					}
 				}
 				let record = lifecycle.getRecord(startedRecord.laneId);
-				if (!fenceSuperseded && (record?.status === "queued" || record?.status === "running")) {
-					record = this.cancelAndPublish(lifecycle, startedRecord.laneId, "worker_delegation_error");
+				if (!fenceSuperseded && isActiveLaneStatus(record?.status)) {
+					record = this.cancelAndPublish(startedRecord.laneId, "worker_delegation_error");
 				}
 				if (record && !this.deps.isDisposed()) this.publishTerminalRecord(record);
-				const message = error instanceof Error ? error.message : String(error);
+				const message = causeHeadline(error);
 				this.deps.emit({ type: "warning", message: `Worker delegation failed: ${message}` });
 				return { started: true, record };
 			} finally {
@@ -6257,9 +5935,7 @@ export class WorkerDelegationController {
 				} catch (error) {
 					// The failed bounded join remains an execution failure even if physical cleanup later succeeds.
 					completionErrors.add(error);
-					this.safeWarn(
-						`Worker inner completion cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
-					);
+					this.safeWarn(`Worker inner completion cleanup failed: ${causeHeadline(error)}`);
 					this.retainPhysicalCleanup(durableHandle, executor.whenPhysicallySettled(), async () => {
 						await cleanupAfterPhysicalSettlement();
 						if (cleanupErrors.size > 0)
@@ -6326,7 +6002,7 @@ export class WorkerDelegationController {
 			try {
 				await isolation.release(cwd, agentId, turn.attemptId);
 			} catch (error) {
-				const cause = releaseFailureCause(error);
+				const cause = causeHeadline(error);
 				this.laneReleases.retain(`lane:${agentId}`, { isolation, cwd, agentId, attemptId: turn.attemptId }, error);
 				this.safeWarn(`Retired worker ${agentId}'s worktree lane release failed; retrying: ${cause}`);
 			}
@@ -6347,7 +6023,7 @@ export class WorkerDelegationController {
 			} catch (error) {
 				this.shutdownErrors.add(error);
 				this.safeWarn(
-					`Retired worker ${agentId} worktree lane release failed during shutdown: ${releaseFailureCause(error)}`,
+					`Retired worker ${agentId} worktree lane release failed during shutdown: ${causeHeadline(error)}`,
 				);
 			}
 		}
@@ -6382,9 +6058,7 @@ function rejudgedOutcome(
 	claim: WorkerClaim,
 	taskScope?: { requirementIds?: readonly string[]; acceptanceCriteria?: readonly string[] },
 ) {
-	const normalized = normalizeWorkerClaimForHost(claim);
-	const acceptance = validateWorkerClaim({ request, claim: normalized, cwd, ...taskScope });
-	return { ...outcome, claim: normalized, acceptance, accepted: acceptance.outcome === "allow" };
+	return { ...outcome, ...reviewWorkerClaim({ request, claim, cwd, ...taskScope }) };
 }
 
 export type { WorkerDelegationRequest } from "./worker-delegation-request.ts";

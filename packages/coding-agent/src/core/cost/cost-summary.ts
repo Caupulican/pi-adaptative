@@ -2,18 +2,16 @@ import type { Usage } from "@caupulican/pi-ai";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { getSessionEntryUsageComponents } from "../../kernel/usage.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import { ChargedRanges } from "./charged-ranges.ts";
 import type { DailyUsageTotals, DailyUsageWindow } from "./daily-usage.ts";
-import { chargedRangeOf, directSessionUsage } from "./session-usage.ts";
-import { usageReceiptOf } from "./usage-receipt.ts";
+import { createSessionReportCharges, directSessionUsage, takeSessionReport } from "./session-usage.ts";
 import {
+	type EffectiveEntryCost,
 	hasUnknownUsageModel,
-	resolveEffectiveEntryCost,
-	resolveSemanticUsageEntry,
+	resolveOwnEntryCost,
+	resolveSemanticUsageCost,
 	resolveSpawnedUsageComponents,
 	type SemanticUsageReport,
-	SPAWNED_USAGE_CUSTOM_TYPE,
-	type SpawnedUsageReport,
+	semanticUsageRole,
 } from "./usage-records.ts";
 
 export interface CurrentSessionCostTotals {
@@ -34,13 +32,11 @@ export interface CurrentSessionCostTotals {
 	currentCost: number;
 }
 
-export interface CurrentSessionCostAccumulator extends CurrentSessionCostTotals {
+export interface CurrentSessionCostAccumulator
+	extends CurrentSessionCostTotals,
+		ReturnType<typeof createSessionReportCharges> {
 	directTokens: Pick<Usage, "input" | "output">;
 	seenDirectReportIds: Set<string>;
-	seenSubagentReportIds: Set<string>;
-	seenSemanticReportIds: Set<string>;
-	/** The ranges spawned reports that charge one have taken: each counts as the union of them (`ChargedRanges`). */
-	chargedRanges: ChargedRanges;
 }
 
 export interface SessionCostSummary extends CurrentSessionCostTotals {
@@ -63,25 +59,37 @@ export interface SessionCostSummary extends CurrentSessionCostTotals {
 	todayRollover: "local-midnight";
 }
 
-function isFiniteCost(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value);
-}
-
-function getUsageTotalCost(usage: Usage | undefined): number | undefined {
-	const total = usage?.cost?.total;
-	return isFiniteCost(total) ? total : undefined;
-}
-
-function recordUnknownModel(
-	accumulator: CurrentSessionCostAccumulator,
-	usage: Usage,
-	provider?: string,
-	model?: string,
+function recordCost(
+	totals: CurrentSessionCostTotals,
+	{ usage, provider, model }: { usage: Usage; provider?: string; model?: string },
+	cost: EffectiveEntryCost | undefined,
+	role: "subagent" | ReturnType<typeof semanticUsageRole>,
 ): void {
+	if (!cost) return;
+	if (role === "subagent" || role === "icm") {
+		totals.subagentCost += cost.total;
+		totals.reportedSubagentCost = (totals.reportedSubagentCost ?? 0) + cost.reportedTotal;
+		totals.subagentReports++;
+		if (role === "icm") {
+			totals.historySummaryCost += cost.total;
+			totals.historySummaryReports++;
+		}
+	} else {
+		totals.ownCost += cost.total;
+		totals.reportedOwnCost = (totals.reportedOwnCost ?? 0) + cost.reportedTotal;
+	}
+	if (cost.estimated) totals.costEstimate = "base-rates";
+	if (!cost.pricingComplete) totals.apiEquivalentPartial = true;
 	if (!hasUnknownUsageModel(usage, provider, model)) return;
-	accumulator.modelUnknownTokens = (accumulator.modelUnknownTokens ?? 0) + usage.totalTokens;
-	accumulator.modelUnknownOperations = (accumulator.modelUnknownOperations ?? 0) + 1;
-	accumulator.apiEquivalentPartial = true;
+	totals.modelUnknownTokens = (totals.modelUnknownTokens ?? 0) + usage.totalTokens;
+	totals.modelUnknownOperations = (totals.modelUnknownOperations ?? 0) + 1;
+	totals.apiEquivalentPartial = true;
+}
+
+function sumCosts<T extends CurrentSessionCostTotals>(totals: T): T {
+	totals.currentCost = totals.ownCost + totals.subagentCost;
+	totals.reportedCost = (totals.reportedOwnCost ?? 0) + (totals.reportedSubagentCost ?? 0);
+	return totals;
 }
 
 export function createCurrentSessionCostAccumulator(): CurrentSessionCostAccumulator {
@@ -97,9 +105,7 @@ export function createCurrentSessionCostAccumulator(): CurrentSessionCostAccumul
 		currentCost: 0,
 		directTokens: { input: 0, output: 0 },
 		seenDirectReportIds: new Set(),
-		seenSubagentReportIds: new Set<string>(),
-		seenSemanticReportIds: new Set<string>(),
-		chargedRanges: new ChargedRanges(),
+		...createSessionReportCharges(),
 	};
 }
 
@@ -113,85 +119,25 @@ export function accumulateCurrentSessionCostsFromEntries(
 			accumulator.directTokens.input += direct.input;
 			accumulator.directTokens.output += direct.output;
 		}
-		const parts = getSessionEntryUsageComponents(entry);
-		if (parts.length > 0) {
-			for (const part of parts) {
-				const resolved = resolveEffectiveEntryCost(part.usage, {
-					model: part.model,
-					provider: part.provider,
-					kind: "own",
-				});
-				if (resolved !== undefined) {
-					accumulator.ownCost += resolved.total;
-					accumulator.reportedOwnCost = (accumulator.reportedOwnCost ?? 0) + resolved.reportedTotal;
-					if (resolved.estimated) accumulator.costEstimate = "base-rates";
-					if (!resolved.pricingComplete) accumulator.apiEquivalentPartial = true;
-					recordUnknownModel(accumulator, part.usage, part.provider, part.model);
-				}
-			}
-			continue;
-		}
-
-		const semantic = resolveSemanticUsageEntry(entry);
-		if (semantic) {
-			const { report, cost: resolved } = semantic;
-			if (accumulator.seenSemanticReportIds.has(report.reportId)) continue;
-			accumulator.seenSemanticReportIds.add(report.reportId);
-			// History summary spend was a spawned (background) report before it moved onto this row; it stays background spend.
-			if (report.route === "history_summary") {
-				accumulator.reportedSubagentCost = (accumulator.reportedSubagentCost ?? 0) + resolved.reportedTotal;
-				accumulator.subagentCost += resolved.total;
-				accumulator.subagentReports += 1;
-				accumulator.historySummaryCost += resolved.total;
-				accumulator.historySummaryReports += 1;
-			} else {
-				accumulator.ownCost += resolved.total;
-				accumulator.reportedOwnCost = (accumulator.reportedOwnCost ?? 0) + resolved.reportedTotal;
-			}
-			if (resolved.estimated) accumulator.costEstimate = "base-rates";
-			if (!resolved.pricingComplete) accumulator.apiEquivalentPartial = true;
-			recordUnknownModel(accumulator, report.usage, report.provider, report.model);
-			continue;
-		}
-
-		const receipt = usageReceiptOf(entry);
-		if (receipt) {
-			// A usage receipt is background spend charged as received: its cost, no price made from tokens.
-			if (accumulator.seenSubagentReportIds.has(receipt.reportId)) continue;
-			accumulator.seenSubagentReportIds.add(receipt.reportId);
-			const cost = receipt.costUsd ?? 0;
-			if (receipt.costUsd === undefined) accumulator.apiEquivalentPartial = true;
+		const charge = takeSessionReport(entry, accumulator);
+		if (charge?.kind === "semantic") {
+			recordCost(accumulator, charge.report, charge.cost, semanticUsageRole(charge.report));
+		} else if (charge?.kind === "receipt") {
+			// A receipt is charged as received, with no price inferred from tokens.
+			const cost = charge.receipt.costUsd ?? 0;
+			if (charge.receipt.costUsd === undefined) accumulator.apiEquivalentPartial = true;
 			accumulator.subagentCost += cost;
 			accumulator.reportedSubagentCost = (accumulator.reportedSubagentCost ?? 0) + cost;
-			accumulator.subagentReports += 1;
-			continue;
-		}
-
-		if (entry.type !== "custom" || entry.customType !== SPAWNED_USAGE_CUSTOM_TYPE) continue;
-		const recorded = entry.data as SpawnedUsageReport | undefined;
-		if (!recorded) continue;
-		const range = chargedRangeOf(recorded);
-		let report = recorded;
-		if (range) {
-			const open = accumulator.chargedRanges.take(range, recorded.usage);
-			if (!open) continue;
-			if (open !== recorded.usage) report = { ...recorded, usage: open };
-		} else if (recorded.reportId) {
-			if (accumulator.seenSubagentReportIds.has(recorded.reportId)) continue;
-			accumulator.seenSubagentReportIds.add(recorded.reportId);
-		}
-		for (const { part, cost: resolved } of resolveSpawnedUsageComponents(report, entry.timestamp)) {
-			accumulator.subagentCost += resolved.total;
-			accumulator.reportedSubagentCost = (accumulator.reportedSubagentCost ?? 0) + resolved.reportedTotal;
-			if (resolved.estimated) accumulator.costEstimate = "base-rates";
-			if (!resolved.pricingComplete) accumulator.apiEquivalentPartial = true;
-			accumulator.subagentReports += 1;
-			recordUnknownModel(accumulator, part.usage, part.provider, part.model);
+			accumulator.subagentReports++;
+		} else if (charge?.kind === "spawned") {
+			for (const { part, cost } of resolveSpawnedUsageComponents(charge.report, entry.timestamp))
+				recordCost(accumulator, part, cost, "subagent");
+		} else {
+			for (const part of getSessionEntryUsageComponents(entry))
+				recordCost(accumulator, part, resolveOwnEntryCost(part), "root");
 		}
 	}
-	accumulator.currentCost = accumulator.ownCost + accumulator.subagentCost;
-	accumulator.reportedCost = (accumulator.reportedOwnCost ?? 0) + (accumulator.reportedSubagentCost ?? 0);
-	return accumulator;
+	return sumCosts(accumulator);
 }
 
 export function aggregateCurrentSessionCostsFromEntries(entries: readonly SessionEntry[]): CurrentSessionCostTotals {
@@ -215,75 +161,26 @@ export function projectPendingSemanticCost(
 	pending: readonly SemanticUsageReport[],
 	overflow?: { readonly usage: Usage; readonly reports: number },
 ): CurrentSessionCostTotals {
-	let ownCost = accumulator.ownCost;
-	let subagentCost = accumulator.subagentCost;
-	let subagentReports = accumulator.subagentReports;
-	let historySummaryCost = accumulator.historySummaryCost;
-	let historySummaryReports = accumulator.historySummaryReports;
-	let costEstimate = accumulator.costEstimate;
-	let reportedOwnCost = accumulator.reportedOwnCost ?? accumulator.ownCost;
-	let reportedSubagentCost = accumulator.reportedSubagentCost ?? accumulator.subagentCost;
-	const attribution = { ...accumulator };
+	const totals = copyCurrentCosts(accumulator);
 	for (const report of pending) {
-		const resolved = resolveEffectiveEntryCost(report.usage, {
-			model: report.model,
-			provider: report.provider,
-			kind: "semantic",
-			costStatus: report.costStatus,
-			priceKnown: report.priceKnown,
-		});
-		if (!resolved || accumulator.seenSemanticReportIds.has(report.reportId)) continue;
-		if (!resolved.pricingComplete) attribution.apiEquivalentPartial = true;
-		recordUnknownModel(attribution, report.usage, report.provider, report.model);
-		const total = resolved.total;
-		// History summary spend is background spend: the same classification as its recorded row.
-		if (report.route === "history_summary") {
-			reportedSubagentCost += resolved.reportedTotal;
-			subagentCost += total;
-			subagentReports += 1;
-			historySummaryCost += total;
-			historySummaryReports += 1;
-		} else {
-			ownCost += total;
-			reportedOwnCost += resolved.reportedTotal;
-		}
-		if (resolved.estimated) costEstimate = "base-rates";
+		if (accumulator.seenSemanticReportIds.has(report.reportId)) continue;
+		recordCost(totals, report, resolveSemanticUsageCost(report), semanticUsageRole(report));
 	}
-	// Paid history spend the bounded journal had no room for: live only, counted with the background spend it is.
-	const overflowCost = overflow === undefined ? undefined : getUsageTotalCost(overflow.usage);
-	if (overflow !== undefined && overflowCost !== undefined) {
-		reportedSubagentCost += overflowCost;
-		subagentCost += overflowCost;
-		subagentReports += overflow.reports;
-		historySummaryCost += overflowCost;
-		historySummaryReports += overflow.reports;
-		if (overflow.usage.cost.estimate === "base-rates") costEstimate = "base-rates";
+	// Paid history spend the bounded journal had no room for is live background spend.
+	const cost = overflow?.usage?.cost?.total;
+	if (overflow && typeof cost === "number" && Number.isFinite(cost)) {
+		totals.reportedSubagentCost = (totals.reportedSubagentCost ?? 0) + cost;
+		totals.subagentCost += cost;
+		totals.subagentReports += overflow.reports;
+		totals.historySummaryCost += cost;
+		totals.historySummaryReports += overflow.reports;
+		if (overflow.usage.cost.estimate === "base-rates") totals.costEstimate = "base-rates";
 	}
-	return {
-		modelUnknownTokens: attribution.modelUnknownTokens,
-		modelUnknownOperations: attribution.modelUnknownOperations,
-		apiEquivalentPartial: attribution.apiEquivalentPartial,
-		reportedOwnCost,
-		reportedSubagentCost,
-		reportedCost: reportedOwnCost + reportedSubagentCost,
-		...(costEstimate ? { costEstimate } : {}),
-		ownCost,
-		subagentCost,
-		subagentReports,
-		historySummaryCost,
-		historySummaryReports,
-		currentCost: ownCost + subagentCost,
-	};
+	return sumCosts(totals);
 }
 
-export function createSessionCostSummary(args: {
-	entries?: readonly SessionEntry[];
-	dailyTotals: DailyUsageTotals;
-	todayWindow: DailyUsageWindow;
-	currentTotals?: CurrentSessionCostTotals;
-}): SessionCostSummary {
-	const currentSource = args.currentTotals ?? aggregateCurrentSessionCostsFromEntries(args.entries ?? []);
-	const current: CurrentSessionCostTotals = {
+function copyCurrentCosts(currentSource: CurrentSessionCostTotals): CurrentSessionCostTotals {
+	return {
 		modelUnknownTokens: currentSource.modelUnknownTokens,
 		modelUnknownOperations: currentSource.modelUnknownOperations,
 		apiEquivalentPartial: currentSource.apiEquivalentPartial,
@@ -298,8 +195,17 @@ export function createSessionCostSummary(args: {
 		historySummaryReports: currentSource.historySummaryReports,
 		currentCost: currentSource.currentCost,
 	};
+}
+
+export function createSessionCostSummary(args: {
+	entries?: readonly SessionEntry[];
+	dailyTotals: DailyUsageTotals;
+	todayWindow: DailyUsageWindow;
+	currentTotals?: CurrentSessionCostTotals;
+}): SessionCostSummary {
+	const currentSource = args.currentTotals ?? aggregateCurrentSessionCostsFromEntries(args.entries ?? []);
 	return {
-		...current,
+		...copyCurrentCosts(currentSource),
 		todayApiEquivalentPartial: args.dailyTotals.apiEquivalentPartial,
 		todayModelUnknownTokens: args.dailyTotals.modelUnknownTokens,
 		todayModelUnknownOperations: args.dailyTotals.modelUnknownOperations,

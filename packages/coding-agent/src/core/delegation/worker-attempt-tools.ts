@@ -5,12 +5,7 @@ import type { LaneToolExecutionObserver, LaneToolSurface } from "../autonomy/lan
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../codemode/receipt.ts";
 import { wrapToolExecution } from "../tools/tool-execution-wrapper.ts";
 import type { NativeWriteCompletion, WorkerMutationEvidence } from "./worker-mutation-evidence.ts";
-import {
-	appendCommandReceipt,
-	commandReceiptFor,
-	isReceiptTool,
-	workerCommandCheckCitation,
-} from "./worker-receipts.ts";
+import { recordCommandReceipt } from "./worker-receipts.ts";
 import {
 	createSubmitReportTool,
 	SUBMIT_REPORT_TOOL_NAME,
@@ -57,6 +52,7 @@ export function workerExecutionEvidence(options: {
 	mutations: WorkerMutationEvidence;
 	successfulMutations: Map<string, NativeWriteCompletion>;
 	commandReceipts: WorkerCommandReceipt[];
+	reportHandshake: boolean;
 	reportCapture: WorkerReportCapture;
 	requestId: () => string;
 }): LaneToolExecutionObserver {
@@ -85,13 +81,12 @@ export function workerExecutionEvidence(options: {
 				!result.isError
 			)
 				options.reportCapture.endCarrierCallId = child.parent;
-			if (!isReceiptTool(child.toolName)) return;
-			const receipt = commandReceiptFor({ ...child, toolCallId: id, isError: !!result.isError, result });
-			if (receipt) {
-				appendCommandReceipt(options.commandReceipts, receipt);
-				const citation = workerCommandCheckCitation(receipt);
-				if (citation) addNote?.(`Host command receipt. For submit_report.checks, use ${citation}`);
-			}
+			const note = recordCommandReceipt(
+				options.commandReceipts,
+				{ ...child, toolCallId: id, isError: !!result.isError, result },
+				options.reportHandshake,
+			);
+			if (note) addNote?.(note);
 		},
 	};
 }

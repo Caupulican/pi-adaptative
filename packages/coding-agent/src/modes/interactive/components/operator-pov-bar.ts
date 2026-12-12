@@ -20,7 +20,7 @@ import type { SessionWorkState } from "../../../core/session-work-state.ts";
 import { type SemanticPlaneHealth, semanticPlaneHealthValue } from "../../../core/system-one/semantic-plane-health.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import type { ActivityStatusRow } from "./activity-lane.ts";
-import { formatTokens } from "./footer.ts";
+import { footerCacheStatus, formatTokens } from "./footer.ts";
 import { formatExtensionStatuses, sanitizeStatusText } from "./footer-status-text.ts";
 import { paintGauge, selfCompactionGauge } from "./self-compaction-gauge.ts";
 
@@ -422,41 +422,19 @@ export function buildOperatorPovSegments(
 		}
 	}
 
-	const rawCacheHit = source.getCacheHitPercent?.();
-	const cacheHitPct =
-		rawCacheHit !== undefined && Number.isFinite(rawCacheHit)
-			? Math.max(0, Math.min(100, Math.round(rawCacheHit)))
-			: undefined;
-	const cacheHitText = cacheHitPct !== undefined ? interfaceText().frame.footer.cacheHitRate(cacheHitPct) : undefined;
-	const cacheRemainingMs = source.getCacheRemainingMs?.();
-	let cacheClockText: string | undefined;
-	let compactClockText: string | undefined;
-	if (cacheRemainingMs !== undefined && Number.isFinite(cacheRemainingMs)) {
-		const live = cacheRemainingMs > 0;
-		const seconds = Math.ceil(cacheRemainingMs / 1000);
-		const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-		cacheClockText = live ? `◷ ${clock}` : `◷ ${operator.cacheCold}`;
-		compactClockText = live ? `◷${clock}` : `◷${operator.cacheCold}`;
-	}
+	const cache = footerCacheStatus(source.getCacheHitPercent?.(), source.getCacheRemainingMs?.());
+	const cacheHitText = cache.hitText;
+	const cacheClockText = cache.clock !== undefined ? `◷ ${cache.clock}` : undefined;
+	const compactClockText = cache.clock !== undefined ? `◷${cache.clock}` : undefined;
 	if (cacheHitText || cacheClockText) {
 		const cacheText = [cacheHitText, cacheClockText].filter(Boolean).join(" ");
-		const warmWarning =
-			cacheRemainingMs !== undefined &&
-			Number.isFinite(cacheRemainingMs) &&
-			cacheRemainingMs > 0 &&
-			cacheRemainingMs < 60_000;
-		const coldWithoutHit =
-			!cacheHitText && cacheRemainingMs !== undefined && Number.isFinite(cacheRemainingMs) && cacheRemainingMs <= 0;
-		const cacheColor = warmWarning ? "warning" : coldWithoutHit ? "dim" : "muted";
-		const compactHitText = cacheHitPct !== undefined ? `${cacheHitPct}%` : undefined;
+		const coldWithoutHit = !cacheHitText && cache.clock !== undefined && !cache.live;
+		const cacheColor = cache.expiring ? "warning" : coldWithoutHit ? "dim" : "muted";
+		const compactHitText = cache.percent !== undefined ? `${cache.percent}%` : undefined;
 		const compactCacheText =
 			compactHitText && compactClockText
 				? `${compactHitText} ${compactClockText}`
-				: !cacheHitText &&
-						compactClockText &&
-						cacheClockText &&
-						!coldWithoutHit &&
-						compactClockText.length < cacheClockText.length
+				: !cacheHitText && cache.live
 					? compactClockText
 					: undefined;
 		segments.push({
@@ -465,7 +443,7 @@ export function buildOperatorPovSegments(
 			value: cacheText,
 			...(compactCacheText ? { compact: compactCacheText } : {}),
 			dropOrder: 18,
-			...(warmWarning ? { tone: "warning" as const } : {}),
+			...(cache.expiring ? { tone: "warning" as const } : {}),
 			bare: true,
 			styled: theme.fg(cacheColor, cacheText),
 		});

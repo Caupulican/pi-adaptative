@@ -6,15 +6,12 @@ import {
 	chatStateSummary,
 	createDefaultChatConfig,
 	getChatStatePaths,
-	type PeerRecord,
 	readChatConfig,
 	readChatIdentity,
 	readChatPeers,
-	writeChatConfig,
-	writeChatIdentity,
-	writeChatPeers,
+	writeChatState,
 } from "./state.ts";
-import { type ChatRuntime, currentChatIdentity } from "./tools.ts";
+import { type ChatRuntime, currentChatIdentity, meshLabel } from "./tools.ts";
 
 const SUBCOMMANDS = ["status", "setup", "peers", "help"];
 
@@ -39,8 +36,7 @@ function showHelp(pi: ExtensionAPI, prefix?: string): void {
 
 function showStatus(pi: ExtensionAPI, ctx: ExtensionCommandContext, runtime: ChatRuntime): void {
 	const state = chatStateSummary(runtime.stateRoot);
-	const stored = readChatIdentity(runtime.stateRoot);
-	const self = resolveIdentity(runtime.identity, stored);
+	const self = currentChatIdentity(runtime);
 	const platform = getChatPlatformInfo(runtime.stateRoot);
 	const mesh = runtime.mesh.status();
 	const lines = [
@@ -49,7 +45,7 @@ function showStatus(pi: ExtensionAPI, ctx: ExtensionCommandContext, runtime: Cha
 		"state scope: user-global transport endpoint (config, identity, known peers, session credentials, and mail held up to 24 h for peers that were away)",
 		`configured: ${state.configured ? "yes" : "no"}`,
 		`identity: ${state.identityAvailable ? `${self.name} (${self.id})` : `ephemeral ${self.name} (${self.id})`}`,
-		`mesh: ${mesh.supported ? (mesh.brokerActive ? "unix broker" : mesh.connected ? "unix client" : "not connected") : "unsupported"}`,
+		`mesh: ${meshLabel(mesh)}`,
 		`endpoint: ${mesh.endpoint ?? platform.socketPath ?? "not available"}`,
 		`known peers: ${state.peerCount}`,
 		`audit log: ${getChatStatePaths(runtime.stateRoot).audit}`,
@@ -89,20 +85,21 @@ async function setup(
 	const now = new Date();
 	const config = existing ?? createDefaultChatConfig(now);
 	config.updatedAt = now.toISOString();
-	writeChatConfig(runtime.stateRoot, config);
+	writeChatState(runtime.stateRoot, "config", config);
 	if (!readChatIdentity(runtime.stateRoot)) {
-		writeChatIdentity(runtime.stateRoot, createFilesystemIdentity(requestedName || runtime.identity.name, now));
+		writeChatState(
+			runtime.stateRoot,
+			"identity",
+			createFilesystemIdentity(requestedName || runtime.identity.name, now),
+		);
 	}
 	const stored = readChatIdentity(runtime.stateRoot);
 	if (stored) {
 		const resolved = resolveIdentity(runtime.identity, stored);
-		runtime.identity.id = resolved.id;
-		runtime.identity.name = resolved.name;
-		runtime.identity.pcLabel = resolved.pcLabel;
-		runtime.identity.persistent = resolved.persistent;
+		runtime.identity = resolved;
 		runtime.mesh.updateSelf(runtime.identity);
 	}
-	if (readChatPeers(runtime.stateRoot).length === 0) writeChatPeers(runtime.stateRoot, []);
+	if (readChatPeers(runtime.stateRoot).length === 0) writeChatState(runtime.stateRoot, "peers", { peers: [] });
 	ctx.ui.setStatus(CHAT_EXTENSION_NAME, "pi-chat: ready");
 	sendCommandMessage(pi, `pi-chat setup complete. State root: ${runtime.stateRoot}`, {
 		command: "setup",
@@ -113,20 +110,13 @@ async function setup(
 
 function showPeers(pi: ExtensionAPI, runtime: ChatRuntime): void {
 	const self = currentChatIdentity(runtime);
-	const byId = new Map<string, PeerRecord>(readChatPeers(runtime.stateRoot).map((peer) => [peer.id, peer]));
-	for (const peer of runtime.mesh.recentPeers()) byId.set(peer.id, peer);
-	for (const peer of runtime.mesh.listPeers(false)) byId.set(peer.id, peer);
-	const peers = [...byId.values()];
+	const peers = runtime.mesh.knownPeers();
 	const mesh = runtime.mesh.status();
-	const lines = [
-		`self: ${self.name} (${self.id})`,
-		`mesh: ${mesh.supported ? (mesh.brokerActive ? "unix broker" : mesh.connected ? "unix client" : "not connected") : "unsupported"}`,
-		`known/live peers: ${peers.length}`,
-	];
+	const lines = [`self: ${self.name} (${self.id})`, `mesh: ${meshLabel(mesh)}`, `known/live peers: ${peers.length}`];
 	if (peers.length > 0) {
 		for (const peer of peers) {
 			lines.push(
-				`- ${peer.id} | ${peer.name} | ${peer.busy ? "busy" : "idle/unknown"} | ${peer.lastSeen ?? "unknown last seen"}`,
+				`- ${peer.id} | ${peer.name} | ${runtime.mesh.peerState(peer)} | ${peer.lastSeen ?? "unknown last seen"}`,
 			);
 		}
 	} else {

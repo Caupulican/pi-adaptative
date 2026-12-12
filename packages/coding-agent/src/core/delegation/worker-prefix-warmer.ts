@@ -1,5 +1,5 @@
 /** Shares cold worker prefix admission and marks the immutable ICM birth row for the provider. */
-import { createHash } from "node:crypto";
+
 import {
 	acquirePromptCacheWrite,
 	type Message,
@@ -10,6 +10,7 @@ import {
 import type { ProviderRequestSnapshotContext } from "../../kernel/loop-config.ts";
 import { estimateProviderRequestTokens } from "../../kernel/provider-request-estimator.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	type SanitizedContextForkMessage,
 	type SanitizedContextForkMode,
@@ -67,21 +68,17 @@ export function reserveWorkerPrefix(
 		markSharedWorkerPrefix(context.context);
 		return;
 	}
-	const key = createHash("sha256")
-		.update(
-			JSON.stringify([
-				model.provider,
-				model.api,
-				model.id,
-				model.baseUrl,
-				providerAccountKey,
-				context.reasoning,
-				context.context.systemPrompt,
-				context.context.tools,
-				messages.slice(0, boundary + 1),
-			]),
-		)
-		.digest("hex");
+	const key = sha256Json([
+		model.provider,
+		model.api,
+		model.id,
+		model.baseUrl,
+		providerAccountKey,
+		context.reasoning,
+		context.context.systemPrompt,
+		context.context.tools,
+		messages.slice(0, boundary + 1),
+	]);
 	return acquirePromptCacheWrite(`worker:${key}`, signal);
 }
 

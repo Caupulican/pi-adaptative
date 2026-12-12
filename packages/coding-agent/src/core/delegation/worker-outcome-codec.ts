@@ -1,4 +1,10 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import {
+	isNonNegativeFinite,
+	isNonNegativeSafeInteger,
+	isPositiveSafeInteger,
+} from "../../kernel/utils/value-guards.ts";
+import { boolean, dispatchIdentifier, oneOf } from "../orchestration/codec-primitives.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../orchestration/contracts.ts";
 import { exactRecord, record } from "../orchestration/task-runtime-projection.ts";
 import {
@@ -31,7 +37,7 @@ import {
 export function taskOutcomeId(taskId: string, generation: number): string {
 	const plain = `outcome-${taskId}-${generation}`;
 	if (plain.length <= MAX_ORCHESTRATION_IDENTIFIER_LENGTH) return plain;
-	return `outcome-${createHash("sha256").update(taskId).digest("hex").slice(0, 32)}-${generation}`;
+	return `outcome-${sha256Hex(taskId).slice(0, 32)}-${generation}`;
 }
 
 /**
@@ -42,7 +48,7 @@ export function taskOutcomeId(taskId: string, generation: number): string {
 export function storedOutcomeFromValue(value: unknown, label: string): StoredOutcome {
 	const input = record(value, label);
 	const version = input.v;
-	if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
+	if (!isPositiveSafeInteger(version)) {
 		throw new DurableTaskRuntimeError(`${label}.v is invalid.`);
 	}
 	if (version > OUTCOME_VERSION) return newerBuildOutcome(input, version);
@@ -58,10 +64,7 @@ function newerBuildOutcome(input: Record<string, unknown>, version: number): Out
 			input.outcomeId.length <= MAX_ORCHESTRATION_IDENTIFIER_LENGTH
 				? input.outcomeId
 				: "outcome-unknown",
-		generation:
-			typeof input.generation === "number" && Number.isSafeInteger(input.generation) && input.generation > 0
-				? input.generation
-				: 0,
+		generation: isPositiveSafeInteger(input.generation) ? input.generation : 0,
 		recordedAt:
 			typeof input.recordedAt === "string" && input.recordedAt.length <= MAX_ORCHESTRATION_IDENTIFIER_LENGTH
 				? input.recordedAt
@@ -98,8 +101,8 @@ const OUTCOME_FIELDS = [
 
 function outcomeFromRecord(input: Record<string, unknown>, label: string): Outcome {
 	exactRecord(input, label, OUTCOME_FIELDS);
-	const status = member(input.status, OUTCOME_STATUSES, `${label}.status`);
-	const blocker = member(input.blocker, BLOCKER_CODES, `${label}.blocker`);
+	const status = oneOf(input.status, OUTCOME_STATUSES, `${label}.status`);
+	const blocker = oneOf(input.blocker, BLOCKER_CODES, `${label}.blocker`);
 	if ((status === "succeeded") !== (blocker === "none")) {
 		throw new DurableTaskRuntimeError(`${label}.blocker must be none exactly when the outcome succeeded.`);
 	}
@@ -107,33 +110,33 @@ function outcomeFromRecord(input: Record<string, unknown>, label: string): Outco
 	const ladder = exactRecord(input.ladder, `${label}.ladder`, ["rung", "exit"]);
 	const outcome: Outcome = {
 		v: OUTCOME_VERSION,
-		outcomeId: identifier(input.outcomeId, `${label}.outcomeId`),
-		scope: member(input.scope, OUTCOME_SCOPES, `${label}.scope`),
-		nodeId: identifier(input.nodeId, `${label}.nodeId`),
-		...(input.taskId === undefined ? {} : { taskId: identifier(input.taskId, `${label}.taskId`) }),
-		objectiveId: identifier(input.objectiveId, `${label}.objectiveId`),
+		outcomeId: dispatchIdentifier(input.outcomeId, `${label}.outcomeId`),
+		scope: oneOf(input.scope, OUTCOME_SCOPES, `${label}.scope`),
+		nodeId: dispatchIdentifier(input.nodeId, `${label}.nodeId`),
+		...optionalIdentifier(input, label, "taskId"),
+		objectiveId: dispatchIdentifier(input.objectiveId, `${label}.objectiveId`),
 		generation: count(input.generation, `${label}.generation`, 1),
 		status,
 		blocker,
-		attribution: member(input.attribution, BLOCKER_ATTRIBUTIONS, `${label}.attribution`),
+		attribution: oneOf(input.attribution, BLOCKER_ATTRIBUTIONS, `${label}.attribution`),
 		sourceCodes: list(input.sourceCodes, OUTCOME_LIMITS.maxSourceCodes, `${label}.sourceCodes`, (entry, at) =>
-			bounded(entry, OUTCOME_LIMITS.maxStringChars, at),
+			dispatchIdentifier(entry, at, OUTCOME_LIMITS.maxStringChars),
 		),
 		coverage: coverageFromValue(input.coverage, `${label}.coverage`),
-		assurance: member(input.assurance, OUTCOME_ASSURANCES, `${label}.assurance`),
+		assurance: oneOf(input.assurance, OUTCOME_ASSURANCES, `${label}.assurance`),
 		artifacts: list(input.artifacts, OUTCOME_LIMITS.maxArtifacts, `${label}.artifacts`, (entry, at) => {
 			const artifact = exactRecord(entry, at, ["kind", "ref"]);
 			return {
-				kind: member(artifact.kind, OUTCOME_ARTIFACT_KINDS, `${at}.kind`),
-				ref: bounded(artifact.ref, OUTCOME_LIMITS.maxRefChars, `${at}.ref`),
+				kind: oneOf(artifact.kind, OUTCOME_ARTIFACT_KINDS, `${at}.kind`),
+				ref: dispatchIdentifier(artifact.ref, `${at}.ref`, OUTCOME_LIMITS.maxRefChars),
 			};
 		}),
 		changedFiles: list(input.changedFiles, OUTCOME_LIMITS.maxChangedFiles, `${label}.changedFiles`, (entry, at) =>
-			bounded(entry, OUTCOME_LIMITS.maxRefChars, at),
+			dispatchIdentifier(entry, at, OUTCOME_LIMITS.maxRefChars),
 		),
 		cost: {
 			usd: finiteAtLeastZero(cost.usd, `${label}.cost.usd`),
-			metered: flag(cost.metered, `${label}.cost.metered`),
+			metered: boolean(cost.metered, `${label}.cost.metered`),
 			inputTokens: count(cost.inputTokens, `${label}.cost.inputTokens`, 0),
 			outputTokens: count(cost.outputTokens, `${label}.cost.outputTokens`, 0),
 		},
@@ -142,15 +145,15 @@ function outcomeFromRecord(input: Record<string, unknown>, label: string): Outco
 		nextAction: nextActionFromValue(input.nextAction, `${label}.nextAction`),
 		ladder: {
 			rung: count(ladder.rung, `${label}.ladder.rung`, 0),
-			exit: bounded(ladder.exit, OUTCOME_LIMITS.maxStringChars, `${label}.ladder.exit`),
+			exit: dispatchIdentifier(ladder.exit, `${label}.ladder.exit`, OUTCOME_LIMITS.maxStringChars),
 		},
 		...(input.children === undefined
 			? {}
-			: { children: list(input.children, OUTCOME_LIMITS.maxChildren, `${label}.children`, identifier) }),
+			: { children: list(input.children, OUTCOME_LIMITS.maxChildren, `${label}.children`, dispatchIdentifier) }),
 		...(input.digestRef === undefined
 			? {}
-			: { digestRef: bounded(input.digestRef, OUTCOME_LIMITS.maxRefChars, `${label}.digestRef`) }),
-		recordedAt: identifier(input.recordedAt, `${label}.recordedAt`),
+			: { digestRef: dispatchIdentifier(input.digestRef, `${label}.digestRef`, OUTCOME_LIMITS.maxRefChars) }),
+		recordedAt: dispatchIdentifier(input.recordedAt, `${label}.recordedAt`),
 	};
 	return outcome;
 }
@@ -158,14 +161,17 @@ function outcomeFromRecord(input: Record<string, unknown>, label: string): Outco
 function coverageFromValue(value: unknown, label: string): RequirementCoverage {
 	const coverage = exactRecord(value, label, ["required", "covered", "uncovered"]);
 	return {
-		required: list(coverage.required, OUTCOME_LIMITS.maxRequirementIds, `${label}.required`, identifier),
+		required: list(coverage.required, OUTCOME_LIMITS.maxRequirementIds, `${label}.required`, dispatchIdentifier),
 		covered: list(coverage.covered, OUTCOME_LIMITS.maxRequirementIds, `${label}.covered`, (entry, at) => {
 			const item = exactRecord(entry, at, ["id", "by"]);
-			return { id: identifier(item.id, `${at}.id`), by: member(item.by, COVERAGE_SOURCES, `${at}.by`) };
+			return { id: dispatchIdentifier(item.id, `${at}.id`), by: oneOf(item.by, COVERAGE_SOURCES, `${at}.by`) };
 		}),
 		uncovered: list(coverage.uncovered, OUTCOME_LIMITS.maxRequirementIds, `${label}.uncovered`, (entry, at) => {
 			const item = exactRecord(entry, at, ["id", "reason"]);
-			return { id: identifier(item.id, `${at}.id`), reason: member(item.reason, UNCOVERED_REASONS, `${at}.reason`) };
+			return {
+				id: dispatchIdentifier(item.id, `${at}.id`),
+				reason: oneOf(item.reason, UNCOVERED_REASONS, `${at}.reason`),
+			};
 		}),
 	};
 }
@@ -185,28 +191,27 @@ const ATTEMPT_FIELDS = [
 
 function attemptFromValue(value: unknown, label: string): OutcomeAttempt {
 	const attempt = exactRecord(value, label, ATTEMPT_FIELDS);
-	const optional = (field: "resultId" | "accountKey" | "endedAt" | "attestedBy") =>
-		attempt[field] === undefined ? {} : { [field]: identifier(attempt[field], `${label}.${field}`) };
 	return {
-		attemptId: identifier(attempt.attemptId, `${label}.attemptId`),
-		...optional("resultId"),
-		modelRef: identifier(attempt.modelRef, `${label}.modelRef`),
-		...optional("accountKey"),
-		thinking: identifier(attempt.thinking, `${label}.thinking`),
+		attemptId: dispatchIdentifier(attempt.attemptId, `${label}.attemptId`),
+		...optionalIdentifier(attempt, label, "resultId"),
+		modelRef: dispatchIdentifier(attempt.modelRef, `${label}.modelRef`),
+		...optionalIdentifier(attempt, label, "accountKey"),
+		thinking: dispatchIdentifier(attempt.thinking, `${label}.thinking`),
 		rung: count(attempt.rung, `${label}.rung`, 0),
-		laneStatus: identifier(attempt.laneStatus, `${label}.laneStatus`),
-		startedAt: identifier(attempt.startedAt, `${label}.startedAt`),
-		...optional("endedAt"),
-		...optional("attestedBy"),
+		laneStatus: dispatchIdentifier(attempt.laneStatus, `${label}.laneStatus`),
+		startedAt: dispatchIdentifier(attempt.startedAt, `${label}.startedAt`),
+		...optionalIdentifier(attempt, label, "endedAt"),
+		...optionalIdentifier(attempt, label, "attestedBy"),
 	};
 }
 
 function nextActionFromValue(value: unknown, label: string): NextAction {
 	const action = record(value, label);
-	const kind = member(action.kind, NEXT_ACTION_KINDS, `${label}.kind`);
+	const kind = oneOf(action.kind, NEXT_ACTION_KINDS, `${label}.kind`);
 	const ids = (): readonly string[] =>
-		list(action.requirementIds, OUTCOME_LIMITS.maxRequirementIds, `${label}.requirementIds`, identifier);
-	const text = (field: string): string => bounded(action[field], OUTCOME_LIMITS.maxStringChars, `${label}.${field}`);
+		list(action.requirementIds, OUTCOME_LIMITS.maxRequirementIds, `${label}.requirementIds`, dispatchIdentifier);
+	const text = (field: string): string =>
+		dispatchIdentifier(action[field], `${label}.${field}`, OUTCOME_LIMITS.maxStringChars);
 	switch (kind) {
 		case "accept":
 		case "verify_in_lane":
@@ -218,38 +223,46 @@ function nextActionFromValue(value: unknown, label: string): NextAction {
 			return { kind, requirementIds: ids() };
 		case "rerun_uncovered": {
 			exactRecord(action, label, ["kind", "requirementIds", "rung", "modelRef", "thinking"]);
-			const rung = action.rung;
-			if (rung !== 1 && rung !== 2) throw new DurableTaskRuntimeError(`${label}.rung is invalid.`);
+			const rung = escalationRung(action.rung, label);
 			return {
 				kind,
 				requirementIds: ids(),
 				rung,
-				modelRef: identifier(action.modelRef, `${label}.modelRef`),
-				thinking: identifier(action.thinking, `${label}.thinking`),
+				modelRef: dispatchIdentifier(action.modelRef, `${label}.modelRef`),
+				thinking: dispatchIdentifier(action.thinking, `${label}.thinking`),
 			};
 		}
 		case "retry_after":
 			exactRecord(action, label, ["kind", "notBefore"]);
-			return { kind, notBefore: identifier(action.notBefore, `${label}.notBefore`) };
+			return { kind, notBefore: dispatchIdentifier(action.notBefore, `${label}.notBefore`) };
 		case "wait_capacity":
 			exactRecord(action, label, ["kind", "reason"]);
-			return { kind, reason: identifier(action.reason, `${label}.reason`) };
+			return { kind, reason: dispatchIdentifier(action.reason, `${label}.reason`) };
 		case "replace":
 			exactRecord(action, label, ["kind", "excludePlacement"]);
-			return { kind, excludePlacement: identifier(action.excludePlacement, `${label}.excludePlacement`) };
+			return { kind, excludePlacement: dispatchIdentifier(action.excludePlacement, `${label}.excludePlacement`) };
 		case "fix_request":
 			exactRecord(action, label, ["kind", "remedy"]);
 			return { kind, remedy: text("remedy") };
 		case "ask_owner":
 			exactRecord(action, label, ["kind", "question", "signature"]);
-			return { kind, question: text("question"), signature: identifier(action.signature, `${label}.signature`) };
+			return {
+				kind,
+				question: text("question"),
+				signature: dispatchIdentifier(action.signature, `${label}.signature`),
+			};
 		case "ask_root":
 			exactRecord(action, label, ["kind", "question"]);
 			return { kind, question: text("question") };
 		case "abandon":
 			exactRecord(action, label, ["kind", "reason"]);
-			return { kind, reason: member(action.reason, ABANDON_REASONS, `${label}.reason`) };
+			return { kind, reason: oneOf(action.reason, ABANDON_REASONS, `${label}.reason`) };
 	}
+}
+
+function escalationRung(value: unknown, label: string): 1 | 2 {
+	if (value !== 1 && value !== 2) throw new DurableTaskRuntimeError(`${label}.rung is invalid.`);
+	return value;
 }
 
 const ESCALATION_FIELDS = [
@@ -269,22 +282,19 @@ const ESCALATION_FIELDS = [
 /** One escalation record, shared by the `task.escalation_scheduled` reducer and the projection snapshot codec. */
 export function taskEscalationRecordFromValue(value: unknown, label: string): TaskEscalationRecord {
 	const input = exactRecord(value, label, ESCALATION_FIELDS);
-	const rung = input.rung;
-	if (rung !== 1 && rung !== 2) throw new DurableTaskRuntimeError(`${label}.rung is invalid.`);
-	const optional = (field: "nodeId" | "supersedesTaskId") =>
-		input[field] === undefined ? {} : { [field]: identifier(input[field], `${label}.${field}`) };
+	const rung = escalationRung(input.rung, label);
 	return {
-		outcomeId: identifier(input.outcomeId, `${label}.outcomeId`),
+		outcomeId: dispatchIdentifier(input.outcomeId, `${label}.outcomeId`),
 		rung,
-		signature: identifier(input.signature, `${label}.signature`),
-		taskId: identifier(input.taskId, `${label}.taskId`),
-		attemptId: identifier(input.attemptId, `${label}.attemptId`),
-		placement: identifier(input.placement, `${label}.placement`),
-		modelRef: identifier(input.modelRef, `${label}.modelRef`),
-		thinking: identifier(input.thinking, `${label}.thinking`),
-		...optional("nodeId"),
-		...optional("supersedesTaskId"),
-		scheduledAt: identifier(input.scheduledAt, `${label}.scheduledAt`),
+		signature: dispatchIdentifier(input.signature, `${label}.signature`),
+		taskId: dispatchIdentifier(input.taskId, `${label}.taskId`),
+		attemptId: dispatchIdentifier(input.attemptId, `${label}.attemptId`),
+		placement: dispatchIdentifier(input.placement, `${label}.placement`),
+		modelRef: dispatchIdentifier(input.modelRef, `${label}.modelRef`),
+		thinking: dispatchIdentifier(input.thinking, `${label}.thinking`),
+		...optionalIdentifier(input, label, "nodeId"),
+		...optionalIdentifier(input, label, "supersedesTaskId"),
+		scheduledAt: dispatchIdentifier(input.scheduledAt, `${label}.scheduledAt`),
 	};
 }
 
@@ -292,39 +302,22 @@ export function taskEscalationsFromValue(value: unknown, label: string): readonl
 	return list(value, MAX_TASK_ESCALATIONS, label, taskEscalationRecordFromValue);
 }
 
-function member<T extends string>(value: unknown, allowed: readonly T[], label: string): T {
-	const found = allowed.find((candidate) => candidate === value);
-	if (found === undefined) throw new DurableTaskRuntimeError(`${label} is invalid.`);
-	return found;
+function optionalIdentifier(record: Record<string, unknown>, label: string, field: string) {
+	const value = record[field];
+	return value === undefined ? {} : { [field]: dispatchIdentifier(value, `${label}.${field}`) };
 }
 
-function bounded(value: unknown, maxChars: number, label: string): string {
-	if (typeof value !== "string" || value.length === 0 || value.length > maxChars) {
-		throw new DurableTaskRuntimeError(`${label} is missing or exceeds its durable bound.`);
-	}
-	return value;
-}
-
-function identifier(value: unknown, label: string): string {
-	return bounded(value, MAX_ORCHESTRATION_IDENTIFIER_LENGTH, label);
-}
-
-function count(value: unknown, label: string, minimum: number): number {
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
+function count(value: unknown, label: string, minimum: 0 | 1): number {
+	if (!isNonNegativeSafeInteger(value) || value < minimum) {
 		throw new DurableTaskRuntimeError(`${label} is invalid.`);
 	}
 	return value;
 }
 
 function finiteAtLeastZero(value: unknown, label: string): number {
-	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+	if (!isNonNegativeFinite(value)) {
 		throw new DurableTaskRuntimeError(`${label} is invalid.`);
 	}
-	return value;
-}
-
-function flag(value: unknown, label: string): boolean {
-	if (typeof value !== "boolean") throw new DurableTaskRuntimeError(`${label} is invalid.`);
 	return value;
 }
 

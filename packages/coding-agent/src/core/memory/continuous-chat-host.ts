@@ -485,7 +485,7 @@ export class ContinuousChatHost {
 			signal.throwIfAborted();
 			const source = await openEntries();
 			try {
-				await this.ingestor.importCanonicalSession(sessionId, source, signal);
+				await this.ingestor.recoverSession(sessionId, source, "canonical", signal);
 			} finally {
 				await source.close();
 			}

@@ -7,40 +7,40 @@
  * recipient never collects expires.
  */
 
-import { createHash } from "node:crypto";
-import { existsSync, type FSWatcher, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, type FSWatcher, mkdirSync, statSync, unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
+import { domainSha256, sha256Hex } from "../../kernel/utils/sha256.ts";
 import { closeWatcher, watchWithErrorHandler } from "../../utils/fs-watch.ts";
-import { withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
+import { setAsideUnreadableSync, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import {
 	BoundedReadError,
 	readBoundedDirectoryNamesSync,
 	readOptionalBoundedTextFileSync,
 } from "../util/bounded-file.ts";
 import { KeyedSignal } from "../util/keyed-signal.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isCanonicalIsoTimestamp, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 
 export type InboxJson = null | boolean | number | string | InboxJson[] | { [key: string]: InboxJson };
 export type InboxEnvelope = { readonly [key: string]: InboxJson };
 export type InboxOutcome = "delivered" | "failed" | "expired";
 
-export interface InboxEntry {
+interface InboxIdentity {
 	readonly id: string;
 	readonly sender: string;
+	readonly createdAt: string;
+}
+
+export interface InboxEntry extends InboxIdentity {
 	/** Routing and trust facts the sender sealed with the body; opaque to the inbox. */
 	readonly envelope: InboxEnvelope;
 	readonly body: string;
 	readonly bodyDigest: string;
-	readonly createdAt: string;
 	/** Collections the recipient tried and could not complete. */
 	readonly attempts: number;
 }
 
-export interface InboxReceipt {
-	readonly id: string;
-	readonly sender: string;
+export interface InboxReceipt extends InboxIdentity {
 	readonly bodyDigest: string;
-	readonly createdAt: string;
 	readonly settledAt: string;
 	readonly outcome: InboxOutcome;
 	readonly reason?: string;
@@ -112,12 +112,12 @@ export interface MessageInboxOptions {
 }
 
 /** A message that expired before its recipient collected it, kept until the recipient acknowledges it was told. */
-export interface InboxExpiredUnread {
-	readonly id: string;
-	readonly sender: string;
-	readonly createdAt: string;
+export interface InboxExpiredUnread extends InboxIdentity {
 	readonly expiredAt: string;
 }
+
+/** Sender and message ID identify the same expiry in durable cards and inbox acknowledgements. */
+export const expiredInboxKey = (item: InboxIdentity): string => `${item.sender}\0${item.id}`;
 
 interface InboxState {
 	readonly version: 1;
@@ -132,7 +132,6 @@ interface InboxState {
 const MAX_UNREAD_EXPIRED = 64;
 
 const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
-const DIGEST_PATTERN = /^[a-f0-9]{64}$/;
 const IDENTITY_MAX_CHARS = 256;
 const REASON_MAX_CHARS = 512;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -165,10 +164,6 @@ function settleReserveBytes(limits: InboxLimits): number {
 	return Buffer.byteLength(added, "utf8") + String(limits.maxAttempts).length;
 }
 
-function digestOf(text: string): string {
-	return createHash("sha256").update(text).digest("hex");
-}
-
 function identityText(value: unknown, label: string): string {
 	if (
 		typeof value !== "string" ||
@@ -187,14 +182,23 @@ function messageId(value: unknown): string {
 }
 
 function timestamp(value: unknown, label: string): string {
-	if (typeof value !== "string" || Number.isNaN(Date.parse(value)) || new Date(value).toISOString() !== value) {
+	if (!isCanonicalIsoTimestamp(value)) {
 		throw new TypeError(`Inbox ${label} is invalid.`);
 	}
 	return value;
 }
 
-function sameMessage(item: { readonly id: string; readonly sender: string }, sender: string, id: string): boolean {
+function sameMessage(item: InboxIdentity, sender: string, id: string): boolean {
 	return item.id === id && item.sender === sender;
+}
+
+function findMessage(state: InboxState, sender: string, id: string): InboxEntry | InboxReceipt | undefined {
+	const matches = (item: InboxIdentity) => sameMessage(item, sender, id);
+	return state.entries.find(matches) ?? state.receipts.find(matches);
+}
+
+function pendingBodyBytes(entries: readonly InboxEntry[]): number {
+	return entries.reduce((total, entry) => total + Buffer.byteLength(entry.body, "utf8"), 0);
 }
 
 function receiptFate(receipt: InboxReceipt): InboxFate {
@@ -217,6 +221,20 @@ function settledReceipt(entry: InboxEntry, outcome: InboxOutcome, settledAt: str
 	};
 }
 
+function parseIdentity(value: Record<string, unknown>): InboxIdentity {
+	return {
+		id: messageId(value.id),
+		sender: identityText(value.sender, "sender"),
+		createdAt: timestamp(value.createdAt, "creation time"),
+	};
+}
+
+function parseEnvelope(value: unknown, limits: InboxLimits, label: string): InboxEnvelope {
+	if (!isPlainRecord(value) || JSON.stringify(value).length > limits.maxEnvelopeBytes)
+		throw new TypeError(`${label} envelope is invalid.`);
+	return value as InboxEnvelope;
+}
+
 function parseEntry(value: unknown, limits: InboxLimits): InboxEntry {
 	if (!isPlainRecord(value)) throw new TypeError("Inbox entry is invalid.");
 	const body = value.body;
@@ -224,24 +242,19 @@ function parseEntry(value: unknown, limits: InboxLimits): InboxEntry {
 		throw new TypeError("Inbox entry body is invalid.");
 	}
 	const bodyDigest = value.bodyDigest;
-	if (typeof bodyDigest !== "string" || !DIGEST_PATTERN.test(bodyDigest) || bodyDigest !== digestOf(body)) {
+	if (!isSha256Hex(bodyDigest) || bodyDigest !== sha256Hex(body)) {
 		throw new TypeError("Inbox entry body does not match its digest.");
 	}
-	const envelope = value.envelope;
-	if (!isPlainRecord(envelope) || JSON.stringify(envelope).length > limits.maxEnvelopeBytes) {
-		throw new TypeError("Inbox entry envelope is invalid.");
-	}
+	const envelope = parseEnvelope(value.envelope, limits, "Inbox entry");
 	const attempts = value.attempts;
 	if (typeof attempts !== "number" || !Number.isInteger(attempts) || attempts < 0 || attempts > limits.maxAttempts) {
 		throw new TypeError("Inbox entry attempts are invalid.");
 	}
 	return {
-		id: messageId(value.id),
-		sender: identityText(value.sender, "sender"),
-		envelope: envelope as InboxEnvelope,
+		...parseIdentity(value),
+		envelope,
 		body,
 		bodyDigest,
-		createdAt: timestamp(value.createdAt, "creation time"),
 		attempts,
 	};
 }
@@ -249,7 +262,7 @@ function parseEntry(value: unknown, limits: InboxLimits): InboxEntry {
 function parseReceipt(value: unknown): InboxReceipt {
 	if (!isPlainRecord(value)) throw new TypeError("Inbox receipt is invalid.");
 	const bodyDigest = value.bodyDigest;
-	if (typeof bodyDigest !== "string" || !DIGEST_PATTERN.test(bodyDigest)) {
+	if (!isSha256Hex(bodyDigest)) {
 		throw new TypeError("Inbox receipt digest is invalid.");
 	}
 	const outcome = value.outcome;
@@ -261,10 +274,8 @@ function parseReceipt(value: unknown): InboxReceipt {
 		throw new TypeError("Inbox receipt reason is invalid.");
 	}
 	return {
-		id: messageId(value.id),
-		sender: identityText(value.sender, "sender"),
+		...parseIdentity(value),
 		bodyDigest,
-		createdAt: timestamp(value.createdAt, "creation time"),
 		settledAt: timestamp(value.settledAt, "settlement time"),
 		outcome,
 		...(reason ? { reason } : {}),
@@ -295,24 +306,25 @@ function parseState(raw: string, recipient: string, limits: InboxLimits): InboxS
 	const unreadExpired = (value.unreadExpired ?? []).map((item: unknown): InboxExpiredUnread => {
 		if (!isPlainRecord(item)) throw new TypeError("Inbox expired message is invalid.");
 		return {
-			id: messageId(item.id),
-			sender: identityText(item.sender, "sender"),
-			createdAt: timestamp(item.createdAt, "creation time"),
+			...parseIdentity(item),
 			expiredAt: timestamp(item.expiredAt, "expiry time"),
 		};
 	});
 	const seen = new Set<string>();
 	for (const item of [...entries, ...receipts]) {
-		const key = `${item.sender}\0${item.id}`;
+		const key = expiredInboxKey(item);
 		if (seen.has(key)) throw new TypeError("Inbox state repeats a message.");
 		seen.add(key);
 	}
-	if (
-		entries.reduce((total, entry) => total + Buffer.byteLength(entry.body, "utf8"), 0) > limits.maxPendingBodyBytes
-	) {
+	if (pendingBodyBytes(entries) > limits.maxPendingBodyBytes) {
 		throw new TypeError("Inbox state exceeds its body bound.");
 	}
 	return { version: 1, recipient, entries, receipts, ...(unreadExpired.length ? { unreadExpired } : {}) };
+}
+
+function inboxExpiredAt(entry: InboxEntry, nowMs: number, limits: InboxLimits): string | undefined {
+	const deadline = Date.parse(entry.createdAt) + limits.ttlMs;
+	return nowMs > deadline ? new Date(deadline).toISOString() : undefined;
 }
 
 /**
@@ -324,12 +336,11 @@ function sweep(state: InboxState, nowMs: number, limits: InboxLimits): InboxStat
 	const receipts = [...state.receipts];
 	const unreadExpired = [...(state.unreadExpired ?? [])];
 	for (const entry of state.entries) {
-		const deadline = Date.parse(entry.createdAt) + limits.ttlMs;
-		if (nowMs <= deadline) {
+		const expiredAt = inboxExpiredAt(entry, nowMs, limits);
+		if (expiredAt === undefined) {
 			entries.push(entry);
 			continue;
 		}
-		const expiredAt = new Date(deadline).toISOString();
 		receipts.push(settledReceipt(entry, "expired", expiredAt));
 		unreadExpired.push({ id: entry.id, sender: entry.sender, createdAt: entry.createdAt, expiredAt });
 	}
@@ -374,34 +385,22 @@ export class MessageInbox {
 		const bodyBytes = Buffer.byteLength(input.body, "utf8");
 		if (input.body.length === 0 || bodyBytes > this.limits.maxBodyBytes)
 			throw new TypeError("Inbox body is invalid.");
-		const envelope: unknown = JSON.parse(JSON.stringify(input.envelope));
-		if (!isPlainRecord(envelope) || JSON.stringify(envelope).length > this.limits.maxEnvelopeBytes) {
-			throw new TypeError("Inbox envelope is invalid.");
-		}
-		const bodyDigest = digestOf(input.body);
+		const envelope = parseEnvelope(JSON.parse(JSON.stringify(input.envelope)), this.limits, "Inbox");
+		const bodyDigest = sha256Hex(input.body);
 		const file = this.fileFor(recipient);
 		if (!existsSync(file) && !this.hasRoomForAnotherFile()) {
 			return { status: "full", reason: "too many recipients hold mail on this machine" };
 		}
 		let result: InboxEnqueueResult = { status: "queued" };
 		this.update(recipient, (state, nowMs) => {
-			const entry = state.entries.find((candidate) => sameMessage(candidate, sender, id));
-			if (entry) {
+			const existing = findMessage(state, sender, id);
+			if (existing) {
 				result =
-					entry.bodyDigest === bodyDigest
-						? { status: "duplicate", fate: { state: "pending" } }
-						: { status: "conflict" };
+					existing.bodyDigest !== bodyDigest
+						? { status: "conflict" }
+						: { status: "duplicate", fate: "outcome" in existing ? receiptFate(existing) : { state: "pending" } };
 				return state;
 			}
-			const receipt = state.receipts.find((candidate) => sameMessage(candidate, sender, id));
-			if (receipt) {
-				result =
-					receipt.bodyDigest === bodyDigest
-						? { status: "duplicate", fate: receiptFate(receipt) }
-						: { status: "conflict" };
-				return state;
-			}
-			const pendingBytes = state.entries.reduce((total, held) => total + Buffer.byteLength(held.body, "utf8"), 0);
 			if (state.entries.length >= this.limits.maxPending) {
 				result = {
 					status: "full",
@@ -409,14 +408,14 @@ export class MessageInbox {
 				};
 				return state;
 			}
-			if (pendingBytes + bodyBytes > this.limits.maxPendingBodyBytes) {
+			if (pendingBodyBytes(state.entries) + bodyBytes > this.limits.maxPendingBodyBytes) {
 				result = { status: "full", reason: "this recipient's held messages reached their size bound" };
 				return state;
 			}
 			const held: InboxEntry = {
 				id,
 				sender,
-				envelope: envelope as InboxEnvelope,
+				envelope,
 				body: input.body,
 				bodyDigest,
 				createdAt: new Date(nowMs).toISOString(),
@@ -437,15 +436,11 @@ export class MessageInbox {
 	fate(recipient: string, sender: string, id: string): InboxFate | undefined {
 		const state = this.readIfPresent(identityText(recipient, "recipient"));
 		if (!state) return undefined;
-		const entry = state.entries.find((candidate) => sameMessage(candidate, sender, id));
-		if (entry) {
-			const deadline = Date.parse(entry.createdAt) + this.limits.ttlMs;
-			return this.now() > deadline
-				? { state: "expired", settledAt: new Date(deadline).toISOString() }
-				: { state: "pending" };
-		}
-		const receipt = state.receipts.find((candidate) => sameMessage(candidate, sender, id));
-		return receipt ? receiptFate(receipt) : undefined;
+		const existing = findMessage(state, sender, id);
+		if (!existing) return undefined;
+		if ("outcome" in existing) return receiptFate(existing);
+		const settledAt = inboxExpiredAt(existing, this.now(), this.limits);
+		return settledAt === undefined ? { state: "pending" } : { state: "expired", settledAt };
 	}
 
 	/** Messages still waiting for the recipient, oldest first. Read-only: expiry is applied to the result, not written. */
@@ -453,7 +448,7 @@ export class MessageInbox {
 		const state = this.readIfPresent(identityText(recipient, "recipient"));
 		if (!state) return [];
 		const nowMs = this.now();
-		return state.entries.filter((entry) => nowMs <= Date.parse(entry.createdAt) + this.limits.ttlMs);
+		return state.entries.filter((entry) => inboxExpiredAt(entry, nowMs, this.limits) === undefined);
 	}
 
 	/** Messages that expired before the recipient collected them and that it has not acknowledged, oldest first. */
@@ -468,9 +463,9 @@ export class MessageInbox {
 
 	/** The recipient was told of these expired messages; later expiries stay until they are told too. */
 	acknowledgeExpired(recipient: string, told: readonly InboxExpiredUnread[]): void {
-		const keys = new Set(told.map((item) => `${item.sender}\0${item.id}`));
+		const keys = new Set(told.map(expiredInboxKey));
 		this.update(identityText(recipient, "recipient"), (state) => {
-			const unreadExpired = (state.unreadExpired ?? []).filter((item) => !keys.has(`${item.sender}\0${item.id}`));
+			const unreadExpired = (state.unreadExpired ?? []).filter((item) => !keys.has(expiredInboxKey(item)));
 			const { unreadExpired: _told, ...rest } = state;
 			return unreadExpired.length ? { ...rest, unreadExpired } : rest;
 		});
@@ -478,7 +473,7 @@ export class MessageInbox {
 
 	/** Settles a waiting message as delivered and drops its body. False when nothing was waiting under that sender and id. */
 	settle(recipient: string, sender: string, id: string): boolean {
-		return this.close(recipient, sender, id);
+		return this.collect(recipient, sender, id) === "settled";
 	}
 
 	/**
@@ -486,11 +481,21 @@ export class MessageInbox {
 	 * `maxAttempts` times, then it settles as failed and drops its body.
 	 */
 	recordFailure(recipient: string, sender: string, id: string, reason: string): "retry" | "failed" | "missing" {
-		let outcome: "retry" | "failed" | "missing" = "missing";
+		const outcome = this.collect(recipient, sender, id, { reason });
+		return outcome === "settled" ? "failed" : outcome;
+	}
+
+	private collect(
+		recipient: string,
+		sender: string,
+		id: string,
+		failure?: { reason: string },
+	): "retry" | "settled" | "missing" {
+		let outcome: "retry" | "settled" | "missing" = "missing";
 		this.update(identityText(recipient, "recipient"), (state, nowMs) => {
 			const entry = state.entries.find((candidate) => sameMessage(candidate, sender, id));
 			if (!entry) return state;
-			if (entry.attempts + 1 < this.limits.maxAttempts) {
+			if (failure && entry.attempts + 1 < this.limits.maxAttempts) {
 				outcome = "retry";
 				return {
 					...state,
@@ -499,11 +504,14 @@ export class MessageInbox {
 					),
 				};
 			}
-			outcome = "failed";
+			outcome = "settled";
 			return {
 				...state,
 				entries: state.entries.filter((candidate) => candidate !== entry),
-				receipts: [...state.receipts, settledReceipt(entry, "failed", new Date(nowMs).toISOString(), reason)],
+				receipts: [
+					...state.receipts,
+					settledReceipt(entry, failure ? "failed" : "delivered", new Date(nowMs).toISOString(), failure?.reason),
+				],
 			};
 		});
 		return outcome;
@@ -527,23 +535,8 @@ export class MessageInbox {
 		};
 	}
 
-	private close(recipient: string, sender: string, id: string): boolean {
-		let settled = false;
-		this.update(identityText(recipient, "recipient"), (state, nowMs) => {
-			const entry = state.entries.find((candidate) => sameMessage(candidate, sender, id));
-			if (!entry) return state;
-			settled = true;
-			return {
-				...state,
-				entries: state.entries.filter((candidate) => candidate !== entry),
-				receipts: [...state.receipts, settledReceipt(entry, "delivered", new Date(nowMs).toISOString())],
-			};
-		});
-		return settled;
-	}
-
 	private fileFor(recipient: string): string {
-		return join(this.dir, `${digestOf(`pi-inbox-v1\0${recipient}`).slice(0, 40)}${FILE_SUFFIX}`);
+		return join(this.dir, `${domainSha256("pi-inbox-v1", recipient).slice(0, 40)}${FILE_SUFFIX}`);
 	}
 
 	/**
@@ -561,8 +554,7 @@ export class MessageInbox {
 				this.readIfPresent(owner);
 			} catch (error) {
 				if (!(error instanceof InboxCorruptError)) throw error;
-				aside = `${file}.unreadable-${this.now()}`;
-				renameSync(file, aside);
+				aside = setAsideUnreadableSync(file, this.now());
 			}
 		});
 		if (aside !== undefined) inboxChanges.notify(file);

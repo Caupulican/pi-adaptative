@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readlinkSync, readSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { lstatSync, readlinkSync } from "node:fs";
+import { resolve } from "node:path";
 import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../kernel/storage/atomic-file.ts";
-import { readFileTailSync } from "../kernel/storage/bounded-file.ts";
+import { readFileTailSync, sha256ObservedFileSync } from "../kernel/storage/bounded-file.ts";
+import { sha256Hex } from "../kernel/utils/sha256.ts";
+import { isNonNullObject } from "../kernel/utils/value-guards.ts";
 
 const MAX_BYTES = 1024 * 1024;
 const MAX_TRANSITIONS = 4_096;
@@ -23,38 +24,14 @@ const transitions: Transition[] = [];
 
 /** Exact, bounded regular-file identity. Missing and unreadable are deliberately distinct. */
 export function hostFileIdentity(path: string): string | undefined {
-	let fd: number | undefined;
 	try {
 		const stat = lstatSync(path, { bigint: true });
 		if (!stat.isFile() || stat.size > BigInt(MAX_BYTES)) return undefined;
-		fd = openSync(path, "r");
-		const signature = (value: typeof stat): string =>
-			`${value.dev}:${value.ino}:${value.size}:${value.mtimeNs}:${value.ctimeNs}`;
-		const identity = signature(stat);
-		if (signature(fstatSync(fd, { bigint: true })) !== identity) return undefined;
-		const buffer = Buffer.alloc(Number(stat.size));
-		let offset = 0;
-		while (offset < buffer.length) {
-			const count = readSync(fd, buffer, offset, buffer.length - offset, offset);
-			if (count === 0) return undefined;
-			offset += count;
-		}
-		if (
-			signature(fstatSync(fd, { bigint: true })) !== identity ||
-			signature(lstatSync(path, { bigint: true })) !== identity
-		)
-			return undefined;
-		return `file:${identity}:${createHash("sha256").update(buffer).digest("hex")}`;
+		const digest = sha256ObservedFileSync(path, stat, MAX_BYTES);
+		if (digest === undefined) return undefined;
+		return `file:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${digest}`;
 	} catch (error) {
-		return fd === undefined && (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : undefined;
-	} finally {
-		if (fd !== undefined) {
-			try {
-				closeSync(fd);
-			} catch {
-				// Attribution is observational; a close failure must not fail a settings write.
-			}
-		}
+		return isMissingFileError(error) ? "absent" : undefined;
 	}
 }
 
@@ -68,7 +45,7 @@ export function hostWatchedPathIdentity(path: string): string | undefined {
 		if (stat.isFile()) return `file:${stat.size}:${signature}`;
 		return `other:${signature}`;
 	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : undefined;
+		return isMissingFileError(error) ? "absent" : undefined;
 	}
 }
 
@@ -107,7 +84,7 @@ export function withHostFileWrite<T>(path: string, expected: string, write: () =
 	const result = write();
 	try {
 		const after = hostFileIdentity(path);
-		const digest = createHash("sha256").update(expected).digest("hex");
+		const digest = sha256Hex(expected);
 		if (before !== undefined && after?.endsWith(`:${digest}`)) {
 			const transition: Transition = { path: resolve(path), before, after, at: Date.now() };
 			transitions.push(transition);
@@ -150,7 +127,6 @@ function hostTransitionLines(journal: string): string[] {
 function appendHostTransitionLine(journal: string, line: string): boolean {
 	const lineBytes = Buffer.byteLength(line) + 1;
 	if (lineBytes > JOURNAL_MAX_BYTES) return false;
-	mkdirSync(dirname(journal), { recursive: true });
 	return withFileLockSync(journal, () => {
 		const lines = hostTransitionLines(journal);
 		lines.push(line);
@@ -179,12 +155,11 @@ function appendHostTransitionBatch(journal: string, batch: readonly Transition[]
 
 function isTransition(value: unknown): value is Transition {
 	return (
-		typeof value === "object" &&
-		value !== null &&
-		typeof (value as Transition).path === "string" &&
-		typeof (value as Transition).before === "string" &&
-		typeof (value as Transition).after === "string" &&
-		typeof (value as Transition).at === "number"
+		isNonNullObject(value) &&
+		typeof value.path === "string" &&
+		typeof value.before === "string" &&
+		typeof value.after === "string" &&
+		typeof value.at === "number"
 	);
 }
 

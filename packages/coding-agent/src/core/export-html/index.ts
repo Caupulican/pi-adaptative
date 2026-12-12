@@ -39,7 +39,7 @@ interface RenderedToolHtml {
 export interface ExportOptions {
 	outputPath?: string;
 	themeName?: string;
-	/** Optional tool renderer for custom tools */
+	/** Custom tool renderers run only when exporting a live session. */
 	toolRenderer?: ToolHtmlRenderer;
 	/**
 	 * Agent dir the session's path-alias store lives under. Defaults to the global `getAgentDir()`,
@@ -117,26 +117,21 @@ function deriveExportColors(baseColor: string): { pageBg: string; cardBg: string
 	};
 }
 
-/**
- * Generate CSS custom property declarations from theme colors.
- */
-function generateThemeVars(themeName?: string): string {
+function renderThemeCss(template: string, themeName?: string): string {
 	const colors = getResolvedThemeColors(themeName);
-	const lines: string[] = [];
-	for (const [key, value] of Object.entries(colors)) {
-		lines.push(`--${key}: ${value};`);
-	}
-
-	// Use explicit theme export colors if available, otherwise derive from userMessageBg
 	const themeExport = getThemeExportColors(themeName);
-	const userMessageBg = colors.userMessageBg || "#343541";
-	const derivedColors = deriveExportColors(userMessageBg);
+	const derived = deriveExportColors(colors.userMessageBg || "#343541");
+	const pageBg = themeExport.pageBg ?? derived.pageBg;
+	const cardBg = themeExport.cardBg ?? derived.cardBg;
+	const infoBg = themeExport.infoBg ?? derived.infoBg;
+	const lines = Object.entries(colors).map(([key, value]) => `--${key}: ${value};`);
+	lines.push(`--exportPageBg: ${pageBg};`, `--exportCardBg: ${cardBg};`, `--exportInfoBg: ${infoBg};`);
 
-	lines.push(`--exportPageBg: ${themeExport.pageBg ?? derivedColors.pageBg};`);
-	lines.push(`--exportCardBg: ${themeExport.cardBg ?? derivedColors.cardBg};`);
-	lines.push(`--exportInfoBg: ${themeExport.infoBg ?? derivedColors.infoBg};`);
-
-	return lines.join("\n      ");
+	return template
+		.replace("{{THEME_VARS}}", () => lines.join("\n      "))
+		.replace("{{BODY_BG}}", () => pageBg)
+		.replace("{{CONTAINER_BG}}", () => cardBg)
+		.replace("{{INFO_BG}}", () => infoBg);
 }
 
 interface SessionData {
@@ -162,23 +157,8 @@ function generateHtml(sessionData: SessionData, themeName?: string): string {
 	const markedJs = readFileSync(join(templateDir, "vendor", "marked.min.js"), "utf-8");
 	const hljsJs = readFileSync(join(templateDir, "vendor", "highlight.min.js"), "utf-8");
 
-	const themeVars = generateThemeVars(themeName);
-	const colors = getResolvedThemeColors(themeName);
-	const themeExport = getThemeExportColors(themeName);
-	const derivedExportColors = deriveExportColors(colors.userMessageBg || "#343541");
-	const bodyBg = themeExport.pageBg ?? derivedExportColors.pageBg;
-	const containerBg = themeExport.cardBg ?? derivedExportColors.cardBg;
-	const infoBg = themeExport.infoBg ?? derivedExportColors.infoBg;
-
-	// Base64 encode session data to avoid escaping issues
+	const css = renderThemeCss(templateCss, themeName);
 	const sessionDataBase64 = Buffer.from(JSON.stringify(sessionData)).toString("base64");
-
-	// Build the CSS with theme variables injected
-	const css = templateCss
-		.replace("{{THEME_VARS}}", () => themeVars)
-		.replace("{{BODY_BG}}", () => bodyBg)
-		.replace("{{CONTAINER_BG}}", () => containerBg)
-		.replace("{{INFO_BG}}", () => infoBg);
 
 	return template
 		.replace("{{CSS}}", () => css)
@@ -238,7 +218,7 @@ function expandEntriesForExport(entries: SessionEntry[], table: PathAliasTable):
 function preRenderCustomTools(
 	entries: SessionEntry[],
 	toolRenderer: ToolHtmlRenderer,
-): Record<string, RenderedToolHtml> {
+): Record<string, RenderedToolHtml> | undefined {
 	const renderedTools: Record<string, RenderedToolHtml> = {};
 
 	for (const entry of entries) {
@@ -281,94 +261,57 @@ function preRenderCustomTools(
 		}
 	}
 
-	return renderedTools;
+	return Object.keys(renderedTools).length ? renderedTools : undefined;
 }
 
-/**
- * Export session to HTML using SessionManager and AgentState.
- * Used by TUI's /export command.
- */
+function writeSessionHtml(
+	sm: SessionManager,
+	sessionFile: string,
+	options?: ExportOptions | string,
+	state?: AgentState,
+): string {
+	const opts: ExportOptions = typeof options === "string" ? { outputPath: options } : (options ?? {});
+	const entries = expandEntriesForExport(
+		sm.getEntries(),
+		loadExportPathAliasTable(sm, opts.agentDir ?? getAgentDir()),
+	);
+	const renderedTools = opts.toolRenderer && preRenderCustomTools(entries, opts.toolRenderer);
+	const html = generateHtml(
+		{
+			header: sm.getHeader(),
+			entries,
+			leafId: sm.getLeafId(),
+			systemPrompt: state?.systemPrompt,
+			tools: state?.tools?.map(({ name, description, parameters }) => ({ name, description, parameters })),
+			renderedTools,
+		},
+		opts.themeName,
+	);
+	const outputPath =
+		(opts.outputPath && normalizePath(opts.outputPath)) ||
+		`${APP_NAME}-session-${basename(sessionFile, ".jsonl")}.html`;
+	writeFileSync(outputPath, html, "utf8");
+	return outputPath;
+}
+
+/** Export the live session, including any extension tool renderers. */
 export async function exportSessionToHtml(
 	sm: SessionManager,
 	state?: AgentState,
 	options?: ExportOptions | string,
 ): Promise<string> {
-	const opts: ExportOptions = typeof options === "string" ? { outputPath: options } : options || {};
-
 	const sessionFile = sm.getSessionFile();
-	if (!sessionFile) {
-		throw new Error("Cannot export in-memory session to HTML");
-	}
-	if (!existsSync(sessionFile)) {
-		throw new Error("Nothing to export yet - start a conversation first");
-	}
-
-	const entries = expandEntriesForExport(
-		sm.getEntries(),
-		loadExportPathAliasTable(sm, opts.agentDir ?? getAgentDir()),
-	);
-
-	// Pre-render custom tools if a tool renderer is provided
-	let renderedTools: Record<string, RenderedToolHtml> | undefined;
-	if (opts.toolRenderer) {
-		renderedTools = preRenderCustomTools(entries, opts.toolRenderer);
-		// Only include if we actually rendered something
-		if (Object.keys(renderedTools).length === 0) {
-			renderedTools = undefined;
-		}
-	}
-
-	const sessionData: SessionData = {
-		header: sm.getHeader(),
-		entries,
-		leafId: sm.getLeafId(),
-		systemPrompt: state?.systemPrompt,
-		tools: state?.tools?.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })),
-		renderedTools,
-	};
-
-	const html = generateHtml(sessionData, opts.themeName);
-
-	let outputPath = opts.outputPath ? normalizePath(opts.outputPath) : undefined;
-	if (!outputPath) {
-		const sessionBasename = basename(sessionFile, ".jsonl");
-		outputPath = `${APP_NAME}-session-${sessionBasename}.html`;
-	}
-
-	writeFileSync(outputPath, html, "utf8");
-	return outputPath;
+	if (!sessionFile) throw new Error("Cannot export in-memory session to HTML");
+	if (!existsSync(sessionFile)) throw new Error("Nothing to export yet - start a conversation first");
+	return writeSessionHtml(sm, sessionFile, options, state);
 }
 
-/**
- * Export session file to HTML (standalone, without AgentState).
- * Used by CLI for exporting arbitrary session files.
- */
+/** Standalone export reads only the saved session, without live state or extension renderers. */
 export async function exportFromFile(inputPath: string, options?: ExportOptions | string): Promise<string> {
-	const opts: ExportOptions = typeof options === "string" ? { outputPath: options } : options || {};
-	const resolvedInputPath = resolvePath(inputPath);
-
-	if (!existsSync(resolvedInputPath)) {
-		throw new Error(`File not found: ${resolvedInputPath}`);
-	}
-
-	const sm = openSession(resolvedInputPath);
-
-	const sessionData: SessionData = {
-		header: sm.getHeader(),
-		entries: expandEntriesForExport(sm.getEntries(), loadExportPathAliasTable(sm, opts.agentDir ?? getAgentDir())),
-		leafId: sm.getLeafId(),
-		systemPrompt: undefined,
-		tools: undefined,
-	};
-
-	const html = generateHtml(sessionData, opts.themeName);
-
-	let outputPath = opts.outputPath ? normalizePath(opts.outputPath) : undefined;
-	if (!outputPath) {
-		const inputBasename = basename(resolvedInputPath, ".jsonl");
-		outputPath = `${APP_NAME}-session-${inputBasename}.html`;
-	}
-
-	writeFileSync(outputPath, html, "utf8");
-	return outputPath;
+	const file = resolvePath(inputPath);
+	if (!existsSync(file)) throw new Error(`File not found: ${file}`);
+	const sm = openSession(file);
+	if (typeof options === "string" || !options) return writeSessionHtml(sm, file, options);
+	const { outputPath, themeName, agentDir } = options;
+	return writeSessionHtml(sm, file, { outputPath, themeName, agentDir });
 }

@@ -17,7 +17,7 @@ import {
 	SessionManager,
 	type SessionTranscriptView,
 } from "../../kernel/session/session-manager.ts";
-import { isMissingFileError } from "../../kernel/storage/atomic-file.ts";
+import { ignoreMissing, isMissingFileError } from "../../kernel/storage/atomic-file.ts";
 import { FileSnapshotChangedError, sameFileVersion } from "../../kernel/storage/bounded-file.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { botHomeName, botHostLockFile } from "../agent-paths.ts";
@@ -363,8 +363,7 @@ export class BotRemoteView {
 		try {
 			return this.transcript(agentId, file).readSessionContext(({ messages }) => followedBotTranscript(messages));
 		} catch (error) {
-			if (isMissingFileError(error)) return undefined;
-			throw error;
+			return ignoreMissing(error);
 		}
 	}
 

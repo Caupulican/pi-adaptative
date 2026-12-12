@@ -3,6 +3,8 @@
  * started it, not a bot: the bot id domain excludes worker lane and transfer identities
  * (`bot-runtime-bindings.ts`), so one id never names both a worker and a bot.
  */
+import { isSha256Hex } from "../util/value-guards.ts";
+
 const GENERATED_WORKER_LANE_ID = /^worker-(\d+)$/;
 const WORKER_TRANSFER_AGENT_PREFIX = "worker-transfer-";
 
@@ -23,7 +25,6 @@ export function generatedWorkerTransferAgentId(digest: string): string {
 export function isGeneratedWorkerLaneId(id: string): boolean {
 	return (
 		GENERATED_WORKER_LANE_ID.test(id) ||
-		(id.startsWith(WORKER_TRANSFER_AGENT_PREFIX) &&
-			/^[0-9a-f]{64}$/.test(id.slice(WORKER_TRANSFER_AGENT_PREFIX.length)))
+		(id.startsWith(WORKER_TRANSFER_AGENT_PREFIX) && isSha256Hex(id.slice(WORKER_TRANSFER_AGENT_PREFIX.length)))
 	);
 }

@@ -1,7 +1,12 @@
 import type { AssistantMessage } from "@caupulican/pi-ai";
 import { isPlainRecord } from "../../kernel/utils/value-guards.ts";
 import type { CacheObservationRow } from "../operator-projection/decision-ledger-store.ts";
-import { type CacheExpiryPolicy, cacheExpiryPolicyKey } from "./cache-survival.ts";
+import {
+	type CacheExpiryPolicy,
+	type CachePromptUsage,
+	cacheExpiryPolicyKey,
+	cachePromptCounts,
+} from "./cache-survival.ts";
 
 /** The lane a provider cache lives on: the exact model behind an API. */
 export function cacheLaneKey(api: string, provider: string, modelId: string): string {
@@ -17,7 +22,7 @@ export interface CacheObservationInput {
 	readonly requestOpenedAt?: number;
 	/** When this response ended. */
 	readonly respondedAt: number;
-	readonly usage: { readonly input?: number; readonly cacheRead?: number; readonly cacheWrite?: number };
+	readonly usage: CachePromptUsage;
 	readonly prefixIntact?: boolean | "unknown";
 	readonly divergenceKind?: string;
 	/** The history lineage the request was made on (see {@link historyLineage}). */
@@ -69,6 +74,26 @@ export interface CacheObservationSeed {
 	readonly promptTokens: number;
 }
 
+/** Both live and replayed observations measure the idle gap from response end to the next request opening. */
+export function cacheRetention(
+	previous: CacheObservationSeed | undefined,
+	requestOpenedAt: number | undefined,
+	cacheReadTokens: number,
+	prefixIntact: CacheObservationInput["prefixIntact"],
+) {
+	return {
+		cacheReadTokens,
+		prefixIntact:
+			prefixIntact === undefined || prefixIntact === "unknown" ? "unknown" : prefixIntact ? "true" : "false",
+		...(previous && requestOpenedAt !== undefined
+			? { gapMs: Math.max(0, requestOpenedAt - previous.respondedAt) }
+			: {}),
+		...(previous && previous.promptTokens > 0
+			? { retained: Math.min(1, Math.max(0, cacheReadTokens / previous.promptTokens)) }
+			: {}),
+	} as const;
+}
+
 /**
  * Turns each provider response into one cache observation: the idle gap since the lane's previous
  * response (wall time, host suspension included, because the provider's cache keeps aging while the
@@ -77,7 +102,7 @@ export interface CacheObservationSeed {
  * response), so a session resumed in a new process measures the gap it was resumed after.
  */
 export class CacheObservationRecorder {
-	private readonly lanes = new Map<string, CacheObservationSeed | undefined>();
+	private readonly lanes = new Map<string, CacheObservationSeed>();
 	private readonly seed: ((sessionId: string, lane: string) => CacheObservationSeed | undefined) | undefined;
 
 	constructor(seed?: (sessionId: string, lane: string) => CacheObservationSeed | undefined) {
@@ -85,30 +110,15 @@ export class CacheObservationRecorder {
 	}
 
 	observe(input: CacheObservationInput): Omit<CacheObservationRow, "sessionId" | "cwd"> | undefined {
-		const cacheRead = input.usage.cacheRead ?? 0;
-		const promptTokens = (input.usage.input ?? 0) + cacheRead + (input.usage.cacheWrite ?? 0);
+		const { cacheRead, prompt: promptTokens } = cachePromptCounts(input.usage);
 		if (promptTokens <= 0) return undefined;
 		const key = `${input.sessionId}\u0000${input.lane}`;
-		const previous = this.lanes.has(key) ? this.lanes.get(key) : this.seed?.(input.sessionId, input.lane);
+		const previous = this.lanes.get(key) ?? this.seed?.(input.sessionId, input.lane);
 		this.lanes.set(key, {
 			respondedAt: input.respondedAt,
 			promptTokens,
 			...(input.cachePolicy ? { cachePolicy: input.cachePolicy } : {}),
 		});
-		const gapMs =
-			previous && input.requestOpenedAt !== undefined
-				? Math.max(0, input.requestOpenedAt - previous.respondedAt)
-				: undefined;
-		const retained =
-			previous && previous.promptTokens > 0
-				? Math.min(1, Math.max(0, cacheRead / previous.promptTokens))
-				: undefined;
-		const prefixIntact =
-			input.prefixIntact === undefined || input.prefixIntact === "unknown"
-				? "unknown"
-				: input.prefixIntact
-					? "true"
-					: "false";
 		const measuredCachePolicy =
 			previous?.cachePolicy?.cacheTouched &&
 			previous.cachePolicy.kind !== "unknown" &&
@@ -123,10 +133,7 @@ export class CacheObservationRecorder {
 			lane: input.lane,
 			observedAt: input.respondedAt,
 			promptTokens,
-			cacheReadTokens: cacheRead,
-			prefixIntact,
-			...(gapMs !== undefined ? { gapMs } : {}),
-			...(retained !== undefined ? { retained } : {}),
+			...cacheRetention(previous, input.requestOpenedAt, cacheRead, input.prefixIntact),
 			...(input.divergenceKind ? { divergenceKind: input.divergenceKind } : {}),
 			...(input.lineage ? { lineage: input.lineage } : {}),
 			...(input.holder ? { holder: input.holder } : {}),

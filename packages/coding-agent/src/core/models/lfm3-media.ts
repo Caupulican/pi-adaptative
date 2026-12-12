@@ -1,3 +1,5 @@
+import { readBoundedResponse } from "../bounded-response.ts";
+import { isNonNullObject } from "../util/value-guards.ts";
 import { isLoopbackModelEndpoint } from "./model-endpoint.ts";
 
 /** Native Ollama media endpoints. Audio is deliberately kept out of Pi's image message type. */
@@ -6,31 +8,6 @@ const MAX_MEDIA_ITEMS = 16;
 const MAX_TEXT_BYTES = 64 * 1024;
 const MAX_SPEECH_CHARS = 4096;
 const DEFAULT_TIMEOUT_MS = 120_000;
-
-async function readBoundedResponse(response: Response, limit: number): Promise<Buffer> {
-	const reader = response.body?.getReader();
-	if (!reader) return Buffer.alloc(0);
-	let buffer = Buffer.alloc(Math.min(limit, 64 * 1024));
-	let size = 0;
-	try {
-		for (;;) {
-			const part = await reader.read();
-			if (part.done) return buffer.subarray(0, size);
-			const next = size + part.value.byteLength;
-			if (next > limit) throw new Error(`Response exceeds ${limit} bytes`);
-			if (next > buffer.length) {
-				const grown = Buffer.alloc(Math.min(limit, Math.max(next, buffer.length * 2)));
-				buffer.copy(grown, 0, 0, size);
-				buffer = grown;
-			}
-			buffer.set(part.value, size);
-			size = next;
-		}
-	} finally {
-		await reader.cancel().catch(() => {});
-		reader.releaseLock();
-	}
-}
 
 export class Lfm3MediaClient {
 	private readonly baseUrl: string;
@@ -53,13 +30,14 @@ export class Lfm3MediaClient {
 		this.transport = args.fetch ?? fetch;
 	}
 
-	private async request(path: string, init: RequestInit): Promise<Response> {
+	private async request(path: string, body: string | FormData, signal?: AbortSignal): Promise<Response> {
+		const timeout = AbortSignal.timeout(DEFAULT_TIMEOUT_MS);
 		const response = await this.transport(`${this.baseUrl}${path}`, {
-			...init,
+			method: "POST",
+			...(typeof body === "string" ? { headers: { "content-type": "application/json" } } : {}),
+			body,
 			redirect: "error",
-			signal: init.signal
-				? AbortSignal.any([init.signal, AbortSignal.timeout(DEFAULT_TIMEOUT_MS)])
-				: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+			signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 		});
 		if (!response.ok) {
 			let details: string;
@@ -73,6 +51,11 @@ export class Lfm3MediaClient {
 			throw new Error(`Ollama ${path} HTTP ${response.status}: ${details}`);
 		}
 		return response;
+	}
+
+	private async requestJson(path: string, body: string | FormData, signal?: AbortSignal): Promise<unknown> {
+		const response = await this.request(path, body, signal);
+		return JSON.parse((await readBoundedResponse(response, MAX_TEXT_BYTES)).toString("utf8"));
 	}
 
 	async chat(args: {
@@ -91,11 +74,9 @@ export class Lfm3MediaClient {
 			media.reduce((sum, item) => sum + item.byteLength, 0) > MAX_MEDIA_BYTES
 		)
 			throw new Error("Media must contain at most 16 nonempty items totaling at most 32 MiB");
-		const response = await this.request("/api/chat", {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			signal: args.signal,
-			body: JSON.stringify({
+		const result = await this.requestJson(
+			"/api/chat",
+			JSON.stringify({
 				model: args.model,
 				stream: false,
 				think: false,
@@ -108,18 +89,13 @@ export class Lfm3MediaClient {
 					},
 				],
 			}),
-		});
-		const result: unknown = JSON.parse((await readBoundedResponse(response, MAX_TEXT_BYTES)).toString("utf8"));
+			args.signal,
+		);
 		if (
-			!result ||
-			typeof result !== "object" ||
-			!("done" in result) ||
+			!isNonNullObject(result) ||
 			result.done !== true ||
 			("done_reason" in result && result.done_reason !== "stop") ||
-			!("message" in result) ||
-			!result.message ||
-			typeof result.message !== "object" ||
-			!("content" in result.message) ||
+			!isNonNullObject(result.message) ||
 			typeof result.message.content !== "string"
 		)
 			throw new Error("Ollama chat did not return a completed text response");
@@ -129,19 +105,13 @@ export class Lfm3MediaClient {
 	async speak(args: { model: string; input: string; voice?: string; signal?: AbortSignal }): Promise<Uint8Array> {
 		if (!args.input.trim() || Array.from(args.input).length > MAX_SPEECH_CHARS)
 			throw new Error("Speech input must contain 1–4096 characters");
-		const response = await this.request("/v1/audio/speech", {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			signal: args.signal,
-			body: JSON.stringify({ model: args.model, input: args.input, voice: args.voice, response_format: "wav" }),
-		});
+		const response = await this.request(
+			"/v1/audio/speech",
+			JSON.stringify({ model: args.model, input: args.input, voice: args.voice, response_format: "wav" }),
+			args.signal,
+		);
 		const bytes = await readBoundedResponse(response, MAX_MEDIA_BYTES);
-		if (
-			bytes.length <= 44 ||
-			bytes.length > MAX_MEDIA_BYTES ||
-			Buffer.from(bytes.subarray(0, 4)).toString("ascii") !== "RIFF" ||
-			Buffer.from(bytes.subarray(8, 12)).toString("ascii") !== "WAVE"
-		)
+		if (bytes.length <= 44 || bytes.toString("ascii", 0, 4) !== "RIFF" || bytes.toString("ascii", 8, 12) !== "WAVE")
 			throw new Error("Speech response is empty, oversized, or invalid WAV");
 		return bytes;
 	}
@@ -158,19 +128,8 @@ export class Lfm3MediaClient {
 		form.set("model", args.model);
 		form.set("file", new Blob([new Uint8Array(args.audio)]), args.filename ?? "audio.wav");
 		form.set("response_format", "json");
-		const response = await this.request("/v1/audio/transcriptions", {
-			method: "POST",
-			body: form,
-			signal: args.signal,
-		});
-		const result: unknown = JSON.parse((await readBoundedResponse(response, MAX_TEXT_BYTES)).toString("utf8"));
-		if (
-			!result ||
-			typeof result !== "object" ||
-			!("text" in result) ||
-			typeof result.text !== "string" ||
-			!result.text.trim()
-		)
+		const result = await this.requestJson("/v1/audio/transcriptions", form, args.signal);
+		if (!isNonNullObject(result) || typeof result.text !== "string" || !result.text.trim())
 			throw new Error("Transcription did not return completed text");
 		return result.text;
 	}

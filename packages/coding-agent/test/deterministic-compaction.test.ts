@@ -1,15 +1,50 @@
 import type { Model } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
+import { prepareBranchEntries } from "../src/kernel/compaction/branch-summarization.ts";
 import {
 	type CompactionPreparation,
 	compact,
 	createDeterministicCompaction,
 	DEFAULT_COMPACTION_SETTINGS,
 } from "../src/kernel/compaction/compaction.ts";
-import type { CompactionFacts } from "../src/kernel/compaction/extraction.ts";
+import { type CompactionFacts, getMessageFromEntryForCompaction } from "../src/kernel/compaction/extraction.ts";
 import { runCompactionLoop } from "../src/kernel/compaction/loop.ts";
-import { createFileOps } from "../src/kernel/compaction/utils.ts";
-import { verifySummary } from "../src/kernel/compaction/verification.ts";
+import { COMPACTION_WORKED_EXAMPLE_SENTINEL, createFileOps } from "../src/kernel/compaction/utils.ts";
+import { deterministicallyFillSummaryGaps, verifySummary } from "../src/kernel/compaction/verification.ts";
+import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
+
+it("keeps previous compactions in branch summaries and tool results in compaction input", () => {
+	const shared = { timestamp: "2026-09-15T00:00:00Z", parentId: null };
+	const entries: SessionEntry[] = [
+		{ ...shared, id: "prior", type: "compaction", summary: "Prior work", firstKeptEntryId: "b", tokensBefore: 5 },
+		{ ...shared, id: "b", type: "branch_summary", summary: "Side work", fromId: "branch" },
+		{ ...shared, id: "note", type: "custom_message", customType: "note", content: "Next", display: false },
+		{
+			...shared,
+			id: "result",
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolName: "read",
+				toolCallId: "call",
+				content: [],
+				isError: false,
+				timestamp: 1,
+			},
+		},
+	];
+	expect(prepareBranchEntries(entries).messages.map((message) => message.role)).toEqual([
+		"compactionSummary",
+		"branchSummary",
+		"custom",
+	]);
+	expect(entries.map(getMessageFromEntryForCompaction).map((message) => message?.role)).toEqual([
+		undefined,
+		"branchSummary",
+		"custom",
+		"toolResult",
+	]);
+});
 
 const model: Model<"openai-completions"> = {
 	id: "compaction-fallback",
@@ -54,6 +89,47 @@ function facts(): CompactionFacts {
 		],
 	};
 }
+
+it("scores only exact paths in the last section and repairs all headings without duplicate paths", () => {
+	const paths = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"];
+	const demand: CompactionFacts = {
+		files: [
+			...paths.map((path) => ({ path, kind: "read" as const, note: "" })),
+			{ path: "f.ts", kind: "created", note: "" },
+		],
+		workingSet: [{ path: "a.ts", kind: "read", note: "" }],
+		actions: [],
+		errorFacts: [],
+		prohibitions: [],
+		cancelledText: "",
+		activeTaskSource: "",
+	};
+	const summary = `## Files\n- f.ts\n### Mandatory Rules\n${COMPACTION_WORKED_EXAMPLE_SENTINEL}\n## Files\n- a.ts b.ts c.ts d.ts e.ts.bak\n## Working Set\n- src/a.ts`;
+	expect(verifySummary(summary, demand).failures).toMatchObject([
+		{
+			check: "files-modified-recall",
+			detail: "Modified/created file recall 0.00 (0/1 exact paths); missing: f.ts",
+			threshold: 1,
+		},
+		{ check: "working-set-recall", detail: "Working-set recall 0.00 (0/1 exact paths); missing: a.ts", threshold: 1 },
+	]);
+	expect(verifySummary(summary.replace(" d.ts", ""), demand).failures.at(-1)).toMatchObject({
+		check: "files-read-recall",
+		threshold: 0.8,
+		matched: 3,
+		demanded: 5,
+		detail: "Read file recall 0.60 (3/5 exact paths) below 0.8; missing: d.ts, e.ts",
+	});
+	const filled = deterministicallyFillSummaryGaps(summary, demand);
+	expect(filled.verification.ok).toBe(true);
+	expect(filled.summary).toContain("- a.ts — read");
+	expect(filled.summary).toContain("- e.ts\n");
+	expect(filled.summary.split("- f.ts")).toHaveLength(2);
+	expect(filled.summary).not.toContain(COMPACTION_WORKED_EXAMPLE_SENTINEL);
+	expect(verifySummary(`${COMPACTION_WORKED_EXAMPLE_SENTINEL}\n${filled.summary}`, demand).failures[0]?.check).toBe(
+		"compaction-control-sentinel",
+	);
+});
 
 it("saves each surviving fact in its own section without verifier prompts or cancelled work", () => {
 	const extracted = facts();

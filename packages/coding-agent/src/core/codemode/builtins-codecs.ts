@@ -1,7 +1,8 @@
 /** Bounded pure codecs and digests for Code Mode scripts. */
-import { createHash } from "node:crypto";
+
 import { createTwoFilesPatch, diffLines } from "diff";
 import { parseDocument, stringify, visit } from "yaml";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { boundedJson } from "./bounded-json.ts";
 import { type BuiltinsBudget, createNullObject, makeHostFn } from "./builtins-methods.ts";
 import { CodeModeLimitError, CodeModeRuntimeError } from "./limits.ts";
@@ -10,10 +11,10 @@ import { scriptString } from "./native-bounds.ts";
 const MAX_CODEC_BYTES = 8 * 1024;
 const DIFF_OPTIONS = { timeout: 50, maxEditLength: 512 };
 
-function codecText(value: unknown, budget: BuiltinsBudget): string {
+function codecText(value: unknown, budget: BuiltinsBudget, kind: "codec" | "digest" = "codec"): string {
 	const input = budget.trackString(scriptString(value, budget));
 	const bytes = Buffer.byteLength(input);
-	if (bytes > MAX_CODEC_BYTES) throw new CodeModeLimitError("Codec input exceeds 8 KiB");
+	if (kind === "codec" && bytes > MAX_CODEC_BYTES) throw new CodeModeLimitError("Codec input exceeds 8 KiB");
 	budget.trackWork(bytes + 1);
 	return input;
 }
@@ -73,9 +74,7 @@ export function installCodecBuiltins(
 		return budget.trackString(patch);
 	});
 	globals.diff = Object.freeze(diff);
-	globals.sha256 = makeHostFn("sha256", (_self, args) => {
-		const value = budget.trackString(scriptString(args[0], budget));
-		budget.trackWork(Buffer.byteLength(value) + 1);
-		return budget.trackString(createHash("sha256").update(value).digest("hex"));
-	});
+	globals.sha256 = makeHostFn("sha256", (_self, args) =>
+		budget.trackString(sha256Hex(codecText(args[0], budget, "digest"))),
+	);
 }

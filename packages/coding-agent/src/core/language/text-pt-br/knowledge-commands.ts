@@ -93,14 +93,11 @@ export const KNOWLEDGE_COMMANDS = {
 		notTasteProposal: (shortId: string) =>
 			`A proposta ${shortId} não é uma proposta de gosto; /taste não decide sobre ela.`,
 		alreadyDecided: (shortId: string, status: string) => `A proposta ${shortId} já foi ${status}.`,
-		commandTooLong: (max: number) => `Nada mudou: o comando tem mais de ${max} caracteres.`,
-		noConfirmation: "Nada mudou: a confirmação do dono não está disponível.",
 		acceptTitle: "Aceitar gosto",
 		acceptQuestion: (kind: string, scope: string, text: string) =>
 			`Declarar este fato de ${kind} como seu, para ${scope}?\n${text}`,
 		scopeProject: "este projeto",
 		scopeEveryProject: "todos os projetos",
-		notConfirmed: "Nada mudou: o dono não confirmou.",
 		unchanged: (reason: string) => `Nada mudou: ${reason}`,
 		held: (reason: string) => `Nada mudou: ${reason}. A proposta continua pendente.`,
 		accepted: (proposalId: string, tasteId: string) =>

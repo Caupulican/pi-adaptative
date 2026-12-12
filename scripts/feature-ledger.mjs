@@ -20,20 +20,14 @@
  * - output cap: responses that ended at the cap (stopReason length).
  * - output reduction: tool results a reducer touched, bytes in and out, share saved.
  */
-import { listSessionFiles, messageText, parseSessionEntries, toolFailureOf } from "./session-stats-common.mjs";
+import { cachePromptCounts } from "../packages/coding-agent/src/core/context/cache-survival.ts";
+import { censusMedian, listSessionFiles, messageText, parseSessionEntries, toolFailureOf } from "./session-stats-common.mjs";
 import { join } from "node:path";
 
 const dirs = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));
 if (dirs.length === 0) {
 	console.error("usage: node scripts/feature-ledger.mjs <session-dir> [...]");
 	process.exit(2);
-}
-
-function median(values) {
-	if (values.length === 0) return undefined;
-	const sorted = [...values].sort((a, b) => a - b);
-	const mid = Math.floor(sorted.length / 2);
-	return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 const totals = {
@@ -93,15 +87,12 @@ for (const dir of dirs) {
 			if (message.role === "assistant") {
 				totals.turns += 1;
 				if (message.stopReason === "length") totals.lengthStops += 1;
-				const usage = message.usage;
-				if (usage) {
-					const total = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
-					if (total > 0) {
-						totals.requestsWithUsage += 1;
-						totals.reuse.push((usage.cacheRead ?? 0) / total);
-						if (!first && (usage.cacheRead ?? 0) === 0) totals.coldRequests += 1;
-						first = false;
-					}
+				const { prompt, cacheRead } = cachePromptCounts(message.usage ?? {});
+				if (prompt > 0) {
+					totals.requestsWithUsage += 1;
+					totals.reuse.push(cacheRead / prompt);
+					if (!first && cacheRead === 0) totals.coldRequests += 1;
+					first = false;
 				}
 				for (const part of Array.isArray(message.content) ? message.content : []) {
 					if (part?.type === "toolCall") {
@@ -151,7 +142,7 @@ for (const dir of dirs) {
 	}
 }
 
-const reuseP50 = median(totals.reuse);
+const reuseP50 = totals.reuse.length ? censusMedian(totals.reuse) : undefined;
 const rows = [];
 rows.push(["cache economy", `reuse p50 ${reuseP50 === undefined ? "-" : reuseP50.toFixed(2)}; cold requests ${totals.coldRequests}/${totals.requestsWithUsage}`, "floor 0.95 p50; cold requests explained by the transport telemetry"]);
 const TRAILING_KINDS = new Set(["pi_tool_failure_ledger", "pi_verification_obligation"]);

@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Fixed
+
+- Pi keeps separate workers’ checks distinct from proof that their changes work together. Plan reviews cover the subjects named for review, and reviews of a landed merge inspect the combined checkout.
+- Prompt limits now include the standing instructions sent to the model.
+
+- A background check that has already failed can hold goal completion before its result reaches the conversation.
+- A delayed clipboard read cannot insert an attachment or text into a replacement session or question.
+- Local commits can be verified offline. Delivery proves the commit before dependent actions, and pushes name the reviewed revision. A local-only binding also suppresses tag pushes.
+- Goal completion directs command failures to `/verify` and semantic findings to `/verification`. Owners can still waive retained findings after disabling System One in the session.
+- Compaction preserves the ordering of background checks. Retained receipts stay visible without reopening resolved checks or counting lost IDs twice.
+- Correcting a failed check from another directory preserves unrelated verification failures through compaction. Pi ignores delayed background results when a newer result is known.
+- When Pi loses individual failure IDs, `/verify` explains how to acknowledge the loss separately from ordinary checks. This never counts as a passing test.
+- Owner notifications now distinguish uncertain delivery from a confirmed send failure.
+
+### Changed
+
+- The production clone scan reports renamed implementations and repeated workflows across layers. The separate model review compares every pair within those groups and reports incomplete judgments.
+
+- Pi asks models to trace handoffs and report what remains unverified. Completion review can inspect fresh observations linked to the cited check in their recorded order.
+
+- Skill comparisons show distinct work cases, repetitions and total tokens including safety checks.
+
 ## [0.105.28] - 2026-12-11
 
 ### Fixed

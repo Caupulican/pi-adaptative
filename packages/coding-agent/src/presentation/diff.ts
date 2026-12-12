@@ -93,122 +93,62 @@ export interface RenderDiffOptions {
  * - Added lines: green, with inverse on changed tokens
  */
 export function renderDiff(diffText: string, options: RenderDiffOptions = {}): string {
-	if (options.highlightContent) {
-		const paint = options.highlightContent;
-		const rows = diffText.split("\n").map((line) => ({ line, parsed: parseDiffLine(line) }));
-		// Removed and added versions have independent lexer state; context participates in both.
+	const paint = options.highlightContent;
+	const rows = diffText.split("\n").map((line) => {
+		const parsed = parseDiffLine(line);
+		const content = replaceTabs(parsed?.content ?? "");
+		return { line, parsed, content, rendered: content };
+	});
+	if (paint) {
+		// Each version has independent lexer state. Context participates in both.
 		const versions = ["+", "-"].map((excluded) =>
 			paint(
 				rows
 					.filter(({ parsed }) => parsed?.prefix !== excluded)
-					.map(({ parsed }) => replaceTabs(parsed?.content ?? ""))
+					.map((row) => row.content)
 					.join("\n"),
 			).split("\n"),
 		);
 		let removedIndex = 0;
 		let addedIndex = 0;
-		const paintedRows = rows.map(({ parsed }) => {
-			const removed = parsed?.prefix !== "+" ? versions[0][removedIndex++] : "";
-			const added = parsed?.prefix !== "-" ? versions[1][addedIndex++] : "";
-			return parsed?.prefix === "-" ? removed : added;
-		});
-		for (let index = 0; index < rows.length - 1; index++) {
-			const removed = rows[index].parsed;
-			const added = rows[index + 1].parsed;
-			if (
-				removed?.prefix !== "-" ||
-				added?.prefix !== "+" ||
-				rows[index - 1]?.parsed?.prefix === "-" ||
-				rows[index + 2]?.parsed?.prefix === "+"
-			)
-				continue;
-			const emphasized = renderIntraLineDiff(replaceTabs(removed.content), replaceTabs(added.content), {
-				removedLine: paintedRows[index],
-				addedLine: paintedRows[index + 1],
-			});
-			paintedRows[index] = emphasized.removedLine;
-			paintedRows[index + 1] = emphasized.addedLine;
+		for (const row of rows) {
+			const removed = row.parsed?.prefix !== "+" ? versions[0][removedIndex++] : "";
+			const added = row.parsed?.prefix !== "-" ? versions[1][addedIndex++] : "";
+			row.rendered = row.parsed?.prefix === "-" ? removed : added;
 		}
-		return rows
-			.map(({ line, parsed }, index) => {
-				if (!parsed) return theme.fg("text", line);
-				const content = paintedRows[index];
-				if (parsed.prefix === "+" || parsed.prefix === "-") {
-					return paintDiffLine(
-						parsed.prefix === "+" ? "added" : "removed",
-						parsed.prefix,
-						theme.fg("text", parsed.lineNum) + theme.fg("text", " ") + content,
-					);
-				}
-				return theme.fg("text", ` ${parsed.lineNum} `) + content;
-			})
-			.join("\n");
 	}
-	const lines = diffText.split("\n");
-	const result: string[] = [];
 
-	let i = 0;
-	while (i < lines.length) {
-		const line = lines[i];
-		const parsed = parseDiffLine(line);
-
-		if (!parsed) {
-			result.push(theme.fg("toolDiffContext", line));
-			i++;
+	// Only a single removal followed by a single addition gets word-level emphasis.
+	for (let index = 0; index < rows.length - 1; index++) {
+		const removed = rows[index];
+		const added = rows[index + 1];
+		if (
+			removed.parsed?.prefix !== "-" ||
+			added.parsed?.prefix !== "+" ||
+			rows[index - 1]?.parsed?.prefix === "-" ||
+			rows[index + 2]?.parsed?.prefix === "+"
+		)
 			continue;
-		}
-
-		if (parsed.prefix === "-") {
-			// Collect consecutive removed lines
-			const removedLines: { lineNum: string; content: string }[] = [];
-			while (i < lines.length) {
-				const p = parseDiffLine(lines[i]);
-				if (p?.prefix !== "-") break;
-				removedLines.push({ lineNum: p.lineNum, content: p.content });
-				i++;
-			}
-
-			// Collect consecutive added lines
-			const addedLines: { lineNum: string; content: string }[] = [];
-			while (i < lines.length) {
-				const p = parseDiffLine(lines[i]);
-				if (p?.prefix !== "+") break;
-				addedLines.push({ lineNum: p.lineNum, content: p.content });
-				i++;
-			}
-
-			// Only do intra-line diffing when there's exactly one removed and one added line
-			// (indicating a single line modification). Otherwise, show lines as-is.
-			if (removedLines.length === 1 && addedLines.length === 1) {
-				const removed = removedLines[0];
-				const added = addedLines[0];
-
-				const { removedLine, addedLine } = renderIntraLineDiff(
-					replaceTabs(removed.content),
-					replaceTabs(added.content),
-				);
-
-				result.push(paintDiffLine("removed", `-${removed.lineNum} ${removedLine}`));
-				result.push(paintDiffLine("added", `+${added.lineNum} ${addedLine}`));
-			} else {
-				// Show all removed lines first, then all added lines
-				for (const removed of removedLines) {
-					result.push(paintDiffLine("removed", `-${removed.lineNum} ${replaceTabs(removed.content)}`));
-				}
-				for (const added of addedLines) {
-					result.push(paintDiffLine("added", `+${added.lineNum} ${replaceTabs(added.content)}`));
-				}
-			}
-		} else if (parsed.prefix === "+") {
-			// Standalone added line
-			result.push(paintDiffLine("added", `+${parsed.lineNum} ${replaceTabs(parsed.content)}`));
-			i++;
-		} else {
-			// Context line
-			result.push(theme.fg("toolDiffContext", ` ${parsed.lineNum} ${replaceTabs(parsed.content)}`));
-			i++;
-		}
+		const emphasized = renderIntraLineDiff(removed.content, added.content, {
+			removedLine: removed.rendered,
+			addedLine: added.rendered,
+		});
+		removed.rendered = emphasized.removedLine;
+		added.rendered = emphasized.addedLine;
 	}
-
-	return result.join("\n");
+	return rows
+		.map(({ line, parsed, rendered }) => {
+			if (!parsed) return theme.fg(paint ? "text" : "toolDiffContext", line);
+			const { prefix, lineNum } = parsed;
+			if (prefix === "+" || prefix === "-") {
+				const kind = prefix === "+" ? "added" : "removed";
+				return paint
+					? paintDiffLine(kind, prefix, theme.fg("text", lineNum) + theme.fg("text", " ") + rendered)
+					: paintDiffLine(kind, `${prefix}${lineNum} ${rendered}`);
+			}
+			return paint
+				? theme.fg("text", ` ${lineNum} `) + rendered
+				: theme.fg("toolDiffContext", ` ${lineNum} ${rendered}`);
+		})
+		.join("\n");
 }

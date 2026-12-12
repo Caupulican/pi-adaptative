@@ -1,3 +1,4 @@
+import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import type { DeliveryBundle } from "./delivery-bundle.ts";
 
 /**
@@ -67,9 +68,10 @@ export const OBJECTIVE_WAIT_ROUTES: readonly string[] = ["wait_for_worker", "wai
 export const SCOPE_REPLAN_EXECUTOR = "root:scope-replan";
 export const PENDING_WORKER_EXECUTOR = "worker:pending";
 export type RetrievalDisposition = "root" | "worker" | typeof PENDING_WORKER_EXECUTOR;
-export type WorkerRouteAdmission =
+export type WorkerRouteAdmission = { readonly settled?: Promise<unknown> } & (
 	| { readonly started: true }
-	| { readonly started: false; readonly pending?: true; readonly reason: string };
+	| { readonly started: false; readonly pending?: true; readonly reason: string }
+);
 
 /** Scheduling and running a worker are separate durable transitions. A queued task retains ownership. */
 export function workerRouteAdmission(run: {
@@ -81,7 +83,7 @@ export function workerRouteAdmission(run: {
 	const status = record && "status" in record ? record.status : undefined;
 	if (record && "firstStartedAt" in record && typeof record.firstStartedAt === "string" && record.firstStartedAt)
 		return { started: true };
-	if (status === "queued" || status === "running" || (!record && run.started))
+	if (isActiveLaneStatus(status) || (!record && run.started))
 		return { started: false, pending: true, reason: "worker_admission_pending" };
 	return { started: false, reason: run.skipReason ?? "worker_not_started" };
 }

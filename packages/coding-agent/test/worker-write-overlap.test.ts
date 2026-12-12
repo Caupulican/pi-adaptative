@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { WorkerClaim, WorkerRequest } from "../src/core/autonomy/contracts.ts";
+import { ProtectedPathWatch } from "../src/core/autonomy/protected-path-watch.ts";
 import { validateWorkerClaim } from "../src/core/delegation/worker-claim.ts";
 import {
 	applyWorkerHostFindings,
@@ -50,6 +51,35 @@ describe("concurrent worker write claims", () => {
 		expect(cancellation.parentReviewRequired).toBe(true);
 		expect(cancellation.hostFindings).toEqual(findings);
 		expect(cancellation.changedFiles).toEqual(last === "writer" ? ["shared.txt"] : []);
+	});
+
+	it("keeps a failed command's finding once at run close", async () => {
+		const extensions = path.join(checkout, ".pi", "extensions");
+		mkdirSync(extensions, { recursive: true });
+		const watch = new ProtectedPathWatch("worker", checkout, path.join(checkout, "agent"));
+		const error = new Error("command failed");
+		await expect(
+			watch.guard(async () => {
+				writeFileSync(path.join(extensions, "example.ts"), "export {}");
+				throw error;
+			}),
+		).rejects.toBe(error);
+		const findings = watch.finishFindings(() => {});
+		expect(findings.filter((f) => f.text.includes("example.ts"))).toEqual([
+			expect.objectContaining({ text: expect.stringContaining("command was running") }),
+		]);
+	});
+
+	it("reports a bounded watch once without treating missing coverage as a worker write", () => {
+		mkdirSync(path.join(checkout, ".pi", "extensions", ...Array(10).fill("nested")), { recursive: true });
+		const watch = new ProtectedPathWatch("worker", checkout, path.join(checkout, "agent"));
+		const warnings: string[] = [];
+		const warn = (message: string) => {
+			warnings.push(message);
+		};
+		expect(watch.finishFindings(warn)).toEqual([]);
+		expect(watch.finishFindings(warn)).toEqual([]);
+		expect(warnings).toEqual([expect.stringContaining("snapshot limit")]);
 	});
 
 	it("sends an otherwise accepted edit to the parent as partial with trusted peer uncertainty", () => {

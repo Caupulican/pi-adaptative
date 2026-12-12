@@ -10,10 +10,11 @@
  * Conforms to DURABLE_USER_RULES.md, GOVERNANCE_LIVE_PATHS.md and RCG-010..014, RCG-046.
  */
 
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { ownerRulesDir } from "../agent-paths.ts";
+import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import type { RuleConsequence, SemanticRule } from "./types.ts";
 
 export const OWNER_RULE_SCHEMA_VERSION = "1.0" as const;
@@ -157,7 +158,7 @@ export function normalizeOwnerRule(text: string, sourceMessageId?: string): Owne
 
 	const mandatory = MANDATORY_PATTERNS.some((pattern) => pattern.test(original));
 	const now = new Date().toISOString();
-	const id = `owner-rule-${createHash("sha256").update(forbid.slice().sort().join("|")).digest("hex").slice(0, 12)}`;
+	const id = `owner-rule-${sha256Hex(forbid.slice().sort().join("|")).slice(0, 12)}`;
 
 	return {
 		schema_version: OWNER_RULE_SCHEMA_VERSION,
@@ -242,7 +243,7 @@ export class DurableOwnerRuleStore {
 	private policies: OwnerRulePolicy[] = [];
 
 	constructor(options: { agentDir: string; projectKey: string }) {
-		const digest = createHash("sha256").update(options.projectKey).digest("hex").slice(0, 16);
+		const digest = sha256Hex(options.projectKey).slice(0, 16);
 		this.filePath = join(ownerRulesDir(options.agentDir), `${digest}.json`);
 		this.load();
 	}
@@ -264,11 +265,8 @@ export class DurableOwnerRuleStore {
 	}
 
 	private persist(): void {
-		mkdirSync(dirname(this.filePath), { recursive: true });
 		const file: OwnerRuleFile = { schema_version: OWNER_RULE_SCHEMA_VERSION, policies: this.policies };
-		const temporary = `${this.filePath}.${process.pid}.tmp`;
-		writeFileSync(temporary, `${JSON.stringify(file, null, "\t")}\n`, "utf-8");
-		renameSync(temporary, this.filePath);
+		writeFileAtomicSync(this.filePath, `${JSON.stringify(file, null, "\t")}\n`);
 	}
 
 	list(): readonly OwnerRulePolicy[] {

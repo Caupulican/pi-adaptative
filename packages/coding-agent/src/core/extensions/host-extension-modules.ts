@@ -61,6 +61,7 @@ import * as bundledPiAgentCoreShellOutput from "../../kernel/utils/shell-output.
 import * as bundledPiAgentCoreTruncate from "../../kernel/utils/truncate.ts";
 import * as bundledPiAgentCoreVerificationObligations from "../../kernel/verification-obligations.ts";
 import {
+	extensionModuleAliases,
 	type PiAgentCoreExtensionSubpath,
 	type PiAiExtensionSubpath,
 	registerHostExtensionModules,
@@ -120,37 +121,16 @@ const piAiVirtualSubpaths: Record<PiAiExtensionSubpath, unknown> = {
 	"validation-path": bundledPiAiValidationPath,
 };
 
-function piAiVirtualModules(packageName: string): Record<string, unknown> {
-	return Object.fromEntries([
-		[packageName, bundledPiAi],
-		...Object.entries(piAiVirtualSubpaths).map(([subpath, module]) => [`${packageName}/${subpath}`, module]),
-	]);
-}
-
-function piAgentCoreVirtualModules(packageName: string): Record<string, unknown> {
-	return Object.fromEntries([
-		[packageName, bundledPiAgentCore],
-		...Object.entries(piAgentCoreVirtualSubpaths).map(([subpath, module]) => [`${packageName}/${subpath}`, module]),
-	]);
-}
-
-registerHostExtensionModules({
-	typebox: bundledTypebox,
-	"typebox/compile": bundledTypeboxCompile,
-	"typebox/value": bundledTypeboxValue,
-	"@sinclair/typebox": bundledTypebox,
-	"@sinclair/typebox/compile": bundledTypeboxCompile,
-	"@sinclair/typebox/value": bundledTypeboxValue,
-	...piAgentCoreVirtualModules("@caupulican/pi-agent-core"),
-	"@caupulican/pi-tui": bundledPiTui,
-	...piAiVirtualModules("@caupulican/pi-ai"),
-	"@caupulican/pi-adaptative": bundledPiCodingAgent,
-	...piAgentCoreVirtualModules("@earendil-works/pi-agent-core"),
-	"@earendil-works/pi-tui": bundledPiTui,
-	...piAiVirtualModules("@earendil-works/pi-ai"),
-	"@earendil-works/pi-coding-agent": bundledPiCodingAgent,
-	...piAgentCoreVirtualModules("@mariozechner/pi-agent-core"),
-	"@mariozechner/pi-tui": bundledPiTui,
-	...piAiVirtualModules("@mariozechner/pi-ai"),
-	"@mariozechner/pi-coding-agent": bundledPiCodingAgent,
-});
+registerHostExtensionModules(
+	extensionModuleAliases<unknown>({
+		agent: bundledPiCodingAgent,
+		core: bundledPiAgentCore,
+		coreSubpaths: piAgentCoreVirtualSubpaths,
+		ai: bundledPiAi,
+		aiSubpaths: piAiVirtualSubpaths,
+		tui: bundledPiTui,
+		typebox: bundledTypebox,
+		compile: bundledTypeboxCompile,
+		value: bundledTypeboxValue,
+	}),
+);

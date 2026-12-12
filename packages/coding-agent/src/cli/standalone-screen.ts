@@ -1,25 +1,59 @@
-/**
- * What a screen drawn before a session exists takes from the settings: the owner's theme and the interface language.
- * The session picker, a startup question and the config screen all start here, so none of them is left unthemed or in
- * English when the settings say otherwise.
- */
-
+/** A standalone selector owns the terminal until it settles, before a session UI exists. */
+import { type Component, ProcessTerminal, setKeybindings, type TUI } from "@caupulican/pi-tui";
+import { KeybindingsManager } from "../core/keybindings.ts";
 import { applyInterfaceLanguage } from "../core/language/language-binding.ts";
 import type { SettingsManager } from "../core/settings-manager.ts";
+import { createConfiguredTui, type TerminalSettings } from "../modes/interactive/terminal-capability-settings.ts";
 import { initTheme, stopThemeWatcher } from "../presentation/theme/theme.ts";
 
-/** The settings a standalone screen reads: its theme and its language. */
-export type StandaloneScreenSettings = Pick<SettingsManager, "getTheme" | "getPlain">;
+export type StandaloneScreenSettings = TerminalSettings & Pick<SettingsManager, "getTheme" | "getPlain">;
 
-/**
- * Applies the theme and the language. With `watchTheme` the theme file is watched while the screen is open; the
- * returned function stops that watch.
- */
-export async function prepareStandaloneScreen(
+export async function runStandaloneScreen<T>(
 	settings: StandaloneScreenSettings,
+	create: (
+		ui: TUI,
+		finish: (value: T) => void,
+		keys: KeybindingsManager,
+	) => { component: Component; focus: Component },
 	watchTheme = false,
-): Promise<() => void> {
-	initTheme(settings.getTheme(), watchTheme);
-	await applyInterfaceLanguage(settings, process.env);
-	return stopThemeWatcher;
+	agentDir?: string,
+): Promise<T> {
+	try {
+		initTheme(settings.getTheme(), watchTheme);
+		await applyInterfaceLanguage(settings, process.env);
+		const keys = KeybindingsManager.create(agentDir);
+		setKeybindings(keys);
+		const ui = createConfiguredTui(settings, () => new ProcessTerminal());
+		let stopped = false;
+		const stop = () => {
+			if (stopped) return;
+			stopped = true;
+			ui.stop();
+		};
+		try {
+			return await new Promise<T>((resolve, reject) => {
+				const { component, focus } = create(
+					ui,
+					(value) => {
+						// Detach input before the next key in this same stdin batch.
+						try {
+							stop();
+							resolve(value);
+						} catch (error) {
+							reject(error);
+						}
+					},
+					keys,
+				);
+				if (stopped) return;
+				ui.addChild(component);
+				ui.setFocus(focus);
+				ui.start();
+			});
+		} finally {
+			stop();
+		}
+	} finally {
+		if (watchTheme) stopThemeWatcher();
+	}
 }

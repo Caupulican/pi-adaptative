@@ -188,3 +188,18 @@ describe("ANSI width, wrapping, slicing, and terminal line sanitization properti
 		expect(oddWrap[1]?.startsWith("\x1b[31m")).toBe(true);
 	});
 });
+
+it("carries ANSI state once through literal breaks and soft wraps inside a Unicode word", () => {
+	const prefix = `\x1b[4m${OSC8_OPEN}`;
+	const close = `\x1b[24m${OSC8_CLOSE}`;
+	const text = `${prefix}x\ne\u0301界👨‍👩‍👧‍👦${close}\nplain`;
+	expect(wrapTextWithAnsi(text, 2)).toEqual([
+		`${prefix}x`,
+		`${prefix}e\u0301${close}`,
+		`${prefix}界${close}`,
+		`${prefix}👨‍👩‍👧‍👦${close}`,
+		"pl",
+		"ai",
+		"n",
+	]);
+});

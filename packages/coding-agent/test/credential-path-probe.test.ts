@@ -1,8 +1,71 @@
 import { expect, it } from "vitest";
 import { createCredentialBlockMask, mockCredentialFields } from "../src/core/secrets/credential-content-mock.ts";
 import { assessCredentialExposureAsync } from "../src/core/secrets/credential-exposure-guard.ts";
+import { CredentialPathPolicy, isNeverExemptReadPath } from "../src/core/secrets/credential-path-policy.ts";
 import { createNativeTaskDirectoryBackend } from "../src/core/tasks/native-task-directory-backend.ts";
 import { assessToolFailure } from "../src/kernel/tool-failure-memory.ts";
+
+it("keeps bare, suffixed and template dotenv names under the same read policy", () => {
+	for (const name of [".env", "service.env", ".env.sample", ".ENV.DEV"])
+		expect(isNeverExemptReadPath(name)).toBe(true);
+	for (const name of ["env", ".environment", "service.env.txt"]) expect(isNeverExemptReadPath(name)).toBe(false);
+});
+
+it("keeps named reads, search roots and read-only exemptions distinct across both path authorities", async () => {
+	const policy = new CredentialPathPolicy({
+		cwd: "/repo",
+		flavor: "posix",
+		caseSensitive: true,
+		protection: {
+			protectedFiles: ["/repo/project.json"],
+			searchableFiles: ["/repo/project.json"],
+			protectedDirectories: ["/private"],
+			exemptReadDirectories: ["/private/output"],
+		},
+		probe: {
+			homeDir: "/private",
+			isFile: () => true,
+			canonicalPath: (path) => (path === "/repo/link/../file.txt" ? "/private/file.dat" : path),
+		},
+	});
+	expect(policy.isProtected("project.json")).toBe(true);
+	expect(await policy.queryAsync("protected", "project.json")).toBe(true);
+	expect(policy.query("storage", ".")).toBe(false);
+	expect(await policy.queryAsync("storage", ".")).toBe(false);
+	expect(policy.isProtected("link/../file.txt")).toBe(true);
+	expect(await policy.queryAsync("protected", "link/../file.txt")).toBe(true);
+	const output = policy.withCwd("~/output");
+	expect(output.isProtected("log.txt")).toBe(true);
+	expect(output.asReadOnly().isProtected("log.txt")).toBe(false);
+	expect(await output.asReadOnly().queryAsync("protected", ".env")).toBe(true);
+});
+
+it("keeps drive-relative tokens lexical and stops extension checks on sync refusal or cancellation", async () => {
+	const abort = new AbortController();
+	const reason = new Error("cancel");
+	const probes: string[] = [];
+	const policy = new CredentialPathPolicy({
+		cwd: "C:\\repo",
+		flavor: "win32",
+		caseSensitive: false,
+		probe: {
+			isFile: async (path, signal) => {
+				probes.push(path);
+				if (signal) abort.abort(reason);
+				return true;
+			},
+			canonicalPath: (path) => {
+				probes.push(path);
+				return path;
+			},
+		},
+	});
+	expect(policy.query("token", "D:.env")).toBe(true);
+	expect(await policy.queryAsync("token", "D:note.txt")).toBe(false);
+	expect(() => policy.query("extension", "note.txt")).toThrow(/asynchronous authority/);
+	await expect(policy.queryAsync("extension", "note.txt", abort.signal)).rejects.toBe(reason);
+	expect(probes).toEqual(["C:\\repo\\note.txt", "C:\\repo\\note.txt"]);
+});
 
 it("masks complete and partial quoted passwords in command output and saved output blocks", () => {
 	const maskBlock = createCredentialBlockMask({ kind: "fields" });

@@ -9,25 +9,30 @@ import {
 	Container,
 	type Focusable,
 	getKeybindings,
-	Input,
+	type Input,
 	type SelectItem,
-	SelectList,
-	Spacer,
-	Text,
+	type SelectList,
 	type TUI,
 } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
-import { interfaceText } from "../../core/language/interface-text.ts";
-import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
+import { sameReviewModel } from "../../core/expert-routing/independence.ts";
+import { exactModelReferenceMatches } from "../../core/model-resolver.ts";
+import { formatModelRef } from "../../core/models/model-identity.ts";
 import type { AdvisorSettings, Settings, SettingsScope } from "../../core/settings/settings-schema.ts";
 import { isValidThinkingLevel } from "../../core/thinking-level.ts";
 import type { ThinkingLevel } from "../../kernel/index.ts";
-import { getSelectListTheme, theme } from "../../presentation/theme-model.ts";
 import { formatAdvisorSummary } from "./components/advisor-settings-submenu.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
-import { COMPACT_SELECTOR_LIST_LAYOUT, SelectorHeading } from "./components/selector-list.ts";
-import { scopeLabel } from "./components/settings-submenu-primitives.ts";
-import { THINKING_LEVEL_DESCRIPTIONS } from "./thinking-level-descriptions.ts";
+import { createSelectorList, handleSelectorFilterInput } from "./components/selector-list.ts";
+import {
+	mountModelSearch,
+	mountSettingsControl,
+	SelectSubmenu,
+	scopeLabel,
+	screenText,
+} from "./components/settings-submenu-primitives.ts";
+import { modelPickerOptions } from "./model-picker-options.ts";
+import { thinkingLevelOption } from "./thinking-level-descriptions.ts";
 
 const PICKER_AUTO_VALUE = "__peer_picker_auto__";
 const PICKER_OFF_VALUE = "__peer_picker_off__";
@@ -132,38 +137,7 @@ function readScopeOverrides(
 	return layers.flatMap(({ scope, raw }) => (raw.advisor ? [{ scope, settings: raw.advisor }] : []));
 }
 
-function formatAuthStatusLabel(modelRegistry: AgentSession["modelRegistry"], model: Model<Api>): string {
-	if (!modelRegistry.hasConfiguredAuth(model)) return "unauthenticated";
-	if (modelRegistry.isUsingSubscription(model)) return "Subscription";
-	if (modelRegistry.isUsingOAuth(model)) return "OAuth";
-	const status = modelRegistry.getProviderAuthStatus(model.provider);
-	switch (status.source) {
-		case "environment":
-			return status.label ? `Env (${status.label})` : "Env API key";
-		case "stored":
-			return "API key";
-		case "runtime":
-			return status.label ?? "Runtime auth";
-		case "models_json_key":
-		case "models_json_command":
-			return "models.json";
-		case "fallback":
-			return status.label ?? "Configured";
-		default:
-			return "Configured";
-	}
-}
-
-function authSortPriority(modelRegistry: AgentSession["modelRegistry"], model: Model<Api>): number {
-	if (modelRegistry.isUsingSubscription(model) || modelRegistry.isUsingOAuth(model)) return 0;
-	const credential = modelRegistry.authStorage.get(model.provider);
-	if (credential?.type === "api_key") return 1;
-	const status = modelRegistry.getProviderAuthStatus(model.provider);
-	if (status.source === "runtime" || status.source === "environment") return 2;
-	return 3;
-}
-
-function findProviderLimit(host: PeerCommandHost, provider: string) {
+function findProviderLimit(host: Pick<PeerCommandHost, "session">, provider: string) {
 	const now = Date.now();
 	return host.session
 		.getProviderLoadView()
@@ -173,13 +147,19 @@ function findProviderLimit(host: PeerCommandHost, provider: string) {
 		);
 }
 
-function reportLiveConfiguration(host: PeerCommandHost, targetScope: SettingsScope, selectedModel?: Model<Api>): void {
-	const text = interfaceText().settingsScreen;
+export function reportLiveConfiguration(
+	host: Pick<PeerCommandHost, "session" | "showWarning" | "showStatus"> & {
+		settingsManager: Pick<PeerCommandSettingsSource, "getAdvisorSettings" | "getAdvisorSettingsScope">;
+	},
+	targetScope: SettingsScope,
+	selectedModel?: Model<Api>,
+) {
+	const text = screenText();
 	const activeScope = host.settingsManager.getAdvisorSettingsScope();
 	const effective = host.settingsManager.getAdvisorSettings();
 	if (effective.error) {
 		host.showWarning(text.statuses.peerError(effective.error));
-		return;
+		return effective;
 	}
 
 	const selection =
@@ -192,35 +172,35 @@ function reportLiveConfiguration(host: PeerCommandHost, targetScope: SettingsSco
 
 	if (activeScope && activeScope !== targetScope) {
 		host.showWarning(text.statuses.peerOtherScope(scopeLabel(targetScope), scopeLabel(activeScope), selection));
-		return;
+		return effective;
 	}
 
 	if (effective.enabled === false) {
 		host.showStatus(`${text.statuses.peerDisabled} (${scopeLabel(targetScope)})`);
-		return;
+		return effective;
 	}
 
 	if (selectedModel) {
-		const canonicalRef = `${selectedModel.provider}/${selectedModel.id}`;
+		const canonicalRef = formatModelRef(selectedModel);
 		const lead = host.session.model;
-		if (lead && selectedModel.id === lead.id) {
+		if (lead && sameReviewModel(selectedModel.id, lead.id)) {
 			host.showWarning(
-				`Peer ${canonicalRef} saved to ${scopeLabel(targetScope)}, but it matches the current lead model (${lead.provider}/${lead.id}) so independent peer review cannot use it while that lead is active.`,
+				`Peer ${canonicalRef} saved to ${scopeLabel(targetScope)}, but it shares the model ID of the current lead (${formatModelRef(lead)}) so independent peer review cannot use it while that lead is active.`,
 			);
-			return;
+			return effective;
 		}
 		if (!host.session.modelRegistry.hasConfiguredAuth(selectedModel)) {
 			host.showWarning(
 				`Peer ${canonicalRef} saved to ${scopeLabel(targetScope)}, but provider "${selectedModel.provider}" is unauthenticated.`,
 			);
-			return;
+			return effective;
 		}
 		const limit = findProviderLimit(host, selectedModel.provider);
 		if (limit) {
 			host.showWarning(
 				`Peer ${canonicalRef} saved to ${scopeLabel(targetScope)}, but provider "${selectedModel.provider}" is currently rate-limited/exhausted (${limit.reason}${limit.detail ? `: ${limit.detail}` : ""}).`,
 			);
-			return;
+			return effective;
 		}
 	}
 
@@ -233,13 +213,14 @@ function reportLiveConfiguration(host: PeerCommandHost, targetScope: SettingsSco
 				? "No eligible peer models are currently available (check auth, quota, lead model, or --models scope)."
 				: text.statuses.peerToolUnavailable);
 		host.showWarning(text.statuses.peerSaved(scopeLabel(targetScope), reason));
-		return;
+		return effective;
 	}
 
 	const eligibleHint = effective.model
 		? `eligible (${options.peers.length} matching)`
 		: `${options.peers.length} eligible peer(s)`;
 	host.showStatus(`${text.statuses.peerApplied(selection, scopeLabel(targetScope))} [${eligibleHint}]`);
+	return effective;
 }
 
 function showPeerStatus(host: PeerCommandHost): void {
@@ -259,7 +240,7 @@ function showPeerStatus(host: PeerCommandHost): void {
 				? overrides.map((entry) => `${scopeLabel(entry.scope)}=${formatAdvisorValue(entry.settings)}`).join(", ")
 				: "none"
 		}`,
-		`Lead model: ${lead ? `${lead.provider}/${lead.id} (${host.session.thinkingLevel})` : "none"}`,
+		`Lead model: ${lead ? `${formatModelRef(lead)} (${host.session.thinkingLevel})` : "none"}`,
 	];
 
 	if (effective.error) {
@@ -311,14 +292,8 @@ function buildPickerOptions(
 	items: SelectItem[];
 	modelsByRef: Map<string, Model<Api>>;
 } {
-	const registry = host.session.modelRegistry;
-	registry.refresh();
-	const available = registry.getAvailable();
-	const allModels = registry.getAll();
 	const effective = host.settingsManager.getAdvisorSettings();
 	const hasOverride = readScopeOverrides(host.settingsManager).some(({ scope }) => scope === targetScope);
-	const lead = host.session.model;
-
 	const items: SelectItem[] = [
 		{
 			value: PICKER_AUTO_VALUE,
@@ -340,57 +315,26 @@ function buildPickerOptions(
 		});
 	}
 
-	const modelsByRef = new Map<string, Model<Api>>();
-	for (const model of available) {
-		modelsByRef.set(`${model.provider}/${model.id}`, model);
-	}
-	if (effective.model && !modelsByRef.has(effective.model)) {
-		const configured = findExactModelReferenceMatch(effective.model, allModels);
-		if (configured) modelsByRef.set(`${configured.provider}/${configured.id}`, configured);
-	}
+	const catalog = modelPickerOptions(host.session.modelRegistry, host.session.model, effective);
+	return { items: items.concat(catalog.items), modelsByRef: catalog.modelsByRef };
+}
 
-	const sortedModels = [...modelsByRef.values()].sort((a, b) => {
-		const aLead = lead && a.id === lead.id ? 1 : 0;
-		const bLead = lead && b.id === lead.id ? 1 : 0;
-		if (aLead !== bLead) return aLead - bLead;
-
-		const aActive = effective.enabled && effective.model === `${a.provider}/${a.id}` ? 0 : 1;
-		const bActive = effective.enabled && effective.model === `${b.provider}/${b.id}` ? 0 : 1;
-		if (aActive !== bActive) return aActive - bActive;
-
-		const authDelta = authSortPriority(registry, a) - authSortPriority(registry, b);
-		if (authDelta !== 0) return authDelta;
-
-		const providerDelta = registry
-			.getProviderDisplayName(a.provider)
-			.localeCompare(registry.getProviderDisplayName(b.provider));
-		if (providerDelta !== 0) return providerDelta;
-
-		return a.id.localeCompare(b.id);
-	});
-
-	for (const model of sortedModels) {
-		const ref = `${model.provider}/${model.id}`;
-		const parts: string[] = [];
-		if (effective.enabled && effective.model === ref) {
-			parts.push(effective.thinkingLevel ? `✓ active (${effective.thinkingLevel})` : "✓ active");
-		}
-		if (lead && model.id === lead.id) {
-			parts.push("(current lead)");
-		}
-		parts.push(registry.getProviderDisplayName(model.provider));
-		parts.push(formatAuthStatusLabel(registry, model));
-		if (model.name && model.name !== model.id) {
-			parts.push(model.name);
-		}
-		items.push({
-			value: ref,
-			label: ref,
-			description: parts.join(" · "),
-		});
-	}
-
-	return { items, modelsByRef };
+function savePeerSelection(
+	host: PeerCommandHost,
+	scope: SettingsScope,
+	selection: "auto" | "off" | Model<Api>,
+	thinkingLevel?: ThinkingLevel,
+	done?: () => void,
+): void {
+	const model = typeof selection === "string" ? undefined : selection;
+	host.settingsManager.setAdvisorSettings(
+		selection === "off"
+			? { enabled: false }
+			: { enabled: true, model: model && formatModelRef(model), thinkingLevel },
+		scope,
+	);
+	done?.();
+	reportLiveConfiguration(host, scope, model);
 }
 
 class PeerModelPickerComponent extends Container implements Focusable {
@@ -400,7 +344,7 @@ class PeerModelPickerComponent extends Container implements Focusable {
 	private readonly searchInput: Input;
 	private readonly modelList: SelectList;
 	private readonly modelsByRef: Map<string, Model<Api>>;
-	private effortStep: { model: Model<Api>; container: Container; selectList: SelectList } | null = null;
+	private effortStep: { container: Container; menu: SelectSubmenu } | null = null;
 	private _focused = false;
 
 	get focused(): boolean {
@@ -426,33 +370,20 @@ class PeerModelPickerComponent extends Container implements Focusable {
 		const summaryParts = [
 			`Scope: ${scopeLabel(targetScope)}`,
 			`Current: ${formatAdvisorValue(effective)}`,
-			...(lead ? [`Lead: ${lead.provider}/${lead.id}`] : []),
+			...(lead ? [`Lead: ${formatModelRef(lead)}`] : []),
 		];
 
 		this.addChild(new DynamicBorder());
-		this.addChild(new SelectorHeading("Peer / Advisor Model", summaryParts.join(" · ")));
+		this.searchInput = mountModelSearch(this, "Peer / Advisor Model", summaryParts.join(" · "));
 
-		this.searchInput = new Input();
-		this.searchInput.focused = true;
-		this.addChild(this.searchInput);
-		this.addChild(new Spacer(1));
-
-		this.modelList = new SelectList(
+		this.modelList = createSelectorList({
 			items,
-			Math.min(Math.max(items.length, 4), 12),
-			getSelectListTheme(),
-			COMPACT_SELECTOR_LIST_LAYOUT,
-		);
-		const preselectedValue = effective.enabled === false ? PICKER_OFF_VALUE : (effective.model ?? PICKER_AUTO_VALUE);
-		const initialIndex = items.findIndex((item) => item.value === preselectedValue);
-		if (initialIndex !== -1) this.modelList.setSelectedIndex(initialIndex);
-
-		this.modelList.onSelect = (item) => this.handleModelSelect(item.value);
-		this.modelList.onCancel = () => this.cancel();
-		this.addChild(this.modelList);
-
-		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("dim", `  ${interfaceText().settingsScreen.hints.filterAndSelect}`), 0, 0));
+			maxVisible: Math.min(Math.max(items.length, 4), 12),
+			currentValue: effective.enabled === false ? PICKER_OFF_VALUE : (effective.model ?? PICKER_AUTO_VALUE),
+			onSelect: (value) => this.handleModelSelect(value),
+			onCancel: () => this.cancel(),
+		});
+		mountSettingsControl(this, this.modelList, screenText().hints.filterAndSelect);
 		this.addChild(new DynamicBorder());
 	}
 
@@ -462,19 +393,9 @@ class PeerModelPickerComponent extends Container implements Focusable {
 	}
 
 	private handleModelSelect(value: string): void {
-		if (value === PICKER_AUTO_VALUE) {
-			this.host.settingsManager.setAdvisorSettings(
-				{ enabled: true, model: undefined, thinkingLevel: undefined },
-				this.targetScope,
-			);
-			this.done();
-			reportLiveConfiguration(this.host, this.targetScope);
-			return;
-		}
-		if (value === PICKER_OFF_VALUE) {
-			this.host.settingsManager.setAdvisorSettings({ enabled: false }, this.targetScope);
-			this.done();
-			reportLiveConfiguration(this.host, this.targetScope);
+		if (value === PICKER_AUTO_VALUE || value === PICKER_OFF_VALUE) {
+			const selection = value === PICKER_AUTO_VALUE ? "auto" : "off";
+			savePeerSelection(this.host, this.targetScope, selection, undefined, this.done);
 			return;
 		}
 		if (value === PICKER_CLEAR_VALUE) {
@@ -491,7 +412,7 @@ class PeerModelPickerComponent extends Container implements Focusable {
 		}
 
 		if (!isReasoningPeerModel(model)) {
-			this.saveModelSelection(model, undefined);
+			savePeerSelection(this.host, this.targetScope, model, undefined, this.done);
 			return;
 		}
 
@@ -499,95 +420,53 @@ class PeerModelPickerComponent extends Container implements Focusable {
 	}
 
 	private openEffortStep(model: Model<Api>): void {
-		const ref = `${model.provider}/${model.id}`;
+		const ref = formatModelRef(model);
 		const effective = this.host.settingsManager.getAdvisorSettings();
 		const supportedLevels = reasoningLevelsForModel(model);
 		const effortItems: SelectItem[] = [
 			{
 				value: EFFORT_AGENT_CHOOSES_VALUE,
-				label: interfaceText().settingsScreen.values.agentChooses,
-				description: interfaceText().settingsScreen.peer.choosesForEachReview,
+				label: screenText().values.agentChooses,
+				description: screenText().peer.choosesForEachReview,
 			},
-			...supportedLevels.map((level) => ({
-				value: level,
-				label: level,
-				description: THINKING_LEVEL_DESCRIPTIONS[level],
-			})),
+			...supportedLevels.map(thinkingLevelOption),
 		];
 
-		const selectList = new SelectList(
+		const menu = new SelectSubmenu(
+			`Peer Thinking Effort · ${ref}`,
+			"Choose effort or let the agent decide",
 			effortItems,
-			Math.min(effortItems.length, 10),
-			getSelectListTheme(),
-			COMPACT_SELECTOR_LIST_LAYOUT,
+			effective.model === ref && effective.thinkingLevel ? effective.thinkingLevel : EFFORT_AGENT_CHOOSES_VALUE,
+			(value) => {
+				const level = value === EFFORT_AGENT_CHOOSES_VALUE ? undefined : (value as ThinkingLevel);
+				savePeerSelection(this.host, this.targetScope, model, level, this.done);
+			},
+			() => {
+				this.effortStep = null;
+				this.searchInput.focused = this._focused;
+				this.invalidate();
+				this.host.ui.requestRender();
+			},
 		);
-		const currentEffort =
-			effective.model === ref && effective.thinkingLevel ? effective.thinkingLevel : EFFORT_AGENT_CHOOSES_VALUE;
-		const currentIndex = effortItems.findIndex((item) => item.value === currentEffort);
-		if (currentIndex !== -1) selectList.setSelectedIndex(currentIndex);
-
-		selectList.onSelect = (item) => {
-			const thinkingLevel = item.value === EFFORT_AGENT_CHOOSES_VALUE ? undefined : (item.value as ThinkingLevel);
-			this.saveModelSelection(model, thinkingLevel);
-		};
-		selectList.onCancel = () => {
-			this.effortStep = null;
-			this.searchInput.focused = this._focused;
-			this.invalidate();
-			this.host.ui.requestRender();
-		};
-
 		const container = new Container();
 		container.addChild(new DynamicBorder());
-		container.addChild(new SelectorHeading(`Peer Thinking Effort · ${ref}`, "Choose effort or let the agent decide"));
-		container.addChild(selectList);
-		container.addChild(new Spacer(1));
-		container.addChild(new Text(theme.fg("dim", `  ${interfaceText().settingsScreen.hints.select}`), 0, 0));
+		container.addChild(menu);
 		container.addChild(new DynamicBorder());
 
-		this.effortStep = { model, container, selectList };
+		this.effortStep = { container, menu };
 		this.searchInput.focused = false;
 		this.invalidate();
 		this.host.ui.requestRender();
 	}
 
-	private saveModelSelection(model: Model<Api>, thinkingLevel: ThinkingLevel | undefined): void {
-		const canonicalRef = `${model.provider}/${model.id}`;
-		this.host.settingsManager.setAdvisorSettings(
-			{ enabled: true, model: canonicalRef, thinkingLevel },
-			this.targetScope,
-		);
-		this.done();
-		reportLiveConfiguration(this.host, this.targetScope, model);
-	}
-
 	handleInput(data: string): void {
-		const kb = getKeybindings();
 		if (this.effortStep) {
-			if (kb.matches(data, "app.interrupt") || kb.matches(data, "app.clear")) {
-				this.effortStep.selectList.onCancel?.();
-				return;
-			}
-			this.effortStep.selectList.handleInput(data);
+			this.effortStep.menu.handleInput(data);
 			return;
 		}
-
-		if (kb.matches(data, "app.interrupt") || kb.matches(data, "app.clear")) {
-			this.cancel();
-			return;
-		}
-		if (
-			kb.matches(data, "tui.select.up") ||
-			kb.matches(data, "tui.select.down") ||
-			kb.matches(data, "tui.select.confirm") ||
-			kb.matches(data, "tui.select.cancel")
-		) {
-			this.modelList.handleInput(data);
-			return;
-		}
-
-		this.searchInput.handleInput(data);
-		this.modelList.setFilter(this.searchInput.getValue());
+		const kb = getKeybindings();
+		if (kb.matches(data, "app.interrupt") || kb.matches(data, "app.clear")) this.cancel();
+		else handleSelectorFilterInput(data, this.searchInput, this.modelList, kb);
 	}
 
 	render(width: number): string[] {
@@ -618,18 +497,8 @@ export async function handlePeerCommand(host: PeerCommandHost, argsText: string)
 		return;
 	}
 
-	if (primary === "auto" && actionTokens.length === 1) {
-		host.settingsManager.setAdvisorSettings(
-			{ enabled: true, model: undefined, thinkingLevel: undefined },
-			targetScope,
-		);
-		reportLiveConfiguration(host, targetScope);
-		return;
-	}
-
-	if (primary === "off" && actionTokens.length === 1) {
-		host.settingsManager.setAdvisorSettings({ enabled: false }, targetScope);
-		reportLiveConfiguration(host, targetScope);
+	if ((primary === "auto" || primary === "off") && actionTokens.length === 1) {
+		savePeerSelection(host, targetScope, primary);
 		return;
 	}
 
@@ -650,20 +519,17 @@ export async function handlePeerCommand(host: PeerCommandHost, argsText: string)
 
 	const modelQuery = actionTokens[0]!;
 	const effortToken = actionTokens[1]?.toLowerCase();
-	const allModels = host.session.modelRegistry.getAll();
-	const resolvedModel = findExactModelReferenceMatch(modelQuery, allModels);
-	if (!resolvedModel) {
-		const ambiguousMatches = !modelQuery.includes("/")
-			? allModels.filter((candidate) => candidate.id.toLowerCase() === modelQuery.toLowerCase())
-			: [];
-		if (ambiguousMatches.length > 1) {
-			const refs = ambiguousMatches.map((candidate) => `${candidate.provider}/${candidate.id}`).join(", ");
-			host.showError(`Model "${modelQuery}" matches multiple providers: ${refs}. Specify <provider/model>.`);
-			return;
-		}
+	const matches = exactModelReferenceMatches(modelQuery, host.session.modelRegistry.getAll());
+	if (matches.length > 1 && !modelQuery.includes("/")) {
+		const refs = matches.map(formatModelRef).join(", ");
+		host.showError(`Model "${modelQuery}" matches multiple providers: ${refs}. Specify <provider/model>.`);
+		return;
+	}
+	if (matches.length !== 1) {
 		host.showError(`Model "${modelQuery}" was not found. Run /peer to pick from configured models.`);
 		return;
 	}
+	const resolvedModel = matches[0]!;
 
 	let thinkingLevel: ThinkingLevel | undefined;
 	if (effortToken !== undefined) {
@@ -676,14 +542,12 @@ export async function handlePeerCommand(host: PeerCommandHost, argsText: string)
 		const supported = getSupportedThinkingLevels(resolvedModel);
 		if (!supported.includes(effortToken)) {
 			host.showError(
-				`Model ${resolvedModel.provider}/${resolvedModel.id} does not support "${effortToken}". Supported: ${supported.join(", ")}.`,
+				`Model ${formatModelRef(resolvedModel)} does not support "${effortToken}". Supported: ${supported.join(", ")}.`,
 			);
 			return;
 		}
 		thinkingLevel = effortToken;
 	}
 
-	const canonicalRef = `${resolvedModel.provider}/${resolvedModel.id}`;
-	host.settingsManager.setAdvisorSettings({ enabled: true, model: canonicalRef, thinkingLevel }, targetScope);
-	reportLiveConfiguration(host, targetScope, resolvedModel);
+	savePeerSelection(host, targetScope, resolvedModel, thinkingLevel);
 }

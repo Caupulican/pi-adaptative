@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { stateFile } from "../agent-paths.ts";
 import { isWorkerSession } from "../session-role.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
@@ -123,7 +123,7 @@ function ledgerKey(modelRef: string, taskClass: string, toolSurface: string): st
 }
 
 function shortDigest(value: string): string {
-	return createHash("sha256").update(value).digest("hex").slice(0, 8);
+	return sha256Hex(value).slice(0, 8);
 }
 
 function finite(value: unknown, minimum = 0): value is number {

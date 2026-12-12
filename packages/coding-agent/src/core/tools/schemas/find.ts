@@ -1,5 +1,5 @@
 import { type Static, Type } from "typebox";
-import type { TruncationResult } from "../../../kernel/utils/truncate.ts";
+import type { SearchOutputDetails } from "../../context/tool-output-packer.ts";
 
 export const findSchema = Type.Object({
 	pattern: Type.String({ description: "Glob, e.g. '**/*.json' or 'src/**/*.spec.ts'; '.' matches all files." }),
@@ -10,13 +10,8 @@ export const findSchema = Type.Object({
 
 export type FindToolInput = Static<typeof findSchema>;
 
-export interface FindToolDetails {
-	truncation?: TruncationResult;
+export interface FindToolDetails extends SearchOutputDetails {
 	resultLimitReached?: number;
-	/** Set only when output was packed to an artifact; see tool-output-packer.ts. */
-	artifactId?: string;
-	/** Set when this exact query has repeatedly produced broad/truncated results. */
-	invalidationCandidate?: boolean;
 }
 
 /**

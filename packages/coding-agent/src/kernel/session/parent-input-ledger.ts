@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import type { Message } from "@caupulican/pi-ai/types";
 import type { CustomMessage } from "../messages.ts";
-import { isPlainRecord } from "../utils/value-guards.ts";
+import { sha256Json } from "../utils/sha256.ts";
+import { isPlainRecord, isSha256Hex, SHA256_HEX } from "../utils/value-guards.ts";
 import { PARENT_INPUT_WAKE_CUSTOM_TYPE, PROACTIVE_ANGLE_CUSTOM_TYPE } from "./parent-input-custom-types.ts";
 import type { SessionAppendReceipt } from "./session-append-receipt.ts";
 import type { CustomEntry, SessionEntry } from "./session-entries.ts";
@@ -110,7 +110,7 @@ export function parentInputMessage(
 ): CustomMessage<unknown> {
 	if (identity.mode !== undefined && identity.mode !== "turn" && identity.mode !== "next-owner-turn")
 		throw new TypeError("Parent input delivery mode is invalid.");
-	if (!identity.deliveryId || identity.deliveryId.length > 256 || !/^[a-f0-9]{64}$/.test(identity.payloadDigest))
+	if (!identity.deliveryId || identity.deliveryId.length > 256 || !SHA256_HEX.test(identity.payloadDigest))
 		throw new TypeError("Parent input requires a bounded delivery ID and SHA-256 payload digest.");
 	const body = {
 		customType: message.customType,
@@ -125,7 +125,7 @@ export function parentInputMessage(
 		...structuredClone(identity),
 		version: 2,
 		mode: identity.mode ?? "turn",
-		messageDigest: createHash("sha256").update(JSON.stringify(body)).digest("hex"),
+		messageDigest: sha256Json(body),
 	};
 	return {
 		...body,
@@ -178,10 +178,8 @@ function parseParentInput(entry: SessionEntry): PersistedParentInput | undefined
 		typeof value.deliveryId !== "string" ||
 		!value.deliveryId ||
 		value.deliveryId.length > 256 ||
-		typeof value.payloadDigest !== "string" ||
-		!/^[a-f0-9]{64}$/.test(value.payloadDigest) ||
-		typeof value.messageDigest !== "string" ||
-		!/^[a-f0-9]{64}$/.test(value.messageDigest) ||
+		!isSha256Hex(value.payloadDigest) ||
+		!isSha256Hex(value.messageDigest) ||
 		!isPlainRecord(value.origin) ||
 		typeof value.origin.sessionId !== "string" ||
 		typeof value.origin.leafId !== "string" ||
@@ -195,7 +193,7 @@ function parseParentInput(entry: SessionEntry): PersistedParentInput | undefined
 		display: entry.display,
 		details: entry.details.originalDetails,
 	};
-	if (createHash("sha256").update(JSON.stringify(body)).digest("hex") !== value.messageDigest)
+	if (sha256Json(body) !== value.messageDigest)
 		throw new Error("Parent input payload does not match its saved digest.");
 	return {
 		entryId: entry.id,
@@ -270,8 +268,7 @@ function parseParentInputReferences(value: unknown): readonly ParentWakeInput[] 
 			typeof item.deliveryId !== "string" ||
 			!item.deliveryId ||
 			item.deliveryId.length > 256 ||
-			typeof item.payloadDigest !== "string" ||
-			!/^[a-f0-9]{64}$/.test(item.payloadDigest) ||
+			!isSha256Hex(item.payloadDigest) ||
 			ids.has(item.entryId) ||
 			deliveries.has(item.deliveryId)
 		)
@@ -318,8 +315,7 @@ export function parentInputRequestBindingOf(entry: SessionEntry): ParentInputReq
 			inputs: parseParentInputReferences(data.inputs),
 		};
 	}
-	if (typeof data.wakeId !== "string" || !/^[a-f0-9]{64}$/.test(data.wakeId))
-		throw new Error("Parent request wake is invalid.");
+	if (!isSha256Hex(data.wakeId)) throw new Error("Parent request wake is invalid.");
 	return { kind: "wake", requestId: data.requestId, wakeId: data.wakeId };
 }
 
@@ -349,8 +345,7 @@ export function parentInputSkipOf(entry: SessionEntry): ParentInputSkip | undefi
 		data.deliveryId.length > 256 ||
 		typeof data.entryId !== "string" ||
 		!data.entryId ||
-		typeof data.payloadDigest !== "string" ||
-		!/^[a-f0-9]{64}$/.test(data.payloadDigest) ||
+		!isSha256Hex(data.payloadDigest) ||
 		typeof data.reason !== "string" ||
 		!/^[a-z][a-z_-]{0,63}$/.test(data.reason)
 	)
@@ -375,8 +370,7 @@ export function parentWakeSettlementOf(entry: SessionEntry): ParentWakeSettlemen
 	if (
 		!isPlainRecord(data) ||
 		data.version !== 1 ||
-		typeof data.wakeId !== "string" ||
-		!/^[a-f0-9]{64}$/.test(data.wakeId) ||
+		!isSha256Hex(data.wakeId) ||
 		typeof data.requestId !== "string" ||
 		!data.requestId ||
 		typeof data.assistantMessageEntryId !== "string" ||
@@ -597,8 +591,7 @@ export function parentWakeOf(entry: SessionEntry): ParentInputWake | undefined {
 		!isPlainRecord(data) ||
 		(data.version !== 1 && data.version !== 2) ||
 		data.detached !== true ||
-		typeof data.wakeId !== "string" ||
-		!/^[a-f0-9]{64}$/.test(data.wakeId) ||
+		!isSha256Hex(data.wakeId) ||
 		!Array.isArray(data.inputs) ||
 		!data.inputs.length ||
 		data.inputs.length > MAX_PARENT_WAKE_INPUTS
@@ -609,7 +602,7 @@ export function parentWakeOf(entry: SessionEntry): ParentInputWake | undefined {
 		data.version === 1
 			? `${parentWakeMarker(data.wakeId)}\nRespond to this detached batch of background inputs in the preceding canonical history. It does not continue any active goal.\n${JSON.stringify(inputs)}`
 			: parentWakeContent(data.wakeId, inputs);
-	if (createHash("sha256").update(JSON.stringify(inputs)).digest("hex") !== data.wakeId || entry.content !== expected)
+	if (sha256Json(inputs) !== data.wakeId || entry.content !== expected)
 		throw new Error("Parent wake content does not match its manifest.");
 	return { entryId: entry.id, wakeId: data.wakeId, inputs, content: entry.content };
 }
@@ -679,6 +672,11 @@ export class ParentInputIndex {
 	private isForeignOrigin(sessionId: string): boolean {
 		return this.sessionId !== undefined && sessionId !== this.sessionId;
 	}
+	private isForeignDelivery(deliveryId: string): boolean {
+		const accepted = this.accepted.get(deliveryId);
+		return accepted !== undefined && this.isForeignOrigin(accepted.metadata.origin.sessionId);
+	}
+
 	private currentRequestId: string | undefined;
 	private currentRequestEntryId: string | undefined;
 	private currentWakeId: string | undefined;
@@ -803,12 +801,7 @@ export class ParentInputIndex {
 		}
 		this.awaitingImmediateConsumption = undefined;
 		if (consumption) {
-			if (
-				consumption.inputs.some((item) => {
-					const accepted = this.accepted.get(item.deliveryId);
-					return accepted !== undefined && this.isForeignOrigin(accepted.metadata.origin.sessionId);
-				})
-			) {
+			if (consumption.inputs.some((item) => this.isForeignDelivery(item.deliveryId))) {
 				for (const item of consumption.inputs) this.foreignPending.delete(item.deliveryId);
 				return;
 			}
@@ -831,8 +824,7 @@ export class ParentInputIndex {
 		}
 		const skip = parentInputSkipOf(entry);
 		if (skip) {
-			const accepted = this.accepted.get(skip.deliveryId);
-			if (accepted && this.isForeignOrigin(accepted.metadata.origin.sessionId)) {
+			if (this.isForeignDelivery(skip.deliveryId)) {
 				this.foreignPending.delete(skip.deliveryId);
 				this.skipped.add(skip.deliveryId);
 				return;
@@ -868,10 +860,7 @@ export class ParentInputIndex {
 		}
 		const wake = parentWakeOf(entry);
 		if (wake) {
-			const hasForeignInput = wake.inputs.some((item) => {
-				const accepted = this.accepted.get(item.deliveryId);
-				return accepted !== undefined && this.isForeignOrigin(accepted.metadata.origin.sessionId);
-			});
+			const hasForeignInput = wake.inputs.some((item) => this.isForeignDelivery(item.deliveryId));
 			const isAngleWake = wake.inputs.some((item) => this.angleInputIds.has(item.entryId));
 			if (hasForeignInput) {
 				this.foreignWakes.set(wake.wakeId, wake);
@@ -947,12 +936,7 @@ export class ParentInputIndex {
 				this.activeAngleRequestId = undefined;
 				this.inAngleToolFollowup = false;
 			}
-			if (
-				requestBinding.inputs.some((item) => {
-					const accepted = this.accepted.get(item.deliveryId);
-					return accepted !== undefined && this.isForeignOrigin(accepted.metadata.origin.sessionId);
-				})
-			) {
+			if (requestBinding.inputs.some((item) => this.isForeignDelivery(item.deliveryId))) {
 				this.foreignRequests.add(requestBinding.requestId);
 				return;
 			}
@@ -1142,10 +1126,14 @@ export class ParentInputIndex {
 	}
 }
 
-function branchParentInputs(entries: readonly SessionEntry[], sessionId?: string): ParentInputIndex {
+export function branchParentInputs(
+	entries: readonly SessionEntry[],
+	sessionId: string | undefined,
+	byId: ReadonlyMap<string, SessionEntry> = new Map(entries.map((entry) => [entry.id, entry])),
+): ParentInputIndex {
 	const index = new ParentInputIndex(sessionId);
-	const byId = new Map(entries.map((entry) => [entry.id, entry]));
-	for (const entry of entries) index.apply(entry, (id) => byId.get(id));
+	const lookup = (id: string) => byId.get(id);
+	for (const entry of entries) index.apply(entry, lookup);
 	return index;
 }
 

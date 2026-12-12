@@ -17,6 +17,7 @@ import { WorkerTaskFitness, type WorkerTaskFitnessFailure } from "../expert-rout
 import type { GoalState } from "../goals/goal-state.ts";
 import type { KnowledgeGrant, KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
 import type { ModelRegistry } from "../model-registry.ts";
+import { formatModelBinding } from "../models/model-identity.ts";
 import {
 	MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
 	type OrchestrationModelBinding,
@@ -101,10 +102,6 @@ export interface WorkerFitRoutePort {
 		binding?: OrchestrationModelBinding,
 		attempt?: AttemptRuntimeState,
 	): WorkerAdmission;
-}
-
-function modelRefOf(binding: { readonly provider: string; readonly modelId: string }): string {
-	return `${binding.provider}/${binding.modelId}`;
 }
 
 /**
@@ -209,9 +206,9 @@ export class WorkerFitRoute {
 			)
 				return failure;
 			verdicts.push(failure.fit);
-			this.markUnfit(attempt.attemptId, modelRefOf(admission.shipment.modelBinding));
+			this.markUnfit(attempt.attemptId, formatModelBinding(admission.shipment.modelBinding));
 			const next = this.existingAdmission(request, record);
-			if (!next.ok || this.unfit.get(attempt.attemptId)?.has(modelRefOf(next.shipment.modelBinding)))
+			if (!next.ok || this.unfit.get(attempt.attemptId)?.has(formatModelBinding(next.shipment.modelBinding)))
 				return failureOfReason(exhaustedTaskFitReason(verdicts), FALLBACK_FITNESS_CODE);
 			admission = next;
 		}
@@ -275,7 +272,7 @@ export class WorkerFitRoute {
 		const policy = admission.executionContract.worker.profile.modelPolicy;
 		if (policy.mode !== "ordered-fallback") return undefined;
 		for (const candidate of policy.candidates) {
-			if (judgedModelRefs.has(`${candidate.provider}/${candidate.modelId}`)) continue;
+			if (judgedModelRefs.has(formatModelBinding(candidate))) continue;
 			const model = this.port.modelRegistry().find(candidate.provider, candidate.modelId);
 			if (!this.port.isRouteModelAvailable(model)) continue;
 			// Admitted as route selection admits a candidate: under the directory the original start captured, on the

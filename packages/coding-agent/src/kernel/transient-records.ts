@@ -10,6 +10,7 @@ import {
 	transientRecordDigest,
 } from "./transient-record-decision.ts";
 import type { AgentMessage } from "./types.ts";
+import { isNonNullObject } from "./utils/value-guards.ts";
 
 /**
  * Append-on-change transient records (turn-economics remediation, A1 extended).
@@ -163,9 +164,7 @@ const POINTER_RECORD_DETAILS = { pointer: true } as const;
  * model's view of that fact; this marker is the harness's.
  */
 function isSupersedingRecordDetails(details: unknown): boolean {
-	return (
-		typeof details === "object" && details !== null && (details as { superseding?: unknown }).superseding === true
-	);
+	return isNonNullObject(details) && details.superseding === true;
 }
 
 /**
@@ -200,17 +199,7 @@ function buildPointerRecord(kind: string, header: string): AgentMessage {
 	return createCustomMessage(kind, text, false, POINTER_RECORD_DETAILS, deterministicRecordTimestamp(text));
 }
 
-/**
- * Deterministic stand-in for a wall-clock timestamp, content-derived so a byte-identical record
- * always serializes to byte-identical bytes no matter when it is (re)computed. Mirrors
- * packages/coding-agent/src/core/provider-request-context-controller.ts's
- * `deterministicTransientTimestamp` (read-only reference, not imported - that file is outside this
- * package) for the identical reason: these records are synthesized, not real events, and a
- * `Date.now()` read would make an otherwise-unchanged record differ from itself across an
- * idempotent-reconciliation retry within the same request-admission loop. The hash is a 32-bit
- * unsigned integer (0 to 4,294,967,295), always a valid, in-range millisecond-since-epoch value for
- * `Date` - no bounds check needed the way a wider or unbounded hash would require.
- */
+/** Keep synthetic records stable on retries. This kernel path also runs in browsers without Node crypto. */
 function deterministicRecordTimestamp(content: string): string {
 	return new Date(fnv1aHash32(content)).toISOString();
 }

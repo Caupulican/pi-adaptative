@@ -1,6 +1,7 @@
 /** One durable reconciliation of goal metadata and current coverage, preserving independently owned evidence. */
-import { createHash } from "node:crypto";
+
 import { isDeepStrictEqual } from "node:util";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
 	type GoalObjectiveCursor,
 	type GoalSourcePosition,
@@ -199,9 +200,7 @@ export function goalObjectiveReconciliationEvent(
 		targetStatus,
 		...(targetStatus === "completed" ? { completionPolicy: origin.completionPolicy ?? "owner_evidence" } : {}),
 	});
-	const digest = createHash("sha256")
-		.update(JSON.stringify({ aggregateId: input.objectiveId, payload }))
-		.digest("hex");
+	const digest = sha256Json({ aggregateId: input.objectiveId, payload });
 	return {
 		type: "objective.goal_reconciled",
 		aggregateId: input.objectiveId,

@@ -13,12 +13,19 @@
  * fence) or while blocked; verdicts in between are cached. No polling, no timers.
  */
 
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
+import { isPathWithinScopeWithDialect, safeRealpathSync } from "../autonomy/path-scope.ts";
 import { isGitExecutableToken, lexShellCommand } from "../objective-execution/git-shell-lexer.ts";
 import { commandPushesGit } from "../objective-execution/local-commit-delivery.ts";
 import type { WorktreeSyncPolicy } from "./codes.ts";
-import { deriveLaneFacts, type RepoContext, resolveRepoContext, type WorktreeSyncEngineDeps } from "./git-engine.ts";
+import {
+	deriveLaneFacts,
+	type RepoContext,
+	resolveRepoContext,
+	runGit,
+	type WorktreeSyncEngineDeps,
+} from "./git-engine.ts";
 import { readLane } from "./store.ts";
 
 export type LaneBashVerdict =
@@ -142,44 +149,18 @@ export function classifyLaneBashCommand(
 	return allowedWhenSyncRequired ? { verdict: "allowed_even_when_sync_required" } : { verdict: "allowed" };
 }
 
-/** Symlink-safe resolution of a path that may not exist yet: realpath the NEAREST EXISTING
- * ancestor, then re-append the not-yet-existing tail literally (a not-yet-created file's own
- * missing final component can never itself be a symlink escape). */
-function resolveSymlinkSafe(targetPath: string): string {
-	if (existsSync(targetPath)) {
-		try {
-			return realpathSync(targetPath);
-		} catch {
-			return targetPath;
-		}
-	}
-	const tail: string[] = [basename(targetPath)];
-	let ancestor = dirname(targetPath);
-	while (!existsSync(ancestor)) {
-		const parent = dirname(ancestor);
-		if (parent === ancestor) break; // reached the filesystem root without finding one
-		tail.unshift(basename(ancestor));
-		ancestor = parent;
-	}
-	let realAncestor: string;
-	try {
-		realAncestor = realpathSync(ancestor);
-	} catch {
-		realAncestor = ancestor;
-	}
-	return join(realAncestor, ...tail);
-}
-
 /** Symlink-safe containment check (G-path): does `targetPath` resolve inside `worktreePath`? */
 export function isPathOutsideLane(targetPath: string, worktreePath: string): boolean {
-	let realRoot: string;
 	try {
-		realRoot = realpathSync(worktreePath);
+		return !isPathWithinScopeWithDialect(
+			safeRealpathSync(targetPath),
+			safeRealpathSync(worktreePath),
+			process.platform === "win32" ? "win32" : "posix",
+			true,
+		);
 	} catch {
-		realRoot = worktreePath;
+		return true;
 	}
-	const resolvedTarget = resolveSymlinkSafe(targetPath);
-	return resolvedTarget !== realRoot && !resolvedTarget.startsWith(realRoot + sep);
 }
 
 /** Resolve a user-supplied relative lane path and reject symlink/parent escapes. */
@@ -204,12 +185,8 @@ async function changedPaths(
 	base: string,
 	ref: string,
 ): Promise<Set<string> | undefined> {
-	const result = await deps.exec("git", ["diff", "--name-only", `${base}..${ref}`, "--"], {
-		cwd,
-		timeout: 60_000,
-		maxBuffer: 1024 * 1024,
-	});
-	if (result.code !== 0) return undefined;
+	const result = await runGit(deps, cwd, ["diff", "--name-only", `${base}..${ref}`, "--"]);
+	if (result.code !== 0 || result.stdoutTruncated) return undefined;
 	return new Set(
 		result.stdout
 			.split(/\r?\n/u)
@@ -302,6 +279,10 @@ export class WorktreeLaneGate {
 		}
 		this._ctx = fresh;
 		const facts = await deriveLaneFacts(deps, fresh, lane);
+		if ("code" in facts) {
+			this._cachedAllowed = false;
+			return { allowed: false, code: facts.code, message: facts.message };
+		}
 		if (facts.fresh) {
 			this._cachedAllowed = true;
 			return { allowed: true };
@@ -312,12 +293,8 @@ export class WorktreeLaneGate {
 		if (policy === "overlap_mandatory") {
 			// Epoch files are notification/diagnostic state only. Derive both sides from the
 			// current merge base so an overlap from land N remains enforced after unrelated land N+1.
-			const mergeBase = await deps.exec("git", ["merge-base", fresh.mainBranch, lane.branch], {
-				cwd: fresh.topLevel,
-				timeout: 60_000,
-				maxBuffer: 1024 * 1024,
-			});
-			if (mergeBase.code !== 0 || !mergeBase.stdout.trim()) {
+			const mergeBase = await runGit(deps, fresh.topLevel, ["merge-base", fresh.mainBranch, lane.branch]);
+			if (mergeBase.code !== 0 || mergeBase.stdoutTruncated || !mergeBase.stdout.trim()) {
 				syncRequired = true;
 			} else {
 				const base = mergeBase.stdout.trim().split(/\s+/u)[0];

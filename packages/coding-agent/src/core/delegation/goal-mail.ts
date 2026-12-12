@@ -7,8 +7,11 @@
  * messaging directory decide with these.
  */
 
-import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
-import { ACTIVE_ATTEMPT_STATUSES, attemptDelegationObjectiveId } from "./delegation-spend.ts";
+import {
+	NONTERMINAL_WORKER_ATTEMPT_STATUSES,
+	type TaskRuntimeProjection,
+} from "../orchestration/task-runtime-state.ts";
+import { attemptDelegationObjectiveId } from "./delegation-spend.ts";
 import type { ReplyTurn, WorkerMailTurn } from "./worker-mail-ledger.ts";
 
 /** The running turn of a worker: its attempt, the mailbox message that started it, and the leader goal it is filed under. */
@@ -58,10 +61,10 @@ export function replyTurnOver(
 		(attempt) =>
 			attempt.dispatch.logicalLaneId === turn.worker &&
 			attempt.dispatch.controlMessageId === turn.messageId &&
-			ACTIVE_ATTEMPT_STATUSES.has(attempt.status),
+			NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status),
 	);
 	if (startedRuns) return false;
 	const read = turn.attemptId === undefined ? undefined : snapshot.attempts[turn.attemptId];
-	if (read !== undefined && ACTIVE_ATTEMPT_STATUSES.has(read.status)) return false;
+	if (read !== undefined && NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(read.status)) return false;
 	return !messagePending();
 }

@@ -17,13 +17,8 @@ import type {
 } from "../../types.ts";
 import { formatProviderError, normalizeProviderError } from "../../utils/error-body.ts";
 import { headersToRecord } from "../../utils/headers.ts";
-import { retryProviderRequest } from "../../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../../utils/sanitize-unicode.ts";
-import {
-	applyProviderPayloadHook,
-	createProviderRetryOptions,
-	createRetryFreeRequestOptions,
-} from "../provider-runtime.ts";
+import { applyProviderPayloadHook, prepareSdkRequest, requireProviderApiKey } from "../provider-runtime.ts";
 
 interface OpenRouterGeneratedImage {
 	image_url?: string | { url?: string };
@@ -56,19 +51,14 @@ export const generateImagesOpenRouter: ImagesFunction<"openrouter-images", Image
 	};
 
 	try {
-		const apiKey = options?.apiKey;
-		if (!apiKey) {
-			throw new Error(`No API key for provider: ${model.provider}`);
-		}
+		const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 		const client = createClient(model, apiKey, options?.headers);
 		const params = await applyProviderPayloadHook(buildParams(model, context), model, options?.onPayload);
-		const requestOptions = createRetryFreeRequestOptions(options);
-		const { data: response, response: rawResponse } = await retryProviderRequest(
-			() =>
-				client.chat.completions
-					.create(params as unknown as ChatCompletionCreateParamsNonStreaming, requestOptions)
-					.withResponse(),
-			createProviderRetryOptions(options),
+		const send = prepareSdkRequest(options);
+		const { data: response, response: rawResponse } = await send((requestOptions) =>
+			client.chat.completions
+				.create(params as unknown as ChatCompletionCreateParamsNonStreaming, requestOptions)
+				.withResponse(),
 		);
 		await options?.onResponse?.({ status: rawResponse.status, headers: headersToRecord(rawResponse.headers) }, model);
 

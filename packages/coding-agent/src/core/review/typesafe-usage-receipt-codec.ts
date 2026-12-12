@@ -1,6 +1,6 @@
 import type { Usage } from "@caupulican/pi-ai";
 import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
-import { hasOnlyKeys, isPlainRecord } from "../util/value-guards.ts";
+import { hasOnlyKeys, isNonNegativeFinite, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import type { SystemOneUsageRoute, TypeSafeUsageReceipt } from "./system-one-review-port.ts";
 
 /** Every identity string in a persisted receipt fits this many characters. */
@@ -24,14 +24,6 @@ const RECEIPT_PAYLOAD_KEYS = [
 ] as const;
 const RECEIPT_USAGE_KEYS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"] as const;
 const RECEIPT_COST_KEYS = ["input", "output", "cacheRead", "cacheWrite", "total", "estimate"] as const;
-
-export function isReceiptCount(value: unknown): value is number {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isReceiptMoney(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
 
 export function isReceiptText(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && value.length <= MAX_RECEIPT_TEXT_CHARS;
@@ -64,9 +56,7 @@ export function parseTypeSafeUsageReceipt(value: unknown): TypeSafeUsageReceipt 
 		summaryAccounting !== undefined &&
 		(!isPlainRecord(summaryAccounting) ||
 			!hasOnlyKeys(summaryAccounting, ["observedAtMs"]) ||
-			typeof summaryAccounting.observedAtMs !== "number" ||
-			!Number.isSafeInteger(summaryAccounting.observedAtMs) ||
-			summaryAccounting.observedAtMs < 0 ||
+			!isNonNegativeSafeInteger(summaryAccounting.observedAtMs) ||
 			value.route !== "history_summary")
 	)
 		return undefined;
@@ -77,7 +67,7 @@ export function parseTypeSafeUsageReceipt(value: unknown): TypeSafeUsageReceipt 
 		return undefined;
 	const origin = value.origin === undefined ? undefined : parseAccountingOrigin(value.origin);
 	if (value.origin !== undefined && !origin) return undefined;
-	if (!isReceiptText(receiptId) || !isReceiptCount(attempt)) return undefined;
+	if (!isReceiptText(receiptId) || !isNonNegativeSafeInteger(attempt)) return undefined;
 	if (route !== undefined && !isSystemOneUsageRoute(route)) return undefined;
 	if (!isReceiptText(provider) || !isReceiptText(model)) return undefined;
 	if (costStatus !== "catalog_priced" && costStatus !== "unpriced") return undefined;
@@ -95,11 +85,11 @@ export function parseTypeSafeUsageReceipt(value: unknown): TypeSafeUsageReceipt 
 	if (!isPlainRecord(usage) || !hasOnlyKeys(usage, RECEIPT_USAGE_KEYS)) return undefined;
 	const { input, output, cacheRead, cacheWrite, totalTokens, cost } = usage;
 	if (
-		!isReceiptCount(input) ||
-		!isReceiptCount(output) ||
-		!isReceiptCount(cacheRead) ||
-		!isReceiptCount(cacheWrite) ||
-		!isReceiptCount(totalTokens)
+		!isNonNegativeSafeInteger(input) ||
+		!isNonNegativeSafeInteger(output) ||
+		!isNonNegativeSafeInteger(cacheRead) ||
+		!isNonNegativeSafeInteger(cacheWrite) ||
+		!isNonNegativeSafeInteger(totalTokens)
 	)
 		return undefined;
 	if (!isPlainRecord(cost) || !hasOnlyKeys(cost, RECEIPT_COST_KEYS)) return undefined;
@@ -112,11 +102,11 @@ export function parseTypeSafeUsageReceipt(value: unknown): TypeSafeUsageReceipt 
 	const costEstimate = cost.estimate;
 	if (costEstimate !== undefined && costEstimate !== "base-rates") return undefined;
 	if (
-		!isReceiptMoney(costInput) ||
-		!isReceiptMoney(costOutput) ||
-		!isReceiptMoney(costCacheRead) ||
-		!isReceiptMoney(costCacheWrite) ||
-		!isReceiptMoney(costTotal)
+		!isNonNegativeFinite(costInput) ||
+		!isNonNegativeFinite(costOutput) ||
+		!isNonNegativeFinite(costCacheRead) ||
+		!isNonNegativeFinite(costCacheWrite) ||
+		!isNonNegativeFinite(costTotal)
 	)
 		return undefined;
 	const priced: Usage = {

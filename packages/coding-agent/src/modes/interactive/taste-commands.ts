@@ -4,26 +4,24 @@
  * It also holds the owner's decisions on proposals: a proposal is a candidate fact that waits, and only
  * `/taste accept` states it, by the owner's own command, after the owner confirms its exact text.
  */
+
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
-import type { AgentSession } from "../../core/agent-session.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { KnowledgeOwnerControls } from "../../core/memory/knowledge-admission.ts";
 import type { KnowledgeProposal } from "../../core/memory/knowledge-proposal-journal.ts";
 import {
+	isKnowledgePrefix,
 	type KnowledgeRecord,
 	MAX_KNOWLEDGE_PAGE_SIZE,
-	MAX_KNOWLEDGE_TEXT_CHARS,
 } from "../../core/memory/knowledge-record.ts";
-import { bounded } from "./knowledge-commands.ts";
+import { isSha256Hex } from "../../core/util/value-guards.ts";
+import { isRelativeLabel } from "../../kernel/utils/paths.ts";
+import { bounded, confirmKnowledgeChange, type KnowledgeCommandHost } from "./knowledge-commands.ts";
 
-export interface TasteCommandHost {
-	readonly session: Pick<AgentSession, "memoryOperator" | "ownerConfirm">;
+export interface TasteCommandHost extends KnowledgeCommandHost {
 	/** The working directory a relative export path is held inside. */
 	readonly cwd: string;
-	showStatus(message: string): void;
-	showError(message: string): void;
-	showText(text: string): void;
 }
 
 export const TASTE_COMMAND_USAGE =
@@ -101,7 +99,7 @@ function exportTarget(cwd: string, requested: string | undefined): string | unde
 	const target = resolve(cwd, requested ?? DEFAULT_EXPORT_PATH);
 	if (isAbsolute(requested ?? "")) return target;
 	const inside = relative(resolve(cwd), target);
-	return inside === "" || inside.startsWith("..") || isAbsolute(inside) ? undefined : target;
+	return inside && isRelativeLabel(inside) ? target : undefined;
 }
 
 function exportCommand(host: TasteCommandHost, controls: KnowledgeOwnerControls, requested: string | undefined): void {
@@ -145,7 +143,7 @@ function proposalsText(controls: KnowledgeOwnerControls): string {
 /** One proposal by id prefix, still pending; an unknown, ambiguous or decided one is an error that changes nothing. */
 function pendingProposal(controls: KnowledgeOwnerControls, token: string | undefined): KnowledgeProposal | string {
 	const words = interfaceText().knowledgeCommands.taste;
-	if (!token || !/^[a-f0-9]{8,64}$/.test(token)) return words.needProposalId;
+	if (!token || !isKnowledgePrefix(token)) return words.needProposalId;
 	const found = controls.store.proposals.resolve(controls.scope.project, token);
 	if (found.length === 0) return words.noProposalStartsWith(token);
 	if (found.length > 1) return words.ambiguousProposal(token);
@@ -167,28 +165,15 @@ async function acceptCommand(
 		return;
 	}
 	const content = proposal.content!;
-	if (command.length > MAX_KNOWLEDGE_TEXT_CHARS) {
-		host.showError(words.commandTooLong(MAX_KNOWLEDGE_TEXT_CHARS));
-		return;
-	}
-	const confirm = host.session.ownerConfirm;
-	if (!confirm) {
-		host.showError(words.noConfirmation);
-		return;
-	}
 	const scope = proposal.project ? "project" : "global";
-	const confirmed = await confirm(
-		words.acceptTitle,
+	const confirmed = await confirmKnowledgeChange(host, command, words.acceptTitle, () =>
 		words.acceptQuestion(
 			proposal.kind,
 			scope === "project" ? words.scopeProject : words.scopeEveryProject,
 			bounded(content.text, 400),
 		),
 	);
-	if (!confirmed) {
-		host.showStatus(words.notConfirmed);
-		return;
-	}
+	if (!confirmed) return;
 	// The dialog can stay open while another session decides the same proposal.
 	const current = pendingProposal(controls, proposal.id);
 	if (typeof current === "string") {
@@ -251,7 +236,7 @@ export async function handleTasteCommand(host: TasteCommandHost, text: string): 
 			return;
 		}
 		const after = args[0];
-		if (args.length > 1 || (after !== undefined && !/^[a-f0-9]{64}$/.test(after))) {
+		if (args.length > 1 || (after !== undefined && !isSha256Hex(after))) {
 			host.showError(TASTE_COMMAND_USAGE);
 			return;
 		}

@@ -11,6 +11,11 @@ export interface InFlightWorkUnit {
 	registeredAt: number;
 }
 
+/** Name tracked work consistently at reload and runtime-generation admission. */
+export function describeInFlightWorkUnit(unit: { kind: string; label: string }): string {
+	return `${unit.kind}:${unit.label}`;
+}
+
 export class RuntimeGenerationAdmissionError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -178,6 +183,22 @@ export class RuntimeGenerationAdmission {
 		return lease;
 	}
 
+	/** One synchronous operation only. Work that awaits or transfers its lease must own it until settlement. */
+	runNow<T, Blocked = T>(
+		options: { kind: string; label: string },
+		operation: () => T,
+		onReplacing: () => Blocked,
+	): T | Blocked {
+		const lease = this.tryAdmitWork(options);
+		if (!lease) return onReplacing();
+		try {
+			lease.assertCurrent();
+			return operation();
+		} finally {
+			lease.release();
+		}
+	}
+
 	async admitWork(options: {
 		kind: string;
 		label: string;
@@ -289,8 +310,8 @@ export class RuntimeGenerationAdmission {
 		const foreign = [...this.readers.values()].filter((record) => record !== upgrading);
 		if (foreign.length || this.recoveredWork.size) {
 			const descriptions = [
-				...foreign.map((record) => `${record.kind}:${record.label}`),
-				...[...this.recoveredWork.values()].map((unit) => `${unit.kind}:${unit.label}`),
+				...foreign.map(describeInFlightWorkUnit),
+				...[...this.recoveredWork.values()].map(describeInFlightWorkUnit),
 			];
 			throw new RuntimeGenerationAdmissionError(
 				`Cannot ${options.action} while runtime work is in flight: ${descriptions.join(", ")}`,

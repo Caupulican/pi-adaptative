@@ -3,12 +3,15 @@
  * Implements typed Decision Kernel integration (PH-001..PH-005, PH-011, PH-066).
  */
 
+import { CAPABILITY_KIND_SUPPORT } from "../adaptive/capability-kind-support.ts";
 import { settledAnswer } from "../decision/noul.ts";
 import type { ChoiceOption, DecisionDefinition, ScoreLevel } from "../decision/primitives.ts";
 import { createDecisionProgram, type DecisionProgram } from "../decision/program.ts";
 import { type ChoiceActReading, type ChoiceRisk, choiceAct, choiceProbability } from "../decision/thresholds.ts";
+import { RESPONSIBILITY_DISPOSITIONS } from "../dedup/types.ts";
 import { getQuestionPack } from "../system-one/catalog.ts";
 import type { ValidationStage } from "../system-one/types.ts";
+import { SteeringProtocolError } from "./types.ts";
 
 export type QuestionKind = "boolean" | "choice" | "score";
 
@@ -135,19 +138,19 @@ function compileCandidateFitChoices(
 	rawCandidates: unknown,
 	decisions: DecisionDefinition[],
 	params: {
+		id: string;
+		instruction: string;
 		fallback: string;
 		describe: (item: Record<string, unknown>) => string;
 		formatFitInstruction: (id: string) => string;
 	},
-): Record<string, { description: string }> {
-	const list = Array.isArray(rawCandidates) ? (rawCandidates as Array<Record<string, unknown>>) : [];
-	const options: Record<string, { description: string }> = {};
-	if (list.length === 0) {
-		options.none = { description: params.fallback };
-		return options;
-	}
-	for (const item of list) {
-		const id = String(item.id ?? "unknown");
+): void {
+	if (!Array.isArray(rawCandidates) || rawCandidates.length === 0) return;
+	const options: Record<string, ChoiceOption> = Object.create(null);
+	for (const item of rawCandidates) {
+		const id = item?.id;
+		if (typeof id !== "string" || !id || id === "none" || id in Object.prototype || id in options)
+			throw new Error(`Invalid or duplicate candidate ID for ${params.id}`);
 		options[id] = { description: params.describe(item) };
 		decisions.push({
 			kind: "boolean",
@@ -155,7 +158,8 @@ function compileCandidateFitChoices(
 			instruction: params.formatFitInstruction(id),
 		});
 	}
-	return options;
+	if (rawCandidates.length === 1) options.none = { description: params.fallback };
+	decisions.push({ kind: "choice", id: params.id, instruction: params.instruction, options });
 }
 
 /**
@@ -352,25 +356,19 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 
 		case "JEV-008": {
 			// Capability deep resolution: Choice over shortlist + fits::<id> boolean per candidate + gap_remains
-			const options = compileCandidateFitChoices(s.candidates, decisions, {
+			compileCandidateFitChoices(s.candidates, decisions, {
+				id: "which_candidate",
+				instruction: "Best fitting shortlisted capability candidate",
 				fallback: "No shortlisted candidate fits",
 				describe: (item) => String(item.purpose ?? item.kind ?? item.id ?? "unknown"),
 				formatFitInstruction: (id) => `Does candidate '${id}' fulfill the required capability need?`,
 			});
 
-			decisions.push(
-				{
-					kind: "choice",
-					id: "which_candidate",
-					instruction: "Best fitting shortlisted capability candidate",
-					options,
-				},
-				{
-					kind: "boolean",
-					id: "gap_remains",
-					instruction: "Does a capability gap remain after evaluating shortlisted candidates?",
-				},
-			);
+			decisions.push({
+				kind: "boolean",
+				id: "gap_remains",
+				instruction: "Does a capability gap remain after evaluating shortlisted candidates?",
+			});
 			break;
 		}
 
@@ -397,20 +395,21 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 		}
 
 		case "JEV-010": {
+			const levels = Array.isArray(s.suggestedLevels) ? s.suggestedLevels : [];
+			const options: Record<string, ChoiceOption> = Object.create(null);
+			for (const { kind, available, reason } of Object.values(CAPABILITY_KIND_SUPPORT)) {
+				if (levels.includes(kind)) options[kind] = { description: available ? reason : kind.replaceAll("_", " ") };
+			}
+			const count = Object.keys(options).length;
+			if (!count) throw new SteeringProtocolError("No supported adaptation class supplied", checkpointId);
+			// A provider choice requires two options. Refusal cannot authorize synthesis.
+			if (count === 1) options.none = { description: "The available kind cannot meet the need" };
 			decisions.push(
 				{
 					kind: "choice",
 					id: "adaptation_class",
 					instruction: "Choose smallest adequate adaptation class",
-					options: {
-						ephemeral_script: { description: "Task-scoped single-use script" },
-						toolkit_script: { description: "Reusable repository toolkit script" },
-						extension_or_tool: { description: "Live registered extension tool" },
-						skill: { description: "Model skill or procedural guideline" },
-						integration_or_adapter: { description: "External integration adapter" },
-						runtime_patch: { description: "Runtime modification with supervisor rollback" },
-						compose: { description: "Composition of existing capabilities" },
-					},
+					options,
 				},
 				{ kind: "boolean", id: "risk_acceptable", instruction: "Are side-effects and risk bounded?" },
 			);
@@ -593,20 +592,19 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 
 		case "JEV-032": {
 			// Specialist deep fit: choice best_candidate + fits::<id> per candidate + new_specialist_required
-			const options = compileCandidateFitChoices(s.candidates, decisions, {
-				fallback: "No existing specialist candidate",
+			compileCandidateFitChoices(s.candidates, decisions, {
+				id: "best_candidate",
+				instruction: "Best fitting specialist candidate",
+				fallback: "No existing specialist candidate fits",
 				describe: (item) => String(item.role ?? item.specialties ?? item.id ?? "unknown"),
 				formatFitInstruction: (id) => `Does specialist candidate '${id}' fulfill the task need?`,
 			});
 
-			decisions.push(
-				{ kind: "choice", id: "best_candidate", instruction: "Best fitting specialist candidate", options },
-				{
-					kind: "boolean",
-					id: "new_specialist_required",
-					instruction: "Is synthesis of a new specialist required?",
-				},
-			);
+			decisions.push({
+				kind: "boolean",
+				id: "new_specialist_required",
+				instruction: "Is synthesis of a new specialist required?",
+			});
 			break;
 		}
 
@@ -734,14 +732,7 @@ export function compileDecisionProgramForCheckpoint(checkpointId: string, state:
 					kind: "choice",
 					id: "recommended_disposition",
 					instruction: "Recommended responsibility disposition",
-					options: {
-						unique: { description: "Register as unique new responsibility" },
-						reuse_existing: { description: "Reuse existing responsibility implementation" },
-						extend_existing: { description: "Extend existing implementation without duplicating" },
-						extract_shared: { description: "Extract shared implementation into single owner" },
-						separate_required: { description: "Keep intentionally separate with explicit waiver" },
-						insufficient_evidence: { description: "Insufficient evidence; more retrieval required" },
-					},
+					options: RESPONSIBILITY_DISPOSITIONS,
 				},
 				{
 					kind: "boolean",

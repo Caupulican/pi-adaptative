@@ -1,5 +1,20 @@
 export const MAX_ACCOUNT_RESPONSE_BYTES = 256 * 1024;
 
+export function isAccountHeaderValue(value: unknown, maxLength = 64 * 1024): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= maxLength && !/[^\x21-\x7e]/.test(value);
+}
+
+export class AccountRequestError extends Error {
+	readonly status?: number;
+	readonly retryAfterMs?: number;
+
+	constructor(message: string, status?: number, retryAfterMs?: number) {
+		super(message);
+		this.status = status;
+		this.retryAfterMs = retryAfterMs;
+	}
+}
+
 export interface AccountJsonRequest {
 	url: string;
 	headers: Headers;
@@ -8,7 +23,7 @@ export interface AccountJsonRequest {
 	maxResponseBytes?: number;
 	fetch?: typeof fetch;
 	label: string;
-	createError(message: string, status?: number, retryAfterMs?: number): Error;
+	errorType: typeof AccountRequestError;
 }
 
 export const MAX_ACCOUNT_RETRY_AFTER_MS = 15 * 60_000;
@@ -51,14 +66,14 @@ async function readBoundedText(response: Response, request: AccountJsonRequest):
 	const limit = request.maxResponseBytes ?? MAX_ACCOUNT_RESPONSE_BYTES;
 	const text = await readBoundedResponseText(response, limit);
 	if (text === undefined) {
-		throw request.createError(`${request.label} response exceeded the ${limit / 1024} KiB limit`, response.status);
+		throw new request.errorType(`${request.label} response exceeded the ${limit / 1024} KiB limit`, response.status);
 	}
 	return text;
 }
 
 export async function requestBoundedAccountJson(request: AccountJsonRequest): Promise<unknown> {
 	const fetchImpl = request.fetch ?? globalThis.fetch;
-	if (typeof fetchImpl !== "function") throw request.createError("Fetch is unavailable in this runtime");
+	if (typeof fetchImpl !== "function") throw new request.errorType("Fetch is unavailable in this runtime");
 	const response = await fetchImpl(request.url, {
 		...request.init,
 		headers: request.headers,
@@ -67,7 +82,7 @@ export async function requestBoundedAccountJson(request: AccountJsonRequest): Pr
 	});
 	if (!response.ok) {
 		await response.body?.cancel().catch(() => {});
-		throw request.createError(
+		throw new request.errorType(
 			`${request.label} request failed (HTTP ${response.status})`,
 			response.status,
 			retryAfterMs(response),
@@ -77,6 +92,6 @@ export async function requestBoundedAccountJson(request: AccountJsonRequest): Pr
 	try {
 		return JSON.parse(text) as unknown;
 	} catch {
-		throw request.createError(`${request.label} response was not valid JSON`, response.status);
+		throw new request.errorType(`${request.label} response was not valid JSON`, response.status);
 	}
 }

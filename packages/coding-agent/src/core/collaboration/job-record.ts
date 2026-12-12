@@ -1,5 +1,6 @@
 import { type Static, Type } from "typebox";
 import { type KnowledgeGrantReference, knowledgeGrantReferencesSchema } from "../memory/knowledge-grant.ts";
+import { SHA256_HEX } from "../util/value-guards.ts";
 import { collaborationUsageSchema, type WorkerLaunchProfile, workerLaunchProfileSchema } from "./launch-profile.ts";
 import {
 	collaborationIdentitySchema,
@@ -11,8 +12,10 @@ import { collaborationPendingQuestionSchema, collaborationResultClaimSchema } fr
 const identity = collaborationIdentitySchema;
 
 const shortText = Type.String({ maxLength: 4096 });
+export const MAX_COLLABORATION_TURNS = 128;
+const turnNumber = Type.Integer({ minimum: 0, maximum: MAX_COLLABORATION_TURNS });
 
-export const digestSchema = Type.String({ pattern: "^[a-f0-9]{64}$" });
+export const digestSchema = Type.String({ pattern: SHA256_HEX.source });
 
 /**
  * A process as a record owner (`ProcessOwner` in kernel/reliability/owner-identity.ts): its pid, Linux start time and
@@ -131,7 +134,7 @@ const agentSchema = Type.Object(
 		 * acquisition is abandoned exactly when this process is proven gone, whoever controls the job since. */
 		acquiredBy: Type.Optional(processOwnerSchema),
 		closed: Type.Optional(Type.Boolean()),
-		turn: Type.Integer({ minimum: 0, maximum: 128 }),
+		turn: turnNumber,
 		turnId: Type.String({ maxLength: 128 }),
 		status: Type.Union([Type.Literal("idle"), Type.Literal("reserved"), Type.Literal("running"), terminalSchema]),
 		prompt: Type.String({ maxLength: 32768 }),
@@ -159,10 +162,10 @@ const agentSchema = Type.Object(
 		 * Absent off Linux, when procfs cannot answer, and in records written before it existed. */
 		helperStartTime: Type.Optional(Type.String({ pattern: "^[0-9]{1,32}$" })),
 		deadlineAt: Type.Optional(Type.Number()),
-		notifiedTurn: Type.Integer({ minimum: 0, maximum: 128 }),
+		notifiedTurn: turnNumber,
 		/** Present only when this coordinator owns dispatch publication. Zero records unacknowledged
 		 * intent; absence does not authorize reconstructing another publisher's dispatch contract. */
-		notifiedDispatchTurn: Type.Optional(Type.Integer({ minimum: 0, maximum: 128 })),
+		notifiedDispatchTurn: Type.Optional(turnNumber),
 		/** The member's persistent CLI closure has been published to the durable lane projection. A
 		 * closure is a fact about the agent, not about a turn, so turn-based deduplication cannot
 		 * suppress it and cannot republish it either. */

@@ -162,21 +162,35 @@ export function applyExifOrientation(
 		case 4:
 			photon.flipv(image);
 			return image;
-		case 5: {
-			const rotated = rotate90(photon, image, (x, y, _w, h) => x * h + (h - 1 - y));
-			photon.fliph(rotated);
-			return rotated;
-		}
+		case 5:
+			return rotate90(photon, image, (x, y, _w, h) => x * h + y);
 		case 6:
 			return rotate90(photon, image, (x, y, _w, h) => x * h + (h - 1 - y));
-		case 7: {
-			const rotated = rotate90(photon, image, (x, y, w, h) => (w - 1 - x) * h + y);
-			photon.fliph(rotated);
-			return rotated;
-		}
+		case 7:
+			return rotate90(photon, image, (x, y, w, h) => (w - 1 - x) * h + (h - 1 - y));
 		case 8:
 			return rotate90(photon, image, (x, y, w, h) => (w - 1 - x) * h + y);
 		default:
 			return image;
+	}
+}
+
+/** The synchronous encoder borrows the upright image. On orientation failure we still own the raw one. */
+export function withOrientedImage<T extends { data: string; mimeType: string } | null>(
+	photon: Photon,
+	bytes: Uint8Array,
+	encode: (image: PhotonImageType) => T,
+): T | null {
+	let image: PhotonImageType | undefined;
+	try {
+		image = photon.PhotonImage.new_from_byteslice(bytes);
+		const raw = image;
+		image = applyExifOrientation(photon, raw, bytes);
+		if (image !== raw) raw.free();
+		return encode(image);
+	} catch {
+		return null;
+	} finally {
+		image?.free();
 	}
 }

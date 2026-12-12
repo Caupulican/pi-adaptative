@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -13,12 +12,7 @@ import {
 } from "../../kernel/compaction/compaction.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { ProviderRequestSnapshotContext } from "../../kernel/index.ts";
-import {
-	type CustomMessage,
-	convertToLlm,
-	isCoreConversationMessageRole,
-	isWireNativeAgentMessageRole,
-} from "../../kernel/messages.ts";
+import { type CustomMessage, convertToLlm, isWireNativeAgentMessage } from "../../kernel/messages.ts";
 import { cloneResumeContext } from "../../kernel/session/agent-identity.ts";
 import { indexSessionLifecycle, type SessionLifecycleToolResult } from "../../kernel/session/lifecycle-ledger.ts";
 import { compactToolResultDetailsForRetention } from "../../kernel/session/message-retention.ts";
@@ -56,6 +50,7 @@ import {
 } from "../../kernel/session/worker-storage-identity.ts";
 import type { AgentMessage, AgentMessageOrigin } from "../../kernel/types.ts";
 import { addUsage, createEmptyUsage, getSessionEntryUsage } from "../../kernel/usage.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import {
 	parseWorkerControlRecord,
 	stampWorkerControl,
@@ -101,7 +96,7 @@ import { buildRequestSnapshotInput } from "../request-snapshot-fingerprints.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { currentSynchronousFileLockScope, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readBoundedTextFileSync } from "../util/bounded-file.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isRecordObject, SHA256_HEX } from "../util/value-guards.ts";
 import { WeakValueCache } from "../weak-value-cache.ts";
 import {
 	collectBoundedWorkerClaimChangedFiles,
@@ -219,6 +214,14 @@ export function agentConversation(
 	};
 }
 
+/** Open a project transcript under its birth identity, even when a different session owns it. */
+export function projectConversation(
+	roots: WorkerConversationRoots,
+	reference: WorkerProjectContextReference,
+): OpenWorkerConversationOptions {
+	return { ...roots, resumeContext: reference.resumeContext, expectedLogicalAgentId: reference.logicalAgentId };
+}
+
 /**
  * Explicit, token-based retention for a durable worker transcript.
  *
@@ -267,12 +270,6 @@ interface WorkerConversationMetadataState {
 	usageAccountingVersion?: 1;
 }
 
-interface WorkerConversationMetadataBinding extends WorkerConversationMetadataState {
-	file: string;
-	agentDir: string;
-	orchestrationHome: OrchestrationHome;
-}
-
 interface WorkerConversationCore {
 	sessionManager: SessionManager;
 	head?: WorkerSessionFileHead;
@@ -313,14 +310,7 @@ interface CachedWorkerConversationCore extends WorkerConversationCore {
 type WorkerSessionEntry = ReturnType<SessionManager["getEntries"]>[number];
 type WorkerSessionMessage = Extract<WorkerSessionEntry, { type: "message" }>["message"];
 
-/**
- * A worker transcript entry that is genuine conversation content: either an already wire-native
- * `Message`, or a durable custom transient record (the kernel's transient-records.ts - the
- * tool-failure ledger, a verification obligation) that still needs `convertToLlm`'s conversion
- * before it can reach a provider but is nonetheless real, persisted conversation history. See
- * `isCoreConversationMessageRole`'s doc comment (packages/coding-agent/src/kernel/messages.ts) for the full
- * reasoning on why these, and only these, are the roles a worker transcript can legitimately hold.
- */
+/** Commit reconciliation also counts durable custom records. Public transcript views expose wire messages only. */
 export type WorkerTranscriptMessage = Message | CustomMessage;
 
 export interface WorkerAttemptTranscriptSnapshot {
@@ -329,21 +319,8 @@ export interface WorkerAttemptTranscriptSnapshot {
 	readonly toolResults: readonly SessionLifecycleToolResult[];
 }
 
-function isRawWorkerTranscriptMessage(message: WorkerSessionMessage): message is WorkerTranscriptMessage {
-	return isCoreConversationMessageRole(message.role);
-}
-
-function rawWorkerTranscriptMessage(entry: Readonly<WorkerSessionEntry>): WorkerTranscriptMessage | undefined {
-	if (entry.type !== "message" || !isRawWorkerTranscriptMessage(entry.message)) return undefined;
-	return entry.message;
-}
-
-/** Object-level wrapper around `isWireNativeAgentMessageRole` (the kernel) so a role check on
- * `message.role` narrows `message` itself - a role-only predicate applied to a property access does
- * not automatically narrow its parent object. Delegates to the same canonical, exhaustively-checked
- * logic; adds no role list of its own. */
-function isWireNativeWorkerTranscriptMessage(message: WorkerTranscriptMessage): message is Message {
-	return isWireNativeAgentMessageRole(message.role);
+function wireTranscriptMessage(entry: Readonly<WorkerSessionEntry>): Message | undefined {
+	return entry.type === "message" && isWireNativeAgentMessage(entry.message) ? entry.message : undefined;
 }
 
 function visitWorkerSessionEntries(
@@ -358,10 +335,24 @@ function visitWorkerSessionEntries(
 	}
 }
 
-function assertLinearWorkerSession(sessionManager: SessionManager): void {
+function assertWorkerSession(
+	sessionManager: SessionManager,
+	context: AgentResumeContext,
+	expectedEntryCount: number,
+	failure?: string,
+): void {
+	const wrongId = sessionManager.getSessionId() !== context.sessionId;
+	const wrongCwd = sessionManager.getCwd() !== resolve(context.cwd);
+	if (!failure && wrongId)
+		throw new Error("Worker conversation session file does not contain the requested durable session id.");
+	if (!failure && wrongCwd)
+		throw new Error("Worker conversation resume context working directory disagrees with the persisted session.");
+	if (wrongId || wrongCwd || sessionManager.getEntryCount() !== expectedEntryCount) {
+		throw new WorkerConversationOwnershipError(`Worker conversation ${failure ?? "session entries are invalid"}.`);
+	}
 	const ids = new Set<string>();
 	let previousId: string | null = null;
-	visitWorkerSessionEntries(sessionManager, 0, sessionManager.getEntryCount(), (entry) => {
+	visitWorkerSessionEntries(sessionManager, 0, expectedEntryCount, (entry) => {
 		if (
 			typeof entry.id !== "string" ||
 			!entry.id ||
@@ -504,6 +495,11 @@ function workerMessageForPersistence(message: WorkerTranscriptMessage): WorkerTr
 	return persisted;
 }
 
+const workerMessageAppend =
+	(message: WorkerTranscriptMessage, control?: WorkerControlRecord, origin?: AgentMessageOrigin) =>
+	(owner: SessionManager) =>
+		owner.appendMessage(carryWorkerControl(workerMessageForPersistence(message), control), origin);
+
 /**
  * The message as the model emitted it. The agent loop normalizes a tool call's arguments in place after the message ends
  * (a path alias expanded, an argument repaired, a default filled) and keeps what the model wrote in `rawArguments`; whether
@@ -558,6 +554,14 @@ export interface WorkerProjectContextReference {
 	resumeContext: AgentResumeContext;
 }
 
+/** The enrolled transcript's identity and current owner, read together under its file lock. */
+export interface WorkerProjectContextBinding {
+	specializationKey: string;
+	reference: WorkerProjectContextReference;
+	ownership: SpecialistContextOwnership;
+	birthContextForkReference: WorkerContextForkReference | undefined;
+}
+
 function cloneWorkerConversationMetadataState(
 	metadata: WorkerConversationMetadataState,
 ): WorkerConversationMetadataState {
@@ -569,15 +573,6 @@ function cloneWorkerConversationMetadataState(
 			: {}),
 		...(metadata.usageAccountingVersion ? { usageAccountingVersion: metadata.usageAccountingVersion } : {}),
 	};
-}
-
-function bindWorkerConversationMetadata(
-	file: string,
-	agentDir: string,
-	orchestrationHome: OrchestrationHome,
-	state: WorkerConversationMetadataState,
-): WorkerConversationMetadataBinding {
-	return { file, agentDir, orchestrationHome, ...cloneWorkerConversationMetadataState(state) };
 }
 
 function assertCachedWorkerConversationMetadata(
@@ -634,6 +629,33 @@ function assertStableExactConversationMetadata(
 		birthContextForkReference,
 	);
 	return { metadata, revision, content: first.content };
+}
+
+/** Persist and verify the identity before appending the first prefix entry, so a crash leaves a recoverable suffix. */
+function bindWorkerBirthContext(
+	metadataFile: string,
+	context: AgentResumeContext,
+	metadata: WorkerConversationMetadata,
+	parentSessionId: string,
+	reference: WorkerContextForkReference,
+) {
+	writeWorkerConversationMetadata(metadataFile, {
+		...metadata,
+		parentSessionId,
+		birthContextForkReference: reference,
+	});
+	const bound = assertStableExactConversationMetadata(
+		metadataFile,
+		context,
+		metadata.logicalAgentId,
+		parentSessionId,
+		reference,
+	);
+	assertWorkerConversationUsageAccountingVersion(
+		metadata.usageAccountingVersion,
+		bound.metadata.usageAccountingVersion,
+	);
+	return bound;
 }
 
 function assertWorkerConversationMetadataContent(
@@ -714,6 +736,13 @@ function verifyWorkerBirthContextPrefix(
 	return true;
 }
 
+function checkedMutationPath(path: string): string {
+	const { values, overflowed } = collectBoundedWorkerClaimChangedFiles([path]);
+	if (overflowed || values.length !== 1)
+		throw new TypeError("Worker changed-file progress path is invalid or exceeds its durable bound.");
+	return values[0]!;
+}
+
 function assertAttemptUsageId(attemptId: string): string {
 	const normalized = attemptId.trim();
 	if (!normalized || normalized.length > MAX_WORKER_CLAIM_TERMINAL_ATTEMPT_ID_CHARS) {
@@ -722,12 +751,18 @@ function assertAttemptUsageId(attemptId: string): string {
 	return normalized;
 }
 
+interface AttemptUsageWindow {
+	first: number;
+	end: number;
+	repeated?: boolean;
+}
+
 interface AttemptUsageBoundaryIndex {
 	sessionId: string;
 	sessionFile?: string;
 	scannedEntryCount: number;
-	orderedIndices: number[];
-	indicesByAttemptId: Map<string, number[]>;
+	latest?: AttemptUsageWindow;
+	windows: Map<string, AttemptUsageWindow>;
 }
 
 const attemptUsageBoundaryIndices = new WeakMap<SessionManager, AttemptUsageBoundaryIndex>();
@@ -735,29 +770,14 @@ const attemptUsageBoundaryIndices = new WeakMap<SessionManager, AttemptUsageBoun
 function attemptUsageBoundaryId(entry: Readonly<WorkerSessionEntry>): string | undefined {
 	if (entry.type !== "custom" || entry.customType !== WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE) return undefined;
 	const data = entry.data;
-	if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+	if (!isRecordObject(data)) return undefined;
 	const descriptor = Object.getOwnPropertyDescriptor(data, "attemptId");
 	if (!descriptor || !("value" in descriptor) || typeof descriptor.value !== "string") return undefined;
 	return descriptor.value;
 }
 
-function firstIndexAtOrAfter(indices: readonly number[], startIndex: number): number {
-	let low = 0;
-	let high = indices.length;
-	while (low < high) {
-		const middle = low + Math.floor((high - low) / 2);
-		if (indices[middle]! < startIndex) low = middle + 1;
-		else high = middle;
-	}
-	return indices[low] ?? -1;
-}
-
-/** Sole parser/index owner for durable attempt-usage boundary entries. */
-function attemptUsageBoundaryIndex(
-	sessionManager: SessionManager,
-	attemptId: string | undefined,
-	startIndex = 0,
-): number {
+/** Every marker closes the previous attempt. Keep the first window for each id and flag repeats for strict recovery. */
+function attemptUsageWindow(sessionManager: SessionManager, attemptId?: string): AttemptUsageWindow | undefined {
 	const entryCount = sessionManager.getEntryCount();
 	let index = attemptUsageBoundaryIndices.get(sessionManager);
 	if (
@@ -770,8 +790,7 @@ function attemptUsageBoundaryIndex(
 			sessionId: sessionManager.getSessionId(),
 			...(sessionManager.getSessionFile() ? { sessionFile: sessionManager.getSessionFile() } : {}),
 			scannedEntryCount: 0,
-			orderedIndices: [],
-			indicesByAttemptId: new Map(),
+			windows: new Map(),
 		};
 		attemptUsageBoundaryIndices.set(sessionManager, index);
 	}
@@ -779,21 +798,20 @@ function attemptUsageBoundaryIndex(
 		visitWorkerSessionEntries(sessionManager, index.scannedEntryCount, entryCount, (entry, entryIndex) => {
 			const boundaryAttemptId = attemptUsageBoundaryId(entry);
 			if (!boundaryAttemptId) return;
-			index.orderedIndices.push(entryIndex);
-			const attemptIndices = index.indicesByAttemptId.get(boundaryAttemptId);
-			if (attemptIndices) attemptIndices.push(entryIndex);
-			else index.indicesByAttemptId.set(boundaryAttemptId, [entryIndex]);
+			if (index.latest) index.latest.end = entryIndex;
+			index.latest = { first: entryIndex + 1, end: entryCount };
+			const previous = index.windows.get(boundaryAttemptId);
+			if (previous) previous.repeated = true;
+			else index.windows.set(boundaryAttemptId, index.latest);
 		});
+		if (index.latest) index.latest.end = entryCount;
 		index.scannedEntryCount = entryCount;
 	}
-	return firstIndexAtOrAfter(
-		attemptId === undefined ? index.orderedIndices : (index.indicesByAttemptId.get(attemptId) ?? []),
-		startIndex,
-	);
+	return attemptId === undefined ? index.latest : index.windows.get(attemptId);
 }
 
 function exactUserText(message: WorkerSessionMessage): string | undefined {
-	if (!isRawWorkerTranscriptMessage(message) || message.role !== "user") return undefined;
+	if (message.role !== "user") return undefined;
 	const content = message.content;
 	if (typeof content === "string") return content;
 	let text = "";
@@ -869,22 +887,18 @@ export class WorkerConversation {
 	private readonly projectClaim?: SpecialistContextClaim;
 
 	constructor(
-		sessionManager: SessionManager,
+		session: SessionManager | CachedWorkerConversationCore,
 		resumeContext: AgentResumeContext,
-		metadata?: WorkerConversationMetadataBinding,
-		sharedCore?: WorkerConversationCore,
 		projectClaim?: SpecialistContextClaim,
 	) {
-		this.core = sharedCore ?? {
-			sessionManager,
-			...(metadata ? { metadataState: cloneWorkerConversationMetadataState(metadata) } : {}),
-			invalid: false,
-			generation: 0,
-			activeTranscriptCursors: 0,
-		};
+		if (session instanceof SessionManager) {
+			this.core = { sessionManager: session, invalid: false, generation: 0, activeTranscriptCursors: 0 };
+		} else {
+			this.core = session;
+			this.roots = { agentDir: session.agentDir, orchestrationHome: session.orchestrationHome };
+			this.metadataFile = session.metadataFile;
+		}
 		this.resumeContext = cloneResumeContext(resumeContext);
-		this.roots = metadata && { agentDir: metadata.agentDir, orchestrationHome: metadata.orchestrationHome };
-		this.metadataFile = metadata?.file;
 		this.projectClaim = projectClaim ? structuredClone(projectClaim) : undefined;
 	}
 
@@ -917,6 +931,10 @@ export class WorkerConversation {
 
 	hasActiveTranscriptCommit(): boolean {
 		return this.core.activeTranscriptCursors > 0;
+	}
+
+	assertNoTranscriptCommit(): void {
+		if (this.hasActiveTranscriptCommit()) throw new Error("Worker transcript commit is still active.");
 	}
 
 	private get sessionManager(): SessionManager {
@@ -968,36 +986,35 @@ export class WorkerConversation {
 		return this.sessionManager.getBranch().some((entry) => entry.type === "compaction");
 	}
 
-	/**
-	 * The immutable, append-only raw worker messages, including messages compacted out of provider
-	 * context. This is recovery/audit data; it is never loaded into a provider request implicitly.
-	 *
-	 * Deliberately scoped to wire-native `Message` content only, unlike `commitTranscript`'s
-	 * reconciliation (which must recognize a durable custom transient record - see
-	 * `WorkerTranscriptMessage` - to avoid the off-by-one this type-narrowing caused there). A
-	 * committed transient record is still real conversation history, but this method's own public
-	 * `Message[]` contract has external callers outside this module (`getRawTranscriptPage` below,
-	 * via `WorkerAgentControlPort`) that were never built to receive anything else; changing that
-	 * contract is a separate, wider decision this fix does not make. `isWireNativeAgentMessageRole`
-	 * filters explicitly here rather than relying on `rawWorkerTranscriptMessage`'s return type to
-	 * narrow it away, so the exclusion is a visible, deliberate choice, not an accident of typing.
-	 */
-	getRawTranscript(): Message[] {
+	/** Raw entry offset including custom records and metadata. */
+	get transcriptEntryCount(): number {
+		return this.sessionManager.getEntryCount();
+	}
+
+	/** Detached wire messages since the raw entry offset, including history compacted out of provider context. */
+	getRawTranscript(cursor = 0): Message[] {
+		this.assertTranscriptCursor(cursor);
 		const messages: Message[] = [];
-		visitWorkerSessionEntries(this.sessionManager, 0, this.sessionManager.getEntryCount(), (entry) => {
-			const message = rawWorkerTranscriptMessage(entry);
-			if (message && isWireNativeWorkerTranscriptMessage(message))
-				messages.push(clonePersistableWorkerMessage(message));
+		visitWorkerSessionEntries(this.sessionManager, cursor, this.transcriptEntryCount, (entry) => {
+			const message = wireTranscriptMessage(entry);
+			if (message) messages.push(clonePersistableWorkerMessage(message));
 		});
 		return messages;
+	}
+
+	private assertTranscriptCursor(cursor: number): void {
+		if (!Number.isSafeInteger(cursor) || cursor < 0)
+			throw new TypeError("Worker transcript cursor must be a non-negative safe integer.");
+		if (cursor > this.transcriptEntryCount)
+			throw new TypeError("Worker transcript cursor exceeds the durable transcript length.");
 	}
 
 	/** Zero-clone count of wire-native assistant turns across the raw worker transcript. */
 	getAssistantTurnCount(): number {
 		let count = 0;
 		visitWorkerSessionEntries(this.sessionManager, 0, this.sessionManager.getEntryCount(), (entry) => {
-			const message = rawWorkerTranscriptMessage(entry);
-			if (message && isWireNativeWorkerTranscriptMessage(message) && message.role === "assistant") count++;
+			const message = wireTranscriptMessage(entry);
+			if (message?.role === "assistant") count++;
 		});
 		return count;
 	}
@@ -1008,9 +1025,8 @@ export class WorkerConversation {
 		for (let cursor = 0; cursor < entryCount; cursor++) {
 			let message: Message | undefined;
 			this.sessionManager.visitEntries(cursor, 1, (entry) => {
-				const candidate = rawWorkerTranscriptMessage(entry);
-				if (candidate && isWireNativeWorkerTranscriptMessage(candidate))
-					message = clonePersistableWorkerMessage(candidate);
+				const candidate = wireTranscriptMessage(entry);
+				if (candidate) message = clonePersistableWorkerMessage(candidate);
 			});
 			if (message !== undefined) yield message;
 		}
@@ -1027,8 +1043,7 @@ export class WorkerConversation {
 		const cursor = options.cursor ?? 0;
 		const maxMessages = options.maxMessages ?? MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES;
 		const maxBytes = options.maxBytes ?? MAX_WORKER_TRANSCRIPT_PAGE_BYTES;
-		if (!Number.isSafeInteger(cursor) || cursor < 0)
-			throw new TypeError("Worker transcript cursor must be a non-negative safe integer.");
+		this.assertTranscriptCursor(cursor);
 		if (!Number.isSafeInteger(maxMessages) || maxMessages < 1 || maxMessages > MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES)
 			throw new TypeError(
 				`Worker transcript page message count must be from 1 through ${MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES}.`,
@@ -1045,7 +1060,6 @@ export class WorkerConversation {
 		let pageClosed = false;
 		const singleMessageByteLimit = maxBytes - 2;
 		const entryCount = this.sessionManager.getEntryCount();
-		if (cursor > entryCount) throw new TypeError("Worker transcript cursor exceeds the durable transcript length.");
 		let nextEntryCursor = cursor;
 		const omit = (entryIndex: number): void => {
 			consumedMessages += 1;
@@ -1058,9 +1072,8 @@ export class WorkerConversation {
 				Math.min(MAX_SESSION_ENTRY_VISIT_COUNT, entryCount - cursor),
 				(entry, entryIndex, persistedBytes) => {
 					if (pageClosed) return;
-					const message = rawWorkerTranscriptMessage(entry);
-					// Same deliberate wire-native-only scope as getRawTranscript above - see its doc comment.
-					if (!message || !isWireNativeWorkerTranscriptMessage(message)) {
+					const message = wireTranscriptMessage(entry);
+					if (!message) {
 						nextEntryCursor = entryIndex + 1;
 						return;
 					}
@@ -1123,18 +1136,15 @@ export class WorkerConversation {
 		if (normalizedAttemptId !== attemptId) return undefined;
 		return this.withCanonicalSessionLock(
 			(sessionManager) => {
-				const boundary = attemptUsageBoundaryIndex(sessionManager, normalizedAttemptId);
-				if (boundary < 0 || attemptUsageBoundaryIndex(sessionManager, normalizedAttemptId, boundary + 1) >= 0)
-					return undefined;
-				const next = attemptUsageBoundaryIndex(sessionManager, undefined, boundary + 1);
-				const end = next < 0 ? sessionManager.getEntryCount() : next;
-				if (end - boundary > MAX_SESSION_ENTRY_VISIT_COUNT) return undefined;
+				const window = attemptUsageWindow(sessionManager, normalizedAttemptId);
+				if (!window || window.repeated) return undefined;
+				if (window.end - window.first >= MAX_SESSION_ENTRY_VISIT_COUNT) return undefined;
 				const entries: WorkerSessionEntry[] = [];
 				const messages: { entryId: string; message: Message }[] = [];
 				let bytes = 2;
 				let remainingBodyChars = MAX_WORKER_BRIEF_CHARS;
 				let omitted = false;
-				visitWorkerSessionEntries(sessionManager, boundary + 1, end, (entry, _index, persistedBytes) => {
+				visitWorkerSessionEntries(sessionManager, window.first, window.end, (entry, _index, persistedBytes) => {
 					if (omitted) return;
 					const charge = workerRecoveryEntryCharge(
 						entry,
@@ -1149,8 +1159,8 @@ export class WorkerConversation {
 					bytes += charge.bytes + 1;
 					remainingBodyChars -= charge.bodyChars;
 					entries.push(entry);
-					const message = rawWorkerTranscriptMessage(entry);
-					if (!message || !isWireNativeWorkerTranscriptMessage(message)) return;
+					const message = wireTranscriptMessage(entry);
+					if (!message) return;
 					if (messages.length >= MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES) {
 						omitted = true;
 						return;
@@ -1170,17 +1180,14 @@ export class WorkerConversation {
 
 	/** Last durable provider message owned by one attempt, never an earlier persistent-worker turn. */
 	getLastAttemptMessage(attemptId: string): Message | undefined {
-		const normalizedAttemptId = assertAttemptUsageId(attemptId);
-		const boundaryIndex = attemptUsageBoundaryIndex(this.sessionManager, normalizedAttemptId);
-		if (boundaryIndex < 0) {
+		const window = attemptUsageWindow(this.sessionManager, assertAttemptUsageId(attemptId));
+		if (!window) {
 			if (this.usageAccountingVersion === 1) return undefined;
 			const legacyLast = this.getProviderMessages().at(-1);
 			return legacyLast ? clonePersistableWorkerMessage(legacyLast) : undefined;
 		}
-		const nextBoundaryIndex = attemptUsageBoundaryIndex(this.sessionManager, undefined, boundaryIndex + 1);
-		const lastAttemptEntry = nextBoundaryIndex >= 0 ? nextBoundaryIndex : this.sessionManager.getEntryCount();
 		let lastMessage: Message | undefined;
-		visitWorkerSessionEntries(this.sessionManager, boundaryIndex + 1, lastAttemptEntry, (entry) => {
+		visitWorkerSessionEntries(this.sessionManager, window.first, window.end, (entry) => {
 			if (entry.type !== "message") return;
 			if (
 				entry.message.role !== "user" &&
@@ -1199,11 +1206,7 @@ export class WorkerConversation {
 		if (!attemptId.trim() || attemptId.length > MAX_WORKER_CLAIM_TERMINAL_ATTEMPT_ID_CHARS) {
 			throw new TypeError("Worker changed-file progress attempt id is invalid or exceeds its durable bound.");
 		}
-		const candidate = collectBoundedWorkerClaimChangedFiles([filePath]);
-		if (candidate.overflowed || candidate.values.length !== 1) {
-			throw new TypeError("Worker changed-file progress path is invalid or exceeds its durable bound.");
-		}
-		const path = candidate.values[0]!;
+		const path = checkedMutationPath(filePath);
 		if (this.usageAccountingVersion === 1) this.beginAttemptUsage(attemptId);
 		const existing = this.getChangedFiles(attemptId);
 		if (existing.includes(path)) return;
@@ -1226,11 +1229,7 @@ export class WorkerConversation {
 	recordNativeWriteProgress(attemptId: string, writeId: string, path?: string): string | undefined {
 		attemptId = assertAttemptUsageId(attemptId);
 		if (writeId.length !== 36) throw new TypeError("Worker native write identity is invalid.");
-		const candidate = path === undefined ? undefined : collectBoundedWorkerClaimChangedFiles([path]);
-		if (candidate && (candidate.overflowed || candidate.values.length !== 1)) {
-			throw new TypeError("Worker changed-file progress path is invalid or exceeds its durable bound.");
-		}
-		const recordedPath = candidate?.values[0];
+		const recordedPath = path === undefined ? undefined : checkedMutationPath(path);
 		if (this.usageAccountingVersion === 1) this.beginAttemptUsage(attemptId);
 		this.appendSessionEntry((sessionManager) =>
 			sessionManager.appendCustomEntry(WORKER_CHANGED_FILE_CUSTOM_TYPE, {
@@ -1248,39 +1247,37 @@ export class WorkerConversation {
 
 	/** Rehydrate host mutation evidence across owner-session disposal and worker resume. */
 	getMutationProgress(attemptId: string): { changedFiles: string[]; uncertain: boolean; matched: boolean } {
-		let firstEntry = 0;
-		let lastEntry = this.sessionManager.getEntryCount();
-		let matched = false;
-		if (this.usageAccountingVersion === 1) {
-			const boundaryIndex = attemptUsageBoundaryIndex(this.sessionManager, assertAttemptUsageId(attemptId));
-			if (boundaryIndex < 0) return { changedFiles: [], uncertain: false, matched };
-			matched = true;
-			firstEntry = boundaryIndex + 1;
-			const nextBoundaryIndex = attemptUsageBoundaryIndex(this.sessionManager, undefined, firstEntry);
-			if (nextBoundaryIndex >= 0) lastEntry = nextBoundaryIndex;
-		}
+		const versioned = this.usesAttemptUsageBoundaries();
+		const window = versioned ? attemptUsageWindow(this.sessionManager, assertAttemptUsageId(attemptId)) : undefined;
+		if (versioned && !window) return { changedFiles: [], uncertain: false, matched: false };
+		let matched = !!window;
 		const paths: string[] = [];
 		const unfinished = new Set<string>();
 		let uncertain = false;
-		visitWorkerSessionEntries(this.sessionManager, firstEntry, lastEntry, (entry) => {
-			if (entry.type !== "custom" || entry.customType !== WORKER_CHANGED_FILE_CUSTOM_TYPE) return;
-			const data = entry.data;
-			if (!data || typeof data !== "object" || Array.isArray(data)) return;
-			const attemptDescriptor = Object.getOwnPropertyDescriptor(data, "attemptId");
-			if (!attemptDescriptor || !("value" in attemptDescriptor) || attemptDescriptor.value !== attemptId) return;
-			matched = true;
-			if (Object.getOwnPropertyDescriptor(data, "uncertain")?.value === true) uncertain = true;
-			const writeId: unknown = Object.getOwnPropertyDescriptor(data, "writeId")?.value;
-			const path: unknown = Object.getOwnPropertyDescriptor(data, "path")?.value;
-			if (typeof writeId === "string" && writeId.length === 36) {
-				if (typeof path === "string") {
-					if (!unfinished.delete(writeId)) return;
-				} else {
-					unfinished.add(writeId);
+		visitWorkerSessionEntries(
+			this.sessionManager,
+			window?.first ?? 0,
+			window?.end ?? this.sessionManager.getEntryCount(),
+			(entry) => {
+				if (entry.type !== "custom" || entry.customType !== WORKER_CHANGED_FILE_CUSTOM_TYPE) return;
+				const data = entry.data;
+				if (!isRecordObject(data)) return;
+				const attemptDescriptor = Object.getOwnPropertyDescriptor(data, "attemptId");
+				if (!attemptDescriptor || !("value" in attemptDescriptor) || attemptDescriptor.value !== attemptId) return;
+				matched = true;
+				if (Object.getOwnPropertyDescriptor(data, "uncertain")?.value === true) uncertain = true;
+				const writeId: unknown = Object.getOwnPropertyDescriptor(data, "writeId")?.value;
+				const path: unknown = Object.getOwnPropertyDescriptor(data, "path")?.value;
+				if (typeof writeId === "string" && writeId.length === 36) {
+					if (typeof path === "string") {
+						if (!unfinished.delete(writeId)) return;
+					} else {
+						unfinished.add(writeId);
+					}
 				}
-			}
-			if (typeof path === "string") paths.push(path);
-		});
+				if (typeof path === "string") paths.push(path);
+			},
+		);
 		const changedFiles = collectBoundedWorkerClaimChangedFiles(paths);
 		return {
 			changedFiles: changedFiles.values,
@@ -1297,7 +1294,7 @@ export class WorkerConversation {
 	beginAttemptUsage(attemptId: string, parentSessionId?: string): void {
 		const normalizedAttemptId = assertAttemptUsageId(attemptId);
 		this.enableAttemptUsageBoundaries();
-		if (attemptUsageBoundaryIndex(this.sessionManager, normalizedAttemptId) >= 0) return;
+		if (attemptUsageWindow(this.sessionManager, normalizedAttemptId)) return;
 		this.appendSessionEntry((sessionManager) =>
 			sessionManager.appendCustomEntry(WORKER_ATTEMPT_USAGE_BOUNDARY_CUSTOM_TYPE, {
 				attemptId: normalizedAttemptId,
@@ -1327,12 +1324,10 @@ export class WorkerConversation {
 		const normalizedAttemptId = assertAttemptUsageId(attemptId);
 		if (!prompt.trim()) throw new TypeError("Worker attempt prompt is required.");
 		this.beginAttemptUsage(normalizedAttemptId);
-		const boundaryIndex = attemptUsageBoundaryIndex(this.sessionManager, normalizedAttemptId);
-		if (boundaryIndex < 0) throw new Error("Worker attempt prompt boundary was not persisted.");
-		const nextBoundaryIndex = attemptUsageBoundaryIndex(this.sessionManager, undefined, boundaryIndex + 1);
-		const endIndex = nextBoundaryIndex < 0 ? this.sessionManager.getEntryCount() : nextBoundaryIndex;
+		const window = attemptUsageWindow(this.sessionManager, normalizedAttemptId);
+		if (!window) throw new Error("Worker attempt prompt boundary was not persisted.");
 		let hasTaskContext: boolean | undefined;
-		visitWorkerSessionEntries(this.sessionManager, boundaryIndex + 1, endIndex, (entry) => {
+		visitWorkerSessionEntries(this.sessionManager, window.first, window.end, (entry) => {
 			if (entry?.type !== "message" || entry.message.role !== "user") return;
 			hasTaskContext = reconcileWorkerTaskContext(hasTaskContext, entry.message, normalizedAttemptId, prompt, () =>
 				exactUserText(entry.message),
@@ -1351,17 +1346,12 @@ export class WorkerConversation {
 	 */
 	latestAttemptAssistantText(): { versioned: boolean; text?: string } {
 		if (!this.usesAttemptUsageBoundaries()) return { versioned: false };
-		const entryCount = this.sessionManager.getEntryCount();
-		let boundary = -1;
-		for (let next = attemptUsageBoundaryIndex(this.sessionManager, undefined, 0); next >= 0; ) {
-			boundary = next;
-			next = attemptUsageBoundaryIndex(this.sessionManager, undefined, next + 1);
-		}
-		if (boundary < 0) return { versioned: false };
+		const window = attemptUsageWindow(this.sessionManager);
+		if (!window) return { versioned: false };
 		let text: string | undefined;
-		visitWorkerSessionEntries(this.sessionManager, boundary + 1, entryCount, (entry) => {
-			const message = rawWorkerTranscriptMessage(entry);
-			if (!message || !isWireNativeWorkerTranscriptMessage(message) || message.role !== "assistant") return;
+		visitWorkerSessionEntries(this.sessionManager, window.first, window.end, (entry) => {
+			const message = wireTranscriptMessage(entry);
+			if (message?.role !== "assistant") return;
 			const said = message.content
 				.flatMap((block) => (block.type === "text" ? [block.text] : []))
 				.join("")
@@ -1428,19 +1418,12 @@ export class WorkerConversation {
 			costUsd: 0,
 			activeWallClockMs: 0,
 		};
-		let firstUsageEntry = 0;
-		let lastUsageEntry = this.sessionManager.getEntryCount();
-		if (attemptId !== undefined) {
-			const normalizedAttemptId = assertAttemptUsageId(attemptId);
-			const boundaryIndex = attemptUsageBoundaryIndex(this.sessionManager, normalizedAttemptId);
-			if (boundaryIndex >= 0) {
-				firstUsageEntry = boundaryIndex + 1;
-				const nextBoundaryIndex = attemptUsageBoundaryIndex(this.sessionManager, undefined, firstUsageEntry);
-				if (nextBoundaryIndex >= 0) lastUsageEntry = nextBoundaryIndex;
-			} else if (this.usageAccountingVersion === 1) firstUsageEntry = lastUsageEntry;
-		}
+		const window =
+			attemptId === undefined ? undefined : attemptUsageWindow(this.sessionManager, assertAttemptUsageId(attemptId));
+		const end = window?.end ?? this.sessionManager.getEntryCount();
+		const first = window?.first ?? (attemptId !== undefined && this.usesAttemptUsageBoundaries() ? end : 0);
 		const billed = createEmptyUsage();
-		visitWorkerSessionEntries(this.sessionManager, firstUsageEntry, lastUsageEntry, (entry) => {
+		visitWorkerSessionEntries(this.sessionManager, first, end, (entry) => {
 			if (entry.type === "message" && entry.message.role === "toolResult") usage.toolCalls += 1;
 			const reported = getSessionEntryUsage(entry);
 			if (reported) addUsage(billed, validateProviderUsage(reported, "worker transcript usage"));
@@ -1485,9 +1468,7 @@ export class WorkerConversation {
 				const delivered = scanWorkerControlTranscript(sessionManager, [expectation]).has(expectation.messageId);
 				if (delivered || !appendIfMissing) return { delivered, appended: false };
 				const control = workerControlOf(message);
-				this.appendSessionEntryLocked(sessionManager, (owner) =>
-					owner.appendMessage(carryWorkerControl(workerMessageForPersistence(message), control)),
-				);
+				this.appendSessionEntryLocked(sessionManager, workerMessageAppend(message, control));
 				return { delivered: true, appended: true };
 			},
 			true,
@@ -1516,7 +1497,7 @@ export class WorkerConversation {
 			typeof message.content !== "string" ||
 			control?.k !== "host_event" ||
 			!isDeepStrictEqual(control.hostEvent, binding) ||
-			createHash("sha256").update(message.content).digest("hex") !== binding.contentDigest ||
+			sha256Hex(message.content) !== binding.contentDigest ||
 			this.resumeContext.sessionId !== binding.execution.sessionId ||
 			this.resumeContext.sessionFile !== binding.execution.sessionFile ||
 			!this.roots
@@ -1538,15 +1519,9 @@ export class WorkerConversation {
 		return withSessionBundleAdmission(orchestrationHome, hostEvents.parentSessionId, () =>
 			this.withCanonicalSessionLock(
 				(sessionManager) => {
-					const boundary = attemptUsageBoundaryIndex(sessionManager, binding.execution.attemptId);
-					if (
-						boundary >= 0 &&
-						attemptUsageBoundaryIndex(sessionManager, binding.execution.attemptId, boundary + 1) >= 0
-					)
+					const window = attemptUsageWindow(sessionManager, binding.execution.attemptId);
+					if (window?.repeated)
 						throw new WorkerConversationOwnershipError("Host event attempt has repeated transcript boundaries.");
-					const nextBoundary =
-						boundary < 0 ? -1 : attemptUsageBoundaryIndex(sessionManager, undefined, boundary + 1);
-					const end = nextBoundary < 0 ? sessionManager.getEntryCount() : nextBoundary;
 					let receipt: HostEventTranscriptReceipt | undefined;
 					visitWorkerSessionEntries(
 						sessionManager,
@@ -1563,9 +1538,9 @@ export class WorkerConversation {
 							if (
 								receipt ||
 								persistedBytes !== undefined ||
-								boundary < 0 ||
-								index <= boundary ||
-								index >= end ||
+								!window ||
+								index < window.first ||
+								index >= window.end ||
 								!isDeepStrictEqual(stored.hostEvent, binding) ||
 								exactUserText(entry.message) !== message.content
 							)
@@ -1583,12 +1558,10 @@ export class WorkerConversation {
 						});
 					// The copy's attempt is not the transcript's open window: an execution fence, settled by
 					// the copy's lifecycle owners instead of failing the run that met it.
-					if (boundary < 0 || nextBoundary >= 0)
+					if (!window || window.end !== sessionManager.getEntryCount())
 						throw new HostEventError("stale_execution", "Host event attempt window is no longer open.");
 					return hostEvents.guardedDelivery(binding, "consume", (transaction) => {
-						const entryId = this.appendSessionEntryLocked(sessionManager, (owner) =>
-							owner.appendMessage(carryWorkerControl(workerMessageForPersistence(message), control)),
-						);
+						const entryId = this.appendSessionEntryLocked(sessionManager, workerMessageAppend(message, control));
 						transaction.consume(transcriptReceipt(entryId));
 						return { delivered: true, appended: true };
 					});
@@ -1697,9 +1670,7 @@ export class WorkerConversation {
 	appendMessage(message: WorkerTranscriptMessage, origin?: AgentMessageOrigin): string {
 		const control = workerControlOf(message);
 		if (control?.k === "host_event") throw new TypeError("Host events require guarded transcript consumption.");
-		return this.appendSessionEntry((sessionManager) =>
-			sessionManager.appendMessage(carryWorkerControl(workerMessageForPersistence(message), control), origin),
-		);
+		return this.appendSessionEntry(workerMessageAppend(message, control, origin));
 	}
 
 	/**
@@ -1781,14 +1752,7 @@ export class WorkerConversation {
 		const sessionFile = this.resumeContext.sessionFile!;
 		const sessionDir = this.resumeContext.sessionDir ?? dirname(sessionFile);
 		const sessionManager = SessionManager.openCanonical(sessionFile, this.roots!, sessionDir);
-		if (
-			sessionManager.getSessionId() !== this.resumeContext.sessionId ||
-			sessionManager.getCwd() !== resolve(this.resumeContext.cwd) ||
-			sessionManager.getEntryCount() !== expectedEntryCount
-		) {
-			throw new WorkerConversationOwnershipError(`Worker conversation ${failure} is invalid.`);
-		}
-		assertLinearWorkerSession(sessionManager);
+		assertWorkerSession(sessionManager, this.resumeContext, expectedEntryCount, `${failure} is invalid`);
 		return sessionManager;
 	}
 
@@ -1977,7 +1941,10 @@ export class WorkerConversation {
 			let divergenceDetail = "";
 			visitWorkerSessionEntries(sessionManager, state.entryIndex, sessionManager.getEntryCount(), (entry) => {
 				if (divergenceIndex !== undefined) return;
-				const persisted = rawWorkerTranscriptMessage(entry);
+				const persisted =
+					entry.type === "message" && entry.message.role === "custom"
+						? entry.message
+						: wireTranscriptMessage(entry);
 				if (!persisted) return;
 				const candidate = normalizedSuffix[persistedMessages];
 				if (!candidate) {
@@ -2151,11 +2118,7 @@ export class WorkerConversationStore {
 		);
 	}
 
-	getProjectContextBinding(
-		options: OpenWorkerConversationOptions,
-	):
-		| { specializationKey: string; reference: WorkerProjectContextReference; ownership: SpecialistContextOwnership }
-		| undefined {
+	getProjectContextBinding(options: OpenWorkerConversationOptions): WorkerProjectContextBinding | undefined {
 		const context = options.resumeContext;
 		if (!context.sessionFile) return undefined;
 		const sessionFile = assertWorkerConversationFile(
@@ -2171,7 +2134,7 @@ export class WorkerConversationStore {
 					context,
 					options.expectedLogicalAgentId,
 				);
-				this.openExisting(options, { recoverBirthContextPrefix: false });
+				const conversation = this.openExisting(options, { recoverBirthContextPrefix: false });
 				const enrollment = projectEnrollmentKey(SessionManager.openReadOnly(sessionFile, options));
 				if (enrollment !== metadata.projectContext?.specializationKey)
 					throw new Error("Worker project enrollment changed.");
@@ -2179,6 +2142,7 @@ export class WorkerConversationStore {
 				if (!metadata.parentSessionId) throw new Error("Worker project birth parent is missing.");
 				return {
 					specializationKey: metadata.projectContext.specializationKey,
+					birthContextForkReference: conversation.getBirthContextForkReference(),
 					reference: {
 						parentSessionId: metadata.parentSessionId,
 						logicalAgentId: metadata.logicalAgentId,
@@ -2189,27 +2153,6 @@ export class WorkerConversationStore {
 			},
 			EXISTING_WORKER_FILE_LOCK_OPTIONS,
 		);
-	}
-
-	inspectProjectContext(
-		agentDir: string,
-		orchestrationHome: OrchestrationHome,
-		reference: WorkerProjectContextReference,
-		specializationKey: string,
-	): SpecialistContextOwnership {
-		const binding = this.getProjectContextBinding({
-			agentDir,
-			orchestrationHome,
-			resumeContext: reference.resumeContext,
-			expectedLogicalAgentId: reference.logicalAgentId,
-		});
-		if (
-			!binding ||
-			binding.specializationKey !== specializationKey ||
-			binding.reference.parentSessionId !== reference.parentSessionId
-		)
-			throw new Error("Worker project specialization changed.");
-		return binding.ownership;
 	}
 
 	/** Settle only a never-dispatched setup: preserve enrolled context, discard only an unenrolled receipt. */
@@ -2255,8 +2198,7 @@ export class WorkerConversationStore {
 							},
 							{ parentSessionId: reference.parentSessionId, recoverBirthContextPrefix: false },
 						);
-						if (conversation.hasActiveTranscriptCommit())
-							throw new Error("Worker transcript commit is still active.");
+						conversation.assertNoTranscriptCommit();
 						if (
 							projectEnrollmentKey(SessionManager.openReadOnly(file, { agentDir, orchestrationHome })) !==
 							project?.specializationKey
@@ -2291,7 +2233,7 @@ export class WorkerConversationStore {
 		},
 	): WorkerConversation {
 		const context = options.resumeContext;
-		if (!context.sessionFile || !/^[a-f0-9]{64}$/.test(options.specializationKey))
+		if (!context.sessionFile || !SHA256_HEX.test(options.specializationKey))
 			throw new Error("Invalid project context claim.");
 		const sessionFile = assertWorkerConversationFile(
 			options.orchestrationHome,
@@ -2312,8 +2254,7 @@ export class WorkerConversationStore {
 					sessionFile,
 					() => {
 						const previous = this.openExisting(options, { recoverBirthContextPrefix: false });
-						if (previous.hasActiveTranscriptCommit())
-							throw new Error("Worker transcript commit is still active.");
+						previous.assertNoTranscriptCommit();
 						const file = workerConversationMetadataFile(sessionFile);
 						const metadata = assertExactConversationMetadata(
 							file,
@@ -2422,8 +2363,7 @@ export class WorkerConversationStore {
 						)
 							throw new Error("Worker handoff mailbox context is missing or changed.");
 						const conversation = this.openExisting(options, { recoverBirthContextPrefix: false });
-						if (conversation.hasActiveTranscriptCommit())
-							throw new Error("Worker transcript commit is still active.");
+						conversation.assertNoTranscriptCommit();
 						assertProjectConversationAccess(metadata, SessionManager.openReadOnly(sessionFile, options), claim);
 						options.assertSettled();
 						writeWorkerConversationMetadata(file, {
@@ -2448,7 +2388,7 @@ export class WorkerConversationStore {
 		withFileLockSync(
 			context.sessionFile,
 			() => {
-				if (conversation.hasActiveTranscriptCommit()) throw new Error("Worker transcript commit is still active.");
+				conversation.assertNoTranscriptCommit();
 				const file = workerConversationMetadataFile(context.sessionFile!);
 				const metadata = assertExactConversationMetadata(file, context);
 				if (!metadata.projectContext) throw new Error("Worker project enrollment is missing.");
@@ -2652,6 +2592,12 @@ export class WorkerConversationStore {
 				options.projectClaim,
 			);
 		}
+		const view = (core: CachedWorkerConversationCore) =>
+			new WorkerConversation(
+				core,
+				{ ...context, sessionDir, sessionFile, cwd: core.sessionManager.getCwd() },
+				options.projectClaim,
+			);
 		const cached = this.cachedCores.get(sessionFile);
 		if (cached) {
 			if (!sameAgentResumeIdentity(cached.resumeContext, context)) {
@@ -2692,36 +2638,20 @@ export class WorkerConversationStore {
 				if (cached.sessionManager.getEntryCount() > 0) {
 					throw new Error("Worker conversation cannot bind birth context after transcript use.");
 				}
-				metadata = {
-					...metadata,
-					parentSessionId,
-					birthContextForkReference: requestedReference,
-				};
 				try {
-					// Bind identity before the first prefix entry. A crash leaves an exact suffix for cold recovery.
-					writeWorkerConversationMetadata(metadataFile, metadata);
-					const boundMetadata = assertStableExactConversationMetadata(
-						metadataFile,
-						context,
-						metadataState.logicalAgentId,
-						parentSessionId,
-						requestedReference,
-					);
-					assertWorkerConversationUsageAccountingVersion(
-						previousMetadataState.usageAccountingVersion,
-						boundMetadata.metadata.usageAccountingVersion,
-					);
-					metadata = boundMetadata.metadata;
-					metadataRevision = boundMetadata.revision;
-					metadataContent = boundMetadata.content;
+					({
+						metadata,
+						revision: metadataRevision,
+						content: metadataContent,
+					} = bindWorkerBirthContext(metadataFile, context, metadata, parentSessionId, requestedReference));
 					verifyWorkerBirthContextPrefix(cached.sessionManager, snapshot, true);
 					const boundHead = scanWorkerSessionFile(sessionFile, context.sessionId, context.cwd);
-					if (cached.sessionManager.getEntryCount() !== boundHead.entryCount) {
-						throw new WorkerConversationOwnershipError(
-							"Worker conversation bound birth context entries are invalid.",
-						);
-					}
-					assertLinearWorkerSession(cached.sessionManager);
+					assertWorkerSession(
+						cached.sessionManager,
+						context,
+						boundHead.entryCount,
+						"bound birth context entries are invalid",
+					);
 					metadataState = cloneWorkerConversationMetadataState(metadata);
 					assertWorkerConversationMetadataContent(
 						metadataFile,
@@ -2790,12 +2720,12 @@ export class WorkerConversationStore {
 						sessionId: context.sessionId,
 					});
 					const recoveredHead = scanWorkerSessionFile(sessionFile, context.sessionId, context.cwd);
-					if (verificationManager.getEntryCount() !== recoveredHead.entryCount) {
-						throw new WorkerConversationOwnershipError(
-							"Worker conversation recovered birth context entries are invalid.",
-						);
-					}
-					assertLinearWorkerSession(verificationManager);
+					assertWorkerSession(
+						verificationManager,
+						context,
+						recoveredHead.entryCount,
+						"recovered birth context entries are invalid",
+					);
 					cached.sessionManager = verificationManager;
 					cached.head = recoveredHead;
 					cached.invalid = false;
@@ -2812,18 +2742,7 @@ export class WorkerConversationStore {
 				cached.metadataState = metadataState;
 				cached.metadataRevision = metadataRevision;
 			}
-			const conversation = new WorkerConversation(
-				cached.sessionManager,
-				{ ...context, sessionDir, sessionFile, cwd: cached.sessionManager.getCwd() },
-				bindWorkerConversationMetadata(
-					cached.metadataFile,
-					cached.agentDir,
-					cached.orchestrationHome,
-					metadataState,
-				),
-				cached,
-				options.projectClaim,
-			);
+			const conversation = view(cached);
 			try {
 				conversation.refreshCachedCoreLocked();
 			} catch (error) {
@@ -2844,16 +2763,7 @@ export class WorkerConversationStore {
 			openedHead,
 			"Worker conversation changed while its canonical session was opened.",
 		);
-		if (sessionManager.getSessionId() !== context.sessionId) {
-			throw new Error("Worker conversation session file does not contain the requested durable session id.");
-		}
-		if (sessionManager.getCwd() !== resolve(context.cwd)) {
-			throw new Error("Worker conversation resume context working directory disagrees with the persisted session.");
-		}
-		if (sessionManager.getEntryCount() !== openedHead.entryCount) {
-			throw new WorkerConversationOwnershipError("Worker conversation session entries are invalid.");
-		}
-		assertLinearWorkerSession(sessionManager);
+		assertWorkerSession(sessionManager, context, openedHead.entryCount);
 		let {
 			metadata,
 			revision: metadataRevision,
@@ -2864,63 +2774,31 @@ export class WorkerConversationStore {
 			options.expectedLogicalAgentId,
 			birthContext.parentSessionId,
 		);
-		const expectedReference = birthContext.birthContextForkReference;
-		const expectedParentSessionId = birthContext.parentSessionId ?? metadata.parentSessionId;
-		if (expectedReference && !expectedParentSessionId) {
-			throw new Error("Worker conversation birth context parent session is missing.");
+		const requested = birthContext.birthContextForkReference;
+		const stored = metadata.birthContextForkReference;
+		if (requested && stored && !isDeepStrictEqual(stored, requested)) {
+			throw new Error("Worker conversation birth context reference conflicts with the persisted transcript.");
 		}
-		const expectedSnapshot =
-			expectedReference && expectedParentSessionId
-				? openWorkerBirthContext(
-						options.orchestrationHome,
-						expectedParentSessionId,
-						metadata.logicalAgentId,
-						expectedReference,
-					)
-				: undefined;
-		if (expectedReference) {
-			if (metadata.birthContextForkReference) {
-				if (!isDeepStrictEqual(metadata.birthContextForkReference, expectedReference)) {
-					throw new Error("Worker conversation birth context reference conflicts with the persisted transcript.");
-				}
-			} else {
+		const reference = requested ?? stored;
+		if (reference) {
+			const parentSessionId = stored ? metadata.parentSessionId : birthContext.parentSessionId;
+			if (!parentSessionId) throw new Error("Worker conversation birth context parent session is missing.");
+			const snapshot = openWorkerBirthContext(
+				options.orchestrationHome,
+				parentSessionId,
+				metadata.logicalAgentId,
+				reference,
+			);
+			if (!stored) {
 				if (!birthContext.recoverBirthContextPrefix || sessionManager.getEntryCount() > 0) {
 					throw new Error("Worker conversation cannot bind birth context after transcript use.");
 				}
-				const parentSessionId = birthContext.parentSessionId;
-				if (!parentSessionId) throw new Error("Worker conversation birth context parent session is missing.");
-				const previousUsageAccountingVersion = metadata.usageAccountingVersion;
-				metadata = {
-					...metadata,
-					parentSessionId,
-					birthContextForkReference: expectedReference,
-				};
-				// Bind identity before the first prefix entry. A crash can only leave an exact suffix to recover.
-				writeWorkerConversationMetadata(metadataFile, metadata);
-				const boundMetadata = assertStableExactConversationMetadata(
-					metadataFile,
-					context,
-					metadata.logicalAgentId,
-					parentSessionId,
-					expectedReference,
-				);
-				assertWorkerConversationUsageAccountingVersion(
-					previousUsageAccountingVersion,
-					boundMetadata.metadata.usageAccountingVersion,
-				);
-				metadata = boundMetadata.metadata;
-				metadataRevision = boundMetadata.revision;
-				metadataContent = boundMetadata.content;
+				({
+					metadata,
+					revision: metadataRevision,
+					content: metadataContent,
+				} = bindWorkerBirthContext(metadataFile, context, metadata, parentSessionId, reference));
 			}
-		}
-		const reference = metadata.birthContextForkReference;
-		if (reference) {
-			const parentSessionId = metadata.parentSessionId;
-			if (!parentSessionId) throw new Error("Worker conversation birth context parent session is missing.");
-			const snapshot =
-				expectedSnapshot && isDeepStrictEqual(reference, expectedReference)
-					? expectedSnapshot
-					: openWorkerBirthContext(options.orchestrationHome, parentSessionId, metadata.logicalAgentId, reference);
 			verifyWorkerBirthContextPrefix(sessionManager, snapshot, birthContext.recoverBirthContextPrefix);
 		}
 
@@ -2934,9 +2812,7 @@ export class WorkerConversationStore {
 			currentHead = openedHead;
 		} else {
 			currentHead = scanWorkerSessionFile(sessionFile, context.sessionId, context.cwd);
-		}
-		if (sessionManager.getEntryCount() !== currentHead.entryCount) {
-			throw new WorkerConversationOwnershipError("Worker conversation session entries are invalid.");
+			assertWorkerSession(sessionManager, context, currentHead.entryCount);
 		}
 		const metadataState = cloneWorkerConversationMetadataState(metadata);
 		assertWorkerConversationMetadataContent(
@@ -2958,18 +2834,7 @@ export class WorkerConversationStore {
 			agentDir: options.agentDir,
 			orchestrationHome: options.orchestrationHome,
 		};
-		const conversation = new WorkerConversation(
-			sessionManager,
-			{
-				...context,
-				sessionDir,
-				sessionFile,
-				cwd: sessionManager.getCwd(),
-			},
-			bindWorkerConversationMetadata(metadataFile, options.agentDir, options.orchestrationHome, metadataState),
-			core,
-			options.projectClaim,
-		);
+		const conversation = view(core);
 		this.cachedCores.set(sessionFile, core);
 		harnessLog.debug("workers", "a worker conversation was loaded into the cache", { sessionId: context.sessionId });
 		return conversation;

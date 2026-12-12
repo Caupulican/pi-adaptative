@@ -1,41 +1,21 @@
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
-import type { DeliverySideEffects } from "./delivery-bundle.ts";
+import { ObjectiveExecutionInterruptedError } from "./current-objective-execution.ts";
+import type { CommitReceipt, DeliverySideEffects, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
 import { unresolvedError } from "./delivery-intent.ts";
 import {
 	type ApprovedCandidateTree,
+	CandidateChangedBeforeDispatch,
 	candidateTreeDigest,
-	type DeliveryProofObservation,
-	type DeliveryProofQuery,
+	type DeliveryGitExecutor,
 	type DeployProofObservation,
-	type OwnedCommitRequest,
 	type PublishProofObservation,
-	proveCommitAndPush,
+	proveCommitReceipt,
 	proveDeployReceipt,
 	provePublishReceipt,
+	provePushReceipt,
 	proveTagReceipt,
-	type TagProofObservation,
 } from "./delivery-proof.ts";
-
-export interface DeliveryGitExecutor {
-	commit?(request?: OwnedCommitRequest): Promise<{ sha: string; tree?: string; parent?: string } | undefined>;
-	push?(
-		target?: { readonly remote: string; readonly ref: string },
-		signal?: AbortSignal,
-	): Promise<{ ref: string; remote?: string } | undefined>;
-	tag?(
-		name?: string,
-		signal?: AbortSignal,
-		targetSha?: string,
-	): Promise<{ tag: string; targetSha?: string } | undefined>;
-	pushTag?(
-		request: { readonly remote: string; readonly name: string; readonly expectedSha: string },
-		signal?: AbortSignal,
-	): Promise<{ remote: string; tag: string; observedSha: string } | undefined>;
-	proveDelivery?(query: DeliveryProofQuery, signal?: AbortSignal): Promise<DeliveryProofObservation>;
-	proveTag?(tag: string, signal?: AbortSignal): Promise<TagProofObservation>;
-	inspectCandidate?(): Promise<ApprovedCandidateTree>;
-	certifyOwnedCandidate?(paths: readonly string[], signal?: AbortSignal): Promise<ApprovedCandidateTree>;
-}
 
 export interface PreparedPackageArtifact {
 	readonly id: string;
@@ -67,16 +47,91 @@ export interface DeliveryExecutionInput {
 	readonly attributedPaths: readonly string[];
 	/** Semantic candidate HEAD. Push-only compares the live HEAD to this revision. */
 	readonly candidateRevision?: string;
-	readonly approvedTreeOid?: string;
-	readonly approvedParent?: string;
+	readonly approvedCandidate?: ApprovedCandidateTree;
 	/** False when the frozen candidate still has worktree edits and no commit will absorb them. */
 	readonly worktreeClean?: boolean;
 	readonly expectedDeployRevision?: string;
 	readonly expectedArtifactDigest?: string;
 }
 
-function messageOf(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
+function deliveryFailureMessage(error: unknown, prior?: DeliverySideEffects): string {
+	// The goal loop owns a superseded admission. Once work has landed, return the partial receipts.
+	if (error instanceof ObjectiveExecutionInterruptedError && prior && Object.keys(prior).length === 0) throw error;
+	return causeHeadline(error);
+}
+
+function gitFailure(error: unknown, prior: DeliverySideEffects): SideEffectReceipt<never> {
+	return {
+		state: "failed",
+		error: deliveryFailureMessage(error, prior),
+		...(error instanceof CandidateChangedBeforeDispatch ? { candidateChangedBeforeDispatch: true } : {}),
+	};
+}
+
+function assertDeliveryCurrent(input: DeliveryExecutionInput): void {
+	input.signal?.throwIfAborted();
+	input.beforeEffect?.();
+}
+
+async function commitCandidate(
+	input: DeliveryExecutionInput,
+	charter: ExecutionCharter,
+): Promise<SideEffectReceipt<CommitReceipt>> {
+	const { git, signal, attributedPaths: paths } = input;
+	if (!git?.commit) return { state: "failed", error: "Git commit unavailable" };
+	if (!git.proveDelivery) return { state: "failed", error: "delivery_proof_unavailable" };
+	try {
+		const approved = input.approvedCandidate;
+		if (!approved?.tree || !approved.parent) return { state: "failed", error: "candidate_tree_unavailable" };
+		if (approved.digest !== candidateTreeDigest(approved.tree))
+			return { state: "failed", error: "candidate_digest_mismatch" };
+		if (input.candidateRevision && input.candidateRevision !== approved.parent)
+			return gitFailure(new CandidateChangedBeforeDispatch("candidate_revision_mismatch"), {});
+		const intent = charter.delivery.git.commit;
+		assertDeliveryCurrent(input);
+		const result = await git.commit({
+			paths,
+			approvedParent: approved.parent,
+			approvedTreeOid: approved.tree,
+			message: intent ? intent.message : undefined,
+			beforeWrite: input.beforeEffect,
+			signal,
+		});
+		if (!result?.sha) return { state: "failed", error: "Missing sha" };
+		const observation = await git.proveDelivery({ candidateUntrackedPaths: input.candidateUntrackedPaths }, signal);
+		return proveCommitReceipt(approved, result.sha, observation);
+	} catch (error) {
+		return gitFailure(error, {});
+	}
+}
+
+async function pushCandidate(
+	input: DeliveryExecutionInput,
+	charter: ExecutionCharter,
+	sha: string,
+	prior: DeliverySideEffects,
+): Promise<SideEffectReceipt<PushReceipt>> {
+	const { git, signal } = input;
+	const frozen = charter.delivery.git.push;
+	if (!frozen)
+		return { state: "failed", error: unresolvedError(charter.delivery, "push") ?? "push_upstream_unavailable" };
+	if (!git?.push) return { state: "failed", error: "Git push unavailable" };
+	if (!git.proveDelivery) return { state: "failed", error: "delivery_proof_unavailable" };
+	const target = { remote: frozen.remote, ref: frozen.ref, expectedSha: sha };
+	try {
+		assertDeliveryCurrent(input);
+		const pushed = await git.push(target, signal, input.beforeEffect);
+		if (!pushed?.ref) return { state: "failed", error: "Missing ref" };
+		if (pushed.ref !== frozen.ref || (pushed.remote !== undefined && pushed.remote !== frozen.remote))
+			return { state: "failed", error: "push_upstream_drift" };
+		const observation = await git.proveDelivery(
+			{ candidateUntrackedPaths: input.candidateUntrackedPaths, push: target },
+			signal,
+		);
+		return provePushReceipt(target, observation);
+	} catch (error) {
+		return gitFailure(error, prior);
+	}
 }
 
 /**
@@ -97,153 +152,127 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 		github_release?: DeliverySideEffects["github_release"];
 	} = {};
 
-	let approved: ApprovedCandidateTree | undefined;
-	let reportedCommitSha: string | undefined;
-	let commitError: string | undefined;
-	let reportedPushRef: string | undefined;
-	let reportedPushRemote: string | undefined;
-	let pushError: string | undefined;
-	let reportedTag: string | undefined;
-	let tagError: string | undefined;
+	// Every dependent effect consumes a proven receipt. Missing downstream entries mean no attempt.
+	let targetSha = input.candidateRevision;
+	if (charter.git.commit) {
+		sideEffects.commit = gitBlocked
+			? { state: "failed", error: "delivery_unsafe_unowned_changes" }
+			: await commitCandidate(input, charter);
+		if (sideEffects.commit.state !== "proven") return sideEffects;
+		targetSha = sideEffects.commit.detail.sha;
+	}
+	const dirty = !charter.git.commit && input.worktreeClean === false;
+	if (charter.git.create_tag) {
+		const tag = intent.git.tag;
+		const blocked = unresolvedError(intent, "tag_push") ?? unresolvedError(intent, "tag");
+		if (blocked) return { ...sideEffects, tag: { state: "failed", error: blocked } };
+		if (!tag) return { ...sideEffects, tag: { state: "failed", error: "tag_name_required" } };
+		if (dirty || !targetSha)
+			return {
+				...sideEffects,
+				tag: {
+					state: "failed",
+					error: dirty ? "commit_required_for_dirty_candidate" : "tag_target_unspecified",
+					...(dirty ? { candidateChangedBeforeDispatch: true } : {}),
+				},
+			};
+		if (!input.git?.tag || !input.git.proveTag)
+			return { ...sideEffects, tag: { state: "failed", error: "tag_proof_unavailable" } };
+		try {
+			assertDeliveryCurrent(input);
+			const tagged = await input.git.tag(tag.name, input.signal, targetSha, input.beforeEffect);
+			if (tagged?.tag !== tag.name) throw new Error("tag_name_mismatch");
+			sideEffects.tag = proveTagReceipt({
+				reportedTag: tag.name,
+				expectedTargetSha: targetSha,
+				observation: await input.git.proveTag(tag.name, input.signal),
+			});
+			if (sideEffects.tag.state !== "proven") return sideEffects;
+			if (tag.push) {
+				if (!tag.remote || !input.git.pushTag) throw new Error("tag_push_unavailable");
+				assertDeliveryCurrent(input);
+				const pushed = await input.git.pushTag(
+					{ remote: tag.remote, name: tag.name, expectedSha: targetSha },
+					input.signal,
+					input.beforeEffect,
+				);
+				if (pushed?.tag !== tag.name || pushed.observedSha !== targetSha || pushed.remote !== tag.remote)
+					throw new Error("tag_push_sha_mismatch");
+			}
+		} catch (error) {
+			return { ...sideEffects, tag: gitFailure(error, sideEffects) };
+		}
+	}
+	if (charter.git.push) {
+		if (gitBlocked) return { ...sideEffects, push: { state: "failed", error: "delivery_unsafe_unowned_changes" } };
+		if (dirty || !targetSha)
+			return {
+				...sideEffects,
+				push: {
+					state: "failed",
+					error: dirty ? "commit_required_for_dirty_candidate" : "stale_candidate",
+					candidateChangedBeforeDispatch: true,
+				},
+			};
+		sideEffects.push = await pushCandidate(input, charter, targetSha, sideEffects);
+		if (sideEffects.push.state !== "proven") return sideEffects;
+	}
+
 	let reportedPublicationId: string | undefined;
 	let reportedIntegrity: string | undefined;
 	let publishError: string | undefined;
 	const reportedDeploys: { target: string; id?: string; error?: string }[] = [];
-	let tagTargetSha: string | undefined;
-
-	if (charter.git.commit) {
-		if (gitBlocked) commitError = "delivery_unsafe_unowned_changes";
-		else if (!input.git?.commit) commitError = "Git commit unavailable";
-		else {
-			try {
-				if (input.approvedParent && input.approvedTreeOid) {
-					approved = {
-						parent: input.approvedParent,
-						tree: input.approvedTreeOid,
-						digest: candidateTreeDigest(input.approvedTreeOid),
-					};
-				} else if (input.git.inspectCandidate) approved = await input.git.inspectCandidate();
-				else if (input.git.certifyOwnedCandidate) {
-					approved = await input.git.certifyOwnedCandidate(input.attributedPaths, input.signal);
-				} else commitError = "candidate_tree_unavailable";
-				if (commitError === undefined && approved) {
-					const request: OwnedCommitRequest | undefined = input.git.certifyOwnedCandidate
-						? {
-								paths: input.attributedPaths,
-								approvedParent: approved.parent,
-								approvedTreeOid: approved.tree,
-								message: intent.git.commit ? intent.git.commit.message : undefined,
-								signal: input.signal,
-							}
-						: undefined;
-					input.beforeEffect?.();
-					const commitRes = await input.git.commit(request);
-					if (commitRes && typeof commitRes === "object" && "sha" in commitRes && commitRes.sha) {
-						reportedCommitSha = String(commitRes.sha);
-					} else commitError = "Missing sha";
-				}
-			} catch (error) {
-				commitError = messageOf(error);
-			}
-		}
-	}
-
-	if (charter.git.create_tag) {
-		const blocked = unresolvedError(intent, "tag_push") ?? unresolvedError(intent, "tag");
-		if (blocked) tagError = blocked;
-		else if (!intent.git.tag) tagError = "tag_name_required";
-		else if (!input.git?.tag) tagError = "Git tag unavailable";
-		else if (charter.git.commit && (commitError !== undefined || !reportedCommitSha)) {
-			tagError = commitError ?? "commit_required_for_dirty_candidate";
-		} else if (!charter.git.commit && input.worktreeClean === false) {
-			tagError = "commit_required_for_dirty_candidate";
-		} else if (!charter.git.commit && !input.candidateRevision) {
-			tagError = "tag_target_unspecified";
-		} else {
-			tagTargetSha = charter.git.commit ? reportedCommitSha : input.candidateRevision;
-			if (!tagTargetSha) tagError = "tag_target_unspecified";
-			else {
-				try {
-					input.beforeEffect?.();
-					const tagRes = await input.git.tag(intent.git.tag.name, input.signal, tagTargetSha);
-					if (tagRes && typeof tagRes === "object" && "tag" in tagRes && tagRes.tag)
-						reportedTag = String(tagRes.tag);
-					else tagError = "Missing tag";
-					if (tagError === undefined && intent.git.tag.push) {
-						if (!intent.git.tag.remote) tagError = "tag_push_upstream_unavailable";
-						else if (!input.git.pushTag) tagError = "tag_push_unavailable";
-						else {
-							input.beforeEffect?.();
-							const pushed = await input.git.pushTag(
-								{ remote: intent.git.tag.remote, name: intent.git.tag.name, expectedSha: tagTargetSha },
-								input.signal,
-							);
-							if (!pushed || pushed.observedSha !== tagTargetSha || pushed.remote !== intent.git.tag.remote) {
-								tagError = "tag_push_sha_mismatch";
-							}
-						}
-					}
-				} catch (error) {
-					tagError = messageOf(error);
-				}
-			}
-		}
-	}
-
-	if (charter.git.push) {
-		const frozen = intent.git.push;
-		if (gitBlocked) pushError = "delivery_unsafe_unowned_changes";
-		else if (!frozen) pushError = unresolvedError(intent, "push") ?? "push_upstream_unavailable";
-		else if (!input.git?.push) pushError = "Git push unavailable";
-		else {
-			try {
-				input.beforeEffect?.();
-				const pushRes = await input.git.push(frozen, input.signal);
-				if (pushRes && typeof pushRes === "object" && "ref" in pushRes && pushRes.ref) {
-					reportedPushRef = String(pushRes.ref);
-					reportedPushRemote = "remote" in pushRes && pushRes.remote ? String(pushRes.remote) : frozen.remote;
-					if (reportedPushRemote !== frozen.remote || reportedPushRef !== frozen.ref) {
-						pushError = "push_upstream_drift";
-					}
-				} else pushError = "Missing ref";
-			} catch (error) {
-				pushError = messageOf(error);
-			}
-		}
-	}
-
 	if (charter.release.package_publish) {
 		const blocked = unresolvedError(intent, "package_publish");
 		if (blocked) publishError = blocked;
 		else if (!input.release?.publish) publishError = "Package publish unavailable";
+		else if (!input.release.provePublish) publishError = "publish_proof_unavailable";
 		else {
 			try {
-				input.beforeEffect?.();
+				assertDeliveryCurrent(input);
 				const pubRes = await input.release.publish();
 				if (pubRes && typeof pubRes === "object" && "id" in pubRes && pubRes.id) {
 					reportedPublicationId = String(pubRes.id);
 					if ("integrity" in pubRes && typeof pubRes.integrity === "string") reportedIntegrity = pubRes.integrity;
 				} else publishError = "Missing id";
 			} catch (error) {
-				publishError = messageOf(error);
+				publishError = deliveryFailureMessage(error, sideEffects);
 			}
 		}
+		let publishObservation: PublishProofObservation | undefined;
+		if (reportedPublicationId && publishError === undefined && input.release?.provePublish) {
+			try {
+				publishObservation = await input.release.provePublish(reportedPublicationId);
+			} catch (error) {
+				publishError = deliveryFailureMessage(error);
+			}
+		}
+		sideEffects.publish = provePublishReceipt({
+			reportedId: reportedPublicationId,
+			error: publishError,
+			expectedIntegrity: input.expectedArtifactDigest ?? reportedIntegrity,
+			observation: publishObservation,
+		});
+		if (sideEffects.publish.state !== "proven") return sideEffects;
 	}
 
 	if (charter.release.deploy_targets.length > 0) {
-		if (!input.release?.deploy) {
+		if (!input.release?.deploy || !input.release.proveDeploy) {
 			for (const target of charter.release.deploy_targets)
 				reportedDeploys.push({ target, error: "deploy_adapter_unavailable" });
 		} else {
 			for (const target of charter.release.deploy_targets) {
 				try {
-					input.beforeEffect?.();
+					assertDeliveryCurrent(input);
 					const depRes = await input.release.deploy(target);
 					if (depRes && typeof depRes === "object" && "id" in depRes && depRes.id) {
 						reportedDeploys.push({ target, id: String(depRes.id) });
 					} else reportedDeploys.push({ target, error: "Missing id" });
 				} catch (error) {
-					reportedDeploys.push({ target, error: messageOf(error) });
+					reportedDeploys.push({
+						target,
+						error: deliveryFailureMessage(error, reportedDeploys.length ? undefined : sideEffects),
+					});
 				}
 			}
 		}
@@ -257,85 +286,6 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 		};
 	}
 
-	const commitRequired = charter.git.commit;
-	const pushRequired = charter.git.push;
-	const needsDeliveryProof =
-		(commitRequired && commitError === undefined && reportedCommitSha !== undefined) ||
-		(pushRequired && pushError === undefined && reportedPushRef !== undefined);
-	let observation: DeliveryProofObservation | undefined;
-	if (needsDeliveryProof && input.git?.proveDelivery) {
-		try {
-			observation = await input.git.proveDelivery(
-				{
-					candidateDigest: approved ? candidateTreeDigest(approved.tree) : "",
-					candidateRevision: approved?.parent ?? "",
-					candidateUntrackedPaths: input.candidateUntrackedPaths,
-					approvedTreeOid: approved?.tree,
-					approvedParent: approved?.parent,
-					remote: intent.git.push ? intent.git.push.remote : reportedPushRemote,
-					ref: intent.git.push ? intent.git.push.ref : reportedPushRef,
-				},
-				input.signal,
-			);
-		} catch (error) {
-			const message = messageOf(error);
-			if (commitRequired && commitError === undefined) commitError = message;
-			if (pushRequired && pushError === undefined) pushError = message;
-		}
-	}
-	const provenReceipts = proveCommitAndPush({
-		commitRequired,
-		pushRequired,
-		reportedCommitSha,
-		commitError,
-		reportedPushRef,
-		reportedPushRemote,
-		pushError,
-		candidateDigest: approved ? candidateTreeDigest(approved.tree) : undefined,
-		candidateRevision: commitRequired ? approved?.parent : input.candidateRevision,
-		approvedTreeOid: approved?.tree,
-		approvedParent: approved?.parent,
-		observation,
-	});
-	if (provenReceipts.commit) sideEffects.commit = provenReceipts.commit;
-	if (provenReceipts.push) sideEffects.push = provenReceipts.push;
-
-	if (charter.git.create_tag) {
-		let tagObservation: TagProofObservation | undefined;
-		if (reportedTag && tagError === undefined && input.git?.proveTag) {
-			try {
-				tagObservation = await input.git.proveTag(reportedTag, input.signal);
-			} catch (error) {
-				tagError = messageOf(error);
-			}
-		}
-		const provenCommitSha = sideEffects.commit?.state === "proven" ? sideEffects.commit.detail.sha : undefined;
-		const expectedTargetSha = charter.git.commit ? provenCommitSha : input.candidateRevision;
-		sideEffects.tag = proveTagReceipt({
-			reportedTag,
-			tagError,
-			expectedTargetSha,
-			observation: tagObservation,
-		});
-	}
-
-	if (charter.release.package_publish) {
-		let publishObservation: PublishProofObservation | undefined;
-		if (reportedPublicationId && publishError === undefined && input.release?.provePublish) {
-			try {
-				publishObservation = await input.release.provePublish(reportedPublicationId);
-			} catch (error) {
-				publishError = messageOf(error);
-			}
-		}
-		sideEffects.publish = provePublishReceipt({
-			reportedId: reportedPublicationId,
-			error: publishError,
-			expectedIntegrity: reportedIntegrity,
-			observation: publishObservation,
-		});
-	}
-
 	if (reportedDeploys.length > 0) {
 		const deployReceipts: NonNullable<DeliverySideEffects["deploy"]>[number][] = [];
 		for (const deployment of reportedDeploys) {
@@ -345,7 +295,7 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				try {
 					deployObservation = await input.release.proveDeploy(deployment.target);
 				} catch (caught) {
-					error = messageOf(caught);
+					error = deliveryFailureMessage(caught);
 				}
 			}
 			deployReceipts.push(
@@ -353,7 +303,7 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 					target: deployment.target,
 					reportedId: deployment.id,
 					error,
-					expectedRevision: input.expectedDeployRevision ?? input.candidateRevision,
+					expectedRevision: input.expectedDeployRevision ?? targetSha,
 					expectedArtifactDigest: input.expectedArtifactDigest,
 					observation: deployObservation,
 				}),
@@ -376,35 +326,8 @@ export function deliveryReceiptFailed(sideEffects: DeliverySideEffects): boolean
 	);
 }
 
-const CANDIDATE_IDENTITY_LOSS = new Set([
-	"candidate_tree_mismatch",
-	"stale_candidate",
-	"candidate_revision_mismatch",
-	"candidate_digest_mismatch",
-	"commit_parent_mismatch",
-	"commit_required_for_dirty_candidate",
-	"candidate_residue_remains",
-	"commit_sha_not_head",
-]);
-
-function failedReceiptError(
-	receipt: { readonly state: string; readonly error?: string } | undefined,
-): string | undefined {
-	if (receipt?.state !== "failed") return undefined;
-	return receipt.error;
-}
-
-/** True when every failed receipt says the frozen candidate is not the live tree. */
+/** Re-evaluation is safe only when the first effect was refused before dispatch. */
 export function deliveryCandidateIdentityLost(sideEffects: DeliverySideEffects): boolean {
-	const errors: string[] = [];
-	const collect = (error: string | undefined): void => {
-		if (error !== undefined) errors.push(error);
-	};
-	collect(failedReceiptError(sideEffects.commit));
-	collect(failedReceiptError(sideEffects.tag));
-	collect(failedReceiptError(sideEffects.push));
-	collect(failedReceiptError(sideEffects.publish));
-	collect(failedReceiptError(sideEffects.github_release));
-	for (const receipt of sideEffects.deploy ?? []) collect(failedReceiptError(receipt));
-	return errors.length > 0 && errors.every((error) => CANDIDATE_IDENTITY_LOSS.has(error));
+	const first = sideEffects.commit ?? sideEffects.tag ?? sideEffects.push;
+	return first?.state === "failed" && first.candidateChangedBeforeDispatch === true;
 }

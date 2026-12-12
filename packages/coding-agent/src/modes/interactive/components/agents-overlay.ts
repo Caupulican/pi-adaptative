@@ -1,6 +1,6 @@
 import { type Component, truncateToWidth } from "@caupulican/pi-tui";
 import type { EdgeGrantView } from "../../../core/autonomy/edge-policy.ts";
-import type { LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
 import type { GoalState } from "../../../core/goals/goal-state.ts";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
@@ -138,23 +138,13 @@ function backgroundToolRow(item: ActivityLaneItem): OrchestrationPanelRow {
 	};
 }
 
-const ACTIVE_WORKER_STATUSES = new Set<LaneRecord["status"]>(["queued", "running"]);
-
-/**
- * Is this specialist lane currently working? Owned here beside the specialist projection, so the
- * inspector and the workbench answer "active" from one definition instead of two status sets that
- * can drift apart.
- */
-export function isActiveWorkerLane(record: LaneRecord): boolean {
-	return ACTIVE_WORKER_STATUSES.has(record.status);
-}
 const ACTIVE_BACKGROUND_TOOL_STATUSES = new Set<ActivityLaneItem["status"]>(["active", "waiting"]);
 
 /** Keep active admissions and retained sessions, not terminal native lanes that never acquired a binding. */
 export function isRetainedWorkerLane(record: LaneRecord): boolean {
 	if (record.agentStatus === "retired") return false;
 	if (record.type === "managed-worker") return true;
-	return record.type === "worker" && (isActiveWorkerLane(record) || record.agentStatus !== undefined);
+	return record.type === "worker" && (isActiveLaneStatus(record.status) || record.agentStatus !== undefined);
 }
 
 /** One retained specialist and the single lane it is working on right now, if any. */
@@ -185,7 +175,7 @@ export function projectSpecialistLanes(records: readonly LaneRecord[]): Speciali
 		else grouped.set(owner, [record]);
 	}
 	return [...grouped.values()].map((owned) => {
-		const active = owned.find(isActiveWorkerLane);
+		const active = owned.find((record) => isActiveLaneStatus(record.status));
 		const current = active ?? (owned[0]?.agentId === undefined ? owned[0] : undefined);
 		return {
 			...(owned[0]?.agentId !== undefined ? { agentId: owned[0].agentId } : {}),
@@ -208,9 +198,9 @@ function projectWorkActivity(snapshot: AgentsOverlaySnapshot, nowMs: number): Wo
 	const specialists = projectSpecialistLanes(snapshot.laneRecords);
 	const currentLanes = specialists.flatMap((specialist) => (specialist.current ? [specialist.current] : []));
 	const idleSpecialists = specialists.length - currentLanes.length;
-	const activeWorkers = currentLanes.filter(isActiveWorkerLane);
+	const activeWorkers = currentLanes.filter((record) => isActiveLaneStatus(record.status));
 	const finishedWorkers = currentLanes
-		.filter((record) => !isActiveWorkerLane(record))
+		.filter((record) => !isActiveLaneStatus(record.status))
 		.sort((a, b) => (b.completedAt ?? "").localeCompare(a.completedAt ?? ""))
 		.slice(0, MAX_FINISHED_WORKERS);
 	const backgroundTools = snapshot.items.filter(
@@ -288,7 +278,7 @@ export function buildWorkPanelModel(snapshot: AgentsOverlaySnapshot, nowMs: numb
 		goal ? text.requirements(satisfied, goal.requirements.length) : undefined,
 		shownPlans.length > 0 ? text.plans(shownPlans.length) : undefined,
 		task ? text.taskStepCount(task.steps.length + task.archive.completed + task.archive.cancelled) : undefined,
-		text.peerFindingCount(peerFindings.length),
+		interfaceText().graph.peerFindings(peerFindings.length),
 		...activity.summary,
 	].filter((value): value is string => value !== undefined);
 	return {

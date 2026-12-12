@@ -1,4 +1,5 @@
 import type { FitnessReportLookup } from "../models/fitness-store.ts";
+import { formatModelRef } from "../models/model-identity.ts";
 import type { ModelFitnessReport } from "../research/model-fitness.ts";
 import type { ModelRouterFitnessStatuses, ModelRouterStatusSettings } from "./status.ts";
 
@@ -72,7 +73,7 @@ export function evaluateModelFitness(
 	model: { provider: string; id: string },
 	fitness: FitnessReportLookup,
 ): FitnessGateVerdict {
-	return evaluateSurfaceFitness(surface, fitness(`${model.provider}/${model.id}`));
+	return evaluateSurfaceFitness(surface, fitness(formatModelRef(model)));
 }
 
 export function formatFitnessFailure(verdict: Exclude<FitnessGateVerdict, { fit: true }>): string {

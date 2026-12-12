@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import { escapeRegExp } from "@caupulican/pi-ai";
+import { normalizeSlashes, pathContains, relativePathInside } from "../../kernel/utils/paths.ts";
 import { stripBom } from "../../utils/text.ts";
 import { isPathProbeMiss } from "../util/filesystem-errors.ts";
 
@@ -74,10 +75,6 @@ function codecForCharset(charset: string): string | undefined {
 	if (charset === "latin1") return "windows-1252";
 	if (charset === "utf-8" || charset === "utf-8-bom") return undefined;
 	return charset;
-}
-
-function toPosix(path: string): string {
-	return path.replace(/\\/g, "/");
 }
 
 /**
@@ -222,9 +219,9 @@ function sectionMatches(pattern: string, configDirectory: string, target: string
 	const ranges: NumericRange[] = [];
 	const anchored = pattern.includes("/");
 	const glob = anchored && pattern.startsWith("/") ? pattern.slice(1) : pattern;
-	const prefix = `${escapeRegExp(toPosix(configDirectory).replace(/\/+$/, ""))}/`;
+	const prefix = `${escapeRegExp(normalizeSlashes(configDirectory).replace(/\/+$/, ""))}/`;
 	const body = `${anchored ? "" : "(?:.*/)?"}${translateSequence(glob, 0, false, ranges).source}`;
-	const match = new RegExp(`^${prefix}${body}$`).exec(toPosix(target));
+	const match = new RegExp(`^${prefix}${body}$`).exec(normalizeSlashes(target));
 	if (!match) return false;
 	return ranges.every((range, index) => {
 		const value = Number(match[index + 1]);
@@ -304,8 +301,7 @@ export async function resolveDeclaredEncoding(
 	const stopAt = options?.stopAt === undefined ? undefined : resolvePath(options.stopAt);
 	let directory = dirname(target);
 	if (stopAt !== undefined) {
-		const scope = relative(stopAt, directory);
-		if (scope === ".." || scope.startsWith(`..${sep}`) || isAbsolute(scope)) return undefined;
+		if (!pathContains(stopAt, directory)) return undefined;
 	}
 	for (;;) {
 		options?.signal?.throwIfAborted();
@@ -340,10 +336,7 @@ export function describeFileEncodingSource(resolved: ResolvedFileEncoding, cwd: 
 	if (resolved.source === "argument") return "the encoding argument";
 	if (resolved.source === "settings") return "settings fileEncodings";
 	const declaredIn = resolved.declaredIn ?? "";
-	const relativePath = relative(cwd, declaredIn);
-	return relativePath === "" || relativePath.startsWith("..") || isAbsolute(relativePath)
-		? declaredIn
-		: relativePath.split(sep).join("/");
+	return relativePathInside(cwd, declaredIn) || declaredIn;
 }
 
 /**

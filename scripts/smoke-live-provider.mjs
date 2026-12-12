@@ -7,8 +7,7 @@
  * failure, and it is never a release blocker by itself.
  */
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { ownerAuthPath } from "./lib/live-auth.mjs";
 
 const PROVIDER_KEY_VARIABLES = [
 	"ANTHROPIC_API_KEY",
@@ -20,7 +19,7 @@ const PROVIDER_KEY_VARIABLES = [
 
 function credentialsPresent() {
 	if (PROVIDER_KEY_VARIABLES.some((name) => process.env[name])) return true;
-	return existsSync(join(homedir(), ".pi", "agent", "auth.json"));
+	return existsSync(ownerAuthPath());
 }
 
 if (process.env.CI) {

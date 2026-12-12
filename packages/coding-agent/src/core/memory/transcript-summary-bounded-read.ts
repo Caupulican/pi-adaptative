@@ -12,6 +12,15 @@ interface OrderedRead {
 	predecessor?: Promise<unknown>;
 }
 
+function registerPhysicalRead(context: MemoryReadContext, done: Promise<unknown>): void {
+	context.onPhysicalRead?.(
+		done.then(
+			() => undefined,
+			() => undefined,
+		),
+	);
+}
+
 /** One running plus one queued read; cancellation and independent consumer waits have one shared owner. */
 export class TranscriptBoundedRead<T> {
 	private readonly work: (ticket: number, context: MemoryReadContext) => Promise<Settled<T>>;
@@ -59,13 +68,7 @@ export class TranscriptBoundedRead<T> {
 		try {
 			// Register a joining parent's physical ownership before admitting its independent wait.
 			const previous = owned.done;
-			if (previous)
-				context.onPhysicalRead?.(
-					previous.then(
-						() => undefined,
-						() => undefined,
-					),
-				);
+			if (previous) registerPhysicalRead(context, previous);
 			return await this.reads.read(
 				String(owned.ticket),
 				async (signal, deadlineAt, onPhysicalRead) => {
@@ -91,13 +94,7 @@ export class TranscriptBoundedRead<T> {
 							if (this.followUp === owned) this.followUp = undefined;
 						})
 						.catch(() => {});
-					if (done !== previous)
-						context.onPhysicalRead?.(
-							done.then(
-								() => undefined,
-								() => undefined,
-							),
-						);
+					if (done !== previous) registerPhysicalRead(context, done);
 				},
 			);
 		} catch (error) {

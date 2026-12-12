@@ -119,7 +119,6 @@ export function takeHostLock(agentDir: string, name = LOCK_FILE, away = false): 
  * names the holder inside the process (see {@link HostLockRecord.holder}).
  */
 export function takeProcessLock(path: string, holder?: string): HostLockResult {
-	mkdirSync(dirname(path), { recursive: true });
 	return withFileLockSync(path, (): HostLockResult => {
 		const current = readRecord(path);
 		if (current) {

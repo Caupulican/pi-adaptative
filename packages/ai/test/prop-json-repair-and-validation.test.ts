@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
 import type { Tool, ToolCall } from "../src/types.ts";
 import { parseJsonWithRepair, parseStreamingJsonState, repairJson } from "../src/utils/json-parse.ts";
+import { replayToolRepairCorpus } from "../src/utils/tool-repair/replay.ts";
 import { selectUnionBranch, ToolArgumentValidationError, validateToolArguments } from "../src/utils/validation.ts";
 
 const NUM_RUNS = 120;
@@ -150,4 +151,49 @@ describe("JSON repair and tool-argument validation properties", () => {
 			{ numRuns: NUM_RUNS },
 		);
 	});
+});
+
+it("repairs a unique normalized enum including the empty string and refuses ambiguity", () => {
+	const call: ToolCall = { type: "toolCall", id: "case", name: "choose", arguments: { choice: "  " } };
+	const tool = {
+		name: "choose",
+		description: "choose",
+		parameters: Type.Object({ choice: Type.Union([Type.Literal(""), Type.Literal("ok")]) }),
+	};
+	expect(validateToolArguments(tool, call)).toEqual({ choice: "" });
+	const ambiguous = {
+		...tool,
+		parameters: Type.Object({ choice: Type.Union([Type.Literal("ok"), Type.Literal("OK")]) }),
+	};
+	expect(() => validateToolArguments(ambiguous, { ...call, arguments: { choice: " Ok " } })).toThrow(
+		ToolArgumentValidationError,
+	);
+});
+
+it("uses the same array depth for replay parameters and samples, including missing siblings", () => {
+	const [replay] = replayToolRepairCorpus([
+		{
+			kind: "tool_validation",
+			tool: "list",
+			shape: [
+				{ path: "items.0.count", expectedType: "number", receivedType: "string" },
+				{ path: "items.0.label", expectedType: "string", receivedType: "missing" },
+			],
+		},
+	]);
+	expect(replay.fixture.parameters).toMatchObject({
+		properties: {
+			items: {
+				type: "array",
+				items: {
+					type: "object",
+					required: ["count", "label"],
+					properties: { count: { type: "number" }, label: { type: "string" } },
+				},
+			},
+		},
+	});
+	expect(replay.fixture.arguments).toEqual({ items: [{ count: "not-a-number" }] });
+	expect(replay.classifiedModes).toContain("numberFromString");
+	expect(replay.outcome).toBe("would-bounce");
 });

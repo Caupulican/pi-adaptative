@@ -15,9 +15,7 @@ export class FleetSharedState<T> {
 	private readonly label: string;
 	private lastMtimeMs: number | undefined;
 	private checkedThisTick = false;
-	private pending: ((disk: T | undefined) => T) | undefined;
-	/** Commit callbacks of the pending merges: each runs once its merge reached the file, never when the write failed. */
-	private committed: (() => void)[] = [];
+	private pending?: { merge(disk: T | undefined): T; committed?(state: T): void };
 
 	constructor(path: string, label: string, parse: (value: unknown) => T | undefined) {
 		this.path = path;
@@ -44,39 +42,29 @@ export class FleetSharedState<T> {
 		return this.readUnlocked();
 	}
 
-	/**
-	 * Merges this process's state into the file once the current synchronous work ends: `merge` receives what the file
-	 * holds under its lock and returns what is written. Repeated calls in one microtask write once, composing their merges
-	 * in order. `committed` runs only after that write succeeded; a failed write leaves the caller's state pending for the
-	 * next one.
-	 */
-	schedule(merge: (disk: T | undefined) => T, committed?: () => void): void {
-		const previous = this.pending;
-		const first = previous === undefined;
-		this.pending = previous ? (disk) => merge(previous(disk)) : merge;
-		if (committed) this.committed.push(committed);
-		if (!first) return;
-		queueMicrotask(() => {
-			const write = this.pending;
-			const commits = this.committed;
-			this.pending = undefined;
-			this.committed = [];
-			if (write) this.writeNow(write, commits);
-		});
+	/** Each owner merges its complete pending state. Only the latest schedule in a tick needs to run. */
+	schedule(merge: (disk: T | undefined) => T, committed?: (state: T) => void): void {
+		if (!this.pending) queueMicrotask(() => this.flush());
+		this.pending = { merge, committed };
 	}
 
-	private writeNow(merge: (disk: T | undefined) => T, commits: readonly (() => void)[]): void {
+	private flush(): void {
+		const write = this.pending;
+		this.pending = undefined;
+		if (!write) return;
+		let state: T;
 		try {
-			withFileLockSync(this.path, () => {
-				const merged = merge(this.readUnlocked());
+			state = withFileLockSync(this.path, () => {
+				const merged = write.merge(this.readUnlocked());
 				writeFileAtomicSync(this.path, `${JSON.stringify(merged)}\n`, { mode: 0o600 });
 				this.lastMtimeMs = statSync(this.path).mtimeMs;
+				return merged;
 			});
 		} catch (error) {
 			this.warn(error);
 			return;
 		}
-		for (const commit of commits) commit();
+		write.committed?.(state);
 	}
 
 	private readUnlocked(): T | undefined {

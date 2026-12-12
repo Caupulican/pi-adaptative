@@ -21,14 +21,14 @@
  */
 
 import { estimateLineCount } from "../context/context-item.ts";
+import { isNonNegativeSafeInteger } from "../util/value-guards.ts";
 import type { ActiveBranchEntryStanding } from "./active-branch-probe.ts";
 import {
 	formatTranscriptNodeHandle,
 	formatTranscriptSourceHandle,
 	TRANSCRIPT_SUMMARY_RECIPE_VERSION,
-	utf8ByteLength,
 } from "./transcript-memory-contracts.ts";
-import { coveredSourceRefs, isNonNegativeInteger, type TranscriptSummaryNode } from "./transcript-summary-node.ts";
+import { coveredSourceRefs, type TranscriptSummaryNode } from "./transcript-summary-node.ts";
 
 export const TRANSCRIPT_FRONTIER_RECIPE_VERSION = TRANSCRIPT_SUMMARY_RECIPE_VERSION;
 /** Reduction target as a fraction of the allowance. */
@@ -212,13 +212,13 @@ function buildFrame(
 
 function frameBytes(frame: Frame): number {
 	return (
-		utf8ByteLength(frame.open) +
+		Buffer.byteLength(frame.open) +
 		1 +
-		(frame.pointer ? utf8ByteLength(frame.pointer) + 1 : 0) +
-		utf8ByteLength(frame.status) +
+		(frame.pointer ? Buffer.byteLength(frame.pointer) + 1 : 0) +
+		Buffer.byteLength(frame.status) +
 		1 +
-		(frame.gap ? utf8ByteLength(frame.gap) + 1 : 0) +
-		utf8ByteLength(frame.close)
+		(frame.gap ? Buffer.byteLength(frame.gap) + 1 : 0) +
+		Buffer.byteLength(frame.close)
 	);
 }
 
@@ -248,6 +248,15 @@ interface RenderableRecord {
 	nodeId?: string;
 	pointerNodeId?: string;
 	sourceHandles?: readonly string[];
+}
+
+function nodeRecord(node: TranscriptFrontierNode, nodeId = node.id): RenderableRecord {
+	const { fromIndex, toIndexExclusive } = node.spanRange;
+	return { text: renderRecord(node), fromIndex, toIndexExclusive, nodeId };
+}
+
+function renderedBytes(frame: Frame, records: readonly RenderableRecord[]): number {
+	return frameBytes(frame) + records.reduce((sum, record) => sum + Buffer.byteLength(record.text) + 1, 0);
 }
 
 function internalGapRecord(fromIndex: number, toIndexExclusive: number): RenderableRecord {
@@ -300,7 +309,7 @@ function renderRecords(
 			options.audience,
 		);
 		const included = complete.slice(first);
-		const bytes = frameBytes(built) + included.reduce((sum, record) => sum + utf8ByteLength(record.text) + 1, 0);
+		const bytes = renderedBytes(built, included);
 		const lines = frameLines(built) + included.reduce((sum, record) => sum + estimateLineCount(record.text), 0);
 		if (
 			bytes <= options.allowanceBytes &&
@@ -350,12 +359,7 @@ export function renderFrontier(
 	const records = selection.nodeIds.map((id): RenderableRecord => {
 		const node = nodes.get(id);
 		if (!node) throw new Error(`Frontier node ${id} is not among the accepted nodes.`);
-		return {
-			text: renderRecord(node),
-			fromIndex: node.spanRange.fromIndex,
-			toIndexExclusive: node.spanRange.toIndexExclusive,
-			nodeId: id,
-		};
+		return nodeRecord(node, id);
 	});
 	return renderRecords(
 		records,
@@ -383,13 +387,13 @@ function validateFrontierSelectionWithIndex(
 ): TranscriptFrontierValidation {
 	const fail = (reason: string): TranscriptFrontierValidation => ({ ok: false, reason });
 	if (selection.recipeVersion !== TRANSCRIPT_FRONTIER_RECIPE_VERSION) return fail("recipe version changed");
-	if (!isNonNegativeInteger(selection.revision) || selection.revision < 1) return fail("revision is invalid");
-	if (!isNonNegativeInteger(selection.allowanceBytes) || selection.allowanceBytes < 1)
+	if (!isNonNegativeSafeInteger(selection.revision) || selection.revision < 1) return fail("revision is invalid");
+	if (!isNonNegativeSafeInteger(selection.allowanceBytes) || selection.allowanceBytes < 1)
 		return fail("allowance is invalid");
 	if (
-		!isNonNegativeInteger(selection.omittedBeforeIndex) ||
-		!isNonNegativeInteger(selection.coveredThroughIndex) ||
-		!isNonNegativeInteger(selection.originIndex) ||
+		!isNonNegativeSafeInteger(selection.omittedBeforeIndex) ||
+		!isNonNegativeSafeInteger(selection.coveredThroughIndex) ||
+		!isNonNegativeSafeInteger(selection.originIndex) ||
 		selection.originIndex > selection.omittedBeforeIndex
 	) {
 		return fail("boundaries are invalid");
@@ -415,12 +419,7 @@ function validateFrontierSelectionWithIndex(
 			}
 		}
 		cursor = node.spanRange.toIndexExclusive;
-		records.push({
-			text: renderRecord(node),
-			fromIndex: node.spanRange.fromIndex,
-			toIndexExclusive: node.spanRange.toIndexExclusive,
-			nodeId: node.id,
-		});
+		records.push(nodeRecord(node));
 	}
 	if (cursor !== selection.coveredThroughIndex) return fail("covered-through cursor does not match the nodes");
 	const frame = buildFrame(
@@ -430,12 +429,7 @@ function validateFrontierSelectionWithIndex(
 		selection.coveredThroughIndex,
 		undefined,
 	);
-	const bytes =
-		frameBytes(frame) +
-		withInternalGaps(records, selection.omittedBeforeIndex).reduce(
-			(sum, record) => sum + utf8ByteLength(record.text) + 1,
-			0,
-		);
+	const bytes = renderedBytes(frame, withInternalGaps(records, selection.omittedBeforeIndex));
 	if (bytes > selection.allowanceBytes) return fail(`selection is ${bytes} bytes, over its allowance`);
 	return { ok: true, bytes };
 }
@@ -659,10 +653,10 @@ class FrontierBuilder {
 		return gapFor(this.coveredThroughIndex, this.tail);
 	}
 
-	bytes(): number {
+	bytes(revision = this.revision): number {
 		return (
 			frameBytes(
-				buildFrame(this.sessionId, this.revision, this.omittedBeforeIndex, this.coveredThroughIndex, this.gap()),
+				buildFrame(this.sessionId, revision, this.omittedBeforeIndex, this.coveredThroughIndex, this.gap()),
 			) + this.recordSum
 		);
 	}
@@ -670,7 +664,7 @@ class FrontierBuilder {
 	private sizeOf(node: TranscriptFrontierNode): number {
 		let size = this.recordBytes.get(node.id);
 		if (size === undefined) {
-			size = utf8ByteLength(renderRecord(node)) + 1;
+			size = Buffer.byteLength(renderRecord(node)) + 1;
 			this.recordBytes.set(node.id, size);
 		}
 		return size;
@@ -679,29 +673,39 @@ class FrontierBuilder {
 	private push(node: TranscriptFrontierNode): void {
 		if (node.spanRange.fromIndex > this.coveredThroughIndex) {
 			this.recordSum +=
-				utf8ByteLength(internalGapRecord(this.coveredThroughIndex, node.spanRange.fromIndex).text) + 1;
+				Buffer.byteLength(internalGapRecord(this.coveredThroughIndex, node.spanRange.fromIndex).text) + 1;
 		}
 		this.nodes.push(node);
 		this.recordSum += this.sizeOf(node);
 		this.coveredThroughIndex = node.spanRange.toIndexExclusive;
 	}
 
-	/** Append nodes at the covered-through cursor, reducing whenever the allowance is passed. */
-	extend(): void {
-		this.reduceIfOver();
-		for (;;) {
-			const start = this.index.nextStart(this.coveredThroughIndex);
-			const next = start === undefined ? undefined : this.index.startingAt(start);
-			if (!next || next.spanRange.toIndexExclusive <= this.coveredThroughIndex) break;
-			this.push(next);
-			this.reduceIfOver();
-		}
+	private nextNode(): TranscriptFrontierNode | undefined {
+		const start = this.index.nextStart(this.coveredThroughIndex);
+		const next = start === undefined ? undefined : this.index.startingAt(start);
+		return !next || next.spanRange.toIndexExclusive <= this.coveredThroughIndex ? undefined : next;
 	}
 
-	reduceIfOver(): void {
-		if (this.bytes() <= this.allowanceBytes) return;
+	/** Return the byte count when a restored selection stays unchanged. Only a change pays for the next revision. */
+	extend(restoredRevision?: number): number | undefined {
+		// The next record can replace a longer tail gap. Never charge the new revision against the old tail.
+		const unchangedBytes = this.reduceIfOver(restoredRevision);
+		let next = this.nextNode();
+		if (!next && restoredRevision !== undefined) return unchangedBytes;
+		while (next) {
+			this.push(next);
+			this.reduceIfOver();
+			next = this.nextNode();
+		}
+		return undefined;
+	}
+
+	private reduceIfOver(revision = this.revision): number | undefined {
+		const bytes = this.bytes(revision);
+		if (bytes <= this.allowanceBytes || this.nodes.length === 0) return bytes;
 		this.mergeUntil(this.lowWaterBytes);
 		if (this.bytes() > this.allowanceBytes) this.dropOldestUntil(this.lowWaterBytes);
+		return undefined;
 	}
 
 	private mergeUntil(target: number): void {
@@ -750,12 +754,13 @@ class FrontierBuilder {
 			this.recordSum -= this.sizeOf(dropped);
 			if (dropped.spanRange.fromIndex > this.omittedBeforeIndex) {
 				this.recordSum -=
-					utf8ByteLength(internalGapRecord(this.omittedBeforeIndex, dropped.spanRange.fromIndex).text) + 1;
+					Buffer.byteLength(internalGapRecord(this.omittedBeforeIndex, dropped.spanRange.fromIndex).text) + 1;
 			}
 			const next = this.nodes[0];
 			if (next && next.spanRange.fromIndex > dropped.spanRange.toIndexExclusive) {
 				this.recordSum -=
-					utf8ByteLength(internalGapRecord(dropped.spanRange.toIndexExclusive, next.spanRange.fromIndex).text) + 1;
+					Buffer.byteLength(internalGapRecord(dropped.spanRange.toIndexExclusive, next.spanRange.fromIndex).text) +
+					1;
 			}
 			this.omittedBeforeIndex = this.nodes[0]?.spanRange.fromIndex ?? this.coveredThroughIndex;
 		}
@@ -814,44 +819,13 @@ export function selectFrontier(input: TranscriptFrontierInput): TranscriptFronti
 		input.tail,
 		start,
 	);
-	builder.extend();
-
-	const nodeIds = builder.nodes.map((node) => node.id);
-	const unchanged =
-		restored &&
-		input.previous !== undefined &&
-		input.previous.omittedBeforeIndex === builder.omittedBeforeIndex &&
-		input.previous.coveredThroughIndex === builder.coveredThroughIndex &&
-		input.previous.nodeIds.length === nodeIds.length &&
-		input.previous.nodeIds.every((id, position) => id === nodeIds[position]);
-	if (unchanged && input.previous) {
-		const gap = gapFor(input.previous.coveredThroughIndex, input.tail);
-		const frame = buildFrame(
-			input.sessionId,
-			input.previous.revision,
-			input.previous.omittedBeforeIndex,
-			input.previous.coveredThroughIndex,
-			gap,
-		);
-		const records = input.previous.nodeIds.map((id): RenderableRecord => {
-			const node = index.get(id) as TranscriptFrontierNode;
-			return {
-				text: renderRecord(node),
-				fromIndex: node.spanRange.fromIndex,
-				toIndexExclusive: node.spanRange.toIndexExclusive,
-				nodeId: node.id,
-			};
-		});
-		const bytes =
-			frameBytes(frame) +
-			withInternalGaps(records, input.previous.omittedBeforeIndex).reduce(
-				(sum, record) => sum + utf8ByteLength(record.text) + 1,
-				0,
-			);
-		return { selection: input.previous, changed: false, bytes, ...(gap ? { gap } : {}) };
+	const unchangedBytes = builder.extend(restored ? baseRevision : undefined);
+	const gap = builder.gap();
+	if (unchangedBytes !== undefined && input.previous) {
+		return { selection: input.previous, changed: false, bytes: unchangedBytes, ...(gap ? { gap } : {}) };
 	}
 	const selection: TranscriptFrontierSelection = {
-		nodeIds,
+		nodeIds: builder.nodes.map((node) => node.id),
 		omittedBeforeIndex: builder.omittedBeforeIndex,
 		originIndex,
 		coveredThroughIndex: builder.coveredThroughIndex,
@@ -859,7 +833,6 @@ export function selectFrontier(input: TranscriptFrontierInput): TranscriptFronti
 		allowanceBytes: input.allowanceBytes,
 		recipeVersion: TRANSCRIPT_FRONTIER_RECIPE_VERSION,
 	};
-	const gap = builder.gap();
 	return {
 		selection,
 		changed: true,
@@ -1017,10 +990,8 @@ export function renderFrontierView(
 ): TranscriptFrontierRendering {
 	const audience = options.audience ?? "root";
 	const records = view.items.map((item): RenderableRecord => {
+		if (item.kind === "node") return nodeRecord(item.node);
 		const { fromIndex, toIndexExclusive } = itemRange(item);
-		if (item.kind === "node") {
-			return { text: renderRecord(item.node), fromIndex, toIndexExclusive, nodeId: item.node.id };
-		}
 		if (item.kind === "mixed")
 			return {
 				text: renderMixedPointer(item, audience),

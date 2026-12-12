@@ -6,13 +6,13 @@
  */
 
 import type { ToolCall } from "@caupulican/pi-ai";
-import type { SessionManager } from "../../kernel/node.ts";
+import type { SessionEntry } from "../../kernel/node.ts";
 import { CHANNEL_REPLY_TOOL_NAME } from "../channels/channel-tool-names.ts";
 import { producingCommand, pythonCallLanguage } from "../goals/session-goal-evidence.ts";
 import { redactKnownSecrets, redactTokenShapes } from "../security/secret-text.ts";
 import { messageContentText } from "../util/message-content-text.ts";
 import type { ProofCommand } from "./proof-sheet.ts";
-import { type ScriptStakes, scriptStakesFromDetail } from "./proof-stakes.ts";
+import { scriptStakesFromDetail } from "./proof-stakes.ts";
 
 const MAX_TAIL_CHARS = 400;
 
@@ -24,83 +24,47 @@ export function redactedOutputTail(text: string, maxChars = MAX_TAIL_CHARS): str
 	return redacted.length <= maxChars ? redacted : `...${redacted.slice(-maxChars)}`;
 }
 
-/** Which calls to read: the named tool call ids, or every command call made at or after `since` (an ISO timestamp). */
-export type SessionCommandSelection = { readonly toolCallIds: ReadonlySet<string> } | { readonly since: string };
-
-/** The commands the selected tool calls ran on the active branch, in branch order; calls that ran no command are skipped. */
-export function readSessionCommandReceipts(
-	sessionManager: Pick<SessionManager, "getBranch">,
-	selection: SessionCommandSelection,
-): ProofCommand[] {
-	if ("toolCallIds" in selection && selection.toolCallIds.size === 0) return [];
-	const selected = (id: string, timestamp: string): boolean =>
-		"toolCallIds" in selection ? selection.toolCallIds.has(id) : timestamp >= selection.since;
-	const calls = new Map<string, { command: string; language?: "python" | "python-file" }>();
-	const results = new Map<
-		string,
-		{ isError: boolean; exitCode?: number; outputTail?: string; scriptStakes?: ScriptStakes }
-	>();
-	for (const entry of sessionManager.getBranch()) {
+/** A citation can predate the goal. Only calls since its creation determine its own stakes. */
+export function readSessionCommandReceipts(branch: readonly SessionEntry[], cited: ReadonlySet<string>, since: string) {
+	const calls = new Map<string, ProofCommand>();
+	const lifetime = new Set<string>();
+	const outbound = new Set<string>();
+	let outboundActions = 0;
+	for (const entry of branch) {
 		if (entry.type !== "message") continue;
 		const message = entry.message;
 		if (message.role === "assistant") {
+			const during = entry.timestamp >= since;
 			for (const part of message.content) {
-				if (part.type !== "toolCall" || !selected(part.id, entry.timestamp)) continue;
-				const command = producingCommand(part as ToolCall);
-				const language = pythonCallLanguage(part as ToolCall);
-				if (command !== undefined) calls.set(part.id, { command, ...(language ? { language } : {}) });
+				if (part.type !== "toolCall" || (!during && !cited.has(part.id))) continue;
+				const call = part as ToolCall;
+				if (during && call.name === CHANNEL_REPLY_TOOL_NAME && call.arguments?.action === "send")
+					outbound.add(call.id);
+				const command = producingCommand(call);
+				if (command === undefined) continue;
+				const language = pythonCallLanguage(call);
+				calls.set(call.id, { command, outcome: "unknown", ref: call.id, ...(language ? { language } : {}) });
+				if (during) lifetime.add(call.id);
 			}
-		} else if (message.role === "toolResult" && calls.has(message.toolCallId)) {
+		} else if (message.role === "toolResult") {
+			const id = message.toolCallId;
+			if (outbound.has(id) && message.isError !== true) outboundActions++;
+			const call = calls.get(id);
+			if (!call) continue;
 			const details = message.details as { exitCode?: unknown; scriptStakes?: unknown } | undefined;
-			const exitCode = typeof details?.exitCode === "number" ? details.exitCode : undefined;
-			const scriptStakes = scriptStakesFromDetail(details?.scriptStakes);
-			const tail = redactedOutputTail(messageContentText(message.content));
-			results.set(message.toolCallId, {
-				isError: message.isError === true,
-				...(exitCode !== undefined ? { exitCode } : {}),
+			const scriptStakes =
+				call.language === "python-file" ? scriptStakesFromDetail(details?.scriptStakes) : undefined;
+			const tail = cited.has(id) ? redactedOutputTail(messageContentText(message.content)) : undefined;
+			calls.set(id, {
+				command: call.command,
+				ref: id,
+				outcome: message.isError === true ? "failed" : "passed",
+				...(call.language ? { language: call.language } : {}),
+				...(typeof details?.exitCode === "number" ? { exitCode: details.exitCode } : {}),
 				...(tail ? { outputTail: tail } : {}),
 				...(scriptStakes ? { scriptStakes } : {}),
 			});
 		}
 	}
-	const receipts: ProofCommand[] = [];
-	for (const [id, call] of calls) {
-		const result = results.get(id);
-		receipts.push({
-			command: call.command,
-			outcome: result === undefined ? "unknown" : result.isError ? "failed" : "passed",
-			...(result?.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
-			...(result?.outputTail ? { outputTail: result.outputTail } : {}),
-			ref: id,
-			...(call.language ? { language: call.language } : {}),
-			...(call.language === "python-file" && result?.scriptStakes ? { scriptStakes: result.scriptStakes } : {}),
-		});
-	}
-	return receipts;
-}
-
-/** A call that sends a message to people outside the session: a channel reply released with `send` (not `list` or `dismiss`). */
-function isOutboundCall(call: ToolCall): boolean {
-	return call.name === CHANNEL_REPLY_TOOL_NAME && call.arguments?.action === "send";
-}
-
-/** How many outbound tool calls succeeded on the active branch at or after `since` (an ISO timestamp). */
-export function countSessionOutboundActions(sessionManager: Pick<SessionManager, "getBranch">, since: string): number {
-	const outbound = new Set<string>();
-	let count = 0;
-	for (const entry of sessionManager.getBranch()) {
-		if (entry.type !== "message") continue;
-		const message = entry.message;
-		if (message.role === "assistant") {
-			for (const part of message.content) {
-				const call = part as ToolCall;
-				if (call.type === "toolCall" && isOutboundCall(call) && entry.timestamp >= since) {
-					outbound.add(call.id);
-				}
-			}
-		} else if (message.role === "toolResult" && outbound.has(message.toolCallId) && message.isError !== true) {
-			count++;
-		}
-	}
-	return count;
+	return { calls, lifetimeCommands: Array.from(lifetime, (id) => calls.get(id)!), outboundActions };
 }

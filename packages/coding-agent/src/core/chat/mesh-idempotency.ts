@@ -1,13 +1,11 @@
 /** Delivery identities and bounded in-flight receipts shared by live and held pi-chat messages. */
-import { createHash } from "node:crypto";
+import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { MAX_REMEMBERED_MESSAGES } from "./constants.ts";
 
 export type IncomingOutcome = { failed: boolean; reply?: string };
 
 export function incomingChatTurnRef(sender: string, id: string): string {
-	return `pi-chat:${createHash("sha256")
-		.update(JSON.stringify([sender, id]))
-		.digest("hex")}`;
+	return `pi-chat:${sha256Json([sender, id])}`;
 }
 
 type IncomingReceipt = { readonly promise: Promise<IncomingOutcome>; outcome?: IncomingOutcome };

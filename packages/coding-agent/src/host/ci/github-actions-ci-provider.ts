@@ -4,18 +4,23 @@ import {
 	type CiAttemptIdentity,
 	type CiAttemptTerminalEvent,
 	type CiCurrentObservation,
-	type CiSubject,
+	compareCiAttempts,
 	createCiAttemptTerminalEvent,
 } from "../../core/events/host-event-contract.ts";
 import type { CiFailureEvidence } from "../../core/proactivity/act-ahead-record.ts";
 import { redactKnownSecrets } from "../../core/security/secret-text.ts";
+import { isPositiveSafeInteger, isRecordObject } from "../../kernel/utils/value-guards.ts";
 import { bindChildProcessAbort } from "../../utils/child-process.ts";
-import type {
-	CiCommandPort,
-	CiProvider,
-	CiProviderCollection,
-	CiRepository,
-	CiRetiredRunRange,
+import {
+	CI_COMMIT_SHA,
+	CI_WORKFLOW,
+	type CiCommandPort,
+	type CiProvider,
+	type CiProviderCollection,
+	type CiRepository,
+	type CiRetiredRunRange,
+	ciSubjectFor,
+	sameCiWorkflow,
 } from "./ci-provider.ts";
 
 const MAX_RUNS = 100;
@@ -31,13 +36,12 @@ const CI_FAILURE_EVIDENCE_MAX_JOBS = 10;
 class CiSnapshotChangedError extends Error {}
 
 function record(value: unknown): Record<string, unknown> {
-	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid GitHub CI object.");
-	return value as Record<string, unknown>;
+	if (!isRecordObject(value)) throw new Error("Invalid GitHub CI object.");
+	return value;
 }
 
 function positive(value: unknown): number {
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)
-		throw new Error("Invalid GitHub CI identifier.");
+	if (!isPositiveSafeInteger(value)) throw new Error("Invalid GitHub CI identifier.");
 	return value;
 }
 
@@ -125,11 +129,6 @@ function ciLogTail(log: string): string {
 		: redacted.slice(redacted.indexOf("\n", redacted.length - CI_LOG_TAIL_CHARS) + 1);
 }
 
-/** A command that could not start is reported as unavailable, not as a CI outcome. */
-export function isCiCommandMissing(error: unknown): boolean {
-	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
-}
-
 /**
  * `credentials`: variables only these commands carry on top of this process's environment (the away host's gh tokens,
  * which never enter its own environment).
@@ -188,19 +187,25 @@ export function createCiCommandPort(
 	};
 }
 
+/** Read-only JSON requests. An unpinned watch may use gh's default host. */
+export async function readGithubJson(
+	port: CiCommandPort,
+	host: string | undefined,
+	path: string,
+	signal: AbortSignal,
+): Promise<unknown> {
+	return JSON.parse(await port.run("gh", ["api", ...(host === undefined ? [] : ["--hostname", host]), path], signal));
+}
+
 /** All observations are pinned to repository/workflow/SHA and immutable run-attempt identity. */
 export class GithubActionsCiProvider implements CiProvider {
 	private readonly port: CiCommandPort;
 	private readonly workflow: string;
 	private cachedRepository?: CiRepository;
 
-	constructor(port: CiCommandPort, workflow = "ci.yml") {
+	constructor(port: CiCommandPort, workflow = CI_WORKFLOW) {
 		this.port = port;
 		this.workflow = workflow;
-	}
-
-	private async api(path: string, host: string, signal: AbortSignal): Promise<unknown> {
-		return JSON.parse(await this.port.run("gh", ["api", "--hostname", host, path], signal));
 	}
 
 	async repository(signal: AbortSignal): Promise<CiRepository> {
@@ -213,9 +218,14 @@ export class GithubActionsCiProvider implements CiProvider {
 		const url = new URL(text(view.url));
 		if (url.protocol !== "https:") throw new Error("GitHub repository URL must use HTTPS.");
 		const host = url.host.toLowerCase();
-		const repository = record(await this.api(`repos/${nameWithOwner}`, host, signal));
+		const repository = record(await readGithubJson(this.port, host, `repos/${nameWithOwner}`, signal));
 		const workflow = record(
-			await this.api(`repos/${nameWithOwner}/actions/workflows/${encodeURIComponent(this.workflow)}`, host, signal),
+			await readGithubJson(
+				this.port,
+				host,
+				`repos/${nameWithOwner}/actions/workflows/${encodeURIComponent(this.workflow)}`,
+				signal,
+			),
 		);
 		const result = {
 			host,
@@ -249,22 +259,12 @@ export class GithubActionsCiProvider implements CiProvider {
 		retainedAttempts: ReadonlyMap<number, number>,
 		retiredRuns: readonly CiRetiredRunRange[],
 	): Promise<CiProviderCollection> {
-		if (!/^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(headSha)) throw new Error("Invalid CI subject SHA.");
+		if (!CI_COMMIT_SHA.test(headSha)) throw new Error("Invalid CI subject SHA.");
 		const repository = await this.repository(signal);
-		const subject: CiSubject = {
-			host: repository.host,
-			repositoryId: repository.repositoryId,
-			workflowId: repository.workflowId,
-			headSha,
-		};
+		const subject = ciSubjectFor(repository, headSha);
 		const path = `repos/${repository.nameWithOwner}/actions`;
-		const listing = record(
-			await this.api(
-				`${path}/workflows/${repository.workflowId}/runs?head_sha=${headSha}&per_page=${MAX_RUNS}`,
-				repository.host,
-				signal,
-			),
-		);
+		const runsPath = `${path}/workflows/${repository.workflowId}/runs?head_sha=${headSha}&per_page=${MAX_RUNS}`;
+		const listing = record(await readGithubJson(this.port, repository.host, runsPath, signal));
 		if (
 			!Array.isArray(listing.workflow_runs) ||
 			typeof listing.total_count !== "number" ||
@@ -292,7 +292,9 @@ export class GithubActionsCiProvider implements CiProvider {
 				attempt++
 			) {
 				signal.throwIfAborted();
-				const run = record(await this.api(`${path}/runs/${runId}/attempts/${attempt}`, repository.host, signal));
+				const run = record(
+					await readGithubJson(this.port, repository.host, `${path}/runs/${runId}/attempts/${attempt}`, signal),
+				);
 				if (
 					run.id !== runId ||
 					run.run_attempt !== attempt ||
@@ -335,23 +337,12 @@ export class GithubActionsCiProvider implements CiProvider {
 						run.status === "completed" ? "completed" : run.status === "in_progress" ? "in_progress" : "queued",
 					...(event ? { conclusion: event.conclusion, eventId: event.eventId } : {}),
 				};
-				if (
-					!current ||
-					runNumber > current.runNumber ||
-					(runNumber === current.runNumber && attempt > current.runAttempt)
-				)
-					current = observation;
+				if (!current || compareCiAttempts(observation, current) > 0) current = observation;
 			}
 		}
 		// A rerun/new run admitted during the reads invalidates the snapshot. Never seal the
 		// old failure merely because its attempt endpoint completed first.
-		const after = record(
-			await this.api(
-				`${path}/workflows/${repository.workflowId}/runs?head_sha=${headSha}&per_page=${MAX_RUNS}`,
-				repository.host,
-				signal,
-			),
-		);
+		const after = record(await readGithubJson(this.port, repository.host, runsPath, signal));
 		const frontier = (value: unknown): string => {
 			if (!Array.isArray(value)) throw new Error("Invalid CI run frontier.");
 			return JSON.stringify(
@@ -376,10 +367,12 @@ export class GithubActionsCiProvider implements CiProvider {
 		signal: AbortSignal,
 	): Promise<{ repository: CiRepository; jobs: { id: number; name: string; failedSteps: string[] }[] }> {
 		const repository = await this.repository(signal);
+		if (!sameCiWorkflow(repository, identity)) throw new Error("CI attempt does not belong to this workflow.");
 		const result = record(
-			await this.api(
-				`repos/${repository.nameWithOwner}/actions/runs/${identity.runId}/attempts/${identity.runAttempt}/jobs?per_page=${MAX_JOBS}`,
+			await readGithubJson(
+				this.port,
 				repository.host,
+				`repos/${repository.nameWithOwner}/actions/runs/${identity.runId}/attempts/${identity.runAttempt}/jobs?per_page=${MAX_JOBS}`,
 				signal,
 			),
 		);

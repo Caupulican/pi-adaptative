@@ -11,6 +11,7 @@ import {
 	findOpenDuplicateStep,
 	formatTaskSteps,
 	hasUnverifiedCompletedStep,
+	isOpenTaskStep,
 	MAX_TASK_STEP_PIPELINE_RUN_ID_LENGTH,
 	MAX_TASK_STEPS,
 	normalizeTaskStepPipelineLink,
@@ -82,23 +83,6 @@ function optionalTaskStepFields(requirementIdsDescription: string) {
 	};
 }
 
-/**
- * One step transition inside a batched `update`. Deliberately the small field set a model changes
- * in bulk: measured live, a model that had to finish four steps emitted four near-identical calls
- * whose repeated JSON skeleton it then corrupted (delimiters replaced by filler tokens). One call
- * with one skeleton removes the repetition at its source and saves the round trips.
- */
-const batchUpdateItemSchema = Type.Object(
-	{
-		id: Type.String({ minLength: 1, pattern: "\\S", description: 'Step number ("3") or id ("step-3").' }),
-		status: Type.Optional(statusSchema),
-		note: Type.Optional(Type.String({ maxLength: 4_000 })),
-		evidence: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2_000 }), { maxItems: 32 })),
-	},
-	{ additionalProperties: false },
-);
-export type TaskStepBatchUpdate = Static<typeof batchUpdateItemSchema>;
-
 const stepInputSchema = Type.Object(
 	{
 		content: Type.String({ minLength: 1, maxLength: 2_000, description: "Imperative task step text." }),
@@ -109,6 +93,28 @@ const stepInputSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
+
+const stepChanges = {
+	activeForm: Type.Optional(Type.String({ maxLength: 2_000 })),
+	...optionalTaskStepFields("Goal requirement ids this foreground step advances; [] clears existing links."),
+};
+
+/**
+ * One step transition inside a batched `update`. Deliberately the small field set a model changes
+ * in bulk: measured live, a model that had to finish four steps emitted four near-identical calls
+ * whose repeated JSON skeleton it then corrupted (delimiters replaced by filler tokens). One call
+ * with one skeleton removes the repetition at its source and saves the round trips.
+ */
+const batchUpdateItemSchema = Type.Object(
+	{
+		id: Type.String({ minLength: 1, pattern: "\\S", description: 'Step number ("3") or id ("step-3").' }),
+		status: stepChanges.status,
+		note: stepChanges.note,
+		evidence: stepChanges.evidence,
+	},
+	{ additionalProperties: false },
+);
+export type TaskStepBatchUpdate = Static<typeof batchUpdateItemSchema>;
 
 const replacementStepsSchema = Type.Array(stepInputSchema, {
 	maxItems: MAX_TASK_STEPS,
@@ -122,8 +128,7 @@ const taskStepsSchema = Type.Union([
 		{
 			action: Type.Literal("add"),
 			content: Type.String({ minLength: 1, maxLength: 2_000 }),
-			activeForm: Type.Optional(Type.String({ maxLength: 2_000 })),
-			...optionalTaskStepFields("Goal requirement ids this foreground step advances; [] clears existing links."),
+			...stepChanges,
 		},
 		{ additionalProperties: false },
 	),
@@ -139,8 +144,7 @@ const taskStepsSchema = Type.Union([
 				}),
 			),
 			content: Type.Optional(Type.String({ minLength: 1, maxLength: 2_000 })),
-			activeForm: Type.Optional(Type.String({ maxLength: 2_000 })),
-			...optionalTaskStepFields("Goal requirement ids this foreground step advances; [] clears existing links."),
+			...stepChanges,
 			updates: Type.Optional(
 				Type.Array(batchUpdateItemSchema, {
 					minItems: 1,
@@ -300,17 +304,8 @@ function toTaskStepInput(input: TaskStepsToolInput): TaskStepInput {
 	return { ...toTaskStepUpdate(input), content: input.content ?? "" };
 }
 
-function validatePipelineLink(
-	deps: TaskStepsToolDependencies,
-	pipelineRunId: string | undefined,
-	pipelineStageId: string | undefined,
-	clearPipelineLink = false,
-): void {
-	const { pipelineRunId: runId, pipelineStageId: stageId } = normalizeTaskStepPipelineLink(
-		pipelineRunId,
-		pipelineStageId,
-		clearPipelineLink,
-	);
+function validatePipelineLink(deps: TaskStepsToolDependencies, input: TaskStepUpdate, existing?: TaskStep): void {
+	const { pipelineRunId: runId, pipelineStageId: stageId } = normalizeTaskStepPipelineLink(input, existing);
 	if (!runId || !stageId) return;
 	const active = deps.getActivePipelineScope?.();
 	if (!active) throw new TaskStepsError("Task step pipeline linkage requires an active pipeline run.");
@@ -322,18 +317,10 @@ function validatePipelineLink(
 	}
 }
 
-function validatePipelineInputs(deps: TaskStepsToolDependencies, inputs: readonly TaskStepInput[]): void {
-	for (const input of inputs) {
-		validatePipelineLink(deps, input.pipelineRunId, input.pipelineStageId, input.clearPipelineLink);
-	}
-}
-
 function counts(
 	state: TaskStepsState,
 ): Pick<TaskStepsToolDetails, "stepCount" | "openStepCount" | "verificationNudgeNeeded"> {
-	const openStepCount = state.steps.filter(
-		(step) => step.status !== "completed" && step.status !== "cancelled",
-	).length;
+	const openStepCount = state.steps.filter(isOpenTaskStep).length;
 	return {
 		stepCount: state.steps.length,
 		openStepCount,
@@ -529,13 +516,13 @@ export function createTaskStepsToolDefinition(deps: TaskStepsToolDependencies): 
 								input.action === "set" ? "set requires steps[]." : "intake requires a complete steps[] list.";
 							return errorResult(input.action, error, current);
 						}
-						validatePipelineInputs(deps, steps);
+						for (const step of steps) validatePipelineLink(deps, step);
 						state = setTaskSteps(state, steps, timestamp);
 						demotedStepIds = computeDemotedStepIds(before, state, explicitStatusStepIds(steps, state.steps));
 						break;
 					}
 					case "add":
-						validatePipelineLink(deps, input.pipelineRunId, input.pipelineStageId, input.clearPipelineLink);
+						validatePipelineLink(deps, input);
 						state = addTaskStep(state, toTaskStepInput(input), timestamp);
 						if (state === before) {
 							// The reducer returned the unchanged state: an open step already carries this
@@ -586,17 +573,7 @@ export function createTaskStepsToolDefinition(deps: TaskStepsToolDependencies): 
 								update.pipelineStageId !== undefined ||
 								update.clearPipelineLink === true
 							) {
-								const clearingPipelineLink = update.clearPipelineLink === true;
-								validatePipelineLink(
-									deps,
-									clearingPipelineLink
-										? update.pipelineRunId
-										: (update.pipelineRunId ?? selected.pipelineRunId),
-									clearingPipelineLink
-										? update.pipelineStageId
-										: (update.pipelineStageId ?? selected.pipelineStageId),
-									clearingPipelineLink,
-								);
+								validatePipelineLink(deps, update, selected);
 							}
 							applyResolvedUpdate(selected.id, update);
 						};

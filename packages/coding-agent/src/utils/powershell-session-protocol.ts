@@ -8,6 +8,31 @@ export const POWERSHELL_SESSION_STDERR_READY_MARKER = "\x1epi-shell-stderr-ready
 export const POWERSHELL_STDERR_BARRIER_LABEL = "stderr";
 export const POWERSHELL_ENV_ACK_LABEL = "env-ok";
 
+export const MAX_STARTUP_DIAGNOSTIC_BYTES = 16 * 1024;
+const READY_MARKERS = { stdout: POWERSHELL_SESSION_READY_MARKER, stderr: POWERSHELL_SESSION_STDERR_READY_MARKER };
+
+/** Both streams must signal readiness, in either order, even when a marker spans chunks. */
+export class PowerShellReadiness {
+	private readonly output: Record<"stdout" | "stderr", Buffer> = { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+	private readonly ready = { stdout: false, stderr: false };
+
+	accept(stream: "stdout" | "stderr", data: Buffer): boolean {
+		const previous = this.output[stream];
+		const combined = previous.length ? Buffer.concat([previous, data]) : data;
+		this.ready[stream] ||= combined.includes(READY_MARKERS[stream]);
+		this.output[stream] =
+			combined.length > MAX_STARTUP_DIAGNOSTIC_BYTES
+				? Buffer.from(combined.subarray(-MAX_STARTUP_DIAGNOSTIC_BYTES))
+				: combined;
+		return this.ready.stdout && this.ready.stderr;
+	}
+
+	diagnostic(): string {
+		const text = Buffer.concat([this.output.stdout, this.output.stderr]).toString("utf8").trim();
+		return text ? `: ${text}` : "";
+	}
+}
+
 const POWERSHELL_HEADLESS_ENVIRONMENT = {
 	NO_COLOR: "1",
 	POWERSHELL_DIAGNOSTICS_OPTOUT: "1",

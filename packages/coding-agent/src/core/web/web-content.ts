@@ -237,9 +237,8 @@ function formatJsonContent(content: string): string {
 	const out: string[] = [];
 	const stack: string[] = [];
 	let emittedBytes = 0;
-	const utf8Bytes = (value: string): number => Buffer.byteLength(value);
 	const emit = (chunk: string): boolean => {
-		emittedBytes += utf8Bytes(chunk);
+		emittedBytes += Buffer.byteLength(chunk);
 		if (emittedBytes > MAX_JSON_FORMAT_BYTES) return false;
 		out.push(chunk);
 		return true;

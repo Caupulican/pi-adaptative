@@ -16,11 +16,10 @@ import {
 	type TranscriptReadUnavailable,
 	type TranscriptSourceRef,
 	type TranscriptSourceSpan,
-	utf8ByteLength,
 } from "./transcript-memory-contracts.ts";
 import type { TranscriptSummarizerPort } from "./transcript-memory-ports.ts";
 import type { TranscriptReadmissionWait } from "./transcript-memory-status.ts";
-import { lineageStamp } from "./transcript-session-runtime.ts";
+import { hasLineageStamp, lineageStamp } from "./transcript-session-runtime.ts";
 import {
 	admissionBlockFromSummary,
 	admissionBlocksFromCaptures,
@@ -270,8 +269,7 @@ export async function readSummaryContext(
 		maxSpans: count,
 	});
 	if (preceding.status !== "ok") return { items: [] };
-	const precedingStamp = lineageStamp(preceding);
-	if (precedingStamp === undefined || precedingStamp !== stamp) {
+	if (!hasLineageStamp(preceding, stamp)) {
 		return { outcome: { kind: "stale", reason: "the lineage moved during verification" } };
 	}
 	const chosen: TranscriptSourceSpan[] = [];
@@ -344,7 +342,7 @@ export async function buildParentNode(
 	// Two exact copies that still fit the target are one exact copy of the union: no model call.
 	if (left.quality === "exact_copy" && right.quality === "exact_copy") {
 		const joined = `${left.text}\n${right.text}`;
-		if (utf8ByteLength(joined) <= TRANSCRIPT_SUMMARY_TARGET_BYTES) {
+		if (Buffer.byteLength(joined) <= TRANSCRIPT_SUMMARY_TARGET_BYTES) {
 			return { kind: "node", node: host.makeNode({ ...base, text: joined, quality: "exact_copy" }) };
 		}
 	}
@@ -430,7 +428,7 @@ export function makeSummaryNode(
 		recipeVersion: TRANSCRIPT_SUMMARY_RECIPE_VERSION,
 		captureVersion: TRANSCRIPT_CAPTURE_VERSION,
 		...(legacyIdentity !== undefined ? { legacyIdentity } : {}),
-		bytes: utf8ByteLength(fields.text),
+		bytes: Buffer.byteLength(fields.text),
 		...(coveredFrom !== undefined ? { coveredFrom } : {}),
 		...(coveredTo !== undefined ? { coveredTo } : {}),
 		...(oldestDependencyAt !== undefined ? { oldestDependencyAt } : {}),

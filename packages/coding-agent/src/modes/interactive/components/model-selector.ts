@@ -1,32 +1,18 @@
 import { ANTIGRAVITY_EFFORT_ORDER, type Model, modelsAreEqual } from "@caupulican/pi-ai";
 import type { Api } from "@caupulican/pi-ai/types";
-import {
-	Container,
-	type Focusable,
-	getKeybindings,
-	type Input,
-	Spacer,
-	Text,
-	type TUI,
-	visibleWidth,
-} from "@caupulican/pi-tui";
+import { getKeybindings, Spacer, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
 import type { AuthStatus } from "../../../core/auth-storage.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { antigravityGeminiEffortFamily } from "../../../core/models/antigravity-effort.ts";
 import { isLocalExecutionModel } from "../../../core/models/model-endpoint.ts";
+import { modelIdentityKey } from "../../../core/models/model-identity.ts";
 import type { ModelFavorite } from "../../../core/settings/settings-schema.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { formatSelectorActionHints, keyHint, keyText } from "../../../presentation/keybinding-hints.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { isOfflineModeEnabled } from "../../../utils/managed-tool-policy.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import {
-	advanceSelectorIndex,
-	filterSelectorItems,
-	getCenteredVisibleRange,
-	getSelectorScrollText,
-	SearchableListSurface,
-} from "./selector-list.ts";
+import { clampSelectorIndex, SearchableListSurface, SelectorListState } from "./selector-list.ts";
 
 /** The model registry members this module uses, declared by the module itself; the composition root passes the ModelRegistry. */
 export interface ModelSelectorModelSource {
@@ -63,9 +49,6 @@ type ModelScope = "all" | "favorites" | "subscriptions" | "api" | "scoped";
 
 /** How a provider's models are paid for: a logged-in subscription or OAuth account, an API credential, or a model that runs locally. */
 type AuthCategory = "subscription" | "api" | "local";
-
-/** Providers that run on this machine whatever credential state they report. */
-const LOCAL_PROVIDERS: ReadonlySet<string> = new Set(["llama-cpp", "ollama", "transformers", "needle"]);
 
 const AUTH_CATEGORY_ORDER: Record<AuthCategory, number> = { subscription: 0, api: 1, local: 2 };
 
@@ -124,11 +107,17 @@ function scopeLabel(scope: ModelScope): string {
 	}
 }
 
-function groupAntigravityModels(items: ModelItem[], currentModel?: Model<any>): ModelItem[] {
+function groupAntigravityModels(models: Model<Api>[], currentModel?: Model<any>): ModelItem[] {
 	const grouped = new Map<string, ModelItem[]>();
 	const result: ModelItem[] = [];
-	for (const item of items) {
-		const family = antigravityGeminiEffortFamily(item.model);
+	for (const model of models) {
+		const item: ModelItem = {
+			provider: model.provider,
+			id: model.id,
+			model,
+			...(model.provider === "google-antigravity" ? { displayName: model.name } : {}),
+		};
+		const family = antigravityGeminiEffortFamily(model);
 		if (!family) {
 			result.push(item);
 			continue;
@@ -169,24 +158,12 @@ function groupAntigravityModels(items: ModelItem[], currentModel?: Model<any>): 
  * OAuth account, an API credential, or a local runtime); one header is expanded at a time, and a search or the
  * favorites view opens every header so the matches are visible.
  */
-export class ModelSelectorComponent extends Container implements Focusable {
-	private searchInput: Input;
-	private searchSurface: SearchableListSurface;
-
-	// Focusable implementation - propagate to searchInput for IME cursor positioning
-	get focused(): boolean {
-		return this.searchSurface.focused;
-	}
-	set focused(value: boolean) {
-		this.searchSurface.focused = value;
-	}
-	private listContainer: Container;
+export class ModelSelectorComponent extends SearchableListSurface {
 	private allModels: ModelItem[] = [];
 	private scopedModelItems: ModelItem[] = [];
 	private activeModels: ModelItem[] = [];
-	private filteredModels: ModelItem[] = [];
-	private rows: SelectorRow[] = [];
-	private selectedIndex: number = 0;
+	private groups: ModelGroup[] = [];
+	private readonly listState = new SelectorListState<SelectorRow>(() => this.updateList());
 	private currentModel?: Model<any>;
 	private modelRegistry: ModelSelectorModelSource;
 	private settingsManager: ModelSelectorSettingsSource;
@@ -195,11 +172,10 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private onSelectAsDefaultCallback?: (model: Model<any>) => void;
 	private onCancelCallback: () => void;
 	private errorMessage?: string;
-	private tui: TUI;
 	private scopedModels: ReadonlyArray<ScopedModelItem>;
 	private scope: ModelScope = "all";
-	private scopeText?: Text;
-	private scopeHintText?: Text;
+	private readonly scopeText: Text;
+	private readonly scopeHintText: Text;
 	private providerAuth = new Map<string, ProviderAuthInfo>();
 	/** The one header kept open while browsing; null when the operator retracted it. */
 	private expandedGroupKey: string | null = null;
@@ -221,7 +197,6 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	) {
 		super();
 
-		this.tui = tui;
 		this.currentModel = currentModel;
 		this.settingsManager = settingsManager;
 		this.modelRegistry = modelRegistry;
@@ -245,11 +220,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.addChild(this.scopeText);
 		this.scopeHintText = new Text(this.getScopeHintText(), 0, 0);
 		this.addChild(this.scopeHintText);
-		this.addChild(new Spacer(1));
-
-		this.searchSurface = SearchableListSurface.mount(this, initialSearchInput);
-		this.searchInput = this.searchSurface.searchInput;
-		this.listContainer = this.searchSurface.listContainer;
+		this.mountSearch(initialSearchInput);
 		this.searchInput.onSubmit = () => this.confirmSelected();
 
 		this.addChild(new Spacer(1));
@@ -265,19 +236,23 @@ export class ModelSelectorComponent extends Container implements Focusable {
 
 		// Load models and do initial render
 		this.loadModels().then(() => {
-			if (initialSearchInput) {
-				this.filterModels(initialSearchInput);
+			this.loading = false;
+			this.activeModels = this.getActiveModels();
+			this.expandedGroupKey = this.currentModel?.provider ?? this.activeModels[0]?.provider ?? null;
+			// Search input can change while the registry is loading.
+			if (this.searchInput.getValue()) {
+				this.lastQuery = "";
+				this.filterModels();
 			} else {
-				this.rebuildRows();
-				this.updateList();
+				this.groups = this.groupsOf(this.activeModels);
+				this.rebuildRows({ modelKey: this.currentModelKey() });
 			}
-			// Request re-render after models are loaded
-			this.tui.requestRender();
+			tui.requestRender();
 		});
 	}
 
 	private async loadModels(): Promise<void> {
-		let models: ModelItem[];
+		let models: Model<Api>[];
 
 		// Refresh to pick up any changes to models.json
 		this.modelRegistry.refresh();
@@ -292,47 +267,20 @@ export class ModelSelectorComponent extends Container implements Focusable {
 
 		// Load available models (built-in models still work even if models.json failed)
 		try {
-			const availableModels = await this.modelRegistry.getAvailable();
-			models = availableModels.map((model: Model<any>) => ({
-				provider: model.provider,
-				id: model.id,
-				model,
-				...(model.provider === "google-antigravity" ? { displayName: model.name } : {}),
-			}));
+			models = await this.modelRegistry.getAvailable();
 		} catch (error) {
-			this.allModels = [];
-			this.scopedModelItems = [];
-			this.activeModels = [];
-			this.filteredModels = [];
-			this.rows = [];
 			harnessLog.debug("ui", "the model list could not be loaded", () => ({
 				error: error instanceof Error ? error.message : String(error),
 			}));
 			this.errorMessage = interfaceText().selectors.model.listFailed;
-			this.loading = false;
 			return;
 		}
 
 		this.allModels = this.sortModels(groupAntigravityModels(models, this.currentModel));
-		this.scopedModels = this.scopedModels.map((scoped) => {
-			const refreshed = this.modelRegistry.find(scoped.model.provider, scoped.model.id);
-			return refreshed ? { ...scoped, model: refreshed } : scoped;
-		});
 		this.scopedModelItems = groupAntigravityModels(
-			this.scopedModels.map((scoped) => ({
-				provider: scoped.model.provider,
-				id: scoped.model.id,
-				model: scoped.model,
-				...(scoped.model.provider === "google-antigravity" ? { displayName: scoped.model.name } : {}),
-			})),
+			this.scopedModels.map(({ model }) => this.modelRegistry.find(model.provider, model.id) ?? model),
 			this.currentModel,
 		);
-		this.activeModels = this.getActiveModels();
-		this.filteredModels = this.activeModels;
-		// Only the provider holding the current model starts open; the others start retracted.
-		this.expandedGroupKey = this.currentModel?.provider ?? this.filteredModels[0]?.provider ?? null;
-		this.loading = false;
-		this.rebuildRows({ modelKey: this.currentModelKey() });
 	}
 
 	private sortModels(models: ModelItem[]): ModelItem[] {
@@ -353,17 +301,15 @@ export class ModelSelectorComponent extends Container implements Focusable {
 
 	private refreshFavoriteKeys(): void {
 		this.favoriteKeys = new Set(
-			this.settingsManager.getModelFavorites().map((favorite) => `${favorite.provider}\u0000${favorite.modelId}`),
+			this.settingsManager
+				.getModelFavorites()
+				.map((favorite) => modelIdentityKey(favorite.provider, favorite.modelId)),
 		);
 	}
 
-	private modelKey(item: ModelItem): string {
-		return `${item.provider}\u0000${item.id}`;
-	}
-
 	private currentModelKey(): string | undefined {
-		const current = this.filteredModels.find((item) => this.isCurrent(item));
-		return current ? this.modelKey(current) : undefined;
+		const current = this.activeModels.find((item) => this.isCurrent(item));
+		return current ? modelIdentityKey(current.provider, current.id) : undefined;
 	}
 
 	private isCurrent(item: ModelItem): boolean {
@@ -372,7 +318,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 
 	private isFavorite(item: ModelItem): boolean {
 		return (item.variants ?? [item.model]).some((model) =>
-			this.favoriteKeys.has(`${item.provider}\u0000${model.id}`),
+			this.favoriteKeys.has(modelIdentityKey(item.provider, model.id)),
 		);
 	}
 
@@ -391,7 +337,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		else if (this.modelRegistry.isUsingOAuth(item.model))
 			info = { category: "subscription", badge: text.badgeOAuth, label };
 		else if (
-			LOCAL_PROVIDERS.has(item.provider) ||
+			item.provider === "needle" ||
 			isLocalModel ||
 			(status.source === "runtime" && status.label === "no API key required")
 		)
@@ -409,7 +355,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		if (this.scope === "favorites")
 			return this.allModels.flatMap((item) => {
 				const pinned = (item.variants ?? [item.model]).filter((model) =>
-					this.favoriteKeys.has(`${item.provider}\u0000${model.id}`),
+					this.favoriteKeys.has(modelIdentityKey(item.provider, model.id)),
 				);
 				if (pinned.length === 0) return [];
 				if (!item.variants) return [item];
@@ -420,9 +366,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	}
 
 	private availableScopes(): ModelScope[] {
-		return SCOPE_ORDER.filter(
-			(scope) => scope !== "scoped" || this.scopedModelItems.length > 0 || this.scopedModels.length > 0,
-		);
+		return SCOPE_ORDER.filter((scope) => scope !== "scoped" || this.scopedModels.length > 0);
 	}
 
 	private getScopeText(): string {
@@ -447,24 +391,18 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		);
 	}
 
-	private setScope(scope: ModelScope): void {
-		if (this.scope === scope) return;
-		const previousRow = this.rows[this.selectedIndex];
-		const previousKey = previousRow?.kind === "model" ? this.modelKey(previousRow.item) : undefined;
+	private refreshScope(scope = this.scope): void {
+		const selected = this.listState.selected;
+		const scopeChanged = scope !== this.scope;
 		this.scope = scope;
 		this.activeModels = this.getActiveModels();
-		this.filterModels(this.searchInput.getValue(), previousKey);
-		// A scope whose view does not hold the open header opens its first one, so the list never lands on only closed headers.
-		if (
-			this.expandedGroupKey !== null &&
-			!this.groupsOf(this.filteredModels).some((group) => group.key === this.expandedGroupKey)
-		) {
-			this.expandedGroupKey = this.groupsOf(this.filteredModels)[0]?.key ?? null;
-			this.rebuildRows({ modelKey: previousKey });
-			this.updateList();
-		}
-		if (this.scopeText) {
+		this.filterModels(
+			selected?.kind === "model" ? modelIdentityKey(selected.item.provider, selected.item.id) : undefined,
+			scopeChanged,
+		);
+		if (scopeChanged) {
 			this.scopeText.setText(this.getScopeText());
+			this.scopeHintText.setText(this.getScopeHintText());
 		}
 	}
 
@@ -476,17 +414,27 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		return `${id} ${provider} ${provider}/${id} ${displayName ?? ""} ${variants?.map((model) => model.id).join(" ") ?? ""} ${auth.label} ${auth.badge} ${accountWords}`;
 	}
 
-	private filterModels(query: string, preferredKey?: string): void {
-		const matches = filterSelectorItems(this.activeModels, query, (item) => this.searchText(item));
-		this.filteredModels = [
-			...matches.filter((item) => this.isFavorite(item)),
-			...matches.filter((item) => !this.isFavorite(item)),
-		];
-		// Typing a new query lands on its first match instead of keeping a row index that now points elsewhere.
+	private filterModels(preferredKey?: string, scopeChanged = false): void {
+		const query = this.searchInput.getValue();
+		const matches = this.filterItems(this.activeModels, (item) => this.searchText(item));
+		const pinned: ModelItem[] = [];
+		const other: ModelItem[] = [];
+		for (const item of matches) (this.isFavorite(item) ? pinned : other).push(item);
+		this.groups = this.groupsOf([...pinned, ...other]);
+		// If a scope lost its open header, open its first group unless the user explicitly retracted it.
+		if (
+			scopeChanged &&
+			this.expandedGroupKey !== null &&
+			!this.groups.some((group) => group.key === this.expandedGroupKey)
+		) {
+			// Preserve the header-only fallback index before expanding the new provider.
+			if (!this.allOpen())
+				this.listState.selectedIndex = clampSelectorIndex(this.listState.selectedIndex, this.groups.length);
+			this.expandedGroupKey = this.groups[0]?.key ?? null;
+		}
 		const queryChanged = query !== this.lastQuery;
 		this.lastQuery = query;
 		this.rebuildRows(preferredKey ? { modelKey: preferredKey } : { firstModel: queryChanged && query !== "" });
-		this.updateList();
 	}
 
 	/** The providers of these models as headers: subscriptions first, then API, then local; the open and favorite ones lead their category. */
@@ -525,38 +473,25 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private rebuildRows(target?: { modelKey?: string; groupKey?: string; firstModel?: boolean }): void {
 		const open = this.allOpen();
 		const rows: SelectorRow[] = [];
-		for (const group of this.groupsOf(this.filteredModels)) {
+		for (const group of this.groups) {
 			const expanded = open || group.key === this.expandedGroupKey;
 			rows.push({ kind: "group", group, expanded });
 			if (expanded) for (const item of group.items) rows.push({ kind: "model", item, group });
 		}
-		this.rows = rows;
-		const wanted = rows.findIndex((row) =>
-			target?.modelKey !== undefined
-				? row.kind === "model" && this.modelKey(row.item) === target.modelKey
-				: target?.groupKey !== undefined
-					? row.kind === "group" && row.group.key === target.groupKey
-					: false,
-		);
-		const firstModel = target?.firstModel ? rows.findIndex((row) => row.kind === "model") : -1;
-		this.selectedIndex =
-			wanted >= 0
-				? wanted
-				: firstModel >= 0
-					? firstModel
-					: Math.min(this.selectedIndex, Math.max(0, rows.length - 1));
-	}
-
-	private selectedRow(): SelectorRow | undefined {
-		return this.rows[this.selectedIndex];
+		this.listState.refresh(rows, (row) => {
+			if (target?.modelKey !== undefined) {
+				return row.kind === "model" && modelIdentityKey(row.item.provider, row.item.id) === target.modelKey;
+			}
+			if (target?.groupKey !== undefined) return row.kind === "group" && row.group.key === target.groupKey;
+			return !!target?.firstModel && row.kind === "model";
+		});
 	}
 
 	/** Opens one header (closing the others) and moves onto its current or first model. */
 	private expandGroup(group: ModelGroup): void {
 		this.expandedGroupKey = group.key;
 		const inside = group.items.find((item) => this.isCurrent(item)) ?? group.items[0];
-		this.rebuildRows(inside ? { modelKey: this.modelKey(inside) } : { groupKey: group.key });
-		this.updateList();
+		this.rebuildRows(inside ? { modelKey: modelIdentityKey(inside.provider, inside.id) } : { groupKey: group.key });
 	}
 
 	/** Closes the open header and keeps the selection on it. Does nothing while every header is held open. */
@@ -564,37 +499,25 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		if (this.allOpen()) return false;
 		this.expandedGroupKey = null;
 		this.rebuildRows({ groupKey: group.key });
-		this.updateList();
 		return true;
 	}
 
 	private confirmSelected(): void {
-		const row = this.selectedRow();
+		const row = this.listState.selected;
 		if (!row) return;
 		if (row.kind === "model") {
-			this.handleSelect(row.item.model);
+			this.onSelectCallback(row.item.model);
 			return;
 		}
-		if (!row.expanded) this.expandGroup(row.group);
-		else if (!this.retractGroup(row.group)) {
-			// Held open by a search or a view: Enter steps into the group instead.
-			this.expandGroup(row.group);
-		}
+		// Enter steps into a group held open by the current search or view.
+		if (!row.expanded || !this.retractGroup(row.group)) this.expandGroup(row.group);
 	}
 
 	private updateList(): void {
-		this.listContainer.clear();
+		const { listContainer } = this;
+		listContainer.clear();
 
-		const maxVisible = 10;
-		const range = getCenteredVisibleRange(this.selectedIndex, this.rows.length, maxVisible);
-		const { startIndex, endIndex } = range;
-
-		// Show visible slice of rows
-		for (let i = startIndex; i < endIndex; i++) {
-			const row = this.rows[i];
-			if (!row) continue;
-
-			const isSelected = i === this.selectedIndex;
+		const range = this.listState.visitVisible(10, (row, _index, isSelected) => {
 			const prefix = isSelected ? theme.fg("accent", "→ ") : " ".repeat(visibleWidth("→ "));
 			let line: string;
 			if (row.kind === "group") {
@@ -614,29 +537,25 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			}
 			const rowText = isSelected && theme.hasBg("selectedBg") ? theme.bg("selectedBg", `${line} `) : line;
 
-			this.listContainer.addChild(new Text(rowText, 0, 0));
-		}
-
-		// Add scroll indicator if needed
-		const scrollText = getSelectorScrollText(this.selectedIndex, this.rows.length, range);
-		if (scrollText) this.listContainer.addChild(new Text(theme.fg("muted", scrollText), 0, 0));
+			listContainer.addChild(new Text(rowText, 0, 0));
+		});
+		this.listState.appendScrollInfo(listContainer, range);
 
 		// Show loading skeleton, error message, or "no results" if empty
-		if (this.loading && this.rows.length === 0) {
-			this.listContainer.addChild(new Text(theme.fg("dim", "  ░░░░░░░░░░░░░░░░░░░░░░░░  ···"), 0, 0));
-			this.listContainer.addChild(new Text(theme.fg("dim", "  ░░░░░░░░░░░░░░░░░░  ···"), 0, 0));
+		if (this.loading && this.listState.items.length === 0) {
+			listContainer.addChild(new Text(theme.fg("dim", "  ░░░░░░░░░░░░░░░░░░░░░░░░  ···"), 0, 0));
+			listContainer.addChild(new Text(theme.fg("dim", "  ░░░░░░░░░░░░░░░░░░  ···"), 0, 0));
 		} else if (this.errorMessage) {
 			// Show error in red
 			const errorLines = this.errorMessage.split("\n");
 			for (const line of errorLines) {
-				this.listContainer.addChild(new Text(theme.fg("error", line), 0, 0));
+				listContainer.addChild(new Text(theme.fg("error", line), 0, 0));
 			}
-		} else if (this.rows.length === 0) {
-			this.listContainer.addChild(new Text(theme.fg("muted", this.emptyText()), 0, 0));
+		} else if (this.listState.items.length === 0) {
+			listContainer.addChild(new Text(theme.fg("muted", this.emptyText()), 0, 0));
 		} else {
-			const selected = this.rows[this.selectedIndex];
+			const selected = this.listState.selected;
 			if (!selected) return;
-			this.listContainer.addChild(new Spacer(1));
 			const text = interfaceText().selectors.model;
 			const detail =
 				selected.kind === "group"
@@ -656,7 +575,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 								keyHint("app.models.effortHigher", text.higherHint),
 							)
 						: text.modelName(selected.item.model.name);
-			this.listContainer.addChild(new Text(theme.fg("muted", detail), 0, 0));
+			this.appendDetail(detail);
 		}
 	}
 
@@ -674,38 +593,34 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		const kb = getKeybindings();
 		if (kb.matches(keyData, "app.models.toggleFavoritesTab")) {
 			const scopes = this.availableScopes();
-			this.setScope(scopes[(scopes.indexOf(this.scope) + 1) % scopes.length]!);
-			if (this.scopeHintText) this.scopeHintText.setText(this.getScopeHintText());
+			this.refreshScope(scopes[(scopes.indexOf(this.scope) + 1) % scopes.length]!);
 			return;
 		}
 		if (kb.matches(keyData, "app.models.toggleProvider")) {
-			const row = this.selectedRow();
+			const row = this.listState.selected;
 			this.allGroupsExpanded = !this.allGroupsExpanded;
 			this.rebuildRows(
 				row
 					? row.kind === "model"
-						? { modelKey: this.modelKey(row.item) }
+						? { modelKey: modelIdentityKey(row.item.provider, row.item.id) }
 						: { groupKey: row.group.key }
 					: undefined,
 			);
-			this.updateList();
 			return;
 		}
 		if (kb.matches(keyData, "app.models.toggleFavorite")) {
-			const selected = this.selectedRow();
+			const selected = this.listState.selected;
 			if (selected?.kind === "model") {
 				this.settingsManager.toggleModelFavorite(selected.item.provider, selected.item.model.id);
 				this.refreshFavoriteKeys();
-				const selectedKey = this.modelKey(selected.item);
 				this.allModels = this.sortModels(this.allModels);
-				this.activeModels = this.getActiveModels();
-				this.filterModels(this.searchInput.getValue(), selectedKey);
+				this.refreshScope();
 			}
 			return;
 		}
-		if (kb.matches(keyData, "app.models.effortLower") || kb.matches(keyData, "app.models.effortHigher")) {
-			const lower = kb.matches(keyData, "app.models.effortLower");
-			const selected = this.selectedRow();
+		const lower = kb.matches(keyData, "app.models.effortLower");
+		if (lower || kb.matches(keyData, "app.models.effortHigher")) {
+			const selected = this.listState.selected;
 			if (selected?.kind === "group") {
 				if (lower) this.retractGroup(selected.group);
 				else if (!selected.expanded) this.expandGroup(selected.group);
@@ -718,7 +633,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 				item.model = variants[Math.max(0, Math.min(variants.length - 1, index + (lower ? -1 : 1)))]!;
 				for (const other of [...this.allModels, ...this.scopedModelItems]) {
 					if (
-						this.modelKey(other) === this.modelKey(item) &&
+						modelIdentityKey(other.provider, other.id) === modelIdentityKey(item.provider, item.id) &&
 						other.variants?.some((model) => model.id === item.model.id)
 					)
 						other.model = item.model;
@@ -729,25 +644,13 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			// A model without effort variants: Left retracts its header and lands on it.
 			if (selected && lower && this.retractGroup(selected.group)) return;
 		}
-		// Up arrow - wrap to bottom when at top
-		if (kb.matches(keyData, "tui.select.up")) {
-			if (this.rows.length === 0) return;
-			this.selectedIndex = advanceSelectorIndex(this.selectedIndex, this.rows.length, -1, "wrap");
-			this.updateList();
-		}
-		// Down arrow - wrap to top when at bottom
-		else if (kb.matches(keyData, "tui.select.down")) {
-			if (this.rows.length === 0) return;
-			this.selectedIndex = advanceSelectorIndex(this.selectedIndex, this.rows.length, 1, "wrap");
-			this.updateList();
-		}
-		// Enter
-		else if (kb.matches(keyData, "tui.select.confirm")) {
+		if (this.listState.handleNavigation(keyData, "wrap", kb)) return;
+		if (kb.matches(keyData, "tui.select.confirm")) {
 			this.confirmSelected();
 		}
 		// Ctrl+S to set as default
 		else if (this.onSelectAsDefaultCallback && kb.matches(keyData, "app.models.save")) {
-			const selected = this.selectedRow();
+			const selected = this.listState.selected;
 			if (selected?.kind === "model") {
 				this.onSelectAsDefaultCallback(selected.item.model);
 			}
@@ -759,15 +662,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		// Pass everything else to search input
 		else {
 			this.searchInput.handleInput(keyData);
-			this.filterModels(this.searchInput.getValue());
+			this.filterModels();
 		}
-	}
-
-	private handleSelect(model: Model<any>): void {
-		this.onSelectCallback(model);
-	}
-
-	getSearchInput(): Input {
-		return this.searchInput;
 	}
 }

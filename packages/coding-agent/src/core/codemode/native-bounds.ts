@@ -1,7 +1,6 @@
 /** Bounds string, array, and regular-expression work using static linearity analysis and a linear-time PikeVM fallback. */
 
 import type { BuiltinsBudget } from "./builtins-methods.ts";
-import { utf8ByteLength } from "./lexer.ts";
 import { CodeModeLimitError, CodeModeRuntimeError, CodeModeSecurityError, CodeModeSyntaxError } from "./limits.ts";
 import { isProvablyLinearAst, parseRegExp } from "./regex-parser.ts";
 import { type CompiledPikeProgram, compilePikeProgram, execPikeVM, type SafeRegExpMatch } from "./regex-vm.ts";
@@ -51,14 +50,15 @@ export function safeRegExp(pattern: string, flags: string): RegExp {
 	return rx;
 }
 
-function getCompiledRegExp(rx: RegExp): CompiledSafeRegExp {
+function getCompiledRegExp(rx: RegExp, input: string): CompiledSafeRegExp {
 	const compiled = compiledRegExps.get(rx);
 	if (!compiled) throw new CodeModeSecurityError("Unvalidated RegExp");
+	if (input.length > MAX_REGEX_INPUT) throw new CodeModeLimitError("RegExp input limit exceeded");
 	return compiled;
 }
 
-function assertRegExpInputLimit(input: string): void {
-	if (input.length > MAX_REGEX_INPUT) throw new CodeModeLimitError("RegExp input limit exceeded");
+function regExpStart(rx: RegExp): number {
+	return Math.max(0, Math.trunc(Number(rx.lastIndex) || 0));
 }
 
 function runCompiledOnce(
@@ -78,11 +78,9 @@ function runCompiledOnce(
 
 /** Bounded RegExp.prototype.exec implementation honoring lastIndex, flags, captures, and linear work budgets. */
 export function execSafeRegExp(rx: RegExp, input: string, budget: BuiltinsBudget): BoundedRegExpMatch | null {
-	const compiled = getCompiledRegExp(rx);
-	assertRegExpInputLimit(input);
+	const compiled = getCompiledRegExp(rx, input);
 	const stateful = rx.global || rx.sticky;
-	const rawLast = stateful ? Math.trunc(Number(rx.lastIndex) || 0) : 0;
-	const startIndex = rawLast > 0 ? rawLast : 0;
+	const startIndex = stateful ? regExpStart(rx) : 0;
 	if (stateful && startIndex > input.length) {
 		rx.lastIndex = 0;
 		return null;
@@ -106,9 +104,8 @@ function coerceSearchRegExp(arg: unknown, budget: BuiltinsBudget, forceGlobal = 
 }
 
 export function searchSafeString(str: string, arg: unknown, budget: BuiltinsBudget): number {
-	const rx = coerceSearchRegExp(arg, budget, false);
-	const compiled = getCompiledRegExp(rx);
-	assertRegExpInputLimit(str);
+	const rx = coerceSearchRegExp(arg, budget);
+	const compiled = getCompiledRegExp(rx, str);
 	const savedLastIndex = rx.lastIndex;
 	try {
 		const match = runCompiledOnce(rx, compiled, str, 0, budget);
@@ -118,17 +115,42 @@ export function searchSafeString(str: string, arg: unknown, budget: BuiltinsBudg
 	}
 }
 
+/** Keep native and PikeVM matches on the same cursor, including empty Unicode matches. */
+function* globalMatches(
+	rx: RegExp,
+	compiled: CompiledSafeRegExp,
+	str: string,
+	budget: BuiltinsBudget,
+	start: number,
+	exposeCaptures: boolean,
+): IterableIterator<BoundedRegExpMatch> {
+	let native: RegExp | undefined;
+	if (compiled.mode === "native") {
+		chargeLinearRegExp(rx.source.length, str.length, budget);
+		native = new RegExp(rx.source, rx.flags);
+	}
+	let pos = start;
+	while (pos <= str.length) {
+		if (native) native.lastIndex = pos;
+		const match = compiled.mode === "native" ? native!.exec(str) : execPikeVM(compiled.program, str, pos, budget);
+		if (!match) return;
+		const length = match[0]?.length ?? 0;
+		pos = length ? match.index + length : advanceIndex(str, match.index, rx.unicode);
+		if (exposeCaptures) budget.trackAlloc(match.length + 1);
+		yield match;
+	}
+}
+
 export function matchSafeString(
 	str: string,
 	arg: unknown,
 	budget: BuiltinsBudget,
 ): BoundedRegExpMatch | string[] | null {
-	const rx = coerceSearchRegExp(arg, budget, false);
+	const rx = coerceSearchRegExp(arg, budget);
 	if (!rx.global) {
 		return execSafeRegExp(rx, str, budget);
 	}
-	const compiled = getCompiledRegExp(rx);
-	assertRegExpInputLimit(str);
+	const compiled = getCompiledRegExp(rx, str);
 	rx.lastIndex = 0;
 	if (compiled.mode === "native") {
 		chargeLinearRegExp(rx.source.length, str.length, budget);
@@ -138,17 +160,9 @@ export function matchSafeString(
 		return matches;
 	}
 	const out: string[] = [];
-	let pos = 0;
-	while (pos <= str.length) {
-		const match = execPikeVM(compiled.program, str, pos, budget);
-		if (!match) break;
-		const matchText = match[0] ?? "";
+	for (const match of globalMatches(rx, compiled, str, budget, 0, false)) {
 		budget.trackAlloc(1);
-		out.push(matchText);
-		pos =
-			matchText.length === 0
-				? advanceIndex(str, match.index, compiled.program.unicode)
-				: match.index + matchText.length;
+		out.push(match[0] ?? "");
 	}
 	rx.lastIndex = 0;
 	return out.length > 0 ? out : null;
@@ -163,39 +177,8 @@ export function matchAllSafeString(
 		throw new CodeModeRuntimeError("String.prototype.matchAll called with a non-global RegExp argument");
 	}
 	const rx = coerceSearchRegExp(arg, budget, true);
-	const compiled = getCompiledRegExp(rx);
-	assertRegExpInputLimit(str);
-	const startPos = Math.max(0, Math.trunc(Number(rx.lastIndex) || 0));
-	const source = rx.source;
-	const flags = rx.flags;
-	const unicode = rx.unicode;
-	return (function* () {
-		let pos = startPos;
-		if (compiled.mode === "native") {
-			chargeLinearRegExp(source.length, str.length, budget);
-			const clone = new RegExp(source, flags);
-			while (pos <= str.length) {
-				clone.lastIndex = pos;
-				const match = clone.exec(str);
-				if (!match) break;
-				budget.trackAlloc(match.length + 1);
-				yield match;
-				pos = match[0].length === 0 ? advanceIndex(str, match.index, unicode) : match.index + match[0].length;
-			}
-			return;
-		}
-		while (pos <= str.length) {
-			const match = execPikeVM(compiled.program, str, pos, budget);
-			if (!match) break;
-			const matchText = match[0] ?? "";
-			budget.trackAlloc(match.length + 1);
-			yield match;
-			pos =
-				matchText.length === 0
-					? advanceIndex(str, match.index, compiled.program.unicode)
-					: match.index + matchText.length;
-		}
-	})();
+	const compiled = getCompiledRegExp(rx, str);
+	return globalMatches(rx, compiled, str, budget, regExpStart(rx), true);
 }
 
 export function splitSafeString(
@@ -218,8 +201,7 @@ export function splitSafeString(
 		budget.trackAlloc(parts.length + 1);
 		return parts;
 	}
-	const compiled = getCompiledRegExp(delimiter);
-	assertRegExpInputLimit(str);
+	const compiled = getCompiledRegExp(delimiter, str);
 	if (compiled.mode === "native") {
 		chargeLinearRegExp(delimiter.source.length, str.length, budget);
 		const parts = str.split(delimiter, Math.min(limit, budget.maxAllocations + 1));
@@ -391,53 +373,21 @@ export function replaceSafeString(
 		return out.finish();
 	}
 
-	const compiled = getCompiledRegExp(searchArg);
-	assertRegExpInputLimit(str);
-	const globalReplace = all || searchArg.global;
 	let from = 0;
-	let searchPos = 0;
-	const unicode = searchArg.unicode;
-
-	if (!globalReplace) {
-		const match = execSafeRegExp(searchArg, str, budget);
-		if (match) {
-			const matched = match[0] ?? "";
-			out.append(str.slice(0, match.index));
-			emitReplacement(matched, match.slice(1), match.index, match.groups);
-			from = match.index + matched.length;
-		}
-		out.append(str.slice(from));
-		return out.finish();
-	}
-
-	if (searchArg.global) searchArg.lastIndex = 0;
-
-	const emitMatches = (nextMatch: (pos: number) => BoundedRegExpMatch | null): void => {
-		while (searchPos <= str.length) {
-			const match = nextMatch(searchPos);
-			if (!match) break;
-			const matched = match[0] ?? "";
-			out.append(str.slice(from, match.index));
-			emitReplacement(matched, match.slice(1), match.index, match.groups);
-			from = match.index + matched.length;
-			searchPos = matched.length === 0 ? advanceIndex(str, match.index, unicode) : from;
-		}
+	const emitMatch = (match: BoundedRegExpMatch) => {
+		const matched = match[0] ?? "";
+		out.append(str.slice(from, match.index));
+		emitReplacement(matched, match.slice(1), match.index, match.groups);
+		from = match.index + matched.length;
 	};
-
-	if (compiled.mode === "native") {
-		chargeLinearRegExp(searchArg.source.length, str.length, budget);
-		const gClone = new RegExp(
-			searchArg.source,
-			searchArg.flags.includes("g") ? searchArg.flags : `${searchArg.flags}g`,
-		);
-		emitMatches((pos) => {
-			gClone.lastIndex = pos;
-			return gClone.exec(str);
-		});
+	if (searchArg.global) {
+		const compiled = getCompiledRegExp(searchArg, str);
+		searchArg.lastIndex = 0;
+		for (const match of globalMatches(searchArg, compiled, str, budget, 0, false)) emitMatch(match);
 	} else {
-		emitMatches((pos) => execPikeVM(compiled.program, str, pos, budget));
+		const match = execSafeRegExp(searchArg, str, budget);
+		if (match) emitMatch(match);
 	}
-
 	out.append(str.slice(from));
 	return out.finish();
 }
@@ -452,7 +402,7 @@ export class BoundedText {
 	append(text: string): void {
 		if (!text.length) return;
 		const remaining = this.limit - this.bytes;
-		const bytes = text.length > remaining ? text.length : utf8ByteLength(text);
+		const bytes = text.length > remaining ? text.length : Buffer.byteLength(text);
 		if (bytes > remaining) {
 			throw new CodeModeLimitError(`String exceeds maximum size of ${this.limit} bytes`);
 		}

@@ -1,11 +1,13 @@
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
+import { normalizeSlashes, relativePathInside } from "../../kernel/utils/paths.ts";
 import {
 	ensureFffNodePackage,
 	isFffInstallRetryable,
 	loadAvailableFffNodePackage,
 } from "../../utils/fff-node-install.ts";
+import { hasProperties, isNonNullObject } from "../util/value-guards.ts";
 import type { SearchRouter, SearchToolKind } from "./search-router.ts";
 
 export type FffResult<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -211,21 +213,13 @@ const FFF_GITIGNORE_SKIP_DIRS = new Set([".git", "node_modules"]);
 
 let loadedFffModule: FffModule | null | undefined;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return Boolean(value) && typeof value === "object";
-}
-
-function hasProperties(value: unknown): value is Record<string, unknown> {
-	return Boolean(value) && (typeof value === "object" || typeof value === "function");
-}
-
 function isFffResult<T>(value: unknown): value is FffResult<T> {
-	if (!isRecord(value)) return false;
+	if (!isNonNullObject(value)) return false;
 	return value.ok === true || value.ok === false;
 }
 
 function isFffModule(value: unknown): value is FffModule {
-	if (!isRecord(value)) return false;
+	if (!isNonNullObject(value)) return false;
 	const fileFinder = value.FileFinder;
 	return hasProperties(fileFinder) && typeof fileFinder.create === "function";
 }
@@ -274,11 +268,23 @@ function destroyFinder(finder: FffFileFinder | undefined): void {
 	}
 }
 
-export function relativePathInside(basePath: string, targetPath: string): string | undefined {
-	const relative = path.relative(path.resolve(basePath), path.resolve(targetPath));
-	if (relative === "") return "";
-	if (relative.startsWith("..") || path.isAbsolute(relative)) return undefined;
-	return relative.split(path.sep).join("/");
+/** FFF matches a bare name at any depth and a slash-containing pattern as written. */
+export function fffGlobPattern(pattern: string): string {
+	return pattern.includes("/") ? pattern : `**/${pattern}`;
+}
+
+/** Give FFF the requested search scope, and only display results belonging to that scope. */
+export function fffSearchQuery(pattern: string, root: string, isDirectory = true, glob?: string): string {
+	const scope = root && isDirectory ? `${root}/` : root;
+	return [scope, glob && fffGlobPattern(glob), pattern].filter(Boolean).join(" ");
+}
+
+export function fffDisplayPath(raw: string, root: string, isDirectory = true): string | undefined {
+	const relativePath = normalizeSlashes(raw);
+	if (!root) return relativePath;
+	if (!isDirectory) return relativePath === root ? path.posix.basename(relativePath) : undefined;
+	const prefix = `${root}/`;
+	return relativePath.startsWith(prefix) ? relativePath.slice(prefix.length) : undefined;
 }
 
 export async function hasGitignoreInTree(rootPath: string): Promise<boolean> {

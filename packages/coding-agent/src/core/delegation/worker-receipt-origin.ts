@@ -15,6 +15,15 @@ export function captureWorkerReceiptAnchor(manager: SessionManager): WorkerRecei
 	return { sessionId: manager.getSessionId(), sessionFile: manager.getSessionFile(), leafId: manager.getLeafId() };
 }
 
+/** An in-memory receipt has no file and cannot be adopted by a persisted session. */
+export function isWorkerReceiptAnchorCurrent(
+	manager: SessionManager,
+	anchor: WorkerReceiptAnchor,
+	fromEntryId?: string,
+): boolean {
+	return manager.getSessionFile() === anchor.sessionFile && isSessionAppendAnchorCurrent(manager, anchor, fromEntryId);
+}
+
 /** Capture before admission can await. An empty branch gets an explicit, non-null lineage anchor. */
 export function captureWorkerReceiptOrigin(
 	manager: SessionManager,
@@ -25,14 +34,14 @@ export function captureWorkerReceiptOrigin(
 	if (manager.isPersistenceStateUncertain()) throw new Error("Worker receipt origin persistence is uncertain.");
 	const assertCurrent = manager.captureBranchContext();
 	const { sessionId, sessionFile } = anchor;
-	if (manager.getSessionFile() !== sessionFile || !isSessionAppendAnchorCurrent(manager, anchor)) {
+	if (!isWorkerReceiptAnchorCurrent(manager, anchor)) {
 		throw new Error("Worker receipt origin changed before capture.");
 	}
 	const leafId = anchor.leafId ?? manager.appendCustomEntry(WORKER_RECEIPT_ORIGIN_CUSTOM_TYPE, { version: 1 });
 	manager.flushBufferedEntries();
 	assertCurrent();
 	const origin = Object.freeze(workerReceiptOriginFromValue({ sessionId, sessionFile, leafId }));
-	if (manager.getSessionFile() !== sessionFile || !isSessionAppendAnchorCurrent(manager, origin)) {
+	if (!isWorkerReceiptAnchorCurrent(manager, origin)) {
 		throw new Error("Worker receipt origin changed during capture.");
 	}
 	if (manager.isPersisted() && !manager.isEntryPersisted(leafId)) {

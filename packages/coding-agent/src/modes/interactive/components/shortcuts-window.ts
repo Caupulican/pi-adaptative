@@ -1,7 +1,7 @@
 import { type Component, getKeybindings, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
-import { cardPalette, scrollDelta, scrolledOffset } from "./card-frame.ts";
+import { CardFrame } from "./card-frame.ts";
 
 export interface ShortcutRow {
 	/** The key as the operator types it, already in display form. */
@@ -34,9 +34,7 @@ const KEY_COLUMN_MAX = 30;
  */
 export class ShortcutsWindow implements Component {
 	private readonly options: ShortcutsWindowOptions;
-	private offset = 0;
-	private bodyRows = 1;
-	private totalRows = 0;
+	private readonly frame = new CardFrame();
 
 	constructor(options: ShortcutsWindowOptions) {
 		this.options = options;
@@ -46,16 +44,14 @@ export class ShortcutsWindow implements Component {
 
 	handleInput(data: string): void {
 		const keys = getKeybindings();
-		const delta = scrollDelta(data, this.bodyRows, false);
-		if (delta !== undefined) {
-			this.offset = scrolledOffset(this.offset, delta, this.totalRows, this.bodyRows);
+		if (this.frame.scroll(data, false)) {
 			this.options.requestRender();
 		} else if (keys.matches(data, "tui.select.cancel") || keys.matches(data, "tui.select.confirm"))
 			this.options.onClose();
 		else if (this.options.isCloseKey(data)) this.options.onClose();
 	}
 
-	private contentRows(inner: number): string[] {
+	private contentRows(): string[] {
 		const keyColumn = Math.min(
 			KEY_COLUMN_MAX,
 			Math.max(...this.options.sections.flatMap((section) => section.rows.map((row) => visibleWidth(row.keys))), 4),
@@ -70,33 +66,19 @@ export class ShortcutsWindow implements Component {
 				rows.push(`${theme.fg("accent", keys)}  ${theme.fg("muted", row.action)}`);
 			}
 		}
-		return rows.map((row) => truncateToWidth(row, inner, "…"));
+		return rows;
 	}
 
 	render(width: number): string[] {
-		const { surface, border } = cardPalette();
-		const inner = Math.max(1, width - 4);
-		const content = this.contentRows(inner);
-		this.totalRows = content.length;
+		const rows = this.contentRows();
 		const budget = Math.max(6, Math.floor(this.options.viewportRows() * 0.8));
-		this.bodyRows = Math.max(3, Math.min(content.length, budget - 2));
-		this.offset = Math.min(this.offset, Math.max(0, content.length - this.bodyRows));
-
-		const window = interfaceText().keys.window;
-		const title = ` ${theme.bold(theme.fg("text", window.title))} `;
-		const titleWidth = visibleWidth(` ${window.title} `);
-		const top = `${border("╭─")}${surface(title)}${border(`${"─".repeat(Math.max(0, width - 3 - titleWidth))}╮`)}`;
-
-		const more = content.length > this.bodyRows;
-		const position = more ? `${this.offset + 1}-${this.offset + this.bodyRows}/${content.length} · ↑↓ · ` : "";
-		const footer = ` ${position}${this.options.closeLabel} ${window.close} `;
-		const footerWidth = visibleWidth(footer);
-		const bottom = `${border(`╰${"─".repeat(Math.max(0, width - 3 - footerWidth))}`)}${surface(theme.fg("dim", footer))}${border("─╯")}`;
-
-		const body = content.slice(this.offset, this.offset + this.bodyRows).map((row) => {
-			const pad = " ".repeat(Math.max(0, inner - visibleWidth(row)));
-			return `${border("│")}${surface(` ${row}${pad} `)}${border("│")}`;
+		const bodyRows = Math.max(3, Math.min(rows.length, budget - 2));
+		const text = interfaceText().keys.window;
+		return this.frame.render(width, {
+			title: ` ${theme.bold(theme.fg("text", text.title))} `,
+			rows,
+			bodyRows,
+			hints: `${rows.length > bodyRows ? "↑↓ · " : ""}${this.options.closeLabel} ${text.close}`,
 		});
-		return [top, ...body, bottom];
 	}
 }

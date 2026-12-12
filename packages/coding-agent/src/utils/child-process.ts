@@ -213,12 +213,14 @@ export interface ChildProcessTerminationResult {
 
 /**
  * Wait for a child terminal event while converting abort/deadline events into a
- * tracked process-tree termination. No PID polling or detached killer process is used.
+ * tracked process-tree termination. For an owned group the deadline extends through its final exit.
  */
 export async function waitForChildProcessWithTermination(
 	child: ChildProcess,
 	options: ChildProcessTerminationOptions = {},
+	waitForGroup?: (signal: AbortSignal) => Promise<void>,
 ): Promise<ChildProcessTerminationResult> {
+	const group = waitForGroup && new AbortController();
 	let forceSettle: ForceChildProcessSettlement = () => {};
 	const terminal = waitForChildProcessInternal(child, (force) => {
 		forceSettle = force;
@@ -227,8 +229,12 @@ export async function waitForChildProcessWithTermination(
 	let timeout: NodeJS.Timeout | undefined;
 	const onDiagnostic = options.onDiagnostic ?? ((message: string) => console.error(message));
 	const requestTermination = (nextReason: "aborted" | "timeout") => {
-		if (reason !== undefined || child.exitCode !== null || child.signalCode !== null) return;
+		if (reason !== undefined) return;
+		const exited = child.exitCode !== null || child.signalCode !== null;
+		if (exited && !group) return;
 		reason = nextReason;
+		group?.abort();
+		if (exited) return;
 		void killTree(child, { graceMs: options.killGraceMs, onDiagnostic }).then(
 			() => forceSettle(),
 			() => forceSettle(),
@@ -245,6 +251,7 @@ export async function waitForChildProcessWithTermination(
 	}
 	try {
 		const code = await terminal;
+		if (group && waitForGroup) await waitForGroup(group.signal);
 		return { code, reason: reason ?? "exited" };
 	} finally {
 		if (timeout) clearTimeout(timeout);

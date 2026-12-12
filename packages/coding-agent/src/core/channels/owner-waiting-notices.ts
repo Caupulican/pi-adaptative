@@ -170,15 +170,12 @@ export class OwnerWaitingNotices {
 		}
 		this.listening = view !== undefined;
 		const waiting = new Set(view?.calls.map((call) => call.key));
-		for (const [key, pushKey] of this.told) {
-			if (waiting.has(key)) continue;
-			this.told.delete(key);
-			this.pendingRetractions.add(pushKey);
-		}
-		for (const [key, pushKey] of this.attempted) {
-			if (waiting.has(key)) continue;
-			this.attempted.delete(key);
-			this.pendingRetractions.add(pushKey);
+		for (const notices of [this.told, this.attempted]) {
+			for (const [key, pushKey] of notices) {
+				if (waiting.has(key)) continue;
+				notices.delete(key);
+				this.pendingRetractions.add(pushKey);
+			}
 		}
 		let nextAt: number | undefined;
 		for (const pushKey of [...this.pendingRetractions]) {

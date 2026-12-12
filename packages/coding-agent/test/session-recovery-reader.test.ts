@@ -6,7 +6,11 @@ import { describe, expect, it, vi } from "vitest";
 import { MAX_RETAINED_TOOL_RESULT_DETAILS_BYTES } from "../src/kernel/session/message-retention.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import type { SessionEntry } from "../src/kernel/session/session-entries.ts";
-import { retainedStringChars, visitSessionEntriesAsync } from "../src/kernel/session/session-file-reading.ts";
+import {
+	loadEntriesFromFileInternal,
+	retainedStringChars,
+	visitSessionEntriesAsync,
+} from "../src/kernel/session/session-file-reading.ts";
 import { stageSessionFile } from "../src/kernel/session/session-file-writing.ts";
 import { stringifySessionJson } from "../src/kernel/session/session-json.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
@@ -194,7 +198,7 @@ describe("cold session payload retention", () => {
 	});
 });
 
-describe("strict asynchronous recovery snapshots", () => {
+describe("strict recovery snapshots", () => {
 	it.each([
 		{ name: "malformed excluded row", tail: "{not-json}\n", error: /malformed JSONL/ },
 		{ name: "incomplete excluded tail", tail: '{"type":"custom","customType":"other"}', error: /incomplete JSONL/ },
@@ -214,6 +218,9 @@ describe("strict asynchronous recovery snapshots", () => {
 				published = true;
 				return candidates;
 			};
+			expect(() => loadEntriesFromFileInternal(fixture.file, { requireComplete: true, maxLineChars: 512 })).toThrow(
+				error,
+			);
 			await expect(readThenPublish()).rejects.toThrow(error);
 			expect(published).toBe(false);
 		} finally {

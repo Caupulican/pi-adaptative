@@ -33,22 +33,22 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { sessionsDir } from "../../kernel/storage/paths.ts";
 import type { AuthStorage } from "../auth-storage.ts";
 import { realPathIdentity } from "../autonomy/path-scope.ts";
+import { sharedExhaustions } from "../billing-failover-controller.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import { accountModelCatalogOf } from "../model-router/account-models.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
 import { openSubscriptionAllowance } from "../provider-admission/subscription-allowance.ts";
-import { type AwayMeteredRunHold, awayMeteredRunReserved } from "../routines/away-metered-runs.ts";
-import { awayRunMetered } from "../routines/away-routine-admission.ts";
+import { type AwayMeteredRunHold, awaySpendGate } from "../routines/away-metered-runs.ts";
 import { awaySpendMicros, type RoutineAwayChargesRead, routineAwaySpendRoom } from "../routines/routine-away-spend.ts";
 import { SettingsManager } from "../settings-manager.ts";
 import { isSystemOneEnabled, systemOneAccessFromSession } from "../system-one/access.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import { readWatchCommandBase, watchCommandEnvironment } from "../watches/watch-command-base.ts";
-import { recordBotAwayCharge, withBotAwayChargesReach } from "./bot-away-charges.ts";
+import { botAwayChargeWarning, recordBotAwayCharge, withBotAwayChargesReach } from "./bot-away-charges.ts";
 import { botChargesHeld } from "./bot-charges-held.ts";
-import { type BotModelFacts, botModelRefusal, sharedExhaustions } from "./bot-model-admission.ts";
+import { type BotModelFacts, botModelRefusal } from "./bot-model-admission.ts";
 import type { BotModelRefusal } from "./bot-model-refusal.ts";
 import type { BotSender, BotSessionHostPorts } from "./bot-session-host-ports.ts";
 import type { BotSpendCeiling } from "./bot-session-turns.ts";
@@ -134,14 +134,7 @@ export function botProcessSources(input: BotProcessSourcesInput): BotProcessSour
 		const nowMs = awayClock.now();
 		return routineAwaySpendRoom(
 			store.listRoutineOccurrences(),
-			{
-				maxUsdPerRun: away.maxUsdPerRun,
-				maxUsdPerDay: away.maxUsdPerDay,
-				otherCharges: input.otherAwayCharges(nowMs, aside),
-				// The routines' runs away are charged as every host of the bound charges them: metered runs and reserved ones.
-				spendsMetered: (definition) => awayRunMetered(definition.executionSnapshot?.savedIntent, modelRegistry),
-				reservedMetered: awayMeteredRunReserved(agentDir),
-			},
+			awaySpendGate(input, away, input.otherAwayCharges(nowMs, aside)),
 			nowMs,
 		);
 	};
@@ -205,17 +198,7 @@ export function botProcessSources(input: BotProcessSourcesInput): BotProcessSour
 								: 0,
 					at: awayClock.now(),
 				});
-				if (setAside) {
-					const text = interfaceText();
-					input.report(
-						text.botTeam.botAwayChargesSetAside(
-							setAside.file,
-							setAside.to,
-							setAside.reason,
-							text.reports.formats.dateTime(new Date(setAside.until).toISOString()),
-						),
-					);
-				}
+				if (setAside) input.report(botAwayChargeWarning(interfaceText(), setAside));
 				return "persisted";
 			},
 			// The roots' session files hold the charges made while a root hosted the bot; the ledger the daemon's own.

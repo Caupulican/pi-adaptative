@@ -2,6 +2,7 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { interfaceText } from "../language/interface-text.ts";
 import type { ModelToolProbe } from "../models/adaptation-store.ts";
 import type { StoredFitnessReport } from "../models/fitness-store.ts";
+import { formatModelRef } from "../models/model-identity.ts";
 import { evaluateSurfaceFitness, type FitnessGatedSurface } from "./fitness-gate.ts";
 
 /**
@@ -27,6 +28,7 @@ export interface RouterCalibrationRow {
 	readonly subscription: boolean;
 	/** When the fitness report was recorded on this host; absent when never probed. */
 	readonly fitnessAt?: string;
+	readonly totalCostUsd?: number;
 	readonly toolProbe?: ModelToolProbe["status"];
 	readonly toolProbedAt?: string;
 	readonly surfaces: Readonly<Record<FitnessGatedSurface, RouterCalibrationState>>;
@@ -79,7 +81,7 @@ export function describeRouterCalibration(
 ): RouterCalibrationRow[] {
 	const now = deps.now ?? new Date();
 	return models.map((model) => {
-		const ref = `${model.provider}/${model.id}`;
+		const ref = formatModelRef(model);
 		const report = deps.fitnessReports.find((entry) => entry.model === ref);
 		const probe = deps.toolProbe(model);
 		const staleReason = staleReasonFor(model, report, probe, now);
@@ -98,7 +100,7 @@ export function describeRouterCalibration(
 		return {
 			ref,
 			subscription: deps.isSubscription(model),
-			...(report ? { fitnessAt: report.at } : {}),
+			...(report ? { fitnessAt: report.at, totalCostUsd: report.report.totalCostUsd } : {}),
 			...(probe ? { toolProbe: probe.status, toolProbedAt: probe.probedAt } : {}),
 			surfaces,
 			...(staleReason ? { staleReason } : {}),

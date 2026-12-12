@@ -93,6 +93,15 @@ export interface ModelRegistryContract {
 	unregisterProviders(providerNames: Iterable<string>): void;
 }
 
+export async function requestAuthOrThrow(
+	registry: Pick<ModelRegistryContract, "getApiKeyAndHeaders">,
+	model: Model<Api>,
+) {
+	const result = await registry.getApiKeyAndHeaders(model);
+	if (!result.ok) throw new Error(result.error);
+	return result;
+}
+
 export function cloneProviderConfigInput(config: ProviderConfigInput): ProviderConfigInput {
 	return {
 		...config,

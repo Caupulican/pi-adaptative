@@ -10,7 +10,10 @@ function encodedJson(value: unknown): string {
 	return Buffer.from(JSON.stringify(value)).toString("base64url");
 }
 
-async function signedIdToken(privateKey: CryptoKey, claims: Record<string, unknown>): Promise<string> {
+async function signedIdToken(
+	privateKey: Parameters<typeof crypto.subtle.sign>[1],
+	claims: Record<string, unknown>,
+): Promise<string> {
 	const header = encodedJson({ alg: "RS256", kid: "fixture-key", typ: "JWT" });
 	const payload = encodedJson(claims);
 	const signature = await crypto.subtle.sign(
@@ -185,11 +188,17 @@ describe("bounded xAI OAuth transport", () => {
 		},
 	);
 
-	it("preserves the caller's cancellation reason", async () => {
+	it.each(["before", "during"])("preserves the caller's cancellation reason %s fetch", async (when) => {
 		const controller = new AbortController();
 		const reason = new Error("refresh lease lost");
-		controller.abort(reason);
+		if (when === "before") controller.abort(reason);
+		const fetchMock = vi.fn(async () => {
+			controller.abort(reason);
+			throw new Error("transport interrupted");
+		});
+		vi.stubGlobal("fetch", fetchMock);
 		await expect(refreshXaiToken("refresh", { signal: controller.signal })).rejects.toBe(reason);
+		expect(fetchMock).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
 	});
 
 	it("refreshes a stored session without consulting unrelated interactive overrides", async () => {

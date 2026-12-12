@@ -26,12 +26,14 @@ export class SummarizerCallError extends Error {
 	}
 }
 
+/** Settle through the scheduler once, then account only for terminal failures. A publication can name its diagnostic separately. */
 export function settleJobFailure(
 	host: Pick<CoordinatorHost, "run" | "batch">,
 	job: TranscriptSummaryJob,
 	outcome: Extract<JobOutcome, { kind: "stale" | "fail" }>,
 	now: number,
 	returnClaim = false,
+	recordReason?: string,
 ): void {
 	const scheduler = host.run.scheduler;
 	if (!scheduler) return;
@@ -43,7 +45,11 @@ export function settleJobFailure(
 	}
 	const next = scheduler.failJob(job.id, outcome.failure, now, { returnClaim });
 	if (next?.state === "failed") {
-		host.batch.recordFailure(job, next.lastError?.reason ?? outcome.failure.kind, outcome.failure.message);
+		host.batch.recordFailure(
+			job,
+			recordReason ?? next.lastError?.reason ?? outcome.failure.kind,
+			outcome.failure.message,
+		);
 		host.batch.countTerminal("failed", job, next.lastError?.reason ?? outcome.failure.kind, outcome.failure.message);
 	}
 }
@@ -75,20 +81,29 @@ export function thrownPublicationFailureOf(
 	return failure;
 }
 
-export function settlePublicationFailureOf(
-	host: Pick<CoordinatorHost, "live" | "settleAborted" | "run" | "settleFailure" | "ports" | "returnsClaim">,
+/** The claim that survived the publication step alone may use its result or settle its failure. */
+export function settlePublicationOf(
+	host: Pick<CoordinatorHost, "live" | "run" | "batch" | "ports">,
 	job: TranscriptSummaryJob,
 	token: TranscriptSummaryClaimToken,
 	epoch: number,
 	paidCall: boolean,
-	failure: TranscriptSummaryFailure,
-): void {
+	result: DependencyVerdict | Extract<JobOutcome, { kind: "fail" }>,
+): Extract<TranscriptLineageSpansResult, { status: "ok" }> | undefined {
 	if (!host.live(epoch)) {
-		host.settleAborted(token, epoch);
-		return;
+		settleAbortedJob(host, token, epoch);
+		return undefined;
 	}
-	if (!host.run.scheduler?.ownsClaim(token)) return;
-	host.settleFailure(job, { kind: "fail", failure }, host.ports.now(), host.returnsClaim(job, paidCall));
+	if (!host.run.scheduler?.ownsClaim(token)) return undefined;
+	if (result.kind === "covered") return result.live;
+	const outcome =
+		result.kind === "not_covered"
+			? { kind: "stale" as const, reason: `${result.reason} (at publication)` }
+			: result.kind === "unanswered"
+				? result.outcome
+				: result;
+	settleJobFailure(host, job, outcome, host.ports.now(), returnsClaimOf(host, job, paidCall));
+	return undefined;
 }
 
 export async function readLiveDependencyOf(
@@ -110,33 +125,6 @@ export async function readLiveDependencyOf(
 	}
 	const outcome = host.failureFor(live);
 	return outcome.kind === "fail" ? { kind: "unanswered", outcome } : { kind: "not_covered", reason: outcome.reason };
-}
-
-export async function readPublishedDependencyOf(
-	host: Pick<
-		CoordinatorHost,
-		"readLiveDependency" | "live" | "settleAborted" | "run" | "settleFailure" | "ports" | "returnsClaim"
-	>,
-	job: TranscriptSummaryJob,
-	token: TranscriptSummaryClaimToken,
-	node: TranscriptSummaryNode,
-	epoch: number,
-	paidCall: boolean,
-): Promise<Extract<TranscriptLineageSpansResult, { status: "ok" }> | undefined> {
-	const verdict = await host.readLiveDependency(node);
-	if (!host.live(epoch)) {
-		host.settleAborted(token, epoch);
-		return undefined;
-	}
-	if (!host.run.scheduler?.ownsClaim(token)) return undefined;
-	if (verdict.kind === "covered") return verdict.live;
-	host.settleFailure(
-		job,
-		verdict.kind === "unanswered" ? verdict.outcome : { kind: "stale", reason: `${verdict.reason} (at publication)` },
-		host.ports.now(),
-		host.returnsClaim(job, paidCall),
-	);
-	return undefined;
 }
 
 export function returnsClaimOf(

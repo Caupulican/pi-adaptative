@@ -153,9 +153,7 @@ export function streamProxy(
 			}
 		};
 
-		if (options.signal) {
-			options.signal.addEventListener("abort", abortHandler);
-		}
+		options.signal?.addEventListener("abort", abortHandler);
 
 		try {
 			const response = await fetch(`${options.proxyUrl}/api/stream`, {
@@ -189,37 +187,17 @@ export function streamProxy(
 			const decoder = new TextDecoder();
 			const lines = new StreamingLineDecoder(64 * 1024 * 1024);
 
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-
-				if (options.signal?.aborted) {
-					throw new Error("Request aborted by user");
-				}
-
-				for (const line of lines.push(decoder.decode(value, { stream: true }))) {
-					pushProxyLine(line);
-				}
+			for (;;) {
+				const chunk = await reader.read();
+				if (!chunk.done && options.signal?.aborted) throw new Error("Request aborted by user");
+				for (const line of lines.pushBytes(decoder, chunk)) pushProxyLine(line);
+				if (chunk.done) break;
 			}
 
-			for (const line of lines.push(decoder.decode())) {
-				pushProxyLine(line);
-			}
-			const finalLine = lines.finish();
-			if (finalLine) pushProxyLine(finalLine);
-
-			if (options.signal?.aborted) {
-				throw new Error("Request aborted by user");
-			}
-
-			if (!terminalPushed) {
-				finalizeStreamingContent(partial);
-				partial.stopReason = "error";
-				partial.errorMessage = "stream ended before terminal event";
-				stream.push({ type: "error", reason: "error", error: partial });
-			}
-			stream.end();
+			if (options.signal?.aborted) throw new Error("Request aborted by user");
+			if (!terminalPushed) throw new Error("stream ended before terminal event");
 		} catch (error) {
+			if (!options.signal?.aborted) void reader?.cancel().catch(() => {});
 			const errorMessage = error instanceof Error ? error.message : String(error);
 			const reason = options.signal?.aborted ? "aborted" : "error";
 			finalizeStreamingContent(partial);
@@ -230,11 +208,10 @@ export function streamProxy(
 				reason,
 				error: partial,
 			});
-			stream.end();
 		} finally {
-			if (options.signal) {
-				options.signal.removeEventListener("abort", abortHandler);
-			}
+			stream.end();
+			options.signal?.removeEventListener("abort", abortHandler);
+			reader?.releaseLock();
 		}
 	})();
 
@@ -253,69 +230,28 @@ function processProxyEvent(
 			return { type: "start", partial };
 
 		case "text_start":
-			partial.content[proxyEvent.contentIndex] = createStreamingTextContent("text");
-			return { type: "text_start", contentIndex: proxyEvent.contentIndex, partial };
-
-		case "text_delta": {
-			const content = partial.content[proxyEvent.contentIndex];
-			if (content?.type === "text") {
-				textBuffers.get(content)?.append(proxyEvent.delta);
-				return {
-					type: "text_delta",
-					contentIndex: proxyEvent.contentIndex,
-					delta: proxyEvent.delta,
-					partial,
-				};
-			}
-			throw new Error("Received text_delta for non-text content");
+		case "thinking_start": {
+			const { type, contentIndex } = proxyEvent;
+			partial.content[contentIndex] = createStreamingTextContent(type === "text_start" ? "text" : "thinking");
+			return { type, contentIndex, partial };
 		}
 
-		case "text_end": {
-			const content = partial.content[proxyEvent.contentIndex];
-			if (content?.type === "text") {
-				finalizeStreamingText(content);
-				content.textSignature = proxyEvent.contentSignature;
-				return {
-					type: "text_end",
-					contentIndex: proxyEvent.contentIndex,
-					content: content.text,
-					partial,
-				};
-			}
-			throw new Error("Received text_end for non-text content");
-		}
-
-		case "thinking_start":
-			partial.content[proxyEvent.contentIndex] = createStreamingTextContent("thinking");
-			return { type: "thinking_start", contentIndex: proxyEvent.contentIndex, partial };
-
-		case "thinking_delta": {
-			const content = partial.content[proxyEvent.contentIndex];
-			if (content?.type === "thinking") {
-				textBuffers.get(content)?.append(proxyEvent.delta);
-				return {
-					type: "thinking_delta",
-					contentIndex: proxyEvent.contentIndex,
-					delta: proxyEvent.delta,
-					partial,
-				};
-			}
-			throw new Error("Received thinking_delta for non-thinking content");
-		}
-
+		case "text_delta":
+		case "thinking_delta":
+		case "text_end":
 		case "thinking_end": {
-			const content = partial.content[proxyEvent.contentIndex];
-			if (content?.type === "thinking") {
-				finalizeStreamingText(content);
-				content.thinkingSignature = proxyEvent.contentSignature;
-				return {
-					type: "thinking_end",
-					contentIndex: proxyEvent.contentIndex,
-					content: content.thinking,
-					partial,
-				};
+			const { type, contentIndex } = proxyEvent;
+			const expected = type === "text_delta" || type === "text_end" ? "text" : "thinking";
+			const content = partial.content[contentIndex];
+			if (content?.type !== expected) throw new Error(`Received ${type} for non-${expected} content`);
+			if (type === "text_delta" || type === "thinking_delta") {
+				textBuffers.get(content)?.append(proxyEvent.delta);
+				return { type, contentIndex, delta: proxyEvent.delta, partial };
 			}
-			throw new Error("Received thinking_end for non-thinking content");
+			finalizeStreamingText(content);
+			if (content.type === "text") content.textSignature = proxyEvent.contentSignature;
+			else content.thinkingSignature = proxyEvent.contentSignature;
+			return { type, contentIndex, content: content.type === "text" ? content.text : content.thinking, partial };
 		}
 
 		case "toolcall_start": {
@@ -390,14 +326,11 @@ function processProxyEvent(
 	}
 }
 
-function createStreamingTextContent(type: "text"): TextContent;
-function createStreamingTextContent(type: "thinking"): ThinkingContent;
 function createStreamingTextContent(type: "text" | "thinking"): TextContent | ThinkingContent {
 	const buffer = new StreamingTextBuffer();
 	const content =
 		type === "text" ? ({ type, text: "" } satisfies TextContent) : ({ type, thinking: "" } satisfies ThinkingContent);
-	const field = type === "text" ? "text" : "thinking";
-	Object.defineProperty(content, field, {
+	Object.defineProperty(content, type, {
 		configurable: true,
 		enumerable: true,
 		get: () => buffer.materialize(),
@@ -409,8 +342,7 @@ function createStreamingTextContent(type: "text" | "thinking"): TextContent | Th
 function finalizeStreamingText(content: TextContent | ThinkingContent): void {
 	const buffer = textBuffers.get(content);
 	if (!buffer) return;
-	const field = content.type === "text" ? "text" : "thinking";
-	Object.defineProperty(content, field, {
+	Object.defineProperty(content, content.type, {
 		configurable: true,
 		enumerable: true,
 		value: buffer.materialize(),

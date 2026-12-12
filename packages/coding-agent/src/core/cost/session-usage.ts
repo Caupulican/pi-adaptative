@@ -1,7 +1,6 @@
 /**
- * Reads a session file's auto-learn session id and aggregates whole-session usage from its entries, counting each spawned or semantic report once.
+ * Aggregates whole-session usage from its entries, counting each spawned or semantic report once.
  */
-import * as fs from "node:fs";
 import type { Usage } from "@caupulican/pi-ai";
 import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import { addUsage, createEmptyUsage, getSessionEntryUsage } from "../../kernel/usage.ts";
@@ -10,12 +9,20 @@ import { type UsageReceiptReport, usageOfReceipt, usageReceiptOf } from "./usage
 import {
 	BOT_SESSION_USAGE_LABEL,
 	isMaintenanceUsageRoute,
+	resolveSemanticUsageEntry,
 	SEMANTIC_USAGE_CUSTOM_TYPE,
 	type SemanticAccountingReport,
 	type SemanticUsageReport,
 	SPAWNED_USAGE_CUSTOM_TYPE,
 	type SpawnedUsageReport,
+	semanticUsageRole,
 } from "./usage-records.ts";
+
+function claimReportId(seen: Set<string>, id: string): boolean {
+	if (seen.has(id)) return false;
+	seen.add(id);
+	return true;
+}
 
 /** Durable direct usage for the session token counter, including each separately billed tool or maintenance receipt once. */
 export function directSessionUsage(entry: SessionEntry, seen: Set<string>): Usage | undefined {
@@ -24,10 +31,9 @@ export function directSessionUsage(entry: SessionEntry, seen: Set<string>): Usag
 	if (
 		!report ||
 		(report.route !== "system_one_tool" && !isMaintenanceUsageRoute(report.route)) ||
-		seen.has(report.reportId)
+		!claimReportId(seen, report.reportId)
 	)
 		return undefined;
-	seen.add(report.reportId);
 	return report.usage;
 }
 
@@ -73,27 +79,43 @@ export function chargedRangeOf(report: SpawnedUsageReport | undefined): ChargedR
 		: undefined;
 }
 
-export function readAutoLearnSessionIdFromFile(filePath: string): string | undefined {
-	let fd: number | undefined;
-	try {
-		fd = fs.openSync(filePath, "r");
-		const buffer = Buffer.alloc(64 * 1024);
-		const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
-		const firstLine = buffer.toString("utf8", 0, bytesRead).split("\n", 1)[0]?.trim();
-		if (!firstLine) return undefined;
-		const header = JSON.parse(firstLine) as Record<string, unknown>;
-		return header.type === "session" && typeof header.id === "string" ? header.id : undefined;
-	} catch {
-		return undefined;
-	} finally {
-		if (fd !== undefined) {
-			try {
-				fs.closeSync(fd);
-			} catch {
-				// Ignore close errors
-			}
-		}
+/** A bot's ranges count as a union. Other reports share an id namespace with usage receipts. */
+function takeSpawnedReport(report: SpawnedUsageReport, seen: Set<string>, ranges: ChargedRanges) {
+	const range = chargedRangeOf(report);
+	if (range) {
+		const usage = ranges.take(range, report.usage);
+		if (!usage) return undefined;
+		return usage === report.usage ? report : { ...report, usage };
 	}
+	return !report.reportId || claimReportId(seen, report.reportId) ? report : undefined;
+}
+
+export function createSessionReportCharges() {
+	return {
+		seenSubagentReportIds: new Set<string>(),
+		seenSemanticReportIds: new Set<string>(),
+		chargedRanges: new ChargedRanges(),
+	};
+}
+
+/** The charge a session or task cost reader has not counted yet. Only a valid semantic row claims its id. */
+export function takeSessionReport(entry: SessionEntry, charges: ReturnType<typeof createSessionReportCharges>) {
+	if (entry.type !== "custom") return undefined;
+	const { seenSubagentReportIds, seenSemanticReportIds, chargedRanges } = charges;
+	if (entry.customType === SPAWNED_USAGE_CUSTOM_TYPE) {
+		const recorded = entry.data as SpawnedUsageReport | undefined;
+		if (!recorded) return undefined;
+		const report = takeSpawnedReport(recorded, seenSubagentReportIds, chargedRanges);
+		return report && { kind: "spawned" as const, report };
+	}
+	const receipt = usageReceiptOf(entry);
+	if (receipt) {
+		if (!claimReportId(seenSubagentReportIds, receipt.reportId)) return undefined;
+		return { kind: "receipt" as const, receipt };
+	}
+	const semantic = resolveSemanticUsageEntry(entry);
+	if (!semantic || !claimReportId(seenSemanticReportIds, semantic.report.reportId)) return undefined;
+	return { kind: "semantic" as const, ...semantic };
 }
 
 /** What one share of a session's cumulative usage was spent on, as the record that holds it names it. */
@@ -116,7 +138,7 @@ export type CumulativeUsageShare =
  */
 export function isBackgroundShare(share: CumulativeUsageShare): boolean {
 	if (share.kind === "direct") return false;
-	return share.kind !== "semantic" || share.report.route === "history_summary";
+	return share.kind !== "semantic" || semanticUsageRole(share.report) === "icm";
 }
 
 /**
@@ -225,9 +247,7 @@ function forEachCumulativeShare(
 	overflow: Usage | undefined,
 	visit: (usage: Usage, share: CumulativeUsageShare, index?: number) => void,
 ): void {
-	const seenSpawnedReportIds = new Set<string>();
-	const seenSemanticReportIds = new Set<string>();
-	const ranges = new ChargedRanges();
+	const { seenSubagentReportIds, seenSemanticReportIds, chargedRanges } = createSessionReportCharges();
 	for (const [index, entry] of entries.entries()) {
 		const usage = getSessionEntryUsage(entry);
 		const receipt = usageReceiptOf(entry);
@@ -236,32 +256,19 @@ function forEachCumulativeShare(
 		} else if (entry.type === "custom" && entry.customType === SPAWNED_USAGE_CUSTOM_TYPE) {
 			const data = entry.data as SpawnedUsageReport | undefined;
 			if (!data?.usage || !isUsage(data.usage)) continue;
-			const range = chargedRangeOf(data);
-			if (range) {
-				const open = ranges.take(range, data.usage);
-				if (open) visit(open, { kind: "spawned", report: data }, index);
-				continue;
-			}
-			if (data.reportId) {
-				if (seenSpawnedReportIds.has(data.reportId)) continue;
-				seenSpawnedReportIds.add(data.reportId);
-			}
-			visit(data.usage, { kind: "spawned", report: data }, index);
+			const open = takeSpawnedReport(data, seenSubagentReportIds, chargedRanges);
+			if (open) visit(open.usage, { kind: "spawned", report: data }, index);
 		} else if (receipt) {
-			if (seenSpawnedReportIds.has(receipt.reportId)) continue;
-			seenSpawnedReportIds.add(receipt.reportId);
+			if (!claimReportId(seenSubagentReportIds, receipt.reportId)) continue;
 			visit(usageOfReceipt(receipt), { kind: "receipt", receipt }, index);
 		} else if (entry.type === "custom" && entry.customType === SEMANTIC_USAGE_CUSTOM_TYPE) {
 			const data = entry.data as SemanticAccountingReport | undefined;
-			if (!data?.usage || !isUsage(data.usage) || !data.reportId || seenSemanticReportIds.has(data.reportId))
-				continue;
-			seenSemanticReportIds.add(data.reportId);
+			if (!data?.reportId || !isUsage(data.usage) || !claimReportId(seenSemanticReportIds, data.reportId)) continue;
 			visit(data.usage, { kind: "semantic", report: data }, index);
 		}
 	}
 	for (const report of pending) {
-		if (seenSemanticReportIds.has(report.reportId) || !isUsage(report.usage)) continue;
-		seenSemanticReportIds.add(report.reportId);
+		if (!isUsage(report.usage) || !claimReportId(seenSemanticReportIds, report.reportId)) continue;
 		visit(report.usage, { kind: "semantic", report });
 	}
 	// Paid history spend the bounded journal had no room for: live only.

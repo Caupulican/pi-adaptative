@@ -6,6 +6,7 @@
 
 import { createConnection, type Socket } from "node:net";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { computeRetryDelayMs } from "../../kernel/reliability/retry.ts";
 import type { JobFrame, LinkPeerListener } from "./job-protocol.ts";
 import {
 	commonFeatures,
@@ -29,8 +30,7 @@ import { LINK_FEATURES, LinkFraming, negotiateFeatures, SEALED_FEATURE, SealedLi
 
 const HANDSHAKE_MS = 10_000;
 const SILENCE_MS = 60_000;
-const RETRY_BASE_MS = 1000;
-const RETRY_MAX_MS = 60_000;
+const RECONNECT_BACKOFF = { baseDelayMs: 500, maxDelayMs: 30_000, jitterRatio: 1 };
 
 export type LinkState =
 	| {
@@ -164,9 +164,7 @@ export class LinkClient {
 		this.framing = undefined;
 		this.events.state({ state: "waiting", reason });
 		if (this.stopped || permanent) return;
-		this.attempt++;
-		const step = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(this.attempt - 1, 10));
-		this.retry = setTimeout(() => this.connect(), Math.round(step / 2 + Math.random() * (step / 2)));
+		this.retry = setTimeout(() => this.connect(), computeRetryDelayMs(RECONNECT_BACKOFF, ++this.attempt));
 		this.retry.unref();
 	}
 

@@ -1,4 +1,5 @@
 import type { SessionEntry, SessionManager } from "../kernel/node.ts";
+import { sessionEntryDescendsFrom } from "../kernel/session/session-tree.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
 export type SessionSnapshotPayload<ValueKey extends string, Value extends object> = {
@@ -7,16 +8,62 @@ export type SessionSnapshotPayload<ValueKey extends string, Value extends object
 	[Key in ValueKey]: Value;
 };
 
-export interface SessionSnapshotCodec<Value extends object, ValueKey extends string> {
+/** A decoder that already returns a detached value needs no separate guard or second pass. */
+export type SessionSnapshotCodec<Value extends object, ValueKey extends string> = {
 	customType: string;
 	valueKey: ValueKey;
-	isValue(value: unknown): value is Value;
-	clone(value: Value): Value;
+} & (
+	| { isValue(value: unknown): value is Value; clone(value: Value): Value }
+	| { normalize: (value: unknown) => Value }
+);
+
+function cloneSnapshotValue<Value extends object>(codec: SessionSnapshotCodec<Value, string>, value: Value): Value {
+	return "normalize" in codec ? codec.normalize(value) : codec.clone(value);
 }
 
 export interface SessionBranchEntrySource {
 	getBranch?: () => readonly SessionEntry[];
 	getEntries?: () => readonly SessionEntry[];
+}
+
+/** Identity of a live session across appends and branch navigation. A manager can switch files in place. */
+export interface SessionBinding {
+	readonly session: SessionManager;
+	readonly sessionId: string;
+	readonly sessionFile: string | undefined;
+}
+
+export function persistedSessionFile(
+	manager: Pick<SessionManager, "isPersisted" | "getSessionFile">,
+): string | undefined {
+	return manager.isPersisted() ? manager.getSessionFile() : undefined;
+}
+
+export function captureSessionBinding(session: SessionManager): SessionBinding {
+	return { session, sessionId: session.getSessionId(), sessionFile: session.getSessionFile() };
+}
+
+export function isSessionBindingCurrent(session: SessionManager, binding: SessionBinding): boolean {
+	return (
+		session === binding.session &&
+		session.getSessionId() === binding.sessionId &&
+		session.getSessionFile() === binding.sessionFile
+	);
+}
+
+/** Live work expires on disposal, manager replacement, or branch departure on the same manager. */
+export function captureActiveSessionBranch(
+	host: { isDisposed(): boolean; getSessionManager(): SessionManager },
+	manager: SessionManager,
+	changed: string,
+	disposed = changed,
+): () => void {
+	const assertBranch = manager.captureBranchContext();
+	return () => {
+		if (host.isDisposed()) throw new Error(disposed);
+		if (host.getSessionManager() !== manager) throw new Error(changed);
+		assertBranch();
+	};
 }
 
 export interface SessionAppendAnchor {
@@ -26,14 +73,14 @@ export interface SessionAppendAnchor {
 
 /** Appended evidence remains in its owning branch; sibling navigation invalidates the anchor. */
 export function isSessionAppendAnchorCurrent(
-	manager: Pick<SessionManager, "getSessionId" | "getLeafId" | "getEntry">,
+	manager: Pick<SessionManager, "getSessionId" | "getLeafId" | "getEntry" | "getEntryCount">,
 	anchor: SessionAppendAnchor,
+	fromEntryId?: string,
 ): boolean {
 	if (manager.getSessionId() !== anchor.sessionId) return false;
-	if (anchor.leafId === null) return manager.getLeafId() === null;
-	let cursor = manager.getLeafId();
-	while (cursor && cursor !== anchor.leafId) cursor = manager.getEntry(cursor)?.parentId ?? null;
-	return cursor === anchor.leafId;
+	const leaf = fromEntryId ?? manager.getLeafId();
+	if (anchor.leafId === null) return leaf === null;
+	return leaf !== null && sessionEntryDescendsFrom(manager, leaf, anchor.leafId);
 }
 
 type VersionOneSnapshotPayload = Record<string, unknown> & { version: 1 };
@@ -55,7 +102,7 @@ export function createSessionSnapshotPayload<Value extends object, ValueKey exte
 ): SessionSnapshotPayload<ValueKey, Value> {
 	return {
 		version: 1,
-		[codec.valueKey]: codec.clone(value),
+		[codec.valueKey]: cloneSnapshotValue(codec, value),
 	} as SessionSnapshotPayload<ValueKey, Value>;
 }
 
@@ -72,8 +119,19 @@ export function decodeSessionSnapshotPayload<Value extends object, ValueKey exte
 	codec: SessionSnapshotCodec<Value, ValueKey>,
 ): Value | undefined {
 	if (!isVersionOneSessionSnapshotPayload(data)) return undefined;
-	const value = data[codec.valueKey];
-	return codec.isValue(value) ? codec.clone(value) : undefined;
+	return decodeSessionSnapshotValue(data[codec.valueKey], codec);
+}
+
+export function decodeSessionSnapshotValue<Value extends object>(
+	value: unknown,
+	codec: SessionSnapshotCodec<Value, string>,
+): Value | undefined {
+	if ("isValue" in codec) return codec.isValue(value) ? codec.clone(value) : undefined;
+	try {
+		return codec.normalize(value);
+	} catch {
+		return undefined;
+	}
 }
 
 export function getSessionSnapshots<Value extends object, ValueKey extends string>(
@@ -131,7 +189,7 @@ export function getLatestSessionSnapshotOnBranch<Value extends object, ValueKey 
 	const head = sessionManager.getLatestCustomEntryOnBranch(codec.customType);
 	const cached = byCodec.get(codec);
 	if (cached && cached.entryId === (head?.id ?? null) && cached.entryRef === head && cached.dataRef === head?.data) {
-		return cached.value ? codec.clone(cached.value as Value) : undefined;
+		return cached.value ? cloneSnapshotValue(codec, cached.value as Value) : undefined;
 	}
 	let fromId: string | undefined;
 	for (;;) {
@@ -146,8 +204,9 @@ export function getLatestSessionSnapshotOnBranch<Value extends object, ValueKey 
 		if (snapshot !== undefined) {
 			if (fromId === undefined) {
 				byCodec.set(codec, { entryId: entry.id, entryRef: entry, dataRef: entry.data, value: snapshot });
+				return cloneSnapshotValue(codec, snapshot);
 			}
-			return codec.clone(snapshot);
+			return snapshot;
 		}
 		if (entry.parentId === null) return undefined;
 		fromId = entry.parentId;

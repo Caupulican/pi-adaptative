@@ -1,9 +1,8 @@
 /** Bounded current knowledge shared by prompt, handoff and delegated readers. Never stores new evidence. */
-import { createHash } from "node:crypto";
-import { estimateLineCount, estimateTokensFromText } from "../context/context-item.ts";
 import {
 	type MemoryPromptBudget,
 	memoryTextFitsBudget,
+	memoryTextReserve,
 	reserveMemoryPromptBudget,
 	shareOfMemoryPromptBudget,
 } from "../context/memory-prompt-budget.ts";
@@ -12,8 +11,8 @@ import {
 	type MemoryCandidateDropReason,
 	type MemoryTier,
 	type MemoryTierCandidate,
+	wrapMemoryBlock,
 } from "../context/memory-tier-composer.ts";
-import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import {
 	type KnowledgeGrantReference,
 	matchesKnowledgeGrant,
@@ -30,6 +29,18 @@ import {
 export const KNOWLEDGE_CONTEXT_CUSTOM_TYPE = "knowledge_context";
 export const KNOWLEDGE_CONTEXT_CLEARED =
 	"Current knowledge is not available in this request. Earlier knowledge projections are superseded; do not treat them as current facts.";
+
+/** One lifecycle and scope fence over the owner's knowledge, captured by the caller for the request. */
+export interface KnowledgeReadContext {
+	readonly reader: KnowledgeProjectionReader | undefined;
+	readonly scope: KnowledgeScope;
+	readonly settings: { readonly enabled: boolean; readonly includeInPrompt: boolean };
+	isCurrent(): boolean;
+}
+
+export function memoryInPrompt(settings: KnowledgeReadContext["settings"]): boolean {
+	return settings.enabled && settings.includeInPrompt;
+}
 
 export interface KnowledgeProjection {
 	readonly revision: number;
@@ -263,12 +274,10 @@ export class KnowledgeProjectionReader {
 		const omission = (count: number, tasteCount: number) =>
 			`Omitted from this view: ${count + unavailable} ${taste ? "" : "selected "}record(s)${taste ? ` (of which ${tasteCount} taste)` : ""}${unavailable ? `; ${unavailable} granted record(s) changed, expired or unavailable` : ""}${more.length ? `; more may exist in ${more.join(", ")}` : ""}.`;
 		// Charge framing and the largest possible omission count before admitting any whole records.
-		const framing = `${header}\n${wrapUntrustedText("", "memory:knowledge", { nonce: "0".repeat(32) })}\n${omission(records.length, tasteRecords.length)}`;
-		const available = reserveMemoryPromptBudget(budget, {
-			bytes: Buffer.byteLength(framing),
-			estimatedTokens: estimateTokensFromText(framing),
-			lines: estimateLineCount(framing),
-		});
+		const frame = (body: string, count: number, tasteCount: number) =>
+			`${header}\n${wrapMemoryBlock(body, "memory:knowledge")}\n${omission(count, tasteCount)}`;
+		const framing = frame("", records.length, tasteRecords.length);
+		const available = reserveMemoryPromptBudget(budget, memoryTextReserve(framing));
 		// Taste yields to the selected records: it may take half of the allowance, all of it when nothing is selected.
 		const tasteBudget =
 			selected.length > 0 ? shareOfMemoryPromptBudget(available, TASTE_SHARE_WITH_SELECTION) : available;
@@ -287,8 +296,7 @@ export class KnowledgeProjectionReader {
 		const tasteOmitted = tasteRecords.length - block.includedIds.filter((id) => admittedTaste.has(id)).length;
 		const body =
 			block.text ?? (records.length === 0 ? "No applicable accepted facts." : "No accepted facts fit this view.");
-		const nonce = createHash("sha256").update(body).digest("hex").slice(0, 32);
-		const text = `${header}\n${wrapUntrustedText(body, "memory:knowledge", { nonce })}\n${omission(records.length - block.includedCount, tasteOmitted)}`;
+		const text = frame(body, records.length - block.includedCount, tasteOmitted);
 		const fits = memoryTextFitsBudget(text, budget);
 		const included = new Set(fits ? block.includedIds : []);
 		const dropped = new Map(block.diagnostics.map((entry) => [entry.candidateId, entry.reason] as const));

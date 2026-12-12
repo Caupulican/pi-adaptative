@@ -1,4 +1,6 @@
 import { expect, it, vi } from "vitest";
+import { wrapBracketedPaste } from "../src/bracketed-paste.ts";
+import { Input } from "../src/components/input.ts";
 import { parseMouseSequence } from "../src/mouse.ts";
 import { InputOnlyTerminal } from "../src/terminal.ts";
 import { Container, TUI } from "../src/tui.ts";
@@ -75,6 +77,17 @@ it("keeps mouse suspension until the last visible overlay is gone", () => {
 	expect(setMouseSuspended).toHaveBeenLastCalledWith(false);
 });
 
+it("delivers a split bracketed paste once and returns trailing input to the component", () => {
+	const input = new Input();
+	const paste = vi.spyOn(input, "pasteText");
+	const frame = wrapBracketedPaste("abc");
+	input.handleInput(frame.slice(0, -2));
+	expect(input.getValue()).toBe("");
+	input.handleInput(`${frame.slice(-2)}x`);
+	expect(paste).toHaveBeenCalledExactlyOnceWith("abc");
+	expect(input.getValue()).toBe("abcx");
+});
+
 it("reports the current paste target as an overlay takes and returns focus", () => {
 	const ui = new TUI(new InputOnlyTerminal());
 	const editor = new Container();
@@ -87,4 +100,29 @@ it("reports the current paste target as an overlay takes and returns focus", () 
 	expect(ui.getFocusedComponent()).toBe(dialog);
 	overlay.hide();
 	expect(ui.getFocusedComponent()).toBe(editor);
+});
+
+it("restores the front capturing overlay and retargets focus after its predecessor is removed", () => {
+	const ui = new TUI(new InputOnlyTerminal());
+	const editor = new Container();
+	ui.addChild(editor);
+	ui.setFocus(editor);
+	const first = ui.showOverlay(new Container());
+	const second = ui.showOverlay(new Container());
+	const passive = ui.showOverlay(new Container(), { nonCapturing: true });
+	first.focus();
+	first.setHidden(true);
+	expect(second.isFocused()).toBe(true);
+	first.setHidden(false);
+	expect(first.isFocused()).toBe(true);
+	passive.focus();
+	expect(passive.isFocused()).toBe(true);
+	passive.setHidden(true);
+	passive.setHidden(false);
+	expect(first.isFocused()).toBe(true);
+	first.hide();
+	expect(second.isFocused()).toBe(true);
+	second.hide();
+	expect(ui.getFocusedComponent()).toBe(editor);
+	passive.hide();
 });

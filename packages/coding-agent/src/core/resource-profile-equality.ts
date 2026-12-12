@@ -1,6 +1,5 @@
 import type { ResourceProfileKind, ResourceProfileSettings } from "./settings/settings-schema.ts";
-
-const RESOURCE_PROFILE_KINDS: ResourceProfileKind[] = ["extensions", "skills", "prompts", "themes", "agents", "tools"];
+import { RESOURCE_PROFILE_KINDS } from "./settings/settings-schema.ts";
 
 function stringListsEqual(a: string[] | undefined, b: string[] | undefined): boolean {
 	if ((a?.length ?? 0) !== (b?.length ?? 0)) return false;

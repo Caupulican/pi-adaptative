@@ -4,16 +4,30 @@ import { join } from "node:path";
 import type { UserMessage } from "@caupulican/pi-ai";
 import { expect, it } from "vitest";
 import { ownerOrchestrationHome } from "../src/core/agent-paths.ts";
+import { mailboxTransitionTime, readMailboxTransition } from "../src/core/delegation/replay-safe-mailbox-bounds.ts";
 import { SessionRootMailbox } from "../src/core/delegation/session-root-mailbox.ts";
-import { WorkerAgentMailbox } from "../src/core/delegation/worker-agent-control.ts";
+import {
+	normalizeWorkerAgentNewTaskCorrelation,
+	WorkerAgentMailbox,
+} from "../src/core/delegation/worker-agent-control.ts";
 import { WorkerConversation } from "../src/core/delegation/worker-conversation-store.ts";
 import { workerMailboxPath } from "../src/core/delegation/worker-mailbox-record.ts";
 import { workerRecoveryEntryCharge } from "../src/core/delegation/worker-transcript-projection.ts";
+import { MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK } from "../src/core/events/host-event-contract.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../src/core/orchestration/worker-brief-attachment.ts";
 import type { SessionMessageEntry } from "../src/kernel/session/session-entries.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { stampWorkerControl } from "../src/kernel/worker-control-stamp.ts";
+
+it("orders replay timestamps across the extended ISO year boundary", () => {
+	const last = "9999-12-31T23:59:59.999Z";
+	const next = "+010000-01-01T00:00:00.000Z";
+	expect(mailboxTransitionTime(next)).toBe(next);
+	expect(readMailboxTransition(next, "reply", last)).toBe(next);
+	expect(() => readMailboxTransition(last, "reply", next)).toThrow(/predates creation/);
+	expect(() => readMailboxTransition("2026-01-01", "reply", last)).toThrow(/invalid/);
+});
 
 it("reopens a task, staged reply and root reply losslessly and rejects a changed retry", () => {
 	const agentDir = mkdtempSync(join(tmpdir(), "worker-brief-"));
@@ -35,13 +49,29 @@ it("reopens a task, staged reply and root reply losslessly and rejects a changed
 		};
 		const first = worker().enqueueWithReceipt(input);
 		expect(first.created).toBe(true);
+		expect(worker().controlAcceptance(first.messageId)).toBe("message");
+		expect(worker().controlAcceptance("missing")).toBeUndefined();
+		expect(worker().matchesControlIntent(first.messageId, { ...input, senderAgentId: " owner " })).toBe(true);
+		expect(worker().matchesControlIntent(first.messageId, { ...input, content: different })).toBe(false);
 		expect(worker().enqueueWithReceipt(input).created).toBe(false);
-		expect(worker().pendingTaskBearing()[0]?.content).toBe(content);
+		const mailbox = worker();
+		const [snapshot] = mailbox.pendingTaskBearing();
+		expect(snapshot?.content).toBe(content);
+		snapshot!.deliveredAt = snapshot!.createdAt;
+		expect(mailbox.getResourceSnapshot().pendingMessageIds).toEqual([first.messageId]);
+		expect(mailbox.awaitingReplies()).toEqual([]);
 		const wire = JSON.parse(readFileSync(workerMailboxPath(orchestrationHome, parentSessionId, agentId), "utf8"));
 		expect(wire.messages[0].content).toMatchObject({ encoding: "utf16le-base64", bytes: content.length * 2 });
 		expect(() => worker().enqueueWithReceipt({ ...input, content: different })).toThrow(/conflicts/);
-		worker().acknowledgeDelivered(first.messageId);
+		mailbox.acknowledgeDelivered(first.messageId);
+		expect(mailbox.pendingTaskBearing()).toEqual([]);
+		expect(mailbox.awaitingReplies().map((message) => message.messageId)).toEqual([first.messageId]);
+		expect(mailbox.getResourceSnapshot().hasOpenObligation).toBe(true);
 		const reply = { sourceAgentId: agentId, requestMessageId: first.messageId, content };
+		const blank = " ".repeat(4097);
+		expect(() => root().enqueueSourceOwnedReply({ ...reply, content: blank })).toThrow(/Session root reply content/);
+		expect(() => worker().beginReplyAcknowledgement(first.messageId, "reply", blank)).toThrow(/Worker reply content/);
+		expect(worker().listReplyAcknowledgements()).toEqual([]);
 		const accepted = root().enqueueSourceOwnedReply(reply);
 		expect(worker().beginReplyAcknowledgement(first.messageId, accepted.messageId, content)).toBe(true);
 		expect(worker().listReplyAcknowledgements()[0]?.replyContent).toBe(content);
@@ -52,6 +82,73 @@ it("reopens a task, staged reply and root reply losslessly and rejects a changed
 		expect(root().pendingReplies({ messageId: "unrelated" })).toEqual([]);
 		expect(root().markSourceReconciled(accepted.messageId)).toBe(true);
 		expect(root().acknowledge(accepted.messageId, reopened[0]!.ackToken)).toBe(true);
+	} finally {
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});
+
+it("keeps reply acknowledgement, source reconciliation and expiry independent on replay", () => {
+	const dir = mkdtempSync(join(tmpdir(), "worker-reply-"));
+	try {
+		const root = new SessionRootMailbox({
+			orchestrationHome: ownerOrchestrationHome(dir),
+			parentSessionId: "parent",
+		});
+		const accept = (requestMessageId: string) =>
+			root.enqueueReply({ sourceAgentId: "worker", requestMessageId, content: "reply" }).messageId;
+		const live = accept("live");
+		const expired = accept("expired");
+		const token = root.getReply(live)!.ackToken;
+		const other = root.getReply(expired)!.ackToken;
+		expect(root.acknowledge(live, token)).toBe(true);
+		expect(root.getReply(live)?.sourceReconciledAt).toBeUndefined();
+		expect(() => root.acknowledge(live, other)).toThrow(/token does not match/);
+		expect(root.markSourceReconciled(live)).toBe(true);
+		const settled = root.getReply(live);
+		expect(root.acknowledge(live, token)).toBe(true);
+		expect(root.markSourceReconciled(live)).toBe(true);
+		expect(root.getReply(live)).toEqual(settled);
+
+		expect(root.expireMandatoryReplies(Number.MAX_SAFE_INTEGER, "retained too long", () => {})).toMatchObject([
+			{ messageId: expired, state: "unreconciled" },
+		]);
+		const end = root.getReply(expired);
+		expect(root.markSourceReconciled(expired)).toBe(true);
+		expect(root.acknowledge(expired, other)).toBe(false);
+		expect(root.getReply(expired)).toEqual(end);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("protects reply obligations from ordinary dead letters and aborts retirement if evidence fails", () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "worker-retire-"));
+	try {
+		const mailbox = new WorkerAgentMailbox({
+			agentDir,
+			orchestrationHome: ownerOrchestrationHome(agentDir),
+			parentSessionId: "parent",
+			agentId: "worker",
+		});
+		const input = {
+			kind: "follow_up" as const,
+			senderAgentId: "owner",
+			content: "work",
+			idempotencyKey: "ordinary",
+			task: { kind: "agent_turn" as const },
+		};
+		const ordinary = mailbox.enqueueWithReceipt(input);
+		const reply = mailbox.enqueueWithReceipt({ ...input, idempotencyKey: "reply", expectReply: true });
+		expect(mailbox.deadLetterOrdinaryTask(reply.messageId, "blocked")).toBe(false);
+		expect(mailbox.deadLetterOrdinaryTask(ordinary.messageId, " failed ")).toBe(true);
+		expect(mailbox.getMessage(ordinary.messageId)?.failureReason).toBe("failed");
+		expect(() =>
+			mailbox.deadLetterPending("retire", () => {
+				throw new Error("no evidence");
+			}),
+		).toThrow("no evidence");
+		expect(mailbox.getMessage(reply.messageId)?.failedAt).toBeUndefined();
+		expect(mailbox.deadLetterPending("retire").map(({ messageId }) => messageId)).toEqual([reply.messageId]);
 	} finally {
 		rmSync(agentDir, { recursive: true, force: true });
 	}
@@ -71,10 +168,17 @@ it("backs off full pending mailboxes without losing the accepted full-size messa
 			content: "x".repeat(MAX_WORKER_BRIEF_CHARS),
 			idempotencyKey: "one",
 		};
-		expect(mailbox.enqueueWithReceipt(message).created).toBe(true);
+		const first = mailbox.enqueueWithReceipt(message);
+		expect(first.created).toBe(true);
 		expect(() => mailbox.enqueueWithReceipt({ ...message, idempotencyKey: "two" })).toThrow(/storage|size|capacity/);
 		expect(mailbox.pending().map(({ content }) => content)).toEqual([message.content]);
 		expect(mailbox.enqueueWithReceipt(message).created).toBe(false);
+		mailbox.acknowledgeDelivered(first.messageId);
+		mailbox.enqueueWithReceipt({ ...message, idempotencyKey: "two" });
+		expect(mailbox.getMessage(first.messageId)).toBeUndefined();
+		expect(mailbox.controlAcceptance(first.messageId)).toBe("receipt");
+		expect(mailbox.hasDeliveredControlReceipt(first.messageId)).toBe(true);
+		expect(mailbox.matchesControlIntent(first.messageId, message)).toBe(true);
 	} finally {
 		rmSync(agentDir, { recursive: true, force: true });
 	}
@@ -163,4 +267,18 @@ it("checks the full matching cold transcript row before reconciling worker mail 
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("distinguishes explicit empty subscriptions from omission and rejects malformed new-task metadata", () => {
+	expect(normalizeWorkerAgentNewTaskCorrelation(undefined)).toBeUndefined();
+	expect(normalizeWorkerAgentNewTaskCorrelation({})).toStrictEqual({});
+	expect(normalizeWorkerAgentNewTaskCorrelation({ subscriptions: [] })).toStrictEqual({ subscriptions: [] });
+	for (const value of [{ knowledgeReferences: null }, { subscriptions: null }, { extra: true }, { goalId: 1 }, []]) {
+		expect(() => normalizeWorkerAgentNewTaskCorrelation(value)).toThrow();
+	}
+	expect(() =>
+		normalizeWorkerAgentNewTaskCorrelation({
+			subscriptions: Array(MAX_HOST_EVENT_SUBSCRIPTIONS_PER_TASK + 1).fill({}),
+		}),
+	).toThrow(/collection bound/);
 });

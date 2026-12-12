@@ -16,7 +16,7 @@ import {
 } from "../orchestration/contracts.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { attemptVerification, taskStatusWithVerification } from "../orchestration/verification-identity.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import { DEFAULT_WORKER_FLEET_LIMITS } from "./worker-fleet-limits.ts";
 
 /** Keep task views within the same durable session fan-out ceiling as the worker fleet. */
@@ -161,7 +161,6 @@ function projectAttempt(value: unknown, taskId: string): WorkerTaskAttemptView |
 	const retry = isPlainRecord(value.retry) ? value.retry : undefined;
 	const retriesUsed = retry?.retriesUsed;
 	const notBefore = boundedString(retry?.notBefore, MAX_ORCHESTRATION_IDENTIFIER_LENGTH);
-	const validRetry = Number.isSafeInteger(retriesUsed) && Number(retriesUsed) > 0 && notBefore;
 	const grant = isPlainRecord(value.grant) ? value.grant : undefined;
 	const capabilities = grant?.capabilities;
 	const grantedCapabilities =
@@ -185,7 +184,7 @@ function projectAttempt(value: unknown, taskId: string): WorkerTaskAttemptView |
 		...(grantedCapabilities ? { grantedCapabilities } : {}),
 		status: value.status,
 		...(reasonCode ? { reasonCode } : {}),
-		...(validRetry ? { retry: { retriesUsed: Number(retriesUsed), notBefore } } : {}),
+		...(isPositiveSafeInteger(retriesUsed) && notBefore ? { retry: { retriesUsed, notBefore } } : {}),
 	};
 }
 

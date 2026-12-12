@@ -1,9 +1,10 @@
 import { sessionHistoryMessage } from "../kernel/session/session-context-builder.ts";
 import { GOAL_STATE_CUSTOM_TYPE, type SessionEntry } from "../kernel/session/session-entries.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
+import { visitSessionAncestry } from "../kernel/session/session-tree.ts";
 import type { AgentMessage } from "../kernel/types.ts";
 import { BACKGROUND_TOOL_COMPLETION_TYPE } from "./background-tool-handoff-text.ts";
-import { decodeGoalJournalPayload, decodeGoalStateSnapshotPayload } from "./goals/session-goal-state.ts";
+import { decodeGoalJournalPayload } from "./goals/goal-journal.ts";
 import { isPlainRecord } from "./util/value-guards.ts";
 
 /**
@@ -23,7 +24,7 @@ export interface WorkUnitRecord {
 	readonly reason: string;
 }
 
-type WorkUnitSessionView = Pick<SessionManager, "getLeafEntry" | "getEntry" | "appendCustomEntry">;
+type WorkUnitBranch = Pick<SessionManager, "getLeafEntry" | "getEntry" | "getEntryCount">;
 
 /** Read backwards on one branch. Old declarations count once a subsequent goal entry confirms the allocation. */
 function branchWorkUnitReader() {
@@ -34,9 +35,8 @@ function branchWorkUnitReader() {
 			const data = entry.data;
 			if (!isPlainRecord(data)) return undefined;
 			if (data.kind === "events") return undefined;
-			const journal = data.kind === "checkpoint" ? decodeGoalJournalPayload(data) : undefined;
-			const state = journal?.kind === "checkpoint" ? journal.state : decodeGoalStateSnapshotPayload(data);
-			followingGoalId = state?.goalId;
+			const journal = decodeGoalJournalPayload(data);
+			followingGoalId = journal?.kind === "checkpoint" ? journal.state.goalId : undefined;
 			if (journal?.kind === "checkpoint" && journal.opensWorkUnit)
 				return {
 					kind: "declared",
@@ -68,34 +68,27 @@ function branchWorkUnitReader() {
  * opened before it is over; a declared unit stays open for as long as its goal is being worked.
  */
 export function currentWorkUnit(
-	manager: Pick<WorkUnitSessionView, "getLeafEntry" | "getEntry">,
+	manager: WorkUnitBranch,
 	activeGoalId?: string,
 ): { entryId: string; record: WorkUnitRecord } | undefined {
 	let passedOwnerMessage = false;
+	let record: WorkUnitRecord | undefined;
 	const readUnit = branchWorkUnitReader();
-	for (
-		let entry = manager.getLeafEntry();
-		entry;
-		entry = entry.parentId ? manager.getEntry(entry.parentId) : undefined
-	) {
-		const record = readUnit(entry);
-		if (record) {
-			if (record.kind === "declared" && record.goalId !== undefined && record.goalId === activeGoalId) {
-				return { entryId: entry.id, record };
-			}
-			return passedOwnerMessage ? undefined : { entryId: entry.id, record };
-		}
+	const opening = visitSessionAncestry(manager.getLeafEntry(), manager, (entry) => {
+		record = readUnit(entry);
+		if (record) return false;
 		if (entry.type === "message" && entry.message.role === "user") {
-			// Without a goal being worked only a unit after the owner's last message counts: stop here.
-			if (activeGoalId === undefined) return undefined;
+			if (activeGoalId === undefined) return false;
 			passedOwnerMessage = true;
 		}
-	}
-	return undefined;
+	});
+	if (!opening || !record) return undefined;
+	if (passedOwnerMessage && !(record.kind === "declared" && record.goalId === activeGoalId)) return undefined;
+	return { entryId: opening.id, record };
 }
 
 export function noteMutatingWorkUnit(
-	manager: WorkUnitSessionView,
+	manager: WorkUnitBranch & Pick<SessionManager, "appendCustomEntry">,
 	activeGoalId: string | undefined,
 	toolName: string,
 	assistantEntryId: () => string | undefined,
@@ -118,21 +111,23 @@ export type WorkWindowEntry =
 	| { kind: "message"; message: AgentMessage }
 	| { kind: "custom"; entryId: string; data: unknown };
 
-function collectWorkWindow(
-	manager: Pick<SessionManager, "getLeafEntry" | "getEntry">,
+/**
+ * Read branch evidence in order. A saved boundary (null for the whole branch) is exact and returns
+ * undefined if it left the branch. Otherwise prefer the latest work unit. Remember a turn opening
+ * during the same walk so a turn without a unit keeps its own receipts across steering and compaction.
+ */
+export function workUnitWindow(
+	manager: WorkUnitBranch,
 	customType: string,
-	openingEntryId?: string | null,
+	boundary?: { from: string | null } | { turn: string },
 ): { entries: WorkWindowEntry[]; startEntryId: string | null; workUnit?: WorkUnitRecord } | undefined {
 	const entries: WorkWindowEntry[] = [];
 	let workUnit: WorkUnitRecord | undefined;
-	let startEntryId: string | null | undefined = openingEntryId;
-	let reachedOpening = false;
+	let startEntryId = boundary && "from" in boundary ? boundary.from : undefined;
+	const turn = boundary && "turn" in boundary ? boundary.turn : undefined;
+	let turnLength: number | undefined;
 	const readUnit = branchWorkUnitReader();
-	for (
-		let entry = manager.getLeafEntry();
-		entry;
-		entry = entry.parentId ? manager.getEntry(entry.parentId) : undefined
-	) {
+	const reached = visitSessionAncestry(manager.getLeafEntry(), manager, (entry) => {
 		if (entry.type === "message") entries.push({ kind: "message", message: entry.message });
 		else if (entry.type === "custom_message" && entry.customType === BACKGROUND_TOOL_COMPLETION_TYPE) {
 			const message = sessionHistoryMessage(entry);
@@ -141,55 +136,17 @@ function collectWorkWindow(
 			entries.push({ kind: "custom", entryId: entry.id, data: entry.data });
 		else if (startEntryId === undefined) {
 			workUnit = readUnit(entry);
-			if (workUnit) {
-				startEntryId = workUnit.startEntryId;
-				if (startEntryId === null) break;
-			}
+			if (workUnit) startEntryId = workUnit.startEntryId;
 		}
-		if (startEntryId !== undefined && entry.id === startEntryId) {
-			reachedOpening = true;
-			break;
-		}
+		if (entry.id === turn) turnLength = entries.length;
+		if (entry.id === startEntryId || (workUnit && startEntryId === null)) return false;
+	});
+	if (boundary && "from" in boundary && boundary.from !== null && !reached) return undefined;
+	if (startEntryId === undefined) {
+		if (turn === undefined) return undefined;
+		if (turnLength === undefined) throw new Error(`Turn opening entry ${turn} is not on the active branch.`);
+		entries.length = turnLength;
+		startEntryId = turn;
 	}
-	if (typeof openingEntryId === "string" && !reachedOpening)
-		throw new Error(`Turn opening entry ${openingEntryId} is not on the active branch.`);
-	return startEntryId === undefined
-		? undefined
-		: { entries: entries.reverse(), startEntryId, ...(workUnit ? { workUnit } : {}) };
-}
-
-/**
- * The most recent work unit's messages and custom records in branch order. Reading the branch
- * preserves both sides of a tool call across compaction and the position of intervening worker receipts.
- * Undefined when no work unit was ever opened on the branch.
- */
-export function workUnitWindow(
-	manager: Pick<SessionManager, "getLeafEntry" | "getEntry">,
-	customType: string,
-): { entries: WorkWindowEntry[]; startEntryId: string | null; workUnit?: WorkUnitRecord } | undefined {
-	return collectWorkWindow(manager, customType);
-}
-
-/**
- * The same ordered view for a turn with no work unit, bounded by its exact opening entry.
- * A later steering message is not a new boundary for work already performed in this turn.
- */
-export function turnWorkWindow(
-	manager: Pick<SessionManager, "getLeafEntry" | "getEntry">,
-	customType: string,
-	openingEntryId: string,
-): WorkWindowEntry[] {
-	return collectWorkWindow(manager, customType, openingEntryId)!.entries;
-}
-
-/**
- * The same ordered view from an explicit boundary entry (null: the whole branch) to the leaf, for a window whose
- * boundary an earlier check recorded. A later work unit does not move it. Throws when the entry left the branch.
- */
-export function workWindowFrom(
-	manager: Pick<SessionManager, "getLeafEntry" | "getEntry">,
-	customType: string,
-	startEntryId: string | null,
-): WorkWindowEntry[] {
-	return collectWorkWindow(manager, customType, startEntryId)!.entries;
+	return { entries: entries.reverse(), startEntryId, ...(workUnit ? { workUnit } : {}) };
 }

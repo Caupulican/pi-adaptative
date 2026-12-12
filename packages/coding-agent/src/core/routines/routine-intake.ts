@@ -9,7 +9,6 @@ import { randomUUID } from "node:crypto";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { claimThenEffect } from "../../kernel/outbox.ts";
-import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session-contracts.ts";
 import {
 	countsAgainstDollars,
 	RequestSpendBudget,
@@ -17,9 +16,7 @@ import {
 	referenceCountsAgainstDollars,
 	type SpendBilling,
 } from "../cost/request-spend-budget.ts";
-import type { SessionSemanticUsageDelivery } from "../cost/semantic-usage-delivery.ts";
 import type { DecisionOptions, SemanticDecisionEngine } from "../decision/engine.ts";
-import { StructuredLlmDecisionEngine } from "../decision/engines/structured-llm-engine.ts";
 import type { DecisionEvaluation } from "../decision/evaluation.ts";
 import { readNoul } from "../decision/noul.ts";
 import { createDecisionProgram } from "../decision/program.ts";
@@ -35,12 +32,16 @@ import {
 	type OwnerEvidenceLedger,
 	type OwnerWords,
 } from "../learning/owner-evidence-ledger.ts";
-import { KnowledgeJudgmentRunner } from "../memory/knowledge-judgment-runner.ts";
+import {
+	type SessionJudgment,
+	type SessionJudgmentHost,
+	sessionJudgment,
+} from "../memory/knowledge-judgment-runner.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import type { ParentInputDelivery } from "../parent-input-delivery.ts";
 import { logProviderLanePark, providerAdmissionRefusalOf } from "../provider-admission/refusal.ts";
 import { boundedRedactedDiagnosticText, hasMaskableSecretText } from "../security/secret-text.ts";
-import { canonicalDigest, strictCanonicalDigest } from "../steering/canonical.ts";
+import { strictCanonicalDigest } from "../steering/canonical.ts";
 import type { TimerPort } from "../util/timer-port.ts";
 import { countCalendarSlots, hostTimeZone, nextCalendarSlotAfter } from "./calendar-schedule.ts";
 import {
@@ -192,7 +193,7 @@ export interface RoutineIntakeStatus {
 	readonly last?: RoutineIntakeOutcome;
 }
 
-export interface RoutineIntakeDeps {
+export interface RoutineIntakeDeps extends SessionJudgmentHost {
 	readonly parentSessionId: string;
 	readonly store: Pick<
 		RoutineStorePort,
@@ -205,7 +206,6 @@ export interface RoutineIntakeDeps {
 	hostInactiveReason(): Extract<RoutineIntakeInactiveReason, "disabled" | "ephemeral_session"> | undefined;
 	model(): Model<Api> | undefined;
 	systemOne(): SemanticDecisionEngine | undefined;
-	usageOwner(): SessionSemanticUsageDelivery;
 	maxEstimatedUsd(): number | undefined;
 	/**
 	 * The model registry's billing: the intake's dollar limits then count metered (API) spend only, and a subscription's
@@ -223,7 +223,6 @@ export interface RoutineIntakeDeps {
 	/** Whether the session's transcript already holds the parent input with this delivery id. */
 	isDelivered(deliveryId: string): boolean;
 	observeHarnessNotice?(kind: HarnessNoticeKind, read: () => HarnessNoticeObservation | undefined): void;
-	runIsolatedCompletion(options: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
 	/**
 	 * The workflow paths this session's live CI sources watch, as the attempts they delivered carry them (the source's
 	 * repository view); empty until one was delivered, undefined while no CI source of this session is live. Without a
@@ -256,7 +255,7 @@ export class RoutineIntake {
 	private retryAt: number | undefined;
 	private failures: { operationId: string; count: number } | undefined;
 	private last: RoutineIntakeOutcome | undefined;
-	private judge: { key: string; usageOwner: SessionSemanticUsageDelivery; engine: SemanticDecisionEngine } | undefined;
+	private judge: SessionJudgment | undefined;
 	/**
 	 * The newest owner source this runtime finished with. The store keeps a bounded number of sessions; when another
 	 * session's progress displaced this one's, intake still never reads these sources again while it runs.
@@ -332,7 +331,11 @@ export class RoutineIntake {
 			// An unpriced metered model is refused by every bounded completion, so intake never starts on it.
 			if (model.costDefaulted && countsAgainstDollars(model, this.deps.billing))
 				return { reason: "model_unpriced", model };
-			const engine = this.engine(model);
+			let engine = this.deps.systemOne();
+			if (!engine) {
+				this.judge = sessionJudgment(this.deps, model, "routine_intake", this.judge);
+				engine = this.judge.engine;
+			}
 			if (engine.capabilities().requestBudget !== true) return { reason: "no_engine", model };
 			const spending = this.spending(ROUTINE_INTAKE_OPERATION_PREFIX);
 			if (spending.unresolved) return { reason: "accounting_unresolved", model, engine };
@@ -368,28 +371,6 @@ export class RoutineIntake {
 			countsAgainstDollars(model, this.deps.billing) ||
 			referenceCountsAgainstDollars(engine.model, this.deps.billing)
 		);
-	}
-
-	/** One selection, re-read on every pass: a bound System One always judges; otherwise the session model does. */
-	private engine(model: Model<Api>): SemanticDecisionEngine {
-		const bound = this.deps.systemOne();
-		if (bound) return bound;
-		const usageOwner = this.deps.usageOwner();
-		const key = canonicalDigest(model);
-		if (this.judge?.key !== key || this.judge.usageOwner !== usageOwner) {
-			const runner = new KnowledgeJudgmentRunner({
-				model,
-				usageOwner,
-				route: "routine_intake",
-				runIsolatedCompletion: (options) => this.deps.runIsolatedCompletion(options),
-			});
-			this.judge = {
-				key,
-				usageOwner,
-				engine: new StructuredLlmDecisionEngine(`${model.provider}/${model.id}`, runner),
-			};
-		}
-		return this.judge.engine;
 	}
 
 	private state(): RoutineIntakeSession | undefined {

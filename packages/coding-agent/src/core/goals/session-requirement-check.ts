@@ -9,11 +9,13 @@
  * admission holds when a check is attached.
  */
 
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { SessionConfinement } from "../autonomy/session-confinement.ts";
 import { readOnlyShellViolation } from "../model-router/read-only-shell-policy.ts";
 import { assessCommandOutputExposure } from "../secrets/command-output-exposure.ts";
 import { type CredentialExposureBoundary, credentialToolBlockReason } from "../secrets/credential-exposure-guard.ts";
 import type { RequirementCheck } from "./goal-state.ts";
+import type { HostRequirementCheckProof } from "./prove-requirement-checks.ts";
 import { type RequirementCheckResult, requirementCheckViolation, runRequirementCheck } from "./requirement-checks.ts";
 
 /** What a session holds that admits and runs its own commands: its confinement and its credential boundary. */
@@ -29,21 +31,8 @@ export interface RequirementCheckSession {
 export interface HostRequirementChecks {
 	/** Run one check in `cwd`, admitted, run and masked as the goal's session runs its own commands. */
 	run(check: RequirementCheck, cwd: string, signal: AbortSignal): Promise<RequirementCheckResult>;
-	/**
-	 * A check that passed: record it as that requirement's proof (`recordHostRequirementCheckProof`), exactly once per attempt
-	 * and requirement. Present on the host that owns the goal state; a host without it records the pass on the outcome alone.
-	 */
-	recordProof?(
-		attemptId: string,
-		goalId: string,
-		requirementId: string,
-		definition: string,
-		result: RequirementCheckResult,
-		admission?: {
-			readonly expectedLatestCheckEvidenceId: string | undefined;
-			readonly isCurrentAttempt: () => boolean;
-		},
-	): undefined | boolean | Promise<undefined | boolean>;
+	/** A goal-owning host persists each observation once. Other hosts report it on the outcome alone. */
+	recordProof?(input: HostRequirementCheckProof): undefined | boolean | Promise<undefined | boolean>;
 }
 
 /** Why the session may not run `check` in `cwd`, as a sentence, or undefined when it may: judged when it is attached and run. */
@@ -99,7 +88,9 @@ export async function runSessionRequirementCheck(
 			exitCode: null,
 			output: "",
 			// A cancel during preparation is the run's cancel, told as runRequirementCheck tells it.
-			reason: signal?.aborted ? "The check was cancelled." : `The check could not be prepared: ${messageOf(error)}.`,
+			reason: signal?.aborted
+				? "The check was cancelled."
+				: `The check could not be prepared: ${causeHeadline(error)}.`,
 		};
 	}
 	const result = await runRequirementCheck(check, { cwd, ...(signal ? { signal } : {}), admit: () => refusal, env });
@@ -111,11 +102,7 @@ export async function runSessionRequirementCheck(
 		return {
 			...result,
 			output: "",
-			reason: `${result.reason} Its output could not be masked (${messageOf(error)}), so none is kept.`,
+			reason: `${result.reason} Its output could not be masked (${causeHeadline(error)}), so none is kept.`,
 		};
 	}
-}
-
-function messageOf(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }

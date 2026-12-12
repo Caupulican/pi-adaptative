@@ -1,4 +1,4 @@
-import { readdir, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { Usage } from "@caupulican/pi-ai";
@@ -11,7 +11,7 @@ import { steeredDeliveryOf } from "../parent-input-steer.ts";
 import { ACT_AHEAD_CUSTOM_TYPE, actAheadAccount, actAheadRecordOf } from "../proactivity/act-ahead-record.ts";
 import { PROACTIVE_NOTE_CUSTOM_TYPE } from "../proactivity/proactivity-review.ts";
 import { ROUTINE_COMPLETION_TYPE } from "../routines/routine-parent-input.ts";
-import { isMissingFileError } from "../util/atomic-file.ts";
+import { ignoreMissing, readDirectoryEntriesIfPresent } from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { accountingProjectionPath } from "./accounting-evidence.ts";
 import { accountingFragmentPath } from "./accounting-fragments.ts";
@@ -149,6 +149,11 @@ interface DailyUsageSeen {
 /** What one session file (or the live session) counts as when any of its records counts. */
 type DailyUsageSourceKind = "session" | "fragment" | undefined;
 
+interface DailyUsageSource {
+	readonly records: readonly DailyUsageRecord[];
+	counts: DailyUsageSourceKind;
+}
+
 function countSource(totals: DailyUsageTotals, counts: DailyUsageSourceKind): void {
 	if (counts === "fragment") totals.fragments = (totals.fragments ?? 0) + 1;
 	else if (counts === "session") totals.sessions++;
@@ -164,8 +169,7 @@ class DailyUsageCount {
 	private readonly totals: DailyUsageTotals;
 	private readonly window: DailyUsageWindow;
 	private readonly seen: DailyUsageSeen = { spawned: new Set(), semantic: new Set(), ranged: new Map() };
-	private readonly held: { readonly records: readonly DailyUsageRecord[]; readonly counts: DailyUsageSourceKind }[] =
-		[];
+	private readonly held: DailyUsageSource[] = [];
 	private ranged: DailyUsageRecord[] = [];
 	private used = false;
 
@@ -181,15 +185,22 @@ class DailyUsageCount {
 	}
 
 	/** The source being read ended: it counts as `counts` once any of its records counted, now or at `finish`. */
-	sourceEnded(counts: DailyUsageSourceKind): void {
+	sourceEnded(counts: DailyUsageSourceKind): DailyUsageSource {
+		const source = { records: this.ranged, counts: this.used ? undefined : counts };
 		if (this.used) countSource(this.totals, counts);
-		if (this.ranged.length > 0) this.held.push({ records: this.ranged, counts: this.used ? undefined : counts });
+		if (this.ranged.length > 0) this.held.push(source);
 		this.ranged = [];
 		this.used = false;
+		return source;
 	}
 
-	/** Counts the held ranged records, then the totals are final. */
-	finish(): DailyUsageTotals {
+	/** Counts pending receipts, closes the last source, then settles held ranges. */
+	finish(pending: readonly SemanticUsageReport[], liveSource?: DailyUsageSource): DailyUsageTotals {
+		const now = new Date().toISOString();
+		for (const report of pending) this.record(semanticUsageRecord(report, now));
+		// Pending receipts and deferred ranges share the live source, which counts only once.
+		const remaining = this.sourceEnded(liveSource ? liveSource.counts : "session");
+		if (liveSource) liveSource.counts = remaining.counts;
 		this.seen.ranged = sweepChargedRanges(
 			this.held.flatMap((source) => source.records),
 			(record) =>
@@ -283,10 +294,7 @@ export function aggregateDailyUsageFromEntries(
 ): DailyUsageTotals {
 	const count = new DailyUsageCount(createZeroTotals(), window);
 	for (const entry of entries) for (const record of usageRecords(entry)) count.record(record);
-	const now = new Date().toISOString();
-	for (const report of pending) count.record(semanticUsageRecord(report, now));
-	count.sourceEnded("session");
-	return count.finish();
+	return count.finish(pending);
 }
 
 export interface LiveSessionDailyUsageSource {
@@ -486,16 +494,6 @@ async function retainUsageRecords(
 	cachedUsageBytes += bytes;
 }
 
-/** A session directory that does not exist yet holds no sessions. */
-async function readSessionDirectory(directory: string) {
-	try {
-		return await readdir(directory, { withFileTypes: true });
-	} catch (error) {
-		if (isMissingFileError(error)) return [];
-		throw error;
-	}
-}
-
 /** Wake, acting-ahead and usage-receipt lines carry no `usage` field, so the usage prefilter also admits them. */
 const LINES_WITHOUT_USAGE = [...PARENT_WAKE_KINDS.keys(), ACT_AHEAD_CUSTOM_TYPE, USAGE_RECEIPT_CUSTOM_TYPE].map(
 	(customType) => `"${customType}"`,
@@ -515,25 +513,19 @@ export async function aggregateDailyUsageAsync(
 ): Promise<DailyUsageTotals> {
 	const totals = createZeroTotals();
 	const count = new DailyUsageCount(totals, window);
-	let liveCounted = false;
+	let liveSource: DailyUsageSource | undefined;
 	const directories = root
-		? (await readSessionDirectory(scope))
+		? (await readDirectoryEntriesIfPresent(scope))
 				.filter((entry) => entry.isDirectory())
 				.map((entry) => join(scope, entry.name))
 		: [scope];
 	for (const directory of directories) {
-		for (const { name } of await readSessionDirectory(directory)) {
+		for (const { name } of await readDirectoryEntriesIfPresent(directory)) {
 			if (!name.endsWith(".jsonl")) continue;
 			const filePath = join(directory, name);
 			const revision = await stat(filePath);
-			const projectionRevision = await stat(accountingProjectionPath(filePath)).catch((error: unknown) => {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-				throw error;
-			});
-			const fragmentRevision = await stat(accountingFragmentPath(filePath)).catch((error: unknown) => {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-				throw error;
-			});
+			const projectionRevision = await stat(accountingProjectionPath(filePath)).catch(ignoreMissing);
+			const fragmentRevision = await stat(accountingFragmentPath(filePath)).catch(ignoreMissing);
 			if (
 				Math.max(revision.mtimeMs, projectionRevision?.mtimeMs ?? 0, fragmentRevision?.mtimeMs ?? 0) <
 				window.startMs
@@ -541,8 +533,8 @@ export async function aggregateDailyUsageAsync(
 				continue;
 			const key = `${revision.dev}:${revision.ino}:${revision.size}:${revision.mtimeMs}:${revision.ctimeMs}:${projectionRevision?.mtimeMs ?? 0}:${fragmentRevision?.mtimeMs ?? 0}`;
 			let records: DailyUsageRecord[];
-			if (liveSession && resolve(filePath) === resolve(liveSession.filePath)) {
-				liveCounted = true;
+			const isLiveSource = liveSession && resolve(filePath) === resolve(liveSession.filePath);
+			if (isLiveSource) {
 				records = await liveUsageRecords(liveSession);
 			} else {
 				const materialized = projectionRevision ? await readAccountingRevision(filePath) : undefined;
@@ -572,14 +564,12 @@ export async function aggregateDailyUsageAsync(
 				if (index % 256 === 0) await yieldToEventLoop();
 				count.record(records[index]!);
 			}
-			count.sourceEnded(fragmentRevision ? "fragment" : "session");
+			const source = count.sourceEnded(fragmentRevision ? "fragment" : "session");
+			if (isLiveSource) liveSource = source;
 		}
 	}
-	if (liveSession && !liveCounted) for (const record of await liveUsageRecords(liveSession)) count.record(record);
-	const now = new Date().toISOString();
-	for (const report of pending) count.record(semanticUsageRecord(report, now));
-	count.sourceEnded(liveCounted ? undefined : "session");
-	return count.finish();
+	if (liveSession && !liveSource) for (const record of await liveUsageRecords(liveSession)) count.record(record);
+	return count.finish(pending, liveSource);
 }
 
 async function liveUsageRecords(liveSession: LiveSessionDailyUsageSource): Promise<DailyUsageRecord[]> {

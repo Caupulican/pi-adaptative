@@ -41,6 +41,7 @@ function setupHarness(
 	const tui = { requestRender: vi.fn() } as unknown as TUI;
 	const editor = new CustomEditor(tui, getEditorTheme(), keybindings);
 
+	const sendTeam = vi.fn(async () => ({ deliveries: [] }));
 	const controller = new BotTeamChatController({
 		ui: tui,
 		getSessionPort: () =>
@@ -64,7 +65,7 @@ function setupHarness(
 				subscribeBotTeamUpdates: () => () => {},
 				getBotTeamStore: () => store,
 				sendOperatorMessageToBot: overrides.sendBot ?? vi.fn(async () => ({ delivered: true, incarnation: 1 })),
-				sendOperatorMessageToTeam: vi.fn(async () => ({ deliveries: [] })),
+				sendOperatorMessageToTeam: sendTeam,
 			}) as never,
 		renderRootConversation: overrides.renderRootConversation ?? (async () => {}),
 		appendRenderedMessageToTarget() {},
@@ -77,10 +78,48 @@ function setupHarness(
 		setEditorDraft: (draft) => restoreEditorDraft(editor, draft),
 	});
 
-	return { store, editor, controller };
+	return { store, editor, controller, sendTeam };
 }
 
 describe("BotTeamChatController per-target draft preservation (M7)", () => {
+	it("uses the active bot for an unqualified team inbox and honors an explicit team", async () => {
+		const { store, controller } = setupHarness();
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		const botInbox = vi.spyOn(store, "listBotInbox").mockReturnValue([]);
+		const teamInbox = vi.spyOn(store, "listTeamInbox").mockReturnValue([]);
+		await controller.handleTargetCommand("team", "inbox");
+		expect(botInbox).toHaveBeenCalledWith("bot-a", 10);
+		expect(teamInbox).not.toHaveBeenCalled();
+		await controller.handleTargetCommand("team", "inbox squad");
+		expect(teamInbox).toHaveBeenCalledWith("squad", 10);
+		expect(botInbox).toHaveBeenCalledOnce();
+	});
+
+	it("keeps command delivery modes and open-chat wait ownership distinct", async () => {
+		const sendBot = vi.fn(async () => ({ delivered: true, incarnation: 1 }));
+		const { controller, editor, sendTeam } = setupHarness({ sendBot });
+		const router = new EditorSubmitRouter(
+			{ botTeamChat: controller, editor } as unknown as EditorSubmitHost,
+			{} as SlashCommandController,
+			{} as QueuedMessageController,
+		);
+		await router.route("/bot steer bot-a go  now");
+		await router.route("/bots queue bot-a later");
+		await router.route("/teams steer bot-a wrong target");
+		await router.route("/bot broadcast bot-a wrong target");
+		await router.route("/teams broadcast team-a all  hands");
+		expect(sendTeam.mock.calls).toEqual([["team-a", "all  hands"]]);
+		await controller.switchTarget({ kind: "bot", agentId: "bot-a" });
+		await controller.tryInterceptSubmission("open chat");
+		await router.route("/bot msg bot-a command");
+		expect(sendBot.mock.calls).toEqual([
+			["bot-a", "go  now", { mode: "follow_up", answerInSession: true, showsWaits: true }],
+			["bot-a", "later", { mode: "queue", answerInSession: true, showsWaits: true }],
+			["bot-a", "open chat", { answerInSession: false, showsWaits: false }],
+			["bot-a", "command", { answerInSession: false, showsWaits: true }],
+		]);
+	});
+
 	it("preserves large compressed pastes, pasted ranges, and per-target undo history without leaking undo across targets", async () => {
 		const { editor, controller } = setupHarness();
 
@@ -258,7 +297,7 @@ describe("BotTeamChatController per-target draft preservation (M7)", () => {
 		await controller.switchTarget({ kind: "root" });
 
 		// Delete squad and recreate it under the same handle with new members.
-		await controller.handleTeamCommand("/team delete squad");
+		await controller.handleTargetCommand("team", "delete squad");
 		store.upsertTeam({ teamId: "squad", memberAgentIds: ["bot-b"] });
 
 		// Recreated team starts empty instead of restoring incarnation #1's stale draft.

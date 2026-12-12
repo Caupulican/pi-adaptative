@@ -1,15 +1,15 @@
 /**
  * Decoding of an agent binding's context origin and retention carry (`prunedTurns`). The codecs module passes in the
- * identifier and dispatch readers it owns, so this module never imports it and no import cycle forms.
+ * origin and dispatch readers it owns, so this module never imports it and no import cycle forms.
  */
 
 import { parseTurnOriginRecord, type TurnOriginRecord } from "../../kernel/turn-origin-stamp.ts";
-import { dispatchIdentifierArray } from "./codec-primitives.ts";
+import { isNonNegativeSafeInteger } from "../util/value-guards.ts";
+import { dispatchIdentifier, dispatchIdentifierArray, oneOf } from "./codec-primitives.ts";
 import {
 	type AgentBindingContract,
 	type AgentPrunedTurns,
 	ATTEMPT_STATUSES,
-	type AttemptStatus,
 	type OrchestrationDispatchRequest,
 } from "./contracts.ts";
 import { exactRecord } from "./task-runtime-projection.ts";
@@ -17,7 +17,6 @@ import { DurableTaskRuntimeError } from "./task-runtime-state.ts";
 
 /** The codec-owned readers a carry needs. */
 export interface AgentBindingCarryDecoders {
-	readonly identifier: (value: unknown, label: string) => string;
 	readonly dispatch: (value: unknown, label: string) => OrchestrationDispatchRequest;
 	/** The third-party origin a released turn admitted; a non-third-party origin is never carried this way. */
 	readonly conversationTurnOrigin: (value: unknown, label: string) => TurnOriginRecord;
@@ -27,13 +26,12 @@ export interface AgentBindingCarryDecoders {
 export function contextOriginFromValue(
 	value: unknown,
 	label: string,
-	identifier: AgentBindingCarryDecoders["identifier"],
 ): AgentBindingContract["contextOrigin"] | undefined {
 	if (value === undefined) return undefined;
 	const origin = exactRecord(value, label, ["parentSessionId", "logicalAgentId"]);
 	return {
-		parentSessionId: identifier(origin.parentSessionId, `${label}.parentSessionId`),
-		logicalAgentId: identifier(origin.logicalAgentId, `${label}.logicalAgentId`),
+		parentSessionId: dispatchIdentifier(origin.parentSessionId, `${label}.parentSessionId`),
+		logicalAgentId: dispatchIdentifier(origin.logicalAgentId, `${label}.logicalAgentId`),
 	};
 }
 
@@ -45,7 +43,7 @@ export function optionalPrunedTurns(
 ): { prunedTurns?: AgentPrunedTurns } {
 	if (value === undefined) return {};
 	const carry = exactRecord(value, label, ["count", "conversationTurnOrigin", "last"]);
-	if (typeof carry.count !== "number" || !Number.isSafeInteger(carry.count) || carry.count < 0) {
+	if (!isNonNegativeSafeInteger(carry.count)) {
 		throw new DurableTaskRuntimeError(`${label}.count is invalid.`);
 	}
 	const conversationTurnOrigin =
@@ -76,10 +74,7 @@ function lastPrunedTurnFromValue(
 		"acceptanceCriterionIds",
 		"dispatch",
 	]);
-	const status = decode.identifier(last.status, `${label}.status`);
-	if (!ATTEMPT_STATUSES.some((candidate) => candidate === status)) {
-		throw new DurableTaskRuntimeError(`${label}.status is invalid.`);
-	}
+	const status = oneOf(last.status, ATTEMPT_STATUSES, `${label}.status`);
 	const acceptanceCriterionIds = dispatchIdentifierArray(
 		last.acceptanceCriterionIds === undefined ? [] : last.acceptanceCriterionIds,
 		`${label}.acceptanceCriterionIds`,
@@ -91,10 +86,10 @@ function lastPrunedTurnFromValue(
 		if (!ownTurnOrigin) throw new DurableTaskRuntimeError(`${label}.ownTurnOrigin is invalid.`);
 	}
 	return {
-		attemptId: decode.identifier(last.attemptId, `${label}.attemptId`),
-		taskId: decode.identifier(last.taskId, `${label}.taskId`),
-		objectiveId: decode.identifier(last.objectiveId, `${label}.objectiveId`),
-		status: status as AttemptStatus,
+		attemptId: dispatchIdentifier(last.attemptId, `${label}.attemptId`),
+		taskId: dispatchIdentifier(last.taskId, `${label}.taskId`),
+		objectiveId: dispatchIdentifier(last.objectiveId, `${label}.objectiveId`),
+		status,
 		...(ownTurnOrigin ? { ownTurnOrigin } : {}),
 		acceptanceCriterionIds,
 		dispatch: decode.dispatch(last.dispatch, `${label}.dispatch`),

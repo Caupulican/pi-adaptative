@@ -6,11 +6,16 @@
  * accounting folds in. Verified archives are cached per process, keyed by path and validated by mtime and size.
  */
 
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { JsonObject } from "../../kernel/utils/json-types.ts";
 import { strictCanonicalDigest, strictCanonicalJson } from "../steering/canonical.ts";
-import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import {
+	readDirectoryNamesIfPresentSync,
+	readTextIfPresent,
+	statIfPresentSync,
+	writeFileAtomicSync,
+} from "../util/atomic-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import { toJsonObject } from "./contracts.ts";
 import type { RetentionDependents, RetentionSelection } from "./retention-eligibility.ts";
@@ -104,32 +109,8 @@ export function buildRetentionArchive(args: {
 }
 
 function archiveNames(dir: string): string[] {
-	let names: string[];
-	try {
-		names = readdirSync(dir);
-	} catch (error) {
-		if (isMissingFileError(error)) return [];
-		throw error;
-	}
+	const names = readDirectoryNamesIfPresentSync(dir);
 	return names.filter((name) => name.endsWith(".json")).sort();
-}
-
-function readTextIfPresent(path: string): string | undefined {
-	try {
-		return readFileSync(path, "utf8");
-	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
-	}
-}
-
-function statIfPresent(path: string) {
-	try {
-		return statSync(path);
-	} catch (error) {
-		if (isMissingFileError(error)) return undefined;
-		throw error;
-	}
 }
 
 /**
@@ -193,7 +174,7 @@ function visitArchives(dir: string, visit: (entry: VisitedArchive) => void): voi
 	const present = new Set<string>();
 	for (const name of archiveNames(dir)) {
 		const path = join(dir, name);
-		const stat = statIfPresent(path);
+		const stat = statIfPresentSync(path);
 		if (stat === undefined) continue;
 		present.add(path);
 		let cached = archiveCache.get(path);
@@ -226,8 +207,20 @@ export function readRetentionArchives(dir: string): RetentionArchiveRead {
  * committed archive ids. The list is the durable form of each `retention.pruned` event's `archiveId`, so the test does not
  * depend on the records the prune released (a released id can be created again later).
  */
-export function archiveIsCommitted(archive: RetentionArchiveFile, committed: ReadonlySet<string>): boolean {
+function archiveIsCommitted(archive: RetentionArchiveFile, committed: ReadonlySet<string>): boolean {
 	return committed.has(retentionArchiveId(archive.digest));
+}
+
+/** Missing commit ids select nothing. Only bundle moves need every verified archive, including pending prunes. */
+export function* sessionRetentionArchives(
+	eventStoreRoot: string,
+	sessionId: string,
+	ids: readonly string[] | undefined | "all",
+): Iterable<RetentionArchiveFile> {
+	const committed = ids === "all" ? undefined : new Set(ids);
+	for (const archive of readRetentionArchives(retentionArchiveDir(eventStoreRoot)).archives) {
+		if (archive.sessionId === sessionId && (!committed || archiveIsCommitted(archive, committed))) yield archive;
+	}
 }
 
 export interface RetentionSweep {

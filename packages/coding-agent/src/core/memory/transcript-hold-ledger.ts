@@ -6,6 +6,7 @@
  */
 
 import type { HoldScope, ParkedHold } from "./transcript-job-outcome.ts";
+import { bounded, MAX_HELD_REASON_CHARS } from "./transcript-memory-reason-text.ts";
 import type { TranscriptReadmissionWait } from "./transcript-memory-status.ts";
 import type { TranscriptSummaryHeldByKind } from "./transcript-summary-store.ts";
 
@@ -97,17 +98,13 @@ export class HoldLedger {
 		this.settlingJobs.delete(jobId);
 	}
 
-	/** The held jobs by scope. */
-	counts(): TranscriptSummaryHeldByKind {
-		const counts: TranscriptSummaryHeldByKind = {};
-		for (const { scope } of this.held.values()) counts[scope] = (counts[scope] ?? 0) + 1;
-		return counts;
-	}
-
-	/** The first held job's hold: its kind and the cause recorded when it was set. */
-	first(): ParkedHold | undefined {
-		for (const hold of this.held.values()) return hold;
-		return undefined;
+	/** The first parked cause and the distribution of all holds, at the instant of the status or batch close. */
+	summary() {
+		const first = this.held.values().next().value;
+		if (!first) return undefined;
+		const heldByKind: TranscriptSummaryHeldByKind = {};
+		for (const { scope } of this.held.values()) heldByKind[scope] = (heldByKind[scope] ?? 0) + 1;
+		return { heldKind: first.scope, heldReason: bounded(first.reason, MAX_HELD_REASON_CHARS), heldByKind };
 	}
 
 	/** A run starts with nothing held and nothing judged; the settling set belongs to jobs in flight and is kept. */

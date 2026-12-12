@@ -1,22 +1,32 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, unlinkSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import { judgeOwner, ownProcessOwner } from "../../kernel/reliability/owner-identity.ts";
+import type { SessionEntry } from "../../kernel/session/session-entries.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
-import { stateFile } from "../agent-paths.ts";
-import { classifyCustomEntryPersisted } from "../session-entry-persistence.ts";
+import { type SessionTreeEntryLike, visitSessionAncestry } from "../../kernel/session/session-tree.ts";
 import { isSessionAppendAnchorCurrent, type SessionAppendAnchor } from "../session-snapshot.ts";
-import { isMissingFileError, withFileLockSync, writeFileAtomicSync } from "../util/atomic-file.ts";
-import { readBoundedDirectoryNamesSync, readBoundedTextFileSync } from "../util/bounded-file.ts";
+import { isMissingFileError, writeFileAtomicSync } from "../util/atomic-file.ts";
+import {
+	readBoundedDirectoryNamesSync,
+	readBoundedTextFileSync,
+	readOptionalBoundedTextFileSync,
+} from "../util/bounded-file.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
-import { appendLearningAuditSnapshot, LEARNING_AUDIT_CUSTOM_TYPE, type LearningAuditRecord } from "./learning-audit.ts";
-
+import {
+	appendLearningAuditSnapshot,
+	confirmLearningEntry,
+	LEARNING_AUDIT_CUSTOM_TYPE,
+	type LearningAuditRecord,
+} from "./learning-audit.ts";
 import { LearningReceiptStore } from "./learning-receipt-store.ts";
+import { LearningWriteFiles } from "./learning-write-files.ts";
 import {
 	canonicalLearningWriteRecord as canonicalRecord,
 	type LearningWriteRecord as JournalRecord,
+	type LearningJournalOwner,
+	learningJournalOwner,
+	learningOwnerStanding,
 	MAX_LEARNING_WRITE_RECORD_BYTES as MAX_RECORD_BYTES,
 	parseLearningWriteRecord,
 	sameLearningWriteIntent,
@@ -36,7 +46,6 @@ interface PendingWrite {
 	record: JournalRecord;
 	guard: LearningApplicationGuard;
 	context: CapturedContext;
-	intentEntryId?: string;
 }
 
 export interface LearningWriteTicket {
@@ -54,18 +63,44 @@ interface JournalDeps {
 
 const INTENT_TYPE = "learning_write_intent";
 const MAX_PENDING = 64;
-function cachedReceipts(manager: SessionManager, auditId: string): Array<{ id: string; data: unknown }> {
-	return manager
-		.getEntries()
-		.flatMap((entry) =>
-			entry.type === "custom" &&
-			entry.customType === LEARNING_AUDIT_CUSTOM_TYPE &&
-			isPlainRecord(entry.data) &&
-			isPlainRecord(entry.data.record) &&
-			entry.data.record.id === auditId
-				? [{ id: entry.id, data: entry.data }]
-				: [],
-		);
+
+function matchesReceipt(entry: SessionEntry | Record<string, unknown>, id: string, expected: unknown): boolean {
+	if (
+		entry.type !== "custom" ||
+		entry.customType !== LEARNING_AUDIT_CUSTOM_TYPE ||
+		!isPlainRecord(entry.data) ||
+		!isPlainRecord(entry.data.record) ||
+		entry.data.record.id !== id
+	)
+		return false;
+	if (!isDeepStrictEqual(entry.data, expected)) throw new Error("Learning audit identity conflict");
+	return true;
+}
+
+function cachedReceiptId(manager: SessionManager, auditId: string, expected: unknown): string | undefined {
+	let id: string | undefined;
+	for (const entry of manager.getEntries()) {
+		if (!matchesReceipt(entry, auditId, expected)) continue;
+		if (id !== undefined) throw new Error("Ambiguous learning audit identity");
+		id = entry.id;
+	}
+	return id;
+}
+
+function onIntentBranch(context: CapturedContext, record: JournalRecord): boolean {
+	return (
+		record.anchor.sessionId === context.anchor.sessionId &&
+		record.sessionFile === (context.sessionFile ?? null) &&
+		isSessionAppendAnchorCurrent(context.manager, record.anchor)
+	);
+}
+
+function acceptsOutcome(record: JournalRecord, outcome: JournalRecord): boolean {
+	return (
+		record.phase !== "cancelled" &&
+		sameLearningWriteIntent(record, outcome) &&
+		(record.receipt === undefined || sameOutcome(record, outcome))
+	);
 }
 
 /** Separates irreversible effect admission from retryable, branch-bound audit publication. */
@@ -74,27 +109,19 @@ export class LearningWriteJournal {
 	private readonly contexts = new WeakMap<LearningApplicationGuard, CapturedContext>();
 	private readonly pending = new Map<string, PendingWrite>();
 	private readonly receipts: LearningReceiptStore;
-	/**
-	 * This process under the record's publisher field names (`host` is the hostname), plus this journal's identity.
-	 */
-	private readonly publisher: { host: string; pid: number; startTime?: string; machineId?: string; ownerId: string };
+	private readonly publisher: LearningJournalOwner & { ownerId: string };
 	private recovering = false;
 	private recoveryOffset = 0;
 	/** The open-time sweep of intents a dead process left ran. */
 	private orphanSweepDone = false;
-	private directory: string | undefined;
+	private readonly files: LearningWriteFiles;
 
 	constructor(deps: JournalDeps) {
 		this.deps = deps;
-		const { pid, hostname, startTime, machineId } = ownProcessOwner();
-		this.publisher = {
-			host: hostname,
-			pid,
-			...(startTime !== undefined ? { startTime } : {}),
-			...(machineId !== undefined ? { machineId } : {}),
-			ownerId: randomUUID(),
-		};
-		this.receipts = new LearningReceiptStore(deps.getAgentDir(), (message) => this.warn("terminal-history", message));
+		this.publisher = { ...learningJournalOwner(), ownerId: randomUUID() };
+		const agentDir = deps.getAgentDir();
+		this.files = new LearningWriteFiles(agentDir, "write-journal");
+		this.receipts = new LearningReceiptStore(agentDir, (message) => this.warn("terminal-history", message));
 	}
 
 	capture(): LearningApplicationGuard {
@@ -120,40 +147,24 @@ export class LearningWriteJournal {
 		return guard;
 	}
 
-	private root(): string {
-		if (this.directory) return this.directory;
-		const directory = stateFile(this.deps.getAgentDir(), "learning", "write-journal");
-		mkdirSync(directory, { recursive: true });
-		this.directory = realpathSync(directory);
-		return this.directory;
-	}
-
-	private file(id: string): string {
-		if (!/^audit-[a-f0-9-]{36}$/.test(id)) throw new Error("Invalid learning write identity");
-		return join(this.root(), `${id}.json`);
-	}
-
-	private locked<T>(operation: () => T): T {
-		return withFileLockSync(this.root(), operation, { retries: 0, realpath: true });
-	}
-
 	private names(): string[] {
-		return readBoundedDirectoryNamesSync(this.root(), MAX_PENDING + 16, "learning write journal").filter((name) =>
-			name.endsWith(".json"),
+		return readBoundedDirectoryNamesSync(this.files.root(), MAX_PENDING + 16, "learning write journal").filter(
+			(name) => name.endsWith(".json"),
 		);
 	}
 
-	private read(id: string): JournalRecord {
-		const value: unknown = JSON.parse(
-			readBoundedTextFileSync(this.file(id), MAX_RECORD_BYTES, "learning write journal"),
-		);
-		return parseLearningWriteRecord(value, id);
+	private read(id: string): JournalRecord;
+	private read(id: string, optional: true): JournalRecord | undefined;
+	private read(id: string, optional = false): JournalRecord | undefined {
+		const read = optional ? readOptionalBoundedTextFileSync : readBoundedTextFileSync;
+		const text = read(this.files.file(id), MAX_RECORD_BYTES, "learning write journal");
+		return text === undefined ? undefined : parseLearningWriteRecord(JSON.parse(text), id);
 	}
 
 	private write(record: JournalRecord, create = false): void {
-		const text = JSON.stringify(canonicalRecord(record));
-		if (existsSync(this.file(record.id))) {
-			const previous = this.read(record.id);
+		const canonical = canonicalRecord(record);
+		const previous = this.read(record.id, true);
+		if (previous) {
 			if (isDeepStrictEqual(previous, record)) return;
 			if (
 				(previous.phase === "settled" || previous.phase === "publishing") &&
@@ -169,8 +180,8 @@ export class LearningWriteJournal {
 			)
 				throw new Error("Learning journal transition conflicts with its retained identity");
 		} else if (!create) throw new Error("Learning journal disappeared; publication cannot recreate it");
-		writeFileAtomicSync(this.file(record.id), text, { mode: 0o600 });
-		if (!isDeepStrictEqual(this.read(record.id), JSON.parse(text))) throw new Error("Learning write journal changed");
+		writeFileAtomicSync(this.files.file(record.id), JSON.stringify(canonical), { mode: 0o600 });
+		if (!isDeepStrictEqual(this.read(record.id), canonical)) throw new Error("Learning write journal changed");
 	}
 
 	private warn(id: string, error: unknown): void {
@@ -201,16 +212,23 @@ export class LearningWriteJournal {
 				}),
 			};
 			const admitted = pending;
-			this.locked(() => {
+			this.files.locked(() => {
 				// An intent a crashed process left holds a slot until retired: sweep when the journal is opened and again
 				// whenever the cap would refuse this write.
-				if (!this.orphanSweepDone || this.names().length >= MAX_PENDING) {
+				let names = this.names();
+				if (!this.orphanSweepDone || names.length >= MAX_PENDING) {
 					this.orphanSweepDone = true;
-					this.retireOrphanedIntents();
+					this.retireOrphanedIntents(names);
+					names = this.names();
 				}
-				if (this.names().length >= MAX_PENDING || this.pending.size >= MAX_PENDING)
+				if (names.length >= MAX_PENDING || this.pending.size >= MAX_PENDING)
 					throw new Error("Learning write journal capacity reached");
-				if (existsSync(this.file(planned.id))) throw new Error("Learning audit identity already exists");
+				if (
+					this.pending.has(planned.id) ||
+					existsSync(this.files.file(planned.id)) ||
+					this.receipts.get(planned.id)
+				)
+					throw new Error("Learning audit identity already exists");
 				this.pending.set(planned.id, admitted);
 				this.write(admitted.record, true);
 			});
@@ -220,16 +238,15 @@ export class LearningWriteJournal {
 			}
 			const marker = { version: 1, auditId: planned.id };
 			const entryId = context.manager.appendCustomEntry(INTENT_TYPE, marker);
-			pending.intentEntryId = entryId;
 			// A first owned append establishes an otherwise empty branch. Never renew its generation.
 			if (context.anchor.leafId === null && context.manager.getEntry(entryId)?.parentId === null)
 				context.anchor = { ...context.anchor, leafId: entryId };
-			if (guard() || !this.confirm(context.manager, entryId, INTENT_TYPE, marker)) {
+			if (guard() || !confirmLearningEntry(context.manager, entryId, INTENT_TYPE, marker)) {
 				this.cancel(pending);
 				return undefined;
 			}
 			pending.record = { ...pending.record, anchor: { ...context.anchor, leafId: entryId } };
-			this.locked(() => this.write(admitted.record));
+			this.files.locked(() => this.write(admitted.record));
 			if (guard()) {
 				this.cancel(pending);
 				return undefined;
@@ -237,7 +254,7 @@ export class LearningWriteJournal {
 			return { id: planned.id };
 		} catch (error) {
 			this.warn(planned.id, error);
-			if (pending && this.pending.has(planned.id)) this.cancel(pending);
+			if (pending && this.pending.get(planned.id) === pending) this.cancel(pending);
 			return undefined;
 		}
 	}
@@ -247,24 +264,17 @@ export class LearningWriteJournal {
 	 * unprovable): the effect outcome of such an intent is unknown and no replay is permitted, so it only held a slot of
 	 * the cap. Intents written before the admitting process was recorded are left. Runs under the journal lock.
 	 */
-	private retireOrphanedIntents(): void {
+	private retireOrphanedIntents(names: readonly string[]): void {
 		let retired = 0;
-		for (const name of this.names()) {
+		for (const name of names) {
 			const id = name.slice(0, -5);
 			if (this.pending.has(id)) continue;
 			try {
 				const record = this.read(id);
 				const owner = record.publisher;
 				if (record.phase !== "intent" || !owner || owner.ownerId === this.publisher.ownerId) continue;
-				const standing = judgeOwner({
-					pid: owner.pid,
-					hostname: owner.host,
-					startTime: owner.startTime,
-					machineId: owner.machineId,
-				});
-				if (standing !== "dead") continue;
-				this.write({ ...record, phase: "cancelled" });
-				unlinkSync(this.file(id));
+				if (learningOwnerStanding(owner) !== "dead") continue;
+				this.retire(record);
 				retired++;
 			} catch (error) {
 				if (!isMissingFileError(error)) this.warn(id, error);
@@ -273,13 +283,18 @@ export class LearningWriteJournal {
 		if (retired > 0) harnessLog.warn("learning", "intents left by a dead process were retired", { count: retired });
 	}
 
+	/** Caller holds the lock. A failed unlink must leave a durable cancellation for recovery. */
+	private retire(record: JournalRecord): void {
+		this.write({ ...record, phase: "cancelled" });
+		unlinkSync(this.files.file(record.id));
+	}
+
 	private cancel(pending: PendingWrite): void {
 		pending.record = { ...pending.record, phase: "cancelled" };
 		try {
-			this.locked(() => {
-				if (existsSync(this.file(pending.record.id))) {
-					this.write(pending.record);
-					unlinkSync(this.file(pending.record.id));
+			this.files.locked(() => {
+				if (existsSync(this.files.file(pending.record.id))) {
+					this.retire(pending.record);
 				}
 			});
 			this.pending.delete(pending.record.id);
@@ -293,11 +308,7 @@ export class LearningWriteJournal {
 		if (!pending || receipt.id !== ticket.id) return false;
 		try {
 			const settled = canonicalRecord({ ...pending.record, phase: "settled", publisher: undefined, receipt });
-			if (
-				(pending.record.phase === "settled" || pending.record.phase === "publishing") &&
-				!sameOutcome(pending.record, settled)
-			)
-				throw new Error("Learning write completion changed");
+			if (!acceptsOutcome(pending.record, settled)) throw new Error("Learning write completion changed");
 			// Keep the actual result before any fallible I/O. A publication retry never executes a write.
 			pending.record = settled;
 			this.persistOutcome(pending);
@@ -330,35 +341,16 @@ export class LearningWriteJournal {
 			if (settled.receipt?.id !== intent.id) throw new Error("Learning receipt changed audit identity");
 			const retained = this.pending.get(intent.id);
 			if (retained) {
-				if (
-					!sameLearningWriteIntent(retained.record, intent) ||
-					(retained.record.receipt !== undefined && !sameOutcome(retained.record, settled))
-				)
-					throw new Error("Conflicting retained learning receipt");
+				if (!acceptsOutcome(retained.record, settled)) throw new Error("Conflicting retained learning receipt");
 				// Retain the actual live outcome before any fallible lock or I/O, as settle() does.
 				retained.record = settled;
 			}
-			this.locked(() => {
-				let current: JournalRecord | undefined;
-				try {
-					current = this.read(intent.id);
-				} catch (error) {
-					if (!isMissingFileError(error)) throw error;
-				}
+			this.files.locked(() => {
+				const current = this.read(intent.id, true);
 				const terminal = this.receipts.get(intent.id);
 				if (terminal && !sameOutcome(terminal, settled)) throw new Error("Conflicting terminal learning receipt");
-				if (
-					current &&
-					(!sameLearningWriteIntent(current, intent) ||
-						current.phase === "cancelled" ||
-						(current.receipt !== undefined && !sameOutcome(current, settled)))
-				)
-					throw new Error("Conflicting pending learning receipt");
-				if (
-					retained &&
-					(!sameLearningWriteIntent(retained.record, intent) ||
-						(retained.record.receipt !== undefined && !sameOutcome(retained.record, settled)))
-				)
+				if (current && !acceptsOutcome(current, settled)) throw new Error("Conflicting pending learning receipt");
+				if (retained && !acceptsOutcome(retained.record, settled))
 					throw new Error("Conflicting retained learning receipt");
 				// A physical conflict is fatal even when a cached terminal receipt happens to agree.
 				const published =
@@ -387,7 +379,7 @@ export class LearningWriteJournal {
 	}
 
 	private persistOutcome(pending: PendingWrite): void {
-		this.locked(() => {
+		this.files.locked(() => {
 			const terminal = this.receipts.get(pending.record.id);
 			if (terminal && !sameOutcome(terminal, pending.record))
 				throw new Error("Conflicting terminal learning receipt");
@@ -401,34 +393,26 @@ export class LearningWriteJournal {
 		});
 	}
 
-	private confirm(manager: SessionManager, id: string, customType: string, data: unknown): boolean {
-		if (!manager.isPersisted()) return true;
-		const disposition = classifyCustomEntryPersisted(manager, id, customType, (stored) =>
-			isDeepStrictEqual(stored, data),
-		);
-		if (disposition === "conflict") throw new Error("Learning publication conflicts with the session ledger");
-		return disposition === "persisted";
-	}
-
 	private publish(pending: PendingWrite): boolean {
 		const { record, context, guard } = pending;
 		const receipt = record.receipt;
-		if ((record.phase !== "settled" && record.phase !== "publishing") || !receipt || guard()) return false;
+		const canPublish = () => !guard() && onIntentBranch(context, record);
+		if ((record.phase !== "settled" && record.phase !== "publishing") || !receipt || !canPublish()) return false;
 		const intent = record.anchor.leafId ? context.manager.getEntry(record.anchor.leafId) : undefined;
 		const marker = { version: 1, auditId: record.id };
 		if (
 			intent?.type !== "custom" ||
 			intent.customType !== INTENT_TYPE ||
 			!isDeepStrictEqual(intent.data, marker) ||
-			!this.confirm(context.manager, intent.id, INTENT_TYPE, marker)
+			!confirmLearningEntry(context.manager, intent.id, INTENT_TYPE, marker)
 		)
 			throw new Error("Learning receipt has no matching persisted intent");
-		return this.locked(() => {
+		return this.files.locked(() => {
 			let ownsAttempt = false;
 			try {
 				const current = this.read(record.id);
 				if (!sameOutcome(current, record)) throw new Error("Learning publication no longer owns its exact journal");
-				if (guard()) return false;
+				if (!canPublish()) return false;
 				let acknowledged = false;
 				if (current.phase === "publishing") {
 					acknowledged = this.findPublishedReceipt(context.manager, current);
@@ -437,23 +421,14 @@ export class LearningWriteJournal {
 						// Publication runs under this lock, so an active marker left by this very process is a failed
 						// attempt: on one host only this process holds its own pid. Another publisher is taken over only
 						// when proven dead; one on another host, or whose state is unprovable, keeps its attempt.
-						const standing = judgeOwner({
-							pid: publisher.pid,
-							hostname: publisher.host,
-							startTime: publisher.startTime,
-							machineId: publisher.machineId,
-						});
+						const standing = learningOwnerStanding(publisher);
 						if (!(publisher.pid === process.pid && standing === "alive") && standing !== "dead") return false;
 					}
 				}
 				if (!acknowledged) {
-					const entries = cachedReceipts(context.manager, record.id);
-					if (entries.length > 1) throw new Error("Ambiguous learning audit identity");
 					const expected = { version: 1, record: receipt };
-					const existing = entries[0];
-					if (existing && !isDeepStrictEqual(existing.data, expected))
-						throw new Error("Learning audit identity conflict");
-					if (guard()) return false;
+					const existing = cachedReceiptId(context.manager, record.id, expected);
+					if (!canPublish()) return false;
 					const publishing: JournalRecord = {
 						...current,
 						phase: "publishing",
@@ -462,27 +437,26 @@ export class LearningWriteJournal {
 					ownsAttempt = true;
 					this.write(publishing);
 					pending.record = publishing;
-					if (guard()) return false;
-					const id = existing?.id ?? appendLearningAuditSnapshot(context.manager, receipt);
-					const ancestry = context.manager.getBranch(id);
+					if (!canPublish()) return false;
+					const id = existing ?? appendLearningAuditSnapshot(context.manager, receipt);
 					if (
-						!record.anchor.leafId ||
-						!ancestry.some((entry) => entry.id === record.anchor.leafId) ||
-						!this.confirm(context.manager, id, LEARNING_AUDIT_CUSTOM_TYPE, expected)
+						!isSessionAppendAnchorCurrent(context.manager, record.anchor, id) ||
+						!confirmLearningEntry(context.manager, id, LEARNING_AUDIT_CUSTOM_TYPE, expected)
 					)
 						return false;
 				}
 				// Memory-only publication is process-local. Transfer to durable terminal history first.
 				this.retainReceipt(current);
-				unlinkSync(this.file(record.id));
+				unlinkSync(this.files.file(record.id));
+				ownsAttempt = false;
 				this.pending.delete(record.id);
 				return true;
 			} finally {
 				// A failed synchronous attempt is no longer an active publisher. Keep its result, not its process lifetime.
-				if (ownsAttempt && existsSync(this.file(record.id))) {
+				if (ownsAttempt) {
 					try {
-						const held = this.read(record.id);
-						if (held.phase === "publishing" && held.publisher?.ownerId === this.publisher.ownerId)
+						const held = this.read(record.id, true);
+						if (held?.phase === "publishing" && held.publisher?.ownerId === this.publisher.ownerId)
 							this.write({ ...held, publisher: { ...held.publisher, active: false } });
 					} catch (error) {
 						this.warn(record.id, error);
@@ -497,13 +471,9 @@ export class LearningWriteJournal {
 		const expected = { version: 1, record: record.receipt };
 		if (record.sessionFile === null) {
 			if (manager.getSessionId() !== record.anchor.sessionId) return false;
-			const entries = cachedReceipts(manager, record.id);
-			if (entries.length === 0) return false;
-			if (
-				entries.length !== 1 ||
-				!isDeepStrictEqual(entries[0].data, expected) ||
-				!manager.getBranch(entries[0].id).some((entry) => entry.id === record.anchor.leafId)
-			)
+			const id = cachedReceiptId(manager, record.id, expected);
+			if (id === undefined) return false;
+			if (!isSessionAppendAnchorCurrent(manager, record.anchor, id))
 				throw new Error("Learning receipt identity or lineage conflicts with its intent");
 			return true;
 		}
@@ -515,7 +485,7 @@ export class LearningWriteJournal {
 		const header: unknown = JSON.parse(rows[0]);
 		if (!isPlainRecord(header) || header.type !== "session" || header.id !== record.anchor.sessionId)
 			throw new Error("Learning receipt session identity changed");
-		const parents = new Map<string, string | null>();
+		const parents = new Map<string, SessionTreeEntryLike>();
 		let receiptId: string | undefined;
 		let intentFound = false;
 		for (const row of rows.slice(1)) {
@@ -528,7 +498,7 @@ export class LearningWriteJournal {
 				parents.has(entry.id)
 			)
 				throw new Error("Invalid learning receipt session entry");
-			parents.set(entry.id, entry.parentId);
+			parents.set(entry.id, { id: entry.id, parentId: entry.parentId });
 			if (entry.id === record.anchor.leafId) {
 				if (
 					entry.type !== "custom" ||
@@ -538,26 +508,18 @@ export class LearningWriteJournal {
 					throw new Error("Learning receipt intent changed");
 				intentFound = true;
 			}
-			if (
-				entry.type !== "custom" ||
-				entry.customType !== LEARNING_AUDIT_CUSTOM_TYPE ||
-				!isPlainRecord(entry.data) ||
-				!isPlainRecord(entry.data.record) ||
-				entry.data.record.id !== record.id
-			)
-				continue;
-			if (receiptId || !isDeepStrictEqual(entry.data, expected))
-				throw new Error("Conflicting persisted learning receipts");
+			if (!matchesReceipt(entry, record.id, expected)) continue;
+			if (receiptId !== undefined) throw new Error("Conflicting persisted learning receipts");
 			receiptId = entry.id;
 		}
-		const seen = new Set<string>();
 		if (!intentFound) throw new Error("Learning receipt intent is missing");
 		if (receiptId === undefined) return false;
-		while (receiptId && !seen.has(receiptId)) {
-			if (receiptId === record.anchor.leafId) return true;
-			seen.add(receiptId);
-			receiptId = parents.get(receiptId) ?? undefined;
-		}
+		if (
+			visitSessionAncestry(parents.get(receiptId), parents, (entry) =>
+				entry.id === record.anchor.leafId ? false : undefined,
+			)
+		)
+			return true;
 		throw new Error("Persisted learning receipt left its intent lineage");
 	}
 
@@ -568,7 +530,7 @@ export class LearningWriteJournal {
 		try {
 			const guard = this.capture();
 			const context = this.contexts.get(guard)!;
-			const names = this.locked(() =>
+			const names = this.files.locked(() =>
 				[...new Set([...this.names(), ...[...this.pending.keys()].map((id) => `${id}.json`)])].sort(),
 			);
 			if (names.length === 0) return;
@@ -581,13 +543,13 @@ export class LearningWriteJournal {
 				if (guard()) return;
 				const id = name.slice(0, -5);
 				try {
-					let record = this.pending.get(id)?.record ?? this.locked(() => this.read(id));
 					const retained = this.pending.get(id);
+					let record = retained?.record ?? this.files.locked(() => this.read(id));
 					const terminal = this.receipts.get(id);
 					if (terminal) {
 						if (!sameLearningWriteIntent(record, terminal) || (record.receipt && !sameOutcome(record, terminal)))
 							throw new Error("Terminal receipt conflicts with pending work");
-						if (!existsSync(this.file(id))) {
+						if (!existsSync(this.files.file(id))) {
 							// A peer can publish and retire the pending file before this controller observes it.
 							// Exact terminal custody is still durable; check any physical record for conflicts.
 							if (terminal.sessionFile && existsSync(terminal.sessionFile))
@@ -596,7 +558,7 @@ export class LearningWriteJournal {
 							continue;
 						}
 						if (record.phase === "intent") {
-							record = this.locked(() => {
+							record = this.files.locked(() => {
 								const current = this.read(id);
 								if (current.phase === "intent") {
 									this.write(terminal);
@@ -609,7 +571,7 @@ export class LearningWriteJournal {
 							if (retained) retained.record = record;
 						}
 					}
-					if (retained && !existsSync(this.file(id))) {
+					if (retained && !existsSync(this.files.file(id))) {
 						if (
 							record.phase === "cancelled" ||
 							((record.phase === "settled" || record.phase === "publishing") &&
@@ -620,19 +582,11 @@ export class LearningWriteJournal {
 						continue;
 					}
 					if (record.phase === "cancelled") {
-						this.locked(() => {
-							this.write(record);
-							unlinkSync(this.file(id));
-						});
+						this.files.locked(() => this.retire(record));
 						this.pending.delete(id);
 						continue;
 					}
-					if (
-						record.anchor.sessionId !== context.anchor.sessionId ||
-						record.sessionFile !== (context.sessionFile ?? null) ||
-						!isSessionAppendAnchorCurrent(context.manager, record.anchor)
-					)
-						continue;
+					if (!onIntentBranch(context, record)) continue;
 					if (record.phase === "intent") {
 						if (!this.pending.has(id)) this.warn(id, "effect outcome unknown; no mutation replay is permitted");
 						continue;

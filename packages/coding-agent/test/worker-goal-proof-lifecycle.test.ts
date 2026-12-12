@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import type { WorkerClaim } from "../src/core/autonomy/contracts.ts";
+import { projectOutcome } from "../src/core/delegation/worker-outcome.ts";
 import { applyGoalEvent, createGoalState } from "../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../src/core/goals/goal-tool-core.ts";
 import { recordHostRequirementCheckProof } from "../src/core/goals/prove-requirement-checks.ts";
@@ -120,6 +121,62 @@ function fixture(checked = false) {
 	return { runtime, writer, definition, read, accept, add, satisfy };
 }
 
+it("uses the independent rejection over an accepted review and host claim in both outcome and goal coverage", () => {
+	const f = fixture();
+	f.add("review", 1, "subject");
+	f.accept("review", "subject");
+	const attempt = f.runtime.attempts.subject!;
+	const task = f.runtime.tasks[attempt.taskId]!.task;
+	task.role = "verifier";
+	attempt.result = {
+		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
+		resultId: "result",
+		taskId: task.taskId,
+		objectiveId: task.objectiveId,
+		attemptId: attempt.attemptId,
+		leaseId: "lease",
+		fencingToken: 1,
+		status: "completed",
+		reasonCode: "worker_completed",
+		summary: "Ready",
+		artifacts: [],
+		errors: [],
+		usage: { wallClockMs: 1, toolCalls: 0 },
+		createdAt: now,
+		nextAction: "independent_verification_required",
+		evidence: [
+			{
+				evidenceId: "own-review",
+				kind: "review",
+				trusted: true,
+				summary: "Ready",
+				createdAt: now,
+				artifactIds: [],
+				metadata: { verdict: "accepted" },
+			},
+		],
+	};
+	attempt.verification = {
+		subjectAttemptId: attempt.attemptId,
+		verifierTaskId: "verifier",
+		verifierAttemptId: "independent",
+		verdict: "rejected",
+		reasonCode: "independent_verification_rejected:missing",
+		completedAt: now,
+	};
+	const outcome = projectOutcome({
+		snapshot: f.runtime,
+		attemptId: attempt.attemptId,
+		claim: f.writer.getWorkerClaimSnapshots()[0],
+		generation: 1,
+		outcomeId: "review-outcome",
+		recordedAt: now,
+	});
+	expect(outcome?.coverage.uncovered).toEqual([{ id: "r", reason: "evidence_failed" }]);
+	expect(recordAcceptedWorkerRequirementEvidence(f.writer)).toEqual([]);
+	expect(f.read().evidence).toHaveLength(0);
+});
+
 it("revokes an older turn across task IDs, keeps an independent lane and mints the accepted replacement", () => {
 	const f = fixture();
 	f.add("primary", 1, "old");
@@ -218,6 +275,23 @@ it.each(["stable", "accounting", "pause_resume", "new_turn"] as const)(
 		expect(currentGoalRequirements(f.read())[0]?.status).toBe(expected ? "satisfied" : "open");
 	},
 );
+
+it("refuses a delayed measurement when the latest check changed for the same definition", async () => {
+	const f = fixture(true);
+	f.add("lane", 1, "first");
+	const proof = {
+		attemptId: "first",
+		goalId: "g",
+		requirementId: "r",
+		definition: f.definition,
+		result: { passed: true, reason: "ready", output: "ready", exitCode: 0 },
+		expectedLatestCheck: { evidenceId: undefined },
+		now: () => now,
+	};
+	expect(await recordHostRequirementCheckProof(f.writer, proof)).toBe(true);
+	expect(await recordHostRequirementCheckProof(f.writer, { ...proof, attemptId: "delayed" })).toBe(false);
+	expect(f.read().evidence.map((item) => item.sourceAttemptId)).toEqual(["first"]);
+});
 
 it("keeps the observation in history and refuses satisfaction if a new worker turn starts during review", async () => {
 	const f = fixture(true);

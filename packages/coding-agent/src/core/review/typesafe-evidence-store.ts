@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { dirname } from "node:path";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { type OrchestrationHome, typeSafeEvidenceDir } from "../agent-paths.ts";
 import { legacyBotSystemOneEvidenceDir } from "../bots/bot-home.ts";
 import { type ArtifactStore, createFileArtifactStore, isMissingArtifactMarker } from "../context/context-artifacts.ts";
@@ -123,7 +123,7 @@ export class TypeSafeEvidenceStore {
 	save(toolCallId: string, record: Record<string, unknown>, turnIndex?: number): TypeSafeEvidenceRef {
 		return this.admit(() => {
 			const content = JSON.stringify({ version: 1, toolCallId, record });
-			const sha256 = createHash("sha256").update(content).digest("hex");
+			const sha256 = sha256Hex(content);
 			const rawTurn = turnIndex ?? this.getTurnIndex?.() ?? 0;
 			const createdAtTurn = Number.isInteger(rawTurn) && rawTurn >= 0 ? rawTurn : 0;
 			const stored = this.artifacts.write({
@@ -156,7 +156,7 @@ export class TypeSafeEvidenceStore {
 					if (stored.reason === "unavailable") throw new Error("System One evidence could not be read");
 					throw new TypeSafeEvidenceUnavailableError();
 				}
-				const sha256 = createHash("sha256").update(stored.content).digest("hex");
+				const sha256 = sha256Hex(stored.content);
 				if (stored.ref.command !== sha256 || offset > stored.content.length)
 					throw new Error("System One evidence integrity or offset check failed");
 				const end = Math.min(stored.content.length, offset + 8_192);

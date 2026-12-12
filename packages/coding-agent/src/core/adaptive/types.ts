@@ -3,6 +3,8 @@
  * Normative reference: URN urn:pi:adaptive:* schemas.
  */
 
+import type { WorkerDelegationRequest } from "../delegation/worker-delegation-request.ts";
+
 export type AdaptationNodeKind =
 	| "strategy_change"
 	| "expert_reroute"
@@ -193,8 +195,8 @@ export interface MaterializedSpecialist {
 		readonly routingBand: string;
 		readonly capabilityTier: string;
 	};
-	readonly profileId: string;
-	readonly executionContract: Record<string, unknown>;
+	readonly workerRequest: WorkerDelegationRequest & { profileId: string; objectiveId: string };
+	readonly executionContract: object;
 	readonly isExisting: boolean;
 }
 

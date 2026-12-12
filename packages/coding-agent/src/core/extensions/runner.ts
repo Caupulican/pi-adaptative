@@ -2,9 +2,10 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 
-import type { ImageContent, Model, Usage } from "@caupulican/pi-ai";
+import type { ImageContent, Usage } from "@caupulican/pi-ai";
 import type { KeyId } from "@caupulican/pi-tui";
 import type { ExecutionContext } from "../../kernel/index.ts";
+import { snapshotMessageData } from "../../kernel/message-data.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { measureJsonLength } from "../../kernel/provider-request-estimator.ts";
 import { type AgentMessage, safeErrorMessage } from "../../kernel/types.ts";
@@ -13,23 +14,22 @@ import { type Theme, theme } from "../../presentation/theme-model.ts";
 import type { ResourceDiagnostic } from "../diagnostics.ts";
 import type { KeybindingsConfig } from "../keybindings.ts";
 import type { ModelRegistry } from "../model-registry.ts";
+import { IndependentObserverSet } from "../observer-dispatch.ts";
 import { assertToolResultProofUnchanged } from "../proof/proof-sheet.ts";
 import { runRuntimeCandidateHandler } from "../runtime-generation-admission.ts";
 import { assertExtensionCustomType, isUnchangedCustomMessage } from "../turn-origin.ts";
-import { extensionSetupSessionManager } from "./factory-runtime.ts";
+import { applyPendingProviders, extensionSetupSessionManager } from "./factory-runtime.ts";
 import { resolveExtensionShortcuts } from "./shortcut-resolution.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "./stale-context.ts";
 import { createToolOnlyExtensionContext } from "./tool-only-api.ts";
-import { snapshotToolResultData } from "./tool-result-snapshot.ts";
 import type {
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
+	BeforeProviderHeadersEvent,
 	BeforeProviderRequestEvent,
 	BuildSystemPromptOptions,
-	CompactOptions,
 	ContextEvent,
 	ContextEventResult,
-	ContextUsage,
 	Extension,
 	ExtensionActions,
 	ExtensionCommandContext,
@@ -42,6 +42,7 @@ import type {
 	ExtensionRuntime,
 	ExtensionShortcut,
 	ExtensionUIContext,
+	HandlerFn,
 	InputEvent,
 	InputEventResult,
 	InputSource,
@@ -52,7 +53,6 @@ import type {
 	ProviderConfig,
 	RegisteredCommand,
 	RegisteredTool,
-	ReplacedSessionContext,
 	ResolvedCommand,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
@@ -144,30 +144,21 @@ export function createExtensionHandlerError(extensionPath: string, event: string
 	}
 }
 
-export type NewSessionHandler = (options?: {
-	parentSession?: string;
-	setup?: (sessionManager: SessionManager) => Promise<void>;
-	withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
-}) => Promise<{ cancelled: boolean }>;
+export type NewSessionHandler = ExtensionCommandContext["newSession"];
+export type ForkHandler = ExtensionCommandContext["fork"];
+export type NavigateTreeHandler = ExtensionCommandContext["navigateTree"];
+export type SwitchSessionHandler = ExtensionCommandContext["switchSession"];
+export type ReloadHandler = ExtensionContextActions["reload"];
+export type ShutdownHandler = ExtensionContextActions["shutdown"];
 
-export type ForkHandler = (
-	entryId: string,
-	options?: { position?: "before" | "at"; withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
-) => Promise<{ cancelled: boolean }>;
-
-export type NavigateTreeHandler = (
-	targetId: string,
-	options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string },
-) => Promise<{ cancelled: boolean }>;
-
-export type SwitchSessionHandler = (
-	sessionPath: string,
-	options?: { withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
-) => Promise<{ cancelled: boolean }>;
-
-export type ReloadHandler = () => Promise<void>;
-
-export type ShutdownHandler = () => void;
+const unboundSessionAction = async () => ({ cancelled: false });
+const unboundCommands: Omit<ExtensionCommandContextActions, "reload"> = {
+	waitForIdle: async () => {},
+	newSession: unboundSessionAction,
+	fork: unboundSessionAction,
+	navigateTree: unboundSessionAction,
+	switchSession: unboundSessionAction,
+};
 
 /**
  * Helper function to emit session_shutdown event to extensions.
@@ -235,22 +226,20 @@ export class ExtensionRunner {
 	private cwd: string;
 	private sessionManager: SessionManager;
 	private modelRegistry: ModelRegistry;
-	private errorListeners: Set<ExtensionErrorListener> = new Set();
-	private getModel: () => Model<any> | undefined = () => undefined;
-	private isIdleFn: () => boolean = () => true;
-	private getSignalFn: () => AbortSignal | undefined = () => undefined;
-	private waitForIdleFn: () => Promise<void> = async () => {};
-	private abortFn: () => void = () => {};
-	private hasPendingMessagesFn: () => boolean = () => false;
-	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
-	private compactFn: (options?: CompactOptions) => void = () => {};
-	private getSystemPromptFn: () => string = () => "";
-	private newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
-	private forkHandler: ForkHandler = async () => ({ cancelled: false });
-	private navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
-	private switchSessionHandler: SwitchSessionHandler = async () => ({ cancelled: false });
-	private reloadHandler: ReloadHandler = async () => {};
-	private shutdownHandler: ShutdownHandler = () => {};
+	private readonly errorListeners = new IndependentObserverSet<ExtensionErrorListener>();
+	private commands = unboundCommands;
+	private contextActions: ExtensionContextActions = {
+		getModel: () => undefined,
+		isIdle: () => true,
+		getSignal: () => undefined,
+		abort: () => {},
+		hasPendingMessages: () => false,
+		getContextUsage: () => undefined,
+		compact: () => {},
+		getSystemPrompt: () => "",
+		reload: async () => {},
+		shutdown: () => {},
+	};
 	private shortcutDiagnostics: ResourceDiagnostic[] = [];
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
@@ -274,9 +263,7 @@ export class ExtensionRunner {
 
 	/** Provider names owned by this extension generation, used for atomic reload replacement. */
 	getRegisteredProviderNames(): string[] {
-		return [
-			...new Set(Array.from(this.runtime.providersByExtension.values()).flatMap((providers) => [...providers])),
-		];
+		return [...this.runtime.providerRegistrations.keys()];
 	}
 
 	bindCore(
@@ -311,92 +298,26 @@ export class ExtensionRunner {
 		this.runtime.getHandoffPersonaGuidance = actions.getHandoffPersonaGuidance;
 		this.runtime.projectKnowledgeForHandoff = actions.projectKnowledgeForHandoff;
 
-		// Context actions (required)
-		this.getModel = contextActions.getModel;
-		this.isIdleFn = contextActions.isIdle;
-		this.getSignalFn = contextActions.getSignal;
-		this.abortFn = contextActions.abort;
-		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
-		this.shutdownHandler = contextActions.shutdown;
-		this.getContextUsageFn = contextActions.getContextUsage;
-		this.compactFn = contextActions.compact;
-		this.reloadHandler = contextActions.reload;
-		this.getSystemPromptFn = contextActions.getSystemPrompt;
+		this.contextActions = contextActions;
 
-		const rememberProvider = (name: string, config: ProviderConfig, extensionPath?: string): void => {
-			const previous = this.runtime.providerRegistrations.get(name);
-			if (previous?.extensionPath && previous.extensionPath !== extensionPath) {
-				this.runtime.providersByExtension.get(previous.extensionPath)?.delete(name);
-			}
-			if (extensionPath) {
-				if (!this.runtime.providersByExtension.has(extensionPath)) {
-					this.runtime.providersByExtension.set(extensionPath, new Set());
-				}
-				this.runtime.providersByExtension.get(extensionPath)!.add(name);
-			}
-			this.runtime.providerRegistrations.set(name, { config, extensionPath });
-		};
-		const forgetProvider = (name: string, extensionPath?: string): void => {
-			const registered = this.runtime.providerRegistrations.get(name);
-			this.runtime.providersByExtension.get(registered?.extensionPath ?? extensionPath ?? "")?.delete(name);
+		this.runtime.registerProvider = applyPendingProviders(
+			this.runtime,
+			this.extensions,
+			(name, config) => {
+				if (providerActions?.registerProvider) providerActions.registerProvider(name, config);
+				else this.modelRegistry.registerProvider(name, config);
+			},
+			(path, error) => this.reportHandlerError(path, "register_provider", error),
+		);
+		this.runtime.unregisterProvider = (name) => {
+			if (providerActions?.unregisterProvider) providerActions.unregisterProvider(name);
+			else this.modelRegistry.unregisterProvider(name);
 			this.runtime.providerRegistrations.delete(name);
-		};
-
-		// Flush provider registrations queued during extension loading
-		for (const { name, config, extensionPath } of this.runtime.pendingProviderRegistrations) {
-			try {
-				if (providerActions?.registerProvider) {
-					providerActions.registerProvider(name, config);
-				} else {
-					this.modelRegistry.registerProvider(name, config);
-				}
-				rememberProvider(name, config, extensionPath);
-			} catch (err) {
-				this.emitError({
-					extensionPath,
-					event: "register_provider",
-					error: err instanceof Error ? err.message : String(err),
-					stack: err instanceof Error ? err.stack : undefined,
-				});
-			}
-		}
-		this.runtime.pendingProviderRegistrations = [];
-
-		// From this point on, provider registration/unregistration takes effect immediately
-		// without requiring a /reload.
-		this.runtime.registerProvider = (name, config, extensionPath) => {
-			if (providerActions?.registerProvider) {
-				providerActions.registerProvider(name, config);
-			} else {
-				this.modelRegistry.registerProvider(name, config);
-			}
-			rememberProvider(name, config, extensionPath);
-		};
-		this.runtime.unregisterProvider = (name, extensionPath) => {
-			if (providerActions?.unregisterProvider) {
-				providerActions.unregisterProvider(name);
-			} else {
-				this.modelRegistry.unregisterProvider(name);
-			}
-			forgetProvider(name, extensionPath);
 		};
 	}
 
 	bindCommandContext(actions?: ExtensionCommandContextActions): void {
-		if (actions) {
-			this.waitForIdleFn = actions.waitForIdle;
-			this.newSessionHandler = actions.newSession;
-			this.forkHandler = actions.fork;
-			this.navigateTreeHandler = actions.navigateTree;
-			this.switchSessionHandler = actions.switchSession;
-			return;
-		}
-
-		this.waitForIdleFn = async () => {};
-		this.newSessionHandler = async () => ({ cancelled: false });
-		this.forkHandler = async () => ({ cancelled: false });
-		this.navigateTreeHandler = async () => ({ cancelled: false });
-		this.switchSessionHandler = async () => ({ cancelled: false });
+		this.commands = actions ?? unboundCommands;
 	}
 
 	setUIContext(uiContext?: ExtensionUIContext): void {
@@ -511,20 +432,11 @@ export class ExtensionRunner {
 	}
 
 	onError(listener: ExtensionErrorListener): () => void {
-		this.errorListeners.add(listener);
-		return () => this.errorListeners.delete(listener);
+		return this.errorListeners.subscribe(listener);
 	}
 
 	emitError(error: ExtensionError): void {
-		for (const listener of [...this.errorListeners]) {
-			try {
-				// Diagnostics cannot replace an execution failure or interrupt result delivery.
-				// Do not await listeners: a pending reporter must not hold up the tool loop.
-				void Promise.resolve(listener(error)).catch(() => {});
-			} catch {
-				// Continue reporting the original failure to the remaining listeners.
-			}
-		}
+		this.errorListeners.notifyDetached((listener) => listener(error));
 	}
 
 	private reportHandlerError(extensionPath: string, event: string, error: unknown): void {
@@ -551,22 +463,9 @@ export class ExtensionRunner {
 		return undefined;
 	}
 
-	async emitBeforeProviderHeaders(event: {
-		provider: string;
-		model: string;
-		headers: Record<string, string>;
-	}): Promise<void> {
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("before_provider_headers");
-			if (!handlers || handlers.length === 0) continue;
-			for (const handler of handlers) {
-				try {
-					await handler(event, this.createContext());
-				} catch (err) {
-					this.reportHandlerError(ext.path, "before_provider_headers", err);
-				}
-			}
-		}
+	emitBeforeProviderHeaders(event: Omit<BeforeProviderHeadersEvent, "type">): Promise<void> {
+		const headers: BeforeProviderHeadersEvent = { ...event, type: "before_provider_headers" };
+		return this.dispatch(headers.type, (handler) => handler(headers, this.createContext()));
 	}
 
 	transformMarkdown(markdown: string, context: MarkdownTransformerContext): string {
@@ -637,7 +536,7 @@ export class ExtensionRunner {
 	 * The actual shutdown behavior is provided by the mode via bindExtensions().
 	 */
 	shutdown(): void {
-		this.shutdownHandler();
+		this.contextActions.shutdown();
 	}
 
 	/**
@@ -692,7 +591,6 @@ export class ExtensionRunner {
 	 */
 	createContext(executionContext?: ExecutionContext): ExtensionContext {
 		const runner = this;
-		const getModel = this.getModel;
 		return {
 			get ui() {
 				runner.assertActive();
@@ -724,43 +622,43 @@ export class ExtensionRunner {
 			},
 			get model() {
 				runner.assertActive();
-				return getModel();
+				return runner.contextActions.getModel();
 			},
 			isIdle: () => {
 				runner.assertActive();
-				return runner.isIdleFn();
+				return runner.contextActions.isIdle();
 			},
 			get signal() {
 				runner.assertActive();
-				return runner.getSignalFn();
+				return runner.contextActions.getSignal();
 			},
 			abort: () => {
 				runner.assertActive();
-				runner.abortFn();
+				runner.contextActions.abort();
 			},
 			hasPendingMessages: () => {
 				runner.assertActive();
-				return runner.hasPendingMessagesFn();
+				return runner.contextActions.hasPendingMessages();
 			},
 			shutdown: () => {
 				runner.assertActive();
-				runner.shutdownHandler();
+				runner.contextActions.shutdown();
 			},
 			getContextUsage: () => {
 				runner.assertActive();
-				return runner.getContextUsageFn();
+				return runner.contextActions.getContextUsage();
 			},
 			compact: (options) => {
 				runner.assertActive();
-				runner.compactFn(options);
+				runner.contextActions.compact(options);
 			},
 			reload: () => {
 				runner.assertActive();
-				return runner.reloadHandler();
+				return runner.contextActions.reload();
 			},
 			getSystemPrompt: () => {
 				runner.assertActive();
-				return runner.getSystemPromptFn();
+				return runner.contextActions.getSystemPrompt();
 			},
 		};
 	}
@@ -786,7 +684,7 @@ export class ExtensionRunner {
 				{
 					assertActive: () => this.assertActive(),
 					getCwd: () => this.cwd,
-					getSignal: () => this.getSignalFn(),
+					getSignal: () => this.contextActions.getSignal(),
 					inertUI: noOpUIContext,
 				},
 				executionContext,
@@ -800,22 +698,17 @@ export class ExtensionRunner {
 	}
 
 	createCommandContext(): ExtensionCommandContext {
-		// Use property descriptors instead of object spread so the guarded getters from
-		// createContext() stay lazy. A spread would eagerly read them once and freeze the
-		// old values into the returned object, bypassing stale-instance checks.
-		const context = Object.defineProperties(
-			{},
-			Object.getOwnPropertyDescriptors(this.createContext()),
-		) as ExtensionCommandContext;
+		// createContext returns a fresh object. Extend it in place to keep its guarded getters lazy.
+		const context = this.createContext() as ExtensionCommandContext;
 		context.waitForIdle = () => {
 			this.assertActive();
-			return this.waitForIdleFn();
+			return this.commands.waitForIdle();
 		};
 		context.newSession = (options) => {
 			this.assertActive();
 			// The extension's setup receives the session manager through the custom-type guard (factory-runtime).
 			const setup = options?.setup;
-			return this.newSessionHandler(
+			return this.commands.newSession(
 				setup
 					? { ...options, setup: (sessionManager) => setup(extensionSetupSessionManager(sessionManager)) }
 					: options,
@@ -823,19 +716,15 @@ export class ExtensionRunner {
 		};
 		context.fork = (entryId, options) => {
 			this.assertActive();
-			return this.forkHandler(entryId, options);
+			return this.commands.fork(entryId, options);
 		};
 		context.navigateTree = (targetId, options) => {
 			this.assertActive();
-			return this.navigateTreeHandler(targetId, options);
+			return this.commands.navigateTree(targetId, options);
 		};
 		context.switchSession = (sessionPath, options) => {
 			this.assertActive();
-			return this.switchSessionHandler(sessionPath, options);
-		};
-		context.reload = () => {
-			this.assertActive();
-			return this.reloadHandler();
+			return this.commands.switchSession(sessionPath, options);
 		};
 		return context;
 	}
@@ -849,112 +738,104 @@ export class ExtensionRunner {
 		);
 	}
 
-	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
-		let context: ExtensionContext | undefined;
-		let result: SessionBeforeEventResult | undefined;
-		let treeSummaryUsage: Usage | undefined;
-
-		extensions: for (const ext of this.extensions) {
-			const handlers = ext.handlers.get(event.type);
-			if (!handlers || handlers.length === 0) continue;
-			context ??= this.createContext();
-			const ctx = context;
-
+	// Visit in registration order. Only an explicit stop decision skips later handlers.
+	private async dispatch<R>(
+		type: ExtensionEvent["type"],
+		invoke: (handler: HandlerFn) => Promise<unknown>,
+		accept?: (value: R, extensionPath: string) => boolean | undefined,
+		extensions = this.extensions,
+	): Promise<void> {
+		let firstError: { value: unknown } | undefined;
+		for (const ext of extensions) {
+			const handlers = ext.handlers.get(type);
+			if (!handlers) continue;
 			for (const handler of handlers) {
+				let returned = false;
 				try {
-					const handlerResult = await runRuntimeCandidateHandler(this, () => handler(event, ctx));
-
-					if (this.isSessionBeforeEvent(event) && handlerResult) {
-						result = handlerResult as SessionBeforeEventResult;
-						if (event.type === "session_before_tree") {
-							try {
-								const usage = (handlerResult as SessionBeforeTreeResult).summary?.usage;
-								// Snapshot each returned charge before another handler can replace the
-								// decision or mutate the original result. Decision precedence is unchanged.
-								if (usage) treeSummaryUsage = combineUsage(treeSummaryUsage, usage);
-							} catch (err) {
-								// A malformed receipt must not erase a handler's cancellation veto.
-								this.reportHandlerError(ext.path, event.type, err);
-							}
-						}
-						if (result.cancel) {
-							break extensions;
-						}
-					}
-				} catch (err) {
-					this.reportHandlerError(ext.path, event.type, err);
+					const value = await invoke(handler);
+					returned = true;
+					if (value !== undefined && accept?.(value as R, ext.path)) return;
+				} catch (error) {
+					this.reportHandlerError(ext.path, type, error);
+					// Provider hooks may fail individually. An inadmissible replacement must stop the request.
+					if (type === "before_provider_request" && returned) throw error;
+					// Run every tool guard, then propagate the first failure even for a falsy thrown value.
+					if (type === "tool_call") firstError ??= { value: error };
 				}
 			}
 		}
+		if (firstError) throw firstError.value;
+	}
 
-		if (event.type === "session_before_tree") {
+	private dispatchLifecycle(
+		event: RunnerEmitEvent,
+		accept?: (result: SessionBeforeEventResult, path: string) => boolean | undefined,
+		extensions = this.extensions,
+	): Promise<void> {
+		let ctx: ExtensionContext | undefined;
+		return this.dispatch(
+			event.type,
+			(handler) => {
+				ctx ??= this.createContext();
+				return runRuntimeCandidateHandler(this, () => handler(event, ctx));
+			},
+			accept,
+			extensions,
+		);
+	}
+
+	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
+		let result: SessionBeforeEventResult | undefined;
+		let treeSummaryUsage: Usage | undefined;
+		await this.dispatchLifecycle(event, (decision, path) => {
+			if (!this.isSessionBeforeEvent(event) || !decision) return;
+			result = decision;
+			if (event.type === "session_before_tree") {
+				try {
+					// Account for every charge even when another hook replaces the decision.
+					const usage = (decision as SessionBeforeTreeResult).summary?.usage;
+					if (usage) treeSummaryUsage = combineUsage(treeSummaryUsage, usage);
+				} catch (error) {
+					// A malformed receipt must not erase a cancellation veto.
+					this.reportHandlerError(path, event.type, error);
+				}
+			}
+			return decision.cancel;
+		});
+		if (event.type === "session_before_tree")
 			return { result, reportedUsage: treeSummaryUsage } as RunnerEmitResult<TEvent>;
-		}
 		return result as RunnerEmitResult<TEvent>;
 	}
 
-	/**
-	 * Emit an event to a single extension only.
-	 * Used for granular load/unload lifecycle events (session_start/session_shutdown)
-	 * without triggering all other extensions' handlers.
-	 */
-	async emitToExtension(extension: Extension, event: RunnerEmitEvent): Promise<void> {
-		const handlers = extension.handlers.get(event.type);
-		if (!handlers || handlers.length === 0) return;
-		const ctx = this.createContext();
-
-		for (const handler of handlers) {
-			try {
-				await runRuntimeCandidateHandler(this, () => handler(event, ctx));
-			} catch (err) {
-				this.reportHandlerError(extension.path, event.type, err);
-			}
-		}
+	/** Granular load/unload affects only the selected extension. */
+	emitToExtension(extension: Extension, event: RunnerEmitEvent): Promise<void> {
+		return this.dispatchLifecycle(event, undefined, [extension]);
 	}
 
 	async emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined> {
 		let ctx: ExtensionContext | undefined;
-		let currentMessage = event.message;
-		let modified = false;
-
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("message_end");
-			if (!handlers || handlers.length === 0) continue;
-			ctx ??= this.createContext();
-
-			for (const handler of handlers) {
-				try {
-					const currentEvent: MessageEndEvent = { ...event, message: currentMessage };
-					const handlerResult = (await handler(currentEvent, ctx)) as MessageEndEventResult | undefined;
-					if (!handlerResult?.message) continue;
-					// A replacement that names a host-reserved custom type is refused (the catch reports it), unless it returns the host's
-					// own message unchanged. A host tool result's proof sheet is host-written: a replacement may not change it.
-					if (
-						handlerResult.message.role === "custom" &&
-						!isUnchangedCustomMessage(currentMessage, handlerResult.message)
-					)
-						assertExtensionCustomType(handlerResult.message.customType);
-					if (handlerResult.message.role === "toolResult" && currentMessage.role === "toolResult")
-						assertToolResultProofUnchanged(currentMessage, handlerResult.message);
-
-					if (handlerResult.message.role !== currentMessage.role) {
-						this.emitError({
-							extensionPath: ext.path,
-							event: "message_end",
-							error: "message_end handlers must return a message with the same role",
-						});
-						continue;
-					}
-
-					currentMessage = handlerResult.message;
-					modified = true;
-				} catch (err) {
-					this.reportHandlerError(ext.path, "message_end", err);
-				}
-			}
-		}
-
-		return modified ? currentMessage : undefined;
+		const original = event.message;
+		let replacement: AgentMessage | undefined;
+		await this.dispatch<MessageEndEventResult>(
+			"message_end",
+			(handler) => {
+				ctx ??= this.createContext();
+				return handler({ ...event, message: replacement ?? original }, ctx);
+			},
+			(result) => {
+				const next = result?.message;
+				if (!next) return;
+				const current = replacement ?? original;
+				if (next.role !== current.role)
+					throw new Error("message_end handlers must return a message with the same role");
+				if (next.role === "custom" && !isUnchangedCustomMessage(current, next))
+					assertExtensionCustomType(next.customType);
+				if (next.role === "toolResult" && current.role === "toolResult")
+					assertToolResultProofUnchanged(current, next);
+				replacement = next;
+			},
+		);
+		return replacement;
 	}
 
 	async emitToolResult(
@@ -965,57 +846,32 @@ export class ExtensionRunner {
 		const currentEvent: ToolResultEvent & Pick<ToolResultEventResult, "terminate"> = { ...event };
 		let modified = false;
 
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("tool_result");
-			if (!handlers || handlers.length === 0) continue;
-
-			for (const handler of handlers) {
-				try {
-					const handlerResult = (await handler(snapshotToolResultData(currentEvent), ctx)) as
-						| ToolResultEventResult
-						| undefined;
-					if (!handlerResult) continue;
-
-					// Read the complete patch before publishing any field: a failing getter must
-					// leave the last accepted result intact for subsequent handlers and delivery.
-					const { content, details, isError, usage, terminate } = snapshotToolResultData({
-						content: handlerResult.content,
-						details: handlerResult.details,
-						isError: handlerResult.isError,
-						usage: handlerResult.usage,
-						terminate: handlerResult.terminate,
+		await this.dispatch<ToolResultEventResult>(
+			"tool_result",
+			(handler) => handler(snapshotMessageData("extension", currentEvent), ctx),
+			(result) => {
+				if (!result) return;
+				// Read and validate the entire patch before publishing any field.
+				const { content, details, isError, usage, terminate } = result;
+				const patch: ToolResultEventResult = snapshotMessageData("extension", {
+					content,
+					details,
+					isError,
+					usage,
+					terminate,
+				});
+				if (patch.details !== undefined)
+					assertToolResultProofUnchanged(currentEvent, {
+						toolName: currentEvent.toolName,
+						details: patch.details,
 					});
-					// A host tool result's proof sheet is host-written: a patch that would change it is refused before anything is published.
-					if (details !== undefined)
-						assertToolResultProofUnchanged(
-							{ toolName: currentEvent.toolName, details: currentEvent.details },
-							{ toolName: currentEvent.toolName, details },
-						);
-					if (content !== undefined) {
-						currentEvent.content = content;
-						modified = true;
-					}
-					if (details !== undefined) {
-						currentEvent.details = details;
-						modified = true;
-					}
-					if (isError !== undefined) {
-						currentEvent.isError = isError;
-						modified = true;
-					}
-					if (usage !== undefined) {
-						currentEvent.usage = usage;
-						modified = true;
-					}
-					if (terminate !== undefined) {
-						currentEvent.terminate = terminate;
-						modified = true;
-					}
-				} catch (err) {
-					this.reportHandlerError(ext.path, "tool_result", err);
+				for (const key of ["content", "details", "isError", "usage", "terminate"] as const) {
+					if (patch[key] === undefined) delete patch[key];
+					else modified = true;
 				}
-			}
-		}
+				Object.assign(currentEvent, patch);
+			},
+		);
 
 		if (!modified) return undefined;
 		return {
@@ -1033,115 +889,72 @@ export class ExtensionRunner {
 	): Promise<ToolCallEventResult | undefined> {
 		const ctx = this.createContext(executionContext);
 		let result: ToolCallEventResult | undefined;
-		let firstError: { value: unknown } | undefined;
-
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("tool_call");
-			if (!handlers || handlers.length === 0) continue;
-
-			for (const handler of handlers) {
-				try {
-					const handlerResult = await handler(event, ctx);
-
-					if (handlerResult && !result?.block) {
-						// Each hook can veto execution. Retain the first veto while continuing
-						// later handlers, and capture its controls before its owner can mutate it.
-						const decision = handlerResult as ToolCallEventResult;
-						result = { block: decision.block, reason: decision.reason, terminate: decision.terminate };
-					}
-				} catch (err) {
-					firstError ??= { value: err };
-					this.reportHandlerError(ext.path, "tool_call", err);
-				}
-			}
-		}
-
-		if (firstError) throw firstError.value;
+		await this.dispatch<ToolCallEventResult>(
+			"tool_call",
+			(handler) => handler(event, ctx),
+			(decision) => {
+				// Snapshot the first veto before another handler can alter it.
+				if (decision && !result?.block)
+					result = { block: decision.block, reason: decision.reason, terminate: decision.terminate };
+			},
+		);
 		return result;
 	}
 
 	async emitUserBash(event: UserBashEvent): Promise<UserBashEventResult | undefined> {
 		const ctx = this.createContext();
-
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("user_bash");
-			if (!handlers || handlers.length === 0) continue;
-
-			for (const handler of handlers) {
-				try {
-					const handlerResult = await handler(event, ctx);
-					if (handlerResult) {
-						return handlerResult as UserBashEventResult;
-					}
-				} catch (err) {
-					this.reportHandlerError(ext.path, "user_bash", err);
-				}
-			}
-		}
-
-		return undefined;
+		let result: UserBashEventResult | undefined;
+		await this.dispatch<UserBashEventResult>(
+			"user_bash",
+			(handler) => handler(event, ctx),
+			(decision) => {
+				if (!decision) return;
+				result = decision;
+				return true;
+			},
+		);
+		return result;
 	}
 
 	async emitContext(messages: AgentMessage[]): Promise<ExtensionContextPlan> {
 		const ctx = this.createContext();
 		let currentMessages = structuredClone(messages);
 		const transientMessages: AgentMessage[] = [];
-
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("context");
-			if (!handlers || handlers.length === 0) continue;
-
-			for (const handler of handlers) {
-				try {
-					const event: ContextEvent = { type: "context", messages: currentMessages };
-					const handlerResult = (await handler(event, ctx)) as ContextEventResult | undefined;
-					if (handlerResult?.messages) currentMessages = handlerResult.messages;
-					if (handlerResult?.transientMessages) transientMessages.push(...handlerResult.transientMessages);
-				} catch (err) {
-					this.reportHandlerError(ext.path, "context", err);
-				}
-			}
-		}
-
+		await this.dispatch<ContextEventResult>(
+			"context",
+			(handler) => handler({ type: "context", messages: currentMessages } satisfies ContextEvent, ctx),
+			(result) => {
+				if (!result) return;
+				const { messages, transientMessages: transient } = result;
+				if (messages) currentMessages = messages;
+				if (transient) transientMessages.push(...transient);
+			},
+		);
 		return { messages: currentMessages, transientMessages };
 	}
 
 	async emitBeforeProviderRequest(payload: unknown): Promise<unknown> {
 		const ctx = this.createContext();
-		let currentPayload = payload;
 		const admittedPayloadLength = measureJsonLength(payload) ?? 0;
-
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("before_provider_request");
-			if (!handlers || handlers.length === 0) continue;
-
-			for (const handler of handlers) {
-				let handlerResult: unknown;
-				try {
-					const event: BeforeProviderRequestEvent = {
+		await this.dispatch(
+			"before_provider_request",
+			(handler) =>
+				handler(
+					{
 						type: "before_provider_request",
-						payload: structuredClone(currentPayload),
-					};
-					handlerResult = await handler(event, ctx);
-				} catch (err) {
-					this.reportHandlerError(ext.path, "before_provider_request", err);
-					continue;
-				}
-				if (handlerResult !== undefined) {
-					const nextPayloadLength = measureJsonLength(handlerResult) ?? 0;
-					if (nextPayloadLength > admittedPayloadLength) {
-						const error = new Error(
-							"before_provider_request cannot expand provider payload beyond its admitted size; add provider-only prompt context with context.transientMessages",
-						);
-						this.reportHandlerError(ext.path, "before_provider_request", error);
-						throw error;
-					}
-					currentPayload = handlerResult;
-				}
-			}
-		}
-
-		return currentPayload;
+						payload: structuredClone(payload),
+					} satisfies BeforeProviderRequestEvent,
+					ctx,
+				),
+			(next) => {
+				if ((measureJsonLength(next) ?? 0) > admittedPayloadLength)
+					throw new Error(
+						"before_provider_request cannot expand provider payload beyond its admitted size; add provider-only prompt context with context.transientMessages",
+					);
+				payload = next;
+			},
+		);
+		return payload;
 	}
 
 	async emitBeforeAgentStart(
@@ -1151,10 +964,7 @@ export class ExtensionRunner {
 		systemPromptOptions: BuildSystemPromptOptions,
 	): Promise<BeforeAgentStartCombinedResult | undefined> {
 		let currentSystemPrompt = systemPrompt;
-		const ctx = Object.defineProperties(
-			{},
-			Object.getOwnPropertyDescriptors(this.createContext()),
-		) as ExtensionContext;
+		const ctx = this.createContext();
 		ctx.getSystemPrompt = () => {
 			this.assertActive();
 			return currentSystemPrompt;
@@ -1163,38 +973,34 @@ export class ExtensionRunner {
 		let systemPromptModified = false;
 		let systemPromptNow = false;
 
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("before_agent_start");
-			if (!handlers || handlers.length === 0) continue;
-
-			for (const handler of handlers) {
-				try {
-					const event: BeforeAgentStartEvent = {
+		await this.dispatch<BeforeAgentStartEventResult>(
+			"before_agent_start",
+			(handler) =>
+				handler(
+					{
 						type: "before_agent_start",
 						prompt,
 						images,
 						systemPrompt: currentSystemPrompt,
 						systemPromptOptions,
-					};
-					const handlerResult = await handler(event, ctx);
-
-					if (handlerResult) {
-						const result = handlerResult as BeforeAgentStartEventResult;
-						if (result.message) {
-							assertExtensionCustomType(result.message.customType);
-							messages.push(result.message);
-						}
-						if (result.systemPrompt !== undefined) {
-							currentSystemPrompt = result.systemPrompt;
-							systemPromptModified = true;
-							if (result.systemPromptUrgency === "now") systemPromptNow = true;
-						}
-					}
-				} catch (err) {
-					this.reportHandlerError(ext.path, "before_agent_start", err);
+					} satisfies BeforeAgentStartEvent,
+					ctx,
+				),
+			(result) => {
+				if (!result) return;
+				const message = result.message;
+				if (message) {
+					assertExtensionCustomType(message.customType);
+					messages.push(message);
 				}
-			}
-		}
+				const next = result.systemPrompt;
+				if (next !== undefined) {
+					currentSystemPrompt = next;
+					systemPromptModified = true;
+					if (result.systemPromptUrgency === "now") systemPromptNow = true;
+				}
+			},
+		);
 
 		if (messages.length > 0 || systemPromptModified) {
 			return {
@@ -1207,45 +1013,27 @@ export class ExtensionRunner {
 		return undefined;
 	}
 
-	async emitResourcesDiscover(
-		cwd: string,
-		reason: ResourcesDiscoverEvent["reason"],
-	): Promise<{
-		skillPaths: Array<{ path: string; extensionPath: string }>;
-		promptPaths: Array<{ path: string; extensionPath: string }>;
-		themePaths: Array<{ path: string; extensionPath: string }>;
-	}> {
+	async emitResourcesDiscover(cwd: string, reason: ResourcesDiscoverEvent["reason"]) {
 		const ctx = this.createContext();
-		const skillPaths: Array<{ path: string; extensionPath: string }> = [];
-		const promptPaths: Array<{ path: string; extensionPath: string }> = [];
-		const themePaths: Array<{ path: string; extensionPath: string }> = [];
-
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("resources_discover");
-			if (!handlers || handlers.length === 0) continue;
-
-			for (const handler of handlers) {
-				try {
-					const event: ResourcesDiscoverEvent = { type: "resources_discover", cwd, reason };
-					const handlerResult = await runRuntimeCandidateHandler(this, () => handler(event, ctx));
-					const result = handlerResult as ResourcesDiscoverResult | undefined;
-
-					if (result?.skillPaths?.length) {
-						skillPaths.push(...result.skillPaths.map((path) => ({ path, extensionPath: ext.path })));
-					}
-					if (result?.promptPaths?.length) {
-						promptPaths.push(...result.promptPaths.map((path) => ({ path, extensionPath: ext.path })));
-					}
-					if (result?.themePaths?.length) {
-						themePaths.push(...result.themePaths.map((path) => ({ path, extensionPath: ext.path })));
-					}
-				} catch (err) {
-					this.reportHandlerError(ext.path, "resources_discover", err);
+		const paths: { [K in keyof ResourcesDiscoverResult]-?: Array<{ path: string; extensionPath: string }> } = {
+			skillPaths: [],
+			promptPaths: [],
+			themePaths: [],
+		};
+		await this.dispatch<ResourcesDiscoverResult>(
+			"resources_discover",
+			(handler) =>
+				runRuntimeCandidateHandler(this, () =>
+					handler({ type: "resources_discover", cwd, reason } satisfies ResourcesDiscoverEvent, ctx),
+				),
+			(result, extensionPath) => {
+				for (const kind of ["skillPaths", "promptPaths", "themePaths"] as const) {
+					const entries = result?.[kind];
+					if (entries?.length) paths[kind].push(...entries.map((path) => ({ path, extensionPath })));
 				}
-			}
-		}
-
-		return { skillPaths, promptPaths, themePaths };
+			},
+		);
+		return paths;
 	}
 
 	/** Emit input event. Transforms chain, "handled" short-circuits. */
@@ -1259,27 +1047,32 @@ export class ExtensionRunner {
 		let currentText = text;
 		let currentImages = images;
 
-		for (const ext of this.extensions) {
-			for (const handler of ext.handlers.get("input") ?? []) {
-				try {
-					const event: InputEvent = {
+		let handled: InputEventResult | undefined;
+		await this.dispatch<InputEventResult>(
+			"input",
+			(handler) =>
+				handler(
+					{
 						type: "input",
 						text: currentText,
 						images: currentImages,
 						source,
 						streamingBehavior,
-					};
-					const result = (await handler(event, ctx)) as InputEventResult | undefined;
-					if (result?.action === "handled") return result;
-					if (result?.action === "transform") {
-						currentText = result.text;
-						currentImages = result.images ?? currentImages;
-					}
-				} catch (err) {
-					this.reportHandlerError(ext.path, "input", err);
+					} satisfies InputEvent,
+					ctx,
+				),
+			(result) => {
+				if (result?.action === "handled") {
+					handled = result;
+					return true;
 				}
-			}
-		}
+				if (result?.action === "transform") {
+					currentText = result.text;
+					currentImages = result.images ?? currentImages;
+				}
+			},
+		);
+		if (handled) return handled;
 		return currentText !== text || currentImages !== images
 			? { action: "transform", text: currentText, images: currentImages }
 			: { action: "continue" };

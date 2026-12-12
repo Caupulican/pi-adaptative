@@ -3,15 +3,11 @@
  * each unapproved node reports, and the steps that enqueue and judge a node again.
  */
 
-import { createHash } from "node:crypto";
+import { sha256Hex, sha256Json } from "../../kernel/utils/sha256.ts";
 import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
 import type { JobOutcome, SourceReadFailure } from "./transcript-job-outcome.ts";
 import type { TranscriptReadmissionWait } from "./transcript-memory-status.ts";
-import {
-	needsReadmission,
-	summaryTextDigest,
-	TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
-} from "./transcript-summary-admission.ts";
+import { needsReadmission, TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION } from "./transcript-summary-admission.ts";
 import type { TranscriptSummaryNode } from "./transcript-summary-node.ts";
 import {
 	readmissionJobKey,
@@ -82,12 +78,13 @@ export async function readmitSummaryNode(
 				};
 		}
 	}
-	const inputDigest = createHash("sha256").update(JSON.stringify(prepared.request), "utf8").digest("hex");
+	const inputDigest = sha256Json(prepared.request);
 	const judged = await host.judge(job, token, port, prepared.request, inputDigest, signal);
 	if ("outcome" in judged) return judged.outcome;
 	return { kind: "readmitted", node, result: judged.result, reused: judged.reused, inputDigest };
 }
 
+/** Re-admission uses the scheduler's durable attempts, reservations and paid verdicts keyed to the exact text. */
 export function enqueueReadmissionJobs(
 	host: Pick<
 		CoordinatorHost,
@@ -106,7 +103,7 @@ export function enqueueReadmissionJobs(
 				spanRange: { fromIndex: node.spanRange.fromIndex, toIndexExclusive: node.spanRange.toIndexExclusive },
 				contractVersion: TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
 				recipeVersion: node.recipeVersion,
-				textDigest: summaryTextDigest(node.text),
+				textDigest: sha256Hex(node.text),
 			},
 			host.ports.now(),
 		);
@@ -153,12 +150,13 @@ export function readmissionFailedOf(host: Pick<CoordinatorHost, "run">, node: Tr
 	const identity = readmissionJobKey(
 		node.id,
 		TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
-		summaryTextDigest(node.text),
+		sha256Hex(node.text),
 		node.recipeVersion,
 	);
 	return host.run.scheduler?.get(identity)?.state === "failed";
 }
 
+/** Only an unanswered transient read retries. Stale coverage and permanently refused source parts are final. */
 export function readmissionSourceWaitOf(
 	host: Pick<CoordinatorHost, "readmissionWait">,
 	node: TranscriptSummaryNode,
@@ -186,6 +184,7 @@ export function readmissionWaitOf(
 	return wait;
 }
 
+/** Retain the paid verdict on transient failure. A replaced node or stopped run records the cause alone. */
 export function readmissionWriteFailure(
 	host: Pick<CoordinatorHost, "readmissionWait" | "live" | "catalog" | "holds">,
 	node: TranscriptSummaryNode,

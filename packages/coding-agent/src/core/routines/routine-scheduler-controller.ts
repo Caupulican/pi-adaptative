@@ -1,10 +1,11 @@
-import { isDeepStrictEqual } from "node:util";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { isActiveLaneStatus } from "../autonomy/lane-tracker.ts";
 import type { WorkerTerminalHandoffRecord } from "../delegation/worker-notification-coordinator.ts";
 import type { WorkerSavedIntent } from "../delegation/worker-saved-intent.ts";
-import { ciEventSubject, ciSubjectKey, hostEventHash, isCiEnvelope } from "../events/host-event-contract.ts";
+import { ciSubjectKey, hostEventHash, isCiEnvelope } from "../events/host-event-contract.ts";
 import type { GithubThreadInterest } from "../events/host-event-kinds.ts";
-import { hostEventIsCurrent } from "../events/host-event-reducer.ts";
+import { ciRootSubjectApplies, hostEventIsCurrent } from "../events/host-event-reducer.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
 import type { WorkerReceiptOrigin } from "../orchestration/worker-receipt-origin.ts";
 import { boundedRedactedDiagnosticText, cleanRedactBound } from "../security/secret-text.ts";
@@ -27,9 +28,8 @@ import {
 	type RoutineOccurrence,
 	rebasedRoutineCursor,
 	routineEnded,
-	routineEventKey,
 	routineGithubInterest,
-	routineOccurrenceReplayKeys,
+	routineJournalKeys,
 	routineOccurrencesSettled,
 	routineOpensAt,
 	routinePreviousSlot,
@@ -55,10 +55,6 @@ import {
 const CLAIM_LEASE_MS = 120_000;
 const RETRY_DELAY_MS = 5_000;
 const CLAIM_BATCH_SIZE = 8;
-
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
 
 /**
  * Changes on a new replay gap and when a successor source replaces its store's earlier source. An ended source counts
@@ -87,36 +83,20 @@ export function routineHostEventFeed(
 	isSourceReady: (sourceId: string) => boolean,
 ): RoutineHostEventFeed {
 	const ready = new Map<string, boolean>();
-	const events = Object.values(state.hostEvents).flatMap((accepted): RoutineHostEventFact[] => {
+	const events = Object.values(state.hostEvents).map((accepted): RoutineHostEventFact => {
 		const envelope = accepted.envelope;
 		const sourceId = envelope.sourceId;
 		if (!ready.has(sourceId)) ready.set(sourceId, isSourceReady(sourceId));
-		// A source collects GitHub occurrences of its own checkout's repository only, whatever its CI scope.
-		if (!isCiEnvelope(envelope))
-			return [
-				{
-					acceptedOrdinal: accepted.acceptedOrdinal,
-					sourceSequence: envelope.sourceSequence,
-					event: envelope.event,
-					ready: ready.get(sourceId) === true,
-					current: hostEventIsCurrent(state, accepted),
-					rootApplicable: true,
-				},
-			];
-		const subject = ciSubjectKey(ciEventSubject(envelope.event));
-		return [
-			{
-				acceptedOrdinal: accepted.acceptedOrdinal,
-				sourceSequence: envelope.sourceSequence,
-				event: envelope.event,
-				ready: ready.get(sourceId) === true,
-				current: hostEventIsCurrent(state, accepted),
-				rootApplicable:
-					state.eventSources[sourceId]?.registration.rootSubjects.some(
-						(candidate) => ciSubjectKey(candidate) === subject,
-					) === true,
-			},
-		];
+		return {
+			acceptedOrdinal: accepted.acceptedOrdinal,
+			sourceSequence: envelope.sourceSequence,
+			event: envelope.event,
+			ready: ready.get(sourceId) === true,
+			current: hostEventIsCurrent(state, accepted),
+			// GitHub occurrences are repository-scoped. Only CI follows the root checkout's revision.
+			rootApplicable:
+				!isCiEnvelope(envelope) || ciRootSubjectApplies(state.eventSources[sourceId], ciSubjectKey(envelope.event)),
+		};
 	});
 	return { events, replayGaps: routineReplayGapDigest(state) };
 }
@@ -700,27 +680,9 @@ export class RoutineSchedulerController {
 	 */
 	private hasEventWork(routines: readonly RoutineDefinitionView[], feed: RoutineHostEventFeed): boolean {
 		const occurrences = this.occurrences();
-		const known = new Set(occurrences.flatMap((occurrence) => routineOccurrenceReplayKeys(occurrence)));
-		for (const routine of routines) {
-			if (
-				routine.schedule.kind !== "event" ||
-				routine.schedule.source === "watch" ||
-				routine.cursor.kind !== "event"
-			)
-				continue;
-			if (
-				occurrences.some(
-					(occurrence) =>
-						occurrence.routineId === routine.routineId &&
-						(occurrence.phase === "pending" || occurrence.phase === "claimed"),
-				)
-			)
-				continue;
-			const decision = decideRoutineEvents(routine.schedule, routine.cursor, feed);
-			if (!isDeepStrictEqual(decision.cursor, routine.cursor)) return true;
-			for (const fact of decision.candidates) if (!known.has(routineEventKey(routine, fact.event))) return true;
-		}
-		return false;
+		const journal = { occurrences, journalKeys: routineJournalKeys(occurrences) };
+		// The locked store rechecks the shared decision with the full journal and its replay tombstones.
+		return routines.some((routine) => decideRoutineEvents(routine, feed, journal) !== undefined);
 	}
 
 	private reconcile(occurrence: RoutineOccurrence): void {
@@ -756,7 +718,8 @@ export class RoutineSchedulerController {
 	private recordExecution(occurrence: RoutineOccurrence, execution: RoutineWorkerState): void {
 		const claimToken = occurrence.claim?.token;
 		if (!claimToken) throw new Error("Routine execution has no durable claim.");
-		if (execution.record.status === "queued" || execution.record.status === "running") {
+		const { record } = execution;
+		if (isActiveLaneStatus(record.status)) {
 			if (occurrence.phase === "uncertain") return;
 			if (occurrence.phase !== "running" || occurrence.executionRef?.attemptId !== execution.attemptId)
 				this.deps.store.markRoutineRunning({
@@ -772,17 +735,13 @@ export class RoutineSchedulerController {
 			occurrenceId: occurrence.occurrenceId,
 			claimToken,
 			outcome:
-				execution.record.status === "succeeded"
+				record.status === "succeeded"
 					? ("succeeded" as const)
-					: execution.record.status === "canceled"
+					: record.status === "canceled"
 						? ("cancelled" as const)
 						: ("failed" as const),
 			// Passed whole: the store cleans, redacts and bounds every summary before it cuts it (`resultSummaryText`).
-			summary:
-				execution.result?.summary ??
-				execution.record.reasonDetail ??
-				execution.record.reasonCode ??
-				execution.record.status,
+			summary: execution.result?.summary ?? record.reasonDetail ?? record.reasonCode ?? record.status,
 			recipient: this.deps.parentSessionId,
 			nowMs: this.deps.timers.now(),
 			// A run away settles its spend in the write that ends it, whichever host ends it.
@@ -871,7 +830,7 @@ export class RoutineSchedulerController {
 				guard();
 			} catch (error) {
 				guarded.refused ??=
-					error instanceof RoutineAdmissionRefused ? error : new RoutineAdmissionRefused(errorText(error));
+					error instanceof RoutineAdmissionRefused ? error : new RoutineAdmissionRefused(causeHeadline(error));
 				throw guarded.refused;
 			}
 		};
@@ -885,7 +844,7 @@ export class RoutineSchedulerController {
 		try {
 			assertOrigin();
 		} catch (error) {
-			this.release(claimed, claimToken, errorText(error));
+			this.release(claimed, claimToken, causeHeadline(error));
 			return;
 		}
 		const dispatchKey = `routine:${claimed.occurrenceId}`;
@@ -1001,9 +960,7 @@ export class RoutineSchedulerController {
 				this.settleRefused(occurrence, claimToken, guarded.refused)
 			)
 				return;
-			const detail =
-				cleanRedactBound(error instanceof Error ? error.message : String(error), MAX_ROUTINE_SUMMARY_CHARS) ||
-				"Routine dispatch failed.";
+			const detail = cleanRedactBound(causeHeadline(error), MAX_ROUTINE_SUMMARY_CHARS) || "Routine dispatch failed.";
 			this.deps.store.markRoutineUncertain({
 				occurrenceId: occurrence.occurrenceId,
 				claimToken,
@@ -1137,7 +1094,7 @@ export class RoutineSchedulerController {
 				// Only this routine is left out of the alarm; the claim skips and reports it the same way.
 				this.report(
 					`routine|${routine.routineId}`,
-					`Routine ${routine.routineId} cannot be scheduled: ${errorText(error)}`,
+					`Routine ${routine.routineId} cannot be scheduled: ${causeHeadline(error)}`,
 				);
 				due = undefined;
 			}
@@ -1260,7 +1217,7 @@ export class RoutineSchedulerController {
 
 	/** Warns once per failing unit and reason; the same reason again stays quiet until the unit recovers. */
 	private report(unit: string, error: unknown): void {
-		const reason = errorText(error);
+		const reason = causeHeadline(error);
 		if (this.faults.get(unit) === reason) return;
 		this.faults.set(unit, reason);
 		harnessLog.warn("routines", "routine scheduling reported a fault", () => ({
@@ -1272,7 +1229,7 @@ export class RoutineSchedulerController {
 
 	private warn(error: unknown): void {
 		try {
-			const detail = boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error));
+			const detail = boundedRedactedDiagnosticText(causeHeadline(error));
 			this.deps.warn(`Routine scheduler: ${detail ?? "operation unavailable"}`);
 		} catch {
 			/* Diagnostics retain no delivery authority. */

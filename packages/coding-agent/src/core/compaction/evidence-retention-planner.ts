@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { harnessLog } from "../../kernel/harness-log.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { SemanticEvaluationOccupancy } from "../decision/engine.ts";
 import { noulProbability, readNoul } from "../decision/noul.ts";
 import {
@@ -254,7 +254,7 @@ export async function applyConservativeRetentionPolicy(
 					? pair.resultPayload
 					: JSON.stringify(pair.resultPayload ?? pair.resultMessage ?? "");
 			if (resultStr.length > maxInlineResultBytes && artifactStore) {
-				const digest = createHash("sha256").update(resultStr).digest("hex");
+				const digest = sha256Hex(resultStr);
 				const artifactName = `evidence_${pair.callId}_${digest.slice(0, 8)}.txt`;
 				artifactRef = await artifactStore.saveArtifact(artifactName, resultStr);
 				artifactRefsCreated++;

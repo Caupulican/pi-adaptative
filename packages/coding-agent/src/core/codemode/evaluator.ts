@@ -2,6 +2,7 @@
  * Confined AST interpreter executing modern JavaScript safely under strict step, depth, allocation, string, output, and timeout budgets.
  */
 
+import { isPromiseLike } from "../util/value-guards.ts";
 import type {
 	AssignmentExpression,
 	BinaryOperator,
@@ -12,38 +13,40 @@ import type {
 	Program,
 	SpreadElement,
 	Statement,
+	UpdateExpression,
 	VariableDeclaration,
 } from "./ast.ts";
+import { createSafeGlobals, createSafeRegExp, formatConsoleLine } from "./builtins.ts";
 import {
 	assertAllowedPropertyKey,
+	callCallableSync,
 	createNullObject,
-	createSafeGlobals,
-	createSafeRegExp,
-	formatConsoleLine,
 	getMemberProperty,
 	invokeBuiltinMethod,
-	isVMClosure,
+	isCallable,
+	isVMFunction,
 	isVMHostFn,
+	promiseValue,
+	scriptValue,
 	toPropertyKey,
 	type VMClosure,
-} from "./builtins.ts";
-import { callCallableSync, promiseValue, scriptValue, writeMemberProperty } from "./builtins-methods.ts";
+	writeMemberProperty,
+} from "./builtins-methods.ts";
 import {
 	appendSpread,
 	applyBinaryOp,
 	CHAIN_SHORT_CIRCUIT,
 	chain,
-	collectPatternNames,
 	copyOwnSpread,
 	createClosureRecord,
 	createEnv,
 	declareBinding,
+	declarePatternBindings,
 	type Env,
 	type ExecContext,
 	findBinding,
 	findFunctionEnv,
 	hoistVarStatements,
-	isPromiseLike,
 	type MaybePromise,
 	NORMAL,
 	raceWithAbort,
@@ -53,15 +56,8 @@ import {
 	toArrayForDestructuring,
 	writeIdentifier,
 } from "./evaluator-env.ts";
-import {
-	evalForInOfStmt,
-	evalForStmt,
-	evalSwitchStmt,
-	evalTryStmt,
-	evalWhileStmt,
-	type LoopEvalOps,
-} from "./evaluator-loops.ts";
-import { exceedsUtf8Limit, utf8ByteLength } from "./lexer.ts";
+import { evalForInOfStmt, evalLoopStmt, evalSwitchStmt, evalTryStmt, type LoopEvalOps } from "./evaluator-loops.ts";
+import { exceedsUtf8Limit } from "./lexer.ts";
 import {
 	CodeModeLimitError,
 	CodeModeRuntimeError,
@@ -102,11 +98,7 @@ export interface ConfinedExecutionResult {
 function hoistBlock(stmts: readonly Statement[], blockEnv: Env, ctx: ExecContext): void {
 	for (const stmt of stmts) {
 		if (stmt.type === "VariableDeclaration" && (stmt.kind === "let" || stmt.kind === "const")) {
-			for (const decl of stmt.declarations) {
-				const names: string[] = [];
-				collectPatternNames(decl.id, names);
-				for (const name of names) declareBinding(blockEnv, name, stmt.kind, undefined, false);
-			}
+			for (const decl of stmt.declarations) declarePatternBindings(decl.id, blockEnv, stmt.kind);
 		} else if (stmt.type === "FunctionDeclaration") {
 			const fn = makeVMClosure(stmt.id, stmt.params, stmt.body, blockEnv, stmt.async, false, ctx);
 			declareBinding(blockEnv, stmt.id, "fn", fn, true);
@@ -137,7 +129,7 @@ function makeVMClosure(
 			if (name !== null && !isArrow && !fnEnv.bindings.has(name)) {
 				fnEnv.bindings.set(name, { kind: "readonly", value: closure, initialized: true });
 			}
-			return chain(bindFunctionParams(params, args, fnEnv, ctx), () => {
+			return chain(bindSequence(params, args, fnEnv, "let", ctx), () => {
 				if (body.type === "BlockStatement") {
 					hoistBlock(body.body, fnEnv, ctx);
 					return chain(evalStatementList(body.body, 0, fnEnv, ctx), (sig) =>
@@ -172,28 +164,26 @@ function makeVMClosure(
 	return closure;
 }
 
-function bindFunctionParams(
-	params: readonly Pattern[],
-	args: readonly unknown[],
-	fnEnv: Env,
+function bindSequence(
+	patterns: readonly (Pattern | null)[],
+	values: readonly unknown[],
+	env: Env,
+	mode: "assign" | "const" | "let" | "var",
 	ctx: ExecContext,
 ): MaybePromise<void> {
-	let idx = 0;
+	let index = 0;
 	const step = (): MaybePromise<void> => {
-		while (idx < params.length) {
-			const param = params[idx];
-			if (param.type === "RestElement") {
-				ctx.trackAlloc(1 + Math.max(0, args.length - idx));
-				const rest = args.slice(idx);
-				idx = params.length;
-				return bindPattern(param.argument, rest, fnEnv, "let", ctx);
+		while (index < patterns.length) {
+			const i = index++;
+			const pattern = patterns[i];
+			if (pattern === null) continue;
+			if (pattern.type === "RestElement") {
+				ctx.trackAlloc(1 + Math.max(0, values.length - i));
+				return bindPattern(pattern.argument, values.slice(i), env, mode, ctx);
 			}
-			const argVal = idx < args.length ? args[idx] : undefined;
-			idx++;
-			const res = bindPattern(param, argVal, fnEnv, "let", ctx);
-			if (isPromiseLike(res)) return res.then(step);
+			const bound = bindPattern(pattern, i < values.length ? values[i] : undefined, env, mode, ctx);
+			if (isPromiseLike(bound)) return bound.then(step);
 		}
-		return undefined;
 	};
 	return step();
 }
@@ -229,11 +219,6 @@ function bindPattern(
 			existing.initialized = true;
 			return;
 		}
-		if (mode === "var" && existing && existing.kind === "var") {
-			existing.value = val;
-			existing.initialized = true;
-			return;
-		}
 		declareBinding(targetEnv, name, mode, val, true);
 	};
 
@@ -254,27 +239,7 @@ function bindPattern(
 		case "ArrayPattern": {
 			const hasRest = pattern.elements.some((el) => el?.type === "RestElement");
 			const items = toArrayForDestructuring(value, hasRest ? -1 : pattern.elements.length, ctx);
-			let i = 0;
-			const nextEl = (): MaybePromise<void> => {
-				while (i < pattern.elements.length) {
-					const el = pattern.elements[i];
-					if (el === null) {
-						i++;
-						continue;
-					}
-					if (el.type === "RestElement") {
-						ctx.trackAlloc(1 + Math.max(0, items.length - i));
-						const restArr = items.slice(i);
-						i = pattern.elements.length;
-						return bindPattern(el.argument, restArr, env, mode, ctx);
-					}
-					const elemVal = items[i++];
-					const r = bindPattern(el, elemVal, env, mode, ctx);
-					if (isPromiseLike(r)) return r.then(nextEl);
-				}
-				return undefined;
-			};
-			return nextEl();
+			return bindSequence(pattern.elements, items, env, mode, ctx);
 		}
 		case "ObjectPattern": {
 			if (value === null || value === undefined) {
@@ -301,12 +266,7 @@ function bindPattern(
 							if (!usedKeys.has(key)) restObj[key] = source[index];
 						}
 					} else if (typeof source === "object" && source !== null) {
-						const keys = Object.keys(source);
-						ctx.trackAlloc(1 + keys.length);
-						for (const k of keys) {
-							assertAllowedPropertyKey(k);
-							if (!usedKeys.has(k)) restObj[k] = (source as Record<string, unknown>)[k];
-						}
+						copyOwnSpread(source, restObj, ctx, usedKeys);
 					} else {
 						ctx.trackAlloc(1);
 					}
@@ -328,6 +288,10 @@ function evalExpressionList(
 	preserveHoles: boolean,
 ): MaybePromise<unknown[]> {
 	const out: unknown[] = [];
+	const append = (value: unknown, spread: boolean) => {
+		if (spread) appendSpread(value, out, ctx);
+		else out.push(value);
+	};
 	let i = 0;
 	const next = (): MaybePromise<unknown[]> => {
 		while (i < items.length) {
@@ -336,25 +300,14 @@ function evalExpressionList(
 				if (preserveHoles) out.length = out.length + 1;
 				continue;
 			}
-			if (item.type === "SpreadElement") {
-				const spreadVal = evalExpr(item.argument, env, ctx);
-				if (isPromiseLike(spreadVal)) {
-					return spreadVal.then((resolved) => {
-						appendSpread(resolved, out, ctx);
-						return next();
-					});
-				}
-				appendSpread(spreadVal, out, ctx);
-				continue;
-			}
-			const val = evalExpr(item, env, ctx);
-			if (isPromiseLike(val)) {
-				return val.then((resolved) => {
-					out.push(resolved);
+			const spread = item.type === "SpreadElement";
+			const val = evalExpr(spread ? item.argument : item, env, ctx);
+			if (isPromiseLike(val))
+				return val.then((v) => {
+					append(v, spread);
 					return next();
 				});
-			}
-			out.push(val);
+			append(val, spread);
 		}
 		return out;
 	};
@@ -394,14 +347,24 @@ function evalObjectLiteral(expr: ObjectExpression, env: Env, ctx: ExecContext): 
 	return next();
 }
 
-function evalAssignment(expr: AssignmentExpression, env: Env, ctx: ExecContext): MaybePromise<unknown> {
+function evalAssignment(
+	expr: AssignmentExpression | UpdateExpression,
+	env: Env,
+	ctx: ExecContext,
+): MaybePromise<unknown> {
 	const op = expr.operator;
-	if (op === "=") {
+	if (expr.type === "AssignmentExpression" && op === "=") {
 		return chain(evalExpr(expr.right, env, ctx), (rhs) =>
 			chain(bindPattern(expr.left, rhs, env, "assign", ctx), () => rhs),
 		);
 	}
 	const applyAssign = (current: unknown, write: (nextVal: unknown) => void): MaybePromise<unknown> => {
+		if (expr.type === "UpdateExpression") {
+			const prev = scriptNumber(current, ctx);
+			const next = prev + (op === "++" ? 1 : -1);
+			write(next);
+			return expr.prefix ? next : prev;
+		}
 		if (op === "&&=" && !scriptScalar(current)) return current;
 		if (op === "||=" && scriptScalar(current)) return current;
 		if (op === "??=" && current !== null && current !== undefined) return current;
@@ -414,46 +377,22 @@ function evalAssignment(expr: AssignmentExpression, env: Env, ctx: ExecContext):
 			return nextVal;
 		});
 	};
-	if (expr.left.type === "IdentifierPattern") {
-		const name = expr.left.name;
+	const target = expr.type === "UpdateExpression" ? expr.argument : expr.left;
+	if (target.type === "IdentifierPattern" || target.type === "Identifier") {
+		const name = target.name;
 		return applyAssign(readIdentifier(env, name), (v) => writeIdentifier(env, name, v));
 	}
-	if (expr.left.type === "MemberPattern") {
-		const target = expr.left;
+	if (target.type === "MemberPattern" || (target.type === "MemberExpression" && !target.optional)) {
 		return chain(evalExpr(target.object, env, ctx), (obj) =>
 			chain(resolvePropName(target.computed, target.property, env, ctx), (key) =>
 				applyAssign(getMemberProperty(obj, key, ctx), (v) => writeMemberProperty(obj, key, v, ctx)),
 			),
 		);
 	}
+	if (expr.type === "UpdateExpression") {
+		throw new CodeModeSyntaxError("Invalid left-hand side in update expression", target.line, target.column);
+	}
 	throw new CodeModeSyntaxError("Invalid left-hand side in assignment", expr.line, expr.column);
-}
-
-function evalUpdate(
-	operator: "++" | "--",
-	argument: Expression,
-	prefix: boolean,
-	env: Env,
-	ctx: ExecContext,
-): MaybePromise<number> {
-	const delta = operator === "++" ? 1 : -1;
-	if (argument.type === "Identifier") {
-		const prev = scriptNumber(readIdentifier(env, argument.name), ctx);
-		const next = prev + delta;
-		writeIdentifier(env, argument.name, next);
-		return prefix ? next : prev;
-	}
-	if (argument.type === "MemberExpression" && !argument.optional) {
-		return chain(evalExpr(argument.object, env, ctx), (obj) =>
-			chain(resolvePropName(argument.computed, argument.property, env, ctx), (key) => {
-				const prev = scriptNumber(getMemberProperty(obj, key, ctx), ctx);
-				const next = prev + delta;
-				writeMemberProperty(obj, key, next, ctx);
-				return prefix ? next : prev;
-			}),
-		);
-	}
-	throw new CodeModeSyntaxError("Invalid left-hand side in update expression", argument.line, argument.column);
 }
 
 function evalChainNode(expr: Expression, env: Env, ctx: ExecContext): MaybePromise<unknown> {
@@ -545,7 +484,7 @@ function evalExpr(expr: Expression, env: Env, ctx: ExecContext): MaybePromise<un
 				return chain(evalExpr(expr.argument, env, ctx), (val) => {
 					val = scriptScalar(val);
 					if (val === null) return "object";
-					if (isVMClosure(val) || isVMHostFn(val) || typeof val === "function") return "function";
+					if (isCallable(val)) return "function";
 					return typeof val;
 				});
 			}
@@ -556,7 +495,7 @@ function evalExpr(expr: Expression, env: Env, ctx: ExecContext): MaybePromise<un
 					chain(resolvePropName(target.computed, target.property, env, ctx), (key) => {
 						obj = scriptScalar(obj);
 						if (obj === null || typeof obj !== "object") return true;
-						if (isVMClosure(obj) || isVMHostFn(obj)) return false;
+						if (isVMFunction(obj)) return false;
 						return delete (obj as Record<string, unknown>)[key];
 					}),
 				);
@@ -576,8 +515,6 @@ function evalExpr(expr: Expression, env: Env, ctx: ExecContext): MaybePromise<un
 				}
 			});
 		}
-		case "UpdateExpression":
-			return evalUpdate(expr.operator, expr.argument, expr.prefix, env, ctx);
 		case "AwaitExpression":
 			return chain(evalExpr(expr.argument, env, ctx), (val) =>
 				raceWithAbort(Promise.resolve(promiseValue(val)), ctx),
@@ -596,6 +533,7 @@ function evalExpr(expr: Expression, env: Env, ctx: ExecContext): MaybePromise<un
 			return chain(evalExpr(expr.test, env, ctx), (cond) =>
 				scriptScalar(cond) ? evalExpr(expr.consequent, env, ctx) : evalExpr(expr.alternate, env, ctx),
 			);
+		case "UpdateExpression":
 		case "AssignmentExpression":
 			return evalAssignment(expr, env, ctx);
 		case "SequenceExpression": {
@@ -646,21 +584,24 @@ function evalTemplateLiteral(
 	ctx: ExecContext,
 ): MaybePromise<string> {
 	let out = quasis[0] ?? "";
+	if (!expressions.length) return ctx.trackString(out);
 	let i = 0;
+	const append = (value: unknown) => {
+		out += scriptString(value, ctx) + (quasis[++i] ?? "");
+		ctx.trackString(out);
+	};
 	const next = (): MaybePromise<string> => {
 		while (i < expressions.length) {
 			const val = evalExpr(expressions[i], env, ctx);
 			if (isPromiseLike(val)) {
 				return val.then((resolved) => {
-					out += scriptString(resolved, ctx) + (quasis[++i] ?? "");
-					ctx.trackString(out);
+					append(resolved);
 					return next();
 				});
 			}
-			out += scriptString(val, ctx) + (quasis[++i] ?? "");
-			ctx.trackString(out);
+			append(val);
 		}
-		return ctx.trackString(out);
+		return out;
 	};
 	return next();
 }
@@ -751,11 +692,9 @@ function evalStmt(
 						: NORMAL,
 			);
 		case "WhileStatement":
-			return evalWhileStmt(stmt.test, stmt.body, true, env, ctx, activeLabel, LOOP_EVAL_OPS);
 		case "DoWhileStatement":
-			return evalWhileStmt(stmt.test, stmt.body, false, env, ctx, activeLabel, LOOP_EVAL_OPS);
 		case "ForStatement":
-			return evalForStmt(stmt, env, ctx, activeLabel, LOOP_EVAL_OPS);
+			return evalLoopStmt(stmt, env, ctx, activeLabel, LOOP_EVAL_OPS);
 		case "ForInOfStatement":
 			return evalForInOfStmt(stmt, env, ctx, activeLabel, LOOP_EVAL_OPS);
 		case "SwitchStatement":
@@ -852,7 +791,7 @@ export async function runConfinedScript(
 				this.logsTruncated = true;
 				return;
 			}
-			this.outputBytes += separatorBytes + utf8ByteLength(line);
+			this.outputBytes += separatorBytes + Buffer.byteLength(line);
 			this.logs.push(line);
 		},
 	};

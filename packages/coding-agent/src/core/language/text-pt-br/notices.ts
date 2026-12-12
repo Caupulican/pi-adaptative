@@ -354,12 +354,7 @@ export const NOTICES = {
 				`este turno chegou ao limite dele (channels.${name}.ownerMaxUsdPerTurn, $${boundUsd.toFixed(2)})`,
 			emergencyStop: "a parada de emergência está acionada",
 			stopped: (cause: string) => `Parado: ${cause}.`,
-			usageStatus: (
-				reading:
-					| { readonly kind: "room"; readonly usedPercent: number; readonly percent: number; readonly key: string }
-					| { readonly kind: "exhausted"; readonly reason: string; readonly percent: number; readonly key: string }
-					| { readonly kind: "unread"; readonly reason: string },
-			) =>
+			usageStatus: (reading) =>
 				reading.kind === "room"
 					? `Uso da assinatura: ${reading.usedPercent}% de ${reading.percent}% (${reading.key}); os limites em dólar não se aplicam.`
 					: reading.kind === "exhausted"
@@ -433,16 +428,7 @@ export const NOTICES = {
 	objectiveLimit: {
 		hold: (hold: RetentionHold): string => HOLD_WORDS[hold],
 		keep: (keep: ExternalKeep): string => EXTERNAL_KEEP_WORDS[keep],
-		summary: (
-			counts: {
-				readonly kept: number;
-				readonly open: number;
-				readonly session: number;
-				readonly held: number;
-				readonly free: number;
-			},
-			heldParts: readonly string[],
-		) =>
+		summary: (counts, heldParts) =>
 			`${counts.kept} objetivos são mantidos no armazenamento desta sessão: ${counts.open} abertos, ${counts.session} de trabalho da sessão (que nunca fecha; as tarefas terminadas dele são liberadas uma a uma, ou com o plano fechado que as nomeia), ${counts.held} fechados e retidos${heldParts.length === 0 ? "" : ` (${heldParts.join(", ")})`} e ${counts.free} fechados sem retenção.`,
 		release:
 			"Trabalho fechado que nada neste armazenamento retém é liberado no próximo momento ocioso: depois de orchestration.retention.closedObjectiveDays (14 dias por padrão), ou na hora enquanto o armazenamento está quase cheio (0 o mantém por toda a vida da sessão).",

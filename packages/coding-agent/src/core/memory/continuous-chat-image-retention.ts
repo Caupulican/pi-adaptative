@@ -2,6 +2,7 @@
 
 import { lstat, opendir, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { isSha256Hex } from "../util/value-guards.ts";
 import { parseContinuousChatRecord } from "./continuous-chat-contracts.ts";
 import { listContinuousChatSegments, recoverContinuousChatJournal } from "./continuous-chat-journal.ts";
 
@@ -24,7 +25,7 @@ export async function pruneOrphanedChatImagesLocked(
 			signal?.throwIfAborted();
 			// shortcut: examine the first 4,096 entries, add a persistent scan cursor for larger directories.
 			if (++scanned > 4_096) break;
-			if (!entry.isFile() || !/^[a-f0-9]{64}$/u.test(entry.name)) continue;
+			if (!entry.isFile() || !isSha256Hex(entry.name)) continue;
 			const value = await lstat(join(imagesDir, entry.name));
 			if (value.isFile() && now - value.mtimeMs > IMAGE_MAX_AGE_MS) candidates.set(entry.name, value.mtimeMs);
 		}

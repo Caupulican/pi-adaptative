@@ -13,10 +13,15 @@ import {
 } from "@caupulican/pi-ai";
 import { materializeProviderRequest } from "@caupulican/pi-ai/stream";
 import { Type } from "typebox";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { PromptPrefixMonitor } from "../src/core/cache-trace.ts";
 import { compactionToolActivationDetails } from "../src/core/compaction/compaction-entry-details.ts";
-import { type LastSentRequest, sessionLaneSummarizerRequest } from "../src/core/compaction-support.ts";
+import {
+	CompactionSupport,
+	type CompactionSupportDeps,
+	type LastSentRequest,
+	sessionLaneSummarizerRequest,
+} from "../src/core/compaction-support.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import {
@@ -42,6 +47,37 @@ const model: Model<Api> = {
 	maxTokens: 1_000,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 };
+
+it.each([
+	{ explicit: false, served: 7_000, expected: 7_000 },
+	{ explicit: true, served: 12_000, expected: 8_000 },
+])(
+	"reads one fitness snapshot and warns with the limiting window (explicit=$explicit)",
+	({ explicit, served, expected }) => {
+		const cheap = { ...model, id: "cheap", servedContextWindow: served };
+		const ref = `${cheap.provider}/${cheap.id}`;
+		const fitness = vi.fn(() => ({ capacity: { servedContextWindow: 8_000 } }));
+		const warn = vi.fn();
+		const support = new CompactionSupport({
+			getSettingsManager: () => ({
+				getCompactionModel: () => (explicit ? ref : "auto"),
+				getModelRouterSettings: () => ({ enabled: true, cheapModel: ref }),
+			}),
+			getModelRegistry: () => ({ getAll: () => [cheap], hasConfiguredAuth: () => true }),
+			isModelExhausted: () => false,
+			estimateSummarizationInputTokens: () => 10_000,
+			getStoredFitnessReport: fitness,
+			emitWarning: warn,
+		} as unknown as CompactionSupportDeps);
+
+		expect(support.resolveModel(model)).toBe(explicit ? cheap : model);
+		expect(fitness).toHaveBeenCalledExactlyOnceWith(ref);
+		expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(String(expected)));
+		expect(support.getLastSelectionReason()).toBe(
+			explicit ? "explicit" : `fallback:window_too_small(~10k input vs ${expected} window)`,
+		);
+	},
+);
 
 const prepare = (lastSent: LastSentRequest, liveMessages: AgentMessage[]) =>
 	sessionLaneSummarizerRequest({

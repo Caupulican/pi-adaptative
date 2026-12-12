@@ -6,11 +6,13 @@ import { spawnProcess, waitForChildProcess } from "../../utils/child-process.ts"
 import { watchPath } from "../../utils/fs-watch.ts";
 import { getToolPath } from "../../utils/tools-manager.ts";
 import { collaborationDir } from "../agent-paths.ts";
+import { reportTerminalFailure } from "../terminal-warnings.ts";
 import { writeFileAtomic } from "../util/atomic-file.ts";
 import { CollaborationBackendError } from "./backend.ts";
 import { runCollaborationCommand } from "./command-runner.ts";
 import { HerdrBackend } from "./herdr-backend.ts";
-import { connectHerdrChannel, type HerdrEventChannel } from "./herdr-channel.ts";
+import { connectHerdrChannel, type HerdrEventChannel, isHerdrSocketPath } from "./herdr-channel.ts";
+import { HERDR_SESSION_PATTERN } from "./herdr-codec.ts";
 import { ensureHerdrManagedConfiguration } from "./herdr-managed-config.ts";
 import { isSupportedHerdrProtocol } from "./herdr-protocol.ts";
 import { provisionHerdr } from "./herdr-provision.ts";
@@ -53,8 +55,7 @@ export async function probeHerdrSocket(
 
 /** Root and finite worker helpers share this one explicit session/config resolver. */
 export async function createHerdrBackend(options: HerdrRuntimeOptions): Promise<HerdrBackend> {
-	if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(options.session))
-		throw new Error("An explicit named Herdr session is required.");
+	if (!HERDR_SESSION_PATTERN.test(options.session)) throw new Error("An explicit named Herdr session is required.");
 	const configPath = options.configPath ?? join(collaborationDir(getAgentDir()), "herdr", "config.toml");
 	if (!isAbsolute(configPath) || configPath.includes("\0"))
 		throw new Error("Herdr configuration path must be absolute.");
@@ -73,13 +74,7 @@ export async function createHerdrBackend(options: HerdrRuntimeOptions): Promise<
 		timeoutMs: 10000,
 	});
 	const socketPath = /^socket:\s*(.+)$/m.exec(status.stdout)?.[1]?.trim();
-	if (
-		status.reason !== "exited" ||
-		status.code !== 0 ||
-		!socketPath ||
-		socketPath.includes("\0") ||
-		(!isAbsolute(socketPath) && !socketPath.startsWith("\\\\.\\pipe\\"))
-	)
+	if (status.reason !== "exited" || status.code !== 0 || !isHerdrSocketPath(socketPath))
 		throw new CollaborationBackendError(
 			"invalid_socket",
 			"Herdr did not provide a valid named-session socket.",
@@ -105,17 +100,12 @@ export async function createHerdrBackend(options: HerdrRuntimeOptions): Promise<
 	let probePending = false;
 	let ready = false;
 	let closed = false;
-	let resolveReady: (() => void) | undefined;
-	let rejectReady: ((error: Error) => void) | undefined;
-	const readiness = new Promise<void>((resolve, reject) => {
-		resolveReady = resolve;
-		rejectReady = reject;
-	});
+	const { promise: readiness, resolve: resolveReady, reject: rejectReady } = Promise.withResolvers<void>();
 	const failReadiness = (error: Error) => {
 		if (closed || ready) return;
 		closed = true;
 		probePending = false;
-		rejectReady?.(error);
+		rejectReady(error);
 	};
 	const probe = () => {
 		if (closed || ready) return;
@@ -129,7 +119,7 @@ export async function createHerdrBackend(options: HerdrRuntimeOptions): Promise<
 				() => {
 					if (closed || ready) return;
 					ready = true;
-					resolveReady?.();
+					resolveReady();
 				},
 				() => {},
 			)
@@ -170,11 +160,7 @@ export async function createHerdrBackend(options: HerdrRuntimeOptions): Promise<
 			},
 			(error) => failReadiness(error instanceof Error ? error : new Error("Herdr server failed to start.")),
 		)
-		.catch((error) => {
-			process.stderr.write(
-				`Collaboration server terminal handoff failed: ${error instanceof Error ? error.message.slice(0, 256) : "unknown failure"}\n`,
-			);
-		});
+		.catch((error) => reportTerminalFailure("Collaboration server terminal handoff", error));
 	const deadline = setTimeout(() => failReadiness(new Error("Herdr server readiness deadline exceeded.")), 30000);
 	probe();
 	try {

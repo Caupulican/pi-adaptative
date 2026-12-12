@@ -8,15 +8,10 @@
  *
  * usage: node --conditions=pi-source scripts/system-one-route-probe.mjs
  */
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { formatModelRef } from "../packages/coding-agent/src/core/models/model-identity.ts";
+import { ownerAuthPath } from "./lib/live-auth.mjs";
 import { getAgentDir } from "../packages/coding-agent/src/config.ts";
 import { AuthStorage } from "../packages/coding-agent/src/core/auth-storage.ts";
-import { ExpertAdmissionPolicy } from "../packages/coding-agent/src/core/expert-routing/admission.ts";
-import { ExpertCapacityService } from "../packages/coding-agent/src/core/expert-routing/capacity.ts";
-import { ExpertCatalog } from "../packages/coding-agent/src/core/expert-routing/catalog.ts";
-import { ExpertFeatureBuilder } from "../packages/coding-agent/src/core/expert-routing/features.ts";
-import { ExpertRankingPolicy } from "../packages/coding-agent/src/core/expert-routing/ranking.ts";
 import { buildWorkerCapabilityRequest } from "../packages/coding-agent/src/core/expert-routing/request-builder.ts";
 import { ExpertSelectionService } from "../packages/coding-agent/src/core/expert-routing/service.ts";
 import { ModelRegistry } from "../packages/coding-agent/src/core/model-registry.ts";
@@ -25,25 +20,15 @@ import { FitnessStore } from "../packages/coding-agent/src/core/models/fitness-s
 import { liveSystemOneController } from "./system-one-live.mjs";
 
 const agentDir = getAgentDir();
-const registry = ModelRegistry.create(AuthStorage.create(join(homedir(), ".pi", "agent", "auth.json")));
+const registry = ModelRegistry.create(AuthStorage.create(ownerAuthPath()));
 const fitnessStore = FitnessStore.forAgentDir(agentDir);
 const adaptationStore = ModelAdaptationStore.forAgentDir(agentDir);
 const controller = liveSystemOneController("system-one-route-probe");
-const service = new ExpertSelectionService(
-	new ExpertCatalog({
-		modelRegistry: registry,
-		getCandidateModels: () => registry.getAvailable(),
-		fitnessStore,
-		adaptationStore,
-	}),
-	new ExpertAdmissionPolicy(),
-	new ExpertFeatureBuilder({ fitnessStore, adaptationStore }),
-	new ExpertRankingPolicy(),
-	new ExpertCapacityService(),
-	undefined,
+const { expertService: service } = ExpertSelectionService.assemble(
+	{ modelRegistry: registry, getCandidateModels: () => registry.getAvailable(), fitnessStore, adaptationStore },
 	() => controller,
 );
-const pool = registry.getAvailable().map((model) => `${model.provider}/${model.id}`);
+const pool = registry.getAvailable().map(formatModelRef);
 const HIGH = new Set(["high", "xhigh", "max", "ultra"]);
 const LOW = new Set(["off", "minimal", "low"]);
 
@@ -83,8 +68,7 @@ for (const testCase of CASES) {
 		...(testCase.image ? { requiredCapabilities: ["image_input"] } : {}),
 	});
 	const started = Date.now();
-	const selection = await service.select(request, { requestText: testCase.prompt });
-	service.release(selection);
+	const selection = await service.plan(request, { requestText: testCase.prompt });
 	const pick = selection.primary;
 	const model = registry.find(pick.provider, pick.model_id);
 	const card = {

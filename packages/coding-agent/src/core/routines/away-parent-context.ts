@@ -21,7 +21,6 @@
  */
 
 import { statSync } from "node:fs";
-import { join } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
 import {
 	acquireSessionBundleLease,
@@ -34,15 +33,16 @@ import { configFile } from "../agent-paths.ts";
 import type { AgentSession } from "../agent-session.ts";
 import { edgeRecordsOnBranch, sessionEdgeGrants, standingEdgeGrants } from "../agent-session-edge.ts";
 import { AuthStorage } from "../auth-storage.ts";
-import { ExhaustedProviderRegistry, expiryFromRetryAfter } from "../billing-failover-controller.ts";
+import { loadAwayResources } from "../away-resources.ts";
+import { expiryFromRetryAfter, sharedExhaustions } from "../billing-failover-controller.ts";
 import { AwayParentWriteRefusal, createAwayParentWrites } from "../delegation/away-parent-writes.ts";
 import { AWAY_DAY_BOUND_REFUSALS } from "../delegation/budget-reason-codes.ts";
 import type { ParentExecutionSettingsSource } from "../delegation/parent-execution-context.ts";
+import { openSessionOrchestrationCore, openSessionTaskStore } from "../delegation/session-orchestration-core.ts";
 import { workerAgentMessageId } from "../delegation/worker-agent-control.ts";
 import { WorkerDelegationController } from "../delegation/worker-delegation-controller.ts";
 import { createWorkerEdgePolicy } from "../delegation/worker-edge-policy.ts";
-import { selectedWorkerAttempt } from "../delegation/worker-lane-projection.ts";
-import { WorkerLifecycle } from "../delegation/worker-lifecycle.ts";
+import type { WorkerLifecycle } from "../delegation/worker-lifecycle.ts";
 import { readGoalMailSpentUsd } from "../delegation/worker-mail-ledger.ts";
 import { WorkerNotificationCoordinator } from "../delegation/worker-notification-coordinator.ts";
 import { subscriptionAllowancePort } from "../fleet/capacity/allowance-room.ts";
@@ -58,20 +58,19 @@ import {
 } from "../model-router/candidate-pool.ts";
 import { branchPoolPolicyReader, ModelPoolPolicyView } from "../model-router/owner-model-policy.ts";
 import { isLocalOrManagedRouterModel } from "../model-router/tool-escalation.ts";
-import { OrchestrationEventStore } from "../orchestration/event-store.ts";
+import { selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import { isMeteredSpend } from "../orchestration/risk-budget.ts";
 import {
+	ACTIVE_WORKER_ATTEMPT_STATUSES,
 	type AttemptRuntimeState,
 	attemptAwaitsDispatch,
 	type TaskRuntimeProjection,
 } from "../orchestration/task-runtime-state.ts";
 import { verificationSubjectAttempt } from "../orchestration/verification-identity.ts";
 import { followedOrchestrationHome, sessionHomeNow, sessionHomes } from "../orchestration-homes.ts";
-import { providerAdmissionDir } from "../provider-admission/ledger.ts";
 import { openSubscriptionAllowance } from "../provider-admission/subscription-allowance.ts";
-import { DefaultResourceLoader } from "../resource-loader.ts";
 import { createAgentSession } from "../sdk.ts";
-import { SettingsManager } from "../settings-manager.ts";
+import type { SettingsManager } from "../settings-manager.ts";
 import { createSessionOperationGate } from "../system-one/operation-gate-wiring.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import type { AwayMeteredRunHold, AwayMeteredRunRefusal } from "./away-metered-runs.ts";
@@ -226,17 +225,7 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 		const authStorage = input.authStorage ?? AuthStorage.create(configFile(agentDir, "auth.json"));
 		const modelRegistry =
 			input.modelRegistry ?? ModelRegistry.create(authStorage, configFile(agentDir, "models.json"));
-		// An unattended run applies only the owner's global settings and installs nothing: no project's settings (edge mode,
-		// worker delegation, model policy, packages), trusted or not, can loosen a run nobody is watching.
-		const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-		const resourceLoader = new DefaultResourceLoader({
-			cwd,
-			agentDir,
-			settingsManager: settings,
-			noExtensions: true,
-			installMissingPackages: false,
-		});
-		await resourceLoader.reload();
+		const { settingsManager: settings, resourceLoader } = await loadAwayResources(cwd, agentDir, "parent");
 
 		// The parent's own model, restored as the SDK restores a session's model.
 		const savedModel = current.reader.buildSessionContext().model;
@@ -244,27 +233,13 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 		const parentModel = restored && modelRegistry.hasConfiguredAuth(restored) ? restored : undefined;
 
 		// The model-call vehicle: its own settings and minimal loader, so building it changes nothing this context reads.
-		const ephemeralSettings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-		const ephemeralLoader = new DefaultResourceLoader({
-			cwd,
-			agentDir,
-			settingsManager: ephemeralSettings,
-			noExtensions: true,
-			installMissingPackages: false,
-			noSkills: true,
-			noPromptTemplates: true,
-			noThemes: true,
-			noContextFiles: true,
-		});
-		await ephemeralLoader.reload();
 		ephemeral = (
 			await createAgentSession({
 				cwd,
 				agentDir,
 				authStorage,
 				modelRegistry,
-				settingsManager: ephemeralSettings,
-				resourceLoader: ephemeralLoader,
+				...(await loadAwayResources(cwd, agentDir, "vehicle")),
 				sessionManager: SessionManager.inMemory(roots, cwd),
 				standing: { kind: "vehicle" },
 				disableSystemOne: true,
@@ -297,10 +272,7 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 				model,
 			);
 
-		const admissionClock = input.timers.port("provider-admission");
-		const exhausted = new ExhaustedProviderRegistry(join(providerAdmissionDir(agentDir), "exhausted"), () =>
-			admissionClock.now(),
-		);
+		const exhausted = sharedExhaustions(agentDir, input.timers);
 		// A run's subscription is held by its usage windows, as in the session: its workers wait at the fleet's line.
 		const allowance = openSubscriptionAllowance({ modelRegistry, timers: input.timers }, () => undefined);
 		// The same grants the session reads: a standing-only read is the owner's typed grants and `edge.thirdPartyAllow`.
@@ -330,24 +302,14 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 			branchPoolPolicyReader(() => readerNow()),
 		);
 
-		const orchestrationClock = input.timers.port("orchestration");
-		const store = new OrchestrationEventStore({
-			orchestrationHome,
-			sessionId: parentSessionId,
-			now: () => new Date(orchestrationClock.now()).toISOString(),
-			sleepSync: (delayMs) => input.timers.sleepSync(delayMs),
-		});
-		const lifecycle = new WorkerLifecycle({
-			orchestrationHome,
-			sessionId: parentSessionId,
-			store,
-			now: () => orchestrationClock.now(),
-		});
+		const { store, lifecycle, now } = openSessionOrchestrationCore(
+			openSessionTaskStore({ orchestrationHome, sessionId: parentSessionId, timers: input.timers }),
+		);
 		const writes = createAwayParentWrites({
 			getRuntime: () => lifecycle.ledger.runtime,
 			getAgentDir: () => agentDir,
 			getParentSessionId: () => parentSessionId,
-			now: () => orchestrationClock.now(),
+			now,
 			report: (message) => input.report(message),
 		});
 		// Every terminal stays pending in the durable outbox: the parent's own coordinator delivers it when it opens.
@@ -410,12 +372,12 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 			(entry) => {
 				const flow = lifecycle.getLaneFlow(entry.id);
 				return (
-					attemptAwaitsDispatch(selectedWorkerAttempt(lifecycle.getTaskRuntimeSnapshot(), entry.id)) &&
+					attemptAwaitsDispatch(selectedTaskAttempt(lifecycle.getTaskRuntimeSnapshot(), entry.id)) &&
 					flow?.objectiveId === entry.objectiveId &&
 					flow.subtreeId === entry.subtreeId
 				);
 			},
-			orchestrationClock.now(),
+			now(),
 		);
 		if (asideFleetQueue !== undefined) input.report(interfaceText().sessions.awayFleetQueueSetAside(asideFleetQueue));
 		const workers = new WorkerDelegationController(
@@ -492,9 +454,7 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 			hasLiveRun: () => {
 				const snapshot = lifecycle.getTaskRuntimeSnapshot();
 				return Object.values(snapshot.attempts).some(
-					(attempt) =>
-						(attempt.status === "queued" || attempt.status === "leased" || attempt.status === "running") &&
-						runsAttempt(attempt, snapshot),
+					(attempt) => ACTIVE_WORKER_ATTEMPT_STATUSES.has(attempt.status) && runsAttempt(attempt, snapshot),
 				);
 			},
 			isClosed: () => closed,
