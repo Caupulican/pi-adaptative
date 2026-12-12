@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Api, Model } from "@caupulican/pi-ai/types";
 import { Value } from "typebox/value";
 import { expect, it } from "vitest";
 import { parseAntigravityModels } from "../../ai/src/utils/antigravity.ts";
@@ -9,7 +10,16 @@ import { AuthStorage } from "../src/core/auth-storage.ts";
 import { BackgroundLaneController } from "../src/core/background-lane-controller.ts";
 import { NativeProviderRegistry } from "../src/core/collaboration/native-provider.ts";
 import { normalizeNativeProviderSelection } from "../src/core/collaboration/native-selection.ts";
-import { resolveWorkerAuthority, workerForegroundLevel } from "../src/core/delegation/worker-authority-resolver.ts";
+import {
+	resolveWorkerAuthority,
+	type WorkerAuthorityResolverModelSource,
+	workerForegroundLevel,
+} from "../src/core/delegation/worker-authority-resolver.ts";
+import {
+	decideNextAction,
+	escalationSignature,
+	type LadderFacts,
+} from "../src/core/delegation/worker-escalation-policy.ts";
 import { buildWorkerUserPromptParts } from "../src/core/delegation/worker-runner.ts";
 import { CapacityExhaustedError, ExpertCapacityService } from "../src/core/expert-routing/capacity.ts";
 import {
@@ -25,22 +35,79 @@ import { ExpertOutcomeRecorder } from "../src/core/expert-routing/outcome-record
 import { ExpertOutcomeStore } from "../src/core/expert-routing/outcome-store.ts";
 import { buildWorkerCapabilityRequest } from "../src/core/expert-routing/request-builder.ts";
 import { ExpertSelectionService } from "../src/core/expert-routing/service.ts";
+import { resolveHostTurnThinkingLevel } from "../src/core/host-turn-reasoning.ts";
 import { ModelAdaptationStore } from "../src/core/models/adaptation-store.ts";
 import { compileWorkerModelPinPolicy } from "../src/core/orchestration/worker-model-pins.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
 
-it("keeps persistent opt-in for implicit and named bot dispatch", () => {
+it("spends a same-model rung only on a supported increase in provider effort", () => {
+	const facts: LadderFacts = {
+		scope: "lane",
+		nodeId: "task",
+		status: "partial",
+		blocker: "requirement_uncovered",
+		coverage: {
+			required: ["done", "todo"],
+			covered: [{ id: "done", by: "host_verdict" }],
+			uncovered: [{ id: "todo", reason: "partial" }],
+		},
+		writeCapable: false,
+		modelRef: "harness/primary",
+		thinking: "minimal",
+		thinkingLevels: {
+			supportedLevels: ["minimal", "low", "high"],
+			effortMap: { minimal: "low", low: "LOW", medium: null, high: "HIGH" },
+		},
+		modelBound: true,
+		candidates: [{ modelRef: "harness/fallback" }],
+		triedModelRefs: [],
+		escalations: [],
+		settings: { enabled: true, maxRungs: 2 },
+		executor: true,
+		hostCheckable: [],
+		budgetLeft: true,
+	};
+	const action = (overrides: Partial<LadderFacts>) => decideNextAction({ ...facts, ...overrides }).nextAction;
+	expect(action({})).toMatchObject({ kind: "rerun_uncovered", rung: 1, thinking: "high", requirementIds: ["todo"] });
+	expect(action({ thinkingLevels: { supportedLevels: ["minimal", "low"] } })).toMatchObject({ thinking: "low" });
+	expect(action({ thinkingLevels: undefined }).kind).toBe("ask_owner");
+	expect(action({ thinking: "high" }).kind).toBe("ask_owner");
+	expect(action({ thinking: "high", modelBound: false })).toMatchObject({ rung: 2, modelRef: "harness/fallback" });
+	expect(
+		action({ thinkingLevels: { supportedLevels: ["minimal", "low"], effortMap: { minimal: "opaque" } } }).kind,
+	).toBe("ask_owner");
+	expect(action({ budgetLeft: false }).kind).toBe("ask_owner");
+	const signature = escalationSignature(facts.nodeId, ["todo"], facts.modelRef, "high");
+	expect(action({ escalations: [{ rung: 1, signature }] }).kind).toBe("ask_owner");
+	expect(action({ blocker: "time_exhausted" })).toMatchObject({ rung: 1, thinking: "minimal" });
+	expect(action({ blocker: "time_exhausted", thinking: undefined }).kind).toBe("ask_owner");
+	expect(action({ blocker: "time_exhausted", thinkingLevels: { supportedLevels: ["low"] } }).kind).toBe("ask_owner");
+});
+
+it("does not downgrade a host turn to a higher or equivalent advertised effort", () => {
+	const levels = ["off", "low", "high", "xhigh", "max", "ultra"] as const;
+	const map = { off: "none", xhigh: "xhigh", max: "max", ultra: "xhigh" };
+	expect(resolveHostTurnThinkingLevel("ultra", undefined, levels, map)).toBe("high");
+	expect(resolveHostTurnThinkingLevel("ultra", "max", levels, map)).toBe("ultra");
+	expect(resolveHostTurnThinkingLevel("low", undefined, levels, map)).toBe("low");
+	expect(resolveHostTurnThinkingLevel("low", "off", levels, map)).toBe("off");
+	expect(resolveHostTurnThinkingLevel("high", undefined, ["off", "high"])).toBe("high");
+});
+
+it("respects effort aliases and keeps persistent opt-in for implicit and named bot dispatch", () => {
 	const model = {
 		...new ScriptedProvider().model("astra"),
 		api: "openai-codex-responses" as const,
 		provider: "openai-codex",
 		reasoning: true,
-		thinkingLevelMap: { persistent: "disabled" },
+		thinkingLevelMap: { xhigh: "xhigh", max: "max", ultra: "xhigh", persistent: "disabled" },
 	};
+	let thinking = "persistent";
 	const lanes: BackgroundLaneController = Object.assign(Object.create(BackgroundLaneController.prototype), {
 		previewWorkerModel: () => model,
 		deps: {
-			getForegroundThinkingLevel: () => "persistent",
+			getModel: () => model,
+			getForegroundThinkingLevel: () => thinking,
 			getModelRegistry: () => ({ getAvailable: () => [model], hasConfiguredAuth: () => true }),
 		},
 	});
@@ -48,6 +115,53 @@ it("keeps persistent opt-in for implicit and named bot dispatch", () => {
 	expect(lanes.resolveModelSpec("astra").thinkingLevel).toBe("medium");
 	expect(lanes.resolveModelSpec("astra:persistent").thinkingLevel).toBe("persistent");
 	expect(workerForegroundLevel(model, "persistent", "inherit")).toBe("persistent");
+	thinking = "ultra";
+	expect(lanes.resolveModelSpec().thinkingLevel).toBe("high");
+});
+
+function routingRegistry(models: Model<Api>[]): WorkerAuthorityResolverModelSource {
+	return {
+		authStorage: AuthStorage.inMemory(),
+		find: (provider, id) => models.find((model) => model.provider === provider && model.id === id),
+		getAvailable: () => models,
+		isModelInProviderScope: () => true,
+		hasConfiguredAuth: () => true,
+	};
+}
+
+it("steps down before routing, preserves the reasoning floor and refuses conflicting pins", () => {
+	const source = {
+		...new ScriptedProvider().model("source", 100000),
+		reasoning: true,
+		thinkingLevelMap: { minimal: null, xhigh: "xhigh", max: "max", ultra: "xhigh" },
+	};
+	const target = { ...source, provider: "other", id: "target", thinkingLevelMap: { high: null } };
+	const input = {
+		foregroundModel: source,
+		foregroundThinkingLevel: "ultra" as const,
+		modelRegistry: routingRegistry([source, target]),
+		modelUnusableCause: () => undefined,
+		accountRouting: { account: "same" as const, routeProviders: [] },
+	};
+	const bound = (modelId: string, thinkingLevel: string) => ({
+		ok: true,
+		shipment: { modelBinding: { modelId, thinkingLevel } },
+	});
+	expect(resolveWorkerAuthority(input)).toMatchObject(bound("source", "high"));
+	expect(resolveWorkerAuthority({ ...input, foregroundThinkingPolicy: "inherit" })).toMatchObject(
+		bound("source", "ultra"),
+	);
+	expect(resolveWorkerAuthority({ ...input, foregroundThinkingLevel: "low" })).toMatchObject(bound("source", "low"));
+	expect(resolveWorkerAuthority({ ...input, foregroundThinkingLevel: "off" })).toMatchObject(bound("source", "off"));
+	expect(
+		resolveWorkerAuthority({ ...input, accountRouting: { account: "other", routeProviders: ["other/target"] } }),
+	).toMatchObject(bound("target", "medium"));
+	const modelPin = { provider: source.provider, modelId: source.id, thinkingLevel: "max" as const };
+	expect(resolveWorkerAuthority({ ...input, modelPin })).toMatchObject(bound("source", "max"));
+	expect(resolveWorkerAuthority({ ...input, modelPin, authority: { thinkingLevel: "ultra" } })).toEqual({
+		ok: false,
+		reason: "worker_model_pin_conflict:implementer",
+	});
 });
 
 it("selects an admitted preset in the same Flash family for a deep assignment", () => {
@@ -65,16 +179,9 @@ it("selects an admitted preset in the same Flash family for a deep assignment", 
 	);
 	const flash = parseAntigravityModels(catalog);
 	const root = new ScriptedProvider().model("root", 100000);
-	const models = [root, ...flash];
 	const input = {
 		foregroundModel: root,
-		modelRegistry: {
-			authStorage: AuthStorage.inMemory(),
-			find: (provider: string, id: string) => models.find((model) => model.provider === provider && model.id === id),
-			getAvailable: () => models,
-			isModelInProviderScope: () => true,
-			hasConfiguredAuth: () => true,
-		},
+		modelRegistry: routingRegistry([root, ...flash]),
 		modelUnusableCause: () => undefined,
 		accountRouting: {
 			account: "other" as const,
@@ -121,15 +228,12 @@ it("routes a bare Gemini account to Hydrogen at the requested effort and keeps a
 	const input = {
 		foregroundModel: root,
 		modelRegistry: {
-			authStorage: AuthStorage.inMemory(),
-			find: (provider: string, id: string) => models.find((model) => model.provider === provider && model.id === id),
+			...routingRegistry(models),
 			getAvailable: () =>
 				models.map((model) => ({
 					...model,
 					cost: { ...model.cost, output: model.id.endsWith("-xhigh") ? 10 : 1 },
 				})),
-			isModelInProviderScope: () => true,
-			hasConfiguredAuth: () => true,
 		},
 		modelUnusableCause: () => undefined,
 		accountRouting: { account: "other" as const, routeProviders: ["google-antigravity"] },

@@ -20,6 +20,7 @@ import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import type { Api, Model } from "@caupulican/pi-ai";
+import { stepThinkingLevel } from "@caupulican/pi-ai/models";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import { dispatchReceiptOrigin, dispatchTurnOrigin, type FleetDispatch } from "../fleet/fleet-types.ts";
 import {
@@ -39,7 +40,6 @@ import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import { workerPreflightSignal } from "./worker-directory-admission.ts";
 import type { WorkerDispatchWaitState } from "./worker-dispatch-scheduler.ts";
 import { authorityDigest, type RerunPlacement } from "./worker-escalation.ts";
-import { nextThinkingLevel } from "./worker-escalation-policy.ts";
 import type { ResolvedWorkerProfilePreset } from "./worker-profile-resolver.ts";
 
 /** Prepared fleet dispatches held at once; a dispatch prepared past it is refused until one is admitted or released. */
@@ -126,7 +126,8 @@ interface PreparedDispatch<A> {
 
 /** One thinking level above `level` (the highest stays); `off` is the base when the previous level is unknown. */
 function raisedThinking(level: OrchestrationThinkingLevel | undefined): OrchestrationThinkingLevel {
-	return nextThinkingLevel(level, undefined) ?? level ?? "off";
+	const current = level ?? "off";
+	return stepThinkingLevel(current, "up") ?? current;
 }
 
 /** Resolve a review or rerun location against the session root. */

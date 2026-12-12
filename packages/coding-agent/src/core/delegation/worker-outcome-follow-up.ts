@@ -1,5 +1,5 @@
 import type { Api, Model } from "@caupulican/pi-ai";
-import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
+import { getThinkingCapabilities } from "@caupulican/pi-ai/models";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { FleetScheduler } from "../fleet/fleet-types.ts";
 import type { GoalState } from "../goals/goal-state.ts";
@@ -7,10 +7,8 @@ import type { HostRequirementChecks } from "../goals/session-requirement-check.t
 import type { ModelRegistry } from "../model-registry.ts";
 import type { OutcomeRankQuery } from "../models/outcome-ledger-store.ts";
 import { notifyActivity } from "../observer-dispatch.ts";
-import type { OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { ResolvedWorkerOutcomeSettings } from "../settings/worker-outcome-settings.ts";
-import { RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import { isMeteredAttemptSpend } from "./request-cost-bounds.ts";
 import { WorkerEscalation } from "./worker-escalation.ts";
 import { type Outcome, subscribeOutcomes } from "./worker-outcome.ts";
@@ -23,9 +21,9 @@ export interface WorkerOutcomeFollowUpDeps {
 	readonly runtime: DurableTaskRuntime;
 	/** The two recorder members the follow-up uses: re-recording after host checks, and installing the ladder context. */
 	readonly recorder: Pick<WorkerOutcomeRecorder, "record" | "useLadderContext">;
-	readonly fleet: Pick<FleetScheduler, "prepare" | "admit">;
+	readonly fleet: Pick<FleetScheduler, "prepare" | "admit" | "releasePrepared">;
 	settings(): ResolvedWorkerOutcomeSettings;
-	/** The model registry: a model's thinking ceiling, and the billing kind `isMeteredAttemptSpend` reads. */
+	/** The model registry supplies thinking capabilities and billing kind. */
 	readonly models: Pick<ModelRegistry, "find" | "isUsingSubscription">;
 	goalState(): GoalState | undefined;
 	cwd(): string;
@@ -42,7 +40,7 @@ export interface WorkerOutcomeFollowUpDeps {
 
 /**
  * What happens after a worker outcome is recorded, for one session's worker controller: the ladder reads the owner's
- * settings, model thinking ceilings and host requirement checks; the outcome teaches the ledger; the next action is
+ * settings, model thinking capabilities and host requirement checks; the outcome teaches the ledger; the next action is
  * carried out (host checks, escalation rungs). Event-driven: it runs on each durably recorded outcome of this
  * session's runtime and never polls.
  */
@@ -79,7 +77,11 @@ export class WorkerOutcomeFollowUp {
 		});
 		this.releaseLadder = deps.recorder.useLadderContext({
 			settings: () => deps.settings().escalation,
-			thinkingCeiling: (modelRef) => this.thinkingCeiling(modelRef),
+			thinkingLevels: (modelRef) => {
+				const [provider, ...rest] = modelRef.split("/");
+				const model = provider && rest.length > 0 ? deps.models.find(provider, rest.join("/")) : undefined;
+				return model && getThinkingCapabilities(model);
+			},
 			requirementCheckIds: () =>
 				new Set((deps.goalState()?.requirements ?? []).filter((entry) => entry.check).map((entry) => entry.id)),
 			attemptMetered: (attempt) =>
@@ -132,14 +134,6 @@ export class WorkerOutcomeFollowUp {
 	/** The resolver's ranking port (see `WorkerAuthorityResolutionInput.rankRoutedModels`). */
 	rankRoutedModels(models: readonly Model<Api>[], query: OutcomeRankQuery): Model<Api>[] {
 		return this.learning.rankRoutedModels(models, query);
-	}
-
-	private thinkingCeiling(modelRef: string): OrchestrationThinkingLevel | undefined {
-		const [provider, ...rest] = modelRef.split("/");
-		const model = provider && rest.length > 0 ? this.deps.models.find(provider, rest.join("/")) : undefined;
-		if (!model) return undefined;
-		const supported = getSupportedThinkingLevels(model);
-		return RANKED_THINKING_LEVELS.findLast((level) => supported.includes(level));
 	}
 
 	private follow(outcome: Outcome, action: (() => Promise<void>) | undefined): Promise<void> | undefined {

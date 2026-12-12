@@ -1,6 +1,6 @@
+import { stepThinkingLevel, type ThinkingCapabilities } from "@caupulican/pi-ai/models";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import type { OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
-import { RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import type {
 	AbandonReason,
 	BlockerCode,
@@ -39,8 +39,8 @@ export interface LadderFacts {
 	/** `provider/modelId` of the attempt the outcome describes. */
 	readonly modelRef: string;
 	readonly thinking: OrchestrationThinkingLevel | undefined;
-	/** The highest thinking level the model supports; undefined when unknown (the admission clamps the request). */
-	readonly thinkingCeiling: OrchestrationThinkingLevel | undefined;
+	/** Only a model with a known stronger effort can justify a same-model escalation. */
+	readonly thinkingLevels?: ThinkingCapabilities;
 	/** The owner pinned the model, the caller named it, or a profile or reused contract bound it: never moved. */
 	readonly modelBound: boolean;
 	/** The ranked candidate order the attempt was admitted with (subscription-first, owner-named providers only). */
@@ -105,16 +105,6 @@ export function escalationSignature(
 ): string {
 	const material = JSON.stringify([nodeId, [...requirementIds].sort(), modelRef, thinking]);
 	return `sig-${sha256Hex(material).slice(0, 24)}`;
-}
-
-/** One thinking step above `level`, bounded by the model's ceiling; undefined when the ceiling is reached. */
-export function nextThinkingLevel(
-	level: OrchestrationThinkingLevel | undefined,
-	ceiling: OrchestrationThinkingLevel | undefined,
-): OrchestrationThinkingLevel | undefined {
-	const current = RANKED_THINKING_LEVELS.indexOf(level ?? "off");
-	const top = ceiling ? RANKED_THINKING_LEVELS.indexOf(ceiling) : RANKED_THINKING_LEVELS.length - 1;
-	return current >= 0 && current < top ? RANKED_THINKING_LEVELS[current + 1] : undefined;
 }
 
 function askSignature(nodeId: string, blocker: BlockerCode): string {
@@ -240,13 +230,16 @@ export function decideNextAction(facts: LadderFacts): LadderDecision {
 			skip("E14", room);
 			if (room === "budget") return askOwner("E10b", BUDGET_SPENT_QUESTION);
 		} else {
-			// A time stop is never answered with more thinking: its rerun keeps the attempt's level (the fallback the model
-			// move uses), and it is placed only when the stopped attempt covered part of the task while leaving uncovered work.
+			// Partial progress after a timeout permits a repeat only at the same supported effort.
 			const timeStop = blocker === "time_exhausted";
 			const partialProgress = coverage.covered.length > 0 && remaining.length > 0;
-			const thinking = timeStop
-				? (facts.thinking ?? "off")
-				: nextThinkingLevel(facts.thinking, facts.thinkingCeiling);
+			const levels = facts.thinkingLevels;
+			const thinking =
+				facts.thinking && levels?.supportedLevels.includes(facts.thinking)
+					? timeStop
+						? facts.thinking
+						: stepThinkingLevel(facts.thinking, "up", levels)
+					: undefined;
 			const rung1Used = usedRung >= 1;
 			const signature = thinking ? escalationSignature(facts.nodeId, remaining, facts.modelRef, thinking) : "";
 			if (timeStop && !partialProgress) skip("E14", "time_stop_no_progress");

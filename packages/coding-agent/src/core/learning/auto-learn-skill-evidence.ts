@@ -3,7 +3,7 @@ import { accessSync, constants, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_DIR_NAME } from "../../config.ts";
 import { isPathWithinScope } from "../autonomy/path-scope.ts";
-import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
+import { boundedRedactedDiagnosticText, cleanRedactBound } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
 import type { SkillInspectResult, SkillInspectSuccess } from "../skill-repair.ts";
@@ -13,7 +13,7 @@ import type { AutoLearnHandoffStore } from "./auto-learn-handoff-store.ts";
 import type { AutoLearnHandoffRecord, AutoLearnProposalSet } from "./auto-learn-proposals.ts";
 import {
 	lookupSkillComparison,
-	recentSkillComparisons,
+	preferredSkillComparisons,
 	skillBodyDigest,
 	skillComparisonSample,
 } from "./skill-comparison.ts";
@@ -34,20 +34,6 @@ export function activeAutoLearnSkillContext(
 	return model ? { agentDir, cwd, model: `${model.provider}/${model.id}`, thinkingLevel } : undefined;
 }
 
-export function autoLearnPriorSkillAttempts(
-	context: AutoLearnSkillContext | undefined,
-	handoffs: AutoLearnHandoffStore,
-	directory: string,
-	sessionId: string,
-): string {
-	if (!context) return "";
-	try {
-		return autoLearnSkillAttemptEvidence(handoffs.recentSkillOutcomes(directory, sessionId), context);
-	} catch {
-		return "\n\nPrior native skill edit history could not be read; no measured benefit is established.";
-	}
-}
-
 export interface AutoLearnSkillEvidence {
 	projectHash: string;
 	model: string;
@@ -57,6 +43,8 @@ export interface AutoLearnSkillEvidence {
 	candidateDigest: string;
 	baselineVersion: string;
 	preparedAt?: "learner_launch" | "application_review";
+	/** The host supplied competing alternatives or prior experiments. Neither certifies a new body. */
+	comparisonRequired?: true;
 	studyId?: string;
 }
 
@@ -68,6 +56,7 @@ export function isAutoLearnSkillEvidence(value: unknown): value is AutoLearnSkil
 		typeof value.model === "string" &&
 		value.model.length > 0 &&
 		value.model.length <= 256 &&
+		(value.comparisonRequired === undefined || value.comparisonRequired === true) &&
 		(value.thinkingLevel === undefined || isValidThinkingLevel(value.thinkingLevel)) &&
 		typeof value.baselineVersion === "string" &&
 		value.baselineVersion.length > 0 &&
@@ -102,9 +91,11 @@ export function evaluateAutoLearnSkillEvidence(
 	baseline: SkillInspectSuccess,
 	candidate: { body: string; description?: string; skillEvidence?: AutoLearnSkillEvidence },
 	reviewedSkillComparison = false,
+	competing = false,
 ): { evidence?: AutoLearnSkillEvidence; hold?: string; canonicalFile?: string } {
 	if (!context)
-		return candidate.skillEvidence ||
+		return competing ||
+			candidate.skillEvidence ||
 			Buffer.byteLength(candidate.body.trim()) < Buffer.byteLength(baseline.body.trim())
 			? { hold: "skill_comparison_scope_unavailable" }
 			: {};
@@ -121,7 +112,11 @@ export function evaluateAutoLearnSkillEvidence(
 	)
 		return { evidence: prepared, hold: "stale_source" };
 	current.preparedAt = prepared?.preparedAt ?? "application_review";
-	if (Buffer.byteLength(candidate.body.trim()) >= Buffer.byteLength(baseline.body.trim()))
+	if (competing || prepared?.comparisonRequired || prepared?.studyId) current.comparisonRequired = true;
+	if (
+		!current.comparisonRequired &&
+		Buffer.byteLength(candidate.body.trim()) >= Buffer.byteLength(baseline.body.trim())
+	)
 		return { evidence: current };
 	if (candidate.description !== undefined && candidate.description.trim() !== baseline.description.trim())
 		return { evidence: current, hold: "skill_comparison_description_changed" };
@@ -159,34 +154,10 @@ export function evaluateAutoLearnSkillEvidence(
 	if (!receipt) return { evidence: current, hold: "skill_comparison_required" };
 	const evidence = { ...current, studyId: receipt.studyId };
 	if (receipt.verdict !== "improved") return { evidence, hold: `skill_comparison_${receipt.verdict}` };
+	if (!receipt.contrasts) return { evidence, hold: "skill_comparison_required" };
 	return reviewedSkillComparison && prepared?.studyId === receipt.studyId
 		? { evidence, canonicalFile }
 		: { evidence, hold: "skill_comparison_review" };
-}
-
-/** Only scoped identifiers and measured counts enter a later learner's context. */
-export function autoLearnSkillOutcomeEvidence(context: AutoLearnSkillContext): string {
-	try {
-		const rows = recentSkillComparisons(context.agentDir, context.cwd)
-			.filter((row) => row.model === context.model && row.thinkingLevel === context.thinkingLevel)
-			.map((row) => ({
-				studyId: row.studyId,
-				skill: row.skill,
-				...skillComparisonSample(row),
-				baselineDigest: row.baselineDigest,
-				candidateDigest: row.candidateDigest,
-				pairs: row.pairs,
-				cases: row.caseIds.slice(0, 8),
-				otherCases: Math.max(0, row.caseIds.length - 8),
-				newFailures: row.newFailures,
-				extraCorrections: row.extraCorrections,
-			}));
-		return rows.length
-			? `\n\nPrior paired skill comparisons for the active project/model/thinking level. Token totals include safety pairs. Results cover only the sampled cases. The owner must review applicability.\n${wrapUntrustedText(JSON.stringify(rows), "auto-learn-skill-comparisons")}`
-			: "";
-	} catch {
-		return "\n\nPrior skill comparisons could not be read; no measured benefit is established.";
-	}
 }
 
 export type AutoLearnSkillBaselines = Record<string, Omit<AutoLearnSkillEvidence, "candidateDigest">>;
@@ -204,7 +175,7 @@ export function isAutoLearnSkillBaselines(value: unknown): value is AutoLearnSki
 	);
 }
 
-export function captureAutoLearnSkillBaselines(
+function captureAutoLearnSkillBaselines(
 	context: AutoLearnSkillContext | undefined,
 	vault: { getLoadedSkillNames(): readonly string[]; inspect(name: string): SkillInspectResult },
 ): AutoLearnSkillBaselines {
@@ -232,32 +203,95 @@ export function bindAutoLearnSkillBaselines(set: AutoLearnProposalSet, baselines
 	}
 }
 
-export function autoLearnSkillAttemptEvidence(
-	records: readonly AutoLearnHandoffRecord[],
-	context: AutoLearnSkillContext,
-): string {
+/** Freeze the evidence shown to the learner with the baselines used on completion and resume. */
+export function captureAutoLearnSkillHistory(
+	context: AutoLearnSkillContext | undefined,
+	vault: Parameters<typeof captureAutoLearnSkillBaselines>[1],
+	handoffs: AutoLearnHandoffStore,
+	directory: string,
+	sessionId: string,
+): { baselines: AutoLearnSkillBaselines; history: string } {
+	const baselines = captureAutoLearnSkillBaselines(context, vault);
+	if (!context) return { baselines, history: "" };
+	let history = "";
+	let records: AutoLearnHandoffRecord[] = [];
+	try {
+		records = handoffs.recentSkillOutcomes(directory, sessionId);
+	} catch {
+		history = "\n\nPrior native skill edit history could not be read.";
+	}
 	const projectHash = getDirectoryResourceProfileInfo(context.cwd, context.agentDir).hash;
-	const entries = records
-		.flatMap((record) =>
-			record.entries
-				.filter((entry) => entry.kind === "skill_update" && entry.skillEvidence?.projectHash === projectHash)
-				.map((entry) => ({
-					runId: record.runId,
-					skill: entry.subject,
-					disposition: entry.outcome,
-					reason: entry.reasonCode,
-					model: entry.skillEvidence!.model,
-					thinkingLevel: entry.skillEvidence!.thinkingLevel,
-					activeConfiguration:
-						entry.skillEvidence!.model === context.model &&
-						entry.skillEvidence!.thinkingLevel === context.thinkingLevel,
-					rationale: boundedRedactedDiagnosticText(entry.rationale ?? "")?.slice(0, 512),
-					predictedEffect: boundedRedactedDiagnosticText(entry.predictedEffect ?? "")?.slice(0, 512),
-					studyId: entry.skillEvidence!.studyId,
-				})),
-		)
-		.slice(0, 12);
-	return entries.length
-		? `\n\nPrior native skill edit outcomes from this session. These dispositions do not establish quality or savings; other configurations are unmeasured for the active model and thinking level.\n${wrapUntrustedText(JSON.stringify(entries), "auto-learn-skill-history")}`
-		: "";
+	const entries = records.flatMap((record) =>
+		record.entries
+			.filter((entry) => entry.kind === "skill_update" && entry.skillEvidence?.projectHash === projectHash)
+			.map((entry) => ({ runId: record.runId, entry })),
+	);
+	const attempts = entries.slice(0, 12).map(({ runId, entry }) => ({
+		runId,
+		skill: entry.subject,
+		disposition: entry.outcome,
+		reason: entry.reasonCode,
+		model: entry.skillEvidence!.model,
+		thinkingLevel: entry.skillEvidence!.thinkingLevel,
+		rationale: boundedRedactedDiagnosticText(entry.rationale ?? ""),
+		predictedEffect: boundedRedactedDiagnosticText(entry.predictedEffect ?? ""),
+		candidateDigest: entry.skillEvidence!.candidateDigest,
+		studyId: entry.skillEvidence!.studyId,
+	}));
+	if (attempts.length)
+		history += `\n\nEarlier skill proposals in this session. Predictions and adoption do not establish measured benefit.\n${wrapUntrustedText(JSON.stringify(attempts), "auto-learn-skill-history")}`;
+	try {
+		const rows = preferredSkillComparisons(context.agentDir, context.cwd)
+			.filter((row) => {
+				const current = baselines[row.skill]?.baselineDigest;
+				return (
+					row.model === context.model &&
+					row.thinkingLevel === context.thinkingLevel &&
+					(current === row.baselineDigest || current === row.candidateDigest)
+				);
+			})
+			.slice(0, 8)
+			.map((row) => {
+				const baseline = baselines[row.skill]!;
+				baseline.comparisonRequired = true;
+				const proposal = entries.find(
+					({ entry }) =>
+						entry.subject === row.skill &&
+						entry.skillEvidence?.model === row.model &&
+						entry.skillEvidence.thinkingLevel === row.thinkingLevel &&
+						entry.skillEvidence.baselineDigest === row.baselineDigest &&
+						entry.skillEvidence.candidateDigest === row.candidateDigest &&
+						entry.suggestion &&
+						skillBodyDigest(entry.suggestion.body) === row.candidateDigest,
+				)?.entry.suggestion;
+				return {
+					skill: row.skill,
+					studyId: row.studyId,
+					...skillComparisonSample(row),
+					current: baseline.baselineDigest === row.baselineDigest ? "baseline" : "candidate",
+					candidateDigest: row.candidateDigest,
+					candidateExcerpt: proposal && cleanRedactBound(proposal.body, 1024, { lines: true }),
+					group:
+						row.contrasts &&
+						skillBodyDigest(
+							JSON.stringify([
+								row.skill,
+								row.baselineDigest,
+								row.sourceDigest,
+								row.corpusDigest,
+								row.contrasts.map((c) => [c.caseId, c.pairs]),
+							]),
+						),
+					cases: (row.contrasts ?? row.caseIds).slice(0, 8),
+					otherCases: Math.max(0, row.caseIds.length - 8),
+					newFailures: row.newFailures,
+					extraCorrections: row.extraCorrections,
+				};
+			});
+		if (rows.length)
+			history += `\n\nMatched comparisons for loaded skills on the active project, model and reasoning level. Compare alternatives only within one group (same baseline, evaluator and workload). Totals include safety. Results cover the sampled cases only.\n${wrapUntrustedText(JSON.stringify(rows), "auto-learn-skill-comparisons")}`;
+	} catch {
+		history += "\n\nPrior skill comparisons could not be read. No measured benefit is established.";
+	}
+	return { baselines, history };
 }

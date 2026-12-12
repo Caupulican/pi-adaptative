@@ -1,6 +1,12 @@
 ## [Unreleased]
 
+### Changed
+
+- Auto Learn can compare alternative edits to a project skill and use per-task results to propose a combined revision. It needs its own reviewed comparison. Savings on the safety check alone no longer qualify.
+
 ### Fixed
+
+- Worker retries start from the original assignment and current evidence. Pi releases reserved capacity when a retry becomes stale and skips reasoning levels that would repeat or reduce the advertised effort.
 
 - Background bots now use their normal effort when a foreground Astra session is in Persistent mode. They can still request Persistent explicitly.
 

@@ -11,7 +11,7 @@ import {
 	CLOUDFLARE_WORKERS_AI_BASE_URL,
 } from "../src/providers/cloudflare.ts";
 import { detectOpenRouterCacheControlFormat } from "../src/providers/openrouter-cache.ts";
-import { isAnthropicHaiku55, isAnthropicOpus55 } from "../src/providers/anthropic-model-family.ts";
+import { isAnthropicAdaptiveThinkingModel, isAnthropicHaiku55, isAnthropicOpus55 } from "../src/providers/anthropic-model-family.ts";
 import { gemini4ArgonThinkingMetadata, isGemini3FlashModel, isGemini3ProModel, isGemini4ArgonModel, isGemma4Model } from "../src/providers/google-model-family.ts";
 import type {
 	AnthropicMessagesCompat,
@@ -478,25 +478,6 @@ function supportsUltraThinkingAlias(model: Model<Api>): boolean {
 
 function isGoogleThinkingApi(model: Model<any>): boolean {
 	return model.api === "google-generative-ai" || model.api === "google-vertex";
-}
-
-function isAnthropicAdaptiveThinkingModel(modelId: string): boolean {
-	return (
-		modelId.includes("opus-4-6") ||
-		modelId.includes("opus-4.6") ||
-		modelId.includes("opus-4-7") ||
-		modelId.includes("opus-4.7") ||
-		modelId.includes("opus-4-8") ||
-		modelId.includes("opus-4.8") ||
-		modelId.includes("opus-5") ||
-		modelId.includes("opus.5") ||
-		modelId.includes("sonnet-4-6") ||
-		modelId.includes("sonnet-4.6") ||
-		modelId.includes("sonnet-5") ||
-		modelId.includes("sonnet.5") ||
-		isAnthropicHaiku55(modelId) ||
-		modelId.includes("fable-5")
-	);
 }
 
 function isAnthropicTemperatureUnsupportedModel(modelId: string): boolean {

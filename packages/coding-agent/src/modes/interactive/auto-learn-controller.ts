@@ -40,9 +40,8 @@ import {
 	type AutoLearnSkillBaselines,
 	type AutoLearnSkillContext,
 	activeAutoLearnSkillContext,
-	autoLearnPriorSkillAttempts,
 	bindAutoLearnSkillBaselines,
-	captureAutoLearnSkillBaselines,
+	captureAutoLearnSkillHistory,
 } from "../../core/learning/auto-learn-skill-evidence.ts";
 import { isProcessAlive } from "../../core/process-liveness.ts";
 import { getInFlightWorkUnits, getPendingReloadBlockers } from "../../core/reload-blockers.ts";
@@ -785,11 +784,18 @@ export class AutoLearnController {
 		const sourceSessionFile = this.deps.getSessionManager().getSessionFile();
 		const session = this.deps.getSession();
 		const skillContext = this.skillContext();
+		const { baselines, history } = captureAutoLearnSkillHistory(
+			skillContext,
+			session.skillVault,
+			this.handoffs,
+			path.join(dir, AUTO_LEARN_HANDOFF_DIR),
+			session.sessionId,
+		);
 		const owner: AutoLearnOwner = {
 			session,
 			sessionId: session.sessionId,
 			sessionFile: session.sessionFile,
-			skillBaselines: captureAutoLearnSkillBaselines(skillContext, session.skillVault),
+			skillBaselines: baselines,
 		};
 		const authority = autoLearnAuthorityFromSettings(
 			this.deps.getSettingsManager(),
@@ -797,13 +803,7 @@ export class AutoLearnController {
 		);
 		const prompt = renderAutoLearnPrompt(authority, settings, {
 			sourceSessionFile,
-			skillContext,
-			skillHistory: autoLearnPriorSkillAttempts(
-				skillContext,
-				this.handoffs,
-				path.join(dir, AUTO_LEARN_HANDOFF_DIR),
-				session.sessionId,
-			),
+			skillHistory: history,
 		});
 		const args = buildAutoLearnSpawnArgs(spawnTarget, {
 			name: `Auto Learn ${runId}`,

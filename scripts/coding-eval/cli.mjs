@@ -140,6 +140,8 @@ async function main() {
 	const digest = createHash("sha256");
 	for (const name of ["corpus.mjs", "../lib/live-native-driver.mjs", "../lib/fixture-module.mjs"])
 		digest.update(readFileSync(new URL(name, import.meta.url)));
+	// A different correction or time budget makes otherwise identical tasks incomparable across studies.
+	if (skillMode) digest.update(JSON.stringify([config.maxCorrections, config.timeoutMs]));
 	const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 	const sourceSha256 = measuredSourceDigest();
 	const manifest = {

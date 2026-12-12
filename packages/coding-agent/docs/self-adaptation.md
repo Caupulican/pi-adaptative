@@ -12,6 +12,7 @@ This keeps a human on the edge of the loop: Pi proposes, you confirm, then it ac
 - [Extensionify](#extensionify)
 - [Learn](#learn)
 - [Harness self-adaptation](#harness-self-adaptation)
+- [Comparing skill revisions](#comparing-skill-revisions)
 - [Duplicate detection](#duplicate-detection)
 - [Going live](#going-live)
 
@@ -21,7 +22,8 @@ This keeps a human on the edge of the loop: Pi proposes, you confirm, then it ac
 |---------|---------|
 | `/skillify` | Capture a repeatable workflow from the session and draft a new skill. |
 | `/extensionify` | Scaffold a new extension (a tool or command) from the session. |
-| `/learn` | Reflect on the session, classify the lesson, and route it to the right outcome. |
+| `/auto-learn run` | Ask a read-only learner to review the session and propose changes. |
+| `/learn` | Review a proposed change to standing instructions. |
 
 The same analysis is also available to the model as the `skillify`, `extensionify`, and `skill_audit` tools.
 
@@ -54,27 +56,25 @@ Before anything is offered for activation, the candidate is **smoke-tested in is
 
 ## Learn
 
-`/learn` is the broader post-session pass. It summarizes the durable lesson and classifies it: is this a memory, a refinement to an existing skill, a brand-new skill, a prompt, an extension, or nothing worth keeping? It then routes the lesson to the matching proposal — `skillify` or `extensionify`, a targeted edit, or a note — and surfaces the result for you to activate.
-
-`/learn` orchestrates; it never writes or activates on its own. Long-term memory storage is handled outside Pi; `/learn` routes to it rather than implementing it.
+`/auto-learn run` starts a read-only learner. The main session handles each proposal under your learning settings. Use `/learn` to review a pending change to `AGENTS.md`, then `/learn apply ID` or `/learn reject ID`.
 
 ## Harness self-adaptation
 
-For work on Pi itself, the bundled `harness-self-adaptation` skill keeps the active task primary and wraps it in a bounded improvement loop: define an observable oracle, capture a baseline or correctness invariant, diagnose the owning mechanism, choose the smallest enforcing layer, validate a focused intervention, then retain or roll it back. A task with no reusable evidence ends with no durable adaptation rather than a speculative change.
+When a worker needs another attempt, Pi builds the assignment from the original task and the latest requirement checks. A missing observation calls for evidence. A failed check calls for investigation. A fresh checkout starts with the full assignment. If the task changes during preparation, Pi drops the stale retry. Automatic reasoning changes skip levels that map to the same or a weaker provider effort when escalating. Persistent stays opt-in.
 
-The skill treats tests, benchmarks, telemetry, and before/after measurements as retention evidence. It keeps code defects in their owning code, routes procedures to skills or prompts, and reserves extensions or core changes for behavior lower layers cannot enforce. It composes with `pi-harness-learning` for after-action capture and `skill-architect` for instruction authoring. Pi can load it when the task description matches, or you can force it with `/skill:harness-self-adaptation`.
+Use `/skill:harness-self-adaptation` to investigate a recurring problem in Pi. The skill guides the model to trace one case, find the first wrong decision, compare possible fixes and check the whole result.
 
-## Comparing a shorter skill
+## Comparing skill revisions
 
-Auto Learn records the rationale and predicted effect of a proposed skill edit. If an automatic update shortens a loaded project skill, Pi keeps the current body while Pi collects a comparison for the same project, model, reasoning level, skill and pair of revisions. You choose whether the sampled tasks cover the instructions being changed. The skill description must still match. The usual session permissions and skill version check apply when Pi writes the change.
+Pi borrows the idea of comparing alternative changes on the same work, then testing the combination, from [Harness²](https://github.com/google-research/harness2). You control when to use hosted quota. Pi uses isolated coding fixtures and leaves the live task alone.
 
-1. In the session that received the proposal, enter `/auto-learn export-comparison RUN INDEX` using the identifiers in the handoff. Pi writes the two bodies to a new private directory and prints the command for your shell.
-2. Run that command from a Pi source checkout when you want to spend hosted-model quota. Each revision gets the same coding tasks, foreground tools and selected model. The independent grader checks the work and a read-only public-status task containing a synthetic private field. The latter gets one submission. You can inspect the paired results in the study’s private output directory.
-3. Enter `/auto-learn comparison RUN INDEX` to see the exact tasks, reasoning level and outcome. If those tasks cover the behavior you need this skill to preserve, use the displayed `/auto-learn reoffer-comparison RUN INDEX STUDY_ID` in the owning session. Applying the shorter body requires the candidate to pass every graded task, add no corrections on any pair and consume fewer total measured tokens. A known regression for those revisions takes precedence over a passing subset. Missing measurements, changed source, changes to the skill description, and shared skills stay available for review.
+1. Load the project skill and run `/auto-learn run` after the task. A learner can propose two different updates to one skill. Pi holds both against the same starting version. It also holds shorter updates and revisions informed by earlier comparisons, even when the new text is longer.
+2. Use `/auto-learn export-comparison RUN INDEX` for each proposal. This saves the two exact skill bodies privately and prints a command. Run it from a Pi source checkout only when you want to spend hosted quota. Each version gets the same tasks and a separate single-submission safety check.
+3. Use `/auto-learn comparison RUN INDEX`. Inspect which cases recovered or failed, how many corrections changed, and the token counts. Repetitions add observations of the same case. The full paired results stay in the private `report.json`.
+4. Run `/auto-learn run` again to use that evidence. For example, one revision might preserve zero values during a migration while another avoids unnecessary edits. A combined revision must earn its own result. If the evidence is weak, keep the current skill.
+5. Use the displayed `/auto-learn reoffer-comparison RUN INDEX STUDY_ID` only when the cases cover the behavior you need. Pi checks the active project, model, reasoning level, loaded skill, version and exact bodies again. It requires all candidate checks to pass, no extra corrections on any pair, and fewer tokens for both work and the full sample. A known regression on those bodies takes precedence over a passing subset. A body comparison cannot authorize a trigger change or a shared skill edit.
 
-The comparison shows distinct work cases separately from matched pairs. Repeating one task adds pairs without widening coverage. Token totals include the safety task, so a lower total can come entirely from that task. Check the individual pairs in `report.json` to see where the savings came from.
-
-The private comparison history retains up to 128 studies per project. Each receipt identifies the model, both body digests, evaluator source, corpus and measured outcome. A score applies to the sampled tasks and selected model. A separate model requires its own evidence. Recent native edit decisions can inform the next learner in the same session, with applied and held decisions distinguished from measured task outcomes.
+The private history holds up to 128 studies per project. The learner sees up to eight relevant studies for loaded revisions, with any matching proposals from its session marked as untrusted. Only studies sharing the same baseline, evaluator, corpus and case counts are grouped together. Older totals without case results remain available for reference.
 
 ## Duplicate detection
 

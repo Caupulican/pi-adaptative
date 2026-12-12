@@ -49,7 +49,12 @@ import { createHttpProxyAgentsForTarget } from "../utils/node-http-proxy.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { createToolNameMap, type ToolNameMap } from "../utils/tool-names.ts";
 import { isNonNullObject, isRecord } from "../utils/value-guards.ts";
-import { isAnthropicHaiku55 } from "./anthropic-model-family.ts";
+import {
+	isAnthropicAdaptiveThinkingModel,
+	isAnthropicClaudeModel,
+	isAnthropicHaiku55,
+	mapAnthropicThinkingEffort,
+} from "./anthropic-model-family.ts";
 import { getRecoverableBedrockSsoError } from "./bedrock-sso.ts";
 import {
 	appendTextOrThinkingDelta,
@@ -58,7 +63,6 @@ import {
 	completeAssistantStream,
 	createAssistantMessage,
 	finishContentBlock,
-	mapStandardThinkingEffort,
 	markProviderTransportPreWire,
 	propagateProviderTransportGuard,
 	resolveCacheRetention,
@@ -384,7 +388,7 @@ export const streamSimpleBedrock: StreamFunction<"bedrock-converse-stream", Simp
 	let bedrockOptions: BedrockOptions;
 	if (!options?.reasoning || options.reasoning === "off") {
 		bedrockOptions = { ...base, reasoning: undefined };
-	} else if (isAnthropicClaudeModel(model) && !supportsAdaptiveThinking(model.id, model.name)) {
+	} else if (isAnthropicClaudeModel(model) && !isAnthropicAdaptiveThinkingModel(model.id, model.name)) {
 		// Undefined means the caller did not request an output cap; let the helper use the model cap.
 		// Do not coerce to 0 here, or the thinking budget would become the entire maxTokens value.
 		const adjusted = adjustMaxTokensForThinking(
@@ -536,21 +540,6 @@ function getModelMatchCandidates(modelId: string, modelName?: string): string[] 
 	});
 }
 
-function supportsAdaptiveThinking(modelId: string, modelName?: string): boolean {
-	const candidates = getModelMatchCandidates(modelId, modelName);
-	return candidates.some(
-		(s) =>
-			s.includes("opus-4-6") ||
-			s.includes("opus-4-7") ||
-			s.includes("opus-4-8") ||
-			s.includes("opus-5") ||
-			s.includes("sonnet-4-6") ||
-			s.includes("sonnet-5") ||
-			s.includes("fable-5") ||
-			isAnthropicHaiku55(s),
-	);
-}
-
 function supportsNativeXhighEffort(model: Model<"bedrock-converse-stream">): boolean {
 	const candidates = getModelMatchCandidates(model.id, model.name);
 	return candidates.some(
@@ -569,24 +558,7 @@ function mapThinkingLevelToEffort(
 	level: SimpleStreamOptions["reasoning"],
 ): "low" | "medium" | "high" | "xhigh" | "max" {
 	if (level === "xhigh" && supportsNativeXhighEffort(model)) return "xhigh";
-	return mapStandardThinkingEffort(model, level) as "low" | "medium" | "high" | "xhigh" | "max";
-}
-
-/**
- * Check if the model is an Anthropic Claude model on Bedrock.
- * Checks both model ID and model name to support application inference profiles
- * whose ARNs don't contain the model name.
- */
-function isAnthropicClaudeModel(model: Model<"bedrock-converse-stream">): boolean {
-	const id = model.id.toLowerCase();
-	const name = model.name?.toLowerCase() ?? "";
-	return (
-		id.includes("anthropic.claude") ||
-		id.includes("anthropic/claude") ||
-		name.includes("anthropic.claude") ||
-		name.includes("anthropic/claude") ||
-		name.includes("claude")
-	);
+	return mapAnthropicThinkingEffort(model, level);
 }
 
 /**
@@ -1236,7 +1208,7 @@ function buildAdditionalModelRequestFields(
 	if (isAnthropicClaudeModel(model)) {
 		// GovCloud Converse rejects Claude’s thinking.display field.
 		const display = isGovCloudBedrockTarget(model, options) ? undefined : (options.thinkingDisplay ?? "summarized");
-		const result: Record<string, DocumentType> = supportsAdaptiveThinking(model.id, model.name)
+		const result: Record<string, DocumentType> = isAnthropicAdaptiveThinkingModel(model.id, model.name)
 			? {
 					thinking: { type: "adaptive", ...(display !== undefined ? { display } : {}) },
 					output_config: { effort: mapThinkingLevelToEffort(model, options.reasoning) },
@@ -1249,7 +1221,7 @@ function buildAdditionalModelRequestFields(
 					},
 				};
 
-		if (!supportsAdaptiveThinking(model.id, model.name) && (options.interleavedThinking ?? true)) {
+		if (!isAnthropicAdaptiveThinkingModel(model.id, model.name) && (options.interleavedThinking ?? true)) {
 			result.anthropic_beta = ["interleaved-thinking-2025-05-14"];
 		}
 

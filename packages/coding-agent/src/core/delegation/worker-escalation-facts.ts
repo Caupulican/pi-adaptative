@@ -1,7 +1,11 @@
 import { formatModelBinding } from "../models/model-identity.ts";
 import { ORCHESTRATION_THINKING_LEVELS, type OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 import { costCeilingUsd } from "../orchestration/risk-budget.ts";
-import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime-state.ts";
+import type {
+	AttemptRuntimeState,
+	TaskRuntimeProjection,
+	TaskRuntimeState,
+} from "../orchestration/task-runtime-state.ts";
 import { currentTaskOf } from "../orchestration/task-successor.ts";
 import type { VerifierVerdict } from "../orchestration/verification-verdict.ts";
 import { DEFAULT_WORKER_OUTCOME_SETTINGS } from "../settings/worker-outcome-settings.ts";
@@ -11,13 +15,13 @@ import type { BlockerCode, Outcome, OutcomeStatus, RequirementCoverage } from ".
 /**
  * What the ladder reads beyond the durable journal, supplied by the session that owns the worker controller. Every
  * member is optional: without it the ladder runs the hands-off defaults, finds no host requirement checks and treats a
- * model's thinking ceiling as unknown (the admission clamps the requested level).
+ * model's available effort as unknown.
  */
 export interface OutcomeLadderContext {
 	/** The owner's live escalation settings (`workerDelegation.outcomes.escalation`). */
 	settings?(): { readonly enabled: boolean; readonly maxRungs: number };
-	/** The highest thinking level the model supports; undefined when the model is unknown. */
-	thinkingCeiling?(modelRef: string): OrchestrationThinkingLevel | undefined;
+	/** The active model's supported labels and advertised provider efforts. */
+	thinkingLevels?(modelRef: string): LadderFacts["thinkingLevels"];
 	/** Requirement ids that carry a host requirement check (an observational command the harness can rerun). */
 	requirementCheckIds?(): ReadonlySet<string>;
 	/**
@@ -117,6 +121,20 @@ function runsPlanWorkStep(snapshot: TaskRuntimeProjection, taskId: string): bool
 /** The most characters of a rejected review's reason codes a remedy quotes. */
 const REVIEW_REASON_CHARS = 240;
 
+/** Successors inherit the oldest rung first. A bounded outcome can omit the original assignment. */
+export function originalWorkerAttempt(
+	snapshot: TaskRuntimeProjection,
+	task: TaskRuntimeState,
+): AttemptRuntimeState | undefined {
+	const originId = task.escalations?.find((entry) => entry.supersedesTaskId !== undefined)?.supersedesTaskId;
+	const origin = originId === undefined ? task : snapshot.tasks[originId];
+	const first = origin?.attemptIds[0];
+	if (!first) return undefined;
+	const attempt = snapshot.attempts[first];
+	if (attempt?.attemptId !== first || attempt.taskId !== origin.task.taskId) return undefined;
+	return attempt.dispatch.taskId === attempt.taskId ? attempt : undefined;
+}
+
 /** The ladder's code facts for one terminal attempt's outcome, read from the durable projection. */
 export function outcomeLadderFacts(args: {
 	readonly snapshot: TaskRuntimeProjection;
@@ -135,18 +153,11 @@ export function outcomeLadderFacts(args: {
 	const { snapshot, attempt, context, review } = args;
 	const task = snapshot.tasks[attempt.taskId];
 	const escalations = task?.escalations ?? [];
-	const originTaskId = escalations.find((entry) => entry.supersedesTaskId !== undefined)?.supersedesTaskId;
-	const firstAttemptId =
-		(originTaskId ? snapshot.tasks[originTaskId]?.attemptIds[0] : undefined) ??
-		args.previous?.attempts[0]?.attemptId ??
-		task?.attemptIds[0] ??
-		attempt.attemptId;
-	const originAttempt = snapshot.attempts[firstAttemptId] ?? attempt;
+	const originAttempt = task && originalWorkerAttempt(snapshot, task);
 	const contract = attempt.dispatch.executionContract?.worker;
-	const originContract = originAttempt.dispatch.executionContract?.worker ?? contract;
 	const modelRef = args.lane.modelRef ?? (contract ? formatModelBinding(contract.modelBinding) : "unknown");
 	const thinking = isThinkingLevel(args.lane.thinkingLevel) ? args.lane.thinkingLevel : undefined;
-	const policy = originContract?.profile.modelPolicy;
+	const policy = originAttempt?.dispatch.executionContract?.worker.profile.modelPolicy;
 	const candidates: LadderCandidate[] =
 		policy?.mode === "ordered-fallback"
 			? policy.candidates.map((candidate) => ({
@@ -158,7 +169,7 @@ export function outcomeLadderFacts(args: {
 	const hostCheckable = args.coverage.uncovered
 		.filter((entry) => checkable.has(entry.id) && !args.checkedIds.has(entry.id))
 		.map((entry) => entry.id);
-	const route = originAttempt.dispatch.modelRouteSource;
+	const route = originAttempt?.dispatch.modelRouteSource;
 	const remoteMachineId = remoteMachineOf(snapshot, attempt.taskId);
 	return {
 		scope: "lane",
@@ -169,7 +180,7 @@ export function outcomeLadderFacts(args: {
 		writeCapable: (contract?.authority.writePaths.length ?? 0) > 0 && contract?.profile.readOnly !== true,
 		modelRef,
 		thinking,
-		thinkingCeiling: context?.thinkingCeiling?.(modelRef),
+		thinkingLevels: context?.thinkingLevels?.(modelRef),
 		modelBound: route === undefined || !MOVABLE_ROUTE_SOURCES.has(route),
 		candidates,
 		triedModelRefs: [

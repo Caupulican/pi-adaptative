@@ -523,17 +523,6 @@ export function mapCappedOpenAIEffort(level: SimpleStreamOptions["reasoning"]) {
 	return level === "ultra" ? "max" : level;
 }
 
-export function mapStandardThinkingEffort(
-	model: Pick<Model<Api>, "thinkingLevelMap">,
-	level: SimpleStreamOptions["reasoning"],
-): string {
-	const mapped = level && level !== "persistent" ? model.thinkingLevelMap?.[level] : undefined;
-	if (typeof mapped === "string") return mapped;
-	if (level === "minimal" || level === "low") return "low";
-	if (level === "medium") return "medium";
-	return "high";
-}
-
 export async function executeWithAuthRecovery<T>(
 	providerId: string,
 	options: StreamOptions | undefined,

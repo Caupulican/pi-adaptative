@@ -344,7 +344,17 @@ async function runRerunThenModelMoveSubleg(world: HarnessWorld): Promise<void> {
 
 		const taskId = taskForInstructions(session, MOVE_TASK);
 		const final = recordedOutcome(session, taskId);
-		const taskState = session.backgroundLanes.getTaskRuntimeSnapshot()?.tasks[taskId];
+		const snapshot = session.backgroundLanes.getTaskRuntimeSnapshot();
+		const taskState = snapshot?.tasks[taskId];
+		// The conversation retains previous turns. Only the new assignment should direct this attempt.
+		const moved = snapshot?.attempts[final.attempts.at(-1)!.attemptId]?.dispatch.instructions;
+		expect(moved?.split("\nOriginal task:\n")).toEqual([
+			expect.stringContaining("this run is on another model"),
+			MOVE_TASK,
+		]);
+		expect(moved).toContain("finish the missing part");
+		expect(moved).not.toContain("this run has more thinking");
+		expect(moved).not.toContain(PARTIAL_NOTE);
 		expect(
 			recorded.map((outcome) => ({
 				exit: outcome.ladder.exit,

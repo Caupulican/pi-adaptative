@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Api, Model } from "@caupulican/pi-ai";
-import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
+import { getThinkingCapabilities, resolveModelThinkingLevel, stepThinkingLevel } from "@caupulican/pi-ai/models";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { sealSystemPrompt } from "../../kernel/sealed-directives.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
@@ -45,7 +45,6 @@ import { SUBAGENT_CORE_SYSTEM_PROMPT } from "../provider-prompt-contracts.ts";
 import { DEFAULT_WORKER_DELEGATION_ACCOUNT, DEFAULT_WORKER_DELEGATION_THINKING } from "../settings/settings-rules.ts";
 import type { WorkerAccountRouting, WorkerThinkingPolicy } from "../settings/settings-schema.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
-import { RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import {
 	capabilitySurvivesReadOnly,
 	envelopeHasToolCapability,
@@ -314,15 +313,16 @@ export function workerForegroundLevel(
 		: resolveModelThinkingLevel(model, undefined);
 }
 
-/**
- * One notch below `level` on the orchestration thinking ladder. `off` stays off (reasoning is
- * disabled, not merely low) and `minimal` is the floor, so stepping down never turns reasoning off
- * on a model the foreground runs with reasoning on.
- */
-export function stepDownThinkingLevel(level: OrchestrationThinkingLevel): OrchestrationThinkingLevel {
-	const index = RANKED_THINKING_LEVELS.indexOf(level);
-	if (index <= RANKED_THINKING_LEVELS.indexOf("minimal")) return level;
-	return RANKED_THINKING_LEVELS[index - 1]!;
+/** Step down on the foreground model before clamping to a routed model. Keep reasoning on when already at its floor. */
+export function workerInheritedThinking(
+	model: Model<Api>,
+	level: OrchestrationThinkingLevel | undefined,
+	policy: WorkerThinkingPolicy = DEFAULT_WORKER_DELEGATION_THINKING,
+): OrchestrationThinkingLevel {
+	const current = workerForegroundLevel(model, level, policy);
+	if (policy === "inherit" || current === "off" || current === "minimal") return current;
+	const next = stepThinkingLevel(current, "down", getThinkingCapabilities(model));
+	return next && next !== "off" ? next : current;
 }
 
 /**
@@ -529,34 +529,19 @@ function selectModelBinding(
 			fallbacks: OrchestrationModelBinding[];
 	  }
 	| undefined {
-	if (modelPin) {
-		// The owner's worker profile fixes the model; a hard task may raise its thinking, never change the model or lower it.
-		const requested = authority?.thinkingLevel;
-		const pinnedModel = modelRegistry.find(modelPin.provider, modelPin.modelId);
-		const raises =
-			requested !== undefined &&
-			modelPin.thinkingLevel !== "persistent" &&
-			RANKED_THINKING_LEVELS.indexOf(requested) > RANKED_THINKING_LEVELS.indexOf(modelPin.thinkingLevel ?? "off");
-		return {
-			binding: {
-				...modelPin,
-				...(raises && pinnedModel ? { thinkingLevel: resolveModelThinkingLevel(pinnedModel, requested) } : {}),
-			},
-			fallbacks: [],
-		};
-	}
+	if (modelPin) return { binding: modelPin, fallbacks: [] };
+	const preferredEffort =
+		authority?.thinkingLevel ??
+		(foregroundModel && workerInheritedThinking(foregroundModel, foregroundThinkingLevel, foregroundThinkingPolicy));
 	// Routing applies only to a fresh worker nothing has bound: no pin, no authority model, no
 	// profile binding. An authored choice is never moved to another account.
 	if (!authority?.model && !base && foregroundModel) {
 		const role = defaultWorkerRole(authority, base);
-		const inherited = workerForegroundLevel(foregroundModel, foregroundThinkingLevel, foregroundThinkingPolicy);
 		const routeInput = {
 			foregroundModel,
 			routing: accountRouting,
 			role,
-			preferredEffort:
-				authority?.thinkingLevel ??
-				(foregroundThinkingPolicy === "inherit" ? inherited : stepDownThinkingLevel(inherited)),
+			preferredEffort,
 			modelRegistry,
 			isModelExhausted,
 			isModelLimited,
@@ -578,14 +563,12 @@ function selectModelBinding(
 			const bind = (model: Model<Api>): OrchestrationModelBinding => ({
 				provider: model.provider,
 				modelId: model.id,
-				thinkingLevel:
-					explicitThinking !== undefined
-						? resolveModelThinkingLevel(model, explicitThinking)
-						: isStickyWorkhorseModel(model.provider, model.id)
-							? resolveModelThinkingLevel(model, "high")
-							: foregroundThinkingPolicy === "inherit"
-								? resolveModelThinkingLevel(model, inherited)
-								: resolveModelThinkingLevel(model, stepDownThinkingLevel(inherited)),
+				thinkingLevel: resolveModelThinkingLevel(
+					model,
+					explicitThinking === undefined && isStickyWorkhorseModel(model.provider, model.id)
+						? "high"
+						: preferredEffort,
+				),
 			});
 			const order = routed.map(bind);
 			// An explicit effort request can select a capable sibling on the same routed account. Pins and explicitly named models bypass this path.
@@ -644,11 +627,6 @@ function selectModelBinding(
 	const selectedModel = modelRegistry.find(provider, modelId);
 	// Only the branch that copies the FOREGROUND level is subject to the thinking policy: an
 	// authority pin and a profile binding are authored choices and stay exactly as written.
-	const inheritedFromForeground = (): OrchestrationThinkingLevel => {
-		const level = workerForegroundLevel(foregroundModel!, foregroundThinkingLevel, foregroundThinkingPolicy);
-		if (foregroundThinkingPolicy === "inherit") return resolveModelThinkingLevel(foregroundModel!, level);
-		return resolveModelThinkingLevel(foregroundModel!, stepDownThinkingLevel(level));
-	};
 	const thinkingLevel =
 		authority?.thinkingLevel ??
 		(sameAsBase
@@ -656,7 +634,7 @@ function selectModelBinding(
 			: isStickyWorkhorseModel(provider, modelId) && selectedModel
 				? resolveModelThinkingLevel(selectedModel, "high")
 				: foregroundModel && provider === foregroundModel.provider && modelId === foregroundModel.id
-					? inheritedFromForeground()
+					? resolveModelThinkingLevel(foregroundModel, preferredEffort)
 					: selectedModel
 						? resolveModelThinkingLevel(selectedModel, undefined)
 						: "off");

@@ -18,6 +18,7 @@ import {
 } from "../src/core/delegation/worker-parent-ceiling.ts";
 import { workerRequestForDispatch } from "../src/core/delegation/worker-start-phases.ts";
 import type { FleetDispatch } from "../src/core/fleet/fleet-types.ts";
+import { createGoalState } from "../src/core/goals/goal-state.ts";
 import type { HostRequirementChecks } from "../src/core/goals/session-requirement-check.ts";
 import {
 	type ExecutionGrant,
@@ -27,6 +28,7 @@ import {
 	type WorkerExecutionAuthorityContract,
 	type WorkerExecutionContract,
 } from "../src/core/orchestration/contracts.ts";
+import { goalObjectiveId } from "../src/core/orchestration/goal-objective-id.ts";
 import type { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import { resolveWorkerDelegationSettings } from "../src/core/settings/worker-delegation-settings.ts";
@@ -615,7 +617,31 @@ describe("worktree lane escalation authority digest and read scope", () => {
 		expect(outsideLeakDigest).not.toBe(digest1);
 	});
 
-	it.each([false, true])("owns a focused rerun through placement with pinned authority (abort=%s)", async (abort) => {
+	const rerunStates = [
+		"current",
+		"abort",
+		"cancelled",
+		"superseded",
+		"new-attempt",
+		"truncated",
+		"successor",
+		"goal-replaced",
+		"other-goal",
+	];
+	it.each(rerunStates)("owns a focused rerun through placement with pinned authority (%s)", async (state) => {
+		const now = "2026-01-01T00:00:00.000Z";
+		let goal = createGoalState({ goalId: "source", userGoal: "Update src files", now });
+		goal.requirements = [
+			{
+				id: "req-2",
+				text: "Goal-specific requirement",
+				status: "open",
+				evidenceIds: [],
+				createdAt: now,
+				updatedAt: now,
+			},
+		];
+		const objectiveId = state === "goal-replaced" ? goalObjectiveId(goal.goalId) : "obj-1";
 		const modelBinding = { provider: "openai", modelId: "gpt-4o", thinkingLevel: "off" } as const;
 		const originContract: WorkerExecutionContract = {
 			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
@@ -647,12 +673,13 @@ describe("worktree lane escalation authority digest and read scope", () => {
 			},
 		};
 		const snapshot = {
+			objectives: { [objectiveId]: { objective: { status: "active" } } },
 			tasks: {
 				"task-1": {
 					task: {
 						schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
 						taskId: "task-1",
-						objectiveId: "obj-1",
+						objectiveId,
 						description: "Focused worktree task",
 						instructions: "Update src files",
 						status: "completed",
@@ -671,7 +698,7 @@ describe("worktree lane escalation authority digest and read scope", () => {
 					status: "completed",
 					dispatch: {
 						schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
-						objectiveId: "obj-1",
+						objectiveId,
 						taskId: "task-1",
 						attemptId: "attempt-1",
 						profileId: "focused-worktree-writer",
@@ -694,6 +721,7 @@ describe("worktree lane escalation authority digest and read scope", () => {
 		const retained: Promise<void>[] = [];
 		const activity: boolean[] = [];
 		const admissions: boolean[] = [];
+		const releases: string[] = [];
 		const sessionId = "focused-rerun";
 		const followUp: WorkerOutcomeFollowUp = new WorkerOutcomeFollowUp({
 			sessionId,
@@ -709,6 +737,7 @@ describe("worktree lane escalation authority digest and read scope", () => {
 				recordEscalationScheduled: () => {},
 			} as unknown as DurableTaskRuntime,
 			fleet: {
+				releasePrepared: (key) => releases.push(key),
 				prepare: async (dispatch) => {
 					capturedDispatch = dispatch;
 					preparing.resolve();
@@ -720,7 +749,7 @@ describe("worktree lane escalation authority digest and read scope", () => {
 					return { kind: "refused", reason: "ceiling", blocker: "capacity_unavailable", detail: "test-stop" };
 				},
 			},
-			goalState: () => undefined,
+			goalState: () => (state === "goal-replaced" || state === "other-goal" ? goal : undefined),
 			cwd: () => checkoutRoot,
 			requirementChecks: {} as HostRequirementChecks,
 			signal: stop.signal,
@@ -731,7 +760,7 @@ describe("worktree lane escalation authority digest and read scope", () => {
 			scope: "lane",
 			nodeId: "task-1",
 			taskId: "task-1",
-			objectiveId: "obj-1",
+			objectiveId,
 			generation: 1,
 			status: "partial",
 			blocker: "requirement_uncovered",
@@ -744,7 +773,7 @@ describe("worktree lane escalation authority digest and read scope", () => {
 			},
 			assurance: "host_check",
 			artifacts: [],
-			changedFiles: [],
+			changedFiles: ["previous-lane-only.ts"],
 			cost: { usd: 0, metered: false, inputTokens: 0, outputTokens: 0 },
 			durationMs: 10,
 			attempts: [
@@ -768,7 +797,38 @@ describe("worktree lane escalation authority digest and read scope", () => {
 			recordedAt: "2026-01-01T00:00:00.000Z",
 		};
 
-		snapshot.tasks["task-1"]!.outcome = outcome;
+		const task = snapshot.tasks["task-1"]!;
+		task.outcome = outcome;
+		if (state === "truncated" || state === "successor") {
+			// The bounded outcome retains only attempt-1. Its instructions already contain the first rung.
+			const latest = snapshot.attempts["attempt-1"]!;
+			const taskId = state === "successor" ? "task-0" : "task-1";
+			const first = { ...latest, taskId, attemptId: "attempt-0", dispatch: { ...latest.dispatch, taskId } };
+			snapshot.attempts = { ...snapshot.attempts, "attempt-0": first };
+			latest.dispatch.instructions = "Stale retry header\nOriginal task:\nUpdate src files";
+			latest.dispatch.requirementIds = ["req-2"];
+			if (state === "truncated") task.attemptIds = ["attempt-0", "attempt-1"];
+			else {
+				snapshot.tasks = {
+					...snapshot.tasks,
+					[taskId]: { task: { ...task.task, taskId }, attemptIds: ["attempt-0"] },
+				};
+				task.escalations = [
+					{
+						outcomeId: "outcome-task-0-1",
+						rung: 1,
+						signature: "sig-0",
+						taskId: "task-1",
+						attemptId: latest.attemptId,
+						placement: "local",
+						modelRef: "openai/gpt-4o",
+						thinking: "off",
+						supersedesTaskId: taskId,
+						scheduledAt: latest.createdAt,
+					},
+				];
+			}
+		}
 		try {
 			publishOutcome(outcome, "another-session");
 			expect(followUp.hasActivity).toBe(false);
@@ -779,11 +839,17 @@ describe("worktree lane escalation authority digest and read scope", () => {
 			await retained[1];
 			expect(activity).toEqual([true]);
 			expect(followUp.hasActivity).toBe(true);
-			if (abort) stop.abort();
+			if (state === "abort") stop.abort();
+			if (state === "cancelled") task.task.status = "cancelled";
+			if (state === "goal-replaced") goal = { ...goal, goalId: "replacement" };
+			if (state === "superseded") task.outcome = { ...outcome, outcomeId: "outcome-task-1-2", generation: 2 };
+			if (state === "new-attempt") task.attemptIds = [...task.attemptIds, "attempt-2"];
 			expect(followUp.hasActivity).toBe(true);
 			release.resolve();
 			await Promise.all(retained);
-			expect(admissions).toEqual(abort ? [] : [true]);
+			expect(admissions).toEqual(["current", "truncated", "successor", "other-goal"].includes(state) ? [true] : []);
+			// Even the current case refuses at admit, so no case takes ownership of the reservation.
+			expect(releases).toEqual([`escalation:${outcome.outcomeId}:r1`]);
 			expect(activity).toEqual([true, false]);
 		} finally {
 			stop.abort();
@@ -793,6 +859,16 @@ describe("worktree lane escalation authority digest and read scope", () => {
 
 		expect(capturedDispatch.escalation.pinned.freshLaneWorkspace).toBe("src");
 		expect(capturedDispatch.escalation.pinned.readScope).toEqual([".", ".."]);
+		expect(capturedDispatch.requirementIds).toEqual(["req-1", "req-2"]);
+		expect(capturedDispatch.instructions.includes("Goal-specific requirement")).toBe(state === "goal-replaced");
+		expect(capturedDispatch.instructions).toContain("Identify why the previous evidence failed");
+		expect(capturedDispatch.instructions.split("\nOriginal task:\n")).toEqual([
+			expect.any(String),
+			"Update src files",
+		]);
+		expect(capturedDispatch.instructions).not.toContain("Stale retry header");
+		expect(capturedDispatch.instructions).not.toContain("previous-lane-only.ts");
+		expect(capturedDispatch.instructions).not.toContain("Already met");
 
 		const request = workerRequestForDispatch(capturedDispatch, "off", checkoutRoot);
 		const relocated = isolation.relocateRequest(

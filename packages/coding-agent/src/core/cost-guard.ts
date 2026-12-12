@@ -7,8 +7,6 @@
  * reactive cleanup. Pure functions: no I/O, fully testable.
  */
 
-import { RANKED_THINKING_LEVELS } from "./thinking-level.ts";
-
 /** Per-million-token USD prices, as carried on `Model.cost`. */
 export interface ModelTokenCost {
 	input: number;
@@ -136,44 +134,4 @@ export function evaluateCostGuard(
 		thresholdUsd: settings.maxTurnUsd,
 		action: settings.action,
 	};
-}
-
-/**
- * Reasoning levels in descending cost order, used to pick the next-cheaper level on a downgrade.
- * Exported as the one ladder every request-local reasoning policy ranks against (see
- * `host-turn-reasoning.ts`); a second copy would be free to disagree about what "one level below" means.
- */
-export const REASONING_LADDER = RANKED_THINKING_LEVELS.toReversed();
-export type ReasoningLevel = (typeof REASONING_LADDER)[number];
-export type ReasoningEffortMap = Readonly<Partial<Record<ReasoningLevel, string | null>>>;
-
-function effectiveReasoningEffort(level: ReasoningLevel, effortMap: ReasoningEffortMap | undefined): string | null {
-	const mapped = effortMap?.[level];
-	return mapped === undefined ? level : mapped;
-}
-
-/**
- * One supported step down the reasoning ladder (cost reduction) from `current`. When
- * `supportedLevels` is provided, unsupported intermediate levels are skipped instead of relying on a
- * provider clamp that may move back upward. Returns `current` unchanged when already at the model's
- * floor or unrecognized — the guard never raises effort, only lowers it.
- */
-export function downgradeReasoning(
-	current: string,
-	supportedLevels?: readonly ReasoningLevel[],
-	effortMap?: ReasoningEffortMap,
-): ReasoningLevel | string {
-	const i = REASONING_LADDER.indexOf(current as ReasoningLevel);
-	if (i < 0) return current;
-	if (!supportedLevels) {
-		return REASONING_LADDER[Math.min(i + 1, REASONING_LADDER.length - 1)];
-	}
-	const supported = new Set<ReasoningLevel>(supportedLevels);
-	const currentEffort = effectiveReasoningEffort(current as ReasoningLevel, effortMap);
-	for (let nextIndex = i + 1; nextIndex < REASONING_LADDER.length; nextIndex++) {
-		const candidate = REASONING_LADDER[nextIndex];
-		if (supported.has(candidate) && effectiveReasoningEffort(candidate, effortMap) !== currentEffort)
-			return candidate;
-	}
-	return current;
 }

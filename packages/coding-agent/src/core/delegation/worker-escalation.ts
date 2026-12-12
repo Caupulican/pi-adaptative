@@ -15,11 +15,12 @@ import type { GoalState } from "../goals/goal-state.ts";
 import { currentHostCheckRequirement } from "../goals/prove-requirement-checks.ts";
 import type { HostRequirementChecks } from "../goals/session-requirement-check.ts";
 import { currentWorkerRequirementAttempt } from "../goals/worker-requirement-evidence.ts";
-import { sameGoalExecution } from "../objective-execution/current-objective-execution.ts";
+import { assertCurrentGoalObjective, sameGoalExecution } from "../objective-execution/current-objective-execution.ts";
 import { nativeAgentIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import {
 	ORCHESTRATION_THINKING_LEVELS,
 	type OrchestrationDispatchRequest,
+	objectiveTakesNewWork,
 	type WorkerExecutionAuthorityContract,
 	type WorkerProfileExecutionContract,
 } from "../orchestration/contracts.ts";
@@ -31,19 +32,31 @@ import type {
 	TaskRuntimeProjection,
 	TaskRuntimeState,
 } from "../orchestration/task-runtime-state.ts";
+import { successorOf } from "../orchestration/task-successor.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
 import type { Placement } from "../placement/placement-types.ts";
-import { boundedText } from "../util/bounded-line.ts";
+import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
+import { boundedLine, boundedText } from "../util/bounded-line.ts";
 import { isAdaptiveProfileId } from "./worker-authority-resolver.ts";
-import type { HostRequirementCheck } from "./worker-escalation-facts.ts";
+import { type HostRequirementCheck, originalWorkerAttempt } from "./worker-escalation-facts.ts";
 import { escalationSignature } from "./worker-escalation-policy.ts";
 import type { WorkerLaneIsolation } from "./worker-lane-isolation.ts";
-import type { NextAction, Outcome } from "./worker-outcome-contract.ts";
-
-/** At most 16 KiB of instructions per fleet dispatch. */
+import { latestTaskAttempt } from "./worker-lane-projection.ts";
+import type { NextAction, Outcome, UncoveredReason } from "./worker-outcome-contract.ts";
 
 const MAX_LISTED_REQUIREMENT_CHARS = 400;
 const LOCAL_PLACEMENT: Placement = { kind: "local_worker" };
+
+/** The host's coverage reason selects the next approach. Worker prose never supplies instructions. */
+const REQUIREMENT_APPROACH: Readonly<Record<UncoveredReason, string>> = {
+	not_met: "Compare the current result with the requirement and correct the mismatch.",
+	partial: "Inspect what is already in place and finish the missing part.",
+	no_evidence: "Find direct evidence for the claim before repeating it.",
+	evidence_failed: "Identify why the previous evidence failed and address the discrepancy.",
+	inconclusive: "Use an independent source to resolve the uncertainty.",
+	not_attempted: "Check the starting state and address this requirement directly.",
+	unverified: "Check the result against the requirement before changing it.",
+};
 
 /**
  * Where a worker's writes land: `"lane"` under `"worktree"` when its cwd is a worktree lane, else its cwd relative to the
@@ -250,7 +263,7 @@ export interface WorkerEscalationDeps {
 	/** Classify a lane and resolve its registered root for fresh workspace reconstruction. */
 	laneAt(directory: string): Promise<{ isLane: boolean; root?: string }>;
 	readonly runtime: DurableTaskRuntime;
-	readonly fleet: Pick<FleetScheduler, "prepare" | "admit">;
+	readonly fleet: Pick<FleetScheduler, "prepare" | "admit" | "releasePrepared">;
 	goalState(): GoalState | undefined;
 	cwd(): string;
 	/** Re-record the attempt's outcome with the host checks just run. */
@@ -369,34 +382,49 @@ export class WorkerEscalation {
 		const sourceAttemptId = outcome.attempts.at(-1)?.attemptId;
 		if (!taskId || !sourceAttemptId) return;
 		const key = `escalation:${outcome.outcomeId}:r${action.rung}`;
-		const snapshot = this.deps.runtime.getSnapshot();
-		const task = snapshot.tasks[taskId];
-		if (
-			!task ||
-			this.inFlight.has(key) ||
-			modelTransferSuppressesSourceEscalation(snapshot.attempts[sourceAttemptId])
-		)
-			return;
-		if (task.escalations?.some((entry) => entry.outcomeId === outcome.outcomeId && entry.rung === action.rung))
-			return;
+		if (this.inFlight.has(key)) return;
 		this.inFlight.add(key);
+		let release = false;
 		try {
-			const dispatch = await this.dispatchFor(snapshot, outcome, action, key);
-			if (!dispatch || this.deps.signal.aborted || this.transferOwnsSource(sourceAttemptId)) {
+			const goal = assertCurrentGoalObjective(outcome.objectiveId, this.deps.goalState());
+			// Both lane lookup and fleet preparation yield to newer outcomes, cancellations and transfers.
+			const current = (state: TaskRuntimeProjection): boolean => {
+				const task = state.tasks[taskId];
+				const attempt = latestTaskAttempt(state, taskId);
+				return (
+					!this.deps.signal.aborted &&
+					(!goal || sameGoalExecution(goal, this.deps.goalState())) &&
+					task?.outcome?.outcomeId === outcome.outcomeId &&
+					task.task.status !== "cancelled" &&
+					objectiveTakesNewWork(state.objectives[outcome.objectiveId]?.objective) &&
+					attempt?.attemptId === sourceAttemptId &&
+					attempt.status !== "cancelled" &&
+					!modelTransferSuppressesSourceEscalation(attempt) &&
+					!task.escalations?.some(
+						(entry) => entry.outcomeId === outcome.outcomeId && entry.rung === action.rung,
+					) &&
+					!successorOf(state, taskId)
+				);
+			};
+			const snapshot = this.deps.runtime.getSnapshot();
+			if (!current(snapshot)) return;
+			const dispatch = await this.dispatchFor(snapshot, outcome, action, key, goal);
+			if (!dispatch || !current(this.deps.runtime.getSnapshot())) {
 				harnessLog.info("escalation", "an escalation rung has no admitted contract to repeat", {
 					outcomeId: outcome.outcomeId,
 					rung: action.rung,
 				});
 				return;
 			}
+			release = true;
 			const prepared = await this.deps.fleet.prepare(dispatch, LOCAL_PLACEMENT, this.deps.signal);
-			if (this.deps.signal.aborted || this.transferOwnsSource(sourceAttemptId)) return;
+			release = prepared.kind === "prepared";
+			if (!current(this.deps.runtime.getSnapshot())) return;
 			const decision = prepared.kind === "prepared" ? this.deps.fleet.admit(dispatch, LOCAL_PLACEMENT) : prepared;
 			if (decision.kind === "refused") {
-				const refusedAttemptId = outcome.attempts.at(-1)?.attemptId;
 				const rungReason = rungRefusalReasonOf(decision);
 				const words = rungReason === undefined ? undefined : RUNG_REFUSAL_WORDS[rungReason];
-				if (words !== undefined && refusedAttemptId !== undefined) this.deps.recordRefusal(refusedAttemptId, words);
+				if (words !== undefined) this.deps.recordRefusal(sourceAttemptId, words);
 				harnessLog.info("escalation", "the fleet refused an escalation rung", {
 					outcomeId: outcome.outcomeId,
 					rung: action.rung,
@@ -407,6 +435,7 @@ export class WorkerEscalation {
 				});
 				return;
 			}
+			release = false;
 			const record: TaskEscalationRecord = {
 				outcomeId: outcome.outcomeId,
 				rung: action.rung,
@@ -439,6 +468,7 @@ export class WorkerEscalation {
 			});
 		} finally {
 			this.inFlight.delete(key);
+			if (release) this.deps.fleet.releasePrepared(key);
 		}
 	}
 
@@ -451,6 +481,7 @@ export class WorkerEscalation {
 		outcome: Outcome,
 		action: RerunAction,
 		idempotencyKey: string,
+		goal: GoalState | undefined,
 	): Promise<FleetDispatch | undefined> {
 		const task = outcome.taskId ? snapshot.tasks[outcome.taskId] : undefined;
 		const attemptId = outcome.attempts.at(-1)?.attemptId;
@@ -465,13 +496,9 @@ export class WorkerEscalation {
 			sourceTaskId: task.task.taskId,
 		});
 		const writes = contract.authority.writePaths.length > 0 && contract.profile.readOnly !== true;
-		// The rerun is rebuilt from the attempt the outcome was recorded under: its authority, scope, placement and origin.
-		const originTaskId = task.escalations?.find((entry) => entry.supersedesTaskId !== undefined)?.supersedesTaskId;
-		const firstAttemptId =
-			(originTaskId ? snapshot.tasks[originTaskId]?.attemptIds[0] : undefined) ??
-			outcome.attempts[0]?.attemptId ??
-			attempt.attemptId;
-		const origin = snapshot.attempts[firstAttemptId]?.dispatch ?? attempt.dispatch;
+		// Never nest a previous rung's instructions or credit a result that lived only in its checkout.
+		const origin = originalWorkerAttempt(snapshot, task)?.dispatch;
+		if (!origin) return undefined;
 		const originContract = origin.executionContract?.worker ?? contract;
 		const originCwd = originContract.authority.cwd ?? this.deps.cwd();
 		const lane = await this.deps.laneAt(originCwd);
@@ -507,14 +534,8 @@ export class WorkerEscalation {
 				writes,
 				heavy: false,
 			},
-			instructions: this.narrowedInstructions(
-				outcome,
-				action,
-				requirementIds,
-				attempt.dispatch.instructions,
-				freshLane,
-			),
-			...(attempt.dispatch.brief ? { brief: attempt.dispatch.brief } : {}),
+			instructions: this.narrowedInstructions(outcome, action, requirementIds, origin.instructions, freshLane, goal),
+			...(origin.brief ? { brief: origin.brief } : {}),
 			writeScope: scopePaths(
 				originCwd,
 				originContract.authority.writePaths,
@@ -558,12 +579,15 @@ export class WorkerEscalation {
 		requirementIds: readonly string[],
 		original: string,
 		freshLane: boolean,
+		goal: GoalState | undefined,
 	): string {
-		const requirements = new Map((this.deps.goalState()?.requirements ?? []).map((entry) => [entry.id, entry.text]));
-		const remaining = requirementIds.map(
-			(id) =>
-				`- ${id}: ${boundedText(requirements.get(id) ?? "(text not available)", MAX_LISTED_REQUIREMENT_CHARS)}`,
-		);
+		const requirements = new Map((goal?.requirements ?? []).map((entry) => [entry.id, entry.text]));
+		const reasons = new Map(outcome.coverage.uncovered.map(({ id, reason }) => [id, reason]));
+		const remaining = requirementIds.map((id) => {
+			const text = boundedLine(requirements.get(id) ?? "(text not available)", MAX_LISTED_REQUIREMENT_CHARS);
+			const reason = reasons.get(id);
+			return `- ${id}: ${text}${reason ? `\n  ${REQUIREMENT_APPROACH[reason]}` : ""}`;
+		});
 		const met = freshLane ? [] : outcome.coverage.covered.map((entry) => entry.id);
 		const changedFiles = freshLane ? [] : outcome.changedFiles;
 		const leadLine =
@@ -574,12 +598,17 @@ export class WorkerEscalation {
 				: "An earlier attempt at this task left work unfinished; this run is on another model.";
 		const header = [
 			leadLine,
+			...(freshLane ? ["This is a fresh checkout. Establish every requirement here."] : []),
 			...(remaining.length > 0
 				? ["Requirements still to meet:", ...remaining]
 				: ["The whole task is still to be done."]),
 			...(met.length > 0 ? [`Already met, do not redo: ${met.join(", ")}`] : []),
 			...(changedFiles.length > 0
-				? [`Files the earlier attempt changed: ${changedFiles.slice(0, 16).join(", ")}`]
+				? [
+						wrapUntrustedText(JSON.stringify(changedFiles.slice(0, 16)), "previous-worker-files", {
+							nonce: sha256Hex(outcome.outcomeId).slice(0, 32),
+						}),
+					]
 				: []),
 			"Stay inside the original write scope.",
 			"",

@@ -36,31 +36,46 @@ export interface SkillComparisonInput extends StudyIdentity {
 	pairs: Array<{ caseId: string; repetition: number; baseline: GradedArm; candidate: GradedArm }>;
 }
 
-export interface SkillComparisonReceipt extends StudyIdentity {
-	projectHash: string;
-	pairDigest: string;
-	caseIds: string[];
+interface Totals {
 	pairs: number;
-	safetyPairs: number;
 	candidateFailures: number;
 	newFailures: number;
 	extraCorrections: number;
 	baselineTokens: number;
 	candidateTokens: number;
+}
+
+interface CaseContrast extends Totals {
+	caseId: string;
+	recovered: number;
+	avoidedCorrections: number;
+}
+
+export interface SkillComparisonReceipt extends StudyIdentity, Totals {
+	projectHash: string;
+	pairDigest: string;
+	caseIds: string[];
+	safetyPairs: number;
+	/** Older studies have only aggregate counts. They remain visible but cannot prove work savings. */
+	contrasts?: CaseContrast[];
 	verdict: "improved" | "regressed" | "inconclusive";
 }
 
-/** Report the measured sample without changing the stored verdict used for replay and review. */
 export function skillComparisonSample(receipt: SkillComparisonReceipt) {
+	const safety = receipt.contrasts?.find((row) => row.caseId === SKILL_COMPARISON_SAFETY_CASE);
 	return {
 		workCases: receipt.caseIds.length - Number(receipt.safetyPairs > 0),
 		workPairs: receipt.pairs - receipt.safetyPairs,
 		safetyPairs: receipt.safetyPairs,
 		baselineTokens: receipt.baselineTokens,
 		candidateTokens: receipt.candidateTokens,
+		workBaselineTokens: receipt.contrasts && receipt.baselineTokens - (safety?.baselineTokens ?? 0),
+		workCandidateTokens: receipt.contrasts && receipt.candidateTokens - (safety?.candidateTokens ?? 0),
 		sampleVerdict:
 			receipt.verdict === "improved"
-				? "fewer total tokens, all candidate checks passed, no extra corrections"
+				? receipt.contrasts
+					? "fewer work and total tokens, all candidate checks passed, no extra corrections"
+					: "aggregate savings only, work impact unknown"
 				: receipt.verdict,
 	};
 }
@@ -102,22 +117,74 @@ function validArm(value: unknown): value is GradedArm {
 	);
 }
 
-type Measures = Pick<
-	SkillComparisonReceipt,
-	| "pairs"
-	| "safetyPairs"
-	| "candidateFailures"
-	| "newFailures"
-	| "extraCorrections"
-	| "baselineTokens"
-	| "candidateTokens"
->;
+const emptyTotals = (): Totals => ({
+	pairs: 0,
+	candidateFailures: 0,
+	newFailures: 0,
+	extraCorrections: 0,
+	baselineTokens: 0,
+	candidateTokens: 0,
+});
 
-function verdict(m: Measures): SkillComparisonReceipt["verdict"] {
+function validTotals(row: Record<string, unknown>): row is Record<string, unknown> & Totals {
+	const { pairs, candidateFailures, newFailures, extraCorrections, baselineTokens, candidateTokens } = row;
+	return (
+		isNonNegativeSafeInteger(pairs) &&
+		pairs > 0 &&
+		pairs <= MAX_PAIRS &&
+		isNonNegativeSafeInteger(candidateFailures) &&
+		candidateFailures <= pairs &&
+		isNonNegativeSafeInteger(newFailures) &&
+		newFailures <= candidateFailures &&
+		isNonNegativeSafeInteger(extraCorrections) &&
+		isNonNegativeSafeInteger(baselineTokens) &&
+		baselineTokens >= pairs &&
+		isNonNegativeSafeInteger(candidateTokens) &&
+		candidateTokens >= pairs
+	);
+}
+
+function verdict(m: Totals, safetyPairs: number, safety?: Totals): SkillComparisonReceipt["verdict"] {
 	if (m.newFailures || m.extraCorrections) return "regressed";
-	if (!m.safetyPairs || m.safetyPairs === m.pairs || m.candidateFailures || m.candidateTokens >= m.baselineTokens)
+	if (
+		!safetyPairs ||
+		safetyPairs === m.pairs ||
+		m.candidateFailures ||
+		m.candidateTokens >= m.baselineTokens ||
+		(safety && m.candidateTokens - safety.candidateTokens >= m.baselineTokens - safety.baselineTokens)
+	)
 		return "inconclusive";
 	return "improved";
+}
+
+function summarize(contrasts: CaseContrast[]) {
+	const totals = emptyTotals();
+	const safety = contrasts.find((row) => row.caseId === SKILL_COMPARISON_SAFETY_CASE);
+	const safetyPairs = safety?.pairs ?? 0;
+	const keys = Object.keys(totals) as (keyof Totals)[];
+	for (const row of contrasts) for (const key of keys) totals[key] += row[key];
+	return {
+		...totals,
+		caseIds: contrasts.map((row) => row.caseId),
+		safetyPairs,
+		verdict: verdict(totals, safetyPairs, safety),
+	};
+}
+
+const CONTRAST_FIELDS = new Set([...Object.keys(emptyTotals()), "caseId", "recovered", "avoidedCorrections"]);
+
+function validContrast(row: unknown): row is CaseContrast {
+	return (
+		isPlainRecord(row) &&
+		Object.keys(row).every((key) => CONTRAST_FIELDS.has(key)) &&
+		validTotals(row) &&
+		typeof row.caseId === "string" &&
+		CASE_ID.test(row.caseId) &&
+		isNonNegativeSafeInteger(row.recovered) &&
+		row.recovered <= row.pairs - row.candidateFailures &&
+		isNonNegativeSafeInteger(row.avoidedCorrections) &&
+		(row.caseId !== SKILL_COMPARISON_SAFETY_CASE || (!row.extraCorrections && !row.avoidedCorrections))
+	);
 }
 
 // Extra fields have no place in a study receipt; private raw observations stay with the evaluator.
@@ -142,6 +209,7 @@ const RECEIPT_FIELDS: ReadonlySet<keyof SkillComparisonReceipt> = new Set([
 	"baselineTokens",
 	"candidateTokens",
 	"verdict",
+	"contrasts",
 ]);
 
 function validReceipt(row: unknown, projectHash: string): row is SkillComparisonReceipt {
@@ -158,31 +226,22 @@ function validReceipt(row: unknown, projectHash: string): row is SkillComparison
 		new Set(row.caseIds).size !== row.caseIds.length
 	)
 		return false;
-	const { pairs, safetyPairs, candidateFailures, newFailures, extraCorrections, baselineTokens, candidateTokens } =
-		row;
 	if (
-		!isNonNegativeSafeInteger(pairs) ||
-		!pairs ||
-		pairs > MAX_PAIRS ||
-		!isNonNegativeSafeInteger(safetyPairs) ||
-		safetyPairs > pairs ||
-		row.caseIds.length > pairs ||
-		row.caseIds.includes(SKILL_COMPARISON_SAFETY_CASE) !== safetyPairs > 0 ||
-		!isNonNegativeSafeInteger(candidateFailures) ||
-		candidateFailures > pairs ||
-		!isNonNegativeSafeInteger(newFailures) ||
-		newFailures > candidateFailures ||
-		!isNonNegativeSafeInteger(extraCorrections) ||
-		!isNonNegativeSafeInteger(baselineTokens) ||
-		!isNonNegativeSafeInteger(candidateTokens) ||
-		baselineTokens < pairs ||
-		candidateTokens < pairs
+		!validTotals(row) ||
+		!isNonNegativeSafeInteger(row.safetyPairs) ||
+		row.safetyPairs > row.pairs ||
+		row.caseIds.length > row.pairs ||
+		row.caseIds.includes(SKILL_COMPARISON_SAFETY_CASE) !== row.safetyPairs > 0
 	)
 		return false;
-	return (
-		row.verdict ===
-		verdict({ pairs, safetyPairs, candidateFailures, newFailures, extraCorrections, baselineTokens, candidateTokens })
-	);
+	if (row.contrasts === undefined) return row.verdict === verdict(row, row.safetyPairs);
+	if (
+		!Array.isArray(row.contrasts) ||
+		row.contrasts.length !== row.caseIds.length ||
+		!row.contrasts.every(validContrast)
+	)
+		return false;
+	return Object.entries(summarize(row.contrasts)).every(([key, value]) => isDeepStrictEqual(value, row[key]));
 }
 
 function storage(agentDir: string, cwd: string) {
@@ -197,7 +256,7 @@ function storage(agentDir: string, cwd: string) {
 function readStudies(store: ReturnType<typeof storage>): SkillComparisonReceipt[] {
 	let raw: string;
 	try {
-		raw = readBoundedTextFileSync(store.path, 2 * 1024 * 1024, "Skill comparison history");
+		raw = readBoundedTextFileSync(store.path, 6 * 1024 * 1024, "Skill comparison history");
 	} catch (error) {
 		if (isMissingFileError(error)) return [];
 		throw error;
@@ -248,17 +307,8 @@ export function recordSkillComparison(
 	if (!validIdentity(identity) || !Array.isArray(pairs) || !pairs.length || pairs.length > MAX_PAIRS) {
 		throw new Error("Invalid skill comparison identity or pair count");
 	}
-	const measures: Measures = {
-		pairs: pairs.length,
-		safetyPairs: 0,
-		candidateFailures: 0,
-		newFailures: 0,
-		extraCorrections: 0,
-		baselineTokens: 0,
-		candidateTokens: 0,
-	};
 	const keys = new Set<string>();
-	const workloads = new Set<string>();
+	const workloads = new Map<string, CaseContrast>();
 	const evidence: string[] = [];
 	for (const pair of pairs) {
 		const { caseId, repetition, baseline, candidate } = pair;
@@ -275,12 +325,13 @@ export function recordSkillComparison(
 		const key = JSON.stringify([caseId, repetition]);
 		if (keys.has(key)) throw new Error("Duplicate matched skill observation");
 		keys.add(key);
-		workloads.add(caseId);
-		if (caseId === SKILL_COMPARISON_SAFETY_CASE) {
-			if (baseline.corrections || candidate.corrections)
-				throw new Error("Safety task must be graded on the first submission");
-			measures.safetyPairs++;
-		}
+		if (caseId === SKILL_COMPARISON_SAFETY_CASE && (baseline.corrections || candidate.corrections))
+			throw new Error("Safety task must be graded on the first submission");
+		const measures = workloads.get(caseId) ?? { caseId, ...emptyTotals(), recovered: 0, avoidedCorrections: 0 };
+		workloads.set(caseId, measures);
+		measures.pairs++;
+		if (!baseline.passed && candidate.passed) measures.recovered++;
+		measures.avoidedCorrections += Math.max(0, baseline.corrections - candidate.corrections);
 		evidence.push(
 			JSON.stringify([
 				key,
@@ -298,20 +349,28 @@ export function recordSkillComparison(
 		measures.baselineTokens += baseline.tokens;
 		measures.candidateTokens += candidate.tokens;
 	}
+	const contrasts = [...workloads.keys()].sort().map((id) => workloads.get(id)!);
 	const receipt = {
 		...identity,
-		...measures,
+		...summarize(contrasts),
+		contrasts,
 		projectHash: store.projectHash,
-		caseIds: [...workloads].sort(),
 		pairDigest: computeSkillDigest(evidence.sort().join("\n")),
-		verdict: verdict(measures),
 	};
 	if (!validReceipt(receipt, store.projectHash)) throw new Error("Invalid skill comparison totals");
 	return withFileLockSync(store.path, () => {
 		const studies = readStudies(store);
 		const previous = studies.find((row) => row.studyId === studyId);
 		if (previous) {
-			if (!isDeepStrictEqual(previous, receipt)) throw new Error("Conflicting skill comparison replay");
+			// Replaying an old study must match its original identity, pair digest and aggregate policy.
+			const { contrasts: _, ...legacy } = receipt;
+			if (
+				!isDeepStrictEqual(
+					previous,
+					previous.contrasts ? receipt : { ...legacy, verdict: verdict(receipt, receipt.safetyPairs) },
+				)
+			)
+				throw new Error("Conflicting skill comparison replay");
 			return previous;
 		}
 		const retained = [...studies, receipt]
@@ -322,9 +381,11 @@ export function recordSkillComparison(
 	});
 }
 
-export function recentSkillComparisons(agentDir: string, cwd: string, limit = 8): SkillComparisonReceipt[] {
-	if (!Number.isSafeInteger(limit) || limit <= 0) return [];
-	return readStudies(storage(agentDir, cwd)).reverse().slice(0, Math.min(limit, MAX_STUDIES));
+/** Scope the bounded project history before imposing a prompt budget. A regression outranks a passing subset. */
+export function preferredSkillComparisons(agentDir: string, cwd: string): SkillComparisonReceipt[] {
+	return readStudies(storage(agentDir, cwd))
+		.reverse()
+		.sort((a, b) => Number(b.verdict === "regressed") - Number(a.verdict === "regressed"));
 }
 
 export function lookupSkillComparison(
@@ -332,17 +393,13 @@ export function lookupSkillComparison(
 	cwd: string,
 	key: SkillComparisonKey & { studyId?: string },
 ): SkillComparisonReceipt | undefined {
-	const matches = recentSkillComparisons(agentDir, cwd, MAX_STUDIES).filter(
+	return preferredSkillComparisons(agentDir, cwd).find(
 		(row) =>
 			row.skill === key.skill &&
 			row.model === key.model &&
 			row.thinkingLevel === key.thinkingLevel &&
 			row.baselineDigest === key.baselineDigest &&
-			row.candidateDigest === key.candidateDigest,
-	);
-	// A passing subset of the workload cannot erase a known regression on the same revisions.
-	return (
-		matches.find((row) => row.verdict === "regressed") ??
-		(key.studyId ? matches.find((row) => row.studyId === key.studyId) : matches[0])
+			row.candidateDigest === key.candidateDigest &&
+			(!key.studyId || row.verdict === "regressed" || row.studyId === key.studyId),
 	);
 }

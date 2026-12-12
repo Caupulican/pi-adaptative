@@ -1,5 +1,4 @@
-import type { Model, SimpleStreamOptions } from "../types.ts";
-import { mapStandardThinkingEffort } from "./provider-runtime.ts";
+import type { Api, Model, SimpleStreamOptions } from "../types.ts";
 
 export type AnthropicEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type AnthropicThinkingDisplay = "summarized" | "omitted";
@@ -29,13 +28,37 @@ export function usesAdaptiveAnthropicThinking(model: Model<"anthropic-messages">
 	return model.compat?.forceAdaptiveThinking === true || requiresAnthropicThinking(model);
 }
 
+/** Application inference profile IDs can be opaque. Check the display name as well. */
+export function isAnthropicClaudeModel(model: Pick<Model<Api>, "id" | "name">): boolean {
+	const id = model.id.toLowerCase();
+	const name = model.name?.toLowerCase() ?? "";
+	return (
+		id.includes("anthropic.claude") ||
+		id.includes("anthropic/claude") ||
+		name.includes("anthropic.claude") ||
+		name.includes("anthropic/claude") ||
+		name.includes("claude")
+	);
+}
+
+/** Used by the catalog and by Bedrock profiles whose display name carries the family. */
+export function isAnthropicAdaptiveThinkingModel(id: string, name?: string): boolean {
+	const matches = (value: string) =>
+		/opus-4-[678]|opus-5|sonnet-4-6|sonnet-5|fable-5/.test(normalizeAnthropicModelName(value)) ||
+		isAnthropicHaiku55(value);
+	return matches(id) || (!!name && matches(name));
+}
+
 /**
  * Map ThinkingLevel to Anthropic effort levels for adaptive thinking.
  * The catalog defines which effort levels each model supports.
  */
 export function mapAnthropicThinkingEffort(
-	model: Model<"anthropic-messages">,
+	model: Pick<Model<Api>, "thinkingLevelMap">,
 	level: SimpleStreamOptions["reasoning"],
 ): AnthropicEffort {
-	return mapStandardThinkingEffort(model, level) as AnthropicEffort;
+	const mapped = level && level !== "persistent" ? model.thinkingLevelMap?.[level] : undefined;
+	if (typeof mapped === "string") return mapped as AnthropicEffort;
+	if (level === "minimal" || level === "low") return "low";
+	return level === "medium" ? "medium" : "high";
 }

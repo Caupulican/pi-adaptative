@@ -7,11 +7,10 @@
  */
 
 import type { Api, Context, Model, SimpleStreamOptions } from "@caupulican/pi-ai";
-import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
+import { getThinkingCapabilities, stepThinkingLevel } from "@caupulican/pi-ai/models";
 import {
 	type CostGuardDecision,
 	type CostGuardSettings,
-	downgradeReasoning,
 	estimateTurnCostUsd,
 	evaluateCostGuard,
 } from "./cost-guard.ts";
@@ -104,9 +103,7 @@ export class CostGuardController {
 			const decision = evaluateCostGuard(estUsd, guard, cumulativeBackgroundUsd);
 			this.lastDecision = decision;
 			if (!decision.over || guard.action !== "downgrade" || reasoning === undefined) return reasoning;
-			return downgradeReasoning(reasoning, getSupportedThinkingLevels(model), model.thinkingLevelMap) as NonNullable<
-				SimpleStreamOptions["reasoning"]
-			>;
+			return stepThinkingLevel(reasoning, "down", getThinkingCapabilities(model)) ?? reasoning;
 		} catch {
 			// Cost policy is advisory/request-local and must never disrupt the foreground provider call.
 			return reasoning;

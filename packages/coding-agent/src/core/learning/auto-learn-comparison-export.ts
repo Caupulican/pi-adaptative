@@ -78,7 +78,9 @@ export interface AutoLearnComparisonContext {
 	handoffs: AutoLearnHandoffStore;
 	tenantsDirectory: string;
 	cwdHash: string;
-	session: AgentSession;
+	session: Pick<AgentSession, "sessionId" | "applyAutoLearnProposals"> & {
+		skillVault: Pick<AgentSession["skillVault"], "inspect">;
+	};
 	cwd: string;
 	sourceCheckout?: string;
 	isActive(): boolean;
@@ -177,16 +179,26 @@ function describeComparison(
 	if (!receipt)
 		return `No recorded comparison for ${entry.subject} on ${evidence.model} at ${evidence.thinkingLevel}.`;
 	const sample = skillComparisonSample(receipt);
+	const breakdown = receipt.contrasts
+		?.map(
+			(row) =>
+				`${row.caseId} · ${row.pairs} pairs · ${row.recovered} recovered, ${row.candidateFailures} failed (${row.newFailures} new) · corrections +${row.extraCorrections}/-${row.avoidedCorrections} · tokens ${row.baselineTokens} → ${row.candidateTokens}`,
+		)
+		.join("\n");
 	return `Skill ${entry.subject}
 Study ${receipt.studyId}
 Model ${receipt.model}
 Thinking ${receipt.thinkingLevel}
-Graded cases ${receipt.caseIds.join(", ")}
+${breakdown ?? `Graded cases ${receipt.caseIds.join(", ")}`}
 Distinct work cases ${sample.workCases} · Work pairs ${sample.workPairs} · Safety pairs ${sample.safetyPairs}
 Total tokens including safety pairs · Baseline ${sample.baselineTokens} · Candidate ${sample.candidateTokens}
 Observed on this sample only — ${sample.sampleVerdict}.
-Reoffer requests application and accepts these tested cases as coverage for this particular skill. Other task behavior remains unmeasured.
-/auto-learn reoffer-comparison ${runId} ${entry.index} ${receipt.studyId}`;
+${
+	receipt.verdict === "improved" && receipt.contrasts
+		? `Reoffer only if these cases cover the behavior this skill must preserve. Other tasks remain unmeasured.
+/auto-learn reoffer-comparison ${runId} ${entry.index} ${receipt.studyId}`
+		: "Current skill kept. Review the cases before proposing a new revision."
+}`;
 }
 
 export async function reofferHeldSkillComparison(

@@ -717,7 +717,6 @@ describe("skill discovery dedup, repair hygiene, reliability guards, and read co
 			writeCapable: false,
 			modelRef: "harness/primary",
 			thinking: "off",
-			thinkingCeiling: "high",
 			modelBound: false,
 			candidates: [{ modelRef: "harness/primary" }, { modelRef: "harness/fallback" }],
 			triedModelRefs: ["harness/primary"],

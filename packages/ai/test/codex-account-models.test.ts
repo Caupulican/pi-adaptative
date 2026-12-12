@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { clampThinkingLevel, getModel, getSupportedThinkingLevels, resolveModelThinkingLevel } from "../src/models.ts";
+import {
+	clampThinkingLevel,
+	getModel,
+	getSupportedThinkingLevels,
+	getThinkingCapabilities,
+	resolveModelThinkingLevel,
+	stepThinkingLevel,
+} from "../src/models.ts";
 import {
 	getOpenAICodexUsage,
 	listOpenAICodexAccountModels,
@@ -56,6 +63,16 @@ describe("Codex account response limits", () => {
 describe("Codex persistent reasoning", () => {
 	const astra = getModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
 	const unsupported = { ...astra, thinkingLevelMap: { ...astra.thinkingLevelMap, persistent: null } };
+
+	it("steps through real advertised efforts without crossing into Persistent or reversing direction at Ultra", () => {
+		const levels = getThinkingCapabilities(astra);
+		expect(levels.effortMap?.ultra).toBe("xhigh");
+		expect(stepThinkingLevel("xhigh", "up", levels)).toBe("max");
+		expect(stepThinkingLevel("max", "up", levels)).toBeUndefined();
+		expect(stepThinkingLevel("ultra", "down", levels)).toBe("high");
+		expect(stepThinkingLevel("persistent", "down", levels)).toBeUndefined();
+		expect(stepThinkingLevel("persistent", "up", levels)).toBeUndefined();
+	});
 
 	it("requires explicit intent and Codex catalog support", () => {
 		expect(getSupportedThinkingLevels(astra)).toContain("persistent");

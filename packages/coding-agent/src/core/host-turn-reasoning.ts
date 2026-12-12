@@ -11,12 +11,12 @@
  * The resolution is a pure function so the ladder arithmetic is testable without a provider.
  */
 
-import type { Api, Model, ModelThinkingLevel } from "@caupulican/pi-ai";
-import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
+import type { Api, Model, ModelThinkingLevel, ThinkingLevelMap } from "@caupulican/pi-ai";
+import { getThinkingCapabilities, stepThinkingLevel } from "@caupulican/pi-ai/models";
 import type { AgentMessage } from "../kernel/index.ts";
 import { BACKGROUND_TOOL_COMPLETION_TYPE } from "./background-tool-handoff-text.ts";
-import { REASONING_LADDER, type ReasoningEffortMap, type ReasoningLevel } from "./cost-guard.ts";
 import type { ThinkingLevel } from "./settings/settings-schema.ts";
+import { RANKED_THINKING_LEVELS } from "./thinking-level.ts";
 
 /**
  * The completion messages the host delivers on its own initiative. Both carry a finished result the
@@ -72,12 +72,10 @@ export interface CheapTurnSettings {
 }
 
 /** The floor the default policy never goes below: a bookkeeping turn still has to read and cite. */
-const DEFAULT_FLOOR: ReasoningLevel = "low";
+const DEFAULT_FLOOR = "low";
 
-/** Ascending cost order; `REASONING_LADDER` is descending and is the one source both share. */
-function rank(level: string): number {
-	const index = REASONING_LADDER.indexOf(level as ReasoningLevel);
-	return index < 0 ? -1 : REASONING_LADDER.length - 1 - index;
+function rank(level: ModelThinkingLevel): number {
+	return RANKED_THINKING_LEVELS.indexOf(level);
 }
 
 /**
@@ -145,47 +143,25 @@ export function resolveHostTurnThinkingLevel(
 	sessionLevel: ModelThinkingLevel,
 	setting: HostTurnThinkingSetting,
 	supportedLevels?: readonly ModelThinkingLevel[],
-	effortMap?: ReasoningEffortMap,
+	effortMap?: ThinkingLevelMap,
 ): ModelThinkingLevel {
 	const sessionRank = rank(sessionLevel);
 	if (setting === "inherit") return sessionLevel;
-	const levels = supportedLevels && supportedLevels.length > 0 ? supportedLevels : REASONING_LADDER;
+	const levels = supportedLevels && supportedLevels.length > 0 ? supportedLevels : RANKED_THINKING_LEVELS;
 	// Persistent has no effort rank, so only an explicit ranked request can replace it.
 	if (sessionLevel === "persistent" && setting !== undefined && rank(setting) >= 0)
 		return supportedAtOrBelow(rank(setting), levels);
 	if (sessionRank < 0) return sessionLevel;
-	const desiredRank =
-		setting === undefined
-			? Math.min(sessionRank, Math.max(rank(oneRungBelow(sessionLevel, levels, effortMap)), rank(DEFAULT_FLOOR)))
-			: Math.min(sessionRank, rank(setting));
-	if (desiredRank < 0) return sessionLevel;
-	return supportedAtOrBelow(desiredRank, levels);
-}
-
-/**
- * The next cheaper rung the model really distinguishes: a rung whose mapped provider effort equals
- * the current one is not a step down, so it is skipped rather than reported as a reduction.
- */
-function oneRungBelow(
-	level: ModelThinkingLevel,
-	supportedLevels: readonly ModelThinkingLevel[],
-	effortMap: ReasoningEffortMap | undefined,
-): ModelThinkingLevel {
-	const currentEffort = effectiveEffort(level, effortMap);
-	let best: ModelThinkingLevel | undefined;
-	const currentRank = rank(level);
-	for (const candidate of supportedLevels) {
-		const candidateRank = rank(candidate);
-		if (candidateRank < 0 || candidateRank >= currentRank) continue;
-		if (effectiveEffort(candidate, effortMap) === currentEffort) continue;
-		if (best === undefined || candidateRank > rank(best)) best = candidate;
+	if (setting === undefined) {
+		const next = stepThinkingLevel(sessionLevel, "down", { supportedLevels: levels, effortMap });
+		return next && rank(next) >= rank(DEFAULT_FLOOR) ? next : sessionLevel;
 	}
-	return best ?? level;
-}
-
-function effectiveEffort(level: ModelThinkingLevel, effortMap: ReasoningEffortMap | undefined): string | null {
-	const mapped = effortMap?.[level as ReasoningLevel];
-	return mapped === undefined ? level : mapped;
+	const desiredRank = Math.min(sessionRank, rank(setting));
+	if (desiredRank < 0) return sessionLevel;
+	const target = supportedAtOrBelow(desiredRank, levels);
+	return (
+		stepThinkingLevel(sessionLevel, "down", { supportedLevels: [sessionLevel, target], effortMap }) ?? sessionLevel
+	);
 }
 
 /**
@@ -197,7 +173,7 @@ export function resolveHostTurnRequestReasoning(input: {
 	sessionLevel: ModelThinkingLevel | undefined;
 	setting: HostTurnThinkingSetting;
 	supportedLevels?: readonly ModelThinkingLevel[];
-	effortMap?: ReasoningEffortMap;
+	effortMap?: ThinkingLevelMap;
 }): HostTurnReasoningDecision | undefined {
 	const customType = hostTurnCustomType(input.sourceMessages);
 	if (!customType || input.sessionLevel === undefined) return undefined;
@@ -230,7 +206,7 @@ export function resolveBookkeepingRequestReasoning(input: {
 	sessionLevel: ModelThinkingLevel | undefined;
 	setting: HostTurnThinkingSetting;
 	supportedLevels?: readonly ModelThinkingLevel[];
-	effortMap?: ReasoningEffortMap;
+	effortMap?: ThinkingLevelMap;
 }): HostTurnReasoningDecision | undefined {
 	const tools = bookkeepingContinuationTools(input.sourceMessages);
 	if (!tools || input.sessionLevel === undefined) return undefined;
@@ -298,8 +274,7 @@ export class HostTurnReasoningController {
 			const shared = {
 				sourceMessages,
 				sessionLevel: reasoning,
-				supportedLevels: getSupportedThinkingLevels(model),
-				effortMap: model.thinkingLevelMap,
+				...getThinkingCapabilities(model),
 			};
 			const decision =
 				resolveHostTurnRequestReasoning({ ...shared, setting: settings.hostTurn }) ??

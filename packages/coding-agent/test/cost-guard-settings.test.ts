@@ -1,4 +1,6 @@
+import { getModel } from "@caupulican/pi-ai/models";
 import { expect, it } from "vitest";
+import { CostGuardController } from "../src/core/cost-guard-controller.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 
 it("keeps legacy cost limits dormant and normalizes explicit choices before persistence", async () => {
@@ -15,4 +17,23 @@ it("keeps legacy cost limits dormant and normalizes explicit choices before pers
 		expect(settings.getGlobalSettings().costGuard).toEqual(expected);
 		expect(settings.getCostGuardSettings()).toEqual(expected);
 	}
+});
+
+it("only lowers an over-budget turn when the provider will use less effort", () => {
+	const guard = new CostGuardController({
+		getSettings: () => ({ enabled: true, maxTurnUsd: 0.001, action: "downgrade" }),
+		getCompactionReserveTokens: () => 4096,
+		getSpawnedMeteredUsd: () => 0,
+		isUnmeteredSubscription: () => false,
+	});
+	const claude = getModel("anthropic", "claude-opus-5-5")!;
+	for (const api of ["anthropic-messages", "bedrock-converse-stream"] as const) {
+		const model = { ...claude, api };
+		expect(guard.resolveRequestReasoning(model, { messages: [] }, "low", undefined)).toBe("low");
+		expect(guard.getLastDecision()?.over).toBe(true);
+		expect(guard.resolveRequestReasoning(model, { messages: [] }, "medium", undefined)).toBe("low");
+	}
+	const astra = { ...getModel("openai-codex", "gpt-6.3-astra")!, cost: claude.cost };
+	expect(guard.resolveRequestReasoning(astra, { messages: [] }, "ultra", undefined)).toBe("high");
+	expect(guard.resolveRequestReasoning(astra, { messages: [] }, "persistent", undefined)).toBe("persistent");
 });

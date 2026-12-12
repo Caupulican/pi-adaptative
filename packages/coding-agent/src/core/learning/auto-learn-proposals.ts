@@ -586,12 +586,19 @@ export async function applyAutoLearnProposals(
 			report.push({ ...base, outcome: "failed", reasonCode: "skill_not_found", detail: inspected.message });
 			continue;
 		}
-		const measured = evaluateAutoLearnSkillEvidence(
-			ports.skillContext?.(),
-			inspected,
-			update,
-			ports.reviewedSkillComparison && !freshlyPreparedSkills.has(update.index),
+		// Alternatives share the launch baseline. Applying the first would invalidate the others.
+		const competing = set.skillUpdates.some(
+			(other) => other.name === update.name && other.body.trim() !== update.body.trim(),
 		);
+		const measure = () =>
+			evaluateAutoLearnSkillEvidence(
+				ports.skillContext?.(),
+				inspected,
+				update,
+				ports.reviewedSkillComparison && !freshlyPreparedSkills.has(update.index),
+				competing,
+			);
+		const measured = measure();
 		base.skillEvidence = measured.evidence;
 		if (measured.hold) {
 			report.push({
@@ -616,7 +623,8 @@ export async function applyAutoLearnProposals(
 					update: repair,
 					proposalId,
 					guard: ports.context,
-					eligible: () => eligibility().eligible,
+					// The model or a conflicting study can change while semantic review is pending.
+					eligible: () => eligibility().eligible && !measure().hold,
 					apply: (input) => ports.skillVault.repairSkill(input),
 				})
 			: ports.skillVault.repairSkill(repair);

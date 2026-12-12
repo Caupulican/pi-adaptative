@@ -103,7 +103,7 @@ import type {
 	WorkerGrantSummary,
 } from "./delegation/worker-agent-control.ts";
 import { WorkerAttemptWaits } from "./delegation/worker-attempt-waits.ts";
-import { stepDownThinkingLevel, workerForegroundLevel } from "./delegation/worker-authority-resolver.ts";
+import { workerForegroundLevel, workerInheritedThinking } from "./delegation/worker-authority-resolver.ts";
 import { WorkerConversationStore } from "./delegation/worker-conversation-store.ts";
 import { WorkerDelegationController } from "./delegation/worker-delegation-controller.ts";
 import type { WorkerDelegationRequest, WorkerFanoutAdmissionMember } from "./delegation/worker-delegation-request.ts";
@@ -1700,21 +1700,18 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	}
 
 	/**
-	 * The model a bot or team member runs on. With no reference it runs on the foreground model. A reference resolves
-	 * through the registry's resolver, authenticated models first; one the registry cannot resolve is an error, never a
-	 * guessed provider.
+	 * An unnamed bot follows worker routing. Named models resolve through the registry, authenticated models first.
 	 */
 	resolveModelSpec(rawModel?: string): { provider: string; modelId: string; thinkingLevel?: string } {
 		const fgThinking = this.deps.getForegroundThinkingLevel?.();
 		const reference = rawModel?.trim();
 		if (!reference) {
-			// A bot with no model named runs on what a worker would (the owner's worker profile, else the subscription-routed
-			// efficient model), not on the session's own, usually the dearest, model.
-			const current = this.previewWorkerModel() ?? this.deps.getModel();
+			const foreground = this.deps.getModel();
+			const current = this.previewWorkerModel() ?? foreground;
 			if (!current) throw new Error("No model is selected: give the model as <provider>/<model>.");
 			const level =
 				fgThinking !== undefined && isOrchestrationThinkingLevel(fgThinking)
-					? resolveModelThinkingLevel(current, stepDownThinkingLevel(workerForegroundLevel(current, fgThinking)))
+					? resolveModelThinkingLevel(current, workerInheritedThinking(foreground ?? current, fgThinking))
 					: fgThinking;
 			return { provider: current.provider, modelId: current.id, thinkingLevel: level };
 		}

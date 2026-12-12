@@ -1009,8 +1009,11 @@ against task and objective `riskBudget.maxWallClockMs`; the model-move rung read
 `modelRouteSource` from the chain's origin attempt so ordered-fallback profiles advance after a
 pinned first-rung rerun; and worktree-writer reruns reuse the existing worktree lane in place when
 continuing the same blocked task (`attemptOfTaskId`) or allocate a fresh worktree lane carrying the
-origin dispatch's full requirement list when superseding or unlinked.
-Enforced by: packages/coding-agent/src/core/plan/plan-revision.ts (refuses misplaced join question and vote criteria); packages/coding-agent/src/core/plan/plan-executor.ts (verify_wrap settles only after revision and cancel releases plan lanes); packages/coding-agent/src/core/delegation/worker-outcome.ts (defers lane findings behind uncovered work and failed checks); packages/coding-agent/src/core/delegation/worker-escalation.ts (reuses or allocates worktree lanes); packages/coding-agent/src/core/delegation/worker-escalation-policy.ts (host-check, time_exhausted and model-move ladder gates); packages/coding-agent/src/core/delegation/worker-escalation-facts.ts (reads origin model policy and cumulative wall-clock ceilings); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-5-plan-in-memory.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-9-rerun-and-model-move.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-9-worktree-rerun.ts
+origin dispatch's full requirement list when superseding or unlinked. Reruns rebuild the original
+assignment once using the current coverage reasons. A stale preparation releases its reservation.
+An automatic effort step must change the advertised provider effort in the requested direction.
+Persistent has no rank and remains an explicit choice.
+Enforced by: packages/coding-agent/src/core/plan/plan-revision.ts (refuses misplaced join question and vote criteria); packages/coding-agent/src/core/plan/plan-executor.ts (verify_wrap settles only after revision and cancel releases plan lanes); packages/coding-agent/src/core/delegation/worker-outcome.ts (defers lane findings behind uncovered work and failed checks); packages/coding-agent/src/core/delegation/worker-escalation.ts (reuses or allocates worktree lanes); packages/coding-agent/src/core/delegation/worker-escalation-policy.ts (host-check, time_exhausted and model-move ladder gates); packages/coding-agent/src/core/delegation/worker-escalation-facts.ts (reads origin model policy and cumulative wall-clock ceilings); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-5-plan-in-memory.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-9-rerun-and-model-move.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-9-worktree-rerun.ts, packages/coding-agent/test/worker-lane-isolation-relocation.test.ts, packages/coding-agent/test/worker-adaptive-routing.test.ts, packages/ai/test/codex-account-models.test.ts, packages/coding-agent/test/cost-guard-settings.test.ts
 
 **Bots, standing leaders, orchestration retention, and in-memory sessions bound live state without
 stranding active work.** Persistent bots keep their own `botSoul` separate from a profile's soul;
@@ -1475,6 +1478,13 @@ Enforced by: packages/coding-agent/src/core/compaction/self-compaction-controlle
 
 **User-agnostic `AGENTS.md` stewardship stays proposal-only and symlink-safe.** AutoLearn `agents_md` suggestions route recurring lessons through the 4-way layer hierarchy (code guard, skill, project `AGENTS.md`, global `AGENTS.md`), enforce `learningPolicy` line/byte budgets via 1-in/1-out trims, track code-superseded and override-decay prunes with rejection cooldowns, never auto-apply edits without explicit owner confirmation, and resolve symlinks before atomic writes on standard `<agentDir>`/`<cwd>` paths.
 Enforced by: packages/coding-agent/src/core/learning/agents-md-stewardship.ts; packages/coding-agent/src/core/learning/auto-learn-proposals.ts; packages/coding-agent/test/agents-md-stewardship.test.ts
+
+**Alternative skill edits share a baseline.** Auto Learn holds all alternatives, shorter edits and
+revisions informed by measured examples for owner review. Combining edits requires independent
+evidence for the resulting body. Each candidate must pass every case without additional corrections
+and save tokens on both work and the whole sample. The host checks the scope and any conflicting
+regressions again after semantic review, before writing the selected skill.
+Enforced by: packages/coding-agent/src/core/learning/skill-comparison.ts, packages/coding-agent/src/core/learning/auto-learn-skill-evidence.ts, packages/coding-agent/src/core/learning/auto-learn-proposals.ts, packages/coding-agent/test/skill-comparison.test.ts
 
 **Skill repair hard-rejects ephemeral session/temp leaks and surfaces sizing advisories.** `repairSkillFile` rejects embedded session UUIDs/identifiers (except explicit placeholder UUIDs) and OS temp-directory paths, returns front-loaded trigger-cue (>240 chars) and conciseness (>150 lines) warnings, and propagates them through `skill` tool results and AutoLearn reports.
 Enforced by: packages/coding-agent/src/core/skill-repair.ts; packages/coding-agent/src/core/tools/skill.ts; packages/coding-agent/src/core/learning/auto-learn-proposals.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts

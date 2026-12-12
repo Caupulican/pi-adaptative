@@ -4,8 +4,11 @@ import type { Api, KnownProvider, Model } from "./types.ts";
 export {
 	clampThinkingLevel,
 	getSupportedThinkingLevels,
+	getThinkingCapabilities,
 	isModelServiceTierAdvertised,
 	resolveModelThinkingLevel,
+	stepThinkingLevel,
+	type ThinkingCapabilities,
 } from "./model-capabilities.ts";
 export { calculateCost } from "./usage.ts";
 
