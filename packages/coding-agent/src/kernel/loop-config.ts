@@ -15,6 +15,7 @@ import type {
 } from "@caupulican/pi-ai";
 import type { ExecutionContext, ExecutionPathAuthority } from "./execution-context.ts";
 import type { MessageHistoryMirror } from "./message-revision.ts";
+import type { TimerPort } from "./timer-port.ts";
 import type { ToolFailureContextMemory } from "./tool-failure-memory.ts";
 import type { ToolFailureRecoveryHistory } from "./tool-failure-recovery-gate.ts";
 import type { recordedTransientKinds } from "./transient-records.ts";
@@ -274,6 +275,8 @@ export interface BackgroundToolCallHandoff {
 
 /** The host side of a background handoff, one shape so that a host cannot wire one half of it. */
 export interface BackgroundToolCallHost {
+	/** Clock for the handoff alarm and the foreground time charged to this task. Defaults to the system clock. */
+	readonly timers?: TimerPort;
 	/**
 	 * Whether `handoff` can take a call now. False: no call is handed off, and a call with background forms
 	 * (`AgentTool.backgroundArguments`) runs in its foreground form. True: such a call starts in its background form

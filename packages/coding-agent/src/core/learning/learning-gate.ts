@@ -1,15 +1,12 @@
 import type { LearningDecision } from "../autonomy/contracts.ts";
-import { isPlainRecord } from "../util/value-guards.ts";
+import { isOneOf, isPlainRecord } from "../util/value-guards.ts";
 
-export type DurableChangeLayer =
-	| "memory"
-	| "skill"
-	| "prompt"
-	| "extension"
-	| "tool"
-	| "script"
-	| "settings"
-	| "source";
+const CHANGE_LAYERS = ["memory", "skill", "prompt", "extension", "tool", "script", "settings", "source"] as const;
+export type DurableChangeLayer = (typeof CHANGE_LAYERS)[number];
+
+export function isDurableChangeLayer(value: unknown): value is DurableChangeLayer {
+	return isOneOf(CHANGE_LAYERS, value);
+}
 
 export interface DurableChangeProposal {
 	id: string;

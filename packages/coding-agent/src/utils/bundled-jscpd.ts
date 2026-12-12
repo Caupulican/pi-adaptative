@@ -1,10 +1,10 @@
-import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { arch, platform } from "node:os";
 import { dirname, join } from "node:path";
 import { getAgentDir, getBinDir, getPackageDependencyVersion } from "../config.ts";
 import { hostTransitionsFile } from "../core/agent-paths.ts";
 import { publishHostFile } from "./host-tree-publication.ts";
+import { runVersionChecksSync, type ToolVersionChecks } from "./managed-tool-probes.ts";
 import { type ModuleRequire, nativeModuleRoots } from "./native-module-roots.ts";
 
 export const JSCPD_VERSION = getPackageDependencyVersion("jscpd");
@@ -92,18 +92,12 @@ export function resolveBundledJscpdSource(
 }
 
 export function probeJscpdVersion(path: string): string | undefined {
-	try {
-		const result = spawnSync(path, ["--version"], {
-			encoding: "utf8",
-			stdio: "pipe",
-			timeout: 5_000,
-			windowsHide: true,
-		});
-		if (result.error || result.status !== 0) return undefined;
-		return `${result.stdout ?? ""}${result.stderr ?? ""}`.trim() || undefined;
-	} catch {
-		return undefined;
-	}
+	return runVersionChecksSync(jscpdVersion(path));
+}
+
+function* jscpdVersion(path: string): ToolVersionChecks<string | undefined> {
+	const result = yield path;
+	return result?.code === 0 ? result.output : undefined;
 }
 
 function isExactVersion(output: string | undefined): boolean {
@@ -111,6 +105,10 @@ function isExactVersion(output: string | undefined): boolean {
 }
 
 export function installBundledJscpdBinary(options: InstallBundledJscpdBinaryOptions): string {
+	return runVersionChecksSync(installBundledJscpd(options));
+}
+
+function* installBundledJscpd(options: InstallBundledJscpdBinaryOptions): ToolVersionChecks<string> {
 	if (options.sourceVersion !== JSCPD_VERSION) {
 		throw new Error(`Pi requires bundled jscpd ${JSCPD_VERSION}; found ${options.sourceVersion || "unknown"}.`);
 	}
@@ -120,11 +118,10 @@ export function installBundledJscpdBinary(options: InstallBundledJscpdBinaryOpti
 	mkdirSync(stagingRoot, { recursive: true });
 	const temporaryDir = mkdtempSync(join(stagingRoot, "jscpd-stage-"));
 	const temporaryPath = join(temporaryDir, binaryName(options.targetPlatform));
-	const probeVersion = options.probeVersion ?? probeJscpdVersion;
 	try {
 		copyFileSync(options.sourcePath, temporaryPath);
 		if (options.targetPlatform !== "win32") chmodSync(temporaryPath, 0o755);
-		const version = probeVersion(temporaryPath);
+		const version = options.probeVersion ? options.probeVersion(temporaryPath) : yield* jscpdVersion(temporaryPath);
 		if (!isExactVersion(version)) {
 			throw new Error(
 				`Pi requires bundled jscpd ${JSCPD_VERSION}; installed binary reported ${version ?? "no version"}.`,
@@ -146,6 +143,10 @@ export function installBundledJscpdBinary(options: InstallBundledJscpdBinaryOpti
 }
 
 export function ensureManagedJscpd(managedBinDir: string = getBinDir()): string {
+	return runVersionChecksSync(managedJscpdChecks(managedBinDir));
+}
+
+export function* managedJscpdChecks(managedBinDir: string = getBinDir()): ToolVersionChecks<string> {
 	const targetPath = join(managedBinDir, binaryName(platform()));
 	if (cachedManagedPath?.path === targetPath) {
 		try {
@@ -154,7 +155,7 @@ export function ensureManagedJscpd(managedBinDir: string = getBinDir()): string 
 			cachedManagedPath = undefined;
 		}
 	}
-	if (existsSync(targetPath) && isExactVersion(probeJscpdVersion(targetPath))) {
+	if (existsSync(targetPath) && isExactVersion(yield* jscpdVersion(targetPath))) {
 		cachedManagedPath = { path: targetPath, mtimeMs: statSync(targetPath).mtimeMs };
 		return targetPath;
 	}
@@ -164,7 +165,7 @@ export function ensureManagedJscpd(managedBinDir: string = getBinDir()): string 
 			`Bundled jscpd ${JSCPD_VERSION} is unavailable for ${platform()}/${arch()}. Reinstall Pi for this platform.`,
 		);
 	}
-	const installed = installBundledJscpdBinary({
+	const installed = yield* installBundledJscpd({
 		...source,
 		managedBinDir,
 		targetPlatform: platform(),

@@ -21,7 +21,7 @@ import { ORCHESTRATION_SCHEMA_VERSION } from "../../../../src/core/orchestration
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import { createBarrier, type ScriptedRequest } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
-import { icmContinuousSettings } from "./shared.ts";
+import { icmContinuousSettings, registerCompactionTracks } from "./shared.ts";
 
 /** What the native helper reports its turn spent: a measured claim the host charges as received. */
 const TURN_USAGE = {
@@ -238,22 +238,7 @@ export async function runJourney1KnowledgeManagedLeg(world: HarnessWorld): Promi
 	const grantedRef = { id: granted.id, revision: 1 };
 	const forgottenRef = { id: forgotten.id, revision: 1 };
 	const lateRef = { id: late.id, revision: 1 };
-	const tracks: string[] = [];
-	for (let size = 1; size <= 16; size *= 2)
-		for (let first = 0; first + size <= 16; first += size) {
-			const task =
-				size === 1
-					? `Compaction: compress message ${first} into`
-					: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-			const name = `${label}-compaction-${first}+${size}`;
-			tracks.push(name);
-			world.provider.enqueueTrack(
-				name,
-				"worker-c",
-				(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-				{ name, optional: true, reply: { content: [{ type: "text", text: "Managed knowledge grant handoff." }] } },
-			);
-		}
+	const tracks = registerCompactionTracks(world, `${label}-compaction`, 16, "Managed knowledge grant handoff.");
 	try {
 		settingsManager.setMemoryRetrievalSettings({ enabled: true, includeInPrompt: true });
 		const jobs = new CollaborationJobStore(stateDirectory, manager.getSessionId());

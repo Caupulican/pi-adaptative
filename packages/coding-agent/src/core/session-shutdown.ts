@@ -3,7 +3,7 @@ import { runSettlesWithin } from "../kernel/timer-port.ts";
 import type { ExtensionRunner, SessionShutdownEvent } from "./extensions/index.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { interfaceText } from "./language/interface-text.ts";
-import { monotonicNow } from "./util/timer-port.ts";
+import { SYSTEM_TIMER_SOURCE, type TimerPort } from "./util/timer-port.ts";
 
 /** Retain cancellation custody between constructing the session and handing it back to the runtime. */
 export function watchSessionActivation(session: { dispose(): void }, signal?: AbortSignal): Disposable | undefined {
@@ -180,6 +180,7 @@ export function createSessionShutdownTracker(): SessionShutdownTracker {
 export const CLOSING_RUN_SETTLE_MS = 5_000;
 
 export interface ClosingSessionMemoryPorts {
+	readonly timers?: TimerPort;
 	waitForAgentIdle(): Promise<void>;
 	settleReflectionTurn(): Promise<void>;
 	settleCompaction(): Promise<void>;
@@ -203,7 +204,8 @@ export interface ClosingSessionMemoryPorts {
  * A wait that times out is disclosed and its work handed to `holdLateWork`; the quit itself still completes.
  */
 export async function settleClosingSessionMemory(ports: ClosingSessionMemoryPorts): Promise<void> {
-	const deadline = monotonicNow() + CLOSING_RUN_SETTLE_MS;
+	const timers = ports.timers ?? SYSTEM_TIMER_SOURCE.port("session-closing");
+	const deadline = timers.now() + CLOSING_RUN_SETTLE_MS;
 	const closing = interfaceText().sessions.closing;
 	const seconds = CLOSING_RUN_SETTLE_MS / 1000;
 	const holdLate = (work: Promise<void>, warning: string) => {
@@ -211,7 +213,7 @@ export async function settleClosingSessionMemory(ports: ClosingSessionMemoryPort
 		ports.holdWarning(warning);
 	};
 	const settlesWithin = async (run: Promise<void>, warning: string) => {
-		if (!(await runSettlesWithin(run, Math.max(0, deadline - monotonicNow())))) holdLate(run, warning);
+		if (!(await runSettlesWithin(run, Math.max(0, deadline - timers.now()), timers))) holdLate(run, warning);
 	};
 	const releaseConsumers = async () => {
 		try {
@@ -260,8 +262,9 @@ export async function settleWithinShutdownBudget(
 	pending: Promise<void>,
 	ms = CLOSING_RUN_SETTLE_MS,
 	onTimeout?: (work: Promise<void>) => void,
+	timers?: TimerPort,
 ): Promise<void> {
-	if (await runSettlesWithin(pending, ms)) return pending;
+	if (await runSettlesWithin(pending, ms, timers)) return pending;
 	if (onTimeout) onTimeout(pending);
 	else process.emitWarning(`${label} exceeded ${ms}ms during session shutdown`);
 }

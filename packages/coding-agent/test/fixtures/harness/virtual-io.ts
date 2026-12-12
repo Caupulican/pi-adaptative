@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from "node:buffer";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -25,8 +26,10 @@ import type { VirtualNetwork } from "./virtual-net.ts";
 import { VirtualWorkerThreads } from "./virtual-worker.ts";
 
 interface VirtualNode {
-	kind: "file" | "directory" | "symlink";
+	readonly kind: "file" | "directory" | "symlink";
 	data: Buffer;
+	/** Only an append allocates spare space. All reads and snapshots use the logical view in data. */
+	appendStorage?: Buffer;
 	target?: string;
 	modified: number;
 	changed?: number;
@@ -143,6 +146,7 @@ const FAULT_SYSCALL: Readonly<Record<IoFaultKind, string | undefined>> = {
 
 const MAX_PENDING_HOLDS = 8;
 const MAX_OBSERVERS = 8;
+const MAX_APPEND_SPARE_BYTES = 256 * 1024;
 
 interface OpenFile {
 	path: string;
@@ -197,17 +201,23 @@ function bytes(value: unknown): Buffer {
 	throw new TypeError("Virtual write requires string or Uint8Array data");
 }
 
-function fileTypeMethods(node: VirtualNode) {
+function fileTypeMethods(kind: VirtualNode["kind"]) {
 	return {
-		isDirectory: () => node.kind === "directory",
-		isFile: () => node.kind === "file",
-		isSymbolicLink: () => node.kind === "symlink",
+		isDirectory: () => kind === "directory",
+		isFile: () => kind === "file",
+		isSymbolicLink: () => kind === "symlink",
 		isBlockDevice: () => false,
 		isCharacterDevice: () => false,
 		isFIFO: () => false,
 		isSocket: () => false,
 	};
 }
+
+const FILE_TYPE_METHODS = {
+	file: fileTypeMethods("file"),
+	directory: fileTypeMethods("directory"),
+	symlink: fileTypeMethods("symlink"),
+};
 
 /** Only modeled namespace/content/metadata mutations notify watchers; observations stay in the IO ledger. */
 const WATCH_CHANGE_OPERATIONS: ReadonlySet<string> = new Set([
@@ -702,6 +712,16 @@ export class VirtualFileSystem {
 			if (!descriptor) throw ioError("EBADF", String(value), syscall);
 			return descriptor.path;
 		}
+		// Bound names are already resolved, except that renaming onto a root can double a separator.
+		// Leave UNC paths and drive aliases to the resolver, which checks the currently seeded roots.
+		if (
+			typeof value === "string" &&
+			this.nodes.has(value) &&
+			(sep === "/"
+				? value[0] === "/" && !value.includes("//")
+				: value[1] === ":" && value[2] === "\\" && !value.includes("\\\\") && this.nodes.has(value.slice(0, 3)))
+		)
+			return value;
 		const path = value instanceof URL ? fileURLToPath(value) : Buffer.isBuffer(value) ? value.toString() : value;
 		if (typeof path !== "string") throw new TypeError("Virtual path requires string, URL, Buffer or open descriptor");
 		return this.resolvePath(this.cwd, path);
@@ -712,36 +732,30 @@ export class VirtualFileSystem {
 		this.writeFileSync(path, value);
 	}
 
-	fileEntries(directory?: string): ReadonlyMap<string, string> {
+	/** File paths in insertion order, without decoding content or touching the operation ledger. Symlinks are omitted. */
+	*filePaths(directory?: string): IterableIterator<string> {
 		const root = directory === undefined ? undefined : this.path(directory);
 		const prefix = root === undefined ? undefined : root.endsWith(sep) ? root : `${root}${sep}`;
-		const entries = new Map<string, string>();
 		for (const [path, node] of this.nodes) {
 			if (node.kind !== "file") continue;
 			if (prefix !== undefined && !path.startsWith(prefix)) continue;
-			entries.set(path, node.data.toString());
+			yield path;
 		}
+	}
+
+	fileEntries(directory?: string): ReadonlyMap<string, string> {
+		const entries = new Map<string, string>();
+		for (const path of this.filePaths(directory)) entries.set(path, this.nodes.get(path)!.data.toString());
 		return entries;
 	}
 
 	existsSync(value: unknown): boolean {
 		try {
-			return this.resolveExisting(value) !== undefined;
+			const path = this.followLinks(this.path(value));
+			return path !== undefined && this.nodes.has(path);
 		} catch {
 			return false;
 		}
-	}
-
-	/** The canonical path `value` names when it exists, following symlinks; undefined when it does not. Records nothing. */
-	private resolveExisting(value: unknown): string | undefined {
-		let path = this.path(value);
-		const seen = new Set<string>();
-		while (this.nodes.get(path)?.kind === "symlink") {
-			if (seen.has(path)) return undefined;
-			seen.add(path);
-			path = this.resolvePath(dirname(path), this.nodes.get(path)?.target ?? "");
-		}
-		return this.nodes.has(path) ? path : undefined;
 	}
 
 	realpathSync(value: unknown, syscall = "realpath", kind = "realpath"): string {
@@ -752,17 +766,25 @@ export class VirtualFileSystem {
 
 	/**
 	 * `path` with each symbolic link it ends in followed to the path that link names, which may not exist: a write or an
-	 * open through a link reaches that file, creating it when missing, as Node's does. ELOOP for a cycle.
+	 * open through a link reaches that file, creating it when missing, as Node's does. A cycle fails with ELOOP except
+	 * for quiet existence probes, which return undefined without recording a failed operation.
 	 */
-	private followLinks(path: string, kind: string, syscall: string): string {
+	private followLinks(path: string): string | undefined;
+	private followLinks(path: string, kind: string, syscall: string): string;
+	private followLinks(path: string, kind?: string, syscall?: string): string | undefined {
 		let current = path;
-		const seen = new Set<string>();
-		while (this.nodes.get(current)?.kind === "symlink") {
-			if (seen.has(current)) throw this.failure(kind, "ELOOP", current, syscall);
+		let seen: Set<string> | undefined;
+		for (;;) {
+			const node = this.nodes.get(current);
+			if (node?.kind !== "symlink") return current;
+			seen ??= new Set<string>();
+			if (seen.has(current)) {
+				if (kind === undefined) return undefined;
+				throw this.failure(kind, "ELOOP", current, syscall);
+			}
 			seen.add(current);
-			current = this.resolvePath(dirname(current), this.nodes.get(current)?.target ?? "");
+			current = this.resolvePath(dirname(current), node.target ?? "");
 		}
-		return current;
 	}
 
 	readFileSync(value: unknown, options?: unknown): Buffer | string {
@@ -816,17 +838,40 @@ export class VirtualFileSystem {
 		const previous = this.nodes.get(path);
 		if (previous && previous.kind !== "file") throw this.failure("append", "EISDIR", path, "open");
 		if (!this.nodes.has(dirname(path))) throw this.failure("append", "ENOENT", dirname(path), "open");
-		this.setFileData(path, previous ? Buffer.concat([previous.data, bytes(data)]) : bytes(data));
+		if (previous) this.appendData(previous, bytes(data));
+		else this.setFileData(path, bytes(data));
 		this.note("append", path);
 		this.fault({ kind: "append", path }, "after", bytes(data));
+	}
+
+	private replaceData(node: VirtualNode, data: Buffer, appendStorage?: Buffer): void {
+		node.data = data;
+		node.appendStorage = appendStorage;
+		node.modified = this.stamp();
+		node.changed = node.modified;
+	}
+
+	/** Reuse only the private tail beyond the previous view. Appending never changes bytes in an earlier snapshot. */
+	private appendData(node: VirtualNode, data: Buffer): void {
+		const length = node.data.length + data.length;
+		let storage = node.appendStorage;
+		if (!storage || storage.length < length) {
+			const spare = Math.min(
+				node.data.length,
+				MAX_APPEND_SPARE_BYTES,
+				Math.max(0, bufferConstants.MAX_LENGTH - length),
+			);
+			storage = Buffer.alloc(length + spare);
+			node.data.copy(storage);
+		}
+		data.copy(storage, node.data.length);
+		this.replaceData(node, storage.subarray(0, length), storage);
 	}
 
 	private setFileData(path: string, data: Buffer): void {
 		const node = this.nodes.get(path);
 		if (node) {
-			node.data = data;
-			node.modified = this.stamp();
-			node.changed = node.modified;
+			this.replaceData(node, data);
 		} else {
 			const stamp = this.stamp();
 			this.bindPath(path, {
@@ -891,8 +936,11 @@ export class VirtualFileSystem {
 		const quiet =
 			typeof value !== "number" && (options as { throwIfNoEntry?: unknown } | undefined)?.throwIfNoEntry === false;
 		if (quiet) {
-			const absent = lstat ? !this.nodes.has(this.path(value)) : this.resolveExisting(value) === undefined;
-			if (absent) return undefined;
+			const named = this.path(value);
+			const path = lstat ? named : this.followLinks(named);
+			if (path === undefined) return undefined;
+			const node = this.nodes.get(path);
+			return node && this.statSnapshot(path, node, options);
 		}
 		return this.statSync(value, lstat ? { ...(options as object | undefined), lstat: true } : options);
 	}
@@ -906,9 +954,13 @@ export class VirtualFileSystem {
 			? descriptor.path
 			: lstat
 				? this.path(value, syscall)
-				: this.realpathSync(value, syscall, "stat");
+				: this.followLinks(this.path(value, syscall), "stat", syscall);
 		const node = descriptor?.node ?? this.nodes.get(path);
 		if (!node) throw this.failure("stat", "ENOENT", path, syscall);
+		return this.statSnapshot(path, node, options);
+	}
+
+	private statSnapshot(path: string, node: VirtualNode, options: unknown) {
 		this.fault({ kind: "stat", path }, "before");
 		const changed = node.changed ?? node.modified;
 		// Only `lstat` reaches a link: it reports a link's own type and the length of the path the link holds, as Node does.
@@ -932,7 +984,7 @@ export class VirtualFileSystem {
 			rdev: 0,
 			blksize: 4096,
 			blocks: 1,
-			...fileTypeMethods(node),
+			...FILE_TYPE_METHODS[node.kind],
 		};
 		if ((options as { bigint?: boolean } | undefined)?.bigint) {
 			const modifiedNs = BigInt(Math.trunc(node.modified)) * 1_000_000n;
@@ -976,7 +1028,7 @@ export class VirtualFileSystem {
 					name: basename(child),
 					parentPath: path,
 					path,
-					...fileTypeMethods(node),
+					...FILE_TYPE_METHODS[node.kind],
 				};
 			});
 		// A directory syscall has captured its entries before another process's boundary callback can change the namespace.
@@ -1579,12 +1631,13 @@ export class VirtualFileSystem {
 		const operation = descriptor.append ? "append" : "write";
 		this.fault({ kind: operation, path: descriptor.path }, "before", data);
 		const start = descriptor.append ? node.data.length : (position ?? descriptor.position);
-		const replacement = Buffer.alloc(Math.max(node.data.length, start + data.length));
-		node.data.copy(replacement);
-		data.copy(replacement, start);
-		node.data = replacement;
-		node.modified = this.stamp();
-		node.changed = node.modified;
+		if (descriptor.append) this.appendData(node, data);
+		else {
+			const replacement = Buffer.alloc(Math.max(node.data.length, start + data.length));
+			node.data.copy(replacement);
+			data.copy(replacement, start);
+			this.replaceData(node, replacement);
+		}
 		if (position === null || position === undefined) descriptor.position = start + data.length;
 		this.note(operation, descriptor.path);
 		this.fault({ kind: operation, path: descriptor.path }, "after", data);
@@ -1604,9 +1657,7 @@ export class VirtualFileSystem {
 		const replacement = Buffer.alloc(length);
 		node.data.copy(replacement, 0, 0, length);
 		this.fault({ kind: "write", path }, "before", replacement);
-		node.data = replacement;
-		node.modified = this.stamp();
-		node.changed = node.modified;
+		this.replaceData(node, replacement);
 		this.note("truncate", path);
 		this.fault({ kind: "write", path }, "after", replacement);
 	}
@@ -1619,9 +1670,7 @@ export class VirtualFileSystem {
 		const node = descriptor.node;
 		const replacement = Buffer.alloc(length);
 		node.data.copy(replacement, 0, 0, length);
-		node.data = replacement;
-		node.modified = this.stamp();
-		node.changed = node.modified;
+		this.replaceData(node, replacement);
 		this.note("truncate", descriptor.path);
 	}
 

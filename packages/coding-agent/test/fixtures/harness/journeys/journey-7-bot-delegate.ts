@@ -1,6 +1,6 @@
 import "../builtin-install.ts";
 import { type AssistantMessage, createEmptyUsage, type Usage } from "@caupulican/pi-ai";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { botOrchestrationHome } from "../../../../src/core/bots/bot-home.ts";
 import { botInboxStopNames, requestBotStop } from "../../../../src/core/bots/bot-inbox.ts";
@@ -12,6 +12,7 @@ import {
 	unendedWorkerAttempts,
 	WHOLE_FLEET_STOP_SCOPE,
 } from "../../../../src/core/delegation/worker-fleet-stop.ts";
+import { SessionFleetScheduler } from "../../../../src/core/fleet/fleet-scheduler.ts";
 import { OrchestrationEventStore } from "../../../../src/core/orchestration/event-store.ts";
 import { readTaskRuntimeProjection } from "../../../../src/core/orchestration/task-runtime-reader.ts";
 import { workerTerminalNotificationId } from "../../../../src/core/orchestration/worker-terminal-notification.ts";
@@ -329,6 +330,9 @@ async function runLeg(world: HarnessWorld, session: AgentSession, rootFile: stri
 		reply: submitReport("j7-held-delegate-worker-report-1", "The pool keeps two idle connections."),
 	});
 
+	// Only the injected fleet can admit a worker. Reading this process would leave the bot with no room.
+	const memory = vi.spyOn(process, "availableMemory").mockReturnValue(0);
+	const admissions = vi.spyOn(SessionFleetScheduler.prototype, "noteAdmitted");
 	try {
 		// Steps 1 to 4: the owner's question starts a turn that calls a tool, so its words are judged as an owner request that
 		// calls a tool is in a bot's own session; the handoff's turn and the workers' answers ask nothing.
@@ -391,6 +395,26 @@ async function runLeg(world: HarnessWorld, session: AgentSession, rootFile: stri
 
 		verifyDeepWorkerTranscript(world, botSessionId);
 
+		// The same running bot sees the last attached root's capacity and goes back to the first on detach.
+		const index = admissions.mock.calls.findIndex(([, , model]) => model.id === MODEL_ID.delegateWorker);
+		const fleet = admissions.mock.contexts[index];
+		if (!(fleet instanceof SessionFleetScheduler)) throw new Error("the bot's worker had no fleet admission");
+		const room = () => fleet.localRoom({ writes: false });
+		const firstRoom = room();
+		expect(firstRoom.ok).toBe(true);
+		const next = await world.createRootSession(MODEL_ID.root, {
+			sessionManager: world.createSessionManager(),
+			machineFacts: undefined,
+		});
+		try {
+			memory.mockClear();
+			expect(room()).toMatchObject({ ok: false, term: { waitKey: "machine:memory" } });
+			expect(memory).toHaveBeenCalledOnce();
+		} finally {
+			expect(await world.disposeSessionInBody(next.session)).toBeUndefined();
+		}
+		expect(room()).toEqual(firstRoom);
+
 		// Step 5: the owner's stop while a second worker runs cancels it, and its end opens no turn of the bot.
 		if (world.systemOne.enabled) world.systemOne.enterPhase("j7-bot-delegate-stop", BOT_DELEGATION_JUDGMENTS);
 		const secondSent = await session.sendOperatorMessageToBot(DELEGATOR, SECOND_QUESTION);
@@ -399,6 +423,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession, rootFile: stri
 			"J7 bot delegate: the second worker is working",
 			world.provider.whenReached(reached(TRACK.heldDelegateWorker, "j7-held-delegate-worker")),
 		);
+		expect(admissions.mock.contexts.at(-1)).toBe(fleet);
 		// The stop lands after the bot's turn ended, so what it ends is the worker alone: the turn's end records its last words
 		// as the bot's outcome on the roster.
 		await waitForBotRosterView(
@@ -453,6 +478,8 @@ async function runLeg(world: HarnessWorld, session: AgentSession, rootFile: stri
 			botRequests: 0,
 		});
 	} finally {
+		admissions.mockRestore();
+		memory.mockRestore();
 		heldWorkerGate.release();
 	}
 

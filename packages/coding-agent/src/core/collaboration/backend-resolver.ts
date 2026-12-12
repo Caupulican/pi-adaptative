@@ -1,7 +1,7 @@
 import { isAbsolute } from "node:path";
 import { Value } from "typebox/value";
+import type { BoundedCommandRunner } from "../../utils/child-process.ts";
 import { type CollaborationBackend, CollaborationBackendError } from "./backend.ts";
-import type { CollaborationCommandRunner } from "./command-runner.ts";
 import { HerdrBackend } from "./herdr-backend.ts";
 import { connectHerdrChannel, type HerdrEventChannel, isHerdrSocketPath } from "./herdr-channel.ts";
 import { herdrHandle } from "./herdr-codec.ts";
@@ -72,7 +72,7 @@ function herdrCallerClaim(env: NodeJS.ProcessEnv): HerdrCallerContext | undefine
 export interface BackendResolverOptions {
 	ensureRunning?: boolean;
 	configPath?: string;
-	run?: CollaborationCommandRunner;
+	run?: BoundedCommandRunner;
 	connect?: (path: string, signal: AbortSignal) => Promise<HerdrEventChannel>;
 	onTerminal?: (terminal: HerdrServerTerminal) => void;
 }

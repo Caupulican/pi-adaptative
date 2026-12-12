@@ -12,7 +12,7 @@ import { getDirectoryResourceProfileInfo } from "../../../../src/core/settings/s
 import { handleTasteCommand } from "../../../../src/modes/interactive/taste-commands.ts";
 import { createBarrier, fail, text } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
-import { icmContinuousSettings, icmWaitForChatIdle, knowledgeJudgment } from "./shared.ts";
+import { icmCompactionTasks, icmContinuousSettings, icmWaitForChatIdle, knowledgeJudgment } from "./shared.ts";
 
 /** The identity this phase configures, and one whose address contains it: the case a bare author filter merges. */
 const OWNER_EMAIL = "owner@example.test";
@@ -158,20 +158,15 @@ const miningOutcome = (session: AgentSession): Promise<KnowledgeCollectionOutcom
  */
 function registerMiningCompactionTracks(world: HarnessWorld, leg: string): string[] {
 	const tracks: string[] = [];
-	for (let size = 1; size <= MINING_RECORDS; size *= 2)
-		for (let first = 0; first + size <= MINING_RECORDS; first += size) {
-			const track = `${leg}-compaction-${first}+${size}`;
-			tracks.push(track);
-			world.provider.enqueueTrack(
-				track,
-				"worker-c",
-				(request) =>
-					JSON.stringify(request.context.messages.at(-1)).includes(
-						size === 1 ? `Compaction: compress message ${first} into` : `Compaction: merge lines ${first}+`,
-					),
-				{ ...text(track, "Owner context and acknowledgement; original words remain available."), optional: true },
-			);
-		}
+	for (const { name, first, size, task } of icmCompactionTasks(`${leg}-compaction`, MINING_RECORDS)) {
+		tracks.push(name);
+		world.provider.enqueueTrack(
+			name,
+			"worker-c",
+			{ lastMessageIncludes: size === 1 ? task : `Compaction: merge lines ${first}+` },
+			{ ...text(name, "Owner context and acknowledgement; original words remain available."), optional: true },
+		);
+	}
 	return tracks;
 }
 

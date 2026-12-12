@@ -38,7 +38,7 @@ The command line outside the interface is English: `pi --help`, print mode (`pi 
 
 ## Adding text
 
-Interface text lives in `src/core/language/`: `text-en/` holds the English catalogue, the source every other language follows, and `text-pt-br/` holds the Portuguese one, in files of the same names, one file per area of the interface. A new entry goes into both. English is available synchronously from `catalogue.ts`. Pi loads `catalogue-pt-br.ts` when Brazilian Portuguese is selected. Add a new area to both catalogue modules and to `InterfaceText`. The Portuguese catalogue is typed by the English one, so a missing entry, an extra one or a different argument list does not compile.
+Each area has a file in `src/core/language/text-en/` and a matching translation in `text-pt-br/`. Add entries to both files. For a new area, export it from `catalogue-en.ts` and `catalogue-pt-br.ts`. The English exports define `InterfaceText`. Type checking catches missing or extra entries and mismatched formatter arguments. Pi loads Portuguese on first use.
 
 Code reads text at the moment it draws, through `interfaceText()`, and never keeps it in a constant: that is what lets a language change reach the next frame. An entry that carries a value or a plural is a function, so each language places the value and agrees with it in its own way.
 

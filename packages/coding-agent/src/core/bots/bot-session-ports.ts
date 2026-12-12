@@ -67,13 +67,9 @@ function botSessionHostPorts(deps: BackgroundLaneControllerDeps, own: BotSession
 		cwd: () => deps.getCwd(),
 		modelRegistry: () => deps.getModelRegistry(),
 		settingsManager: () => deps.getSettingsManager(),
-		// Whether the main session has System One at all (its settings turn it off and on again live, the bot's with them),
-		// the provider it names and its transport: never its on/off of this moment, which would outlive a settings change.
-		systemOne: () => {
-			const source = deps.systemOne.source;
-			return { enabled: source?.enabled !== false, provider: source?.provider, fetch: source?.fetch };
-		},
+		systemOne: () => deps.systemOne.source ?? { enabled: true },
 		timers: () => deps.getTimers(),
+		machineFacts: deps.readMachine,
 		hostKind: () => "session",
 		hostSessionId: () => deps.getSessionId(),
 		hostKeepsFile: () => deps.getSessionManager().isPersisted(),

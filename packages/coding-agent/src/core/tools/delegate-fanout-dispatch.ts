@@ -65,7 +65,7 @@ export async function executeDelegateFanoutStart(args: FanoutDispatch): Promise<
 
 async function dispatchFanout(
 	args: FanoutDispatch,
-	start: NonNullable<DelegateToolDependencies["startWorkerDelegation"]>,
+	start: DelegateToolDependencies["startWorkerDelegation"],
 	executionContext?: ExecutionContext,
 ): Promise<Result> {
 	const { deps, input, signal, refuse } = args;

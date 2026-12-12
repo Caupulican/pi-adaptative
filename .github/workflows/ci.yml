@@ -51,14 +51,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.release_verification == true && 25 || 15 }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ inputs.ref || github.sha }}
-          # The immutable-changelog gate compares every available release tag.
-          fetch-depth: 0
+          # Only Linux compares every release tag for immutable changelogs.
+          fetch-depth: ${{ runner.os == 'Linux' && '0' || '1' }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -67,14 +67,23 @@ jobs:
           node-version-file: '.nvmrc'
           cache: npm
 
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: ./scripts/install-linux-ci-deps.sh
-
       - name: Install dependencies
-        run: npm ci --ignore-scripts
+        shell: bash
+        # npm runs without lifecycle scripts. Neither installation consumes the other's output.
+        run: |
+          if [[ "$RUNNER_OS" != Linux ]]; then
+            npm ci --ignore-scripts
+            exit
+          fi
+          ./scripts/install-linux-ci-deps.sh &
+          packages=$!
+          status=0
+          npm ci --ignore-scripts || status=$?
+          wait "$packages" || status=$?
+          exit "$status"
 
       - name: Verify native TypeScript toolchain
+        shell: bash
         run: |
           npm ls vite@8.2.2 vitest@5.0.1 --depth=0
           node node_modules/vitest/vitest.mjs --version
@@ -83,6 +92,7 @@ jobs:
       # tsrs ships no Windows binary, so scripts/run-tsc.mjs runs tsrs on Linux and the pinned typescript
       # compiler on Windows; both are installed everywhere and the selected one reports its version here.
       - name: Verify TypeScript compiler selection
+        shell: bash
         run: |
           npm ls typescript@7.0.2 tsrs@0.18.0-ts7.1.0-dev.20260929 --depth=0
           node scripts/run-tsc.mjs --version
@@ -92,7 +102,8 @@ jobs:
       # model catalog refresh runs the same static check on a tree that is never built.
       - name: Check
         if: runner.os == 'Linux'
-        run: npm run check
+        # Run the same bounded search and full chart checks, sharing the latter with the exhaustive search.
+        run: npm run check:static -- --explore
 
       # Deterministic CI: builds are hermetic by default (see
       # packages/ai/scripts/model-catalog-generation-policy.ts) and use the COMMITTED model
@@ -117,10 +128,6 @@ jobs:
       - name: Dependency fork installation
         if: inputs.release_verification == true
         run: npm run check:sandbox-fork-install
-
-      - name: Machine models
-        if: runner.os == 'Linux'
-        run: node --conditions=pi-source scripts/check-machine-models.mjs --explore
 
       - name: Harness journeys
         run: npm run check:harness-journeys

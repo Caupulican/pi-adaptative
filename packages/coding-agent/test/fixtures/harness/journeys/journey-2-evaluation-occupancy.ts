@@ -6,7 +6,13 @@ import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import { AgentBusyError } from "../../../../src/kernel/agent.ts";
 import { calls, createBarrier, HARNESS_PROVIDER, text } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
-import { assertBatchOk, lastToolResultDetails, ON_TRACK_WORKER_JUDGMENTS, requestTexts } from "./shared.ts";
+import {
+	assertBatchOk,
+	lastToolResultDetails,
+	ON_TRACK_WORKER_JUDGMENTS,
+	releaseWorkerForSupervision,
+	requestTexts,
+} from "./shared.ts";
 
 /** Journey 2's live worker and owner-input boundary: advisory evaluation owns no root submission. */
 export async function verifyEvaluationOccupancy(world: HarnessWorld): Promise<void> {
@@ -61,7 +67,6 @@ export async function verifyEvaluationOccupancy(world: HarnessWorld): Promise<vo
 		if (event.type === "compaction_end" && event.reason === "manual") compactionEnds.push(event);
 		if (event.type === "queue_update" && event.followUp.includes(queuedInput)) queuedInputRegistered.release();
 	});
-	let minimumAgeTimer: ReturnType<typeof setTimeout> | undefined;
 	let agentId: string | undefined;
 	const reads = world.systemOne.enabled ? 5 : 1;
 	for (let index = 1; index <= reads; index++) {
@@ -144,21 +149,14 @@ export async function verifyEvaluationOccupancy(world: HarnessWorld): Promise<vo
 			world.systemOne.enterPhase(`${label}-supervision`, ON_TRACK_WORKER_JUDGMENTS, {
 				gate: supervisionMayAnswer.promise,
 				expect: (request) => {
-					expect(request.state, `${label}: supervision reads five executed production calls`).toMatchObject({
+					expect(request.state, `${label}: supervision sees five calls past the minimum age`).toMatchObject({
 						toolCalls: 5,
+						elapsedMs: 3_100,
 					});
-					expect(
-						isRecordObject(request.state) &&
-							typeof request.state.elapsedMs === "number" &&
-							request.state.elapsedMs >= 3_000,
-						`${label}: production supervision reaches its actual minimum evidence age`,
-					).toBe(true);
 				},
 				onAdmit: () => supervisionReached.release(),
 			});
-			// The supervisor's production evidence threshold is five calls and three elapsed seconds.
-			// Age the already-started attempt at its transport gate; never alter the supervisor or poll it.
-			minimumAgeTimer = setTimeout(() => workerMayRead.release(), 3_100);
+			releaseWorkerForSupervision(world, workerMayRead);
 			await withDeadline(world.trace, `${label}: actual supervision transport request`, supervisionReached.promise);
 			await withDeadline(world.trace, `${label}: worker advances beside supervision`, workerReporting.promise);
 			const health = session.getSemanticPlaneHealth();
@@ -512,7 +510,6 @@ export async function verifyEvaluationOccupancy(world: HarnessWorld): Promise<vo
 	} catch (error) {
 		failures.push(error);
 	} finally {
-		if (minimumAgeTimer !== undefined) clearTimeout(minimumAgeTimer);
 		workerMayRead.release();
 		workerMayReport.release();
 		supervisionMayAnswer.release();

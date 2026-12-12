@@ -386,19 +386,13 @@ export class RoutineSchedulerController {
 		return this.started && !this.disposed && !this.deps.isDisposed();
 	}
 
-	private occurrences(): readonly RoutineOccurrence[] {
-		return this.deps.store.listRoutineOccurrences({
-			parentSessionId: this.deps.parentSessionId,
-			limit: MAX_ROUTINE_OCCURRENCES,
-		});
+	private occurrences(phases?: readonly RoutineOccurrence["phase"][]): readonly RoutineOccurrence[] {
+		return this.deps.store.listRoutineOccurrences({ parentSessionId: this.deps.parentSessionId, phases });
 	}
 
 	/** Every session's unfinished runs: one of them holds its routine's `readyBy` window shut, as the claim reads it. */
 	private unfinishedOccurrences(): readonly RoutineOccurrence[] {
-		return this.deps.store.listRoutineOccurrences({
-			phases: ROUTINE_UNFINISHED_PHASES,
-			limit: MAX_ROUTINE_OCCURRENCES,
-		});
+		return this.deps.store.listRoutineOccurrences({ phases: ROUTINE_UNFINISHED_PHASES });
 	}
 
 	private request(occurrence: RoutineOccurrence): RoutineWorkerRequest {
@@ -438,23 +432,28 @@ export class RoutineSchedulerController {
 			});
 		this.attempt("undeliverable", () => this.settleUndeliverable());
 		this.attempt("delivery", () => this.deliverPending());
-		// A fault about an occurrence or routine that no longer exists is forgotten.
-		const present = new Set(this.occurrences().map((entry) => entry.occurrenceId));
-		const routines = new Set(this.deps.store.listRoutines(this.holder).map((routine) => routine.routineId));
-		for (const unit of this.faults.keys()) {
-			const separator = unit.indexOf("|");
-			if (separator < 0) continue;
-			const subject = unit.slice(separator + 1);
-			const aboutRoutine = unit.startsWith("routine|") || unit.startsWith("away|") || unit.startsWith("share|");
-			if (!(aboutRoutine ? routines : present).has(subject)) this.faults.delete(unit);
+		// Reconciliation may write the journal. Only the bookkeeping before it can share this snapshot.
+		const current = this.occurrences(this.faults.size ? undefined : ROUTINE_UNFINISHED_PHASES);
+		if (this.faults.size) {
+			const present = new Set(current.map((entry) => entry.occurrenceId));
+			const routines = new Set(this.deps.store.listRoutines(this.holder).map((routine) => routine.routineId));
+			for (const unit of this.faults.keys()) {
+				const separator = unit.indexOf("|");
+				if (separator < 0) continue;
+				const subject = unit.slice(separator + 1);
+				const aboutRoutine = unit.startsWith("routine|") || unit.startsWith("away|") || unit.startsWith("share|");
+				if (!(aboutRoutine ? routines : present).has(subject)) this.faults.delete(unit);
+			}
 		}
-		const pendingIds = new Set(
-			this.occurrences()
-				.filter((entry) => entry.phase === "pending" || entry.phase === "claimed")
-				.map((entry) => entry.occurrenceId),
-		);
-		for (const id of this.deferred.keys()) if (!pendingIds.has(id)) this.deferred.delete(id);
-		for (const occurrence of this.occurrences()) {
+		if (this.deferred.size) {
+			const pendingIds = new Set(
+				current
+					.filter((entry) => entry.phase === "pending" || entry.phase === "claimed")
+					.map((entry) => entry.occurrenceId),
+			);
+			for (const id of this.deferred.keys()) if (!pendingIds.has(id)) this.deferred.delete(id);
+		}
+		for (const occurrence of current) {
 			if (!this.active) return result;
 			// Away, only runs dispatched away are this host's to reconcile; the parent reconciles its own when it opens.
 			if (this.deps.away && occurrence.executor !== "away") continue;
@@ -466,10 +465,9 @@ export class RoutineSchedulerController {
 		this.attempt("worker-watches", () => this.dropWatchesOfEndedWorkers());
 		if (this.deps.canDispatch()) {
 			this.attempt("claim", () => this.claim());
-			for (const occurrence of this.occurrences()) {
+			for (const occurrence of this.occurrences(["claimed"])) {
 				if (!this.active) return result;
 				if (
-					occurrence.phase !== "claimed" ||
 					this.deferred.get(occurrence.occurrenceId) === this.capacityRevision ||
 					occurrence.claim?.owner !== this.deps.owner ||
 					(!this.deps.canUseOrigin(occurrence.parentOrigin) && !this.claimedAway(occurrence))
@@ -513,10 +511,9 @@ export class RoutineSchedulerController {
 		// Away, the closed parent's ended routines are retired when it opens: their notice needs its receipt origin.
 		if (this.deps.away) return;
 		const nowMs = this.deps.timers.now();
-		const occurrences = this.occurrences();
-		const ended = this.eligibleRoutines().filter(
-			(routine) => routineEnded(routine, nowMs) !== undefined && routineOccurrencesSettled(occurrences, routine),
-		);
+		const retiring = this.eligibleRoutines().filter((routine) => routineEnded(routine, nowMs) !== undefined);
+		const occurrences = retiring.length ? this.occurrences() : [];
+		const ended = retiring.filter((routine) => routineOccurrencesSettled(occurrences, routine));
 		const parent = this.active ? this.deps.delivery : undefined;
 		const lostOrigins = lostOriginRoutines(this.deps.store.listRoutines(this.holder), parent);
 		if (ended.length === 0 && lostOrigins.length === 0) return;
@@ -603,7 +600,7 @@ export class RoutineSchedulerController {
 		const hostEvents = eventRoutines.length > 0 ? this.deps.hostEvents.feed() : undefined;
 		// Away, a run already claimed away is reclaimed whatever its origin or authority reads now: its dispatch either
 		// runs it or releases it, so no run away is left holding its host and its charge.
-		const recoverable = this.occurrences().filter(
+		const recoverable = this.occurrences(["pending", "claimed"]).filter(
 			(entry) =>
 				(!entry.definition.botProjectCwd ||
 					(!namedBotClockClaim(entry) && !this.deps.namedBotClock?.owns(entry.definition))) &&
@@ -1045,7 +1042,7 @@ export class RoutineSchedulerController {
 			const waiting = new Set([...this.shareWait, ...(this.awayWait?.routines ?? []), ...this.awayHeld]);
 			let next = Math.min(this.nextBotSlot, this.nextScheduledAt(nowMs, this.journalFull, waiting));
 			if (this.awayWait?.retryAt !== undefined) next = Math.min(next, this.awayWait.retryAt);
-			for (const occurrence of this.occurrences())
+			for (const occurrence of this.occurrences(["dispatching", "claimed"]))
 				if (
 					occurrence.claim &&
 					(occurrence.phase === "dispatching" ||

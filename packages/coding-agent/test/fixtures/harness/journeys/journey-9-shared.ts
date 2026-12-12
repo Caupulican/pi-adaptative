@@ -12,8 +12,8 @@ import {
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import type { Settings } from "../../../../src/core/settings/settings-schema.ts";
 import { builtinBoundary } from "../builtin-boundary.ts";
-import type { ScriptedRequest, ScriptStep } from "../scripted-provider.ts";
-import { HARNESS_PROJECT_CWD, type HarnessWorld } from "../session-fixture.ts";
+import { createBarrier, type ScriptedRequest, type ScriptStep } from "../scripted-provider.ts";
+import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { INTAKE_JUDGMENTS_WITHOUT_GRANT } from "./shared.ts";
 
 /**
@@ -37,6 +37,27 @@ export const J9_ROOT_JUDGMENTS = INTAKE_JUDGMENTS_WITHOUT_GRANT;
 
 /** The plain answer a root turn gives when it has nothing to claim: no answer-claim judgment is asked for it. */
 export const J9_ROOT_REPLY = "Noted.";
+
+/** Hold the actual transport until the worker's configured wall-clock cap aborts its request. */
+export function stalledWorkerAttempt(world: HarnessWorld, capMs: number) {
+	const reached = Promise.withResolvers<ScriptedRequest>();
+	const owner = "worker-attempt";
+	return {
+		...createBarrier(),
+		check: reached.resolve,
+		async expire() {
+			const request = await withDeadline(world.trace, `J9 held request at the ${capMs} ms cap`, reached.promise);
+			const signal = request.options?.signal;
+			expect(world.timers.armedSnapshot(owner)).toEqual([
+				expect.objectContaining({ delayMs: capMs, remainingMs: capMs, keepAlive: false }),
+			]);
+			expect(world.timers.advance(owner, capMs - 1), "the worker cannot time out early").toBe(0);
+			expect(signal?.aborted, "the provider is still held just before the cap").toBe(false);
+			expect(world.timers.advance(owner, 1), "the cap fires once at its deadline").toBe(1);
+			expect(signal?.aborted, "the cap aborts the held provider request").toBe(true);
+		},
+	};
+}
 
 /** One read-only worker profile pinned to one scripted model, with the budget the leg needs. */
 export function j9Profile(profileId: string, modelId: string, budgetTokens = 400_000): OrchestrationProfile {

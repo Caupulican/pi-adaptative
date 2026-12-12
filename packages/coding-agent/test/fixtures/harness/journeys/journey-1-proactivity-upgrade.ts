@@ -25,6 +25,7 @@ import { calls, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { type CapturedProactiveTurn, legacyTurnEntries } from "./journey-1-proactivity-legacy.ts";
 import {
+	icmCompactionTasks,
 	icmContinuousSettings,
 	icmContinuousStore,
 	icmLatestResult,
@@ -208,34 +209,26 @@ export async function runJourney1ProactiveUpgrade(world: HarnessWorld, captured:
 				const path = join(layout.root, `projection.sqlite${suffix}`);
 				if (world.io.existsSync(path)) world.io.unlinkSync(path);
 			}
-			for (let size = 1; size <= 64; size *= 2)
-				for (let first = 0; first + size <= 64; first += size) {
-					const task =
-						size === 1
-							? `Compaction: compress message ${first} into`
-							: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-					const name = `upgrade-${tag}-${first}+${size}`;
-					tracks.push(name);
-					world.provider.enqueueTrack(
-						name,
-						"worker-c",
-						(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-						{
-							...text(name, "Ordinary history and verified background consumption."),
-							optional: true,
-							onTerminal: (_request, message) => compactionReplies.push(message),
-							check: (request) => {
-								const body = JSON.stringify(request.context.messages);
-								expect(body, "rebuilt summaries never reuse an obsolete causal suffix").not.toContain(leak);
-								expect(body).not.toContain(unavailable);
-								if (!consumed)
-									expect(body, "pending background inputs stay outside compaction").not.toContain(
-										captured.note,
-									);
-							},
+			for (const { name, task } of icmCompactionTasks(`upgrade-${tag}`, 64)) {
+				tracks.push(name);
+				world.provider.enqueueTrack(
+					name,
+					"worker-c",
+					{ lastMessageIncludes: task },
+					{
+						...text(name, "Ordinary history and verified background consumption."),
+						optional: true,
+						onTerminal: (_request, message) => compactionReplies.push(message),
+						check: (request) => {
+							const body = JSON.stringify(request.context.messages);
+							expect(body, "rebuilt summaries never reuse an obsolete causal suffix").not.toContain(leak);
+							expect(body).not.toContain(unavailable);
+							if (!consumed)
+								expect(body, "pending background inputs stay outside compaction").not.toContain(captured.note);
 						},
-					);
-				}
+					},
+				);
+			}
 			let countAfterFirstOpen: number | undefined;
 			for (const pass of [0, 1]) {
 				const warningMark = world.warnings.length;

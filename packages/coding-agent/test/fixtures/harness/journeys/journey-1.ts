@@ -32,19 +32,12 @@ import { runJourney1WriteReservationsPhase } from "./journey-1-write-reservation
  * The library's CJS export object is the one production's default import receives, so its functions
  * are rebound in place rather than through an ESM module mock.
  */
-import { LIMITS_PATH, runJourney } from "./shared.ts";
+import { JOURNEY_CLEANUP_MS, journeyBudget, LIMITS_PATH, runJourney } from "./shared.ts";
 
-/**
- * Journey 1 has 780 seconds when both modes run sequentially and 450 seconds for a single mode in its own fork.
- * Each shard gives Vitest another 15 seconds so the journey deadline can report the last trace step first.
- */
-export const JOURNEY_1_BUDGET_MS = 780_000;
-export const JOURNEY_1_MODE_BUDGET_MS = 450_000;
+const MODE_BUDGET_MS = 300_000;
+export const STANDALONE_TIMEOUT_MS = MODE_BUDGET_MS + JOURNEY_CLEANUP_MS;
 
-export async function runJourney1(
-	modes: readonly boolean[] = [true, false],
-	budgetMs: number = modes.length === 1 ? JOURNEY_1_MODE_BUDGET_MS : JOURNEY_1_BUDGET_MS,
-): Promise<void> {
+export async function runJourney1(modes: readonly boolean[] = [true, false]): Promise<void> {
 	await runJourney(
 		{
 			name: "journey-1",
@@ -171,7 +164,7 @@ export async function runJourney1(
 			await runJourney1SkillHygieneAndEmptyTurnsPhase(world);
 			await verifySessionReplacementTerminalIdentity(world);
 		},
-		budgetMs,
+		journeyBudget(MODE_BUDGET_MS * modes.length),
 		modes,
 	);
 }

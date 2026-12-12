@@ -1,11 +1,7 @@
 import { ANTIGRAVITY_EFFORT_ORDER, asRecord } from "@caupulican/pi-ai";
+import { type BoundedCommandResult, type BoundedCommandRunner, runBoundedCommand } from "../../utils/child-process.ts";
 import { type LatestModelCandidate, selectLatestProviderModel } from "../models/latest-model-selector.ts";
 import { getStableSelfLaunchTarget } from "../process-matrix/self-launch-target.ts";
-import {
-	type CollaborationCommandResult,
-	type CollaborationCommandRunner,
-	runCollaborationCommand,
-} from "./command-runner.ts";
 
 export interface NativeProviderSelection {
 	provider?: string;
@@ -39,7 +35,7 @@ export interface NativeProviderStrategy {
 	readonly executable: string;
 	readonly presenceArgs?: readonly string[];
 	authArgs(selection: NativeProviderSelection): string[];
-	parseAuth(result: CollaborationCommandResult, selection: NativeProviderSelection): NativeAuthVerdict;
+	parseAuth(result: BoundedCommandResult, selection: NativeProviderSelection): NativeAuthVerdict;
 }
 export interface NativeProviderReadiness {
 	id: string;
@@ -187,11 +183,11 @@ const nativeStrategies: readonly NativeProviderStrategy[] = [
 /** One readiness policy. Native strategies only supply the provider's status I/O and projection. */
 export class NativeProviderRegistry {
 	private readonly strategies = new Map<string, NativeProviderStrategy>();
-	private readonly run: CollaborationCommandRunner;
+	private readonly run: BoundedCommandRunner;
 	private readonly selfLaunch: typeof getStableSelfLaunchTarget;
 
 	constructor(
-		run: CollaborationCommandRunner = runCollaborationCommand,
+		run: BoundedCommandRunner = runBoundedCommand,
 		additional: readonly NativeProviderStrategy[] = [],
 		selfLaunch: typeof getStableSelfLaunchTarget = getStableSelfLaunchTarget,
 	) {

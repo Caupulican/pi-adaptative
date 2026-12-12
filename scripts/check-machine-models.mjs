@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 /**
  * Machine-model checks, the kernel model checker (D3). The models are plain data: the remote-job delivery model in
- * core/remote and the kernel vocabulary in kernel/machine-model*.ts. Two modes:
+ * core/remote and the kernel vocabulary in kernel/machine-model*.ts. Modes:
  *
  *   node --conditions=pi-source scripts/check-machine-models.mjs --static
  *       shape, coverage and symbols, then a bounded search of the real model (invariants, deadlocks, liveness) under
  *       reduced budgets (check:static)
+ *   node --conditions=pi-source scripts/check-machine-models.mjs --check [--explore]
+ *       static checks plus full charts. CI adds --explore so the charts and exhaustive checks share one graph.
  *   node --conditions=pi-source scripts/check-machine-models.mjs --explore
  *       exhaustive search of the real model at full bounds, the projection, and every variant (CI only)
  *
@@ -20,6 +22,10 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { Readable } from "node:stream";
+import { Worker, parentPort, workerData } from "node:worker_threads";
+import { checkWorkers } from "./lib/check-workers.mjs";
+import { checkCharts } from "./machine-charts.mjs";
 import { repoRoot as root } from "./lib/cli-flags.mjs";
 import {
 	BACKGROUND_TOOL_TASK_CASCADES,
@@ -51,9 +57,12 @@ import { exploreGraph, summarizeModel } from "../packages/coding-agent/src/kerne
 import { checkLiveness, livenessShapeFailures } from "../packages/coding-agent/src/kernel/machine-model-liveness.ts";
 import { crashLabel, modelShapeFailures, projectMachine } from "../packages/coding-agent/src/kernel/machine-model.ts";
 
-const [mode, modelName, ...extra] = process.argv.slice(2);
-if ((mode !== "--static" && mode !== "--explore") || extra.length) {
-	console.error("usage: node --conditions=pi-source scripts/check-machine-models.mjs --static|--explore [model name]");
+const [mode, selection, ...extra] = parentPort ? ["--explore", workerData.model] : process.argv.slice(2);
+const charts = parentPort ? workerData.charts : mode === "--check";
+const modelName = mode === "--check" ? undefined : selection;
+const exhaustive = mode === "--explore" || (charts && selection === "--explore");
+if (extra.length || (mode === "--check" ? selection !== undefined && !exhaustive : mode !== "--static" && mode !== "--explore")) {
+	console.error("usage: check-machine-models.mjs --static|--explore [model name] or --check [--explore]");
 	process.exit(2);
 }
 
@@ -107,8 +116,8 @@ function explore(spec, bounds = spec.bounds) {
 	const graph = exploreGraph(bounded);
 	const report = summarizeModel(bounded, graph);
 	const liveness = checkLiveness(bounded, graph);
-	console.log(`${spec.name}: ${report.states} states, exhausted=${graph.exhausted}`);
-	return { graph, report, liveness };
+	const summary = `${spec.name}: ${report.states} states, exhausted=${graph.exhausted}`;
+	return { graph, report, liveness, summary };
 }
 
 /** The breaches a search found, as one line each: an invariant, a liveness failure (with its loop), or a deadlock. */
@@ -140,7 +149,8 @@ function coverageFailures(spec, outcome) {
 function baseFailures(spec, outcome) {
 	const failures = [...coverageFailures(spec, outcome), ...breachLines(outcome)];
 	try {
-		projectMachine(spec, outcome.graph);
+		const projection = projectMachine(spec, outcome.graph);
+		if (charts && spec === remoteJobDeliveryModel) checkCharts(projection);
 	} catch (error) {
 		failures.push(`the machine projection is ambiguous: ${error.message}`);
 	}
@@ -166,34 +176,66 @@ function variantFailures(key, spec, cascades, outcome) {
 	return failures;
 }
 
-const problems = [];
-for (const { spec, cascades } of selected) {
-	if (mode === "--static") {
-		for (const failure of shapeFailures(spec)) problems.push(`${spec.name}: ${failure}`);
-		const bounded = explore(spec, { ...spec.bounds, ...STATIC_BOUNDS });
-		for (const line of breachLines(bounded)) problems.push(`${spec.name} (bounded): ${line}`);
-		continue;
-	}
-	const base = explore(spec);
-	for (const failure of baseFailures(spec, base)) problems.push(`${spec.name}: ${failure}`);
-	for (const key of Object.keys(spec.variants)) {
-		const variant = spec.variants[key](spec);
-		const outcome = explore(variant);
-		for (const failure of variantFailures(key, variant, cascades, outcome)) {
-			problems.push(`${spec.name} variant "${key}": ${failure}`);
-		}
+/** Only a verdict crosses the thread boundary. Each search owns its closures, graph and caches. */
+function judge({ spec, cascades }, key) {
+	const model = key === undefined ? spec : spec.variants[key](spec);
+	const outcome = explore(model);
+	const lines = [outcome.summary];
+	const failures = key === undefined ? baseFailures(model, outcome) : variantFailures(key, model, cascades, outcome);
+	if (key !== undefined) {
 		for (const deadlock of outcome.report.deadlocks) {
-			console.log(`  variant "${key}" stalls (printed, not failed; spec 4.3): ${deadlock.join(" > ")}`);
+			lines.push(`  variant "${key}" stalls (printed, not failed; spec 4.3): ${deadlock.join(" > ")}`);
 		}
 	}
+	const label = key === undefined ? spec.name : `${spec.name} variant "${key}"`;
+	return { lines, failures: failures.map((failure) => `${label}: ${failure}`) };
 }
 
-if (problems.length > 0) {
-	for (const problem of problems) console.error(`check-machine-models: ${problem}`);
-	process.exit(1);
+function inWorker(model, key) {
+	return new Promise((resolve, reject) => {
+		const worker = new Worker(import.meta.filename, { workerData: { model, key, charts } });
+		let verdict;
+		worker.once("message", (result) => { verdict = result; });
+		worker.once("error", reject);
+		worker.once("exit", (code) => {
+			if (code === 0 && verdict) resolve(verdict);
+			else reject(new Error(`${model} ${key ?? "base"} exited without a complete verdict (exit ${code})`));
+		});
+	});
 }
-console.log(
-	mode === "--static"
-		? `machine models: static checks and bounded search passed for ${selected.map(({ spec }) => spec.name).join(", ")}`
-		: `machine models: exhaustive checks passed for ${selected.map(({ spec }) => spec.name).join(", ")}`,
-);
+
+async function checkModels() {
+	const problems = [];
+	for (const entry of selected) {
+		const { spec } = entry;
+		if (mode !== "--explore") {
+			for (const failure of shapeFailures(spec)) problems.push(`${spec.name}: ${failure}`);
+			const bounded = explore(spec, { ...spec.bounds, ...STATIC_BOUNDS });
+			console.log(bounded.summary);
+			for (const line of breachLines(bounded)) problems.push(`${spec.name} (bounded): ${line}`);
+			if (!exhaustive) continue;
+		}
+		// Preserve declaration order even when independent variants finish out of order.
+		const parallel = spec.bounds.maxStates > STATIC_BOUNDS.maxStates && checkWorkers > 1;
+		const jobs = [undefined, ...Object.keys(spec.variants)];
+		const results = parallel
+			? Readable.from(jobs.map((key) => ({ key }))).map(({ key }) => inWorker(spec.name, key), { concurrency: checkWorkers })
+			: jobs.map((key) => judge(entry, key));
+		for await (const { lines, failures } of results) {
+			for (const line of lines) console.log(line);
+			problems.push(...failures);
+		}
+	}
+
+	if (problems.length > 0) {
+		for (const problem of problems) console.error(`check-machine-models: ${problem}`);
+		process.exit(1);
+	}
+	if (charts && !exhaustive) checkCharts();
+	const names = selected.map(({ spec }) => spec.name).join(", ");
+	if (mode !== "--explore") console.log(`machine models: static checks and bounded search passed for ${names}`);
+	if (exhaustive) console.log(`machine models: exhaustive checks passed for ${names}`);
+}
+
+if (parentPort) parentPort.postMessage(judge(selected[0], workerData.key));
+else await checkModels();

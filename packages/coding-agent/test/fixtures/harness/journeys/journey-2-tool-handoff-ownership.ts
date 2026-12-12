@@ -1,5 +1,8 @@
 import { expect } from "vitest";
-import type { BackgroundToolTaskRecord } from "../../../../src/core/background-tool-task-controller.ts";
+import {
+	type BackgroundToolTaskRecord,
+	DEFAULT_BACKGROUND_TOOL_TASK_MAX_RUNTIME_MS,
+} from "../../../../src/core/background-tool-task-controller.ts";
 import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
 import { persistGoalAction, replaceGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
 import { createGoalState, type GoalState } from "../../../../src/core/goals/goal-state.ts";
@@ -14,6 +17,7 @@ import { handoffFor, latestBatchResults, requestTexts } from "./shared.ts";
 export async function verifyToolHandoffOwnership(world: HarnessWorld): Promise<void> {
 	for (const variant of ["clock-a", "clock-unbound-a", "manual-a", "adopt-b", "replace-b"] as const) {
 		const label = `tool-handoff-origin-${variant}`;
+		const callAfterMs = variant === "manual-a" ? 0 : 1_000;
 		const callId = `${label}-call`;
 		const command = `node ${label}`;
 		const marker = `Physical output for ${label}.`;
@@ -50,7 +54,7 @@ export async function verifyToolHandoffOwnership(world: HarnessWorld): Promise<v
 			settings: {
 				memorySystem: "okf",
 				autoLearn: { enabled: false },
-				backgroundTool: { callAfterMs: variant === "manual-a" ? 0 : 1_000 },
+				backgroundTool: { callAfterMs },
 			},
 			extensionFactories: [
 				(pi) => {
@@ -222,9 +226,26 @@ export async function verifyToolHandoffOwnership(world: HarnessWorld): Promise<v
 					(error: unknown) => (error instanceof Error ? error.message : String(error)),
 				);
 			await withDeadline(world.trace, `${label}: physical invocation started`, physical.promise);
-			if (variant === "manual-a") expect(session.backgroundRunningToolCalls(callId)).toBe(1);
+			const owner = "background-tool-task";
+			expect(settingsManager.getBackgroundToolSettings().callAfterMs, label).toBe(callAfterMs);
+			if (variant === "manual-a") {
+				expect(world.timers.armedSnapshot(owner), `${label}: no automatic handoff`).toEqual([]);
+				expect(session.backgroundRunningToolCalls(callId)).toBe(1);
+			} else {
+				expect(world.timers.armedSnapshot(owner), `${label}: only the handoff is armed`).toEqual([
+					expect.objectContaining({ delayMs: callAfterMs, remainingMs: callAfterMs, keepAlive: false }),
+				]);
+				expect(world.timers.advance(owner, callAfterMs - 1), label).toBe(0);
+				expect(record(), `${label}: the held call stays in the foreground before its deadline`).toBeUndefined();
+				expect(world.timers.advance(owner, 1), label).toBe(1);
+			}
 			await withDeadline(world.trace, `${label}: actual handoff`, handedOff.promise);
 			const runningRecord = record();
+			const elapsed = runningRecord?.elapsedBeforeHandoffMs ?? -1;
+			expect(elapsed, `${label}: the task charges its time in the foreground`).toBeGreaterThanOrEqual(callAfterMs);
+			expect(world.timers.armedDelays(owner), `${label}: the watchdog receives only the remaining budget`).toEqual([
+				Math.max(1, DEFAULT_BACKGROUND_TOOL_TASK_MAX_RUNTIME_MS - elapsed),
+			]);
 			const originalOutcome = await withDeadline(world.trace, `${label}: original submission settles`, pending);
 			await withDeadline(
 				world.trace,

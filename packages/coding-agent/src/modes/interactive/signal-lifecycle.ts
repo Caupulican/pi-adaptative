@@ -60,6 +60,7 @@ export interface SignalLifecyclePort {
 	readonly runtimeHost: Pick<AgentSessionRuntime, "dispose">;
 	readonly ui: SignalLifecycleUi;
 	isShutdownRequested(): boolean;
+	stopStartupTools?(): Promise<void> | undefined;
 	stop(): void;
 	formatResumeCommand(): string | undefined;
 	showStatus(message: string): void;
@@ -244,6 +245,7 @@ export class SignalLifecycle {
 		// cleanup steps run, because a terminal that dies during the drain or stop, or a stray rejection during the bounded dispose,
 		// must still reach them (the process ends at the exit below).
 		this.unregisterTerminationSignals();
+		const stopProbes = ["startup tool probes", () => this.port.stopStartupTools?.()] as const;
 
 		// Both paths run the same cleanup steps, each attempted once. The first is the CLI's PowerShell warm-start disposal: the CLI
 		// warm-starts a host before the runtime graph loads, and a session that never runs a shell command never claims it, so
@@ -272,6 +274,7 @@ export class SignalLifecycle {
 								SIGNAL_WARM_START_GRACE_MS,
 							),
 					],
+					stopProbes,
 					[
 						"session runtime disposal",
 						() =>
@@ -311,6 +314,7 @@ export class SignalLifecycle {
 		try {
 			await this.runCleanupSteps([
 				["PowerShell warm-start disposal", () => disposeUnclaimedCliPowerShellWarmStart()],
+				stopProbes,
 				["terminal input drain", () => this.port.ui.terminal.drainInput(TERMINAL_DRAIN_MS)],
 				["terminal restoration", () => this.stopOnce()],
 				["session runtime disposal", () => this.port.runtimeHost.dispose()],

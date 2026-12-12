@@ -5,7 +5,7 @@ import { runJourney8CommandCodeAllowancePhase } from "./journey-8-command-code-a
 import { runJourney8EmergencyStopPhase } from "./journey-8-emergency-stop.ts";
 import { runJourney8OrchestrationRetentionPhase } from "./journey-8-orchestration-retention.ts";
 import { HARNESS_PROVIDER } from "./journey-8-shared.ts";
-import { runJourney } from "./shared.ts";
+import { journeyBudget, runJourney } from "./shared.ts";
 
 /**
  * The fleet when capacity runs out: a rate refusal narrows the account the workers share, dollars hold paid work only,
@@ -15,6 +15,7 @@ import { runJourney } from "./shared.ts";
  * files hold all start where the leg can assert them; each leg uses its own root session and leaves nothing running.
  */
 export async function runJourney8(): Promise<void> {
+	const budget = journeyBudget();
 	await runJourney(
 		{
 			name: "journey-8-account-window",
@@ -26,9 +27,8 @@ export async function runJourney8(): Promise<void> {
 				workerDelegation: { outcomes: { escalation: { enabled: false } } },
 			},
 		},
-		async (world) => {
-			await runJourney8AccountWindowPhase(world);
-		},
+		runJourney8AccountWindowPhase,
+		budget,
 	);
 
 	await runJourney(
@@ -47,9 +47,8 @@ export async function runJourney8(): Promise<void> {
 			},
 			modelOptions: { "worker-b": { cost: { input: 15, output: 75, cacheRead: 0, cacheWrite: 0 } } },
 		},
-		async (world) => {
-			await runJourney8MeteredPhase(world);
-		},
+		runJourney8MeteredPhase,
+		budget,
 	);
 
 	await runJourney(
@@ -61,9 +60,8 @@ export async function runJourney8(): Promise<void> {
 				workerDelegation: { outcomes: { escalation: { enabled: false } } },
 			},
 		},
-		async (world) => {
-			await runJourney8EmergencyStopPhase(world);
-		},
+		runJourney8EmergencyStopPhase,
+		budget,
 	);
 
 	await runJourney(
@@ -83,9 +81,8 @@ export async function runJourney8(): Promise<void> {
 			},
 			modelOptions: { "worker-b": { cost: { input: 15, output: 75, cacheRead: 0, cacheWrite: 0 } } },
 		},
-		async (world) => {
-			await runJourney8CommandCodeAllowancePhase(world);
-		},
+		runJourney8CommandCodeAllowancePhase,
+		budget,
 	);
 
 	await runJourney(
@@ -97,8 +94,7 @@ export async function runJourney8(): Promise<void> {
 				workerDelegation: { outcomes: { escalation: { enabled: false } } },
 			},
 		},
-		async (world) => {
-			await runJourney8OrchestrationRetentionPhase(world);
-		},
+		runJourney8OrchestrationRetentionPhase,
+		budget,
 	);
 }

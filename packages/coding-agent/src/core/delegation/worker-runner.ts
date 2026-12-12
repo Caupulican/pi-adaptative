@@ -30,6 +30,7 @@ import {
 	WORKER_WRITE_LANE_SYSTEM_PROMPT,
 } from "../provider-prompt-contracts.ts";
 import { createEvidenceBundle } from "../research/evidence-bundle.ts";
+import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import { BUDGET_EXHAUSTED_REASON_CODES } from "./budget-reason-codes.ts";
 import {
@@ -115,6 +116,7 @@ export interface WorkerRunnerOptions {
 	maxUsd?: number;
 	/** Wall-clock budget in milliseconds; 0 disables. */
 	maxWallClockMs: number;
+	timers?: TimerPort;
 	/**
 	 * Pre-allocated spawned-usage report id. Always stamped on the claim so parent validation can
 	 * enforce the cost-visibility invariant (a completed claim without a usage report is blocked).
@@ -139,7 +141,7 @@ export interface WorkerRunnerOptions {
 	interruptedByParent?: () => { reason: string | undefined } | undefined;
 	signal?: AbortSignal;
 	now?: () => string;
-	/** Monotonic or test clock in milliseconds for infra-degradation window accounting; defaults to `Date.now`. */
+	/** Optional override for infra-degradation accounting, which otherwise measures the attempt on its own clock. */
 	nowMs?: () => number;
 	/** Enables the WRITE lane: only honored when the request envelope grants "filesystem.write". The
 	 * runner applies the worker's structured actions through the envelope path scope; refusals
@@ -515,11 +517,13 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 	});
 	// The bounded envelope keeps only a refusal's code and text, so the typed refusal is taken here, before it is flattened.
 	const captured: { refusal?: WorkerBudgetRefusalContract } = {};
-	const clockMs = options.nowMs ?? Date.now;
+	const timers = options.timers ?? SYSTEM_TIMER_PORT;
+	const clockMs = options.nowMs ?? (() => timers.now());
 	const infraTracker = new RunInfraDegradationTracker(clockMs(), clockMs);
 	const bounded = await withRunInfraDegradationTracker(infraTracker, () =>
 		runBoundedCompletion({
 			maxWallClockMs: options.maxWallClockMs,
+			timers,
 			signal: options.signal,
 			execute: (signal) =>
 				options

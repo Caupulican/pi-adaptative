@@ -13,32 +13,19 @@
  * working now (a metered bot's turns, any bot's metered workers) at the bound of one run until its spend is recorded.
  */
 
-import type { AuthStorage } from "../auth-storage.ts";
 import { realPathIdentity } from "../autonomy/path-scope.ts";
-import type { PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
-import type { ModelRegistry } from "../model-registry.ts";
 import { readAwayCharges } from "../routines/away-spend-charges.ts";
 import {
 	awaySpendMicros,
 	type RoutineAwayCharge,
 	type RoutineAwayChargesRead,
 } from "../routines/routine-away-spend.ts";
-import type { SettingsManager } from "../settings-manager.ts";
-import type { TimerSource } from "../util/timer-port.ts";
-import { type BotAwayRunAside, botProcessSources } from "./bot-process-sources.ts";
+import { type BotAwayRunAside, type BotProcessSourcesInput, botProcessSources } from "./bot-process-sources.ts";
 import { rootlessBotSessionHost } from "./bot-session-registry.ts";
 
-export interface BotDaemonHostInput {
-	readonly agentDir: string;
-	readonly store: PersistentBotTeamStore;
+export interface BotDaemonHostInput extends Omit<BotProcessSourcesInput, "otherAwayCharges" | "leavesTo"> {
 	/** Root host snapshot shared with the remote listener on this renewal. */
 	rootPlaces(): ReadonlySet<string> | undefined;
-	readonly authStorage: AuthStorage;
-	readonly modelRegistry: ModelRegistry;
-	readonly timers: TimerSource;
-	/** The daemon's global-only settings, reloaded by its tick. */
-	readonly settings: SettingsManager;
-	report(message: string): void;
 }
 
 export interface BotDaemonHost {

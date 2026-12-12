@@ -21,6 +21,7 @@ import { disposeShellExecutionSessionAndWait } from "../../../../src/core/tools/
 import { calls, createBarrier, type ScriptedReply } from "../scripted-provider.ts";
 import {
 	HARNESS_PROJECT_CWD,
+	HarnessOwnerTimers,
 	type HarnessWorld,
 	projectPath,
 	settlementState,
@@ -46,6 +47,49 @@ import {
 } from "./shared.ts";
 
 const e4Judgments = ICM_INTAKE_JUDGMENTS;
+
+/** A wait on the gated writer subscribes to reservation availability. The observer remains after the wait times out. */
+async function waitOnHeldWriter(
+	world: HarnessWorld,
+	session: AgentSession,
+	agentId: string,
+	phase: "e13j" | "e13w",
+): Promise<void> {
+	const step = `${phase}-wait`;
+	const timeoutMs = 1_000;
+	world.provider.enqueue(
+		"root",
+		calls(step, [{ id: `${step}-1`, name: "delegate", arguments: { action: "wait", agentId, timeoutMs } }]),
+		{
+			name: `${step}-reply`,
+			check: (request) => {
+				const waited = latestBatchResults(request).find((result) => result.toolName === "delegate");
+				if (waited?.isError) throw new Error(`the bounded wait on the writer failed: ${waited.text}`);
+				expect(waited?.text, "the gated writer's wait reaches its own bound").toContain("bounded_wait_elapsed");
+			},
+			reply: { content: [{ type: "text", text: "The joined-teardown writer is still running." }] },
+		},
+	);
+	world.systemOne.enterPhase(step, e4Judgments);
+	const owner = "worker-wait";
+	expect(world.timers.armedDelays(owner)).toEqual([]);
+	const watching = new AbortController();
+	try {
+		const armed = world.timers.nextArmed(owner, watching.signal);
+		const turn = session.prompt("Wait briefly for the joined-teardown writer.");
+		// Drive both sides of the boundary in one turn, before the same alarm's wall-clock fallback can race it.
+		const expiry = armed.then((delayMs) => {
+			expect(world.timers.armedDelays(owner), "the writer owns the only wait").toEqual([timeoutMs]);
+			expect(world.timers.advance(owner, delayMs - 1)).toBe(0);
+			expect(world.timers.armedSnapshot(owner)).toMatchObject([{ remainingMs: 1 }]);
+			expect(world.timers.advance(owner, 1)).toBe(1);
+		});
+		await withDeadline(world.trace, `${phase.toUpperCase()} bounded wait`, Promise.all([turn, expiry]));
+	} finally {
+		watching.abort();
+	}
+	expect(world.timers.armedDelays(owner)).toEqual([]);
+}
 
 export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Promise<void> {
 	const trace = world.trace;
@@ -148,10 +192,9 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 	expect(world.io.consumedFaults.at(-1), "the reservation unlink fault fired on the store before mutation").toBe(
 		"e13-release-unlink-fails",
 	);
-	expect(
-		world.io.fileEntries().get(e13StorePath),
-		"the failed unlink leaves the durable reservation bytes unchanged",
-	).toBe(e13StoreBytes);
+	expect(world.io.peekFile(e13StorePath), "the failed unlink leaves the durable reservation bytes unchanged").toBe(
+		e13StoreBytes,
+	);
 	const e13Post = e13Session.getResourceSnapshot().workers;
 	expect(e13Post?.reservations.heldLeases, "the retained lease is the original owner, fence and paths").toEqual(
 		e13Leases,
@@ -428,7 +471,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 	// it alive, and keeps the exact reservation durable byte for byte. The probe owner holds nothing and closes with nothing to disclose.
 	const e13aOwnerPid = parseLocalWorkerProcessOwnerId(e13aLease.ownerId)?.pid;
 	expect(e13aOwnerPid, "the live lease names this live process").toBe(world.processTable.self);
-	const e13aLiveStoreBytes = world.io.fileEntries().get(e13aStorePath);
+	const e13aLiveStoreBytes = world.io.peekFile(e13aStorePath);
 	const e13aProbeBase = world.processTable.probes.length;
 	const e13aProbeMark = world.warnings.length;
 	const e13aProbe = await world.createRootSession("root", { sessionManager: world.createSessionManager() });
@@ -438,7 +481,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		"the second owner's recovery entrance probes the live owner pid with signal 0",
 	).toBe(true);
 	expect(
-		world.io.fileEntries().get(e13aStorePath),
+		world.io.peekFile(e13aStorePath),
 		"the recovery entrance keeps the live owner's exact reservation durable",
 	).toBe(e13aLiveStoreBytes);
 	expect(await world.disposeSessionInBody(e13aProbe.session), "the probe owner disposes cleanly").toBeUndefined();
@@ -466,7 +509,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		"e13a-release-unlink-after",
 	);
 	expect(
-		world.io.fileEntries().get(e13aStorePath) ?? "",
+		world.io.peekFile(e13aStorePath) ?? "",
 		"the unlink completed before it failed: the durable store no longer names the lease",
 	).not.toContain(e13aLease.reservationId);
 	const e13aPost = e13aSession.getResourceSnapshot().workers;
@@ -548,28 +591,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 	const [e13jStorePath, e13jStoreBytes] = e13jStore[0] ?? [];
 	if (e13jStorePath === undefined || e13jStoreBytes === undefined)
 		throw new Error("the E13J reservation store is not in the virtual tree");
-	// A granted writer registers no observer; the owner's observer exists only once a waiter subscribes to availability. A bounded wait on
-	// the running writer is that subscription: it times out by design and leaves the owner's observer registered for the watcher-only teardown.
-	world.provider.enqueue(
-		"root",
-		calls("e13j-wait", [
-			{
-				id: "e13j-wait-1",
-				name: "delegate",
-				arguments: { action: "wait", agentId: e13jPreAgent.agentId, timeoutMs: 1000 },
-			},
-		]),
-		{
-			name: "e13j-wait-reply",
-			check: (request) => {
-				const waited = latestBatchResults(request).find((result) => result.toolName === "delegate");
-				if (waited?.isError) throw new Error(`the bounded wait on the writer failed: ${waited.text}`);
-			},
-			reply: { content: [{ type: "text", text: "The joined-teardown writer is still running." }] },
-		},
-	);
-	world.systemOne.enterPhase("e13j-wait", e4Judgments);
-	await withDeadline(trace, "E13J bounded wait", e13jSession.prompt("Wait briefly for the joined-teardown writer."));
+	await waitOnHeldWriter(world, e13jSession, e13jPreAgent.agentId, "e13j");
 	const e13jWatchPre = world.io.getWatcherSnapshot().filter((watcher) => watcher.path === dirname(e13jStorePath));
 	expect(
 		e13jWatchPre.length,
@@ -632,10 +654,9 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		world.io.consumedFaults.slice(-2),
 		"both faults fire in native teardown order: lease release, then observer close",
 	).toEqual(["e13j-release-unlink-fails", "e13j-watch-close-fails"]);
-	expect(
-		world.io.fileEntries().get(e13jStorePath),
-		"the failed unlink leaves the durable reservation bytes unchanged",
-	).toBe(e13jStoreBytes);
+	expect(world.io.peekFile(e13jStorePath), "the failed unlink leaves the durable reservation bytes unchanged").toBe(
+		e13jStoreBytes,
+	);
 	const e13jPost = e13jSession.getResourceSnapshot().workers;
 	expect(e13jPost?.reservations.heldLeases, "the retained lease is the original owner, fence and paths").toEqual(
 		e13jLeases,
@@ -738,32 +759,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		const [e13wStorePath, e13wStoreBytes] = e13wStore[0] ?? [];
 		if (e13wStorePath === undefined || e13wStoreBytes === undefined)
 			throw new Error("the E13W reservation store is not in the virtual tree");
-		// A granted writer registers no observer; the owner's observer exists only once a waiter subscribes to availability. A bounded wait on
-		// the running writer is that subscription: it times out by design and leaves the owner's observer registered for the joined teardown.
-		world.provider.enqueue(
-			"root",
-			calls("e13w-wait", [
-				{
-					id: "e13w-wait-1",
-					name: "delegate",
-					arguments: { action: "wait", agentId: e13wPreAgent.agentId, timeoutMs: 1000 },
-				},
-			]),
-			{
-				name: "e13w-wait-reply",
-				check: (request) => {
-					const waited = latestBatchResults(request).find((result) => result.toolName === "delegate");
-					if (waited?.isError) throw new Error(`the bounded wait on the writer failed: ${waited.text}`);
-				},
-				reply: { content: [{ type: "text", text: "The joined-teardown writer is still running." }] },
-			},
-		);
-		world.systemOne.enterPhase("e13w-wait", e4Judgments);
-		await withDeadline(
-			trace,
-			"E13W bounded wait",
-			e13wSession.prompt("Wait briefly for the joined-teardown writer."),
-		);
+		await waitOnHeldWriter(world, e13wSession, e13wPreAgent.agentId, "e13w");
 		const e13wWatchPre = world.io.getWatcherSnapshot().filter((watcher) => watcher.path === dirname(e13wStorePath));
 		expect(
 			e13wWatchPre.length,
@@ -809,7 +805,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		expect(e13wSettled.executingHolds, "the finished writer holds no execution before the fault").toEqual([]);
 		expect(e13wSettled.ownedProjectClaims, "the finished writer's claim is released before the fault").toEqual([]);
 		expect(
-			world.io.fileEntries().get(e13wStorePath) ?? "",
+			world.io.peekFile(e13wStorePath) ?? "",
 			"the released lease leaves the durable store before the fault",
 		).not.toContain(e13wLease.reservationId);
 		// Every observer on the store directory is registered by the coordinator, one per host workspace key, and each carries exactly its native change
@@ -899,7 +895,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		content: [{ type: "toolCall", id, name: "submit_report", arguments: { status: "completed", summary } }],
 		stopReason: "toolUse",
 	});
-	const e13rStoreText = (storePath: string): string => world.io.fileEntries().get(storePath) ?? "";
+	const e13rStoreText = (storePath: string): string => world.io.peekFile(storePath) ?? "";
 	const e13rHeldLeases = () => e13rSession.getResourceSnapshot().workers?.reservations.heldLeases ?? [];
 	world.provider.enqueue(
 		"root",
@@ -1269,7 +1265,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		let denial: ReturnType<typeof world.io.denyUntilCleared> | undefined;
 		const created = await world.createRootSession("root", { sessionManager: world.createSessionManager() });
 		const owner = created.session;
-		const storeText = (storePath: string): string => world.io.fileEntries().get(storePath) ?? "";
+		const storeText = (storePath: string): string => world.io.peekFile(storePath) ?? "";
 		const heldLeases = () => owner.getResourceSnapshot().workers?.reservations.heldLeases ?? [];
 		const report = (id: string, summary: string): ScriptedReply => ({
 			content: [{ type: "toolCall", id, name: "submit_report", arguments: { status: "completed", summary } }],
@@ -2820,9 +2816,8 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 	).toBe(world.systemOne.enabled ? 1 : 0);
 	// Production default window, asserted on its own: the short window below replaces it only for this session's ask tool.
 	expect(DEFAULT_OWNER_WAIT_TIMEOUT_MS, "the production owner window keeps its default").toBe(300_000);
-	// Short owner window, simulated: the native ask tool with a 1000 ms ownerWaitTimeoutMs replaces the built-in ask_question for this
-	// session. A question nobody answers stays open for that window, then resolves to the unanswered result. The presenter's gate is
-	// never released, so only the native deadline's abort can settle the presentation.
+	// Only the question's native deadline can abort this held presentation. Its clock is independent of other owners.
+	const ownerClock = new HarnessOwnerTimers(false);
 	const SHORT_OWNER_WAIT_MS = 1_000;
 	const DEADLINE_CALL_ID = "deadline-ask-1";
 	const deadlinePresented = createBarrier();
@@ -2835,6 +2830,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 			createAskQuestionToolDefinition({
 				sessionManager: deadlineManager,
 				ownerWaitTimeoutMs: SHORT_OWNER_WAIT_MS,
+				ownerWaitTimers: ownerClock,
 			}),
 		],
 	});
@@ -2883,14 +2879,18 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		},
 		reply: { answers: [], cancelled: true, reason: "interrupted", imageContents: [] },
 	});
-	const deadlineStarted = Date.now();
 	const deadlineTurn = deadlineAsk.session.prompt("Ask which limit applies once the owner window closes.");
 	await withDeadline(trace, "deadline question presented", deadlinePresented.promise);
+	expect(ownerClock.armedSnapshot()).toEqual([
+		expect.objectContaining({ delayMs: SHORT_OWNER_WAIT_MS, keepAlive: true }),
+	]);
+	expect(ownerClock.advance(SHORT_OWNER_WAIT_MS - 1)).toBe(0);
+	expect(await settlementState(deadlineTurn), "the presented question stays open until its last millisecond").toBe(
+		"pending",
+	);
+	expect(ownerClock.advance(1)).toBe(1);
 	await withDeadline(trace, "short owner window elapsed", deadlineTurn, 10_000);
-	expect(
-		Date.now() - deadlineStarted,
-		"the owner window elapsed in full: the presented question waited the short native window before it settled",
-	).toBeGreaterThanOrEqual(SHORT_OWNER_WAIT_MS - 100);
+	expect(ownerClock.armedDelays()).toEqual([]);
 	await withDeadline(trace, "deadline presentation settled", world.humanInput.join());
 	expect(
 		getLatestHumanInputSnapshots(deadlineAsk.sessionManager).find(

@@ -21,11 +21,12 @@ import { boundedUtf8Text } from "../util/bounded-line.ts";
 import {
 	isNonNegativeFinite,
 	isNonNegativeSafeInteger,
+	isOneOf,
 	isPlainRecord,
 	isPositiveSafeInteger,
 	isSha256Hex,
 } from "../util/value-guards.ts";
-import { type CapabilityFacts, COMMIT_SHA, isOneOf, parseCapabilityFacts, WIRE_WORD } from "./capabilities.ts";
+import { type CapabilityFacts, COMMIT_SHA, parseCapabilityFacts, WIRE_WORD } from "./capabilities.ts";
 import { WIRE_ID } from "./protocol.ts";
 
 export const CAP_FEATURE = "cap/1";

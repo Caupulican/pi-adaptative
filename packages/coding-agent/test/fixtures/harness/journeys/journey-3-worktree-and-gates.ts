@@ -1419,9 +1419,9 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		};
 	};
 	const e10ToolResultError = (toolCallId: string): boolean | undefined => {
-		for (const [path, content] of world.io.fileEntries()) {
+		for (const path of world.io.filePaths()) {
 			if (!path.includes("worker-conversations") || !path.endsWith(".jsonl")) continue;
-			for (const line of content.split("\n")) {
+			for (const line of world.io.peekFile(path)!.split("\n")) {
 				if (!line.includes(toolCallId)) continue;
 				// The persisted entry wraps its message; the message itself carries the role, call id and error flag.
 				const entry = JSON.parse(line) as ConversationRecord & { readonly message?: ConversationRecord };
@@ -1970,8 +1970,8 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	// transaction is the only durable record. Each reconcile is checked against the raw persisted epoch, transaction and event
 	// log: the first on its own, the second against the first's bytes. No session getter stands in for persisted state here.
 	const e12Record = (name: string): string | undefined => {
-		for (const [path, content] of world.io.fileEntries()) {
-			if (basename(path) === name) return content;
+		for (const path of world.io.filePaths()) {
+			if (basename(path) === name) return world.io.peekFile(path);
 		}
 		return undefined;
 	};

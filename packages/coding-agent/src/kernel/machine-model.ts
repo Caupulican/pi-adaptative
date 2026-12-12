@@ -5,13 +5,13 @@
  * types, and the projection of an explored graph onto a `MachineDefinition`. Exploration lives in
  * `machine-model-explore.ts`. Nothing here reads a clock or randomness, and nothing here depends on a package.
  *
- * Two rules belong to the model author, because the checker cannot see them: `apply` returns new states and never mutates
- * its argument (the explorer detects a mutation after the fact, it does not prevent one), and a multiset such as frames in
- * flight is stored in one normalized order, because the encoding keeps array order.
+ * Guards and transitions are pure functions of the state value. The explorer shares their results between paths.
+ * Actions leave their input intact. The explorer checks this after expansion. Models keep multisets such as frames
+ * in flight in a consistent order because the canonical encoding preserves array order.
  */
 
 import type { MachineDefinition } from "./machine-spec.ts";
-import { strictCanonicalJson } from "./utils/strict-canonical-json.ts";
+import { createCanonicalJsonEncoder } from "./utils/strict-canonical-json.ts";
 import { duplicateStrings, isPlainRecord } from "./utils/value-guards.ts";
 
 /** One step the model can take. `apply` returns one successor, or several for a nondeterministic step. */
@@ -218,9 +218,16 @@ export function crash<V>(spec: ModelSpec<V>, actor: string, state: V): V {
  * flatten (undefined, NaN, a Map, a Set, a class instance, a symbol key) is an error here, because two different states
  * would otherwise share one key and the search would prune one of them without a word.
  */
+export function createStateEncoder(): (state: unknown) => string {
+	const encode = createCanonicalJsonEncoder();
+	return (state) => {
+		if (!isPlainRecord(state)) throw new Error("a model state must be a plain object");
+		return encode(state);
+	};
+}
+
 export function encodeState(state: unknown): string {
-	if (!isPlainRecord(state)) throw new Error("a model state must be a plain object");
-	return strictCanonicalJson(state);
+	return createStateEncoder()(state);
 }
 
 /**

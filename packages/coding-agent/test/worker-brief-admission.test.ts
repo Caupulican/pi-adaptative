@@ -30,33 +30,40 @@ import { reducePlanEvent } from "../src/core/plan/plan-reducer.ts";
 import { MAX_JOB_INSTRUCTIONS_BYTES, MIN_JOB_DEADLINE_MS, parseJobFrame } from "../src/core/remote/job-protocol.ts";
 import { parseRoutineToolInput } from "../src/core/routines/routine-tool.ts";
 import { resolveWorkerDelegationSettings } from "../src/core/settings/worker-delegation-settings.ts";
-import { createDelegateToolDefinition } from "../src/core/tools/delegate.ts";
+import { createDelegateToolDefinition, type DelegateToolDependencies } from "../src/core/tools/delegate.ts";
 import { inboxReplyPageJson } from "../src/core/tools/delegate-inbox-page.ts";
 import { delegateValidationCorrection } from "../src/core/tools/delegate-rejections.ts";
 import { createPlanToolDefinition } from "../src/core/tools/plan.ts";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 
 it("delivers a long task alias as the original content at the dispatch limit", async () => {
-	const runWorkerDelegation = vi.fn(async () => ({ started: false }));
+	const startWorkerDelegation = vi.fn<DelegateToolDependencies["startWorkerDelegation"]>().mockResolvedValue({
+		started: true,
+		record: { type: "worker", status: "queued", agentId: "worker", laneId: "lane" },
+	});
 	const tool = wrapToolDefinition(
-		createDelegateToolDefinition({ caller: { kind: "session_root" }, runWorkerDelegation }),
+		createDelegateToolDefinition({ caller: { kind: "session_root" }, startWorkerDelegation }),
 	);
 	const task = "x".repeat(MAX_WORKER_BRIEF_CHARS);
 	const args = { action: "start" as const, task };
 	expect(validateToolArguments(tool, { type: "toolCall", id: "brief", name: "delegate", arguments: args })).toBe(args);
-	await tool.execute("brief", args);
-	expect(runWorkerDelegation).toHaveBeenCalledWith(expect.objectContaining({ instructions: task }));
+	const { signal } = new AbortController();
+	const result = await tool.execute("brief", args, signal);
+	expect(startWorkerDelegation).toHaveBeenCalledWith(expect.objectContaining({ instructions: task }), signal);
+	expect(result.details).toMatchObject({ started: true, agentId: "worker", laneId: "lane", h: ["QUEUED"] });
+	expect(result.details).not.toHaveProperty("modelPinBypass");
+	expect(result.content[0]).toMatchObject({ text: expect.stringContaining("terminal handoff") });
 });
 
 it("screens caller scope and normalized recipient identity before dispatch", async () => {
-	const runWorkerDelegation = vi.fn(async () => ({ started: false }));
+	const startWorkerDelegation = vi.fn<DelegateToolDependencies["startWorkerDelegation"]>();
 	const rootOnly = vi.fn((): never => {
 		throw new Error("worker reached a root-only operation");
 	});
 	const worker = wrapToolDefinition(
 		createDelegateToolDefinition({
 			caller: { kind: "worker", agentId: "w" },
-			runWorkerDelegation,
+			startWorkerDelegation,
 			status: { getLaneRecords: rootOnly, getWorkerClaimSnapshot: rootOnly, acknowledgeWorkerReview: rootOnly },
 			profileWriter: { inspectTaskProfileOptions: rootOnly, createTaskProfile: rootOnly },
 			workerAgentControl: {
@@ -78,7 +85,7 @@ it("screens caller scope and normalized recipient identity before dispatch", asy
 		expect((await worker.execute("scope", { action })).details).toMatchObject({ skipReason: "action_unavailable" });
 	}
 	const root = wrapToolDefinition(
-		createDelegateToolDefinition({ caller: { kind: "session_root" }, runWorkerDelegation }),
+		createDelegateToolDefinition({ caller: { kind: "session_root" }, startWorkerDelegation }),
 	);
 	const args = {
 		action: "start" as const,
@@ -89,18 +96,22 @@ it("screens caller scope and normalized recipient identity before dispatch", asy
 	expect((await root.execute("same", args)).details).toMatchObject({ skipReason: "worker_parallel_intent_invalid" });
 	expect(args.agentId).toBe(" w ");
 	expect(rootOnly).not.toHaveBeenCalled();
-	expect(runWorkerDelegation).not.toHaveBeenCalled();
+	expect(startWorkerDelegation).not.toHaveBeenCalled();
 });
 
 it("keeps the named replay key off the compatible retry and retains the original task", async () => {
-	const runWorkerDelegation = vi
-		.fn()
+	const startWorkerDelegation = vi
+		.fn<DelegateToolDependencies["startWorkerDelegation"]>()
 		.mockResolvedValueOnce({ started: false, skipReason: "worker_reuse_overrides_incompatible" })
-		.mockResolvedValueOnce({ started: true, record: { agentId: "other", laneId: "new" } });
+		.mockResolvedValueOnce({
+			started: true,
+			record: { type: "worker", status: "running", agentId: "other", laneId: "new", modelRef: "test/review" },
+			modelPinBypass: "explorer",
+		});
 	const tool = wrapToolDefinition(
 		createDelegateToolDefinition({
 			caller: { kind: "session_root" },
-			runWorkerDelegation,
+			startWorkerDelegation,
 			workerAgentControl: {} as WorkerAgentControlPort,
 			resolveMessageReplayScope: () => ({ sessionId: "s", branchId: "b" }),
 		}),
@@ -109,13 +120,20 @@ it("keeps the named replay key off the compatible retry and retains the original
 		action: "start",
 		agentId: " w ",
 		instructions: " Read ",
+		model: { provider: "test", modelId: "review" },
 		readOnly: true,
 		requirementId: " a ",
 		requirementIds: [" b "],
 	});
-	expect(result.details).toMatchObject({ started: true, agentId: "other" });
-	expect(runWorkerDelegation).toHaveBeenCalledTimes(2);
-	const [[named], [retry]] = runWorkerDelegation.mock.calls;
+	expect(result.details).toMatchObject({
+		started: true,
+		agentId: "other",
+		laneId: "new",
+		modelRef: "test/review",
+		modelPinBypass: "explorer",
+	});
+	expect(startWorkerDelegation).toHaveBeenCalledTimes(2);
+	const [[named], [retry]] = startWorkerDelegation.mock.calls;
 	expect(named).toMatchObject({
 		reuseAgentId: "w",
 		messageReplayKey: expect.any(String),
@@ -407,6 +425,10 @@ it("applies pending approvals to atomic and separate queues and rechecks live le
 		const restored = projectionFromSnapshot(stored, snapshot.lastOrdinal);
 		expect(restored.notifications[notice.notificationId]?.status).toBe("pending");
 		expect(restored.notifications["approval-requested:second"]?.status).toBe("delivered");
+		const withCheckpoint = structuredClone(stored);
+		const running = withCheckpoint.attempts as Record<string, { checkpointIds: string[] }>;
+		running[attemptId]!.checkpointIds.push("missing-child");
+		expect(() => projectionFromSnapshot(withCheckpoint, snapshot.lastOrdinal)).toThrow("cross-attempt checkpoint");
 		const entries = stored.attempts as Record<string, { grant: { taskId: string } }>;
 		entries[attemptId]!.grant.taskId = "other";
 		expect(() => projectionFromSnapshot(stored, snapshot.lastOrdinal)).toThrow("inconsistent grant");
@@ -487,7 +509,7 @@ it("retains a long dispatch across journal replay, compaction and restart withou
 		for (const [field, id, childList, error] of [
 			["objectives", objectiveId, "taskIds", "unknown or cross-objective task"],
 			["tasks", taskId, "attemptIds", "unknown or cross-task attempt"],
-			["attempts", attempt.attemptId, "checkpointIds", "cross-attempt checkpoint"],
+			["attempts", attempt.attemptId, "checkpointIds", "contains live execution state"],
 		] as const) {
 			const broken = structuredClone(snapshot.projection);
 			const rows = broken[field] as Record<string, Record<string, string[]>>;
@@ -613,12 +635,15 @@ it("keeps parentCwd readable alongside cross-repo workspacePath and exposes read
 	expect(explicitPlan.readPaths).toEqual([siblingCwd]);
 	expect(explicitPlan.readConfined).toBe(true);
 
-	const runWorkerDelegation = vi.fn(async () => ({ started: false }));
+	const startWorkerDelegation = vi.fn<DelegateToolDependencies["startWorkerDelegation"]>().mockResolvedValue({
+		started: false,
+		skipReason: "worker_dispatch_queue_full",
+	});
 	const tool = wrapToolDefinition(
 		createDelegateToolDefinition({
 			caller: { kind: "session_root" },
 			getDispatchCwd: () => parentCwd,
-			runWorkerDelegation,
+			startWorkerDelegation,
 		}),
 	);
 	const args = {
@@ -628,14 +653,15 @@ it("keeps parentCwd readable alongside cross-repo workspacePath and exposes read
 		instructions: "Inspect both repositories.",
 	};
 	expect(validateToolArguments(tool, { type: "toolCall", id: "rp", name: "delegate", arguments: args })).toBe(args);
-	await tool.execute("rp", args);
-	expect(runWorkerDelegation).toHaveBeenCalledWith(
+	expect((await tool.execute("rp", args)).details).toMatchObject({ skipReason: "worker_dispatch_queue_full" });
+	expect(startWorkerDelegation).toHaveBeenCalledWith(
 		expect.objectContaining({
 			authority: expect.objectContaining({
 				path: "../BinaryAnalysis-fixture",
 				readPaths: [parentCwd, siblingCwd],
 			}),
 		}),
+		undefined,
 	);
 });
 
@@ -654,7 +680,7 @@ it("accepts delegate transcript envelopes up to 48 KiB messages / 64 KiB control
 	const tool = wrapToolDefinition(
 		createDelegateToolDefinition({
 			caller: { kind: "session_root" },
-			runWorkerDelegation: async () => ({ started: false }),
+			startWorkerDelegation: vi.fn<DelegateToolDependencies["startWorkerDelegation"]>(),
 			workerAgentControl: { readWorkerAgentTranscript } as unknown as WorkerAgentControlPort,
 		}),
 	);

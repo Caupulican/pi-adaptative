@@ -10,6 +10,7 @@ import {
 	type RuntimeWorkLease,
 } from "./runtime-generation-admission.ts";
 import { joinShutdownOperations, settleWithinShutdownBudget } from "./session-shutdown.ts";
+import type { TimerPort } from "./util/timer-port.ts";
 import type { WaitStatusEvent } from "./util/wait.ts";
 
 export class SessionRuntimeAdmissionController {
@@ -17,16 +18,19 @@ export class SessionRuntimeAdmissionController {
 	private readonly report: (event: WaitStatusEvent) => void;
 	private readonly closed = new AbortController();
 	private readonly bundleLease: SessionBundleLease | undefined;
+	private readonly releaseTimers: TimerPort | undefined;
 	private readonly lateWork = new Set<Promise<void>>();
 
 	constructor(
 		admission: RuntimeGenerationAdmission,
 		report: (event: WaitStatusEvent) => void,
 		bundleLease?: SessionBundleLease,
+		releaseTimers?: TimerPort,
 	) {
 		this.admission = admission;
 		this.report = report;
 		this.bundleLease = bundleLease;
+		this.releaseTimers = releaseTimers;
 	}
 
 	/** Work that outlived its bounded quit wait keeps the bundle protected until it has physically ended. */
@@ -41,11 +45,17 @@ export class SessionRuntimeAdmissionController {
 
 	async settleForClose(label: string, pending: Promise<void>, afterTimeout?: () => Promise<void>): Promise<boolean> {
 		let settled = true;
-		await settleWithinShutdownBudget(label, pending, undefined, (work) => {
-			settled = false;
-			this.holdBundleUntil(afterTimeout?.() ?? work, label);
-			process.emitWarning(`${label} is still settling after session shutdown`);
-		});
+		await settleWithinShutdownBudget(
+			label,
+			pending,
+			undefined,
+			(work) => {
+				settled = false;
+				this.holdBundleUntil(afterTimeout?.() ?? work, label);
+				process.emitWarning(`${label} is still settling after session shutdown`);
+			},
+			this.releaseTimers,
+		);
 		return settled;
 	}
 

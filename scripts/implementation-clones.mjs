@@ -466,10 +466,12 @@ export function scanImplementations(root, candidates, { retainSource = false } =
 			const count = (frequency.get(call) ?? 0) + (regional.get(call) ?? 0);
 			return count > 1 && count <= ceiling;
 		});
-		for (const calls of [distinctive, combined, ...unit.protocols]) {
+		const chains = [distinctive, ...unit.protocols];
+		if (combined.length !== distinctive.length || combined.some((call, i) => call !== distinctive[i])) chains.splice(1, 0, combined);
+		for (const calls of chains) {
 			for (let i = 2; i < calls.length; i++) {
-				const steps = calls.slice(i - 2, i + 1);
-				if (new Set(steps).size === 3) group(workflows, JSON.stringify(steps), unit);
+				const first = calls[i - 2], middle = calls[i - 1], last = calls[i];
+				if (first !== middle && first !== last && middle !== last) group(workflows, JSON.stringify([first, middle, last]), unit);
 			}
 		}
 	}

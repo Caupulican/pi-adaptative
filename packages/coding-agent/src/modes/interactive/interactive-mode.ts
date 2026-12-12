@@ -71,7 +71,6 @@ import {
 } from "../../presentation/theme/theme.ts";
 import { getEditorTheme, getMarkdownTheme, theme } from "../../presentation/theme-model.ts";
 import { resolvePath } from "../../utils/paths.ts";
-import { ensureTool } from "../../utils/tools-manager.ts";
 import { AuthDialogsController } from "./auth-dialogs-controller.ts";
 import { AutoLearnController } from "./auto-learn-controller.ts";
 import * as autocompleteProvider from "./autocomplete-provider.ts";
@@ -216,7 +215,7 @@ export class InteractiveMode {
 	private editor: EditorComponent;
 	private autocompleteProvider: AutocompleteProvider | undefined;
 	private autocompleteProviderWrappers: AutocompleteProviderFactory[] = [];
-	private fdPath: string | undefined;
+	private startupTools?: ReturnType<typeof startupChecks.startInteractiveTools>;
 	private editorContainer: Container;
 	private overlayHost: EditorOverlayHost;
 	private footer: FooterComponent;
@@ -385,6 +384,7 @@ export class InteractiveMode {
 				runtimeHost: this.runtimeHost,
 				ui: this.ui,
 				isShutdownRequested: () => this.shutdownRequested,
+				stopStartupTools: () => this.stopStartupTools(),
 				stop: () => this.stop(),
 				formatResumeCommand: () => formatResumeCommand(this.sessionManager),
 				showStatus: (message) => this.showStatus(message),
@@ -696,7 +696,6 @@ export class InteractiveMode {
 		return this.botTeamChat?.getActiveContainer() ?? this.chatContainer;
 	}
 
-	// Thin delegate: the base-provider seam that setupAutocompleteProvider calls, kept as a method so it can be replaced.
 	private createBaseAutocompleteProvider(): AutocompleteProvider {
 		return autocompleteProvider.createBaseAutocompleteProvider({
 			session: this.session,
@@ -704,7 +703,7 @@ export class InteractiveMode {
 			sessionManager: this.sessionManager,
 			modelRegistry: this.modelRegistry,
 			extensionRunner: this.extensionRunner,
-			fdPath: this.fdPath,
+			fdPath: this.startupTools?.fdPath,
 		});
 	}
 
@@ -771,13 +770,15 @@ export class InteractiveMode {
 			return;
 		}
 
-		// Load changelog (only show new entries, skip for resumed sessions)
 		this.changelogMarkdown = this.getChangelogForDisplay();
-
-		// Ensure required discovery tools now; optional helpers warm up in the background.
-		const [fdPath] = await Promise.all([ensureTool("fd"), ensureTool("rg")]);
-		for (const tool of ["jq", "jscpd", "bw"] as const) void ensureTool(tool).catch(() => {});
-		this.fdPath = fdPath;
+		this.startupTools = startupChecks.startInteractiveTools(
+			() => this.isInitialized && !this.signals.isShuttingDown && !this.shutdownRequested,
+			() => {
+				if (this.autocompleteProvider) this.setupAutocompleteProvider();
+			},
+			(message) => this.showWarning(message),
+			this.options.terminalWarnings,
+		);
 
 		if (this.session.scopedModels.length > 0 && (this.options.verbose || !this.settingsManager.getQuietStartup())) {
 			const modelList = this.session.scopedModels
@@ -793,9 +794,6 @@ export class InteractiveMode {
 			console.log(theme.fg("dim", interfaceText().interactive.startup.modelScope(modelList, cycleHint)));
 		}
 
-		// Add header container as first child
-
-		// Add header with keybindings from config (unless silenced)
 		if (this.options.verbose || !this.settingsManager.getQuietStartup()) {
 			const logo = theme.bold(theme.fg("accent", APP_NAME)) + theme.fg("dim", ` v${this.version}`);
 
@@ -807,12 +805,10 @@ export class InteractiveMode {
 				0,
 			);
 
-			// Setup UI layout
 			this.headerContainer.addChild(new Spacer(1));
 			this.headerContainer.addChild(this.builtInHeader);
 			this.headerContainer.addChild(new Spacer(1));
 		} else {
-			// Minimal header when silenced
 			this.builtInHeader = new Text("", 0, 0);
 			this.headerContainer.addChild(this.builtInHeader);
 		}
@@ -822,14 +818,12 @@ export class InteractiveMode {
 		// Initialize extensions first so resources are shown before messages
 		await this.rebindCurrentSession();
 
-		// Register extensions-changed listener for live reload UI refresh
 		this.subscribeToExtensionsChanged();
 
 		// Render initial messages AFTER showing loaded resources
 		await this.renderInitialMessages();
 		this.renderProjectTrustWarningIfNeeded();
 
-		// Set up theme file watcher
 		onThemeChange(() => {
 			this.ui.invalidate();
 			this.updateEditorBorderColor();
@@ -2690,6 +2684,10 @@ export class InteractiveMode {
 		reportCommands.checkDaxnutsEasterEgg({ chatContainer: this.chatContainer, ui: this.ui }, model);
 	}
 
+	stopStartupTools(): Promise<void> | undefined {
+		return this.startupTools?.stop();
+	}
+
 	stop(): void {
 		const wasInitialized = this.isInitialized;
 		this.isInitialized = false;
@@ -2704,6 +2702,7 @@ export class InteractiveMode {
 			}
 		};
 		this.subscriptionGeneration++;
+		attempt(() => this.stopStartupTools());
 		attempt(() => this.events.discardToolProgress());
 		attempt(() => this.unsubscribeHumanInputActivity?.());
 		this.unsubscribeHumanInputActivity = undefined;

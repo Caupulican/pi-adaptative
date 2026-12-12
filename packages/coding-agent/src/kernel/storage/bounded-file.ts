@@ -225,7 +225,7 @@ function* boundedFileChunks(
 		totalBytes += bytesRead;
 	}
 	if ((yield { buffer: Buffer.allocUnsafe(1), position: totalBytes }) > 0) return undefined;
-	return Buffer.concat(chunks, totalBytes);
+	return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
 }
 
 async function readFileHandleBounded(
@@ -262,7 +262,7 @@ export function readFileDescriptorBoundedSync(
 	return next.value;
 }
 
-/** Bounded, version-stable text read for small durable state files. */
+/** Bound a stable read by the opened size. Even one additional byte means the snapshot changed. */
 export function readBoundedFileSync(
 	filePath: string,
 	maxBytes: number,
@@ -275,7 +275,7 @@ export function readBoundedFileSync(
 		label,
 		(fileDescriptor, before) => {
 			if (before.size > maxBytes) throw new BoundedReadError(`${label} exceeds its byte limit.`, "limit");
-			const content = readFileDescriptorBoundedSync(fileDescriptor, maxBytes, options);
+			const content = readFileDescriptorBoundedSync(fileDescriptor, before.size, options);
 			if (!content || content.byteLength !== before.size) {
 				throw new FileSnapshotChangedError(`${label} changed while it was being read.`);
 			}
@@ -298,7 +298,7 @@ export function readBoundedTextFileSync(
 export function readOptionalBoundedTextFileSync(filePath: string, maxBytes: number, label: string): string | undefined {
 	validateByteLimit(maxBytes);
 	try {
-		lstatSync(filePath);
+		if (!lstatSync(filePath, { throwIfNoEntry: false })) return undefined;
 	} catch (error) {
 		return ignoreMissing(error);
 	}
@@ -413,7 +413,7 @@ async function readFileSnapshot(
 		if (consistency === "current-path") assertOpenedPathVersion(pathBefore, before, label);
 		else assertRegularFile(before, label);
 		if (before.size > maxBytes) throw new BoundedReadError(`${label} exceeds its byte limit.`, "limit");
-		const content = await readFileHandleBounded(fileHandle, maxBytes, options);
+		const content = await readFileHandleBounded(fileHandle, before.size, options);
 		const after = await fileHandle.stat();
 		const pathAfter = await lstatAsync(filePath);
 		if (consistency === "current-path") {

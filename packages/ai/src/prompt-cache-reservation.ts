@@ -6,6 +6,8 @@
  * idempotent.
  */
 
+import { SYSTEM_TIMER_PORT, type TimerPort } from "./timer-port.ts";
+
 export interface PromptCacheWriteReservation {
 	release(written?: boolean): void;
 }
@@ -32,7 +34,11 @@ export const markSharedWorkerPrefix = (context: object): void => {
 };
 export const hasSharedWorkerPrefix = (context: object): boolean => sharedWorkerPrefixes.has(context);
 
-export async function acquirePromptCacheWrite(key: string, signal?: AbortSignal): Promise<PromptCacheWriteReservation> {
+export async function acquirePromptCacheWrite(
+	key: string,
+	signal?: AbortSignal,
+	timers: TimerPort = SYSTEM_TIMER_PORT,
+): Promise<PromptCacheWriteReservation> {
 	signal?.throwIfAborted();
 	if ((warmPrefixes.get(key) ?? 0) > Date.now()) return notHeld;
 	warmPrefixes.delete(key);
@@ -45,7 +51,7 @@ export async function acquirePromptCacheWrite(key: string, signal?: AbortSignal)
 	const { waiters } = flight;
 	const wake = await new Promise<PrefixWake>((resolve, reject) => {
 		const detach = () => {
-			clearTimeout(timer);
+			timers.clearTimeout(timer);
 			signal?.removeEventListener("abort", abort);
 			const index = waiters.indexOf(onWake);
 			if (index !== -1) waiters.splice(index, 1);
@@ -58,8 +64,7 @@ export async function acquirePromptCacheWrite(key: string, signal?: AbortSignal)
 			detach();
 			reject(signal?.reason);
 		};
-		const timer = setTimeout(() => onWake("released"), SHARED_PREFIX_WAIT_MS);
-		timer.unref?.();
+		const timer = timers.setTimeout(() => onWake("released"), SHARED_PREFIX_WAIT_MS);
 		waiters.push(onWake);
 		signal?.addEventListener("abort", abort, { once: true });
 		// Close the race between the initial throwIfAborted() and listener registration.

@@ -144,7 +144,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/storage/realpath.ts` | Resolve local paths through the last existing ancestor, including dangling links. |
 | `kernel/storage/win32-transient-fs.ts` | (no header comment) |
 | `kernel/tagged-view.ts` | Value primitives of the tagged model views the host renders from its records (the tool-failure ledger, the host injections in `core/comms/host-injection-records.ts`). |
-| `kernel/timer-port.ts` | The clock and timers of a recovery, retry or watchdog alarm. |
+| `kernel/timer-port.ts` | Session alarms and bounded waits run on the same timer port as provider requests. |
 | `kernel/tool-call-arguments.ts` | The arguments a tool call runs with. |
 | `kernel/tool-call-batch.ts` | Carries the assistant batch on the invocation signal without changing arguments or requiring a Node runtime. |
 | `kernel/tool-failure-code.ts` | (no header comment) |

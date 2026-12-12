@@ -79,10 +79,11 @@ it.skipIf(process.platform === "win32")(
 		writeFileSync(join(root, "bad.jsonl"), "invalid");
 		writeFileSync(join(root, "keep.json"), "unrelated");
 		const script = new URL("../scripts/migrate-sessions.sh", import.meta.url);
-		const run = (args: string[]) =>
+		const options = { encoding: "utf8", timeout: 10_000, stdio: "pipe" } as const;
+		const run = (args: string[], agentDir = root) =>
 			execFileSync("bash", [fileURLToPath(script), ...args], {
-				encoding: "utf8",
-				env: { ...process.env, PI_AGENT_DIR: root },
+				...options,
+				env: { ...process.env, PI_AGENT_DIR: agentDir },
 			});
 		expect(
 			execFileSync(
@@ -93,25 +94,18 @@ it.skipIf(process.platform === "win32")(
 					root,
 					"--dry-run",
 				],
-				{
-					cwd: root,
-					encoding: "utf8",
-					env: process.env,
-				},
+				{ ...options, cwd: root },
 			),
 		).toContain("Migrated: 2\nSkipped:  1");
 		expect(run(["--dry-run"])).toContain("Migrated: 2\nSkipped:  1");
-		for (const args of [["--dryrun"], ["--dry-run", "extra"]]) expect(() => run(args)).toThrow();
+		for (const args of [["--dryrun"], ["--dry-run", "extra"]])
+			expect(() => run(args)).toThrow("Usage: migrate-sessions.sh [--dry-run]");
 		expect(readdirSync(root).sort()).toEqual(["bad.jsonl", "first.jsonl", "keep.json", "second.jsonl"]);
 		expect(run([])).toContain("Migrated: 2\nSkipped:  1");
 		expect(readdirSync(root).sort()).toEqual(["bad.jsonl", "keep.json", "sessions"]);
 		expect(readdirSync(join(root, "sessions", "--project--")).sort()).toEqual(["first.jsonl", "second.jsonl"]);
-		expect(
-			execFileSync("bash", [fileURLToPath(script)], {
-				encoding: "utf8",
-				env: { ...process.env, PI_AGENT_DIR: join(root, "missing") },
-			}),
-		).toContain(`No session files found in ${join(root, "missing")}`);
+		const missing = join(root, "missing");
+		expect(run([], missing)).toContain(`No session files found in ${missing}`);
 	},
 );
 

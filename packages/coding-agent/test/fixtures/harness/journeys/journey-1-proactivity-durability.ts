@@ -7,32 +7,25 @@ import { calls, createBarrier, type ScriptedRequest, text } from "../scripted-pr
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { runJourney1LegacyProactiveImport } from "./journey-1-proactivity-legacy.ts";
 import { runJourney1ProactiveUpgrade } from "./journey-1-proactivity-upgrade.ts";
-import { icmContinuousSettings, icmContinuousStore, icmReadContinuousRecords, icmWaitForChatIdle } from "./shared.ts";
+import {
+	icmContinuousSettings,
+	icmContinuousStore,
+	icmReadContinuousRecords,
+	icmWaitForChatIdle,
+	registerCompactionTracks,
+} from "./shared.ts";
 
 /** Accepted notes survive the process; only their chosen consumer may settle them. */
 export async function runJourney1ProactivityDurability(world: HarnessWorld): Promise<void> {
 	const rootRequests = () => world.provider.requests.filter((request) => request.model.id === "root").length;
 	for (const delivery of ["turn", "note"] as const) {
-		const tracks: string[] = [];
 		let releaseConsumer: (() => void) | undefined;
-		for (let size = 1; size <= 64; size *= 2)
-			for (let first = 0; first + size <= 64; first += size) {
-				const task =
-					size === 1
-						? `Compaction: compress message ${first} into`
-						: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-				const name = `proactive-${delivery}-durability-compaction-${first}+${size}`;
-				tracks.push(name);
-				world.provider.enqueueTrack(
-					name,
-					"worker-c",
-					(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-					{
-						...text(name, "The owner discussed pending work and received a proactive reminder."),
-						optional: true,
-					},
-				);
-			}
+		const tracks = registerCompactionTracks(
+			world,
+			`proactive-${delivery}-durability-compaction`,
+			64,
+			"The owner discussed pending work and received a proactive reminder.",
+		);
 		try {
 			const agentDir = `${world.agentDir}-proactive-durable-${delivery}`;
 			const settings = icmContinuousSettings("worker-c", {

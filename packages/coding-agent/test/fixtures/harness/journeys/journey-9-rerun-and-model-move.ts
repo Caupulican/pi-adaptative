@@ -17,6 +17,7 @@ import {
 	recordedOutcome,
 	saveJ9Profile,
 	scriptRequirementCheckSpawn,
+	stalledWorkerAttempt,
 	taskForInstructions,
 	workerReport,
 } from "./journey-9-shared.ts";
@@ -415,7 +416,7 @@ async function runRerunThenModelMoveSubleg(world: HarnessWorld): Promise<void> {
 
 async function runTimeExhaustedSameThinkingSubleg(world: HarnessWorld): Promise<void> {
 	const trace = world.trace;
-	const stallAttempt1 = createBarrier();
+	const stallAttempt1 = stalledWorkerAttempt(world, 2_000);
 	const accepted = createBarrier();
 	const reported = createBarrier();
 	const recorded: Outcome[] = [];
@@ -504,6 +505,7 @@ async function runTimeExhaustedSameThinkingSubleg(world: HarnessWorld): Promise<
 			gate: stallAttempt1.promise,
 			check: (request) => {
 				expect(requestReasoning(request), "attempt 1 starts at thinking low").toBe("low");
+				stallAttempt1.check(request);
 			},
 			reply: {
 				content: [{ type: "text", text: "Unreachable: wall-clock cap aborts attempt 1 first." }],
@@ -537,6 +539,7 @@ async function runTimeExhaustedSameThinkingSubleg(world: HarnessWorld): Promise<
 			},
 		});
 		await withDeadline(trace, "J9 leg 5 time turn", session.prompt(TIME_PROMPT));
+		await stallAttempt1.expire();
 		await withDeadline(trace, "J9 leg 5 time E0", accepted.promise);
 		if (recorded.at(-1)?.ladder.exit === "E0") {
 			await withDeadline(trace, "J9 leg 5 time handoff", reported.promise);

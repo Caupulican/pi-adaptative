@@ -76,7 +76,10 @@ function exitRestartFailed(failures: readonly unknown[]): never {
 }
 
 /** SDK/RPC hosts do not gain process replacement authority from a tool call. */
-export async function bindInteractiveRuntimeRestart(runtime: AgentSessionRuntime, stopHost: () => void): Promise<void> {
+export async function bindInteractiveRuntimeRestart(
+	runtime: AgentSessionRuntime,
+	stopHost: () => Promise<void>,
+): Promise<void> {
 	const channel = getRuntimeChildChannel();
 	if (!channel || isWorkerSession()) return;
 	const resource: AgentSessionRuntimeResource = {
@@ -98,7 +101,7 @@ export async function bindInteractiveRuntimeRestart(runtime: AgentSessionRuntime
 						);
 					},
 					shutdown: async () => {
-						stopHost();
+						await stopHost();
 						await runtime.dispose();
 					},
 					exitHandedOff: () => exitProcess(0, "restart"),

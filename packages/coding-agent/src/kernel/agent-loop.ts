@@ -2468,7 +2468,7 @@ async function executeAndFinalizePreparedToolCall(
 	const callForm = toolCallHandoff(prepared.form, config, prepared.foregroundBarrier);
 	const executionAbort = callForm.canHandOff ? createLinkedToolAbort(foregroundSignal) : undefined;
 	const executionSignal = bindToolCallBatch(executionAbort?.signal ?? foregroundSignal, assistantMessage.content);
-	const startedAt = Date.now();
+	const startedAt = callForm.timers.now();
 	let emitForegroundUpdates = true;
 	const completion = (async (): Promise<FinalizedToolCallOutcome> => {
 		let settled: { value: FinalizedToolCallOutcome } | { failure: unknown };
@@ -2566,7 +2566,7 @@ async function executeAndFinalizePreparedToolCall(
 			context: currentContext,
 			executionContext: prepared.binding?.executionContext,
 			...callForm.trigger(outcome.kind === "manual"),
-			elapsedMs: Math.max(0, Date.now() - startedAt),
+			elapsedMs: Math.max(0, callForm.timers.now() - startedAt),
 			completion: handedOffCompletion,
 			cancel: executionAbort.cancel,
 		});

@@ -8,6 +8,7 @@ import {
 } from "../../kernel/index.ts";
 import type { RequestPreflightContext } from "../../kernel/loop-config.ts";
 import { estimateProviderRequestTokens } from "../../kernel/provider-request-estimator.ts";
+import type { TimerPort } from "../../kernel/timer-port.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { createLaneToolSurface, type LaneToolSurface } from "../autonomy/lane-tool-surface.ts";
 import { affordableOutputTokenLimit } from "../cost-guard.ts";
@@ -33,6 +34,7 @@ const MAX_TOTAL_RESULT_BYTES = 16 * 1024;
 const NOTE_RESULT_RESERVE_BYTES = 512;
 
 interface InvestigationOptions {
+	timers: TimerPort;
 	model: Model<Api>;
 	/** Whether spend on `model` is metered (`isMeteredSpend`): the grant's `maxMeteredCostUsd` then holds it too. */
 	metered: boolean;
@@ -85,7 +87,7 @@ export class ProactivityInvestigation {
 	private totalBytes = 0;
 	private failure: Error | undefined;
 	private closed = false;
-	private ioDeadline: number | undefined;
+	private deadline: { io: number; review: number } | undefined;
 	private readFactory: ReadOperationFactory | undefined;
 
 	constructor(host: ProactivityInvestigationHost, options: InvestigationOptions) {
@@ -247,8 +249,13 @@ export class ProactivityInvestigation {
 	}
 
 	private readDeadline(): number {
-		this.ioDeadline ??= Date.now() + LOCAL_READ_DEADLINE_MS;
-		return this.ioDeadline;
+		// The review owns admission. Native file, process and memory operations take an absolute wall time.
+		const { timers } = this.options;
+		this.deadline ??= {
+			io: Date.now() + LOCAL_READ_DEADLINE_MS,
+			review: timers.now() + LOCAL_READ_DEADLINE_MS,
+		};
+		return this.deadline.io;
 	}
 
 	private captureReceipt(callId: string, receipt: ReadSourceReceipt | MemoryReadReceipt): void {
@@ -324,7 +331,8 @@ export class ProactivityInvestigation {
 
 	assertHealthy(): void {
 		this.assertContext();
-		if (this.ioDeadline !== undefined && Date.now() >= this.ioDeadline)
+		const { deadline } = this;
+		if (deadline && (Date.now() >= deadline.io || this.options.timers.now() >= deadline.review))
 			throw new Error("Proactive read deadline expired before adoption.");
 		if (this.evidence.some(({ receipt }) => !receipt.isCurrent()))
 			throw new Error("Proactive source authority changed.");

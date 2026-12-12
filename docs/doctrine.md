@@ -1431,9 +1431,15 @@ Enforced by: packages/coding-agent/src/core/autonomy/repo-tier-policy.ts; packag
 **Local test execution is gated on explicit current-turn owner demand.** Root sessions and workers block local test-runner invocations (`vitest`, `jest`, `pytest`, `cargo test`, `npm test`, harness journey/regression runners, `node --test`) in `ToolGateController` unless the current owner prompt explicitly requests test execution, while build and static checks remain unrestricted.
 Enforced by: packages/coding-agent/src/core/autonomy/test-execution-guard.ts; packages/coding-agent/src/core/tool-gate-controller.ts; packages/coding-agent/test/repo-tier-and-test-guard.test.ts
 
+**The first input can arrive while tool checks are pending.** Completion starts with installed tools.
+Closing the terminal cancels its probes and prevents a late result from changing the editor.
+Enforced by: packages/coding-agent/test/interactive-startup.test.ts
+
 **Interactive disposal is bounded and session writes serialize centrally.** The interrupt deadline
 is 20 seconds. Independent teardown starts immediately, and non-critical session resource stops
 run concurrently within five seconds. The input and mutation wait has its own five-second budget.
+All closing producers draw from the same five seconds. The journeys advance this clock to one
+millisecond before expiry, then to expiry, and check the warnings and final writes.
 An admitted runtime mutation retains its extension runner and resource loader until it settles.
 Worker shutdown reports the result of its own bounded settlement directly to the session.
 Cleanup started after an in-time producer join keeps its own completion barriers. Context storage
@@ -1471,6 +1477,23 @@ Enforced by: packages/coding-agent/src/core/skill-repair.ts; packages/coding-age
 
 **Consecutive empty/reasoning-only replies halt runaways without worker-to-root goal hijacking.** `EmptyTurnTracker` stops the agent loop after two consecutive non-error turns with neither visible non-commentary text nor tool calls (resetting on intermediate `error`/`aborted` turns), and isolated child completions never invoke foreground goal recovery. The shared continuation loop allows one recovery strike and records a failure if the handler is absent or a second strike still leaves the goal active.
 Enforced by: packages/coding-agent/src/kernel/reliability/empty-turn-guard.ts; packages/coding-agent/src/kernel/agent-loop.ts; packages/coding-agent/src/core/reflection-controller.ts; packages/coding-agent/src/core/goal-loop-controller.ts; packages/coding-agent/test/goal-loop-controller.test.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts
+
+**A bot follows its host's capacity and System One settings.** When the answering root changes,
+the next capacity check reads that root. Without an injected reading the fleet uses the host machine.
+Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-7-bot-delegate.ts
+
+**A prefix has one writer.** A failed writer hands the reservation to a live waiter. Cancelling a
+wait leaves the other callers in line.
+Enforced by: packages/ai/test/prompt-cache-reservation.test.ts
+
+**A runtime snapshot survives edits to its source.** Concurrent captures may share a verified
+read-only copy. A bounded read checks the size and identity of the opened file.
+Enforced by: packages/coding-agent/test/runtime-artifact-store.test.ts; packages/coding-agent/test/file-range-digest.test.ts
+
+**Every crash and loss budget keeps its own path.** Two paths to the same state may share the
+calculation of a move. The search records both paths when their remaining budgets differ, every
+ordered edge and the first path to each node. A search that runs out of space proves no success.
+Enforced by: packages/coding-agent/test/machine-model-explore.test.ts
 
 **Worker wall-clock timeouts distinguish `infra_degraded` from task exhaustion.** `RunInfraDegradationTracker` records retry backoff waits and stream stalls (`worker-provider-backoff.ts`, `retry-controller.ts`, `watchdogs.ts`), reclassifies timeouts meeting the lost-time floor/ratio to `infra_degraded` (`provider_transient` -> E5b escalation), emits `autonomy.infra_degraded` telemetry, and aligns bounded `read` continuation `offset=<N>` hints strictly with retained newlines inside the 8 KB byte cap.
 Enforced by: packages/coding-agent/src/kernel/reliability/infra-degradation.ts; packages/coding-agent/src/core/delegation/worker-provider-backoff.ts; packages/coding-agent/src/core/delegation/worker-runner.ts; packages/coding-agent/src/core/tools/read-operation-context.ts; packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts

@@ -1,37 +1,7 @@
-/**
- * The clock and timers of a recovery, retry or watchdog alarm. A host (the test harness) may inject its own port so the
- * alarm fires on an event instead of the wall clock. An owner that compares a deadline it persisted against the time an
- * alarm fired reads both from the same port: `now()` is the clock its alarms are due on. Every owner of a recovery
- * timer takes a `TimerPort` and defaults to `SYSTEM_TIMER_PORT`. The kernel owns the port so its own retry backoff can
- * run on it; the host's owner registry lives in `core/util/timer-port.ts`.
- */
-export interface TimerPort {
-	/** Epoch milliseconds on this port's clock. */
-	now(): number;
-	setTimeout(callback: () => void, delayMs: number, options?: TimerOptions): unknown;
-	clearTimeout(handle: unknown): void;
-}
+/** Session alarms and bounded waits run on the same timer port as provider requests. */
+import { SYSTEM_TIMER_PORT, type TimerOptions, type TimerPort } from "@caupulican/pi-ai/timer-port";
 
-export interface TimerOptions {
-	/**
-	 * The pending alarm holds the process open. Only a wait the process's own result is behind asks for it (a retry
-	 * backoff, a provider admission pause, the detached bot daemon's lease renewal, which is that process's whole
-	 * life): a one-shot run must not exit in the middle of it. Every other alarm (a watchdog, a heartbeat, a recovery
-	 * wake) never keeps the process alive.
-	 */
-	readonly keepAlive?: boolean;
-}
-
-/** The default port: the system clock and the global timer pair, each timer unreferenced unless it asks to keep the process alive. */
-export const SYSTEM_TIMER_PORT: TimerPort = {
-	now: () => Date.now(),
-	setTimeout: (callback, delayMs, options) => {
-		const timer = setTimeout(callback, delayMs);
-		if (options?.keepAlive !== true) timer.unref?.();
-		return timer;
-	},
-	clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
-};
+export { SYSTEM_TIMER_PORT, type TimerOptions, type TimerPort };
 
 /** Synchronous file retries block the thread, so callers bound the total delay through their retry schedule. */
 export function blockingSleepMs(ms: number): void {

@@ -9,6 +9,7 @@ import {
 } from "@caupulican/pi-ai";
 import type { ProviderRequestSnapshotContext } from "../../kernel/loop-config.ts";
 import { estimateProviderRequestTokens } from "../../kernel/provider-request-estimator.ts";
+import type { TimerPort } from "../../kernel/timer-port.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import {
@@ -55,6 +56,7 @@ export function markWorkerBirthBoundary(messages: Message[], birth: UserMessage)
 export function reserveWorkerPrefix(
 	context: ProviderRequestSnapshotContext,
 	signal: AbortSignal,
+	timers: TimerPort,
 ): Promise<PromptCacheWriteReservation> | undefined {
 	const { model, providerAccountKey } = context;
 	const messages = context.context.messages;
@@ -79,7 +81,7 @@ export function reserveWorkerPrefix(
 		context.context.tools,
 		messages.slice(0, boundary + 1),
 	]);
-	return acquirePromptCacheWrite(`worker:${key}`, signal);
+	return acquirePromptCacheWrite(`worker:${key}`, signal, timers);
 }
 
 export function estimateWorkerPrefixTokens({ systemPrompt, tools }: ProviderRequestSnapshotContext["context"]): number {

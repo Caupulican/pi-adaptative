@@ -5,14 +5,27 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR, getCustomThemesDir, getThemesDir } from "../src/config.ts";
 import {
+	getResolvedThemeColors,
 	initTheme,
 	onThemeChange,
 	setRegisteredThemes,
 	setTheme,
 	stopThemeWatcher,
 } from "../src/presentation/theme/theme.ts";
+import { ThemeJsonSchema } from "../src/presentation/theme/theme-schema.ts";
 import { getEditorTheme, getMarkdownTheme, getSettingsListTheme, theme } from "../src/presentation/theme-model.ts";
 import { fsWatchSeam } from "../src/utils/fs-watch.ts";
+
+it("keeps the bundled theme's declared and required colors aligned with the runtime schema", () => {
+	const read = (name: string) => JSON.parse(readFileSync(join(getThemesDir(), name), "utf8"));
+	const matrix = read("matrix-machine.json");
+	expect(matrix.$schema).toBe("./theme-schema.json");
+	expect(matrix.colors.workbenchSurface).toBeDefined();
+	const published = read("theme-schema.json").properties.colors;
+	const runtime = ThemeJsonSchema.properties.colors;
+	expect(Object.keys(published.properties).sort()).toEqual(Object.keys(runtime.properties).sort());
+	expect(new Set(published.required)).toEqual(new Set(runtime.required));
+});
 
 it("keeps initialization silent and rejects stale reloads and errors across same-name theme changes", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-theme-"));
@@ -32,6 +45,8 @@ it("keeps initialization silent and rejects stale reloads and errors across same
 		const data = JSON.parse(readFileSync(join(getThemesDir(), "dark.json"), "utf8"));
 		data.name = "local";
 		delete data.colors.inlineCodeBg;
+		delete data.colors.workbenchSurface;
+		data.colors.extensionTone = "#123456";
 		writeFileSync(file, JSON.stringify(data));
 		onThemeChange(changed);
 		initTheme("local", true);
@@ -39,6 +54,8 @@ it("keeps initialization silent and rejects stale reloads and errors across same
 		const editor = getEditorTheme();
 		const settings = getSettingsListTheme();
 		expect(markdown.code("x")).toBe(theme.fg("mdCode", "x"));
+		expect(theme.getBgAnsi("workbenchSurface")).toBe(theme.getBgAnsi("customMessageBg"));
+		expect(getResolvedThemeColors().extensionTone).toBe("#123456");
 		expect(changed).not.toHaveBeenCalled();
 		watchers[0]!.emit("change", "rename", "local.json");
 		expect(setTheme("local", true).success).toBe(true);
@@ -51,6 +68,8 @@ it("keeps initialization silent and rejects stale reloads and errors across same
 		expect(watchers[1]!.close).not.toHaveBeenCalled();
 
 		data.colors.inlineCodeBg = "#102030";
+		data.colors.workbenchSurface = "#102030";
+		data.colors.mdReference = "#405060";
 		writeFileSync(file, JSON.stringify(data));
 		watchers[1]!.emit("change", "change", "local.json");
 		watchers[1]!.emit("change", "rename", null);
@@ -58,6 +77,8 @@ it("keeps initialization silent and rejects stale reloads and errors across same
 		expect(changed).toHaveBeenCalledOnce();
 		vi.advanceTimersByTime(1);
 		expect(changed).toHaveBeenCalledTimes(2);
+		expect(theme.hasFg("mdReference")).toBe(true);
+		expect(theme.getBgAnsi("workbenchSurface")).toBe(theme.getBgAnsi("inlineCodeBg"));
 		expect(markdown.code("x")).toBe(theme.bg("inlineCodeBg", theme.fg("mdCode", " x ")));
 		expect(editor.selectList.selectedText("x")).toBe(settings.selectedRow!(theme.fg("accent", "x")));
 		expect(editor.code!.plain!("x")).toBe(markdown.codeBlock("x"));

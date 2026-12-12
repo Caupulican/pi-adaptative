@@ -209,6 +209,7 @@ function relayPorts(shared: AttachedRoots): BotSessionHostPorts {
 		modelRegistry: () => root().modelRegistry(),
 		systemOne: () => root().systemOne(),
 		timers: () => root().timers(),
+		machineFacts: () => root().machineFacts?.(),
 		warn: (message) => root().warn(message),
 		modelRefusal: (record, model) => root().modelRefusal(record, model),
 		spendCeilings: () => root().spendCeilings(),

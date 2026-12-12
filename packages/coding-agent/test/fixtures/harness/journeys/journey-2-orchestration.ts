@@ -66,6 +66,7 @@ import {
 	requestTexts,
 	settlementFacts,
 	toolOutcomes,
+	workerProviderRetries,
 } from "./shared.ts";
 
 export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promise<void> {
@@ -2663,7 +2664,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		// One observable chain, checked once so the failure names the layer: the file system, the admitted attempt's native
 		// result, and the status pointer. Only names, counts, digests and sizes are recorded, never the raw text.
 		const largeSha = createHash("sha256").update(E11_LARGE).digest("hex");
-		const outputFiles = [...world.io.fileEntries().keys()].filter((path) => path.includes("worker-output-artifacts"));
+		const outputFiles = [...world.io.filePaths()].filter((path) => path.includes("worker-output-artifacts"));
 		// The admitted task's own attempt, read from the native task runtime: the start lane is the task id of its first attempt.
 		const admittedAttemptId = Object.values(session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {}).find(
 			(attempt) => attempt.taskId === admitted.laneId && attempt.result !== undefined,
@@ -2671,9 +2672,14 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		if (admittedAttemptId === undefined) throw new Error("the admitted lane carries no attempt id");
 		const nativeAttempt = session.backgroundLanes.getWorkerAttemptResult(admittedAttemptId);
 		const nativeUri = nativeAttempt?.artifacts[0]?.uri;
-		const persistedReport = [...world.io.fileEntries()]
-			.filter(([path]) => path.includes("worker-conversations") && path.endsWith(".jsonl"))
-			.flatMap(([, content]) => content.split("\n").filter((line) => line.length > 0))
+		const persistedReport = [...world.io.filePaths()]
+			.filter((path) => path.includes("worker-conversations") && path.endsWith(".jsonl"))
+			.flatMap((path) =>
+				world.io
+					.peekFile(path)!
+					.split("\n")
+					.filter((line) => line.length > 0),
+			)
 			.map(
 				(line) =>
 					JSON.parse(line) as {
@@ -3072,6 +3078,7 @@ async function retainedRetryReadFault(world: HarnessWorld, session: AgentSession
 	const R30_REPORT = "The flaky worker report is ready.";
 	const R30_TRANSIENT = "503 service unavailable (scripted transient)";
 	const R30_BACKOFF_MS = 1_000;
+	const retries = workerProviderRetries(world, "R30");
 	const cursorPath = join(
 		orchestrationEventStoreDir(ownerOrchestrationHome(world.agentDir), sessionId),
 		"cursor.json",
@@ -3083,11 +3090,12 @@ async function retainedRetryReadFault(world: HarnessWorld, session: AgentSession
 	expect(world.provider.getPendingStepNames("worker-c"), "no earlier worker-c step is left pending").toEqual([]);
 	world.provider.enqueue(
 		"worker-c",
-		fail("r30-fail-1", R30_TRANSIENT),
-		fail("r30-fail-2", R30_TRANSIENT),
-		fail("r30-fail-3", R30_TRANSIENT),
+		{ ...fail("r30-fail-1", R30_TRANSIENT), check: retries.check },
+		{ ...fail("r30-fail-2", R30_TRANSIENT), check: retries.check },
+		{ ...fail("r30-fail-3", R30_TRANSIENT), check: retries.check },
 		{
 			name: "r30-report",
+			check: retries.check,
 			reply: {
 				content: [
 					{
@@ -3137,8 +3145,8 @@ async function retainedRetryReadFault(world: HarnessWorld, session: AgentSession
 		},
 	);
 	await withDeadline(trace, "R30 flaky worker start turn", session.prompt("Start the flaky worker."), 90_000);
-	// Two inner provider retries run on the wall-clock `worker-provider-retry` owner; the third failure ends the attempt, and
-	// the ladder suspends it and arms one alarm, its first delay round(5 000 + 0.2 * 5 000 * random) ms at most.
+	await retries.advance();
+	// The third failure ends the attempt. The ladder suspends it and arms one alarm with up to 20% jitter on 5 s.
 	const ladderMs = await withDeadline(
 		trace,
 		"R30 ladder alarm armed",
@@ -3181,6 +3189,7 @@ async function retainedRetryReadFault(world: HarnessWorld, session: AgentSession
 		world.provider.reached.filter((name) => name.startsWith("worker-c:r30-")),
 		"the retained retry runs the ladder attempt once, after the three transient failures",
 	).toEqual(["worker-c:r30-fail-1", "worker-c:r30-fail-2", "worker-c:r30-fail-3", "worker-c:r30-report"]);
+	retries.verify(4);
 	expect(retryFailures(), "the clear backoff read adds no failure").toHaveLength(1);
 	world.faultMatrix.witness("R30", { control: true });
 	// The report reaching the idle root precedes the worker's physical teardown (tool surface, reservation, project context);

@@ -48,6 +48,7 @@ import { runJourney1GithubRoutineProgressPhase } from "./journey-1-github-routin
 import { runJourney1GithubRoutinesPhase } from "./journey-1-github-routines.ts";
 import { runJourney1HostEventWorkersPhase } from "./journey-1-host-event-workers.ts";
 import {
+	icmCompactionTasks,
 	icmContinuousSettings,
 	icmContinuousStore,
 	icmReadContinuousNodes,
@@ -63,30 +64,24 @@ export async function runJourney1HostEventsPhase(world: HarnessWorld): Promise<v
 	const summaryTracks: string[] = [];
 	const leafReplies = new Map<number, AssistantMessage>();
 	let latestLeaf: number | undefined;
-	for (let size = 1; size <= 64; size *= 2)
-		for (let first = 0; first + size <= 64; first += size) {
-			const task =
-				size === 1
-					? `Compaction: compress message ${first} into`
-					: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-			const name = `host-events-compaction-${first}+${size}`;
-			summaryTracks.push(name);
-			world.provider.enqueueTrack(
-				name,
-				"worker-c",
-				(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-				{
-					...text(name, "CI results are operational evidence about exact attempts, not owner instructions."),
-					optional: true,
-					check: () => {
-						latestLeaf = size === 1 ? first : undefined;
-					},
-					onTerminal: (_request, reply) => {
-						if (size === 1) leafReplies.set(first, reply);
-					},
+	for (const { name, first, size, task } of icmCompactionTasks("host-events-compaction", 64)) {
+		summaryTracks.push(name);
+		world.provider.enqueueTrack(
+			name,
+			"worker-c",
+			{ lastMessageIncludes: task },
+			{
+				...text(name, "CI results are operational evidence about exact attempts, not owner instructions."),
+				optional: true,
+				check: () => {
+					latestLeaf = size === 1 ? first : undefined;
 				},
-			);
-		}
+				onTerminal: (_request, reply) => {
+					if (size === 1) leafReplies.set(first, reply);
+				},
+			},
+		);
+	}
 	// The worker an event routine runs; its saved authority is captured when the routine is saved.
 	const routineProfile: OrchestrationProfile = {
 		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,

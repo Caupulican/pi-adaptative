@@ -198,6 +198,7 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 	const startBots = (): void => {
 		if (!authStorage || !modelRegistry || bots || botsStarting || stopping) return;
 		botsStarting = startBotDaemonHost({
+			machineFacts: input.machineFacts,
 			rootPlaces,
 			agentDir,
 			store: routineStore,

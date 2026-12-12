@@ -733,6 +733,10 @@ export async function runJourney2FanoutRacePhase(world: HarnessWorld): Promise<v
 		Promise.all([firstRequests.c1.promise, firstRequests.c2.promise, firstRequests.c3.promise]),
 	);
 
+	expect(world.timers.armedDelays("worker-prefix"), "no sibling reservation wait leaked past admission").toEqual([]);
+	for (const wait of world.timers.completedSleeps("worker-prefix"))
+		expect(wait, "a stalled sibling keeps the full five-second bound").toEqual({ delayMs: 5_000, elapsedMs: 5_000 });
+
 	// 2. The first candidate ends without an accepted result: nobody is cancelled.
 	world.provider.enqueue("root", {
 		name: "j2f-race-c1-handoff",

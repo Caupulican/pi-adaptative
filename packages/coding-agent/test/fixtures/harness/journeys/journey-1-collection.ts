@@ -21,6 +21,7 @@ import {
 	icmReadContinuousRecords,
 	icmWaitForChatIdle,
 	knowledgeJudgment,
+	registerCompactionTracks,
 } from "./shared.ts";
 
 /** The session model's answers with System One off: a stated fact that was not a request to remember it. */
@@ -64,31 +65,12 @@ export async function runJourney1CollectionPhase(world: HarnessWorld): Promise<v
 		sessionManager: world.createSessionManager(agentDir),
 	});
 	const store = KnowledgeStore.open(agentDir);
-	const tracks: string[] = [];
-	for (let size = 1; size <= COLLECTION_RECORDS; size *= 2) {
-		for (let first = 0; first + size <= COLLECTION_RECORDS; first += size) {
-			const task =
-				size === 1
-					? `Compaction: compress message ${first} into`
-					: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-			const track = `collection-compaction-${first}+${size}`;
-			tracks.push(track);
-			world.provider.enqueueTrack(
-				track,
-				"worker-c",
-				(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-				{
-					name: track,
-					optional: true,
-					reply: {
-						content: [
-							{ type: "text", text: "Owner context and acknowledgement; original words remain available." },
-						],
-					},
-				},
-			);
-		}
-	}
+	const tracks = registerCompactionTracks(
+		world,
+		"collection-compaction",
+		COLLECTION_RECORDS,
+		"Owner context and acknowledgement; original words remain available.",
+	);
 	const terminal = (session: AgentSession): Promise<KnowledgeCollectionOutcome> =>
 		new Promise((resolve) => {
 			const off = session.subscribe((event) => {

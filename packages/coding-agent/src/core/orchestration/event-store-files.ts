@@ -43,12 +43,8 @@ export function readIfChanged<T>(
 	cached: SignedRead<T> | undefined,
 	parse: () => T,
 ): SignedRead<T> | undefined {
-	let stats: Stats;
-	try {
-		stats = lstatSync(filePath);
-	} catch (error) {
-		return ignoreMissing(error);
-	}
+	const stats = lstatSync(filePath, { throwIfNoEntry: false });
+	if (!stats) return undefined;
 	// The mutable pointer and cursor must also match the inode. An immutable snapshot is bound by its digest.
 	if (cached && sameSnapshotSignature(cached.signature, stats) && cached.signature.ino === stats.ino) return cached;
 	const { size, mtimeMs, ctimeMs, ino } = stats;

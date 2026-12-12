@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { Value } from "typebox/value";
 import { utf8PrefixByBytes } from "../../kernel/utils/bounded-value.ts";
+import { type BoundedCommandRunner, runBoundedCommand } from "../../utils/child-process.ts";
 import {
 	COLLABORATION_PANE_NOT_FOUND,
 	type CollaborationAgent,
@@ -17,7 +18,6 @@ import {
 	type CollaborationWorkspace,
 	samePaneOccupant,
 } from "./backend.ts";
-import { type CollaborationCommandRunner, runCollaborationCommand } from "./command-runner.ts";
 import {
 	connectHerdrChannel,
 	type HerdrEventChannel,
@@ -74,7 +74,7 @@ export interface HerdrBackendOptions {
 	executable: string;
 	session?: string;
 	configPath?: string;
-	run?: CollaborationCommandRunner;
+	run?: BoundedCommandRunner;
 	socketPath?: string;
 	shared?: boolean;
 	connect?: (path: string, signal: AbortSignal) => Promise<HerdrEventChannel>;
@@ -86,7 +86,7 @@ export class HerdrBackend implements CollaborationBackend {
 	readonly session: string;
 	readonly shared: boolean;
 	private readonly options: HerdrBackendOptions;
-	private readonly run: CollaborationCommandRunner;
+	private readonly run: BoundedCommandRunner;
 
 	constructor(options: HerdrBackendOptions) {
 		this.shared = Boolean(options.shared);
@@ -100,7 +100,7 @@ export class HerdrBackend implements CollaborationBackend {
 			this.session = options.session;
 		}
 		this.options = options;
-		this.run = options.run ?? runCollaborationCommand;
+		this.run = options.run ?? runBoundedCommand;
 	}
 
 	private connect(path: string, timeoutMs: number, signal?: AbortSignal): Promise<HerdrEventChannel> {

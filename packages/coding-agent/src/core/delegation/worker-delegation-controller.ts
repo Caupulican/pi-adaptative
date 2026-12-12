@@ -5322,7 +5322,7 @@ export class WorkerDelegationController {
 						})
 				: undefined,
 			warn: (message) => this.safeWarn(message),
-			providerRetryTimers: this.deps.getTimers().port("worker-provider-retry"),
+			timers: this.deps.getTimers(),
 			onInfraDegraded: (s) =>
 				emitWorkerInfraDegradedTelemetry(
 					this.deps.emitAutonomyTelemetry,
@@ -5330,8 +5330,6 @@ export class WorkerDelegationController {
 					startedRecord.laneId,
 					s,
 				),
-			accountingTimers: this.deps.getTimers().port("worker-accounting"),
-			settlementTimers: this.deps.getTimers().port("worker-settlement"),
 			...(this.deps.observeWorkerProgress ? { observeWorkerProgress: this.deps.observeWorkerProgress } : {}),
 			...(this.deps.observeWorkerRequest ? { observeWorkerRequest: this.deps.observeWorkerRequest } : {}),
 			onRequestAccepted: (context) => laneMemoryCapacity.noteRequestAccepted(context),

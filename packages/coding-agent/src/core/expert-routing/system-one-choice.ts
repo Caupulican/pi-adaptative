@@ -17,6 +17,7 @@ import { settledAnswer } from "../decision/noul.ts";
 import { choiceProbability, choiceRunnerUp } from "../decision/thresholds.ts";
 import { choiceGate } from "../system-one/authority-line.ts";
 import type { SemanticDoubtDecision } from "../system-one/semantic-doubts.ts";
+import { isOneOf } from "../util/value-guards.ts";
 import type { ModelCapabilityCard } from "./capability-card.ts";
 
 export interface RouteChoiceJudge {
@@ -145,10 +146,9 @@ async function decideChoice<T extends string>(
 	provisional: boolean,
 	singleAttempt = false,
 ): Promise<ChoiceDecision<T> | { readonly fallback: string }> {
-	const isOption = (value: unknown): value is T => typeof value === "string" && options.includes(value as T);
 	try {
 		const first = await ask(options);
-		if (!first || !isOption(first.choice)) return { fallback: "System One returned no option" };
+		if (!first || !isOneOf(options, first.choice)) return { fallback: "System One returned no option" };
 		const leader = first.choice;
 		// Read on P(leader), the option code acts on; a Choice's `confidence` is only a transform of it.
 		const confidence = choiceProbability(first, leader);
@@ -158,15 +158,15 @@ async function decideChoice<T extends string>(
 			return { choice: leader, confidence, stage: "decided", reasons: [`P(${leader}) ${confidence}`] };
 		if (singleAttempt) return { fallback: `System One leaned ${leader} at only ${confidence}` };
 		const second = choiceRunnerUp(first, leader);
-		const runnerUp = second && isOption(second.option) ? second.option : undefined;
+		const runnerUp = second && isOneOf(options, second.option) ? second.option : undefined;
 		if (runnerUp) {
 			const narrowed = await ask([leader, runnerUp]);
-			const narrowedConfidence = isOption(narrowed?.choice)
+			const narrowedConfidence = isOneOf(options, narrowed?.choice)
 				? choiceProbability(narrowed, narrowed.choice)
 				: undefined;
 			if (
 				narrowedConfidence !== undefined &&
-				isOption(narrowed?.choice) &&
+				isOneOf(options, narrowed?.choice) &&
 				(narrowed?.choice === leader || narrowed?.choice === runnerUp) &&
 				choiceGate(narrowed, narrowed.choice) === "decide"
 			)

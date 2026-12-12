@@ -350,7 +350,7 @@ import type { BashOperations, BashResult } from "./tools/schemas/bash.ts";
 import { disposeShellExecutionSessionAndWait } from "./tools/shell-execution-session.ts";
 import { checkedExtensionMessage, latestBranchOrigin } from "./turn-origin.ts";
 import { type RestoredUsageWait, UsageResetResume } from "./usage-reset-resume.ts";
-import type { TimerPort } from "./util/timer-port.ts";
+import type { TimerSource } from "./util/timer-port.ts";
 import type { WaitStatusEvent } from "./util/wait.ts";
 import { noteMutatingWorkUnit } from "./work-units.ts";
 import { buildWorktreeSyncEngineDeps } from "./worktree-sync/runtime.ts";
@@ -520,7 +520,7 @@ export class AgentSession {
 	private _skillCuratorInstance?: SkillCurator;
 	private _disposed = false;
 	private readonly _runtimeAdmission: SessionRuntimeAdmissionController;
-	private readonly _runtimeMutationWaitClock: TimerPort;
+	private readonly _timers: TimerSource;
 	private _closingRuntimeWaitOnly = false;
 	/** Set when the closing sequence released the internal agent consumer; a handler that was already running must not continue past it. */
 	private _closingConsumerReleased = false;
@@ -1012,8 +1012,9 @@ export class AgentSession {
 			runtimeGenerationAdmission(agentDir),
 			(event) => this._emit(event),
 			bundleLease,
+			config.timers.port("session-release"),
 		);
-		this._runtimeMutationWaitClock = config.timers.port("foreground");
+		this._timers = config.timers;
 		const pinHost = { isDisposed, warn: (message: string) => this.emitHostWarning(message) };
 		if (this._caps.answersForCheckout) void reportGithubOriginPinForSession(this._cwd, this.sessionManager, pinHost);
 		this._durableLearningState = this._caps.ownsLearning ? DurableLearningState.forAgentDir(agentDir) : undefined;
@@ -2178,7 +2179,6 @@ export class AgentSession {
 				getWorkerClaimSnapshotForAttempt(getActiveSessionBranchEntries(this.sessionManager), taskId, attemptId),
 			getWorkerResult: (attemptId) => this._backgroundLanes.getWorkerAttemptResult(attemptId),
 			resolveManagedLaneId: (id) => this._backgroundLanes.resolveManagedLaneId(id),
-			runWorkerDelegationOnce: (request) => this.runWorkerDelegationOnce(request),
 			runModelFitness: (args) => this.runModelFitness(args),
 			resolveCurationModelIfFit: () => this._pipeline.resolveCurationModelIfFit(),
 			runIsolatedCompletion: (opts) => this.runIsolatedCompletion(opts),
@@ -3540,7 +3540,7 @@ export class AgentSession {
 		);
 		trackRequired(() => {
 			const inputs = humanInputPreparation.finally(() => this.sessionManager.settleBackgroundAppends());
-			const mutations = this._runtimeBuilder.settleMutations((e) => this._emit(e), this._runtimeMutationWaitClock);
+			const mutations = this._runtimeBuilder.settleMutations((e) => this._emit(e), this._timers.port("foreground"));
 			const release = () => this._disposeSettledRuntime(processesEnded, lanesEnded);
 			return this._runtimeAdmission.finishClose([inputs, mutations], () =>
 				this._durableCustomMessageTurns.closeParentInputsBefore(release),
@@ -3559,24 +3559,23 @@ export class AgentSession {
 			),
 		);
 		this._eventListeners = [];
-		const settleBackgroundLanes = () => lanesEnded.catch(() => undefined);
-		const disposeAnalytics = () =>
-			this.sessionManager.settleBackgroundAppends().finally(() => this._analytics.dispose());
 		trackRequired(() =>
 			settleClosingSessionMemory({
+				timers: this._timers.port("session-closing"),
 				waitForAgentIdle: () => this.agent.waitForIdle(),
 				settleReflectionTurn: () => this.settleReflectionTurn(),
 				settleCompaction: () => this._compaction.settled(),
 				settleOwnerGoalIntent: () => this._promptSubmission.ownerGoalIntent.settle(),
 				settleRoutineIntake: () => this._backgroundLanes.settleRoutineIntake(),
-				settleBackgroundLanes,
+				settleBackgroundLanes: () => lanesEnded.catch(() => undefined),
 				releaseAgentConsumer: () => {
 					safely(() => this._disconnectFromAgent());
 					this._closingConsumerReleased = true;
 				},
 				shutdownMemory: () => this._memory.shutdown(),
 				disposeSemanticUsage: () => safely(() => this._semanticUsage.dispose()),
-				disposeAnalytics,
+				disposeAnalytics: () =>
+					this.sessionManager.settleBackgroundAppends().finally(() => this._analytics.dispose()),
 				holdWarning: (message) => this._foregroundLifecycle.hold(message),
 				holdLateWork: (work) => this._runtimeAdmission.holdBundleUntil(work),
 			}),

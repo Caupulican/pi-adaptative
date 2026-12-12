@@ -2,11 +2,11 @@ import type { Transport } from "@caupulican/pi-ai";
 import { Container, getCapabilities, type SelectItem, type SettingItem, SettingsList } from "@caupulican/pi-tui";
 import { getContextGcSettings } from "../../../core/context-gc.ts";
 import { type CostGuardSettings, DEFAULT_ENABLED_COST_GUARD_MAX_TURN_USD } from "../../../core/cost-guard.ts";
-import type {
-	HmoeIndependence,
-	HmoePreference,
-	HmoePreset,
-	HmoeTeamStrategy,
+import {
+	HMOE_INDEPENDENCE_LEVELS,
+	HMOE_PREFERENCES,
+	HMOE_PRESETS,
+	HMOE_TEAM_STRATEGIES,
 } from "../../../core/expert-routing/vocabulary.ts";
 import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/http-dispatcher.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
@@ -35,10 +35,7 @@ import {
 import {
 	DEFAULT_WORKER_DELEGATION_ENABLED,
 	DEFAULT_WORKER_DELEGATION_MAX_USD,
-	HMOE_INDEPENDENCE_LEVELS,
-	HMOE_PREFERENCES,
-	HMOE_PRESETS,
-	HMOE_TEAM_STRATEGIES,
+	normalizeModelRouterSettings,
 } from "../../../core/settings/settings-rules.ts";
 import type {
 	AdvisorSettings,
@@ -50,7 +47,6 @@ import type {
 	LearningPolicySettings,
 	MemoryRetrievalSettings,
 	ModelCapabilitySettings,
-	ModelRouterPoolPreference,
 	ModelRouterSelectionMode,
 	ModelRouterSettings,
 	ResearchLaneSettings,
@@ -60,7 +56,12 @@ import type {
 	WarningSettings,
 	WorkerDelegationSettings,
 } from "../../../core/settings/settings-schema.ts";
-import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../core/settings/settings-schema.ts";
+import {
+	MODEL_ROUTER_POOL_PREFERENCES,
+	MODEL_ROUTER_SELECTION_MODES,
+	TREE_FILTER_MODES,
+	type TreeFilterMode,
+} from "../../../core/settings/settings-schema.ts";
 import type { WorkerDelegationSettingsPatch } from "../../../core/settings/worker-delegation-settings.ts";
 import { SYSTEM_ONE_PROVIDER_CHOICES, type SystemOneProviderChoice } from "../../../core/system-one/access.ts";
 import type { ThinkingLevel } from "../../../kernel/index.ts";
@@ -665,6 +666,17 @@ function modelRouterRows(
 	const routedTierThinkingOptions = (modelPattern: string | undefined) =>
 		buildModelRouterThinkingOptions(screenText().modelRouter.inheritThinking, levelsForModel(modelPattern));
 
+	const teamOptions = [
+		["model-router-hmoe-preset", "hmoePreset", "hmoePreset", "balanced", HMOE_PRESETS],
+		["model-router-hmoe-team", "hmoeTeamStrategy", "hmoeTeam", "single", HMOE_TEAM_STRATEGIES],
+		["model-router-hmoe-independence", "hmoeIndependence", "hmoeIndependence", "none", HMOE_INDEPENDENCE_LEVELS],
+		["model-router-hmoe-preference", "hmoePreference", "hmoePreference", "prefer_subscription", HMOE_PREFERENCES],
+	] as const;
+	const choiceFields = new Map<string, keyof ModelRouterSettings>([
+		["model-router-selection-mode", "selectionMode"],
+		["model-router-pool-preference", "poolPreference"],
+		...teamOptions.map(([id, field]) => [id, field] as const),
+	]);
 	const items: SettingItem[] = [
 		{
 			id: "model-router-enabled",
@@ -679,7 +691,7 @@ function modelRouterRows(
 			label: screenText().modelRouter.selectionMode.label,
 			description: screenText().modelRouter.selectionMode.description,
 			currentValue: state.selectionMode ?? "manual",
-			values: ["manual", "auto", "hybrid"],
+			values: [...MODEL_ROUTER_SELECTION_MODES],
 			valueLabels: screenText().valueLabels.routerSelection,
 		},
 		{
@@ -723,7 +735,7 @@ function modelRouterRows(
 			label: screenText().modelRouter.poolPreference.label,
 			description: screenText().modelRouter.poolPreference.description,
 			currentValue: state.poolPreference ?? "subscription-first",
-			values: ["subscription-first", "balanced"],
+			values: [...MODEL_ROUTER_POOL_PREFERENCES],
 			valueLabels: screenText().valueLabels.routerPoolPreference,
 		},
 		...(["cheap", "medium", "expensive"] as const).map((tier): SettingItem => {
@@ -936,38 +948,15 @@ function modelRouterRows(
 					() => done(),
 				),
 		},
-		{
-			id: "model-router-hmoe-preset",
-			label: screenText().modelRouter.hmoePreset.label,
-			description: screenText().modelRouter.hmoePreset.description,
-			currentValue: state.hmoePreset ?? "balanced",
-			values: [...HMOE_PRESETS],
-			valueLabels: screenText().valueLabels.hmoePreset,
-		},
-		{
-			id: "model-router-hmoe-team",
-			label: screenText().modelRouter.hmoeTeam.label,
-			description: screenText().modelRouter.hmoeTeam.description,
-			currentValue: state.hmoeTeamStrategy ?? "single",
-			values: [...HMOE_TEAM_STRATEGIES],
-			valueLabels: screenText().valueLabels.hmoeTeam,
-		},
-		{
-			id: "model-router-hmoe-independence",
-			label: screenText().modelRouter.hmoeIndependence.label,
-			description: screenText().modelRouter.hmoeIndependence.description,
-			currentValue: state.hmoeIndependence ?? "none",
-			values: [...HMOE_INDEPENDENCE_LEVELS],
-			valueLabels: screenText().valueLabels.hmoeIndependence,
-		},
-		{
-			id: "model-router-hmoe-preference",
-			label: screenText().modelRouter.hmoePreference.label,
-			description: screenText().modelRouter.hmoePreference.description,
-			currentValue: state.hmoePreference ?? "prefer_subscription",
-			values: [...HMOE_PREFERENCES],
-			valueLabels: screenText().valueLabels.hmoePreference,
-		},
+		...teamOptions.map(
+			([id, field, words, fallback, values]): SettingItem => ({
+				id,
+				...screenText().modelRouter[words],
+				currentValue: state[field] ?? fallback,
+				values: [...values],
+				valueLabels: screenText().valueLabels[words],
+			}),
+		),
 	];
 
 	const publishChange = () => {
@@ -987,33 +976,14 @@ function modelRouterRows(
 		items,
 		heading: screenText().rows.modelRouter.label,
 		onChange(id, newValue) {
-			switch (id) {
-				case "model-router-enabled":
-					state = { ...state, enabled: newValue === "true" };
-					break;
-				case "model-router-selection-mode":
-					state = { ...state, selectionMode: newValue as ModelRouterSelectionMode };
-					break;
-				case "model-router-pool-preference":
-					state = { ...state, poolPreference: newValue as ModelRouterPoolPreference };
-					break;
-				case "model-router-fitness-gate":
-					state = { ...state, fitnessGate: newValue === "true" };
-					break;
-				case "model-router-hmoe-preset":
-					state = { ...state, hmoePreset: newValue as HmoePreset };
-					break;
-				case "model-router-hmoe-team":
-					state = { ...state, hmoeTeamStrategy: newValue as HmoeTeamStrategy };
-					break;
-				case "model-router-hmoe-independence":
-					state = { ...state, hmoeIndependence: newValue as HmoeIndependence };
-					break;
-				case "model-router-hmoe-preference":
-					state = { ...state, hmoePreference: newValue as HmoePreference };
-					break;
-				default:
-					return;
+			if (id === "model-router-enabled") state.enabled = newValue === "true";
+			else if (id === "model-router-fitness-gate") state.fitnessGate = newValue === "true";
+			else {
+				const field = choiceFields.get(id);
+				if (!field) return;
+				const change = normalizeModelRouterSettings({ [field]: newValue });
+				if (!change) return;
+				state = { ...state, ...change };
 			}
 			publishChange();
 		},

@@ -54,6 +54,8 @@ interface Backing {
 	journalMode: string;
 	readonly connectionDefaults: ConnectionSettings;
 	activeHandle?: Handle;
+	/** Native authorizations witnessed while preparing or executing a PRAGMA with an argument. */
+	pragmaRevision: number;
 	restoringSettings: boolean;
 	settingsUnavailable: boolean;
 }
@@ -309,14 +311,16 @@ export class VirtualSqlite {
 				handles: new Set(),
 				journalMode: "delete",
 				connectionDefaults: readConnectionSettings(database),
+				pragmaRevision: 0,
 				restoringSettings: false,
 				settingsUnavailable: false,
 			};
 			const authorized = backing;
 			database.setAuthorizer((action, first, second, schema) => {
-				const name = first?.toLowerCase();
+				const name = action === constants.SQLITE_PRAGMA ? first?.toLowerCase() : undefined;
 				const connectionPragma = action === constants.SQLITE_PRAGMA && CONNECTION_PRAGMA_NAMES.has(name ?? "");
 				if (authorized.restoringSettings && connectionPragma) return constants.SQLITE_OK;
+				if (action === constants.SQLITE_PRAGMA && second !== null) authorized.pragmaRevision++;
 				if (
 					connectionPragma &&
 					second !== null &&
@@ -368,7 +372,7 @@ export class VirtualSqlite {
 				if (
 					action === constants.SQLITE_PRAGMA &&
 					second !== null &&
-					[...authorized.handles].filter((lease) => lease.open).length > 1 &&
+					authorized.handles.size > 1 &&
 					!connectionPragma &&
 					!["journal_mode", "user_version"].includes(name ?? "") &&
 					// RAM has no memory-mapped file. Disabling mmap changes no other handle's behavior.
@@ -397,45 +401,55 @@ export class VirtualSqlite {
 			if (!this.active) return this.reject("sqlite.after_dispose");
 			if (!handle.open) throw new Error("database is not open");
 		};
-		const invoke = (target: object, key: PropertyKey, args: unknown[]): unknown => {
+		const invoke = (target: object, key: PropertyKey, args: unknown[], preparedPragma = false): unknown => {
 			check();
 			if (current.settingsUnavailable) throw new Error("RAM SQLite connection settings are unavailable");
 			if (current.database.isTransaction && current.transactionOwner !== handle) {
 				return this.reject("sqlite.concurrent_transaction");
 			}
 			activateConnection(current, handle);
-			const sql = key === "run" ? Reflect.get(target, "sourceSQL", target) : args[0];
-			const faultIndex = this.faults.findIndex(
-				(fault) => fault.operation === key && typeof sql === "string" && sql.includes(fault.sql),
-			);
-			const fault = this.faults[faultIndex];
-			if (fault !== undefined) {
-				if (fault.denial === undefined) this.faults.splice(faultIndex, 1);
-				else fault.denial.hits++;
-				throw scriptedFailure(fault);
+			if (this.faults.length) {
+				const sql = key === "run" ? Reflect.get(target, "sourceSQL", target) : args[0];
+				const faultIndex = this.faults.findIndex(
+					(fault) => fault.operation === key && typeof sql === "string" && sql.includes(fault.sql),
+				);
+				const fault = this.faults[faultIndex];
+				if (fault !== undefined) {
+					if (fault.denial === undefined) this.faults.splice(faultIndex, 1);
+					else fault.denial.hits++;
+					throw scriptedFailure(fault);
+				}
 			}
 			const method: unknown = Reflect.get(target, key, target);
 			if (typeof method !== "function") throw new TypeError(`SQLite ${String(key)} is not callable`);
 			const previous = current.readOnly;
+			const before = current.pragmaRevision;
 			current.readOnly = handle.readOnly;
 			let result: unknown;
-			const errors: unknown[] = [];
+			let failure: { error: unknown } | undefined;
 			try {
 				result = Reflect.apply(method, target, args);
 			} catch (error) {
-				errors.push(error);
+				failure = { error };
 			} finally {
 				current.transactionOwner = current.database.isTransaction ? handle : undefined;
 				current.readOnly = previous;
 			}
-			try {
-				handle.settings = readConnectionSettings(current.database);
-			} catch (captureError) {
-				current.settingsUnavailable = true;
-				errors.push(captureError);
+			// A setter can take effect during prepare, during a later step, or before a batch fails.
+			if (preparedPragma || current.pragmaRevision !== before) {
+				try {
+					handle.settings = readConnectionSettings(current.database);
+				} catch (captureError) {
+					current.settingsUnavailable = true;
+					if (failure)
+						throw new AggregateError(
+							[failure.error, captureError],
+							"SQLite operation and settings capture failed",
+						);
+					throw captureError;
+				}
 			}
-			if (errors.length > 1) throw new AggregateError(errors, "SQLite operation and settings capture failed");
-			if (errors.length) throw errors[0];
+			if (failure) throw failure.error;
 			if ((key === "run" || key === "exec") && !handle.readOnly && !current.database.isTransaction) this.committed();
 			return result;
 		};
@@ -447,6 +461,8 @@ export class VirtualSqlite {
 				current.transactionOwner = undefined;
 			}
 			handle.open = false;
+			current.handles.delete(handle);
+			this.handles.delete(handle);
 		};
 		return new Proxy(current.database, {
 			get: (database, key) => {
@@ -459,7 +475,9 @@ export class VirtualSqlite {
 				if (key === "open") return () => this.reject("sqlite.reopen_handle");
 				if (key === "prepare")
 					return (...args: unknown[]) => {
+						const before = current.pragmaRevision;
 						const statement = invoke(database, key, args) as object;
+						const preparedPragma = current.pragmaRevision !== before;
 						const journalPragma = memoryOnly ? null : JOURNAL_MODE_PRAGMA.exec(String(args[0]));
 						return new Proxy(statement, {
 							get: (target, name) => {
@@ -469,7 +487,7 @@ export class VirtualSqlite {
 								const value: unknown = Reflect.get(target, name, target);
 								if (typeof value !== "function") return value;
 								return (...parameters: unknown[]) => {
-									const result = invoke(target, name, parameters);
+									const result = invoke(target, name, parameters, preparedPragma);
 									if (!journalPragma || name !== "get" || typeof result !== "object" || result === null)
 										return result;
 									if (journalPragma[1] !== undefined) applyJournalMode(current, journalPragma[1]);
@@ -508,7 +526,7 @@ export class VirtualSqlite {
 
 	/** Open application handles, separately from the fixture-owned persistent RAM backing connections. */
 	openHandles(): readonly string[] {
-		return [...this.handles].filter((handle) => handle.open).map((handle) => handle.path);
+		return Array.from(this.handles, (handle) => handle.path);
 	}
 
 	failNext(operation: SqliteFaultOperation, sql: string, result?: SqliteFaultResult): void {
@@ -559,10 +577,6 @@ export class VirtualSqlite {
 	}
 
 	/**
-	 * The committed state of every backing now. A backing inside a transaction has no durable point to take, so the snapshot
-	 * refuses it rather than record uncommitted rows the shared connection can see.
-	 */
-	/**
 	 * Read-only scenario inspection of a file database's committed rows. It runs on the fixture-owned RAM backing, outside every
 	 * application handle: no scripted fault or denial is consumed, no handle is opened and nothing is ledgered. Absent when the file
 	 * has no backing yet or a transaction is open on it (never a half-applied view).
@@ -575,6 +589,10 @@ export class VirtualSqlite {
 		return backing.database.prepare(sql).all(...parameters);
 	}
 
+	/**
+	 * The committed state of every backing now. A backing inside a transaction has no durable point to take, so the snapshot
+	 * refuses it rather than record uncommitted rows the shared connection can see.
+	 */
 	snapshot(): VirtualSqliteSnapshot {
 		if (!this.active) return this.reject("sqlite.after_dispose");
 		const images = new Map<number | bigint, BackingImage>();
@@ -594,9 +612,10 @@ export class VirtualSqlite {
 	rewind(snapshot: VirtualSqliteSnapshot): void {
 		if (!this.active) this.reject("sqlite.after_dispose");
 		for (const backing of this.backings.values()) {
-			const open = [...backing.handles].filter((handle) => handle.open);
-			if (open.length > 0 || backing.database.isTransaction)
-				throw new Error(`SQLite rewind of a live backing: ${open.map((handle) => handle.path).join(", ")}`);
+			if (backing.handles.size > 0 || backing.database.isTransaction)
+				throw new Error(
+					`SQLite rewind of a live backing: ${Array.from(backing.handles, (handle) => handle.path).join(", ")}`,
+				);
 		}
 		for (const [identity, backing] of this.backings)
 			restoreImage(backing.database, snapshot.images.get(identity) ?? EMPTY_IMAGE);

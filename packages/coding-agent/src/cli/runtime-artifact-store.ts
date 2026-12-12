@@ -1,6 +1,14 @@
-import { randomUUID } from "node:crypto";
-import { type BigIntStats, constants, lstatSync, mkdirSync, realpathSync, symlinkSync } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm } from "node:fs/promises";
+import {
+	type BigIntStats,
+	chmodSync,
+	constants,
+	linkSync,
+	lstatSync,
+	mkdirSync,
+	realpathSync,
+	symlinkSync,
+} from "node:fs";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { PiSelfLaunchTarget } from "../core/process-matrix/resume-launcher.ts";
@@ -25,23 +33,17 @@ export const RUNTIME_FILE_CAPTURE_ATTEMPTS = 3;
 const POOL_PRUNE_GRACE_MS = 10 * 60_000;
 
 /** The version of a source file a pool entry was copied from: same inode, size, times and mode. */
-function versionKey(stat: BigIntStats): string {
-	return sha256Hex(`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`);
-}
-
-function sameVersion(left: BigIntStats, right: BigIntStats): boolean {
-	return versionKey(left) === versionKey(right);
+function fileVersion(stat: BigIntStats): string {
+	return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`;
 }
 
 /**
  * Copies code and dependencies into immutable rollback generations; never hard-links a mutable source
  * file into one.
  *
- * With a content pool, each version of a source file is copied once, into the pool, and every
- * generation that needs that version hard-links the pool's copy. Pool files are written only by this
- * store and made read-only, so a link shares an immutable copy, never the source. A launch whose code
- * has not changed then pays a directory walk and links instead of copying the whole runtime again. A
- * pool entry no live generation links (link count 1) is an old version and is pruned after a capture.
+ * A capture publishes its verified, read-only copy to the pool. Other captures link that copy into
+ * their generations. Concurrent publishers can keep independent copies of the same version. An old
+ * pool entry is pruned only when no generation links it.
  */
 export class RuntimeArtifactStore {
 	private readonly origin: RuntimeOrigin | (() => Promise<RuntimeOrigin>);
@@ -197,32 +199,34 @@ export class RuntimeArtifactStore {
 	): Promise<void> {
 		for (let attempt = 1; attempt <= RUNTIME_FILE_CAPTURE_ATTEMPTS; attempt++) {
 			const before = await lstat(source, { bigint: true });
+			if (!before.isFile()) throw new Error(`Runtime source is no longer a regular file: ${source}`);
+			const version = fileVersion(before);
+			let pooled: string | undefined;
 			if (pool) {
-				const key = versionKey(before);
+				const key = sha256Hex(version);
 				const shard = join(pool, key.slice(0, 2));
-				const pooled = join(shard, key);
-				// This exact version is already pooled: the pooled copy was verified against it.
-				if (await this.linkPooled(pooled, target)) return;
+				pooled = join(shard, key);
+				if (this.linkPooled(pooled, target)) return;
 				if (!shards.has(shard)) {
 					await mkdir(shard, { recursive: true });
 					shards.add(shard);
 				}
-				const temporary = `${pooled}.${randomUUID()}.tmp`;
-				await copyFile(source, temporary, constants.COPYFILE_FICLONE);
-				if (!sameVersion(before, await lstat(source, { bigint: true }))) {
-					await rm(temporary, { force: true });
-					continue;
-				}
-				// Read-only: a generation links this copy, and nothing may write through the link.
-				await chmod(temporary, Number(before.mode) & 0o555);
-				await rename(temporary, pooled);
-				if (await this.linkPooled(pooled, target)) return;
-				// A concurrent prune removed it between rename and link; copy this version again.
-				continue;
 			}
 			await copyFile(source, target, constants.COPYFILE_FICLONE);
-			if (sameVersion(before, await lstat(source, { bigint: true }))) return;
-			await rm(target, { force: true });
+			if (version !== fileVersion(lstatSync(source, { bigint: true }))) {
+				await rm(target, { force: true });
+				continue;
+			}
+			if (pooled) {
+				// Publish only the verified, read-only copy; a concurrent capture may already hold this version.
+				chmodSync(target, Number(before.mode) & 0o555);
+				try {
+					linkSync(target, pooled);
+				} catch (error) {
+					if (pathErrorCode(error) !== "EEXIST") throw error;
+				}
+			}
+			return;
 		}
 		throw new Error(
 			`Runtime file kept changing during capture (${RUNTIME_FILE_CAPTURE_ATTEMPTS} attempts): ${source}`,
@@ -241,9 +245,10 @@ export class RuntimeArtifactStore {
 	}
 
 	/** Links a pooled copy into a generation; false when the pool does not hold it. */
-	private async linkPooled(pooled: string, target: string): Promise<boolean> {
+	private linkPooled(pooled: string, target: string): boolean {
+		if (!lstatSync(pooled, { throwIfNoEntry: false })) return false;
 		try {
-			await link(pooled, target);
+			linkSync(pooled, target);
 			return true;
 		} catch (error) {
 			if (pathErrorCode(error) === "ENOENT") return false;

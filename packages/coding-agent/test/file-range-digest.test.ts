@@ -10,6 +10,10 @@ import {
 } from "../src/core/orchestration/worker-result-adapter.ts";
 import {
 	FileSnapshotChangedError,
+	readBoundedFile,
+	readBoundedFileSync,
+	readBoundedPublishedFile,
+	readOptionalBoundedTextFileSync,
 	sha256File,
 	sha256FileHandle,
 	sha256FileRangeSync,
@@ -24,6 +28,23 @@ beforeEach(() => {
 	dir = mkdtempSync(join(tmpdir(), "pi-range-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+it("reads the admitted snapshot across empty, single and multiple chunks while enforcing the byte limit", async () => {
+	const path = join(dir, "state");
+	expect(readOptionalBoundedTextFileSync(path, 0, "state")).toBeUndefined();
+	for (const size of [0, 1, 65536, 65537]) {
+		const body = "a".repeat(size);
+		writeFileSync(path, body);
+		expect(readOptionalBoundedTextFileSync(path, size, "state")).toBe(body);
+		expect(readBoundedFileSync(path, size + 1, "state").toString()).toBe(body);
+		for (const read of [readBoundedFile, readBoundedPublishedFile]) {
+			expect((await read(path, size, "state")).toString()).toBe(body);
+			if (size) await expect(read(path, size - 1, "state")).rejects.toThrow("exceeds its byte limit");
+		}
+	}
+	expect(() => readOptionalBoundedTextFileSync(path, 1, "state")).toThrow("exceeds its byte limit");
+	expect(() => readOptionalBoundedTextFileSync(dir, 100, "state")).toThrow("not a regular file");
+});
 
 it("hashes only the admitted bytes across chunks without moving the file cursor or accepting short reads", () => {
 	const path = join(dir, "file");

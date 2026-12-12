@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { combineAbortSignals } from "@caupulican/pi-ai/abort-signals";
-import { retryProviderRequest } from "@caupulican/pi-ai/provider-retry";
+import { type ProviderRetryOptions, retryProviderRequest } from "@caupulican/pi-ai/provider-retry";
 import { classifyFailure } from "../../kernel/reliability/index.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { readBoundedResponse } from "../bounded-response.ts";
@@ -145,6 +145,7 @@ function decodeReviewResponse(
 }
 
 export interface SystemOneReviewerDeps {
+	retrySleep?: ProviderRetryOptions["sleep"];
 	/**
 	 * The session's System One access: provider, pinned model and key, resolved at every call so a
 	 * provider switch applies to the next evaluation. Production reviewers take this; the fixed fields
@@ -564,6 +565,7 @@ export class SystemOneReviewer {
 				{
 					maxRetries: vision ? 0 : SYSTEM_ONE_RESPONSES_PER_EVALUATION - 1,
 					maxRetryDelayMs: 15_000,
+					sleep: this.deps.retrySleep,
 					signal: combined.signal,
 				},
 			);

@@ -13,7 +13,14 @@ import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture
 import { FakeBotApi, OWNER_ID, ownerLegUpdate, seedTelegramToken, withFakeBotApi } from "./journey-4-telegram.ts";
 import { handoffBlocks, J9_ROOT_JUDGMENTS, J9_ROOT_REPLY, J9_SETTINGS } from "./journey-9-shared.ts";
 import { exerciseWorkerWaitBound } from "./journey-12-worker-wait.ts";
-import { assertBatchOk, LIMITS_PATH, latestBatchResults, ORIGINAL_LIMITS, runJourney } from "./shared.ts";
+import {
+	assertBatchOk,
+	journeyBudget,
+	LIMITS_PATH,
+	latestBatchResults,
+	ORIGINAL_LIMITS,
+	runJourney,
+} from "./shared.ts";
 
 const codeModeExecute = (id: string, code: string) => ({
 	type: "toolCall" as const,
@@ -599,6 +606,7 @@ async function exerciseRestartHandoff(world: HarnessWorld, api?: FakeBotApi, cha
 }
 
 export async function runWorkerModelHandoffRecovery(): Promise<void> {
+	const budget = journeyBudget();
 	for (const route of ["terminal", "channel", "channel-edit"] as const) {
 		const ownerChannel = route !== "terminal";
 		const change = route === "channel-edit";
@@ -634,6 +642,7 @@ export async function runWorkerModelHandoffRecovery(): Promise<void> {
 				const journal = JSON.parse(String(world.io.readFileSync(file))) as { seen: { d: string }[] };
 				expect(journal.seen.filter((entry) => entry.d === digest("tg:1"))).toHaveLength(1);
 			},
+			budget,
 		);
 	}
 }

@@ -73,8 +73,6 @@ import {
 } from "./journey-10-shared.ts";
 import { currentRequestCarries, runJourney } from "./shared.ts";
 
-const JOURNEY_10_BUDGET_MS = 340_000;
-
 async function waitForExecutorJob(
 	trace: HarnessWorld["trace"],
 	label: string,
@@ -1229,6 +1227,5 @@ export async function runJourney10(): Promise<void> {
 			},
 		},
 		runJourney10Body,
-		JOURNEY_10_BUDGET_MS,
 	);
 }

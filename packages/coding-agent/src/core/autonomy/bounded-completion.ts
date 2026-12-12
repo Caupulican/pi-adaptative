@@ -1,4 +1,5 @@
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
+import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
 
 /**
  * Shared wall-clock/cancellation envelope for one-shot lane completions (research and delegated workers).
@@ -98,6 +99,7 @@ function executorFailure(error: unknown): BoundedCompletionOutcome["failure"] {
 export async function runBoundedCompletion(args: {
 	/** Wall-clock budget in milliseconds; 0 disables. */
 	maxWallClockMs: number;
+	timers?: TimerPort;
 	/** External cancellation (e.g. session disposal). */
 	signal?: AbortSignal;
 	execute: (signal: AbortSignal) => Promise<BoundedCompletion>;
@@ -109,11 +111,12 @@ export async function runBoundedCompletion(args: {
 	});
 	const onExternalAbort = (): void => resolveAbort();
 	args.signal?.addEventListener("abort", onExternalAbort, { once: true });
-	let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+	const timers = args.timers ?? SYSTEM_TIMER_PORT;
+	let timeoutTimer: unknown;
 	let remainingWallClockMs = args.maxWallClockMs;
 	const armTimeout = (): void => {
 		const delayMs = Math.min(remainingWallClockMs, MAX_HOST_TIMER_DELAY_MS);
-		timeoutTimer = setTimeout(() => {
+		timeoutTimer = timers.setTimeout(() => {
 			remainingWallClockMs -= delayMs;
 			if (remainingWallClockMs > 0) {
 				armTimeout();
@@ -122,10 +125,6 @@ export async function runBoundedCompletion(args: {
 			timeoutController.abort();
 			resolveAbort();
 		}, delayMs);
-		if (typeof timeoutTimer === "object" && "unref" in timeoutTimer) {
-			const { unref } = timeoutTimer as { unref?: () => void };
-			unref?.call(timeoutTimer);
-		}
 	};
 	if (args.maxWallClockMs > 0) armTimeout();
 	const signals: AbortSignal[] = [timeoutController.signal];
@@ -193,7 +192,7 @@ export async function runBoundedCompletion(args: {
 		}
 		return { completion };
 	} finally {
-		if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+		if (timeoutTimer !== undefined) timers.clearTimeout(timeoutTimer);
 		args.signal?.removeEventListener("abort", onExternalAbort);
 	}
 }

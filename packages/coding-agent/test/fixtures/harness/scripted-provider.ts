@@ -77,7 +77,7 @@ export interface ScriptStep {
 
 interface ScriptTrack {
 	readonly modelId: string;
-	readonly matches?: (request: ScriptedRequest) => boolean;
+	readonly matches?: ((request: ScriptedRequest) => boolean) | { readonly lastMessageIncludes: string };
 	readonly steps: ScriptStep[];
 }
 
@@ -265,12 +265,7 @@ export class ScriptedProvider {
 	}
 
 	/** Route concurrent same-model actors by their actual request context; ambiguity fails closed. */
-	enqueueTrack(
-		trackId: string,
-		modelId: string,
-		matches: ((request: ScriptedRequest) => boolean) | undefined,
-		...steps: ScriptStep[]
-	): void {
+	enqueueTrack(trackId: string, modelId: string, matches: ScriptTrack["matches"], ...steps: ScriptStep[]): void {
 		if (this.disposed || this.lifetimeAbort.signal.aborted)
 			throw new Error("Cannot enqueue work after provider cutoff");
 		if (matches?.constructor.name === "AsyncFunction")
@@ -483,6 +478,21 @@ export class ScriptedProvider {
 		return stream;
 	}
 
+	private matchingTracks(request: ScriptedRequest): [string, ScriptTrack][] {
+		let lastMessage: string | undefined;
+		return [...this.scripts].filter(([, track]) => {
+			if (track.modelId !== request.model.id || !track.steps.length) return false;
+			if (!track.matches) return true;
+			if (typeof track.matches === "function") {
+				// A custom matcher can change the request in place between groups of literal matches.
+				lastMessage = undefined;
+				return track.matches(request);
+			}
+			lastMessage ??= JSON.stringify(request.context.messages.at(-1));
+			return lastMessage.includes(track.matches.lastMessageIncludes);
+		});
+	}
+
 	private async produce(
 		stream: AssistantMessageEventStream,
 		request: ScriptedRequest,
@@ -509,12 +519,7 @@ export class ScriptedProvider {
 			stream.push({ type: "start", partial: structuredClone(message) });
 		};
 		try {
-			const matches = [...this.scripts].filter(
-				([, track]) =>
-					track.modelId === request.model.id &&
-					track.steps.length > 0 &&
-					(!track.matches || track.matches(request)),
-			);
+			const matches = this.matchingTracks(request);
 			if (matches.length !== 1) {
 				const last = request.context.messages.at(-1);
 				const tools = request.context.tools?.map((tool) => tool.name).slice(0, 5);

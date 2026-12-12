@@ -75,6 +75,7 @@ APT_OPTS=(
 	-o "Acquire::http::Timeout=15"
 	-o "Acquire::https::Timeout=15"
 	-o "Acquire::Retries=1"
+	-o "Acquire::Languages=none"
 	-o "APT::Update::Error-Mode=any"
 	-o "Dpkg::Options::=--force-confdef"
 	-o "Dpkg::Options::=--force-confold"

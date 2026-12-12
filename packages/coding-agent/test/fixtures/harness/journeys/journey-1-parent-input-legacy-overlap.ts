@@ -11,6 +11,7 @@ import type { SessionManager } from "../../../../src/kernel/session/session-mana
 import type { HarnessWorld } from "../session-fixture.ts";
 import { observeLegacyImportStore, type SummaryTask } from "./journey-1-parent-input-legacy-witness.ts";
 import {
+	icmCompactionTasks,
 	icmContinuousSettings,
 	icmContinuousStore,
 	icmReadContinuousRecords,
@@ -156,26 +157,20 @@ export async function verifyParentInputLegacyOverlap(
 		// This new store can summarize the same dyadic ranges as the still-live original store.
 		// Its own model and bounded scripts keep those two real actors from consuming each other's replies.
 		world.setModelReasoning("worker-b", true, { xhigh: "xhigh" });
-		for (let size = 1; size <= 256; size *= 2)
-			for (let first = 0; first + size <= 256; first += size) {
-				const task =
-					size === 1
-						? `Compaction: compress message ${first} into`
-						: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-				const name = `h25-legacy-compaction-${first}+${size}`;
-				tracks.push(name);
-				summaryTasks.push({ track: name, level: Math.log2(size), ordinal: first / size, text: task });
-				world.provider.enqueueTrack(
+		for (const { name, first, size, task } of icmCompactionTasks("h25-legacy-compaction", 256)) {
+			tracks.push(name);
+			summaryTasks.push({ track: name, level: Math.log2(size), ordinal: first / size, text: task });
+			world.provider.enqueueTrack(
+				name,
+				"worker-b",
+				{ lastMessageIncludes: task },
+				{
 					name,
-					"worker-b",
-					(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-					{
-						name,
-						optional: true,
-						reply: { content: [{ type: "text", text: "Verified background deliveries and earlier history." }] },
-					},
-				);
-			}
+					optional: true,
+					reply: { content: [{ type: "text", text: "Verified background deliveries and earlier history." }] },
+				},
+			);
+		}
 		const importStore = icmContinuousStore(agentDir);
 		witness = observeLegacyImportStore(
 			world,

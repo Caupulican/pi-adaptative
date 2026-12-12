@@ -22,12 +22,14 @@ import type {
 	ResourceProfileSettings,
 	Settings,
 } from "../../core/settings/settings-schema.ts";
+import { describeCause, neutralizeControls, type TerminalWarnings } from "../../core/terminal-warnings.ts";
 import { hasProjectTrustInputs } from "../../core/trust-manager.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { updateRunningStandaloneRelease } from "../../package-manager-cli.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { getChangelogPath, getNewEntries, parseChangelog } from "../../utils/changelog.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
+import { ensureToolWithDiagnostics, getToolPath, type ManagedToolName } from "../../utils/tools-manager.ts";
 import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-check.ts";
 
 export type { LatestPiRelease };
@@ -63,6 +65,58 @@ export interface StartupChecksHost {
 	readonly changelogMarkdown: string | undefined;
 	startupNoticesShown: boolean;
 	getMarkdownThemeWithSettings(): MarkdownTheme;
+}
+
+/** Use an installed fd immediately. Terminal-owned probes may stop independently of shared downloads. */
+export function startInteractiveTools(
+	isActive: () => boolean,
+	refreshAutocomplete: () => void,
+	warn: (message: string) => void,
+	terminalWarnings?: Pick<TerminalWarnings, "write">,
+) {
+	let fdPath = getToolPath("fd", { installedOnly: true }) ?? undefined;
+	const controller = new AbortController();
+	const active = () => !controller.signal.aborted && isActive();
+	const checks = new Set<Promise<unknown>>();
+	const probes = {
+		signal: controller.signal,
+		track(task: Promise<unknown>) {
+			checks.add(task);
+			const settled = () => checks.delete(task);
+			void task.then(settled, settled);
+		},
+		onDiagnostic(message: string) {
+			if (active()) warn(neutralizeControls(message));
+			else terminalWarnings?.write([message]);
+		},
+	};
+	async function check(tool: ManagedToolName): Promise<void> {
+		try {
+			const result = await ensureToolWithDiagnostics(tool, true, probes);
+			if (!active()) return;
+			if (result.status === "unavailable") warn(neutralizeControls(result.message));
+			else if (tool === "fd" && result.path !== fdPath) {
+				fdPath = result.path;
+				refreshAutocomplete();
+			}
+		} catch (error) {
+			if (active()) warn(neutralizeControls(describeCause(error)));
+		}
+	}
+	const pending = setImmediate(() => {
+		if (!active()) return;
+		for (const tool of ["fd", "rg", "jq", "jscpd", "bw"] as const) void check(tool);
+	});
+	return {
+		get fdPath() {
+			return fdPath;
+		},
+		async stop() {
+			controller.abort();
+			clearImmediate(pending);
+			await Promise.allSettled(checks);
+		},
+	};
 }
 
 export async function checkForPackageUpdates(host: StartupChecksHost): Promise<string[]> {

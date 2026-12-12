@@ -1067,12 +1067,16 @@ export async function main(args: string[], options?: MainOptions) {
 			await interactiveMode.init();
 			await nativePiRuntime.activate();
 		}
+		const stopInteractive = async () => {
+			await interactiveMode.stopStartupTools();
+			interactiveMode.stop();
+			stopThemeWatcher();
+		};
 		if (startupBenchmark) {
 			await interactiveMode.init();
 			time("interactiveMode.init");
 			printTimings();
-			interactiveMode.stop();
-			stopThemeWatcher();
+			await stopInteractive();
 			if (process.stdout.writableLength > 0) {
 				await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
 			}
@@ -1089,10 +1093,7 @@ export async function main(args: string[], options?: MainOptions) {
 		await ciEvents?.start(session, runtime);
 		printTimings();
 		if (!options?.extensionFactories?.length) {
-			await bindInteractiveRuntimeRestart(runtime, () => {
-				interactiveMode.stop();
-				stopThemeWatcher();
-			});
+			await bindInteractiveRuntimeRestart(runtime, stopInteractive);
 		}
 		if (runtimeRestart) {
 			await session.runtimeUpdates.resumeRestart(

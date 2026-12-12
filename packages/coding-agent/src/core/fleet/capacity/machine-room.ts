@@ -33,6 +33,9 @@ export interface MachineFacts {
 	readonly heapLimit: number | undefined;
 }
 
+/** A shared host can switch roots. An absent reading uses the native process, even after attachment. */
+export type MachineReader = () => MachineFacts | undefined;
+
 export interface MachineBaseline {
 	readonly idleRss: number;
 	readonly idleHeap: number;

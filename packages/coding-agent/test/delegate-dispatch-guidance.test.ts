@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { createDelegateToolDefinition } from "../src/core/tools/delegate.ts";
+import { createDelegateToolDefinition, type DelegateToolDependencies } from "../src/core/tools/delegate.ts";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import { runAgentLoop } from "../src/kernel/agent-loop.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
@@ -7,9 +7,9 @@ import { createToolFailureMemoryTracker } from "../src/kernel/tool-failure-memor
 import { calls, ScriptedProvider, text } from "./fixtures/harness/scripted-provider.ts";
 
 it("teaches the first rejected spawn on the wire and keeps the same advertised start shape on retry", async () => {
-	const runWorkerDelegation = vi.fn(async () => ({ started: false }));
+	const startWorkerDelegation = vi.fn<DelegateToolDependencies["startWorkerDelegation"]>();
 	const tool = wrapToolDefinition(
-		createDelegateToolDefinition({ caller: { kind: "session_root" }, runWorkerDelegation }),
+		createDelegateToolDefinition({ caller: { kind: "session_root" }, startWorkerDelegation }),
 	);
 	const provider = new ScriptedProvider();
 	const model = provider.model("root");
@@ -45,7 +45,7 @@ it("teaches the first rejected spawn on the wire and keeps the same advertised s
 				expect.objectContaining({ text: expect.stringContaining("with the original brief") }),
 			]),
 		);
-		expect(runWorkerDelegation).not.toHaveBeenCalled();
+		expect(startWorkerDelegation).not.toHaveBeenCalled();
 	} finally {
 		await provider.dispose();
 	}
@@ -55,7 +55,7 @@ it.each(["worker-1", "worker-2"])("closes a refused review only for the correcte
 	const tool = wrapToolDefinition(
 		createDelegateToolDefinition({
 			caller: { kind: "session_root" },
-			runWorkerDelegation: async () => ({ started: false }),
+			startWorkerDelegation: vi.fn<DelegateToolDependencies["startWorkerDelegation"]>(),
 			status: {
 				getLaneRecords: () => [],
 				getWorkerClaimSnapshot: () => undefined,

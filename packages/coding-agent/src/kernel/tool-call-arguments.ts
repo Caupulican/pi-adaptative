@@ -8,6 +8,7 @@
 import { formatToolRepairStandingRule } from "@caupulican/pi-ai/tool-repair-registry";
 import { ToolArgumentValidationError, type ToolArgumentValidationTelemetryEvent } from "@caupulican/pi-ai/validation";
 import type { AgentLoopConfig, BackgroundToolCallContext } from "./loop-config.ts";
+import { SYSTEM_TIMER_PORT, type TimerPort } from "./timer-port.ts";
 import { sanitizeToolFailureEvidence } from "./tool-failure-memory.ts";
 import { type AgentTool, type AgentToolCall, readNamedToolError, type ToolCallBackgroundForms } from "./types.ts";
 
@@ -114,6 +115,7 @@ export function toolCallForm(tool: AgentTool<any>, args: Record<string, any>): T
  * in its foreground form, so a background form never runs in the foreground. Any other call starts at once.
  */
 export interface ToolCallHandoff {
+	readonly timers: TimerPort;
 	/** Whether the host can hand this call off at all: it can now, and something would move the call. */
 	readonly canHandOff: boolean;
 	/** The arguments the call runs with if it is handed off. */
@@ -141,12 +143,14 @@ export function toolCallHandoff(
 ): ToolCallHandoff {
 	const background = foregroundBarrier ? undefined : form.background;
 	const delayMs = background !== undefined ? undefined : backgroundToolCallDelay(config);
+	const timers = config.backgroundHandoff?.timers ?? SYSTEM_TIMER_PORT;
 	let start: (args: Record<string, any>) => void = () => {};
 	const decided = new Promise<Record<string, any>>((resolve) => {
 		start = resolve;
 	});
 	if (background === undefined) start(form.arguments);
 	return {
+		timers,
 		canHandOff:
 			!foregroundBarrier &&
 			canHandOffToolCalls(config) &&
@@ -156,12 +160,11 @@ export function toolCallHandoff(
 		armClock() {
 			if (background !== undefined) return { reached: Promise.resolve({ kind: "deadline" }), disarm() {} };
 			if (delayMs === undefined) return undefined;
-			let timer: ReturnType<typeof setTimeout> | undefined;
+			let timer: unknown;
 			const reached = new Promise<{ kind: "deadline" }>((resolve) => {
-				timer = setTimeout(() => resolve({ kind: "deadline" }), delayMs);
-				(timer as { unref?: () => void }).unref?.();
+				timer = timers.setTimeout(() => resolve({ kind: "deadline" }), delayMs);
 			});
-			return { reached, disarm: () => clearTimeout(timer) };
+			return { reached, disarm: () => timers.clearTimeout(timer) };
 		},
 		trigger(manual) {
 			if (manual) return { trigger: "manual" };

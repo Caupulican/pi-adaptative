@@ -5,8 +5,11 @@
  * its host does, its evidence in its own bundle as every session's.
  */
 
+import { createAbortError } from "@caupulican/pi-ai/abort-signals";
+import { sleepAbortable } from "../../kernel/reliability/retry.ts";
 import { SystemOneReviewer, type SystemOneReviewerDeps } from "../review/typesafe-reviewer.ts";
 import { createCredentialTextRedactor } from "../secrets/credential-manager.ts";
+import type { TimerSource } from "../util/timer-port.ts";
 import { type SystemOneAccessResolver, type SystemOneProviderChoice, systemOneAccessFromSession } from "./access.ts";
 import { SystemOneJevAdapter } from "./adapter.ts";
 import { readGitHead } from "./candidate-snapshot.ts";
@@ -22,6 +25,7 @@ export interface SystemOneSessionSource {
 	readonly provider?: SystemOneProviderChoice;
 	/** The transport System One's requests take; unset is the global fetch. */
 	readonly fetch?: typeof fetch;
+	readonly retrySleep?: SystemOneReviewerDeps["retrySleep"];
 }
 
 /** What a hosted session (a bot's) follows of its host's System One: all of it. */
@@ -38,23 +42,16 @@ export function systemOneSourceOf(
 		systemOneHost?: SystemOneHostSource;
 		systemOneProvider?: SystemOneProviderChoice;
 		systemOneFetch?: typeof fetch;
+		timers?: TimerSource;
 	},
 	enabled: () => boolean,
 ): SystemOneSessionSource {
-	const host = options.systemOneHost;
-	if (host)
-		return {
-			get enabled() {
-				return host.enabled;
-			},
-			get provider() {
-				return host.provider;
-			},
-			get fetch() {
-				return host.fetch;
-			},
-		};
+	if (options.systemOneHost) return options.systemOneHost;
+	const retryTimers = options.timers?.port("system-one-retry");
 	return {
+		retrySleep: retryTimers
+			? (ms, signal) => sleepAbortable(ms, signal, retryTimers, () => createAbortError())
+			: undefined,
 		get enabled() {
 			return enabled();
 		},
@@ -79,6 +76,7 @@ export function sessionSystemOneReviewerDeps(input: {
 	return {
 		access: systemOneAccessFromSession(input.settings, input.credentials, () => input.source?.provider),
 		fetch: input.source?.fetch,
+		retrySleep: input.source?.retrySleep,
 		credentialBoundary: input.credentialBoundary,
 		usage: input.usage,
 	};
@@ -90,6 +88,7 @@ export function sessionSystemOneReviewer(input: Parameters<typeof sessionSystemO
 }
 
 interface SystemOneAdapterInput {
+	readonly retrySleep?: SystemOneReviewerDeps["retrySleep"];
 	readonly access: SystemOneAccessResolver & { keys(): Promise<string[]> };
 	readonly registry: { getKnownCredentialValues(): readonly string[] };
 	readonly boundary?: () => SystemOneReviewerDeps["credentialBoundary"];
@@ -98,12 +97,20 @@ interface SystemOneAdapterInput {
 }
 
 /** The live session boundary becomes available after creation. Standalone reviews always use the registry. */
-export function createSystemOneAdapter({ access, registry, boundary, fetch, usage }: SystemOneAdapterInput) {
+export function createSystemOneAdapter({
+	access,
+	registry,
+	boundary,
+	fetch,
+	usage,
+	retrySleep,
+}: SystemOneAdapterInput) {
 	const registryRedactor = (extra: readonly string[] = []) =>
 		createCredentialTextRedactor([...registry.getKnownCredentialValues(), ...extra]);
 	const reviewer = new SystemOneReviewer({
 		access,
 		fetch,
+		retrySleep,
 		usage,
 		credentialBoundary: {
 			getSensitiveValues: async () => {
@@ -119,6 +126,7 @@ export function createSystemOneAdapter({ access, registry, boundary, fetch, usag
 	const adapter = new SystemOneJevAdapter(reviewer, createSystemOneConfig({ enabled: true }), {
 		access,
 		getUserKeys: () => access.keys(),
+		sleep: retrySleep,
 	});
 	return { adapter, reviewer };
 }

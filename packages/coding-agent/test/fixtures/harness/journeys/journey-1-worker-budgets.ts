@@ -27,6 +27,7 @@ import {
 	latestBatchResults,
 	NO_DELIVERY_CLAIMS,
 	refusalDiagnostic,
+	workerProviderRetries,
 } from "./shared.ts";
 
 const e4Judgments = ICM_INTAKE_JUDGMENTS;
@@ -291,8 +292,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 
 	// E8 (transient provider failures): a worker's provider request that fails transiently is retried inside the attempt, three attempts
 	// at most with the worker's 2 s base; when those are spent the durable ladder (two attempts, 5 s base) starts one more attempt. Request
-	// admission times are recorded to check the inner gaps against their base, with jitter bounds. The ladder's alarm runs on the
-	// session's orchestration timers, so its retry is reached by advancing that clock, never by waiting out the wall clock.
+	// admission times are recorded on the provider retry clock. The ladder uses the orchestration timers.
 	const E8_TRANSIENT_PROFILE: OrchestrationProfile = {
 		...E8_BUDGET_PROFILE,
 		profileId: "e8-transient",
@@ -307,12 +307,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 	const e8tCreated = await world.createRootSession("root", { sessionManager: world.createSessionManager() });
 	const e8tSession = e8tCreated.session;
 	const e8tWake = createBarrier();
-	const e8tAdmitted: number[] = [];
-	const e8tStamp = (): { check: () => void } => ({
-		check: () => {
-			e8tAdmitted.push(Date.now());
-		},
-	});
+	const e8tRetries = workerProviderRetries(world, "E8 transient");
 	world.provider.enqueue(
 		"root",
 		calls("e8t-start", [
@@ -344,12 +339,12 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 	const E8_TRANSIENT_ERROR = "503 service unavailable (scripted transient)";
 	world.provider.enqueue(
 		"worker-a",
-		{ ...fail("e8t-fail-1", E8_TRANSIENT_ERROR), ...e8tStamp() },
-		{ ...fail("e8t-fail-2", E8_TRANSIENT_ERROR), ...e8tStamp() },
-		{ ...fail("e8t-fail-3", E8_TRANSIENT_ERROR), ...e8tStamp() },
+		{ ...fail("e8t-fail-1", E8_TRANSIENT_ERROR), check: e8tRetries.check },
+		{ ...fail("e8t-fail-2", E8_TRANSIENT_ERROR), check: e8tRetries.check },
+		{ ...fail("e8t-fail-3", E8_TRANSIENT_ERROR), check: e8tRetries.check },
 		{
 			name: "e8t-report",
-			...e8tStamp(),
+			check: e8tRetries.check,
 			reply: {
 				content: [
 					{
@@ -367,6 +362,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 		...e4Judgments,
 	});
 	await withDeadline(trace, "E8 transient start turn", e8tSession.prompt("Start the transient reader."));
+	await e8tRetries.advance();
 	// The first ladder delay is round(5 000 + 0.2 * 5 000 * random), at most 6 000 ms; the alarm is armed with the persisted deadline
 	// less the orchestration clock's time at arming, so it is positive and no longer than that delay.
 	const e8tArmedMs = await withDeadline(
@@ -415,10 +411,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 	expect(e8tArmedMs, "the armed ladder alarm is no longer than the announced delay").toBeLessThanOrEqual(
 		e8tLadderSeconds * 1_000,
 	);
-	const e8tGaps = e8tAdmitted.slice(1).map((time, index) => time - (e8tAdmitted[index] ?? time));
-	expect(e8tGaps.length, "four admissions give three gaps").toBe(3);
-	expect(e8tGaps[0] ?? 0, "the first inner retry waits about the 2 s base").toBeGreaterThanOrEqual(1_500);
-	expect(e8tGaps[1] ?? 0, "the second inner retry waits about twice the base").toBeGreaterThanOrEqual(3_000);
+	e8tRetries.verify(4);
 	world.faultMatrix.witness("R9", { control: false });
 	expect(await world.disposeSessionInBody(e8tSession), "the E8 transient owner disposes cleanly").toBeUndefined();
 	trace.mark("root", "e8.transient");
@@ -439,12 +432,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 	const e8oCreated = await world.createRootSession("root", { sessionManager: world.createSessionManager() });
 	const e8oSession = e8oCreated.session;
 	const e8oWake = createBarrier();
-	const e8oAdmitted: number[] = [];
-	const e8oStamp = (): { check: () => void } => ({
-		check: () => {
-			e8oAdmitted.push(Date.now());
-		},
-	});
+	const e8oRetries = workerProviderRetries(world, "E8 one-attempt");
 	world.provider.enqueue(
 		"root",
 		calls("e8o-start", [
@@ -476,14 +464,15 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 	const e8oWarningsBefore = world.warnings.length;
 	world.provider.enqueue(
 		"worker-a",
-		{ ...fail("e8o-fail-1", E8_TRANSIENT_ERROR), ...e8oStamp() },
-		{ ...fail("e8o-fail-2", E8_TRANSIENT_ERROR), ...e8oStamp() },
-		{ ...fail("e8o-fail-3", E8_TRANSIENT_ERROR), ...e8oStamp() },
+		{ ...fail("e8o-fail-1", E8_TRANSIENT_ERROR), check: e8oRetries.check },
+		{ ...fail("e8o-fail-2", E8_TRANSIENT_ERROR), check: e8oRetries.check },
+		{ ...fail("e8o-fail-3", E8_TRANSIENT_ERROR), check: e8oRetries.check },
 	);
 	world.systemOne.enterPhase("e8o-start", {
 		...e4Judgments,
 	});
 	await withDeadline(trace, "E8 one-attempt start turn", e8oSession.prompt("Start the one-attempt reader."));
+	await e8oRetries.advance();
 	await withDeadline(trace, "E8 one-attempt handoff woke the root", e8oWake.promise, 120_000);
 	await withDeadline(trace, "E8 one-attempt root idle", e8oSession.waitForForegroundIdle());
 	expect(
@@ -508,10 +497,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 	expect(e8oAttempts[0]?.retry, "the attempt never entered the durable retry ladder").toBeUndefined();
 	expect(world.timers.armedDelays("orchestration"), "the one-attempt owner arms no ladder alarm").toEqual([]);
 	world.faultMatrix.witness("e8t", { control: true });
-	const e8oGaps = e8oAdmitted.slice(1).map((time, index) => time - (e8oAdmitted[index] ?? time));
-	expect(e8oGaps.length, "three admissions give two gaps").toBe(2);
-	expect(e8oGaps[0] ?? 0, "the first inner retry waits about the 2 s base").toBeGreaterThanOrEqual(1_500);
-	expect(e8oGaps[1] ?? 0, "the second inner retry waits about twice the base").toBeGreaterThanOrEqual(3_000);
+	e8oRetries.verify(3);
 	expect(await world.disposeSessionInBody(e8oSession), "the E8 one-attempt owner disposes cleanly").toBeUndefined();
 	trace.mark("root", "e8.one-attempt");
 

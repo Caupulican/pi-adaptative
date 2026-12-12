@@ -24,7 +24,7 @@ import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 
 export interface SessionBackgroundToolTaskDeps {
-	/** The session's `background-tool-task` timer port: the clock and alarms of the task watchdogs and wake-up retries. */
+	/** The session's `background-tool-task` clock covers handoff, task watchdogs and wake-up retries. */
 	timers: TimerPort;
 	/** Bound of the terminal-task cache; absent keeps the controller default. */
 	maxRetainedTerminalTasks?: number;
@@ -54,6 +54,7 @@ export function taskHandoffHost(
 	getActiveToolNames: () => readonly string[],
 ): BackgroundToolCallHost {
 	return {
+		timers: tasks.timers,
 		canHandOff: () => getActiveToolNames().includes("tool_task"),
 		handoff: (context) => tasks.handoff(context),
 	};

@@ -5,6 +5,7 @@ import { configFile } from "../../../../src/core/agent-paths.ts";
 import type { IsolatedCompletionResult } from "../../../../src/core/agent-session.ts";
 import { createLaneToolSurface } from "../../../../src/core/autonomy/lane-tool-surface.ts";
 import { LaneModelResolver } from "../../../../src/core/research/lane-model-resolver.ts";
+import { LOCAL_READ_DEADLINE_MS } from "../../../../src/core/tools/read-operation-context.ts";
 import { retainedToolInvocation } from "../../../../src/kernel/tool-invocation-receipt.ts";
 import { calls, createBarrier, type ScriptStep, text } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
@@ -292,9 +293,8 @@ export async function runJourney1ProactivityInvestigation(world: HarnessWorld): 
 	const afterDeadlinePath = projectPath("proactivity-evidence", "after-deadline.txt");
 	world.io.seed(afterDeadlinePath, "This source may only be read by a fresh review.\n");
 	const expiredIo = world.io.operations.length;
-	const deadlineGate = createBarrier();
-	const deadlineReached = createBarrier();
-	let releaseDeadline: ReturnType<typeof setTimeout> | undefined;
+	expect(LOCAL_READ_DEADLINE_MS).toBe(15_000);
+	const clock = world.timers.port("proactivity");
 	let deadlineStarted = 0;
 	world.provider.enqueue("root", sourceStep("deadline"), {
 		...calls("deadline-late-read", [
@@ -302,33 +302,30 @@ export async function runJourney1ProactivityInvestigation(world: HarnessWorld): 
 		]),
 		check: (request) => {
 			expect(resultText(resultFor(request.context, "deadline-read"))).toContain("[Evidence e1;");
-			deadlineStarted = Date.now();
-			releaseDeadline = setTimeout(() => deadlineGate.release(), 15_050);
-			deadlineReached.release();
+			deadlineStarted = clock.now();
+			expect(world.timers.advance("proactivity", LOCAL_READ_DEADLINE_MS)).toBe(0);
 		},
-		gate: deadlineGate.promise,
 	});
 	const expiredRequests = world.provider.requests.length;
-	const expiration = expired.session.backgroundLanes.runProactiveReviewOnce().then(
-		(value) => ({ value }),
-		(error: unknown) => ({ error }),
-	);
 	try {
-		await withDeadline(trace, "deadline witness reaches its second response", deadlineReached.promise);
-		const settled = await withDeadline(trace, "the original read deadline expires", expiration, 25_000);
+		const settled = await withDeadline(
+			trace,
+			"the original read deadline expires",
+			expired.session.backgroundLanes.runProactiveReviewOnce().then(
+				(value) => ({ value }),
+				(error: unknown) => ({ error }),
+			),
+		);
 		expect("error" in settled ? String(settled.error) : settled.value).toContain("deadline expired");
-		expect(
-			Date.now() - deadlineStarted,
-			"the real 15-second deadline elapsed after the first read",
-		).toBeGreaterThanOrEqual(15_000);
+		expect(clock.now() - deadlineStarted, "a full deadline elapsed after the initial read").toBeGreaterThanOrEqual(
+			15_000,
+		);
 		expect(world.provider.requests.length - expiredRequests).toBe(2);
 		expect(readCount(expiredIo, SOURCE_PATH), "the initial source really ran before expiry").toBeGreaterThan(0);
 		expect(readCount(expiredIo, afterDeadlinePath), "the late read cannot reset the investigation deadline").toBe(0);
 		expect(notes(expired)).toEqual([]);
 		expect(expired.outcomes).toEqual(["failed"]);
 	} finally {
-		clearTimeout(releaseDeadline);
-		deadlineGate.release();
 		await expired.close();
 	}
 	const fresh = await createReview("after-deadline");

@@ -148,6 +148,10 @@
 					"$ref": "#/$defs/colorValue",
 					"description": "Custom message background (hook-injected messages)"
 				},
+				"workbenchSurface": {
+					"$ref": "#/$defs/colorValue",
+					"description": "Workbench background. Defaults to customMessageBg."
+				},
 				"customMessageText": {
 					"$ref": "#/$defs/colorValue",
 					"description": "Custom message text color"

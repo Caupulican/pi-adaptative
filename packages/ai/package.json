@@ -12,6 +12,11 @@
 			"pi-source": "./src/index.ts",
 			"import": "./dist/index.js"
 		},
+		"./timer-port": {
+			"types": "./dist/timer-port.d.ts",
+			"pi-source": "./src/timer-port.ts",
+			"import": "./dist/timer-port.js"
+		},
 		"./history-work": {
 			"types": "./dist/history-work.d.ts",
 			"pi-source": "./src/history-work.ts",

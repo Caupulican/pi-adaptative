@@ -592,7 +592,7 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 		}
 	};
 	try {
-		const e7RootBefore = world.io.fileEntries().get(e7RootMailbox);
+		const e7RootBefore = world.io.peekFile(e7RootMailbox);
 		let e7TargetFaultFired = false;
 		const e7ConsumedBefore = world.io.consumedFaults.length;
 		world.io.failNext({
@@ -643,10 +643,9 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 			"Scripted IO fault e7-session-root-target-rename-fails",
 			"Scripted IO fault e7-source-rollback-rename-fails",
 		]);
-		expect(
-			world.io.fileEntries().get(e7RootMailbox),
-			"the failed target leaves the root mailbox bytes unchanged",
-		).toBe(e7RootBefore);
+		expect(world.io.peekFile(e7RootMailbox), "the failed target leaves the root mailbox bytes unchanged").toBe(
+			e7RootBefore,
+		);
 		world.faultMatrix.witness("R8", { control: false });
 		// The held boundary after both faults, before any listing: the faulted reply already committed its native receipt to the source.
 		// That raw receipt is the pre-repair baseline; the test reads it and computes no digest of its own.

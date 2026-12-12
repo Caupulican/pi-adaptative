@@ -11,7 +11,13 @@ import { OrchestrationProfileStore } from "../../../../src/core/orchestration/pr
 import { calls, createBarrier, type ScriptedRequest } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { runJourney1KnowledgeManagedLeg } from "./journey-1-knowledge-managed.ts";
-import { ICM_INTAKE_JUDGMENTS, icmContinuousSettings, latestBatchResults, startedIdentity } from "./shared.ts";
+import {
+	ICM_INTAKE_JUDGMENTS,
+	icmContinuousSettings,
+	latestBatchResults,
+	registerCompactionTracks,
+	startedIdentity,
+} from "./shared.ts";
 
 /** Existing journey 1: exact task grants, current request projection, broker reads and revocation. */
 export async function runJourney1KnowledgeWorkersPhase(world: HarnessWorld): Promise<void> {
@@ -88,30 +94,12 @@ export async function runJourney1KnowledgeWorkersPhase(world: HarnessWorld): Pro
 	// Seed accepted history through the canonical store; admission is exercised by the preceding knowledge phase.
 	store.put(selected, 0, () => {});
 	store.put(privateRecord, 0, () => {});
-	const tracks: string[] = [];
-	for (let size = 1; size <= 64; size *= 2)
-		for (let first = 0; first + size <= 64; first += size) {
-			const task =
-				size === 1
-					? `Compaction: compress message ${first} into`
-					: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-			const name = `knowledge-worker-compaction-${first}+${size}`;
-			tracks.push(name);
-			world.provider.enqueueTrack(
-				name,
-				"worker-c",
-				(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-				{
-					name,
-					optional: true,
-					reply: {
-						content: [
-							{ type: "text", text: "Task grant requests and outcomes; consult original turns for details." },
-						],
-					},
-				},
-			);
-		}
+	const tracks = registerCompactionTracks(
+		world,
+		"knowledge-worker-compaction",
+		64,
+		"Task grant requests and outcomes; consult original turns for details.",
+	);
 	const currentProjection = (request: ScriptedRequest): string =>
 		request.context.messages
 			.filter((message) => message.role === "user")

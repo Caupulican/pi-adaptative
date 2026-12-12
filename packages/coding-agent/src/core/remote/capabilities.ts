@@ -10,7 +10,7 @@ import { existsSync } from "node:fs";
 import { arch as osArch, platform } from "node:os";
 import { delimiter, join } from "node:path";
 import { isProcessOwnerRecord, judgeOwner } from "../../kernel/reliability/owner-identity.ts";
-import { isNonNegativeSafeInteger, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
+import { isNonNegativeSafeInteger, isOneOf, isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import type { LinkSettings } from "./registry.ts";
 import { resolveRepoIdentity } from "./repo-identity.ts";
 
@@ -58,10 +58,6 @@ export const COMMIT_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 /** A provider, model class or architecture word on the wire: lowercase, no spaces, never free text. */
 export const WIRE_WORD = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 const OSES = ["linux", "darwin", "win32", "other"] as const;
-
-export function isOneOf<T extends string>(values: readonly T[], value: unknown): value is T {
-	return typeof value === "string" && (values as readonly string[]).includes(value);
-}
 
 function parseCheckout(value: unknown): CheckoutFact | undefined {
 	if (!isPlainRecord(value) || !isSha256Hex(value.repoKey)) return undefined;

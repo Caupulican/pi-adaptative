@@ -1,8 +1,9 @@
 /** Run each registered journey with its workspace's Vitest config and a host-sized worker pool. */
 import { spawnSync } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
-import { availableParallelism, totalmem } from "node:os";
+import { mkdtempDisposableSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkWorkers } from "./lib/check-workers.mjs";
 import { repoRoot as root } from "./lib/cli-flags.mjs";
 
 if (process.argv.length > 2) throw new Error("check:harness-journeys takes no arguments");
@@ -20,13 +21,17 @@ for (const file of composition) {
 
 const override = process.env.PI_JOURNEY_WORKERS;
 if (override !== undefined && !/^0*[1-9]\d*$/.test(override)) throw new Error("PI_JOURNEY_WORKERS must be a positive integer");
-const ramCap = Math.max(1, Math.floor(totalmem() / (3 * 1024 ** 3)));
-const maxWorkers = override ? Number(override) : Math.min(4, availableParallelism(), ramCap);
+// Allow 2 GiB per journey fork and leave 1 GiB for the runner and the rest of the host.
+const slots = Math.floor((process.availableMemory() / 1024 ** 3 - 1) / 2);
+const maxWorkers = override ? Number(override) : Math.max(1, Math.min(checkWorkers, slots));
+// Share only compiled code within this run. Each file still gets a fresh process and module state.
+using cache = process.env.NODE_V8_COVERAGE ? null : mkdtempDisposableSync(join(tmpdir(), "pi-journeys-"));
+const env = cache ? { ...process.env, NODE_COMPILE_CACHE: cache.path } : process.env;
 for (const [pkg, files] of groups) {
 	const workers = Math.min(files.length, maxWorkers);
 	console.log("check:harness-journeys: " + pkg + ", " + files.length + " files, " + workers + " workers");
 	const result = spawnSync(process.execPath, [vitest, "run", "--pool=forks", "--maxWorkers=" + workers, ...files], {
-		cwd: join(root, "packages", pkg), stdio: "inherit",
+		cwd: join(root, "packages", pkg), stdio: "inherit", env,
 	});
 	if (result.error) throw result.error;
 	if (result.signal) {
@@ -34,5 +39,8 @@ for (const [pkg, files] of groups) {
 		process.kill(process.pid, result.signal);
 		break;
 	}
-	if (result.status !== 0) process.exit(result.status ?? 1);
+	if (result.status !== 0) {
+		process.exitCode = result.status ?? 1;
+		break;
+	}
 }

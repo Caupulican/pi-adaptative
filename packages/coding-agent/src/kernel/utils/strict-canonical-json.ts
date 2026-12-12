@@ -17,14 +17,31 @@ function refuse(path: string, reason: string): never {
 	throw new TypeError(`strict canonical JSON cannot encode ${path}: ${reason}`);
 }
 
-function encodeAt(value: unknown, path: string, ancestors: Set<object>): string {
+/** One search can see the same root property order millions of times. Keep only the last layout, never the data. */
+class CanonicalRecordLayout {
+	private order: string[] = [];
+	private fields: { key: string; path: string; prefix: string }[] = [];
+
+	sorted(keys: string[]) {
+		if (keys.length !== this.order.length || keys.some((key, index) => key !== this.order[index])) {
+			this.order = keys;
+			this.fields = keys
+				.toSorted()
+				.map((key) => ({ key, path: childPath("$", key), prefix: `${JSON.stringify(key)}:` }));
+		}
+		return this.fields;
+	}
+}
+
+function encodeAt(value: unknown, path: string, ancestors: Set<object>, layout?: CanonicalRecordLayout): string {
 	switch (typeof value) {
 		case "string":
-		case "boolean":
 			return JSON.stringify(value);
+		case "boolean":
+			return value ? "true" : "false";
 		case "number":
 			if (!Number.isFinite(value)) refuse(path, `${value} is not JSON data`);
-			return JSON.stringify(value);
+			return String(value);
 		case "undefined":
 			return refuse(path, "undefined is not JSON data; strip undefined members before encoding");
 		case "object":
@@ -37,7 +54,9 @@ function encodeAt(value: unknown, path: string, ancestors: Set<object>): string 
 	if (ancestors.has(object)) refuse(path, "the value contains itself");
 	ancestors.add(object);
 	try {
-		return Array.isArray(object) ? encodeArray(object, path, ancestors) : encodeObject(object, path, ancestors);
+		return Array.isArray(object)
+			? encodeArray(object, path, ancestors)
+			: encodeObject(object, path, ancestors, layout);
 	} finally {
 		ancestors.delete(object);
 	}
@@ -52,21 +71,34 @@ function encodeArray(array: readonly unknown[], path: string, ancestors: Set<obj
 	return `[${items.join(",")}]`;
 }
 
-function encodeObject(object: object, path: string, ancestors: Set<object>): string {
+function encodeObject(object: object, path: string, ancestors: Set<object>, layout?: CanonicalRecordLayout): string {
 	if (!isPlainRecord(object)) refuse(path, "it is not a plain object (a class instance, Map, Set, Date or similar)");
 	const record: Record<string, unknown> = object;
 	if (Object.getOwnPropertySymbols(record).length > 0) refuse(path, "it has a symbol key");
 	const keys = Object.keys(record);
 	if (Object.getOwnPropertyNames(record).length !== keys.length) refuse(path, "it has a non-enumerable property");
-	const members = keys
-		.sort()
-		.map((key) => `${JSON.stringify(key)}:${encodeAt(record[key], childPath(path, key), ancestors)}`);
-	return `{${members.join(",")}}`;
+	const fields = layout?.sorted(keys);
+	if (!fields) keys.sort();
+	let text = "{";
+	for (let index = 0; index < keys.length; index++) {
+		const field = fields?.[index];
+		const key = field?.key ?? keys[index];
+		if (index) text += ",";
+		text += field?.prefix ?? `${JSON.stringify(key)}:`;
+		text += encodeAt(record[key], field?.path ?? childPath(path, key), ancestors);
+	}
+	return `${text}}`;
 }
 
 /** The canonical JSON of JSON data. Anything else throws a TypeError naming the path of the first value that is not. */
 export function strictCanonicalJson(value: unknown): string {
 	return encodeAt(value, "$", new Set());
+}
+
+/** Reuse only the field layout for a sequence of encodings, scoped to this caller. */
+export function createCanonicalJsonEncoder(): (value: unknown) => string {
+	const layout = new CanonicalRecordLayout();
+	return (value) => encodeAt(value, "$", new Set(), layout);
 }
 
 /**

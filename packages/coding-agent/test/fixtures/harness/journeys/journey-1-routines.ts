@@ -64,6 +64,7 @@ import {
 	knowledgeJudgment,
 	LIMITS_PATH,
 	latestBatchResults,
+	registerCompactionTracks,
 } from "./shared.ts";
 
 /** Saved intent, native execution, daemon due-time ownership and one durable parent delivery. */
@@ -105,33 +106,12 @@ export async function runJourney1RoutinesPhase(world: HarnessWorld): Promise<voi
 	// Whether `root` is still owned by the world: a disposal in the body ends that ownership before it is awaited, so the
 	// cleanup below never disposes a closed parent again and a failure while it is closed surfaces as itself.
 	let open = true;
-	const tracks: string[] = [];
-	for (let size = 1; size <= 256; size *= 2)
-		for (let first = 0; first + size <= 256; first += size) {
-			const task =
-				size === 1
-					? `Compaction: compress message ${first} into`
-					: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-			const name = `routine-compaction-${first}+${size}`;
-			tracks.push(name);
-			world.provider.enqueueTrack(
-				name,
-				"worker-c",
-				(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-				{
-					name,
-					optional: true,
-					reply: {
-						content: [
-							{
-								type: "text",
-								text: "Saved routine commands and their results; consult original turns for details.",
-							},
-						],
-					},
-				},
-			);
-		}
+	const tracks = registerCompactionTracks(
+		world,
+		"routine-compaction",
+		256,
+		"Saved routine commands and their results; consult original turns for details.",
+	);
 	const routineId = "scheduled-review";
 	const original = "Inspect the original scheduled review task and report its status.";
 	const replacement = "Inspect the revised scheduled review task and report its status.";
@@ -1950,30 +1930,14 @@ async function runJourney1RoutineIntake(world: HarnessWorld, profile: Orchestrat
 		settings,
 	});
 	let open = true;
-	const tracks: string[] = [];
 	// About sixteen chat records are written (owner words, replies, the steered run's calls and consumed notices); the
 	// optional summary tracks cover twice that, and the ones never reached are retired.
-	for (let size = 1; size <= 32; size *= 2)
-		for (let first = 0; first + size <= 32; first += size) {
-			const task =
-				size === 1
-					? `Compaction: compress message ${first} into`
-					: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-			const name = `routine-intake-compaction-${first}+${size}`;
-			tracks.push(name);
-			world.provider.enqueueTrack(
-				name,
-				"worker-c",
-				(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-				{
-					name,
-					optional: true,
-					reply: {
-						content: [{ type: "text", text: "Owner requests and saved routines; see the original turns." }],
-					},
-				},
-			);
-		}
+	const tracks = registerCompactionTracks(
+		world,
+		"routine-intake-compaction",
+		32,
+		"Owner requests and saved routines; see the original turns.",
+	);
 	// The session whose intake is read; the conditional request at the end is stated in a fresh session.
 	let parentSessionId = root.sessionManager.getSessionId();
 	const store = () => root.session.backgroundLanes.getBotTeamStore();

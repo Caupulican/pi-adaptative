@@ -16,6 +16,7 @@ export interface ProviderRetryOptions {
 	maxRetries?: number;
 	maxRetryDelayMs?: number;
 	signal?: AbortSignal;
+	sleep?: typeof abortableSleep;
 	onRetry?: (telemetry: ProviderRetryTelemetry) => void;
 	telemetry?: (telemetry: ProviderRetryTelemetry) => void;
 }
@@ -252,7 +253,7 @@ export async function retryProviderRequest<T>(
 			options.onRetry?.(telemetryEvent);
 			options.telemetry?.(telemetryEvent);
 
-			await abortableSleep(delayMs, options.signal);
+			await (options.sleep ?? abortableSleep)(delayMs, options.signal);
 		}
 	}
 }

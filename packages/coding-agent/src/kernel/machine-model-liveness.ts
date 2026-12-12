@@ -48,56 +48,64 @@ export function livenessShapeFailures<V>(spec: ModelSpec<V>): string[] {
 	return failures;
 }
 
-/** Strong components of the graph whose edges are `successors`, in reverse topological order. Iterative, so depth is unbounded. */
-function strongComponents(count: number, successors: readonly (readonly number[])[]): number[][] {
-	const index = new Array<number>(count).fill(-1);
-	const low = new Array<number>(count).fill(0);
-	const onStack = new Array<boolean>(count).fill(false);
-	const stack: number[] = [];
-	const components: number[][] = [];
+/** Visits filtered step components in Tarjan order; a true result stops at the first selected breach. */
+function strongComponents<V>(
+	graph: ModelGraph<V>,
+	misses: Uint8Array,
+	visit: (component: Uint32Array, inside: (index: number) => boolean) => boolean,
+): void {
+	const count = graph.nodes.length;
+	// Zero is unseen, positive is on the component stack, negative identifies a completed component.
+	const index = new Int32Array(count);
+	const low = new Uint32Array(count);
+	const stack = new Uint32Array(count);
+	const workNodes = new Uint32Array(count);
+	const nextEdges = new Uint32Array(count);
+	let stacked = 0;
+	let depth = 0;
 	let counter = 0;
 	for (let root = 0; root < count; root++) {
-		if (index[root] !== -1) continue;
-		const work: { node: number; next: number }[] = [{ node: root, next: 0 }];
-		index[root] = counter;
-		low[root] = counter;
-		counter++;
-		stack.push(root);
-		onStack[root] = true;
-		while (work.length > 0) {
-			const frame = work[work.length - 1];
-			const out = successors[frame.node];
-			if (frame.next < out.length) {
-				const target = out[frame.next];
-				frame.next++;
-				if (index[target] === -1) {
-					index[target] = counter;
-					low[target] = counter;
-					counter++;
-					stack.push(target);
-					onStack[target] = true;
-					work.push({ node: target, next: 0 });
-				} else if (onStack[target]) {
-					low[frame.node] = Math.min(low[frame.node], index[target]);
+		if (!misses[root] || index[root] !== 0) continue;
+		workNodes[depth] = root;
+		nextEdges[depth++] = 0;
+		index[root] = low[root] = ++counter;
+		stack[stacked++] = root;
+		while (depth > 0) {
+			const node = workNodes[depth - 1];
+			const out = graph.nodes[node].edges;
+			if (nextEdges[depth - 1] < out.length) {
+				const edge = out[nextEdges[depth - 1]++];
+				if (edge.kind !== "step" || !misses[edge.to]) continue;
+				const target = edge.to;
+				if (index[target] === 0) {
+					index[target] = low[target] = ++counter;
+					stack[stacked++] = target;
+					workNodes[depth] = target;
+					nextEdges[depth++] = 0;
+				} else if (index[target] > 0) {
+					low[node] = Math.min(low[node], index[target]);
 				}
 				continue;
 			}
-			work.pop();
-			const parent = work[work.length - 1];
-			if (parent !== undefined) low[parent.node] = Math.min(low[parent.node], low[frame.node]);
-			if (low[frame.node] !== index[frame.node]) continue;
-			const component: number[] = [];
-			for (;;) {
-				const member = stack.pop();
-				if (member === undefined) break;
-				onStack[member] = false;
-				component.push(member);
-				if (member === frame.node) break;
+			depth--;
+			if (depth > 0) {
+				const parent = workNodes[depth - 1];
+				low[parent] = Math.min(low[parent], low[node]);
 			}
-			components.push(component);
+			if (low[node] !== index[node]) continue;
+			const componentId = -index[node];
+			const end = stacked;
+			let member: number;
+			do {
+				member = stack[--stacked];
+				index[member] = componentId;
+			} while (member !== node);
+			if (end - stacked === 1 && !out.some((edge) => edge.kind === "step" && edge.to === node)) continue;
+			// This view is consumed before later pushes reuse the popped slots; reverse preserves the original pop order.
+			const component = stack.subarray(stacked, end).reverse();
+			if (visit(component, (target) => index[target] === componentId)) return;
 		}
 	}
-	return components;
 }
 
 /** The labels of the BFS tree path from `start` down to `node`. */
@@ -146,33 +154,19 @@ export function checkLiveness<V>(spec: ModelSpec<V>, graph: ModelGraph<V>): Live
 		const fairActions = fairNamesOf(spec, property.fair)
 			.map((name) => actions.get(name))
 			.filter((action): action is ModelAction<V> => action !== undefined);
-		const missesGoal = (index: number): boolean => !property.goal(graph.nodes[index].state);
-
-		// A stall: the run stops at a state that misses the goal, and no fair action can move it on.
-		const stalled = graph.nodes.find(
-			(node) => node.expanded && missesGoal(node.index) && !fairActions.some((action) => action.guard(node.state)),
-		);
+		const misses = new Uint8Array(graph.nodes.length);
+		const stalled = graph.nodes.find((node) => {
+			if (property.goal(node.state)) return false;
+			misses[node.index] = 1;
+			return node.expanded && !fairActions.some((action) => action.guard(node.state));
+		});
 		if (stalled !== undefined) {
 			breaches.push({ name: property.name, path: tracePath(graph, stalled.index), cycle: [] });
 			continue;
 		}
 
-		// A fair cycle among the states that miss the goal.
-		const successors = graph.nodes.map((node) =>
-			missesGoal(node.index)
-				? node.edges.filter((edge) => edge.kind === "step" && missesGoal(edge.to)).map((edge) => edge.to)
-				: [],
-		);
-		const components = strongComponents(graph.nodes.length, successors);
-		let found = false;
-		for (const component of components) {
-			if (found) break;
+		strongComponents(graph, misses, (component, inside) => {
 			const first = component[0];
-			if (!missesGoal(first)) continue;
-			const nontrivial = component.length > 1 || successors[first].includes(first);
-			if (!nontrivial) continue;
-			const members = new Set(component);
-			const inside = (index: number): boolean => members.has(index);
 			const weaklyFair = fairActions.every(
 				(action) =>
 					component.some((index) => !action.guard(graph.nodes[index].state)) ||
@@ -182,14 +176,14 @@ export function checkLiveness<V>(spec: ModelSpec<V>, graph: ModelGraph<V>): Live
 						),
 					),
 			);
-			if (!weaklyFair) continue;
+			if (!weaklyFair) return false;
 			breaches.push({
 				name: property.name,
 				path: tracePath(graph, first),
 				cycle: cycleThrough(graph, first, inside),
 			});
-			found = true;
-		}
+			return true;
+		});
 	}
 	return breaches;
 }

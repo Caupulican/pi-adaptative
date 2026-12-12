@@ -47,11 +47,7 @@ import {
 	resourceDir,
 	secretVaultFile,
 } from "./agent-paths.ts";
-import type {
-	IsolatedCompletionOptions,
-	IsolatedCompletionResult,
-	WorkerDelegationRunOutcome,
-} from "./agent-session-contracts.ts";
+import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agent-session-contracts.ts";
 import {
 	type TaskAutomationContextPlan,
 	TaskAutomationRuntimeAdapter,
@@ -223,7 +219,7 @@ import { createAssignToolDefinition } from "./tools/assign.ts";
 import { buildShellSessionContext } from "./tools/bash.ts";
 import { dispatchCollaborationWorker } from "./tools/collaboration-dispatch.ts";
 import { createContextScoutToolDefinition } from "./tools/context-scout.ts";
-import { createDelegateToolDefinition } from "./tools/delegate.ts";
+import { createDelegateToolDefinition, type DelegateToolDependencies } from "./tools/delegate.ts";
 import { bindDelegateModelResolver } from "./tools/delegate-model-reference.ts";
 import { delegateStatusPort } from "./tools/delegate-status-wiring.ts";
 import type { FileEncodingRule } from "./tools/file-encoding-metadata.ts";
@@ -535,13 +531,7 @@ export interface RuntimeBuilderDeps
 	/** Context-gc report for the core diagnostics tool. */
 	getContextGcReport(messages: AgentMessage[]): ContextGcReport;
 	/** Non-blocking worker-delegation starter for the delegate tool. */
-	startWorkerDelegation(
-		request: WorkerDelegationRequest,
-		signal?: AbortSignal,
-	):
-		| { started: false; skipReason: string }
-		| { started: true; record: LaneRecord }
-		| Promise<{ started: false; skipReason: string } | { started: true; record: LaneRecord }>;
+	startWorkerDelegation: DelegateToolDependencies["startWorkerDelegation"];
 	workerAgentControl?: WorkerAgentControlPort & Partial<TaskProfileWriterPort>;
 	checkFanoutRoom?(members: readonly WorkerFanoutAdmissionMember[]): string | undefined;
 	/** Effective grant compiled for a lane, shown to the parent on delegate start. */
@@ -561,8 +551,6 @@ export interface RuntimeBuilderDeps
 	/** Confirm a managed dispatch's caller-stable canonical lane id was registered durably before the
 	 * goal binds it (`BackgroundLaneController.resolveManagedLaneId`). */
 	resolveManagedLaneId(callerLaneId: string): string | undefined;
-	/** Worker-delegation runner for SDK/test through-completion calls. */
-	runWorkerDelegationOnce(request: WorkerDelegationRequest): Promise<WorkerDelegationRunOutcome>;
 	/** Model-fitness probe for the model_fitness tool. `toolCallId` is the idempotency token
 	 * for spawned-usage reportId — present only for the LLM tool-call path (see model-fitness.ts). */
 	runModelFitness(args: {
@@ -2011,7 +1999,6 @@ export class RuntimeBuilder {
 							);
 						}, signal);
 					},
-					runWorkerDelegation: (args) => this.deps.runWorkerDelegationOnce(args),
 					getGoalStateSnapshot: () => this.deps.getGoalStateSnapshot(),
 					...(this.deps.describeWorkerGrant
 						? { describeWorkerGrant: (laneId: string) => this.deps.describeWorkerGrant?.(laneId) }

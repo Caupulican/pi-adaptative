@@ -38,7 +38,7 @@ import type { RunToolManifests } from "../autonomy-status/tool-manifest.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import type { PathAliasTable } from "../context/path-alias-table.ts";
 import type { RouteChoiceJudge } from "../expert-routing/system-one-choice.ts";
-import type { MachineFacts } from "../fleet/capacity/machine-room.ts";
+import type { MachineReader } from "../fleet/capacity/machine-room.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { HostRequirementChecks } from "../goals/session-requirement-check.ts";
 import type { KnowledgeGrant, KnowledgeGrantReference } from "../memory/knowledge-grant.ts";
@@ -135,7 +135,7 @@ export interface ParentExecutionEnvironment {
 	/** The session's timer source: the write-reservation release backoff and the worker retry ladder arm their alarms on its ports. */
 	getTimers(): TimerSource;
 	/** The machine facts the fleet's machine room reads (memory and heap); absent reads the real machine. */
-	readMachine?(): MachineFacts;
+	readonly readMachine?: MachineReader;
 	/** Parent session's canonical credential source; worker evidence and reviewer calls share it. */
 	getCredentialExposureBoundary?(): CredentialExposureBoundary;
 	/** The read-only line the session's own shell is held to, the roots it reads and writes in and its denied paths. */

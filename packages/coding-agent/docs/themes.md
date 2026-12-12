@@ -52,7 +52,7 @@ vim ~/.pi/agent/themes/my-theme.json
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/earendil-works/pi/main/packages/coding-agent/src/presentation/theme/theme-schema.json",
+  "$schema": "https://raw.githubusercontent.com/Caupulican/pi-adaptative/main/packages/coding-agent/src/presentation/theme/theme-schema.json",
   "name": "my-theme",
   "vars": {
     "primary": "#00aaff",
@@ -122,7 +122,7 @@ vim ~/.pi/agent/themes/my-theme.json
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/earendil-works/pi/main/packages/coding-agent/src/presentation/theme/theme-schema.json",
+  "$schema": "https://raw.githubusercontent.com/Caupulican/pi-adaptative/main/packages/coding-agent/src/presentation/theme/theme-schema.json",
   "name": "my-theme",
   "vars": {
     "blue": "#0066cc",
@@ -163,7 +163,7 @@ Every theme must define the 51 required color tokens. The tokens marked optional
 | `text` | Default text (usually `""`) |
 | `thinkingText` | Thinking block text |
 
-### Backgrounds & Content (11 colors)
+### Backgrounds & Content
 
 | Token | Purpose |
 |-------|---------|
@@ -171,6 +171,7 @@ Every theme must define the 51 required color tokens. The tokens marked optional
 | `userMessageBg` | User message background |
 | `userMessageText` | User message text |
 | `customMessageBg` | Extension message background |
+| `workbenchSurface` | Optional workbench background. Defaults to `customMessageBg`. |
 | `customMessageText` | Extension message text |
 | `customMessageLabel` | Extension message label |
 | `toolPendingBg` | Tool box (pending) |

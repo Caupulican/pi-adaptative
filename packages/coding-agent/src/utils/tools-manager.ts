@@ -1,5 +1,4 @@
 import chalk from "chalk";
-import { type SpawnSyncReturns, spawnSync } from "child_process";
 import {
 	accessSync,
 	chmodSync,
@@ -21,18 +20,24 @@ import { getAgentDir, getBinDir } from "../config.ts";
 import { cacheDir as agentCacheDir, cacheFile, hostTransitionsFile } from "../core/agent-paths.ts";
 import { KeyedSingleFlight } from "../core/models/runtime-operation-coordinator.ts";
 import { sha256File } from "../kernel/storage/bounded-file.ts";
-import { ensureManagedJscpd, JSCPD_VERSION } from "./bundled-jscpd.ts";
-import { spawnProcess, waitForChildProcessWithTermination } from "./child-process.ts";
+import { JSCPD_VERSION, managedJscpdChecks } from "./bundled-jscpd.ts";
+import { runBoundedCommand, spawnProcess, waitForChildProcessWithTermination } from "./child-process.ts";
 import { publishHostFile, publishHostTree } from "./host-tree-publication.ts";
 import {
 	MANAGED_TOOL_INSTALL_TIMEOUT_MS as ARCHIVE_EXTRACTION_TIMEOUT_MS,
 	isOfflineModeEnabled,
 } from "./managed-tool-policy.ts";
+import {
+	type ManagedToolProbes,
+	readToolVersion,
+	runVersionChecks,
+	runVersionChecksSync,
+	type ToolVersionChecks,
+} from "./managed-tool-probes.ts";
 import { getProcessWorkRun } from "./work-directory.ts";
 import { extractZipFile } from "./zip-extractor.ts";
 
 const DOWNLOAD_TIMEOUT_MS = 120_000;
-const COMMAND_PROBE_TIMEOUT_MS = 5_000;
 export const BITWARDEN_CLI_VERSION = "2026.10.1";
 export const BITWARDEN_SECRETS_MANAGER_CLI_VERSION = "2.1.0";
 export const FD_VERSION = "10.5.2";
@@ -302,16 +307,6 @@ export interface PinnedToolAsset {
 	expectedSha256: string;
 }
 
-// Check if a command exists in PATH by trying to run it
-function commandExists(cmd: string): boolean {
-	try {
-		const result = spawnSync(cmd, ["--version"], { stdio: "pipe", timeout: COMMAND_PROBE_TIMEOUT_MS });
-		return !result.error && result.status === 0;
-	} catch {
-		return false;
-	}
-}
-
 interface CachedToolPath {
 	path: string;
 	mtimeMs: number;
@@ -371,10 +366,7 @@ function getPathExtensionCandidates(): readonly string[] {
 }
 
 /**
- * Manually walk PATH to turn a bare command name that commandExists() already confirmed is
- * runnable into an absolute, stat-checkable path. This never decides presence itself (that stays
- * commandExists's job via spawnSync, unchanged) -- it only supplies the path the cross-run cache
- * needs for its mtime staleness check, using stat calls instead of another spawn.
+ * Resolve a command after its version probe succeeded, so the cross-run cache can verify its mtime.
  */
 function resolveOnSystemPath(binaryName: string): string | null {
 	const pathEnv = process.env.PATH ?? "";
@@ -437,6 +429,10 @@ export function resolveInstalledExecutable(names: readonly string[], preferred: 
 
 // Get the path to a tool (system-wide or in our tools dir)
 export function getToolPath(tool: ManagedToolName, options?: { installedOnly: boolean }): string | null {
+	return runVersionChecksSync(findToolPath(tool, options));
+}
+
+function* findToolPath(tool: ManagedToolName, options?: { installedOnly: boolean }): ToolVersionChecks<string | null> {
 	const config = TOOLS[tool];
 	if (!config) return null;
 
@@ -452,10 +448,7 @@ export function getToolPath(tool: ManagedToolName, options?: { installedOnly: bo
 	// Check system PATH - if found, just return the command name (it's in PATH)
 	const systemBinaryNames = config.systemBinaryNames ?? [config.binaryName];
 
-	// A system-PATH resolution normally requires commandExists's synchronous
-	// spawnSync(`<name> --version`) probe below, which is expensive to pay on every process
-	// startup (this runs once per tool at interactive-mode init, plus again on the first
-	// find/grep tool call). Persist the resolved absolute path + mtime across runs
+	// Persist the resolved absolute path + mtime across runs
 	// (<agentDir>/cache/tool-paths.json) so a warm run can skip the probe entirely and just
 	// stat the cached path instead. KNOWN LIMITATION: if a *different* binary of the same name
 	// starts shadowing the cached one earlier on PATH (e.g. a new install) while the
@@ -463,12 +456,12 @@ export function getToolPath(tool: ManagedToolName, options?: { installedOnly: bo
 	// that file is deleted/modified -- an intentional narrow staleness window (the returned tool
 	// still exists and runs; it just isn't the newly-shadowing one), not a correctness bug.
 	const cached = readToolPathCache()[tool];
-	if (cached && isCachedToolPathFresh(cached) && (!config.verifyCachedCommand || commandExists(cached.path))) {
+	if (cached && isCachedToolPathFresh(cached) && (!config.verifyCachedCommand || (yield cached.path)?.code === 0)) {
 		return cached.path;
 	}
 
 	for (const systemBinaryName of systemBinaryNames) {
-		if (commandExists(systemBinaryName)) {
+		if ((yield systemBinaryName)?.code === 0) {
 			const resolved = resolveOnSystemPath(systemBinaryName);
 			if (resolved) {
 				cacheResolvedSystemPath(tool, resolved);
@@ -489,17 +482,15 @@ export function getToolPath(tool: ManagedToolName, options?: { installedOnly: bo
  * the doctor (src/core/doctor.ts) to show a version alongside a tool it has
  * already located by some other means (e.g. getToolPath("rg"), or the binary
  * path OllamaRuntime.detect() reports) -- callers that only need a yes/no
- * presence check should use commandExists or getToolPath.
+ * presence check should use getToolPath.
  */
 export function probeVersion(command: string, versionArgs: readonly string[] = ["--version"]): string | undefined {
-	try {
-		const result = spawnSync(command, versionArgs, { encoding: "utf-8", stdio: "pipe", timeout: 5_000 });
-		if (result.error) return undefined;
-		const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
-		return output || undefined;
-	} catch {
-		return undefined;
-	}
+	return readToolVersion(command, versionArgs)?.output;
+}
+
+function* inspectTool(tool: ManagedToolName): ToolVersionChecks<{ path: string | null; version?: string }> {
+	const path = yield* findToolPath(tool);
+	return path ? { path, version: (yield path)?.output } : { path };
 }
 
 /**
@@ -573,34 +564,20 @@ function findBinaryRecursively(rootDir: string, binaryFileName: string): string 
 	return null;
 }
 
-function formatSpawnFailure(result: SpawnSyncReturns<Buffer>): string {
-	if (result.error?.message) {
-		return result.error.message;
-	}
-	const stderr = result.stderr?.toString().trim();
-	if (stderr) {
-		return stderr;
-	}
-	const stdout = result.stdout?.toString().trim();
-	if (stdout) {
-		return stdout;
-	}
-	return `exit status ${result.status ?? "unknown"}`;
-}
-
-function runExtractionCommand(command: string, args: string[]): string | null {
-	const result = spawnSync(command, args, { stdio: "pipe", timeout: ARCHIVE_EXTRACTION_TIMEOUT_MS });
-	if (!result.error && result.status === 0) {
-		return null;
-	}
-	return `${command}: ${formatSpawnFailure(result)}`;
-}
-
-function extractTarGzArchive(archivePath: string, extractDir: string, assetName: string): void {
-	const failure = runExtractionCommand("tar", ["xzf", archivePath, "-C", extractDir]);
-	if (failure) {
-		throw new Error(`Failed to extract ${assetName}: ${failure}`);
-	}
+async function extractTarGzArchive(
+	archivePath: string,
+	extractDir: string,
+	assetName: string,
+	onDiagnostic?: ManagedToolProbes["onDiagnostic"],
+): Promise<void> {
+	const result = await runBoundedCommand("tar", ["xzf", archivePath, "-C", extractDir], {
+		timeoutMs: ARCHIVE_EXTRACTION_TIMEOUT_MS,
+		onDiagnostic,
+	});
+	if (result.reason === "exited" && result.code === 0) return;
+	const status = result.reason === "exited" ? `exit status ${result.code ?? "unknown"}` : result.reason;
+	const failure = result.stderr.trim() || result.stdout.trim() || status;
+	throw new Error(`Failed to extract ${assetName}: tar: ${failure}`);
 }
 
 async function extractZipArchive(archivePath: string, extractDir: string, assetName: string): Promise<void> {
@@ -647,7 +624,11 @@ function installToolArchiveDirectory(extractedBinary: string, binaryPath: string
 // SDK sessions can install the same tool into different managed roots in one process.
 const toolInstalls = new KeyedSingleFlight<string | undefined>();
 
-async function downloadTool(tool: ManagedToolName, binaryPath: string): Promise<string> {
+async function downloadTool(
+	tool: ManagedToolName,
+	binaryPath: string,
+	onDiagnostic?: ManagedToolProbes["onDiagnostic"],
+): Promise<string> {
 	const agentDir = getAgentDir();
 	const config: ToolConfig = TOOLS[tool];
 	if (!config) throw new Error(`Unknown tool: ${tool}`);
@@ -698,7 +679,7 @@ async function downloadTool(tool: ManagedToolName, binaryPath: string): Promise<
 
 	try {
 		if (assetName.endsWith(".tar.gz")) {
-			extractTarGzArchive(archivePath, extractDir, assetName);
+			await extractTarGzArchive(archivePath, extractDir, assetName, onDiagnostic);
 		} else if (assetName.endsWith(".zip")) {
 			await extractZipArchive(archivePath, extractDir, assetName);
 		} else {
@@ -757,6 +738,7 @@ async function installTermuxManagedTool(tool: ManagedToolName, silent: boolean):
 export async function ensureToolWithDiagnostics(
 	tool: ManagedToolName,
 	silent: boolean = false,
+	probes?: ManagedToolProbes,
 ): Promise<ManagedToolResolution> {
 	const failed = (
 		message: string,
@@ -768,8 +750,9 @@ export async function ensureToolWithDiagnostics(
 	};
 	if (tool === "jscpd") {
 		try {
-			return { status: "available", path: ensureManagedJscpd() };
+			return { status: "available", path: await runVersionChecks(managedJscpdChecks(), probes) };
 		} catch (error) {
+			probes?.signal.throwIfAborted();
 			const message = `Failed to provision jscpd: ${error instanceof Error ? error.message : String(error)}`;
 			return failed(message, "installation_failed");
 		}
@@ -779,12 +762,13 @@ export async function ensureToolWithDiagnostics(
 		return { status: "unavailable", failureCode: "unknown_tool", message: `Unknown managed tool: ${tool}` };
 	}
 
-	const existingPath = getToolPath(tool);
+	const { path: existingPath, version } = await runVersionChecks(inspectTool(tool), probes);
+	probes?.signal.throwIfAborted();
 	const managedPath = getManagedToolBinaryPath(tool);
 	const android = platform() === "android";
 	let notice = `${config.name} not found. Downloading...`;
 	if (existingPath) {
-		const comparison = compareReportedToolVersion(probeVersion(existingPath), config.pinnedVersion);
+		const comparison = compareReportedToolVersion(version, config.pinnedVersion);
 		if (
 			comparison === "current" ||
 			comparison === "newer" ||
@@ -817,7 +801,7 @@ export async function ensureToolWithDiagnostics(
 	if (!silent && !android) console.log(chalk.dim(notice));
 	try {
 		const path = await toolInstalls.run(android ? tool : resolve(managedPath), () =>
-			android ? installTermuxManagedTool(tool, silent) : downloadTool(tool, managedPath),
+			android ? installTermuxManagedTool(tool, silent) : downloadTool(tool, managedPath, probes?.onDiagnostic),
 		);
 		if (path) {
 			if (!silent && !android) console.log(chalk.dim(`${config.name} installed to ${path}`));

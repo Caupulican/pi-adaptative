@@ -1,6 +1,5 @@
 import "../builtin-install.ts";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { expect } from "vitest";
 import type { ModelTransferRecord } from "../../../../src/core/orchestration/model-transfer.ts";
 import type { AgentMessage } from "../../../../src/kernel/index.ts";
@@ -14,6 +13,7 @@ import {
 	NO_DELIVERY_CLAIMS,
 	ON_TRACK_WORKER_JUDGMENTS,
 	ORIGINAL_LIMITS,
+	releaseWorkerForSupervision,
 	runJourney,
 } from "./shared.ts";
 
@@ -160,8 +160,7 @@ async function exercise(
 			// The running worker is supervised after five calls and three seconds. Age it at its
 			// first provider request so those judgments occur independently of host speed.
 			await wait("worker-at-evidence", world.provider.whenReached(`worker-a:${id("evidence")}`));
-			await delay(3_100);
-			evidenceGate.release();
+			releaseWorkerForSupervision(world, evidenceGate);
 		}
 		await wait("uncommitted-edit", afterEdit.promise);
 		if (sourceStatus === "blocked") {

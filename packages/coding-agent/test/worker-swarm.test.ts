@@ -132,7 +132,6 @@ it("admits ready slices together and resolves a dependent slice to the admitted 
 			await gate.promise;
 			return { started: true, record: { laneId: `lane-${match}`, type: "worker", status: "queued" } };
 		},
-		runWorkerDelegation: async () => ({ started: false }),
 	});
 	const { execute } = wrapToolDefinition(tool);
 	const pending = execute("fanout-fixture", {

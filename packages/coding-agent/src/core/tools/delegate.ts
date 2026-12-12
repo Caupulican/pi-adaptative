@@ -43,9 +43,8 @@ import {
 	normalizeWorkerMessageContent,
 } from "../delegation/worker-agent-message-options.ts";
 import { resolveDelegateAuthorityOverrides } from "../delegation/worker-authority-resolver.ts";
-import { workerClaimSettlementLines } from "../delegation/worker-claim.ts";
 import { MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES } from "../delegation/worker-conversation-store.ts";
-import { describeWorkerModelMoves, type WorkerModelMove } from "../delegation/worker-credential-health.ts";
+import { describeWorkerModelMoves } from "../delegation/worker-credential-health.ts";
 import {
 	MAX_PARALLEL_WORK_JUSTIFICATION_LENGTH,
 	MAX_WORKER_AUTHORITY_READ_PATHS,
@@ -64,7 +63,7 @@ import {
 	MAX_FANOUT_RACE_CANDIDATES,
 } from "../delegation/worker-fanout-header.ts";
 import { isReceiptTool } from "../delegation/worker-receipts.ts";
-import type { WorkerRunOutcome } from "../delegation/worker-runner.ts";
+import type { QueuedWorkerAttemptOutcome } from "../delegation/worker-start-phases.ts";
 import type { WorkerTaskSessionView } from "../delegation/worker-task-view.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { GoalState } from "../goals/goal-state.ts";
@@ -550,7 +549,6 @@ function createDelegateSchema(actions: readonly DelegateAction[]) {
 }
 
 const delegateSchema = createDelegateSchema(DELEGATE_ACTIONS);
-const MAX_DELEGATE_RESULT_CHARS = 16 * 1024;
 const MAX_DELEGATE_CONTROL_RESULT_BYTES = 64 * 1024;
 const MAX_DELEGATE_TRANSCRIPT_MESSAGE_BYTES = 48 * 1024;
 const MAX_DELEGATE_ERROR_CHARS = 1_900;
@@ -1257,23 +1255,6 @@ function screenedRefusalRecord(
 	return { ...record, ...(s ? { s } : {}), ...(r.length > 0 ? { r } : {}) };
 }
 
-export interface DelegateRunOutcome {
-	started: boolean;
-	skipReason?: string;
-	record?: LaneRecord;
-	outcome?: WorkerRunOutcome;
-}
-
-/**
- * Root of the `modelPinBypass: <role>` evasion diagnostic: reads it off whichever result shape
- * carried it (the async start() result puts it at the top level; the sync run() result nests it
- * inside `outcome`, since WorkerRunOutcome is what threads through that path — see
- * worker-delegation-controller.ts and worker-runner.ts).
- */
-function modelPinBypassFrom(source: { modelPinBypass?: string; outcome?: WorkerRunOutcome }): string | undefined {
-	return source.modelPinBypass ?? source.outcome?.modelPinBypass;
-}
-
 export interface DelegateDispatchToolDetails {
 	modelTransfer?: ModelTransferRecord;
 	started: boolean;
@@ -1443,16 +1424,7 @@ function withStateLine(text: string, codes: readonly CommsStateCode[]): string {
 
 export type DelegateCaller = { kind: "session_root" } | { kind: "worker"; agentId: string };
 
-type DelegateStartOutcome =
-	| { started: false; skipReason: string }
-	| {
-			started: true;
-			record: LaneRecord;
-			modelPinBypass?: string;
-			similarLaneIds?: string[];
-			modelMoves?: readonly WorkerModelMove[];
-			parentCeilingHolds?: readonly string[];
-	  };
+type StartedWorker = Extract<QueuedWorkerAttemptOutcome, { started: true }>;
 
 export interface DelegateToolDependencies {
 	resolveWorkerModelReference?: DelegateModelResolver;
@@ -1462,11 +1434,10 @@ export interface DelegateToolDependencies {
 		signal?: AbortSignal,
 	): Promise<T>;
 	checkFanoutRoom?(members: readonly WorkerFanoutAdmissionMember[]): string | undefined;
-	startWorkerDelegation?: (
+	startWorkerDelegation: (
 		args: WorkerDelegationRequest,
 		signal?: AbortSignal,
-	) => DelegateStartOutcome | Promise<DelegateStartOutcome>;
-	runWorkerDelegation: (args: WorkerDelegationRequest) => Promise<DelegateRunOutcome>;
+	) => QueuedWorkerAttemptOutcome | Promise<QueuedWorkerAttemptOutcome>;
 	orchestrationProfiles?: readonly { profileId: string; role: string; description: string }[];
 	/** Active owner settings only; omitted/absent preserves the existing lean prompt verbatim. */
 	workerModelPinPolicy?: WorkerModelPinPolicy;
@@ -1489,6 +1460,20 @@ export interface DelegateToolDependencies {
 	getGoalStateSnapshot?: () => GoalState | undefined;
 }
 
+/** A named retry can admit a fresh worker and receives the same binding and pin diagnostic as any start. */
+function workerStartDetails({ record, modelPinBypass }: StartedWorker, fallbackAgentId = record.laneId) {
+	return {
+		started: true,
+		...(record.status === "queued" ? { h: ["QUEUED" as const] } : {}),
+		agentId: record.agentId ?? fallbackAgentId,
+		laneId: record.laneId,
+		status: record.status,
+		modelRef: record.modelRef,
+		thinkingLevel: record.thinkingLevel,
+		...(modelPinBypass ? { modelPinBypass } : {}),
+	};
+}
+
 /** Why a queued lane has not started, as every start receipt states it (the scheduler's wait state on the record). */
 function queuedWaitLine(record: LaneRecord | undefined): string | undefined {
 	return record?.status === "queued" && record.waitReason ? `waiting: ${record.waitReason}` : undefined;
@@ -1499,7 +1484,7 @@ function queuedWaitLine(record: LaneRecord | undefined): string | undefined {
  * actually compiled, what the starting session's ceiling withheld (never narrowed silently), and why a queued lane waits.
  */
 function describeStartedWorker(
-	{ record, similarLaneIds, modelMoves, parentCeilingHolds }: Extract<DelegateStartOutcome, { started: true }>,
+	{ record, similarLaneIds, modelMoves, parentCeilingHolds }: StartedWorker,
 	grant: WorkerGrantSummary | undefined,
 ): string {
 	const retryPending = record.reasonCode?.startsWith("retry_scheduled:") && modelMoves?.length;
@@ -1554,10 +1539,7 @@ function describeIdleSpecialists(agents: readonly WorkerAgentView[]): string | u
 const DELEGATE_DESCRIPTION_CORE =
 	"Coordinate persistent leaf workers. start reuses a compatible idle worker across project sessions; agentId selects one specialist, and busy or ambiguous matches refuse (parallelWork forces a separate context). You own routing: when idle specialists exist, name the recipient with agentId. Reuse keeps grants and history and never widens write or read scope (start a new worker with writePaths or readPaths instead). A fresh worker inherits the foreground model, reasoning, compatible tools and machine-wide read access, and writes only inside its cwd plus writePaths; model, thinkingLevel, path and toolNames narrow that base in guarded mode (YOLO ignores them), while readOnly holds in every mode. Completion and replies are event-driven: never poll. Assign work with start or follow_up; broadcast carries common coordination evidence only. The host owns queue, concurrency, budgets, leases and cancellation.";
 
-// Async wiring (`deps.startWorkerDelegation` present): `execute` starts the lane and returns immediately; the
-// result surfaces later through the event-driven terminal handoff and a bounded transcript/status read. The
-// synchronous wiring awaits `runWorkerDelegation` and answers in the same call, so it omits this suffix.
-const ASYNC_DELEGATE_DESCRIPTION_SUFFIX =
+const DELEGATE_HANDOFF_GUIDANCE =
 	"start returns as soon as the lane starts and its terminal handoff wakes the parent: continue independent work or end the turn so you stay free to orchestrate and the terminal handoff wakes you; read the report after the handoff (delegate status; transcript pages on demand, or in full when the handoff says h READ_ALL), and use wait/wait_many only when an in-turn synchronous dependency truly cannot wait for a handoff wake.";
 
 // Fresh-start authority clause; an owner model pin policy replaces it (see createDelegateToolDefinition).
@@ -1920,7 +1902,6 @@ function buildDelegateStartRequest(input: {
 
 export function createDelegateToolDefinition(deps: DelegateToolDependencies): ToolDefinition {
 	const caller = normalizeDelegateCaller(deps.caller);
-	const isAsyncWiring = deps.startWorkerDelegation !== undefined;
 	const profileDescription = orchestrationProfileDescription(deps.orchestrationProfiles);
 	// An owner model pin policy replaces the fresh-start authority clause.
 	const authorityClause = workerModelPinAuthorityClause(deps.workerModelPinPolicy) ?? DELEGATE_AUTHORITY_CLAUSE;
@@ -1939,7 +1920,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 				: []),
 			authorityClause,
 			...(profileDescription ? [profileDescription] : []),
-			...(isAsyncWiring ? [ASYNC_DELEGATE_DESCRIPTION_SUFFIX] : []),
+			DELEGATE_HANDOFF_GUIDANCE,
 		].join(" "),
 		promptSnippet: `Persistent leaf workers. ${delegateCallGuidance(availableActions)}`.trim(),
 		neverDefer: true,
@@ -2839,9 +2820,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								...(recipient ? { reuseAgentId: recipient, messageReplayKey: replayKey } : {}),
 								...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
 							});
-							return deps.startWorkerDelegation
-								? deps.startWorkerDelegation(request, signal)
-								: deps.runWorkerDelegation(request);
+							return deps.startWorkerDelegation(request, signal);
 						};
 						let validated = await start(agentId);
 						let routedFrom: string | undefined;
@@ -2869,29 +2848,19 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							}
 							return invalid(refusal.message, refusal.details as DelegateToolDetails, refusal.flags);
 						}
-						const validatedRecord = validated.record;
+						const details = workerStartDetails(validated, agentId);
 						const acceptedText = withStateLine(
 							reuseAcceptedMessage({
 								agentId,
-								record: validatedRecord,
-								waiting: queuedWaitLine(validatedRecord),
+								record: validated.record,
+								waiting: queuedWaitLine(validated.record),
 								routedFrom,
 							}),
-							validatedRecord?.status === "queued" ? ["QUEUED"] : [],
+							details.h ?? [],
 						);
 						return {
 							content: [{ type: "text" as const, text: acceptedText }],
-							details: {
-								started: true,
-								action,
-								...(validatedRecord?.status === "queued" ? { h: ["QUEUED" as const] } : {}),
-								agentId: validatedRecord?.agentId ?? agentId,
-								laneId: validatedRecord?.laneId,
-								status: validatedRecord?.status,
-								modelRef: validatedRecord?.modelRef,
-								thinkingLevel: validatedRecord?.thinkingLevel,
-								accepted: true,
-							},
+							details: { ...details, action, accepted: true },
 						};
 					}
 					const currentGoal = deps.getGoalStateSnapshot?.();
@@ -3039,115 +3008,55 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						: {}),
 					...(dependsOnTaskIds ? { dependsOnTaskIds } : {}),
 				});
-				const startRefusal = (reason: string) =>
-					refusalResult(
-						delegateStartRejection(reason),
-						{ started: false, skipReason: reason, ...(profileId ? { profileId } : {}) },
-						isSpecialistStateRefusal(reason) ? "operation_outcome" : undefined,
-					);
-				if (deps.startWorkerDelegation) {
-					signal?.throwIfAborted();
-					// Who existed before this start: a start that landed on one of them was a reuse, which needs no hint.
-					const rosterBefore = new Set(
-						(workerScope
-							? deps.workerAgentControl?.listWorkerAgents(workerScope)
-							: deps.workerAgentControl?.listWorkerAgents()
-						)?.map((agent) => agent.agentId),
-					);
-					const started = await deps.startWorkerDelegation(request, signal);
-					if (!started.started) return startRefusal(started.skipReason);
-					const startedAgentId = started.record.agentId ?? started.record.laneId;
-					const passedOver = (
-						deps.workerAgentControl && !rosterBefore.has(startedAgentId)
-							? workerScope
-								? deps.workerAgentControl.listWorkerAgents(workerScope)
-								: deps.workerAgentControl.listWorkerAgents()
-							: []
-					).filter(
-						(agent) =>
-							agent.agentId !== startedAgentId &&
-							agent.status === "registered" &&
-							agent.activity === "idle" &&
-							agent.controllable,
-					);
-					const idleHint = describeIdleSpecialists(passedOver);
-					return {
-						content: [
-							{
-								type: "text" as const,
-								text: withStateLine(
-									`${describeStartedWorker(started, deps.describeWorkerGrant?.(started.record.laneId))}; the owning parent will receive its terminal handoff, then read the report with delegate status (transcript pages on demand)${idleHint ? `\n${idleHint}` : ""}`,
-									started.record.status === "queued" ? ["QUEUED"] : [],
-								),
-							},
-						],
-						details: {
-							started: true,
-							...(started.record.status === "queued" ? { h: ["QUEUED" as const] } : {}),
-							...((started.record.profileId ?? profileId)
-								? { profileId: started.record.profileId ?? profileId }
-								: {}),
-							// The durable specialist identity, which is the lane only for its first task.
-							agentId: startedAgentId,
-							laneId: started.record.laneId,
-							...(started.record.label ? { label: started.record.label } : {}),
-							status: started.record.status,
-							modelRef: started.record.modelRef,
-							thinkingLevel: started.record.thinkingLevel,
-							...(passedOver.length > 0 ? { idleSpecialistIds: passedOver.map((agent) => agent.agentId) } : {}),
-							...(modelPinBypassFrom(started) ? { modelPinBypass: modelPinBypassFrom(started) } : {}),
-						},
-					};
-				}
-				const run = await deps.runWorkerDelegation(request);
-				if (!run.started) return startRefusal(run.skipReason ?? "unknown");
-
-				const outcome = run.outcome;
-				const lines: string[] = [
-					`delegate ${run.record?.status ?? "unknown"}${run.record?.reasonCode ? ` (${run.record.reasonCode})` : ""}`,
-				];
-				if (run.record?.modelRef) {
-					lines.push(
-						`effective model: ${run.record.modelRef}; thinking: ${run.record.thinkingLevel ?? "unknown"}`,
+				signal?.throwIfAborted();
+				// Who existed before this start: a start that landed on one of them was a reuse, which needs no hint.
+				const rosterBefore = new Set(
+					(workerScope
+						? deps.workerAgentControl?.listWorkerAgents(workerScope)
+						: deps.workerAgentControl?.listWorkerAgents()
+					)?.map((agent) => agent.agentId),
+				);
+				const started = await deps.startWorkerDelegation(request, signal);
+				if (!started.started) {
+					const { skipReason } = started;
+					return refusalResult(
+						delegateStartRejection(skipReason),
+						{ started: false, skipReason, ...(profileId ? { profileId } : {}) },
+						isSpecialistStateRefusal(skipReason) ? "operation_outcome" : undefined,
 					);
 				}
-				if (outcome) {
-					lines.push(
-						`accepted: ${outcome.accepted} [${outcome.acceptance.outcome}/${outcome.acceptance.reasonCode}]`,
-						"Worker output (UNTRUSTED - verify before acting on it):",
-						outcome.claim.summary.slice(0, 8_000),
-					);
-					if (outcome.claim.blockers && outcome.claim.blockers.length > 0) {
-						lines.push(
-							`Blockers: ${outcome.claim.blockers
-								.slice(0, 16)
-								.map((blocker) => blocker.slice(0, 512))
-								.join("; ")}`,
-						);
-					}
-					lines.push(...workerClaimSettlementLines(outcome.claim, (entry) => entry.slice(0, 512)));
-					for (const finding of outcome.claim.evidence?.findings.slice(0, 16) ?? []) {
-						lines.push(`- Finding: ${finding.summary.slice(0, 512)}`);
-					}
-				}
+				const details = workerStartDetails(started);
+				const passedOver = (
+					deps.workerAgentControl && !rosterBefore.has(details.agentId)
+						? workerScope
+							? deps.workerAgentControl.listWorkerAgents(workerScope)
+							: deps.workerAgentControl.listWorkerAgents()
+						: []
+				).filter(
+					(agent) =>
+						agent.agentId !== details.agentId &&
+						agent.status === "registered" &&
+						agent.activity === "idle" &&
+						agent.controllable,
+				);
+				const idleHint = describeIdleSpecialists(passedOver);
 				return {
-					content: [{ type: "text" as const, text: lines.join("\n").slice(0, MAX_DELEGATE_RESULT_CHARS) }],
+					content: [
+						{
+							type: "text" as const,
+							text: withStateLine(
+								`${describeStartedWorker(started, deps.describeWorkerGrant?.(started.record.laneId))}; the owning parent will receive its terminal handoff, then read the report with delegate status (transcript pages on demand)${idleHint ? `\n${idleHint}` : ""}`,
+								details.h ?? [],
+							),
+						},
+					],
 					details: {
-						started: true,
-						profileId: run.record?.profileId ?? profileId,
-						agentId: run.record?.agentId ?? run.record?.laneId,
-						laneId: run.record?.laneId,
-						label: run.record?.label,
-						status: run.record?.status,
-						modelRef: run.record?.modelRef,
-						thinkingLevel: run.record?.thinkingLevel,
-						reasonCode: run.record?.reasonCode,
-						accepted: outcome?.accepted,
-						costUsd: outcome?.costUsd,
-						summary: outcome?.claim.summary.slice(0, 8_000),
-						blockers: outcome?.claim.blockers?.slice(0, 16),
-						...(outcome?.claim.inconclusive ? { inconclusive: outcome.claim.inconclusive.slice(0, 16) } : {}),
-						...(modelPinBypassFrom(run) ? { modelPinBypass: modelPinBypassFrom(run) } : {}),
+						...details,
+						...((started.record.profileId ?? profileId)
+							? { profileId: started.record.profileId ?? profileId }
+							: {}),
+						...(started.record.label ? { label: started.record.label } : {}),
+						...(passedOver.length > 0 ? { idleSpecialistIds: passedOver.map((agent) => agent.agentId) } : {}),
 					},
 				};
 			} catch (error) {

@@ -17,18 +17,15 @@ function repository() {
 	env.GIT_CONFIG_GLOBAL = join(cwd, "fixture.gitconfig");
 	writeFileSync(env.GIT_CONFIG_GLOBAL, "");
 	env.GIT_TERMINAL_PROMPT = "0";
+	const options = { cwd, env, encoding: "utf8", timeout: 10_000 } as const;
 	const git = (...args: string[]) =>
 		execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args], {
-			cwd,
-			env,
-			encoding: "utf8",
+			...options,
 			stdio: ["ignore", "pipe", "pipe"],
 		}).trim();
 	const check = (input = "", destination?: string) =>
 		spawnSync(process.execPath, [script, ...(input ? ["--push", ...(destination ? [destination] : [])] : [])], {
-			cwd,
-			env,
-			encoding: "utf8",
+			...options,
 			input,
 		});
 	git("init", "--template=", "--initial-branch=main", "-q");

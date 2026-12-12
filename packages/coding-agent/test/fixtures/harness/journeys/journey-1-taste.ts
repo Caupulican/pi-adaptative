@@ -11,7 +11,13 @@ import { handleKnowledgeCommand } from "../../../../src/modes/interactive/knowle
 import { handleTasteCommand } from "../../../../src/modes/interactive/taste-commands.ts";
 import { text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
-import { ICM_INTAKE_JUDGMENTS, icmContinuousSettings, icmWaitForChatIdle, knowledgeJudgment } from "./shared.ts";
+import {
+	ICM_INTAKE_JUDGMENTS,
+	icmContinuousSettings,
+	icmWaitForChatIdle,
+	knowledgeJudgment,
+	registerCompactionTracks,
+} from "./shared.ts";
 
 /** The session model's answers with System One off: a stated preference that was not a request to remember it. */
 const JUDGED_STATED = [
@@ -25,28 +31,6 @@ const CHAT_RECORDS = 4;
 const OWNER_WORDS = "In TypeScript I always prefer early returns over nested conditionals.";
 const TASTE_TEXT = "Prefers early returns over nested conditionals in TypeScript.";
 const TASTE_NOTICE = `Learned (taste): ${TASTE_TEXT}`;
-
-/** Each of the chat's possible leaf and parent compactions gets at most one optional reply. */
-function registerCompactionTracks(world: HarnessWorld): string[] {
-	const tracks: string[] = [];
-	for (let size = 1; size <= CHAT_RECORDS; size *= 2) {
-		for (let first = 0; first + size <= CHAT_RECORDS; first += size) {
-			const task =
-				size === 1
-					? `Compaction: compress message ${first} into`
-					: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-			const track = `taste-compaction-${first}+${size}`;
-			tracks.push(track);
-			world.provider.enqueueTrack(
-				track,
-				"worker-c",
-				(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-				{ ...text(track, "Owner coding preference; original words remain available."), optional: true },
-			);
-		}
-	}
-	return tracks;
-}
 
 const nextCollectionOutcome = (session: AgentSession): Promise<KnowledgeCollectionOutcome> =>
 	new Promise((resolve) => {
@@ -195,7 +179,12 @@ export async function runJourney1TastePhase(world: HarnessWorld): Promise<void> 
 		sessionManager: world.createSessionManager(agentDir),
 	});
 	const store = KnowledgeStore.open(agentDir);
-	const tracks = registerCompactionTracks(world);
+	const tracks = registerCompactionTracks(
+		world,
+		"taste-compaction",
+		CHAT_RECORDS,
+		"Owner coding preference; original words remain available.",
+	);
 	try {
 		world.systemOne.enterPhase("taste-owner", {});
 		world.provider.enqueue("root", text("taste-owner-reply", "Understood."));

@@ -9,7 +9,12 @@ import {
 import { classifyCustomEntryPersisted } from "../session-entry-persistence.ts";
 import { appendSessionSnapshot, getSessionSnapshots, type SessionSnapshotCodec } from "../session-snapshot.ts";
 import { isRecordObject } from "../util/value-guards.ts";
-import { type DurableChangeLayer, type DurableChangeProposal, isLearningDecision } from "./learning-gate.ts";
+import {
+	type DurableChangeLayer,
+	type DurableChangeProposal,
+	isDurableChangeLayer,
+	isLearningDecision,
+} from "./learning-gate.ts";
 import type { ReflectionWrite } from "./reflection-engine.ts";
 
 /**
@@ -170,7 +175,6 @@ const ROLLBACK_KINDS: readonly string[] = [
 	"script_or_automation_remove",
 	"extension_unload_restore",
 ];
-const LAYERS: readonly string[] = ["memory", "skill", "prompt", "extension", "tool", "script", "settings", "source"];
 
 function isOptionalString(value: unknown): boolean {
 	return value === undefined || typeof value === "string";
@@ -202,7 +206,7 @@ export function isLearningAuditRecord(value: unknown): value is LearningAuditRec
 	if (!isRecordObject(value)) return false;
 	if (typeof value.id !== "string" || value.id.length === 0) return false;
 	if (typeof value.proposalId !== "string") return false;
-	if (typeof value.layer !== "string" || !LAYERS.includes(value.layer)) return false;
+	if (!isDurableChangeLayer(value.layer)) return false;
 	if (typeof value.action !== "string" || !AUDIT_ACTIONS.includes(value.action)) return false;
 	if (typeof value.summary !== "string" || typeof value.reasonCode !== "string") return false;
 	if (!isLearningDecision(value.decision)) return false;

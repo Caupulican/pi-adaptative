@@ -10,33 +10,30 @@
 
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { AgentSession } from "../agent-session.ts";
-import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
+import type { PersistentBotRecord } from "../delegation/persistent-bot-team-store.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { interfaceText } from "../language/interface-text.ts";
-import type { ModelRegistry } from "../model-registry.ts";
 import type { HostLock } from "../remote/host-lock.ts";
-import type { AwayMeteredRunHold } from "../routines/away-metered-runs.ts";
 import { runAdmissionRefusal } from "../run-admission.ts";
 import { observeSessionTurns } from "../session-turn-boundary.ts";
 import { onlyWorkerRetriesWaitBeyond } from "../session-work-state.ts";
-import type { SystemOneHostSource } from "../system-one/session-source.ts";
 import { runAsyncReleaseSteps } from "../util/resource-release.ts";
-import type { TimerPort, TimerSource } from "../util/timer-port.ts";
+import type { TimerPort } from "../util/timer-port.ts";
 import { errorText } from "./bot-error-text.ts";
 import { ensureBotHome } from "./bot-home.ts";
-import { type BotHostKind, BotHostStateWriter, readRemoteBotHost } from "./bot-host-state.ts";
+import { BotHostStateWriter, readRemoteBotHost } from "./bot-host-state.ts";
 import { BotSessionHeldError } from "./bot-inbox-send.ts";
 import { botNoticeLine } from "./bot-notices.ts";
 import { storeFailure } from "./bot-open-retry.ts";
 import type { BotRemoteView } from "./bot-remote-view.ts";
 import type { BotSessionAdmission } from "./bot-session-admission.ts";
 import { createBotAgentSession } from "./bot-session-build.ts";
-import type { BotSender } from "./bot-session-host-ports.ts";
+import type { BotSender, BotSessionHostPorts } from "./bot-session-host-ports.ts";
 import { openHostedBotSession } from "./bot-session-open.ts";
 import { type BotOwedWork, cancelOtherSessionsWatches } from "./bot-session-owed-work.ts";
 import type { BotSessionDefinition } from "./bot-session-profile.ts";
 import { BotSessionSpend } from "./bot-session-spend.ts";
-import { type BotSpendCeiling, observeBotSessionTurns } from "./bot-session-turns.ts";
+import { observeBotSessionTurns } from "./bot-session-turns.ts";
 import type { BotMeteredRuns } from "./bot-spend-window.ts";
 import type { BotStopPorts } from "./bot-stop.ts";
 import type { BotTurnAccounting } from "./bot-turn-report.ts";
@@ -83,21 +80,20 @@ export interface BotSessionEntry {
 
 /** What a load reads from and asks of the host. */
 export interface BotSessionLoadPorts {
-	agentDir(): string;
-	store(): PersistentBotTeamStore;
-	modelRegistry(): ModelRegistry;
-	/** The main session's System One as it is now. */
-	systemOne(): SystemOneHostSource;
-	timers(): TimerSource;
-	/** The host's own timers, which its sessions' idle bounds run on. */
+	readonly host: Pick<
+		BotSessionHostPorts,
+		| "agentDir"
+		| "store"
+		| "modelRegistry"
+		| "systemOne"
+		| "timers"
+		| "machineFacts"
+		| "spendCeilings"
+		| "hostKind"
+		| "meteredRunHold"
+		| "warn"
+	>;
 	idleTimers(): TimerPort;
-	/** The root's dollar ceilings over spend (`BotSessionHostPorts.spendCeilings`). */
-	spendCeilings(): readonly BotSpendCeiling[];
-	/** What kind of process hosts the bots (`BotSessionHostPorts.hostKind`). */
-	hostKind(): BotHostKind;
-	/** Why a metered worker run of the bot does not fit the host's wider spend bound now (`BotSessionHostPorts.meteredRunHold`). */
-	meteredRunHold(agentId: string, runId: string): AwayMeteredRunHold | undefined;
-	warn(message: string): void;
 	/** What defines the bot's session and whether its model may run now. */
 	readonly admission: BotSessionAdmission;
 	/** The work owed to the bot's session: the stops its process could not record, and its refused and admitted runs. */
@@ -141,7 +137,8 @@ export class BotSessionLoader {
 
 	/** The bot's session built or continued as its record defines it for `sender`, registered in the host. */
 	async load(record: PersistentBotRecord, sender: BotSender): Promise<BotSessionEntry> {
-		const agentDir = this.ports.agentDir();
+		const { host } = this.ports;
+		const agentDir = host.agentDir();
 		const { agentId } = record;
 		const words = interfaceText().botTeam;
 		const { home, profile } = ensureBotHome(agentDir, record);
@@ -166,12 +163,12 @@ export class BotSessionLoader {
 			this.ports.owed.unrecorded.underLock(agentId, this.ports.stopPorts());
 			// The session the bot's home records, whatever directory it worked in: a bot keeps one conversation.
 			const { sessionManager, continued } = openHostedBotSession(agentDir, home, cwd, {
-				pointerSetAside: (file, reason) => this.ports.warn(words.botSessionPointerSetAside(agentId, file, reason)),
+				pointerSetAside: (file, reason) => host.warn(words.botSessionPointerSetAside(agentId, file, reason)),
 				notMoved: (kept) => {
 					const told = `${agentId}\0${kept.reason}`;
 					if (this.ports.toldNotMoved.has(told)) return;
 					this.ports.toldNotMoved.add(told);
-					this.ports.warn(
+					host.warn(
 						kept.reason === "in-both-homes"
 							? words.botSessionStateInBothHomes(agentId, kept.ownerBundle)
 							: kept.reason === "worker-records"
@@ -188,45 +185,46 @@ export class BotSessionLoader {
 			});
 			storeWithin = sessionManager.getStorageRoots().orchestrationHome.root;
 			const cancelled = cancelOtherSessionsWatches(
-				this.ports.store(),
+				host.store(),
 				home.sessionsDir,
 				sessionManager.getSessionId(),
 				this.ports.idleTimers().now(),
 			);
-			if (cancelled > 0) this.ports.warn(interfaceText().botTeam.botWatchesCancelled(agentId, cancelled));
+			if (cancelled > 0) host.warn(interfaceText().botTeam.botWatchesCancelled(agentId, cancelled));
 			settings = sender.settings();
 			const settingsManager = settings.settings;
-			const registry = this.ports.modelRegistry();
+			const registry = host.modelRegistry();
 			// The bot's spend per request it serves: its turns and the runs of the workers they start share one bound.
 			const spend = new BotSessionSpend(agentId, home, sessionManager, definition, registry, {
-				rootCeilings: () => this.ports.spendCeilings(),
+				rootCeilings: () => host.spendCeilings(),
 				snapshot: () => session?.backgroundLanes.getTaskRuntimeSnapshot(),
 				now: () => this.ports.idleTimers().now(),
-				warn: (message) => this.ports.warn(message),
-				meteredRunHold: (runId) => this.ports.meteredRunHold(agentId, runId),
+				warn: (message) => host.warn(message),
+				meteredRunHold: (runId) => host.meteredRunHold?.(agentId, runId),
 			});
 			session = await createBotAgentSession({
 				agentId,
 				agentDir,
 				definition,
 				displayName: profile.displayName,
-				memoryBlock: this.ports.store().composeBotUnifiedMemoryContext(agentId, undefined, undefined, "session")
+				memoryBlock: host.store().composeBotUnifiedMemoryContext(agentId, undefined, undefined, "session")
 					.promptBlock,
 				customTools: [this.ports.mailTool(agentId)],
 				sessionManager,
 				settingsManager,
 				registry,
-				systemOne: () => this.ports.systemOne(),
-				timers: this.ports.timers(),
+				systemOne: () => host.systemOne(),
+				timers: host.timers(),
 				host: {
 					workerRunCostBound: spend.workerRunCostBound,
 					workerRunModelHold: spend.workerRunModelHold,
 					// The bot daemon's watched commands start from the environment a root recorded where the bot works.
 					watchCommandBase: sender.watchCommandBase,
+					machineFacts: host.machineFacts,
 					// Its notices (a lost watch, System One without an engine) reach the owner in the bot's chat.
 					ownerNoticeLine: botNoticeLine(agentDir, agentId, {
 						keep: (text, deliveryId) => this.ports.notify(agentId, text, true, deliveryId),
-						warn: (line) => this.ports.warn(line),
+						warn: (line) => host.warn(line),
 					}),
 					// Every run is admitted at its start, whatever opened it: a wake's turn is held to the owner's rules too.
 					admitRun: () => {
@@ -255,7 +253,7 @@ export class BotSessionLoader {
 				releaseSettings: settings.release,
 				stateWriter: new BotHostStateWriter(agentDir, {
 					agentId,
-					hostKind: this.ports.hostKind(),
+					hostKind: host.hostKind(),
 					...(hostSessionId !== undefined ? { hostSessionId } : {}),
 					botSessionId: session.sessionId,
 					holder: this.holder,
@@ -330,7 +328,7 @@ export class BotSessionLoader {
 			// What other processes sent while another host held the bot is given first, before the message that opened it.
 			await this.ports
 				.drainInbox(agentId)
-				.catch((error: unknown) => this.ports.warn(words.botInboxNotTaken(agentId, errorText(error))));
+				.catch((error: unknown) => host.warn(words.botInboxNotTaken(agentId, errorText(error))));
 			return entry;
 		} catch (error) {
 			// Released as a close releases, in its order and every step whatever an earlier one threw, the lock last: a

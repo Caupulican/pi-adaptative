@@ -91,6 +91,7 @@ import {
 	type ScriptedRequest,
 } from "./scripted-provider.ts";
 import { ScriptedWindowsShellProcesses } from "./scripted-windows-shell.ts";
+import { disposeThroughClosingGrace } from "./shutdown-clock.ts";
 import type { VirtualSqliteSnapshot } from "./sqlite-io.ts";
 import { EffectGuard, VirtualFileSystem } from "./virtual-io.ts";
 import { VirtualNetwork } from "./virtual-net.ts";
@@ -618,7 +619,17 @@ export class ScriptedSystemOneTransport {
 		});
 	}
 
-	private outageResponse(phase: string, method: string, url: string): Response {
+	readonly outageEvaluations = new Map<AbortSignal | null | undefined, { phase: string; attempts: number }>();
+
+	private outageResponse(
+		phase: string,
+		method: string,
+		url: string,
+		signal: AbortSignal | null | undefined,
+	): Response {
+		const evaluation = this.outageEvaluations.get(signal) ?? { phase, attempts: 0 };
+		evaluation.attempts++;
+		this.outageEvaluations.set(signal, evaluation);
 		this.intendedOutages.push(`${phase}: ${method} ${url}`);
 		return Response.json({ error: "evaluator unavailable" }, { status: 503 });
 	}
@@ -663,7 +674,7 @@ export class ScriptedSystemOneTransport {
 					defaults[id] = judgmentAnswer(fallback[id]!, question);
 				}
 				(ordinaryDefaults ? this.unrelatedOrdinaryStops : this.ownerGoalIntent).push(decoded);
-				if (ordinaryDefaults && outage) return this.outageResponse(phase, method, url);
+				if (ordinaryDefaults && outage) return this.outageResponse(phase, method, url, init?.signal);
 				return Response.json({
 					model: body.model,
 					answers: defaults,
@@ -723,7 +734,7 @@ export class ScriptedSystemOneTransport {
 		if (gate !== undefined) await this.holdAtGate(gate, ignoresAbort ? undefined : init?.signal);
 		if (outage) {
 			// The configured outage cause: the validated questions are answered by a 503, recorded apart from unscripted requests.
-			return this.outageResponse(phase, method, url);
+			return this.outageResponse(phase, method, url, init?.signal);
 		}
 		if (invalidAnswer) {
 			// The configured invalid answer: a paid response (usage included) that answers none of the asked questions.
@@ -3275,9 +3286,9 @@ export async function runHarnessWorld(
  * The owners whose alarms also run on the wall clock in a journey, each because a journey (or a mode witness) already
  * relies on its real delay and none drives it yet: the foreground retry backoff (the retry witness's live 5 ms backoff
  * expiry), the provider admission ledger heartbeat and pauses, the worker lease heartbeat, the goal continuation wake and
- * the delegate wait bound (the 1000 ms waits of journey 1), the worker provider retry backoff (journey 1's E8o waits it
- * out), the compaction and branch summary retry backoffs, and the tool recovery log flush bound (a closing session's real
- * 200 ms wait, which the log witness advances). Each is still advanceable and observable like any owner.
+ * the delegate wait bound (the 1000 ms waits of journey 1), the compaction and branch summary retry backoffs, and the
+ * tool recovery log flush bound (a closing session's real 200 ms wait, which the log witness advances). Each is still
+ * advanceable and observable like any owner.
  */
 const WALL_CLOCK_OWNERS: ReadonlySet<TimerOwner> = new Set<TimerOwner>([
 	"foreground-retry",
@@ -3286,7 +3297,6 @@ const WALL_CLOCK_OWNERS: ReadonlySet<TimerOwner> = new Set<TimerOwner>([
 	"goal-continuation",
 	"worker-wait",
 	"compaction-retry",
-	"worker-provider-retry",
 	"branch-summary-retry",
 	"tool-recovery-log",
 	// The bot homes' change notices gather over a real window: the files they report change on the real disk.
@@ -3301,21 +3311,30 @@ const PINNED_CLOCK_OWNERS: ReadonlyMap<TimerOwner, number> = new Map<TimerOwner,
 	["system-prompt", Date.parse("2026-01-15T12:00:00.000Z")],
 ]);
 
-// This owner's alarms are virtual. Pin its clock to the creation instant too, so a wall tick between computing an
-// absolute deadline and arming it cannot shorten the interval the scenario advances and checks.
-const START_CLOCK_OWNERS: ReadonlySet<TimerOwner> = new Set<TimerOwner>(["continuous-chat"]);
+// Start these clocks at creation and move them only when advanced, so wall ticks cannot distort the exact
+// deadlines and admission intervals the scenarios check.
+const START_CLOCK_OWNERS: ReadonlySet<TimerOwner> = new Set<TimerOwner>([
+	"continuous-chat",
+	"session-closing",
+	"session-release",
+	"system-one-retry",
+	"worker-attempt",
+	"worker-prefix",
+	"worker-provider-retry",
+]);
 
 /**
  * One owner's timers in a journey. `now()` is the wall clock (or the owner's pinned instant, `PINNED_CLOCK_OWNERS`) plus
  * the time the scenario advanced this owner, so the timestamps the owner persists keep moving forward; an alarm is due on
  * the advanced time, so advancing this owner fires it and its exact delay is observable. A purely virtual owner has no real timer behind it: its alarms fire only when the
- * scenario advances it. A wall owner (`WALL_CLOCK_OWNERS`) also fires each alarm on a real, unreferenced timer at its
+ * scenario advances it (System One retries and held worker prefix waits advance automatically on a later turn). A wall owner (`WALL_CLOCK_OWNERS`) also fires each alarm on a real, unreferenced timer at its
  * delay, whichever comes first.
  */
-class HarnessOwnerTimers implements TimerPort {
+export class HarnessOwnerTimers implements TimerPort {
 	private advancedMs = 0;
 	private nextHandle = 1;
 	private readonly wall: boolean;
+	private readonly autoAdvance: boolean;
 	private readonly pending = new Map<
 		number,
 		{
@@ -3338,8 +3357,11 @@ class HarnessOwnerTimers implements TimerPort {
 		  }
 		| undefined;
 
-	constructor(wall: boolean, pinnedAt?: number) {
+	readonly completedSleeps: Array<{ delayMs: number; elapsedMs: number }> = [];
+
+	constructor(wall: boolean, pinnedAt?: number, autoAdvance = false) {
 		this.wall = wall;
+		this.autoAdvance = autoAdvance;
 		this.pinnedAt = pinnedAt;
 	}
 
@@ -3382,6 +3404,11 @@ class HarnessOwnerTimers implements TimerPort {
 			dueAt: this.advancedMs + delayMs,
 			real,
 		});
+		if (this.autoAdvance)
+			setImmediate(() => {
+				const pending = this.pending.get(handle);
+				if (pending) this.advance(Math.max(0, pending.dueAt - this.advancedMs));
+			});
 		for (const resolve of this.armWaiters.splice(0)) resolve(delayMs);
 		return handle;
 	}
@@ -3398,6 +3425,11 @@ class HarnessOwnerTimers implements TimerPort {
 		if (entry === undefined) return false;
 		this.pending.delete(handle);
 		clearTimeout(entry.real);
+		if (this.autoAdvance)
+			this.completedSleeps.push({
+				delayMs: entry.delayMs,
+				elapsedMs: this.advancedMs - entry.dueAt + entry.delayMs,
+			});
 		entry.callback();
 		return true;
 	}
@@ -3464,6 +3496,10 @@ export class HarnessTimers implements TimerSource {
 		return this.ownerTimers(owner);
 	}
 
+	completedSleeps(owner: TimerOwner): readonly { delayMs: number; elapsedMs: number }[] {
+		return this.ownerTimers(owner).completedSleeps;
+	}
+
 	/** A deterministic clock discontinuity after a selected read; it never fires timers. */
 	scriptClockShift(
 		owner: TimerOwner,
@@ -3527,7 +3563,11 @@ export class HarnessTimers implements TimerSource {
 		let timers = this.owners.get(owner);
 		if (timers === undefined) {
 			const pinnedAt = PINNED_CLOCK_OWNERS.get(owner) ?? (START_CLOCK_OWNERS.has(owner) ? Date.now() : undefined);
-			timers = new HarnessOwnerTimers(WALL_CLOCK_OWNERS.has(owner), pinnedAt);
+			timers = new HarnessOwnerTimers(
+				WALL_CLOCK_OWNERS.has(owner),
+				pinnedAt,
+				owner === "system-one-retry" || owner === "worker-prefix",
+			);
 			this.owners.set(owner, timers);
 		}
 		return timers;
@@ -3743,7 +3783,7 @@ export class HarnessWorld {
 	/** Root session in normal user-facing mode, bound to the scripted root track `modelId`. */
 	async createRootSession(
 		modelId = "root",
-		options: Pick<CreateAgentSessionOptions, "hostedChannels"> & {
+		options: Pick<CreateAgentSessionOptions, "hostedChannels" | "machineFacts"> & {
 			readonly sessionManager?: SessionManager;
 			readonly agentDir?: string;
 			/** Project directory for this owner; defaults to the world's project. */
@@ -3934,7 +3974,7 @@ export class HarnessWorld {
 			},
 			systemOneFetch: this.systemOne.fetch,
 			timers: this.timers,
-			machineFacts: readHarnessMachineFacts,
+			machineFacts: "machineFacts" in options ? options.machineFacts : readHarnessMachineFacts,
 			systemOneEnabled,
 			...(omitShellOperations ? {} : { shellOperations: this.shell }),
 			customTools: options.customTools,
@@ -4533,7 +4573,7 @@ export async function runCompactionBehindHeldRun(world: HarnessWorld): Promise<C
 		await withDeadline(
 			trace,
 			"pre-start: the owner disposes while the reply is held",
-			heldSession.disposeAndWait(),
+			disposeThroughClosingGrace(world, heldSession),
 			60_000,
 		);
 		fileAtQuit = world.io.peekFile(heldFile) ?? "";
@@ -4743,7 +4783,7 @@ export async function runCompactionCloseAppendRefused(world: HarnessWorld): Prom
 		await withDeadline(
 			trace,
 			"compaction refusal: the owner disposes while the summary is held",
-			session.disposeAndWait(),
+			disposeThroughClosingGrace(world, session),
 			60_000,
 		);
 		fileAtQuit = world.io.peekFile(sessionFile) ?? "";
@@ -7584,7 +7624,7 @@ export async function runClosingReflectionTimeout(
 		await withDeadline(
 			trace,
 			"closing held: the owner quits while the reflection is held",
-			heldSession.disposeAndWait(),
+			disposeThroughClosingGrace(world, heldSession),
 			60_000,
 		);
 		fileAtQuit = world.io.peekFile(heldFile) ?? "";

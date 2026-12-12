@@ -61,6 +61,7 @@ import {
 	runClosingReflectionTimeout,
 	withDeadline,
 } from "../session-fixture.ts";
+import { expireShutdownGrace } from "../shutdown-clock.ts";
 import { VirtualShell } from "../virtual-shell.ts";
 
 /**
@@ -247,6 +248,32 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		expect(writer.prepare("PRAGMA busy_timeout").get(), "connection settings do not leak to another handle").toEqual({
 			timeout: 0,
 		});
+		const timeout = writer.prepare("PRAGMA /* applies during prepare */ busy_timeout(321)");
+		expect(reader.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 100 });
+		expect(writer.prepare("PRAGMA busy_timeout").get(), "prepare already set the writer's timeout").toEqual({
+			timeout: 321,
+		});
+		expect(timeout.get()).toEqual({ timeout: 321 });
+		expect(() => writer.exec("PRAGMA busy_timeout=456; INVALID SQL")).toThrow(/syntax error/i);
+		expect(reader.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 100 });
+		expect(writer.prepare("PRAGMA busy_timeout").get(), "a later failure keeps the applied setting").toEqual({
+			timeout: 456,
+		});
+		const metadata = writer.prepare("PRAGMA user_version=3");
+		expect(reader.prepare("PRAGMA user_version").get(), "persistent metadata waits for execution").toEqual({
+			user_version: 0,
+		});
+		metadata.run();
+		expect(reader.prepare("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+		writer.exec("CREATE TABLE observed(id INTEGER); INSERT INTO observed VALUES(1)");
+		const observed = () => world.guard.peekSqlite(statePath, "SELECT * FROM observed");
+		expect(observed()).toEqual([{ id: 1 }]);
+		writer.exec("ALTER TABLE observed ADD COLUMN value TEXT DEFAULT 'committed'");
+		expect(observed(), "inspection reflects schema changes").toEqual([{ id: 1, value: "committed" }]);
+		writer.exec("BEGIN; UPDATE observed SET value='pending'");
+		expect(observed(), "inspection hides an open transaction").toBeUndefined();
+		writer.exec("ROLLBACK");
+		expect(observed(), "inspection reads the rolled-back view").toEqual([{ id: 1, value: "committed" }]);
 		writer.exec("PRAGMA foreign_keys=OFF; PRAGMA synchronous=FULL; PRAGMA cache_size=-2048");
 		reader.exec("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-512");
 		const foreignKeys = writer.prepare("PRAGMA foreign_keys");
@@ -982,6 +1009,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		},
 		...soulSteps,
 	);
+	const retryMark = world.timers.completedSleeps("system-one-retry").length;
 	await withDeadline(trace, "long path turn", session.prompt(longRequest));
 	if (longAlias === undefined) throw new Error("no alias was observed for the long path");
 	trace.mark("root", "long-path.read");
@@ -993,6 +1021,31 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			world.systemOne.intendedOutages.length,
 			"the long-path intake met an unavailable evaluator",
 		).toBeGreaterThan(0);
+		const outages = [...world.systemOne.outageEvaluations].filter(
+			([, evaluation]) => evaluation.phase === "long-path",
+		);
+		expect(outages.length, "the outage exercises provider retries").toBeGreaterThan(0);
+		for (const [signal, evaluation] of outages) {
+			expect(signal, "each evaluation has its own cancellation signal").toBeDefined();
+			expect(evaluation.attempts, "an outage never exceeds three requests").toBeLessThanOrEqual(3);
+			if (!signal?.aborted) expect(evaluation.attempts, "a live outage exhausts all three requests").toBe(3);
+		}
+		const sleeps = world.timers.completedSleeps("system-one-retry").slice(retryMark);
+		expect(sleeps.length, "retry backoffs elapsed on the injected clock").toBeGreaterThan(0);
+		const exhausted = outages.filter(([signal]) => !signal?.aborted).length;
+		for (const base of [500, 1000])
+			expect(
+				sleeps.filter(({ delayMs }) => delayMs >= base * 0.75 && delayMs <= base).length,
+				"each exhausted evaluation preserves both exponential backoffs",
+			).toBeGreaterThanOrEqual(exhausted);
+		for (const { delayMs, elapsedMs } of sleeps) {
+			expect(
+				(delayMs >= 375 && delayMs <= 500) || (delayMs >= 750 && delayMs <= 1000),
+				"the full jittered backoff is preserved",
+			).toBe(true);
+			expect(elapsedMs, "the retry clock never fires early").toBeGreaterThanOrEqual(delayMs);
+		}
+		expect(world.timers.armedDelays("system-one-retry"), "the outage leaves no retry timer behind").toEqual([]);
 		const latestIntent = readOptionalToolIntent(
 			created.sessionManager.getLatestCustomEntryOnBranch(OPTIONAL_TOOL_INTENT_CUSTOM_TYPE)?.data,
 		);
@@ -2907,12 +2960,18 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		// The disposal's first background-tool-task alarm is the shutdown watchdog: the cancelled task's own runtime watchdog is
 		// cleared by its terminal before it, and a disposed controller arms no wake-up retry.
 		const watchdogArmed = world.timers.nextArmed("background-tool-task");
+		const releaseArmed = world.timers.nextArmed("session-release");
 		const disposal = world.disposeSessionInBody(graceSession);
 		try {
 			const armedDelay = await withDeadline(trace, `${label} shutdown watchdog armed`, watchdogArmed, 60_000);
-			const fired = ignoresAbort ? world.timers.advance("background-tool-task", armedDelay) : 0;
+			const fired = ignoresAbort ? await expireShutdownGrace(world, "background-tool-task", disposal) : 0;
+			if (ignoresAbort) {
+				expect(await withDeadline(trace, `${label} context release bound armed`, releaseArmed)).toBe(5000);
+				await expireShutdownGrace(world, "session-release", disposal);
+			}
 			const outcome = await withDeadline(trace, `${label} shutdown`, disposal, 60_000);
 			const snapshot = graceSession.getResourceSnapshot().backgroundToolTasks;
+			expect(world.timers.armedDelays("session-release"), `${label} clears its release timer`).toEqual([]);
 			return {
 				armedDelay,
 				fired,

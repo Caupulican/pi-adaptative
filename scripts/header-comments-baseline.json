@@ -60,7 +60,6 @@
     "packages/coding-agent/src/core/chat/tools.ts",
     "packages/coding-agent/src/core/chat/validation.ts",
     "packages/coding-agent/src/core/collaboration/backend-resolver.ts",
-    "packages/coding-agent/src/core/collaboration/command-runner.ts",
     "packages/coding-agent/src/core/collaboration/control-handoffs.ts",
     "packages/coding-agent/src/core/collaboration/coordinator.ts",
     "packages/coding-agent/src/core/collaboration/deadlines.ts",

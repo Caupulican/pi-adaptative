@@ -16,7 +16,7 @@ import {
 } from "../orchestration/contracts.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { attemptVerification, taskStatusWithVerification } from "../orchestration/verification-identity.ts";
-import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
+import { isOneOf, isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import { DEFAULT_WORKER_FLEET_LIMITS } from "./worker-fleet-limits.ts";
 
 /** Keep task views within the same durable session fan-out ceiling as the worker fleet. */
@@ -85,10 +85,6 @@ function boundedString(value: unknown, maxLength: number): string | undefined {
 	return typeof value === "string" && value.length > 0 ? value.slice(0, maxLength) : undefined;
 }
 
-function isListedValue<const Value extends string>(value: unknown, allowed: readonly Value[]): value is Value {
-	return typeof value === "string" && allowed.some((candidate) => candidate === value);
-}
-
 function boundedIdentifierArray(value: unknown): readonly string[] {
 	if (!Array.isArray(value)) return [];
 	const identifiers: string[] = [];
@@ -109,8 +105,8 @@ function taskViewCandidate(recordTaskId: string, value: unknown): TaskViewCandid
 		!taskId ||
 		!title ||
 		!createdAt ||
-		!isListedValue(value.task.role, WORKER_ROLES) ||
-		!isListedValue(value.task.status, TASK_STATUSES)
+		!isOneOf(WORKER_ROLES, value.task.role) ||
+		!isOneOf(TASK_STATUSES, value.task.status)
 	) {
 		return undefined;
 	}
@@ -144,7 +140,7 @@ function latestExistingAttempt(snapshot: TaskRuntimeProjection, attemptIds: unkn
 }
 
 function projectAttempt(value: unknown, taskId: string): WorkerTaskAttemptView | undefined {
-	if (!isPlainRecord(value) || value.taskId !== taskId || !isListedValue(value.status, ATTEMPT_STATUSES)) {
+	if (!isPlainRecord(value) || value.taskId !== taskId || !isOneOf(ATTEMPT_STATUSES, value.status)) {
 		return undefined;
 	}
 	const attemptId =
@@ -189,7 +185,7 @@ function projectAttempt(value: unknown, taskId: string): WorkerTaskAttemptView |
 }
 
 function projectVerification(value: unknown): WorkerTaskView["verificationOutcome"] {
-	if (!isPlainRecord(value) || !isListedValue(value.verdict, ["accepted", "rejected", "inconclusive"] as const)) {
+	if (!isPlainRecord(value) || !isOneOf(["accepted", "rejected", "inconclusive"] as const, value.verdict)) {
 		return undefined;
 	}
 	const verifierTaskId = boundedString(value.verifierTaskId, MAX_ORCHESTRATION_IDENTIFIER_LENGTH);

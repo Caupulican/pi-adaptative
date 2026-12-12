@@ -14,6 +14,7 @@ import {
 	J9_ROOT_JUDGMENTS,
 	J9_SETTINGS,
 	recordedOutcome,
+	stalledWorkerAttempt,
 	taskForInstructions,
 } from "./journey-9-shared.ts";
 import { latestBatchResults } from "./shared.ts";
@@ -89,7 +90,7 @@ export async function runJourney9InfraDegradedPhase(world: HarnessWorld): Promis
 	const trace = world.trace;
 	const accepted = createBarrier();
 	const reported = createBarrier();
-	const stallAttempt1 = createBarrier();
+	const stallAttempt1 = stalledWorkerAttempt(world, 5_000);
 	const recorded: Outcome[] = [];
 	const sessionManager = world.createSessionManager();
 	appendGoalStateSnapshot(sessionManager, infraGoal("j9-infra-goal", INFRA_REQ_ID));
@@ -149,6 +150,7 @@ export async function runJourney9InfraDegradedPhase(world: HarnessWorld): Promis
 		{
 			name: "j9-infra-a-stall",
 			gate: stallAttempt1.promise,
+			check: stallAttempt1.check,
 			reply: { content: [{ type: "text", text: "Unreachable: wall-clock cap aborts attempt 1 first." }] },
 		},
 	);
@@ -222,6 +224,7 @@ export async function runJourney9InfraDegradedPhase(world: HarnessWorld): Promis
 		const retryDelayMs = await withDeadline(trace, "J9 infra retry timer armed", retryWaitPromise);
 		expect(retryDelayMs).toBeGreaterThanOrEqual(12_000);
 		expect(world.timers.advance("worker-provider-retry", retryDelayMs)).toBe(1);
+		await stallAttempt1.expire();
 
 		await withDeadline(trace, "J9 infra E0", accepted.promise, 60_000);
 		await withDeadline(trace, "J9 infra handoff", reported.promise, 60_000);
@@ -272,6 +275,8 @@ export async function runJourney9InfraDegradedPhase(world: HarnessWorld): Promis
 			reasonCode: "infra_degraded",
 			degraded: true,
 			retryCount: 1,
+			retryWaitMs: retryDelayMs,
+			totalElapsedMs: 5_000,
 		});
 		expect(Number(telemetryEvents[0]?.payload?.retryWaitMs ?? 0)).toBeGreaterThanOrEqual(12_000);
 		expect(await world.disposeSessionInBody(session), "infra leg disposes cleanly").toBeUndefined();
@@ -283,7 +288,7 @@ export async function runJourney9InfraDegradedPhase(world: HarnessWorld): Promis
 
 	// Negative control: clean wall_clock_exceeded without retry/stall waits stays time_exhausted with no telemetry.
 	const negEnded = createBarrier();
-	const negStall = createBarrier();
+	const negStall = stalledWorkerAttempt(world, 300);
 	const negOutcomes: Outcome[] = [];
 	const negSm = world.createSessionManager();
 	appendGoalStateSnapshot(negSm, infraGoal("j9-infra-neg-goal", NEGATIVE_REQ_ID));
@@ -314,6 +319,7 @@ export async function runJourney9InfraDegradedPhase(world: HarnessWorld): Promis
 	world.provider.enqueueTrack("j9-infra-neg-a", "worker-a", carriesTask(NEGATIVE_TASK), {
 		name: "j9-infra-neg-stall",
 		gate: negStall.promise,
+		check: negStall.check,
 		reply: { content: [{ type: "text", text: "Unreachable." }] },
 	});
 	world.systemOne.enterPhase("j9-infra-neg", {
@@ -334,6 +340,7 @@ export async function runJourney9InfraDegradedPhase(world: HarnessWorld): Promis
 			},
 		});
 		await withDeadline(trace, "J9 infra neg turn", session.prompt(NEGATIVE_PROMPT));
+		await negStall.expire();
 		await withDeadline(trace, "J9 infra neg ended", negEnded.promise);
 		await withDeadline(trace, "J9 infra neg idle", session.waitForForegroundIdle());
 

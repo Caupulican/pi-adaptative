@@ -48,7 +48,7 @@ export interface BotAgentSessionInput {
 			"admitRun" | "ownerNoticeLine" | "onClosingWarnings" | "workerRunCostBound" | "workerRunModelHold"
 		>
 	> &
-		Pick<CreateAgentSessionOptions, "watchCommandBase">;
+		Pick<CreateAgentSessionOptions, "watchCommandBase" | "machineFacts">;
 }
 
 /** Builds the bot's own session (see the module comment). */
@@ -65,6 +65,9 @@ export async function createBotAgentSession(input: BotAgentSessionInput): Promis
 		},
 		get fetch() {
 			return input.systemOne().fetch;
+		},
+		get retrySleep() {
+			return input.systemOne().retrySleep;
 		},
 	};
 	const resourceLoader = new DefaultResourceLoader({

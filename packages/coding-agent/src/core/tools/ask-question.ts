@@ -49,6 +49,7 @@ import {
 	formatClarificationQuestion,
 } from "../system-one/clarification.ts";
 import type { OwnerQuestionConsult } from "../system-one/owner-question-routing.ts";
+import type { TimerPort } from "../util/timer-port.ts";
 import {
 	emptyOrchestrationCall,
 	OrchestrationPanelComponent,
@@ -158,6 +159,7 @@ export interface AskQuestionToolOptions {
 	/** Append a decision only the owner can make to the follow-up document; returns its path. */
 	recordOwnerFollowUp?: (entry: { question: string; reason: string; request: string }) => string | undefined;
 	ownerWaitTimeoutMs?: number;
+	ownerWaitTimers?: TimerPort;
 }
 
 export interface AskQuestionClipboardOptions {
@@ -1028,6 +1030,7 @@ export function createAskQuestionToolDefinition(options: AskQuestionToolOptions 
 				getImageStore: options.getImageStore,
 				signal,
 				timeoutMs: options.ownerWaitTimeoutMs ?? DEFAULT_OWNER_WAIT_TIMEOUT_MS,
+				timers: options.ownerWaitTimers,
 			});
 			if (resolved.snapshot.status === "pending") {
 				const followUp = options.recordOwnerFollowUp?.({

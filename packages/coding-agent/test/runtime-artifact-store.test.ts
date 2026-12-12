@@ -15,6 +15,47 @@ import { describe, expect, it } from "vitest";
 import { RuntimeArtifactStore, type RuntimeOrigin } from "../src/cli/runtime-artifact-store.ts";
 
 describe("RuntimeArtifactStore", () => {
+	it("publishes concurrent cold captures as isolated read-only versions", async () => {
+		const temporary = mkdtempSync(join(tmpdir(), "pi-runtime-artifact-pool-"));
+		const root = join(temporary, "origin");
+		const generations = join(temporary, "generations");
+		const pool = join(temporary, "pool");
+		mkdirSync(root);
+		mkdirSync(generations);
+		const source = join(root, "cli.mjs");
+		const original = "export const version = 'original';\n";
+		writeFileSync(source, original);
+		const store = new RuntimeArtifactStore(
+			{ root, entries: ["cli.mjs"], target: { executable: source, argsPrefix: [] } },
+			generations,
+			pool,
+		);
+		const captured: string[] = [];
+		try {
+			captured.push(...(await Promise.all([store.capture(), store.capture()])));
+			writeFileSync(source, "export const version = 'replacement';\n");
+			captured.push(await store.capture());
+			for (const artifact of captured.slice(0, 2))
+				expect(readFileSync(join(artifact, "cli.mjs"), "utf8")).toBe(original);
+			expect(readFileSync(join(captured[2], "cli.mjs"), "utf8")).toBe(readFileSync(source, "utf8"));
+			const pooledFiles = walk(pool);
+			for (const artifact of captured) {
+				const copy = statSync(join(artifact, "cli.mjs"));
+				expect(copy.ino).not.toBe(statSync(source).ino);
+				expect(
+					pooledFiles.some(
+						(path) => readFileSync(path, "utf8") === readFileSync(join(artifact, "cli.mjs"), "utf8"),
+					),
+				).toBe(true);
+				if (process.platform !== "win32") expect(copy.mode & 0o222).toBe(0);
+			}
+		} finally {
+			for (const artifact of captured) await store.retire(artifact);
+			await store.settle();
+			rmSync(temporary, { recursive: true, force: true });
+		}
+	});
+
 	it.each([true, false])(
 		"captures nested read-only runtime directories without changing the origin (pool=%s)",
 		async (usePool) => {

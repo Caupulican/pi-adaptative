@@ -311,16 +311,8 @@ export class BotSessionHost {
 		});
 		this.loader = new BotSessionLoader(
 			{
-				agentDir: () => ports.agentDir(),
-				store: () => ports.store(),
-				modelRegistry: () => ports.modelRegistry(),
-				systemOne: () => ports.systemOne(),
-				timers: () => ports.timers(),
+				host: ports,
 				idleTimers: () => this.idleTimers(),
-				spendCeilings: () => ports.spendCeilings(),
-				hostKind: () => ports.hostKind(),
-				meteredRunHold: (agentId, runId) => ports.meteredRunHold?.(agentId, runId),
-				warn: (message) => ports.warn(message),
 				admission: this.admission,
 				owed: this.owed,
 				takeLock: (agentId) => this.view.takeLock(agentId),

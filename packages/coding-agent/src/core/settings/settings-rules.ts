@@ -9,12 +9,13 @@ import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import { stripBom } from "../../utils/text.ts";
 import { directoryProfilesDir } from "../agent-paths.ts";
 import { readCommonGitDir } from "../autonomy/path-scope.ts";
-import type {
-	HmoeIndependence,
-	HmoePreference,
-	HmoePreset,
-	HmoeTeamStrategy,
-	HmoeWeights,
+import {
+	HMOE_INDEPENDENCE_LEVELS,
+	HMOE_PREFERENCES,
+	HMOE_PRESETS,
+	HMOE_TEAM_STRATEGIES,
+	type HmoeWeights,
+	hmoeWeightsSchema,
 } from "../expert-routing/vocabulary.ts";
 import {
 	DEFAULT_GOAL_AUTO_CONTINUE,
@@ -27,7 +28,7 @@ import { parseHttpIdleTimeoutMs } from "../http-dispatcher.ts";
 import { MAX_ORCHESTRATION_IDENTIFIER_LENGTH } from "../orchestration/contracts.ts";
 import { normalizeResourceProfileFilter } from "../resource-profile-blocks.ts";
 import { isValidThinkingLevel as isThinkingLevel, normalizeProfileThinking } from "../thinking-level.ts";
-import { isNonNullObject, isPlainRecord, isRecordObject } from "../util/value-guards.ts";
+import { isNonNullObject, isOneOf, isPlainRecord, isRecordObject } from "../util/value-guards.ts";
 import type {
 	BedrockScopeSettings,
 	DirectoryResourceProfileInfo,
@@ -50,7 +51,12 @@ import type {
 	WorkerThinkingPolicy,
 	WorktreeSyncPolicySetting,
 } from "./settings-schema.ts";
-import { RESOURCE_PROFILE_KINDS, WORKBENCH_GRAPH_VIEWS } from "./settings-schema.ts";
+import {
+	MODEL_ROUTER_POOL_PREFERENCES,
+	MODEL_ROUTER_SELECTION_MODES,
+	RESOURCE_PROFILE_KINDS,
+	WORKBENCH_GRAPH_VIEWS,
+} from "./settings-schema.ts";
 import { mergeWorkerOutcomeSettings, normalizeWorkerOutcomeSettings } from "./worker-outcome-settings.ts";
 
 /** Single owner of the non-finite check: NaN, ±Infinity, and non-number input are "no usable number". Callers choose the fallback. */
@@ -74,86 +80,16 @@ export const DEFAULT_AUTONOMY_GOAL_AUTO_CONTINUE = DEFAULT_GOAL_AUTO_CONTINUE;
 
 export const DEFAULT_AUTONOMY_GOAL_AUTO_CONTINUE_DELAY_MS = DEFAULT_GOAL_AUTO_CONTINUE_DELAY_MS;
 
-export const MODEL_ROUTER_SELECTION_MODES: readonly ModelRouterSelectionMode[] = ["manual", "auto", "hybrid"];
-
-export const MODEL_ROUTER_POOL_PREFERENCES: readonly ModelRouterPoolPreference[] = ["subscription-first", "balanced"];
-
 export const DEFAULT_MODEL_ROUTER_SELECTION_MODE: ModelRouterSelectionMode = "hybrid";
 
 export const DEFAULT_MODEL_ROUTER_POOL_PREFERENCE: ModelRouterPoolPreference = "subscription-first";
 
-export function isModelRouterSelectionMode(value: unknown): value is ModelRouterSelectionMode {
-	return typeof value === "string" && (MODEL_ROUTER_SELECTION_MODES as readonly string[]).includes(value);
-}
-
-export function isModelRouterPoolPreference(value: unknown): value is ModelRouterPoolPreference {
-	return typeof value === "string" && (MODEL_ROUTER_POOL_PREFERENCES as readonly string[]).includes(value);
-}
-
-export const HMOE_PRESETS: readonly HmoePreset[] = [
-	"balanced",
-	"quality",
-	"subscription-first",
-	"cost",
-	"speed",
-	"local-first",
-	"custom",
-];
-
-export const HMOE_TEAM_STRATEGIES: readonly HmoeTeamStrategy[] = [
-	"single",
-	"primary_critic",
-	"independent_verifier",
-	"adaptive_team",
-];
-
-export const HMOE_INDEPENDENCE_LEVELS: readonly HmoeIndependence[] = [
-	"none",
-	"fresh_context",
-	"distinct_profile",
-	"distinct_model",
-	"distinct_family",
-	"distinct_provider",
-];
-
-export const HMOE_PREFERENCES: readonly HmoePreference[] = ["prefer_subscription", "prefer_local", "neutral"];
-
-export function isHmoePreset(value: unknown): value is HmoePreset {
-	return typeof value === "string" && (HMOE_PRESETS as readonly string[]).includes(value);
-}
-
-export function isHmoeTeamStrategy(value: unknown): value is HmoeTeamStrategy {
-	return typeof value === "string" && (HMOE_TEAM_STRATEGIES as readonly string[]).includes(value);
-}
-
-export function isHmoeIndependence(value: unknown): value is HmoeIndependence {
-	return typeof value === "string" && (HMOE_INDEPENDENCE_LEVELS as readonly string[]).includes(value);
-}
-
-export function isHmoePreference(value: unknown): value is HmoePreference {
-	return typeof value === "string" && (HMOE_PREFERENCES as readonly string[]).includes(value);
-}
+const HMOE_WEIGHT_KEYS = Object.keys(hmoeWeightsSchema.properties) as (keyof HmoeWeights)[];
 
 export function normalizeHmoeWeights(value: unknown): HmoeWeights | undefined {
 	if (!isRecordObject(value)) return undefined;
 	const result: HmoeWeights = {};
-	const keys: (keyof HmoeWeights)[] = [
-		"ability",
-		"reliability",
-		"operational",
-		"capabilityFit",
-		"reasoningFit",
-		"contextFit",
-		"probeFit",
-		"outcomeFit",
-		"cost",
-		"latency",
-		"availability",
-		"localResourceFit",
-		"diversity",
-		"privacy",
-	];
-	for (const key of keys) {
+	for (const key of HMOE_WEIGHT_KEYS) {
 		const val = value[key];
 		if (typeof val === "number" && !Number.isNaN(val)) {
 			result[key] = Math.max(0, Math.min(1, val));
@@ -490,16 +426,18 @@ function mainCheckoutOfLinkedWorktree(root: string): string | undefined {
 }
 
 export function findDirectoryProfileRoot(cwd: string): string {
-	let current = resolvePath(cwd);
+	const start = resolvePath(cwd);
+	let current = start;
 	while (true) {
 		for (const marker of [".git", ".hg", ".svn"]) {
 			try {
-				const found = statSync(join(current, marker));
+				const found = statSync(join(current, marker), { throwIfNoEntry: false });
+				if (!found) continue;
 				return (found.isFile() && marker === ".git" ? mainCheckoutOfLinkedWorktree(current) : undefined) ?? current;
 			} catch {}
 		}
 		const parent = resolve(current, "..");
-		if (parent === current) return resolvePath(cwd);
+		if (parent === current) return start;
 		current = parent;
 	}
 }
@@ -913,12 +851,12 @@ export function normalizeModelRouterSettings(
 	}
 	// Resource profiles control tier pins and switches only. Selection and team policy belong to settings.
 	if (source === "settings") {
-		if (isModelRouterSelectionMode(value.selectionMode)) settings.selectionMode = value.selectionMode;
-		if (isModelRouterPoolPreference(value.poolPreference)) settings.poolPreference = value.poolPreference;
-		if (isHmoePreset(value.hmoePreset)) settings.hmoePreset = value.hmoePreset;
-		if (isHmoeTeamStrategy(value.hmoeTeamStrategy)) settings.hmoeTeamStrategy = value.hmoeTeamStrategy;
-		if (isHmoeIndependence(value.hmoeIndependence)) settings.hmoeIndependence = value.hmoeIndependence;
-		if (isHmoePreference(value.hmoePreference)) settings.hmoePreference = value.hmoePreference;
+		if (isOneOf(MODEL_ROUTER_SELECTION_MODES, value.selectionMode)) settings.selectionMode = value.selectionMode;
+		if (isOneOf(MODEL_ROUTER_POOL_PREFERENCES, value.poolPreference)) settings.poolPreference = value.poolPreference;
+		if (isOneOf(HMOE_PRESETS, value.hmoePreset)) settings.hmoePreset = value.hmoePreset;
+		if (isOneOf(HMOE_TEAM_STRATEGIES, value.hmoeTeamStrategy)) settings.hmoeTeamStrategy = value.hmoeTeamStrategy;
+		if (isOneOf(HMOE_INDEPENDENCE_LEVELS, value.hmoeIndependence)) settings.hmoeIndependence = value.hmoeIndependence;
+		if (isOneOf(HMOE_PREFERENCES, value.hmoePreference)) settings.hmoePreference = value.hmoePreference;
 		const weights = normalizeHmoeWeights(value.hmoeWeights);
 		if (weights) settings.hmoeWeights = weights;
 	}

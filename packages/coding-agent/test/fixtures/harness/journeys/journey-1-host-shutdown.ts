@@ -33,6 +33,7 @@ import {
 	SIGNAL_RESUME_COMMAND,
 	withDeadline,
 } from "../session-fixture.ts";
+import { disposeThroughClosingGrace } from "../shutdown-clock.ts";
 import { runWindowsPrewarmShutdownJourney } from "./journey-1-windows-prewarm-shutdown.ts";
 import { crashCutChecks, expectOwnerWords, LIMITS_PATH } from "./shared.ts";
 
@@ -288,7 +289,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 		await withDeadline(
 			trace,
 			"held compaction: the owner disposes while the summary is held",
-			cpHeldSession.disposeAndWait(),
+			disposeThroughClosingGrace(world, cpHeldSession),
 			60_000,
 		);
 		cpHeldAtDispose = world.io.peekFile(cpHeldFile) ?? "";
@@ -428,7 +429,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 		await withDeadline(
 			trace,
 			"message end: the owner disposes while the reply is held",
-			meHeldSession.disposeAndWait(),
+			disposeThroughClosingGrace(world, meHeldSession),
 			60_000,
 		);
 		meSnapshot = world.io.peekFile(meHeldFile);

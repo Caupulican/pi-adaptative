@@ -15,7 +15,7 @@ import type { SessionManager } from "../../../../src/kernel/session/session-mana
 import { isPlainRecord } from "../../../../src/kernel/utils/value-guards.ts";
 import { createBarrier, text } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
-import { icmContinuousSettings, icmWaitForChatIdle } from "./shared.ts";
+import { icmCompactionTasks, icmContinuousSettings, icmWaitForChatIdle } from "./shared.ts";
 
 /** Custom entries of one type in the session log; an idle collection pass adds none. */
 const countCustom = (sessionManager: SessionManager, customType: string): number =>
@@ -23,16 +23,12 @@ const countCustom = (sessionManager: SessionManager, customType: string): number
 
 /** Each auxiliary store has exactly the original owner message and its acknowledgement. */
 function registerCompactionTracks(world: HarnessWorld, prefix: string): string[] {
-	return [
-		"Compaction: compress message 0 into",
-		"Compaction: compress message 1 into",
-		"Compaction: merge lines 0+1 and 1+1,",
-	].map((task, index) => {
+	return [...icmCompactionTasks(prefix, 2)].map(({ task }, index) => {
 		const name = `${prefix}-${index}`;
 		world.provider.enqueueTrack(
 			name,
 			"worker-c",
-			(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
+			{ lastMessageIncludes: task },
 			{
 				...text(name, "Owner preferences and editor choice; original evidence is retained."),
 				optional: true,

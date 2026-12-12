@@ -14,8 +14,16 @@
  * `init` and a crash edge is labelled `crash(<actor>)`. Breaches and deadlocks both use this format.
  */
 
-import type { ModelBreach, ModelEdge, ModelGraph, ModelNode, ModelReport, ModelSpec } from "./machine-model.ts";
-import { crash, crashLabel, defineModel, encodeState } from "./machine-model.ts";
+import type {
+	ModelAction,
+	ModelBreach,
+	ModelEdge,
+	ModelGraph,
+	ModelNode,
+	ModelReport,
+	ModelSpec,
+} from "./machine-model.ts";
+import { crash, crashLabel, createStateEncoder, defineModel } from "./machine-model.ts";
 
 /** A node while `exploreGraph` builds it. The same shape as `ModelNode`, with the edge list still growing. */
 interface DraftNode<V> {
@@ -31,9 +39,18 @@ interface DraftNode<V> {
 	edges: ModelEdge[];
 }
 
-/** `apply` returns one state or a list of them. A state is a plain object, so an array is always a list. */
-function successorsOf<V>(result: V | readonly V[]): readonly V[] {
-	return Array.isArray(result) ? result : [result as V];
+/** A model's pure guards and transitions depend only on the state. Reachability also depends on the path's budgets. */
+interface State<V> {
+	readonly value: V;
+	readonly key: string;
+	readonly visits: number[][];
+	enabled?: Move<V>[];
+}
+
+interface Move<V> {
+	readonly action: Pick<ModelAction<V>, "name" | "apply">;
+	readonly kind: ModelEdge["kind"];
+	targets?: State<V>[];
 }
 
 /** Builds the reachable graph of a model. Returns with `exhausted: false` as soon as `bounds.maxStates` would be exceeded. */
@@ -41,64 +58,112 @@ export function exploreGraph<V>(spec: ModelSpec<V>): ModelGraph<V> {
 	defineModel(spec);
 	const { maxStates, maxCrashes, maxDrops } = spec.bounds;
 	const nodes: DraftNode<V>[] = [];
-	const indexOf = new Map<string, number>();
+	const encodeState = createStateEncoder();
+	const states = new Map<string, State<V>>();
+	const queue: State<V>[] = [];
+	const restarts = (spec.crashes ?? []).map(({ actor }) => ({
+		name: crashLabel(actor),
+		apply: (value: V) => crash(spec, actor, value),
+	}));
 
-	// The node for this state and budget, created when it is new. Undefined when creating it would pass `maxStates`.
-	const admit = (
-		state: V,
+	function intern(value: V): State<V> {
+		const key = encodeState(value);
+		const known = states.get(key);
+		if (known) return known;
+		const state: State<V> = { key, value, visits: [] };
+		states.set(key, state);
+		return state;
+	}
+
+	// Admit a separate BFS node for every reachable (state, crashes, drops), keeping its first path.
+	function admit(
+		state: State<V>,
 		crashes: number,
 		drops: number,
 		init: number,
-		via?: { readonly parent: number; readonly action: string },
-	): number | undefined => {
-		const key = encodeState(state);
-		const id = `${crashes},${drops}|${key}`;
-		const known = indexOf.get(id);
+		parent?: number,
+		action?: string,
+	): number | undefined {
+		state.visits[crashes] ??= [];
+		const visits = state.visits[crashes];
+		const known = visits[drops];
 		if (known !== undefined) return known;
 		if (nodes.length >= maxStates) return undefined;
 		const index = nodes.length;
+		const via = parent === undefined || action === undefined ? undefined : { parent, action };
 		const depth = via === undefined ? 0 : nodes[via.parent].depth + 1;
-		nodes.push({ index, state, key, init, depth, via, crashes, drops, expanded: false, edges: [] });
-		indexOf.set(id, index);
+		nodes.push({
+			index,
+			state: state.value,
+			key: state.key,
+			init,
+			depth,
+			via,
+			crashes,
+			drops,
+			expanded: false,
+			edges: [],
+		});
+		queue.push(state);
+		visits[drops] = index;
 		return index;
-	};
+	}
 
-	// Generates every successor of one node in the fixed order. Returns false when the bound stopped the search.
-	const expand = (index: number): boolean => {
-		const node = nodes[index];
-		const { state } = node;
+	// Generate on first use so a cutoff cannot run later guards or validate unvisited successors.
+	function* enabled(state: State<V>): Generator<Move<V>> {
+		const moves: Move<V>[] = [];
+		state.enabled = moves;
 		for (const action of spec.actions) {
-			if (!action.guard(state)) continue;
-			const lossy = action.lossy === true;
-			if (lossy && node.drops >= maxDrops) continue;
-			const drops = node.drops + (lossy ? 1 : 0);
-			for (const next of successorsOf(action.apply(state))) {
-				const to = admit(next, node.crashes, drops, node.init, { parent: index, action: action.name });
-				if (to === undefined) return false;
-				node.edges.push({ action: action.name, kind: lossy ? "loss" : "step", to });
+			if (!action.guard(state.value)) continue;
+			const move: Move<V> = { action, kind: action.lossy === true ? "loss" : "step" };
+			moves.push(move);
+			yield move;
+		}
+		for (const action of restarts) {
+			const move: Move<V> = { action, kind: "crash" };
+			moves.push(move);
+			yield move;
+		}
+	}
+
+	function targets(move: Move<V>, value: V): Iterable<State<V>> {
+		const next = move.action.apply(value);
+		if (Array.isArray(next)) return manyTargets(move, next);
+		move.targets = [intern(next as V)];
+		return move.targets;
+	}
+
+	function* manyTargets(move: Move<V>, successors: readonly V[]): Generator<State<V>> {
+		const values: State<V>[] = [];
+		move.targets = values;
+		for (const next of successors) {
+			const state = intern(next);
+			values.push(state);
+			yield state;
+		}
+	}
+
+	for (const [init, value] of spec.init.entries()) {
+		if (admit(intern(value), 0, 0, init) === undefined) return { nodes, exhausted: false };
+	}
+	for (const node of nodes) {
+		const state = queue[node.index];
+		let evaluated = state.enabled === undefined;
+		for (const move of state.enabled ?? enabled(state)) {
+			const crashes = node.crashes + (move.kind === "crash" ? 1 : 0);
+			const drops = node.drops + (move.kind === "loss" ? 1 : 0);
+			if (crashes > maxCrashes || drops > maxDrops) continue;
+			evaluated ||= move.targets === undefined;
+			for (const next of move.targets ?? targets(move, state.value)) {
+				const to = admit(next, crashes, drops, node.init, node.index, move.action.name);
+				if (to === undefined) return { nodes, exhausted: false };
+				node.edges.push({ action: move.action.name, kind: move.kind, to });
 			}
 		}
-		if (node.crashes < maxCrashes) {
-			for (const entry of spec.crashes ?? []) {
-				const label = crashLabel(entry.actor);
-				const next = crash(spec, entry.actor, state);
-				const to = admit(next, node.crashes + 1, node.drops, node.init, { parent: index, action: label });
-				if (to === undefined) return false;
-				node.edges.push({ action: label, kind: "crash", to });
-			}
-		}
-		if (encodeState(state) !== node.key) {
+		if (evaluated && encodeState(node.state) !== node.key) {
 			throw new Error(`model "${spec.name}": an action changed a state it was given; apply must return a new state`);
 		}
 		node.expanded = true;
-		return true;
-	};
-
-	for (const [init, state] of spec.init.entries()) {
-		if (admit(state, 0, 0, init) === undefined) return { nodes, exhausted: false };
-	}
-	for (let head = 0; head < nodes.length; head++) {
-		if (!expand(head)) return { nodes, exhausted: false };
 	}
 	return { nodes, exhausted: true };
 }

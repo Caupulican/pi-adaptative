@@ -12,6 +12,7 @@ import type {
 } from "../expert-routing/vocabulary.ts";
 import type { FastModePreference } from "../fast-mode.ts";
 import type { LanguageSetting } from "../language/language.ts";
+import type { DurableChangeLayer } from "../learning/learning-gate.ts";
 import type { WorkerModelPinsSettings } from "../orchestration/worker-model-pins.ts";
 import type { SystemOneProviderChoice } from "../system-one/access.ts";
 import type { ToolkitScript } from "../toolkit/script-registry.ts";
@@ -248,13 +249,14 @@ export interface FailoverSettings {
 	subscriptionHop?: boolean; // default: true; subscription quota can hop once to an authenticated provider default
 }
 
+export const MODEL_ROUTER_SELECTION_MODES = ["manual", "auto", "hybrid"] as const;
 /**
  * How the router picks the exact model for a tier. `manual`: the operator's per-tier pins only
  * (legacy behavior, the default for existing installs). `auto`: the router decides the tier and
  * then selects the exact model adaptively from the candidate pool. `hybrid`: a pinned tier wins,
  * an unpinned tier selects automatically.
  */
-export type ModelRouterSelectionMode = "manual" | "auto" | "hybrid";
+export type ModelRouterSelectionMode = (typeof MODEL_ROUTER_SELECTION_MODES)[number];
 
 /**
  * Preference applied inside the candidate pool AFTER hard admission. `subscription-first` (the default) is a rule:
@@ -263,7 +265,8 @@ export type ModelRouterSelectionMode = "manual" | "auto" | "hybrid";
  * alone. Preference is never authority: it cannot override auth, quota, tool incompatibility, a fitness gate, a manual
  * pin or the pool boundary, and an owner's explicit pin or instruction to use an API model is honoured.
  */
-export type ModelRouterPoolPreference = "subscription-first" | "balanced";
+export const MODEL_ROUTER_POOL_PREFERENCES = ["subscription-first", "balanced"] as const;
+export type ModelRouterPoolPreference = (typeof MODEL_ROUTER_POOL_PREFERENCES)[number];
 
 export interface ModelRouterSettings {
 	enabled?: boolean; // default: on when the session has System One, off otherwise (setModelRouterDefaultEnabled)
@@ -642,15 +645,7 @@ export interface WindowsShellSettings {
 
 export type ResolvedWindowsShellSettings = Required<WindowsShellSettings>;
 
-export type LearningPolicyLayer =
-	| "memory"
-	| "skill"
-	| "prompt"
-	| "extension"
-	| "tool"
-	| "script"
-	| "settings"
-	| "source";
+export type LearningPolicyLayer = DurableChangeLayer;
 
 export interface LearningPolicySettings {
 	enabled?: boolean; // default: true — main-session reflection routes durable writes through the audited policy

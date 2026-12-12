@@ -12,6 +12,7 @@ import {
 	MAX_GOAL_CONTINUE_MAX_TURNS,
 	MAX_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTES,
 } from "../goals/goal-continuation-defaults.ts";
+import { isDurableChangeLayer } from "../learning/learning-gate.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
 	DEFAULT_AUTONOMY_GOAL_AUTO_CONTINUE,
@@ -35,7 +36,6 @@ import {
 } from "./settings-rules.ts";
 import type {
 	AutonomySettings,
-	LearningPolicyLayer,
 	ResolvedEdgeSettings,
 	ResolvedLearningPolicySettings,
 	Settings,
@@ -95,11 +95,7 @@ export function resolveLearningPolicySettings(
 	const configured = settings.learningPolicy ?? {};
 
 	const allowedLayers = Array.isArray(configured.allowedAutoApplyLayers)
-		? configured.allowedAutoApplyLayers.filter(
-				(layer): layer is LearningPolicyLayer =>
-					typeof layer === "string" &&
-					["memory", "skill", "prompt", "extension", "tool", "script", "settings", "source"].includes(layer),
-			)
+		? configured.allowedAutoApplyLayers.filter(isDurableChangeLayer)
 		: [...DEFAULT_LEARNING_POLICY_ALLOWED_AUTO_APPLY_LAYERS];
 
 	return {

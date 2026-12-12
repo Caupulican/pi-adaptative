@@ -1,6 +1,6 @@
 import { blockingSleepMs, SYSTEM_TIMER_PORT, type TimerPort } from "../../kernel/timer-port.ts";
 
-/** The port is the kernel's (its retry backoff runs on it); every session owner below takes one. */
+/** Session owners share the provider timer contract. */
 export {
 	alarmAt,
 	type RepeatingAlarm,
@@ -21,8 +21,11 @@ export {
  *   deadline is persisted and checked on this clock too.
  * - `retention`: the idle delay of orchestration retention's release pass.
  * - `worker-notification`: the worker terminal handoff retry and its observation watchdog.
- * - `background-tool-task`: background tool task watchdogs, the wait bound and the wake-up delivery retry.
+ * - `background-tool-task`: the foreground handoff delay, task watchdogs, wait bound and wake-up delivery retry.
  * - `history`: the summary hierarchy's domain time and the timers that wake it.
+ * - `system-one-retry`: the backoff between System One provider requests.
+ * - `session-release`: the independent bound for releasing session inputs, mutations and context consumers.
+ * - `session-closing`: the shared monotonic grace for trailing session producers.
  * - `foreground`: the overdue watchdog of the waits for the foreground (submission, history claim, idle).
  * - `foreground-retry`: the foreground auto-retry backoff and its overdue watchdog.
  * - `provider-admission`: the provider admission gate's pauses (model quota, provider limit, capacity, emergency stop)
@@ -40,6 +43,8 @@ export {
  *   workers it launched runs out (`ordinary-work-wait.ts`). A worker retry's instant is read from `orchestration` and
  *   carried over as an offset.
  * - `compaction-retry`: the backoff between attempts of a compaction whose summarizer request failed transiently.
+ * - `worker-attempt`: elapsed supervision time and the worker's per-attempt wall-clock bound.
+ * - `worker-prefix`: a worker waiting for a sibling to warm a shared prompt prefix.
  * - `worker-provider-retry`: the backoff between a worker's transiently failed provider request and its retry.
  * - `worker-accounting`: retry of a received worker usage receipt whose persistence or publication failed.
  * - `worker-settlement`: the bounded join of a worker's physically executing inner calls after logical completion.
@@ -48,7 +53,7 @@ export {
  *   transaction, lane registration) whose rename failed transiently.
  * - `tool-recovery-log`: the bound of a flush of the tool recovery log, which a closing session waits on for the log
  *   worker's acknowledgement.
- * - `proactivity`: the idle delay before a proactive review may start. The review is armed only for an idle foreground and
+ * - `proactivity`: the idle delay and shared read window of a proactive review. Only idle foregrounds arm reviews and
  *   every gate is checked again when the alarm fires.
  * - `knowledge-collection`: the original-owner collector's idle delay and bounded pass deadline.
  * - `routines`: the clock routine edits, claims and results are stamped with, and the scheduler's slot, lease and retry
@@ -78,6 +83,9 @@ export type TimerOwner =
 	| "worker-notification"
 	| "background-tool-task"
 	| "history"
+	| "system-one-retry"
+	| "session-release"
+	| "session-closing"
 	| "foreground"
 	| "foreground-retry"
 	| "provider-admission"
@@ -86,6 +94,8 @@ export type TimerOwner =
 	| "worker-wait"
 	| "ordinary-work"
 	| "compaction-retry"
+	| "worker-attempt"
+	| "worker-prefix"
 	| "worker-provider-retry"
 	| "worker-accounting"
 	| "worker-settlement"
@@ -118,8 +128,19 @@ export interface TimerSource {
 	sleepSync(delayMs: number): void;
 }
 
-/** Every owner on the system clock and the global timers; the sync lock gaps block the calling thread. */
-export const SYSTEM_TIMER_SOURCE: TimerSource = { port: () => SYSTEM_TIMER_PORT, sleepSync: blockingSleepMs };
+/** Native clocks and global timers; closing grace uses monotonic time, and sync lock gaps block the calling thread. */
+const MONOTONIC_TIMER_PORT: TimerPort = {
+	...SYSTEM_TIMER_PORT,
+	now: monotonicNow,
+	// A native closing wait holds the process open until the work or its grace settles.
+	setTimeout: (callback, delayMs, options) =>
+		SYSTEM_TIMER_PORT.setTimeout(callback, delayMs, options ?? { keepAlive: true }),
+};
+export const SYSTEM_TIMER_SOURCE: TimerSource = {
+	port: (owner) =>
+		owner === "session-closing" || owner === "session-release" ? MONOTONIC_TIMER_PORT : SYSTEM_TIMER_PORT,
+	sleepSync: blockingSleepMs,
+};
 
 /**
  * The clock an owner's stop of a bot is dated on, and every stamp the stop decides by against it: the owner's words in a

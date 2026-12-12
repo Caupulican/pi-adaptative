@@ -27,7 +27,7 @@ import { fenceToolOutput } from "../security/untrusted-boundary.ts";
 import { assistantOutputTail, ProgressObservationWindow } from "../supervision/progress-observation-window.ts";
 import type { WorkerProgressObservation } from "../supervision/worker-supervision-coordinator.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
-import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
+import { SYSTEM_TIMER_SOURCE, type TimerSource } from "../util/timer-port.ts";
 import { WorkerActionJournal } from "./worker-action-journal.ts";
 import type { AppliedActionsReport, WorkerAction } from "./worker-actions.ts";
 import type {
@@ -204,16 +204,10 @@ export interface WorkerAttemptExecutorOptions {
 	>;
 	applyActions?(actions: readonly WorkerAction[], actionJournal?: WorkerActionJournal): AppliedActionsReport;
 	warn(message: string): void;
-	/** The `worker-provider-retry` port a transiently failed provider request backs off on; default: system timers. */
-	providerRetryTimers?: TimerPort;
+	/** Attempt deadlines, retry delays, accounting and physical settlement have independent clocks. */
+	timers?: TimerSource;
 	/** Observer invoked when a worker wall-clock stop is attributed to provider infra degradation. */
 	onInfraDegraded?: WorkerRunnerOptions["onInfraDegraded"];
-	/** Optional millisecond clock for deterministic infra-degradation attribution. */
-	infraClock?: () => number;
-	/** The worker-accounting port; receipt retries outlive cancellation. */
-	accountingTimers?: TimerPort;
-	/** The worker-settlement port; bounds the required physical completion join. */
-	settlementTimers?: TimerPort;
 	/**
 	 * Live worker supervision. Called once per executed tool call with what actually happened on this
 	 * attempt. Supervision is advisory: it never blocks the call it observes, and a failure inside it
@@ -294,7 +288,10 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		);
 	};
 	const physicalSettlements = new Set<Promise<void>>();
-	const settlementTimers = options.settlementTimers ?? SYSTEM_TIMER_PORT;
+	const timers = options.timers ?? SYSTEM_TIMER_SOURCE;
+	const accountingTimers = timers.port("worker-accounting");
+	const settlementTimers = timers.port("worker-settlement");
+	const attemptTimers = timers.port("worker-attempt");
 	let physicalAdmissionClosed = false;
 	let physicalWait: Promise<void> | undefined;
 	let physicalDrain: Promise<void> | undefined;
@@ -375,7 +372,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		},
 	});
 	const { changedFiles } = mutations;
-	const attemptStartedAt = Date.now();
+	const attemptStartedAt = attemptTimers.now();
 	/** Where this attempt's messages begin, set when it runs: a reused specialist's earlier tasks are not its own. */
 	let transcriptStartEntry = 0;
 	const commandReceipts: WorkerCommandReceipt[] = [];
@@ -482,7 +479,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 			attemptId: options.durableHandle.attemptId,
 			role: options.grant.role,
 			mission: options.request.instructions,
-			elapsedMs: Date.now() - attemptStartedAt,
+			elapsedMs: attemptTimers.now() - attemptStartedAt,
 			outputTail,
 			...facts,
 		};
@@ -815,7 +812,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 						warn: options.warn,
 						label: `Worker ${options.laneId}`,
 						afterRecord: () => gateway.publishUsage(),
-						timers: options.accountingTimers,
+						timers: accountingTimers,
 					}),
 				);
 				if (options.signal) observeUsageSignal(options.signal);
@@ -839,7 +836,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 					systemOneCapable: options.toolSurface.allowedTools.includes(SYSTEM_ONE_TOOL_NAME),
 					reportTool: reportHandshake,
 					...(options.onInfraDegraded ? { onInfraDegraded: options.onInfraDegraded } : {}),
-					...(options.infraClock ? { nowMs: options.infraClock } : {}),
+					timers: attemptTimers,
 					...(options.verificationSubjectTaskId
 						? { verificationSubjectTaskId: options.verificationSubjectTaskId }
 						: {}),
@@ -1074,7 +1071,8 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											};
 											const firstRequest = lastRequest === undefined;
 											lastRequest = { snapshot, openedAt: Date.now() };
-											if (firstRequest) warmup = await reserveWorkerPrefix(context, signal);
+											if (firstRequest)
+												warmup = await reserveWorkerPrefix(context, signal, timers.port("worker-prefix"));
 											lastSent = {
 												model: context.model as Model<Api>,
 												context: context.context,
@@ -1519,7 +1517,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 								laneId: options.laneId,
 								warn: options.warn,
 								...(signal ? { signal } : {}),
-								...(options.providerRetryTimers ? { timers: options.providerRetryTimers } : {}),
+								timers: timers.port("worker-provider-retry"),
 							});
 						} finally {
 							closeActiveProviderTurn();

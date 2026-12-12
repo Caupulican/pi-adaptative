@@ -1,6 +1,7 @@
 /**
  * Steering types and interfaces.
- * Normative reference: URN urn:pi:steering:certificate:1.0 and URN urn:pi:steering:worker-mission:1.0
+ * SteeringCertificate defines the stored record for urn:pi:steering:certificate:1.0.
+ * Worker missions use urn:pi:steering:worker-mission:1.0.
  */
 
 import type { SemanticEvaluationOccupancy } from "../decision/engine.ts";

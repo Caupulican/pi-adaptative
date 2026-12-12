@@ -273,10 +273,7 @@ export interface BackgroundToolTaskControllerDeps {
 	recordUsage?(taskId: string, usage: Usage): void;
 	/** Best-effort diagnostic observer. Its own failures cannot interrupt task ownership. */
 	onError?(message: string, error: unknown): void;
-	/**
-	 * The session's `background-tool-task` port: record timestamps, the wait bound, the terminal and shutdown
-	 * watchdogs and the wake-up delivery retry.
-	 */
+	/** Session clock for handoff, record timestamps, waits, terminal and shutdown watchdogs, and delivery retries. */
 	timers: TimerPort;
 	/** Event-wait watchdog; completion still arrives through the terminal handoff after this bound. */
 	waitTimeoutMs?: number;
@@ -673,6 +670,20 @@ function decodeRecord(value: unknown, sessionIds: ReadonlySet<string>): Backgrou
 	};
 }
 
+function runningHandoff(
+	context: BackgroundToolCallContext,
+	sessionId: string,
+	taskId: string,
+	remainingMs: number,
+): BackgroundToolCallHandoff {
+	return {
+		result: {
+			content: [{ type: "text", text: handoffStubText(context, taskId, remainingMs) }],
+			details: { sessionId, taskId, status: "running" as const },
+		},
+	};
+}
+
 /**
  * Session-owned registry for foreground tool calls transferred into background execution.
  * It emits edge records for durability and a replace-style live-task signal for UI consumers.
@@ -725,6 +736,10 @@ export class BackgroundToolTaskController {
 		this.restorePersistedTasks();
 	}
 
+	get timers(): TimerPort {
+		return this.deps.timers;
+	}
+
 	handoff(context: BackgroundToolCallContext): BackgroundToolCallHandoff | undefined {
 		if (
 			this.disposed ||
@@ -749,12 +764,7 @@ export class BackgroundToolTaskController {
 					0,
 					(Date.parse(existing.record.deadlineAt ?? "") || this.now().getTime()) - this.now().getTime(),
 				);
-				return {
-					result: {
-						content: [{ type: "text", text: handoffStubText(context, existing.record.taskId, remainingMs) }],
-						details: { sessionId, taskId: existing.record.taskId, status: "running" as const },
-					},
-				};
+				return runningHandoff(context, sessionId, existing.record.taskId, remainingMs);
 			}
 		}
 		const taskId = `tool-task-${this.nextTaskId++}`;
@@ -826,17 +836,7 @@ export class BackgroundToolTaskController {
 		// is the only reason a 30-minute job used to park every sibling bash/python behind it.
 		releaseExclusiveHold(context.toolCall.id, mutationScope, mutationAnnouncer);
 
-		return {
-			result: {
-				content: [
-					{
-						type: "text",
-						text: handoffStubText(context, taskId, remainingRuntimeMs),
-					},
-				],
-				details: { sessionId, taskId, status: "running" as const },
-			},
-		};
+		return runningHandoff(context, sessionId, taskId, remainingRuntimeMs);
 	}
 
 	list(): BackgroundToolTaskRecord[] {

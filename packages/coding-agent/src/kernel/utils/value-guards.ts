@@ -45,6 +45,12 @@ export function hasOnlyKeys(record: Record<string, unknown>, allowed: readonly s
 	return firstUnknownKey(record, allowed) === undefined;
 }
 
+/** Narrow untrusted text against the same vocabulary that defines its type. */
+export function isOneOf<const T extends string>(values: readonly T[], value: unknown): value is T {
+	const choices: readonly string[] = values;
+	return typeof value === "string" && choices.includes(value);
+}
+
 /** An array whose every entry is a string. */
 export function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((entry) => typeof entry === "string");

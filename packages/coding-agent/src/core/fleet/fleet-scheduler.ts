@@ -30,6 +30,7 @@ import { type AllowanceReading, allowanceRoomTerm, type FleetAllowancePort } fro
 import {
 	type MachineBaseline,
 	type MachineFacts,
+	type MachineReader,
 	machineBaseline,
 	machineRoomTerms,
 	processMachineBaseline,
@@ -111,7 +112,7 @@ export interface SessionFleetSchedulerDeps extends SessionStorageRoots {
 	readonly timers: TimerPort;
 	settings(): ResolvedFleetSettings;
 	readonly allowance?: FleetAllowancePort;
-	readMachine?(): MachineFacts;
+	readonly readMachine?: MachineReader;
 	/** The provider account a model's requests are charged to (the provider gate's keying); absent leaves windows out. */
 	accountKey?(provider: string): string;
 	/** The owner's concurrency limit for a provider (`providerAdmission.limits`), when set. */
@@ -194,7 +195,8 @@ export class SessionFleetScheduler implements FleetScheduler {
 	constructor(deps: SessionFleetSchedulerDeps) {
 		this.deps = deps;
 		this.store = openFleetQueueStore(deps.orchestrationHome, deps.sessionId);
-		this.baseline = deps.readMachine ? machineBaseline(deps.readMachine()) : processMachineBaseline();
+		const idle = deps.readMachine?.();
+		this.baseline = idle ? machineBaseline(idle) : processMachineBaseline();
 		this.unregisterMachine = registerMachine(this.observer, deps.sessionId);
 		this.claims = new FleetLocalClaims({
 			agentDir: deps.agentDir,
@@ -961,7 +963,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 		if (input.model && this.deps.allowance) terms.push(allowanceRoomTerm(this.readAllowance(input.model)));
 		if (input.model) terms.push(...this.claims.terms(input.model, objectiveId, input.estimatedTokens));
 		const pass = this.factsPass();
-		pass.machine ??= this.readMachine();
+		pass.machine ??= this.deps.readMachine?.() ?? readMachineFacts();
 		terms.push(...machineRoomTerms(pass.machine, this.baseline, running, settings.reserve.memoryPercent));
 		return terms;
 	}
@@ -983,10 +985,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			this.accountReadings.set(reading.accountKey, reading);
 		}
 		return reading;
-	}
-
-	private readMachine(): MachineFacts {
-		return (this.deps.readMachine ?? readMachineFacts)();
 	}
 
 	/** External facts and decisions shared by one synchronous selection pass; the next microtask reads afresh. */

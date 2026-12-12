@@ -10,7 +10,7 @@ import "./fixtures/harness/builtin-install.ts";
 import { describe, expect, it } from "vitest";
 import { canonicalPathScopeIdentity } from "../src/core/autonomy/path-scope.ts";
 import { workerMachinePathRoots } from "../src/core/delegation/worker-machine-scope.ts";
-import { JOURNEY_1_MODE_BUDGET_MS, runJourney1 } from "./fixtures/harness/journeys/journey-1.ts";
+import { runJourney1, STANDALONE_TIMEOUT_MS } from "./fixtures/harness/journeys/journey-1.ts";
 import { VirtualFileSystem } from "./fixtures/harness/virtual-io.ts";
 
 it.skipIf(process.platform !== "win32")(
@@ -36,9 +36,7 @@ it.skipIf(process.platform !== "win32")(
 describe("Adaptive harness composed journeys", () => {
 	it(
 		"standalone root conversation: greeting, task with tools and memory, compaction, queued input, continuation",
-		async () => {
-			await runJourney1([true], JOURNEY_1_MODE_BUDGET_MS);
-		},
-		JOURNEY_1_MODE_BUDGET_MS + 15_000,
+		() => runJourney1([true]),
+		STANDALONE_TIMEOUT_MS,
 	);
 });

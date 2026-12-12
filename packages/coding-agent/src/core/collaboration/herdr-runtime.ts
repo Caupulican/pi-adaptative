@@ -2,14 +2,13 @@ import { mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { getAgentDir } from "../../config.ts";
 import { killTree } from "../../kernel/reliability/process-tree.ts";
-import { spawnProcess, waitForChildProcess } from "../../utils/child-process.ts";
+import { runBoundedCommand, spawnProcess, waitForChildProcess } from "../../utils/child-process.ts";
 import { watchPath } from "../../utils/fs-watch.ts";
 import { getToolPath } from "../../utils/tools-manager.ts";
 import { collaborationDir } from "../agent-paths.ts";
 import { reportTerminalFailure } from "../terminal-warnings.ts";
 import { writeFileAtomic } from "../util/atomic-file.ts";
 import { CollaborationBackendError } from "./backend.ts";
-import { runCollaborationCommand } from "./command-runner.ts";
 import { HerdrBackend } from "./herdr-backend.ts";
 import { connectHerdrChannel, type HerdrEventChannel, isHerdrSocketPath } from "./herdr-channel.ts";
 import { HERDR_SESSION_PATTERN } from "./herdr-codec.ts";
@@ -69,7 +68,7 @@ export async function createHerdrBackend(options: HerdrRuntimeOptions): Promise<
 		);
 	await ensureHerdrManagedConfiguration(configPath, ensureRunning);
 	const env = { ...process.env, HERDR_CONFIG_PATH: configPath };
-	const status = await runCollaborationCommand(executable, ["--session", options.session, "status", "server"], {
+	const status = await runBoundedCommand(executable, ["--session", options.session, "status", "server"], {
 		env,
 		timeoutMs: 10000,
 	});

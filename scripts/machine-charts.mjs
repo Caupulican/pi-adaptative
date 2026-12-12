@@ -26,17 +26,6 @@ import { projectMachine } from "../packages/coding-agent/src/kernel/machine-mode
 
 const outputDir = join(root, "docs/machines");
 
-/** Every chart, with the file its table is declared in. */
-const CHARTS = [
-	{ machine: WORKER_OUTCOME_MACHINE, source: "packages/coding-agent/src/core/delegation/worker-outcome-machine.ts" },
-	{ machine: PLAN_NODE_MACHINE, source: "packages/coding-agent/src/core/plan/plan-node-machine.ts" },
-	{ machine: FLEET_STOP_MACHINE, source: "packages/coding-agent/src/core/fleet/fleet-admission-machine.ts" },
-	{
-		machine: projectMachine(remoteJobDeliveryModel, exploreGraph(remoteJobDeliveryModel)),
-		source: "packages/coding-agent/src/core/remote/remote-job-delivery-model.ts (placer projection)",
-	},
-];
-
 /**
  * The Mermaid state diagram of one machine: the initial marker, then one line per declared transition in table order. A
  * state with no transition in or out is drawn alone, so no declared state is left off the chart.
@@ -73,9 +62,22 @@ function listedCharts() {
 	return existsSync(outputDir) ? readdirSync(outputDir).filter((file) => file.endsWith(".md")) : [];
 }
 
-const expected = new Map(CHARTS.map(({ machine, source }) => [`${machine.name}.md`, renderDocument(machine, source)]));
+/** CI already has the exhaustive placer projection. The standalone command must compute it. */
+function chartFiles(projection = projectMachine(remoteJobDeliveryModel, exploreGraph(remoteJobDeliveryModel))) {
+	const charts = [
+		{ machine: WORKER_OUTCOME_MACHINE, source: "packages/coding-agent/src/core/delegation/worker-outcome-machine.ts" },
+		{ machine: PLAN_NODE_MACHINE, source: "packages/coding-agent/src/core/plan/plan-node-machine.ts" },
+		{ machine: FLEET_STOP_MACHINE, source: "packages/coding-agent/src/core/fleet/fleet-admission-machine.ts" },
+		{
+			machine: projection,
+			source: "packages/coding-agent/src/core/remote/remote-job-delivery-model.ts (placer projection)",
+		},
+	];
+	return new Map(charts.map(({ machine, source }) => [`${machine.name}.md`, renderDocument(machine, source)]));
+}
 
-if (process.argv.includes("--check")) {
+export function checkCharts(projection) {
+	const expected = chartFiles(projection);
 	const problems = [];
 	for (const [file, text] of expected) {
 		const path = join(outputDir, file);
@@ -91,11 +93,17 @@ if (process.argv.includes("--check")) {
 		process.exit(1);
 	}
 	console.log(`machine charts: ${expected.size} chart(s) match their declared tables`);
-} else {
-	mkdirSync(outputDir, { recursive: true });
-	for (const file of listedCharts()) {
-		if (!expected.has(file)) rmSync(join(outputDir, file));
+}
+
+if (import.meta.main) {
+	if (process.argv.includes("--check")) checkCharts();
+	else {
+		const expected = chartFiles();
+		mkdirSync(outputDir, { recursive: true });
+		for (const file of listedCharts()) {
+			if (!expected.has(file)) rmSync(join(outputDir, file));
+		}
+		for (const [file, text] of expected) writeFileSync(join(outputDir, file), text);
+		console.log(`machine charts: wrote ${expected.size} chart(s) to docs/machines`);
 	}
-	for (const [file, text] of expected) writeFileSync(join(outputDir, file), text);
-	console.log(`machine charts: wrote ${expected.size} chart(s) to docs/machines`);
 }

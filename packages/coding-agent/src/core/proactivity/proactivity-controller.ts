@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import type { ParentInputMode, PersistedParentInput } from "../../kernel/session/parent-input-ledger.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { SYSTEM_TIMER_PORT } from "../../kernel/timer-port.ts";
 import type { AgentSessionEvent, IsolatedCompletionOptions, IsolatedCompletionResult } from "../agent-session.ts";
 import { BoundedCompletionUsage } from "../cost/bounded-completion-usage.ts";
 import type { DailyUsageTotals, DailyUsageWindow, ProactivitySpend } from "../cost/daily-usage.ts";
@@ -501,6 +502,7 @@ export class ProactivityController {
 			deregisterInFlight = registerInFlightWork(this.deps.getAgentDir(), "lane", `proactivity:${reviewEntryId}`);
 			const capture: { raised: ProactiveNote[] } = { raised: [] };
 			const reviewInvestigation = new ProactivityInvestigation(this.deps, {
+				timers: this.deps.timers ?? SYSTEM_TIMER_PORT,
 				model,
 				metered,
 				maxOutputTokens: capability.laneMaxOutputTokens,

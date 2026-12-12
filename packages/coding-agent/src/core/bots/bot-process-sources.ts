@@ -44,6 +44,7 @@ import { type AwayMeteredRunHold, awaySpendGate } from "../routines/away-metered
 import { awaySpendMicros, type RoutineAwayChargesRead, routineAwaySpendRoom } from "../routines/routine-away-spend.ts";
 import { SettingsManager } from "../settings-manager.ts";
 import { isSystemOneEnabled, systemOneAccessFromSession } from "../system-one/access.ts";
+import { systemOneSourceOf } from "../system-one/session-source.ts";
 import type { TimerSource } from "../util/timer-port.ts";
 import { readWatchCommandBase, watchCommandEnvironment } from "../watches/watch-command-base.ts";
 import { botAwayChargeWarning, recordBotAwayCharge, withBotAwayChargesReach } from "./bot-away-charges.ts";
@@ -63,7 +64,7 @@ export interface BotAwayRunAside {
 	readonly runId?: string;
 }
 
-export interface BotProcessSourcesInput {
+export interface BotProcessSourcesInput extends Pick<BotSessionHostPorts, "machineFacts"> {
 	readonly agentDir: string;
 	readonly store: PersistentBotTeamStore;
 	readonly authStorage: AuthStorage;
@@ -124,6 +125,7 @@ export function botProcessSources(input: BotProcessSourcesInput): BotProcessSour
 		allowance: () => allowance,
 	};
 	let systemOneEnabled = false;
+	const systemOne = systemOneSourceOf({ timers }, () => systemOneEnabled);
 	/** The settings managers of the bots' sessions, read again at each refresh. */
 	const botSettings = new Set<SettingsManager>();
 	const senders = new Map<string, BotSender>();
@@ -231,8 +233,9 @@ export function botProcessSources(input: BotProcessSourcesInput): BotProcessSour
 		senderIn,
 		store: () => store,
 		modelRegistry: () => modelRegistry,
-		systemOne: () => ({ enabled: systemOneEnabled }),
+		systemOne: () => systemOne,
 		timers: () => timers,
+		machineFacts: input.machineFacts,
 		warn: (message) => input.report(message),
 		modelRefusal: (record, model) => botModelRefusal(facts, record, model) ?? awayRoomRefusal(record, model),
 		// A bot's metered worker run starts only with room for one more run on the day's away bound, as its metered turn does.

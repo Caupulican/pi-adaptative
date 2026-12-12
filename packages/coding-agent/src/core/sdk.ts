@@ -42,7 +42,7 @@ import { DEFAULT_ACTIVE_TOOL_NAMES } from "./default-tool-surface.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import { resolveFastModeServiceTier } from "./fast-mode.ts";
-import type { MachineFacts } from "./fleet/capacity/machine-room.ts";
+import type { MachineReader } from "./fleet/capacity/machine-room.ts";
 import type { WorkerTerminalDeliveryInterposer } from "./foreground-terminal-handoff-controller.ts";
 import { ObjectivePrimaryBindingError } from "./goals/goal-session-controller.ts";
 import { assertGoalIdentityUnambiguous, GOAL_STATE_CUSTOM_TYPE } from "./goals/session-goal-state.ts";
@@ -205,7 +205,7 @@ export interface CreateAgentSessionOptions extends SessionHostOptions, ResourceP
 	 */
 	timers?: TimerSource;
 	/** The machine facts the fleet's room reads (memory and heap); default: the real machine. */
-	machineFacts?: () => MachineFacts;
+	machineFacts?: MachineReader;
 	/**
 	 * What the running model's subscription allows now, read for the owner channel's dollar bounds and the cost guard; default:
 	 * the provider's own usage endpoint through the session's account usage monitor. An embedder with its own usage source
@@ -647,6 +647,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					systemOneController = await createSessionSystemOneController({
 						access,
 						fetch: systemOneSource.fetch,
+						retrySleep: systemOneSource.retrySleep,
 						registry: modelRegistry,
 						boundary: () => sessionRef.current?.credentialExposureBoundary,
 						usage: semanticUsage,

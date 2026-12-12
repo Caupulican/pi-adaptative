@@ -13,6 +13,7 @@ import type {
 } from "./human-input-request.ts";
 import { type SessionImageStore, sessionImageContent } from "./session-image-store.ts";
 import { getActiveSessionBranchEntries, type SessionBranchEntrySource } from "./session-snapshot.ts";
+import { SYSTEM_TIMER_PORT, type TimerPort } from "./util/timer-port.ts";
 import { isPlainRecord, isStringArray } from "./util/value-guards.ts";
 
 export const HUMAN_INPUT_CUSTOM_TYPE = "human_input_request";
@@ -112,6 +113,7 @@ export interface ResolveHumanInputOptions {
 	assertCurrent?: () => void;
 	now?: () => string;
 	timeoutMs?: number;
+	timers?: TimerPort;
 }
 
 function cloneQuestion(question: HumanInputQuestion): HumanInputQuestion {
@@ -541,7 +543,8 @@ export async function resolveHumanInput(options: ResolveHumanInputOptions): Prom
 					);
 		});
 		publishHumanInputActivity(options.sessionManager, { phase: "waiting", request: options.request });
-		let deadline: ReturnType<typeof setTimeout> | undefined;
+		const timers = options.timers ?? SYSTEM_TIMER_PORT;
+		let deadline: unknown;
 		let onPresentationAbort: (() => void) | undefined;
 		try {
 			const interrupted = new Promise<HumanInputPresentationResult>((resolve) => {
@@ -550,25 +553,22 @@ export async function resolveHumanInput(options: ResolveHumanInputOptions): Prom
 				controller.signal.addEventListener("abort", onPresentationAbort, { once: true });
 				if (controller.signal.aborted) onPresentationAbort();
 			});
-			const presented =
-				options.timeoutMs === undefined
-					? await Promise.race([presentation, interrupted])
-					: await Promise.race([
-							presentation,
-							interrupted,
-							new Promise<undefined>((resolve) => {
-								deadline = setTimeout(() => {
-									timedOut = true;
-									controller.abort();
-									resolve(undefined);
-								}, options.timeoutMs);
-							}),
-						]);
+			if (options.timeoutMs !== undefined) {
+				deadline = timers.setTimeout(
+					() => {
+						timedOut = true;
+						controller.abort();
+					},
+					options.timeoutMs,
+					{ keepAlive: true },
+				);
+			}
+			const presented = await Promise.race([presentation, interrupted]);
 			result = timedOut
 				? { answers: [], cancelled: true, reason: "owner_unavailable", imageContents: [] }
 				: normalizePresentationResult(options.request, presented);
 		} finally {
-			if (deadline) clearTimeout(deadline);
+			if (deadline !== undefined) timers.clearTimeout(deadline);
 			if (onPresentationAbort) controller.signal.removeEventListener("abort", onPresentationAbort);
 			options.signal?.removeEventListener("abort", onAbort);
 			publishHumanInputActivity(options.sessionManager, { phase: "settled", request: options.request });

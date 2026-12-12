@@ -17,6 +17,7 @@ import {
 	icmLatestResult,
 	icmWaitForChatIdle,
 	knowledgeJudgment,
+	registerCompactionTracks,
 } from "./shared.ts";
 
 const GROUNDED = {
@@ -52,31 +53,12 @@ export async function runJourney1KnowledgePhase(world: HarnessWorld): Promise<vo
 	// possible leaf and aligned parent gets at most one reply: short nodes need no call, but concurrent compactions may
 	// consume these exact targets in any order.
 	const records = (world.systemOne.enabled ? 24 : 28) + 2;
-	const compactionTracks: string[] = [];
-	for (let size = 1; size <= records; size *= 2) {
-		for (let first = 0; first + size <= records; first += size) {
-			const task =
-				size === 1
-					? `Compaction: compress message ${first} into`
-					: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-			const track = `knowledge-compaction-${first}+${size}`;
-			compactionTracks.push(track);
-			world.provider.enqueueTrack(
-				track,
-				"worker-c",
-				(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-				{
-					name: track,
-					optional: true,
-					reply: {
-						content: [
-							{ type: "text", text: "Knowledge requests and their results; zoom for the original evidence." },
-						],
-					},
-				},
-			);
-		}
-	}
+	const compactionTracks = registerCompactionTracks(
+		world,
+		"knowledge-compaction",
+		records,
+		"Knowledge requests and their results; zoom for the original evidence.",
+	);
 	let completedTurns = 0;
 	const id = knowledgeId({
 		kind: "behavior",

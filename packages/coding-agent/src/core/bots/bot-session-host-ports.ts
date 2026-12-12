@@ -8,6 +8,7 @@ import type { Api, Model, Usage } from "@caupulican/pi-ai";
 import type { SpawnedUsageReceiptDisposition } from "../cost/spawned-usage-receipt.ts";
 import type { BotSessionCompilation } from "../delegation/bot-session-compile.ts";
 import type { PersistentBotRecord, PersistentBotTeamStore } from "../delegation/persistent-bot-team-store.ts";
+import type { MachineReader } from "../fleet/capacity/machine-room.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { AwayMeteredRunHold } from "../routines/away-metered-runs.ts";
 import type { SettingsManager } from "../settings-manager.ts";
@@ -48,6 +49,8 @@ export interface BotSessionHostPorts {
 	/** The main session's System One as it is now: a bot's session follows it at each use, as the main session runs it. */
 	systemOne(): SystemOneHostSource;
 	timers(): TimerSource;
+	/** Nested fleets use the same capacity reader as their host. Without one the SDK reads the machine. */
+	readonly machineFacts?: MachineReader;
 	/** An owner-facing warning that no bot turn's sender owns (a session that did not close cleanly, a lost watch). */
 	warn(message: string): void;
 	/** Why the worker admission refuses the bot's model now, with when that ends when known; undefined when it may run. */

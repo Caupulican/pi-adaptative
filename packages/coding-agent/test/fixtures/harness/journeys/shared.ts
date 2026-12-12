@@ -30,8 +30,8 @@ import { localFileMutationIntentOperations } from "../../../../src/core/tools/fi
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import { RULE_IDS_DETAIL_KEY } from "../../../../src/kernel/session/message-retention.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
-import type { ScriptedRequest, ScriptStep } from "../scripted-provider.ts";
-import { HARNESS_PROVIDER } from "../scripted-provider.ts";
+import type { Barrier, ScriptedRequest, ScriptStep } from "../scripted-provider.ts";
+import { HARNESS_PROVIDER, text } from "../scripted-provider.ts";
 import {
 	HARNESS_PROJECT_CWD,
 	type HarnessRestartChecks,
@@ -72,12 +72,10 @@ for (const name of ["lock", "lockSync", "unlock", "unlockSync", "check", "checkS
 	});
 }
 
-/**
- * The default time both modes of one journey share, kept under the test runner's own timeout: a stall then fails with the
- * trace's last step instead of an anonymous timeout. A journey whose phases need longer passes its own budget and a runner
- * timeout above it.
- */
-const JOURNEY_BUDGET_MS = 285_000;
+// Let the journey report its last trace step before Vitest stops the file.
+const JOURNEY_BUDGET_MS = 180_000;
+export const JOURNEY_CLEANUP_MS = 15_000;
+export const JOURNEY_TIMEOUT_MS = JOURNEY_BUDGET_MS + JOURNEY_CLEANUP_MS;
 
 /**
  * One line per finished journey mode: the heap still in use once its world has closed and the event loop has turned (so the
@@ -101,14 +99,57 @@ async function reportHeapAfterClose(label: string): Promise<void> {
 	}
 }
 
+/** Age the held attempt past the three-second supervision threshold before its first tool call. */
+export function releaseWorkerForSupervision(world: HarnessWorld, gate: Barrier): void {
+	expect(world.timers.advance("worker-attempt", 3_100), "the held worker stays within its budget").toBe(0);
+	gate.release();
+}
+
+/** The provider retries run on their own clock, independent of the durable attempt ladder. */
+export function workerProviderRetries(world: HarnessWorld, phase: string) {
+	const owner = "worker-provider-retry";
+	const clock = world.timers.port(owner);
+	const admissions: number[] = [];
+	const expected = [clock.now()];
+	return {
+		check() {
+			admissions.push(clock.now());
+		},
+		async advance() {
+			// Production adds up to 20% jitter to each exponential delay.
+			for (const [index, base] of [2_000, 4_000].entries()) {
+				const label = `${phase} provider retry ${index + 1}`;
+				const delay = await withDeadline(world.trace, `${label} armed`, world.timers.whenArmed(owner), 120_000);
+				expect(delay, label).toBeGreaterThanOrEqual(base);
+				expect(delay, label).toBeLessThanOrEqual(base * 1.2);
+				expect(world.timers.armedDelays(owner), label).toEqual([delay]);
+				const deadline = clock.now() + delay;
+				expect(world.timers.advance(owner, delay - 1), `${label} cannot fire early`).toBe(0);
+				expect(admissions, `${label} has not reached the provider`).toEqual(expected);
+				expect(world.timers.advance(owner, 1), `${label} fires at its deadline`).toBe(1);
+				expected.push(deadline);
+			}
+		},
+		verify(count: 3 | 4) {
+			expect(admissions, `${phase} provider admissions`).toHaveLength(count);
+			expect(world.timers.armedDelays(owner), `${phase} leaves no provider retry armed`).toEqual([]);
+			expect(admissions.slice(0, 3), `${phase} admissions on the provider retry clock`).toEqual(expected);
+		},
+	};
+}
+
+// Independent worlds in one test draw from the same time budget, leaving the last 15 seconds for cleanup.
+export function journeyBudget(ms = JOURNEY_BUDGET_MS) {
+	return { ms, end: Date.now() + ms };
+}
+
 /** Each selected mode runs the complete journey with fresh storage and the same native owners. */
 export async function runJourney(
 	options: Omit<HarnessWorldOptions, "systemOneEnabled">,
 	body: (world: HarnessWorld) => Promise<void>,
-	budgetMs: number = JOURNEY_BUDGET_MS,
+	{ ms: budgetMs, end: budgetEnd } = journeyBudget(),
 	modes: readonly boolean[] = [true, false],
 ): Promise<void> {
-	const budgetEnd = Date.now() + budgetMs;
 	const budgetLabel =
 		modes.length === 1
 			? `the journey's time budget (${budgetMs}ms for System One ${modes[0] ? "on" : "off"})`
@@ -120,7 +161,9 @@ export async function runJourney(
 				async (world) => {
 					lockfileFs.current = world.io.nodeFsExports();
 					try {
-						await withDeadline(world.trace, budgetLabel, body(world), Math.max(1, budgetEnd - Date.now()));
+						const remaining = budgetEnd - Date.now();
+						if (remaining <= 0) throw new Error(`No time left in ${budgetLabel}`);
+						await withDeadline(world.trace, budgetLabel, body(world), remaining);
 					} catch (error) {
 						// Teardown can wait on the very work that failed; the cause must be visible before it does.
 						process.stderr.write(
@@ -1469,6 +1512,39 @@ export const FILES_CHANGED_CLAIMS = {
 	...NO_DELIVERY_CLAIMS,
 	states_files_changed: { kind: "noul", probability: 0.97 },
 } as const;
+
+/** Each possible leaf and aligned pair of sibling summaries has its own exact request and track. */
+export function* icmCompactionTasks(prefix: string, records: number) {
+	for (let size = 1; size <= records; size *= 2) {
+		for (let first = 0; first + size <= records; first += size) {
+			const task =
+				size === 1
+					? `Compaction: compress message ${first} into`
+					: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
+			yield { name: `${prefix}-${first}+${size}`, first, size, task };
+		}
+	}
+}
+
+/** Short nodes may need no request. The caller retires any unused replies at its own phase boundary. */
+export function registerCompactionTracks(
+	world: HarnessWorld,
+	prefix: string,
+	records: number,
+	reply: string,
+): string[] {
+	const tracks: string[] = [];
+	for (const { name, task } of icmCompactionTasks(prefix, records)) {
+		tracks.push(name);
+		world.provider.enqueueTrack(
+			name,
+			"worker-c",
+			{ lastMessageIncludes: task },
+			{ ...text(name, reply), optional: true },
+		);
+	}
+	return tracks;
+}
 
 /** Valid ICM settings for the Pi-adaptative-memory continuous chat with a reasoning summary model. */
 export function icmContinuousSettings(summaryTrack = "worker-c", extra?: Partial<Settings>): Partial<Settings> {

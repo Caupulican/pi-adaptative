@@ -6,7 +6,12 @@ import type {
 } from "@caupulican/pi-ai";
 import type { Component, TUI } from "@caupulican/pi-tui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
+import {
+	englishText,
+	interfaceText,
+	onInterfaceLanguageChange,
+	setInterfaceLanguage,
+} from "../src/core/language/interface-text.ts";
 import type { AccountUsageMonitor } from "../src/core/provider-admission/account-usage-monitor.ts";
 import { UsageActionSelectorComponent } from "../src/modes/interactive/components/usage-action-selector.ts";
 import { WorkbenchPane } from "../src/modes/interactive/components/workbench-pane.ts";
@@ -264,7 +269,20 @@ describe("Usage reset custody (M9, M10) and interface localization (L6)", () => 
 		expect(interfaceText().panes.boundaryTop).toBe("⇤ top");
 		expect(interfaceText().panes.boundaryEnd).toBe("end ⇥");
 
-		await setInterfaceLanguage("pt-BR");
+		const changed = vi.fn();
+		const unsubscribe = onInterfaceLanguageChange(changed);
+		try {
+			const pending = setInterfaceLanguage("pt-BR");
+			setInterfaceLanguage("en");
+			await pending;
+			expect(interfaceText()).toBe(englishText());
+			expect(changed).not.toHaveBeenCalled();
+			await setInterfaceLanguage("pt-BR");
+			expect(changed).toHaveBeenCalledOnce();
+			expect(englishText().panes.boundaryTop).toBe("⇤ top");
+		} finally {
+			unsubscribe();
+		}
 		expect(interfaceText().selectors.tree.emptyHints("Backspace", "ctrl+a", " [tudo]")).toContain(
 			"Backspace para limpar a busca",
 		);

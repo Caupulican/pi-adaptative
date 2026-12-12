@@ -33,3 +33,21 @@ it("lets the first caller warm each exact prefix without waiting for a planned s
 	await follower;
 	expect(ready).toHaveBeenCalledOnce();
 });
+
+it("detaches a cancelled follower and transfers custody only to a live waiter", async () => {
+	const first = await acquirePromptCacheWrite("held-abort");
+	const controller = new AbortController();
+	const cancelled = acquirePromptCacheWrite("held-abort", controller.signal);
+	const live = acquirePromptCacheWrite("held-abort");
+	controller.abort(new Error("cancelled follower"));
+	await expect(cancelled).rejects.toThrow("cancelled follower");
+	first.release(false);
+	const next = await live;
+	const ready = vi.fn();
+	const last = acquirePromptCacheWrite("held-abort").then(ready);
+	await Promise.resolve();
+	expect(ready).not.toHaveBeenCalled();
+	next.release();
+	await last;
+	expect(ready).toHaveBeenCalledOnce();
+});

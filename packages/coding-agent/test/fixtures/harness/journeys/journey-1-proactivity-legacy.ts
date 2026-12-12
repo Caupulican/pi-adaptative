@@ -8,13 +8,13 @@ import {
 } from "../../../../src/kernel/session/parent-input-ledger.ts";
 import type { SessionEntry } from "../../../../src/kernel/session/session-entries.ts";
 import { isPlainRecord } from "../../../../src/kernel/utils/value-guards.ts";
-import { text } from "../scripted-provider.ts";
 import type { HarnessWorld } from "../session-fixture.ts";
 import {
 	icmContinuousSettings,
 	icmContinuousStore,
 	icmReadContinuousRecords,
 	icmWaitForChatIdle,
+	registerCompactionTracks,
 	utf8Text,
 } from "./shared.ts";
 
@@ -105,28 +105,14 @@ export async function runJourney1LegacyProactiveImport(
 	]) {
 		const agentDir = `${world.agentDir}-proactive-legacy-${tag}`;
 		const expectedCount = tag === "modern-consumed" ? 2 : consumed ? 1 : 0;
-		const tracks: string[] = [];
 		const failures: unknown[] = [];
 		let active: AgentSession | undefined;
-		for (let size = 1; size <= 64; size *= 2) {
-			for (let first = 0; first + size <= 64; first += size) {
-				const task =
-					size === 1
-						? `Compaction: compress message ${first} into`
-						: `Compaction: merge lines ${first}+${size / 2} and ${first + size / 2}+${size / 2},`;
-				const name = `proactive-legacy-${tag}-${first}+${size}`;
-				tracks.push(name);
-				world.provider.enqueueTrack(
-					name,
-					"worker-c",
-					(request) => JSON.stringify(request.context.messages.at(-1)).includes(task),
-					{
-						...text(name, "The owner discussed unfinished work and a proactive reminder."),
-						optional: true,
-					},
-				);
-			}
-		}
+		const tracks = registerCompactionTracks(
+			world,
+			`proactive-legacy-${tag}`,
+			64,
+			"The owner discussed unfinished work and a proactive reminder.",
+		);
 		try {
 			const manager = world.createSessionManager(agentDir);
 			world.io.mkdirSync(manager.getSessionDir(), { recursive: true });
