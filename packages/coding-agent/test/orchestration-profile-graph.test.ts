@@ -17,10 +17,10 @@ import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
-import { j9Profile } from "./fixtures/harness/journeys/journey-9-shared.ts";
+import { readerProfile } from "./fixtures/orchestration-profile.ts";
 
 it("lists each duplicate only once in second-occurrence order", () => {
-	const profile = { ...j9Profile("duplicate", "worker-a"), toolNames: ["read", "find", "find", "read", "find"] };
+	const profile = { ...readerProfile("duplicate", "worker-a"), toolNames: ["read", "find", "find", "read", "find"] };
 	expect(() => new OrchestrationProfileRegistry([profile])).toThrow(/duplicate toolNames: find, read\./);
 });
 
@@ -28,7 +28,11 @@ it("rejects orchestrator targets before registration and prunes the same links o
 	const agentDir = mkdtempSync(join(tmpdir(), "pi-graph-"));
 	try {
 		const store = new OrchestrationProfileStore({ agentDir, cwd: agentDir, projectTrusted: false });
-		const root = { ...j9Profile("root", "worker-a"), role: "orchestrator" as const, dispatchProfileIds: ["other"] };
+		const root = {
+			...readerProfile("root", "worker-a"),
+			role: "orchestrator" as const,
+			dispatchProfileIds: ["other"],
+		};
 		const other = { ...root, profileId: "other", dispatchProfileIds: [] };
 		const registry = new OrchestrationProfileRegistry([other]);
 		expect(() => registry.register(root)).toThrow(/another orchestrator/);
@@ -45,14 +49,14 @@ it("rejects orchestrator targets before registration and prunes the same links o
 });
 
 it("resolves forward references and prunes a missing verifier's dependents transitively", () => {
-	const verifier = { ...j9Profile("check", "worker-a"), role: "verifier" as const };
+	const verifier = { ...readerProfile("check", "worker-a"), role: "verifier" as const };
 	const worker = {
-		...j9Profile("read", "worker-a"),
+		...readerProfile("read", "worker-a"),
 		requireIndependentVerification: true,
 		verificationProfileId: "check",
 	};
 	const root = {
-		...j9Profile("root", "worker-a"),
+		...readerProfile("root", "worker-a"),
 		role: "orchestrator" as const,
 		dispatchProfileIds: ["read", "check"],
 	};
@@ -70,7 +74,7 @@ it("resolves forward references and prunes a missing verifier's dependents trans
 
 it("uses the worker path bound for both profile inputs, including a deliberately empty read scope", () => {
 	const path = `/${"x".repeat(MAX_WORKER_AUTHORITY_PATH_LENGTH - 1)}`;
-	const profile = { ...j9Profile("long", "worker-a"), readPaths: [], writePaths: [path] };
+	const profile = { ...readerProfile("long", "worker-a"), readPaths: [], writePaths: [path] };
 	expect(parseOrchestrationProfile(profile).readPaths).toEqual([]);
 	expect(new OrchestrationProfileRegistry([profile]).get("long")?.writePaths).toEqual([path]);
 	for (const readPaths of [["relative"], [`${path}x`], Array(MAX_WORKER_AUTHORITY_PATHS + 1).fill(path)]) {
@@ -83,12 +87,12 @@ it("inspects and derives private task profiles within the active author's limits
 	const agentDir = mkdtempSync(join(tmpdir(), "pi-task-profile-"));
 	try {
 		const profiles = new OrchestrationProfileStore({ agentDir, cwd: agentDir, projectTrusted: false });
-		profiles.save({ ...j9Profile("check", "worker-a"), role: "verifier" }, "global");
-		profiles.save(j9Profile("other", "worker-a"), "global");
+		profiles.save({ ...readerProfile("check", "worker-a"), role: "verifier" }, "global");
+		profiles.save(readerProfile("other", "worker-a"), "global");
 		const workspacePath = join(agentDir, "owned");
 		const path = join(workspacePath, "job");
 		const active = {
-			...j9Profile("root", "worker-a", 1234),
+			...readerProfile("root", "worker-a", 1234),
 			role: "orchestrator" as const,
 			dispatchProfileIds: ["check"],
 			requireIndependentVerification: true,
@@ -176,7 +180,7 @@ it("rejects competing launch profiles before mutating settings or reloading exte
 					diagnostics: [],
 				},
 				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir)),
-				orchestrationProfile: j9Profile("reader", "worker-a"),
+				orchestrationProfile: readerProfile("reader", "worker-a"),
 				resourceProfiles: ["other"],
 			}),
 		).rejects.toThrow(/conflicting SDK options: resourceProfiles/);

@@ -1,5 +1,6 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
+import { readerProfile } from "../../orchestration-profile.ts";
 import { createBarrier } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {
@@ -10,7 +11,6 @@ import {
 	handoffBlocks,
 	J9_ROOT_JUDGMENTS,
 	J9_SETTINGS,
-	j9Profile,
 	recordedOutcome,
 	saveJ9Profile,
 	taskForInstructions,
@@ -43,7 +43,7 @@ async function runWordsBlockerLeg(world: HarnessWorld): Promise<void> {
 	const trace = world.trace;
 	const reported = createBarrier();
 	let handoffs: readonly HandoffBlock[] = [];
-	saveJ9Profile(world, j9Profile("j9-words", "worker-a"));
+	saveJ9Profile(world, readerProfile("j9-words", "worker-a"));
 	// The worker's words name no declarable blocker, so the host classifies the attempt from the report's blocked status.
 	const workers = world.provider;
 	workers.enqueue(
@@ -138,7 +138,7 @@ async function runWordsBlockerLeg(world: HarnessWorld): Promise<void> {
 async function runUncoveredRequirementLeg(world: HarnessWorld): Promise<void> {
 	const trace = world.trace;
 	const reported = createBarrier();
-	saveJ9Profile(world, j9Profile("j9-uncovered", "worker-b"));
+	saveJ9Profile(world, readerProfile("j9-uncovered", "worker-b"));
 	world.provider.enqueue(
 		"root",
 		{

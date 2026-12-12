@@ -1,4 +1,6 @@
 import { expect, it } from "vitest";
+import { TestVerificationOutput } from "../src/core/tools/test-verification-output.ts";
+import { VitestVerificationParser } from "../src/core/tools/vitest-verification-parser.ts";
 import { createCompactionSummaryMessage, createCustomMessage } from "../src/kernel/messages.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
@@ -233,3 +235,23 @@ it.each([...verificationSchedules()])(
 		expect(final.getActiveIds()).toEqual(expected);
 	},
 );
+
+it("requires the registered files and a clean Vitest shutdown even with a green summary and exit zero", () => {
+	const passed = ["Test Files  1 passed (1)", "Tests  4 passed | 1 skipped (5)"];
+	for (const files of [1, 2]) {
+		const parser = new VitestVerificationParser();
+		for (const line of passed) parser.observe(line);
+		expect(parser.finish(1, 0, files)).toBe(files === 1 ? "passed" : "unconfirmed");
+	}
+	for (const failure of [
+		"[vitest-pool]: Timeout terminating forks worker for test files example.test.ts.",
+		"\x1b[31m[vitest-pool]: Failed to terminate forks worker for test files example.test.ts.\x1b[0m",
+		"close timed out after 10000ms",
+	]) {
+		const stream = new TestVerificationOutput(["vitest"]);
+		stream.append(Buffer.from([...passed, failure.slice(0, 14)].join("\r\n")));
+		stream.append(Buffer.from(failure.slice(14)));
+		expect(stream.finish(0)).toBe("failed");
+		expect(stream.executionOutcome).toBe("executed");
+	}
+});

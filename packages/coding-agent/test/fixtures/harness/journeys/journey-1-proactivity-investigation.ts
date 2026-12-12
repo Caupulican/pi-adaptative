@@ -87,17 +87,16 @@ export async function runJourney1ProactivityInvestigation(world: HarnessWorld): 
 	});
 	const sourceStep = (label: string): ScriptStep =>
 		calls(`${label}-read`, [{ id: `${label}-read`, name: "read", arguments: { path: SOURCE_PATH } }]);
-	const readCount = (start: number, path: string) =>
-		world.io.operations
-			.slice(start)
-			.filter((operation) => ["read", "readFile"].includes(operation.kind) && operation.path === path).length;
 	const notes = (created: Awaited<ReturnType<typeof createReview>>) =>
 		created.sessionManager
 			.getEntries()
 			.filter((entry) => entry.type === "custom_message" && entry.customType === "proactive-note");
 
 	const normal = await createReview("normal");
-	const normalIo = world.io.operations.length;
+	using reads = world.io.recordOperations((op) => op.kind === "read" || op.kind === "readFile");
+	const readCount = (start: number, path: string) =>
+		reads.entries.slice(start).filter((operation) => operation.path === path).length;
+	const normalIo = reads.count;
 	let receivedText = "";
 	world.provider.enqueue(
 		"root",
@@ -198,7 +197,7 @@ export async function runJourney1ProactivityInvestigation(world: HarnessWorld): 
 	world.io.seed(privatePath, JSON.stringify({ private: privateText }));
 	const overflowPath = projectPath("proactivity-evidence", "overflow.txt");
 	world.io.seed(overflowPath, "The fourth read must never start.\n");
-	const limitedIo = world.io.operations.length;
+	const limitedIo = reads.count;
 	world.provider.enqueue(
 		"root",
 		calls("attempt-ceiling", [
@@ -239,7 +238,7 @@ export async function runJourney1ProactivityInvestigation(world: HarnessWorld): 
 	const oversizedPath = projectPath("proactivity-evidence", "oversized.txt");
 	const unreadTail = "oversized-body-tail-must-not-be-read";
 	world.io.seed(oversizedPath, `${"x".repeat(1024 * 1024)}\n${unreadTail}`);
-	const physicalIo = world.io.operations.length;
+	const physicalIo = reads.count;
 	world.provider.enqueue(
 		"root",
 		calls("source-budget-reads", [
@@ -273,7 +272,7 @@ export async function runJourney1ProactivityInvestigation(world: HarnessWorld): 
 		).delivered,
 	).toEqual([expect.objectContaining({ evidenceIds: ["e1"] })]);
 	expect(world.provider.requests.length - physicalRequests).toBe(2);
-	const oversizedReads = world.io.operations
+	const oversizedReads = reads.entries
 		.slice(physicalIo)
 		.filter((operation) => operation.kind === "read" && operation.path === oversizedPath);
 	expect(
@@ -292,7 +291,7 @@ export async function runJourney1ProactivityInvestigation(world: HarnessWorld): 
 	const expired = await createReview("deadline");
 	const afterDeadlinePath = projectPath("proactivity-evidence", "after-deadline.txt");
 	world.io.seed(afterDeadlinePath, "This source may only be read by a fresh review.\n");
-	const expiredIo = world.io.operations.length;
+	const expiredIo = reads.count;
 	expect(LOCAL_READ_DEADLINE_MS).toBe(15_000);
 	const clock = world.timers.port("proactivity");
 	let deadlineStarted = 0;
@@ -329,7 +328,7 @@ export async function runJourney1ProactivityInvestigation(world: HarnessWorld): 
 		await expired.close();
 	}
 	const fresh = await createReview("after-deadline");
-	const freshIo = world.io.operations.length;
+	const freshIo = reads.count;
 	world.provider.enqueue(
 		"root",
 		calls("after-deadline-read", [
@@ -481,7 +480,7 @@ export async function runJourney1ProactivityInvestigation(world: HarnessWorld): 
 	const read = surface.tools.find((tool) => tool.name === "read");
 	if (!read) throw new Error("The production lane did not materialize read");
 	const afterCalls: string[] = [];
-	const kernelIo = world.io.operations.length;
+	const kernelIo = reads.count;
 	world.provider.enqueue(
 		"root",
 		calls("mandatory-kernel-admission", [

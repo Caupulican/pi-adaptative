@@ -1,21 +1,12 @@
 // Kernel layer law: files under packages/coding-agent/src/kernel/ import only the kernel itself,
 // @caupulican/pi-ai, @caupulican/pi-tui, Node built-ins and third-party packages. They never import the
 // rest of coding-agent. This is the direction guarantee the former agent package boundary provided.
-import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { repoRoot } from "./lib/cli-flags.mjs";
+import { readText, walkCheckedFiles } from "./lib/ratchet-files.mjs";
 
 const kernelRoot = join(repoRoot, "packages/coding-agent/src/kernel");
 const specifierPattern = /(?:from\s+|import\s*\(\s*|^\s*import\s+)["']([^"']+)["']/gm;
-
-function listSources(dir, out = []) {
-	for (const entry of readdirSync(dir)) {
-		const path = join(dir, entry);
-		if (statSync(path).isDirectory()) listSources(path, out);
-		else if (/\.tsx?$/.test(entry)) out.push(path);
-	}
-	return out;
-}
 
 function violation(file, specifier) {
 	if (specifier.startsWith(".")) {
@@ -29,8 +20,9 @@ function violation(file, specifier) {
 }
 
 const failures = [];
-for (const file of listSources(kernelRoot)) {
-	const source = readFileSync(file, "utf8");
+const sources = [...walkCheckedFiles(kernelRoot, (file) => /\.tsx?$/.test(file))];
+for (const file of sources) {
+	const source = readText(file);
 	for (const match of source.matchAll(specifierPattern)) {
 		const reason = violation(file, match[1]);
 		if (reason) failures.push(`${relative(repoRoot, file)}: "${match[1]}" ${reason}`);

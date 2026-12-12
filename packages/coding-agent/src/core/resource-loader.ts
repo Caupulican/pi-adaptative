@@ -180,17 +180,18 @@ function isPathWithin(candidatePath: string, rootPath: string): boolean {
 
 function collectProjectInstructionRoots(cwd: string): string[] {
 	const roots = new Set<string>();
-	let current = resolvePath(cwd);
-	roots.add(current);
-	while (true) {
-		if (PROJECT_ROOT_MARKERS.some((marker) => existsSync(join(current, marker)))) {
-			roots.add(current);
+	for (const start of [cwd, canonicalizePath(cwd)]) {
+		if (roots.has(start)) continue;
+		roots.add(start);
+		let current = dirname(start);
+		while (!roots.has(current)) {
+			if (PROJECT_ROOT_MARKERS.some((marker) => existsSync(join(current, marker)))) roots.add(current);
+			const parent = dirname(current);
+			if (parent === current) break;
+			current = parent;
 		}
-		const parent = dirname(current);
-		if (parent === current) break;
-		current = parent;
 	}
-	return Array.from(roots);
+	return [...roots];
 }
 
 function refusedProjectInstructionMessage(path: string): string {
@@ -479,12 +480,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.agentDir = resolvePath(options.agentDir);
 		this.settingsManager = options.settingsManager;
 		this.eventBus = options.eventBus ?? createEventBus();
-		this.projectInstructionRoots = Array.from(
-			new Set([
-				...collectProjectInstructionRoots(this.cwd),
-				...collectProjectInstructionRoots(canonicalizePath(this.cwd)),
-			]),
-		);
+		this.projectInstructionRoots = collectProjectInstructionRoots(this.cwd);
 		this.alwaysTrustedInstructionRoots = Array.from(
 			new Set(
 				[this.agentDir, getBundledExtensionsDir(), getBundledSkillsDir(), getBundledPromptsDir()].map((path) =>

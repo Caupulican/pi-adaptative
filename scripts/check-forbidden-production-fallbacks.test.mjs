@@ -5,10 +5,11 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { walkCheckedFiles, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const SCRIPT = join(REPO_ROOT, "scripts", "check-forbidden-production-fallbacks.mjs");
@@ -30,6 +31,24 @@ const SAMPLES = {
 test("the scan is clean on the current tree", () => {
 	const output = execFileSync(process.execPath, [SCRIPT], { cwd: REPO_ROOT, encoding: "utf8" });
 	assert.match(output, /clean/);
+});
+
+test("checked scans follow directory links and skip excluded names before stat", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-scan-links-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	const source = join(root, "src");
+	const target = join(root, "shared");
+	mkdirSync(source);
+	mkdirSync(target);
+	writeFileSync(join(target, "probe.ts"), "");
+	writeFileSync(join(source, "types.d.ts"), "");
+	symlinkSync(target, join(source, "dist"), "junction");
+	const scan = (skip) => [...walkCheckedFiles(source, (file) => file.endsWith(".ts"), skip)];
+	assert.deepEqual(walkTypeScriptFiles(source), []);
+	assert.deepEqual(scan().sort(), [join(source, "dist", "probe.ts"), join(source, "types.d.ts")]);
+	rmSync(target, { recursive: true });
+	assert.deepEqual(scan(new Set(["dist"])), [join(source, "types.d.ts")]);
+	assert.throws(() => scan(), { code: "ENOENT" });
 });
 
 test("every forbidden pattern rejects the shape it exists to reject", () => {

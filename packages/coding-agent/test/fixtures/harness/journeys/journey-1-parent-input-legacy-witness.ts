@@ -312,12 +312,9 @@ export function observeLegacyImportStore(
 						? path.slice(expectedRoot.length)
 						: "<outside-store>";
 			const recentIo: Array<{ kind: string; path: string; destination?: string }> = [];
-			for (
-				let index = world.io.operations.length - 1, inspected = 0;
-				index >= 0 && inspected < 512 && recentIo.length < 12;
-				index--, inspected++
-			) {
-				const operation = world.io.operations[index]!;
+			const operations = world.io.recentOperations.entries;
+			for (let index = operations.length - 1; index >= 0 && recentIo.length < 12; index--) {
+				const operation = operations[index]!;
 				const path = normalize(operation.path);
 				const destination = operation.destination === undefined ? undefined : normalize(operation.destination);
 				if (path !== expectedRoot && !path.startsWith(normalizedPrefix)) continue;
@@ -404,7 +401,7 @@ export function observeLegacyImportStore(
 					reachedLegacy,
 				},
 				providerAdmission: { timerCount: admissionTimers.length, timers: admissionTimers.slice(0, 8), admission },
-				io: { operationCount: world.io.operations.length, recentStoreOperations: recentIo.reverse() },
+				io: { operationCount: world.io.recentOperations.count, recentStoreOperations: recentIo.reverse() },
 				observerErrors,
 			};
 		},

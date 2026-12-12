@@ -1,11 +1,6 @@
 import { existsSync } from "node:fs";
 import { harnessLog } from "../../kernel/harness-log.ts";
-import {
-	constructSqliteDatabase,
-	type SqliteDatabase,
-	type SqliteStatement,
-	withSqliteTransaction,
-} from "../context/sqlite-database.ts";
+import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../context/sqlite-database.ts";
 import { hasOnlyKeys, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
 import { ContinuousChatCorruptError } from "./continuous-chat-index.ts";
 import type { LegacyQueueEntry, LegacyQueueHeader } from "./continuous-chat-queue-import.ts";
@@ -166,11 +161,12 @@ function decodeWork(row: Record<string, unknown> | undefined): WorkRow | undefin
 export class ContinuousChatScheduler {
 	private readonly db: SqliteDatabase;
 	private readonly path: string;
-	private readonly statements = new Map<string, SqliteStatement>();
+	private readonly sql: SqliteDatabase["statement"];
 	private claimCount = 0;
 
 	private constructor(db: SqliteDatabase, path: string) {
 		this.db = db;
+		this.sql = db.statement.bind(db);
 		this.path = path;
 	}
 
@@ -249,7 +245,6 @@ export class ContinuousChatScheduler {
 	}
 
 	close(): void {
-		this.statements.clear();
 		this.db[Symbol.dispose]();
 	}
 	private storedLengthRule(): number {
@@ -306,14 +301,6 @@ export class ContinuousChatScheduler {
 			const { leafStreak: _leafStreak, ...meta } = value;
 			this.sql("UPDATE meta SET body=? WHERE id=1").run(JSON.stringify(meta));
 		}
-	}
-	private sql(sql: string): SqliteStatement {
-		let statement = this.statements.get(sql);
-		if (!statement) {
-			statement = this.db.prepare(sql);
-			this.statements.set(sql, statement);
-		}
-		return statement;
 	}
 	private transaction<T>(run: () => T): T {
 		return withSqliteTransaction(this.db, run, "ICM scheduler");

@@ -13,7 +13,7 @@ export class VitestVerificationParser implements VerificationOutputParser {
 	private executed = false;
 	private expectedSummaries = 0;
 	private collectionFailed = false;
-	private filesPassed = false;
+	private filesPassed = 0;
 
 	/** Setup repair requires one complete empty invocation, never a partially executed compound. */
 	get executionOutcome(): NonNullable<VerificationRecord["outcome"]> {
@@ -29,11 +29,11 @@ export class VitestVerificationParser implements VerificationOutputParser {
 		return "unconfirmed";
 	}
 
-	finish(expectedSummaries: number, exitCode: number | null): TestVerificationOutcome {
+	finish(expectedSummaries: number, exitCode: number | null, expectedFiles?: number): TestVerificationOutcome {
 		this.expectedSummaries = expectedSummaries;
 		this.finished = true;
 		if (this.failed) return "failed";
-		if (this.incomplete) return "unconfirmed";
+		if (this.incomplete || (expectedFiles !== undefined && this.filesPassed !== expectedFiles)) return "unconfirmed";
 		if (this.empty) return "no_tests";
 		if (this.summaries !== expectedSummaries || expectedSummaries < 1)
 			return this.noFilesNotice ? "no_tests" : "unconfirmed";
@@ -42,7 +42,13 @@ export class VitestVerificationParser implements VerificationOutputParser {
 
 	observe(raw: string): void {
 		const line = stripAnsi(raw).trim();
-		if (/^Errors\s+[1-9]\d* errors?$/u.test(line)) this.failed = true;
+		// Vitest 5 can report a passing summary and exit zero even when its forks never acknowledged shutdown.
+		if (
+			/^(?:Errors\s+[1-9]\d* errors?$|\[vitest-pool\]: (?:Failed to terminate|Timeout terminating) |close timed out after \d+ms$)/u.test(
+				line,
+			)
+		)
+			this.failed = true;
 		if (/^No test files found(?:,|$)/u.test(line)) this.noFilesNotice = true;
 		if (/^Tests\s+no tests$/u.test(line)) this.noFilesNotice = true;
 		const summary = /^(Tests|Test Files)\s+((?:\d+ (?:passed|failed|skipped|todo)(?:\s*\|\s*)?)+)\s+\((\d+)\)$/u.exec(
@@ -73,7 +79,7 @@ export class VitestVerificationParser implements VerificationOutputParser {
 			this.summaries = Math.min(this.summaries + 1, 1_001);
 		} else {
 			if (seen.has("failed")) this.collectionFailed = true;
-			if (seen.has("passed")) this.filesPassed = true;
+			if (seen.has("passed")) this.filesPassed += executed;
 		}
 	}
 }

@@ -1,5 +1,4 @@
 /** Composed proof of simultaneous owner-note and detached-wake custody for one physical request. */
-import { sep } from "node:path";
 import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import {
@@ -13,8 +12,9 @@ import {
 } from "../../../../src/kernel/session/parent-input-ledger.ts";
 import type { SessionManager } from "../../../../src/kernel/session/session-manager.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
+import type { IoOperationLog } from "../virtual-io.ts";
 import { verifyParentInputLegacyOverlap } from "./journey-1-parent-input-legacy-overlap.ts";
-import { icmContinuousStore, icmReadContinuousRecords, icmReadScheduler } from "./shared.ts";
+import { type icmContinuousStore, icmReadContinuousRecords, icmReadScheduler } from "./shared.ts";
 
 /** The existing routine journey supplies actual scheduler result, notice, owner steering and provider answer. */
 export async function verifyParentInputOverlap(
@@ -22,6 +22,8 @@ export async function verifyParentInputOverlap(
 	manager: SessionManager,
 	agentDir: string,
 	session: AgentSession,
+	store: ReturnType<typeof icmContinuousStore>,
+	storeIo: IoOperationLog,
 ): Promise<void> {
 	const entries = manager.getEntries();
 	const notice = entries.find(
@@ -72,7 +74,6 @@ export async function verifyParentInputOverlap(
 	expect(wake.entry.parentId).toBe(settlement.id);
 	expect(owner.entry).toMatchObject({ type: "custom", customType: PARENT_INPUT_CONSUMED_CUSTOM_TYPE });
 	expect(settlement).toMatchObject({ type: "custom", customType: PARENT_INPUT_SETTLED_CUSTOM_TYPE });
-	const store = icmContinuousStore(agentDir);
 	const prefixes = [notice.id, result.id].map((id) => `parent:${manager.getSessionId()}:${id}:0:`);
 	const keys = prefixes.map((prefix) => `${prefix}0`);
 	const viewPosition = (path: string): unknown => {
@@ -87,7 +88,7 @@ export async function verifyParentInputOverlap(
 	};
 	const views = () => ({ turn: viewPosition(store.turnViewFile), causal: viewPosition(store.causalViewFile) });
 	const entryViews = views();
-	const operationStart = world.io.operations.length;
+	const operationStart = world.io.recentOperations.count;
 	let predicateChecks = 0;
 	try {
 		await withDeadline(
@@ -129,13 +130,11 @@ export async function verifyParentInputOverlap(
 				predicateChecks,
 				operations: {
 					start: operationStart,
-					end: world.io.operations.length,
-					lastStoreOperations: world.io.operations
-						.filter(
-							(operation) => operation.path === store.root || operation.path.startsWith(`${store.root}${sep}`),
-						)
-						.slice(-12)
-						.map((operation) => ({ kind: operation.kind, path: operation.path.slice(store.root.length) })),
+					end: world.io.recentOperations.count,
+					lastStoreOperations: storeIo.entries.map((operation) => ({
+						kind: operation.kind,
+						path: operation.path.slice(store.root.length),
+					})),
 				},
 				views: { entry: entryViews, failure: views() },
 				receiptPositions: { owner: entries.indexOf(owner.entry), wake: entries.indexOf(wake.entry) },

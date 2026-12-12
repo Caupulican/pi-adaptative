@@ -193,11 +193,9 @@ export function workerModelAllocator(source: {
 	getPool(): RouterCandidatePool;
 }): (model: Model<Api>) => boolean {
 	return (model) => {
-		if (!source.isRouterEnabled()) return true;
+		if (!source.isRouterEnabled() || modelsAreEqual(source.getSessionModel(), model)) return true;
 		const pool = source.getPool();
-		if (pool.models.length === 0) return true;
-		const sessionModel = source.getSessionModel();
-		return (sessionModel !== undefined && modelsAreEqual(sessionModel, model)) || isModelInRouterPool(pool, model);
+		return pool.models.length === 0 || isModelInRouterPool(pool, model);
 	};
 }
 

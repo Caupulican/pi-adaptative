@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 import { BaseSequencer, type TestSpecification } from "vitest/node";
+import { vitestWorkerArgs } from "../../scripts/vitest-worker-parent-exit.ts";
 import { piAiSourceAliases } from "./vitest-ai-source-aliases.ts";
 
 const codingAgentSrcIndex = fileURLToPath(new URL("./src/index.ts", import.meta.url));
@@ -60,8 +61,7 @@ export default defineConfig({
 		globals: true,
 		environment: "node",
 		testTimeout: 30000,
-		setupFiles: ["../../scripts/vitest-worker-parent-exit.ts"],
-		execArgv: ["--conditions=pi-source"],
+		execArgv: vitestWorkerArgs,
 		experimental: {
 			// Node 24 executes this repository's erasable TypeScript directly. Keep Vitest's loader
 			// for vi.mock/import.meta.vitest, but skip the whole-graph Vite transform pass.

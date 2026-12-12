@@ -49,6 +49,11 @@ export interface IoOperation {
 	readonly flags?: string;
 }
 
+export interface IoOperationLog {
+	readonly count: number;
+	readonly entries: readonly IoOperation[];
+}
+
 export type IoFaultKind =
 	| "write"
 	| "append"
@@ -258,7 +263,8 @@ function decodeOpenFlags(flags: unknown): OpenMode {
 
 /** All fixture and production-store bytes live here. Unimplemented operations fail, never fall through. */
 export class VirtualFileSystem {
-	readonly operations: IoOperation[] = [];
+	readonly recentOperations: IoOperationLog;
+	private readonly recordings = new Set<(operation: IoOperation) => void>();
 	readonly cwd: string;
 	private readonly nodes = new Map<string, VirtualNode>();
 	private readonly children = new Map<string, Set<string>>();
@@ -313,7 +319,30 @@ export class VirtualFileSystem {
 	constructor(cwd = "/harness/project") {
 		this.cwd = resolve(cwd);
 		this.mkdirSync(this.cwd, { recursive: true });
-		this.operations.length = 0;
+		this.recentOperations = this.recordOperations(() => true, 512);
+	}
+
+	/** Count matching successes until scope exit. Retain all, the last N, or zero for a count alone. */
+	recordOperations(matches: (operation: IoOperation) => boolean, retain = Infinity): IoOperationLog & Disposable {
+		const entries: IoOperation[] = [];
+		let count = 0;
+		const record = (operation: IoOperation) => {
+			if (!matches(operation)) return;
+			if (retain > 0) entries[count % retain] = operation;
+			count++;
+		};
+		this.recordings.add(record);
+		return {
+			get count() {
+				return count;
+			},
+			get entries() {
+				if (count <= retain || retain === 0) return entries.slice();
+				const oldest = count % retain;
+				return entries.slice(oldest).concat(entries.slice(0, oldest));
+			},
+			[Symbol.dispose]: () => this.recordings.delete(record),
+		};
 	}
 
 	failNext(fault: IoFault): void {
@@ -577,7 +606,7 @@ export class VirtualFileSystem {
 
 	/** Appends to the ledger and wakes operation waiters. */
 	private log(operation: IoOperation): void {
-		this.operations.push(operation);
+		for (const record of this.recordings) record(operation);
 		if (this.operationWaiters.size > 0) this.notifyOperation(operation);
 	}
 
@@ -1292,6 +1321,7 @@ export class VirtualFileSystem {
 				`Virtual IO leaked: files=${this.descriptors.size}; watchers=${this.watchers.size}; streams=${this.streams.size}; directories=${this.directories.size}${open.length ? `; open=${open.join(", ")}` : ""}`,
 			);
 		}
+		if (this.recordings.size !== 1) throw new Error("Virtual IO operation recording outlived its scope");
 	}
 
 	/** Derive only already-open physical observers; inspection never creates or closes one. */

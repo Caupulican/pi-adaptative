@@ -1,9 +1,9 @@
 import { defineConfig } from "vitest/config";
+import { vitestWorkerArgs } from "../../scripts/vitest-worker-parent-exit.ts";
 
 export default defineConfig({
 	test: {
-		setupFiles: ["../../scripts/vitest-worker-parent-exit.ts"],
-		execArgv: ["--conditions=pi-source"],
+		execArgv: vitestWorkerArgs,
 		experimental: { viteModuleRunner: false },
 	},
 });

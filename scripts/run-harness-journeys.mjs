@@ -1,8 +1,11 @@
 /** Run each registered journey with its workspace's Vitest config and a host-sized worker pool. */
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempDisposableSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { VitestVerificationParser } from "../packages/coding-agent/src/core/tools/vitest-verification-parser.ts";
 import { checkWorkers } from "./lib/check-workers.mjs";
 import { repoRoot as root } from "./lib/cli-flags.mjs";
 
@@ -24,23 +27,33 @@ if (override !== undefined && !/^0*[1-9]\d*$/.test(override)) throw new Error("P
 // Allow 2 GiB per journey fork and leave 1 GiB for the runner and the rest of the host.
 const slots = Math.floor((process.availableMemory() / 1024 ** 3 - 1) / 2);
 const maxWorkers = override ? Number(override) : Math.max(1, Math.min(checkWorkers, slots));
-// Share only compiled code within this run. Each file still gets a fresh process and module state.
-using cache = process.env.NODE_V8_COVERAGE ? null : mkdtempDisposableSync(join(tmpdir(), "pi-journeys-"));
+// Vitest flushes every newly compiled module before acknowledging fork shutdown.
+// Share bytecode on Linux only. Avoid the cold cache flush on Windows after repeated worker timeouts.
+using cache = process.platform === "linux" && !process.env.NODE_V8_COVERAGE
+	? mkdtempDisposableSync(join(tmpdir(), "pi-journeys-"))
+	: null;
 const env = cache ? { ...process.env, NODE_COMPILE_CACHE: cache.path } : process.env;
 for (const [pkg, files] of groups) {
 	const workers = Math.min(files.length, maxWorkers);
 	console.log("check:harness-journeys: " + pkg + ", " + files.length + " files, " + workers + " workers");
-	const result = spawnSync(process.execPath, [vitest, "run", "--pool=forks", "--maxWorkers=" + workers, ...files], {
-		cwd: join(root, "packages", pkg), stdio: "inherit", env,
+	const child = spawn(process.execPath, [vitest, "run", "--pool=forks", "--maxWorkers=" + workers, ...files], {
+		cwd: join(root, "packages", pkg), stdio: ["inherit", "pipe", "pipe"], env,
 	});
-	if (result.error) throw result.error;
-	if (result.signal) {
+	const evidence = new VitestVerificationParser();
+	for (const [input, output] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+		input.pipe(output, { end: false });
+		createInterface({ input, crlfDelay: Infinity }).on("line", (line) => evidence.observe(line));
+	}
+	const [status, signal] = await once(child, "close");
+	if (signal) {
 		process.exitCode = 1;
-		process.kill(process.pid, result.signal);
+		process.kill(process.pid, signal);
 		break;
 	}
-	if (result.status !== 0) {
-		process.exitCode = result.status ?? 1;
+	const result = evidence.finish(1, status, files.length);
+	if (result !== "passed") {
+		console.error("check:harness-journeys: " + pkg + " " + result + " (expected " + files.length + " passing files)");
+		process.exitCode = status || 1;
 		break;
 	}
 }

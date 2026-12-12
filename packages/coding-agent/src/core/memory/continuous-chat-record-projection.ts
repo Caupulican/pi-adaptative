@@ -17,6 +17,14 @@ interface ProjectionMeta {
 	derivedRevision: number;
 	indexedThrough: number;
 }
+
+function frontierRevision({ meta, frontier }: { meta: ProjectionMeta; frontier: unknown }): number {
+	const value = frontier ?? 0;
+	if (!isNonNegativeSafeInteger(value) || value > meta.revision)
+		throw new Error("Invalid projection frontier revision.");
+	return value;
+}
+
 interface ProjectionGroupRow {
 	sessionId: string;
 	entryId: string;
@@ -80,26 +88,38 @@ export class ContinuousChatRecordProjection {
 		this.db[Symbol.dispose]();
 	}
 	meta(): ProjectionMeta {
+		return this.authority().meta;
+	}
+	private authority(end?: number) {
 		const file = statSync(this.path);
 		if (file.dev !== this.fileIdentity.dev || file.ino !== this.fileIdentity.ino)
 			throw new Error("Continuous-chat projection authority was replaced.");
-		const row = this.db
-			.prepare("SELECT identity,revision,derived_revision,indexed_through FROM meta WHERE id=1")
-			.get();
-		if (!row || ![row.revision, row.derived_revision, row.indexed_through].every(isNonNegativeSafeInteger))
-			throw new Error("Invalid continuous-chat projection metadata.");
+		// A range and its authority must come from one SQLite snapshot, even during a concurrent rebuild.
+		const fields = "SELECT identity,revision,derived_revision,indexed_through";
+		const row =
+			end === undefined
+				? this.db.statement(`${fields} FROM meta WHERE id=1`).get()
+				: this.db
+						.statement(
+							`${fields}, (SELECT revision FROM frontier WHERE cutoff<? ORDER BY cutoff DESC LIMIT 1) AS frontier FROM meta WHERE id=1`,
+						)
+						.get(end);
+		const {
+			identity,
+			revision,
+			derived_revision: derivedRevision,
+			indexed_through: indexedThrough,
+			frontier,
+		} = row ?? {};
 		if (
-			typeof row.identity !== "string" ||
-			!/^[a-f0-9-]{36}$/.test(row.identity) ||
-			(row.derived_revision as number) > (row.revision as number)
+			!isNonNegativeSafeInteger(revision) ||
+			!isNonNegativeSafeInteger(derivedRevision) ||
+			!isNonNegativeSafeInteger(indexedThrough)
 		)
+			throw new Error("Invalid continuous-chat projection metadata.");
+		if (typeof identity !== "string" || !/^[a-f0-9-]{36}$/.test(identity) || derivedRevision > revision)
 			throw new Error("Invalid continuous-chat projection identity.");
-		return {
-			identity: row.identity,
-			revision: row.revision as number,
-			derivedRevision: row.derived_revision as number,
-			indexedThrough: row.indexed_through as number,
-		};
+		return { meta: { identity, revision, derivedRevision, indexedThrough }, frontier };
 	}
 	private advance(cutoff: number): void {
 		const revision = this.meta().revision + 1;
@@ -241,12 +261,15 @@ export class ContinuousChatRecordProjection {
 		);
 	}
 	requiredRevision(end: number): number {
-		const current = this.meta().revision;
-		const value =
-			this.db.prepare("SELECT revision FROM frontier WHERE cutoff<? ORDER BY cutoff DESC LIMIT 1").get(end)
-				?.revision ?? 0;
-		if (!isNonNegativeSafeInteger(value) || value > current) throw new Error("Invalid projection frontier revision.");
-		return value;
+		return frontierRevision(this.authority(end));
+	}
+	rangeKey(end: number): string {
+		const range = this.authority(end);
+		return `${range.meta.identity}:${frontierRevision(range)}`;
+	}
+	isCurrent(end: number, revision: number): boolean {
+		const range = this.authority(end);
+		return revision <= range.meta.revision && revision >= frontierRevision(range);
 	}
 	pendingCutoff(): number | undefined {
 		const meta = this.meta();

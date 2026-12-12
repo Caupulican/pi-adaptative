@@ -1,5 +1,6 @@
 import "../builtin-install.ts";
 import { expect } from "vitest";
+import { readerProfile } from "../../orchestration-profile.ts";
 import { createBarrier, type ScriptedRequest } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {
@@ -10,7 +11,6 @@ import {
 	handoffBlocks,
 	J9_ROOT_JUDGMENTS,
 	J9_SETTINGS,
-	j9Profile,
 	queueWords,
 	recordedOutcome,
 	saveJ9Profile,
@@ -32,8 +32,8 @@ export async function runJourney9FixAndOwnerPhase(world: HarnessWorld): Promise<
 	const trace = world.trace;
 	const reported = createBarrier();
 	let blocks: readonly HandoffBlock[] = [];
-	saveJ9Profile(world, j9Profile("j9-scope", "worker-a"));
-	saveJ9Profile(world, j9Profile("j9-owner", "worker-b"));
+	saveJ9Profile(world, readerProfile("j9-scope", "worker-a"));
+	saveJ9Profile(world, readerProfile("j9-owner", "worker-b"));
 	world.provider.enqueue(
 		"root",
 		{

@@ -1499,6 +1499,12 @@ Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-4-tele
 **Tool guidance uses a required field to distinguish alternatives.** A branch can narrow the declared choices. It cannot expand them.
 Enforced by: packages/coding-agent/test/request-only-context.test.ts
 
+**A passing test summary cannot hide a failed shutdown.** Pi and CI reject Vitest worker timeouts even on exit zero. CI also checks the number of passing files against the registered list.
+Enforced by: packages/coding-agent/test/verification-obligations.test.ts
+
+**Opening a prepared CLI session keeps the extensions that received its flags.** New SDK profile inputs still reload resources before the session opens.
+Enforced by: packages/coding-agent/test/agent-session-runtime.test.ts
+
 **Only the current theme subscriber can detach itself.** Closing an older terminal leaves the current subscription intact.
 Enforced by: packages/coding-agent/test/theme-lifecycle.test.ts
 

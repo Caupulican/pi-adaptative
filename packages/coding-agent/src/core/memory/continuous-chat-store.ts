@@ -783,8 +783,7 @@ export class ContinuousChatStore {
 		projection: ContinuousChatRecordProjection | undefined,
 		end: number,
 	): ContinuousChatReadVersion {
-		const key = () =>
-			projection ? `${projection.meta().identity}:${projection.requiredRevision(end)}` : "unprojected";
+		const key = () => projection?.rangeKey(end) ?? "unprojected";
 		const captured = key();
 		return {
 			key: captured,
@@ -800,10 +799,7 @@ export class ContinuousChatStore {
 	}
 
 	private isProjectionCurrent(coordinate: ContinuousChatNodeCoordinate, revision: number): boolean {
-		if (!this.projection) return revision === 0;
-		const current = this.projection.meta().revision;
-		const end = continuousChatNodeEnd(coordinate);
-		return revision <= current && revision >= this.projection.requiredRevision(end);
+		return this.projection?.isCurrent(continuousChatNodeEnd(coordinate), revision) ?? revision === 0;
 	}
 
 	/** Paged maintenance source groups; raw bodies never leave this explicit reconciliation API. */

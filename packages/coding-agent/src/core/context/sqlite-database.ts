@@ -22,6 +22,8 @@ export interface SqliteStatement {
 export interface SqliteDatabase {
 	exec(sql: string): void;
 	prepare(sql: string): SqliteStatement;
+	/** Reuse only a fixed query on this connection. Every get/all/run still reads current data. */
+	statement(sql: string): SqliteStatement;
 	readonly isTransaction: boolean;
 	[Symbol.dispose](): void;
 }
@@ -80,6 +82,7 @@ function wrapStatement(statement: EngineStatement): SqliteStatement {
 
 function wrapDatabase(database: EngineDatabase, isTransaction: () => boolean, dispose: () => void): SqliteDatabase {
 	let closed = false;
+	let statements: Map<string, SqliteStatement> | undefined;
 	return {
 		exec(sql: string) {
 			database.exec(sql);
@@ -87,12 +90,22 @@ function wrapDatabase(database: EngineDatabase, isTransaction: () => boolean, di
 		prepare(sql: string) {
 			return wrapStatement(database.prepare(sql));
 		},
+		statement(sql) {
+			statements ??= new Map();
+			let statement = statements.get(sql);
+			if (!statement) {
+				statement = this.prepare(sql);
+				statements.set(sql, statement);
+			}
+			return statement;
+		},
 		get isTransaction() {
 			return isTransaction();
 		},
 		[Symbol.dispose]() {
 			if (closed) return;
 			dispose();
+			statements = undefined;
 			closed = true;
 		},
 	};

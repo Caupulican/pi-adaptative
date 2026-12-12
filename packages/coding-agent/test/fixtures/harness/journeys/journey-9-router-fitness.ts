@@ -36,14 +36,14 @@ export async function runJourney9RouterFitnessPhase(world: HarnessWorld): Promis
 	writer.save(a, fitnessReport(0));
 	writer.save(b, fitnessReport(1));
 
-	const expectSingleEvidenceRead = (before: number) => {
-		const reads = world.io.operations
-			.slice(before)
-			.filter((operation) => operation.kind === "read" && operation.path === evidenceFile);
-		expect(reads, "all route preview candidates and its summary use the same host snapshot").toHaveLength(1);
-	};
+	using evidenceReads = world.io.recordOperations((op) => op.kind === "read" && op.path === evidenceFile, 0);
+	const expectSingleEvidenceRead = (before: number) =>
+		expect(
+			evidenceReads.count - before,
+			"all route preview candidates and its summary use the same host snapshot",
+		).toBe(1);
 	const authChecks: string[] = [];
-	const beforeDiagnostics = world.io.operations.length;
+	const beforeDiagnostics = evidenceReads.count;
 	const diagnostics = collectModelRouterConfigDiagnostics(
 		{ enabled: true, selectionMode: "manual", fitnessGate: true, cheapModel: a, mediumModel: b },
 		{
@@ -67,7 +67,7 @@ export async function runJourney9RouterFitnessPhase(world: HarnessWorld): Promis
 
 	const prompt = "What is the retry limit?";
 	const preview = () => {
-		const before = world.io.operations.length;
+		const before = evidenceReads.count;
 		const result = session.previewRoute(prompt);
 		expectSingleEvidenceRead(before);
 		return result;
@@ -90,7 +90,7 @@ export async function runJourney9RouterFitnessPhase(world: HarnessWorld): Promis
 			lightweight_0: lightweight,
 			lightweight_1: lightweight,
 		});
-		const before = world.io.operations.length;
+		const before = evidenceReads.count;
 		const live = await session.previewRouteLive(prompt);
 		expectSingleEvidenceRead(before);
 		expect(live).toMatchObject({ chosenModel: b, selection: "system_one", fitness: "fit" });

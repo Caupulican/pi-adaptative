@@ -148,6 +148,7 @@ type OAuthStorageRevision = {
  */
 export class AuthStorage {
 	private readonly changeListeners = new IndependentObserverSet<(provider?: string) => void>();
+	private authRevision = 0;
 	private data: AuthStorageData = {};
 	private dataRevision = 0;
 	private reloadRevision = 0;
@@ -186,7 +187,12 @@ export class AuthStorage {
 		return this.changeListeners.subscribe(listener);
 	}
 
+	get changeRevision(): number {
+		return this.authRevision;
+	}
+
 	private notifyChange(provider?: string): void {
+		this.authRevision++;
 		this.changeListeners.notify(
 			(listener) => listener(provider),
 			(error) => this.recordError(error),
@@ -379,10 +385,12 @@ export class AuthStorage {
 		return provider in this.data;
 	}
 
-	/**
-	 * Check if any form of auth is configured for a provider.
-	 * Unlike getApiKey(), this doesn't refresh OAuth tokens.
-	 */
+	/** Expiry and caller-supplied resolvers can change the answer even within one synchronous listing. */
+	canReuseAuthCheck(provider: string, revision: number): boolean {
+		return revision === this.authRevision && !this.fallbackResolver && this.data[provider]?.type !== "oauth";
+	}
+
+	/** Check for any configured auth without refreshing OAuth tokens. */
 	hasAuth(provider: string): boolean {
 		if (this.runtimeOverrides.has(provider)) return true;
 		const cred = this.get(provider);

@@ -120,7 +120,7 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 			.filter((entry) => entry.type === "custom_message" && entry.customType === "proactive-note");
 
 	const normal = await createReview("normal", true);
-	const normalIo = world.io.operations.length;
+	using normalIo = world.io.recordOperations((op) => op.path === normal.memoryPath);
 	const normalMessages = world.guard.threads.messageLog.length;
 	let receivedText = "";
 	world.provider.enqueue(
@@ -163,10 +163,7 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 	expect(normal.outcomes).toEqual(["raised"]);
 	expect(normal.prefetches, "native-only acquisition and revalidation never call opaque extension recall").toEqual([]);
 	expect(
-		world.io.operations
-			.slice(normalIo)
-			.filter((operation) => operation.path === normal.memoryPath)
-			.reduce((sum, operation) => sum + (operation.bytesRead ?? 0), 0),
+		normalIo.entries.reduce((sum, operation) => sum + (operation.bytesRead ?? 0), 0),
 		"adoption reads the managed source again rather than trusting its first projection",
 	).toBeGreaterThanOrEqual(2 * Buffer.byteLength(MEMORY_TEXT));
 	expect(

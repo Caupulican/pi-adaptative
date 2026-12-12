@@ -1,5 +1,18 @@
+import { mkdtempDisposableSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import type { SessionManager } from "../src/kernel/session/session-manager.ts";
+import {
+	activatePreparedCliSession,
+	createAgentSessionFromServices,
+	createAgentSessionServices,
+} from "../src/core/agent-session-services.ts";
+import { AuthStorage } from "../src/core/auth-storage.ts";
+import { applyResourceProfileOptions } from "../src/core/resource-profile-blocks.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
+import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
+import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { readerProfile } from "./fixtures/orchestration-profile.ts";
 import { runtimeFixture } from "./fixtures/session-runtime.ts";
 
 it("reconstructs the previous owner after an in-memory fork fails to bind", async () => {
@@ -61,3 +74,70 @@ it("retries only the resource whose cleanup failed after rollback restarted it",
 	expect(next.stop).toHaveBeenCalledTimes(2);
 	expect(closed).toEqual([0, 1, 2]);
 });
+
+it.each(["cli", "sdk"] as const)(
+	"keeps CLI flags on activation and reloads new SDK profile definitions (%s)",
+	async (launch) => {
+		using home = mkdtempDisposableSync(join(tmpdir(), "pi-launch-"));
+		const cwd = home.path;
+		const agentDir = join(cwd, "agent");
+		const settingsManager = SettingsManager.inMemory({
+			memorySystem: "okf",
+			systemOne: { enabled: false },
+			proactivity: { enabled: false },
+			autoLearn: { enabled: false },
+		});
+		const orchestrationProfile = readerProfile("reader", "gpt-4.1");
+		orchestrationProfile.modelPolicy.candidates[0]!.provider = "openai";
+		applyResourceProfileOptions(settingsManager, {}, orchestrationProfile.resourceProfileNames);
+		const disposed = vi.fn();
+		const factory = vi.fn();
+		const services = await createAgentSessionServices({
+			cwd,
+			agentDir,
+			settingsManager,
+			authStorage: AuthStorage.inMemory({ openai: { type: "api_key", key: "synthetic-session-fixture" } }),
+			extensionFlagValues: new Map([["witness", "chosen"]]),
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+				installMissingPackages: false,
+				extensionFactories: [
+					(pi) => {
+						factory();
+						pi.registerFlag("witness", { type: "string", default: "initial" });
+						pi.onDispose(disposed);
+					},
+				],
+			},
+		});
+		try {
+			for (const provider of ["openrouter", "openai-codex"])
+				services.modelRegistry.setProviderModelScope(provider, []);
+			const prepared = services.resourceLoader.getExtensions().runtime;
+			expect(prepared.flagValues.get("witness")).toBe("chosen");
+			const sessionManager = SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd);
+			const inputs = { services, sessionManager, orchestrationProfile };
+			const opened =
+				launch === "cli"
+					? await activatePreparedCliSession(inputs)
+					: await createAgentSessionFromServices({ ...inputs, resourceProfileDefinitions: { later: {} } });
+			try {
+				expect(opened.session.model?.id).toBe("gpt-4.1");
+				expect(opened.extensionsResult.runtime === prepared).toBe(launch === "cli");
+				expect(opened.getExtensionRunner().getFlagValues().get("witness")).toBe(
+					launch === "cli" ? "chosen" : "initial",
+				);
+				expect(factory).toHaveBeenCalledTimes(launch === "cli" ? 1 : 2);
+			} finally {
+				await opened.session.disposeAndWait();
+			}
+		} finally {
+			await services.resourceLoader.dispose?.();
+		}
+		expect(disposed).toHaveBeenCalledTimes(factory.mock.calls.length);
+	},
+);

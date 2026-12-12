@@ -391,15 +391,15 @@ async function runPaidCapRollover(world: HarnessWorld): Promise<void> {
 	// Reconciliation reads the settled, non-pending state four times under the spend lock;
 	// the fifth locked read is hold()'s cap decision. Shift immediately after that read's
 	// validated-day clock sample, so any second sample inside the decision sees yesterday.
-	let operationCursor = world.io.operations.length;
+	using spendReads = world.io.recordOperations((op) => op.kind === "read" && op.path === spendFile, 0);
+	let readCursor = 0;
 	const lockPath = `${spendFile}.lock.lock`;
 	const clockCut = world.timers.scriptClockShift(
 		"continuous-chat",
 		() => {
-			const operations = world.io.operations.slice(operationCursor);
-			const read = operations.some((operation) => operation.kind === "read" && operation.path === spendFile);
-			if (!read || !world.io.captureTree(lockPath).directories.includes(lockPath)) return false;
-			operationCursor = world.io.operations.length;
+			if (spendReads.count === readCursor || !world.io.captureTree(lockPath).directories.includes(lockPath))
+				return false;
+			readCursor = spendReads.count;
 			return true;
 		},
 		5,

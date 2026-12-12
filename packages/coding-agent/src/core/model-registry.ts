@@ -260,6 +260,7 @@ function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<A
 /** Clear the config value command cache. Exported for testing. */
 export const clearApiKeyCache = clearConfigValueCache;
 type OAuthModifier = OAuthProviderInterface["modifyModels"];
+type ProviderAuthScan = { models: Model<Api>[]; revision: number; results: Map<string, boolean> };
 const reloadSnapshotModifiers = new WeakMap<ModelRegistryReloadSnapshot, Map<string, OAuthModifier>>();
 let nextModelRegistryId = 1;
 
@@ -314,11 +315,9 @@ export class ModelRegistry implements ModelRegistryContract {
 	private readonly nonOAuthRequestCatalogs = new Map<string, Model<Api>[]>();
 	private readonly providerCatalogGenerations = new Map<string, number>();
 	private readonly recoveredOAuthGuards = new Map<string, NonNullable<SimpleStreamOptions["requestGuard"]>>();
-	private authChangeRevision = 0;
 	private syncedAuthRevision = -1;
 	private syncedOAuthProviders: readonly OAuthProviderInterface[] = [];
-	private allModelsDetached = false;
-	private readonly detachedModelIndices = new Set<number>();
+	private readonly detachedModels = new WeakSet<Model<Api>>();
 	private loadError: string | undefined = undefined;
 	readonly authStorage: AuthStorage;
 	private modelsJsonPath: string | undefined;
@@ -326,11 +325,6 @@ export class ModelRegistry implements ModelRegistryContract {
 	private constructor(authStorage: AuthStorage, modelsJsonPath: string | undefined) {
 		this.authStorage = authStorage;
 		this.modelsJsonPath = modelsJsonPath ? normalizePath(modelsJsonPath) : undefined;
-		const selfRef = new WeakRef(this);
-		authStorage.onDidChange?.(() => {
-			const self = selfRef.deref();
-			if (self) self.authChangeRevision++;
-		});
 		this.loadModels();
 	}
 
@@ -448,11 +442,9 @@ export class ModelRegistry implements ModelRegistryContract {
 				this.providerCatalogGenerations.set(p, (this.providerCatalogGenerations.get(p) ?? 0) + 1);
 		}
 		this.models = models;
-		this.allModelsDetached = false;
-		this.detachedModelIndices.clear();
 		this.syncedOAuthCredentials = synced;
 		this.syncedOAuthModifiers = modifiers;
-		this.syncedAuthRevision = this.authChangeRevision;
+		this.syncedAuthRevision = this.authStorage.changeRevision;
 		this.syncedOAuthProviders = this.authStorage.getOAuthProviders();
 		this.requestModels.publishRegistry(models);
 		this.nonOAuthRequestCatalogs.clear();
@@ -476,8 +468,8 @@ export class ModelRegistry implements ModelRegistryContract {
 		const overridden = (id: string) =>
 			this.oauthIntegrationProviders.has(id) || this.registeredProviders.get(id)?.oauth !== undefined;
 		if (
-			typeof this.authStorage.onDidChange === "function" &&
-			this.syncedAuthRevision === this.authChangeRevision &&
+			this.syncedAuthRevision !== undefined &&
+			this.syncedAuthRevision === this.authStorage.changeRevision &&
 			oauthProviders.length === this.syncedOAuthProviders.length &&
 			oauthProviders.every(
 				(p, index) =>
@@ -712,28 +704,41 @@ export class ModelRegistry implements ModelRegistryContract {
 		return models;
 	}
 
-	private detachModelAt(index: number): Model<Api> {
-		const model = this.models[index]!;
-		if (this.allModelsDetached || this.detachedModelIndices.has(index)) return model;
+	private detachModelAt(index: number, models = this.models): Model<Api> {
+		const model = models[index]!;
+		if (this.detachedModels.has(model)) return model;
 		const cloned = structuredClone(model);
-		this.models[index] = cloned;
-		this.detachedModelIndices.add(index);
+		models[index] = cloned;
+		this.detachedModels.add(cloned);
 		this.requestModels.publishRegistry([cloned]);
 		return cloned;
 	}
 
-	/**
-	 * Get all conversational models (built-in + custom). System One engines (`kind: "judge"`) are not
-	 * listed: nothing may allocate a conversation to one, and `find` still resolves them by id.
-	 * If models.json had errors, returns only built-in models.
-	 */
-	getAll(): Model<Api>[] {
+	private startAuthScan(): ProviderAuthScan {
+		return { models: this.models, revision: this.authStorage.changeRevision, results: new Map() };
+	}
+
+	private conversationalModels(availableOnly: boolean): Model<Api>[] {
 		this.syncOAuthModels();
-		if (!this.allModelsDetached) {
-			for (let i = 0; i < this.models.length; i++) this.detachModelAt(i);
-			this.allModelsDetached = true;
+		const models = this.models;
+		const scan = availableOnly ? this.startAuthScan() : undefined;
+		const listed: Model<Api>[] = [];
+		for (let i = 0; i < models.length; i++) {
+			const model = models[i]!;
+			if (model.kind === "judge" || (scan && !this.hasScopedAuth(model, scan))) continue;
+			listed.push(this.detachModelAt(i, models));
 		}
-		return this.models.filter((m) => m.kind !== "judge");
+		return listed;
+	}
+
+	/** Built-in and custom conversational models. Only find() resolves System One judges by ID. */
+	getAll(): Model<Api>[] {
+		return this.conversationalModels(false);
+	}
+
+	/** Share stable auth checks within one listing. Scope and headers belong to each model. */
+	getAvailable(): Model<Api>[] {
+		return this.conversationalModels(true);
 	}
 
 	/** Known request credentials for the exposure boundary, without refreshing providers or running commands. */
@@ -771,14 +776,6 @@ export class ModelRegistry implements ModelRegistryContract {
 		return [...values];
 	}
 
-	/**
-	 * Get only conversational models that have auth configured.
-	 * This is a fast check that doesn't refresh OAuth tokens.
-	 */
-	getAvailable(): Model<Api>[] {
-		return this.getAll().filter((m) => this.hasConfiguredAuth(m));
-	}
-
 	/** Restrict one provider to an exact, externally verified set of model IDs. */
 	setProviderModelScope(provider: string, modelIds: Iterable<string> | undefined): void {
 		if (modelIds === undefined) {
@@ -812,31 +809,34 @@ export class ModelRegistry implements ModelRegistryContract {
 		return !scope || scope.has(model.id);
 	}
 
-	/**
-	 * Get API key for a model.
-	 */
 	hasConfiguredAuth(model: Model<Api>): boolean {
-		if (!this.isModelInProviderScope(model)) return false;
-		if (model.provider === "llama-cpp") {
-			return true;
-		}
-		return this.hasCredential(model);
+		return this.hasScopedAuth(model);
 	}
 
-	private hasCredential(model: Model<Api>): boolean {
-		const providerApiKey = this.providerRequestConfigs.get(model.provider)?.apiKey;
-		return (
-			this.authStorage.hasAuth(model.provider) ||
-			(providerApiKey !== undefined && isConfigValueConfigured(providerApiKey)) ||
-			hasAuthenticationHeaders(model.headers)
-		);
+	private hasScopedAuth(model: Model<Api>, scan?: ProviderAuthScan): boolean {
+		if (!this.isModelInProviderScope(model)) return false;
+		return model.provider === "llama-cpp" || this.hasCredential(model, scan);
+	}
+
+	private hasCredential(model: Model<Api>, scan?: ProviderAuthScan): boolean {
+		const { provider } = model;
+		const reuse =
+			scan && scan.models === this.models && this.authStorage.canReuseAuthCheck?.(provider, scan.revision);
+		let configured = reuse ? scan.results.get(provider) : undefined;
+		if (configured === undefined) {
+			const key = this.providerRequestConfigs.get(provider)?.apiKey;
+			configured = this.authStorage.hasAuth(provider) || (key !== undefined && isConfigValueConfigured(key));
+			if (reuse) scan.results.set(provider, configured);
+		}
+		return configured || (model.headers !== undefined && hasAuthenticationHeaders(model.headers));
 	}
 
 	getAuthenticatedProviders(): string[] {
 		this.syncOAuthModels();
 		const providers = new Set<string>();
+		const scan = this.startAuthScan();
 		for (const model of this.models) {
-			if (!providers.has(model.provider) && this.hasCredential(model)) providers.add(model.provider);
+			if (!providers.has(model.provider) && this.hasCredential(model, scan)) providers.add(model.provider);
 		}
 		return [...providers].sort((left, right) => left.localeCompare(right));
 	}

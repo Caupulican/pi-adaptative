@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { expect } from "vitest";
 import { botTeamStoreFile, configFile, ownerOrchestrationHome } from "../../../../src/core/agent-paths.ts";
 import { resolveSemanticUsageEntry } from "../../../../src/core/cost/usage-records.ts";
@@ -61,6 +61,7 @@ import { verifyParentInputOverlap } from "./journey-1-parent-input-overlap.ts";
 import {
 	ICM_INTAKE_JUDGMENTS,
 	icmContinuousSettings,
+	icmContinuousStore,
 	knowledgeJudgment,
 	LIMITS_PATH,
 	latestBatchResults,
@@ -70,6 +71,9 @@ import {
 /** Saved intent, native execution, daemon due-time ownership and one durable parent delivery. */
 export async function runJourney1RoutinesPhase(world: HarnessWorld): Promise<void> {
 	const agentDir = `${world.agentDir}-routines`;
+	const chatStore = icmContinuousStore(agentDir);
+	const storePrefix = `${chatStore.root}${sep}`;
+	using storeIo = world.io.recordOperations((op) => op.path === chatStore.root || op.path.startsWith(storePrefix), 12);
 	const profile: OrchestrationProfile = {
 		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
 		profileId: "routine-reader",
@@ -1593,7 +1597,8 @@ export async function runJourney1RoutinesPhase(world: HarnessWorld): Promise<voi
 				}
 				await withDeadline(world.trace, label, settled);
 				await withDeadline(world.trace, `${label} turn ended`, root.session.agent.waitForIdle());
-				if (run === 5) await verifyParentInputOverlap(world, root.sessionManager, agentDir, root.session);
+				if (run === 5)
+					await verifyParentInputOverlap(world, root.sessionManager, agentDir, root.session, chatStore, storeIo);
 				const failing = store().getRoutine(failingId)!;
 				if (run < 5) {
 					expect(failing.enabled, `${label}: fewer than three failures in a row keep the routine running`).toBe(

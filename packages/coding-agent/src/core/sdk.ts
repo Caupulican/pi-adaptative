@@ -329,6 +329,14 @@ export {
  * ```
  */
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	return openAgentSession(options, "sdk");
+}
+
+/** @internal Both callers validate the selected profile. Only fresh profile inputs replace loaded resources. */
+export async function openAgentSession(
+	options: CreateAgentSessionOptions,
+	source: "sdk" | "prepared",
+): Promise<CreateAgentSessionResult> {
 	// The SDK root: a session is the program for an embedder, so it owns built-in provider registration.
 	registerBuiltInApiProviders();
 	const { activationSignal } = options;
@@ -359,7 +367,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const needsProfileReload = applyResourceProfileOptions(
 		settingsManager,
 		options,
-		orchestrationProfile?.resourceProfileNames,
+		source === "sdk" ? orchestrationProfile?.resourceProfileNames : undefined,
 	);
 	const sessionManager = options.sessionManager ?? SessionManager.create(cwd, ownerSessionStorageRoots(agentDir));
 	// The session's home is its manager's: its own writes are admitted against the bundle lease taken there.

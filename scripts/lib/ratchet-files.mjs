@@ -1,11 +1,18 @@
-/**
- * Shared file reading for the ratchet checks: header comments, file size, legacy markers and
- * doctrine enforcement all walk TypeScript source the same way and count lines the same way.
- */
-import { readdirSync, readFileSync } from "node:fs";
+/** Source traversal, line counts and declaration discovery for static checks. */
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 
-/** Every `.ts` file under `directory` (recursive), excluding declaration files. Sorted, repo-absolute. */
+/** Follow links and require a successful stat for every entry except explicitly skipped names. */
+export function* walkCheckedFiles(directory, include, skippedNames) {
+	for (const name of readdirSync(directory)) {
+		if (skippedNames?.has(name)) continue;
+		const path = join(directory, name);
+		if (statSync(path).isDirectory()) yield* walkCheckedFiles(path, include, skippedNames);
+		else if (include(path)) yield path;
+	}
+}
+
+/** Sorted `.ts` paths, excluding declarations and without descending through directory links. */
 export function walkTypeScriptFiles(directory) {
 	const found = [];
 	const visit = (current) => {

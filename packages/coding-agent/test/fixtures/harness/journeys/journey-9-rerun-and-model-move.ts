@@ -6,6 +6,7 @@ import type { Outcome } from "../../../../src/core/delegation/worker-outcome.ts"
 import { subscribeOutcomes } from "../../../../src/core/delegation/worker-outcome.ts";
 import { createGoalState, type GoalState } from "../../../../src/core/goals/goal-state.ts";
 import { appendGoalStateSnapshot } from "../../../../src/core/goals/session-goal-state.ts";
+import { readerProfile } from "../../orchestration-profile.ts";
 import { createBarrier, HARNESS_PROVIDER, type ScriptedRequest, type ScriptStep } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {
@@ -13,7 +14,6 @@ import {
 	delegateStart,
 	handoffBlocks,
 	J9_ROOT_JUDGMENTS,
-	j9Profile,
 	recordedOutcome,
 	saveJ9Profile,
 	scriptRequirementCheckSpawn,
@@ -422,7 +422,7 @@ async function runTimeExhaustedSameThinkingSubleg(world: HarnessWorld): Promise<
 	const recorded: Outcome[] = [];
 	world.setModelReasoning("worker-a", true);
 	saveJ9Profile(world, {
-		...j9Profile("j9-time", "worker-a"),
+		...readerProfile("j9-time", "worker-a"),
 		modelPolicy: {
 			mode: "fixed",
 			candidates: [{ provider: HARNESS_PROVIDER, modelId: "worker-a", thinkingLevel: "low" }],

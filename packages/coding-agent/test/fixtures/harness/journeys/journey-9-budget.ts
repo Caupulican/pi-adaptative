@@ -1,6 +1,7 @@
 import "../builtin-install.ts";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect } from "vitest";
+import { readerProfile } from "../../orchestration-profile.ts";
 import { createBarrier, type ScriptStep } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {
@@ -9,7 +10,6 @@ import {
 	delegateStart,
 	J9_ROOT_JUDGMENTS,
 	J9_SETTINGS,
-	j9Profile,
 	recordedOutcome,
 	saveJ9Profile,
 	taskForInstructions,
@@ -38,7 +38,7 @@ function readLimits(id: string): ScriptStep["reply"] {
 export async function runJourney9BudgetPhase(world: HarnessWorld): Promise<void> {
 	const trace = world.trace;
 	const reported = createBarrier();
-	saveJ9Profile(world, j9Profile("j9-budget", "worker-a", 5_500));
+	saveJ9Profile(world, readerProfile("j9-budget", "worker-a", 5_500));
 	world.provider.enqueue(
 		"root",
 		{

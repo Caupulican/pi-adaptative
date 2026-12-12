@@ -232,16 +232,14 @@ function verifyBotTranscriptAppends(world: HarnessWorld, session: AgentSession):
 			return { name, path, messages, header };
 		});
 		for (const { name, path, messages, header } of bots) {
-			const mark = world.io.operations.length;
+			using chatIo = world.io.recordOperations((op) => op.path === path);
 			expect(chat.viewBotChatMessages(name)).toBe(messages);
 			const suffix = row(length, String(length - 1), "new line");
 			appendFileSync(path, suffix);
 			const next = chat.viewBotChatMessages(name);
 			expect(next).toBe(messages);
 			expect(next.at(-1)).toMatchObject({ role: "user", content: "new line" });
-			const bytes = world.io.operations
-				.slice(mark)
-				.reduce((sum, op) => (op.path === path ? sum + (op.bytesRead ?? 0) : sum), 0);
+			const bytes = chatIo.entries.reduce((sum, op) => sum + (op.bytesRead ?? 0), 0);
 			expect(bytes, `unchanged, switch and append in a ${length}-row bot chat read only the appended bytes`).toBe(
 				Buffer.byteLength(suffix),
 			);

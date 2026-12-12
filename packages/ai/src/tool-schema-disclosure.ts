@@ -235,9 +235,10 @@ export function planToolSchemaDisclosure(
 	tools: readonly Tool[],
 ): ToolSchemaDisclosurePlan {
 	const searchTool = tools.find((tool) => tool.name === TOOL_SCHEMA_SEARCH_NAME);
-	if (searchTool && harnessSearchToolCatalogs.has(searchTool)) return eagerPlan(tools, "disclosed");
+	if (!searchTool || harnessSearchToolCatalogs.has(searchTool))
+		return eagerPlan(tools, searchTool ? "disclosed" : "eager");
 	const searchableTools = tools.filter((tool) => tool !== searchTool);
-	if (!searchTool || searchableTools.length < MIN_TOOL_SCHEMA_DISCLOSURE_SEARCHABLE_TOOLS) {
+	if (searchableTools.length < MIN_TOOL_SCHEMA_DISCLOSURE_SEARCHABLE_TOOLS) {
 		return eagerPlan(tools, "eager");
 	}
 	const eagerToolNames = residentToolNames(searchableTools);
@@ -504,12 +505,12 @@ export function discloseToolSchemas(
 ): { context: Context; decision: ToolSchemaDisclosureDecision; searchResults?: readonly DisclosedSearchResult[] } {
 	const tools = context.tools ?? [];
 	const plan = planToolSchemaDisclosure(model, tools);
-	if (plan.mode === "native" || plan.mode === "disclosed")
-		return { context, decision: { plan, activatedToolNames: [] } };
-	if (plan.mode === "eager") {
-		const sent = tools.filter((tool) => tool.name !== TOOL_SCHEMA_SEARCH_NAME);
+	if (plan.mode !== "harness") {
+		const hideSearch = plan.mode === "eager" && plan.eagerToolNames.has(TOOL_SCHEMA_SEARCH_NAME);
 		return {
-			context: sent.length === tools.length ? context : { ...context, tools: sent },
+			context: hideSearch
+				? { ...context, tools: tools.filter((tool) => tool.name !== TOOL_SCHEMA_SEARCH_NAME) }
+				: context,
 			decision: { plan, activatedToolNames: [] },
 		};
 	}

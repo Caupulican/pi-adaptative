@@ -9,8 +9,8 @@
  *
  * Secret-free and deterministic: it reads the tree and exits non-zero on a match.
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import { readText, walkCheckedFiles } from "./lib/ratchet-files.mjs";
 
 // The scan runs against the working directory so the same patterns can be exercised against a
 // scratch tree that reproduces each rejected shape.
@@ -81,19 +81,10 @@ const FORBIDDEN = [
 	},
 ];
 
-function* walk(directory) {
-	for (const entry of readdirSync(directory)) {
-		if (SKIPPED_DIRECTORIES.has(entry)) continue;
-		const path = join(directory, entry);
-		if (statSync(path).isDirectory()) yield* walk(path);
-		else if (isScannedFile(path)) yield path;
-	}
-}
-
 const violations = [];
 for (const root of SCANNED_ROOTS) {
-	for (const path of walk(join(REPO_ROOT, root))) {
-		const source = readFileSync(path, "utf-8");
+	for (const path of walkCheckedFiles(join(REPO_ROOT, root), isScannedFile, SKIPPED_DIRECTORIES)) {
+		const source = readText(path);
 		for (const rule of FORBIDDEN) {
 			if (rule.pattern.test(source)) {
 				violations.push(`${relative(REPO_ROOT, path)}: ${rule.id} — ${rule.message}`);

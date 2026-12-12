@@ -5,10 +5,7 @@ import { expect } from "vitest";
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import type { Outcome } from "../../../../src/core/delegation/worker-outcome.ts";
 import { isOutcomeFromNewerBuild } from "../../../../src/core/delegation/worker-outcome-contract.ts";
-import {
-	ORCHESTRATION_SCHEMA_VERSION,
-	type OrchestrationProfile,
-} from "../../../../src/core/orchestration/contracts.ts";
+import type { OrchestrationProfile } from "../../../../src/core/orchestration/contracts.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import type { Settings } from "../../../../src/core/settings/settings-schema.ts";
 import { builtinBoundary } from "../builtin-boundary.ts";
@@ -56,31 +53,6 @@ export function stalledWorkerAttempt(world: HarnessWorld, capMs: number) {
 			expect(world.timers.advance(owner, 1), "the cap fires once at its deadline").toBe(1);
 			expect(signal?.aborted, "the cap aborts the held provider request").toBe(true);
 		},
-	};
-}
-
-/** One read-only worker profile pinned to one scripted model, with the budget the leg needs. */
-export function j9Profile(profileId: string, modelId: string, budgetTokens = 400_000): OrchestrationProfile {
-	return {
-		schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
-		profileId,
-		description: `Read-only worker for the escalation ladder journey (${profileId}).`,
-		role: "explorer",
-		modelPolicy: {
-			mode: "fixed",
-			candidates: [{ provider: "harness-script", modelId, thinkingLevel: "off" }],
-		},
-		capabilityCeiling: ["filesystem.read"],
-		readOnly: true,
-		toolNames: ["read"],
-		resourceProfileNames: [],
-		dispatchProfileIds: [],
-		budget: { maxTokens: budgetTokens },
-		maxConcurrent: 1,
-		leaseTtlMs: 60_000,
-		requireIndependentVerification: false,
-		createdAt: "2026-10-08T00:00:00.000Z",
-		updatedAt: "2026-10-08T00:00:00.000Z",
 	};
 }
 

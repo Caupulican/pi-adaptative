@@ -130,7 +130,9 @@ export async function runJourney1WatchCancellationPhase(world: HarnessWorld): Pr
 		const requestsBeforeCancel = world.provider.requests.length;
 		cancellation = world.disposeSessionInBody(cancelled.session);
 		await withDeadline(world.trace, "session shutdown disarms the held glob watch", watcherClosedBarrier.promise);
-		const readsAfterCancel = world.io.operations.length;
+		using readsAfterCancel = world.io.recordOperations(
+			(op) => op.kind === "readdir" && (op.path === cancelledRoot || op.path.startsWith(cancelledRoot + sep)),
+		);
 		heldRead.release();
 		await withDeadline(world.trace, "the held filesystem enumeration returns", readdirReturned.promise);
 		await withDeadline(
@@ -143,13 +145,7 @@ export async function runJourney1WatchCancellationPhase(world: HarnessWorld): Pr
 		expect(disposal, "the real session shutdown completes after the observation settles").toBeUndefined();
 		expect(watcherClosed, "shutdown closed the watched directory handle").toBe(true);
 		expect(
-			world.io.operations
-				.slice(readsAfterCancel)
-				.filter(
-					(operation) =>
-						operation.kind === "readdir" &&
-						(operation.path === cancelledRoot || operation.path.startsWith(cancelledRoot + sep)),
-				),
+			readsAfterCancel.entries,
 			"only the already-issued root read returns after cancellation; no descendant enumeration follows",
 		).toEqual([{ kind: "readdir", path: cancelledRoot }]);
 		expect(

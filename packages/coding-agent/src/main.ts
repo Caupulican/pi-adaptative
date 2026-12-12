@@ -604,7 +604,7 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 	const [
 		{ CreatedSessionFailure, createAgentSessionRuntime, prepareAgentSessionRuntime },
-		{ createAgentSessionFromServices, createAgentSessionServices },
+		{ activatePreparedCliSession, createAgentSessionServices },
 	] = await Promise.all([import("./core/agent-session-runtime.ts"), import("./core/agent-session-services.ts")]);
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
@@ -741,7 +741,7 @@ export async function main(args: string[], options?: MainOptions) {
 							authStorage.setRuntimeApiKey(launchModel.provider, parsed.apiKey);
 						}
 					}
-					const created = await createAgentSessionFromServices({
+					const created = await activatePreparedCliSession({
 						services,
 						sessionManager: freshManager,
 						activationSignal,

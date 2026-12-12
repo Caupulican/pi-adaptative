@@ -4,6 +4,7 @@ import type { Outcome } from "../../../../src/core/delegation/worker-outcome.ts"
 import { subscribeOutcomes } from "../../../../src/core/delegation/worker-outcome.ts";
 import { createGoalState, type GoalState } from "../../../../src/core/goals/goal-state.ts";
 import { appendGoalStateSnapshot, getLatestGoalStateSnapshot } from "../../../../src/core/goals/session-goal-state.ts";
+import { readerProfile } from "../../orchestration-profile.ts";
 import { createBarrier } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import {
@@ -12,7 +13,6 @@ import {
 	delegateStart,
 	J9_ROOT_JUDGMENTS,
 	J9_SETTINGS,
-	j9Profile,
 	recordedOutcome,
 	saveJ9Profile,
 	scriptRequirementCheckSpawn,
@@ -57,7 +57,7 @@ export async function runJourney9HostCheckPhase(world: HarnessWorld): Promise<vo
 	const reported = createBarrier();
 	const accepted = createBarrier();
 	const recorded: Outcome[] = [];
-	saveJ9Profile(world, j9Profile("j9-check", "worker-a"));
+	saveJ9Profile(world, readerProfile("j9-check", "worker-a"));
 	// The goal is seeded in the journal and is active, so a worker may be started for its requirement. Its automatic
 	// continuation is switched off for the leg: the only turns are the owner's and the one the handoff starts.
 	const sessionManager = world.createSessionManager();

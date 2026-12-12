@@ -1,17 +1,12 @@
-/**
- * A Vitest fork whose parent runner has died keeps executing and can sit at a full core.
- * The runner's IPC close is the terminal signal. Exit on that signal.
- */
-export function exitWhenVitestParentIsGone(): void {
-	if (typeof process.send !== "function") return;
-	const stop = (): void => {
-		process.exit(1);
-	};
-	process.on("disconnect", stop);
-	const timer = setInterval(() => {
-		if (process.connected === false) stop();
-	}, 1000);
-	timer.unref();
-}
+/** Capture native exit before Vitest replaces process.exit with its test guard. Only a lost parent ends the fork here. */
+const preload = `--import=${import.meta.url}`;
+export const vitestWorkerArgs = ["--conditions=pi-source", preload];
 
-exitWhenVitestParentIsGone();
+if (process.execArgv.includes(preload) && typeof process.send === "function") {
+	const exit = process.exit.bind(process);
+	const stop = () => exit(1);
+	process.once("disconnect", stop);
+	setInterval(() => {
+		if (!process.connected) stop();
+	}, 1000).unref();
+}
