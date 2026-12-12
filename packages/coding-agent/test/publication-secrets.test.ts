@@ -1,6 +1,6 @@
 import { execFileSync, type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { devNull, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished } from "vitest";
@@ -14,7 +14,8 @@ function repository() {
 	// Hooks can inherit an index or object directory belonging to the caller's real repository.
 	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 	env.GIT_CONFIG_NOSYSTEM = "1";
-	env.GIT_CONFIG_GLOBAL = devNull;
+	env.GIT_CONFIG_GLOBAL = join(cwd, "fixture.gitconfig");
+	writeFileSync(env.GIT_CONFIG_GLOBAL, "");
 	env.GIT_TERMINAL_PROMPT = "0";
 	const git = (...args: string[]) =>
 		execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args], {

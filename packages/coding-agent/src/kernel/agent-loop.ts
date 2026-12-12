@@ -256,19 +256,16 @@ function streamAgentLoop(
 	signal: AbortSignal | undefined,
 	run: (emit: AgentEventSink) => Promise<AgentMessage[]>,
 ): EventStream<AgentEvent, AgentMessage[]> {
+	const { model } = config;
+	if (!model) throw new Error("Agent loop requires a model.");
 	const stream = createAgentStream();
-	void run(async (event) => {
-		stream.push(event);
-	})
-		.catch(async (error) => {
-			const messages = [createLoopFailureMessage(error, config, signal?.aborted ?? false, signal?.reason)];
+	void run((event) => stream.push(event))
+		.catch((error) => {
+			const messages = [createLoopFailureMessage(error, model, signal?.aborted ?? false, signal?.reason)];
 			stream.push({ type: "agent_end", messages });
 			return messages;
 		})
-		.then((messages) => {
-			stream.end(messages);
-		});
-
+		.then((messages) => stream.end(messages));
 	return stream;
 }
 
@@ -369,7 +366,7 @@ export function abortedErrorMessage(
 
 function createLoopFailureMessage(
 	error: unknown,
-	config: AgentLoopConfig,
+	model: AgentLoopConfig["model"],
 	aborted: boolean,
 	abortReason?: unknown,
 ): AssistantMessage {
@@ -377,9 +374,9 @@ function createLoopFailureMessage(
 	return {
 		role: "assistant",
 		content: [{ type: "text", text: "" }],
-		api: config.model.api,
-		provider: config.model.provider,
-		model: config.model.id,
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
 		usage: createEmptyUsage(),
 		stopReason: aborted ? "aborted" : "error",
 		errorMessage,
@@ -692,7 +689,7 @@ async function runLoop(
 				if (executedToolBatch.failure || signal?.aborted) {
 					const failure = createLoopFailureMessage(
 						executedToolBatch.failure?.cause ?? signal?.reason,
-						config,
+						config.model,
 						signal?.aborted ?? false,
 						signal?.reason,
 					);

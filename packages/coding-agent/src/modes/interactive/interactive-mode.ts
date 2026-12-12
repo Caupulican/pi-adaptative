@@ -2729,7 +2729,6 @@ export class InteractiveMode {
 		this.loadingAnimation = undefined;
 		attempt(() => loadingAnimation?.stop());
 		attempt(() => this.authDialogs.cancelActiveDialog());
-		attempt(() => this.extensionUiHost.clearHostWidgets());
 		attempt(() => this.extensionUiHost.resetExtensionUI());
 		attempt(() => this.overlayHost.unmount());
 		attempt(() => this.activityLane?.dispose());

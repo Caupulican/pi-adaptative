@@ -23,21 +23,60 @@ afterEach(() => {
 function createHost() {
 	initTheme("dark");
 	const slot = new Container();
+	const above = new Container();
+	const below = new Container();
 	const editor = Object.assign(new Container(), { getText: () => "draft", setText: vi.fn() });
-	const tui = { setFocus: vi.fn(), restoreFocus: vi.fn(), requestRender: vi.fn() };
+	const tui = { setFocus: vi.fn(), restoreFocus: vi.fn(), requestRender: vi.fn(), hideOverlay: vi.fn() };
 	const overlayHost = new EditorOverlayHost(slot, tui);
 	const host = new ExtensionUiHost({
 		ui: {
 			tui,
 			overlayHost,
 			keybindings: new KeybindingsManager(),
+			widgetContainerAbove: above,
+			widgetContainerBelow: below,
+			defaultEditor: editor,
 			getEditor: () => editor,
+			setEditor: vi.fn(),
+			getWorkbenchView: () => undefined,
+			getBuiltInHeader: () => undefined,
+			footer: { invalidate: vi.fn() },
+			footerDataProvider: { clearExtensionStatuses: vi.fn() },
+			resetAutocompleteProviderWrappers: vi.fn(),
+			setupAutocompleteProvider: vi.fn(),
+			updateTerminalTitle: vi.fn(),
+			resetWorkingIndicators: vi.fn(),
 			getClipboardImageStore: () => undefined,
 		},
 		getSettingsManager: () => ({ getImageAutoResize: () => true, getBlockImages: () => false }),
 	} as unknown as ExtensionUiHostDeps);
-	return { host, slot, editor };
+	return { host, slot, editor, above, below, tui };
 }
+
+it("keeps one spacer above the editor and disposes widgets on relocation, removal and reset", () => {
+	const { host, above, below, tui } = createHost();
+	const ui = host.createExtensionUIContext();
+	const widget = (label: string) => ({ render: () => [label], invalidate() {}, dispose: vi.fn() });
+	const first = widget("first");
+	const moved = widget("moved");
+	const last = widget("last");
+	ui.setWidget("one", () => first);
+	ui.setWidget("two", () => last);
+	expect(above.render(40)).toEqual(["", "first", "last"]);
+	ui.setWidget("one", () => moved, { placement: "belowEditor" });
+	expect(first.dispose).toHaveBeenCalledOnce();
+	expect(above.render(40)).toEqual(["", "last"]);
+	expect(below.render(40)).toEqual(["moved"]);
+	ui.setWidget("two", undefined);
+	expect(last.dispose).toHaveBeenCalledOnce();
+	expect(above.render(40)).toEqual([""]);
+	expect(tui.setFocus).not.toHaveBeenCalled();
+	expect(tui.restoreFocus).not.toHaveBeenCalled();
+	host.resetExtensionUI();
+	expect(moved.dispose).toHaveBeenCalledOnce();
+	expect(below.render(40)).toEqual([]);
+	expect(above.render(40)).toEqual([""]);
+});
 
 it("honors an abort between requesting questions and mounting the dialog", async () => {
 	const { host, slot, editor } = createHost();

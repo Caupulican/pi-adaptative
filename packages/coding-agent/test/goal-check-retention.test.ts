@@ -132,7 +132,7 @@ it.each([false, true])("settles a response exactly once when the journal throws 
 	expect(controller.getState()).toMatchObject({ tokensUsed: 12, continuationSpendUsd: 0.75 });
 });
 
-it.each(["absent", "published", "rollback"])(
+it.each(["absent", "published", "teardown", "rollback", "candidate rollback"])(
 	"settles the completed goal's final response across actual session replacement (%s)",
 	async (outcome) => {
 		const directory = mkdtempSync(join(tmpdir(), "pi-goal-reopen-"));
@@ -140,36 +140,51 @@ it.each(["absent", "published", "rollback"])(
 		const manager = SessionManager.create(directory, roots);
 		const goal = checkedGoal();
 		appendGoalStateSnapshot(manager, goal);
-		const controller = goalController(manager, vi.fn());
-		const activate = vi.fn(async () => {});
-		const { runtime } = runtimeFixture(activate, manager);
-		try {
+		function loseFinalUsage(view: SessionManager) {
+			const controller = goalController(view, vi.fn());
 			controller.beginExecution(goal.goalId);
 			const parentId = appendGoalStateSnapshot(
-				manager,
+				view,
 				applyGoalEvent(goal, { type: "complete_goal_manually", now }),
 				goal,
 			);
-			manager.flushBufferedEntries();
-			const append = manager.appendCustomEntry.bind(manager);
-			vi.spyOn(manager, "appendCustomEntry").mockImplementationOnce((customType, data) => {
+			view.flushBufferedEntries();
+			const append = view.appendCustomEntry.bind(view);
+			vi.spyOn(view, "appendCustomEntry").mockImplementationOnce((customType, data) => {
 				const entry =
 					outcome === "published"
-						? manager.getEntry(append(customType, data))!
+						? view.getEntry(append(customType, data))!
 						: { type: "custom" as const, id: "missing", parentId, timestamp: now, customType, data };
-				const identity = captureSessionAppendIdentity(manager.getSessionId(), manager.getSessionFile(), [entry]);
+				const identity = captureSessionAppendIdentity(view.getSessionId(), view.getSessionFile(), [entry]);
 				throw new SessionAppendUncertainError(
 					captureSessionAppendWriteIdentity(identity, [encodeSessionEntry(entry)]),
 					new Error("lost receipt"),
 				);
 			});
-			vi.spyOn(manager, "isPersistenceStateUncertain").mockReturnValue(true);
+			const fence = vi.spyOn(view, "isPersistenceStateUncertain").mockReturnValue(true);
 			expect(() => controller.recordExecutionUsage(reply(12, 0.75))).toThrow(SessionAppendUncertainError);
 			controller.endSubmissionExecution(1);
+			fence.mockRestore();
+		}
+		const activate = vi.fn(async () => {});
+		const { runtime, resource } = runtimeFixture(activate, manager);
+		try {
+			manager.flushBufferedEntries();
 			const file = manager.getSessionFile()!;
-			if (outcome === "rollback") {
-				activate.mockRejectedValueOnce(new Error("startup failed"));
-				await expect(runtime.switchSession(file)).rejects.toMatchObject({ phase: "activation", recovered: true });
+			if (outcome !== "candidate rollback") loseFinalUsage(manager);
+			if (outcome !== "absent" && outcome !== "published") {
+				const phase = outcome === "teardown" ? "teardown" : "activation";
+				const error = new Error(phase);
+				if (outcome === "teardown") resource.stop.mockRejectedValueOnce(error);
+				if (outcome === "rollback") activate.mockRejectedValueOnce(error);
+				await expect(
+					runtime.switchSession(file, {
+						beforeSessionResourcesStart: () => {
+							loseFinalUsage(runtime.sessionManager);
+							throw error;
+						},
+					}),
+				).rejects.toMatchObject({ phase, recovered: true, transitionError: error });
 				expect(runtime.sessionManager).toBe(manager);
 			} else {
 				await runtime.newSession();

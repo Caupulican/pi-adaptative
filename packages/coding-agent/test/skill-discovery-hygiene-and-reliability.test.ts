@@ -6,8 +6,9 @@ import {
 	createAssistantMessageEventStream,
 	createEmptyUsage,
 	getModel,
+	type Model,
 } from "@caupulican/pi-ai";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AUTONOMY_TELEMETRY_EVENT_TYPES, type AutonomyTelemetryEvent } from "../src/core/autonomy/telemetry-events.ts";
 import { AutonomyTelemetry } from "../src/core/autonomy-telemetry.ts";
 import { createSessionCostSummary } from "../src/core/cost/cost-summary.ts";
@@ -49,7 +50,7 @@ import { boundReadResult, LOCAL_READ_RESULT_BYTES } from "../src/core/tools/read
 import { createSkillVaultToolDefinition } from "../src/core/tools/skill.ts";
 import { SYSTEM_TIMER_PORT, type TimerPort } from "../src/core/util/timer-port.ts";
 import { agentLoop, createAgentLoopContinuationState, runAgentLoopContinue } from "../src/kernel/agent-loop.ts";
-import type { AgentContext, AgentRunawayStopInfo } from "../src/kernel/loop-config.ts";
+import type { AgentContext, AgentRunawayStopInfo, StreamFn } from "../src/kernel/loop-config.ts";
 import { convertToLlm } from "../src/kernel/messages.ts";
 import {
 	EmptyTurnTracker,
@@ -72,6 +73,19 @@ function writeTestSkill(root: string, name: string, description: string, body = 
 	return filePath;
 }
 
+const emptyTurnModel: Model<"anthropic-messages"> = {
+	id: "empty-turn-fixture",
+	name: "Empty turn fixture",
+	api: "anthropic-messages",
+	provider: "anthropic",
+	baseUrl: "https://unused.invalid",
+	reasoning: true,
+	input: ["text"],
+	contextWindow: 200_000,
+	maxTokens: 8192,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+};
+
 function makeAssistantMessage(
 	content: AssistantMessage["content"],
 	stopReason: AssistantMessage["stopReason"] = "stop",
@@ -79,9 +93,9 @@ function makeAssistantMessage(
 	return {
 		role: "assistant",
 		content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
+		api: emptyTurnModel.api,
+		provider: emptyTurnModel.provider,
+		model: emptyTurnModel.id,
 		usage: createEmptyUsage(),
 		stopReason,
 		timestamp: Date.now(),
@@ -379,6 +393,21 @@ describe("skill discovery dedup, repair hygiene, reliability guards, and read co
 		}
 	});
 
+	it("rejects a missing model synchronously before starting the provider stream", () => {
+		const model = getModel("anthropic", "fixture-no-such-model");
+		const streamFn = vi.fn<StreamFn>();
+		expect(() =>
+			agentLoop(
+				[{ role: "user", content: "Start", timestamp: 1 }],
+				{ systemPrompt: "", messages: [] },
+				{ model: model!, convertToLlm },
+				undefined,
+				streamFn,
+			),
+		).toThrow("Agent loop requires a model.");
+		expect(streamFn).not.toHaveBeenCalled();
+	});
+
 	it("halts agentLoop on 2 consecutive empty/reasoning-only turns, resets on error/aborted, and bounds empty goal continuations", async () => {
 		const tracker = new EmptyTurnTracker();
 		const thinkingOnly = makeAssistantMessage([{ type: "thinking", thinking: "pondering quietly" }]);
@@ -400,14 +429,13 @@ describe("skill discovery dedup, repair hygiene, reliability guards, and read co
 		expect(tracker.recordTurn(thinkingOnly)).toEqual({ streak: 1, exceeded: false });
 		expect(tracker.recordTurn(commentaryOnly)).toEqual({ streak: 2, exceeded: true });
 
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
 		const stops: AgentRunawayStopInfo[] = [];
 		let turnNumber = 0;
 		const stream = agentLoop(
 			[{ role: "user", content: "Execute check", timestamp: 1 }],
 			{ systemPrompt: "Test loop", messages: [] },
 			{
-				model,
+				model: emptyTurnModel,
 				convertToLlm,
 				onRunawayStop: (info) => stops.push(info),
 				getFollowUpMessages: async () =>
@@ -461,7 +489,7 @@ describe("skill discovery dedup, repair hygiene, reliability guards, and read co
 				loopContext.messages.push({ role: "user", content: `Continue ${replyIdx}`, timestamp: replyIdx + 1 });
 			await runAgentLoopContinue(
 				loopContext,
-				{ model, convertToLlm, onRunawayStop: (info) => resetStops.push(info) },
+				{ model: emptyTurnModel, convertToLlm, onRunawayStop: (info) => resetStops.push(info) },
 				async (ev) => {
 					if (ev.type === "message_end") loopContext.messages.push(ev.message);
 				},

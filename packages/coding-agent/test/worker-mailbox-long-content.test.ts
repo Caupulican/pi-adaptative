@@ -371,7 +371,9 @@ it("keeps root reply receipts and their authority after completed bodies are pru
 		);
 		root.markSourceReconciled(first.messageId);
 		root.acknowledge(first.messageId, first.reply.ackToken);
-		for (const requestMessageId of ["later-1", "later-2"]) root.enqueueReply({ ...input, requestMessageId });
+		// The first full-size reply displaces the completed body. The second needs the source-owned reserve.
+		root.enqueueReply({ ...input, requestMessageId: "later-1" });
+		root.enqueueSourceOwnedReply({ ...input, requestMessageId: "later-2" });
 		expect(root.getReply(first.messageId)).toBeUndefined();
 		expect(root.enqueueReply(input)).toMatchObject({ status: "completed_replay", created: false });
 		expect(root.enqueueSourceOwnedReply(input)).toMatchObject({ status: "completed_replay", created: false });

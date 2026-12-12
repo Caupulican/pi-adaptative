@@ -11,7 +11,43 @@ afterEach(() => {
 });
 
 it("keeps models.dev provider order, tool filtering and shared metadata across simple and specialized routes", async () => {
-	const providers = ["anthropic", "google", "openai", "groq", "cerebras", "cloudflare-workers-ai", "mistral"];
+	const providers = [
+		"amazon-bedrock",
+		"anthropic",
+		"google",
+		"openai",
+		"groq",
+		"cerebras",
+		"cloudflare-workers-ai",
+		"xai",
+		"zai",
+		"mistral",
+		"huggingface",
+		"fireworks",
+		"together",
+		"opencode",
+		"opencode-go",
+		"github-copilot",
+		"minimax",
+		"minimax-cn",
+		"kimi-coding",
+		"moonshotai",
+		"moonshotai-cn",
+		"xiaomi",
+		"xiaomi-token-plan-cn",
+		"xiaomi-token-plan-ams",
+		"xiaomi-token-plan-sgp",
+		"qwen-token-plan",
+		"qwen-token-plan-cn",
+	];
+	const feed: Record<string, string> = {
+		zai: "zai-coding-plan",
+		fireworks: "fireworks-ai",
+		together: "togetherai",
+		"kimi-coding": "kimi-for-coding",
+		"qwen-token-plan": "alibaba-token-plan",
+		"qwen-token-plan-cn": "alibaba-token-plan-cn",
+	};
 	const fixture = {
 		second: {
 			name: "Display name",
@@ -34,7 +70,11 @@ it("keeps models.dev provider order, tool filtering and shared metadata across s
 	const fetch = vi
 		.fn()
 		.mockResolvedValue(
-			Response.json(Object.fromEntries([...providers].reverse().map((provider) => [provider, { models: fixture }]))),
+			Response.json(
+				Object.fromEntries(
+					[...providers].reverse().map((provider) => [feed[provider] ?? provider, { models: fixture }]),
+				),
+			),
 		);
 	vi.stubGlobal("fetch", fetch);
 	vi.spyOn(console, "log").mockImplementation(() => {});
@@ -64,8 +104,8 @@ it("keeps models.dev provider order, tool filtering and shared metadata across s
 				name: "first",
 				reasoning: false,
 				input: ["text"],
-				contextWindow: 4096,
-				maxTokens: 4096,
+				contextWindow: model.provider === "github-copilot" ? 128000 : 4096,
+				maxTokens: model.provider === "github-copilot" ? 8192 : 4096,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			});
 		}
@@ -86,4 +126,53 @@ it("keeps models.dev provider order, tool filtering and shared metadata across s
 	expect(models.find((model) => model.provider === "cloudflare-workers-ai")?.compat).toEqual({
 		sendSessionAffinityHeaders: true,
 	});
+});
+
+it("applies provider exclusions before emitting models with the same source IDs", async () => {
+	const active = { tool_call: true };
+	const deprecated = { ...active, status: "deprecated" };
+	const input = {
+		"amazon-bedrock": { models: { "ai21.jamba": active, "mistral.mistral-7b-instruct-v0": active } },
+		"cloudflare-ai-gateway": { models: { "openai/example": active, "other/example": active, missing: active } },
+		togetherai: { models: { old: deprecated } },
+		opencode: { models: { old: deprecated } },
+		"github-copilot": { models: { old: deprecated } },
+		"kimi-code-plan-global": { models: { k2p5: active, "kimi-for-coding": active } },
+		xiaomi: { models: { "mimo-v2-flash": active } },
+	};
+	vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(input)));
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	const models = await loadModelsDevData();
+	expect(models.map(({ provider, id }) => [provider, id])).toEqual([
+		["cloudflare-ai-gateway", "example"],
+		["kimi-coding", "kimi-for-coding"],
+		["xiaomi", "mimo-v2-flash"],
+	]);
+});
+
+it("takes Together's wire options and effort map from the same model family", async () => {
+	const reasoning = { tool_call: true, reasoning: true };
+	const models = {
+		plain: { tool_call: true },
+		"deepseek-ai/DeepSeek-R1": reasoning,
+		"deepseek-ai/DeepSeek-V4-Pro": reasoning,
+		"openai/gpt-oss-20b": reasoning,
+		generic: reasoning,
+	};
+	vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ together: { models } })));
+	vi.spyOn(console, "log").mockImplementation(() => {});
+	const routes = await loadModelsDevData();
+	expect(
+		routes.map(({ compat, thinkingLevelMap }) => [
+			compat && "thinkingFormat" in compat ? compat.thinkingFormat : undefined,
+			compat && "supportsReasoningEffort" in compat && compat.supportsReasoningEffort,
+			thinkingLevelMap,
+		]),
+	).toEqual([
+		[undefined, false, undefined],
+		[undefined, false, { off: null, minimal: null, low: null, medium: null }],
+		["together", true, { minimal: null, low: null, medium: null, high: "high", xhigh: null }],
+		["openai", true, { off: null, minimal: null }],
+		["together", false, { minimal: null, low: null, medium: null }],
+	]);
 });

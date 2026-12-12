@@ -44,6 +44,7 @@ interface ModelsDevModel {
 	id: string;
 	name: string;
 	tool_call?: boolean;
+	status?: string;
 	reasoning?: boolean;
 	limit?: {
 		context?: number;
@@ -345,22 +346,22 @@ function getModelsDevCost(cost: ModelsDevCost | undefined): ModelCost {
 	};
 }
 
-function getModelsDevMetadata(model: ModelsDevModel): Pick<Model<Api>, "reasoning" | "input" | "cost" | "contextWindow" | "maxTokens"> {
+function* toolModels(models?: Record<string, ModelsDevModel>) {
+	for (const entry of Object.entries(models ?? {})) {
+		if (entry[1].tool_call === true) yield entry;
+	}
+}
+
+function modelFields(id: string, model: ModelsDevModel): Pick<Model<Api>, "id" | "name" | "reasoning" | "input" | "cost" | "contextWindow" | "maxTokens"> {
 	return {
+		id,
+		name: model.name || id,
 		reasoning: model.reasoning === true,
 		input: model.modalities?.input?.includes("image") ? ["text", "image"] : ["text"],
 		cost: getModelsDevCost(model.cost),
 		contextWindow: model.limit?.context || 4096,
 		maxTokens: model.limit?.output || 4096,
 	};
-}
-
-function createModelsDevCatalogEntry(
-	id: string,
-	model: ModelsDevModel,
-	endpoint: Pick<Model<Api>, "api" | "provider" | "baseUrl">,
-): Model<Api> {
-	return { id, name: model.name || id, ...endpoint, ...getModelsDevMetadata(model) };
 }
 
 // OpenAI bills a GPT-5.4/5.5/5.6 request whose total input exceeds 272k tokens at the
@@ -427,23 +428,15 @@ function mergeThinkingLevelMap(model: Model<any>, map: NonNullable<Model<any>["t
 	model.thinkingLevelMap = { ...model.thinkingLevelMap, ...map };
 }
 
-function getTogetherCompat(modelId: string, reasoning: boolean): OpenAICompletionsCompat {
-	if (!reasoning) return TOGETHER_BASE_COMPAT;
-	if (TOGETHER_REASONING_EFFORT_MODELS.has(modelId)) return TOGETHER_REASONING_EFFORT_COMPAT;
-	if (TOGETHER_TOGGLE_REASONING_EFFORT_MODELS.has(modelId)) return TOGETHER_TOGGLE_REASONING_EFFORT_COMPAT;
-	if (TOGETHER_REASONING_ONLY_MODELS.has(modelId)) return TOGETHER_BASE_COMPAT;
-	return TOGETHER_TOGGLE_REASONING_COMPAT;
-}
-
-function getTogetherThinkingLevelMap(
-	modelId: string,
-	reasoning: boolean,
-): NonNullable<Model<any>["thinkingLevelMap"]> | undefined {
-	if (!reasoning) return undefined;
-	if (TOGETHER_REASONING_EFFORT_MODELS.has(modelId)) return { ...TOGETHER_REASONING_EFFORT_LEVEL_MAP };
-	if (TOGETHER_TOGGLE_REASONING_EFFORT_MODELS.has(modelId)) return { ...TOGETHER_DEEPSEEK_V4_THINKING_LEVEL_MAP };
-	if (TOGETHER_REASONING_ONLY_MODELS.has(modelId)) return { ...TOGETHER_FIXED_REASONING_LEVEL_MAP };
-	return { ...TOGETHER_TOGGLE_REASONING_LEVEL_MAP };
+function togetherReasoning(modelId: string, reasoning: boolean): Pick<Model<"openai-completions">, "compat" | "thinkingLevelMap"> {
+	if (!reasoning) return { compat: TOGETHER_BASE_COMPAT };
+	if (TOGETHER_REASONING_EFFORT_MODELS.has(modelId))
+		return { compat: TOGETHER_REASONING_EFFORT_COMPAT, thinkingLevelMap: { ...TOGETHER_REASONING_EFFORT_LEVEL_MAP } };
+	if (TOGETHER_TOGGLE_REASONING_EFFORT_MODELS.has(modelId))
+		return { compat: TOGETHER_TOGGLE_REASONING_EFFORT_COMPAT, thinkingLevelMap: { ...TOGETHER_DEEPSEEK_V4_THINKING_LEVEL_MAP } };
+	if (TOGETHER_REASONING_ONLY_MODELS.has(modelId))
+		return { compat: TOGETHER_BASE_COMPAT, thinkingLevelMap: { ...TOGETHER_FIXED_REASONING_LEVEL_MAP } };
+	return { compat: TOGETHER_TOGGLE_REASONING_COMPAT, thinkingLevelMap: { ...TOGETHER_TOGGLE_REASONING_LEVEL_MAP } };
 }
 
 function supportsOpenAiXhigh(modelId: string): boolean {
@@ -464,6 +457,10 @@ function isOpenAiGpt56(modelId: string): boolean {
 /** GPT-6 (Astra first, 2026-09-03 in Codex's bundled catalogue): the Responses Lite family continues. */
 function isOpenAiGpt6(modelId: string): boolean {
 	return /(?:^|[^0-9.])gpt-6(?:[.-]|$)/u.test(modelId);
+}
+
+function isOpenAiGpt5Or6(modelId: string): boolean {
+	return modelId.startsWith("gpt-5") || isOpenAiGpt6(modelId);
 }
 
 function isOpenAiResponsesLiteFamily(modelId: string): boolean {
@@ -518,7 +515,7 @@ function mergeAnthropicMessagesCompat(model: Model<Api>, compat: AnthropicMessag
 }
 
 function applyThinkingLevelMetadata(model: Model<any>, modelId = model.id): void {
-	const isGpt5Or6 = modelId.startsWith("gpt-5") || isOpenAiGpt6(modelId);
+	const isGpt5Or6 = isOpenAiGpt5Or6(modelId);
 	if (
 		(model.api === "openai-responses" || model.api === "azure-openai-responses") &&
 		isGpt5Or6
@@ -852,49 +849,31 @@ async function fetchAiGatewayModels(): Promise<Model<any>[]> {
 	}
 }
 
-export async function loadModelsDevData(): Promise<Model<any>[]> {
+export async function loadModelsDevData(): Promise<Model<Api>[]> {
 	try {
 		console.log("Fetching models from models.dev API...");
 		const response = await fetchModelCatalogResponse("https://models.dev/api.json");
 		const data = await response.json() as Record<string, { models?: Record<string, ModelsDevModel> }>;
 
-		const models: Model<any>[] = [];
-
-		// Process Amazon Bedrock models
-		if (data["amazon-bedrock"]?.models) {
-			for (const [modelId, model] of Object.entries(data["amazon-bedrock"].models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-				if (BEDROCK_INFERENCE_PROFILE_ONLY_MODEL_IDS.has(modelId)) continue;
-
-				const id = modelId;
-
-				if (id.startsWith("ai21.jamba")) {
-					// These models doesn't support tool use in streaming mode
-					continue;
-				}
-
-				if (id.startsWith("mistral.mistral-7b-instruct-v0")) {
-					// These models doesn't support system messages
-					continue;
-				}
-
-				models.push({
-					id,
-					name: m.name || id,
-					api: "bedrock-converse-stream" as const,
-					provider: "amazon-bedrock" as const,
-					baseUrl: getBedrockBaseUrl(id),
-					reasoning: m.reasoning === true,
-					input: (m.modalities?.input?.includes("image") ? ["text", "image"] : ["text"]) as ("text" | "image")[],
-					cost: getModelsDevCost(m.cost),
-					contextWindow: m.limit?.context || 4096,
-					maxTokens: m.limit?.output || 4096,
-				});
+		const models: Model<Api>[] = [];
+		function addProvider(endpoint: Pick<Model<Api>, "api" | "provider" | "baseUrl" | "compat">, source: string = endpoint.provider) {
+			for (const [id, model] of toolModels(data[source]?.models)) {
+				models.push({ ...modelFields(id, model), ...endpoint });
 			}
 		}
 
-		// These feeds share the exact models.dev projection; retain the original provider order.
+		for (const [id, model] of toolModels(data["amazon-bedrock"]?.models)) {
+			if (BEDROCK_INFERENCE_PROFILE_ONLY_MODEL_IDS.has(id)) continue;
+			if (id.startsWith("ai21.jamba")) continue; // Tool streaming is unavailable.
+			if (id.startsWith("mistral.mistral-7b-instruct-v0")) continue; // No system messages.
+			models.push({
+				...modelFields(id, model),
+				api: "bedrock-converse-stream",
+				provider: "amazon-bedrock",
+				baseUrl: getBedrockBaseUrl(id),
+			});
+		}
+
 		for (const [provider, api, baseUrl] of [
 			["anthropic", "anthropic-messages", "https://api.anthropic.com"],
 			["google", "google-generative-ai", "https://generativelanguage.googleapis.com/v1beta"],
@@ -902,214 +881,118 @@ export async function loadModelsDevData(): Promise<Model<any>[]> {
 			["groq", "openai-completions", "https://api.groq.com/openai/v1"],
 			["cerebras", "openai-completions", "https://api.cerebras.ai/v1"],
 		] as const) {
-			for (const [modelId, model] of Object.entries(data[provider]?.models ?? {})) {
-				if (model.tool_call !== true) continue;
-				models.push(createModelsDevCatalogEntry(modelId, model, { api, provider, baseUrl }));
-			}
+			addProvider({ api, provider, baseUrl });
 		}
-
-		// Process Cloudflare Workers AI models
-		if (data["cloudflare-workers-ai"]?.models) {
-			for (const [modelId, model] of Object.entries(data["cloudflare-workers-ai"].models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "openai-completions",
-					provider: "cloudflare-workers-ai",
-					baseUrl: CLOUDFLARE_WORKERS_AI_BASE_URL,
-					...getModelsDevMetadata(m),
-					compat: { sendSessionAffinityHeaders: true },
-				});
-			}
-		}
+		addProvider({
+			provider: "cloudflare-workers-ai",
+			api: "openai-completions",
+			baseUrl: CLOUDFLARE_WORKERS_AI_BASE_URL,
+			compat: { sendSessionAffinityHeaders: true },
+		});
 
 		// Process Cloudflare AI Gateway models
-		if (data["cloudflare-ai-gateway"]?.models) {
-			for (const [prefixedId, model] of Object.entries(data["cloudflare-ai-gateway"].models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
+		for (const [prefixedId, m] of toolModels(data["cloudflare-ai-gateway"]?.models)) {
+			const slashIdx = prefixedId.indexOf("/");
+			if (slashIdx === -1) continue;
+			const upstream = prefixedId.slice(0, slashIdx);
+			const nativeId = prefixedId.slice(slashIdx + 1);
 
-				const slashIdx = prefixedId.indexOf("/");
-				if (slashIdx === -1) continue;
-				const upstream = prefixedId.slice(0, slashIdx);
-				const nativeId = prefixedId.slice(slashIdx + 1);
-
-				let api: "anthropic-messages" | "openai-completions" | "openai-responses";
-				let baseUrl: string;
-				let id: string;
-				if (upstream === "openai") {
-					api = "openai-responses";
-					baseUrl = CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL;
-					id = nativeId;
-				} else if (upstream === "anthropic") {
-					api = "anthropic-messages";
-					baseUrl = CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL;
-					id = normalizeCloudflareAnthropicModelId(nativeId);
-				} else if (upstream === "workers-ai") {
-					api = "openai-completions";
-					baseUrl = CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL;
-					id = prefixedId;
-				} else {
-					continue;
-				}
-
-				// workers-ai/* through the gateway forwards x-session-affinity to
-				// the underlying Workers AI runtime for prefix-cache routing.
-				const compat = upstream === "workers-ai" ? { sendSessionAffinityHeaders: true } : undefined;
-
-				models.push({
-					id,
-					name: m.name || id,
-					api,
-					provider: "cloudflare-ai-gateway",
-					baseUrl,
-					...getModelsDevMetadata(m),
-					...(compat ? { compat } : {}),
-				});
+			let api: "anthropic-messages" | "openai-completions" | "openai-responses";
+			let baseUrl: string;
+			let id: string;
+			if (upstream === "openai") {
+				api = "openai-responses";
+				baseUrl = CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL;
+				id = nativeId;
+			} else if (upstream === "anthropic") {
+				api = "anthropic-messages";
+				baseUrl = CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL;
+				id = normalizeCloudflareAnthropicModelId(nativeId);
+			} else if (upstream === "workers-ai") {
+				api = "openai-completions";
+				baseUrl = CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL;
+				id = prefixedId;
+			} else {
+				continue;
 			}
+
+			// workers-ai/* through the gateway forwards x-session-affinity to
+			// the underlying Workers AI runtime for prefix-cache routing.
+			const compat = upstream === "workers-ai" ? { sendSessionAffinityHeaders: true } : undefined;
+
+			models.push({
+				...modelFields(id, m),
+				api,
+				provider: "cloudflare-ai-gateway",
+				baseUrl,
+				...(compat ? { compat } : {}),
+			});
 		}
 
-		// Process xAi models
-		if (data.xai?.models) {
-			for (const [modelId, model] of Object.entries(data.xai.models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-				if (XAI_BUILTIN_EXCLUDED_MODEL_IDS.has(modelId)) continue;
-				const useResponsesApi = XAI_RESPONSES_MODEL_IDS.has(modelId);
+		for (const [modelId, m] of toolModels(data.xai?.models)) {
+			if (XAI_BUILTIN_EXCLUDED_MODEL_IDS.has(modelId)) continue;
+			const useResponsesApi = XAI_RESPONSES_MODEL_IDS.has(modelId);
 
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: useResponsesApi ? "openai-responses" : "openai-completions",
-					provider: "xai",
-					baseUrl: "https://api.x.ai/v1",
-					...(useResponsesApi ? { compat: { ...XAI_RESPONSES_COMPAT } } : {}),
-					...getModelsDevMetadata(m),
-				});
-			}
+			models.push({
+				...modelFields(modelId, m),
+				api: useResponsesApi ? "openai-responses" : "openai-completions",
+				provider: "xai",
+				baseUrl: "https://api.x.ai/v1",
+				...(useResponsesApi ? { compat: { ...XAI_RESPONSES_COMPAT } } : {}),
+			});
 		}
 
-		// Process zAi models
-		if (data["zai-coding-plan"]?.models) {
-			for (const [modelId, model] of Object.entries(data["zai-coding-plan"].models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-				const supportsImage = m.modalities?.input?.includes("image");
-
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "openai-completions",
-					provider: "zai",
-					baseUrl: "https://api.z.ai/api/coding/paas/v4",
-					reasoning: m.reasoning === true,
-					input: supportsImage ? ["text", "image"] : ["text"],
-					cost: getModelsDevCost(m.cost),
-					compat: {
-						supportsDeveloperRole: false,
-						thinkingFormat: "zai",
-						...(!ZAI_TOOL_STREAM_UNSUPPORTED_MODELS.has(modelId) ? { zaiToolStream: true } : {}),
-					},
-					contextWindow: m.limit?.context || 4096,
-					maxTokens: m.limit?.output || 4096,
-				});
-			}
+		for (const [modelId, m] of toolModels(data["zai-coding-plan"]?.models)) {
+			models.push({
+				...modelFields(modelId, m),
+				api: "openai-completions",
+				provider: "zai",
+				baseUrl: "https://api.z.ai/api/coding/paas/v4",
+				compat: {
+					supportsDeveloperRole: false,
+					thinkingFormat: "zai",
+					...(!ZAI_TOOL_STREAM_UNSUPPORTED_MODELS.has(modelId) ? { zaiToolStream: true } : {}),
+				},
+			});
 		}
 
-		// Process Mistral models
-		if (data.mistral?.models) {
-			for (const [modelId, model] of Object.entries(data.mistral.models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-
-				models.push(createModelsDevCatalogEntry(modelId, m, {
-					api: "mistral-conversations",
-					provider: "mistral",
-					baseUrl: "https://api.mistral.ai",
-				}));
-			}
-		}
-
-		// Process Hugging Face models
-		if (data.huggingface?.models) {
-			for (const [modelId, model] of Object.entries(data.huggingface.models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "openai-completions",
-					provider: "huggingface",
-					baseUrl: "https://router.huggingface.co/v1",
-					reasoning: m.reasoning === true,
-					input: m.modalities?.input?.includes("image") ? ["text", "image"] : ["text"],
-					cost: getModelsDevCost(m.cost),
-					compat: {
-						supportsDeveloperRole: false,
-					},
-					contextWindow: m.limit?.context || 4096,
-					maxTokens: m.limit?.output || 4096,
-				});
-			}
-		}
-
-		// Process Fireworks models
-		if (data["fireworks-ai"]?.models) {
-			for (const [modelId, model] of Object.entries(data["fireworks-ai"].models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "anthropic-messages",
-					provider: "fireworks",
-					// Fireworks Anthropic-compatible API - SDK appends /v1/messages
-					baseUrl: "https://api.fireworks.ai/inference",
-					...getModelsDevMetadata(m),
-					// Fireworks prompt caching uses automatic prefix matching + session affinity.
-					// x-session-affinity routes requests to the same replica for cache hits.
-					// cache_control on tools and eager_input_streaming are not supported.
-					// See: https://docs.fireworks.ai/tools-sdks/anthropic-compatibility
-					compat: {
-						sendSessionAffinityHeaders: true,
-						supportsEagerToolInputStreaming: false,
-						supportsCacheControlOnTools: false,
-						supportsLongCacheRetention: false,
-					},
-				});
-			}
-		}
+		addProvider({
+			provider: "mistral",
+			api: "mistral-conversations",
+			baseUrl: "https://api.mistral.ai",
+		});
+		addProvider({
+			provider: "huggingface",
+			api: "openai-completions",
+			baseUrl: "https://router.huggingface.co/v1",
+			compat: { supportsDeveloperRole: false },
+		});
+		// Fireworks handles prompt caching automatically and rejects explicit tool cache controls.
+		addProvider({
+			provider: "fireworks",
+			api: "anthropic-messages",
+			baseUrl: "https://api.fireworks.ai/inference",
+			compat: {
+				sendSessionAffinityHeaders: true,
+				supportsEagerToolInputStreaming: false,
+				supportsCacheControlOnTools: false,
+				supportsLongCacheRetention: false,
+			},
+		}, "fireworks-ai");
 
 		// Process Together AI models
 		const togetherProvider = data.together ?? data.togetherai ?? data["together-ai"];
-		if (togetherProvider?.models) {
-			for (const [modelId, model] of Object.entries(togetherProvider.models)) {
-				const m = model as ModelsDevModel & { status?: string };
-				if (m.tool_call !== true) continue;
-				if (m.status === "deprecated") continue;
+		for (const [modelId, m] of toolModels(togetherProvider?.models)) {
+			if (m.status === "deprecated") continue;
 
-				const reasoning = m.reasoning === true;
-				const thinkingLevelMap = getTogetherThinkingLevelMap(modelId, reasoning);
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "openai-completions",
-					provider: "together",
-					baseUrl: TOGETHER_BASE_URL,
-					reasoning,
-					...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-					input: m.modalities?.input?.includes("image") ? ["text", "image"] : ["text"],
-					cost: getModelsDevCost(m.cost),
-					compat: getTogetherCompat(modelId, reasoning),
-					contextWindow: m.limit?.context || 4096,
-					maxTokens: m.limit?.output || 4096,
-				});
-			}
+			const fields = modelFields(modelId, m);
+			models.push({
+				...fields,
+				api: "openai-completions",
+				provider: "together",
+				baseUrl: TOGETHER_BASE_URL,
+				...togetherReasoning(modelId, fields.reasoning),
+			});
 		}
 
 		// Process OpenCode models (Zen and Go)
@@ -1124,12 +1007,7 @@ export async function loadModelsDevData(): Promise<Model<any>[]> {
 		] as const;
 
 		for (const variant of opencodeVariants) {
-			const variantModels = data[variant.key]?.models;
-			if (!variantModels) continue;
-
-			for (const [modelId, model] of Object.entries(variantModels)) {
-				const m = model as ModelsDevModel & { status?: string };
-				if (m.tool_call !== true) continue;
+			for (const [modelId, m] of toolModels(data[variant.key]?.models)) {
 				if (m.status === "deprecated") continue;
 
 				const npm = m.provider?.npm;
@@ -1192,123 +1070,95 @@ export async function loadModelsDevData(): Promise<Model<any>[]> {
 				}
 
 				models.push({
-					id: modelId,
-					name: m.name || modelId,
+					...modelFields(modelId, m),
 					api,
 					provider: variant.provider,
 					baseUrl,
-					reasoning: m.reasoning === true,
-					input: m.modalities?.input?.includes("image") ? ["text", "image"] : ["text"],
-					cost: getModelsDevCost(m.cost),
 					...(compat ? { compat } : {}),
-					contextWindow: m.limit?.context || 4096,
-					maxTokens: m.limit?.output || 4096,
 				});
 			}
 		}
 
 		// Process GitHub Copilot models
-		if (data["github-copilot"]?.models) {
-			for (const [modelId, model] of Object.entries(data["github-copilot"].models)) {
-				const m = model as ModelsDevModel & { status?: string };
-				if (m.tool_call !== true) continue;
-				if (m.status === "deprecated") continue;
+		for (const [modelId, m] of toolModels(data["github-copilot"]?.models)) {
+			if (m.status === "deprecated") continue;
 
-				// Claude 4.x and 5.x models route to Anthropic Messages API.
-				const isCopilotClaude = /^claude-(fable|haiku|sonnet|opus)-[45]([.-]|$)/.test(modelId);
-				// GPT-5/6, OSWE, and MAI-Code models use the Responses endpoint.
-				const needsResponsesApi =
-					modelId.startsWith("gpt-5") || isOpenAiGpt6(modelId) || modelId.startsWith("oswe") || modelId.startsWith("mai-");
+			// Claude 4.x and 5.x models route to Anthropic Messages API.
+			const isCopilotClaude = /^claude-(fable|haiku|sonnet|opus)-[45]([.-]|$)/.test(modelId);
+			// GPT-5/6, OSWE, and MAI-Code models use the Responses endpoint.
+			const needsResponsesApi =
+				isOpenAiGpt5Or6(modelId) || modelId.startsWith("oswe") || modelId.startsWith("mai-");
 
-				const api: Api = isCopilotClaude
-					? "anthropic-messages"
-					: needsResponsesApi
-						? "openai-responses"
-						: "openai-completions";
+			const api: Api = isCopilotClaude
+				? "anthropic-messages"
+				: needsResponsesApi
+					? "openai-responses"
+					: "openai-completions";
 
-				const anthropicCompat =
-					api === "anthropic-messages" ? getAnthropicMessagesCompat("github-copilot", modelId) : undefined;
+			const anthropicCompat =
+				api === "anthropic-messages" ? getAnthropicMessagesCompat("github-copilot", modelId) : undefined;
 
-				const copilotModel: Model<any> = {
-					id: modelId,
-					name: m.name || modelId,
-					api,
-					provider: "github-copilot",
-					baseUrl: "https://api.individual.githubcopilot.com",
-					reasoning: m.reasoning === true,
-					input: m.modalities?.input?.includes("image") ? ["text", "image"] : ["text"],
-					cost: getModelsDevCost(m.cost),
-					contextWindow: m.limit?.context || 128000,
-					maxTokens: m.limit?.output || 8192,
-					headers: { ...COPILOT_STATIC_HEADERS },
-					...(anthropicCompat ? { compat: anthropicCompat } : {}),
-					// compat only applies to openai-completions
-					...(api === "openai-completions" ? {
-						compat: {
-							supportsStore: false,
-							supportsDeveloperRole: false,
-							supportsReasoningEffort: false,
-						},
-					} : {}),
-				};
-
-				models.push(copilotModel);
-			}
+			models.push({
+				...modelFields(modelId, m),
+				api,
+				provider: "github-copilot",
+				baseUrl: "https://api.individual.githubcopilot.com",
+				contextWindow: m.limit?.context || 128000,
+				maxTokens: m.limit?.output || 8192,
+				headers: { ...COPILOT_STATIC_HEADERS },
+				...(anthropicCompat ? { compat: anthropicCompat } : {}),
+				// compat only applies to openai-completions
+				...(api === "openai-completions" ? {
+					compat: {
+						supportsStore: false,
+						supportsDeveloperRole: false,
+						supportsReasoningEffort: false,
+					},
+				} : {}),
+			});
 		}
 
 		// Process MiniMax models
 		const minimaxVariants = [
-			{ key: "minimax", provider: "minimax", baseUrl: "https://api.minimax.io/anthropic" },
-			{ key: "minimax-cn", provider: "minimax-cn", baseUrl: "https://api.minimaxi.com/anthropic" },
+			{ provider: "minimax", baseUrl: "https://api.minimax.io/anthropic" },
+			{ provider: "minimax-cn", baseUrl: "https://api.minimaxi.com/anthropic" },
 		] as const;
 
-		for (const { key, provider, baseUrl } of minimaxVariants) {
-			if (data[key]?.models) {
-				for (const [modelId, model] of Object.entries(data[key].models)) {
-					const m = model as ModelsDevModel;
-					if (m.tool_call !== true) continue;
-
-					models.push(createModelsDevCatalogEntry(modelId, m, { api: "anthropic-messages", provider, baseUrl }));
-				}
-			}
+		for (const { provider, baseUrl } of minimaxVariants) {
+			addProvider({ api: "anthropic-messages", provider, baseUrl });
 		}
 
 		// Process Kimi For Coding models
 		const kimiData = data["kimi-for-coding"] || data["kimi-code-plan-global"] || data["kimi-code-plan-cn"];
 		if (kimiData?.models) {
-			const kimiModels = kimiData.models as Record<string, ModelsDevModel>;
+			const kimiModels = kimiData.models;
 			const hasCanonicalModel = Object.hasOwn(kimiModels, "kimi-for-coding");
 
 			const kimiAliases = new Set(["k2p5", "k2p6"]);
 
-			for (const [modelId, model] of Object.entries(kimiModels)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
+			for (const [modelId, m] of toolModels(kimiModels)) {
 				// models.dev may expose versioned aliases (e.g. k2p5/k2p6).
 				// Normalize aliases to the canonical model id and drop duplicates when canonical exists.
-				if (kimiAliases.has(modelId) && hasCanonicalModel) continue;
-
-				const normalizedId = kimiAliases.has(modelId) ? "kimi-for-coding" : modelId;
-				const normalizedName = kimiAliases.has(modelId) ? "Kimi For Coding" : m.name || normalizedId;
+				const alias = kimiAliases.has(modelId);
+				if (alias && hasCanonicalModel) continue;
 
 				models.push({
-					id: normalizedId,
-					name: normalizedName,
+					...modelFields(modelId, m),
+					...(alias ? { id: "kimi-for-coding", name: "Kimi For Coding" } : {}),
 					api: "anthropic-messages",
 					provider: "kimi-coding",
 					// Kimi For Coding's Anthropic-compatible API - SDK appends /v1/messages
 					baseUrl: "https://api.kimi.com/coding",
 					headers: { ...KIMI_STATIC_HEADERS },
 					compat: { authFormat: "bearer" },
-					...getModelsDevMetadata(m),
 				});
 			}
 		}
 
 		// Process Moonshot AI models
 		const moonshotVariants = [
-			{ key: "moonshotai", provider: "moonshotai", baseUrl: "https://api.moonshot.ai/v1" },
-			{ key: "moonshotai-cn", provider: "moonshotai-cn", baseUrl: "https://api.moonshot.cn/v1" },
+			{ provider: "moonshotai", baseUrl: "https://api.moonshot.ai/v1" },
+			{ provider: "moonshotai-cn", baseUrl: "https://api.moonshot.cn/v1" },
 		] as const;
 		const moonshotCompat: OpenAICompletionsCompat = {
 			supportsStore: false,
@@ -1318,18 +1168,8 @@ export async function loadModelsDevData(): Promise<Model<any>[]> {
 			supportsStrictMode: false,
 		};
 
-		for (const { key, provider, baseUrl } of moonshotVariants) {
-			if (!data[key]?.models) continue;
-
-			for (const [modelId, model] of Object.entries(data[key].models)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-
-				models.push({
-					...createModelsDevCatalogEntry(modelId, m, { api: "openai-completions", provider, baseUrl }),
-					compat: moonshotCompat,
-				});
-			}
+		for (const { provider, baseUrl } of moonshotVariants) {
+			addProvider({ api: "openai-completions", provider, baseUrl, compat: moonshotCompat });
 		}
 
 		// Process Xiaomi MiMo models
@@ -1347,43 +1187,23 @@ export async function loadModelsDevData(): Promise<Model<any>[]> {
 			{ provider: "xiaomi-token-plan-sgp", baseUrl: "https://token-plan-sgp.xiaomimimo.com/v1" },
 		] as const;
 
-		if (data.xiaomi?.models) {
-			for (const { provider, baseUrl } of xiaomiVariants) {
-				for (const [modelId, model] of Object.entries(data.xiaomi.models)) {
-					const m = model as ModelsDevModel;
-					if (m.tool_call !== true) continue;
-					if (provider.startsWith("xiaomi-token-plan-") && modelId === "mimo-v2-flash") continue;
+		for (const { provider, baseUrl } of xiaomiVariants) {
+			for (const [modelId, m] of toolModels(data.xiaomi?.models)) {
+				if (provider.startsWith("xiaomi-token-plan-") && modelId === "mimo-v2-flash") continue;
 
-					models.push({
-						id: modelId,
-						name: m.name || modelId,
-						api: "openai-completions",
-						provider,
-						baseUrl,
-						compat: xiaomiCompat,
-						...getModelsDevMetadata(m),
-					});
-				}
+				models.push({
+					...modelFields(modelId, m),
+					api: "openai-completions",
+					provider,
+					baseUrl,
+					compat: xiaomiCompat,
+				});
 			}
 		}
 
 		// Alibaba Cloud Model Studio Token Plan exposes the same OpenAI-compatible catalog in two regions.
 		for (const { source, provider, baseUrl } of QWEN_TOKEN_PLAN_VARIANTS) {
-			const providerModels = data[source]?.models;
-			if (!providerModels) continue;
-			for (const [modelId, model] of Object.entries(providerModels)) {
-				const m = model as ModelsDevModel;
-				if (m.tool_call !== true) continue;
-				models.push({
-					id: modelId,
-					name: m.name || modelId,
-					api: "openai-completions",
-					provider,
-					baseUrl,
-					compat: QWEN_TOKEN_PLAN_COMPAT,
-					...getModelsDevMetadata(m),
-				});
-			}
+			addProvider({ api: "openai-completions", provider, baseUrl, compat: QWEN_TOKEN_PLAN_COMPAT }, source);
 		}
 
 		console.log(`Loaded ${models.length} tool-capable models from models.dev`);

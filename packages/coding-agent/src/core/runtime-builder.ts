@@ -12,8 +12,8 @@
  * {@link ExtensionRunner}, the agent's tool/system-prompt state, the base system prompt, the
  * resource loader, the session/settings managers, the model registry, the profile tool filter and
  * its warning sinks, the requested-active-tool-names request, the memory subsystem, and the many
- * host callbacks the rebuilt tools/runtime are wired to — is reached through narrow deps accessors
- * that read and write the SAME storage the host owns today.
+ * host callbacks the rebuilt tools/runtime are wired to — is reached through owner ports and host
+ * accessors that read and write the SAME storage the host owns today.
  *
  * Snapshot-ownership boundary (deliberate, load-bearing for reload safety): the reload snapshot
  * spans state owned by OTHER collaborators — the extension runner and its ref, `agent.state.tools`
@@ -26,7 +26,7 @@
  *
  * Host-binding boundary (deliberate): `_bindExtensionCore` — which exposes the SESSION's own public
  * surface (sendMessage, setModel, compact, abort, reload, …) to the extension runner — stays
- * host-side and is invoked from {@link buildRuntime} via {@link RuntimeBuilderDeps.bindExtensionCore};
+ * host-side and is invoked from {@link buildRuntime} via {@link ExtensionBindingController.bindExtensionCore};
  * it is host identity, not build logic, and moving it would only re-export ~30 host methods through
  * deps to hand them straight back. The host keeps one-line delegations for the public reload /
  * load / unload / reconcile API and for `getAllTools` / `getToolDefinition`; its internal callers
@@ -87,11 +87,6 @@ import { SELF_COMPACT_TOOL_NAME } from "./compaction/self-compaction.ts";
 import type { SelfCompactionView } from "./compaction/self-compaction-controller.ts";
 import { readScoutCitedFile } from "./context/cited-file-reader.ts";
 import type { ArtifactStore } from "./context/context-artifacts.ts";
-import type {
-	MemoryPromptInclusionReport,
-	MemoryRetrievalDiagnostics,
-	TranscriptMemoryDiagnostics,
-} from "./context/memory-diagnostics.ts";
 import type { ContextGcReport } from "./context-gc.ts";
 import { captureSessionAccountingOrigin } from "./cost/accounting-origin.ts";
 import { DEFAULT_ACTIVE_TOOL_NAMES, mapToolNamesForPlatform } from "./default-tool-surface.ts";
@@ -104,6 +99,7 @@ import { PeerReviewController } from "./expert-routing/peer-review.ts";
 import { capturePeerReviewContext, filterAdditionalVerificationScopes } from "./expert-routing/peer-review-context.ts";
 import { peerReportFindingGroups } from "./expert-routing/peer-review-contract.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
+import type { ExtensionBindingController } from "./extension-binding-controller.ts";
 import type { ExtensionImportAuthority } from "./extension-import-authority.ts";
 import { type ContinuousChatAudit, createCoreDiagnosticsToolDefinitions } from "./extensions/builtin.ts";
 import {
@@ -135,9 +131,7 @@ import {
 import { runSessionRequirementCheck, sessionRequirementCheckViolation } from "./goals/session-requirement-check.ts";
 import { createImprovementLoopTool } from "./improvement-loop.ts";
 import { settleIndependentLifecycle } from "./lifecycle-settlement.ts";
-import type { KnowledgeCollectionStatus } from "./memory/knowledge-collector.ts";
-import type { MemoryManager } from "./memory/memory-manager.ts";
-import type { MemoryControllerReloadSnapshot } from "./memory-controller.ts";
+import type { MemoryController, MemoryControllerReloadSnapshot } from "./memory-controller.ts";
 import type { LaneWorkerRefusal } from "./model-capability.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import { requestAuthOrThrow } from "./model-registry-contract.ts";
@@ -151,7 +145,7 @@ import { resolvePipelineDefinitionForRun } from "./pipelines/discover.ts";
 import { resolveActiveProjectPipelineRun } from "./pipelines/run-state.ts";
 import type { PipelineRun } from "./pipelines/types.ts";
 import { PROACTIVITY_TOOL_NAME } from "./proactivity/proactivity-tool.ts";
-import type { ProfileFilterReloadSnapshot } from "./profile-filter-controller.ts";
+import type { ProfileFilterController, ProfileFilterReloadSnapshot } from "./profile-filter-controller.ts";
 import { buildGoalProofSheet } from "./proof/goal-proof-sheet.ts";
 import { proofSheetsAwaitingReview } from "./proof/review-gauge.ts";
 import { assertReloadQuiescent } from "./reload-blockers.ts";
@@ -419,26 +413,19 @@ export interface RuntimeBuilderDeps
 	/** Private path scope a session that is not a worker process asked for (a worker process always has one). */
 	getPrivatePathScope?(): SessionPrivatePathScope | undefined;
 	getExcludedToolNames(): Set<string> | undefined;
-	/** Re-derive the profile tool filter from freshly reloaded settings (reload only). */
-	deriveToolProfileFilter(): Required<ResourceProfileFilterSettings>;
-	/** True when a tool/command name survives the active profile's allow/block + user allow/exclude. */
-	isToolOrCommandAllowedByProfile(name: string): boolean;
-	/** Import-boundary decision for an exact owner load or an automatic profile-driven load. */
-	isExtensionPathAllowed(path: string, authority: ExtensionImportAuthority, baseDir?: string): boolean;
-	/** Filter the loaded extensions through the active resource profile (records inert/denied warnings host-side). */
-	filterExtensionsForRuntime(extensions: Extension[], explicitLiveExtensionPaths?: ReadonlySet<string>): Extension[];
+	/** Lazy because the profile owner is constructed after this builder. */
+	profileFilter(): Pick<
+		ProfileFilterController,
+		| "deriveToolProfileFilter"
+		| "isExtensionPathAllowed"
+		| "filterExtensionsForRuntime"
+		| "createReloadSnapshot"
+		| "restoreReloadSnapshot"
+		| "reapplyActiveProfileModelSettings"
+	>;
 	/** Sink for the unbound-profile-tool-grant warnings surfaced in /context. */
 	setUnboundToolGrantWarnings(warnings: string[]): void;
 	getUnboundToolGrantWarnings(): string[];
-	/**
-	 * Optional sink for delegate provider-prompt-guideline bounding diagnostics (a guideline dropped
-	 * or truncated to fit the provider prompt budget), surfaced in /context alongside the other
-	 * construction-time tool diagnostics above. Optional so embeddings/tests that hand-build
-	 * RuntimeBuilderDeps without this seam keep working; the diagnostic is then silently dropped
-	 * rather than required for correct delegate operation.
-	 */
-	createProfileFilterReloadSnapshot(): ProfileFilterReloadSnapshot;
-	restoreProfileFilterReloadSnapshot(snapshot: ProfileFilterReloadSnapshot): void;
 
 	/** Currently-active tool names (reads agent.state.tools; the pre-filter fallback for a rebuild). */
 	getActiveToolNames(): string[];
@@ -448,14 +435,11 @@ export interface RuntimeBuilderDeps
 	normalizePromptSnippet(text: string | undefined): string | undefined;
 	normalizePromptGuidelines(guidelines: string[] | undefined): string[];
 
-	/** Wire the session's own public surface into a freshly-built runner (host identity; stays host-side). */
-	bindExtensionCore(runner: ExtensionRunner): void;
-	/** Re-apply UI context / mode / command-context / error subscription to a runner. */
-	applyExtensionBindings(runner: ExtensionRunner): void;
-	/** Re-run resource discovery for the active extensions (reload only). */
-	extendResourcesFromExtensions(reason: "startup" | "reload"): Promise<void>;
-	/** Re-apply the active profile's model/thinking from reloaded settings (reload only). */
-	reapplyActiveProfileModelSettings(assertCurrent?: () => void): Promise<void>;
+	/** Lazy because the binding owner is constructed after this builder. */
+	extensionBinding(): Pick<
+		ExtensionBindingController,
+		"bindExtensionCore" | "applyExtensionBindings" | "extendResourcesFromExtensions"
+	>;
 	/** Notify extensions-changed listeners after a single-extension live op. */
 	notifyExtensionsChanged(): void;
 
@@ -483,24 +467,19 @@ export interface RuntimeBuilderDeps
 	/** Lazily resolve durable image storage only for a persisted/configured session. */
 	getSessionImageStore(): Pick<SessionImageStore, "retainContent"> | undefined;
 
-	/** Live memory manager — its provider tools join the registry. */
-	getMemoryManager(): MemoryManager;
-	/** Memory retrieval + prompt-inclusion diagnostics for the core diagnostics tool. */
-	getMemoryAuditDiagnostics(): {
-		retrieval: MemoryRetrievalDiagnostics;
-		promptInclusion: MemoryPromptInclusionReport;
-		transcript: TranscriptMemoryDiagnostics;
-		knowledge: KnowledgeCollectionStatus;
-	};
+	/** Memory owns provider tools, diagnostics and reload activation/rollback. */
+	readonly memory: Pick<
+		MemoryController,
+		| "getMemoryManager"
+		| "getMemoryAuditDiagnostics"
+		| "clearPendingProviders"
+		| "createReloadSnapshot"
+		| "restoreReloadSnapshot"
+		| "initialize"
+	>;
 	getSelfCompactionView?(): SelfCompactionView;
 	/** Under ICM, what the provider wire carries instead of the rebuilt session context; undefined otherwise. */
 	getContinuousChatAudit?(): ContinuousChatAudit | undefined;
-	/** Drop extension-contributed pending memory providers before a reload re-registers them. */
-	clearPendingMemoryProviders(): void;
-	createMemoryReloadSnapshot(): MemoryControllerReloadSnapshot;
-	restoreMemoryReloadSnapshot(snapshot: MemoryControllerReloadSnapshot): void;
-	/** (Re)derive the memory subsystem from reloaded settings/providers. */
-	initializeMemory(): Promise<void>;
 
 	/** Goal-tool state accessors. */
 	getGoalStateSnapshot(): GoalState | undefined;
@@ -1172,7 +1151,7 @@ export class RuntimeBuilder {
 				sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
 			})),
 			// Memory subsystem provider tools (e.g. file-store's `memory` tool).
-			...this.deps
+			...this.deps.memory
 				.getMemoryManager()
 				.getToolDefinitions()
 				.map((definition) => ({
@@ -1363,8 +1342,8 @@ export class RuntimeBuilder {
 				? { allow: [...toolProfileFilter.allow], block: [...toolProfileFilter.block] }
 				: undefined,
 			requestedActiveToolNames: requestedActiveToolNames ? [...requestedActiveToolNames] : undefined,
-			memory: this.deps.createMemoryReloadSnapshot(),
-			profileFilter: this.deps.createProfileFilterReloadSnapshot(),
+			memory: this.deps.memory.createReloadSnapshot(),
+			profileFilter: this.deps.profileFilter().createReloadSnapshot(),
 			unboundToolGrantWarnings: [...this.deps.getUnboundToolGrantWarnings()],
 			baseToolDefinitions: this._baseToolDefinitions,
 			backgroundLaneToolNames: this._backgroundLaneToolNames,
@@ -1389,8 +1368,8 @@ export class RuntimeBuilder {
 		this.deps.setRequestedActiveToolNames(
 			snapshot.requestedActiveToolNames ? [...snapshot.requestedActiveToolNames] : undefined,
 		);
-		this.deps.restoreMemoryReloadSnapshot(snapshot.memory);
-		this.deps.restoreProfileFilterReloadSnapshot(snapshot.profileFilter);
+		this.deps.memory.restoreReloadSnapshot(snapshot.memory);
+		this.deps.profileFilter().restoreReloadSnapshot(snapshot.profileFilter);
 		this.deps.setUnboundToolGrantWarnings([...snapshot.unboundToolGrantWarnings]);
 		// setExtensionRunner restores both _extensionRunner and _extensionRunnerRef.current together
 		// (the same field-then-ref pair the host wrote at every assignment site); nothing reads the
@@ -1409,7 +1388,7 @@ export class RuntimeBuilder {
 		agent.state.systemPrompt = snapshot.agentSystemPrompt;
 		this.deps.setBaseSystemPrompt(snapshot.baseSystemPrompt);
 		this.deps.getSessionManager().branch(snapshot.sessionLeafId);
-		this.deps.applyExtensionBindings(snapshot.extensionRunner);
+		this.deps.extensionBinding().applyExtensionBindings(snapshot.extensionRunner);
 	}
 
 	private _doctorReloadRuntime(): void {
@@ -1769,7 +1748,7 @@ export class RuntimeBuilder {
 					() => this.deps.getActiveToolNames(),
 					() => this.getAllTools(),
 					(messages) => this.deps.getContextGcReport(messages),
-					() => this.deps.getMemoryAuditDiagnostics(),
+					() => this.deps.memory.getMemoryAuditDiagnostics(),
 					() => this.deps.getSelfCompactionView?.(),
 					() => this.deps.getContinuousChatAudit?.(),
 				)) {
@@ -2213,15 +2192,17 @@ export class RuntimeBuilder {
 		this.deps.setExtensionRunner(runner);
 		try {
 			if (options.mutationLease) {
-				options.mutationLease.runCandidateConstruction(runner, () => this.deps.bindExtensionCore(runner));
+				options.mutationLease.runCandidateConstruction(runner, () =>
+					this.deps.extensionBinding().bindExtensionCore(runner),
+				);
 			} else {
-				this.deps.bindExtensionCore(runner);
+				this.deps.extensionBinding().bindExtensionCore(runner);
 			}
 		} catch (error) {
 			offBuildErrors?.();
 			throw error;
 		}
-		this.deps.applyExtensionBindings(runner);
+		this.deps.extensionBinding().applyExtensionBindings(runner);
 
 		const boundLaneKey = getBoundWorktreeLaneKey();
 		const laneWorker = boundLaneKey !== undefined && isWorkerSession();
@@ -2368,7 +2349,7 @@ export class RuntimeBuilder {
 				// reload), the tool filter is held on the session, so without this a live edit to the
 				// active profile's tools allow/block — or switching the active profile — would not
 				// apply on /reload and allowed tools would stay missing.
-				this.deps.setToolProfileFilter(this.deps.deriveToolProfileFilter());
+				this.deps.setToolProfileFilter(this.deps.profileFilter().deriveToolProfileFilter());
 				// Resource discovery must consume this exact settings generation. A second settings read here
 				// could combine profile state from one generation with resources from the next.
 				await writer.runCandidateCallback(previousRunner, () =>
@@ -2383,7 +2364,7 @@ export class RuntimeBuilder {
 				// generation before binding it.
 				for (const extensionPath of this._explicitLiveExtensionPaths) {
 					if (
-						this.deps.isExtensionPathAllowed(extensionPath, "explicit") &&
+						this.deps.profileFilter().isExtensionPathAllowed(extensionPath, "explicit") &&
 						!this.deps.getResourceLoader().getLoadedExtension(extensionPath)
 					) {
 						await this._importExtension(extensionPath, writer);
@@ -2402,7 +2383,7 @@ export class RuntimeBuilder {
 				newRunner = candidateRunner;
 				// Extensions are now bound and their queued providers/models are registered, so a profile may
 				// safely select a model contributed by an extension granted in that same profile generation.
-				await this.deps.reapplyActiveProfileModelSettings(writer.assertCurrent);
+				await this.deps.profileFilter().reapplyActiveProfileModelSettings(writer.assertCurrent);
 				// Model capability and system-prompt/tool exposure must reflect the newly selected model.
 				this.refreshToolRegistry({
 					activeToolNames: rebuild.activeToolNames,
@@ -2412,7 +2393,7 @@ export class RuntimeBuilder {
 				try {
 					this._doctorReloadRuntime();
 					// Reload starts memory providers fresh; loaded extensions re-register below.
-					this.deps.clearPendingMemoryProviders();
+					this.deps.memory.clearPendingProviders();
 					const hasBindings =
 						this.deps.getExtensionUIContext() ||
 						this.deps.getExtensionCommandContextActions() ||
@@ -2421,7 +2402,7 @@ export class RuntimeBuilder {
 					if (hasBindings) {
 						await writer.runCandidateCallback(candidateRunner, async () => {
 							await candidateRunner.emit({ type: "session_start", reason: "reload" });
-							await this.deps.extendResourcesFromExtensions("reload");
+							await this.deps.extensionBinding().extendResourcesFromExtensions("reload");
 						});
 						this._doctorReloadRuntime();
 					}
@@ -2479,7 +2460,7 @@ export class RuntimeBuilder {
 			// generation so repair never runs through stale extension APIs or disposed resources.
 			const acceptedMemoryAttempt = writer.beginCandidateAttempt();
 			try {
-				await writer.runCandidateCallback(newRunner, () => this.deps.initializeMemory());
+				await writer.runCandidateCallback(newRunner, () => this.deps.memory.initialize());
 				this.deps.reconcileLocalRuntimes?.();
 			} finally {
 				// Disposal accepted this generation already. Initialization errors cannot turn its
@@ -2543,7 +2524,9 @@ export class RuntimeBuilder {
 	private _resolveRuntimeExtensions(flags?: ReadonlyMap<string, boolean | string>) {
 		const { extensions: loadedExtensions, runtime } = this.deps.getResourceLoader().getExtensions();
 		if (flags) for (const [name, value] of flags) runtime.flagValues.set(name, value);
-		const extensions = this.deps.filterExtensionsForRuntime(loadedExtensions, this._explicitLiveExtensionPaths);
+		const extensions = this.deps
+			.profileFilter()
+			.filterExtensionsForRuntime(loadedExtensions, this._explicitLiveExtensionPaths);
 		return { loadedExtensions, extensions, runtime };
 	}
 
@@ -2620,8 +2603,8 @@ export class RuntimeBuilder {
 
 				// Rebuild runtime with new extension set
 				this.buildRuntime(this._extensionRebuildOptions(previousRunner, writer));
-				const memorySnapshot = this.deps.createMemoryReloadSnapshot();
-				this.deps.restoreMemoryReloadSnapshot({
+				const memorySnapshot = this.deps.memory.createReloadSnapshot();
+				this.deps.memory.restoreReloadSnapshot({
 					...memorySnapshot,
 					pendingMemoryProviders: memorySnapshot.pendingMemoryProviders.filter(
 						(provider) => !ownedMemoryProviders.has(provider),
@@ -2647,7 +2630,7 @@ export class RuntimeBuilder {
 					this.deps.getExtensionRunner().emitToExtension(extension, { type: "session_start", reason: "load" }),
 				);
 			}
-			await writer.runCandidateCallback(this.deps.getExtensionRunner(), () => this.deps.initializeMemory());
+			await writer.runCandidateCallback(this.deps.getExtensionRunner(), () => this.deps.memory.initialize());
 			previousRunner.retire();
 			candidateAttempt.commit();
 			if (notify) this.deps.notifyExtensionsChanged();
@@ -2671,7 +2654,7 @@ export class RuntimeBuilder {
 	}
 
 	private _assertExtensionLoadAllowed(extensionPath: string, authority: ExtensionImportAuthority): void {
-		if (!this.deps.isExtensionPathAllowed(extensionPath, authority)) {
+		if (!this.deps.profileFilter().isExtensionPathAllowed(extensionPath, authority)) {
 			throw new Error(`Cannot load extension outside the active resource profile: ${extensionPath}`);
 		}
 	}
@@ -2703,12 +2686,12 @@ export class RuntimeBuilder {
 					targetAuthorities.set(extension.path, "loaded");
 				}
 				for (const path of this._explicitLiveExtensionPaths) {
-					if (this.deps.isExtensionPathAllowed(path, "explicit")) {
+					if (this.deps.profileFilter().isExtensionPathAllowed(path, "explicit")) {
 						targetAuthorities.set(path, "explicit");
 					}
 				}
 				for (const path of allDiscoverablePaths) {
-					if (this.deps.isExtensionPathAllowed(path, "profile") && !targetAuthorities.has(path)) {
+					if (this.deps.profileFilter().isExtensionPathAllowed(path, "profile") && !targetAuthorities.has(path)) {
 						targetAuthorities.set(path, "profile");
 					}
 				}

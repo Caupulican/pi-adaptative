@@ -119,7 +119,6 @@ export interface ExtensionUiHostDeps extends LiveSessionServices {
 }
 
 type DisposableComponent = Component & { dispose?(): void };
-type WidgetPlacement = "aboveEditor" | "belowEditor";
 
 export class ExtensionUiHost {
 	private readonly deps: ExtensionUiHostDeps;
@@ -129,12 +128,8 @@ export class ExtensionUiHost {
 	private activeExtensionDialogCancel: (() => void) | undefined;
 	private extensionTerminalInputUnsubscribers = new Set<() => void>();
 
-	// Extension widgets (components rendered above/below the editor)
-	private extensionWidgetsAbove = new Map<string, Component & { dispose?(): void }>();
-	private extensionWidgetsBelow = new Map<string, Component & { dispose?(): void }>();
-	// Host-owned widgets survive extension reloads and are cleared only by the owning interactive mode.
-	private hostWidgetsAbove = new Map<string, DisposableComponent>();
-	private hostWidgetsBelow = new Map<string, DisposableComponent>();
+	private readonly extensionWidgetsAbove = new Map<string, DisposableComponent>();
+	private readonly extensionWidgetsBelow = new Map<string, DisposableComponent>();
 
 	// Custom footer from extension (undefined = use built-in footer)
 	private customFooter: (Component & { dispose?(): void }) | undefined = undefined;
@@ -230,31 +225,12 @@ export class ExtensionUiHost {
 		map.delete(key);
 	}
 
-	/** Mount a native host widget without coupling it to extension reload lifecycle. */
-	setHostWidget(key: string, component: DisposableComponent | undefined, placement: WidgetPlacement): void {
-		this.removeWidget(this.hostWidgetsAbove, key);
-		this.removeWidget(this.hostWidgetsBelow, key);
-		if (component) {
-			const target = placement === "belowEditor" ? this.hostWidgetsBelow : this.hostWidgetsAbove;
-			target.set(key, component);
-		}
-		this.renderWidgets();
-	}
-
-	clearHostWidgets(): void {
-		for (const widget of this.hostWidgetsAbove.values()) widget.dispose?.();
-		for (const widget of this.hostWidgetsBelow.values()) widget.dispose?.();
-		this.hostWidgetsAbove.clear();
-		this.hostWidgetsBelow.clear();
-		this.renderWidgets();
-	}
-
 	/**
 	 * Set an extension widget (string array or custom component).
 	 */
 	private setExtensionWidget(
 		key: string,
-		content: string[] | ((tui: TUI, thm: Theme) => Component & { dispose?(): void }) | undefined,
+		content: string[] | ((tui: TUI, thm: Theme) => DisposableComponent) | undefined,
 		options?: ExtensionWidgetOptions,
 	): void {
 		const placement = options?.placement ?? "aboveEditor";
@@ -266,7 +242,7 @@ export class ExtensionUiHost {
 			return;
 		}
 
-		let component: Component & { dispose?(): void };
+		let component: DisposableComponent;
 
 		if (Array.isArray(content)) {
 			// Wrap string array in a Container with Text components
@@ -318,49 +294,15 @@ export class ExtensionUiHost {
 		this.ui.resetWorkingIndicators();
 	}
 
-	/**
-	 * Render all extension widgets to the widget container.
-	 */
 	renderWidgets(): void {
-		if (!this.ui.widgetContainerAbove || !this.ui.widgetContainerBelow) return;
-		this.renderWidgetContainer(
-			this.ui.widgetContainerAbove,
-			[this.hostWidgetsAbove, this.extensionWidgetsAbove],
-			true,
-			true,
-		);
-		this.renderWidgetContainer(
-			this.ui.widgetContainerBelow,
-			[this.hostWidgetsBelow, this.extensionWidgetsBelow],
-			false,
-			false,
-		);
-		this.ui.tui.requestRender();
-	}
-
-	private renderWidgetContainer(
-		container: Container,
-		widgetGroups: readonly Map<string, DisposableComponent>[],
-		spacerWhenEmpty: boolean,
-		leadingSpacer: boolean,
-	): void {
-		container.clear();
-
-		if (widgetGroups.every((widgets) => widgets.size === 0)) {
-			if (spacerWhenEmpty) {
-				container.addChild(new Spacer(1));
-			}
-			return;
-		}
-
-		if (leadingSpacer) {
-			container.addChild(new Spacer(1));
-		}
-		for (const widgets of widgetGroups) {
-			for (const component of widgets.values()) {
-				container.addChild(component);
-			}
-		}
+		const { widgetContainerAbove: above, widgetContainerBelow: below, tui } = this.ui;
+		if (!above || !below) return;
+		above.clear();
+		above.addChild(new Spacer(1));
+		for (const widget of this.extensionWidgetsAbove.values()) above.addChild(widget);
+		below.clear();
+		for (const widget of this.extensionWidgetsBelow.values()) below.addChild(widget);
+		tui.requestRender();
 	}
 
 	/**

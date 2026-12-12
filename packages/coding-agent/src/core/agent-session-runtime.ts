@@ -657,7 +657,7 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 		const file = prepared.sessionManager.getSessionFile();
 		if (file && file === retired.getSessionFile() && existsSync(file)) prepared.sessionManager.setSessionFile(file);
 		// Reconcile the retired owner's journal before the new session reads its budgets, even for a completed goal.
-		recoverGoalUsage(this.sessionManager, prepared.sessionManager);
+		recoverGoalUsage(retired, prepared.sessionManager);
 		prepared.result = await prepared.runtime.activate(prepared.sessionManager, this.replacementActivation.signal);
 		this.assertReplacementOpen();
 		// The same resource objects survive a rollback. Their current stop status must survive it too.

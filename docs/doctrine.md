@@ -683,7 +683,9 @@ Enforced by: packages/coding-agent/src/core/agent-session-work-state.ts; package
 **Paste belongs to the input that initiated it.** Submission, follow-up, session replacement,
 editor replacement, question cancellation and disposal invalidate pending clipboard reads and image resizes. A stale callback
 cannot enqueue data, write an image, insert text or clear a successor's pending submission.
-Enforced by: packages/coding-agent/test/clipboard-paste-lifetime.test.ts
+Extension widgets share a single spacer above the editor. Moving or resetting one disposes
+its old component without changing the focus of the active editor.
+Enforced by: packages/coding-agent/test/clipboard-paste-lifetime.test.ts; packages/coding-agent/test/extension-external-editor.test.ts
 
 **An unresolved obligation marks the run that produced it and blocks completion; it never
 errors a later answer.** The host preserves the answer of the run whose own check failed and
@@ -1361,12 +1363,14 @@ Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/te
 **Goal accounting starts when a foreground execution takes ownership.** Direct and System One
 continuations share one admission and settlement path. A foreground run spends one turn even if it
 fails, is interrupted or completes the goal. Preparation, intercepted input and worker-only routes
-spend none. A pass can only count its own turn on its original branch. Editing the same goal keeps
+spend none. The SDK rejects a missing model before returning a stream. A pass can only count
+its own turn on its original branch. Editing the same goal keeps
 usage already incurred and invalidates pending control decisions. Only the submitting goal tool
 can follow its own published requirement edit. Failed writes retain usage on the original branch.
 A confirmed write is charged once even when notification fails. After an uncertain write, the
-controller keeps the amount in memory. On reopening, it compares the original row and digest.
-An absent row permits retry. A conflicting row blocks it.
+amount follows the session handoff in memory, including a rollback after a failed start.
+On reopening, Pi compares the original row and digest. An absent row permits retry.
+A conflicting row blocks it.
 Manual and automatic continuation record provider failures alike. Deadlines apply between passes so work in progress can settle.
 A new goal takes ownership at creation. Response and release boundaries flush usage and active time.
 Goal continuation bounded recovery rearms transient provider failures once per streak, or waits when

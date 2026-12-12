@@ -88,9 +88,13 @@ export function recoverGoalUsage(
 	manager: SessionManager,
 	save = (next: GoalState, current: GoalState) => appendGoalStateSnapshot(manager, next, current),
 ): void {
-	const pending = unsettled.get(previous);
-	if (!pending?.size) return;
-	unsettled.set(manager, pending);
+	const current = unsettled.get(manager);
+	const pending = unsettled.get(previous) ?? current;
+	if (!pending) return;
+	if (pending !== current) {
+		if (current) for (const debt of current) pending.add(debt);
+		unsettled.set(manager, pending);
+	}
 	for (const debt of pending) {
 		if (!debt.onBranch(manager)) continue;
 		if (debt.uncertain && goalAppendPublished(manager, debt.uncertain)) {
