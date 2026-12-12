@@ -19,13 +19,6 @@ import type { Api, Model } from "@caupulican/pi-ai/types";
 import type { Component, Container, TUI } from "@caupulican/pi-tui";
 import { getAgentDir } from "../../config.ts";
 import type { AgentSession } from "../../core/agent-session.ts";
-import type {
-	HmoeIndependence,
-	HmoePreference,
-	HmoePreset,
-	HmoeTeamStrategy,
-	HmoeWeights,
-} from "../../core/expert-routing/vocabulary.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { resolveCliModel } from "../../core/model-resolver.ts";
@@ -60,9 +53,8 @@ import { isProbeAllFailed } from "../../core/research/model-fitness.ts";
 import type {
 	ContextCurationSettings,
 	ModelFavorite,
-	ModelRouterPoolPreference,
-	ModelRouterSelectionMode,
 	ModelRouterSettings,
+	ResolvedModelRouterSettings,
 	ScoutSettings,
 	SettingsScope,
 } from "../../core/settings/settings-schema.ts";
@@ -84,26 +76,7 @@ import { presentModelFitnessOutcome } from "./model-fitness-presentation.ts";
 export interface LocalModelCommandsSettingsSource {
 	getContextCurationSettings(): { enabled: boolean; model?: string; maxJobsPerTurn: number };
 	getModelFavorites(): ModelFavorite[];
-	getModelRouterSettings(): {
-		enabled: boolean;
-		selectionMode: ModelRouterSelectionMode;
-		poolPreference: ModelRouterPoolPreference;
-		cheapModel?: string;
-		mediumModel?: string;
-		expensiveModel?: string;
-		learningModel?: string;
-		executorModel?: string;
-		fitnessGate: boolean;
-		cheapThinking?: ThinkingLevel;
-		mediumThinking?: ThinkingLevel;
-		expensiveThinking?: ThinkingLevel;
-		executorThinking?: ThinkingLevel;
-		hmoePreset?: HmoePreset;
-		hmoeTeamStrategy?: HmoeTeamStrategy;
-		hmoeIndependence?: HmoeIndependence;
-		hmoePreference?: HmoePreference;
-		hmoeWeights?: HmoeWeights;
-	};
+	getModelRouterSettings(): ResolvedModelRouterSettings;
 	setContextCurationSettings(settings: ContextCurationSettings, scope?: SettingsScope): void;
 	setLocalRuntimeEnabled(
 		runtime: "ollama" | "llamacpp" | "transformers",

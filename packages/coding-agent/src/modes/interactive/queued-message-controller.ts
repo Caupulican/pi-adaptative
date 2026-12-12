@@ -2,27 +2,20 @@
  * Queued owner input for the interactive mode: steering and follow-up messages waiting on a running turn, messages held
  * for after compaction, the pending-queue display, send-now, and restore-to-editor. The mode builds the QueuedMessageHost port.
  */
-import type { ImageContent } from "@caupulican/pi-ai";
 import type { Container, EditorComponent, TUI } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type { AppKeybinding } from "../../core/keybindings.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import { joinOwnerWords, type OwnerTextRange, type OwnerWords } from "../../core/learning/owner-evidence-ledger.ts";
+import { joinOwnerWords, type OwnerWords } from "../../core/learning/owner-evidence-ledger.ts";
 import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import type { SessionImageStore } from "../../core/session-image-store.ts";
+import { parseSlashCommand } from "../../core/slash-commands.ts";
 import * as clipboardInput from "../../presentation/clipboard-input.ts";
 import * as compactionQueue from "./compaction-queue.ts";
 import type { ActivityLaneComponent } from "./components/activity-lane.ts";
 import type { BashExecutionComponent } from "./components/bash-execution.ts";
-import { editorWords } from "./components/custom-editor.ts";
-
-/** A submitted owner input as the queue holds it: the text, its attached images, and the ranges the owner pasted. */
-export type UserInputSubmission = {
-	text: string;
-	images?: ImageContent[];
-	pasted?: readonly OwnerTextRange[];
-};
+import { editorWords, recalledMessage } from "./components/custom-editor.ts";
 
 export interface QueuedMessageHost {
 	readonly session: AgentSession;
@@ -74,21 +67,7 @@ export class QueuedMessageController {
 		};
 	}
 
-	/**
-	 * Take recoverable queued messages and return their contents. Inputs with unreadable image references stay queued.
-	 */
-	clearAllQueues(): { steering: OwnerWords[]; followUp: OwnerWords[] } {
-		const { steering, followUp, commands } = this.host.session.takeAllQueuedInput();
-		this.host.compactionQueuedMessages = [];
-		// The text returns to the editor, with the ranges the owner pasted, and the images to the pending clipboard queue,
-		// so a resubmit sends the complete input again, as pasted as it was.
-		return {
-			steering: this.restoreInputImages(steering),
-			followUp: [...this.restoreInputImages(followUp), ...commands.map((text) => ({ text }))],
-		};
-	}
-
-	restoreInputImages(inputs: readonly UserInputSubmission[]): OwnerWords[] {
+	private restoreInputImages(inputs: readonly clipboardInput.UserInputSubmission[]): OwnerWords[] {
 		return clipboardInput.restoreClipboardImages(
 			clipboardInput.bindClipboardQueue(this.host.clipboardQueue, {
 				clipboardImageStore: this.host.clipboardImageStore,
@@ -140,6 +119,8 @@ export class QueuedMessageController {
 				images: images.length ? images : undefined,
 				pasted,
 				processSlashCommands: false,
+				// The combined prompt is the displayed queue. Never pass later messages as arguments to its first word.
+				expandPromptTemplates: false,
 				withdrawUndispatchedEcho: true,
 				preflightResult: (_accepted, ended) => {
 					endedState = ended?.state;
@@ -167,14 +148,19 @@ export class QueuedMessageController {
 		this.host.ui.requestRender();
 	}
 
-	private restoreEntriesToEditor(entries: readonly OwnerWords[], currentText?: string): void {
+	private restoreEntriesToEditor(
+		entries: readonly OwnerWords[],
+		currentText?: string,
+		commands: readonly string[] = [],
+	): void {
 		const editor = this.host.editor;
 		const current = currentText === undefined ? editorWords(editor) : { text: currentText };
 		const back = joinOwnerWords(
-			[...entries, current].filter((part) => part.text.trim()),
+			[...entries, ...commands.map((text) => ({ text })), current].filter((part) => part.text.trim()),
 			"\n\n",
 		);
-		editor.setText(back.text, back.pasted);
+		const restored = entries.length ? recalledMessage(back) : back;
+		editor.setText(restored.text, restored.pasted);
 	}
 
 	updatePendingMessagesDisplay(): void {
@@ -209,7 +195,9 @@ export class QueuedMessageController {
 	}
 
 	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
-		const { steering, followUp } = this.clearAllQueues();
+		const { steering, followUp, commands } = this.host.session.takeAllQueuedInput();
+		this.host.compactionQueuedMessages = [];
+		const messages = this.restoreInputImages([...steering, ...followUp]);
 		if (options?.abort) {
 			void this.host.session.abort("user interrupt").catch((error: unknown) => {
 				this.host.showError(
@@ -217,27 +205,25 @@ export class QueuedMessageController {
 				);
 			});
 		}
-		const allQueued = [...steering, ...followUp];
-		if (allQueued.length) this.restoreEntriesToEditor(allQueued, options?.currentText);
+		const count = messages.length + commands.length;
+		if (count) this.restoreEntriesToEditor(messages, options?.currentText, commands);
 		this.updatePendingMessagesDisplay();
-		return allQueued.length;
+		return count;
 	}
 
 	async submitLiveMessage(
 		text: string,
-		options: Omit<UserInputSubmission, "text"> & {
-			streamingBehavior: "steer" | "followUp";
-			processSlashCommands?: false;
-		},
+		options: Omit<clipboardInput.UserInputSubmission, "text"> & { streamingBehavior: "steer" | "followUp" },
+		history: OwnerWords = { text, pasted: options.pasted },
 	): Promise<void> {
-		const { streamingBehavior: mode, images, pasted } = options;
+		const { streamingBehavior: mode, ...submission } = options;
 		const compacting = this.host.session.isCompacting;
 		if (compacting) {
 			// Keep it in the session before clearing the draft so it can be taken back or restored after restart.
-			const input = this.host.session.keepQueuedInput(mode, text, images, undefined, pasted);
-			this.host.compactionQueuedMessages.push({ text, mode, images, pasted, input });
+			const input = this.host.session.keepQueuedInput(mode, text, submission.images, undefined, submission.pasted);
+			this.host.compactionQueuedMessages.push({ text, mode, ...submission, input });
 		}
-		this.host.editor.addToHistory?.(text, pasted);
+		this.host.editor.addToHistory?.(history.text, history.pasted);
 		this.host.editor.setText("");
 		if (compacting) {
 			this.updatePendingMessagesDisplay();
@@ -258,13 +244,8 @@ export class QueuedMessageController {
 	}
 
 	isExtensionCommand(text: string): boolean {
-		if (!text.startsWith("/")) return false;
-
-		const extensionRunner = this.host.extensionRunner;
-
-		const spaceIndex = text.indexOf(" ");
-		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
-		return !!extensionRunner.getCommand(commandName);
+		const command = parseSlashCommand(text);
+		return command !== undefined && !!this.host.extensionRunner.getCommand(command.name);
 	}
 
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
@@ -280,7 +261,6 @@ export class QueuedMessageController {
 				session: this.host.session,
 				updatePendingMessagesDisplay: () => this.updatePendingMessagesDisplay(),
 				showError: (message) => this.host.showError(message),
-				isExtensionCommand: (text) => this.isExtensionCommand(text),
 				refreshAutonomyFooterStatus: () => this.host.refreshAutonomyFooterStatus(),
 			},
 			options,

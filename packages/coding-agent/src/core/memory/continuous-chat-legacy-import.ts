@@ -95,6 +95,12 @@ export interface ContinuousChatLegacyListing {
 	readonly invalid: readonly ContinuousChatLegacySkip[];
 }
 
+/** Only ties and future-dated sources need IDs to distinguish them from arrivals during import. */
+export interface PendingChatImport {
+	readonly startedAt: string;
+	readonly atOrAfter: readonly string[];
+}
+
 /**
  * The durable record that the one-time import completed: what it imported, and what it skipped with the real reason.
  *
@@ -102,6 +108,7 @@ export interface ContinuousChatLegacyListing {
  */
 export interface ContinuousChatLegacyImportState {
 	version: 1;
+	/** History is complete through the start of the first listing. Newer sessions use canonical recovery. */
 	completedAt: string;
 	importedSessions: number;
 	skipped: ContinuousChatLegacySkip[];
@@ -133,12 +140,15 @@ export interface ContinuousChatLegacySource {
 export interface ContinuousChatLegacyImportOptions {
 	source: ContinuousChatLegacySource;
 	marker: ContinuousChatLegacyImportMarker;
+	pendingImport?: PendingChatImport;
+	setPendingImport(window: PendingChatImport, signal?: AbortSignal): Promise<void>;
+	settleSessions(sessionIds: readonly string[]): Promise<void>;
 	/** The live session. It is logged live, so it is neither imported nor recorded as skipped. */
 	currentSessionId: string;
 	/** Attached ICM sessions recover through the host's canonical path, never as legacy notes. */
 	activeSessionIds: ReadonlySet<string>;
 	signal?: AbortSignal;
-	ingestor: Pick<ContinuousChatIngestor, "importLegacySession" | "settled">;
+	ingestor: Pick<ContinuousChatIngestor, "importLegacySession">;
 	now(): string;
 	/** Reports each repaired source and each skipped malformed source once, when the marker first records it. */
 	note?(message: string): void;
@@ -182,16 +192,19 @@ function skipKey(entry: ContinuousChatLegacySkip): string {
 /**
  * Imports every eligible session once (up to the most recent bounded window) and then writes the marker. Nothing is
  * written for an already-complete marker. Older markers that incorrectly finalized failures retry only those recorded
- * sources, within the original eight-session allowance. Their completion time stays fixed for the host's later-session
+ * sources, within the original eight-session allowance. Their original cutoff stays fixed for the host's later-session
  * recovery. A source whose content can never be read as a session is recorded as a skip with its real cause instead
  * of blocking completion, and a session in the import window whose body holds such a line is skipped the same way
  * before anything of it is imported, leaving its place to an older one. Repaired and malformed sources are reported
  * through `note` once, when the marker first records them. The marker is written only after every queued note has
- * settled; source keys make interrupted retries safe.
+ * settled; source keys make interrupted retries safe. Only the imported sessions and the first import's
+ * recorded skips can be settled here. Older markers may defer a repair for a still-attached session.
  *
  * @deprecated Runs the one-time import of earlier continuous-chat session files; replaced by the continuous-chat store. Remove when no host can hold a session file in an earlier layout, together with its marker in migration.json.
  */
-export async function importContinuousChatLegacyHistory(options: ContinuousChatLegacyImportOptions): Promise<void> {
+export async function importContinuousChatLegacyHistory(
+	options: ContinuousChatLegacyImportOptions,
+): Promise<ContinuousChatLegacyImportState> {
 	const signal = options.signal;
 	signal?.throwIfAborted();
 	const previous = await options.marker.read(signal);
@@ -219,7 +232,10 @@ export async function importContinuousChatLegacyHistory(options: ContinuousChatL
 			retryEntries.push(entry);
 		}
 	}
-	if (previous !== undefined && retryEntries.length === 0) return;
+	if (previous !== undefined && retryEntries.length === 0) return previous;
+	// A session can start while the listing or its imports are still in flight.
+	const completedAt = previous?.completedAt ?? options.pendingImport?.startedAt ?? options.now();
+	const cutoffMs = Date.parse(completedAt);
 	const listing = await options.source.sessions(signal);
 	signal?.throwIfAborted();
 	const excluded = new Set([...options.activeSessionIds, options.currentSessionId]);
@@ -286,6 +302,10 @@ export async function importContinuousChatLegacyHistory(options: ContinuousChatL
 		}
 		candidates = listing.sessions.filter((session) => retryIds.has(session.sessionId));
 	} else {
+		if (options.pendingImport) {
+			const known = new Set(options.pendingImport.atOrAfter);
+			candidates = listing.sessions.filter((s) => Date.parse(s.timestamp) < cutoffMs || known.has(s.sessionId));
+		}
 		blocked.push(...listing.blocked.filter((entry) => !excluded.has(entry.sessionId)));
 		for (const entry of listing.invalid) {
 			if (excluded.has(entry.sessionId)) continue;
@@ -336,6 +356,11 @@ export async function importContinuousChatLegacyHistory(options: ContinuousChatL
 		const session = eligible[index];
 		if (session) skipped.push({ sessionId: session.sessionId, reason: "superseded_by_recent_history" });
 	}
+	// Freeze the cutoff before the first note. A retry must not reclassify new conversations as old notes.
+	if (!previous && !options.pendingImport) {
+		const atOrAfter = candidates.filter((s) => Date.parse(s.timestamp) >= cutoffMs).map((s) => s.sessionId);
+		await options.setPendingImport({ startedAt: completedAt, atOrAfter }, signal);
+	}
 	let importedSessions = importedBefore;
 	for (const session of selected) {
 		signal?.throwIfAborted();
@@ -348,17 +373,21 @@ export async function importContinuousChatLegacyHistory(options: ContinuousChatL
 		signal?.throwIfAborted();
 		importedSessions++;
 	}
-	await options.ingestor.settled();
+	// Publish the exact identities before the marker. Otherwise an interruption could replay an imported
+	// session at the cutoff as full history, including parts beyond the note limit and omitted tool echoes.
+	const settled = selected.map((session) => session.sessionId);
+	if (previous === undefined) {
+		for (const entry of skipped) settled.push(entry.sessionId);
+	}
+	await options.settleSessions(settled);
 	signal?.throwIfAborted();
-	await options.marker.write(
-		{
-			version: 1,
-			completedAt: previous?.completedAt ?? options.now(),
-			importedSessions,
-			skipped,
-		},
-		signal,
-	);
+	const state: ContinuousChatLegacyImportState = {
+		version: 1,
+		completedAt,
+		importedSessions,
+		skipped,
+	};
+	await options.marker.write(state, signal);
 	harnessLog.info("memory", "legacy chat history imported", { sessions: importedSessions, skipped: skipped.length });
 	signal?.throwIfAborted();
 	const repaired = new Map(
@@ -384,4 +413,5 @@ export async function importContinuousChatLegacyHistory(options: ContinuousChatL
 			options.note?.(`Legacy memory import skipped ${entry.sessionId}: ${entry.reason}.`);
 		}
 	}
+	return state;
 }

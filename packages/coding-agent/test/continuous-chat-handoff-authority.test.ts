@@ -2,11 +2,16 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, createEmptyUsage, type UserMessage } from "@caupulican/pi-ai";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../src/core/background-tool-handoff-text.ts";
 import { recordLiveWorkerHandoff, recordLiveWorkerReport } from "../src/core/delegation/worker-handoff-provenance.ts";
-import { ContinuousChatHost } from "../src/core/memory/continuous-chat-host.ts";
+import { ContinuousChatHost, type ContinuousChatHostOptions } from "../src/core/memory/continuous-chat-host.ts";
 import { CONTINUOUS_CHAT_WORK_REPORT_CUSTOM_TYPE } from "../src/core/memory/continuous-chat-ingest.ts";
+import {
+	createContinuousChatLegacyImportMarker,
+	createContinuousChatSessionLedger,
+	listContinuousChatLegacySessions,
+} from "../src/core/memory/continuous-chat-migration.ts";
 import {
 	continuousChatNodeFirstMessage,
 	continuousChatNodeMessageCount,
@@ -16,39 +21,147 @@ import { BACKGROUND_WORKER_COMPLETION_CUSTOM_TYPE } from "../src/core/proof/proo
 import { createCustomMessage } from "../src/kernel/messages.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
+function openChat(
+	directory: string,
+	manager: SessionManager,
+	closing: AbortSignal,
+	sessions: ContinuousChatHostOptions["legacy"]["sessions"],
+) {
+	return ContinuousChatHost.open({
+		agentDir: directory,
+		projectKey: "ab".repeat(8),
+		sessionId: manager.getSessionId(),
+		prefixHead: () => ({ systemPrompt: "", tools: [] }),
+		resetCompactionPrefix: () => {},
+		resolveWorker: () => undefined,
+		compaction: {
+			validate() {},
+			open() {
+				throw new Error("Unexpected model compaction");
+			},
+		},
+		closing,
+		legacy: { sessions, isForgotten: async () => false },
+		readEntry: (id) => manager.getEntry(id),
+		entryIds: () => manager.getEntries().map((e) => e.id),
+		isEntryPersisted: (id) => manager.isEntryPersisted(id),
+		subscribeEntriesPersisted: (listener) => manager.onEntriesPersisted(listener),
+		getParentInputConsumptionSource: () => manager.getParentInputConsumptionSource(),
+		readLiveBranchMessageEntry: (message) => {
+			const id = manager.getMessageEntryId(message);
+			return id && manager.isEntryOnDurableBranch(id) ? manager.getEntry(id) : undefined;
+		},
+		isLiveBranchEntry: (id) => manager.isEntryOnDurableBranch(id),
+		warn: () => {},
+	});
+}
+
+it.each(["none", "before notes", "before marker", "after marker"] as const)(
+	"recovers sessions created during and after migration exactly once across restart (interruption %s)",
+	async (interruption) => {
+		const directory = mkdtempSync(join(tmpdir(), "pi-chat-migration-"));
+		const roots = ownerSessionStorageRoots(directory);
+		const manager = SessionManager.create(directory, roots);
+		const closing = new AbortController();
+		let host: ContinuousChatHost | undefined;
+		const publish = (content: string) => {
+			const session = SessionManager.create(directory, roots);
+			session.appendMessage({ role: "user", content, timestamp: Date.now() });
+			session.flushBufferedEntries();
+			return session.getSessionId();
+		};
+		const start = Date.now();
+		vi.useFakeTimers({ toFake: ["Date"], now: start });
+		try {
+			// The imported session and the first listing share a timestamp.
+			const earlier = publish("Before migration");
+			let during: string | undefined;
+			let later: string | undefined;
+			const sessions = async (signal?: AbortSignal) => {
+				if (!later && host && (await createContinuousChatLegacyImportMarker(host.runtime.store).read(signal))) {
+					later = publish("After migration");
+				}
+				const listing = await listContinuousChatLegacySessions({ agentDir: directory, cwd: directory }, signal);
+				if (!during) {
+					if (interruption !== "before notes") vi.setSystemTime(start + 1);
+					during = publish("During migration");
+					vi.setSystemTime(start + 2);
+				}
+				return listing;
+			};
+			host = await openChat(directory, manager, closing.signal, sessions);
+			if (interruption !== "none") {
+				const store = host.runtime.store;
+				const mutate = store.mutateMetadata.bind(store);
+				store.mutateMetadata = async (write, signal) => {
+					const result = await mutate(write, signal);
+					const persisted = await createContinuousChatLegacyImportMarker(store).read(signal);
+					const { settled, pendingImport } = await createContinuousChatSessionLedger(store).read(signal);
+					if (interruption === "before notes" && pendingImport) throw new Error(interruption);
+					if (settled.includes(earlier) && !!persisted === (interruption === "after marker")) {
+						throw new Error(interruption);
+					}
+					return result;
+				};
+				await expect(host.start()).rejects.toThrow(interruption);
+				expect((await createContinuousChatSessionLedger(store).read()).settled).toEqual(
+					interruption === "before notes" ? [] : [earlier],
+				);
+			} else {
+				await host.start();
+				expect(await host.runtime.store.totalMessages()).toBe(3);
+			}
+			await host.dispose();
+			host = await openChat(directory, manager, closing.signal, sessions);
+			await host.start();
+			const store = host.runtime.store;
+			expect((await createContinuousChatSessionLedger(store).read()).pendingImport).toBeUndefined();
+			expect(during).toBeDefined();
+			expect(later).toBeDefined();
+			expect(await store.totalMessages()).toBe(3);
+			expect(await store.readMessageById(0)).toMatchObject({
+				kind: "note",
+				text: "user: Before migration",
+				source: { sessionId: earlier },
+			});
+			expect(await store.readMessageById(1)).toMatchObject({
+				kind: "user",
+				text: "During migration",
+				source: { sessionId: during },
+			});
+			expect(await store.readMessageById(2)).toMatchObject({
+				kind: "user",
+				text: "After migration",
+				source: { sessionId: later },
+			});
+			expect(await createContinuousChatLegacyImportMarker(store).read()).toMatchObject({
+				completedAt: new Date(start).toISOString(),
+				importedSessions: 1,
+				skipped: [],
+			});
+		} finally {
+			closing.abort();
+			try {
+				await host?.dispose();
+			} finally {
+				vi.useRealTimers();
+				rmSync(directory, { recursive: true, force: true });
+			}
+		}
+	},
+);
+
 it("proves two ordered work reports against the pinned chat view and revokes the handoff on a branch change", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "pi-handoff-history-"));
 	const manager = SessionManager.create(directory, ownerSessionStorageRoots(directory), join(directory, "sessions"));
 	const closing = new AbortController();
 	let host: ContinuousChatHost | undefined;
 	try {
-		host = await ContinuousChatHost.open({
-			agentDir: directory,
-			projectKey: "ab".repeat(8),
-			sessionId: manager.getSessionId(),
-			prefixHead: () => ({ systemPrompt: "", tools: [] }),
-			resetCompactionPrefix: () => {},
-			resolveWorker: () => undefined,
-			compaction: {
-				validate() {},
-				open() {
-					throw new Error("Unexpected model compaction");
-				},
-			},
-			closing: closing.signal,
-			legacy: { sessions: async () => ({ sessions: [], invalid: [], blocked: [] }), isForgotten: async () => false },
-			readEntry: (id) => manager.getEntry(id),
-			entryIds: () => manager.getEntries().map((e) => e.id),
-			isEntryPersisted: (id) => manager.isEntryPersisted(id),
-			subscribeEntriesPersisted: (listener) => manager.onEntriesPersisted(listener),
-			getParentInputConsumptionSource: () => manager.getParentInputConsumptionSource(),
-			readLiveBranchMessageEntry: (message) => {
-				const id = manager.getMessageEntryId(message);
-				return id && manager.isEntryOnDurableBranch(id) ? manager.getEntry(id) : undefined;
-			},
-			isLiveBranchEntry: (id) => manager.isEntryOnDurableBranch(id),
-			warn: () => {},
-		});
+		host = await openChat(directory, manager, closing.signal, async () => ({
+			sessions: [],
+			invalid: [],
+			blocked: [],
+		}));
 		await host.start();
 		let owner = true;
 		const source = host.projectionSource(

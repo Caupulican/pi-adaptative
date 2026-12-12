@@ -5,7 +5,7 @@ import type { ExtensionRunner } from "../../core/extensions/index.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
 import type { SettingsManager } from "../../core/settings-manager.ts";
-import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
+import { BUILTIN_SLASH_COMMANDS_BY_NAME } from "../../core/slash-commands.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { type ThemeColor, theme } from "../../presentation/theme-model.ts";
@@ -31,10 +31,9 @@ export interface LoadedResourcesViewOptions {
 
 function getBuiltInCommandConflictDiagnostics(host: LoadedResourcesViewHost): ResourceDiagnostic[] {
 	const words = interfaceText().resources.loaded;
-	const builtinNames = new Set<string>(BUILTIN_SLASH_COMMANDS.map((command) => command.name));
 	return host.extensionRunner
 		.getRegisteredCommands()
-		.filter((command) => builtinNames.has(command.name))
+		.filter((command) => BUILTIN_SLASH_COMMANDS_BY_NAME.has(command.name))
 		.map((command) => ({
 			type: "warning" as const,
 			message:

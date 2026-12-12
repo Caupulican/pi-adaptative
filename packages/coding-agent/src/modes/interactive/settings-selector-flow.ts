@@ -38,13 +38,14 @@ import type {
 	ModelRouterSettings,
 	ResearchLaneSettings,
 	ResolvedLearningPolicySettings,
+	ResolvedMemoryRetrievalSettings,
 	ResolvedResearchLaneSettings,
+	ResolvedSystemOneSettings,
 	ResolvedWorkerDelegationSettings,
 	ResourceProfileKind,
 	SelfModificationSettings,
 	Settings,
 	SettingsScope,
-	SystemOneSettings,
 	TransportSetting,
 	TreeFilterMode,
 	WarningSettings,
@@ -97,12 +98,7 @@ export interface SettingsSelectorFlowSettingsSource {
 	getImageAutoResize(): boolean;
 	getImageWidthCells(): number;
 	getLearningPolicySettings(): ResolvedLearningPolicySettings;
-	getMemoryRetrievalSettings(): {
-		enabled: boolean;
-		maxResults: number;
-		includeInPrompt: boolean;
-		allowExternalEgress: boolean;
-	};
+	getMemoryRetrievalSettings(): ResolvedMemoryRetrievalSettings;
 	getModelCapabilitySettings(): Required<ModelCapabilitySettings>;
 	getModelFavorites(): ModelFavorite[];
 	getModelRouterSettings: SettingsManager["getModelRouterSettings"];
@@ -118,12 +114,7 @@ export interface SettingsSelectorFlowSettingsSource {
 	getShowHardwareCursor(): boolean;
 	getShowImages(): boolean;
 	getShowTerminalProgress(): boolean;
-	getSystemOneSettings(): {
-		enabled: boolean;
-		provider: SystemOneProviderChoice;
-		loopMode?: SystemOneSettings["loopMode"];
-		completionProfile?: SystemOneSettings["completionProfile"];
-	};
+	getSystemOneSettings(): ResolvedSystemOneSettings;
 	getPlain<K extends PlainSettingKey>(key: K): Settings[K];
 	getTheme(): string | undefined;
 	getTransport(): TransportSetting;

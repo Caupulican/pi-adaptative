@@ -30,13 +30,6 @@ import {
 	classifySupersededModels,
 	type RouteChoiceJudge,
 } from "./expert-routing/system-one-choice.ts";
-import type {
-	HmoeIndependence,
-	HmoePreference,
-	HmoePreset,
-	HmoeTeamStrategy,
-	HmoeWeights,
-} from "./expert-routing/vocabulary.ts";
 import { interfaceText } from "./language/interface-text.ts";
 import { configuredModelCapabilityProfile, partitionToolNamesForCapability } from "./model-capability.ts";
 import { resolveCliModel } from "./model-resolver.ts";
@@ -88,36 +81,13 @@ import type { ModelToolProbeVerdict } from "./models/adaptation-store.ts";
 import { type FitnessReportLookup, FitnessStore } from "./models/fitness-store.ts";
 import { formatModelRef } from "./models/model-identity.ts";
 import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
-import type {
-	ModelCapabilitySettings,
-	ModelRouterPoolPreference,
-	ModelRouterSelectionMode,
-} from "./settings/settings-schema.ts";
+import type { ModelCapabilitySettings, ResolvedModelRouterSettings } from "./settings/settings-schema.ts";
 import { findMessageInHistory } from "./turn-window.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ModelRouterControllerSettingsSource {
 	getModelCapabilitySettings(): Required<ModelCapabilitySettings>;
-	getModelRouterSettings(): {
-		enabled: boolean;
-		selectionMode: ModelRouterSelectionMode;
-		poolPreference: ModelRouterPoolPreference;
-		cheapModel?: string;
-		mediumModel?: string;
-		expensiveModel?: string;
-		learningModel?: string;
-		executorModel?: string;
-		fitnessGate: boolean;
-		cheapThinking?: ThinkingLevel;
-		mediumThinking?: ThinkingLevel;
-		expensiveThinking?: ThinkingLevel;
-		executorThinking?: ThinkingLevel;
-		hmoePreset?: HmoePreset;
-		hmoeTeamStrategy?: HmoeTeamStrategy;
-		hmoeIndependence?: HmoeIndependence;
-		hmoePreference?: HmoePreference;
-		hmoeWeights?: HmoeWeights;
-	};
+	getModelRouterSettings(): ResolvedModelRouterSettings;
 }
 
 /** The model registry members this module uses, declared by the module itself; the composition root passes the ModelRegistry. */

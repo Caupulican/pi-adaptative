@@ -59,6 +59,7 @@ import {
 	parseChildPair,
 	parseSourceRefs,
 	parseSummaryHeader,
+	type TranscriptSummaryHeader,
 	type TranscriptSummaryNode,
 	type TranscriptSummarySpanRange,
 } from "./transcript-summary-node.ts";
@@ -93,16 +94,28 @@ export const TRANSCRIPT_SUMMARY_MAX_VERDICT_BYTES = 4_096;
 export const TRANSCRIPT_SUMMARY_MAX_RELEASED_RECEIPTS = 256;
 
 /** Work counts across every job; one unit per field, never merged (see {@link TranscriptSummaryScheduler.workCounts}). */
-export interface TranscriptSummaryWorkCounts {
+export interface TranscriptSummaryWorkCounts extends TranscriptSummaryJobLedger {
 	logicalAttempts: number;
-	semanticRequests: number;
-	transportAttempts: number;
-	receiptsRecorded: number;
 	/** Receipts still owed a persistence retry: in kept verdicts and in the queue of jobs that have ended. */
 	receiptsPending: number;
 	/** Owed receipts dropped because the bounded queue of ended jobs overflowed. */
 	receiptsLost: number;
-	reused: number;
+}
+
+export function emptySummaryJobCounts(): Record<TranscriptSummaryJobState, number> {
+	return { queued: 0, running: 0, ready: 0, retry_wait: 0, failed: 0, cancelled: 0, stale: 0 };
+}
+
+export function emptySummaryWorkCounts(): TranscriptSummaryWorkCounts {
+	return {
+		logicalAttempts: 0,
+		semanticRequests: 0,
+		transportAttempts: 0,
+		receiptsRecorded: 0,
+		receiptsPending: 0,
+		receiptsLost: 0,
+		reused: 0,
+	};
 }
 
 export const TRANSCRIPT_SUMMARY_RETRY_POLICY: RetryPolicy = {
@@ -211,15 +224,9 @@ export interface TranscriptSummaryJobLedger {
 	reused: number;
 }
 
-export interface TranscriptSummaryJob {
-	/** Scheduling key: {@link leafJobKey} / {@link parentJobKey} / {@link readmissionJobKey}. The produced node id is `nodeId`, known once built. */
-	id: string;
+/** The header's id is the scheduling key. The produced node id is `nodeId`, known once built. */
+export interface TranscriptSummaryJob extends TranscriptSummaryHeader {
 	kind: TranscriptSummaryJobKind;
-	sessionId: string;
-	/** Level of the node this job produces. */
-	level: number;
-	ordinal: number;
-	spanRange: TranscriptSummarySpanRange;
 	/** Leaf only: the exact covered parts. */
 	sourceRefs?: TranscriptSourceRef[];
 	/** Parent only: the two aligned sibling node ids. */
@@ -1414,17 +1421,20 @@ export class TranscriptSummaryScheduler {
 	}
 
 	counts(): Record<TranscriptSummaryJobState, number> {
-		const counts: Record<TranscriptSummaryJobState, number> = {
-			queued: 0,
-			running: 0,
-			ready: 0,
-			retry_wait: 0,
-			failed: 0,
-			cancelled: 0,
-			stale: 0,
-		};
+		const counts = emptySummaryJobCounts();
 		for (const job of this.jobs.values()) counts[job.state] += 1;
 		return counts;
+	}
+
+	backlog(): { oldest: number | undefined; pendingParents: number } {
+		let oldest: number | undefined;
+		let pendingParents = 0;
+		for (const job of this.jobs.values()) {
+			if (isTerminalSummaryJobState(job.state)) continue;
+			if (job.kind === "parent") pendingParents++;
+			if (oldest === undefined || job.createdAt < oldest) oldest = job.createdAt;
+		}
+		return { oldest, pendingParents };
 	}
 
 	/**
@@ -1703,20 +1713,9 @@ export class TranscriptSummaryScheduler {
 		};
 	}
 
-	/**
-	 * Work counts across every job, one unit per field and never merged: logical attempts (claims), admission requests,
-	 * reviewer transport attempts, receipts recorded, receipts still owed, and verdicts reused.
-	 */
+	/** Total the job ledgers and outstanding receipts, including receipts owed by jobs that ended. */
 	workCounts(): TranscriptSummaryWorkCounts {
-		const counts: TranscriptSummaryWorkCounts = {
-			logicalAttempts: 0,
-			semanticRequests: 0,
-			transportAttempts: 0,
-			receiptsRecorded: 0,
-			receiptsPending: 0,
-			receiptsLost: 0,
-			reused: 0,
-		};
+		const counts = emptySummaryWorkCounts();
 		for (const job of this.jobs.values()) {
 			counts.logicalAttempts += job.attempts;
 			counts.semanticRequests += job.ledger?.semanticRequests ?? 0;

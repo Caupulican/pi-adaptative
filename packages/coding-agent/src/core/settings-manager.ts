@@ -135,6 +135,7 @@ import type {
 	ResearchLaneSettings,
 	ResolvedActAheadSettings,
 	ResolvedBackgroundToolSettings,
+	ResolvedCompactionSettings,
 	ResolvedEdgeSettings,
 	ResolvedFleetSettings,
 	ResolvedLearningPolicySettings,
@@ -144,6 +145,7 @@ import type {
 	ResolvedProviderAdmissionSettings,
 	ResolvedResearchLaneSettings,
 	ResolvedRoutineAwaySettings,
+	ResolvedSystemOneSettings,
 	ResolvedToolExecutionSettings,
 	ResolvedToolOutputSettings,
 	ResolvedWindowsShellSettings,
@@ -1562,12 +1564,7 @@ export class SettingsManager {
 		return this.resolvedSelfCompaction.value;
 	}
 
-	getCompactionSettings(): {
-		enabled: boolean;
-		reserveTokens: number;
-		keepRecentTokens: number;
-		triggerPercent: number;
-	} {
+	getCompactionSettings(): ResolvedCompactionSettings {
 		return {
 			enabled: this.getCompactionEnabled(),
 			reserveTokens: this.getCompactionReserveTokens(),
@@ -1595,12 +1592,7 @@ export class SettingsManager {
 		this.updateGlobalOrProjectSection(scope, "scout", () => ({ ...settings }));
 	}
 
-	getSystemOneSettings(): {
-		enabled: boolean;
-		provider: SystemOneProviderChoice;
-		loopMode?: SystemOneSettings["loopMode"];
-		completionProfile?: SystemOneSettings["completionProfile"];
-	} {
+	getSystemOneSettings(): ResolvedSystemOneSettings {
 		return resolveSystemOneSettings(this.settings);
 	}
 

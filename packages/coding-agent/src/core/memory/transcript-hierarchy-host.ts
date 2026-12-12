@@ -651,7 +651,7 @@ export class TranscriptHierarchyHost {
 		return {
 			state: status.phase,
 			...(status.disabledReason ? { disabledReason: reasonSentence(status.disabledReason) } : {}),
-			counts: { ...status.counts },
+			counts: status.counts,
 			...(status.oldestBacklogAgeMs !== undefined ? { oldestBacklogAgeMs: status.oldestBacklogAgeMs } : {}),
 			failures: status.recentFailures.map((failure) => ({
 				level: failure.level,
@@ -659,36 +659,15 @@ export class TranscriptHierarchyHost {
 				message: failure.message,
 				at: failure.at,
 			})),
-			recoveryIssues: [...status.recoveryIssues],
+			recoveryIssues: status.recoveryIssues,
 			acceptedNodes: status.acceptedNodes,
 			catalogBytes: status.catalogBytes,
-			// The operator view's admission has exactly the coordinator's fields: a copy, nested records included.
-			admission: {
-				...status.admission,
-				...(status.admission.blocked ? { blocked: { ...status.admission.blocked } } : {}),
-				...(status.admission.heldByKind ? { heldByKind: { ...status.admission.heldByKind } } : {}),
-				judgments: { ...status.admission.judgments },
-				work: { ...status.admission.work },
-				readmission: { ...status.admission.readmission },
-			},
-			retention: {
-				scope: status.retention.scope,
-				...(status.retention.days !== undefined ? { days: status.retention.days } : {}),
-				...(status.retention.nextDeadlineAt !== undefined
-					? { nextDeadlineAt: status.retention.nextDeadlineAt }
-					: {}),
-				eventTimeUnknownSources: status.retention.eventTimeUnknownSources,
-				sessionTimestampSources: status.retention.sessionTimestampSources,
-				heldForAnchor: status.retention.heldForAnchor,
-			},
+			// The coordinator creates these records and their nested counts for this snapshot alone.
+			admission: status.admission,
+			retention: status.retention,
 			pendingParentRederivations: status.pendingParentRederivations,
-			spentAttempts: {
-				recorded: status.spentAttempts.recorded,
-				reserved: status.spentAttempts.reserved,
-				bound: status.spentAttempts.bound,
-				...(status.spentAttempts.hold ? { hold: { ...status.spentAttempts.hold } } : {}),
-			},
-			...(status.lastRevocation ? { lastRevocation: { ...status.lastRevocation } } : {}),
+			spentAttempts: status.spentAttempts,
+			...(status.lastRevocation ? { lastRevocation: status.lastRevocation } : {}),
 			...(frontierState ? { frontierState } : {}),
 			...(frontier
 				? {

@@ -120,6 +120,55 @@ describe("BotTeamChatController per-target draft preservation (M7)", () => {
 		]);
 	});
 
+	it.each([
+		["@root", "/new"],
+		["@brain", "!echo"],
+	])("delivers %s %s as literal owner text without replacing the saved Root draft", async (address, prefix) => {
+		const { controller, editor } = setupHarness();
+		const deliverUserInput = vi.fn<EditorSubmitHost["deliverUserInput"]>();
+		const commands = { handleClearCommand: vi.fn(), handleBashCommand: vi.fn() };
+		const router = new EditorSubmitRouter(
+			{
+				botTeamChat: controller,
+				editor,
+				session: { getSessionWorkState: () => ({ foregroundBusy: false }), getForegroundActivity: () => ({}) },
+				buildUserInputSubmission: (text: string) => ({ text }),
+				deliverUserInput,
+				updateEditorBorderColor: vi.fn(),
+			} as unknown as EditorSubmitHost,
+			commands as unknown as SlashCommandController,
+			{ flushPendingBashComponents: vi.fn() } as unknown as QueuedMessageController,
+		);
+		const bot = { kind: "bot", agentId: "bot-a" } as const;
+		editor.pasteText("root draft");
+		await controller.switchTarget(bot);
+		let routed: Promise<void> | undefined;
+		editor.onSubmit = (text, pasted) => {
+			routed = router.route(text, pasted);
+		};
+		editor.setText(`${address}   ${prefix}  `);
+		editor.pasteText("two  words");
+		editor.insertTextAtCursor("  tail");
+		editor.handleInput("\r");
+		await routed;
+
+		expect(commands.handleClearCommand).not.toHaveBeenCalled();
+		expect(commands.handleBashCommand).not.toHaveBeenCalled();
+		expect(deliverUserInput).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				text: `${prefix}  two  words  tail`,
+				pasted: [{ start: prefix.length + 2, end: prefix.length + 2 + "two  words".length }],
+				...(prefix === "/new" ? { processSlashCommands: false, expandPromptTemplates: false } : {}),
+			}),
+		);
+		expect(controller.getActiveTarget()).toEqual({ kind: "root" });
+		await controller.switchTarget(bot);
+		expect(editor.getExpandedText()).toBe("");
+		await controller.switchTarget({ kind: "root" });
+		expect(editor.getExpandedText()).toBe("root draft");
+		expect(editor.getPastedRanges()).toEqual([{ start: 0, end: "root draft".length }]);
+	});
+
 	it("preserves large compressed pastes, pasted ranges, and per-target undo history without leaking undo across targets", async () => {
 		const { editor, controller } = setupHarness();
 

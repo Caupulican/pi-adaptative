@@ -128,6 +128,8 @@ export interface ExpertBinding extends Static<typeof expertBindingSchema> {}
 export interface CandidateAdmissionEvaluation {
 	allowed: boolean;
 	reasonCodes: readonly string[];
+	/** The candidate matched an owner pin for the requested worker role. */
+	ownerPinApplied?: true;
 }
 
 export interface ExpertCandidateState {

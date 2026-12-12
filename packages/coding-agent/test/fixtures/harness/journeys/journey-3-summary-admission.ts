@@ -158,7 +158,15 @@ export async function runJourney3SummaryAdmissionPhase(world: HarnessWorld): Pro
 		}
 		expect(session.isStreaming).toBe(false);
 		expect(session.getForegroundActivity().epoch).toBeUndefined();
-		expect(session.getTranscriptHistoryStatus().hierarchy?.admission?.judgments.accepted).toBe(0);
+		const snapshot = session.getTranscriptHistoryStatus().hierarchy!;
+		expect(snapshot.admission?.judgments.accepted).toBe(0);
+		const expected = structuredClone({ counts: snapshot.counts, admission: snapshot.admission });
+		snapshot.counts.running = -1;
+		snapshot.admission!.judgments.accepted = -1;
+		snapshot.admission!.work.logicalAttempts = -1;
+		snapshot.admission!.readmission.waitingFor.not_yet_judged = -1;
+		const { counts, admission } = session.getTranscriptHistoryStatus().hierarchy!;
+		expect({ counts, admission }, "operator snapshots own their nested counts").toEqual(expected);
 		const before = await store.load();
 		if (!("nodes" in before)) throw new Error(`${label}: summary store unavailable before judgment`);
 		expect([...before.nodes.values()].filter((node) => node.quality === "model_summary")).toEqual([]);

@@ -17,7 +17,12 @@ import {
 } from "../../kernel/session/session-manager.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { ignoreMissing, isMissingFileError, writeFileAtomic } from "../util/atomic-file.ts";
-import { isCanonicalIsoTimestamp, isNonNegativeSafeInteger, isPlainRecord } from "../util/value-guards.ts";
+import {
+	isCanonicalIsoTimestamp,
+	isNonNegativeSafeInteger,
+	isPlainRecord,
+	isStringArray,
+} from "../util/value-guards.ts";
 import { continuousChatDay } from "./continuous-chat-contracts.ts";
 import {
 	CONTINUOUS_CHAT_LEGACY_DUPLICATE_REASON,
@@ -27,6 +32,7 @@ import {
 	type ContinuousChatLegacyImportState,
 	type ContinuousChatLegacySession,
 	type ContinuousChatLegacySource,
+	type PendingChatImport,
 } from "./continuous-chat-legacy-import.ts";
 import { openLegacySessionEntries, streamLegacySessionEntries } from "./continuous-chat-legacy-source.ts";
 import type { TranscriptSummaryStore } from "./transcript-summary-store.ts";
@@ -223,6 +229,7 @@ export interface ContinuousChatTrackedSession {
 }
 
 export interface ContinuousChatSessionsState {
+	readonly pendingImport?: PendingChatImport;
 	readonly active: readonly ContinuousChatTrackedSession[];
 	readonly settled: readonly string[];
 }
@@ -230,21 +237,20 @@ export interface ContinuousChatSessionsState {
 export interface ContinuousChatSessionLedger {
 	read(signal?: AbortSignal): Promise<ContinuousChatSessionsState>;
 	recordAttached(sessionId: string, sessionFile?: string, signal?: AbortSignal): Promise<void>;
+	setPendingImport(window: PendingChatImport | undefined, signal?: AbortSignal): Promise<void>;
 	markSettled(sessionIds: readonly string[], signal?: AbortSignal): Promise<void>;
 }
 
-interface ContinuousChatSessionsFile {
-	schemaVersion: typeof CONTINUOUS_CHAT_SESSIONS_SCHEMA_VERSION;
-	active: readonly ContinuousChatTrackedSession[];
-	settled: readonly string[];
+function validSessionIds(value: unknown): value is string[] {
+	return isStringArray(value) && value.every((id) => id.length > 0);
 }
 
 function parseSessionsState(value: unknown): ContinuousChatSessionsState | undefined {
 	if (!isPlainRecord(value) || value.schemaVersion !== CONTINUOUS_CHAT_SESSIONS_SCHEMA_VERSION) {
 		return undefined;
 	}
-	const { active, settled } = value;
-	if (!Array.isArray(active) || !Array.isArray(settled)) return undefined;
+	const { active, settled, pendingImport } = value;
+	if (!Array.isArray(active) || !validSessionIds(settled)) return undefined;
 	const normalizedActive: ContinuousChatTrackedSession[] = [];
 	for (const entry of active) {
 		if (!isPlainRecord(entry) || typeof entry.sessionId !== "string" || entry.sessionId.length === 0) {
@@ -261,12 +267,18 @@ function parseSessionsState(value: unknown): ContinuousChatSessionsState | undef
 			...(entry.sessionFile !== undefined ? { sessionFile: entry.sessionFile } : {}),
 		});
 	}
-	const normalizedSettled: string[] = [];
-	for (const id of settled) {
-		if (typeof id !== "string" || id.length === 0) return undefined;
-		normalizedSettled.push(id);
-	}
-	return { active: normalizedActive, settled: normalizedSettled };
+	if (pendingImport === undefined) return { active: normalizedActive, settled };
+	if (
+		!isPlainRecord(pendingImport) ||
+		!isCanonicalIsoTimestamp(pendingImport.startedAt) ||
+		!validSessionIds(pendingImport.atOrAfter)
+	)
+		return undefined;
+	return {
+		active: normalizedActive,
+		settled,
+		pendingImport: { startedAt: pendingImport.startedAt, atOrAfter: pendingImport.atOrAfter },
+	};
 }
 
 async function readSessionsState(path: string, signal?: AbortSignal): Promise<ContinuousChatSessionsState> {
@@ -281,42 +293,37 @@ async function readSessionsState(path: string, signal?: AbortSignal): Promise<Co
 
 export function createContinuousChatSessionLedger(store: ContinuousChatMetadataStore): ContinuousChatSessionLedger {
 	const path = join(store.rootDir, CONTINUOUS_CHAT_SESSIONS_FILE);
+	const update = (
+		change: (current: ContinuousChatSessionsState) => ContinuousChatSessionsState,
+		signal?: AbortSignal,
+	) =>
+		store.mutateMetadata(async () => {
+			const next = change(await readSessionsState(path));
+			const file = { schemaVersion: CONTINUOUS_CHAT_SESSIONS_SCHEMA_VERSION, ...next };
+			await writeFileAtomic(path, `${JSON.stringify(file, null, 2)}\n`);
+		}, signal);
 	return {
 		read: (signal) => readSessionsState(path, signal),
-		recordAttached: (sessionId: string, sessionFile?: string, signal?: AbortSignal) =>
-			store.mutateMetadata(async () => {
-				const current = await readSessionsState(path);
-				const existing = current.active.find((entry) => entry.sessionId === sessionId);
-				const resolvedSessionFile = sessionFile ?? existing?.sessionFile;
-				const updatedEntry: ContinuousChatTrackedSession = {
-					sessionId,
-					...(resolvedSessionFile ? { sessionFile: resolvedSessionFile } : {}),
+		setPendingImport: (pendingImport, signal) => update((current) => ({ ...current, pendingImport }), signal),
+		recordAttached: (sessionId, sessionFile, signal) =>
+			update((current) => {
+				const file = sessionFile ?? current.active.find((entry) => entry.sessionId === sessionId)?.sessionFile;
+				return {
+					...current,
+					active: current.active
+						.filter((entry) => entry.sessionId !== sessionId)
+						.concat({ sessionId, ...(file ? { sessionFile: file } : {}) }),
+					settled: current.settled.filter((id) => id !== sessionId),
 				};
-				const nextActive = current.active.filter((entry) => entry.sessionId !== sessionId).concat(updatedEntry);
-				const nextSettled = current.settled.filter((id) => id !== sessionId);
-				const file: ContinuousChatSessionsFile = {
-					schemaVersion: CONTINUOUS_CHAT_SESSIONS_SCHEMA_VERSION,
-					active: nextActive,
-					settled: nextSettled,
-				};
-				await writeFileAtomic(path, `${JSON.stringify(file, null, 2)}\n`);
 			}, signal),
-		markSettled: (sessionIds: readonly string[], signal?: AbortSignal) =>
-			store.mutateMetadata(async () => {
-				const current = await readSessionsState(path);
-				const toSettle = new Set(sessionIds.filter((id) => id.length > 0));
-				const nextActive = current.active.filter((entry) => !toSettle.has(entry.sessionId));
-				const settledSet = new Set(current.settled);
-				for (const id of toSettle) {
-					settledSet.add(id);
-				}
-				const nextSettled = Array.from(settledSet);
-				const file: ContinuousChatSessionsFile = {
-					schemaVersion: CONTINUOUS_CHAT_SESSIONS_SCHEMA_VERSION,
-					active: nextActive,
-					settled: nextSettled,
+		markSettled: (sessionIds, signal) =>
+			update((current) => {
+				const ids = new Set(sessionIds.filter((id) => id.length > 0));
+				return {
+					...current,
+					active: current.active.filter((entry) => !ids.has(entry.sessionId)),
+					settled: Array.from(new Set([...current.settled, ...ids])),
 				};
-				await writeFileAtomic(path, `${JSON.stringify(file, null, 2)}\n`);
 			}, signal),
 	};
 }

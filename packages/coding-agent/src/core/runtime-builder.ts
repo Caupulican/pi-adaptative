@@ -185,18 +185,17 @@ import type {
 	AutonomySettings,
 	MemorySystem,
 	ResolvedEdgeSettings,
+	ResolvedSystemOneSettings,
 	ResolvedToolOutputSettings,
 	ResolvedWorktreeSyncSettings,
 	ResourceProfileFilterSettings,
 	Settings,
 	SettingsReloadSnapshot,
-	SystemOneSettings,
 } from "./settings/settings-schema.ts";
 import { readShellSettings, type ShellSettingsSource } from "./settings/tool-runtime-settings.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 import type { SystemOneSteeringPlane } from "./steering/system-one-steering-plane.ts";
-import type { SystemOneProviderChoice } from "./system-one/access.ts";
 import { isSystemOneEnabled } from "./system-one/access.ts";
 import type { ClarificationDecisionEngine } from "./system-one/clarification.ts";
 import type { SystemOneController } from "./system-one/controller.ts";
@@ -290,12 +289,7 @@ export interface RuntimeBuilderSettingsSource extends ShellSettingsSource {
 	getImageAutoResize(): boolean;
 	getMemorySystem(): MemorySystem;
 	getScoutSettings(): { enabled: boolean; model: string };
-	getSystemOneSettings(): {
-		enabled: boolean;
-		provider: SystemOneProviderChoice;
-		loopMode?: SystemOneSettings["loopMode"];
-		completionProfile?: SystemOneSettings["completionProfile"];
-	};
+	getSystemOneSettings(): ResolvedSystemOneSettings;
 	getToolOutputSettings(): ResolvedToolOutputSettings;
 	getToolkitScripts(): ToolkitScript[];
 	getWorkerModelPinPolicy(): WorkerModelPinPolicy;

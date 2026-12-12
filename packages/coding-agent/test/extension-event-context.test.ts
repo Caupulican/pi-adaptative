@@ -8,6 +8,8 @@ import {
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import { SkillVaultController } from "../src/core/skill-vault.ts";
+import { listSlashCommands } from "../src/core/slash-commands.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 
 it("attributes extension paths to the named temporary source or the local filesystem", () => {
@@ -26,6 +28,36 @@ function runnerFor(...extensions: ReturnType<typeof createExtension>[]) {
 		ModelRegistry.inMemory(AuthStorage.inMemory()),
 	);
 }
+
+it("lists extension aliases before prompts and skills without exposing handlers or content", () => {
+	const a = createExtension("a", "a");
+	const b = createExtension("b", "b");
+	const review = { name: "review", sourceInfo: a.sourceInfo, async handler() {} };
+	a.commands.set(review.name, review);
+	b.commands.set(review.name, { ...review, description: "Extension", sourceInfo: b.sourceInfo });
+	const prompt = { name: "review", description: "Prompt", sourceInfo: a.sourceInfo, content: "body" };
+	const skill = {
+		name: "review",
+		description: "Skill",
+		sourceInfo: b.sourceInfo,
+		disableModelInvocation: true,
+		filePath: "review/SKILL.md",
+		baseDir: "review",
+	};
+	const skillVault = new SkillVaultController({ getSkills: () => [skill] });
+	const runner = runnerFor(a, b);
+	const list = () => listSlashCommands(runner.getRegisteredCommands(), { promptTemplates: [prompt], skillVault });
+	const commands = list();
+	expect(commands).toStrictEqual([
+		{ name: "review:1", description: undefined, source: "extension", sourceInfo: a.sourceInfo },
+		{ name: "review:2", description: "Extension", source: "extension", sourceInfo: b.sourceInfo },
+		{ name: "review", description: "Prompt", source: "prompt", sourceInfo: a.sourceInfo },
+		{ name: "skill:review", description: "Skill", source: "skill", sourceInfo: b.sourceInfo },
+	]);
+	expect(commands[0]?.sourceInfo).toBe(a.sourceInfo);
+	expect(skillVault.exclude("review", "Already covered by project instructions.").ok).toBe(true);
+	expect(list()).toEqual(commands.slice(0, 3));
+});
 
 it("creates one context for an emission only after finding a handler", async () => {
 	const extension = createExtension("<inline>", "<inline>");

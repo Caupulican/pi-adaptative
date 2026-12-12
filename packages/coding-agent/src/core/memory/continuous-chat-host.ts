@@ -21,6 +21,7 @@ import type { ContinuousChatCompactionAdapterPort } from "./continuous-chat-comp
 import { ContinuousChatIngestor, type LiveWorkerReportArrival } from "./continuous-chat-ingest.ts";
 import {
 	type ContinuousChatLegacyEntrySource,
+	type ContinuousChatLegacyImportState,
 	type ContinuousChatLegacySource,
 	importContinuousChatLegacyHistory,
 } from "./continuous-chat-legacy-import.ts";
@@ -345,15 +346,16 @@ export class ContinuousChatHost {
 	private async runStart(): Promise<void> {
 		const signal = this.startupAbort.signal;
 		try {
-			const marker = createContinuousChatLegacyImportMarker(this.runtime.store);
-			const markerBefore = await marker.read(signal);
 			const ledgerBefore = await this.sessionLedger.read(signal);
 			signal.throwIfAborted();
 			await stageParentInputReconciliation(this.runtime.store, signal);
 			const activeIds = new Set(ledgerBefore.active.map((entry) => entry.sessionId));
-			await importContinuousChatLegacyHistory({
+			const migration = await importContinuousChatLegacyHistory({
 				source: this.options.legacy,
-				marker,
+				marker: createContinuousChatLegacyImportMarker(this.runtime.store),
+				pendingImport: ledgerBefore.pendingImport,
+				setPendingImport: this.sessionLedger.setPendingImport,
+				settleSessions: (ids) => this.settleStartupSessions(ids),
 				currentSessionId: this.options.sessionId,
 				activeSessionIds: activeIds,
 				signal,
@@ -362,7 +364,9 @@ export class ContinuousChatHost {
 				note: (message) => this.options.warn(message),
 			});
 			if (this.closed) throw new Error("Continuous chat stopped before it started.");
-			await this.recoverPriorSessions(ledgerBefore, markerBefore === undefined);
+			const ledger = await this.sessionLedger.read(signal);
+			if (ledger.pendingImport) await this.sessionLedger.setPendingImport(undefined, signal);
+			await this.recoverPriorSessions(ledger, migration);
 			if (this.closed) throw new Error("Continuous chat stopped before it started.");
 			await reconcileParentInputHistory(
 				{
@@ -379,12 +383,11 @@ export class ContinuousChatHost {
 						}),
 					active: ledgerBefore.active,
 					settled: (await this.sessionLedger.read(signal)).settled,
-					legacyImport: await marker.read(signal),
+					legacyImport: migration,
 					warn: this.options.warn,
 				},
 				signal,
 			);
-			await this.sessionLedger.recordAttached(this.options.sessionId, this.options.sessionFile, signal);
 			if (this.closed) throw new Error("Continuous chat stopped before it started.");
 			// Subscribed before the replay, so no durable write falls between the two.
 			this.unsubscribe = this.options.subscribeEntriesPersisted((event) =>
@@ -400,22 +403,20 @@ export class ContinuousChatHost {
 		}
 	}
 
-	private async recoverPriorSessions(ledger: ContinuousChatSessionsState, firstMigration: boolean): Promise<void> {
+	private async settleStartupSessions(ids: readonly string[]): Promise<void> {
 		const signal = this.startupAbort.signal;
-		const marker = createContinuousChatLegacyImportMarker(this.runtime.store);
-		const markerAfter = await marker.read(signal);
+		await this.ingestor.settled();
+		signal.throwIfAborted();
+		if (ids.length) await this.sessionLedger.markSettled(ids, signal);
+	}
+
+	private async recoverPriorSessions(
+		ledger: ContinuousChatSessionsState,
+		migration: ContinuousChatLegacyImportState,
+	): Promise<void> {
+		const signal = this.startupAbort.signal;
 		const listing = await this.options.legacy.sessions(signal);
 		signal.throwIfAborted();
-		const activeIds = new Set(ledger.active.map((entry) => entry.sessionId));
-
-		if (firstMigration) {
-			const skippedIds = markerAfter?.skipped.map((s) => s.sessionId) ?? [];
-			const legacySessionIds = listing.sessions
-				.map((s) => s.sessionId)
-				.filter((id) => !activeIds.has(id))
-				.concat(skippedIds);
-			await this.sessionLedger.markSettled(legacySessionIds, signal);
-		}
 
 		const toRecover = new Map<string, () => Promise<ContinuousChatLegacyEntrySource>>();
 
@@ -460,25 +461,16 @@ export class ContinuousChatHost {
 			}
 		}
 
-		if (!firstMigration && markerAfter !== undefined) {
-			const completedAtMs = Date.parse(markerAfter.completedAt);
-			const settledSet = new Set(ledger.settled);
-			const skippedSet = new Set(markerAfter.skipped.map((s) => s.sessionId));
-
-			for (const session of listing.sessions) {
-				signal.throwIfAborted();
-				if (session.sessionId === this.options.sessionId) continue;
-				if (settledSet.has(session.sessionId)) continue;
-				if (skippedSet.has(session.sessionId)) continue;
-				if (Date.parse(session.timestamp) < completedAtMs) continue;
-				const forgotten = await this.options.legacy.isForgotten(session.sessionId, signal);
-				signal.throwIfAborted();
-				if (forgotten) continue;
-
-				if (!toRecover.has(session.sessionId)) {
-					toRecover.set(session.sessionId, () => session.openEntries(signal));
-				}
-			}
+		const completedAtMs = Date.parse(migration.completedAt);
+		const settled = new Set(ledger.settled);
+		for (const entry of migration.skipped) settled.add(entry.sessionId);
+		for (const session of listing.sessions) {
+			signal.throwIfAborted();
+			if (session.sessionId === this.options.sessionId || toRecover.has(session.sessionId)) continue;
+			if (settled.has(session.sessionId) || Date.parse(session.timestamp) < completedAtMs) continue;
+			const forgotten = await this.options.legacy.isForgotten(session.sessionId, signal);
+			signal.throwIfAborted();
+			if (!forgotten) toRecover.set(session.sessionId, () => session.openEntries(signal));
 		}
 
 		for (const [sessionId, openEntries] of toRecover) {
@@ -489,9 +481,7 @@ export class ContinuousChatHost {
 			} finally {
 				await source.close();
 			}
-			await this.ingestor.settled();
-			signal.throwIfAborted();
-			await this.sessionLedger.markSettled([sessionId], signal);
+			await this.settleStartupSessions([sessionId]);
 		}
 		signal.throwIfAborted();
 	}

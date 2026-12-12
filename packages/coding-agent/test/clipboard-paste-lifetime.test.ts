@@ -142,6 +142,30 @@ it.each(["submit", "streaming submit", "compacting submit", "streaming follow-up
 	},
 );
 
+it("runs a direct Alt+Enter extension before compaction and keeps its pasted argument in history", async () => {
+	const session = { isCompacting: true, prompt: vi.fn(), keepQueuedInput: vi.fn() };
+	const pasted = [{ start: 9, end: 13 }];
+	const editor = {
+		getText: () => "/example text",
+		getPastedRanges: () => pasted,
+		addToHistory: vi.fn(),
+		setText: vi.fn(),
+	};
+	const mode = Object.create(InteractiveMode.prototype) as { handleFollowUp: InteractiveMode["handleFollowUp"] };
+	const host = { session, editor, extensionRunner: { getCommand: (name: string) => name === "example" } };
+	Object.assign(mode, {
+		runtimeHost: { session },
+		editor,
+		draftGeneration: 0,
+		queuedMessages: new QueuedMessageController(host as unknown as EditorSubmitHost),
+		refreshAutonomyFooterStatus: vi.fn(),
+	});
+	await mode.handleFollowUp();
+	expect(session.prompt).toHaveBeenCalledExactlyOnceWith("/example text");
+	expect(session.keepQueuedInput).not.toHaveBeenCalled();
+	expect(editor.addToHistory).toHaveBeenCalledExactlyOnceWith("/example text", pasted);
+});
+
 it.each(["text", "resize", "failure"])("discards stale %s results without touching the next input", async (step) => {
 	let current = true;
 	const host = pasteHost({ pendingClipboardImages: [], clipboardImageCounter: 0 }, () => current, true);

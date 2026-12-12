@@ -12,7 +12,7 @@ import type { SelfCompactionInfo, SelfCompactionNowOutcome } from "../../core/co
 import type { HumanInputAnswer, HumanInputPresentationRequest } from "../../core/human-input.ts";
 import type { OwnerTextRange } from "../../core/learning/owner-evidence-ledger.ts";
 import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
-import type { SourceInfo } from "../../core/source-info.ts";
+import type { SlashCommandInfo } from "../../core/slash-commands.ts";
 import type { BashResult } from "../../core/tools/schemas/bash.ts";
 import type { AgentMessage, ThinkingLevel } from "../../kernel/index.ts";
 import type { CompactionResult } from "../../kernel/node.ts";
@@ -206,16 +206,7 @@ export function decodeRpcCommand(record: unknown): RpcCommand | undefined {
 // ============================================================================
 
 /** A command available for invocation via prompt */
-export interface RpcSlashCommand {
-	/** Command name (without leading slash) */
-	name: string;
-	/** Human-readable description */
-	description?: string;
-	/** What kind of command this is */
-	source: "extension" | "prompt" | "skill";
-	/** Source metadata for the owning resource */
-	sourceInfo: SourceInfo;
-}
+export interface RpcSlashCommand extends SlashCommandInfo {}
 
 // ============================================================================
 // RPC State

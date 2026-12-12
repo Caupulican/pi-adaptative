@@ -67,50 +67,19 @@ export function resolveCompactionEndFields(
 	return { terminalOutcome, terminalError, invalidSuccess, extra };
 }
 
-import type {
-	HmoeIndependence,
-	HmoePreference,
-	HmoePreset,
-	HmoeTeamStrategy,
-	HmoeWeights,
-} from "./expert-routing/vocabulary.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import { resolveConfiguredModel } from "./model-resolver.ts";
 import { evaluateSurfaceFitness } from "./model-router/fitness-gate.ts";
 import { resolveProviderAccountKey } from "./provider-admission/account-key.ts";
 import { materializeRequestAuth, type RequestAuth } from "./request-auth.ts";
 import type { ModelFitnessReport } from "./research/model-fitness.ts";
-import type { ModelRouterPoolPreference, ModelRouterSelectionMode } from "./settings/settings-schema.ts";
+import type { ResolvedCompactionSettings, ResolvedModelRouterSettings } from "./settings/settings-schema.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface CompactionSupportSettingsSource {
 	getCompactionModel(): string;
-	getCompactionSettings(): {
-		enabled: boolean;
-		reserveTokens: number;
-		keepRecentTokens: number;
-		triggerPercent: number;
-	};
-	getModelRouterSettings(): {
-		enabled: boolean;
-		selectionMode: ModelRouterSelectionMode;
-		poolPreference: ModelRouterPoolPreference;
-		cheapModel?: string;
-		mediumModel?: string;
-		expensiveModel?: string;
-		learningModel?: string;
-		executorModel?: string;
-		fitnessGate: boolean;
-		cheapThinking?: ThinkingLevel;
-		mediumThinking?: ThinkingLevel;
-		expensiveThinking?: ThinkingLevel;
-		executorThinking?: ThinkingLevel;
-		hmoePreset?: HmoePreset;
-		hmoeTeamStrategy?: HmoeTeamStrategy;
-		hmoeIndependence?: HmoeIndependence;
-		hmoePreference?: HmoePreference;
-		hmoeWeights?: HmoeWeights;
-	};
+	getCompactionSettings(): ResolvedCompactionSettings;
+	getModelRouterSettings(): ResolvedModelRouterSettings;
 	hasExplicitCompactionTriggerPercent(): boolean;
 }
 

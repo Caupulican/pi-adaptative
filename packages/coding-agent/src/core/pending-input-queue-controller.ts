@@ -33,6 +33,7 @@ import {
 } from "./queued-input-record.ts";
 import type { RuntimeMutationHandoff, RuntimeWorkLease } from "./runtime-generation-admission.ts";
 import type { SkillVaultController } from "./skill-vault.ts";
+import { parseSlashCommand } from "./slash-commands.ts";
 import { isThirdPartyWords, stampChannelInput, type TurnAuthority } from "./turn-origin.ts";
 import { type SteerDecision, type WaitStatusEvent, waitFor } from "./util/wait.ts";
 
@@ -407,12 +408,11 @@ export class PendingInputQueueController implements ForegroundInputPort {
 	}
 
 	resolveExtensionCommand(text: string) {
-		if (!text.startsWith("/")) return;
-		const space = text.indexOf(" ");
-		const name = space < 0 ? text.slice(1) : text.slice(1, space);
+		const parsed = parseSlashCommand(text);
+		if (!parsed) return;
 		const runner = this.deps.getExtensionRunner();
-		const command = runner.getCommand(name);
-		if (command) return { runner, command, args: space < 0 ? "" : text.slice(space + 1) };
+		const command = runner.getCommand(parsed.name);
+		if (command) return { runner, command, args: parsed.args };
 	}
 
 	expandPrompt(text: string): string {
@@ -421,12 +421,10 @@ export class PendingInputQueueController implements ForegroundInputPort {
 
 	/** Route explicit /skill:name through the same host-owned vault as model tool calls. */
 	private expandSkillCommand(text: string): string {
-		if (!text.startsWith("/skill:")) return text;
-
-		const spaceIndex = text.indexOf(" ");
-		const skillName = spaceIndex === -1 ? text.slice(7) : text.slice(7, spaceIndex);
-		const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1).trim();
-
+		const parsed = parseSlashCommand(text);
+		if (!parsed?.name.startsWith("skill:")) return text;
+		const skillName = parsed.name.slice("skill:".length);
+		const args = parsed.args.trim();
 		const result = this.deps.skillVault.load(skillName, "user");
 		if (!result.ok) {
 			this.deps.getExtensionRunner().emitError({

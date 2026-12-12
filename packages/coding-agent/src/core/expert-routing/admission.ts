@@ -3,9 +3,9 @@
  * Implements ADMISSION_AND_SELECTION.md, STRICT_RULES.md (Rules 9-18), and HMOE-029.
  */
 
-import type { WorkerRole } from "../orchestration/contracts.ts";
-import type { WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts";
-import { resolveWorkerModelPin } from "../orchestration/worker-model-pins.ts";
+import { formatModelRef } from "../models/model-identity.ts";
+import { WORKER_ROLES } from "../orchestration/contracts.ts";
+import { resolveWorkerModelPin, type WorkerModelPinPolicy } from "../orchestration/worker-model-pins.ts";
 import type { CandidateAdmissionEvaluation, ExpertCandidate, WorkerCapabilityRequest } from "./contracts.ts";
 
 export interface ExpertAdmissionPolicyDeps {
@@ -44,7 +44,7 @@ export class ExpertAdmissionPolicy {
 			reasons.push("expert_excluded");
 		}
 
-		const modelRef = `${desc.provider}/${desc.model_id}`;
+		const modelRef = formatModelRef({ provider: desc.provider, id: desc.model_id });
 		const modelExcluded =
 			request.excluded_model_ids?.includes(desc.model_id) ||
 			request.excluded_model_refs?.includes(desc.model_id) ||
@@ -125,18 +125,15 @@ export class ExpertAdmissionPolicy {
 		}
 
 		// 9. Owner Model Pins (Hard constraint)
-		if (this.deps.modelPinPolicy) {
-			const pin = resolveWorkerModelPin(this.deps.modelPinPolicy, desc.role as WorkerRole);
-			if (pin) {
-				const pinModelId = pin.binding.modelId;
-				const pinProvider = pin.binding.provider;
-				if (pinModelId !== desc.model_id || (pinProvider && pinProvider !== desc.provider)) {
-					reasons.push("owner_pin_mismatch");
-				}
-				if (pin.binding.thinkingLevel && pin.binding.thinkingLevel !== desc.thinking_level) {
-					reasons.push("owner_pin_mismatch");
-				}
-			}
+		const policy = this.deps.modelPinPolicy;
+		const role = policy && WORKER_ROLES.find((workerRole) => workerRole === desc.role);
+		if (role && policy?.status === "invalid") reasons.push("worker_model_pins_invalid");
+		const pin = policy && role && resolveWorkerModelPin(policy, role)?.binding;
+		if (
+			pin &&
+			(pin.modelId !== desc.model_id || pin.provider !== desc.provider || pin.thinkingLevel !== desc.thinking_level)
+		) {
+			reasons.push("owner_pin_mismatch");
 		}
 
 		const level = request.independence_level;
@@ -150,6 +147,7 @@ export class ExpertAdmissionPolicy {
 		return {
 			allowed: reasons.length === 0,
 			reasonCodes: reasons,
+			...(pin && reasons.length === 0 ? { ownerPinApplied: true } : {}),
 		};
 	}
 }

@@ -226,6 +226,7 @@ import { getDirectoryResourceProfileInfo, isValidMemorySystem } from "./settings
 import type {
 	MemorySystem,
 	ResolvedLearningPolicySettings,
+	ResolvedMemoryRetrievalSettings,
 	SettingsError,
 	SettingsScope,
 } from "./settings/settings-schema.ts";
@@ -237,12 +238,7 @@ import { runAsyncReleaseSteps } from "./util/resource-release.ts";
 export interface MemoryControllerSettingsSource {
 	drainErrors(): SettingsError[];
 	flush(): Promise<void>;
-	getMemoryRetrievalSettings(): {
-		enabled: boolean;
-		maxResults: number;
-		includeInPrompt: boolean;
-		allowExternalEgress: boolean;
-	};
+	getMemoryRetrievalSettings(): ResolvedMemoryRetrievalSettings;
 	getMemorySystem(): MemorySystem;
 	getAutoLearnSettings(): { enabled?: boolean };
 	getLearningPolicySettings(): ResolvedLearningPolicySettings;

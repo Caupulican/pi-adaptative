@@ -550,7 +550,8 @@ export interface IsolatedCompletionOptions {
 	 * An exact provider request to send once, as is: a summarizer extending the lane's sent context (its
 	 * system prompt, tools and messages exactly as last sent, plus one instruction) so the provider serves
 	 * the prefix from cache. It bypasses request planning, which could rewrite the sent messages; the
-	 * lane's budget preflight still runs. `messages` and `tools` are ignored when it is set.
+	 * lane's budget preflight still runs. Omit `tools` to use this request in place of `messages`. Providing
+	 * `tools`, even an empty list, selects the child loop and its own request planning.
 	 */
 	requestContext?: Context;
 	/**

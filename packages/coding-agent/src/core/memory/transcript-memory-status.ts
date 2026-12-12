@@ -4,18 +4,12 @@
  * only; the coordinator assembles the snapshot.
  */
 
-import type { TranscriptFrontierGap } from "./transcript-frontier.ts";
 import type { TranscriptSummaryJobState } from "./transcript-memory-contracts.ts";
-import type { TranscriptMemoryTerminalEvent } from "./transcript-memory-ports.ts";
-import type { TranscriptSummaryProofHold } from "./transcript-summary-scheduler.ts";
+import type { TranscriptMemoryTerminalCause, TranscriptMemoryTerminalEvent } from "./transcript-memory-ports.ts";
+import type { TranscriptSummaryProofHold, TranscriptSummaryWorkCounts } from "./transcript-summary-scheduler.ts";
 import type { TranscriptSummaryHeldByKind, TranscriptSummaryHoldKind } from "./transcript-summary-store.ts";
 
-export interface TranscriptMemoryFailureRecord {
-	jobId: string;
-	sessionId: string;
-	level: number;
-	reason: string;
-	message: string;
+export interface TranscriptMemoryFailureRecord extends TranscriptMemoryTerminalCause {
 	at: number;
 }
 
@@ -26,7 +20,6 @@ export interface TranscriptMemoryFrontierStatus {
 	nodeCount: number;
 	omittedBeforeIndex: number;
 	coveredThroughIndex: number;
-	gap?: TranscriptFrontierGap;
 }
 
 /** How derived-summary retention is currently applied; see {@link TranscriptMemorySettings.retentionDays}. */
@@ -67,7 +60,6 @@ export interface TranscriptMemoryModelWorkBlock {
 	reason: string;
 }
 
-/** The evidence-quality admission of model summaries, as the operator sees it. Exact copies are never judged. */
 /** Why an accepted model summary is not approved: one bounded code per node, for diagnostics. */
 export type TranscriptReadmissionWait =
 	| "not_yet_judged"
@@ -85,6 +77,7 @@ export type TranscriptReadmissionWait =
 	/** Its re-admission job ended failed (its budget is spent): it is not judged again for this text and contract. */
 	| "readmission_failed";
 
+/** The evidence-quality admission of model summaries, as the operator sees it. Exact copies are never judged. */
 export interface TranscriptMemoryAdmissionStatus {
 	contractVersion: number;
 	/** Set while model summaries cannot be built or judged; exact copies still flow. */
@@ -111,15 +104,7 @@ export interface TranscriptMemoryAdmissionStatus {
 	 * transport attempts (paid provider responses behind them, retries included), usage receipts recorded and still owed,
 	 * and verdicts reused without a new request. Persisted per job; summed over the jobs the scheduler holds.
 	 */
-	work: {
-		logicalAttempts: number;
-		semanticRequests: number;
-		transportAttempts: number;
-		receiptsRecorded: number;
-		receiptsPending: number;
-		receiptsLost: number;
-		reused: number;
-	};
+	work: TranscriptSummaryWorkCounts;
 	/** What re-admission of those nodes found since this coordinator started. */
 	readmission: {
 		admitted: number;
@@ -132,7 +117,6 @@ export interface TranscriptMemoryAdmissionStatus {
 }
 
 export interface TranscriptMemoryStatus {
-	enabled: boolean;
 	/** `starting` while the store loads and recovers; `stopped` after a stop or fatal condition. */
 	phase: "off" | "starting" | "running" | "stopped";
 	disabledReason?: string;
@@ -144,8 +128,6 @@ export interface TranscriptMemoryStatus {
 	acceptedNodes: number;
 	/** UTF-8 bytes of the accepted nodes' text resident in the mirror (each node holds at most TRANSCRIPT_SUMMARY_MAX_BYTES). */
 	catalogBytes: number;
-	/** Accepted nodes whose retention age rests on an anchor rather than an event time. */
-	nodesAgedByAnchor: number;
 	admission: TranscriptMemoryAdmissionStatus;
 	retention: TranscriptMemoryRetentionStatus;
 	/**
@@ -161,7 +143,6 @@ export interface TranscriptMemoryStatus {
 	 */
 	spentAttempts: { recorded: number; reserved: number; bound: number; hold?: TranscriptSummaryProofHold };
 	lastRevocation?: TranscriptMemoryRevocationRecord;
-	frontierCount: number;
 	/** The most recently changed frontiers, bounded. */
 	frontiers: TranscriptMemoryFrontierStatus[];
 	/** The latest terminal handoff records (persisted ones included), newest last. */

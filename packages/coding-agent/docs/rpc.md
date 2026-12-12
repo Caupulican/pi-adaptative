@@ -883,42 +883,39 @@ The current session name is available via `get_state` in the `sessionName` field
 
 #### get_commands
 
-Get available commands (extension commands, prompt templates, and skills). These can be invoked via the `prompt` command by prefixing with `/`.
+Use `get_commands` to list the same [commands and source metadata as `pi.getCommands()`](extensions.md#pigetcommands).
+Extensions come first, followed by prompt templates and active skills.
 
 ```json
-{"type": "get_commands"}
+{"type":"get_commands"}
 ```
 
-Response:
+A response with one project prompt looks like this.
+
 ```json
 {
   "type": "response",
   "command": "get_commands",
   "success": true,
   "data": {
-    "commands": [
-      {"name": "session-name", "description": "Set or clear session name", "source": "extension", "path": "/home/user/.pi/agent/extensions/session.ts"},
-      {"name": "fix-tests", "description": "Fix failing tests", "source": "prompt", "location": "project", "path": "/home/user/myproject/.pi/agent/prompts/fix-tests.md"},
-      {"name": "skill:brave-search", "description": "Web search via Brave API", "source": "skill", "location": "user", "path": "/home/user/.pi/agent/skills/brave-search/SKILL.md"}
-    ]
+    "commands": [{
+      "name": "fix-tests",
+      "description": "Fix failing tests",
+      "source": "prompt",
+      "sourceInfo": {
+        "path": "/project/.pi/agent/prompts/fix-tests.md",
+        "source": "local",
+        "scope": "project",
+        "origin": "top-level"
+      }
+    }]
   }
 }
 ```
 
-Each command has:
-- `name`: Command name (invoke with `/name`)
-- `description`: Human-readable description (optional for extension commands)
-- `source`: What kind of command:
-  - `"extension"`: Registered via `pi.registerCommand()` in an extension
-  - `"prompt"`: Loaded from a prompt template `.md` file
-  - `"skill"`: Loaded from a skill directory (name is prefixed with `skill:`)
-- `location`: Where it was loaded from (optional, not present for extensions):
-  - `"user"`: User-level (`~/.pi/agent/`)
-  - `"project"`: Project-level (`./.pi/agent/`)
-  - `"path"`: Explicit path via CLI or settings
-- `path`: Absolute file path to the command source (optional)
-
-**Note**: Built-in TUI commands (`/settings`, `/hotkeys`, etc.) are not included. They are handled only in interactive mode and would not execute if sent via `prompt`. Built-in commands that RPC supports are typed commands instead: `/compact` is `compact`, `/self-compact-info` is `get_self_compaction`, and `/self-compact-now` is `self_compact_now`.
+Send `/fix-tests` via `prompt`. Use the returned name exactly, including suffixes such as `:1` or a `skill:` prefix.
+Interactive commands such as `/settings` stay in the terminal. For compaction, use the RPC commands
+`compact`, `get_self_compaction` and `self_compact_now`.
 
 ## Events
 

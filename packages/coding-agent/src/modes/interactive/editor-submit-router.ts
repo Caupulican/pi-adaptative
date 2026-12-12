@@ -1,15 +1,16 @@
-/**
- * Routes each editor submission to its handler. The branches run in a fixed order and the first match decides: empty input,
- * quit, the operator and goal commands, the queue while a turn is live, the built-in commands, bash, and finally a plain
- * prompt. The mode builds the EditorSubmitHost port; the order is part of the contract.
- */
+/** Decide command intent from the original editor input and preserve it through chat addressing and queueing. */
 import type { ImageContent } from "@caupulican/pi-ai";
 import { formatSessionAutonomyStatus } from "../../core/autonomy-status/format.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import { type OwnerTextRange, trimOwnerWords } from "../../core/learning/owner-evidence-ledger.ts";
 import { namedPlanViews } from "../../core/plan/plan-views-named.ts";
 import { latestProofSheet } from "../../core/proof/review-gauge.ts";
-import { BUILTIN_SLASH_COMMANDS, type BuiltinSlashCommand } from "../../core/slash-commands.ts";
+import {
+	BUILTIN_SLASH_COMMANDS_BY_NAME,
+	type BuiltinCommandName,
+	parseSlashCommand,
+} from "../../core/slash-commands.ts";
+import type { UserInputSubmission } from "../../presentation/clipboard-input.ts";
 import { keyText } from "../../presentation/keybinding-hints.ts";
 import type { AuthDialogsController } from "./auth-dialogs-controller.ts";
 import type { BotTeamChatController } from "./bot-team-chat-controller.ts";
@@ -23,7 +24,7 @@ import { handleEstopCommand, handleLoadCommand } from "./load-commands.ts";
 import { handleMemoryCommand } from "./memory-commands.ts";
 import { handlePlanCommand } from "./plan-commands.ts";
 import * as proactivityCommands from "./proactivity-commands.ts";
-import type { QueuedMessageController, QueuedMessageHost, UserInputSubmission } from "./queued-message-controller.ts";
+import type { QueuedMessageController, QueuedMessageHost } from "./queued-message-controller.ts";
 import { handleQuizCommand } from "./quiz-commands.ts";
 import * as reportCommands from "./report-commands.ts";
 import * as sessionFlows from "./session-flow-commands.ts";
@@ -53,12 +54,14 @@ export interface EditorSubmitHost extends SlashCommandHost, QueuedMessageHost {
 }
 
 export class EditorSubmitRouter {
+	private readonly commands: ReadonlyMap<string, EditorAction>;
 	private readonly host: EditorSubmitHost;
 	private readonly slashCommands: SlashCommandController;
 	private readonly queue: QueuedMessageController;
 
 	constructor(host: EditorSubmitHost, slashCommands: SlashCommandController, queue: QueuedMessageController) {
 		this.host = host;
+		this.commands = editorCommands(host, slashCommands);
 		this.slashCommands = slashCommands;
 		this.queue = queue;
 	}
@@ -66,7 +69,8 @@ export class EditorSubmitRouter {
 	/** Routes one submitted editor text; the first matching branch below decides. */
 	async route(text: string, pasted?: readonly OwnerTextRange[]): Promise<void> {
 		// `pasted` follows `text` through every transform below: the owner evidence records which words were pasted.
-		({ text, pasted } = trimOwnerWords({ text, pasted }));
+		const original = trimOwnerWords({ text, pasted });
+		({ text, pasted } = original);
 		if (!text) {
 			if (!this.host.botTeamChat.isRootChatActive()) return;
 			// Enter on an empty editor while a message waits behind the running turn: the second
@@ -80,11 +84,23 @@ export class EditorSubmitRouter {
 			return;
 		}
 
-		if (text === "/quit" || text === "/exit") {
-			this.host.editor.setText("");
-			await this.host.shutdown();
+		// A command must start the owner's original input. Removing an address or >> can expose inert slash or bash text.
+		const slash = parseSlashCommand(text);
+		const bash = text.startsWith("!");
+		const candidate = slash && BUILTIN_SLASH_COMMANDS_BY_NAME.get(slash.name);
+		const builtin = candidate?.exact && slash?.args ? undefined : candidate;
+		const action = slash && (!slash.args || builtin) ? this.commands.get(slash.name) : undefined;
+		if (slash && action && builtin?.duringWork === "local") return action(text, slash.args, pasted);
+		if (
+			slash?.name === "goal" &&
+			(await sessionFlows.tryHandleGoalEditorSubmit(text, {
+				session: this.host.session,
+				editor: this.host.editor,
+				handleGoalCommand: (input) => this.slashCommands.handleGoalCommand(input),
+				showError: (message) => this.host.showError(message),
+			}))
+		)
 			return;
-		}
 
 		// A ">>" prefix queues the message as a follow-up (delivered after the
 		// current work finishes, starting the next round) instead of steering.
@@ -96,109 +112,6 @@ export class EditorSubmitRouter {
 			if (!text) return;
 		}
 
-		if (
-			await sessionFlows.tryHandleGoalEditorSubmit(text, queueAsFollowUp, {
-				session: this.host.session,
-				editor: this.host.editor,
-				handleGoalCommand: (input) => this.slashCommands.handleGoalCommand(input),
-				showError: (message) => this.host.showError(message),
-			})
-		)
-			return;
-
-		// Operator-only commands act on the host, never on the model: they run locally even while
-		// the model is working, instead of being queued as steering text for it to read.
-		if (text === "/verify" || text.startsWith("/verify ")) {
-			this.host.editor.setText("");
-			await handleVerifyCommand(this.slashCommands.verifyHost(), text);
-			return;
-		}
-		if (text === "/plan" || text.startsWith("/plan ")) {
-			this.host.editor.setText("");
-			const ledger = this.host.session.backgroundLanes.getTaskRuntimeSnapshot();
-			handlePlanCommand(
-				{
-					listPlans: () => namedPlanViews(ledger, this.host.runtimeHost.services.agentDir),
-					getGoalStateSnapshot: () => this.host.session.getGoalStateSnapshot(),
-					...this.slashCommands.operatorCommandOutput(),
-				},
-				text,
-			);
-			return;
-		}
-		if (text === "/quiz" || text.startsWith("/quiz ")) {
-			this.host.editor.setText("");
-			await handleQuizCommand(
-				{
-					latestProofSheet: () => latestProofSheet(this.host.sessionManager.getBranch()),
-					...(this.host.hasHumanAudience
-						? {
-								askQuestions: (request) =>
-									this.host.extensionUiHost.createExtensionUIContext().askQuestions(request),
-							}
-						: {}),
-					...this.slashCommands.operatorCommandOutput(),
-				},
-				text,
-			);
-			return;
-		}
-		if (text === "/memory" || text.startsWith("/memory ")) {
-			this.host.editor.setText("");
-			await handleMemoryCommand(this.slashCommands.memoryCommandHost(), text);
-			return;
-		}
-		if (text === "/knowledge" || text.startsWith("/knowledge ")) {
-			this.host.editor.setText("");
-			await handleKnowledgeCommand(
-				{ session: this.host.session, ...this.slashCommands.operatorCommandOutput() },
-				text,
-			);
-			return;
-		}
-		if (text === "/taste" || text.startsWith("/taste ")) {
-			this.host.editor.setText("");
-			await handleTasteCommand(
-				{
-					session: this.host.session,
-					cwd: this.host.sessionManager.getCwd(),
-					...this.slashCommands.operatorCommandOutput(),
-				},
-				text,
-			);
-			return;
-		}
-		if (text === "/edge" || text.startsWith("/edge ")) {
-			this.host.editor.setText("");
-			await handleEdgeCommand(this.slashCommands.edgeHost(), text);
-			return;
-		}
-		if (text === "/load" || text.startsWith("/load ")) {
-			this.host.editor.setText("");
-			await handleLoadCommand(this.slashCommands.loadHost(), text);
-			return;
-		}
-		if (text === "/verification" || text.startsWith("/verification ")) {
-			this.host.editor.setText("");
-			await handleVerificationCommand(this.slashCommands.verificationHost(), text);
-			return;
-		}
-		if (text === "/estop" || text.startsWith("/estop ")) {
-			this.host.editor.setText("");
-			await handleEstopCommand(this.slashCommands.loadHost(), text);
-			return;
-		}
-		const chat = /^\/(chat|remote|bots?|teams?)(?: |$)/.exec(text);
-		if (chat) {
-			this.host.editor.addToHistory?.(text);
-			this.host.editor.setText("");
-			if (chat[1] === "chat") return this.host.botTeamChat.handleChatCommand(text);
-			if (chat[1] === "remote") return this.host.botTeamChat.handleRemoteCommand(text);
-			return this.host.botTeamChat.handleTargetCommand(
-				chat[1].startsWith("bot") ? "bot" : "team",
-				text.slice(chat[0].length),
-			);
-		}
 		if (!text.startsWith("/") && !text.startsWith("!")) {
 			const originatingTarget = this.host.botTeamChat.getActiveTarget();
 			const editorUndoLen = () =>
@@ -209,7 +122,7 @@ export class EditorSubmitRouter {
 				this.host.botTeamChat.rootAddressBodyStart(text) === 0 &&
 				expandedEditorText(this.host.editor) === text
 			) {
-				this.host.editor.addToHistory?.(text);
+				this.host.editor.addToHistory?.(original.text, original.pasted);
 				this.host.editor.setText("");
 				preCleared = true;
 			}
@@ -224,7 +137,7 @@ export class EditorSubmitRouter {
 					expandedEditorText(this.host.editor) === beforeText &&
 					editorUndoLen() === beforeUndoLen
 				) {
-					this.host.editor.addToHistory?.(text);
+					this.host.editor.addToHistory?.(original.text, original.pasted);
 					this.host.editor.setText("");
 				}
 				return;
@@ -237,371 +150,38 @@ export class EditorSubmitRouter {
 		// foreground turn is live; background work (a worker, a backgrounded tool, System One
 		// checking an answer, an armed continuation) is nothing a command interrupts.
 		const workState = this.host.session.getSessionWorkState();
-		const isCommandText = text.startsWith("/") || text.startsWith("!");
+		const isCommandText = slash !== undefined || bash;
+		const literal =
+			!slash && text.startsWith("/")
+				? ({ processSlashCommands: false, expandPromptTemplates: false } as const)
+				: undefined;
 		const foregroundTurnLive =
 			this.host.session.isStreaming ||
 			this.host.session.isCompacting ||
 			this.host.session.isRetrying ||
 			this.host.session.getForegroundActivity().epoch !== undefined;
-		const builtin: BuiltinSlashCommand | undefined = queueAsFollowUp
-			? undefined
-			: BUILTIN_SLASH_COMMANDS.find(
-					(command) => text === `/${command.name}` || text.startsWith(`/${command.name} `),
-				);
 		if (builtin && foregroundTurnLive && builtin.duringWork !== "local") {
 			this.host.editor.setText(text, pasted);
 			this.host.showWarning(interfaceText().interactive.foregroundBusy(builtin.name, keyText("app.interrupt")));
 			return;
 		}
 		if (!builtin && workState.foregroundBusy && (!isCommandText || foregroundTurnLive)) {
-			return this.queue.submitLiveMessage(text, {
-				streamingBehavior: queueAsFollowUp ? "followUp" : "steer",
-				images: this.host.takeClipboardImagesForText(text),
-				pasted,
-				processSlashCommands: false,
-			});
+			return this.queue.submitLiveMessage(
+				text,
+				{
+					streamingBehavior: queueAsFollowUp ? "followUp" : "steer",
+					images: this.host.takeClipboardImagesForText(text),
+					pasted,
+					processSlashCommands: false,
+					...literal,
+				},
+				original,
+			);
 		}
 
-		// Handle commands
-		if (text === "/settings") {
-			this.host.showSettingsSelector();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/secrets") {
-			this.host.editor.setText("");
-			await this.slashCommands.handleSecretsCommand();
-			return;
-		}
-		if (
-			text === "/auto-learn" ||
-			text.startsWith("/auto-learn ") ||
-			text === "/learn" ||
-			text.startsWith("/learn ")
-		) {
-			this.host.handleAutoLearnCommand(text);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/autonomy" || text.startsWith("/autonomy ")) {
-			this.host.handleAutonomyCommand(text);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/lead" || text.startsWith("/lead ")) {
-			this.host.editor.setText("");
-			await handleLeadCommand(
-				{
-					session: this.host.session,
-					showStatus: (message) => this.host.showStatus(message),
-					showError: (message) => this.host.showError(message),
-				},
-				text,
-			);
-			return;
-		}
-		if (text === "/proactivity" || text.startsWith("/proactivity ")) {
-			proactivityCommands.handleProactivityCommand(
-				{
-					session: this.host.session,
-					settingsManager: this.host.settingsManager,
-					showStatus: (message) => this.host.showStatus(message),
-				},
-				text,
-			);
-			this.host.editor.setText("");
-			return;
-		}
-
-		if (text === "/fitness" || text.startsWith("/fitness ")) {
-			const fitnessArgs = text.slice("/fitness".length).trim();
-			this.host.editor.setText("");
-			if (fitnessArgs.length === 0) {
-				// No args: open the model picker, probe the selection, then offer role assignment.
-				this.host.showFitnessModelSelector();
-			} else {
-				// Explicit ref: same handler as /autonomy fitness.
-				this.host.handleAutonomyCommand(`/autonomy fitness ${fitnessArgs}`);
-			}
-			return;
-		}
-		if (text === "/models" || text.startsWith("/models ")) {
-			void this.host.handleModelsCommand(text.slice("/models".length).trim());
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/context") {
-			this.host.showStatus(this.host.session.formatContextCompositionDashboard());
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/status") {
-			this.host.editor.setText("");
-			this.host.showStatus(formatSessionAutonomyStatus(await this.host.session.autonomyStatus()));
-			return;
-		}
-		if (text === "/sysprompt" || text.startsWith("/sysprompt ")) {
-			this.host.editor.setText("");
-			await this.slashCommands.handleSystemPromptCommand(text);
-			return;
-		}
-		if (text === "/soul" || text.startsWith("/soul ")) {
-			this.host.editor.setText("");
-			await this.slashCommands.handleSoulCommand(text);
-			return;
-		}
-		if (text === "/toolhealth") {
-			this.host.showStatus(this.host.session.formatToolRepairHealthReport());
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/toolprobe" || text.startsWith("/toolprobe ")) {
-			const target = text.slice("/toolprobe".length).trim();
-			this.host.editor.setText("");
-			this.host.showStatus(interfaceText().interactive.toolProbeRunning);
-			try {
-				const report = await this.host.session.probeToolCalling(target || undefined);
-				this.host.showStatus(report.table);
-			} catch (error: unknown) {
-				this.host.showWarning(error instanceof Error ? error.message : String(error));
-			}
-			return;
-		}
-		if (text.startsWith("/toolrule-remove")) {
-			const [model, mode] = text.slice("/toolrule-remove".length).trim().split(/\s+/, 2);
-			const words = interfaceText().interactive;
-			const message =
-				model && mode
-					? this.host.session.removeToolRepairRule(model, mode)
-						? words.toolRuleRemoved(mode, model)
-						: words.toolRuleMissing(mode, model)
-					: words.toolRuleUsage;
-			this.host.showStatus(message);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text.startsWith("/toolprotocol-reset")) {
-			const model = text.slice("/toolprotocol-reset".length).trim();
-			const words = interfaceText().interactive;
-			const message = model
-				? this.host.session.resetToolProtocolCalibration(model)
-					? words.protocolReset(model)
-					: words.protocolMissing(model)
-				: words.protocolUsage;
-			this.host.showStatus(message);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/scoped-models") {
-			this.host.editor.setText("");
-			await this.slashCommands.showModelsSelector();
-			return;
-		}
-		if (text === "/fast" || text.startsWith("/fast ") || text === "/ultrafast" || text.startsWith("/ultrafast ")) {
-			handleFastModeCommand(
-				{
-					session: {
-						model: this.host.session.model,
-						settingsManager: this.host.settingsManager,
-						getFastModeCatalog: (model) => this.host.session.getFastModeCatalog(model),
-					},
-					showStatus: (message) => this.host.showStatus(message),
-				},
-				text,
-			);
-			this.host.editor.setText("");
-			this.host.footer.invalidate();
-			return;
-		}
-		if (text === "/model" || text.startsWith("/model ")) {
-			const searchTerm = text.startsWith("/model ") ? text.slice(7).trim() : undefined;
-			this.host.editor.setText("");
-			await this.slashCommands.handleModelCommand(searchTerm);
-			return;
-		}
-		if (builtin?.name === "peer" || builtin?.name === "advisor") {
-			this.host.editor.setText("");
-			await this.slashCommands.handlePeerCommand(text);
-			return;
-		}
-		if (text === "/thinking" || text.startsWith("/thinking ")) {
-			const levelArg = text.startsWith("/thinking ") ? text.slice(10).trim() : undefined;
-			this.host.editor.setText("");
-			await this.slashCommands.handleThinkingCommand(levelArg);
-			return;
-		}
-		if (text === "/profiles" || text.startsWith("/profiles ")) {
-			const rawProfileName = text.startsWith("/profiles ") ? text.slice(10).trim() : undefined;
-			this.host.editor.setText("");
-			await this.slashCommands.handleProfilesCommand(rawProfileName?.length ? rawProfileName : undefined);
-			return;
-		}
-		if (text === "/export" || text.startsWith("/export ")) {
-			await this.slashCommands.handleExportCommand(text);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/import" || text.startsWith("/import ")) {
-			await this.slashCommands.handleImportCommand(text);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/share") {
-			await this.slashCommands.handleShareCommand();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/copy") {
-			await this.slashCommands.handleCopyCommand();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/name" || text.startsWith("/name ")) {
-			await this.slashCommands.handleNameCommand(text);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/session") {
-			this.slashCommands.handleSessionCommand();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/usage" || text.startsWith("/usage ")) {
-			this.slashCommands.handleUsageMenuCommand(text);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/cost") {
-			this.slashCommands.handleUsageCommand();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/task" || text.startsWith("/task ") || text === "/steps" || text.startsWith("/steps ")) {
-			this.slashCommands.handleTaskCommand(text);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/goal-continue" || text.startsWith("/goal-continue ")) {
-			await this.slashCommands.handleGoalContinueCommand(text);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/changelog") {
-			this.slashCommands.handleChangelogCommand();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/hotkeys") {
-			this.slashCommands.handleHotkeysCommand();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/fork" || text.startsWith("/fork ")) {
-			this.host.showUserMessageSelector(text.slice("/fork".length).trim() || undefined);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/clone" || text.startsWith("/clone ")) {
-			this.host.editor.setText("");
-			await this.slashCommands.handleCloneCommand(text.slice("/clone".length).trim() || undefined);
-			return;
-		}
-		if (text === "/tree") {
-			this.host.showTreeSelector();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/trust") {
-			this.host.showTrustSelector();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/login" || text.startsWith("/login ")) {
-			await this.host.authDialogs.showOAuthSelector("login", text.slice("/login".length).trim() || undefined);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/logout" || text.startsWith("/logout ")) {
-			await this.host.authDialogs.showOAuthSelector("logout", text.slice("/logout".length).trim() || undefined);
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/new" || text.startsWith("/new ")) {
-			this.host.editor.setText("");
-			await this.slashCommands.handleClearCommand(text.slice("/new".length).trim() || undefined);
-			return;
-		}
-		if (text === "/self-compact-info") {
-			this.host.editor.setText("");
-			reportCommands.handleSelfCompactInfoCommand({
-				session: this.host.session,
-				chatContainer: this.host.chatContainer,
-				ui: this.host.ui,
-			});
-			return;
-		}
-		if (text === "/self-compact-now") {
-			this.host.editor.setText("");
-			await this.slashCommands.handleSelfCompactNowCommand();
-			return;
-		}
-		if (text === "/compact" || text.startsWith("/compact ")) {
-			const customInstructions = text.startsWith("/compact ") ? text.slice(9).trim() : undefined;
-			this.host.editor.setText("");
-			await this.slashCommands.handleCompactCommand(customInstructions);
-			return;
-		}
-		if (text === "/reload") {
-			this.host.editor.setText("");
-			await this.slashCommands.handleReloadCommand();
-			return;
-		}
-		if (text === "/curate" || text.startsWith("/curate ")) {
-			const args = text.slice("/curate".length).trim();
-			this.host.editor.setText("");
-			this.slashCommands.handleCurateCommand(args);
-			return;
-		}
-		if (text === "/install-resources" || text.startsWith("/install-resources ")) {
-			const args = text.slice("/install-resources".length).trim();
-			this.host.editor.setText("");
-			await this.slashCommands.handleInstallResourcesCommand(args);
-			return;
-		}
-		if (text === "/config-backup" || text.startsWith("/config-backup ")) {
-			const file = text.slice("/config-backup".length).trim() || undefined;
-			this.host.editor.setText("");
-			await this.slashCommands.handleConfigBackupCommand(file);
-			return;
-		}
-		if (text === "/config-restore" || text.startsWith("/config-restore ")) {
-			const file = text.slice("/config-restore".length).trim();
-			this.host.editor.setText("");
-			await this.slashCommands.handleConfigRestoreCommand(file);
-			return;
-		}
-		if (text === "/debug") {
-			this.slashCommands.handleDebugCommand();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/arminsayshi") {
-			this.slashCommands.handleArminSaysHi();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/dementedelves") {
-			this.slashCommands.handleDementedDelves();
-			this.host.editor.setText("");
-			return;
-		}
-		if (text === "/resume") {
-			this.host.showSessionSelector();
-			this.host.editor.setText("");
-			return;
-		}
+		if (slash && action) return action(text, slash.args, pasted);
 		// Handle bash command (! for normal, !! for excluded from context)
-		if (text.startsWith("!")) {
+		if (bash) {
 			const isExcluded = text.startsWith("!!");
 			const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
 			if (command) {
@@ -610,7 +190,7 @@ export class EditorSubmitRouter {
 					this.host.editor.setText(text, pasted);
 					return;
 				}
-				this.host.editor.addToHistory?.(text, pasted);
+				this.host.editor.addToHistory?.(original.text, original.pasted);
 				await this.slashCommands.handleBashCommand(command, isExcluded);
 				this.host.isBashMode = false;
 				this.host.updateEditorBorderColor();
@@ -622,8 +202,226 @@ export class EditorSubmitRouter {
 		// First, move any pending bash components to chat
 		this.queue.flushPendingBashComponents();
 
-		const submission = { ...this.host.buildUserInputSubmission(text), pasted };
-		this.host.deliverUserInput(submission);
-		this.host.editor.addToHistory?.(text, pasted);
+		this.host.deliverUserInput({
+			...this.host.buildUserInputSubmission(text),
+			pasted,
+			...literal,
+		});
+		this.host.editor.addToHistory?.(original.text, original.pasted);
 	}
+}
+
+type EditorAction = (text: string, args: string, pasted?: readonly OwnerTextRange[]) => void | Promise<void>;
+type PrivateCommand = "debug" | "arminsayshi" | "dementedelves";
+
+/** Bind once. Resolve the current session, editor and targets only when the owner submits a command. */
+function editorCommands(host: EditorSubmitHost, commands: SlashCommandController) {
+	const clear = () => host.editor.setText("");
+	const before =
+		(run: EditorAction): EditorAction =>
+		(text, args) => {
+			clear();
+			return run(text, args.trim());
+		};
+	const after =
+		(run: EditorAction): EditorAction =>
+		(text, args) => {
+			const editor = host.editor;
+			const result = run(text, args.trim());
+			if (result)
+				return result.then(() => {
+					if (editor === host.editor && expandedEditorText(editor) === text) clear();
+				});
+			clear();
+		};
+	const chat =
+		(run: EditorAction): EditorAction =>
+		(text, args, pasted) => {
+			host.editor.addToHistory?.(text, pasted);
+			clear();
+			return run(text, args);
+		};
+	const bot = chat((_, args) => host.botTeamChat.handleTargetCommand("bot", args));
+	const team = chat((_, args) => host.botTeamChat.handleTargetCommand("team", args));
+	const peer = before((text) => commands.handlePeerCommand(text));
+	const learn = after((text) => host.handleAutoLearnCommand(text));
+	const task = after((text) => commands.handleTaskCommand(text));
+	const quit = before(() => host.shutdown());
+	const showStatus = (message: string) => host.showStatus(message);
+	const fast = (text: string) => {
+		handleFastModeCommand(
+			{
+				session: {
+					model: host.session.model,
+					settingsManager: host.settingsManager,
+					getFastModeCatalog: (model) => host.session.getFastModeCatalog(model),
+				},
+				showStatus,
+			},
+			text,
+		);
+		clear();
+		host.footer.invalidate();
+	};
+	const actions = {
+		settings: after(() => host.showSettingsSelector()),
+		secrets: before(() => commands.handleSecretsCommand()),
+		autonomy: after((text) => host.handleAutonomyCommand(text)),
+		status: before(async () => showStatus(formatSessionAutonomyStatus(await host.session.autonomyStatus()))),
+		plan: before((text) => {
+			const ledger = host.session.backgroundLanes.getTaskRuntimeSnapshot();
+			handlePlanCommand(
+				{
+					listPlans: () => namedPlanViews(ledger, host.runtimeHost.services.agentDir),
+					getGoalStateSnapshot: () => host.session.getGoalStateSnapshot(),
+					...commands.operatorCommandOutput(),
+				},
+				text,
+			);
+		}),
+		quiz: before((text) =>
+			handleQuizCommand(
+				{
+					latestProofSheet: () => latestProofSheet(host.sessionManager.getBranch()),
+					...(host.hasHumanAudience
+						? { askQuestions: (request) => host.extensionUiHost.createExtensionUIContext().askQuestions(request) }
+						: {}),
+					...commands.operatorCommandOutput(),
+				},
+				text,
+			),
+		),
+		proactivity: after((text) =>
+			proactivityCommands.handleProactivityCommand(
+				{
+					session: host.session,
+					settingsManager: host.settingsManager,
+					showStatus,
+				},
+				text,
+			),
+		),
+		verify: before((text) => handleVerifyCommand(commands.verifyHost(), text)),
+		memory: before((text) => handleMemoryCommand(commands.memoryCommandHost(), text)),
+		knowledge: before((text) =>
+			handleKnowledgeCommand({ session: host.session, ...commands.operatorCommandOutput() }, text),
+		),
+		taste: before((text) =>
+			handleTasteCommand(
+				{
+					session: host.session,
+					cwd: host.sessionManager.getCwd(),
+					...commands.operatorCommandOutput(),
+				},
+				text,
+			),
+		),
+		edge: before((text) => handleEdgeCommand(commands.edgeHost(), text)),
+		load: before((text) => handleLoadCommand(commands.loadHost(), text)),
+		estop: before((text) => handleEstopCommand(commands.loadHost(), text)),
+		models: after((_, args) => void host.handleModelsCommand(args)),
+		fitness: before((_, args) => {
+			if (args) host.handleAutonomyCommand(`/autonomy fitness ${args}`);
+			else host.showFitnessModelSelector();
+		}),
+		context: after(() => showStatus(host.session.formatContextCompositionDashboard())),
+		sysprompt: before((text) => commands.handleSystemPromptCommand(text)),
+		soul: before((text) => commands.handleSoulCommand(text)),
+		toolhealth: after(() => showStatus(host.session.formatToolRepairHealthReport())),
+		toolprobe: before(async (_, args) => {
+			showStatus(interfaceText().interactive.toolProbeRunning);
+			try {
+				showStatus((await host.session.probeToolCalling(args || undefined)).table);
+			} catch (error: unknown) {
+				host.showWarning(error instanceof Error ? error.message : String(error));
+			}
+		}),
+		"toolrule-remove": after((_, args) => {
+			const [model, mode] = args.split(/\s+/, 2);
+			const words = interfaceText().interactive;
+			showStatus(
+				model && mode
+					? host.session.removeToolRepairRule(model, mode)
+						? words.toolRuleRemoved(mode, model)
+						: words.toolRuleMissing(mode, model)
+					: words.toolRuleUsage,
+			);
+		}),
+		"toolprotocol-reset": after((_, model) => {
+			const words = interfaceText().interactive;
+			showStatus(
+				model
+					? host.session.resetToolProtocolCalibration(model)
+						? words.protocolReset(model)
+						: words.protocolMissing(model)
+					: words.protocolUsage,
+			);
+		}),
+		"auto-learn": learn,
+		learn,
+		"goal-continue": after((text) => commands.handleGoalContinueCommand(text)),
+		task,
+		steps: task,
+		chat: chat((text) => host.botTeamChat.handleChatCommand(text)),
+		remote: chat((text) => host.botTeamChat.handleRemoteCommand(text)),
+		bot,
+		bots: bot,
+		team,
+		teams: team,
+		lead: before((text) =>
+			handleLeadCommand(
+				{ session: host.session, showStatus, showError: (message) => host.showError(message) },
+				text,
+			),
+		),
+		verification: before((text) => handleVerificationCommand(commands.verificationHost(), text)),
+		model: before((_, args) => commands.handleModelCommand(args || undefined)),
+		thinking: before((_, args) => commands.handleThinkingCommand(args || undefined)),
+		peer,
+		advisor: peer,
+		fast,
+		ultrafast: fast,
+		profiles: before((_, args) => commands.handleProfilesCommand(args || undefined)),
+		"scoped-models": before(async () => {
+			await commands.showModelsSelector();
+		}),
+		export: after((text) => commands.handleExportCommand(text)),
+		import: after((text) => commands.handleImportCommand(text)),
+		share: after(() => commands.handleShareCommand()),
+		copy: after(() => commands.handleCopyCommand()),
+		name: after((text) => commands.handleNameCommand(text)),
+		session: after(() => commands.handleSessionCommand()),
+		cost: after(() => commands.handleUsageCommand()),
+		usage: after((text) => commands.handleUsageMenuCommand(text)),
+		changelog: after(() => commands.handleChangelogCommand()),
+		hotkeys: after(() => commands.handleHotkeysCommand()),
+		fork: after((_, args) => host.showUserMessageSelector(args || undefined)),
+		clone: before((_, args) => commands.handleCloneCommand(args || undefined)),
+		tree: after(() => host.showTreeSelector()),
+		trust: after(() => host.showTrustSelector()),
+		login: after((_, args) => host.authDialogs.showOAuthSelector("login", args || undefined)),
+		logout: after((_, args) => host.authDialogs.showOAuthSelector("logout", args || undefined)),
+		new: before((_, args) => commands.handleClearCommand(args || undefined)),
+		compact: before((_, args) => commands.handleCompactCommand(args || undefined)),
+		"self-compact-info": before(() =>
+			reportCommands.handleSelfCompactInfoCommand({
+				session: host.session,
+				chatContainer: host.chatContainer,
+				ui: host.ui,
+			}),
+		),
+		"self-compact-now": before(() => commands.handleSelfCompactNowCommand()),
+		curate: before((_, args) => commands.handleCurateCommand(args)),
+		resume: after(() => host.showSessionSelector()),
+		reload: before(() => commands.handleReloadCommand()),
+		exit: quit,
+		quit,
+		"install-resources": before((_, args) => commands.handleInstallResourcesCommand(args)),
+		"config-backup": before((_, args) => commands.handleConfigBackupCommand(args || undefined)),
+		"config-restore": before((_, args) => commands.handleConfigRestoreCommand(args)),
+		debug: after(() => commands.handleDebugCommand()),
+		arminsayshi: after(() => commands.handleArminSaysHi()),
+		dementedelves: after(() => commands.handleDementedDelves()),
+	} satisfies Record<Exclude<BuiltinCommandName, "goal"> | PrivateCommand, EditorAction>;
+	return new Map<string, EditorAction>(Object.entries(actions));
 }

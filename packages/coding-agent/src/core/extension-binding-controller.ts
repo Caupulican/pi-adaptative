@@ -51,7 +51,6 @@ import {
 import type { MemoryProvider } from "./extensions/types.ts";
 import { blockedKnowledgeHandoff, type HandoffKnowledgePort } from "./memory/knowledge-projection.ts";
 import type { ModelRegistry } from "./model-registry.ts";
-import type { PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { type RuntimeWorkLease, runtimeGenerationAdmission } from "./runtime-generation-admission.ts";
 import { runOrQueueCustomEntry } from "./session-mutation-queue.ts";
@@ -61,7 +60,7 @@ import type {
 	ResourceProfileSettings,
 } from "./settings/settings-schema.ts";
 import { RESOURCE_PROFILE_KINDS } from "./settings/settings-schema.ts";
-import type { SlashCommandInfo } from "./slash-commands.ts";
+import { listSlashCommands, type SlashCommandResources } from "./slash-commands.ts";
 import { spawnedUsageReportIdPrefix } from "./spawned-usage.ts";
 import { assertExtensionCustomType } from "./turn-origin.ts";
 
@@ -88,7 +87,7 @@ export interface ExtensionBindingControllerDeps {
 	refreshToolRegistry(): void;
 	rebuildSystemPrompt(toolNames: string[]): string;
 	setBaseSystemPrompt(prompt: string): void;
-	getPromptTemplates(): ReadonlyArray<PromptTemplate>;
+	readonly commandResources: SlashCommandResources;
 	getThinkingLevel(): ThinkingLevel;
 	setThinkingLevel(level: ThinkingLevel, assertCurrent?: () => void): void;
 	setModel(model: Model<Api>, assertCurrent?: () => void): Promise<void>;
@@ -308,34 +307,6 @@ export class ExtensionBindingController {
 				await send(lease);
 			});
 		};
-		const getCommands = (): SlashCommandInfo[] => {
-			const extensionCommands: SlashCommandInfo[] = runner.getRegisteredCommands().map((command) => ({
-				name: command.invocationName,
-				description: command.description,
-				source: "extension",
-				sourceInfo: command.sourceInfo,
-			}));
-
-			const templates: SlashCommandInfo[] = this.deps.getPromptTemplates().map((template) => ({
-				name: template.name,
-				description: template.description,
-				source: "prompt",
-				sourceInfo: template.sourceInfo,
-			}));
-
-			const skills: SlashCommandInfo[] = this.deps
-				.getResourceLoader()
-				.getActiveSkills()
-				.map((skill) => ({
-					name: `skill:${skill.name}`,
-					description: skill.description,
-					source: "skill",
-					sourceInfo: skill.sourceInfo,
-				}));
-
-			return [...extensionCommands, ...templates, ...skills];
-		};
-
 		runner.bindCore(
 			{
 				sendMessage: (message, options) => {
@@ -406,7 +377,7 @@ export class ExtensionBindingController {
 					assertResourceMutation();
 					this.deps.refreshToolRegistry();
 				},
-				getCommands,
+				getCommands: () => listSlashCommands(runner.getRegisteredCommands(), this.deps.commandResources),
 				setModel: async (model) => {
 					assertResourceMutation();
 					const resource = admission.beginResourceMutation(runner);

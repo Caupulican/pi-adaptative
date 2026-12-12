@@ -10,9 +10,11 @@ import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { interfaceText } from "../src/core/language/interface-text.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ModelRouterController } from "../src/core/model-router-controller.ts";
+import { expandPromptTemplate } from "../src/core/prompt-templates.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
 import { ownerInputIdOf } from "../src/kernel/owner-input-stamp.ts";
 import {
 	captureSessionAppendIdentity,
@@ -124,6 +126,84 @@ function createQueuedHost(
 
 describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer dispatch", () => {
 	afterEach(() => vi.unstubAllGlobals());
+
+	it.each([
+		{ willRetry: false, streamingBehavior: "followUp" },
+		{ willRetry: true, streamingBehavior: "steer" },
+	] as const)("keeps $streamingBehavior literal after compaction (retry=$willRetry)", async (scenario) => {
+		const { streamingBehavior, willRetry } = scenario;
+		const { host, controller, promptCalls, errors } = createQueuedHost(async (_text, options) => {
+			options?.preflightResult?.(true);
+		});
+		const heldInput = { id: 1, inputId: "kept", signal: new AbortController().signal };
+		const getCommand = vi.fn(() => ({ name: "example" }));
+		Object.assign(host, { extensionRunner: { getCommand } });
+		Object.assign(host.session, { isCompacting: true, keepQueuedInput: () => heldInput });
+		const text = "/example [Image #1]";
+		const images = [{ type: "image" as const, data: "AQ==", mimeType: "image/png" }];
+		const pasted = [{ start: 0, end: 8 }];
+		const submission = {
+			streamingBehavior,
+			images,
+			pasted,
+			processSlashCommands: false,
+			...(willRetry ? {} : { expandPromptTemplates: false as const }),
+		} as const;
+		await controller.submitLiveMessage(text, submission);
+		expect(promptCalls).toHaveLength(0);
+
+		Object.assign(host.session, { isCompacting: false });
+		await controller.flushCompactionQueue({ willRetry });
+		expect(getCommand).not.toHaveBeenCalled();
+		expect(promptCalls).toEqual([
+			{ text, options: { ...submission, heldInput, preflightResult: expect.any(Function) } },
+		]);
+		expect(promptCalls[0]?.options?.heldInput).toBe(heldInput);
+		expect(host.compactionQueuedMessages).toEqual([]);
+		expect(errors).toEqual([]);
+	});
+
+	it("sends a prepared template result and the next message without expanding them again", async () => {
+		const templates = ["first", "second"].map((name) => ({
+			name,
+			description: name,
+			filePath: name,
+			sourceInfo: createSyntheticSourceInfo(name, { source: "temporary" }),
+			content: name === "first" ? "/second" : "lost both messages",
+		}));
+		const prepared = expandPromptTemplate("/first", templates);
+		let delivered: string | undefined;
+		const { controller, host } = createQueuedHost(async (text, options) => {
+			delivered = options?.expandPromptTemplates === false ? text : expandPromptTemplate(text, templates);
+			options?.onDispatched?.();
+		});
+		host.session.takeQueuedMessages = () => ({
+			steering: [{ text: prepared }],
+			followUp: [{ text: "second message" }],
+		});
+		await controller.sendQueuedMessagesNow();
+		expect(delivered).toBe("/second\n\nsecond message");
+	});
+
+	it("recalls a held slash message as text while leaving a queued extension command callable", () => {
+		const { controller, host } = createQueuedHost(async () => {});
+		const set = vi.spyOn(host.editor, "setText");
+		for (const command of [false, true]) {
+			const text = "/new project";
+			Object.assign(host.session, {
+				takeAllQueuedInput: () => ({
+					steering: [],
+					followUp: command ? [] : [{ text, pasted: [{ start: 5, end: 12 }] }],
+					commands: command ? [text] : [],
+				}),
+			});
+			expect(controller.restoreQueuedMessagesToEditor({ currentText: "" })).toBe(1);
+			expect(set).toHaveBeenLastCalledWith(
+				command ? text : ">> /new project",
+				command ? [] : [{ start: 8, end: 15 }],
+			);
+		}
+	});
 
 	it("restores pasted ranges once when notification fails after a nondispatched send", async () => {
 		const { controller, host } = createQueuedHost(async () => {});

@@ -79,6 +79,15 @@ flat append share. Compaction summarizes the packed projection, and a determinis
 recorded as `fallback` with its cause, never `success`.
 Enforced by: packages/coding-agent/src/core/context-gc.ts; packages/coding-agent/src/core/memory/continuous-chat-projection.ts; packages/coding-agent/test/context-gc-policy-snapshot.test.ts; packages/coding-agent/test/continuous-chat-provider-history.test.ts
 
+**Each run uses its own settings and messages.** Changes to provider hooks apply to the
+next run. An isolated peer request captures its input before callbacks can change it.
+Enforced by: packages/coding-agent/test/agent-loop-abort-listener.test.ts; packages/coding-agent/test/peer-review.test.ts
+
+**A chat import accounts for the sessions it actually handled.** Save the session IDs
+before publishing the migration marker. After validation, persist the listing cutoff and any
+timestamp ties before writing a note. Recovery keeps later arrivals as messages across a restart.
+Enforced by: packages/coding-agent/test/continuous-chat-handoff-authority.test.ts
+
 **Continuous-chat extensions preserve delivered skill records and prior arrivals.** A discovered
 skill has a stable record identity and rides in the turn body. A fresh frame can replay the
 exact unchanged journal record after the turn opens without adding another journal row. Replay
@@ -674,11 +683,23 @@ editor and clipboard queue. A known failure before dispatch returns the draft an
 A committed or uncertain append, a held input or a withdrawal prevents automatic replay.
 Enforced by: packages/coding-agent/src/modes/interactive/queued-message-controller.ts; packages/coding-agent/test/queued-message-send-now.test.ts
 
+**Worker selection respects a supplied role pin.** The provider, model and thinking
+level must all match within the allowed pool. Shared model names keep separate provider
+evidence. Ranking uses outcomes for the requested role.
+Enforced by: packages/coding-agent/test/worker-adaptive-routing.test.ts
+
 **Manual goal turns stay manual through settlement.** An owner interrupt or disabled automatic
 continuation leaves the goal with the owner. With autoContinueGoal set to false, a detached delivery
 can delay settlement but cannot restart the goal through the watchdog. Queued worker follow-ups retain
 responsibility through host checks and admission of the next attempt. Recovery waits for that handoff.
 Enforced by: packages/coding-agent/src/core/agent-session-work-state.ts; packages/coding-agent/test/session-work-state.test.ts
+
+**Only a direct command can run on the host.** The editor decides before removing a follow-up
+prefix or chat address. Kept messages retain their text, images, pasted ranges and queue mode
+through compaction. Send the displayed queue together without expanding a second template.
+A later registration cannot turn a held message into a command.
+Extensions and RPC list the same callable names, including collision suffixes.
+Enforced by: packages/coding-agent/test/editor-submit-router.test.ts; packages/coding-agent/test/chat-draft-preservation.test.ts; packages/coding-agent/test/queued-message-send-now.test.ts; packages/coding-agent/test/extension-event-context.test.ts
 
 **Paste belongs to the input that initiated it.** Submission, follow-up, session replacement,
 editor replacement, question cancellation and disposal invalidate pending clipboard reads and image resizes. A stale callback

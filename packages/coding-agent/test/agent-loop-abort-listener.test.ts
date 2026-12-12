@@ -103,6 +103,30 @@ describe("agent-loop outer abort listener lifetime", () => {
 	});
 });
 
+it("snapshots the current provider hooks and session settings before each run starts", async () => {
+	const requests: Array<[string | undefined, number | undefined]> = [];
+	const agent = new Agent({
+		initialState: { model },
+		sessionId: "first",
+		requestPreflight: () => ({ maxTokens: 40 }),
+		streamFn: (_model, _context, options) => {
+			requests.push([options?.sessionId, options?.maxTokens]);
+			return responseStream();
+		},
+	});
+	agent.subscribe((event) => {
+		if (event.type !== "agent_start") return;
+		agent.sessionId = "next";
+		agent.requestPreflight = () => ({ maxTokens: 20 });
+	});
+	await agent.prompt("First.");
+	await agent.prompt("Next.");
+	expect(requests).toEqual([
+		["first", 40],
+		["next", 20],
+	]);
+});
+
 it("keeps awaited listener changes out of the current event dispatch", async () => {
 	const agent = new Agent({ initialState: { model }, streamFn: responseStream });
 	const delivered: string[] = [];

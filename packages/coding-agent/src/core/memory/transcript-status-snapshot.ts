@@ -5,7 +5,6 @@
 
 import { MAX_STATUS_BATCHES } from "./transcript-batch-account.ts";
 import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
-import { isTerminalSummaryJobState } from "./transcript-memory-contracts.ts";
 import type {
 	TranscriptMemoryAdmissionStatus,
 	TranscriptMemoryFrontierStatus,
@@ -17,7 +16,11 @@ import {
 	admissionEgressBlocked,
 	TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
 } from "./transcript-summary-admission.ts";
-import { TRANSCRIPT_SUMMARY_MAX_SPENT_ATTEMPTS } from "./transcript-summary-scheduler.ts";
+import {
+	emptySummaryJobCounts,
+	emptySummaryWorkCounts,
+	TRANSCRIPT_SUMMARY_MAX_SPENT_ATTEMPTS,
+} from "./transcript-summary-scheduler.ts";
 
 const MAX_STATUS_FRONTIERS = 20;
 
@@ -38,45 +41,25 @@ export function statusSnapshot(
 		| "causes"
 	>,
 ): TranscriptMemoryStatus {
-	const counts = host.run.scheduler?.counts() ?? {
-		queued: 0,
-		running: 0,
-		ready: 0,
-		retry_wait: 0,
-		failed: 0,
-		cancelled: 0,
-		stale: 0,
-	};
-	let oldest: number | undefined;
-	for (const job of host.run.scheduler?.snapshot() ?? []) {
-		if (isTerminalSummaryJobState(job.state)) continue;
-		if (oldest === undefined || job.createdAt < oldest) oldest = job.createdAt;
-	}
+	const counts = host.run.scheduler?.counts() ?? emptySummaryJobCounts();
+	const backlog = host.run.scheduler?.backlog();
 	const frontiers: TranscriptMemoryFrontierStatus[] = [...host.frontiers.entries()]
 		.sort((a, b) => b[1].revision - a[1].revision)
 		.slice(0, MAX_STATUS_FRONTIERS)
-		.map(([lineageKey, selection]) => {
-			const measured = host.frontierBytes.get(lineageKey);
-			return {
-				lineageKey,
-				revision: selection.revision,
-				bytes: measured?.bytes ?? 0,
-				nodeCount: selection.nodeIds.length,
-				omittedBeforeIndex: selection.omittedBeforeIndex,
-				coveredThroughIndex: selection.coveredThroughIndex,
-				...(measured?.gap ? { gap: measured.gap } : {}),
-			};
-		});
-	const aged = host.catalog.agedNodeCount();
+		.map(([lineageKey, selection]) => ({
+			lineageKey,
+			revision: selection.revision,
+			bytes: host.frontierBytes.get(lineageKey)?.bytes ?? 0,
+			nodeCount: selection.nodeIds.length,
+			omittedBeforeIndex: selection.omittedBeforeIndex,
+			coveredThroughIndex: selection.coveredThroughIndex,
+		}));
 	const anchored = host.catalog.anchorCounts();
 	const retentionDays = host.ports.settings().retentionDays;
 	const nextDeadlineAt = host.nextRetentionAt();
-	let pendingParents = 0;
-	for (const job of host.run.scheduler?.snapshot() ?? []) {
-		if (job.kind === "parent" && !isTerminalSummaryJobState(job.state)) pendingParents += 1;
-	}
+	let catalogBytes = 0;
+	for (const node of host.catalog.values()) catalogBytes += node.bytes;
 	return {
-		enabled: host.run.started,
 		phase: host.run.starting
 			? "starting"
 			: host.run.started
@@ -86,12 +69,11 @@ export function statusSnapshot(
 					: "off",
 		...(host.run.disabledReason ? { disabledReason: host.run.disabledReason } : {}),
 		counts,
-		...(oldest !== undefined ? { oldestBacklogAgeMs: Math.max(0, host.ports.now() - oldest) } : {}),
+		...(backlog?.oldest !== undefined ? { oldestBacklogAgeMs: Math.max(0, host.ports.now() - backlog.oldest) } : {}),
 		recentFailures: [...host.batch.recentFailures],
 		recoveryIssues: [...host.run.recoveryIssues],
 		acceptedNodes: host.catalog.size,
-		catalogBytes: [...host.catalog.values()].reduce((total, node) => total + node.bytes, 0),
-		nodesAgedByAnchor: aged,
+		catalogBytes,
 		admission: host.admissionStatus(),
 		retention: {
 			scope: "derived_summaries_only",
@@ -101,7 +83,7 @@ export function statusSnapshot(
 			sessionTimestampSources: anchored.sessionTimestamp,
 			heldForAnchor: host.sessions.anchorHeldCount,
 		},
-		pendingParentRederivations: pendingParents,
+		pendingParentRederivations: backlog?.pendingParents ?? 0,
 		spentAttempts: {
 			recorded: host.proofLedger.recorded,
 			reserved: host.proofLedger.reserved,
@@ -109,7 +91,6 @@ export function statusSnapshot(
 			...(host.proofLedger.hold ? { hold: { ...host.proofLedger.hold } } : {}),
 		},
 		...(host.lastRevocation ? { lastRevocation: { ...host.lastRevocation } } : {}),
-		frontierCount: host.frontiers.size,
 		frontiers,
 		recentBatches: host.batch.persistedBatches.slice(-MAX_STATUS_BATCHES),
 		...(host.causes.last ? { lastInternalError: { ...host.causes.last } } : {}),
@@ -140,15 +121,7 @@ export function admissionStatusSnapshot(
 		judgments: { ...host.batch.judgments },
 		reused: host.batch.reusedAdmissions,
 		unapprovedNodes: unapproved,
-		work: host.run.scheduler?.workCounts() ?? {
-			logicalAttempts: 0,
-			semanticRequests: 0,
-			transportAttempts: 0,
-			receiptsRecorded: 0,
-			receiptsPending: 0,
-			receiptsLost: 0,
-			reused: 0,
-		},
+		work: host.run.scheduler?.workCounts() ?? emptySummaryWorkCounts(),
 		readmission: { ...readmission, waitingFor },
 	};
 }

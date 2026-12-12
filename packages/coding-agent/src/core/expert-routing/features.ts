@@ -4,9 +4,11 @@
  * Implements ADMISSION_AND_SELECTION.md and HMOE-040.
  */
 
+import { resolveCapabilityTier } from "../capability-tier.ts";
 import { laneMeetsFitnessBar } from "../model-router/fitness-gate.ts";
 import type { ModelAdaptationStore } from "../models/adaptation-store.ts";
 import type { FitnessReportLookup, FitnessStore } from "../models/fitness-store.ts";
+import { formatModelRef } from "../models/model-identity.ts";
 import type {
 	ExpertAdequacyClass,
 	ExpertCandidate,
@@ -52,7 +54,7 @@ export class ExpertFeatureBuilder {
 	): Promise<ExpertFeatureVector> {
 		const desc = candidate.descriptor;
 		const state = candidate.state;
-		const modelRef = `${desc.provider}/${desc.model_id}`;
+		const modelRef = formatModelRef({ provider: desc.provider, id: desc.model_id });
 
 		// 1. Ability Features
 		let capabilityFit = 0.7;
@@ -94,7 +96,7 @@ export class ExpertFeatureBuilder {
 			let lane = report.worker;
 			if (request.work_class === "investigate" || request.work_class === "retrieve") {
 				lane = report.research;
-			} else if ((request.work_class as string) === "digest" || request.worker_role === "digest") {
+			} else if (request.worker_role === "digest") {
 				lane = report.digest;
 			} else if (request.required_tools && request.required_tools.length > 0) {
 				lane = report.toolCall;
@@ -136,43 +138,19 @@ export class ExpertFeatureBuilder {
 			}
 		}
 
+		const profile = this.deps.adaptationStore?.get(modelRef);
 		let toolReliability = 0.9;
-		let latency = state.estimatedLatencyMs ?? 1000;
-
-		// Read real AdaptationStore profiles (HM11-011, HM11-012, HM11-013)
-		if (this.deps.adaptationStore) {
-			const store = this.deps.adaptationStore as any;
-			const profile =
-				(typeof store.get === "function" ? (store.get(desc.model_id) ?? store.get(modelRef)) : undefined) ??
-				(typeof store.getProfile === "function"
-					? (store.getProfile(desc.provider, desc.model_id) ??
-						store.getProfile(desc.model_id) ??
-						store.getProfile(modelRef))
-					: undefined);
-
-			if (profile) {
-				if (profile.toolProbe) {
-					const status = typeof profile.toolProbe === "string" ? profile.toolProbe : profile.toolProbe.status;
-					const nativeGrade = typeof profile.toolProbe === "object" ? profile.toolProbe.nativeGrade : undefined;
-					if (status === "none" || nativeGrade === "absent") {
-						toolReliability = 0.2;
-					} else if (status === "native") {
-						toolReliability = 1.0;
-					} else if (status === "text-protocol") {
-						toolReliability = 0.8;
-					}
-				}
-
-				if (profile.capabilityTier?.tier === "strong" || profile.capabilityTier === "strong") {
-					capabilityFit = Math.min(capabilityFit, 0.8);
-				}
-
-				if (profile.perf?.latencyMultiplier && profile.perf.latencyMultiplier > 0) {
-					latency = latency * profile.perf.latencyMultiplier;
-				} else if (profile.perf?.meanMs && profile.perf.meanMs > 0) {
-					latency = profile.perf.meanMs;
-				}
-			}
+		if (profile?.toolProbe) {
+			const { status, nativeGrade } = profile.toolProbe;
+			if (status === "none" || nativeGrade === "absent") toolReliability = 0.2;
+			else toolReliability = status === "native" ? 1 : 0.8;
+		}
+		if (
+			desc.capability_class === "full" &&
+			resolveCapabilityTier({ capabilityClass: desc.capability_class, demotion: profile?.capabilityTier }) ===
+				"strong"
+		) {
+			capabilityFit = Math.min(capabilityFit, 0.8);
 		}
 
 		// 2. Operational Features
@@ -181,6 +159,7 @@ export class ExpertFeatureBuilder {
 		const costUtility = Math.max(0.0, Math.min(1.0, 1.0 - cost / 0.1));
 
 		// Latency utility: faster is higher utility
+		const latency = state.estimatedLatencyMs ?? 1000;
 		const latencyUtility = Math.max(0.0, Math.min(1.0, 1.0 - latency / 5000));
 
 		const availability = state.authenticated && !state.quotaExhausted ? 1.0 : 0.0;

@@ -18,8 +18,10 @@ import { readClipboardText } from "../utils/clipboard.ts";
 import { readClipboardImage } from "../utils/clipboard-image.ts";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize.ts";
 
-export type UserInputSubmission = {
-	text: string;
+export type UserInputSubmission = OwnerWords & {
+	/** An addressed message or explicit follow-up cannot turn into an extension command. */
+	processSlashCommands?: false;
+	expandPromptTemplates?: false;
 	images?: ImageContent[];
 };
 
@@ -213,7 +215,7 @@ function renameCarrying(words: OwnerWords, from: string, to: string): OwnerWords
  */
 export function restoreClipboardImages(
 	host: ClipboardRestoreHost,
-	inputs: readonly (UserInputSubmission & Pick<OwnerWords, "pasted">)[],
+	inputs: readonly UserInputSubmission[],
 ): OwnerWords[] {
 	const store = host.clipboardImageStore;
 	const restored: PendingClipboardImage[] = [];

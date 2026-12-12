@@ -32,6 +32,7 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
+import { listSlashCommands } from "../../core/slash-commands.ts";
 import { strictCanonicalDigest } from "../../core/steering/canonical.ts";
 import { describeCause, neutralizeControls, type TerminalWarnings } from "../../core/terminal-warnings.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
@@ -47,7 +48,6 @@ import type {
 	RpcExtensionUIResponse,
 	RpcResponse,
 	RpcSessionState,
-	RpcSlashCommand,
 } from "./rpc-types.ts";
 import { decodeRpcCommand, decodeRpcExtensionUIResponse } from "./rpc-types.ts";
 
@@ -844,35 +844,7 @@ export async function runRpcMode(
 			// =================================================================
 
 			case "get_commands": {
-				const commands: RpcSlashCommand[] = [];
-
-				for (const command of runtimeHost.extensionRunner.getRegisteredCommands()) {
-					commands.push({
-						name: command.invocationName,
-						description: command.description,
-						source: "extension",
-						sourceInfo: command.sourceInfo,
-					});
-				}
-
-				for (const template of session.promptTemplates) {
-					commands.push({
-						name: template.name,
-						description: template.description,
-						source: "prompt",
-						sourceInfo: template.sourceInfo,
-					});
-				}
-
-				for (const skill of session.resourceLoader.getActiveSkills()) {
-					commands.push({
-						name: `skill:${skill.name}`,
-						description: skill.description,
-						source: "skill",
-						sourceInfo: skill.sourceInfo,
-					});
-				}
-
+				const commands = listSlashCommands(runtimeHost.extensionRunner.getRegisteredCommands(), session);
 				return success(id, "get_commands", { commands });
 			}
 

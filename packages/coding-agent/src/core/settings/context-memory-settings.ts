@@ -5,7 +5,12 @@
 
 import type { NormalizedContextGcSettings } from "../context-gc.ts";
 import { clampIntegerSetting, sanitizeIntegerSetting } from "./settings-rules.ts";
-import type { MemoryHistorySettings, MemoryRetrievalSettings, Settings } from "./settings-schema.ts";
+import type {
+	MemoryHistorySettings,
+	MemoryRetrievalSettings,
+	ResolvedMemoryRetrievalSettings,
+	Settings,
+} from "./settings-schema.ts";
 
 const maxResults = (value: unknown) => clampIntegerSetting(value, 1, 20) ?? 5;
 
@@ -67,12 +72,9 @@ export function resolveContextCurationSettings(settings: Pick<Settings, "context
 }
 
 /** Memory retrieval: switch, the clamped result count, prompt inclusion and external egress. */
-export function resolveMemoryRetrievalSettings(settings: Pick<Settings, "contextPolicy">): {
-	enabled: boolean;
-	maxResults: number;
-	includeInPrompt: boolean;
-	allowExternalEgress: boolean;
-} {
+export function resolveMemoryRetrievalSettings(
+	settings: Pick<Settings, "contextPolicy">,
+): ResolvedMemoryRetrievalSettings {
 	return {
 		enabled: settings.contextPolicy?.memory?.enabled ?? true,
 		maxResults: maxResults(settings.contextPolicy?.memory?.maxResults),

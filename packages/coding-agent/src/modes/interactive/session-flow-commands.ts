@@ -791,28 +791,17 @@ function formatGoalStatus(snapshot: ReturnType<AgentSession["getGoalRuntimeSnaps
 const IMMEDIATE_GOAL_CONTROL_PATTERN =
 	/^\/goal(?: +(?:status|resume|pause|complete|clear|close|cancel|reopen(?: +\S+)?))?$/;
 
-export interface GoalEditorSubmitHost {
-	readonly session: Pick<AgentSession, "isCompacting" | "isStreaming" | "isRetrying"> & {
-		getSessionWorkState?: () => { busy: boolean; foregroundBusy?: boolean };
-	};
-	readonly editor: Pick<EditorComponent, "setText">;
-	handleGoalCommand(text: string): Promise<void>;
-	showError(message: string): void;
-}
-
-/** Route owner controls before busy steering; explicit follow-ups stay literal while work is active. */
+/** The router passes direct /goal invocations only. Changes that start new work need an idle session. */
 export async function tryHandleGoalEditorSubmit(
 	text: string,
-	queueAsFollowUp: boolean,
-	host: GoalEditorSubmitHost,
+	host: {
+		session: Pick<AgentSession, "getSessionWorkState">;
+		editor: Pick<EditorComponent, "setText">;
+		handleGoalCommand(text: string): Promise<void>;
+		showError(message: string): void;
+	},
 ): Promise<boolean> {
-	if (text !== "/goal" && !text.startsWith("/goal ")) return false;
-	const workState = host.session.getSessionWorkState?.();
-	const workIsActive =
-		workState?.foregroundBusy ??
-		workState?.busy ??
-		(host.session.isCompacting || host.session.isStreaming || host.session.isRetrying);
-	if (workIsActive && (queueAsFollowUp || !IMMEDIATE_GOAL_CONTROL_PATTERN.test(text))) return false;
+	if (host.session.getSessionWorkState().foregroundBusy && !IMMEDIATE_GOAL_CONTROL_PATTERN.test(text)) return false;
 	host.editor.setText("");
 	try {
 		await host.handleGoalCommand(text);

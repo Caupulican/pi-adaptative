@@ -2214,7 +2214,7 @@ export class AgentSession {
 			refreshToolRegistry: () => this._runtimeBuilder.refreshToolRegistry(),
 			rebuildSystemPrompt: (toolNames) => this._systemPromptBuilder.rebuildSystemPrompt(toolNames),
 			setBaseSystemPrompt: this.setBaseSystemPrompt,
-			getPromptTemplates: () => this.promptTemplates,
+			commandResources: this,
 			getThinkingLevel: () => this.thinkingLevel,
 			setThinkingLevel: (level, assertCurrent) => this._setThinkingLevel(level, {}, assertCurrent),
 			setModel: (model, assertCurrent) => this._setModel(model, {}, assertCurrent),

@@ -77,8 +77,12 @@ Terminal-native selection cannot notify the application to pause; the applicatio
 ## Talking while it works
 
 - Enter while the model is working queues the text as **steering**: it is delivered at the next model turn, after the running tool batch completes (`steeringMode: "all"` by default, so every queued steer goes together; `"one-at-a-time"` delivers one per turn and the live row says so). A `>>` prefix (or `Alt+Enter` where the terminal passes it; the editor's placeholder shows `>>` on Windows Terminal, which swallows the key) queues a **follow-up**, delivered after this run ends.
+- Use `>> /new project` to send those words as a follow-up. Only a direct `/new project` starts a session.
+  Text addressed to `@root` or `@brain` also stays a message. History and restored drafts keep that distinction.
+  Submit a skill or prompt template directly to expand it. A slash after `>>` or a root address stays literal.
+  Alt+Enter still runs registered extension commands during compaction.
 - The live row states the boundary: `Queued 1 · 1 steering → next model turn · enter send now · alt+up edit`.
-- **Enter on an empty editor** while a message is queued interrupts the running turn and sends the queued steering and follow-up messages (including any queued during compaction) as one prompt — steering first, then follow-ups, images included. Queued extension commands are not messages and stay queued; the live row lists them separately and offers `enter send now` only when a message would go. The aborted turn's message reads `Operation aborted (send now)` in the session log, so a transcript can tell it from Escape. If the submission itself fails, the text returns to the editor and the failure is shown.
+- **Enter on an empty editor** while a message is queued interrupts the running turn and sends the queued steering and follow-up messages (including any queued during compaction) as one prompt — steering first, then follow-ups, images included. This combined message never expands a template. Queued extension commands are not messages and stay queued; the live row lists them separately and offers `enter send now` only when a message would go. The aborted turn's message reads `Operation aborted (send now)` in the session log, so a transcript can tell it from Escape. If the submission itself fails, the text returns to the editor and the failure is shown.
 - `Escape` still interrupts and restores the queued text to the editor without sending it; `Alt+Up` recalls queued text for editing.
 - During compaction the queue waits for compaction to end; send-now says so instead of interrupting it.
 

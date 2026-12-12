@@ -20,7 +20,12 @@ import {
 	expertSelectionTraceSchema,
 	workerCapabilityRequestSchema,
 } from "../src/core/expert-routing/contracts.ts";
+import { ExpertOutcomeRecorder } from "../src/core/expert-routing/outcome-recorder.ts";
 import { ExpertOutcomeStore } from "../src/core/expert-routing/outcome-store.ts";
+import { buildWorkerCapabilityRequest } from "../src/core/expert-routing/request-builder.ts";
+import { ExpertSelectionService } from "../src/core/expert-routing/service.ts";
+import { ModelAdaptationStore } from "../src/core/models/adaptation-store.ts";
+import { compileWorkerModelPinPolicy } from "../src/core/orchestration/worker-model-pins.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
 
 it("selects an admitted preset in the same Flash family for a deep assignment", () => {
@@ -320,6 +325,78 @@ it("restores only complete expert leases before counting capacity and advancing 
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("ranks shared model IDs by provider evidence and the selected expert's own work history", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-expert-evidence-"));
+	const adaptationStore = new ModelAdaptationStore(join(dir, "adaptation.json"));
+	try {
+		const model = new ScriptedProvider().model("shared");
+		const models = ["first", "second"].map((provider) => ({ ...model, provider }));
+		const at = new Date().toISOString();
+		adaptationStore.setToolProbe("shared", { version: 1, status: "native", probedAt: at });
+		adaptationStore.setToolProbe("first/shared", { version: 1, status: "none", probedAt: at });
+		adaptationStore.setCapabilityTier("first/shared", { tier: "strong", reason: "runaway_stop", at });
+		adaptationStore.setCapabilityTier("second/shared", {
+			tier: "strong",
+			reason: "expired",
+			at: new Date(0).toISOString(),
+		});
+		const outcomes = new ExpertOutcomeStore();
+		const { expertService } = ExpertSelectionService.assemble(
+			{ getCandidateModels: () => models, adaptationStore },
+			undefined,
+			outcomes,
+		);
+		const request = buildWorkerCapabilityRequest({ role: "implementer" });
+		const initial = await expertService.plan(request);
+		expect(initial.primary.provider).toBe("second");
+		expect(initial.trace.candidates).toMatchObject([
+			{ provider: "first", features: { toolReliability: 0.2, capabilityFit: 0.8 } },
+			{ provider: "second", features: { toolReliability: 0.9, capabilityFit: 1 } },
+		]);
+		await new ExpertOutcomeRecorder(outcomes).record({ binding: initial.primary, request, verifierRejected: true });
+		const retry = await expertService.plan(request);
+		expect(retry.primary.provider).toBe("first");
+		expect(retry.trace.candidates).toMatchObject([
+			{ provider: "first", features: { taskOutcomeFitness: 0.5 } },
+			{ provider: "second", features: { taskOutcomeFitness: 0, verifierRejectionPenalty: 0.1 } },
+		]);
+		expect((await expertService.plan({ ...request, work_class: "review" })).primary.provider).toBe("second");
+	} finally {
+		adaptationStore.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("honors a supplied role pin within the allowed pool and leaves other roles unpinned", async () => {
+	const model = new ScriptedProvider().model("shared");
+	const models = ["first", "second"].map((provider) => ({ ...model, provider, reasoning: true }));
+	const pin = { provider: "second", modelId: model.id, thinkingLevel: "low" };
+	const deps = {
+		getCandidateModels: () => models,
+		modelPinPolicy: compileWorkerModelPinPolicy({ global: { roles: { implementer: pin } } }),
+	};
+	const { expertService } = ExpertSelectionService.assemble(deps, () => ({ evaluateRouteChoice: async () => ({}) }));
+	const request = buildWorkerCapabilityRequest({ role: "implementer" });
+	expect(await expertService.plan(request)).toMatchObject({
+		primary: { provider: "second", thinking_level: "low" },
+		ownerPinApplied: true,
+		trace: { owner_pin_applied: true },
+	});
+	await expect(expertService.plan({ ...request, allowed_model_refs: ["first/shared"] })).rejects.toThrow(
+		"owner_pin_mismatch",
+	);
+	const invalid = ExpertSelectionService.assemble({
+		...deps,
+		modelPinPolicy: compileWorkerModelPinPolicy({ global: { default: { ...pin, thinkingLevel: "invalid" } } }),
+	});
+	await expect(invalid.expertService.plan(request)).rejects.toThrow("worker_model_pins_invalid");
+	const unjudged = ExpertSelectionService.assemble(deps).expertService;
+	expect(await unjudged.plan({ ...request, worker_role: "explorer" })).toMatchObject({
+		primary: { provider: "first" },
+		ownerPinApplied: false,
+	});
 });
 
 it("filters expert outcomes by their recorded worker role before applying the result limit", async () => {

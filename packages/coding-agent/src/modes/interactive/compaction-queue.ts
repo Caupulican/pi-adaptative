@@ -1,32 +1,20 @@
 /**
- * Compaction-queue flushing extracted from interactive-mode.
- *
- * When auto-compaction runs while the user has queued follow-up/steer messages,
- * `flushCompactionQueue` drains that queue after compaction settles — sending the
- * first non-command message as the resuming prompt, replaying steer/follow-up
- * modes for the rest, executing extension commands inline, and restoring the
- * queue on failure. It mutates the queue through a `CompactionQueueHost` seam
- * (`compactionQueuedMessages` via get/set); interactive-mode keeps a thin wrapper
- * (retained on the prototype for the compaction_end event handler).
+ * Replay steering and follow-up messages after compaction. The editor already routed commands before queuing, so an
+ * extension registered during compaction cannot turn a held message into a command.
  *
  * Each queued message is kept by the session from the moment it is queued (`AgentSession.keepQueuedInput`): held pending
  * input in its durable record, shown and takeable through the session's queue, and restored held after a restart. Its
  * submission sends that kept input (`heldInput`); a message the session never accepted is kept again when it returns.
  */
 
-import type { ImageContent } from "@caupulican/pi-ai";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
-import type { OwnerTextRange } from "../../core/learning/owner-evidence-ledger.ts";
 import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import type { PendingInputHandle } from "../../core/pending-input-queue-controller.ts";
+import type { UserInputSubmission } from "../../presentation/clipboard-input.ts";
 
-export type CompactionQueuedMessage = {
-	text: string;
+export type CompactionQueuedMessage = UserInputSubmission & {
 	mode: "steer" | "followUp";
-	images?: ImageContent[];
-	/** Ranges of `text` the owner pasted, as the editor recorded them. */
-	pasted?: readonly OwnerTextRange[];
 	/** The session's kept input for this message, replaced when the message is kept again. */
 	input: PendingInputHandle;
 };
@@ -36,7 +24,6 @@ export interface CompactionQueueHost {
 	readonly session: Pick<AgentSession, "prompt" | "keepQueuedInput">;
 	updatePendingMessagesDisplay(): void;
 	showError(message: string): void;
-	isExtensionCommand(text: string): boolean;
 	refreshAutonomyFooterStatus(): void;
 }
 
@@ -56,17 +43,14 @@ async function submitQueuedMessage(
 	// shown), is the session's too: returning it here would show it twice. Only a refused input was never the session's.
 	const preflightResult = (success: boolean, ended?: OwnerInputEnd) =>
 		settled(message, success || (ended !== undefined && ended.state !== "refused"));
-	if (host.isExtensionCommand(message.text)) {
-		await host.session.prompt(message.text, { preflightResult, heldInput: message.input });
-	} else {
-		await host.session.prompt(message.text, {
-			images: message.images,
-			pasted: message.pasted,
-			streamingBehavior: message.mode,
-			preflightResult,
-			heldInput: message.input,
-		});
-	}
+	const { text, mode, input, ...submission } = message;
+	await host.session.prompt(text, {
+		...submission,
+		streamingBehavior: mode,
+		processSlashCommands: false,
+		preflightResult,
+		heldInput: input,
+	});
 }
 
 export async function flushCompactionQueue(
@@ -136,55 +120,17 @@ export async function flushCompactionQueue(
 	};
 
 	try {
-		if (options?.willRetry) {
-			// When retry is pending, queue messages for the retry turn
-			for (const message of queuedMessages) {
-				if (failed) return;
-				await submit(message);
-			}
-			host.updatePendingMessagesDisplay();
-			return;
-		}
-
-		// Find first non-extension-command message to use as prompt
-		const firstPromptIndex = queuedMessages.findIndex((message) => !host.isExtensionCommand(message.text));
-		if (firstPromptIndex === -1) {
-			// All extension commands - execute them all
-			for (const message of queuedMessages) {
-				if (failed) return;
-				await submit(message);
-			}
-			return;
-		}
-
-		// Execute any extension commands before the first prompt
-		const preCommands = queuedMessages.slice(0, firstPromptIndex);
-		const firstPrompt = queuedMessages[firstPromptIndex];
-		const rest = queuedMessages.slice(firstPromptIndex + 1);
-
-		for (const message of preCommands) {
+		for (const [index, message] of queuedMessages.entries()) {
 			if (failed) return;
-			await submit(message);
-		}
-
-		// Send the first prompt (starts streaming). Compaction can end while the foreground is still
-		// owned by a recovery round or by the compaction itself; the message then queues with its own
-		// steering/follow-up mode instead of failing as busy.
-		const promptPromise = submit(firstPrompt)
-			.catch((error) => {
-				restoreQueue(error);
-			})
-			.finally(() => {
-				host.refreshAutonomyFooterStatus();
-			});
-
-		// Queue remaining messages
-		for (const message of rest) {
-			if (failed) return;
-			await submit(message);
+			const submission = submit(message);
+			if (index === 0 && !options?.willRetry) {
+				// The first prompt can start a turn. Let later messages join it before it finishes.
+				void submission.catch(restoreQueue).finally(() => host.refreshAutonomyFooterStatus());
+			} else {
+				await submission;
+			}
 		}
 		host.updatePendingMessagesDisplay();
-		void promptPromise;
 	} catch (error) {
 		restoreQueue(error);
 	}

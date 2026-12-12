@@ -571,16 +571,16 @@ describe("advisor controls", () => {
 	});
 });
 
-it("sends the peer's requested reasoning through an isolated completion without touching foreground reasoning policy", async () => {
+it("isolates the peer's input before callbacks and sends its requested reasoning independently of foreground policy", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-peer-reasoning-"));
 	const foreground = vi.fn(() => "low" as const);
-	const reasoning: unknown[] = [];
+	const requests: unknown[] = [];
 	const manager = memorySession();
 	const agent = new Agent({
 		initialState: { model: lead },
 		resolveRequestReasoning: foreground,
-		streamFn: (model, _context, options) => {
-			reasoning.push(options?.reasoning);
+		streamFn: (model, context, options) => {
+			requests.push({ reasoning: options?.reasoning, messages: context.messages });
 			const stream = new AssistantMessageEventStream();
 			const message: AssistantMessage = {
 				role: "assistant",
@@ -610,16 +610,23 @@ it("sends the peer's requested reasoning through an isolated completion without 
 		resolveTextToolCallProtocol: () => undefined,
 	} as unknown as ConstructorParameters<typeof ReflectionController>[0]);
 	try {
+		const earlier = { role: "user" as const, content: "Earlier context.", timestamp: 0 };
+		const history = [earlier];
+		const prompt = { role: "user" as const, content: "Review me.", timestamp: 1 };
 		const result = await controller.runIsolatedCompletion({
 			laneKind: "peer-review",
 			cacheRetention: "none",
 			model: peer,
 			thinkingLevel: "high",
 			systemPrompt: "Review supplied text.",
-			messages: [{ role: "user", content: "Review me.", timestamp: 0 }],
+			history,
+			messages: [prompt],
+			onMessage: () => {
+				history.length = 0;
+			},
 		});
 		expect(result.text).toBe("review");
-		expect(reasoning).toEqual(["high"]);
+		expect(requests).toEqual([{ reasoning: "high", messages: [earlier, prompt] }]);
 		expect(foreground).not.toHaveBeenCalled();
 	} finally {
 		controller.dispose();

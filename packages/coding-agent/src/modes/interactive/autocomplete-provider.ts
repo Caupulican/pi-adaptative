@@ -1,21 +1,11 @@
-/**
- * Autocomplete-provider construction extracted from interactive-mode.
- *
- * `createBaseAutocompleteProvider` assembles the slash-command/model/template/
- * extension/skill completion set for the editor; the source-tag helpers annotate
- * completions with their scope/origin. It reads session/settings state and
- * repopulates the shared `skillCommands` map through a narrow host seam;
- * interactive-mode keeps `setupAutocompleteProvider` (which applies the wrapper
- * chain and installs the provider on the editors) host-side.
- */
-
+/** Build editor completions from the current commands, models, templates and visible skills. */
 import type { AutocompleteItem, AutocompleteProvider, SlashCommand } from "@caupulican/pi-tui";
 import { CombinedAutocompleteProvider, fuzzyFilter } from "@caupulican/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import type { ExtensionRunner } from "../../core/extensions/index.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
-import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
+import { BUILTIN_SLASH_COMMANDS, BUILTIN_SLASH_COMMANDS_BY_NAME } from "../../core/slash-commands.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 import type { SessionManager } from "../../kernel/node.ts";
 import { parseGitUrl } from "../../utils/git.ts";
@@ -32,7 +22,6 @@ export interface AutocompleteProviderHost {
 	readonly modelRegistry: Pick<ModelRegistry, "getAvailable">;
 	readonly extensionRunner: Pick<ExtensionRunner, "getRegisteredCommands">;
 	readonly fdPath: string | undefined;
-	readonly skillCommands: Map<string, string>;
 }
 
 export function getAutocompleteSourceTag(sourceInfo?: SourceInfo): string | undefined {
@@ -136,30 +125,21 @@ export function createBaseAutocompleteProvider(host: AutocompleteProviderHost): 
 	}));
 
 	// Convert extension commands to SlashCommand format
-	const builtinCommandNames = new Set(slashCommands.map((c) => c.name));
 	const extensionCommands: SlashCommand[] = host.extensionRunner
 		.getRegisteredCommands()
-		.filter((cmd) => !builtinCommandNames.has(cmd.name))
+		.filter((cmd) => !BUILTIN_SLASH_COMMANDS_BY_NAME.has(cmd.invocationName))
 		.map((cmd) => ({
 			name: cmd.invocationName,
 			description: prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
 			getArgumentCompletions: cmd.getArgumentCompletions,
 		}));
 
-	// Build skill commands from session.skills (if enabled)
-	host.skillCommands.clear();
-	const skillCommandList: SlashCommand[] = [];
-	if (host.settingsManager.getEnableSkillCommands()) {
-		for (const skill of host.session.resourceLoader.getActiveSkills()) {
-			if (host.session.skillVault.isExcluded(skill.name)) continue;
-			const commandName = `skill:${skill.name}`;
-			host.skillCommands.set(commandName, skill.filePath);
-			skillCommandList.push({
-				name: commandName,
+	const skillCommandList = host.settingsManager.getEnableSkillCommands()
+		? host.session.skillVault.getSkillsSnapshot().map((skill) => ({
+				name: `skill:${skill.name}`,
 				description: prefixAutocompleteDescription(skill.description, skill.sourceInfo),
-			});
-		}
-	}
+			}))
+		: [];
 
 	return new CombinedAutocompleteProvider(
 		[...slashCommands, ...templateCommands, ...extensionCommands, ...skillCommandList],

@@ -753,25 +753,6 @@ export class TranscriptSummaryCatalog {
 		return undefined;
 	}
 
-	/** How many nodes have at least one aged source (its own or, for a parent, one a summary it is built on has). */
-	agedNodeCount(): number {
-		const aged = new Map<string, boolean>();
-		const visit = (node: TranscriptSummaryNode): boolean => {
-			const known = aged.get(node.id);
-			if (known !== undefined) return known;
-			let result = [...node.sourceRefs, ...node.contextRefs].some((ref) => this.anchorAt(ref) !== undefined);
-			for (const childId of node.children ?? []) {
-				const child = this.nodes.get(childId);
-				if (child && visit(child)) result = true;
-			}
-			aged.set(node.id, result);
-			return result;
-		};
-		let count = 0;
-		for (const node of this.nodes.values()) if (visit(node)) count += 1;
-		return count;
-	}
-
 	// ---- approval -----------------------------------------------------------------------------
 
 	private adjustUnapproved(sessionId: string, delta: number): void {

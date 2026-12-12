@@ -15,7 +15,21 @@ import { type HarnessNoticeObservation, wordedNotice } from "../harness-notice.t
 import { type AutoLearnSettingsSource, readAutoLearnPolicy } from "../learning/auto-learn-settings.ts";
 import type { KnowledgeCollectionInactiveReason, KnowledgeCollectionStatus } from "../memory/knowledge-collector.ts";
 import { MEMORY_RETRIEVAL_DISABLED_REASON, type TranscriptCoverage } from "../memory/transcript-memory-contracts.ts";
-import type { TranscriptSummaryHeldByKind, TranscriptSummaryHoldKind } from "../memory/transcript-summary-store.ts";
+import type {
+	TranscriptMemoryAdmissionStatus,
+	TranscriptMemoryFailureRecord,
+	TranscriptMemoryFrontierStatus,
+	TranscriptMemoryInternalCause,
+	TranscriptMemoryModelWorkBlock,
+	TranscriptMemoryRetentionStatus,
+	TranscriptMemoryRevocationRecord,
+	TranscriptMemoryStatus,
+} from "../memory/transcript-memory-status.ts";
+import type {
+	TranscriptSummaryHeldByKind,
+	TranscriptSummaryHoldKind,
+	TranscriptSummaryTerminalRecord,
+} from "../memory/transcript-summary-store.ts";
 import type { MemoryPolicyRejectionReason } from "./memory-provider-contract.ts";
 import type { MemoryProviderRetrievalStatus, MemoryRetrievalReport } from "./memory-retrieval.ts";
 
@@ -107,86 +121,25 @@ export function sanitizeMemoryRetrievalReportForDiagnostics(
 // Past-session history (transcript recall)
 // ---------------------------------------------------------------------------------------------
 
-/** One finished batch of summary work, as a bounded terminal record. */
-export interface TranscriptHierarchyBatch {
-	batchId: number;
-	outcome: "completed" | "stopped";
-	succeeded: number;
-	failed: number;
-	cancelled: number;
-	stale: number;
-	interrupted: number;
-	endedAt: number;
-}
+/** One finished batch, limited to counts, outcome and the instant it ended. */
+export interface TranscriptHierarchyBatch
+	extends Pick<
+		TranscriptSummaryTerminalRecord,
+		"batchId" | "outcome" | "succeeded" | "failed" | "cancelled" | "stale" | "interrupted" | "endedAt"
+	> {}
 
-/** How derived-summary retention applies; counts and instants only. The setting ages out DERIVED summaries, never canonical transcripts or exact reads. */
-export interface TranscriptHierarchyRetention {
-	scope: "derived_summaries_only";
-	days?: number;
-	/** When the next accepted summary reaches its retention deadline. */
-	nextDeadlineAt?: number;
-	/** Source parts without an event time that age from their first capture (`event_time_unknown`). */
-	eventTimeUnknownSources: number;
-	/** Source parts without an entry time that age from the canonical session timestamp. */
-	sessionTimestampSources: number;
-	/** Source parts the anchor ceiling refused: dependent summaries are held. */
-	heldForAnchor: number;
-}
+/** Derived-summary retention, in counts and instants only. */
+export interface TranscriptHierarchyRetention extends TranscriptMemoryRetentionStatus {}
 
 /** The latest revocation of derived history and what was done about the summaries built on it. */
-export interface TranscriptHierarchyRevocation {
-	at: number;
-	reason: "invalidated" | "retention" | "forgotten" | "admission_rejected" | "admission_uncertain";
-	revokedNodes: number;
-	droppedReadyJobs: number;
-	readmittedParents: number;
-}
+export interface TranscriptHierarchyRevocation extends TranscriptMemoryRevocationRecord {}
 
-/** Why model summary work cannot proceed: a fixed class (safe in diagnostics) and the real cause in words (operator view only). */
-export type TranscriptHierarchyBlockKind =
-	| "no_summarizer"
-	| "summary_egress_not_allowed"
-	| "no_admission_evaluator"
-	| "admission_egress_not_allowed"
-	| "admission_not_bound"
-	| "admission_not_calibrated";
+/** A fixed class, safe for diagnostics. The cause in words belongs to the operator view. */
+export type TranscriptHierarchyBlockKind = TranscriptMemoryModelWorkBlock["kind"];
 
-/**
- * Evidence-quality admission of model summaries. Exact copies are never judged. A model summary is accepted
- * only after a System One judgment; while one cannot run, model summaries are held and exact copies still flow.
- */
-export interface TranscriptHierarchyAdmission {
-	contractVersion: number;
-	blocked?: { kind: TranscriptHierarchyBlockKind; reason: string };
-	/** Model-summary jobs held before any provider call. */
-	heldJobs: number;
-	/** The FIRST hold's kind (a fixed class, safe in diagnostics); statements about all held jobs use `heldByKind`. */
-	heldKind?: TranscriptSummaryHoldKind;
-	/** Held jobs counted per hold kind (fixed classes and counts, safe in diagnostics); present when `heldJobs > 0`. */
-	heldByKind?: TranscriptSummaryHeldByKind;
-	/** The hold's real cause in words (operator view only). */
-	heldReason?: string;
-	judgments: { accepted: number; rejected: number; uncertain: number; unavailable: number };
-	/** Reuses of a kept acceptance published again without a new judgment (events, not distinct acceptances); never counted in `judgments`. */
-	reused: number;
-	/** Accepted model summaries without a current admission: never shown or expanded as approved. */
-	unapprovedNodes: number;
-	/** Paid work in distinct units (see the coordinator's status): attempts, requests, transport attempts, receipts, reuses. */
-	work: {
-		logicalAttempts: number;
-		semanticRequests: number;
-		transportAttempts: number;
-		receiptsRecorded: number;
-		receiptsPending: number;
-		receiptsLost: number;
-		reused: number;
-	};
-	readmission: {
-		admitted: number;
-		rejected: number;
-		uncertain: number;
-		unavailable: number;
-		/** Unapproved nodes by the wait code that says why each is not approved. */
+/** The operator view accepts wait codes beyond the coordinator's current vocabulary. */
+export interface TranscriptHierarchyAdmission extends Omit<TranscriptMemoryAdmissionStatus, "readmission"> {
+	readmission: Omit<TranscriptMemoryAdmissionStatus["readmission"], "waitingFor"> & {
 		waitingFor: Partial<Record<string, number>>;
 	};
 }
@@ -196,7 +149,7 @@ export type TranscriptHierarchyReadAccess = "coordinator" | "read_only_view" | "
 
 /** The summary hierarchy as the operator sees it; the diagnostic projection is derived from it. */
 export interface TranscriptHierarchyStatus {
-	state: "off" | "starting" | "running" | "stopped";
+	state: TranscriptMemoryStatus["phase"];
 	/** Why the hierarchy is not running (real cause, operator view only). */
 	disabledReason?: string;
 	/** Jobs by state. */
@@ -204,7 +157,7 @@ export interface TranscriptHierarchyStatus {
 	/** Age of the oldest job that is not finished; absent when there is no backlog. */
 	oldestBacklogAgeMs?: number;
 	/** Recent job failures: `reason` is a fixed class, `message` the real cause (operator view only). */
-	failures: { level: number; reason: string; message: string; at: number }[];
+	failures: Pick<TranscriptMemoryFailureRecord, "level" | "reason" | "message" | "at">[];
 	/** Recovery states found while loading derived state, in words (operator view only). */
 	recoveryIssues: string[];
 	/** Accepted summary nodes the running coordinator holds; absent when no coordinator counts them. */
@@ -226,23 +179,15 @@ export interface TranscriptHierarchyStatus {
 	 * Durable terminal-proof capacity: `recorded` proof records (spent and reserved) of `bound`, `reserved` held by
 	 * admitted jobs that have not ended, and the durable saturation hold that keeps new summary work from starting.
 	 */
-	spentAttempts?: {
-		recorded: number;
-		reserved: number;
-		bound: number;
-		hold?: { cause: "capacity" | "possibly_lost_proof"; since: string };
-	};
+	spentAttempts?: TranscriptMemoryStatus["spentAttempts"];
 	lastRevocation?: TranscriptHierarchyRevocation;
 	/** Why the latest committed request did or did not carry the history frontier. */
 	frontierState?: string;
 	/** The current session's frontier, when one exists. */
-	frontier?: {
-		revision: number;
-		bytes: number;
-		nodeCount: number;
-		omittedBeforeIndex: number;
-		coveredThroughIndex: number;
-	};
+	frontier?: Pick<
+		TranscriptMemoryFrontierStatus,
+		"revision" | "bytes" | "nodeCount" | "omittedBeforeIndex" | "coveredThroughIndex"
+	>;
 	recentBatches: TranscriptHierarchyBatch[];
 	/**
 	 * The coordinator's latest internal cause (re-admission waits, discarded judgments, unread sources, save
@@ -250,9 +195,9 @@ export interface TranscriptHierarchyStatus {
 	 * condition ends. The cause is bounded in bytes, a cut cause ending with a truncation marker. Operator view only:
 	 * it may embed a block reason or a path, so the diagnostic projection never carries it.
 	 */
-	lastInternalError?: { cause: string; at: string };
+	lastInternalError?: TranscriptMemoryInternalCause;
 	/** The latest FAULT cause (operator view only): benign events never overwrite it. */
-	activeCause?: { cause: string; at: string };
+	activeCause?: TranscriptMemoryInternalCause;
 }
 
 /** What the operator-facing view knows about history recall; the diagnostic projection is derived from it. */
@@ -285,21 +230,23 @@ export interface ReasonCount {
 	count: number;
 }
 
-export interface TranscriptCoverageDiagnostics {
-	sessionsEligible: number;
-	sessionsIndexed: number;
-	sessionsUnsupported: number;
-	sessionsSkipped: number;
-	spansIndexed: number;
-	spansUncaptured: number;
-	truncated: boolean;
+export interface TranscriptCoverageDiagnostics
+	extends Pick<
+		TranscriptCoverage,
+		| "sessionsEligible"
+		| "sessionsIndexed"
+		| "sessionsUnsupported"
+		| "sessionsSkipped"
+		| "spansIndexed"
+		| "spansUncaptured"
+		| "truncated"
+		| "activeFailures"
+		| "lastRecoveryAt"
+	> {
 	skipped: ReasonCount[];
 	unsupported: ReasonCount[];
 	uncaptured: ReasonCount[];
-	/** Sources failing to read right now; a `lastError` with none failing is history, not a current fault. */
-	activeFailures: number;
 	lastError?: { at: string; kind: string };
-	lastRecoveryAt?: string;
 }
 
 /** Timestamps and counts only. A stopped transport's cause text is operator-view only (it may name a path). */
@@ -412,6 +359,7 @@ function sanitizeHierarchyForDiagnostics(status: TranscriptHierarchyStatus): Tra
 	const classes: Record<string, number> = {};
 	for (const failure of status.failures) classes[failure.reason] = (classes[failure.reason] ?? 0) + 1;
 	const lastBatch = status.recentBatches[status.recentBatches.length - 1];
+	const { retention, spentAttempts } = status;
 	return {
 		state: status.state,
 		counts: { ...status.counts },
@@ -438,15 +386,30 @@ function sanitizeHierarchyForDiagnostics(status: TranscriptHierarchyStatus): Tra
 					},
 				}
 			: {}),
-		...(status.retention ? { retention: { ...status.retention } } : {}),
+		...(retention
+			? {
+					retention: {
+						scope: retention.scope,
+						...(retention.days !== undefined ? { days: retention.days } : {}),
+						...(retention.nextDeadlineAt !== undefined ? { nextDeadlineAt: retention.nextDeadlineAt } : {}),
+						eventTimeUnknownSources: retention.eventTimeUnknownSources,
+						sessionTimestampSources: retention.sessionTimestampSources,
+						heldForAnchor: retention.heldForAnchor,
+					},
+				}
+			: {}),
 		...(status.pendingParentRederivations !== undefined
 			? { pendingParentRederivations: status.pendingParentRederivations }
 			: {}),
-		...(status.spentAttempts
+		...(spentAttempts
 			? {
 					spentAttempts: {
-						...status.spentAttempts,
-						...(status.spentAttempts.hold ? { hold: { ...status.spentAttempts.hold } } : {}),
+						recorded: spentAttempts.recorded,
+						reserved: spentAttempts.reserved,
+						bound: spentAttempts.bound,
+						...(spentAttempts.hold
+							? { hold: { cause: spentAttempts.hold.cause, since: spentAttempts.hold.since } }
+							: {}),
 					},
 				}
 			: {}),

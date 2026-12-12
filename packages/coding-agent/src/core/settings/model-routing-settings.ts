@@ -5,7 +5,6 @@
  */
 
 import { modelIdentityKey } from "../models/model-identity.ts";
-import type { SystemOneProviderChoice } from "../system-one/access.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import {
 	DEFAULT_MODEL_CAPABILITY_MODE,
@@ -22,8 +21,9 @@ import type {
 	ModelCapabilitySettings,
 	ModelFavorite,
 	ModelRouterSettings,
+	ResolvedModelRouterSettings,
+	ResolvedSystemOneSettings,
 	Settings,
-	SystemOneSettings,
 } from "./settings-schema.ts";
 
 /** Merge validated sparse overrides after defaults so false survives and missing fields inherit. */
@@ -31,7 +31,7 @@ export function resolveModelRouterSettings(
 	settings: ModelRouterSettings | undefined,
 	defaultEnabled: boolean,
 	profileSettings?: ModelRouterSettings,
-) {
+): ResolvedModelRouterSettings {
 	return {
 		enabled: defaultEnabled,
 		selectionMode: DEFAULT_MODEL_ROUTER_SELECTION_MODE,
@@ -43,12 +43,7 @@ export function resolveModelRouterSettings(
 }
 
 /** System One's enablement, provider choice, and the loop and completion modes when they hold a known value. */
-export function resolveSystemOneSettings(settings: Pick<Settings, "systemOne">): {
-	enabled: boolean;
-	provider: SystemOneProviderChoice;
-	loopMode?: SystemOneSettings["loopMode"];
-	completionProfile?: SystemOneSettings["completionProfile"];
-} {
+export function resolveSystemOneSettings(settings: Pick<Settings, "systemOne">): ResolvedSystemOneSettings {
 	const raw = settings.systemOne;
 	const loopMode =
 		raw?.loopMode === "legacy_goal" || raw?.loopMode === "objective_shadow" || raw?.loopMode === "objective_primary"

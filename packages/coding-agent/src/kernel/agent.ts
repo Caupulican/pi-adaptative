@@ -176,6 +176,47 @@ export interface AgentOptions {
 	toolConcurrency?: AgentLoopConfig["toolConcurrency"];
 }
 
+/** Snapshot the mutable settings forwarded unchanged both at construction and at the start of each run. */
+function copyLoopSettings(target: Agent | AgentLoopConfig, source: AgentOptions): void {
+	target.transformContext = source.transformContext;
+	target.planContext = source.planContext;
+	target.admitProviderRequest = source.admitProviderRequest;
+	target.onProviderRequestSnapshot = source.onProviderRequestSnapshot;
+	target.resolveRequestReasoning = source.resolveRequestReasoning;
+	target.resolveResponseMode = source.resolveResponseMode;
+	target.onSentPrefixDisturbance = source.onSentPrefixDisturbance;
+	target.requestPreflight = source.requestPreflight;
+	target.requestGuard = source.requestGuard;
+	target.projectSystemPrompt = source.projectSystemPrompt;
+	target.getApiKey = source.getApiKey;
+	target.resolveProviderRequestAuth = source.resolveProviderRequestAuth;
+	target.prepareProviderRequest = source.prepareProviderRequest;
+	target.onPayload = source.onPayload;
+	target.onResponse = source.onResponse;
+	target.textToolCallProtocol = source.textToolCallProtocol;
+	target.onTextToolProtocolParse = source.onTextToolProtocolParse;
+	target.beforeToolCall = source.beforeToolCall;
+	target.onToolCallPreflightRejected = source.onToolCallPreflightRejected;
+	target.onToolCallStart = source.onToolCallStart;
+	target.afterToolCall = source.afterToolCall;
+	target.backgroundToolCallAfterMs = source.backgroundToolCallAfterMs;
+	target.backgroundHandoff = source.backgroundHandoff;
+	target.subscribeToolCallHandoffRequest = source.subscribeToolCallHandoffRequest;
+	target.onToolArgumentValidation = source.onToolArgumentValidation;
+	target.toolArgumentTeachEnabled = source.toolArgumentTeachEnabled;
+	target.toolFailureProtocolProse = source.toolFailureProtocolProse;
+	target.toolValidationEscalationThreshold = source.toolValidationEscalationThreshold;
+	target.onToolValidationEscalation = source.onToolValidationEscalation;
+	target.sessionId = source.sessionId;
+	target.thinkingBudgets = source.thinkingBudgets;
+	target.maxRetryDelayMs = source.maxRetryDelayMs;
+	target.maxStallTurns = source.maxStallTurns;
+	target.maxRepeatedFailures = source.maxRepeatedFailures;
+	target.maxProviderTurns = source.maxProviderTurns;
+	target.onRunawayStop = source.onRunawayStop;
+	target.toolConcurrency = source.toolConcurrency;
+}
+
 class PendingMessageQueue {
 	private messages: AgentMessage[] = [];
 	/** Drained occurrences belong to the run until their start event, or return when that run ends. */
@@ -378,51 +419,15 @@ export class Agent {
 	constructor(options: AgentOptions = {}) {
 		this._state = createMutableAgentState(options.initialState);
 		this.convertToLlm = options.convertToLlm ?? convertToLlm;
-		this.transformContext = options.transformContext;
-		this.planContext = options.planContext;
-		this.admitProviderRequest = options.admitProviderRequest;
-		this.onProviderRequestSnapshot = options.onProviderRequestSnapshot;
-		this.resolveRequestReasoning = options.resolveRequestReasoning;
-		this.resolveResponseMode = options.resolveResponseMode;
-		this.onSentPrefixDisturbance = options.onSentPrefixDisturbance;
-		this.requestPreflight = options.requestPreflight;
-		this.requestGuard = options.requestGuard;
-		this.projectSystemPrompt = options.projectSystemPrompt;
+		copyLoopSettings(this, options);
 		this.streamFn = options.streamFn ?? streamSimple;
-		this.getApiKey = options.getApiKey;
-		this.resolveProviderRequestAuth = options.resolveProviderRequestAuth;
-		this.prepareProviderRequest = options.prepareProviderRequest;
-		this.onPayload = options.onPayload;
-		this.onResponse = options.onResponse;
-		this.textToolCallProtocol = options.textToolCallProtocol;
-		this.onTextToolProtocolParse = options.onTextToolProtocolParse;
-		this.beforeToolCall = options.beforeToolCall;
-		this.onToolCallPreflightRejected = options.onToolCallPreflightRejected;
-		this.onToolCallStart = options.onToolCallStart;
-		this.afterToolCall = options.afterToolCall;
-		this.backgroundToolCallAfterMs = options.backgroundToolCallAfterMs;
-		this.backgroundHandoff = options.backgroundHandoff;
-		this.subscribeToolCallHandoffRequest = options.subscribeToolCallHandoffRequest;
-		this.onToolArgumentValidation = options.onToolArgumentValidation;
-		this.toolArgumentTeachEnabled = options.toolArgumentTeachEnabled;
-		this.toolFailureProtocolProse = options.toolFailureProtocolProse;
-		this.toolValidationEscalationThreshold = options.toolValidationEscalationThreshold;
-		this.onToolValidationEscalation = options.onToolValidationEscalation;
 		this.prepareNextTurn = options.prepareNextTurn;
 		this.shouldStopAfterTurn = options.shouldStopAfterTurn;
 		this.beforeSteeringPoll = options.beforeSteeringPoll;
 		this.steeringQueue = new PendingMessageQueue(options.steeringMode ?? "one-at-a-time");
 		this.followUpQueue = new PendingMessageQueue(options.followUpMode ?? "one-at-a-time");
-		this.sessionId = options.sessionId;
-		this.thinkingBudgets = options.thinkingBudgets;
 		this.transport = options.transport ?? "auto";
-		this.maxRetryDelayMs = options.maxRetryDelayMs;
-		this.maxStallTurns = options.maxStallTurns;
-		this.maxRepeatedFailures = options.maxRepeatedFailures;
-		this.maxProviderTurns = options.maxProviderTurns;
-		this.onRunawayStop = options.onRunawayStop;
 		this.toolExecution = options.toolExecution ?? "parallel";
-		this.toolConcurrency = options.toolConcurrency;
 	}
 
 	/**
@@ -805,36 +810,12 @@ export class Agent {
 
 	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
-		return {
+		const config: AgentLoopConfig = {
 			model: this._state.model,
 			reasoning: this._state.thinkingLevel,
 			temperature: this.textToolCallProtocol ? 0 : undefined,
-			sessionId: this.sessionId,
-			onPayload: this.onPayload,
-			onResponse: this.onResponse,
-			textToolCallProtocol: this.textToolCallProtocol,
-			onTextToolProtocolParse: this.onTextToolProtocolParse,
 			transport: this.transport,
-			thinkingBudgets: this.thinkingBudgets,
-			maxRetryDelayMs: this.maxRetryDelayMs,
-			maxStallTurns: this.maxStallTurns,
-			maxRepeatedFailures: this.maxRepeatedFailures,
-			maxProviderTurns: this.maxProviderTurns,
-			onRunawayStop: this.onRunawayStop,
 			toolExecution: this.toolExecution,
-			toolConcurrency: this.toolConcurrency,
-			toolArgumentTeachEnabled: this.toolArgumentTeachEnabled,
-			toolFailureProtocolProse: this.toolFailureProtocolProse,
-			onToolArgumentValidation: this.onToolArgumentValidation,
-			toolValidationEscalationThreshold: this.toolValidationEscalationThreshold,
-			onToolValidationEscalation: this.onToolValidationEscalation,
-			beforeToolCall: this.beforeToolCall,
-			onToolCallPreflightRejected: this.onToolCallPreflightRejected,
-			onToolCallStart: this.onToolCallStart,
-			afterToolCall: this.afterToolCall,
-			backgroundToolCallAfterMs: this.backgroundToolCallAfterMs,
-			backgroundHandoff: this.backgroundHandoff,
-			subscribeToolCallHandoffRequest: this.subscribeToolCallHandoffRequest,
 			providerMessageProjectionOwner: this,
 			workingHistory: this.workingHistory,
 			verificationHistory: this.verificationHistory,
@@ -847,19 +828,6 @@ export class Agent {
 				? async () => (await this.shouldStopAfterTurn?.(this.signal)) ?? false
 				: undefined,
 			convertToLlm: this.convertToLlm,
-			transformContext: this.transformContext,
-			planContext: this.planContext,
-			admitProviderRequest: this.admitProviderRequest,
-			onProviderRequestSnapshot: this.onProviderRequestSnapshot,
-			borrowProviderSnapshotSource: this.onProviderRequestSnapshot === this.borrowedProviderSnapshotCallback,
-			resolveRequestReasoning: this.resolveRequestReasoning,
-			resolveResponseMode: this.resolveResponseMode,
-			onSentPrefixDisturbance: this.onSentPrefixDisturbance,
-			requestPreflight: this.requestPreflight,
-			requestGuard: this.requestGuard,
-			getApiKey: this.getApiKey,
-			resolveProviderRequestAuth: this.resolveProviderRequestAuth,
-			prepareProviderRequest: this.prepareProviderRequest,
 			admitQueuedInput:
 				this.admitQueuedInput &&
 				(async (message, signal) => {
@@ -881,8 +849,10 @@ export class Agent {
 				return this.steeringQueue.drain();
 			},
 			getFollowUpMessages: async () => this.followUpQueue.drain(),
-			projectSystemPrompt: this.projectSystemPrompt,
 		};
+		copyLoopSettings(config, this);
+		config.borrowProviderSnapshotSource = config.onProviderRequestSnapshot === this.borrowedProviderSnapshotCallback;
+		return config;
 	}
 
 	/** Whether the current run already delivered its `agent_end` (see {@link runWithLifecycle}). */

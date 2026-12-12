@@ -65,8 +65,12 @@ export class ExpertSelectionService {
 		const expertCatalog = new ExpertCatalog(deps);
 		const expertService = new ExpertSelectionService(
 			expertCatalog,
-			new ExpertAdmissionPolicy(),
-			new ExpertFeatureBuilder({ fitnessStore: deps.fitnessStore, adaptationStore: deps.adaptationStore }),
+			new ExpertAdmissionPolicy({ modelPinPolicy: deps.modelPinPolicy }),
+			new ExpertFeatureBuilder({
+				fitnessStore: deps.fitnessStore,
+				adaptationStore: deps.adaptationStore,
+				outcomeStore: outcomes,
+			}),
 			new ExpertRankingPolicy(),
 			new ExpertCapacityService(),
 			outcomes,
@@ -117,11 +121,13 @@ export class ExpertSelectionService {
 		// 2. Hard admission filtering
 		const admitted = [];
 		const rejected: ExpertCandidateRejection[] = [];
+		let ownerPinApplied = false;
 
 		for (const candidate of candidates) {
 			const evalResult = this.admission.evaluate(request, candidate);
 			if (evalResult.allowed) {
 				admitted.push(candidate);
+				ownerPinApplied ||= evalResult.ownerPinApplied === true;
 			} else {
 				rejected.push({ candidate, reasonCodes: evalResult.reasonCodes });
 			}
@@ -138,7 +144,10 @@ export class ExpertSelectionService {
 		// 5. Ranking and mode selection; System One chooses the primary of a single selection.
 		const mode = options?.mode ?? "single";
 		const ranked = this.ranking.select(request, scored, mode);
-		const plan = await this.chooseWithSystemOne(request, scored, ranked, options);
+		// A role pin already fixes both the model and thinking level. A category cannot replace either.
+		const plan = ownerPinApplied
+			? { ...ranked, ownerPinApplied: true }
+			: await this.chooseWithSystemOne(request, scored, ranked, options);
 		await this.validateSelection(request, plan, options?.signal);
 
 		// 6. Selection trace building

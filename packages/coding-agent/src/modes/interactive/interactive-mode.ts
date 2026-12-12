@@ -89,7 +89,7 @@ import { BotTeamSelectorComponent } from "./components/bot-team-selector.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
 import { ChannelMessageComponent } from "./components/channel-message.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
-import { CustomEditor, editorWords } from "./components/custom-editor.ts";
+import { CustomEditor, editorWords, recalledMessage } from "./components/custom-editor.ts";
 import { CustomMessageComponent } from "./components/custom-message.ts";
 import { ExpandableText } from "./components/expandable-text.ts";
 import { FooterComponent, type FooterServices } from "./components/footer.ts";
@@ -133,7 +133,7 @@ import { modelPickerOptions } from "./model-picker-options.ts";
 import * as modelRouterSetupCommands from "./model-router-setup-commands.ts";
 import { bindPersistenceFenceIndicator } from "./persistence-fence-indicator.ts";
 import { ProfileMenuController } from "./profile-menu-controller.ts";
-import { QueuedMessageController, type UserInputSubmission } from "./queued-message-controller.ts";
+import { QueuedMessageController } from "./queued-message-controller.ts";
 import { promptHarnessReadiness } from "./readiness-prompt.ts";
 import * as reportCommands from "./report-commands.ts";
 import { RuntimeStatusController } from "./runtime-status-controller.ts";
@@ -230,8 +230,8 @@ export class InteractiveMode {
 	private version: string;
 	private isInitialized = false;
 	private readonly runtimeStatus: RuntimeStatusController;
-	private onInputCallback?: (submission: UserInputSubmission) => void;
-	private pendingUserInputs: UserInputSubmission[] = [];
+	private onInputCallback?: (submission: clipboardInput.UserInputSubmission) => void;
+	private pendingUserInputs: clipboardInput.UserInputSubmission[] = [];
 	private draftGeneration = 0;
 	private readonly clipboardQueue: clipboardInput.ClipboardQueueState = {
 		pendingClipboardImages: [],
@@ -260,9 +260,6 @@ export class InteractiveMode {
 	replyBylines = new ReplyBylineTracker();
 	/** Routes of routed replies, by reply timestamp, read from the session while history reloads. */
 	private replyRoutes: Map<number, ForegroundRouteSnapshot> | undefined;
-
-	// Skill commands: command name -> skill file path
-	private skillCommands = new Map<string, string>();
 
 	// Agent subscription unsubscribe function
 	private unsubscribe?: () => void;
@@ -708,7 +705,6 @@ export class InteractiveMode {
 			modelRegistry: this.modelRegistry,
 			extensionRunner: this.extensionRunner,
 			fdPath: this.fdPath,
-			skillCommands: this.skillCommands,
 		});
 	}
 
@@ -901,7 +897,7 @@ export class InteractiveMode {
 
 		let readinessChecked = false;
 		while (true) {
-			const { text, images, pasted } = await this.getUserInput();
+			const { text, ...input } = await this.getUserInput();
 			this.activityLane?.start({
 				id: "runtime:turn",
 				kind: "runtime",
@@ -909,7 +905,7 @@ export class InteractiveMode {
 			});
 			this.ui.requestRender();
 			try {
-				await this.session.prompt(text, { streamingBehavior: "steer", images, pasted });
+				await this.session.prompt(text, { ...input, streamingBehavior: "steer" });
 			} catch (error: unknown) {
 				this.showError(error instanceof Error ? error.message : notices.unknownErrorOccurred);
 			} finally {
@@ -1717,7 +1713,7 @@ export class InteractiveMode {
 		history: readonly { readonly entryId: string | undefined; readonly text: string }[],
 	): void {
 		const restore = ownerPasteRestorer(this.sessionManager.getCustomEntriesOnBranch([OWNER_EVIDENCE_CUSTOM_TYPE]));
-		const entries = history.map(({ entryId, text }) => ({ text, pasted: restore(entryId, text) }));
+		const entries = history.map(({ entryId, text }) => recalledMessage({ text, pasted: restore(entryId, text) }));
 		if (this.editor.setHistory) {
 			this.editor.setHistory(entries);
 			return;
@@ -2035,7 +2031,7 @@ export class InteractiveMode {
 	}
 
 	/** Hands a submitted input to the turn waiting for one; otherwise it waits in the queue for the next request. */
-	private deliverUserInput(submission: UserInputSubmission): void {
+	private deliverUserInput(submission: clipboardInput.UserInputSubmission): void {
 		if (this.onInputCallback) {
 			this.onInputCallback(submission);
 		} else {
@@ -2043,14 +2039,14 @@ export class InteractiveMode {
 		}
 	}
 
-	async getUserInput(): Promise<UserInputSubmission> {
+	async getUserInput(): Promise<clipboardInput.UserInputSubmission> {
 		const queuedInput = this.pendingUserInputs.shift();
 		if (queuedInput !== undefined) {
 			return queuedInput;
 		}
 
 		return new Promise((resolve) => {
-			this.onInputCallback = (submission: UserInputSubmission) => {
+			this.onInputCallback = (submission: clipboardInput.UserInputSubmission) => {
 				this.onInputCallback = undefined;
 				resolve(submission);
 			};
@@ -2178,7 +2174,7 @@ export class InteractiveMode {
 			this.draftGeneration++;
 			// During compaction only extension commands run immediately. Streaming prompts process them normally.
 			if (this.session.isCompacting && this.queuedMessages.isExtensionCommand(text)) {
-				this.editor.addToHistory?.(text);
+				this.editor.addToHistory?.(text, pasted);
 				this.editor.setText("");
 				try {
 					await this.session.prompt(text);

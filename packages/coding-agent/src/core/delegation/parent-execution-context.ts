@@ -38,13 +38,6 @@ import type { RunToolManifests } from "../autonomy-status/tool-manifest.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import type { PathAliasTable } from "../context/path-alias-table.ts";
 import type { RouteChoiceJudge } from "../expert-routing/system-one-choice.ts";
-import type {
-	HmoeIndependence,
-	HmoePreference,
-	HmoePreset,
-	HmoeTeamStrategy,
-	HmoeWeights,
-} from "../expert-routing/vocabulary.ts";
 import type { MachineFacts } from "../fleet/capacity/machine-room.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { HostRequirementChecks } from "../goals/session-requirement-check.ts";
@@ -70,20 +63,19 @@ import type { CredentialExposureBoundary } from "../secrets/credential-exposure-
 import type {
 	ModelCapabilitySettings,
 	ModelFavorite,
-	ModelRouterPoolPreference,
-	ModelRouterSelectionMode,
+	ResolvedCompactionSettings,
 	ResolvedEdgeSettings,
 	ResolvedFleetSettings,
+	ResolvedMemoryRetrievalSettings,
+	ResolvedModelRouterSettings,
 	ResolvedProviderAdmissionSettings,
+	ResolvedSystemOneSettings,
 	ResolvedWorkerDelegationSettings,
-	SystemOneSettings,
-	ThinkingLevel,
 	WorkerAccountRouting,
 	WorkerThinkingPolicy,
 } from "../settings/settings-schema.ts";
 import type { ResolvedWorkerOutcomeSettings } from "../settings/worker-outcome-settings.ts";
 import type { WorkerProgressObservation } from "../supervision/worker-supervision-coordinator.ts";
-import type { SystemOneProviderChoice } from "../system-one/access.ts";
 import type { SystemOneSessionSource } from "../system-one/session-source.ts";
 import type { ToolkitScript } from "../toolkit/script-registry.ts";
 import type { NestedCallPurpose } from "../tools/nested-tool-call.ts";
@@ -104,52 +96,18 @@ export interface ParentExecutionSettingsSource {
 	 * each decision, so a change is what re-decides the starts that were queued under the old ones.
 	 */
 	subscribeChanges(listener: () => void): () => void;
-	getCompactionSettings(): {
-		enabled: boolean;
-		reserveTokens: number;
-		keepRecentTokens: number;
-		triggerPercent: number;
-	};
+	getCompactionSettings(): ResolvedCompactionSettings;
 	getEdgeSettings(): ResolvedEdgeSettings;
 	getFleetSettings(): ResolvedFleetSettings;
 	/** The provider gate's policy; the fleet reads its per-provider limits to clamp an account's window. */
 	getProviderAdmissionSettings(): ResolvedProviderAdmissionSettings;
-	getMemoryRetrievalSettings(): {
-		enabled: boolean;
-		maxResults: number;
-		includeInPrompt: boolean;
-		allowExternalEgress: boolean;
-	};
+	getMemoryRetrievalSettings(): ResolvedMemoryRetrievalSettings;
 	getModelCapabilitySettings(): Required<ModelCapabilitySettings>;
 	getModelFavorites(): ModelFavorite[];
-	getModelRouterSettings(): {
-		enabled: boolean;
-		selectionMode: ModelRouterSelectionMode;
-		poolPreference: ModelRouterPoolPreference;
-		cheapModel?: string;
-		mediumModel?: string;
-		expensiveModel?: string;
-		learningModel?: string;
-		executorModel?: string;
-		fitnessGate: boolean;
-		cheapThinking?: ThinkingLevel;
-		mediumThinking?: ThinkingLevel;
-		expensiveThinking?: ThinkingLevel;
-		executorThinking?: ThinkingLevel;
-		hmoePreset?: HmoePreset;
-		hmoeTeamStrategy?: HmoeTeamStrategy;
-		hmoeIndependence?: HmoeIndependence;
-		hmoePreference?: HmoePreference;
-		hmoeWeights?: HmoeWeights;
-	};
+	getModelRouterSettings(): ResolvedModelRouterSettings;
 	getProfileRegistry(): ProfileRegistry;
 	getProjectContextFiles(): "on-demand" | "off";
-	getSystemOneSettings(): {
-		enabled: boolean;
-		provider: SystemOneProviderChoice;
-		loopMode?: SystemOneSettings["loopMode"];
-		completionProfile?: SystemOneSettings["completionProfile"];
-	};
+	getSystemOneSettings(): ResolvedSystemOneSettings;
 	getToolkitScripts(): ToolkitScript[];
 	getWorkerAccountRouting(): WorkerAccountRouting;
 	getWorkerDelegationSettings(): ResolvedWorkerDelegationSettings;

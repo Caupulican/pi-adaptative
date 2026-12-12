@@ -13,7 +13,7 @@ import { resolveProviderRequestOptions, resolveRequestPreflightMaxTokens } from 
 import { sealSystemPrompt } from "../kernel/sealed-directives.ts";
 import type { SessionManager } from "../kernel/session/session-manager.ts";
 import type { AgentMessage, ThinkingLevel } from "../kernel/types.ts";
-import { combineUsage } from "../kernel/usage.ts";
+import { combineUsage, createEmptyUsage } from "../kernel/usage.ts";
 import { isolatedReviewReasoning } from "./agent-session-agent-hooks.ts";
 import {
 	computeLaneAffinityKey,
@@ -1529,11 +1529,12 @@ export class ReflectionController {
 			opts.laneKind ?? DEFAULT_ISOLATED_LANE_KIND,
 		);
 		try {
-			// Fresh, isolated context: explicit messages, caller-owned tools only, nothing from the main session.
+			// The child loop appends its own prompts and a wire request supplies its own context.
+			// Only a planned one-shot request needs a combined snapshot before callbacks run.
 			const history = opts.history ?? [];
 			const context: AgentContext = {
 				systemPrompt: opts.systemPrompt,
-				messages: [...history, ...opts.messages],
+				messages: opts.tools !== undefined || opts.requestContext ? history : [...history, ...opts.messages],
 				tools: opts.tools ?? [],
 			};
 
@@ -1643,14 +1644,10 @@ export class ReflectionController {
 						else reportRunaway?.(event);
 					};
 				}
-				const childContext: AgentContext = {
-					systemPrompt: opts.systemPrompt,
-					messages: history,
-					tools: [...opts.tools],
-				};
+				context.tools = [...opts.tools];
 				const messages = await runAgentLoop(
 					opts.messages,
-					childContext,
+					context,
 					loopConfig,
 					async (event) => {
 						// KNOWN TYPE GAP, not an oversight: `event.message` is `AgentMessage` (the kernel),
@@ -1768,17 +1765,9 @@ export class ReflectionController {
 			const stream = await startAgentProviderRequest(context, loopConfig, opts.signal, agent.streamFn);
 			const result = await stream.result();
 			await opts.onMessage?.(result);
-			const usage: Usage = result.usage ?? {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			};
 			return {
 				text: assistantResultText(result),
-				usage,
+				usage: result.usage ?? createEmptyUsage(),
 				stopReason: result.stopReason,
 				...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
 				messages: [...history, ...opts.messages, result],

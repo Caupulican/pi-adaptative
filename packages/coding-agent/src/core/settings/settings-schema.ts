@@ -33,6 +33,10 @@ export interface CompactionSettings {
 	};
 }
 
+export type ResolvedCompactionSettings = Required<
+	Pick<CompactionSettings, "enabled" | "reserveTokens" | "keepRecentTokens" | "triggerPercent">
+>;
+
 export interface ScoutSettings {
 	enabled?: boolean; // default: false
 	model?: string; // default: "auto" — resolve an installed FastContext model, else return unavailable from the tool
@@ -66,6 +70,8 @@ export interface SystemOneSettings {
 	completionProfile?: "mechanical" | "mechanical_plus_reviewer" | "semantic_enhanced" | "system_one_required";
 }
 
+export type ResolvedSystemOneSettings = SystemOneSettings & Required<Pick<SystemOneSettings, "enabled" | "provider">>;
+
 export type { ContextGcSettings, SemanticMemoryGcSettings } from "../context-gc.ts";
 
 /**
@@ -97,6 +103,10 @@ export interface MemoryRetrievalSettings {
 	allowExternalEgress?: boolean; // default: false -- explicit opt-in for raw query egress
 	history?: MemoryHistorySettings;
 }
+
+export type ResolvedMemoryRetrievalSettings = Required<
+	Pick<MemoryRetrievalSettings, "enabled" | "maxResults" | "includeInPrompt" | "allowExternalEgress">
+>;
 
 /** Opt-in memory history hierarchy (summaries of captured history plus a bounded history frontier). */
 export interface MemoryHistorySettings {
@@ -279,6 +289,9 @@ export interface ModelRouterSettings {
 	hmoePreference?: HmoePreference;
 	hmoeWeights?: HmoeWeights;
 }
+
+export type ResolvedModelRouterSettings = ModelRouterSettings &
+	Required<Pick<ModelRouterSettings, "enabled" | "selectionMode" | "poolPreference" | "fitnessGate">>;
 
 /** The host proof sheet shown with every finished result (a goal completion, a worker result, a plan result). */
 export interface ProofSheetSettings {
