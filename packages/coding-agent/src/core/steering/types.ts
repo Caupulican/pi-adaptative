@@ -4,6 +4,7 @@
  */
 
 import type { SemanticEvaluationOccupancy } from "../decision/engine.ts";
+import type { Consequence } from "../decision/primitives.ts";
 import type { AuthorityKind } from "../system-one/authority-line.ts";
 
 export class SystemOneSteeringUnavailableError extends Error {
@@ -42,15 +43,17 @@ export class SteeringProtocolError extends Error {
 	}
 }
 
+/** All judgment paths look up the same fully bound request. */
 export interface CertificateLookupQuery {
+	readonly request: SteeringCheckpointRequest;
 	readonly objectiveId: string;
-	readonly checkpointId: string;
 	readonly stateDigest: string;
 	readonly evidenceRevision: number;
-	readonly policyDigest?: string;
-	readonly programDigest?: string;
-	readonly provider?: string;
-	readonly model?: string;
+	readonly consequence: Consequence;
+	readonly policyDigest: string;
+	readonly programDigest: string;
+	readonly provider: string;
+	readonly model: string;
 }
 
 export type SteeringCheckpointId =
@@ -119,7 +122,7 @@ export interface SteeringCheckpointRequest {
 	readonly workUnitId?: string | null;
 	readonly state: unknown;
 	readonly evidenceRevision?: number;
-	readonly consequence?: "low" | "medium" | "high" | "critical";
+	readonly consequence?: Consequence;
 	readonly parentCertificateIds?: readonly string[];
 	readonly signal?: AbortSignal;
 	readonly occupancy?: SemanticEvaluationOccupancy;
@@ -171,6 +174,8 @@ export interface SteeringCertificate {
 	readonly checkpoint_id: string;
 	readonly state_digest: string;
 	readonly evidence_revision: number;
+	/** Legacy records without a confidence floor remain readable, but cannot authorize reuse. */
+	readonly consequence?: Consequence;
 	readonly policy: SteeringCertificatePolicyRef;
 	readonly question_pack: SteeringCertificateQuestionPackRef;
 	readonly engine: SteeringCertificateEngineRef;

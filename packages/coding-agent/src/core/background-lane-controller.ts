@@ -708,15 +708,8 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	}
 
 	/**
-	 * Backfills a durable notification for every record about to be flushed, through the SAME durable notification store
-	 * `_getWorkerLifecycle()` already replays from on construction (`getPendingTerminalNotifications()` /
-	 * `markNotificationsDelivered()`) -- not a new persistence subsystem. `WorkerLifecycle.getTerminalNotification()` is
-	 * idempotent (it reuses an existing durable entry for the same laneId/attemptId or creates exactly one), so calling
-	 * it for a record that already has a durable notification is a safe no-op. Without this, a
-	 * "transient:<laneId>:<completedAt>" record (recorded without a durableNotificationId — e.g. because no attempt was
-	 * resolvable at record time) has no trace in the durable ledger at all: if it's still stuck behind an unresolved
-	 * notify() when the process restarts, the replay on the next construction can only find what was durably enqueued,
-	 * so it would be lost instead of replayed.
+	 * Backfill a transient terminal through the lifecycle's idempotent outbox before delivery. A restart can only
+	 * replay a stalled handoff if the ledger already holds the notification for its exact attempt.
 	 */
 	private _ensureDurableNotification(record: Pick<LaneRecord, "laneId" | "attemptId">): string | undefined {
 		// A record that names its generation binds to that generation's outbox entry, never the lane's latest.
@@ -913,9 +906,13 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 		return this._getManagedLaneController().resolve(callerLaneId);
 	}
 
+	get hasPendingWorkerHandoff(): boolean {
+		return !!(this._workerNotifications?.hasActivity || this._workers?.hasPendingOutcomeFollowUp);
+	}
+
 	/** Poll only loaded work. Observing settlement must never start a worker or trigger recovery. */
 	get hasActivity(): boolean {
-		if (this._workerNotifications?.hasActivity) return true;
+		if (this.hasPendingWorkerHandoff) return true;
 		const active = (lane: LaneRecord) => isActiveLaneStatus(lane.status);
 		if (this._cachedLaneRecords && (this._workers || !this._workerLifecycle))
 			return this._cachedLaneRecords.some(active);

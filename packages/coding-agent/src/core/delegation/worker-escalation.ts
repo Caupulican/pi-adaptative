@@ -279,18 +279,12 @@ export class WorkerEscalation {
 		this.deps = deps;
 	}
 
-	follow(outcome: Outcome): void {
-		if (this.deps.signal.aborted) return;
-		if (outcome.nextAction.kind === "host_check")
-			// A check never rejects; reading the goal or recording what ran can, and this run is not awaited, so its failure
-			// is logged as a rung placement's is.
-			void this.runChecks(outcome, outcome.nextAction.requirementIds).catch((error: unknown) =>
-				harnessLog.warn("escalation", "running host requirement checks after a worker attempt failed", {
-					outcomeId: outcome.outcomeId,
-					error: error instanceof Error ? error.message : String(error),
-				}),
-			);
-		else if (outcome.nextAction.kind === "rerun_uncovered") void this.placeRung(outcome, outcome.nextAction);
+	/** Select synchronously so the session can own the wait before the recorder's write returns. */
+	actionFor(outcome: Outcome): (() => Promise<void>) | undefined {
+		const action = outcome.nextAction;
+		if (action.kind === "host_check") return () => this.runChecks(outcome, action.requirementIds);
+		if (action.kind === "rerun_uncovered") return () => this.placeRung(outcome, action);
+		return undefined;
 	}
 
 	/** E12: run each listed requirement's host check once for the attempt, then re-record the outcome with the results. */

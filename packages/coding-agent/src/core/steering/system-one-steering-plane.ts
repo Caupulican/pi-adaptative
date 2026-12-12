@@ -6,7 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { AccountingOrigin } from "../cost/accounting-evidence.ts";
-import type { SemanticDecisionEngine, SemanticEvaluationOccupancy } from "../decision/engine.ts";
+import type { SemanticDecisionEngine } from "../decision/engine.ts";
 import type { DecisionEngineRouter } from "../decision/engine-router.ts";
 import { TypeSafeSystemOneDecisionEngine } from "../decision/engines/typesafe-system-one-engine.ts";
 import type { DecisionEvaluation } from "../decision/evaluation.ts";
@@ -40,6 +40,7 @@ import {
 } from "./policy.ts";
 import { compileDecisionProgramForCheckpoint, readAdaptationTier, readObjectiveWorkClass } from "./programs.ts";
 import {
+	type CertificateLookupQuery,
 	type SteeringCertificate,
 	type SteeringCheckpointRequest,
 	type SteeringDirective,
@@ -116,7 +117,7 @@ export class SystemOneSteeringPlane {
 	 * it is never read across calls.
 	 */
 	private openDoubts: string[] = [];
-	/** Evidence passes already requested per (objective, task, checkpoint, evidence revision). */
+	/** Evidence passes requested for the same scope, checkpoint, revision and confidence floor. */
 	private readonly gatherCounts = new Map<string, number>();
 	/** The trace each recent certificate's evaluation carries, so the decision's owner can add its own gates. */
 	private readonly certificateTraces = new Map<string, { evaluationId: string; trace: SemanticDecisionTrace }>();
@@ -728,31 +729,11 @@ export class SystemOneSteeringPlane {
 	async evaluate(
 		requestOrCheckpointId: SteeringCheckpointRequest | string,
 		state?: unknown,
-		options: {
-			objectiveId?: string;
-			taskId?: string;
-			workUnitId?: string;
-			evidenceRevision?: number;
-			consequence?: "low" | "medium" | "high" | "critical";
-			parentCertificateIds?: readonly string[];
-			signal?: AbortSignal;
-			occupancy?: SemanticEvaluationOccupancy;
-		} = {},
+		options: CheckpointOptions = {},
 	): Promise<SteeringResult> {
-		const request: SteeringCheckpointRequest =
+		const request =
 			typeof requestOrCheckpointId === "string"
-				? {
-						checkpointId: requestOrCheckpointId,
-						state,
-						objectiveId: options.objectiveId,
-						taskId: options.taskId,
-						workUnitId: options.workUnitId,
-						evidenceRevision: options.evidenceRevision,
-						consequence: options.consequence,
-						parentCertificateIds: options.parentCertificateIds,
-						signal: options.signal,
-						occupancy: options.occupancy,
-					}
+				? certificateRequest(requestOrCheckpointId, state, options)
 				: requestOrCheckpointId;
 		const bound = this.bindCheckpoint(request);
 		const cached = this.cachedResult(bound);
@@ -849,16 +830,7 @@ export class SystemOneSteeringPlane {
 
 	/** A certificate already issued under the full key binding, with its directive recomposed. */
 	private cachedResult(bound: BoundCheckpoint): SteeringResult | undefined {
-		const existing = this.certificates.findCurrent({
-			objectiveId: bound.objectiveId,
-			checkpointId: bound.request.checkpointId,
-			stateDigest: bound.stateDigest,
-			evidenceRevision: bound.evidenceRevision,
-			policyDigest: bound.policyDigest,
-			programDigest: bound.programDigest,
-			provider: bound.provider,
-			model: bound.model,
-		});
+		const existing = this.certificates.findCurrent(bound);
 		if (!existing) return undefined;
 		return {
 			certificate: existing,
@@ -1077,6 +1049,7 @@ export class SystemOneSteeringPlane {
 			checkpoint_id: request.checkpointId,
 			state_digest: stateDigest,
 			evidence_revision: evidenceRevision,
+			consequence,
 			policy: {
 				id: STEERING_POLICY_ID,
 				version: this.policy.version,
@@ -1237,9 +1210,15 @@ export class SystemOneSteeringPlane {
 				!result.certificate.failed_semantic_predicates?.length
 			)
 				return result.certificate;
-			const objectiveId = options.objectiveId ?? "obj_default";
-			const evidenceRevision = options.evidenceRevision ?? 1;
-			const key = `${objectiveId}\u0000${options.taskId ?? ""}\u0000${checkpointId}\u0000${evidenceRevision}`;
+			const cert = result.certificate;
+			const key = JSON.stringify([
+				cert.objective_id,
+				cert.task_id,
+				cert.work_unit_id,
+				checkpointId,
+				cert.evidence_revision,
+				cert.consequence,
+			]);
 			const gatherCount = this.gatherCounts.get(key) ?? 0;
 			this.gatherCounts.set(key, gatherCount + 1);
 			if (decideByAuthority(authority, "ambiguous", gatherCount).action === "proceed_with_doubt") {
@@ -1260,44 +1239,27 @@ export class SystemOneSteeringPlane {
 	}
 }
 
-interface RequireCertificateOptions {
-	objectiveId?: string;
-	taskId?: string;
-	workUnitId?: string;
-	evidenceRevision?: number;
-	consequence?: Consequence;
-	parentCertificateIds?: readonly string[];
-	signal?: AbortSignal;
-	occupancy?: SemanticEvaluationOccupancy;
+type CheckpointOptions = Omit<SteeringCheckpointRequest, "checkpointId" | "state">;
+interface RequireCertificateOptions extends CheckpointOptions {
 	requirePass?: boolean;
 }
 
-/** A checkpoint request bound to its program and to every key its certificate is cached under. */
-interface BoundCheckpoint {
-	readonly request: SteeringCheckpointRequest;
+interface BoundCheckpoint extends CertificateLookupQuery {
 	readonly program: DecisionProgram;
-	readonly stateDigest: string;
-	readonly programDigest: string;
-	readonly policyDigest: string;
-	readonly model: string;
-	readonly provider: string;
-	readonly consequence: Consequence;
-	readonly objectiveId: string;
-	readonly evidenceRevision: number;
 }
 
 function certificateRequest(
 	checkpointId: string,
 	state: unknown,
-	options: RequireCertificateOptions,
+	options: CheckpointOptions,
 ): SteeringCheckpointRequest {
 	return {
 		checkpointId,
-		objectiveId: options.objectiveId ?? "obj_default",
+		objectiveId: options.objectiveId,
 		taskId: options.taskId,
 		workUnitId: options.workUnitId,
 		state,
-		evidenceRevision: options.evidenceRevision ?? 1,
+		evidenceRevision: options.evidenceRevision,
 		consequence: options.consequence,
 		parentCertificateIds: options.parentCertificateIds,
 		// The abort reaches the engine: an aborted checkpoint settles as cancelled, not failed.

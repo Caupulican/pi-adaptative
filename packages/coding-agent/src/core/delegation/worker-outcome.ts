@@ -792,9 +792,10 @@ export function aggregateOutcomes(
 // Subscribers: notified after an outcome is durably recorded.
 // ---------------------------------------------------------------------------------------------------------------------
 
-const outcomeListeners = new Set<(outcome: Outcome) => void>();
+type OutcomeListener = (outcome: Outcome, sessionId: string) => void;
+const outcomeListeners = new Set<OutcomeListener>();
 
-export function subscribeOutcomes(listener: (outcome: Outcome) => void): () => void {
+export function subscribeOutcomes(listener: OutcomeListener): () => void {
 	outcomeListeners.add(listener);
 	return () => {
 		outcomeListeners.delete(listener);
@@ -802,10 +803,10 @@ export function subscribeOutcomes(listener: (outcome: Outcome) => void): () => v
 }
 
 /** Called by the recorder after the outcome is committed; a listener's failure never reaches the writer. */
-export function publishOutcome(outcome: Outcome): void {
+export function publishOutcome(outcome: Outcome, sessionId: string): void {
 	for (const listener of [...outcomeListeners]) {
 		try {
-			listener(outcome);
+			listener(outcome, sessionId);
 		} catch (error) {
 			harnessLog.warn("outcomes", "an outcome subscriber failed", () => ({
 				outcomeId: outcome.outcomeId,

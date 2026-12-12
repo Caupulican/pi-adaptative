@@ -344,7 +344,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 				}
 				if (world.git.refSha("refs/heads/main") !== mainBeforeRefusal) throw new Error("a refused land moved main");
 				// The owner-level opt-out, recorded per land event, then the positive land runs with the gate off.
-				world.settingsManager.applyOverrides({ worktreeSync: { gate: "off" } });
+				created.settingsManager.applyOverrides({ worktreeSync: { gate: "off" } });
 			},
 		),
 		{
@@ -483,7 +483,11 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		},
 	);
 
-	const created = await world.createRootSession("root", { sessionManager: world.createSessionManager() });
+	// The owner drives each worktree step explicitly, including the repair after the worker handoff.
+	const created = await world.createRootSession("root", {
+		sessionManager: world.createSessionManager(),
+		settings: { autonomy: { goalAutoContinue: false } },
+	});
 	const session = created.session;
 	rootSession = session;
 	trace.mark("root", "session.created");
@@ -1059,7 +1063,10 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 			idempotencyKey: "late-repair-1",
 		},
 	);
-	expect(repair.started, "the follow-up admits a new turn on the same persistent agent").toBe(true);
+	expect(
+		repair.started,
+		`the follow-up admits a new turn on the same persistent agent (skipReason=${repair.skipReason}, steering=${repair.steering})`,
+	).toBe(true);
 	lateRepairTaskId = repair.record?.laneId;
 	if (lateRepairTaskId === undefined) throw new Error("the follow-up admitted no task");
 	await withDeadline(trace, "repair edit starts", lateRepairStarted.promise, 60_000);
@@ -1798,7 +1805,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	// E12 (executed worktree gate): a lane lands only through the gate command run in its worktree at its exact tip. A refused
 	// gate leaves main unchanged; a tip that moves while the gate runs is refused, not merged; a gate that passes at the
 	// unchanged tip lands it. The gate command is the owner's trusted setting, run by the shell port.
-	world.settingsManager.applyOverrides({ worktreeSync: { gate: "on", gateCommand: E12_GATE } });
+	created.settingsManager.applyOverrides({ worktreeSync: { gate: "on", gateCommand: E12_GATE } });
 	world.provider.enqueue(
 		"root",
 		calls("e12-create", [
@@ -2240,7 +2247,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		},
 	});
 	// The gate stays on for both persistence landings: each runs its scripted gate command at the tested tip before the epoch fails.
-	world.settingsManager.applyOverrides({ worktreeSync: { gate: "on", gateCommand: E12_GATE } });
+	created.settingsManager.applyOverrides({ worktreeSync: { gate: "on", gateCommand: E12_GATE } });
 	world.systemOne.enterPhase(
 		"e12-persist",
 		{
@@ -2485,7 +2492,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		epoch: (epochAfterReconcile ?? 0) + 1,
 		mainSha: ambiguousTip,
 	});
-	world.settingsManager.applyOverrides({ worktreeSync: { gate: "off" } });
+	created.settingsManager.applyOverrides({ worktreeSync: { gate: "off" } });
 	trace.mark("root", "e12.persisted");
 	world.systemOne.enterPhase(
 		"complete",

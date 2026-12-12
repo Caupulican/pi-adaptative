@@ -14,6 +14,7 @@
 		"packages/coding-agent/test/request-only-context.test.ts",
 		"packages/coding-agent/test/retained-verification-findings.test.ts",
 		"packages/coding-agent/test/review-loop.test.ts",
+		"packages/coding-agent/test/session-work-state.test.ts",
 		"packages/coding-agent/test/verification-obligations.test.ts",
 		"packages/coding-agent/test/verify-commands.test.ts"
 	],

@@ -334,6 +334,7 @@ function describeReapedWorkerProcesses(laneId: string, processes: readonly strin
 }
 
 export interface WorkerDelegationControllerDeps extends ParentExecutionContext {
+	onBackgroundActivity?(): void;
 	createBotMessageDirectory?(senderAgentId: string, attemptId: string): BotMessageDirectory;
 	isRecoveryReady?(): boolean;
 	/** The subscription allowance the fleet's room reads per worker account; absent leaves that term unbounded. */
@@ -703,6 +704,8 @@ export class WorkerDelegationController {
 			goalState: () => this.deps.getGoalStateSnapshot(),
 			cwd: () => this.deps.getCwd(),
 			signal: this.workerAbort.signal,
+			retainCompletion: (work) => this.retainWorkerCompletion(work),
+			onActivityChanged: deps.onBackgroundActivity,
 			laneAt: (directory) => lanePlacementAt(this.laneIsolation, directory),
 			requirementChecks: this.deps.requirementChecks,
 		});
@@ -1134,13 +1137,8 @@ export class WorkerDelegationController {
 		return this.withWaitReasons(this.lifecycle.getRecords());
 	}
 
-	/** Process-local worker records for the shared terminal notifier; never triggers durable recovery. */
-	getLoadedRecords(): LaneRecord[] {
-		return this.withWaitReasons(this.lifecycle.getRecords());
-	}
-
-	markNotificationsDelivered(notificationIds: readonly string[]): void {
-		this.lifecycle.markNotificationsDelivered(notificationIds);
+	get hasPendingOutcomeFollowUp(): boolean {
+		return this.outcomeFollowUp.hasActivity;
 	}
 
 	/**

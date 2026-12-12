@@ -5,10 +5,11 @@ import { describe, expect, it } from "vitest";
 import { createLaneToolSurface, type LaneToolSurface } from "../src/core/autonomy/lane-tool-surface.ts";
 import type { SessionConfinement } from "../src/core/autonomy/session-confinement.ts";
 import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
-import { authorityDigest, placementOf, WorkerEscalation } from "../src/core/delegation/worker-escalation.ts";
+import { authorityDigest, placementOf } from "../src/core/delegation/worker-escalation.ts";
 import { buildWorkerExecutionPlan } from "../src/core/delegation/worker-execution-policy.ts";
 import { relocatedInto, WorkerLaneIsolation } from "../src/core/delegation/worker-lane-isolation.ts";
-import type { Outcome } from "../src/core/delegation/worker-outcome-contract.ts";
+import { type Outcome, publishOutcome } from "../src/core/delegation/worker-outcome.ts";
+import { WorkerOutcomeFollowUp } from "../src/core/delegation/worker-outcome-follow-up.ts";
 import {
 	type WorkerLanePlacement,
 	type WorkerScopeHost,
@@ -29,6 +30,7 @@ import {
 import type { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
 import { resolveWorkerDelegationSettings } from "../src/core/settings/worker-delegation-settings.ts";
+import { resolveWorkerOutcomeSettings } from "../src/core/settings/worker-outcome-settings.ts";
 import { releaseLane, type WorktreeSyncEngineDeps } from "../src/core/worktree-sync/git-engine.ts";
 import { readLane, syncStorePaths, writeLane } from "../src/core/worktree-sync/store.ts";
 import { findLaneByDirectory } from "../src/core/worktree-sync/worker-lane.ts";
@@ -613,7 +615,7 @@ describe("worktree lane escalation authority digest and read scope", () => {
 		expect(outsideLeakDigest).not.toBe(digest1);
 	});
 
-	it("pins lane-root readScope relatively so a fresh focused lane relocates cleanly and preserves authorityDigest", async () => {
+	it.each([false, true])("owns a focused rerun through placement with pinned authority (abort=%s)", async (abort) => {
 		const modelBinding = { provider: "openai", modelId: "gpt-4o", thinkingLevel: "off" } as const;
 		const originContract: WorkerExecutionContract = {
 			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
@@ -686,11 +688,21 @@ describe("worktree lane escalation authority digest and read scope", () => {
 		} as unknown as TaskRuntimeProjection;
 
 		let capturedDispatch: FleetDispatch | undefined;
-		let markPrepared!: () => void;
-		const prepared = new Promise<void>((resolvePromise) => {
-			markPrepared = resolvePromise;
-		});
-		const escalation = new WorkerEscalation({
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const stop = new AbortController();
+		const retained: Promise<void>[] = [];
+		const activity: boolean[] = [];
+		const admissions: boolean[] = [];
+		const sessionId = "focused-rerun";
+		const followUp: WorkerOutcomeFollowUp = new WorkerOutcomeFollowUp({
+			sessionId,
+			agentDir: checkoutRoot,
+			models: { find: () => undefined, isUsingSubscription: () => false },
+			settings: () => resolveWorkerOutcomeSettings({ learning: { enabled: false } }),
+			recorder: { record: () => undefined, useLadderContext: () => () => {} },
+			retainCompletion: (work) => retained.push(work),
+			onActivityChanged: () => activity.push(followUp.hasActivity),
 			laneAt: async () => ({ isLane: true, root: lane1Root }),
 			runtime: {
 				getSnapshot: () => snapshot,
@@ -699,22 +711,19 @@ describe("worktree lane escalation authority digest and read scope", () => {
 			fleet: {
 				prepare: async (dispatch) => {
 					capturedDispatch = dispatch;
-					markPrepared();
+					preparing.resolve();
+					await release.promise;
+					return { kind: "prepared" };
+				},
+				admit: () => {
+					admissions.push(followUp.hasActivity);
 					return { kind: "refused", reason: "ceiling", blocker: "capacity_unavailable", detail: "test-stop" };
 				},
-				admit: () => ({
-					kind: "refused",
-					reason: "ceiling",
-					blocker: "capacity_unavailable",
-					detail: "test-stop",
-				}),
 			},
 			goalState: () => undefined,
 			cwd: () => checkoutRoot,
-			recordChecks: () => {},
 			requirementChecks: {} as HostRequirementChecks,
-			recordRefusal: () => {},
-			signal: new AbortController().signal,
+			signal: stop.signal,
 		});
 		const outcome: Outcome = {
 			v: 1,
@@ -759,8 +768,27 @@ describe("worktree lane escalation authority digest and read scope", () => {
 			recordedAt: "2026-01-01T00:00:00.000Z",
 		};
 
-		escalation.follow(outcome);
-		await prepared;
+		snapshot.tasks["task-1"]!.outcome = outcome;
+		try {
+			publishOutcome(outcome, "another-session");
+			expect(followUp.hasActivity).toBe(false);
+			publishOutcome(outcome, sessionId);
+			expect(activity).toEqual([true]);
+			await preparing.promise;
+			publishOutcome(outcome, sessionId);
+			await retained[1];
+			expect(activity).toEqual([true]);
+			expect(followUp.hasActivity).toBe(true);
+			if (abort) stop.abort();
+			expect(followUp.hasActivity).toBe(true);
+			release.resolve();
+			await Promise.all(retained);
+			expect(admissions).toEqual(abort ? [] : [true]);
+			expect(activity).toEqual([true, false]);
+		} finally {
+			stop.abort();
+			release.resolve();
+		}
 		if (!capturedDispatch?.escalation) throw new Error("expected escalation dispatch to be prepared");
 
 		expect(capturedDispatch.escalation.pinned.freshLaneWorkspace).toBe("src");

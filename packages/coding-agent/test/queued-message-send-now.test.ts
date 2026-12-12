@@ -13,7 +13,6 @@ import { ModelRouterController } from "../src/core/model-router-controller.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import type { Agent } from "../src/kernel/agent.ts";
 import { ownerInputIdOf } from "../src/kernel/owner-input-stamp.ts";
 import {
 	captureSessionAppendIdentity,
@@ -26,24 +25,17 @@ import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 import { QueuedMessageController, type QueuedMessageHost } from "../src/modes/interactive/queued-message-controller.ts";
 
-// Exercise the synchronous custody contract with an explicit tool consumer. Ordinary
-// prompts go straight to foreground recovery and cannot select a script from owner text.
+// The consumer is explicit. Normal prompts never select a script from owner text.
 async function runToolkitHit(
-	deps: { agent: Agent; persistMessage(message: Message): void },
-	script: string,
+	execute: (() => Promise<unknown>) | undefined,
+	persist: (message: Message) => void,
 	messages: readonly AgentMessage[],
-	signal?: AbortSignal,
 	onDispatched?: () => void,
 ) {
-	const tool = deps.agent.state.tools.find((candidate) => candidate.name === "run_toolkit_script");
-	if (!tool) return;
-	for (const message of messages) {
-		if (message.role !== "user") continue;
-		deps.persistMessage(message);
-		deps.agent.appendMessage(message);
-	}
+	if (!execute) return;
+	for (const message of messages) if (message.role === "user") persist(message);
 	onDispatched?.();
-	await tool.execute("synthetic-toolkit", { script }, signal);
+	await execute();
 }
 
 function createQueuedHost(
@@ -253,28 +245,14 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 			details: { exitCode: 0 },
 		}));
 		const tools = [{ name: "run_toolkit_script", execute }];
-		const mockAgent = {
-			state: { tools, messages: [] as unknown[] },
-			appendMessage: vi.fn((message: unknown) => {
-				mockAgent.state.messages.push(message);
-			}),
-		};
-		const toolkitDeps = {
-			agent: mockAgent as never,
-			persistMessage: (message: unknown) => {
-				persisted.push(message);
-			},
-		};
-
 		const fixture = createQueuedHost(async (text, options) => {
 			options?.preflightResult?.(true);
 			// Simulate before_agent_start removing run_toolkit_script before toolkit execution.
 			tools.length = 0;
 			await runToolkitHit(
-				toolkitDeps,
-				"deploy",
+				tools.find((tool) => tool.name === "run_toolkit_script")?.execute,
+				(message) => persisted.push(message),
 				[{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }],
-				undefined,
 				options?.onDispatched,
 			);
 			options?.onEnded?.({ state: "cancelled", reason: "toolkit tool removed" });
@@ -289,22 +267,14 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 		expect(fixture.errors).toEqual([]);
 
 		// Pre-persistence failure inside runToolkitHit must NOT invoke onDispatched, so Send Now restores the draft.
-		const failingDeps = {
-			agent: {
-				state: { tools: [{ name: "run_toolkit_script", execute }], messages: [] as unknown[] },
-				appendMessage: vi.fn(),
-			} as never,
-			persistMessage: () => {
-				throw new Error("disk full before persistence");
-			},
-		};
 		const failFixture = createQueuedHost(async (text, options) => {
 			options?.preflightResult?.(true);
 			await runToolkitHit(
-				failingDeps,
-				"deploy",
+				execute,
+				() => {
+					throw new Error("disk full before persistence");
+				},
 				[{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }],
-				undefined,
 				options?.onDispatched,
 			);
 		});
@@ -484,17 +454,7 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 			isExplicitModel: true,
 			systemOneEnabled: false,
 			tools: [],
-			customTools: [
-				{
-					name: "run_toolkit_script",
-					label: "run_toolkit_script",
-					description: "Run toolkit script",
-					parameters: {} as never,
-					execute: executeToolkit,
-				},
-			],
 		});
-		session.setActiveToolsByName(["run_toolkit_script"]);
 		let appendMode:
 			| "pre_commit_error"
 			| "pre_commit_ordinary"
@@ -509,16 +469,15 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 		const ordinary = recovery.runAgentPrompt.bind(recovery);
 		const consumer = vi.spyOn(recovery, "runAgentPrompt").mockImplementation(async (...args) => {
 			if (appendMode.includes("ordinary")) return ordinary(...args);
-			const [messages, , signal, onDispatched] = args;
+			const [messages, , , onDispatched] = args;
 			try {
 				await runToolkitHit(
-					{
-						agent: session.agent,
-						persistMessage: (message) => session["_foregroundLifecycle"].appendMessage(message),
+					executeToolkit,
+					(message) => {
+						session["_foregroundLifecycle"].appendMessage(message);
+						session.agent.appendMessage(message);
 					},
-					"deploy",
 					Array.isArray(messages) ? messages : [messages],
-					signal,
 					onDispatched,
 				);
 			} finally {
@@ -623,6 +582,7 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 
 			appendMode = "pre_commit_error";
 			const preCommit = await runSendNow();
+			expect(preCommit.errors.join(" ")).toContain("disk full before commit");
 			expect(preCommit.editorText).toContain("steer me");
 			expect(preCommit.dispatchCount).toBe(0);
 
@@ -649,7 +609,7 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 
 			appendMode = "committed_error";
 			const committedErr = await runSendNow();
-			expect(committedErr.editorText).toBe("");
+			expect(committedErr.editorText, committedErr.errors.join(" ")).toBe("");
 			expect(committedErr.dispatchCount).toBe(1);
 
 			appendMode = "uncertain";

@@ -9,6 +9,7 @@
 import "./fixtures/harness/builtin-install.ts";
 import { describe, expect, it } from "vitest";
 import { canonicalPathScopeIdentity } from "../src/core/autonomy/path-scope.ts";
+import { workerMachinePathRoots } from "../src/core/delegation/worker-machine-scope.ts";
 import { JOURNEY_1_MODE_BUDGET_MS, runJourney1 } from "./fixtures/harness/journeys/journey-1.ts";
 import { VirtualFileSystem } from "./fixtures/harness/virtual-io.ts";
 
@@ -16,8 +17,13 @@ it.skipIf(process.platform !== "win32")(
 	"resolves the reservation drive spelling in the seeded virtual namespace",
 	() => {
 		const io = new VirtualFileSystem("D:\\harness\\project");
+		io.seed("C:\\tools\\runtime.exe", "virtual runtime");
+		const drives = workerMachinePathRoots(io.cwd, "win32", (root) => io.existsSync(root));
+		expect(drives).toEqual(["C:\\", "D:\\"]);
+		for (const drive of drives) expect(io.realpathSync(canonicalPathScopeIdentity(drive))).toBe(drive);
+		expect(io.readFileSync("c:\\tools\\runtime.exe", "utf8")).toBe("virtual runtime");
+		expect(io.existsSync("c:\\tools\\absent.exe")).toBe(false);
 		const scope = canonicalPathScopeIdentity(io.cwd);
-		expect(io.realpathSync("d:\\")).toBe("D:\\");
 		expect(io.realpathSync(scope)).toBe(io.cwd);
 		io.seed("marker", "held");
 		io.symlinkSync(`${scope}\\marker`, "linked");

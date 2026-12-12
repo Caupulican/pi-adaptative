@@ -5,6 +5,7 @@
 
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import { isWorkerSession } from "../session-role.ts";
 import { isMissingFileError, withFileLock, writeFileAtomic } from "../util/atomic-file.ts";
 import { canonicalJson } from "./canonical.ts";
@@ -171,68 +172,22 @@ export class SteeringCertificateStore {
 		return results;
 	}
 
-	/**
-	 * Finds current valid certificate for an objective, checkpoint, stateDigest, and evidenceRevision.
-	 * S1A-007, PH-024..PH-028: Binds state digest, evidence revision, policy digest, program digest, and exact model.
-	 */
-	findCurrent(
-		queryOrObjectiveId: CertificateLookupQuery | string,
-		checkpointId?: string,
-		stateDigest?: string,
-		evidenceRevision?: number,
-		options?: {
-			policyDigest?: string;
-			programDigest?: string;
-			provider?: string;
-			model?: string;
-		},
-	): SteeringCertificate | undefined {
+	/** Reuse a verdict only for the scope, evidence and confidence floor that earned it. */
+	findCurrent(query: CertificateLookupQuery): SteeringCertificate | undefined {
 		this.ensureLoaded();
-		let query: CertificateLookupQuery;
-		if (typeof queryOrObjectiveId === "object") {
-			query = queryOrObjectiveId;
-		} else {
-			query = {
-				objectiveId: queryOrObjectiveId,
-				checkpointId: checkpointId ?? "",
-				stateDigest: stateDigest ?? "",
-				evidenceRevision: evidenceRevision ?? 0,
-				policyDigest: options?.policyDigest,
-				programDigest: options?.programDigest,
-				provider: options?.provider,
-				model: options?.model,
-			};
-		}
-
+		const { request } = query;
 		for (const cert of this.certificatesById.values()) {
-			if (cert.objective_id !== query.objectiveId) continue;
-			if (cert.checkpoint_id !== query.checkpointId) continue;
-			if (cert.state_digest !== query.stateDigest) continue;
-			if (cert.evidence_revision !== query.evidenceRevision) continue;
-
-			if (query.policyDigest && cert.policy.digest !== query.policyDigest) {
-				continue;
-			}
-			if (query.programDigest && cert.question_pack.digest !== query.programDigest) {
-				continue;
-			}
-			if (query.provider && cert.engine.provider !== query.provider) {
-				continue;
-			}
-			if (query.model && cert.engine.model !== query.model) {
-				continue;
-			}
-
+			if (cert.objective_id !== query.objectiveId || cert.checkpoint_id !== request.checkpointId) continue;
+			if ((cert.task_id ?? null) !== (request.taskId ?? null)) continue;
+			if ((cert.work_unit_id ?? null) !== (request.workUnitId ?? null)) continue;
+			if (cert.consequence !== query.consequence) continue;
+			if (cert.state_digest !== query.stateDigest || cert.evidence_revision !== query.evidenceRevision) continue;
+			if (cert.policy.digest !== query.policyDigest || cert.question_pack.digest !== query.programDigest) continue;
+			if (cert.engine.provider !== query.provider || cert.engine.model !== query.model) continue;
+			if (!isDeepStrictEqual(cert.parent_certificate_ids ?? [], request.parentCertificateIds ?? [])) continue;
 			return cert;
 		}
 		return undefined;
-	}
-
-	/**
-	 * Asserts whether a certificate is valid and fresh for the given state and revision.
-	 */
-	isValid(cert: SteeringCertificate, currentStateDigest: string, currentEvidenceRevision: number): boolean {
-		return cert.state_digest === currentStateDigest && cert.evidence_revision === currentEvidenceRevision;
 	}
 
 	/**

@@ -153,15 +153,16 @@ export class AgentSessionWorkState {
 
 	getSessionWorkState(): SessionWorkerState {
 		const activity = this.ports.getForegroundActivity();
-		const lanesInFlight = this.ports
-			.backgroundLanes()
-			.getLaneRecords()
-			.filter((lane) => isActiveLaneStatus(lane.status));
+		const lanes = this.ports.backgroundLanes();
+		const lanesInFlight = lanes.getLaneRecords().filter((lane) => isActiveLaneStatus(lane.status));
 		// The phase counts every lane in flight, a worker waiting for its retry included.
-		const hasRunningWorker = lanesInFlight.length > 0;
+		const hasRunningWorker = lanesInFlight.length > 0 || lanes.hasPendingWorkerHandoff;
 		const hasRunningTool = this.ports.backgroundToolTasks().getRunningTaskCount() > 0;
 		const hasPendingContinuation = this.ports.hasPendingIdleContinuation();
 		const goalSnapshot = this.ports.getGoalStateSnapshot();
+		// Manual and interrupted goals have an owner. Only an unattended automatic goal can be orphaned.
+		const active = goalSnapshot && isGoalExecutionActive(goalSnapshot.status);
+		const hold = active && lanes.goalAutoContinueHold();
 		const session = this.ports.sessionManager();
 		const isAwaitingUser = getResumableHumanInputSnapshot(session)?.status === "pending";
 		const semantic = this.ports.semanticPlane();
@@ -179,14 +180,14 @@ export class AgentSessionWorkState {
 			isAwaitingUser,
 			isBlocked: goalSnapshot?.status === "blocked",
 			isDone: goalSnapshot?.status === "completed",
-			isObjectiveActive: goalSnapshot ? isGoalExecutionActive(goalSnapshot.status) : false,
+			isObjectiveActive: active && hold !== "off" && hold !== "interrupted",
 			epoch: activity.epoch,
 			sessionId: session.getSessionId(),
 			objectiveId: goalSnapshot?.goalId,
 		});
 		return {
 			...state,
-			...workerFacts(lanesInFlight, () => this.ports.backgroundLanes().getTaskRuntimeSnapshot()),
+			...workerFacts(lanesInFlight, () => lanes.getTaskRuntimeSnapshot()),
 			hasRunningTool,
 			busyBesideWorkers: state.foregroundBusy || hasRunningTool,
 		};

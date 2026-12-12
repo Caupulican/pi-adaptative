@@ -674,9 +674,11 @@ editor and clipboard queue. A known failure before dispatch returns the draft an
 A committed or uncertain append, a held input or a withdrawal prevents automatic replay.
 Enforced by: packages/coding-agent/src/modes/interactive/queued-message-controller.ts; packages/coding-agent/test/queued-message-send-now.test.ts
 
-**Manual goal turns stay manual through settlement.** With autoContinueGoal set to false, a detached
-delivery can delay the settled notification but cannot start a new goal cycle through the watchdog.
-Enforced by: packages/coding-agent/src/core/agent-session-work-state.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts
+**Manual goal turns stay manual through settlement.** An owner interrupt or disabled automatic
+continuation leaves the goal with the owner. With autoContinueGoal set to false, a detached delivery
+can delay settlement but cannot restart the goal through the watchdog. Queued worker follow-ups retain
+responsibility through host checks and admission of the next attempt. Recovery waits for that handoff.
+Enforced by: packages/coding-agent/src/core/agent-session-work-state.ts; packages/coding-agent/test/session-work-state.test.ts
 
 **Paste belongs to the input that initiated it.** Submission, follow-up, session replacement,
 editor replacement, question cancellation and disposal invalidate pending clipboard reads and image resizes. A stale callback
@@ -1010,6 +1012,12 @@ over fenced `channel:link` turns, and expires offline holds on the orchestration
 Enforced by: packages/coding-agent/src/core/remote/remote-jobs.ts (places and runs fenced read-only jobs and expires offline holds on TimerPort); packages/coding-agent/src/core/remote/placed-job-terminal-acks.ts (keeps joiner foregrounds silent); packages/coding-agent/src/core/plan/plan-placement.ts (requires bound machines to be open in live candidates); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-10.ts
 
 ## System One
+
+**One judgment serves the same checkpoint across entry points.** Direct, required and batched evaluations
+derive one default objective and revision. A change of task, work unit, parent certificates, evidence,
+confidence floor, policy, program or model requires a fresh judgment. Legacy certificates without a
+recorded floor remain readable as history.
+Enforced by: packages/coding-agent/src/core/steering/system-one-steering-plane.ts; packages/coding-agent/src/core/steering/certificate-store.ts; packages/coding-agent/test/objective-work-class.test.ts
 
 **Model routing is confined to the user's live favorites.** Available favorites are the shared candidate
 owner; Models configuration, CLI/SDK scopes and selector edits only narrow that set. An empty favorite

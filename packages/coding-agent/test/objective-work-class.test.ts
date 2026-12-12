@@ -415,7 +415,7 @@ it.each([0.5, 0.98])(
 			},
 		});
 		const state = { objective: "Investigate the retry count" };
-		const options = { objectiveId: "goal:retry-count", consequence: "medium" } as const;
+		const options = { consequence: "medium" } as const;
 		const evaluated = await plane.evaluate("JEV-004", state, options);
 		expect(evaluated.directive.action).toBe("continue_current_work");
 		const firstRoute = plane.requireCertificate("JEV-004", state, options);
@@ -426,7 +426,24 @@ it.each([0.5, 0.98])(
 			expect(evaluated.certificate.unsure_semantic_predicates).toEqual(["missing_work_class"]);
 			await expect(firstRoute).resolves.toEqual(evaluated.certificate);
 			expect(evaluated.certificate.semantic_outcome).toBe("gather_more");
+			await expect(plane.requireCertificates(["JEV-004"], state)).resolves.toEqual([
+				{ status: "fulfilled", value: evaluated.certificate },
+			]);
 		}
+		const scope = { objectiveId: "goal:retry-count", taskId: "one", workUnitId: "a" };
+		const { certificate } = await plane.evaluate("JEV-004", state, scope);
+		expect(certificate.certificate_id).not.toBe(evaluated.certificate.certificate_id);
+		for (const changed of [
+			{ taskId: "two" },
+			{ workUnitId: "b" },
+			{ consequence: "critical" as const },
+			{ parentCertificateIds: [certificate.certificate_id] },
+			{ evidenceRevision: 2 },
+		]) {
+			const next = await plane.evaluate("JEV-004", state, { ...scope, ...changed });
+			expect(next.certificate.certificate_id).not.toBe(certificate.certificate_id);
+		}
+		expect((await plane.evaluate("JEV-004", state, scope)).certificate).toEqual(certificate);
 	},
 );
 

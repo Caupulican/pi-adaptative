@@ -348,10 +348,10 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	);
 
 	// File-backed root: the checkpoint below reopens it from its session file, as its owner would after a restart.
-	// This operator drives the bounded cycle manually. The reopened session below uses the normal idle delay.
+	// This operator drives the bounded cycle manually. The reopened session below resumes automatically.
 	let created = await world.createRootSession("root", {
 		sessionManager: world.createSessionManager(),
-		settings: { autonomy: { goalAutoContinueDelayMs: 60_000 } },
+		settings: { autonomy: { goalAutoContinue: false } },
 	});
 	let session = created.session;
 	orchestrationRoot = session;
@@ -1424,7 +1424,8 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		session.getVerificationObligations().map((obligation) => obligation.id),
 		"the open obligation is the failure's own native receipt",
 	).toEqual([revision.id]);
-	const autonomy = world.settingsManager.getAutonomySettings();
+	const settlementSnapshot = () =>
+		settlementFacts(session, created.sessionManager, created.settingsManager.getAutonomySettings());
 	const settlement: Partial<
 		Record<
 			| "afterObligationOpen"
@@ -1438,7 +1439,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			ReturnType<typeof settlementFacts>
 		>
 	> = {};
-	settlement.afterObligationOpen = settlementFacts(session, created.sessionManager, autonomy);
+	settlement.afterObligationOpen = settlementSnapshot();
 	// The same bounded goal continuation runs through each mode's native loop: semantic objective routing on,
 	// ordinary goal continuation off. Goal and delegate remain available in both; no profile trims the root surface.
 	// Checkpoint while the failed obligation stays open: the root compacts past the failed receipt, is disposed, and the
@@ -1499,14 +1500,14 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			},
 		},
 	);
-	settlement.beforeCompact = settlementFacts(session, created.sessionManager, autonomy);
+	settlement.beforeCompact = settlementSnapshot();
 	const checkpoint = await withDeadline(
 		trace,
 		"checkpoint compaction",
 		session.compact("Keep the limits task and its open verification."),
 	);
 	trace.mark("root", "checkpoint.compacted");
-	settlement.afterApply = settlementFacts(session, created.sessionManager, autonomy);
+	settlement.afterApply = settlementSnapshot();
 	// The applied checkpoint persists the exact obligation snapshot the decorated details carry: trusted ids and the command.
 	const persistedCheckpoint = created.sessionManager.getEntries().find((entry) => entry.type === "compaction");
 	// Exact, not a subset: every captured obligation's id, command and cwd, as the native snapshot persisted them.
@@ -1726,10 +1727,10 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			if (event.type === "warning") warnings.push(event.message);
 		});
 		trace.mark("root", "checkpoint.reopened");
-		settlement.afterFreshOpen = settlementFacts(session, created.sessionManager, autonomy);
+		settlement.afterFreshOpen = settlementSnapshot();
 		// Restore the CLI's idle continuation; terminal wakes may already have started a turn during construction.
 		session.restoreGoalRuntimeAfterResume();
-		settlement.afterHostResume = settlementFacts(session, created.sessionManager, autonomy);
+		settlement.afterHostResume = settlementSnapshot();
 		await withDeadline(
 			trace,
 			"checked completion reaches its final provider request",
@@ -1741,7 +1742,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	} finally {
 		nativeProof?.restore();
 	}
-	settlement.afterAutoResume = settlementFacts(session, created.sessionManager, autonomy);
+	settlement.afterAutoResume = settlementSnapshot();
 	trace.mark("root", "goal.completed");
 	expect(
 		session.messages.at(-1),
@@ -2448,7 +2449,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			optional_tool_0: { kind: "choice", choice: "unchanged", confidence: 0.97 },
 		});
 		await withDeadline(trace, "E11 start turn", session.prompt("Start the large report worker and read its output."));
-		settlement.afterE11AuxStart = settlementFacts(session, created.sessionManager, autonomy);
+		settlement.afterE11AuxStart = settlementSnapshot();
 		await withDeadline(trace, "large worker reported", e11Reported.promise, 90_000);
 		await withDeadline(trace, "E11 read turn settled", session.waitForForegroundIdle(), 90_000);
 		await withDeadline(trace, "chunked artifact read", session.prompt("Read the large output in chunks."), 90_000);
@@ -2624,7 +2625,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		await withDeadline(trace, "brief follow-up", session.prompt("Ask for a brief follow-up report."), 90_000);
 		await withDeadline(trace, "small worker reported", e11SmallReported.promise, 90_000);
 		await withDeadline(trace, "E11 foreground settled", session.waitForForegroundIdle(), 90_000);
-		settlement.afterE11AuxSettled = settlementFacts(session, created.sessionManager, autonomy);
+		settlement.afterE11AuxSettled = settlementSnapshot();
 		// Accepted native receipt linkage: the first generation's completed report has its matched successful submit receipt on the worker's own
 		// persisted transcript, under its own call id. The incomplete side is pinned in the late block; this is the accepted side.
 		const e11WorkerId = startIdentity().agentId;

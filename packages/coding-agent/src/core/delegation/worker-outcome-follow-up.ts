@@ -1,10 +1,12 @@
 import type { Api, Model } from "@caupulican/pi-ai";
 import { getSupportedThinkingLevels } from "@caupulican/pi-ai/models";
+import { harnessLog } from "../../kernel/harness-log.ts";
 import type { FleetScheduler } from "../fleet/fleet-types.ts";
 import type { GoalState } from "../goals/goal-state.ts";
 import type { HostRequirementChecks } from "../goals/session-requirement-check.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { OutcomeRankQuery } from "../models/outcome-ledger-store.ts";
+import { notifyActivity } from "../observer-dispatch.ts";
 import { ORCHESTRATION_THINKING_LEVELS, type OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { ResolvedWorkerOutcomeSettings } from "../settings/worker-outcome-settings.ts";
@@ -28,6 +30,9 @@ export interface WorkerOutcomeFollowUpDeps {
 	cwd(): string;
 	/** Aborting it detaches the follow-up: no subscription, ladder context or placement outlives the controller. */
 	readonly signal: AbortSignal;
+	/** Join admitted host checks and placements with the session's other worker ingress on shutdown. */
+	retainCompletion(work: Promise<void>): void;
+	onActivityChanged?(): void;
 	/** Classify the lane and resolve its registered root. */
 	laneAt(directory: string): Promise<{ isLane: boolean; root?: string }>;
 	/** The goal's session's host requirement checks: run as its own commands are, a passing one recorded as proof. */
@@ -47,6 +52,7 @@ export class WorkerOutcomeFollowUp {
 	private readonly releaseLadder: () => void;
 	private readonly unsubscribe: () => void;
 	private closed = false;
+	private pending = 0;
 
 	constructor(deps: WorkerOutcomeFollowUpDeps) {
 		this.deps = deps;
@@ -82,11 +88,36 @@ export class WorkerOutcomeFollowUp {
 					deps.models,
 				),
 		});
-		this.unsubscribe = subscribeOutcomes((outcome) => {
+		this.unsubscribe = subscribeOutcomes((outcome, sessionId) => {
+			if (this.closed || deps.signal.aborted || sessionId !== deps.sessionId || !outcome.taskId) return;
+			const action = this.escalation.actionFor(outcome);
 			// Outcomes are published inside the recorder's write; acting on them waits for that write to return.
-			queueMicrotask(() => this.follow(outcome));
+			const work = Promise.resolve()
+				.then(() => this.follow(outcome, action))
+				.catch((error: unknown) => {
+					harnessLog.warn("escalation", "following a recorded worker outcome failed", {
+						outcomeId: outcome.outcomeId,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				});
+			if (!action) return;
+			this.pending++;
+			deps.retainCompletion(
+				work.finally(() => {
+					if (--this.pending === 0) this.activityChanged();
+				}),
+			);
+			if (this.pending === 1) this.activityChanged();
 		});
 		deps.signal.addEventListener("abort", () => this.close(), { once: true });
+	}
+
+	get hasActivity(): boolean {
+		return this.pending > 0;
+	}
+
+	private activityChanged(): void {
+		notifyActivity(this.deps.onActivityChanged, (message) => harnessLog.warn("escalation", message));
 	}
 
 	/** Detaches the follow-up: no subscription, ladder context or placement follows after this. Idempotent. */
@@ -109,12 +140,13 @@ export class WorkerOutcomeFollowUp {
 		return ORCHESTRATION_THINKING_LEVELS.find((level) => level === highest);
 	}
 
-	private follow(outcome: Outcome): void {
+	private follow(outcome: Outcome, action: (() => Promise<void>) | undefined): Promise<void> | undefined {
 		if (this.closed || this.deps.signal.aborted || !outcome.taskId) return;
 		const snapshot = this.deps.runtime.getSnapshot();
 		// Subscribers are process-wide: act only on this runtime's current outcome of the task.
 		if (snapshot.tasks[outcome.taskId]?.outcome?.outcomeId !== outcome.outcomeId) return;
 		this.learning.observe(outcome, snapshot);
-		this.escalation.follow(outcome);
+		if (!this.closed && !this.deps.signal.aborted) return action?.();
+		return undefined;
 	}
 }

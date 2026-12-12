@@ -125,7 +125,7 @@ export class WorkerOutcomeRecorder {
 		});
 		if (!recorded) return undefined;
 		sessionObserver(this.sessionId).record(from, recorded.status, recorded.blocker);
-		publishOutcome(recorded);
+		publishOutcome(recorded, this.sessionId);
 		return recorded;
 	}
 

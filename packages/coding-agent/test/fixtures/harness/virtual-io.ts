@@ -686,11 +686,14 @@ export class VirtualFileSystem {
 		if (!same) throw new Error(`The tree under ${capture.root} does not equal its capture after the restore`);
 	}
 
-	/** Windows scope identities fold drive case. Use the seeded drive spelling for all node and parent keys. */
+	/** A virtual runtime can live on a different drive from the project. Match only roots already seeded. */
 	private resolvePath(base: string, value: string): string {
 		const path = resolve(base, value);
-		if (sep !== "\\" || path[1] !== ":" || path[0] === this.cwd[0]) return path;
-		return path[0]!.toLowerCase() === this.cwd[0]!.toLowerCase() ? this.cwd[0] + path.slice(1) : path;
+		if (sep !== "\\" || path[1] !== ":") return path;
+		const root = path.slice(0, 3);
+		if (this.nodes.has(root)) return path;
+		const alternate = root === root.toUpperCase() ? root.toLowerCase() : root.toUpperCase();
+		return this.nodes.has(alternate) ? alternate + path.slice(root.length) : path;
 	}
 
 	path(value: unknown, syscall = "open"): string {
