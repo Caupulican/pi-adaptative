@@ -362,7 +362,10 @@ it.each(["apply", "effort changed", "new regression"])(
 			return entries;
 		}
 		const bodies = ["Check compatibility.", "Verify preserved zero values."];
+		const before = capture().baselines;
 		const first = await propose("alternatives", bodies);
+		// A later learner can return just one of the still unmeasured, longer alternatives.
+		await propose("alone", [bodies[1]]);
 		for (const entry of first) {
 			const exported = exportAutoLearnComparison({
 				agentDir: agent,
@@ -381,6 +384,17 @@ it.each(["apply", "effort changed", "new regression"])(
 			else experiment.pairs[0].candidate = { passed: false, corrections: 0, tokens: 50 };
 			recordSkillComparison(agent, cwd, experiment);
 		}
+		// A parallel learner launched before either study still has to respect the resulting regression.
+		const baseline = skillVault.inspect(input.skill);
+		if (!baseline.ok) throw new Error(baseline.message);
+		const late = {
+			body: bodies[1],
+			skillEvidence: { ...before[input.skill], candidateDigest: skillBodyDigest(bodies[1]) },
+		};
+		expect(evaluateAutoLearnSkillEvidence(context, baseline, late).hold).toBe("skill_comparison_regressed");
+		expect(
+			evaluateAutoLearnSkillEvidence(context, baseline, { body: "Ordinary unrelated edit" }).hold,
+		).toBeUndefined();
 		// Eight unrelated rows would have displaced both studies under the old prompt cut.
 		for (let i = 0; i < 8; i++)
 			recordSkillComparison(agent, cwd, {
@@ -443,6 +457,13 @@ it.each(["apply", "effort changed", "new regression"])(
 		if (outcome === "apply") {
 			expect(result).toContain("skill_repaired");
 			expect(await reoffer()).toBe(result);
+			// A later session sees measured effects of the installed revision without the prior session's text.
+			const next = captureAutoLearnSkillHistory(context, skillVault, handoffs, join(agent, "next"), "next");
+			expect(next.history).toContain(receipt.studyId);
+			expect(next.history).toContain('"current":"candidate"');
+			expect(next.history).not.toContain("A recurring mistake");
+			expect(next.history).not.toContain(bodies[1]);
+			expect(next.baselines[input.skill]?.comparisonRequired).toBe(true);
 		} else expect(result).toContain("evolution_held");
 		expect(reviews).toBe(1);
 		expect(

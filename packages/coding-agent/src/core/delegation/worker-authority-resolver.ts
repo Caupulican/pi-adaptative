@@ -54,7 +54,7 @@ import {
 import { LOOKUP_TOOL_NAME } from "../tools/lookup-tool-name.ts";
 import { BOT_MESSAGE_TOOL_NAME } from "./bot-message-contract.ts";
 import { selectReviewerSubagentModel } from "./review-loop.ts";
-import type { WorkerDelegationAuthorityRequest } from "./worker-delegation-request.ts";
+import type { WorkerDelegationAuthorityRequest, WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import { type WorkerExecutionPlan, YOLO_WORKER_CAPABILITIES } from "./worker-execution-policy.ts";
 import { LEAF_WORKER_DELEGATION_LIMITS } from "./worker-fleet-limits.ts";
 import { resolveWorkerWorkspacePath, workerAuthorityPathBase } from "./worker-machine-scope.ts";
@@ -113,6 +113,7 @@ export interface WorkerAuthorityResolutionInput {
 	/** Bypass the parent/profile execution surface while retaining model and lifecycle identity. */
 	yolo?: boolean;
 	authority?: WorkerDelegationAuthorityRequest;
+	planStep?: WorkerDelegationRequest["planStep"];
 	base?: ResolvedWorkerProfile;
 	modelPin?: OrchestrationModelBinding;
 	/**
@@ -762,6 +763,24 @@ export function meteredModelRefusalFacts(
 	return { ref, provider: model.provider, alternatives };
 }
 
+/** A deep plan step raises each fresh model's effort once. Replay, lane relocation and fit checks reuse routeChoice. */
+function planBinding(
+	input: WorkerAuthorityResolutionInput,
+	model: Model<Api>,
+	binding: OrchestrationModelBinding,
+): OrchestrationModelBinding {
+	if (
+		input.planStep?.deep !== true ||
+		input.modelPin ||
+		input.base ||
+		input.authority?.thinkingLevel !== undefined ||
+		isDeepStrictEqual(input.routeChoice, binding)
+	)
+		return binding;
+	const thinkingLevel = stepThinkingLevel(binding.thinkingLevel, "up", getThinkingCapabilities(model));
+	return thinkingLevel ? { ...binding, thinkingLevel } : binding;
+}
+
 /** Materialize free-form model choices as one immutable profile-shaped execution snapshot. */
 export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): WorkerAuthorityResolution {
 	const isModelExhausted = (model: Model<Api>) => input.modelUnusableCause(model) !== undefined;
@@ -806,17 +825,13 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 	// A routed worker keeps its routing order as an ordered-fallback policy: a quota failure moves it to
 	// the next candidate on retry. An owner-policy reallocation below is a single allowed model.
 	// The owner's model policy bounds the fallbacks as it bounds the first choice.
-	let fallbacks = selected.fallbacks.filter((fallback) => {
-		const model = input.modelRegistry.find(fallback.provider, fallback.modelId);
-		return model !== undefined && (!input.isModelAllowed || input.isModelAllowed(model));
-	});
+	const fallbacks: OrchestrationModelBinding[] = [];
 	if (input.isModelAllowed && !input.isModelAllowed(boundModel.model)) {
 		// An explicit caller model is a request, not a default: running a different model would hide the
 		// refusal behind a mislabelled success, so it fails closed and names the model and its way out.
 		if (!input.modelPin && input.authority?.model !== undefined) {
 			return { ok: false, reason: modelNotAllowedReason(boundModel.model) };
 		}
-		fallbacks = [];
 		// The pool may offer none (a fresh setup has no router pool); the session's own model runs, so it is allowed to work.
 		const allocated =
 			input.allocateAllowedModel?.() ??
@@ -854,7 +869,14 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 				thinkingLevel: resolveModelThinkingLevel(allowed, boundModel.binding.thinkingLevel),
 			},
 		};
+	} else {
+		for (const fallback of selected.fallbacks) {
+			const model = input.modelRegistry.find(fallback.provider, fallback.modelId);
+			if (model && (!input.isModelAllowed || input.isModelAllowed(model)))
+				fallbacks.push(planBinding(input, model, fallback));
+		}
 	}
+	const modelBinding = planBinding(input, resolvedModel.model, resolvedModel.binding);
 	if (
 		input.modelPin &&
 		((input.authority?.model !== undefined &&
@@ -1075,7 +1097,7 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		role,
 		readOnly,
 		...(shellReadOnly ? { shellReadOnly } : {}),
-		binding: resolvedModel.binding,
+		binding: modelBinding,
 		fallbacks,
 		capabilities: [...capabilities],
 		toolNames,
@@ -1101,8 +1123,8 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		role,
 		modelPolicy:
 			fallbacks.length > 0
-				? { mode: "ordered-fallback", candidates: [resolvedModel.binding, ...fallbacks] }
-				: { mode: "fixed", candidates: [resolvedModel.binding] },
+				? { mode: "ordered-fallback", candidates: [modelBinding, ...fallbacks] }
+				: { mode: "fixed", candidates: [modelBinding] },
 		capabilityCeiling: [...capabilities],
 		toolNames,
 		...(readOnly ? { readOnly: true } : {}),
@@ -1131,7 +1153,7 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 		ok: true,
 		shipment: {
 			model: resolvedModel.model,
-			modelBinding: resolvedModel.binding,
+			modelBinding,
 			profile,
 			resourcePointers: structuredClone(input.base?.resourcePointers ?? []),
 			...(input.base?.soul ? { soul: input.base.soul } : {}),

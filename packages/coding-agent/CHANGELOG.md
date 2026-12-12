@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Deep plan steps now start from the selected worker’s usual reasoning level and raise it when the model supports a higher effort.
 - Worker retries start from the original assignment and current evidence. Pi releases reserved capacity when a retry becomes stale and skips reasoning levels that would repeat or reduce the advertised effort.
 
 - Background bots now use their normal effort when a foreground Astra session is in Persistent mode. They can still request Persistent explicitly.

@@ -80,7 +80,10 @@ export function skillComparisonSample(receipt: SkillComparisonReceipt) {
 	};
 }
 
-const STUDY_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+export function isSkillComparisonStudyId(value: unknown): value is string {
+	return typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+}
+
 const MAX_STUDIES = 128;
 const MAX_PAIRS = 512;
 const MAX_CASES = 64;
@@ -99,8 +102,7 @@ function validIdentity(row: Record<string, unknown>): boolean {
 		typeof row.model === "string" &&
 		row.model.length <= 256 &&
 		/^[\w.-]+\/[\w.:/@+-]+$/.test(row.model) &&
-		typeof row.studyId === "string" &&
-		STUDY_ID.test(row.studyId) &&
+		isSkillComparisonStudyId(row.studyId) &&
 		[row.baselineDigest, row.candidateDigest, row.corpusDigest, row.sourceDigest].every(isSha256Hex) &&
 		row.baselineDigest !== row.candidateDigest &&
 		isCanonicalIsoTimestamp(row.completedAt)

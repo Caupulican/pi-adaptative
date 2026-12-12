@@ -74,7 +74,7 @@ Pi borrows the idea of comparing alternative changes on the same work, then test
 4. Run `/auto-learn run` again to use that evidence. For example, one revision might preserve zero values during a migration while another avoids unnecessary edits. A combined revision must earn its own result. If the evidence is weak, keep the current skill.
 5. Use the displayed `/auto-learn reoffer-comparison RUN INDEX STUDY_ID` only when the cases cover the behavior you need. Pi checks the active project, model, reasoning level, loaded skill, version and exact bodies again. It requires all candidate checks to pass, no extra corrections on any pair, and fewer tokens for both work and the full sample. A known regression on those bodies takes precedence over a passing subset. A body comparison cannot authorize a trigger change or a shared skill edit.
 
-The private history holds up to 128 studies per project. The learner sees up to eight relevant studies for loaded revisions, with any matching proposals from its session marked as untrusted. Only studies sharing the same baseline, evaluator, corpus and case counts are grouped together. Older totals without case results remain available for reference.
+The private history holds up to 128 studies per project. Pi checks all retained studies for that exact change before a write, including results that arrive while the learner is working. The learner sees up to eight relevant studies for loaded revisions, with any matching proposals from its session marked as untrusted. Only studies sharing the same baseline, evaluator, corpus and case counts are grouped together. Older totals without case results remain available for reference.
 
 ## Duplicate detection
 

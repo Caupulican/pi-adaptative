@@ -345,7 +345,7 @@ export async function runJourney6PlanMergePhase(world: HarnessWorld, session: Ag
 	expect(dispatch.verification?.reviewedSubjectTasks?.map((subject) => subject.taskId)).toEqual(
 		MEMBERS.map((member) => plan.nodes[member.id]?.release?.taskId),
 	);
-	expect(workerRequestForDispatch(dispatch, undefined, HARNESS_PROJECT_CWD).authority).toMatchObject({
+	expect(workerRequestForDispatch(dispatch, HARNESS_PROJECT_CWD).authority).toMatchObject({
 		path: HARNESS_PROJECT_CWD,
 		readOnly: true,
 	});

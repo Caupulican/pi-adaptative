@@ -368,7 +368,7 @@ export interface WorkerDelegationRequest {
 		readonly subjectModels?: ReadonlyArray<{ readonly provider: string; readonly modelId: string }>;
 	};
 	/** Host-only: the plan step this request runs (set from its fleet dispatch). Never model-settable. */
-	planStep?: { readonly planId: string; readonly nodeId: string };
+	planStep?: { readonly planId: string; readonly nodeId: string; readonly deep?: true };
 	/**
 	 * Host-only: where the lane waits in its flow, as its fleet dispatch demands it; a restart reads it again from the plan
 	 * (`plan-step-rank.ts`). Absent, the lane waits as ordinary work. Never model-settable.

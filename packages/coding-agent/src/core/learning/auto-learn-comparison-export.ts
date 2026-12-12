@@ -11,7 +11,12 @@ import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
 import type { SkillInspectResult } from "../skill-repair.ts";
 import type { AutoLearnHandoffStore } from "./auto-learn-handoff-store.ts";
 import type { AutoLearnReportEntry } from "./auto-learn-proposals.ts";
-import { lookupSkillComparison, skillBodyDigest, skillComparisonSample } from "./skill-comparison.ts";
+import {
+	isSkillComparisonStudyId,
+	lookupSkillComparison,
+	skillBodyDigest,
+	skillComparisonSample,
+} from "./skill-comparison.ts";
 
 export function exportAutoLearnComparison(input: {
 	agentDir: string;
@@ -215,7 +220,7 @@ export async function reofferHeldSkillComparison(
 	}
 	if (!context.isActive()) throw new Error("The session is no longer active");
 	const session = context.session;
-	if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(studyId)) throw new Error("Invalid comparison study ID");
+	if (!isSkillComparisonStudyId(studyId)) throw new Error("Invalid comparison study ID");
 	const result = await context.handoffs.reofferEntry(
 		comparisonDirectory(context, runId),
 		runId,

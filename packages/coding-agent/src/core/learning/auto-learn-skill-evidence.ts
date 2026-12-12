@@ -12,6 +12,7 @@ import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import type { AutoLearnHandoffStore } from "./auto-learn-handoff-store.ts";
 import type { AutoLearnHandoffRecord, AutoLearnProposalSet } from "./auto-learn-proposals.ts";
 import {
+	isSkillComparisonStudyId,
 	lookupSkillComparison,
 	preferredSkillComparisons,
 	skillBodyDigest,
@@ -65,7 +66,7 @@ export function isAutoLearnSkillEvidence(value: unknown): value is AutoLearnSkil
 			value.preparedAt === "learner_launch" ||
 			value.preparedAt === "application_review") &&
 		[value.baselineDigest, value.candidateDigest].every(isSha256Hex) &&
-		(value.studyId === undefined || (typeof value.studyId === "string" && /^[a-f0-9-]{36}$/.test(value.studyId)))
+		(value.studyId === undefined || isSkillComparisonStudyId(value.studyId))
 	);
 }
 
@@ -85,6 +86,16 @@ export function prepareAutoLearnSkillEvidence(
 	};
 }
 
+function sameBaseline(a: AutoLearnSkillBaselines[string], b: AutoLearnSkillBaselines[string]): boolean {
+	return (
+		a.projectHash === b.projectHash &&
+		a.model === b.model &&
+		a.thinkingLevel === b.thinkingLevel &&
+		a.baselineDigest === b.baselineDigest &&
+		a.baselineVersion === b.baselineVersion
+	);
+}
+
 /** A body comparison cannot authorize changes to triggers or a skill shared with other projects. */
 export function evaluateAutoLearnSkillEvidence(
 	context: AutoLearnSkillContext | undefined,
@@ -93,31 +104,30 @@ export function evaluateAutoLearnSkillEvidence(
 	reviewedSkillComparison = false,
 	competing = false,
 ): { evidence?: AutoLearnSkillEvidence; hold?: string; canonicalFile?: string } {
+	const shorter = Buffer.byteLength(candidate.body.trim()) < Buffer.byteLength(baseline.body.trim());
 	if (!context)
-		return competing ||
-			candidate.skillEvidence ||
-			Buffer.byteLength(candidate.body.trim()) < Buffer.byteLength(baseline.body.trim())
-			? { hold: "skill_comparison_scope_unavailable" }
-			: {};
+		return competing || candidate.skillEvidence || shorter ? { hold: "skill_comparison_scope_unavailable" } : {};
 	const current = prepareAutoLearnSkillEvidence(context, baseline, candidate.body);
 	const prepared = candidate.skillEvidence;
-	if (
-		prepared &&
-		(prepared.projectHash !== current.projectHash ||
-			prepared.model !== current.model ||
-			prepared.thinkingLevel !== current.thinkingLevel ||
-			prepared.baselineDigest !== current.baselineDigest ||
-			prepared.candidateDigest !== current.candidateDigest ||
-			prepared.baselineVersion !== current.baselineVersion)
-	)
+	if (prepared && (!sameBaseline(prepared, current) || prepared.candidateDigest !== current.candidateDigest))
 		return { evidence: prepared, hold: "stale_source" };
 	current.preparedAt = prepared?.preparedAt ?? "application_review";
-	if (competing || prepared?.comparisonRequired || prepared?.studyId) current.comparisonRequired = true;
-	if (
-		!current.comparisonRequired &&
-		Buffer.byteLength(candidate.body.trim()) >= Buffer.byteLength(baseline.body.trim())
-	)
-		return { evidence: current };
+	// The prompt is a sample. Exact evidence still counts when it arrived later or was omitted.
+	let receipt: ReturnType<typeof lookupSkillComparison>;
+	try {
+		receipt = lookupSkillComparison(context.agentDir, context.cwd, {
+			skill: baseline.name,
+			model: context.model,
+			thinkingLevel: context.thinkingLevel,
+			baselineDigest: current.baselineDigest,
+			candidateDigest: current.candidateDigest,
+			studyId: reviewedSkillComparison ? prepared?.studyId : undefined,
+		});
+	} catch {
+		return { evidence: current, hold: "skill_comparison_unavailable" };
+	}
+	if (receipt || competing || prepared?.comparisonRequired || prepared?.studyId) current.comparisonRequired = true;
+	if (!current.comparisonRequired && !shorter) return { evidence: current };
 	if (candidate.description !== undefined && candidate.description.trim() !== baseline.description.trim())
 		return { evidence: current, hold: "skill_comparison_description_changed" };
 	let canonicalFile: string;
@@ -137,19 +147,6 @@ export function evaluateAutoLearnSkillEvidence(
 		accessSync(file, constants.W_OK);
 	} catch {
 		return { evidence: current, hold: "skill_comparison_project_scope" };
-	}
-	let receipt: ReturnType<typeof lookupSkillComparison>;
-	try {
-		receipt = lookupSkillComparison(context.agentDir, context.cwd, {
-			skill: baseline.name,
-			model: context.model,
-			thinkingLevel: context.thinkingLevel,
-			baselineDigest: current.baselineDigest,
-			candidateDigest: current.candidateDigest,
-			studyId: reviewedSkillComparison ? prepared?.studyId : undefined,
-		});
-	} catch {
-		return { evidence: current, hold: "skill_comparison_unavailable" };
 	}
 	if (!receipt) return { evidence: current, hold: "skill_comparison_required" };
 	const evidence = { ...current, studyId: receipt.studyId };
@@ -226,6 +223,12 @@ export function captureAutoLearnSkillHistory(
 			.filter((entry) => entry.kind === "skill_update" && entry.skillEvidence?.projectHash === projectHash)
 			.map((entry) => ({ runId: record.runId, entry })),
 	);
+	for (const { entry } of entries) {
+		const baseline = entry.subject && baselines[entry.subject];
+		const evidence = entry.skillEvidence;
+		if (baseline && entry.outcome === "proposed" && evidence?.comparisonRequired && sameBaseline(evidence, baseline))
+			baseline.comparisonRequired = true;
+	}
 	const attempts = entries.slice(0, 12).map(({ runId, entry }) => ({
 		runId,
 		skill: entry.subject,

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getModel } from "@caupulican/pi-ai/models";
 import type { Api, Model } from "@caupulican/pi-ai/types";
 import { Value } from "typebox/value";
 import { expect, it } from "vitest";
@@ -21,6 +22,7 @@ import {
 	type LadderFacts,
 } from "../src/core/delegation/worker-escalation-policy.ts";
 import { buildWorkerUserPromptParts } from "../src/core/delegation/worker-runner.ts";
+import { workerRequestForDispatch } from "../src/core/delegation/worker-start-phases.ts";
 import { CapacityExhaustedError, ExpertCapacityService } from "../src/core/expert-routing/capacity.ts";
 import {
 	type ExpertBinding,
@@ -35,6 +37,7 @@ import { ExpertOutcomeRecorder } from "../src/core/expert-routing/outcome-record
 import { ExpertOutcomeStore } from "../src/core/expert-routing/outcome-store.ts";
 import { buildWorkerCapabilityRequest } from "../src/core/expert-routing/request-builder.ts";
 import { ExpertSelectionService } from "../src/core/expert-routing/service.ts";
+import type { FleetDispatch } from "../src/core/fleet/fleet-types.ts";
 import { resolveHostTurnThinkingLevel } from "../src/core/host-turn-reasoning.ts";
 import { ModelAdaptationStore } from "../src/core/models/adaptation-store.ts";
 import { compileWorkerModelPinPolicy } from "../src/core/orchestration/worker-model-pins.ts";
@@ -128,6 +131,85 @@ function routingRegistry(models: Model<Api>[]): WorkerAuthorityResolverModelSour
 		hasConfiguredAuth: () => true,
 	};
 }
+
+it("raises a deep plan's normal worker effort once on the selected model and its fallbacks", () => {
+	const astra = getModel("openai-codex", "gpt-6.3-astra")!;
+	const claude = getModel("anthropic", "claude-opus-4-7")!;
+	const dispatch: FleetDispatch = {
+		idempotencyKey: "plan:p:read:v1",
+		plan: { planId: "p", nodeId: "read", version: 1 },
+		demand: {
+			nodeId: "read",
+			objectiveId: "obj",
+			subtreeId: "",
+			priority: 1,
+			onCriticalPath: false,
+			writes: false,
+			heavy: true,
+		},
+		instructions: "Review the change.",
+		writeScope: [],
+		isolation: "shared",
+		requirementIds: [],
+		dependsOnTaskIds: [],
+		thinking: "raise_one",
+	};
+	const request = workerRequestForDispatch(dispatch, process.cwd());
+	expect(request.messageReplayKey).toBe("fleet:plan:p:read:v1");
+	expect(request.authority).toEqual({ readOnly: true });
+	const input = {
+		authority: request.authority,
+		planStep: request.planStep,
+		foregroundModel: astra,
+		foregroundThinkingLevel: "high" as const,
+		modelRegistry: routingRegistry([astra, claude]),
+		modelUnusableCause: () => undefined,
+		accountRouting: { account: "same" as const, routeProviders: [] },
+	};
+	const ordinary = resolveWorkerAuthority({ ...input, planStep: undefined });
+	const deep = resolveWorkerAuthority(input);
+	if (!ordinary.ok || !deep.ok) throw new Error("expected both plan workers to be admitted");
+	expect(ordinary.shipment.modelBinding.thinkingLevel).toBe("medium");
+	expect(deep.shipment.modelBinding.thinkingLevel).toBe("high");
+	const selected = deep.shipment.modelBinding;
+	expect(resolveWorkerAuthority({ ...input, routeChoice: selected })).toMatchObject({
+		ok: true,
+		shipment: { modelBinding: selected, profile: { profileId: deep.shipment.profile.profileId } },
+	});
+	const pinned = ordinary.shipment.modelBinding;
+	for (const choice of [
+		{ modelPin: pinned },
+		{ base: ordinary.shipment },
+		{ authority: { thinkingLevel: pinned.thinkingLevel } },
+	])
+		expect(resolveWorkerAuthority({ ...input, ...choice })).toMatchObject({
+			ok: true,
+			shipment: { modelBinding: pinned },
+		});
+	expect(
+		resolveWorkerAuthority({ ...input, foregroundThinkingPolicy: "inherit", foregroundThinkingLevel: "max" }),
+	).toMatchObject({ ok: true, shipment: { modelBinding: { thinkingLevel: "max" } } });
+	// Claude's minimal and low are aliases. Astra lacks minimal, so its ordinary routed effort clamps to low.
+	const routed = resolveWorkerAuthority({
+		...input,
+		foregroundModel: claude,
+		foregroundThinkingLevel: "minimal",
+		accountRouting: { account: "other", routeProviders: ["openai-codex/gpt-6.3-astra"] },
+	});
+	expect(routed).toMatchObject({
+		ok: true,
+		shipment: {
+			profile: {
+				modelPolicy: {
+					candidates: [
+						{ modelId: astra.id, thinkingLevel: "medium" },
+						{ modelId: claude.id, thinkingLevel: "medium" },
+					],
+				},
+			},
+		},
+	});
+});
 
 it("steps down before routing, preserves the reasoning floor and refuses conflicting pins", () => {
 	const source = {

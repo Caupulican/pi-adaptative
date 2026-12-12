@@ -687,7 +687,6 @@ export class WorkerDelegationController {
 			currentRecord: (laneId) => this.lifecycle.getRecord(laneId),
 			withWaitReason: (record) => this.withWaitReasons([record])[0] ?? record,
 			activeAttempt: (laneId) => this.lifecycle.getActiveAttempt(laneId),
-			lastAttempt: (taskId) => latestTaskAttempt(this.lifecycle.getTaskRuntimeSnapshot(), taskId),
 			waitState: (laneId) => this.scheduler.getWaitState(laneId),
 		});
 		this.fleet.bindStartPhases(this.startPhases);
@@ -1488,6 +1487,8 @@ export class WorkerDelegationController {
 		input: Pick<
 			WorkerAuthorityResolutionInput,
 			| "authority"
+			| "planStep"
+			| "foregroundModel"
 			| "base"
 			| "modelPin"
 			| "routeChoice"
@@ -1496,14 +1497,11 @@ export class WorkerDelegationController {
 			| "thirdParty"
 			| "delegationLimits"
 			| "reportsProgress"
-		> & {
-			foregroundModel?: Model<Api>;
-		},
+		>,
 	): WorkerAuthorityResolution {
-		const foregroundModel = input.foregroundModel ?? this.deps.getModel();
 		return resolveWorkerAuthority({
 			...input,
-			...(foregroundModel ? { foregroundModel } : {}),
+			foregroundModel: input.foregroundModel ?? this.deps.getModel(),
 			foregroundThinkingLevel: this.deps.getForegroundThinkingLevel?.(),
 			foregroundThinkingPolicy: this.deps.getSettingsManager().getWorkerThinkingPolicy(),
 			accountRouting: this.deps.getSettingsManager().getWorkerAccountRouting(),
@@ -1892,6 +1890,7 @@ export class WorkerDelegationController {
 			? { ok: true as const, shipment: baseShipment! }
 			: this.resolveWorkerAuthority({
 					authority,
+					planStep: request.planStep,
 					executionCwd,
 					...(request.turnOrigin?.thirdParty === true ? { thirdParty: true } : {}),
 					...(baseShipment ? { base: baseShipment } : {}),
@@ -3782,6 +3781,7 @@ export class WorkerDelegationController {
 			!settingsManager.getModelRouterSettings().enabled ||
 			request.authority?.model !== undefined ||
 			request.authority?.thinkingLevel !== undefined ||
+			request.planStep?.deep ||
 			request.profileId !== undefined ||
 			request.reuseAgentId ||
 			request.parentAgentId ||

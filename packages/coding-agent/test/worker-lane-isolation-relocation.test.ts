@@ -870,7 +870,7 @@ describe("worktree lane escalation authority digest and read scope", () => {
 		expect(capturedDispatch.instructions).not.toContain("previous-lane-only.ts");
 		expect(capturedDispatch.instructions).not.toContain("Already met");
 
-		const request = workerRequestForDispatch(capturedDispatch, "off", checkoutRoot);
+		const request = workerRequestForDispatch(capturedDispatch, checkoutRoot);
 		const relocated = isolation.relocateRequest(
 			request,
 			checkoutRoot,

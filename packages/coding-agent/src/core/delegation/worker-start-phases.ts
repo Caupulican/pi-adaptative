@@ -20,7 +20,6 @@ import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import type { Api, Model } from "@caupulican/pi-ai";
-import { stepThinkingLevel } from "@caupulican/pi-ai/models";
 import type { LaneRecord } from "../autonomy/lane-tracker.ts";
 import { dispatchReceiptOrigin, dispatchTurnOrigin, type FleetDispatch } from "../fleet/fleet-types.ts";
 import {
@@ -29,11 +28,7 @@ import {
 	type FleetLocalStartPort,
 	LOCAL_START_RUNTIME_REPLACING,
 } from "../fleet/local-admit.ts";
-import type {
-	OrchestrationThinkingLevel,
-	WorkerExecutionAuthorityContract,
-	WorkerRole,
-} from "../orchestration/contracts.ts";
+import type { WorkerExecutionAuthorityContract, WorkerRole } from "../orchestration/contracts.ts";
 import { type AttemptRuntimeState, isLeasedOrRunningAttemptStatus } from "../orchestration/task-runtime-state.ts";
 import { awaitWorkerStartSettlement, type WorkerModelMove } from "./worker-credential-health.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
@@ -114,20 +109,12 @@ export interface WorkerStartPhasePort<A> {
 	/** The record with this generation's dispatch wait reason attached. */
 	withWaitReason(record: LaneRecord): LaneRecord;
 	activeAttempt(laneId: string): AttemptRuntimeState | undefined;
-	/** A task's most recent attempt, whether or not it is still active. */
-	lastAttempt(taskId: string): AttemptRuntimeState | undefined;
 	waitState(laneId: string): WorkerDispatchWaitState | undefined;
 }
 
 interface PreparedDispatch<A> {
 	readonly request: WorkerDelegationRequest;
 	readonly selected: Exclude<WorkerStartAdmission<A>, { kind: "refused" }>;
-}
-
-/** One thinking level above `level` (the highest stays); `off` is the base when the previous level is unknown. */
-function raisedThinking(level: OrchestrationThinkingLevel | undefined): OrchestrationThinkingLevel {
-	const current = level ?? "off";
-	return stepThinkingLevel(current, "up") ?? current;
 }
 
 /** Resolve a review or rerun location against the session root. */
@@ -137,23 +124,19 @@ function locationBase(location: string, sessionCwd: string): string {
 }
 
 /**
- * The worker request a fleet dispatch stands for. Deterministic in the dispatch alone (plus the superseded attempt's
- * thinking for a raised escalation), so a dispatch prepared again after a restart replays its durable start through
+ * The worker request a fleet dispatch stands for. Effort relative to a plan worker's model stays a hint until admission,
+ * so a dispatch prepared again after a restart replays its durable start through
  * `messageReplayKey` instead of conflicting with it. The dependency ids are a display mirror (the plan graph gates
  * order) and the isolation follows the controller's own worktree rule for a writing worker.
  */
 export function workerRequestForDispatch(
 	dispatch: FleetDispatch,
-	supersededThinking: OrchestrationThinkingLevel | undefined,
 	sessionCwd: string,
 	verifier?: ResolvedWorkerProfilePreset,
 ): WorkerDelegationRequest {
-	const thinkingLevel =
-		dispatch.thinking === "inherit"
-			? undefined
-			: dispatch.thinking === "raise_one"
-				? raisedThinking(supersededThinking)
-				: dispatch.thinking;
+	const { thinking } = dispatch;
+	const deep = thinking === "raise_one";
+	const thinkingLevel = thinking === "inherit" || deep ? undefined : thinking;
 	const pinned = dispatch.escalation?.pinned;
 	const inLane = pinned?.location === "lane";
 	const freshPinnedLane = inLane && pinned.laneDirectory === undefined;
@@ -237,7 +220,15 @@ export function workerRequestForDispatch(
 					},
 				}
 			: {}),
-		...(dispatch.plan ? { planStep: { planId: dispatch.plan.planId, nodeId: dispatch.plan.nodeId } } : {}),
+		...(dispatch.plan
+			? {
+					planStep: {
+						planId: dispatch.plan.planId,
+						nodeId: dispatch.plan.nodeId,
+						...(deep ? { deep: true as const } : {}),
+					},
+				}
+			: {}),
 		// The lane waits where its dispatch demands: a verify step first, then the plan's critical path.
 		fleetRank: { priority: dispatch.demand.priority, criticalPath: dispatch.demand.onCriticalPath },
 		...(pinned?.parentAgentId !== undefined ? { parentAgentId: pinned.parentAgentId } : {}),
@@ -313,19 +304,10 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 		if (this.port.closed.aborted) return Promise.resolve({ ok: false, skipReason: "session_disposed" });
 		if (this.prepared.size + this.preparing.size >= MAX_PREPARED_DISPATCHES)
 			return Promise.resolve({ ok: false, skipReason: "worker_dispatch_queue_full" });
-		const basis = dispatch.escalation?.attemptOfTaskId ?? dispatch.escalation?.supersedesTaskId;
-		const last = basis ? this.port.lastAttempt(basis) : undefined;
-		const supersededThinking = (last?.runningModel ?? last?.dispatch.executionContract?.worker.modelBinding)
-			?.thinkingLevel;
 		const verifier = dispatch.verification ? this.port.planVerifierPreset(dispatch.verification) : undefined;
 		if (verifier && !verifier.ok) return Promise.resolve({ ok: false, skipReason: verifier.reason });
 		const captured = this.port.capture(
-			workerRequestForDispatch(
-				dispatch,
-				supersededThinking,
-				this.port.sessionCwd(),
-				verifier?.ok ? verifier.resolved : undefined,
-			),
+			workerRequestForDispatch(dispatch, this.port.sessionCwd(), verifier?.ok ? verifier.resolved : undefined),
 		);
 		const preparation = this.port
 			.admitted(

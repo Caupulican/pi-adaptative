@@ -83,7 +83,7 @@ function effortRank(level: ModelThinkingLevel, map: ThinkingLevelMap | undefined
 export function stepThinkingLevel(
 	level: ModelThinkingLevel,
 	direction: "up" | "down",
-	{ supportedLevels: supported, effortMap: map }: ThinkingCapabilities = { supportedLevels: RANKED_THINKING_LEVELS },
+	{ supportedLevels: supported, effortMap: map }: ThinkingCapabilities,
 ): ModelThinkingLevel | undefined {
 	const start = RANKED_THINKING_LEVELS.indexOf(level);
 	if (start < 0 || !supported.includes(level)) return undefined;
