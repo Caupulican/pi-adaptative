@@ -1,3 +1,4 @@
+import { GOAL_INTAKE, INSPECTION_STAGES, ROUTE_JUDGMENTS } from "./journey-2-judgments.ts";
 import "../builtin-install.ts";
 import { join } from "node:path";
 import { createEmptyUsage } from "@caupulican/pi-ai";
@@ -699,48 +700,13 @@ export async function runJourney2BackgroundAndStallPhase(world: HarnessWorld): P
 			e9Session.getGoalRuntimeSnapshot({ maxStallTurns: 20 }).continuation.openRequirementIds.length,
 			"the setup leaves exactly one open requirement",
 		).toBe(1);
-		// The cycle pattern of the orchestration objective cycle, routed to the executable edit path; the third cycle reports a repeated strategy.
-		// Judgment groups by cycle. Objective intake is asked once, in the first cycle. The strategy_repetition answer is the only difference
-		// between the implement and replan groups.
-		const e9Intake = {
-			objective_coherent: { kind: "noul", probability: 0.97 },
-			ambiguity_severity: { kind: "score", level: 0, confidence: 1 },
-			missing_information: { kind: "noul", probability: 0.02 },
-			acceptance_complete: { kind: "noul", probability: 0.97 },
-			grounding_sufficient: { kind: "noul", probability: 0.97 },
-		} as const;
-		const e9Shared = {
-			work_remaining: { kind: "noul", probability: 0.97 },
-			missing_work_class: { kind: "choice", choice: "implement", confidence: 0.97 },
+		// Two identical implement routes with unchanged evidence decide cycle three before the route evaluator.
+		const stages = { ...INSPECTION_STAGES, route: { kind: "choice", choice: "edit", confidence: 0.97 } } as const;
+		const implementation = {
+			...ROUTE_JUDGMENTS,
 			evidence_sufficient: { kind: "noul", probability: 0.97 },
-			semantic_progress: { kind: "score", level: 1, confidence: 0.97 },
-			context_stale: { kind: "noul", probability: 0.02 },
-			independent_worker_required: { kind: "noul", probability: 0.02 },
-			capability_escalation_required: { kind: "noul", probability: 0.02 },
-			capability_gap_suspected: { kind: "noul", probability: 0.02 },
-			completion_plausible: { kind: "noul", probability: 0.02 },
-			step_relevant: { kind: "noul", probability: 0.97 },
-			evidence_sufficient_to_act: { kind: "noul", probability: 0.97 },
-			unsupported_assumption_present: { kind: "noul", probability: 0.02 },
-			route: { kind: "choice", choice: "edit", confidence: 0.97 },
-			action_accomplished_step: { kind: "noul", probability: 0.02 },
-			conclusions_supported: { kind: "noul", probability: 0.97 },
-			scope_violation: { kind: "noul", probability: 0.02 },
-			unrelated_behavior_change: { kind: "noul", probability: 0.02 },
-			replan_required: { kind: "noul", probability: 0.02 },
-			next_status: { kind: "choice", choice: "continue", confidence: 0.97 },
+			...stages,
 		} as const;
-		const e9Implement = {
-			strategy_repetition: { kind: "noul", probability: 0.02 },
-		} as const;
-		const e9Replan = {
-			strategy_repetition: { kind: "noul", probability: 0.97 },
-		} as const;
-		const e9CycleJudgments = (cycle: number): Parameters<typeof world.systemOne.enterPhase>[1] => {
-			if (cycle === 1) return { ...e9Shared, ...e9Intake, ...e9Implement };
-			if (cycle === 2) return { ...e9Shared, ...e9Implement };
-			return { ...e9Shared, ...e9Replan };
-		};
 		// The transport text each cycle's root request actually received, keyed by cycle.
 		const e9CycleTexts = new Map<number, string[]>();
 		// The E9 intake criteria bound to the native objective, counted before each answer; the cycle-1 callback is their only producer.
@@ -749,7 +715,7 @@ export async function runJourney2BackgroundAndStallPhase(world: HarnessWorld): P
 		for (const cycle of [1, 2, 3]) {
 			world.systemOne.enterPhase(
 				`e9-cycle-${cycle}`,
-				e9CycleJudgments(cycle),
+				cycle === 1 ? { ...GOAL_INTAKE, ...implementation } : cycle === 2 ? implementation : stages,
 				cycle === 1
 					? {
 							expect: (request) => {
@@ -811,6 +777,12 @@ export async function runJourney2BackgroundAndStallPhase(world: HarnessWorld): P
 		expect(e9Routes[1]?.reason_codes, "the first two routes carry equal reason codes").toEqual(
 			e9Routes[0]?.reason_codes,
 		);
+		expect(
+			world.systemOne.decoded
+				.filter(({ phase, questions }) => phase.startsWith("e9-cycle-") && "work_remaining" in questions)
+				.map(({ phase }) => phase),
+			"repetition uses the first two judgments without paying for a third",
+		).toEqual(["e9-cycle-1", "e9-cycle-2"]);
 		expect(e9Routes[2]?.route, "the third cycle replans on the repeated strategy").toBe("replan");
 		expect(e9Routes[2]?.reason_codes, "the third route names the repeated strategy").toEqual([
 			"strategy_repetition_detected",

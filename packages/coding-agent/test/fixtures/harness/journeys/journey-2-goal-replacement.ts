@@ -1,3 +1,4 @@
+import { FIRST_TURN, NEUTRAL_TURN, ROUTE_JUDGMENTS } from "./journey-2-judgments.ts";
 import "../builtin-install.ts";
 import { expect } from "vitest";
 import { persistGoalAction, replaceGoal } from "../../../../src/core/goals/goal-lifecycle.ts";
@@ -12,64 +13,14 @@ import { verifyOwnerGoalIntent } from "./journey-2-owner-goal-intent.ts";
 import { verifyStageReplacement } from "./journey-2-stage-replacement.ts";
 import { verifyToolHandoffOwnership } from "./journey-2-tool-handoff-ownership.ts";
 
-const ROUTE_JUDGMENTS = {
-	work_remaining: { kind: "noul", probability: 0.97 },
-	missing_work_class: { kind: "choice", choice: "implement", confidence: 0.97 },
-	evidence_sufficient: { kind: "noul", probability: 0.02 },
-	semantic_progress: { kind: "score", level: 1, confidence: 0.97 },
-	strategy_repetition: { kind: "noul", probability: 0.02 },
-	context_stale: { kind: "noul", probability: 0.02 },
-	independent_worker_required: { kind: "noul", probability: 0.02 },
-	capability_escalation_required: { kind: "noul", probability: 0.02 },
-	capability_gap_suspected: { kind: "noul", probability: 0.02 },
-	completion_plausible: { kind: "noul", probability: 0.02 },
-} as const;
-
-const TURN_JUDGMENTS = {
-	...ROUTE_JUDGMENTS,
-	objective_coherent: { kind: "noul", probability: 0.97 },
-	ambiguity_severity: { kind: "score", level: 0, confidence: 1 },
-	missing_information: { kind: "noul", probability: 0.02 },
-	acceptance_complete: { kind: "noul", probability: 0.97 },
-	grounding_sufficient: { kind: "noul", probability: 0.97 },
-	step_relevant: { kind: "noul", probability: 0.97 },
-	evidence_sufficient_to_act: { kind: "noul", probability: 0.97 },
-	unsupported_assumption_present: { kind: "noul", probability: 0.02 },
-	route: { kind: "choice", choice: "inspect", confidence: 0.97 },
-	action_accomplished_step: { kind: "noul", probability: 0.02 },
-	conclusions_supported: { kind: "noul", probability: 0.97 },
-	scope_violation: { kind: "noul", probability: 0.02 },
-	unrelated_behavior_change: { kind: "noul", probability: 0.02 },
-	replan_required: { kind: "noul", probability: 0.02 },
-	next_status: { kind: "choice", choice: "continue", confidence: 0.97 },
-} as const;
-
-const {
-	objective_coherent: _objectiveCoherent,
-	ambiguity_severity: _ambiguitySeverity,
-	missing_information: _missingInformation,
-	acceptance_complete: _acceptanceComplete,
-	grounding_sufficient: _groundingSufficient,
-	...CONTINUATION_TURN_JUDGMENTS
-} = TURN_JUDGMENTS;
-
 /** Extend journey 2's goal orchestration across a late route judgment and a real goal replacement. */
 export async function verifyGoalReplacementDuringRoute(world: HarnessWorld): Promise<void> {
 	for (const directReplacement of [false, true]) await verifyReplacementVariant(world, directReplacement);
 	await verifyReplacementVariant(world, true, true);
-	await verifyGoalRetrievalReplacement(world, {
-		bootstrap: TURN_JUDGMENTS,
-		first: TURN_JUDGMENTS,
-		later: CONTINUATION_TURN_JUDGMENTS,
-		route: ROUTE_JUDGMENTS,
-	});
-	await verifyStageReplacement(world, {
-		first: TURN_JUDGMENTS,
-		replacement: TURN_JUDGMENTS,
-		route: ROUTE_JUDGMENTS,
-	});
-	await verifyGoalCancellation(world, { active: TURN_JUDGMENTS, replacement: TURN_JUDGMENTS });
-	await verifyToolHandoffOwnership(world, TURN_JUDGMENTS);
+	await verifyGoalRetrievalReplacement(world);
+	await verifyStageReplacement(world);
+	await verifyGoalCancellation(world);
+	await verifyToolHandoffOwnership(world);
 	await verifyOwnerGoalIntent(world);
 }
 
@@ -117,7 +68,7 @@ async function verifyReplacementVariant(
 	const failures: unknown[] = [];
 	try {
 		// Normal-order control also admits A through the real objective certificates before its next route is held.
-		world.systemOne.enterPhase(`${label}-a-control`, TURN_JUDGMENTS);
+		world.systemOne.enterPhase(`${label}-a-control`, NEUTRAL_TURN);
 		world.provider.enqueue("root", text(`${label}-a-control`, "The first boundary remains under inspection."));
 		const first = await withDeadline(
 			world.trace,
@@ -178,7 +129,7 @@ async function verifyReplacementVariant(
 		expect(world.provider.requests, `${label}: replacement needs no provider turn`).toHaveLength(beforeRequests);
 		// A held transport request answers from its captured phase. B's script is ready before it
 		// settles, so an unintended old turn is observed as a real request rather than an unscripted-I/O failure.
-		world.systemOne.enterPhase(`${label}-b-control`, TURN_JUDGMENTS);
+		world.systemOne.enterPhase(`${label}-b-control`, FIRST_TURN);
 		const answer = "The second boundary remains under inspection.";
 		world.provider.enqueue("root", text(`${label}-b-control`, answer));
 		releaseRoute.release();

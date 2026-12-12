@@ -1013,6 +1013,11 @@ Enforced by: packages/coding-agent/src/core/remote/remote-jobs.ts (places and ru
 
 ## System One
 
+**Route judgments run only while the choice is open.** Reconcile live facts before skipping the
+evaluation. An accepted preflight directive or repeated strategy on unchanged evidence can already
+decide the route. A replaced goal must reject any late result before it can steer the next turn.
+Enforced by: packages/coding-agent/src/core/objective-execution/objective-route-policy.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-2-stage-replacement.ts; packages/coding-agent/test/fixtures/harness/journeys/journey-2-background-and-stall.ts
+
 **One judgment serves the same checkpoint across entry points.** Direct, required and batched evaluations
 derive one default objective and revision. A change of task, work unit, parent certificates, evidence,
 confidence floor, policy, program or model requires a fresh judgment. Legacy certificates without a

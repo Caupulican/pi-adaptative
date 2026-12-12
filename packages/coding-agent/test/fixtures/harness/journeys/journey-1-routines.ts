@@ -39,6 +39,7 @@ import {
 	routineScheduleInputOf,
 } from "../../../../src/core/routines/routine-contract.ts";
 import { ROUTINE_INTAKE_SUBMISSION_TOOL_NAME } from "../../../../src/core/routines/routine-intake-extractor.ts";
+import { intakeTimingSchema } from "../../../../src/core/routines/routine-intake-timing.ts";
 import { ROUTINE_RESULT_WAKES_HOLD } from "../../../../src/core/routines/routine-parent-input.ts";
 import type { RoutineToolSummary } from "../../../../src/core/routines/routine-tool.ts";
 import { type AwayCiCredentials, createCiAwayEventSources } from "../../../../src/host/ci/ci-away-event-sources.ts";
@@ -1996,6 +1997,8 @@ async function runJourney1RoutineIntake(world: HarnessWorld, profile: Orchestrat
 		const third = latestSource();
 		expect(third.text).toBe(noTiming);
 
+		const ciTiming = intakeTimingSchema.anyOf.find(({ properties }) => properties.kind.const === "event");
+		expect(ciTiming?.required, "CI failure alone needs no named workflow or outcomes").toEqual(["kind"]);
 		world.systemOne.enterPhase("routine-intake-pass", {
 			requests_automation: { kind: "noul", probability: 0.98 },
 			explicit: { kind: "noul", probability: 0.98 },

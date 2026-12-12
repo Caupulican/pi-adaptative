@@ -7,21 +7,12 @@ import { ModelRegistry } from "../../../../src/core/model-registry.ts";
 import { goalObjectiveId } from "../../../../src/core/orchestration/work-state-projection.ts";
 import { estimateProviderRequestTokens } from "../../../../src/kernel/provider-request-estimator.ts";
 import { calls, createBarrier, HARNESS_API, HARNESS_PROVIDER, type ScriptStep } from "../scripted-provider.ts";
-import { type HarnessWorld, SCRIPTED_TRACKS, type ScriptedJudgment, withDeadline } from "../session-fixture.ts";
+import { type HarnessWorld, SCRIPTED_TRACKS, withDeadline } from "../session-fixture.ts";
+import { CONTINUE_POSTFLIGHT, FIRST_TURN, GOAL_INTAKE, INSPECTION_STAGES } from "./journey-2-judgments.ts";
 import { LIMITS_PATH, latestBatchResults, rejectionOf } from "./shared.ts";
 
-interface RetrievalJudgments {
-	bootstrap: Readonly<Record<string, ScriptedJudgment>>;
-	first: Readonly<Record<string, ScriptedJudgment>>;
-	later: Readonly<Record<string, ScriptedJudgment>>;
-	route: Readonly<Record<string, ScriptedJudgment>>;
-}
-
 /** Real minions retain their accepted A terminal while replacement refuses new A publication. */
-export async function verifyGoalRetrievalReplacement(
-	world: HarnessWorld,
-	judgments: RetrievalJudgments,
-): Promise<void> {
+export async function verifyGoalRetrievalReplacement(world: HarnessWorld): Promise<void> {
 	// Legacy mode has no semantic retrieve route or price-selected gathering executor.
 	if (!world.systemOne.enabled) return;
 	const label = "goal-replacement-with-priced-minion";
@@ -107,7 +98,7 @@ export async function verifyGoalRetrievalReplacement(
 		// An actual root preflight creates the retrieve directive; the route checkpoint's
 		// missing_work_class catalog does not offer retrieve as a semantic choice.
 		world.systemOne.enterPhase(`${label}-root-bootstrap`, {
-			...judgments.bootstrap,
+			...FIRST_TURN,
 			missing_work_class: { kind: "choice", choice: "investigate", confidence: 0.55 },
 			evidence_sufficient: { kind: "noul", probability: 0.97 },
 		});
@@ -129,7 +120,7 @@ export async function verifyGoalRetrievalReplacement(
 		});
 		expect(world.provider.requests.slice(bootstrapRequests).map((request) => request.model.id)).toEqual(["root"]);
 		for (let index = 0; index < 2; index++) {
-			world.systemOne.enterPhase(`${label}-root-learning-${index}`, judgments.later);
+			world.systemOne.enterPhase(`${label}-root-learning-${index}`, INSPECTION_STAGES);
 			world.provider.enqueue(
 				"root",
 				accountedText(`${label}-root-learning-${index}`, "The source boundary remains under inspection."),
@@ -186,9 +177,7 @@ export async function verifyGoalRetrievalReplacement(
 			`${label}: actual worker request records its fixed prefix`,
 		).toBeGreaterThan(0);
 		const beforeRequests = world.provider.requests.length;
-		world.systemOne.enterPhase(`${label}-held-minion`, {
-			...judgments.route,
-		});
+		world.systemOne.enterPhase(`${label}-held-minion`, {});
 		world.provider.enqueue(
 			"worker-a",
 			{
@@ -264,15 +253,9 @@ export async function verifyGoalRetrievalReplacement(
 			`${label}: stale gathered context has no durable publication`,
 		).toEqual([]);
 
-		const {
-			step_relevant: _stepRelevant,
-			evidence_sufficient_to_act: _evidenceSufficientToAct,
-			unsupported_assumption_present: _unsupportedAssumptionPresent,
-			route: _preflightRoute,
-			...workerRetrievalJudgments
-		} = judgments.first;
 		world.systemOne.enterPhase(`${label}-b-retrieval`, {
-			...workerRetrievalJudgments,
+			...GOAL_INTAKE,
+			...CONTINUE_POSTFLIGHT,
 		});
 		world.provider.enqueue(
 			"worker-a",
@@ -316,10 +299,7 @@ export async function verifyGoalRetrievalReplacement(
 		).toBe(true);
 		await withDeadline(world.trace, `${label}: B parent notified`, bParentReached.promise);
 		await withDeadline(world.trace, `${label}: B parent idle`, session.waitForForegroundIdle());
-		world.systemOne.enterPhase(
-			`${label}-consume-current-context`,
-			Object.fromEntries(Object.entries(judgments.later).filter(([id]) => !(id in judgments.route))),
-		);
+		world.systemOne.enterPhase(`${label}-consume-current-context`, INSPECTION_STAGES);
 		const final = "The current source boundary remains under inspection.";
 		world.provider.enqueue("root", {
 			...accountedText(`${label}-consume-current-context`, final),

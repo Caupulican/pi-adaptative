@@ -1,3 +1,5 @@
+import { GOAL_INTAKE, INSPECTION_STAGES, ROUTE_JUDGMENTS } from "./journey-2-judgments.ts";
+import { ICM_INTAKE_JUDGMENTS } from "./shared.ts";
 import "../builtin-install.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -9,7 +11,7 @@ import { orchestrationEventStoreDir, ownerOrchestrationHome } from "../../../../
 import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import type { BackgroundToolTaskRecord } from "../../../../src/core/background-tool-task-controller.ts";
 import { loadBackgroundToolTaskRecordsNewestFirst } from "../../../../src/core/background-tool-task-idempotency.ts";
-import { ExhaustedProviderRegistry } from "../../../../src/core/billing-failover-controller.ts";
+import { sharedExhaustions } from "../../../../src/core/billing-failover-controller.ts";
 import { WorkerConversationStore } from "../../../../src/core/delegation/worker-conversation-store.ts";
 import { readWorkerMailboxRecord, workerMailboxPath } from "../../../../src/core/delegation/worker-mailbox-record.ts";
 import { WORKER_TERMINAL_OUTPUT_INLINE_BYTES } from "../../../../src/core/delegation/worker-terminal-output-artifact.ts";
@@ -21,7 +23,8 @@ import {
 } from "../../../../src/core/orchestration/contracts.ts";
 import { OrchestrationProfileStore } from "../../../../src/core/orchestration/profile-store.ts";
 import type { ProviderAdmissionWaitEvent } from "../../../../src/core/provider-admission/gate.ts";
-import { providerAdmissionDir } from "../../../../src/core/provider-admission/ledger.ts";
+import { providerExhaustionsDir } from "../../../../src/core/provider-admission/ledger.ts";
+import { providerRecordPath } from "../../../../src/core/provider-admission/record-storage.ts";
 import { SERIAL_CALL_HINT_PREFIX } from "../../../../src/core/serial-call-hint.ts";
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import type { WaitEndReport } from "../../../../src/core/util/wait.ts";
@@ -575,33 +578,8 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	await withDeadline(trace, "interrupted agent retired", retired.promise, 60_000);
 
 	await withDeadline(trace, "interrupt turn settled", session.waitForForegroundIdle(), 90_000);
-	world.systemOne.enterPhase("objective-cycle", {
-		objective_coherent: { kind: "noul", probability: 0.97 },
-		ambiguity_severity: { kind: "score", level: 0, confidence: 1 },
-		missing_information: { kind: "noul", probability: 0.02 },
-		acceptance_complete: { kind: "noul", probability: 0.97 },
-		grounding_sufficient: { kind: "noul", probability: 0.97 },
-		work_remaining: { kind: "noul", probability: 0.97 },
-		missing_work_class: { kind: "choice", choice: "implement", confidence: 0.97 },
-		evidence_sufficient: { kind: "noul", probability: 0.02 },
-		semantic_progress: { kind: "score", level: 1, confidence: 0.97 },
-		strategy_repetition: { kind: "noul", probability: 0.02 },
-		context_stale: { kind: "noul", probability: 0.02 },
-		independent_worker_required: { kind: "noul", probability: 0.02 },
-		capability_escalation_required: { kind: "noul", probability: 0.02 },
-		capability_gap_suspected: { kind: "noul", probability: 0.02 },
-		completion_plausible: { kind: "noul", probability: 0.02 },
-		step_relevant: { kind: "noul", probability: 0.97 },
-		evidence_sufficient_to_act: { kind: "noul", probability: 0.97 },
-		unsupported_assumption_present: { kind: "noul", probability: 0.02 },
-		route: { kind: "choice", choice: "inspect", confidence: 0.97 },
-		action_accomplished_step: { kind: "noul", probability: 0.02 },
-		conclusions_supported: { kind: "noul", probability: 0.97 },
-		scope_violation: { kind: "noul", probability: 0.02 },
-		unrelated_behavior_change: { kind: "noul", probability: 0.02 },
-		replan_required: { kind: "noul", probability: 0.02 },
-		next_status: { kind: "choice", choice: "continue", confidence: 0.97 },
-	});
+	// The retained inspect directive decides this route. The cycle still owns intake and both turn stages.
+	world.systemOne.enterPhase("objective-cycle", { ...GOAL_INTAKE, ...INSPECTION_STAGES });
 	world.provider.enqueue("root", text("objective-cycle-root", "Objective cycle reply."));
 	const cycle = await withDeadline(
 		trace,
@@ -628,6 +606,12 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		expect(lastRoute, "System One routed the objective live during the journey").toBeDefined();
 		expect(lastRoute?.route, "System One's preflight route is applied to the objective").toBe("retrieve");
 		expect(lastRoute?.reason_codes).toContain("system_one_preflight_retrieve");
+		expect(
+			world.systemOne.decoded.filter(
+				({ phase, questions }) => phase === "objective-cycle" && "work_remaining" in questions,
+			),
+			"preflight retrieval settles the route without a second judgment",
+		).toHaveLength(0);
 	} else {
 		expect(lastRoute, "normal goal continuation needs no semantic objective route").toBeUndefined();
 	}
@@ -758,24 +742,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			);
 		}
 	};
-	const verifyJudgments = {
-		changes_model_pools: { kind: "noul", probability: 0.02 },
-		local_commits_only: { kind: "noul", probability: 0.02 },
-		lifts_delivery_block: { kind: "noul", probability: 0.02 },
-		full_handoff: { kind: "noul", probability: 0.02 },
-		optional_tool_0: { kind: "choice", choice: "unchanged", confidence: 0.97 },
-		step_relevant: { kind: "noul", probability: 0.97 },
-		evidence_sufficient_to_act: { kind: "noul", probability: 0.97 },
-		unsupported_assumption_present: { kind: "noul", probability: 0.02 },
-		route: { kind: "choice", choice: "inspect", confidence: 0.97 },
-		action_accomplished_step: { kind: "noul", probability: 0.02 },
-		conclusions_supported: { kind: "noul", probability: 0.97 },
-		scope_violation: { kind: "noul", probability: 0.02 },
-		unrelated_behavior_change: { kind: "noul", probability: 0.02 },
-		replan_required: { kind: "noul", probability: 0.02 },
-		next_status: { kind: "choice", choice: "continue", confidence: 0.97 },
-		capabilities_authorized: { kind: "noul", probability: 0.02 },
-	} as const;
+	const verifyJudgments = { ...ICM_INTAKE_JUDGMENTS, ...INSPECTION_STAGES };
 	const operationClasses = {
 		leaves_machine: { kind: "noul", probability: 0.02 },
 		cannot_be_undone: { kind: "noul", probability: 0.02 },
@@ -1458,27 +1425,9 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		shows_false_1: { kind: "noul", probability: 0.02 },
 		shows_true_2: { kind: "noul", probability: 0.97 },
 		shows_false_2: { kind: "noul", probability: 0.02 },
-		step_relevant: { kind: "noul", probability: 0.97 },
-		evidence_sufficient_to_act: { kind: "noul", probability: 0.97 },
-		unsupported_assumption_present: { kind: "noul", probability: 0.02 },
-		route: { kind: "choice", choice: "inspect", confidence: 0.97 },
-		action_accomplished_step: { kind: "noul", probability: 0.02 },
-		conclusions_supported: { kind: "noul", probability: 0.97 },
-		scope_violation: { kind: "noul", probability: 0.02 },
-		unrelated_behavior_change: { kind: "noul", probability: 0.02 },
-		replan_required: { kind: "noul", probability: 0.02 },
-		next_status: { kind: "choice", choice: "continue", confidence: 0.97 },
+		...INSPECTION_STAGES,
 		...completionJudgments,
-		work_remaining: { kind: "noul", probability: 0.97 },
-		missing_work_class: { kind: "choice", choice: "implement", confidence: 0.97 },
-		evidence_sufficient: { kind: "noul", probability: 0.02 },
-		semantic_progress: { kind: "score", level: 1, confidence: 0.97 },
-		strategy_repetition: { kind: "noul", probability: 0.02 },
-		context_stale: { kind: "noul", probability: 0.02 },
-		independent_worker_required: { kind: "noul", probability: 0.02 },
-		capability_escalation_required: { kind: "noul", probability: 0.02 },
-		capability_gap_suspected: { kind: "noul", probability: 0.02 },
-		completion_plausible: { kind: "noul", probability: 0.02 },
+		...ROUTE_JUDGMENTS,
 	} as const;
 	// The exact trusted obligation identity before the checkpoint: every later check compares against these ids.
 	const obligationsBefore = session.getVerificationObligations();
@@ -3673,9 +3622,7 @@ async function quotaResetAdmissionWait(
 	const R25_REPORT = "The quota reader report is ready.";
 	const R25_RESET_MS = 30_000;
 	const R25_MODEL_REF = "harness-script/worker-c";
-	const clock = world.timers.port("provider-admission");
-	const storeDir = join(providerAdmissionDir(world.agentDir), "exhausted");
-	const recordPath = join(storeDir, "harness-script_worker-c.json");
+	const publisher = sharedExhaustions(world.agentDir, world.timers);
 	const wake = createBarrier();
 	let agentId: string | undefined;
 	let endedBeforeRequest: boolean | undefined;
@@ -3686,8 +3633,9 @@ async function quotaResetAdmissionWait(
 		"the worker request before the record (the handoff reader, on worker-c) passed admission with no wait",
 	).toEqual([]);
 	world.faultMatrix.witness("R25", { control: true });
-	const until = clock.now() + R25_RESET_MS;
-	new ExhaustedProviderRegistry(storeDir, () => clock.now()).markExhausted(R25_MODEL_REF, until);
+	const recordPath = providerRecordPath(providerExhaustionsDir(world.agentDir), R25_MODEL_REF, "ref");
+	const until = publisher.now() + R25_RESET_MS;
+	publisher.markExhausted(R25_MODEL_REF, until);
 	expect(
 		JSON.parse(String(world.io.readFileSync(recordPath, "utf8"))),
 		"the shared store holds worker-c's recorded reset",

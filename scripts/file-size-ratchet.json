@@ -15,7 +15,7 @@
 		"packages/coding-agent/src/modes/interactive/components/settings-selector.ts": 2664,
 		"packages/coding-agent/src/core/model-router/read-only-shell-policy.ts": 3147,
 		"packages/coding-agent/src/core/tools/delegate.ts": 3170,
-		"packages/coding-agent/src/core/routines/routine-intake-timing.ts": 3275,
+		"packages/coding-agent/src/core/routines/routine-intake-timing.ts": 3273,
 		"packages/coding-agent/src/core/delegation/worker-agent-control-coordinator.ts": 1973,
 		"packages/coding-agent/src/core/routines/routine-contract.ts": 2885,
 		"packages/coding-agent/src/core/runtime-builder.ts": 2790,

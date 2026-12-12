@@ -142,16 +142,14 @@ export const intakeTimingSchema = Type.Union([
 	Type.Object(
 		{
 			kind: Type.Literal("event"),
-			conclusions: {
-				...ciEventSchema.properties.conclusions,
+			conclusions: Type.With(ciEventSchema.properties.conclusions, {
 				description:
 					"Every outcome the owner named; finishing or ending names all of them. Leave it out when the owner named only failure.",
-			},
-			workflowPath: {
-				...ciEventSchema.properties.workflowPath,
+			}),
+			workflowPath: Type.With(ciEventSchema.properties.workflowPath, {
 				description:
 					"Only when the owner named a workflow file (such as ci.yml): .github/workflows/ followed by that file name. Leave it out otherwise.",
-			},
+			}),
 		},
 		{ additionalProperties: false },
 	),

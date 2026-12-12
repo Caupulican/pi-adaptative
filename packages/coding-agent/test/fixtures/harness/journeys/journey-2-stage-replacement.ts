@@ -4,17 +4,18 @@ import { createGoalState } from "../../../../src/core/goals/goal-state.ts";
 import { ObjectiveExecutionInterruptedError } from "../../../../src/core/objective-execution/current-objective-execution.ts";
 import { goalObjectiveId } from "../../../../src/core/orchestration/work-state-projection.ts";
 import { calls, createBarrier, type ScriptedRequest, text } from "../scripted-provider.ts";
-import { type HarnessWorld, projectPath, type ScriptedJudgment, withDeadline } from "../session-fixture.ts";
+import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
+import {
+	CONTINUE_POSTFLIGHT,
+	FIRST_TURN,
+	GOAL_INTAKE,
+	NEUTRAL_PREFLIGHT,
+	NEUTRAL_TURN,
+} from "./journey-2-judgments.ts";
 import { latestBatchResults } from "./shared.ts";
 
-interface StageJudgments {
-	readonly first: Readonly<Record<string, ScriptedJudgment>>;
-	readonly replacement: Readonly<Record<string, ScriptedJudgment>>;
-	readonly route: Readonly<Record<string, ScriptedJudgment>>;
-}
-
 /** Compare a late stage result with already accepted guidance through the actual next objective route. */
-export async function verifyStageReplacement(world: HarnessWorld, judgments: StageJudgments): Promise<void> {
+export async function verifyStageReplacement(world: HarnessWorld): Promise<void> {
 	if (!world.systemOne.enabled) return;
 	for (const stage of ["preflight", "postflight"] as const) {
 		const orderings = [
@@ -57,46 +58,23 @@ export async function verifyStageReplacement(world: HarnessWorld, judgments: Sta
 			let projection = "";
 			let observedGoalId: string | undefined;
 			const errors: string[] = [];
-			const preflightIds = [
-				"step_relevant",
-				"evidence_sufficient_to_act",
-				"unsupported_assumption_present",
-				"route",
-			];
-			const postflightIds = [
-				"action_accomplished_step",
-				"conclusions_supported",
-				"scope_violation",
-				"unrelated_behavior_change",
-				"replan_required",
-				"next_status",
-			];
-			const postflight = Object.fromEntries(
-				Object.entries(judgments.first).filter(([id]) => postflightIds.includes(id)),
-			);
-			const neutralPreflight = {
-				step_relevant: { kind: "noul", probability: 0.97 },
-				evidence_sufficient_to_act: { kind: "noul", probability: 0.97 },
-				unsupported_assumption_present: { kind: "noul", probability: 0.02 },
-				route: { kind: "choice", choice: "reason", confidence: 0.97 },
-			} as const;
 			const holdStage = (): void => {
 				world.systemOne.enterPhase(
 					`${label}-held-stage`,
 					stage === "preflight"
 						? {
-								...neutralPreflight,
+								...NEUTRAL_PREFLIGHT,
 								route: { kind: "choice", choice: "blocked", confidence: 0.97 },
 							}
 						: {
-								...postflight,
+								...CONTINUE_POSTFLIGHT,
 								next_status: { kind: "choice", choice: "blocked", confidence: 0.97 },
 							},
 					{
 						gate: release.promise,
 						expect: (request) => {
 							expect(Object.keys(request.questions).sort()).toEqual(
-								[...(stage === "preflight" ? preflightIds : postflightIds)].sort(),
+								Object.keys(stage === "preflight" ? NEUTRAL_PREFLIGHT : CONTINUE_POSTFLIGHT).sort(),
 							);
 							projection = JSON.stringify(request.state);
 							observedGoalId = session.getGoalStateSnapshot()?.goalId;
@@ -128,7 +106,7 @@ export async function verifyStageReplacement(world: HarnessWorld, judgments: Sta
 							if (!armed) return;
 							armed = false;
 							if (stage === "preflight") holdStage();
-							else world.systemOne.enterPhase(`${label}-neutral-preflight`, neutralPreflight);
+							else world.systemOne.enterPhase(`${label}-neutral-preflight`, NEUTRAL_PREFLIGHT);
 						});
 					},
 				],
@@ -158,10 +136,7 @@ export async function verifyStageReplacement(world: HarnessWorld, judgments: Sta
 					}),
 				);
 				// A neutral accepted preflight leaves no next-compose directive in the baseline.
-				world.systemOne.enterPhase(`${label}-baseline`, {
-					...judgments.first,
-					route: { kind: "choice", choice: "reason", confidence: 0.97 },
-				});
+				world.systemOne.enterPhase(`${label}-baseline`, NEUTRAL_TURN);
 				world.provider.enqueue(
 					"root",
 					text(`${label}-baseline`, "The original boundary remains under inspection."),
@@ -225,7 +200,7 @@ export async function verifyStageReplacement(world: HarnessWorld, judgments: Sta
 								reached.release();
 							} else holdStage();
 						} else if (!stageSettled && (!late || lateEdit))
-							world.systemOne.enterPhase(`${label}-stage-postflight`, postflight);
+							world.systemOne.enterPhase(`${label}-stage-postflight`, CONTINUE_POSTFLIGHT);
 					},
 				};
 				if (lateEdit)
@@ -301,23 +276,7 @@ export async function verifyStageReplacement(world: HarnessWorld, judgments: Sta
 				const beforeNext = world.provider.requests.length;
 				world.systemOne.enterPhase(
 					`${label}-next-route`,
-					late
-						? judgments.replacement
-						: {
-								...judgments.route,
-								...Object.fromEntries(
-									Object.entries(judgments.replacement).filter(
-										([id]) =>
-											[
-												"objective_coherent",
-												"ambiguity_severity",
-												"missing_information",
-												"acceptance_complete",
-												"grounding_sufficient",
-											].includes(id) && ordering !== "same-a",
-									),
-								),
-							},
+					late ? FIRST_TURN : ordering === "same-a" ? {} : GOAL_INTAKE,
 				);
 				// A preflight refusal leaves the potential answer queued for B. Postflight already consumed
 				// its distinct original answer, so B receives its own response after the held judgment settles.

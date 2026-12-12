@@ -6,14 +6,12 @@ import { createGoalState, type GoalState } from "../../../../src/core/goals/goal
 import { applyGoalAction } from "../../../../src/core/goals/goal-tool-core.ts";
 import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import { calls, createBarrier, text } from "../scripted-provider.ts";
-import { type HarnessWorld, type ScriptedJudgment, withDeadline } from "../session-fixture.ts";
+import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
+import { CONTINUE_POSTFLIGHT, NEUTRAL_PREFLIGHT, NEUTRAL_TURN } from "./journey-2-judgments.ts";
 import { handoffFor, latestBatchResults, requestTexts } from "./shared.ts";
 
 /** Observe physical invocation ownership separately from a later background scheduling boundary. */
-export async function verifyToolHandoffOwnership(
-	world: HarnessWorld,
-	turnJudgments: Readonly<Record<string, ScriptedJudgment>>,
-): Promise<void> {
+export async function verifyToolHandoffOwnership(world: HarnessWorld): Promise<void> {
 	for (const variant of ["clock-a", "clock-unbound-a", "manual-a", "adopt-b", "replace-b"] as const) {
 		const label = `tool-handoff-origin-${variant}`;
 		const callId = `${label}-call`;
@@ -36,18 +34,8 @@ export async function verifyToolHandoffOwnership(
 		let terminalCount = 0;
 		let terminalProviderPayloads = 0;
 		let potentialProviderGoal: string | undefined;
-		const stageIds = ["step_relevant", "evidence_sufficient_to_act", "unsupported_assumption_present", "route"];
-		const postIds = [
-			"action_accomplished_step",
-			"conclusions_supported",
-			"scope_violation",
-			"unrelated_behavior_change",
-			"replan_required",
-			"next_status",
-		];
 		const preflight = {
-			...Object.fromEntries(Object.entries(turnJudgments).filter(([id]) => stageIds.includes(id))),
-			route: { kind: "choice", choice: "reason", confidence: 0.97 },
+			...NEUTRAL_PREFLIGHT,
 			// The actual foreground bash calls are judged in this phase after preflight.
 			// Their scripted local output has no external effect, and the internal prompt records no owner request.
 			leaves_machine: { kind: "noul", probability: 0.02 },
@@ -56,7 +44,6 @@ export async function verifyToolHandoffOwnership(
 			acquires_external_code: { kind: "noul", probability: 0.02 },
 			request_authorizes: { kind: "noul", probability: 0.02 },
 		} as const;
-		const postflight = Object.fromEntries(Object.entries(turnJudgments).filter(([id]) => postIds.includes(id)));
 		const { session, settingsManager } = await world.createRootSession("root", {
 			agentDir,
 			sessionManager: manager,
@@ -154,10 +141,7 @@ export async function verifyToolHandoffOwnership(
 					now: new Date().toISOString(),
 				}),
 			);
-			world.systemOne.enterPhase(`${label}-baseline`, {
-				...turnJudgments,
-				route: { kind: "choice", choice: "reason", confidence: 0.97 },
-			});
+			world.systemOne.enterPhase(`${label}-baseline`, NEUTRAL_TURN);
 			world.provider.enqueue("root", text(`${label}-baseline`, "The original boundary remains under inspection."));
 			expect(
 				(await withDeadline(world.trace, `${label}: baseline`, session.continueGoalOnce({ maxStallTurns: 3 })))
@@ -223,7 +207,7 @@ export async function verifyToolHandoffOwnership(
 						expect(latestBatchResults(request).find((result) => result.toolName === "bash")?.text).toContain(
 							taskId,
 						);
-						world.systemOne.enterPhase(`${label}-postflight`, postflight);
+						world.systemOne.enterPhase(`${label}-postflight`, CONTINUE_POSTFLIGHT);
 					},
 				});
 			pending = session
@@ -298,10 +282,7 @@ export async function verifyToolHandoffOwnership(
 				expect(terminalProviderPayloads).toBe(0);
 				expect(diagnostic.terminalAssistantCount).toBe(0);
 				expect(counters(goalAfterTerminal)).toEqual(counters(goalBeforeTerminal));
-				world.systemOne.enterPhase(`${label}-explicit-b`, {
-					...turnJudgments,
-					route: { kind: "choice", choice: "reason", confidence: 0.97 },
-				});
+				world.systemOne.enterPhase(`${label}-explicit-b`, NEUTRAL_TURN);
 				const beforeExplicitRequests = world.provider.requests.length;
 				explicitBSubmitted = (
 					await withDeadline(

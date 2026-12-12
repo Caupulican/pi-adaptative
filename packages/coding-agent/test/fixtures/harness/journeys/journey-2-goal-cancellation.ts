@@ -3,17 +3,12 @@ import { persistGoalAction } from "../../../../src/core/goals/goal-lifecycle.ts"
 import { createGoalState } from "../../../../src/core/goals/goal-state.ts";
 import { applyGoalAction } from "../../../../src/core/goals/goal-tool-core.ts";
 import { text } from "../scripted-provider.ts";
-import { type HarnessWorld, type ScriptedJudgment, withDeadline } from "../session-fixture.ts";
+import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { verifyCancelledWorkerCleanReopen } from "./journey-2-cancelled-worker-reopen.ts";
+import { FIRST_TURN, NEUTRAL_TURN } from "./journey-2-judgments.ts";
 
 /** Cancellation must dominate an earlier requirement's recovery advice in a fresh idle pass. */
-export async function verifyGoalCancellation(
-	world: HarnessWorld,
-	judgments: {
-		active: Readonly<Record<string, ScriptedJudgment>>;
-		replacement: Readonly<Record<string, ScriptedJudgment>>;
-	},
-): Promise<void> {
+export async function verifyGoalCancellation(world: HarnessWorld): Promise<void> {
 	const label = "goal-cancellation-after-requirement-recovery";
 	const agentDir = `${world.agentDir}-${label}`;
 	const manager = world.createSessionManager(agentDir);
@@ -70,7 +65,7 @@ export async function verifyGoalCancellation(
 			session.saveGoalStateSnapshot(blocked.state);
 		}
 		const activeSnapshot = session.getGoalRuntimeSnapshot({ maxStallTurns: 3 });
-		world.systemOne.enterPhase(`${label}-active-control`, judgments.active);
+		world.systemOne.enterPhase(`${label}-active-control`, NEUTRAL_TURN);
 		const activeRequests = world.provider.requests.length;
 		world.provider.enqueue("root", text(`${label}-active-control`, "The first boundary remains under inspection."));
 		const active = await withDeadline(
@@ -121,7 +116,7 @@ export async function verifyGoalCancellation(
 		);
 		if (!started.ok) throw new Error(started.error);
 		session.saveGoalStateSnapshot(started.state);
-		world.systemOne.enterPhase(`${label}-b-control`, judgments.replacement);
+		world.systemOne.enterPhase(`${label}-b-control`, FIRST_TURN);
 		if (cancelledRequests.length > 0) world.provider.enqueue("root", text(`${label}-b-response`, answer));
 		const bRequests = world.provider.requests.length;
 		const bEntries = manager.getBranch().length;
