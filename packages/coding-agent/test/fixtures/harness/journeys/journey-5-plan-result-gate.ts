@@ -145,7 +145,7 @@ export async function runJourney5PlanResultGatePhase(world: HarnessWorld, sessio
 		session.prompt("Find where the retry limit is read, then list its rename everywhere."),
 	);
 	await withDeadline(trace, "J5 gate: the plan started", started.promise);
-	await withDeadline(trace, "J5 gate: the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J5 gate: the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J5 gate: root idle", session.waitForForegroundIdle());
 	const plan = planTitled(session, TITLE);
 	expect(

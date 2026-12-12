@@ -40,6 +40,7 @@ import {
 	teamMessages,
 	waitForBotRosterState,
 } from "./journey-7-shared.ts";
+import { rejectionOf } from "./shared.ts";
 
 const READER = "reader-one";
 const READER_SOUL = "You answer owner questions about the retry limit with one short sentence.";
@@ -321,10 +322,8 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 
 	// A mention of a bot the group does not hold is refused before any delivery or write.
 	const storedBefore = teamMessages(session, TEAM).length;
-	await expect(
-		session.sendOperatorMessageToTeam(TEAM, OUTSIDER_MENTION),
-		"the refusal names the bot and the group",
-	).rejects.toThrow(NOT_A_MEMBER);
+	const refusal = await rejectionOf(session.sendOperatorMessageToTeam(TEAM, OUTSIDER_MENTION));
+	expect(refusal?.message, "the refusal names the bot and the group").toContain(NOT_A_MEMBER);
 	expect(
 		{ stored: teamMessages(session, TEAM).length, storedBefore },
 		"a refused group message delivers nothing and stores nothing",

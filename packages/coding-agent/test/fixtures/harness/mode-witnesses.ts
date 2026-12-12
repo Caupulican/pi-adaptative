@@ -1206,7 +1206,7 @@ async function runQuitWithHeldDispose(world: HarnessWorld): Promise<QuitRun> {
 	(armedListener(harness.installs, "unhandledRejection") as (reason: unknown) => void)(fixedError(REJECTION_STACK));
 	harness.hold.release();
 	// The terminal owner's single completed quit is the lifecycle join; a separate zero-exit-only promise cannot represent forced/crash paths.
-	await withDeadline(world.trace, "quit: the process exits", harness.exited.promise, 60_000);
+	await withDeadline(world.trace, "quit: the process exits", harness.exited.promise);
 	expect(harness.endCalls, "normal quit reaches exactly one successful terminal outcome").toEqual([
 		{ code: 0, reason: "quit" },
 	]);
@@ -1295,12 +1295,11 @@ async function runQuitSecondSignal(world: HarnessWorld, signal: "SIGTERM" | "SIG
 		harness.hold.release();
 		try {
 			const disposal = harness.runtimeDisposeCompletion() ?? harness.runtime.dispose();
-			await withDeadline(world.trace, `quit ${signal}: actual runtime cleanup joins`, disposal, 60_000);
+			await withDeadline(world.trace, `quit ${signal}: actual runtime cleanup joins`, disposal);
 			await withDeadline(
 				world.trace,
 				`quit ${signal}: lifecycle removes its force listeners after cleanup`,
 				harness.signalCleanupFinished.promise,
-				60_000,
 			);
 			const exitCode = signal === "SIGINT" ? 130 : 143;
 			expect(harness.exits, `late cleanup cannot add an exit after forced ${signal}`).toEqual([exitCode]);
@@ -1356,12 +1355,11 @@ async function runQuitCrashAfterStop(world: HarnessWorld): Promise<QuitCrashRun>
 		harness.hold.release();
 		try {
 			const disposal = harness.runtimeDisposeCompletion() ?? harness.runtime.dispose();
-			await withDeadline(world.trace, "quit crash: actual runtime cleanup joins", disposal, 60_000);
+			await withDeadline(world.trace, "quit crash: actual runtime cleanup joins", disposal);
 			await withDeadline(
 				world.trace,
 				"quit crash: lifecycle removes its force listeners after cleanup",
 				harness.signalCleanupFinished.promise,
-				60_000,
 			);
 			expect(harness.exits, "late quit cleanup cannot add an exit after the crash outcome").toEqual([1]);
 			expect(harness.endCalls, "the crash remains the sole terminal outcome after actual cleanup").toEqual([
@@ -1890,16 +1888,11 @@ async function runClosingGateAtStart(world: HarnessWorld): Promise<ClosingGateSt
 		(error: unknown) => messageOf(error),
 	);
 	await withDeadline(trace, "closing gate: the extension holds the start", reached.promise);
-	await withDeadline(
-		trace,
-		"closing gate: the owner disposes while the start is held",
-		heldSession.disposeAndWait(),
-		60_000,
-	);
+	await withDeadline(trace, "closing gate: the owner disposes while the start is held", heldSession.disposeAndWait());
 	const fileAtQuit = world.io.peekFile(heldFile) ?? "";
 	const requestsAtQuit = world.provider.requests.length;
 	hold.release();
-	const startOutcome = await withDeadline(trace, "closing gate: the held start settles", start, 60_000);
+	const startOutcome = await withDeadline(trace, "closing gate: the held start settles", start);
 	const requestsAddedByRelease = world.provider.requests.length - requestsAtQuit;
 	const fileAfterRelease = world.io.peekFile(heldFile) ?? "";
 	const fileGrowthByRelease = fileGrowthSince(fileAtQuit, fileAfterRelease);
@@ -2022,13 +2015,8 @@ async function runClosingGateAtCalibration(world: HarnessWorld): Promise<Calibra
 		() => "resolved",
 		(error: unknown) => messageOf(error),
 	);
-	const startOutcome = await withDeadline(trace, "calibration gate: the held start settles", start, 60_000);
-	const disposal = await withDeadline(
-		trace,
-		"calibration gate: the quit completes",
-		quit ?? disposed(heldSession),
-		60_000,
-	);
+	const startOutcome = await withDeadline(trace, "calibration gate: the held start settles", start);
+	const disposal = await withDeadline(trace, "calibration gate: the quit completes", quit ?? disposed(heldSession));
 	// Claimed after the quit completes, so the disclosures the dispose itself writes are part of what is claimed.
 	const quitWarnings = world.warnings.splice(mark);
 	const requestsAddedByQuit = world.provider.requests.length - requestsAtQuit;
@@ -2761,13 +2749,8 @@ async function runAccountQuit(world: HarnessWorld, agentDir: string): Promise<Ac
 		() => "resolved",
 		(error: unknown) => messageOf(error),
 	);
-	const startOutcome = await withDeadline(trace, "account quit: the held refusal settles", start, 60_000);
-	const disposal = await withDeadline(
-		trace,
-		"account quit: the quit completes",
-		quit ?? disposed(heldSession),
-		60_000,
-	);
+	const startOutcome = await withDeadline(trace, "account quit: the held refusal settles", start);
+	const disposal = await withDeadline(trace, "account quit: the quit completes", quit ?? disposed(heldSession));
 	// Claimed after the quit completes, so the disclosures the dispose itself writes are part of what is claimed.
 	const warnings = world.warnings.splice(mark);
 	return {
@@ -3163,7 +3146,6 @@ async function verifyAccountPreflightAbort(world: HarnessWorld, agentDir: string
 					world.trace,
 					"account preflight: close cancels the held account wait",
 					session.disposeAndWait(),
-					60_000,
 				);
 			}
 			expect(
@@ -3341,8 +3323,8 @@ async function verifyPrintOwner(world: HarnessWorld): Promise<void> {
 			finishFlush?.();
 			try {
 				for (const cleanup of [
-					() => withDeadline(world.trace, "print owner: cleanup stops the real runtime", realDispose(), 60_000),
-					() => withDeadline(world.trace, "print owner: cleanup joins any late final flush", run, 60_000),
+					() => withDeadline(world.trace, "print owner: cleanup stops the real runtime", realDispose()),
+					() => withDeadline(world.trace, "print owner: cleanup joins any late final flush", run),
 					() => harness.mode.stop(),
 				]) {
 					try {
@@ -3525,12 +3507,12 @@ async function verifyRetryClosingAndUnicodeQueue(world: HarnessWorld): Promise<v
 			).toEqual([queued]);
 			hold.release();
 			expect(
-				await withDeadline(world.trace, "retry witness: run completes or cancels", prompt, 60_000),
+				await withDeadline(world.trace, "retry witness: run completes or cancels", prompt),
 				"both closed and live retry submissions resolve cleanly",
 			).toBe("resolved");
 			if (close)
 				expect(
-					await withDeadline(world.trace, "retry witness: close completes", close, 60_000),
+					await withDeadline(world.trace, "retry witness: close completes", close),
 					"the closing owner settles",
 				).toBe("disposed");
 			const warnings = world.warnings.splice(warningMark);
@@ -3741,7 +3723,7 @@ async function verifyQueuedGoalRetryRelease(world: HarnessWorld): Promise<void> 
 			]);
 			hold.release();
 			expect(
-				await withDeadline(world.trace, `${label}: the delivering run ends`, delivering, 60_000),
+				await withDeadline(world.trace, `${label}: the delivering run ends`, delivering),
 				`${label}: the run that delivered the chat goal resolves`,
 			).toBe("resolved");
 			if (outcome === "before-backoff") {
@@ -3779,7 +3761,6 @@ async function verifyQueuedGoalRetryRelease(world: HarnessWorld): Promise<void> 
 						() => "resolved",
 						(error: unknown) => messageOf(error),
 					),
-					60_000,
 				),
 				recovered
 					? "the next prompt begins its own goal execution after a run whose retry recovered"
@@ -3883,7 +3864,6 @@ async function verifyBillingContinuation(world: HarnessWorld): Promise<void> {
 					world.trace,
 					"billing continuation: actual failed model and recovery settle",
 					session.prompt("Run the billing continuation witness."),
-					60_000,
 				);
 				if (close) expect(await close, "billing closing owner settles normally").toBe("disposed");
 				const warnings = world.warnings.splice(warningMark);

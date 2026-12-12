@@ -3,6 +3,7 @@ import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { repoRoot as root } from "./lib/cli-flags.mjs";
+import { countLines } from "./lib/ratchet-files.mjs";
 
 // Owner-approved headroom until the next coordinator refactor. Responsibility guards still apply.
 export const COORDINATOR_MAX_LINES = 8_000;
@@ -84,26 +85,21 @@ export const boundaries = [
 	},
 ];
 
-const GOAL_STATUS_SCAN_ROOT = resolve(root, "packages/coding-agent/src");
-const GOAL_STATUS_EXCLUDED_DIR = resolve(root, "packages/coding-agent/src/core/goals");
 const GOAL_STATUS_COMPARISON_RE = /((?:[A-Za-z_$][\w$]*)(?:\?\.[A-Za-z_$][\w$]*|\.[A-Za-z_$][\w$]*)*)\??\.status\s*(===|!==)\s*"active"/g;
 const GOAL_STATUS_NON_GOAL_BASES = new Set([
 	"modelpinpolicy",
 ]);
 
-function listTsFiles(dir, out = []) {
-	for (const entry of readdirSync(dir)) {
-		const full = resolve(dir, entry);
-		const info = statSync(full);
-		if (info.isDirectory()) {
-			if (full === GOAL_STATUS_EXCLUDED_DIR) continue;
-			if (entry === "test" || entry === "node_modules") continue;
-			listTsFiles(full, out);
-		} else if (entry.endsWith(".ts") && !entry.endsWith(".test.ts")) {
-			out.push(full);
+function* goalStatusFiles(dir, goals = resolve(dir, "core/goals")) {
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const full = resolve(dir, entry.name);
+		if (entry.isSymbolicLink() ? statSync(full).isDirectory() : entry.isDirectory()) {
+			if (full === goals || entry.name === "test" || entry.name === "node_modules") continue;
+			yield* goalStatusFiles(full, goals);
+		} else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) {
+			yield full;
 		}
 	}
-	return out;
 }
 
 export function checkCoordinatorBoundaries(options = {}) {
@@ -115,7 +111,7 @@ export function checkCoordinatorBoundaries(options = {}) {
 	for (const boundary of boundaryList) {
 		const targetPath = resolve(baseRoot, boundary.path);
 		const source = readFileSync(targetPath, "utf8");
-		const lineCount = source.endsWith("\n") ? source.split(/\r?\n/).length - 1 : source.split(/\r?\n/).length;
+		const lineCount = countLines(source);
 		const ceiling = boundary.maxLines ?? maxLines;
 		if (lineCount > ceiling) {
 			failures.push(`${boundary.path}: ${lineCount} lines exceeds coordinator ceiling ${ceiling}`);
@@ -130,23 +126,19 @@ export function checkCoordinatorBoundaries(options = {}) {
 
 	if (!options.skipGoalStatusScan) {
 		const scanRoot = options.scanRoot ?? resolve(baseRoot, "packages/coding-agent/src");
-		try {
-			for (const file of listTsFiles(scanRoot)) {
-				const source = readFileSync(file, "utf8");
-				if (!source.includes("GoalState")) continue;
-				const lines = source.split(/\r?\n/);
-				for (let i = 0; i < lines.length; i++) {
-					for (const match of lines[i].matchAll(GOAL_STATUS_COMPARISON_RE)) {
-						const base = match[1].split(/[^\w$]+/).filter(Boolean).pop() ?? "";
-						if (GOAL_STATUS_NON_GOAL_BASES.has(base.toLowerCase())) continue;
-						failures.push(
-							`${relative(baseRoot, file)}:${i + 1}: inline goal-status-vs-"active" comparison outside core/goals/ — call isGoalExecutionActive() from core/goals/goal-state.ts instead (or add a traced, principled entry to GOAL_STATUS_NON_GOAL_BASES in this script if it is genuinely not GoalState)`,
-						);
-					}
+		for (const file of goalStatusFiles(scanRoot)) {
+			const source = readFileSync(file, "utf8");
+			if (!source.includes("GoalState")) continue;
+			const lines = source.split(/\r?\n/);
+			for (let i = 0; i < lines.length; i++) {
+				for (const match of lines[i].matchAll(GOAL_STATUS_COMPARISON_RE)) {
+					const base = match[1].split(/[^\w$]+/).filter(Boolean).pop() ?? "";
+					if (GOAL_STATUS_NON_GOAL_BASES.has(base.toLowerCase())) continue;
+					failures.push(
+						`${relative(baseRoot, file)}:${i + 1}: inline goal-status-vs-"active" comparison outside core/goals/ — call isGoalExecutionActive() from core/goals/goal-state.ts instead (or add a traced, principled entry to GOAL_STATUS_NON_GOAL_BASES in this script if it is genuinely not GoalState)`,
+					);
 				}
 			}
-		} catch {
-			// Skip goal scan if directory does not exist in custom fixture
 		}
 	}
 

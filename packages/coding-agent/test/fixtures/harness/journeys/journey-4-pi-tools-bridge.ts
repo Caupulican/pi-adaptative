@@ -196,7 +196,7 @@ export async function runJourney4CodeModePhase(world: HarnessWorld): Promise<voi
 		"Code Mode root edits and delegates",
 		session.prompt(`Edit src/codemode-target.ts then delegate inspection of ${deepTarget} and ${outside}.`),
 	);
-	await withDeadline(world.trace, "Code Mode worker handoff", settled.promise, 90_000);
+	await withDeadline(world.trace, "Code Mode worker handoff", settled.promise);
 	await withDeadline(world.trace, "Code Mode session settles", session.waitForForegroundIdle());
 	const result = manager
 		.getBranch()

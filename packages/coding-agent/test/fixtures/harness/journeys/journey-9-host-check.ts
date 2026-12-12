@@ -132,13 +132,13 @@ export async function runJourney9HostCheckPhase(world: HarnessWorld): Promise<vo
 		await withDeadline(trace, "J9 leg 4 turn", session.prompt(PROMPT));
 		// The accepted outcome follows the host's own check. When it does not come, the processes the host started say why:
 		// no shell among them means the check never ran.
-		await withDeadline(trace, "J9 leg 4 accepted outcome", accepted.promise, 120_000).catch((error: unknown) => {
+		await withDeadline(trace, "J9 leg 4 accepted outcome", accepted.promise).catch((error: unknown) => {
 			throw new Error(
 				`the host check led to no accepted outcome; the host started: ${JSON.stringify(scriptedCheck.spawned)}; outcomes: ${JSON.stringify(recorded.map((outcome) => [outcome.ladder.exit, outcome.status, outcome.blocker]))}`,
 				{ cause: error },
 			);
 		});
-		await withDeadline(trace, "J9 leg 4 handoff", reported.promise, 120_000);
+		await withDeadline(trace, "J9 leg 4 handoff", reported.promise);
 		await withDeadline(trace, "J9 leg 4 root idle", session.waitForForegroundIdle());
 
 		const taskId = taskForInstructions(session, TASK);

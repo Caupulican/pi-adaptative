@@ -7,20 +7,11 @@
 import type { MemoryReadEvidence } from "./memory-read-context.ts";
 import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
 import { selectFrontier, type TranscriptFrontierGap, type TranscriptFrontierSelection } from "./transcript-frontier.ts";
-import { namesTranscriptSession } from "./transcript-memory-contracts.ts";
+import { retentionCutoffAt } from "./transcript-retention-policy.ts";
 import type { TranscriptSummaryNode } from "./transcript-summary-node.ts";
 
 export function frontierSnapshotOf(
-	host: Pick<
-		CoordinatorHost,
-		| "frontiers"
-		| "catalog"
-		| "forgottenSessions"
-		| "nodeDenied"
-		| "frontierExpired"
-		| "frontierNotAdmitted"
-		| "frontierBytes"
-	>,
+	host: Pick<CoordinatorHost, "frontiers" | "catalog" | "forgottenSessions" | "ports" | "frontierBytes">,
 	lineageKey: string,
 ):
 	| {
@@ -37,26 +28,26 @@ export function frontierSnapshotOf(
 		host.forgottenSessions.has(lineageKey) ||
 		selection.nodeIds.some((id) => {
 			const named = host.catalog.get(id);
-			return named !== undefined && host.nodeDenied(named);
+			return named !== undefined && host.catalog.deniedByForget(named);
 		})
 	) {
 		return undefined;
 	}
 	// A late retention wake must never expose expired derived text: the frontier is withheld until it is revoked.
-	if (host.frontierExpired(lineageKey)) return undefined;
+	if (frontierExpiredAt(host, lineageKey)) return undefined;
 	// Likewise a summary without a current admission is never described until it is re-admitted.
-	if (host.frontierNotAdmitted(lineageKey)) return undefined;
+	if (frontierNotAdmittedAt(host, lineageKey)) return undefined;
 	const gap = host.frontierBytes.get(lineageKey)?.gap;
 	return { selection, nodes, ...(gap ? { gap } : {}) };
 }
 
 export function frontierExpiredAt(
-	host: Pick<CoordinatorHost, "frontiers" | "catalog" | "retentionCutoff">,
+	host: Pick<CoordinatorHost, "frontiers" | "catalog" | "ports">,
 	lineageKey: string,
 ): boolean {
 	const selection = host.frontiers.get(lineageKey);
 	const nodes = host.catalog.sessionNodes(lineageKey);
-	const cutoff = host.retentionCutoff();
+	const cutoff = retentionCutoffAt(host);
 	return (
 		!!selection &&
 		!!nodes &&
@@ -124,20 +115,4 @@ export function frontierNotAdmittedAt(
 	const selection = host.frontiers.get(lineageKey);
 	const nodes = host.catalog.sessionNodes(lineageKey);
 	return !!selection && !!nodes && selection.nodeIds.some((id) => !host.catalog.isApproved(nodes.get(id)));
-}
-
-export function isNodeDenied(
-	host: Pick<CoordinatorHost, "forgottenSessions" | "catalog" | "nodeDenied">,
-	node: TranscriptSummaryNode,
-	seen: Set<string> = new Set(),
-): boolean {
-	if (host.forgottenSessions.size === 0) return false;
-	if (namesTranscriptSession(node, host.forgottenSessions)) return true;
-	for (const childId of node.children ?? []) {
-		if (seen.has(childId)) continue;
-		seen.add(childId);
-		const child = host.catalog.get(childId);
-		if (child !== undefined && host.nodeDenied(child, seen)) return true;
-	}
-	return false;
 }

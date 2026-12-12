@@ -675,7 +675,7 @@ export async function runJourney1KnowledgeWorkersPhase(world: HarnessWorld): Pro
 				}),
 			);
 			release.release();
-			await withDeadline(world.trace, `${label} report woke the root`, woken.promise, 60_000);
+			await withDeadline(world.trace, `${label} report woke the root`, woken.promise);
 			await withDeadline(world.trace, `${label} root idle`, root.session.waitForForegroundIdle());
 			held = undefined;
 		};

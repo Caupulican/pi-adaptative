@@ -1268,13 +1268,7 @@ export class SessionManager {
 		let receipt: SessionEntriesPersistedEvent | undefined;
 		let recoveredFailure: { readonly error: unknown } | undefined;
 		const encodedEntries =
-			preencodedEntries ??
-			(this.persist && this.sessionFile
-				? entries.map((entry) => {
-						if (isSessionLifecycleEntry(entry)) validateSessionLifecycleEntry(entry);
-						return encodeSessionEntry(entry);
-					})
-				: []);
+			preencodedEntries ?? (this.persist && this.sessionFile ? entries.map(encodeSessionEntry) : []);
 		if (preencodedEntries && preencodedEntries.length !== entries.length) {
 			throw new Error("Session append encoding count does not match the entry batch.");
 		}

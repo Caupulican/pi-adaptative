@@ -124,7 +124,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const qmPrompt = qmSession.prompt("Start a reply and quit while it streams.").catch((error: unknown) => error);
 	await withDeadline(trace, "quit: the partial reply streams", qmStreaming.promise);
 	qmUnsubscribe();
-	await withDeadline(trace, "quit: the owner disposes while the reply streams", qmSession.disposeAndWait(), 60_000);
+	await withDeadline(trace, "quit: the owner disposes while the reply streams", qmSession.disposeAndWait());
 	await qmPrompt;
 	expect(
 		qmAssistants(qmFile),
@@ -190,7 +190,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 			trace,
 			"quit settle bound: the owner disposes while its run is held",
 			tmSession.disposeAndWait(),
-			60_000,
 		);
 		// The quit cancels the submission itself: no paid System One work starts for a session that is closing, and the only
 		// disclosures are the closing notices (never an unsettled run: the transport ends the stream on the abort).
@@ -213,12 +212,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 		).toEqual([{ stopReason: "aborted", text: "" }]);
 	} finally {
 		tmHold.release();
-		tmOutcome = await withDeadline(
-			trace,
-			"quit settle bound: the held run ends once its gate opens",
-			tmPrompt,
-			60_000,
-		);
+		tmOutcome = await withDeadline(trace, "quit settle bound: the held run ends once its gate opens", tmPrompt);
 	}
 	expect(tmOutcome, "the held run ends without an error once its gate opens").toBeUndefined();
 	expect(world.provider.requests.length, "no provider round starts after the owner is disposed").toBe(tmRequests);
@@ -290,7 +284,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 			trace,
 			"held compaction: the owner disposes while the summary is held",
 			disposeThroughClosingGrace(world, cpHeldSession),
-			60_000,
 		);
 		cpHeldAtDispose = world.io.peekFile(cpHeldFile) ?? "";
 		const [cpHeldStart] = cpLifecycle(cpHeldFile);
@@ -318,7 +311,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 		).toEqual(["A compaction did not settle within 5s of quit; its result is discarded."]);
 	} finally {
 		cpHold.release();
-		cpHeldOutcome = await withDeadline(trace, "held compaction: the summary resumes", cpHeldCompaction, 60_000);
+		cpHeldOutcome = await withDeadline(trace, "held compaction: the summary resumes", cpHeldCompaction);
 	}
 	expect(cpHeldOutcome, "the resumed summary ends in a cancellation, not a commit").toBeInstanceOf(Error);
 	trace.claimRejection(cpHeldOutcome, "Compaction cancelled");
@@ -430,7 +423,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 			trace,
 			"message end: the owner disposes while the reply is held",
 			disposeThroughClosingGrace(world, meHeldSession),
-			60_000,
 		);
 		meSnapshot = world.io.peekFile(meHeldFile);
 		// The closing verification notice belongs to the session's System One work, not to this run: it is asserted by the quit
@@ -448,12 +440,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 		expect(qmAssistants(meHeldFile), "the held reply is not persisted while the quit waits").toEqual([]);
 	} finally {
 		meHold.release();
-		meOutcome = await withDeadline(
-			trace,
-			"message end: the held run ends once its handler resumes",
-			mePrompt,
-			60_000,
-		);
+		meOutcome = await withDeadline(trace, "message end: the held run ends once its handler resumes", mePrompt);
 	}
 	expect(meOutcome, "the held run ends without an error once its handler resumes").toBeUndefined();
 	expect(world.io.peekFile(meHeldFile), "the resumed handler writes nothing to the session file").toBe(meSnapshot);
@@ -719,7 +706,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 		trace,
 		"queued quit: the owner disposes while the run and its queued input are pending",
 		qhSession.disposeAndWait(),
-		60_000,
 	);
 	expect(
 		world.warnings.slice(qhMark).filter((message) => message.includes("was not delivered")),
@@ -733,7 +719,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	expect(qmAssistants(qhFile), "the held run is kept as aborted with no reply").toEqual([
 		{ stopReason: "aborted", text: "" },
 	]);
-	const qhOutcome = await withDeadline(trace, "queued quit: the held run ends", qhPrompt, 60_000);
+	const qhOutcome = await withDeadline(trace, "queued quit: the held run ends", qhPrompt);
 	expect(qhOutcome, "the held run ends without an error").toBeUndefined();
 	world.faultMatrix.witness("R15", { control: false });
 	trace.mark("root", "queued-quit.held");
@@ -779,12 +765,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	);
 	const qlMark = world.warnings.length;
 	qlHold.release();
-	const qlOutcome = await withDeadline(
-		trace,
-		"queued control: the run and its queued turn complete",
-		qlPrompt,
-		60_000,
-	);
+	const qlOutcome = await withDeadline(trace, "queued control: the run and its queued turn complete", qlPrompt);
 	expect(qlOutcome, "the live control run ends without an error").toBeUndefined();
 	expect(
 		world.warnings.slice(qlMark).filter((message) => message.includes("was not delivered")),
@@ -913,7 +894,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 		expect(intentRecords(), "the resent input's judgment commits no intent before its delivery").toEqual([]);
 		qrHold.release();
 		expect(
-			await withDeadline(trace, "queued resend: the run and its queued turn complete", qrPrompt, 60_000),
+			await withDeadline(trace, "queued resend: the run and its queued turn complete", qrPrompt),
 			"the resending run ends without an error",
 		).toBeUndefined();
 		expect(qmAssistants(qhFile), "the resent input runs as the turn after the held reply").toEqual([
@@ -1071,7 +1052,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 			trace,
 			"preparing quit: the held prompt ends and the owner disposes",
 			Promise.all([prepQuitPrompt, prepClosing]),
-			60_000,
 		),
 		"the prompt the quit cut ends without an error, and the owner disposes cleanly",
 	).toEqual([undefined, undefined]);
@@ -1160,7 +1140,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 		},
 	});
 	prepCrash.hold.release();
-	const crashNext = await withDeadline(trace, "preparing crash: the restart reopens the file", crashRestart, 60_000);
+	const crashNext = await withDeadline(trace, "preparing crash: the restart reopens the file", crashRestart);
 	expect(
 		await withDeadline(trace, "preparing crash: the cut prompt ends", crashPrompt),
 		"the prompt the crash cut ends without an error",
@@ -1321,12 +1301,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 			"promoted control",
 		);
 		expect(
-			await withDeadline(
-				trace,
-				"promoted control: the directive's own turn completes",
-				promotedControl.queued,
-				60_000,
-			),
+			await withDeadline(trace, "promoted control: the directive's own turn completes", promotedControl.queued),
 			"the promoted control directive's turn ends without an error",
 		).toBeUndefined();
 		expect(
@@ -1363,12 +1338,7 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 			check: crashCutChecks("the promoted directives' owner disposes cleanly"),
 		});
 		promotedStart.hold.release();
-		const promotedNext = await withDeadline(
-			trace,
-			"promoted cut: the restart reopens the file",
-			promotedRestart,
-			60_000,
-		);
+		const promotedNext = await withDeadline(trace, "promoted cut: the restart reopens the file", promotedRestart);
 		expect(
 			await withDeadline(trace, "promoted cut: the directive's submission ends", promotedCut.queued),
 			"the cut directive's submission ends without an error",
@@ -1614,10 +1584,9 @@ async function verifyRuntimeUpdateStopHoldsQueuedInput(world: HarnessWorld): Pro
 			await withDeadline(world.trace, `${label}: the owner steers behind the update`, session.steer(words));
 			expect(session.getSteeringMessages(), `${label}: the steer waits behind the held decision`).toEqual([words]);
 			hold.release();
-			expect(
-				await withDeadline(world.trace, `${label}: the run ends`, run, 60_000),
-				`${label}: the run resolves`,
-			).toBe("resolved");
+			expect(await withDeadline(world.trace, `${label}: the run ends`, run), `${label}: the run resolves`).toBe(
+				"resolved",
+			);
 			expect(
 				world.provider.requests.slice(requestMark).map((request) => request.model.id),
 				stop

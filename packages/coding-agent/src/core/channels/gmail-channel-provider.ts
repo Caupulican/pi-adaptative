@@ -27,7 +27,7 @@ import type {
 } from "../gateways/channel-provider.ts";
 import { writeFileAtomicSync } from "../util/atomic-file.ts";
 import { readOptionalBoundedTextFileSync } from "../util/bounded-file.ts";
-import { SYSTEM_TIMER_PORT, type TimerPort } from "../util/timer-port.ts";
+import { SYSTEM_TIMER_PORT } from "../util/timer-port.ts";
 import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import { digest } from "./channel-journal.ts";
 import { plainLine } from "./channel-message.ts";
@@ -36,6 +36,7 @@ import {
 	assertChannelSendAuthorized,
 	ChannelSendError,
 	ChannelTransport,
+	type ChannelTransportOptions,
 	type ConnectionReport,
 	DEFAULT_RETRY_AFTER_MS,
 	pause,
@@ -69,8 +70,6 @@ const MAX_MIME_DEPTH = 8;
 /** An access token is renewed this long before Google said it expires. */
 const TOKEN_EXPIRY_MARGIN_MS = 60_000;
 const DEFAULT_TOKEN_LIFETIME_MS = 3600_000;
-/** Gmail sends at most about one message a second to one recipient here. */
-const SEND_SPACING_MS = 1000;
 
 const CLIENT_ID_SHAPE = /^\d{1,30}-[a-z0-9]{1,64}\.apps\.googleusercontent\.com$/;
 const CLIENT_SECRET_SHAPE = /^[A-Za-z0-9_-]{10,128}$/;
@@ -495,12 +494,9 @@ function sendRefusal(outcome: RefusedApiOutcome): string {
 	return `Gmail refused the reply (HTTP ${status}); it was not sent.`;
 }
 
-export interface GmailChannelProviderOptions {
+export interface GmailChannelProviderOptions extends ChannelTransportOptions {
 	readonly agentDir: string;
-	readonly fetch?: typeof globalThis.fetch;
 	readonly warn: (message: string) => void;
-	/** The schedule clock (`channel-poll`): poll interval, backoffs, token expiry, pacing. Requests time out on the system clock. */
-	readonly timers?: TimerPort;
 }
 
 export function gmailCredentialsPath(agentDir: string): string {
@@ -530,7 +526,7 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 	private readonly warned = new Set<string>();
 
 	constructor(options: GmailChannelProviderOptions) {
-		super(options, SEND_SPACING_MS);
+		super(options);
 		this.credentialsPath = gmailCredentialsPath(options.agentDir);
 		this.cursorPath = gmailCursorPath(options.agentDir);
 		this.warn = options.warn;

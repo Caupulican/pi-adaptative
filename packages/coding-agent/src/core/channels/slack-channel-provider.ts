@@ -20,12 +20,12 @@ import type {
 	ChannelProvider,
 	ChannelSenderIds,
 } from "../gateways/channel-provider.ts";
-import type { TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
 	type ApiOutcome,
 	ChannelSendError,
 	ChannelTransport,
+	type ChannelTransportOptions,
 	type ConnectionReport,
 	DEFAULT_RETRY_AFTER_MS,
 	pause,
@@ -51,8 +51,6 @@ const SOCKET_OPEN = 1;
 const APP_TOKEN_SHAPE = /^xapp-[A-Za-z0-9-]{20,250}$/;
 /** Inside the redaction's `xox[baprs]-` shape. */
 const BOT_TOKEN_SHAPE = /^xoxb-[A-Za-z0-9-]{20,250}$/;
-/** Slack allows about one message a second into one conversation. */
-const SEND_SPACING_MS = 1000;
 const USER_ID = /^[UW][A-Z0-9]{2,30}$/;
 const DIRECT_CHANNEL_ID = /^D[A-Z0-9]{2,30}$/;
 const MESSAGE_TS = /^\d{1,12}\.\d{1,8}$/;
@@ -195,12 +193,10 @@ function sendRefusal(outcome: RefusedApiOutcome): string {
 	return `Slack refused the reply (HTTP ${status}); it was not sent.`;
 }
 
-export interface SlackChannelProviderOptions {
+export interface SlackChannelProviderOptions extends ChannelTransportOptions {
 	readonly agentDir: string;
-	readonly fetch?: typeof globalThis.fetch;
 	/** The WebSocket constructor; the runtime's global one when omitted. */
 	readonly webSocket?: typeof globalThis.WebSocket;
-	readonly timers?: TimerPort;
 }
 
 export function slackTokenPaths(agentDir: string): { readonly app: string; readonly bot: string } {
@@ -217,7 +213,7 @@ export class SlackChannelProvider extends ChannelTransport implements ChannelPro
 	private tokens: SlackTokens | undefined;
 
 	constructor(options: SlackChannelProviderOptions) {
-		super(options, SEND_SPACING_MS);
+		super(options);
 		this.tokenPaths = slackTokenPaths(options.agentDir);
 		this.webSocketOverride = options.webSocket;
 	}

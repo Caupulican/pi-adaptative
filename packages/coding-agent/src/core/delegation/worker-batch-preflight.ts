@@ -2,12 +2,10 @@
 import type { LocalRoomInput } from "../fleet/fleet-scheduler.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import type { WorkerDelegationRequest, WorkerFanoutAdmissionMember } from "./worker-delegation-request.ts";
-import type { WorkerAdmission } from "./worker-fit-route.ts";
+import type { FreshWorkerAdmission, WorkerAdmission } from "./worker-fit-route.ts";
 import { pendingVerifierSlots } from "./worker-fleet-limits.ts";
 
-type Admitted = Extract<WorkerAdmission, { ok: true }>;
-
-export function workerFleetRoomInput(admission: Admitted, objectiveId: string | undefined): LocalRoomInput {
+export function workerFleetRoomInput(admission: FreshWorkerAdmission, objectiveId: string | undefined): LocalRoomInput {
 	return {
 		model: admission.shipment.model,
 		writes: admission.executionContract.worker.authority.writePaths.length > 0,
@@ -22,7 +20,7 @@ export function workerBatchHeadroom(
 		willReplay(request: WorkerDelegationRequest): boolean;
 		resolve(request: WorkerDelegationRequest): WorkerAdmission;
 		identitySkipReason(request: WorkerDelegationRequest, required: number): string | undefined;
-		canStartNow(admission: Admitted): boolean;
+		canStartNow(admission: FreshWorkerAdmission): boolean;
 		objectiveOf(request: WorkerDelegationRequest): string | undefined;
 		directStarts(inputs: readonly LocalRoomInput[]): number;
 		freeQueueSlots: number;

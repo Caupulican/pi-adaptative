@@ -1,7 +1,9 @@
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import type { Context, ToolResultMessage } from "@caupulican/pi-ai";
 import { expect, vi } from "vitest";
 import { configFile } from "../../../../src/core/agent-paths.ts";
+import { MemoryReadFlights } from "../../../../src/core/memory/memory-read-flight.ts";
 import { TranscriptRecallProvider } from "../../../../src/core/memory/providers/transcript-recall.ts";
 import { isTranscriptRecallWorkerRequest } from "../../../../src/core/memory/providers/transcript-recall-worker-protocol.ts";
 import { LaneMemorySnapshotStaleError, MemoryController } from "../../../../src/core/memory-controller.ts";
@@ -152,9 +154,7 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 		const capacity = vi
 			.fn(() => ({ ...lane, remainingTokenAllowance: 0 }))
 			.mockReturnValueOnce({ ...lane, remainingTokenAllowance: 4_000 });
-		await expect(memory.createLaneMemoryBroker(capacity).readSource("invalid")).rejects.toBeInstanceOf(
-			LaneMemorySnapshotStaleError,
-		);
+		await assert.rejects(memory.createLaneMemoryBroker(capacity).readSource("invalid"), LaneMemorySnapshotStaleError);
 		expect(capacity).toHaveBeenCalledTimes(2);
 	} finally {
 		brokers.mockRestore();
@@ -256,8 +256,10 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 	);
 	world.provider.enqueue("root", readStep("cancelled"));
 	const cancelledRequests = world.provider.requests.length;
+	const reads = vi.spyOn(MemoryReadFlights.prototype, "read");
 	const cancellation = cancelled.session.backgroundLanes.runProactiveReviewOnce();
 	let acknowledgement: Promise<unknown> | undefined;
+	let drain: Promise<void>;
 	try {
 		const request = await withDeadline(trace, "native query reaches the real worker boundary", held.reached);
 		if (!isTranscriptRecallWorkerRequest(request) || request.type !== "query")
@@ -284,7 +286,12 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 			delivered: [],
 			skipReason: "review_context_changed",
 		});
+		const owner = reads.mock.contexts[reads.mock.calls.findIndex(([key]) => key.includes(query))];
+		if (!(owner instanceof MemoryReadFlights)) throw new Error("Missing delegated search owner");
+		drain = owner.abort(new Error("Retiring the cancelled search"));
+		expect(await settlementState(drain), "the search still owns the held native read").toBe("pending");
 	} finally {
+		reads.mockRestore();
 		held.release();
 	}
 	expect(await withDeadline(trace, "cancelled native review settles", cancellation)).toMatchObject({
@@ -293,6 +300,7 @@ export async function runJourney1ProactivityMemory(world: HarnessWorld): Promise
 	});
 	if (!acknowledgement) throw new Error("The native cancellation did not reach the worker");
 	await withDeadline(trace, "worker acknowledges physical cancellation", acknowledgement);
+	await withDeadline(trace, "the cancelled search releases its physical read", drain);
 	expect(await world.disposeSessionInBody(cancelled.session)).toBeUndefined();
 	expect(
 		world.provider.requests.length - cancelledRequests,

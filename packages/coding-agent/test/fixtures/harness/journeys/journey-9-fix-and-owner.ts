@@ -101,7 +101,7 @@ export async function runJourney9FixAndOwnerPhase(world: HarnessWorld): Promise<
 	});
 	const session = created.session;
 	await withDeadline(trace, "J9 leg 1 turn", session.prompt(PROMPT));
-	await withDeadline(trace, "J9 leg 1 handoffs", reported.promise, 120_000);
+	await withDeadline(trace, "J9 leg 1 handoffs", reported.promise);
 	await withDeadline(trace, "J9 leg 1 root idle", session.waitForForegroundIdle());
 
 	const scopeTask = taskForInstructions(session, SCOPE_TASK);

@@ -3,8 +3,8 @@
 // rest of coding-agent. This is the direction guarantee the former agent package boundary provided.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { repoRoot } from "./lib/cli-flags.mjs";
 
-const repoRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const kernelRoot = join(repoRoot, "packages/coding-agent/src/kernel");
 const specifierPattern = /(?:from\s+|import\s*\(\s*|^\s*import\s+)["']([^"']+)["']/gm;
 

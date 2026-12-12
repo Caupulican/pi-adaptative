@@ -147,7 +147,7 @@ function isBareLiteral(value: unknown): value is { const: string | number | bool
 
 function compactLiteralUnion(projected: Record<string, unknown>): Record<string, unknown> {
 	const branches = projected.anyOf;
-	if (!Array.isArray(branches) || branches.length < 2) return projected;
+	if (!Array.isArray(branches) || branches.length < 2 || Object.hasOwn(projected, "enum")) return projected;
 	const values: Array<string | number | boolean | null> = [];
 	const types: string[] = [];
 	const identities = new Set<string>();
@@ -275,7 +275,8 @@ interface UnionBranch {
 
 function branchDiscriminatorValues(properties: Record<string, unknown>, key: string): string[] | undefined {
 	const literal = properties[key];
-	if (!isRecord(literal) || literal.type !== "string") return undefined;
+	// Flattening emits only type and enum. A sibling constraint must stay on the property.
+	if (!isRecord(literal) || literal.type !== "string" || Object.keys(literal).length !== 2) return undefined;
 	if (typeof literal.const === "string") return [literal.const];
 	if (Array.isArray(literal.enum) && literal.enum.every((value) => typeof value === "string")) {
 		return literal.enum as string[];
@@ -289,15 +290,23 @@ function branchRequired(branch: Record<string, unknown>): string[] {
 		: [];
 }
 
-/** Every branch an object with properties; a shared string-literal key, when one exists, is the discriminator. */
-function readObjectUnion(value: unknown): { discriminator?: string; branches: UnionBranch[] } | undefined {
-	if (!Array.isArray(value) || value.length < 2) return undefined;
+/** Only a required string-literal key can identify every accepted argument set. */
+function readObjectUnion(
+	value: readonly unknown[],
+	parentRequired: readonly string[],
+): { discriminator?: string; branches: UnionBranch[] } | undefined {
+	if (value.length < 2) return undefined;
 	const branches: UnionBranch[] = [];
 	for (const branch of value) {
 		if (!isRecord(branch) || branch.type !== "object" || !isRecord(branch.properties)) return undefined;
 		branches.push({ values: [], properties: branch.properties, required: branchRequired(branch) });
 	}
 	for (const discriminator of Object.keys(branches[0]!.properties)) {
+		if (
+			!parentRequired.includes(discriminator) &&
+			!branches.every((branch) => branch.required.includes(discriminator))
+		)
+			continue;
 		const values = branches.map((branch) => branchDiscriminatorValues(branch.properties, discriminator));
 		if (!values.every((items) => items !== undefined)) continue;
 		for (const [index, branch] of branches.entries()) branch.values = values[index]!;
@@ -319,11 +328,12 @@ function flattenRootObjectUnion(projected: Record<string, unknown>): {
 	schema: Record<string, unknown>;
 	guidance?: string;
 } {
-	const read = readObjectUnion(projected.anyOf);
+	if (!Array.isArray(projected.anyOf)) return { schema: projected };
+	const parentRequired = branchRequired(projected);
+	const read = readObjectUnion(projected.anyOf, parentRequired);
 	if (!read) return { schema: projected };
 	const { discriminator } = read;
 	const parentProperties = isRecord(projected.properties) ? projected.properties : undefined;
-	const parentRequired = branchRequired(projected);
 	const commonRequired = parentRequired.filter((key) => key !== discriminator);
 	const commonOptional = Object.keys(parentProperties ?? {}).filter(
 		(key) => key !== discriminator && !parentRequired.includes(key),

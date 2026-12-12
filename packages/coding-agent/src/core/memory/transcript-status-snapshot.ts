@@ -12,6 +12,8 @@ import type {
 	TranscriptMemoryStatus,
 	TranscriptReadmissionWait,
 } from "./transcript-memory-status.ts";
+import { unapprovedWaitOf } from "./transcript-readmission-flow.ts";
+import { nextRetentionDeadline } from "./transcript-retention-policy.ts";
 import {
 	admissionEgressBlocked,
 	TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
@@ -32,9 +34,9 @@ export function statusSnapshot(
 		| "frontierBytes"
 		| "catalog"
 		| "ports"
-		| "nextRetentionAt"
 		| "batch"
-		| "admissionStatus"
+		| "holds"
+		| "egressBlocked"
 		| "sessions"
 		| "proofLedger"
 		| "lastRevocation"
@@ -56,7 +58,7 @@ export function statusSnapshot(
 		}));
 	const anchored = host.catalog.anchorCounts();
 	const retentionDays = host.ports.settings().retentionDays;
-	const nextDeadlineAt = host.nextRetentionAt();
+	const nextDeadlineAt = nextRetentionDeadline(host);
 	let catalogBytes = 0;
 	for (const node of host.catalog.values()) catalogBytes += node.bytes;
 	return {
@@ -74,7 +76,7 @@ export function statusSnapshot(
 		recoveryIssues: [...host.run.recoveryIssues],
 		acceptedNodes: host.catalog.size,
 		catalogBytes,
-		admission: host.admissionStatus(),
+		admission: admissionStatusSnapshot(host),
 		retention: {
 			scope: "derived_summaries_only",
 			...(retentionDays !== undefined ? { days: retentionDays } : {}),
@@ -98,15 +100,15 @@ export function statusSnapshot(
 	};
 }
 
-export function admissionStatusSnapshot(
-	host: Pick<CoordinatorHost, "holds" | "modelWorkBlock" | "catalog" | "unapprovedWait" | "batch" | "run">,
+function admissionStatusSnapshot(
+	host: Pick<CoordinatorHost, "holds" | "ports" | "egressBlocked" | "catalog" | "batch" | "run">,
 ): TranscriptMemoryAdmissionStatus {
 	host.holds.prune((id) => host.run.scheduler?.get(id)?.state);
-	const blocked = host.modelWorkBlock();
+	const blocked = modelWorkBlockOf(host);
 	let unapproved = 0;
 	const waitingFor: Partial<Record<TranscriptReadmissionWait, number>> = {};
 	for (const node of host.catalog.values()) {
-		const wait = host.unapprovedWait(node);
+		const wait = unapprovedWaitOf(host, node);
 		if (wait === undefined) continue;
 		unapproved += 1;
 		waitingFor[wait] = (waitingFor[wait] ?? 0) + 1;

@@ -198,7 +198,7 @@
 		"sync:agy-identity": "node scripts/sync-agy-identity.mjs",
 		"sync:grok-identity": "node scripts/sync-grok-identity.mjs",
 		"sync:command-code-models": "node scripts/sync-command-code-models.mjs",
-		"build": "npm run generate-models && npm run generate-image-models && node ../../scripts/run-tsc.mjs -p tsconfig.build.json",
+		"build": "node --run generate-models && node --run generate-image-models && node ../../scripts/run-tsc.mjs -p tsconfig.build.json",
 		"test": "vitest --run --bail=1"
 	},
 	"dependencies": {

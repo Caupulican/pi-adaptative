@@ -480,7 +480,6 @@ export interface MemoryControllerReloadSnapshot {
 	pendingMemoryProviders: MemoryProvider[];
 	pendingContextMemoryProviders: ContextMemoryProvider[];
 	memoryOkfProvider: ContextMemoryProvider | undefined;
-	fileStoreMemoryProvider: ContextMemoryProvider | undefined;
 }
 
 /** One immutable, source-versioned delegated-memory view shared by concurrent equivalent reads. */
@@ -500,7 +499,6 @@ interface LaneMemorySourceRead {
 	readonly okfReport: MemoryRetrievalReport | undefined;
 	readonly historyReport: MemoryRetrievalReport;
 	readonly summaries: { candidates: LaneMemoryCandidate[]; status: string };
-	readonly evidence: readonly MemoryReadEvidence[];
 	readonly standing: FileStoreReadSnapshot | undefined;
 }
 
@@ -535,7 +533,6 @@ export class MemoryController {
 	/** Stable for this controller generation so an appended frontier preserves the provider-visible prompt prefix. */
 	private readonly _historyFrontierBoundaryNonce = randomBytes(16).toString("hex");
 	private _memoryOkfProvider: ContextMemoryProvider | undefined = undefined;
-	private _fileStoreMemoryProvider: ContextMemoryProvider | undefined = undefined;
 	private _localGraphProvider: ContextMemoryProvider | undefined = undefined;
 	private _localGraphResolved = false;
 	private _latestMemoryRetrievalReport: MemoryRetrievalReport | undefined = undefined;
@@ -990,14 +987,13 @@ export class MemoryController {
 	private _getFileStoreMemoryProvider(budget: MemoryPromptBudget): ContextMemoryProvider {
 		const projectId = this._projectId();
 		const frozenLines = this._fileStoreWriter?.getFrozenPromptLines();
-		this._fileStoreMemoryProvider = createFileStoreMemoryProvider({
+		return createFileStoreMemoryProvider({
 			memoryFilePath: configFile(this.deps.getAgentDir(), "MEMORY.md"),
 			userFilePath: configFile(this.deps.getAgentDir(), "USER.md"),
 			projectMemoryFilePath: join(projectMemoryDir(this.deps.getAgentDir(), projectId), "MEMORY.md"),
 			frozenPromptLines: frozenLines,
 			compact: budget.compact,
 		});
-		return this._fileStoreMemoryProvider;
 	}
 
 	private _getLocalGraphProvider(): ContextMemoryProvider | undefined {
@@ -2759,13 +2755,11 @@ export class MemoryController {
 			lifecycleTail: Promise<void>;
 			admission: WorkerMemoryReadOptions["admission"];
 		},
-		context: MemoryReadContext,
+		readContext: MemoryReadContext,
 	): Promise<LaneMemorySourceRead> {
-		await waitForMemoryRead(input.lifecycleTail, context);
-		assertMemoryReadActive(context);
+		await waitForMemoryRead(input.lifecycleTail, readContext);
+		assertMemoryReadActive(readContext);
 		if (!this._laneSourceCurrent(input)) throw new LaneMemorySnapshotStaleError();
-		const evidence: MemoryReadEvidence[] = [];
-		const readContext = { ...context, observe: (item: MemoryReadEvidence) => evidence.push(item) };
 		const readsOkf = this._laneReadsOkf(input.legacy);
 		const retrievalOptions = {
 			createdAtTurn: input.turnIndex,
@@ -2794,7 +2788,7 @@ export class MemoryController {
 				: Promise.resolve(undefined),
 		] as const);
 		// Retain physical source ownership until all already-dispatched reads have settled.
-		assertMemoryReadActive(context);
+		assertMemoryReadActive(readContext);
 		const [recall, okf, history, standing] = tasks;
 		if (recall.status === "rejected") throw recall.reason;
 		if (okf.status === "rejected") throw okf.reason;
@@ -2803,11 +2797,11 @@ export class MemoryController {
 		const summaries = input.legacy
 			? { candidates: [], status: "" }
 			: await this._laneSummaryReferences(input.generation, history.value, input.maxResults, readContext);
-		assertMemoryReadActive(context);
+		assertMemoryReadActive(readContext);
 		if (!this._laneSourceCurrent(input)) throw new LaneMemorySnapshotStaleError();
 		if (readsOkf && input.admission !== "native-only") {
 			// Opaque extension callbacks retain their ordinary behavior but cannot certify native read provenance.
-			evidence.push(INCOMPLETE_MEMORY_READ);
+			readContext.observe?.(INCOMPLETE_MEMORY_READ);
 		}
 		if (
 			[...(okf.value?.providerReports ?? []), ...history.value.providerReports].some(
@@ -2815,13 +2809,12 @@ export class MemoryController {
 			) ||
 			summaries.status
 		)
-			evidence.push(INCOMPLETE_MEMORY_READ);
+			readContext.observe?.(INCOMPLETE_MEMORY_READ);
 		return {
 			lifecycleRecall: recall.value,
 			okfReport: okf.value,
 			historyReport: history.value,
 			summaries,
-			evidence: Object.freeze(evidence),
 			standing: standing.value,
 		};
 	}
@@ -2877,18 +2870,9 @@ export class MemoryController {
 			lifecycleTail: input.lifecycleTail,
 		};
 		const {
-			lifecycleRecall,
-			okfReport,
-			historyReport,
-			summaries,
+			value: { lifecycleRecall, okfReport, historyReport, summaries, standing },
 			evidence: sourceEvidence,
-			standing,
-		} = await this._laneMemoryReads.read(
-			key,
-			(signal, deadlineAt) => this._loadLaneMemorySources(source, { signal, deadlineAt }),
-			context.signal,
-			context.deadlineAt,
-		);
+		} = await this._readLaneMemorySource(key, (read) => this._loadLaneMemorySources(source, read), context);
 		assertMemoryReadActive(context);
 		if (!readCurrent()) throw new LaneMemorySnapshotStaleError();
 		const evidence = [...sourceEvidence];
@@ -3222,7 +3206,6 @@ export class MemoryController {
 		this._initializationFailed = false;
 		this._shutdownPromise = undefined;
 		this._memoryOkfProvider = undefined;
-		this._fileStoreMemoryProvider = undefined;
 		this._localGraphProvider = undefined;
 		this._localGraphResolved = false;
 		this._latestMemoryRetrievalReport = undefined;
@@ -3446,7 +3429,6 @@ export class MemoryController {
 			pendingMemoryProviders: [...this._pendingMemoryProviders],
 			pendingContextMemoryProviders: [...this._pendingContextMemoryProviders],
 			memoryOkfProvider: this._memoryOkfProvider,
-			fileStoreMemoryProvider: this._fileStoreMemoryProvider,
 		};
 	}
 
@@ -3454,7 +3436,6 @@ export class MemoryController {
 		this._pendingMemoryProviders = [...snapshot.pendingMemoryProviders];
 		this._pendingContextMemoryProviders = [...snapshot.pendingContextMemoryProviders];
 		this._memoryOkfProvider = snapshot.memoryOkfProvider;
-		this._fileStoreMemoryProvider = snapshot.fileStoreMemoryProvider;
 	}
 
 	/** Reload starts memory providers fresh; loaded extensions re-register before the next `initialize()`. */
@@ -3462,6 +3443,5 @@ export class MemoryController {
 		this._pendingMemoryProviders = [];
 		this._pendingContextMemoryProviders = [];
 		this._memoryOkfProvider = undefined;
-		this._fileStoreMemoryProvider = undefined;
 	}
 }

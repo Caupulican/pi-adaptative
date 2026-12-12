@@ -34,12 +34,6 @@ import { calls, createBarrier, fail, text } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 import { scriptRequirementCheckSpawn } from "./journey-9-shared.ts";
 
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import {
 	agentIdForTrack,
 	assertBatchOk,
@@ -418,7 +412,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		`delegate admission outcomes\n${toolOutcomes(session)}\nwarnings: ${warnings.join(" | ")}`,
 	).toEqual([true, true, true]);
 
-	await withDeadline(trace, "all agent reports delivered", allReported.promise, 30_000).catch((error: unknown) => {
+	await withDeadline(trace, "all agent reports delivered", allReported.promise).catch((error: unknown) => {
 		throw new Error(`${error instanceof Error ? error.message : String(error)}\n${toolOutcomes(session)}`);
 	});
 	trace.mark("root", "all-reports-received");
@@ -575,10 +569,10 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		{ expect: ownerWords("Interrupt the fourth agent.") },
 	);
 	await withDeadline(trace, "operator interrupts the fourth agent", session.prompt("Interrupt the fourth agent."));
-	await withDeadline(trace, "interrupted agent handed off", handedOff.promise, 60_000);
-	await withDeadline(trace, "interrupted agent retired", retired.promise, 60_000);
+	await withDeadline(trace, "interrupted agent handed off", handedOff.promise);
+	await withDeadline(trace, "interrupted agent retired", retired.promise);
 
-	await withDeadline(trace, "interrupt turn settled", session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "interrupt turn settled", session.waitForForegroundIdle());
 	// The retained inspect directive decides this route. The cycle still owns intake and both turn stages.
 	world.systemOne.enterPhase("objective-cycle", { ...GOAL_INTAKE, ...INSPECTION_STAGES });
 	world.provider.enqueue("root", text("objective-cycle-root", "Objective cycle reply."));
@@ -587,7 +581,6 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		trace,
 		"objective cycle",
 		session.continueGoalLoop({ maxStallTurns: 3, maxTurns: 1 }),
-		120_000,
 	);
 	trace.mark("root", "objective-cycle.settled");
 	expect(session.executionLoopMode, "the root uses its normal loop for the selected mode").toBe(
@@ -644,15 +637,15 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	});
 	if (!firstAdmission.started)
 		throw new Error(`first admission: ${JSON.stringify({ ...firstAdmission, record: undefined })}`);
-	await withDeadline(trace, "worker noted the operator note", noteReached.promise, 60_000);
-	await withDeadline(trace, "worker handoff turn", handoffReached.promise, 60_000);
-	await withDeadline(trace, "first admission turn settled", session.waitForForegroundIdle(), 60_000);
+	await withDeadline(trace, "worker noted the operator note", noteReached.promise);
+	await withDeadline(trace, "worker handoff turn", handoffReached.promise);
+	await withDeadline(trace, "first admission turn settled", session.waitForForegroundIdle());
 	const replayAdmission = session.backgroundLanes.followUpSessionRootWorkerAgent(blockedAgentId, operatorNote, {
 		idempotencyKey: replayKey,
 	});
 	expect(replayAdmission.messageId, "a replayed key names the same durable message").toBe(firstAdmission.messageId);
 	expect(replayAdmission.started, "a replayed key starts no second worker turn").toBe(false);
-	await withDeadline(trace, "replay settled", session.waitForForegroundIdle(), 60_000);
+	await withDeadline(trace, "replay settled", session.waitForForegroundIdle());
 	expect(
 		world.provider.reached.filter((step) => step.startsWith("worker-a:")).length - workerTurnsBefore,
 		"exactly one worker turn ran for the two admissions",
@@ -914,8 +907,8 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		session.prompt("Revise the limit to 4, run the test, and start the checks."),
 	);
 	trace.mark("root", "verification.revised");
-	await withDeadline(trace, "quick worker handed off", quickHandedOff.promise, 90_000);
-	await withDeadline(trace, "quick handoff turn settled", session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "quick worker handed off", quickHandedOff.promise);
+	await withDeadline(trace, "quick handoff turn settled", session.waitForForegroundIdle());
 	// The other lane completed; the held lane is still running, so completion is refused by the goal-owned lane.
 	world.systemOne.enterPhase(
 		"verify-refused",
@@ -958,8 +951,8 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		reply: { content: [{ type: "text", text: "Both checks are reported." }] },
 	});
 	heldMayRead.release();
-	await withDeadline(trace, "held worker handed off", heldHandedOff.promise, 90_000);
-	await withDeadline(trace, "held handoff turn settled", session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "held worker handed off", heldHandedOff.promise);
+	await withDeadline(trace, "held handoff turn settled", session.waitForForegroundIdle());
 	// The older pass completes first; then both workers are retired and the open obligation alone refuses completion.
 	// The reply that reports the old pass is a historical claim: no current success exists for the newer failure.
 	world.systemOne.enterPhase(
@@ -990,8 +983,8 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		},
 	});
 	backgroundVerifyGate.release();
-	await withDeadline(trace, "old background pass handed off", oldPassHanded.promise, 90_000);
-	await withDeadline(trace, "old background handoff settled", session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "old background pass handed off", oldPassHanded.promise);
+	await withDeadline(trace, "old background handoff settled", session.waitForForegroundIdle());
 	expect(
 		world.shell.requests.filter((request) => request.command === VITEST_COMMAND),
 		"the old pass ran once, alongside the setup run and the revision failure",
@@ -1284,7 +1277,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		},
 	);
 	const dPrompt = session.prompt("Start the cost-capped check, then check completion.");
-	await withDeadline(trace, "budget worker admitted", dAdmitted.promise, 90_000);
+	await withDeadline(trace, "budget worker admitted", dAdmitted.promise);
 	const dRunning = Object.values(session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {}).filter(
 		(attempt) => attempt.status === "running",
 	);
@@ -1305,7 +1298,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			dTerminal.release();
 		}
 		dGate.release();
-		await withDeadline(trace, "budget worker terminal observed", dTerminal.promise, 120_000);
+		await withDeadline(trace, "budget worker terminal observed", dTerminal.promise);
 	} finally {
 		offD();
 	}
@@ -1323,7 +1316,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		"the budget terminal leaves exactly the obligation ids that were open before the worker ran",
 	).toEqual(dObligationsBefore);
 	dRootGate.release();
-	await withDeadline(trace, "budget turn settled", dPrompt, 120_000);
+	await withDeadline(trace, "budget turn settled", dPrompt);
 	expect(
 		session.getVerificationObligations().map((obligation) => obligation.id),
 		"the completion refusal leaves the open obligation ids unchanged",
@@ -1688,9 +1681,8 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			trace,
 			"checked completion reaches its final provider request",
 			completionReportReached.promise,
-			90_000,
 		);
-		await withDeadline(trace, "auto-resumed goal settled", session.waitForForegroundIdle(), 90_000);
+		await withDeadline(trace, "auto-resumed goal settled", session.waitForForegroundIdle());
 		if (completionReportFailure) throw completionReportFailure;
 	} finally {
 		nativeProof?.restore();
@@ -1981,8 +1973,8 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		"the waits leave the failure's obligation open while the pass is held",
 	).toEqual(eFailIds);
 	eBgGate.release();
-	await withDeadline(trace, "E aux handoff reached the idle root", eWake.promise, 120_000);
-	await withDeadline(trace, "E aux settled", eSession.waitForForegroundIdle(), 120_000);
+	await withDeadline(trace, "E aux handoff reached the idle root", eWake.promise);
+	await withDeadline(trace, "E aux settled", eSession.waitForForegroundIdle());
 	expect(
 		eSession.getVerificationObligations().map((obligation) => obligation.id),
 		"the background terminal's handoff clears the failure's obligation",
@@ -2040,8 +2032,8 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 			piVerification: { id: eFailIds[0], status: "passed" },
 		});
 		releaseFailure.release();
-		await withDeadline(trace, "E older failure handed off", failureHandedOff.promise, 120_000);
-		await withDeadline(trace, "E older failure settled", eSession.waitForForegroundIdle(), 120_000);
+		await withDeadline(trace, "E older failure handed off", failureHandedOff.promise);
+		await withDeadline(trace, "E older failure settled", eSession.waitForForegroundIdle());
 		expect(eSession.getVerificationObligations()).toEqual([]);
 		expect(eSession.messages.findLast((message) => message.role === "assistant")?.stopReason).toBe("stop");
 
@@ -2408,9 +2400,9 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		});
 		await withDeadline(trace, "E11 start turn", session.prompt("Start the large report worker and read its output."));
 		settlement.afterE11AuxStart = settlementSnapshot();
-		await withDeadline(trace, "large worker reported", e11Reported.promise, 90_000);
-		await withDeadline(trace, "E11 read turn settled", session.waitForForegroundIdle(), 90_000);
-		await withDeadline(trace, "chunked artifact read", session.prompt("Read the large output in chunks."), 90_000);
+		await withDeadline(trace, "large worker reported", e11Reported.promise);
+		await withDeadline(trace, "E11 read turn settled", session.waitForForegroundIdle());
+		await withDeadline(trace, "chunked artifact read", session.prompt("Read the large output in chunks."));
 		// One owned epoch promise and listener, armed before the second request. Its outcome is tagged at once, so the wait
 		// never rethrows an observer cause on its own. Independent causes are collected after the block, scenario first.
 		const e11Epoch: { settle?: { resolve: () => void; reject: (cause: unknown) => void } } = {};
@@ -2443,16 +2435,11 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		let scenarioCutoff = false;
 		let observedOutcome: { released: true } | { released: false; cause: unknown } | undefined;
 		try {
-			await withDeadline(
-				trace,
-				"second large report requested",
-				session.prompt("Ask for the second large report."),
-				90_000,
-			);
-			await withDeadline(trace, "second large held", e11SecondHeld.promise, 90_000);
+			await withDeadline(trace, "second large report requested", session.prompt("Ask for the second large report."));
+			await withDeadline(trace, "second large held", e11SecondHeld.promise);
 			if (e11SecondEpoch === undefined) throw new Error("the second report foreground epoch was never captured");
 			e11Check();
-			await withDeadline(trace, "second foreground epoch released", e11Outcome, 90_000);
+			await withDeadline(trace, "second foreground epoch released", e11Outcome);
 		} catch (error) {
 			scenarioCaught = true;
 			scenarioCause = error;
@@ -2508,7 +2495,7 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		}
 		const heldStatusPrompt = session.prompt("Check the second report while it runs.");
 		try {
-			await withDeadline(trace, "held status turn", heldStatusPrompt, 90_000);
+			await withDeadline(trace, "held status turn", heldStatusPrompt);
 		} catch (primary) {
 			let heldStatusAfter: Record<string, unknown> | undefined;
 			try {
@@ -2578,11 +2565,11 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 		).toEqual({ laneId: startIdentity().laneId, claimSummary: E11_REPORT });
 		expect(typeof e11Historical.outputArtifactUri, "the historical lane keeps its first pointer").toBe("string");
 		e11SecondRelease.release();
-		await withDeadline(trace, "second large report", e11SecondReported.promise, 90_000);
-		await withDeadline(trace, "second large read settled", session.waitForForegroundIdle(), 90_000);
-		await withDeadline(trace, "brief follow-up", session.prompt("Ask for a brief follow-up report."), 90_000);
-		await withDeadline(trace, "small worker reported", e11SmallReported.promise, 90_000);
-		await withDeadline(trace, "E11 foreground settled", session.waitForForegroundIdle(), 90_000);
+		await withDeadline(trace, "second large report", e11SecondReported.promise);
+		await withDeadline(trace, "second large read settled", session.waitForForegroundIdle());
+		await withDeadline(trace, "brief follow-up", session.prompt("Ask for a brief follow-up report."));
+		await withDeadline(trace, "small worker reported", e11SmallReported.promise);
+		await withDeadline(trace, "E11 foreground settled", session.waitForForegroundIdle());
 		settlement.afterE11AuxSettled = settlementSnapshot();
 		// Accepted native receipt linkage: the first generation's completed report has its matched successful submit receipt on the worker's own
 		// persisted transcript, under its own call id. The incomplete side is pinned in the late block; this is the accepted side.
@@ -2955,7 +2942,6 @@ async function steeredDelegateWait(world: HarnessWorld, session: AgentSession): 
 		trace,
 		"R46 steered delegate wait turn",
 		session.prompt("Start the held worker and wait for it."),
-		90_000,
 	);
 	await withDeadline(trace, "R46 worker held", workerHeld.promise);
 	expect(await steeredBoundArmed, "the steered wait armed its own bound").toBe(R46_WAIT_MS);
@@ -2990,8 +2976,8 @@ async function steeredDelegateWait(world: HarnessWorld, session: AgentSession): 
 	).toEqual({ action: "wait", timedOut: true, steered: undefined });
 	world.faultMatrix.witness("R46", { control: true });
 	workerRelease.release();
-	await withDeadline(trace, "R46 report reached the idle root", wake.promise, 90_000);
-	await withDeadline(trace, "R46 settled", session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "R46 report reached the idle root", wake.promise);
+	await withDeadline(trace, "R46 settled", session.waitForForegroundIdle());
 }
 
 /**
@@ -3044,12 +3030,7 @@ async function heldOrchestrationStoreLock(
 		if (world.timers.sleptGaps().length === HELD_GAPS) world.io.rmSync(lockDir, { recursive: true });
 	});
 	try {
-		await withDeadline(
-			trace,
-			"R47 retire behind the held store lock",
-			session.prompt("Retire the held worker."),
-			90_000,
-		);
+		await withDeadline(trace, "R47 retire behind the held store lock", session.prompt("Retire the held worker."));
 	} finally {
 		world.timers.onSleepSync(undefined);
 	}
@@ -3144,15 +3125,10 @@ async function retainedRetryReadFault(world: HarnessWorld, session: AgentSession
 			reply: { content: [{ type: "text", text: "The flaky worker is still settling." }] },
 		},
 	);
-	await withDeadline(trace, "R30 flaky worker start turn", session.prompt("Start the flaky worker."), 90_000);
+	await withDeadline(trace, "R30 flaky worker start turn", session.prompt("Start the flaky worker."));
 	await retries.advance();
 	// The third failure ends the attempt. The ladder suspends it and arms one alarm with up to 20% jitter on 5 s.
-	const ladderMs = await withDeadline(
-		trace,
-		"R30 ladder alarm armed",
-		world.timers.whenArmed("orchestration"),
-		120_000,
-	);
+	const ladderMs = await withDeadline(trace, "R30 ladder alarm armed", world.timers.whenArmed("orchestration"));
 	expect(world.timers.armedDelays("orchestration"), "the ladder arms exactly one alarm").toEqual([ladderMs]);
 	expect(ladderMs, "the ladder alarm is due within the policy's first-retry ceiling").toBeLessThanOrEqual(6_000);
 	expect(retryFailures(), "no retained retry has failed before the fault").toEqual([]);
@@ -3183,8 +3159,8 @@ async function retainedRetryReadFault(world: HarnessWorld, session: AgentSession
 	);
 	expect(world.timers.advance("orchestration", 1), "the backoff fires once its delay has elapsed").toBe(1);
 	expect(world.timers.armedDelays("orchestration"), "the clear read enqueues the retry and arms nothing").toEqual([]);
-	await withDeadline(trace, "R30 ladder report reached the idle root", wake.promise, 90_000);
-	await withDeadline(trace, "R30 settled", session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "R30 ladder report reached the idle root", wake.promise);
+	await withDeadline(trace, "R30 settled", session.waitForForegroundIdle());
 	expect(
 		world.provider.reached.filter((name) => name.startsWith("worker-c:r30-")),
 		"the retained retry runs the ladder attempt once, after the three transient failures",
@@ -3199,7 +3175,6 @@ async function retainedRetryReadFault(world: HarnessWorld, session: AgentSession
 		trace,
 		"R30 flaky worker idle after its report",
 		session.backgroundLanes.waitForWorkerAgent(flakyAgentId ?? "", 60_000),
-		70_000,
 	);
 	expect(flakyReady.timedOut, "the flaky worker settles inside its wait").toBe(false);
 	expect(flakyReady.status, "the flaky worker is idle once its resources are released").toBe("idle");
@@ -3293,9 +3268,9 @@ async function failedQueuedCancel(
 			reply: { content: [{ type: "text", text: "The capped reader is started." }] },
 		},
 	);
-	await withDeadline(trace, "R32 held worker start turn", session.prompt("Start the capped reader."), 90_000);
+	await withDeadline(trace, "R32 held worker start turn", session.prompt("Start the capped reader."));
 	// The queued start comes only once the held worker is physically in its provider turn, so its running lease is counted.
-	await withDeadline(trace, "R32 worker held", heldReached.promise, 90_000);
+	await withDeadline(trace, "R32 worker held", heldReached.promise);
 	world.provider.enqueue(
 		"root",
 		calls("r32-start-queued", [
@@ -3358,7 +3333,6 @@ async function failedQueuedCancel(
 		trace,
 		"R32 queued cancel turn",
 		session.prompt("Queue a second reader behind it, then cancel the queued one."),
-		90_000,
 	);
 	expect(faultPath, "the cancellation's event write was refused").toBeDefined();
 	expect(cancelResult?.isError, "the failed durable cancel is reported to the root as an error").toBe(true);
@@ -3371,8 +3345,8 @@ async function failedQueuedCancel(
 	expect(queuedStatusAfterCancel, "the failed cancel leaves the queued lane durably queued").toBe("queued");
 	world.faultMatrix.witness("R32", { control: false });
 	heldRelease.release();
-	await withDeadline(trace, "R32 both terminals reached the idle root", wake.promise, 90_000);
-	await withDeadline(trace, "R32 settled", session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "R32 both terminals reached the idle root", wake.promise);
+	await withDeadline(trace, "R32 settled", session.waitForForegroundIdle());
 	const cancelled = attemptOf(started.queued?.laneId);
 	expect(
 		{ status: cancelled?.status, reasonCode: cancelled?.reasonCode },
@@ -3393,7 +3367,6 @@ async function failedQueuedCancel(
 		trace,
 		"R32 held reader idle after its report",
 		session.backgroundLanes.waitForWorkerAgent(started.held.agentId, 60_000),
-		70_000,
 	);
 	expect(
 		{ timedOut: heldReady.timedOut, status: heldReady.status },
@@ -3550,18 +3523,18 @@ async function refusedWorkerHandoff(
 			reply: { content: [{ type: "text", text: "The handoff reader is started." }] },
 		},
 	);
-	await withDeadline(trace, "R31 handoff reader start turn", session.prompt("Start the handoff reader."), 90_000);
+	await withDeadline(trace, "R31 handoff reader start turn", session.prompt("Start the handoff reader."));
 	const { agentId, laneId, refusal } = started;
 	if (agentId === undefined || laneId === undefined || refusal === undefined) {
 		throw new Error("the R31 start carried no agent or lane id");
 	}
 	workerRelease.release();
-	await withDeadline(trace, "R31 terminal delivery reached the interposition", refusal.held, 90_000);
+	await withDeadline(trace, "R31 terminal delivery reached the interposition", refusal.held);
 	// Registered once the delivery is in flight (its observation watchdog is already armed): the retry backoff is the
 	// next alarm the port arms.
 	const retryArmed = world.timers.nextArmed("worker-notification");
 	refusal.refuse();
-	const retryMs = await withDeadline(trace, "R31 retry backoff armed", retryArmed, 30_000);
+	const retryMs = await withDeadline(trace, "R31 retry backoff armed", retryArmed);
 	expect(retryMs, "the refused delivery arms the outbox's first retry backoff").toBe(R31_BACKOFF_MS);
 	expect(handoffFailures(), "the refusal is announced once, with its cause").toEqual([
 		`Background worker handoff failed: ${R31_REFUSAL}`,
@@ -3593,8 +3566,8 @@ async function refusedWorkerHandoff(
 	).toBe(0);
 	expect(deliveries.deliveredFor(laneId), "nothing is delivered before the backoff fires").toBe(0);
 	expect(world.timers.advance("worker-notification", 1), "the backoff fires once its delay has elapsed").toBe(1);
-	await withDeadline(trace, "R31 retried terminal reached the idle root", wake.promise, 90_000);
-	await withDeadline(trace, "R31 settled", session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "R31 retried terminal reached the idle root", wake.promise);
+	await withDeadline(trace, "R31 settled", session.waitForForegroundIdle());
 	expect(wakeHandoffs, "the idle root reads the retried terminal exactly once").toBe(1);
 	expect(
 		{ refused: deliveries.refusedFor(laneId), delivered: deliveries.deliveredFor(laneId) },
@@ -3610,7 +3583,6 @@ async function refusedWorkerHandoff(
 		trace,
 		"R31 handoff reader idle after its delivery",
 		session.backgroundLanes.waitForWorkerAgent(agentId, 60_000),
-		70_000,
 	);
 	expect(
 		{ timedOut: ready.timedOut, status: ready.status },
@@ -3710,8 +3682,8 @@ async function quotaResetAdmissionWait(
 			reply: { content: [{ type: "text", text: "The quota reader is still settling." }] },
 		},
 	);
-	await withDeadline(trace, "R25 quota reader start turn", session.prompt("Start the quota reader."), 90_000);
-	const start = await withDeadline(trace, "R25 admission wait started", waitStart, 60_000);
+	await withDeadline(trace, "R25 quota reader start turn", session.prompt("Start the quota reader."));
+	const start = await withDeadline(trace, "R25 admission wait started", waitStart);
 	const expectedMs = start.expectedMs ?? 0;
 	expect(
 		{ shape: waitShape(start), provider: start.provider, limitedUntil: start.limitedUntil },
@@ -3730,14 +3702,14 @@ async function quotaResetAdmissionWait(
 		world.timers.advance("provider-admission", expectedMs),
 		"the reset alarm fires once its delay has elapsed",
 	).toBeGreaterThanOrEqual(1);
-	const end = await withDeadline(trace, "R25 admission wait ended", waitEnd, 30_000);
+	const end = await withDeadline(trace, "R25 admission wait ended", waitEnd);
 	expect(
 		{ shape: waitShape(end), end: end.end },
 		"the passed reset ends the wait, satisfied by the reset alarm",
 	).toEqual({ shape: ["worker", "model_quota", "end"], end: { kind: "satisfied", by: "model_quota.reset" } });
 	expect((end.waitedMs ?? 0) >= expectedMs, "the wait lasted at least to the recorded reset").toBe(true);
-	await withDeadline(trace, "R25 report reached the idle root", wake.promise, 90_000);
-	await withDeadline(trace, "R25 settled", session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "R25 report reached the idle root", wake.promise);
+	await withDeadline(trace, "R25 settled", session.waitForForegroundIdle());
 	expect(endedBeforeRequest, "the request is sent only after the wait ended").toBe(true);
 	expect(world.provider.reached, "the waited request ran once").toContain("worker-c:r25-report");
 	expect(admission.waits.map(waitShape), "the request waited once, and only for the quota").toEqual([
@@ -3770,7 +3742,6 @@ async function retireWitnessSpecialists(
 			trace,
 			`witness specialist ${agentId} idle`,
 			session.backgroundLanes.waitForWorkerAgent(agentId, 60_000),
-			70_000,
 		);
 		expect(
 			{ timedOut: ready.timedOut, status: ready.status },
@@ -3800,7 +3771,7 @@ async function retireWitnessSpecialists(
 			reply: { content: [{ type: "text", text: "The witness workers are retired." }] },
 		},
 	);
-	await withDeadline(trace, "witness specialists retired", session.prompt("Retire the finished workers."), 90_000);
+	await withDeadline(trace, "witness specialists retired", session.prompt("Retire the finished workers."));
 	const agents = session.backgroundLanes.getTaskRuntimeSnapshot()?.agents ?? {};
 	expect(
 		specialists.map((agentId) => agents[agentId]?.status),

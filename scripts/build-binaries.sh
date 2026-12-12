@@ -160,18 +160,8 @@ echo "==> Creating release archives..."
 
 # Copy shared files to each platform directory
 for platform in "${PLATFORMS[@]}"; do
-    cp package.json "$OUTPUT_DIR/$platform/"
-    cp README.md "$OUTPUT_DIR/$platform/"
-    cp CHANGELOG.md "$OUTPUT_DIR/$platform/"
-    cp ../../node_modules/@silvia-odwyer/photon-node/photon_rs_bg.wasm "$OUTPUT_DIR/$platform/"
-    mkdir -p "$OUTPUT_DIR/$platform/theme"
-    cp dist/presentation/theme/*.json "$OUTPUT_DIR/$platform/theme/"
-    mkdir -p "$OUTPUT_DIR/$platform/assets"
-    cp dist/modes/interactive/assets/* "$OUTPUT_DIR/$platform/assets/"
-    cp -r dist/core/export-html "$OUTPUT_DIR/$platform/"
-    cp -r dist/bundled-resources "$OUTPUT_DIR/$platform/"
+    node scripts/copy-assets.mjs --archive "$OUTPUT_DIR/$platform"
     node ../../scripts/copy-release-docs.mjs "$OUTPUT_DIR/$platform"
-    cp -r examples "$OUTPUT_DIR/$platform/"
 
     case "$platform" in
         darwin-arm64)
@@ -230,6 +220,7 @@ for platform in "${PLATFORMS[@]}"; do
 done
 
 # Create archives
+asset_root="$PWD/dist/core"
 cd "$OUTPUT_DIR"
 
 for platform in "${PLATFORMS[@]}"; do
@@ -253,6 +244,8 @@ for platform in "${PLATFORMS[@]}"; do
     else
         tar -xzf pi-$platform.tar.gz && mv pi "$platform"
     fi
+    # The HTML exporter reads this sibling of export-html from disk in every standalone build.
+    cmp "$asset_root/skill-block.mjs" "$platform/skill-block.mjs"
 done
 
 echo ""

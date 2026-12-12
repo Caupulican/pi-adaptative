@@ -12,13 +12,13 @@ import { boundedUtf8Text } from "../util/bounded-line.ts";
 import type { WorkerAuthorityResolution, WorkerAuthorityResolutionInput } from "./worker-authority-resolver.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import { type WorkerDirectoryAdmission, workerPreflightSignal } from "./worker-directory-admission.ts";
-import type { WorkerAdmission, WorkerFitRoute, WorkerFitRoutePort } from "./worker-fit-route.ts";
+import type { FreshWorkerAdmission, WorkerFitRoute, WorkerFitRoutePort } from "./worker-fit-route.ts";
 import type { WorkerLaneIsolation } from "./worker-lane-isolation.ts";
 
 export interface ModelTransferPreflight {
 	readonly sourceAttemptId: string;
 	readonly targetModelRef: string;
-	readonly admission: Extract<WorkerAdmission, { ok: true }>;
+	readonly admission: FreshWorkerAdmission;
 }
 
 interface ModelTransferPorts {

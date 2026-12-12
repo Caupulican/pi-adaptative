@@ -67,7 +67,7 @@ interface Handle {
 	settings?: ConnectionSettings;
 }
 
-const CONNECTION_PRAGMAS = ["foreign_keys", "busy_timeout", "synchronous", "cache_size"] as const;
+const CONNECTION_PRAGMAS = ["query_only", "foreign_keys", "busy_timeout", "synchronous", "cache_size"] as const;
 type ConnectionSettings = Record<(typeof CONNECTION_PRAGMAS)[number], number>;
 const CONNECTION_PRAGMA_NAMES: ReadonlySet<string> = new Set(CONNECTION_PRAGMAS);
 
@@ -79,6 +79,7 @@ function readConnectionSettings(database: DatabaseSync): ConnectionSettings {
 		return result;
 	};
 	return {
+		query_only: value("query_only"),
 		foreign_keys: value("foreign_keys"),
 		busy_timeout: value("busy_timeout"),
 		synchronous: value("synchronous"),
@@ -197,7 +198,8 @@ function insertRows(database: DatabaseSync, table: string, rows: readonly Record
  */
 function restoreImage(database: DatabaseSync, image: BackingImage): void {
 	const foreignKeys = Number(database.prepare("PRAGMA foreign_keys").get()?.foreign_keys ?? 0);
-	database.exec("PRAGMA foreign_keys = OFF");
+	// Rewind owns the backing after every handle has closed, including a last query-only reader.
+	database.exec("PRAGMA query_only = OFF; PRAGMA foreign_keys = OFF");
 	try {
 		database.exec("BEGIN");
 		try {
@@ -320,7 +322,10 @@ export class VirtualSqlite {
 				const name = action === constants.SQLITE_PRAGMA ? first?.toLowerCase() : undefined;
 				const connectionPragma = action === constants.SQLITE_PRAGMA && CONNECTION_PRAGMA_NAMES.has(name ?? "");
 				if (authorized.restoringSettings && connectionPragma) return constants.SQLITE_OK;
-				if (action === constants.SQLITE_PRAGMA && second !== null) authorized.pragmaRevision++;
+				if (action === constants.SQLITE_PRAGMA && second !== null) {
+					if (SCHEMA_INTROSPECTION_PRAGMAS.has(name ?? "")) return constants.SQLITE_OK;
+					authorized.pragmaRevision++;
+				}
 				if (
 					connectionPragma &&
 					second !== null &&
@@ -376,8 +381,7 @@ export class VirtualSqlite {
 					!connectionPragma &&
 					!["journal_mode", "user_version"].includes(name ?? "") &&
 					// RAM has no memory-mapped file. Disabling mmap changes no other handle's behavior.
-					!(name === "mmap_size" && second === "0") &&
-					!SCHEMA_INTROSPECTION_PRAGMAS.has(name ?? "")
+					!(name === "mmap_size" && second === "0")
 				) {
 					try {
 						this.reject("sqlite.concurrent_connection_pragma");

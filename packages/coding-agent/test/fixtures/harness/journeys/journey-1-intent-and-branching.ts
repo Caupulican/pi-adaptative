@@ -22,12 +22,6 @@ import {
 	withDeadline,
 } from "../session-fixture.ts";
 
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import {
 	assertBatchOk,
 	E0_FIRST_DELTA,
@@ -461,7 +455,7 @@ export async function runJourney1IntentAndBranchingPhase(world: HarnessWorld): P
 	const e0Turn = e0Root.session.prompt("Read the limits file in pieces.");
 	const e0Failures: unknown[] = [];
 	try {
-		await withDeadline(trace, "E0 native toolcall_end observed", e0EndSeen.promise, 60_000);
+		await withDeadline(trace, "E0 native toolcall_end observed", e0EndSeen.promise);
 		e0OwnedCall.arguments.path = projectPath("src", "mutated-by-scenario.ts");
 	} catch (error) {
 		e0Failures.push(error);
@@ -601,11 +595,11 @@ export async function runJourney1IntentAndBranchingPhase(world: HarnessWorld): P
 	);
 	const e0AbortPrompt = e0Abort.session.prompt("Read the limits file, then stop.");
 	try {
-		await withDeadline(trace, "E0 partial arguments observed", e0AbortPartials.promise, 60_000);
+		await withDeadline(trace, "E0 partial arguments observed", e0AbortPartials.promise);
 		const e0AbortWork = e0Abort.session.abort("the scenario aborts the held E0 frame");
-		await withDeadline(trace, "E0 transport request signal aborted", e0RequestAborted.promise, 60_000);
+		await withDeadline(trace, "E0 transport request signal aborted", e0RequestAborted.promise);
 		e0AbortRelease.release();
-		await withDeadline(trace, "E0 owner aborted", e0AbortWork, 60_000);
+		await withDeadline(trace, "E0 owner aborted", e0AbortWork);
 		const e0AbortOutcome = await withDeadline(
 			trace,
 			"E0 aborted prompt joined",
@@ -616,7 +610,6 @@ export async function runJourney1IntentAndBranchingPhase(world: HarnessWorld): P
 					throw error;
 				},
 			),
-			60_000,
 		);
 		expect(["resolved", "AbortError"], "the aborted prompt settles with a native outcome").toContain(e0AbortOutcome);
 		expect(e0AbortStarts, "the aborted call never starts").toBe(0);
@@ -1424,7 +1417,7 @@ export async function runJourney1IntentAndBranchingPhase(world: HarnessWorld): P
 	).toEqual(["running"]);
 	await withDeadline(trace, "M4 worker reported", m4WorkerDone.promise);
 	// The terminal handoff wakes the idle root by itself; the wake step matches that turn, and the root is idle before the next prompt.
-	await withDeadline(trace, "M4 handoff woke the root", m4Wake.promise, 60_000);
+	await withDeadline(trace, "M4 handoff woke the root", m4Wake.promise);
 	await withDeadline(trace, "M4 root idle after the wake", m4Session.waitForForegroundIdle());
 	world.provider.enqueue(
 		"root",
@@ -1572,7 +1565,7 @@ export async function runJourney1IntentAndBranchingPhase(world: HarnessWorld): P
 		m4Default.session.prompt("Start a reader for the short-functions preference."),
 	);
 	await withDeadline(trace, "M4 default-policy worker reported", m4DefaultDone.promise);
-	await withDeadline(trace, "M4 default-policy handoff woke the root", m4DefaultWake.promise, 60_000);
+	await withDeadline(trace, "M4 default-policy handoff woke the root", m4DefaultWake.promise);
 	await withDeadline(trace, "M4 default-policy root idle", m4Default.session.waitForForegroundIdle());
 	expect(
 		m4DefaultRegistrations,

@@ -13,12 +13,6 @@ import { encodeWorkerTranscriptReference } from "../../../../src/kernel/session/
 import { calls, createBarrier } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import {
 	ICM_INTAKE_JUDGMENTS,
 	icmContinuousSettings,
@@ -295,7 +289,7 @@ export async function runJourney2ContinuousChatPhase(world: HarnessWorld): Promi
 		});
 		await withDeadline(trace, "w-icm start turn", wRoot.session.prompt("Start the ICM reader worker."));
 		await withDeadline(trace, "w-icm worker reported", wWorkerDone.promise);
-		await withDeadline(trace, "w-icm handoff woke the root", wWake.promise, 60_000);
+		await withDeadline(trace, "w-icm handoff woke the root", wWake.promise);
 		await withDeadline(trace, "w-icm root idle", wRoot.session.waitForForegroundIdle());
 		await icmWaitForChatIdle(world, wAgentDir, 10, (records) => records.some((record) => record.kind === "work"));
 

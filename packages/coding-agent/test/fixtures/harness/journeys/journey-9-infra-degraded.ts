@@ -226,8 +226,8 @@ export async function runJourney9InfraDegradedPhase(world: HarnessWorld): Promis
 		expect(world.timers.advance("worker-provider-retry", retryDelayMs)).toBe(1);
 		await stallAttempt1.expire();
 
-		await withDeadline(trace, "J9 infra E0", accepted.promise, 60_000);
-		await withDeadline(trace, "J9 infra handoff", reported.promise, 60_000);
+		await withDeadline(trace, "J9 infra E0", accepted.promise);
+		await withDeadline(trace, "J9 infra handoff", reported.promise);
 		await withDeadline(trace, "J9 infra idle", session.waitForForegroundIdle());
 
 		const taskId = taskForInstructions(session, INFRA_TASK);

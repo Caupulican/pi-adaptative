@@ -19,6 +19,7 @@ import {
 } from "./transcript-memory-contracts.ts";
 import type { TranscriptSummarizerPort } from "./transcript-memory-ports.ts";
 import type { TranscriptReadmissionWait } from "./transcript-memory-status.ts";
+import { isOutsideRetentionWindow, retentionCutoffAt } from "./transcript-retention-policy.ts";
 import { hasLineageStamp, lineageStamp } from "./transcript-session-runtime.ts";
 import {
 	admissionBlockFromSummary,
@@ -75,8 +76,8 @@ export function failureFor(unavailable: TranscriptReadUnavailable): SourceReadFa
  * Exact part text, verified through the one capture identity: the text with the span's own metadata (role, tool,
  * error status, timestamp, origin) must be exactly what the span's handle names.
  */
-export async function readSourceText(
-	host: Pick<CoordinatorHost, "ports" | "failureFor">,
+async function readSourceText(
+	host: Pick<CoordinatorHost, "ports">,
 	span: TranscriptSourceSpan,
 ): Promise<{ text: string } | { outcome: SourceReadFailure }> {
 	const { ref } = span;
@@ -84,7 +85,7 @@ export async function readSourceText(
 	let text = "";
 	for (let page = 0; page < SOURCE_READ_PAGES; page++) {
 		const result = await host.ports.reader.readSource({ ref, cursor, maxBytes: SOURCE_READ_BYTES });
-		if (result.status !== "ok") return { outcome: host.failureFor(result) };
+		if (result.status !== "ok") return { outcome: failureFor(result) };
 		text += result.text;
 		if (result.nextCursor === undefined) {
 			return isCurrentCaptureIdentity(ref, span, text)
@@ -103,18 +104,13 @@ export async function readSourceText(
 	};
 }
 
+export type SummaryBuildHost = Pick<
+	CoordinatorHost,
+	"ports" | "catalog" | "dormant" | "modelWorkBlock" | "summarizeChecked"
+>;
+
 export async function buildLeafNode(
-	host: Pick<
-		CoordinatorHost,
-		| "ports"
-		| "failureFor"
-		| "readText"
-		| "makeNode"
-		| "modelWorkBlock"
-		| "readContext"
-		| "reusableDormant"
-		| "summarizeChecked"
-	>,
+	host: SummaryBuildHost,
 	job: TranscriptSummaryJob,
 	token: TranscriptSummaryClaimToken,
 	summarizer: TranscriptSummarizerPort,
@@ -126,11 +122,11 @@ export async function buildLeafNode(
 		fromIndex: job.spanRange.fromIndex,
 		maxSpans: refs.length,
 	});
-	if (live.status !== "ok") return host.failureFor(live);
+	if (live.status !== "ok") return failureFor(live);
 	if (!coversLiveSpans(live, refs)) return { kind: "stale", reason: "the covered spans changed" };
 	const covered: TranscriptCaptureText[] = [];
 	for (const span of live.spans) {
-		const read = await host.readText(span);
+		const read = await readSourceText(host, span);
 		if ("outcome" in read) return read.outcome;
 		covered.push({ span, text: read.text });
 	}
@@ -146,7 +142,7 @@ export async function buildLeafNode(
 	if (exact !== undefined) {
 		return {
 			kind: "node",
-			node: host.makeNode({
+			node: makeSummaryNode(host, {
 				...base,
 				level: 0,
 				id: leafIdentity({ sessionId: job.sessionId, sourceRefs: refs, contextRefs: [] }),
@@ -167,11 +163,12 @@ export async function buildLeafNode(
 	const blocked = host.modelWorkBlock();
 	if (blocked) return { kind: "held", scope: "model_work", reason: blocked.reason };
 
-	const context = await host.readContext(job, signal, lineageStamp(live));
+	const context = await readSummaryContext(host, job, signal, lineageStamp(live));
 	if ("outcome" in context) return context.outcome;
 	const contextRefs = context.items.map((item) => item.span.ref);
 	// Covered spans were verified live above and the context was read from the same lineage.
-	const reusable = host.reusableDormant(
+	const reusable = reusableDormantNode(
+		host,
 		leafIdentity({ sessionId: job.sessionId, sourceRefs: refs, contextRefs }),
 		job,
 	);
@@ -195,7 +192,7 @@ export async function buildLeafNode(
 	if ("outcome" in reply) return reply.outcome;
 	return {
 		kind: "node",
-		node: host.makeNode({
+		node: makeSummaryNode(host, {
 			...base,
 			level: 0,
 			id: leafIdentity({ sessionId: job.sessionId, sourceRefs: refs, contextRefs }),
@@ -230,8 +227,8 @@ export async function buildLeafNode(
  * publication is recorded on the session cursor when the rest of the session was verified on it too
  * ({@link advanceCursor}).
  */
-export function reusableDormantNode(
-	host: Pick<CoordinatorHost, "dormant" | "catalog" | "retentionCutoff">,
+function reusableDormantNode(
+	host: Pick<CoordinatorHost, "dormant" | "catalog" | "ports">,
 	id: string,
 	job: TranscriptSummaryJob,
 ): TranscriptSummaryNode | undefined {
@@ -246,7 +243,7 @@ export function reusableDormantNode(
 	) {
 		return undefined;
 	}
-	return host.catalog.readRefusal(node, host.retentionCutoff()) === undefined ? node : undefined;
+	return host.catalog.readRefusal(node, retentionCutoffAt(host)) === undefined ? node : undefined;
 }
 
 /**
@@ -254,8 +251,8 @@ export function reusableDormantNode(
  * listing must carry `stamp`, the {@link lineageStamp} of the covered spans' read; otherwise context and covered
  * spans would come from two lineages, and the job ends stale to be enumerated again.
  */
-export async function readSummaryContext(
-	host: Pick<CoordinatorHost, "ports" | "isOutsideRetention" | "readText">,
+async function readSummaryContext(
+	host: Pick<CoordinatorHost, "ports" | "catalog">,
 	job: TranscriptSummaryJob,
 	signal: AbortSignal,
 	stamp: string | undefined,
@@ -278,7 +275,7 @@ export async function readSummaryContext(
 		// Context past the retention window is not consulted: a summary revoked with it is derived again from what is still permitted.
 		if (
 			span.lineage !== "selected" ||
-			host.isOutsideRetention(span) ||
+			isOutsideRetentionWindow(host, span) ||
 			bytes + span.bytes > TRANSCRIPT_MEMORY_CONTEXT_BYTES
 		) {
 			break;
@@ -289,7 +286,7 @@ export async function readSummaryContext(
 	const items: TranscriptCaptureText[] = [];
 	for (const span of chosen) {
 		if (signal.aborted) return { outcome: { kind: "aborted" } };
-		const read = await host.readText(span);
+		const read = await readSourceText(host, span);
 		// Context is optional: a part that cannot be read exactly is left out, never guessed at.
 		if ("outcome" in read) return { items: [] };
 		items.push({ span, text: read.text });
@@ -298,10 +295,7 @@ export async function readSummaryContext(
 }
 
 export async function buildParentNode(
-	host: Pick<
-		CoordinatorHost,
-		"catalog" | "nodeDenied" | "makeNode" | "modelWorkBlock" | "reusableDormant" | "summarizeChecked"
-	>,
+	host: SummaryBuildHost,
 	job: TranscriptSummaryJob,
 	token: TranscriptSummaryClaimToken,
 	summarizer: TranscriptSummarizerPort,
@@ -312,7 +306,7 @@ export async function buildParentNode(
 	const right = children ? host.catalog.get(children[1]) : undefined;
 	if (!children || !left || !right) return { kind: "stale", reason: "a child node is no longer accepted" };
 	// No model is sent text derived from a forgotten session, whether or not its removal has landed yet.
-	if (host.nodeDenied(left) || host.nodeDenied(right)) {
+	if (host.catalog.deniedByForget(left) || host.catalog.deniedByForget(right)) {
 		return { kind: "stale", reason: "a child summary belongs to a forgotten session" };
 	}
 	const base = {
@@ -343,7 +337,7 @@ export async function buildParentNode(
 	if (left.quality === "exact_copy" && right.quality === "exact_copy") {
 		const joined = `${left.text}\n${right.text}`;
 		if (Buffer.byteLength(joined) <= TRANSCRIPT_SUMMARY_TARGET_BYTES) {
-			return { kind: "node", node: host.makeNode({ ...base, text: joined, quality: "exact_copy" }) };
+			return { kind: "node", node: makeSummaryNode(host, { ...base, text: joined, quality: "exact_copy" }) };
 		}
 	}
 	const blocked = host.modelWorkBlock();
@@ -359,7 +353,7 @@ export async function buildParentNode(
 		};
 	}
 	// Both children are accepted and approved here (anything else was held above).
-	const reusable = host.reusableDormant(base.id, job);
+	const reusable = reusableDormantNode(host, base.id, job);
 	if (reusable) return { kind: "node", node: reusable };
 	const describe = (node: TranscriptSummaryNode): string =>
 		`[${formatTranscriptNodeHandle(node.id)}] spans [${node.spanRange.fromIndex},${node.spanRange.toIndexExclusive}) ${node.quality}: ${node.text}`;
@@ -389,7 +383,7 @@ export async function buildParentNode(
 	if ("outcome" in reply) return reply.outcome;
 	return {
 		kind: "node",
-		node: host.makeNode({
+		node: makeSummaryNode(host, {
 			...base,
 			text: reply.text,
 			quality: "model_summary",
@@ -399,7 +393,7 @@ export async function buildParentNode(
 	};
 }
 
-export function makeSummaryNode(
+function makeSummaryNode(
 	host: Pick<CoordinatorHost, "ports">,
 	fields: Omit<
 		TranscriptSummaryNode,
@@ -441,7 +435,7 @@ export function makeSummaryNode(
  * the judgment cannot be prepared now; undefined means the attempt was aborted.
  */
 export async function readmissionRequestFor(
-	host: Pick<CoordinatorHost, "catalog" | "ports" | "readmissionSourceWait" | "failureFor" | "readText">,
+	host: Pick<CoordinatorHost, "catalog" | "ports" | "readmissionSourceWait">,
 	node: TranscriptSummaryNode,
 	signal: AbortSignal,
 ): Promise<{ request: TranscriptSummaryAdmissionRequest } | { wait: TranscriptReadmissionWait } | undefined> {
@@ -462,7 +456,7 @@ export async function readmissionRequestFor(
 		fromIndex: node.spanRange.fromIndex,
 		maxSpans: node.sourceRefs.length,
 	});
-	if (live.status !== "ok") return { wait: host.readmissionSourceWait(node, host.failureFor(live)) };
+	if (live.status !== "ok") return { wait: host.readmissionSourceWait(node, failureFor(live)) };
 	if (!coversLiveSpans(live, node.sourceRefs)) {
 		return {
 			wait: host.readmissionSourceWait(node, {
@@ -474,7 +468,7 @@ export async function readmissionRequestFor(
 	const covered: TranscriptCaptureText[] = [];
 	for (const span of live.spans) {
 		if (signal.aborted) return undefined;
-		const read = await host.readText(span);
+		const read = await readSourceText(host, span);
 		if ("outcome" in read) return { wait: host.readmissionSourceWait(node, read.outcome) };
 		covered.push({ span, text: read.text });
 	}
@@ -492,7 +486,7 @@ export async function readmissionRequestFor(
 		if (preceding.status === "ok") {
 			for (const ref of node.contextRefs) {
 				const span = preceding.spans.find((candidate) => sameTranscriptSource(candidate.ref, ref));
-				const read = span ? await host.readText(span) : undefined;
+				const read = span ? await readSourceText(host, span) : undefined;
 				if (span && read && !("outcome" in read)) context.push({ span, text: read.text });
 			}
 		}

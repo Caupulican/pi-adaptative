@@ -18,12 +18,6 @@ import {
 } from "./journey-4-telegram.ts";
 import { runJourney4TelegramCiWatchPhase, runJourney4TelegramWatchPhase } from "./journey-4-telegram-watch.ts";
 import { runJourney4WatchPhase } from "./journey-4-watch.ts";
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import { LIMITS_PATH, runJourney } from "./shared.ts";
 
 export async function runJourney4(): Promise<void> {

@@ -272,7 +272,7 @@ export async function runJourney7WorkerHeadroomPhase(world: HarnessWorld): Promi
 		expect(childTransportAfterPreflights).toBeGreaterThan(1);
 		expect(staleDiscardPreserved, "discarding an old epoch cannot release the new reservation").toBe(true);
 		releaseSibling.release();
-		await withDeadline(world.trace, "headroom result returns", rootDone.promise, 60_000);
+		await withDeadline(world.trace, "headroom result returns", rootDone.promise);
 		await withDeadline(world.trace, "headroom root idle", session.waitForForegroundIdle());
 	} finally {
 		childReserved.release();

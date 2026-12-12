@@ -25,25 +25,25 @@ export function spanTimeOf(host: Pick<CoordinatorHost, "catalog">, span: Transcr
 }
 
 export function spansExpired(
-	host: Pick<CoordinatorHost, "spanTime">,
+	host: Pick<CoordinatorHost, "catalog">,
 	spans: readonly TranscriptSourceSpan[],
 	cutoff: number | undefined,
 ): boolean {
 	if (cutoff === undefined) return false;
 	return spans.some((span) => {
-		const at = host.spanTime(span);
+		const at = spanTimeOf(host, span);
 		return at !== undefined && at < cutoff;
 	});
 }
 
 /** True when retention is on and the source is past the window or has no age yet: it must not feed a new summary. */
 export function isOutsideRetentionWindow(
-	host: Pick<CoordinatorHost, "retentionCutoff" | "spanTime">,
+	host: Pick<CoordinatorHost, "ports" | "catalog">,
 	span: TranscriptSourceSpan,
 ): boolean {
-	const cutoff = host.retentionCutoff();
+	const cutoff = retentionCutoffAt(host);
 	if (cutoff === undefined) return false;
-	const at = host.spanTime(span);
+	const at = spanTimeOf(host, span);
 	return at === undefined || at < cutoff;
 }
 
@@ -58,14 +58,14 @@ export function nextRetentionDeadline(host: Pick<CoordinatorHost, "catalog" | "p
  * visible only through the child. A child that is neither accepted nor dormant, or that has no age, leaves the
  * age unknown (undefined), which retention purges: the parent is only a cache.
  */
-export function dormantRetentionTimeOf(
-	host: Pick<CoordinatorHost, "catalog" | "dormant" | "dormantRetentionTime">,
+function dormantRetentionTimeOf(
+	host: Pick<CoordinatorHost, "catalog" | "dormant">,
 	node: TranscriptSummaryNode,
 ): number | undefined {
 	let oldest = host.catalog.nodeRetentionTime(node);
 	for (const childId of node.children ?? []) {
 		const child = host.catalog.get(childId) ?? host.dormant.get(childId);
-		const at = child === undefined ? undefined : host.dormantRetentionTime(child);
+		const at = child === undefined ? undefined : dormantRetentionTimeOf(host, child);
 		if (at === undefined) return undefined;
 		if (oldest === undefined || at < oldest) oldest = at;
 	}
@@ -76,22 +76,20 @@ export function dormantRetentionTimeOf(
 export async function applyRetentionPass(
 	host: Pick<
 		CoordinatorHost,
-		| "retentionCutoff"
+		| "ports"
 		| "run"
 		| "live"
 		| "catalog"
 		| "dormant"
-		| "dormantRetentionTime"
 		| "deferStoreWork"
 		| "fatal"
 		| "applyRevocation"
 		| "enqueue"
-		| "applyRetention"
 		| "pump"
 	>,
 	epoch: number,
 ): Promise<void> {
-	const cutoff = host.retentionCutoff();
+	const cutoff = retentionCutoffAt(host);
 	const writer = host.run.writer;
 	if (cutoff === undefined || !writer || !host.live(epoch)) return;
 	const due: { id: string; at: number }[] = [];
@@ -103,7 +101,7 @@ export async function applyRetentionPass(
 	// republished, and derived text must not outlive its sources' window.
 	const dueDormant = new Set<string>();
 	for (const node of host.dormant.values()) {
-		const at = host.dormantRetentionTime(node);
+		const at = dormantRetentionTimeOf(host, node);
 		if (at === undefined || at < cutoff) dueDormant.add(node.id);
 	}
 	if (due.length === 0 && dueDormant.size === 0) return;
@@ -127,7 +125,7 @@ export async function applyRetentionPass(
 	if (due.length > batch.size) {
 		void host.enqueue(async () => {
 			if (!host.live(epoch)) return;
-			await host.applyRetention(epoch);
+			await applyRetentionPass(host, epoch);
 			host.pump(epoch);
 		});
 	}

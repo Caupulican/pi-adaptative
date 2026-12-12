@@ -226,7 +226,7 @@ export async function runJourney6PlanMergePhase(world: HarnessWorld, session: Ag
 		),
 	);
 	await withDeadline(trace, "J6 merge: the plan started", started.promise);
-	await withDeadline(trace, "J6 merge: the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J6 merge: the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J6 merge: root idle", session.waitForForegroundIdle());
 	const plan = planTitled(session, TITLE);
 	const lanes = MEMBERS.map((member) => laneOf(member.id));

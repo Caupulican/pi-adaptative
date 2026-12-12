@@ -410,15 +410,17 @@ export class TranscriptSummaryCatalog {
 	/** The instants in `retentionTimes`, oldest first; an entry whose node moved on is dropped when it reaches the front. */
 	private readonly retentionHeap = new MinHeap<{ at: number; id: string }>((left, right) => left.at - right.at);
 	/**
-	 * Whether the permanent forget state denies a node (set by the coordinator that owns that state). Denied nodes stay
-	 * indexed, so the removal of their data still finds them, but no read of their text is ever served.
-	 */
-	private denial: ((node: TranscriptSummaryNode) => boolean) | undefined;
-	/**
 	 * Dependency ranges by node id; complete ones of indexed nodes only, so `unindex` and `replace` bound it. Ids are
 	 * content addresses, so an entry never goes stale.
 	 */
 	private readonly dependencies = new Map<string, TranscriptNodeDependency>();
+
+	/** The coordinator keeps denied nodes indexed until removal. Never serve their text in the meantime. */
+	private readonly forgottenSessions: ReadonlySet<string> | undefined;
+
+	constructor(forgottenSessions?: ReadonlySet<string>) {
+		this.forgottenSessions = forgottenSessions;
+	}
 
 	/** Replace the whole mirror with a loaded store state. */
 	replace(nodes: Iterable<TranscriptSummaryNode>, anchors: TranscriptRetentionAnchors): void {
@@ -489,8 +491,8 @@ export class TranscriptSummaryCatalog {
 	}
 
 	/** Whether the forget state denies this node ({@link forgetDenies} over the indexed nodes). */
-	deniedByForget(node: TranscriptSummaryNode, forgotten: ReadonlySet<string>): boolean {
-		return forgetDenies(node, forgotten, (id) => this.nodes.get(id));
+	deniedByForget(node: TranscriptSummaryNode): boolean {
+		return !!this.forgottenSessions?.size && forgetDenies(node, this.forgottenSessions, (id) => this.nodes.get(id));
 	}
 
 	/** `open its exact sources instead: ...`, the pointer every refusal of a node's text carries. */
@@ -822,16 +824,11 @@ export class TranscriptSummaryCatalog {
 	 * no retention age to judge it by while retention is on (never treated as ageless), or not approved.
 	 */
 	readRefusal(node: TranscriptSummaryNode, cutoff: number | undefined): ReadRefusal | undefined {
-		if (this.denial?.(node)) return "forgotten";
+		if (this.deniedByForget(node)) return "forgotten";
 		if (this.isNodeExpired(node, cutoff)) return "expired";
 		if (cutoff !== undefined && this.nodeRetentionTime(node) === undefined) return "age_unknown";
 		if (!this.isApproved(node)) return "unapproved";
 		return undefined;
-	}
-
-	/** Install the predicate that denies reading a node (the permanent forget state); undefined removes it. */
-	setDenial(denial: ((node: TranscriptSummaryNode) => boolean) | undefined): void {
-		this.denial = denial;
 	}
 
 	/** The reply for the first of these nodes whose text cannot be read under `cutoff`. */

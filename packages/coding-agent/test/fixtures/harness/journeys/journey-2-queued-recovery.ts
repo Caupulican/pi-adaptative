@@ -20,12 +20,6 @@ import { calls, createBarrier } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { verifyEnrolledWorkerCleanReopen } from "./journey-2-enrolled-reopen.ts";
 
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import {
 	assertBatchOk,
 	backgroundTaskIdOf,
@@ -108,7 +102,7 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 		}),
 	});
 	await withDeadline(trace, "E7 start A", e7Owner.session.prompt("Start the held check."));
-	await withDeadline(trace, "E7 worker A held at its first request", e7AHeldReached.promise, 90_000);
+	await withDeadline(trace, "E7 worker A held at its first request", e7AHeldReached.promise);
 	const e7Start = (
 		toolCallId: string,
 	): { started: boolean; agentId: string; laneId: string; text: string; h: unknown } => {
@@ -417,8 +411,8 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 	e7Fresh.session.getLaneRecords();
 	expect(e7Manifest(), "a second recovery pass changes no owned file").toEqual(e7AfterFirstRecovery);
 	await withDeadline(trace, "E7 recovered root turn", e7Fresh.session.prompt("Continue after the restart."));
-	await withDeadline(trace, "E7 B wake reached the recovered root", e7WakeReached.promise, 120_000);
-	await withDeadline(trace, "E7 recovered work settled", e7Fresh.session.waitForForegroundIdle(), 120_000);
+	await withDeadline(trace, "E7 B wake reached the recovered root", e7WakeReached.promise);
+	await withDeadline(trace, "E7 recovered work settled", e7Fresh.session.waitForForegroundIdle());
 	expect(e7AHeldRequests, "A's held request is never resumed after the cut").toBe(1);
 	const e7Settled = e7Fresh.session.backgroundLanes.getTaskRuntimeSnapshot();
 	if (e7Settled === undefined) throw new Error("the recovered owner has no task runtime snapshot");
@@ -436,7 +430,6 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 		trace,
 		"E7 B birth agent idle before the follow-up",
 		e7Fresh.session.backgroundLanes.waitForWorkerAgent(e7StartB.agentId, 60_000),
-		70_000,
 	);
 	expect(e7BReady.timedOut, "B's birth agent settles inside its wait").toBe(false);
 	expect(e7BReady.status, "B is idle before the follow-up is admitted").toBe("idle");
@@ -510,7 +503,7 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 		throw new Error(`the follow-up was not admitted: ${JSON.stringify({ ...e7FollowUp, record: undefined })}`);
 	}
 	const e7FollowUpLane = e7FollowUp.record.laneId;
-	await withDeadline(trace, "E7 follow-up control delivered to B", e7FollowUpDelivered.promise, 120_000);
+	await withDeadline(trace, "E7 follow-up control delivered to B", e7FollowUpDelivered.promise);
 	// Paired outbox fault at the held boundary: the session-root target rename fails first; the source rollback rename fails only after
 	// that target fault has fired. The reply throws both causes in order; root bytes and the source acknowledgement are inspected from the
 	// raw records before any active getter, and the native listing then repairs the source outbox before B is released.
@@ -727,7 +720,7 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 		e7FollowUpRelease.release();
 		try {
 			// The matched handoff: the wake step releases only when B's own succeeded handoff for this admitted lane reaches the root.
-			await withDeadline(trace, "E7 matched B handoff", e7FollowUpWake.promise, 120_000);
+			await withDeadline(trace, "E7 matched B handoff", e7FollowUpWake.promise);
 			// Pin the admitted task's terminal attempt from a fresh snapshot. Physical join of B's process stays with native disposal.
 			e7PinAdmittedTerminal();
 		} catch (error) {
@@ -738,7 +731,6 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 				trace,
 				"E7 held B tail joins while the owner is live",
 				e7Fresh.session.waitForForegroundIdle(),
-				120_000,
 			);
 		} catch (error) {
 			e7HeldFailures.push(error);
@@ -747,7 +739,7 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 	if (e7HeldFailures.length === 1) throw e7HeldFailures[0];
 	if (e7HeldFailures.length > 1)
 		throw new AggregateError(e7HeldFailures, "the held E7 reply boundary failed before and during its cleanup");
-	await withDeadline(trace, "E7 follow-up tail settled", e7Fresh.session.waitForForegroundIdle(), 120_000);
+	await withDeadline(trace, "E7 follow-up tail settled", e7Fresh.session.waitForForegroundIdle());
 	// Replay after the real tail: the same key and the same options name the same durable control and start no second B turn.
 	const e7Replay = e7Fresh.session.backgroundLanes.followUpSessionRootWorkerAgent(
 		e7StartB.agentId,
@@ -756,7 +748,7 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 	);
 	expect(e7Replay.messageId, "a replayed key names the same durable control").toBe(e7FollowUp.messageId);
 	expect(e7Replay.started, "a replayed key starts no second B turn").toBe(false);
-	await withDeadline(trace, "E7 replay settled", e7Fresh.session.waitForForegroundIdle(), 120_000);
+	await withDeadline(trace, "E7 replay settled", e7Fresh.session.waitForForegroundIdle());
 	expect(
 		world.provider.reached.filter((name) => name.includes("e7-b-followup")).length,
 		"B's follow-up ran exactly once",
@@ -855,7 +847,7 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 		);
 		await withDeadline(trace, "R21 background start", r21Aux.session.prompt("Start the check in the background."));
 		await withDeadline(trace, "R21 start settled", r21Aux.session.waitForForegroundIdle());
-		await withDeadline(trace, "R21 command admitted at its gate", r21Admitted.promise, 60_000);
+		await withDeadline(trace, "R21 command admitted at its gate", r21Admitted.promise);
 		const r21File = r21Aux.sessionManager.getSessionFile();
 		if (r21File === undefined) throw new Error("the R21 root has no session file");
 		const r21TaskId = r21Started.taskId;
@@ -909,7 +901,6 @@ export async function runJourney2QueuedRecoveryPhase(world: HarnessWorld): Promi
 					},
 				},
 			}),
-			60_000,
 		);
 		await withDeadline(trace, "R21 restored terminal delivered", r21Wake.promise);
 		await withDeadline(trace, "R21 wake settled", r21Fresh.session.waitForForegroundIdle());
@@ -1184,10 +1175,10 @@ async function workerHandoffAcrossRestart(world: HarnessWorld): Promise<void> {
 			reply: { content: [{ type: "text", text: "The restart reader is started." }] },
 		},
 	);
-	await withDeadline(trace, "R34 reader start turn", aux.session.prompt("Start the restart reader."), 90_000);
+	await withDeadline(trace, "R34 reader start turn", aux.session.prompt("Start the restart reader."));
 	const { agentId, laneId } = started;
 	if (agentId === undefined || laneId === undefined) throw new Error("the R34 start carried no agent or lane id");
-	await withDeadline(trace, "R34 reader held at its request", readerHeld.promise, 90_000);
+	await withDeadline(trace, "R34 reader held at its request", readerHeld.promise);
 	expect(
 		aux.session.backgroundLanes.getTaskRuntimeSnapshot()?.agents[agentId]?.contextOrigin,
 		"the reader is a fresh birth, not an idle specialist's context",
@@ -1200,9 +1191,9 @@ async function workerHandoffAcrossRestart(world: HarnessWorld): Promise<void> {
 		reply: { content: [{ type: "text", text: "The foreground hold ends." }] },
 	});
 	const heldPrompt = aux.session.prompt("Hold the foreground while the reader ends.").catch((error: unknown) => error);
-	await withDeadline(trace, "R34 foreground held at its provider gate", foregroundHeld.promise, 90_000);
+	await withDeadline(trace, "R34 foreground held at its provider gate", foregroundHeld.promise);
 	readerRelease.release();
-	await withDeadline(trace, "R34 reader terminal waits for the foreground lease", deliveryWaiting.promise, 90_000);
+	await withDeadline(trace, "R34 reader terminal waits for the foreground lease", deliveryWaiting.promise);
 	const runtime = aux.session.backgroundLanes.getTaskRuntimeSnapshot();
 	const attempt = Object.values(runtime?.attempts ?? {})
 		.filter((candidate) => candidate.taskId === laneId)
@@ -1283,7 +1274,6 @@ async function workerHandoffAcrossRestart(world: HarnessWorld): Promise<void> {
 				},
 			},
 		}),
-		60_000,
 	);
 	foregroundRelease.release();
 	await withDeadline(trace, "R34 held prompt settled", heldPrompt);
@@ -1298,8 +1288,8 @@ async function workerHandoffAcrossRestart(world: HarnessWorld): Promise<void> {
 	).toBeLessThanOrEqual(dyingWake.consumed ? 0 : 1);
 	// Recovery is entered explicitly: the next owner replays the pending receipt it finds in the restored bundle.
 	fresh.session.getLaneRecords();
-	await withDeadline(trace, "R34 next owner's wake", nextWake.promise, 90_000);
-	await withDeadline(trace, "R34 next owner's wake settled", fresh.session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "R34 next owner's wake", nextWake.promise);
+	await withDeadline(trace, "R34 next owner's wake settled", fresh.session.waitForForegroundIdle());
 	expect(
 		{
 			handoffs: nextWakeHandoffs,
@@ -1314,7 +1304,6 @@ async function workerHandoffAcrossRestart(world: HarnessWorld): Promise<void> {
 		trace,
 		"R34 reader idle in the next owner",
 		fresh.session.backgroundLanes.waitForWorkerAgent(agentId, 60_000),
-		70_000,
 	);
 	expect(
 		{ timedOut: ready.timedOut, status: ready.status },
@@ -1333,7 +1322,7 @@ async function workerHandoffAcrossRestart(world: HarnessWorld): Promise<void> {
 			reply: { content: [{ type: "text", text: "The restart reader is retired." }] },
 		},
 	);
-	await withDeadline(trace, "R34 reader retired", fresh.session.prompt("Retire the restart reader."), 90_000);
+	await withDeadline(trace, "R34 reader retired", fresh.session.prompt("Retire the restart reader."));
 	expect(
 		fresh.session.backgroundLanes.getTaskRuntimeSnapshot()?.agents[agentId]?.status,
 		"the reader's durable binding is retired",

@@ -46,11 +46,10 @@ import {
 	frontierExpiredAt,
 	frontierNotAdmittedAt,
 	frontierSnapshotOf,
-	isNodeDenied,
 } from "./transcript-frontier-reads.ts";
 import { HoldLedger } from "./transcript-hold-ledger.ts";
 import type { JobOutcome } from "./transcript-job-outcome.ts";
-import { ENUMERATION_PAGE_SPANS, enumerateSummaryLeaves } from "./transcript-leaf-enumeration.ts";
+import { ENUMERATION_PAGE_SPANS } from "./transcript-leaf-enumeration.ts";
 import {
 	formatTranscriptSourceHandle,
 	isTerminalSummaryJobState,
@@ -59,7 +58,6 @@ import {
 	TRANSCRIPT_SUMMARY_CHANGED_IN_FLIGHT,
 	TRANSCRIPT_SUMMARY_MAX_BYTES,
 	TRANSCRIPT_SUMMARY_RECIPE_VERSION,
-	type TranscriptIndexObservation,
 	type TranscriptLineageSpansResult,
 	type TranscriptReadUnavailable,
 	type TranscriptSourceRef,
@@ -91,23 +89,16 @@ import {
 import type { TranscriptMemoryRevocationRecord, TranscriptMemoryStatus } from "./transcript-memory-status.ts";
 import {
 	enqueueReadmissionJobs,
-	readmissionCandidatesOf,
-	readmissionFailedOf,
 	readmissionSourceWaitOf,
 	readmissionWaitOf,
 	readmissionWriteFailure,
-	readmitSummaryNode,
 	unapprovedWaitOf,
 } from "./transcript-readmission-flow.ts";
 import {
 	applyRetentionPass,
-	dormantRetentionTimeOf,
-	isOutsideRetentionWindow,
 	nextRetentionDeadline,
 	retentionCutoffAt,
 	sessionTimestampOf,
-	spansExpired,
-	spanTimeOf,
 } from "./transcript-retention-policy.ts";
 import {
 	type DeferredStoreWork,
@@ -117,9 +108,6 @@ import {
 } from "./transcript-retry-backoff.ts";
 import { TranscriptRunState } from "./transcript-run-lifecycle.ts";
 import {
-	abortDeniedJobInputs,
-	abortSessionJobs,
-	dropOrphanedRecordsOf,
 	reconcileAllSessions,
 	reconcileHeldSessionsOf,
 	reconcileSessionOf,
@@ -142,7 +130,7 @@ import type {
 	TranscriptSummaryLookupResult,
 	TranscriptSummaryReadOptions,
 } from "./transcript-source-tools.ts";
-import { admissionStatusSnapshot, modelWorkBlockOf, statusSnapshot } from "./transcript-status-snapshot.ts";
+import { modelWorkBlockOf, statusSnapshot } from "./transcript-status-snapshot.ts";
 import {
 	admissionRecordFromResult,
 	needsReadmission,
@@ -154,16 +142,6 @@ import {
 	type TranscriptSummaryAdmissionResult,
 } from "./transcript-summary-admission.ts";
 import { TranscriptBoundedRead } from "./transcript-summary-bounded-read.ts";
-import {
-	buildLeafNode,
-	buildParentNode,
-	failureFor,
-	makeSummaryNode,
-	readmissionRequestFor,
-	readSourceText,
-	readSummaryContext,
-	reusableDormantNode,
-} from "./transcript-summary-build.ts";
 import {
 	coversLiveSpans,
 	forgottenNodeIds,
@@ -189,7 +167,6 @@ import {
 } from "./transcript-summary-scheduler.ts";
 import {
 	afterTerminalOf,
-	forgetDenialOf,
 	readLiveDependencyOf,
 	returnsClaimOf,
 	runSummaryJob,
@@ -245,8 +222,9 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	private readonly inFlight = new Map<number, { jobId: string; controller: AbortController; done: Promise<void> }>();
 
 	private manifestRevision = 0;
+	private readonly forgottenSessions = new Set<string>();
 	/** The accepted-node mirror, its retention anchors and every read-side check on them. */
-	private readonly catalog = new TranscriptSummaryCatalog();
+	private readonly catalog = new TranscriptSummaryCatalog(this.forgottenSessions);
 	/**
 	 * Dormant nodes mirrored from the store: content of nodes revoked because their coverage left the live lineage,
 	 * kept only so the identical identity is republished without paying again. Never in the catalog, never read.
@@ -257,7 +235,6 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	private readonly cursors = new Map<string, TranscriptSummarySessionCursor>();
 	private readonly frontiers = new Map<string, TranscriptFrontierSelection>();
 	private readonly frontierBytes = new Map<string, { bytes: number; gap?: TranscriptFrontierGap }>();
-	private readonly forgottenSessions = new Set<string>();
 	/** The revision of the permanent forget state this mirror reflects (0 before any forget). */
 	private forgetRevision = 0;
 	private readonly forgets = new ForgetProgress();
@@ -284,14 +261,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	 */
 	private manifestReads: TranscriptBoundedRead<{ manifest: ManifestRead; forgotten: ForgetStateRead }> | undefined;
 	private readsStopped: Promise<void> | undefined;
-	private frontierRead:
-		| {
-				fence: TranscriptSummaryReadFence;
-				observation?: TranscriptIndexObservation;
-				context: TranscriptSummaryReadContext;
-				selection: TranscriptFrontierSelection;
-		  }
-		| undefined;
+	private frontierRead: CoordinatorHost["frontierRead"];
 	/** The real cause of the latest failed job save, until a save succeeds. */
 	private saveFailure: string | undefined;
 	/** The bounded backoff of failed job saves, tried again through the one lifecycle timer. */
@@ -313,9 +283,6 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		this.ports = ports;
 		this.batch = new BatchAccount(() => this.ports.now());
 		this.causes = new CauseSlots(() => this.ports.now());
-		// Reads of a forgotten session's text are refused at the catalog's one read gate from the moment it is recorded,
-		// while the nodes stay indexed for the removal that follows.
-		this.catalog.setDenial((node) => this.host.nodeDenied(node));
 		const owner = this;
 		this.host = {
 			batch: this.batch,
@@ -323,86 +290,49 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			run: this.run,
 			sessions: this.sessions,
 			causes: this.causes,
-			abortDeniedInputs: (...args) => abortDeniedJobInputs(this.host, ...args),
-			abortSession: (...args) => abortSessionJobs(this.host, ...args),
-			admissionStatus: (...args) => admissionStatusSnapshot(this.host, ...args),
 			afterRevocation: (...args) => this.afterRevocation(...args),
 			anchorRefs: (...args) => this.anchorRefs(...args),
-			applyRetention: (...args) => applyRetentionPass(this.host, ...args),
 			applyRevocation: (...args) => applyRevocationOf(this.host, ...args),
-			buildLeaf: (...args) => buildLeafNode(this.host, ...args),
-			buildParent: (...args) => buildParentNode(this.host, ...args),
 			catalog: this.catalog,
 			certifyCursor: (...args) => this.certifyCursor(...args),
 			cursors: this.cursors,
 			deferStoreWork: (...args) => this.deferStoreWork(...args),
 			dormant: this.dormant,
-			dormantRetentionTime: (...args) => dormantRetentionTimeOf(this.host, ...args),
-			dropFrontiers: (...args) => dropFrontierSelections(this.host, ...args),
-			dropOrphanedSessionRecords: (...args) => dropOrphanedRecordsOf(this.host, ...args),
 			dropSessionRecords: (...args) => this.dropSessionRecords(...args),
 			egressBlocked: (...args) => this.egressBlocked(...args),
 			enqueue: (...args) => this.enqueue(...args),
-			enumerateLeaves: (...args) => enumerateSummaryLeaves(this.host, ...args),
-			failureFor: (...args) => failureFor(...args),
 			fatal: (...args) => this.fatal(...args),
-			forgetDenial: (...args) => forgetDenialOf(this.host, ...args),
 			get forgetRevision() {
 				return owner.forgetRevision;
 			},
 			forgottenSessions: this.forgottenSessions,
 			frontierBytes: this.frontierBytes,
-			frontierExpired: (...args) => frontierExpiredAt(this.host, ...args),
-			frontierNotAdmitted: (...args) => frontierNotAdmittedAt(this.host, ...args),
 			get frontierRead() {
 				return owner.frontierRead;
 			},
 			frontiers: this.frontiers,
 			inFlight: this.inFlight,
 			invalidateSession: (...args) => this.invalidateSession(...args),
-			isExpired: (...args) => spansExpired(this.host, ...args),
-			isOutsideRetention: (...args) => isOutsideRetentionWindow(this.host, ...args),
 			judge: (...args) => this.judge(...args),
 			get lastRevocation() {
 				return owner.lastRevocation;
 			},
 			lineageMoved: (...args) => lineageMovedDuring(this.host, ...args),
 			live: (...args) => this.live(...args),
-			makeNode: (...args) => makeSummaryNode(this.host, ...args),
 			markJobsDirty: (...args) => this.markJobsDirty(...args),
 			maybeFinishBatch: (...args) => this.maybeFinishBatch(...args),
-			mirrorRevocation: (...args) => mirrorRevocationOf(this.host, ...args),
 			modelWorkBlock: (...args) => modelWorkBlockOf(this.host, ...args),
-			nextRetentionAt: (...args) => nextRetentionDeadline(this.host, ...args),
-			nodeDenied: (...args) => isNodeDenied(this.host, ...args),
 			ports: this.ports,
 			get proofLedger() {
 				return owner.proofLedger;
 			},
 			pump: (...args) => this.pump(...args),
 			queueForgetRefresh: (...args) => this.queueForgetRefresh(...args),
-			readContext: (...args) => readSummaryContext(this.host, ...args),
-			readmissionCandidates: (...args) => readmissionCandidatesOf(this.host, ...args),
-			readmissionFailed: (...args) => readmissionFailedOf(this.host, ...args),
-			readmissionRequest: (...args) => readmissionRequestFor(this.host, ...args),
 			readmissionSourceWait: (...args) => readmissionSourceWaitOf(this.host, ...args),
-			readmissionWait: (...args) => readmissionWaitOf(this.host, ...args),
-			readmitNode: (...args) => readmitSummaryNode(this.host, ...args),
-			readText: (...args) => readSourceText(this.host, ...args),
-			reconcileHeldSessions: (...args) => reconcileHeldSessionsOf(this.host, ...args),
-			reconcileSession: (...args) => reconcileSessionOf(this.host, ...args),
-			reconcileSessionRead: (...args) => reconcileSessionReadOf(this.host, ...args),
 			republishFrontiers: (...args) => this.republishFrontiers(...args),
-			restartDiscovery: (...args) => restartDiscoveryOf(this.host, ...args),
 			resumeDeferredEnumeration: (...args) => this.resumeDeferredEnumeration(...args),
-			retentionCutoff: (...args) => retentionCutoffAt(this.host, ...args),
-			reusableDormant: (...args) => reusableDormantNode(this.host, ...args),
 			revokeDeadCoverage: (...args) => this.revokeDeadCoverage(...args),
-			sessionsOf: (...args) => sessionsOfNodes(this.host, ...args),
-			sessionTimestamp: (...args) => sessionTimestampOf(this.host, ...args),
-			spanTime: (...args) => spanTimeOf(this.host, ...args),
 			summarizeChecked: (...args) => this.summarizeChecked(...args),
-			unapprovedWait: (...args) => unapprovedWaitOf(this.host, ...args),
 		};
 	}
 
@@ -556,9 +486,9 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 					// An invalidated session is revoked by its one read below, never read a second time here.
 					for (const sessionId of event.invalidatedSessionIds) this.sessions.markDue(sessionId);
 					const touched = new Set([...event.sessionIds, ...event.invalidatedSessionIds]);
-					for (const sessionId of touched) await this.host.reconcileSession(sessionId, scheduled);
+					for (const sessionId of touched) await reconcileSessionOf(this.host, sessionId, scheduled);
 					// The index changed: held recovered leaves of sessions it did not name are tried again.
-					await this.host.reconcileHeldSessions(touched, scheduled);
+					await reconcileHeldSessionsOf(this.host, touched, scheduled);
 					this.pump(scheduled);
 				});
 			}),
@@ -635,7 +565,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		// is tried again after the store backoff.
 		if (!(await this.retireLegacyCapture(epoch)) || !this.live(epoch)) return;
 		await this.anchorUndatedNodes(epoch);
-		await this.host.applyRetention(epoch);
+		await applyRetentionPass(this.host, epoch);
 		// Nodes accepted before the admission contract are not approved: frontiers published with them are rebuilt without.
 		await this.republishFrontiers(
 			[...this.frontiers.keys()].filter((name) => this.frontierNotAdmitted(name)),
@@ -706,7 +636,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		const before = new Set(this.catalog.ids());
 		const gone = [...before].filter((id) => !state.nodes.has(id));
 		// Read before the mirror is replaced: the sessions of the nodes that are gone.
-		const goneSessions = this.host.sessionsOf(gone);
+		const goneSessions = sessionsOfNodes(this.host, gone);
 		this.loadMirror(state);
 		this.sessions.clear();
 		const now = this.ports.now();
@@ -748,7 +678,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		}
 		if (!this.live(epoch)) {
 			// Durable already: the mirror takes it with its revision even though this run will not continue (C6).
-			this.host.mirrorRevocation(result, "invalidated", undefined, 0);
+			mirrorRevocationOf(this.host, result, "invalidated", undefined, 0);
 			return false;
 		}
 		await this.host.applyRevocation(result, epoch, { reason: "invalidated" });
@@ -1037,7 +967,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 
 	/** True while a persisted frontier names a summary that has no admission under the current contract. */
 	frontierNotAdmitted(lineageKey: string): boolean {
-		return this.host.frontierNotAdmitted(lineageKey);
+		return frontierNotAdmittedAt(this.host, lineageKey);
 	}
 
 	/** The persisted selection and its accepted nodes for one lineage, for the prompt projection to render. */
@@ -1057,7 +987,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	 * rule decides; approval stays with {@link frontierNotAdmitted}.
 	 */
 	frontierExpired(lineageKey: string): boolean {
-		return this.host.frontierExpired(lineageKey);
+		return frontierExpiredAt(this.host, lineageKey);
 	}
 
 	/**
@@ -1070,7 +1000,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			...this.catalogReadContext(options),
 			...(unavailable ? { unavailable } : {}),
 			unapprovedReason: (node) => {
-				const wait = this.host.unapprovedWait(node) ?? "not_yet_judged";
+				const wait = unapprovedWaitOf(this.host, node) ?? "not_yet_judged";
 				return wait === "not_yet_judged"
 					? (this.host.modelWorkBlock()?.reason ?? READMISSION_WAIT_TEXT.not_yet_judged)
 					: READMISSION_WAIT_TEXT[wait];
@@ -1098,7 +1028,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		return {
 			...options,
 			reader: this.ports.reader,
-			cutoff: () => this.host.retentionCutoff(),
+			cutoff: () => retentionCutoffAt(this.host),
 			priority: "foreground",
 			...(options.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
 			confirm: (context = options) => this.confirmMirror(context),
@@ -1309,7 +1239,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 	): void {
 		this.manifestRevision = revision;
 		const revokedSet = new Set(revoked);
-		endRevokedReadmissionsOf(this.host, this.host.sessionsOf(revoked), revokedSet);
+		endRevokedReadmissionsOf(this.host, sessionsOfNodes(this.host, revoked), revokedSet);
 		for (const id of revoked) {
 			this.catalog.unindex(id);
 		}
@@ -1486,9 +1416,9 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		if (deadLeaves.size === 0) {
 			staleJobsOf(this.host, deadJobs);
 			const runtime = this.sessions.get(sessionId);
-			if (runtime) this.host.restartDiscovery(sessionId, runtime, verified);
+			if (runtime) restartDiscoveryOf(this.host, sessionId, runtime, verified);
 			this.markJobsDirty();
-			const unread = await this.host.reconcileSessionRead(sessionId, epoch);
+			const unread = await reconcileSessionReadOf(this.host, sessionId, epoch);
 			return unread === undefined ? { kind: "changed" } : { kind: "unreadable", cause: unread };
 		}
 		const result = await writer.revokeNodes(
@@ -1502,7 +1432,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		);
 		if (!this.live(epoch)) {
 			// Durable already: the mirror takes it with its revision even though this run will not continue (C6).
-			if (result.status === "published") this.host.mirrorRevocation(result, "invalidated", undefined, 0);
+			if (result.status === "published") mirrorRevocationOf(this.host, result, "invalidated", undefined, 0);
 			return { kind: "changed" };
 		}
 		if (result.status === "unavailable") {
@@ -1525,7 +1455,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		}
 		staleJobsOf(this.host, deadJobs);
 		await this.host.applyRevocation(result, epoch, { reason: "invalidated", rereadSession: { sessionId, verified } });
-		const unread = await this.host.reconcileSessionRead(sessionId, epoch);
+		const unread = await reconcileSessionReadOf(this.host, sessionId, epoch);
 		return unread === undefined ? { kind: "changed" } : { kind: "unreadable", cause: unread };
 	}
 
@@ -1568,7 +1498,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			const handle = formatTranscriptSourceHandle(ref);
 			if (this.catalog.anchorAt(ref) !== undefined || seen.has(handle)) continue;
 			seen.add(handle);
-			const stamp = await this.host.sessionTimestamp(ref.sessionId);
+			const stamp = await sessionTimestampOf(this.host, ref.sessionId);
 			// The listing is unavailable: hold this drain and retry, rather than settle for a weaker basis for good.
 			if (stamp === undefined) return false;
 			requests.push({
@@ -1647,7 +1577,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		if (published.status !== "published")
 			return this.mirrorWriteRefused(published, { frontiers: sessionIds }, epoch, "publishing frontiers");
 		this.manifestRevision = published.revision;
-		this.host.dropFrontiers(removeFrontiers);
+		dropFrontierSelections(this.host, removeFrontiers);
 		for (const [name, selection] of Object.entries(frontiers)) {
 			this.frontiers.set(name, selection);
 			this.ports.onFrontierChanged(name, selection.revision);
@@ -1770,7 +1700,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		const candidates = [
 			this.run.scheduler?.nextWakeAt(),
 			// Deferred retention waits for the store retry, so a due deadline cannot re-arm the timer at once.
-			this.storeRetry.work.retention ? undefined : this.host.nextRetentionAt(),
+			this.storeRetry.work.retention ? undefined : nextRetentionDeadline(this.host),
 			this.saveBackoff.at,
 			this.storeRetry.at,
 			this.receipts.at,
@@ -1794,10 +1724,10 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 					}
 					this.markJobsDirty();
 					try {
-						const due = this.host.nextRetentionAt();
+						const due = nextRetentionDeadline(this.host);
 						if (!this.storeRetry.work.retention && due !== undefined && due <= this.ports.now()) {
 							try {
-								await this.host.applyRetention(epoch);
+								await applyRetentionPass(this.host, epoch);
 							} catch (error) {
 								// Retention that threw stays due: it is retried on the store backoff, not on a timer that is
 								// due again at once.
@@ -1811,7 +1741,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 						// A lifecycle wake also retries held recovered leaves whose sessions could not be read before.
 						if (this.run.phase === "open") {
 							try {
-								await this.host.reconcileHeldSessions(new Set(), epoch);
+								await reconcileHeldSessionsOf(this.host, new Set(), epoch);
 							} catch (error) {
 								// Its cause is recorded and the next wake reads those sessions again; the store retry below still runs,
 								// so a due backoff is never left to re-arm the timer at once.
@@ -2426,7 +2356,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 		}
 		// A result that depends on a source past the retention window is never published, however late it arrives.
 		// The job ends `failed` (not `stale`, which a rediscovery would replace and rebuild in a loop).
-		if (this.catalog.isNodeExpired(node, this.host.retentionCutoff())) {
+		if (this.catalog.isNodeExpired(node, retentionCutoffAt(this.host))) {
 			const reason =
 				"the summary depends on a source past the retention window (retentionDays); it is not published";
 			settleJobFailure(
@@ -2684,7 +2614,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			if (!this.live(epoch)) return;
 			// Through the one wrapper: an enumeration page that does not answer is projected onto the session's
 			// held leaves like any other read.
-			if (this.sessions.has(sessionId)) await this.host.reconcileSession(sessionId, epoch);
+			if (this.sessions.has(sessionId)) await reconcileSessionOf(this.host, sessionId, epoch);
 			this.pump(epoch);
 		});
 	}
@@ -2872,12 +2802,12 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			} else {
 				if (work.anchors && this.sessions.undatedPending) await this.anchorUndatedNodes(epoch);
 				remaining.anchors = false;
-				if (work.retention) await this.host.applyRetention(epoch);
+				if (work.retention) await applyRetentionPass(this.host, epoch);
 				remaining.retention = false;
 			}
 			for (const sessionId of work.sessions) {
 				if (!this.live(epoch)) return;
-				await this.host.reconcileSession(sessionId, epoch);
+				await reconcileSessionOf(this.host, sessionId, epoch);
 				remaining.sessions.delete(sessionId);
 			}
 			if (work.frontiers.size > 0) await this.republishFrontiers([...work.frontiers], epoch);
@@ -3067,7 +2997,8 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			this.holds.setReadmission(
 				node.id,
 				"waiting",
-				this.host.readmissionWait(
+				readmissionWaitOf(
+					this.host,
 					node,
 					"judgment_discarded",
 					`judgment discarded by the policy fence: ${block.reason}`,
@@ -3106,7 +3037,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 				this.holds.setReadmission(
 					node.id,
 					"waiting",
-					this.host.readmissionWait(node, "judgment_discarded", "an accepted re-admission produced no record"),
+					readmissionWaitOf(this.host, node, "judgment_discarded", "an accepted re-admission produced no record"),
 				);
 				return;
 			}
@@ -3180,7 +3111,7 @@ export class TranscriptMemory implements TranscriptNodeExpander, TranscriptSumma
 			if (revoked.status === "published") this.batch.countTerminal("failed", subject, reason, detail);
 			if (!this.live(epoch)) {
 				// Durable already: the mirror takes it with its revision even though this run will not continue (C6).
-				if (revoked.status === "published") this.host.mirrorRevocation(revoked, reason, undefined, 0);
+				if (revoked.status === "published") mirrorRevocationOf(this.host, revoked, reason, undefined, 0);
 				return;
 			}
 			if (revoked.status !== "published") {

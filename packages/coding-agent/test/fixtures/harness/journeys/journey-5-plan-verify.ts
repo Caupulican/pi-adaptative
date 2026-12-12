@@ -320,7 +320,7 @@ export async function runJourney5PlanVerifyAcceptedPhase(world: HarnessWorld): P
 	});
 	await withDeadline(trace, "J5 verify turn", session.prompt(REQUEST));
 	await withDeadline(trace, "J5 verify: the plan started", started.promise);
-	await withDeadline(trace, "J5 verify: the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J5 verify: the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J5 verify: root idle", session.waitForForegroundIdle());
 	const plan = planTitled(session, TITLE);
 	const snapshot = session.backgroundLanes.getTaskRuntimeSnapshot();

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isScriptSource, parseSource } from "./lib/source-parser.mjs";
 import { repoRelative } from "./lib/ratchet-files.mjs";
@@ -18,12 +18,7 @@ function ownedSources() {
 		encoding: "utf8",
 		maxBuffer: 32 * 1024 * 1024,
 	}).split("\0");
-	return paths.filter((file) => {
-		if (!isScriptSource(file)) return false;
-		if (/(?:^|\/)(?:vendor|dist|node_modules)\/|\.(?:generated|min)\./.test(file)) return false;
-		const path = join(root, file);
-		return existsSync(path) && lstatSync(path).isFile();
-	}).sort();
+	return paths.filter((file) => isScriptSource(file) && !/(?:^|\/)(?:vendor|dist|node_modules)\/|\.(?:generated|min)\./.test(file));
 }
 
 function selectedFiles(paths, scopes) {
@@ -31,7 +26,10 @@ function selectedFiles(paths, scopes) {
 	const selected = new Set();
 	for (const scope of scopes) {
 		const relative = repoRelative(root, resolve(root, scope));
-		const matches = paths.filter((file) => !relative || file === relative || file.startsWith(relative + "/"));
+		const matches = paths.filter((file) =>
+			(!relative || file === relative || file.startsWith(relative + "/")) &&
+			(selected.has(file) || lstatSync(join(root, file), { throwIfNoEntry: false })?.isFile()),
+		);
 		if (!matches.length) throw new Error(`No owned JS/TS sources in ${scope}`);
 		for (const file of matches) selected.add(file);
 	}

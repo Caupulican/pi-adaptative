@@ -5,12 +5,6 @@ import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { runJourney3SummaryAdmissionPhase } from "./journey-3-summary-admission.ts";
 import { runJourney3UnprovenCompletionPhase } from "./journey-3-worktree-and-gates.ts";
 
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import {
 	icmContinuousSettings,
 	icmContinuousStore,

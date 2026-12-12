@@ -21,8 +21,9 @@ export function walkTypeScriptFiles(directory) {
 
 /** Lines as an editor shows them: a trailing newline does not start a new line. */
 export function countLines(text) {
-	const parts = text.split(/\r?\n/);
-	return text.endsWith("\n") ? parts.length - 1 : parts.length;
+	let lines = text.endsWith("\n") ? 0 : 1;
+	for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) lines++;
+	return lines;
 }
 
 /** The body of an opening `/** ... *\/` block, before any import or code. */

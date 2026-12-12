@@ -68,11 +68,13 @@ export type WorkerAdmission =
 	  }
 	| { ok: false; skipReason: string };
 
+export type FreshWorkerAdmission = Extract<WorkerAdmission, { ok: true }>;
+
 /** Keep the original route provenance and pin diagnostics across contract/directory re-admission. */
 export function preserveWorkerAdmissionRoute(
-	current: Extract<WorkerAdmission, { ok: true }>,
-	origin: Pick<Extract<WorkerAdmission, { ok: true }>, "modelRouteSource" | "modelPinSource" | "modelPinBypass">,
-): Extract<WorkerAdmission, { ok: true }> {
+	current: FreshWorkerAdmission,
+	origin: Pick<FreshWorkerAdmission, "modelRouteSource" | "modelPinSource" | "modelPinBypass">,
+): FreshWorkerAdmission {
 	return {
 		...current,
 		modelRouteSource: origin.modelRouteSource,
@@ -133,9 +135,10 @@ export class WorkerFitRoute {
 	}
 
 	private enabled(): boolean {
+		const routing = this.port.settings().getModelRouterSettings();
 		return (
-			this.port.settings().getModelRouterSettings().enabled &&
-			this.port.settings().getModelRouterSettings().fitnessGate === true &&
+			routing.enabled &&
+			routing.fitnessGate === true &&
 			this.port.isSystemOneEnabled() &&
 			this.port.routeJudge()?.isRouteJudgmentEnabled?.() !== false
 		);
@@ -143,7 +146,7 @@ export class WorkerFitRoute {
 
 	private fitnessInput(
 		request: WorkerDelegationRequest,
-		admission: Extract<WorkerAdmission, { ok: true }>,
+		admission: FreshWorkerAdmission,
 		fitnessInstructions = request.instructions,
 	): WorkerTaskFitInput {
 		return {
@@ -247,10 +250,7 @@ export class WorkerFitRoute {
 	}
 
 	/** Re-admit the isolated fresh start and preserve its route after checking the accepted task/model inputs. */
-	revalidateFreshStart(
-		request: WorkerDelegationRequest,
-		origin: Extract<WorkerAdmission, { ok: true }>,
-	): WorkerAdmission {
+	revalidateFreshStart(request: WorkerDelegationRequest, origin: FreshWorkerAdmission): WorkerAdmission {
 		const prepared = this.port.admitNewWorker(
 			{ ...request, profileId: origin.executionContract.worker.profile.profileId },
 			origin.executionContract,
@@ -260,36 +260,40 @@ export class WorkerFitRoute {
 		return preserveWorkerAdmissionRoute(prepared, origin);
 	}
 
+	/** Both route selection and fallback must preserve the host grant and use the exact candidate. */
+	admitCandidate(
+		request: WorkerDelegationRequest,
+		origin: FreshWorkerAdmission,
+		binding: OrchestrationModelBinding,
+	): FreshWorkerAdmission | undefined {
+		const result = this.port.resolveAdmission(request, undefined, binding);
+		if (!result.ok || !isDeepStrictEqual(result.shipment.modelBinding, binding)) return undefined;
+		return isDeepStrictEqual(result.executionContract.worker.authority, origin.executionContract.worker.authority)
+			? result
+			: undefined;
+	}
+
 	/**
 	 * The next ranked fallback candidate an unbound route has not been judged on, admitted under the route's own source.
 	 * Undefined when the profile has no ordered fallback left that resolves and is available.
 	 */
 	nextCandidate(
 		request: WorkerDelegationRequest,
-		admission: Extract<WorkerAdmission, { ok: true }>,
+		admission: FreshWorkerAdmission,
 		judgedModelRefs: ReadonlySet<string>,
-	): Extract<WorkerAdmission, { ok: true }> | undefined {
+	): FreshWorkerAdmission | undefined {
 		const policy = admission.executionContract.worker.profile.modelPolicy;
 		if (policy.mode !== "ordered-fallback") return undefined;
 		for (const candidate of policy.candidates) {
 			if (judgedModelRefs.has(formatModelBinding(candidate))) continue;
 			const model = this.port.modelRegistry().find(candidate.provider, candidate.modelId);
 			if (!this.port.isRouteModelAvailable(model)) continue;
-			// Admitted as route selection admits a candidate: under the directory the original start captured, on the
-			// candidate's own binding, and only when the authority is the original's (a candidate never widens the grant).
-			const compiled = this.port.resolveAdmission(
+			const compiled = this.admitCandidate(
 				{ ...request, executionContext: admission.executionContract.worker.executionContext },
-				undefined,
+				admission,
 				candidate,
 			);
-			if (!compiled.ok || !isDeepStrictEqual(compiled.shipment.modelBinding, candidate)) continue;
-			if (
-				!isDeepStrictEqual(
-					compiled.executionContract.worker.authority,
-					admission.executionContract.worker.authority,
-				)
-			)
-				continue;
+			if (!compiled) continue;
 			return { ...compiled, modelRouteSource: admission.modelRouteSource };
 		}
 		return undefined;
@@ -298,7 +302,7 @@ export class WorkerFitRoute {
 	/** The same final task/model check covers explicit, inherited and fallback worker bindings. */
 	async check(
 		request: WorkerDelegationRequest,
-		admission: Extract<WorkerAdmission, { ok: true }>,
+		admission: FreshWorkerAdmission,
 		signal?: AbortSignal,
 		fitnessInstructions = request.instructions,
 	): Promise<WorkerTaskFitnessFailure | undefined> {

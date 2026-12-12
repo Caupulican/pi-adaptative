@@ -161,7 +161,6 @@ export async function runJourney3ActAheadPhase(world: HarnessWorld): Promise<voi
 				const off = manager.onEntriesPersisted(() => queueMicrotask(check));
 				check();
 			}),
-			60_000,
 		);
 	const rootRequests = () => world.provider.requests.filter((request) => request.model.id === "root").length;
 	const lanePathOf = (event: CiAttemptTerminalEvent) => {

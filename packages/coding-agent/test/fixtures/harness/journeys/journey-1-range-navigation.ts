@@ -245,7 +245,7 @@ export async function verifyRangeJourney(
 
 	releaseContinuation.release();
 	await withDeadline(trace, "range worker continuation", workerDone.promise);
-	await withDeadline(trace, "range worker handoff", wake.promise, 60_000);
+	await withDeadline(trace, "range worker handoff", wake.promise);
 	await withDeadline(trace, "range root idle", root.session.waitForForegroundIdle());
 	expect(pageCount).toBeGreaterThan(1);
 	expect(covered).toEqual(Array.from({ length: 12 }, (_, id) => id));

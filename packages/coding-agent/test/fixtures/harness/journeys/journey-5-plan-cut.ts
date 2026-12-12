@@ -221,7 +221,6 @@ async function runPlanToTheCut(
 		trace,
 		`${scenario.name}: the check waits for room behind the listing`,
 		whenPlanState(owner, () => planCutFacts(owner, scenario).statuses[1]?.[0] === "queued"),
-		60_000,
 	);
 	const before = planCutFacts(owner, scenario);
 	expect(
@@ -337,8 +336,8 @@ export async function runPlanCutPhase(world: HarnessWorld, scenario: PlanCutScen
 	// A session opened again takes its work up at the first read of it, with no prompt: this read is the host's, in case
 	// nothing read it while the session was opened.
 	fresh.session.getLaneRecords();
-	await withDeadline(trace, `${name}: the check's result woke the reopened root`, checkRead.promise, 60_000);
-	await withDeadline(trace, `${name}: the plan's result woke the reopened root`, done.promise, 60_000);
+	await withDeadline(trace, `${name}: the check's result woke the reopened root`, checkRead.promise);
+	await withDeadline(trace, `${name}: the plan's result woke the reopened root`, done.promise);
 	await withDeadline(trace, `${name}: root idle`, fresh.session.waitForForegroundIdle());
 	const after = planCutFacts(fresh.session, scenario);
 	const plan = planTitled(fresh.session, scenario.title);

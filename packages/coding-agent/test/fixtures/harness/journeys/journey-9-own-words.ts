@@ -95,7 +95,7 @@ async function runWordsBlockerLeg(world: HarnessWorld): Promise<void> {
 	});
 	const session = created.session;
 	await withDeadline(trace, "J9 leg 2 words turn", session.prompt(WORDS_PROMPT));
-	await withDeadline(trace, "J9 leg 2 words handoff", reported.promise, 120_000);
+	await withDeadline(trace, "J9 leg 2 words handoff", reported.promise);
 	await withDeadline(trace, "J9 leg 2 words root idle", session.waitForForegroundIdle());
 
 	const taskId = taskForInstructions(session, WORDS_TASK);
@@ -192,7 +192,7 @@ async function runUncoveredRequirementLeg(world: HarnessWorld): Promise<void> {
 	});
 	const session = created.session;
 	await withDeadline(trace, "J9 leg 2 uncovered turn", session.prompt(UNCOVERED_PROMPT));
-	await withDeadline(trace, "J9 leg 2 uncovered handoff", reported.promise, 120_000);
+	await withDeadline(trace, "J9 leg 2 uncovered handoff", reported.promise);
 	await withDeadline(trace, "J9 leg 2 uncovered root idle", session.waitForForegroundIdle());
 
 	const taskId = taskForInstructions(session, UNCOVERED_TASK);

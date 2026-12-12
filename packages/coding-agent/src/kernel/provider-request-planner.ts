@@ -718,14 +718,16 @@ async function materializeContextPlan(
 			(materialized.usesTextToolProtocol && materialized.context.messages.length > 0 ? 1 : 0) + headHistoryWireCount,
 		count: requestOnlyWireMessages.length,
 	};
-	const finalScope = scopeFor(materialized.context);
-	const projectionFinal =
+	const finalScope =
 		projected?.stableWire &&
 		materialized.context.messages === llmMessages &&
-		finalScope !== undefined &&
 		!budgeted.outcome &&
 		requestOnlyWireMessages.every(isImmutableHistoryMessage) &&
 		newTransientWireMessages.every(isImmutableHistoryMessage)
+			? scopeFor(materialized.context)
+			: undefined;
+	const projectionFinal =
+		finalScope !== undefined
 			? {
 					messages: llmMessages,
 					compactablePrefix,

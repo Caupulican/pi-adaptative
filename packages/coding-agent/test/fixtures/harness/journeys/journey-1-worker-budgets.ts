@@ -15,12 +15,6 @@ import { getManagedToolBinaryPath } from "../../../../src/utils/tools-manager.ts
 import { calls, createBarrier, fail, type ScriptedRequest } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { runRuntimeGenerationReloadInteraction } from "./journey-1-runtime-generation.ts";
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import {
 	ICM_INTAKE_JUDGMENTS,
 	LIMITS_PATH,
@@ -260,7 +254,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 	});
 	const e8ReachedBefore = world.provider.reached.length;
 	await withDeadline(trace, "E8 start turn", e8Session.prompt("Start the budget reader."));
-	await withDeadline(trace, "E8 handoff woke the root", e8Wake.promise, 90_000);
+	await withDeadline(trace, "E8 handoff woke the root", e8Wake.promise);
 	await withDeadline(trace, "E8 root idle", e8Session.waitForForegroundIdle());
 	expect(
 		world.provider.reached.slice(e8ReachedBefore).filter((name) => name.startsWith("worker-a")),
@@ -369,7 +363,6 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 		trace,
 		"E8 transient ladder alarm armed",
 		world.timers.whenArmed("orchestration"),
-		120_000,
 	);
 	expect(world.timers.armedDelays("orchestration"), "the ladder arms exactly one alarm").toEqual([e8tArmedMs]);
 	expect(e8tArmedMs, "the ladder alarm is armed with a positive delay").toBeGreaterThan(0);
@@ -385,7 +378,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 	expect(world.timers.advance("orchestration", 1), "the ladder retry fires once its delay has elapsed").toBe(1);
 	expect(world.timers.armedDelays("orchestration"), "the fired ladder alarm leaves no alarm armed").toEqual([]);
 	world.faultMatrix.witness("e8t", { control: false });
-	await withDeadline(trace, "E8 transient handoff woke the root", e8tWake.promise, 120_000);
+	await withDeadline(trace, "E8 transient handoff woke the root", e8tWake.promise);
 	await withDeadline(trace, "E8 transient root idle", e8tSession.waitForForegroundIdle());
 	expect(
 		world.provider.reached.filter((name) => name.startsWith("worker-a:e8t-")),
@@ -473,7 +466,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 	});
 	await withDeadline(trace, "E8 one-attempt start turn", e8oSession.prompt("Start the one-attempt reader."));
 	await e8oRetries.advance();
-	await withDeadline(trace, "E8 one-attempt handoff woke the root", e8oWake.promise, 120_000);
+	await withDeadline(trace, "E8 one-attempt handoff woke the root", e8oWake.promise);
 	await withDeadline(trace, "E8 one-attempt root idle", e8oSession.waitForForegroundIdle());
 	expect(
 		world.provider.reached.filter((name) => name.startsWith("worker-a:e8o-")),
@@ -544,7 +537,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 		...e4Judgments,
 	});
 	await withDeadline(trace, "E8 opaque start turn", e8uSession.prompt("Start the opaque reader."));
-	await withDeadline(trace, "E8 opaque handoff woke the root", e8uWake.promise, 120_000);
+	await withDeadline(trace, "E8 opaque handoff woke the root", e8uWake.promise);
 	await withDeadline(trace, "E8 opaque root idle", e8uSession.waitForForegroundIdle());
 	expect(
 		world.provider.reached.filter((name) => name.startsWith("worker-a:e8u-")),
@@ -670,7 +663,7 @@ export async function runJourney1WorkerBudgetsPhase(world: HarnessWorld): Promis
 		...e4Judgments,
 	});
 	await withDeadline(trace, "E8 cost start turn", e8cSession.prompt("Start the cost-capped reader."));
-	await withDeadline(trace, "E8 cost handoff woke the root", e8cWake.promise, 120_000);
+	await withDeadline(trace, "E8 cost handoff woke the root", e8cWake.promise);
 	await withDeadline(trace, "E8 cost root idle", e8cSession.waitForForegroundIdle());
 	expect(
 		world.provider.reached.filter((name) => name.startsWith("worker-a:e8c-")),

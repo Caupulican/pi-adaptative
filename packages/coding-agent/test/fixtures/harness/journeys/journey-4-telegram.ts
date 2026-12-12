@@ -1432,6 +1432,7 @@ export async function runJourney4TelegramQuotaPhase(world: HarnessWorld): Promis
 		const session: AgentSession = created.session;
 		await withDeadline(trace, "the quota leg's first poll", firstPoll);
 		trace.mark("root", "telegram-quota.polling");
+		const sentBefore = world.timers.completedSleeps("channel-send").length;
 
 		// With room, a turn past its dollar bound is not stopped, and it charges the pool nothing.
 		const roomWords = "summarize the open review threads";
@@ -1451,6 +1452,10 @@ export async function runJourney4TelegramQuotaPhase(world: HarnessWorld): Promis
 		});
 		api.deliver(ownerLegUpdate(2, OWNER_ID, "status"));
 		await withDeadline(trace, "the status reply reaches the chat", api.untilSent(2));
+		expect(
+			world.timers.completedSleeps("channel-send").slice(sentBefore),
+			"the second send waits one full second",
+		).toEqual([{ delayMs: 1000, elapsedMs: 1000 }]);
 		expect(api.texts()[1], "status names the pool and the subscription's decision").toBe(
 			[
 				"Foreground owner turns and task commands have spent or reserved $0.00 of $0.10 in 24 hours ($0.05 per turn).",

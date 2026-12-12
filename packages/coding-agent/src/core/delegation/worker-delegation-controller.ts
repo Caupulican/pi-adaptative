@@ -61,6 +61,7 @@ import {
 import { WORKER_MEMORY_BROKER_TOOL_NAME_SET, WORKER_MEMORY_READ_TOOL_NAME } from "../memory/worker-memory-tools.ts";
 import { configuredModelCapabilityProfile, resolveWorkerOutputTokenCeiling } from "../model-capability.ts";
 import { isLocalExecutionModel } from "../models/model-endpoint.ts";
+import { formatModelBinding } from "../models/model-identity.ts";
 import {
 	assertCurrentGoalObjective,
 	ObjectiveExecutionInterruptedError,
@@ -230,6 +231,7 @@ import {
 	raceLostReasonCode,
 } from "./worker-fanout.ts";
 import {
+	type FreshWorkerAdmission,
 	preserveWorkerAdmissionRoute,
 	type WorkerAdmission,
 	WorkerFitRoute,
@@ -350,7 +352,6 @@ interface PreparedWorkerAttempt {
 	attempt?: AttemptRuntimeState;
 }
 
-type FreshWorkerAdmission = Extract<WorkerAdmission, { ok: true }>;
 type WorkerRunSource = { record: LaneRecord; admission?: never } | { record?: never; admission: FreshWorkerAdmission };
 
 interface PreparedWorkerAgent {
@@ -676,9 +677,7 @@ export class WorkerDelegationController {
 			admittedAuthority: (admission) => admission.executionContract.worker.authority,
 			admittedPlacement: (admission) => admittedRerunPlacement(admission, this.deps.getCwd(), this.laneIsolation),
 			sessionCwd: () => this.deps.getCwd(),
-			laneDirectory: (admission) => admission.executionPlan.cwd,
 			parentCeilingHolds: (admission) => admission.executionPlan.parentCeilingHolds,
-			discardLaneDirectory: (cwd) => this.laneIsolation?.discard(cwd),
 			similarLaneIds: (request) =>
 				request.verificationOfTaskId || this.independentParallelIntent(request)
 					? []
@@ -690,7 +689,6 @@ export class WorkerDelegationController {
 			activeAttempt: (laneId) => this.lifecycle.getActiveAttempt(laneId),
 			lastAttempt: (taskId) => latestTaskAttempt(this.lifecycle.getTaskRuntimeSnapshot(), taskId),
 			waitState: (laneId) => this.scheduler.getWaitState(laneId),
-			warn: (message) => this.safeWarn(message),
 		});
 		this.fleet.bindStartPhases(this.startPhases);
 		this.outcomeFollowUp = new WorkerOutcomeFollowUp({
@@ -3200,7 +3198,7 @@ export class WorkerDelegationController {
 				logicalAgentId: agentId,
 				cwd: admission.executionPlan.cwd,
 				orchestrationProfileId: immutableWorker.profile.profileId,
-				modelRef: `${immutableWorker.modelBinding.provider}/${immutableWorker.modelBinding.modelId}`,
+				modelRef: formatModelBinding(immutableWorker.modelBinding),
 				resourceProfileNames: immutableWorker.profile.resourceProfileNames,
 				contextPointers: materialized.pointers,
 				...(birthContextForkReference ? { birthContextForkReference } : {}),
@@ -3283,9 +3281,8 @@ export class WorkerDelegationController {
 	}
 
 	/**
-	 * Release a settled specialist's cancelled allocation and project claim, or say why the release is not this
-	 * caller's: another execution holds the specialist, or a newer attempt owns the claim. A failed allocation settle
-	 * still lets the claim release run, and both failures are thrown together.
+	 * Release a settled specialist's cancelled allocation or registered project claim, unless another
+	 * execution holds the specialist or a newer attempt owns the claim.
 	 */
 	private releaseSettledProjectContextOrThrow(
 		agentId: string,
@@ -3300,20 +3297,14 @@ export class WorkerDelegationController {
 		const latest = agent ? this.lifecycle.getLatestAgentAttempt(agentId) : this.lifecycle.getActiveAttempt(agentId);
 		if (latest && NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(latest.status))
 			return { superseded: `worker ${agentId} attempt ${latest.attemptId} is ${latest.status}` };
-		const failures: unknown[] = [];
 		if (!agent && latest?.status === "cancelled" && !latest.lease) {
 			const selection = this.projectAgents.get(agentId)?.admission;
 			if (selection?.kind === "allocated") {
-				try {
-					const sessionId = this.projectDirectory.settleCancelledAllocation(selection.allocation, (release) =>
-						this.agentControl.releaseQuiescentContext(agentId, release),
-					);
-					if (sessionId) this.projectClaims.delete(sessionId);
-					this.projectAgents.delete(agentId);
-				} catch (error) {
-					if (completedExecution) throw error;
-					failures.push(error);
-				}
+				const sessionId = this.projectDirectory.settleCancelledAllocation(selection.allocation, (release) =>
+					this.agentControl.releaseQuiescentContext(agentId, release),
+				);
+				if (sessionId) this.projectClaims.delete(sessionId);
+				this.projectAgents.delete(agentId);
 			}
 		}
 		const claim =
@@ -3321,29 +3312,21 @@ export class WorkerDelegationController {
 				? this.projectClaims.get(agent.resumeContext.sessionId)
 				: undefined;
 		if (agent && claim) {
-			try {
-				const current =
-					conversation ??
-					this.conversations.open({
-						...agentConversation(this.conversationRoots(), agent),
-						projectClaim: claim,
-					});
-				const released = this.agentControl.releaseQuiescentContext(agentId, () => {
-					this.conversations.releaseProjectContext(current);
-					if (completedExecution && this.projectClaims.get(agent.resumeContext.sessionId) !== claim)
-						throw new Error(`Worker ${agentId} project release lost its exact owned claim.`);
-					this.projectClaims.delete(agent.resumeContext.sessionId);
+			const current =
+				conversation ??
+				this.conversations.open({
+					...agentConversation(this.conversationRoots(), agent),
+					projectClaim: claim,
 				});
-				if (completedExecution && released && this.projectClaims.has(agent.resumeContext.sessionId))
-					throw new Error(`Worker ${agentId} project release retained its completed claim.`);
-			} catch (error) {
-				if (completedExecution) throw error;
-				failures.push(error);
-			}
+			const released = this.agentControl.releaseQuiescentContext(agentId, () => {
+				this.conversations.releaseProjectContext(current);
+				if (completedExecution && this.projectClaims.get(agent.resumeContext.sessionId) !== claim)
+					throw new Error(`Worker ${agentId} project release lost its exact owned claim.`);
+				this.projectClaims.delete(agent.resumeContext.sessionId);
+			});
+			if (completedExecution && released && this.projectClaims.has(agent.resumeContext.sessionId))
+				throw new Error(`Worker ${agentId} project release retained its completed claim.`);
 		}
-		if (failures.length === 1) throw failures[0];
-		if (failures.length > 1)
-			throw new AggregateError(failures, `Worker ${agentId} allocation and project release failed.`);
 		return "released";
 	}
 
@@ -3834,16 +3817,8 @@ export class WorkerDelegationController {
 				const selectedBinding = { provider: binding.provider, modelId: binding.modelId, thinkingLevel };
 				if (profiles.some((profile) => isDeepStrictEqual(profile.admission.shipment.modelBinding, selectedBinding)))
 					continue;
-				const compiled = this.resolveWorkerAdmission(request, undefined, selectedBinding);
-				if (!compiled.ok || !isDeepStrictEqual(compiled.shipment.modelBinding, selectedBinding)) continue;
-				// A route choice is not permission to widen the worker's original host grant.
-				if (
-					!isDeepStrictEqual(
-						compiled.executionContract.worker.authority,
-						admission.executionContract.worker.authority,
-					)
-				)
-					continue;
+				const compiled = this.fitRoute.admitCandidate(request, admission, selectedBinding);
+				if (!compiled) continue;
 				profiles.push({
 					id: `host-profile-${profiles.length}`,
 					admission: compiled,
@@ -3861,7 +3836,7 @@ export class WorkerDelegationController {
 				request: criteria + request.instructions,
 				options: profiles.map(({ id, admission: profile }) => ({
 					id,
-					description: `One session: ${profile.shipment.modelBinding.provider}/${profile.shipment.modelBinding.modelId}; effort=${profile.shipment.modelBinding.thinkingLevel}`,
+					description: `One session: ${formatModelBinding(profile.shipment.modelBinding)}; effort=${profile.shipment.modelBinding.thinkingLevel}`,
 				})),
 				signal: boundedSignal,
 			});
@@ -3954,7 +3929,7 @@ export class WorkerDelegationController {
 		request: WorkerDelegationRequest,
 		shared: FreshWorkerAdmission,
 		signal?: AbortSignal,
-	): Promise<WorkerAdmission> {
+	): Promise<WorkerAdmission & { createdWorktree?: string }> {
 		const requested = request.isolation === "worktree";
 		const isolation = this.laneIsolation;
 		const plan = shared.executionPlan;
@@ -4000,7 +3975,7 @@ export class WorkerDelegationController {
 				failure = "the worker's workspace or granted write roots are outside the lane";
 			} else {
 				Object.assign(request, moved);
-				return preserveWorkerAdmissionRoute(admitted, shared);
+				return { ...preserveWorkerAdmissionRoute(admitted, shared), createdWorktree: lane.worktreePath };
 			}
 		} catch (error) {
 			failure = causeHeadline(error);
@@ -4011,6 +3986,22 @@ export class WorkerDelegationController {
 			);
 		await isolation.discard(lane.worktreePath);
 		return requested ? refused(failure) : shared;
+	}
+
+	/** A queued attempt holds its worktree before bind. A failed setup can still have persisted that attempt. */
+	private async discardUnclaimedWorktree(root: string): Promise<void> {
+		const isolation = this.laneIsolation;
+		if (!isolation) return;
+		try {
+			for (const attempt of Object.values(this.lifecycle.getTaskRuntimeSnapshot().attempts)) {
+				const cwd = attempt.dispatch.executionContract?.worker.authority.cwd;
+				if (cwd && NONTERMINAL_WORKER_ATTEMPT_STATUSES.has(attempt.status) && isolation.isInsideLane(root, cwd))
+					return;
+			}
+			await isolation.discard(root);
+		} catch (error) {
+			this.safeWarn(`An unused worker lane could not be removed: ${causeHeadline(error)}`);
+		}
 	}
 
 	/** One fresh/replay/reuse transition shared by both native public entrances. */
@@ -4047,112 +4038,121 @@ export class WorkerDelegationController {
 		const replay = this.resolveReplayedCommand(request, shared);
 		if (replay.kind === "conflict") return { kind: "refused", skipReason: replay.skipReason };
 		if (replay.kind === "replay") return { kind: "existing", record: replay.record, replayed: true };
-		let reuse = await this.resolveSpecialistReuse(request, shared, signal);
-		const routeJudge = this.deps.getRouteChoiceJudge?.();
-		let routeSelected = false;
-		let selectedModelSnapshot: Model<Api> | undefined;
-		if (reuse.outcome === "fresh" && !request.savedIntent) {
-			let selected: WorkerAdmission;
-			try {
-				selected = await this.selectFreshWorkerRoute(request, shared, signal);
-			} catch (error) {
-				reuse.releaseAllocation?.();
-				throw error;
-			}
-			if (selected !== shared) {
-				routeSelected =
-					selected.ok && !isDeepStrictEqual(selected.shipment.modelBinding, shared.shipment.modelBinding);
-				reuse.releaseAllocation?.();
-				this.projectSelections.delete(request);
-				if (!selected.ok) return { kind: "refused", skipReason: selected.skipReason };
-				shared = selected;
-				selectedModelSnapshot = structuredClone(shared.shipment.model);
-				reuse = await this.resolveSpecialistReuse(request, shared, signal);
-			}
-		}
-		if (reuse.outcome === "unavailable") return { kind: "refused", skipReason: reuse.skipReason };
-		// An unbound route moves to its next ranked candidate on an inadequate or open judgment; a pinned route is judged once
-		// and refused with its own reason. Candidates run out into the blocker the judgments name, never an unconfirmed model.
-		const fitVerdicts: WorkerTaskFitVerdict[] = [];
-		const judgedModelRefs = new Set<string>();
-		let fitnessFailure = await this.fitRoute.check(request, shared, signal);
-		while (fitnessFailure) {
-			if (shared.modelRouteSource !== "inherited" || fitnessFailure.fit === undefined) {
-				if (reuse.outcome === "fresh") reuse.releaseAllocation?.();
-				return { kind: "refused", skipReason: formatWorkerTaskFitnessFailure(fitnessFailure) };
-			}
-			fitVerdicts.push(fitnessFailure.fit);
-			judgedModelRefs.add(`${shared.shipment.modelBinding.provider}/${shared.shipment.modelBinding.modelId}`);
-			const next = this.fitRoute.nextCandidate(request, shared, judgedModelRefs);
-			if (!next) {
-				if (reuse.outcome === "fresh") reuse.releaseAllocation?.();
-				return { kind: "refused", skipReason: exhaustedTaskFitReason(fitVerdicts) };
-			}
-			// The loop moved to a new candidate: its specialist reuse is judged again and the route-selected flags, which
-			// described the previous candidate, no longer apply.
-			if (reuse.outcome === "fresh") reuse.releaseAllocation?.();
+		let reuse: WorkerSpecialistReuseDecision | undefined = await this.resolveSpecialistReuse(request, shared, signal);
+		let createdWorktree: string | undefined;
+		let handedOff = false;
+		// Until a fresh start takes ownership, every refusal, exception and candidate change gives back its selection.
+		const release = (outcome?: WorkerStartMaterialized, mode?: "sync"): Promise<void> | undefined => {
+			const allocation = reuse?.outcome === "fresh" ? reuse.releaseAllocation : undefined;
+			const unused = !outcome?.started || outcome.replayed ? createdWorktree : undefined;
+			reuse = undefined;
+			createdWorktree = undefined;
 			this.projectSelections.delete(request);
-			shared = next;
-			reuse = await this.resolveSpecialistReuse(request, shared, signal);
+			let failure: { error: unknown } | undefined;
+			try {
+				allocation?.();
+			} catch (error) {
+				failure = { error };
+			}
+			// Cancellation may settle a partly persisted attempt. Check for live owners only afterwards.
+			const removal = unused ? this.discardUnclaimedWorktree(unused) : undefined;
+			if (!failure) return removal;
+			const { error } = failure;
+			if (!removal || mode === "sync") throw error;
+			return removal.then(() => {
+				throw error;
+			});
+		};
+		try {
+			const routeJudge = this.deps.getRouteChoiceJudge?.();
+			let routeSelected = false;
+			let selectedModelSnapshot: Model<Api> | undefined;
+			if (reuse.outcome === "fresh" && !request.savedIntent) {
+				const selected = await this.selectFreshWorkerRoute(request, shared, signal);
+				if (selected !== shared) {
+					routeSelected =
+						selected.ok && !isDeepStrictEqual(selected.shipment.modelBinding, shared.shipment.modelBinding);
+					release();
+					if (!selected.ok) return { kind: "refused", skipReason: selected.skipReason };
+					shared = selected;
+					selectedModelSnapshot = structuredClone(shared.shipment.model);
+					reuse = await this.resolveSpecialistReuse(request, shared, signal);
+				}
+			}
 			if (reuse.outcome === "unavailable") return { kind: "refused", skipReason: reuse.skipReason };
-			routeSelected = false;
-			selectedModelSnapshot = undefined;
-			fitnessFailure = await this.fitRoute.check(request, shared, signal);
-		}
-		if (reuse.outcome === "reuse") {
-			const current = this.resolveWorkerAdmission(
-				{ ...request, profileId: shared.executionContract.worker.profile.profileId },
-				shared.executionContract,
-			);
-			if (!current.ok) return { kind: "refused", skipReason: current.skipReason };
-			const accepted = this.startReusedSpecialistTask(
-				reuse.agentId,
-				request,
-				shared.executionContract,
-				shared.knowledgeReferences,
-				shared.knowledgeGrant,
-			);
-			return accepted.started
-				? { kind: "existing", record: accepted.record, replayed: false }
-				: { kind: "refused", skipReason: accepted.skipReason };
-		}
-		if (signal?.aborted || this.workerAbort.signal.aborted) {
-			reuse.releaseAllocation?.();
-			return { kind: "refused", skipReason: "worker_start_aborted" };
-		}
-		if (routeSelected) {
-			const binding = shared.shipment.modelBinding;
-			const current = this.resolveWorkerAdmission(request, undefined, binding);
-			const model = this.deps.getModelRegistry().find(binding.provider, binding.modelId);
-			if (
-				this.deps.getRouteChoiceJudge?.() !== routeJudge ||
-				!this.isWorkerRouteModelAvailable(model) ||
-				!isDeepStrictEqual(model, selectedModelSnapshot) ||
-				!current.ok ||
-				current.shipment.profile.profileId !== shared.shipment.profile.profileId ||
-				!isDeepStrictEqual(current.executionContract.worker.authority, shared.executionContract.worker.authority)
-			) {
-				reuse.releaseAllocation?.();
-				return { kind: "refused", skipReason: "worker_route_selection_stale" };
+			// An unbound route moves to its next ranked candidate on an inadequate or open judgment; a pinned route is judged once
+			// and refused with its own reason. Candidates run out into the blocker the judgments name, never an unconfirmed model.
+			const fitVerdicts: WorkerTaskFitVerdict[] = [];
+			const judgedModelRefs = new Set<string>();
+			let fitnessFailure = await this.fitRoute.check(request, shared, signal);
+			while (fitnessFailure) {
+				if (shared.modelRouteSource !== "inherited" || fitnessFailure.fit === undefined) {
+					return { kind: "refused", skipReason: formatWorkerTaskFitnessFailure(fitnessFailure) };
+				}
+				fitVerdicts.push(fitnessFailure.fit);
+				judgedModelRefs.add(formatModelBinding(shared.shipment.modelBinding));
+				const next = this.fitRoute.nextCandidate(request, shared, judgedModelRefs);
+				if (!next) return { kind: "refused", skipReason: exhaustedTaskFitReason(fitVerdicts) };
+				// The loop moved to a new candidate: its specialist reuse is judged again and the route-selected flags, which
+				// described the previous candidate, no longer apply.
+				release();
+				shared = next;
+				reuse = await this.resolveSpecialistReuse(request, shared, signal);
+				if (reuse.outcome === "unavailable") return { kind: "refused", skipReason: reuse.skipReason };
+				routeSelected = false;
+				selectedModelSnapshot = undefined;
+				fitnessFailure = await this.fitRoute.check(request, shared, signal);
+			}
+			if (reuse.outcome === "reuse") {
+				const current = this.resolveWorkerAdmission(
+					{ ...request, profileId: shared.executionContract.worker.profile.profileId },
+					shared.executionContract,
+				);
+				if (!current.ok) return { kind: "refused", skipReason: current.skipReason };
+				const accepted = this.startReusedSpecialistTask(
+					reuse.agentId,
+					request,
+					shared.executionContract,
+					shared.knowledgeReferences,
+					shared.knowledgeGrant,
+				);
+				return accepted.started
+					? { kind: "existing", record: accepted.record, replayed: false }
+					: { kind: "refused", skipReason: accepted.skipReason };
+			}
+			if (signal?.aborted || this.workerAbort.signal.aborted) {
+				return { kind: "refused", skipReason: "worker_start_aborted" };
+			}
+			if (routeSelected) {
+				const binding = shared.shipment.modelBinding;
+				const current = this.resolveWorkerAdmission(request, undefined, binding);
+				const model = this.deps.getModelRegistry().find(binding.provider, binding.modelId);
+				if (
+					this.deps.getRouteChoiceJudge?.() !== routeJudge ||
+					!this.isWorkerRouteModelAvailable(model) ||
+					!isDeepStrictEqual(model, selectedModelSnapshot) ||
+					!current.ok ||
+					current.shipment.profile.profileId !== shared.shipment.profile.profileId ||
+					!isDeepStrictEqual(current.executionContract.worker.authority, shared.executionContract.worker.authority)
+				) {
+					return { kind: "refused", skipReason: "worker_route_selection_stale" };
+				}
+			}
+			// A fresh writing worker works in its own worktree lane when worktree-sync is enabled and the checkout
+			// allows it, so its repository writes cannot land on the shared checkout's branch or race another worker.
+			const isolated = await this.isolateFreshWriter(request, shared, signal);
+			if (!isolated.ok) return { kind: "refused", skipReason: isolated.skipReason };
+			createdWorktree = isolated.createdWorktree;
+			const prepared = this.fitRoute.revalidateFreshStart(request, isolated);
+			if (!prepared.ok) return { kind: "refused", skipReason: prepared.skipReason };
+			handedOff = true;
+			return { kind: "fresh", admission: prepared, release };
+		} finally {
+			if (!handedOff) {
+				const removal = release();
+				if (removal) await removal;
 			}
 		}
-		// A fresh writing worker works in its own worktree lane when worktree-sync is enabled and the checkout
-		// allows it, so its repository writes cannot land on the shared checkout's branch or race another worker.
-		const isolated = await this.isolateFreshWriter(request, shared, signal);
-		if (!isolated.ok) {
-			reuse.releaseAllocation?.();
-			return { kind: "refused", skipReason: isolated.skipReason };
-		}
-		const prepared = this.fitRoute.revalidateFreshStart(request, isolated);
-		if (!prepared.ok) {
-			reuse.releaseAllocation?.();
-			return { kind: "refused", skipReason: prepared.skipReason };
-		}
-		return {
-			kind: "fresh",
-			admission: prepared,
-			...(reuse.releaseAllocation ? { releaseAllocation: reuse.releaseAllocation } : {}),
-		};
 	}
 
 	/** Fleet identity and queue headroom for the whole fan-out before any member starts. */
@@ -4531,8 +4531,9 @@ export class WorkerDelegationController {
 		existingRecord?: LaneRecord,
 		preflight?: symbol,
 	): Promise<WorkerDelegationRunOutcome> {
-		let source: WorkerRunSource;
-		let releaseAllocation: (() => void) | undefined;
+		let source:
+			| { record: LaneRecord; release?: never }
+			| Extract<WorkerStartAdmission<FreshWorkerAdmission>, { kind: "fresh" }>;
 		if (existingRecord) {
 			source = { record: existingRecord };
 			const startingAttempt = this.lifecycle.getActiveAttempt(existingRecord.laneId);
@@ -4568,18 +4569,16 @@ export class WorkerDelegationController {
 				return selected.replayed
 					? { started: true, record: selected.record }
 					: this.completeReusedSpecialistTask(selected.record, onStarted);
-			releaseAllocation = selected.releaseAllocation;
 			source = selected;
 		}
-		let outcome: PreparedWorkerRun;
+		let outcome: PreparedWorkerRun | undefined;
 		try {
 			outcome = this.runOnceWithAdmission(request, source, onStarted);
 		} finally {
-			releaseAllocation?.();
+			const removal = source.release?.(outcome);
+			if (removal) await removal;
 		}
-		const { completion, replayed, ...settled } = outcome;
-		if ((!settled.started || replayed) && source.admission)
-			await this.laneIsolation?.discard(source.admission.executionPlan.cwd);
+		const { completion, replayed: _replayed, ...settled } = outcome;
 		return completion ?? settled;
 	}
 

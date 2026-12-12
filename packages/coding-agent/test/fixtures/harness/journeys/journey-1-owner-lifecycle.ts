@@ -64,12 +64,6 @@ import {
 import { expireShutdownGrace } from "../shutdown-clock.ts";
 import { VirtualShell } from "../virtual-shell.ts";
 
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import {
 	assertBatchOk,
 	backgroundTaskIdOf,
@@ -227,6 +221,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			).toThrow(TypeError);
 		}
 		expect(() => new sqlite.DatabaseSync(statePath, { timeout: -1 })).toThrow(RangeError);
+		reader.exec("PRAGMA query_only=OFF");
 		const metadataRefusal = probeOn(reader, "PRAGMA user_version = 42");
 		expect(
 			{ statement: "PRAGMA user_version = 42", error: metadataRefusal.error, labels: metadataRefusal.labels },
@@ -270,6 +265,17 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		expect(observed()).toEqual([{ id: 1 }]);
 		writer.exec("ALTER TABLE observed ADD COLUMN value TEXT DEFAULT 'committed'");
 		expect(observed(), "inspection reflects schema changes").toEqual([{ id: 1, value: "committed" }]);
+		expect(
+			reader
+				.prepare("PRAGMA table_info(observed)")
+				.all()
+				.map((column) => column.name),
+			"a read-only handle can inspect a shared schema",
+		).toEqual(["id", "value"]);
+		expect(probeOn(reader, "DELETE FROM observed"), "query_only=OFF cannot lift readOnly").toEqual({
+			error: expect.stringMatching(/not authorized/i),
+			labels: [],
+		});
 		writer.exec("BEGIN; UPDATE observed SET value='pending'");
 		expect(observed(), "inspection hides an open transaction").toBeUndefined();
 		writer.exec("ROLLBACK");
@@ -302,9 +308,25 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			error: expect.stringMatching(/not authorized/i),
 			labels: ["sqlite.connection_pragma_schema"],
 		});
+		// The chat projection opens normally and then limits its own connection to queries.
+		{
+			using projection = new sqlite.DatabaseSync(statePath);
+			projection.exec("PRAGMA query_only=ON");
+			writer.exec("UPDATE observed SET value='writer'");
+			expect(projection.prepare("SELECT value FROM observed").get()).toEqual({ value: "writer" });
+			expect(() => projection.exec("DELETE FROM observed")).toThrow(/readonly database/i);
+		}
+		writer.exec("UPDATE observed SET value='after disposal'");
+		expect(observed()).toEqual([{ id: 1, value: "after disposal" }]);
+		writer.exec("PRAGMA query_only=ON");
 	} finally {
 		reader?.close();
 		writer.close();
+	}
+	{
+		using reopened = new sqlite.DatabaseSync(statePath);
+		expect(reopened.prepare("PRAGMA query_only").get(), "a reopened file starts writable").toEqual({ query_only: 0 });
+		reopened.exec("DELETE FROM observed");
 	}
 	let sessionManager: SessionManager | undefined;
 	const ownerSourceId = (): string => {
@@ -693,8 +715,8 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		const committedId = standing?.id;
 		releaseOlder.release();
 		releaseTabPreference.release();
-		await withDeadline(trace, "physical older evaluation joined", world.systemOne.joinInFlight(), 60_000);
-		await withDeadline(trace, "older owner input settled", olderInput, 60_000);
+		await withDeadline(trace, "physical older evaluation joined", world.systemOne.joinInFlight());
+		await withDeadline(trace, "older owner input settled", olderInput);
 		expect(classifiedEntries().at(-1)?.id, "the late older evaluation does not replace the standing policy").toBe(
 			committedId,
 		);
@@ -2108,10 +2130,10 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 	});
 	await withDeadline(trace, "background start turn", session.prompt("Start the check in the background."));
 	trace.mark("root", "background.started");
-	await withDeadline(trace, "background reflection turn", backgroundReflected.promise, 60_000);
+	await withDeadline(trace, "background reflection turn", backgroundReflected.promise);
 	backgroundGate.release();
-	await withDeadline(trace, "background handoff", backgroundHanded.promise, 60_000);
-	await withDeadline(trace, "background handoff settled", session.waitForForegroundIdle(), 60_000);
+	await withDeadline(trace, "background handoff", backgroundHanded.promise);
+	await withDeadline(trace, "background handoff settled", session.waitForForegroundIdle());
 	stopCollectingEvaluations();
 	expect(
 		world.shell.requests.filter((request) => request.command === "echo background-check"),
@@ -2212,13 +2234,13 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 	await withDeadline(trace, "held start turn", session.prompt("Start the held check in the background."));
 	trace.mark("root", "held.started");
 	const ownerB = session.prompt("Read the limits file once more.");
-	await withDeadline(trace, "owner turn B held at its provider gate", bHeld.promise, 60_000);
+	await withDeadline(trace, "owner turn B held at its provider gate", bHeld.promise);
 	heldCheckGate.release();
-	await withDeadline(trace, "held background command completed", heldCheckDone.promise, 60_000);
+	await withDeadline(trace, "held background command completed", heldCheckDone.promise);
 	releaseB.release();
-	await withDeadline(trace, "owner turn B ended", ownerB, 60_000);
-	await withDeadline(trace, "old handoff delivered on its own turn", heldCheckHanded.promise, 60_000);
-	await withDeadline(trace, "old handoff settled", session.waitForForegroundIdle(), 60_000);
+	await withDeadline(trace, "owner turn B ended", ownerB);
+	await withDeadline(trace, "old handoff delivered on its own turn", heldCheckHanded.promise);
+	await withDeadline(trace, "old handoff settled", session.waitForForegroundIdle());
 	expect(
 		world.shell.requests.filter((request) => request.command === "echo held-check"),
 		"the held background command physically ran once",
@@ -2465,14 +2487,14 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		requestCarriesMarker(request, REFLECTION_CHECKPOINT_MARKER),
 	).length;
 	await withDeadline(trace, "cleanup start turn", cleanupSession.prompt("Start the cleanup check in the background."));
-	await withDeadline(trace, "cleanup foreground settled", cleanupSession.waitForForegroundIdle(), 60_000);
+	await withDeadline(trace, "cleanup foreground settled", cleanupSession.waitForForegroundIdle());
 	expect(
 		world.provider.requests.filter((request) => requestCarriesMarker(request, REFLECTION_CHECKPOINT_MARKER)).length,
 		"a fresh session's start turn makes no reflection due",
 	).toBe(reflectionsBeforeCleanup);
 	cleanupGate.release();
-	await withDeadline(trace, "cleanup handoff", cleanupHanded.promise, 60_000);
-	await withDeadline(trace, "cleanup handoff settled", cleanupSession.waitForForegroundIdle(), 60_000);
+	await withDeadline(trace, "cleanup handoff", cleanupHanded.promise);
+	await withDeadline(trace, "cleanup handoff settled", cleanupSession.waitForForegroundIdle());
 	cleanupSession.agent.beforeToolCall = originalHook;
 	expect(
 		world.shell.requests.filter((request) => request.command === "echo background-cleanup"),
@@ -2951,8 +2973,8 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			},
 		);
 		await withDeadline(trace, `${label} start turn`, graceSession.prompt("Start the check in the background."));
-		await withDeadline(trace, `${label} foreground settled`, graceSession.waitForForegroundIdle(), 60_000);
-		await withDeadline(trace, `${label} command admitted at its gate`, admitted.promise, 60_000);
+		await withDeadline(trace, `${label} foreground settled`, graceSession.waitForForegroundIdle());
+		await withDeadline(trace, `${label} command admitted at its gate`, admitted.promise);
 		expect(
 			graceSession.getResourceSnapshot().backgroundToolTasks.runningTaskIds,
 			`the ${label} command runs in the background at the disposal`,
@@ -2963,13 +2985,13 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		const releaseArmed = world.timers.nextArmed("session-release");
 		const disposal = world.disposeSessionInBody(graceSession);
 		try {
-			const armedDelay = await withDeadline(trace, `${label} shutdown watchdog armed`, watchdogArmed, 60_000);
+			const armedDelay = await withDeadline(trace, `${label} shutdown watchdog armed`, watchdogArmed);
 			const fired = ignoresAbort ? await expireShutdownGrace(world, "background-tool-task", disposal) : 0;
 			if (ignoresAbort) {
 				expect(await withDeadline(trace, `${label} context release bound armed`, releaseArmed)).toBe(5000);
 				await expireShutdownGrace(world, "session-release", disposal);
 			}
-			const outcome = await withDeadline(trace, `${label} shutdown`, disposal, 60_000);
+			const outcome = await withDeadline(trace, `${label} shutdown`, disposal);
 			const snapshot = graceSession.getResourceSnapshot().backgroundToolTasks;
 			expect(world.timers.armedDelays("session-release"), `${label} clears its release timer`).toEqual([]);
 			return {
@@ -2996,7 +3018,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 		},
 		"the background shutdown grace watchdog expires for an execution that ignores its cancellation",
 	).toEqual({ armedDelay: 5000, watchdogFired: true, watchdogFailures: 1, disposed: true, runningTaskIds: [] });
-	await withDeadline(trace, "the held command ran to its end after the shutdown", graceRan.promise, 60_000);
+	await withDeadline(trace, "the held command ran to its end after the shutdown", graceRan.promise);
 	world.faultMatrix.witness("R22", { control: false });
 	expect(
 		await runGraceShutdown("grace-control", false, { release: () => undefined }),
@@ -3056,7 +3078,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			},
 		);
 		await withDeadline(trace, "external wait start turn", waitSession.prompt("Wait until CI writes ci.done."));
-		await withDeadline(trace, "external wait foreground settled", waitSession.waitForForegroundIdle(), 60_000);
+		await withDeadline(trace, "external wait foreground settled", waitSession.waitForForegroundIdle());
 		expect(
 			waitSession.getResourceSnapshot().backgroundToolTasks.runningTaskIds,
 			"the polling loop runs as a background task while the root is idle",
@@ -3126,8 +3148,8 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			command: "gh run watch 4242",
 		});
 		gate.release();
-		await withDeadline(trace, "external wait exit woke the root", handed.promise, 60_000);
-		await withDeadline(trace, "external wait handoff settled", waitSession.waitForForegroundIdle(), 60_000);
+		await withDeadline(trace, "external wait exit woke the root", handed.promise);
+		await withDeadline(trace, "external wait handoff settled", waitSession.waitForForegroundIdle());
 		expect(await world.disposeSessionInBody(waitSession), "the external-wait root disposes cleanly").toBeUndefined();
 	}
 
@@ -3178,7 +3200,7 @@ export async function runJourney1OwnerLifecyclePhase(world: HarnessWorld): Promi
 			"the probe is active and the session can start a task, so the handoff is asked",
 		).toEqual(["tool_task", "held_probe"]);
 		await withDeadline(trace, "refused handoff turn", heldSession.prompt("Probe ci in the background."));
-		await withDeadline(trace, "refused handoff settled", heldSession.waitForForegroundIdle(), 60_000);
+		await withDeadline(trace, "refused handoff settled", heldSession.waitForForegroundIdle());
 		expect(executed, "the declined call's body ran once, in its foreground form").toEqual([{ target: "ci" }]);
 		expect(
 			heldSession.getResourceSnapshot().backgroundToolTasks.runningTaskIds,

@@ -12,12 +12,6 @@ import { KnowledgeStore } from "../../../../src/core/memory/knowledge-store.ts";
 import { calls, createBarrier, fail, type ScriptedRequest, type ScriptStep, text } from "../scripted-provider.ts";
 import { type HarnessWorld, projectPath, withDeadline } from "../session-fixture.ts";
 
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import { verifyRangeJourney } from "./journey-1-range-navigation.ts";
 import {
 	ICM_INTAKE_JUDGMENTS,
@@ -127,7 +121,7 @@ export async function runJourney1ContinuousChatPhase(world: HarnessWorld): Promi
 					row.reason === null
 				);
 			};
-			await withDeadline(trace, `${label} refused node settled`, world.io.waitForMutation(settled), 60_000);
+			await withDeadline(trace, `${label} refused node settled`, world.io.waitForMutation(settled));
 			const records = icmReadContinuousRecords(world, caseStore);
 			expect(
 				records.map((record) => ({ id: record.id, kind: record.kind })),
@@ -1234,7 +1228,6 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 			const queue = icmReadScheduler(world, store);
 			return queue !== undefined && queue.running === 0 && queue.readyLeaves === 0 && queue.blocked === 1;
 		}),
-		60_000,
 	);
 	await failuresDisclosed(1);
 	const assertOrdinaryRetry = (attempts: number): void => {
@@ -1311,7 +1304,6 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 			trace,
 			`R10s ${name} messages logged`,
 			world.io.waitForMutation(() => icmReadScheduler(world, store)?.totalMessages === messages),
-			60_000,
 		);
 	};
 	const retryHeld = createBarrier();
@@ -1346,7 +1338,6 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 				const queue = icmReadScheduler(world, store);
 				return queue !== undefined && queue.totalMessages === messages && queue.running === 1;
 			}),
-			60_000,
 		);
 		// The claim is saved before the request is made: the request held at its gate is waited on by itself.
 		await withDeadline(
@@ -1420,7 +1411,6 @@ async function verifyTurnRetrySpacing(world: HarnessWorld, agentDir: string): Pr
 				const queue = icmReadScheduler(world, store);
 				return queue !== undefined && queue.running === 0 && queue.blocked === 1;
 			}),
-			60_000,
 		);
 		await failuresDisclosed(2);
 		assertOrdinaryRetry(2);

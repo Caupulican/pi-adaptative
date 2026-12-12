@@ -146,7 +146,7 @@ export async function runJourney5PlanOriginPhase(world: HarnessWorld, session: A
 	);
 	releaseTeammateTurn.release();
 	await withDeadline(trace, "J5 origin: the teammate's turn ended", teammateTurn);
-	await withDeadline(trace, "J5 origin: the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J5 origin: the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J5 origin: root idle", session.waitForForegroundIdle());
 	const plan = planTitled(session, TITLE);
 	const record = "title" in plan.record ? plan.record : undefined;
@@ -349,7 +349,7 @@ export async function runJourney5PlanTaintPhase(world: HarnessWorld, session: Ag
 		}),
 	);
 	releaseFirst.release();
-	await withDeadline(trace, "J5 taint: the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J5 taint: the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J5 taint: root idle", session.waitForForegroundIdle());
 	session.revokeEdge("agent.delegate");
 	const plan = planTitled(session, TAINT_TITLE);

@@ -9,7 +9,7 @@ import {
 	WorkerContextForkStoreError,
 } from "./worker-context-fork-store.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
-import type { WorkerAdmission } from "./worker-fit-route.ts";
+import type { FreshWorkerAdmission } from "./worker-fit-route.ts";
 import { DEFAULT_WORKER_FLEET_LIMITS } from "./worker-fleet-limits.ts";
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 
@@ -17,7 +17,7 @@ export function allocateWorkerBirth<T>(
 	lifecycle: WorkerLifecycle,
 	forks: WorkerContextForkStore,
 	request: WorkerDelegationRequest,
-	admission: Extract<WorkerAdmission, { ok: true }>,
+	admission: FreshWorkerAdmission,
 	birth: Omit<CaptureWorkerContextForkRequest, "logicalAgentId">,
 	references: () => WorkerContextForkReference[],
 	prepare: (birth: WorkerContextForkReference, taskId: string) => T,

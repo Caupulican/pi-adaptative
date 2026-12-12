@@ -49,7 +49,11 @@ export const MAX_PREPARED_DISPATCHES = 256;
 export type WorkerStartAdmission<A> =
 	| { kind: "refused"; skipReason: string }
 	| { kind: "existing"; record: LaneRecord; replayed: boolean }
-	| { kind: "fresh"; admission: A; releaseAllocation?: () => void };
+	| {
+			kind: "fresh";
+			admission: A;
+			release(outcome?: WorkerStartMaterialized, mode?: "sync"): Promise<void> | undefined;
+	  };
 
 /** What `materialize` did with a fresh start: persisted it (running or queued), or refused it. */
 export type WorkerStartMaterialized =
@@ -103,11 +107,8 @@ export interface WorkerStartPhasePort<A> {
 		readonly subjectAttemptId: string;
 		readonly reviewedSubjectTasks?: readonly { readonly taskId: string; readonly attemptId: string }[];
 	}): { ok: true; resolved: ResolvedWorkerProfilePreset } | { ok: false; reason: string };
-	/** The fresh lane directory a start that never ran leaves behind, removed by `discardLaneDirectory`. */
-	laneDirectory(admission: A): string;
 	/** What the starting session's ceiling withheld from a fresh admission's request, said to the parent; undefined when nothing. */
 	parentCeilingHolds(admission: A): readonly string[] | undefined;
-	discardLaneDirectory(cwd: string): Promise<void> | undefined;
 	similarLaneIds(request: WorkerDelegationRequest): readonly string[];
 	currentRecord(laneId: string): LaneRecord | undefined;
 	/** The record with this generation's dispatch wait reason attached. */
@@ -116,7 +117,6 @@ export interface WorkerStartPhasePort<A> {
 	/** A task's most recent attempt, whether or not it is still active. */
 	lastAttempt(taskId: string): AttemptRuntimeState | undefined;
 	waitState(laneId: string): WorkerDispatchWaitState | undefined;
-	warn(message: string): void;
 }
 
 interface PreparedDispatch<A> {
@@ -351,7 +351,7 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 						this.prepared.set(key, { request: captured, selected });
 						return { ok: true };
 					} finally {
-						if (!this.prepared.has(key)) this.releaseUnused(selected);
+						if (!this.prepared.has(key) && selected.kind === "fresh") await selected.release();
 					}
 				},
 				() => ({ ok: false, skipReason: this.port.closed.aborted ? "session_disposed" : "worker_start_aborted" }),
@@ -380,19 +380,20 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 		// replacement holds it, the dispatch stays prepared and the refusal says so; a later admit materializes it.
 		const outcome = this.port.admittedNow((): WorkerStartMaterialized => {
 			this.prepared.delete(key);
+			let result: WorkerStartMaterialized | undefined;
 			try {
-				return this.port.materialize(entry.request, selected.admission);
+				result = this.port.materialize(entry.request, selected.admission);
+				return result;
 			} catch (error) {
 				return {
 					started: false,
 					skipReason: `worker_start_error:${error instanceof Error ? error.message : String(error)}`,
 				};
 			} finally {
-				selected.releaseAllocation?.();
+				void selected.release(result, "sync");
 			}
 		});
 		if (!outcome) return { started: false, skipReason: LOCAL_START_RUNTIME_REPLACING };
-		if (!outcome.started || outcome.replayed) this.discard(this.port.laneDirectory(selected.admission));
 		return outcome.started ? this.localStart(outcome.record) : outcome;
 	}
 
@@ -403,14 +404,8 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			const entry = this.prepared.get(key);
 			if (!entry) continue;
 			this.prepared.delete(key);
-			this.releaseUnused(entry.selected);
+			if (entry.selected.kind === "fresh") void entry.selected.release(undefined, "sync");
 		}
-	}
-
-	private releaseUnused(selected: PreparedDispatch<A>["selected"]): void {
-		if (selected.kind !== "fresh") return;
-		selected.releaseAllocation?.();
-		this.discard(this.port.laneDirectory(selected.admission));
 	}
 
 	// ---- internals ----
@@ -423,20 +418,17 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 		if (selected.kind === "refused") return { started: false, skipReason: selected.skipReason };
 		// A reused specialist's turn or a replayed start can be queued too: its record says why, like a fresh lane's.
 		if (selected.kind === "existing") return { started: true, record: this.port.withWaitReason(selected.record) };
-		if (signal?.aborted) {
-			selected.releaseAllocation?.();
-			await this.port.discardLaneDirectory(this.port.laneDirectory(selected.admission));
-			return workerStartAborted;
-		}
-		const similar = this.port.similarLaneIds(request);
-		let outcome: WorkerStartMaterialized;
+		let similar: readonly string[];
+		let outcome: WorkerStartMaterialized | undefined;
 		try {
+			if (signal?.aborted) return workerStartAborted;
+			similar = this.port.similarLaneIds(request);
 			outcome = this.port.materialize(request, selected.admission);
 		} finally {
-			selected.releaseAllocation?.();
+			const removal = selected.release(outcome);
+			if (removal) await removal;
 		}
 		if (!outcome.started || outcome.replayed) {
-			await this.port.discardLaneDirectory(this.port.laneDirectory(selected.admission));
 			return outcome.started ? { started: true, record: this.port.withWaitReason(outcome.record) } : outcome;
 		}
 		const { startSettled, ...started } = outcome;
@@ -470,16 +462,6 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			...(binding ? { modelRef: `${binding.provider}/${binding.modelId}`, provider: binding.provider } : {}),
 			...(wait ? { wait: { reason: wait.reason, ...(wait.detail ? { detail: wait.detail } : {}) } } : {}),
 		};
-	}
-
-	private discard(cwd: string): void {
-		const removal = this.port.discardLaneDirectory(cwd);
-		if (!removal) return;
-		removal.catch((error: unknown) => {
-			this.port.warn(
-				`An unused worker lane could not be removed: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		});
 	}
 }
 

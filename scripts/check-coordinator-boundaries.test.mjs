@@ -7,6 +7,31 @@ import {
 	checkCoordinatorBoundaries,
 	COORDINATOR_MAX_LINES,
 } from "./check-coordinator-boundaries.mjs";
+import { countLines } from "./lib/ratchet-files.mjs";
+
+test("ratchets count CRLF once and ignore only the trailing line break", () => {
+	assert.equal(countLines(""), 1);
+	assert.equal(countLines("\n"), 1);
+	assert.equal(countLines("a\r\n\r\nb\n"), 3);
+	assert.equal(countLines("a\nb\r\nc"), 3);
+	assert.equal(countLines("a\rb"), 1);
+});
+
+test("goal status scanning requires a readable tree and exempts only its own goals directory", (context) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-goal-scan-"));
+	context.after(() => rmSync(root, { recursive: true, force: true }));
+	const scanRoot = join(root, "src");
+	const options = { root, scanRoot, boundaries: [] };
+	assert.throws(() => checkCoordinatorBoundaries(options), { code: "ENOENT" });
+	const goals = join(scanRoot, "core", "goals");
+	mkdirSync(goals, { recursive: true });
+	const source = 'declare const goal: GoalState;\r\nif (goal.status === "active") run();\r\n';
+	writeFileSync(join(goals, "goal-state.ts"), source);
+	writeFileSync(join(scanRoot, "caller.ts"), source);
+	const { failures } = checkCoordinatorBoundaries(options);
+	assert.equal(failures.length, 1);
+	assert.match(failures[0], /caller\.ts:2: inline goal-status/);
+});
 
 test("coordinator ceiling is 8000 and boundary enforcement catches line count & forbidden markers", () => {
 	assert.equal(COORDINATOR_MAX_LINES, 8_000);

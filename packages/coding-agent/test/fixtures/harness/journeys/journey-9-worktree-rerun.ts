@@ -1,14 +1,21 @@
 import "../builtin-install.ts";
+import assert from "node:assert/strict";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { SimpleStreamOptions } from "@caupulican/pi-ai";
 import { expect } from "vitest";
+import type { AgentSession } from "../../../../src/core/agent-session.ts";
 import { WorkerDelegationController } from "../../../../src/core/delegation/worker-delegation-controller.ts";
 import type { WorkerDelegationRequest } from "../../../../src/core/delegation/worker-delegation-request.ts";
+import { WorkerFitRoute } from "../../../../src/core/delegation/worker-fit-route.ts";
+import { OWNER_STOPPED_REASON, WHOLE_FLEET_STOP_SCOPE } from "../../../../src/core/delegation/worker-fleet-stop.ts";
 import { WorkerLaneIsolation } from "../../../../src/core/delegation/worker-lane-isolation.ts";
+import { WorkerLifecycle } from "../../../../src/core/delegation/worker-lifecycle.ts";
 import type { Outcome } from "../../../../src/core/delegation/worker-outcome.ts";
 import { subscribeOutcomes } from "../../../../src/core/delegation/worker-outcome.ts";
+import { WorkerProjectDirectory } from "../../../../src/core/delegation/worker-project-directory.ts";
 import { createGoalState, type GoalState } from "../../../../src/core/goals/goal-state.ts";
 import { appendGoalStateSnapshot } from "../../../../src/core/goals/session-goal-state.ts";
+import { ObjectiveExecutionInterruptedError } from "../../../../src/core/objective-execution/current-objective-execution.ts";
 import { createBarrier, HARNESS_PROVIDER, type ScriptedRequest, type ScriptStep } from "../scripted-provider.ts";
 import { HARNESS_PROJECT_CWD, type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { ORIGINAL_TIMEOUTS, TIMEOUTS_PATH } from "./journey-5-plan-verify-rejected.ts";
@@ -19,6 +26,7 @@ import {
 	J9_ROOT_JUDGMENTS,
 	recordedOutcome,
 	scriptRequirementCheckSpawn,
+	workerReport,
 } from "./journey-9-shared.ts";
 import { FILES_CHANGED_CLAIMS, LIMITS_PATH, latestBatchResults, ORIGINAL_LIMITS } from "./shared.ts";
 
@@ -69,6 +77,161 @@ export async function runJourney9WorktreeRerunPhase(world: HarnessWorld): Promis
 	await runFreshWorktreeLaneSupersedesRerunSubleg(world, false);
 	await runFreshWorktreeLaneSupersedesRerunSubleg(world, true);
 	await runFreshWorktreeLaneSupersedesRerunSubleg(world, true, true);
+	await checkQueuedWorktreeRecovery(world);
+}
+
+function isolatedWriter(instructions: string): WorkerDelegationRequest {
+	return {
+		instructions,
+		objectiveId: null,
+		isolation: "worktree",
+		authority: {
+			model: { provider: HARNESS_PROVIDER, modelId: "worker-a" },
+			thinkingLevel: "off",
+			path: "src",
+			writePaths: ["src/limits.ts"],
+		},
+	};
+}
+
+async function checkQueuedWorktreeRecovery(world: HarnessWorld): Promise<void> {
+	const settings = { worktreeSync: { enabled: true } };
+	const { session, sessionManager } = await world.createRootSession("root", {
+		settings,
+		sessionManager: world.createSessionManager(),
+	});
+	const request = {
+		...isolatedWriter("Update MAX_RETRIES in the queued worktree."),
+		messageReplayKey: "j9-queued-worktree",
+	};
+	const interrupted = new ObjectiveExecutionInterruptedError("session_replaced");
+	const prototype = WorkerLifecycle.prototype;
+	const bind = prototype.bindGrant;
+	const mark = world.provider.requests.length;
+	// A real durable grant and project claim exist, but the attempt has no lease and its worktree is not yet bound.
+	prototype.bindGrant = function (attemptId, grant) {
+		bind.call(this, attemptId, grant);
+		if (this.getTaskRuntimeSnapshot().attempts[attemptId]?.dispatch.instructions === request.instructions)
+			throw interrupted;
+	};
+	try {
+		await assert.rejects(session.runWorkerDelegationOnce(request), (error) => error === interrupted);
+	} finally {
+		prototype.bindGrant = bind;
+	}
+	const [queued] = Object.values(session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {});
+	const cwd = queued?.dispatch.executionContract?.worker.authority.cwd;
+	if (!queued || !cwd) throw new Error("expected the persisted worktree attempt");
+	expect(queued.status).toBe("queued");
+	expect(queued.lease).toBeUndefined();
+	expect(queued.grant).toBeDefined();
+	expect(basename(cwd)).toBe("src");
+	expect(dirname(cwd)).not.toBe(HARNESS_PROJECT_CWD);
+	expect(queued.dispatch.executionContract?.worker.authority.readPaths).toEqual([cwd, dirname(cwd)]);
+	expect(world.io.existsSync(join(cwd, "limits.ts"))).toBe(true);
+	expect(world.provider.requests).toHaveLength(mark);
+	const file = sessionManager.getSessionFile();
+	if (!file) throw new Error("expected a persisted owner for queued worktree recovery");
+	expect(await world.disposeSessionInBody(session, { ordinaryWork: "preserve" })).toBeUndefined();
+
+	const reached = createBarrier();
+	const gate = createBarrier();
+	const stopped = createBarrier();
+	world.provider.enqueue("worker-a", {
+		...workerReport("j9-recovered-worktree", { status: "completed", summary: "Checked the retry limit." }),
+		check: (transport) => {
+			expect(carriesTask(request.instructions)(transport)).toBe(true);
+			reached.release();
+		},
+		gate: gate.promise,
+		onTerminal: stopped.release,
+	});
+	const recovered = await world.createRootSession("root", {
+		settings,
+		sessionManager: world.openSessionManager(file),
+	});
+	try {
+		recovered.session.getLaneRecords();
+		await withDeadline(world.trace, "J9 queued worktree recovery", reached.promise);
+		const replay = await recovered.session.backgroundLanes.startWorkerDelegation(request);
+		expect(replay).toMatchObject({ started: true, record: { laneId: queued.taskId } });
+		const attempts = recovered.session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {};
+		expect(Object.keys(attempts)).toEqual([queued.attemptId]);
+		expect(attempts[queued.attemptId]?.dispatch.executionContract?.worker.authority.cwd).toBe(cwd);
+		expect(attempts[queued.attemptId]?.grant).toEqual(queued.grant);
+		expect(world.io.existsSync(join(cwd, "limits.ts"))).toBe(true);
+		expect(world.provider.requests.slice(mark).filter(carriesTask(request.instructions))).toHaveLength(1);
+		recovered.session.backgroundLanes.cancelOwnFleet({
+			reasonCode: OWNER_STOPPED_REASON,
+			scope: WHOLE_FLEET_STOP_SCOPE,
+		});
+		await withDeadline(world.trace, "J9 recovered worktree stops", stopped.promise);
+	} finally {
+		gate.release();
+		expect(await world.disposeSessionInBody(recovered.session)).toBeUndefined();
+	}
+}
+
+async function checkUnclaimedWorktrees(world: HarnessWorld, session: AgentSession): Promise<void> {
+	const prototype = WorkerFitRoute.prototype;
+	const revalidate = prototype.revalidateFreshStart;
+	const directory = WorkerProjectDirectory.prototype;
+	const cancel = directory.cancelUnboundAllocation;
+	const requestMark = world.provider.requests.length;
+	for (const phase of ["refused", "release", "revalidation", "start", "runOnce"] as const) {
+		const instructions = `Update MAX_RETRIES in the isolated src workspace (${phase}).`;
+		const interrupted = new ObjectiveExecutionInterruptedError("goal_replaced");
+		const releaseError = new Error("allocation cancellation failed after settlement");
+		let lane: string | undefined;
+		prototype.revalidateFreshStart = function (request, origin) {
+			if (request.instructions !== instructions) return revalidate.call(this, request, origin);
+			const cwd = origin.executionPlan.cwd;
+			expect(basename(cwd)).toBe("src");
+			lane = dirname(cwd);
+			expect(lane).not.toBe(HARNESS_PROJECT_CWD);
+			expect(world.io.existsSync(lane)).toBe(true);
+			if (phase === "revalidation") throw interrupted;
+			if (!request.executionContext) throw new Error("expected isolated execution context");
+			return revalidate.call(
+				this,
+				phase === "refused" || phase === "release"
+					? { ...request, executionContext: { ...request.executionContext, sessionId: "stale-session" } }
+					: request,
+				origin,
+			);
+		};
+		try {
+			if (phase === "release") {
+				directory.cancelUnboundAllocation = function (allocation) {
+					cancel.call(this, allocation);
+					if (lane) throw releaseError;
+				};
+			}
+			const request: WorkerDelegationRequest = {
+				...isolatedWriter(instructions),
+				assertReceiptAdmission: () => {
+					if (lane) throw interrupted;
+				},
+			};
+			const result =
+				phase === "runOnce"
+					? session.runWorkerDelegationOnce(request)
+					: session.backgroundLanes.startWorkerDelegation(request);
+			if (phase === "refused") {
+				expect(await result).toEqual({ started: false, skipReason: "worker_execution_context_invalid" });
+			} else {
+				const expected = phase === "release" ? releaseError : interrupted;
+				await assert.rejects(result, (error) => error === expected);
+			}
+			if (!lane) throw new Error(`missing isolated worktree during ${phase}`);
+			expect(world.io.existsSync(lane), `unused worktree during ${phase}`).toBe(false);
+			expect(Object.keys(session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {})).toHaveLength(0);
+			expect(world.provider.requests).toHaveLength(requestMark);
+		} finally {
+			prototype.revalidateFreshStart = revalidate;
+			directory.cancelUnboundAllocation = cancel;
+		}
+	}
 }
 
 async function runSameWorktreeLaneAttemptRerunSubleg(world: HarnessWorld): Promise<void> {
@@ -265,6 +428,7 @@ async function runSameWorktreeLaneAttemptRerunSubleg(world: HarnessWorld): Promi
 				},
 			},
 		});
+		await withDeadline(trace, "J9 unclaimed worktrees", checkUnclaimedWorktrees(world, session));
 		await withDeadline(trace, "J9 leg 6 X2 turn", session.prompt(X2_PROMPT));
 		await withDeadline(trace, "J9 leg 6 X2 settled", settled.promise);
 		expect(recorded[0]?.ladder.exit, `X2 first outcome ${JSON.stringify(recorded).slice(0, 18000)}`).toBe("E14");

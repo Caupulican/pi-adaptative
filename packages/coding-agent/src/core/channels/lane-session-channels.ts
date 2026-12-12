@@ -56,6 +56,7 @@ export function createLaneSessionChannels(
 		servesChannels: () => deps.standing.ownsHostDuties,
 		refreshTools: () => deps.refreshToolRegistry(),
 		timers: deps.getTimers().port("channel-poll"),
+		sendTimers: deps.getTimers().port("channel-send"),
 		wakeTimers: deps.getTimers().port("channel-expiry"),
 		// The channel's dollar bounds count metered (API) spend only (`readBatchOutcome`).
 		getModelRegistry: () => deps.getModelRegistry(),

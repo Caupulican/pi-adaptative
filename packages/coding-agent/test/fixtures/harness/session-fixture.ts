@@ -245,7 +245,7 @@ export class HarnessTrace {
 }
 
 /** Bounded wait for a completion the scenario expects. A stall names the trace position, not a sleep. */
-export async function withDeadline<T>(trace: HarnessTrace, label: string, work: Promise<T>, ms = 20_000): Promise<T> {
+export async function withDeadline<T>(trace: HarnessTrace, label: string, work: Promise<T>, ms = 15_000): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<never>((_resolve, reject) => {
 		timer = setTimeout(
@@ -1522,6 +1522,9 @@ export class VirtualGit {
 				rebase: undefined,
 			};
 			this.io.mkdirSync(absolute, { recursive: true });
+			// A reopened owner discovers a linked checkout's repository from disk, before any Git command.
+			this.io.writeFileSync(join(gitDir, "commondir"), "../..\n");
+			this.io.writeFileSync(join(absolute, ".git"), `gitdir: ${gitDir}\n`);
 			for (const [relative, content] of tree) this.writeWorking(worktree, relative, content);
 			this.worktrees.set(absolute, worktree);
 			return { code: 0, stdout: "", stderr: `Preparing worktree (new branch '${branch}')\n` };
@@ -1773,6 +1776,7 @@ export class VirtualGit {
 		if (args[0] === "-A") return this.addAllCommand(args.slice(1), cwd, worktree);
 		for (const path of args.filter((arg) => arg !== "--")) {
 			const rel = gitRelative(worktree.path, resolve(cwd, path));
+			if (rel.split("/").includes(".git")) continue;
 			const working = this.readWorking(worktree, rel);
 			if (working === undefined) worktree.index.delete(rel);
 			else worktree.index.set(rel, working);
@@ -3260,10 +3264,10 @@ export async function runHarnessWorld(
 	const hostIdentity = HOST_IDENTITY_ENV.map((name) => [name, process.env[name]] as const);
 	for (const name of HOST_IDENTITY_ENV) delete process.env[name];
 	resetRepoIdentityCache();
-	// What a session draws (the operator bar's styled segments) reads the theme the interactive mode loads before it draws:
-	// every world loads the same one first, so no leg depends on whether an earlier one loaded it.
-	initTheme("dark");
 	try {
+		// What a session draws (the operator bar's styled segments) reads the theme the interactive mode loads before it draws:
+		// every world loads the same one first, so no leg depends on whether an earlier one loaded it.
+		initTheme("dark");
 		const world = new HarnessWorld(options);
 		let bodyFailure: { readonly error: unknown } | undefined;
 		try {
@@ -3314,6 +3318,7 @@ const PINNED_CLOCK_OWNERS: ReadonlyMap<TimerOwner, number> = new Map<TimerOwner,
 // Start these clocks at creation and move them only when advanced, so wall ticks cannot distort the exact
 // deadlines and admission intervals the scenarios check.
 const START_CLOCK_OWNERS: ReadonlySet<TimerOwner> = new Set<TimerOwner>([
+	"channel-send",
 	"continuous-chat",
 	"session-closing",
 	"session-release",
@@ -3327,7 +3332,7 @@ const START_CLOCK_OWNERS: ReadonlySet<TimerOwner> = new Set<TimerOwner>([
  * One owner's timers in a journey. `now()` is the wall clock (or the owner's pinned instant, `PINNED_CLOCK_OWNERS`) plus
  * the time the scenario advanced this owner, so the timestamps the owner persists keep moving forward; an alarm is due on
  * the advanced time, so advancing this owner fires it and its exact delay is observable. A purely virtual owner has no real timer behind it: its alarms fire only when the
- * scenario advances it (System One retries and held worker prefix waits advance automatically on a later turn). A wall owner (`WALL_CLOCK_OWNERS`) also fires each alarm on a real, unreferenced timer at its
+ * scenario advances it (System One retries, channel spacing and held worker prefix waits advance automatically on a later turn). A wall owner (`WALL_CLOCK_OWNERS`) also fires each alarm on a real, unreferenced timer at its
  * delay, whichever comes first.
  */
 export class HarnessOwnerTimers implements TimerPort {
@@ -3566,7 +3571,7 @@ export class HarnessTimers implements TimerSource {
 			timers = new HarnessOwnerTimers(
 				WALL_CLOCK_OWNERS.has(owner),
 				pinnedAt,
-				owner === "system-one-retry" || owner === "worker-prefix",
+				owner === "system-one-retry" || owner === "worker-prefix" || owner === "channel-send",
 			);
 			this.owners.set(owner, timers);
 		}
@@ -3678,14 +3683,12 @@ export class HarnessWorld {
 			webSocket: (url, protocols) => this.webSocketResponder?.(url, protocols),
 		});
 		this.guard.install();
-		// The installed managed uv and interpreter are provisioned once per world, after the guard, at their actual canonical paths.
-		this.windowsShell.provisionInstalledRuntime(HARNESS_PROJECT_CWD);
-		// The running runtime exists where it runs: a Windows launch of pi's own command resolves it as an executable, not
-		// through a command shell, as on a real host.
-		if (process.platform === "win32") this.io.seed(process.execPath, "virtual pi runtime\n");
 		let provider: ScriptedProvider | undefined;
 		// A failure while building the world must not leave the process-wide guard or the provider registration installed.
 		try {
+			// Provisioning uses the process-wide guard and must unwind it if any seed fails.
+			this.windowsShell.provisionInstalledRuntime(HARNESS_PROJECT_CWD);
+			if (process.platform === "win32") this.io.seed(process.execPath, "virtual pi runtime\n");
 			this.git.provisionInstalledExecutable();
 			// Process table of the fixture: an explicit empty /proc. Worker run environments list it to reap marked
 			// processes during disposal; the fixture starts no processes, so the listing is genuinely empty.
@@ -4574,7 +4577,6 @@ export async function runCompactionBehindHeldRun(world: HarnessWorld): Promise<C
 			trace,
 			"pre-start: the owner disposes while the reply is held",
 			disposeThroughClosingGrace(world, heldSession),
-			60_000,
 		);
 		fileAtQuit = world.io.peekFile(heldFile) ?? "";
 		quitSettled = true;
@@ -4583,8 +4585,8 @@ export async function runCompactionBehindHeldRun(world: HarnessWorld): Promise<C
 		quitWarnings = world.warnings.slice(mark).filter((message) => message !== CLOSING_VERIFICATION_NOTICE);
 	} finally {
 		hold.release();
-		heldOutcome = await withDeadline(trace, "pre-start: the held compaction resumes", compaction, 60_000);
-		heldRunOutcome = await withDeadline(trace, "pre-start: the held run ends", heldRun, 60_000);
+		heldOutcome = await withDeadline(trace, "pre-start: the held compaction resumes", compaction);
+		heldRunOutcome = await withDeadline(trace, "pre-start: the held run ends", heldRun);
 	}
 	const fileAfterRelease = world.io.peekFile(heldFile) ?? "";
 	const requestsAfterRelease = world.provider.requests.length;
@@ -4784,14 +4786,13 @@ export async function runCompactionCloseAppendRefused(world: HarnessWorld): Prom
 			trace,
 			"compaction refusal: the owner disposes while the summary is held",
 			disposeThroughClosingGrace(world, session),
-			60_000,
 		);
 		fileAtQuit = world.io.peekFile(sessionFile) ?? "";
 		requestsAtQuit = world.provider.requests.length;
 		quitWarnings = warningsSince(world, mark);
 	} finally {
 		hold.release();
-		outcome = await withDeadline(trace, "compaction refusal: the held summary resumes", compaction, 60_000);
+		outcome = await withDeadline(trace, "compaction refusal: the held summary resumes", compaction);
 	}
 	const fileAfterRelease = world.io.peekFile(sessionFile) ?? "";
 	const witness = {
@@ -4999,7 +5000,6 @@ export async function runDiscardThroughRuntime(world: HarnessWorld): Promise<Dis
 		trace,
 		"runtime discard: the fork is rejected",
 		runtime.fork(forkAt, { position: "at" }),
-		60_000,
 	).then(
 		() => "resolved",
 		(error: unknown) => error,
@@ -7625,19 +7625,13 @@ export async function runClosingReflectionTimeout(
 			trace,
 			"closing held: the owner quits while the reflection is held",
 			disposeThroughClosingGrace(world, heldSession),
-			60_000,
 		);
 		fileAtQuit = world.io.peekFile(heldFile) ?? "";
 		requestsAtQuit = world.provider.requests.length;
 		quitWarnings = warningsSince(world, mark);
 	} finally {
 		hold.release();
-		await withDeadline(
-			trace,
-			"closing held: the released reflection settles",
-			heldSession.settleReflectionTurn(),
-			60_000,
-		);
+		await withDeadline(trace, "closing held: the released reflection settles", heldSession.settleReflectionTurn());
 	}
 	const fileAfterRelease = world.io.peekFile(heldFile) ?? "";
 	const providerRequestsAfterQuit = world.provider.requests.length - requestsAtQuit;
@@ -7674,12 +7668,7 @@ export async function runClosingReflectionTimeout(
 		"closing control: the acknowledgement completes",
 		controlSession.prompt("Acknowledge the closing check."),
 	);
-	await withDeadline(
-		trace,
-		"closing control: the reflection completes",
-		controlSession.settleReflectionTurn(),
-		60_000,
-	);
+	await withDeadline(trace, "closing control: the reflection completes", controlSession.settleReflectionTurn());
 	const controlReflectionReached = world.provider.reached.includes("root:closing-control-reflection");
 	const controlMark = world.warnings.length;
 	const controlDisposal = await world.disposeSessionInBody(controlSession);

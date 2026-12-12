@@ -20,6 +20,30 @@ it("returns the selected registry result intact and propagates a later refusal",
 	expect(getApiKeyAndHeaders.mock.calls).toEqual([[model], [model]]);
 });
 
+it.each(["find", "getAll"] as const)("isolates %s model edits from catalog recomputation", (exposure) => {
+	const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+	const model =
+		exposure === "find"
+			? registry.find("openai", "gpt-4o")
+			: registry.getAll().find((candidate) => candidate.provider === "openai" && candidate.id === "gpt-4o");
+	if (!model) throw new Error("Expected the bundled model fixture");
+	const baseline = structuredClone(model);
+	model.name = "Caller edit";
+	model.cost.input = -1;
+	model.input.length = 0;
+
+	registry.registerProvider("catalog-isolation-fixture", {});
+	expect(registry.find("openai", "gpt-4o")).toEqual(baseline);
+	registry.registerProvider("openai", { baseUrl: "https://catalog-isolation.invalid" });
+	expect(registry.find("openai", "gpt-4o")).toEqual({
+		...baseline,
+		baseUrl: "https://catalog-isolation.invalid",
+	});
+	expect(model.name).toBe("Caller edit");
+	expect(model.cost.input).toBe(-1);
+	expect(model.input).toEqual([]);
+});
+
 it("refreshes stale catalog metadata on explicit auth check even while the token is valid", async () => {
 	const id = "google-antigravity";
 	const credential = {

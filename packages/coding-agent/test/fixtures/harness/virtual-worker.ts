@@ -629,6 +629,7 @@ export class VirtualWorkerThreads {
 
 	exited(worker: VirtualHostedWorker): void {
 		this.live.delete(worker);
+		this.openRequests.delete(worker);
 		this.exitedWorkerIds.push(worker.id);
 	}
 
@@ -647,5 +648,6 @@ export class VirtualWorkerThreads {
 	cutoff(): void {
 		for (const worker of this.live) worker.cutoff();
 		this.live.clear();
+		this.openRequests.clear();
 	}
 }

@@ -62,7 +62,7 @@ function held(world: HarnessWorld, agentDir: string) {
 	);
 }
 async function until(world: HarnessWorld, label: string, predicate: () => boolean) {
-	await withDeadline(world.trace, label, world.io.waitForMutation(predicate), 60_000);
+	await withDeadline(world.trace, label, world.io.waitForMutation(predicate));
 }
 function quiet(world: HarnessWorld) {
 	world.timers.advance("continuous-chat", CONTINUOUS_CHAT_FOREGROUND_QUIET_MS);

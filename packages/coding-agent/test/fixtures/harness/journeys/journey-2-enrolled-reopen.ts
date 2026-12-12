@@ -535,7 +535,6 @@ export async function verifyEnrolledWorkerCleanReopen(world: HarnessWorld, pendi
 				freshReached.promise.then(() => "provider" as const),
 				resumeRefused.promise.then(() => "refused" as const),
 			]),
-			60_000,
 		);
 		observations.disposition = disposition;
 		observations.freshBoundary = {

@@ -51,7 +51,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-    timeout-minutes: ${{ inputs.release_verification == true && 25 || 15 }}
+    timeout-minutes: ${{ inputs.release_verification == true && 25 || 12 }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -72,13 +72,13 @@ jobs:
         # npm runs without lifecycle scripts. Neither installation consumes the other's output.
         run: |
           if [[ "$RUNNER_OS" != Linux ]]; then
-            npm ci --ignore-scripts
+            npm ci --ignore-scripts --prefer-offline
             exit
           fi
           ./scripts/install-linux-ci-deps.sh &
           packages=$!
           status=0
-          npm ci --ignore-scripts || status=$?
+          npm ci --ignore-scripts --prefer-offline || status=$?
           wait "$packages" || status=$?
           exit "$status"
 

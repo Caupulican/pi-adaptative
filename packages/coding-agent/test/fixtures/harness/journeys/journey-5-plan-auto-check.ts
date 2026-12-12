@@ -144,7 +144,7 @@ export async function runJourney5PlanAutoCheckPhase(world: HarnessWorld, session
 		session.prompt("Count the uses of the retry limit and state the count."),
 	);
 	await withDeadline(trace, "J5 auto check: the plan started", started.promise);
-	await withDeadline(trace, "J5 auto check: the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J5 auto check: the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J5 auto check: root idle", session.waitForForegroundIdle());
 	const plan = planTitled(session, TITLE);
 	const record = "title" in plan.record ? plan.record : undefined;

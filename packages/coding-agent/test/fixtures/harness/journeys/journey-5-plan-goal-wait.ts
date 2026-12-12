@@ -163,8 +163,8 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 		},
 		planResult,
 	);
-	await withDeadline(trace, `${LABEL} turn`, session.prompt(GOAL), 90_000);
-	await withDeadline(trace, `${LABEL}: the plan started`, started.promise, 90_000);
+	await withDeadline(trace, `${LABEL} turn`, session.prompt(GOAL));
+	await withDeadline(trace, `${LABEL}: the plan started`, started.promise);
 	await withDeadline(
 		trace,
 		`${LABEL}: both steps are in flight`,
@@ -172,7 +172,6 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 			world.provider.whenReached(stepReached(FIRST, `${LABEL}-${FIRST}-report`), mark),
 			world.provider.whenReached(stepReached(SECOND, `${LABEL}-${SECOND}-report`), mark),
 		]),
-		90_000,
 	);
 	expect(
 		{
@@ -184,7 +183,7 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 
 	// 3. The wake is armed for what is left of the plan's wait, the decision waits on the plan, and the wait makes no root
 	// request of its own.
-	await withDeadline(trace, `${LABEL}: the goal's wake is armed`, world.timers.whenArmed(WAKE_OWNER), 90_000);
+	await withDeadline(trace, `${LABEL}: the goal's wake is armed`, world.timers.whenArmed(WAKE_OWNER));
 	const waiting = decision();
 	const armedForWait = world.timers.armedDelays(WAKE_OWNER);
 	const rootsAtRest = rootRequests();
@@ -217,7 +216,7 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 	// waited on and still no request is made.
 	const armedDelay = armedForWait[0]!;
 	expect(world.timers.advance(WAKE_OWNER, armedDelay), `${LABEL}: the wake fires at its delay`).toBe(1);
-	await withDeadline(trace, `${LABEL}: the wake is armed again`, world.timers.whenArmed(WAKE_OWNER), 90_000);
+	await withDeadline(trace, `${LABEL}: the wake is armed again`, world.timers.whenArmed(WAKE_OWNER));
 	const afterEarlyWake = decision();
 	expect(
 		{
@@ -247,7 +246,6 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 		trace,
 		`${LABEL}: the first step settles`,
 		whenPlanState(session, () => settled(FIRST)),
-		90_000,
 	);
 	const afterStep = decision();
 	const armedAfterStep = world.timers.armedDelays(WAKE_OWNER);
@@ -326,8 +324,8 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 		world.timers.advance(WAKE_OWNER, deadlineDelay),
 		`${LABEL}: the plan's wake fires at the deadline the orchestration clock set`,
 	).toBe(1);
-	await withDeadline(trace, `${LABEL}: the timeout pass reaches the root`, passReached.promise, 90_000);
-	await withDeadline(trace, `${LABEL}: the timeout pass settles`, session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, `${LABEL}: the timeout pass reaches the root`, passReached.promise);
+	await withDeadline(trace, `${LABEL}: the timeout pass settles`, session.waitForForegroundIdle());
 	expect(
 		passSeen,
 		`${LABEL}: the woken pass runs on the plan's wait timeout and submits one continuation turn`,
@@ -359,8 +357,8 @@ export async function runJourney5PlanGoalWaitPhase(world: HarnessWorld): Promise
 		planUpdateStep(`${LABEL}-plan-done`, "PLAN_DONE", () => done.release()),
 	);
 	secondMayReport.release();
-	await withDeadline(trace, `${LABEL}: the plan's result reaches the root`, done.promise, 90_000);
-	await withDeadline(trace, `${LABEL}: the root is idle again`, session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, `${LABEL}: the plan's result reaches the root`, done.promise);
+	await withDeadline(trace, `${LABEL}: the root is idle again`, session.waitForForegroundIdle());
 	expect(
 		{ closed: plan().closed?.status, root: rootRequests().slice(rootsAfterStop) },
 		`${LABEL}: the settled plan closes and the root is told its result in one request`,

@@ -9,6 +9,7 @@
 		"packages/ai/test/prompt-cache-reservation.test.ts",
 		"packages/coding-agent/test/agent-loop-abort-listener.test.ts",
 		"packages/coding-agent/test/agent-session-runtime.test.ts",
+		"packages/coding-agent/test/auth-check-catalog.test.ts",
 		"packages/coding-agent/test/chat-draft-preservation.test.ts",
 		"packages/coding-agent/test/clipboard-paste-lifetime.test.ts",
 		"packages/coding-agent/test/completion-account-composition.test.ts",

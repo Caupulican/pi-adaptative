@@ -1376,7 +1376,8 @@ AGENTS-family edit takes effect even when its byte count does not change.
 Enforced by: prose only
 
 **Maintenance commands use the same contracts as startup.** Moving a legacy transcript requires
-a valid session header and a vacant destination. A dry run leaves the filesystem unchanged.
+a complete UTF-8 header within the byte limit and a vacant destination. A short read can split a
+header and must not end it. A dry run leaves the filesystem unchanged.
 Provider setup commands must load before inspecting an installation. A catalog refresh keeps
 provider order, tool support and pricing when several providers share the same feed.
 Enforced by: packages/coding-agent/test/migration-layout.test.ts; packages/ai/test/client-identity-sync.test.ts; packages/ai/test/model-catalog-generation.test.ts
@@ -1481,6 +1482,29 @@ Enforced by: packages/coding-agent/src/kernel/reliability/empty-turn-guard.ts; p
 **A bot follows its host's capacity and System One settings.** When the answering root changes,
 the next capacity check reads that root. Without an injected reading the fleet uses the host machine.
 Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-7-bot-delegate.ts
+
+**Cancelling a search releases the caller.** The search still owns the physical read until the worker acknowledges it.
+Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-1-proactivity-memory.ts
+
+**A queued worker owns its worktree before it starts.** Refusing a fresh request removes its unused worktree.
+Recovery keeps a persisted attempt on its original worktree.
+Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-9-worktree-rerun.ts
+
+**Read-only SQLite handles stay read-only.** Changing `query_only` affects only that connection and cannot grant write access to a handle opened read-only.
+Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-1-owner-lifecycle.ts
+
+**Deliveries to the same destination share one clock.** Polling and request timeouts cannot advance the send interval.
+Enforced by: packages/coding-agent/test/fixtures/harness/journeys/journey-4-telegram.ts
+
+**Tool guidance uses a required field to distinguish alternatives.** A branch can narrow the declared choices. It cannot expand them.
+Enforced by: packages/coding-agent/test/request-only-context.test.ts
+
+**Only the current theme subscriber can detach itself.** Closing an older terminal leaves the current subscription intact.
+Enforced by: packages/coding-agent/test/theme-lifecycle.test.ts
+
+**Callers own the models they receive.** Edits to a model returned by `find` or `getAll` cannot
+change the catalog used to build another provider configuration.
+Enforced by: packages/coding-agent/test/auth-check-catalog.test.ts
 
 **A prefix has one writer.** A failed writer hands the reservation to a live waiter. Cancelling a
 wait leaves the other callers in line.

@@ -27,7 +27,7 @@ it("keeps the bundled theme's declared and required colors aligned with the runt
 	expect(new Set(published.required)).toEqual(new Set(runtime.required));
 });
 
-it("keeps initialization silent and rejects stale reloads and errors across same-name theme changes", () => {
+it("keeps initialization silent and rejects stale theme reloads, errors and unsubscriptions", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-theme-"));
 	const changed = vi.fn();
 	const watchers: FSWatcher[] = [];
@@ -39,7 +39,10 @@ it("keeps initialization silent and rejects stale reloads and errors across same
 		watchers.push(watcher);
 		return watcher;
 	});
+	const previous = onThemeChange(changed);
+	const unsubscribe = onThemeChange(changed);
 	try {
+		previous();
 		mkdirSync(getCustomThemesDir(), { recursive: true });
 		const file = join(getCustomThemesDir(), "local.json");
 		const data = JSON.parse(readFileSync(join(getThemesDir(), "dark.json"), "utf8"));
@@ -48,7 +51,6 @@ it("keeps initialization silent and rejects stale reloads and errors across same
 		delete data.colors.workbenchSurface;
 		data.colors.extensionTone = "#123456";
 		writeFileSync(file, JSON.stringify(data));
-		onThemeChange(changed);
 		initTheme("local", true);
 		const markdown = getMarkdownTheme();
 		const editor = getEditorTheme();
@@ -87,9 +89,12 @@ it("keeps initialization silent and rejects stale reloads and errors across same
 		expect(watchers[1]!.close).toHaveBeenCalledOnce();
 		expect(theme.name).toBe("dark");
 		expect(changed).toHaveBeenCalledTimes(2);
+		unsubscribe();
+		expect(setTheme("light").success).toBe(true);
+		expect(changed).toHaveBeenCalledTimes(2);
 	} finally {
 		stopThemeWatcher();
-		onThemeChange(() => {});
+		unsubscribe();
 		setRegisteredThemes([]);
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();

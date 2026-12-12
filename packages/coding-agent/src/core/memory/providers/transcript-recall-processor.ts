@@ -216,7 +216,7 @@ function readCompleteLines(
 		) {
 			return { offset: startOffset, size: end, probe: "", diverged: true };
 		}
-		const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+		const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, Math.max(0, end - startOffset)));
 		let position = startOffset;
 		let consumed = startOffset;
 		let pending: Buffer[] = [];
@@ -359,11 +359,11 @@ function readSessionHeader(path: string): SessionHeaderInfo | undefined {
 /** Whether two files hold byte-identical content of the given size. Stops at the first difference. */
 function haveEqualBytes(leftFd: number, rightFd: number, size: number, checkpoint?: () => void): boolean {
 	checkpoint?.();
-	const leftBuffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-	const rightBuffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+	const leftBuffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, size));
+	const rightBuffer = Buffer.allocUnsafe(leftBuffer.length);
 	for (let position = 0; position < size; ) {
 		checkpoint?.();
-		const length = Math.min(READ_CHUNK_BYTES, size - position);
+		const length = Math.min(leftBuffer.length, size - position);
 		const leftRead = readSync(leftFd, leftBuffer, 0, length, position);
 		const rightRead = readSync(rightFd, rightBuffer, 0, length, position);
 		if (leftRead !== length || rightRead !== length) return false;
@@ -690,8 +690,10 @@ export class TranscriptRecallProcessor {
 		record.observedSize = capture.size;
 		record.prefixProbe = capture.probe;
 		record.skip = undefined;
-		if (contentChanged) this.changedSessionIds.add(record.sessionId);
-		this.index.replaceSession(record.sessionId, state.spans(), { current: record.isCurrent });
+		if (contentChanged) {
+			this.changedSessionIds.add(record.sessionId);
+			this.index.replaceSession(record.sessionId, state.spans(), { current: record.isCurrent });
+		}
 	}
 
 	/**
@@ -909,27 +911,23 @@ export class TranscriptRecallProcessor {
 	 */
 	private applyIngest(path: string, rewritten: boolean, metadata: Stats): void {
 		this.checkpoint();
-		let record = this.recordsByPath.get(pathKey(path));
-		if (!record) {
-			record = this.describeFile(path, metadata.mtimeMs, "ingest");
-			if (!record) return;
-		}
+		const record = this.recordsByPath.get(pathKey(path)) ?? this.describeFile(path, metadata.mtimeMs, "ingest");
+		if (!record) return;
 		if (metadata.size > MAX_FILE_BYTES) {
 			this.unloadRecord(record, SKIP_FILE_TOO_LARGE);
 			return;
 		}
-		const previousState = record.state;
-		if (previousState && !rewritten && metadata.size === record.observedSize) return;
-		const state =
-			this.activeRead && !rewritten && metadata.size > record.observedSize
-				? previousState?.fork(this.checkpoint)
-				: previousState;
-		if (!state || rewritten || metadata.size < record.observedSize) {
+		const reload = () => {
 			this.loadRecord(record, MAX_RETAINED_BYTES, "ingest");
 			record.mtimeMs = metadata.mtimeMs;
 			this.evictFor(record);
+		};
+		if (!record.state || rewritten || metadata.size < record.observedSize) {
+			reload();
 			return;
 		}
+		if (metadata.size === record.observedSize) return;
+		const state = this.activeRead ? record.state.fork(this.checkpoint) : record.state;
 
 		const previousBranch = state.branchEntryIds;
 		// A rebuild in `finalize` replaces the selected list, so this keeps the previous one for comparison.
@@ -941,10 +939,7 @@ export class TranscriptRecallProcessor {
 		const capture = this.captureInto(record, state, record.offset, MAX_RETAINED_BYTES, "ingest", record.prefixProbe);
 		if (capture === undefined) return;
 		if (capture.diverged) {
-			// The held offset no longer means the same prefix (a rewrite or migration followed by an append): reload whole.
-			this.loadRecord(record, MAX_RETAINED_BYTES, "ingest");
-			record.mtimeMs = metadata.mtimeMs;
-			this.evictFor(record);
+			reload();
 			return;
 		}
 		// A selected lineage that is no longer a prefix extension of the previous one is a branch switch.

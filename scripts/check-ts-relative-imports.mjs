@@ -33,6 +33,8 @@ try {
 		if (file.endsWith(".d.ts")) continue;
 		const sourceFile = project.program.getSourceFile(file);
 		if (!sourceFile) throw new Error(`TypeScript project did not return its root file ${file}`);
+		// An escaped specifier can spell .js without any literal suffix in the source.
+		if (!/\.js|\\/.test(sourceFile.text)) continue;
 
 		function checkSpecifier(node) {
 			if (!isRelativeJavaScriptSpecifier(node.text)) return;

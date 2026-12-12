@@ -11,16 +11,9 @@ import type { BatchAccount, CauseSlots } from "./transcript-batch-account.ts";
 import type { TranscriptFrontierGap, TranscriptFrontierSelection } from "./transcript-frontier.ts";
 import type { HoldLedger } from "./transcript-hold-ledger.ts";
 import type { JobOutcome, PublishedRevocation, SourceReadFailure } from "./transcript-job-outcome.ts";
-import type {
-	TranscriptCoverage,
-	TranscriptIndexObservation,
-	TranscriptReadUnavailable,
-	TranscriptSourceRef,
-	TranscriptSourceSpan,
-} from "./transcript-memory-contracts.ts";
+import type { TranscriptIndexObservation, TranscriptSourceRef } from "./transcript-memory-contracts.ts";
 import type { TranscriptMemoryPorts, TranscriptSummarizerPort } from "./transcript-memory-ports.ts";
 import type {
-	TranscriptMemoryAdmissionStatus,
 	TranscriptMemoryModelWorkBlock,
 	TranscriptMemoryRevocationRecord,
 	TranscriptReadmissionWait,
@@ -44,7 +37,7 @@ import type {
 	TranscriptSummaryReadContext,
 	TranscriptSummaryReadFence,
 } from "./transcript-summary-catalog.ts";
-import type { TranscriptCaptureText, TranscriptSummaryNode } from "./transcript-summary-node.ts";
+import type { TranscriptSummaryNode } from "./transcript-summary-node.ts";
 import type { SummaryRequest } from "./transcript-summary-prompt.ts";
 import type { TranscriptSummaryClaimToken, TranscriptSummaryJob } from "./transcript-summary-scheduler.ts";
 import type {
@@ -53,13 +46,17 @@ import type {
 	TranscriptSummaryStoreUnavailable,
 } from "./transcript-summary-store.ts";
 
+export interface RevocationOptions {
+	reason: TranscriptMemoryRevocationRecord["reason"];
+	dropSession?: string;
+	rereadSession?: { sessionId: string; verified: VerifiedLineage | undefined };
+	droppedReady?: number;
+}
+
 export interface CoordinatorHost {
-	abortDeniedInputs(): void;
-	abortSession(sessionId: string): void;
 	readonly batch: BatchAccount;
 	readonly causes: CauseSlots;
 	readonly holds: HoldLedger;
-	admissionStatus(): TranscriptMemoryAdmissionStatus;
 	afterRevocation(
 		revoked: readonly string[],
 		revision: number,
@@ -71,54 +68,19 @@ export interface CoordinatorHost {
 		sources: readonly { ref: TranscriptSourceRef; legacyHandle?: string }[],
 		epoch: number,
 	): Promise<boolean | TranscriptSummaryStoreUnavailable>;
-	applyRetention(epoch: number): Promise<void>;
-	applyRevocation(
-		result: PublishedRevocation,
-		epoch: number,
-		options: {
-			reason: TranscriptMemoryRevocationRecord["reason"];
-			dropSession?: string;
-			rereadSession?: { sessionId: string; verified: VerifiedLineage | undefined };
-			droppedReady?: number;
-		},
-	): Promise<void>;
-	buildLeaf(
-		job: TranscriptSummaryJob,
-		token: TranscriptSummaryClaimToken,
-		summarizer: TranscriptSummarizerPort,
-		signal: AbortSignal,
-	): Promise<JobOutcome>;
-	buildParent(
-		job: TranscriptSummaryJob,
-		token: TranscriptSummaryClaimToken,
-		summarizer: TranscriptSummarizerPort,
-		signal: AbortSignal,
-	): Promise<JobOutcome>;
+	applyRevocation(result: PublishedRevocation, epoch: number, options: RevocationOptions): Promise<void>;
 	readonly catalog: TranscriptSummaryCatalog;
 	certifyCursor(sessionId: string, runtime: SessionRuntime, epoch: number): Promise<void>;
 	readonly cursors: Map<string, TranscriptSummarySessionCursor>;
 	deferStoreWork(cause: string, work: DeferredStoreWork, epoch: number): void;
 	readonly dormant: Map<string, TranscriptSummaryNode>;
-	dormantRetentionTime(node: TranscriptSummaryNode): number | undefined;
-	dropFrontiers(names: readonly string[]): void;
-	dropOrphanedSessionRecords(indexed: ReadonlySet<string>, coverage: TranscriptCoverage): Promise<boolean>;
 	dropSessionRecords(sessionIds: ReadonlySet<string>): Promise<boolean | TranscriptSummaryStoreUnavailable>;
 	egressBlocked(summarizer: TranscriptSummarizerPort): string | undefined;
 	enqueue(task: () => Promise<void>): Promise<void>;
-	enumerateLeaves(
-		sessionId: string,
-		runtime: SessionRuntime,
-		epoch: number,
-		stamp: string | undefined,
-	): Promise<string | undefined>;
-	failureFor(unavailable: TranscriptReadUnavailable): SourceReadFailure;
 	fatal(reason: string): void;
-	forgetDenial(sessionId: string, epoch: number): Promise<JobOutcome | undefined>;
 	readonly forgetRevision: number;
 	readonly forgottenSessions: Set<string>;
 	readonly frontierBytes: Map<string, { bytes: number; gap?: TranscriptFrontierGap }>;
-	frontierExpired(lineageKey: string): boolean;
-	frontierNotAdmitted(lineageKey: string): boolean;
 	readonly frontierRead:
 		| {
 				fence: TranscriptSummaryReadFence;
@@ -130,8 +92,6 @@ export interface CoordinatorHost {
 	readonly frontiers: Map<string, TranscriptFrontierSelection>;
 	readonly inFlight: Map<number, { jobId: string; controller: AbortController; done: Promise<void> }>;
 	invalidateSession(sessionId: string, epoch: number): Promise<void>;
-	isExpired(spans: readonly TranscriptSourceSpan[], cutoff: number | undefined): boolean;
-	isOutsideRetention(span: TranscriptSourceSpan): boolean;
 	judge(
 		job: TranscriptSummaryJob,
 		token: TranscriptSummaryClaimToken,
@@ -143,75 +103,19 @@ export interface CoordinatorHost {
 	readonly lastRevocation: TranscriptMemoryRevocationRecord | undefined;
 	lineageMoved(sessionId: string, during: string): string;
 	live(epoch: number): boolean;
-	makeNode(
-		fields: Omit<
-			TranscriptSummaryNode,
-			| "schemaVersion"
-			| "recipeVersion"
-			| "bytes"
-			| "createdAt"
-			| "coveredFrom"
-			| "coveredTo"
-			| "oldestDependencyAt"
-			| "captureVersion"
-			| "legacyIdentity"
-		> & {
-			coveredFrom: string | undefined;
-			coveredTo: string | undefined;
-			oldestDependencyAt:
-				| string
-				| undefined /** Every construction site states it; see {@link TranscriptSummaryNode.legacyIdentity}. */;
-			legacyIdentity: string | undefined;
-		},
-	): TranscriptSummaryNode;
 	markJobsDirty(): void;
 	maybeFinishBatch(): void;
-	mirrorRevocation(
-		result: PublishedRevocation,
-		reason: TranscriptMemoryRevocationRecord["reason"],
-		dropSession: string | undefined,
-		droppedReady: number,
-	): void;
 	modelWorkBlock(): TranscriptMemoryModelWorkBlock | undefined;
-	nextRetentionAt(): number | undefined;
-	nodeDenied(node: TranscriptSummaryNode, seen?: Set<string>): boolean;
 	readonly ports: TranscriptMemoryPorts;
 	readonly proofLedger: TranscriptSummaryProofStatus;
 	pump(epoch: number): void;
 	queueForgetRefresh(epoch: number): void;
-	readContext(
-		job: TranscriptSummaryJob,
-		signal: AbortSignal,
-		stamp: string | undefined,
-	): Promise<{ items: TranscriptCaptureText[] } | { outcome: JobOutcome }>;
-	readmissionCandidates(): TranscriptSummaryNode[];
-	readmissionFailed(node: TranscriptSummaryNode): boolean;
-	readmissionRequest(
-		node: TranscriptSummaryNode,
-		signal: AbortSignal,
-	): Promise<{ request: TranscriptSummaryAdmissionRequest } | { wait: TranscriptReadmissionWait } | undefined>;
 	readmissionSourceWait(node: TranscriptSummaryNode, outcome: SourceReadFailure): TranscriptReadmissionWait;
-	readmissionWait(
-		node: TranscriptSummaryNode,
-		wait: TranscriptReadmissionWait,
-		cause: string,
-	): TranscriptReadmissionWait;
-	readmitNode(job: TranscriptSummaryJob, token: TranscriptSummaryClaimToken, signal: AbortSignal): Promise<JobOutcome>;
-	readText(span: TranscriptSourceSpan): Promise<{ text: string } | { outcome: SourceReadFailure }>;
-	reconcileHeldSessions(visited: ReadonlySet<string>, epoch: number): Promise<void>;
-	reconcileSession(sessionId: string, epoch: number): Promise<void>;
-	reconcileSessionRead(sessionId: string, epoch: number): Promise<string | undefined>;
 	republishFrontiers(sessionIds: readonly string[], epoch: number): Promise<void>;
-	restartDiscovery(sessionId: string, runtime: SessionRuntime, verified: VerifiedLineage | undefined): void;
 	resumeDeferredEnumeration(sessionId: string, epoch: number): void;
-	retentionCutoff(): number | undefined;
-	reusableDormant(id: string, job: TranscriptSummaryJob): TranscriptSummaryNode | undefined;
 	revokeDeadCoverage(sessionId: string, epoch: number, stamp: string | undefined): Promise<CoverageVerdict>;
 	readonly sessions: SessionRuntimes;
 	readonly run: TranscriptRunState;
-	sessionsOf(nodeIds: readonly string[]): Set<string>;
-	sessionTimestamp(sessionId: string): Promise<string | null | undefined>;
-	spanTime(span: TranscriptSourceSpan): number | undefined;
 	summarizeChecked(
 		job: TranscriptSummaryJob,
 		token: TranscriptSummaryClaimToken,
@@ -222,5 +126,4 @@ export interface CoordinatorHost {
 		contextRefs: readonly TranscriptSourceRef[],
 		admissionInput: Pick<TranscriptSummaryAdmissionRequest, "level" | "target" | "context">,
 	): Promise<{ text: string; model: string; admission: TranscriptSummaryAdmissionRecord } | { outcome: JobOutcome }>;
-	unapprovedWait(node: TranscriptSummaryNode): TranscriptReadmissionWait | undefined;
 }

@@ -193,7 +193,7 @@ async function runLeg(world: HarnessWorld, session: AgentSession): Promise<void>
 
 	if (world.systemOne.enabled) world.systemOne.enterPhase("j7-bot-plan", BOT_PLAN_JUDGMENTS);
 	const sent = await session.sendOperatorMessageToBot(PLANNER, QUESTION);
-	await withDeadline(trace, "J7 bot plan: the plan's result woke the bot", done.promise, 60_000);
+	await withDeadline(trace, "J7 bot plan: the plan's result woke the bot", done.promise);
 	await withDeadline(
 		trace,
 		"J7 bot plan: the bot answered the plan's result",

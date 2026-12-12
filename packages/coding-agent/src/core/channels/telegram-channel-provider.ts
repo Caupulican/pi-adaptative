@@ -19,13 +19,13 @@ import type {
 	ChannelProvider,
 	ChannelSenderIds,
 } from "../gateways/channel-provider.ts";
-import type { TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
 	type ApiOutcome,
 	boundedRetryAfterMs,
 	ChannelSendError,
 	ChannelTransport,
+	type ChannelTransportOptions,
 	type ConnectionReport,
 	DEFAULT_RETRY_AFTER_MS,
 	pause,
@@ -43,8 +43,6 @@ const POLL_ABORT_MS = 40_000;
 const SEND_ABORT_MS = 30_000;
 /** The same shape the diagnostic redaction masks (`OUTBOUND_ONLY_TOKEN_SHAPES`, `core/security/secret-text.ts`). */
 const TOKEN_SHAPE = /^\d{6,12}:[A-Za-z0-9_-]{30,64}$/;
-/** Telegram allows about one message a second into one chat. */
-const SEND_SPACING_MS = 1000;
 
 const CONFLICT_REASON =
 	"Telegram refused long polling (HTTP 409): another program polls this bot, or a webhook is set for it; stop it or delete the webhook. Polling is retried with backoff";
@@ -158,11 +156,9 @@ function readUpdate(update: unknown): ReadUpdate | undefined {
 	};
 }
 
-export interface TelegramChannelProviderOptions {
+export interface TelegramChannelProviderOptions extends ChannelTransportOptions {
 	readonly agentDir: string;
-	readonly fetch?: typeof globalThis.fetch;
 	readonly warn: (message: string) => void;
-	readonly timers?: TimerPort;
 }
 
 export function telegramTokenPath(agentDir: string): string {
@@ -179,7 +175,7 @@ export class TelegramChannelProvider extends ChannelTransport implements Channel
 	private token: string | undefined;
 
 	constructor(options: TelegramChannelProviderOptions) {
-		super(options, SEND_SPACING_MS);
+		super(options);
 		this.tokenPath = telegramTokenPath(options.agentDir);
 		this.warn = options.warn;
 	}

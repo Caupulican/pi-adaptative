@@ -4,6 +4,7 @@
  */
 
 import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
+import { enumerateSummaryLeaves, type LeafEnumerationHost } from "./transcript-leaf-enumeration.ts";
 import type { TranscriptCoverage } from "./transcript-memory-contracts.ts";
 import { holdReason, RECONCILIATION_WAITING } from "./transcript-memory-reason-text.ts";
 import {
@@ -14,42 +15,36 @@ import {
 	vouchesFor,
 } from "./transcript-session-runtime.ts";
 
+export type SessionReconciliationHost = LeafEnumerationHost &
+	Pick<CoordinatorHost, "forgottenSessions" | "invalidateSession" | "cursors" | "certifyCursor">;
+
 export async function reconcileAllSessions(
-	host: Pick<
-		CoordinatorHost,
-		| "ports"
-		| "causes"
-		| "reconcileHeldSessions"
-		| "sessions"
-		| "dropOrphanedSessionRecords"
-		| "live"
-		| "reconcileSession"
-	>,
+	host: SessionReconciliationHost & Pick<CoordinatorHost, "dormant" | "dropSessionRecords">,
 	epoch: number,
 ): Promise<void> {
 	const sessions = await host.ports.reader.listSessions();
 	if (sessions.status !== "ok") {
 		host.causes.noteInternal(`listing sessions: ${sessions.status}: ${sessions.reason}`);
 		// A failed listing still reaches the recovered leaves held for reconciliation, by their own sessions.
-		await host.reconcileHeldSessions(new Set(), epoch);
+		await reconcileHeldSessionsOf(host, new Set(), epoch);
 		return;
 	}
 	for (const session of sessions.sessions) host.sessions.recordStamp(session.sessionId, session.timestamp ?? null);
 	// False only when the writer is gone or the drop was refused (the coordinator stopped).
 	const listed = new Set(sessions.sessions.map((s) => s.sessionId));
-	if (!(await host.dropOrphanedSessionRecords(listed, sessions.coverage))) return;
+	if (!(await dropOrphanedRecordsOf(host, listed, sessions.coverage))) return;
 	const visited = new Set<string>();
 	for (const session of sessions.sessions) {
 		if (!host.live(epoch)) return;
 		visited.add(session.sessionId);
-		await host.reconcileSession(session.sessionId, epoch);
+		await reconcileSessionOf(host, session.sessionId, epoch);
 	}
-	await host.reconcileHeldSessions(visited, epoch);
+	await reconcileHeldSessionsOf(host, visited, epoch);
 }
 
 /** Probe recovered leaves absent from a listing, including sessions skipped, deleted or beyond the listing limit. */
 export async function reconcileHeldSessionsOf(
-	host: Pick<CoordinatorHost, "run" | "holds" | "live" | "reconcileSession">,
+	host: SessionReconciliationHost,
 	visited: ReadonlySet<string>,
 	epoch: number,
 ): Promise<void> {
@@ -63,17 +58,17 @@ export async function reconcileHeldSessionsOf(
 	}
 	for (const sessionId of sessions) {
 		if (!host.live(epoch)) return;
-		await host.reconcileSession(sessionId, epoch);
+		await reconcileSessionOf(host, sessionId, epoch);
 	}
 }
 
 /** Project the final read cause once. Only enumeration that adopts a leaf's budget releases its hold. */
 export async function reconcileSessionOf(
-	host: Pick<CoordinatorHost, "reconcileSessionRead" | "run" | "live" | "holds">,
+	host: SessionReconciliationHost,
 	sessionId: string,
 	epoch: number,
 ): Promise<void> {
-	const unread = await host.reconcileSessionRead(sessionId, epoch);
+	const unread = await reconcileSessionReadOf(host, sessionId, epoch);
 	const scheduler = host.run.scheduler;
 	if (!host.live(epoch) || !scheduler) return;
 	const reason =
@@ -94,21 +89,7 @@ export async function reconcileSessionOf(
  * revocation due. Recursive reads return any unanswered cause to the original caller for projection.
  */
 export async function reconcileSessionReadOf(
-	host: Pick<
-		CoordinatorHost,
-		| "run"
-		| "live"
-		| "forgottenSessions"
-		| "ports"
-		| "invalidateSession"
-		| "causes"
-		| "sessions"
-		| "cursors"
-		| "revokeDeadCoverage"
-		| "restartDiscovery"
-		| "enumerateLeaves"
-		| "certifyCursor"
-	>,
+	host: SessionReconciliationHost,
 	sessionId: string,
 	epoch: number,
 ): Promise<string | undefined> {
@@ -163,13 +144,13 @@ export async function reconcileSessionReadOf(
 		// Every node and job is still live. The newest lineage the verification read: its pages share the probe's
 		// stamp, so the probe's lineage is a prefix of it, and a check that passed on spans appended since is
 		// verified on it, not on the probe's.
-		host.restartDiscovery(sessionId, runtime, { digest: dead.digest ?? probe.lineageDigest, stamp });
+		restartDiscoveryOf(host, sessionId, runtime, { digest: dead.digest ?? probe.lineageDigest, stamp });
 	} else if (runtime.verifiedDigest === probe.lineageDigest) {
 		// The probe saw exactly the verified lineage, so its stamp names that lineage from now on: a pure append
 		// keeps the stamp and needs no verification.
 		host.sessions.setStamp(runtime, stamp);
 	}
-	const unread = await host.enumerateLeaves(sessionId, runtime, epoch, stamp);
+	const unread = await enumerateSummaryLeaves(host, sessionId, runtime, epoch, stamp);
 	await host.certifyCursor(sessionId, runtime, epoch);
 	return unread;
 }
@@ -183,7 +164,7 @@ export async function reconcileSessionReadOf(
  * when it returns). Never by age. `coverage` is the one the listing answer carried: counts that describe exactly
  * the catalog `indexed` was listed from, never a later snapshot that may describe another one.
  */
-export async function dropOrphanedRecordsOf(
+async function dropOrphanedRecordsOf(
 	host: Pick<CoordinatorHost, "catalog" | "run" | "dormant" | "dropSessionRecords" | "deferStoreWork">,
 	indexed: ReadonlySet<string>,
 	coverage: TranscriptCoverage,
@@ -230,22 +211,19 @@ export function restartDiscoveryOf(
 	host.sessions.setStamp(runtime, verified?.stamp);
 }
 
-export function abortSessionJobs(
-	host: Pick<CoordinatorHost, "run" | "inFlight" | "abortDeniedInputs">,
-	sessionId: string,
-): void {
+export function abortSessionJobs(host: Pick<CoordinatorHost, "run" | "inFlight" | "catalog">, sessionId: string): void {
 	const scheduler = host.run.scheduler;
 	if (!scheduler) return;
 	const ids = new Set(scheduler.snapshot().flatMap((job) => (job.sessionId === sessionId ? [job.id] : [])));
 	for (const entry of host.inFlight.values()) if (ids.has(entry.jobId)) entry.controller.abort();
-	host.abortDeniedInputs();
+	abortDeniedJobInputs(host);
 }
 
 /**
  * Abort running work of OTHER sessions that is built on denied nodes (a parent over a child that consulted a forgotten
  * session, a re-admission of such a node): its inputs are denied now, so it must not reach a model again.
  */
-export function abortDeniedJobInputs(host: Pick<CoordinatorHost, "run" | "inFlight" | "catalog" | "nodeDenied">): void {
+function abortDeniedJobInputs(host: Pick<CoordinatorHost, "run" | "inFlight" | "catalog">): void {
 	const scheduler = host.run.scheduler;
 	if (!scheduler) return;
 	for (const entry of host.inFlight.values()) {
@@ -254,7 +232,7 @@ export function abortDeniedJobInputs(host: Pick<CoordinatorHost, "run" | "inFlig
 		const inputs = job.kind === "readmission" ? [job.nodeId] : job.kind === "parent" ? (job.children ?? []) : [];
 		const denied = inputs.some((id) => {
 			const node = id === undefined ? undefined : host.catalog.get(id);
-			return node !== undefined && host.nodeDenied(node);
+			return node !== undefined && host.catalog.deniedByForget(node);
 		});
 		if (denied) entry.controller.abort();
 	}

@@ -49,12 +49,6 @@ export interface IoOperation {
 	readonly flags?: string;
 }
 
-/** An operation that failed: its natural or injected error code, and the ledger length when it failed (its position). */
-export interface IoFailedOperation extends IoOperation {
-	readonly code: string;
-	readonly at: number;
-}
-
 export type IoFaultKind =
 	| "write"
 	| "append"
@@ -297,8 +291,8 @@ export class VirtualFileSystem {
 	private readonly holds: HoldRecord[] = [];
 	/** Hook misuse found while production ran (a throwing observer, a hold released unreached or at cutoff); reported at close. */
 	private readonly hookFailures: string[] = [];
-	/** Every operation that failed, natural or injected, in order: what a scenario waits on for a refused attempt. */
-	readonly failedOperations: IoFailedOperation[] = [];
+	/** The watch scenario verifies that a partially armed watch failed exactly once. */
+	readonly watchFailures: { readonly path: string; readonly code: string }[] = [];
 	private readonly operationWaiters = new Set<{
 		readonly matches: (operation: IoOperation & { readonly code?: string }) => boolean;
 		readonly resolve: (operation: IoOperation & { readonly code?: string }) => void;
@@ -498,6 +492,7 @@ export class VirtualFileSystem {
 
 	private fault(operation: IoOperation, phase: "before" | "after", data?: Buffer): void {
 		this.observe(operation, phase, data);
+		if (this.faults.length === 0) return;
 		const index = this.faults.findIndex(
 			({ fault }) =>
 				fault.kind === operation.kind &&
@@ -511,7 +506,7 @@ export class VirtualFileSystem {
 		else if (--entry.remaining === 0) this.faults.splice(index, 1);
 		this.consumedFaults.push(entry.fault.name);
 		const code = entry.fault.code ?? "EIO";
-		this.recordFailure(operation, code);
+		this.recordFailure(operation.kind, operation.path, code, operation.destination);
 		throw Object.assign(ioError(code, operation.path, FAULT_SYSCALL[entry.fault.kind]), {
 			message: `Scripted IO fault ${entry.fault.name}: ${operation.kind} '${operation.path}'`,
 			faultName: entry.fault.name,
@@ -543,7 +538,6 @@ export class VirtualFileSystem {
 		}
 	}
 
-	/** A natural failure: recorded with its position, then returned for the caller to throw. */
 	private failure(
 		kind: string,
 		code: string,
@@ -551,20 +545,14 @@ export class VirtualFileSystem {
 		syscall?: string,
 		destination?: string,
 	): NodeJS.ErrnoException {
-		this.recordFailure({ kind, path, ...(destination === undefined ? {} : { destination }) }, code);
+		this.recordFailure(kind, path, code, destination);
 		return ioError(code, path, syscall);
 	}
 
-	private recordFailure(operation: IoOperation, code: string): void {
-		const failed: IoFailedOperation = {
-			kind: operation.kind,
-			path: operation.path,
-			...(operation.destination === undefined ? {} : { destination: operation.destination }),
-			code,
-			at: this.operations.length,
-		};
-		this.failedOperations.push(failed);
-		this.notifyOperation(failed);
+	private recordFailure(kind: string, path: string, code: string, destination?: string): void {
+		if (kind === "watch") this.watchFailures.push({ path, code });
+		if (this.operationWaiters.size === 0) return;
+		this.notifyOperation({ kind, path, code, ...(destination === undefined ? {} : { destination }) });
 	}
 
 	/**

@@ -91,7 +91,6 @@ export async function runSummaryPricingJourney(world: HarnessWorld, finishQuiet:
 					) === true
 				);
 			}),
-			60_000,
 		);
 		expect(
 			world.provider.requests.slice(requestMark).filter((request) => request.model.provider === provider),

@@ -704,7 +704,7 @@ export async function main(args: string[], options?: MainOptions) {
 					const { options: sessionOptions, diagnostics: sessionOptionDiagnostics } = buildSessionOptions(
 						parsed,
 						scopedModels,
-						freshManager.buildSessionContext().messages.length > 0,
+						freshManager.readSessionContext(({ messages }) => messages.length > 0),
 						modelRegistry,
 						settingsManager,
 						cwd,

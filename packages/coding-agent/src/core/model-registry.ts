@@ -400,7 +400,7 @@ export class ModelRegistry implements ModelRegistryContract {
 	}
 
 	private computeModels(registeredProviders: ReadonlyMap<string, ProviderConfigInput>, withoutOAuthProvider?: string) {
-		let models = this.baseModels.map((model) => ({ ...model }));
+		let models = this.baseModels.slice();
 		const synced = new Map<string, OAuthCredential | undefined>();
 		const modifiers = new Map<string, OAuthModifier>();
 		const syncOAuth = (id: string, oauthProvider: Pick<OAuthProviderInterface, "modifyModels">) => {
@@ -1272,7 +1272,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		config: ProviderConfigInput,
 	): Model<Api>[] {
 		const modelOverrides = config.modelOverrides ? new Map(Object.entries(config.modelOverrides)) : undefined;
-		let nextModels = models.slice();
+		let nextModels = models;
 
 		if (config.models && config.models.length > 0) {
 			// Full replacement: remove existing models for this provider

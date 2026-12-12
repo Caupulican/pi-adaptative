@@ -8,12 +8,18 @@ import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
 import type { JobOutcome, SourceReadFailure } from "./transcript-job-outcome.ts";
 import type { TranscriptReadmissionWait } from "./transcript-memory-status.ts";
 import { needsReadmission, TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION } from "./transcript-summary-admission.ts";
+import { readmissionRequestFor } from "./transcript-summary-build.ts";
 import type { TranscriptSummaryNode } from "./transcript-summary-node.ts";
 import {
 	readmissionJobKey,
 	type TranscriptSummaryClaimToken,
 	type TranscriptSummaryJob,
 } from "./transcript-summary-scheduler.ts";
+
+export type ReadmissionHost = Pick<
+	CoordinatorHost,
+	"ports" | "catalog" | "modelWorkBlock" | "readmissionSourceWait" | "holds" | "judge"
+>;
 
 /**
  * The body of a re-admission job under its claim: re-read the node's sources (or its approved children), judge the
@@ -22,10 +28,7 @@ import {
  * admission was made durable before a stop) completes the job ready with its attempt returned, without a call.
  */
 export async function readmitSummaryNode(
-	host: Pick<
-		CoordinatorHost,
-		"ports" | "catalog" | "nodeDenied" | "modelWorkBlock" | "readmissionRequest" | "holds" | "judge"
-	>,
+	host: ReadmissionHost,
 	job: TranscriptSummaryJob,
 	token: TranscriptSummaryClaimToken,
 	signal: AbortSignal,
@@ -35,11 +38,12 @@ export async function readmitSummaryNode(
 	if (!node) return { kind: "stale", reason: "the summary is gone" };
 	// Approved already: the admission of this identity was made durable before the job could settle (a stop in between).
 	if (!needsReadmission(node)) return { kind: "approved" };
-	if (host.nodeDenied(node)) return { kind: "stale", reason: "the summary belongs to a forgotten session" };
+	if (host.catalog.deniedByForget(node))
+		return { kind: "stale", reason: "the summary belongs to a forgotten session" };
 	if (!port) return { kind: "held", scope: "model_work", reason: "no summary admission evaluator is configured" };
 	const block = host.modelWorkBlock();
 	if (block !== undefined) return { kind: "held", scope: "model_work", reason: block.reason };
-	const prepared = await host.readmissionRequest(node, signal);
+	const prepared = await readmissionRequestFor(host, node, signal);
 	if (prepared === undefined || signal.aborted) return { kind: "aborted" };
 	if ("wait" in prepared) {
 		host.holds.setReadmission(node.id, "waiting", prepared.wait);
@@ -86,14 +90,16 @@ export async function readmitSummaryNode(
 
 /** Re-admission uses the scheduler's durable attempts, reservations and paid verdicts keyed to the exact text. */
 export function enqueueReadmissionJobs(
-	host: Pick<
-		CoordinatorHost,
-		"run" | "ports" | "modelWorkBlock" | "readmissionCandidates" | "batch" | "markJobsDirty"
-	>,
+	host: Pick<CoordinatorHost, "run" | "ports" | "modelWorkBlock" | "catalog" | "batch" | "markJobsDirty">,
 ): void {
 	const scheduler = host.run.scheduler;
 	if (!scheduler || !host.ports.admission || !host.run.writer || host.modelWorkBlock() !== undefined) return;
-	for (const node of host.readmissionCandidates()) {
+	// Re-judge accepted model summaries children before parents.
+	const candidates = host.catalog
+		.needingReadmission()
+		.filter((node) => !host.catalog.deniedByForget(node))
+		.sort((a, b) => a.level - b.level || a.ordinal - b.ordinal);
+	for (const node of candidates) {
 		const result = scheduler.enqueueReadmission(
 			{
 				nodeId: node.id,
@@ -114,18 +120,8 @@ export function enqueueReadmissionJobs(
 	}
 }
 
-/** Accepted model summaries without a current admission, children before parents. */
-export function readmissionCandidatesOf(
-	host: Pick<CoordinatorHost, "catalog" | "forgottenSessions">,
-): TranscriptSummaryNode[] {
-	return host.catalog
-		.needingReadmission()
-		.filter((node) => !host.catalog.deniedByForget(node, host.forgottenSessions))
-		.sort((a, b) => a.level - b.level || a.ordinal - b.ordinal);
-}
-
 export function unapprovedWaitOf(
-	host: Pick<CoordinatorHost, "catalog" | "holds" | "readmissionFailed">,
+	host: Pick<CoordinatorHost, "catalog" | "holds" | "run">,
 	node: TranscriptSummaryNode,
 ): TranscriptReadmissionWait | undefined {
 	const approval = host.catalog.approval(node);
@@ -135,10 +131,9 @@ export function unapprovedWaitOf(
 	const hold = host.holds.readmission.get(node.id);
 	if (hold?.state === "rejected") return "judged_rejected";
 	if (hold?.state === "uncertain") return "judged_uncertain";
-	// An outage is a wait only while its job still retries: a job that ended failed has spent its identity for good.
-	if (hold?.state === "unavailable" && !host.readmissionFailed(node)) return "evaluator_unavailable";
-	// A job that ended failed spent its identity: that outranks the wait it last reported while it still retried.
-	if (host.readmissionFailed(node)) return "readmission_failed";
+	// A failed job spent its identity, even if its last attempt reported an outage.
+	if (readmissionFailedOf(host, node)) return "readmission_failed";
+	if (hold?.state === "unavailable") return "evaluator_unavailable";
 	return hold?.wait ?? "not_yet_judged";
 }
 
@@ -146,7 +141,7 @@ export function unapprovedWaitOf(
  * Whether this node's re-admission job ended failed. Read from the scheduler, not from the hold, so it holds after a
  * restart (the holds are per run) and for an outage that exhausted the job's attempts.
  */
-export function readmissionFailedOf(host: Pick<CoordinatorHost, "run">, node: TranscriptSummaryNode): boolean {
+function readmissionFailedOf(host: Pick<CoordinatorHost, "run">, node: TranscriptSummaryNode): boolean {
 	const identity = readmissionJobKey(
 		node.id,
 		TRANSCRIPT_SUMMARY_ADMISSION_CONTRACT_VERSION,
@@ -158,12 +153,13 @@ export function readmissionFailedOf(host: Pick<CoordinatorHost, "run">, node: Tr
 
 /** Only an unanswered transient read retries. Stale coverage and permanently refused source parts are final. */
 export function readmissionSourceWaitOf(
-	host: Pick<CoordinatorHost, "readmissionWait">,
+	host: Pick<CoordinatorHost, "causes">,
 	node: TranscriptSummaryNode,
 	outcome: SourceReadFailure,
 ): TranscriptReadmissionWait {
-	if (outcome.kind === "stale") return host.readmissionWait(node, "source_coverage_changed", outcome.reason);
-	return host.readmissionWait(
+	if (outcome.kind === "stale") return readmissionWaitOf(host, node, "source_coverage_changed", outcome.reason);
+	return readmissionWaitOf(
+		host,
 		node,
 		outcome.failure.kind === "transient" ? "source_unreadable" : "source_read_refused",
 		outcome.failure.message,
@@ -186,13 +182,13 @@ export function readmissionWaitOf(
 
 /** Retain the paid verdict on transient failure. A replaced node or stopped run records the cause alone. */
 export function readmissionWriteFailure(
-	host: Pick<CoordinatorHost, "readmissionWait" | "live" | "catalog" | "holds">,
+	host: Pick<CoordinatorHost, "causes" | "live" | "catalog" | "holds">,
 	node: TranscriptSummaryNode,
 	epoch: number,
 	cause: string,
 	transient: boolean,
 ): void {
-	const wait = host.readmissionWait(node, transient ? "store_unavailable" : "judgment_discarded", cause);
+	const wait = readmissionWaitOf(host, node, transient ? "store_unavailable" : "judgment_discarded", cause);
 	if (!host.live(epoch) || host.catalog.get(node.id) !== node) return;
 	host.holds.setReadmission(node.id, "waiting", wait);
 }

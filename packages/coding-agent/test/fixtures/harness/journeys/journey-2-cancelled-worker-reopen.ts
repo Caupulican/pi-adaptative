@@ -407,7 +407,6 @@ export async function verifyCancelledWorkerCleanReopen(world: HarnessWorld): Pro
 				freshReached.promise.then(() => "provider" as const),
 				refused.promise.then(() => "refused" as const),
 			]),
-			60_000,
 		);
 		const freshRuntime = fresh.session.backgroundLanes.getTaskRuntimeSnapshot();
 		const freshContext = freshRuntime?.agents[agent.agentId]?.resumeContext;

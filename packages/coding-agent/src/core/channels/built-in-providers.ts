@@ -6,21 +6,18 @@
 
 import type { ChannelProvider } from "../gateways/channel-provider.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
-import type { TimerPort } from "../util/timer-port.ts";
 import type { ResolvedChannelPolicy } from "./channel-policy.ts";
+import type { ChannelTransportOptions } from "./channel-transport.ts";
 import { GMAIL_CHANNEL, GmailChannelProvider } from "./gmail-channel-provider.ts";
 import { LINK_CHANNEL, LinkChannelProvider } from "./link-channel-provider.ts";
 import { SLACK_CHANNEL, SlackChannelProvider } from "./slack-channel-provider.ts";
 import { TELEGRAM_CHANNEL, TelegramChannelProvider } from "./telegram-channel-provider.ts";
 
-export interface BuiltInChannelProviderDeps {
+export interface BuiltInChannelProviderDeps extends ChannelTransportOptions {
 	readonly agentDir: string;
-	readonly fetch?: typeof globalThis.fetch;
 	/** The WebSocket constructor a socket transport (Slack) opens its connection with; the runtime's global one when omitted. */
 	readonly webSocket?: typeof globalThis.WebSocket;
 	readonly warn: (message: string) => void;
-	/** The schedule clock of a transport that polls (Gmail: `channel-poll`); the system clock when omitted. */
-	readonly timers?: TimerPort;
 }
 
 /** Whether `name` has a shipped transport. */
@@ -47,23 +44,12 @@ export function shippedChannelDiagnostic(provider: ChannelProvider | undefined, 
 }
 
 function buildShipped(channel: string, deps: BuiltInChannelProviderDeps): ChannelProvider | undefined {
-	const fetch = deps.fetch ? { fetch: deps.fetch } : {};
-	if (channel === TELEGRAM_CHANNEL)
-		return new TelegramChannelProvider({ agentDir: deps.agentDir, warn: deps.warn, ...fetch });
-	if (channel === SLACK_CHANNEL)
-		return new SlackChannelProvider({
-			agentDir: deps.agentDir,
-			...fetch,
-			...(deps.webSocket ? { webSocket: deps.webSocket } : {}),
-		});
+	// Only Gmail uses the injected poll schedule. Every transport receives the send clock.
+	const { timers: _poll, ...transport } = deps;
+	if (channel === TELEGRAM_CHANNEL) return new TelegramChannelProvider(transport);
+	if (channel === SLACK_CHANNEL) return new SlackChannelProvider(transport);
 	if (channel === LINK_CHANNEL) return new LinkChannelProvider({ agentDir: deps.agentDir });
-	if (channel === GMAIL_CHANNEL)
-		return new GmailChannelProvider({
-			agentDir: deps.agentDir,
-			warn: deps.warn,
-			...fetch,
-			...(deps.timers ? { timers: deps.timers } : {}),
-		});
+	if (channel === GMAIL_CHANNEL) return new GmailChannelProvider(deps);
 	return undefined;
 }
 

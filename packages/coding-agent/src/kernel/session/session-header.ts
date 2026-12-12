@@ -2,6 +2,8 @@ import { readSync } from "node:fs";
 import { withRegularFileDescriptorSync } from "../storage/bounded-file.ts";
 import { isValidSessionId, MAX_SESSION_HEADER_BYTES } from "./session-identity.ts";
 
+const headerDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 export interface SessionHeader {
 	type: "session";
 	version?: number; // v1 sessions don't have this
@@ -23,7 +25,7 @@ export type SessionHeaderReadResult =
 	/** A session header whose id is not a valid session id: the file is not adopted, and nothing is derived from the id. */
 	| { ok: false; reason: "invalid_session_id"; header: SessionHeader };
 
-/** Read and parse the header line of a session file, looking at no more than `maxBytes` of it. */
+/** Read up to `maxBytes` of header plus one byte to distinguish a terminating LF from overflow. */
 export function readSessionHeaderResult(
 	filePath: string,
 	maxBytes: number = MAX_SESSION_HEADER_BYTES,
@@ -39,15 +41,25 @@ export function readSessionHeaderResult(
 
 /** Header identity is validated on the same descriptor as the caller's remaining read. */
 export function readSessionHeaderFromDescriptor(fd: number, maxBytes: number): SessionHeaderReadResult {
-	const buffer = Buffer.alloc(maxBytes + 1);
-	const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
-	const newlineIndex = buffer.subarray(0, bytesRead).indexOf(0x0a);
-	if (newlineIndex < 0 && bytesRead > maxBytes) return { ok: false, reason: "not_a_header" };
-	const line = buffer.toString("utf8", 0, newlineIndex >= 0 ? newlineIndex : bytesRead);
-	if (!line) return { ok: false, reason: "not_a_header" };
+	// Every append checks identity. Most headers fit in the first read, but a short read is not EOF.
+	let buffer = Buffer.allocUnsafe(Math.min(1024, maxBytes + 1));
+	let length = 0;
+	while (length <= maxBytes) {
+		if (length === buffer.length) {
+			const full = Buffer.allocUnsafe(maxBytes + 1);
+			buffer.copy(full);
+			buffer = full;
+		}
+		const count = readSync(fd, buffer, length, buffer.length - length, length);
+		if (count === 0) break;
+		const lf = buffer.subarray(length, length + count).indexOf(0x0a);
+		length += lf < 0 ? count : lf;
+		if (lf >= 0) break;
+	}
+	if (!length || length > maxBytes) return { ok: false, reason: "not_a_header" };
 	let header: Record<string, unknown>;
 	try {
-		header = JSON.parse(line) as Record<string, unknown>;
+		header = JSON.parse(headerDecoder.decode(buffer.subarray(0, length))) as Record<string, unknown>;
 	} catch {
 		return { ok: false, reason: "not_a_header" };
 	}

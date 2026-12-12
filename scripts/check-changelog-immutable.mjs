@@ -9,10 +9,6 @@ import { readFileSync } from "node:fs";
 const FIRST_CHECKED_TAG = [0, 104, 14];
 const CHANGELOGS = ["packages/coding-agent/CHANGELOG.md", "packages/ai/CHANGELOG.md", "packages/tui/CHANGELOG.md"];
 
-function git(args) {
-	return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 * 1024 * 1024 });
-}
-
 function parseTag(tag) {
 	const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(tag);
 	return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : undefined;
@@ -27,17 +23,19 @@ function atOrAfter(version, floor) {
 
 /** The text of `## [version]` up to the next `## [` heading, or undefined when the changelog has no such section. */
 function sectionOf(changelog, version) {
-	const lines = changelog.split("\n");
-	const start = lines.findIndex((line) => line.startsWith(`## [${version}]`));
-	if (start === -1) return undefined;
-	let end = lines.findIndex((line, index) => index > start && line.startsWith("## ["));
-	if (end === -1) end = lines.length;
-	return lines.slice(start, end).join("\n").trimEnd();
+	const title = `## [${version}]`;
+	let start = 0;
+	if (!changelog.startsWith(title)) {
+		start = changelog.indexOf(`\n${title}`) + 1;
+		if (!start) return undefined;
+	}
+	const end = changelog.indexOf("\n## [", start);
+	return changelog.slice(start, end === -1 ? undefined : end).trimEnd();
 }
 
 let tags;
 try {
-	tags = git(["tag", "--list", "v*"]).split("\n").filter(Boolean);
+	tags = execFileSync("git", ["tag", "--list", "v*"], { encoding: "utf8" }).split("\n").filter(Boolean);
 } catch {
 	console.log("check-changelog-immutable: skipped (not a git checkout)");
 	process.exit(0);
@@ -52,23 +50,40 @@ if (release.length === 0) {
 }
 
 const failures = [];
-for (const tag of release) {
-	const version = tag.slice(1);
-	for (const path of CHANGELOGS) {
-		let atTag;
-		try {
-			atTag = sectionOf(git(["show", `${tag}:${path}`]), version);
-		} catch {
-			continue;
-		}
+const current = new Map(CHANGELOGS.map((path) => [path, readFileSync(path, "utf8")]));
+const requests = release.flatMap((tag) => CHANGELOGS.map((path) => ({ tag, path, ref: `${tag}:${path}` })));
+// Batch reads bound memory and avoid one Git process per file per tag. Git counts bytes, not UTF-16 characters.
+const batchSize = 24;
+let checked = 0;
+for (let start = 0; start < requests.length; start += batchSize) {
+	const batch = requests.slice(start, start + batchSize);
+	const data = execFileSync("git", ["cat-file", "--batch=%(objecttype) %(objectsize)"], {
+		input: batch.map(({ ref }) => `${ref}\n`).join(""),
+		maxBuffer: 64 * 1024 * 1024,
+	});
+	let offset = 0;
+	for (const { tag, path, ref } of batch) {
+		const end = data.indexOf(10, offset);
+		const header = data.toString("utf8", offset, end);
+		offset = end + 1;
+		if (header === `${ref} missing`) continue;
+		if (end < 0 || !/^blob [0-9]+$/.test(header)) throw new Error(`Unexpected Git response for ${ref}`);
+		const next = offset + Number(header.slice(5));
+		if (data[next] !== 10) throw new Error(`Truncated Git response for ${ref}`);
+		const version = tag.slice(1);
+		const atTag = sectionOf(data.toString("utf8", offset, next), version);
+		offset = next + 1;
 		if (atTag === undefined) continue;
-		const now = sectionOf(readFileSync(path, "utf8"), version);
-		if (now !== atTag) failures.push(`${path}: the ${version} section differs from ${tag}`);
+		checked++;
+		if (sectionOf(current.get(path), version) !== atTag) {
+			failures.push(`${path}: the ${version} section differs from ${tag}`);
+		}
 	}
+	if (offset !== data.length) throw new Error("Unexpected trailing changelog data from Git");
 }
 if (failures.length > 0) {
 	console.error("Released changelog sections are immutable; restore them and put new notes under [Unreleased]:");
 	for (const failure of failures) console.error(`- ${failure}`);
 	process.exit(1);
 }
-console.log(`check-changelog-immutable: ${release.length} release tag(s) checked`);
+console.log(`check-changelog-immutable: ${release.length} release tag(s), ${checked} sections checked, ${requests.length - checked} absent at release`);

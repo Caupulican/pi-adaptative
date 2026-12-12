@@ -29,12 +29,6 @@ import {
 	withDeadline,
 } from "../session-fixture.ts";
 
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import {
 	agentIdForTrack,
 	bundleEntries,
@@ -351,7 +345,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		// The admitted task's own terminal handoff and the foreground tail are joined while this owner is live, before its disposal.
 		e13SecondGate.release();
 		try {
-			await withDeadline(trace, "E13 second writer handed off", e13Wake.promise, 90_000).catch((error: unknown) => {
+			await withDeadline(trace, "E13 second writer handed off", e13Wake.promise).catch((error: unknown) => {
 				throw new Error(
 					`${failureText(error)}; fresh attempts: ${JSON.stringify(Object.values(e13Fresh.session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {}).map((attempt) => JSON.stringify(Object.fromEntries(Object.entries(attempt).filter(([key]) => key !== "dispatch" && key !== "grant"))).slice(0, 1200)))}; fresh workers: ${JSON.stringify(e13Fresh.session.getResourceSnapshot().workers?.executingHolds)}`,
 				);
@@ -985,7 +979,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 			trace,
 			"E13R writer idle",
 			e13rSession.backgroundLanes.waitForWorkerAgent(e13rAgentId, 60_000),
-			70_000,
 		);
 		expect(e13rIdle.timedOut, "the retained-release writer settles inside its wait").toBe(false);
 		expect(e13rIdle.status, "the retained-release writer is idle once its run settled").toBe("idle");
@@ -1210,7 +1203,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 			trace,
 			"E13R waiting writer idle",
 			e13rSession.backgroundLanes.waitForWorkerAgent(e13rSecondAgentId, 60_000),
-			70_000,
 		);
 		expect(e13rSecondIdle.timedOut, "the waiting writer settles inside its wait").toBe(false);
 		expect(e13rSecondIdle.status, "the waiting writer is idle once its run settled").toBe("idle");
@@ -1368,7 +1360,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 				trace,
 				`E13Q ${tag} writer idle`,
 				owner.backgroundLanes.waitForWorkerAgent(agentId, 60_000),
-				70_000,
 			);
 			expect(idle.status, `the E13Q ${tag} specialist is idle once its run settled`).toBe("idle");
 			// Precondition of the receipt: the retained record still holds the scope, and the specialist holds no execution.
@@ -1526,7 +1517,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 				trace,
 				`E13Q ${tag} specialist idle again`,
 				owner.backgroundLanes.waitForWorkerAgent(agentId, 60_000),
-				70_000,
 			);
 			expect(queuedIdle.status, `the E13Q ${tag} specialist is idle after its queued turn`).toBe("idle");
 		} finally {
@@ -1676,7 +1666,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		world.systemOne.enterPhase("e13h-terminal", {});
 		e13hGate.release();
 		const e13hFirstOperation = await withDeadline(trace, "E13H project release refused", e13hFirstRefusal);
-		await withDeadline(trace, "E13H terminal handoff woke the root", e13hWake.promise, 90_000);
+		await withDeadline(trace, "E13H terminal handoff woke the root", e13hWake.promise);
 		await withDeadline(trace, "E13H root idle after the handoff", e13hOwner.waitForForegroundIdle());
 		const e13hCause = `Scripted IO fault e13h-release-denied: rename '${e13hFirstOperation.path}'`;
 		// Witness: the refused project release retains the execution (its hold and its exact claim) under the controller's retry; the
@@ -2015,7 +2005,6 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 			trace,
 			"E13H specialist idle again",
 			e13hOwner.backgroundLanes.waitForWorkerAgent(e13hAgentId, 60_000),
-			70_000,
 		);
 		expect(e13hIdle.status, "the E13H specialist is idle after its queued turn").toBe("idle");
 		const e13hControl = e13hWorkers();
@@ -2165,7 +2154,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 				"the held shell call's physical join is bounded by the 5000 ms settlement grace",
 			).toBe(5_000);
 			expect(world.timers.advance("worker-settlement", 5_000), "the grace alarm fires once").toBe(1);
-			const e13bTeardown = await withDeadline(trace, "E13B failed-join teardown", e13bDisposal, 60_000);
+			const e13bTeardown = await withDeadline(trace, "E13B failed-join teardown", e13bDisposal);
 			const e13bFailure = e13bTeardown === undefined ? "no failure" : failureText(e13bTeardown.error);
 			expect(e13bFailure, "the failed inner join names the exact attempt and the grace bound").toContain(
 				e13bJoinPrefix,
@@ -2403,7 +2392,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		...vuJudgments,
 	});
 	await withDeadline(trace, "VU subject started", vuOwner.prompt("Start the verification subject."));
-	await withDeadline(trace, "VU verifier held at its shell check", vuAdmitted.promise, 90_000);
+	await withDeadline(trace, "VU verifier held at its shell check", vuAdmitted.promise);
 
 	// The pre-cut identity: exactly one running verifier attempt with its lease, its agent, and the subject it verifies.
 	const vuPre = vuOwner.backgroundLanes.getTaskRuntimeSnapshot();
@@ -2515,7 +2504,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 	vuFresh.session.getLaneRecords();
 	vuFresh.session.getLaneRecords();
 	await withDeadline(trace, "VU recovered root turn", vuFresh.session.prompt("Continue after the restart."));
-	await withDeadline(trace, "VU verifier resumed to its fresh check", vuFreshAdmitted.promise, 90_000);
+	await withDeadline(trace, "VU verifier resumed to its fresh check", vuFreshAdmitted.promise);
 	const vuResumed = vuFresh.session.backgroundLanes.getTaskRuntimeSnapshot();
 	const vuResumedAttempt = vuResumed?.attempts[vuAttempt.attemptId];
 	expect(vuResumedAttempt?.status, "the same verifier attempt is running again").toBe("running");

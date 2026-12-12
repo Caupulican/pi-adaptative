@@ -9,6 +9,7 @@ import {
 	sameTranscriptSource,
 	type TranscriptSourceRef,
 } from "./transcript-memory-contracts.ts";
+import { retentionCutoffAt, sessionTimestampOf, spansExpired, spanTimeOf } from "./transcript-retention-policy.ts";
 import { hasLineageStamp, type SessionRuntime } from "./transcript-session-runtime.ts";
 import { groupLeafSpans, leafJobKey, legacyCaptureRef } from "./transcript-summary-node.ts";
 
@@ -17,33 +18,31 @@ const ENUMERATION_PAGE_MARGIN = 16;
 
 export const ENUMERATION_PAGE_SPANS = 256;
 
+export type LeafEnumerationHost = Pick<
+	CoordinatorHost,
+	| "run"
+	| "proofLedger"
+	| "live"
+	| "ports"
+	| "causes"
+	| "lineageMoved"
+	| "anchorRefs"
+	| "deferStoreWork"
+	| "holds"
+	| "sessions"
+	| "catalog"
+	| "revokeDeadCoverage"
+	| "markJobsDirty"
+	| "batch"
+>;
+
 /**
  * Enumerate sealed leaf groups from the enumeration cursor and enqueue the ones not yet built. Groups
  * are deterministic from the start of the lineage, so an ordinal is a pure function of position.
  * Returns the cause of an unavailable read or a page that lacks the probe's lineage stamp.
  */
 export async function enumerateSummaryLeaves(
-	host: Pick<
-		CoordinatorHost,
-		| "run"
-		| "retentionCutoff"
-		| "proofLedger"
-		| "sessionTimestamp"
-		| "live"
-		| "ports"
-		| "causes"
-		| "lineageMoved"
-		| "spanTime"
-		| "anchorRefs"
-		| "deferStoreWork"
-		| "holds"
-		| "sessions"
-		| "catalog"
-		| "revokeDeadCoverage"
-		| "isExpired"
-		| "markJobsDirty"
-		| "batch"
-	>,
+	host: LeafEnumerationHost,
 	sessionId: string,
 	runtime: SessionRuntime,
 	epoch: number,
@@ -51,11 +50,11 @@ export async function enumerateSummaryLeaves(
 ): Promise<string | undefined> {
 	const scheduler = host.run.scheduler;
 	if (!scheduler) return;
-	const cutoff = host.retentionCutoff();
+	const cutoff = retentionCutoffAt(host);
 	host.sessions.backpressure(runtime, false);
 	// Under a possibly-lost-proof hold the scheduler admits only sessions known to have started after it: learn
 	// this session's start first (an unavailable listing leaves it held until its next index event).
-	if (host.proofLedger.hold?.cause === "possibly_lost_proof") await host.sessionTimestamp(sessionId);
+	if (host.proofLedger.hold?.cause === "possibly_lost_proof") await sessionTimestampOf(host, sessionId);
 	while (host.live(epoch)) {
 		const page = await host.ports.reader.listLineageSpans({
 			sessionId,
@@ -77,7 +76,7 @@ export async function enumerateSummaryLeaves(
 		);
 		if (groups.length === 0) return;
 		// A source without a usable event time is anchored before any decision depends on its age.
-		const undated = groups.flatMap((group) => group.spans).filter((span) => host.spanTime(span) === undefined);
+		const undated = groups.flatMap((group) => group.spans).filter((span) => spanTimeOf(host, span) === undefined);
 		if (undated.length > 0) {
 			const anchored = await host.anchorRefs(
 				undated.map((span) => ({
@@ -116,7 +115,7 @@ export async function enumerateSummaryLeaves(
 					const dead = await host.revokeDeadCoverage(sessionId, epoch, stamp);
 					return dead.kind === "unreadable" ? dead.cause : undefined;
 				}
-			} else if (!host.isExpired(group.spans, cutoff)) {
+			} else if (!spansExpired(host, group.spans, cutoff)) {
 				const result = scheduler.enqueueLeaf(
 					{
 						sessionId,

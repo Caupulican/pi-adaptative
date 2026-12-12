@@ -12,12 +12,7 @@ import {
 	GatewayRegistry,
 	type JobSchedulerProvider,
 } from "../gateways/channel-provider.ts";
-import {
-	type HarnessNoticeKind,
-	type HarnessNoticeObservation,
-	transcriptKeepsNotices,
-	wordedNotice,
-} from "../harness-notice.ts";
+import { type HarnessNoticeController, transcriptKeepsNotices, wordedNotice } from "../harness-notice.ts";
 import { englishText, interfaceText } from "../language/interface-text.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
 import { branchHoldsTurnRef } from "../turn-origin.ts";
@@ -250,11 +245,7 @@ export interface SessionChannelsDeps extends SessionChannelsOwnerDeps, Pick<Batc
 	isForegroundBusy(): boolean;
 	sendUserMessage(text: string, options: SendUserMessageOptions): Promise<void>;
 	/** Whether the owner is told (`HarnessNoticeController.observe`); `onLost` fires once if dropped unsaved. */
-	observeNotice(
-		kind: HarnessNoticeKind,
-		read: () => HarnessNoticeObservation | undefined,
-		onLost?: () => void,
-	): boolean;
+	observeNotice: HarnessNoticeController["observe"];
 	warn(message: string): void;
 	isDisposed(): boolean;
 	servesChannels(): boolean;
@@ -263,6 +254,7 @@ export interface SessionChannelsDeps extends SessionChannelsOwnerDeps, Pick<Batc
 	now?(): number;
 	/** The schedule clock a shipped polling transport waits on (`channel-poll`); the system clock when omitted. */
 	timers?: TimerPort;
+	sendTimers?: TimerPort;
 	/** The clock of the one expiry alarm (`channel-expiry`); the system clock when omitted. */
 	wakeTimers?: TimerPort;
 	/** Set for the daemon's host while no open session serves; tracks away marks and spend bounds. */
@@ -549,6 +541,7 @@ export class SessionChannels {
 			agentDir: this.deps.getAgentDir(),
 			warn: (message) => this.deps.warn(message),
 			timers: this.deps.timers,
+			sendTimers: this.deps.sendTimers,
 			register: (provider) => this.registry.registerChannel(provider),
 			unregister: (name) => void this.registry.unregisterChannel(name),
 			dropHold: (name) => this.dropHold(name),

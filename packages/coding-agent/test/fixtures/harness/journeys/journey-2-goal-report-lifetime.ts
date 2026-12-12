@@ -6,7 +6,7 @@ import { isRecordObject } from "../../../../src/core/util/value-guards.ts";
 import { calls, createBarrier } from "../scripted-provider.ts";
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { scriptRequirementCheckSpawn } from "./journey-9-shared.ts";
-import { expectOwnerWords, ICM_INTAKE_JUDGMENTS, LIMITS_PATH, latestBatchResults } from "./shared.ts";
+import { expectOwnerWords, ICM_INTAKE_JUDGMENTS, LIMITS_PATH, latestBatchResults, rejectionOf } from "./shared.ts";
 
 const COMMAND = `rg MAX_RETRIES ${LIMITS_PATH}`;
 const OBJECTIVE = `Run ${JSON.stringify(COMMAND)} and require exit code 0. Output must contain "MAX_RETRIES".`;
@@ -193,10 +193,10 @@ export async function verifyGoalReportLifetime(world: HarnessWorld): Promise<voi
 			let cancellation: Promise<void> | undefined;
 			if (interruption === "abort") {
 				if (!replayReportAdmission) throw new Error("The dispatched report did not pass through goal admission.");
-				await expect(
-					replayReportAdmission(),
-					"the dispatched receipt cannot authorize another report",
-				).rejects.toThrow("goal_execution_not_active");
+				const refusal = await rejectionOf(replayReportAdmission());
+				expect(refusal?.message, "the dispatched receipt cannot authorize another report").toContain(
+					"goal_execution_not_active",
+				);
 				cancellation = session.abort(`${label}: owner cancelled the report`);
 			} else if (interruption === "replace") {
 				const replacement = replaceGoal(

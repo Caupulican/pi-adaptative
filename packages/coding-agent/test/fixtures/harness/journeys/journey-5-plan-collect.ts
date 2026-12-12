@@ -91,7 +91,7 @@ export async function runJourney5PlanCollectPhase(world: HarnessWorld, session: 
 		]),
 	);
 	releaseWorkers.release();
-	await withDeadline(trace, "J5 the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J5 the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J5 root idle", session.waitForForegroundIdle());
 	const plan = planTitled(session, TITLE);
 	expect(planView(session.backgroundLanes.getTaskRuntimeSnapshot()!, plan.record.planId)?.counts).toMatchObject({

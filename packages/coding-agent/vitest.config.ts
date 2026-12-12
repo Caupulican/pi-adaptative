@@ -1,5 +1,7 @@
+import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
+import { BaseSequencer, type TestSpecification } from "vitest/node";
 import { piAiSourceAliases } from "./vitest-ai-source-aliases.ts";
 
 const codingAgentSrcIndex = fileURLToPath(new URL("./src/index.ts", import.meta.url));
@@ -44,8 +46,17 @@ const agentSrcTypes = fileURLToPath(new URL("./src/kernel/types.ts", import.meta
 const agentSrcUsage = fileURLToPath(new URL("./src/kernel/usage.ts", import.meta.url));
 const tuiSrcIndex = fileURLToPath(new URL("../tui/src/index.ts", import.meta.url));
 
+// A cold runner sorts by file size. Our longest suites are tiny entry points that import entire journeys.
+class JourneySequencer extends BaseSequencer {
+	override async sort(files: TestSpecification[]): Promise<TestSpecification[]> {
+		const journey = (file: TestSpecification) => Number(basename(file.moduleId).startsWith("harness-interactions"));
+		return (await super.sort(files)).sort((a, b) => journey(b) - journey(a));
+	}
+}
+
 export default defineConfig({
 	test: {
+		sequence: { sequencer: JourneySequencer },
 		globals: true,
 		environment: "node",
 		testTimeout: 30000,

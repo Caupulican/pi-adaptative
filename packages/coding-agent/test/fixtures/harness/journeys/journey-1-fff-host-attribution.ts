@@ -710,7 +710,7 @@ export async function runJourney1FffHostAttributionPhase(world: HarnessWorld): P
 		expect(unrelatedPublication.status, "a retained backup does not block another managed target").toBe("published");
 		shellRelease.release();
 		await withDeadline(trace, "FFF attribution root delegation", prompt);
-		await withDeadline(trace, "FFF worker host handoff", handoffSeen.promise, 90_000);
+		await withDeadline(trace, "FFF worker host handoff", handoffSeen.promise);
 		await session.waitForForegroundIdle();
 		const claim = session.getWorkerClaimSnapshots().at(-1);
 		expect(claim?.parentReviewRequired, "protected changes remain a parent review blocker").toBe(true);

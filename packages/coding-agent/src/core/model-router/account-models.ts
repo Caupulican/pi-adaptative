@@ -418,10 +418,6 @@ export class AccountModelCatalog {
 	}
 
 	/** Account metadata overrides bundled tiers, including an explicit empty list. No request is made here. */
-	serviceTiers(model: Model<Api>): readonly ModelServiceTier[] | undefined {
-		return this.speedCatalog(model).tiers;
-	}
-
 	speedCatalog(model: Model<Api>): {
 		tiers: readonly ModelServiceTier[] | undefined;
 		defaultTier: string | undefined;
@@ -433,10 +429,6 @@ export class AccountModelCatalog {
 			tiers: listed?.serviceTiers ?? model.serviceTiers,
 			defaultTier: listed ? listed.defaultServiceTier : model.defaultServiceTier,
 		};
-	}
-
-	defaultServiceTier(model: Model<Api>): string | undefined {
-		return this.speedCatalog(model).defaultTier;
 	}
 
 	/** Why a model is unavailable on this account, for status and skip reasons. */

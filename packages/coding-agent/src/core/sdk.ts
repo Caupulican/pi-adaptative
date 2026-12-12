@@ -376,10 +376,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			time("resourceLoader.reload");
 		}
 
-		// Check if session has existing data to restore
-		const existingSession = sessionManager.buildSessionContext();
-		const hasExistingSession = existingSession.messages.length > 0;
-		const hasThinkingEntry = sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change");
+		// AgentSession installs the detached history after the startup hook. Only routing choices are needed here.
+		const { hasExistingSession, savedModel, savedThinking } = sessionManager.readSessionContext(
+			({ messages, model, thinkingLevel }) => ({
+				hasExistingSession: messages.length > 0,
+				savedModel: model && { ...model },
+				savedThinking: thinkingLevel,
+			}),
+		);
+		const hasThinkingEntry =
+			hasExistingSession && sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change");
 
 		const orchestrationModel = orchestrationProfile
 			? resolveConfiguredOrchestrationModel(orchestrationProfile, modelRegistry)
@@ -407,13 +413,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 
 		// If session has data, try to restore model from it
-		if (!model && hasExistingSession && existingSession.model) {
-			const restoredModel = modelRegistry.find(existingSession.model.provider, existingSession.model.modelId);
+		if (!model && hasExistingSession && savedModel) {
+			const restoredModel = modelRegistry.find(savedModel.provider, savedModel.modelId);
 			if (restoredModel && modelRegistry.hasConfiguredAuth(restoredModel)) {
 				model = restoredModel;
 			}
 			if (!model) {
-				modelFallbackMessage = `Could not restore model ${existingSession.model.provider}/${existingSession.model.modelId}`;
+				modelFallbackMessage = `Could not restore model ${savedModel.provider}/${savedModel.modelId}`;
 			}
 		}
 
@@ -428,8 +434,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 
 		// If session has data, restore thinking level from it
-		if (thinkingLevel === undefined && hasExistingSession && hasThinkingEntry)
-			thinkingLevel = existingSession.thinkingLevel as ThinkingLevel;
+		if (thinkingLevel === undefined && hasThinkingEntry) thinkingLevel = savedThinking as ThinkingLevel;
 
 		// Preference, metadata, harness fallback and capability clamping resolve as CLI startup and lanes resolve them.
 		if (!model) {
@@ -506,7 +511,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					await accountModels.ready(options?.signal, model.provider);
 					if (options?.signal?.aborted) throw new Error("Request was aborted");
 				}
-				const serviceTiers = accountModels.serviceTiers(model);
+				const { tiers: serviceTiers, defaultTier } = accountModels.speedCatalog(model);
 				// Fast mode applies only to live foreground owner turns; workers, bots, and background runs use standard.
 				const requestLane = currentProviderLane();
 				const foregroundRequest =
@@ -518,7 +523,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							model,
 							settingsManager.getFastModePreference(model.provider),
 							serviceTiers,
-							accountModels.defaultServiceTier(model),
+							defaultTier,
 						)
 					: undefined;
 				const serviceTier =
@@ -667,13 +672,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Routing is judged by System One, so an unset `modelRouter.enabled` follows whether this session has it.
 			settingsManager.setModelRouterDefaultEnabled(systemOneController !== undefined);
 
-			// Restore messages if session has existing data
 			if (hasExistingSession) {
-				agent.state.messages = existingSession.messages;
-				// Loading a prior session's history: the sanitizer mark indexed into whatever array a
-				// previous Agent lifetime built, not this one. See Agent.resetSanitizerPrefixHorizon's doc
-				// comment.
-				agent.resetSanitizerPrefixHorizon();
 				if (!hasThinkingEntry) {
 					sessionManager.appendThinkingLevelChange(thinkingLevel);
 				}

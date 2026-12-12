@@ -4,12 +4,6 @@ import { harnessPath, projectPath } from "../session-fixture.ts";
 import { runJourney3ActAheadPhase } from "./journey-3-act-ahead.ts";
 import { runJourney3ContinuousChatPhase } from "./journey-3-continuous-chat.ts";
 import { runJourney3WorktreeAndGatesPhase } from "./journey-3-worktree-and-gates.ts";
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import { NOTES_V1, ORIGINAL_LIMITS, OWNER_DRAFT_DIRTY, OWNER_DRAFT_V1, runJourney } from "./shared.ts";
 
 export async function runJourney3(): Promise<void> {

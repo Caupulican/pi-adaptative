@@ -7,6 +7,9 @@ import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
 import type { DependencyVerdict, JobOutcome } from "./transcript-job-outcome.ts";
 import type { TranscriptLineageSpansResult } from "./transcript-memory-contracts.ts";
 import type { TranscriptSummarizerPort } from "./transcript-memory-ports.ts";
+import { type ReadmissionHost, readmitSummaryNode } from "./transcript-readmission-flow.ts";
+import { abortSessionJobs } from "./transcript-session-reconcile.ts";
+import { buildLeafNode, buildParentNode, failureFor, type SummaryBuildHost } from "./transcript-summary-build.ts";
 import { coversLiveSpans } from "./transcript-summary-catalog.ts";
 import type { TranscriptSummaryNode } from "./transcript-summary-node.ts";
 import type {
@@ -107,7 +110,7 @@ export function settlePublicationOf(
 }
 
 export async function readLiveDependencyOf(
-	host: Pick<CoordinatorHost, "catalog" | "ports" | "failureFor">,
+	host: Pick<CoordinatorHost, "catalog" | "ports">,
 	node: TranscriptSummaryNode,
 ): Promise<DependencyVerdict> {
 	const dependency = host.catalog.dependency(node);
@@ -123,7 +126,7 @@ export async function readLiveDependencyOf(
 			? { kind: "covered", live }
 			: { kind: "not_covered", reason: "the covered spans or their context changed" };
 	}
-	const outcome = host.failureFor(live);
+	const outcome = failureFor(live);
 	return outcome.kind === "fail" ? { kind: "unanswered", outcome } : { kind: "not_covered", reason: outcome.reason };
 }
 
@@ -146,8 +149,13 @@ export function afterTerminalOf(
 	host.maybeFinishBatch();
 }
 
+type ForgetCheckHost = Pick<
+	CoordinatorHost,
+	"ports" | "forgetRevision" | "live" | "forgottenSessions" | "run" | "inFlight" | "catalog" | "queueForgetRefresh"
+>;
+
 export async function runSummaryJob(
-	host: Pick<CoordinatorHost, "forgetDenial" | "readmitNode" | "buildLeaf" | "buildParent" | "live">,
+	host: ForgetCheckHost & ReadmissionHost & SummaryBuildHost,
 	job: TranscriptSummaryJob,
 	token: TranscriptSummaryClaimToken,
 	summarizer: TranscriptSummarizerPort,
@@ -157,14 +165,14 @@ export async function runSummaryJob(
 	try {
 		// The permanent forget state is confirmed at the provider boundary: a session another root forgot (or whose
 		// state cannot be read) never reaches a summarizer.
-		const denial = await host.forgetDenial(job.sessionId, epoch);
+		const denial = await forgetDenialOf(host, job.sessionId, epoch);
 		if (denial !== undefined) return denial;
 		const outcome =
 			job.kind === "readmission"
-				? await host.readmitNode(job, token, signal)
+				? await readmitSummaryNode(host, job, token, signal)
 				: job.kind === "leaf"
-					? await host.buildLeaf(job, token, summarizer, signal)
-					: await host.buildParent(job, token, summarizer, signal);
+					? await buildLeafNode(host, job, token, summarizer, signal)
+					: await buildParentNode(host, job, token, summarizer, signal);
 		return signal.aborted || !host.live(epoch) ? { kind: "aborted" } : outcome;
 	} catch (error) {
 		if (signal.aborted) return { kind: "aborted" };
@@ -188,11 +196,8 @@ export async function runSummaryJob(
  * before any paid call. A forgotten session ends the job stale and the mirror removes its derived data; a state
  * that cannot be read holds the job before any call, never reading as "nothing forgotten".
  */
-export async function forgetDenialOf(
-	host: Pick<
-		CoordinatorHost,
-		"ports" | "forgetRevision" | "live" | "forgottenSessions" | "abortSession" | "queueForgetRefresh"
-	>,
+async function forgetDenialOf(
+	host: ForgetCheckHost,
 	sessionId: string,
 	epoch: number,
 ): Promise<JobOutcome | undefined> {
@@ -210,7 +215,7 @@ export async function forgetDenialOf(
 		// work already running on it; the removal of the derived data follows on the mailbox.
 		const fresh = [...read.sessions].filter((forgotten) => !host.forgottenSessions.has(forgotten));
 		for (const forgotten of fresh) host.forgottenSessions.add(forgotten);
-		for (const forgotten of fresh) host.abortSession(forgotten);
+		for (const forgotten of fresh) abortSessionJobs(host, forgotten);
 		host.queueForgetRefresh(epoch);
 	}
 	if (!read.sessions.has(sessionId)) return undefined;

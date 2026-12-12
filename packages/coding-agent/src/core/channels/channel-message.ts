@@ -15,7 +15,6 @@ import { englishText, type InterfaceText, interfaceText } from "../language/inte
 import { isProcessAlive } from "../process-liveness.ts";
 import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
-import type { TimerPort } from "../util/timer-port.ts";
 import { isPlainRecord } from "../util/value-guards.ts";
 import {
 	type BatchBranchSource,
@@ -24,7 +23,12 @@ import {
 	type UnansweredReason,
 	withBatchOutcomeText,
 } from "./batch-outcome.ts";
-import { createBuiltInChannelProvider, isBuiltInChannel, shippedChannelDiagnostic } from "./built-in-providers.ts";
+import {
+	type BuiltInChannelProviderDeps,
+	createBuiltInChannelProvider,
+	isBuiltInChannel,
+	shippedChannelDiagnostic,
+} from "./built-in-providers.ts";
 import {
 	type ChannelAwayUntold,
 	type ChannelBatchRecord,
@@ -914,21 +918,20 @@ export function tellChannelUntold(options: {
 }
 
 /** Register shipped transports for explicit built-in channels not covered by wrappers and retire removed ones. */
-export function syncBuiltInChannels(options: {
-	readonly policies: ReadonlyMap<string, ChannelPolicyResolution>;
-	readonly builtIns: Map<string, ChannelProvider>;
-	readonly runtimes: Map<string, { state: ChannelRuntimeState; detail?: string; draining?: boolean }>;
-	readonly wrapperNames: ReadonlySet<string>;
-	readonly agentDir: string;
-	readonly warn: (message: string) => void;
-	readonly timers?: TimerPort;
-	readonly register: (provider: ChannelProvider) => void;
-	readonly unregister: (name: string) => void;
-	readonly dropHold: (name: string) => void;
-	readonly getRuntime: (name: string) => { state: ChannelRuntimeState; detail?: string; draining?: boolean };
-	readonly setState: (name: string, state: ChannelRuntimeState, detail?: string) => void;
-	readonly observeNotice: ObserveNoticeFn;
-}): void {
+export function syncBuiltInChannels(
+	options: BuiltInChannelProviderDeps & {
+		readonly policies: ReadonlyMap<string, ChannelPolicyResolution>;
+		readonly builtIns: Map<string, ChannelProvider>;
+		readonly runtimes: Map<string, { state: ChannelRuntimeState; detail?: string; draining?: boolean }>;
+		readonly wrapperNames: ReadonlySet<string>;
+		readonly register: (provider: ChannelProvider) => void;
+		readonly unregister: (name: string) => void;
+		readonly dropHold: (name: string) => void;
+		readonly getRuntime: (name: string) => { state: ChannelRuntimeState; detail?: string; draining?: boolean };
+		readonly setState: (name: string, state: ChannelRuntimeState, detail?: string) => void;
+		readonly observeNotice: ObserveNoticeFn;
+	},
+): void {
 	const { policies, builtIns, runtimes } = options;
 	for (const name of new Set([...policies.keys(), ...builtIns.keys(), ...runtimes.keys()])) {
 		if (!isBuiltInChannel(name) || options.wrapperNames.has(name)) continue;
@@ -937,11 +940,7 @@ export function syncBuiltInChannels(options: {
 			resolution?.kind === "policy" && resolution.policy.mode === "explicit" ? resolution.policy : undefined;
 		if (policy) {
 			if (builtIns.has(name)) continue;
-			const provider = createBuiltInChannelProvider(name, policy, {
-				agentDir: options.agentDir,
-				warn: options.warn,
-				...(options.timers ? { timers: options.timers } : {}),
-			});
+			const provider = createBuiltInChannelProvider(name, policy, options);
 			if (!provider) continue;
 			builtIns.set(name, provider);
 			options.register(provider);

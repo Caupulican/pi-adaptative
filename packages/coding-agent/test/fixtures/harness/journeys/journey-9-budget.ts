@@ -84,7 +84,7 @@ export async function runJourney9BudgetPhase(world: HarnessWorld): Promise<void>
 	const session = created.session;
 	const reachedBefore = world.provider.reached.length;
 	await withDeadline(trace, "J9 leg 3 turn", session.prompt(PROMPT));
-	await withDeadline(trace, "J9 leg 3 handoff", reported.promise, 120_000);
+	await withDeadline(trace, "J9 leg 3 handoff", reported.promise);
 	await withDeadline(trace, "J9 leg 3 root idle", session.waitForForegroundIdle());
 
 	// The second response spends the budget: the call it carries is refused before it reaches the tool, and no third

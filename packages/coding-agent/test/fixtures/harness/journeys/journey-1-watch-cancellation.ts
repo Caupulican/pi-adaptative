@@ -203,9 +203,7 @@ export async function runJourney1WatchCancellationPhase(world: HarnessWorld): Pr
 		world.warnings.splice(world.warnings.indexOf(warning, warningMark), 1);
 		expect(world.io.consumedFaults.filter((name) => name === faultName)).toHaveLength(1);
 		expect(
-			world.io.failedOperations.filter(
-				(operation) => operation.kind === "watch" && operation.path === selected && operation.code === "EIO",
-			),
+			world.io.watchFailures.filter((failure) => failure.path === selected && failure.code === "EIO"),
 		).toHaveLength(1);
 		const closed = world.io.watcherClosures.filter((record) => record.path === parent && !existing.has(record.id));
 		expect(closed, "the first partially armed directory watcher is physically closed").toHaveLength(1);

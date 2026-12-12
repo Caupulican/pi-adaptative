@@ -29,12 +29,6 @@ import { calls, createBarrier, phasedReply, text } from "../scripted-provider.ts
 import { HARNESS_PROJECT_CWD, type HarnessWorld, harnessPath, projectPath, withDeadline } from "../session-fixture.ts";
 import { scriptRequirementCheckSpawn } from "./journey-9-shared.ts";
 
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import {
 	agentIdForTrack,
 	assertBatchOk,
@@ -537,11 +531,9 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	world.systemOne.enterPhase("mixed-setup", setupJudgments, {
 		expect: ownerWords(setupRequest),
 	});
-	await withDeadline(trace, "integration setup turn", session.prompt(setupRequest), 120_000).catch(
-		(error: unknown) => {
-			throw new Error(`${error instanceof Error ? error.message : String(error)}\n${toolOutcomes(session)}`);
-		},
-	);
+	await withDeadline(trace, "integration setup turn", session.prompt(setupRequest)).catch((error: unknown) => {
+		throw new Error(`${error instanceof Error ? error.message : String(error)}\n${toolOutcomes(session)}`);
+	});
 	// The durable batch: the create receipt, the status result and the failing read are persisted under their own call ids, in call order.
 	const j3Batch = created.sessionManager
 		.getBranch()
@@ -574,8 +566,8 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	expect(createText, "the durable create result names the checkout the status lane reports").toContain(
 		String(retriesLane?.worktreePath),
 	);
-	await withDeadline(trace, "worker handoff", handedOff.promise, 90_000);
-	await withDeadline(trace, "worker handoff turn settled", session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, "worker handoff", handedOff.promise);
+	await withDeadline(trace, "worker handoff turn settled", session.waitForForegroundIdle());
 	world.systemOne.enterPhase("mixed-resolve", resolveJudgments, {
 		expect: ownerWords("Sync rootwork, resolve the conflict, land it, then replay the worker landing."),
 	});
@@ -583,7 +575,6 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		trace,
 		"resolution turn",
 		session.prompt("Sync rootwork, resolve the conflict, land it, then replay the worker landing."),
-		120_000,
 	).catch((error: unknown) => {
 		throw new Error(`${error instanceof Error ? error.message : String(error)}\n${toolOutcomes(session)}`);
 	});
@@ -882,7 +873,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	);
 	await withDeadline(trace, "late worker started", session.prompt("Start a late worker on a third lane."));
 	trace.mark("root", "late.started");
-	await withDeadline(trace, "late request held", lateReached.promise, 60_000);
+	await withDeadline(trace, "late request held", lateReached.promise);
 	if (lateAgentId === undefined || lateLane === undefined || lateLaneBefore === undefined) {
 		throw new Error("the late worker identity or lane was not captured");
 	}
@@ -899,7 +890,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		"worker-b:late-write",
 	);
 	lateMayEmit.release();
-	await withDeadline(trace, "late terminal emitted", lateTerminal.promise, 60_000);
+	await withDeadline(trace, "late terminal emitted", lateTerminal.promise);
 	expect(
 		world.provider.terminals.filter((terminal) => terminal.modelId === "worker-b" && terminal.ignoredRequestAbort),
 		"the late terminal was emitted after the abort it ignored",
@@ -911,9 +902,9 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		JSON.stringify(world.provider.requests.filter((request) => request.model.id === "root")),
 		"no root turn sees the stale terminal",
 	).not.toContain("LATE-STALE-TEXT");
-	await withDeadline(trace, "resumed run writes", lateCurrentStarted.promise, 60_000);
-	await withDeadline(trace, "incomplete run ends adverse", lateAdverse.promise, 60_000);
-	await withDeadline(trace, "adverse foreground settled", session.waitForForegroundIdle(), 60_000);
+	await withDeadline(trace, "resumed run writes", lateCurrentStarted.promise);
+	await withDeadline(trace, "incomplete run ends adverse", lateAdverse.promise);
+	await withDeadline(trace, "adverse foreground settled", session.waitForForegroundIdle());
 	trace.mark("root", "late.adverse");
 	// Native durable-reader control on the adverse attempt: the production lifecycle reopens the persisted event store, the store
 	// opens the attempt's persisted conversation, and the real recovery coordinator reads its terminal completion. Only that read
@@ -1043,7 +1034,6 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		trace,
 		"late agent idle before repair",
 		session.backgroundLanes.waitForWorkerAgent(lateAgentId, 60_000),
-		70_000,
 	);
 	expect(lateReady.timedOut, "the late agent settles inside its wait").toBe(false);
 	expect(lateReady.status, "the late agent is idle before the repair").toBe("idle");
@@ -1069,9 +1059,9 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	).toBe(true);
 	lateRepairTaskId = repair.record?.laneId;
 	if (lateRepairTaskId === undefined) throw new Error("the follow-up admitted no task");
-	await withDeadline(trace, "repair edit starts", lateRepairStarted.promise, 60_000);
-	await withDeadline(trace, "truthful handoff", lateHanded.promise, 60_000);
-	await withDeadline(trace, "late handoff settled", session.waitForForegroundIdle(), 60_000);
+	await withDeadline(trace, "repair edit starts", lateRepairStarted.promise);
+	await withDeadline(trace, "truthful handoff", lateHanded.promise);
+	await withDeadline(trace, "late handoff settled", session.waitForForegroundIdle());
 	const admitted = Object.values(session.backgroundLanes.getTaskRuntimeSnapshot()?.attempts ?? {}).filter(
 		(attempt) => attempt.taskId === lateRepairTaskId,
 	);
@@ -1472,13 +1462,11 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 			trace,
 			"E10 start turn",
 			session.prompt("Start the overlapping writers on the shared checkout."),
-			120_000,
 		);
 		await withDeadline(
 			trace,
 			"E10 held writers reached their first requests",
 			Promise.all([e10ReachedA.promise, e10ReachedD.promise]),
-			90_000,
 		);
 		e10ReleaseC.release();
 		// C waits for the start prompt's full tail and A/D's first requests, after their repository baselines are captured.
@@ -1516,10 +1504,10 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		expect(e10HeldLease(laneD)?.writeScopes, "D's held lease covers its own scope").toContain(
 			canonicalPathScopeIdentity(E10_D_SCOPE),
 		);
-		await withDeadline(trace, "C reported", e10Woke.c.promise, 90_000).catch((error: unknown) => {
+		await withDeadline(trace, "C reported", e10Woke.c.promise).catch((error: unknown) => {
 			throw new Error(`${error instanceof Error ? error.message : String(error)}\n${toolOutcomes(session)}`);
 		});
-		await withDeadline(trace, "C tail released", e10Tails.c.promise, 90_000);
+		await withDeadline(trace, "C tail released", e10Tails.c.promise);
 		expect(
 			e10WakeCompletion(E10_SUMMARIES.c),
 			"C's persisted completion after its handoff is the scripted stop and answer",
@@ -1531,7 +1519,6 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 			trace,
 			"C agent idle after its tail",
 			session.backgroundLanes.waitForWorkerAgent(e10StartC.agentId, 60_000),
-			70_000,
 		);
 		expect(cReady.timedOut, "C settles inside its wait").toBe(false);
 		expect(cReady.status, "C is idle after its tail").toBe("idle");
@@ -1551,8 +1538,8 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		).toEqual({ a: "running", b: "queued", c: "completed", d: "running" });
 		expect(e10Held(), "the held leases are A's and D's lanes only").toEqual([laneA, laneD].sort());
 		e10ReleaseD.release();
-		await withDeadline(trace, "D reported", e10Woke.d.promise, 90_000);
-		await withDeadline(trace, "D tail released", e10Tails.d.promise, 90_000);
+		await withDeadline(trace, "D reported", e10Woke.d.promise);
+		await withDeadline(trace, "D tail released", e10Tails.d.promise);
 		expect(
 			e10WakeCompletion(E10_SUMMARIES.d),
 			"D's persisted completion after its handoff is the scripted stop and answer",
@@ -1567,8 +1554,8 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		expect(e10AttemptOf(laneB)?.status, "B still waits behind A after D's terminal").toBe("queued");
 		// Release A: its terminal ends the hold, and the release event admits B; B's first request is after A's terminal.
 		e10ReleaseA.release();
-		await withDeadline(trace, "A reported", e10Woke.a.promise, 90_000);
-		await withDeadline(trace, "B reported", e10Woke.b.promise, 90_000);
+		await withDeadline(trace, "A reported", e10Woke.a.promise);
+		await withDeadline(trace, "B reported", e10Woke.b.promise);
 		expect(e10ATerminal, "the held writer reached its wire terminal first").toBe(true);
 		expect(
 			e10BFirstRequest?.some((lease) => lease.taskId === e10StartA.laneId),
@@ -1614,7 +1601,6 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 			trace,
 			"A-D agents idle after every handoff",
 			session.backgroundLanes.waitForWorkerAgents(admittedAgentIds, "all", 60_000),
-			70_000,
 		);
 		expect(admittedReady.timedOut, "the four admitted agents settle inside their wait").toBe(false);
 		expect(admittedReady.statuses, "the wait reports exactly the four admitted agents").toHaveLength(4);
@@ -1623,7 +1609,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 			"all four admitted agents are idle",
 		).toEqual(["idle", "idle", "idle", "idle"]);
 		expect(admittedIdentities(), "the four exact task and attempt identities are unchanged").toEqual(admittedBefore);
-		await withDeadline(trace, "E10 settled", session.waitForForegroundIdle(), 90_000);
+		await withDeadline(trace, "E10 settled", session.waitForForegroundIdle());
 		offE10Tail();
 		expect(
 			{
@@ -1881,7 +1867,6 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		trace,
 		"E12 create, commit and refused land",
 		session.prompt("Create the e12 lane, commit its module, and land it through the gate."),
-		120_000,
 	);
 	expect(e12ToolText("e12-land-1"), "the gate command failed at the lane tip").toContain(
 		"gate command failed (exit 1)",
@@ -1889,7 +1874,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	expect(world.git.refSha("refs/heads/main"), "a refused gate leaves main unchanged").toBe(e12MainBefore);
 	// The lane tip moves while its gate runs: the external writer commits in the lane, and only then is the gate released.
 	const movedLanding = session.prompt("Land the e12 lane again while its gate runs.");
-	await withDeadline(trace, "E12 gate reached", e12Reached.promise, 90_000);
+	await withDeadline(trace, "E12 gate reached", e12Reached.promise);
 	if (e12LanePath === undefined) throw new Error("the e12 lane path was never read from the request legend");
 	world.io.writeFileSync(`${e12LanePath}/src/e12-late.ts`, "export const E12_LATE = 1;\n");
 	const added = world.git.run(["add", "src/e12-late.ts"], e12LanePath, {});
@@ -1898,7 +1883,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		throw new Error(`the external lane commit failed: ${added.stderr}${committed.stderr}`);
 	}
 	e12Release.release();
-	await withDeadline(trace, "E12 moved landing", movedLanding, 120_000);
+	await withDeadline(trace, "E12 moved landing", movedLanding);
 	expect(e12ToolText("e12-land-2"), "a tip that moved during the gate is refused, not merged").toContain(
 		"changed during the gate",
 	);
@@ -1915,7 +1900,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	const passingLanding = session.prompt("Land the e12 lane once its gate passes.");
 	let stagedIndex: string | undefined;
 	try {
-		await withDeadline(trace, "E12 passing gate reached before owner staging", e12OwnerReached.promise, 90_000);
+		await withDeadline(trace, "E12 passing gate reached before owner staging", e12OwnerReached.promise);
 		expect(world.git.refSha("refs/heads/main"), "the held gate has not moved main").toBe(e12MainBefore);
 		world.io.writeFileSync(notesPath, ownerNotesStaged);
 		const staged = world.git.run(["add", "--", "src/notes.md"], HARNESS_PROJECT_CWD, {});
@@ -1925,7 +1910,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	} finally {
 		e12OwnerRelease.release();
 	}
-	await withDeadline(trace, "E12 passing landing", passingLanding, 120_000);
+	await withDeadline(trace, "E12 passing landing", passingLanding);
 	const ownerAfterLand = {
 		bytes: String(world.io.readFileSync(notesPath, "utf8")),
 		index: ownerNotesIndex(),
@@ -1957,7 +1942,6 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 			trace,
 			"E12 ordinary passing retry after owner edit restoration",
 			session.prompt("Land the e12 lane once its gate passes."),
-			120_000,
 		);
 		successfulLand = e12ToolText("e12-land-retry-1");
 	}
@@ -2124,7 +2108,6 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 			trace,
 			"E12 physical checkout before marker refusal",
 			session.prompt("Revise the e12 module and recover its checkout record."),
-			120_000,
 		);
 		const replayTip = world.git.refSha("refs/heads/pi/wt/e12");
 		const replayBefore = {
@@ -2155,12 +2138,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		const replayWorkingIndex = ownerNotesIndex();
 		expect(replayWorkingIndex, "the recovery boundary carries staged plus unstaged owner edits").toMatch(/^1 MM/);
 		const replayEventsBefore = e12EventLog();
-		await withDeadline(
-			trace,
-			"E12 ready-to-merge checkout replay",
-			session.prompt("Reconcile the checkout record."),
-			120_000,
-		);
+		await withDeadline(trace, "E12 ready-to-merge checkout replay", session.prompt("Reconcile the checkout record."));
 		expect(
 			e12ToolText("e12-checkout-reconcile-1"),
 			"the actual owner reconciles the retained checkout record",
@@ -2365,7 +2343,6 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		trace,
 		"E12 persistence landing",
 		session.prompt("Commit the post-gate module and land it while its epoch record cannot be written."),
-		120_000,
 	);
 	const persistTip = world.git.refSha("refs/heads/pi/wt/e12");
 	expect(world.shell.reached, "the first landing ran its scripted gate command").toContain("e12-persist-gate-first");
@@ -2399,7 +2376,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		});
 	});
 	// First reconcile, checked on its own against the raw persisted bytes.
-	await withDeadline(trace, "E12 first reconcile", session.prompt("Reconcile the landing record."), 120_000);
+	await withDeadline(trace, "E12 first reconcile", session.prompt("Reconcile the landing record."));
 	expect(
 		await withDeadline(trace, "E12 epoch rename backoffs", e12Backoffs, 5_000),
 		"the two transient renames armed the first two backoffs of the doubling ladder",
@@ -2426,7 +2403,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	world.faultMatrix.witness("R47w", { control: false });
 	world.faultMatrix.witness("R44", { control: false });
 	// Second reconcile, checked against the first checkpoint's raw bytes: nothing persisted changes.
-	await withDeadline(trace, "E12 second reconcile", session.prompt("Reconcile the landing record again."), 120_000);
+	await withDeadline(trace, "E12 second reconcile", session.prompt("Reconcile the landing record again."));
 	const secondCheckpoint = {
 		epoch: e12Record("epoch.json"),
 		transaction: e12Record("landing-transaction.json"),
@@ -2450,7 +2427,6 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		trace,
 		"E12 second persistence landing",
 		session.prompt("Write another module and land it under the same fault."),
-		120_000,
 	);
 	const ambiguousTip = world.git.refSha("refs/heads/pi/wt/e12");
 	expect(world.shell.reached, "the second landing ran its scripted gate command").toContain("e12-persist-gate-second");
@@ -2471,7 +2447,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		"the external ref move succeeds",
 	).toBe(0);
 	const ambiguousTransactionBefore = e12Record("landing-transaction.json");
-	await withDeadline(trace, "E12 ambiguous reconcile", session.prompt("Reconcile after the ref moved."), 120_000);
+	await withDeadline(trace, "E12 ambiguous reconcile", session.prompt("Reconcile after the ref moved."));
 	expect(e12ToolText("e12p-ambig-1"), "an ambiguous landing is refused, not rolled forward").toContain("ambiguous");
 	expect(e12Transaction()?.stage, "the ambiguous transaction is kept for its owner").toBe("main_moved");
 	expect(e12Record("landing-transaction.json"), "the ambiguous reconcile keeps the transaction bytes exactly").toBe(
@@ -2486,7 +2462,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 		world.git.run(["update-ref", "refs/heads/main", ambiguousTip ?? ""], HARNESS_PROJECT_CWD, {}).code,
 		"the repair ref move succeeds",
 	).toBe(0);
-	await withDeadline(trace, "E12 repaired reconcile", session.prompt("Reconcile once the ref is repaired."), 120_000);
+	await withDeadline(trace, "E12 repaired reconcile", session.prompt("Reconcile once the ref is repaired."));
 	expect(e12Transaction(), "the repaired reconcile clears the transaction").toBeUndefined();
 	expect(e12EpochRecord(), "the repaired reconcile writes the second epoch").toMatchObject({
 		epoch: (epochAfterReconcile ?? 0) + 1,
@@ -3111,7 +3087,7 @@ export async function runJourney3WorktreeAndGatesPhase(world: HarnessWorld): Pro
 	});
 	await withDeadline(trace, "restored root turn", restarted.prompt("Continue after the restart."));
 	trace.mark("root", "restart.reply");
-	await withDeadline(trace, "restored foreground settled", restarted.waitForForegroundIdle(), 60_000);
+	await withDeadline(trace, "restored foreground settled", restarted.waitForForegroundIdle());
 
 	expect(world.io.readFileSync(projectPath("src", "limits.ts"), "utf8"), toolOutcomes(session)).toBe(
 		"export const MAX_RETRIES = 5;\n",
@@ -3284,7 +3260,6 @@ async function runJourney3UnprovenLoopPhase(world: HarnessWorld): Promise<void> 
 		trace,
 		"R38l reopen loop",
 		unproven.continueGoalLoop({ maxStallTurns: 3, maxTurns: 1 }),
-		120_000,
 	);
 	expect(
 		{
@@ -3310,12 +3285,7 @@ async function runJourney3UnprovenLoopPhase(world: HarnessWorld): Promise<void> 
 	const provenWarnings = world.warnings.length;
 	const provenAsked = askedInPhase();
 	const provenRequests = world.provider.requests.length;
-	const kept = await withDeadline(
-		trace,
-		"R38l kept loop",
-		proven.continueGoalLoop({ maxStallTurns: 3, maxTurns: 1 }),
-		120_000,
-	);
+	const kept = await withDeadline(trace, "R38l kept loop", proven.continueGoalLoop({ maxStallTurns: 3, maxTurns: 1 }));
 	expect(
 		{
 			stopReason: kept.stopReason,

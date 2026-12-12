@@ -66,7 +66,7 @@ export function observedTranscriptReader(
 			const input = transcriptReadInput(request, context);
 			const result = await reader.search(input);
 			assertMemoryReadActive(context);
-			if (result.status === "ok")
+			if (context?.observe && result.status === "ok")
 				observe(
 					result,
 					result.observation,
@@ -86,7 +86,7 @@ export function observedTranscriptReader(
 			const input = transcriptReadInput(request, context);
 			const result = await reader.readSource(input);
 			assertMemoryReadActive(context);
-			if (result.status === "ok")
+			if (context?.observe && result.status === "ok")
 				observe(result, result.observation, [formatTranscriptSourceHandle(result.span.ref)], true, (next) =>
 					reader.readSource({
 						...input,

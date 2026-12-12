@@ -268,6 +268,7 @@ export class InteractiveMode {
 	private unsubscribePersistenceFence?: () => void;
 	private subscriptionGeneration = 0;
 	private unsubscribeExtensionsChanged?: () => void;
+	private unsubscribeTheme?: () => void;
 	private unsubscribeLanguage?: () => void;
 	/** Owns shutdown state and the process listeners it registered; see signal-lifecycle.ts. */
 	private readonly signals: signalLifecycle.SignalLifecycle;
@@ -822,9 +823,10 @@ export class InteractiveMode {
 
 		// Render initial messages AFTER showing loaded resources
 		await this.renderInitialMessages();
+		if (!this.isInitialized) return;
 		this.renderProjectTrustWarningIfNeeded();
 
-		onThemeChange(() => {
+		this.unsubscribeTheme = onThemeChange(() => {
 			this.ui.invalidate();
 			this.updateEditorBorderColor();
 			this.refreshActivityLane();
@@ -2735,20 +2737,12 @@ export class InteractiveMode {
 		this.unsubscribePlanChanges = undefined;
 		attempt(() => this.unsubscribe?.());
 		attempt(() => this.unsubscribeExtensionsChanged?.());
+		attempt(() => this.unsubscribeTheme?.());
+		this.unsubscribeTheme = undefined;
 		attempt(() => this.unsubscribeLanguage?.());
-		try {
-			if (wasInitialized) {
-				this.ui.stop();
-			}
-		} catch (error: unknown) {
-			failures.push(error);
-		}
+		if (wasInitialized) attempt(() => this.ui.stop());
 		// The terminal is restored (or its restore failed and nothing more can be done for it): the held warnings are written now.
-		try {
-			this.options.terminalWarnings?.release();
-		} catch (error: unknown) {
-			failures.push(error);
-		}
+		attempt(() => this.options.terminalWarnings?.release());
 		if (failures.length === 1) throw failures[0];
 		if (failures.length > 1) {
 			throw new AggregateError(

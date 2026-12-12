@@ -79,7 +79,6 @@ async function waitAccountingIdle(world: HarnessWorld, agentDir: string, expecte
 				queue.blocked === 0
 			);
 		}),
-		60_000,
 	);
 }
 
@@ -142,7 +141,6 @@ export async function runSummaryAccountingJourney(world: HarnessWorld): Promise<
 		world.io.waitForMutation(() =>
 			Object.values(state()?.circuits ?? {}).some((circuit) => circuit.status === "unknown"),
 		),
-		60_000,
 	);
 	await withDeadline(
 		world.trace,
@@ -151,7 +149,6 @@ export async function runSummaryAccountingJourney(world: HarnessWorld): Promise<
 			const queue = icmReadScheduler(world, icmContinuousStore(agentDir));
 			return queue !== undefined && queue.running === 0 && queue.blocked > 0;
 		}),
-		60_000,
 	);
 	const unknown = Object.values(state()!.circuits).find((circuit) => circuit.status === "unknown")!;
 	const sessionFile = manager.getSessionFile();
@@ -190,7 +187,6 @@ export async function runSummaryAccountingJourney(world: HarnessWorld): Promise<
 		world.trace,
 		"reopened chat reports unresolved accounting hold",
 		world.whenWarnings(holdMark, (seen) => seen.includes(ACCOUNTING_STORAGE)),
-		60_000,
 	);
 	const store = icmContinuousStore(agentDir);
 	const nextWords = `Also remember ${"v".repeat(600)}`;
@@ -204,7 +200,6 @@ export async function runSummaryAccountingJourney(world: HarnessWorld): Promise<
 				records.some((record) => record.id === 3 && record.kind === "pi" && record.text.includes("Still recorded."))
 			);
 		}),
-		60_000,
 	);
 	const newRecords = icmReadContinuousRecords(world, store).filter((record) => record.id === 2 || record.id === 3);
 	expect(
@@ -365,13 +360,11 @@ async function runPaidCapRollover(world: HarnessWorld): Promise<void> {
 				queue.readyLeaves + queue.readyParents > 0
 			);
 		}),
-		60_000,
 	);
 	await withDeadline(
 		world.trace,
 		"paid cap warning",
 		world.whenWarnings(warningMark, (seen) => seen.includes(CAP_HOLD)),
-		60_000,
 	);
 	const paidEntry = canonicalPaid()[0];
 	expect(
@@ -426,7 +419,6 @@ async function runPaidCapRollover(world: HarnessWorld): Promise<void> {
 		world.trace,
 		"reopened cap holds queued work",
 		world.whenWarnings(reopenWarningMark, (seen) => seen.includes(CAP_HOLD)),
-		60_000,
 	);
 	expect(clockCut.samples, "the fifth sample follows the four reconciliation reads").toBe(5);
 	expect(clockCut.before).toBeDefined();
@@ -503,7 +495,7 @@ async function runRetainedSettlement(world: HarnessWorld): Promise<void> {
 	enterAccountingPhase(world, "icm-accounting-retained");
 	await withDeadline(world.trace, "retained accounting owner", owner.session.prompt(`Remember ${"s".repeat(600)}`));
 	endAccountingQuiet(world, "accounting foreground");
-	await withDeadline(world.trace, "paid receipt's spend replacement refused", denied, 60_000);
+	await withDeadline(world.trace, "paid receipt's spend replacement refused", denied);
 	const state = JSON.parse(world.io.peekFile(spendFile)!) as {
 		usd: number;
 		circuits: Record<string, { status: string; token: string }>;
@@ -542,13 +534,11 @@ async function runRetainedSettlement(world: HarnessWorld): Promise<void> {
 				(node) => node.level === 0 && node.ordinal === 0,
 			),
 		),
-		60_000,
 	);
 	await withDeadline(
 		world.trace,
 		"retained storage failure holds further work",
 		world.whenWarnings(warningMark, (seen) => seen.includes(ACCOUNTING_STORAGE)),
-		60_000,
 	);
 	const sessionFile = manager.getSessionFile();
 	if (!sessionFile || !denial) throw new Error("Retained settlement needs its session and storage denial.");
@@ -583,7 +573,6 @@ async function runRetainedSettlement(world: HarnessWorld): Promise<void> {
 				)
 			);
 		}),
-		60_000,
 	);
 	expect(world.timers.armedSnapshot("continuous-chat"), "retry retires only after storage recovers").toEqual([]);
 	const settled = JSON.parse(world.io.peekFile(spendFile)!) as {
@@ -640,7 +629,6 @@ async function runFlightCrashCut(world: HarnessWorld): Promise<void> {
 		world.trace,
 		"physical summary reaches crash cut",
 		world.provider.whenReached("worker-c:accounting-crash-flight", reachedMark),
-		60_000,
 	);
 	const spendFile = continuousChatSpendFile(agentDir);
 	const before = JSON.parse(world.io.peekFile(spendFile)!) as {
@@ -721,7 +709,6 @@ async function runFlightCrashCut(world: HarnessWorld): Promise<void> {
 		world.trace,
 		"dead flight holds the next queued summary",
 		world.whenWarnings(warnings, (seen) => seen.includes(ACCOUNTING_STORAGE)),
-		60_000,
 	);
 	expect(world.provider.reached.slice(reachedMark).filter((step) => step.startsWith("worker-c:"))).toEqual([
 		"worker-c:accounting-crash-flight",
@@ -788,7 +775,7 @@ async function runAcknowledgementGap(world: HarnessWorld): Promise<void> {
 	enterAccountingPhase(world, "icm-accounting-ack");
 	await withDeadline(world.trace, "ack gap owner turn", owner.session.prompt(`Remember ${"t".repeat(600)}`));
 	endAccountingQuiet(world, "accounting foreground");
-	await withDeadline(world.trace, "sidecar acknowledgement refused", denied, 60_000);
+	await withDeadline(world.trace, "sidecar acknowledgement refused", denied);
 	const during = JSON.parse(world.io.peekFile(spendFile)!) as {
 		usd: number;
 		circuits: Record<string, { token: string; pendingAck?: { ackStarted: boolean } }>;
@@ -818,13 +805,11 @@ async function runAcknowledgementGap(world: HarnessWorld): Promise<void> {
 				(node) => node.level === 0 && node.ordinal === 0,
 			),
 		),
-		60_000,
 	);
 	await withDeadline(
 		world.trace,
 		"ack gap holds subsequent work",
 		world.whenWarnings(warningMark, (seen) => seen.includes(ACCOUNTING_STORAGE)),
-		60_000,
 	);
 	const sessionFile = manager.getSessionFile();
 	if (!sessionFile || !denial) throw new Error("The acknowledgement gap requires its session and denial.");
@@ -850,7 +835,6 @@ async function runAcknowledgementGap(world: HarnessWorld): Promise<void> {
 				Object.values(value.circuits).some((item) => item.token === pending!.token && item.pendingAck === undefined)
 			);
 		}),
-		60_000,
 	);
 	expect(
 		world.timers.armedSnapshot("continuous-chat"),
@@ -922,7 +906,7 @@ async function runReservedInterveningHold(world: HarnessWorld): Promise<void> {
 		enterAccountingPhase(world, "icm-accounting-reservation");
 		await withDeadline(world.trace, "reservation owner turn", first.session.prompt(`Remember ${"q".repeat(600)}`));
 		endAccountingQuiet(world, "accounting foreground");
-		await withDeadline(world.trace, "reserved summary waits in auth", authReached.promise, 60_000);
+		await withDeadline(world.trace, "reserved summary waits in auth", authReached.promise);
 		const reservation = Object.values(read()?.circuits ?? {}).find((circuit) => circuit.status === "reserved");
 		expect(reservation, "the first project has reserved before its physical provider call").toBeDefined();
 		world.provider.enqueue("root", text("accounting-reservation-peer-owner", "Recorded."));
@@ -942,7 +926,6 @@ async function runReservedInterveningHold(world: HarnessWorld): Promise<void> {
 			world.io.waitForMutation(() =>
 				Object.values(read()?.circuits ?? {}).some((circuit) => circuit.status === "unknown"),
 			),
-			60_000,
 		);
 		authGate.release();
 		await withDeadline(
@@ -953,7 +936,6 @@ async function runReservedInterveningHold(world: HarnessWorld): Promise<void> {
 					(circuit) => circuit.token === reservation!.token && circuit.status === "held",
 				),
 			),
-			60_000,
 		);
 		expect(
 			world.provider.reached.slice(requestMark).filter((step) => step.startsWith("worker-c:")),
@@ -1000,7 +982,7 @@ async function runRetainedReceiptCrash(world: HarnessWorld): Promise<void> {
 	enterAccountingPhase(world, "icm-accounting-receipt-crash");
 	await withDeadline(world.trace, "receipt crash owner turn", owner.session.prompt(`Remember ${"k".repeat(600)}`));
 	endAccountingQuiet(world, "accounting foreground");
-	await withDeadline(world.trace, "receipt retained before refused spend commit", denied, 60_000);
+	await withDeadline(world.trace, "receipt retained before refused spend commit", denied);
 	const before = JSON.parse(world.io.peekFile(spendFile)!) as {
 		usd: number;
 		circuits: Record<string, { status: string; token: string; owner: { pid: number } }>;
@@ -1132,13 +1114,11 @@ async function runUnrelatedUnknownSettlement(world: HarnessWorld): Promise<void>
 			world.trace,
 			"known physical request held",
 			world.provider.whenReached("worker-c:accounting-peer-known-flight", requestMark),
-			60_000,
 		);
 		await withDeadline(
 			world.trace,
 			"known flight holds its own backlog",
 			world.whenWarnings(warningMark, (seen) => seen.includes(ACCOUNTING_HOLD)),
-			60_000,
 		);
 		const known = Object.values(state()?.circuits ?? {}).find((circuit) => circuit.status === "flight");
 		if (!known) throw new Error("The known peer has no physical flight token.");
@@ -1154,7 +1134,6 @@ async function runUnrelatedUnknownSettlement(world: HarnessWorld): Promise<void>
 					(circuit) => circuit.status === "unknown" && circuit.token !== known.token,
 				),
 			),
-			60_000,
 		);
 		gate.release();
 		await withDeadline(
@@ -1172,7 +1151,6 @@ async function runUnrelatedUnknownSettlement(world: HarnessWorld): Promise<void>
 					)
 				);
 			}),
-			60_000,
 		);
 		const entries = firstManager
 			.getEntries()
@@ -1210,7 +1188,6 @@ async function runUnrelatedUnknownSettlement(world: HarnessWorld): Promise<void>
 					(record) => record.id === 2 && record.kind === "user" && record.text.includes(nextWords),
 				),
 			),
-			60_000,
 		);
 		expect(icmReadContinuousNodes(world, firstStore).some((node) => node.level === 0 && node.ordinal === 2)).toBe(
 			false,

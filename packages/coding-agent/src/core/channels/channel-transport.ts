@@ -222,7 +222,7 @@ export class SendPacer {
 	private readonly spacingMs: number;
 	private readonly nextSendAt = new Map<string, number>();
 
-	constructor(timers: TimerPort, spacingMs: number) {
+	constructor(timers: TimerPort, spacingMs = 1000) {
 		this.timers = timers;
 		this.spacingMs = spacingMs;
 	}
@@ -469,6 +469,8 @@ export class ConnectionReport {
 }
 
 export interface ChannelTransportOptions {
+	/** Per-destination send spacing runs independently of polling, request deadlines and retry backoff. */
+	readonly sendTimers?: TimerPort;
 	readonly fetch?: typeof globalThis.fetch;
 	readonly timers?: TimerPort;
 }
@@ -486,10 +488,10 @@ export abstract class ChannelTransport {
 	private abort: AbortController | undefined;
 	private loop: Promise<void> | undefined;
 
-	constructor(options: ChannelTransportOptions, sendSpacingMs: number) {
+	constructor(options: ChannelTransportOptions) {
 		this.fetchOverride = options.fetch;
 		this.timers = options.timers ?? SYSTEM_TIMER_PORT;
-		this.pacer = new SendPacer(this.timers, sendSpacingMs);
+		this.pacer = new SendPacer(options.sendTimers ?? this.timers);
 	}
 
 	/** Reads the secrets and starts receiving; rejects with what the owner has to fix when a secret file is not usable. */

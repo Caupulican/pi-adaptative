@@ -271,7 +271,7 @@ async function runTreeAttemptCase(world: HarnessWorld, maxAttempts: 2 | 3): Prom
 			PEER_REPLY,
 		);
 		releaseLeader.release();
-		await withDeadline(world.trace, "tree budget goal outcome", rootDone.promise, 60_000);
+		await withDeadline(world.trace, "tree budget goal outcome", rootDone.promise);
 		await withDeadline(world.trace, "tree budget root idle", session.waitForForegroundIdle());
 	} finally {
 		releaseHeld.release();

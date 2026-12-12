@@ -166,7 +166,7 @@ export async function runJourney4OrchestrationGatePhase(world: HarnessWorld): Pr
 		"J4 turn 1",
 		session.prompt("Change MAX_RETRIES in the limits file from 3 to 5 and run the build."),
 	);
-	await withDeadline(trace, "J4 the worker's handoff woke the root", wake.promise, 90_000);
+	await withDeadline(trace, "J4 the worker's handoff woke the root", wake.promise);
 	await withDeadline(trace, "J4 root idle", session.waitForForegroundIdle());
 	expect(
 		world.shell.requests.filter((request) => request.command === "echo j4-build").length,

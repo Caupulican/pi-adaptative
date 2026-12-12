@@ -229,7 +229,7 @@ async function runProofSheetAndQuizSubleg(world: HarnessWorld): Promise<void> {
 			"proof-quiz root start turn",
 			session.prompt("Implement token verification and audit helpers under src/auth."),
 		);
-		await withDeadline(trace, "proof-quiz worker handoff delivered", wakeBarrier.promise, 90_000);
+		await withDeadline(trace, "proof-quiz worker handoff delivered", wakeBarrier.promise);
 		await withDeadline(trace, "proof-quiz root idle", session.waitForForegroundIdle());
 
 		const branch = created.sessionManager.getBranch();

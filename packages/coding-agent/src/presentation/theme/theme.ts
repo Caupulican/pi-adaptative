@@ -491,8 +491,13 @@ export function setThemeInstance(themeInstance: Theme): void {
 	onThemeChangeCallback?.();
 }
 
-export function onThemeChange(callback: () => void): void {
-	onThemeChangeCallback = callback;
+/** Only the current registration may detach the listener, even when two registrations use the same callback. */
+export function onThemeChange(callback: () => void): () => void {
+	const notify = () => callback();
+	onThemeChangeCallback = notify;
+	return () => {
+		if (onThemeChangeCallback === notify) onThemeChangeCallback = undefined;
+	};
 }
 
 function startThemeWatcher(name: string): void {

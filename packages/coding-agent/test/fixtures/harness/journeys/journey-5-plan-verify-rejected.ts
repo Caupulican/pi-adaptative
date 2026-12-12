@@ -201,9 +201,9 @@ export async function runJourney5PlanVerifyRejectedPhase(world: HarnessWorld, se
 		session.prompt("Set the request timeout to 3000 and have the change checked."),
 	);
 	await withDeadline(trace, "J5 reject: the plan started", started.promise);
-	await withDeadline(trace, "J5 reject: the rejection woke the root", rejected.promise, 60_000);
-	await withDeadline(trace, "J5 reject: the root restated the step", revised.promise, 60_000);
-	await withDeadline(trace, "J5 reject: the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J5 reject: the rejection woke the root", rejected.promise);
+	await withDeadline(trace, "J5 reject: the root restated the step", revised.promise);
+	await withDeadline(trace, "J5 reject: the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J5 reject: root idle", session.waitForForegroundIdle());
 	expect(
 		{

@@ -46,6 +46,13 @@ test("reports every relative JavaScript module specifier parsed by TypeScript 7"
 	}
 });
 
+test("reports an escaped extension even when the source contains no literal .js suffix", () => {
+	const directory = createProject({ "included.ts": String.raw`void import("./escaped.\u006as");` });
+	const result = runChecker(directory);
+	assert.equal(result.status, 1, result.stderr);
+	assert.match(result.stderr, /\.\/escaped\.js/);
+});
+
 test("uses the configured project boundary and rejects no negative controls", () => {
 	const directory = createProject({
 		"included.ts": [

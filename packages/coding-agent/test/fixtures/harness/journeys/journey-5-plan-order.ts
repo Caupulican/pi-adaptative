@@ -142,18 +142,16 @@ export async function runJourney5PlanOrderPhase(world: HarnessWorld, session: Ag
 		trace,
 		"J5 order: the check is released",
 		whenPlanState(session, () => planTitled(session, TITLE).nodes[CHECK]?.release !== undefined),
-		60_000,
 	);
 	secondScanMayReport.release();
-	await withDeadline(trace, "J5 order: the check's result woke the root", checkRead.promise, 60_000);
+	await withDeadline(trace, "J5 order: the check's result woke the root", checkRead.promise);
 	await withDeadline(
 		trace,
 		"J5 order: the third scan ran",
 		world.provider.whenReached(stepReached(SCANS[2], "j5-order-scan-scripts-report"), mark),
-		60_000,
 	);
 	firstScanMayReport.release();
-	await withDeadline(trace, "J5 order: the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J5 order: the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J5 order: root idle", session.waitForForegroundIdle());
 	world.settingsManager.setFleetSettings(fleet);
 	const reached = world.provider.reached.slice(mark);

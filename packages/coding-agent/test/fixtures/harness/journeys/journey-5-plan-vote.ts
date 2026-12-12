@@ -90,7 +90,7 @@ export async function runJourney5PlanVotePhase(world: HarnessWorld, session: Age
 		session.prompt("Draft the retry limit note twice and keep the better draft."),
 	);
 	await withDeadline(trace, "J5 vote: the plan started", started.promise);
-	await withDeadline(trace, "J5 vote: the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J5 vote: the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J5 vote: root idle", session.waitForForegroundIdle());
 	const plan = planTitled(session, TITLE);
 	// A selected vote carries its own outcome even if a later projection no longer exposes that task's result.

@@ -26,15 +26,9 @@ import { runJourney1WatchCancellationPhase } from "./journey-1-watch-cancellatio
 import { runJourney1WorkerBudgetsPhase } from "./journey-1-worker-budgets.ts";
 import { runJourney1WorkerToolStreamsPhase } from "./journey-1-worker-tool-streams.ts";
 import { runJourney1WriteReservationsPhase } from "./journey-1-write-reservations.ts";
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import { JOURNEY_CLEANUP_MS, journeyBudget, LIMITS_PATH, runJourney } from "./shared.ts";
 
-const MODE_BUDGET_MS = 300_000;
+const MODE_BUDGET_MS = 240_000;
 export const STANDALONE_TIMEOUT_MS = MODE_BUDGET_MS + JOURNEY_CLEANUP_MS;
 
 export async function runJourney1(modes: readonly boolean[] = [true, false]): Promise<void> {

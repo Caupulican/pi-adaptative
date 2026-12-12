@@ -152,6 +152,45 @@ it("restores the same composition standard once for custom provider and compacti
 	expect(agent.state.systemPrompt).toBe(prompt);
 });
 
+it("preserves intersecting enums and uses only a required field to describe tool alternatives", async () => {
+	const fixture = setup();
+	const choices = ["read", "write"].map((value) => ({ type: "string", const: value }));
+	const restricted = { type: "string", enum: ["read"], anyOf: choices };
+	const parameters = {
+		type: "object",
+		anyOf: choices.map((action) => ({
+			type: "object",
+			properties: { hint: { anyOf: choices }, restricted, action, [action.const]: { type: "string" } },
+			required: ["action", "restricted", action.const],
+		})),
+	};
+	const original = structuredClone(parameters);
+	fixture.source.tools = [
+		{
+			name: "file",
+			label: "File",
+			description: "Use a file.",
+			parameters,
+			execute: async () => ({ content: [], details: undefined }),
+		},
+	];
+	await fixture.send();
+	const wire = fixture.dispatched[0]!.tools![0]!;
+	expect(wire.description).toContain("Arguments by action");
+	expect(wire.parameters).toEqual({
+		type: "object",
+		required: ["action", "restricted"],
+		properties: {
+			restricted: original.anyOf[0]!.properties.restricted,
+			hint: { type: "string", enum: ["read", "write"] },
+			action: { type: "string", enum: ["read", "write"] },
+			read: { type: "string" },
+			write: { type: "string" },
+		},
+	});
+	expect(fixture.source.tools[0]!.parameters).toEqual(original);
+});
+
 it("gives both verifier report formats the same interaction and execution rules", () => {
 	const text = buildVerifierSystemPrompt(false, false);
 	const tool = buildVerifierSystemPrompt(false, true);

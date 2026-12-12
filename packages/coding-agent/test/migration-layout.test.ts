@@ -6,6 +6,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	readSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -16,7 +17,13 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
 import { configBackupsDir, stateFile, steeringCertificatesFile } from "../src/core/agent-paths.ts";
+import { MAX_SESSION_HEADER_BYTES } from "../src/kernel/session/session-identity.ts";
 import { migrateAgentDirLayout, migrateRootSession, runMigrations } from "../src/migrations.ts";
+
+vi.mock("node:fs", async (load) => {
+	const fs = await load<typeof import("node:fs")>();
+	return { ...fs, readSync: vi.fn(fs.readSync) };
+});
 
 let root: string;
 beforeEach(() => {
@@ -46,6 +53,34 @@ it("plans root sessions without writes and rejects path names and non-session he
 		expect(migrateRootSession(root, name, true)).toHaveProperty("skipped");
 	expect(readdirSync(root).sort()).toEqual(["foreign.jsonl", "prior.jsonl"]);
 	expect(readFileSync(join(root, "prior.jsonl"), "utf8")).toBe(session);
+});
+
+it("continues a short header read even when its prefix is valid JSON", async () => {
+	const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+	const header = JSON.stringify({ type: "session", id: "valid", cwd: "/project" });
+	writeFileSync(join(root, "prior.jsonl"), `${header}junk\n${header}\n`);
+	const read = vi.mocked(readSync).mockClear();
+	read.mockImplementationOnce((fd, buffer) => fs.readSync(fd, buffer, 0, header.length, 0));
+	expect(migrateRootSession(root, "prior.jsonl", true)).toEqual({ skipped: "invalid session header" });
+	expect(read.mock.calls.length).toBeGreaterThan(1);
+	expect(read.mock.calls[0]?.[1].byteLength).toBeLessThan(MAX_SESSION_HEADER_BYTES);
+});
+
+it("admits a complete UTF-8 first line only within the session header byte limit", () => {
+	const file = join(root, "prior.jsonl");
+	const plan = () => migrateRootSession(root, "prior.jsonl", true);
+	const header = JSON.stringify({ type: "session", id: "valid", cwd: "/project", note: "🌱".repeat(1024) });
+	const exact = header + " ".repeat(MAX_SESSION_HEADER_BYTES - Buffer.byteLength(header));
+	writeFileSync(file, `${header}\r\nignored\n`);
+	expect(plan()).toHaveProperty("cwd", "/project");
+	writeFileSync(file, `${exact}\n`);
+	expect(plan()).toHaveProperty("cwd", "/project");
+	writeFileSync(file, `${exact} \n`);
+	expect(plan()).toEqual({ skipped: "invalid session header" });
+	const malformed = Buffer.from(header);
+	malformed[malformed.indexOf("🌱")] = 0xff;
+	writeFileSync(file, malformed);
+	expect(plan()).toEqual({ skipped: "invalid session header" });
 });
 
 it("leaves an occupied root-session target and its source unchanged", () => {

@@ -3,11 +3,16 @@
  * supports, applies a published revocation to the mirror, and ends the jobs, frontiers and re-admissions it touches.
  */
 
-import type { CoordinatorHost } from "./transcript-coordinator-host.ts";
+import type { CoordinatorHost, RevocationOptions } from "./transcript-coordinator-host.ts";
 import type { ForgetProgress } from "./transcript-forget-progress.ts";
 import type { PublishedRevocation } from "./transcript-job-outcome.ts";
 import type { TranscriptMemoryRevocationRecord } from "./transcript-memory-status.ts";
-import type { VerifiedLineage } from "./transcript-session-runtime.ts";
+import {
+	abortSessionJobs,
+	reconcileSessionOf,
+	restartDiscoveryOf,
+	type SessionReconciliationHost,
+} from "./transcript-session-reconcile.ts";
 
 export function lineageMovedDuring(
 	host: Pick<CoordinatorHost, "sessions" | "causes">,
@@ -39,33 +44,16 @@ export function staleJobsOf(
  * sessions here, after adopting pulled-back cursors and republishing surviving frontiers.
  */
 export async function applyRevocationOf(
-	host: Pick<
-		CoordinatorHost,
-		| "sessionsOf"
-		| "mirrorRevocation"
-		| "dropFrontiers"
-		| "sessions"
-		| "ports"
-		| "causes"
-		| "cursors"
-		| "restartDiscovery"
-		| "republishFrontiers"
-		| "markJobsDirty"
-		| "reconcileSession"
-	>,
+	host: SessionReconciliationHost &
+		Pick<CoordinatorHost, "dormant" | "afterRevocation" | "frontiers" | "frontierBytes" | "republishFrontiers">,
 	result: PublishedRevocation,
 	epoch: number,
-	options: {
-		reason: TranscriptMemoryRevocationRecord["reason"];
-		dropSession?: string;
-		rereadSession?: { sessionId: string; verified: VerifiedLineage | undefined };
-		droppedReady?: number;
-	},
+	options: RevocationOptions,
 ): Promise<void> {
 	const { dropSession, rereadSession: reread } = options;
-	const affected = host.sessionsOf(result.revoked);
-	host.mirrorRevocation(result, options.reason, dropSession, options.droppedReady ?? 0);
-	host.dropFrontiers([...(dropSession !== undefined ? [dropSession] : []), ...result.removedFrontiers]);
+	const affected = sessionsOfNodes(host, result.revoked);
+	mirrorRevocationOf(host, result, options.reason, dropSession, options.droppedReady ?? 0);
+	dropFrontierSelections(host, [...(dropSession !== undefined ? [dropSession] : []), ...result.removedFrontiers]);
 	if (dropSession !== undefined) {
 		host.sessions.drop(dropSession);
 		host.sessions.unmarkDue(dropSession);
@@ -86,13 +74,13 @@ export async function applyRevocationOf(
 		if (cursor) host.cursors.set(sessionId, cursor);
 		else host.cursors.delete(sessionId);
 		const runtime = host.sessions.get(sessionId);
-		if (runtime && sessionId === reread?.sessionId) host.restartDiscovery(sessionId, runtime, reread.verified);
+		if (runtime && sessionId === reread?.sessionId) restartDiscoveryOf(host, sessionId, runtime, reread.verified);
 		else host.sessions.drop(sessionId);
 	}
 	await host.republishFrontiers([...affected], epoch);
 	host.markJobsDirty();
 	for (const sessionId of affected) {
-		if (sessionId !== reread?.sessionId) await host.reconcileSession(sessionId, epoch);
+		if (sessionId !== reread?.sessionId) await reconcileSessionOf(host, sessionId, epoch);
 	}
 }
 
@@ -140,12 +128,12 @@ export function sessionsOfNodes(host: Pick<CoordinatorHost, "catalog">, nodeIds:
 
 /** Abort before discharging jobs. Keep a forget's drops across retries until the store publishes its revocation. */
 export function endSessionJobsOf(
-	host: Pick<CoordinatorHost, "run" | "ports" | "batch" | "maybeFinishBatch" | "abortSession">,
+	host: Pick<CoordinatorHost, "run" | "ports" | "batch" | "maybeFinishBatch" | "inFlight" | "catalog">,
 	sessionId: string,
 	to: "cancelled" | "stale",
 	forget?: Pick<ForgetProgress, "addEarlyDropped">,
 ): number {
-	host.abortSession(sessionId);
+	abortSessionJobs(host, sessionId);
 	const ended = host.run.scheduler?.endSession(sessionId, to, host.ports.now());
 	for (const _job of ended?.ended ?? []) host.batch.countTerminal(to);
 	host.maybeFinishBatch();

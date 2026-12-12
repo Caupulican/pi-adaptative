@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { writeHeapSnapshot } from "node:v8";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import type { CheckOptions, LockOptions, UnlockOptions } from "proper-lockfile";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import {
 	orchestrationSessionDir,
 	ownerOrchestrationHome,
@@ -73,8 +73,8 @@ for (const name of ["lock", "lockSync", "unlock", "unlockSync", "check", "checkS
 }
 
 // Let the journey report its last trace step before Vitest stops the file.
-const JOURNEY_BUDGET_MS = 180_000;
-export const JOURNEY_CLEANUP_MS = 15_000;
+const JOURNEY_BUDGET_MS = 150_000;
+export const JOURNEY_CLEANUP_MS = 10_000;
 export const JOURNEY_TIMEOUT_MS = JOURNEY_BUDGET_MS + JOURNEY_CLEANUP_MS;
 
 /**
@@ -119,7 +119,7 @@ export function workerProviderRetries(world: HarnessWorld, phase: string) {
 			// Production adds up to 20% jitter to each exponential delay.
 			for (const [index, base] of [2_000, 4_000].entries()) {
 				const label = `${phase} provider retry ${index + 1}`;
-				const delay = await withDeadline(world.trace, `${label} armed`, world.timers.whenArmed(owner), 120_000);
+				const delay = await withDeadline(world.trace, `${label} armed`, world.timers.whenArmed(owner));
 				expect(delay, label).toBeGreaterThanOrEqual(base);
 				expect(delay, label).toBeLessThanOrEqual(base * 1.2);
 				expect(world.timers.armedDelays(owner), label).toEqual([delay]);
@@ -138,7 +138,7 @@ export function workerProviderRetries(world: HarnessWorld, phase: string) {
 	};
 }
 
-// Independent worlds in one test draw from the same time budget, leaving the last 15 seconds for cleanup.
+// Independent worlds in one test draw from the same time budget, leaving time for cleanup.
 export function journeyBudget(ms = JOURNEY_BUDGET_MS) {
 	return { ms, end: Date.now() + ms };
 }
@@ -180,6 +180,9 @@ export async function runJourney(
 		} finally {
 			// Clear only after every session and store has settled; their cleanup still needs the virtual locks.
 			lockfileFs.current = undefined;
+			// Per-spy restoration leaves Vitest holding its receiver until the registry is cleared.
+			vi.restoreAllMocks();
+			vi.clearAllMocks();
 			await reportHeapAfterClose(`${options.name} System One ${systemOneEnabled ? "on" : "off"}`);
 		}
 	}
@@ -745,7 +748,6 @@ function startedAgentIdsForTrack(request: ScriptedRequest, track: string): strin
 	return ids;
 }
 
-/** The stable agent id production assigned to the worker that runs on `track` (its effective model). */
 /**
  * What a promise rejects with, as plain data (its message and its `code`), or undefined when it resolves. A leg asserts on this
  * instead of handing the promise to `expect(...).rejects`: the test runner keeps every promise it is given until the whole test
@@ -1817,7 +1819,6 @@ export async function icmWaitForChatIdle(
 				world.trace,
 				`ICM continuous chat idle (${expectedMessages} messages)`,
 				Promise.all([settled, driver]).then(() => undefined),
-				60_000,
 			);
 		} catch (error) {
 			const providerRequests = world.provider.requests;

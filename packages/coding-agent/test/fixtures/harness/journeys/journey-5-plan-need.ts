@@ -205,7 +205,7 @@ export async function runJourney5PlanNeedPhase(world: HarnessWorld, session: Age
 		"one report of the two the join needs left the join unsettled and the plan running, with the third probe still in flight",
 	).toEqual({ eastSettled: true, joinSettled: false, southSettled: false, closed: undefined });
 	releaseWest.release();
-	await withDeadline(trace, "J5 need: the plan's result woke the root", done.promise, 60_000);
+	await withDeadline(trace, "J5 need: the plan's result woke the root", done.promise);
 	await withDeadline(trace, "J5 need: root idle", session.waitForForegroundIdle());
 	const plan = planTitled(session, TITLE);
 	const join = plan.nodes[RESULT]?.join;

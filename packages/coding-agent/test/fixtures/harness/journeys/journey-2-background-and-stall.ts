@@ -25,12 +25,6 @@ import {
 import { type HarnessWorld, withDeadline } from "../session-fixture.ts";
 import { verifyEvaluationOccupancy } from "./journey-2-evaluation-occupancy.ts";
 
-/**
- * The real proper-lockfile runs its exclusion and lease logic; only its filesystem is redirected to the
- * active world's virtual fs through the library's own `fs` option, so no lock directory reaches disk.
- * The library's CJS export object is the one production's default import receives, so its functions
- * are rebound in place rather than through an ESM module mock.
- */
 import {
 	assertBatchOk,
 	backgroundTaskIdOf,
@@ -629,7 +623,7 @@ export async function runJourney2BackgroundAndStallPhase(world: HarnessWorld): P
 		const e9Loop = e9Session.continueGoalLoop({ maxTurns: 21, maxStallTurns: 20 });
 		e9Gate.release();
 		await withDeadline(trace, "E9 initial turn", e9Initial);
-		const e9Result = await withDeadline(trace, "E9 goal loop", e9Loop, 300_000);
+		const e9Result = await withDeadline(trace, "E9 goal loop", e9Loop);
 		const e9Snapshot = e9Seen.snapshot;
 		expect(e9Snapshot?.goalState?.goalId, "the loop reaches the aux goal's twenty-first request").toBe("e9-goal");
 		expect(e9Snapshot?.goalState?.progressRevision, "no progress was recorded, so the revision is unchanged").toBe(
@@ -760,7 +754,6 @@ export async function runJourney2BackgroundAndStallPhase(world: HarnessWorld): P
 				trace,
 				`E9 cycle ${cycle}`,
 				e9Session.continueGoalLoop({ maxTurns: 1, maxStallTurns: 20 }),
-				120_000,
 			);
 			expect(result.stopReason, `cycle ${cycle} submits its one root turn`).toBe("max_turns_reached");
 			expect(result.turnsSubmitted, `cycle ${cycle} submits exactly one turn`).toBe(1);
@@ -873,11 +866,11 @@ async function verifyGoalAutoContinueWake(world: HarnessWorld): Promise<void> {
 		},
 	);
 	const warningMark = world.warnings.length;
-	await withDeadline(trace, `${label} start turn`, session.prompt(GOAL), 90_000);
+	await withDeadline(trace, `${label} start turn`, session.prompt(GOAL));
 	// The prompt's own tail arms the wake (its idle scheduling runs before prompt() resolves). A foreground-idle wait here
 	// would block on that armed continuation, which is foreground occupancy, until the port's wall timer fired it with no
 	// pass scripted: the witness waits for the arm itself.
-	await withDeadline(trace, `${label} wake armed`, world.timers.whenArmed(WAKE_OWNER), 90_000);
+	await withDeadline(trace, `${label} wake armed`, world.timers.whenArmed(WAKE_OWNER));
 	// The owner's budget leaves room for exactly one continuation turn: the pass stops at its own charge.
 	const tokensUsed = session.getGoalStateSnapshot()?.tokensUsed ?? 0;
 	const edited = editPersistedGoal(session, { userGoal: GOAL, tokenBudget: tokensUsed + PASS_TOKENS });
@@ -911,8 +904,8 @@ async function verifyGoalAutoContinueWake(world: HarnessWorld): Promise<void> {
 	).toEqual({ fired: 0, passes: 0 });
 	world.faultMatrix.witness("R39", { control: true });
 	expect(world.timers.advance(WAKE_OWNER, 1), `${label}: the last millisecond of the delay fires the wake`).toBe(1);
-	await withDeadline(trace, `${label} pass reached`, passReached.promise, 90_000);
-	await withDeadline(trace, `${label} pass settled`, session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, `${label} pass reached`, passReached.promise);
+	await withDeadline(trace, `${label} pass settled`, session.waitForForegroundIdle());
 	expect(
 		{
 			seen,
@@ -995,8 +988,8 @@ async function verifyWorkerLeaseRenewalFailure(world: HarnessWorld): Promise<voi
 			reply: { content: [{ type: "text", text: "The reader is started." }] },
 		},
 	);
-	await withDeadline(trace, `${label} start turn`, session.prompt("Start the retry limit reader."), 90_000);
-	await withDeadline(trace, `${label} worker held`, workerHeld.promise, 90_000);
+	await withDeadline(trace, `${label} start turn`, session.prompt("Start the retry limit reader."));
+	await withDeadline(trace, `${label} worker held`, workerHeld.promise);
 	const { agentId, laneId } = started;
 	if (agentId === undefined || laneId === undefined) throw new Error(`${label}: no agent or lane id`);
 	const runningAttempts = () =>
@@ -1059,8 +1052,8 @@ async function verifyWorkerLeaseRenewalFailure(world: HarnessWorld): Promise<voi
 		world.timers.advance(LEASE_OWNER, heartbeatMs),
 		`${label}: the next interval fires the heartbeat on the expired lease`,
 	).toBe(1);
-	await withDeadline(trace, `${label} wake reached`, wakeReached.promise, 90_000);
-	await withDeadline(trace, `${label} wake settled`, session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, `${label} wake reached`, wakeReached.promise);
+	await withDeadline(trace, `${label} wake settled`, session.waitForForegroundIdle());
 	const expired = `Attempt '${attemptId}' lease expired.`;
 	expect(
 		{
@@ -1090,7 +1083,6 @@ async function verifyWorkerLeaseRenewalFailure(world: HarnessWorld): Promise<voi
 		trace,
 		`${label} worker idle after its cancellation`,
 		session.backgroundLanes.waitForWorkerAgent(agentId, 60_000),
-		70_000,
 	);
 	expect(
 		{ timedOut: ready.timedOut, status: ready.status },
@@ -1204,8 +1196,8 @@ async function verifyGoalWorkerDeadlineAndQuietHandoff(world: HarnessWorld): Pro
 		},
 	);
 	const warningMark = world.warnings.length;
-	await withDeadline(trace, `${label} dispatch turn`, session.prompt(GOAL), 90_000);
-	await withDeadline(trace, `${label} worker held`, workerHeld.promise, 90_000);
+	await withDeadline(trace, `${label} dispatch turn`, session.prompt(GOAL));
+	await withDeadline(trace, `${label} worker held`, workerHeld.promise);
 	// R29 control: the idle root waits on the bound worker, and its one goal-continuation alarm is that worker's deadline.
 	const waiting = session.getGoalRuntimeSnapshot({ maxStallTurns });
 	const requirement = waiting.goalState?.requirements.find((entry) => entry.id === REQUIREMENT_ID);
@@ -1264,8 +1256,8 @@ async function verifyGoalWorkerDeadlineAndQuietHandoff(world: HarnessWorld): Pro
 		world.timers.advance(WAKE_OWNER, DEFAULT_GOAL_WORKER_WAIT_MS),
 		`${label}: advancing the port by the maximum wait fires the deadline wake`,
 	).toBe(1);
-	await withDeadline(trace, `${label} timeout pass reached`, timeoutRead.promise, 90_000);
-	await withDeadline(trace, `${label} timeout pass settled`, session.waitForForegroundIdle(), 90_000);
+	await withDeadline(trace, `${label} timeout pass reached`, timeoutRead.promise);
+	await withDeadline(trace, `${label} timeout pass settled`, session.waitForForegroundIdle());
 	expect(seen, `${label}: the woken pass runs on the worker wait timeout`).toEqual({
 		action: "continue",
 		reasonCode: "worker_wait_timeout",
@@ -1360,9 +1352,9 @@ async function verifyGoalWorkerDeadlineAndQuietHandoff(world: HarnessWorld): Pro
 	const rootRequestsBefore = rootRequests();
 	try {
 		workerRelease.release();
-		await withDeadline(trace, `${label} handoff posted`, handoffPosted.promise, 90_000);
+		await withDeadline(trace, `${label} handoff posted`, handoffPosted.promise);
 		// The handoff's delivery lease also covers the owner-item flush; idle means that flush has run.
-		await withDeadline(trace, `${label} foreground idle after the handoff`, session.waitForForegroundIdle(), 30_000);
+		await withDeadline(trace, `${label} foreground idle after the handoff`, session.waitForForegroundIdle());
 	} finally {
 		unsubscribe();
 	}
@@ -1390,7 +1382,6 @@ async function verifyGoalWorkerDeadlineAndQuietHandoff(world: HarnessWorld): Pro
 		trace,
 		`${label} worker idle after its report`,
 		session.backgroundLanes.waitForWorkerAgent(agentId, 60_000),
-		70_000,
 	);
 	expect(ready.timedOut, `${label}: the worker settles inside its wait`).toBe(false);
 	expect(ready.status, `${label}: the worker is idle once its resources are released`).toBe("idle");
