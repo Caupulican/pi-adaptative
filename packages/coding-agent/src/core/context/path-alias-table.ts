@@ -1,8 +1,8 @@
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import { escapeRegExp } from "@caupulican/pi-ai";
+import { DRIVE_LETTER_DISPLAY_RE, isAbsoluteAliasPath } from "../../kernel/path-alias-legend.ts";
 import type { AgentMessage } from "../../kernel/types.ts";
-import { DRIVE_LETTER_DISPLAY_RE, isAbsoluteAliasPath } from "../../kernel/utils/paths.ts";
 import { formatPathRelativeToCwdOrAbsolute, resolvePath } from "../../utils/paths.ts";
 import { COMMS_RECORD_VERSION } from "../comms/comms-records.ts";
 import type { PathAliasLegendEntry, PathAliasLegendRecord } from "../comms/host-injection-records.ts";

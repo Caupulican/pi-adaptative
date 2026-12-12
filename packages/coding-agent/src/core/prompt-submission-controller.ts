@@ -646,8 +646,7 @@ export class PromptSubmissionController {
 						if (this.submissionAbort === submissionAbort) this.submissionAbort = undefined;
 					},
 					() => {
-						// Only this foreground owner may hold its stranded queue, before release publishes availability.
-						// Release can synchronously hand input to a new run that has not become a live consumer yet.
+						// Hold stranded input before release can synchronously transfer the lease to a new run.
 						if (
 							submission.lease &&
 							this.deps.foregroundRecovery.ownsSubmission(submission.lease) &&
@@ -669,7 +668,8 @@ export class PromptSubmissionController {
 				failure,
 			);
 		}
-		if (assertBranch && !this.submissionAbort) await this.deps.workState.settlePrompt(signal, assertBranch);
+		if (assertBranch && !this.submissionAbort)
+			await this.deps.workState.settlePrompt(signal, assertBranch, options?.autoContinueGoal);
 		// Reflection takes its own lease after release and must not delay the caller.
 		this.deps.reflectionTurnLifecycle.startDueTurn(options);
 	}

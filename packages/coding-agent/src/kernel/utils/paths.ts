@@ -20,12 +20,6 @@ export {
 	resolveExecutionResource,
 } from "../execution-paths.ts";
 
-export const DRIVE_LETTER_DISPLAY_RE = /^[A-Za-z]:\//;
-/** Alias displays use forward slashes even for paths persisted by a Windows host. */
-export function isAbsoluteAliasPath(path: string): boolean {
-	return path.startsWith("/") || DRIVE_LETTER_DISPLAY_RE.test(path);
-}
-
 /** Portable path labels and search patterns may carry separators from either host. */
 export function normalizeSlashes(value: string): string {
 	return value.replaceAll("\\", "/");

@@ -415,7 +415,7 @@ it.each([0.5, 0.98])(
 			},
 		});
 		const state = { objective: "Investigate the retry count" };
-		const options = { consequence: "medium" } as const;
+		const options = { objectiveId: "goal:retry-count", consequence: "medium" } as const;
 		const evaluated = await plane.evaluate("JEV-004", state, options);
 		expect(evaluated.directive.action).toBe("continue_current_work");
 		const firstRoute = plane.requireCertificate("JEV-004", state, options);

@@ -154,7 +154,7 @@ export async function exerciseWorkerWaitBound(world: HarnessWorld): Promise<void
 
 		// The owner answers the hold: the reply joins the held request, which waits on its worker again for a fresh bound and
 		// is held again when that bound passes with no continuation left.
-		world.systemOne.enterPhase(`${LABEL}-keep-waiting`, {});
+		world.systemOne.enterPhase(`${LABEL}-keep-waiting`, J9_ROOT_JUDGMENTS);
 		world.provider.enqueue("root", text(`${LABEL}-keep-waiting`, J9_ROOT_REPLY));
 		await wait("keep-waiting", session.prompt(KEEP_WAITING));
 		await wait("keep-waiting-idle", session.waitForForegroundIdle());

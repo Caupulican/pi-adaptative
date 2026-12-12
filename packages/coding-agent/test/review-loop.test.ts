@@ -28,6 +28,7 @@ import {
 import { OrchestrationEventStore } from "../src/core/orchestration/event-store.ts";
 import { DurableTaskRuntime } from "../src/core/orchestration/task-runtime.ts";
 import { dispatchFromValue } from "../src/core/orchestration/task-runtime-codecs.ts";
+import type { AttemptRuntimeState } from "../src/core/orchestration/task-runtime-state.ts";
 import { createWorkerResultContract } from "../src/core/orchestration/worker-result-adapter.ts";
 import { planRecordFromValue } from "../src/core/plan/plan-codec.ts";
 import { buildPlanDispatch, tryBuildPlanDispatch } from "../src/core/plan/plan-dispatch.ts";
@@ -482,22 +483,16 @@ describe("Host-tracked two-model iterative review loop", () => {
 					}
 				: {}),
 		});
-		const baseDispatchAttempt = (attemptId: string, taskId: string) => ({
+		const baseDispatchAttempt = (attemptId: string, taskId: string): AttemptRuntimeState => ({
 			attemptId,
 			taskId,
 			dispatch: {
-				schemaVersion: 1 as const,
 				taskId,
-				attemptId,
-				objectiveId: "obj-1",
 				profileId: "impl",
 				instructions: "Implement fix",
-				requiredCapabilities: [],
-				acceptanceCriterionIds: [],
 				resourcePointerIds: [],
-				riskBudget: {},
 			},
-			status: "completed" as const,
+			status: "completed",
 			checkpointIds: [],
 			createdAt: "2026-12-06T00:00:00.000Z",
 			updatedAt: "2026-12-06T00:00:00.000Z",
@@ -991,7 +986,7 @@ describe("Host-tracked two-model iterative review loop", () => {
 		}
 		const linkedNodes = { ...tightPlan.nodes };
 		const linkedTasks: Record<string, ReturnType<typeof baseTask>> = {};
-		const linkedAttempts: Record<string, ReturnType<typeof baseDispatchAttempt>> = {};
+		const linkedAttempts: Record<string, AttemptRuntimeState> = {};
 		for (const [index, item] of nestedWorkNodes.entries()) {
 			const remoteTaskId = `remote-${String(index + 1).padStart(22, "0")}:turn:1`;
 			const attId = `attempt-transfer-${String(index + 1).padStart(2, "0")}${"a".repeat(62)}`;
@@ -1271,7 +1266,7 @@ describe("Host-tracked two-model iterative review loop", () => {
 				},
 				"dispatch",
 			),
-		).toThrow();
+		).toThrow("dispatch.reviewScope is invalid.");
 		const secondRoundPlan: PlanRuntimeState = {
 			...firstRoundPlan,
 			nodes: {
@@ -1321,7 +1316,7 @@ describe("Host-tracked two-model iterative review loop", () => {
 			recoverTaskBearingMailboxTurns: () => {},
 			recoverSessionRootReplies: () => {},
 		} as never);
-		const recovered = coordinator.recoveredRequest(recoverySnapshot.attempts["t-check-v2-a1"] as never);
+		const recovered = coordinator.recoveredRequest(recoverySnapshot.attempts["t-check-v2-a1"]);
 		expect(recovered.reviewOf).toEqual({
 			taskId: "t-work",
 			attemptId: "t-work-a1",
@@ -1775,6 +1770,7 @@ describe("Host-tracked two-model iterative review loop", () => {
 						instructions: `Work ${index}`,
 						resourcePointerIds: [],
 					},
+					`grant-leg-${index}`,
 				);
 				const lease = runtime.leaseAttempt(prepared.attempt.attemptId, "owner-1", 60_000);
 				runtime.startAttempt(prepared.attempt.attemptId, lease.leaseId, lease.fencingToken);

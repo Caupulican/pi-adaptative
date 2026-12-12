@@ -14,7 +14,7 @@ try {
 		bundle: true,
 		platform: "browser",
 		format: "esm",
-		logLevel: "silent",
+		logLevel: "error",
 		outfile: outputPath,
 		plugins: [browserSmokeNodeImportPolicy],
 	});

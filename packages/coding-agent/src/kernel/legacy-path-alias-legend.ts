@@ -18,6 +18,8 @@ import {
 	unchangedMessagePrefix,
 } from "./message-revision.ts";
 import {
+	DRIVE_LETTER_DISPLAY_RE,
+	isAbsoluteAliasPath,
 	type PathAliasLegendEntry as LegacyLegendEntry,
 	PATH_ALIAS_LEGEND_PAUSED_LINE,
 	PATH_ALIAS_LEGEND_RESUMED_LINE,
@@ -28,7 +30,6 @@ import {
 import { PrefixFold } from "./prefix-fold.ts";
 import { readTransientRecordPayload } from "./transient-records.ts";
 import type { AgentMessage } from "./types.ts";
-import { DRIVE_LETTER_DISPLAY_RE, isAbsoluteAliasPath } from "./utils/paths.ts";
 import { isPlainRecord } from "./utils/value-guards.ts";
 
 const PATH_ALIAS_LEGEND_CUSTOM_TYPE = "path_alias_legend";

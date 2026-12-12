@@ -67,7 +67,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/outbox-model.ts` | Finite model of the durable outbox claim-effect-settle protocol. |
 | `kernel/outbox.ts` | Record-before-effect: a durable claim, then the effect, then a durable settle. |
 | `kernel/owner-input-stamp.ts` | Stamps an agent message with the identity of the owner input it carries as a non-enumerable symbol property, and reads that identity back. |
-| `kernel/path-alias-legend.ts` | Canonical model-facing path-alias delta and cumulative frame rendering. |
+| `kernel/path-alias-legend.ts` | Portable path-alias syntax, model-facing deltas and cumulative frame rendering. |
 | `kernel/prefix-fold.ts` | Folds over conversation arrays that resume where they stopped. |
 | `kernel/provider-message-projection.ts` | Retains accepted per-message provider conversion within a single request scope. |
 | `kernel/provider-request-estimator.ts` | (no header comment) |

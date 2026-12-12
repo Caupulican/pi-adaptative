@@ -1,4 +1,10 @@
-/** Canonical model-facing path-alias delta and cumulative frame rendering. */
+/** Portable path-alias syntax, model-facing deltas and cumulative frame rendering. */
+export const DRIVE_LETTER_DISPLAY_RE = /^[A-Za-z]:\//;
+/** Alias displays use forward slashes even for paths persisted by a Windows host. */
+export function isAbsoluteAliasPath(path: string): boolean {
+	return path.startsWith("/") || DRIVE_LETTER_DISPLAY_RE.test(path);
+}
+
 export interface PathAliasLegendEntry {
 	readonly id: string;
 	readonly path: string;

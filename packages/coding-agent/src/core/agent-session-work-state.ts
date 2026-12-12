@@ -99,7 +99,7 @@ export class AgentSessionWorkState {
 	}
 
 	/** Called after prompt release. A detached handoff may need the same lease, so never wait inline for it. */
-	async settlePrompt(signal: AbortSignal, assertBranch: () => void): Promise<void> {
+	async settlePrompt(signal: AbortSignal, assertBranch: () => void, autoContinueGoal = true): Promise<void> {
 		this.cancelSettlement();
 		if (signal.aborted || this.ports.isDisposed()) return;
 		const cancel = () => {
@@ -122,8 +122,10 @@ export class AgentSessionWorkState {
 		const check = async () => {
 			if (!ready()) return;
 			// Recovery can synchronously arm the next turn or change the branch.
-			this.checkOrphanedObjectiveWatchdog();
-			if (!ready()) return;
+			if (autoContinueGoal) {
+				this.checkOrphanedObjectiveWatchdog();
+				if (!ready()) return;
+			}
 			cancel();
 			await this.ports.emitSettled();
 		};

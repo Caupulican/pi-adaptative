@@ -7,8 +7,25 @@
  */
 
 import "./fixtures/harness/builtin-install.ts";
-import { describe, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { canonicalPathScopeIdentity } from "../src/core/autonomy/path-scope.ts";
 import { JOURNEY_1_MODE_BUDGET_MS, runJourney1 } from "./fixtures/harness/journeys/journey-1.ts";
+import { VirtualFileSystem } from "./fixtures/harness/virtual-io.ts";
+
+it.skipIf(process.platform !== "win32")(
+	"resolves the reservation drive spelling in the seeded virtual namespace",
+	() => {
+		const io = new VirtualFileSystem("D:\\harness\\project");
+		const scope = canonicalPathScopeIdentity(io.cwd);
+		expect(io.realpathSync("d:\\")).toBe("D:\\");
+		expect(io.realpathSync(scope)).toBe(io.cwd);
+		io.seed("marker", "held");
+		io.symlinkSync(`${scope}\\marker`, "linked");
+		expect(io.readFileSync("linked", "utf8")).toBe("held");
+		expect(io.existsSync(`${scope}\\absent`)).toBe(false);
+		expect(() => io.realpathSync("e:\\")).toThrow(/ENOENT/);
+	},
+);
 
 describe("Adaptive harness composed journeys", () => {
 	it(

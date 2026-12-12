@@ -348,7 +348,11 @@ export async function runJourney2OrchestrationPhase(world: HarnessWorld): Promis
 	);
 
 	// File-backed root: the checkpoint below reopens it from its session file, as its owner would after a restart.
-	let created = await world.createRootSession("root", { sessionManager: world.createSessionManager() });
+	// This operator drives the bounded cycle manually. The reopened session below uses the normal idle delay.
+	let created = await world.createRootSession("root", {
+		sessionManager: world.createSessionManager(),
+		settings: { autonomy: { goalAutoContinueDelayMs: 60_000 } },
+	});
 	let session = created.session;
 	orchestrationRoot = session;
 	const warnings: string[] = [];

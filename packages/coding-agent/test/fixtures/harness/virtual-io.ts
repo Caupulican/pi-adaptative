@@ -686,17 +686,22 @@ export class VirtualFileSystem {
 		if (!same) throw new Error(`The tree under ${capture.root} does not equal its capture after the restore`);
 	}
 
+	/** Windows scope identities fold drive case. Use the seeded drive spelling for all node and parent keys. */
+	private resolvePath(base: string, value: string): string {
+		const path = resolve(base, value);
+		if (sep !== "\\" || path[1] !== ":" || path[0] === this.cwd[0]) return path;
+		return path[0]!.toLowerCase() === this.cwd[0]!.toLowerCase() ? this.cwd[0] + path.slice(1) : path;
+	}
+
 	path(value: unknown, syscall = "open"): string {
-		if (value instanceof URL) return resolve(fileURLToPath(value));
 		if (typeof value === "number") {
 			const descriptor = this.descriptors.get(value);
 			if (!descriptor) throw ioError("EBADF", String(value), syscall);
 			return descriptor.path;
 		}
-		if (Buffer.isBuffer(value)) return resolve(this.cwd, value.toString());
-		if (typeof value !== "string")
-			throw new TypeError("Virtual path requires string, URL, Buffer or open descriptor");
-		return resolve(this.cwd, value);
+		const path = value instanceof URL ? fileURLToPath(value) : Buffer.isBuffer(value) ? value.toString() : value;
+		if (typeof path !== "string") throw new TypeError("Virtual path requires string, URL, Buffer or open descriptor");
+		return this.resolvePath(this.cwd, path);
 	}
 
 	seed(path: string, value: string): void {
@@ -731,7 +736,7 @@ export class VirtualFileSystem {
 		while (this.nodes.get(path)?.kind === "symlink") {
 			if (seen.has(path)) return undefined;
 			seen.add(path);
-			path = resolve(dirname(path), this.nodes.get(path)?.target ?? "");
+			path = this.resolvePath(dirname(path), this.nodes.get(path)?.target ?? "");
 		}
 		return this.nodes.has(path) ? path : undefined;
 	}
@@ -752,7 +757,7 @@ export class VirtualFileSystem {
 		while (this.nodes.get(current)?.kind === "symlink") {
 			if (seen.has(current)) throw this.failure(kind, "ELOOP", current, syscall);
 			seen.add(current);
-			current = resolve(dirname(current), this.nodes.get(current)?.target ?? "");
+			current = this.resolvePath(dirname(current), this.nodes.get(current)?.target ?? "");
 		}
 		return current;
 	}

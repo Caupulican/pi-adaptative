@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PromptOptions } from "../src/core/agent-session-contracts.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
+import { interfaceText } from "../src/core/language/interface-text.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ModelRouterController } from "../src/core/model-router-controller.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
@@ -38,8 +39,8 @@ async function runToolkitHit(
 	if (!tool) return;
 	for (const message of messages) {
 		if (message.role !== "user") continue;
-		deps.agent.appendMessage(message);
 		deps.persistMessage(message);
+		deps.agent.appendMessage(message);
 	}
 	onDispatched?.();
 	await tool.execute("synthetic-toolkit", { script }, signal);
@@ -101,7 +102,10 @@ function createQueuedHost(
 		pendingMessagesContainer: { clear: vi.fn(), addChild: vi.fn() },
 		activityLane: { announce: vi.fn(), wait: vi.fn(), remove: vi.fn() },
 		extensionRunner: undefined,
-		clipboardQueue: { pending: [] },
+		clipboardQueue: {
+			pendingClipboardImages: [],
+			clipboardImageCounter: 0,
+		} satisfies QueuedMessageHost["clipboardQueue"],
 		clipboardImageStore: undefined,
 		pendingBashComponents: [],
 		compactionQueuedMessages: [],
@@ -308,7 +312,7 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 		await failFixture.controller.sendQueuedMessagesNow();
 
 		expect(failFixture.getEditorText()).toContain("steer me");
-		expect(failFixture.errors).toEqual(["Send now failed: disk full before persistence"]);
+		expect(failFixture.errors).toEqual([interfaceText().queue.sendNowFailed("disk full before persistence", false)]);
 	});
 
 	it("invokes onDispatched without AgentBusyError when admitting a steer while a live consumer streams", async () => {
@@ -601,43 +605,20 @@ describe("QueuedMessageController.sendQueuedMessagesNow & live-consumer steer di
 		try {
 			await session.initializeMemory();
 			const runSendNow = async () => {
-				let editorText = "";
 				let dispatchCount = 0;
-				const errors: string[] = [];
-				const host = {
-					session: {
-						isCompacting: false,
-						get pendingMessageCount() {
-							return session.pendingMessageCount;
+				const { host, controller, getEditorText, errors } = createQueuedHost((text, options) =>
+					session.prompt(text, {
+						...options,
+						onDispatched: () => {
+							dispatchCount += 1;
+							options?.onDispatched?.();
 						},
-						takeQueuedMessages: () => ({ steering: [{ text: "steer me", pasted: [] }], followUp: [] }),
-						abort: session.abort.bind(session),
-						waitForForegroundIdle: session.waitForForegroundIdle.bind(session),
-						prompt: (text: string, options?: PromptOptions) =>
-							session.prompt(text, {
-								...options,
-								onDispatched: () => {
-									dispatchCount += 1;
-									options?.onDispatched?.();
-								},
-							}),
-					},
-					ui: {
-						getEditorText: () => editorText,
-						setEditorText: (value: string) => {
-							editorText = value;
-						},
-						setWorkingMessage: () => {},
-						requestRender: () => {},
-					},
-					compactionQueuedMessages: [],
-					showStatus: () => {},
-					showError: (message: string) => errors.push(message),
-					refreshAutonomyFooterStatus: () => {},
-					setPendingMessagesDisplay: () => {},
-				} as unknown as QueuedMessageHost;
-				await new QueuedMessageController(host).sendQueuedMessagesNow();
-				return { editorText, dispatchCount, errors };
+					}),
+				);
+				host.session.abort = session.abort.bind(session);
+				host.session.waitForForegroundIdle = session.waitForForegroundIdle.bind(session);
+				await controller.sendQueuedMessagesNow();
+				return { editorText: getEditorText(), dispatchCount, errors };
 			};
 
 			appendMode = "pre_commit_error";

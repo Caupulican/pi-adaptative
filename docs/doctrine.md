@@ -669,6 +669,15 @@ reviewed revision or proven commit. A failed remote step preserves the local rec
 trigger a retry of the entire sequence. These checks apply in YOLO.
 Enforced by: packages/coding-agent/src/core/objective-execution/delivery-proof.ts; packages/coding-agent/test/delivery-composition.test.ts
 
+**Send Now restores undelivered input exactly once.** Ordinary and tool-driven turns use the same
+editor and clipboard queue. A known failure before dispatch returns the draft and its pasted ranges.
+A committed or uncertain append, a held input or a withdrawal prevents automatic replay.
+Enforced by: packages/coding-agent/src/modes/interactive/queued-message-controller.ts; packages/coding-agent/test/queued-message-send-now.test.ts
+
+**Manual goal turns stay manual through settlement.** With autoContinueGoal set to false, a detached
+delivery can delay the settled notification but cannot start a new goal cycle through the watchdog.
+Enforced by: packages/coding-agent/src/core/agent-session-work-state.ts; packages/coding-agent/test/harness-long-run-stalls.test.ts
+
 **Paste belongs to the input that initiated it.** Submission, follow-up, session replacement,
 editor replacement, question cancellation and disposal invalidate pending clipboard reads and image resizes. A stale callback
 cannot enqueue data, write an image, insert text or clear a successor's pending submission.
@@ -901,7 +910,8 @@ process knew what its siblings were sending; the census did not measure the coun
 pays for itself, so the ledger records by default and a limit is the owner's choice.
 Enforced by: packages/coding-agent/src/core/provider-admission/gate.ts (only: ESTOP holds non-foreground lanes); packages/coding-agent/src/core/provider-admission/limit-state.ts (maps provider-stated quota resets to usage_window); packages/coding-agent/src/core/provider-admission/request-outcome.ts (classifies usage_window before HTTP 429 congestion); packages/coding-agent/src/core/provider-admission/account-key.ts (resolves OAuth accountId and userId); .github/workflows/ci.yml (Harness journeys step); packages/coding-agent/test/fixtures/harness/journeys/journey-2-orchestration.ts (asserts only R25: a worker waits out a shared limit); packages/coding-agent/test/fixtures/harness/journeys/journey-8-command-code-allowance.ts (asserts exhausted subscription windows hold starts while extra credits stay in balance)
 
-**Queue validation cannot substitute a directory or start an attempt twice.** Fresh worker and
+**Queue validation cannot substitute a directory or start an attempt twice.** Each lease requires
+a prepared attempt with its own execution grant. Fresh worker and
 verifier contracts capture native directory identity before durable dispatch. Queued and resumed
 execution revalidates that identity with bounded cancellation before provider execution; capacity
 and authority are checked again after asynchronous validation. Queue ownership and reload blockers

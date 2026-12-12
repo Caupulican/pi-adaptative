@@ -472,6 +472,18 @@ describe("harness long-run stall and failure regressions", () => {
 		});
 		expect(off).toHaveBeenCalledTimes(4);
 		expect(emitSettled).toHaveBeenCalledOnce();
+
+		// A manually driven goal must stay manual when a detached delivery finishes later.
+		watchdog.mockClear();
+		delivery = true;
+		await work.settlePrompt(new AbortController().signal, () => {}, false);
+		expect(emitSettled).toHaveBeenCalledOnce();
+		delivery = false;
+		work.backgroundChanged();
+		await Promise.resolve();
+		expect(watchdog).not.toHaveBeenCalled();
+		expect(emitSettled).toHaveBeenCalledTimes(2);
+		expect(off).toHaveBeenCalledTimes(5);
 	});
 
 	it("keeps a detached tool busy and queues notices until its result, even under an owned lease", async () => {
