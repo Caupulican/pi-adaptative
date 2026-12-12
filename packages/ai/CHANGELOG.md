@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Pi and provider selection now share the same list of thinking levels and effort order.
+
 ## [0.105.29] - 2026-12-12
 
 ### Added

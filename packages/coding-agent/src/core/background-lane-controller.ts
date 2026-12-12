@@ -103,7 +103,7 @@ import type {
 	WorkerGrantSummary,
 } from "./delegation/worker-agent-control.ts";
 import { WorkerAttemptWaits } from "./delegation/worker-attempt-waits.ts";
-import { stepDownThinkingLevel } from "./delegation/worker-authority-resolver.ts";
+import { stepDownThinkingLevel, workerForegroundLevel } from "./delegation/worker-authority-resolver.ts";
 import { WorkerConversationStore } from "./delegation/worker-conversation-store.ts";
 import { WorkerDelegationController } from "./delegation/worker-delegation-controller.ts";
 import type { WorkerDelegationRequest, WorkerFanoutAdmissionMember } from "./delegation/worker-delegation-request.ts";
@@ -1705,10 +1705,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 	 * guessed provider.
 	 */
 	resolveModelSpec(rawModel?: string): { provider: string; modelId: string; thinkingLevel?: string } {
-		const fgThinking = this.deps.getForegroundThinkingLevel
-			? String(this.deps.getForegroundThinkingLevel())
-			: undefined;
-
+		const fgThinking = this.deps.getForegroundThinkingLevel?.();
 		const reference = rawModel?.trim();
 		if (!reference) {
 			// A bot with no model named runs on what a worker would (the owner's worker profile, else the subscription-routed
@@ -1717,7 +1714,7 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			if (!current) throw new Error("No model is selected: give the model as <provider>/<model>.");
 			const level =
 				fgThinking !== undefined && isOrchestrationThinkingLevel(fgThinking)
-					? resolveModelThinkingLevel(current, stepDownThinkingLevel(fgThinking))
+					? resolveModelThinkingLevel(current, stepDownThinkingLevel(workerForegroundLevel(current, fgThinking)))
 					: fgThinking;
 			return { provider: current.provider, modelId: current.id, thinkingLevel: level };
 		}
@@ -1735,10 +1732,11 @@ export class BackgroundLaneController implements WorkerAgentControlPort {
 			? authenticated
 			: resolveCliModel({ cliModel: reference, modelRegistry: registry });
 		if (!resolved.model) throw new Error(resolved.error ?? `Model "${reference}" not found.`);
+		const fallback = resolved.model.defaultThinkingLevel ?? fgThinking;
 		return {
 			provider: resolved.model.provider,
 			modelId: resolved.model.id,
-			thinkingLevel: resolved.thinkingLevel ?? resolved.model.defaultThinkingLevel ?? fgThinking,
+			thinkingLevel: resolved.thinkingLevel ?? (fallback && workerForegroundLevel(resolved.model, fallback)),
 		};
 	}
 

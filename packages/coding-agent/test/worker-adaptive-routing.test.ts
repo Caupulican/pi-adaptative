@@ -6,9 +6,10 @@ import { expect, it } from "vitest";
 import { parseAntigravityModels } from "../../ai/src/utils/antigravity.ts";
 import { resolveExpertBinding } from "../src/core/adaptive/execution-ports.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { BackgroundLaneController } from "../src/core/background-lane-controller.ts";
 import { NativeProviderRegistry } from "../src/core/collaboration/native-provider.ts";
 import { normalizeNativeProviderSelection } from "../src/core/collaboration/native-selection.ts";
-import { resolveWorkerAuthority } from "../src/core/delegation/worker-authority-resolver.ts";
+import { resolveWorkerAuthority, workerForegroundLevel } from "../src/core/delegation/worker-authority-resolver.ts";
 import { buildWorkerUserPromptParts } from "../src/core/delegation/worker-runner.ts";
 import { CapacityExhaustedError, ExpertCapacityService } from "../src/core/expert-routing/capacity.ts";
 import {
@@ -27,6 +28,27 @@ import { ExpertSelectionService } from "../src/core/expert-routing/service.ts";
 import { ModelAdaptationStore } from "../src/core/models/adaptation-store.ts";
 import { compileWorkerModelPinPolicy } from "../src/core/orchestration/worker-model-pins.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
+
+it("keeps persistent opt-in for implicit and named bot dispatch", () => {
+	const model = {
+		...new ScriptedProvider().model("astra"),
+		api: "openai-codex-responses" as const,
+		provider: "openai-codex",
+		reasoning: true,
+		thinkingLevelMap: { persistent: "disabled" },
+	};
+	const lanes: BackgroundLaneController = Object.assign(Object.create(BackgroundLaneController.prototype), {
+		previewWorkerModel: () => model,
+		deps: {
+			getForegroundThinkingLevel: () => "persistent",
+			getModelRegistry: () => ({ getAvailable: () => [model], hasConfiguredAuth: () => true }),
+		},
+	});
+	expect(lanes.resolveModelSpec().thinkingLevel).toBe("low");
+	expect(lanes.resolveModelSpec("astra").thinkingLevel).toBe("medium");
+	expect(lanes.resolveModelSpec("astra:persistent").thinkingLevel).toBe("persistent");
+	expect(workerForegroundLevel(model, "persistent", "inherit")).toBe("persistent");
+});
 
 it("selects an admitted preset in the same Flash family for a deep assignment", () => {
 	const catalog = Object.fromEntries(

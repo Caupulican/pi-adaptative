@@ -80,8 +80,24 @@ export type KnownImagesProvider = "openrouter";
 
 export type ImagesProvider = KnownImagesProvider | string;
 
-export type ThinkingLevel = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
-export type ModelThinkingLevel = "off" | ThinkingLevel;
+export const VALID_THINKING_LEVELS = [
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+	"ultra",
+	"persistent",
+] as const;
+export type ModelThinkingLevel = (typeof VALID_THINKING_LEVELS)[number];
+export type ThinkingLevel = Exclude<ModelThinkingLevel, "off">;
+
+// Persistent is a mode, never a stronger effort to pick when clamping or escalating.
+export const RANKED_THINKING_LEVELS: readonly ModelThinkingLevel[] = VALID_THINKING_LEVELS.filter(
+	(level) => level !== "persistent",
+);
 export type ThinkingLevelMap = Partial<Record<ModelThinkingLevel, string | null>>;
 
 /** Token budgets for each thinking level (token-based providers only) */

@@ -1,4 +1,10 @@
-import type { Api, Model, ModelServiceTier, ModelThinkingLevel } from "./types.ts";
+import {
+	type Api,
+	type Model,
+	type ModelServiceTier,
+	type ModelThinkingLevel,
+	RANKED_THINKING_LEVELS,
+} from "./types.ts";
 
 /** Scheduling entitlement comes from exact advertised metadata, not a model-name heuristic. */
 export function isModelServiceTierAdvertised<TApi extends Api>(
@@ -8,17 +14,6 @@ export function isModelServiceTierAdvertised<TApi extends Api>(
 ): boolean {
 	return serviceTiers?.some((candidate) => candidate.id === tier) ?? false;
 }
-
-const EXTENDED_THINKING_LEVELS: ModelThinkingLevel[] = [
-	"off",
-	"minimal",
-	"low",
-	"medium",
-	"high",
-	"xhigh",
-	"max",
-	"ultra",
-];
 
 /** Persistent is an explicit Codex mode, outside the ranked effort fallback order. */
 export function supportsPersistentThinking<TApi extends Api>(model: Model<TApi>): boolean {
@@ -33,7 +28,7 @@ export function supportsPersistentThinking<TApi extends Api>(model: Model<TApi>)
 export function getSupportedThinkingLevels<TApi extends Api>(model: Model<TApi>): ModelThinkingLevel[] {
 	if (!model.reasoning) return ["off"];
 
-	const levels = EXTENDED_THINKING_LEVELS.filter((level) => {
+	const levels = RANKED_THINKING_LEVELS.filter((level) => {
 		const mapped = model.thinkingLevelMap?.[level];
 		if (mapped === null) return false;
 		if (level === "xhigh" || level === "max" || level === "ultra") return mapped !== undefined;
@@ -51,15 +46,15 @@ export function clampThinkingLevel<TApi extends Api>(
 	if (availableLevels.includes(level)) return level;
 
 	if (level === "persistent") return resolveModelThinkingLevel(model, undefined);
-	const requestedIndex = EXTENDED_THINKING_LEVELS.indexOf(level);
+	const requestedIndex = RANKED_THINKING_LEVELS.indexOf(level);
 	if (requestedIndex === -1) return "off";
 
-	for (let index = requestedIndex; index < EXTENDED_THINKING_LEVELS.length; index++) {
-		const candidate = EXTENDED_THINKING_LEVELS[index];
+	for (let index = requestedIndex; index < RANKED_THINKING_LEVELS.length; index++) {
+		const candidate = RANKED_THINKING_LEVELS[index];
 		if (availableLevels.includes(candidate)) return candidate;
 	}
 	for (let index = requestedIndex - 1; index >= 0; index--) {
-		const candidate = EXTENDED_THINKING_LEVELS[index];
+		const candidate = RANKED_THINKING_LEVELS[index];
 		if (availableLevels.includes(candidate)) return candidate;
 	}
 	return "off";

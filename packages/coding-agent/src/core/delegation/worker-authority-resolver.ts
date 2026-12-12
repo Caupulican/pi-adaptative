@@ -303,6 +303,17 @@ export function bindCompiledWorker(
 	return { ok: true, shipment: { ...shipment, botSoul: checked.soul } };
 }
 
+/** Only explicit inheritance carries a long-running foreground mode into a fresh worker or bot. */
+export function workerForegroundLevel(
+	model: Model<Api>,
+	level: OrchestrationThinkingLevel | undefined,
+	policy: WorkerThinkingPolicy = DEFAULT_WORKER_DELEGATION_THINKING,
+): OrchestrationThinkingLevel {
+	return level !== undefined && (level !== "persistent" || policy === "inherit")
+		? level
+		: resolveModelThinkingLevel(model, undefined);
+}
+
 /**
  * One notch below `level` on the orchestration thinking ladder. `off` stays off (reasoning is
  * disabled, not merely low) and `minimal` is the floor, so stepping down never turns reasoning off
@@ -534,17 +545,11 @@ function selectModelBinding(
 			fallbacks: [],
 		};
 	}
-	// Only an explicit inheritance policy carries a long-running foreground mode into a fresh worker.
-	function workerForegroundLevel(model: Model<Api>): OrchestrationThinkingLevel {
-		if (foregroundThinkingPolicy !== "inherit" && foregroundThinkingLevel === "persistent")
-			return resolveModelThinkingLevel(model, undefined);
-		return foregroundThinkingLevel ?? resolveModelThinkingLevel(model, undefined);
-	}
 	// Routing applies only to a fresh worker nothing has bound: no pin, no authority model, no
 	// profile binding. An authored choice is never moved to another account.
 	if (!authority?.model && !base && foregroundModel) {
 		const role = defaultWorkerRole(authority, base);
-		const inherited = workerForegroundLevel(foregroundModel);
+		const inherited = workerForegroundLevel(foregroundModel, foregroundThinkingLevel, foregroundThinkingPolicy);
 		const routeInput = {
 			foregroundModel,
 			routing: accountRouting,
@@ -640,7 +645,7 @@ function selectModelBinding(
 	// Only the branch that copies the FOREGROUND level is subject to the thinking policy: an
 	// authority pin and a profile binding are authored choices and stay exactly as written.
 	const inheritedFromForeground = (): OrchestrationThinkingLevel => {
-		const level = workerForegroundLevel(foregroundModel!);
+		const level = workerForegroundLevel(foregroundModel!, foregroundThinkingLevel, foregroundThinkingPolicy);
 		if (foregroundThinkingPolicy === "inherit") return resolveModelThinkingLevel(foregroundModel!, level);
 		return resolveModelThinkingLevel(foregroundModel!, stepDownThinkingLevel(level));
 	};

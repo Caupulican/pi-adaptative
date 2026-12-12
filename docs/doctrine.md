@@ -879,7 +879,9 @@ the existing containment checks to refuse.
 Enforced by: packages/coding-agent/src/core/delegation/worker-lane-isolation.ts; packages/coding-agent/src/core/worktree-sync/worker-lane.ts; packages/coding-agent/test/worker-lane-isolation-relocation.test.ts
 
 **A fresh, unpinned worker runs on another account than the foreground when one is authenticated,
-and inherits the foreground thinking level one notch down; authored choices are never moved.**
+and inherits the foreground effort one notch down. Authored choices stay fixed.**
+Persistent has no effort rank. A fresh worker or bot uses the model's ordinary effort policy
+unless its assignment requests Persistent or its worker policy explicitly says `inherit`.
 Routing (`workerDelegation.account`, default `other`) takes the first candidate of
 `routeProviders` (`provider` or `provider/modelId`), then every other authenticated provider in
 catalog order, skipping the foreground's provider, models lacking background-lane capability (`backgroundLanesEnabled`), exhausted models and accounts with a live

@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Background bots now use their normal effort when a foreground Astra session is in Persistent mode. They can still request Persistent explicitly.
+
 ## [0.105.29] - 2026-12-12
 
 ### Added
