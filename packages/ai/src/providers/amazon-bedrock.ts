@@ -1234,8 +1234,7 @@ function buildAdditionalModelRequestFields(
 	}
 
 	if (isAnthropicClaudeModel(model)) {
-		// GovCloud Bedrock currently rejects the Claude thinking.display field.
-		// Omit it there until the GovCloud Converse schema catches up.
+		// GovCloud Converse rejects Claude’s thinking.display field.
 		const display = isGovCloudBedrockTarget(model, options) ? undefined : (options.thinkingDisplay ?? "summarized");
 		const result: Record<string, DocumentType> = supportsAdaptiveThinking(model.id, model.name)
 			? {
