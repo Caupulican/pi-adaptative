@@ -5,17 +5,18 @@
 
 const ENABLED = process.env.PI_TIMING === "1";
 const timings: Array<{ label: string; ms: number }> = [];
-let lastTime = Date.now();
+let lastTime = 0;
 
 export function resetTimings(): void {
 	if (!ENABLED) return;
 	timings.length = 0;
-	lastTime = Date.now();
+	lastTime = 0;
+	time("process before main");
 }
 
 export function time(label: string): void {
 	if (!ENABLED) return;
-	const now = Date.now();
+	const now = Math.round(performance.now());
 	timings.push({ label, ms: now - lastTime });
 	lastTime = now;
 }

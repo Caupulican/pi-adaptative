@@ -7809,7 +7809,8 @@ export async function runRpcHost(
 	script: {
 		readonly trigger: "sigterm" | "stdin-end" | "output-failure";
 		readonly disposeFails?: boolean;
-		readonly flushNeverResolves?: boolean;
+		/** A stalled stdout flush, bounded by the real host on the supplied clock. */
+		readonly stalledFlush?: TimerPort;
 		/**
 		 * With the SIGTERM trigger: the dispose's completion holds until the scenario releases it. While it holds, `input-end` ends the input,
 		 * and `output-failures` invokes the registered output-failure handler twice (handler lifetime and idempotence: the host stays registered, nothing exits and the cleanup is not restarted). It does NOT drive two real queued writes through the output guard, which the injected writer replaces.
@@ -7895,9 +7896,10 @@ export async function runRpcHost(
 			arrival = createBarrier();
 			arrived.release();
 		},
+		flushWatchdog: script.stalledFlush,
 		flushStdout: () => {
 			flushRequests++;
-			return script.flushNeverResolves ? new Promise<void>(() => {}) : Promise.resolve();
+			return script.stalledFlush ? new Promise<void>(() => {}) : Promise.resolve();
 		},
 		waitForStdoutBackpressure: async () => {},
 		stderr: (text) => {

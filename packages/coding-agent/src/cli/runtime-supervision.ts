@@ -10,6 +10,7 @@ import {
 	type StableSelfLaunchTarget,
 } from "../core/process-matrix/self-launch-target.ts";
 import { type RuntimeChild, RuntimeSupervisor } from "../core/runtime-supervisor.ts";
+import { printTimings, time } from "../core/timings.ts";
 import { writeFileAtomicSync } from "../core/util/atomic-file.ts";
 import { acquireWorkRun, getWorkTenantDir } from "../utils/work-directory.ts";
 import { RuntimeArtifactStore, type RuntimeOrigin } from "./runtime-artifact-store.ts";
@@ -74,6 +75,8 @@ export async function superviseInteractiveRuntime(args: readonly string[]): Prom
 	const stopping = () => supervisor?.stop();
 	try {
 		const initial = await store.capture();
+		time("supervisor runtime capture");
+		printTimings();
 		supervisor = new RuntimeSupervisor({
 			capture: () => store.capture(),
 			retire: (artifact) => store.retire(artifact),

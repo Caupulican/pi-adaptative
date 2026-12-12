@@ -104,7 +104,7 @@ export function buildClampedSimpleOptions<TApi extends Api>(
 	clampedReasoning: ReturnType<typeof clampThinkingLevel> | undefined;
 } {
 	const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
-	const reasoning = options?.reasoning ?? defaultReasoning;
+	const reasoning = options?.reasoning ?? (defaultReasoning === "persistent" ? undefined : defaultReasoning);
 	return {
 		base: buildBaseOptions(model, options, apiKey),
 		clampedReasoning: reasoning ? clampThinkingLevel(model, reasoning) : undefined,
@@ -518,11 +518,16 @@ export class SequentialContent {
 	}
 }
 
+export function mapCappedOpenAIEffort(level: SimpleStreamOptions["reasoning"]) {
+	if (level === "off" || level === "persistent") return undefined;
+	return level === "ultra" ? "max" : level;
+}
+
 export function mapStandardThinkingEffort(
 	model: Pick<Model<Api>, "thinkingLevelMap">,
-	level: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | undefined,
+	level: SimpleStreamOptions["reasoning"],
 ): string {
-	const mapped = level ? model.thinkingLevelMap?.[level] : undefined;
+	const mapped = level && level !== "persistent" ? model.thinkingLevelMap?.[level] : undefined;
 	if (typeof mapped === "string") return mapped;
 	if (level === "minimal" || level === "low") return "low";
 	if (level === "medium") return "medium";

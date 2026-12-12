@@ -13,6 +13,7 @@ import {
 	buildClampedSimpleOptions,
 	completeAssistantStream,
 	createAssistantMessage,
+	mapCappedOpenAIEffort,
 	markProviderTransportPreWire,
 	propagateProviderTransportGuard,
 	requireProviderApiKey,
@@ -79,8 +80,7 @@ export const streamSimpleAzureOpenAIResponses: StreamFunction<"azure-openai-resp
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream => {
 	const { base, clampedReasoning } = buildClampedSimpleOptions(model, options);
-	const reasoningEffort =
-		clampedReasoning === "off" ? undefined : clampedReasoning === "ultra" ? "max" : clampedReasoning;
+	const reasoningEffort = mapCappedOpenAIEffort(clampedReasoning);
 
 	return streamAzureOpenAIResponses(
 		model,

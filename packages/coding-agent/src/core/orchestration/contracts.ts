@@ -22,6 +22,7 @@ import { DEFAULT_MAX_BYTES } from "../../kernel/utils/truncate.ts";
 import type { JsonObject, JsonValue, WorkerReportProgress } from "../autonomy/contracts.ts";
 import { HARNESS_CAPABILITIES, type HarnessCapability } from "../capability-contract.ts";
 import { renderTaskBrief, type TaskBrief } from "../comms/comms-records.ts";
+import { VALID_THINKING_LEVELS } from "../thinking-level.ts";
 import { isPlainRecord, isPositiveSafeInteger } from "../util/value-guards.ts";
 import type { WorkerContextForkReference } from "./worker-context-fork-reference.ts";
 
@@ -104,16 +105,7 @@ export const WORKER_ROLES = [
 ] as const;
 export type WorkerRole = (typeof WORKER_ROLES)[number];
 
-export const ORCHESTRATION_THINKING_LEVELS = [
-	"off",
-	"minimal",
-	"low",
-	"medium",
-	"high",
-	"xhigh",
-	"max",
-	"ultra",
-] as const;
+export const ORCHESTRATION_THINKING_LEVELS = VALID_THINKING_LEVELS;
 export type OrchestrationThinkingLevel = (typeof ORCHESTRATION_THINKING_LEVELS)[number];
 
 export interface OrchestrationModelBinding {

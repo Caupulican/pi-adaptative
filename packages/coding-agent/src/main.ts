@@ -1054,19 +1054,16 @@ export async function main(args: string[], options?: MainOptions) {
 			verbose: parsed.verbose,
 			hasHumanAudience: hasHumanUI,
 		});
-		if (nativePiRuntime.active) {
-			await interactiveMode.init();
-			await nativePiRuntime.activate();
-		}
+		await interactiveMode.init();
+		if (nativePiRuntime.active) await nativePiRuntime.activate();
+		time("interactiveMode.init");
+		printTimings();
 		const stopInteractive = async () => {
 			await interactiveMode.stopStartupTools();
 			interactiveMode.stop();
 			stopThemeWatcher();
 		};
 		if (startupBenchmark) {
-			await interactiveMode.init();
-			time("interactiveMode.init");
-			printTimings();
 			await stopInteractive();
 			if (process.stdout.writableLength > 0) {
 				await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
@@ -1078,11 +1075,9 @@ export async function main(args: string[], options?: MainOptions) {
 			return;
 		}
 
-		await interactiveMode.init();
 		// The registered resource retains and joins startup in the background and reports through its
 		// diagnostic channel; remote discovery never delays owner input.
 		await ciEvents?.start(session, runtime);
-		printTimings();
 		if (!options?.extensionFactories?.length) {
 			await bindInteractiveRuntimeRestart(runtime, stopInteractive);
 		}

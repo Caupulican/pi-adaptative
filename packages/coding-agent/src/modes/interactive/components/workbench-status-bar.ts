@@ -78,6 +78,7 @@ export function thinkingMeter(level: string): { text: string; width: number } {
 	const matched = THINKING_METER_LEVELS.indexOf(level as (typeof THINKING_METER_LEVELS)[number]);
 	const active = level === "off" || level === "none" ? 0 : matched >= 0 ? matched + 1 : total;
 	const paint = theme.getThinkingBorderColor(level as Parameters<typeof theme.getThinkingBorderColor>[0]);
+	if (level === "persistent") return { text: paint(level), width: visibleWidth(level) };
 	const bar = `${paint("█".repeat(active))}${theme.fg("dim", "░".repeat(total - active))}`;
 	return { text: `${bar} ${paint(level)}`, width: total + 1 + visibleWidth(level) };
 }

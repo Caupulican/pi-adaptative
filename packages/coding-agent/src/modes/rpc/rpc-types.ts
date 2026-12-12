@@ -13,6 +13,7 @@ import type { HumanInputAnswer, HumanInputPresentationRequest } from "../../core
 import type { OwnerTextRange } from "../../core/learning/owner-evidence-ledger.ts";
 import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import type { SlashCommandInfo } from "../../core/slash-commands.ts";
+import { isValidThinkingLevel } from "../../core/thinking-level.ts";
 import type { BashResult } from "../../core/tools/schemas/bash.ts";
 import type { AgentMessage, ThinkingLevel } from "../../kernel/index.ts";
 import type { CompactionResult } from "../../kernel/node.ts";
@@ -128,17 +129,7 @@ export function decodeRpcCommand(record: unknown): RpcCommand | undefined {
 			if (typeof record.provider !== "string" || typeof record.modelId !== "string") return undefined;
 			break;
 		case "set_thinking_level":
-			if (
-				record.level !== "off" &&
-				record.level !== "minimal" &&
-				record.level !== "low" &&
-				record.level !== "medium" &&
-				record.level !== "high" &&
-				record.level !== "xhigh" &&
-				record.level !== "max" &&
-				record.level !== "ultra"
-			)
-				return undefined;
+			if (!isValidThinkingLevel(record.level)) return undefined;
 			break;
 		case "set_steering_mode":
 		case "set_follow_up_mode":

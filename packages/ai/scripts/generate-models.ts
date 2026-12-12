@@ -403,9 +403,11 @@ function codexThinkingLevelMap(entry: CodexCatalogueModel): NonNullable<Model<Ap
 		if (levels.has(level)) map[level] = level;
 	}
 	if (levels.has("ultra")) {
-		const others = entry.supported_reasoning_levels.filter((level) => level !== "ultra");
+		const others = entry.supported_reasoning_levels.filter((level) => level !== "ultra" && level !== "persistent");
 		map.ultra = entry.multi_agent_reasoning_effort ?? (levels.has("max") ? "max" : others.at(-1) ?? "medium");
 	}
+	// Codex keeps the explicit local mode and sends its distinct Responses wire effort.
+	if (levels.has("persistent")) map.persistent = "disabled";
 	return map;
 }
 

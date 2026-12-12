@@ -148,8 +148,12 @@ export function resolveHostTurnThinkingLevel(
 	effortMap?: ReasoningEffortMap,
 ): ModelThinkingLevel {
 	const sessionRank = rank(sessionLevel);
-	if (sessionRank < 0 || setting === "inherit") return sessionLevel;
+	if (setting === "inherit") return sessionLevel;
 	const levels = supportedLevels && supportedLevels.length > 0 ? supportedLevels : REASONING_LADDER;
+	// Persistent has no effort rank, so only an explicit ranked request can replace it.
+	if (sessionLevel === "persistent" && setting !== undefined && rank(setting) >= 0)
+		return supportedAtOrBelow(rank(setting), levels);
+	if (sessionRank < 0) return sessionLevel;
 	const desiredRank =
 		setting === undefined
 			? Math.min(sessionRank, Math.max(rank(oneRungBelow(sessionLevel, levels, effortMap)), rank(DEFAULT_FLOOR)))

@@ -28,11 +28,10 @@ import {
 	type FleetLocalStartPort,
 	LOCAL_START_RUNTIME_REPLACING,
 } from "../fleet/local-admit.ts";
-import type { WorkerExecutionAuthorityContract } from "../orchestration/contracts.ts";
-import {
-	ORCHESTRATION_THINKING_LEVELS,
-	type OrchestrationThinkingLevel,
-	type WorkerRole,
+import type {
+	OrchestrationThinkingLevel,
+	WorkerExecutionAuthorityContract,
+	WorkerRole,
 } from "../orchestration/contracts.ts";
 import { type AttemptRuntimeState, isLeasedOrRunningAttemptStatus } from "../orchestration/task-runtime-state.ts";
 import { awaitWorkerStartSettlement, type WorkerModelMove } from "./worker-credential-health.ts";
@@ -40,6 +39,7 @@ import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import { workerPreflightSignal } from "./worker-directory-admission.ts";
 import type { WorkerDispatchWaitState } from "./worker-dispatch-scheduler.ts";
 import { authorityDigest, type RerunPlacement } from "./worker-escalation.ts";
+import { nextThinkingLevel } from "./worker-escalation-policy.ts";
 import type { ResolvedWorkerProfilePreset } from "./worker-profile-resolver.ts";
 
 /** Prepared fleet dispatches held at once; a dispatch prepared past it is refused until one is admitted or released. */
@@ -126,8 +126,7 @@ interface PreparedDispatch<A> {
 
 /** One thinking level above `level` (the highest stays); `off` is the base when the previous level is unknown. */
 function raisedThinking(level: OrchestrationThinkingLevel | undefined): OrchestrationThinkingLevel {
-	const index = ORCHESTRATION_THINKING_LEVELS.indexOf(level ?? "off");
-	return ORCHESTRATION_THINKING_LEVELS[Math.min(ORCHESTRATION_THINKING_LEVELS.length - 1, index + 1)] ?? "off";
+	return nextThinkingLevel(level, undefined) ?? level ?? "off";
 }
 
 /** Resolve a review or rerun location against the session root. */

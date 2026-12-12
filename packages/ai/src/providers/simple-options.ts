@@ -33,10 +33,15 @@ export function buildBaseOptions(_model: Model<Api>, options?: SimpleStreamOptio
 	};
 }
 
-export function clampReasoning(
-	effort: ThinkingLevel | undefined,
-): Exclude<ThinkingLevel, "xhigh" | "max" | "ultra"> | undefined {
-	return effort === "xhigh" || effort === "max" || effort === "ultra" ? "high" : effort;
+export function clampReasoning(effort: ThinkingLevel | undefined): keyof ThinkingBudgets | undefined {
+	return effort === "xhigh" || effort === "max" || effort === "ultra" || effort === "persistent" ? "high" : effort;
+}
+
+const defaultBudgets = { minimal: 1024, low: 2048, medium: 8192, high: 16384 };
+
+export function thinkingBudgetForLevel(effort: ThinkingLevel, budgets?: ThinkingBudgets): number {
+	const level = clampReasoning(effort)!;
+	return budgets?.[level] ?? defaultBudgets[level];
 }
 
 export function adjustMaxTokensForThinking(
@@ -46,17 +51,8 @@ export function adjustMaxTokensForThinking(
 	reasoningLevel: ThinkingLevel,
 	customBudgets?: ThinkingBudgets,
 ): { maxTokens: number; thinkingBudget: number } {
-	const defaultBudgets: ThinkingBudgets = {
-		minimal: 1024,
-		low: 2048,
-		medium: 8192,
-		high: 16384,
-	};
-	const budgets = { ...defaultBudgets, ...customBudgets };
-
 	const minOutputTokens = 1024;
-	const level = clampReasoning(reasoningLevel)!;
-	let thinkingBudget = budgets[level]!;
+	let thinkingBudget = thinkingBudgetForLevel(reasoningLevel, customBudgets);
 	const maxTokens =
 		baseMaxTokens === undefined ? modelMaxTokens : Math.min(baseMaxTokens + thinkingBudget, modelMaxTokens);
 

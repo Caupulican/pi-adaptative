@@ -7,9 +7,10 @@ import type { HostRequirementChecks } from "../goals/session-requirement-check.t
 import type { ModelRegistry } from "../model-registry.ts";
 import type { OutcomeRankQuery } from "../models/outcome-ledger-store.ts";
 import { notifyActivity } from "../observer-dispatch.ts";
-import { ORCHESTRATION_THINKING_LEVELS, type OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
+import type { OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
 import type { DurableTaskRuntime } from "../orchestration/task-runtime.ts";
 import type { ResolvedWorkerOutcomeSettings } from "../settings/worker-outcome-settings.ts";
+import { RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import { isMeteredAttemptSpend } from "./request-cost-bounds.ts";
 import { WorkerEscalation } from "./worker-escalation.ts";
 import { type Outcome, subscribeOutcomes } from "./worker-outcome.ts";
@@ -136,8 +137,9 @@ export class WorkerOutcomeFollowUp {
 	private thinkingCeiling(modelRef: string): OrchestrationThinkingLevel | undefined {
 		const [provider, ...rest] = modelRef.split("/");
 		const model = provider && rest.length > 0 ? this.deps.models.find(provider, rest.join("/")) : undefined;
-		const highest = model ? getSupportedThinkingLevels(model).at(-1) : undefined;
-		return ORCHESTRATION_THINKING_LEVELS.find((level) => level === highest);
+		if (!model) return undefined;
+		const supported = getSupportedThinkingLevels(model);
+		return RANKED_THINKING_LEVELS.findLast((level) => supported.includes(level));
 	}
 
 	private follow(outcome: Outcome, action: (() => Promise<void>) | undefined): Promise<void> | undefined {

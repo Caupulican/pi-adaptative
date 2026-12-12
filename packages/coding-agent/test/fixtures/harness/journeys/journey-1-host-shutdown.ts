@@ -14,6 +14,7 @@ import { verifyModeWitnesses } from "../mode-witnesses.ts";
 import { calls, createBarrier, text } from "../scripted-provider.ts";
 import {
 	discardScanBoundsExpected,
+	HarnessOwnerTimers,
 	type HarnessWorld,
 	holdAssistantMessageEnd,
 	holdCompactionSummary,
@@ -31,6 +32,7 @@ import {
 	SDK_CONSTRUCTION_FAILURE_EXPECTED,
 	SIGNAL_CLOSING_WARNING,
 	SIGNAL_RESUME_COMMAND,
+	settlementState,
 	withDeadline,
 } from "../session-fixture.ts";
 import { disposeThroughClosingGrace } from "../shutdown-clock.ts";
@@ -1386,7 +1388,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const rpcSigterm = await runRpcHost(world, trace, {
 		trigger: "sigterm",
 		disposeFails: false,
-		flushNeverResolves: false,
 	});
 	expect(rpcSigterm.startupErrors, "the RPC host starts without an error").toEqual([]);
 	expect(
@@ -1412,7 +1413,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const rpcSigtermFails = await runRpcHost(world, trace, {
 		trigger: "sigterm",
 		disposeFails: true,
-		flushNeverResolves: false,
 	});
 	expect(rpcSigtermFails.stderr, "a failing dispose reports every cause on stderr, once").toEqual([
 		"RPC shutdown failed: dispose failed (cleanup a; cleanup b)\n",
@@ -1424,20 +1424,29 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	).toEqual(["warning"]);
 	expect(rpcSigtermFails.sinkWarnings, "a failing dispose still releases the stream").toEqual([RPC_LATE_WARNING]);
 	world.faultMatrix.witness("R42", { control: false });
-	const rpcFlushBound = await runRpcHost(world, trace, {
-		trigger: "sigterm",
-		disposeFails: false,
-		flushNeverResolves: true,
-	});
+	const stalledFlush = new HarnessOwnerTimers(false, 0);
+	const flushing = runRpcHost(world, trace, { trigger: "sigterm", stalledFlush });
+	const delayMs = await Promise.race([stalledFlush.whenArmed(), flushing.then(() => undefined)]);
+	if (delayMs === undefined) throw new Error("RPC exited without arming the stalled flush deadline");
+	// Finish the host's shutdown even if the configured bound changed, then check the observed deadline.
+	const firedEarly = stalledFlush.advance(delayMs - 1);
+	const beforeDeadline = await settlementState(flushing);
+	const firedAtDeadline = stalledFlush.advance(1);
+	const rpcFlushBound = await flushing;
+	expect(delayMs, "the SIGTERM flush keeps its one-second bound").toBe(1_000);
+	expect(firedEarly).toBe(0);
+	expect(beforeDeadline, "the host is still waiting after 999ms").toBe("pending");
+	expect(firedAtDeadline, "one flush alarm expires on the final millisecond").toBe(1);
+	expect(stalledFlush.armedDelays(), "the exit leaves no flush alarm").toEqual([]);
+	expect(rpcFlushBound.flushRequests).toBe(1);
+	expect(rpcFlushBound.outputFailureHandlersAfterExit).toBe(0);
 	expect(rpcFlushBound.exits, "a flush that never resolves does not hold a SIGTERM exit").toEqual([143]);
 	expect(rpcFlushBound.stderr, "a flush that is cut off by its bound is not a failure").toEqual([]);
-	expect(rpcFlushBound.elapsedMs, "the SIGTERM flush waits its one-second bound").toBeGreaterThanOrEqual(900);
 	expect(rpcFlushBound.elapsedMs, "the SIGTERM flush is not held to the wait deadline").toBeLessThan(10_000);
 	expect(rpcFlushBound.sinkWarnings, "the bounded flush still releases the stream").toEqual([RPC_LATE_WARNING]);
 	const rpcInputEnd = await runRpcHost(world, trace, {
 		trigger: "stdin-end",
 		disposeFails: false,
-		flushNeverResolves: false,
 	});
 	expect(rpcInputEnd.exits, "a clean shutdown when the input ends exits 0").toEqual([0]);
 	expect(rpcInputEnd.stderr, "a clean shutdown when the input ends writes no failure line").toEqual([]);
@@ -1445,7 +1454,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const rpcInputEndFails = await runRpcHost(world, trace, {
 		trigger: "stdin-end",
 		disposeFails: true,
-		flushNeverResolves: false,
 	});
 	expect(rpcInputEndFails.exits, "a failing shutdown when the input ends exits 1").toEqual([1]);
 	expect(rpcInputEndFails.stderr, "a failing shutdown when the input ends reports every cause").toEqual([
@@ -1456,7 +1464,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const rpcOutputFailure = await runRpcHost(world, trace, {
 		trigger: "output-failure",
 		disposeFails: false,
-		flushNeverResolves: false,
 	});
 	expect(rpcOutputFailure.exits, "an output failure shuts the host down in order and exits 1").toEqual([1]);
 	expect(rpcOutputFailure.stderr, "a clean dispose after an output failure writes no failure line").toEqual([]);
@@ -1472,7 +1479,6 @@ export async function runJourney1HostShutdownPhase(world: HarnessWorld): Promise
 	const rpcOutputFailureFails = await runRpcHost(world, trace, {
 		trigger: "output-failure",
 		disposeFails: true,
-		flushNeverResolves: false,
 	});
 	expect(rpcOutputFailureFails.exits, "an output failure with a failing dispose exits 1").toEqual([1]);
 	expect(rpcOutputFailureFails.stderr, "the failing dispose is reported after an output failure").toEqual([

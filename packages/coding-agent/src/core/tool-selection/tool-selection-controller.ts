@@ -160,14 +160,6 @@ function modelToolKey(modelRef: string, intentClass: ToolSelectionIntentClass, t
 	return { modelRef, intentClass, tool };
 }
 
-function activePromotionStats(
-	stats: readonly ToolPerformanceStats[],
-	tools: readonly ToolSelectionTool[],
-): ToolPerformanceStats[] {
-	const names = new Set(tools.map((tool) => tool.name));
-	return stats.filter((entry) => names.has(entry.tool));
-}
-
 function candidateFor(
 	intentClass: ToolSelectionIntentClass,
 	tool: ToolSelectionTool,
@@ -195,6 +187,7 @@ export class ToolSelectionController {
 	private readonly pending = new Map<string, ToolSelectionPendingObservation>();
 	private readonly timings = new ToolPhaseTimings();
 	private firstToolInTurn = true;
+	private promptHints?: { modelRef: string; hints: readonly ToolSelectionHint[] };
 	private requestHints?: {
 		requestId: string;
 		modelRef: string;
@@ -371,19 +364,28 @@ export class ToolSelectionController {
 		}
 	}
 
-	/**
-	 * The currently active evidence-gated hints for the session's current model — one per
-	 * (intentClass) at most, only where accumulated evidence clears the promotion gate. Consumed by
-	 * `system-prompt-builder.ts` to render a compact, cache-stable prompt block. Empty when the
-	 * hint kill switch (`PI_TOOL_SELECTION_HINTS=0`) is set, observing is disabled, or no bucket has
-	 * cleared the gate yet.
-	 */
+	private allowedEvidence<T extends { tool: string }>(entries: readonly T[]): T[] {
+		if (!entries.length) return [];
+		const names = new Set(this.getAllowedTools().map((tool) => tool.name));
+		return entries.filter((entry) => names.has(entry.tool));
+	}
+
+	/** Freeze the first prompt's evidence, even when empty, until the session changes model. Access remains live. */
+	getPromptHints(): readonly ToolSelectionHint[] {
+		const modelRef = this.deps.getModelRef();
+		if (this.promptHints?.modelRef !== modelRef) {
+			this.promptHints = { modelRef, hints: this.getActiveHints(modelRef) };
+			return this.promptHints.hints;
+		}
+		return this.hintsEnabled() ? this.allowedEvidence(this.promptHints.hints) : [];
+	}
+
+	/** Live evidence for reports, worker prompts and the first session prompt for a model. */
 	getActiveHints(modelRef: string = this.deps.getModelRef()): ToolSelectionHint[] {
 		if (!this.hintsEnabled()) return [];
 		const snapshotStartedAt = performance.now();
 		const statsByIntent = new Map<ToolSelectionIntentClass, ToolPerformanceStats[]>();
-		const activeStats = activePromotionStats(this.deps.store.getStatsForModel(modelRef), this.getAllowedTools());
-		for (const stats of activeStats) {
+		for (const stats of this.allowedEvidence(this.deps.store.getStatsForModel(modelRef))) {
 			const entries = statsByIntent.get(stats.intentClass) ?? [];
 			entries.push(stats);
 			statsByIntent.set(stats.intentClass, entries);

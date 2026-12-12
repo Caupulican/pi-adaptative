@@ -1,12 +1,15 @@
 import {
 	chmodSync,
 	existsSync,
+	linkSync,
 	mkdirSync,
+	mkdtempDisposableSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -54,6 +57,29 @@ describe("RuntimeArtifactStore", () => {
 			await store.settle();
 			rmSync(temporary, { recursive: true, force: true });
 		}
+	});
+
+	it("lets two supervisors prune the same old entries while keeping fresh and linked copies", async () => {
+		using temporary = mkdtempDisposableSync(join(tmpdir(), "pi-runtime-prune-"));
+		const root = temporary.path;
+		const pool = join(root, "pool");
+		const shard = join(pool, "old");
+		mkdirSync(shard, { recursive: true });
+		const cli = join(root, "cli.mjs");
+		writeFileSync(cli, "export {};");
+		const origin = { root, entries: ["cli.mjs"], target: { executable: cli, argsPrefix: [] } };
+		const stores = [new RuntimeArtifactStore(origin, root, pool), new RuntimeArtifactStore(origin, root, pool)];
+		for (let i = 0; i < 32; i++) {
+			const file = join(shard, String(i));
+			writeFileSync(file, "old");
+			utimesSync(file, 1, 1);
+		}
+		linkSync(join(shard, "0"), join(root, "in-use"));
+		writeFileSync(join(shard, "fresh"), "new");
+		const captures = await Promise.all(stores.map((store) => store.capture()));
+		await Promise.all(stores.map((store) => store.settle()));
+		expect(readdirSync(shard).sort()).toEqual(["0", "fresh"]);
+		await Promise.all(stores.map((store, index) => store.retire(captures[index]!)));
 	});
 
 	it.each([true, false])(

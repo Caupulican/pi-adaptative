@@ -4,6 +4,7 @@ import type {
 	ImageContent,
 	Message,
 	Model,
+	ModelThinkingLevel,
 	TextContent,
 	Tool,
 	ToolErrorKind,
@@ -99,7 +100,7 @@ export const DEFAULT_MAX_PROVIDER_TURNS = 0;
  * to the model's maximum provider effort. Delegation policy is provider- and reasoning-independent.
  * Use model thinking-level metadata from @caupulican/pi-ai to detect support for a concrete model.
  */
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type ThinkingLevel = ModelThinkingLevel;
 
 /**
  * Extensible interface for custom app messages.

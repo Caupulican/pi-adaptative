@@ -6,7 +6,8 @@
 import { ANTIGRAVITY_EFFORT_ORDER, type Api, type KnownProvider, type Model } from "@caupulican/pi-ai";
 import { getModels, resolveModelThinkingLevel } from "@caupulican/pi-ai/models";
 import { deriveModelCapabilityProfile } from "../model-capability.ts";
-import { ORCHESTRATION_THINKING_LEVELS, type OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
+import type { OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
+import { RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import { antigravityGeminiEffortFamily } from "./antigravity-effort.ts";
 
 export type LatestModelTier = "default" | "workhorse";
@@ -255,13 +256,14 @@ function effortPreferenceRank(
 	const effort = model.defaultThinkingLevel?.toLowerCase();
 	if (!effort) return 0;
 	const baseOrder = tier === "workhorse" ? WORKHORSE_EFFORT_PREFERENCE : DEFAULT_EFFORT_PREFERENCE;
-	const requestedIndex = preferredEffort === undefined ? -1 : ORCHESTRATION_THINKING_LEVELS.indexOf(preferredEffort);
-	const order = preferredEffort
-		? [
-				...ORCHESTRATION_THINKING_LEVELS.slice(0, requestedIndex + 1).reverse(),
-				...ORCHESTRATION_THINKING_LEVELS.slice(requestedIndex + 1),
-			]
-		: baseOrder;
+	const requestedIndex = preferredEffort === undefined ? -1 : RANKED_THINKING_LEVELS.indexOf(preferredEffort);
+	const order =
+		requestedIndex >= 0
+			? [
+					...RANKED_THINKING_LEVELS.slice(0, requestedIndex + 1).reverse(),
+					...RANKED_THINKING_LEVELS.slice(requestedIndex + 1),
+				]
+			: baseOrder;
 	const index = order.indexOf(effort);
 	return index >= 0 ? order.length - index : 0;
 }

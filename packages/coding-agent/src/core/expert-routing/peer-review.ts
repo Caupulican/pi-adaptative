@@ -13,8 +13,8 @@ import {
 	summarizePeerReviewLoop,
 } from "../delegation/review-loop.ts";
 import { formatModelRef } from "../models/model-identity.ts";
-import { ORCHESTRATION_THINKING_LEVELS } from "../orchestration/contracts.ts";
 import { ORCHESTRATION_THINKING_LEVEL_SCHEMA } from "../orchestration/thinking-level-schema.ts";
+import { isValidThinkingLevel, RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import { isSha256Hex } from "../util/value-guards.ts";
 import { buildCapabilityCard, describeModelCard } from "./capability-card.ts";
 import { sameReviewModel } from "./independence.ts";
@@ -288,17 +288,15 @@ export class PeerReviewController {
 	}
 
 	private eligible(lead: LeadSnapshot, selectedRef?: string): { model: Model<Api>; option: PeerOption }[] {
-		const level = ORCHESTRATION_THINKING_LEVELS.indexOf(lead.thinkingLevel);
-		if (level < 0) return [];
+		if (!isValidThinkingLevel(lead.thinkingLevel)) return [];
+		const level = RANKED_THINKING_LEVELS.indexOf(lead.thinkingLevel);
 		return this.deps.getModels(selectedRef).flatMap((model) => {
 			if (sameReviewModel(model.id, lead.model.id) || !this.deps.hasAuth(model) || this.deps.isExhausted(model))
 				return [];
-			const thinkingLevels = getSupportedThinkingLevels(model).filter((effort) =>
-				ORCHESTRATION_THINKING_LEVELS.includes(effort as (typeof ORCHESTRATION_THINKING_LEVELS)[number]),
-			);
+			const thinkingLevels = getSupportedThinkingLevels(model).filter(isValidThinkingLevel);
 			if (thinkingLevels.length === 0) return [];
 			const strongerThinkingLevels = thinkingLevels.filter(
-				(effort) => ORCHESTRATION_THINKING_LEVELS.indexOf(effort) > level,
+				(effort) => level >= 0 && RANKED_THINKING_LEVELS.indexOf(effort) > level,
 			);
 			return [{ model, option: { ref: formatModelRef(model), thinkingLevels, strongerThinkingLevels } }];
 		});

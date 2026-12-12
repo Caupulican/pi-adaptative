@@ -48,6 +48,7 @@ const PREFERRED_EFFORT_ORDER: readonly ThinkingLevel[] = [
 	"off",
 	"max",
 	"ultra",
+	"persistent",
 ];
 
 export interface PeerCommandSettingsSource {
@@ -533,13 +534,11 @@ export async function handlePeerCommand(host: PeerCommandHost, argsText: string)
 
 	let thinkingLevel: ThinkingLevel | undefined;
 	if (effortToken !== undefined) {
+		const supported = getSupportedThinkingLevels(resolvedModel);
 		if (!isValidThinkingLevel(effortToken)) {
-			host.showError(
-				`Unsupported thinking level "${actionTokens[1]}". Use one of: off, minimal, low, medium, high, xhigh.`,
-			);
+			host.showError(`Unsupported thinking level "${actionTokens[1]}". Use one of: ${supported.join(", ")}.`);
 			return;
 		}
-		const supported = getSupportedThinkingLevels(resolvedModel);
 		if (!supported.includes(effortToken)) {
 			host.showError(
 				`Model ${formatModelRef(resolvedModel)} does not support "${effortToken}". Supported: ${supported.join(", ")}.`,

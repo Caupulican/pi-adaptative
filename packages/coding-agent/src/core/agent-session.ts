@@ -1094,7 +1094,8 @@ export class AgentSession {
 			getActiveExtensions: () => this._extensionRunner.activeExtensions,
 			getModelCapabilityProfile: () => this.getModelCapabilityProfile(),
 			standing: this._caps,
-			getToolSelectionHints: () => this._toolSelection.getActiveHints(),
+			isPersistent: () => this.thinkingLevel === "persistent",
+			getToolSelectionHints: () => this._toolSelection.getPromptHints(),
 			getSessionConfinement: () => this._runtimeBuilder.sessionConfinement,
 			getSystemPromptOverride: () => this.ownerSystemPrompt.get(),
 			getAgentIdentity: () => config.agentIdentity ?? readAgentIdentity(this._agentDir),
@@ -3795,7 +3796,6 @@ export class AgentSession {
 		return this._resourceLoader.getActivePrompts();
 	}
 
-	// System-prompt construction lives in SystemPromptBuilder (see system-prompt-builder.ts).
 	private _refreshBaseSystemPrompt(): boolean {
 		const previousBaseSystemPrompt = this._baseSystemPrompt;
 		this._baseSystemPrompt = this._systemPromptBuilder.rebuildSystemPrompt(this.getActiveToolNames());

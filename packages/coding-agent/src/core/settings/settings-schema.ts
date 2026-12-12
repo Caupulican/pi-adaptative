@@ -1,4 +1,4 @@
-import type { Transport } from "@caupulican/pi-ai";
+import type { ModelThinkingLevel, Transport } from "@caupulican/pi-ai";
 import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import type { EdgeClass } from "../autonomy/edge-policy.ts";
 import type { ContextGcSettings } from "../context-gc.ts";
@@ -214,7 +214,7 @@ export interface SelfModificationSettings {
 	sourcePaths?: string[]; // Ordered candidate source trees; first existing wins. Enables portable WSL/Termux switching from settings alone.
 }
 
-export type AutoLearnThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type AutoLearnThinkingLevel = ThinkingLevel;
 
 export interface AutoLearnSettings {
 	knowledgeMaxUsd?: number; // default: 0.05 metered (API) spend per original owner source per session, extraction and admission combined; subscription spend is held by its plan's usage windows
@@ -939,7 +939,7 @@ export interface Settings {
 
 export type MemorySystem = "okf" | "icm";
 
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type ThinkingLevel = ModelThinkingLevel;
 
 export interface ProfileDefinitionInput {
 	name?: string;

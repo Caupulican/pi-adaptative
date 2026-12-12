@@ -30,6 +30,9 @@ export const THINKING_LEVEL_DESCRIPTIONS: Readonly<Record<ThinkingLevel, string>
 	get ultra() {
 		return interfaceText().settingsScreen.dialogs.thinkingLevels.ultra;
 	},
+	get persistent() {
+		return interfaceText().settingsScreen.dialogs.thinkingLevels.persistent;
+	},
 };
 
 export function thinkingLevelOption(level: ThinkingLevel) {

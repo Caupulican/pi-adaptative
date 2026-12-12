@@ -13,6 +13,7 @@ export function orchestrationThinkingLevelSchema(description?: string) {
 			Type.Literal(ORCHESTRATION_THINKING_LEVELS[5]),
 			Type.Literal(ORCHESTRATION_THINKING_LEVELS[6]),
 			Type.Literal(ORCHESTRATION_THINKING_LEVELS[7]),
+			Type.Literal(ORCHESTRATION_THINKING_LEVELS[8]),
 		],
 		description === undefined ? {} : { description },
 	);

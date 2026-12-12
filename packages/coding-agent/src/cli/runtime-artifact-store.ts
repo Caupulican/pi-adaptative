@@ -73,15 +73,7 @@ export class RuntimeArtifactStore {
 		if (this.owned.size + this.captures >= 3) throw new Error("Runtime artifact retention limit reached.");
 		this.captures++;
 		try {
-			const artifact = await this.captureGeneration();
-			const pool = this.pool;
-			if (pool)
-				this.pruning = this.pruning.then(() =>
-					this.prunePool(pool).catch((error: unknown) => {
-						this.pruneError ??= error;
-					}),
-				);
-			return artifact;
+			return await this.captureGeneration();
 		} finally {
 			this.captures--;
 		}
@@ -167,18 +159,33 @@ export class RuntimeArtifactStore {
 			// Fixed-width I/O: no unbounded Promise.all over a dependency tree.
 			let index = 0;
 			const shards = new Set<string>();
-			const pool = await this.linkablePool(artifact);
+			// A generation can link immutable copies only on the same device.
+			const pool = this.pool;
+			let created: string | undefined;
+			let linkable: string | undefined;
+			if (pool) {
+				created = await mkdir(pool, { recursive: true });
+				const [cache, generation] = await Promise.all([lstat(pool), lstat(artifact)]);
+				if (cache.dev === generation.dev) linkable = pool;
+			}
 			const results = await Promise.allSettled(
 				Array.from({ length: 8 }, async () => {
 					for (;;) {
 						const item = copies[index++];
 						if (!item) break;
-						await this.materialize(item.source, item.target, pool, shards);
+						await this.materialize(item.source, item.target, linkable, shards);
 					}
 				}),
 			);
 			for (const result of results) if (result.status === "rejected") throw result.reason;
 			for (const link of links) await realpath(link);
+			// A pool created for this capture has no old entries to sweep.
+			if (pool && !created)
+				this.pruning = this.pruning.then(() =>
+					this.prunePool(pool).catch((error: unknown) => {
+						this.pruneError ??= error;
+					}),
+				);
 			return artifact;
 		} catch (error) {
 			await this.retire(artifact);
@@ -233,17 +240,6 @@ export class RuntimeArtifactStore {
 		);
 	}
 
-	/**
-	 * The pool, when a generation at `artifact` can hard-link its files: links never cross a device, so a
-	 * pool on another filesystem than the generations cannot serve them and the capture copies instead.
-	 */
-	private async linkablePool(artifact: string): Promise<string | undefined> {
-		if (!this.pool) return undefined;
-		await mkdir(this.pool, { recursive: true });
-		const [pool, generation] = await Promise.all([lstat(this.pool), lstat(artifact)]);
-		return pool.dev === generation.dev ? this.pool : undefined;
-	}
-
 	/** Links a pooled copy into a generation; false when the pool does not hold it. */
 	private linkPooled(pooled: string, target: string): boolean {
 		if (!lstatSync(pooled, { throwIfNoEntry: false })) return false;
@@ -264,8 +260,11 @@ export class RuntimeArtifactStore {
 			const shardPath = join(pool, shard);
 			for (const name of await readdir(shardPath)) {
 				const entry = join(shardPath, name);
-				const stat = await lstat(entry);
-				if (stat.nlink <= 1 && stat.mtimeMs < cutoff) await rm(entry, { force: true });
+				const stat = await lstat(entry).catch((error: unknown) => {
+					// Another supervisor can prune the same shared entry after readdir.
+					if (pathErrorCode(error) !== "ENOENT") throw error;
+				});
+				if (stat && stat.nlink <= 1 && stat.mtimeMs < cutoff) await rm(entry, { force: true });
 			}
 		}
 	}

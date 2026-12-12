@@ -996,6 +996,7 @@ export const SETTINGS_SCREEN = {
 			xhigh: "Maximum reasoning (~32k tokens)",
 			max: "Maximum reasoning depth for the hardest problems",
 			ultra: "Maximum available reasoning effort (provider permitting)",
+			persistent: "Keep working on long-running tasks",
 		} as Record<string, string>,
 	},
 	/** The model pickers a row opens, and the words shared by all of them. */

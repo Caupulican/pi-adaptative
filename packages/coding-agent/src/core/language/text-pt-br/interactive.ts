@@ -18,6 +18,7 @@ const THINKING_LEVEL: Readonly<Record<string, string>> = {
 	xhigh: "muito alto",
 	max: "máximo",
 	ultra: "ultra",
+	persistent: "persistente",
 };
 
 export const INTERACTIVE = {

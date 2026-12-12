@@ -1,10 +1,14 @@
 ## [Unreleased]
 
+### Added
+
+- Select Persistent with `--model openai-codex/gpt-6.3-astra --thinking persistent` to follow longer tasks through verification. The default remains Low.
+
 ### Fixed
 
+- Switching models or disabling tool selection clears stale tool hints. Concurrent starts can safely clean up expired runtime logs.
 - Pi keeps separate workers’ checks distinct from proof that their changes work together. Plan reviews cover the subjects named for review, and reviews of a landed merge inspect the combined checkout.
 - Prompt limits now include the standing instructions sent to the model.
-
 - A background check that has already failed can hold goal completion before its result reaches the conversation.
 - A delayed clipboard read cannot insert an attachment or text into a replacement session or question.
 - Local commits can be verified offline. Delivery proves the commit before dependent actions, and pushes name the reviewed revision. A local-only binding also suppresses tag pushes.

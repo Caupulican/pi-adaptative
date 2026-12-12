@@ -186,8 +186,6 @@ export function getChangelogForDisplay(host: StartupChecksHost): string | undefi
 	}
 
 	const lastVersion = host.settingsManager.getLastChangelogVersion();
-	const changelogPath = getChangelogPath();
-	const entries = parseChangelog(changelogPath);
 
 	if (!lastVersion) {
 		// Fresh install - record the version without showing the full changelog.
@@ -195,7 +193,7 @@ export function getChangelogForDisplay(host: StartupChecksHost): string | undefi
 		return undefined;
 	}
 
-	const newEntries = getNewEntries(entries, lastVersion);
+	const newEntries = getNewEntries(parseChangelog(getChangelogPath()), lastVersion);
 	if (newEntries.length > 0) {
 		host.settingsManager.setLastChangelogVersion(VERSION);
 		return newEntries.map((e) => e.content).join("\n\n");

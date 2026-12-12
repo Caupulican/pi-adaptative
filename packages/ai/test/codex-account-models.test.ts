@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { clampThinkingLevel, getModel, getSupportedThinkingLevels, resolveModelThinkingLevel } from "../src/models.ts";
 import {
 	getOpenAICodexUsage,
 	listOpenAICodexAccountModels,
 	OpenAICodexAccountError,
 } from "../src/providers/openai-codex-account.ts";
+import {
+	streamOpenAICodexResponses,
+	streamSimpleOpenAICodexResponses,
+} from "../src/providers/openai-codex-responses.ts";
+import type { Model } from "../src/types.ts";
 
 const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "fixture-account" } };
 const accessToken = `fixture.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.fixture`;
@@ -44,5 +50,44 @@ describe("Codex account response limits", () => {
 		await expect(
 			getOpenAICodexUsage({ accessToken, fetch: async () => new Response(" ".repeat(256 * 1024 + 1)) }),
 		).rejects.toThrow("exceeded the 256 KiB limit");
+	});
+});
+
+describe("Codex persistent reasoning", () => {
+	const astra = getModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+	const unsupported = { ...astra, thinkingLevelMap: { ...astra.thinkingLevelMap, persistent: null } };
+
+	it("requires explicit intent and Codex catalog support", () => {
+		expect(getSupportedThinkingLevels(astra)).toContain("persistent");
+		expect(getSupportedThinkingLevels({ ...astra, provider: "openai" })).not.toContain("persistent");
+		expect(clampThinkingLevel(unsupported, "persistent")).toBe("low");
+		expect(resolveModelThinkingLevel(astra, undefined)).toBe("low");
+		expect(resolveModelThinkingLevel({ ...astra, defaultThinkingLevel: "persistent" }, undefined)).toBe("medium");
+		expect(
+			clampThinkingLevel({ ...astra, thinkingLevelMap: { ...astra.thinkingLevelMap, ultra: null } }, "ultra"),
+		).toBe("max");
+	});
+
+	it("sends the Codex wire effort for explicit persistent requests only", async () => {
+		const bodies: unknown[] = [];
+		const options = {
+			apiKey: accessToken,
+			onPayload(payload: unknown) {
+				bodies.push(payload);
+				throw new Error("stop before transport");
+			},
+		};
+		const context = { messages: [] };
+		await streamSimpleOpenAICodexResponses(astra, context, { ...options, reasoning: "persistent" }).result();
+		await streamOpenAICodexResponses(astra, context, options).result();
+		const rejected = await streamOpenAICodexResponses(unsupported, context, {
+			...options,
+			reasoningEffort: "persistent",
+		}).result();
+		expect(rejected.errorMessage).toContain("does not advertise persistent");
+		expect(bodies).toMatchObject([
+			{ reasoning: { effort: "disabled", summary: "auto" } },
+			{ reasoning: { effort: "low" } },
+		]);
 	});
 });

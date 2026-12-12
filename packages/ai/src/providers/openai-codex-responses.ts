@@ -20,7 +20,7 @@ if (typeof process !== "undefined" && (process.versions?.node || process.version
 		_os = m as typeof NodeOs;
 	});
 
-import { isModelServiceTierAdvertised } from "../model-capabilities.ts";
+import { isModelServiceTierAdvertised, supportsPersistentThinking } from "../model-capabilities.ts";
 import {
 	assertProviderTransportAuthorized,
 	isProviderRequestGuardError,
@@ -45,6 +45,7 @@ import type {
 	SimpleStreamOptions,
 	StreamFunction,
 	StreamOptions,
+	ThinkingLevel,
 } from "../types.ts";
 import { abortableSleep } from "../utils/abort-signals.ts";
 import {
@@ -103,9 +104,7 @@ import {
 } from "./openai-responses-shared.ts";
 import { buildClampedSimpleOptions, prepareProviderWireSend, requireProviderApiKey } from "./provider-runtime.ts";
 
-// ============================================================================
 // Configuration
-// ============================================================================
 
 const DEFAULT_MAX_RETRIES = 0;
 const BASE_DELAY_MS = 1000;
@@ -136,12 +135,10 @@ const CODEX_RESPONSE_STATUSES = new Set<CodexResponseStatus>([
 	"in_progress",
 ]);
 
-// ============================================================================
 // Types
-// ============================================================================
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
-	reasoningEffort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+	reasoningEffort?: "none" | ThinkingLevel;
 	reasoningSummary?: "auto" | "concise" | "detailed" | "off" | "on" | null;
 	textVerbosity?: "low" | "medium" | "high";
 	toolChoice?: "auto" | "none" | "required";
@@ -186,9 +183,7 @@ interface RequestBody {
 	[key: string]: unknown;
 }
 
-// ============================================================================
 // Retry Helpers
-// ============================================================================
 
 function isTerminalRateLimitError(errorText: string): boolean {
 	return isQuotaExhaustedMessage(errorText);
@@ -368,9 +363,7 @@ function appendProviderTransportDiagnostic(
 	appendAssistantMessageDiagnostic(output, { type: "provider_transport", timestamp: Date.now(), details });
 }
 
-// ============================================================================
 // Main Stream Function
-// ============================================================================
 
 export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses", OpenAICodexResponsesOptions> = (
 	model: Model<"openai-codex-responses">,
@@ -415,6 +408,9 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				})),
 			};
 			const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
+			if (options?.reasoningEffort === "persistent" && !supportsPersistentThinking(model)) {
+				throw new Error(`The model catalog does not advertise persistent for ${model.id}.`);
+			}
 			const requestStartedAt = Date.now();
 
 			const accountId = requireOpenAICodexAccountId(apiKey);
@@ -435,6 +431,14 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				(framing.model !== model.id || !isModelServiceTierAdvertised(model, "ultrafast"))
 			)
 				throw new Error(`The model catalog does not advertise ultrafast for ${framing.model}.`);
+			if (
+				body &&
+				(body.reasoning?.effort === "persistent" ||
+					(body.reasoning?.effort === "disabled" &&
+						(body.model !== model.id || !supportsPersistentThinking(model))))
+			) {
+				throw new Error(`The model catalog does not advertise persistent for ${body.model}.`);
+			}
 			const effectiveOptions = body
 				? propagateProviderTransportGuard(options, { ...options, serviceTier: body.service_tier })
 				: options;
@@ -756,9 +760,7 @@ export const streamSimpleOpenAICodexResponses: StreamFunction<"openai-codex-resp
 	);
 };
 
-// ============================================================================
 // Request Building
-// ============================================================================
 
 /**
  * The deferred-schema plan when this model serves client-executed tool search and enough tools are active. Any other
@@ -894,7 +896,9 @@ function buildRequestBody(
 		body.tools = tools;
 	}
 
-	const requestedEffort = options?.reasoningEffort ?? (lite ? model.defaultThinkingLevel : undefined);
+	const requestedEffort =
+		options?.reasoningEffort ??
+		(lite && model.defaultThinkingLevel !== "persistent" ? model.defaultThinkingLevel : undefined);
 	if (requestedEffort !== undefined) {
 		const reasoningDisabled = requestedEffort === "none";
 		const effort = reasoningDisabled
@@ -950,9 +954,7 @@ function resolveCodexWebSocketUrl(baseUrl?: string): string {
 	return url.toString();
 }
 
-// ============================================================================
 // Response Processing
-// ============================================================================
 
 async function processStream(
 	response: Response,
@@ -1151,9 +1153,7 @@ function normalizeCodexStatus(status: unknown): CodexResponseStatus | undefined 
 	return CODEX_RESPONSE_STATUSES.has(status as CodexResponseStatus) ? (status as CodexResponseStatus) : undefined;
 }
 
-// ============================================================================
 // SSE Parsing
-// ============================================================================
 
 async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerator<Record<string, unknown>> {
 	if (!response.body) return;
@@ -1230,9 +1230,7 @@ function parseSSELines(lines: readonly string[]): Record<string, unknown> | unde
 	}
 }
 
-// ============================================================================
 // WebSocket Parsing
-// ============================================================================
 
 export {
 	closeOpenAICodexWebSocketSessions,
@@ -1894,9 +1892,7 @@ async function processWebSocketStream(
 	}
 }
 
-// ============================================================================
 // Error Handling
-// ============================================================================
 
 async function parseErrorResponse(response: Response): Promise<{ message: string; friendlyMessage?: string }> {
 	const raw = await response.text();
@@ -1925,9 +1921,7 @@ async function parseErrorResponse(response: Response): Promise<{ message: string
 	return { message, friendlyMessage };
 }
 
-// ============================================================================
 // Auth & Headers
-// ============================================================================
 
 function buildBaseCodexHeaders(
 	initHeaders: Record<string, string> | undefined,

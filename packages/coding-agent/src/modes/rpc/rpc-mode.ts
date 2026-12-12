@@ -35,7 +35,7 @@ import type { OwnerInputEnd } from "../../core/owner-input-ledger.ts";
 import { listSlashCommands } from "../../core/slash-commands.ts";
 import { strictCanonicalDigest } from "../../core/steering/canonical.ts";
 import { describeCause, neutralizeControls, type TerminalWarnings } from "../../core/terminal-warnings.ts";
-import { runSettlesWithin } from "../../kernel/timer-port.ts";
+import { runSettlesWithin, type TimerPort } from "../../kernel/timer-port.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { isRecordObject } from "../../kernel/utils/value-guards.ts";
 import { type Theme, theme } from "../../presentation/theme-model.ts";
@@ -76,6 +76,8 @@ export interface RpcModeIo {
 	takeOverStdout(): void;
 	writeStdout(text: string): void;
 	flushStdout(): Promise<void>;
+	/** Omit to keep the process alive through the SIGTERM flush deadline. */
+	readonly flushWatchdog?: TimerPort;
 	waitForStdoutBackpressure(): Promise<void>;
 	stderr(text: string): void;
 	exit(code: number): void;
@@ -986,7 +988,8 @@ export async function runRpcMode(
 			// a short window to reach it; a normal shutdown waits for the flush to finish.
 			if (!outputFailed) {
 				const flush = io.flushStdout();
-				if (signal !== "SIGTERM" || (await runSettlesWithin(flush, SIGTERM_FLUSH_MS))) await flush;
+				if (signal !== "SIGTERM" || (await runSettlesWithin(flush, SIGTERM_FLUSH_MS, io.flushWatchdog)))
+					await flush;
 			}
 		} catch (flushError: unknown) {
 			failures.push(flushError);

@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- Refreshed the model catalog and updated the Codex client to 0.177.4. GPT-6.3-Astra on OpenAI Codex now advertises the optional `persistent` level.
+
 ## [0.105.28] - 2026-12-11
 
 ## [0.105.27] - 2026-12-11

@@ -819,8 +819,6 @@ export class InteractiveMode {
 		// Initialize extensions first so resources are shown before messages
 		await this.rebindCurrentSession();
 
-		this.subscribeToExtensionsChanged();
-
 		// Render initial messages AFTER showing loaded resources
 		await this.renderInitialMessages();
 		if (!this.isInitialized) return;

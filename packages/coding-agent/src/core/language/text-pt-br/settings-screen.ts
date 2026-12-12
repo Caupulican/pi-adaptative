@@ -1011,6 +1011,7 @@ export const SETTINGS_SCREEN = {
 			xhigh: "Raciocínio máximo (~32k tokens)",
 			max: "Profundidade máxima de raciocínio para os problemas mais difíceis",
 			ultra: "Esforço de raciocínio máximo disponível (se o provedor permitir)",
+			persistent: "Continuar trabalhando em tarefas de longa duração",
 		} as Record<string, string>,
 	},
 	modelPicker: {

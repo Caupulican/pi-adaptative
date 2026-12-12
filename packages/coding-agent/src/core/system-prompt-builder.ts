@@ -89,16 +89,9 @@ export interface SystemPromptBuilderDeps {
 	getToolPromptGuidelines(name: string): string[] | undefined;
 	/** The standing tool-shape rules learned for the session's current model. */
 	getModelAdaptationRules(): readonly ModelAdaptationRule[];
-	/**
-	 * The evidence-gated tool-selection hints active for the session's current model (see
-	 * `tool-selection/promotion.ts` and `ToolSelectionController.getActiveHints`). Optional: a
-	 * session that has not wired a `ToolSelectionController` into this builder simply renders no
-	 * hint block, same as an empty list. The evidence moves with every observed tool call, so the
-	 * builder freezes the hints at its first build (and again when the model changes): a rebuild
-	 * mid-session must not move bytes of the single cached system prompt block (see system-prompt.ts). The controller
-	 * gates them itself (kill switch, evidence thresholds), so a session passes them through always.
-	 */
+	/** The current model's frozen prompt hints, filtered by the controller's live access checks. */
 	getToolSelectionHints?(): readonly ToolSelectionHint[];
+	isPersistent?(): boolean;
 	/** Where the session's writes stay (`SessionConfinement`): with its tools, whether it changes files (`instructionFilePlaces`). */
 	getSessionConfinement(): SessionConfinement;
 	/** The session's currently active extensions. */
@@ -352,31 +345,10 @@ export class SystemPromptBuilder {
 		return `MODEL TOOL SHAPE RULES\n${lines.join("\n")}`;
 	}
 
-	/**
-	 * The session's hints, frozen at the first build. Live evidence changes on every observed tool call, and each
-	 * rebuild of the base prompt re-read it, moving a mid-prompt section and invalidating the provider's cached prefix
-	 * from there on. A model change refreshes them, since the evidence is per model; new evidence otherwise applies
-	 * from the next session.
-	 */
-	private _frozenToolSelectionHints: { modelRef: string | undefined; hints: readonly ToolSelectionHint[] } | undefined;
-
-	private _sessionToolSelectionHints(): readonly ToolSelectionHint[] {
-		const current = this.deps.getToolSelectionHints?.() ?? [];
-		const frozen = this._frozenToolSelectionHints;
-		const currentModelRef = current[0]?.modelRef;
-		const modelChanged =
-			frozen?.modelRef !== undefined && currentModelRef !== undefined && frozen.modelRef !== currentModelRef;
-		if (frozen === undefined || modelChanged) {
-			this._frozenToolSelectionHints = { modelRef: currentModelRef, hints: [...current] };
-			return current;
-		}
-		return frozen.hints;
-	}
-
-	/** The evidence-gated tool-selection hint block (see `getToolSelectionHints` on the deps). */
 	private _buildToolSelectionHintPrompt(validToolNames: readonly string[]): string | undefined {
-		const available = new Set(validToolNames);
-		return formatToolSelectionHints(this._sessionToolSelectionHints().filter((hint) => available.has(hint.tool)));
+		const hints = this.deps.getToolSelectionHints?.();
+		if (!hints?.length) return undefined;
+		return formatToolSelectionHints(hints.filter((hint) => validToolNames.includes(hint.tool)));
 	}
 
 	/** True when the configured memory system is Intentional Context Management (ICM). */
@@ -440,6 +412,9 @@ export class SystemPromptBuilder {
 			this._buildProjectInstructionIsolationPrompt(modelCapability),
 			modelCapability.class === "full" ? undefined : this._buildSelfModificationPrompt(modelCapability),
 			this._buildWorkLifecyclePrompt(),
+			this.deps.standing.ownsWorkLifecycle && this.deps.isPersistent?.()
+				? "Persistent mode is active. Follow work through to a verified outcome. Track unfinished steps, follow long-running jobs to completion and try another authorized approach after a failure. Respect user deadlines, stop requests and approval boundaries. Report concrete blockers and keep working on independent steps."
+				: undefined,
 			this._buildModelAdaptationPrompt(),
 			this._buildToolSelectionHintPrompt(validToolNames),
 		].filter((part): part is string => Boolean(part));

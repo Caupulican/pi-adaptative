@@ -66,7 +66,12 @@ import {
 	unwrapProviderRequestGuardError,
 	wrapSmithyWireSendHandler,
 } from "./provider-runtime.ts";
-import { adjustMaxTokensForThinking, buildBaseOptions, clampReasoning } from "./simple-options.ts";
+import {
+	adjustMaxTokensForThinking,
+	buildBaseOptions,
+	clampReasoning,
+	thinkingBudgetForLevel,
+} from "./simple-options.ts";
 import { transformMessages } from "./transform-messages.ts";
 
 export type BedrockThinkingDisplay = "summarized" | "omitted";
@@ -1237,32 +1242,13 @@ function buildAdditionalModelRequestFields(
 					thinking: { type: "adaptive", ...(display !== undefined ? { display } : {}) },
 					output_config: { effort: mapThinkingLevelToEffort(model, options.reasoning) },
 				}
-			: (() => {
-					const defaultBudgets: Record<ThinkingLevel, number> = {
-						minimal: 1024,
-						low: 2048,
-						medium: 8192,
-						high: 16384,
-						xhigh: 16384, // Claude doesn't support xhigh, clamp to high
-						max: 16384, // Claude doesn't support max, clamp to high
-						ultra: 16384, // Ultra maps to Claude's strongest supported non-adaptive wire effort
-					};
-
-					// Custom budgets override defaults (extended levels are not in ThinkingBudgets, use high).
-					const level =
-						options.reasoning === "xhigh" || options.reasoning === "max" || options.reasoning === "ultra"
-							? "high"
-							: options.reasoning;
-					const budget = options.thinkingBudgets?.[level] ?? defaultBudgets[options.reasoning];
-
-					return {
-						thinking: {
-							type: "enabled",
-							budget_tokens: budget,
-							...(display !== undefined ? { display } : {}),
-						},
-					};
-				})();
+			: {
+					thinking: {
+						type: "enabled",
+						budget_tokens: thinkingBudgetForLevel(options.reasoning, options.thinkingBudgets),
+						...(display !== undefined ? { display } : {}),
+					},
+				};
 
 		if (!supportsAdaptiveThinking(model.id, model.name) && (options.interleavedThinking ?? true)) {
 			result.anthropic_beta = ["interleaved-thinking-2025-05-14"];

@@ -7,6 +7,7 @@ import type {
 } from "@caupulican/pi-tui";
 import chalk from "chalk";
 import type { SourceInfo } from "../core/source-info.ts";
+import type { ThinkingLevel } from "../kernel/index.ts";
 import type { ThemeBg, ThemeColor } from "./theme/theme-schema.ts";
 
 export type { ThemeBg, ThemeColor };
@@ -101,9 +102,7 @@ export class Theme {
 		return this.mode;
 	}
 
-	getThinkingBorderColor(
-		level: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra",
-	): (str: string) => string {
+	getThinkingBorderColor(level: ThinkingLevel): (str: string) => string {
 		// Map thinking levels to dedicated theme colors
 		switch (level) {
 			case "off":
@@ -119,6 +118,7 @@ export class Theme {
 			case "xhigh":
 			case "max":
 			case "ultra":
+			case "persistent":
 				return (str: string) => this.fg("thinkingXhigh", str);
 			default:
 				return (str: string) => this.fg("thinkingOff", str);

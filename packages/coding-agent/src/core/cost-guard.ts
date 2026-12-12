@@ -7,6 +7,8 @@
  * reactive cleanup. Pure functions: no I/O, fully testable.
  */
 
+import { RANKED_THINKING_LEVELS } from "./thinking-level.ts";
+
 /** Per-million-token USD prices, as carried on `Model.cost`. */
 export interface ModelTokenCost {
 	input: number;
@@ -141,7 +143,7 @@ export function evaluateCostGuard(
  * Exported as the one ladder every request-local reasoning policy ranks against (see
  * `host-turn-reasoning.ts`); a second copy would be free to disagree about what "one level below" means.
  */
-export const REASONING_LADDER = ["ultra", "max", "xhigh", "high", "medium", "low", "minimal", "off"] as const;
+export const REASONING_LADDER = RANKED_THINKING_LEVELS.toReversed();
 export type ReasoningLevel = (typeof REASONING_LADDER)[number];
 export type ReasoningEffortMap = Readonly<Partial<Record<ReasoningLevel, string | null>>>;
 

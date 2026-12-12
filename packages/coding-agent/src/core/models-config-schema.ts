@@ -60,6 +60,7 @@ export const ThinkingLevelMapSchema = Type.Object({
 	xhigh: Type.Optional(ThinkingLevelMapValueSchema),
 	max: Type.Optional(ThinkingLevelMapValueSchema),
 	ultra: Type.Optional(ThinkingLevelMapValueSchema),
+	persistent: Type.Optional(ThinkingLevelMapValueSchema),
 });
 
 export const SessionAffinityCompatFields = {

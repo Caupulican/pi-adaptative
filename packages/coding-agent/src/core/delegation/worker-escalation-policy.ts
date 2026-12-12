@@ -1,5 +1,6 @@
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
-import { ORCHESTRATION_THINKING_LEVELS, type OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
+import type { OrchestrationThinkingLevel } from "../orchestration/contracts.ts";
+import { RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import type {
 	AbandonReason,
 	BlockerCode,
@@ -111,9 +112,9 @@ export function nextThinkingLevel(
 	level: OrchestrationThinkingLevel | undefined,
 	ceiling: OrchestrationThinkingLevel | undefined,
 ): OrchestrationThinkingLevel | undefined {
-	const current = ORCHESTRATION_THINKING_LEVELS.indexOf(level ?? "off");
-	const top = ceiling ? ORCHESTRATION_THINKING_LEVELS.indexOf(ceiling) : ORCHESTRATION_THINKING_LEVELS.length - 1;
-	return current < top ? ORCHESTRATION_THINKING_LEVELS[current + 1] : undefined;
+	const current = RANKED_THINKING_LEVELS.indexOf(level ?? "off");
+	const top = ceiling ? RANKED_THINKING_LEVELS.indexOf(ceiling) : RANKED_THINKING_LEVELS.length - 1;
+	return current >= 0 && current < top ? RANKED_THINKING_LEVELS[current + 1] : undefined;
 }
 
 function askSignature(nodeId: string, blocker: BlockerCode): string {

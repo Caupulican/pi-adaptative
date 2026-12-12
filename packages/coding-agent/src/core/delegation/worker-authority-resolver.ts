@@ -28,7 +28,6 @@ import {
 	type HarnessCapability,
 	MAX_WORKER_SOUL_LENGTH,
 	ORCHESTRATION_SCHEMA_VERSION,
-	ORCHESTRATION_THINKING_LEVELS,
 	type OrchestrationDelegationLimits,
 	type OrchestrationModelBinding,
 	type OrchestrationProfile,
@@ -46,6 +45,7 @@ import { SUBAGENT_CORE_SYSTEM_PROMPT } from "../provider-prompt-contracts.ts";
 import { DEFAULT_WORKER_DELEGATION_ACCOUNT, DEFAULT_WORKER_DELEGATION_THINKING } from "../settings/settings-rules.ts";
 import type { WorkerAccountRouting, WorkerThinkingPolicy } from "../settings/settings-schema.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
+import { RANKED_THINKING_LEVELS } from "../thinking-level.ts";
 import {
 	capabilitySurvivesReadOnly,
 	envelopeHasToolCapability,
@@ -309,9 +309,9 @@ export function bindCompiledWorker(
  * on a model the foreground runs with reasoning on.
  */
 export function stepDownThinkingLevel(level: OrchestrationThinkingLevel): OrchestrationThinkingLevel {
-	const index = ORCHESTRATION_THINKING_LEVELS.indexOf(level);
-	if (index <= ORCHESTRATION_THINKING_LEVELS.indexOf("minimal")) return level;
-	return ORCHESTRATION_THINKING_LEVELS[index - 1]!;
+	const index = RANKED_THINKING_LEVELS.indexOf(level);
+	if (index <= RANKED_THINKING_LEVELS.indexOf("minimal")) return level;
+	return RANKED_THINKING_LEVELS[index - 1]!;
 }
 
 /**
@@ -524,8 +524,8 @@ function selectModelBinding(
 		const pinnedModel = modelRegistry.find(modelPin.provider, modelPin.modelId);
 		const raises =
 			requested !== undefined &&
-			ORCHESTRATION_THINKING_LEVELS.indexOf(requested) >
-				ORCHESTRATION_THINKING_LEVELS.indexOf(modelPin.thinkingLevel ?? "off");
+			modelPin.thinkingLevel !== "persistent" &&
+			RANKED_THINKING_LEVELS.indexOf(requested) > RANKED_THINKING_LEVELS.indexOf(modelPin.thinkingLevel ?? "off");
 		return {
 			binding: {
 				...modelPin,
@@ -534,11 +534,17 @@ function selectModelBinding(
 			fallbacks: [],
 		};
 	}
+	// Only an explicit inheritance policy carries a long-running foreground mode into a fresh worker.
+	function workerForegroundLevel(model: Model<Api>): OrchestrationThinkingLevel {
+		if (foregroundThinkingPolicy !== "inherit" && foregroundThinkingLevel === "persistent")
+			return resolveModelThinkingLevel(model, undefined);
+		return foregroundThinkingLevel ?? resolveModelThinkingLevel(model, undefined);
+	}
 	// Routing applies only to a fresh worker nothing has bound: no pin, no authority model, no
 	// profile binding. An authored choice is never moved to another account.
 	if (!authority?.model && !base && foregroundModel) {
 		const role = defaultWorkerRole(authority, base);
-		const inherited = foregroundThinkingLevel ?? resolveModelThinkingLevel(foregroundModel, undefined);
+		const inherited = workerForegroundLevel(foregroundModel);
 		const routeInput = {
 			foregroundModel,
 			routing: accountRouting,
@@ -634,7 +640,7 @@ function selectModelBinding(
 	// Only the branch that copies the FOREGROUND level is subject to the thinking policy: an
 	// authority pin and a profile binding are authored choices and stay exactly as written.
 	const inheritedFromForeground = (): OrchestrationThinkingLevel => {
-		const level = foregroundThinkingLevel ?? resolveModelThinkingLevel(foregroundModel!, undefined);
+		const level = workerForegroundLevel(foregroundModel!);
 		if (foregroundThinkingPolicy === "inherit") return resolveModelThinkingLevel(foregroundModel!, level);
 		return resolveModelThinkingLevel(foregroundModel!, stepDownThinkingLevel(level));
 	};

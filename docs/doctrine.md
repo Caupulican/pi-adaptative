@@ -105,12 +105,14 @@ when tools are activated. Cache custody sanctions a proven append of activated d
 the same granted surface and history. A text tool protocol loads deferred definitions from
 search results without changing its primer. Workers with a harness catalog of at most three
 deferred tools keep their granted declarations eager and omit the synthetic search tool.
+Tool hints stay fixed for the selected model, even when it has no evidence. A model switch
+refreshes them. Current access and the hint switch can still hide them.
 A same-lane compaction reads tool activations from the live transcript even when its summarized
 messages are pruned. The checkpoint carries ordered activations from the replaced history across
 resume. Current grants decide which declarations it can send. A summarizer reuses a sent prefix
 only while the live instructions and tool declarations match. A Codex Responses model with
 `supportsToolSearch: false` uses harness search when the tool set qualifies for deferred disclosure.
-Enforced by: packages/coding-agent/test/request-snapshot-fingerprints.test.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts; packages/coding-agent/test/compaction-sent-context.test.ts
+Enforced by: packages/coding-agent/test/tool-selection-observation.test.ts; packages/coding-agent/test/request-snapshot-fingerprints.test.ts; packages/coding-agent/test/worker-conversation-cache-retention.test.ts; packages/coding-agent/test/compaction-sent-context.test.ts
 
 **Worker cache routing is shared independently of transcript ownership.** Sibling workers share
 a cache routing key only for the same parent, model, static system prompt and ordered tool surface.

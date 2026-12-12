@@ -7,6 +7,7 @@ import { boundedRedactedDiagnosticText } from "../security/secret-text.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { getDirectoryResourceProfileInfo } from "../settings/settings-rules.ts";
 import type { SkillInspectResult, SkillInspectSuccess } from "../skill-repair.ts";
+import { isValidThinkingLevel } from "../thinking-level.ts";
 import { isPlainRecord, isSha256Hex } from "../util/value-guards.ts";
 import type { AutoLearnHandoffStore } from "./auto-learn-handoff-store.ts";
 import type { AutoLearnHandoffRecord, AutoLearnProposalSet } from "./auto-learn-proposals.ts";
@@ -67,9 +68,7 @@ export function isAutoLearnSkillEvidence(value: unknown): value is AutoLearnSkil
 		typeof value.model === "string" &&
 		value.model.length > 0 &&
 		value.model.length <= 256 &&
-		(value.thinkingLevel === undefined ||
-			(typeof value.thinkingLevel === "string" &&
-				/^(?:off|minimal|low|medium|high|xhigh|max|ultra)$/.test(value.thinkingLevel))) &&
+		(value.thinkingLevel === undefined || isValidThinkingLevel(value.thinkingLevel)) &&
 		typeof value.baselineVersion === "string" &&
 		value.baselineVersion.length > 0 &&
 		value.baselineVersion.length <= 256 &&

@@ -176,7 +176,7 @@ export const streamSimpleOpenAIResponses: StreamFunction<"openai-responses", Sim
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream => {
 	const { base, clampedReasoning } = buildClampedSimpleOptions(model, options, model.defaultThinkingLevel);
-	const reasoningEffort = clampedReasoning === "off" ? "none" : clampedReasoning;
+	const reasoningEffort = clampedReasoning === "off" || clampedReasoning === "persistent" ? "none" : clampedReasoning;
 
 	return streamOpenAIResponses(
 		model,

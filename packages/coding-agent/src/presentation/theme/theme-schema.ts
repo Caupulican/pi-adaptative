@@ -80,7 +80,7 @@ export const ThemeJsonSchema = Type.Object({
 		syntaxType: ColorValueSchema,
 		syntaxOperator: ColorValueSchema,
 		syntaxPunctuation: ColorValueSchema,
-		// Thinking Level Borders (xhigh/max/ultra share the highest-intensity token)
+		// Thinking Level Borders (xhigh/max/ultra/persistent share the highest-intensity token)
 		thinkingOff: ColorValueSchema,
 		thinkingMinimal: ColorValueSchema,
 		thinkingLow: ColorValueSchema,

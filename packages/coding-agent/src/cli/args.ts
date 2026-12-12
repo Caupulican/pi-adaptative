@@ -359,8 +359,9 @@ ${chalk.bold("Options:")}
                                  Applies to built-in, extension, and custom tools
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names to disable
                                  Applies to built-in, extension, and custom tools
-  --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max, ultra
+  --thinking <level>             Set thinking level: ${VALID_THINKING_LEVELS.join(", ")}
                                  Ultra requests the model's maximum available reasoning effort
+                                 Persistent keeps working on long-running tasks on supported models
   --extension, -e <path>         Load an extension file (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery (explicit -e paths still work)
   --skill <path>                 Load a skill file or directory (can be used multiple times)

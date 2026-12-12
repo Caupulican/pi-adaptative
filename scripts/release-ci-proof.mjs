@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
+const COMMON_STEPS = ["Build", "Harness journeys", "Provider regressions", "Performance regressions", "Dependency fork installation"];
 const REQUIRED_JOBS = new Map([
-	["Build, check (ubuntu-latest)", ["Build", "Check", "Provider regressions", "Dependency fork installation"]],
-	["Build, check (windows-latest)", ["Build", "Provider regressions", "Dependency hardening", "Dependency fork installation"]],
+	["Build, check (ubuntu-latest)", [...COMMON_STEPS, "Check"]],
+	["Build, check (windows-latest)", [...COMMON_STEPS, "Dependency hardening"]],
 ]);
 
 const CALLER_JOB_PREFIX = "quality-gate / ";
@@ -19,13 +20,17 @@ export function normalizeCiJobs(jobs) {
 	}));
 }
 
-/** A green workflow can skip steps. Require each platform's build/check and provider-regression evidence. */
+/** Each required job and step must have one unambiguous successful result. */
 export function hasCompleteCiMatrix(jobs) {
 	if (!Array.isArray(jobs)) return false;
-	return [...REQUIRED_JOBS].every(([name, steps]) => {
-		const matching = jobs.filter((job) => job.name === name);
-		return matching.length === 1 && matching[0].status === "completed" && matching[0].conclusion === "success" &&
-			steps.every((step) => matching[0].steps?.some((entry) => entry.name === step && entry.conclusion === "success"));
+	return [...REQUIRED_JOBS].every(([name, required]) => {
+		const matches = jobs.filter((job) => job?.name === name);
+		const [job] = matches;
+		if (matches.length !== 1 || job.status !== "completed" || job.conclusion !== "success" || !Array.isArray(job.steps)) return false;
+		return required.every((step) => {
+			const results = job.steps.filter((entry) => entry?.name === step);
+			return results.length === 1 && results[0].conclusion === "success";
+		});
 	});
 }
 
